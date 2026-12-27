@@ -51,7 +51,7 @@ def device():
 def command(values=None, **overrides):
     now = int(time.time() * 1000)
     payload = {"schema": "motus.control/1", "mode": "twist", "dof": 6,
-        "source": "navi", "seq": 1, "stamp_ms": now, "obs_stamp_ms": now,
+        "source": "mcp__actucore__navi", "seq": 1, "stamp_ms": now, "obs_stamp_ms": now,
         "ttl_ms": 300, "values": values or [0.3, 0, 0, 0, 0, 0.2]}
     payload.update(overrides)
     return SimpleNamespace(data=json.dumps(payload))
@@ -376,12 +376,30 @@ def test_failed_servo_zero_blocks_both_moves_before_worker_and_stays_latched(rel
         assert d.can._target is None and len(d.can._bus.sent) == 1
 
 
+@pytest.mark.parametrize("bundled", [False, True])
+def test_default_gate_accepts_only_the_actual_core_navi_source(bundled):
+    from pathlib import Path
+    import yaml
+
+    d = device()
+    if bundled:
+        d.config.update(yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yaml").read_text()))
+    d.servo = BunkerServo(d)
+    start(d)
+    for unbound in ("navi", "mcp__actucore__navi_head", "other"):
+        d.servo.on_command(command(source=unbound, priority=999))
+        assert not d.can.targets
+    assert d.servo.dispatch("info", {})["accepted_sources"] == ["mcp__actucore__navi"]
+    d.servo.on_command(command(source="mcp__actucore__navi"))
+    assert len(d.can.targets) == 1
+
+
 def test_configured_competing_velocity_sources_are_arbitrated(capsys):
     d = device()
     d.config["bunker_servo_sources"] = ["navi", "pendant"]
     d.servo = BunkerServo(d)
     start(d)
-    d.servo.on_command(command())
+    d.servo.on_command(command(source="navi"))
     d.servo.on_command(command(source="pendant", priority=10, values=[0.] * 6))
     assert d.can.targets[-1][:2] == (0, 0)
     for seq in (3, 4):

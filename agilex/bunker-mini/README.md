@@ -101,7 +101,7 @@ permission defaults to enabled and can be disabled with
    实测偏航速度、车身包络与最小有效速度均未知，不能据此确认避障净距或实际停稳。
 3. 取得现场运动授权且底盘已在 CAN 模式后才启动。伺服不会切换控制权。
    `running` 表示已订阅，后续有效帧会控制底盘。驱动按序号与优先级仲裁，
-   默认只接受 `mcp__actucore__navi` 及旧版 `navi`。已核实的手动控制端若共用此话题，
+   默认只接受 `mcp__actucore__navi`。如需接入已核实的其他来源（包括简写 `navi`），
    须在 `config.yaml` 的 `bunker_servo_sources` 中列出其来源名，重启后核对
    `info.accepted_sources`。来源名仅用于路由，不代替设备授权。优先级较高的有效帧可接管。
    先拒绝坐标、单位冲突和原始越界，

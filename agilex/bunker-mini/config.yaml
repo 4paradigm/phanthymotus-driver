@@ -7,7 +7,7 @@ max_angular_deg_s: 60
 # 注册 Navi 底盘伺服。此项不授予 CAN 控制权，也不自动启动。
 bunker_servo_enabled: true
 # 仅允许已核实的底盘速度源，共用话题时按消息优先级仲裁。
-bunker_servo_sources: [mcp__actucore__navi, navi]
+bunker_servo_sources: [mcp__actucore__navi]
 # Wheel odometry source.
 #
 # "can311" uses the documented 0x311 left/right track counters. Some Mini 2.0

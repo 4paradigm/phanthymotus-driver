@@ -9,7 +9,7 @@ from common.control import ControlSink, parse_descriptor
 from common.vendor_runtime import tool
 
 WATCHDOG_MS = 300
-DEFAULT_SOURCES = ["mcp__actucore__navi", "navi"]
+DEFAULT_SOURCES = ["mcp__actucore__navi"]
 
 
 def _control_topic(args):
