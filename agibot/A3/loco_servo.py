@@ -73,12 +73,5 @@ class LegVelocityFeedback:
 
 
 def build_preview(nodes):
-    def subscribe(topic, receive):
-        # Use A3's Core facade. In production the loopback domain is in a child
-        # process. The robot-domain executor must never subscribe to Navi.
-        handle = nodes.core.create_subscription(
-            nodes._String, topic, lambda msg: receive(msg.data), 1, on_lost=lambda: receive(None))
-        return lambda: nodes.core.destroy_subscription(handle)
-
-    return NaviPreview("智元远征 A3 Ultra", subscribe=subscribe, feedback=nodes.leg_velocity.read,
+    return NaviPreview("智元远征 A3 Ultra", subscribe=nodes.subscribe_core_text, feedback=nodes.leg_velocity.read,
                        lateral=True, footprint=dict(FOOTPRINT))

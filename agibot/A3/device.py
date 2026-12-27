@@ -1881,6 +1881,12 @@ class A3Nodes:
                     "prebuilt (ros2_plugin_proto_aarch64) to publish wrapper commands")
         return self._wrapper_msg_type
 
+    def subscribe_core_text(self, topic, receive):
+        """Read the newest input on the Core domain and report bridge loss."""
+        handle = self.core.create_subscription(
+            self._String, topic, lambda msg: receive(msg.data), 1, on_lost=lambda: receive(None))
+        return lambda: self.core.destroy_subscription(handle)
+
     def _on_loco_odometry(self, msg):
         now_ns = self.robot.get_clock().now().nanoseconds
         self.loco_odometry = LocoOdometry.from_odometry(msg, now_ns)
@@ -2772,6 +2778,10 @@ def _relay_status():
             status = json.load(handle)
         if not isinstance(status, dict) or not isinstance(status.get("streams", {}), dict):
             return None
+        # Older relays can report counters and preview settings without a
+        # heartbeat. Keep those diagnostics; _relay_health still requires a time.
+        if "timestamp" not in status:
+            return status
         stamp = status.get("timestamp")
         return status if type(stamp) in (int, float) and math.isfinite(stamp) else None
     except (OSError, ValueError, OverflowError, RecursionError):

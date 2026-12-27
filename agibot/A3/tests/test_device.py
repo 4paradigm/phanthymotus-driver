@@ -7212,6 +7212,37 @@ class ExtCameraTests(unittest.TestCase):
             nodes._jazzy_relay = previous_relay
             self.card._relay_error = None
 
+    def test_legacy_relay_preserves_counters_without_heartbeat_or_cached_freshness(self):
+        status = Path(self._temp.name) / "status.json"
+        stream = "chest_front_d457_rgb"
+        mtime_ns = 1_700_000_000_000_000_000
+        timestamp = time.time()
+        with patch.object(self.card.nodes, "_jazzy_relay", True), patch.dict(os.environ, {
+            "A3_RELAY_CONTROL_FILE": str(status.with_name("active_streams")),
+            "A3_RELAY_STATUS_FILE": str(status),
+        }):
+            self._configure("card-a", stream)
+            self.card.dispatch("start", {"instance_id": "card-a"})
+            for emitted, alive in ((1, True), (2, False), (3, False), (4, True), (5, True)):
+                payload = {"streams": {stream: {"emitted": emitted, "failures": 1}},
+                           "preview": {"max_fps": 9.0}}
+                if alive:
+                    payload["timestamp"] = timestamp
+                status.write_bytes(json.dumps(payload).encode().ljust(256))
+                os.utime(status, ns=(mtime_ns, mtime_ns))
+                self.assertEqual((status.stat().st_size, status.stat().st_mtime_ns), (256, mtime_ns))
+                info = self.card.dispatch("info", {"instance_id": "card-a"})
+                self.assertEqual(alive, info["relay_alive"])
+                self.assertEqual(emitted, info["relay_emitted"])
+                self.assertEqual(1, info["relay_failures"])
+                self.assertEqual(9.0, info["fps"])
+                if not alive:
+                    self.assertEqual("error", info["state"])
+                    self.assertIn("心跳超时", info["error"])
+            for invalid in (None, True, "unknown", float("inf"), float("nan")):
+                status.write_text(json.dumps({"timestamp": invalid}), encoding="utf-8")
+                self.assertIsNone(device._relay_status())
+
     def test_relay_heartbeat_rewrites_with_identical_mtime_and_size(self):
         status = Path(self._temp.name) / "status.json"
         mtime_ns = 1_700_000_000_000_000_000

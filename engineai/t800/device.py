@@ -1628,6 +1628,12 @@ class OdometerPlugin:
         self._latest: dict | None = None
         self._updated: float | None = None
         self._baseline: dict | None = None
+        # The dashboard follows sensor time. The read-only Navi comparison
+        # also needs host-clock checks, without changing the dashboard's state.
+        preview = config.get("plugins", {}).get("loco_servo", {})
+        self._preview_enabled = isinstance(preview, dict) and preview.get("enabled", True) is True
+        self._velocity_baseline: dict | None = None
+        self._velocity_rejection: str | None = None
         self._distance_total_m = 0.0
         self._trip_distance_m = 0.0
         self._stationary: bool | None = None
@@ -1701,7 +1707,7 @@ class OdometerPlugin:
                 "data_state": self._snapshot().get("state"),
             }
         if action in ("odometer", "status"):
-            return self.status_snapshot()
+            return self._snapshot()
         if action == "reset_trip":
             with self._lock:
                 self._trip_distance_m = 0.0
@@ -1718,19 +1724,36 @@ class OdometerPlugin:
             return {"state": "idle"}
         return {"error": f"unknown odometer action: {action}"}
 
-    def status_snapshot(self) -> dict:
-        """Read one cached Odin2 sample and its comparison metadata, even before first data."""
+    def velocity_snapshot(self) -> dict:
+        """Read one cached velocity comparison, independent of the dashboard pose."""
+        with self._lock:
+            point = self._velocity_baseline
+            rejection = self._velocity_rejection
+        topics = self._config.get("topics", {})
+        expected = topics.get("odometry_child_frame_id", "base_link")
+        if not isinstance(expected, str) or not expected or any(c.isspace() for c in expected):
+            expected = None
+        result = {
+            "source_topic": str(topics.get("odometry", "")),
+            "expected_child_frame_id": expected,
+            "timeout_sec": self._timeout,
+            "last_rejection": rejection,
+        }
+        if rejection or point is None:
+            return {**result, "state": "no_data"}
         control = self._config.get("control", {})
         limits = {}
         for axis, key in (("x", "max_vx"), ("y", "max_vy"), ("yaw", "max_vyaw")):
             limit = control.get(key)
             if type(limit) in (int, float) and math.isfinite(limit) and limit > 0:
                 limits[axis] = limit
+        age = max(0.0, time.monotonic() - point["received_at"])
         return {
-            **self._snapshot(),
-            "source_topic": str(self._config.get("topics", {}).get("odometry", "")),
-            "timeout_sec": self._timeout,
-            "control_limits": limits,
+            **result, "state": "running", "control_limits": limits,
+            "frame_id": point["frame_id"], "child_frame_id": point["child_frame_id"],
+            "source_timestamp_ms": int(point["source_stamp"] * 1000), "timestamp_ms": _now_ms(),
+            "age_sec": round(age, 3), "stale": age > self._timeout,
+            "velocity": {"x": point["linear"][0], "y": point["linear"][1], "yaw": point["yaw_rate"]},
         }
 
     def _record_invalid(self, reason: str) -> None:
@@ -1738,6 +1761,24 @@ class OdometerPlugin:
             self._received_count += 1
             self._invalid_count += 1
             self._last_rejection = reason
+            self._velocity_rejection = reason
+
+    def _odometry_delta(self, baseline, point):
+        """Use the same frame, ordering and jump checks for either baseline."""
+        if baseline is None:
+            return 0.0, None
+        if point["frame_id"] != baseline["frame_id"]:
+            return 0.0, "frame_changed"
+        if point["source_stamp"] is not None and baseline["source_stamp"] is not None:
+            delta_time = point["source_stamp"] - baseline["source_stamp"]
+            if delta_time <= 0:
+                return 0.0, "timestamp_not_increasing"
+        else:
+            delta_time = point["received_at"] - baseline["received_at"]
+        delta = math.hypot(point["x"] - baseline["x"], point["y"] - baseline["y"])
+        if delta > self._max_speed * max(0.0, delta_time) + self._jump_tolerance:
+            return 0.0, "position_jump"
+        return delta, None
 
     def _on_odometry(self, msg) -> None:
         received_at = time.monotonic()
@@ -1789,67 +1830,55 @@ class OdometerPlugin:
         frame_id = str(getattr(header, "frame_id", ""))
         child_frame_id = str(getattr(msg, "child_frame_id", ""))
         stamp = getattr(header, "stamp", None)
-        if stamp is not None and (
+        invalid_stamp = stamp is not None and (
             type(getattr(stamp, "sec", None)) is not int
             or type(getattr(stamp, "nanosec", None)) is not int
             or not 0 <= stamp.nanosec < 1_000_000_000
-        ):
-            self._record_invalid("invalid_timestamp")
-            return
+        )
         source_stamp = _ros_stamp_seconds(header)
-        # Reject before touching the pose or timestamp baseline. Waiting for
-        # wall time to catch up must never make this packet valid.
-        if source_stamp is not None and source_stamp > received_wall:
-            self._record_invalid("future_stamp")
-            return
         source_timestamp_ms = None if source_stamp is None else int(source_stamp * 1000.0)
+        point = {
+            "x": position[0], "y": position[1], "frame_id": frame_id, "child_frame_id": child_frame_id,
+            "source_stamp": source_stamp, "received_at": received_at, "linear": linear, "yaw_rate": angular[2],
+        }
 
         with self._lock:
             self._received_count += 1
             baseline = self._baseline
-            jump_rejected = False
-            baseline_reset = baseline is None
-            if baseline is None:
-                # The first valid sample supersedes any rejected startup packets.
-                self._last_rejection = None
+            delta, reason = self._odometry_delta(baseline, point)
+            if self._preview_enabled:
+                # Fix validity at arrival. Neither waiting for wall time nor
+                # an out-of-order dashboard sample can revive a rejected frame.
+                if invalid_stamp:
+                    self._velocity_rejection = "invalid_timestamp"
+                elif source_stamp is None:
+                    self._velocity_rejection = "missing_stamp"
+                elif source_stamp > received_wall:
+                    self._velocity_rejection = "future_stamp"
+                else:
+                    if self._velocity_baseline is baseline:
+                        self._velocity_rejection = reason
+                    else:
+                        _, self._velocity_rejection = self._odometry_delta(self._velocity_baseline, point)
+                    if self._velocity_rejection != "timestamp_not_increasing":
+                        self._velocity_baseline = point
 
-            if baseline is not None and frame_id != baseline["frame_id"]:
+            jump_rejected = reason == "position_jump"
+            baseline_reset = baseline is None or reason is not None
+            if reason == "frame_changed":
                 self._frame_reset_count += 1
-                self._last_rejection = "frame_changed"
-                baseline_reset = True
-            elif (
-                baseline is not None
-                and source_stamp is not None
-                and baseline["source_stamp"] is not None
-                and source_stamp <= baseline["source_stamp"]
-            ):
+            elif reason == "timestamp_not_increasing":
                 self._timestamp_rejected_count += 1
-                self._last_rejection = "timestamp_not_increasing"
+                self._last_rejection = reason
                 return
+            elif jump_rejected:
+                self._jump_rejected_count += 1
             elif baseline is not None:
-                delta = math.hypot(position[0] - baseline["x"], position[1] - baseline["y"])
-                if source_stamp is not None and baseline["source_stamp"] is not None:
-                    delta_time = source_stamp - baseline["source_stamp"]
-                else:
-                    delta_time = received_at - baseline["received_at"]
-                maximum_delta = self._max_speed * max(0.0, delta_time) + self._jump_tolerance
-                if delta > maximum_delta:
-                    self._jump_rejected_count += 1
-                    self._last_rejection = "position_jump"
-                    jump_rejected = True
-                    baseline_reset = True
-                else:
-                    self._distance_total_m += delta
-                    self._trip_distance_m += delta
-                    self._last_rejection = None
-
-            self._baseline = {
-                "x": position[0],
-                "y": position[1],
-                "frame_id": frame_id,
-                "source_stamp": source_stamp,
-                "received_at": received_at,
-            }
+                self._distance_total_m += delta
+                self._trip_distance_m += delta
+            if baseline is not None:
+                self._last_rejection = reason
+            self._baseline = point
 
             if baseline_reset or self._visual_origin is None:
                 self._reset_visual_locked(position[0], position[1], yaw)
@@ -2083,11 +2112,10 @@ def navi_feedback(odometer: OdometerPlugin | None, state: StatePlugin | None) ->
     }
     if odometer is None:
         return {**result, "reason": "odometer_unavailable"}
-    sample = odometer.status_snapshot()
+    sample = odometer.velocity_snapshot()
     result["source_topic"] = sample["source_topic"]
     result["timeout_sec"] = sample["timeout_sec"]
-    # The dashboard retains the previous valid pose when it rejects an input.
-    # Do not expose that cached twist as the latest Navi measurement.
+    result["expected_child_frame_id"] = sample["expected_child_frame_id"]
     if sample["last_rejection"]:
         return {**result, "reason": sample["last_rejection"]}
     if sample["state"] == "no_data":
@@ -2095,11 +2123,7 @@ def navi_feedback(odometer: OdometerPlugin | None, state: StatePlugin | None) ->
 
     stamp = sample["source_timestamp_ms"]
     age = sample["timestamp_ms"] - stamp if stamp is not None else None
-    values = {
-        "x": sample["linear_velocity_m_s"]["x"],
-        "y": sample["linear_velocity_m_s"]["y"],
-        "yaw": sample["angular_velocity_rad_s"]["z"],
-    }
+    values = sample["velocity"]
     result.update(
         frame_id=sample["frame_id"], child_frame_id=sample["child_frame_id"],
         source_timestamp_ms=stamp, source_age_ms=age, receive_age_sec=sample["age_sec"],
@@ -2107,7 +2131,7 @@ def navi_feedback(odometer: OdometerPlugin | None, state: StatePlugin | None) ->
     )
     if sample["frame_id"] and sample["frame_id"] == sample["child_frame_id"]:
         return {**result, "reason": "frame_conflict"}
-    if not sample["frame_id"].strip() or sample["child_frame_id"] != "base_link":
+    if not sample["frame_id"].strip() or sample["child_frame_id"] != sample["expected_child_frame_id"]:
         return {**result, "reason": "unverified_frame"}
     if age is None or age < 0:
         return {**result, "reason": "missing_stamp" if age is None else "future_stamp"}

@@ -324,8 +324,8 @@ tsched 延迟上限（见 `deploy/service.yml`）。
 
 1. 在画布搜索 `loco_servo`，把 Navi 的 `cmd`（端口 0，`control/velocity`）接到唯一输入。请勿连接头部端口 `head_cmd`。随包 `config.yaml` 和缺少该项的旧挂载默认注册。若在 `CONFIG_PATH` 指定的配置中将 `plugins.loco_servo.enabled` 设为布尔值 `false`，下次加载驱动时隐藏此卡。
 2. 启动画布后，卡片在 Core 域（默认 42）订阅速度流。无接线或多路输入时启动失败。运行时查 `info`，确认 `dry_run=true`、`physical_output=false`。有效帧使 `accepted` 增加，`preview` 按前向、横向、升降、横滚、俯仰、偏航排列，前三项为 m/s，后三项为 rad/s。只有前向、横向和偏航可非零。限步和上限只用于联调，未声明未经核实的车身外廓。
-3. 对照 `feedback.velocity` 的 `x`、`y`、`yaw` 和 `units`。数据取自已有 `odometer` 在本体域（默认 69）接收的 Odin2 `nav_msgs/Odometry`，默认话题 `/manifold/ODIN2/device0/odometry`。仅使用 `child_frame_id=base_link` 的机身坐标分量。查 `source_age_ms` 和 `receive_age_sec` 区分采样延迟与断流。超时沿用里程计配置，默认 1 秒。运动模式 `motion_task` 取自已启用的状态卡，缺失或过期显示 `null`。
-4. 里程计关闭、反馈过期、时间或坐标异常时，`feedback.available=false`，三轴显示 `null`，原因在 `feedback.reason`。接收时若采样时间晚于容器时钟，里程计丢弃该帧并报 `future_stamp`，等到下一帧有效测量才恢复。若有 `raw_velocity`，它仅供排查原始样本。不会用指令或手柄估算补值。`outside_control_limits` 列出超过 `control_limits` 的实测轴，仅与驱动配置上限对照。反馈可用不代表控制权、急停或实际停稳已经确认。
+3. 对照 `feedback.velocity` 的 `x`、`y`、`yaw` 和 `units`。数据取自已有 `odometer` 在本体域（默认 69）接收的 Odin2 `nav_msgs/Odometry`，默认话题 `/manifold/ODIN2/device0/odometry`。先核对 `source_topic`、`child_frame_id` 和 `expected_child_frame_id`。期望值由 `config.yaml` 的 `topics.odometry_child_frame_id` 指定，缺项沿用 `base_link`。仅当现场已核实该子坐标系的原点和轴向均与机体一致，才可填写实际名称，下次加载驱动时生效。必须逐字匹配，不推断别名或转换坐标。查 `source_age_ms` 和 `receive_age_sec` 区分采样延迟与断流。超时沿用里程计配置，默认 1 秒。运动模式 `motion_task` 取自已启用的状态卡，缺失或过期显示 `null`。
+4. 里程计关闭、反馈过期、时间或坐标异常时，`feedback.available=false`，三轴显示 `null`，原因在 `feedback.reason`。接收时若采样时间晚于容器时钟，预览报 `future_stamp`，等待新的有效测量。原里程计继续按传感器时间累计里程和绘制轨迹，时钟异常时两者显示可能不同。若有 `raw_velocity`，它仅供排查原始样本。不会用指令或手柄估算补值。`outside_control_limits` 列出超过 `control_limits` 的实测轴，仅与驱动配置上限对照。反馈可用不代表控制权、急停或实际停稳已经确认。
 5. 核对全零帧、单轴归零和断流时的预览，再用 `pause` 暂停、`resume` 等待新帧、`stop` 取消订阅。被拒绝的帧会增加 `rejected`，可在顶层 `reason` 查原因。此卡不能执行运动、停车或切换模式，启动时请求 `dry_run=false` 将被拒绝。上述检查仅经离线模拟与隔离回环验证，未在真机测试。
 
 ## PICO 双臂遥操

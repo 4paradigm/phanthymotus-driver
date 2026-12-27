@@ -237,6 +237,17 @@ def test_bad_odometry_is_not_zero_or_standstill(odometry, fields, status):
             assert axis["value"] is None
 
 
+def test_identical_odometry_stamp_does_not_refresh_age(odometry):
+    receive, _ = odometry
+    with patch("agibot.A3.loco_servo.time") as clock:
+        clock.monotonic.return_value = 10.
+        assert receive()["status"] == "fresh"
+        clock.monotonic.return_value = 10.5
+        duplicate = receive()
+        assert duplicate["status"] == "stale" and duplicate["age_ms"] == 550
+        assert receive(stamp_ns=1_960_000_000)["status"] == "fresh"
+
+
 def test_replayed_or_conflicting_feedback_does_not_become_fresh(odometry):
     receive, _ = odometry
     assert receive()["status"] == "fresh"

@@ -2,7 +2,7 @@
 import json
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from common.control.navi_preview import NaviPreview, ros_subscription
 
@@ -24,12 +24,12 @@ class SubscriptionTests(unittest.TestCase):
                 raise RuntimeError("wake failed after registration")
             return outcome == "accepted" or None
 
-        executor = Mock(add_node=add, remove_node=self.nodes.remove, get_nodes=lambda: self.nodes)
+        self.executor = Mock(add_node=add, remove_node=self.nodes.remove, get_nodes=lambda: self.nodes)
         with patch.dict("sys.modules", {
             "rclpy.node": Mock(Node=Mock(return_value=self.node)),
             "rclpy.qos": Mock(), "std_msgs.msg": Mock(),
         }):
-            return ros_subscription(executor)(TOPIC, Mock())
+            return ros_subscription(self.executor)(TOPIC, Mock())
 
     def test_failed_or_incomplete_registration_never_leaks_a_node(self):
         for outcome in ("refuse", "missing", "wake_error"):
@@ -47,6 +47,85 @@ class SubscriptionTests(unittest.TestCase):
                 close()
                 self.assertEqual([], self.nodes)
                 self.node.destroy_node.assert_called_once_with()
+
+    def test_failed_registration_keeps_unconfirmed_cleanup_isolated(self):
+        nodes = []
+        node = Mock()
+        node.destroy_node.side_effect = [RuntimeError(), None]
+
+        def fail_after_insert(value):
+            nodes.append(value)
+            raise RuntimeError("wake failed")
+
+        executor = Mock(add_node=fail_after_insert, remove_node=nodes.remove, get_nodes=lambda: nodes)
+        subscribe = Mock(wraps=ros_subscription(executor))
+        card = NaviPreview("test", subscribe=subscribe, feedback=dict)
+        with patch.dict("sys.modules", {
+            "rclpy.node": Mock(Node=Mock(return_value=node)),
+            "rclpy.qos": Mock(), "std_msgs.msg": Mock(),
+        }):
+            for _ in range(2):
+                self.assertEqual("error", card.dispatch("start", {"input_topic": TOPIC})["state"])
+        subscribe.assert_called_once()
+        self.assertEqual([], nodes)
+        self.assertEqual("error", card.dispatch("info", {})["state"])
+        self.assertEqual("idle", card.dispatch("stop", {})["state"])
+        self.assertEqual(2, node.destroy_node.call_count)
+
+    def test_remove_wake_error_after_detach_releases_the_handle(self):
+        close = self.connect("accepted")
+
+        def remove(node):
+            self.nodes.remove(node)
+            raise RuntimeError("executor wake failed")
+
+        self.executor.remove_node = remove
+        second_close = Mock()
+        card = NaviPreview("test", subscribe=Mock(side_effect=[close, second_close]), feedback=dict)
+        self.assertEqual("ready", card.dispatch("start", {"input_topic": TOPIC})["state"])
+        self.assertEqual("idle", card.dispatch("stop", {})["state"])
+        self.assertEqual([], self.nodes)
+        self.node.destroy_node.assert_called_once_with()
+        self.assertEqual("ready", card.dispatch("start", {"input_topic": "/other"})["state"])
+        card.stop()
+        second_close.assert_called_once_with()
+        self.node.destroy_node.assert_called_once_with()
+
+    def test_destroy_wake_error_requires_proof_from_the_node_handle(self):
+        class InvalidHandle(Exception):
+            pass
+
+        close = self.connect("accepted")
+        self.node.handle = MagicMock()
+        self.node.destroy_node.side_effect = RuntimeError("already destroyed")
+        with patch.dict("sys.modules", {"rclpy.exceptions": Mock(InvalidHandle=InvalidHandle)}):
+            with self.assertRaises(RuntimeError):
+                close()  # The error text alone is no proof.
+            self.node.handle.__enter__.side_effect = InvalidHandle()
+            close()
+        self.assertEqual([], self.nodes)
+
+    def test_retry_does_not_repeat_completed_teardown_steps(self):
+        close = self.connect("accepted")
+        self.node.destroy_node.side_effect = [False, None]
+        with self.assertRaises(RuntimeError):
+            close()
+        self.assertEqual([], self.nodes)
+        close()
+        self.assertEqual(2, self.node.destroy_node.call_count)
+
+        close = self.connect("accepted")
+        self.executor.remove_node = Mock(side_effect=RuntimeError("still registered"))
+        with self.assertRaises(RuntimeError):
+            close()
+        self.assertEqual([self.node], self.nodes)
+        self.executor.remove_node = Mock(return_value=None)
+        with self.assertRaises(RuntimeError):  # No exception, but still registered.
+            close()
+        self.executor.remove_node = self.nodes.remove
+        close()
+        self.assertEqual([], self.nodes)
+        self.node.destroy_node.assert_called_once_with()
 
 
 class PreviewTests(unittest.TestCase):
@@ -187,6 +266,46 @@ class PreviewTests(unittest.TestCase):
             self.listen.assert_called_once()
         self.assertEqual("idle", self.card.dispatch("stop", {})["state"])
         self.assertEqual(3, close.call_count)
+        close.side_effect = None
+        self.start()
+        close.return_value = False
+        self.assertIn("1/3", self.card.dispatch("stop", {})["message"])
+
+    def test_unconfirmed_close_is_bounded_and_blocks_all_new_subscriptions(self):
+        self.start()
+        self.receive(self.frame())
+        close = self.listen.return_value
+        close.side_effect = RuntimeError("already destroyed")
+        for attempt in (1, 2, 3):
+            failure = self.card.dispatch("stop", {})
+            self.assertIn(f"{attempt}/3", failure["message"])
+            self.assertEqual("error", failure["state"])
+            self.assertEqual(attempt < 3, "stop" in failure["message"])
+            self.receive(self.frame(2))
+            info = self.info()
+            self.assertEqual("error", info["state"])
+            self.assertEqual(failure["message"], info["reason"])
+            self.assertFalse(info["topic_in"])
+            self.assertFalse(any(info["preview"]))
+            self.assertEqual(1, info["accepted"])
+        self.assertIn("重启驱动", failure["message"])
+        for action in ("stop", "start", "pause", "resume", "stop"):
+            blocked = self.card.dispatch(action, {"input_topic": "/other"})
+            self.assertEqual(failure, blocked)
+        self.card.stop()
+        self.listen.assert_called_once()
+        self.assertEqual(3, close.call_count)
+
+    def test_lost_handshake_also_limits_cleanup_and_blocks_rewiring(self):
+        close = Mock(return_value=False)
+        self.listen.side_effect = lambda topic, receive: (receive(None), close)[1]
+        self.assertEqual("error", self.card.dispatch("start", {"input_topic": TOPIC})["state"])
+        for _ in range(5):
+            self.assertEqual("error", self.card.dispatch("stop", {})["state"])
+        self.assertEqual(3, close.call_count)
+        self.assertIn("重启驱动", self.info()["reason"])
+        self.assertEqual("error", self.card.dispatch("start", {"input_topic": TOPIC})["state"])
+        self.listen.assert_called_once()
 
     def test_lost_during_subscription_handshake(self):
         close = Mock()

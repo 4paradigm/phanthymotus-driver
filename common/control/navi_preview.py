@@ -9,6 +9,46 @@ import time
 from . import ControlSink, SCHEMA
 
 _ZERO = (0.0,) * 6
+_MAX_CLOSE_ATTEMPTS = 3
+
+
+class _RollbackFailed(RuntimeError):
+    """Registration failed and cleanup still owns the subscription."""
+
+    def __init__(self, close):
+        super().__init__("Core subscription rollback failed")
+        self.close = close
+
+
+def _detach_node(executor, node, members):
+    # A wake can fail after removal. If the executor exposes its membership,
+    # check it even when remove_node returned normally.
+    try:
+        removed = executor.remove_node(node)
+    except Exception:
+        if not callable(members) or node in members():
+            raise
+        return
+    retained = node in members() if callable(members) else removed is False
+    if retained:
+        raise RuntimeError("Core executor retained subscription")
+
+
+def _node_destroyed(node):
+    # destroy_node can raise from its final executor wake, after destroying
+    # the node. Only the actual node handle can confirm this on an exception.
+    try:
+        from rclpy.exceptions import InvalidHandle
+    except ImportError:
+        return False
+    try:
+        with node.handle:
+            pass
+    except InvalidHandle:
+        return True
+    except Exception:
+        return False
+    return False
 
 
 def ros_subscription(executor, context=None):
@@ -23,27 +63,38 @@ def ros_subscription(executor, context=None):
         ctx = context if context is not None else getattr(executor, "context", None)
         members = getattr(executor, "get_nodes", None)
         node = Node(f"navi_preview_{id(receive)}", context=ctx)
+        detached, destroyed = True, False
+
+        def close():
+            nonlocal detached, destroyed
+            # Retry only unfinished steps, never double-destroy a node.
+            try:
+                if not detached:
+                    _detach_node(executor, node, members)
+                    detached = True
+            finally:
+                if not destroyed:
+                    try:
+                        if node.destroy_node() is False:
+                            raise RuntimeError("Core node destruction refused")
+                    except Exception:
+                        if not _node_destroyed(node):
+                            raise
+                    destroyed = True
+
         try:
             qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
             node.create_subscription(String, topic, lambda msg: receive(msg.data), qos)
+            detached = False  # add_node may raise after insertion.
             accepted = executor.add_node(node)
             if accepted is False or (callable(members) and node not in members()):
                 raise RuntimeError("Core executor refused subscription")
         except Exception:
-            # add_node can fail while waking the executor, after insertion
-            # but before node.executor has been set.
             try:
-                if callable(members) and node in members():
-                    executor.remove_node(node)
-            finally:
-                node.destroy_node()
+                close()
+            except Exception as exc:
+                raise _RollbackFailed(close) from exc
             raise
-
-        def close():
-            try:
-                executor.remove_node(node)
-            finally:
-                node.destroy_node()
         return close
     return subscribe
 
@@ -102,6 +153,7 @@ class NaviPreview:
         self._session = self._close = self._sink = None
         self._closed = False
         self._lost = False
+        self._close_attempts = 0
         self._paused = False
         self._topic = self._reason = ""
         self._preview = _ZERO
@@ -156,6 +208,8 @@ class NaviPreview:
                 return _error("驱动正在关闭")
             if not isinstance(args, dict) or args.get("dry_run", True) is not True:
                 return _error("仅支持只读预览")
+            if self._close_attempts and action in ("start", "pause", "resume"):
+                return _error(self._reason)
             if action == "start":
                 return self._connect(_topic(args))
             if action in ("pause", "resume"):
@@ -206,6 +260,8 @@ class NaviPreview:
             close = self._subscribe(topic, receive)
             if not callable(close):
                 raise TypeError("subscription requires cleanup")
+        except _RollbackFailed as exc:
+            return self._cleanup_failed(exc.close, exc.__cause__)
         except Exception as exc:
             return _error(f"订阅失败（{type(exc).__name__}）")
         with self._lock:
@@ -223,24 +279,38 @@ class NaviPreview:
             return result
         return _error("初始化期间订阅断开")
 
+    def _cleanup_failed(self, close, exc):
+        with self._lock:
+            self._close = close
+            self._lost = True
+            self._close_attempts += 1
+            hint = ("请再次执行停止预览（stop）" if self._close_attempts < _MAX_CLOSE_ATTEMPTS
+                    else "已停止重试并禁止重新接线，请确认安全且获授权后重启驱动")
+            self._reason = (f"订阅清理未确认（{type(exc).__name__}，"
+                            f"{self._close_attempts}/{_MAX_CLOSE_ATTEMPTS}），{hint}")
+            return _error(self._reason)
+
     def _disconnect(self):
         with self._lock:
+            if self._close_attempts >= _MAX_CLOSE_ATTEMPTS:
+                return _error(self._reason)
             close = self._close
             self._session = self._sink = None
             self._topic = ""
             self._paused = False
             self._preview = _ZERO
             self._lost = close is not None
+            if close is not None:
+                self._reason = "正在清理旧订阅"
         if close is not None:
             try:
                 if close() is False:
                     raise RuntimeError("subscription close refused")
             except Exception as exc:
-                with self._lock:
-                    self._reason = f"订阅清理失败（{type(exc).__name__}）"
-                    return _error(self._reason)
+                return self._cleanup_failed(close, exc)
         with self._lock:
             self._close = None
+            self._close_attempts = 0
             self._lost = False
             self._reason = ""
             return self._summary()

@@ -471,13 +471,15 @@ class DevicePluginContractTests(unittest.TestCase):
             mock.patch.object(state, "dispatch", wraps=state.dispatch) as state_dispatch,
             mock.patch.object(odom, "dispatch", wraps=odom.dispatch) as odom_dispatch,
             mock.patch.object(state, "_snapshot", wraps=state._snapshot) as motion_read,
-            mock.patch.object(odom, "_snapshot", wraps=odom._snapshot) as odom_read,
+            mock.patch.object(odom, "velocity_snapshot", wraps=odom.velocity_snapshot) as odom_read,
+            mock.patch.object(odom, "_snapshot", wraps=odom._snapshot) as dashboard_read,
         ):
             feedback = bundle.dispatch("loco_servo", {"action": "info"})["feedback"]
             self.assertEqual("passive", feedback["motion_task"])
             self.assertEqual(0.1, feedback["velocity"]["x"])
             motion_read.assert_called_once_with("motion_state")
             odom_read.assert_called_once_with()
+            dashboard_read.assert_not_called()
             self.assertEqual([], state_dispatch.call_args_list + odom_dispatch.call_args_list)
 
         state._updated["motion_state"] = time.monotonic() - 60.0
@@ -502,7 +504,7 @@ class DevicePluginContractTests(unittest.TestCase):
     def test_navi_preview_needs_only_public_odometer_status(self):
         config = dict(CONFIG, plugins={"odometer": {"source_timeout_sec": 0.25}})
         odom = self.device.OdometerPlugin(config, "robot", self.ros)
-        public = types.SimpleNamespace(status_snapshot=odom.status_snapshot)
+        public = types.SimpleNamespace(velocity_snapshot=odom.velocity_snapshot)
         empty = self.device.navi_feedback(public, None)
         self.assertEqual("no_data", empty["reason"])
         self.assertEqual(CONFIG["topics"]["odometry"], empty["source_topic"])
@@ -544,8 +546,8 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertEqual("stale", self.device.navi_feedback(odom, None)["reason"])
         odom._on_odometry(odometry_message(stamp=time.time() - 0.1))
         self.assertTrue(self.device.navi_feedback(odom, None)["available"])
-        odom._updated = time.monotonic() - 2
-        self.assertEqual("stale", self.device.navi_feedback(odom, None)["reason"])
+        with mock.patch.object(self.device.time, "monotonic", return_value=time.monotonic() + 2):
+            self.assertEqual("stale", self.device.navi_feedback(odom, None)["reason"])
 
     def test_navi_preview_rejects_conflicting_frames_and_malformed_source_clock(self):
         odom = self.device.OdometerPlugin(CONFIG, "robot", self.ros)
@@ -556,6 +558,56 @@ class DevicePluginContractTests(unittest.TestCase):
             sample.header.stamp.nanosec = nanos
             odom._on_odometry(sample)
             self.assertEqual("invalid_timestamp", self.device.navi_feedback(odom, None)["reason"])
+
+    def test_odometer_retains_pose_and_trip_when_preview_rejects_sensor_clock_lead(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled), mock.patch.object(self.device, "time") as clock:
+                now = 1_700_000_000.0
+                config = dict(CONFIG, plugins={"loco_servo": {"enabled": enabled}})
+                odom = self.device.OdometerPlugin(config, "robot", self.ros)
+                for elapsed in (0, 0.1):
+                    clock.time.return_value = now + elapsed
+                    clock.monotonic.return_value = 40.0 + elapsed
+                    odom._on_odometry(odometry_message(stamp=now + elapsed + 0.003, x=elapsed,
+                                                        linear=(0.1, 0, 0)))
+                    status = odom.dispatch("status", {})
+                    self.assertEqual("running", status["state"])
+                    self.assertEqual(elapsed, status["position_m"]["x"])
+                    self.assertEqual(elapsed, status["trip_distance_m"])
+                    self.assertEqual(elapsed, status["trajectory_position_m"]["x"])
+                    if enabled:
+                        feedback = self.device.navi_feedback(odom, None)
+                        self.assertFalse(feedback["available"])
+                        self.assertEqual("future_stamp", feedback["reason"])
+                self.assertEqual(2, status["sample_count"]["valid"])
+                self.assertEqual(0, status["sample_count"]["invalid"])
+                self.assertEqual(5, status["trajectory_point_count"])  # 0 through 0.1 m, spaced 0.025 m
+
+    def test_navi_preview_requires_one_explicit_exact_body_frame(self):
+        for expected, child, available in (
+            ("base_link", "base", False),
+            ("base_link", "device0/base_link", False),
+            ("device0/base_link", "device0/base_link", True),
+            ("device0/base_link", "base_link", False),
+            ("base", "base", True),
+            ("", "", False), (None, "base_link", False), (False, "base_link", False),
+            (" base_link", " base_link", False), (["base_link"], "base_link", False),
+        ):
+            with self.subTest(expected=expected, child=child):
+                topics = dict(CONFIG["topics"], odometry_child_frame_id=expected)
+                odom = self.device.OdometerPlugin(dict(CONFIG, topics=topics), "robot", self.ros)
+                odom._on_odometry(odometry_message(stamp=time.time() - 0.05, child_frame_id=child,
+                                                    linear=(0.1, 0, 0)))
+                result = self.device.navi_feedback(odom, None)
+                self.assertEqual(available, result["available"])
+                self.assertEqual(child, result["child_frame_id"])
+                self.assertEqual(CONFIG["topics"]["odometry"], result["source_topic"])
+                if available:
+                    self.assertEqual(expected, result["expected_child_frame_id"])
+                    self.assertEqual(0.1, result["velocity"]["x"])
+                else:
+                    self.assertEqual("unverified_frame", result["reason"])
+                    self.assertIsNone(result["velocity"]["x"])
 
     def test_navi_preview_future_stamp_cannot_become_fresh_without_new_odometry(self):
         bundle, ros = self._preview_bundle({"odometer": {"enabled": True}, "state": {"enabled": False}})
@@ -572,13 +624,16 @@ class DevicePluginContractTests(unittest.TestCase):
                 self.assertEqual("future_stamp", feedback["reason"])
                 self.assertFalse(feedback["available"])
                 self.assertIsNone(feedback["velocity"]["x"])
-            self.assertEqual("no_data", bundle.dispatch("odometer", {"action": "status"})["state"])
+            pose = bundle.dispatch("odometer", {"action": "status"})
+            self.assertEqual("running", pose["state"])
+            self.assertEqual(0.2, pose["linear_velocity_m_s"]["x"])
+            self.assertEqual(1, pose["sample_count"]["valid"])
             receive(odometry_message(stamp=now + 0.09, linear=(-0.1, 0, 0)))
             recovered = bundle.dispatch("loco_servo", {"action": "info"})["feedback"]
             self.assertTrue(recovered["available"])
             self.assertEqual(-0.1, recovered["velocity"]["x"])
 
-    def test_navi_preview_future_stamp_cannot_advance_odometer_baseline(self):
+    def test_navi_preview_future_stamp_cannot_advance_velocity_baseline(self):
         odom = self.device.OdometerPlugin(CONFIG, "robot", self.ros)
         now = 1_700_000_000.0
         with mock.patch.object(self.device, "time") as clock:
@@ -591,11 +646,34 @@ class DevicePluginContractTests(unittest.TestCase):
             self.assertTrue(recovered["available"], recovered)
             self.assertEqual(-0.1, recovered["velocity"]["x"])
             snapshot = odom.dispatch("status", {})
-            self.assertEqual(0.01, snapshot["trip_distance_m"])
+            # The original odometer follows source time. Its rejection of the
+            # next sample must not prevent the preview from recovering.
+            self.assertEqual(20.0, snapshot["trip_distance_m"])
             self.assertEqual(2, snapshot["sample_count"]["valid"])
-            self.assertEqual(1, snapshot["sample_count"]["invalid"])
+            self.assertEqual(0, snapshot["sample_count"]["invalid"])
+            self.assertEqual(1, snapshot["sample_count"]["timestamp_rejected"])
+            self.assertEqual("timestamp_not_increasing", snapshot["last_rejection"])
             odom._on_odometry(odometry_message(stamp=now - 0.05))
             self.assertEqual("timestamp_not_increasing", self.device.navi_feedback(odom, None)["reason"])
+
+    def test_navi_preview_keeps_jump_and_frame_checks_after_clock_divergence(self):
+        odom = self.device.OdometerPlugin(CONFIG, "robot", self.ros)
+        now = 1_700_000_000.0
+        with mock.patch.object(self.device, "time") as clock:
+            clock.time.return_value, clock.monotonic.return_value = now, 50.0
+            for offset, x, frame, reason in (
+                (-0.3, 0, "odom", ""),
+                (3600, 20, "odom", "future_stamp"),
+                (-0.2, 20, "odom", "position_jump"),
+                (-0.1, 20.01, "odom", ""),
+                (0, 20.02, "map", "frame_changed"),
+            ):
+                odom._on_odometry(odometry_message(stamp=now + offset, x=x, frame_id=frame,
+                                                    linear=(0.1, 0, 0)))
+                result = self.device.navi_feedback(odom, None)
+                self.assertEqual(reason, result["reason"])
+                self.assertEqual(not reason, result["available"])
+                self.assertEqual(None if reason else 0.1, result["velocity"]["x"])
 
     def test_stream_interrupt_registration_independent_of_teleop(self):
         from main import T800DeviceBundle

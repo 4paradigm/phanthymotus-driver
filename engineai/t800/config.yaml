@@ -45,6 +45,8 @@ topics:
   native_node_control: "/motion/node_control"
   heartbeat: "/heartbeat"
   odometry: "/manifold/ODIN2/device0/odometry"
+  # 仅供 Navi 预览。只在核实该子坐标系确为机体坐标系后填写准确原名，不做坐标变换。
+  odometry_child_frame_id: "base_link"
   # T800-Odin2 激光雷达相机（飞书文档 7.2 节）；实机按 ros_graph 发现的
   # /{topic_prefix}/{model}/device{N}/ 前缀校准
   vision_cloud_raw: "/manifold/ODIN2/device0/cloud/raw"
