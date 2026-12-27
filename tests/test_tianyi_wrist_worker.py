@@ -1,4 +1,5 @@
 """Run the capture/session boundary with controlled SDK and ROS dependencies."""
+from functools import partial
 import importlib
 import multiprocessing as mp
 from pathlib import Path
@@ -191,31 +192,44 @@ def test_session_reports_missing_channel_even_with_fresh_sibling(monkeypatch):
     assert info['camera_info'][0]['K'] is None
 
 
-def _unresponsive_worker(namespace, device, selected, quality, routes, control, stop, statuses):
-    stop.wait(10)
-
-
-def test_route_timeout_closes_unresponsive_child_and_allows_restart(monkeypatch):
-    monkeypatch.setattr(wrist, '_capture_worker', _unresponsive_worker)
-    monkeypatch.setattr(wrist, 'ROUTE_TIMEOUT_SECONDS', .15)
-    s = wrist.WristCameraSession('robot', descriptor(), profiles())
-    try:
-        s.add('card-a', 'left')
-        s.add('card-b', 'right')
-        assert not s.healthy()
-        assert s.info('card-a', 'left')['state'] == 'error'
-        s.remove('card-b')
-        s.add('card-a', 'left')
-        assert s._proc.is_alive()
-    finally:
-        s.close()
-
-
-def _routing_worker(namespace, device, selected, quality, routes, control, stop, statuses):
+def _routing_worker(namespace, device, selected, quality, routes, control, stop, statuses,
+                    *, withhold_ack=None):
+    # Signal startup separately so it cannot be mistaken for a route revision.
+    statuses.put(('ready', routes))
     while not stop.is_set():
         if control.poll(.05):
             revision, routes = control.recv()
-            control.send(revision)
+            if withhold_ack is None:
+                control.send(revision)
+            else:
+                withhold_ack.set()
+
+
+def _wait_for_routing_worker(session):
+    # Process.start() can return before the spawn child has imported this module.
+    assert session._queue.get(timeout=wrist.STARTUP_SECONDS) == ('ready', session.routes)
+
+
+def test_route_timeout_closes_unresponsive_child_and_allows_restart(monkeypatch):
+    s = wrist.WristCameraSession('robot', descriptor(), profiles())
+    received = s._ctx.Event()
+    monkeypatch.setattr(wrist, '_capture_worker', partial(_routing_worker, withhold_ack=received))
+    try:
+        s.add('card-a', 'left')
+        _wait_for_routing_worker(s)
+        s.add('card-b', 'right')
+        assert received.is_set(), 'worker did not receive the route update'
+        assert s._proc is None
+        assert not s.healthy()
+        info = s.info('card-a', 'left')
+        assert info['state'] == 'error'
+        assert info['streams']['rgb']['error'] == 'Camera route update timed out'
+        s.remove('card-b')
+        s.add('card-a', 'left')
+        _wait_for_routing_worker(s)
+        assert s._proc.is_alive()
+    finally:
+        s.close()
 
 
 def test_real_session_add_remove_routes_keeps_shared_process(monkeypatch):
@@ -224,8 +238,10 @@ def test_real_session_add_remove_routes_keeps_shared_process(monkeypatch):
     try:
         s.add('card-a', 'left')
         process = s._proc
+        _wait_for_routing_worker(s)
         s.add('card-b', 'right')
         s.remove('card-a')
+        assert s._revision == 2
         assert s._proc is process and process.is_alive()
         assert s.routes == {'card-b': 'right'}
         s.remove('card-b')
