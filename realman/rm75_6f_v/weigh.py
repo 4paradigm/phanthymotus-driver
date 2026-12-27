@@ -12,7 +12,7 @@ from pick_place.inputs import MAX_FRAME_AGE, ObservationInputs
 from pick_place.motion import ObservationMotion
 from pick_place.transfer import Transfer
 
-from .wrist_scale import MAX_SPAN_N, SAMPLE_INTERVAL_S, SIDE, WINDOW, MeasurementError, WristScale, _error, _finite
+from .wrist_scale import MAX_SPAN_N, SAMPLE_INTERVAL_S, WINDOW, MeasurementError, WristScale, _error, _finite
 
 ACTION = "weigh"
 MAX_WAIT_S = 30
@@ -111,7 +111,7 @@ class _Cycle:
         self.transfer = None
         self.result = {"object": target, "valid": False, "returned": False,
                        "speed_percent": config["speed_percent"], "return_to_pick": True,
-                       "side": "right", "experimental": True}
+                       "experimental": True}
         self.scale = WristScale(card.client, card.settings, clock=card._clock)
 
     def set_stage(self, stage):
@@ -377,7 +377,7 @@ class WeighPlugin:
                               moved=False, force_check=diagnostic)
             if noisy:
                 return _error("unstable_tare", "静态力读数波动较大", moved=False, force_check=diagnostic)
-            return {"state": "ready", "side": SIDE, "experimental": True, "moved": False,
+            return {"state": "ready", "experimental": True, "moved": False,
                     "speed_percent": config["speed_percent"], "force_check": diagnostic}
         finally:
             self.arm.motion_lock.release()
@@ -390,7 +390,7 @@ class WeighPlugin:
         else:
             if args.get("confirm_motion") is not True:
                 return _error("confirmation_required", "每次运动须显式传 confirm_motion=true")
-            allowed = {"target", "side", "wait_s", "confirm_motion", "instance_id"}
+            allowed = {"target", "wait_s", "confirm_motion", "instance_id"}
             extra = {key for key in args if not key.startswith("_")} - allowed
             if extra:
                 return _error("bad_arguments", "称重动作不支持这些参数：" + ", ".join(sorted(extra)))
@@ -537,8 +537,6 @@ class WeighPlugin:
 
     def dispatch(self, action, args):
         args = args or {}
-        if args.get("side", SIDE) != SIDE:
-            return _error("bad_side", "RM75 单臂仅支持 right")
         if action == "stop":
             self.stop()
             return {"state": "idle", "recovery_required": self._recovery}
@@ -573,7 +571,7 @@ class WeighPlugin:
                                   busy=active is not None, recovery_required=self._recovery)
                 data = {
                     "state": "read" if action == "read" else ("ready" if self._running else "idle"),
-                    "side": SIDE, "experimental": True, "busy": active is not None,
+                    "experimental": True, "busy": active is not None,
                     "speed_percent": speed, "return_to_pick": True,
                     "force_axis": "sensor_z", "close_after_return": True,
                     "samples_per_window": WINDOW, "settle_s": dict(SETTLE_S),
@@ -624,7 +622,7 @@ class WeighPlugin:
                         return _error("recovery_required", str(exc)[:200])
                     self._recovery = False
                 self._last_job = None
-                return {"state": "reset", "side": SIDE, "moved": False}
+                return {"state": "reset", "moved": False}
             if action == "config":
                 return _error("bad_arguments", "请在 vision_pick_and_drop 卡上设置抓取参数")
             return _error("unsupported_action", "不支持该动作，请刷新称重卡")

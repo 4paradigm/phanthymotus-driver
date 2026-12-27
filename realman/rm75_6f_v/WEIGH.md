@@ -1,7 +1,6 @@
 # RM75 视觉称重
 
-Motus 卡片名为 `weigh`，执行抓取称重的动作也叫 `weigh`。旧的单独去皮、静态称重和 `grab_and_weigh` 入口已移除。更新镜像后应刷新工具清单，清除旧画布、任务和提示词中的静态调用，避免重发历史请求。
-
+在 Motus 画布中使用 `weigh` 卡片的 `weigh` 动作执行抓取称重。
 
 ## 画布
 
@@ -32,19 +31,21 @@ Motus 卡片名为 `weigh`，执行抓取称重的动作也叫 `weigh`。旧的�
 
 ## 实机测试记录
 
-在 Jetson 和睿尔曼 RM75-6F-V 机械臂上测试。通过 PhanthyMotus 画布执行 `weigh` 卡片，目标为橘子（`target=orange`）。
+在 Jetson 和睿尔曼 RM75-6F-V 机械臂上测试。基于 `rm75-weigh-teach:review-v5` 部署称重模块，`weigh.py` 和 `wrist_scale.py` 的 SHA-256 前缀分别为 `69fbece86480` 和 `efd4a707f72c`。工位配置为 `weigh.vision.enabled=true`，按 VOP 标签选择目标（`target_mode=vop_label`），运行速度为 50%。
 
-18:59:28，平台收到任务完成通知。18:59:29，`read` 按同一任务编号返回有效称重结果 **68.1 克**，机械臂已回程，夹爪已合上。
+17:04:34，在 PhanthyMotus 画布执行 `weigh`，目标为橘子（`target=orange`）。17:05:22，平台收到任务完成通知，耗时 48 秒。17:06:06，`read` 按同一任务编号返回有效读数 **68.2 克**，摘要显示约 68 克。机械臂已回程，夹爪已合上。
 
 PhanthyMotus 活动日志节选（`read` 返回字段）
 
 ```json
 {
-  "action_id": "weigh_c2d1b84e3225478c86977587020cd1a8",
+  "action_id": "weigh_7dfbaa3c4b0b44cbbddf2b653e99c33e",
   "state": "weighed",
   "status": "completed",
   "object": "orange",
-  "mass_g": 68.1,
+  "mass_g": 68.2,
+  "calibrated": false,
+  "scale_source": "default",
   "ok": true,
   "valid": true,
   "returned": true,
@@ -54,7 +55,7 @@ PhanthyMotus 活动日志节选（`read` 返回字段）
 
 ## 参数来源
 
-与天轶 2.0 共用终态的 `state`、`valid`、`mass_g`、`mass_kg` 等结果字段。RM75 为单臂夹爪，`weigh` 是异步运动动作，零点限于本次任务。请用 `read` 的 `vision` 查看视觉与任务状态，`last_measurement` 查看最近的有效结果。
+`weigh` 是异步运动动作，零点限于本次任务。请用 `read` 的 `vision` 查看视觉与任务状态，`last_measurement` 查看最近的有效结果。
 
 每次任务调用 `vision_pick_and_drop` 的 `motion_config()` 读取运动配置快照，再由 `make_observation()` 将本次图像、检测结果和机械臂位姿组合成抓取所需的观察数据。观察关节角、运行速度、X/Y 补偿、夹持力和抓取下降距离在抓取卡设置。称重放回使用本次闭爪前记录的位姿，普通搬运继续使用 `place_descent_mm`。任务中途修改只影响下次称重。
 

@@ -3,6 +3,7 @@
 import ast
 import ctypes
 import math
+import threading
 import unittest
 from unittest import mock
 import zlib
@@ -12,6 +13,7 @@ import numpy as np
 
 import test_realman_pick_place as fixtures
 from pick_place.motion import ObservationMotion, rotation
+from pick_place.transfer import Transfer
 
 
 # Use the bundled SDK's actual wire-to-Python shape without loading its ARM library.
@@ -106,6 +108,83 @@ class TransferTests(unittest.TestCase):
 
     def moves(self):
         return [args[0] for method, args in self.commands if method == "rm_movel"]
+
+    def weigh_transfer(self, offset_mm=0):
+        self.on_wait = lambda: self.assertLess(self.now, 1030)
+        transfer = Transfer(self.client, ObservationMotion(self.client, threading.Event()),
+                            self.plugin._observation, self.plugin._config, [[-.5, -1/3]],
+                            self.command, lambda stage: None, return_to_pick=True)
+        transfer.pick_pose = self.pose[:]
+        transfer.pick_pose[0] += offset_mm / 1000
+        transfer.pick_pose[2] -= .04
+        return transfer
+
+    def test_replay_uses_measured_grasp_and_leaves_gripper_open(self):
+        transfer = self.weigh_transfer()
+
+        def offset(method, args):
+            if method == "rm_movel" and transfer.current_stage == "pick_descend":
+                self.pose[0] += .00075
+
+        self.after_command = offset
+        top = transfer.cycle("pick", self.pose[:])
+        measured = self.moves()[0][:]
+        measured[0] += .00075
+        self.assertEqual(transfer.pick_pose, measured)
+        self.commands.clear()
+        transfer.cycle("place", top, leave_open=True)
+        self.assertEqual(self.moves(), [measured, top])
+        self.assertEqual(transfer.release_pose, measured)
+        self.assertEqual([args[0][0] for name, args in self.commands if name == "rm_set_hand_follow_pos"], [1000])
+
+    def test_replay_allows_1_5_mm_offset_on_descent_and_lift(self):
+        transfer = self.weigh_transfer(1.5)
+        top = self.pose[:]
+        transfer.cycle("place", top, leave_open=True)
+        self.assertEqual(self.moves(), [transfer.pick_pose, top])
+
+    def test_replay_rejects_offset_over_2_mm_before_motion(self):
+        transfer = self.weigh_transfer(2.1)
+        with self.assertRaisesRegex(RuntimeError, "fixed XY"):
+            transfer.cycle("place", self.pose[:], leave_open=True)
+        self.assertEqual(self.commands, [])
+
+    def test_replay_checks_stationary_hold_again_before_dispatch(self):
+        transfer = self.weigh_transfer(1.5)
+        send = transfer._send
+
+        def drift(method, *args):
+            self.pose[0] += .0024
+            send(method, *args)
+
+        transfer._send = drift
+        with self.assertRaisesRegex(RuntimeError, "moved during gripper operation"):
+            transfer.cycle("place", self.pose[:], leave_open=True)
+        self.assertEqual(self.commands, [])
+
+    def test_replay_restores_1_mm_idle_limit_after_dispatch(self):
+        transfer = self.weigh_transfer()
+
+        def offset(method, args):
+            if method == "rm_movel" and transfer.current_stage == "place_descend":
+                self.pose[0] += .0015
+
+        def settle():
+            self.assertLess(self.now, 1030)
+            self.pose[0] = transfer.pick_pose[0]
+
+        self.after_command, self.on_wait = offset, settle
+        transfer.cycle("place", self.pose[:], leave_open=True)
+        self.assertEqual(transfer.motion.feedback_recoveries, 1)
+
+    def test_empty_close_stops_after_12_unconfirmed_readings(self):
+        transfer = self.weigh_transfer()
+        self.grip_position = 300
+        diagnostics = {}
+        self.assertFalse(transfer.gripper.wait_for_position(0, diagnostics=diagnostics))
+        self.assertEqual(diagnostics["close_checks"], 12)
+        self.assertEqual(diagnostics["close_best_run"], 0)
+        self.assertEqual(self.commands, [])
 
     def test_both_grabs_rotation_and_return_use_default_and_full_speed(self):
         from pick_place import PickPlacePlugin

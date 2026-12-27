@@ -14,7 +14,6 @@ WINDOW = 15
 # Largest 15-sample span in the two unloaded bench traces was 0.275 N.
 MAX_SPAN_N = 0.30
 BASELINE_JOINT_TOLERANCE_DEG = 1.0
-SIDE = "right"  # Logical single-arm slot used by Tianyi's default requests.
 
 
 class MeasurementError(Exception):
@@ -25,7 +24,7 @@ class MeasurementError(Exception):
 
 
 def _error(code, message, **details):
-    return {"state": "error", "side": SIDE, "experimental": True, "valid": False,
+    return {"state": "error", "experimental": True, "valid": False,
             "code": code, "error": message, **details}
 
 
@@ -113,7 +112,7 @@ class WristScale:
 
     @staticmethod
     def stats(reading):
-        result = {"experimental": True, "side": SIDE, "samples": reading.samples,
+        result = {"experimental": True, "samples": reading.samples,
                   "force_n": [round(v, 5) for v in reading.force],
                   "force_span_n": round(reading.force_span_n, 4),
                   "z_span_n": round(reading.z_span_n, 4),

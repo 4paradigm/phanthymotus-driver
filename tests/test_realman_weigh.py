@@ -159,6 +159,12 @@ class CardTests(unittest.TestCase):
         for action in ("read", "info"):
             self.assertEqual(self.card.dispatch(action, {})["code"], "preflight_failed")
 
+    def test_weigh_rejects_undeclared_side(self):
+        reply = self.card.dispatch("weigh", {"target": "pear", "confirm_motion": True, "side": "right"})
+        self.assertEqual(reply["code"], "bad_arguments")
+        self.assertNotIn("side", reply)
+        self.card.arm.command.assert_not_called()
+
     @patch.object(weigh, "Completion", Mock())
     def test_cycle(self):
         self.card.safety["max_motion_seconds"] = 300
