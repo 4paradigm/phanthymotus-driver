@@ -16,6 +16,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import base_drive
+import control_contract
 import loco_servo as servo
 import main
 import odom
@@ -533,9 +534,26 @@ def test_dead_publisher_does_not_replay_old_commands_or_acks(monkeypatch):
     commands.put_nowait({"kind": "move", "linear_x": .1})
     acks.put_nowait((1, True))
     assert driver.start()
+    assert driver._ctx.Process.call_args.kwargs["name"] == control_contract.BASE_DRIVE_PUBLISHER_NODE
     assert driver._cmd_q is not commands and driver._cmd_q.empty()
     assert driver._servo_ack is not acks and driver._servo_ack.empty()
     assert driver._servo_expiry is None
+
+
+def test_base_info_reports_success_without_releasing_servo_or_allowing_moves(rig):
+    base = rig.base
+    idle = base.dispatch("info", {})
+    assert idle["ok"] is True and idle["state"] == "idle"
+    owner = start(rig)
+    owned = base.dispatch("info", {})
+    assert owned["ok"] is True and owned["state"] == "owned_by_loco_servo"
+    assert owned["safety"] == idle["safety"]
+    for action in ("forward", "start"):
+        assert base.dispatch(action, {})["code"] == "BASE_IN_USE"
+    assert base.servo_owner is owner and not rig.writes
+    base._driver.start.assert_not_called()
+    base._driver.move.assert_not_called()
+    assert owner.stop()["ok"] and base.dispatch("info", {}) == idle
 
 
 @pytest.mark.parametrize("action", ["cancel", "stop", "shutdown"])
@@ -1047,6 +1065,8 @@ def test_controller_needs_verified_reader_and_single_writer():
     node.get_subscriptions_info_by_topic.return_value = [reader]
     assert client.servo_controller(base_drive.TOPIC, "/sim/controller")
     assert not client.servo_controller(base_drive.TOPIC, "/sim/another")
+    node.get_publishers_info_by_topic.return_value = [NS(node_name="unrelated_writer")]
+    assert not client.servo_controller(base_drive.TOPIC, "/sim/controller")
     node.get_publishers_info_by_topic.return_value = [writer, writer]
     assert not client.servo_controller(base_drive.TOPIC, "/sim/controller")
 

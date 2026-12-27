@@ -446,10 +446,12 @@ class Q5SdkClient:
 
     def servo_controller(self, topic, controller):
         """An unrelated logger subscribing to cmd_vel cannot establish readiness."""
+        from control_contract import BASE_DRIVE_PUBLISHER_NODE
+
         if not self._node:
             return False
         writers = self._node.get_publishers_info_by_topic(topic)
-        if len(writers) != 1 or writers[0].node_name != "q5_base_drive_subproc":
+        if len(writers) != 1 or writers[0].node_name != BASE_DRIVE_PUBLISHER_NODE:
             return False
         matches = [reader for reader in self._node.get_subscriptions_info_by_topic(topic)
                    if reader.topic_type == "geometry_msgs/msg/TwistStamped" and

@@ -20,7 +20,7 @@ import queue
 import threading
 import time
 
-from control_contract import q5_active_status, q5_is_control_ready
+from control_contract import BASE_DRIVE_PUBLISHER_NODE, q5_active_status, q5_is_control_ready
 from q5_acp import notify as _acp_notify
 
 try:
@@ -132,7 +132,7 @@ class _SubprocDriver:
                 target=_subproc_main,
                 args=(self._cmd_q, self._ready, self._publish_rate, self._stop_repetitions,
                       self._frame_id, self._servo_ack),
-                name="q5_base_drive_subproc", daemon=True,
+                name=BASE_DRIVE_PUBLISHER_NODE, daemon=True,
             )
             self._proc.start()
             print(f"[base_drive] subproc started → pid={self._proc.pid}", flush=True)
@@ -250,7 +250,7 @@ def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_re
     from geometry_msgs.msg import TwistStamped
 
     rclpy.init()
-    node = Node("q5_base_drive_subproc")
+    node = Node(BASE_DRIVE_PUBLISHER_NODE)
     pub = node.create_publisher(
         TwistStamped, "/wr1_base_drive_controller/cmd_vel",
         QoSProfile(
@@ -640,6 +640,9 @@ class Plugin:
         }
 
     def dispatch(self, action, args):
+        # Keep manual start serialized through publisher readiness (up to 5 s)
+        # so no servo can claim the base while the worker is being replaced.
+        # An existing owner rejects start before the wait.
         with self.interrupt_motion() if action in ("stop", "cancel") else self.motion_lock:
             if self.servo_owner is not None:
                 if action == "stop":
@@ -647,7 +650,7 @@ class Plugin:
                 if action == "cancel":
                     return self.servo_owner.request_pause()
                 if action == "info":
-                    return {"state": "owned_by_loco_servo", "safety": self._control_status()}
+                    return {"ok": True, "state": "owned_by_loco_servo", "safety": self._control_status()}
                 return _failure("BASE_IN_USE", "底盘由 loco_servo 占用，先暂停并确认停稳")
             return self._dispatch(action, args)
 
