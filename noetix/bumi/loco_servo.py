@@ -138,8 +138,8 @@ MAX_OBS_AGE_MS = 500
 # for this chassis; accepting a future stamp would extend its motion lease.
 FUTURE_TOLERANCE_MS = 0
 
-# How often the repeat thread re-sends the standing target. Matches
-# `LocoPlugin._do_move`, which is what the vendor's own example does.
+# Scheduling target from the vendor example, not a guaranteed publish rate.
+# Every live refresh with posture protection needs a new workmode sample.
 REPEAT_HZ = 50.0
 
 # workmode 2 — walking. Anything else and the robot is disabled, getting ready,
@@ -393,7 +393,8 @@ class LocoServoPlugin:
         self._mode_ready = threading.Condition(self._lock)
         self._mode_thread = None
         self._mode_request = None
-        self._mode_busy = False
+        self._mode_busy_since = None
+        self._reset_refresh_stats()
         self._motion_generation = 0
         self._sink = None
         self._sub_node = None
@@ -591,9 +592,7 @@ class LocoServoPlugin:
                     and not bool(args["require_standing"]))
             )
             if dangerous_transition and args.get("confirm") is not True:
-                state = ("running" if self._running and not self._paused else
-                         "paused" if self._running else "idle")
-                return {"ok": False, "state": state,
+                return {"ok": False, "state": self._stream_state(),
                         "error": "关闭空跑或姿态保护需要 confirm=true"}
             for key in self._TOGGLES:
                 if key not in args:
@@ -612,9 +611,7 @@ class LocoServoPlugin:
                     self._rearm()
                 for key, value in changed.items():
                     setattr(self, f"_{key}", value)
-            state = ("error" if self._output_fault else
-                     "running" if self._running and not self._paused else
-                     "paused" if self._running else "idle")
+            state = self._stream_state()
             result = {"ok": True, "state": state, "output_fault": self._output_fault,
                       **{key: getattr(self, f"_{key}") for key in self._TOGGLES}}
         if changed:
@@ -693,6 +690,7 @@ class LocoServoPlugin:
             self._applied = 0
             self._holds = 0
             self._published = 0
+            self._reset_refresh_stats()
             self._target = (0.0, 0.0, 0.0)
             self._lifecycle_token += 1
             token = self._lifecycle_token
@@ -814,12 +812,23 @@ class LocoServoPlugin:
         # the canvas/framework and leaves the card looking non-restartable.
         return {"state": "idle"}
 
+    def _stream_state(self):
+        """Read under the same lock for config results and info."""
+        if self._output_fault:
+            return "error"
+        if not self._running:
+            return "idle"
+        return "paused" if self._paused else "running"
+
     def _info(self):
         with self._lock:
+            busy = self._mode_busy_since
             return {
-                "state": ("error" if self._output_fault else
-                          "running" if self._running and not self._paused else
-                          "paused" if self._running else "idle"),
+                "state": self._stream_state(),
+                "mode_refresh": {
+                    **self._refresh_stats, "target_hz": REPEAT_HZ,
+                    "busy_ms": None if busy is None else round((time.monotonic() - busy) * 1000, 1),
+                },
                 "input": self._input_topic,
                 "topic_in": self._topic_in(self._input_topic) if self._running else [],
                 "output_fault": self._output_fault,
@@ -1137,6 +1146,23 @@ class LocoServoPlugin:
 
     # ── the repeat thread ────────────────────────────────────────────────────
 
+    def _reset_refresh_stats(self):
+        # A stuck reader can outlive stop/start. Keep its busy timestamp until
+        # it exits but do not attribute its result to the new subscription.
+        self._last_nonzero_at = None
+        self._refresh_stats = {
+            "skipped_ticks": 0, "superseded_inputs": 0,
+            "last_read_ms": None, "max_read_ms": None,
+            "last_nonzero_gap_ms": None, "max_nonzero_gap_ms": None,
+        }
+
+    def _note_duration(self, metric, seconds):
+        """Per-subscription diagnostics only, never an authorization to move."""
+        ms = round(seconds * 1000, 1)
+        self._refresh_stats[f"last_{metric}_ms"] = ms
+        peak = f"max_{metric}_ms"
+        self._refresh_stats[peak] = max(self._refresh_stats[peak] or 0, ms)
+
     def _start_repeat(self):
         # A restart must not wake a previous worker after a timed-out join.
         with self._mode_ready:
@@ -1205,9 +1231,14 @@ class LocoServoPlugin:
             return False  # Synchronous callers without a background loop.
         # Never accumulate periodic work, and never displace an input with
         # a refresh. Pending ROS frames follow the subscription's depth of 1.
-        if command is not None or (not self._mode_busy and self._mode_request is None):
+        pending = self._mode_request
+        if command is not None or (self._mode_busy_since is None and pending is None):
+            if pending is not None and pending[0] == generation and pending[2] is not None:
+                self._refresh_stats["superseded_inputs"] += 1
             self._mode_request = (generation, sink, command)
             self._mode_ready.notify()
+        else:
+            self._refresh_stats["skipped_ticks"] += 1
         return True
 
     def _mode_loop(self):
@@ -1220,7 +1251,7 @@ class LocoServoPlugin:
                 request, self._mode_request = self._mode_request, None
                 if request[0] != self._motion_generation or self._paused or self._output_fault:
                     continue
-                self._mode_busy = True
+                self._mode_busy_since = time.monotonic()
             try:
                 self._check_mode(*request)
             except Exception as exc:
@@ -1232,11 +1263,15 @@ class LocoServoPlugin:
                         self._last_command = {"verdict": "REJECTED", "reason": str(exc), "at": time.time()}
             finally:
                 with self._lock:
-                    self._mode_busy = False
+                    self._mode_busy_since = None
 
     def _check_mode(self, generation, sink, command):
+        started = time.monotonic()
         posture = self._posture_problem()
+        duration = time.monotonic() - started
         with self._lock:
+            if self._sink is sink:
+                self._note_duration("read", duration)
             if (generation != self._motion_generation or self._sink is not sink
                     or self._paused or self._output_fault):
                 return
@@ -1254,6 +1289,8 @@ class LocoServoPlugin:
                 if generation != self._motion_generation:
                     return
             if self._mode_request is not None:
+                if command is not None:
+                    self._refresh_stats["superseded_inputs"] += 1
                 return  # A newer input needs its own posture check.
             if command is None:
                 if not self._dry_run:
@@ -1327,6 +1364,13 @@ class LocoServoPlugin:
                   f"{self._sdk_errors} 条）", flush=True)
             self._sdk_errors = 0
         self._published += 1
+        if nx or ny or nz:
+            now = time.monotonic()
+            if self._last_nonzero_at is not None:
+                self._note_duration("nonzero_gap", now - self._last_nonzero_at)
+            self._last_nonzero_at = now
+        else:
+            self._last_nonzero_at = None
         return True
 
     def _publish_zero(self, *, retry_fault=False):

@@ -1362,6 +1362,7 @@ def test_bumi_stop_retires_real_repeat_worker_during_blocked_mode_read(monkeypat
         assert card.dispatch("config", {"dry_run": True})["ok"]
         assert card.dispatch("start", {"input_topic": "/other"})["state"] == "running"
         assert card._mode_thread is reader and reader.is_alive()
+        assert card._info()["mode_refresh"]["busy_ms"] is not None
         release.set()
         worker.join(1)
         assert not worker.is_alive() and len(card._loco.published) == count
@@ -1372,6 +1373,7 @@ def test_bumi_stop_retires_real_repeat_worker_during_blocked_mode_read(monkeypat
         card.stop()
     reader.join(1)
     assert not reader.is_alive() and card._mode_thread is None
+    assert card._info()["mode_refresh"]["max_read_ms"] is None
 
 
 def test_bumi_watchdog_brakes_during_hung_refresh_without_another_frame(monkeypatch):
@@ -1519,3 +1521,106 @@ def test_bumi_pause_reports_latched_fault_even_when_zero_succeeds(navi_stream, m
     assert card.dispatch("resume", {})["state"] == "error"
     assert card.dispatch("stop", {})["state"] == "idle"
     assert not card._info()["output_fault"] and card._loco.published[-1] == (0, 0, 0)
+
+
+def test_bumi_config_refusal_preserves_failed_brake_error(navi_stream, monkeypatch):
+    card, _ = navi_stream
+    assert _deliver(card, [.1, 0, 0, 0, 0, 0])["verdict"] == "APPLIED"
+
+    def fail_brake(*target):
+        assert not any(target)
+        raise RuntimeError("brake refused")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(card._loco, "publish_velocity", fail_brake)
+        assert card.dispatch("pause", {})["state"] == "error"
+        for args in ({"require_standing": False}, {"require_standing": False, "confirm": True}):
+            result = card.dispatch("config", args)
+            info = card.dispatch("info", {})
+            assert not result["ok"] and result["state"] == info["state"] == "error"
+            assert result["error"] == info["output_fault"] and "brake refused" in result["error"]
+            assert info["require_standing"] and len(card._loco.published) == 1
+    assert card.dispatch("stop", {})["state"] == "idle"
+
+
+def _delay_mode_reader(card, monkeypatch):
+    """Keep the production reader but drive periodic ticks manually."""
+    started, release, sent = (threading.Event() for _ in range(3))
+    read = card._high_ctrl.get_mode
+    publish = card._loco.publish_velocity
+
+    def delayed_mode():
+        started.set()
+        assert release.wait(2)
+        return read()
+
+    def observe(*target):
+        publish(*target)
+        sent.set()
+
+    monkeypatch.setattr(card._loco, "publish_velocity", observe)
+    monkeypatch.setattr(card._high_ctrl, "get_mode", delayed_mode)
+    monkeypatch.setattr(card, "_repeat_loop", lambda stop: stop.wait(3))
+    loco_servo.LocoServoPlugin._start_repeat(card)
+    return started, release, sent
+
+
+def test_bumi_busy_reader_reports_missed_ticks_without_cached_motion(navi_stream, monkeypatch):
+    card, clock = navi_stream
+    monkeypatch.setattr(loco_servo, "time", SimpleNamespace(
+        time=time.time, monotonic=lambda: clock[0] / 1000))
+    assert _deliver(card, [.1, 0, 0, 0, 0, 0])["verdict"] == "APPLIED"
+    started, release, sent = _delay_mode_reader(card, monkeypatch)
+    try:
+        clock[0] += 20
+        card._repeat_once(card._repeat_stop)
+        assert started.wait(1)
+        for _ in range(3):
+            clock[0] += 20
+            card._repeat_once(card._repeat_stop)
+        assert not sent.is_set() and len(card._loco.published) == 1
+        stats = card.dispatch("info", {})["mode_refresh"]
+        assert stats["target_hz"] == 50 and stats["skipped_ticks"] == 3
+        assert stats["busy_ms"] == 60 and stats["last_nonzero_gap_ms"] is None
+        clock[0] += 10
+        release.set()
+        assert sent.wait(1) and len(card._loco.published) == 2
+        stats = card.dispatch("info", {})["mode_refresh"]
+        assert stats["last_read_ms"] == stats["max_read_ms"] == 70
+        assert stats["last_nonzero_gap_ms"] == stats["max_nonzero_gap_ms"] == 90
+        assert card._loco.published[1] == card._loco.published[0]
+        clock[0] += 110
+        card._repeat_once(card._repeat_stop)
+        assert card._loco.published[-1] == (0, 0, 0)
+        assert card._info()["activity"]["event"] == "watchdog_hold"
+        assert card.dispatch("stop", {})["state"] == "idle"
+        assert card.dispatch("start", {"input_topic": "/new"})["state"] == "running"
+        stats = card.dispatch("info", {})["mode_refresh"]
+        assert stats["skipped_ticks"] == 0 and stats["busy_ms"] is None
+        assert stats["max_read_ms"] is None and stats["max_nonzero_gap_ms"] is None
+    finally:
+        release.set()
+        card.stop()
+
+
+def test_bumi_superseded_inputs_are_visible_even_before_first_motion(navi_stream, monkeypatch):
+    card, _ = navi_stream
+    reading, release, sent = _delay_mode_reader(card, monkeypatch)
+    try:
+        _deliver(card, [.1, 0, 0, 0, 0, 0], 1)
+        assert reading.wait(1)
+        _deliver(card, [.2, 0, 0, 0, 0, 0], 2)
+        _deliver(card, [0, 0, 0, 0, 0, .1], 3)
+        assert not card._loco.published
+        assert card._info()["mode_refresh"]["superseded_inputs"] == 1
+        release.set()
+        assert sent.wait(1)
+        info = card._info()
+        assert info["mode_refresh"]["superseded_inputs"] == 2
+        assert info["mode_refresh"]["skipped_ticks"] == 0
+        assert info["applied"] == 1 and info["last"]["seq"] == 3
+        assert card._high_ctrl.mode_reads == 2
+        assert card._loco.published == [(0, 0, round(.1 / .83, 6))]
+    finally:
+        release.set()
+        card.stop()
