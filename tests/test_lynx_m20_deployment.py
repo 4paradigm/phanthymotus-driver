@@ -152,6 +152,19 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 self.assertEqual(expected, "loco_servo" in {tool["name"] for tool in tools})
                 nodes.native.send_velocity.assert_not_called()
 
+    def test_motion_feedback_reads_one_public_snapshot_and_preserves_unknown_receipt(self):
+        from deep_robotics.lynx_m20.loco_servo import feedback
+        sample = {"header": {"stamp": {"sec": 100, "nanosec": 0}},
+                  "data": {"vel_x": 0, "vel_y": 0, "vel_yaw": 0}}
+        nodes = SimpleNamespace(variant="pro", streams={"motion_info": {"robot_topic": "/MOTION_INFO"}},
+                                robot=Mock(), motion_info_snapshot=Mock(return_value=(sample, 10., None)))
+        nodes.robot.count_publishers.return_value = 1
+        with patch("time.monotonic", return_value=10.1), patch("time.time_ns", return_value=100100000000):
+            report = feedback(nodes)
+        nodes.motion_info_snapshot.assert_called_once_with()
+        self.assertEqual("unknown_receipt", report["status"])
+        self.assertFalse(report["motion_authorized"])
+
     def test_motion_feedback_preserves_age_conflict_and_missing_axes(self):
         import threading
         from deep_robotics.lynx_m20.loco_servo import feedback
@@ -160,6 +173,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         nodes.streams = {"motion_info": {"robot_topic": "/MOTION_INFO"}}
         nodes.lock, nodes.robot = threading.Lock(), Mock()
         nodes.values, nodes._received_at = {}, {}
+        nodes._motion_received_ns = None
         nodes.robot.count_publishers.return_value = 1
         self.assertEqual("missing", feedback(nodes)["status"])
         data = {"vel_x": 0.02, "vel_y": 0, "vel_yaw": 0}
@@ -167,6 +181,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
         sample = {"header": {"stamp": stamp}, "data": data}
         with patch("time.monotonic", return_value=10.1), patch("time.time_ns", return_value=100100000000):
             nodes._record_stream("motion_info", sample, 10.)
+            snapshot, received_at, received_ns = nodes.motion_info_snapshot()
+            self.assertEqual((10., 100100000000), (received_at, received_ns))
+            snapshot["data"]["vel_x"] = 0
             report = feedback(nodes)
             self.assertEqual("fresh", report["status"])
             self.assertEqual("above_still_limit", report["axes"]["vel_x"]["comparison"])
@@ -215,6 +232,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     plugins = device.build_plugins(config, "lynx_m20", ros2)
                     nodes = plugins[0].nodes
                     try:
+                        self.assertEqual((None, None, None), nodes.motion_info_snapshot())
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
                         extra = {"odometry", "navigation"} if variant == "pro" else set()

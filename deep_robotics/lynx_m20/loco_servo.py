@@ -97,10 +97,7 @@ def _source_age(sample, received_ns):
 
 def feedback(nodes):
     topic = nodes.streams["motion_info"]["robot_topic"]
-    with nodes.lock:
-        sample = nodes.values.get("motion_info")
-        at = nodes._received_at.get("motion_info")
-        received_ns = getattr(nodes, "_motion_received_ns", None)
+    sample, at, received_ns = nodes.motion_info_snapshot()
     try:
         count = nodes.robot.count_publishers(topic)
     except Exception:

@@ -10,6 +10,7 @@ import struct
 import threading
 import time
 from array import array
+from copy import deepcopy
 
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -126,6 +127,7 @@ class M20Nodes:
         self._header_lock = threading.Lock()
         self.values = {}
         self._received_at = {}
+        self._motion_received_ns = None
         self._publish_errors = {}
         self._joint_invalid = False
         self._joint_drops = 0
@@ -488,6 +490,12 @@ class M20Nodes:
             self._active_motion = None
             self._motion_condition.notify_all()
         self.publish_motion_event("motion_stopped", reason=reason, previous=active)
+
+    def motion_info_snapshot(self):
+        """Return one motion sample with its monotonic seconds and wall-clock receipt ns."""
+        with self.lock:
+            return (deepcopy(self.values.get("motion_info")),
+                    self._received_at.get("motion_info"), self._motion_received_ns)
 
     def motion_summary(self):
         with self.lock:
