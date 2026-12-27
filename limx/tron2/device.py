@@ -337,7 +337,8 @@ class Adapter:
                 raise ValueError('只读 Navi 校验不支持动作或配置请求')
             if args.get('dry_run', True) is not True:
                 raise ValueError('只读 Navi 校验不能关闭空跑')
-            return {'status':'validated','motion_sent':False}
+            # Validation only. execute_tool awaits the actual preview operation.
+            return None
         if name == 'loco_servo_arm' and name in self.enabled:
             if args.get('action', 'info') not in ('info', 'start', 'stop', 'pause', 'resume', 'config'):
                 raise ValueError('Unsupported loco_servo_arm action')

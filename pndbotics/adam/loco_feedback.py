@@ -32,8 +32,9 @@ class AdamFeedback:
     def clear_linear(self):
         self._vx = self._vy = None
         self._linear = "unavailable"
+        self._previous_usable = False
 
-    def update(self, state, now_s, now_ms, odom):
+    def update(self, state, now_s, now_ms, *, odom_enabled, planar):
         # tick is a uint32 count, not a wall-clock timestamp. Replaying a cached
         # sample must never create zero displacement with a new receipt stamp.
         tick = getattr(state, "tick", None)
@@ -47,11 +48,10 @@ class AdamFeedback:
             elif advance >= 2**31:
                 self._status = "out_of_order_tick"
 
+        previous_usable = self._previous_usable
         self.clear_linear()
         self._quat = self._wz = None
         if self._status != "received":
-            if odom is not None:
-                odom.pause()
             return
         self._tick = tick
         self._received_s, self._received_ms = now_s, now_ms
@@ -60,7 +60,7 @@ class AdamFeedback:
         self._quat = normalize_quaternion(*quat) if quat else None
         gyro = _vector(getattr(imu, "gyroscope", None), 3)
         self._wz = gyro[2] if gyro else None
-        if odom is None:
+        if not odom_enabled:
             return
 
         motors = getattr(state, "motor_state", None)
@@ -68,11 +68,13 @@ class AdamFeedback:
         if isinstance(motors, Sequence) and len(motors) >= 12:
             angles = _vector([getattr(m, "q", None) for m in motors[:12]], 12)
         if angles is None or self._quat is None:
-            odom.pause()
             self._linear = "invalid_leg_angles" if angles is None else "invalid_quaternion"
             return
-        if odom.update(angles, quat, gyro, now_s, now_ms):
-            self._vx, self._vy = odom.latest_planar()
+        # A delta spanning a rejected frame is not a preview measurement.
+        # Rebuild this gate locally without disturbing the publisher's baseline.
+        self._previous_usable = planar is not None
+        if previous_usable and planar is not None:
+            self._vx, self._vy = planar
         self._linear = "estimated" if self._vx is not None else "no_valid_delta"
 
     def snapshot(self, now_s, *, active):

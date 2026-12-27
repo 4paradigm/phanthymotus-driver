@@ -162,22 +162,63 @@ class AdamNaviTests(unittest.TestCase):
             node.set_active(True)
             self.assertEqual(info()["status"], "waiting")
 
+    def test_without_a_tick_both_legacy_odometry_streams_keep_integrating(self):
+        node = self.bundle()._tool_map["leg_odometry"]._node
+        node.set_active(True)
+        reference = device.AdamLegOdometry()
+        with patch.object(device, "time") as clock:
+            for index in range(4):
+                now = 10. + .02 * index
+                clock.monotonic.return_value = clock.time.return_value = now
+                packet = state(None, pitch=.005 * index)
+                del packet.tick
+                node.update_state(packet)
+                reference.update([m.q for m in packet.motor_state[:12]], (1., 0., 0., 0.),
+                                 (0., 0., .2), now, int(now * 1000))
+                snap = node.motion_feedback()
+                self.assertEqual(snap["status"], "missing_tick")
+                for axis in ("vx_m_s", "vy_m_s", "wz_rad_s"):
+                    self.assertIsNone(snap[axis])
+        expected = reference.build_samples()
+        self.assertEqual(expected[0]["samples"], 4)
+        self.assertGreater(expected[0]["pose_m_x"], 0)
+        self.assertEqual(node._leg_odom.build_samples(), expected)
+
     def test_repeated_or_invalid_tick_cannot_manufacture_zero_speed(self):
         node = self.bundle()._tool_map["leg_odometry"]._node
         node.set_active(True)
-        node.update_state(state(17))
-        self.assertIsNotNone(node._leg_odom.build_samples())
-        for tick, reason in ((17, "duplicate_tick"), (16, "out_of_order_tick"),
-                             (True, "invalid_tick"), (2**32, "invalid_tick"), (None, "missing_tick")):
-            node.update_state(state(tick))
-            snap = node.motion_feedback()
-            self.assertEqual(snap["last_tick"], 17)
-            self.assertEqual(snap["status"], reason)
-            for axis in ("vx_m_s", "vy_m_s", "wz_rad_s"):
-                self.assertIsNone(snap[axis])
-            self.assertIsNone(node._leg_odom.build_samples())
-        node.update_state(state(18))
-        self.assertIsNone(node.motion_feedback()["vx_m_s"])
+        reference = device.AdamLegOdometry()
+        with patch.object(device, "time") as clock:
+            def feed(tick, index):
+                now = 10. + .02 * index
+                clock.monotonic.return_value = clock.time.return_value = now
+                packet = state(tick, pitch=.005 if tick == 17 else .005 * index)
+                node.update_state(packet)
+                reference.update([m.q for m in packet.motor_state[:12]], (1., 0., 0., 0.),
+                                 (0., 0., .2), now, int(now * 1000))
+                return node.motion_feedback()
+
+            feed(16, 0)
+            last = feed(17, 1)
+            self.assertGreater(last["vx_m_s"], 0.)
+            self.assertEqual(node._leg_odom.build_samples(), reference.build_samples())
+            for index, (tick, reason) in enumerate((
+                    (17, "duplicate_tick"), (16, "out_of_order_tick"), (True, "invalid_tick"),
+                    (2**32, "invalid_tick"), (None, "missing_tick")), start=2):
+                snap = feed(tick, index)
+                self.assertEqual(snap["last_tick"], 17)
+                self.assertEqual(snap["received_at_ms"], last["received_at_ms"])
+                self.assertEqual(snap["status"], reason)
+                for axis in ("vx_m_s", "vy_m_s", "wz_rad_s"):
+                    self.assertIsNone(snap[axis])
+                self.assertEqual(node._leg_odom.build_samples(), reference.build_samples())
+            self.assertIsNone(feed(18, 7)["vx_m_s"])
+            self.assertGreater(feed(19, 8)["vx_m_s"], 0.)
+            self.assertEqual(node._leg_odom.build_samples(), reference.build_samples())
+            with patch.object(node._leg_odom, "update", return_value=False):
+                node.update_state(state(20))
+                self.assertIsNone(node.motion_feedback()["vx_m_s"])
+                self.assertIsNone(node.motion_feedback()["vy_m_s"])
 
     def test_axes_remain_independent_when_imu_or_legs_degrade(self):
         node = self.bundle()._tool_map["leg_odometry"]._node

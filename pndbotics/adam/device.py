@@ -723,8 +723,26 @@ class _StatePublisherNode(Node):
             self._latest_state = state
             self._latest_state_at_ms = now_ms
             if self._active:
-                self._motion.update(state, now_s, now_ms,
-                                    self._leg_odom if self._leg_odom_active else None)
+                enabled = self._leg_odom_active and self._leg_odom is not None
+                planar = self._update_leg_odom(state, now_s, now_ms) if enabled else None
+                self._motion.update(state, now_s, now_ms, odom_enabled=enabled, planar=planar)
+
+    def _update_leg_odom(self, state, now_s, now_ms):
+        # The legacy publisher integrates on receipt time, independently of
+        # optional DDS ticks. Only pass a successful current estimate downstream.
+        motors = getattr(state, "motor_state", None)
+        imu = getattr(state, "imu_state", None)
+        if motors is None or imu is None:
+            return None
+        try:
+            motor_q = [float(motors[i].q) for i in range(12)]
+            quat = tuple(float(v) for v in list(imu.quaternion)[:4])
+            gyro = tuple(float(v) for v in list(imu.gyroscope)[:3])
+            if self._leg_odom.update(motor_q, quat, gyro, now_s, now_ms):
+                return self._leg_odom.latest_planar()
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+            return None
+        return None
 
     def motion_feedback(self):
         with self._lock:

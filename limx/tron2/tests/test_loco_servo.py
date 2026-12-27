@@ -167,6 +167,29 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('idle', (await self.call('stop'))['state'])
         self.assertFalse(self.bus.active)
 
+    async def test_sync_validation_cannot_be_mistaken_for_the_async_result(self):
+        args = {'action':'start', 'input_topic':TOPIC}
+        self.assertIsNone(self.adapter.call('loco_servo', args))
+        self.assertFalse(self.bus.active)
+        for invalid in ({'dry_run':False}, {'action':'move'}, {'vx':1}, {'_trace_id':'bad\n'}):
+            with self.assertRaises(ValueError):
+                self.adapter.call('loco_servo', invalid)
+        self.assertFalse(self.bus.active)
+        request = SimpleNamespace(json=AsyncMock(return_value={
+            'jsonrpc':'2.0', 'id':42, 'method':'tools/call',
+            'params':{'name':'loco_servo', 'arguments':args}}))
+        reply = json.loads((await self.adapter.rpc(request)).body)
+        self.assertEqual(reply['id'], 42)
+        self.assertFalse(reply['result']['isError'])
+        result = json.loads(reply['result']['content'][0]['text'])
+        self.assertEqual(result['state'], 'ready')
+        self.assertFalse(result['motion_sent'])
+        self.assertFalse(result['physical_output'])
+        self.assertIn(TOPIC, self.bus.active)
+        await self.call('stop')
+        self.assertFalse(self.bus.active)
+        self.ws.send_json.assert_not_called()
+
     async def test_refusals_before_subscription(self):
         for args in [{}, {'input_topics':[TOPIC,TOPIC]}, {'input_topic':TOPIC,'input_topics':['/other']},
                      {'input_topic':TOPIC,'dry_run':False}, {'input_topic':TOPIC,'vx':.2}]:
