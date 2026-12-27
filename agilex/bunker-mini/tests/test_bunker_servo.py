@@ -151,6 +151,25 @@ def test_duplicate_sequence_is_dropped_and_steps_are_limited():
     assert d.can.targets[-1] == pytest.approx((0.2, 0.3, 0.3))
 
 
+def test_dropped_frame_has_separate_diagnostics_without_changing_target_or_latching():
+    d = device()
+    start(d)
+    d.servo.on_command(command())
+    original = list(d.can.targets)
+    d.servo.on_command(command())
+    info = d.servo.dispatch("info", {})
+    assert info["last_error"] == ""
+    assert info["last_drop"] and len(info["last_drop"]) <= 160
+    assert info["state"] == "running" and not info["stop_failed"]
+    assert info["last_fault"] is None and d.can.targets == original
+    d.servo.on_command(command(seq=2, schema="invalid"))
+    assert d.servo.dispatch("info", {})["last_error"]
+    d.servo.on_command(command(seq=2))
+    assert len(d.can.targets) == 2
+    assert not d.servo.dispatch("info", {})["last_error"]
+    assert d.servo.dispatch("info", {})["last_drop"] == info["last_drop"]
+
+
 def test_malformed_json_or_can_failure_pauses_and_stops():
     d = device()
     start(d)

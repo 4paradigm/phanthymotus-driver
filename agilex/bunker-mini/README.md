@@ -112,7 +112,9 @@ permission defaults to enabled and can be disabled with
    500 ms 是原接口的观测时效上限。二者均为软件限制，未做制动距离标定。
    `stamp_ms` 与 `obs_stamp_ms` 都必填，缺失、未来或已过期的时间戳不能续发目标。
 4. 用模拟 CAN 先核对前进、仅转向、全零、过期、断流和故障。观察 `info` 的
-   `sink`、`last_error` 和 `stop_failed`，结合实际反馈另行确认制动。
+   `sink`、`last_error`、`last_fault` 和 `stop_failed`，结合实际反馈另行确认制动。
+   `last_drop` 单独记录最近一次被丢弃的帧及原因，例如重复序号。它只保留历史原因，
+   后续合法帧仍可接收。判断故障时须另看当前状态、错误和停车回执。
    `pause` 停止输入并保留订阅及序号，`resume` 不接受已处理过的序号。
    若上游 Navi 单独重启并从 1 重新编号，先确认底盘安全，再显式 `stop` 解除订阅，
    然后 `start` 新建连接。定时移动或相对移动抢占后，

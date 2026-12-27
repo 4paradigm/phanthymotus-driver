@@ -5,7 +5,7 @@ import math
 import time
 
 from can_runtime import SERVO_GUARD_REASONS, TX_FAULT
-from common.control import ControlSink, parse_descriptor
+from common.control import ControlSink, Verdict, parse_descriptor
 from common.vendor_runtime import tool
 
 WATCHDOG_MS = 300
@@ -73,6 +73,7 @@ class BunkerServo:
         self.subscription = None
         self.sink = None
         self.last_error = ""
+        self.last_drop = ""
         self._generation = 0
         self.stop_failed = False
         self.last_fault = None
@@ -186,8 +187,12 @@ class BunkerServo:
                 outcome = sink.submit(command)
                 if not outcome.applied:
                     # Contract errors can quote an arbitrary value from the wire.
-                    self.last_error = (outcome.reason if len(outcome.reason) <= 160
-                                       else "Navi frame refused: diagnostic exceeded 160 characters")
+                    reason = (outcome.reason if len(outcome.reason) <= 160
+                              else "Navi frame refused: diagnostic exceeded 160 characters")
+                    if outcome.verdict == Verdict.DROPPED:
+                        self.last_drop = reason
+                    else:
+                        self.last_error = reason
                 else:
                     self.last_error = ""
                 if outcome.applied and was_holding:
@@ -222,7 +227,8 @@ class BunkerServo:
                         "accepted_sources": list(self.sources),
                         "topic_in": ([{"format": "control/velocity", "topic": self.topic}]
                                      if self.running and self.topic else []),
-                        "last_error": self.last_error, "stop_failed": self.stop_failed,
+                        "last_error": self.last_error, "last_drop": self.last_drop,
+                        "stop_failed": self.stop_failed,
                         "last_fault": self.last_fault,
                         "last_activity": self.last_activity,
                         "sink": self.sink.stats() if self.sink else {}}
@@ -289,6 +295,7 @@ class BunkerServo:
             self.running = True
             self.paused = False
             self.last_error = ""
+            self.last_drop = ""
             self.last_fault = None
             return {"state": "running", "input_topic": self.topic,
                     "control_interface": self.descriptor}
