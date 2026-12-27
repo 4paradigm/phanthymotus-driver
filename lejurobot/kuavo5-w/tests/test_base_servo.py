@@ -133,6 +133,7 @@ class BaseServoTests(unittest.TestCase):
             rpc('config', dry_run=True, speed_preset='medium')
             started = rpc('start', **wire)
             self.assertTrue(started['dry_run'])
+            self.assertTrue(started['deployment_allows_live'])
             self.assertEqual(started['speed_preset'], 'medium')
             frame(9, 'rejected', 0)
             now[0] -= 1517
@@ -167,11 +168,12 @@ class BaseServoTests(unittest.TestCase):
         import yaml
         package = yaml.safe_load((fixtures.ROOT / 'config.yaml').read_text(encoding='utf-8'))
         self.assertTrue(package['plugins']['base_servo']['enabled'])
-        for config, dry in ((package['plugins']['base_servo'], True),
+        for config, dry in ((package['plugins']['base_servo'], True), ({}, True),
                             ({'enabled': True}, True), ({'dry_run': False}, False)):
             servo = BaseServo(self.bundle, self.node, config)
             self.assertIs(servo.tool()['configSchema']['properties']['dry_run']['default'], dry)
             self.assertIs(servo.info()['dry_run'], dry)
+            self.assertIs(servo.info()['deployment_allows_live'], not dry)
         self.bundle.state.motion_enabled = False
         self.assertEqual(self.start(dry_run=False)['state'], 'error')
         self.assertEqual(self.start(dry_run=True)['state'], 'ready')
@@ -521,9 +523,64 @@ class BaseServoTests(unittest.TestCase):
             self.assertAlmostEqual(2*f['half_length'], f['front'] + f['rear'])
         self.assertNotIn('footprint', build_descriptor())
 
+    def test_deployment_dry_run_blocks_mcp_config_start_and_replay_without_motion(self):
+        import test_main
+        http = test_main.McpTests()
+        wire = {'input_topic': '/actucore/navi/cmd'}
+        self.stable_wall_clock()
+
+        def rpc(action, *, denied=False, **args):
+            status, response = http.request(http.rpc('base_servo', {'action': action, **args}))
+            self.assertEqual(status, 200)
+            result = response['result']
+            reply = json.loads(result['content'][0]['text'])
+            self.assertEqual(result.get('isError', False), denied, reply)
+            if denied:
+                self.assertEqual(reply['state'], 'error')
+                self.assertIn('plugins.base_servo.dry_run', reply['error'])
+            return reply
+
+        with patch.dict(os.environ, {'CONFIG_PATH': str(fixtures.ROOT / 'config.yaml')}):
+            shipped = test_main.main._load_config()['plugins']['base_servo']
+        for name, config in (('shipped', shipped), ('missing', {})):
+            with self.subTest(name=name), patch.dict(sys.modules, {'std_msgs.msg': fixtures.std}), \
+                    patch.object(test_main.main, '_bundle', self.bundle), \
+                    patch.object(self.bundle, 'acquire_base_lease', wraps=self.bundle.acquire_base_lease) as acquire:
+                self.servo.close()
+                self.servo = self.bundle.base_servo = BaseServo(self.bundle, self.node, config)
+                replay = dict(dry_run=False, speed_preset='high', instance_id='canvas',
+                              deployment_allows_live=True)
+                rpc('config', dry_run=False, denied=True)
+                rpc('start', **wire, **replay, denied=True)
+                self.assertIsNone(self.servo._subscription)
+                self.assertEqual(rpc('info')['speed_preset'], 'low')
+                rpc('config', speed_preset='medium')
+                self.assertTrue(rpc('start', **wire)['dry_run'])
+                rpc('config', **replay, denied=True)
+                rpc('start', **wire, **replay, denied=True)
+                info = rpc('info')
+                self.assertEqual(info['state'], 'running')
+                self.assertEqual(info['speed_preset'], 'medium')
+                self.assertTrue(info['dry_run'] and info['control_interface']['dry_run'])
+                self.assertFalse(info['deployment_allows_live'])
+                self.assertEqual(rpc('pause', dry_run=False)['state'], 'paused')
+                rpc('config', **replay, denied=True)
+                self.assertEqual(rpc('info')['state'], 'paused')
+                self.assertTrue(rpc('resume', **replay)['dry_run'])
+                self.send()
+                self.assertTrue(wait_until(lambda: self.servo._dry_run_applied == 1))
+                self.assertEqual(rpc('stop', dry_run=False)['state'], 'idle')
+                rpc('start', **wire, **replay, denied=True)
+                self.assertTrue(rpc('start', **wire)['dry_run'])
+                rpc('stop')
+                acquire.assert_not_called()
+                self.assertFalse(self.ros.published or self.ros.sent_services)
+
     def test_legacy_navigation_mount_is_visible_in_dry_run_and_disabled_stays_disabled(self):
         plugins = {'base_drive': {'enabled': True}, 'loco_state': {'enabled': True}}
-        for extra, visible in (({}, True), ({'base_servo': {'enabled': False}}, False),
+        for extra, visible in (({}, True), ({'base_servo': {'enabled': True}}, True),
+                               ({'base_servo': {'enabled': False}}, False),
+                               ({'base_servo': {'enabled': False, 'dry_run': False}}, False),
                                ({'base_drive': {'enabled': False}}, False)):
             bundle = driver.KuavoBundle({'plugins': {**plugins, **extra}},
                                         'legacy', fixtures.FakeRos1(), fixtures.FakeNode())
@@ -531,13 +588,19 @@ class BaseServoTests(unittest.TestCase):
                 tools = {t['name']: t for t in bundle.get_all_tools()}
                 self.assertEqual('base_servo' in tools, visible)
                 info = bundle.dispatch('base_servo', {'action': 'info'})
+                replay = bundle.dispatch('base_servo', {'action': 'config', 'dry_run': False})
                 if visible:
+                    self.assertEqual(replay['state'], 'error')
+                    self.assertIn('plugins.base_servo.dry_run', replay['error'])
+                    self.assertTrue(bundle.dispatch('base_servo', {'action': 'info'})['dry_run'])
                     self.assertTrue(info['dry_run'])
                     self.assertEqual(info['state'], 'idle')
                     self.assertNotIn('dry_run', tools['base_servo']['inputSchema']
                                      ['x-action-params']['config']['params'])
                 else:
                     self.assertIsNone(info)
+                    self.assertIsNone(replay)
+                self.assertFalse(bundle.ros1.published or bundle.ros1.sent_services)
             finally:
                 bundle.close()
         with self.assertRaises(ValueError):

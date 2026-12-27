@@ -443,14 +443,23 @@ ready 仅表示卡片生命周期已接受，不表示底盘已完成准备或�
 实测 `/odom` 和停车回执前，不将 `dry_run: false` 用于日常运行。以下实控步骤仅供获准的现场验证使用。
 
 1. 随包 `config.yaml` 中 `plugins.base_servo` 默认启用，低速档 `low`，`dry_run: true`。
-   旧配置缺 `dry_run` 时也空跑，显式 `false` 会允许申请实际控制。旧挂载若同时启用
+   驱动启动时从部署 YAML（可由 `CONFIG_PATH` 指定）读取实控许可。随包配置和缺少
+   `dry_run` 的旧挂载均只允许空跑。此时 `info.deployment_allows_live` 为 `false`，
+   画布、直接调用或重放的 `config`、`start` 请求若携带 `dry_run: false`，会报错并保留原配置。
+   暂停和停车仍可用。旧挂载若同时启用
    `base_drive` 和 `loco_state`、未配置本卡，升级后默认显示且只空跑。
    仅点动的旧白名单和显式 `enabled: false` 保持原意。YAML 重启后生效。
    `plugins` 及其中的 `base_drive`、`loco_state` 必须为映射，`enabled` 要用 YAML 布尔值。
    若字段类型错误，驱动在注册 ROS 话题前报告配置路径并拒绝启动，请修正后重启。
 2. 在画布配置中确认空跑，再接入单路速度流。用 `info` 查看 `dry_run: true` 和
    `dry_run_applied` 随有效帧递增。空跑不申请控制。速度档或空跑配置变更会先停车并暂停，
-   清除排队帧。Agent 调速只提供 `speed_preset`，可选 `low`、`medium`、`high`。
+   清除排队帧。Agent 调速表单列出 `speed_preset`，可选 `low`、`medium`、`high`。
+   表单不验证调用者身份。只有在独立获准的现场验证中，才可由部署方开启实控许可。
+   变更前先安全停车并断开速度流，再在部署文件中显式设置 `plugins.base_servo.dry_run: false`
+   并重启驱动。此时 `deployment_allows_live` 为 `true`，且初始已退出空跑。
+   重新接线前先在画布设为空跑并核对 `info`。
+   这项许可对所有可调用本卡的请求生效，任何调用方均可请求退出空跑，仍受控制权和反馈检查约束。
+   若要撤销许可，先安全停车，恢复部署文件中的 `dry_run: true` 后重启并核对 `info`。
    切档后重启 Navi 读取新限值。启动失败后，重试不会沿用上次被拒绝的实控参数。
    已订阅时，重复启动给出非法档位或更换输入话题会被拒绝，原订阅与配置保持不变。
    配置后对原话题重复 `start` 仍保持暂停。显式恢复后使用下一周期的新帧。
@@ -460,7 +469,7 @@ ready 仅表示卡片生命周期已接受，不表示底盘已完成准备或�
    本卡从已有运行时底盘模型或 costmap 的前后边界求和后折半。无有效数据时不声明。
    检查 `stamp_ms` 和 `obs_stamp_ms`。工作线程约每 50 ms 检查一次，以指令有效期、
    观测剩余时间和 300 ms 断流限制中最短者为准。超时、未来、越界和恢复前的帧不能续期。
-4. 取得现场运动授权并确认安全后，核查 `control_ownership`、使能反馈、BaseArm、
+4. 取得现场运动授权、确认安全且 `deployment_allows_live: true` 时，核查 `control_ownership`、使能反馈、BaseArm、
    底盘 AUTO、无急停或故障、主电池有效且非空、上位机通道已建立，再退出空跑。
    通道由已获授权的控制流程（如 `base_drive`）完成上位机交接后建立。先确认前一动作已结束、
    底盘停稳、速度源为 `nav_mpc_move_base`。全身暂停或 ROS 1 重连会使旧交接失效。

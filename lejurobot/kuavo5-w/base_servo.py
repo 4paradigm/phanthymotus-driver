@@ -140,6 +140,9 @@ class BaseServo:
         self._speed_preset, self._linear_limit, self._angular_limit = _validated_speed_preset(
             cfg.get('speed_preset', DEFAULT_SPEED_PRESET))
         self._dry_run = _validated_dry_run(cfg.get('dry_run', True))
+        # Only an explicit false in the startup configuration permits live output.
+        # Canvas and Agent requests both arrive as ordinary MCP arguments.
+        self._deployment_allows_live = not self._dry_run
         self._subscription = None
         self._subscription_generation = 0
         self._thread = None
@@ -166,7 +169,7 @@ class BaseServo:
         )
         tool = {'name': self.PREFIX, 'type': 'actuator', 'multiInstance': False,
                 'description': (f'≤{LINEAR_LIMIT:g} m/s、{ANGULAR_LIMIT:g} rad/s；断流300ms发零速。'
-                                'ActuCore Navi 底盘速度流，随包默认空跑，与其他底盘动作互斥。'
+                                'ActuCore Navi 底盘速度流，随包只允许空跑，与其他底盘动作互斥。'
                                 '实控要求 BaseArm 和上位机速度桥已就绪。通道失效须先由现场确认恢复，本卡不使能或解除急停。'),
                 'topic_in': [{'format': 'control/velocity', 'desc': '6维机身速度[vx,vy,vz,wx,wy,wz]；m/s、rad/s'}],
                 'inputSchema': {'type': 'object', 'required': ['action'],
@@ -184,7 +187,9 @@ class BaseServo:
                                      'enum': list(SPEED_FRACTIONS),
                                      'description': f'底盘速度档位：{preset_desc}；切档先停车，随后重启 navi 读取新上限。'},
                     'dry_run': {'type': 'boolean', 'default': self._dry_run,
-                                'description': '空跑时仅校验、限幅与计数。切换后伺服暂停，恢复须重新确认控制权并发送新帧。'}}}}
+                                'description': ('空跑时仅校验、限幅与计数。切换后伺服暂停，恢复须重新确认控制权并发送新帧。'
+                                                if self._deployment_allows_live else
+                                                '当前部署仅允许空跑。画布配置与启动参数均不能开启实控。')}}}}
         action_settings = copy.deepcopy(tool['configSchema']['properties'])
         for field in action_settings.values():
             field.pop('default', None)
@@ -220,8 +225,6 @@ class BaseServo:
 
     def _configure(self, args, topic=None, expected_subscription=None):
         """A live change must fence queued/in-flight frames and confirm the hold."""
-        # Canvas can set dry_run; the Agent's x-action-params intentionally
-        # exposes only speed_preset so it cannot opt into live output.
         with self._lock:
             if self._closed.is_set():
                 raise RuntimeError('driver is shutting down')
@@ -234,6 +237,9 @@ class BaseServo:
                 self._speed_preset if args.get('speed_preset') is None else args['speed_preset'])
             dry_run = _validated_dry_run(
                 self._dry_run if args.get('dry_run') is None else args['dry_run'])
+            if not dry_run and not self._deployment_allows_live:
+                raise ValueError('base servo live output blocked: plugins.base_servo.dry_run '
+                                 'was not explicitly false at driver startup')
             if (preset, dry_run) == (self._speed_preset, self._dry_run):
                 return
         if subscription is not None:
@@ -254,6 +260,7 @@ class BaseServo:
                     'input': self._topic,
                     'speed_preset': self._speed_preset,
                     'dry_run': self._dry_run,
+                    'deployment_allows_live': self._deployment_allows_live,
                     'control_interface': self._descriptor(),
                     'applied': self._applied,
                     'dry_run_applied': self._dry_run_applied,
@@ -589,6 +596,7 @@ class BaseServo:
                         request_epoch=self._epoch, validate=self._current,
                         linear_limit=self._linear_limit, angular_limit=self._angular_limit)
                 self._require_ready()
+                # Lease acquisition and feedback checks can outlast a valid frame.
                 if not self._fresh():
                     self._hold()
                     return
