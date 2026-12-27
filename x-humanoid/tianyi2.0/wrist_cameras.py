@@ -66,7 +66,8 @@ def _report(status_queue, status):
             pass
 
 
-def _capture_worker(namespace, device, profiles, quality, routes, control, stop_event, status_queue):
+def _capture_worker(namespace, device, profiles, quality, routes, control, stop_event, status_queue,
+                    route_ready):
     """SDK, encoding and ROS live here; route ACK serializes stop with publish."""
     from common import logsafe
     logsafe.install()
@@ -81,8 +82,8 @@ def _capture_worker(namespace, device, profiles, quality, routes, control, stop_
               'sdk_timestamp_ms': {}, 'depth_scale_m': None, 'device_name': device['name']}
 
     def listen():
-        # Starts before SDK initialization, so adding a second card during
-        # first-frame startup does not kill the shared camera owner.
+        # The control channel can serve routes before the SDK has any frames.
+        route_ready.set()
         try:
             while not stop_event.is_set():
                 if control.poll(.1):
@@ -237,6 +238,8 @@ class WristCameraSession:
         self._ctx = mp.get_context('spawn')
         self._lock = threading.RLock()
         self._proc = self._control = self._queue = self._quit = None
+        self._route_ready = None
+        self._startup_deadline = 0.
         self._revision = 0
 
     def _drain(self):
@@ -276,16 +279,30 @@ class WristCameraSession:
             self._queue.cancel_join_thread()
             self._queue.close()
         self._proc = self._control = self._queue = self._quit = None
+        self._route_ready = None
 
     def _sync(self):
-        self._revision += 1
         try:
+            # Process.start() can return before the child imports this module.
+            # A second card shares the original worker's remaining startup time.
+            while not self._route_ready.is_set():
+                if not self._proc.is_alive():
+                    raise RuntimeError(f'Camera capture worker exited during startup (exitcode {self._proc.exitcode})')
+                remaining = self._startup_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError('Camera route listener startup timed out')
+                self._route_ready.wait(min(.05, remaining))
+            self._revision += 1
             self._control.send((self._revision, dict(self.routes)))
-            if not self._control.poll(ROUTE_TIMEOUT_SECONDS) or self._control.recv() != self._revision:
+            if not self._control.poll(ROUTE_TIMEOUT_SECONDS):
                 raise RuntimeError('Camera route update timed out')
+            if self._control.recv() != self._revision:
+                raise RuntimeError('Camera route revision mismatch')
         except (OSError, EOFError, RuntimeError) as exc:
+            self._drain()
             self._close()
-            self._status['error'] = str(exc)
+            self._status['error'] = (self._status.get('error') or str(exc)
+                                     or 'Camera capture worker exited during route update')
 
     def add(self, instance_id, side):
         with self._lock:
@@ -298,12 +315,15 @@ class WristCameraSession:
                 return
             self._close()
             self._status = {}
-            self._requested_at = {key: time.monotonic() for key in self.routes}
+            started = time.monotonic()
+            self._requested_at = dict.fromkeys(self.routes, started)
+            self._startup_deadline = started + STARTUP_SECONDS
             self._control, child_control = self._ctx.Pipe()
             self._queue, self._quit = self._ctx.Queue(maxsize=8), self._ctx.Event()
+            self._route_ready = self._ctx.Event()
             self._proc = self._ctx.Process(target=_capture_worker,
                 args=(self.namespace, self.device, self.profiles, self.jpeg_quality,
-                      dict(self.routes), child_control, self._quit, self._queue), daemon=True)
+                      dict(self.routes), child_control, self._quit, self._queue, self._route_ready), daemon=True)
             try:
                 self._proc.start()
             finally:

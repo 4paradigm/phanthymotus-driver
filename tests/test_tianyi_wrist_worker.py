@@ -43,6 +43,22 @@ def capture(monkeypatch, tmp_path):
     control, child_control = mp.get_context('spawn').Pipe()
     stop, ready = threading.Event(), threading.Event()
     statuses, published, hooks = queue.Queue(), [], {}
+    _install_capture_fakes(monkeypatch, stop, published, hooks)
+    def update(routes):
+        control.send((1, routes))
+        assert control.poll(2), 'route change did not acknowledge'
+        assert control.recv() == 1
+    def run(depth=True):
+        wrist._capture_worker('robot', descriptor(depth), profiles(depth), 85,
+                              {'card-a': 'left', 'card-b': 'right'}, child_control, stop, statuses, ready)
+    yield NS(run=run, hooks=hooks, published=published, stop=stop, update=update,
+             statuses=statuses, control=control, child_control=child_control)
+    stop.set()
+    control.close()
+    child_control.close()
+
+
+def _install_capture_fakes(monkeypatch, stop, published, hooks):
     depth = np.full((480, 640), 1000, np.uint16)
     rgb = np.zeros((480, 640, 3), np.uint8)
     intr = NS(width=640, height=480, fx=600, fy=601, ppx=319, ppy=239, coeffs=[0.] * 5, model='none')
@@ -90,18 +106,55 @@ def capture(monkeypatch, tmp_path):
     msg.CompressedImage = lambda: NS(header=NS())
     for name, value in [('rclpy', ros), ('rclpy.qos', qos), ('sensor_msgs', ModuleType('sensor_msgs')), ('sensor_msgs.msg', msg)]:
         monkeypatch.setitem(sys.modules, name, value)
-    def update(routes):
-        control.send((1, routes))
-        assert control.poll(2), 'route change did not acknowledge'
-        assert control.recv() == 1
-    def run(depth=True):
-        wrist._capture_worker('robot', descriptor(depth), profiles(depth), 85,
-                              {'card-a': 'left', 'card-b': 'right'}, child_control, stop, statuses)
-    yield NS(run=run, hooks=hooks, published=published, stop=stop, update=update,
-             statuses=statuses, control=control, child_control=child_control)
-    stop.set()
-    control.close()
-    child_control.close()
+
+
+def _slow_capture_worker(*args, dds, permit_frames, left, right):
+    # Delay the real listener beyond the ACK budget. Leave SDK startup gated
+    # separately so listener readiness cannot be mistaken for a first frame.
+    stop = args[6]
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(wrist, 'DDS_PROFILE', dds)
+        def startup():
+            while not permit_frames.is_set() and not stop.wait(.02):
+                pass
+        def publish(topic):
+            if topic.endswith('card_a/left_rgb'):
+                left.set()
+            if topic.endswith('card_b/right_rgb'):
+                right.set()
+        hooks = {'startup': startup,
+                 'publish': publish, 'wait': lambda: stop.wait(.05), 'frame_count': 100}
+        _install_capture_fakes(mp, stop, [], hooks)
+        time.sleep(2.2)
+        wrist._capture_worker(*args)
+
+
+def test_slow_capture_routes_before_first_frame(monkeypatch, tmp_path):
+    s = wrist.WristCameraSession('robot', descriptor(), profiles())
+    dds = tmp_path / 'dds.xml'
+    dds.write_text('<dds/>')
+    permit_frames, left, right = (s._ctx.Event() for _ in range(3))
+    monkeypatch.setattr(wrist, '_capture_worker', partial(
+        _slow_capture_worker, dds=str(dds), permit_frames=permit_frames, left=left, right=right))
+    try:
+        s.add('card-a', 'left')
+        process = s._proc
+        s.add('card-b', 'right')
+        states = [s.info(card, side) for card, side in s.routes.items()]
+        assert [info['state'] for info in states] == ['loading', 'loading'], [i['error'] for i in states]
+        assert s._proc is process and process.is_alive()
+        permit_frames.set()
+        assert left.wait(3) and right.wait(3)
+        deadline = time.monotonic() + 3.
+        while s.info('card-a', 'left')['state'] == 'loading' and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert all(s.info(card, side)['state'] == 'running' for card, side in s.routes.items())
+        s.remove('card-a')
+        assert s._proc is process and process.is_alive()
+        s.remove('card-b')
+        assert s._proc is None
+    finally:
+        s.close()
 
 
 def test_rgbd_worker_fans_out_real_depth_units_without_model_check(capture):
@@ -192,33 +245,91 @@ def test_session_reports_missing_channel_even_with_fresh_sibling(monkeypatch):
     assert info['camera_info'][0]['K'] is None
 
 
-def _routing_worker(namespace, device, selected, quality, routes, control, stop, statuses,
-                    *, withhold_ack=None):
-    # Signal startup separately so it cannot be mistaken for a route revision.
-    statuses.put(('ready', routes))
+def _routing_worker(namespace, device, selected, quality, routes, control, stop, statuses, route_ready,
+                    *, withhold_ack=None, wrong_revision=False):
+    route_ready.set()
     while not stop.is_set():
         if control.poll(.05):
             revision, routes = control.recv()
             if withhold_ack is None:
-                control.send(revision)
+                control.send(revision + 1 if wrong_revision else revision)
             else:
-                withhold_ack.set()
+                withhold_ack.value = time.monotonic()
 
 
 def _wait_for_routing_worker(session):
-    # Process.start() can return before the spawn child has imported this module.
-    assert session._queue.get(timeout=wrist.STARTUP_SECONDS) == ('ready', session.routes)
+    if not session._route_ready.wait(wrist.STARTUP_SECONDS):
+        proc = session._proc
+        pytest.fail(f'listener not ready: alive={proc.is_alive()}, exitcode={proc.exitcode}')
+    assert session.healthy()
+    assert session.info('card-a', 'left')['state'] == 'loading'
+
+
+def _no_listener(namespace, device, selected, quality, routes, control, stop, statuses, route_ready,
+                 *, entered, exit_now):
+    entered.set()
+    while not stop.wait(.02) and not exit_now.is_set():
+        pass
+
+
+@pytest.mark.parametrize('exit_during_wait', [False, True])
+def test_route_listener_startup_uses_remaining_budget_or_fails_on_exit(monkeypatch, exit_during_wait):
+    s = wrist.WristCameraSession('robot', descriptor(), profiles())
+    entered, exit_now = s._ctx.Event(), s._ctx.Event()
+    monkeypatch.setattr(wrist, '_capture_worker', partial(_no_listener, entered=entered, exit_now=exit_now))
+    try:
+        s.add('card-a', 'left')
+        assert entered.wait(wrist.STARTUP_SECONDS)
+        if exit_during_wait:
+            wait = s._route_ready.wait
+            def exit_on_wait(timeout):
+                exit_now.set()
+                return wait(timeout)
+            monkeypatch.setattr(s._route_ready, 'wait', exit_on_wait)
+        else:
+            # Simulate an already slow launch, leaving half a second to listen.
+            offset = s._requested_at['card-a'] + wrist.STARTUP_SECONDS - .5 - time.monotonic()
+            monkeypatch.setattr(wrist, 'time', NS(monotonic=lambda: time.monotonic() + offset))
+        started = time.monotonic()
+        s.add('card-b', 'right')
+        elapsed = time.monotonic() - started
+        assert s._proc is None and not s.healthy()
+        assert elapsed < wrist.ROUTE_TIMEOUT_SECONDS
+        error = s.info('card-a', 'left')['streams']['rgb']['error']
+        if exit_during_wait:
+            assert 'worker exited during startup' in error and 'exitcode' in error
+        else:
+            assert elapsed >= .45
+            assert error == 'Camera route listener startup timed out'
+    finally:
+        s.close()
+
+
+def test_wrong_route_revision_is_not_an_ack_or_a_timeout(monkeypatch):
+    s = wrist.WristCameraSession('robot', descriptor(), profiles())
+    monkeypatch.setattr(wrist, '_capture_worker', partial(_routing_worker, wrong_revision=True))
+    try:
+        s.add('card-a', 'left')
+        s.add('card-b', 'right')
+        assert s._proc is None and not s.healthy()
+        assert s.info('card-a', 'left')['streams']['rgb']['error'] == 'Camera route revision mismatch'
+    finally:
+        s.close()
 
 
 def test_route_timeout_closes_unresponsive_child_and_allows_restart(monkeypatch):
     s = wrist.WristCameraSession('robot', descriptor(), profiles())
-    received = s._ctx.Event()
+    received = s._ctx.Value('d', 0.)
     monkeypatch.setattr(wrist, '_capture_worker', partial(_routing_worker, withhold_ack=received))
     try:
         s.add('card-a', 'left')
         _wait_for_routing_worker(s)
+        started = time.monotonic()
         s.add('card-b', 'right')
-        assert received.is_set(), 'worker did not receive the route update'
+        elapsed = time.monotonic() - started
+        assert wrist.ROUTE_TIMEOUT_SECONDS == 2.
+        assert started <= received.value < started + wrist.ROUTE_TIMEOUT_SECONDS
+        assert wrist.ROUTE_TIMEOUT_SECONDS - .05 <= elapsed < wrist.ROUTE_TIMEOUT_SECONDS + 2.
         assert s._proc is None
         assert not s.healthy()
         info = s.info('card-a', 'left')
@@ -238,8 +349,8 @@ def test_real_session_add_remove_routes_keeps_shared_process(monkeypatch):
     try:
         s.add('card-a', 'left')
         process = s._proc
-        _wait_for_routing_worker(s)
         s.add('card-b', 'right')
+        assert s.healthy() and s.routes == {'card-a': 'left', 'card-b': 'right'}
         s.remove('card-a')
         assert s._revision == 2
         assert s._proc is process and process.is_alive()
