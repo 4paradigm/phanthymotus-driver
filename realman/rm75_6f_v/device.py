@@ -1924,7 +1924,7 @@ class CartesianPlugin:
 
 def build_plugins(config, namespace, ros2):
     from pick_place import PickPlacePlugin
-    from realman.rm75_6f_v.weigh import build_weigh
+    from rm75_weigh import build_weigh
     from servo import RM75ServoPlugin
 
     client = RM75SDKClient(config)

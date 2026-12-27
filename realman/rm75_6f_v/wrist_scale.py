@@ -8,6 +8,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from statistics import median
 
+from numeric import is_finite_number
+
 G = 9.80665
 SAMPLE_INTERVAL_S = 0.1
 WINDOW = 15
@@ -23,18 +25,14 @@ class MeasurementError(Exception):
         self.details = details
 
 
-def _error(code, message, **details):
+def error_result(code, message, **details):
     return {"state": "error", "experimental": True, "valid": False,
             "code": code, "error": message, **details}
 
 
-def _finite(value):
-    return type(value) is int or (type(value) is float and math.isfinite(value))
-
-
 def _vector(values, size, name):
     if (not isinstance(values, (list, tuple)) or len(values) != size
-            or not all(_finite(v) for v in values)):
+            or not all(is_finite_number(v) for v in values)):
         raise MeasurementError("invalid_sample", f"{name} 需要 {size} 个有效数值")
     return tuple(values)
 
@@ -74,7 +72,7 @@ class WristScale:
         self._clock = clock
         self.zero = None
         self.scale = config.get("scale")
-        if self.scale is not None and (not _finite(self.scale) or self.scale <= 0):
+        if self.scale is not None and (not is_finite_number(self.scale) or self.scale <= 0):
             raise ValueError("Invalid wrist scale")
 
     def _sample_once(self):
@@ -83,7 +81,7 @@ class WristScale:
         force = _vector(data.get("force_data") if isinstance(data, dict) else None, 6, "force_data")
         compensated = data.get("zero_force_data")
         external_z = (float(compensated[2]) if isinstance(compensated, (list, tuple)) and len(compensated) == 6
-                      and all(_finite(v) for v in compensated) and any(compensated) else None)
+                      and all(is_finite_number(v) for v in compensated) and any(compensated) else None)
         return force[:3], q, external_z
 
     def check_sensor(self):
@@ -170,7 +168,7 @@ class WristScale:
                 candidates = matching
                 diagnostics["baseline_joint_error_deg"] = errors
                 if not candidates:
-                    return _error("baseline_pose_mismatch", "空载与持物采样的关节姿态不一致", **diagnostics)
+                    return error_result("baseline_pose_mismatch", "空载与持物采样的关节姿态不一致", **diagnostics)
 
         noise_n = max(span(reading), *(span(baseline) for _, baseline, _ in candidates))
         diagnostics["noise_n"] = round(noise_n, 5)
@@ -185,7 +183,7 @@ class WristScale:
             delta = before + fraction * (after - before)
         diagnostics["baseline_source"] = source
         if not resolved:
-            return _error("below_resolution", "竖直力差无法与波动或零点漂移区分", **diagnostics)
+            return error_result("below_resolution", "竖直力差无法与波动或零点漂移区分", **diagnostics)
         raw_g = abs(delta) * 1000 / G
         mass_g = raw_g / (self.scale or 1.0)
         return {**self.stats(reading), **diagnostics, "state": "weighed", "valid": True,

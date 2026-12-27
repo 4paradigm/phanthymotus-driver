@@ -7,8 +7,8 @@ from unittest.mock import Mock, patch
 
 import test_realman_pick_place  # Set up driver imports like the transfer suite.
 from hardware import _sdk_result
-from realman.rm75_6f_v import weigh
-from realman.rm75_6f_v.wrist_scale import G, WristScale, _window
+import rm75_weigh as weigh
+from wrist_scale import G, WristScale, _window
 
 
 def window(z, time=0, angle=0):
@@ -71,32 +71,42 @@ class CardTests(unittest.TestCase):
         self.card._active = cycle
         return cycle
 
-    def cancel_during_motion(self):
+    def stop_during_motion(self):
         cycle = self.start_cycle()
         self.card.safety["max_motion_seconds"] = 300
         cycle.scale.check_sensor = Mock()
 
-        def interrupt():
+        moving = threading.Event()
+
+        def wait_for_stop():
             cycle.sent = True
-            self.card.dispatch("cancel", {})
+            moving.set()
+            cycle.cancel.wait(3)
             cycle.motion.check_cancel()
 
-        cycle._observe = interrupt
-        self.card._worker(cycle)
+        cycle._observe = wait_for_stop
+        worker = threading.Thread(target=self.card._worker, args=(cycle,))
+        worker.start()
+        self.assertTrue(moving.wait(3))
+        hook = self.card.get_tool()["inputSchema"]["x-hooks"]["on_interrupt_motion"]
+        self.assertEqual(self.card.dispatch(**hook, args={})["state"], "idle")
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.card.inputs.stop.assert_called_once()
         self.card.arm.command.assert_called_once_with("rm_set_arm_slow_stop")
         self.assertEqual(self.card._last_job["status"], "cancelled")
         return cycle.result
 
-    def test_cancel_during_motion(self):
+    def test_stop_during_motion(self):
         with patch.object(weigh._Motion, "settled") as settled:
-            result = self.cancel_during_motion()
+            result = self.stop_during_motion()
             settled.assert_called_once()
         self.assertFalse(result["recovery_required"])
         self.assertFalse(self.card.arm.motion_lock.locked())
 
     def test_failed_stop_blocks_reset(self):
         self.card.arm.command.side_effect = RuntimeError("stop failed")
-        result = self.cancel_during_motion()
+        result = self.stop_during_motion()
         self.assertEqual(result["stop_error"], "stop failed")
         self.assertTrue(result["recovery_required"])
         reply = self.card.dispatch("reset", {"confirm": True, "palm_empty": True})
@@ -128,13 +138,91 @@ class CardTests(unittest.TestCase):
     def test_interrupt(self):
         schema = self.card.get_tool()["inputSchema"]
         self.assertEqual(schema["x-resource"], ["arm"])
-        self.assertEqual(set(schema["properties"]["action"]["enum"]), {"prepare", "weigh", "reset", "read"})
+        actions = {"prepare", "weigh", "reset", "read"}
+        self.assertEqual(set(schema["properties"]["action"]["enum"]), actions)
+        self.assertEqual(set(schema["x-action-params"]), actions)
+        self.assertEqual(schema["x-hooks"], {"on_interrupt_motion": {"action": "stop"},
+                                             "on_interrupt_all": {"action": "stop"}})
+        self.assertEqual(schema["x-completion"]["actions"], ["weigh"])
         self.assertEqual(self.card.dispatch("weigh", {})["code"], "confirmation_required")
-        active = self.card._active = Mock(action_id="current")
-        self.card.dispatch("cancel", {"action_id": "old"})
-        active.request_stop.assert_not_called()
-        self.card.dispatch(schema["x-hooks"]["on_interrupt_motion"]["action"], {})
-        active.request_stop.assert_called_once()
+        self.assertEqual(self.card.dispatch("cancel", {})["code"], "unsupported_action")
+
+    def test_speed_limits(self):
+        self.card.safety["max_speed_percent"] = 10
+        self.card.pick_place.motion_config.return_value = {"speed_percent": 50}
+        self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 10)
+        self.card.safety["weigh_max_speed_percent"] = 50
+        self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 50)
+        self.card.pick_place.motion_config.return_value = {"speed_percent": 8}
+        self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 8)
+
+    def test_device_bindings(self):
+        self.card.vision["enabled"] = True
+        self.card.arm.status.return_value = {"endpoint": "arm:8080"}
+        self.card.inputs.identity.return_value = {"serial_number": "camera"}
+        self.card.inputs.info.return_value = {"fresh": True}
+        self.card.safety["max_motion_seconds"] = 300
+        self.card.pick_place.motion_config.return_value = {"speed_percent": 10}
+        self.card._prepare = Mock(return_value={"state": "ready"})
+        for value in ("", None, "  "):
+            self.card.vision.update(endpoint=value, camera_serial=value)
+            self.assertEqual(self.card.dispatch("prepare", {"confirm": True})["state"], "ready")
+        for key, code in [("endpoint", "wrong_controller"), ("camera_serial", "wrong_camera")]:
+            with patch.dict(self.card.vision, {key: "another"}):
+                self.assertEqual(self.card.dispatch("prepare", {"confirm": True})["code"], code)
+        self.card.arm.command.assert_not_called()
+
+    def observation_cycle(self):
+        cycle = self.start_cycle()
+        cycle.station.update(endpoint="arm", camera_serial="cam")
+        cycle.item["label"] = "pear"
+        cycle.inputs.identity.return_value = {"serial_number": "cam"}
+        cycle.inputs.info.return_value = {"fresh": True}
+        cycle.arm.status.return_value = {"endpoint": "arm"}
+        pose = {"pose": [0] * 6, "idle": True}
+        cycle.motion = Mock()
+        cycle.motion.move_to_observation.return_value = ([], {}, pose)
+        cycle.motion.read.return_value = pose
+        cycle.motion.frames.return_value = {}
+        return cycle
+
+    @patch.object(weigh, "Transfer")
+    @patch.object(weigh, "time")
+    @patch.object(weigh.Gripper, "verify")
+    def test_gripper_check_precedes_snapshot_and_stale_move_is_blocked(self, verify, clock, transfer):
+        cycle = self.observation_cycle()
+        clock.monotonic.return_value = 0
+        clock.time.return_value = 100
+
+        def slow_check():
+            clock.monotonic.return_value = 2
+
+        def capture(*args):
+            verify.assert_called_once()
+            return {"input_identity": cycle.source, "captured_at": 100,
+                    "objects": [dict(name="pear", position=[0, 0], confidence=.9)]}, {}
+
+        verify.side_effect = slow_check
+        cycle.motion.capture_at_observation.side_effect = capture
+        cycle._observe()
+        self.assertTrue(cycle.result["position_normalized"])
+        self.assertEqual(cycle.snapshot_time, 2)
+        cycle.set_stage("move_to_pick")
+        clock.monotonic.return_value = 2 + weigh.MAX_FRAME_AGE + .01
+        with self.assertRaises(weigh.MeasurementError) as error:
+            cycle.send("rm_movel")
+        self.assertEqual(error.exception.code, "stale_scene")
+        cycle.arm.command.assert_not_called()
+
+    def test_moved_during_gripper_check(self):
+        cycle = self.observation_cycle()
+        cycle.motion.read.return_value = {"pose": [.003, 0, 0, 0, 0, 0], "idle": True}
+        cycle.motion.retry_feedback.side_effect = lambda sample: sample()
+        with self.assertRaises(weigh.MeasurementError) as error:
+            cycle._observe()
+        self.assertEqual(error.exception.code, "observation_changed")
+        cycle.motion.capture_at_observation.assert_not_called()
+        cycle.arm.command.assert_not_called()
 
     def test_recovery(self):
         lock = self.card.arm.motion_lock = threading.Lock()
@@ -188,7 +276,6 @@ class CardTests(unittest.TestCase):
                 def transfer(stage, top, **kwargs):
                     events.append(stage)
                     if stage == "pick":
-                        self.assertNotIn("close_wait_s", kwargs)
                         kwargs["on_pick_ready"](None)
                     else:
                         self.assertTrue(kwargs["leave_open"])

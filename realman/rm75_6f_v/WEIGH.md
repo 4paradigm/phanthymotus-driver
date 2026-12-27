@@ -5,6 +5,7 @@
 ## 画布
 
 - 同一台相机的深度图接输入 1，RGB 接输入 2，并将这路 RGB 同时接入 VOP。VOP 物品列表接输入 3。
+- 称重卡和抓取卡各自管理视觉订阅，停用一张卡时另一张仍可接收数据。只做称重时，仅需给称重卡连接这三路输入。
 - 将 `remote_message` 接到 `decision_core`，从决策核心的绿色执行端连接到 `weigh` 卡片。本流程无需再调用独立的 `observe` 或 `grab_to`。
 - 确认夹爪空载且本次运动获准，路径包括从当前姿态到观察位。无需提前到达观察位。决策模型不得自行代填确认或失败后自动重试。
 
@@ -21,17 +22,17 @@
 
 收到 `state=running` 后，将返回的 `next_call` 原样作为同一张卡下一次调用的参数。任务仍在运行时等待终态，不重发抓取。卡片仅保留当前或最近一次任务，编号不匹配、重启或重置后返回 `unknown_action`。回调通知由平台接收，不能当作工具名调用。
 
-称重仅占用 `arm`，不占用语音通道。平台的运动中断和全局中断通过内部 `cancel` 请求停止。完成通知不含克数，等同一编号的 `read` 成功后再播报。
+称重仅占用 `arm`。平台的运动中断和全局中断调用 `stop`，停止当前称重并关闭本卡的视觉订阅。再次称重前重新启动卡片。完成通知不含克数，等同一编号的 `read` 成功后再播报。
 
 卡片自动到观察位拍照，定位目标后在上方张爪、去皮。下探到位后记录闭爪前的实际末端位姿，夹起并升回去皮位置称量，再回到记录的抓取位姿，到位后松爪。抓取卡确认夹爪张开后，机械臂上抬、采集补偿读数并回程。张开反馈只能确认夹爪位置，无法确认物品已经脱离，卡片不再通过腕力判断是否可以回程。只有称重有效且回程到位后才用抓取卡的夹持力收爪。确认闭合后，`read(action_id)` 返回 `gripper_closed=true`。取消、故障或无有效称重结果时不追加收爪动作。
 
-结果中的 `pick_z_mm` 和 `release_z_mm` 分别为闭爪和松爪前的基座坐标系末端高度。仅当 `status=completed` 且 `ok`、`valid`、`returned` 均为真时使用顶层 `mass_g` 宣告整轮成功。`returned` 表示机械臂已回程。
+结果中的 `position` 是范围为 [-1, 1] 的归一化图像坐标，`position_normalized=true`。`pick_z_mm` 和 `release_z_mm` 分别为闭爪和松爪前的基座坐标系末端高度，单位为毫米。仅当 `status=completed` 且 `ok`、`valid`、`returned` 均为真时使用顶层 `mass_g` 宣告整轮成功。`returned` 表示机械臂已回程。
 
 回程后只发送一次收爪命令，连续 4 次反馈符合位置、速度和状态要求才确认闭合。若收爪失败，`read(action_id)` 返回错误，不提供播报克数。无参 `read` 仍在 `last_measurement` 保存此次测量供排查，`vision.last.result` 中保留最后一次可用的 `closed_position`、`closed_speed` 和 `closed_dof_state`。若 `recovery_required=true`，停止自动流程并由现场人员处理。
 
 ## 实机测试记录
 
-在 Jetson 和睿尔曼 RM75-6F-V 机械臂上测试。基于 `rm75-weigh-teach:review-v5` 部署称重模块，`weigh.py` 和 `wrist_scale.py` 的 SHA-256 前缀分别为 `69fbece86480` 和 `efd4a707f72c`。工位配置为 `weigh.vision.enabled=true`，按 VOP 标签选择目标（`target_mode=vop_label`），运行速度为 50%。
+在 Jetson 和睿尔曼 RM75-6F-V 机械臂上测试。基于 `rm75-weigh-teach:review-v5` 部署称重模块，测试时的 `weigh.py` 和 `wrist_scale.py` 的 SHA-256 前缀分别为 `69fbece86480` 和 `efd4a707f72c`。工位配置为 `weigh.vision.enabled=true`，按 VOP 标签选择目标（`target_mode=vop_label`）。本次工位运行速度为 50%。仓库默认速度上限为 10%，工位可用 `safety.weigh_max_speed_percent` 单独设置称重上限。
 
 17:04:34，在 PhanthyMotus 画布执行 `weigh`，目标为橘子（`target=orange`）。17:05:22，平台收到任务完成通知，耗时 48 秒。17:06:06，`read` 按同一任务编号返回有效读数 **68.2 克**，摘要显示约 68 克。机械臂已回程，夹爪已合上。
 
@@ -66,6 +67,7 @@ PhanthyMotus 活动日志节选（`read` 返回字段）
 - 默认使用当前绑定的相机和控制器，每次任务开始后固定两者。可用 `camera_serial`、`endpoint` 指定设备。识别置信度沿用 VOP 设置。
 - `targets: {}` 或省略 `targets` 时，直接用 VOP 返回的名称，如 `orange`。若配置了物品列表，则只接受列表中的键，例如 `targets: {橘子: {label: orange}}` 对应 `target=橘子`。列表外的目标返回 `unknown_target`。
 - 每个物品只需 `label`。启用 `enabled` 后沿用抓取卡的深度计算、夹爪反馈和末端位姿检查。
+- 到达观察位后先检查夹爪，再取图。从取得快照到下发首条抓取移动指令，目标选择、深度解码和位姿反馈共用 1 秒，超时返回 `stale_scene`。
 - 本工位按夹爪向下、传感器 Z 轴竖直的安装条件计算。每组取 `force_data` 的 Z 分量中位数，以及七个关节角各自的中位数。空载组与持物组的最大关节角差不超过 1° 时可用作基线。两组都可用时按时间插值，一组可用时采用这一组，两组都不可用时照常放回和回程，返回 `baseline_pose_mismatch`。同一批读数也记录了 `zero_force_data` 的 Z 分量。补偿力较稳、净力方向一致且与原始估计的差异在实测波动范围内时，采用补偿结果。日志用 `force_source` 记录采用的来源。未校准时 `calibrated=false`，结果仅作估算。
 - `prepare` 的 `force_check` 提供两组静止读数，不保存零点。画布未启用时仍可读取，外层 `inputs_unavailable` 表示视觉尚未就绪。内层 `below_resolution` 表示力差未超过采样波动，`unstable` 表示空载窗口波动较大。
 
@@ -75,7 +77,7 @@ PhanthyMotus 活动日志节选（`read` 返回字段）
 
 `read(action_id)` 返回 `mass_g`、`calibrated`、`scale_source` 和 `warnings`。未校准时摘要用“约”并取整到克，数值字段保留原读数。
 
-1° 姿态容差、下表的静置时间和采样间隔为工程估计。0.30 N 是复采阈值，实际分辨能力随当轮波动和漂移变化。整轮共用工位的 `max_motion_seconds` 时间预算，避免反馈异常导致无限等待，超时会中断动作并进入停止处理。
+1° 姿态容差、下表的静置时间和采样间隔为工程估计。0.30 N 是复采阈值，实际分辨能力随当轮波动和漂移变化。整轮运动时限为 `max_motion_seconds`。慢停后和 `reset` 解锁前各用 5 秒核验静止状态，时限为工程估计。
 
 | 阶段 | 到位后额外等待 | 每组样本 | 两次仍不稳定时 |
 |---|---:|---:|---|

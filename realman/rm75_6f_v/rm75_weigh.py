@@ -6,16 +6,18 @@ import time
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
+from numeric import is_finite_number
 from pick_place.completion import Completion
 from pick_place.geometry import positions
+from pick_place.gripper import Gripper
 from pick_place.inputs import MAX_FRAME_AGE, ObservationInputs
-from pick_place.motion import ObservationMotion
+from pick_place.motion import ObservationMotion, pose_close
 from pick_place.transfer import Transfer
-
-from .wrist_scale import MAX_SPAN_N, SAMPLE_INTERVAL_S, WINDOW, MeasurementError, WristScale, _error, _finite
+from wrist_scale import MAX_SPAN_N, SAMPLE_INTERVAL_S, WINDOW, MeasurementError, WristScale, error_result
 
 ACTION = "weigh"
 MAX_WAIT_S = 30
+STOP_SETTLE_S = 5
 SETTLE_S = {"tare": 0.5, "loaded": 0.5, "release": 1.0}
 FIRST_TARE_INTERVAL_S = 0.05
 
@@ -27,7 +29,7 @@ def build_weigh(client, config, ros2, *, pick_place):
 
 def _speed(config, safety):
     limit = safety.get("weigh_max_speed_percent", safety.get("max_speed_percent", 10))
-    if not _finite(limit) or not 1 <= limit <= 100:
+    if not is_finite_number(limit) or not 1 <= limit <= 100:
         raise ValueError("Invalid weigh speed limit")
     return min(config["speed_percent"], int(limit))
 
@@ -58,7 +60,7 @@ def _profile(vision, target, safety, pick_place):
             raise ValueError(f"Missing weigh.vision.{key}")
     config = pick_place.motion_config()
     config["speed_percent"] = _speed(config, safety)
-    if not _finite(safety["max_motion_seconds"]) or safety["max_motion_seconds"] <= 0:
+    if not is_finite_number(safety["max_motion_seconds"]) or safety["max_motion_seconds"] <= 0:
         raise ValueError("Missing action time limit")
     return config, item
 
@@ -154,6 +156,14 @@ class _Cycle:
         self.set_stage("observe")
         deadline = time.monotonic() + self.wait_s if self.wait_s else None
 
+        def check_observation_pose():
+            current = motion.read()
+            if (not current["idle"] or motion.frames() != frames
+                    or not pose_close(current["pose"], initial["pose"], distance=0.001, angle=1)):
+                raise MeasurementError("observation_changed", "夹爪检查期间观察位或坐标系发生变化")
+
+        Gripper(self.arm, motion, self.send, check_observation_pose).verify()
+
         def check_scene():
             motion.check_cancel()
             if deadline is not None and time.monotonic() >= deadline:
@@ -174,13 +184,12 @@ class _Cycle:
                 if deadline is None or exc.code != "target_missing":
                     raise
                 self.set_stage("wait_target")
-        self.result.update(label=self.item["label"], confidence=confidence, position=point,
+        self.result.update(label=self.item["label"], confidence=confidence, position=point, position_normalized=True,
                            observation_id=self.action_id + "_observation")
         observation = self.card.pick_place.make_observation(
             photo, {"observation_id": self.result["observation_id"], "config": self.config}, initial, frames)
         self.transfer = Transfer(self.arm, motion, observation, self.config, [point],
                                  self.send, self.set_stage, return_to_pick=True)
-        self.transfer.gripper.verify()
 
     def _sample(self, key, *, settled_since=None):
         self.transfer.check()
@@ -248,9 +257,9 @@ class _Cycle:
         matched_at = t.gripper.force(self.config["pick_grip_force"])
         released = self._sample("release", settled_since=matched_at)
         if not self.result["grip_confirmed"]:
-            measured = _error("grip_unconfirmed", "夹爪处于行程端点或仍在移动，不能确认夹住物品")
+            measured = error_result("grip_unconfirmed", "夹爪处于行程端点或仍在移动，不能确认夹住物品")
         elif code := self.result["loaded"].get("code") or self.result["release"].get("code"):
-            measured = _error(code, "复采后竖直力仍不稳定，未报告重量")
+            measured = error_result(code, "复采后竖直力仍不稳定，未报告重量")
         else:
             measured = self.scale.measure(loaded, released)
         t.set_stage("return")
@@ -275,7 +284,7 @@ class _Cycle:
             self.request_stop()
         if self.sent and not self.stop_error:
             try:
-                _Motion(self.arm, threading.Event(), 5).settled()
+                _Motion(self.arm, threading.Event(), STOP_SETTLE_S).settled()
             except Exception as stop_exc:
                 self.stop_error = str(stop_exc)[:200]
         progress = self.transfer.progress() if self.transfer else {}
@@ -343,8 +352,8 @@ class WeighPlugin:
         schema["x-completion"] = {"actions": [ACTION],
                                   "timeout": int(self.safety.get("max_motion_seconds", 300)) + 30}
         schema["x-resource"] = ["arm"]
-        schema["x-hooks"] = {"on_interrupt_motion": {"action": "cancel"},
-                             "on_interrupt_all": {"action": "cancel"}}
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"},
+                             "on_interrupt_all": {"action": "stop"}}
         schema["x-is-dangerous"] = True
         return tool(
             self.PREFIX, "actuator",
@@ -355,13 +364,12 @@ class WeighPlugin:
             "收到 running 后下一步调用本卡 read 并原样传入 action_id，禁止重复抓取。"
             "仅在 read 返回相同 action_id、status=completed、valid=true 和顶层 mass_g 后播报一次。"
             "运行中、取消、出错或无读数均不报克数。系统通知不能当作工具名或称重结果。"
-            "task_done 的 summary 必须原样使用本次 read 返回的 summary，不改写、不追加说明。"
-            "returned 仅表示机械臂已回程，物品最终位置未经视觉核实。",
+            "task_done 的 summary 必须原样使用本次 read 返回的 summary，不改写、不追加说明。",
             schema, topic_in=self.inputs.topics())
 
     def _prepare(self, config):
         if not self.arm.motion_lock.acquire(blocking=False):
-            return _error("arm_busy", "机械臂正由其他任务占用")
+            return error_result("arm_busy", "机械臂正由其他任务占用")
         try:
             cancel = threading.Event()
             scale = WristScale(self.client, self.settings, clock=self._clock)
@@ -373,10 +381,10 @@ class WeighPlugin:
                           "first": scale.stats(zero), "second": scale.stats(check),
                           "code": "unstable" if noisy else scale.measure(check).get("code", "force_change")}
             if config is None:
-                return _error("inputs_unavailable", "视觉未启动，已读取静态力数据",
+                return error_result("inputs_unavailable", "视觉未启动，已读取静态力数据",
                               moved=False, force_check=diagnostic)
             if noisy:
-                return _error("unstable_tare", "静态力读数波动较大", moved=False, force_check=diagnostic)
+                return error_result("unstable_tare", "静态力读数波动较大", moved=False, force_check=diagnostic)
             return {"state": "ready", "experimental": True, "moved": False,
                     "speed_percent": config["speed_percent"], "force_check": diagnostic}
         finally:
@@ -386,54 +394,58 @@ class WeighPlugin:
         target = None
         if action == "prepare":
             if args.get("confirm") is not True:
-                return _error("confirm_required", "请确认准备称重")
+                return error_result("confirm_required", "请确认准备称重")
         else:
             if args.get("confirm_motion") is not True:
-                return _error("confirmation_required", "每次运动须显式传 confirm_motion=true")
+                return error_result("confirmation_required", "每次运动须显式传 confirm_motion=true")
             allowed = {"target", "wait_s", "confirm_motion", "instance_id"}
             extra = {key for key in args if not key.startswith("_")} - allowed
             if extra:
-                return _error("bad_arguments", "称重动作不支持这些参数：" + ", ".join(sorted(extra)))
+                return error_result("bad_arguments", "称重动作不支持这些参数：" + ", ".join(sorted(extra)))
             target = args.get("target")
             if not isinstance(target, str) or not target.strip():
-                return _error("bad_arguments", "请指定目标物品")
+                return error_result("bad_arguments", "请指定目标物品")
             target = target.strip()
             wait_s = args.get("wait_s", 0)
-            if not _finite(wait_s) or not 0 <= wait_s <= MAX_WAIT_S:
-                return _error("bad_arguments", f"wait_s 须在 0 到 {MAX_WAIT_S} 秒之间")
+            if not is_finite_number(wait_s) or not 0 <= wait_s <= MAX_WAIT_S:
+                return error_result("bad_arguments", f"wait_s 须在 0 到 {MAX_WAIT_S} 秒之间")
         if self._recovery:
-            return _error("recovery_required", "请先现场确认并安全处理持物或停止状态")
+            return error_result("recovery_required", "请先现场确认并安全处理持物或停止状态")
         if not self._running or self._stopping:
-            return _error("stopped", "称重卡未运行")
+            return error_result("stopped", "称重卡未运行")
         if self._active is not None or self._starting:
-            return _error("busy", "当前卡片正忙")
+            return error_result("busy", "当前卡片正忙")
         if not self.arm.connected:
-            return _error("motion_disabled", "机械臂控制器未连接", endpoint=self.arm.status().get("endpoint"))
+            return error_result("motion_disabled", "机械臂控制器未连接", endpoint=self.arm.status().get("endpoint"))
         if not self.arm.motion_enabled:
-            return _error("motion_disabled", "机械臂驱动为只读模式")
+            return error_result("motion_disabled", "机械臂驱动为只读模式")
         try:
             if not self.inputs.info()["fresh"]:
                 if action == "prepare":
                     return self._prepare(None)
-                return _error("inputs_unavailable", "请检查同源彩色图、深度、VOP 与标定数据")
+                return error_result("inputs_unavailable", "请检查同源彩色图、深度、VOP 与标定数据")
             # Pin the live bindings for this job. Explicit station settings take precedence.
             endpoint = self.arm.status()["endpoint"]
             serial = self.inputs.identity().get("serial_number")
-            station = {"endpoint": endpoint, "camera_serial": serial, **self.vision}
+            station = dict(self.vision)
+            for key, current in (("endpoint", endpoint), ("camera_serial", serial)):
+                value = station.get(key)
+                if value is None or (isinstance(value, str) and not value.strip()):
+                    station[key] = current
             config, item = _profile(station, target, self.safety, self.pick_place)
             if endpoint != station["endpoint"]:
-                return _error("wrong_controller", "控制器与已验证工位不匹配")
+                return error_result("wrong_controller", "控制器与已验证工位不匹配")
             if serial != station["camera_serial"]:
-                return _error("wrong_camera", "相机与工位配置不一致")
+                return error_result("wrong_camera", "相机与工位配置不一致")
             if action == "prepare":
                 return self._prepare(config)
             cycle = _Cycle(self, target, config, item, station, wait_s)
         except MeasurementError as exc:
-            return _error(exc.code, str(exc))
+            return error_result(exc.code, str(exc))
         except (TypeError, KeyError, ValueError, OverflowError, AttributeError, RuntimeError, OSError) as exc:
-            return _error("preflight_failed", str(exc)[:300])
+            return error_result("preflight_failed", str(exc)[:300])
         if not self.arm.motion_lock.acquire(blocking=False):
-            return _error("arm_busy", "机械臂正由其他任务占用")
+            return error_result("arm_busy", "机械臂正由其他任务占用")
         self._active = cycle
         self._last_job = None
         try:
@@ -481,11 +493,6 @@ class WeighPlugin:
             self.arm.motion_lock.release()
         cycle.done.set()
 
-    def _cancel(self, cycle):
-        cycle.cancel.set()
-        cycle.request_stop()
-        return {"state": "stopping", "action_id": cycle.action_id}
-
     def start(self):
         with self._lock:
             self._running = True
@@ -497,7 +504,8 @@ class WeighPlugin:
                 self._starting.set()
             cycle = self._active
             if cycle:
-                self._cancel(cycle)
+                cycle.cancel.set()
+                cycle.request_stop()
         try:
             if cycle:
                 cycle.done.wait()
@@ -514,12 +522,12 @@ class WeighPlugin:
                     "busy": True, "valid": False}
         job = self._last_job
         if not job or job["action_id"] != action_id:
-            return _error("unknown_action", "未找到本次称重记录，不能引用其他任务的重量")
+            return error_result("unknown_action", "未找到本次称重记录，不能引用其他任务的重量")
         result = job["result"]
         if (job["status"] != "completed" or self._recovery
                 or not all(result.get(k) is True for k in ("ok", "valid", "returned", "gripper_closed"))
-                or not _finite(result.get("mass_g"))):
-            return _error(result.get("code", "invalid_result"), result.get("error", "无有效称重结果"),
+                or not is_finite_number(result.get("mass_g"))):
+            return error_result(result.get("code", "invalid_result"), result.get("error", "无有效称重结果"),
                           action_id=action_id, status=job["status"], recovery_required=self._recovery,
                           returned=result.get("returned", False), gripper_closed=result.get("gripper_closed", False))
         target = result["object"]
@@ -543,7 +551,7 @@ class WeighPlugin:
         if action == "start":
             with self._lock:
                 if self._active or self._starting or self._stopping:
-                    return _error("busy", "当前卡片正忙")
+                    return error_result("busy", "当前卡片正忙")
                 token = self._starting = threading.Event()
             try:
                 self.inputs.start(args, cancel=token)
@@ -552,7 +560,7 @@ class WeighPlugin:
                         return {"state": "idle"}
                     self._running = True
             except Exception as exc:
-                return _error("inputs_unavailable", str(exc)[:300])
+                return error_result("inputs_unavailable", str(exc)[:300])
             finally:
                 with self._lock:
                     self._starting = None
@@ -567,7 +575,7 @@ class WeighPlugin:
                     speed = (active.config["speed_percent"] if active
                              else _speed(self.pick_place.motion_config(), self.safety))
                 except (KeyError, TypeError, ValueError) as exc:
-                    return _error("preflight_failed", str(exc)[:300],
+                    return error_result("preflight_failed", str(exc)[:300],
                                   busy=active is not None, recovery_required=self._recovery)
                 data = {
                     "state": "read" if action == "read" else ("ready" if self._running else "idle"),
@@ -600,29 +608,25 @@ class WeighPlugin:
         with self._lock:
             if action in ("prepare", ACTION):
                 return self._begin(action, args)
-            if action == "cancel":
-                if not self._active or args.get("action_id", self._active.action_id) != self._active.action_id:
-                    return _error("unknown_action", "未找到匹配的运行中任务")
-                return self._cancel(self._active)
             if self._active or self._stopping:
-                return _error("busy", "请等待本次任务结束")
+                return error_result("busy", "请等待本次任务结束")
             if action == "reset":
                 if args.get("confirm") is not True:
-                    return _error("confirm_required", "请确认清除称量记录")
+                    return error_result("confirm_required", "请确认清除称量记录")
                 if "palm_empty" in args and not isinstance(args["palm_empty"], bool):
-                    return _error("bad_arguments", "palm_empty 须为布尔值")
+                    return error_result("bad_arguments", "palm_empty 须为布尔值")
                 if self._recovery:
                     if args.get("palm_empty") is not True or self._last_job["result"].get("stop_error"):
-                        return _error("recovery_required", "请现场处理停止故障或确认已恢复且空爪")
+                        return error_result("recovery_required", "请现场处理停止故障或确认已恢复且空爪")
                     try:
                         self.client.ensure_trajectory_ready()
-                        _Motion(self.arm, threading.Event(), 5).settled()
+                        _Motion(self.arm, threading.Event(), STOP_SETTLE_S).settled()
                         self.arm.motion_lock.release()
                     except Exception as exc:
-                        return _error("recovery_required", str(exc)[:200])
+                        return error_result("recovery_required", str(exc)[:200])
                     self._recovery = False
                 self._last_job = None
                 return {"state": "reset", "moved": False}
             if action == "config":
-                return _error("bad_arguments", "请在 vision_pick_and_drop 卡上设置抓取参数")
-            return _error("unsupported_action", "不支持该动作，请刷新称重卡")
+                return error_result("bad_arguments", "请在 vision_pick_and_drop 卡上设置抓取参数")
+            return error_result("unsupported_action", "不支持该动作，请刷新称重卡")

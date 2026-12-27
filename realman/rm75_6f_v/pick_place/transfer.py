@@ -121,14 +121,10 @@ class Transfer:
         # Replay can have distinct measured and nominal XY. Until dispatch,
         # require the original stationary hold as well as the path envelope.
         replay = self.return_to_pick and self.current_stage in ("place_descend", "place_lift")
-        departure_guard = self.path_guard if vertical and replay else None
-
-        def path(feedback):
+        def path(feedback, *, departing=False):
             actual = self.base(feedback["pose"])
             if vertical:
-                if departure_guard is not None:
-                    departure_guard(feedback)
-                xy_limit = 0.001 if feedback["idle"] and departure_guard is None else 0.002
+                xy_limit = 0.001 if feedback["idle"] and not departing else 0.002
                 self.position_guard(np.linalg.norm(actual[:2] - b[:2]), xy_limit,
                                     "Vertical motion left its fixed XY column")
                 self.position_guard(max(min(a[2], b[2]) - actual[2], actual[2] - max(a[2], b[2]), 0),
@@ -141,9 +137,18 @@ class Transfer:
             actual = self.base(feedback["pose"])
             return np.linalg.norm(actual[:2] - b[:2]) <= 0.001 and abs(actual[2] - b[2]) <= 0.001
 
-        self.path_guard = path
+        if vertical and replay:
+            stationary = self.path_guard
+
+            def before_dispatch(feedback):
+                stationary(feedback)
+                path(feedback, departing=True)
+
+            self.path_guard = before_dispatch
+        else:
+            self.path_guard = path
         self._send("rm_movel", target, self.config["speed_percent"], 0, 0, 0)
-        departure_guard = None
+        self.path_guard = path
         self.motion.settled(guard=self.guard,
                             check=self.gripper.state, reached=reached)
         self.hold(target)
@@ -196,7 +201,7 @@ class Transfer:
         self.rotation_completed = True
         return target
 
-    def cycle(self, kind, current, *, on_pick_ready=None, leave_open=False, close_wait_s=1.0):
+    def cycle(self, kind, current, *, on_pick_ready=None, leave_open=False):
         top = [*current[:3], *self.grip_orientation]
         if kind == "place" and self.return_to_pick:
             if self.pick_pose is None:
@@ -229,7 +234,7 @@ class Transfer:
         if kind == "pick":
             # Even an uncertain command acknowledgement may mean it closed.
             self.holding_object_possible = True
-        self.gripper.move(0 if kind == "pick" else 1000, close_wait_s=close_wait_s)
+        self.gripper.move(0 if kind == "pick" else 1000)
         if kind == "place":
             self.holding_object_possible = False
             self.release_completed = True

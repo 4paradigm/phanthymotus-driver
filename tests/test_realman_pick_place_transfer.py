@@ -119,6 +119,13 @@ class TransferTests(unittest.TestCase):
         transfer.pick_pose[2] -= .04
         return transfer
 
+    def test_close_waits_one_second(self):
+        transfer = self.weigh_transfer()
+        started = self.now
+        transfer.gripper.move(0)
+        self.assertGreaterEqual(self.now - started, 1.0)
+        self.assertLess(self.now - started, 1.15)
+
     def test_replay_uses_measured_grasp_and_leaves_gripper_open(self):
         transfer = self.weigh_transfer()
 

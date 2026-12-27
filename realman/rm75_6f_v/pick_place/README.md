@@ -217,6 +217,8 @@ MCP 调用选择：需要放到照片中某个位置时使用 `grab_to`；需要
 4. 仅在 `rotation_deg` 非零时绕夹爪 Rz 旋转并确认停稳，再保持高度、当前姿态和夹持状态水平移动至 B。
 5. 按配置的放置下降距离下降，以力度 100 张爪到位，回到保存的高度，再闭合空爪。
 6. 始终按配置的观察关节角和速度返回观察位并确认停稳。
+
+称重卡通过 `motion_config()` 读取运动配置，通过 `make_observation()` 组装观察数据。`Transfer(return_to_pick=True)` 记录并复用抓取位姿。`cycle()` 在抓取下探前调用 `on_pick_ready` 去皮，放回时用 `leave_open=True` 保持夹爪张开。
 7. 仅在 `observe_after_transfer=true` 时，保存一张新照片、深度及物品列表，刷新当前有效观察；关闭时不拍照。
 
 抓放使用六段直线运动；请求旋转时增加一段固定 TCP 位置的姿态运动，每段仅下发一条 `rm_movel`；随后以一条 `rm_movej` 返回观察位，全部使用 `speed_percent`；
