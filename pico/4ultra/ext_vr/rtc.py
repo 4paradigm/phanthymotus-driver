@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from aiortc import RTCConfiguration, RTCDataChannel, RTCPeerConnection, RTCSessionDescription
+if TYPE_CHECKING:
+    from aiortc import RTCDataChannel, RTCPeerConnection
 
 from .protocol import ProtocolError, TicketError, TicketVerifier
 from .runtime import DeviceRuntime
@@ -49,6 +50,10 @@ class RtcManager:
             )
         if payload["type"] != "offer" or not isinstance(payload["sdp"], str):
             raise RtcRequestError(400, "invalid_offer", "type must be 'offer' and sdp must be a string")
+
+        # Pairing and DDS feedback use WSS only. Load codecs for an actual
+        # offer, before consuming its ticket or touching any existing peer.
+        from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 
         try:
             binding, generation = self._runtime.rtc_authority_snapshot()

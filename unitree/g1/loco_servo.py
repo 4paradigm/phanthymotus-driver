@@ -194,6 +194,12 @@ def _wire_problem(command, source, descriptor):
     for declaration in (command, contract):
         if declaration.get("format", VELOCITY_FORMAT) != VELOCITY_FORMAT:
             return "底盘只接受 control/velocity"
+        groups = declaration.get("groups", [])
+        if (declaration.get("resource", "base") != "base"
+                or not isinstance(groups, list)
+                or any(not isinstance(group, dict) or group.get("resource", "base") != "base"
+                       for group in groups)):
+            return "速度帧或控制分组指定的资源不是底盘 base"
         if any(key in declaration and declaration[key] != descriptor["frame"]
                for key in ("frame", "frame_id")):
             return "底盘只接受 base_link 坐标系"

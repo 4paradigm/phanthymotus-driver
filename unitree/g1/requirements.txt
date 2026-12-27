@@ -1,5 +1,8 @@
 netifaces>=0.11.0
 pyyaml>=6.0
+# LED schema validation and the G1/Pico DDS feedback loop (TLS WebSocket).
+jsonschema==4.26.0
+aiohttp==3.12.15
 opencv-python-headless==4.11.0.86
 numpy==2.2.6
 pyrealsense2>=2.54

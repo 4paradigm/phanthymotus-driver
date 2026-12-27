@@ -585,6 +585,9 @@ def test_delayed_higher_sequence_in_transition_millisecond_is_rejected(wall, tra
 @pytest.mark.parametrize("fields", [
     {"frame_id": "map"}, {"units": {"linear": "cm/s"}}, {"units": {"angular": "deg/s"}},
     {"units": {"time": "ms"}}, {"dof": 4}, {"mode": "joint_position"},
+    {"resource": "head"}, {"groups": [{"resource": "head"}]},
+    {"groups": [{"resource": "base"}, {"resource": "arm"}]},
+    {"groups": ["base"]}, {"groups": None},
 ])
 def test_conflicting_wire_declaration_brakes_even_when_twist_is_finite(echo, fields):
     card, client = open_card()
@@ -593,7 +596,8 @@ def test_conflicting_wire_declaration_brakes_even_when_twist_is_finite(echo, fie
     assert card._info()["last"]["verdict"] == "REFUSED"
     client.SetVelocity.assert_called_once()
     client.StopMove.assert_called_once()
-    good = dict(frame_id="base_link", units={"linear": "m/s", "angular": "rad/s", "time": "s"})
+    good = dict(frame_id="base_link", units={"linear": "m/s", "angular": "rad/s", "time": "s"},
+                resource="base", groups=[{"resource": "base"}])
     card._on_message(frame(2, **({"control_interface": good} if echo else good)))
     assert client.SetVelocity.call_count == 2
     assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
