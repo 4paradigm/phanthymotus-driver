@@ -9,6 +9,7 @@ Running RPC calls in a subprocess with minimal threads avoids this entirely.
 Proven to work in <1s by standalone test (docker exec).
 """
 
+from copy import copy
 import multiprocessing
 import threading
 import time
@@ -60,12 +61,21 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
         return
     # Optional when the streaming chassis is enabled: a long audio/arm RPC
     # must not occupy the StopMove queue. Never split the chassis writers.
+    clients["status"] = _status_reader(loco)
     worker = threading.Thread(target=_serve, args=(*auxiliary, clients), daemon=True)
     worker.start()
     try:
         _serve(cmd_queue, result_queue, {"loco": loco})
     finally:
         worker.join(timeout=1.)
+
+
+def _status_reader(loco):
+    # The bundled SDK stores its scalar timeout on ClientBase, and DDS and
+    # the locked request-id table on its stub. Share the latter without
+    # inheriting temporary servo timeouts or opening another DDS client.
+    # The auxiliary worker gets only the ordinary read, never a motion API.
+    return SimpleNamespace(GetFsmId=copy(loco).GetFsmId)
 
 
 def _serve(cmd_queue, result_queue, clients):
@@ -77,7 +87,7 @@ def _serve(cmd_queue, result_queue, clients):
         if cmd is None:
             break
 
-        client_name = cmd.get("client")  # "loco", "arm", or "audio"
+        client_name = cmd.get("client")  # "loco", "status", "arm", or "audio"
         method = cmd.get("method")
         args = cmd.get("args", [])
         kwargs = cmd.get("kwargs", {})
@@ -224,7 +234,7 @@ class RpcProxy:
         # An explicit fault-recovery stop uses the regular SDK timeout, but
         # queue/lock wait must fit in the same RPC budget as its response.
         budget = SERVO_RPC_S if servo else None
-        if not servo and client == "loco" and method == "StopMove":
+        if not servo and ((client == "loco" and method == "StopMove") or client == "status"):
             budget = timeout
         if not channel._lock.acquire(timeout=budget if budget is not None else -1):
             return None
@@ -258,6 +268,7 @@ class RpcProxy:
             t0 = time.monotonic()
             if budget is not None:
                 timeout = admit_by - t0
+            saw_stale = False
             while True:
                 remaining = timeout - (time.monotonic() - t0)
                 if remaining <= 0:
@@ -266,8 +277,11 @@ class RpcProxy:
                     # subsequent call by one -- which silently corrupts GetFsmId() and
                     # therefore the "don't damp while standing" guard. The seq tag lets
                     # the next caller drop it instead.
-                    print(f"[RpcProxy] {client}.{method} TIMEOUT after {timeout:.1f}s "
-                          f"(seq={seq}); its late reply will be discarded", flush=True)
+                    count = channel._timeout_count = getattr(channel, "_timeout_count", 0) + 1
+                    if count == 1 or count % 100 == 0:
+                        print(f"[RpcProxy] {client}.{method} TIMEOUT after {timeout:.1f}s "
+                              f"(seq={seq}, occurrence={count}); its late reply will be discarded",
+                              flush=True)
                     return None
                 try:
                     r = channel._result_q.get(timeout=remaining)
@@ -275,9 +289,15 @@ class RpcProxy:
                     continue  # re-check the deadline
                 r_seq = r.get("seq")
                 if r_seq != seq:
-                    print(f"[RpcProxy] discarding stale reply seq={r_seq} "
-                          f"while waiting for seq={seq}", flush=True)
+                    saw_stale = True
+                    count = channel._stale_count = getattr(channel, "_stale_count", 0) + 1
+                    if count == 1 or count % 100 == 0:
+                        print(f"[RpcProxy] discarding stale reply seq={r_seq} "
+                              f"while waiting for seq={seq} (occurrence={count})", flush=True)
                     continue
+                channel._timeout_count = 0
+                if not saw_stale:
+                    channel._stale_count = 0
                 break
             if "error" in r:
                 print(f"[RpcProxy] {client}.{method} error: {r['error']}", flush=True)
@@ -338,6 +358,11 @@ class RpcProxy:
 
     def GetFsmId(self):
         return self._call_tuple("loco", "GetFsmId")
+
+    def GetFsmIdForQuery(self):
+        if self._aux is None:
+            return self.GetFsmId()
+        return self._call_tuple("status", "GetFsmId")
 
     def SetFsmId(self, fsm_id: int):
         return self._call_code("loco", "SetFsmId", fsm_id)

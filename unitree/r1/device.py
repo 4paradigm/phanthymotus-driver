@@ -1570,6 +1570,22 @@ class LocoPlugin:
             self._stop_base()
 
     def dispatch(self, action: str, args: dict) -> dict | None:
+        if action == "switch_mode" and args.get("mode") == "get_current_mode":
+            # This read never changes ownership. Do not hold the chassis
+            # lock while the ordinary query waits for its own reply.
+            if hasattr(type(self._client), "GetFsmIdForQuery"):
+                code, fsm_id = self._client.GetFsmIdForQuery()
+            else:
+                code, fsm_id = self._client.GetFsmId()
+            if code != 0:
+                return {"error": f"Cannot read current FSM state (code={code})."}
+            descriptions = {
+                0: "lying down, zero torque mode",
+                1: "lying down, damping mode",
+                4: "locked standing (intermediate, unstable)",
+                811: "standing, locomotion mode",
+            }
+            return {"fsm_id": fsm_id, "description": descriptions.get(fsm_id, "unknown state")}
         # Serialize handoff, RPC and lease publication with servo resume.
         if action in ("move", "stop_move", "switch_mode"):
             with self.base_lock:
@@ -1636,15 +1652,18 @@ class LocoPlugin:
             return out
         elif action == "switch_mode":
             mode = args.get("mode", "")
-            if mode in ("lie2standup", "standup2lie", "emergency_stop"):
-                self._preempt_servo(f"loco.switch_mode({mode})")
-                if mode != "emergency_stop" and self._servo is not None and self._servo.stop_fault:
-                    return {"error": "loco_servo 停车未确认，禁止切换姿态"}
-            if (mode not in ("lie2standup", "standup2lie", "emergency_stop")
-                    and self._servo is not None and hasattr(type(self._client), "GetFsmIdForServo")):
-                code, current_fsm = self._client.GetFsmIdForServo()
-            else:
-                code, current_fsm = self._client.GetFsmId()
+            # Invalid and removed modes need no chassis read or handover.
+            if mode in ("zero_torque", "damp"):
+                return {"error": f"'{mode}' is no longer available. "
+                                 f"Use standup2lie to lie down, or emergency_stop "
+                                 f"if the robot must go limp immediately."}
+            if mode not in ("lie2standup", "standup2lie", "emergency_stop"):
+                return {"error": f"Unknown mode: {mode}. "
+                                 f"Available: lie2standup, standup2lie, emergency_stop, get_current_mode"}
+            self._preempt_servo(f"loco.switch_mode({mode})")
+            if mode != "emergency_stop" and self._servo is not None and self._servo.stop_fault:
+                return {"error": "loco_servo 停车未确认，禁止切换姿态"}
+            code, current_fsm = self._client.GetFsmId()
             print(f"[fsm] switch_mode(mode={mode!r}): GetFsmId -> fsm={current_fsm} "
                   f"(code={code})", flush=True)
             if code != 0:
@@ -1731,30 +1750,6 @@ class LocoPlugin:
                       f"{[s[2] for s in steps]}", flush=True)
                 return self._async_fsm(mode, steps, stop_first=True)
 
-            elif mode in ("zero_torque", "damp"):
-                # Removed from the tool enum: these are raw motor modes, not postures,
-                # and they were the only way for the model to go limp directly. Kept as
-                # an explicit refusal so a stale cached schema or a hand-made call gets
-                # a clear answer instead of silently dropping the robot.
-                print(f"[fsm] switch_mode: REFUSED removed mode {mode!r}", flush=True)
-                return {"error": f"'{mode}' is no longer available. "
-                                 f"Use standup2lie to lie down, or emergency_stop "
-                                 f"if the robot must go limp immediately."}
-
-            elif mode == "get_current_mode":
-                fsm_id = current_fsm
-                FSM_DESCRIPTIONS = {
-                    0: "lying down, zero torque mode",
-                    1: "lying down, damping mode",
-                    4: "locked standing (intermediate, unstable)",
-                    811: "standing, locomotion mode",
-                }
-                desc = FSM_DESCRIPTIONS.get(fsm_id, f"unknown state")
-                return {"fsm_id": fsm_id, "description": desc}
-
-            else:
-                return {"error": f"Unknown mode: {mode}. "
-                                 f"Available: lie2standup, standup2lie, emergency_stop, get_current_mode"}
         # ── Arm actions (tool_name="arm", action = gesture name) ────────────────
         elif action == "release":
             # release_arm (id=99) puts hands down

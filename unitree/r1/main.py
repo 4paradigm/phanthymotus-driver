@@ -409,6 +409,13 @@ def main():
 
 
 def _run_bundle(cfg, namespace, mcp_port, rpc_proxy):
+    # A failed bind must not register another driver's localhost URL or
+    # start plugins. The caller still shuts down the proxy on any failure.
+    with ThreadingHTTPServer(("", mcp_port), make_handler()) as server:
+        _serve_bundle(cfg, namespace, mcp_port, rpc_proxy, server)
+
+
+def _serve_bundle(cfg, namespace, mcp_port, rpc_proxy, server):
     global _bundle
     print("[bundle] RpcProxy subprocess started")
     # Aliases for plugin compatibility
@@ -431,7 +438,6 @@ def _run_bundle(cfg, namespace, mcp_port, rpc_proxy):
 
     _start_registration(mcp_port, cfg.get("name", "Unitree R1"), "driver")
 
-    server = ThreadingHTTPServer(("", mcp_port), make_handler())
     print(f"[bundle] MCP server → http://localhost:{mcp_port}")
 
     def _shutdown(signum, frame):

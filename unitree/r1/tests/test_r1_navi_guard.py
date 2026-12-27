@@ -293,6 +293,37 @@ def bundle_class():
     return env["R1DeviceBundle"]
 
 
+@pytest.mark.parametrize("port, occupied", [(15702, True), (15702, False), (28124, False)])
+def test_port_must_bind_before_plugins_and_registration(port, occupied):
+    tree = ast.parse((BASE / "main.py").read_text(encoding="utf-8"))
+    tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name in ("_run_bundle", "_serve_bundle")]
+    server = Mock()
+    server.__enter__ = Mock(return_value=server)
+    server.__exit__ = Mock(return_value=False)
+    bind = Mock(return_value=server)
+    register, bundle, ros = Mock(), Mock(), Mock()
+    env = dict(ThreadingHTTPServer=bind, make_handler=Mock(), rclpy=ros,
+               threading=Mock(), signal=Mock(), R1DeviceBundle=bundle,
+               _start_registration=register)
+    exec(compile(tree, "main.py", "exec"), env)
+    args = ({"mcp_port": port}, "offline", port, Mock())
+    if occupied:
+        bind.side_effect = OSError("address already in use")
+        with pytest.raises(OSError, match="already in use"):
+            env["_run_bundle"](*args)
+        register.assert_not_called()
+        bundle.assert_not_called()
+        ros.init.assert_not_called()
+    else:
+        env["_run_bundle"](*args)
+        register.assert_called_once_with(port, "Unitree R1", "driver")
+        server.serve_forever.assert_called_once()
+        server.__exit__.assert_called_once()
+        bundle.return_value.stop_all.assert_called_once()
+    assert bind.call_args.args[0] == ("", port)
+
+
 def test_bundle_registration_and_dispatch(monkeypatch):
     bundle = bundle_class()
     fake = Mock()
@@ -397,6 +428,29 @@ def loco_plugin(client):
     return env["LocoPlugin"]({}, "test", Mock(), client)
 
 
+@pytest.mark.parametrize("attached", [False, True])
+@pytest.mark.parametrize("ret", [0, 3104])
+def test_current_mode_is_an_ordinary_read_without_preemption(attached, ret):
+    class Client:
+        GetFsmIdForServo = Mock(return_value=(3104, None))
+        GetFsmId = Mock(return_value=(ret, 811 if not ret else None))
+
+    client = Client()
+    loco = loco_plugin(client)
+    stream = Mock()
+    if attached:
+        loco.attach_servo(stream)
+    result = loco.dispatch("switch_mode", {"mode": "get_current_mode"})
+    if ret:
+        assert "3104" in result["error"] and "fsm_id" not in result
+    else:
+        assert result["fsm_id"] == 811
+    assert "action_id" not in result
+    client.GetFsmId.assert_called_once()
+    client.GetFsmIdForServo.assert_not_called()
+    stream.pause_for_explicit_command.assert_not_called()
+
+
 def test_timed_move_owns_chassis_until_expiry_or_confirmed_stop():
     client = Mock()
     client.SetVelocity.return_value = 0
@@ -456,6 +510,96 @@ def rpc_module():
     rpc = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(rpc)
     return rpc
+
+
+def test_pending_mode_query_does_not_occupy_the_chassis_or_change_the_servo_timeout():
+    rpc = rpc_module()
+    reading, release = threading.Event(), threading.Event()
+    calls = []
+
+    class Client:
+        timeout = 10.
+
+        def SetTimeout(self, value):
+            self.timeout = value
+
+        def GetFsmId(self):
+            calls.append(("read", self.timeout))
+            if self.timeout == 10.:
+                reading.set()
+                assert release.wait(timeout=3)
+            return 0, 811
+
+        def StopMove(self):
+            calls.append(("stop", self.timeout))
+            return 0
+
+    sdk = Client()
+    status = rpc._status_reader(sdk)
+    assert not hasattr(status, "StopMove") and not hasattr(status, "SetVelocity")
+    proxy = rpc.RpcProxy.__new__(rpc.RpcProxy)
+    proxy._aux = SimpleNamespace()
+    workers = []
+    for channel, clients in ((proxy, {"loco": sdk}), (proxy._aux, {"status": status})):
+        channel._cmd_q, channel._result_q = Queue(), Queue()
+        channel._seq, channel._lock = 0, threading.Lock()
+        workers.append(threading.Thread(target=rpc._serve, daemon=True,
+                       args=(channel._cmd_q, channel._result_q, clients)))
+    loco = loco_plugin(proxy)
+    stream = servo.LocoServoPlugin({"dry_run": False}, "r1", Mock(), proxy, loco)
+    stream._open = Mock()
+    assert stream.dispatch("start", {"input_topic": TOPIC})["state"] == "running"
+    result = []
+    query = threading.Thread(target=lambda: result.append(
+        loco.dispatch("switch_mode", {"mode": "get_current_mode"})))
+    try:
+        for worker in workers:
+            worker.start()
+        query.start()
+        assert reading.wait(timeout=1)
+        assert proxy.GetFsmIdForServo() == (0, 811)
+        assert stream.dispatch("pause", {})["state"] == "paused"
+        assert query.is_alive() and not release.is_set()
+        assert calls == [("read", 10.), ("read", .05), ("stop", .05)]
+    finally:
+        release.set()
+        query.join(timeout=2)
+        for channel in (proxy, proxy._aux):
+            channel._cmd_q.put(None)
+        for worker in workers:
+            worker.join(timeout=2)
+    assert result[0]["fsm_id"] == 811 and not any(w.is_alive() for w in workers)
+
+
+def test_rpc_throttles_stale_replies_and_timeouts_until_clean_recovery(clock, capsys):
+    rpc = rpc_module()
+    rpc.time = clock
+    proxy = rpc.RpcProxy.__new__(rpc.RpcProxy)
+    proxy._seq, proxy._lock = 0, threading.Lock()
+    proxy._cmd_q, proxy._result_q = Mock(), Mock()
+
+    def replies(timeout):
+        if proxy._seq == 202:
+            return {"seq": 202, "result": (0, 811)}
+        if replies.previous != proxy._seq:
+            replies.previous = proxy._seq
+            return {"seq": proxy._seq - 1, "result": (0, 1)}
+        clock.advance(101)
+        raise TimeoutError
+
+    replies.previous = None
+    proxy._result_q.get.side_effect = replies
+    for _ in range(201):
+        assert proxy.GetFsmIdForServo() == (3104, None)
+    records = capsys.readouterr().out.splitlines()
+    for kind in ("TIMEOUT", "discarding stale reply"):
+        logs = [line for line in records if kind in line]
+        assert len(logs) == 3
+        for line, count in zip(logs, (1, 100, 200)):
+            assert f"occurrence={count})" in line
+    assert proxy.GetFsmIdForServo() == (0, 811)
+    assert proxy.GetFsmIdForServo() == (3104, None)
+    assert capsys.readouterr().out.count("occurrence=1)") == 2
 
 
 def test_rpc_checks_lease_before_enqueue_and_again_in_worker(monkeypatch, clock):
