@@ -96,10 +96,8 @@ docker build --platform linux/arm64 \
 
 `ROS_BASE_IMAGE` 可指定 ROS 基础镜像，`PYPI_MIRROR` 可指定 Python 包索引。原有 `./build.sh unitree/g1` 入口保持可用，但该脚本会按 `.env` 配置推送镜像。
 
-镜像默认设置 `OPENBLAS_NUM_THREADS=1` 和 `OMP_NUM_THREADS=1`，在 Python 启动前生效。
-十关节逆运动学求解期间，多个数值计算线程会共同消耗进程 CPU 时间。单线程设置适用于
-容器内主进程及其子进程，不改宿主机的线程、功耗或调度配置。IPOPT 仍限制为 65 毫秒
-CPU 时间和 30 次迭代，超时或不收敛仍拒绝动作。部署时若覆盖这两个变量，需重新验证数值自检。
+镜像沿用数值库的线程默认值。IPOPT 对实际姿态求解仍限制为 65 毫秒 CPU 时间和 30 次迭代，
+超时或不收敛仍拒绝动作。首次启动自检还包含数值库加载时间，详见下方反馈和自检说明。
 
 ### 重新生成 Pinocchio wheel
 
@@ -140,7 +138,8 @@ python3 unitree/g1/main.py eth0
 - ROS 使用 FastDDS、domain `42` 和 `/opt/phanthy-motus/dds-local.xml`。部署模板设置 `ROS_DOMAIN_ID`、`RMW_IMPLEMENTATION` 和 `FASTRTPS_DEFAULT_PROFILES_FILE`；本地运行也需提供这些环境变量及配置文件。
 - Unitree SDK 使用 CycloneDDS、domain `0` 和启动参数指定的机器人网卡。容器入口默认使用 `eth0`，可通过 `NETWORK_INTERFACE` 修改。
 - G1 的 `LowStateSource` 独占 `rt/lowstate` 订阅，通过独立线程读取和解码，使用 `KeepLast(1)`。状态插件与手臂执行器共享缓存；重复或延迟样本不会刷新源数据时效。停止时先等待读取线程退出，再关闭订阅。
-- [Driver SDK 适配层](sdk_adapter.py)组合 SDK 既有 `ChannelFactory.CreateChannel` / `Channel.SetReader` 接口，不修改 SDK、不创建额外 DDS participant。LowState、执行器 FSM 与 `rt/arm_sdk` 观察订阅均保留最新一帧；需要回调的反馈由 Driver 自有线程执行有界读取，停止后 join 并只关闭底层 reader 一次。其他 SDK 订阅和 RPC 回复仍沿用 SDK 回调与可选队列机制；适配层仅过滤自身读取作用域内由 `StopIteration` 产生的空读告警，其他线程及真实异常日志保留。SDK 读异常可能只返回空值，安全判断仍依赖反馈时效，不能以订阅存在证明反馈有效。
+- [Driver SDK 适配层](sdk_adapter.py)通过原有 `ChannelFactory.CreateChannel` / `Channel.SetReader` 创建通道，不创建额外 DDS participant。G1 随包 SDK 增加可选 `Channel.IterRead`，仅由无监听器的反馈回调线程使用。连续读取时复用等待对象，空闲 100 ms 后重新建立。停止时由读取线程先释放迭代器再关闭通道。旧 SDK 仍走有界单次读取。LowState、执行器 FSM 与 `rt/arm_sdk` 观察订阅均保留最新一帧；需要回调的反馈由 Driver 自有线程执行有界读取，停止后 join 并只关闭底层 reader 一次。其他 SDK 订阅和 RPC 回复仍沿用 SDK 回调与可选队列机制；适配层仅过滤自身读取作用域内由 `StopIteration` 产生的空读告警，其他线程及真实异常日志保留。SDK 读异常可能只返回空值，安全判断仍依赖反馈时效，不能以订阅存在证明反馈有效。
+- G1 数值进程首次自检时先用已知解的二元问题检查 IPOPT 后端，失败即拒绝就绪。该检查不含关节数据，也不写入求解历史。随后仍须在真实模型上按原 65 毫秒 CPU 和 30 次迭代上限完成测量姿态自检。
 - 动作 99 的 no-reply 发送封装位于 Driver 适配层，发送成功不代表姿态完成；不改变现有 Reset/停止/交权状态机，也不让原本不发 99 的操作新增动作。
 - [部署模板](deploy/service.yml)使用宿主网络并挂载设备和持久数据目录。相机、麦克风、雷达和空间操作分别依赖对应设备或厂商服务；卡片注册成功不代表已收到传感器数据。
 - `servo` 和 `servo_eef` 默认关闭。启用前核对关节布局、夹爪和腰部配置，并阅读对应模块说明。驱动没有统一的多控制器仲裁，不要让多个控制源同时控制同一组关节。

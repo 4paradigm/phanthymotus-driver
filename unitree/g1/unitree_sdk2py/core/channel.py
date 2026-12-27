@@ -75,6 +75,10 @@ class Channel:
 
             return sample
 
+        def IterRead(self, timeout: float):
+            # G1 opt-in. One wait set per stream, released on timeout/close.
+            return self.__reader.take_iter(timeout=duration(seconds=timeout))
+
         def Close(self):
             if self.__reader is not None:
                 del self.__reader
@@ -202,6 +206,12 @@ class Channel:
 
     def Read(self, timeout: float = None):
         return self.__reader.Read(timeout)
+
+    def IterRead(self, timeout: float):
+        """Read a listener-free channel until idle. The caller owns the iterator."""
+        if not 0 < timeout <= 0.1:
+            raise ValueError("invalid G1 feedback timeout")
+        return self.__reader.IterRead(timeout)
 
     def CloseReader(self):
         self.__reader.Close()

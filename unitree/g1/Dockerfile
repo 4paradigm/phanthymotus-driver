@@ -8,7 +8,6 @@ WORKDIR /work
 RUN apt-get -o Acquire::AllowInsecureRepositories=true update && \
     apt-get install -y --no-install-recommends --allow-unauthenticated \
         python3-pip \
-        python3-cryptography \
         python3-colcon-common-extensions \
         cmake \
         build-essential \
@@ -46,10 +45,6 @@ RUN python3 -m pip install --no-cache-dir --no-deps "${PIN_WHEEL_URL}#sha256=${P
 # Force FastDDS to match agent-core (which has no CycloneDDS rmw installed).
 ENV ROS_DOMAIN_ID=42
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-
-# Small 10-joint solves share an IPOPT process CPU budget. Start the
-# numerical libraries with one worker before Python loads either BLAS.
-ENV OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 
 COPY unitree_sdk2py/ /work/unitree_sdk2py/
 COPY resource/       /work/resource/

@@ -15,6 +15,8 @@ from sdk_adapter import FeedbackSubscriber
 def factory(monkeypatch):
     opened = []
     class InvalidSample: pass
+    class TransportError(Exception): pass
+    monkeypatch.setitem(sys.modules, 'cyclonedds.core', SimpleNamespace(DDSException=TransportError))
     class Channel:
         fail = False
         close_fail = False
@@ -102,6 +104,134 @@ def test_callback_close_waits_for_inflight_handler_and_drops_pending(factory):
     sub.Init(lambda sample: values.append(sample))
     sub.Close()
     assert values == ['first']  # The old channel's pending sample is never replayed.
+
+
+def test_stream_reuses_wait_across_samples_and_reopens_after_idle(factory):
+    opened, channel_type, invalid = factory
+    calls, released, values = [], [], []
+    received = threading.Event()
+
+    def stream(channel, timeout):
+        assert timeout == .1
+        calls.append(channel)
+        try:
+            if len(calls) == 1:
+                return  # A timed-out generator must be replaced.
+            while True:
+                value = channel.Read(timeout)
+                if value is None:
+                    return
+                yield value
+        finally:
+            assert not channel.closed
+            released.append(channel)
+
+    def receive(value):
+        values.append(value)
+        if value == 'second':
+            received.set()
+
+    channel_type.IterRead = stream
+    sub = FeedbackSubscriber('rt/sportmodestate', object)
+    sub.Init(receive)
+    channel = opened[0]
+    try:
+        for value in (invalid(), 'first', 'second'):
+            channel.messages.put(value)
+        assert received.wait(2)
+    finally:
+        sub.Close()
+    assert values == ['first', 'second']
+    assert len(calls) >= 2 and calls == released
+    assert channel.closed == 1
+    sub.Init(receive)
+    sub.Close()
+    assert opened[1].closed == 1 and calls == released
+
+
+@pytest.mark.parametrize('failure', ['timeout', 'dds', 'closing', 'handler'])
+def test_only_reader_transport_errors_reopen_the_stream(factory, failure, caplog):
+    opened, channel_type, _ = factory
+    entered, release, received = threading.Event(), threading.Event(), threading.Event()
+    calls, seen = [], []
+
+    def stream(channel, timeout):
+        calls.append(timeout)
+        if failure == 'dds' and len(calls) <= 3:
+            raise sys.modules['cyclonedds.core'].DDSException('read failed')
+        if len(calls) == 1:
+            if failure == 'closing':
+                entered.set()
+                assert release.wait(2)
+            if failure in ('timeout', 'closing'):
+                raise TimeoutError()
+        yield 'fresh'
+        release.wait(2)
+
+    def receive(value):
+        seen.append(value)
+        if failure == 'handler':
+            raise TimeoutError('handler failed')
+        received.set()
+
+    channel_type.IterRead = stream
+    sub = FeedbackSubscriber('rt/sportmodestate', object)
+    sub.Init(receive)
+    worker = sub._thread
+    closer = None
+    try:
+        if failure == 'handler':
+            worker.join(1)
+            assert not worker.is_alive()
+        else:
+            assert (entered if failure == 'closing' else received).wait(2)
+            closer = threading.Thread(target=sub.Close)
+            closer.start()
+            assert sub._closed.wait(1)
+    finally:
+        release.set()
+        if closer is not None:
+            closer.join(2)
+        sub.Close()
+    assert not worker.is_alive() and opened[0].closed == 1
+    assert seen == ([] if failure == 'closing' else ['fresh'])
+    assert calls == [.1] * {'timeout': 2, 'dds': 4, 'closing': 1, 'handler': 1}[failure]
+    if failure == 'dds':
+        assert caplog.text.count('Feedback DDS error') == 1
+
+
+def test_stream_close_during_handler_discards_next_sample(factory):
+    opened, channel_type, _ = factory
+    entered, release, drained = threading.Event(), threading.Event(), threading.Event()
+    values = []
+
+    def stream(channel, timeout):
+        try:
+            yield 'first'
+            yield 'pending'
+        finally:
+            assert not channel.closed
+            drained.set()
+
+    def receive(value):
+        values.append(value)
+        entered.set()
+        assert release.wait(2)
+
+    channel_type.IterRead = stream
+    sub = FeedbackSubscriber('rt/sportmodestate', object)
+    sub.Init(receive)
+    assert entered.wait(2)
+    closer = threading.Thread(target=sub.Close)
+    closer.start()
+    try:
+        assert sub._closed.wait(1)
+        assert not drained.is_set() and not opened[0].closed
+    finally:
+        release.set()
+        closer.join(2)
+    assert values == ['first'] and drained.is_set()
+    assert not closer.is_alive() and opened[0].closed == 1
 
 
 def test_close_interrupts_idle_reader_and_releases_once(factory):

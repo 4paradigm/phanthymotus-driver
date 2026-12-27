@@ -151,6 +151,63 @@ def test_sdk_failure_is_not_an_applied_velocity():
     card._on_message(frame())
     client.StopMove.assert_called_once()
     assert card._info()["last"]["verdict"] == "REFUSED"
+    assert not card._sink.stats()["active"]
+
+
+@pytest.mark.parametrize("interrupt", ["pause", "stop", "shutdown"])
+@pytest.mark.parametrize("dry", [True, False])
+def test_interrupted_apply_cannot_claim_a_frame_or_start_a_lease(wall, monkeypatch, interrupt, dry):
+    card, client = open_card(dry)
+    sink = card._sink
+    apply = sink._apply
+
+    def interrupt_at_apply(*args):
+        if interrupt == "shutdown":
+            card.stop()
+        else:
+            card.dispatch(interrupt, {})
+        apply(*args)
+
+    monkeypatch.setattr(sink, "_apply", interrupt_at_apply)
+    card._on_message(frame(vx=.1))
+    info = card.dispatch("info", {})
+    assert info["last"]["verdict"] == "REFUSED" and "状态改变" in info["last"]["reason"]
+    assert info["applied"] == 0 and info["refused"] == 1 and not info["source"]
+    assert not sink.stats()["active"] and sink._command_expires_ms is None
+    assert sink._last_apply_ms is None and card._command is None
+    client.SetVelocity.assert_not_called()
+
+
+@pytest.mark.parametrize("future", ["stamp_ms", "obs_stamp_ms"])
+def test_wall_rollback_during_apply_cannot_refresh_last_valid_lease(wall, future):
+    card, client = open_card()
+    sink = card._sink
+    sink._clock = lambda: wall.ms
+    card._on_message(frame(1))
+    applied_ms, expiry_ms = sink._last_apply_ms, sink._command_expires_ms
+    wall.ms += 20
+    old_lock = card._sdk_lock
+
+    class Rollback:
+        def __enter__(self):
+            wall.ms -= 1
+            card._sdk_lock = old_lock
+
+        def __exit__(self, *_):
+            pass
+
+    card._sdk_lock = Rollback()
+    stamps = {"stamp_ms": wall.ms - 10, "obs_stamp_ms": wall.ms - 10, future: wall.ms}
+    card._on_message(frame(2, **stamps))
+    client.SetVelocity.assert_called_once()
+    client.StopMove.assert_called_once()
+    info = card.dispatch("info", {})
+    assert info["last"]["verdict"] == "REFUSED" and info["applied"] == 1
+    assert (sink._last_apply_ms, sink._command_expires_ms) == (applied_ms, expiry_ms)
+    wall.ms += 2
+    card._on_message(frame(3))
+    assert client.SetVelocity.call_count == 2
+    assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
 
 
 def test_live_dry_handoff_brakes_and_discards_pre_resume_frames(wall):
@@ -543,6 +600,56 @@ def test_frame_never_queries_slow_arbitration_and_live_config_is_guarded(wall):
     card._can_start.assert_not_called()
     client.SetVelocity.assert_called_once()
     client.StopMove.assert_called_once()
+
+
+@pytest.mark.parametrize("action, args, state", [
+    ("start", {"input_topic": TOPIC}, "ready"), ("resume", {}, "running"),
+    ("config", {"dry_run": False}, "running"),
+])
+def test_idle_watchdog_strike_does_not_cancel_arbitration(wall, action, args, state):
+    card, client = open_card(dry=action == "config")
+    sink = card._sink
+    sink._clock = lambda: wall.ms
+    card._on_message(frame())
+    wall.ms += 200
+    card._tick()  # The command expired, any live motion has already braked.
+    calls = list(client.method_calls)
+    assert client.StopMove.call_count == (0 if action == "config" else 1)
+
+    def query():
+        wall.ms += 100
+        card._tick()  # First 300 ms strike, no further motion to stop.
+        return {"available": True}
+
+    card._can_start = query
+    result = card.dispatch(action, args)
+    assert sink.stats()["watchdog_strikes"] == 1 and not sink.stats()["stood_down"]
+    assert result["state"] == state and not result["dry_run"]
+    assert client.method_calls == calls
+    wall.ms += 1
+    card._on_message(frame(2))
+    assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
+
+
+def test_idle_watchdog_escalation_still_invalidates_pending_live_enable(wall):
+    card, client = open_card(dry=True)
+    sink = card._sink
+    sink._clock = lambda: wall.ms
+    card._on_message(frame(vx=0.))
+    for strike in range(1, 5):
+        wall.ms += 300
+        card._tick()
+        assert sink.stats()["watchdog_strikes"] == strike and not sink.stats()["stood_down"]
+
+    def query():
+        wall.ms += 300
+        card._tick()
+        return {"available": True}
+
+    card._can_start = query
+    assert card.dispatch("config", {"dry_run": False})["state"] == "error"
+    assert sink.stats()["watchdog_strikes"] == 5 and sink.stats()["stood_down"]
+    assert card.dispatch("info", {})["dry_run"] and not client.method_calls
 
 
 @pytest.mark.parametrize("interrupt", ["pause", "watchdog"])

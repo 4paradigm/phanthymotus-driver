@@ -1,12 +1,14 @@
 """G1-owned extensions composed from the bundled SDK's existing interfaces.
 
-No global SDK patches or new DDS participant. A subscriber owns its channel and,
+No global monkey patches or new DDS participant. A subscriber owns its channel and,
 only when a handler is supplied, a bounded-read thread. LowStateSource keeps its
 own reader thread. SDK RPC callbacks and other subscriptions remain unchanged.
 """
+from contextlib import closing
 import json
 import logging
 import threading
+import time
 
 
 _read_context = threading.local()
@@ -88,6 +90,11 @@ class FeedbackSubscriber:
 
     def _read_loop(self, handler):
         try:
+            iterate = getattr(self._channel, "IterRead", None)
+            if iterate is not None:
+                self._stream_feedback(iterate, handler)
+                return
+            # Older SDKs only support one bounded read at a time.
             while not self._closed.is_set():
                 sample = self.Read()
                 if self._closed.is_set():
@@ -99,6 +106,40 @@ class FeedbackSubscriber:
         except Exception:
             # No fresh callback on failure; consumers retain their stale guards.
             logging.getLogger(__name__).exception('Feedback reader failed: %s', self._topic)
+
+    def _stream_feedback(self, iterate, handler):
+        from cyclonedds.internal import InvalidSample
+        from cyclonedds.core import DDSException
+
+        last_warning = None
+
+        def read_batch():
+            nonlocal last_warning
+            # Only transport errors restart the wait. A failing application
+            # handler must not be interpreted as an idle reader or replayed.
+            try:
+                yield from iterate(.1)
+            except TimeoutError:
+                pass
+            except DDSException as exc:
+                now = time.monotonic()
+                if last_warning is None or now - last_warning >= 5.:
+                    logging.getLogger(__name__).warning("Feedback DDS error on %s: %s", self._topic, exc)
+                    last_warning = now
+                self._closed.wait(.01)
+
+        # CycloneDDS 0.10.5 take_one creates a new WaitSet/ReadCondition per
+        # sample. Reuse them until idle, without adding a listener or queue.
+        while not self._closed.is_set():
+            with closing(read_batch()) as stream:
+                for sample in stream:
+                    if self._closed.is_set():
+                        return
+                    if sample is not None and not isinstance(sample, InvalidSample):
+                        handler(sample)
+                    if self._closed.is_set():
+                        return
+            self._closed.wait(.001)
 
     def Close(self):
         with self._lifecycle_lock:

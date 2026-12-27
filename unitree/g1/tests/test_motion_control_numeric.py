@@ -41,6 +41,31 @@ def test_real_solver_retains_five_dof_objective_and_complete_q(tmp_path):
     assert len(solver.last_envelope['lower'])==10 and len(solver.residual)==2
 
 
+def test_backend_check_cannot_mark_ik_ready_or_hide_a_failed_solve(tmp_path, monkeypatch):
+    solver = IK(profile(tmp_path))
+    q = np.zeros(10)
+
+    def fail_load(*args):
+        raise RuntimeError('backend unavailable')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(solver.ik._casadi, 'nlpsol', fail_load)
+        with pytest.raises(RuntimeError, match='backend unavailable'):
+            solver.self_test(q)
+    assert not solver.ik.ready()
+    assert not solver.ik._backend_checked
+
+    def fail_actual_solve(*args):
+        raise ValueError('ik_not_converged')
+
+    monkeypatch.setattr(solver.ik, 'solve', fail_actual_solve)
+    with pytest.raises(ValueError, match='ik_not_converged'):
+        solver.self_test(q)
+    assert solver.ik._backend_checked
+    assert not solver.ik.ready()
+    assert solver.ik.snapshot()['history_depth'] == 0
+
+
 def test_real_g1_process_has_only_ten_joint_result_and_two_eef(tmp_path):
     from scipy.spatial.transform import Rotation
     path=profile(tmp_path);reference=IK(path)

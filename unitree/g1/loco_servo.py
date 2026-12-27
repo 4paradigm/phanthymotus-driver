@@ -226,6 +226,10 @@ def _remaining_ms(command):
                MAX_OBS_AGE_MS - (now - command["obs_stamp_ms"]))
 
 
+class _ApplyRefused(Exception):
+    """A local refusal must not commit a successful ControlSink submission."""
+
+
 class G1LocoServoPlugin:
     PREFIX = "loco_servo"
     _TOGGLES = ("dry_run", "rotate_only", "require_standing")
@@ -554,7 +558,7 @@ class G1LocoServoPlugin:
             self._watchdog_held = False
             self._sink = ControlSink(
                 self._descriptor,
-                apply=self._apply,
+                apply=self._apply_checked,
                 on_watchdog=self._on_watchdog,
                 on_abort=self._on_abort,
                 hold_on_command_expiry=True, require_observation=True,
@@ -744,16 +748,15 @@ class G1LocoServoPlugin:
                 return
             with self._lock:
                 self._apply_error = ""
-            self._command = command
+                self._command = command
             try:
                 outcome = sink.submit(command)
-            finally:
-                self._command = None
-            with self._lock:
-                apply_error = self._apply_error
-            if apply_error:
-                self._refuse(apply_error)
+            except _ApplyRefused as exc:
+                self._refuse(str(exc))
                 return
+            finally:
+                with self._lock:
+                    self._command = None
             if not outcome.applied:
                 self._refuse(outcome.reason, verdict=outcome.verdict)
                 return
@@ -774,8 +777,7 @@ class G1LocoServoPlugin:
             need_brake = self._active_motion and not self._stop_fault
         if need_brake:
             self._hold()
-        # submit commits its baseline after apply returns, even when the
-        # posture changed or the SDK rejected the command.
+        # Resume from rest after a hold, never from the previous velocity.
         self._rebase_zero()
 
     def _tick(self, owner=None):
@@ -803,19 +805,21 @@ class G1LocoServoPlugin:
         if sink is not None:
             sink.rebase((0.0,) * 6)
 
-    def _on_watchdog(self):
+    def _on_watchdog(self, *, abort=False):
         with self._lock:
             need_brake = self._active_motion and not self._stop_fault
             if need_brake:
                 self._watchdog_held = True
-            else:
+            elif abort or self._stop_fault or self._command is not None:
+                # Fence pending writes and aborts, but an idle strike alone
+                # does not invalidate a concurrent base availability query.
                 self._epoch += 1
         if need_brake:
             self._hold()
         self._rebase_zero()
 
     def _on_abort(self, _reason: str = ""):
-        self._on_watchdog()
+        self._on_watchdog(abort=True)
 
     # ── FSM admission & serialized SDK dispatch ──────────────────────────────
 
@@ -846,9 +850,17 @@ class G1LocoServoPlugin:
             return None
         return min(cap_s, left_ms / 1000)
 
+    def _apply_checked(self, values, gripper=None):
+        # A normal callback return renews the sink lease and clears stand-down.
+        self._apply(values, gripper)
+        with self._lock:
+            if self._apply_error:
+                raise _ApplyRefused(self._apply_error)
+
     def _apply(self, values, _gripper=None):
         with self._lock:
             if self._shutdown or not self._running or self._paused:
+                self._apply_error = "指令已因状态改变失效"
                 return
             epoch = self._epoch
             dry_run = self._dry_run
