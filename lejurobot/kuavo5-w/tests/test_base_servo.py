@@ -72,9 +72,15 @@ class BaseServoTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda:self.servo._applied == 2))
 
     def test_forwarded_head_yaw_cannot_turn_the_base(self):
+        self._check_forwarded_head_yaw(format='control/head_velocity', resource='head')
+
+    def test_head_link_without_format_cannot_turn_the_base(self):
+        self._check_forwarded_head_yaw(frame='head_link')
+
+    def _check_forwarded_head_yaw(self, **tags):
         self.assertEqual(self.start()['stream_state'], 'running')
         yaw = [0., 0., 0., 0., 0., .1]
-        self.send(values=yaw, format='control/head_velocity', resource='head')
+        self.send(values=yaw, **tags)
         self.assertTrue(wait_until(lambda: self.servo._last is not None))
         self.assertFalse(self.nonzero())
         self.assertIsNone(self.servo._lease)

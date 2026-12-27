@@ -1398,16 +1398,19 @@ def test_inherited_twist_group_mode_also_checks_the_target(target, other):
     assert len(apply.calls) == 1
 
 
-def test_wrong_twist_target_cannot_renew_a_lease_or_take_over_a_live_source():
+@pytest.mark.parametrize("wrong", [
+    {"resource": "head", "format": "control/head_velocity"},
+    {"frame": "head_link"}, {"frame_id": "head_link"},
+])
+def test_wrong_twist_target_cannot_renew_a_lease_or_take_over_a_live_source(wrong):
     clock, apply, holds = FakeClock(), Recorder(), []
     sink = make_sink(clock, apply, _velocity_receiver("base", "base"),
                      hold_on_command_expiry=True, on_watchdog=lambda: holds.append(clock()))
     first = sink.submit(message(clock, [0., .1], mode="twist", source="original"))
     assert first.applied and first.expires_at_ms == clock() + 100
     clock.advance(90)
-    late = message(clock, [0., -.1], mode="twist", source="relay", priority=99,
-                   resource="head", format="control/head_velocity")
-    assert sink.submit(late).verdict is Verdict.REJECTED
+    late = message(clock, [0., -.1], mode="twist", source="relay", priority=99)
+    assert sink.submit({**late, **wrong}).verdict is Verdict.REJECTED
     assert sink.stats()["holder"] == "original" and len(apply.calls) == 1
     clock.advance(9)
     assert sink.tick() is None
@@ -1517,3 +1520,79 @@ def test_partial_twist_declarations_still_check_every_group():
     for target in ("head", "base"):
         assert sink.submit({**cmd, "resource": target}).verdict is Verdict.REJECTED
     assert len(apply.calls) == 1
+
+
+@pytest.mark.parametrize("target, other", [("base", "head"), ("head", "base")])
+@pytest.mark.parametrize("key", ["frame", "frame_id"])
+def test_twist_link_alone_or_with_other_tags_checks_the_target(target, other, key):
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, _velocity_receiver(target, target))
+    cmd = message(clock, [0., .1], mode="twist")
+    for extra in ({}, {"resource": target}, {"frame": target+"_link", "frame_id": target+"_link"}):
+        result = sink.submit({**cmd, **extra, key: other+"_link"})
+        assert result.verdict is Verdict.REJECTED and key in result.reason
+    assert not apply.calls and sink.stats()["holder"] is None
+    for seq, link in enumerate((target+"_link", "body", "world", ""), 1):
+        assert sink.submit({**cmd, "seq": seq, key: link}).applied
+    assert len(apply.calls) == 4
+
+
+@pytest.mark.parametrize("in_group", [False, True])
+@pytest.mark.parametrize("key, value", [
+    ("resource", "Base"), ("resource", "custom_motor"), ("resource", False),
+    ("format", "control/vel"), ("format", ""), ("format", None),
+    ("frame", "head_links"), ("frame_id", "robot/head_link"), ("frame", None),
+])
+def test_bad_twist_declaration_cannot_disable_a_known_target(in_group, key, value):
+    raw = _velocity_receiver("head", "", frame="head_link")
+    (raw["groups"][1] if in_group else raw)[key] = value
+    with pytest.raises(DescriptorError, match=key):
+        parse_descriptor(raw)
+
+
+def test_twist_link_reconfigure_pins_target_while_allowing_redundant_tag_removal():
+    clock, apply = FakeClock(), Recorder()
+    raw = dict(_velocity_receiver("base", "", frame="base_link"), resource="base")
+    sink = make_sink(clock, apply, raw)
+    sink.reconfigure({**raw, "resource": ""})
+    with pytest.raises(ValueError, match="twist_targets"):
+        sink.reconfigure({**raw, "resource": "head"})
+    assert sink.descriptor.resources == ("base",)
+    cmd = message(clock, [0., .1], mode="twist")
+    assert sink.submit({**cmd, "frame": "head_link"}).verdict is Verdict.REJECTED
+    assert not apply.calls and sink.submit({**cmd, "frame": "base_link"}).applied
+    only = dict(_twist_descriptor(), resource="base")
+    sink = make_sink(clock, apply, only)
+    with pytest.raises(ValueError, match="twist_targets"):
+        sink.reconfigure({**only, "resource": ""})
+
+
+def test_twist_legacy_frames_and_empty_resource_do_not_override_a_known_link():
+    for frame in ("body", "world", ""):
+        raw = dict(_velocity_receiver("head", None, frame=frame), resource="")
+        clock, apply = FakeClock(), Recorder()
+        sink = make_sink(clock, apply, raw)
+        cmd = message(clock, [0., .1], mode="twist", frame=frame)
+        assert sink.submit({**cmd, "frame_id": "base_link"}).verdict is Verdict.REJECTED
+        assert not apply.calls and sink.submit(cmd).applied
+        assert not parse_descriptor(_velocity_receiver(frame=frame)).twist_targets
+
+
+def test_twist_driver_specific_resource_keeps_its_contract_except_for_velocity_conflicts():
+    raw = dict(_velocity_receiver("arm", "arm", frame="tool_link"), format="control/arm")
+    assert not parse_descriptor(raw).twist_targets
+    for tags in ({"resource": "base"}, {"format": "control/head_velocity"}):
+        with pytest.raises(DescriptorError, match="resource"):
+            parse_descriptor({**raw, **tags})
+    mixed = _velocity_receiver("base", "arm_l", frame="robot_link")
+    assert not parse_descriptor(mixed).twist_targets
+
+
+def test_bad_twist_target_also_rejected_for_a_direct_descriptor():
+    from dataclasses import replace
+
+    desc = parse_descriptor(_velocity_receiver("head", "head", frame="head_link"))
+    with pytest.raises(DescriptorError, match="resource"):
+        make_sink(FakeClock(), Recorder(), replace(desc, resource="Base"))
+    with pytest.raises(DescriptorError, match="resource"):
+        parse_descriptor(dict(_twist_descriptor(), resource=None))

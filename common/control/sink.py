@@ -84,7 +84,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from . import rotation
-from .descriptor import SCHEMA, VELOCITY_FORMATS, Descriptor, parse_descriptor
+from .descriptor import SCHEMA, VELOCITY_FORMATS, VELOCITY_LINKS, Descriptor, parse_descriptor
 
 
 class Verdict(str, Enum):
@@ -538,13 +538,15 @@ class ControlSink:
 
         if not isinstance(message.get("source"), str) or not message["source"]:
             return Outcome(Verdict.REJECTED, "source is required and must be a string")
-        if mode == "twist" and ("resource" in message or "format" in message):
+        if mode == "twist" and self._twist_targets:
             return self._check_twist_target(message)
         return None
 
     def _check_twist_target(self, message: dict) -> Outcome | None:
         """A forwarded yaw can fit either actuator. Only route unambiguous twists."""
-        if not self._twist_targets:
+        links = [(key, message.get(key)) for key in ("frame", "frame_id")
+                 if message.get(key) in VELOCITY_LINKS.values()]
+        if not links and "resource" not in message and "format" not in message:
             return None
         if len(self._twist_targets) != 1:
             return Outcome(Verdict.REJECTED, "twist receiver target declarations disagree")
@@ -554,6 +556,9 @@ class ControlSink:
             return Outcome(Verdict.REJECTED, f"twist receiver expects resource={target!r}")
         if message.get("format", expected) != expected:
             return Outcome(Verdict.REJECTED, f"twist receiver expects format={expected!r}")
+        for key, link in links:
+            if link != VELOCITY_LINKS[target]:
+                return Outcome(Verdict.REJECTED, f"twist receiver expects {key}={VELOCITY_LINKS[target]!r}")
         return None
 
     def _check_freshness(self, message: dict, now: float, *, hold_on_expiry: bool) -> Outcome | float:

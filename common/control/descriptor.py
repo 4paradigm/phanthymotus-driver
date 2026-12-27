@@ -32,6 +32,11 @@ MODES = (
 RESPONSE_SOURCES = ("measured", "vendor-spec", "estimate")
 
 VELOCITY_FORMATS = {"base": "control/velocity", "head": "control/head_velocity"}
+VELOCITY_LINKS = {"base": "base_link", "head": "head_link"}
+# Physical channels used by drivers outside the two velocity ports. Their
+# reference frames alone say nothing about the actuator they drive.
+_OTHER_CHANNELS = ("arm", "arm_l", "arm_r", "hand_l", "hand_r", "gripper_l",
+                   "gripper_r", "leg", "waist", "mouth")
 
 # ── `eef_pose` 的布局 ───────────────────────────────────────────────────────
 #
@@ -216,23 +221,50 @@ class Descriptor:
         """
         if self.mode != "twist" or any((g.mode or self.mode) != "twist" for g in self.groups):
             return frozenset()
-        resources = self.resources
-        if (resources not in ((), ("base",), ("head",))
-                or self.resource not in ("", "base", "head")):
-            return frozenset()  # Mixed vectors and other actuators have their own contracts.
-        targets = set(resources)
-        if self.resource:
-            targets.add(self.resource)
-        for part in (self, *self.groups):
-            for target, fmt in VELOCITY_FORMATS.items():
-                if part.format == fmt:
-                    targets.add(target)
-            for frame in (part.frame, part.frame_id):
-                if frame == "base_link":
-                    targets.add("base")
-                elif frame == "head_link":
-                    targets.add("head")
-        return frozenset(targets)
+        # Directly constructed descriptors also pass through the same checks.
+        # Use the frozen fields here, never the caller's mutable raw dicts.
+        return _twist_targets(vars(self), [vars(g) for g in self.groups], parsed=True)
+
+
+def _twist_targets(descriptor, groups, *, parsed=False) -> frozenset[str]:
+    parts = [("descriptor", descriptor)]
+    parts.extend((f"groups[{i}]", g) for i, g in enumerate(groups))
+    channels = set()
+    for path, part in parts:
+        resource = part.get("resource", "")
+        if resource == "" or (path != "descriptor" and resource is None):
+            continue
+        if (not isinstance(resource, str)
+                or resource not in VELOCITY_FORMATS and resource not in _OTHER_CHANNELS):
+            raise DescriptorError(f"{path}.resource={resource!r} is not a known twist channel")
+        if path != "descriptor":
+            channels.add(resource)
+    if len(channels) > 1:
+        return frozenset()  # A genuinely mixed vector has its own contract.
+    if descriptor.get("resource"):
+        channels.add(descriptor["resource"])
+    if channels.intersection(_OTHER_CHANNELS):
+        if len(channels) > 1:
+            raise DescriptorError("descriptor.resource disagrees with the group resource")
+        if any(p.get("format") in VELOCITY_FORMATS.values() for _, p in parts):
+            raise DescriptorError("velocity format conflicts with a non-velocity resource")
+        return frozenset()
+
+    for path, part in parts:
+        # A missing format becomes the empty default on a parsed Group.
+        if "format" in part and not (parsed and part["format"] == ""):
+            fmt = part["format"]
+            if fmt not in VELOCITY_FORMATS.values():
+                raise DescriptorError(f"{path}.format={fmt!r} is not a velocity format")
+            channels.update(k for k, v in VELOCITY_FORMATS.items() if v == fmt)
+        for key in ("frame", "frame_id"):
+            frame = part.get(key, "")
+            if frame in ("", "body", "world"):
+                continue  # Legacy reference frames do not identify an actuator.
+            if frame not in VELOCITY_LINKS.values():
+                raise DescriptorError(f"{path}.{key}={frame!r} is not a velocity link")
+            channels.update(k for k, v in VELOCITY_LINKS.items() if v == frame)
+    return frozenset(channels)
 
 
 def _require(source: dict, key: str, where: str):
@@ -444,6 +476,9 @@ def parse_descriptor(raw: dict) -> Descriptor:
         raise DescriptorError("descriptor.end_effector must be an object or absent")
 
     groups = _parse_groups(raw.get("groups"), dof=dof, default_mode=mode)
+    if mode == "twist" and all(g.mode == "twist" for g in groups):
+        # Validate before string conversion can hide an explicit null or false.
+        _twist_targets(raw, raw.get("groups") or ())
     if zero_immediate and any(group.mode != "twist" for group in groups):
         raise DescriptorError("descriptor.limits.zero_immediate requires twist-only groups")
     response = _parse_response(raw.get("response"), joint_names=tuple(joint_names))
