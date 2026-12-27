@@ -558,6 +558,125 @@ def test_paused_source_cannot_replay_seq_even_with_new_time(rig):
     assert rig.writes[-1][:2] == (.03, .05)
 
 
+@pytest.mark.parametrize("trigger", ["pause", "watchdog", "cancel"])
+def test_live_resume_retains_ownership_until_fresh_still_sample(rig, trigger):
+    p = start(rig)
+    old = p.receiver
+    p._accept(message(rig.time, seq=7))
+    if trigger == "watchdog":
+        rig.time += 200
+        p._tick()
+    elif trigger == "cancel":
+        rig.base.dispatch("cancel", {})
+    else:
+        assert not p.dispatch("pause", {})["ok"]
+    assert p.state == "paused" and p.receiver is None and rig.base.servo_owner is p
+    assert [w[:2] for w in rig.writes] == [(.03, .05), (0., 0.)]
+    assert p.dispatch("info", {})["awaiting_stop_feedback"]
+    assert not p.dispatch("info", {})["stop_pending"]
+    rig.base.claim_servo = Mock(wraps=rig.base.claim_servo)
+    rig.base.release_servo = Mock(wraps=rig.base.release_servo)
+    rig.odom._on_msg(odometry(rig.time))
+    assert "尚无停车后" in p.dispatch("resume", {})["message"]
+    assert rig.base.dispatch("forward", {})["code"] == "BASE_IN_USE"
+    rig.time += 1
+    rig.odom._on_msg(odometry(rig.time))
+    assert p.dispatch("resume", {"_trace_id": "test-resume"})["state"] == "running"
+    assert p.receiver is not old and not p.dry and rig.base.servo_owner is p
+    assert p.braked_ms is None and len(rig.writes) == 2
+    rig.base.claim_servo.assert_not_called()
+    rig.base.release_servo.assert_not_called()
+    rig.time += 1
+    p._accept(message(rig.time, seq=7))
+    assert len(rig.writes) == 2 and p.last["sink_verdict"] == "dropped"
+    p._accept(message(rig.time, seq=8))
+    assert len(rig.writes) == 3 and rig.writes[-1][:2] == (.03, .05)
+
+
+@pytest.mark.parametrize("case", ["moving", "fsm", "writer", "controller", "source"])
+def test_retained_owner_cannot_bypass_live_checks_during_resume(rig, case, monkeypatch):
+    p = start(rig)
+    p._accept(message(rig.time))
+    p.dispatch("pause", {})
+    rig.time += 1
+    sample = odometry(rig.time)
+    if case == "moving":
+        sample.twist.twist.linear.x = .02
+    elif case == "fsm":
+        def estop_during_handshake(topic):
+            rig.fsm["state"] = 7
+            return Mock()
+        monkeypatch.setattr(servo, "Input", estop_during_handshake)
+    elif case == "writer":
+        rig.base._driver.get_status.return_value["publisher_ready"] = False
+    elif case == "controller":
+        rig.client.servo_controller.return_value = False
+    elif case == "source":
+        rig.client.servo_publishers.return_value = 2
+    rig.odom._on_msg(sample)
+    assert not p.dispatch("resume", {})["ok"]
+    assert p.state == "paused" and p.receiver is None and p.braked_ms is not None
+    assert rig.base.servo_owner is p and len(rig.writes) == 2
+
+
+def test_explicit_stop_during_resume_handshake_cancels_old_session(rig, monkeypatch):
+    p = start(rig)
+    p._accept(message(rig.time))
+    p.dispatch("pause", {})
+    rig.time += 1
+    rig.odom._on_msg(odometry(rig.time))
+    retired = Mock()
+
+    def stop_during_handshake(topic):
+        assert p.stop()["state"] == "idle"
+        return retired
+
+    monkeypatch.setattr(servo, "Input", stop_during_handshake)
+    assert not p.dispatch("resume", {})["ok"]
+    retired.close.assert_called_once()
+    assert p.state == "idle" and p.dry and p.receiver is None
+    assert rig.base.servo_owner is None and len(rig.writes) == 2
+
+
+def test_pending_stop_must_finish_idle_and_cannot_be_converted_to_resume(rig):
+    p = start(rig)
+    p._accept(message(rig.time))
+    assert not p.stop()["ok"] and p.dispatch("info", {})["stop_pending"]
+    rig.time += 1
+    rig.odom._on_msg(odometry(rig.time))
+    assert not p.dispatch("resume", {})["ok"]
+    assert not p.dispatch("start", {"input_topic": "/one"})["ok"]
+    assert rig.base.servo_owner is p and p.receiver is None
+    assert p.stop()["state"] == "idle"
+    assert not p.dispatch("info", {})["stop_pending"] and rig.base.servo_owner is None
+    assert p.dispatch("start", {"input_topic": "/one"})["dry_run"]
+    assert len(rig.writes) == 2
+
+
+def test_released_owner_cannot_preempt_other_owner_on_resume(rig):
+    p = start(rig)
+    assert p.dispatch("pause", {})["state"] == "paused"
+    other = object()
+    assert rig.base.claim_servo(other)
+    assert not p.dispatch("resume", {})["ok"]
+    assert rig.base.servo_owner is other and p.state == "paused" and not rig.writes
+
+
+def test_core_trace_metadata_never_grants_live_permission(monkeypatch):
+    monkeypatch.delenv("ROS_DOMAIN_ID", raising=False)
+    p = servo.Plugin({}, "test", None, Mock())
+    trace = {"_trace_id": "test-config"}
+    assert not p.dispatch("config", dict(trace, dry_run=False))["ok"]
+    blockers = p.dispatch("info", trace)["live_blocker"]
+    assert all(text in blockers for text in ("仅允许空跑", "211", "odom", p.calibration_error))
+    assert not p.dispatch("config", dict(trace, allow_live=True))["ok"]
+    assert p.dispatch("config", dict(trace, dry_run=True))["ok"]
+    monkeypatch.setattr(servo, "Input", lambda topic: Mock())
+    monkeypatch.setattr(servo.threading, "Thread", Mock())
+    assert p.dispatch("start", dict(trace, input_topic="/one"))["dry_run"]
+    assert not p.dispatch("start", dict(trace, input_topic="/one", dry_run=False))["ok"]
+
+
 def test_restart_ignores_earlier_session_and_requires_live_opt_in(rig):
     p = start(rig)
     before = rig.time
@@ -731,6 +850,27 @@ def test_input_handshake_and_payload_over_real_socket():
         child.close()
         with pytest.raises(RuntimeError, match="接收中断"):
             channel.read()
+
+
+@pytest.mark.parametrize("timeouts", [0, 1, 2])
+def test_reader_cleanup_waits_for_eof_before_terminating_stalled_process(timeouts):
+    worker = servo_input.Input.__new__(servo_input.Input)
+    worker.sock, worker.proc = Mock(), Mock()
+    worker.proc.poll.return_value = None
+    order = []
+    worker.sock.close.side_effect = lambda: order.append("close")
+    worker.proc.terminate.side_effect = lambda: order.append("terminate")
+    worker.proc.kill.side_effect = lambda: order.append("kill")
+
+    def wait(timeout):
+        order.append("wait")
+        if order.count("wait") <= timeouts:
+            raise servo_input.subprocess.TimeoutExpired("q5_worker", timeout)
+        return 0
+
+    worker.proc.wait.side_effect = wait
+    worker.close()
+    assert order == ["close", "wait", "terminate", "wait", "kill", "wait"][:2 + 2 * timeouts]
 
 
 @pytest.mark.parametrize("reply", [b"READY", b"ready-extra", b""])

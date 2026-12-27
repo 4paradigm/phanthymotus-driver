@@ -81,12 +81,17 @@ class Input:
     def close(self):
         self.sock.close()
         if self.proc is not None and self.proc.poll() is None:
-            self.proc.terminate()
+            # The worker checks EOF every 100 ms. Let it tear down its ROS
+            # context itself before resorting to signals during spin_once.
             try:
-                self.proc.wait(timeout=1)
+                self.proc.wait(timeout=.5)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=1)
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=.5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=1)
 
 
 def receive(fd, topic):

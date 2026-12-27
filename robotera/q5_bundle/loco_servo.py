@@ -60,6 +60,7 @@ class Plugin:
         self.fault = ""
         self.reason = ""
         self.braked_ms = None
+        self.stop_pending = False
         self.feedback = {}
         self.last = None
         self.written = self.simulated = self.refused = self.dropped = 0
@@ -69,25 +70,27 @@ class Plugin:
         self.base, self.odom, self.teleop = base, odom, teleop
         self.lock = base.motion_lock if base else threading.RLock()
         self.vx, self.wz = .50, math.radians(45)
-        self.blocker = ""
+        blockers = []
+        if not self.allow_live:
+            blockers.append("部署配置仅允许空跑")
         if base:
             vx, wz, frame, rate = base.servo_limits()
             if not all(guard.finite(x) and x > 0 for x in (vx, wz)) or frame or rate != 10:
-                self.blocker = "base_drive 必须有有效限速、空 frame_id 和 10 Hz"
+                blockers.append("base_drive 必须有有效限速、空 frame_id 和 10 Hz")
             else:
                 self.vx, self.wz = min(self.vx, vx), min(self.wz, wz)
         if not (base and odom and teleop):
-            self.blocker = "实发需要 base_drive、odom 和 teleop_state"
+            blockers.append("实发需要 base_drive、odom 和 teleop_state")
         if os.environ.get("ROS_DOMAIN_ID") != "211":
-            self.blocker = "底盘反馈和发布须同在 Q5 域 211"
+            blockers.append("底盘反馈和发布须同在 Q5 域 211")
         self.calibration_error = guard.calibration_problem(self.calibration, self.vx, self.wz)
         self.watchdog_ms = (guard.WATCHDOG_CAP_MS if self.calibration_error
                             else self.calibration["watchdog_ms"])
         self.max_obs_age_ms = (guard.AGE_CAP_MS if self.calibration_error
                                else self.calibration["max_obs_age_ms"])
-        self.blocker = self.blocker or self.calibration_error
-        if not self.allow_live:
-            self.blocker = "部署配置仅允许空跑"
+        if self.calibration_error:
+            blockers.append(self.calibration_error)
+        self.blocker = "。".join(blockers)
 
     def interface(self):
         c = self.calibration
@@ -153,6 +156,9 @@ class Plugin:
         return self.dispatch("stop", {})
 
     def dispatch(self, action, args):
+        # Core can attach transport metadata. It grants no control permissions.
+        if "_trace_id" in args:
+            args = {key: value for key, value in args.items() if key != "_trace_id"}
         if action in ("start", "resume"):
             return self._start_input(action, args)
         with self.lock:
@@ -167,7 +173,8 @@ class Plugin:
                         "simulated": self.simulated, "refused": self.refused, "dropped": self.dropped,
                         "published": self.written,
                         "stats": self.sink.stats() if self.sink else {},
-                        "awaiting_stop_feedback": self.braked_ms is not None}
+                        "awaiting_stop_feedback": self.braked_ms is not None,
+                        "stop_pending": self.stop_pending}
             if action in ("stop", "pause"):
                 return self._close(action == "stop")
             if self.fault:
@@ -223,6 +230,8 @@ class Plugin:
         with self.lock:
             if self.fault or self._opening is not None:
                 return _error(self.fault or "已有伺服订阅正在建立")
+            if self.stop_pending:
+                return _error("停止尚未完成，请先 stop 确认停稳")
             if action == "start":
                 if self.config_error:
                     return _error(self.config_error)
@@ -247,8 +256,11 @@ class Plugin:
                 if action == "start":
                     self.dry = True
                 return _error("base_drive 正在执行，请先显式取消并确认停稳")
-            if not self.dry and (self.blocker or self.braked_ms is not None):
-                return _error(self.blocker or "请先 stop 确认停稳")
+            if not self.dry:
+                if self.blocker:
+                    return _error(self.blocker)
+                if self.braked_ms is not None and (action != "resume" or self.base.servo_owner is not self):
+                    return _error("请先 stop 确认停稳")
             token = self._opening = object()
 
         # Handshake and failed-start cleanup may block. Keep the base lock
@@ -269,7 +281,7 @@ class Plugin:
             with self.lock:
                 if self._opening is token:
                     self._opening = None
-                    if action == "start" and self.state == "idle":
+                    if self.state == "idle":
                         self.dry = True
             if channel is not None:
                 channel.close()
@@ -278,10 +290,16 @@ class Plugin:
         if self.base and self.base.busy():
             return _error("base_drive 正在执行，请先显式取消并确认停稳")
         if not self.dry:
+            # A pause during motion retains ownership while awaiting a
+            # post-brake sample. Recheck *all* gates after the handshake
+            # before reusing it. Never release and reacquire in between.
+            retained = self.state == "paused" and self.base.servo_owner is self
+            if self.braked_ms is not None and not retained:
+                return _error("停车后底盘控制权已变化，请先 stop 确认停稳")
             problem = self._check()
             if problem:
                 return _error(problem)
-            if not self.base.claim_servo(self):
+            if not retained and not self.base.claim_servo(self):
                 return _error("无法取得底盘控制权")
         try:
             if self.state == "paused" and self.sink is not None:
@@ -351,6 +369,9 @@ class Plugin:
             self.last.update(stop_write="failed", verdict="stop_failed")
 
     def _close(self, stop, *, brake=True):
+        # A failed stop may still be awaiting the same brake feedback as
+        # pause. It must finish as a stop and revoke the live session.
+        self.stop_pending = self.stop_pending or stop
         if self._opening is not None and self.state == "idle":
             self.dry = True
         self._opening = self.receiver = None
@@ -369,9 +390,10 @@ class Plugin:
                 if problem:
                     return _error(f"已请求零速，尚未确认释放底盘，{problem}")
             self.base.release_servo(self)
-        if stop:
+        if self.stop_pending:
             self.state, self.topic = "idle", ""
             self.dry = True
+            self.stop_pending = False
             self.config_error = ""
             self.sink = None
         return {"ok": True, "state": self.state}
