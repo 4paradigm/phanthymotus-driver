@@ -644,9 +644,8 @@ The Agent Core Web Dashboard automatically selects a renderer based on the `form
 | `sensor/lidar*` | Lidar scan | `hint.startsWith('sensor/lidar')` |
 | `sensor/pointcloud` | 3D Point cloud | `hint === 'sensor/pointcloud'` |
 | `sensor/pointcloud2` | Computation port (no dashboard renderer) | Native `sensor_msgs/msg/PointCloud2` for Perception `pointcloud_slam` |
-| `sensor/imu` | Computation port (no dashboard renderer) | `std_msgs/msg/String`, `motus.imu/1` JSON for Perception `rgbd_odometry` |
 | `sensor/mapping` | 2D Occupancy map | `hint === 'sensor/mapping'` |
-| `sensor/imu` | Activity log | `motus.imu/1` JSON in a ROS String, for six-axis consumers |
+| `sensor/imu` | Activity log / Computation port | `std_msgs/msg/String`, `motus.imu/1` JSON for six-axis consumers and Perception `rgbd_odometry` |
 | `state/odom` | Text / KV panel | `motus.odom/1` — see "Robot Odometry" |
 | `state/extrinsic` | Computation sidecar (no dashboard renderer) | JSON transform sidecar (`motus.camera_mount/1`) |
 | `control/velocity` | Control bar panel | `motus.control/1` chassis `twist` — see "Continuous Control" |

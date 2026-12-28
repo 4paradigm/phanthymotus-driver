@@ -1029,12 +1029,6 @@ class StatePlugin:
         self._last_joints_publish_at = now
         return msg
 
-    def _publish_joints_locked(self, force: bool = False) -> None:
-        """Publish a fresh skeleton as soon as feedback arrives, capped at 30 Hz."""
-        msg = self._take_joints_message_locked(force=force)
-        if msg is not None:
-            self._pub_joints.publish(msg)
-
     def _publish_loop(self):
         """Publish aggregated state at 10Hz for joints, 1Hz for battery/estop."""
         joint_counter = 0

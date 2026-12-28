@@ -67,24 +67,19 @@ class _DummyExecutor:
         pass
 
 
-def _run_child():
+def _run_child(rpc_fd=None):
     """Child process entrypoint: hosts RgbdCameraPlugin on its own GIL."""
     script_dir = str(Path(__file__).resolve().parent)
     if script_dir not in sys.path:
         sys.path.insert(0, script_dir)
 
-    # Child fd 1 must be a private subprocess.PIPE (not the container log), and
-    # fd 2 is the inherited container stderr. Fail closed if fd 1 is not a FIFO
-    # before saving the RPC pipe, redirecting stdout -> stderr, and installing
-    # logsafe so child log writes stay atomic.
-    import stat
-    if not stat.S_ISFIFO(os.fstat(1).st_mode):
-        raise RuntimeError("_run_child requires stdout (fd 1) to be a private IPC pipe")
-    rpc_out = os.fdopen(os.dup(1), "w", buffering=1)
-    os.dup2(2, 1)
-    sys.stdout = sys.stderr
+    # Install atomic line writer on inherited container stdout/stderr and send
+    # JSON-RPC exclusively over the dedicated pipe fd (never touching fd 1/2).
     from common import logsafe
     logsafe.install()
+    if rpc_fd is None:
+        raise RuntimeError("_run_child requires --rpc-fd <fd>")
+    rpc_out = os.fdopen(int(rpc_fd), "w", buffering=1)
 
     # Read initial startup config line from stdin before initializing ROS 2.
     init_line = sys.stdin.readline()
@@ -259,14 +254,23 @@ class RgbdCameraProcessProxy:
         }
         self._last_status_fetch = 0.0
 
-        self._proc = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "--child"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=None,  # inherit parent stderr so logs appear in container logs
-            text=True,
-            bufsize=1,
-        )
+        rpc_r, rpc_w = os.pipe()
+        try:
+            self._proc = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "--child", "--rpc-fd", str(rpc_w)],
+                stdin=subprocess.PIPE,
+                stdout=None,
+                stderr=None,  # inherit parent stdout/stderr directly for container logs
+                pass_fds=(rpc_w,),
+                text=True,
+                bufsize=1,
+            )
+        except Exception:
+            os.close(rpc_r)
+            os.close(rpc_w)
+            raise
+        os.close(rpc_w)
+        self._rpc_rx = os.fdopen(rpc_r, "r", buffering=1)
         self._reader_thread = threading.Thread(
             target=self._read_loop, daemon=True, name="rgbd_proc_reader"
         )
@@ -341,10 +345,10 @@ class RgbdCameraProcessProxy:
                 self._pending.pop(req_id, None)
 
     def _read_loop(self):
-        stdout = self._proc.stdout
-        if stdout is None:
+        rx = getattr(self, "_rpc_rx", None)
+        if rx is None:
             return
-        for line in stdout:
+        for line in rx:
             line = line.strip()
             if not line:
                 continue
@@ -468,8 +472,19 @@ class RgbdCameraProcessProxy:
                     self._proc.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
                     self._proc.kill()
+        rx = getattr(self, "_rpc_rx", None)
+        if rx is not None:
+            try:
+                rx.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
     if "--child" in sys.argv:
-        _run_child()
+        _rpc_fd = None
+        if "--rpc-fd" in sys.argv:
+            _idx = sys.argv.index("--rpc-fd")
+            if _idx + 1 < len(sys.argv):
+                _rpc_fd = int(sys.argv[_idx + 1])
+        _run_child(rpc_fd=_rpc_fd)
