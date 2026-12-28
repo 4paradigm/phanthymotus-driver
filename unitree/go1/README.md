@@ -39,6 +39,7 @@
 | 卡片（= 文件） | 能力 | 关键动作 |
 |---|---|---|
 | `loco` | 基础运动 | `move`（三维速度）/ `stop_move` / `balance_stand` / `stand_up` / `stand_down` / `damp` / `recovery_stand` |
+| `loco_relative_move` | 闭环相对位移与转向 | `move`（起始机身坐标系 `x`/`y`/`angle`/`direction`）/ `stop_move` / `info`（基于 `HighState` 位置与 IMU 航向闭环，ACP 异步完成） |
 | `body_pose` | 机身姿态与高度 | `set_attitude`（roll/pitch/yaw）/ `set_body_height` / `set_foot_raise_height` / `reset` |
 | `switch_gait` | 步态切换 | `idle` / `trot` / `trot_run` / `climb_stair` / `trot_obstacle`（高风险步态须 `confirm=true`） |
 | `special_motion` | 特殊动作 | `jump_yaw_left` / `straight_hand`（同步阻塞执行，须 `confirm=true`） |
@@ -103,6 +104,7 @@ go1_bundle/
 │                           #   activity_monitor/model
 │   ── 聚合卡文件（controllers.py = 5 张）──
 ├── controllers.py          # 运动控制合集：loco/body_pose/switch_gait/gesture/special_motion
+├── loco_relative_move.py   # 闭环相对位移与转向卡（HIGHLEVEL + HighState 闭环 + ACP 完成回调）
 │   ── 聚合卡文件（ext_devices.py = 4 张）──
 ├── ext_devices.py          # 外部设备合集：beep/speaker/face_light/system_health
 │   ── 视觉卡（三合一）──

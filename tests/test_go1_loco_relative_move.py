@@ -1,0 +1,872 @@
+"""Offline unit tests for Unitree Go1 loco_relative_move, SDK UDP reconnect, and base arbitration."""
+from __future__ import annotations
+
+import json
+import math
+import queue
+import ssl
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+GO1_DIR = ROOT / "unitree" / "go1"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+if str(GO1_DIR) not in sys.path:
+    sys.path.insert(0, str(GO1_DIR))
+
+import controllers  # noqa: E402
+import go1_sdk_client  # noqa: E402
+import loco_relative_move as lrm  # noqa: E402
+import sdk_proxy  # noqa: E402
+
+try:
+    import yaml
+    import main as go1_main
+except ImportError:  # pragma: no cover - optional in bare stdlib host python
+    yaml = None
+    go1_main = None
+
+
+def make_pose(x=0.0, y=0.0, yaw=0.0, odom_yaw=None, roll=0.0, pitch=0.0,
+              speed=0.0, rate=0.0, stamp=10.0, gen=0):
+    if odom_yaw is None:
+        odom_yaw = lrm.wrap(yaw)
+    return {
+        "x": x,
+        "y": y,
+        "vx": speed,
+        "vy": 0.0,
+        "speed": speed,
+        "odom_yaw": odom_yaw,
+        "yaw": yaw,
+        "raw_yaw": odom_yaw,
+        "roll": roll,
+        "pitch": pitch,
+        "yaw_rate": rate,
+        "angular_speed": abs(rate),
+        "odom_stamp": stamp,
+        "recv_seq": 1,
+        "odom_generation": gen,
+        "mode": 1,
+        "mode_name": "force_stand",
+    }
+
+
+def make_snapshot(*, x=0.0, y=0.0, vx=0.0, vy=0.0, yaw=0.0, roll=0.0, pitch=0.0,
+                  yaw_speed=0.0, mode=1, mode_name="force_stand", fresh=True,
+                  received_monotonic_s=10.0, recv_seq=1, quat=(1.0, 0.0, 0.0, 0.0)):
+    return {
+        "fresh": fresh,
+        "control_level": "HIGHLEVEL",
+        "mode": mode,
+        "mode_name": mode_name,
+        "position": [x, y, 0.3],
+        "velocity": [vx, vy, 0.0],
+        "yaw_speed": yaw_speed,
+        "imu": {
+            "quaternion_wxyz": list(quat) if quat is not None else None,
+            "rpy_rad": [roll, pitch, yaw],
+        },
+        "received_monotonic_s": received_monotonic_s,
+        "recv_seq": recv_seq,
+        "telemetry_age_sec": 0.01,
+    }
+
+
+class SimulatedGo1Client:
+    """In-memory Go1 HIGHLEVEL client that integrates commanded body velocity."""
+
+    def __init__(self, *, x=0.0, y=0.0, yaw=0.0, mode=1, dt=0.05,
+                 slip_x=1.0, slip_y=1.0, slip_yaw=1.0, auto_advance=True):
+        self._lock = threading.Lock()
+        self.x = float(x)
+        self.y = float(y)
+        self.yaw = float(yaw)
+        self.vx = 0.0
+        self.vy = 0.0
+        self.yaw_speed = 0.0
+        self.roll = 0.0
+        self.pitch = 0.0
+        self.mode = mode
+        self.dt = dt
+        self.slip_x = slip_x
+        self.slip_y = slip_y
+        self.slip_yaw = slip_yaw
+        self.auto_advance = auto_advance
+        self.fresh = True
+        self.recv_seq = 1
+        self.move_calls: list[tuple] = []
+        self.stop_calls = 0
+        self.posture_calls: list[tuple] = []
+        self.move_reply_override = None
+        self.stop_reply_override = None
+        self.moved_event = threading.Event()
+        self._last_stamp = time.monotonic()
+
+    def snapshot(self):
+        with self._lock:
+            if not self.fresh:
+                return {"fresh": False}
+            if self.auto_advance:
+                self.recv_seq += 1
+                self._last_stamp = time.monotonic()
+            return make_snapshot(
+                x=self.x,
+                y=self.y,
+                vx=self.vx,
+                vy=self.vy,
+                yaw=lrm.wrap(self.yaw),
+                roll=self.roll,
+                pitch=self.pitch,
+                yaw_speed=self.yaw_speed,
+                mode=self.mode,
+                mode_name=go1_sdk_client.MODE_NAMES.get(self.mode, "unknown"),
+                fresh=True,
+                received_monotonic_s=self._last_stamp,
+                recv_seq=self.recv_seq,
+            )
+
+    def move(self, vx=0.0, vy=0.0, vyaw=0.0, gait=None):
+        with self._lock:
+            self.move_calls.append((vx, vy, vyaw, gait))
+            self.moved_event.set()
+            if self.move_reply_override is not None:
+                return self.move_reply_override
+            bx = vx * self.slip_x
+            by = vy * self.slip_y
+            w = vyaw * self.slip_yaw
+            c, s = math.cos(self.yaw), math.sin(self.yaw)
+            self.x += (c * bx - s * by) * self.dt
+            self.y += (s * bx + c * by) * self.dt
+            self.yaw += w * self.dt
+            self.vx = bx
+            self.vy = by
+            self.yaw_speed = w
+            self.mode = 2
+            return {"vx": vx, "vy": vy, "vyaw": vyaw, "gait": gait}
+
+    def stop_move(self):
+        with self._lock:
+            self.stop_calls += 1
+            if self.stop_reply_override is not None:
+                return self.stop_reply_override
+            self.vx = 0.0
+            self.vy = 0.0
+            self.yaw_speed = 0.0
+            self.mode = 1
+            return {"stopped": True}
+
+    def set_posture(self, mode, euler=(0.0, 0.0, 0.0), body_height=0.0,
+                    foot_raise=0.0, speed_level=0):
+        with self._lock:
+            self.posture_calls.append((mode, euler, body_height, foot_raise, speed_level))
+            self.mode = int(mode)
+            return {"mode": int(mode)}
+
+
+class TestGo1PoseTracker(unittest.TestCase):
+    def test_unwraps_yaw_across_pi_and_avoids_duplicate_packet_double_unwrap(self):
+        now = [10.0]
+        snaps = [
+            make_snapshot(yaw=3.10, received_monotonic_s=10.0, recv_seq=1),
+            make_snapshot(yaw=-3.10, received_monotonic_s=10.05, recv_seq=2),
+            make_snapshot(yaw=-3.10, received_monotonic_s=10.05, recv_seq=2),
+        ]
+        idx = [0]
+        client = SimpleNamespace(snapshot=lambda: snaps[idx[0]])
+        tracker = lrm.Go1PoseTracker(client, clock=lambda: now[0], timeout=0.5)
+
+        p1, _ = tracker.read_pose()
+        self.assertAlmostEqual(p1["yaw"], 3.10)
+        idx[0] = 1
+        now[0] = 10.06
+        p2, _ = tracker.read_pose()
+        self.assertGreater(p2["yaw"], math.pi)
+        idx[0] = 2
+        p3, _ = tracker.read_pose()
+        self.assertAlmostEqual(p3["yaw"], p2["yaw"])
+
+    def test_gap_rebaselines_generation_and_triggers_odom_reset(self):
+        now = [10.0]
+        snap = [make_snapshot(yaw=3.0, received_monotonic_s=10.0, recv_seq=1)]
+        client = SimpleNamespace(snapshot=lambda: snap[0])
+        tracker = lrm.Go1PoseTracker(client, clock=lambda: now[0], timeout=0.5)
+        safety = lrm.MotionSafety(0.3, 0.5)
+
+        first, _ = tracker.read_pose()
+        safety.check(first, now[0])
+        self.assertEqual(first["odom_generation"], 0)
+
+        now[0] = 11.0
+        snap[0] = make_snapshot(yaw=-2.0, received_monotonic_s=10.95, recv_seq=2)
+        recovered, _ = tracker.read_pose()
+        self.assertEqual(recovered["odom_generation"], 1)
+        self.assertAlmostEqual(recovered["yaw"], -2.0)
+        with self.assertRaises(lrm.SafetyViolation) as caught:
+            safety.check(recovered, now[0])
+        self.assertEqual(caught.exception.reason, "odom_reset")
+
+    def test_rejects_missing_stale_future_backwards_and_bad_quaternion(self):
+        now = [10.0]
+        snap = [{"fresh": False}]
+        client = SimpleNamespace(snapshot=lambda: snap[0])
+        tracker = lrm.Go1PoseTracker(client, clock=lambda: now[0], timeout=0.5)
+
+        with self.assertRaises(lrm.SafetyViolation) as c:
+            tracker.read_pose()
+        self.assertEqual(c.exception.reason, "feedback_missing")
+
+        snap[0] = make_snapshot(received_monotonic_s=9.0)
+        with self.assertRaises(lrm.SafetyViolation) as c:
+            tracker.read_pose()
+        self.assertEqual(c.exception.reason, "feedback_stale")
+
+        snap[0] = make_snapshot(received_monotonic_s=10.5)
+        with self.assertRaises(lrm.SafetyViolation) as c:
+            tracker.read_pose()
+        self.assertEqual(c.exception.reason, "feedback_invalid")
+
+        snap[0] = make_snapshot(received_monotonic_s=10.0, quat=(0.0, 0.0, 0.0, 0.0))
+        with self.assertRaises(lrm.SafetyViolation) as c:
+            tracker.read_pose()
+        self.assertEqual(c.exception.reason, "feedback_invalid")
+
+        snap[0] = make_snapshot(received_monotonic_s=10.0, recv_seq=1)
+        tracker.read_pose()
+        snap[0] = make_snapshot(received_monotonic_s=9.9, recv_seq=2)
+        with self.assertRaises(lrm.SafetyViolation) as c:
+            tracker.read_pose()
+        self.assertEqual(c.exception.reason, "feedback_invalid")
+
+    def test_distance_scale_validation_and_scaling(self):
+        for bad in (0.0, -1.0, True, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                lrm.Go1PoseTracker(None, distance_scale=bad)
+        client = SimpleNamespace(
+            snapshot=lambda: make_snapshot(x=1.0, y=-0.5, vx=0.2, vy=0.1, received_monotonic_s=10.0)
+        )
+        tracker = lrm.Go1PoseTracker(client, clock=lambda: 10.0, distance_scale=1.1)
+        pose, _ = tracker.read_pose()
+        self.assertAlmostEqual(pose["x"], 1.1)
+        self.assertAlmostEqual(pose["y"], -0.55)
+        self.assertAlmostEqual(pose["vx"], 0.22)
+        self.assertAlmostEqual(pose["vy"], 0.11)
+
+
+class TestMotionSafety(unittest.TestCase):
+    def test_invalid_config_rejected(self):
+        with self.assertRaises(ValueError):
+            lrm.MotionSafety(0.3, 0.5, {"unknown_key": 1.0})
+        with self.assertRaises(ValueError):
+            lrm.MotionSafety(0.3, 0.5, {"tilt_threshold_deg": 30.0, "tilt_stop_deg": 20.0})
+        with self.assertRaises(ValueError):
+            lrm.MotionSafety(0.3, 0.5, {"feedback_timeout_s": True})
+
+    def test_tilt_sustained_and_immediate_stop(self):
+        safety = lrm.MotionSafety(0.3, 0.5)
+        safety.check(make_pose(roll=math.radians(26.0), stamp=1.0), 1.0)
+        with self.assertRaises(lrm.SafetyViolation) as c:
+            safety.check(make_pose(roll=math.radians(26.0), stamp=1.2), 1.2)
+        self.assertEqual(c.exception.reason, "tilt")
+
+        safety2 = lrm.MotionSafety(0.3, 0.5)
+        with self.assertRaises(lrm.SafetyViolation) as c:
+            safety2.check(make_pose(pitch=math.radians(36.0), stamp=1.0), 1.0)
+        self.assertEqual(c.exception.reason, "tilt")
+
+    def test_position_and_heading_jump_detection(self):
+        safety = lrm.MotionSafety(0.3, 0.5)
+        safety.check(make_pose(x=0.0, stamp=1.0), 1.0)
+        with self.assertRaises(lrm.SafetyViolation) as c:
+            safety.check(make_pose(x=0.5, stamp=1.05), 1.05)
+        self.assertEqual(c.exception.reason, "position_jump")
+
+        safety2 = lrm.MotionSafety(0.3, 0.5)
+        safety2.check(make_pose(yaw=0.0, stamp=1.0), 1.0)
+        with self.assertRaises(lrm.SafetyViolation) as c:
+            safety2.check(make_pose(yaw=1.0, stamp=1.05), 1.05)
+        self.assertEqual(c.exception.reason, "attitude_jump")
+        self.assertIn("odom_heading_jump", c.exception.details)
+
+
+class TestRelativeController(unittest.TestCase):
+    def test_tight_tolerances_and_decoupled_translate_then_rotate(self):
+        initial = make_pose(stamp=0.0)
+        ctrl = lrm.RelativeController(
+            initial,
+            {"x": 1.0, "y": 0.0, "yaw": math.pi / 2},
+            0.30,
+            0.50,
+            0.0,
+            position_tolerance=0.04,
+            angle_tolerance_rad=math.radians(2.0),
+        )
+        cmd, done = ctrl.step(make_pose(x=0.0, stamp=0.0), 0.0)
+        self.assertGreater(cmd[0], 0.0)
+        self.assertEqual(cmd[2], 0.0)
+        self.assertFalse(done)
+
+        # Within 4 cm, must settle for 0.5 s before rotating.
+        self.assertEqual(ctrl.step(make_pose(x=0.97, stamp=1.0), 1.0), ((0.0, 0.0, 0.0), False))
+        self.assertEqual(ctrl.step(make_pose(x=0.97, stamp=1.6), 1.6), ((0.0, 0.0, 0.0), False))
+        self.assertEqual(ctrl.phase, "rotate")
+
+        cmd, done = ctrl.step(make_pose(x=0.97, yaw=0.0, stamp=1.65), 1.65)
+        self.assertEqual(cmd[:2], (0.0, 0.0))
+        self.assertGreater(cmd[2], 0.0)
+        self.assertFalse(done)
+
+        # 3.5 deg error still keeps rotating under 2 deg tolerance.
+        cmd, done = ctrl.step(
+            make_pose(x=0.97, yaw=math.pi / 2 - math.radians(3.5), stamp=2.0), 2.0
+        )
+        self.assertGreater(cmd[2], 0.0)
+        self.assertFalse(done)
+
+        # Within 1.5 deg -> settle -> complete.
+        self.assertFalse(
+            ctrl.step(make_pose(x=0.97, yaw=math.pi / 2 - math.radians(1.5), stamp=2.5), 2.5)[1]
+        )
+        self.assertTrue(
+            ctrl.step(make_pose(x=0.97, yaw=math.pi / 2 - math.radians(1.5), stamp=3.1), 3.1)[1]
+        )
+
+    def test_lateral_disabled_raises_lateral_residual_when_off_track(self):
+        ctrl = lrm.RelativeController(
+            make_pose(stamp=0.0),
+            {"x": 1.0, "y": 0.0, "yaw": 0.0},
+            0.30,
+            0.50,
+            0.0,
+            position_tolerance=0.04,
+            allow_lateral=False,
+        )
+        with self.assertRaises(lrm.SafetyViolation) as caught:
+            ctrl.step(make_pose(x=0.99, y=0.09, stamp=1.0), 1.0)
+        self.assertEqual(caught.exception.reason, "lateral_residual")
+
+    def test_lateral_enabled_corrects_lateral_and_diagonal_displacement(self):
+        ctrl = lrm.RelativeController(
+            make_pose(stamp=0.0),
+            {"x": 0.5, "y": 0.5, "yaw": 0.0},
+            0.30,
+            0.50,
+            0.0,
+            min_speed=0.18,
+            position_tolerance=0.04,
+            allow_lateral=True,
+        )
+        (vx, vy, vyaw), done = ctrl.step(make_pose(stamp=0.0), 0.0)
+        self.assertFalse(done)
+        self.assertEqual(vyaw, 0.0)
+        self.assertGreater(vx, 0.0)
+        self.assertGreater(vy, 0.0)
+        self.assertLessEqual(math.hypot(vx, vy), 0.30 + 1e-9)
+
+        # Pure lateral residual correction when x is already reached.
+        (vx2, vy2, vyaw2), done2 = ctrl.step(make_pose(x=0.5, y=0.42, stamp=0.5), 0.5)
+        self.assertFalse(done2)
+        self.assertEqual(vx2, 0.0)
+        self.assertGreaterEqual(vy2, 0.18 - 1e-9)
+        self.assertEqual(vyaw2, 0.0)
+
+    def test_half_turn_wrap_preserves_requested_direction(self):
+        for direction in (1.0, -1.0):
+            ctrl = lrm.RelativeController(
+                make_pose(yaw=3.1, stamp=0.0),
+                {"x": 0.0, "y": 0.0, "yaw": direction * math.pi},
+                0.30,
+                0.50,
+                0.0,
+            )
+            cmd, _ = ctrl.step(make_pose(yaw=lrm.wrap(3.1 - direction * 0.01), stamp=0.1), 0.1)
+            self.assertGreater(cmd[2] * direction, 0.0)
+
+    def test_simulated_slip_converges_for_multiple_targets(self):
+        for target in (
+            {"x": 0.6, "y": 0.0, "yaw": 0.0},
+            {"x": 0.0, "y": 0.4, "yaw": 0.0},
+            {"x": 0.5, "y": -0.4, "yaw": math.pi / 2},
+            {"x": 0.0, "y": 0.0, "yaw": -math.pi},
+        ):
+            with self.subTest(target=target):
+                initial = make_pose(x=1.5, y=-0.8, yaw=2.8, odom_yaw=0.5, stamp=0.0)
+                ctrl = lrm.RelativeController(
+                    initial,
+                    target,
+                    0.30,
+                    0.50,
+                    0.0,
+                    position_tolerance=0.04,
+                    angle_tolerance_rad=math.radians(2.0),
+                    allow_lateral=True,
+                )
+                cur = dict(initial)
+                done = False
+                for step in range(2400):
+                    now = step * 0.05
+                    cur["odom_stamp"] = now
+                    (vx, vy, w), done = ctrl.step(cur, now)
+                    self.assertFalse((vx or vy) and w)
+                    if done:
+                        break
+                    heading = 0.5 + (cur["yaw"] - initial["yaw"])
+                    bx = 0.7 * vx + 0.01 * w
+                    by = 0.75 * vy - 0.01 * w
+                    cur["x"] += (math.cos(heading) * bx - math.sin(heading) * by) * 0.05
+                    cur["y"] += (math.sin(heading) * bx + math.cos(heading) * by) * 0.05
+                    rate = 0.85 * w - 0.01 * abs(vx)
+                    cur["yaw"] += rate * 0.05
+                    cur["speed"] = math.hypot(bx, by)
+                    cur["yaw_rate"] = rate
+                    cur["angular_speed"] = abs(rate)
+                self.assertTrue(done)
+                self.assertLessEqual(ctrl.error["position_error_m"], 0.04)
+                self.assertLessEqual(abs(ctrl.error["angle_error_deg"]), 2.0)
+
+    def test_frozen_timestamp_never_settles_and_stalls(self):
+        ctrl = lrm.RelativeController(make_pose(stamp=0.0), {"x": 0.0, "y": 0.0, "yaw": 0.0}, 0.3, 0.5, 0.0)
+        for now in (0.0, 0.6, 1.2):
+            self.assertFalse(ctrl.step(make_pose(stamp=0.0), now)[1])
+        with self.assertRaisesRegex(RuntimeError, "settling timed out"):
+            ctrl.step(make_pose(stamp=0.0), 10.5)
+
+
+class TestLocoRelativeMovePlugin(unittest.TestCase):
+    def _make_card(self, client=None, config=None, peers=None):
+        client = client or SimulatedGo1Client()
+        notices = []
+        done = threading.Event()
+
+        def notify(action_id, status, result, tool=lrm.CARD_LOCO_RELATIVE_MOVE):
+            notices.append((action_id, status, result, tool))
+            done.set()
+
+        cfg = {
+            "allow_lateral": True,
+            "position_tolerance_m": 0.04,
+            "angle_tolerance_deg": 2.0,
+            "settle_seconds": 0.05,
+            **(config or {}),
+        }
+        card = lrm.LocoRelativeMovePlugin(
+            cfg, "unitree5990", None, client, notify=notify, peer_plugins=peers
+        )
+        card.CONTROL_PERIOD_S = 0.01
+        return card, client, notices, done
+
+    def test_tool_schema_and_validation(self):
+        card, _, _, _ = self._make_card(config={"allow_lateral": True})
+        tool = card.get_tool()
+        schema = tool["inputSchema"]
+        self.assertEqual(tool["name"], "loco_relative_move")
+        self.assertEqual(tool["type"], "actuator")
+        self.assertEqual(schema["x-resource"], "base")
+        self.assertEqual(set(schema["properties"]["action"]["enum"]), set(schema["x-action-params"]))
+        self.assertEqual(schema["x-hooks"]["on_interrupt_motion"], {"action": "stop_move"})
+        self.assertEqual(schema["x-hooks"]["on_interrupt_all"], {"action": "stop_move"})
+        self.assertEqual(schema["x-completion"]["actions"], ["move"])
+        self.assertEqual(schema["properties"]["y"]["maximum"], 5.0)
+
+        # Validation cases
+        self.assertAlmostEqual(card.plan({"x": 0.5, "y": -0.3, "angle": 90, "direction": "right"})["yaw"],
+                               -math.pi / 2)
+        self.assertAlmostEqual(card.plan({"angle": -90})["yaw"], -math.pi / 2)
+        for bad in (
+            {"x": 0.05},
+            {"x": 6.0},
+            {"y": 0.05},
+            {"x": True},
+            {"x": float("nan")},
+            {"angle": 5},
+            {"angle": 400},
+            {"angle": -90, "direction": "right"},
+            {"angle": 90, "direction": "up"},
+        ):
+            res = card.dispatch("move", bad)
+            self.assertEqual(res["code"], "INVALID_ARGUMENT", msg=f"args={bad} res={res}")
+
+        # allow_lateral=False schema + rejection
+        card_no_lat, _, _, _ = self._make_card(config={"allow_lateral": False})
+        y_prop = card_no_lat.get_tool()["inputSchema"]["properties"]["y"]
+        self.assertEqual(y_prop["minimum"], 0)
+        self.assertEqual(y_prop["maximum"], 0)
+        self.assertIn("allow_lateral=false", y_prop["description"])
+        self.assertEqual(card_no_lat.dispatch("move", {"y": 0.3})["code"], "INVALID_ARGUMENT")
+
+    def test_noop_and_unknown_action(self):
+        client = SimulatedGo1Client()
+        client.fresh = False
+        card, _, notices, _ = self._make_card(client=client)
+        self.assertIsNone(card.dispatch("nonexistent", {}))
+        res = card.dispatch("move", {"x": 0, "y": 0, "angle": 0})
+        self.assertTrue(res["ok"] and res["noop"] and res["state"] == "idle")
+        self.assertNotIn("action_id", res)
+        self.assertEqual(client.move_calls, [])
+        self.assertEqual(notices, [])
+
+    def test_mode_admission_rejects_non_standing_modes(self):
+        for mode in (5, 7, 8, 10, 11):
+            client = SimulatedGo1Client(mode=mode)
+            card, _, _, _ = self._make_card(client=client)
+            res = card.dispatch("move", {"x": 0.5})
+            self.assertEqual(res["code"], "PRECONDITION_FAILED")
+            self.assertEqual(res["safety_reason"], "locomotion_not_ready")
+            self.assertEqual(client.move_calls, [])
+
+    def test_closed_loop_completion_forward_lateral_and_turn_and_response_ordering(self):
+        for args in (
+            {"x": 0.3, "y": 0.0, "angle": 0},
+            {"x": 0.0, "y": 0.3, "angle": 0},
+            {"x": 0.3, "y": -0.3, "angle": 45, "direction": "left"},
+            {"x": 0.0, "y": 0.0, "angle": 90, "direction": "right"},
+        ):
+            with self.subTest(args=args):
+                card, client, notices, done = self._make_card()
+                response_sent = threading.Event()
+                reply = card.dispatch("move", {**args, "_response_sent_event": response_sent})
+                self.assertTrue(reply["ok"] and reply["state"] == "moving")
+                # Worker must wait for response_sent before invoking ACP notify.
+                time.sleep(0.05)
+                response_sent.set()
+                self.assertTrue(done.wait(5.0), msg=f"did not finish for {args}")
+                action_id, status, summary, tool = notices[0]
+                self.assertEqual(action_id, reply["action_id"])
+                self.assertEqual(status, "completed", msg=summary)
+                self.assertEqual(tool, "loco_relative_move")
+                self.assertTrue(summary["stop_confirmed_by_feedback"])
+                self.assertGreater(client.stop_calls, 0)
+                self.assertFalse(card.faulted)
+
+    def test_stop_move_cancels_active_move_and_lifecycle_stop_returns_idle(self):
+        client = SimulatedGo1Client(slip_x=0.05)
+        card, _, notices, done = self._make_card(client=client)
+        reply = card.dispatch("move", {"x": 2.0})
+        self.assertTrue(reply["ok"])
+        self.assertTrue(client.moved_event.wait(1.0))
+
+        stop_res = card.dispatch("stop_move", {})
+        self.assertTrue(stop_res["ok"] and stop_res["state"] == "idle")
+        self.assertTrue(stop_res["stop_confirmed_by_feedback"])
+        self.assertTrue(done.wait(3.0))
+        self.assertEqual(notices[0][1], "cancelled")
+        self.assertFalse(card.faulted)
+
+        # Lifecycle stop must return {"state": "idle"} even if feedback is missing,
+        # while still latching internal faulted state.
+        client.fresh = False
+        lifecycle = card.dispatch("stop", {})
+        self.assertEqual(lifecycle, {"state": "idle"})
+        self.assertTrue(card.faulted)
+        self.assertEqual(card.dispatch("move", {"x": 0.5})["code"], "FAULT_LATCHED")
+
+        # Restoring fresh feedback and calling stop_move clears the fault latch.
+        client.fresh = True
+        cleared = card.dispatch("stop_move", {})
+        self.assertTrue(cleared["ok"] and cleared["state"] == "idle")
+        self.assertFalse(card.faulted)
+
+    def test_non_latching_goal_residual_allows_next_move_without_fault_latch(self):
+        client = SimulatedGo1Client(x=0.0, y=0.0, slip_x=1.0)
+        card, _, notices, done = self._make_card(
+            client=client, config={"allow_lateral": False}
+        )
+        # Inject lateral drift while forward distance converges.
+        orig_move = client.move
+
+        def drifting_move(vx=0.0, vy=0.0, vyaw=0.0, gait=None):
+            res = orig_move(vx, vy, vyaw, gait=gait)
+            client.y = 0.09
+            return res
+
+        client.move = drifting_move
+        with tempfile.TemporaryDirectory() as tmpdir:
+            card.diagnostics_dir = Path(tmpdir)
+            reply = card.dispatch("move", {"x": 0.3})
+            self.assertTrue(reply["ok"])
+            self.assertTrue(done.wait(5.0))
+            _, status, summary, _ = notices[0]
+            self.assertEqual(status, "error")
+            self.assertEqual(summary["safety_reason"], "lateral_residual")
+            self.assertTrue(summary["stop_confirmed_by_feedback"])
+            self.assertFalse(card.faulted)
+            self.assertLess(len(json.dumps(summary, ensure_ascii=True)), 560)
+            diag_path = Path(summary["diagnostics_file"])
+            self.assertTrue(diag_path.exists())
+            saved = json.loads(diag_path.read_text())
+            self.assertIn("motion_trace", saved["result"])
+            self.assertFalse(list(Path(tmpdir).glob("*.tmp")))
+
+    def test_deadline_expiry_stops_and_errors(self):
+        client = SimulatedGo1Client(slip_x=0.01)
+        card, _, notices, done = self._make_card(client=client)
+        card.MAX_MOTION_SECONDS = 0.05
+        with tempfile.TemporaryDirectory() as tmpdir:
+            card.diagnostics_dir = Path(tmpdir)
+            card.dispatch("move", {"x": 2.0})
+            self.assertTrue(done.wait(3.0))
+        self.assertEqual(notices[0][1], "error")
+        self.assertIn("deadline", notices[0][2]["error"])
+
+    def test_acp_notify_tls_bypass_requires_exact_https_loopback(self):
+        cases = [
+            ("https://localhost:15678", True),
+            ("https://localhost:15678/", True),
+            ("https://127.0.0.1:15678", True),
+            ("https://[::1]:15678", True),
+            ("https://localhost.attacker.example:15678", False),
+            ("https://localhost:15678@attacker.example", False),
+            ("https://core.example:15678", False),
+            ("http://localhost:15678", False),
+        ]
+        for url, expect_bypass in cases:
+            with self.subTest(url=url):
+                resp = Mock()
+                resp.status = 200
+                resp.__enter__ = Mock(return_value=resp)
+                resp.__exit__ = Mock(return_value=False)
+                with patch.dict("os.environ", {"AGENT_CORE_URL": url}), \
+                        patch.object(lrm.urllib.request, "urlopen", return_value=resp) as mock_open:
+                    lrm.acp_notify("go1_rel_tls", "completed", {"ok": True})
+                    req = mock_open.call_args.args[0]
+                    self.assertFalse("//api/acp/complete" in req.full_url)
+                    self.assertTrue(req.full_url.endswith("/api/acp/complete"))
+                    ctx = mock_open.call_args.kwargs["context"]
+                    self.assertEqual(ctx.check_hostname, not expect_bypass)
+                    self.assertEqual(
+                        ctx.verify_mode,
+                        ssl.CERT_NONE if expect_bypass else ssl.CERT_REQUIRED,
+                    )
+
+
+class TestBasePeerArbitration(unittest.TestCase):
+    def test_busy_loco_blocks_relative_move_and_stop_move_hands_off(self):
+        client = SimulatedGo1Client()
+        loco = controllers.make_loco({}, "unitree5990", None, client)
+        card = lrm.LocoRelativeMovePlugin(
+            {"settle_seconds": 0.05}, "unitree5990", None, client,
+            notify=lambda *a, **k: None, peer_plugins=[loco],
+        )
+        card.CONTROL_PERIOD_S = 0.01
+
+        # A timed loco move makes loco busy and blocks loco_relative_move.
+        res = loco.dispatch("move", {"vx": 0.2, "duration": 2.0})
+        self.assertTrue(res["ok"])
+        self.assertTrue(loco.is_busy())
+        blocked = card.dispatch("move", {"x": 0.5})
+        self.assertEqual(blocked["code"], "BASE_BUSY")
+        self.assertEqual(blocked["owner"], "loco")
+
+        # stop_move on loco_relative_move hands off and stops busy loco cleanly.
+        stopped = card.dispatch("stop_move", {})
+        self.assertTrue(stopped["ok"] and stopped["state"] == "idle")
+        self.assertFalse(loco.is_busy())
+
+    def test_dispatch_peer_arbitration_and_bundle_wiring(self):
+        if go1_main is None:
+            self.skipTest("PyYAML not installed in host Python")
+        client = SimulatedGo1Client(slip_x=0.05)
+        cfg = {
+            "plugins": {
+                "loco": {"enabled": True},
+                "body_pose": {"enabled": True},
+                "switch_gait": {"enabled": True},
+                "gesture": {"enabled": True},
+                "special_motion": {"enabled": True},
+                "loco_relative_move": {"enabled": True, "settle_seconds": 0.05},
+            }
+        }
+        bundle = go1_main.Go1Bundle(cfg, "unitree5990", None, client)
+        rel = bundle._relative_move_plugin
+        self.assertIsNotNone(rel)
+        self.assertEqual(len(bundle._base_peers), 5)
+        rel._notify = lambda *a, **k: None
+        rel.CONTROL_PERIOD_S = 0.01
+
+        # Start relative move; peer motion commands must be blocked, info allowed, stop cancels.
+        started = bundle.dispatch("loco_relative_move", {"action": "move", "x": 2.0})
+        self.assertTrue(started["ok"])
+        self.assertTrue(client.moved_event.wait(1.0))
+
+        self.assertEqual(bundle.dispatch("loco", {"action": "move", "vx": 0.2})["code"], "BASE_BUSY")
+        self.assertTrue(bundle.dispatch("loco", {"action": "info"})["ok"])
+        stop_via_peer = bundle.dispatch("loco", {"action": "stop"})
+        self.assertTrue(stop_via_peer["ok"])
+        self.assertFalse(rel.busy)
+        bundle.stop_all()
+
+
+class TestGo1SdkClientAndPackaging(unittest.TestCase):
+    def test_udp_reconnects_after_persistent_send_errors_and_honors_explicit_gait(self):
+        created_udps = []
+
+        class FakeCmd:
+            mode = 0
+            gaitType = 0
+            velocity = [0.0, 0.0]
+            yawSpeed = 0.0
+            euler = [0.0, 0.0, 0.0]
+            bodyHeight = 0.0
+            footRaiseHeight = 0.0
+            speedLevel = 0
+
+        class FakeState:
+            mode = 1
+            gaitType = 1
+            progress = 0.0
+            bodyHeight = 0.3
+            footRaiseHeight = 0.0
+            yawSpeed = 0.0
+            velocity = [0.0, 0.0, 0.0]
+            position = [0.0, 0.0, 0.3]
+            imu = None
+            motorState = None
+            footForce = None
+            footPosition2Body = None
+            footSpeed2Body = None
+            rangeObstacle = None
+            wirelessRemote = None
+            bms = None
+
+        class FakeUDP:
+            def __init__(self, level, local_port, target_ip, target_port):
+                self.instance_idx = len(created_udps)
+                self.set_ip_calls = 0
+                self.recv_count = 0
+                self.last_cmd = None
+                created_udps.append(self)
+
+            def SetIpPort(self, ip, port):
+                self.set_ip_calls += 1
+
+            def InitCmdData(self, cmd):
+                cmd.mode = 0
+
+            def received_packet_count(self):
+                return self.recv_count
+
+            def Recv(self):
+                if self.instance_idx >= 1:
+                    self.recv_count += 1
+                    return 0
+                return -1
+
+            def GetRecv(self, state):
+                pass
+
+            def SetSend(self, cmd):
+                self.last_cmd = (cmd.mode, cmd.gaitType, list(cmd.velocity), cmd.yawSpeed)
+
+            def Send(self):
+                # First UDP fails (simulating boot-time ENETUNREACH); reconnected UDP succeeds.
+                return -1 if self.instance_idx == 0 else 1
+
+        fake_sdk = types.ModuleType("robot_interface")
+        fake_sdk.UDP = FakeUDP
+        fake_sdk.HighCmd = FakeCmd
+        fake_sdk.HighState = FakeState
+
+        with patch.dict("sys.modules", {"robot_interface": fake_sdk}), \
+                patch.object(go1_sdk_client, "RECONNECT_SEND_ERRORS", 3), \
+                patch.object(go1_sdk_client, "RECONNECT_COOLDOWN_S", 0.01), \
+                patch.object(go1_sdk_client, "LOOP_HZ", 200.0):
+            client = go1_sdk_client.Go1HighSdkClient()
+            self.assertTrue(client.available)
+            client.set_gait(3)
+            client.move(0.2, 0.0, 0.0, gait=1)
+            client._compose_cmd()
+            self.assertEqual(client._cmd.gaitType, 1)
+
+            client.start()
+            try:
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if len(created_udps) >= 2 and client.diagnostics()["send_count"] > 0:
+                        break
+                    time.sleep(0.01)
+                self.assertGreaterEqual(len(created_udps), 2)
+                self.assertGreater(client.diagnostics()["send_count"], 0)
+                self.assertTrue(client.diagnostics()["accessible"])
+                self.assertTrue(client.snapshot()["fresh"])
+                # Reconnect cleared any pre-existing move target.
+                self.assertIsNone(client._move_cmd)
+                self.assertEqual(client.stop_move(), {"stopped": True})
+            finally:
+                client.stop()
+
+    def test_sdk_proxy_worker_matches_request_id_and_rejects_expired_motion(self):
+        cmd_q: queue.Queue = queue.Queue()
+        res_q: queue.Queue = queue.Queue()
+        fake_client = SimulatedGo1Client()
+        fake_client.available = True
+        fake_client.start = lambda: None
+        fake_client.stop = lambda: None
+
+        with patch.object(go1_sdk_client, "Go1HighSdkClient", return_value=fake_client):
+            worker = threading.Thread(
+                target=sdk_proxy._sdk_worker,
+                args=(cmd_q, res_q, "", "127.0.0.1", 8082, 8090),
+                daemon=True,
+            )
+            worker.start()
+            ready = res_q.get(timeout=2.0)
+            self.assertTrue(ready["available"])
+
+            cmd_q.put({
+                "request_id": 7,
+                "cmd": "move",
+                "deadline": time.monotonic() - 1.0,
+                "args": [0.3, 0.0, 0.0, 1],
+                "kwargs": {},
+            })
+            expired = res_q.get(timeout=2.0)
+            self.assertEqual(expired["request_id"], 7)
+            self.assertIn("expired", expired["error"])
+            self.assertEqual(fake_client.move_calls, [])
+
+            cmd_q.put({
+                "request_id": 8,
+                "cmd": "stop_move",
+                "deadline": time.monotonic() + 2.0,
+                "args": [],
+                "kwargs": {},
+            })
+            stopped = res_q.get(timeout=2.0)
+            self.assertEqual(stopped["request_id"], 8)
+            self.assertEqual(stopped["result"], {"stopped": True})
+
+            cmd_q.put(None)
+            worker.join(timeout=2.0)
+            self.assertFalse(worker.is_alive())
+
+    def test_packaging_files_and_yaml_metadata(self):
+        dockerfile = (GO1_DIR / "Dockerfile").read_text()
+        self.assertIn("COPY loco_relative_move.py /work/loco_relative_move.py", dockerfile)
+        self.assertIn("received_packet_count", dockerfile)
+        cpp = (GO1_DIR / "unitree_legged_sdk/python_wrapper/python_interface.cpp").read_text()
+        self.assertIn("received_packet_count", cpp)
+
+        if yaml is not None:
+            cfg = yaml.safe_load((GO1_DIR / "config.yaml").read_text())
+            rel_cfg = cfg["plugins"]["loco_relative_move"]
+            self.assertTrue(rel_cfg["enabled"])
+            self.assertTrue(rel_cfg["allow_lateral"])
+            self.assertAlmostEqual(rel_cfg["position_tolerance_m"], 0.04)
+            self.assertAlmostEqual(rel_cfg["angle_tolerance_deg"], 2.0)
+
+            driver = yaml.safe_load((GO1_DIR / "driver.yaml").read_text())
+            matches = [c for c in driver["cards"] if c["name"] == "loco_relative_move"]
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(matches[0]["type"], "actuator")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -31,7 +31,8 @@ RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /work/requirements.txt
 COPY unitree_legged_sdk /opt/unitree_legged_sdk
 RUN cd /opt/unitree_legged_sdk && mkdir -p build && cd build && \
     cmake -DPYTHON_BUILD=ON .. && make -j"$(nproc)" && \
-    find /opt/unitree_legged_sdk/lib/python -name 'robot_interface*.so' -exec cp -v {} /work/ \; || true
+    find /opt/unitree_legged_sdk/lib/python -name 'robot_interface*.so' -exec cp -v {} /work/ \; && \
+    cd /work && python3 -c 'from robot_interface import UDP; assert callable(UDP.received_packet_count)'
 
 COPY common/ /work/common/
 COPY main.py           /work/main.py
@@ -40,6 +41,7 @@ COPY sdk_proxy.py      /work/sdk_proxy.py
 # 聚合卡文件（4 个）
 COPY sensors.py        /work/sensors.py
 COPY controllers.py    /work/controllers.py
+COPY loco_relative_move.py /work/loco_relative_move.py
 COPY ext_devices.py    /work/ext_devices.py
 COPY camera.py         /work/camera.py
 # 拍照录像共用 vision_capture 模块；照片无额外依赖，录像使用上面安装的 ffmpeg。

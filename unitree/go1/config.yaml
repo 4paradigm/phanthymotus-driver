@@ -103,6 +103,11 @@ plugins:
 
   loco:                         # 基础运动:三维速度 move + 站起/趴下/平衡/姿态/身高
     enabled: true
+  loco_relative_move:
+    enabled: true
+    allow_lateral: true
+    position_tolerance_m: 0.04
+    angle_tolerance_deg: 2.0
   body_pose:                    # 机身姿态/高度:set_attitude(roll/pitch/yaw)/set_body_height/set_foot_raise_height/reset(能力卡片§4.3)
     enabled: true
   gesture:                      # 表演/表情:作揖/点头/摇头/歪头/环视/跳舞/俯卧撑/坐/昂首等(异步)

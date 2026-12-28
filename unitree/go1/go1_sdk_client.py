@@ -41,6 +41,9 @@ VX_MAX = 1.0            # 前后 m/s
 VY_MAX = 0.6            # 平移 m/s
 VYAW_MAX = 2.0          # 偏航 rad/s
 MOVE_WATCHDOG_S = 0.5   # 看门狗：超过此时长无新 move → 自动回 idle(mode=0) 停下（控制卡停发即自停）
+SNAPSHOT_STALE_S = 1.0  # 超过此时长未收到新 UDP HighState → snapshot()["fresh"] 置为 False
+RECONNECT_SEND_ERRORS = 250  # 连续发送失败次数阈值（500Hz 下约 0.5s），触发重建 UDP socket
+RECONNECT_COOLDOWN_S = 2.0   # UDP 重建最小冷却间隔（秒），避免网络未就绪时高频建连
 
 # HighState.mode（Go1 legacy comm.h）
 MODE_NAMES = {0: "idle", 1: "force_stand", 2: "walk", 5: "stand_down",
@@ -185,6 +188,8 @@ class Go1HighSdkClient:
         self._running = False
         self._thread = None
         self._snapshot: dict = {}
+        self._snapshot_received_at = 0.0
+        self._recv_seq = 0
         # 控制目标（move()/stop_move() 写，_loop 读并合成 HighCmd）；None=只发 idle 心跳。
         self._move_cmd = None       # (vx, vy, vyaw, gait) 或 None
         self._move_deadline = 0.0   # monotonic 截止；过期即回 idle
@@ -199,14 +204,39 @@ class Go1HighSdkClient:
         }
         self._init_sdk()
 
+    def _open_udp(self) -> None:
+        udp = self._sdk.UDP(HIGHLEVEL, self._local_port, self._target_ip, self._target_port)
+        # Explicitly connect the SDK socket before sending on Go1 EDU.
+        udp.SetIpPort(self._target_ip, self._target_port)
+        cmd = self._sdk.HighCmd()
+        state = self._sdk.HighState()
+        udp.InitCmdData(cmd)   # 空闲心跳命令（mode=0），只为维持会话
+        self._udp = udp
+        self._cmd = cmd
+        self._state = state
+
+    def _reconnect_udp(self) -> bool:
+        """网络就绪滞后（如开机时 eth0 尚未拿到 IP）导致持续 send_error 时重建 UDP socket。"""
+        if self._sdk is None:
+            return False
+        with self._lock:
+            self._move_cmd = None
+            self._move_deadline = 0.0
+        self._udp = None
+        try:
+            self._open_udp()
+            print(f"[Go1HighSdk] UDP reconnected → {self._target_ip}:{self._target_port}", flush=True)
+            return True
+        except Exception as e:  # noqa: BLE001
+            self._udp = None
+            print(f"[Go1HighSdk] UDP reconnect failed: {e}", flush=True)
+            return False
+
     def _init_sdk(self) -> None:
         try:
             import robot_interface as sdk  # unitree_legged_sdk pybind11 绑定
             self._sdk = sdk
-            self._udp = sdk.UDP(HIGHLEVEL, self._local_port, self._target_ip, self._target_port)
-            self._cmd = sdk.HighCmd()
-            self._state = sdk.HighState()
-            self._udp.InitCmdData(self._cmd)   # 空闲心跳命令（mode=0），只为维持会话
+            self._open_udp()
             self.available = True
             print(f"[Go1HighSdk] robot_interface ready → {self._target_ip}:{self._target_port}", flush=True)
         except Exception as e:
@@ -225,20 +255,60 @@ class Go1HighSdkClient:
 
     def _loop(self) -> None:
         period = 1.0 / LOOP_HZ
+        consecutive_send_errors = 0
+        last_reconnect_at = 0.0
         while self._running:
             try:
-                self._udp.Recv()
-                self._udp.GetRecv(self._state)
-                self._bump("recv_count")
+                if self._udp is None:
+                    now = time.monotonic()
+                    if now - last_reconnect_at >= RECONNECT_COOLDOWN_S:
+                        last_reconnect_at = now
+                        self._reconnect_udp()
+                    self._set_diag("accessible", False)
+                    time.sleep(period)
+                    continue
+                count_packets = getattr(self._udp, "received_packet_count", None)
+                previous_count = count_packets() if count_packets is not None else None
+                recv_result = self._udp.Recv()
+                # A zero status alone cannot establish that the receive buffer changed.
+                received = (
+                    recv_result >= 0 and count_packets() > previous_count
+                    if count_packets is not None else recv_result > 0
+                )
+                if received:
+                    self._udp.GetRecv(self._state)
+                    self._bump("recv_count")
+                    self._parse_state(self._state)
                 self._compose_cmd()            # 合成 _cmd：默认 idle；有 move 目标且未过期则下发速度
                 self._udp.SetSend(self._cmd)
-                self._udp.Send()
-                self._bump("send_count")
-                self._set_diag("accessible", True)
+                send_result = self._udp.Send()
+                if send_result < 0:
+                    self._bump("send_error")
+                    consecutive_send_errors += 1
+                    now = time.monotonic()
+                    if (self._sdk is not None
+                            and consecutive_send_errors >= RECONNECT_SEND_ERRORS
+                            and now - last_reconnect_at >= RECONNECT_COOLDOWN_S):
+                        consecutive_send_errors = 0
+                        last_reconnect_at = now
+                        print(
+                            f"[Go1HighSdk] UDP send failed repeatedly; reconnecting → "
+                            f"{self._target_ip}:{self._target_port}",
+                            flush=True,
+                        )
+                        self._reconnect_udp()
+                else:
+                    self._bump("send_count")
+                    consecutive_send_errors = 0
+                self._set_diag(
+                    "accessible",
+                    self._snapshot_received_at > 0.0
+                    and (time.monotonic() - self._snapshot_received_at) <= 2.0,
+                )
                 self._read_udp_state()         # 尽力拉底层 CRC/丢包/标志错误计数
-                self._parse_state(self._state)
             except Exception as e:
                 self._bump("send_error")
+                consecutive_send_errors += 1
                 self._set_diag("accessible", False)
                 print(f"[Go1HighSdk] loop error: {e}", flush=True)
             self._bump("total_count")
@@ -309,8 +379,13 @@ class Go1HighSdkClient:
             wr = _g(s, "wirelessRemote", None)
             out["wireless_remote"] = _to_bytes40(wr) if wr is not None else None
             out["battery"] = parse_battery(_g(s, "bms", None))
+            received_at = time.monotonic()
             with self._lock:
+                self._recv_seq += 1
+                out["recv_seq"] = self._recv_seq
+                out["received_monotonic_s"] = received_at
                 self._snapshot = out
+                self._snapshot_received_at = received_at
         except Exception as e:
             print(f"[Go1HighSdk] parse_state error: {e}", flush=True)
 
@@ -344,6 +419,7 @@ class Go1HighSdkClient:
             self._move_cmd = None
             self._move_deadline = 0.0
             self._posture = None
+        return {"stopped": True}
 
     def set_posture(self, mode, euler=(0.0, 0.0, 0.0), body_height=0.0,
                     foot_raise=0.0, speed_level=0):
@@ -358,7 +434,7 @@ class Go1HighSdkClient:
                              "body_height": float(body_height),
                              "foot_raise": float(foot_raise),
                              "speed_level": int(speed_level)}
-        return dict(self._posture)
+            return dict(self._posture)
 
     def set_gait(self, gait) -> int:
         """设置常驻期望步态（switch_gait 卡用）；此后未显式指定 gait 的 move 都用它。
@@ -388,7 +464,7 @@ class Go1HighSdkClient:
             if mc is not None:
                 vx, vy, vyaw, gait = mc
                 self._cmd.mode = 2
-                self._cmd.gaitType = self._desired_gait
+                self._cmd.gaitType = int(gait)
                 self._cmd.velocity = [float(vx), float(vy)]
                 self._cmd.yawSpeed = float(vyaw)
             elif pose is not None:                             # 【纯新增分支】姿态命令(loco 站起/姿态、gesture)
@@ -409,5 +485,12 @@ class Go1HighSdkClient:
             print(f"[Go1HighSdk] compose_cmd error: {e}", flush=True)
 
     def snapshot(self) -> dict:
+        now = time.monotonic()
         with self._lock:
-            return dict(self._snapshot) if self._snapshot else {"fresh": False}
+            if not self._snapshot or self._snapshot_received_at <= 0.0:
+                return {"fresh": False}
+            age_s = max(0.0, now - self._snapshot_received_at)
+            out = dict(self._snapshot)
+            out["telemetry_age_sec"] = round(age_s, 3)
+            out["fresh"] = age_s <= SNAPSHOT_STALE_S
+            return out

@@ -72,6 +72,8 @@ class Go1Bundle:
 
     def __init__(self, cfg, namespace, executor, client):
         self._plugins = []
+        self._relative_move_plugin = None
+        self._base_peers = []
         pc = cfg.get("plugins", {}) or {}
 
         # 传感卡 - 从 sensors.py 导入
@@ -138,28 +140,47 @@ class Go1Bundle:
         # 控制卡 - 从 controllers.py 导入
         if pc.get("loco", {}).get("enabled", False):
             import controllers
-            self._plugins.append(controllers.make_loco(pc["loco"], namespace, executor, client))
+            p = controllers.make_loco(pc["loco"], namespace, executor, client)
+            self._plugins.append(p)
+            self._base_peers.append(p)
             print("[bundle] loco loaded")
 
         if pc.get("body_pose", {}).get("enabled", False):
             import controllers
-            self._plugins.append(controllers.make_body_pose(pc["body_pose"], namespace, executor, client))
+            p = controllers.make_body_pose(pc["body_pose"], namespace, executor, client)
+            self._plugins.append(p)
+            self._base_peers.append(p)
             print("[bundle] body_pose loaded")
 
         if pc.get("switch_gait", {}).get("enabled", False):
             import controllers
-            self._plugins.append(controllers.make_switch_gait(pc["switch_gait"], namespace, executor, client))
+            p = controllers.make_switch_gait(pc["switch_gait"], namespace, executor, client)
+            self._plugins.append(p)
+            self._base_peers.append(p)
             print("[bundle] switch_gait loaded")
 
         if pc.get("gesture", {}).get("enabled", False):
             import controllers
-            self._plugins.append(controllers.make_gesture(pc["gesture"], namespace, executor, client))
+            p = controllers.make_gesture(pc["gesture"], namespace, executor, client)
+            self._plugins.append(p)
+            self._base_peers.append(p)
             print("[bundle] gesture loaded")
 
         if pc.get("special_motion", {}).get("enabled", False):
             import controllers
-            self._plugins.append(controllers.make_special_motion(pc["special_motion"], namespace, executor, client))
+            p = controllers.make_special_motion(pc["special_motion"], namespace, executor, client)
+            self._plugins.append(p)
+            self._base_peers.append(p)
             print("[bundle] special_motion loaded")
+
+        if pc.get("loco_relative_move", {}).get("enabled", False):
+            import loco_relative_move
+            self._relative_move_plugin = loco_relative_move.make_loco_relative_move(
+                pc["loco_relative_move"], namespace, executor, client,
+                peer_plugins=self._base_peers,
+            )
+            self._plugins.append(self._relative_move_plugin)
+            print("[bundle] loco_relative_move loaded")
 
         # 外部设备 - 从 ext_devices.py 导入
         if pc.get("beep", {}).get("enabled", False):
@@ -241,6 +262,7 @@ class Go1Bundle:
         return tools
 
     def dispatch(self, tool_name, args):
+        args = dict(args or {})
         for p in self._plugins:
             plugin_tools = p.get_tools() if hasattr(p, "get_tools") else [p.get_tool()]
             for tool_def in plugin_tools:
@@ -249,6 +271,9 @@ class Go1Bundle:
                         return p.dispatch(tool_name, args)
                     action = args.pop("action", tool_name)
                     args["_tool_name"] = tool_name
+                    rel = self._relative_move_plugin
+                    if rel is not None and p in self._base_peers:
+                        return rel.dispatch_peer(p, tool_name, action, args)
                     return p.dispatch(action, args)
         return None
 
@@ -340,15 +365,21 @@ def make_handler():
                     ok({"tools": _bundle.get_all_tools()})
                 elif method == "tools/call":
                     name = params.get("name", "")
-                    args = params.get("arguments") or {}
-                    result = _bundle.dispatch(name, args)
-                    if result is None:
-                        err(-32601, f"Unknown tool: {name}")
-                    elif isinstance(result, dict) and "__mcp_content__" in result:
-                        # 插件直接返回 MCP content（如图像），不包装为 text
-                        ok({"content": result["__mcp_content__"]})
-                    else:
-                        ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                    args = dict(params.get("arguments") or {})
+                    response_sent_event = threading.Event()
+                    if name == "loco_relative_move" and args.get("action") == "move":
+                        args["_response_sent_event"] = response_sent_event
+                    try:
+                        result = _bundle.dispatch(name, args)
+                        if result is None:
+                            err(-32601, f"Unknown tool: {name}")
+                        elif isinstance(result, dict) and "__mcp_content__" in result:
+                            # 插件直接返回 MCP content（如图像），不包装为 text
+                            ok({"content": result["__mcp_content__"]})
+                        else:
+                            ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                    finally:
+                        response_sent_event.set()
                 else:
                     err(-32601, f"Method not found: {method}")
             except Exception as e:

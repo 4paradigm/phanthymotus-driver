@@ -17,6 +17,8 @@ import math
 import threading
 import time
 
+from go1_sdk_client import MOVE_WATCHDOG_S
+
 # ============================================================================
 # loco — 基础运动控制（三维速度 + 站立/姿态/身高/阻尼）
 # ============================================================================
@@ -65,45 +67,79 @@ def _rng_loco(v, name, lo, hi):
 class LocoPlugin:
     def __init__(self, plugin_config, namespace, executor, client):
         self._client = client
-        self._cancel = threading.Event()
+        self._cancel = None
+        self._dispatch_lock = threading.Lock()
         self._thread = None
         self._tlock = threading.Lock()
+        self._move_busy_until = 0.0
+        self._stop_unconfirmed = False
+        self._posture_pending = False
+
+    def is_busy(self):
+        with self._tlock:
+            return (self._stop_unconfirmed or self._posture_pending
+                    or time.monotonic() < self._move_busy_until
+                    or (self._thread is not None and self._thread.is_alive()))
 
     def start(self):
         pass
 
     def stop(self):
-        self._cancel_timed()
+        with self._dispatch_lock:
+            self._cancel_timed()
+            self._stop_velocity()
+
+    def stop_for_handoff(self):
+        return self.dispatch("stop", {})
+
+    def _stop_velocity(self):
         try:
-            self._client.stop_move()
+            reply = self._client.stop_move()
+            confirmed = (isinstance(reply, dict) and reply.get("stopped") is True
+                         and not reply.get("error"))
         except Exception:
-            pass
+            confirmed = False
+        with self._tlock:
+            self._stop_unconfirmed = not confirmed
+            if confirmed:
+                self._move_busy_until = 0.0
+                self._posture_pending = False
+        return confirmed
 
     def _cancel_timed(self):
         with self._tlock:
-            th = self._thread
-            self._thread = None
-        if th and th.is_alive():
-            self._cancel.set()
-            th.join(timeout=1.0)
+            worker, cancel = self._thread, self._cancel
+            if worker is None:
+                return True
+            cancel.set()
+        worker.join(timeout=1.0)
+        with self._tlock:
+            if worker.is_alive():
+                return False
+            if self._thread is worker:
+                self._thread = self._cancel = None
+            return True
 
-    def _timed_move(self, vx, vy, vyaw, duration):
+    def _timed_move(self, vx, vy, vyaw, duration, cancel):
         end = time.monotonic() + duration
-        while time.monotonic() < end:
-            if self._cancel.is_set():
-                return
+        while not cancel.is_set() and time.monotonic() < end:
             self._client.move(vx, vy, vyaw, gait=_TROT)
-            time.sleep(0.1)
-        self._client.stop_move()
+            if cancel.wait(0.1):
+                return
+        if not cancel.is_set():
+            self._stop_velocity()
 
     def _start_timed(self, vx, vy, vyaw, duration):
-        self._cancel_timed()
-        self._cancel.clear()
-        th = threading.Thread(target=self._timed_move, args=(vx, vy, vyaw, duration),
-                              daemon=True, name="go1_loco_timed_move")
         with self._tlock:
-            self._thread = th
-        th.start()
+            if self._thread is not None and self._thread.is_alive():
+                return False
+            cancel = threading.Event()
+            worker = threading.Thread(target=self._timed_move,
+                                      args=(vx, vy, vyaw, duration, cancel),
+                                      daemon=True, name="go1_loco_timed_move")
+            worker.start()
+            self._thread, self._cancel = worker, cancel
+            return True
 
     def get_tool(self):
         return {
@@ -136,6 +172,10 @@ class LocoPlugin:
         }
 
     def dispatch(self, action, args):
+        with self._dispatch_lock:
+            return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "info":
@@ -143,15 +183,11 @@ class LocoPlugin:
                     "applied": {}, "timestamp_ms": _ms_loco()}
         args = args or {}
         c = self._client
-        self._cancel_timed()
 
         def ok(applied):
             return {"ok": True, "card": CARD_LOCO, "action": action, "control_level": CONTROL_LEVEL_LOCO,
                     "applied": applied, "timestamp_ms": _ms_loco()}
 
-        if action == "stop":
-            c.stop_move()
-            return ok({"stopped": True})
         if action == "move":
             vx, e = _rng_loco(args.get("vx", 0.0), "vx", -VX_MAX_LOCO, VX_MAX_LOCO)
             if e:
@@ -166,29 +202,64 @@ class LocoPlugin:
             if e:
                 return e
             vyaw = math.radians(vyaw_deg)
+        elif action not in ("stop", "stand_up", "stand_down", "balance_stand",
+                            "recovery_stand", "damp"):
+            return None
+
+        was_busy = self.is_busy()
+        worker_stopped = self._cancel_timed()
+        stop_acknowledged = True
+        if action == "stop" or was_busy:
+            stop_acknowledged = self._stop_velocity()
+        if not worker_stopped and action != "damp":
+            return {"ok": False, "card": CARD_LOCO, "action": action,
+                    "code": "BASE_BUSY", "error": "Timed motion worker has not exited"}
+        if not stop_acknowledged and action != "damp":
+            return {"ok": False, "card": CARD_LOCO, "action": action,
+                    "code": "STOP_UNCONFIRMED", "error": "SDK did not acknowledge stop"}
+        if action == "stop":
+            return ok({"stopped": True})
+        if action == "move":
             applied = {"vx": vx, "vy": vy, "vyaw_deg": vyaw_deg, "gait": _TROT}
             if duration > 0:
                 self._start_timed(vx, vy, vyaw, duration)
                 applied["duration"] = duration
                 return ok(applied)
-            c.move(vx, vy, vyaw, gait=_TROT)
+            try:
+                reply = c.move(vx, vy, vyaw, gait=_TROT)
+            except Exception:
+                reply = None
+            finally:
+                # A failed RPC may still have reached the SDK before its deadline.
+                with self._tlock:
+                    self._move_busy_until = time.monotonic() + MOVE_WATCHDOG_S
+            if not isinstance(reply, dict) or reply.get("error"):
+                return {"ok": False, "card": CARD_LOCO, "action": action,
+                        "code": "MOVE_UNCONFIRMED", "error": "SDK did not acknowledge move"}
             return ok(applied)
-        if action == "stand_up":
-            c.set_posture(M_STAND_UP_LOCO)
-            return ok({"mode": M_STAND_UP_LOCO})
-        if action == "stand_down":
-            c.set_posture(M_STAND_DOWN_LOCO)
-            return ok({"mode": M_STAND_DOWN_LOCO})
-        if action == "balance_stand":
-            c.set_posture(M_FORCE_STAND_LOCO)
-            return ok({"mode": M_FORCE_STAND_LOCO})
-        if action == "recovery_stand":
-            c.set_posture(M_RECOVERY_LOCO)
-            return ok({"mode": M_RECOVERY_LOCO})
-        if action == "damp":
-            c.set_posture(M_DAMP_LOCO)
-            return ok({"mode": M_DAMP_LOCO})
-        return None
+        mode = {
+            "stand_up": M_STAND_UP_LOCO,
+            "stand_down": M_STAND_DOWN_LOCO,
+            "balance_stand": M_FORCE_STAND_LOCO,
+            "recovery_stand": M_RECOVERY_LOCO,
+            "damp": M_DAMP_LOCO,
+        }[action]
+        # The SDK holds this target until another command clears it.
+        with self._tlock:
+            self._posture_pending = True
+        try:
+            reply = c.set_posture(mode)
+        except Exception:
+            reply = None
+        if (not isinstance(reply, dict) or reply.get("error")
+                or type(reply.get("mode")) is not int or reply["mode"] != mode):
+            with self._tlock:
+                self._stop_unconfirmed = True
+            return {"ok": False, "card": CARD_LOCO, "action": action,
+                    "code": "POSTURE_UNCONFIRMED",
+                    "error": "SDK did not acknowledge the requested posture"}
+        return {**ok({"mode": mode}), "sdk_acknowledged": True,
+                "posture_confirmed_by_feedback": False}
 
 
 def make_loco(plugin_config, namespace, executor, client):
@@ -488,6 +559,9 @@ class GesturePlugin:
         self._thread = None
         self._cur = {"roll": 0.0, "pitch": 0.0, "yaw": 0.0, "h": 0.0}
 
+    def is_busy(self):
+        return self._lock.locked()
+
     def start(self):
         pass
 
@@ -774,6 +848,10 @@ class SpecialMotionPlugin:
         }
         self._stabilize_timeout = float(cfg.get("stabilize_timeout_s", 3.0))
         self._settle_s = float(cfg.get("stabilize_settle_s", 0.5))
+
+    def is_busy(self):
+        with self._lock:
+            return self._running_seq is not None
 
     def start(self):
         pass
