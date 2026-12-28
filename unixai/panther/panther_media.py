@@ -1,14 +1,18 @@
 """Save media from the shared Panther RGB stream."""
 
 from datetime import datetime
+import os
 from pathlib import Path
 import re
+import select
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
 from uuid import uuid4
+
+from common.snapshot_archive import AdmittedAction, CompletionGate
 
 
 _FILENAME = re.compile(r"(?:IMG_\d{8}_\d{6}_[0-9a-f]{32}\.jpg|VID_\d{8}_\d{6}_[0-9a-f]{32}\.mp4)")
@@ -17,15 +21,108 @@ MAX_TOTAL_MB = 2048
 MIN_FREE_MB = 1024
 VIDEO_FPS = 10
 ENCODE_TIMEOUT_S = 20
+SAMPLE_RATE = 16000  # Mono signed 16-bit PCM from audio._pulse_command.
+AUDIO_START_TIMEOUT_S = 2.0
 
 
 def _error(code, message):
     return {"ok": False, "state": "error", "code": code, "message": message}
 
 
+def _align_audio(pcm: bytes, first_sample: float, start: float, duration: int) -> tuple[bytes, str]:
+    """Match samples to the existing fixed-rate video, on one monotonic clock."""
+    offset = round((first_sample - start) * SAMPLE_RATE) * 2
+    size = duration * SAMPLE_RATE * 2
+    begin = max(0, offset)
+    data = pcm[max(0, -offset):size - offset] if begin < size else b""
+    if not data:
+        return b"", "unavailable"
+    status = "recorded" if begin + len(data) == size else "interrupted"
+    return (bytes(begin) + data).ljust(size, b"\0"), status
+
+
+class _Microphone:
+    """One take owns one PulseAudio client. No ROS context or shared mic process."""
+
+    def __init__(self, config, cancel):
+        self.config = config
+        self.cancel = cancel
+        self.ready = threading.Event()
+        self.stop = threading.Event()
+        self.pcm = bytearray()
+        self.first_sample: float | None = None
+        self.end: float | None = None
+        self.thread = threading.Thread(target=self._read, name="panther_video_audio", daemon=True)
+
+    def start(self):
+        self.thread.start()
+        deadline = time.monotonic() + AUDIO_START_TIMEOUT_S
+        while not self.cancel.is_set() and time.monotonic() < deadline:
+            if self.ready.wait(0.05):
+                return
+        # Discovery may still be probing sockets. It must not open a late stream.
+        self.stop.set()
+
+    def _read(self):
+        try:
+            from audio import CHUNK_BYTES, _pulse_command, _pulse_user, _resolve_pulse
+
+            pulse = _resolve_pulse(self.config, "mic", cancel=self.cancel)
+            if self.stop.is_set() or self.cancel.is_set():
+                return
+            with subprocess.Popen(
+                _pulse_command("mic", pulse["device"]), **_pulse_user(pulse),
+                env=dict(os.environ, PULSE_SERVER=pulse["server"]), bufsize=0,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            ) as proc:
+                try:
+                    assert proc.stdout is not None
+                    # Bound storage even if the camera stalls or the pipe runs too fast.
+                    limit = (MAX_DURATION_S + 6) * SAMPLE_RATE * 2
+                    while not self.stop.is_set() and not self.cancel.is_set() and len(self.pcm) < limit:
+                        if not select.select([proc.stdout], [], [], 0.05)[0]:
+                            continue
+                        chunk = proc.stdout.read(CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        self.pcm.extend(chunk)
+                        if self.first_sample is None and len(self.pcm) >= 2:
+                            self.first_sample = time.monotonic() - len(self.pcm) / (2 * SAMPLE_RATE)
+                            self.ready.set()
+                        if self.end is not None and self.first_sample is not None:
+                            if self.first_sample + len(self.pcm) / (2 * SAMPLE_RATE) >= self.end:
+                                break
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=0.5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            # Missing device, unavailable server or broken pipe: preserve usable PCM.
+            pass
+        finally:
+            self.ready.set()
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(timeout=1.0)
+
+    def finish(self, start, duration):
+        if self.first_sample is None or self.stop.is_set():
+            return b"", "unavailable"
+        # The last JPEG is due at duration - 0.1 s. Drain the final PCM block too.
+        self.thread.join(timeout=max(0.0, start + duration + 0.2 - time.monotonic()))
+        pcm = bytes(self.pcm[:len(self.pcm) // 2 * 2])
+        return _align_audio(pcm, self.first_sample, start, duration)
+
+
 class VisionCapture:
     def __init__(self, camera, config, notify):
         self._camera = camera
+        self.mic_config: dict | None = None
+        self._gate = CompletionGate()
         self._notify = notify
         self._directory = Path(config.get("output_dir", "/opt/phanthy-motus/data/vision_capture/panther"))
         # The data mount is shared with the rest of the robot; saved media must
@@ -120,7 +217,13 @@ class VisionCapture:
             with self._lock:
                 self._photo_active = False
 
-    def _start_video(self, duration):
+    def response_sent(self, action_id):
+        if isinstance(action_id, AdmittedAction):
+            self._gate.release(str(action_id))
+
+    def _start_video(self, duration, include_audio):
+        if not isinstance(include_audio, bool):
+            return _error("INVALID_AUDIO_OPTION", "include_audio must be a boolean")
         if isinstance(duration, bool) or not isinstance(duration, int) or not 1 <= duration <= MAX_DURATION_S:
             return _error("INVALID_ARGUMENT", f"duration_s must be an integer from 1 to {MAX_DURATION_S}")
         encoder = shutil.which("ffmpeg")
@@ -141,21 +244,33 @@ class VisionCapture:
                 return _error("RESOURCE_BUSY", "another media capture is in progress")
             action_id = f"panther_video_{uuid4().hex}"
             cancel = threading.Event()
-            worker = threading.Thread(target=self._run_video, args=(encoder, duration, action_id, cancel, path),
+            worker = threading.Thread(target=self._run_video,
+                                      args=(encoder, duration, action_id, cancel, path, include_audio),
                                       name="panther_video", daemon=True)
+            self._gate.open(action_id)
             self._recording = (action_id, cancel, worker)
             try:
                 worker.start()
             except Exception:
+                self._gate.close(action_id)
                 self._recording = None
                 raise
-        return {"ok": True, "state": "recording", "action_id": action_id, "duration_s": duration,
+        return {"ok": True, "state": "recording", "action_id": AdmittedAction(action_id),
+                "duration_s": duration, "audio_requested": include_audio,
                 "filename": path.name, "file_path": str(path)}
 
     @staticmethod
-    def _encode(encoder, source, target, cancel):
+    def _encode(encoder, source, target, cancel, pcm):
         command = [encoder, "-nostdin", "-loglevel", "error", "-f", "mjpeg", "-framerate", str(VIDEO_FPS),
-                   "-i", str(source), "-an", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                   "-i", str(source)]
+        if pcm:
+            audio = source.with_name("audio.raw")
+            audio.write_bytes(pcm)
+            command += ["-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", str(audio),
+                        "-c:a", "aac", "-b:a", "64k"]
+        else:
+            command.append("-an")
+        command += ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                    "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", "-pix_fmt", "yuv420p",
                    "-movflags", "+faststart", str(target)]
         with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as process:
@@ -176,24 +291,42 @@ class VisionCapture:
                     process.kill()
                     process.communicate()
 
-    def _run_video(self, encoder, duration, action_id, cancel, path):
+    def _collect(self, source, duration, cancel, include_audio):
+        mic = None
+        if include_audio and self.mic_config:
+            mic = _Microphone(self.mic_config, cancel)
+            mic.start()
+        try:
+            if cancel.is_set():
+                return b"", "cancelled"
+            with source.open("wb") as output:
+                first = self._camera.capture_jpeg(timeout_s=3.0)
+                start = time.monotonic()
+                if mic is not None:
+                    mic.end = start + duration
+                output.write(first["data"])
+                for index in range(1, duration * VIDEO_FPS):
+                    if cancel.wait(max(0.0, start + index / VIDEO_FPS - time.monotonic())):
+                        break
+                    if time.monotonic() > start + duration + 2.0:
+                        raise TimeoutError("RGB frames arrived too slowly to record")
+                    output.write(self._camera.capture_jpeg(timeout_s=0.75)["data"])
+            if mic is not None and not cancel.is_set():
+                return mic.finish(start, duration)
+            return b"", "unavailable" if include_audio else "disabled"
+        finally:
+            if mic is not None:
+                mic.close()
+
+    def _run_video(self, encoder, duration, action_id, cancel, path, include_audio):
         status, result = "cancelled", {"ok": False, "state": "cancelled"}
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".record-", dir=path.parent) as work:
                 source, target = Path(work) / "frames.mjpeg", Path(work) / "video.mp4"
-                with source.open("wb") as output:
-                    first = self._camera.capture_jpeg(timeout_s=3.0)
-                    output.write(first["data"])
-                    start = time.monotonic()
-                    for index in range(1, duration * VIDEO_FPS):
-                        if cancel.wait(max(0.0, start + index / VIDEO_FPS - time.monotonic())):
-                            break
-                        if time.monotonic() > start + duration + 2.0:
-                            raise TimeoutError("RGB frames arrived too slowly to record")
-                        output.write(self._camera.capture_jpeg(timeout_s=0.75)["data"])
+                pcm, audio_status = self._collect(source, duration, cancel, include_audio)
                 if not cancel.is_set():
-                    self._encode(encoder, source, target, cancel)
+                    self._encode(encoder, source, target, cancel, pcm)
                 with self._lock:
                     if not cancel.is_set():
                         if not target.is_file() or not target.stat().st_size:
@@ -201,6 +334,8 @@ class VisionCapture:
                         target.replace(path)
                         status = "completed"
                         result = {"ok": True, "state": status, "media_type": "video", "duration_s": duration,
+                                  "audio_requested": include_audio, "include_audio": bool(pcm),
+                                  "audio_status": audio_status, "video_timing": "nominal_10fps",
                                   "file_path": str(path), "filename": path.name}
                         self._recording = None
         except Exception as exc:
@@ -210,6 +345,8 @@ class VisionCapture:
             with self._lock:
                 if self._recording and self._recording[0] == action_id:
                     self._recording = None
+            if not self._gate.wait(action_id, timeout=5.0):
+                print(f"[vision_capture] dispatch response timeout for {action_id}", flush=True)
             self._notify(action_id, status, result, "vision_capture")
 
     def stop(self):
@@ -248,7 +385,7 @@ class VisionCapture:
             if action == "capture_photo":
                 return self._photo()
             if action == "record_video":
-                return self._start_video(args.get("duration_s", 5))
+                return self._start_video(args.get("duration_s", 5), args.get("include_audio", True))
             if action == "stop":
                 return self.stop()
             if action == "list":
