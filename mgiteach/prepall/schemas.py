@@ -172,10 +172,16 @@ def validate_load_deck(args: dict) -> str:
     raise ValueError("参数 deck_json 必须为非空台面 JSON 对象或字符串")
 
 
+def _validate_safe_filename(value: str, label: str) -> str:
+    if any(tok in value for tok in ("/", "\\", "..")):
+        raise ValueError(f"参数 {label} 不能包含路径分隔符或 '..'")
+    return value
+
+
 def validate_load_deck_by_path(args: dict) -> tuple[str, str, str, str]:
     user_name = str(args.get("user_name", "admin") or "admin").strip()
-    deck_path = str(args.get("deck_json_path", "") or "").strip()
-    project_name = str(args.get("run_project_name", "") or "").strip()
+    deck_path = _validate_safe_filename(str(args.get("deck_json_path", "") or "").strip(), "deck_json_path")
+    project_name = _validate_safe_filename(str(args.get("run_project_name", "") or "").strip(), "run_project_name")
     project_type = str(args.get("run_project_type", "") or "").strip()
     if not deck_path and not project_name:
         raise ValueError("参数 deck_json_path 与 run_project_name 至少需提供一个")
@@ -235,6 +241,249 @@ def validate_heater_shaker_set(args: dict) -> dict:
         "Speed": speed,
         "ShakerDuration": shaker_duration,
     }
+
+
+def validate_load_tip(args: dict) -> dict:
+    lane = _require_str(args.get("lane"), "lane")
+    pos = _require_str(args.get("pos"), "pos")
+    # V16 p.222: LHSSingleStep_LoadTips takes raw tip labwareId string.
+    labware = _require_str(args.get("labware"), "labware")
+    channel = _normalize_channels(args.get("channel"))
+    start_well, wells = _normalize_wells(args)
+    is_auto_step = True if args.get("is_auto_step") is None else _require_bool(args["is_auto_step"], "is_auto_step")
+    return {
+        "Lane": lane,
+        "POS": pos,
+        "Labware": labware,
+        "StartWell": start_well,
+        "Wells": wells,
+        "IsAutoStep": is_auto_step,
+        "Channel": channel,
+    }
+
+
+def validate_unload_tip(args: dict) -> dict:
+    lane = _require_str(args.get("lane"), "lane")
+    pos = _require_str(args.get("pos"), "pos")
+    # V16 p.227: LHSSingleStep_UnloadTips takes raw tip labwareId string.
+    labware = _require_str(args.get("labware"), "labware")
+    channel = _normalize_channels(args.get("channel"))
+    start_well, wells = _normalize_wells(args)
+    is_return = False if args.get("is_return") is None else _require_bool(args["is_return"], "is_return")
+    return {
+        "isReturn": is_return,
+        "Lane": lane,
+        "POS": pos,
+        "Labware": labware,
+        "StartWell": start_well,
+        "Wells": wells,
+        "Channel": channel,
+    }
+
+
+def validate_aspirate(args: dict) -> dict:
+    lane = _require_str(args.get("lane"), "lane")
+    pos = _require_str(args.get("pos"), "pos")
+    # V16 p.236/238: LHSSingleStep_Aspirate wraps Labware as '{"LabwareId": "..."}'.
+    labware = _format_labware_json(args.get("labware"), "labware")
+    channel = _normalize_channels(args.get("channel"))
+    start_well, wells = _normalize_wells(args)
+    volume = _require_number(args.get("volume"), "volume", exclusive_min=0)
+    liquid_class = _require_str(args.get("liquid_class"), "liquid_class")
+    tip_type = _require_str(args.get("tip_type"), "tip_type")
+    is_auto_step = True if args.get("is_auto_step") is None else _require_bool(args["is_auto_step"], "is_auto_step")
+    pre_air = 0.0 if args.get("pre_air_volume") is None else _require_number(args["pre_air_volume"], "pre_air_volume", minimum=0)
+    height = 0.0 if args.get("height") is None else _require_number(args["height"], "height")
+    rate = 100 if args.get("rate") is None else _require_int(args["rate"], "rate", minimum=1)
+    delay = 0.0 if args.get("delay") is None else _require_number(args["delay"], "delay", minimum=0)
+    post_air = 0.0 if args.get("post_air_volume") is None else _require_number(args["post_air_volume"], "post_air_volume", minimum=0, maximum=1032.0)
+    offset_x = 0.0 if args.get("offset_x") is None else _require_number(args["offset_x"], "offset_x")
+    offset_y = 0.0 if args.get("offset_y") is None else _require_number(args["offset_y"], "offset_y")
+    touch_times = 0 if args.get("tip_touch_times") is None else _require_int(args["tip_touch_times"], "tip_touch_times", minimum=0)
+    touch_height = 0.0 if args.get("tip_touch_height") is None else _require_number(args["tip_touch_height"], "tip_touch_height")
+    touch_offset = 0.0 if args.get("tip_touch_offset") is None else _require_number(args["tip_touch_offset"], "tip_touch_offset")
+    is_in_run = True if args.get("is_in_run") is None else _require_bool(args["is_in_run"], "is_in_run")
+    pos_well = str(args.get("pos_well", "") or "").strip()
+    return {
+        "Lane": lane,
+        "POS": pos,
+        "Labware": labware,
+        "StartWell": start_well,
+        "Wells": wells,
+        "IsAutoStep": is_auto_step,
+        "Channel": channel,
+        "PreAirVolume": pre_air,
+        "AspirateVolume": volume,
+        "AspirateHeight": height,
+        "LiquidClass": liquid_class,
+        "AspirateRate": rate,
+        "DelayAfterAspirate": delay,
+        "PostAirVolume": post_air,
+        "AspirateOffsetOfX": offset_x,
+        "AspirateOffsetOfY": offset_y,
+        "TipTouchTimes": touch_times,
+        "TipTouchHeight": touch_height,
+        "TipTouchOffset": touch_offset,
+        "IsInRun": is_in_run,
+        "TipType": tip_type,
+        "PosWell": pos_well,
+    }
+
+
+def validate_dispense(args: dict) -> dict:
+    lane = _require_str(args.get("lane"), "lane")
+    pos = _require_str(args.get("pos"), "pos")
+    # V16 p.246/248: LHSSingleStep_Dispense takes raw labware string/alias (pending P8 confirmation).
+    labware = _require_str(args.get("labware"), "labware")
+    channel = _normalize_channels(args.get("channel"))
+    start_well, wells = _normalize_wells(args)
+    mode = _require_str(args.get("dispense_mode", "volume"), "dispense_mode").lower()
+    if mode not in _ALLOWED_DISPENSE_MODES:
+        raise ValueError("参数 dispense_mode 必须为 volume 或 empty")
+    if mode == "volume":
+        volume = _require_number(args.get("volume"), "volume", exclusive_min=0)
+    else:
+        volume = 0.0 if args.get("volume") is None else _require_number(args["volume"], "volume", minimum=0)
+    liquid_class = _require_str(args.get("liquid_class"), "liquid_class")
+    tip_type = _require_str(args.get("tip_type"), "tip_type")
+    is_auto_step = True if args.get("is_auto_step") is None else _require_bool(args["is_auto_step"], "is_auto_step")
+    height = 0.0 if args.get("height") is None else _require_number(args["height"], "height")
+    rate = 100 if args.get("rate") is None else _require_int(args["rate"], "rate", minimum=1)
+    delay = 0.0 if args.get("delay") is None else _require_number(args["delay"], "delay", minimum=0)
+    offset_x = 0.0 if args.get("offset_x") is None else _require_number(args["offset_x"], "offset_x")
+    offset_y = 0.0 if args.get("offset_y") is None else _require_number(args["offset_y"], "offset_y")
+    touch_times = 0 if args.get("tip_touch_times") is None else _require_int(args["tip_touch_times"], "tip_touch_times", minimum=0)
+    touch_height = 0.0 if args.get("tip_touch_height") is None else _require_number(args["tip_touch_height"], "tip_touch_height")
+    touch_offset = 0.0 if args.get("tip_touch_offset") is None else _require_number(args["tip_touch_offset"], "tip_touch_offset")
+    is_in_run = True if args.get("is_in_run") is None else _require_bool(args["is_in_run"], "is_in_run")
+    pos_well = str(args.get("pos_well", "") or "").strip()
+    return {
+        "Lane": lane,
+        "POS": pos,
+        "Labware": labware,
+        "StartWell": start_well,
+        "Wells": wells,
+        "IsAutoStep": is_auto_step,
+        "Channel": channel,
+        "DispenseMode": mode,
+        "DispenseVolume": volume,
+        "DispenseHeight": height,
+        "LiquidClass": liquid_class,
+        "DispenseRate": rate,
+        "DelayAfterDispense": delay,
+        "DispenseOffsetOfX": offset_x,
+        "DispenseOffsetOfY": offset_y,
+        "TipTouchTimes": touch_times,
+        "TipTouchHeight": touch_height,
+        "TipTouchOffset": touch_offset,
+        "IsInRun": is_in_run,
+        "TipType": tip_type,
+        "PosWell": pos_well,
+    }
+
+
+def validate_mix(args: dict) -> dict:
+    lane = _require_str(args.get("lane"), "lane")
+    pos = _require_str(args.get("pos"), "pos")
+    # V16 p.257/259: LhsSingleStep_Mix takes raw labware string/alias (pending P8 confirmation).
+    labware = _require_str(args.get("labware"), "labware")
+    channel = _normalize_channels(args.get("channel"))
+    start_well, wells = _normalize_wells(args)
+    mix_times = _require_int(args.get("mix_times"), "mix_times", minimum=1)
+    volume = _require_number(args.get("volume"), "volume", exclusive_min=0)
+    liquid_class = _require_str(args.get("liquid_class"), "liquid_class")
+    tip_type = _require_str(args.get("tip_type"), "tip_type")
+    pre_air = 0.0 if args.get("pre_air_volume") is None else _require_number(args["pre_air_volume"], "pre_air_volume", minimum=0)
+    asp_h = 0.0 if args.get("aspirate_height") is None else _require_number(args["aspirate_height"], "aspirate_height")
+    disp_h = 0.0 if args.get("dispense_height") is None else _require_number(args["dispense_height"], "dispense_height")
+    empty_h = 0.0 if args.get("empty_height") is None else _require_number(args["empty_height"], "empty_height")
+    asp_rate = 100 if args.get("aspirate_rate") is None else _require_int(args["aspirate_rate"], "aspirate_rate", minimum=1)
+    disp_rate = 100.0 if args.get("dispense_rate") is None else _require_number(args["dispense_rate"], "dispense_rate", exclusive_min=0)
+    empty_rate = 100.0 if args.get("empty_rate") is None else _require_number(args["empty_rate"], "empty_rate", exclusive_min=0)
+    d_asp = 0.0 if args.get("delay_after_aspirate") is None else _require_number(args["delay_after_aspirate"], "delay_after_aspirate", minimum=0)
+    d_disp = 0.0 if args.get("delay_after_dispense") is None else _require_number(args["delay_after_dispense"], "delay_after_dispense", minimum=0)
+    d_empty = 0.0 if args.get("delay_after_empty") is None else _require_number(args["delay_after_empty"], "delay_after_empty", minimum=0)
+    d_loop = 0.0 if args.get("delay_after_loop") is None else _require_number(args["delay_after_loop"], "delay_after_loop", minimum=0)
+    touch_times = 0 if args.get("tip_touch_times") is None else _require_int(args["tip_touch_times"], "tip_touch_times", minimum=0)
+    touch_height = 0.0 if args.get("tip_touch_height") is None else _require_number(args["tip_touch_height"], "tip_touch_height")
+    touch_offset = 0.0 if args.get("tip_touch_offset") is None else _require_number(args["tip_touch_offset"], "tip_touch_offset")
+    is_in_run = True if args.get("is_in_run") is None else _require_bool(args["is_in_run"], "is_in_run")
+    pos_well = str(args.get("pos_well", "") or "").strip()
+    return {
+        "Lane": lane,
+        "POS": pos,
+        "Labware": labware,
+        "StartWell": start_well,
+        "Wells": wells,
+        "Channel": channel,
+        "MixTimes": mix_times,
+        "PreAirVolume": pre_air,
+        "MixVolume": volume,
+        "MixAspirateHeight": asp_h,
+        "MixDispenseHeight": disp_h,
+        "MixEmptyHeight": empty_h,
+        "LiquidClass": liquid_class,
+        "MixAspirateRate": asp_rate,
+        "MixDispenseRate": disp_rate,
+        "MixEmptyRate": empty_rate,
+        "DelayAfterMixAspirate": d_asp,
+        "DelayAfterMixDispense": d_disp,
+        "DelayAfterMixEmpty": d_empty,
+        "DelayAfterMixLoop": d_loop,
+        "TipTouchTimes": touch_times,
+        "TipTouchHeight": touch_height,
+        "TipTouchOffset": touch_offset,
+        "IsInRun": is_in_run,
+        "TipType": tip_type,
+        "PosWell": pos_well,
+    }
+
+
+def build_sensor_snapshot(tool_name: str, reader) -> dict:
+    """Shared sensor snapshot layout used identically by ISWDevice and PrepALLSimulator."""
+    if tool_name == "safety_interlock":
+        return {
+            "emergency_stop": reader("emergency_stop_status"),
+            "sliding_door": reader("sliding_door_status"),
+            "flip_door": reader("flip_door_status"),
+        }
+    if tool_name == "device_status":
+        return {
+            "device_status": reader("device_status"),
+            "initialization_status": reader("initialization_status"),
+            "module_modes": reader("module_modes"),
+            "module_positions": reader("module_positions"),
+            "sample_flux": reader("sample_flux"),
+        }
+    if tool_name == "worktable_state":
+        return {
+            "workstations": reader("list_workstations"),
+            "current_workstation": reader("current_workstation"),
+            "labware": reader("list_labware"),
+        }
+    if tool_name == "labware_catalog":
+        return {
+            "labware_definitions": reader("all_labware_definitions"),
+            "tip_infos": reader("tip_infos"),
+            "liquid_classes": reader("liquid_classes"),
+        }
+    if tool_name == "pipette_sensors":
+        return {
+            "tips_status": reader("tip_status", {"channel_no": 0}),
+            "channel_temp": reader("channel_temp"),
+        }
+    if tool_name == "module_telemetry":
+        return {
+            "temp": {"TempControl1": reader("temp_query", {"temp_module": "TempControl1"})},
+            "heater_shaker": {
+                "HeatShaker1": {
+                    "temp": reader("heater_shaker_query", {"shaker_module": "HeatShaker1"}),
+                    "running": reader("heater_shaker_running", {"shaker_module": "HeatShaker1"}),
+                },
+            },
+            "pcr": {"PCR1": reader("pcr_status", {"pcr_name": "PCR1"})},
+        }
+    raise ValueError(f"不支持的传感器卡片 {tool_name}")
 
 
 # ── JSON Schema dropdown helpers ─────────────────────────────────────────────
@@ -416,8 +665,8 @@ CARD_SPECS: dict[str, dict] = {
         },
         "async_actions": ["initialize", "home_all", "move_robot_to_safe", "move_claw_to_safe", "initialize_data"],
         "hooks": {
-            "on_interrupt_motion": {"action": "stop_all_device"},
-            "on_interrupt_dialog": {"action": "resolve_dialog"},
+            "on_interrupt_motion": {"action": "stop_all_device", "params": {}},
+            "on_interrupt_dialog": {"action": "resolve_dialog", "params": {"user_selection": "5"}},
         },
     },
     "worktable": {
@@ -475,7 +724,7 @@ CARD_SPECS: dict[str, dict] = {
                     "tip_touch_offset", "is_in_run", "pos_well",
                 ],
                 ["lane", "pos", "labware", "start_well", "channel", "dispense_mode", "volume", "liquid_class", "tip_type"],
-                "Single-step dispense on selected channels (ACP async; volume > 0 for volume mode, 0 allowed for empty mode)",
+                "Single-step dispense on selected channels (ACP async; pass volume > 0 for volume mode or volume=0 for empty mode)",
             ),
             "mix": (
                 [
@@ -629,10 +878,10 @@ CARD_SPECS: dict[str, dict] = {
         },
         "async_actions": ["scan", "temp_set", "heater_shaker_set", "pcr_door", "pcr_run"],
         "hooks": {
-            "on_interrupt_scan": {"action": "stop_scan"},
-            "on_interrupt_temp": {"action": "temp_stop"},
-            "on_interrupt_shaker": {"action": "heater_shaker_stop"},
-            "on_interrupt_pcr": {"action": "pcr_stop"},
+            "on_interrupt_scan": {"action": "stop_scan", "params": {"scanner_name": "RobotScaner"}},
+            "on_interrupt_temp": {"action": "temp_stop", "params": {"temp_module": "TempControl1"}},
+            "on_interrupt_shaker": {"action": "heater_shaker_stop", "params": {"shaker_module": "HeatShaker1"}},
+            "on_interrupt_pcr": {"action": "pcr_stop", "params": {"pcr_name": "PCR1"}},
         },
     },
 }

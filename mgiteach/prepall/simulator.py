@@ -6,19 +6,24 @@ import threading
 
 from schemas import (
     CARD_SPECS,
-    _ALLOWED_DISPENSE_MODES,
+    _format_labware_json,
     _normalize_channels,
-    _normalize_wells,
     _require_bool,
     _require_int,
     _require_number,
     _require_str,
+    build_sensor_snapshot,
     validate_area_location,
+    validate_aspirate,
+    validate_dispense,
     validate_goto,
     validate_heater_shaker_set,
     validate_load_deck,
     validate_load_deck_by_path,
+    validate_load_tip,
+    validate_mix,
     validate_scanner_name,
+    validate_unload_tip,
 )
 
 
@@ -60,49 +65,7 @@ class PrepALLSimulator:
             return self._dispatch_actuator(tool_name, action, args)
 
     def _read_sensor_snapshot(self, tool_name: str) -> dict:
-        if tool_name == "safety_interlock":
-            return {
-                "emergency_stop": self._dispatch_sensor("emergency_stop_status", {}),
-                "sliding_door": self._dispatch_sensor("sliding_door_status", {}),
-                "flip_door": self._dispatch_sensor("flip_door_status", {}),
-            }
-        if tool_name == "device_status":
-            return {
-                "device_status": self._dispatch_sensor("device_status", {}),
-                "initialization_status": self._dispatch_sensor("initialization_status", {}),
-                "module_modes": self._dispatch_sensor("module_modes", {}),
-                "module_positions": self._dispatch_sensor("module_positions", {}),
-                "sample_flux": self._dispatch_sensor("sample_flux", {}),
-            }
-        if tool_name == "worktable_state":
-            return {
-                "workstations": self._dispatch_sensor("list_workstations", {}),
-                "current_workstation": self._dispatch_sensor("current_workstation", {}),
-                "labware": self._dispatch_sensor("list_labware", {}),
-            }
-        if tool_name == "labware_catalog":
-            return {
-                "labware_definitions": self._dispatch_sensor("all_labware_definitions", {}),
-                "tip_infos": self._dispatch_sensor("tip_infos", {}),
-                "liquid_classes": self._dispatch_sensor("liquid_classes", {}),
-            }
-        if tool_name == "pipette_sensors":
-            return {
-                "tips_status": self._dispatch_sensor("tip_status", {"channel_no": 0}),
-                "channel_temp": self._dispatch_sensor("channel_temp", {}),
-            }
-        if tool_name == "module_telemetry":
-            return {
-                "temp": {"TempControl1": self._dispatch_sensor("temp_query", {"temp_module": "TempControl1"})},
-                "heater_shaker": {
-                    "HeatShaker1": {
-                        "temp": self._dispatch_sensor("heater_shaker_query", {"shaker_module": "HeatShaker1"}),
-                        "running": self._dispatch_sensor("heater_shaker_running", {"shaker_module": "HeatShaker1"}),
-                    },
-                },
-                "pcr": {"PCR1": self._dispatch_sensor("pcr_status", {"pcr_name": "PCR1"})},
-            }
-        raise ValueError(f"不支持的传感器卡片 {tool_name}")
+        return build_sensor_snapshot(tool_name, lambda action, args=None: self._dispatch_sensor(action, args or {}))
 
     def _dispatch_sensor(self, action: str, args: dict) -> dict:
         if action == "device_status":
@@ -173,6 +136,20 @@ class PrepALLSimulator:
                 info["State"] = "Idle"
         elif action == "resolve_dialog":
             _require_int(args.get("user_selection"), "user_selection", minimum=1, maximum=5)
+        elif action == "stop_scan":
+            validate_scanner_name(args)
+        elif action == "temp_stop":
+            module = _require_str(args.get("temp_module"), "temp_module")
+            self.temps[module] = 25.0
+        elif action == "heater_shaker_stop":
+            module = _require_str(args.get("shaker_module"), "shaker_module")
+            self.shaker_running[module] = False
+        elif action == "pcr_stop":
+            pcr_name = _require_str(args.get("pcr_name"), "pcr_name")
+            entry = self.pcr_state.setdefault(pcr_name, {"State": "Idle", "DoorOpen": False, "CurrentMethod": "", "Temperature": 25.0})
+            entry["State"] = "Idle"
+            if args.get("open_door"):
+                entry["DoorOpen"] = True
         elif action == "initialize":
             self.initialized = True
         elif action == "home_all":
@@ -204,24 +181,30 @@ class PrepALLSimulator:
         elif self.deck is None and tool_name in ("pipette", "labware"):
             raise ValueError("请先加载模拟台面")
         elif action == "load_tip":
-            channels = {int(c) for c in _normalize_channels(args.get("channel")).split(",")}
-            _normalize_wells(args)
+            params = validate_load_tip(args)
+            channels = {int(c) for c in params["Channel"].split(",")}
             if self.tip_loaded & channels:
                 raise ValueError("所选通道模拟吸头已装载")
             self.tip_loaded |= channels
         elif action == "unload_tip":
-            channels = {int(c) for c in _normalize_channels(args.get("channel")).split(",")}
-            _normalize_wells(args)
+            params = validate_unload_tip(args)
+            channels = {int(c) for c in params["Channel"].split(",")}
             if not channels.issubset(self.tip_loaded):
                 raise ValueError("请先装载模拟吸头")
             self.tip_loaded -= channels
-        elif action in ("aspirate", "dispense", "mix"):
-            channels = {int(c) for c in _normalize_channels(args.get("channel")).split(",")}
-            _normalize_wells(args)
-            if action == "dispense":
-                mode = _require_str(args.get("dispense_mode", "volume"), "dispense_mode").lower()
-                if mode not in _ALLOWED_DISPENSE_MODES:
-                    raise ValueError("参数 dispense_mode 必须为 volume 或 empty")
+        elif action == "aspirate":
+            params = validate_aspirate(args)
+            channels = {int(c) for c in params["Channel"].split(",")}
+            if not channels.issubset(self.tip_loaded):
+                raise ValueError("请先装载模拟吸头")
+        elif action == "dispense":
+            params = validate_dispense(args)
+            channels = {int(c) for c in params["Channel"].split(",")}
+            if not channels.issubset(self.tip_loaded):
+                raise ValueError("请先装载模拟吸头")
+        elif action == "mix":
+            params = validate_mix(args)
+            channels = {int(c) for c in params["Channel"].split(",")}
             if not channels.issubset(self.tip_loaded):
                 raise ValueError("请先装载模拟吸头")
         elif action == "goto":
@@ -229,22 +212,17 @@ class PrepALLSimulator:
         elif action == "transfer":
             validate_area_location(args, "source_")
             validate_area_location(args, "target_")
-            _require_str(args.get("labware"), "labware")
+            _format_labware_json(args.get("labware"), "labware")
         elif action in ("pickup", "putdown"):
             validate_area_location(args)
-            _require_str(args.get("labware"), "labware")
+            _format_labware_json(args.get("labware"), "labware")
         elif action == "scan":
             validate_area_location(args)
             _require_str(args.get("labware"), "labware")
-        elif action == "stop_scan":
-            validate_scanner_name(args)
         elif action == "temp_set":
             module = _require_str(args.get("temp_module"), "temp_module")
             self.temps[module] = _require_number(args.get("temp"), "temp", minimum=4.0, maximum=105.0)
             _require_number(args.get("duration", 0), "duration", minimum=0.0)
-        elif action == "temp_stop":
-            module = _require_str(args.get("temp_module"), "temp_module")
-            self.temps[module] = 25.0
         elif action == "heater_shaker_set":
             params = validate_heater_shaker_set(args)
             module = params["Module"]
@@ -252,9 +230,6 @@ class PrepALLSimulator:
                 self.shaker_temp[module] = params["Temp"]
             if params["IsSetShaker"]:
                 self.shaker_running[module] = True
-        elif action == "heater_shaker_stop":
-            module = _require_str(args.get("shaker_module"), "shaker_module")
-            self.shaker_running[module] = False
         elif action == "pcr_door":
             pcr_name = _require_str(args.get("pcr_name"), "pcr_name")
             open_door = _require_bool(args.get("open"), "open")
@@ -263,12 +238,6 @@ class PrepALLSimulator:
             pcr_name = _require_str(args.get("pcr_name"), "pcr_name")
             method_name = _require_str(args.get("method_name"), "method_name")
             self.pcr_state[pcr_name] = {"State": "Running", "DoorOpen": False, "CurrentMethod": method_name, "Temperature": 95.0}
-        elif action == "pcr_stop":
-            pcr_name = _require_str(args.get("pcr_name"), "pcr_name")
-            entry = self.pcr_state.setdefault(pcr_name, {"State": "Idle", "DoorOpen": False, "CurrentMethod": "", "Temperature": 25.0})
-            entry["State"] = "Idle"
-            if args.get("open_door"):
-                entry["DoorOpen"] = True
 
         self.sequence += 1
         return {

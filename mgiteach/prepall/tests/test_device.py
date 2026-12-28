@@ -349,6 +349,18 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
         finally:
             dev.lock.release()
 
+        # Timeout on lock-free stop returns immediately without a second blocking device_status read.
+        def timeout_stop_handler(_m, path, _p, _b):
+            if path.endswith("StopAllDevice"):
+                return TimeoutError("stop timed out")
+            raise AssertionError(f"unexpected follow-up read: {path}")
+
+        t_client, t_opener = make_client(timeout_stop_handler)
+        t_dev = device.ISWDevice(t_client, readonly=False)
+        res = t_dev.dispatch("device", "stop_all_device", {})
+        self.assertEqual(res, {"state": "accepted", "control_timeout": True})
+        self.assertEqual(len(t_opener.calls), 1)
+
     def test_switch_workstation_and_load_deck_post(self):
         current_ws = "Config1"
 
@@ -393,6 +405,9 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
         _, evt = run_async_action(dev, acp, "worktable", "load_deck_by_path", {"run_project_name": "Proj1", "run_project_type": "LhsLibrary"})
         self.assertEqual(evt[1], "completed")
         self.assertEqual(evt[2]["state"], "confirmed")
+        for bad_path in ("../secret.json", "/etc/passwd", "sub\\deck.json"):
+            with self.assertRaises(ValueError):
+                dev.dispatch("worktable", "load_deck_by_path", {"deck_json_path": bad_path})
         _, evt = run_async_action(dev, acp, "worktable", "reset_deck", {})
         self.assertEqual(evt[1], "completed")
         self.assertEqual(evt[2]["state"], "confirmed")
@@ -799,16 +814,33 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                 else:
                     dev_hooks = tools["device"]["inputSchema"]["x-hooks"]
                     mod_hooks = tools["modules"]["inputSchema"]["x-hooks"]
-                    self.assertEqual(dev_hooks["on_interrupt_motion"], {"action": "stop_all_device"})
-                    self.assertEqual(dev_hooks["on_interrupt_dialog"], {"action": "resolve_dialog"})
-                    self.assertEqual(mod_hooks["on_interrupt_scan"], {"action": "stop_scan"})
-                    self.assertEqual(mod_hooks["on_interrupt_temp"], {"action": "temp_stop"})
-                    self.assertEqual(mod_hooks["on_interrupt_shaker"], {"action": "heater_shaker_stop"})
-                    self.assertEqual(mod_hooks["on_interrupt_pcr"], {"action": "pcr_stop"})
+                    self.assertEqual(dev_hooks["on_interrupt_motion"], {"action": "stop_all_device", "params": {}})
+                    self.assertEqual(dev_hooks["on_interrupt_dialog"], {"action": "resolve_dialog", "params": {"user_selection": "5"}})
+                    self.assertEqual(mod_hooks["on_interrupt_scan"], {"action": "stop_scan", "params": {"scanner_name": "RobotScaner"}})
+                    self.assertEqual(mod_hooks["on_interrupt_temp"], {"action": "temp_stop", "params": {"temp_module": "TempControl1"}})
+                    self.assertEqual(mod_hooks["on_interrupt_shaker"], {"action": "heater_shaker_stop", "params": {"shaker_module": "HeatShaker1"}})
+                    self.assertEqual(mod_hooks["on_interrupt_pcr"], {"action": "pcr_stop", "params": {"pcr_name": "PCR1"}})
                     for hooks in (dev_hooks, mod_hooks):
                         self.assertNotIn("on_interrupt_all", hooks)
                         self.assertNotIn("on_interrupt_speak", hooks)
                         self.assertTrue(all(h.startswith("on_interrupt") for h in hooks))
+                        for binding in hooks.values():
+                            self.assertIn("params", binding)
+
+                    # Every declared x-hooks binding must succeed when fired directly with only its params.
+                    if cfg["mode"] == "simulation":
+                        card_map = {p.name: p for p in plugins}
+                        for cname, hooks in (("device", dev_hooks), ("modules", mod_hooks)):
+                            for binding in hooks.values():
+                                reply = card_map[cname].dispatch(binding["action"], dict(binding["params"]))
+                                self.assertEqual(reply["result"]["state"], "completed")
+                    elif cfg["mode"] == "live":
+                        ok_client, _ = make_client(lambda *_: {"id": 0, "isSuccess": True, "message": ""})
+                        ok_dev = device.ISWDevice(ok_client, readonly=False)
+                        for cname, hooks in (("device", dev_hooks), ("modules", mod_hooks)):
+                            for binding in hooks.values():
+                                res = ok_dev.dispatch(cname, binding["action"], dict(binding["params"]))
+                                self.assertEqual(res["state"], "confirmed")
 
     def test_per_card_lifecycle_is_reversible_and_isolated(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -842,9 +874,14 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
         plugins["modules"].dispatch("temp_set", {"temp_module": "TempControl1", "temp": 37})
         self.assertEqual(plugins["modules"].dispatch("temp_query", {"temp_module": "TempControl1"})["result"]["resultValue"], 37.0)
         self.assertEqual(bundle.dispatch("module_telemetry", {})["result"]["temp"]["TempControl1"]["resultValue"], 37.0)
-        # Simulator shares schemas.py validators with live backend (e.g. stop_scan scanner validation).
+        # Simulator shares schemas.py validators with live backend (e.g. stop_scan, aspirate post_air_volume).
         with self.assertRaises(ValueError):
             plugins["modules"].dispatch("stop_scan", {"scanner_name": "InvalidScanner"})
+        with self.assertRaises(ValueError):
+            plugins["pipette"].dispatch("aspirate", {
+                "lane": "Lane2", "pos": "POS1", "labware": "p", "start_well": "A1", "channel": "1",
+                "volume": 20, "liquid_class": "w", "tip_type": "t", "post_air_volume": 2000,
+            })
         bundle.stop_all()
 
     def test_end_to_end_http_mcp_and_acp_callback_ordering(self):

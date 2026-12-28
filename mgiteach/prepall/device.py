@@ -18,7 +18,6 @@ from common.vendor_runtime import tool
 from schemas import (
     CARD_SPECS,
     RESOURCE_DECK,
-    _ALLOWED_DISPENSE_MODES,
     _build_action_schema,
     _format_labware_json,
     _normalize_channels,
@@ -28,12 +27,18 @@ from schemas import (
     _require_number,
     _require_str,
     as_bool,
+    build_sensor_snapshot,
     validate_area_location,
+    validate_aspirate,
+    validate_dispense,
     validate_goto,
     validate_heater_shaker_set,
     validate_load_deck,
     validate_load_deck_by_path,
+    validate_load_tip,
+    validate_mix,
     validate_scanner_name,
+    validate_unload_tip,
 )
 from simulator import PrepALLSimulator
 
@@ -220,49 +225,7 @@ class ISWDevice:
 
     def _read_sensor_snapshot(self, tool_name: str) -> dict:
         """Read an aggregated domain snapshot for a pure sensor card (<= 5 ISW calls, partial-failure safe)."""
-        if tool_name == "safety_interlock":
-            return {
-                "emergency_stop": self._safe_sensor_read("emergency_stop_status"),
-                "sliding_door": self._safe_sensor_read("sliding_door_status"),
-                "flip_door": self._safe_sensor_read("flip_door_status"),
-            }
-        if tool_name == "device_status":
-            return {
-                "device_status": self._safe_sensor_read("device_status"),
-                "initialization_status": self._safe_sensor_read("initialization_status"),
-                "module_modes": self._safe_sensor_read("module_modes"),
-                "module_positions": self._safe_sensor_read("module_positions"),
-                "sample_flux": self._safe_sensor_read("sample_flux"),
-            }
-        if tool_name == "worktable_state":
-            return {
-                "workstations": self._safe_sensor_read("list_workstations"),
-                "current_workstation": self._safe_sensor_read("current_workstation"),
-                "labware": self._safe_sensor_read("list_labware"),
-            }
-        if tool_name == "labware_catalog":
-            return {
-                "labware_definitions": self._safe_sensor_read("all_labware_definitions"),
-                "tip_infos": self._safe_sensor_read("tip_infos"),
-                "liquid_classes": self._safe_sensor_read("liquid_classes"),
-            }
-        if tool_name == "pipette_sensors":
-            return {
-                "tips_status": self._safe_sensor_read("tip_status", {"channel_no": 0}),
-                "channel_temp": self._safe_sensor_read("channel_temp"),
-            }
-        if tool_name == "module_telemetry":
-            return {
-                "temp": {"TempControl1": self._safe_sensor_read("temp_query", {"temp_module": "TempControl1"})},
-                "heater_shaker": {
-                    "HeatShaker1": {
-                        "temp": self._safe_sensor_read("heater_shaker_query", {"shaker_module": "HeatShaker1"}),
-                        "running": self._safe_sensor_read("heater_shaker_running", {"shaker_module": "HeatShaker1"}),
-                    },
-                },
-                "pcr": {"PCR1": self._safe_sensor_read("pcr_status", {"pcr_name": "PCR1"})},
-            }
-        raise ValueError(f"不支持的传感器卡片 {tool_name}")
+        return build_sensor_snapshot(tool_name, self._safe_sensor_read)
 
     # ── Sensor / read-only endpoints (never acquire self.lock) ───────────────
 
@@ -453,221 +416,25 @@ class ISWDevice:
 
     def _dispatch_pipette(self, action: str, args: dict) -> dict:
         if action == "load_tip":
-            lane = _require_str(args.get("lane"), "lane")
-            pos = _require_str(args.get("pos"), "pos")
-            # V16 p.222: LHSSingleStep_LoadTips takes raw tip labwareId string.
-            labware = _require_str(args.get("labware"), "labware")
-            channel = _normalize_channels(args.get("channel"))
-            start_well, wells = _normalize_wells(args)
-            is_auto_step = True if args.get("is_auto_step") is None else _require_bool(args["is_auto_step"], "is_auto_step")
+            params = validate_load_tip(args)
             self._require_device_status(("200", "idle"), "请在仪器空闲时执行扎吸头")
-            return self._start_async_control(
-                "pipette",
-                "load_tip",
-                "LhsInstrument/LHSSingleStep_LoadTips",
-                params={
-                    "Lane": lane,
-                    "POS": pos,
-                    "Labware": labware,
-                    "StartWell": start_well,
-                    "Wells": wells,
-                    "IsAutoStep": is_auto_step,
-                    "Channel": channel,
-                },
-            )
+            return self._start_async_control("pipette", "load_tip", "LhsInstrument/LHSSingleStep_LoadTips", params=params)
         if action == "unload_tip":
-            lane = _require_str(args.get("lane"), "lane")
-            pos = _require_str(args.get("pos"), "pos")
-            # V16 p.227: LHSSingleStep_UnloadTips takes raw tip labwareId string.
-            labware = _require_str(args.get("labware"), "labware")
-            channel = _normalize_channels(args.get("channel"))
-            start_well, wells = _normalize_wells(args)
-            is_return = False if args.get("is_return") is None else _require_bool(args["is_return"], "is_return")
+            params = validate_unload_tip(args)
             self._require_device_status(("200", "idle"), "请在仪器空闲时执行退吸头")
-            return self._start_async_control(
-                "pipette",
-                "unload_tip",
-                "LhsInstrument/LHSSingleStep_UnloadTips",
-                params={
-                    "isReturn": is_return,
-                    "Lane": lane,
-                    "POS": pos,
-                    "Labware": labware,
-                    "StartWell": start_well,
-                    "Wells": wells,
-                    "Channel": channel,
-                },
-            )
+            return self._start_async_control("pipette", "unload_tip", "LhsInstrument/LHSSingleStep_UnloadTips", params=params)
         if action == "aspirate":
-            lane = _require_str(args.get("lane"), "lane")
-            pos = _require_str(args.get("pos"), "pos")
-            # V16 p.236/238: LHSSingleStep_Aspirate wraps Labware as '{"LabwareId": "..."}'.
-            labware = _format_labware_json(args.get("labware"), "labware")
-            channel = _normalize_channels(args.get("channel"))
-            start_well, wells = _normalize_wells(args)
-            volume = _require_number(args.get("volume"), "volume", exclusive_min=0)
-            liquid_class = _require_str(args.get("liquid_class"), "liquid_class")
-            tip_type = _require_str(args.get("tip_type"), "tip_type")
-            is_auto_step = True if args.get("is_auto_step") is None else _require_bool(args["is_auto_step"], "is_auto_step")
-            pre_air = 0.0 if args.get("pre_air_volume") is None else _require_number(args["pre_air_volume"], "pre_air_volume", minimum=0)
-            height = 0.0 if args.get("height") is None else _require_number(args["height"], "height")
-            rate = 100 if args.get("rate") is None else _require_int(args["rate"], "rate", minimum=1)
-            delay = 0.0 if args.get("delay") is None else _require_number(args["delay"], "delay", minimum=0)
-            post_air = 0.0 if args.get("post_air_volume") is None else _require_number(args["post_air_volume"], "post_air_volume", minimum=0, maximum=1032.0)
-            offset_x = 0.0 if args.get("offset_x") is None else _require_number(args["offset_x"], "offset_x")
-            offset_y = 0.0 if args.get("offset_y") is None else _require_number(args["offset_y"], "offset_y")
-            touch_times = 0 if args.get("tip_touch_times") is None else _require_int(args["tip_touch_times"], "tip_touch_times", minimum=0)
-            touch_height = 0.0 if args.get("tip_touch_height") is None else _require_number(args["tip_touch_height"], "tip_touch_height")
-            touch_offset = 0.0 if args.get("tip_touch_offset") is None else _require_number(args["tip_touch_offset"], "tip_touch_offset")
-            is_in_run = True if args.get("is_in_run") is None else _require_bool(args["is_in_run"], "is_in_run")
-            pos_well = str(args.get("pos_well", "") or "").strip()
+            params = validate_aspirate(args)
             self._require_device_status(("200", "idle"), "请在仪器空闲时执行吸液")
-            return self._start_async_control(
-                "pipette",
-                "aspirate",
-                "LhsInstrument/LHSSingleStep_Aspirate",
-                params={
-                    "Lane": lane,
-                    "POS": pos,
-                    "Labware": labware,
-                    "StartWell": start_well,
-                    "Wells": wells,
-                    "IsAutoStep": is_auto_step,
-                    "Channel": channel,
-                    "PreAirVolume": pre_air,
-                    "AspirateVolume": volume,
-                    "AspirateHeight": height,
-                    "LiquidClass": liquid_class,
-                    "AspirateRate": rate,
-                    "DelayAfterAspirate": delay,
-                    "PostAirVolume": post_air,
-                    "AspirateOffsetOfX": offset_x,
-                    "AspirateOffsetOfY": offset_y,
-                    "TipTouchTimes": touch_times,
-                    "TipTouchHeight": touch_height,
-                    "TipTouchOffset": touch_offset,
-                    "IsInRun": is_in_run,
-                    "TipType": tip_type,
-                    "PosWell": pos_well,
-                },
-            )
+            return self._start_async_control("pipette", "aspirate", "LhsInstrument/LHSSingleStep_Aspirate", params=params)
         if action == "dispense":
-            lane = _require_str(args.get("lane"), "lane")
-            pos = _require_str(args.get("pos"), "pos")
-            # V16 p.246/248: LHSSingleStep_Dispense takes raw labware string/alias (pending P8 confirmation).
-            labware = _require_str(args.get("labware"), "labware")
-            channel = _normalize_channels(args.get("channel"))
-            start_well, wells = _normalize_wells(args)
-            mode = _require_str(args.get("dispense_mode", "volume"), "dispense_mode").lower()
-            if mode not in _ALLOWED_DISPENSE_MODES:
-                raise ValueError("参数 dispense_mode 必须为 volume 或 empty")
-            if mode == "volume":
-                volume = _require_number(args.get("volume"), "volume", exclusive_min=0)
-            else:
-                volume = 0.0 if args.get("volume") is None else _require_number(args["volume"], "volume", minimum=0)
-            liquid_class = _require_str(args.get("liquid_class"), "liquid_class")
-            tip_type = _require_str(args.get("tip_type"), "tip_type")
-            is_auto_step = True if args.get("is_auto_step") is None else _require_bool(args["is_auto_step"], "is_auto_step")
-            height = 0.0 if args.get("height") is None else _require_number(args["height"], "height")
-            rate = 100 if args.get("rate") is None else _require_int(args["rate"], "rate", minimum=1)
-            delay = 0.0 if args.get("delay") is None else _require_number(args["delay"], "delay", minimum=0)
-            offset_x = 0.0 if args.get("offset_x") is None else _require_number(args["offset_x"], "offset_x")
-            offset_y = 0.0 if args.get("offset_y") is None else _require_number(args["offset_y"], "offset_y")
-            touch_times = 0 if args.get("tip_touch_times") is None else _require_int(args["tip_touch_times"], "tip_touch_times", minimum=0)
-            touch_height = 0.0 if args.get("tip_touch_height") is None else _require_number(args["tip_touch_height"], "tip_touch_height")
-            touch_offset = 0.0 if args.get("tip_touch_offset") is None else _require_number(args["tip_touch_offset"], "tip_touch_offset")
-            is_in_run = True if args.get("is_in_run") is None else _require_bool(args["is_in_run"], "is_in_run")
-            pos_well = str(args.get("pos_well", "") or "").strip()
+            params = validate_dispense(args)
             self._require_device_status(("200", "idle"), "请在仪器空闲时执行排液")
-            return self._start_async_control(
-                "pipette",
-                "dispense",
-                "LhsInstrument/LHSSingleStep_Dispense",
-                params={
-                    "Lane": lane,
-                    "POS": pos,
-                    "Labware": labware,
-                    "StartWell": start_well,
-                    "Wells": wells,
-                    "IsAutoStep": is_auto_step,
-                    "Channel": channel,
-                    "DispenseMode": mode,
-                    "DispenseVolume": volume,
-                    "DispenseHeight": height,
-                    "LiquidClass": liquid_class,
-                    "DispenseRate": rate,
-                    "DelayAfterDispense": delay,
-                    "DispenseOffsetOfX": offset_x,
-                    "DispenseOffsetOfY": offset_y,
-                    "TipTouchTimes": touch_times,
-                    "TipTouchHeight": touch_height,
-                    "TipTouchOffset": touch_offset,
-                    "IsInRun": is_in_run,
-                    "TipType": tip_type,
-                    "PosWell": pos_well,
-                },
-            )
+            return self._start_async_control("pipette", "dispense", "LhsInstrument/LHSSingleStep_Dispense", params=params)
         if action == "mix":
-            lane = _require_str(args.get("lane"), "lane")
-            pos = _require_str(args.get("pos"), "pos")
-            # V16 p.257/259: LhsSingleStep_Mix takes raw labware string/alias (pending P8 confirmation).
-            labware = _require_str(args.get("labware"), "labware")
-            channel = _normalize_channels(args.get("channel"))
-            start_well, wells = _normalize_wells(args)
-            mix_times = _require_int(args.get("mix_times"), "mix_times", minimum=1)
-            volume = _require_number(args.get("volume"), "volume", exclusive_min=0)
-            liquid_class = _require_str(args.get("liquid_class"), "liquid_class")
-            tip_type = _require_str(args.get("tip_type"), "tip_type")
-            pre_air = 0.0 if args.get("pre_air_volume") is None else _require_number(args["pre_air_volume"], "pre_air_volume", minimum=0)
-            asp_h = 0.0 if args.get("aspirate_height") is None else _require_number(args["aspirate_height"], "aspirate_height")
-            disp_h = 0.0 if args.get("dispense_height") is None else _require_number(args["dispense_height"], "dispense_height")
-            empty_h = 0.0 if args.get("empty_height") is None else _require_number(args["empty_height"], "empty_height")
-            asp_rate = 100 if args.get("aspirate_rate") is None else _require_int(args["aspirate_rate"], "aspirate_rate", minimum=1)
-            disp_rate = 100.0 if args.get("dispense_rate") is None else _require_number(args["dispense_rate"], "dispense_rate", exclusive_min=0)
-            empty_rate = 100.0 if args.get("empty_rate") is None else _require_number(args["empty_rate"], "empty_rate", exclusive_min=0)
-            d_asp = 0.0 if args.get("delay_after_aspirate") is None else _require_number(args["delay_after_aspirate"], "delay_after_aspirate", minimum=0)
-            d_disp = 0.0 if args.get("delay_after_dispense") is None else _require_number(args["delay_after_dispense"], "delay_after_dispense", minimum=0)
-            d_empty = 0.0 if args.get("delay_after_empty") is None else _require_number(args["delay_after_empty"], "delay_after_empty", minimum=0)
-            d_loop = 0.0 if args.get("delay_after_loop") is None else _require_number(args["delay_after_loop"], "delay_after_loop", minimum=0)
-            touch_times = 0 if args.get("tip_touch_times") is None else _require_int(args["tip_touch_times"], "tip_touch_times", minimum=0)
-            touch_height = 0.0 if args.get("tip_touch_height") is None else _require_number(args["tip_touch_height"], "tip_touch_height")
-            touch_offset = 0.0 if args.get("tip_touch_offset") is None else _require_number(args["tip_touch_offset"], "tip_touch_offset")
-            is_in_run = True if args.get("is_in_run") is None else _require_bool(args["is_in_run"], "is_in_run")
-            pos_well = str(args.get("pos_well", "") or "").strip()
+            params = validate_mix(args)
             self._require_device_status(("200", "idle"), "请在仪器空闲时执行混匀")
-            return self._start_async_control(
-                "pipette",
-                "mix",
-                "LhsInstrument/LhsSingleStep_Mix",
-                params={
-                    "Lane": lane,
-                    "POS": pos,
-                    "Labware": labware,
-                    "StartWell": start_well,
-                    "Wells": wells,
-                    "Channel": channel,
-                    "MixTimes": mix_times,
-                    "PreAirVolume": pre_air,
-                    "MixVolume": volume,
-                    "MixAspirateHeight": asp_h,
-                    "MixDispenseHeight": disp_h,
-                    "MixEmptyHeight": empty_h,
-                    "LiquidClass": liquid_class,
-                    "MixAspirateRate": asp_rate,
-                    "MixDispenseRate": disp_rate,
-                    "MixEmptyRate": empty_rate,
-                    "DelayAfterMixAspirate": d_asp,
-                    "DelayAfterMixDispense": d_disp,
-                    "DelayAfterMixEmpty": d_empty,
-                    "DelayAfterMixLoop": d_loop,
-                    "TipTouchTimes": touch_times,
-                    "TipTouchHeight": touch_height,
-                    "TipTouchOffset": touch_offset,
-                    "IsInRun": is_in_run,
-                    "TipType": tip_type,
-                    "PosWell": pos_well,
-                },
-            )
+            return self._start_async_control("pipette", "mix", "LhsInstrument/LhsSingleStep_Mix", params=params)
         if action == "goto":
             target, lane, grid_or_pos, is_robot, is_goto_tool = validate_goto(args)
             self._require_device_status(("200", "idle"), "请在仪器空闲时执行移液器定位")
@@ -830,8 +597,16 @@ class ISWDevice:
         return device
 
     def _sync_control_no_lock(self, endpoint: str, *, method: str = "GET", body: dict | None = None, **params) -> dict:
-        # Stop / dialog-unblock endpoints use a short timeout so interrupt hooks never stall.
-        return self._execute_control(endpoint, timeout=self.client.stop_timeout, method=method, body=body, **params)
+        # Stop / dialog-unblock endpoints use a short timeout and skip follow-up device_status
+        # readback on timeout/error so an e-stop never stalls on a second blocking endpoint.
+        return self._execute_control(
+            endpoint,
+            timeout=self.client.stop_timeout,
+            method=method,
+            body=body,
+            skip_readback=True,
+            **params,
+        )
 
     def _start_async_control(
         self,
@@ -897,6 +672,7 @@ class ISWDevice:
         method: str = "GET",
         body: dict | None = None,
         readback: tuple[str, str, object] | None = None,
+        skip_readback: bool = False,
         **params,
     ) -> dict:
         # State-changing ISW requests must NEVER be retried automatically on timeout
@@ -925,9 +701,14 @@ class ISWDevice:
                 )
                 return rb_result
             if not confirmed_reply:
+                if skip_readback:
+                    return {"state": "accepted", "ambiguous_reply": True, "response": reply}
                 return self.readback("device_status", "status", None, transport_issue="ambiguous_reply", reply=reply)
             return {"state": "confirmed", "response": reply}
 
+        if skip_readback:
+            flag = "control_timeout" if transport_issue == "timeout" else "control_transport_error"
+            return {"state": "accepted", flag: True}
         if readback is not None:
             rb_action, rb_key, rb_expected = readback
             return self.readback(rb_action, rb_key, rb_expected, transport_issue=transport_issue)
