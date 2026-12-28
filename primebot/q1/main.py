@@ -29,6 +29,11 @@ def build_plugins(config, namespace, ros):
                       target=partial(run_link, loco_state_output=state.samples,
                                      imu_output=imu.samples, locomotion=True))
     mic = MicCard.from_ros(namespace, ros, config.get("mic", {}))
+    # Keep the camera output topic out of the velocity subscriber's input
+    # contract. The topic is passed explicitly so loco_servo never guesses
+    # ownership from a topic path and cannot create a DDS type collision.
+    camera_topic = f"/{namespace}/{CameraRgbCard.PREFIX}"
+    loco_servo = LocoServoCard(ros, link, reserved_input_topics={camera_topic})
     # Reverse shutdown closes BatteryCard's vendor link before the telemetry queues.
     return [
         state,
@@ -41,7 +46,7 @@ def build_plugins(config, namespace, ros):
         mic,
         LocoCard(link),
         WaistCard(link),
-        LocoServoCard(ros, link),
+        loco_servo,
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
         ExpressionCard(config["ros"]["robot_domain_id"]),
         CameraRgbCard(namespace, ros, config.get("camera_rgb", {})),

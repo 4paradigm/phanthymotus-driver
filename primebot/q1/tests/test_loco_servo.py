@@ -274,6 +274,18 @@ class CardTest(unittest.TestCase):
         self.assertIsNone(card.stream)
         node.destroy_node.assert_called_once()
 
+    def test_rejects_explicitly_reserved_camera_output_topic(self):
+        ros = Mock()
+        card = LocoServoCard(ros, Mock(), reserved_input_topics={"/primebot_q1/camera_rgb"})
+        fake_modules = {name: Mock() for name in ("rclpy.clock", "rclpy.qos", "std_msgs.msg")}
+        node = ros.rclpy.create_node.return_value
+        with patch.dict(sys.modules, fake_modules):
+            result = card.dispatch("start", {"input_topic": "/primebot_q1/camera_rgb/"})
+        self.assertEqual(result["state"], "error")
+        self.assertIn("reserved by another card", result["message"])
+        node.create_subscription.assert_not_called()
+        node.destroy_node.assert_called_once()
+
     def test_rejects_existing_non_string_ros_topic(self):
         ros = Mock()
         card = LocoServoCard(ros, Mock())

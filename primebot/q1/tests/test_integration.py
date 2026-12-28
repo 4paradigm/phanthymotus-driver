@@ -22,6 +22,7 @@ class IntegratedEntryContract(unittest.TestCase):
                  "ActionRecordingCard", "NativeTtsCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         scope["MicCard"].from_ros = Mock(return_value=SimpleNamespace(pulse_server="pulse-server", source="pulse-source"))
+        scope["CameraRgbCard"].PREFIX = "camera_rgb"
         scope["LocoStateCard"].return_value = SimpleNamespace(samples=object())
         scope["ImuCard"].return_value = SimpleNamespace(samples=object())
         scope['partial'] = partial
@@ -54,7 +55,8 @@ class IntegratedEntryContract(unittest.TestCase):
         constructors["NativeTtsCard"].assert_called_once_with(link)
         constructors["LocoCard"].assert_called_once_with(link)
         constructors["WaistCard"].assert_called_once_with(link)
-        constructors["LocoServoCard"].assert_called_once_with(constructors["_ros"], link)
+        constructors["LocoServoCard"].assert_called_once_with(
+            constructors["_ros"], link, reserved_input_topics={"/test_q1/camera_rgb"})
         constructors["VisionCaptureCard"].assert_called_once_with(
             {}, pulse_server=mic.pulse_server, pulse_source=mic.source)
 

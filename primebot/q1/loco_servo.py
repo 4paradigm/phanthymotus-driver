@@ -129,9 +129,16 @@ class VelocityStream:
 class LocoServoCard:
     PREFIX = "loco_servo"
 
-    def __init__(self, ros, link):
+    def __init__(self, ros, link, *, reserved_input_topics=()):
         self.ros = ros
         self.link = link
+        # Camera output topics are reserved by the camera card. Keep this as
+        # an explicit contract supplied by the bundle instead of inferring
+        # ownership from arbitrary topic path fragments.
+        self.reserved_input_topics = frozenset(
+            topic.rstrip("/") for topic in reserved_input_topics
+            if isinstance(topic, str) and topic.startswith("/")
+        )
         self.lock = threading.RLock()
         self.executor = ros.executor_core
         self.context = ros.ctx_core
@@ -186,6 +193,12 @@ class LocoServoCard:
         node = self.ros.rclpy.create_node("primebot_q1_loco_servo", context=self.context,
                                          start_parameter_services=False)
         try:
+            normalized_topic = topic.rstrip("/")
+            if normalized_topic in self.reserved_input_topics:
+                raise ValueError(
+                    f"input topic {topic} is reserved by another card; "
+                    "connect a control/velocity topic instead"
+                )
             try:
                 topic_types = dict(node.get_topic_names_and_types())
             except (AttributeError, TypeError, RuntimeError):
