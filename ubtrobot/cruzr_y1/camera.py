@@ -117,6 +117,15 @@ class CameraCard:
         location = LOCATIONS[cfg['device_path']]
         return f"/{self.namespace}/{self.NAME}/{location}/{cfg['channel']}"
 
+    def rgb_source(self, location):
+        """Pin a capture to the current RGB producer, never a replacement stream."""
+        with self.lock:
+            for ident, (node, _) in self.nodes.items():
+                cfg = self.configs[ident]
+                if cfg['channel'] == 'rgb' and LOCATIONS[cfg['device_path']] == location:
+                    return node
+        return None
+
     def _info(self, ident):
         if ident not in self.configs:
             return {'state':'error' if ident in self.config_errors else 'idle',

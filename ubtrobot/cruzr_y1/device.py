@@ -204,6 +204,12 @@ class CameraPlugin:
         self._frame_condition = threading.Condition()
         self._pending_frame = None
         self._frames_replaced = 0
+        self._latest_rgb = None
+
+    def latest_rgb(self):
+        """One immutable (receipt_monotonic, JPEG) from this preview session."""
+        with self._frame_condition:
+            return self._running and not self._stop_event.is_set(), self._latest_rgb
 
 
     def _ensure_ros(self):
@@ -229,6 +235,7 @@ class CameraPlugin:
             if any(t is not None and t.is_alive() for t in (self._thread,self._encoder_thread)):
                 raise RuntimeError("previous_sensor_worker_still_stopping")
             self._camera_started = False
+            self._latest_rgb = None
             self._stop_event = threading.Event()
             self._running = True
             self._frame_received_at = None
@@ -250,6 +257,7 @@ class CameraPlugin:
             self._stop_event.set()
             with self._frame_condition:
                 self._pending_frame = None
+                self._latest_rgb = None
                 self._frame_condition.notify_all()
         for thread in (self._thread,self._encoder_thread):
             if thread is not None and thread is not threading.current_thread():
@@ -290,7 +298,9 @@ class CameraPlugin:
                         source_key = key
                         if self._pending_frame is not None:
                             self._frames_replaced += 1
-                        self._pending_frame = frame
+                        # Stamp before encoding so a queued old image cannot
+                        # satisfy a later photo request. Keep pixels by reference.
+                        self._pending_frame = dict(frame, _rgb_received=time.monotonic())
                         self._frame_condition.notify()
             except Exception as exc:
                 self._last_error = str(exc)[:256]
@@ -323,6 +333,10 @@ class CameraPlugin:
             if self._stop_event.is_set():
                 return
             self._publisher.publish(msg)
+            if wire_format == "jpeg":
+                with self._frame_condition:
+                    if not self._stop_event.is_set():
+                        self._latest_rgb = (frame.get("_rgb_received", time.monotonic()), data)
             self._metadata = {field: frame.get(field) for field in self.FRAME_FIELDS}
             self._metadata.update(timing=timing, computation=computation,
                                   camera_info_raw=frame.get('camera_info_raw'),transport=frame.get('transport'),
@@ -1000,7 +1014,11 @@ def build_plugins(config: dict, namespace: str, ros2):
     if enabled('arm_gesture'):
         cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
     if enabled('camera'):
-        cards.append(CameraCard(plugins.get('camera', {}), namespace, worker, ros2))
+        camera = CameraCard(plugins.get('camera', {}), namespace, worker, ros2)
+        cards.append(camera)
+        if enabled('vision_capture'):
+            from vision_capture import VisionCapture
+            cards.append(VisionCapture(camera))
     for side in ('left','right'):
         if enabled('camera_'+side):
             cards.append(StereoCameraCard(plugins.get('camera_'+side,{}),namespace,worker,ros2,side))

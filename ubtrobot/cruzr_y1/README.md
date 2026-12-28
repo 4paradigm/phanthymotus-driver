@@ -128,6 +128,24 @@ estop分别读取系统EStopControl、底盘Chassis及已发现关节的ObserveS
 
 model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点；实时 skeleton 消息中 q 为米、手臂关节 q 为弧度。需要支持 prismatic 骨段和 URDF ZYX 旋转顺序的 Core（fix_joints_present）；不再将升降冻结为 fixed 快照或插入旋转补偿关节。升级后重新打开一次关节图加载原生模型，后续位置随实时消息更新，无需反复重载。
 
+### vision_capture 拍照和录像
+
+在同一张画布添加 `camera` 和 `vision_capture`，将 `camera` 的通道设为 `rgb`，开启智能控制。拍摄卡直接读取本驱动的预览帧，无需另连图像输入、麦克风或运动卡。要在左右腕间切换，可各开一个 `camera` 实例，拍摄时选择对应位置。
+
+| 视角 | `camera` 的 `device_path` | `vision_capture` 的 `camera` |
+|---|---|---|
+| 头部 | `camera-head-rgbd` | `head`（默认） |
+| 左腕 | `camera-left-arm-rgbd` | `left_wrist` |
+| 右腕 | `camera-right-arm-rgbd` | `right_wrist` |
+
+- `capture_photo` 等待所选预览在请求后新收到的一帧，最多 3 秒。可选 `image_name` 不含扩展名，留空自动命名，同名文件不会被覆盖。
+- `record_video` 每次录制一路无声 H.264 MP4，`duration_s` 为 1 至 30 的整数，默认 5 秒。`queued` 表示已受理，可从完成通知或 `info.last_recording` 查看结果。`cancel` 取消当前录像，停止拍摄卡会保留相机预览。
+- `list` 按时间倒序列出已保存文件。`delete` 的 `name` 填列表中的完整文件名，带 `.jpg` 或 `.mp4`。文件保存在 Jetson 的 `/opt/phanthy-motus/data/vision_capture/cruzr_y1/` 下，分为 `photos` 和 `videos`。
+
+首次验收可用静止场景，在三路视野中放置不同标记，依次拍照并核对图像。在任一腕部启动 5 秒录像，按 action_id 核对完成回执和视频。再启动一次录像并取消，确认没有新增半成品，原相机预览仍可用。双腕属于 `camera`，不要选择底盘双目和 ToF 的 `camera_left` 或 `camera_right`。
+
+输出沿用预览的 640×480 画幅和上下黑边。录像以 6 fps 采样，输入较慢时会重复最近帧。`frames` 表示编码帧数，`source_frames` 表示其中取到的不同接收帧数。接收时间使用 Jetson 本地时钟，无法据此确定传感器曝光时间。若遇到 `CAMERA_UNAVAILABLE`，检查对应位置的 RGB 预览，恢复后重新拍摄。录制中流停止或持续超过 1 秒未更新时，任务失败并清理临时文件，不会换用其他相机。
+
 ## ext_mic / speaker 主机桥
 
 机器人按[官方说明](https://ihdev.ubtrobot.com/zh-cn/get-started/cruzr-y1-quickstart/connect-to-your-robot/)开启ADB并授权Jetson；主机需要 adb；外置 USB 采集工具在 ARM64 Jetson 上使用已有的 C 编译器静态编译（不增加容器依赖）：
