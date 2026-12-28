@@ -317,7 +317,7 @@ instead of calling `/unix_slam/*` for localization: `list_maps` scans archived
 seeds `/initialpose` from the saved `mapping_start_pose`, `start_mapping` switches
 to mapping mode and rolls back on setup failure, `stop_mapping` archives the map
 (clamping archived `free_thresh` to at most `0.196`) before switching back to
-static mode, and `unload_map` clears card state without calling `/unix_slam/*`.
+static mode, and `unload_map` switches the host to `idle` and clears card state.
 Because AMCL accepts the initial-pose seed without proving the robot physically
 stands there, run `load_map` only when the robot is at the original mapping start
 position and heading. `delete_map` still requires the vendor `/unix_slam/delete_map` service. Each

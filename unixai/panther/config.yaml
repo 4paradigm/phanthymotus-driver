@@ -217,6 +217,7 @@ plugins:
     # Sent as a percentage of this value to /speed_limit, so speed is accurate in m/s only
     # when this matches Nav2 vx_max (higher Nav2 vx_max moves faster; lower moves slower).
     navigation_max_speed_mps: 0.4
+    # On-robot velocity smoother decelerates at 0.2 m/s^2 (~0.4 m stopping distance from 0.4 m/s).
     approach_speed_mps: 0.15
     approach_distance_m: 1.0
   spatial_map: {enabled: true}

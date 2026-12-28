@@ -654,11 +654,11 @@ class ControlledSpatialPlugin:
             self._require_scan()
             previous_map = self.active_map
             self._transition()
-            if host:
-                self._host_mode('mapping')
             try:
-                if host and not self._wait_until(lambda: self.services['reset'].service_is_ready(), timeout=20):
-                    raise RuntimeError('/unix_slam/reset is unavailable')
+                if host:
+                    self._host_mode('mapping')
+                    if not self._wait_until(lambda: self.services['reset'].service_is_ready(), timeout=8):
+                        raise RuntimeError('/unix_slam/reset is unavailable')
                 self._call('reset')
                 self._call('set_localization_mode', data=False)
             except Exception as exc:
@@ -772,10 +772,12 @@ class ControlledSpatialPlugin:
                 return {'state': 'idle', 'message': 'No map is loaded'}
             if has_nav:
                 self.stop_nav()
-            # The vendor API has no separate unload call. Disabling localization
-            # and resetting SLAM clears the chassis-side map while leaving the
-            # archived map and its tags available for a later load_map.
-            if not self._host_managed():
+            # Clear chassis-side localization while leaving the archived map and
+            # its tags available for a later load_map: switch host-managed mode
+            # to idle, or disable localization and reset vendor SLAM directly.
+            if self._host_managed():
+                self._host_mode('idle')
+            else:
                 self._call('set_localization_mode', data=False)
                 self._call('reset')
             with self.lock:

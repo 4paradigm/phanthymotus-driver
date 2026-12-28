@@ -233,6 +233,32 @@ class HostLocalizationTest(unittest.TestCase):
         self.assertIsNone(p.active_map)
         self.assertEqual(p._host_mode.call_args_list, [call('mapping'), call('idle')])
 
+    def test_start_mapping_switch_failure_rolls_back(self):
+        p = self.plugin
+        self._enable_host()
+        p.scan_received = time.monotonic()
+
+        p.active_map = 'room'
+        p._host_mode.side_effect = [RuntimeError('mapping timeout'), {'ok': True}]
+        res = p.dispatch('start_mapping', {'map_name': 'new_map'})
+        self.assertEqual(res['state'], 'error')
+        self.assertIn('mapping timeout', res['error'])
+        self.assertFalse(p.mapping)
+        self.assertIsNone(p.active_map)
+        self.assertEqual(p._host_mode.call_args_list, [call('mapping'), call('static', 'room')])
+        p._call.assert_not_called()
+
+        p._host_mode.reset_mock()
+        p.active_map = None
+        p._host_mode.side_effect = [RuntimeError('mapping refused'), {'ok': True}]
+        res2 = p.dispatch('start_mapping', {'map_name': 'new_map'})
+        self.assertEqual(res2['state'], 'error')
+        self.assertIn('mapping refused', res2['error'])
+        self.assertFalse(p.mapping)
+        self.assertIsNone(p.active_map)
+        self.assertEqual(p._host_mode.call_args_list, [call('mapping'), call('idle')])
+        p._call.assert_not_called()
+
     def test_start_mapping_rollback_failure_includes_both_errors(self):
         p = self.plugin
         self._enable_host()
@@ -366,8 +392,22 @@ class HostLocalizationTest(unittest.TestCase):
         self.assertIsNone(p.grid)
         self.assertIsNone(p.pose)
         self.assertFalse(p.localization_verified)
+        p._host_mode.assert_called_once_with('idle')
         p._call.assert_not_called()
-        p._host_mode.assert_not_called()
+
+    def test_unload_map_host_idle_failure_preserves_state(self):
+        p = self.plugin
+        self._enable_host()
+        p.active_map = 'room'
+        p.localization_verified = True
+        p._host_mode.side_effect = RuntimeError('idle failed')
+
+        result = p.dispatch('unload_map', {})
+        self.assertEqual(result['state'], 'error')
+        self.assertIn('idle failed', result['error'])
+        self.assertEqual(p.active_map, 'room')
+        self.assertTrue(p.localization_verified)
+        p._call.assert_not_called()
 
     def test_without_host_service_uses_vendor_slam(self):
         p = self.plugin
