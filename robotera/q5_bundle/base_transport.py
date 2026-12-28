@@ -346,9 +346,7 @@ def configure_transport(
     """
     cfg = bundle_cfg if isinstance(bundle_cfg, dict) else {}
     plugins = cfg.get("plugins") if isinstance(cfg.get("plugins"), dict) else {}
-    base_cfg = cfg.get("base_transport")
-    if not isinstance(base_cfg, dict):
-        base_cfg = plugins.get("base_drive") if isinstance(plugins.get("base_drive"), dict) else {}
+    base_cfg = plugins.get("base_drive") if isinstance(plugins.get("base_drive"), dict) else {}
 
     transport = BaseTransport(
         publish_rate=float(base_cfg.get("publish_rate_hz", DEFAULT_PUBLISH_RATE_HZ)),

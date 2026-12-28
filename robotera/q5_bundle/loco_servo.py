@@ -46,18 +46,23 @@ ZERO = (0.0,) * DOF
 DEFAULT_INPUT_TOPIC = "/actucore/navi/cmd"
 _TOPIC_RE = re.compile(r"^/[A-Za-z_][A-Za-z0-9_/]*$")
 
-# Speed presets and paired observation-age limits.
+# Speed presets with paired observation-age and watchdog limits.
 # Default is "slow" (0.15 m/s), matching the path verified on Beijing Q5 #010.
-# Higher presets tighten max_obs_age_ms so worst-case travel on a stale
-# perception frame stays bounded (<= 12.5 cm: 0.15*0.6=9 cm, 0.30*0.4=12 cm,
-# 0.50*0.25=12.5 cm).
+# With hold_on_command_expiry=False, worst-case travel on a stale perception
+# frame is v * (max_obs_age_ms + watchdog_ms). Tightening both windows for
+# higher presets keeps that execution bound <= 0.25 m across all presets:
+#   slow:   0.15 * (0.60 + 0.50) = 0.165 m
+#   normal: 0.30 * (0.40 + 0.40) = 0.240 m
+#   fast:   0.50 * (0.25 + 0.25) = 0.250 m
+MAX_STALE_TRAVEL_M = 0.25
 SPEED_PRESETS = {"slow": 0.15, "normal": 0.30, "fast": 0.50}
 PRESET_MAX_OBS_AGE_MS = {"slow": 600, "normal": 400, "fast": 250}
+PRESET_WATCHDOG_MS = {"slow": 500, "normal": 400, "fast": 250}
 DEFAULT_SPEED_PRESET = "slow"
 
 DEFAULT_EXPECTED_HZ = 10.0
 MAX_HZ = 20.0
-WATCHDOG_MS = 500
+WATCHDOG_MS = PRESET_WATCHDOG_MS[DEFAULT_SPEED_PRESET]
 MAX_OBS_AGE_MS = PRESET_MAX_OBS_AGE_MS[DEFAULT_SPEED_PRESET]
 MAX_TTL_MS = 600
 FUTURE_TOLERANCE_MS = 50
@@ -201,6 +206,7 @@ def build_descriptor(
     min_vx: float = DEFAULT_MIN_VX,
     min_wz: float = DEFAULT_MIN_WZ,
     min_wz_moving: float = DEFAULT_MIN_WZ_MOVING,
+    watchdog_ms: int = WATCHDOG_MS,
     max_obs_age_ms: int = MAX_OBS_AGE_MS,
     footprint_half_width: float = DEFAULT_FOOTPRINT_HALF_WIDTH_M,
     footprint_source: str = DEFAULT_FOOTPRINT_SOURCE,
@@ -224,6 +230,7 @@ def build_descriptor(
         raise ValueError("loco_servo.min_vx must not exceed max_vx")
     if min_wz > max_wz or min_wz_moving > max_wz:
         raise ValueError("loco_servo.min_wz must not exceed max_wz")
+    watchdog_ms = int(_positive_finite(watchdog_ms, "watchdog_ms"))
     max_obs_age_ms = int(_positive_finite(max_obs_age_ms, "max_obs_age_ms"))
     footprint_half_width = _positive_finite(footprint_half_width, "footprint_half_width")
     if footprint_source not in VALID_FOOTPRINT_SOURCES:
@@ -260,7 +267,7 @@ def build_descriptor(
         "rate": {
             "max_hz": MAX_HZ,
             "expected_hz": expected_hz,
-            "watchdog_ms": WATCHDOG_MS,
+            "watchdog_ms": watchdog_ms,
             "max_obs_age_ms": max_obs_age_ms,
         },
         "force_torque": None,
@@ -401,6 +408,7 @@ class Plugin:
             min_vx=min(self._min_vx, vx_limit),
             min_wz=self._min_wz,
             min_wz_moving=self._min_wz_moving,
+            watchdog_ms=PRESET_WATCHDOG_MS[self._speed_preset],
             max_obs_age_ms=PRESET_MAX_OBS_AGE_MS[self._speed_preset],
             footprint_half_width=self._footprint_half_width,
             footprint_source=self._footprint_source,
@@ -726,7 +734,6 @@ class Plugin:
             cfg_sub(topic, generation)
             worker = threading.Thread(
                 target=self._worker_loop,
-                args=(generation,),
                 daemon=True,
                 name="q5_loco_servo",
             )
@@ -805,6 +812,7 @@ class Plugin:
     def _stop(self) -> dict:
         with self._lock:
             was_running = self._running
+            was_moving = self._hardware_moving
             self._running = False
             self._paused = False
             self._generation += 1
@@ -813,9 +821,15 @@ class Plugin:
             worker = self._worker_thread
             self._worker_thread = None
 
-        # Always brake before tearing down the subscription so wheels never coast.
-        if was_running or self._hardware_moving:
+        # Brake before tearing down so wheels never coast, unless base_drive
+        # currently owns the shared chassis (avoid cancelling an in-flight
+        # base_drive move when stopping a paused loco_servo card).
+        if (was_running or was_moving) and not self._transport.base_drive_active():
             self._hold("stop")
+        else:
+            with self._lock:
+                self._hardware_moving = False
+                self._last_applied_values = ZERO
 
         clear_sub = getattr(self._client, "clear_velocity_input", None)
         if callable(clear_sub):
@@ -868,7 +882,7 @@ class Plugin:
 
     # ── worker & command processing ──────────────────────────────────────────
 
-    def _worker_loop(self, _initial_generation: int) -> None:
+    def _worker_loop(self) -> None:
         while not self._worker_stop.wait(_WORKER_PERIOD_S):
             try:
                 self.poll_once()

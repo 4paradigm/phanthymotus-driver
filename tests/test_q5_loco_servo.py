@@ -476,11 +476,20 @@ def test_speed_preset_updates_descriptor_and_caps_velocity():
     assert normal["ok"] is True
     assert normal["control_interface"]["limits"]["upper"][0] == pytest.approx(0.30)
     assert normal["control_interface"]["rate"]["max_obs_age_ms"] == 400
+    assert normal["control_interface"]["rate"]["watchdog_ms"] == 400
 
     fast = card.dispatch("config", {"speed_preset": "fast"})
     assert fast["ok"] is True
     assert fast["control_interface"]["limits"]["upper"][0] == pytest.approx(0.50)
     assert fast["control_interface"]["rate"]["max_obs_age_ms"] == 250
+    assert fast["control_interface"]["rate"]["watchdog_ms"] == 250
+
+    # Pin the real execution stale-travel bound v * (obs + watchdog) <= MAX_STALE_TRAVEL_M.
+    for preset, vx in loco_servo.SPEED_PRESETS.items():
+        obs_ms = loco_servo.PRESET_MAX_OBS_AGE_MS[preset]
+        wd_ms = loco_servo.PRESET_WATCHDOG_MS[preset]
+        worst_case_travel_m = vx * (obs_ms + wd_ms) / 1000.0
+        assert worst_case_travel_m <= loco_servo.MAX_STALE_TRAVEL_M + 1e-9
 
     # At fast (max_obs_age_ms=250), a 450 ms old observation must be dropped.
     try:
@@ -556,6 +565,31 @@ def test_apply_preemption_yields_without_cancelling_inflight_base_drive():
         # in-flight move remains the latest command on the chassis.
         assert driver.stops == stops_before
         assert driver.moves[-1] == last_move_before
+    finally:
+        drive.dispatch("cancel", {})
+        card.dispatch("stop", {})
+
+
+def test_stop_while_preempted_does_not_cancel_inflight_base_drive():
+    """Stopping a paused loco_servo card must not cancel an active base_drive move."""
+    card, client, driver, transport, mono, wall = _make_card(dry_run=False)
+    drive = base_drive.Plugin({}, "q5", executor=None, client=client)
+    try:
+        assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
+        client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == 1)
+
+        res = drive.dispatch("forward", {"speed_mps": 0.2, "duration_s": 5.0})
+        assert res["ok"] is True
+        assert card.dispatch("info", {})["state"] == "paused"
+        stops_after_preempt = driver.stops
+        last_move = driver.moves[-1]
+
+        # Operator stops the paused loco_servo card while base_drive is mid-move.
+        assert card.dispatch("stop", {}) == {"state": "idle"}
+        assert driver.stops == stops_after_preempt
+        assert driver.moves[-1] == last_move
+        assert drive.is_moving() is True
     finally:
         drive.dispatch("cancel", {})
         card.dispatch("stop", {})

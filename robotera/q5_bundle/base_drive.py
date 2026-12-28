@@ -19,10 +19,8 @@ import time
 from base_transport import (
     MAX_ANGULAR_Z_RADPS,
     MAX_LINEAR_X_MPS,
-    NODE,
     TOPIC,
-    _CommandScheduler,
-    _SubprocDriver,
+    _CommandScheduler,  # Re-exported for test_basic_sensors.py
     get_transport,
 )
 from control_contract import q5_active_status, q5_is_control_ready
