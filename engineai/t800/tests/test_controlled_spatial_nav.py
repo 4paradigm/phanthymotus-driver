@@ -394,6 +394,42 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         self.assertEqual(["error"], self.notifier.statuses(result["action_id"]))
         self.assertIn("brake failed", spatial._last_navigation["error"])
 
+    def test_halt_exception_overrides_cancellation_in_acp(self):
+        from unittest.mock import Mock
+        loco = SimulatedLocomotion(None, advance_pose=False)
+        spatial = self.make_spatial(locomotion=loco)
+        spatial._active_map = "map"
+        loco.publish_pose(0, 0, 0)
+        loco.halt = Mock(side_effect=RuntimeError("zero publish failed"))
+        started = spatial.dispatch("navigate_to_pose", {"x": 3., "y": 0., "yaw": 0.})
+        stopped = spatial.dispatch("stop_nav", {})
+        self.assertEqual(stopped["state"], "error")
+        self.assertTrue(self.wait_for_navigation_end())
+        self.assertEqual(self.notifier.statuses(started["action_id"]), ["error"])
+        self.assertEqual(spatial._nav_stop_error, "zero publish failed")
+        self.assertIn(spatial._nav_stop_error, self.notifier.calls[0][3]["error"])
+        self.assertIsNone(loco.owner)
+
+    def test_navigation_step_lease_is_clamped_to_remaining_pose_lifetime(self):
+        from unittest.mock import Mock, patch
+        from test_device_contract import CONFIG
+        loco = device.LocomotionPlugin(CONFIG, "robot", FakeRos(),
+                                       Mock(current_motion=Mock(return_value=("walk", None))))
+        loco.start()
+        self.addCleanup(loco.stop)
+        cancel = threading.Event()
+        self.assertTrue(loco.claim_navigation(cancel))
+        self.addCleanup(loco.release_navigation, cancel)
+        args = {"vx": .2, "vy": 0., "vyaw": 0., "duration": .5}
+        # A 1 s observation lease has only 40 ms left at the point of dispatch.
+        with patch.object(device, "time", Mock(monotonic=Mock(return_value=10.96))):
+            step = loco.navigation_step(args, cancel, expires=11.)
+        self.assertAlmostEqual(step["duration"], .04)
+        self.assertAlmostEqual(step["stream"]["deadline"] - step["stream"]["started_at"], .04)
+        with patch.object(device, "time", Mock(monotonic=Mock(return_value=11.))):
+            rejected = loco.navigation_step(args, cancel, expires=11.)
+        self.assertIn("expired", rejected["error"])
+
     def test_invalid_speeds_and_pose_cannot_start_motion(self):
         loco = SimulatedLocomotion(None)
         spatial = self.make_spatial(locomotion=loco)

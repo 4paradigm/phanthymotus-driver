@@ -152,6 +152,22 @@ class MappingLocoTests(unittest.TestCase):
         self.begin()
         self.assertEqual(self.action("stop_mapping", {})["state"], "saved")
 
+    def test_parse_error_log_is_sampled_per_mapping_session(self):
+        msg = cloud(self.points, 10.05)
+        for count in (101, 1):
+            self.odom(10.)
+            self.odom(10.05)
+            with patch.object(self.s, "_cloud_in_odom", side_effect=ValueError("bad xyz")), \
+                    patch("builtins.print") as log:
+                for _ in range(count):
+                    self.s._on_pointcloud(msg)
+            self.assertEqual(log.call_count, 2 if count == 101 else 1)
+            self.assertIn("error #1:", log.call_args_list[0].args[0])
+            if count == 101:
+                self.assertIn("error #100:", log.call_args_list[1].args[0])
+                self.action("cancel_mapping", {})
+                self.start()
+
     def test_bad_odom_blocks_inflight_cloud(self):
         self.begin()
         convert = self.s._cloud_in_odom

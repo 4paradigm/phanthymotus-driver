@@ -7153,6 +7153,7 @@ class ControlledSpatialPlugin:
         self._mapping_error = None
         self._mapping_anchor = None
         self._last_cloud_stamp = None
+        self._cloud_parse_errors = 0
         self._pending_tags = {}
         self._current_map: str | None = None
         self._active_map: str | None = None  # 当前活动地图（建图中或已加载）
@@ -7385,6 +7386,7 @@ class ControlledSpatialPlugin:
             self._mapping_anchor = None
             self._mapping_error = None
             self._last_cloud_stamp = None
+            self._cloud_parse_errors = 0
             self._pending_tags.clear()
             self._reset_mapping_cloud_locked()
             self._start_time = time.monotonic()
@@ -8324,7 +8326,13 @@ class ControlledSpatialPlugin:
         try:
             transformed = self._cloud_in_odom(msg, frames, pose)
         except Exception as exc:
-            print(f"[controlled_spatial] pointcloud parse error: {exc}", flush=True)
+            with self._lock:
+                if not self._is_mapping or self._start_time != session:
+                    return
+                self._cloud_parse_errors += 1
+                count = self._cloud_parse_errors
+            if count == 1 or count % 100 == 0:
+                print(f"[controlled_spatial] pointcloud parse error #{count}: {exc}", flush=True)
             return
 
         if transformed is None or len(transformed) == 0:
