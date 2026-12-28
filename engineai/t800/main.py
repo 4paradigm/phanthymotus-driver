@@ -183,6 +183,7 @@ class T800DeviceBundle:
             _t800_acp_preflight,
             _t800_acp_status,
         )
+        from ext_mic import ExtMicPlugin
         from teleop_control import TeleopControlPlugin
         from virtual_gamepad import VirtualGamepadPlugin
 
@@ -227,6 +228,7 @@ class T800DeviceBundle:
             ("led", LedPlugin, (config, namespace, ros2)),
             ("tts", TtsPlugin, (config, namespace, ros2)),
             ("mic", MicPlugin, (config, namespace, ros2)),
+            ("ext_mic", ExtMicPlugin, (config, namespace, ros2)),
             ("speaker", SpeakerPlugin, (config, namespace, ros2)),
             ("vision", VisionPlugin, (config, namespace, ros2)),
             ("motor_power", MotorPowerPlugin, (config, namespace, ros2)),
@@ -430,9 +432,12 @@ class T800DeviceBundle:
         self._active_plugins = []
         self._started = False
 
-    def get_all_tools(self) -> list[dict]:
+    def get_all_tools(self, *, refresh_devices: bool = True) -> list[dict]:
         tools: list[dict] = []
         for plugin in self._active_plugins:
+            # Refresh the hardware selector on tools/list, never on health or dispatch.
+            if refresh_devices and hasattr(plugin, "refresh_devices"):
+                plugin.refresh_devices()
             tools.extend(plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()])
         return tools
 
@@ -441,7 +446,7 @@ class T800DeviceBundle:
         for plugin in self._plugins:
             definitions = plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()]
             configured_tools += len(definitions)
-        active_tools = len(self.get_all_tools())
+        active_tools = len(self.get_all_tools(refresh_devices=False))
         acp_status_fn = getattr(
             self,
             "_acp_status",

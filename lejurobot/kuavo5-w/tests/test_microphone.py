@@ -207,7 +207,14 @@ class MicrophoneTests(unittest.TestCase):
             process=subprocess.Popen([sys.executable,'-u','-c',script],stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
             try:
-                self.assertTrue(wait(pidfile.is_file))
+                # Keep startup alive until the recorder has published a PID.
+                def recorder_ready():
+                    try:
+                        os.write(process.stdin.fileno(), b'h')
+                    except OSError as exc:
+                        self.fail(f'heartbeat pipe closed before recorder was ready (exit={process.poll()}): {exc}')
+                    return pidfile.is_file() and pidfile.read_text().strip().isdigit()
+                self.assertTrue(wait(recorder_ready))
                 if close_input:process.stdin.close()
                 process.wait(3)
                 with self.assertRaises(ProcessLookupError):
