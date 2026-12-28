@@ -72,6 +72,7 @@ class FakeArmWorker:
             base.update(positions_rad)
         self.positions = base
         self.receive_age_s = receive_age_s
+        self.velocities: dict[str, float] = {}
         self.joint_reply_override = None
         self.hold_running = hold_running
         self.started_event = threading.Event()
@@ -96,7 +97,8 @@ class FakeArmWorker:
             if self.joint_reply_override is not None:
                 return copy.deepcopy(self.joint_reply_override)
             return {
-                'states': [{'joint_id': k, 'position': v} for k, v in self.positions.items()],
+                'states': [{'joint_id': k, 'position': v, 'velocity': self.velocities.get(k, 0.0)}
+                           for k, v in self.positions.items()],
                 'transport': {'receive_age_s': self.receive_age_s},
                 'timing': {'receipt_stamp_ns': time.time_ns()},
             }
@@ -447,6 +449,40 @@ class ArmControlTests(unittest.TestCase):
                     self.assertEqual('error', res['state'])
                 self.assertFalse(any(m == 'skills.start' for m, _ in worker.calls))
                 self.assertIsNone(gate.owner)
+
+    def test_motion_needs_recent_feedback_and_both_arms_at_rest(self):
+        motions = (
+            ('move', {'side': 'left', 'wrist_pitch': 5.0}),
+            ('move_separate', {'l_wrist_pitch': 5.0}),
+            ('home', {}),
+        )
+        no_velocity = {
+            'states': [{'joint_id': n, 'position': 0.0} for n in (*ALL_ARM_JOINTS, 'prismatic_joint')],
+            'transport': {'receive_age_s': 0.0},
+        }
+        for age, velocities, override, error in (
+            (0.25, {}, None, 'joints_feedback_too_old'),
+            (0.0, {'L_shoulder_pitch_joint': 0.06}, None, 'arm_not_at_rest:L_shoulder_pitch_joint'),
+            (0.0, {'R_elbow_roll_joint': -0.06}, None, 'arm_not_at_rest:R_elbow_roll_joint'),
+            (0.0, {}, no_velocity, 'joints_feedback_velocity_missing'),
+            (0.15, {'L_wrist_roll_joint': -0.04, 'prismatic_joint': 0.0}, None, None),
+        ):
+            for action, payload in motions:
+                with self.subTest(action=action, age=age, velocities=velocities, error=error):
+                    worker = FakeArmWorker(receive_age_s=age)
+                    worker.velocities = velocities
+                    worker.joint_reply_override = override
+                    card, _, gate, _, done = self._make_card(worker=worker)
+                    self.assertIsNotNone(card.dispatch('info', {})['current_deg'])
+                    res = card.dispatch(action, {**payload, 'confirm_motion': True})
+                    if error is None:
+                        self.assertEqual('running', res['state'], res)
+                        self.assertTrue(done.wait(3.0))
+                        continue
+                    self.assertEqual('error', res['state'], res)
+                    self.assertIn(error, res['error'])
+                    self.assertFalse(any(m == 'skills.start' for m, _ in worker.calls))
+                    self.assertIsNone(gate.owner)
 
     def test_motion_gate_busy_and_active_action_rejected(self):
         worker, gate = FakeArmWorker(), MotionGate()

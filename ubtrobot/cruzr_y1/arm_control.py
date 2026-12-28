@@ -67,7 +67,14 @@ ARM_JOINT_REFERENCES = {
 
 DEFAULT_HOLD_LIMIT_TOLERANCE_DEG = 0.5
 MOVE_COMPONENTS_ACTION = 'move_components_json'
+# The widest joint range (330 deg) takes about 8 s at the measured average of 40 deg/s.
+# What the arm does if the factory times out in mid-move is not verified.
 MOVE_TIMEOUT_MS = 35000
+# A move is planned from the measured angles, so they must be recent and the arms at rest.
+# Both limits are estimates: samples arrive every 33 ms; joints at rest read up to
+# 0.01 rad/s and moves peak at 1.0-1.5 rad/s.
+MAX_START_AGE_S = 0.2
+MAX_START_SPEED_RAD_S = 0.05
 
 
 def _rot_x(angle: float):
@@ -224,10 +231,11 @@ class ArmControlPlugin(BuiltinSkillPlugin):
         '(same value produces mirrored left/right motion). Supports single-arm, '
         'symmetric dual-arm, and 14-joint independent targets within URDF '
         'limits. The factory controller sets the speed and turns all joints '
-        'together from the current to the target angles. A move that would bring '
-        'an arm within 2 cm of the other arm, the torso, the head, the column or '
-        'the chassis on the way is rejected. People, objects and carried loads '
-        'are not checked.'
+        'together from the current to the target angles. move and move_separate '
+        'are rejected if an arm would come within 2 cm of the other arm, the '
+        'torso, the head, the column or the chassis on the way (parts that start '
+        'within 2.5 cm may pass up to 5 mm closer). People, objects, carried '
+        'loads and home are not checked.'
     )
     MOTION_ACTIONS = ('move', 'move_separate', 'home')
     PRESETS = FactoryMotionPlugin.PRESETS
@@ -387,7 +395,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             'move_separate': (list(separate_fields),
                               'Move left and right arms independently using symmetric target angles (deg); empty joints hold current angle.'),
             'home': ([],
-                     'Move to the configured factory home preset. Rejected if home_preset is not configured.'),
+                     'Move to the configured factory home preset, without the self-collision check of this card. Rejected if home_preset is not configured.'),
             'stop': ([], 'Request cancellation of the active arm workflow and release joint subscription. A move in progress may still finish.'),
             'cancel': ([], 'Request cancellation of the active arm workflow. A move in progress may still finish; this is not an emergency stop.'),
             'action_status': ([], 'Query the active or latest arm workflow status.'),
@@ -402,7 +410,8 @@ class ArmControlPlugin(BuiltinSkillPlugin):
         })
         return tool(self.NAME, 'actuator', self.DESCRIPTION, schema)
 
-    def _read_current_joints(self) -> dict[str, float]:
+    def _read_current_joints(self, at_rest: bool = False) -> dict[str, float]:
+        """Measured positions; at_rest also requires a recent sample with both arms still."""
         try:
             raw = self.worker.call('joints.latest')
         except WorkerError:
@@ -418,6 +427,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
         if not isinstance(states, list):
             raise RuntimeError('joints_feedback_states_missing')
         positions: dict[str, float] = {}
+        speeds: dict[str, float] = {}
         for item in states:
             if not isinstance(item, dict):
                 continue
@@ -425,10 +435,22 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             pos = item.get('position')
             if isinstance(name, str) and not isinstance(pos, bool) and isinstance(pos, (int, float)) and math.isfinite(pos):
                 positions[name] = float(pos)
+                if 'velocity' in item:
+                    speeds[name] = abs(item['velocity'])
 
         missing = [name for name in (*ALL_ARM_JOINTS, LIFT_MODEL_NAME) if name not in positions]
         if missing:
             raise RuntimeError('joints_feedback_missing:' + ','.join(missing))
+        if at_rest:
+            age = raw['transport']['receive_age_s']
+            if age > MAX_START_AGE_S:
+                raise RuntimeError(f'joints_feedback_too_old: {age:.2f} s, limit {MAX_START_AGE_S} s')
+            unknown = [name for name in ALL_ARM_JOINTS if name not in speeds]
+            if unknown:
+                raise RuntimeError('joints_feedback_velocity_missing:' + ','.join(unknown))
+            moving = [name for name in ALL_ARM_JOINTS if speeds[name] > MAX_START_SPEED_RAD_S]
+            if moving:
+                raise RuntimeError('arm_not_at_rest:' + ','.join(moving))
         return positions
 
     def _validate_arm_target(
@@ -470,7 +492,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
 
         Joints without an update hold their current angle.
         """
-        current = self._read_current_joints()
+        current = self._read_current_joints(at_rest=True)
         start = {
             arm_side: [current[name] for name in names]
             for arm_side, names in (('left', LEFT_ARM_JOINTS), ('right', RIGHT_ARM_JOINTS))
@@ -513,8 +535,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 raise ValueError(self.home_preset_error)
             if not self.home_preset:
                 raise ValueError('arm_control_home_not_configured')
-            # Freshness gate only: raises when joint feedback is missing or stale.
-            self._read_current_joints()
+            self._read_current_joints(at_rest=True)
             instruction = {
                 'actionId': 'avatar/' + self.home_preset,
                 'args': {},

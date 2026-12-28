@@ -12,7 +12,7 @@ import math
 MARGIN_M = 0.02
 # A path is sampled so that nothing moves further than this between two unsafe-looking samples.
 STEP_M = 0.005
-# Upper bound of the distance from any arm joint to the farthest point it moves.
+# Above the longest lever arm of any sphere centre about a joint axis (0.855 m, summed along the URDF chain).
 ARM_REACH_M = 0.95
 
 # (joint that moves it, x, y, z, radius): left arm, all joints at 0, lift frame.
