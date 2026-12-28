@@ -322,9 +322,9 @@ tsched 延迟上限（见 `deploy/service.yml`）。
 
 ### controlled_spatial 在外部 Nav2 地图上只规划
 
-`plan_path` 复用 T800 Driver 的机器人域 ROS 节点。先在隔离环境准备 Humble
-`/compute_path_to_pose` 和 `/global_costmap/get_costmap`。Driver 镜像仅安装消息接口，
-不启动 Nav2。起点、目标均显式给出，使用 Nav2 的 `map` 坐标、米和弧度。
+`plan_path` 复用 T800 Driver 的机器人域 ROS 节点。镜像安装 Nav2、slam_toolbox
+和 PointCloud2 相关运行包，仍由部署启动脚本负责启动 map_server、planner、controller、
+BT navigator 和 costmap。起点、目标均显式给出，使用 Nav2 的 `map` 坐标、米和弧度。
 `footprint_radius_m` 是机身外接圆半径，`gait_margin_m` 是额外步态摆幅余量（米，默认 0）。
 若给定的半径已经包含摆幅，无需再传余量。整条路线和转身使用两者之和
 `swept_radius_m` 复核。该参数不会改写外部 Nav2 配置，规划服务与控制器应单独设置相同包络。
@@ -342,8 +342,10 @@ tsched 延迟上限（见 `deploy/service.yml`）。
 `state=failed` 和 `error`。仅有规划结果时不会发送导航目标或速度，
 `navigation_goal_sent=false`。规划不验证实时定位、足迹标定或动态制动能力。
 
-该动作不加载 PCD，不修改当前地图和定位。原 `navigate_to_pose` 与
-`navigate_to_tag` 仍走里程计直达逻辑，不会自动跟踪预览路线。
+PCD 转换为 Nav2 地图时使用随包的 `T800-C/nav2/map_from_pcd.py`。实际部署需要
+核对 Odin2 点云坐标系、机器人足迹、`map → odom → base_footprint` 和唯一的
+`/cmd_vel` 发布者。`nav2_transport.py` 将每个 Motus action_id 绑定到一个
+NavigateToPose UUID，并用速度租约隔离旧目标和看门狗超时。
 
 ### controlled_spatial 建图、全局重定位与导航
 

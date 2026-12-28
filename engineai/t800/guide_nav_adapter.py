@@ -53,10 +53,12 @@ class T800GuideNavAdapter:
     the target pose, Motus action id and Nav2 UUID. Callbacks are accepted only
     when both identifiers and the active map match.
     """
-    def __init__(self, stations, nav_client, map_state, clock=time.monotonic, stop_output=None):
+    def __init__(self, stations, nav_client, map_state, clock=time.monotonic, stop_output=None,
+                 velocity_sink=None, terminal_callback=None):
         self.stations=stations; self.nav_client=nav_client; self.map_state=map_state; self.clock=clock
         self.stop_output=stop_output or (lambda: None); self.active=None
-        self.lease=TaggedVelocityLease(sink=lambda v: None, clock=clock)
+        self.terminal_callback=terminal_callback
+        self.lease=TaggedVelocityLease(sink=velocity_sink, clock=clock)
     def navigate_to_tag(self, tag_name, action_id=None, map_id=None, map_version=None):
         if not self.map_state.localized: raise GuideAdapterError('localization_not_ready')
         if map_id != self.map_state.map_id or map_version != self.map_state.map_version: raise GuideAdapterError('map_mismatch')
@@ -76,6 +78,8 @@ class T800GuideNavAdapter:
         if state in ('succeeded','cancelled','rejected','aborted','timeout'):
             g.state=state; self.lease.stop(state)
             result={'accepted':True,'state':state,'action_id':action_id,'goal_uuid':goal_uuid,**payload}
+            if self.terminal_callback is not None:
+                self.terminal_callback(result)
             if state!='succeeded': self.active=None
             return result
         return {'accepted':True,'state':state,'action_id':action_id,'goal_uuid':goal_uuid,**payload}
@@ -87,3 +91,10 @@ class T800GuideNavAdapter:
         out={'state':'canceling','action_id':g.action_id,'goal_uuid':g.goal_uuid}; g.state='canceling'; return out
     def get_pose(self, pose_provider):
         pose=pose_provider(); return {'frame_id':'map','x_m':float(pose[0]),'y_m':float(pose[1]),'yaw_rad':float(pose[2]),'stamp_monotonic':self.clock()}
+
+    def receive_velocity(self, goal_uuid, values):
+        """Consume an untagged Nav2 Twist only through the current UUID lease."""
+        return self.lease.receive(goal_uuid, values)
+
+    def tick_velocity(self):
+        return self.lease.tick()

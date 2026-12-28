@@ -1,7 +1,7 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
 ARG PYPI_MIRROR=https://pypi.org/simple/
 ARG ROS_APT_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/ros2/ubuntu
-ARG UBUNTU_APT_MIRROR=http://ports.ubuntu.com/ubuntu-ports
+ARG UBUNTU_APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports
 FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR
 ARG ROS_APT_MIRROR
@@ -22,11 +22,15 @@ RUN test -s /usr/share/keyrings/ros2-archive-keyring.gpg || \
         > /etc/apt/sources.list && \
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros2-archive-keyring.gpg] ${ROS_APT_MIRROR} $(. /etc/os-release && echo $UBUNTU_CODENAME) main" \
         > /etc/apt/sources.list.d/ros2.list && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends \
+    apt-get -o Acquire::Retries=5 update && \
+    apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
         python3-colcon-common-extensions \
         python3-pip \
         ros-humble-rmw-cyclonedds-cpp \
+        ros-humble-navigation2 \
+        ros-humble-nav2-bringup \
+        ros-humble-slam-toolbox \
+        ros-humble-pointcloud-to-laserscan \
         ros-humble-nav2-msgs ros-humble-nav-msgs \
         ros-humble-sensor-msgs \
         pulseaudio-utils \
@@ -76,7 +80,7 @@ COPY requirements-relocalization.txt /tmp/t800-requirements-relocalization.txt
 RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/t800-requirements-relocalization.txt
 
 COPY common/ /work/common/
-COPY main.py device.py ext_mic.py control.py head_servo.py native_sdk.py virtual_gamepad.py teleop_kinematics.py teleop_control.py config.yaml driver.yaml controlled_spatial_map.py relocalization.py nav2_plan.py guide_nav_adapter.py /work/
+COPY main.py device.py ext_mic.py control.py head_servo.py native_sdk.py virtual_gamepad.py teleop_kinematics.py teleop_control.py config.yaml driver.yaml controlled_spatial_map.py relocalization.py nav2_plan.py guide_nav_adapter.py nav2_transport.py /work/
 # 与 unitree/g1 一致：开机音作为小型规范资源随 driver 构建上下文打包，
 # 不依赖运行时或镜像构建时的外部网络。
 COPY resource/ /work/resource/
