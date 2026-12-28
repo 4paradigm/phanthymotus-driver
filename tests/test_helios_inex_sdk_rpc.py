@@ -64,6 +64,25 @@ def test_native_plan_status_distinguishes_arms_without_using_global_for_arm_stat
         decode_plan_feedback(raw[:-1], "right")
 
 
+def test_head_plan_decode_does_not_add_a_motion_side():
+    raw = struct.pack("<QI4x", 42, 0) + b"".join(
+        struct.pack("<6I2d", part, 3, 0, 0, 0, total, 0.0, 0.0)
+        for part, total in ((0, 4), (3, 1), (1, 2), (2, 3))
+    )
+    assert [decode_plan_feedback(raw, side).waypoint_total
+            for side in ("body", "head", "left", "right")] == [4, 1, 2, 3]
+    wrong = bytearray(raw)
+    struct.pack_into("<I", wrong, 56, 1)
+    with pytest.raises(InexRpcError):
+        decode_plan_feedback(wrong, "head")
+    client = Mock()
+    rpc = InexSdkRpc(client, WIRE)
+    for command in (rpc.start_waypoints, rpc.resume_waypoints, rpc.halt, rpc.cancel_waypoints):
+        with pytest.raises(ValueError):
+            command("head")
+    client.call_rpc.assert_not_called()
+
+
 def test_native_commands_only_address_requested_arm_and_do_not_loop():
     client = Mock()
     client.call_rpc.return_value = (0, struct.pack("<IIIII", 0, 0, 0, 0, 0))

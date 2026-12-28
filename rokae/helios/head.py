@@ -1,9 +1,11 @@
 """Head-only position control via the Helios iNex HMI protocol."""
 
 import asyncio
+import ipaddress
 import logging
 import math
 import os
+import socket
 import struct
 import sys
 import threading
@@ -19,7 +21,8 @@ from common.snapshot_archive import AdmittedAction, CompletionGate
 from common.vendor_runtime import action_schema, tool
 from .arm_teach import core_tls_context
 from .feedback import GROUPS, validate_url
-from .inex_session import InexRpcError, InexSocketSession
+from .inex_sdk_rpc import HEAD_MOTION_PART, InexRpcError, decode_plan_feedback, decode_plan_motion_reply
+from .inex_session import InexSocketSession
 from .joint_controller import (ESTOP, INEX_MACHINE_ID_FILE, INEX_SDK_DIR, JOINT,
                                LEASE_RELEASE_TIMEOUT_S, PLAN, RPC_REPLY_TIMEOUT_S, SYSTEM, TOPICS)
 
@@ -33,7 +36,7 @@ HEAD_TARGET_TOLERANCE_DEG = 0.5
 # bit 3 to head. hardware_types.h:27 calls group 4 External. Verify its
 # head-only routing on the target HMI before enabling automatic power.
 HEAD_SERVO_GROUP = 4
-HEAD_MOTION_PART = 3
+_HEAD_PLAN_REQUEST = struct.pack("<I", HEAD_MOTION_PART)
 HEAD_POWER_MASK = 1 << 3
 JOINT_POSITION_PROFILE = 1
 CONTROLLER_IDLE, CONTROLLER_READY, CONTROLLER_RUNNING = 0, 1, 2
@@ -191,40 +194,52 @@ async def notify_completion(action_id, status, result, *, core_url, context):
 
 
 def _head_plan(client):
-    # SDK plan_msgs.h: aligned header, then body, head, left and right.
     # The WebSocket plan/status omits the head slot on HMI 1.0.9.
     client.spin_once()
-    rc, raw = client.call_rpc("plan/query_status", struct.pack("<I", HEAD_MOTION_PART), 400)
-    if rc != 0 or len(raw) != 176:
+    rc, raw = client.call_rpc("plan/query_status", _HEAD_PLAN_REQUEST, 400)
+    if rc != 0:
         raise InexRpcError("Invalid native plan/query_status response")
-    seq, active = struct.unpack_from("<QI", raw)
-    part, mode, state, fault, index, total = struct.unpack_from("<6I", raw, 16 + 40)
-    if part != HEAD_MOTION_PART or active or state or fault or index:
+    plan = decode_plan_feedback(raw, "head")
+    if plan.global_active or plan.planner_state or plan.last_fault or plan.waypoint_index:
         raise InexRpcError("Head planner not confirmed idle")
-    return seq, mode, total
+    return plan
 
 
 def _clear_head_queue(client, authorize):
-    before, mode, total = _head_plan(client)
+    before = _head_plan(client)
     # Loading preserves the prior mode (idle or joint waypoints). An idle
     # planner can still hold a waypoint, including after an earlier cancel.
-    if mode not in (0, 3) or total != 1:
+    if before.mode not in (0, 3) or before.waypoint_total != 1:
         raise InexRpcError("Expected one unstarted head waypoint")
     # Ask the WebSocket owner only after the native read has finished.
     if not authorize():
         raise InexRpcError("Head cancellation not authorized")
-    rc, raw = client.call_rpc("plan/cancel", struct.pack("<I", HEAD_MOTION_PART), 600)
-    # plan_rpc.h PlanMotionRep. Never retry a lost write acknowledgement.
-    if rc != 0 or len(raw) != 24 or any(struct.unpack("<5Ii", raw)):
+    rc, raw = client.call_rpc("plan/cancel", _HEAD_PLAN_REQUEST, 600)
+    # Head cancellation requires all six fields to be zero. Never retry a lost write.
+    if rc != 0 or any(decode_plan_motion_reply(raw)):
         raise InexRpcError("Native head cancellation not acknowledged")
     deadline = time.monotonic() + 0.5
     while True:
-        seq, mode, total = _head_plan(client)
-        if seq > before and mode == total == 0:
+        after = _head_plan(client)
+        if after.sequence > before.sequence and after.queue_is_cleared:
             return
         if time.monotonic() >= deadline:
             raise InexRpcError("Head queue not confirmed empty")
         time.sleep(0.02)
+
+
+def _local_sdk_endpoint(host):
+    # Compare the kernel's chosen source with the literal destination. UDP
+    # connect performs a route lookup without sending a packet or resolving DNS.
+    try:
+        target = ipaddress.ip_address(host.strip("[]"))
+        family = socket.AF_INET6 if target.version == 6 else socket.AF_INET
+        with socket.socket(family, socket.SOCK_DGRAM) as route:
+            route.connect((str(target), 7447))
+            return ipaddress.ip_address(route.getsockname()[0]) == target
+    except (ValueError, OSError):
+        # Unknown locality keeps the original single-peer restriction.
+        return False
 
 
 def _queue_worker(host):
@@ -234,9 +249,12 @@ def _queue_worker(host):
     peer = INEX_MACHINE_ID_FILE.read_text().strip()
     if not peer or "," in peer or len(peer.split()) != 1:
         raise InexRpcError("Expected a single iNex peer")
-    # On Helios-2.1 the head query returned rc=2 with INEX_MACHINE_ID alone.
-    # Selecting the single configured peer returned rc=0 and the full plan.
-    os.environ.update(INEX_CONNECT=f"tcp/{host}:7447", INEX_PEER_WHITELIST=peer, RUST_LOG="off")
+    # SDK 1.0.3 uses its default routing on the same machine. Forcing the
+    # board's machine_id as a remote peer can break RPC while topics still flow.
+    os.environ.update(INEX_CONNECT=f"tcp/{host}:7447", RUST_LOG="off")
+    # Never inherit an unrelated peer list from the SDK installation.
+    if os.getenv("INEX_PEER_WHITELIST") or not _local_sdk_endpoint(host):
+        os.environ["INEX_PEER_WHITELIST"] = peer
     from inex import Client
 
     ctypes.CDLL("libinex_client.so").iox_set_loglevel(0)
@@ -670,8 +688,6 @@ class HeliosHead:
         for action in motion_actions:
             schema["x-action-params"][action]["required"] = ["confirm_motion"]
         schema.update({
-            "allOf": [{"if": {"properties": {"action": {"enum": motion_actions}}},
-                       "then": {"required": ["confirm_motion"]}}],
             "x-is-dangerous": True,
             "x-completion": {"actions": motion_actions, "timeout": ACP_TIMEOUT_SECONDS},
             "x-hooks": {"on_interrupt_motion": {"action": "cancel"}, "on_interrupt_all": {"action": "cancel"}},
@@ -698,7 +714,8 @@ class HeliosHead:
         if self.last_error:
             return {"state": "error", "error": self.last_error}
         if self.active_id is not None:
-            return {"state": "idle", "cleanup_pending": True, "action_id": self.active_id}
+            # Core polls info while stopping. A late lease failure must still reach it.
+            return {"state": "stopping", "cleanup_pending": True, "action_id": self.active_id}
         return {"state": "idle"}
 
     def _admission_error(self):

@@ -1,11 +1,15 @@
 import asyncio
+import ctypes
 import io
 import json
 import math
+import os
 from pathlib import Path
+import socket
 import ssl
 import struct
 import subprocess
+import sys
 import threading
 import time
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -318,15 +322,14 @@ def test_head_gesture_schema_requires_confirmation_only_for_motion():
     confirmation = schema["properties"]["confirm_motion"]
     assert confirmation["type"] == "boolean" and confirmation["const"] is True
     assert schema["required"] == ["action"]
-    assert schema["allOf"] == [{
-        "if": {"properties": {"action": {"enum": motion_actions}}},
-        "then": {"required": ["confirm_motion"]},
-    }]
+    assert "allOf" not in schema
     for action in motion_actions:
         action_schema = schema["x-action-params"][action]
         assert "confirm_motion" in action_schema["params"]
         assert action_schema["required"] == ["confirm_motion"]
     assert schema["x-action-params"]["cancel"]["params"] == []
+    assert not schema["x-action-params"]["cancel"].get("required")
+    assert enabled_driver().dispatch("cancel", {}) == {"state": "idle", "reason": "no_active_motion"}
 
 
 def test_head_gesture_displays_parameter_ranges_and_defaults():
@@ -1043,6 +1046,40 @@ def _plan(seq=4, active=0, part=3, mode=3, state=0, fault=0, index=0, count=1):
     return 0, data
 
 
+@pytest.mark.parametrize("host, source, inherited, expected_peer", [
+    ("192.0.2.5", "192.0.2.5", "", None),
+    ("192.0.2.5", "192.0.2.6", "", "test-peer"),
+    ("[2001:db8::5]", "2001:db8::5", "", None),
+    ("inex.test", None, "", "test-peer"),
+    ("192.0.2.5", None, "", "test-peer"),
+    ("192.0.2.5", "192.0.2.5", "other-peer", "test-peer"),
+])
+def test_head_sdk_worker_pins_endpoint_and_selects_peer_before_connect(
+        monkeypatch, native_head, host, source, inherited, expected_peer):
+    monkeypatch.setattr(os, "environ", {"INEX_PEER_WHITELIST": inherited} if inherited else {})
+    route = MagicMock()
+    route.__enter__.return_value.getsockname.return_value = (source, 0)
+    if source is None:
+        route.__enter__.return_value.connect.side_effect = OSError("route unavailable")
+    monkeypatch.setattr(socket, "socket", Mock(return_value=route))
+    monkeypatch.setattr(ctypes, "CDLL", Mock())
+    sdk = Mock()
+    monkeypatch.setitem(sys.modules, "inex", sdk)
+    client = sdk.Client.return_value
+
+    def connect(timeout_ms):
+        assert os.getenv("INEX_CONNECT") == f"tcp/{host}:7447"
+        assert os.getenv("INEX_PEER_WHITELIST") == expected_peer
+        return 0
+
+    client.connect.side_effect = connect
+    client.call_rpc.return_value = _plan(mode=0, index=8, count=0)
+    with pytest.raises(head.InexRpcError, match="planner not confirmed idle"):
+        head._queue_worker(host)
+    client.call_rpc.assert_called_once_with("plan/query_status", struct.pack("<I", 3), 400)
+    client.disconnect.assert_called_once()
+
+
 @pytest.mark.parametrize("mode", [0, 3])
 def test_native_head_cleanup_checks_fresh_readback_without_repeating_cancel(mode):
     client = Mock()
@@ -1405,7 +1442,7 @@ def test_rejected_gesture_does_not_fail_later_teardown(monkeypatch, configured_c
 
 
 @pytest.mark.parametrize("failure", [None, "halt", "release"])
-def test_stop_confirmation_does_not_wait_for_lease_or_acp(
+def test_stop_stays_pending_through_lease_release_and_acp(
     monkeypatch, configured_core, mock_head_socket, failure,
 ):
     gate = threading.Lock()
@@ -1465,14 +1502,16 @@ def test_stop_confirmation_does_not_wait_for_lease_or_acp(
         assert "already running" in retry["error"]
         if phase in ("release", "acp"):
             assert snapshots[phase + "_cancel"] == stop
-        if phase in ("moving", "braking"):
-            assert stop["state"] == info["state"] == "stopping"
-        elif failure == "halt" or (failure == "release" and phase == "acp"):
+        if ((failure == "halt" and phase in ("release", "acp"))
+                or (failure == "release" and phase == "acp")):
             assert stop["state"] == info["state"] == "error"
         else:
             for reply in (stop, info):
-                assert reply["state"] == "idle"
-                assert reply["cleanup_pending"] is True
+                # Core only polls info after running/stopping. An idle reply
+                # here would hide a later release failure from the canvas.
+                assert reply["state"] == "stopping"
+                if phase in ("release", "acp"):
+                    assert reply["cleanup_pending"] is True
                 assert type(reply["action_id"]) is str and reply["action_id"] == action_id
     if failure:
         assert driver.dispatch("stop", {}) == {"state": "error", "error": result["error"]}
@@ -1600,7 +1639,9 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
                 assert params == {}
                 if interrupt == "stop_after_load":
                     assert "plan/cancel" in sent
-                    assert driver.dispatch("info", {})["state"] == "idle"
+                    info = driver.dispatch("info", {})
+                    assert info["state"] == "stopping" and info["cleanup_pending"] is True
+                    assert info["action_id"] == stops[0]["action_id"]
                 elif interrupt == "cancel_rejected":
                     assert "未确认头部路点已清除" in driver.dispatch("info", {})["error"]
                 # The HMI can notify loss of ownership before acknowledging release.
