@@ -754,6 +754,53 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
                 unconfigured_map["device"].dispatch("initialize", {})
             self.assertIn("PREPALL_ISW_URL", str(ctx.exception))
 
+            # Configuring isw_url & mode on `device` hot-configures all 11 cards without restart.
+            self.assertIn("configSchema", unconfigured_map["device"].get_tool())
+            cfg_props = unconfigured_map["device"].get_tool()["configSchema"]["properties"]
+            self.assertEqual(set(cfg_props), {"isw_url", "mode"})
+            self.assertEqual(cfg_props["isw_url"]["scope"], "shared")
+            self.assertEqual(cfg_props["mode"]["scope"], "shared")
+            self.assertEqual(cfg_props["mode"]["enum"], ["live_readonly", "live"])
+            for other_name, other_card in unconfigured_map.items():
+                if other_name != "device":
+                    self.assertNotIn("configSchema", other_card.get_tool())
+                    self.assertEqual(other_card.dispatch("config", {})["state"], "unsupported")
+
+            # Empty config without env URL reports adapter_ok=False; invalid URL raises ValueError.
+            self.assertFalse(unconfigured_map["device"].dispatch("config", {"mode": "live"})["adapter_ok"])
+            with self.assertRaises(ValueError):
+                unconfigured_map["device"].dispatch("config", {"isw_url": "ftp://bad-scheme"})
+
+            # Valid config hot-applies to all 11 cards (device + sensors + other actuators).
+            applied = unconfigured_map["device"].dispatch(
+                "config",
+                {"isw_url": "http://192.168.1.20:10090", "mode": "live"},
+            )
+            self.assertTrue(applied["adapter_ok"])
+            self.assertEqual(applied["mode"], "live")
+            self.assertEqual(applied["isw_url"], "http://192.168.1.20:10090")
+            self.assertEqual(unconfigured_map["device"].dispatch("start", {})["state"], "ready")
+            self.assertEqual(unconfigured_map["device_status"].dispatch("info", {})["state"], "running")
+            self.assertEqual(unconfigured_map["pipette"].dispatch("info", {})["mode"], "live")
+            self.assertIn("x-hooks", unconfigured_map["device"].get_tool()["inputSchema"])
+
+            # Refuses swapping ISW URL while a hardware action lock is actively held.
+            self.assertTrue(unconfigured_map["device"].backend.lock.acquire(blocking=False))
+            try:
+                with self.assertRaises(ValueError):
+                    unconfigured_map["device"].dispatch("config", {"isw_url": "http://192.168.1.99:10090"})
+            finally:
+                unconfigured_map["device"].backend.lock.release()
+
+            # Switching back to live_readonly with empty isw_url keeps existing URL and re-locks writes.
+            relocked = unconfigured_map["device"].dispatch("config", {"isw_url": "", "mode": "live_readonly"})
+            self.assertTrue(relocked["adapter_ok"])
+            self.assertEqual(relocked["isw_url"], "http://192.168.1.20:10090")
+            self.assertEqual(relocked["mode"], "live_readonly")
+            self.assertNotIn("x-hooks", unconfigured_map["device"].get_tool()["inputSchema"])
+            with self.assertRaises(ValueError):
+                unconfigured_map["device"].dispatch("initialize", {})
+
             # Unconfigured startup still enforces the 5 * timeout_s < 30 sensor budget.
             with self.assertRaises(ValueError):
                 device.build_plugins({"timeout_s": 6})

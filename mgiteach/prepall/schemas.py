@@ -584,6 +584,39 @@ _SYSTEM_LIFECYCLE_ACTIONS: dict[str, tuple[list[str], list[str], str]] = {
 }
 
 
+def build_shared_config_schema() -> dict:
+    """Shared connection and mode configSchema exposed exclusively on the device card for all 11 cards."""
+    return {
+        "type": "object",
+        "properties": {
+            "isw_url": {
+                "type": "string",
+                "title": "ISW Server URL",
+                "scope": "shared",
+                "description": (
+                    "PrepALL P8 IController ISW HTTP address (e.g. http://192.168.1.10:10090). "
+                    "Shared across all 11 PrepALL cards; leave empty if injected via PREPALL_ISW_URL."
+                ),
+            },
+            "mode": {
+                "type": "string",
+                "title": "Operating Mode",
+                "scope": "shared",
+                "enum": ["live_readonly", "live"],
+                "oneOf": [
+                    {"const": "live_readonly", "title": "Read-only (live_readonly)"},
+                    {"const": "live", "title": "Live write control (live)"},
+                ],
+                "default": "live_readonly",
+                "description": (
+                    "Default live_readonly blocks all writes. Switch to live only after P8 on-site verification; "
+                    "leave unset to keep PREPALL_MODE."
+                ),
+            },
+        },
+    }
+
+
 def _build_action_schema(
     actions: dict,
     properties: dict,

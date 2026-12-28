@@ -45,11 +45,14 @@ Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/ser
 | `labware` | 夹爪耗材搬运 | 单步搬运（全 ACP 异步）：`transfer`、`pickup`、`putdown` |
 | `modules` | 选配模块控制 | `temp_query`、`heater_shaker_query`、`heater_shaker_running`、`pcr_methods`、`pcr_status`（只读查询）；`scan`（机械臂扫码返回 `Bacode`）、`stop_scan`、`temp_set`/`temp_stop`、`heater_shaker_set`/`heater_shaker_stop`、`pcr_door`/`pcr_run`/`pcr_stop` |
 
-## ISW 状态联调（默认 `live_readonly`）
+## ISW 状态联调与 Web 配置（默认 `live_readonly`）
 
-镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 120`）。由于 `deploy/service.yml` 由 Agent Core 通过 `docker compose` 拉起，部署时需在 **Agent Core 的运行环境或 compose `.env`** 中配置 `PREPALL_ISW_URL=http://<ISW_IP>:10090`（协议默认端口为 `10090`）。
+镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 120`）。支持以下两种方式配置 ISW 地址与运行模式（共享生效于全部 11 张卡）：
 
-- `live_readonly` 模式下，全部 11 张卡均按 `driver.yaml` 注册（保持画布布局与资源中心清单一致）：6 张 `sensor` 卡的聚合快照均直连 ISW 生效；此外，挂在 `worktable` / `pipette` / `modules` 执行卡上且在 `x-action-params` 中标记 `readOnly: true` 的 8 项带参数定向查询（`compatible_locations`、`tip_status`、`channel_temp`、`temp_query`、`heater_shaker_query`、`heater_shaker_running`、`pcr_methods`、`pcr_status`）同样在 `live_readonly` 模式下开放且不加写锁；所有写控制动作均 fail-closed 拒绝并返回当前模式提示，需显式设置 `PREPALL_MODE=live` 后启用。
+1. **Web 控制台共享配置（推荐，免重启）**：在 Agent Core 侧边栏点击 `device` 卡片的设置图标，直接填写 **ISW Server URL**（`isw_url`，如 `http://<ISW_IP>:10090`）并选择 **Operating Mode**（`live_readonly` 或 `live`），保存后通过 `action="config"` 热生效于全部 11 张卡片。
+2. **宿主机环境变量兜底**：也可在宿主机 `/opt/phanthy-motus/.env`（或 Agent Core compose 环境）中配置 `PREPALL_ISW_URL=http://<ISW_IP>:10090` 与 `PREPALL_MODE=live_readonly` / `live`（协议默认端口为 `10090`）。
+
+- `live_readonly` 模式下，全部 11 张卡均按 `driver.yaml` 注册（保持画布布局与资源中心清单一致）：6 张 `sensor` 卡的聚合快照均直连 ISW 生效；此外，挂在 `worktable` / `pipette` / `modules` 执行卡上且在 `x-action-params` 中标记 `readOnly: true` 的 8 项带参数定向查询（`compatible_locations`、`tip_status`、`channel_temp`、`temp_query`、`heater_shaker_query`、`heater_shaker_running`、`pcr_methods`、`pcr_status`）同样在 `live_readonly` 模式下开放且不加写锁；所有写控制动作均 fail-closed 拒绝并返回当前模式提示，需显式切换到 `live` 后启用。
 
 ## 外挂板实机部署（`live` 模式）
 

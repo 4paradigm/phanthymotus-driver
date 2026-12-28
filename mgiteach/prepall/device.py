@@ -27,6 +27,7 @@ from schemas import (
     _require_str,
     as_bool,
     build_sensor_snapshot,
+    build_shared_config_schema,
     validate_area_location,
     validate_aspirate,
     validate_dispense,
@@ -177,17 +178,53 @@ class ISWClient:
 class ISWDevice:
     """Live MGI PrepALL P8 backend over ISW V16 HTTP API with ACP async execution."""
 
-    def __init__(self, client: ISWClient | None, *, readonly: bool, acp_callback=None):
+    def __init__(
+        self,
+        client: ISWClient | None,
+        *,
+        readonly: bool = True,
+        acp_callback=None,
+        timeout_s: float = 5.0,
+        control_timeout_s: float = 120.0,
+    ):
         self.client = client
         self.readonly = readonly
         self.mode = "live_readonly" if readonly else "live"
+        self._timeout_s = client.timeout if client is not None else float(timeout_s)
+        self._control_timeout_s = client.control_timeout if client is not None else float(control_timeout_s)
         self.lock = threading.Lock()
+        self._cfg_lock = threading.Lock()
         self._acp_callback = acp_callback or _acp_complete
         self._events_lock = threading.Lock()
         self._response_events: dict[str, threading.Event] = {}
 
     def is_configured(self) -> bool:
-        return self.client is not None
+        with self._cfg_lock:
+            return self.client is not None
+
+    def reconfigure(self, *, isw_url=None, mode=None) -> dict:
+        """Hot-update shared ISW URL and/or operating mode for all 11 cards."""
+        new_url = None if isw_url is None else str(isw_url).strip()
+        new_mode = None if mode is None else str(mode).strip()
+        if new_mode == "":
+            new_mode = None
+        if new_mode is not None and new_mode not in ("live_readonly", "live"):
+            raise ValueError("mode 必须为 live_readonly 或 live")
+        new_client = ISWClient(new_url, self._timeout_s, control_timeout=self._control_timeout_s) if new_url else None
+        with self._cfg_lock:
+            if new_client is not None and self.lock.locked():
+                raise ValueError("设备动作正在执行，无法切换 ISW 地址")
+            if new_client is not None:
+                self.client = new_client
+            if new_mode is not None:
+                self.readonly = new_mode == "live_readonly"
+                self.mode = new_mode
+            return {
+                "status": "ok",
+                "adapter_ok": self.client is not None,
+                "mode": self.mode,
+                "isw_url": self.client.base_url if self.client is not None else "",
+            }
 
     def is_busy(self) -> bool:
         return self.lock.locked()
@@ -778,9 +815,13 @@ class PrepALLCard:
         self.async_actions = list(spec.get("async_actions", []))
         self.hooks = spec.get("hooks")
         self.backend = backend
-        self.mode = mode
+        self._initial_mode = mode
         self.acp_timeout = acp_timeout
         self._stopped = False
+
+    @property
+    def mode(self) -> str:
+        return getattr(self.backend, "mode", self._initial_mode)
 
     def start(self) -> None:
         self._stopped = False
@@ -814,6 +855,8 @@ class PrepALLCard:
                 schema["x-hooks"] = dict(self.hooks)
         mode_label = {"live_readonly": "ISW read-only", "live": "ISW live"}[self.mode]
         definition = tool(self.name, self.kind, f"PrepALL {self.label} ({mode_label})", schema)
+        if self.name == "device":
+            definition["configSchema"] = build_shared_config_schema()
         if self.kind == "sensor":
             definition["annotations"] = {"readOnlyHint": True}
         return definition
@@ -823,6 +866,13 @@ class PrepALLCard:
         busy = bool(callable(busy_fn) and busy_fn())
         configured_fn = getattr(self.backend, "is_configured", None)
         configured = True if not callable(configured_fn) else bool(configured_fn())
+        if action == "config":
+            if self.name != "device":
+                return {
+                    "state": "unsupported",
+                    "message": f"action='config' is only supported on device, not {self.name}",
+                }
+            return self.backend.reconfigure(isw_url=args.get("isw_url"), mode=args.get("mode"))
         if action == "start":
             self._stopped = False
             if not configured:
@@ -900,6 +950,11 @@ def build_plugins(config: dict) -> list[PrepALLCard]:
             file=sys.stderr,
             flush=True,
         )
-    backend = ISWDevice(client, readonly=mode == "live_readonly")
+    backend = ISWDevice(
+        client,
+        readonly=mode == "live_readonly",
+        timeout_s=timeout_s,
+        control_timeout_s=control_timeout_s,
+    )
     acp_timeout = int(control_timeout_s) + int(timeout_s) + 30
     return [PrepALLCard(name, spec, backend, mode, acp_timeout=acp_timeout) for name, spec in CARD_SPECS.items()]
