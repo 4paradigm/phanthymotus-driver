@@ -15,8 +15,9 @@ from rokae.helios import relative_move_worker as motion
 class Health:
     """Classify each complete SDK sample once, before publishing its receipt time."""
 
-    def __init__(self):
-        self.faults = motion.Exceptions()
+    def __init__(self, resting=None):
+        self.faults = motion.Exceptions(resting)
+        self.saw_level_zero = False
         self.latest = (0., None)
         self.seen = threading.Event()
 
@@ -25,6 +26,7 @@ class Health:
         level, codes, _ = self.faults.state
         state = None
         if level == 0:
+            self.saw_level_zero = True
             state = "ready"
         # The scheduler heartbeat alone is not evidence of motor wake-up.
         elif codes & (motion.WAKE_CODES - {(116, 1)}) and self.faults.blocked(waking=True) is None:
@@ -74,15 +76,24 @@ def drive(nav, channel, cancel, health, max_v, max_w):
 
 
 def run(nav, channel, cancel, health, max_v, max_w):
-    attempted = granted = False
+    attempted = granted = uncertain = False
 
     def acquire():
-        nonlocal attempted, granted
+        nonlocal attempted, granted, uncertain
         # Recheck the parent session, feedback and fault stream on every try.
         if not health() or not request(channel, "admit") or cancel.is_set() or not health():
             raise motion.Stopped
         attempted = True
-        granted = bool(nav.set_third_speed_ctrl())
+        # Only an explicit refusal permits a wake retry. An exception may
+        # follow a successful bind, so clean up on this client without driving.
+        try:
+            reply = nav.set_third_speed_ctrl()
+        except Exception:  # noqa: BLE001 - the vendor binding has no common RPC exception type
+            reply = None
+        if type(reply) is not bool:
+            uncertain = True
+            raise motion.Stopped
+        granted = reply
         if not granted and health() != "waking":
             raise motion.Stopped  # A generic refusal is not permission to retry.
         return granted
@@ -91,11 +102,12 @@ def run(nav, channel, cancel, health, max_v, max_w):
         motion.acquire_control(acquire, cancel, sleep=cancel.wait)
     except (motion.Stopped, TimeoutError):
         pass
-    if not granted:
+    if not granted and not uncertain:
+        # No grant and no lost reply. Do not brake another controller.
         return ("control_refused" if attempted else "not_admitted"), None, None
     zeroed = released = False
     try:
-        reason = drive(nav, channel, cancel, health, max_v, max_w)
+        reason = "acquire_error" if uncertain else drive(nav, channel, cancel, health, max_v, max_w)
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
         reason = type(exc).__name__
     finally:
@@ -125,11 +137,14 @@ def main(fd, host, port, max_v, max_w):
     config.ip, config.port = host, int(port)
     config.connect_timeout_ms, config.call_timeout_ms = 1000, 100
     if not rpc.init_client(config) or not nav.has_nav_dev() or not exception.has_exception_dev():
-        return "sdk_unavailable", None, None
-    health = Health()
+        return "sdk_unavailable", None, None, None
+    health = Health(motion.carried_resting())
     exception.exception_state(health.observe)
     health.seen.wait(1)
-    return run(nav, channel, cancel, health, float(max_v), float(max_w))
+    result = run(nav, channel, cancel, health, float(max_v), float(max_w))
+    # Never pass a previous worker's notices on as a new observation.
+    resting = health.faults.resting() if health.saw_level_zero else None
+    return (*result, resting)
 
 
 if __name__ == "__main__":
@@ -139,7 +154,10 @@ if __name__ == "__main__":
             motion.LOG_NAME = "base_servo"
             os._exit(motion.serve(host, port, 15, result_fd, "stop_only", None))
         outcome = main(*sys.argv[1:-1])
-        os.write(int(sys.argv[-1]), json.dumps(outcome).encode())
+        data = json.dumps(outcome).encode()
+        if len(data) > 512:  # Keep the stop evidence in a single small pipe write.
+            data = json.dumps((*outcome[:3], None)).encode()
+        os.write(int(sys.argv[-1]), data)
     except Exception as exc:  # noqa: BLE001 - never hang in SDK teardown
         print(type(exc).__name__, file=sys.stderr, flush=True)
         os._exit(1)  # No final report means unconfirmed, even if the SDK may have stopped.

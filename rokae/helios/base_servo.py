@@ -25,6 +25,7 @@ from .relative_move_worker import (
     AT_REST_S,
     FRESH_S,
     LINEAR_ACCEL,
+    RESTING_ENV,
 )
 
 ZERO = (0.,) * 6
@@ -147,6 +148,7 @@ class HeliosBaseServo:
         self.lock = threading.RLock()
         self.node = self.sub = self.thread = None
         self.cancel = threading.Event()
+        self.resting = None
         self.want_idle = True
         self.state, self.topic, self.dry = "idle", TOPIC, True
         self.writes = 0
@@ -256,7 +258,8 @@ class HeliosBaseServo:
 
     def _check_target(self, frame):
         # No extensions on this input: in particular, never execute a preview
-        # or a differently routed stream. Navi echoes our negotiated descriptor.
+        # or a differently routed stream. Navi echoes our descriptor only every
+        # 50 commands. Check it when present, including after a resume.
         if (frame.keys() - NAVI_FIELDS or frame.get("source") != "mcp__actucore__navi"
                 or frame.get("control_interface", self.raw) != self.raw):
             raise ValueError("expected negotiated Navi base command")
@@ -507,8 +510,7 @@ class HeliosBaseServo:
 
     def _begin(self, topic, dry):
         session = threading.Event()
-        if not dry:
-            self.relative.reserve_servo(session)
+        self.resting = None if dry else self.relative.reserve_servo(session)
         previous = self.topic, self.dry, self.last_seq
         self.topic, self.dry = topic, dry
         if self.state == "idle":
@@ -536,13 +538,14 @@ class HeliosBaseServo:
             raise
 
     def _run(self):
+        resting = None
         try:
             if self.dry:
                 while not self.cancel.wait(0.01):
                     with self.lock:
                         self._tick()
             else:
-                self._live()
+                resting = self._live()
         except Exception as exc:  # noqa: BLE001 - fail closed at the thread boundary
             with self.lock:
                 self.fault = "stop_unconfirmed" if self.confirmed is False else type(exc).__name__
@@ -551,7 +554,7 @@ class HeliosBaseServo:
                 self.cancel.set()
                 self._hold()
                 if not self.dry and self.confirmed is not False:
-                    self.relative.release_servo(self.cancel)
+                    self.relative.release_servo(self.cancel, resting)
                 if self.confirmed is False or self.fault:
                     self.state = "error"
                 else:
@@ -589,7 +592,7 @@ class HeliosBaseServo:
                 os.set_blocking(result_r, False)
                 data = results.read(512)
         with self.lock:
-            reason, zeroed, released = json.loads(data) if data else fallback
+            reason, zeroed, released, resting = json.loads(data) if data else (*fallback, None)
             if reason == "not_admitted" and not self.cancel.is_set():
                 self.fault = "preflight_refused"
             self.cancel.set()
@@ -600,7 +603,7 @@ class HeliosBaseServo:
                 self.confirmed = None  # The worker exited before calling the acquire API.
                 return
             if reason == "control_refused":
-                # Refusal and timeout can look alike. Do not brake another owner or unlock.
+                # An explicit refusal never authorizes braking another owner.
                 self.fault = reason
                 return
             if reason != "stopped":
@@ -618,6 +621,8 @@ class HeliosBaseServo:
             self.confirmed = quiet
             if not self.confirmed:
                 self.fault = "stop_unconfirmed"
+            elif not self.fault:
+                return resting
 
     def _spawn(self, child, result_fd):
         caps = self.raw["limits"]["upper"]
@@ -629,7 +634,8 @@ class HeliosBaseServo:
             args.extend([str(child.fileno()), self.host, self.port, str(caps[0]), str(caps[5]), str(result_fd)])
             fds = (child.fileno(), result_fd)
         return subprocess.Popen(args, pass_fds=fds, env={
-            **os.environ, "PYTHONPATH": os.pathsep.join(("/opt/vmr-sdk/lib", str(DRIVER_ROOT))),
+            **os.environ, RESTING_ENV: json.dumps(self.resting if child is not None else None),
+            "PYTHONPATH": os.pathsep.join(("/opt/vmr-sdk/lib", str(DRIVER_ROOT))),
             "LD_LIBRARY_PATH": "/opt/vmr-sdk/lib"})
 
     def _exchange(self, channel, proc):

@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+from collections import deque
 from pathlib import Path
 from uuid import uuid4
 
@@ -98,11 +99,16 @@ class HeliosRelativeMove:
         self._responses = {}
         self._peers = ()
         self._servo_cancel = None
+        self._servo_notices = deque(maxlen=1)
 
     @staticmethod
     def share_base(*cards):
+        # A single handoff for the next servo admission on this base. Never
+        # union notices across workers or change either move card's own cache.
+        notices = deque(maxlen=1)
         for card in cards:
             card._peers = tuple(other for other in cards if other is not card)
+            card._servo_notices = notices
 
     def busy(self):
         with self._lock:
@@ -116,10 +122,12 @@ class HeliosRelativeMove:
                     or self._proc is not None or self._stop_fault is not None or self._base_taken()):
                 raise ValueError("base busy or stop unconfirmed")
             self._servo_cancel = cancel
+            return self._servo_notices.pop() if self._servo_notices else None
 
-    def release_servo(self, cancel):
+    def release_servo(self, cancel, resting=None):
         with HeliosRelativeMove._base_lock, self._lock:
             if self._servo_cancel is cancel:
+                self._servo_notices.append(resting)
                 self._servo_cancel = None
 
     def _interrupt_servo(self):
@@ -307,6 +315,9 @@ class HeliosRelativeMove:
             # Publish the confirmation BEFORE clearing _proc. A simultaneous stop sees either
             # the pending event or this retained result; process exit alone is never sufficient.
             self._stop_fault = None if result.get("stop_confirmed") is True else result
+            # Still holding the worker reservation. An empty or failed report
+            # supersedes the older handoff just as a new level-zero sample does.
+            self._servo_notices.append(resting if self._stop_fault is None and status != "error" else None)
             done, outcome = self._outcomes.pop(proc)
             outcome[:] = [status, result]
             if self._proc is proc:

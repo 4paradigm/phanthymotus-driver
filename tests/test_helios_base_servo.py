@@ -363,17 +363,65 @@ def test_wake_window_expires_and_is_not_reset_by_zero_frames(clock, moving, monk
     assert nav.calls == ["acquire", (0., 0.), (0., 0.), "release"]
 
 
-def test_timeout_during_wake_never_retries_or_writes(monkeypatch):
+@pytest.mark.parametrize("error", [TimeoutError, RuntimeError, OSError, ValueError])
+@pytest.mark.parametrize("state", ["waking", "ready"])
+def test_uncertain_acquire_only_attempts_zero_and_release(monkeypatch, error, state):
     nav = Nav()
 
-    def timeout():
-        nav.calls.append("timeout")
+    def fail():
+        nav.calls.append("acquire")
+        raise error
+
+    nav.set_third_speed_ctrl = fail
+    monkeypatch.setattr(worker, "request", lambda _, name: name == "admit")
+    result = worker.run(nav, None, threading.Event(), lambda: state, .1, .25)
+    assert result == ("acquire_error", True, True)
+    assert nav.calls == ["acquire", (0., 0.), "release"]
+
+
+def test_timeout_before_acquire_never_touches_chassis(monkeypatch):
+    def timeout(*args):
         raise TimeoutError
 
-    nav.set_third_speed_ctrl = timeout
+    nav = Nav()
+    monkeypatch.setattr(worker, "request", timeout)
+    assert worker.run(nav, None, threading.Event(), lambda: "ready", .1, .25)[0] == "not_admitted"
+    assert not nav.calls
+
+
+def test_ambiguous_reply_attempts_release_even_if_zero_raises(monkeypatch):
+    nav = Nav()
+    nav.set_third_speed_ctrl = lambda: None
+
+    def fail(cmd):
+        assert cmd.linear.x == cmd.angular.z == 0.
+        nav.calls.append("zero")
+        raise RuntimeError("zero RPC failed")
+
+    nav.send_third_expected_speed = fail
     monkeypatch.setattr(worker, "request", lambda *_: True)
-    assert worker.run(nav, None, threading.Event(), lambda: "waking", .1, .25)[0] == "control_refused"
-    assert nav.calls == ["timeout"]
+    with pytest.raises(RuntimeError, match="zero RPC failed"):
+        worker.run(nav, None, threading.Event(), lambda: "ready", .1, .25)
+    assert nav.calls == ["zero", "release"]
+
+
+def test_handoff_needs_fresh_motor_wake_and_yields_to_new_level_zero(clock):
+    health = worker.Health([(311, 1)])
+
+    def observe(level, codes):
+        notices = [SimpleNamespace(exception_moudle=m, exception_code=c) for m, c in codes]
+        health.observe(SimpleNamespace(robot_exception=level, exceptions=notices))
+        return health()
+
+    assert health() is None
+    assert observe(1, [(311, 1), (116, 1)]) is None
+    assert observe(1, [(2, 2), (311, 1)]) == "waking"
+    time.sleep(.31)
+    assert health() is None
+    assert observe(1, [(2, 2), (311, 1), (122, 2)]) is None
+    assert observe(2, [(2, 2), (311, 1)]) is None
+    assert observe(0, []) == "ready"
+    assert observe(1, [(2, 2), (311, 1)]) is None
 
 
 @pytest.mark.parametrize("exit_code,reason", [(None, "worker_startup_timeout"), (1, "worker_startup_failed")])
@@ -417,7 +465,8 @@ def retry_stop(card, monkeypatch):
 
 @pytest.mark.parametrize("failure", ["none", "release", "stream", "feedback", "no_ack",
                                      "arrived", "unsettled", "denied", "late_reply", "late_no_ack",
-                                     "wake", "cancel_wake", "drift_wake"])
+                                     "wake", "cancel_wake", "drift_wake", "timed_wake", "relative_wake",
+                                     "acquire_error", "acquire_timeout", "acquire_no_zero", "acquire_no_release"])
 def test_sdk_process_with_fake_vendor_modules(tmp_path, monkeypatch, failure):
     """Exercise the shipped worker script, fd passing, stop and ownership, without a network."""
     import subprocess
@@ -453,6 +502,8 @@ def exception_state(cb):
     def report():
         while True:
             codes = [SimpleNamespace(exception_moudle=2, exception_code=2)] if {waking} else []
+            if {failure in ('relative_wake', 'timed_wake')}:
+                codes.append(SimpleNamespace(exception_moudle=311, exception_code=1))
             cb(SimpleNamespace(robot_exception=int(bool(codes)), exceptions=codes))
             time.sleep(.01)
     threading.Thread(target=report,daemon=True).start()
@@ -468,15 +519,17 @@ def set_third_speed_ctrl():
     global attempts
     attempts += 1
     record("acquire")
+    if {failure == 'acquire_timeout'}: raise TimeoutError
+    if {failure.startswith('acquire_')}: raise RuntimeError
     return {failure != 'denied'} and attempts > {int(waking)}
 def send_third_expected_speed(cmd):
     record("drive" if cmd.linear.x or cmd.angular.z else "zero")
-    return True
+    return {failure != 'acquire_no_zero'}
 def close_third_speed_ctrl():
     record("release")
     if not attempts and {failure == 'no_ack'}: return True
     if {failure in ('no_ack', 'late_no_ack')}: raise RuntimeError("lost reply")
-    return {failure != 'release'}
+    return {failure not in ('release', 'acquire_no_release')}
 """)
     original = subprocess.Popen
     processes = []
@@ -494,6 +547,9 @@ def close_third_speed_ctrl():
         monkeypatch.setattr(servo, "stationary", lambda read, **kw: True)
     card = make(LIVE)
     drive = timed_peer(card)
+    monkeypatch.setenv(worker.motion.RESTING_ENV, "[[122, 2]]")
+    if failure in ("timed_wake", "relative_wake"):
+        report_move(drive if failure == "timed_wake" else card.relative, [[311, 1]])
     start = card.dispatch("start", {"dry_run": False, "confirm_motion": True})
     assert start["state"] == "loading"
     try:
@@ -505,6 +561,20 @@ def close_third_speed_ctrl():
             if failure == "drift_wake":
                 card.read = lambda: dict(sample(), position=[.02, 0, None])
         wait_for(lambda: card.state != "loading")
+        if failure.startswith("acquire_"):
+            wait_for(lambda: not card.thread.is_alive())
+            info = card.dispatch("info", {})
+            assert log.read_text().splitlines() == ["acquire", "zero", "release"]
+            assert info["state"] == "error" and not info["acknowledged_writes"]
+            assert info["zero_accepted"] == (failure != "acquire_no_zero")
+            assert info["released"] == (failure != "acquire_no_release")
+            if failure.startswith("acquire_no_"):
+                assert info["error"] == "stop_unconfirmed" and card.relative.busy()
+                assert card.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
+            else:
+                assert info["error"] == "acquire_error" and info["stop_confirmed"]
+                assert not card.relative.busy()
+            return
         if failure in ("denied", "cancel_wake", "drift_wake"):
             wait_for(lambda: not card.thread.is_alive())
             assert log.read_text().splitlines() == ["acquire"]
@@ -604,6 +674,9 @@ def close_third_speed_ctrl():
             else:
                 assert info["state"] == "paused"
                 assert card.dispatch("resume", {})["state"] == "error"
+                next_session = threading.Event()
+                assert card.relative.reserve_servo(next_session) == (None if waking else [])
+                card.relative.release_servo(next_session)
     finally:
         if card.confirmed is False and card.state == "error":
             with pytest.raises(RuntimeError, match="unconfirmed"):
@@ -757,6 +830,43 @@ def timed_peer(card):
     return drive
 
 
+def report_move(owner, notices, confirmed=True):
+    import io
+
+    class Finished:
+        def wait(self, timeout):
+            return 0
+
+    proc = Finished()
+    owner._proc = proc
+    owner._outcomes[proc] = threading.Event(), [None, None]
+    report = {"status": "completed" if confirmed else "error", "resting_codes": notices,
+              "result": {"stop_confirmed": confirmed}}
+    owner._wait(proc, io.StringIO(json.dumps(report)), None, 1)
+
+
+@pytest.mark.parametrize("latest", [None, [], [[4, 1]]])
+def test_servo_only_uses_latest_base_notices(latest):
+    card = make(LIVE)
+    drive = timed_peer(card)
+    report_move(card.relative, [[311, 1]])
+    report_move(drive, latest)
+    assert card.relative.reserve_servo(card.cancel) == latest
+    card.relative.release_servo(card.cancel)
+    assert card.relative.reserve_servo(threading.Event()) is None
+
+
+def test_failed_stop_never_supplies_wake_exceptions():
+    card = make(LIVE)
+    drive = timed_peer(card)
+    report_move(card.relative, [[311, 1]])
+    report_move(drive, [[4, 1]], confirmed=False)
+    with pytest.raises(ValueError):
+        card.relative.reserve_servo(card.cancel)
+    report_move(drive, None)
+    assert card.relative.reserve_servo(card.cancel) is None
+
+
 @pytest.mark.parametrize("block", ["_proc", "_stopping", "_stops_pending", "_stop_fault"])
 def test_timed_motion_or_unconfirmed_stop_refuses_servo(block):
     card = make(LIVE)
@@ -816,6 +926,37 @@ def test_misdirected_or_preview_frames_never_drive(clock, bad):
     card = active()
     card._receive(frame(**bad), card.cancel)
     assert card.output == servo.ZERO and card.rejected == 1
+
+
+def test_periodic_echo_mismatch_cannot_extend_lease(clock):
+    card = active()
+    card._receive(frame(49), card.cancel)
+    deadline = card.deadline
+    changed = dict(card.raw, rate=dict(card.raw["rate"], watchdog_ms=300))
+    time.sleep(.10)
+    card._receive(frame(50, control_interface=changed), card.cancel)
+    assert card.rejected == 1 and card.last_seq == 49 and card.deadline == deadline
+    time.sleep(.11)
+    card._tick()
+    assert card.output == servo.ZERO
+
+
+@pytest.mark.parametrize("gap_ms", [199, 200, 201])
+def test_one_dropped_frame_never_extends_or_restarts_motion(clock, gap_ms):
+    card = active()
+    card.dry = False
+    card._receive(frame(), card.cancel)
+    deadline = card.deadline
+    time.sleep(.1)
+    card._receive(frame(2, obs_stamp_ms=int(time.time() * 1000) - 450), card.cancel)
+    assert card.deadline == deadline and card.obs_drops == 1
+    clock[0] = deadline + (gap_ms - 200) / 1000
+    card._receive(frame(3), card.cancel)
+    if gap_ms < 200:
+        assert not card.cancel.is_set() and card.last_seq == 3
+    else:
+        assert card.cancel.is_set() and card.output == servo.ZERO and card.fault == "command_expired"
+        assert card.last_seq == 1
 
 
 def test_negotiated_echo_and_resume_sequence_floor(clock):
