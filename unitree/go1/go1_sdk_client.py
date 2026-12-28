@@ -227,8 +227,9 @@ class Go1HighSdkClient:
         self._udp = None
         try:
             self._open_udp()
+            if self._reconnect_fail_logged:
+                print(f"[Go1HighSdk] UDP reconnected → {self._target_ip}:{self._target_port}", flush=True)
             self._reconnect_fail_logged = False
-            print(f"[Go1HighSdk] UDP reconnected → {self._target_ip}:{self._target_port}", flush=True)
             return True
         except Exception as e:  # noqa: BLE001
             self._udp = None

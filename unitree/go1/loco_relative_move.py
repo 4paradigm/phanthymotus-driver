@@ -296,9 +296,6 @@ class LocoRelativeMovePlugin:
     def busy(self) -> bool:
         return self.active is not None
 
-    def register_peers(self, peers: list) -> None:
-        self._peers = [p for p in peers if p is not None and p is not self]
-
     def _busy_peer_name(self) -> str:
         for peer in self._peers:
             checker = getattr(peer, "is_busy", None)
@@ -693,10 +690,6 @@ class LocoRelativeMovePlugin:
             "timestamp_ms": int(time.time() * 1000),
         }
 
-    def cancel_and_stop(self) -> dict:
-        with self.handoff_lock:
-            return self._cancel_and_stop()
-
     def _cancel_and_stop(self, *, peer_stop_acknowledged_at: float | None = None) -> dict:
         # Signal cancellation immediately without waiting for an in-flight RPC holding command_lock.
         active_job = self.active
@@ -918,6 +911,8 @@ class LocoRelativeMovePlugin:
                         error=dict(controller.error),
                         done=done,
                     )
+                    if job["cancel"].is_set():
+                        break
                     ret = self._send_command(*velocity)
                     tick["send_ret"] = ret
                     last_velocity = velocity

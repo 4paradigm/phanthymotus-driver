@@ -242,6 +242,16 @@ class TestRelativeController(unittest.TestCase):
                 self.assertLessEqual(controller.error['position_error_m'], RelativeController.POSITION_TOLERANCE)
                 self.assertLessEqual(abs(controller.error['angle_error_deg']), math.degrees(RelativeController.ANGLE_TOLERANCE))
 
+    def test_pure_rotation_completes_in_rotate_phase_when_position_in_tolerance(self):
+        controller = RelativeController(pose(), dict(x=0, y=0, yaw=math.pi / 2), .3, .5, 0)
+        self.assertEqual(controller.phase, 'rotate')
+        self.assertEqual(controller.step(pose(x=.02, y=-.02, yaw=math.pi / 2, now=.1), .1), ((0., 0., 0.), False))
+        # Frozen odom_stamp must not settle even as loop time advances.
+        self.assertEqual(controller.step(pose(x=.02, y=-.02, yaw=math.pi / 2, now=.1), .9), ((0., 0., 0.), False))
+        # Advancing odom_stamp completes directly in rotate without bouncing to translate.
+        self.assertEqual(controller.step(pose(x=.02, y=-.02, yaw=math.pi / 2, now=.7), .7), ((0., 0., 0.), True))
+        self.assertEqual(controller.phase, 'rotate')
+
     def test_pure_rotation_corrects_position_drift(self):
         initial = pose()
         controller = RelativeController(initial, dict(x=0, y=0, yaw=math.pi/2), .3, .5, 0)
