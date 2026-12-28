@@ -1,4 +1,5 @@
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ def card():
     native.feedback = dict(Status=0, ErrorCode=0, Value=0)
     native.basic = dict(HES=0, ControlUsageMode=1, Version="PRO", MotionState=17, Charge=0, Sleep=0)
     native.location = 0
+    native.x = 0.0
     native.calls = []
 
     def request(kind, cmd, items=None):
@@ -31,13 +33,15 @@ def card():
     def report(kind, cmd):
         items = ({"BasicStatus": native.basic} if cmd == 6 else {
             "NavStatus": native.feedback, "LocationStatus": {
-                "Location": native.location, "PosX": 0.0, "PosY": 0.0, "Yaw": 0.0}})
+                "Location": native.location, "PosX": native.x, "PosY": 0.0, "Yaw": 0.0}})
         return time.monotonic(), {"PatrolDevice": {"Type": kind, "Command": cmd, "Items": items}}
 
     native.submit_patrol_goal.side_effect = lambda items: request(1003, 1, items) and 42
     native.request.side_effect = request
     native.report.side_effect = report
-    return PatrolTask(SimpleNamespace(native=native, check_patrol_motion=Mock()), "test")
+    nodes = SimpleNamespace(native=native, check_patrol_motion=Mock(), lock=threading.Lock(),
+                            values={"motion_info": {"data": dict(vel_x=0, vel_y=0, vel_yaw=0)}})
+    return PatrolTask(nodes, "test")
 
 
 def test_sequence(card):
@@ -230,4 +234,110 @@ def test_canvas_run_patrol(card):
 def test_invalid_canvas_route_never_moves(card, raw):
     with pytest.raises(ValueError, match="waypoints_json"):
         card.dispatch("run_patrol", {"waypoints_json": raw})
+    assert not card.nodes.native.calls
+
+
+def mark_pair(card):
+    n = card.nodes.native
+    n.basic["ControlUsageMode"] = 0
+    card.dispatch("mark_here", {})
+    n.x = 1.0
+    card.dispatch("mark_here", {})
+    n.basic["ControlUsageMode"] = 1
+
+
+def test_canvas_mark_without_motion(card):
+    schema = card.get_tool()["inputSchema"]
+    assert schema["x-action-params"]["mark_here"]["params"] == []
+    assert schema["x-action-params"]["run_marked"]["params"] == ["route_mode", "same_map"]
+    mark_pair(card)
+    marks = card.dispatch("status", {})["marks"]
+    assert [m["name"] for m in marks] == ["A", "B"]
+    marks.clear()
+    assert len(card.dispatch("undo_mark", {})["marks"]) == 1
+    assert card.dispatch("clear_marks", {})["marks"] == []
+    assert not card.nodes.native.calls
+
+
+def test_round_trip_from_a(card):
+    mark_pair(card)
+    n = card.nodes.native
+    n.x = 0.0
+    result = card.dispatch("run_marked", dict(route_mode="round_trip", same_map="confirmed"))
+    assert result["route_names"] == ["B", "A"]
+    for i in range(2):
+        n.feedback = dict(Status=3, ErrorCode=0)
+        card.tick()
+        n.feedback = dict(Status=0, ErrorCode=0x2300)
+        card.tick()
+    assert card.report["state"] == "completed"
+    goals = [p for k, _, p in n.calls if k == 1003]
+    assert [g["PosX"] for g in goals] == [1, 0]
+    assert all(g["Speed"] == 1 and g["ObsMode"] == 0 for g in goals)
+
+
+def test_one_way_from_last_mark_and_busy(card):
+    mark_pair(card)
+    r = card.dispatch("run_marked", dict(route_mode="one_way", same_map="confirmed"))
+    assert r["route_names"] == ["A", "B"]
+    for action in ("clear_marks", "mark_here", "undo_mark", "run_marked"):
+        with pytest.raises(ValueError):
+            card.dispatch(action, {})
+    card.dispatch("pause", {})
+    with pytest.raises(ValueError):
+        card.dispatch("clear_marks", {})
+    assert len(card.dispatch("cancel", {})["marks"]) == 2
+
+
+@pytest.mark.parametrize("fault", ["stale", "lost", "moving", "estop", "busy", "duplicate"])
+def test_bad_mark_is_read_only(card, fault):
+    n = card.nodes.native
+    card.dispatch("mark_here", {})
+    if fault != "duplicate":
+        n.x = 1.0
+    if fault == "stale":
+        n.report.side_effect = lambda *_: (None, None)
+    elif fault == "lost":
+        n.location = 1
+    elif fault == "moving":
+        card.nodes.values["motion_info"]["data"]["vel_x"] = 0.4
+    elif fault == "estop":
+        n.basic["HES"] = 1
+    elif fault == "busy":
+        n.feedback["Status"] = 3
+    with pytest.raises(ValueError):
+        card.dispatch("mark_here", {})
+    assert len(card.dispatch("status", {})["marks"]) == 1
+    assert not n.calls
+
+
+def test_marked_run_requires_confirmation_and_valid_mode(card):
+    mark_pair(card)
+    for args in ({}, {"route_mode": "one_way"}, {"route_mode": "bad", "same_map": "confirmed"}):
+        with pytest.raises(ValueError):
+            card.dispatch("run_marked", args)
+    assert not card.nodes.native.calls
+
+
+def test_canvas_mark_labels_and_three_point_return(card):
+    props = card.get_tool()["inputSchema"]["properties"]
+    for key in ("action", "route_mode", "same_map"):
+        assert [x["const"] for x in props[key]["oneOf"]] == props[key]["enum"]
+    mark_pair(card)
+    card.nodes.native.x = 2
+    card.dispatch("mark_here", {})
+    result = card.dispatch("run_marked", dict(route_mode="round_trip", same_map="confirmed"))
+    assert result["route_names"] == ["A", "B", "C", "B", "A"]
+
+
+def test_no_motion_with_one_mark_or_in_normal_mode(card):
+    args = dict(route_mode="round_trip", same_map="confirmed")
+    card.dispatch("mark_here", {})
+    with pytest.raises(ValueError, match="two_marks"):
+        card.dispatch("run_marked", args)
+    card.nodes.native.x = 1
+    card.dispatch("mark_here", {})
+    card.nodes.native.basic["ControlUsageMode"] = 0
+    with pytest.raises(ValueError, match="navigation_mode"):
+        card.dispatch("run_marked", args)
     assert not card.nodes.native.calls

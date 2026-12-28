@@ -53,13 +53,17 @@ class PatrolTask:
         self.publisher = None
         self.interrupt = threading.Event()
         self.active = False
-        self.sent_at = None
+        self.marks = []
         self.report = dict(state="idle", index=None, results=[], reason=None)
 
     def get_tool(self):
         # Canvas hides lifecycle actions and submits text inputs as strings.
         actions = {
             "status": ([], "读取任务状态"),
+            "mark_here": ([], "遥控到目标位置，停稳后记录当前点"),
+            "undo_mark": ([], "撤销最后一个标点"),
+            "clear_marks": ([], "清空本次标点"),
+            "run_marked": (["route_mode", "same_map"], "按标点开始低速巡检，立即移动"),
             "run_patrol": (["waypoints_json"], "开始巡检，执行后立即移动"),
             "pause": ([], "取消当前目标并保留进度"),
             "resume": ([], "重新下发当前点"),
@@ -67,11 +71,25 @@ class PatrolTask:
             "start": (["waypoints"], "通过 MCP 数组顺序执行航点"),
         }
         schema = action_schema(actions, {
+            "route_mode": {"type": "string", "enum": ["one_way", "round_trip"],
+                           "description": "one_way 按顺序，round_trip 按原顺序到终点再逆序返回"},
+            "same_map": {"type": "string", "enum": ["check_map", "confirmed"],
+                         "description": "核对所有点与当前地图一致、路径安全后选择 confirmed，执行即移动"},
             "waypoints_json": {"type": "string", "description": "粘贴航点 JSON 数组，每点必填 x、y、yaw。执行后立即移动。"},
             "waypoints": {"type": "array", "minItems": 1,
                           "items": {"type": "object", "required": ["x", "y", "yaw"],
                                     "additionalProperties": False, "properties": FIELDS}},
         })
+        labels = {
+            "status": "查看状态与标点", "mark_here": "记录当前位置", "undo_mark": "撤销最后一点",
+            "clear_marks": "清空标点", "run_marked": "按标点巡检", "run_patrol": "JSON 巡检",
+            "pause": "暂停", "resume": "继续", "cancel": "终止巡检", "start": "开始",
+            "one_way": "单程", "round_trip": "往返", "check_map": "请先核对地图与路径",
+            "confirmed": "已确认同一地图且路径安全",
+        }
+        for key in ("action", "route_mode", "same_map"):
+            prop = schema["properties"][key]
+            prop["oneOf"] = [{"const": v, "title": labels[v]} for v in prop["enum"]]
         return tool("patrol_task", "actuator", "M20 Pro 多点顺序巡检，坐标 m，偏航 rad，超时 s",
                     schema, topic_out=[{"topic": self.topic, "format": "data/json"}])
 
@@ -118,14 +136,14 @@ class PatrolTask:
             raise ValueError("invalid_native_push")
         return stamp, body["Items"]
 
-    def guard(self):
+    def guard(self, *, recording=False):
         if self.interrupt.is_set():
             raise ValueError("soft_estop")
         _, items = self.pushed(6)
         basic = items["BasicStatus"]
         if code(basic["HES"]) != 0:
             raise ValueError("hard_estop")
-        if code(basic["ControlUsageMode"]) != 1:
+        if code(basic["ControlUsageMode"]) not in ((0, 1) if recording else (1,)):
             raise ValueError("navigation_mode_required")
         if (basic.get("Version") != "PRO" or code(basic["MotionState"]) != 17
                 or code(basic["Charge"]) != 0 or code(basic["Sleep"]) != 0):
@@ -137,6 +155,57 @@ class PatrolTask:
                 for k in ("PosX", "PosY", "Yaw")):
             raise ValueError("localization")
         self.nodes.check_patrol_motion()
+        return pose, items["NavStatus"]
+
+    def stationary_pose(self, *, recording=False):
+        pose, nav = self.guard(recording=recording)
+        if code(nav["Status"]) not in (0, 4) or code(nav["ErrorCode"]) not in (0, 0x2300, 0x2302):
+            raise ValueError("navigation_unavailable")
+        with self.nodes.lock:
+            motion = self.nodes.values["motion_info"]["data"]
+            velocities = [motion.get(k) for k in ("vel_x", "vel_y", "vel_yaw")]
+        if any(type(v) not in (float, int) or not math.isfinite(v) for v in velocities):
+            raise ValueError("missing_velocity")
+        if math.hypot(*velocities[:2]) > 0.08 or abs(velocities[2]) > 0.1:
+            raise ValueError("stop_before_marking_or_running")
+        return dict(x=pose["PosX"], y=pose["PosY"], yaw=pose["Yaw"])
+
+    @staticmethod
+    def nearby(a, b):
+        return math.hypot(a["x"] - b["x"], a["y"] - b["y"]) < 0.15
+
+    def edit_marks(self, action):
+        if action == "clear_marks":
+            self.marks.clear()
+        elif action == "undo_mark":
+            if not self.marks:
+                raise ValueError("no_marks")
+            self.marks.pop()
+        else:
+            if len(self.marks) >= 26:
+                raise ValueError("mark_limit")
+            point = self.stationary_pose(recording=True)
+            if self.marks and self.nearby(point, self.marks[-1]):
+                raise ValueError("too_close_to_previous_mark")
+            self.marks.append(dict(name=chr(ord("A") + len(self.marks)), **point))
+        self.report["marks"] = list(self.marks)
+        self.publish()
+
+    def marked_route(self, args):
+        if args.get("same_map") != "confirmed":
+            raise ValueError("confirm_same_map_before_running")
+        mode = args.get("route_mode")
+        if mode not in ("one_way", "round_trip"):
+            raise ValueError("invalid_route_mode")
+        if len(self.marks) < 2:
+            raise ValueError("at_least_two_marks_required")
+        here = self.stationary_pose()
+        route = list(self.marks)
+        if mode == "round_trip":
+            route.extend(self.marks[-2::-1])
+        if self.nearby(here, route[0]):
+            route.pop(0)
+        return route
 
     def feedback(self):
         stamp, items = self.pushed(7)
@@ -243,12 +312,21 @@ class PatrolTask:
                         "topic_out": self.get_tool()["topic_out"]}
             if action == "status":
                 return copy.deepcopy(self.report)
+            if action in ("mark_here", "undo_mark", "clear_marks", "run_marked"):
+                if self.active or state in ("running", "paused") or self.done.is_set():
+                    raise ValueError("patrol_busy")
+                if action != "run_marked":
+                    self.edit_marks(action)
+                    return copy.deepcopy(self.report)
+                route = self.marked_route(args)
+                args = {"waypoints": [dict(x=m["x"], y=m["y"], yaw=m["yaw"],
+                                           speed=1, obs_mode=0, nav_mode=1) for m in route]}
             if action in ("cancel", "stop"):
                 if self.active or state == "paused":
                     self.finish("cancelled")
             elif action == "pause" and state == "running":
                 self.finish("paused")
-            elif (action in ("run_patrol", "start") and not self.active and state != "paused") or (
+            elif (action in ("run_patrol", "start", "run_marked") and not self.active and state != "paused") or (
                     action == "resume" and state == "paused"):
                 if action != "resume":
                     field = "waypoints_json" if action == "run_patrol" else "waypoints"
@@ -268,6 +346,10 @@ class PatrolTask:
                         raise ValueError(f"{field}: {exc}") from exc
                     self.interrupt.clear()
                     self.report = dict(index=0, results=[dict(state="pending") for _ in points])
+                    if self.marks:
+                        self.report["marks"] = list(self.marks)
+                    if action == "run_marked":
+                        self.report["route_names"] = [m["name"] for m in route]
                 try:
                     self.send()
                     self.publish()
