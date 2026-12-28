@@ -226,7 +226,8 @@ class AvatarScreenTest(unittest.TestCase):
     def test_settings_redraw_the_screen(self) -> None:
         self.start_on_screen()
         self.assertEqual(self.card.dispatch("config", {
-            "title": "你好", "items": "拿铁 | https://example.com/latte.png | 热\n\n美式",
+            "title": "你好",
+            "items": [{"title": "拿铁", "image_url": "https://example.com/latte.png", "note": "热"}, {"title": "美式"}],
             "mouth_delay_ms": "250", "play_sound": True,
         }), {"status": "ok"})
         scene = self.entry.current_scene
@@ -238,8 +239,16 @@ class AvatarScreenTest(unittest.TestCase):
 
     def test_bad_settings_are_refused_and_change_nothing(self) -> None:
         before = dict(self.card._cfg)
-        too_many = "\n".join(f"item{i}" for i in range(avatar_screen.MAX_ITEMS + 1))
-        for bad in ({"items": "拿铁 | file:///etc/passwd"}, {"items": too_many}, {"mouth_delay_ms": "快"}):
+        too_many = [{"title": f"item{i}"} for i in range(avatar_screen.MAX_ITEMS + 1)]
+        bad_cases = (
+            {"items": [{"image_url": "https://example.com/a.png"}]},
+            {"items": [{"title": "拿铁", "image_url": "file:///etc/passwd"}]},
+            {"items": ["拿铁"]},
+            {"items": "拿铁 | https://example.com/a.png | 热"},
+            {"items": too_many},
+            {"mouth_delay_ms": "快"},
+        )
+        for bad in bad_cases:
             self.assertEqual(self.card.dispatch("config", {"title": "x", **bad})["status"], "error")
         self.assertEqual(self.card._cfg, before)
 
@@ -247,16 +256,22 @@ class AvatarScreenTest(unittest.TestCase):
         self.start_on_screen()
         pad = "a" * 40
         urls = [f"https://cdn.example.com/menu/drinks/2026/item_{i:02d}_{pad}.png" for i in range(40)]
-        raw = "\n".join(f"饮品{i} | {url} | 热" for i, url in enumerate(urls))
-        self.assertGreater(len(raw), 2000)
+        raw = [{"title": f"饮品{i}", "image_url": url, "note": "热"} for i, url in enumerate(urls)]
+        self.assertGreater(len(json.dumps(raw, ensure_ascii=False)), 2000)
         self.assertEqual(self.card.dispatch("config", {"items": raw}), {"status": "ok"})
         items = self.entry.current_scene["items"]
         self.assertEqual(len(items), 40)
         self.assertEqual([item["image_url"] for item in items], urls)
         before = dict(self.card._cfg)
-        over = raw + "\n饮品40 | https://cdn.example.com/extra.png | 冰"
+        over = raw + [{"title": "饮品40", "image_url": "https://cdn.example.com/extra.png", "note": "冰"}]
         self.assertEqual(self.card.dispatch("config", {"items": over})["code"], "bad_items")
         self.assertEqual(self.card._cfg, before)
+
+    def test_config_schema_has_no_textarea(self) -> None:
+        props = self.card.get_tool()["configSchema"]["properties"]
+        self.assertEqual(props["items"]["type"], "array")
+        for prop in props.values():
+            self.assertNotEqual(prop.get("format"), "textarea")
 
     def test_items_need_a_title_and_a_web_picture(self) -> None:
         self.assertEqual(self.card.dispatch("show_item", {"title": "拿铁"})["code"], "card_stopped")

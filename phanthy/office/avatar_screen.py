@@ -45,26 +45,33 @@ _HOOK_EVENTS = {
 }
 _DEFAULTS: dict[str, Any] = {
     "brand": "Phanthy Motus",
-    "title": "你好，\n直接跟我说",
-    "subtitle": "",
-    "items": "",
+    "title": "你好",
+    "subtitle": "直接跟我说",
+    "items": [],
     "mouth_delay_ms": 0,
     "play_sound": False,
 }
 
 
-def parse_items(text: str) -> tuple[list[dict[str, str]], list[str]]:
-    """`名称 | 图片网址 | 小字` per line -> (items, lines that could not be used)."""
+def parse_items(raw: Any) -> tuple[list[dict[str, str]], list[str]]:
+    """List of {title, image_url?, note?} dicts -> (items, entries that could not be used)."""
+    if raw is None:
+        return [], []
+    if not isinstance(raw, list):
+        return [], [json.dumps(raw, ensure_ascii=False)]
     items: list[dict[str, str]] = []
     rejected: list[str] = []
-    for line in str(text or "").splitlines():
-        if not line.strip():
+    for entry in raw:
+        item = {
+            "title": _clean_text(entry.get("title"), 40),
+            "image_url": _clean_text(entry.get("image_url"), 2000),
+            "note": _clean_text(entry.get("note"), 40),
+        } if isinstance(entry, dict) else {}
+        url = item.get("image_url")
+        if not item.get("title") or (url and not _is_safe_http_url(url)) or len(items) >= MAX_ITEMS:
+            rejected.append(json.dumps(entry, ensure_ascii=False))
             continue
-        title, url, note = ([part.strip() for part in line.split("|")] + ["", ""])[:3]
-        if not title or (url and not _is_safe_http_url(url)) or len(items) >= MAX_ITEMS:
-            rejected.append(line.strip())
-            continue
-        items.append({"title": title[:40], "image_url": url, "note": note[:40]})
+        items.append(item)
     return items, rejected
 
 
@@ -217,11 +224,25 @@ class AvatarScreenPlugin:
             "type": "object",
             "properties": {
                 "brand": {"type": "string", "title": "左上角名称", "scope": "shared", "default": _DEFAULTS["brand"]},
-                "title": {"type": "string", "title": "待机大字", "scope": "shared", "format": "textarea",
-                          "default": _DEFAULTS["title"], "description": "没人说话时显示，可以换行"},
-                "subtitle": {"type": "string", "title": "待机小字", "scope": "shared", "default": ""},
-                "items": {"type": "string", "title": "待机展示", "scope": "shared", "format": "textarea", "default": "",
-                          "description": f"每行一个：名称 | 图片网址 | 小字，最多 {MAX_ITEMS} 个，超过 6 个会自动滚动；留空就不显示"},
+                "title": {"type": "string", "title": "待机大字", "scope": "shared",
+                          "default": _DEFAULTS["title"], "description": "没人说话时显示"},
+                "subtitle": {"type": "string", "title": "待机小字", "scope": "shared", "default": _DEFAULTS["subtitle"]},
+                "items": {
+                    "type": "array", "title": "待机展示", "scope": "shared", "default": [],
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string"},
+                            "image_url": {"type": "string"},
+                            "note": {"type": "string"},
+                        },
+                        "required": ["title"],
+                    },
+                    "description": (
+                        '如 [{"title": "热美式", "image_url": "https://…", "note": "热"}]，'
+                        f"最多 {MAX_ITEMS} 个，超过 6 个会自动滚动；留空列表就不显示"
+                    ),
+                },
                 "mouth_delay_ms": {"type": "integer", "title": "口型延后（毫秒）", "scope": "shared",
                                    "minimum": 0, "maximum": 3000, "default": 0,
                                    "description": "嘴比扬声器的声音先动时调大，蓝牙音响通常要几百毫秒"},
@@ -375,7 +396,7 @@ class AvatarScreenPlugin:
         items, rejected = parse_items(args.get("items", self._cfg["items"]))
         if rejected:
             return {"status": "error", "code": "bad_items",
-                    "error": f"待机展示第一条有问题的是「{rejected[0][:60]}」：要写成 名称 | 图片网址 | 小字，最多 {MAX_ITEMS} 个"}
+                    "error": f"待机展示第一条有问题的是「{rejected[0][:60]}」：须为包含 title 的对象列表，image_url 为 http(s) 网址，最多 {MAX_ITEMS} 个"}
         try:
             delay = min(3000, max(0, int(args.get("mouth_delay_ms", self._cfg["mouth_delay_ms"]) or 0)))
         except (TypeError, ValueError):
@@ -385,7 +406,7 @@ class AvatarScreenPlugin:
                 if key in args:
                     self._cfg[key] = str(args[key] or "")[:2000]
             if "items" in args:
-                self._cfg["items"] = str(args["items"] or "")
+                self._cfg["items"] = items
             self._cfg["mouth_delay_ms"] = delay
             if "play_sound" in args:
                 self._cfg["play_sound"] = args["play_sound"] in (True, "true", "True", 1, "1")
