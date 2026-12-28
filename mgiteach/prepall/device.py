@@ -188,9 +188,10 @@ def _acp_complete(action_id: str, status: str, result: dict, tool_name: str) -> 
     """POST async action completion to Agent Core (README_dev § ACP)."""
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/") + "/api/acp/complete"
     parsed = urlsplit(url)
-    ctx = ssl.create_default_context()
-    # Only skip TLS cert verification for loopback Agent Core (self-signed cert without SAN).
-    if parsed.hostname in ("localhost", "127.0.0.1", "::1"):
+    ca_cert = os.environ.get("AGENT_CORE_CA_CERT") or None
+    ctx = ssl.create_default_context(cafile=ca_cert)
+    # Only skip TLS cert verification when no CA cert is configured and the target is loopback.
+    if not ca_cert and parsed.hostname in ("localhost", "127.0.0.1", "::1"):
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
     body = json.dumps(
@@ -1293,9 +1294,13 @@ class PrepALLSimulator:
             self.temps[module] = 25.0
         elif action == "heater_shaker_set":
             module = _require_str(args.get("shaker_module") or args.get("module"), "shaker_module")
-            if args.get("is_set_heater"):
+            is_heater = True if args.get("is_set_heater") is None else _require_bool(args["is_set_heater"], "is_set_heater")
+            is_shaker = True if args.get("is_set_shaker") is None else _require_bool(args["is_set_shaker"], "is_set_shaker")
+            if not is_heater and not is_shaker:
+                raise ValueError("is_set_heater 与 is_set_shaker 至少需启用一项")
+            if is_heater:
                 self.shaker_temp[module] = _require_number(args.get("temp"), "temp", minimum=4.0, maximum=105.0)
-            if args.get("is_set_shaker"):
+            if is_shaker:
                 _require_int(args.get("speed"), "speed", minimum=100, maximum=2000)
                 self.shaker_running[module] = True
         elif action == "heater_shaker_stop":
@@ -1608,8 +1613,8 @@ CARD_SPECS: dict[str, dict] = {
             "lane": _str_select(_LANE_OPTIONS, "选择底板轨道（Lane1~Lane4）", default="Lane1"),
             "pos": _str_select(_POS_OPTIONS, "选择板位（POS1~POS4）", default="POS1"),
             "labware": {"type": "string", "description": "实验器材 ID（UUID，如吸头盒/微孔板 LabwareId）或别名（可从 worktable_state.list_labware 获取）"},
-            "start_well": {"type": "string", "description": "起始孔位（如 A1 或 1）；与 wells 二选一，wells 非空时优先用 wells"},
-            "wells": {"type": "string", "description": "多通道孔位列表（如 1,2,3,4，数量需与 channel 一致）；与 start_well 二选一"},
+            "start_well": {"type": "string", "description": "起始孔位（如 A1 或 1，必填；若同时填了 wells 则优先以 wells 为准）"},
+            "wells": {"type": "string", "description": "多通道孔位列表（如 1,2,3,4，数量需与 channel 一致），非空时优先于 start_well"},
             "is_auto_step": _bool_select(True, "仅填 start_well 时是否按通道自动步进（默认是）"),
             "channel": {"type": "string", "default": "1", "description": "启用的移液通道列表（1~8 逗号分隔，如 1 或 1,2,3,4,5,6,7,8）"},
             "is_return": _bool_select(False, "退吸头时是否放回原吸头盒（默认否，直接丢弃到废料槽）"),
