@@ -9,6 +9,11 @@ qarmbot-armcafe:
     - ${ARMCAFE_UPLOAD_HOST_DIR:-/opt/phanthy-motus/data/armcafe_uploads}:${ARMCAFE_UPLOAD_DIR:-/opt/phanthy-motus/data/armcafe_uploads}:ro
     - ${QARMBOT_CA_DIR:-/opt/phanthy-motus/data/certs}/cert.pem:/opt/phanthy-motus/data/certs/cert.pem:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # ext_speaker plays through the host's PulseAudio server. The defaults stay inside the
+    # driver's own data directory, so a deployment that does not use the speaker gets empty
+    # directories there and nothing is created elsewhere on the host.
+    - ${ARMCAFE_PULSE_RUNTIME_DIR:-/opt/phanthy-motus/data/armcafe-pulse}:/run/armcafe-pulse
+    - ${ARMCAFE_PULSE_COOKIE_PATH:-/opt/phanthy-motus/data/armcafe-pulse-cookie}:/run/armcafe-pulse-cookie:ro
   environment:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
@@ -27,6 +32,9 @@ qarmbot-armcafe:
     - ARMCAFE_PRICE_OVERRIDES_JSON=${ARMCAFE_PRICE_OVERRIDES_JSON:-}
     - ARMCAFE_OPS_PASSWORD=${ARMCAFE_OPS_PASSWORD:-}
     - ARMCAFE_UPLOAD_DIR=${ARMCAFE_UPLOAD_DIR:-/opt/phanthy-motus/data/armcafe_uploads}
+    - ARMCAFE_EXT_SPEAKER_ENABLED=${ARMCAFE_EXT_SPEAKER_ENABLED:-}
+    - PULSE_SERVER=unix:/run/armcafe-pulse/native
+    - PULSE_COOKIE=/run/armcafe-pulse-cookie
   logging:
     driver: local
     options:

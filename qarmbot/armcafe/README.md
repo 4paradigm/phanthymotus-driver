@@ -1,11 +1,12 @@
 # Qarmbot ArmCafe 驱动（云端咖啡机）
 
-千臂智能咖啡机（ArmCafe）云端驱动，通过千臂云端 API 与设备交互，暴露 2 张 MCP 卡片：
+千臂智能咖啡机（ArmCafe）云端驱动，通过千臂云端 API 与设备交互，暴露 2 张默认启用的 MCP 卡片，以及 1 张默认关闭的 `ext_speaker`：
 
 | 卡片 | 类型 | 职责 |
 | --- | --- | --- |
 | `coffee_maker` | `actuator` | 下单与查询控制卡（`make` 选可制作的普通饮品、`make_latte_art` 选可制作的印花饮品并提供自定义图片、`make_batch` 批量下单、`status`/`menu`） |
 | `coffee_ops` | `actuator` | 店长及设备运营管理人员使用的运维卡，提供共享设置和设备列表查询（设备启停/复位/清洗/门控/迎宾/试做、物料管理、订单运维与退款、自定义印花图片上传、饮品单价覆盖管理 `prices_list`/`set_price`/`clear_price`） |
+| `ext_speaker` | `actuator` | 多实例外接扬声器卡，默认关闭，参照 `ext_mic` 设计：`start` 订阅画布连接的 `audio/pcm-16k` 音频流并播放到所选的宿主机输出设备，`stop`、`info`、`config`（实例级选择 `device_index`）、`get_volume`/`set_volume`；不访问云端，不需要账号与运维密码 |
 
 ## 架构与约束
 
@@ -17,11 +18,12 @@
 - **拉花图片上传安全**：`print_image_path` 仅允许读取 `ARMCAFE_UPLOAD_DIR` 目录内的真实 JPEG/PNG 文件且小于 2MB；`print_image_base64` 同样校验魔数与 2MB 限位。
 - **ACP 异步完成**：`coffee_maker.make` / `make_latte_art` / `make_batch` 与 `coffee_ops.try_make` 均采用 `common/snapshot_archive.py` 的 `CompletionGate` + `acp_notify(..., verify_ack=True, require_ca_cert=True)`。
 - **DDS 隔离与日志轮转**：`deploy/service.yml` 固定 `ROS_DOMAIN_ID=42`、FastDDS loopback profile 与 `local` 10m×3 日志轮转。
+- **外接扬声器**：`ext_speaker` 默认关闭，不经过千臂云端 API，只把画布音频写入宿主机 PulseAudio 的所选输出设备；咖啡机自带的迎宾语音仍由 `coffee_ops.set_welcome` 控制。卡片声明 `x-resource: mouth`。
 
 ## 本地验证
 
 ```bash
-python3 -B -m pytest tests/test_qarmbot_armcafe_driver.py tests/test_deploy_restart_policy.py -v
+python3 -B -m pytest tests/test_qarmbot_armcafe_driver.py tests/test_qarmbot_armcafe_ext_speaker.py tests/test_deploy_restart_policy.py -v
 python3 -B scripts/check_service_yml.py qarmbot/armcafe
 ```
 
@@ -33,9 +35,44 @@ python3 -B scripts/check_service_yml.py qarmbot/armcafe
 
 默认部署可用 `ARMCAFE_PRICES_HOST_DIR` 指定价格文件的宿主机目录。MCP 仅监听本机 `127.0.0.1:15752`，由同机 Agent Core 调用。
 
+## 外接扬声器（`ext_speaker`）
+
+`ext_speaker` 的实例管理、设备选择和 `config` 语义与 `engineai/t800` 的 `ext_mic` 一致，用于把画布中的 `audio/pcm-16k` 音频流（如 TTS 输出）播放到主机外接的扬声器。
+
+卡片默认关闭，`driver.yaml` 的卡片清单里也暂不列出它，关闭时驱动只提供 `coffee_maker` 和 `coffee_ops`。要在某一台主机上启用，给容器设置环境变量 `ARMCAFE_EXT_SPEAKER_ENABLED=1`（`deploy/service.yml` 会把它传入容器），然后重建容器。没有设置该变量时，以 `config.yaml` 中 `ext_speaker.enabled` 为准，默认为 `false`。真机验证通过后，再把默认值改为启用，并把卡片加进 `driver.yaml` 的 `cards`。
+
+1. 在主机上接好扬声器，确认宿主机 `pactl list sinks` 列出了对应的输出设备。
+2. 按下面「部署要求」把宿主机的音频服务提供给容器，并启用卡片。
+3. 在画布添加 `ext_speaker`，在该卡的齿轮配置中选择输出设备（`device_index`，实例级），连接 `tts → ext_speaker`。每个实例只使用一个输出设备，多个实例应选择不同设备。
+4. 启用卡片后，`start` 订阅画布传入的 `input_topic` 并开始播放。仅放置卡片不会播放任何声音。
+5. `stop` 立即终止播放并释放订阅，已缓冲但尚未播出的音频随之丢弃。`info` 返回状态、`chunks_played`、`dropped`、`queued_chunks` 和 `available_devices`。
+
+- 设备列表包含 PulseAudio 报告为 `device.class = "sound"` 的输出设备，没有报告 `device.class` 的也计入，与 `ext_mic` 相同；`auto_null` 这类会丢弃声音的虚拟设备不在其中。
+- 未选择设备时，仅在主机恰好只有一个输出设备时自动选择，否则 `start` 返回 `Select a speaker`。
+- `start` 每次都重新读取设备列表。已选择的设备不在列表中时返回 `Selected speaker is unavailable`；`paplay` 已经退出时，`start` 会重新启动播放。
+- 运行中保存新设备后，`config`、`info` 和 `status` 返回 `pending_restart: true`；当前播放仍使用原设备，停止该实例后重新启动才生效。`config` 不带 `instance_id` 时保存所有实例共用的默认设备。
+- 输入为单声道 S16LE/16kHz 的 `audio_msgs/msg/AudioChunk`，每块不超过 1 秒；G1 约定的结束标记 `\x01\x00\xff\xff\x01\x00\xff\xff` 会被忽略。收到格式不符的音频后，实例立即停止：`paplay` 被终止，订阅和节点被释放，设备可以让给其他实例，`info` 的 `state` 为 `error`，需重新 `start`。
+- `info` 的 `state` 为 `idle`、`starting`、`ready`、`playing`（0.3 秒内收到过音频块）或 `error`。
+- 待播缓冲最多 50 块，写满时丢弃最旧的块，使播放跟随最新音频。
+- `get_volume` / `set_volume` 通过 `pactl` 读写所选输出设备的系统音量，只接受 0–100 的整数（不带小数部分的浮点数也可以），会同时影响使用该设备的其他程序。
+- 所选设备处于系统静音时，`start` 返回 `Selected speaker is muted`，卡片不会自行更改静音状态。
+- `paplay` 进程退出（例如设备被拔出）后，实例同样被释放，`info` 的 `state` 为 `error`，`error` 中带有 `paplay` 的退出码和错误输出。重新接好设备后再次 `start`。
+
+### 部署要求
+
+`ext_speaker` 通过宿主机的 PulseAudio 播放，镜像内安装了 `pulseaudio-utils`。使用这张卡时，在部署的 compose 环境里设置：
+
+- `ARMCAFE_EXT_SPEAKER_ENABLED=1`：启用卡片。
+- `ARMCAFE_PULSE_RUNTIME_DIR`：运行 PulseAudio（或 PipeWire 的 PulseAudio 兼容服务）的宿主机用户的运行目录，通常是 `/run/user/<uid>/pulse`。
+- `ARMCAFE_PULSE_COOKIE_PATH`：同一用户的 PulseAudio cookie 文件，通常是该用户主目录下的 `.config/pulse/cookie`。容器内的进程以 root 身份连接宿主机用户的音频服务，挂载这个 cookie 用于通过认证，做法与 `engineai/t800`、`unixai/panther` 相同。
+
+两个路径必须在宿主机上事先存在。它们不设置时的默认值在驱动自己的数据目录下（`/opt/phanthy-motus/data/armcafe-pulse` 和 `/opt/phanthy-motus/data/armcafe-pulse-cookie`），这时 Docker 只会在那里创建空目录，不改动主机上的其他位置；启用卡片后 `start` 会报 `PulseAudio discovery failed`。宿主机没有音频服务时，这张卡无法启动，`coffee_maker` 和 `coffee_ops` 不受影响。
+
 ## 验证范围
 
 用户已确认设备 12 可制作咖啡，已试用的运维动作表现正常。当前记录未列明逐项运维动作，也未单独记录印花出杯结果。
+
+`ext_speaker` 目前只经过单元测试验证（用管道模拟 `paplay` 进程、用桩对象模拟 ROS 订阅），以及合并请求的自动构建和镜像内测试；尚未在实机上验证播放效果和 PulseAudio 挂载。
 
 共享运行时的注册刷新由 ArmCafe 显式启用，用于在菜单选项变化后提前更新工具定义。ACP 回调显式启用挂载证书的校验，以适配容器内的 Agent Core HTTPS 地址。两项参数均为可选，其他驱动的默认行为保持不变。
 
