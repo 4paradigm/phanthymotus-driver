@@ -1902,45 +1902,70 @@ class U1CardContractTests(unittest.TestCase):
         cb()
         self.assertFalse(face_play.arbiter.speaking)
 
-    def test_fast_playback_result_before_rpc_return_clears_busy_state_and_notifies_acp(self):
+    def test_fast_playback_result_before_rpc_return_defers_acp_until_response_sent(self):
         import device
+        from common.vendor_runtime import DriverBundle, marked_strings
 
         class FastCompleteNodes(FakeNodes):
+            def __init__(self, *, echo_request_uuid: bool = False):
+                super().__init__()
+                self.echo_request_uuid = echo_request_uuid
+
             def string_call(self, name, params):
                 response = super().string_call(name, params)
                 if name == "play_action":
-                    # Simulate firmware emitting `phase="result"` with its adapter UUID
-                    # before `string_call` returns that UUID to the caller.
+                    event_uuid = params["uuid"] if self.echo_request_uuid else response["data"]["uuid"]
+                    if self.echo_request_uuid:
+                        response["data"]["uuid"] = event_uuid
+                    # Simulate firmware emitting `phase="result"` before `string_call` returns.
                     self.playback_listener({
                         "data": {
                             "phase": "result",
-                            "uuid": response["data"]["uuid"],
+                            "uuid": event_uuid,
                             "success": True,
                             "state_name": "COMPLETED",
                         }
                     })
                 return response
 
-        nodes = FastCompleteNodes()
-        audio = device.AudioPlugin(nodes)
-        face_play = device.FacePlayPlugin(audio, schedule=lambda d, cb: None)
+        for echo_uuid in (False, True):
+            with self.subTest(echo_request_uuid=echo_uuid):
+                nodes = FastCompleteNodes(echo_request_uuid=echo_uuid)
+                audio = device.AudioPlugin(nodes)
+                face_play = device.FacePlayPlugin(audio, schedule=lambda d, cb: None)
+                bundle = DriverBundle([audio, face_play])
 
-        with mock.patch.object(device, "_acp_notify") as notify:
-            queued = face_play.dispatch("play", {"name": "blink", "action_id": "fast-1"})
-        self.assertEqual(queued["state"], "queued")
-        self.assertFalse(audio.is_manual_busy())
-        self.assertIsNone(audio._active)
-        self.assertIsNone(face_play.arbiter.showing)
-        notify.assert_called_once()
-        self.assertEqual(notify.call_args.args[:2], ("fast-1", "completed"))
+                with mock.patch.object(device, "_acp_notify") as notify:
+                    queued = bundle.dispatch("face_play", {"action": "play", "name": "blink", "action_id": "fast-1"})
+                    self.assertEqual(queued["state"], "queued")
+                    self.assertFalse(audio.is_manual_busy())
+                    self.assertIsNone(audio.active_snapshot())
+                    self.assertIsNone(face_play.arbiter.showing)
+                    # ACP completion MUST wait until the MCP reply carrying action_id is written.
+                    notify.assert_not_called()
+                    marked = marked_strings(queued)
+                    self.assertEqual(marked, ["fast-1"])
 
-        # Subsequent manual action succeeds immediately instead of reporting busy.
-        with mock.patch.object(device, "_acp_notify") as notify:
-            second = face_play.dispatch("play", {"name": "smile", "action_id": "fast-2"})
-        self.assertEqual(second["state"], "queued")
-        self.assertFalse(audio.is_manual_busy())
-        notify.assert_called_once()
-        self.assertEqual(notify.call_args.args[:2], ("fast-2", "completed"))
+                    for value in marked:
+                        bundle.action_response_sent(value)
+                    notify.assert_called_once()
+                    self.assertEqual(notify.call_args.args[:2], ("fast-1", "completed"))
+
+                    # Repeated response_sent calls must be idempotent.
+                    for value in marked:
+                        bundle.action_response_sent(value)
+                    notify.assert_called_once()
+
+                # Subsequent manual action succeeds immediately instead of reporting busy.
+                with mock.patch.object(device, "_acp_notify") as notify:
+                    second = bundle.dispatch("face_play", {"action": "play", "name": "smile", "action_id": "fast-2"})
+                    self.assertEqual(second["state"], "queued")
+                    self.assertFalse(audio.is_manual_busy())
+                    notify.assert_not_called()
+                    for value in marked_strings(second):
+                        bundle.action_response_sent(value)
+                    notify.assert_called_once()
+                    self.assertEqual(notify.call_args.args[:2], ("fast-2", "completed"))
 
     def test_cancel_auto_with_mismatched_uuid_leaves_active_auto_untouched(self):
         import device
@@ -2142,6 +2167,131 @@ class U1CardContractTests(unittest.TestCase):
         next_turn = face_play.dispatch("effect", {"hook_id": "on_thinking"})
         self.assertEqual(next_turn["state"], "playing")
         self.assertEqual(next_turn["expression"], "thinking")
+
+    def test_audio_plugin_has_no_dead_queue_wrapper_and_tts_stop_is_sibling_safe(self):
+        import device
+
+        self.assertFalse(hasattr(device.AudioPlugin, "_queue"))
+
+        nodes = FakeNodes()
+        audio = device.AudioPlugin(nodes)
+        face_play = device.FacePlayPlugin(audio, schedule=lambda d, cb: None)
+        face_play.dispatch("start", {"instance_id": "canvas-1"})
+
+        # Active auto face expression must not be interrupted by `tts.stop` / `tts.interrupt`.
+        self.assertEqual(face_play.dispatch("effect", {"hook_id": "on_thinking"})["state"], "playing")
+        with mock.patch.object(device, "_acp_notify") as notify:
+            self.assertEqual(audio.dispatch("stop", {}), {"state": "idle"})
+            self.assertEqual(audio.dispatch("interrupt", {}), {"state": "idle"})
+            notify.assert_not_called()
+        self.assertEqual(nodes.interrupts, 0)
+        self.assertEqual(audio.active_auto()["expression"], "thinking")
+
+        # Active manual face expression must also remain untouched by `tts.stop`.
+        face_play.dispatch("play", {"name": "smile", "action_id": "fp-keep"})
+        self.assertEqual(nodes.interrupts, 1)  # preempted auto thinking
+        with mock.patch.object(device, "_acp_notify") as notify:
+            self.assertEqual(audio.dispatch("stop", {}), {"state": "idle"})
+            notify.assert_not_called()
+        self.assertEqual(nodes.interrupts, 1)
+        self.assertEqual(audio.active_snapshot()["tool_name"], "face_play")
+
+        # Cancelling face_play and starting tts lets `tts.stop` interrupt its own action.
+        with mock.patch.object(device, "_acp_notify"):
+            self.assertTrue(face_play.dispatch("cancel", {})["interrupted"])
+        audio.dispatch("speak", {"text": "hello", "action_id": "tts-own"})
+        with mock.patch.object(device, "_acp_notify") as notify:
+            stopped = audio.dispatch("stop", {})
+            notify.assert_called_once()
+            self.assertEqual(notify.call_args.args[:2], ("tts-own", "cancelled"))
+        self.assertEqual(stopped["state"], "idle")
+        self.assertIsNone(audio.active_snapshot())
+
+    def test_face_play_get_tool_is_cached_and_side_effect_free(self):
+        import device
+
+        clock = [100.0]
+        nodes = FakeNodes()
+        audio = device.AudioPlugin(nodes, clock=lambda: clock[0])
+        face_play = device.FacePlayPlugin(audio, clock=lambda: clock[0], schedule=lambda d, cb: None)
+        face_play.dispatch("start", {"instance_id": "canvas-1"})
+        self.assertEqual(face_play.dispatch("effect", {"hook_id": "on_thinking"})["state"], "playing")
+
+        # Advance past auto stale timeout; calling `get_tool()` must NOT call
+        # `arbiter.info()` or `audio.active_auto()` or mutate `showing`.
+        clock[0] += 30.0
+        with mock.patch.object(audio, "active_auto", wraps=audio.active_auto) as active_auto_spy, \
+                mock.patch.object(face_play.arbiter, "info", wraps=face_play.arbiter.info) as info_spy:
+            first = face_play.get_tool()
+            second = face_play.get_tool()
+        self.assertIs(first, second)
+        active_auto_spy.assert_not_called()
+        info_spy.assert_not_called()
+        self.assertEqual(face_play.arbiter.showing, "on_thinking")
+
+        # Updating config invalidates the cached tool schema immediately.
+        face_play.dispatch("config", {"on_thinking": "happy"})
+        updated = face_play.get_tool()
+        self.assertIsNot(updated, first)
+        self.assertEqual(updated["configSchema"]["properties"]["on_thinking"]["default"], "happy")
+
+    def test_face_play_recovers_when_boot_motion_catalog_starts_empty(self):
+        import device
+
+        ready_catalog = {
+            "A001": {"motion_id": "A001", "name": "眨眼"},
+            "A007": {"motion_id": "A007", "name": "微笑"},
+            "A022": {"motion_id": "A022", "name": "惊讶"},
+            "A029": {"motion_id": "A029", "name": "思考"},
+        }
+        calls = [0]
+
+        def flaky_loader():
+            calls[0] += 1
+            return {} if calls[0] == 1 else ready_catalog
+
+        nodes = FakeNodes()
+        audio = device.AudioPlugin(nodes)
+        face_play = device.FacePlayPlugin(
+            audio,
+            motion_catalog={},
+            catalog_available=True,
+            catalog_loader=flaky_loader,
+            catalog_retry_sec=0.05,
+            schedule=lambda d, cb: None,
+        )
+        self.assertEqual(face_play.expressions, {})
+        self.assertNotIn("enum", face_play.get_tool()["inputSchema"]["properties"]["name"])
+
+        # Background refresh in `start()` populates catalog and restores default effects.
+        face_play.start()
+        deadline = device.time.monotonic() + 2.0
+        while not face_play.expressions and device.time.monotonic() < deadline:
+            device.time.sleep(0.02)
+        try:
+            self.assertEqual(set(face_play.expressions), {"blink", "smile", "surprised", "thinking"})
+            schema = face_play.get_tool()
+            self.assertEqual(
+                schema["inputSchema"]["properties"]["name"]["enum"],
+                ["blink", "smile", "surprised", "thinking"],
+            )
+            self.assertEqual(schema["configSchema"]["properties"]["on_thinking"]["default"], "thinking")
+            cfg = face_play.dispatch("config", {"on_thinking": "smile"})
+            self.assertEqual(cfg["config"]["effects"]["on_thinking"], "smile")
+        finally:
+            face_play.stop()
+
+        # On-demand recovery in `dispatch("config", ...)` also succeeds without waiting for boot thread.
+        ondemand_plugin = device.FacePlayPlugin(
+            audio,
+            motion_catalog={},
+            catalog_available=True,
+            catalog_loader=lambda: ready_catalog,
+            schedule=lambda d, cb: None,
+        )
+        applied = ondemand_plugin.dispatch("config", {"on_thinking": "thinking", "on_speaking": "smile"})
+        self.assertEqual(applied["config"]["effects"]["on_thinking"], "thinking")
+        self.assertEqual(applied["config"]["effects"]["on_speaking"], "smile")
 
 
 if __name__ == "__main__":

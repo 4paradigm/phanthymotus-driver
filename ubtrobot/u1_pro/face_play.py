@@ -398,7 +398,8 @@ class U1FaceArbiter:
       on the Canvas (`set_canvas_active(..., True)`).
     - Explicit manual calls (`face_play.play`, `expression.play`, `head.play`,
       or native `tts.speak`) always take priority: active manual actions are never
-      interrupted, and automatic hooks yield for `manual_hold_sec` afterwards.
+      interrupted, and automatic hooks yield for `manual_hold_sec` after manual
+      expression or head motions.
     - Synchronous vendor RPCs (`play_auto`, `cancel_auto`) are never invoked while
       holding `self._lock`, preventing ROS callback-group deadlocks when playback
       completion events arrive concurrently with stage preemption.
@@ -426,6 +427,8 @@ class U1FaceArbiter:
         self._schedule = schedule or _start_timer
         self._lock = threading.Lock()
         self._settings = parse_face_play_config(config, self.available, strict=False)
+        self._user_configured = False
+        self._config_version = 0
         self._instances: set[str] = set()
         self.canvas_active = False
 
@@ -460,11 +463,45 @@ class U1FaceArbiter:
         with self._lock:
             return self._speaking
 
+    @property
+    def config_version(self) -> int:
+        return self._config_version
+
+    def config_snapshot(self) -> dict[str, Any]:
+        """Return current settings without mutating state or querying the backend."""
+        with self._lock:
+            return self._public_config_locked()
+
+    def set_available(
+        self,
+        available: dict[str, tuple[str, str]],
+        *,
+        initial_config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Update available firmware expressions after a deferred catalog refresh."""
+        with self._lock:
+            self.available = dict(available)
+            if not self._user_configured:
+                self._settings = parse_face_play_config(
+                    initial_config, self.available, strict=False
+                )
+            else:
+                self._settings = parse_face_play_config(
+                    {"effects": dict(self._settings["effects"])},
+                    self.available,
+                    base=self._settings,
+                    strict=False,
+                )
+            self._config_version += 1
+            return self._public_config_locked()
+
     def configure(self, updates: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             self._settings = parse_face_play_config(
                 updates, self.available, base=self._settings, strict=True
             )
+            self._user_configured = True
+            self._config_version += 1
             if not self._settings["auto_enabled"]:
                 self._op_seq += 1
                 self._in_flight = None
