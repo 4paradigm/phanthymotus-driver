@@ -1,6 +1,8 @@
 mcp_port: 15709
 robot_interface: auto
 ros_namespace: ""
+# Optional calibrated depth declarations for traversability. The stock camera is JPEG.
+traversability_camera_info: []
 plugins:
   loco: {enabled: true}
   # Continuous motus.control/1 twist input used by ActuCore navigation.
@@ -28,6 +30,23 @@ plugins:
     rebuffer_prefill_ms: 500
     max_lead_ms: 240
   led: {enabled: true}
+  traversability:
+    enabled: false
+    depth_topic: "/{ns}/camera/depth"
+    # Optional TF frame whose +Z is independently verified to align with gravity.
+    gravity_frame: ""
+    max_range_m: 4.0
+    min_ground_points: 800
+    plane_rms_max_m: 0.03
+    gravity_angle_max_deg: 15
+    min_inlier_ratio: 0.6
+    hole_min_width_m: 0.08
+    drop_min_m: 0.15
+    edge_min_width_m: 0.10
+    step_min_m: 0.05
+    step_max_m: 0.30
+    publish_confirm_frames: 3
+    publish_release_frames: 5
   camera:
     enabled: true
     backend: videohub
