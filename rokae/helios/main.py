@@ -16,7 +16,10 @@ from .trajectory_teach import TrajectoryTeach
 from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
+from .camera_capture import CameraSources
+from .vision_capture import VisionCapture
 from .depth import create_depth_card
+from .estop import HeliosEstop
 from .imu import HeliosImu
 from .odometry import HeliosOdometry, chassis_feedback
 from .joint_move import HeliosJointMove, TOOL_NAME
@@ -42,11 +45,13 @@ def main():
     motion_gate = threading.Lock()
     namespace = resolve_namespace(config)
     depth_card = create_depth_card(config, ros2, namespace)
+    cameras = CameraSources(config)
     chassis = chassis_feedback(config)
     arm_control = None
     if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
-        arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
+        arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL") or config["state_url"])
     relative_move, base_drive = HeliosRelativeMove(config), HeliosChassisMove(config)
+    estop = HeliosEstop(config, namespace, ros2)
     # Auto-charge: AGVInfo charging telemetry is internal to the home card
     # (home.status.charger), read from the chassis stream battery/loco_state share.
     home = config.get("home")
@@ -54,11 +59,13 @@ def main():
         # Keep the rest of the driver up on a config without the section.
         print("[helios] config has no home: section; home card disabled", flush=True)
     charger = ChargerReader(home, client=chassis["charger"]) if home is not None else None
-    plugins = [HeliosJoints(config, namespace, ros2),
+    plugins = [HeliosJoints(config, namespace, ros2, on_state_url_change=estop.configure_state_url),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
-               HeliosCamera(config, namespace, ros2),
+               HeliosCamera(config, namespace, ros2, cameras=cameras),
+               VisionCapture(cameras),
                depth_card,
                HeliosImu(config, namespace, ros2),
+               estop,
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                relative_move,
                base_drive,

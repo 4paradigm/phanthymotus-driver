@@ -37,6 +37,7 @@ def test_depth_ships_with_existing_helios_cards_and_service():
         "/opt/phanthy-motus/data/helios-arm-teach:/var/lib/helios-teach",
         "/dev:/dev:ro", "/run/udev:/run/udev:ro",
         "/opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro",
+        "/opt/phanthy-motus/data/images:/opt/phanthy-motus/data/images:rw",
         # home card: dock registry/traces and the vendor VMR runtime.
         "/opt/phanthy-motus/data/helios_home:/var/lib/helios-home",
         "/opt/phanthy-motus/vendor/vmr-runtime:/opt/vmr-runtime:ro",
@@ -102,10 +103,10 @@ def test_helios_compose_can_disable_arm_motion_without_host_artifacts(tmp_path, 
     del base_without_logging["services"]["rokae-helios"]["logging"]
     disabled = resolve(yaml.safe_dump(base_without_logging), "-f", str(deploy / "compose.no-arm-motion.yml"))
     assert disabled["environment"]["HELIOS_JOINT_MOVE_ENABLED"] == "0"
-    assert {mount["target"] for mount in disabled["volumes"]} == {
-        "/var/lib/helios-teach", "/dev", "/run/udev", "/opt/phanthy-motus/dds-local.xml",
-        "/var/lib/helios-home", "/opt/vmr-runtime",
-    }
+    # Only the three arm-specific binds are removed. Persistent data stays mounted.
+    retained = {mount["target"]: mount["source"] for mount in disabled["volumes"]}
+    assert retained == {target: source for target, source in default_sources.items()
+                        if target not in artifact_targets.values()}
     assert set(expected_sources.values()).isdisjoint(mount["source"] for mount in disabled["volumes"])
     assert defaults["environment"]["AGENT_CORE_URL"] == "https://127.0.0.1:15678"
     # `check_hostname` is off for Core's SAN-less certificate, so the callback
