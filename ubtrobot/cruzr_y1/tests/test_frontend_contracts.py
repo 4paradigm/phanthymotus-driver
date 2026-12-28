@@ -152,6 +152,119 @@ class FrontendContracts(unittest.TestCase):
         card._publish(scan)
         self.assertEqual(1, card.dispatch('info', {})['clouds_published'])
 
+    def y1_laser(self, returns, **config):
+        # Use the ROS float32 geometry, including invalid rays before each hit.
+        def f32(value):
+            return struct.unpack('<f', struct.pack('<f', value))[0]
+
+        card, scan = self.laser_card(**config)
+        ranges = [None] * 2000
+        for i, distance in returns.items():
+            ranges[i] = f32(distance)
+        scan.update(ranges=ranges, angle_min=f32(-math.pi),
+                    angle_increment=f32(math.tau / 2000), range_min=f32(.2), range_max=14.)
+        return card, scan
+
+    def test_y1_config_masks_only_the_base_link_point_cloud(self):
+        import yaml
+        config = yaml.safe_load((Path(__file__).resolve().parents[1] / 'config.yaml').read_text())
+        # Three different bearings inside the square, then a box and a wall.
+        returns = {184: .425, 254: .430, 744: .388, 1493: .835, 1800: 2.5}
+        observe, scan = self.y1_laser(returns, self_filter_enabled=False)
+        enabled, _ = self.y1_laser(returns, **config['plugins']['laser_scan'])
+        for card in (observe, enabled):
+            card._publish(scan)
+            native = card._publisher.publish.call_args.args[0]
+            raw = json.loads(card._json_publisher.publish.call_args.args[0].data)
+            self.assertEqual(scan['ranges'], raw['ranges'])
+            self.assertNotIn('points', raw)
+            self.assertTrue(math.isinf(native.ranges[0]))
+            for index in returns:
+                self.assertEqual(scan['ranges'][index], native.ranges[index])
+            info = card.dispatch('info', {})
+            self.assertNotIn('self_filter_box', info['scan_interface'])
+            self.assertEqual(.35, info['self_filter_half_extent_m'])
+            self.assertEqual(5, info['latest']['valid_points'])
+            self.assertEqual({'left': 2, 'right': 1}, info['latest']['self_filter']['candidates'])
+            self.assertEqual(card is enabled, info['self_filter_enabled'])
+            self.assertEqual(card is enabled, info['latest']['self_filter']['active'])
+            self.assertEqual(3 if card is enabled else 0, info['latest']['self_filter']['removed'])
+            self.assertEqual(2 if card is enabled else 5, info['latest']['published_points'])
+        original = bytes(observe._points_publisher.publish.call_args.args[0].data)
+        filtered = bytes(enabled._points_publisher.publish.call_args.args[0].data)
+        self.assertEqual(struct.pack('<II', 16, 5), original[:8])
+        self.assertEqual(struct.pack('<II', 16, 2) + original[8 + 3*16:], filtered)
+
+    def test_self_filter_includes_edges_and_corners_and_keeps_points_just_outside(self):
+        from laser_self_filter import LaserSelfFilter
+        mask = LaserSelfFilter(True)
+        for x in (-.35, 0., .35):
+            for y in (-.35, 0., .35):
+                self.assertTrue(mask.omit(x, y), (x, y))
+        for side in (-.35001, .35001):
+            for other in (-.35, 0., .35):
+                self.assertFalse(mask.omit(side, other))
+                self.assertFalse(mask.omit(other, side))
+        self.assertEqual(9, mask.removed)
+
+    def test_self_filter_uses_checked_mount_and_not_scan_range(self):
+        card, scan = self.laser_card(self_filter_enabled=True)
+        # 20 cm in front of an offset sensor is outside the square. A 50 cm
+        # return behind the same sensor is inside. The last point is outside.
+        scan['ranges'] = [.20, .50, .36]
+        scan['angle_increment'] = math.pi
+        scan['mount_to_base'].update(x=.24, y=0., yaw=0.)
+        for source in ('/tf_static', '/tf'):
+            scan['mount_to_base']['source'] = source
+            card._publish(scan)
+            wire = bytes(card._points_publisher.publish.call_args.args[0].data)
+            self.assertEqual((16, 2), struct.unpack_from('<II', wire))
+            self.assertAlmostEqual(.44, struct.unpack_from('<f', wire, 8)[0])
+            self.assertAlmostEqual(.60, struct.unpack_from('<f', wire, 24)[0])
+        identity = dict(parent='base_link', child='base_link', source='identity',
+                        x=0., y=0., z=0., yaw=0.)
+        card._publish(dict(scan, frame_id='base_link', mount_to_base=identity))
+        wire = bytes(card._points_publisher.publish.call_args.args[0].data)
+        self.assertEqual((16, 2), struct.unpack_from('<II', wire))
+        self.assertAlmostEqual(-.50, struct.unpack_from('<f', wire, 8)[0])
+        self.assertAlmostEqual(.36, struct.unpack_from('<f', wire, 24)[0])
+        card._publish(dict(scan, tf_deadline=0.))
+        self.assertEqual('lidar_tf_stale', card.dispatch('info', {})['message'])
+        self.assertEqual(3, card._points_publisher.publish.call_count)
+
+    def test_self_filter_cannot_publish_empty_cloud_or_reuse_previous_candidates(self):
+        card, scan = self.y1_laser({254: .43, 744: .388}, self_filter_enabled=True)
+        card._publish(scan)
+        card._points_publisher.publish.assert_not_called()
+        info = card.dispatch('info', {})
+        self.assertEqual('lidar_no_returns_after_self_filter', info['message'])
+        self.assertEqual(0, info['clouds_published'])
+        self.assertEqual(2, info['latest']['self_filter']['removed'])
+        self.assertIsNone(info['latest']['points_frame_id'])
+        # Another in-box hit plus a far return cannot establish a usable cloud.
+        scan['ranges'][745] = .380
+        scan['ranges'][1493] = 7.
+        card._publish(scan)
+        card._points_publisher.publish.assert_not_called()
+        self.assertEqual('lidar_no_returns_after_self_filter', card.dispatch('info', {})['message'])
+        card._publish(dict(scan, mount_to_base=None))
+        self.assertIsNone(card.dispatch('info', {})['latest']['self_filter']['candidates'])
+        scan['ranges'][745] = scan['ranges'][1493] = None
+        scan['ranges'][254] = scan['ranges'][744] = 1.
+        card._publish(scan)
+        info = card.dispatch('info', {})
+        self.assertNotIn('message', info)
+        self.assertEqual(1, info['clouds_published'])
+        self.assertEqual(2, info['latest']['published_points'])
+        self.assertEqual(0, info['latest']['self_filter']['removed'])
+
+    def test_self_filter_requires_explicit_boolean_opt_in(self):
+        for setting in (False, 1, 'true', 'false', None):
+            with self.subTest(setting=setting):
+                card, scan = self.y1_laser({254: .43}, self_filter_enabled=setting)
+                card._publish(scan)
+                self.assertEqual(1, card.dispatch('info', {})['latest']['published_points'])
+
     def test_loco_display_and_navi_odom_are_distinct(self):
         odom = {'timestamp': 1, 'header': {'frame_id': 'odom'},
                 'pose': {'pose': {'position': {'x': 1, 'y': 2},

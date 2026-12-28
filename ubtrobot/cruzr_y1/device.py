@@ -19,6 +19,7 @@ from urllib.request import Request, urlopen, build_opener, HTTPSHandler, HTTPRed
 
 from common.vendor_runtime import tool
 from laser_mount import checked_mount
+from laser_self_filter import LaserSelfFilter
 from telemetry import source_timing, camera_timing, set_message_stamp, display_fields
 
 
@@ -771,6 +772,8 @@ class LidarSensorPlugin:
         self._ros2 = ros2
         self._hz = max(1.0, min(float(config.get("hz", 10.0)), 30.0))
         self._topic = f"/{namespace}/scan"
+        # Deployment-only opt-in. Canvas start arguments cannot change filtering.
+        self._self_filter_enabled = config.get("self_filter_enabled") is True
         self._json_topic = f"/{namespace}/state/laser_scan"
         self._points_topic = f"/{namespace}/state/laser_scan/points"
         self._json_publisher = self._points_publisher = None
@@ -909,16 +912,30 @@ class LidarSensorPlugin:
             error = str(exc)
         if not error and not payload["valid_points"]:
             error = "lidar_no_valid_returns"
+        self_filter = None
+        published = 0
         if not error and self._points_publisher is not None:
             from std_msgs.msg import UInt8MultiArray
             from array import array
-            cloud = UInt8MultiArray()
-            cloud.data = array('B', self.pointcloud_bytes(payload, mount))
-            self._points_publisher.publish(cloud)
-            self._clouds += 1
+            self_filter = LaserSelfFilter(self._self_filter_enabled)
+            wire = self.pointcloud_bytes(payload, mount, self_filter)
+            if self_filter.removed and not self_filter.has_remaining_obstacle:
+                error = "lidar_no_returns_after_self_filter"
+            else:
+                cloud = UInt8MultiArray()
+                cloud.data = array('B', wire)
+                self._points_publisher.publish(cloud)
+                self._clouds += 1
+                published = payload["valid_points"] - self_filter.removed
         self._last = {"frame_id": msg.header.frame_id, "ranges": len(msg.ranges),
                       "valid_points": payload["valid_points"], "mount_to_base": mount,
-                      "points_frame_id": "base_link" if not error else None,
+                      "points_frame_id": "base_link" if published else None,
+                      "published_points": published,
+                      "self_filter": {
+                          "active": bool(self_filter and self_filter.enabled),
+                          "candidates": self_filter.candidates if self_filter else None,
+                          "removed": self_filter.removed if self_filter else 0,
+                      },
                       "timestamp_ms": int(now * 1000)}
         self._scans += 1
         self._received_at = time.monotonic()
@@ -950,18 +967,23 @@ class LidarSensorPlugin:
                 "ranges": ranges, "points": points, "valid_points": len(points)}
 
     @staticmethod
-    def pointcloud_bytes(payload, mount):
+    def pointcloud_bytes(payload, mount, self_filter=None):
         # Apply the factory transform once, before the frame-less XYZI wire
         # format. This also works with Core versions that omit scan_info.
         points = payload["points"]
         c, s = math.cos(mount["yaw"]), math.sin(mount["yaw"])
         tx, ty, tz = mount["x"], mount["y"], mount["z"]
         buf = bytearray(8 + 16 * len(points))
-        struct.pack_into('<II', buf, 0, 16, len(points))
-        for i, point in enumerate(points):
+        count = 0
+        for point in points:
             x, y = point["x"], point["y"]
-            struct.pack_into('<ffff', buf, 8 + 16*i,
-                             tx + c*x - s*y, ty + s*x + c*y, tz, 0.)
+            forward, left = tx + c*x - s*y, ty + s*x + c*y
+            if self_filter is not None and self_filter.omit(forward, left):
+                continue
+            struct.pack_into('<ffff', buf, 8 + 16*count, forward, left, tz, 0.)
+            count += 1
+        struct.pack_into('<II', buf, 0, 16, count)
+        del buf[8 + 16*count:]
         return bytes(buf)
 
     def _state(self):
@@ -975,6 +997,9 @@ class LidarSensorPlugin:
         # and laser offset are in latest.mount_to_base, never reapplied by Navi.
         result = {"state": state, "age_s": age,
                   "topic_out": self._topics(),
+                  "self_filter_enabled": self._self_filter_enabled,
+                  "self_filter_profile": LaserSelfFilter.PROFILE,
+                  "self_filter_half_extent_m": LaserSelfFilter.HALF_EXTENT_M,
                   "scan_interface": {"schema": "motus.scan/1", "frame_id": "base_link",
                                      "points_topic": self._points_topic, "rate_hz": self._hz,
                                      "mount_to_base": {"x": 0., "y": 0., "yaw": 0.,

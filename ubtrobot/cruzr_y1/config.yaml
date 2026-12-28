@@ -37,6 +37,8 @@ plugins:
   laser_scan:
     enabled: true
     hz: 10
+    # 仅过滤首口点云，base_link 前后左右各 0.35 m（含边界）。设为 false 保留全部有效点。
+    self_filter_enabled: true
   loco_state:
     enabled: true
     hz: 10

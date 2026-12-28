@@ -201,8 +201,22 @@ model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点�
 
 1. 保持底盘静止，关闭运动控制。查看 `laser_scan.info`，确认 `clouds_published` 持续增长、`latest.points_frame_id=base_link`，并核对 `latest.mount_to_base` 的原始变换来源、米制平移和偏航角（弧度）。`scan_interface.rate_hz` 为配置的轮询频率。首口已经在车体坐标系，故 `scan_interface.mount_to_base` 声明 `x=y=yaw=0`、`source=chassis_sdk`。原厂雷达的物理安装偏移只在驱动中应用一次。
 2. 用位置已知的静止物体核对前、左、右的点云方向和距离。确认 Navi 的 `inputs.lidar` 指向首口、`lidar_age_ms` 持续更新。旧版 Core 即使未转发 `scan_info`，点云坐标仍已转换，Navi 可能保留未验证安装位置的限制。
-3. 缺失或无效的变换、过期的动态变换、未知帧和全无效量程都会暂停发布点云。`info.message` 说明原因，原始扫描仍可查看，新的有效扫描可恢复输出。没有点云时不能据此推断通道畅通。驱动不扩大车身过滤区，也不声明已验证整周覆盖。
+3. 缺失或无效的变换、过期的动态变换、未知帧和全无效量程都会暂停发布点云。`info.message` 说明原因，原始扫描仍可查看，新的有效扫描可恢复输出。没有点云时不能据此推断通道畅通。驱动不声明已验证整周覆盖。
 4. 对比距离前先确认测量起点。点云的 X 是相对 `base_link` 原点的前向距离。减去雷达安装平移 X 可得相对光心的前向分量，斜向测距还要计入横向偏移。Navi 的车头净距另取决于所配置的车身长度和轮廓。估计值不能替代实测外廓。
+
+### Y1 雷达点云的车身过滤
+
+随驱动提供的 `config.yaml` 将 `plugins.laser_scan.self_filter_enabled` 设为 `true`。卡片校验坐标变换后，在 `base_link` 中剔除同时满足 `abs(x) <= 0.35` 和 `abs(y) <= 0.35` 的点，覆盖前后左右各 35 cm，包含四条边和四角。仅首口点云经过过滤。第二口 JSON、原生 LaserScan 保留原始测距，Navi 的转向检查独立运行。
+
+**近障限制**　这个 70 cm × 70 cm 方框按估算车身范围设置。位于实体外壳和过滤边界之间的物体也会被剔除，尤其要核对车侧和斜角。在关闭运动控制、底盘静止时对照原始测距与点云，验证外部近障。若需恢复完整点云，将开关改为 `false` 后重新加载驱动。外部配置缺少该项或值非布尔真时不启用过滤。画布启动参数不能更改此开关。
+
+| `laser_scan.info` 字段 | 含义 |
+|---|---|
+| `self_filter_enabled`、`self_filter_profile`、`self_filter_half_extent_m` | 启用状态、过滤方案及单侧范围（米） |
+| `latest.self_filter` 下的 `active`、`candidates.left/right`、`removed` | 本帧是否启用、框内左右点数（中线归左）及实际剔除点数 |
+| `latest.valid_points`、`latest.published_points` | 原始有效点数及首口发布点数 |
+
+剔除后若没有剩余点或仅剩远距回波，卡片暂停发布该帧点云并报告 `lidar_no_returns_after_self_filter`。恢复有效观测后自动继续发布。
 
 ## ext_mic / speaker 主机桥
 
