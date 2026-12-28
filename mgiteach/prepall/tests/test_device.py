@@ -665,10 +665,13 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                         self.assertEqual(schema["x-completion"]["timeout"], expected_acp)
                         self.assertGreater(schema["x-completion"]["timeout"], cfg["control_timeout_s"] + cfg["timeout_s"])
                     self.assertEqual(set(schema["properties"]["action"]["enum"]), set(schema["x-action-params"]))
-                self.assertEqual(
-                    tools["device"]["inputSchema"]["x-hooks"],
-                    {"on_interrupt_all": {"action": "stop_all_device"}},
-                )
+                if cfg["mode"] == "live_readonly":
+                    self.assertNotIn("x-hooks", tools["device"]["inputSchema"])
+                else:
+                    self.assertEqual(
+                        tools["device"]["inputSchema"]["x-hooks"],
+                        {"on_interrupt_all": {"action": "stop_all_device"}},
+                    )
 
     def test_per_card_lifecycle_is_reversible_and_isolated(self):
         with patch.dict(os.environ, {}, clear=True):

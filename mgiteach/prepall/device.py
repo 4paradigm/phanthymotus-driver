@@ -1058,6 +1058,8 @@ class ISWDevice:
             transport_issue = "transport_error"
 
         if reply is not None:
+            # All V16 write/control endpoints explicitly return isSuccess/IsSuccess (unlike some read endpoints
+            # that omit it); a missing/non-truthy isSuccess on a write falls through to readback as ambiguous_reply.
             confirmed_reply = as_bool(self.field(reply, "issuccess")) is True
             if readback is not None:
                 rb_action, rb_key, rb_expected = readback
@@ -1758,7 +1760,7 @@ class PrepALLCard:
             schema["x-resource"] = RESOURCE_DECK
             if self.async_actions:
                 schema["x-completion"] = {"actions": list(self.async_actions), "timeout": self.acp_timeout}
-            if self.hooks:
+            if self.hooks and self.mode != "live_readonly":
                 schema["x-hooks"] = dict(self.hooks)
         mode_label = {"simulation": "模拟", "live_readonly": "ISW 只读", "live": "ISW 实机"}[self.mode]
         definition = tool(self.name, self.kind, f"PrepALL {self.label}（{mode_label}）", schema)
