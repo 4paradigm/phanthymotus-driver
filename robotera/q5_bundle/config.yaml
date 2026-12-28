@@ -37,6 +37,7 @@ plugins:
     enabled: true
     sample_rate_hz: 16000
     channels: 1
+    xos_http_base: "http://192.168.8.100:1888"
   speaker:
     enabled: true
     device: "hw:2,0"
@@ -130,6 +131,20 @@ plugins:
     max_step_rad: 0.025
     publish_rate_hz: 20.0
     hold_repetitions: 3
+  head_gesture:
+    enabled: true
+    # Verified on RobotEra Q5 (10.100.128.225): nod 25 deg fast and shake 15 deg
+    # fast (0.75 rad/s average -> 1.875 * 0.75 = 1.41 rad/s quintic peak, 22% of
+    # URDF 6.28 rad/s neck limit) settle cleanly. 0.075 rad/step @ 20 Hz gives a
+    # 1.50 rad/s step-rate ceiling so fast runs at <= 20 Hz without exceeding
+    # publish_rate_hz. Shake at 20 deg exceeded settle_tolerance_rad=0.04 within
+    # 1.0 s; raising _SHAKE_MAX_DEG requires re-measuring settle_timeout_s/tolerance.
+    max_step_rad: 0.075
+    publish_rate_hz: 20.0
+    hold_repetitions: 3
+    limit_margin_rad: 0.01
+    settle_tolerance_rad: 0.04
+    settle_timeout_s: 1.0
   leg_control:
     enabled: true
     # 腿部控制：set 同时设置髋/膝/踝三关节角度(°) + zero 三关节归零。限位从 URDF 读取，超限直接报错。

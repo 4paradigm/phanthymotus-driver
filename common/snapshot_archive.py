@@ -16,8 +16,8 @@ Contract for every card built on this module:
 * The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
   transition alias for cards that used that name.
 
-Users today: agibot/A3 (full snapshot archive) and qarmbot/armcafe
-(CompletionGate, AdmittedAction, and acp_notify).
+Media archive and recording: agibot/A3, lejurobot/kuavo5-w, and primebot/q1.
+Completion helpers are also used by qarmbot/armcafe and unixai/panther.
 """
 
 from __future__ import annotations
@@ -532,6 +532,12 @@ class RecordingSlot:
         self._response_timeout_s = response_timeout_s
         self._join_timeout_s = join_timeout_s
         self._active = None
+
+    @property
+    def active_action_id(self):
+        """Return the action holding the slot through ACP delivery, or None."""
+        with self.lock:
+            return self._active.action_id if self._active is not None else None
 
     def start(self, run, **fields):
         """Admit one recording; the adapter's ``run`` receives a session."""

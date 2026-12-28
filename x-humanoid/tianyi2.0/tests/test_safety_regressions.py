@@ -226,6 +226,10 @@ def _bundle(main_mod):
     bundle._arm_owner = ""
     bundle._arm_command_lock = threading.RLock()
     bundle._hand_command_lock = threading.RLock()
+    bundle._head_command_lock = threading.RLock()
+    bundle._head_servo = None
+    bundle._head_gesture = None
+    bundle._head_motions_for = None
     return bundle
 
 

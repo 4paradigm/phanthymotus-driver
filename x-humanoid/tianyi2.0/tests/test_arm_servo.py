@@ -673,6 +673,10 @@ def test_bundle_arm_and_hand_arbitration_with_real_plugins(ros_stubs, monkeypatc
     bundle._arm_gesture = device_mod.ArmGesturePlugin({}, "tianyi", ros2)
     bundle._arm_owner = ""
     bundle._arm_command_lock = threading.RLock()
+    bundle._head_command_lock = threading.RLock()
+    bundle._head_servo = None
+    bundle._head_gesture = None
+    bundle._head_motions_for = None
     bundle._arm_servo = arm_servo_mod.TianyiArmServoPlugin(
         {"dry_run": True}, "tianyi", ros2, conflict=bundle._arm_motion_problem
     )
@@ -688,7 +692,7 @@ def test_bundle_arm_and_hand_arbitration_with_real_plugins(ros_stubs, monkeypatc
     # 1. Idle bundle: _arm_motion_problem() succeeds without AttributeError on real ArmPlugin
     assert bundle._arm_motion_problem() == ""
     assert hasattr(bundle._arm, "is_active") and bundle._arm.is_active() is False
-    assert not hasattr(device_mod.HeadGesturePlugin, "is_active")
+    assert hasattr(device_mod.HeadGesturePlugin, "is_active")  # added by upstream head_servo
     assert not hasattr(device_mod.HeadPlugin, "is_active")
 
     # 2. Active ArmPlugin._sequence blocks arm_servo.start
@@ -898,6 +902,10 @@ def test_eef_grasp_protects_servo_and_arm_gesture_even_when_arm_servo_disabled(m
     bundle._arm_gesture = device_mod.ArmGesturePlugin({}, "tianyi", ros2)
     bundle._arm_owner = ""
     bundle._arm_command_lock = threading.RLock()
+    bundle._head_command_lock = threading.RLock()
+    bundle._head_servo = None
+    bundle._head_gesture = None
+    bundle._head_motions_for = None
     bundle._arm_servo = None  # rollback: arm_servo disabled!
     bundle._servo = SimpleNamespace(dispatch=lambda a, kw: {"state": "running"})
     bundle._eef_grasp = eef_mod.TianyiEefGraspPlugin(
@@ -1074,6 +1082,10 @@ def test_arm_move_ctrl_owner_latched_and_released_by_arm_stop(monkeypatch, ros_s
     bundle._arm_gesture = _FakeArmGesture()
     bundle._arm_owner = ""
     bundle._arm_command_lock = threading.RLock()
+    bundle._head_command_lock = threading.RLock()
+    bundle._head_servo = None
+    bundle._head_gesture = None
+    bundle._head_motions_for = None
     bundle._arm_servo = arm_servo_mod.TianyiArmServoPlugin(
         {"dry_run": True}, "tianyi", ros2, conflict=bundle._arm_motion_problem
     )
