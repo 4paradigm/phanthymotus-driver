@@ -462,6 +462,34 @@ class PantherArmGestureExecutionTest(unittest.TestCase):
         self.assertEqual(len(sent_goals), 7)
         self.assertTrue(all(goal["side"] == "right" for goal in sent_goals))
 
+    def test_starting_joint_resting_slightly_outside_urdf_recovers_into_valid_targets(self):
+        # Observed on real Panther Pro (10.100.129.74): resting elbow joint_ra4
+        # can read +4.75 deg while URDF limit is [-127.77, 0.00] deg. Since all
+        # 8 arm joints are explicitly commanded to strictly validated in-limit
+        # targets (matching arm_control.home), arm_gesture must recover cleanly
+        # while still sizing the first segment from the actual starting pose.
+        device, sent_goals, _, _ = _make_device(
+            current_right_deg=[0.0, 0.0, 0.0, 0.0, 4.75, 0.0, 0.0, 0.0]
+        )
+        completions: list[tuple] = []
+        done = threading.Event()
+
+        def _capture(action_id, status, result, card):
+            completions.append((action_id, status, result, card))
+            done.set()
+
+        with (
+            patch.dict(sys.modules, _fake_ros_trajectory_modules()),
+            patch.object(device_module, "_notify_completion", side_effect=_capture),
+        ):
+            reply = device.arm_gesture({"action": "raise", "side": "right", "hold_s": 0.5, "speed": "low"})
+            device.arm_gesture_response_sent(reply["action_id"])
+            self.assertTrue(done.wait(timeout=3.0))
+
+        self.assertEqual(completions[0][1], "completed")
+        self.assertEqual(len(sent_goals), 4)
+        self.assertAlmostEqual(sent_goals[-1]["positions"][4], 0.0, places=6)
+
     def test_welcome_both_arms_and_handshake_single_arm_speed_bounds(self):
         device, sent_goals, switches, _ = _make_device()
         completions: list[tuple] = []

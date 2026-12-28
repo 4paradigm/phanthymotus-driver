@@ -1709,8 +1709,6 @@ class PantherDevice:
         waypoints, meta = plan_arm_gesture(action, args, arm_cfg)
         sides = tuple(meta["sides"])
         current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)}
-        hold_limit_tolerance = math.radians(float(arm_cfg.get("hold_limit_tolerance_deg", 0.5)))
-
         start_by_side: dict[str, list[float]] = {}
         limits_by_side: dict[str, dict[str, tuple[float, float]]] = {}
         for arm_side in sides:
@@ -1718,18 +1716,11 @@ class PantherDevice:
             missing = [name for name in names if name not in current]
             if missing:
                 raise RuntimeError(f"fresh /joint_states is missing: {', '.join(missing)}")
-            start_vals = [finite_number(current[name], f"current.{name}") for name in names]
-            effective_limits = intersect_joint_limits(
+            start_by_side[arm_side] = [
+                finite_number(current[name], f"current.{name}") for name in names
+            ]
+            limits_by_side[arm_side] = intersect_joint_limits(
                 names, self._model_joint_limits, self._joint_limits
-            )
-            limits_by_side[arm_side] = effective_limits
-            start_by_side[arm_side] = validate_joint_target(
-                names,
-                start_vals,
-                effective_limits,
-                current,
-                commanded_joint_names=set(),
-                hold_limit_tolerance_rad=hold_limit_tolerance,
             )
 
         for waypoint in waypoints:
