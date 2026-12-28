@@ -724,7 +724,7 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
         self.assertTrue(evt[2]["control_timeout"])
 
 
-class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
+class TestCardsSchemasAndManifest(unittest.TestCase):
     def test_manifest_matches_all_modes_and_schemas_are_valid(self):
         manifest = yaml.safe_load((DRIVER_DIR / "driver.yaml").read_text(encoding="utf-8"))
         manifest_cards = [(c["name"], c["type"]) for c in manifest["cards"]]
@@ -840,34 +840,27 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                     self.assertEqual(schema["x-completion"]["timeout"], expected_acp)
                     self.assertGreater(schema["x-completion"]["timeout"], cfg["control_timeout_s"] + cfg["timeout_s"])
                     self.assertEqual(set(schema["properties"]["action"]["enum"]), set(schema["x-action-params"]))
-                # Interrupt/stop actions must be barrier-exempt (on_interrupt_*) in live mode
-                # WITHOUT binding on_interrupt_all / on_interrupt_speak (so user chat barge-in never aborts pipetting).
+                # Only global device interrupts (stop_all_device, resolve_dialog) bind non-barge-in on_interrupt_*;
+                # scoped module stops intentionally omit x-hooks so stopping one module does not cancel pipetting.
+                self.assertNotIn("x-hooks", tools["modules"]["inputSchema"])
                 if cfg["mode"] == "live_readonly":
                     self.assertNotIn("x-hooks", tools["device"]["inputSchema"])
-                    self.assertNotIn("x-hooks", tools["modules"]["inputSchema"])
                 else:
                     dev_hooks = tools["device"]["inputSchema"]["x-hooks"]
-                    mod_hooks = tools["modules"]["inputSchema"]["x-hooks"]
                     self.assertEqual(dev_hooks["on_interrupt_motion"], {"action": "stop_all_device", "params": {}})
                     self.assertEqual(dev_hooks["on_interrupt_dialog"], {"action": "resolve_dialog", "params": {"user_selection": "5"}})
-                    self.assertEqual(mod_hooks["on_interrupt_scan"], {"action": "stop_scan", "params": {"scanner_name": "RobotScaner"}})
-                    self.assertEqual(mod_hooks["on_interrupt_temp"], {"action": "temp_stop", "params": {"temp_module": "TempControl1"}})
-                    self.assertEqual(mod_hooks["on_interrupt_shaker"], {"action": "heater_shaker_stop", "params": {"shaker_module": "HeatShaker1"}})
-                    self.assertEqual(mod_hooks["on_interrupt_pcr"], {"action": "pcr_stop", "params": {"pcr_name": "PCR1"}})
-                    for hooks in (dev_hooks, mod_hooks):
-                        self.assertNotIn("on_interrupt_all", hooks)
-                        self.assertNotIn("on_interrupt_speak", hooks)
-                        self.assertTrue(all(h.startswith("on_interrupt") for h in hooks))
-                        for binding in hooks.values():
-                            self.assertIn("params", binding)
+                    self.assertNotIn("on_interrupt_all", dev_hooks)
+                    self.assertNotIn("on_interrupt_speak", dev_hooks)
+                    self.assertTrue(all(h.startswith("on_interrupt") for h in dev_hooks))
+                    for binding in dev_hooks.values():
+                        self.assertIn("params", binding)
 
                     # Every declared x-hooks binding must succeed when fired directly with only its params.
                     ok_client, _ = make_client(lambda *_: {"id": 0, "isSuccess": True, "message": ""})
                     ok_dev = device.ISWDevice(ok_client, readonly=False)
-                    for cname, hooks in (("device", dev_hooks), ("modules", mod_hooks)):
-                        for binding in hooks.values():
-                            res = ok_dev.dispatch(cname, binding["action"], dict(binding["params"]))
-                            self.assertEqual(res["state"], "confirmed")
+                    for binding in dev_hooks.values():
+                        res = ok_dev.dispatch("device", binding["action"], dict(binding["params"]))
+                        self.assertEqual(res["state"], "confirmed")
 
     def test_per_card_lifecycle_is_reversible_and_isolated(self):
         client, _ = make_client(lambda *_: {"id": 0, "Status": "Idle", "State": False, "isSuccess": True, "IsSuccess": True})

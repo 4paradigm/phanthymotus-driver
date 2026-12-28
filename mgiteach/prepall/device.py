@@ -593,9 +593,8 @@ class ISWDevice:
             )
         if action == "pcr_stop":
             pcr_name = _require_str(args.get("pcr_name"), "pcr_name")
-            open_door = False if args.get("open_door") is None else _require_bool(args["open_door"], "open_door")
             method_name = str(args.get("method_name", "") or "").strip()
-            if method_name and not open_door:
+            if method_name:
                 return self._sync_control_no_lock("Pcr/StopMethod", PcrName=pcr_name, methodName=method_name)
             return self._sync_control_no_lock("Pcr/Stop", PcrName=pcr_name)
         raise ValueError(f"modules 不支持动作 {action}")
@@ -750,7 +749,12 @@ class ISWDevice:
         if expected is None:
             return {"state": "accepted", **extra, action: status}
         value = self.field(status, key)
-        confirmed = as_bool(value) is True if expected is True else value == expected
+        if expected is True:
+            confirmed = as_bool(value) is True
+        elif isinstance(expected, str) and isinstance(value, str):
+            confirmed = value.strip().lower() == expected.strip().lower()
+        else:
+            confirmed = value == expected
         return {"state": "confirmed" if confirmed else "accepted", **extra, action: status}
 
     @staticmethod

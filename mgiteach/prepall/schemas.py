@@ -440,7 +440,7 @@ def validate_mix(args: dict) -> dict:
 
 
 def build_sensor_snapshot(tool_name: str, reader) -> dict:
-    """Shared sensor snapshot layout used identically by ISWDevice and PrepALLSimulator."""
+    """Build an aggregated domain sensor snapshot using the provided per-endpoint reader."""
     if tool_name == "safety_interlock":
         return {
             "emergency_stop": reader("emergency_stop_status"),
@@ -848,7 +848,7 @@ CARD_SPECS: dict[str, dict] = {
             "heater_shaker_stop": (["shaker_module", "is_stop_temp", "is_stop_shaker"], ["shaker_module"], "Stop heating and/or shaking on a heater-shaker module"),
             "pcr_door": (["pcr_name", "open"], ["pcr_name", "open"], "Open or close PCR module door (ACP async)"),
             "pcr_run": (["pcr_name", "method_name"], ["pcr_name", "method_name"], "Start specified PCR program method (ACP async)"),
-            "pcr_stop": (["pcr_name", "method_name", "open_door"], ["pcr_name"], "Stop PCR program (stops and opens door when method_name is omitted or open_door=true)"),
+            "pcr_stop": (["pcr_name", "method_name"], ["pcr_name"], "Stop PCR program (provide method_name for Pcr/StopMethod without opening door; omit method_name for Pcr/Stop to stop and open door)"),
         },
         "properties": {
             "area": _str_select(_AREA_OPTIONS, "Scan area (Deck or Stack)", default="Deck"),
@@ -873,15 +873,8 @@ CARD_SPECS: dict[str, dict] = {
             "is_stop_shaker": _bool_select(True, "Stop shaking (default true)"),
             "pcr_name": {"type": "string", "default": "PCR1", "description": "PCR module name from PcrConfig.json (default PCR1)"},
             "open": _bool_select(True, "PCR door target state", true_title="Open (true)", false_title="Close (false)"),
-            "method_name": {"type": "string", "description": "PCR method name (query via modules.pcr_methods)"},
-            "open_door": _bool_select(False, "Also open PCR door when stopping (default false)"),
+            "method_name": {"type": "string", "description": "PCR method name (query via modules.pcr_methods; for pcr_stop, omit to stop and open door)"},
         },
         "async_actions": ["scan", "temp_set", "heater_shaker_set", "pcr_door", "pcr_run"],
-        "hooks": {
-            "on_interrupt_scan": {"action": "stop_scan", "params": {"scanner_name": "RobotScaner"}},
-            "on_interrupt_temp": {"action": "temp_stop", "params": {"temp_module": "TempControl1"}},
-            "on_interrupt_shaker": {"action": "heater_shaker_stop", "params": {"shaker_module": "HeatShaker1"}},
-            "on_interrupt_pcr": {"action": "pcr_stop", "params": {"pcr_name": "PCR1"}},
-        },
     },
 }
