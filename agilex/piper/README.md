@@ -55,10 +55,17 @@ deliberate pull and stop behavior on the installed firmware before deployment.
 Enabling the card alone permits telemetry only. Under force_interact,
 configure each direction separately (handover_give and handover_receive).
 Each mapping requires a measured threshold_nm floor, confirm_samples
-minimum (2–20) and torque_nm cap. Requests may tighten these bounds only.
+minimum (2–20), confirm_duration_s and torque_nm cap. The same dominant
+source must exceed the threshold for both the sample count and duration.
+Measure the duration against transient bumps and intentional pulls.
+Set open_width_mm for give and close_width_mm for receive in the respective
+profile. Use a reachable opening calibrated for the intended object under
+load. Requests can reduce travel only. A blockage before this target remains
+an error because contact alone cannot distinguish a grasp from an obstruction.
+Passive read_effort remains available after stop on an existing connection.
 Record machine, firmware, payload, pose, idle noise, trigger traces and
 stop latency for both stop actions before deployment. Recalibrate when
-the setup changes. Timing and travel defaults remain estimates.
+the setup changes. Polling and baseline sizes remain estimates.
 
 Start the card with the arm pre-positioned. Each `handover_give` (open) or
 `handover_receive` (close) requires manual motion permission and explicit

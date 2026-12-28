@@ -149,7 +149,8 @@ class _FakeRuntime(UnifiedControlPlugin):
         self.receipts = []
         self.config["force_interact"] = {
             action: dict(threshold_nm=.3, confirm_samples=3 if action == "handover_give" else 2,
-                         torque_nm=.5, stall_timeout_s=.3)
+                         torque_nm=.5, stall_timeout_s=.3, confirm_duration_s=.1,
+                         open_width_mm=65., close_width_mm=8.)
             for action in ("handover_give", "handover_receive")
         }
 
@@ -220,6 +221,37 @@ class PiperForceInteractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "calibration"):
             card.dispatch("handover_give", dict(workspace_clear=True, threshold_nm=.5))
         self.assertFalse(runtime.driver.gripper_moves)
+
+    def test_calibrated_travel_and_duration_are_mandatory(self):
+        runtime = _FakeRuntime(_FakeDriver())
+        card = PiperForceInteractPlugin(runtime)
+        card.dispatch("start", {})
+        for action, key, excessive in (("handover_receive", "close_width_mm", 5.),
+                                       ("handover_give", "open_width_mm", 70.)):
+            profile = runtime.config["force_interact"][action]
+            with self.assertRaisesRegex(ValueError, key):
+                card.dispatch(action, {"workspace_clear": True, key: excessive})
+            for field in (key, "confirm_duration_s"):
+                value = profile.pop(field)
+                with self.assertRaisesRegex(ValueError, field):
+                    card.dispatch(action, {"workspace_clear": True, field: value})
+                profile[field] = value
+        self.assertFalse(runtime.driver.gripper_moves)
+
+    def test_short_or_alternating_spikes_do_not_open(self):
+        driver = _FakeDriver()
+        now = [0.]
+        def advance(dt):
+            now[0] += dt
+            driver.refresh_timestamps()
+            if now[0] >= .1:
+                axis = int(now[0] * 20) % 2
+                driver.arm.efforts_milli[:2] = [950, -50] if axis else [100, 950]
+        card = PiperForceInteractPlugin(_FakeRuntime(driver), clock=lambda: now[0], sleeper=advance)
+        card.dispatch("start", {})
+        with self.assertRaises(TimeoutError):
+            card.dispatch("handover_give", dict(workspace_clear=True, timeout_s=1.))
+        self.assertFalse(driver.gripper_moves)
 
     def test_wrong_direction_after_trigger(self):
         driver = _FakeDriver()
@@ -293,6 +325,7 @@ class PiperForceInteractTests(unittest.TestCase):
         )
         self.assertTrue(res["triggered"])
         self.assertTrue(res["gripper_moved"])
+        self.assertGreaterEqual(now[0], .24)
         self.assertEqual(res["trigger_source"], "J3")
         self.assertEqual(driver.gripper_moves, [(64.0, 0.45)])
         self.assertFalse(res["motor_torque_released"])
@@ -478,7 +511,8 @@ class PiperForceInteractTests(unittest.TestCase):
                 driver.arm.efforts_milli[2] = 900
 
         card._sleep = advance
-        stamps = iter([.01, .01, .02, .03, .32])
+        card._clock = lambda: samples * .02
+        stamps = iter([.02, .02, .03, .04, .33])
 
         def blocked(dt):
             driver.gripper_width_mm = 28.
@@ -486,11 +520,11 @@ class PiperForceInteractTests(unittest.TestCase):
             driver.now = next(stamps)
 
         driver.refresh_timestamps(0.)
-        with patch("time.monotonic", new=lambda: driver.now), patch("time.time", return_value=.008), patch(
+        with patch("time.monotonic", new=lambda: driver.now), patch("time.time", new=lambda: driver.now), patch(
                 "agilex.piper.arm.time.sleep", side_effect=blocked):
             with self.assertRaisesRegex(RuntimeError, "contact unverified"):
                 card.dispatch("handover_receive", args)
-        self.assertEqual(driver.now, .32)
+        self.assertEqual(driver.now, .33)
         self.assertEqual(driver.arm.GripperCtrl.call_args.args[0], 28000)
         self.assertFalse(hasattr(driver, "require_control_permission"))
 
@@ -578,7 +612,9 @@ class PiperForceInteractTests(unittest.TestCase):
 
         driver = _FakeDriver()
         now = time.time()
-        hi_msgs = [ArmMsgFeedbackHighSpd(can_id=0x251 + i, motor_speed=100, current=250, pos=0, effort=350) for i in range(6)]
+        hi_msgs = [ArmMsgFeedbackHighSpd(can_id=0x251 + i, motor_speed=100, current=1000, pos=0) for i in range(6)]
+        for message in hi_msgs:
+            message.cal_effort()
         lo_msgs = [ArmMsgFeedbackLowSpd(can_id=0x261 + i, vol=242, foc_temp=36, motor_temp=31, foc_status=0, bus_current=50) for i in range(6)]
         hi_ns = types.SimpleNamespace(time_stamp=now, **{f"motor_{i + 1}": hi_msgs[i] for i in range(6)})
         lo_ns = types.SimpleNamespace(time_stamp=now, **{f"motor_{i + 1}": lo_msgs[i] for i in range(6)})
@@ -587,8 +623,8 @@ class PiperForceInteractTests(unittest.TestCase):
         driver.refresh_timestamps(now)
 
         snap = driver.get_effort(now=now)
-        self.assertEqual(snap["joint_effort_nm"], [0.35] * 6)
-        self.assertEqual(snap["motor_current_a"], [0.25] * 6)
+        self.assertEqual(snap["joint_effort_nm"], [round(1.18125, 4)] * 3 + [round(.95844, 4)] * 3)
+        self.assertEqual(snap["motor_current_a"], [1.] * 6)
         self.assertEqual(snap["motor_speed_rad_s"], [0.1] * 6)
         self.assertEqual(snap["bus_voltage_v"], [24.2] * 6)
         self.assertEqual(snap["motor_temp_c"], [31.0] * 6)

@@ -32,10 +32,8 @@ PREFIX = "force_interact"
 MOTION_ACTIONS = ("handover_give", "handover_receive")
 POLL_INTERVAL_S = 0.02
 BASELINE_SAMPLES = 5
-# Estimated timing and travel defaults for supervised testing only.
+# Estimated timing defaults for supervised testing only.
 DEFAULT_TIMEOUT_S = 15.0
-DEFAULT_GIVE_OPEN_WIDTH_MM = 65.0
-DEFAULT_RECEIVE_CLOSE_WIDTH_MM = 5.0
 
 
 def effort_delta_nm(sample: dict, baseline_joints: list[float], baseline_gripper: float) -> tuple[float, str]:
@@ -97,16 +95,14 @@ class PiperForceInteractPlugin:
                 "title": "Release opening (mm)",
                 "minimum": 0.0,
                 "maximum": 70.0,
-                "default": DEFAULT_GIVE_OPEN_WIDTH_MM,
-                "description": "Target gripper opening (mm) for handover_give once a human pull is confirmed.",
+                "description": "Optional opening (mm), at most the calibrated release width.",
             },
             "close_width_mm": {
                 "type": "number",
                 "title": "Grasp opening (mm)",
                 "minimum": 0.0,
                 "maximum": 70.0,
-                "default": DEFAULT_RECEIVE_CLOSE_WIDTH_MM,
-                "description": "Target gripper opening (mm) for handover_receive once contact is confirmed.",
+                "description": "Optional opening (mm), at least the calibrated object width.",
             },
             "torque_nm": {
                 "type": "number",
@@ -210,18 +206,20 @@ class PiperForceInteractPlugin:
             args, "confirm_samples", samples, samples, 20, integer=True
         )
         torque_nm = number(args, "torque_nm", limit, 0.05, limit)
-        if action == "handover_give":
-            target_width_mm = number(
-                args, "open_width_mm", DEFAULT_GIVE_OPEN_WIDTH_MM, 0.0, 70.0
-            )
-        else:
-            target_width_mm = number(
-                args, "close_width_mm", DEFAULT_RECEIVE_CLOSE_WIDTH_MM, 0.0, 70.0
-            )
+        giving = action == "handover_give"
+        key = "open_width_mm" if giving else "close_width_mm"
+        width = number(profile, key, None, 0., 70.)
+        # Requests may reduce travel, never exceed the calibrated opening
+        # or close further than the verified object-specific target.
+        target_width_mm = number(args, key, width, 0. if giving else width, width if giving else 70.)
+        duration = number(profile, "confirm_duration_s", None, POLL_INTERVAL_S, 90.)
+        if duration >= timeout_s:
+            raise ValueError("confirm_duration_s must be shorter than timeout_s")
         # Installed firmware and payload determine the longest normal pause.
         stall_timeout = (number(profile, "stall_timeout_s", None, .05, 5.)
                          if action == "handover_receive" else None)
         return {
+            "confirm_duration_s": duration,
             "stall_timeout_s": stall_timeout,
             "threshold_nm": threshold_nm,
             "timeout_s": timeout_s,
@@ -247,7 +245,7 @@ class PiperForceInteractPlugin:
 
         def sample():
             self._check_motion()
-            # Stale feedback invalidates the consecutive contact evidence.
+            # Stale feedback aborts the entire handover.
             snap = driver.get_effort()
             if snap["error_code"] or snap["motor_faults"]:
                 raise RuntimeError(f"Arm fault: {snap['error_code']} {snap['motor_faults']}")
@@ -259,6 +257,8 @@ class PiperForceInteractPlugin:
         deadline = self._clock() + params["timeout_s"]
         last_stamp = None
         consecutive = 0
+        candidate = None
+        since = None
         while self._clock() < deadline:
             snap = sample()
             stamp = snap["feedback_time"]
@@ -274,13 +274,22 @@ class PiperForceInteractPlugin:
                     grip = sum(item["gripper_effort_nm"] for item in baseline) / BASELINE_SAMPLES
             else:
                 delta, source = effort_delta_nm(snap, joints, grip)
-                consecutive = consecutive + 1 if delta >= params["threshold_nm"] else 0
-                if consecutive >= params["confirm_samples"]:
-                    break
+                now = self._clock()
+                if delta < params["threshold_nm"]:
+                    candidate = None
+                else:
+                    if candidate != source:
+                        candidate, since, consecutive = source, now, 0
+                    consecutive += 1
+                    if (now < deadline and consecutive >= params["confirm_samples"]
+                            and now - since >= params["confirm_duration_s"]):
+                        break
             self._sleep(POLL_INTERVAL_S)
         else:
             raise TimeoutError("Timed out waiting for sustained contact")
 
+        if self._clock() >= deadline:
+            raise TimeoutError("Timed out waiting for sustained contact")
         self._check_motion()
         ready_to_move(driver.get_state())
         current = driver.get_gripper()
@@ -296,7 +305,7 @@ class PiperForceInteractPlugin:
         self._check_motion()
         return {"state": "completed", "action": action, "triggered": True,
                 "gripper_moved": abs(actual.width_mm - current.width_mm) > .5,
-                "completion_reason": "target_width",
+                "completion_reason": "target_width", "retention_verified": False,
                 "trigger_delta_nm": delta, "trigger_source": source,
                 "target_width_mm": target, "gripper": asdict(actual),
                 "effort_at_trigger": snap, "motor_torque_released": False}
