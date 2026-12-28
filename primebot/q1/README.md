@@ -469,6 +469,28 @@ been measured. The joint leans right for positive `waist_roll_joint`, so the car
 both ways.
 `/aima/hal/joint/state` arrives at about 19 Hz.
 
+## Single-joint control with `joint_command`
+
+`move_joint` accepts one exact joint name and one absolute target. It supports
+the ten waist and arm joints exposed by the SDK's `BIPED_CUSTOM_UPPER` mode.
+The card uses the shared motion worker and the waist card's mode checks,
+speed limit, and return to walk-run mode. The other upper-body joints are
+commanded to their initial measured positions. The card requires fresh joint
+feedback while streaming the movement, including the return.
+
+Use `start` to enable the card when Q1 is standing stably with clearance around
+it. For example, command the left elbow to 30 degrees with:
+
+```json
+{"action":"move_joint","name":"left_elbow_joint","angle":30,"unit":"deg","hold_s":1,"confirm":true}
+```
+
+`deg` is the default. `rad` uses the same coordinate convention as
+`joint_angles`. The completion reports the commanded target and any available
+measured angle in radians before returning. The motion holds the target for
+`hold_s` seconds, then returns to the starting pose. With fresh feedback and
+the mode still available, `stop_move` ends the excursion and returns early.
+
 ## Deployment
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the

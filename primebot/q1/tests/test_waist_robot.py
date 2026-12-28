@@ -158,14 +158,14 @@ class WaistRobotFixture(unittest.TestCase):
             self.bundle.action_response_sent(result.get("action_id"))
         return result
 
-    def expect(self, reply, state, timeout=15):
+    def expect(self, reply, state, timeout=15, *, card="waist"):
         self.assertTrue(reply["accepted"], reply)
-        self.wait(lambda: not self.call("status").get("busy", True), timeout)
-        result = self.call("status")
+        self.wait(lambda: not self.call("status", card=card).get("busy", True), timeout)
+        result = self.call("status", card=card)
         self.assertEqual(result["state"], state, result)
         path, body = self.callbacks.get(timeout=4)
         self.assertEqual(path, "/api/acp/complete")
-        self.assertEqual((body["action_id"], body["tool"]), (reply["action_id"], "waist"))
+        self.assertEqual((body["action_id"], body["tool"]), (reply["action_id"], card))
         self.assertEqual(body["status"], {"completed": "completed", "stopped": "cancelled", "failed": "error"}[state])
         return result
 
@@ -175,6 +175,21 @@ class WaistRobotFixture(unittest.TestCase):
 
 
 class WaistStartupTest(WaistRobotFixture):
+    def test_single_joint_reaches_absolute_target_then_returns(self):
+        card, name = "joint_command", "left_elbow_joint"
+        args = {"card": card, "name": name, "angle": 30, "confirm": True, "hold_s": .2}
+        self.assertEqual(self.call("move_joint", **args)["error"], "单关节控制卡已停用")
+        self.assertEqual(self.call("start", card=card)["state"], "ready")
+        result = self.expect(self.call("move_joint", **args), "completed", card=card)
+        self.assertEqual(self.mode, WALK)
+        self.assertAlmostEqual(result["measured_rad"], math.pi / 6, delta=.01)
+        frames = self.frames()
+        self.assertAlmostEqual(min(frame[name] for _, frame, _ in frames), math.pi / 6)
+        self.assertAlmostEqual(frames[-1][1][name], STAND[name])
+        for _, frame, _ in frames:
+            for other in set(waist.UPPER_JOINTS) - {name}:
+                self.assertAlmostEqual(frame[other], STAND[other])
+
     def test_waist_card_starts_disabled(self):
         def turn():
             return self.call("turn", confirm=True, yaw_deg=10)

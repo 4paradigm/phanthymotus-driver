@@ -8,6 +8,7 @@ from camera_rgb import CameraRgbCard
 from expression import ExpressionCard
 from imu import ImuCard
 from joints import JointsCard
+from joint_command import JointCommandCard
 from led import LedCard
 from mic import MicCard
 from preset_postures import PresetPosturesCard
@@ -40,6 +41,7 @@ def build_plugins(config, namespace, ros):
         LocoCard(link),
         WaistCard(link),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"], publish_angles=True),
+        JointCommandCard(link),
         ExpressionCard(config["ros"]["robot_domain_id"]),
         CameraRgbCard(namespace, ros, config.get("camera_rgb", {})),
         VisionCaptureCard(config.get("vision_capture", {}),
