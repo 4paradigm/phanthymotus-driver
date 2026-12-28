@@ -1577,7 +1577,7 @@ class AudioPlugin:
             except Exception as exc:
                 return {"state": "error", "interrupted": False, "interrupt_error": str(exc)}
         if not cancelled:
-            return {"state": "idle", "interrupted": True, "interrupt": response}
+            return {"state": "idle", "interrupted": False}
         if not active.get("auto"):
             _acp_notify(
                 active["action_id"],
@@ -2269,11 +2269,7 @@ class FacePlayPlugin:
         self._catalog_stop = threading.Event()
         self._catalog_thread: threading.Thread | None = None
         self._catalog_retry_sec = max(0.05, float(catalog_retry_sec))
-        self._catalog_loader = (
-            catalog_loader
-            if catalog_loader is not None
-            else (getattr(audio.nodes, "motion_catalog", None) if catalog_available else None)
-        )
+        self._catalog_loader = catalog_loader
         self.expressions = dict(ExpressionPlugin.EXPRESSIONS)
         if catalog_available:
             self.expressions = {
@@ -2487,7 +2483,7 @@ class FacePlayPlugin:
         # `face_play` recovers without a container restart (AgiBot A3 pattern).
         if not self._catalog_loaded and callable(self._catalog_loader):
             self._start_catalog_refresh()
-        return {"state": "idle"}
+        return {"state": "ready"}
 
     def stop(self):
         self._catalog_stop.set()
@@ -2509,8 +2505,6 @@ class FacePlayPlugin:
 
     def dispatch(self, action, args):
         if action == "start":
-            if not self._catalog_loaded:
-                self._ensure_catalog_loaded()
             self.arbiter.set_canvas_active(True, args.get("instance_id"))
             return {"state": "ready", **self.arbiter.info()}
         if action == "stop":
@@ -2536,8 +2530,6 @@ class FacePlayPlugin:
                 "interrupted": bool(stopped.get("interrupted")),
             }
         if action == "config":
-            if not self._catalog_loaded:
-                self._ensure_catalog_loaded()
             clean = {
                 k: v for k, v in args.items()
                 if not str(k).startswith("_") and k != "instance_id"
@@ -2550,8 +2542,6 @@ class FacePlayPlugin:
             info = self.arbiter.info()
             return {"state": "ready" if info["canvas_active"] else "idle", "config": applied}
         if action == "list":
-            if not self._catalog_loaded:
-                self._ensure_catalog_loaded()
             info = self.arbiter.info()
             expressions = self.expressions
             return {
@@ -2561,8 +2551,6 @@ class FacePlayPlugin:
                 "config": info["config"],
             }
         if action == "play":
-            if not self._catalog_loaded:
-                self._ensure_catalog_loaded()
             expressions = self.expressions
             raw_name = args.get("name") or args.get("expression") or args.get("emotion") or ""
             name = u1_face_play.resolve_expression_name(raw_name, expressions)
@@ -2826,7 +2814,13 @@ def build_plugins(config: dict, namespace: str, ros) -> list:
     face_play_cfg = (config.get("plugins") or {}).get("face_play") if isinstance(config, dict) else None
     plugins = [_LifecyclePlugin(nodes), MicPlugin(nodes), SpeakerPlugin(nodes), audio,
                ExpressionPlugin(audio, motion_catalog, catalog_available),
-               FacePlayPlugin(audio, face_play_cfg, motion_catalog, catalog_available),
+               FacePlayPlugin(
+                   audio,
+                   face_play_cfg,
+                   motion_catalog,
+                   catalog_available,
+                   catalog_loader=nodes.motion_catalog if catalog_available else None,
+               ),
                HeadPlugin(audio, motion_catalog, catalog_available),
                SystemControlsPlugin(nodes),
                camera_left, camera_right]

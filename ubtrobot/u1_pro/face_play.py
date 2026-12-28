@@ -407,6 +407,8 @@ class U1FaceArbiter:
       tracked separately alongside live audio-stream activity (`is_speech_playing`),
       so an LLM turn finishing before TTS audio finishes never prematurely clears
       `speaking` or fires a mid-sentence closing blink.
+    - Any injected `clock` must share the same monotonic timebase as the backend
+      (`AudioPlugin` / `U1Nodes`), since `now` is compared against backend timestamps.
     """
 
     HOOKS = HOOKS

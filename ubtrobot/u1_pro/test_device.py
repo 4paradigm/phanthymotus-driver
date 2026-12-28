@@ -1696,8 +1696,8 @@ class U1CardContractTests(unittest.TestCase):
         head = device.HeadPlugin(audio)
         tts = audio
 
-        # Boot-time plugin.start() does NOT activate Canvas x-hooks.
-        self.assertEqual(face_play.start(), {"state": "idle"})
+        # Boot-time plugin.start() returns ready without activating Canvas x-hooks.
+        self.assertEqual(face_play.start(), {"state": "ready"})
         skipped = face_play.dispatch("effect", {"hook_id": "on_thinking"})
         self.assertEqual(skipped, {"state": "skipped", "reason": "card_not_started"})
         self.assertEqual(nodes.string_calls, [])
@@ -2281,17 +2281,48 @@ class U1CardContractTests(unittest.TestCase):
         finally:
             face_play.stop()
 
-        # On-demand recovery in `dispatch("config", ...)` also succeeds without waiting for boot thread.
-        ondemand_plugin = device.FacePlayPlugin(
+        # MCP dispatch paths must NOT synchronously invoke the potentially slow catalog_loader.
+        sync_calls = [0]
+
+        def slow_loader():
+            sync_calls[0] += 1
+            return ready_catalog
+
+        nonblocking_plugin = device.FacePlayPlugin(
             audio,
             motion_catalog={},
             catalog_available=True,
-            catalog_loader=lambda: ready_catalog,
+            catalog_loader=slow_loader,
             schedule=lambda d, cb: None,
         )
-        applied = ondemand_plugin.dispatch("config", {"on_thinking": "thinking", "on_speaking": "smile"})
-        self.assertEqual(applied["config"]["effects"]["on_thinking"], "thinking")
-        self.assertEqual(applied["config"]["effects"]["on_speaking"], "smile")
+        self.assertEqual(nonblocking_plugin.dispatch("list", {})["expressions"], [])
+        self.assertEqual(sync_calls[0], 0)
+
+    def test_stop_owned_reports_not_interrupted_when_action_completes_during_interrupt(self):
+        import device
+
+        nodes = FakeNodes()
+        audio = device.AudioPlugin(nodes)
+        face = device.FacePlayPlugin(audio, schedule=lambda d, cb: None)
+        face.dispatch("play", {"name": "thinking", "action_id": "race-done"})
+        vendor_uuid = audio.active_snapshot()["vendor_uuid"]
+
+        def interrupt_after_natural_completion(_name):
+            audio._on_playback_state({
+                "uuid": vendor_uuid,
+                "phase": "result",
+                "success": True,
+                "state_name": "COMPLETED",
+            })
+            return {"success": True}
+
+        nodes.trigger_call = interrupt_after_natural_completion
+        with mock.patch.object(device, "_acp_notify") as notify:
+            result = face.dispatch("cancel", {})
+        self.assertEqual(result["state"], "idle")
+        self.assertFalse(result["interrupted"])
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[:2], ("race-done", "completed"))
 
 
 if __name__ == "__main__":

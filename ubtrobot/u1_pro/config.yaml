@@ -27,4 +27,7 @@ plugins:
       on_thinking: "thinking"
       on_speaking: "smile"
       on_error: "confused"
+      # Closing blink runs on silent turns and long speech (after `on_speaking`
+      # completes); shorter utterances let `smile` finish naturally instead of
+      # hard-cutting the facial servos.
       on_idle: "blink"
