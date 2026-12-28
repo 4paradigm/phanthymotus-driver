@@ -21,6 +21,7 @@ import socket
 import threading
 import time
 import uuid
+from collections import deque
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -110,26 +111,149 @@ class DualDomainROS2:
         rclpy.init(context=self.ctx_core, domain_id=core_domain_id)
         self.executor_core = rclpy.executors.MultiThreadedExecutor(context=self.ctx_core)
         self._threads: list[threading.Thread] = []
+        self._task_lock = threading.Lock()
+        self._stopping = threading.Event()
+        self._pending: dict[str, deque] = {"robot": deque(), "core": deque()}
+        self._threads_by_label: dict[str, threading.Thread] = {}
+        self._executors_by_label = {"robot": self.executor_robot, "core": self.executor_core}
+        self._contexts_by_label = {"robot": self.ctx_robot, "core": self.ctx_core}
+        self._recoveries: dict[str, int] = {"robot": 0, "core": 0}
+
+    @staticmethod
+    def _is_invalid_handle(exc: BaseException) -> bool:
+        message = str(exc)
+        return (
+            type(exc).__name__ == "InvalidHandle"
+            or "Destroyable" in message
+            or "destruction was requested" in message
+        )
+
+    def _drain_tasks(self, label: str) -> None:
+        while True:
+            with self._task_lock:
+                queue = self._pending[label]
+                task = None
+                while queue:
+                    candidate = queue.popleft()
+                    if not candidate["claimed"]:
+                        candidate["claimed"] = True
+                        task = candidate
+                        break
+            if task is None:
+                return
+            try:
+                task["result"] = task["fn"]()
+            except Exception as exc:
+                task["error"] = exc
+            finally:
+                task["done"].set()
+
+    def run_on_executor(self, label: str, fn, timeout: float = 2.0):
+        if label not in self._pending:
+            raise ValueError(f"unknown executor label: {label}")
+        with self._task_lock:
+            thread = self._threads_by_label.get(label)
+            context = self._contexts_by_label.get(label)
+            run_inline = (
+                self._stopping.is_set()
+                or thread is None
+                or not thread.is_alive()
+                or thread is threading.current_thread()
+                or (context is not None and not context.ok())
+            )
+            if not run_inline:
+                task = {
+                    "fn": fn,
+                    "done": threading.Event(),
+                    "claimed": False,
+                    "result": None,
+                    "error": None,
+                }
+                self._pending[label].append(task)
+                executor = self._executors_by_label.get(label)
+        if run_inline:
+            return fn()
+        wake = getattr(executor, "wake", None)
+        if callable(wake):
+            try:
+                wake()
+            except Exception:
+                pass
+        if not task["done"].wait(timeout=timeout):
+            should_run = False
+            with self._task_lock:
+                if not task["claimed"]:
+                    task["claimed"] = True
+                    should_run = True
+            if not should_run:
+                return None
+            print(
+                f"[ros2] {label} executor task timed out after {timeout}s; running inline",
+                flush=True,
+            )
+            return fn()
+        if task["error"] is not None:
+            raise task["error"]
+        return task["result"]
 
     def start_spin(self) -> None:
         def spin(executor, context, label):
             try:
-                while context.ok():
-                    executor.spin_once(timeout_sec=0.1)
-            except Exception as exc:
-                print(f"[ros2] {label} executor stopped: {exc}", flush=True)
+                while not self._stopping.is_set() and context.ok():
+                    self._drain_tasks(label)
+                    try:
+                        executor.spin_once(timeout_sec=0.05)
+                    except Exception as exc:
+                        if self._stopping.is_set() or not context.ok():
+                            break
+                        if self._is_invalid_handle(exc):
+                            with self._task_lock:
+                                self._recoveries[label] += 1
+                                count = self._recoveries[label]
+                            if count <= 5 or count % 100 == 0:
+                                print(
+                                    f"[ros2] {label} executor recovered from destroyed handle "
+                                    f"(count={count}): {exc}",
+                                    flush=True,
+                                )
+                            time.sleep(0.01)
+                            continue
+                        if type(exc).__name__ == "ExternalShutdownException":
+                            break
+                        print(f"[ros2] {label} executor stopped: {exc}", flush=True)
+                        break
+                    self._drain_tasks(label)
+            finally:
+                self._drain_tasks(label)
 
         for executor, context, label in (
             (self.executor_robot, self.ctx_robot, "robot"),
             (self.executor_core, self.ctx_core, "core"),
         ):
-            thread = threading.Thread(target=spin, args=(executor, context, label), daemon=True)
+            thread = threading.Thread(
+                target=spin,
+                args=(executor, context, label),
+                daemon=True,
+                name=f"ros2-{label}-spin",
+            )
+            with self._task_lock:
+                self._threads.append(thread)
+                self._threads_by_label[label] = thread
             thread.start()
-            self._threads.append(thread)
 
     def shutdown(self) -> None:
         import rclpy
 
+        self._stopping.set()
+        for executor in (self.executor_robot, self.executor_core):
+            wake = getattr(executor, "wake", None)
+            if callable(wake):
+                try:
+                    wake()
+                except Exception:
+                    pass
+        for thread in self._threads:
+            thread.join(timeout=2.0)
         self.executor_robot.shutdown()
         self.executor_core.shutdown()
         if rclpy.ok(context=self.ctx_robot):

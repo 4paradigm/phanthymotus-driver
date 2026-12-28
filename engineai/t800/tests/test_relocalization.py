@@ -204,7 +204,10 @@ class SpatialTests(unittest.TestCase):
         self.assertIn("error", self.action("relocalize", {}))
         self.odom(11.)
         self.s._on_pointcloud(cloud(self.scan, 11.))
-        np.testing.assert_allclose(self.s._global_points, self.scan, atol=1e-6)
+        expected = device.ControlledSpatialPlugin._dedupe_frame_voxels(
+            self.scan, self.s._voxel_size
+        )[0]
+        np.testing.assert_allclose(self.s._global_points, expected, atol=1e-6)
         self.action("cancel_mapping", {})
         self.assertIn("error", self.action("relocalize", {}))
 

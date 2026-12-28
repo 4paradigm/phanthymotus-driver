@@ -1,6 +1,8 @@
 """Gravity-aligned Odin2 clouds: global planar map <- odom registration."""
 
 import math
+import multiprocessing
+import threading
 import time
 
 import numpy as np
@@ -51,10 +53,22 @@ def _features(points):
     # Suppress dominant horizontal surfaces before projecting walls into XY.
     if len(points) < 50 or not np.isfinite(points).all():
         raise ValueError("insufficient valid points")
-    if np.ptp(points[:, 2]) > 0.4:
-        heights, counts = np.unique(np.round(points[:, 2] / .1), return_counts=True)
-        for h in heights[counts > len(points) * .12]:
-            points = points[np.abs(points[:, 2] - h * .1) > .12]
+    z_span = float(np.ptp(points[:, 2]))
+    if z_span > 0.4:
+        bins = np.round(points[:, 2] / .1).astype(np.int64)
+        heights, counts = np.unique(bins, return_counts=True)
+        count_map = dict(zip(heights.tolist(), counts.tolist()))
+        # Use a 3-bin (0.3 m) sliding window so slabs split across 0.1 m bin edges are still
+        # detected; scale the threshold up for short vertical spans to avoid removing walls.
+        thresh = max(.12, .45 / z_span)
+        limit = len(points) * thresh
+        filtered = points
+        for h in heights.tolist():
+            window = count_map.get(h - 1, 0) + count_map[h] + count_map.get(h + 1, 0)
+            if window > limit:
+                filtered = filtered[np.abs(filtered[:, 2] - h * .1) > .12]
+        if len(filtered) >= 50:
+            points = filtered
     xy = points[:, :2]
     if len(xy) < 50 or np.ptp(xy, axis=0).max() > 150:
         raise ValueError("insufficient structure or map extent exceeds 150 m")
@@ -132,8 +146,10 @@ def register(points, scan, verification, cancelled, deadline):
     from scipy.spatial import cKDTree
 
     def check():
-        if cancelled.is_set() or time.monotonic() >= deadline:
-            raise ValueError("relocalization cancelled or timed out")
+        if cancelled.is_set():
+            raise ValueError("relocalization cancelled (robot moved or stopped)")
+        if time.monotonic() >= deadline:
+            raise ValueError("relocalization timed out")
 
     check()
     target = _features(points)
@@ -167,3 +183,94 @@ def register(points, scan, verification, cancelled, deadline):
             raise ValueError("ambiguous map match")
     x, y = centre - pivot @ _rotation(angle)
     return (float(x), float(y), math.remainder(angle, math.tau)), score, overlap
+
+
+def _register_worker(conn, points, scan, verification, timeout_s):
+    """Run global registration in a fresh process to avoid GIL contention with ROS callbacks."""
+    try:
+        result = register(
+            points,
+            scan,
+            verification,
+            threading.Event(),
+            time.monotonic() + max(0.0, float(timeout_s)),
+        )
+        conn.send(("ok", result))
+    except Exception as exc:
+        conn.send(("err", type(exc).__name__, str(exc)))
+    finally:
+        conn.close()
+
+
+_WORKER_ERRORS = {
+    "ValueError": ValueError,
+    "KeyError": KeyError,
+    "IndexError": IndexError,
+    "OSError": OSError,
+    "RuntimeError": RuntimeError,
+}
+
+
+def register_isolated(
+    points, scan, verification, cancelled, deadline, *, subprocess_min_points=5_000
+):
+    """Run register() in a spawn subprocess for large clouds so ROS callbacks cannot starve it."""
+    if cancelled.is_set():
+        raise ValueError("relocalization cancelled (robot moved or stopped)")
+    if time.monotonic() >= deadline:
+        raise ValueError("relocalization timed out")
+    if len(points) < subprocess_min_points:
+        return register(points, scan, verification, cancelled, deadline)
+
+    ctx = multiprocessing.get_context("spawn")
+    parent_conn, child_conn = ctx.Pipe(duplex=False)
+    timeout_s = max(0.0, deadline - time.monotonic())
+    proc = ctx.Process(
+        target=_register_worker,
+        args=(child_conn, points, scan, verification, timeout_s),
+        daemon=True,
+    )
+    reply = None
+    try:
+        proc.start()
+        child_conn.close()
+        while True:
+            if parent_conn.poll(0.05):
+                reply = parent_conn.recv()
+                break
+            if cancelled.is_set():
+                raise ValueError("relocalization cancelled (robot moved or stopped)")
+            if time.monotonic() >= deadline:
+                raise ValueError("relocalization timed out")
+            if not proc.is_alive():
+                if parent_conn.poll(0.05):
+                    reply = parent_conn.recv()
+                    break
+                raise RuntimeError(
+                    f"relocalization worker exited unexpectedly (code={proc.exitcode})"
+                )
+    finally:
+        try:
+            child_conn.close()
+        except Exception:
+            pass
+        try:
+            parent_conn.close()
+        except Exception:
+            pass
+        if proc.pid is not None:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=1.0)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=1.0)
+            else:
+                proc.join(timeout=1.0)
+
+    if reply is None:
+        raise RuntimeError("relocalization worker returned no result")
+    if reply[0] == "ok":
+        return reply[1]
+    _, exc_name, message = reply
+    raise _WORKER_ERRORS.get(exc_name, RuntimeError)(message)

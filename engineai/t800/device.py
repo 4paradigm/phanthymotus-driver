@@ -66,7 +66,7 @@ from control import (
     validate_recording_frames,
 )
 from native_sdk import NativeSdkManager
-from relocalization import map_pose, read_pcd, register as register_clouds
+from relocalization import map_pose, read_pcd, register_isolated as register_clouds
 
 
 _BEST_EFFORT = QoSProfile(
@@ -601,38 +601,27 @@ class StatePlugin:
         from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 
         # Like G1's independent feedback readers, serialize each stream only
-        # with itself. The high-rate joint stream must not starve mode or motor updates.
+        # with itself. Shared default callback groups let high-rate streams
+        # starve lower-rate topics on MultiThreadedExecutor.
         self._running = True
-        self._sub_node.create_subscription(
-            JointState, self._topics["joint_state"], self._on_joints, _BEST_EFFORT,
-            callback_group=MutuallyExclusiveCallbackGroup(),
-        )
-        self._sub_node.create_subscription(
-            ImuInfo, self._topics["imu"], self._on_imu, _BEST_EFFORT
-        )
-        self._sub_node.create_subscription(
-            GamepadKeys, self._topics["gamepad"], self._on_gamepad, _BEST_EFFORT
-        )
-        self._sub_node.create_subscription(
-            MotorDebug, self._topics["motor_debug"], self._on_motor_debug, _BEST_EFFORT,
-            callback_group=MutuallyExclusiveCallbackGroup(),
-        )
-        self._sub_node.create_subscription(
-            JointState, self._topics["motor_state"], self._on_motor_state, _BEST_EFFORT
-        )
-        self._sub_node.create_subscription(
-            JointCommand, self._topics["motor_command"], self._on_motor_command, _BEST_EFFORT
-        )
-        self._sub_node.create_subscription(
-            JointCommand, self._topics["joint_command_feedback"], self._on_joint_command_feedback, _BEST_EFFORT
-        )
-        self._sub_node.create_subscription(
-            PowerInfo, self._topics["power"], self._on_power, _BEST_EFFORT
-        )
-        self._sub_node.create_subscription(
-            MotionState, self._topics["motion_state"], self._on_motion, _BEST_EFFORT,
-            callback_group=MutuallyExclusiveCallbackGroup(),
-        )
+        for msg_type, topic_key, callback in (
+            (JointState, "joint_state", self._on_joints),
+            (ImuInfo, "imu", self._on_imu),
+            (GamepadKeys, "gamepad", self._on_gamepad),
+            (MotorDebug, "motor_debug", self._on_motor_debug),
+            (JointState, "motor_state", self._on_motor_state),
+            (JointCommand, "motor_command", self._on_motor_command),
+            (JointCommand, "joint_command_feedback", self._on_joint_command_feedback),
+            (PowerInfo, "power", self._on_power),
+            (MotionState, "motion_state", self._on_motion),
+        ):
+            self._sub_node.create_subscription(
+                msg_type,
+                self._topics[topic_key],
+                callback,
+                _BEST_EFFORT,
+                callback_group=MutuallyExclusiveCallbackGroup(),
+            )
         self._timer = self._pub_node.create_timer(0.05, self._publish_tick)
 
     def stop(self) -> None:
@@ -6055,6 +6044,30 @@ class MicPlugin:
         return {"error": f"unknown mic action: {action}"}
 
 
+def _run_on_ros_executor(ros2, label: str, fn, timeout: float = 2.0):
+    """Run ROS entity teardown on the owning executor spin thread when available."""
+    runner = getattr(ros2, "run_on_executor", None)
+    if callable(runner):
+        return runner(label, fn, timeout=timeout)
+    return fn()
+
+
+def _create_isolated_subscription(node, msg_type, topic, callback, qos):
+    """Subscribe with an independent MutuallyExclusiveCallbackGroup when supported."""
+    try:
+        from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+
+        return node.create_subscription(
+            msg_type,
+            topic,
+            callback,
+            qos,
+            callback_group=MutuallyExclusiveCallbackGroup(),
+        )
+    except TypeError:
+        return node.create_subscription(msg_type, topic, callback, qos)
+
+
 class SpeakerPlugin:
     """Canvas PCM sink that plays through the T800 built-in speaker.
 
@@ -6070,6 +6083,7 @@ class SpeakerPlugin:
     _EOF_MAGIC = b"\x01\x00\xff\xff\x01\x00\xff\xff"  # G1 契约：utterance 结束标记
 
     def __init__(self, config: dict, namespace: str, ros2):
+        self._ros2 = ros2
         self._node = Node("t800_speaker", context=ros2.ctx_core)
         ros2.executor_core.add_node(self._node)
         self._subscription = None
@@ -6174,9 +6188,11 @@ class SpeakerPlugin:
         self._running = False
         self._startup_cancel.set()
         self._session += 1  # 使旧播放线程失效，防止其状态更新覆盖新会话
-        if self._subscription is not None:
-            self._node.destroy_subscription(self._subscription)
-            self._subscription = None
+        sub, self._subscription = self._subscription, None
+        if sub is not None:
+            _run_on_ros_executor(
+                self._ros2, "core", lambda: self._node.destroy_subscription(sub)
+            )
         while not self._queue.empty():
             try:
                 self._queue.get_nowait()
@@ -6305,7 +6321,8 @@ class SpeakerPlugin:
                     if startup_cancel.is_set() or self._session != session:
                         completion = "cancelled"
                         return
-                    self._subscription = self._node.create_subscription(
+                    self._subscription = _create_isolated_subscription(
+                        self._node,
                         AudioChunk,
                         topic,
                         lambda msg: self._on_chunk(msg, session, live_queue),
@@ -6602,20 +6619,20 @@ class VisionPlugin:
         self._cam_left_pub = self._pub_node.create_publisher(CompressedImage, self._cam_left_topic, _BEST_EFFORT)
         self._cam_right_pub = self._pub_node.create_publisher(CompressedImage, self._cam_right_topic, _BEST_EFFORT)
         self._depth_pub = self._pub_node.create_publisher(self._image_type, self._depth_topic, _BEST_EFFORT)
-        self._sub_node.create_subscription(
-            PointCloud2, self._topics["vision_cloud_raw"], self._on_cloud_raw, _BEST_EFFORT
+        _create_isolated_subscription(
+            self._sub_node, PointCloud2, self._topics["vision_cloud_raw"], self._on_cloud_raw, _BEST_EFFORT
         )
-        self._sub_node.create_subscription(
-            PointCloud2, self._topics["vision_cloud_slam"], self._on_cloud_slam, _BEST_EFFORT
+        _create_isolated_subscription(
+            self._sub_node, PointCloud2, self._topics["vision_cloud_slam"], self._on_cloud_slam, _BEST_EFFORT
         )
-        self._sub_node.create_subscription(
-            CompressedImage, self._topics["vision_camera_left"], self._on_camera_left, _BEST_EFFORT
+        _create_isolated_subscription(
+            self._sub_node, CompressedImage, self._topics["vision_camera_left"], self._on_camera_left, _BEST_EFFORT
         )
-        self._sub_node.create_subscription(
-            CompressedImage, self._topics["vision_camera_right"], self._on_camera_right, _BEST_EFFORT
+        _create_isolated_subscription(
+            self._sub_node, CompressedImage, self._topics["vision_camera_right"], self._on_camera_right, _BEST_EFFORT
         )
-        self._sub_node.create_subscription(
-            Image, self._topics["vision_depth"], self._on_depth, _RELIABLE
+        _create_isolated_subscription(
+            self._sub_node, Image, self._topics["vision_depth"], self._on_depth, _RELIABLE
         )
         self._initialized = True
         self._enabled_tools.update(self._TOOL_NAMES)
@@ -7062,6 +7079,8 @@ class ControlledSpatialPlugin:
     _NAV_ARRIVAL_HYSTERESIS_STEPS = 2     # 设计约束：至少 2 帧递增时间戳观测均达标，防单帧抖动误判
     _NAV_STALL_MOVE_EPSILON = 0.05        # 保守初估 (0.05m / 0.05rad)：判定“确有移动”的进度阈值
     _NAV_STEP_LEASE_MAX_S = 3.0           # 保守初估：单步看门狗租约上限，失联最迟 3s 内自动归零
+    _VOXEL_PACK_LIMIT = 1 << 20           # 3×21-bit 打包进非负 int64，0.05m 下覆盖约 ±52 km
+    _VOXEL_KEY_MERGE_BATCH = 20_000       # 增量体素 set 攒满后归并到排序 int64 主数组
 
     def __init__(self, plugin_config: dict, namespace: str, ros2, locomotion=None):
         self._config = plugin_config
@@ -7129,7 +7148,11 @@ class ControlledSpatialPlugin:
         self._reloc_cancel = None
         self._reloc_origin = None
         self._current_pose: dict | None = None
-        self._global_points: np.ndarray | None = None
+        self._point_chunks: list[np.ndarray] = []
+        self._point_count = 0
+        self._voxel_keys_arr = np.empty(0, dtype=np.int64)
+        self._recent_voxel_arr = np.empty(0, dtype=np.int64)
+        self._overflow_voxel_keys: set[tuple[int, int, int]] = set()
         self._start_time: float | None = None
         self._frame_count = 0
         self._lock = threading.Lock()
@@ -7253,8 +7276,11 @@ class ControlledSpatialPlugin:
             print("[controlled_spatial] driver shutdown, mapping stopped without saving", flush=True)
         self._destroy_odom_subscription()
         try:
-            self._ros2.executor_robot.remove_node(self._node)
-            self._node.destroy_node()
+            def _remove_and_destroy_node() -> None:
+                self._ros2.executor_robot.remove_node(self._node)
+                self._node.destroy_node()
+
+            _run_on_ros_executor(self._ros2, "robot", _remove_and_destroy_node)
         except Exception:
             pass
         self._db.close()
@@ -7398,7 +7424,7 @@ class ControlledSpatialPlugin:
             self._mapping_error = None
             self._last_cloud_stamp = None
             self._pending_tags.clear()
-            self._global_points = None
+            self._reset_mapping_cloud_locked()
             self._start_time = time.monotonic()
             self._frame_count = 0
 
@@ -7425,17 +7451,18 @@ class ControlledSpatialPlugin:
             self._is_mapping = False
             map_name = self._current_map
             start_time = self._start_time
-            points = self._global_points
+            chunks = list(self._point_chunks)
             tags = list(self._pending_tags.values())
 
         self._destroy_cloud_subscription()
+        points = np.concatenate(chunks, axis=0) if chunks else None
         elapsed = time.monotonic() - start_time if start_time else 0.0
         result = self._save_map(map_name, points, tags)
 
         with self._lock:
             self._current_map = None
             self._pending_tags.clear()
-            self._global_points = None
+            self._reset_mapping_cloud_locked()
             self._start_time = None
             self._frame_count = 0
             if "error" in result:
@@ -7462,6 +7489,7 @@ class ControlledSpatialPlugin:
         with self._lock:
             if not self._is_mapping:
                 return {"error": "no active mapping session"}
+            self._is_mapping = False
             map_name = self._current_map
 
         self._destroy_cloud_subscription()
@@ -7469,7 +7497,7 @@ class ControlledSpatialPlugin:
         with self._lock:
             self._is_mapping = False
             self._current_map = None
-            self._global_points = None
+            self._reset_mapping_cloud_locked()
             self._current_pose = None
             self._start_time = None
             self._frame_count = 0
@@ -7499,7 +7527,7 @@ class ControlledSpatialPlugin:
                     "localized": bool(active_map and self._map_from_odom is not None and self._pose_fresh_locked()),
                 }
             pose = self._map_pose_locked() if self._pose_fresh_locked() else None
-            point_count = int(len(self._global_points)) if self._global_points is not None else 0
+            point_count = int(self._point_count)
             elapsed = time.monotonic() - self._start_time if self._start_time else 0.0
             return {
                 "state": "mapping_error" if self._mapping_error else "mapping",
@@ -7541,19 +7569,47 @@ class ControlledSpatialPlugin:
 
     # ── Tag / map-load handlers ──────────────────────────────────────
 
+    @property
+    def _global_points(self) -> np.ndarray | None:
+        with self._lock:
+            chunks = list(self._point_chunks)
+        return np.concatenate(chunks, axis=0) if chunks else None
+
+    def _reset_mapping_cloud_locked(self) -> None:
+        self._point_chunks = []
+        self._point_count = 0
+        self._voxel_keys_arr = np.empty(0, dtype=np.int64)
+        self._recent_voxel_arr = np.empty(0, dtype=np.int64)
+        self._overflow_voxel_keys = set()
+
     def mapping_preview(self, name: str, max_points: int):
         """The viewer must never display clouds rejected by the current capture."""
         with self._lock:
             if not name or name != self._current_map:
                 return None
-            # vstack replaces the array. A local reference stays valid outside the lock.
-            points = self._global_points
+            # Shallow-copy chunk list so concurrent appends remain safe outside the lock.
+            chunks = list(self._point_chunks)
+            count = self._point_count
             tags = self._pending_tags_locked()
             error = self._mapping_error
-        count = len(points) if points is not None else 0
-        step = max(1, math.ceil(count / max_points))
+        if count == 0 or not chunks:
+            sampled = np.empty((0, 3), np.float32)
+        else:
+            step = max(1, math.ceil(count / max_points))
+            out = []
+            offset = 0
+            for chunk in chunks:
+                chunk_len = len(chunk)
+                if offset < chunk_len:
+                    out.append(chunk[offset::step])
+                offset = (offset - chunk_len) % step
+            sampled = (
+                np.concatenate(out, axis=0).astype(np.float32)
+                if out
+                else np.empty((0, 3), np.float32)
+            )
         return {
-            "points": points[::step].astype(np.float32) if count else np.empty((0, 3), np.float32),
+            "points": sampled,
             "tags": tags, "mapping_error": error, "buffer_full": count >= self._max_points,
         }
 
@@ -7696,7 +7752,7 @@ class ControlledSpatialPlugin:
                 self._reloc_origin = self._current_pose
                 first_stamp = self._odom_stamp if self._pose_fresh_locked() else None
 
-        deadline = time.monotonic() + 10.
+        deadline = time.monotonic() + 20.
         try:
             if first_stamp is None:
                 return {"error": "no fresh odometry pose"}
@@ -7737,7 +7793,9 @@ class ControlledSpatialPlugin:
                     frames.put_nowait((msg, self._odom_frames, self._current_pose))
                     last_stamp = stamp
 
-        sub = self._node.create_subscription(PointCloud2, self._pointcloud_topic, receive, _BEST_EFFORT)
+        sub = _create_isolated_subscription(
+            self._node, PointCloud2, self._pointcloud_topic, receive, _BEST_EFFORT
+        )
         try:
             scans = []
             until = min(deadline, time.monotonic() + 3.)
@@ -7756,7 +7814,9 @@ class ControlledSpatialPlugin:
                 scans.append(points)
             return scans
         finally:
-            self._node.destroy_subscription(sub)
+            _run_on_ros_executor(
+                self._ros2, "robot", lambda: self._node.destroy_subscription(sub)
+            )
 
     # ── Navigation（里程计闭环，g1 契约）─────────────────────────────
 
@@ -8100,32 +8160,36 @@ class ControlledSpatialPlugin:
     def _create_odom_subscription(self) -> None:
         from nav_msgs.msg import Odometry
 
-        self._odom_sub = self._node.create_subscription(
-            Odometry, self._odometry_topic, self._on_odometry, _BEST_EFFORT
+        self._odom_sub = _create_isolated_subscription(
+            self._node, Odometry, self._odometry_topic, self._on_odometry, _BEST_EFFORT
         )
 
     def _create_cloud_subscription(self) -> None:
         from sensor_msgs.msg import PointCloud2
 
-        self._cloud_sub = self._node.create_subscription(
-            PointCloud2, self._pointcloud_topic, self._on_pointcloud, _BEST_EFFORT
+        self._cloud_sub = _create_isolated_subscription(
+            self._node, PointCloud2, self._pointcloud_topic, self._on_pointcloud, _BEST_EFFORT
         )
 
     def _destroy_cloud_subscription(self) -> None:
-        if self._cloud_sub is not None:
+        sub, self._cloud_sub = self._cloud_sub, None
+        if sub is not None:
             try:
-                self._node.destroy_subscription(self._cloud_sub)
+                _run_on_ros_executor(
+                    self._ros2, "robot", lambda: self._node.destroy_subscription(sub)
+                )
             except Exception:
                 pass
-            self._cloud_sub = None
 
     def _destroy_odom_subscription(self) -> None:
-        if self._odom_sub is not None:
+        sub, self._odom_sub = self._odom_sub, None
+        if sub is not None:
             try:
-                self._node.destroy_subscription(self._odom_sub)
+                _run_on_ros_executor(
+                    self._ros2, "robot", lambda: self._node.destroy_subscription(sub)
+                )
             except Exception:
                 pass
-            self._odom_sub = None
 
     # ── Callbacks ────────────────────────────────────────────────────
 
@@ -8219,11 +8283,12 @@ class ControlledSpatialPlugin:
                     or stamp is None or abs(stamp - self._odom_stamp) > .15
                     or (self._last_cloud_stamp is not None and stamp <= self._last_cloud_stamp)):
                 return
-            if self._global_points is not None and len(self._global_points) >= self._max_points:
+            if self._point_count >= self._max_points:
                 return
             pose = dict(self._current_pose)
             frames = self._odom_frames
             session = self._start_time
+            voxel_size = self._voxel_size
 
         try:
             transformed = self._cloud_in_odom(msg, frames, pose)
@@ -8234,20 +8299,101 @@ class ControlledSpatialPlugin:
         if transformed is None or len(transformed) == 0:
             return
 
+        packed_keys = None
+        overflow_keys = None
+        if voxel_size > 0:
+            transformed, packed_keys, overflow_keys = self._dedupe_frame_voxels(
+                transformed, voxel_size
+            )
+            if len(transformed) == 0:
+                return
+
         with self._lock:
             if (not self._is_mapping or self._start_time != session or self._mapping_error
                     or (self._last_cloud_stamp is not None and stamp <= self._last_cloud_stamp)):
                 return
-            used = len(self._global_points) if self._global_points is not None else 0
+            used = self._point_count
             if used >= self._max_points:
                 return
-            transformed = transformed[:self._max_points - used]
-            if self._global_points is None:
-                self._global_points = transformed
+            remaining = self._max_points - used
+
+            if voxel_size > 0 and packed_keys is not None:
+                if len(self._voxel_keys_arr):
+                    keep = self._unseen_sorted_mask(self._voxel_keys_arr, packed_keys)
+                    if not keep.any():
+                        self._last_cloud_stamp = stamp
+                        self._frame_count += 1
+                        return
+                    packed_keys = packed_keys[keep]
+                    transformed = transformed[keep]
+                if len(self._recent_voxel_arr):
+                    keep = self._unseen_sorted_mask(self._recent_voxel_arr, packed_keys)
+                    if not keep.any():
+                        self._last_cloud_stamp = stamp
+                        self._frame_count += 1
+                        return
+                    packed_keys = packed_keys[keep]
+                    transformed = transformed[keep]
+                if len(transformed) > remaining:
+                    transformed = transformed[:remaining]
+                    packed_keys = packed_keys[:remaining]
+                if len(self._recent_voxel_arr):
+                    self._recent_voxel_arr = np.union1d(self._recent_voxel_arr, packed_keys)
+                else:
+                    self._recent_voxel_arr = packed_keys
+                if len(self._recent_voxel_arr) >= self._VOXEL_KEY_MERGE_BATCH:
+                    if len(self._voxel_keys_arr):
+                        self._voxel_keys_arr = np.union1d(
+                            self._voxel_keys_arr, self._recent_voxel_arr
+                        )
+                    else:
+                        self._voxel_keys_arr = self._recent_voxel_arr
+                    self._recent_voxel_arr = np.empty(0, dtype=np.int64)
+            elif voxel_size > 0 and overflow_keys is not None:
+                overflow = self._overflow_voxel_keys
+                keep_idx = [i for i, key in enumerate(overflow_keys) if key not in overflow]
+                if not keep_idx:
+                    self._last_cloud_stamp = stamp
+                    self._frame_count += 1
+                    return
+                keep_idx = keep_idx[:remaining]
+                transformed = transformed[keep_idx]
+                self._overflow_voxel_keys.update(overflow_keys[i] for i in keep_idx)
             else:
-                self._global_points = np.vstack([self._global_points, transformed])
+                transformed = transformed[:remaining]
+
+            if len(transformed) > 0:
+                self._point_chunks.append(np.ascontiguousarray(transformed))
+                self._point_count += len(transformed)
             self._last_cloud_stamp = stamp
             self._frame_count += 1
+
+    @staticmethod
+    def _unseen_sorted_mask(
+        sorted_existing: np.ndarray, sorted_incoming: np.ndarray
+    ) -> np.ndarray:
+        pos = np.searchsorted(sorted_existing, sorted_incoming)
+        in_bounds = pos < len(sorted_existing)
+        found = np.zeros(len(sorted_incoming), dtype=bool)
+        found[in_bounds] = sorted_existing[pos[in_bounds]] == sorted_incoming[in_bounds]
+        return ~found
+
+    @classmethod
+    def _dedupe_frame_voxels(cls, points: np.ndarray, voxel_size: float):
+        if voxel_size <= 0 or len(points) == 0:
+            return points, None, None
+        voxel_idx = np.floor(points / voxel_size).astype(np.int64)
+        off = cls._VOXEL_PACK_LIMIT
+        if int(voxel_idx.min()) >= -off and int(voxel_idx.max()) < off:
+            keys = (
+                ((voxel_idx[:, 0] + off) << 42)
+                | ((voxel_idx[:, 1] + off) << 21)
+                | (voxel_idx[:, 2] + off)
+            )
+            unique_keys, unique_idx = np.unique(keys, return_index=True)
+            return points[unique_idx], unique_keys, None
+        unique_voxels, unique_idx = np.unique(voxel_idx, axis=0, return_index=True)
+        return points[unique_idx], None, [tuple(row) for row in unique_voxels.tolist()]
 
     # ── Point cloud helpers ──────────────────────────────────────────
 

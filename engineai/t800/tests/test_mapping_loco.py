@@ -98,8 +98,13 @@ class MappingLocoTests(unittest.TestCase):
             return data[17:17 + 12 * meta["map_points"]], meta
 
         points, meta = snapshot()
+        expected = len(
+            device.ControlledSpatialPlugin._dedupe_frame_voxels(
+                self.points + [0.1, 0.0, 0.0], self.s._voxel_size
+            )[0]
+        )
         self.assertEqual(meta["point_source"], "live")
-        self.assertEqual(meta["map_points"], len(self.points))
+        self.assertEqual(meta["map_points"], expected)
         self.assertAlmostEqual(struct.unpack_from("<f", points)[0], .1)
         self.assertEqual([t["name"] for t in meta["tags"]], ["B"])
         self.action("untag_place", {"name": "B"})
@@ -189,11 +194,119 @@ class MappingLocoTests(unittest.TestCase):
         self.assertIn("error", self.action("tag_place", {"name": "B"}))
 
     def test_point_limit_visible_and_partial_last_frame(self):
-        self.s._max_points = len(self.points) + 1
+        dedup_count = len(
+            device.ControlledSpatialPlugin._dedupe_frame_voxels(
+                self.points, self.s._voxel_size
+            )[0]
+        )
+        self.s._max_points = dedup_count + 1
         self.begin()
-        self.s._on_pointcloud(cloud(self.points, 10.1))
-        self.s._on_pointcloud(cloud(self.points, 10.15))
+        self.s._on_pointcloud(cloud(self.points + [1.0, 0.0, 0.0], 10.1))
+        self.s._on_pointcloud(cloud(self.points + [2.0, 0.0, 0.0], 10.15))
         status = self.action("mapping_status", {})
         self.assertEqual(status["frame_count"], 2)
-        self.assertEqual(status["point_count"], len(self.points) + 1)
+        self.assertEqual(status["point_count"], dedup_count + 1)
         self.assertTrue(status["buffer_full"])
+
+    def test_incremental_voxel_dedup_prevents_premature_buffer_full(self):
+        self.s._max_points = 1000
+        self.odom(10.)
+        self.odom(10.05)
+        for i in range(10):
+            stamp = 10.05 + i * 0.05
+            if i > 0:
+                self.odom(stamp)
+            self.s._on_pointcloud(cloud(self.points, stamp))
+        status = self.action("mapping_status", {})
+        self.assertEqual(status["frame_count"], 10)
+        self.assertFalse(status["buffer_full"])
+        dedup_single = len(
+            device.ControlledSpatialPlugin._dedupe_frame_voxels(
+                self.points, self.s._voxel_size
+            )[0]
+        )
+        self.assertEqual(status["point_count"], dedup_single)
+        self.assertLess(status["point_count"], 1000)
+
+        self.odom(10.6)
+        self.s._on_pointcloud(cloud(self.points + [2.0, 0.0, 0.0], 10.6))
+        moved = self.action("mapping_status", {})
+        self.assertEqual(moved["frame_count"], 11)
+        self.assertGreater(moved["point_count"], status["point_count"])
+        self.assertEqual(moved["point_count"], 1000)
+        self.assertTrue(moved["buffer_full"])
+
+    def test_voxel_key_merge_batch_consistency_across_status_preview_and_save(self):
+        with patch.object(device.ControlledSpatialPlugin, "_VOXEL_KEY_MERGE_BATCH", 50):
+            self.begin()
+            self.odom(10.1)
+            self.s._on_pointcloud(cloud(self.points + [1.5, 0.0, 0.0], 10.1))
+            self.odom(10.15)
+            self.s._on_pointcloud(cloud(self.points + [3.0, 0.0, 0.0], 10.15))
+            before_dup = self.action("mapping_status", {})
+            self.odom(10.2)
+            self.s._on_pointcloud(cloud(self.points, 10.2))
+            after_dup = self.action("mapping_status", {})
+            self.assertEqual(after_dup["frame_count"], before_dup["frame_count"] + 1)
+            self.assertEqual(after_dup["point_count"], before_dup["point_count"])
+            self.assertGreater(len(self.s._voxel_keys_arr), 0)
+            preview = self.s.mapping_preview("route", 10000)
+            self.assertEqual(len(preview["points"]), after_dup["point_count"])
+            saved = self.action("stop_mapping", {})
+            self.assertEqual(saved["point_count"], after_dup["point_count"])
+            self.assertEqual(len(read_pcd(saved["pcd_path"])), saved["point_count"])
+
+    def test_zero_voxel_size_keeps_raw_accumulation_and_limit(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        cfg = dict(
+            db_path=tmpdir.name + "/mapping.db",
+            map_save_dir=tmpdir.name,
+            cloud_dir=tmpdir.name,
+            voxel_size=0.0,
+            max_points=len(self.points) + 5,
+        )
+        spatial = device.ControlledSpatialPlugin(cfg, "test", self.ros, self.loco)
+        self.addCleanup(spatial.stop)
+        self.assertEqual(
+            spatial.dispatch("start_mapping", {"map_name": "raw"})["state"],
+            "mapping",
+        )
+        spatial._on_odometry(odometry_message(stamp=10.))
+        spatial._on_odometry(odometry_message(stamp=10.05))
+        spatial._on_pointcloud(cloud(self.points, 10.05))
+        self.assertEqual(
+            spatial.dispatch("mapping_status", {})["point_count"],
+            len(self.points),
+        )
+        spatial._on_odometry(odometry_message(stamp=10.1))
+        spatial._on_pointcloud(cloud(self.points, 10.1))
+        status = spatial.dispatch("mapping_status", {})
+        self.assertEqual(status["frame_count"], 2)
+        self.assertEqual(status["point_count"], len(self.points) + 5)
+        self.assertTrue(status["buffer_full"])
+
+    def test_overflow_voxel_keys_dedup_large_coordinates(self):
+        far_points = self.points + [1e5, 0.0, 0.0]
+        far_moved = self.points + [1e5 + 1.0, 0.0, 0.0]
+        self.odom(10., x=1e5)
+        self.odom(10.05, x=1e5)
+        self.s._on_pointcloud(cloud(far_points, 10.05))
+        first = self.action("mapping_status", {})
+        self.assertGreater(len(self.s._overflow_voxel_keys), 0)
+        expected_first = len(
+            device.ControlledSpatialPlugin._voxel_downsample(far_points, self.s._voxel_size)
+        )
+        self.assertEqual(first["point_count"], expected_first)
+
+        self.odom(10.1, x=1e5)
+        self.s._on_pointcloud(cloud(far_points, 10.1))
+        dup = self.action("mapping_status", {})
+        self.assertEqual(dup["frame_count"], 2)
+        self.assertEqual(dup["point_count"], expected_first)
+
+        self.odom(10.15, x=1e5)
+        self.s._on_pointcloud(cloud(far_moved, 10.15))
+        moved = self.action("mapping_status", {})
+        self.assertEqual(moved["frame_count"], 3)
+        self.assertGreater(moved["point_count"], expected_first)
