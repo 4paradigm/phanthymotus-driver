@@ -1570,8 +1570,12 @@ class PluginTest(unittest.TestCase):
             def tools(self): return []
         collaborators = ("KuavoSensors", "StartupChecks", "Peripherals", "Speaker", "Microphones",
                          "RobotState", "ActionTracker", "BaseDrivePlugin", "ArmPlugin",
-                         "LowerBodyPlugin", "HeadPlugin", "ControlledSpatialPlugin", "SpatialMap", "BaseServo")
+                         "LowerBodyPlugin", "HeadPlugin", "ControlledSpatialPlugin", "SpatialMap", "BaseServo",
+                         "HeadServo", "BootRemote", "ChassisCoordinator")
         namespace = {name: Inert for name in collaborators}
+        namespace['UpperVelocityBridge'] = type('InertVelocityBridge', (Inert,), {
+            'request_return': lambda self, *args: None,
+        })
         namespace.update(SENSOR_CARDS=(), PERIPHERAL_CARDS=())
         tree = ast.parse((DRIVER / "device.py").read_text())
         node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "KuavoBundle")
