@@ -21,7 +21,7 @@ from __future__ import annotations
 # Make every log line one atomic, control-character-free write, so concurrent
 # writers cannot tear a Docker log record. Must run before anything prints.
 try:
-    from common import logsafe
+    from  common import logsafe
     logsafe.install()
 except ImportError as _e:  # running outside the container image
     import sys as _sys
