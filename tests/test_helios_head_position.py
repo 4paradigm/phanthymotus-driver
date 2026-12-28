@@ -22,7 +22,7 @@ STATE_URL = "ws://127.0.0.1:8888/ws"
 
 
 class InexSocket:
-    def __init__(self, *, mine=True, limit=90, estop=0, powered_mask=8, profile=1,
+    def __init__(self, *, mine=True, limit=90, estop=0, powered_mask=8, system_state=1, profile=1,
                  bad_joint=None, cancel=None, head_speed_deg_s=0, omit_velocities=False,
                  lose_lease=None, notify_takeover=True, reject_drop_hold=False, halt_reply=None,
                  halt_stops=True, release_delay=0, planner=None, after_halt_plan=None,
@@ -32,6 +32,7 @@ class InexSocket:
         self.positions = {name: [0.0] * len(joints) for name, joints in GROUPS.items()}
         self.mine, self.limit, self.estop = mine, limit, estop
         self.powered_mask, self.profile, self.bad_joint = powered_mask, profile, bad_joint
+        self.system_state = system_state
         self.cancel = cancel
         self.head_speed_deg_s = head_speed_deg_s
         self.omit_velocities = omit_velocities
@@ -125,7 +126,7 @@ class InexSocket:
                 positions["left_arm"][0] = self.bad_joint
             velocities = {group: [0.0] * len(values) for group, values in positions.items()}
             velocities["head"][0] = math.radians(self.head_speed_deg_s)
-            system = {"powered_mask": self.powered_mask, "state": 1}
+            system = {"powered_mask": self.powered_mask, "state": self.system_state}
             if self.profile is not None:
                 system["profile"] = self.profile
             joints = {"pos": positions}
@@ -206,8 +207,9 @@ def test_head_ptp_uses_degrees_and_preserves_other_group_positions():
 
 @pytest.mark.parametrize(("options", "error"), [
     ({"mine": False}, "control is already owned"), ({"limit": 10}, "exceed the iNex"),
-    ({"estop": 1}, "emergency stop"), ({"estop": True}, "emergency stop"), ({"powered_mask": 0}, "head is powered on"),
-    ({"powered_mask": -1}, "head is powered on"), ({"bad_joint": True}, "invalid iNex 7-axis data"),
+    ({"estop": 1}, "emergency stop"), ({"estop": True}, "emergency stop"),
+    ({"powered_mask": 0}, "head is not powered on"), ({"powered_mask": -1}, "head is not powered on"),
+    ({"system_state": 3}, "controller is not ready"), ({"bad_joint": True}, "invalid iNex 7-axis data"),
     ({"profile": None}, "joint position mode"), ({"profile": 2}, "joint position mode"),
     ({"profile": True}, "joint position mode"),
     ({"head_speed_deg_s": 0.2}, "Wait for the head to come to a stop"), ({"omit_velocities": True}, "invalid iNex 2-axis data"),
@@ -305,6 +307,88 @@ def test_cancel_keeps_stop_failures_visible(monkeypatch, halt_options, error):
 def use_socket(monkeypatch, socket):
     client = Mock(ws_connect=AsyncMock(return_value=socket), close=AsyncMock())
     monkeypatch.setattr(joint_controller.aiohttp, "ClientSession", Mock(return_value=client))
+
+
+@pytest.mark.parametrize(("settings", "start_yaw", "goal", "travel_s", "offset", "completed"), [
+    ({}, -90, 90, 23, 0, True),
+    ({}, 0, 15, 23, 0, False),
+    ({"max_motion_timeout_s": 22}, -90, 90, 23, 0, False),
+    ({"nominal_speed_deg_s": 12.5}, -90, 90, 50, 0, True),
+    ({"speed_percent": 25, "target_tolerance_deg": 0.75}, 0, 15, 1, 0.6, True),
+    ({}, 0, 15, 1, 0.6, False),
+])
+def test_head_uses_travel_timeout_and_configured_arrival_settings(
+    monkeypatch, settings, start_yaw, goal, travel_s, offset, completed,
+):
+    now = 100.0
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(head_position, "time", clock)
+    monkeypatch.setattr(joint_controller, "time", clock)
+
+    class TravellingSocket(InexSocket):
+        async def send_json(self, request):
+            await super().send_json(request)
+            if request["method"] == "robot/start_movetojoint":
+                self.departed_at = now
+                self.active = 1
+                self.positions["head"][0] = math.radians(start_yaw)
+
+        async def receive_json(self, timeout):
+            nonlocal now
+            now += 0.05
+            if self.active and now - self.departed_at >= travel_s:
+                self.active = 0
+                self.positions["head"][0] = math.radians(goal - offset)
+            return await super().receive_json(timeout)
+
+    socket = TravellingSocket()
+    socket.positions["head"][0] = math.radians(start_yaw)
+    use_socket(monkeypatch, socket)
+    card = HeliosHeadPosition(InexJointController(STATE_URL), motion_gate=threading.Lock(),
+                              config={"head": settings})
+    action = card._execute((goal, 0), threading.Event())
+    if completed:
+        result = asyncio.run(action)
+        assert result["actual_deg"] == pytest.approx({"yaw": goal - offset, "pitch": 0})
+    else:
+        with pytest.raises(RuntimeError, match="did not reach the target and settle in time"):
+            asyncio.run(action)
+    commands = dict(socket.commands)
+    assert commands["robot/start_movetojoint"]["speed_scale"] == settings.get("speed_percent", 50) / 100
+    assert ("robot/halt" not in commands) is completed
+    assert socket.owner is None
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("speed_percent", 51), ("speed_percent", True), ("speed_percent", 0),
+    ("target_tolerance_deg", 1.01), ("target_tolerance_deg", float("nan")),
+    ("nominal_speed_deg_s", 0), ("nominal_speed_deg_s", float("inf")),
+    ("max_motion_timeout_s", 19), ("max_motion_timeout_s", 301),
+])
+def test_head_rejects_invalid_motion_settings(field, value):
+    with pytest.raises(ValueError, match=rf"head\.{field}"):
+        HeliosHeadPosition(None, motion_gate=threading.Lock(), config={"head": {field: value}})
+
+
+@pytest.mark.parametrize(("field", "value", "error"), [
+    ("estop", 1, "emergency stop"),
+    ("powered_mask", 0, "head is not powered on"),
+    ("system_state", 3, "controller is not ready"),
+    ("profile", 2, "joint position mode"),
+])
+def test_fault_during_motion_names_cause_and_brakes(field, value, error):
+    class FaultSocket(InexSocket):
+        async def send_json(self, request):
+            await super().send_json(request)
+            if request["method"] == "robot/start_movetojoint":
+                setattr(self, field, value)
+                self.active = 1
+
+    socket = FaultSocket()
+    with pytest.raises(RuntimeError, match=error):
+        asyncio.run(run_session(socket, (15, 0)))
+    assert dict(socket.commands)["robot/halt"] == {"part": 3, "brake_level": 0}
+    assert socket.owner is None
 
 
 @pytest.mark.parametrize("side", ["left", "body"])
@@ -670,7 +754,14 @@ def test_shutdown_stops_other_cards_and_awaits_head_completion(monkeypatch):
     assert finished.result(timeout=0)["state"] == "cancelled"
 
 
-def test_head_time_budgets_cover_delayed_release():
+@pytest.mark.parametrize("overrides", [{}, {"max_motion_timeout_s": 300}])
+def test_head_time_budgets_cover_delayed_release(overrides):
+    config_path = Path(head_position.__file__).with_name("config.yaml")
+    config = yaml.safe_load(config_path.read_text())
+    defaults = HeliosHeadPosition(None, motion_gate=threading.Lock())
+    assert config["head"] == vars(defaults.motion_settings)
+    config["head"].update(overrides)
+    card = HeliosHeadPosition(None, motion_gate=threading.Lock(), config=config)
     send = HeadPositionSession.rpc_send_timeout_s
     timeout = send + HeadPositionSession.rpc_reply_timeout_s
     preflight = (joint_controller.CONNECT_TIMEOUT_S + send + 2 * joint_controller.FEEDBACK_TIMEOUT_S
@@ -679,8 +770,8 @@ def test_head_time_budgets_cover_delayed_release():
     cleanup = (3 * timeout + head_position.STOP_CONFIRM_TIMEOUT + joint_controller.LEASE_RELEASE_TIMEOUT_S
                + send + joint_controller.SOCKET_CLOSE_TIMEOUT_S)
     acp = 3 * 3 + 2 * 0.3  # notify_core uses three attempts of 3 s with 0.3 s between attempts.
-    total = head_position.RESPONSE_WAIT_S + preflight + head_position.MOVE_TIMEOUT + observe_cancel + cleanup + acp
-    assert head_position.COMPLETION_TIMEOUT > total
+    total = head_position.RESPONSE_WAIT_S + preflight + card.motion_settings.max_motion_timeout_s + observe_cancel + cleanup + acp
+    assert card.get_tool()["inputSchema"]["x-completion"]["timeout"] > total
     service_file = Path(head_position.__file__).parent / "deploy" / "service.yml"
     grace = yaml.safe_load(service_file.read_text())["rokae-helios"]["stop_grace_period"]
     assert observe_cancel + cleanup < head_position.SHUTDOWN_TIMEOUT < float(grace.removesuffix("s"))

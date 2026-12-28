@@ -2,7 +2,9 @@
 
 import asyncio
 from concurrent.futures import TimeoutError as ResponseTimeout
+from dataclasses import dataclass
 from functools import partial
+from math import ceil
 import os
 import threading
 import time
@@ -22,16 +24,35 @@ MOVE_ACTIONS = ("move_pos", "look_at")
 MODEL_LIMITS = ((-90, 90), (-30, 40))
 PRESETS = {"forward": (0, 0), "left": (45, 0), "right": (-45, 0),
            "up": (0, -20), "down": (0, 20)}
-# Use the 50% scale exercised in the head PTP test, nominally 12.5°/s
-# against the factory 25°/s at full scale reported in PR #649.
-SPEED_SCALE = 0.5
-ANGLE_TOLERANCE = 0.5  # Fixed head position tolerance in degrees.
+START_LIMIT_TOLERANCE_DEG = 0.5
 MOTION_POLL_TIMEOUT = 0.1
-# 180° yaw travel is nominally 14.4 s at this scale. Allow time to settle.
-MOVE_TIMEOUT = 20.0
+MIN_MOTION_TIMEOUT_S = 20.0
 STOP_CONFIRM_TIMEOUT = 3.0  # Allow braking and a fresh feedback cycle after the halt reply.
 SHUTDOWN_TIMEOUT = 29.0  # One deadline for motion cleanup and ACP delivery within the 30 s service grace.
-COMPLETION_TIMEOUT = 90  # Covers admission, motion, the 12 s release, and ACP retries.
+COMPLETION_OVERHEAD_S = 60  # Admission, preflight, cleanup and ACP retries.
+
+
+@dataclass(frozen=True)
+class HeadMotionSettings:
+    speed_percent: int = 50
+    target_tolerance_deg: float = 0.5
+    nominal_speed_deg_s: float = 25.0  # At 100%, per PR #649. Used only for timing.
+    max_motion_timeout_s: float = 60.0
+
+    def __post_init__(self):
+        if type(self.speed_percent) is not int or not 1 <= self.speed_percent <= 50:
+            raise ValueError("head.speed_percent must be an integer from 1 to 50")
+        if not finite(self.target_tolerance_deg) or not 0 < self.target_tolerance_deg <= 1:
+            raise ValueError("head.target_tolerance_deg must be greater than 0 and at most 1")
+        if not finite(self.nominal_speed_deg_s) or not 0 < self.nominal_speed_deg_s <= 25:
+            raise ValueError("head.nominal_speed_deg_s must be greater than 0 and at most 25")
+        if not finite(self.max_motion_timeout_s) or not MIN_MOTION_TIMEOUT_S <= self.max_motion_timeout_s <= 300:
+            raise ValueError("head.max_motion_timeout_s must be from 20 to 300")
+
+    def motion_timeout(self, travel_deg):
+        # Apply the waist card's 10 s settle allowance and 2x travel estimate.
+        expected = 10 + 2 * (travel_deg / self.nominal_speed_deg_s) / (self.speed_percent / 100)
+        return min(self.max_motion_timeout_s, max(MIN_MOTION_TIMEOUT_S, expected))
 
 
 class HeadCancelled(RuntimeError):
@@ -66,8 +87,9 @@ class HeadPositionSession(InexSession):
     rpc_reply_timeout_s = 1.5
     halt_reply_may_omit_status = True  # release() confirms braking from fresh feedback.
 
-    def __init__(self):
+    def __init__(self, settings=HeadMotionSettings()):
         super().__init__("head")
+        self.settings = settings
         self.submitted = False
         self.hold_requested = False
 
@@ -107,14 +129,16 @@ class HeadPositionSession(InexSession):
         system, powered, emergency = self.controller_status()
         if emergency:
             raise RuntimeError("The iNex emergency stop is active or its status is unknown")
+        if not powered:
+            raise RuntimeError("iNex reports that the head is not powered on")
         active, states = self.planner_feedback(("body", "left_arm", "right_arm", "head"))
         state = motion_state(system, powered, emergency, states, active)
+        if state == "fault":
+            raise RuntimeError(f"The iNex controller is not ready (system state {system})")
         # The HMI PTP command requires joint position profile (1).
         profile = self.messages[SYSTEM][1].get("profile")
-        if state == "fault" or type(profile) is not int or profile != 1:
-            raise RuntimeError(
-                "In the iNex HMI, check that the head is powered on and the controller is ready in joint position mode"
-            )
+        if type(profile) is not int or profile != 1:
+            raise RuntimeError("The iNex head must be in joint position mode (profile 1)")
         return state == "running"
 
     def positions(self):
@@ -146,20 +170,23 @@ class HeadPositionSession(InexSession):
         if not stationary(speeds):
             raise RuntimeError("Wait for the head to come to a stop")
         actual = positions["head"]
-        if any(not low - ANGLE_TOLERANCE <= angle <= high + ANGLE_TOLERANCE
+        if any(not low - START_LIMIT_TOLERANCE_DEG <= angle <= high + START_LIMIT_TOLERANCE_DEG
                for angle, (low, high) in zip(actual, bounds)):
             raise RuntimeError("The current head position is outside the allowed starting range")
         if any(not low <= angle <= high for angle, (low, high) in zip(target, bounds)):
             raise ValueError("The target angles exceed the iNex head soft limits")
-        if all(abs(a - b) <= ANGLE_TOLERANCE for a, b in zip(actual, target)):
+        tolerance = self.settings.target_tolerance_deg
+        travel = max(abs(a - b) for a, b in zip(actual, target))
+        if travel <= tolerance:
             return actual
+        timeout = self.settings.motion_timeout(travel)
         positions["head"] = list(target)
         # Once sent, a failed or missing acknowledgement can still leave the head moving.
         self.submitted = True
         reply = {}
         try:
             reply = await self.rpc("robot/start_movetojoint", {
-                **positions, "part": self.part, "speed_scale": SPEED_SCALE,
+                **positions, "part": self.part, "speed_scale": self.settings.speed_percent / 100,
             }, feedback_ack=True)
         except InexRejected as exc:
             reply = exc.result
@@ -171,7 +198,7 @@ class HeadPositionSession(InexSession):
         if type(active) is not int or active != 1:
             raise RuntimeError("iNex did not confirm that head motion started")
         submitted_at = time.monotonic()
-        deadline = submitted_at + MOVE_TIMEOUT
+        deadline = submitted_at + timeout
         next_heartbeat = submitted_at
         while (now := time.monotonic()) < deadline:
             self.check_cancel(cancel)
@@ -184,7 +211,7 @@ class HeadPositionSession(InexSession):
                 latest, speeds = self.positions()
                 actual = latest["head"]
                 if stationary(speeds) and all(
-                    abs(a - b) <= ANGLE_TOLERANCE for a, b in zip(actual, target)
+                    abs(a - b) <= tolerance for a, b in zip(actual, target)
                 ):
                     self.submitted = False
                     return actual
@@ -247,7 +274,11 @@ class HeadPositionSession(InexSession):
 class HeliosHeadPosition:
     PREFIX = "head"
 
-    def __init__(self, controller, *, motion_gate, completion=None):
+    def __init__(self, controller, *, motion_gate, completion=None, config=None):
+        settings = (config or {}).get("head", {})
+        if not isinstance(settings, dict):
+            raise ValueError("head settings must be a mapping")
+        self.motion_settings = HeadMotionSettings(**settings)
         self.control = controller
         self.motion_gate = motion_gate
         self.completion = completion
@@ -274,7 +305,10 @@ class HeliosHeadPosition:
         for action in MOVE_ACTIONS:
             schema["x-action-params"][action]["required"] = ["confirm_motion"]
         schema["x-action-params"]["status"]["readOnly"] = True
-        schema["x-completion"] = {"actions": list(MOVE_ACTIONS), "timeout": COMPLETION_TIMEOUT}
+        schema["x-completion"] = {
+            "actions": list(MOVE_ACTIONS),
+            "timeout": ceil(self.motion_settings.max_motion_timeout_s) + COMPLETION_OVERHEAD_S,
+        }
         # Head, arm and body motions contend for the same robot-wide iNex lease.
         schema["x-resource"] = [self.PREFIX, "arm", "waist", "leg"]
         schema["x-is-dangerous"] = True
@@ -405,7 +439,7 @@ class HeliosHeadPosition:
             return await self._move_head(url, target, cancel)
 
     async def _move_head(self, url, target, cancel):
-        session = HeadPositionSession()
+        session = HeadPositionSession(self.motion_settings)
         motion_error = None
         try:
             await session.open(url, acquire=False)

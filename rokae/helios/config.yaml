@@ -26,6 +26,11 @@ waist:
   max_motion_timeout_s: 300
   leg_height_zero_deg: [-65.0, 130.0, -65.0]   # height 0, j1..j3
   leg_height_max_deg: [0.0, 0.0, 0.0]          # height 100, j1..j3
+head:
+  speed_percent: 50          # 1–50. The maximum is the highest speed tested on the robot.
+  target_tolerance_deg: 0.5  # position error per axis after the head is stationary (0 < tolerance <= 1)
+  nominal_speed_deg_s: 25   # Full-scale speed estimate for the travel timeout.
+  max_motion_timeout_s: 60  # upper bound for the travel-based timeout (20–300 s)
 publish_hz: 10
 stale_timeout_s: 1.0
 connect_timeout_s: 3.0

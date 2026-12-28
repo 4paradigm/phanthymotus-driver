@@ -49,7 +49,7 @@ def main():
     if motion_enabled:
         arm_control = InexJointController(state_url)
     # Arm, waist and head share one iNex lease holder per process.
-    head = HeliosHeadPosition(arm_control, motion_gate=motion_gate)
+    head = HeliosHeadPosition(arm_control, motion_gate=motion_gate, config=config)
     relative_move, base_drive = HeliosRelativeMove(config), HeliosChassisMove(config)
     HeliosRelativeMove.share_base(relative_move, base_drive)  # one card drives the base at a time
     plugins = [HeliosJoints(config, namespace, ros2),
