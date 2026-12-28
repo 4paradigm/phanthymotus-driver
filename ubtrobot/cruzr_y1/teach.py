@@ -19,8 +19,8 @@ the way from where they are to where they are asked to go, no part of an
 arm may come within two centimetres of the other arm, the torso, the head,
 the column or the chassis. The arms and the body are taken as spheres and
 boxes that enclose them, read from the robot model, as the `arm_control`
-card takes them. Not covered: the clamps, what is carried, and people and
-objects near the robot. A move that fails the check is not made.
+card takes them, with a box around the clamp on each wrist. Not covered:
+what is carried, and people and objects near the robot. A move that fails the check is not made.
 
 Lead-through itself is not checked: the arms are then moved by hand, and
 the card only writes their angles down.

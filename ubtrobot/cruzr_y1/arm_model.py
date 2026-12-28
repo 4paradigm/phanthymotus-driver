@@ -14,10 +14,11 @@ that card.
 """
 from __future__ import annotations
 
+import itertools
 import math
 import xml.etree.ElementTree as ET
 
-from arm_collision import ArmCollisionModel, _mat_mul, _mat_vec
+from arm_collision import _IDENTITY, ArmCollisionModel, _axis_rotation, _mat_mul, _mat_vec
 from joint_contract import LIFT_MODEL_NAME
 
 LEFT_ARM_JOINTS = (
@@ -49,6 +50,52 @@ ARM_JOINT_FIELDS = (
     'wrist_roll',
     'wrist_pitch',
 )
+
+
+# The box around the passive clamp, in metres from the wrist pitch joint: along the
+# flange axis (wrist -X), towards the clamping line (wrist +Z), and towards the tray
+# (wrist +Y on the left arm, -Y on the right). From the maker's drawing and the wrist
+# mesh; parts without a dimension are scaled off the drawing. The spring levers are
+# taken at any angle. The mounting depth is not settled: the wrist mesh and the drawing
+# put the clamping line at 154 mm, the factory end_effector_params.yaml at 141.5 mm.
+# The box begins at the nearer flange face and ends where the farther one puts the tray.
+# Not covered: the front hook the factory file lists at 282 mm, and anything carried.
+CLAMP_BOX = ((0.0935, 0.2045), (-0.032, 0.075), (-0.040, 0.140))
+# Few, large spheres keep the check of a long recording affordable.
+CLAMP_CELLS = (2, 2, 3)
+
+
+class ClampedArmCollisionModel(ArmCollisionModel):
+    """The arms with a passive clamp on each wrist."""
+
+    def __init__(self, chains, lift_origin):
+        super().__init__(chains, lift_origin)
+        sizes = [(high - low) / n for (low, high), n in zip(CLAMP_BOX, CLAMP_CELLS)]
+        self.clamp_radius = math.hypot(*sizes) / 2
+        wrist = chains['left'][6][0]
+        # Zero pose, left arm, lift frame: flange axis +x, clamping line -y, tray -z.
+        self.clamp_centers = tuple(
+            (wrist[0] + along, wrist[1] - line, wrist[2] - tray)
+            for along, line, tray in itertools.product(*(
+                [low + size * (i + 0.5) for i in range(n)]
+                for (low, _), size, n in zip(CLAMP_BOX, sizes, CLAMP_CELLS))))
+        # The clamp reaches farther than the bare arm. The links laid end to end bound
+        # its distance from every joint in any pose, so check_path cannot step over a contact.
+        origins = [origin for origin, _ in chains['left']]
+        self.reach_m = max(self.reach_m, sum(map(math.dist, origins, origins[1:]))
+                           + max(math.dist(wrist, center) for center in self.clamp_centers))
+
+    def _spheres(self, side, angles):
+        rot, pos = _IDENTITY, (0.0, 0.0, 0.0)
+        for (origin, axis), angle in zip(self.chains[side], angles):
+            joint_rot = _axis_rotation(axis, angle)
+            shift = tuple(o - r for o, r in zip(origin, _mat_vec(joint_rot, origin)))
+            pos = tuple(p + s for p, s in zip(pos, _mat_vec(rot, shift)))
+            rot = _mat_mul(rot, joint_rot)
+        mirror = 1.0 if side == 'left' else -1.0
+        return super()._spheres(side, angles) + [
+            (6, tuple(a + b for a, b in zip(_mat_vec(rot, (x, y * mirror, z)), pos)), self.clamp_radius)
+            for x, y, z in self.clamp_centers]
 
 
 def _rot_x(angle: float):
@@ -194,7 +241,7 @@ def parse_arm_urdf(
     right_chain = _chain_zero_pose(joints_by_name, RIGHT_ARM_JOINTS)
     if not left_chain[0][0] == right_chain[0][0] == lift.find('child').get('link'):
         raise ValueError('arm_root_is_not_the_lift')
-    model = ArmCollisionModel(
+    model = ClampedArmCollisionModel(
         {side: [joint[1:] for joint in chain] for side, chain in (('left', left_chain), ('right', right_chain))},
         lift_origin)
     signs = derive_arm_mirror_signs(left_chain, right_chain)

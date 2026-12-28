@@ -104,6 +104,7 @@ class ArmCollisionModel:
     chains maps 'left' and 'right' to the (position, unit axis) of the 7 joints
     in the lift frame at zero pose; the right arm mirrors the left one.
     """
+    reach_m = ARM_REACH_M
 
     def __init__(self, chains, lift_origin):
         self.chains = chains
@@ -156,7 +157,7 @@ class ArmCollisionModel:
         at_goal = self.clearances(goal, lift)
         goal_limits = {pair: min(MARGIN_M, distance - 1e-9) for pair, distance in first.items()}
         limits = {pair: min(MARGIN_M, distance - STEP_M) for pair, distance in first.items()}
-        travel = ARM_REACH_M * sum(abs(b - a) for side in start for a, b in zip(start[side], goal[side]))
+        travel = self.reach_m * sum(abs(b - a) for side in start for a, b in zip(start[side], goal[side]))
         done, current = 0.0, first
         while travel and done < 1.0:
             # No distance can change faster than travel, so this step cannot skip a contact.

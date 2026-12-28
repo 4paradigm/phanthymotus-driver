@@ -612,6 +612,38 @@ class TeachCardTests(unittest.TestCase):
             model.check_path(arms(inside), arms(inside - .5), .38)
         model.check_path(arms(inside), arms(elbow + 10), .38)  # the way out stays open
 
+    def test_clamp_spheres_enclose_the_clamp_on_both_wrists(self):
+        import arm_model
+        from arm_collision import ARM_SPHERES
+        model = self.card.collision_model
+        root = teach.ET.fromstring(URDF)
+        rng = random.Random(1)
+        for side in ('left', 'right'):
+            for _ in range(20):
+                angles = [rng.uniform(*self.card.limits[j]) for j in teach.ARM_JOINTS[side]]
+                # The wrist frame straight from the URDF, independent of the model's own way.
+                rot, pos = arm_model._IDENTITY, (0., 0., 0.)
+                joints = []
+                for name, angle in zip(teach.ARM_JOINTS[side], angles):
+                    joint = root.find("joint[@name='%s']" % name)
+                    xyz, rpy = ([float(v) for v in joint.find('origin').get(k).split()] for k in ('xyz', 'rpy'))
+                    axis = [float(v) for v in joint.find('axis').get('xyz').split()]
+                    pos = tuple(a + b for a, b in zip(pos, arm_model._mat_vec(rot, xyz)))
+                    rot = arm_model._mat_mul(arm_model._mat_mul(rot, arm_model._rpy_matrix(*rpy)),
+                                             arm_model._axis_rotation(axis, angle))
+                    joints.append(pos)
+                clamp = model._spheres(side, angles)[len(ARM_SPHERES):]
+                sign = 1 if side == 'left' else -1
+                corners = [(-a, sign * t, c) for a in arm_model.CLAMP_BOX[0] for c in arm_model.CLAMP_BOX[1]
+                           for t in arm_model.CLAMP_BOX[2]]
+                # Clamping points: drawing with wrist mesh, and the factory's own file.
+                for point in corners + [(-.154, sign * .1269, .0263), (-.1415, sign * .128, .033)]:
+                    at = tuple(a + b for a, b in zip(pos, arm_model._mat_vec(rot, point)))
+                    # 0.01 mm: the URDF rounds its right angles to 1.5708, the model takes them as exact.
+                    self.assertLessEqual(min(math.dist(at, c) - r for _, c, r in clamp), 1e-5)
+                # check_path relies on no centre being farther than this from a joint.
+                self.assertLessEqual(max(math.dist(j, c) for j in joints for _, c, _ in clamp), model.reach_m)
+
     def test_held_gate_refuses_teach_before_worker_io(self):
         self.gate.claim('lifting')
         self.worker.calls.clear()
