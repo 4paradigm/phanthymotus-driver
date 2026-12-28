@@ -17,10 +17,11 @@ from common.ffmpeg import ffmpeg_executable
 from common.vendor_runtime import action_schema, tool
 
 FIRST_FRAME_S = 5
-FPS = 10
-# U1 Pro converts 2048x1536 YUYV to 1024x768 JPEG on CPU (~5 fps idle, with
-# up to ~0.9s frame gaps under concurrent libx264 encoding). Tolerate 2.0s of
-# encode jitter while still aborting promptly on genuine camera disconnects.
+# CPU YUYV-to-JPEG conversion on U1 Pro yielded about five frames per second.
+FPS = 5
+# The earlier publish-time measurements saw ~0.9 s gaps under x264 load.
+# This budget now includes queue and conversion delay from driver arrival.
+# It also bounds encoder lag. Output samples may repeat a cached frame.
 MAX_GAP_S = 2.0
 DEFAULT_DURATION_S = 5
 MAX_DURATION_S = 300
@@ -408,10 +409,15 @@ def _encode(session, source, output, limit, executable):
                     if not frame or frame[0] <= source.requested or time.monotonic() - frame[0] > MAX_GAP_S:
                         raise archive.FrameUnavailable(f'{source.camera} 录像期间断流')
                     data = frame[1]
-                    if jpeg_dimensions(data) != source.dimensions:
+                    dimensions = jpeg_dimensions(data)
+                    if dimensions is None:
+                        raise archive.FrameUnavailable(f'{source.camera} 录像期间收到无效 JPEG')
+                    if dimensions != source.dimensions:
                         raise archive.FrameUnavailable('RGB resolution changed during recording')
                 try:
                     writer.sendall(data)
+                except BrokenPipeError as exc:
+                    raise RuntimeError(f'{source.camera} FFmpeg 提前关闭了视频输入') from exc
                 except socket.timeout as exc:
                     raise RuntimeError(
                         f'{source.camera} 写入 FFmpeg 超时，编码器未及时接收视频帧，请检查设备负载'

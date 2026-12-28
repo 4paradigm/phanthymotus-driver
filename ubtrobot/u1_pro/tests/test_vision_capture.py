@@ -15,6 +15,13 @@ from unittest.mock import MagicMock, Mock, patch
 
 from PIL import Image
 
+_HERE = Path(__file__).resolve()
+for _idx in (1, 3):
+    if _idx < len(_HERE.parents):
+        _candidate = str(_HERE.parents[_idx])
+        if _candidate not in sys.path:
+            sys.path.append(_candidate)
+
 import device
 import vision_capture as vision
 from common.vendor_runtime import DriverBundle, marked_strings
@@ -27,6 +34,11 @@ def jpeg(width=64, progressive=False):
 
 
 class CameraTests(unittest.TestCase):
+    def test_passthrough_jpeg_padding_and_missing_eoi(self):
+        data = jpeg(progressive=True)
+        self.assertEqual(device._jpeg_from_frame(data + b'\x00' * 16, {}), data)
+        self.assertIsNone(vision.jpeg_dimensions(device._jpeg_from_frame(data[:-2], {})))
+
     def test_frame_snapshot_and_stop(self):
         eye = device.EyeCameraPlugin(SimpleNamespace(namespace='test', CompressedImage=SimpleNamespace), 'left')
         self.assertEqual(eye.latest_frame(), (False, None))
@@ -35,18 +47,55 @@ class CameraTests(unittest.TestCase):
         eye._publisher = Mock()
         msg = SimpleNamespace(Header=lambda: SimpleNamespace(stamp=SimpleNamespace()))
         data = jpeg()
-        before = time.monotonic()
+        received = time.monotonic() - 1
         with patch.dict(sys.modules, {'std_msgs.msg': msg}):
-            eye._publish_frame(data, {}, 100)
+            eye._publish_frame(data, {}, 100, received)
         running, (stamp, frame) = eye.latest_frame()
         self.assertTrue(running)
-        self.assertLessEqual(before, stamp)
-        self.assertLessEqual(stamp, time.monotonic())
+        self.assertEqual(stamp, received)
         self.assertIs(frame, data)
         eye.stop()
         self.assertEqual(eye.latest_frame(), (False, None))
         self.assertIsNone(eye._latest_jpeg)
         self.assertIsNone(eye._latest_frame_monotonic)
+
+    def test_frame_age_includes_queue_and_conversion(self):
+        for entry in ('dds', 'shared'):
+            with self.subTest(entry=entry):
+                eye = device.EyeCameraPlugin(
+                    SimpleNamespace(namespace='test', CompressedImage=SimpleNamespace), 'left')
+                eye.running, eye._publisher, eye._frame_worker = True, Mock(), Mock()
+                data = jpeg()
+                clock = Mock(return_value=100.0)
+                msg = SimpleNamespace(Header=lambda: SimpleNamespace(stamp=SimpleNamespace()))
+
+                def convert(payload, _metadata):
+                    clock.return_value = 100.8
+                    return payload
+
+                with patch.object(device.time, 'monotonic', clock), \
+                        patch.object(device, '_jpeg_from_frame', side_effect=convert), \
+                        patch.dict(sys.modules, {'std_msgs.msg': msg}):
+                    if entry == 'dds':
+                        eye._on_frame(SimpleNamespace(width=len(data), height=1, step=len(data),
+                                                      encoding='jpeg', data=data))
+                    else:
+                        eye._on_shared_frame(data, {'eye': 'left'}, 0)
+                    clock.return_value = 100.4
+                    eye._publish_frame(*eye._frame_queue.get_nowait())
+                # A request made at 100.1 must not accept this older frame.
+                self.assertEqual(eye.latest_frame(), (True, (100.0, data)))
+
+    def test_conversion_finishing_after_stop_is_not_cached(self):
+        eye = device.EyeCameraPlugin(SimpleNamespace(namespace='test', CompressedImage=SimpleNamespace), 'left')
+        eye.running, eye._publisher = True, Mock()
+        eye._frame_worker_stop.set()
+        msg = SimpleNamespace(Header=lambda: SimpleNamespace(stamp=SimpleNamespace()))
+        with patch.dict(sys.modules, {'std_msgs.msg': msg}):
+            eye._publish_frame(jpeg(), {}, 100, time.monotonic())
+        self.assertEqual(eye._last_error, '')
+        self.assertEqual(eye.latest_frame(), (True, None))
+        self.assertFalse(eye._frame_ready.is_set())
 
     def test_registration_reuses_both_eyes(self):
         nodes = SimpleNamespace(namespace='test', mic_topic='/mic', initialize_robot=Mock(),
@@ -79,6 +128,8 @@ class CaptureTests(unittest.TestCase):
         self.output = Path(root.name) / 'vision_capture' / 'u1_pro'
         self.videos = self.output / 'videos'
         self.use(patch.dict(os.environ, U1_PRO_DATA_DIR=root.name, PHANTHY_CHANNEL_OUTPUT_DIR='/channel'))
+        if not hasattr(os, 'fchmod'):
+            self.use(patch.object(vision.os, 'fchmod', lambda *_: None, create=True))
         self.notify = self.use(patch.object(vision.archive, 'acp_notify'))
         self.left, self.right = Mock(), Mock()
         self.data = jpeg()
@@ -147,7 +198,7 @@ class CaptureTests(unittest.TestCase):
         self.use(patch.object(vision, 'FIRST_FRAME_S', .04))
         stale = time.monotonic()
         for read in (lambda: (True, (stale, self.data)), lambda: (True, None),
-                     lambda: (True, (time.monotonic(), self.data[:-2])),
+                     lambda: (True, (time.monotonic(), self.data[:10])),
                      lambda: (True, (time.monotonic(), b'\xff\xd8bad\xff\xd9'))):
             self.left.latest_frame.side_effect = read
             self.assertEqual(self.call('capture_photo')['code'], 'CAMERA_UNAVAILABLE')
@@ -299,6 +350,20 @@ class CaptureTests(unittest.TestCase):
             self.assertFalse(list(self.videos.iterdir()))
         size, count = 8, 1
         self.assertEqual(self.finish(self.admit(), 'completed')['size'], 8)
+        # Trailing bytes after EOI are trimmed at _jpeg_from_frame so both
+        # capture_photo and record_video accept the same cached frame.
+        trimmed = device._jpeg_from_frame(jpeg() + b'\x00\x00', {})
+        self.assertTrue(trimmed.endswith(b'\xff\xd9'))
+        self.data = trimmed
+        photo = self.call('capture_photo', image_name='trimmed_eoi')
+        self.assertEqual(photo['state'], 'captured', photo)
+        self.assertEqual(self.finish(self.admit(), 'completed')['size'], 8)
+        # Falling behind real-time pacing aborts cleanly with RECORD_FAILED and no temp file.
+        with patch.object(vision, 'MAX_GAP_S', -1.0):
+            behind = self.finish(self.admit(), 'error')
+            self.assertEqual(behind['code'], 'RECORD_FAILED', behind)
+            self.assertIn('behind real time', behind['message'])
+            self.assertFalse([p for p in self.videos.iterdir() if p.name.startswith('.')])
 
     @unittest.skipUnless(os.name == 'posix' and vision.ffmpeg_executable(), 'requires POSIX FFmpeg')
     def test_stop_reaps_real_encoder(self):
@@ -326,6 +391,8 @@ class CaptureTests(unittest.TestCase):
         executable = vision.ffmpeg_executable()
         self.card._encoder_executable = executable
         result = self.finish(self.admit(), 'completed')
+        self.assertEqual(result['fps'], 5)
+        self.assertEqual(result['frames'], 5)
         decoded = subprocess.check_output([
             executable, '-nostdin', '-v', 'error', '-xerror', '-c:v', 'h264', '-i', result['file_path'],
             '-f', 'framemd5', 'pipe:1'], timeout=5)
