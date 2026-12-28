@@ -118,6 +118,39 @@ class CameraLifecycleTest(unittest.TestCase):
                 card.dispatch("start", {})
             self.assertEqual(card.dispatch("stop", {})["state"], "idle")
 
+    def test_auto_relay_retries_after_route_is_unavailable_at_startup(self):
+        config = yaml.safe_load(Path(camera_rgb.__file__).with_name("config.yaml").read_text(encoding="utf-8"))
+        modules = {
+            "rclpy.node": SimpleNamespace(Node=Mock()),
+            "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=Mock()),
+            "sensor_msgs.msg": SimpleNamespace(CompressedImage=Mock()),
+        }
+        routes = iter(((None, None), (("10.1.1.100", 15848), ("10.1.1.99", 0))))
+        source = {"Q1_CAMERA_ISP_DEVICE": "", "Q1_CAMERA_ISP_TCP": "auto"}
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, source), \
+                patch.object(camera_rgb, "routed_isp_relay", side_effect=lambda _config: next(routes)):
+            card = CameraRgbCard("test_q1", SimpleNamespace(ctx_core=None, executor_core=Mock()), config["camera_rgb"])
+            self.assertFalse(card.has_source)
+            self.assertEqual(card.info()["source_mode"], "relay")
+            self.assertEqual(card.info()["error"], camera_rgb.RELAY_WAITING)
+
+            with patch.object(camera_rgb, "Thread") as worker:
+                card.start()
+                worker.assert_called_once()
+                self.assertTrue(card.info()["thread"])
+
+            card._read_frames = Mock()
+            connection = Mock()
+            connection.fileno.return_value = 17
+            with patch.object(camera_rgb.socket, "create_connection") as connect:
+                connect.return_value.__enter__.return_value = connection
+                card._read_stream()
+
+            self.assertEqual(card.isp_tcp, ("10.1.1.100", 15848))
+            connect.assert_called_once_with(
+                ("10.1.1.100", 15848), timeout=2, source_address=("10.1.1.99", 0))
+            card._read_frames.assert_called_once_with(17)
+
     def test_capture_retries_after_read_timeout(self):
         card = CameraRgbCard.__new__(CameraRgbCard)
         card.data_lock = Lock()

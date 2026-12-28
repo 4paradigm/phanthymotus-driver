@@ -612,7 +612,7 @@ used by the SDK, on TCP port 15848. It uses `Q1_ROBOT_IP` as the robot address. 
 `Q1_CAMERA_ISP_DEVICE` empty on Orin. Set `Q1_CAMERA_ISP_TCP` to override the relay address or port.
 An explicit local device takes precedence over automatic relay selection. The relay captures
 while the driver is connected.
-The Orin driver publishes JPEG to its local DDS bus. To override the frame rate, set the same
+Automatic relay discovery is retried while the camera card is running, so a temporary missing route or relay at driver startup does not leave the topic permanently idle. The Orin driver publishes JPEG to its local DDS bus. To override the frame rate, set the same
 `Q1_CAMERA_ISP_FPS` on both boards. Set `Q1_CAMERA_ISP_JPEG_QUALITY` on the Q1 relay.
 
 Onboard capture defaults to 15 fps and JPEG quality 80. The GStreamer pipeline drops old raw

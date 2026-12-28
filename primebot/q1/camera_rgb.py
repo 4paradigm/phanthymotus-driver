@@ -29,6 +29,7 @@ FIRST_FRAME_TIMEOUT = 10
 FRAME_TIMEOUT = 4
 STOP_TIMEOUT = 4
 DEVICE_REQUIRED = "Set Q1_CAMERA_ISP_DEVICE for local capture or Q1_CAMERA_ISP_TCP for the onboard relay."
+RELAY_WAITING = "Waiting for the Q1 camera relay on the direct wired link."
 
 
 def routed_isp_relay(config):
@@ -139,16 +140,19 @@ class CameraRgbCard:
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         from sensor_msgs.msg import CompressedImage
 
+        self.config = config
         self.isp_device = os.environ.get("Q1_CAMERA_ISP_DEVICE")
         endpoint = os.environ.get("Q1_CAMERA_ISP_TCP", "auto")
+        self.auto_relay = endpoint == "auto" and not self.isp_device
         self.isp_tcp = self.isp_source_address = None
-        if endpoint == "auto" and not self.isp_device:
+        if self.auto_relay:
             self.isp_tcp, self.isp_source_address = routed_isp_relay(config)
         elif endpoint and endpoint != "auto":
             if self.isp_device:
                 raise ValueError("Choose one Q1 camera source")
             self.isp_tcp = isp_tcp_address(endpoint)
         self.has_source = bool(self.isp_device or self.isp_tcp)
+        self.source_error = None if self.has_source else (RELAY_WAITING if self.auto_relay else DEVICE_REQUIRED)
         self.fps, self.isp_jpeg_quality, self.max_width = isp_settings(
             config, connected=self.has_source, captures=bool(self.isp_device)
         )
@@ -192,7 +196,10 @@ class CameraRgbCard:
         )
 
     def start(self):
-        if self.autostart and self.has_source:
+        # Automatic relay discovery can race the vendor link coming up. Keep a
+        # worker alive in that mode so it retries discovery instead of leaving
+        # a registered but permanently idle camera topic.
+        if self.autostart and (self.has_source or self.auto_relay):
             self._resume()
 
     def stop(self):
@@ -207,7 +214,7 @@ class CameraRgbCard:
         with self.lifecycle_lock:
             if self.closed:
                 raise RuntimeError("相机已关闭")
-            if not self.has_source:
+            if not self.has_source and not self.auto_relay:
                 raise ValueError(DEVICE_REQUIRED)
             if self.thread is not None and self.thread.is_alive():
                 if self.stopping.is_set():
@@ -217,6 +224,14 @@ class CameraRgbCard:
             self.stopping.clear()
             self.thread = Thread(target=self._stream, name="q1-camera-rgb", daemon=True)
             self.thread.start()
+
+    def _refresh_auto_relay(self):
+        if not self.auto_relay or self.isp_tcp:
+            return bool(self.isp_tcp)
+        self.isp_tcp, self.isp_source_address = routed_isp_relay(self.config)
+        self.has_source = bool(self.isp_tcp)
+        self.source_error = None if self.has_source else RELAY_WAITING
+        return self.has_source
 
     def _pause(self):
         if self.thread is not None:
@@ -259,6 +274,9 @@ class CameraRgbCard:
             timeout = FRAME_TIMEOUT
 
     def _read_stream(self):
+        if getattr(self, "auto_relay", False) and not self.isp_tcp:
+            if not self._refresh_auto_relay():
+                raise RuntimeError(self.source_error)
         if self.isp_tcp:
             with socket.create_connection(self.isp_tcp, timeout=2, source_address=self.isp_source_address) as source:
                 self._read_frames(source.fileno())
@@ -278,6 +296,13 @@ class CameraRgbCard:
             # OSError includes the built-in TimeoutError and InterruptedError.
             except (OSError, EOFError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 if not self.stopping.is_set():
+                    if getattr(self, "auto_relay", False):
+                        # Re-resolve the wired interface after a link or relay
+                        # restart. The next loop will either reconnect to the
+                        # current endpoint or discover a newly available one.
+                        self.isp_tcp = self.isp_source_address = None
+                        self.has_source = False
+                        self.source_error = str(exc) or type(exc).__name__
                     self._clear_frame(str(exc) or type(exc).__name__)
                     self.stopping.wait(1)
 
@@ -292,13 +317,25 @@ class CameraRgbCard:
             declared_width, declared_height = self.dimensions
             if not declared_width or not declared_height:
                 declared_width, declared_height = self._declared_dimensions()
+            if self.isp_device:
+                source_mode = "device"
+                source_endpoint = self.isp_device
+            elif self.isp_tcp:
+                source_mode = "relay"
+                source_endpoint = f"{self.isp_tcp[0]}:{self.isp_tcp[1]}"
+            else:
+                source_mode = "relay" if self.auto_relay else "none"
+                source_endpoint = None
+            error = self.error if self.has_source else self.source_error
             return {
                 "state": state, "available": available, "autostart": self.autostart,
+                "has_source": self.has_source, "source_mode": source_mode,
+                "source_endpoint": source_endpoint, "thread": self.thread is not None,
                 "frame_count": self.frame_count, "width": width, "height": height,
                 "capture": "isp", "publish_fps": self.fps,
                 "frame_age_ms": round(age * 1000) if age is not None else None,
                 "frame_id": FRAME_ID, "stamp_source": "received",
-                "error": self.error if self.has_source else DEVICE_REQUIRED,
+                "error": error or DEVICE_REQUIRED,
                 "topic_out": self.outputs,
                 "camera_info": [camera_info(topic=self.topic, id="primebot/q1/camera_rgb-isp", format=JPEG,
                                             width=declared_width, height=declared_height, source="unknown",
