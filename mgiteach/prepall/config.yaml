@@ -1,5 +1,5 @@
 name: MGI PrepALL P8
-mcp_port: 15752
+mcp_port: 15753
 mode: live_readonly
 isw_url: ""
 # Initial estimated timeouts (pending P8 on-device measurement):

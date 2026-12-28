@@ -11,7 +11,7 @@ Each driver is a standalone [MCP](https://modelcontextprotocol.io) HTTP server t
 
 | Driver | Hardware | Port | Description |
 |--------|----------|------|-------------|
-| [`rokae/helios`](rokae/helios/README.md) | ROKAE Helios-2.1 | 15747 | Read-only 20-axis joints and dual-battery status with freshness information; closed-loop relative base motion; microphone array and speaker |
+| [`rokae/helios`](rokae/helios/README.md) | ROKAE Helios-2.1 | 15747 | Read-only 20-axis joints and dual-battery status with freshness information; timed and closed-loop relative base motion; microphone array and speaker |
 | [`dobot/cra`](dobot/cra/README.md) | Dobot CRA V4 | 15746 | Official SDK; 30 Hz joint skeleton/angles and absolute joint motion |
 | `pico/4ultra` | PICO 4 Ultra | 15742 | Independent teleop_device; signed App, pairing, DDS controller input |
 | `unitree/g1` | Unitree G1 Humanoid | 15701 | Locomotion, arm control, mic, speaker, LED, state monitoring |
@@ -33,7 +33,8 @@ Each driver is a standalone [MCP](https://modelcontextprotocol.io) HTTP server t
 | `pnpbotics/adam` | PNPbotics Adam Humanoid | 15702 | State, locomotion (gRPC), upper body control, dexterous hands, 3D model |
 | `linkerhand/l20_lite` | LinkerHand L20 Lite | 15733 | USB-RS485/Modbus 115200, 10-joint position/speed/torque control and state reads |
 | [`phanthy/office`](phanthy/office/README.md) | Office scene: front-desk Windows PC + printer | 15750 | Over SSH: list today's visitors and print their badge from the visitor-management site |
-| [`mgiteach/prepall`](mgiteach/prepall/README.md) | MGI PrepALL P8 Liquid Handler | 15752 | HTTP ISW V16 driver: 6 sensor cards (safety interlock, device status, worktable state, labware catalog, pipette sensors, module telemetry) + 5 ACP actuator cards; fail-closed `live_readonly` default |
+| [`qarmbot/armcafe`](qarmbot/armcafe/README.md) | QarmBot ArmCafe Coffee Machine | 15752 | Cloud REST API (2 actuator cards): status/menu queries, single/multi-cup ordering with latte art upload, and ops_password-gated O&M controls |
+| [`mgiteach/prepall`](mgiteach/prepall/README.md) | MGI PrepALL P8 Liquid Handler | 15753 | HTTP ISW V16 driver: 6 sensor cards (safety interlock, device status, worktable state, labware catalog, pipette sensors, module telemetry) + 5 ACP actuator cards; fail-closed `live_readonly` default |
 
 ## Quick Start
 

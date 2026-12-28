@@ -58,6 +58,21 @@ class MotionNotSubmitted(RuntimeError):
     """The adapter failed before sending a waypoint load or motion command."""
 
 
+class LeaseReleaseUnconfirmed(RuntimeError):
+    """The iNex server did not acknowledge session/release in time.
+
+    The controller raises it only after every local resource is closed and the
+    connection is gone, so it is not a failure of the action that used the
+    lease. If the HMI still retains the lease, the next acquire is refused with
+    "iNex control is already owned".
+    """
+
+
+def _with_release_warning(result, warning):
+    """Attach an unconfirmed lease release to a completed result without failing it."""
+    return {**result, "release_warning": warning} if warning else result
+
+
 class _MotionInterrupted(RuntimeError):
     """A queued request interrupted the current action."""
 
@@ -91,6 +106,40 @@ def finite(value):
         return type(value) in (int, float) and math.isfinite(value)
     except OverflowError:
         return False
+
+
+def completion_context():
+    """TLS context trusting the mounted Agent Core certificate for ACP callbacks."""
+    ca = os.environ.get("AGENT_CORE_CA_CERT")
+    if not ca:
+        raise RuntimeError("AGENT_CORE_CA_CERT is required for motion completion callbacks")
+    context = ssl.create_default_context(cafile=ca)
+    # Agent Core's self-signed certificate has no SAN. Trust the mounted certificate.
+    context.check_hostname = False
+    return context
+
+
+def post_completion(tool_name, action_id, status, result, context):
+    """POST one ACP completion and require Agent Core to acknowledge this action_id."""
+    if context is None:
+        raise RuntimeError("AGENT_CORE_CA_CERT is required for completion callbacks")
+    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+    if not url.startswith("https://"):
+        raise ValueError("Agent Core completion URL must use HTTPS")
+    payload = {"action_id": action_id, "status": status, "result": result, "tool": tool_name, "ts": time.time()}
+    request = Request(url + "/api/acp/complete", data=json.dumps(payload).encode(),
+                      headers={"Content-Type": "application/json"}, method="POST")
+    for attempt in range(3):
+        try:
+            with urlopen(request, timeout=5, context=context) as response:
+                acknowledgement = json.load(response)
+            if acknowledgement.get("ok") is not True or acknowledgement.get("action_id") != action_id:
+                raise RuntimeError("Agent Core did not acknowledge this action_id")
+            return
+        except Exception:
+            if attempt == 2:
+                raise
+            time.sleep(0.2)
 
 
 def requested_axes(action, args):
@@ -273,13 +322,7 @@ class HeliosJointMove:
         if self.control is None:
             raise RuntimeError("Helios iNex joint-motion adapter is not configured")
         try:
-            ca = os.environ.get("AGENT_CORE_CA_CERT")
-            if not ca and self.notify is None:
-                raise RuntimeError("AGENT_CORE_CA_CERT is required for motion completion callbacks")
-            context = None if self.notify is not None else ssl.create_default_context(cafile=ca)
-            if context is not None:
-                # Agent Core's self-signed certificate has no SAN. Trust the mounted certificate.
-                context.check_hostname = False
+            context = None if self.notify is not None else completion_context()
         except (OSError, RuntimeError):
             if action != "stop_motion":
                 raise
@@ -378,8 +421,12 @@ class HeliosJointMove:
         raise TimeoutError("did not receive fresh feedback confirming the requested terminal state")
 
     def _release(self, side):
+        """Return the lease. A server that skips the release ack is only a warning."""
         try:
             self.control.release(side)
+        except LeaseReleaseUnconfirmed as exc:
+            print(f"[helios {TOOL_NAME}] {exc}", flush=True)
+            return str(exc)
         finally:
             with self._lock:
                 self._side = self._target = self._paused_id = self._motion_id = None
@@ -400,8 +447,7 @@ class HeliosJointMove:
         if baseline is None:
             baseline = self._sample(side).sequence
         result = self._monitor(side, baseline, "stopped", cancel)
-        self._release(side)
-        return result
+        return _with_release_warning(result, self._release(side))
 
     def _acquire(self, side):
         self.control.acquire(side)
@@ -412,8 +458,7 @@ class HeliosJointMove:
         if not isinstance(motion_id, str) or not motion_id:
             raise RuntimeError("controller did not identify the motion")
         result = self._monitor(side, sample.sequence, "idle", cancel, target=self._target, motion_id=motion_id)
-        self._release(side)
-        return result
+        return _with_release_warning(result, self._release(side))
 
     def _move_owned(self, action, side, args, cancel):
         limits = self.control.soft_limits(side)
@@ -426,8 +471,7 @@ class HeliosJointMove:
         if cancel.is_set():
             raise _MotionInterrupted("motion interrupted")
         if target == sample.angles_deg:
-            self._release(side)
-            return {"reason": "already_at_target", "max_error_deg": 0}
+            return _with_release_warning({"reason": "already_at_target", "max_error_deg": 0}, self._release(side))
         self._target = target
         # A timeout from submission does not prove the command was rejected.
         self._needs_stop = True
@@ -551,22 +595,4 @@ class HeliosJointMove:
         if self.notify is not None:
             self.notify(action_id, status, result)
             return
-        if context is None:
-            raise RuntimeError("AGENT_CORE_CA_CERT is required for completion callbacks")
-        url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
-        if not url.startswith("https://"):
-            raise ValueError("Agent Core completion URL must use HTTPS")
-        payload = {"action_id": action_id, "status": status, "result": result, "tool": TOOL_NAME, "ts": time.time()}
-        request = Request(url + "/api/acp/complete", data=json.dumps(payload).encode(),
-                          headers={"Content-Type": "application/json"}, method="POST")
-        for attempt in range(3):
-            try:
-                with urlopen(request, timeout=5, context=context) as response:
-                    acknowledgement = json.load(response)
-                if acknowledgement.get("ok") is not True or acknowledgement.get("action_id") != action_id:
-                    raise RuntimeError("Agent Core did not acknowledge this action_id")
-                return
-            except Exception:
-                if attempt == 2:
-                    raise
-                time.sleep(0.2)
+        post_completion(TOOL_NAME, action_id, status, result, context)

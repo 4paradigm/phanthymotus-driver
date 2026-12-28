@@ -14,7 +14,7 @@ python3 -m pip install -r mgiteach/prepall/requirements.txt
 PREPALL_MODE=simulation PYTHONPATH=. python3 mgiteach/prepall/main.py
 ```
 
-Agent Core 默认注册地址为 `https://localhost:15678`，可通过 `AGENT_CORE_URL` 指定。MCP 地址为 `http://localhost:15752/mcp`。
+Agent Core 默认注册地址为 `https://localhost:15678`，可通过 `AGENT_CORE_URL` 指定。MCP 地址为 `http://localhost:15753/mcp`。
 
 ## 卡片架构（6 张 Sensor 卡 + 5 张 Actuator 卡）
 
