@@ -331,6 +331,8 @@ class ISWDevice:
         if spec["kind"] == "sensor":
             return self._dispatch_sensor(action, args)
         if self.readonly:
+            # Deliberate safety policy: live_readonly forbids ALL writes (including stop_all_device)
+            # so a read-only monitoring container cannot halt a protocol started by another operator.
             raise ValueError(f"当前为 {self.mode} 只读模式，禁止执行写控制动作 {action}")
         if tool_name == "device":
             return self._dispatch_device(action, args)
@@ -1014,7 +1016,13 @@ class ISWDevice:
                     readback=readback,
                     **(params or {}),
                 )
-                status = "completed"
+                # Report "error" to ACP when a transport/timeout/ambiguous-reply issue remains unconfirmed
+                # by readback so Agent Core/LLM sees uncertainty instead of assuming physical completion.
+                uncertain = (
+                    result.get("state") != "confirmed"
+                    and any(result.get(k) for k in ("control_timeout", "control_transport_error", "ambiguous_reply"))
+                )
+                status = "error" if uncertain else "completed"
             except Exception as exc:  # noqa: BLE001 — ACP barrier must always be released
                 result = {"state": "failed", "error": str(exc)[:300]}
                 status = "error"

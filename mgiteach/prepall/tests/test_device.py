@@ -561,13 +561,35 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
             acp = ACPCollector()
             dev = device.ISWDevice(client, readonly=False, acp_callback=acp)
             _, evt = run_async_action(dev, acp, "device", "initialize", {})
-            self.assertEqual(evt[1], "completed")
+            self.assertEqual(evt[1], "error")
             self.assertEqual(evt[2]["state"], "accepted")
             self.assertTrue(evt[2][expected_flag])
             ctrl_calls = [c for c in opener.calls if c[1].endswith("/Initialize")]
             self.assertEqual(len(ctrl_calls), 1)
             self.assertEqual(ctrl_calls[0][4], 45.0)
             self.assertFalse(dev.is_busy())
+
+        # If control times out but readback confirms the target state, ACP reports "completed".
+        init_reads = 0
+
+        def confirmed_after_timeout(_m, path, _p, _b):
+            nonlocal init_reads
+            if path.endswith("GetInitializeStatus"):
+                init_reads += 1
+                return {"id": 0, "Status": False if init_reads == 1 else True, "IsSuccess": True}
+            if path.endswith("GetInstrumentDeviceStatus"):
+                return {"id": 0, "Status": 100, "IsSuccess": True}
+            if path.endswith("/Initialize"):
+                return TimeoutError("read timed out")
+            raise AssertionError(path)
+
+        client, _ = make_client(confirmed_after_timeout, control_timeout=45.0)
+        acp = ACPCollector()
+        dev = device.ISWDevice(client, readonly=False, acp_callback=acp)
+        _, evt = run_async_action(dev, acp, "device", "initialize", {})
+        self.assertEqual(evt[1], "completed")
+        self.assertEqual(evt[2]["state"], "confirmed")
+        self.assertTrue(evt[2]["control_timeout"])
 
 
 class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
