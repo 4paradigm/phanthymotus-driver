@@ -328,11 +328,15 @@ class ISWDevice:
         spec = CARD_SPECS.get(tool_name)
         if spec is None:
             raise ValueError(f"不支持的卡片 {tool_name}")
-        if action not in spec["actions"]:
-            raise ValueError(f"{tool_name} 不支持动作 {action}")
         if self.client is None:
             raise ValueError(f"尚未配置 ISW 地址（mode={self.mode}），请在 Agent Core 环境或 compose .env 中设置 PREPALL_ISW_URL")
         if spec["kind"] == "sensor":
+            if action != tool_name:
+                raise ValueError(f"{tool_name} 传感器不支持动作 {action}")
+            return self._read_sensor_snapshot(tool_name)
+        if action not in spec["actions"]:
+            raise ValueError(f"{tool_name} 不支持动作 {action}")
+        if action in spec.get("readonly_actions", ()):
             return self._dispatch_sensor(action, args)
         if self.readonly:
             # Deliberate safety policy: live_readonly forbids ALL writes (including stop_all_device)
@@ -349,6 +353,58 @@ class ISWDevice:
         if tool_name == "modules":
             return self._dispatch_modules(action, args)
         raise ValueError(f"不支持的卡片 {tool_name}")
+
+    def _safe_sensor_read(self, action: str, args: dict | None = None) -> dict:
+        try:
+            return self._dispatch_sensor(action, args or {})
+        except RuntimeError as exc:
+            return {"error": str(exc)}
+
+    def _read_sensor_snapshot(self, tool_name: str) -> dict:
+        """Read an aggregated domain snapshot for a pure sensor card (<= 5 ISW calls, under 30 s)."""
+        if tool_name == "safety_interlock":
+            return {
+                "emergency_stop": self._dispatch_sensor("emergency_stop_status", {}),
+                "sliding_door": self._dispatch_sensor("sliding_door_status", {}),
+                "flip_door": self._dispatch_sensor("flip_door_status", {}),
+            }
+        if tool_name == "device_status":
+            return {
+                "device_status": self._dispatch_sensor("device_status", {}),
+                "initialization_status": self._dispatch_sensor("initialization_status", {}),
+                "module_modes": self._dispatch_sensor("module_modes", {}),
+                "module_positions": self._dispatch_sensor("module_positions", {}),
+                "sample_flux": self._dispatch_sensor("sample_flux", {}),
+            }
+        if tool_name == "worktable_state":
+            return {
+                "workstations": self._dispatch_sensor("list_workstations", {}),
+                "current_workstation": self._dispatch_sensor("current_workstation", {}),
+                "labware": self._dispatch_sensor("list_labware", {}),
+            }
+        if tool_name == "labware_catalog":
+            return {
+                "labware_definitions": self._dispatch_sensor("all_labware_definitions", {}),
+                "tip_infos": self._dispatch_sensor("tip_infos", {}),
+                "liquid_classes": self._dispatch_sensor("liquid_classes", {}),
+            }
+        if tool_name == "pipette_sensors":
+            return {
+                "tips_status": self._dispatch_sensor("tip_status", {"channel_no": 0}),
+                "channel_temp": self._dispatch_sensor("channel_temp", {}),
+            }
+        if tool_name == "module_telemetry":
+            return {
+                "temp": {"TempControl1": self._safe_sensor_read("temp_query", {"temp_module": "TempControl1"})},
+                "heater_shaker": {
+                    "HeatShaker1": {
+                        "temp": self._safe_sensor_read("heater_shaker_query", {"shaker_module": "HeatShaker1"}),
+                        "running": self._safe_sensor_read("heater_shaker_running", {"shaker_module": "HeatShaker1"}),
+                    },
+                },
+                "pcr": {"PCR1": self._safe_sensor_read("pcr_status", {"pcr_name": "PCR1"})},
+            }
+        raise ValueError(f"不支持的传感器卡片 {tool_name}")
 
     # ── Sensor / read-only endpoints (never acquire self.lock) ───────────────
 
@@ -1151,12 +1207,61 @@ class PrepALLSimulator:
         spec = CARD_SPECS.get(tool_name)
         if spec is None:
             raise ValueError(f"不支持的卡片 {tool_name}")
-        if action not in spec["actions"]:
-            raise ValueError(f"{tool_name} 不支持动作 {action}")
         with self.lock:
             if spec["kind"] == "sensor":
+                if action != tool_name:
+                    raise ValueError(f"{tool_name} 传感器不支持动作 {action}")
+                return self._read_sensor_snapshot(tool_name)
+            if action not in spec["actions"]:
+                raise ValueError(f"{tool_name} 不支持动作 {action}")
+            if action in spec.get("readonly_actions", ()):
                 return self._dispatch_sensor(action, args)
             return self._dispatch_actuator(tool_name, action, args)
+
+    def _read_sensor_snapshot(self, tool_name: str) -> dict:
+        if tool_name == "safety_interlock":
+            return {
+                "emergency_stop": self._dispatch_sensor("emergency_stop_status", {}),
+                "sliding_door": self._dispatch_sensor("sliding_door_status", {}),
+                "flip_door": self._dispatch_sensor("flip_door_status", {}),
+            }
+        if tool_name == "device_status":
+            return {
+                "device_status": self._dispatch_sensor("device_status", {}),
+                "initialization_status": self._dispatch_sensor("initialization_status", {}),
+                "module_modes": self._dispatch_sensor("module_modes", {}),
+                "module_positions": self._dispatch_sensor("module_positions", {}),
+                "sample_flux": self._dispatch_sensor("sample_flux", {}),
+            }
+        if tool_name == "worktable_state":
+            return {
+                "workstations": self._dispatch_sensor("list_workstations", {}),
+                "current_workstation": self._dispatch_sensor("current_workstation", {}),
+                "labware": self._dispatch_sensor("list_labware", {}),
+            }
+        if tool_name == "labware_catalog":
+            return {
+                "labware_definitions": self._dispatch_sensor("all_labware_definitions", {}),
+                "tip_infos": self._dispatch_sensor("tip_infos", {}),
+                "liquid_classes": self._dispatch_sensor("liquid_classes", {}),
+            }
+        if tool_name == "pipette_sensors":
+            return {
+                "tips_status": self._dispatch_sensor("tip_status", {"channel_no": 0}),
+                "channel_temp": self._dispatch_sensor("channel_temp", {}),
+            }
+        if tool_name == "module_telemetry":
+            return {
+                "temp": {"TempControl1": self._dispatch_sensor("temp_query", {"temp_module": "TempControl1"})},
+                "heater_shaker": {
+                    "HeatShaker1": {
+                        "temp": self._dispatch_sensor("heater_shaker_query", {"shaker_module": "HeatShaker1"}),
+                        "running": self._dispatch_sensor("heater_shaker_running", {"shaker_module": "HeatShaker1"}),
+                    },
+                },
+                "pcr": {"PCR1": self._dispatch_sensor("pcr_status", {"pcr_name": "PCR1"})},
+            }
+        raise ValueError(f"不支持的传感器卡片 {tool_name}")
 
     def _dispatch_sensor(self, action: str, args: dict) -> dict:
         if action == "device_status":
@@ -1333,14 +1438,16 @@ class PrepALLSimulator:
 
 # ── Card specifications (shared across live, live_readonly and simulation) ────
 
-def _str_select(options: list[tuple[str, str]], description: str, *, default: str | None = None) -> dict:
-    """Build a JSON Schema string dropdown (enum + oneOf titles) compatible with Agent Core canvas."""
+def _str_select(options: list[str | tuple[str, str]], description: str, *, default: str | None = None) -> dict:
+    """Build a JSON Schema string dropdown (enum, plus oneOf when labels differ from values)."""
+    pairs = [(o, o) if isinstance(o, str) else o for o in options]
     prop: dict = {
         "type": "string",
-        "enum": [value for value, _ in options],
-        "oneOf": [{"const": value, "title": title} for value, title in options],
+        "enum": [value for value, _ in pairs],
         "description": description,
     }
+    if any(value != title for value, title in pairs):
+        prop["oneOf"] = [{"const": value, "title": title} for value, title in pairs]
     if default is not None:
         prop["default"] = default
     return prop
@@ -1350,91 +1457,85 @@ def _bool_select(
     default: bool,
     description: str,
     *,
-    true_title: str = "是 (true)",
-    false_title: str = "否 (false)",
+    true_title: str = "true",
+    false_title: str = "false",
 ) -> dict:
     """Build a JSON Schema boolean dropdown whose first option matches the safe default."""
     ordered = [(True, true_title), (False, false_title)] if default else [(False, false_title), (True, true_title)]
-    return {
+    prop: dict = {
         "type": "boolean",
         "enum": [value for value, _ in ordered],
-        "oneOf": [{"const": value, "title": title} for value, title in ordered],
         "default": default,
         "description": description,
     }
+    if true_title != "true" or false_title != "false":
+        prop["oneOf"] = [{"const": value, "title": title} for value, title in ordered]
+    return prop
 
 
-_LANE_OPTIONS = [("Lane1", "轨道 1 (Lane1)"), ("Lane2", "轨道 2 (Lane2)"), ("Lane3", "轨道 3 (Lane3)"), ("Lane4", "轨道 4 (Lane4)")]
-_POS_OPTIONS = [("POS1", "板位 1 (POS1)"), ("POS2", "板位 2 (POS2)"), ("POS3", "板位 3 (POS3)"), ("POS4", "板位 4 (POS4)")]
-_AREA_OPTIONS = [("Deck", "台面 (Deck)"), ("Stack", "堆栈 (Stack)")]
+_LANE_OPTIONS = ["Lane1", "Lane2", "Lane3", "Lane4"]
+_POS_OPTIONS = ["POS1", "POS2", "POS3", "POS4"]
+_AREA_OPTIONS = ["Deck", "Stack"]
 _LANE_OR_STACK_OPTIONS = [
     *_LANE_OPTIONS,
-    ("Stack1", "堆栈 1 (Stack1)"),
-    ("Stack2", "堆栈 2 (Stack2)"),
-    ("Stack3", "堆栈 3 (Stack3)"),
-    ("Stack4", "堆栈 4 (Stack4)"),
-    ("Stack5", "堆栈 5 (Stack5)"),
+    "Stack1",
+    "Stack2",
+    "Stack3",
+    "Stack4",
+    "Stack5",
 ]
 _POS_OR_LEVEL_OPTIONS = [
     *_POS_OPTIONS,
-    ("L1", "堆栈第 1 层 (L1)"),
-    ("L2", "堆栈第 2 层 (L2)"),
-    ("L3", "堆栈第 3 层 (L3)"),
-    ("L4", "堆栈第 4 层 (L4)"),
-    ("L5", "堆栈第 5 层 (L5)"),
+    "L1",
+    "L2",
+    "L3",
+    "L4",
+    "L5",
 ]
-_STACK_TYPE_OPTIONS = [
-    ("", "不指定（Deck 时留空）"),
-    ("stack type d", "堆栈载架 D (stack type d)"),
-    ("stack type e", "堆栈载架 E (stack type e)"),
-    ("stack type f", "堆栈载架 F (stack type f)"),
+_STACK_TYPE_OPTIONS: list[str | tuple[str, str]] = [
+    ("", "None (Deck)"),
+    "stack type d",
+    "stack type e",
+    "stack type f",
 ]
-_TEMP_MODULE_OPTIONS = [
-    ("TempControl1", "温控模块 1 (TempControl1)"),
-    ("TempControl2", "温控模块 2 (TempControl2)"),
-    ("TempControl3", "温控模块 3 (TempControl3)"),
-    ("TempControl4", "温控模块 4 (TempControl4)"),
+_TEMP_MODULE_OPTIONS = ["TempControl1", "TempControl2", "TempControl3", "TempControl4"]
+_SHAKER_MODULE_OPTIONS = ["HeatShaker1", "HeatShaker2"]
+_DIALOG_SELECTION_OPTIONS: list[str | tuple[str, str]] = [
+    ("3", "3 - Stop (abort and return to idle)"),
+    ("5", "5 - Ok"),
+    ("1", "1 - Ignore"),
+    ("2", "2 - Retry"),
+    ("4", "4 - TimeOut"),
+    ("0", "0 - None"),
 ]
-_SHAKER_MODULE_OPTIONS = [
-    ("HeatShaker1", "热振荡模块 1 (HeatShaker1)"),
-    ("HeatShaker2", "热振荡模块 2 (HeatShaker2)"),
+_CHANNEL_NO_OPTIONS: list[str | tuple[str, str]] = [
+    ("0", "0 - All / Default"),
+    *[(str(i), f"{i} - Channel {i}") for i in range(1, 9)],
 ]
-_OPT_BOOL_FILTER_OPTIONS = [("", "不筛选（默认）"), ("true", "仅筛选是 (true)"), ("false", "仅筛选否 (false)")]
-_DIALOG_SELECTION_OPTIONS = [
-    ("3", "3 - Stop（停止并恢复空闲）"),
-    ("5", "5 - Ok（确认）"),
-    ("1", "1 - Ignore（忽略）"),
-    ("2", "2 - Retry（重试）"),
-    ("4", "4 - TimeOut（超时）"),
-    ("0", "0 - None（无操作）"),
-]
-_CHANNEL_NO_OPTIONS = [
-    ("0", "0 - 全部/默认通道"),
-    *[(str(i), f"通道 {i}") for i in range(1, 9)],
-]
-_SHAKER_DIRECTION_OPTIONS = [
-    ("1", "1 - 逆时针 (Counterclockwise)"),
-    ("2", "2 - 顺时针 (Clockwise)"),
-    ("3", "3 - 左下向右上 (RightUp)"),
-    ("4", "4 - 左上向右下 (RightDown)"),
-    ("5", "5 - 上下运动 (UpDown)"),
-    ("6", "6 - 左右运动 (LeftRight)"),
+_SHAKER_DIRECTION_OPTIONS: list[str | tuple[str, str]] = [
+    ("1", "1 - Counterclockwise"),
+    ("2", "2 - Clockwise"),
+    ("3", "3 - RightUp"),
+    ("4", "4 - RightDown"),
+    ("5", "5 - UpDown"),
+    ("6", "6 - LeftRight"),
 ]
 
 
-def _build_action_schema(actions: dict, properties: dict, *, read_only: bool = False) -> dict:
-    """Wrap common.vendor_runtime.action_schema with per-action required, readOnly, and UI oneOf titles."""
+def _build_action_schema(
+    actions: dict,
+    properties: dict,
+    *,
+    readonly_actions: set[str] | tuple[str, ...] = (),
+) -> dict:
+    """Wrap common.vendor_runtime.action_schema with per-action required and readOnly flags."""
     base_actions = {name: (spec[0], spec[2]) for name, spec in actions.items()}
     schema = action_schema(base_actions, properties)
-    schema["properties"]["action"]["description"] = "选择要执行的动作"
-    schema["properties"]["action"]["oneOf"] = [
-        {"const": name, "title": f"{spec[2].split('（', 1)[0]} ({name})"}
-        for name, spec in actions.items()
-    ]
+    readonly_set = set(readonly_actions)
     for name, (_, req, _) in actions.items():
         entry = schema["x-action-params"][name]
         entry["required"] = list(req)
-        if read_only:
+        if name in readonly_set:
             entry["readOnly"] = True
     return schema
 
@@ -1442,128 +1543,88 @@ def _build_action_schema(actions: dict, properties: dict, *, read_only: bool = F
 CARD_SPECS: dict[str, dict] = {
     "safety_interlock": {
         "kind": "sensor",
-        "label": "安全联锁传感器（急停/推拉门/翻盖门）",
-        "actions": {
-            "emergency_stop_status": ([], [], "查询急停开关实时状态"),
-            "sliding_door_status": ([], [], "查询推拉门开关状态"),
-            "flip_door_status": ([], [], "查询翻盖门开关状态"),
-        },
+        "label": "Safety interlock sensor (emergency stop, sliding door, flip door)",
+        "actions": {},
         "properties": {},
         "async_actions": [],
     },
     "device_status": {
         "kind": "sensor",
-        "label": "整机运行状态传感",
-        "actions": {
-            "device_status": ([], [], "查询仪器设备状态（100未复位/200空闲/300运行/400暂停/500错误/600复位/700阻塞）"),
-            "initialization_status": ([], [], "查询仪器初始化状态"),
-            "module_modes": ([], [], "查询各模块仿真/实机工作模式"),
-            "module_positions": ([], [], "查询功能模块板位 POS 信息"),
-            "sample_flux": ([], [], "查询仪器样本通量（P8 为 8 通道）"),
-        },
+        "label": "Instrument runtime status sensor (status code, initialization, module modes/positions, sample flux)",
+        "actions": {},
         "properties": {},
         "async_actions": [],
     },
     "worktable_state": {
         "kind": "sensor",
-        "label": "工作台与台面实时状态",
-        "actions": {
-            "list_workstations": ([], [], "列出仪器保存的全部工作台配置名称"),
-            "current_workstation": ([], [], "读取当前使用的工作台名称与内容"),
-            "list_labware": ([], [], "读取当前已加载台面上的实验器具"),
-            "compatible_locations": (["alias"], ["alias"], "查询耗材别名对应的所有兼容放置位置"),
-        },
-        "properties": {
-            "alias": {"type": "string", "description": "台面 Deck.json 中的耗材别名（可通过 worktable_state.list_labware 获取）"},
-        },
+        "label": "Worktable live state sensor (workstations, current workstation, loaded labware)",
+        "actions": {},
+        "properties": {},
         "async_actions": [],
     },
     "labware_catalog": {
         "kind": "sensor",
-        "label": "耗材与液体类静态基础库",
-        "actions": {
-            "all_labware_definitions": (["culture_name"], [], "查询系统耗材库定义"),
-            "tip_infos": ([], [], "查询可用吸头耗材定义与 UUID"),
-            "liquid_classes": (["name", "tip_volume", "is_conductive", "is_filtered"], [], "查询液体类库与 UUID"),
-        },
-        "properties": {
-            "culture_name": _str_select([("", "默认语言"), ("zh-CN", "中文 (zh-CN)"), ("en-US", "英文 (en-US)")], "耗材库语言区域代码，可选", default=""),
-            "name": {"type": "string", "description": "液体类名称关键字过滤，可选，留空返回全部"},
-            "tip_volume": {"type": "integer", "minimum": 1, "description": "吸头量程过滤（单位：μL，常见 50/200/300/1000），可选"},
-            "is_conductive": _str_select(_OPT_BOOL_FILTER_OPTIONS, "是否筛选导电吸头，可选", default=""),
-            "is_filtered": _str_select(_OPT_BOOL_FILTER_OPTIONS, "是否筛选带滤芯吸头，可选", default=""),
-        },
+        "label": "Labware and liquid-class catalog sensor (labware definitions, tip infos, liquid classes)",
+        "actions": {},
+        "properties": {},
         "async_actions": [],
     },
     "pipette_sensors": {
         "kind": "sensor",
-        "label": "移液器硬件传感器（吸头在位/通道温度）",
-        "actions": {
-            "tip_status": (["channel_no"], ["channel_no"], "查询指定通道（0~8）的吸头在位状态"),
-            "channel_temp": (["channels"], [], "查询移液器各通道温度"),
-        },
-        "properties": {
-            "channel_no": _str_select(_CHANNEL_NO_OPTIONS, "选择要查询吸头在位状态的移液通道（0~8）", default="1"),
-            "channels": {"type": "string", "default": "1,2,3,4,5,6,7,8", "description": "查询温度的移液通道编号（1~8，逗号分隔，如 1,2,3,4；留空默认全部 8 通道）"},
-        },
+        "label": "Pipette hardware sensor (all-channel tip presence and channel temperatures)",
+        "actions": {},
+        "properties": {},
         "async_actions": [],
     },
     "module_telemetry": {
         "kind": "sensor",
-        "label": "选配模块遥测（温控/热振荡/PCR）",
-        "actions": {
-            "temp_query": (["temp_module"], ["temp_module"], "查询温控模块当前温度（TempControl1~4）"),
-            "heater_shaker_query": (["shaker_module"], ["shaker_module"], "查询热振荡模块当前温度（HeatShaker1~2）"),
-            "heater_shaker_running": (["shaker_module"], ["shaker_module"], "查询热振荡模块是否正在运行"),
-            "pcr_methods": (["pcr_name"], ["pcr_name"], "查询 PCR 模块可用程序列表"),
-            "pcr_status": (["pcr_name"], ["pcr_name"], "查询 PCR 模块运行状态、温度与耗时"),
-        },
-        "properties": {
-            "temp_module": _str_select(_TEMP_MODULE_OPTIONS, "选择温控模块名称（来自 TempConfig.json）", default="TempControl1"),
-            "shaker_module": _str_select(_SHAKER_MODULE_OPTIONS, "选择热振荡模块名称（来自 ShakerAndTemp.json）", default="HeatShaker1"),
-            "pcr_name": {"type": "string", "default": "PCR1", "description": "PCR 模块名称（来自 PcrConfig.json，默认 PCR1）"},
-        },
+        "label": "Optional module telemetry sensor (TempControl1, HeatShaker1, PCR1)",
+        "actions": {},
+        "properties": {},
         "async_actions": [],
     },
     "device": {
         "kind": "actuator",
-        "label": "设备整机控制",
+        "label": "Instrument lifecycle and safety control",
         "actions": {
-            "initialize": ([], [], "初始化仪器并回读状态（ACP 异步完成，若已初始化则立即确认）"),
-            "home_all": ([], [], "所有电机轴复位（ACP 异步完成）"),
-            "move_robot_to_safe": ([], [], "移动移液机械臂至安全位（ACP 异步完成）"),
-            "move_claw_to_safe": ([], [], "移动夹爪至安全位（ACP 异步完成）"),
-            "initialize_data": ([], [], "清除上一次实验流程残留的台面、样本和吸头数据"),
-            "stop_all_device": ([], [], "紧急停止所有硬件（免 ACP 屏障，立即可调用）"),
-            "resolve_dialog": (["dialog_id", "user_selection", "user_content"], ["user_selection"], "处理阻塞对话框以恢复仪器空闲（0=None..3=Stop..5=Ok）"),
+            "initialize": ([], [], "Initialize instrument and read back status (ACP async; short-circuits if already initialized)"),
+            "home_all": ([], [], "Home all motor axes (ACP async)"),
+            "move_robot_to_safe": ([], [], "Move pipette robotic arm to safe position (ACP async)"),
+            "move_claw_to_safe": ([], [], "Move gripper claw to safe position (ACP async)"),
+            "initialize_data": ([], [], "Clear residual deck, sample, and tip state from previous runs"),
+            "stop_all_device": ([], [], "Emergency stop all hardware (bypasses ACP barrier via on_interrupt_all hook)"),
+            "resolve_dialog": (["dialog_id", "user_selection", "user_content"], ["user_selection"], "Respond to a blocking dialog (status 700) to return to idle"),
         },
         "properties": {
-            "dialog_id": {"type": "string", "description": "阻塞对话框 ID，留空默认匹配当前所有指令"},
-            "user_selection": _str_select(_DIALOG_SELECTION_OPTIONS, "选择阻塞对话框的处理动作（解除阻塞常用 3 - Stop）", default="3"),
-            "user_content": {"type": "string", "description": "附加回调内容，可选，一般留空"},
+            "dialog_id": {"type": "string", "description": "Blocking dialog ID; leave empty to match all pending commands"},
+            "user_selection": _str_select(_DIALOG_SELECTION_OPTIONS, "Dialog response action (use 3 - Stop to clear blocking state)", default="3"),
+            "user_content": {"type": "string", "description": "Optional callback payload text"},
         },
         "async_actions": ["initialize", "home_all", "move_robot_to_safe", "move_claw_to_safe"],
         "hooks": {"on_interrupt_all": {"action": "stop_all_device"}},
     },
     "worktable": {
         "kind": "actuator",
-        "label": "工作台与台面管理",
+        "label": "Workstation and deck management",
+        "readonly_actions": ["compatible_locations"],
         "actions": {
-            "switch_workstation": (["name", "sync_calibrator"], ["name"], "切换至已保存工作台并回读确认（ACP 异步完成；默认不同步校准）"),
-            "load_deck": (["deck_json"], ["deck_json"], "通过 JSON 内容加载台面布局（POST /v1/DeckApi/LoadDeck）"),
-            "load_deck_by_path": (["user_name", "deck_json_path", "run_project_name", "run_project_type"], [], "按仪器端路径或工程名加载台面文件"),
-            "reset_deck": ([], [], "卸载当前台面，恢复初始仪器布局"),
+            "compatible_locations": (["alias"], ["alias"], "Query all compatible deck/stack locations for a labware alias (read-only)"),
+            "switch_workstation": (["name", "sync_calibrator"], ["name"], "Switch to a saved workstation configuration and read back confirmation (ACP async; sync_calibrator defaults to false)"),
+            "load_deck": (["deck_json"], ["deck_json"], "Load deck layout from JSON content (POST /v1/DeckApi/LoadDeck)"),
+            "load_deck_by_path": (["user_name", "deck_json_path", "run_project_name", "run_project_type"], [], "Load deck file from instrument path or project name"),
+            "reset_deck": ([], [], "Unload current deck and restore initial instrument layout"),
         },
         "properties": {
-            "name": {"type": "string", "description": "已保存的工作台配置名称（如 Config1，先通过 worktable_state.list_workstations 查询）"},
-            "sync_calibrator": _bool_select(False, "切换工作台时是否同步校准/位置学习数据（默认否，避免误覆盖；需现场确认方向）"),
-            "deck_json": {"type": "string", "description": "台面 Deck.json 完整 JSON 字符串（含 Labwares 等字段）"},
-            "user_name": {"type": "string", "default": "admin", "description": "仪器端用户名，默认 admin"},
-            "deck_json_path": {"type": "string", "description": "Custom/Deck 目录下的台面文件名（含 .json 后缀）；填写 run_project_name 时可留空"},
-            "run_project_name": {"type": "string", "description": "工程文件夹名；非空时自动加载该工程目录下的 Deck.json"},
+            "alias": {"type": "string", "description": "Labware alias from Deck.json (inspect worktable_state sensor first)"},
+            "name": {"type": "string", "description": "Saved workstation configuration name (e.g. Config1; inspect worktable_state sensor first)"},
+            "sync_calibrator": _bool_select(False, "Whether to synchronize calibration/position-learning data when switching workstation (default false; confirm direction on site)"),
+            "deck_json": {"type": "string", "description": "Full Deck.json JSON string containing Labwares"},
+            "user_name": {"type": "string", "default": "admin", "description": "Instrument-side user name (default admin)"},
+            "deck_json_path": {"type": "string", "description": "Deck JSON filename under Custom/Deck (including .json); optional when run_project_name is set"},
+            "run_project_name": {"type": "string", "description": "Project folder name; when non-empty, loads that project's Deck.json"},
             "run_project_type": _str_select(
-                [("", "不指定（按 deck_json_path 加载）"), ("LhsLibrary", "标准工程库 (LhsLibrary)"), ("LhsWDDebug", "调试工程库 (LhsWDDebug)")],
-                "工程库类型（按 run_project_name 加载时选择）",
+                [("", "None (use deck_json_path)"), ("LhsLibrary", "LhsLibrary (Standard)"), ("LhsWDDebug", "LhsWDDebug (Debug)")],
+                "Project library type when loading by run_project_name",
                 default="",
             ),
         },
@@ -1571,10 +1632,13 @@ CARD_SPECS: dict[str, dict] = {
     },
     "pipette": {
         "kind": "actuator",
-        "label": "8 通道移液控制",
+        "label": "8-channel single-step pipetting",
+        "readonly_actions": ["tip_status", "channel_temp"],
         "actions": {
-            "load_tip": (["lane", "pos", "labware", "start_well", "wells", "is_auto_step", "channel"], ["lane", "pos", "labware", "start_well", "channel"], "8 通道单步扎吸头（ACP 异步完成）"),
-            "unload_tip": (["is_return", "lane", "pos", "labware", "start_well", "wells", "channel"], ["lane", "pos", "labware", "start_well", "channel"], "8 通道单步退吸头（ACP 异步完成）"),
+            "tip_status": (["channel_no"], ["channel_no"], "Query tip presence for channel 0-8 (0 = all/default; read-only)"),
+            "channel_temp": (["channels"], [], "Query pipette channel temperatures (comma-separated 1-8; empty = all 8; read-only)"),
+            "load_tip": (["lane", "pos", "labware", "start_well", "wells", "is_auto_step", "channel"], ["lane", "pos", "labware", "start_well", "channel"], "Load tips on selected channels (ACP async)"),
+            "unload_tip": (["is_return", "lane", "pos", "labware", "start_well", "wells", "channel"], ["lane", "pos", "labware", "start_well", "channel"], "Unload tips from selected channels (ACP async)"),
             "aspirate": (
                 [
                     "lane", "pos", "labware", "start_well", "wells", "is_auto_step", "channel",
@@ -1583,7 +1647,7 @@ CARD_SPECS: dict[str, dict] = {
                     "tip_touch_height", "tip_touch_offset", "is_in_run", "pos_well",
                 ],
                 ["lane", "pos", "labware", "start_well", "channel", "volume", "liquid_class", "tip_type"],
-                "8 通道单步吸液（ACP 异步完成）",
+                "Single-step aspirate on selected channels (ACP async)",
             ),
             "dispense": (
                 [
@@ -1593,7 +1657,7 @@ CARD_SPECS: dict[str, dict] = {
                     "tip_touch_offset", "is_in_run", "pos_well",
                 ],
                 ["lane", "pos", "labware", "start_well", "channel", "dispense_mode", "volume", "liquid_class", "tip_type"],
-                "8 通道单步排液（ACP 异步完成；volume 模式需传大于 0 的 volume，empty 模式可传 0）",
+                "Single-step dispense on selected channels (ACP async; volume > 0 for volume mode, 0 allowed for empty mode)",
             ),
             "mix": (
                 [
@@ -1605,60 +1669,62 @@ CARD_SPECS: dict[str, dict] = {
                     "tip_touch_height", "tip_touch_offset", "is_in_run", "pos_well",
                 ],
                 ["lane", "pos", "labware", "start_well", "channel", "mix_times", "volume", "liquid_class", "tip_type"],
-                "8 通道单步混匀（ACP 异步完成）",
+                "Single-step mix on selected channels (ACP async)",
             ),
-            "goto": (["target", "lane", "grid_or_pos", "is_robot", "is_goto_tool"], ["target"], "移动移液器或机械臂至指定板位或回 Home（ACP 异步完成）"),
+            "goto": (["target", "lane", "grid_or_pos", "is_robot", "is_goto_tool"], ["target"], "Move pipette or robotic arm to Home or a deck position (ACP async)"),
         },
         "properties": {
-            "lane": _str_select(_LANE_OPTIONS, "选择底板轨道（Lane1~Lane4）", default="Lane1"),
-            "pos": _str_select(_POS_OPTIONS, "选择板位（POS1~POS4）", default="POS1"),
-            "labware": {"type": "string", "description": "实验器材 ID（UUID，如吸头盒/微孔板 LabwareId）或别名（可从 worktable_state.list_labware 获取）"},
-            "start_well": {"type": "string", "description": "起始孔位（如 A1 或 1，必填；若同时填了 wells 则优先以 wells 为准）"},
-            "wells": {"type": "string", "description": "多通道孔位列表（如 1,2,3,4，数量需与 channel 一致），非空时优先于 start_well"},
-            "is_auto_step": _bool_select(True, "仅填 start_well 时是否按通道自动步进（默认是）"),
-            "channel": {"type": "string", "default": "1", "description": "启用的移液通道列表（1~8 逗号分隔，如 1 或 1,2,3,4,5,6,7,8）"},
-            "is_return": _bool_select(False, "退吸头时是否放回原吸头盒（默认否，直接丢弃到废料槽）"),
-            "volume": {"type": "number", "minimum": 0, "description": "移液/排液/混匀体积（单位：μL；吸液/混匀与 volume 排液须大于 0，empty 排空可传 0）"},
-            "dispense_mode": _str_select([("volume", "按体积排液 (volume)"), ("empty", "全部排空 (empty)")], "选择排液模式", default="volume"),
-            "liquid_class": {"type": "string", "description": "液体类 UUID（通过 labware_catalog.liquid_classes 查询获取）"},
-            "tip_type": {"type": "string", "description": "吸头类型 UUID 或别名（通过 labware_catalog.tip_infos 查询获取）"},
-            "pre_air_volume": {"type": "number", "minimum": 0, "description": "前吸空气体积（单位：μL，>=0，默认 0）"},
-            "post_air_volume": {"type": "number", "minimum": 0, "maximum": 1032, "description": "后吸空气体积（单位：μL，范围 0~1032，默认 0）"},
-            "height": {"type": "number", "description": "吸液/排液 Z 轴高度（单位：mm，默认 0）"},
-            "rate": {"type": "integer", "minimum": 1, "description": "吸液/排液速率（正整数，默认 100）"},
-            "delay": {"type": "number", "minimum": 0, "description": "吸液/排液结束后等待时间（单位：s，>=0，默认 0）"},
-            "offset_x": {"type": "number", "description": "孔位 X 轴偏移（单位：mm，默认 0）"},
-            "offset_y": {"type": "number", "description": "孔位 Y 轴偏移（单位：mm，默认 0）"},
-            "tip_touch_times": {"type": "integer", "minimum": 0, "description": "吸/排液后靠壁次数（>=0，默认 0）"},
-            "tip_touch_height": {"type": "number", "description": "靠壁高度（单位：mm，默认 0）"},
-            "tip_touch_offset": {"type": "number", "description": "靠壁偏移（单位：mm，默认 0）"},
-            "is_in_run": _bool_select(True, "是否按运行态执行（默认是）"),
-            "pos_well": {"type": "string", "description": "附加位置孔位标识，可选，一般留空"},
-            "mix_times": {"type": "integer", "minimum": 1, "description": "混匀往复次数（正整数，>=1）"},
-            "aspirate_height": {"type": "number", "description": "混匀吸液高度（单位：mm，默认 0）"},
-            "dispense_height": {"type": "number", "description": "混匀排液高度（单位：mm，默认 0）"},
-            "empty_height": {"type": "number", "description": "混匀排空高度（单位：mm，默认 0）"},
-            "aspirate_rate": {"type": "integer", "minimum": 1, "description": "混匀吸液速度（单位：μL/s，默认 100）"},
-            "dispense_rate": {"type": "number", "exclusiveMinimum": 0, "description": "混匀排液速度（单位：μL/s，默认 100）"},
-            "empty_rate": {"type": "number", "exclusiveMinimum": 0, "description": "混匀排空速度（单位：μL/s，默认 100）"},
-            "delay_after_aspirate": {"type": "number", "minimum": 0, "description": "混匀吸液后等待时间（单位：s，>=0，默认 0）"},
-            "delay_after_dispense": {"type": "number", "minimum": 0, "description": "混匀排液后等待时间（单位：s，>=0，默认 0）"},
-            "delay_after_empty": {"type": "number", "minimum": 0, "description": "混匀排空后等待时间（单位：s，>=0，默认 0）"},
-            "delay_after_loop": {"type": "number", "minimum": 0, "description": "混匀循环后等待时间（单位：s，>=0，默认 0）"},
-            "target": _str_select([("Home", "回到原点 (Home)"), ("Position", "移动到指定板位 (Position)")], "选择定位目标类型（选 Position 时须同时提供 lane 和 grid_or_pos）", default="Home"),
+            "channel_no": _str_select(_CHANNEL_NO_OPTIONS, "Pipette channel number for tip presence query (0-8)", default="1"),
+            "channels": {"type": "string", "default": "1,2,3,4,5,6,7,8", "description": "Comma-separated channel numbers (1-8) for temperature query; empty queries all 8"},
+            "lane": _str_select(_LANE_OPTIONS, "Deck lane (Lane1-Lane4)", default="Lane1"),
+            "pos": _str_select(_POS_OPTIONS, "Deck position (POS1-POS4)", default="POS1"),
+            "labware": {"type": "string", "description": "Labware UUID (LabwareId) or alias from worktable_state sensor"},
+            "start_well": {"type": "string", "description": "Starting well (e.g. A1 or 1); overridden when wells is non-empty"},
+            "wells": {"type": "string", "description": "Comma-separated well list (e.g. 1,2,3,4), matching channel count; takes precedence over start_well"},
+            "is_auto_step": _bool_select(True, "Auto-step across wells per channel when only start_well is provided (default true)"),
+            "channel": {"type": "string", "default": "1", "description": "Comma-separated active pipette channels (1-8, e.g. 1 or 1,2,3,4,5,6,7,8)"},
+            "is_return": _bool_select(False, "Return tips to original tip rack on unload (default false = eject to waste)"),
+            "volume": {"type": "number", "minimum": 0, "description": "Liquid volume in uL (>0 for aspirate, mix, and volume dispense; 0 allowed for empty dispense)"},
+            "dispense_mode": _str_select(["volume", "empty"], "Dispense mode (volume or empty)", default="volume"),
+            "liquid_class": {"type": "string", "description": "Liquid class UUID from labware_catalog sensor"},
+            "tip_type": {"type": "string", "description": "Tip type UUID or alias from labware_catalog sensor"},
+            "pre_air_volume": {"type": "number", "minimum": 0, "description": "Pre-aspirate air volume in uL (>= 0, default 0)"},
+            "post_air_volume": {"type": "number", "minimum": 0, "maximum": 1032, "description": "Post-aspirate air volume in uL (0-1032, default 0)"},
+            "height": {"type": "number", "description": "Z-axis aspirate/dispense height in mm (default 0)"},
+            "rate": {"type": "integer", "minimum": 1, "description": "Aspirate/dispense rate (positive integer, default 100)"},
+            "delay": {"type": "number", "minimum": 0, "description": "Post-aspirate/dispense delay in seconds (>= 0, default 0)"},
+            "offset_x": {"type": "number", "description": "Well X-axis offset in mm (default 0)"},
+            "offset_y": {"type": "number", "description": "Well Y-axis offset in mm (default 0)"},
+            "tip_touch_times": {"type": "integer", "minimum": 0, "description": "Tip touch-off count (>= 0, default 0)"},
+            "tip_touch_height": {"type": "number", "description": "Tip touch-off height in mm (default 0)"},
+            "tip_touch_offset": {"type": "number", "description": "Tip touch-off lateral offset in mm (default 0)"},
+            "is_in_run": _bool_select(True, "Execute in run-state context (default true)"),
+            "pos_well": {"type": "string", "description": "Optional positional well identifier"},
+            "mix_times": {"type": "integer", "minimum": 1, "description": "Number of mix cycles (integer >= 1)"},
+            "aspirate_height": {"type": "number", "description": "Mix aspirate height in mm (default 0)"},
+            "dispense_height": {"type": "number", "description": "Mix dispense height in mm (default 0)"},
+            "empty_height": {"type": "number", "description": "Mix empty height in mm (default 0)"},
+            "aspirate_rate": {"type": "integer", "minimum": 1, "description": "Mix aspirate speed in uL/s (default 100)"},
+            "dispense_rate": {"type": "number", "exclusiveMinimum": 0, "description": "Mix dispense speed in uL/s (default 100)"},
+            "empty_rate": {"type": "number", "exclusiveMinimum": 0, "description": "Mix empty speed in uL/s (default 100)"},
+            "delay_after_aspirate": {"type": "number", "minimum": 0, "description": "Delay after mix aspirate in seconds (>= 0, default 0)"},
+            "delay_after_dispense": {"type": "number", "minimum": 0, "description": "Delay after mix dispense in seconds (>= 0, default 0)"},
+            "delay_after_empty": {"type": "number", "minimum": 0, "description": "Delay after mix empty in seconds (>= 0, default 0)"},
+            "delay_after_loop": {"type": "number", "minimum": 0, "description": "Delay after each mix loop in seconds (>= 0, default 0)"},
+            "target": _str_select(["Home", "Position"], "Target type (Position requires lane and grid_or_pos)", default="Home"),
             "grid_or_pos": _str_select(
-                [("", "不指定（Home 时留空）"), *_POS_OPTIONS, ("1", "A 型底板网格 1"), ("2", "A 型底板网格 2"), ("3", "A 型底板网格 3"), ("4", "A 型底板网格 4"), ("5", "A 型底板网格 5")],
-                "选择目标网格或板位（target=Position 时必填；BCD 底板选 POS1~POS4，A 底板选 1~5）",
+                [("", "None (Home)"), *_POS_OPTIONS, ("1", "1 (Deck A Grid 1)"), ("2", "2 (Deck A Grid 2)"), ("3", "3 (Deck A Grid 3)"), ("4", "4 (Deck A Grid 4)"), ("5", "5 (Deck A Grid 5)")],
+                "Target grid or deck position (required when target=Position; POS1-POS4 for BCD deck, 1-5 for A deck)",
                 default="",
             ),
-            "is_robot": _bool_select(False, "是否使用机械臂（默认否，移动移液器）"),
-            "is_goto_tool": _bool_select(False, "是否移动到工具位（默认否）"),
+            "is_robot": _bool_select(False, "Move gripper robotic arm instead of pipette head (default false)"),
+            "is_goto_tool": _bool_select(False, "Move to tool position (default false)"),
         },
         "async_actions": ["load_tip", "unload_tip", "aspirate", "dispense", "mix", "goto"],
     },
     "labware": {
         "kind": "actuator",
-        "label": "夹爪耗材搬运",
+        "label": "Gripper labware transfer",
         "actions": {
             "transfer": (
                 [
@@ -1670,72 +1736,78 @@ CARD_SPECS: dict[str, dict] = {
                     "source_area", "source_lane_or_stack", "source_pos_or_level", "labware",
                     "target_area", "target_lane_or_stack", "target_pos_or_level",
                 ],
-                "单步将耗材从源位置搬运至目标位置（ACP 异步完成）",
+                "Transfer labware from source location to target location (ACP async)",
             ),
-            "pickup": (["area", "lane_or_stack", "pos_or_level", "stack_type", "labware"], ["area", "lane_or_stack", "pos_or_level", "labware"], "单步抓取指定位置耗材（ACP 异步完成）"),
-            "putdown": (["area", "lane_or_stack", "pos_or_level", "stack_type", "labware"], ["area", "lane_or_stack", "pos_or_level", "labware"], "单步放置耗材到指定位置（ACP 异步完成）"),
+            "pickup": (["area", "lane_or_stack", "pos_or_level", "stack_type", "labware"], ["area", "lane_or_stack", "pos_or_level", "labware"], "Pick up labware from a deck or stack position (ACP async)"),
+            "putdown": (["area", "lane_or_stack", "pos_or_level", "stack_type", "labware"], ["area", "lane_or_stack", "pos_or_level", "labware"], "Put down held labware at a deck or stack position (ACP async)"),
         },
         "properties": {
-            "source_area": _str_select(_AREA_OPTIONS, "选择源区域（台面 Deck 或堆栈 Stack）", default="Deck"),
-            "source_lane_or_stack": _str_select(_LANE_OR_STACK_OPTIONS, "选择源轨道（Lane1~4）或源堆栈（Stack1~5）", default="Lane1"),
-            "source_pos_or_level": _str_select(_POS_OR_LEVEL_OPTIONS, "选择源板位（POS1~4）或源堆栈层（L1~L5）", default="POS1"),
-            "source_stack_type": _str_select(_STACK_TYPE_OPTIONS, "选择源堆栈类别（source_area=Stack 时必填，Deck 时留空）", default=""),
-            "target_area": _str_select(_AREA_OPTIONS, "选择目标区域（台面 Deck 或堆栈 Stack）", default="Deck"),
-            "target_lane_or_stack": _str_select(_LANE_OR_STACK_OPTIONS, "选择目标轨道（Lane1~4）或目标堆栈（Stack1~5）", default="Lane2"),
-            "target_pos_or_level": _str_select(_POS_OR_LEVEL_OPTIONS, "选择目标板位（POS1~4）或目标堆栈层（L1~L5）", default="POS1"),
-            "target_stack_type": _str_select(_STACK_TYPE_OPTIONS, "选择目标堆栈类别（target_area=Stack 时必填，Deck 时留空）", default=""),
-            "labware": {"type": "string", "description": "源耗材 LabwareId（UUID，可通过 worktable_state.list_labware 获取）"},
-            "target_labware": {"type": "string", "description": "目标耗材 LabwareId（UUID），留空默认与 labware 相同"},
-            "area": _str_select(_AREA_OPTIONS, "选择操作区域（台面 Deck 或堆栈 Stack）", default="Deck"),
-            "lane_or_stack": _str_select(_LANE_OR_STACK_OPTIONS, "选择轨道（Lane1~4）或堆栈（Stack1~5）", default="Lane1"),
-            "pos_or_level": _str_select(_POS_OR_LEVEL_OPTIONS, "选择板位（POS1~4）或堆栈层（L1~L5）", default="POS1"),
-            "stack_type": _str_select(_STACK_TYPE_OPTIONS, "选择堆栈类别（area=Stack 时必填，Deck 时留空）", default=""),
+            "source_area": _str_select(_AREA_OPTIONS, "Source area (Deck or Stack)", default="Deck"),
+            "source_lane_or_stack": _str_select(_LANE_OR_STACK_OPTIONS, "Source lane (Lane1-4) or stack (Stack1-5)", default="Lane1"),
+            "source_pos_or_level": _str_select(_POS_OR_LEVEL_OPTIONS, "Source deck position (POS1-4) or stack level (L1-L5)", default="POS1"),
+            "source_stack_type": _str_select(_STACK_TYPE_OPTIONS, "Source stack carrier type (required when source_area=Stack; empty for Deck)", default=""),
+            "target_area": _str_select(_AREA_OPTIONS, "Target area (Deck or Stack)", default="Deck"),
+            "target_lane_or_stack": _str_select(_LANE_OR_STACK_OPTIONS, "Target lane (Lane1-4) or stack (Stack1-5)", default="Lane2"),
+            "target_pos_or_level": _str_select(_POS_OR_LEVEL_OPTIONS, "Target deck position (POS1-4) or stack level (L1-L5)", default="POS1"),
+            "target_stack_type": _str_select(_STACK_TYPE_OPTIONS, "Target stack carrier type (required when target_area=Stack; empty for Deck)", default=""),
+            "labware": {"type": "string", "description": "Source labware UUID (LabwareId from worktable_state sensor)"},
+            "target_labware": {"type": "string", "description": "Target labware UUID (defaults to labware when empty)"},
+            "area": _str_select(_AREA_OPTIONS, "Operation area (Deck or Stack)", default="Deck"),
+            "lane_or_stack": _str_select(_LANE_OR_STACK_OPTIONS, "Lane (Lane1-4) or stack (Stack1-5)", default="Lane1"),
+            "pos_or_level": _str_select(_POS_OR_LEVEL_OPTIONS, "Deck position (POS1-4) or stack level (L1-L5)", default="POS1"),
+            "stack_type": _str_select(_STACK_TYPE_OPTIONS, "Stack carrier type (required when area=Stack; empty for Deck)", default=""),
         },
         "async_actions": ["transfer", "pickup", "putdown"],
     },
     "modules": {
         "kind": "actuator",
-        "label": "扫码与温控振荡 PCR 模块",
+        "label": "Barcode scanner, temperature, heater-shaker, and PCR modules",
+        "readonly_actions": ["temp_query", "heater_shaker_query", "heater_shaker_running", "pcr_methods", "pcr_status"],
         "actions": {
-            "scan": (["area", "lane_or_stack", "pos_or_level", "stack_type", "labware", "is_verify", "verify_params"], ["area", "lane_or_stack", "pos_or_level", "labware"], "机械臂扫描耗材条码（ACP 异步完成，返回 Bacode）"),
-            "stop_scan": (["scanner_name"], [], "停止扫码器（TubeScaner / RobotScaner）"),
-            "temp_set": (["temp_module", "temp", "duration"], ["temp_module", "temp"], "设置温控模块目标温度（4~105℃）与持续时间（ACP 异步完成）"),
-            "temp_stop": (["temp_module"], ["temp_module"], "停止指定温控模块"),
+            "temp_query": (["temp_module"], ["temp_module"], "Query current temperature of a temperature control module (read-only)"),
+            "heater_shaker_query": (["shaker_module"], ["shaker_module"], "Query current temperature of a heater-shaker module (read-only)"),
+            "heater_shaker_running": (["shaker_module"], ["shaker_module"], "Query whether a heater-shaker module is running (read-only)"),
+            "pcr_methods": (["pcr_name"], ["pcr_name"], "List available PCR methods for a PCR module (read-only)"),
+            "pcr_status": (["pcr_name"], ["pcr_name"], "Query PCR module status, temperature, and elapsed time (read-only)"),
+            "scan": (["area", "lane_or_stack", "pos_or_level", "stack_type", "labware", "is_verify", "verify_params"], ["area", "lane_or_stack", "pos_or_level", "labware"], "Scan labware barcode with robotic arm scanner (ACP async; returns Bacode)"),
+            "stop_scan": (["scanner_name"], [], "Stop barcode scanner (RobotScaner or TubeScaner)"),
+            "temp_set": (["temp_module", "temp", "duration"], ["temp_module", "temp"], "Set temperature module target (4-105 C) and duration (ACP async)"),
+            "temp_stop": (["temp_module"], ["temp_module"], "Stop specified temperature module"),
             "heater_shaker_set": (
                 ["shaker_module", "is_set_heater", "temp", "temp_duration", "is_set_shaker", "direction", "speed", "shaker_duration"],
                 ["shaker_module", "temp", "speed"],
-                "设置热振荡模块加热/振荡参数（ACP 异步完成；默认同时启用加热与振荡，也可显式关闭其一）",
+                "Configure heater-shaker temperature and/or shaking (ACP async; both enabled by default)",
             ),
-            "heater_shaker_stop": (["shaker_module", "is_stop_temp", "is_stop_shaker"], ["shaker_module"], "停止热振荡模块的加热和/或振荡"),
-            "pcr_door": (["pcr_name", "open"], ["pcr_name", "open"], "控制 PCR 开关门（ACP 异步完成）"),
-            "pcr_run": (["pcr_name", "method_name"], ["pcr_name", "method_name"], "启动指定 PCR 程序（ACP 异步完成）"),
-            "pcr_stop": (["pcr_name", "method_name", "open_door"], ["pcr_name"], "停止 PCR 程序（未指定 method_name 或 open_door=true 时停止并开门）"),
+            "heater_shaker_stop": (["shaker_module", "is_stop_temp", "is_stop_shaker"], ["shaker_module"], "Stop heating and/or shaking on a heater-shaker module"),
+            "pcr_door": (["pcr_name", "open"], ["pcr_name", "open"], "Open or close PCR module door (ACP async)"),
+            "pcr_run": (["pcr_name", "method_name"], ["pcr_name", "method_name"], "Start specified PCR program method (ACP async)"),
+            "pcr_stop": (["pcr_name", "method_name", "open_door"], ["pcr_name"], "Stop PCR program (stops and opens door when method_name is omitted or open_door=true)"),
         },
         "properties": {
-            "area": _str_select(_AREA_OPTIONS, "选择扫码区域（台面 Deck 或堆栈 Stack）", default="Deck"),
-            "lane_or_stack": _str_select(_LANE_OR_STACK_OPTIONS, "选择扫码轨道（Lane1~4）或堆栈（Stack1~5）", default="Lane4"),
-            "pos_or_level": _str_select(_POS_OR_LEVEL_OPTIONS, "选择扫码板位（POS1~4）或堆栈层（L1~L5）", default="POS1"),
-            "stack_type": _str_select(_STACK_TYPE_OPTIONS, "选择堆栈类别（area=Stack 时必填，Deck 时留空）", default=""),
-            "labware": {"type": "string", "description": "待扫码耗材的 LabwareId（UUID）"},
-            "is_verify": _bool_select(False, "是否启用条码校验（默认否）"),
-            "verify_params": {"type": "string", "description": "条码校验规则参数（is_verify=true 时填写，否则留空）"},
-            "scanner_name": _str_select([("RobotScaner", "移液机械臂扫码器 (RobotScaner)"), ("TubeScaner", "管架扫码器 (TubeScaner)")], "选择要停止的扫码器", default="RobotScaner"),
-            "temp_module": _str_select(_TEMP_MODULE_OPTIONS, "选择温控模块名称（TempControl1~4）", default="TempControl1"),
-            "shaker_module": _str_select(_SHAKER_MODULE_OPTIONS, "选择热振荡模块名称（HeatShaker1~2）", default="HeatShaker1"),
-            "temp": {"type": "number", "minimum": 4, "maximum": 105, "description": "目标温度（单位：℃，范围 4~105）"},
-            "duration": {"type": "number", "minimum": 0, "default": 0, "description": "温控持续时间（单位：s，>=0，0 表示持续控温）"},
-            "is_set_heater": _bool_select(True, "是否启用加热功能（默认是；与 is_set_shaker 至少选一项为是）"),
-            "temp_duration": {"type": "number", "minimum": 0, "default": 0, "description": "加热持续时间（单位：s，>=0）"},
-            "is_set_shaker": _bool_select(True, "是否启用振荡功能（默认是；与 is_set_heater 至少选一项为是）"),
-            "direction": _str_select(_SHAKER_DIRECTION_OPTIONS, "选择振荡方向（1~6）", default="1"),
-            "speed": {"type": "integer", "minimum": 100, "maximum": 2000, "description": "振荡转速（单位：rpm，范围 100~2000，如 1200）"},
-            "shaker_duration": {"type": "number", "minimum": 0, "default": 0, "description": "振荡持续时间（单位：s，>=0）"},
-            "is_stop_temp": _bool_select(True, "是否停止加热（默认是）"),
-            "is_stop_shaker": _bool_select(True, "是否停止振荡（默认是）"),
-            "pcr_name": {"type": "string", "default": "PCR1", "description": "PCR 模块名称（来自 PcrConfig.json，默认 PCR1）"},
-            "open": _bool_select(True, "选择 PCR 门动作", true_title="开门 (true)", false_title="关门 (false)"),
-            "method_name": {"type": "string", "description": "PCR 方法名称（可通过 module_telemetry.pcr_methods 查询）"},
-            "open_door": _bool_select(False, "停止 PCR 时是否同时开门（默认否）"),
+            "area": _str_select(_AREA_OPTIONS, "Scan area (Deck or Stack)", default="Deck"),
+            "lane_or_stack": _str_select(_LANE_OR_STACK_OPTIONS, "Scan lane (Lane1-4) or stack (Stack1-5)", default="Lane4"),
+            "pos_or_level": _str_select(_POS_OR_LEVEL_OPTIONS, "Scan deck position (POS1-4) or stack level (L1-L5)", default="POS1"),
+            "stack_type": _str_select(_STACK_TYPE_OPTIONS, "Stack carrier type (required when area=Stack; empty for Deck)", default=""),
+            "labware": {"type": "string", "description": "Labware UUID (LabwareId) to scan"},
+            "is_verify": _bool_select(False, "Enable barcode verification (default false)"),
+            "verify_params": {"type": "string", "description": "Barcode verification rule parameters (used when is_verify=true)"},
+            "scanner_name": _str_select(["RobotScaner", "TubeScaner"], "Scanner device to stop", default="RobotScaner"),
+            "temp_module": _str_select(_TEMP_MODULE_OPTIONS, "Temperature control module name (TempControl1-4)", default="TempControl1"),
+            "shaker_module": _str_select(_SHAKER_MODULE_OPTIONS, "Heater-shaker module name (HeatShaker1-2)", default="HeatShaker1"),
+            "temp": {"type": "number", "minimum": 4, "maximum": 105, "description": "Target temperature in degrees Celsius (4-105)"},
+            "duration": {"type": "number", "minimum": 0, "default": 0, "description": "Temperature hold duration in seconds (>= 0; 0 = continuous)"},
+            "is_set_heater": _bool_select(True, "Enable heating (default true; at least one of is_set_heater/is_set_shaker must be true)"),
+            "temp_duration": {"type": "number", "minimum": 0, "default": 0, "description": "Heating duration in seconds (>= 0)"},
+            "is_set_shaker": _bool_select(True, "Enable shaking (default true; at least one of is_set_heater/is_set_shaker must be true)"),
+            "direction": _str_select(_SHAKER_DIRECTION_OPTIONS, "Shaking motion direction (1-6)", default="1"),
+            "speed": {"type": "integer", "minimum": 100, "maximum": 2000, "description": "Shaking speed in rpm (100-2000, e.g. 1200)"},
+            "shaker_duration": {"type": "number", "minimum": 0, "default": 0, "description": "Shaking duration in seconds (>= 0)"},
+            "is_stop_temp": _bool_select(True, "Stop heating (default true)"),
+            "is_stop_shaker": _bool_select(True, "Stop shaking (default true)"),
+            "pcr_name": {"type": "string", "default": "PCR1", "description": "PCR module name from PcrConfig.json (default PCR1)"},
+            "open": _bool_select(True, "PCR door target state", true_title="Open (true)", false_title="Close (false)"),
+            "method_name": {"type": "string", "description": "PCR method name (query via modules.pcr_methods)"},
+            "open_door": _bool_select(False, "Also open PCR door when stopping (default false)"),
         },
         "async_actions": ["scan", "temp_set", "heater_shaker_set", "pcr_door", "pcr_run"],
     },
@@ -1750,8 +1822,9 @@ class PrepALLCard:
         self.name = name
         self.kind = spec["kind"]
         self.label = spec["label"]
-        self.actions = spec["actions"]
-        self.properties = spec["properties"]
+        self.actions = spec.get("actions", {})
+        self.properties = spec.get("properties", {})
+        self.readonly_actions = tuple(spec.get("readonly_actions", ()))
         self.async_actions = list(spec.get("async_actions", []))
         self.hooks = spec.get("hooks")
         self.backend = backend
@@ -1771,15 +1844,23 @@ class PrepALLCard:
             hook(action_id)
 
     def get_tool(self) -> dict:
-        schema = _build_action_schema(self.actions, self.properties, read_only=self.kind == "sensor")
-        if self.kind == "actuator":
+        if self.kind == "sensor":
+            # Pure sensor cards expose no callable action in inputSchema so the canvas
+            # renders them as telemetry/sensor cards without an Execute button.
+            schema = {"type": "object", "properties": {}}
+        else:
+            schema = _build_action_schema(
+                self.actions,
+                self.properties,
+                readonly_actions=self.readonly_actions,
+            )
             schema["x-resource"] = RESOURCE_DECK
             if self.async_actions:
                 schema["x-completion"] = {"actions": list(self.async_actions), "timeout": self.acp_timeout}
             if self.hooks and self.mode != "live_readonly":
                 schema["x-hooks"] = dict(self.hooks)
-        mode_label = {"simulation": "模拟", "live_readonly": "ISW 只读", "live": "ISW 实机"}[self.mode]
-        definition = tool(self.name, self.kind, f"PrepALL {self.label}（{mode_label}）", schema)
+        mode_label = {"simulation": "simulation", "live_readonly": "ISW read-only", "live": "ISW live"}[self.mode]
+        definition = tool(self.name, self.kind, f"PrepALL {self.label} ({mode_label})", schema)
         if self.kind == "sensor":
             definition["annotations"] = {"readOnlyHint": True}
         return definition
@@ -1824,6 +1905,11 @@ class PrepALLCard:
             return {"state": "idle" if self._stopped else "ready", "busy": busy, "mode": self.mode}
         if self._stopped:
             raise ValueError(f"{self.name} 已停止，请先执行 start")
+        if self.kind == "sensor":
+            if action != self.name:
+                raise ValueError(f"{self.name} 传感器不支持动作 {action}")
+            result = self.backend.dispatch(self.name, self.name, args)
+            return {"mode": self.mode, "sensor": self.name, "result": result}
         if action not in self.actions:
             raise ValueError(f"{self.name} 不支持动作 {action}")
         result = self.backend.dispatch(self.name, action, args)

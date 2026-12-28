@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import re
 import sys
 import threading
 import unittest
@@ -180,12 +181,12 @@ class TestISWClientAndValidation(unittest.TestCase):
 
 
 class TestISWSensorsAndReadonly(unittest.TestCase):
-    def test_readonly_allows_all_6_sensor_cards_isolates_actions_and_blocks_actuators(self):
+    def test_readonly_allows_all_6_sensor_snapshots_and_actuator_readonly_queries_while_blocking_writes(self):
         def handler(method, path, params, body):
             if path.endswith("GetChanelTemp"):
                 self.assertEqual(method, "POST")
-                self.assertEqual(body["Chanels"], [1, 2])
-                return {"id": 0, "Temp": {"1": 25.0, "2": 25.1}, "IsSuccess": True}
+                self.assertTrue(all(1 <= c <= 8 for c in body["Chanels"]))
+                return {"id": 0, "Temp": {str(c): 25.0 for c in body["Chanels"]}, "IsSuccess": True}
             if path.endswith("TempAndShaker/Query"):
                 self.assertEqual(params["tempname"], "HeatShaker1")
                 return {"id": 0, "resultValue": 37.0, "isSuccess": True}
@@ -195,35 +196,62 @@ class TestISWSensorsAndReadonly(unittest.TestCase):
             if path.endswith("Pcr/GetPcrOperation"):
                 self.assertEqual(params["PcrName"], "PCR1")
                 return {"id": 0, "State": "Idle", "Temperature": 25.0, "IsSuccess": True}
+            if path.endswith("Pcr/GetAllMethods"):
+                self.assertEqual(params["PcrName"], "PCR1")
+                return {"id": 0, "PcrMethodName": ["M1"], "IsSuccess": True}
+            if path.endswith("QueryTemp"):
+                self.assertEqual(params["tempName"], "TempControl1")
+                return {"id": 0, "resultValue": 25.0, "isSuccess": True}
             return {"id": 0, "Status": "Idle", "State": False, "IsSuccess": True}
 
         client, _ = make_client(handler)
         dev = device.ISWDevice(client, readonly=True)
 
-        # Each of the 6 domain sensor cards serves its own actions cleanly.
-        self.assertTrue(dev.dispatch("safety_interlock", "emergency_stop_status", {})["IsSuccess"])
-        self.assertFalse(dev.dispatch("safety_interlock", "sliding_door_status", {})["State"])
-        self.assertEqual(dev.dispatch("device_status", "device_status", {})["Status"], "Idle")
-        self.assertTrue(dev.dispatch("worktable_state", "compatible_locations", {"alias": "Plate1"})["IsSuccess"])
-        self.assertTrue(dev.dispatch("labware_catalog", "tip_infos", {})["IsSuccess"])
-        self.assertEqual(dev.dispatch("pipette_sensors", "channel_temp", {"channels": "1,2"})["Temp"]["1"], 25.0)
-        self.assertTrue(dev.dispatch("pipette_sensors", "tip_status", {"channel_no": "1"})["IsSuccess"])
-        self.assertEqual(dev.dispatch("module_telemetry", "heater_shaker_query", {"shaker_module": "HeatShaker1"})["resultValue"], 37.0)
-        self.assertTrue(dev.dispatch("module_telemetry", "heater_shaker_running", {"shaker_module": "HeatShaker1"})["isRunning"])
-        self.assertEqual(dev.dispatch("module_telemetry", "pcr_status", {"pcr_name": "PCR1"})["State"], "Idle")
+        # All 6 pure sensor cards return aggregated domain snapshots when called directly.
+        interlock = dev.dispatch("safety_interlock", "safety_interlock", {})
+        self.assertEqual(set(interlock), {"emergency_stop", "sliding_door", "flip_door"})
+        self.assertTrue(interlock["emergency_stop"]["IsSuccess"])
+
+        dev_snap = dev.dispatch("device_status", "device_status", {})
+        self.assertEqual(set(dev_snap), {"device_status", "initialization_status", "module_modes", "module_positions", "sample_flux"})
+        self.assertEqual(dev_snap["device_status"]["Status"], "Idle")
+
+        wt_snap = dev.dispatch("worktable_state", "worktable_state", {})
+        self.assertEqual(set(wt_snap), {"workstations", "current_workstation", "labware"})
+
+        cat_snap = dev.dispatch("labware_catalog", "labware_catalog", {})
+        self.assertEqual(set(cat_snap), {"labware_definitions", "tip_infos", "liquid_classes"})
+
+        pip_snap = dev.dispatch("pipette_sensors", "pipette_sensors", {})
+        self.assertEqual(set(pip_snap), {"tips_status", "channel_temp"})
+        self.assertEqual(pip_snap["channel_temp"]["Temp"]["1"], 25.0)
+
+        mod_snap = dev.dispatch("module_telemetry", "module_telemetry", {})
+        self.assertEqual(set(mod_snap), {"temp", "heater_shaker", "pcr"})
+        self.assertEqual(mod_snap["heater_shaker"]["HeatShaker1"]["temp"]["resultValue"], 37.0)
+        self.assertTrue(mod_snap["heater_shaker"]["HeatShaker1"]["running"]["isRunning"])
+        self.assertEqual(mod_snap["pcr"]["PCR1"]["State"], "Idle")
+
+        # Pure sensor cards reject unexpected action names.
+        with self.assertRaises(ValueError):
+            dev.dispatch("safety_interlock", "temp_query", {"temp_module": "TempControl1"})
+
+        # Parameterized read-only queries on actuator cards succeed in live_readonly mode.
+        self.assertTrue(dev.dispatch("worktable", "compatible_locations", {"alias": "Plate1"})["IsSuccess"])
+        self.assertTrue(dev.dispatch("pipette", "tip_status", {"channel_no": "1"})["IsSuccess"])
+        self.assertEqual(dev.dispatch("pipette", "channel_temp", {"channels": "1,2"})["Temp"]["2"], 25.0)
+        self.assertEqual(dev.dispatch("modules", "temp_query", {"temp_module": "TempControl1"})["resultValue"], 25.0)
+        self.assertEqual(dev.dispatch("modules", "heater_shaker_query", {"shaker_module": "HeatShaker1"})["resultValue"], 37.0)
+        self.assertTrue(dev.dispatch("modules", "heater_shaker_running", {"shaker_module": "HeatShaker1"})["isRunning"])
+        self.assertEqual(dev.dispatch("modules", "pcr_methods", {"pcr_name": "PCR1"})["PcrMethodName"], ["M1"])
+        self.assertEqual(dev.dispatch("modules", "pcr_status", {"pcr_name": "PCR1"})["State"], "Idle")
 
         # channel_temp reuses strict 1..8 non-duplicate channel validation.
         for bad_channels in ("0", "1,1", "9", [0], [1, 1]):
             with self.assertRaises(ValueError):
-                dev.dispatch("pipette_sensors", "channel_temp", {"channels": bad_channels})
+                dev.dispatch("pipette", "channel_temp", {"channels": bad_channels})
 
-        # Cross-sensor-card action calls are rejected.
-        with self.assertRaises(ValueError):
-            dev.dispatch("safety_interlock", "temp_query", {"module": "TempControl1"})
-        with self.assertRaises(ValueError):
-            dev.dispatch("labware_catalog", "device_status", {})
-
-        # All 5 actuator cards fail closed in live_readonly.
+        # All write actions across all 5 actuator cards fail closed in live_readonly.
         for tool_name, action in (
             ("device", "initialize"),
             ("device", "stop_all_device"),
@@ -504,10 +532,13 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
             ("device", "initialize_data"): {},
             ("device", "stop_all_device"): {},
             ("device", "resolve_dialog"): {"user_selection": "3"},
+            ("worktable", "compatible_locations"): {"alias": "Plate1"},
             ("worktable", "switch_workstation"): {"name": "Config2"},
             ("worktable", "load_deck"): {"deck_json": '{"Labwares": []}'},
             ("worktable", "load_deck_by_path"): {"deck_json_path": "Deck.json"},
             ("worktable", "reset_deck"): {},
+            ("pipette", "tip_status"): {"channel_no": "1"},
+            ("pipette", "channel_temp"): {},
             ("pipette", "load_tip"): {"lane": "Lane1", "pos": "POS1", "labware": "tip-1", "start_well": "A1", "channel": "1"},
             ("pipette", "unload_tip"): {"lane": "Lane1", "pos": "POS1", "labware": "tip-1", "start_well": "A1", "channel": "1"},
             ("pipette", "aspirate"): {"lane": "Lane1", "pos": "POS1", "labware": "plate-1", "start_well": "A1", "channel": "1", "volume": 10, "liquid_class": "lc-1", "tip_type": "tip-1"},
@@ -517,6 +548,11 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
             ("labware", "transfer"): {"source_area": "Deck", "source_lane_or_stack": "Lane1", "source_pos_or_level": "POS1", "labware": "p-1", "target_area": "Deck", "target_lane_or_stack": "Lane2", "target_pos_or_level": "POS2"},
             ("labware", "pickup"): {"area": "Deck", "lane_or_stack": "Lane1", "pos_or_level": "POS1", "labware": "p-1"},
             ("labware", "putdown"): {"area": "Deck", "lane_or_stack": "Lane1", "pos_or_level": "POS1", "labware": "p-1"},
+            ("modules", "temp_query"): {"temp_module": "TempControl1"},
+            ("modules", "heater_shaker_query"): {"shaker_module": "HeatShaker1"},
+            ("modules", "heater_shaker_running"): {"shaker_module": "HeatShaker1"},
+            ("modules", "pcr_methods"): {"pcr_name": "PCR1"},
+            ("modules", "pcr_status"): {"pcr_name": "PCR1"},
             ("modules", "scan"): {"area": "Deck", "lane_or_stack": "Lane4", "pos_or_level": "POS1", "labware": "p-1"},
             ("modules", "stop_scan"): {},
             ("modules", "temp_set"): {"temp_module": "TempControl1", "temp": 37},
@@ -529,6 +565,7 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
         }
         for card_name in ACTUATOR_CARDS:
             spec = device.CARD_SPECS[card_name]
+            readonly_actions = set(spec.get("readonly_actions", ()))
             for act_name, (_, req, _) in spec["actions"].items():
                 args = minimal_args[(card_name, act_name)]
                 if act_name != "load_deck_by_path":
@@ -536,6 +573,8 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
                 res, evt = run_async_action(dev, acp, card_name, act_name, args)
                 if evt is not None:
                     self.assertEqual(evt[1], "completed", f"{card_name}.{act_name} ACP failed: {evt}")
+                elif act_name in readonly_actions:
+                    self.assertIsInstance(res, dict)
                 else:
                     self.assertIn(res["state"], ("confirmed", "accepted"))
 
@@ -628,55 +667,63 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                 self.assertEqual(runtime_cards, manifest_cards)
 
                 tools = {p.get_tool()["name"]: p.get_tool() for p in plugins}
+                cjk_re = re.compile(r"[\u4e00-\u9fff]")
+
+                # Every tool definition and parameter interface must be English (no CJK characters).
+                for name, t in tools.items():
+                    serialized = json.dumps(t, ensure_ascii=False)
+                    self.assertIsNone(cjk_re.search(serialized), f"{name} tool schema/description should be English only")
+
+                # Pure sensor cards expose empty properties (no action enum => no Execute button on canvas).
                 for name in SENSOR_CARDS:
                     sensor = tools[name]
                     self.assertEqual(sensor["type"], "sensor")
                     self.assertTrue(sensor["annotations"]["readOnlyHint"])
+                    self.assertEqual(sensor["inputSchema"], {"type": "object", "properties": {}})
+                    self.assertNotIn("action", sensor["inputSchema"]["properties"])
+                    self.assertNotIn("x-action-params", sensor["inputSchema"])
                     self.assertNotIn("x-resource", sensor["inputSchema"])
                     self.assertNotIn("x-completion", sensor["inputSchema"])
-                    for meta in sensor["inputSchema"]["x-action-params"].values():
-                        self.assertTrue(meta["readOnly"])
 
-                for name, t in tools.items():
+                for name in ACTUATOR_CARDS:
+                    t = tools[name]
                     schema = t["inputSchema"]
                     props = schema["properties"]
-                    # Every action dropdown carries Chinese oneOf titles matching enum.
-                    action_prop = props["action"]
-                    self.assertEqual([o["const"] for o in action_prop["oneOf"]], action_prop["enum"])
+                    self.assertEqual(props["action"]["description"], "Action to perform")
+                    self.assertNotIn("oneOf", props["action"])
                     for prop_name, prop_def in props.items():
                         self.assertIn("type", prop_def, f"{name}.{prop_name} missing JSON Schema type")
                         self.assertTrue(
                             isinstance(prop_def.get("description"), str) and prop_def["description"].strip(),
                             f"{name}.{prop_name} missing non-empty description",
                         )
-                        # Every boolean property is exposed as a dropdown (enum + oneOf) for the canvas UI.
+                        # Every boolean property is exposed as a dropdown (enum) for the canvas UI.
                         if prop_def["type"] == "boolean":
                             self.assertEqual(set(prop_def.get("enum", [])), {True, False}, f"{name}.{prop_name} boolean missing dropdown enum")
+                        if "enum" in prop_def and "oneOf" in prop_def:
                             self.assertEqual([o["const"] for o in prop_def["oneOf"]], prop_def["enum"])
-                        if "enum" in prop_def:
-                            if "oneOf" in prop_def:
-                                self.assertEqual([o["const"] for o in prop_def["oneOf"]], prop_def["enum"])
+                    readonly_expected = set(device.CARD_SPECS[name].get("readonly_actions", ()))
                     for act_name, meta in schema["x-action-params"].items():
                         for p in meta["params"]:
                             self.assertIn(p, props, f"{name}.{act_name} param {p} missing from properties")
                         for r in meta.get("required", []):
                             self.assertIn(r, meta["params"], f"{name}.{act_name} required {r} not in params")
+                        if act_name in readonly_expected:
+                            self.assertTrue(meta.get("readOnly"), f"{name}.{act_name} should mark readOnly=True")
+                        else:
+                            self.assertNotIn("readOnly", meta)
 
-                # Verify key finite-choice parameters are dropdowns (enum + oneOf), not free-text inputs.
+                # Verify key finite-choice parameters are dropdowns (enum), not free-text inputs.
                 for card_name, dropdown_fields in (
-                    ("labware_catalog", ("culture_name", "is_conductive", "is_filtered")),
-                    ("pipette_sensors", ("channel_no",)),
-                    ("module_telemetry", ("temp_module", "shaker_module")),
                     ("device", ("user_selection",)),
                     ("worktable", ("sync_calibrator", "run_project_type")),
-                    ("pipette", ("lane", "pos", "dispense_mode", "target", "grid_or_pos")),
+                    ("pipette", ("channel_no", "lane", "pos", "dispense_mode", "target", "grid_or_pos")),
                     ("labware", ("source_area", "source_lane_or_stack", "source_pos_or_level", "source_stack_type", "target_area", "area")),
                     ("modules", ("area", "lane_or_stack", "pos_or_level", "stack_type", "scanner_name", "temp_module", "shaker_module", "direction", "open")),
                 ):
                     props = tools[card_name]["inputSchema"]["properties"]
                     for field in dropdown_fields:
                         self.assertIn("enum", props[field], f"{card_name}.{field} should be a dropdown")
-                        self.assertIn("oneOf", props[field], f"{card_name}.{field} should carry oneOf titles")
 
                 for name in ACTUATOR_CARDS:
                     schema = tools[name]["inputSchema"]
@@ -698,7 +745,7 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
     def test_per_card_lifecycle_is_reversible_and_isolated(self):
         with patch.dict(os.environ, {}, clear=True):
             plugins = {p.name: p for p in device.build_plugins({"mode": "simulation"})}
-        bundle = DriverBundle(plugins)
+        bundle = DriverBundle(list(plugins.values()))
         bundle.start_all()
 
         self.assertEqual(plugins["safety_interlock"].dispatch("start", {})["state"], "running")
@@ -709,22 +756,24 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
         self.assertEqual(plugins["worktable"].dispatch("stop", {})["state"], "idle")
         with self.assertRaises(ValueError):
             plugins["worktable"].dispatch("reset_deck", {})
-        self.assertEqual(plugins["device_status"].dispatch("device_status", {})["result"]["Status"], 100)
+        self.assertEqual(bundle.dispatch("device_status", {})["result"]["device_status"]["Status"], 100)
         self.assertEqual(plugins["worktable"].dispatch("start", {})["state"], "ready")
 
-        # Full simulator workflow across sensor and actuator cards.
+        # Full simulator workflow across pure sensor snapshots and actuator cards.
         plugins["device"].dispatch("initialize", {})
-        self.assertTrue(plugins["safety_interlock"].dispatch("emergency_stop_status", {})["result"]["isSuccess"])
+        self.assertTrue(bundle.dispatch("safety_interlock", {})["result"]["emergency_stop"]["isSuccess"])
         plugins["worktable"].dispatch("switch_workstation", {"name": "Demo-A"})
         plugins["worktable"].dispatch("load_deck", {"deck_json": '{"Labwares": []}'})
-        self.assertEqual(plugins["worktable_state"].dispatch("current_workstation", {})["result"]["usedWorkstationName"], "Demo-A")
-        self.assertTrue(plugins["labware_catalog"].dispatch("tip_infos", {})["result"]["infos"])
+        self.assertEqual(bundle.dispatch("worktable_state", {})["result"]["current_workstation"]["usedWorkstationName"], "Demo-A")
+        self.assertTrue(bundle.dispatch("labware_catalog", {})["result"]["tip_infos"]["infos"])
         plugins["pipette"].dispatch("load_tip", {"lane": "Lane1", "pos": "POS1", "labware": "t", "start_well": "A1", "channel": "1,2"})
-        self.assertEqual(plugins["pipette_sensors"].dispatch("tip_status", {"channel_no": 1})["result"]["Status"], 1)
+        self.assertEqual(plugins["pipette"].dispatch("tip_status", {"channel_no": "1"})["result"]["Status"], 1)
+        self.assertEqual(bundle.dispatch("pipette_sensors", {})["result"]["tips_status"]["Status"], 1)
         plugins["pipette"].dispatch("aspirate", {"lane": "Lane2", "pos": "POS1", "labware": "p", "start_well": "A1", "channel": "1,2", "volume": 20, "liquid_class": "w", "tip_type": "t"})
         plugins["labware"].dispatch("transfer", {"source_area": "Deck", "source_lane_or_stack": "Lane1", "source_pos_or_level": "POS1", "labware": "p", "target_area": "Deck", "target_lane_or_stack": "Lane2", "target_pos_or_level": "POS2"})
         plugins["modules"].dispatch("temp_set", {"temp_module": "TempControl1", "temp": 37})
-        self.assertEqual(plugins["module_telemetry"].dispatch("temp_query", {"temp_module": "TempControl1"})["result"]["resultValue"], 37.0)
+        self.assertEqual(plugins["modules"].dispatch("temp_query", {"temp_module": "TempControl1"})["result"]["resultValue"], 37.0)
+        self.assertEqual(bundle.dispatch("module_telemetry", {})["result"]["temp"]["TempControl1"]["resultValue"], 37.0)
         bundle.stop_all()
 
     def test_end_to_end_http_mcp_and_acp_callback_ordering(self):
@@ -749,6 +798,10 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
 
         def isw_handler(_m, path, _p, _b):
             nonlocal init_reads
+            if path.endswith("InstrumentGetEmergencyStopRealStatus"):
+                return {"id": 0, "isSuccess": True}
+            if path.endswith("GetSlidingDoorStatus") or path.endswith("GetFlipDoorStatus"):
+                return {"id": 0, "State": False, "IsSuccess": True}
             if path.endswith("GetInitializeStatus"):
                 init_reads += 1
                 return {"id": 0, "Status": False if init_reads == 1 else True, "IsSuccess": True}
@@ -778,6 +831,22 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                     "http_proxy": "http://127.0.0.1:1",
                 },
             ):
+                opener = device.build_opener(ProxyHandler({}))
+
+                # Pure sensor card works over MCP with empty arguments {} (no action field).
+                sensor_rpc = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "method": "tools/call",
+                    "params": {"name": "safety_interlock", "arguments": {}},
+                }).encode("utf-8")
+                sensor_req = Request(f"http://127.0.0.1:{mcp_port}/mcp", data=sensor_rpc, headers={"Content-Type": "application/json"}, method="POST")
+                with opener.open(sensor_req, timeout=5) as resp:
+                    sensor_reply = json.loads(resp.read().decode("utf-8"))
+                sensor_payload = json.loads(sensor_reply["result"]["content"][0]["text"])
+                self.assertEqual(sensor_payload["sensor"], "safety_interlock")
+                self.assertEqual(set(sensor_payload["result"]), {"emergency_stop", "sliding_door", "flip_door"})
+
                 rpc_body = json.dumps({
                     "jsonrpc": "2.0",
                     "id": 1,
@@ -785,7 +854,6 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                     "params": {"name": "device", "arguments": {"action": "initialize"}},
                 }).encode("utf-8")
                 req = Request(f"http://127.0.0.1:{mcp_port}/mcp", data=rpc_body, headers={"Content-Type": "application/json"}, method="POST")
-                opener = device.build_opener(ProxyHandler({}))
                 with opener.open(req, timeout=5) as resp:
                     rpc_reply = json.loads(resp.read().decode("utf-8"))
                 payload = json.loads(rpc_reply["result"]["content"][0]["text"])

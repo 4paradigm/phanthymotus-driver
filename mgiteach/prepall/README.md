@@ -20,32 +20,36 @@ Agent Core 默认注册地址为 `https://localhost:15678`，可通过 `AGENT_CO
 
 所有模式（`live_readonly` / `live` / `simulation`）均注册与 `driver.yaml` 完全一致的 **11 张卡片**；卡片命名遵循仓库惯例不带驱动前缀（Agent Core 自动挂载 `mcp__mgiteach-prepall-driver__<card>__<action>` 命名空间）：
 
-### Sensor 卡（只读、无 `topic_out` 按需查询、免 ACP 屏障、连续调用自动并发）
+### Sensor 卡（纯感知、无可执行动作按钮、免 ACP 屏障、直接返回分域实时快照）
 
-| 卡片名 | 职责类别 | 包含动作 |
+6 张 `sensor` 卡的 `inputSchema` 不声明 `action`（画布不显示“执行”按钮），调用时无参直接返回该域的聚合实时快照：
+
+| 卡片名 | 职责类别 | 返回快照字段 |
 |---|---|---|
-| `safety_interlock` | 安全联锁传感 | `emergency_stop_status`（急停开关）、`sliding_door_status`（推拉门）、`flip_door_status`（翻盖门） |
+| `safety_interlock` | 安全联锁传感 | `emergency_stop`（急停开关）、`sliding_door`（推拉门）、`flip_door`（翻盖门） |
 | `device_status` | 整机运行状态 | `device_status`（100~700）、`initialization_status`、`module_modes`、`module_positions`、`sample_flux` |
-| `worktable_state` | 台面实时状态 | `list_workstations`、`current_workstation`、`list_labware`、`compatible_locations` |
-| `labware_catalog` | 耗材与液体库 | `all_labware_definitions`、`tip_infos`、`liquid_classes` |
-| `pipette_sensors` | 移液器硬件传感 | `tip_status`（0~8 通道吸头在位检测）、`channel_temp`（`POST GetChanelTemp` 通道温度） |
-| `module_telemetry` | 选配模块遥测 | `temp_query`、`heater_shaker_query`、`heater_shaker_running`、`pcr_status`、`pcr_methods` |
+| `worktable_state` | 台面实时状态 | `workstations`、`current_workstation`、`labware` |
+| `labware_catalog` | 耗材与液体库 | `labware_definitions`、`tip_infos`、`liquid_classes` |
+| `pipette_sensors` | 移液器硬件传感 | `tips_status`（全通道吸头在位）、`channel_temp`（全 8 通道温度） |
+| `module_telemetry` | 选配模块遥测 | `temp`（`TempControl1`）、`heater_shaker`（`HeatShaker1` 温度与运行态）、`pcr`（`PCR1` 状态） |
 
-### Actuator 卡（共享 `x-resource: "prepall_deck"`，长耗时物理动作走 ACP 异步完成）
+### Actuator 卡（英文参数接口、共享 `x-resource: "prepall_deck"`、长耗时动作走 ACP 异步完成）
+
+所有执行卡的动作名、参数名、下拉枚举与描述均为英文；带参数的定向只读查询（标注 `readOnly: true`）同时支持 `live_readonly` 模式且不加写锁：
 
 | 卡片名 | 职责 | 包含动作 |
 |---|---|---|
 | `device` | 整机控制 | `initialize`、`home_all`、`move_robot_to_safe`、`move_claw_to_safe`（ACP 异步）；`initialize_data`（同步）；`stop_all_device`（急停，声明 `x-hooks.on_interrupt_all` 免屏障直达，短超时）、`resolve_dialog`（解除状态 700 阻塞对话框，免锁直达） |
-| `worktable` | 工作台与台面 | `switch_workstation`（ACP 异步，默认 `sync_calibrator=false`）、`load_deck`（`POST /v1/DeckApi/LoadDeck`）、`load_deck_by_path`、`reset_deck` |
-| `pipette` | 8 通道移液 | 无状态单步移液（全 ACP 异步）：`load_tip`、`unload_tip`、`aspirate`、`dispense`、`mix`、`goto` |
+| `worktable` | 工作台与台面 | `compatible_locations`（只读查询）；`switch_workstation`（ACP 异步，默认 `sync_calibrator=false`）、`load_deck`（`POST /v1/DeckApi/LoadDeck`）、`load_deck_by_path`、`reset_deck` |
+| `pipette` | 8 通道移液 | `tip_status`、`channel_temp`（只读查询）；无状态单步移液（全 ACP 异步）：`load_tip`、`unload_tip`、`aspirate`、`dispense`、`mix`、`goto` |
 | `labware` | 夹爪耗材搬运 | 单步搬运（全 ACP 异步）：`transfer`、`pickup`、`putdown` |
-| `modules` | 选配模块控制 | `scan`（机械臂扫码返回 `Bacode`）、`stop_scan`、`temp_set`/`temp_stop`、`heater_shaker_set`/`heater_shaker_stop`、`pcr_door`/`pcr_run`/`pcr_stop` |
+| `modules` | 选配模块控制 | `temp_query`、`heater_shaker_query`、`heater_shaker_running`、`pcr_methods`、`pcr_status`（只读查询）；`scan`（机械臂扫码返回 `Bacode`）、`stop_scan`、`temp_set`/`temp_stop`、`heater_shaker_set`/`heater_shaker_stop`、`pcr_door`/`pcr_run`/`pcr_stop` |
 
 ## ISW 状态联调（默认 `live_readonly`）
 
 镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 120`）。由于 `deploy/service.yml` 由 Agent Core 通过 `docker compose` 拉起，部署时需在 **Agent Core 的运行环境或 compose `.env`** 中配置 `PREPALL_ISW_URL=http://<ISW_IP>:10090`（协议默认端口为 `10090`）。
 
-- `live_readonly` 模式下，全部 11 张卡均按 `driver.yaml` 注册（保持画布布局与资源中心清单一致）：6 张 `sensor` 卡的全部 22 项只读感知直连 ISW 生效；5 张 `actuator` 卡的所有写控制动作均 fail-closed 拒绝并返回当前模式提示，需显式设置 `PREPALL_MODE=live` 后启用。
+- `live_readonly` 模式下，全部 11 张卡均按 `driver.yaml` 注册（保持画布布局与资源中心清单一致）：6 张 `sensor` 卡的聚合快照与 `worktable`/`pipette`/`modules` 上标注 `readOnly: true` 的 8 项定向只读查询均直连 ISW 生效；所有写控制动作均 fail-closed 拒绝并返回当前模式提示，需显式设置 `PREPALL_MODE=live` 后启用。
 
 ## 外挂板实机部署（`live` 模式）
 
