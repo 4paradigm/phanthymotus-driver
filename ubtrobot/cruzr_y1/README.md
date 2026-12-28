@@ -51,7 +51,7 @@
 - **调用约定**　画布启动时传入卡片 ID 和连线话题，单实例执行 `resume` 时自动附带同一 `input_topic`。这些元数据仅用于核对连线，不能验证调用者身份。其他客户端也能构造相同请求，应限制控制接口的访问。缺少上述画布上下文的旧客户端实控恢复仍须本次明确传入 `confirm_motion=true`。该字段不写入配置，显式传入其他值无法恢复实控。
 - **驱动即时调参**　通过 MCP 给 `loco_servo` 发送 `{"action":"config","speed_preset":"slow"}` 等配置。相同配置不打断控制，无效组合整批拒绝。运行中收紧限速、减小加速度或切到只转时，驱动清队列并停车，实控须确认停稳，随后仅接收配置变更后的新指令。保留当前来源和序号校验，从零重新加速。等待在途写入超时或停车失败时保留旧设置和控制权，先处理故障并重试暂停。
 - **需要重新确认的情况**　切换空跑模式会暂停。实控期间扩大运动范围、增加加速度、调整车身尺寸或最小速度时也会暂停。检查 `state`、`armed`，通过 `resume` 恢复。关闭空跑或保存设置不会自动取得实控权。
-- **Navi 重新协商**　驱动立即按新设置限幅，已启动的 Navi 沿用启动时读取的参数。`navi_restart_required=true` 表示当前控制接口与本卡启动时不同。需要让规划器采用新上限、阈值或车身尺寸时，先保存设置再一起重启项目。尤其在车身外缘扩大时，核对新尺寸已生效再恢复实控。
+- **Navi 参数核对**　驱动立即按新设置限幅，已启动的 Navi 可能沿用旧参数。控制接口变更、Navi 回传声明不一致或请求超过轴上限时，`navi_restart_required=true`。查看 `navi_contract.state`、`fields` 和 `last_navi_limit_violation`。暂停或恢复本卡不会清除此提示。先保存设置，停稳后重启项目，核对上游读到的新声明。只有后续有效的 Navi 指令携带一致的声明才显示 `echo_matched`。`unknown` 表示未拿到回传。回传核对只提供诊断，不放宽限速、代替实控确认或改写上游指令。
 - **自动交接**　`base_drive.move`、`base_drive.move_relative`、`controlled_spatial.navigate_to_pose` 和 `controlled_spatial.navigate_to_tag` 通过参数及运动确认检查后，可以请求实控中的新卡暂停。确认停止与释放后才能接管。相对移动在交接完成后读取里程计原点。交接期间拒绝第三方抢占，停车结果未知时不执行新动作。动作结束后伺服保持暂停，不重放旧速度。空跑只旁听。旧 `base_servo`、其他控制者和地图编辑沿用原有互斥规则。
 
 #### 参数与协议
@@ -63,8 +63,9 @@
 | `linear_acceleration`、`angular_acceleration` | 标称值 0.3 m/s²、0.6 rad/s²。协商步长取加速度除以期望频率，再与本轴最小有效速度取大值。转向同时覆盖原地和行进两项。较快的新帧按实际接收间隔缩短加速度预算，平移预算按速度变化方向分配，仍保留各轴标定步长。由 `ControlSink` 统一限步，显式零轴直接归零。标定后实际步长可能超过标称加速度对应的增量。 |
 | `rotate_only` | 开启后强制清零前后和横移，只保留转向。与 `dry_run` 一起提供给 Navi。 |
 | `min_vx`、`min_vy`、`min_wz`、`min_wz_moving` | 依次为前后、横移、原地转向和行进转向的实测最小有效速度，单位 m/s 或 rad/s。未标定保持全 0。非零值供 Navi 规划及步长计算，执行端不会把小目标抬高到阈值。见[真机记录与离线标定](LOCO_CALIBRATION.md)。 |
-| `footprint_half_width` | 默认声明 0.35 m（`estimate`），与当前 Navi 默认半宽对齐。避障余量由 Navi 另加。实控前核对导航姿态下中心线到左右最外缘的较大值，包含双臂、附件及载荷。显式填 0 时省略整个 footprint，沿用 Navi 自身默认值。 |
-| `turn_radius_m` | 从原地旋转中心到最远外缘的距离（m）。填 0 不声明。非零时必须填写半宽，且半径不小于半宽。 |
+| `footprint_half_length` | 以底盘中心为参考的前后半长，默认 0.35 m。传给 Navi 的字段为 `half_length`。填 0 会由 Navi 按半宽推算半长，此时半宽至少为 0.35 m。 |
+| `footprint_half_width` | 030 裸底盘实测半宽 0.30 m。整机默认仍声明 0.35 m（`estimate`）。按导航姿态核对左右最外缘，计入双臂、附件和载荷。显式填 0 时省略整个 footprint。 |
+| `turn_radius_m` | 默认 0 时省略，Navi 按长宽推算。显式填写时须覆盖裸底盘外接矩形半对角线（约 0.461 m）、两个半轴及实际转动最远外缘。驱动只能校验数值下限。 |
 | `footprint_source` | 车身尺寸共用一个来源。默认 `estimate`，厂商规格选 `vendor-spec`，所有已填尺寸都经当前姿态实测才选 `measured`。更换姿态、附件或载荷后须重新核对。 |
 
 输入为 Core 域 42 的 `std_msgs/String`，默认话题 `/actucore/navi/cmd`，画布接线提供的 `input_topic` 优先。协议为 `motus.control/1`，`mode=twist`，机身坐标系 `base_link`。六轴顺序为 `[vx, vy, vz, wx, wy, wz]`，只接受前后、横移和转向。转向使用 rad/s，区别于 `base_drive.move` 的度每秒。
@@ -92,7 +93,9 @@
 - `last_command` 包含序号、观测及指令时间、接收时间、处理时间、排队耗时和限幅前后速度。`step_clamped` 表示共享限步生效，`vector_scaled` 表示合速约束生效。`last_drive` 显示最近一次请求、是否刷新、回执和往返时间。两者按 `seq` 关联。`stop_reason` 记录最近一次归零原因。若 10 Hz 时观测已过 420 ms，只剩 80 ms，下一帧到来前仍应停车。此时先排查上游延迟和时钟偏差。
 - `measured` 是最近一条有效的 `motus.odom/1` 机身速度，未知轴为 null。缺少有效反馈或样本超过 500 ms 时整项为 null。按时间戳对齐时检查 `clock_verified`。空跑拟输出、厂商接受和实车运动是三项独立证据。
 - `loco_state` 按共享的 `resolve_stamp_ms` 选择时间。原厂时钟可用且与外挂板相差不超过 2 秒时，`stamp_source=robot`。缺少有效时间或偏差过大时，`stamp_source=received`，使用外挂板首次收到该帧的时间。`vendor.timing` 保留原始采集时间和接收时间，`vendor.stamp_reason` 说明回退原因。接收时间无法反映上游传输延迟。
-- 500 ms 有效期同时受选用的时间戳和本机首收时间约束。读缓存、查询底盘状态或再次收到同一帧都不能延长有效期。原生 ROS 读取器依据递增的有效源时间戳去重，用本机单调时钟限制缓存年龄。该处理只影响里程计，速度指令和看门狗沿用原有时限。
+- 里程计 500 ms 有效期同时受选用的时间戳和本机首收时间约束。读缓存、查询底盘状态或再次收到同一帧都不能延长有效期。速度指令和看门狗沿用原有时限。
+- 030 的原厂 `/odom` 平移速度在多次不同航向的测试中与里程计坐标下的位移方向一致。随附配置选用 `plugins.loco_state.ros_twist_frame: odom`，只对原厂 ROS `odom → base_link` 反馈按同帧姿态反向旋转一次，保留原始数据和角速度。错误坐标系、缺失速度或无效姿态会阻止该帧输出。其他已报告机身速度的固件选 `body`，旧配置缺省也沿用 `body`。通过 `loco_state.info.twist_conversion` 核对。
+- 在 `loco_state.info.odom_clock`、相机 `metadata.timing`、雷达 `latest.timing` 查看 `stamp_skew_ms`（接收减源时间）。`source_offset_large` 表示绝对偏差超过 2 秒，`source_unverified` 表示偏差小但未校时，`receipt_only` 表示仅知道接收时间。跨板接收时延包含在偏差中。驱动保留原始 ROS 时间，不校准板卡时钟，也不把未经验证的源时间声明成 `host_realtime`。
 
 新卡与原卡、定距移动和原厂导航共用 Y1 的 MotionGate。实控需确认原厂导航空闲、底盘静止且处于正常自主模式。worker 用会话和递增序号拒绝迟到的写入。主进程和 worker 需要使用同一版镜像。此机制仅约束本驱动链路，其他控制终端仍需现场协调。
 
@@ -204,17 +207,42 @@ model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点�
 3. 缺失或无效的变换、过期的动态变换、未知帧和全无效量程都会暂停发布点云。`info.message` 说明原因，原始扫描仍可查看，新的有效扫描可恢复输出。没有点云时不能据此推断通道畅通。驱动不声明已验证整周覆盖。
 4. 对比距离前先确认测量起点。点云的 X 是相对 `base_link` 原点的前向距离。减去雷达安装平移 X 可得相对光心的前向分量，斜向测距还要计入横向偏移。Navi 的车头净距另取决于所配置的车身长度和轮廓。估计值不能替代实测外廓。
 
+### Y1 相机标定核对
+
+头部与腕部 RGB-D 按物理设备共享相机 ID，每个输出话题分别携带 `camera_info`。原厂 640×360 画面上下各补 60 行到 640×480，主点纵坐标相应增加 60。启动时最多等待 1.5 秒获取内参。只有尺寸、坐标系和内参通过检查才采用标定。缺失时保留输出分辨率并显示 `vendor.calibration_status`，不推测焦距。
+
+核对 RGB、深度话题均来自同一物理相机，`camera_info[].vendor.calibration_status=ready`，深度的 `registration_to_color=registered`。原厂两路内参冲突时检查 `factory_rgbd_calibration_mismatch`。确认上游标定就绪后再让 VOP 和 Navi 读取声明，检查 `objects_frame=[640,480]` 和检测框归一化情况。配准声明只描述空间几何。图像首收超过 500 ms 会在发布前被拦截。
+
+### 雷达和里程计的时间与发布顺序
+
+原厂 ROS 读取进程对 `/scan` 和 `/odom` 各保留最新一帧。驱动先完成低频底盘状态查询，再取最新轮式里程计。里程计先发给导航，再发画布预览。雷达先发经过坐标和时效检查的点云，再发原生扫描及 JSON。记录两路数据时不要假设 JSON 先到。预览失败不会重发已成功送出的点云。
+
+工具发现和 `info` 均提供与话题对应的 `odom_interface`、`scan_interface`。导航启动后可核对 `navi.info.odom_timing.interface.topic` 是否为当前连接的里程计话题。若接口为空，说明本次启动没有取得声明。驱动不把 500 ms 有效期冒充实测传输延迟上限。当前点云格式不带时间戳，Navi 仍按收到点云的时间计龄，驱动不会擅自平移点云或更改时钟。
+
+雷达 `info.latest` 和第二口 JSON 提供下列诊断字段。它们仅用于复盘，缺失时不影响近点保留。
+
+| 字段 | 含义 |
+|---|---|
+| `reader_to_cloud_ms` | 读取进程首收扫描至点云发布前的单调时钟间隔。不包含传感器内部延迟和后续传输时间。缺少首收记录或没有发布点云时为 null。 |
+| `odom_pair` | 首次读取该扫描时已收到的轮式位姿。按两路源戳配对，要求源时间和本机首收时间差各不超过 100 ms。`exact` 表示同一源时刻，`interpolated` 表示按前后两个位姿插值，`previous` 表示只有较早位姿，无法配对时为 null。`before_ms` 和 `after_ms` 分别为距前、后位姿的源时间差。 |
+| `proximity.isolated_returns` | 前 16 个孤立点的零基束号、车身坐标、光心量程、相对车头的光束方向（弧度）、原始强度及左右各 5 束中的有效束数和最远量程。整圈扫描跨首尾统计，强度缺失或数组不匹配时为 null。 |
+
 ### Y1 雷达点云的车身过滤
 
-随驱动提供的 `config.yaml` 将 `plugins.laser_scan.self_filter_enabled` 设为 `true`。卡片校验坐标变换后，在 `base_link` 中剔除同时满足 `abs(x) <= 0.35` 和 `abs(y) <= 0.35` 的点，覆盖前后左右各 35 cm，包含四条边和四角。仅首口点云经过过滤。第二口 JSON、原生 LaserScan 保留原始测距，Navi 的转向检查独立运行。
+随附配置启用 `plugins.laser_scan.self_filter_enabled`。在 `base_link` 中，仅剔除同时满足 `abs(x) <= 0.35`、`abs(y) <= 0.30`、`abs(x) + abs(y) <= 0.545` 的点。前后、左右分别来自 030 裸底盘实测的 70、60 cm。沿用原厂 `/pnc/robot_footprint` 八边形的切角长度 10.5 cm（32.5 + 27.5 − 49.5）。仅首口点云经过过滤。第二口 JSON、原生 LaserScan 保留原始测距。
 
-**近障限制**　这个 70 cm × 70 cm 方框按估算车身范围设置。位于实体外壳和过滤边界之间的物体也会被剔除，尤其要核对车侧和斜角。在关闭运动控制、底盘静止时对照原始测距与点云，验证外部近障。若需恢复完整点云，将开关改为 `false` 后重新加载驱动。外部配置缺少该项或值非布尔真时不启用过滤。画布启动参数不能更改此开关。
+**近障限制**　上述切角轮廓是对扫描高度截面的估计，车身外接尺寸不能证明每条束的遮挡边界。位于实体外壳和过滤边界之间的物体也可能被剔除。实控前在静止、关闭运动控制的条件下对照原始测距与点云，检查左右侧、斜角、细小物体和真实近障。若需恢复完整点云，将开关改为 `false` 后重新加载驱动。外部配置缺少该项或值非布尔真时不启用过滤。画布启动参数不能更改此开关。
 
 | `laser_scan.info` 字段 | 含义 |
 |---|---|
-| `self_filter_enabled`、`self_filter_profile`、`self_filter_half_extent_m` | 启用状态、过滤方案及单侧范围（米） |
+| `self_filter_enabled`、`self_filter_profile`、`self_filter_half_length_m`、`self_filter_half_width_m`、`self_filter_corner_cut_m` | 启用状态、方案、半长、半宽和切角长度（米） |
 | `latest.self_filter` 下的 `active`、`candidates.left/right`、`removed` | 本帧是否启用、框内左右点数（中线归左）及实际剔除点数 |
 | `latest.valid_points`、`latest.published_points` | 原始有效点数及首口发布点数 |
+| `latest.proximity.nearest` | 本帧发布点中离车体原点最近的点，含原始束索引（从 0 开始）、前向 X、向左 Y 和中心距离（米） |
+| `latest.proximity.isolated_count / isolated_beams` | 中心 70 cm 内、同帧发布点中 5 cm 内没有邻点的数量和前 16 个束号。邻点搜索覆盖统计边界以外的相邻点。 |
+| `latest.proximity.unmatched_count / unmatched_beams` | 两帧间隔不超过 250 ms 且均有同时段里程计时，在里程计坐标下距上一帧近点超过 10 cm 的孤立点数量及前 16 个束号。无法比较时为 null。 |
+
+近点统计仅供诊断。卡片不会按固定束号屏蔽测距或用旧点替代当前观测。Navi 的历史记忆、转向半径与这组诊断范围相互独立。
 
 剔除后若没有剩余点或仅剩远距回波，卡片暂停发布该帧点云并报告 `lidar_no_returns_after_self_filter`。恢复有效观测后自动继续发布。
 

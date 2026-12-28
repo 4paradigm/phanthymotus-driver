@@ -29,7 +29,7 @@ class LocoSettingsTests(unittest.TestCase):
         self.assertEqual(300, parsed.max_command_ttl_ms)
         self.assertEqual((10, 20, 300, 500), (parsed.expected_hz, parsed.max_hz,
                                               parsed.watchdog_ms, parsed.max_obs_age_ms))
-        self.assertEqual({'half_width': .35, 'source': 'estimate'}, raw['footprint'])
+        self.assertEqual({'half_length': .35, 'half_width': .35, 'source': 'estimate'}, raw['footprint'])
         self.assertNotIn('min_magnitude', raw['limits'])
 
     def test_deployed_footprint_matches_canvas_and_keeps_explicit_overrides(self):
@@ -37,9 +37,10 @@ class LocoSettingsTests(unittest.TestCase):
         drive = config['base_drive']
         settings = defaults(config['loco_servo'], drive)
         raw = descriptor(settings, drive, 10)
-        self.assertEqual({'half_width': .35, 'source': 'estimate'}, raw['footprint'])
+        self.assertEqual({'half_length': .35, 'half_width': .35, 'source': 'estimate'}, raw['footprint'])
         self.assertTrue(raw['dry_run'])
         fields = definition(settings, drive, raw)['configSchema']['properties']
+        self.assertEqual(.35, fields['footprint_half_length']['default'])
         self.assertEqual(.35, fields['footprint_half_width']['default'])
         self.assertEqual('estimate', fields['footprint_source']['default'])
         self.assertEqual(0, fields['turn_radius_m']['default'])
@@ -51,6 +52,26 @@ class LocoSettingsTests(unittest.TestCase):
                 restored = configure(settings, saved, drive)
                 tuned = configure(restored, {'speed_preset': 'slow'}, drive)
                 self.assertEqual(expected, descriptor(tuned, drive, 10).get('footprint'))
+
+    def test_rectangular_footprint_preserves_length_and_acceleration(self):
+        current = descriptor(self.settings, self.drive, 10)
+        cfg = configure(self.settings, {'footprint_half_width': .30}, self.drive)
+        raw = descriptor(cfg, self.drive, 10)
+        self.assertEqual({'half_length': .35, 'half_width': .30, 'source': 'estimate'}, raw['footprint'])
+        self.assertEqual(current['limits'], raw['limits'])
+        for radius in (.35, .4, .46):
+            with self.assertRaisesRegex(ValueError, 'turn_radius_m'):
+                configure(cfg, {'turn_radius_m': radius}, self.drive)
+        self.assertEqual(.47, configure(cfg, {'turn_radius_m': .47}, self.drive)['turn_radius_m'])
+        cfg = configure(cfg, {'footprint_half_length': .40, 'footprint_half_width': .32,
+                              'footprint_source': 'measured'}, self.drive)
+        self.assertEqual({'half_length': .40, 'half_width': .32, 'source': 'measured'},
+                         descriptor(cfg, self.drive, 10)['footprint'])
+        for change in ({'turn_radius_m': .38}, {'footprint_half_width': .29},
+                       {'footprint_half_length': 0}, {'footprint_half_length': .34},
+                       {'footprint_half_length': True}, {'footprint_half_length': math.nan}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                configure(cfg, change, self.drive)
 
     def test_source_without_width_cannot_relabel_an_implicit_estimate(self):
         for source in ('measured', 'vendor-spec'):

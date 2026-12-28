@@ -10,7 +10,7 @@ import uuid
 from common import odom
 from device import WorkerClient
 from loco_settings import DEFAULT_TOPIC, configure, defaults, definition, descriptor
-from loco_stream import VelocityStream, finite, monotonic_ms, wall_ms
+from loco_stream import NaviContract, VelocityStream, finite, monotonic_ms, wall_ms
 
 OWNER = 'cruzr_loco_servo'
 
@@ -51,7 +51,7 @@ class LocoServoPlugin:
         self.seq = 0
         self.stop_confirmed = None
         self.tuning = False
-        self.start_raw = None
+        self.navi = NaviContract(self.raw)
         self.gate.bind_servo(OWNER, self.pause_for_explicit_command)
 
     def pause_for_explicit_command(self, reason):
@@ -92,13 +92,23 @@ class LocoServoPlugin:
                             f"输出 vx {x:.3f}、vy {y:.3f} m/s，wz {yaw:.3f} rad/s。")
                 if stream.stop_reason:
                     summary += f"最近停车原因 {stream.stop_reason}。"
-            changed = self.running and self.raw != self.start_raw
-            if changed:
-                summary += '控制接口已变化，Navi 重启后重新协商。'
+            if self.navi.restart_required:
+                state = self.navi.status['state']
+                if state == 'outside_limits':
+                    violation = self.navi.last_violation
+                    summary += (f"Navi 的 {violation['axis']} 请求 {violation['requested']:g}，"
+                                f"超过本卡上限 ±{violation['limit']:g}，已拒绝该帧。")
+                else:
+                    fields = '、'.join(self.navi.status['fields'])
+                    reason = 'Navi 回传与本卡不一致' if state == 'mismatch' else '本卡控制接口已变化'
+                    summary += f'{reason}（{fields}）。'
+                summary += '请核对上游设置，已运行的 Navi 需重启以重新读取本卡配置。'
             if self.paused and stream and (stream.stop_reason or '').startswith('handover:'):
                 summary += f'已为 {stream.stop_reason.split(":", 1)[1]} 暂停。'
             return copy.deepcopy({
-                'navi_restart_required': changed,
+                'navi_restart_required': self.navi.restart_required,
+                'navi_contract': self.navi.status,
+                'last_navi_limit_violation': self.navi.last_violation,
                 'tuning': self.tuning,
                 'state': ('error' if self.error else 'idle' if not self.running
                           else 'paused' if self.paused else 'ready'),
@@ -222,12 +232,13 @@ class LocoServoPlugin:
                                           servo_session=self.session)
                 if result.get('admitted') is not True or result.get('servo_session') != self.session:
                     raise RuntimeError('loco_servo_admission_or_session_not_confirmed')
-            stream = VelocityStream(self.raw, self.settings)
+            stream = VelocityStream(self.raw, self.settings, self.navi)
             self._subscribe(stream)
             with self.lock:
                 if self.cancel.is_set():
                     raise RuntimeError('loco_servo_start_cancelled')
                 self.stream, self.feedback, self.error = stream, None, None
+                self.navi.new_stream()
                 self.stop_confirmed = None
                 self.active, self.paused = True, False
                 self.thread = threading.Thread(target=self._run, name='y1-loco-servo', daemon=True)
@@ -432,6 +443,7 @@ class LocoServoPlugin:
                         self._halt(False)
                     with self.lock:
                         self.settings, self.raw = candidate, raw
+                        self.navi.update(raw)
                         if self.running and not self.paused and candidate['dry_run']:
                             self.paused = True
             except Exception as exc:
@@ -446,6 +458,7 @@ class LocoServoPlugin:
         state = self._info()
         return {'ok': True, 'state': state['state'], 'changed': changed,
                 'armed': state['armed'], 'navi_restart_required': state['navi_restart_required'],
+                'navi_contract': state['navi_contract'],
                 'control_interface': state['control_interface'], **self.settings}
 
     def dispatch(self, action, args):
@@ -496,7 +509,6 @@ class LocoServoPlugin:
                     wired = 'input_topic' in args or bool(topics)
                     self.canvas_instance = instance if wired and isinstance(instance, str) and instance.strip() else None
                     self.topic, self.running, self.paused = topic, True, False
-                    self.start_raw = self.raw
                     self.stream = self.feedback = self.stop_confirmed = None
                     # 普通画布 start 不携带本次人工确认。实控只由独立 resume 激活。
                     if self.settings['dry_run']:

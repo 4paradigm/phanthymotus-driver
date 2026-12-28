@@ -173,6 +173,34 @@ class ServoTests(unittest.TestCase):
         self.assertEqual('cruzr_servo', self.gate.owner)
         self.worker.call.assert_not_called()
 
+    def test_rotated_y1_odom_reaches_measured_in_body_axes(self):
+        self.activate(dry=True)
+        reader = SnapshotBackend(clock=lambda: 1000.)
+        sample = {
+            'header': {'stamp': {'sec': 100, 'nanosec': 100}, 'frame_id': 'odom'},
+            'child_frame_id': 'base_link',
+            'pose': {'pose': {'orientation': {'x': 0., 'y': 0., 'z': -math.sqrt(.5), 'w': math.sqrt(.5)}}},
+            'twist': {'twist': {'linear': {'x': -.01, 'y': -.2}, 'angular': {'z': .12}}},
+        }
+        with patch('external_ros.time.time_ns', return_value=10**15):
+            reader.receive('odom', sample)
+        worker = Mock()
+        worker.call.side_effect = lambda method: ({} if method == 'chassis.status'
+                                                  else asyncio.run(reader.dispatch(method, {})))
+        state = LocoStatePlugin({'ros_twist_frame': 'odom'}, 'test', worker, None)
+        with patch('cards.time') as clock:
+            clock.time_ns.return_value = 10**15
+            clock.monotonic.return_value = 1000.
+            data = state._read()
+        self.card._odom(SimpleNamespace(data=json.dumps(data)), self.card.stream)
+        measured = self.call('info')['measured']
+        self.assertAlmostEqual(measured['vx'], .20)
+        self.assertAlmostEqual(measured['vy'], -.01)
+        self.assertAlmostEqual(measured['wz'], .12)
+        self.assertEqual(measured['stamp_source'], 'received')
+        self.assertFalse(measured['clock_verified'])
+        self.worker.call.assert_not_called()
+
     def test_skewed_odom_uses_first_reader_receipt_through_state_and_servo(self):
         self.activate(dry=True)
         receipt = 1_798_192_800_000
@@ -184,7 +212,8 @@ class ServoTests(unittest.TestCase):
             reader.receive('odom', sample)
         self.ms = 300
         worker = Mock()
-        worker.call.side_effect = [asyncio.run(reader.dispatch('chassis.odometry', {})), {}]
+        worker.call.side_effect = lambda method: ({} if method == 'chassis.status'
+                                                  else asyncio.run(reader.dispatch(method, {})))
         state = LocoStatePlugin({}, 'test', worker, None)
         with patch('cards.time') as clock, patch('loco_servo.wall_ms', side_effect=lambda: receipt+self.ms):
             clock.time_ns.return_value = (receipt+self.ms)*10**6
@@ -363,6 +392,86 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(1, self.card.stream.last_drive['seq'])
         self.assertEqual(3, self.card.stream.counts['rejected'])
         self.assertEqual(.03, self.writes[-1][2]['velocity']['linear_x'])
+
+    def test_navi_periodic_echo_retains_mismatch_until_accepted_matching_frame(self):
+        self.activate(dry=True)
+        source = 'mcp__actucore__navi'
+        stale = self.call('info')['control_interface']
+        stale['dry_run'] = False
+        stale['limits']['upper'][5] = .2
+        stale['footprint'].pop('half_length')
+        self.send(1, x=0, source=source, control_interface=stale)
+        info = self.call('info')
+        self.assertTrue(info['navi_restart_required'])
+        self.assertEqual('mismatch', info['navi_contract']['state'])
+        self.assertEqual(['dry_run', 'limits', 'footprint'], info['navi_contract']['fields'])
+        self.call('pause')
+        self.assertTrue(self.call('resume')['navi_restart_required'])
+        self.ms += 100
+        self.send(2, source=source)
+        self.card._tick()
+        current = self.call('info')['control_interface']
+        self.ms += 100
+        self.send(3, source=source, x=0, age=800, control_interface=current)
+        self.assertTrue(self.call('info')['navi_restart_required'])
+        self.ms += 100
+        self.send(4, source=source, x=0, control_interface=current)
+        state = self.call('info')
+        self.assertFalse(state['navi_restart_required'])
+        self.assertEqual('echo_matched', state['navi_contract']['state'])
+        self.assertEqual('error', self.call('config', footprint_half_length=.31)['state'])
+        self.assertFalse(self.call('info')['navi_restart_required'])
+        self.worker.call.assert_not_called()
+
+    def test_navi_limit_reject_survives_queued_and_non_descriptor_frames(self):
+        self.activate(wz_limit=.2)
+        current = self.call('info')['control_interface']
+        self.send(1, control_interface=current)
+        self.ms += 10
+        self.send(2, w=-.54)
+        self.card._tick()
+        info = self.call('info')
+        self.assertTrue(info['navi_restart_required'])
+        self.assertEqual('outside_limits', info['navi_contract']['state'])
+        self.assertEqual({'axis': 'wz', 'requested': -.54, 'limit': .2, 'seq': 2,
+                          'received_ms': 1_000_000_010}, info['last_navi_limit_violation'])
+        self.assertEqual(1, info['last_drive']['seq'])
+        self.ms += 30
+        self.send(3, x=0)
+        self.assertTrue(self.call('info')['navi_restart_required'])
+        self.ms += 10
+        self.send(4, x=0, control_interface=current)
+        self.assertFalse(self.call('info')['navi_restart_required'])
+
+    def test_live_length_change_pauses_and_survives_loco_restart(self):
+        self.activate()
+        self.send(1)
+        self.card._tick()
+        changed = self.call('config', footprint_half_length=.43)
+        self.assertEqual('paused', changed['state'])
+        self.assertEqual(['footprint'], changed['navi_contract']['fields'])
+        self.assertEqual(['Drive', 'Stop'], [entry[1] for entry in self.writes])
+        self.call('stop')
+        self.assertTrue(self.call('start')['navi_restart_required'])
+        self.assertEqual('error', self.call('resume', footprint_half_length=.43, confirm_motion=True)['state'])
+        self.assertTrue(self.call('resume', confirm_motion=True)['navi_restart_required'])
+        self.assertFalse(self.call('config', footprint_half_length=.43)['changed'])
+        self.assertTrue(self.call('info')['navi_restart_required'])
+
+    def test_zero_from_before_tuning_stops_without_confirming_current_limits(self):
+        self.activate(dry=True)
+        raw = self.call('info')['control_interface']
+        self.ms += 5
+        self.call('config', wz_limit=.8)
+        self.ms += 5
+        self.call('config', wz_limit=1.)
+        self.ms += 5
+        self.send(1, x=0, control_interface=raw, stamp_ms=1_000_000_000)
+        info = self.call('info')
+        self.assertEqual('zero', info['stop_reason'])
+        self.assertTrue(info['navi_restart_required'])
+        self.send(2, x=0, control_interface=raw)
+        self.assertFalse(self.call('info')['navi_restart_required'])
 
     def test_negotiated_ttl_covers_slow_navi_but_never_exceeds_software_watchdog(self):
         self.activate(dry=True)
@@ -849,7 +958,7 @@ class ServoTests(unittest.TestCase):
         self.send(1)
         self.card._tick()
         self.assertEqual('error', self.call('config', footprint_half_width=.41, turn_radius_m=.3)['state'])
-        self.assertEqual({'half_width': .35, 'source': 'estimate'},
+        self.assertEqual({'half_width': .35, 'half_length': .35, 'source': 'estimate'},
                          self.call('info')['control_interface']['footprint'])
         still = self.call('config', footprint_half_width=.41, turn_radius_m=.56, max_vy=0)
         self.assertEqual('ready', still['state'])

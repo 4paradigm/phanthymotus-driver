@@ -37,11 +37,13 @@ plugins:
   laser_scan:
     enabled: true
     hz: 10
-    # 仅过滤首口点云，base_link 前后左右各 0.35 m（含边界）。设为 false 保留全部有效点。
+    # 仅过滤首口点云，按裸底盘实测外接尺寸裁剪。原始扫描口保留全部测距。
     self_filter_enabled: true
   loco_state:
     enabled: true
     hz: 10
+    # 030 实测原厂 /odom 的平移速度随里程计坐标轴。已输出车身速度的固件应选 body。
+    ros_twist_frame: odom
   lifting:
     enabled: true
     direct_min_position_m: -0.35
@@ -86,7 +88,9 @@ plugins:
     min_vy: 0.0
     min_wz: 0.0
     min_wz_moving: 0.0
-    # 对齐 Navi 默认半宽（m），尚未实测。离线标定不会回写此值，避障余量由 Navi 另加。
+    # 030 裸底盘实测前后 0.70、左右 0.60 m。整机含双臂的运动包络待核验。
+    # 保留原有导航保护宽度，声明独立半长，避免改变宽度时连带缩短车头距离。
+    footprint_half_length: 0.35
     footprint_half_width: 0.35
     turn_radius_m: 0.0
     footprint_source: estimate

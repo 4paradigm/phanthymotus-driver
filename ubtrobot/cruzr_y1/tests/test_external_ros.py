@@ -102,6 +102,10 @@ class ExternalReaderTests(unittest.TestCase):
             main()
         self.assertEqual(['/odom', '/imu', '/scan', '/slam/pose', '/map', '/tf_static', '/tf'],
                          [call.args[1] for call in node.create_subscription.call_args_list])
+        modules['rclpy.qos'].QoSProfile.assert_any_call(depth=1, reliability=1)
+        for idx in (0, 2):
+            self.assertIs(modules['rclpy.qos'].QoSProfile.return_value,
+                          node.create_subscription.call_args_list[idx].args[3])
         self.assertIs(modules['rclpy.qos'].qos_profile_sensor_data,
                       node.create_subscription.call_args_list[-1].args[3])
         modules['rclpy.qos'].QoSProfile.assert_any_call(depth=8, reliability=1, durability=1)

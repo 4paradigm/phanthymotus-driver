@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 from array import array
+from collections import deque
 import math
 import os
 import socket
@@ -12,7 +13,7 @@ import time
 from pathlib import Path
 from xml.sax.saxutils import escape
 from laser_mount import LaserMount
-from telemetry import header_stamp_ns, source_timing
+from telemetry import header_stamp_ns, planar_yaw, source_timing
 
 
 def network_settings(environ=None, address_lookup=None):
@@ -69,6 +70,49 @@ def message_dict(value):
     return [message_dict(item) for item in value]
 
 
+def _wheel_pose(data):
+    header = data.get('header') or {}
+    if header.get('frame_id') != 'odom' or data.get('child_frame_id') != 'base_link':
+        return None
+    pose = (data.get('pose') or {}).get('pose') or {}
+    p = pose.get('position') or {}
+    x, y, yaw = p.get('x'), p.get('y'), planar_yaw(pose.get('orientation'))
+    if yaw is None or not all(type(v) in (int, float) and math.isfinite(v) for v in (x, y)):
+        return None
+    return [x, y, yaw]
+
+
+def _scan_pose(history, received, stamp):
+    """Use only wheel samples already present when this scan is first read.
+
+    Both source and host receipt must be close. The factory source clocks
+    are unverified, so this pose is for diagnostics only, never a cloud TF.
+    """
+    if stamp is None:
+        return None, None
+    before = after = None
+    for source, receipt, pose in history:
+        if abs(received - receipt) > .1 or abs(stamp - source) > 100_000_000:
+            continue
+        if source <= stamp:
+            before = source, pose
+        else:
+            after = source, pose
+            break
+    if before is None:
+        return None, None
+    t0, p0 = before
+    lag = (stamp - t0) / 1e6
+    if t0 == stamp or after is None:
+        return p0, dict(method='exact' if t0 == stamp else 'previous', before_ms=lag)
+    t1, p1 = after
+    u = (stamp - t0) / (t1 - t0)
+    xy = [a + u*(b-a) for a, b in zip(p0[:2], p1[:2])]
+    yaw = p0[2] + u * math.remainder(p1[2] - p0[2], math.tau)
+    return [*xy, math.remainder(yaw, math.tau)], dict(
+        method='interpolated', before_ms=lag, after_ms=(t1-stamp)/1e6)
+
+
 class SnapshotBackend:
     METHODS = {'chassis.odometry': 'odom', 'imu.latest': 'imu', 'lidar.latest': 'scan', 'mapping.grid': 'map'}
 
@@ -79,6 +123,7 @@ class SnapshotBackend:
         self.clock, self.lock, self.samples, self.sequence = clock, threading.Lock(), {}, 0
         self.source_stamps = {}
         self.laser_mount = LaserMount()
+        self._wheel_poses = deque(maxlen=32)
 
     def receive_laser_tf(self, message, topic):
         # Ignore map, odometry and joint transforms before converting ROS fields.
@@ -88,10 +133,9 @@ class SnapshotBackend:
                     self.laser_mount.update(message_dict(tf), topic, self.clock())
 
     def receive(self, source, message):
-        # Timestamp /odom once on entry to the robot-domain reader. A later
+        # Timestamp once on entry to the robot-domain reader. A later
         # RPC, polling cycle or subscription callback must not renew this age.
-        if source == 'odom':
-            received, receipt_ns = self.clock(), time.time_ns()
+        received, receipt_ns = self.clock(), time.time_ns()
         if source == 'map':
             width, height = message.info.width, message.info.height
             if width*height > 4_000_000 or width*height != len(message.data):
@@ -107,12 +151,13 @@ class SnapshotBackend:
                 return  # Repeated/regressed captures never renew sample freshness.
             if stamp is not None:
                 self.source_stamps[source] = stamp
+            data['timing'] = source_timing(data, receipt_ns, receipt_monotonic_s=received)
             if source == 'odom':
-                data['timing'] = source_timing(data, receipt_ns)
-                data['timing']['receipt_monotonic_s'] = received
-            else:
-                data['timing'] = source_timing(data)
-                received = self.clock()
+                pose = _wheel_pose(data)
+                if stamp is None or pose is None:
+                    self._wheel_poses.clear()
+                else:
+                    self._wheel_poses.append((stamp, received, pose))
             if source == 'scan':
                 # Bind geometry to this capture. Later TF updates cannot relabel
                 # a cached scan or turn it into another observation.
@@ -141,6 +186,12 @@ class SnapshotBackend:
             raise RuntimeError('unsupported_snapshot_method: '+method)
         with self.lock:
             sample = self.samples.get(source)
+            if source == 'scan' and sample is not None:
+                received, _, data = sample
+                if 'diagnostic_pose' not in data:
+                    # Freeze the pair on first read without waiting for another sample.
+                    data['diagnostic_pose'], data['odom_pair'] = _scan_pose(
+                        self._wheel_poses, received, data['timing'].get('source_stamp_ns'))
         if sample is None:
             return {'source_state': 'unavailable' if source == 'map' else 'loading', 'source': source}
         received, sequence, data = sample
@@ -201,13 +252,16 @@ def main():
         node = rclpy.create_node('cruzr_y1_external_reader')
         subscriptions = []
         from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
-        subscriptions.append(node.create_subscription(Odometry, '/odom',
-            lambda msg: snapshots.receive('odom', msg),
-            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)))
-        for source, message_type, topic in (('imu', Imu, '/imu'),
-                                            ('scan', LaserScan, '/scan'), ('pose', PoseStamped, '/slam/pose')):
+        # Both inputs feed latest-only consumers. Do not drain old scans after
+        # a busy callback and present them as newly received observations.
+        latest = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        for source, message_type, topic, qos in (
+                ('odom', Odometry, '/odom', latest),
+                ('imu', Imu, '/imu', qos_profile_sensor_data),
+                ('scan', LaserScan, '/scan', latest),
+                ('pose', PoseStamped, '/slam/pose', qos_profile_sensor_data)):
             subscriptions.append(node.create_subscription(message_type, topic,
-                lambda msg, source=source: snapshots.receive(source, msg), qos_profile_sensor_data))
+                lambda msg, source=source: snapshots.receive(source, msg), qos))
         subscriptions.append(node.create_subscription(OccupancyGrid, '/map',
             lambda msg: snapshots.receive('map', msg), QoSProfile(depth=1,
                 reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.TRANSIENT_LOCAL)))

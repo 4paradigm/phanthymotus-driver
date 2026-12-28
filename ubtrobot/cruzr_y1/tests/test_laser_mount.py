@@ -9,6 +9,7 @@ from unittest.mock import Mock
 from device import LidarSensorPlugin
 from external_ros import SnapshotBackend
 from laser_mount import checked_mount
+from laser_self_filter import LaserSelfFilter, NearReturns
 
 
 class Transform(dict):
@@ -135,3 +136,82 @@ class LaserMountTests(unittest.TestCase):
         sample['header']['frame_id'] = 'base_link'
         with self.assertRaisesRegex(ValueError, 'lidar_tf_frame_mismatch'):
             checked_mount(sample)
+
+    def test_diagnostic_wheel_pose_is_bound_to_the_scan_and_never_falls_back_to_map(self):
+        odom = {'header': header('odom', 15), 'child_frame_id': 'base_link',
+                'pose': {'pose': {'position': {'x': .5, 'y': 1.},
+                                  'orientation': {'x': 0, 'y': 0, 'z': 0, 'w': 1}}}}
+        self.reader.receive('odom', odom)
+        self.assertEqual([.5, 1., 0.], self.scan(stamp=15)['diagnostic_pose'])
+        self.assertIsNone(self.scan(stamp=16)['diagnostic_pose'])
+        self.reader.receive('odom', dict(odom, header=header('map', 17)))
+        self.assertIsNone(self.scan(stamp=17)['diagnostic_pose'])
+        self.reader.receive('odom', dict(odom, header=header('odom', 18)))
+        self.clock.return_value += .15
+        self.assertIsNone(self.scan(stamp=18)['diagnostic_pose'])
+
+    def test_scan_pose_uses_only_available_bracket_and_wraps_yaw(self):
+        def wheel(ms, x, yaw_deg):
+            h = header('odom', 15)
+            h['stamp']['nanosec'] = ms * 1_000_000
+            a = math.radians(yaw_deg) / 2
+            self.reader.receive('odom', {'header': h, 'child_frame_id': 'base_link',
+                'pose': {'pose': {'position': {'x': x, 'y': 0.},
+                         'orientation': dict(x=0., y=0., z=math.sin(a), w=math.cos(a))}}})
+
+        def scan(ms):
+            h = header('laser', 15)
+            h['stamp']['nanosec'] = ms * 1_000_000
+            self.reader.receive('scan', {'header': h, 'ranges': [1.]})
+
+        wheel(0, .1, 179)
+        scan(40)
+        wheel(80, .3, -179)
+        result = self.latest()['scan']
+        self.assertAlmostEqual(.2, result['diagnostic_pose'][0])
+        self.assertAlmostEqual(math.pi, abs(result['diagnostic_pose'][2]))
+        self.assertEqual(dict(method='interpolated', before_ms=40., after_ms=40.), result['odom_pair'])
+        scan(100)
+        first = self.latest()
+        self.assertEqual(dict(method='previous', before_ms=20.), first['scan']['odom_pair'])
+        wheel(120, .4, -178)
+        self.assertEqual(first, self.latest())
+
+    def test_newer_only_wheel_sample_is_not_a_scan_pose(self):
+        h = header('odom', 10)
+        h['stamp']['nanosec'] = 20_000_000
+        self.reader.receive('odom', {'header': h, 'child_frame_id': 'base_link',
+            'pose': {'pose': {'position': dict(x=0., y=0.),
+                              'orientation': dict(x=0., y=0., z=0., w=1.)}}})
+        scan = self.scan(stamp=10)
+        self.assertIsNone(scan['diagnostic_pose'])
+        self.assertIsNone(scan['odom_pair'])
+
+    def test_points_just_beyond_report_radius_can_support_a_neighbour(self):
+        mask = LaserSelfFilter(True)
+        mask.omit(.69, 0., 1)
+        mask.omit(.72, 0., 2)
+        report = NearReturns().describe({}, mask, 1.)
+        self.assertEqual(1, report['within_0_70_m'])
+        self.assertEqual(0, report['isolated_count'])
+
+    def test_near_return_checks_are_motion_compensated_and_do_not_delete_singletons(self):
+        history = NearReturns()
+        def observe(pose, now, returns):
+            mask = LaserSelfFilter(True)
+            for beam, x, y in returns:
+                self.assertFalse(mask.omit(x, y, beam))
+            self.assertEqual(0, mask.removed)
+            return history.describe({'diagnostic_pose': pose}, mask, now)
+        # An obstacle 50 cm ahead now lies to the right after a 90 degree turn.
+        first = observe([0, 0, 0], 1., [(1999, .5, 0)])
+        self.assertIsNone(first['unmatched_count'])
+        next_scan = observe([.1, 0, math.pi/2], 1.1, [(732, 0, -.4), (255, 0, .4)])
+        self.assertEqual([732, 255], next_scan['isolated_beams'])
+        self.assertEqual([255], next_scan['unmatched_beams'])
+        # Neighbours straddling the scan boundary support one another.
+        seam = observe(None, 1.2, [(0, .499, 0), (1999, .502, .001)])
+        self.assertEqual(0, seam['isolated_count'])
+        self.assertIsNone(seam['unmatched_count'])
+        self.assertIsNone(observe([0, 0, 0], 1.3, [(1, .4, 0)])['unmatched_count'])
+        self.assertIsNone(observe([0, 0, 0], 2., [(1, .4, 0)])['unmatched_count'])

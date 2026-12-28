@@ -2,6 +2,7 @@
 from copy import deepcopy
 import math
 
+from base_geometry import BASE_HALF_LENGTH, BASE_HALF_WIDTH
 from base_servo import descriptor as base_descriptor
 from common.control import parse_descriptor
 from common.vendor_runtime import action_schema, tool
@@ -59,15 +60,20 @@ def _fields(drive: dict) -> dict:
                        'title': f'{title} ({key})',
                        'description': f'实测值（{unit}），供 Navi 规划使用。未测保持 0。'}
     fields.update({
+        'footprint_half_length': {
+            'title': '导航姿态半长 (footprint_half_length)', 'type': 'number',
+            'minimum': 0., 'default': BASE_HALF_LENGTH,
+            'description': '单位 m。取底盘中心到前后最外缘的较大值，裸底盘为 0.35。'
+                           '旧配置填 0 时由 Navi 按半宽推算，半宽须至少为 0.35。'},
         'footprint_half_width': {
             'title': '导航姿态半宽 (footprint_half_width)', 'type': 'number',
             'minimum': 0., 'default': 0.35,
-            'description': '单位 m。默认按 Navi 估算为 0.35，余量由 Navi 另加。'
-                           '实测取中心线到左右最外缘的较大值，含双臂和载荷。填 0 不声明。'},
+            'description': '单位 m。默认估计 0.35。裸底盘半宽 0.30，导航姿态需计入双臂、附件和载荷，'
+                           '取中心线到左右最外缘的较大值。填 0 省略整个车身声明。'},
         'turn_radius_m': {
             'title': '原地旋转包络半径 (turn_radius_m)', 'type': 'number',
             'minimum': 0., 'default': 0.,
-            'description': '单位 m。旋转中心至最远外缘，不能小于半宽。未知填 0。'},
+            'description': '单位 m。默认 0 由 Navi 按长宽推算。显式填写需覆盖裸底盘对角线的一半和整机旋转外缘。'},
         'footprint_source': {
             'title': '车身尺寸来源 (footprint_source)', 'type': 'string',
             'enum': ['estimate', 'vendor-spec', 'measured'], 'default': 'estimate',
@@ -115,8 +121,20 @@ def configure(current: dict, changes: dict, drive: dict) -> dict:
               and current.get('footprint_source', 'estimate') == 'estimate'):
             raise ValueError('supply footprint_half_width when changing the default estimate source')
     width, radius = settings['footprint_half_width'], settings['turn_radius_m']
-    if radius and (not width or radius < width):
-        raise ValueError('turn_radius_m requires footprint_half_width > 0 and must be >= half width')
+    length = settings['footprint_half_length']
+    # 旧卡只传半宽，Navi 等效采用同一半长。保留更长的旧包络，也不把新增默认值标成实测。
+    if ('footprint_half_length' not in changes and length == BASE_HALF_LENGTH
+            and current.get('footprint_source', 'estimate') == 'estimate'
+            and (settings['footprint_source'] != 'estimate'
+                 or ('footprint_half_width' in changes and width > length))):
+        length = settings['footprint_half_length'] = 0.
+    if 0 < width < BASE_HALF_WIDTH:
+        raise ValueError('footprint_half_width must cover the Y1 base (>= 0.30 m) or be 0')
+    if width and (length or width) < BASE_HALF_LENGTH:
+        raise ValueError('supply footprint_half_length >= 0.35 m to cover the Y1 base')
+    minimum_radius = max(width, length, math.hypot(BASE_HALF_LENGTH, BASE_HALF_WIDTH))
+    if radius and (not width or radius < minimum_radius):
+        raise ValueError('turn_radius_m requires footprint_half_width > 0 and must cover the base and both half extents')
     return settings
 
 
@@ -155,6 +173,8 @@ def descriptor(settings: dict, drive: dict, hz: float) -> dict:
     if settings['footprint_half_width']:
         raw['footprint'] = {'half_width': settings['footprint_half_width'],
                             'source': settings['footprint_source']}
+        if settings['footprint_half_length']:
+            raw['footprint']['half_length'] = settings['footprint_half_length']
         if settings['turn_radius_m']:
             raw['footprint']['turn_radius_m'] = settings['turn_radius_m']
     limits['max_delta_per_step'] = list(step_limits(settings, hz))

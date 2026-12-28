@@ -48,10 +48,60 @@ def _fit_translation(values, previous, limit):
     return (x, y) + values[2:]
 
 
+class NaviContract:
+    """比对 Navi 周期回传的下游声明。只做诊断，不修改指令、租约或底盘限制。"""
+
+    def __init__(self, raw):
+        self.raw = raw
+        self.status = {'state': 'unknown'}
+        self.last_violation = None
+        self.violation_at = -math.inf
+
+    @property
+    def restart_required(self):
+        return self.status['state'] in ('changed', 'mismatch', 'outside_limits')
+
+    def _diff(self, other):
+        # 比较原始声明，不能拿每次限步时动态重配的 sink 做基准。
+        fields = ('control_interface', 'mode', 'dof', 'frame', 'units', 'joint_names',
+                  'dry_run', 'rotate_only', 'limits', 'rate', 'footprint')
+        return [k for k in fields if self.raw.get(k) != other.get(k)
+                or (k in ('dry_run', 'rotate_only') and type(other.get(k)) is not bool)]
+
+    def update(self, raw):
+        diff = self._diff(raw)
+        if diff:
+            self.status = {'state': 'changed', 'fields': diff}
+        self.raw = raw
+
+    def new_stream(self):
+        # 恢复订阅不代表上游已经重读了配置。
+        if not self.restart_required:
+            self.status = {'state': 'unknown'}
+
+    def observe(self, command, received, stamp, violation=None):
+        if command.get('source') not in ('mcp__actucore__navi', 'navi'):
+            return
+        seq = command.get('seq')
+        info = {'seq': seq if type(seq) is int else None, 'received_ms': stamp}
+        echo = command.get('control_interface')
+        if violation:
+            self.violation_at = received
+            self.last_violation = {**info, **violation}
+            self.status = {'state': 'outside_limits', **info}
+            if isinstance(echo, dict):
+                self.status['fields'] = self._diff(echo)
+        elif isinstance(echo, dict) and received > self.violation_at:
+            # 只允许已校验、未过期的新帧消除告警，不能被越界前已入队的帧清除。
+            diff = self._diff(echo)
+            self.status = {'state': 'mismatch' if diff else 'echo_matched', 'fields': diff, **info}
+
+
 class VelocityStream:
     """每次启动或恢复都创建新实例，不让上次会话的回调污染新队列。"""
 
-    def __init__(self, raw, settings):
+    def __init__(self, raw, settings, navi=None):
+        self.navi = navi if navi is not None else NaviContract(raw)
         self.settings = settings
         self.limits = raw['limits']['upper']
         self.rate = raw['rate']
@@ -80,6 +130,7 @@ class VelocityStream:
         """停车后更新限幅。保留同一会话的来源仲裁和各来源最后序号。"""
         self.sink.reconfigure(raw)
         self.settings, self.limits = settings, raw['limits']['upper']
+        self.navi.update(raw)
         self.settings_barrier = (monotonic_ms(), wall_ms())
         self.pending = None
         self.last = None
@@ -129,6 +180,8 @@ class VelocityStream:
         for axis, value, cap in (('vx', x, self.limits[0]), ('vy', y, self.limits[1]),
                                  ('wz', yaw, self.limits[5])):
             if abs(value) > cap:
+                self.navi.observe(command, received, stamp,
+                                  {'axis': axis, 'requested': value, 'limit': cap})
                 return self.reject(f'{axis}_outside_limits')
         x, y = _scale(x, y, self.limits[0])
         entry = (command, received, stamp, [x, y, 0., 0., 0., yaw])
@@ -195,6 +248,10 @@ class VelocityStream:
         if self.settings['dry_run']:
             self.counts['dry_run_frames'] += 1
         if not any(self.output):
+            # 旧零帧仍可立即停车，但不能据此确认上游读到了变更后的控制接口。
+            if not self.settings_barrier or (received >= self.settings_barrier[0]
+                                             and command['stamp_ms'] > self.settings_barrier[1]):
+                self.navi.observe(command, received, stamp)
             self.hold('zero')
             return True
 
@@ -215,6 +272,7 @@ class VelocityStream:
             self.last.update(verdict='expired', reason='insufficient_watchdog_budget')
             self.hold('insufficient_watchdog_budget')
         else:
+            self.navi.observe(command, received, stamp)
             self.last_step = received
             self.command_seq = command['seq']
         return True

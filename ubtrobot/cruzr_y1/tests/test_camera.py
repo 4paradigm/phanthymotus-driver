@@ -6,6 +6,189 @@ from canvas_lifecycle import CanvasCard
 
 
 class CameraTests(unittest.TestCase):
+    def test_canvas_stop_while_first_camera_is_waiting_for_intrinsics(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        entered, release = threading.Event(), threading.Event()
+        original = CameraCard({}, 'test', Mock(), Mock())
+        canvas = CanvasCard(original)
+        node = Mock()
+        node._state.return_value = {'state': 'loading'}
+        node._node = None
+        node.wait_for_calibration.side_effect = lambda: (entered.set(), release.wait(2))
+        with patch('camera.CameraPlugin', return_value=node), ThreadPoolExecutor(2) as pool:
+            start = pool.submit(canvas.dispatch, 'start', {'instance_id': 'head',
+                                'device_path': 'camera-head-rgbd', 'channel': 'rgb'})
+            self.assertTrue(entered.wait(1))
+            stop = pool.submit(canvas.stop)
+            try:
+                self.assertFalse(stop.done())
+            finally:
+                release.set()
+            self.assertEqual('running', start.result(timeout=2)['state'])
+            self.assertEqual('idle', stop.result(timeout=2)['state'])
+        node.stop.assert_called_once()
+        self.assertFalse(original.nodes)
+        self.assertFalse(canvas.instances)
+        self.assertFalse(canvas.started)
+
+    def test_conflicts_and_changes_after_calibration_do_not_reach_depth_topic(self):
+        import sys
+        from types import SimpleNamespace as Obj
+        from device import DepthCameraPlugin
+        sensor = DepthCameraPlugin({}, 'test', Mock(), None)
+        sensor._publisher = Mock()
+        frame = 'head_front_rgbd_color_frame'
+        raw = {'width':640, 'height':360, 'header':{'frame_id':frame},
+               'k':[346, 0, 322, 0, 346, 181, 0, 0, 1]}
+        def send(n, info, optical=frame):
+            sensor._publish_frame({'frame_id': optical, 'width':640, 'height':360,
+                                   'source':'factory_rosbridge', 'source_stamp_ns':n,
+                                   'camera_info_raw':info})
+        with patch.object(sensor, '_encode_frame', return_value=('zlib', b'data', {})), \
+             patch.dict(sys.modules, {'std_msgs.msg':Obj(Header=lambda:Obj(stamp=Obj())),
+                                     'sensor_msgs.msg':Obj(CompressedImage=lambda:Obj())}):
+            send(1, raw, 'other_lens')
+            self.assertEqual('camera_info_frame_mismatch', sensor._last_error)
+            send(2, dict(raw, width=320))
+            self.assertEqual('camera_info_size_mismatch', sensor._last_error)
+            sensor._publisher.publish.assert_not_called()
+            send(3, raw)
+            self.assertTrue(sensor._calibration_ready.is_set())
+            send(4, None)
+            self.assertEqual('camera_calibration_changed_restart_required', sensor._last_error)
+            send(5, dict(raw, k=[350] + raw['k'][1:]))
+            self.assertEqual('camera_calibration_changed_restart_required', sensor._last_error)
+            sensor._publisher.publish.assert_called_once()
+            send(6, raw)
+            self.assertEqual(2, sensor._publisher.publish.call_count)
+            self.assertFalse(sensor._last_error)
+
+    def test_configured_factory_rgbd_declares_canvas_before_first_frame(self):
+        from common.camera_info import for_topic
+        card = CameraCard({}, 'test', Mock(), None)
+        ids = set()
+        for device in card.DEVICES:
+            for channel in ('rgb', 'depth'):
+                cfg = {'instance_id':'sensor', 'device_path':device, 'channel':channel}
+                card.dispatch('config', cfg)
+                info = card.dispatch('info', {'instance_id':'sensor'})
+                port, = info['topic_out']
+                decl = for_topic(info['camera_info'], port['topic'])
+                self.assertEqual((640, 480, port['format']), (decl.width, decl.height, decl.format))
+                self.assertFalse(decl.known)
+                self.assertEqual('unknown', decl.source)
+                if channel == 'rgb':
+                    ids.add(decl.id)
+                else:
+                    self.assertIn(decl.id, ids)
+                    self.assertEqual('unknown', decl.vendor['registration_to_color'])
+        self.assertEqual(len(card.DEVICES), len(ids))
+        card.shared.worker.call.assert_not_called()
+
+    def test_start_waits_for_late_factory_info_and_preserves_original_clock(self):
+        import sys
+        from types import SimpleNamespace as Obj
+        from device import CameraPlugin
+        from common.camera_info import for_topic
+        class Header:
+            def __init__(self): self.stamp = Obj(sec=0, nanosec=0)
+        class Worker:
+            def __init__(self): self.counter = {}
+            def call(self, method, **params):
+                if method == 'camera.start':
+                    return {'streams':[params['stream_type']]}
+                if method == 'camera.stop_streams':
+                    return {}
+                stream = params['stream_id']
+                n = self.counter[stream] = self.counter.get(stream, 0) + 1
+                frame_id = 'head_front_rgbd_color_frame'
+                return {'width':640, 'height':360, 'encoding':'16UC1' if stream == 'depth' else 'YUY2',
+                        'step':1280, 'data_bytes':bytes(1280*360), 'source':'factory_rosbridge',
+                        'frame_id':frame_id, 'source_stamp_ns':1000+n,
+                        'camera_info_raw':None if n == 1 else {
+                            'header':{'frame_id':frame_id}, 'width':640, 'height':360,
+                            'k':[346,0,322,0,346,181,0,0,1], 'd':[.005,-.04,0,0,.03]}}
+        def ros(node): node._publisher = Mock()
+        card = CameraCard({'hz':15}, 'test', Worker(), Mock())
+        declarations = []
+        with patch.object(CameraPlugin, '_ensure_ros', ros), patch.dict(sys.modules, {
+            'std_msgs.msg':Obj(Header=Header), 'sensor_msgs.msg':Obj(CompressedImage=type('Message', (), {}))}):
+            try:
+                for channel in ('rgb', 'depth'):
+                    started = card.dispatch('start', {'instance_id':channel, 'channel':channel,
+                                                      'device_path':'camera-head-rgbd'})
+                    self.assertEqual('running', started['state'])
+                    info = card.dispatch('info', {'instance_id':channel})
+                    decl = for_topic(info['camera_info'], info['topic_out'][0]['topic'])
+                    declarations.append(decl)
+                    self.assertEqual((640,480), (decl.width,decl.height))
+                    self.assertEqual((346,0,322,0,346,241,0,0,1), decl.K)
+                    self.assertEqual('derived-from-K', decl.source)
+                    self.assertEqual('source_offset_large', info['metadata']['timing']['clock_status'])
+                    self.assertNotIn('clock_reference', decl.vendor)
+                    self.assertNotIn('timestamp_source', decl.vendor)
+                self.assertEqual(declarations[0].id, declarations[1].id)
+                self.assertEqual('registered', declarations[1].vendor['registration_to_color'])
+                self.assertFalse(declarations[1].vendor['registered_rgbd_validated'])
+            finally:
+                card.stop()
+        self.assertIsNone(card.dispatch('info', {'instance_id':'depth'})['camera_info'][0]['K'])
+
+    def test_untrusted_raw_camera_info_cannot_claim_registered_geometry(self):
+        from device import DepthCameraPlugin
+        card = DepthCameraPlugin({}, 'test', Mock(), None)
+        frame = 'head_front_rgbd_color_frame'
+        raw = {'header':{'frame_id':frame}, 'width':640, 'height':360,
+               'k':[346,0,322,0,346,181,0,0,1]}
+        for override, problem in [
+            ({'height':480}, 'camera_info_size_mismatch'),
+            ({'header':{'frame_id':'different_camera'}}, 'camera_info_frame_mismatch'),
+            ({'k':[0]*9}, 'invalid_camera_calibration'),
+            ({'d':[float('nan')]}, 'invalid_camera_calibration')]:
+            card._metadata = {'frame_id':frame, 'source':'factory_rosbridge', 'width':640, 'height':360,
+                              'geometry_transform':{'output_width':640, 'output_height':480},
+                              'camera_info_raw':{**raw, **override}}
+            declaration, = card._camera_info()
+            self.assertIsNone(declaration['K'])
+            self.assertEqual('unknown', declaration['vendor']['registration_to_color'])
+            self.assertEqual(problem, declaration['vendor']['calibration_status'])
+
+    def test_conflicting_factory_optics_block_only_the_affected_depth_pair(self):
+        import time
+        from factory_ros import FactorySensors, Subscription
+        factory = FactorySensors()
+        device = 'camera-head-rgbd'
+        with patch.object(Subscription, 'start', lambda self:self):
+            for stream in ('color', 'depth'):
+                factory.start(device, stream)
+                reader = factory.readers[device, stream]
+                reader.latest, reader.received = {'stream_id':stream}, time.monotonic()
+                reader.info = {'header':{'frame_id':'head_front_rgbd_color_frame'},
+                               'k':[346,0,322,0,346,181,0,0,1], 'd':[.01,.04]}
+        self.assertEqual('depth', factory.read(device, 'depth')['stream_id'])
+        reader.info['k'][0] += 5
+        with self.assertRaisesRegex(RuntimeError, 'factory_rgbd_calibration_mismatch'):
+            factory.read(device, 'depth')
+        self.assertEqual('color', factory.read(device, 'color')['stream_id'])
+
+    def test_stale_factory_frame_does_not_refresh_on_decode(self):
+        import sys, time
+        from device import DepthCameraPlugin
+        from factory_ros import image_frame
+        from types import SimpleNamespace as Obj
+        card = DepthCameraPlugin({}, 'test', Mock(), None)
+        card._publisher = Mock()
+        sample = image_frame({'header':{'stamp':{'sec':1, 'nanosec':0}}, 'data':'AQI=',
+                              'width':1, 'height':1, 'step':2, 'encoding':'16UC1'}, 'depth',
+                             receipt_ns=time.time_ns(), receipt_monotonic_s=time.monotonic()-1)
+        with patch.dict(sys.modules, {'std_msgs.msg':Obj(Header=lambda:Obj(stamp=Obj())),
+                                     'sensor_msgs.msg':Obj(CompressedImage=lambda:Obj())}):
+            card._publish_frame(sample)
+        self.assertEqual('sensor_receipt_stale_or_future', card._last_error)
+        card._publisher.publish.assert_not_called()
+        self.assertFalse(card._metadata)
+
     def test_unconfigured_info_preserves_canvas_output_port_without_fake_topic(self):
         for card in (CameraCard({},'test',Mock(),None),
                      StereoCameraCard({},'test',Mock(),None,'left'),

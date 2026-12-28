@@ -23,7 +23,7 @@ def text_field(value):
     return base64.b64decode(value['data'], validate=True)[:value['size']].decode('utf-8')
 
 
-def image_frame(message, stream_id):
+def image_frame(message, stream_id, *, receipt_ns=None, receipt_monotonic_s=None):
     width, height, step = [message.get(k) for k in ('width', 'height', 'step')]
     if any(type(v) is not int or v <= 0 for v in (width, height, step)) or step*height > 8*1024*1024:
         raise ValueError('factory_image_geometry_invalid')
@@ -34,7 +34,8 @@ def image_frame(message, stream_id):
     header['frame_id'] = text_field(header.get('frame_id', ''))
     return {'stream_id': stream_id, 'width': width, 'height': height, 'step': step,
             'encoding': text_field(message['encoding']), 'frame_id': header['frame_id'],
-            'header': header, 'timing': source_timing({'header': header}),
+            'header': header, 'timing': source_timing({'header': header}, receipt_ns,
+                                                       receipt_monotonic_s=receipt_monotonic_s),
             'is_big_endian': bool(message.get('is_bigendian')),
             'data_bytes': raw[:step*height],
             'timestamp': (header.get('stamp') or {}), 'source': 'factory_rosbridge'}
@@ -75,6 +76,7 @@ class Subscription:
                 while not self.stop_event.is_set():
                     try:
                         raw = ws.recv()
+                        received, wall_ns = time.monotonic(), time.time_ns()
                     except websocket.WebSocketTimeoutException:
                         continue
                     if len(raw) > 12*1024*1024:
@@ -86,7 +88,10 @@ class Subscription:
                         with self.lock:
                             self.info = packet['msg']
                         continue
-                    value = self.convert(packet['msg'])
+                    if packet['topic'].endswith('/raw'):
+                        value = self.convert(packet['msg'], receipt_ns=wall_ns, receipt_monotonic_s=received)
+                    else:
+                        value = self.convert(packet['msg'])
                     with self.lock:
                         # Do not refresh a cached source frame's receipt age.
                         old_stamp = (self.latest or {}).get('timing', {}).get('source_stamp_ns')
@@ -94,7 +99,7 @@ class Subscription:
                         if stamp is not None and old_stamp is not None and stamp <= old_stamp:
                             continue
                         self.latest = value
-                        self.received = time.monotonic()
+                        self.received = received
                         self.error = ''
             except Exception as exc:
                 with self.lock:
@@ -106,6 +111,7 @@ class Subscription:
                     self.ws = None
                     self.latest = None
                     self.received = None
+                    self.info = None  # A reconnect must acquire its own calibration.
             self.stop_event.wait(1)
 
     def snapshot(self):
@@ -162,7 +168,7 @@ class FactorySensors:
                     base = f'/sensor/camera/{name}/{stream}'
                     reader = Subscription(self.url, [(base+'/raw', 'shm_msgs/Image512k'),
                                                        (base+'/info', 'sensor_msgs/CameraInfo')],
-                                          lambda msg: image_frame(msg, stream), throttle_ms=167)
+                                          lambda msg, **timing: image_frame(msg, stream, **timing), throttle_ms=167)
                 else:
                     reader = Subscription(self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], joint_sample, throttle_ms=33)
                 self.readers[key] = reader.start()
@@ -172,9 +178,24 @@ class FactorySensors:
         key = (camera_id, stream) if camera_id else ('joints', '')
         with self.lock:
             reader = self.readers.get(key)
+            color = self.readers.get((camera_id, 'color')) if stream == 'depth' else None
         if reader is None:
             raise RuntimeError('factory_subscription_not_started')
-        return reader.snapshot()
+        sample = reader.snapshot()
+        if color is not None:
+            # Hardware D2C produces the same optics for both channels. Check
+            # static geometry only, never pair the latest frames by arrival.
+            with color.lock:
+                color_info = color.info
+            depth_info = sample.get('camera_info_raw')
+            if color_info and depth_info:
+                def optics(info):
+                    return ((info.get('header') or {}).get('frame_id'), info.get('width'),
+                            info.get('height'), info.get('distortion_model'),
+                            info.get('k', info.get('K')), info.get('d', info.get('D')))
+                if optics(color_info) != optics(depth_info):
+                    raise RuntimeError('factory_rgbd_calibration_mismatch')
+        return sample
 
     def stop(self, camera_id=None, stream='color'):
         key = (camera_id, stream) if camera_id else ('joints', '')

@@ -4,7 +4,7 @@ from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
 import unittest
 
-from telemetry import source_timing, camera_timing
+from telemetry import source_timing, camera_timing, check_receipt_age
 from external_ros import SnapshotBackend
 from cards import LocoStatePlugin
 from device import ImuSensorPlugin, CameraPlugin
@@ -12,6 +12,33 @@ from test_adapters import MappingWorker
 
 
 class TimingTests(unittest.TestCase):
+    def test_source_skew_is_not_transport_age_and_polling_cannot_renew_it(self):
+        source = 1_777_334_109_142_199_520
+        receipt = 1_798_437_852_946_043_409
+        t = source_timing({'source_stamp_ns': source}, receipt, receipt_monotonic_s=100.)
+        self.assertEqual('source_offset_large', t['clock_status'])
+        self.assertEqual(21_103_743_804, t['stamp_skew_ms'])
+        self.assertEqual(source, t['stamp_ns'])
+        self.assertFalse(t['clock_mapping']['verified'])
+        with patch('telemetry.time.monotonic', return_value=100.5):
+            check_receipt_age(t, max_age_s=.5)
+        cached = source_timing({'timing': t}, receipt + 10**9, receipt_monotonic_s=101.)
+        self.assertEqual(t, cached)
+        for now in (99., 100.501):
+            with patch('telemetry.time.monotonic', return_value=now):
+                with self.assertRaisesRegex(ValueError, 'sensor_receipt_stale_or_future'):
+                    check_receipt_age(cached, max_age_s=.5)
+
+    def test_no_source_clock_or_close_stamp_does_not_prove_synchronisation(self):
+        self.assertEqual('receipt_only', source_timing({}, 10)['clock_status'])
+        timing = source_timing({'source_stamp_ns': 999_000_000}, 1_000_000_000)
+        self.assertEqual('source_unverified', timing['clock_status'])
+        with patch('telemetry.time.time_ns', return_value=1_600_000_000):
+            with self.assertRaisesRegex(ValueError, 'stale_or_future'):
+                check_receipt_age(timing, max_age_s=.5)
+        with self.assertRaisesRegex(ValueError, 'receipt_invalid'):
+            check_receipt_age({'receipt_monotonic_s': float('nan')}, max_age_s=.5)
+
     def test_source_time_is_not_replaced_with_poll_time(self):
         timing = source_timing({'header': {'stamp': {'sec': 100, 'nanosec': 123}, 'frame_id': 'imu'}}, 999)
         self.assertEqual(100_000_000_123, timing['stamp_ns'])
@@ -80,6 +107,41 @@ class TimingTests(unittest.TestCase):
                     self.assertEqual(age_ms, sample['vendor']['stamp_skew_ms'])
                     self.assertEqual(source, card._state()['odom_interface']['timing']['stamp_source'])
                     self.assertFalse(sample['vendor']['timing']['clock_mapping']['verified'])
+
+    def test_feedback_uses_latest_sample_after_preview_status_rpc(self):
+        worker = Mock()
+        card = LocoStatePlugin({}, 'test', worker, None)
+        iface = card.get_tool()['odom_interface']
+        self.assertEqual(iface, card._state()['odom_interface'])
+        self.assertEqual('/test/state/odom', iface['topic'])
+        self.assertEqual({'stamp_source': 'received'}, iface['timing'])
+        with patch('cards.time') as clock:
+            clock.monotonic.return_value = 1.
+            first = 1_798_192_800_000_000_000
+            clock.time_ns.return_value = first
+            def call(method):
+                if method == 'chassis.status':
+                    clock.monotonic.return_value += .55
+                    clock.time_ns.return_value += 550_000_000
+                    return {}
+                return {'source': 'ros-adapter',
+                        'timing': source_timing({}, clock.time_ns(), receipt_monotonic_s=clock.monotonic())}
+            worker.call.side_effect = call
+            self.assertEqual(first // 1_000_000 + 550, card._read()['stamp_ms'])
+
+    def test_odom_info_expires_from_reader_receipt(self):
+        start = 1_798_192_800_000_000_000
+        raw = {'source': 'ros-adapter', 'timing': source_timing({}, start, receipt_monotonic_s=10.)}
+        card = LocoStatePlugin({}, 'test', MappingWorker({'chassis.odometry': raw}), None)
+        with patch('cards.time') as clock, patch('device.time', clock):
+            clock.monotonic.return_value = 10.4
+            clock.time_ns.return_value = start + 400_000_000
+            card._running = True
+            card._last = card._read()
+            card._received_at = 10.4
+            self.assertAlmostEqual(.4, card._state()['age_s'])
+            clock.monotonic.return_value = 10.501
+            self.assertEqual('stale', card._state()['state'])
 
     def test_delayed_status_cannot_renew_odom_even_if_wall_clock_stands_still(self):
         raw = {'source': 'ros-adapter', 'timestamp': 1,

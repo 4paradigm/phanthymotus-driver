@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 from uuid import uuid4
 
 from common.odom import build_interface, build_sample, is_fresh, resolve_stamp_ms
-from telemetry import source_timing, display_fields
+from telemetry import display_fields, planar_yaw, source_timing
 from joint_contract import model_path, lift_identity
 from common.vendor_runtime import action_schema, tool
 from device import (_JsonSensorPlugin, WorkerClient, WorkerError, _finite_number,
@@ -73,6 +73,12 @@ class LocoStatePlugin(_JsonSensorPlugin):
 
     def __init__(self, config, namespace, worker, ros2):
         super().__init__(config, namespace, worker, ros2)
+        # Y1 030's factory ROS /odom linear velocity follows the odom axes
+        # despite child_frame_id=base_link. Other firmware can already give
+        # body twist. Select once per deployment, never from the motion itself.
+        self._ros_twist_frame = config.get("ros_twist_frame", "body")
+        if self._ros_twist_frame not in ("body", "odom"):
+            raise ValueError("loco_state.ros_twist_frame must be body or odom")
         self._topic = f"/{namespace}/state/odom"
         self._display_topic = f"/{namespace}/loco/state"
         self._display_publisher = None
@@ -90,7 +96,18 @@ class LocoStatePlugin(_JsonSensorPlugin):
     def get_tool(self):
         out = super().get_tool()
         out["topic_out"] = self._topics()
+        out["odom_interface"] = self._odom_interface(self._last.get("vendor") or {})
         return out
+
+    def _odom_interface(self, vendor):
+        # Make the contract available during discovery, before the first poll.
+        # A 500 ms expiry is not a measured bound on transport delay.
+        declaration = build_interface(
+            provides=["vx", "vy", "wz"], rate_hz=self._hz,
+            pose_drift="unbounded", timing={
+                "stamp_source": vendor.get("stamp_source", "received")})
+        declaration["topic"] = self._topic
+        return declaration
 
     def _ensure_ros(self):
         super()._ensure_ros()
@@ -98,19 +115,51 @@ class LocoStatePlugin(_JsonSensorPlugin):
             from std_msgs.msg import String
             self._display_publisher = self._node.create_publisher(String, self._display_topic, 1)
 
+    def _body_twist(self, raw):
+        twist = (raw.get("twist") or {}).get("twist") or {}
+        linear, angular = twist.get("linear") or {}, twist.get("angular") or {}
+
+        def finite(value):
+            return value if type(value) in (int, float) and math.isfinite(value) else None
+
+        vx, vy, wz = finite(linear.get("x")), finite(linear.get("y")), finite(angular.get("z"))
+        source_frame = self._ros_twist_frame if raw.get("source") == "ros-adapter" else "body"
+        yaw = None
+        if source_frame == "odom":
+            if ((raw.get("header") or {}).get("frame_id") != "odom" or
+                    raw.get("child_frame_id") != "base_link"):
+                raise ValueError("odom_unexpected_frames")
+            # Only the orientation from this exact wheel sample transforms its
+            # velocity. The asynchronous SLAM pose may have a different origin.
+            pose = (raw.get("pose") or {}).get("pose") or {}
+            yaw = planar_yaw(pose.get("orientation"))
+            if yaw is None:
+                raise ValueError("odom_invalid_orientation")
+            if vx is None or vy is None:
+                raise ValueError("odom_incomplete_planar_velocity")
+            c, s = math.cos(yaw), math.sin(yaw)
+            vx, vy = c*vx + s*vy, -s*vx + c*vy
+        return [vx, vy, None, None, None, wz], {
+            "input_frame": source_frame, "output_frame": "body", "odom_yaw_used_rad": yaw}
+
     def _read(self):
+        # Only the preview needs chassis status. Finish its occasional slow
+        # RPC before fetching the latest wheel sample from the ROS reader.
+        if time.monotonic() - self._chassis_at >= .5:
+            try:
+                self._chassis_status = self._worker.call("chassis.status")
+                self._chassis_error = None
+            except Exception as exc:
+                self._chassis_status = {}
+                self._chassis_error = type(exc).__name__
+            self._chassis_at = time.monotonic()
         raw = self._worker.call("chassis.odometry")
         stamp = raw.get("timestamp")
         if stamp is not None and stamp == self._source_stamp:
             return None
         if stamp is not None:
             self._source_stamp = stamp
-        twist = (raw.get("twist") or {}).get("twist") or {}
-        linear, angular = twist.get("linear") or {}, twist.get("angular") or {}
-        def finite(value):
-            return value if isinstance(value, (int, float)) and math.isfinite(value) else None
-        values = [finite(linear.get("x")), finite(linear.get("y")), None,
-                  None, None, finite(angular.get("z"))]
+        values, conversion = self._body_twist(raw)
         # A cached ROS sample must carry its original reader receipt. Older
         # synchronous (non-caching) adapters may only have read-completion time.
         if raw.get('source') == 'ros-adapter' and not isinstance(raw.get('timing'), dict):
@@ -123,7 +172,8 @@ class LocoStatePlugin(_JsonSensorPlugin):
             vendor_ms=source_ns // 1_000_000 if type(source_ns) is int else None,
             received_ms=receipt_ns // 1_000_000)
         sample = build_sample(stamp_ms=stamp_ms, twist=values, pose=raw.get("pose"),
-                              vendor={**raw, 'timing': timing, **provenance})
+                              vendor={**raw, 'timing': timing, **provenance,
+                                      "twist_conversion": conversion})
         # A separately received map pose may be absent/stale. Never relabel wheel
         # odometry as localization or inject map-frame position into body twist.
         localization = raw.get("localization") or {}
@@ -133,32 +183,20 @@ class LocoStatePlugin(_JsonSensorPlugin):
         frame = header.get("frame_id") or raw.get("frame_id") or "odom"
         position = (pose or {}).get("position")
         orientation = (pose or {}).get("orientation")
-        yaw = None
-        if orientation and all(finite(orientation.get(k)) is not None for k in ("x", "y", "z", "w")):
-            x, y, z, w = [orientation[k] for k in ("x", "y", "z", "w")]
-            if x*x+y*y+z*z+w*w > 0:
-                yaw = math.atan2(2*(w*z+x*y), 1-2*(y*y+z*z))
+        yaw = planar_yaw(orientation)
         pose_timing = source_timing(localization) if localized else timing
-        if time.monotonic()-self._chassis_at >= .5:
-            try:
-                self._chassis_status=self._worker.call('chassis.status')
-                self._chassis_error=None
-            except Exception as exc:
-                self._chassis_status={}
-                self._chassis_error=type(exc).__name__
-            self._chassis_at=time.monotonic()
+        self._check_odom_age(sample)
         self._display = {"timestamp_ms": pose_timing['stamp_ns'] // 1_000_000,
                          "timing": pose_timing, "odom_timing": timing, "frame_id": frame,
                          "pose_source": "slam" if localized else "odometry",
                          "localization_state": localization.get("source_state", "unavailable"),
+                         "twist_conversion": conversion,
+                         "odom_stamp_source": provenance["stamp_source"],
                          "position": position, "orientation": orientation,
                          "yaw_rad": yaw, "velocity_body_mps": {"x": values[0], "y": values[1]},
                          "yaw_rate_rad_s": values[5]}
         self._display.update(chassis_available=bool(self._chassis_status),chassis_error=self._chassis_error,
                              **{'chassis_'+k:v for k,v in self._chassis_status.items()})
-        # chassis.status may have blocked. Don't let a delayed snapshot become
-        # a fresh observation even for consumers that use their callback time.
-        self._check_odom_age(sample)
         return sample
 
     @staticmethod
@@ -171,23 +209,33 @@ class LocoStatePlugin(_JsonSensorPlugin):
                 or (first is not None and not 0 <= time.monotonic() - first <= .5)):
             raise ValueError('odom_stale_or_future')
 
-    def _make_message(self, payload):
+    def _publish_payload(self, payload):
         message = super()._make_message(payload)
+        self._check_odom_age(payload)
+        self._publisher.publish(message)
         if self._display_publisher is not None:
             self._display_publisher.publish(super()._make_message(display_fields(self._display)))
-        self._check_odom_age(payload)
-        return message
 
     def _state(self):
         out = super()._state()
         out["topic_out"] = self._topics()
         out["display"] = getattr(self, "_display", {})
-        out["odom_interface"] = build_interface(
-            provides=["vx", "vy", "wz"], rate_hz=self._hz,
-            pose_drift="unbounded", timing={
-                "stamp_source": (self._last.get('vendor') or {}).get('stamp_source', 'received')})
-        out['source_timing'] = ((self._last.get('vendor') or {}).get('timing') or {})
-        out["odom_interface"]["topic"] = self._topic
+        vendor = out['latest'].get('vendor') or {}
+        out['ros_twist_frame'] = self._ros_twist_frame
+        out['twist_conversion'] = vendor.get('twist_conversion')
+        out['source_timing'] = vendor.get('timing') or {}
+        if out["state"] == "running" and out["latest"]:
+            first = out["source_timing"].get("receipt_monotonic_s")
+            if first is not None:
+                out["age_s"] = time.monotonic() - first
+            try:
+                self._check_odom_age(out["latest"])
+            except ValueError as exc:
+                out.update(state="stale", message=str(exc))
+        out['odom_clock'] = {key: vendor.get(key) for key in ('stamp_source', 'stamp_reason')}
+        out['odom_clock'].update({key: out['source_timing'].get(key)
+                                  for key in ('clock_status', 'stamp_skew_ms')})
+        out["odom_interface"] = self._odom_interface(vendor)
         return out
 
 

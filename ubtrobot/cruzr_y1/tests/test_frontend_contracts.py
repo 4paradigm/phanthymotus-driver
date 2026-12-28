@@ -45,6 +45,7 @@ class FrontendContracts(unittest.TestCase):
         self.assertEqual('/test/state/laser_scan/points', outputs[0]['topic'])
         # Core reads this at startup, before the first scan. Do not transform twice.
         interface = card.dispatch('info', {})['scan_interface']
+        self.assertEqual(interface, card.get_tool()['scan_interface'])
         self.assertEqual('motus.scan/1', interface['schema'])
         self.assertEqual('base_link', interface['frame_id'])
         self.assertEqual(outputs[0]['topic'], interface['points_topic'])
@@ -168,7 +169,7 @@ class FrontendContracts(unittest.TestCase):
     def test_y1_config_masks_only_the_base_link_point_cloud(self):
         import yaml
         config = yaml.safe_load((Path(__file__).resolve().parents[1] / 'config.yaml').read_text())
-        # Three different bearings inside the square, then a box and a wall.
+        # Beam 184 at y=34.45 cm must now survive. Then two body hits, a box and a wall.
         returns = {184: .425, 254: .430, 744: .388, 1493: .835, 1800: 2.5}
         observe, scan = self.y1_laser(returns, self_filter_enabled=False)
         enabled, _ = self.y1_laser(returns, **config['plugins']['laser_scan'])
@@ -183,29 +184,115 @@ class FrontendContracts(unittest.TestCase):
                 self.assertEqual(scan['ranges'][index], native.ranges[index])
             info = card.dispatch('info', {})
             self.assertNotIn('self_filter_box', info['scan_interface'])
-            self.assertEqual(.35, info['self_filter_half_extent_m'])
+            self.assertEqual(.35, info['self_filter_half_length_m'])
+            self.assertEqual(.30, info['self_filter_half_width_m'])
+            self.assertEqual(.105, info['self_filter_corner_cut_m'])
             self.assertEqual(5, info['latest']['valid_points'])
-            self.assertEqual({'left': 2, 'right': 1}, info['latest']['self_filter']['candidates'])
+            self.assertEqual({'left': 1, 'right': 1}, info['latest']['self_filter']['candidates'])
             self.assertEqual(card is enabled, info['self_filter_enabled'])
             self.assertEqual(card is enabled, info['latest']['self_filter']['active'])
-            self.assertEqual(3 if card is enabled else 0, info['latest']['self_filter']['removed'])
-            self.assertEqual(2 if card is enabled else 5, info['latest']['published_points'])
+            self.assertEqual(2 if card is enabled else 0, info['latest']['self_filter']['removed'])
+            self.assertEqual(3 if card is enabled else 5, info['latest']['published_points'])
+        nearest = enabled.dispatch('info', {})['latest']['proximity']['nearest']
+        self.assertEqual(184, nearest['beam'])
+        self.assertAlmostEqual(.34454, nearest['y_m'], places=4)
         original = bytes(observe._points_publisher.publish.call_args.args[0].data)
         filtered = bytes(enabled._points_publisher.publish.call_args.args[0].data)
         self.assertEqual(struct.pack('<II', 16, 5), original[:8])
-        self.assertEqual(struct.pack('<II', 16, 2) + original[8 + 3*16:], filtered)
+        self.assertEqual(struct.pack('<II', 16, 3) + original[8:24] + original[8 + 3*16:], filtered)
 
-    def test_self_filter_includes_edges_and_corners_and_keeps_points_just_outside(self):
+    def test_self_filter_preserves_flanks_and_chamfered_corners(self):
         from laser_self_filter import LaserSelfFilter
         mask = LaserSelfFilter(True)
-        for x in (-.35, 0., .35):
-            for y in (-.35, 0., .35):
-                self.assertTrue(mask.omit(x, y), (x, y))
-        for side in (-.35001, .35001):
-            for other in (-.35, 0., .35):
-                self.assertFalse(mask.omit(side, other))
-                self.assertFalse(mask.omit(other, side))
-        self.assertEqual(9, mask.removed)
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                for x, y in ((.35, .1), (.2, .30), (.3, .2449)):
+                    self.assertTrue(mask.omit(x*sx, y*sy))
+                for x, y in ((.35001, 0), (0, .30001), (.3, .2451), (.35, .30), (.35, .35)):
+                    self.assertFalse(mask.omit(x*sx, y*sy))
+        self.assertEqual(12, mask.removed)
+
+    def test_navigation_published_before_preview_with_scan_edge_evidence(self):
+        card, scan = self.y1_laser({1999: .4, 0: 1.4, 974: .359, 1493: 1.}, self_filter_enabled=True)
+        scan['intensities'] = [None] * 2000
+        scan['intensities'][1999] = 12.
+        scan['odom_pair'] = dict(method='previous', before_ms=30.)
+        from telemetry import source_timing
+        scan['timing'] = source_timing(scan, receipt_monotonic_s=1.)
+        sends = Mock()
+        card._points_publisher, card._json_publisher = sends.cloud, sends.preview
+        with patch('device.time.monotonic', return_value=1.04):
+            card._publish(scan)
+            self.assertEqual(['cloud.publish', 'preview.publish'], [c[0] for c in sends.mock_calls])
+            info = card._state()['latest']
+        self.assertEqual(40., info['reader_to_cloud_ms'])
+        self.assertEqual(4, info['published_points'])
+        detail = {p['beam']: p for p in info['proximity']['isolated_returns']}
+        self.assertEqual({974, 1999}, set(detail))
+        self.assertEqual(1, detail[1999]['valid_neighbours'])
+        self.assertAlmostEqual(1.4, detail[1999]['farthest_neighbour_m'])
+        self.assertAlmostEqual(91., math.degrees(detail[1999]['ray_yaw_rad']), delta=.1)
+        self.assertEqual(12., detail[1999]['intensity'])
+        self.assertIsNone(detail[974]['intensity'])
+        raw = json.loads(sends.preview.publish.call_args.args[0].data)
+        self.assertEqual(info['proximity'], raw['proximity'])
+        self.assertEqual(scan['odom_pair'], raw['odom_pair'])
+        before = bytes(sends.cloud.publish.call_args.args[0].data)
+        with patch('device.time.monotonic', return_value=1.05):
+            card._publish(dict(scan, intensities=[1.]))
+        self.assertEqual(before, bytes(sends.cloud.publish.call_args.args[0].data))
+        self.assertIsNone(card._last['proximity']['isolated_returns'][-1]['intensity'])
+
+    def test_preview_failure_does_not_republish_cached_cloud(self):
+        card, scan = self.laser_card()
+        card._source_started = True
+        card._source_scan_key = None
+        card._worker.replies['lidar.latest'] = dict(sequence=3, scan=scan)
+        card._json_publisher.publish.side_effect = RuntimeError('preview unavailable')
+        with patch.object(card._stop_event, 'is_set', side_effect=[False, False, False, False, True]), \
+             patch.object(card._stop_event, 'wait'):
+            card._poll_loop()
+        card._points_publisher.publish.assert_called_once()
+        self.assertEqual('preview unavailable', card._last_error)
+
+    def test_original_reader_age_invalidates_unstamped_cloud(self):
+        from telemetry import source_timing
+        card, scan = self.laser_card()
+        scan['timing'] = source_timing(scan, receipt_monotonic_s=1.)
+        card._running = True
+        with patch('device.time.monotonic', return_value=1.50):
+            card._publish(scan)
+            self.assertEqual('running', card._state()['state'])
+        with patch('device.time.monotonic', return_value=1.61):
+            self.assertEqual('stale', card._state()['state'])
+            card._publish(scan)
+            self.assertEqual('lidar_scan_stale', card._state()['message'])
+        card._points_publisher.publish.assert_called_once()
+        self.assertEqual(2, card._json_publisher.publish.call_count)
+
+    def test_single_return_is_reported_immediately_even_without_a_neighbour(self):
+        card, scan = self.y1_laser({732: .475, 1493: .9}, self_filter_enabled=True)
+        scan['diagnostic_pose'] = [0., 0., 0.]
+        for _ in range(2):
+            card._publish(scan)
+            info = card.dispatch('info', {})['latest']
+            self.assertEqual(2, info['published_points'])
+            self.assertEqual([732], info['proximity']['isolated_beams'])
+            self.assertEqual(732, info['proximity']['nearest']['beam'])
+        self.assertEqual(0, info['proximity']['unmatched_count'])
+        card._publish(dict(scan, mount_to_base=None))
+        self.assertIsNone(card.dispatch('info', {})['latest']['proximity'])
+        card._publish(scan)
+        self.assertIsNone(card.dispatch('info', {})['latest']['proximity']['unmatched_count'])
+
+    def test_late_scan_cannot_restart_navi_clock_after_encoding(self):
+        card, scan = self.laser_card()
+        scan['scan_deadline'] = 10.
+        with patch('device.time.monotonic', side_effect=[9.999, 10.001, 10.002]):
+            card._publish(scan)
+        self.assertEqual('lidar_scan_stale', card.dispatch('info', {})['message'])
+        card._points_publisher.publish.assert_not_called()
+        card._json_publisher.publish.assert_called_once()
 
     def test_self_filter_uses_checked_mount_and_not_scan_range(self):
         card, scan = self.laser_card(self_filter_enabled=True)
@@ -275,10 +362,13 @@ class FrontendContracts(unittest.TestCase):
                                           'orientation': {'x': 0, 'y': 0, 'z': 1, 'w': 0}}}}
         card = LocoStatePlugin({}, 'test', MappingWorker({'chassis.odometry': odom}), None)
         self.assertEqual(['data/json', 'state/odom'], [p['format'] for p in card.get_tool()['topic_out']])
-        card._display_publisher = Mock()
+        sends = Mock()
+        card._publisher, card._display_publisher = sends.odom, sends.preview
         sample = card._read()
         with patch.dict(sys.modules, {'std_msgs.msg': Obj(String=Message)}):
-            msg = card._make_message(sample)
+            card._publish_payload(sample)
+        self.assertEqual(['odom.publish', 'preview.publish'], [c[0] for c in sends.mock_calls])
+        msg = card._publisher.publish.call_args.args[0]
         navi = json.loads(msg.data)
         display = json.loads(card._display_publisher.publish.call_args.args[0].data)
         self.assertEqual('motus.odom/1', navi['schema'])
