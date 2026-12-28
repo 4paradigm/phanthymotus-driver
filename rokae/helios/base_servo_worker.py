@@ -44,7 +44,16 @@ def request(channel, name):
     return json.loads(channel.recv(512))
 
 
-def drive(nav, channel, cancel, health, max_v, max_w):
+def measured(stats, key, call, *args):
+    started = time.monotonic()
+    try:
+        return call(*args)
+    finally:
+        elapsed = (time.monotonic() - started) * 1000
+        stats[key] = max(stats.get(key, 0), elapsed)
+
+
+def drive(nav, channel, cancel, health, max_v, max_w, stats, timeout_ms):
     """Pull exactly one expiring command per write. A dead parent cannot feed the base."""
     period = 1 / motion.RATE_HZ
     pull = "tick"
@@ -68,14 +77,23 @@ def drive(nav, channel, cancel, health, max_v, max_w):
             return "expired"
         if cancel.is_set():
             return "stopped"
-        if not nav.send_third_expected_speed(cmd):
+        if measured(stats, "write", nav.send_third_expected_speed, cmd) is not True:
             return "write_refused"
+        stats["writes"] += 1
+        # A late return must go straight to zero/release, never a catch-up write.
+        if stats["write"] >= timeout_ms:
+            return "write_timeout"
+        if time.monotonic() >= until:
+            return "expired"
         pull = "ack"
         cancel.wait(max(0, period - (time.monotonic() - began)))
     return "stopped"
 
 
-def run(nav, channel, cancel, health, max_v, max_w):
+def run(nav, channel, cancel, health, max_v, max_w, *, stats=None, timeout_ms=100):
+    if stats is None:
+        stats = {}
+    stats["writes"] = 0
     attempted = granted = uncertain = False
 
     def acquire():
@@ -87,7 +105,7 @@ def run(nav, channel, cancel, health, max_v, max_w):
         # Only an explicit refusal permits a wake retry. An exception may
         # follow a successful bind, so clean up on this client without driving.
         try:
-            reply = nav.set_third_speed_ctrl()
+            reply = measured(stats, "acquire", nav.set_third_speed_ctrl)
         except Exception:  # noqa: BLE001 - the vendor binding has no common RPC exception type
             reply = None
         if type(reply) is not bool:
@@ -105,20 +123,25 @@ def run(nav, channel, cancel, health, max_v, max_w):
     if not granted and not uncertain:
         # No grant and no lost reply. Do not brake another controller.
         return ("control_refused" if attempted else "not_admitted"), None, None
-    zeroed = released = False
     try:
-        reason = "acquire_error" if uncertain else drive(nav, channel, cancel, health, max_v, max_w)
-    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        reason = "acquire_error" if uncertain else drive(
+            nav, channel, cancel, health, max_v, max_w, stats, timeout_ms)
+    except Exception as exc:  # noqa: BLE001 - report SDK errors after attempting both stop calls
         reason = type(exc).__name__
     finally:
         try:
-            zeroed = bool(nav.send_third_expected_speed(motion.twist(nav, 0., 0., 0.)))
-        finally:
-            released = bool(nav.close_third_speed_ctrl())
+            zero = motion.twist(nav, 0., 0., 0.)
+            zeroed = measured(stats, "zero", nav.send_third_expected_speed, zero) is True
+        except Exception:  # noqa: BLE001 - preserve the independent release receipt
+            zeroed = None
+        try:
+            released = measured(stats, "release", nav.close_third_speed_ctrl) is True
+        except Exception:  # noqa: BLE001 - unknown is distinct from an explicit refusal
+            released = None
     return reason, zeroed, released
 
 
-def main(fd, host, port, max_v, max_w):
+def main(fd, host, port, max_v, max_w, timeout_ms):
     motion.LOG_NAME = "base_servo"
     channel = socket.socket(fileno=int(fd))
     channel.settimeout(0.1)
@@ -135,16 +158,22 @@ def main(fd, host, port, max_v, max_w):
 
     config = rpc.ClientConfig()
     config.ip, config.port = host, int(port)
-    config.connect_timeout_ms, config.call_timeout_ms = 1000, 100
+    # VMR exposes one client-wide timeout. Never give streaming writes the
+    # multi-second stop_only budget, or swap clients while holding control.
+    timeout_ms = int(timeout_ms)
+    if not 0 < timeout_ms <= 100:
+        raise ValueError("invalid live RPC budget")
+    config.connect_timeout_ms, config.call_timeout_ms = 3000, timeout_ms
     if not rpc.init_client(config) or not nav.has_nav_dev() or not exception.has_exception_dev():
-        return "sdk_unavailable", None, None, None
+        return "sdk_unavailable", None, None, None, {}
     health = Health(motion.carried_resting())
     exception.exception_state(health.observe)
     health.seen.wait(1)
-    result = run(nav, channel, cancel, health, float(max_v), float(max_w))
+    stats = {}
+    result = run(nav, channel, cancel, health, float(max_v), float(max_w), stats=stats, timeout_ms=timeout_ms)
     # Never pass a previous worker's notices on as a new observation.
     resting = health.faults.resting() if health.saw_level_zero else None
-    return (*result, resting)
+    return (*result, resting, stats)
 
 
 if __name__ == "__main__":
@@ -156,7 +185,7 @@ if __name__ == "__main__":
         outcome = main(*sys.argv[1:-1])
         data = json.dumps(outcome).encode()
         if len(data) > 512:  # Keep the stop evidence in a single small pipe write.
-            data = json.dumps((*outcome[:3], None)).encode()
+            data = json.dumps((*outcome[:3], None, outcome[4])).encode()
         os.write(int(sys.argv[-1]), data)
     except Exception as exc:  # noqa: BLE001 - never hang in SDK teardown
         print(type(exc).__name__, file=sys.stderr, flush=True)

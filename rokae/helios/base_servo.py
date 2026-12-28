@@ -9,6 +9,7 @@ import socket
 import subprocess
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from uuid import uuid4
 
@@ -40,6 +41,10 @@ COMMAND_CAP_MS = 2 * PERIOD_MS
 NAVI_FIELDS = {"schema", "source", "seq", "stamp_ms", "obs_stamp_ms", "ttl_ms",
                "priority", "mode", "dof", "values", "control_interface"}
 TOPIC = "/actucore/navi/cmd"
+# Parent supervision only, never a command lease. Allow one slow bind plus
+# wake backoff, then two calls (zero, close) and terminal pipe delivery.
+ADMIT_WAIT_S = 4
+CLEANUP_WAIT_S = 7
 RETRY_TIMEOUT_S = 25  # Same worker budget as relative_move's 15 s stop_only + 10 s grace.
 
 
@@ -49,15 +54,21 @@ def deployment(config):
     flag = os.environ.get("HELIOS_SERVO_MOTION_ENABLED")
     if flag:
         profile["servo_motion_enabled"] = flag == "1"
-    limits = {"servo_max_linear_m_s": float, "servo_max_angular_rad_s": float, "servo_max_obs_age_ms": int}
+    limits = {"servo_max_linear_m_s": float, "servo_max_angular_rad_s": float, "servo_max_obs_age_ms": int,
+              "servo_call_timeout_ms": int}
     for key, parse in limits.items():
         value = os.environ.get("HELIOS_" + key.upper())
         if value:
             profile[key] = parse(value)
     enabled = profile.get("servo_motion_enabled") is True
     if enabled and not limits.keys() <= profile.keys():
-        raise ValueError("real motion requires speed and observation limits")
-    return descriptor(profile), enabled
+        raise ValueError("real motion requires speed and timing limits")
+    timeout_ms = profile.get("servo_call_timeout_ms")
+    if timeout_ms is not None and (type(timeout_ms) is not int or not 0 < timeout_ms <= PERIOD_MS):
+        raise ValueError("SDK call timeout must fit in one Navi period")
+    if enabled and timeout_ms is None:
+        raise ValueError("missing SDK call timeout")
+    return descriptor(profile), enabled, timeout_ms
 
 
 def descriptor(config):
@@ -133,9 +144,11 @@ class HeliosBaseServo:
     def __init__(self, config, namespace, ros2, relative, odometry):
         self.config_error = None
         try:
-            self.raw, self.enabled = deployment(config)
+            self.raw, self.enabled, self.call_timeout_ms = deployment(config)
         except (ValueError, OverflowError):
-            self.config_error = (f"check servo speed limits and servo_max_obs_age_ms "
+            self.call_timeout_ms = None
+            self.config_error = (f"check servo speed limits, servo_call_timeout_ms (1..{PERIOD_MS}) "
+                                 f"and servo_max_obs_age_ms "
                                  f"({PERIOD_MS} < integer <= {OBS_CAP_MS}); real motion disabled")
             self.raw, self.enabled = descriptor({k: v for k, v in config.items() if not k.startswith("servo_")}), False
         self.host = config.get("odometry_sdk_host")
@@ -164,6 +177,7 @@ class HeliosBaseServo:
         self.last_seq = -1
 
     def _reset_stats(self):
+        self.sdk_peak_ms = {}
         self.received = self.accepted = self.rejected = self.dropped = 0
         self.peak_obs_age_ms = self.first_rejection = None
         self.obs_drops = 0
@@ -201,7 +215,7 @@ class HeliosBaseServo:
             self.closing = True
             self.dispatch("stop", {})
             thread = self.thread
-            timeout = RETRY_TIMEOUT_S + 15 if self.retry_id else 9
+            timeout = RETRY_TIMEOUT_S + 15 if self.retry_id else ADMIT_WAIT_S + CLEANUP_WAIT_S + 4
         if thread:
             thread.join(timeout=timeout)
         if (thread and thread.is_alive()) or self.confirmed is False:
@@ -220,6 +234,7 @@ class HeliosBaseServo:
                 "first_rejection": copy.copy(self.first_rejection),
                 "last": copy.copy(self.last), "output": list(self.output), "error": self.fault,
                 "acknowledged_writes": self.writes,
+                "servo_call_timeout_ms": self.call_timeout_ms, "sdk_peak_ms": self.sdk_peak_ms.copy(),
                 "stop_basis": self.stop_basis, "recovery_error": self.recovery_error,
                 "remaining_ms": max(0, int((self.deadline - time.monotonic()) * 1000)),
                 "zero_accepted": self.zeroed, "released": self.released, "stop_confirmed": self.confirmed}
@@ -234,11 +249,13 @@ class HeliosBaseServo:
         self.sub = self.node.create_subscription(
             String, self.topic, lambda msg: self._receive(msg.data, session), qos_profile_sensor_data)
 
-    def _detach(self):
+    def _detach(self, cleanup):
+        # Swap under the session lock. Executor teardown may wait on a
+        # callback taking that lock, so run it after unlocking (LIFO).
         if self.node is not None:
-            self.ros2.executor_core.remove_node(self.node)
-            self.node.destroy_node()
-            self.node = self.sub = None
+            cleanup.callback(self.node.destroy_node)
+            cleanup.callback(self.ros2.executor_core.remove_node, self.node)
+        self.node = self.sub = None
 
     def _hold(self):
         self.output = ZERO
@@ -464,7 +481,7 @@ class HeliosBaseServo:
     def dispatch(self, action, args):
         if action in ("recover", "retry_stop"):
             return self._recover(action, args)
-        with self.lock:
+        with ExitStack() as cleanup, self.lock:
             if action == "info":
                 return self._info()
             if action in ("pause", "stop"):
@@ -505,12 +522,12 @@ class HeliosBaseServo:
                         raise ValueError("dry_run must be boolean")
                 if not dry and (not self.enabled or args.get("confirm_motion") is not True):
                     raise ValueError(self.config_error or "requires a verified deployment and confirm_motion=true")
-                self._begin(topic, dry)
+                self._begin(topic, dry, cleanup)
                 return self._info()
             except (ValueError, TypeError, RuntimeError, ImportError, OSError) as exc:
                 return {"state": "error", "error": str(exc)}
 
-    def _begin(self, topic, dry):
+    def _begin(self, topic, dry, cleanup):
         session = threading.Event()
         self.resting = None if dry else self.relative.reserve_servo(session)
         previous = self.topic, self.dry, self.last_seq
@@ -536,7 +553,7 @@ class HeliosBaseServo:
             self.thread = None
             if not dry:
                 self.relative.release_servo(self.cancel)
-            self._detach()
+            self._detach(cleanup)
             raise
 
     def _run(self):
@@ -552,7 +569,7 @@ class HeliosBaseServo:
             with self.lock:
                 self.fault = "stop_unconfirmed" if self.confirmed is False else type(exc).__name__
         finally:
-            with self.lock:
+            with ExitStack() as cleanup, self.lock:
                 self.cancel.set()
                 self._hold()
                 if not self.dry and self.confirmed is not False:
@@ -561,7 +578,7 @@ class HeliosBaseServo:
                     self.state = "error"
                 else:
                     self.state = "idle" if self.want_idle else "paused"
-                self._detach()
+                self._detach(cleanup)
             if self.fault:
                 print(f"[base_servo] {self.fault} zero={self.zeroed} released={self.released} "
                       f"stop_confirmed={self.confirmed}", flush=True)
@@ -586,15 +603,22 @@ class HeliosBaseServo:
                 try:
                     fallback = self._exchange(parent, proc)
                 finally:
+                    parent.close()  # Never supply another command while draining the report pipe.
                     try:
-                        proc.wait(timeout=0.5)
+                        # Even if the packet exchange failed, keep the independent
+                        # report pipe open for the original client's release.
+                        code = proc.wait(timeout=CLEANUP_WAIT_S if self.confirmed is False else 0.5)
                     except subprocess.TimeoutExpired:
                         proc.kill()
-                        proc.wait()
+                        code = proc.wait()
                 os.set_blocking(result_r, False)
-                data = results.read(512)
+                data = results.read(512) if code == 0 else None
         with self.lock:
-            reason, zeroed, released, resting = json.loads(data) if data else (*fallback, None)
+            reason, zeroed, released, resting, stats = json.loads(data) if data else (*fallback, None, {})
+            # ACKs travel on the next pull. The final report also counts the
+            # last accepted write if the worker stopped before another pull.
+            self.writes = max(self.writes, stats.pop("writes", 0))
+            self.sdk_peak_ms = stats
             if reason == "not_admitted" and not self.cancel.is_set():
                 self.fault = "preflight_refused"
             self.cancel.set()
@@ -635,7 +659,8 @@ class HeliosBaseServo:
             args.extend(["stop_only", self.host, self.port, str(result_fd)])
             fds = (result_fd,)
         else:
-            args.extend([str(child.fileno()), self.host, self.port, str(caps[0]), str(caps[5]), str(result_fd)])
+            args.extend([str(child.fileno()), self.host, self.port, str(caps[0]), str(caps[5]),
+                         str(self.call_timeout_ms), str(result_fd)])
             fds = (child.fileno(), result_fd)
         return subprocess.Popen(args, pass_fds=fds, env={
             **os.environ, RESTING_ENV: json.dumps(self.resting if child is not None else None),
@@ -663,31 +688,37 @@ class HeliosBaseServo:
                 if proc.poll() is not None:
                     break
                 with self.lock:
-                    if self.state == "ready" and self.pending and not self.cancel.is_set():
+                    if self.state == "ready" and not self.cancel.is_set():
                         self._tick()
                 continue
             except OSError:
                 break
             if message not in (b"admit", b"tick", b"ack"):
                 break
+            # Feedback may take time. Stop must not queue behind it, and a
+            # failed read must still allow the worker to return both receipts.
+            try:
+                sample = None if self.cancel.is_set() else self.read()
+            except Exception:  # noqa: BLE001 - treat failed feedback as unavailable
+                sample = None
             with self.lock:
                 moving = False
                 if not self.cancel.is_set():
-                    sample = self.read()
                     if not fresh(sample, time.time() * 1000):
                         self.fault = "stale_feedback"
                         self.cancel.set()
                     else:
                         moving = any((*sample["velocity"][:2], sample["yaw_speed"]))
+                # Also check the first pull AFTER a slow grant, before ready.
+                if not self.cancel.is_set() and self.state == "loading":
+                    x, y = sample["position"][:2]
+                    yaw = sample["rpy"][2]
+                    anchor = anchor or (x, y, yaw)
+                    if (moving or math.hypot(x - anchor[0], y - anchor[1]) > AT_REST_M
+                            or abs(math.remainder(yaw - anchor[2], math.tau)) > AT_REST_RAD):
+                        self.fault = "stationary_feedback_required"
+                        self.cancel.set()
                 if message == b"admit":
-                    if not self.cancel.is_set():
-                        x, y = sample["position"][:2]
-                        yaw = sample["rpy"][2]
-                        anchor = anchor or (x, y, yaw)
-                        if (moving or math.hypot(x - anchor[0], y - anchor[1]) > AT_REST_M
-                                or abs(math.remainder(yaw - anchor[2], math.tau)) > AT_REST_RAD):
-                            self.fault = "stationary_feedback_required"
-                            self.cancel.set()
                     if not self.cancel.is_set():
                         self.confirmed = False  # A lost acquire reply is ambiguous.
                     packet = not self.cancel.is_set()
@@ -706,7 +737,12 @@ class HeliosBaseServo:
                     channel.send(json.dumps(packet).encode())
                 except OSError:
                     break  # Never resend. Read only the independent final report.
-                until = time.monotonic() + 1
+                if packet is None or packet is False:
+                    break  # No more commands. Wait for the independent stop report.
+                until = time.monotonic() + (ADMIT_WAIT_S if message == b"admit" else 1)
         if self.confirmed is None:
             return ("worker_startup_timeout" if proc.poll() is None else "worker_startup_failed"), None, None
+        with self.lock:
+            self.cancel.set()
+            self._hold()
         return "stop_unconfirmed", None, None

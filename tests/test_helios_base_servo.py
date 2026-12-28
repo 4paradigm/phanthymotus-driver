@@ -18,7 +18,7 @@ from rokae.helios.relative_move import HeliosRelativeMove
 
 DRIVER = Path(__file__).resolve().parents[1] / "rokae/helios"
 LIVE = {"servo_motion_enabled": True, "servo_max_linear_m_s": 0.1, "servo_max_angular_rad_s": 0.25,
-        "servo_max_obs_age_ms": 500}
+        "servo_max_obs_age_ms": 500, "servo_call_timeout_ms": 80}
 
 
 @pytest.fixture(autouse=True)
@@ -331,6 +331,26 @@ def test_irregular_parent_exit_stops_and_releases(monkeypatch):
     assert nav.calls == ["acquire", (.06, -.1), (0., 0.), "release"]
 
 
+@pytest.mark.parametrize("duration,remaining,expected", [(.001, .0005, "expired"), (.09, .18, "write_timeout")])
+def test_write_crossing_lease_is_distinct_from_sdk_timeout(clock, monkeypatch, duration, remaining, expected):
+    nav = Nav()
+    send = nav.send_third_expected_speed
+
+    def delayed(cmd):
+        if cmd.linear.x:
+            time.sleep(duration)
+        return send(cmd)
+
+    nav.send_third_expected_speed = delayed
+    packets = iter([True, [.04, 0., time.monotonic() + remaining, False]])
+    monkeypatch.setattr(worker, "request", lambda *_: next(packets))
+    stats = {}
+    result = worker.run(nav, None, threading.Event(), lambda: "ready", .1, .25, stats=stats, timeout_ms=80)
+    assert result == (expected, True, True)
+    assert stats["writes"] == 1 and stats["write"] == pytest.approx(duration * 1000)
+    assert nav.calls == ["acquire", (.04, 0.), (0., 0.), "release"]
+
+
 def test_no_replay_after_expiry_or_cancel_during_acquire(monkeypatch):
     monkeypatch.setattr(worker, "request", lambda _, k: True if k == "admit" else [.1, .2, 0., False])
     for cancelled in (True, False):
@@ -420,8 +440,7 @@ def test_ambiguous_reply_attempts_release_even_if_zero_raises(monkeypatch):
 
     nav.send_third_expected_speed = fail
     monkeypatch.setattr(worker, "request", lambda *_: True)
-    with pytest.raises(RuntimeError, match="zero RPC failed"):
-        worker.run(nav, None, threading.Event(), lambda: "ready", .1, .25)
+    assert worker.run(nav, None, threading.Event(), lambda: "ready", .1, .25) == ("acquire_error", None, True)
     assert nav.calls == ["zero", "release"]
 
 
@@ -486,7 +505,9 @@ def retry_stop(card, monkeypatch):
 @pytest.mark.parametrize("failure", ["none", "release", "stream", "feedback", "no_ack",
                                      "arrived", "unsettled", "denied", "late_reply", "late_no_ack",
                                      "wake", "cancel_wake", "drift_wake", "stale_wake", "timed_wake", "relative_wake",
-                                     "acquire_error", "acquire_timeout", "acquire_no_zero", "acquire_no_release"])
+                                     "acquire_error", "acquire_timeout", "acquire_no_zero", "acquire_no_release",
+                                     "slow_grant", "cancel_grant", "drift_grant", "slow_close", "slow_write",
+                                     "read_error", "cancel_read"])
 def test_sdk_process_with_fake_vendor_modules(tmp_path, monkeypatch, failure):
     """Exercise the shipped worker script, fd passing, stop and ownership, without a network."""
     import subprocess
@@ -511,7 +532,11 @@ def odom_state(cb):
 """)
     (tmp_path / "py_client_common.py").write_text("""
 class ClientConfig: pass
-def init_client(config): return True
+def init_client(config):
+    import sys
+    assert config.connect_timeout_ms == 3000
+    assert config.call_timeout_ms == (3000 if sys.argv[1] == "stop_only" else 80)
+    return True
 """)
     waking = failure.endswith("wake")
     (tmp_path / "exception.py").write_text(f"""
@@ -529,6 +554,7 @@ def exception_state(cb):
     threading.Thread(target=report,daemon=True).start()
 """)
     (tmp_path / "nav.py").write_text(f"""
+import time
 from types import SimpleNamespace
 Vector3 = Twist = SimpleNamespace
 def record(event):
@@ -539,14 +565,17 @@ def set_third_speed_ctrl():
     global attempts
     attempts += 1
     record("acquire")
+    if {failure.endswith('_grant')}: time.sleep(1.9 if {failure == 'slow_grant'} else .25)
     if {failure == 'acquire_timeout'}: raise TimeoutError
     if {failure.startswith('acquire_')}: raise RuntimeError
     return {failure != 'denied'} and attempts > {int(waking)}
 def send_third_expected_speed(cmd):
     record("drive" if cmd.linear.x or cmd.angular.z else "zero")
+    if {failure == 'slow_write'} and cmd.linear.x: time.sleep(.15)
     return {failure != 'acquire_no_zero'}
 def close_third_speed_ctrl():
     record("release")
+    if {failure == 'slow_close'}: time.sleep(1.9)
     if not attempts and {failure == 'no_ack'}: return True
     if {failure in ('no_ack', 'late_no_ack')}: raise RuntimeError("lost reply")
     return {failure not in ('release', 'acquire_no_release')}
@@ -573,6 +602,20 @@ def close_third_speed_ctrl():
     start = card.dispatch("start", {"dry_run": False, "confirm_motion": True})
     assert start["state"] == "loading"
     try:
+        if failure.endswith("_grant"):
+            wait_for(lambda: log.exists() and "acquire" in log.read_text())
+            if failure == "cancel_grant":
+                card.dispatch("stop", {})
+            elif failure == "drift_grant":
+                card.read = lambda: dict(sample(), position=[.02, 0, None])
+            else:
+                card._receive(frame(), card.cancel)
+            if failure != "slow_grant":
+                wait_for(lambda: not card.thread.is_alive())
+                assert log.read_text().splitlines() == ["acquire", "zero", "release"]
+                assert card.confirmed and not card.relative.busy()
+                assert card.fault == ("stationary_feedback_required" if failure == "drift_grant" else None)
+                return
         if waking:
             wait_for(lambda: log.exists() and "acquire" in log.read_text())
             card._receive(frame(100), card.cancel)
@@ -627,7 +670,38 @@ def close_third_speed_ctrl():
         time.sleep(.005)
         card._receive(frame(), card.cancel)
         wait_for(lambda: log.exists() and "drive" in log.read_text())
-        if failure == "feedback":
+        if failure == "slow_write":
+            wait_for(lambda: not card.thread.is_alive())
+            info = card.dispatch("info", {})
+            events = log.read_text().splitlines()
+            assert events.count("drive") == 1 and events[-2:] == ["zero", "release"]
+            assert info["error"] == "write_timeout" and info["stop_confirmed"]
+            assert info["acknowledged_writes"] == len(events) - 3
+            assert info["sdk_peak_ms"]["write"] >= 140
+            return
+        if failure == "read_error":
+            def fail_once():
+                card.read = sample
+                raise RuntimeError("feedback unavailable")
+
+            card.read = fail_once
+        elif failure == "cancel_read":
+            entered, resume = threading.Event(), threading.Event()
+
+            def blocked():
+                card.read = sample
+                entered.set()
+                resume.wait(1)
+                return sample()
+
+            card.read = blocked
+            assert entered.wait(1)
+            try:
+                assert card.dispatch("pause", {})["state"] == "stopping"
+                assert card.cancel.is_set()
+            finally:
+                resume.set()
+        elif failure == "feedback":
             card.read = lambda: dict(sample(), available=False)
         elif failure in ("late_reply", "late_no_ack"):
             def slow_once():
@@ -650,9 +724,12 @@ def close_third_speed_ctrl():
         wait_for(lambda: not card.thread.is_alive())
         assert log.read_text().splitlines()[-2:] == ["zero", "release"]
         info = card.dispatch("info", {})
+        if failure in ("slow_close", "slow_grant"):
+            assert info["stop_confirmed"] and not card.relative.busy()
+            assert info["sdk_peak_ms"]["release" if failure == "slow_close" else "acquire"] >= 1800
         if failure in ("release", "no_ack", "late_no_ack", "unsettled"):
             if failure == "late_no_ack":
-                assert info["zero_accepted"] is None and info["released"] is None
+                assert info["zero_accepted"] is True and info["released"] is None
             if failure == "unsettled":
                 assert info["released"] and info["zero_accepted"] and info["error"] == "stop_unconfirmed"
             assert info["stop_confirmed"] is False
@@ -693,7 +770,7 @@ def close_third_speed_ctrl():
             assert card.relative._servo_cancel is None
             if failure == "stream":
                 assert info["error"] == "command_expired"
-            elif failure == "feedback":
+            elif failure in ("feedback", "read_error"):
                 assert info["error"] == "stale_feedback"
             elif failure == "late_reply":
                 assert info["error"] == "TimeoutError" and info["state"] == "error"
@@ -780,6 +857,38 @@ def test_report_visible_as_one_snapshot_before_rest_check(monkeypatch):
     assert report["zero_accepted"] is report["released"] is True
     assert report["stop_basis"] == "released" and report["stop_confirmed"] is False
     assert card.state == "idle" and card.confirmed and not card.relative.busy()
+
+
+@pytest.mark.parametrize("failure", ["killed", "abnormal", "missing", "truncated"])
+def test_lost_live_report_never_clears_interlock(monkeypatch, failure):
+    import os
+    import subprocess
+
+    card = locked_servo()
+    card.cancel.clear()
+    card._reset()
+    card.state = "loading"
+    killed = []
+
+    def spawn(child, fd):
+        def wait(timeout=None):
+            if failure == "killed" and timeout is not None:
+                assert timeout == servo.CLEANUP_WAIT_S
+                raise subprocess.TimeoutExpired("worker", timeout)
+            return {"killed": -9, "abnormal": 1}.get(failure, 0)
+
+        report = json.dumps(["stopped", True, True, None, {}]).encode()
+        os.write(fd, {"missing": b"", "truncated": b"["}.get(failure, report))
+        return SimpleNamespace(wait=wait, kill=lambda: killed.append(True))
+
+    monkeypatch.setattr(servo, "stationary", lambda *a, **kw: True)
+    card._spawn = spawn
+    card._exchange = lambda *_: ("stop_unconfirmed", None, None)
+    card._run()
+    assert bool(killed) == (failure == "killed")
+    assert card.fault == "stop_unconfirmed" and card.confirmed is False and card.relative.busy()
+    assert card.zeroed is card.released is None
+    assert card.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
 
 
 def test_stop_during_start_never_acquires(monkeypatch):
@@ -1315,17 +1424,59 @@ def test_retry_thread_start_failure_preserves_interlock(monkeypatch):
         card.stop()
 
 
+@pytest.mark.parametrize("bad", [None, True, 0, -1, 1.5, 101, 3000])
+def test_sdk_timeout_is_explicit_and_bounded_by_navi_period(bad):
+    config = dict(LIVE, servo_call_timeout_ms=bad)
+    if bad is None:
+        del config["servo_call_timeout_ms"]
+    card = make(config)
+    assert not card.enabled and "servo_call_timeout_ms" in card.config_error
+    assert card.dispatch("start", {"dry_run": False, "confirm_motion": True})["state"] == "error"
+
+
+@pytest.mark.parametrize("raw", ["0", "80.5", "3000", "nan"])
+def test_bad_call_timeout_override_cannot_arm(monkeypatch, raw):
+    monkeypatch.setenv("HELIOS_SERVO_CALL_TIMEOUT_MS", raw)
+    assert not make(LIVE).enabled
+
+
+@pytest.mark.parametrize("startup_failure", [True, False])
+def test_ros_teardown_never_waits_for_callback_under_session_lock(startup_failure):
+    card = make()
+    detached = []
+
+    def remove(node):
+        callback = threading.Thread(target=card._receive, args=(frame(), card.cancel))
+        callback.start()
+        callback.join(.5)
+        detached.append(not callback.is_alive())
+
+    def subscribe(session):
+        card.node = SimpleNamespace(destroy_node=lambda: detached.append("destroyed"))
+        if startup_failure:
+            raise RuntimeError("failed to subscribe")
+
+    card.ros2 = SimpleNamespace(executor_core=SimpleNamespace(remove_node=remove))
+    card._subscribe = subscribe
+    reply = card.dispatch("start", {})
+    if startup_failure:
+        assert reply["state"] == "error"
+    card.stop()
+    assert detached == [True, "destroyed"] and card.node is None and not card.received
+
+
 def test_service_opt_in_requires_independent_session_confirmation(monkeypatch):
     service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["rokae-helios"]
     config = yaml.safe_load((DRIVER / "config.yaml").read_text())
     for key, value in (("MOTION_ENABLED", "1"), ("MAX_LINEAR_M_S", ".04"), ("MAX_ANGULAR_RAD_S", ".12"),
-                       ("MAX_OBS_AGE_MS", "420")):
+                       ("MAX_OBS_AGE_MS", "420"), ("CALL_TIMEOUT_MS", "80")):
         name = "HELIOS_SERVO_" + key
         assert name + "=${" + name + ":-}" in service["environment"]
         monkeypatch.setenv(name, value)
     card = make(config)
     info = card.dispatch("info", {})
     assert info["motion_enabled"] and info["dry_run"] and not info["config_error"]
+    assert info["servo_call_timeout_ms"] == 80
     assert info["control_interface"]["rate"]["max_obs_age_ms"] == 420
     assert info["control_interface"]["limits"]["upper"] == [.04, 0, 0, 0, 0, .12]
     assert "error" in card.dispatch("start", {"dry_run": False})
@@ -1340,6 +1491,7 @@ def test_partial_or_invalid_deployment_remains_disarmed(monkeypatch, bad):
     monkeypatch.setenv("HELIOS_SERVO_MAX_LINEAR_M_S", bad)
     monkeypatch.setenv("HELIOS_SERVO_MAX_ANGULAR_RAD_S", ".12")
     monkeypatch.setenv("HELIOS_SERVO_MAX_OBS_AGE_MS", "420")
+    monkeypatch.setenv("HELIOS_SERVO_CALL_TIMEOUT_MS", "80")
     card = make()
     assert not card.enabled and card.dispatch("info", {})["config_error"]
     assert "error" in card.dispatch("start", {"dry_run": False, "confirm_motion": True})

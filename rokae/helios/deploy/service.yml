@@ -100,11 +100,12 @@ rokae-helios:
     - HELIOS_CHASSIS_MOTION_ENABLED=${HELIOS_CHASSIS_MOTION_ENABLED:-}
     - HELIOS_CHASSIS_ALLOW_LATERAL=${HELIOS_CHASSIS_ALLOW_LATERAL:-}
     - HELIOS_BASE_DRIVE_CALIBRATION=${HELIOS_BASE_DRIVE_CALIBRATION:-}
-    # Navi requires a separate opt-in and both site-verified limits.
+    # Navi requires a separate opt-in and site-verified speed and timing limits.
     - HELIOS_SERVO_MOTION_ENABLED=${HELIOS_SERVO_MOTION_ENABLED:-}
     - HELIOS_SERVO_MAX_LINEAR_M_S=${HELIOS_SERVO_MAX_LINEAR_M_S:-}
     - HELIOS_SERVO_MAX_ANGULAR_RAD_S=${HELIOS_SERVO_MAX_ANGULAR_RAD_S:-}
     - HELIOS_SERVO_MAX_OBS_AGE_MS=${HELIOS_SERVO_MAX_OBS_AGE_MS:-}
+    - HELIOS_SERVO_CALL_TIMEOUT_MS=${HELIOS_SERVO_CALL_TIMEOUT_MS:-}
   logging:
     driver: local
     options:
@@ -112,7 +113,7 @@ rokae-helios:
       max-file: "3"
   # Shutdown confirms the arm is standing still: halt, up to 4 s of feedback
   # polling, then cancel and a queue check, each RPC capped at 6 s.
-  # Keep the original 30 s for arm shutdown. A concurrent servo retry can
+  # Service-wide, even when servo is off. Keep 30 s for arm shutdown. A retry can
   # need 40 s for stop_only, fresh feedback and ACP, plus 5 s scheduling slack.
   stop_grace_period: 75s
   restart: always
