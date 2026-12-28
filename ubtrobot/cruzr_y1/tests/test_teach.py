@@ -2,44 +2,79 @@
 import json
 import math
 import random
-import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-# The card takes a few things from the driver: two helpers of its shared runtime,
-# and the name of the lift joint. Neither is on this machine. Stands-in for them,
-# with the least they hold, are put in place before the card is imported.
-import types
-common = types.ModuleType('common')
-runtime = types.ModuleType('common.vendor_runtime')
-
-
-def action_schema(actions, properties):
-    props = {'action': {'type': 'string', 'enum': list(actions)}}
-    props.update(properties)
-    return {'type': 'object', 'properties': props, 'required': ['action'],
-            'x-action-params': {name: {'params': params, 'description': description}
-                                for name, (params, description) in actions.items()}}
-
-
-runtime.action_schema = action_schema
-runtime.tool = lambda name, kind, description, schema: {'name': name, 'type': kind, 'multiInstance': False,
-                                                        'description': description, 'inputSchema': schema}
-common.vendor_runtime = runtime
-contract = types.ModuleType('joint_contract')
-contract.LIFT_MODEL_NAME = 'prismatic_joint'
-sys.modules['common'] = common
-sys.modules['common.vendor_runtime'] = runtime
-sys.modules['joint_contract'] = contract
-
+from unittest.mock import Mock, patch
+from cards import MotionGate
+from canvas_lifecycle import CanvasCard
+from arm_collision import MARGIN_M
+from factory_ros import ARM_STATE_TOPIC, FactorySensors, arm_motor_sample
+from native_backend import NativeBackend
 import teach
-from teach import (MAX_STEP_DEG, Recorder, TeachCard, TeachError, TrajectoryStore, angles_between,
-                     skill, step_towards, turned_fully)
+from teach import Recorder, TeachCard, TeachError, TrajectoryStore, skill, step_towards
+
+
+class MotorTests(unittest.TestCase):
+    def frame(self, nano=0):
+        names = [joint.replace('_joint','_motor') for side in ('left','right') for joint in teach.ARM_JOINTS[side]]
+        items = [dict(name=n, id=i, control_mode=2, status=0, error_code=0)
+                 for i,n in enumerate(names+['prismatic_motor'],1)]
+        return {'header':{'stamp':{'sec':1777325905,'nanosec':nano}},'act_item':items[::-1]}
+
+    def test_bad_motor_id_mapping_and_missing_feedback_rejected(self):
+        for change in ({'id':2}, {'name':'L_wrist_pitch_motor'}, {'error_code':False}, {'control_mode':128}):
+            msg = self.frame()
+            msg['act_item'][-1].update(change)
+            with self.assertRaises(ValueError):
+                arm_motor_sample(msg)
+        msg = self.frame()
+        msg['act_item'].pop()
+        with self.assertRaises(ValueError):
+            arm_motor_sample(msg)
+
+    def test_diagnostic_preserves_transient_error_and_never_confirms_safety(self):
+        sensors = FactorySensors()
+        shared = sensors.readers[('joints','')] = Mock()
+        for gap in [0,200_000_000,50_000_000]:
+            ws = Mock()
+            first = self.frame()
+            first['act_item'][-1]['error_code'] = 7
+            ws.recv.side_effect = [json.dumps({'op':'publish','topic':ARM_STATE_TOPIC,'msg':m})
+                                   for m in (first,self.frame(gap))]
+            if gap == 50_000_000:
+                out = sensors.arm_diagnostics(Mock(return_value=ws))
+                self.assertEqual([1],out['previous_nonzero_error_ids'])
+                self.assertEqual([],out['nonzero_error_ids'])
+                self.assertEqual('R_wrist_pitch_motor',out['motors'][-1]['name'])
+                self.assertIsNone(out['estop'])
+                self.assertIsNone(out['fault'])
+                self.assertIsNone(out['lead_through'])
+            else:
+                with self.assertRaisesRegex(RuntimeError,'gap_or_duplicate'):
+                    sensors.arm_diagnostics(Mock(return_value=ws))
+            ws.close.assert_called_once()
+            self.assertEqual('subscribe',json.loads(ws.send.call_args.args[0])['op'])
+        shared.close.assert_not_called()
+
+
+class JointOwnerTests(unittest.TestCase):
+    def test_the_shared_stream_closes_only_after_its_last_owner_leaves(self):
+        for first, last in (('teach', 'default'), ('default', 'teach')):
+            with self.subTest(first=first), patch('factory_ros.Subscription') as subscription:
+                reader = subscription.return_value.start.return_value
+                backend = NativeBackend(Mock(), Mock(), FactorySensors())
+                for owner in ('default', 'teach', 'teach'):
+                    # The joints card names no owner.
+                    backend.call('joints.start', {} if owner == 'default' else {'owner': owner})
+                subscription.assert_called_once()
+                self.assertTrue(backend.call('joints.stop', {'owner': first})['deferred'])
+                reader.close.assert_not_called()
+                self.assertEqual('idle', backend.call('joints.stop', {'owner': last})['state'])
+                reader.close.assert_called_once()
 
 
 class FakeRobot:
@@ -87,6 +122,16 @@ class StoreTests(unittest.TestCase):
     def test_a_name_already_taken_is_not_taken_again(self):
         self.store.save(self.record())
         self.assertRaises(TeachError, self.store.check_new, 'pick')
+        self.assertRaises(TeachError, self.store.save, self.record(arms=('right',)))
+        self.assertEqual(self.record(), TrajectoryStore(self.root.name).load('pick'))
+
+    def test_failed_flush_does_not_publish_partial_data(self):
+        with patch('teach.os.fsync', side_effect=OSError('disk full')):
+            self.assertRaises(OSError, self.store.save, self.record())
+        self.assertFalse(self.store.exists('pick'))
+        self.assertEqual([], list(self.store.folder('pick').iterdir()))
+        self.store.save(self.record())
+        self.assertEqual(self.record(), self.store.load('pick'))
 
     def test_a_trajectory_that_is_not_there_is_said_so(self):
         self.assertRaises(TeachError, self.store.load, 'nope')
@@ -203,15 +248,6 @@ class HelperTests(unittest.TestCase):
         self.assertEqual({'actionId': 'lead_through_start_left_arm', 'args': {}, 'completionTimeoutMs': 30000},
                          skill('lead_through_start_left_arm'))
 
-    def test_how_far_each_joint_turned(self):
-        moved = angles_between({'left': [0.0, 10.0]}, {'left': [-5.0, 13.5]})
-        self.assertEqual({'left': [-5.0, 3.5]}, moved)
-
-    def test_whether_every_joint_turned_at_least_so_far(self):
-        self.assertTrue(turned_fully({'left': [-3.0, 4.0]}, 3.0))
-        self.assertFalse(turned_fully({'left': [-2.9, 4.0]}, 3.0))
-        self.assertFalse(turned_fully({'left': [-3.0, 4.0], 'right': [0.0]}, 3.0))
-
     def test_a_step_goes_towards_the_target_but_no_further_than_the_limit(self):
         current = {'left': [0.0, 70.0, 10.0]}
         target = {'left': [10.0, 20.0, -40.0]}
@@ -245,7 +281,14 @@ class FakeWorker:
             # Where the torso is when the robot is switched on.
             return {'position': 0.38}
         if method == 'joints.latest':
-            return {'states': [{'joint_id': joint, 'position': math.radians(value)} for joint, value in self.angles.items()]}
+            return {'timing': {'source_stamp_ns': time.monotonic_ns()}, 'transport': {'receive_age_s': 0},
+                    'states': [{'joint_id': joint, 'position': math.radians(value)} for joint, value in self.angles.items()]}
+        if method == 'battery.latest':
+            return {'available': True, 'soc_percent': 80, 'charging': False}
+        if method == 'estop.latest':
+            return {'estop': False, 'fault': False, 'coverage_complete': True}
+        if method == 'chassis.status':
+            return {'moving': False, 'mode': 'CHASSIS_MODE_AUTONOMOUS', 'fault':False, 'estop':False}
         if method == 'skills.start':
             name = params['instruction']['actionId']
             self.running[params['action_id']] = name
@@ -280,17 +323,13 @@ class FakeWorker:
 
 
 # The robot's own model, as the driver ships it.
-URDF = (Path(__file__).resolve().parent / 'cruzr_y1.urdf').read_text(encoding='utf-8')
+URDF = (Path(__file__).resolve().parents[1] / 'resource' / 'cruzr_y1.urdf').read_text(encoding='utf-8')
 
 
 def hanging(side):
-    """The angles of an arm hanging at the robot's side when it is switched on, in degrees.
-
-    As the robot reported them on 2026-12-24: the shoulder pitch at -75.6, the
-    shoulder roll at -7.5, and every other joint at 0.
-    """
-    by_name = dict(zip(teach.ARM_JOINTS[side], HANGING))
-    return {joint: by_name[joint] for joint in teach.ARM_JOINTS[side]}
+    """Rounded /mc/joint_states snapshot; only shoulder pitch changes sign."""
+    values = HANGING if side == 'left' else (-HANGING[0], *HANGING[1:])
+    return dict(zip(teach.ARM_JOINTS[side], values))
 
 
 HANGING = (-75.6, -7.5, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -303,16 +342,27 @@ class TeachCardTests(unittest.TestCase):
         self.addCleanup(self.root.cleanup)
         self.store = TrajectoryStore(self.root.name)
         self.worker = FakeWorker({**hanging('left'), **hanging('right')})
-        self.card = TeachCard({'urdf': URDF}, self.worker, store=self.store)
+        self.notify = Mock()
+        self.gate = MotionGate()
+        self.card = TeachCard({'urdf': URDF}, self.worker, self.gate, store=self.store, notify=self.notify)
         self.card.dispatch('start', {})
+        self.addCleanup(self.card.dispatch, 'stop', {})
+
+    def fake_playback(self):
+        def move(step, cancel):
+            self.assertFalse(cancel.is_set())
+            self.worker.call('skills.start', action_id='mock', instruction={'actionId':'move_components_json',
+                'args':{'component_names':[a+'_arm' for a in step],
+                        'goals':[[math.radians(v) for a in step for v in step[a]]]}})
+        self.card.robot.require_protected_playback = Mock()
+        self.card.robot.run_move = move
 
     def wait_for(self, ident, timeout=5):
         deadline = time.time() + timeout
         while time.time() < deadline:
             info = self.card.dispatch('info', {})
-            if not info.get('recording') and info['latest'].get('status') is not None or info['latest']:
-                if self.card.active is None:
-                    return info['latest']
+            if info['latest'].get('action_id') == ident:
+                return info['latest']
             time.sleep(0.02)
         self.fail('the action did not end')
 
@@ -325,14 +375,14 @@ class TeachCardTests(unittest.TestCase):
         return self.card.latest
 
     def test_the_card_offers_its_actions_and_takes_a_confirmation_for_those_that_change_the_arms(self):
-        definition = self.card.definition()
+        definition = CanvasCard(self.card).get_tool()
         schema = definition['inputSchema']
         actions = schema['x-action-params']
         for name in ('start_trajectory', 'stop_trajectory', 'play', 'stop_motion', 'delete_trajectory', 'list_trajectories', 'info'):
             self.assertIn(name, actions)
         self.assertEqual('error', self.card.dispatch('start_trajectory', {'name': 'pick'})['state'])
         self.assertEqual('error', self.card.dispatch('play', {'name': 'pick'})['state'])
-        self.assertEqual('confirm_motion=true is required for an action that changes the arms',
+        self.assertEqual('confirm_motion=true is required for physical motion',
                          self.card.dispatch('start_trajectory', {'name': 'pick'})['error'])
         self.assertEqual([], self.worker.tasks_asked_for())
 
@@ -347,7 +397,7 @@ class TeachCardTests(unittest.TestCase):
         self.assertEqual('error', self.card.dispatch('play', {'name': 'pick', 'confirm_motion': True})['state'])
         # The right arm was not asked for and is not kept.
         self.assertNotIn('lead_through_start_right_arm', self.worker.tasks_asked_for())
-        stopped = self.card.dispatch('stop_trajectory', {'confirm_motion': True})
+        stopped = self.card.dispatch('stop_trajectory', {})
         self.assertEqual('idle', stopped['state'], stopped)
         self.assertEqual('stopped_by_user', stopped['result']['recording']['end_reason'])
         self.assertEqual({}, self.card.dispatch('info', {})['held'])
@@ -357,6 +407,380 @@ class TeachCardTests(unittest.TestCase):
         self.start_recording('both', side='both')
         self.assertEqual({'left': 'lead_through', 'right': 'lead_through'}, self.card.dispatch('info', {})['held'])
         self.assertEqual(['lead_through_start_left_arm', 'lead_through_start_right_arm'], self.worker.tasks_asked_for())
+
+    def test_partial_start_rolls_back_and_retains_gate_if_cleanup_fails(self):
+        self.worker.fail_tasks = {'lead_through_start_right_arm', 'lead_through_stop_left_arm'}
+        result = self.start_recording(side='both')
+        self.assertIn('cleanup', result['result'])
+        self.assertIn('lead_through_stop_left_arm', self.worker.tasks_asked_for())
+        self.assertEqual({'left': 'lead_through'}, self.card.held)
+        with self.assertRaises(ValueError):
+            self.gate.claim('arm_gesture')
+        self.worker.fail_tasks.clear()
+        self.assertEqual('idle', self.card.dispatch('stop_motion', {})['state'])
+        self.assertIsNone(self.gate.owner)
+        self.assertFalse(self.store.exists('pick'))
+
+    def test_auto_end_releases_gate_and_leaves_shared_subscription_alive(self):
+        self.card = TeachCard({'data_dir':self.root.name, 'max_recording_s':.1}, self.worker,
+                              self.gate, urdf=URDF, notify=self.notify)
+        self.addCleanup(self.card.dispatch, 'stop', {})
+        started = self.start_recording()
+        self.assertEqual(self.gate.owner, started['action_id'])
+        self.assertEqual(.1, self.card.max_recording_s)
+        deadline = time.monotonic() + 3
+        while self.gate.owner and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertIsNone(self.gate.owner)
+        self.assertEqual('length_limit', self.store.load('pick')['end_reason'])
+        saved = self.store.load('pick')
+        self.assertEqual(round((saved['point_count']-1)*1000/saved['times_ms'][-1],2), saved['actual_hz'])
+        self.assertEqual('lead_through_stop_left_arm', self.worker.tasks_asked_for()[-1])
+        self.assertNotIn('joints.stop', [method for method, _ in self.worker.calls])
+        self.notify.assert_called_once_with(started['action_id'], 'completed', started['result'], 'teach')
+
+    def test_only_closing_the_card_gives_up_its_own_joint_subscription(self):
+        def stops():
+            return [params for method, params in self.worker.calls if method == 'joints.stop']
+        self.start_recording()
+        self.worker.fail_tasks = {'lead_through_stop_left_arm'}
+        self.assertEqual('error', self.card.dispatch('stop', {})['state'])
+        self.assertEqual([], stops())  # the next try still needs feedback
+        self.worker.fail_tasks = set()
+        self.assertEqual('idle', self.card.dispatch('stop_motion', {})['state'])
+        self.assertEqual([], stops())
+        self.assertEqual('idle', self.card.dispatch('stop', {})['state'])
+        self.assertEqual([{'owner': 'teach'}], stops())
+        self.assertEqual('idle', self.card.dispatch('stop', {})['state'])
+        self.assertEqual(1, len(stops()))
+
+    def test_late_end_of_recording_does_not_repeat_a_failed_stop(self):
+        resume, told = threading.Event(), threading.Event()
+        self.addCleanup(resume.set)
+        real = Recorder.__init__
+        def init(recorder, *args, **kw):
+            on_ended = kw['on_ended']
+            def late(record):
+                resume.wait(3)
+                on_ended(record)
+                told.set()
+            real(recorder, *args, **{**kw, 'on_ended': late})
+        with patch.object(Recorder, '__init__', init):
+            self.start_recording()
+        self.worker.fail_tasks = {'lead_through_stop_left_arm'}
+        self.assertEqual('error', self.card.dispatch('stop_motion', {})['state'])
+        resume.set()
+        self.assertTrue(told.wait(3))
+        self.assertIsNone(self.card.stopping)
+        self.assertEqual(1, self.worker.tasks_asked_for().count('lead_through_stop_left_arm'))
+        self.worker.fail_tasks = set()
+        self.assertEqual('idle', self.card.dispatch('stop_motion', {})['state'])
+        self.assertIsNone(self.gate.owner)
+
+    def test_stop_renews_a_subscription_lost_with_the_worker(self):
+        self.start_recording()
+        real = self.worker.call
+        state = {'subscribed': False, 'refuse': True}
+        def call(method, **kw):
+            if method == 'joints.start':
+                if state['refuse']:
+                    raise RuntimeError('worker_unavailable')
+                state['subscribed'] = True
+            if method == 'joints.latest' and not state['subscribed']:
+                raise RuntimeError('factory_subscription_not_started')
+            return real(method, **kw)
+        self.worker.call = call
+        # Without feedback the arm is still asked to leave lead-through, and stays kept.
+        self.assertEqual('error', self.card.dispatch('stop_motion', {})['state'])
+        self.assertIn('lead_through_stop_left_arm', self.worker.tasks_asked_for())
+        self.assertEqual({'left': 'settling'}, self.card.held)
+        self.assertIsNotNone(self.gate.owner)
+        state['refuse'] = False
+        self.assertEqual('idle', self.card.dispatch('stop_motion', {})['state'])
+        self.assertEqual({}, self.card.held)
+        self.assertIsNone(self.gate.owner)
+
+    def test_interrupt_hooks_end_the_action_and_leave_the_card_open(self):
+        card = CanvasCard(self.card)
+        card.dispatch('start', {})
+        hooks = card.get_tool()['inputSchema']['x-hooks']
+        self.assertEqual({'on_interrupt_motion', 'on_interrupt_all'}, set(hooks))
+        for number, hook in enumerate(hooks.values()):
+            self.start_recording('take%d' % number)
+            self.assertEqual('idle', card.dispatch(hook['action'], {})['state'])
+            self.assertTrue(card.started)
+            self.assertTrue(self.card.joints_started)
+            self.assertIsNone(self.gate.owner)
+
+    def test_driver_shutdown_waits_for_lead_through_to_end(self):
+        card = CanvasCard(self.card)
+        card.dispatch('start', {})
+        self.start_recording()
+        real = self.card.robot.run_task
+        def slow(task):
+            time.sleep(.3)
+            return real(task)
+        self.card.robot.run_task = slow
+        with patch.object(teach, 'STOP_REPLY_S', .01):
+            self.assertEqual('idle', card.stop()['state'])
+        self.assertEqual({}, self.card.held)
+        self.assertFalse(self.card.joints_started)
+        self.assertIsNone(self.gate.owner)
+
+    def test_lost_start_of_one_arm_is_settled_before_the_other_leaves_lead_through(self):
+        real = self.worker.call
+        def call(method, **kw):
+            out = real(method, **kw)
+            if method == 'skills.start' and kw['instruction']['actionId'] == 'lead_through_start_right_arm':
+                raise RuntimeError('worker_unavailable: TimeoutError')
+            return out
+        self.worker.call = call
+        ended = self.start_recording(side='both')
+        self.assertIn('task_start_failed:lead_through_start_right_arm', ended['result']['error'])
+        self.assertNotIn('cleanup', ended['result'])
+        order = [(m, p.get('instruction', {}).get('actionId')) for m, p in self.worker.calls if m in ('skills.start', 'skills.stop')]
+        self.assertEqual([('skills.start', 'lead_through_start_left_arm'), ('skills.start', 'lead_through_start_right_arm'),
+                          ('skills.stop', None), ('skills.start', 'lead_through_stop_left_arm'),
+                          ('skills.start', 'lead_through_stop_right_arm')], order)
+        self.assertEqual({}, self.card.held)
+        self.assertIsNone(self.gate.owner)
+
+    def test_lost_answers_do_not_stop_the_exit_from_lead_through(self):
+        self.start_recording()
+        real = self.worker.call
+        lost = {'skills.start', 'skills.status'}
+        def call(method, **kw):
+            out = real(method, **kw)
+            if method in lost:
+                lost.discard(method)
+                raise RuntimeError('worker_unavailable: TimeoutError')
+            return out
+        self.worker.call = call
+        self.assertEqual('idle', self.card.dispatch('stop_motion', {})['state'])
+        self.assertFalse(lost)
+        self.assertNotIn('skills.stop', [method for method, _ in self.worker.calls])
+        self.assertEqual(1, self.worker.tasks_asked_for().count('lead_through_stop_left_arm'))
+        self.assertIsNone(self.gate.owner)
+
+    def test_interrupted_task_is_not_taken_for_ended(self):
+        real = self.worker.call
+        def call(method, **kw):
+            out = real(method, **kw)
+            return {'state': 'interrupted'} if method == 'skills.status' else out
+        self.worker.call = call
+        with patch.object(teach, 'SETTLE_S', .2):
+            ended = self.start_recording()
+            self.assertIn('task_interrupted:lead_through_start_left_arm', ended['result']['error'])
+            self.assertEqual({'left': 'lead_through'}, self.card.held)
+            self.assertIsNotNone(self.gate.owner)
+            self.worker.call = real
+            self.assertEqual('idle', self.card.dispatch('stop_motion', {})['state'])
+
+    def test_failed_unsubscribe_is_reported_and_retried_without_holding_the_gate(self):
+        real = self.worker.call
+        def call(method, **kw):
+            if method == 'joints.stop':
+                raise RuntimeError('worker_unavailable')
+            return real(method, **kw)
+        self.worker.call = call
+        reply = self.card.dispatch('stop', {})
+        self.assertIn('joint_subscription_release_unconfirmed', reply['error'])
+        self.assertIsNone(self.gate.owner)
+        self.worker.call = real
+        self.assertEqual('idle', self.card.dispatch('stop', {})['state'])
+        self.assertFalse(self.card.joints_started)
+
+    def test_repeated_small_moves_cannot_creep_past_the_margin(self):
+        model = self.card.collision_model
+        def arms(elbow):
+            left = [math.radians(v) for v in (-60., 0., 0., elbow, 0., 0., 0.)]
+            right = [math.radians(v) for v in (60., 0., 0., 0., 0., 0., 0.)]
+            return {'left': left, 'right': right}
+        def closest(elbow):
+            return min(model.clearances(arms(elbow), .38).values())
+        elbow = 0.
+        while elbow > -110:
+            try:
+                model.check_path(arms(elbow), arms(elbow - .5), .38)
+            except ValueError:
+                break
+            elbow -= .5
+        self.assertGreaterEqual(closest(elbow), MARGIN_M)
+        self.assertLess(closest(elbow - .5), MARGIN_M)
+        inside = elbow - 1
+        with self.assertRaisesRegex(ValueError, 'already within 2 cm of .* and would get closer'):
+            model.check_path(arms(inside), arms(inside - .5), .38)
+        model.check_path(arms(inside), arms(elbow + 10), .38)  # the way out stays open
+
+    def test_held_gate_refuses_teach_before_worker_io(self):
+        self.gate.claim('lifting')
+        self.worker.calls.clear()
+        result = self.card.dispatch('start_trajectory', {'name':'demo','confirm_motion':True})
+        self.assertEqual('error', result['state'])
+        self.assertEqual('lifting', self.gate.owner)
+        self.assertFalse(self.worker.calls)
+
+    def test_stop_during_play_load_is_not_lost(self):
+        loading, resume = threading.Event(), threading.Event()
+        def load(name):
+            loading.set()
+            resume.wait(3)
+            return {'state':'recorded','arms':['left'],'points':[{'left':list(HANGING)}]*2,
+                    'joint_names':{'left':list(teach.ARM_JOINTS['left'])},'angle_unit':'deg',
+                    'times_ms':[0,50],'point_count':2}
+        self.card.store.load = load
+        self.fake_playback()
+        reply = self.card.dispatch('play', {'name':'demo','confirm_motion':True})
+        self.assertTrue(loading.wait(1))
+        with patch.object(teach, 'STOP_REPLY_S', .01):
+            stopped = self.card.dispatch('stop_motion', {})
+        self.assertTrue(stopped['stopping'])
+        self.assertEqual(self.gate.owner, reply['action_id'])
+        resume.set()
+        self.assertEqual('teach_cancelled', self.wait_for(reply['action_id'])['result']['error'])
+        self.assertEqual('idle', self.card.dispatch('stop_motion', {})['state'])
+        self.assertFalse(self.worker.moves_asked_for())
+        self.assertIsNone(self.gate.owner)
+
+    def test_slow_exit_returns_pending_then_finishes_once(self):
+        self.start_recording()
+        resume = threading.Event()
+        real = self.card.robot.run_task
+        def delayed(task):
+            resume.wait(3)
+            return real(task)
+        self.card.robot.run_task = delayed
+        with patch.object(teach, 'STOP_REPLY_S', .01):
+            for action in ('stop_trajectory', 'stop_motion'):
+                self.assertTrue(self.card.dispatch(action, {})['stopping'])
+                self.assertIsNotNone(self.gate.owner)
+        resume.set()
+        self.assertEqual('idle', self.card.dispatch('stop_motion', {})['state'])
+        self.assertEqual(1, self.worker.tasks_asked_for().count('lead_through_stop_left_arm'))
+        self.assertIsNone(self.gate.owner)
+
+    def test_low_battery_unknown_estop_and_old_feedback_refuse_motion(self):
+        real = self.worker.call
+        for key, value in [('battery.latest',{'available':True,'soc_percent':40}),
+                           ('estop.latest',{'estop':None,'fault':False}),
+                           ('joints.latest',{'timing':{'source_stamp_ns':1},'transport':{'receive_age_s':2}})]:
+            with self.subTest(key=key):
+                self.worker.call = lambda method, **kw: value if method == key else real(method, **kw)
+                self.assertEqual('error', self.start_recording()['status'])
+                self.assertFalse(self.worker.tasks_asked_for())
+                self.assertIsNone(self.gate.owner)
+
+    def test_feedback_loss_marks_incomplete_and_exits_traction(self):
+        self.start_recording()
+        real = self.worker.call
+        failed = threading.Event()
+        def call(method, **kw):
+            if method == 'joints.latest' and not failed.is_set():
+                failed.set()
+                raise RuntimeError('feedback_lost')
+            return real(method, **kw)
+        self.worker.call = call
+        self.assertTrue(failed.wait(1))
+        deadline = time.monotonic() + 2
+        while self.gate.owner and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertIsNone(self.gate.owner)
+        self.assertEqual('incomplete', self.store.load('pick')['state'])
+        self.assertIn('lead_through_stop_left_arm', self.worker.tasks_asked_for())
+
+    def test_charging_or_unknown_rejects_traction_even_at_full_charge(self):
+        real = self.worker.call
+        for flags in ({'charging':True}, {}, {'charging':None}, {'charging':0}):
+            with self.subTest(flags=flags):
+                def call(method, **kw):
+                    if method == 'battery.latest':
+                        return {'available':True, 'soc_percent':100, **flags}
+                    return real(method, **kw)
+                self.worker.call = call
+                result = self.start_recording()
+                self.assertEqual('charging_active_or_unknown', result['result']['error'])
+                self.assertFalse(self.worker.tasks_asked_for())
+                self.assertIsNone(self.gate.owner)
+
+    def test_charging_during_recording_requests_exit_and_marks_incomplete(self):
+        self.start_recording()
+        recorder = self.card.recorder
+        real = self.worker.call
+        def call(method, **kw):
+            if method == 'battery.latest':
+                return {'available':True,'soc_percent':99,'charging':True}
+            return real(method, **kw)
+        self.worker.call = call
+        self.assertTrue(recorder.ended.wait(3))
+        self.assertEqual('idle', self.card.dispatch('stop_motion', {})['state'])
+        saved = self.store.load('pick')
+        self.assertEqual('incomplete', saved['state'])
+        self.assertIn('charging_active_or_unknown', saved['end_reason'])
+        self.assertEqual(1, self.worker.tasks_asked_for().count('lead_through_stop_left_arm'))
+        self.assertIsNone(self.gate.owner)
+
+    def test_safety_loss_during_recording_exits_and_marks_incomplete(self):
+        real = self.worker.call
+        unsafe = threading.Event()
+        def call(method, **kw):
+            if method == 'estop.latest' and unsafe.is_set():
+                return {'coverage_complete': False, 'fault':None, 'estop':None}
+            return real(method, **kw)
+        self.worker.call = call
+        self.start_recording()
+        recorder = self.card.recorder
+        unsafe.set()
+        self.assertTrue(recorder.ended.wait(3))
+        self.assertEqual('idle', self.card.dispatch('stop_motion', {})['state'])
+        saved = self.store.load('pick')
+        self.assertEqual('incomplete', saved['state'])
+        self.assertIn('estop_or_fault_active_or_unknown', saved['end_reason'])
+        self.assertEqual(1, self.worker.tasks_asked_for().count('lead_through_stop_left_arm'))
+        self.assertIsNone(self.gate.owner)
+
+    def test_stalled_sample_requests_exit_before_rpc_returns(self):
+        real = self.worker.call
+        resume, exiting = threading.Event(), threading.Event()
+        def call(method, **kw):
+            if method == 'joints.latest' and threading.current_thread().name == 'cruzr-teach-record':
+                resume.wait(3)
+            if method == 'skills.start' and kw['instruction']['actionId'] == 'lead_through_stop_left_arm':
+                exiting.set()
+            return real(method, **kw)
+        self.worker.call = call
+        self.start_recording()
+        try:
+            self.assertTrue(exiting.wait(1))
+            self.assertIsNotNone(self.gate.owner)
+        finally:
+            resume.set()
+        self.assertEqual('idle', self.card.dispatch('stop_motion', {})['state'])
+        self.assertEqual('sampling_stalled', self.store.load('pick')['end_reason'])
+
+    def test_real_adapter_never_sends_unprotected_playback(self):
+        result = self.play_to([-75.6,-7.5,2.,0.,0.,0.,0.])
+        self.assertEqual('factory_protected_playback_unverified', result['result']['error'])
+        self.assertFalse(self.worker.tasks_asked_for())
+        self.assertEqual('ready', self.card.dispatch('delete_trajectory', {'name':'try'})['state'])
+
+    def test_invalid_late_point_and_start_offset_are_rejected_before_move(self):
+        self.fake_playback()
+        for reason in ('invalid_trajectory_time','start_pose_mismatch','joint_limit'):
+            if self.store.exists('bad'):
+                self.store.delete('bad')
+            first = list(HANGING)
+            last = list(HANGING)
+            if reason == 'start_pose_mismatch':
+                first[2] = 5
+            if reason == 'joint_limit':
+                last[-1] = 200
+            self.store.save({'name':'bad','arms':['left'],'state':'recorded','recorded_at':'2026',
+                             'angle_unit':'deg','joint_names':{'left':list(teach.ARM_JOINTS['left'])},
+                             'point_count':3,'times_ms':[0,50,50 if reason=='invalid_trajectory_time' else 100],
+                             'points':[{'left':first},{'left':[-75.6,-7.5,2.,0.,0.,0.,0.]},{'left':last}]})
+            reply = self.card.dispatch('play', {'name':'bad','confirm_motion':True})
+            self.assertIn(reason, self.wait_for(reply['action_id'])['result']['error'])
+            self.assertFalse(self.worker.moves_asked_for())
 
     def test_if_lead_through_cannot_begin_nothing_is_kept_and_nothing_is_recorded(self):
         self.worker.fail_tasks = {'lead_through_start_left_arm'}
@@ -387,6 +811,7 @@ class TeachCardTests(unittest.TestCase):
         self.assertIn('lead_through_stop_left_arm', self.worker.tasks_asked_for())
 
     def test_a_trajectory_is_played_back_through_its_points_and_the_arms_are_let_go_afterwards(self):
+        self.fake_playback()
         # A natural take: the arm hangs as the robot is switched on, and is led
         # so that the shoulder turns outwards, the other joints staying put.
         # Its way is clear, as the collision model itself says.
@@ -394,8 +819,9 @@ class TeachCardTests(unittest.TestCase):
         middle = [-75.6, -7.5, 45.0, 0.0, 0.0, 0.0, 0.0]
         end = [-75.6, -7.5, 90.0, 0.0, 0.0, 0.0, 0.0]
         self.store.save({'name': 'pick', 'arms': ['left'], 'state': 'recorded', 'end_reason': 'stopped_by_user',
-                         'recorded_at': '2026-12-24T15:00:00+0800', 'duration_s': 0.1, 'point_count': 3,
-                         'points': [{'left': start}, {'left': middle}, {'left': end}], 'times_ms': [0, 50, 100]})
+                         'angle_unit':'deg', 'joint_names':{'left':list(teach.ARM_JOINTS['left'])},
+                         'recorded_at': '2026-12-24T15:00:00+0800', 'duration_s': 0.25, 'point_count': 3,
+                         'points': [{'left': start}, {'left': middle}, {'left': end}], 'times_ms': [0, 125, 250]})
         self.worker.calls.clear()
         reply = self.card.dispatch('play', {'name': 'pick', 'speed': '1x', 'confirm_motion': True})
         self.assertEqual('running', reply['state'], reply)
@@ -423,17 +849,109 @@ class TeachCardTests(unittest.TestCase):
             previous = goal
 
     def play_to(self, left_goal, name='try'):
-        """Play a one-point trajectory that takes the left arm from hanging to these angles."""
+        """Use two 125 ms segments so collision cases stay within model speeds."""
+        middle = [(a+b)/2 for a,b in zip(HANGING, left_goal)]
         self.store.save({'name': name, 'arms': ['left'], 'state': 'recorded', 'end_reason': 'stopped_by_user',
-                         'recorded_at': '2026-12-24T15:00:00+0800', 'duration_s': 0.05, 'point_count': 2,
-                         'points': [{'left': [-75.6, -7.5, 0.0, 0.0, 0.0, 0.0, 0.0]}, {'left': list(left_goal)}],
-                         'times_ms': [0, 50]})
+                         'angle_unit':'deg', 'joint_names':{'left':list(teach.ARM_JOINTS['left'])},
+                         'recorded_at': '2026-12-24T15:00:00+0800', 'duration_s': 0.25, 'point_count': 3,
+                         'points': [{'left': list(HANGING)}, {'left': middle}, {'left': list(left_goal)}],
+                         'times_ms': [0, 125, 250]})
         self.worker.moves_asked_for() and self.worker.calls.clear()
-        self.card.dispatch('play', {'name': name, 'confirm_motion': True})
-        deadline = time.time() + 10
-        while self.card.active is not None and time.time() < deadline:
-            time.sleep(0.02)
-        return self.card.latest
+        reply = self.card.dispatch('play', {'name': name, 'confirm_motion': True})
+        return self.wait_for(reply['action_id'])
+
+    def test_inspection_uses_irregular_midpoints_and_never_touches_motion(self):
+        self.gate.claim('other')
+        self.card.cancel.set()
+        self.worker.calls.clear()
+        data = {'name':'turn', 'format_version':1, 'state':'recorded', 'recorded_at':'2026',
+                'arms':['right'], 'angle_unit':'deg', 'joint_names':{'right':list(teach.ARM_JOINTS['right'])},
+                'times_ms':[0,50,150], 'duration_s':.15, 'point_count':3,
+                'points':[{'right':[75.6,-7.5,0,0,0,0,q]} for q in (0,1,0)]}
+        self.store.save(data)
+        result = self.card.dispatch('inspect_trajectory', {'name':'turn','speed':'2x'})
+        report = result['report']
+        self.assertEqual('R_wrist_pitch_joint', report['peak_estimated_acceleration']['joint'])
+        self.assertAlmostEqual(math.radians(1600), report['peak_estimated_acceleration']['rad_s2'])
+        self.assertAlmostEqual(math.radians(40), report['peak_segment_velocity']['rad_s'])
+        self.assertEqual(.075, report['scaled_duration_s'])
+        self.assertFalse(report['motion_authorized'])
+        self.assertEqual('other', self.gate.owner)
+        self.assertFalse(self.worker.calls)
+
+    def take(self, name, points, side='left', **more):
+        return {'name':name, 'state':'recorded', 'recorded_at':'2026', 'arms':[side], 'angle_unit':'deg',
+                'joint_names':{side:list(teach.ARM_JOINTS[side])}, 'times_ms':[50*i for i in range(len(points))],
+                'point_count':len(points), 'points':[{side:p} for p in points], **more}
+
+    def test_recording_keeps_source_times_and_inspection_uses_them(self):
+        self.start_recording()
+        time.sleep(.2)
+        self.card.dispatch('stop_trajectory', {})
+        saved = self.store.load('pick')
+        self.assertEqual(len(saved['points']), len(saved['source_times_ms']))
+        self.assertEqual(0, saved['source_times_ms'][0])
+        report = self.card.dispatch('inspect_trajectory', {'name':'pick'})['report']
+        self.assertEqual('source_times', report['kinematics_basis'])
+        points = [[*HANGING[:6], q] for q in (0, 1, 2)]
+        self.store.save(self.take('uneven', points, source_times_ms=[0, 20, 100]))
+        report = self.card.dispatch('inspect_trajectory', {'name':'uneven'})['report']
+        self.assertAlmostEqual(math.radians(50), report['peak_segment_velocity']['rad_s'])
+        for name, bad in (('short', [0, 20]), ('back', [0, 20, 20]), ('late', [5, 20, 100]), ('gap', [0, 20, 200])):
+            self.store.save(self.take(name, points, source_times_ms=bad))
+            self.assertEqual('invalid_trajectory_source_time',
+                             self.card.dispatch('inspect_trajectory', {'name':name})['error'])
+
+    def test_wrist_coupling_is_checked_along_the_way_and_mirrored(self):
+        def ok(side, *wrist):
+            before, after = ([0.] * 5 + list(w) for w in wrist)
+            return teach.wrist_coupling_ok(side, before, after)
+        for roll, low, high in teach.WRIST_COUPLING:
+            for pitch, fine in ((low, True), (high, True), (low - .1, False), (high + .1, False)):
+                self.assertEqual(fine, ok('left', (roll, pitch), (roll, pitch)), (roll, pitch))
+                self.assertEqual(fine, ok('right', (roll, -pitch), (roll, -pitch)), (roll, pitch))
+        self.assertFalse(ok('left', (-17, 60), (-17, 60)))  # between rows the tighter one counts
+        self.assertFalse(ok('left', (15, 80), (35, 65)))  # both ends are fine, the way is not known to be
+        self.assertFalse(ok('left', (58, 0), (58, 0)))
+        points = [[*HANGING[:5], -40., q] for q in (33., 35.)]
+        self.store.save(self.take('wrist', points))
+        self.assertEqual('wrist_coupling_limit:left:point=1',
+                         self.card.dispatch('inspect_trajectory', {'name':'wrist'})['error'])
+
+    def test_inspection_rejects_inconsistent_metadata(self):
+        self.worker.calls.clear()
+        for key,value,error in [('format_version',2,'unsupported_trajectory_version'),
+                                ('duration_s',.5,'trajectory_duration_mismatch'),
+                                ('point_count',2.,'invalid_trajectory_shape')]:
+            self.store.save({'name':key, 'state':'recorded', 'recorded_at':'2026','arms':['left'],
+                             'angle_unit':'deg', 'joint_names':{'left':list(teach.ARM_JOINTS['left'])},
+                             'times_ms':[0,50],'point_count':2,'points':[{'left':list(HANGING)}]*2,key:value})
+            result = self.card.dispatch('inspect_trajectory', {'name':key})
+            self.assertEqual(error, result['error'])
+        self.assertFalse(self.worker.calls)
+
+    def test_velocity_rejection_precedes_worker_io_for_either_arm(self):
+        for side, speed, delta in [('left','0.25x',19), ('right','2x',10)]:
+            start = list(hanging(side).values())
+            end = start.copy()
+            end[0] += delta
+            self.store.save({'name':side,'recorded_at':'2026','arms':[side],'state':'recorded',
+                             'angle_unit':'deg','joint_names':{side:list(teach.ARM_JOINTS[side])},
+                             'point_count':2,'times_ms':[0,50],'points':[{side:start},{side:end}]})
+            self.worker.calls.clear()
+            reply = self.card.dispatch('play', {'name':side, 'speed':speed, 'confirm_motion':True})
+            error = self.wait_for(reply['action_id'])['result']['error']
+            self.assertEqual('joint_velocity_limit:'+teach.ARM_JOINTS[side][0]+':point=1',error)
+            self.assertFalse(self.worker.calls)
+
+    def test_invalid_urdf_speed_blocks_recording(self):
+        root = teach.ET.fromstring(URDF)
+        root.find("joint[@name='R_wrist_pitch_joint']/limit").set('velocity','nan')
+        card = TeachCard({}, self.worker, self.gate, store=self.store, notify=self.notify,
+                         urdf=teach.ET.tostring(root, encoding='unicode'))
+        with self.assertRaisesRegex(TeachError,'arm_urdf_velocity_invalid:R_wrist_pitch_joint'):
+            card._begin_recording({'name':'invalid'})
+        self.assertFalse(self.worker.tasks_asked_for())
 
     def test_a_move_that_would_bring_an_arm_against_the_body_is_not_made(self):
         # Found with the collision model itself: from hanging, turning the
@@ -441,11 +959,17 @@ class TeachCardTests(unittest.TestCase):
         # with the shoulder yaw at 90 and the elbow at -80 towards the column.
         for roll, yaw, elbow, part in ((40.0, 0.0, 0.0, 'torso'), (-7.5, 90.0, -80.0, 'column')):
             with self.subTest(roll=roll, yaw=yaw, elbow=elbow):
-                latest = self.play_to([-75.6, roll, yaw, elbow, 0.0, 0.0, 0.0])
+                latest = self.play_to([-75.6, roll, yaw, elbow, 0.0, 0.0, 0.0], name=part)
                 self.assertEqual('error', latest['status'], latest)
                 error = latest['result']['error']
-                self.assertTrue(error.startswith('move_not_made:self_collision:'), error)
-                self.assertIn(part, error)
+                if roll == 40:
+                    self.assertEqual('joint_limit:L_shoulder_roll_joint', error)
+                    # Test the collision geometry independently of the earlier limit rejection.
+                    with self.assertRaisesRegex(TeachError, 'self_collision:.*torso'):
+                        self.card._check_the_way(('left',), {'left': [-75.6, roll, yaw, elbow, 0., 0., 0.]})
+                else:
+                    self.assertTrue(error.startswith('move_not_made:self_collision:'), error)
+                    self.assertIn(part, error)
                 # The arm began hanging, where the recording began, so nothing was
                 # asked of the motion system at all: not a step was made towards
                 # the place that is not clear.
@@ -453,12 +977,13 @@ class TeachCardTests(unittest.TestCase):
                 self.assertEqual({}, self.card.dispatch('info', {})['held'])
 
     def test_a_way_that_is_clear_is_made(self):
+        self.fake_playback()
         latest = self.play_to([-75.6, -7.5, 90.0, 0.0, 0.0, 0.0, 0.0], name='clear')
         self.assertEqual('completed', latest['status'], latest)
         self.assertTrue(self.worker.moves_asked_for())
 
     def test_without_the_robot_model_no_arm_is_moved(self):
-        card = TeachCard({}, self.worker, store=self.store)
+        card = TeachCard({}, self.worker, self.gate, store=self.store, notify=self.notify)
         self.assertEqual('arm_urdf_unavailable', card.arm_model_error)
         self.store.save({'name': 'pick', 'arms': ['left'], 'state': 'recorded', 'end_reason': 'stopped_by_user',
                          'recorded_at': '2026-12-24T15:00:00+0800', 'duration_s': 0.05, 'point_count': 2,
@@ -495,18 +1020,12 @@ class TeachCardTests(unittest.TestCase):
         self.assertTrue(reply['error'].startswith('stop the recording'))
 
     def test_an_arm_that_does_not_come_to_the_recorded_angles_stops_the_playback(self):
-        self.store.save({'name': 'far', 'arms': ['left'], 'state': 'recorded', 'end_reason': 'stopped_by_user',
-                         'recorded_at': '2026-12-24T15:00:00+0800', 'duration_s': 0.1, 'point_count': 2,
-                         'points': [{'left': [-75.6] * 7}, {'left': [40.0] * 7}], 'times_ms': [0, 50]})
+        self.fake_playback()
         # The motion system answers that every move succeeded, yet the arms do not move:
         # the worker is told not to carry a move through. The card reads the angles
         # back and is not to be fobbed off with the answer alone.
         self.worker.still = True
-        reply = self.card.dispatch('play', {'name': 'far', 'confirm_motion': True})
-        self.assertEqual('running', reply['state'], reply)
-        deadline = time.time() + 20
-        while self.card.active is not None and time.time() < deadline:
-            time.sleep(0.02)
+        self.play_to([-75.6, -7.5, 2., 0., 0., 0., 0.], name='far')
         self.assertEqual('error', self.card.latest['status'])
         self.assertEqual('arms_did_not_reach_the_recorded_angles', self.card.latest['result']['error'])
         self.assertEqual({}, self.card.dispatch('info', {})['held'])

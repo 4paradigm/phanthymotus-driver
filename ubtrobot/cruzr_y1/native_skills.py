@@ -8,6 +8,11 @@ CATALOG = 'rosa.behavior.grpc.SkillCatalog'
 STORE = 'rosa.behavior.grpc.WorkflowStore'
 SCHEDULER = 'rosa.behavior.grpc.WorkflowScheduler'
 TERMINAL = ('succeeded', 'failed', 'stopped')
+# WorkflowState in protocol/firmware-0.10.json. An interrupted workflow waits to
+# be restored, so it has not ended.
+STATES = TERMINAL + ('pending', 'running', 'pausing', 'paused', 'restoring', 'resuming', 'stopping', 'interrupted')
+# The tasks that make an arm hold itself again after it was led by hand.
+LEAD_THROUGH_EXITS = ('lead_through_stop_left_arm', 'lead_through_stop_right_arm')
 
 
 class NativeSkills:
@@ -52,7 +57,13 @@ class NativeSkills:
             with self.lock:
                 if ident in self.jobs:
                     raise ValueError('invalid_or_duplicate_action_id')
-                if any(j['state'] not in TERMINAL for j in self.jobs.values()):
+                # An arm must not be left giving way because the outcome of some
+                # other task was lost. Its exit only waits for a submission in
+                # progress; assert_factory_idle below still has to find the
+                # factory scheduler empty. Everything else stays gated.
+                leaving = kind == 'Motion' and instruction.get('actionId') in LEAD_THROUGH_EXITS
+                if any(j['state'] == 'starting' if leaving else j['state'] not in TERMINAL
+                       for j in self.jobs.values()):
                     raise RuntimeError(
                         'workflow_active_or_outcome_unknown; an unknown start outcome keeps'
                         ' motion gated until the driver container is restarted')
@@ -74,12 +85,12 @@ class NativeSkills:
                     'spec': {'mode': 'WORKFLOW_MODE_SINGLE_SKILL', 'single_skill': {
                         'skill_ref': ref, 'preset_instruction': json.dumps(instruction, allow_nan=False)}}}})['ok']
                 with self.lock:
-                    job = {'action_id': ident, 'workflow_id': created['id'], 'skill': kind, 'state': 'unknown'}
+                    job = {'action_id': ident, 'workflow_id': created['id'], 'skill': kind, 'state': 'starting'}
                     self.jobs[ident] = job
                 # Save workflow before submission; do not retry a timed out start.
                 self.rpc.call('discovered', SCHEDULER, 'StartWorkflow', {'workflow_id': created['id']})
                 with self.lock:
-                    if self.jobs[ident]['state'] == 'unknown':
+                    if self.jobs[ident]['state'] == 'starting':
                         self.jobs[ident]['state'] = 'running'
                     return dict(self.jobs[ident])
             except Exception as exc:
@@ -98,6 +109,12 @@ class NativeSkills:
                             'state': state,
                             'error': str(exc),
                         }
+                else:
+                    # Only the scheduler's own refusal proves nothing was started.
+                    refused = isinstance(exc, FirmwareError) and exc.reason == 'start_workflow_error'
+                    with self.lock:
+                        if self.jobs[ident]['state'] == 'starting':
+                            self.jobs[ident].update(state='failed' if refused else 'unknown', error=str(exc))
                 raise
         with self.lock:
             if ident not in self.jobs:
@@ -118,7 +135,11 @@ class NativeSkills:
             if 'current' not in response:
                 raise RuntimeError('workflow_status_stale')
             status = response['current']
-            state = status['state'].removeprefix('WORKFLOW_STATE_').lower()
+            if status.get('workflow_id', job_snap['workflow_id']) != job_snap['workflow_id']:
+                raise RuntimeError('workflow_status_for_another_workflow')
+            state = str(status.get('state')).removeprefix('WORKFLOW_STATE_').lower()
+            if state not in STATES:
+                raise RuntimeError('workflow_state_unknown:' + state[:40])
             result = status.get('active_skill_status', {}).get('success_result') or status.get('failure')
             progress = status.get('active_skill_status', {}).get('progress')
             diagnostics = self.navigation_diagnostics() if job_snap['skill'] == 'Navigation' and state == 'failed' else None

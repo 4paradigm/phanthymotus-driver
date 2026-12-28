@@ -52,6 +52,8 @@ class NativeBackend:
         return await asyncio.to_thread(self.call, method, params)
 
     def call(self, method, params):
+        if method == 'arm.diagnostics':
+            return self.factory.arm_diagnostics()
         if method.startswith('chest_panel.'):
             return self._chest_panel(method, params)
         if method.startswith('spatial.'):
@@ -143,9 +145,9 @@ class NativeBackend:
             self._drive_active=False
             return {'accepted': True}
         if method == 'joints.start':
-            return self.factory.start()
+            return self.factory.start(owner=params.get('owner') or 'default')
         if method == 'joints.stop':
-            return self.factory.stop()
+            return self.factory.stop(owner=params.get('owner') or 'default')
         if method == 'joints.latest':
             return self.factory.read()
         if method.startswith('camera.'):
@@ -242,16 +244,22 @@ class NativeBackend:
         for side in ('left_arm','right_arm'):
             sources[side] = {'available':False,'estop':None,'fault':None,
                              'reason':'no_verified_arm_safety_source'}
+        return {**self._combine_safety(sources),
+                'trigger_sources':system.get('trigger_sources',[]) if system else [],
+                'timestamp_basis':'host_read_completion; sources_not_synchronized'}
+
+    @staticmethod
+    def _combine_safety(sources):
         complete = all(s['available'] for s in sources.values())
         active = any(s['estop'] is True for s in sources.values())
-        faults = [s['fault'] for s in sources.values()]
+        # EStopStatus has no fault field: the system source answers for the
+        # emergency stop only. Every other source must report its own fault.
+        faults = [s['fault'] for name,s in sources.items() if name != 'system']
         return {'estop':True if active else False if complete else None,
-                'fault':True if True in faults else False if all(v is False for v in faults) else None,
+                'fault':True if True in faults else False if faults and all(v is False for v in faults) else None,
                 'available':complete,'any_source_available':any(s['available'] for s in sources.values()),
                 'coverage_complete':complete,'sources':sources,
-                'trigger_sources':system.get('trigger_sources',[]) if system else [],
-                'unknown_sources':[name for name,s in sources.items() if not s['available']],
-                'timestamp_basis':'host_read_completion; sources_not_synchronized'}
+                'unknown_sources':[name for name,s in sources.items() if not s['available']]}
 
     def _camera_lock(self, camera):
         # Both eyes share one device's firmware lifecycle, but a slow front

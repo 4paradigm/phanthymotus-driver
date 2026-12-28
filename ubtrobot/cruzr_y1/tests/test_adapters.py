@@ -52,6 +52,16 @@ class AdapterTests(unittest.TestCase):
         self.assertIs(run(missing=True,system_active=True)['estop'],True)
         self.assertIs(run(missing=True,chassis_active=True)['estop'],True)
 
+    def test_fault_is_judged_by_the_sources_that_report_one(self):
+        from native_backend import NativeBackend
+        def combine(**faults):
+            sources = {name: {'available': True, 'estop': False, 'fault': fault} for name, fault in faults.items()}
+            return NativeBackend._combine_safety(sources)['fault']
+        self.assertIs(combine(system=None, chassis=False, left_arm=False), False)
+        self.assertIsNone(combine(system=None, chassis=False, left_arm=None))
+        self.assertIs(combine(system=None, chassis=None, left_arm=True), True)
+        self.assertIsNone(combine(system=None))
+
     def test_estop_all_feedback_errors_are_unknown_not_false(self):
         from unittest.mock import Mock
         from native_backend import NativeBackend

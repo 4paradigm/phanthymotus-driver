@@ -149,11 +149,82 @@ def joint_sample(message):
             'source': '/mc/joint_states', 'header': message.get('header'), 'timing': source_timing(message)}
 
 
+ARM_STATE_TOPIC = '/mc/avatar_hw/actuator_state'
+
+
+def arm_motor_sample(message):
+    """Raw Avatar-01 diagnostics only. No verified mapping to safety or traction."""
+    from arm_model import ALL_ARM_JOINTS
+    timing = source_timing(message)
+    if timing['source_stamp_ns'] is None:
+        raise ValueError('motor_stamp_missing')
+    items = message.get('act_item')
+    if not isinstance(items, list) or len(items) not in (14, 15):
+        raise ValueError('motor_coverage_invalid')
+    by_id = {}
+    for item in items:
+        ident = item.get('id') if isinstance(item, dict) else None
+        if type(ident) is not int or not 1 <= ident <= 15 or ident in by_id:
+            raise ValueError('motor_id_invalid')
+        by_id[ident] = item
+    if 15 in by_id and by_id[15].get('name') != 'prismatic_motor':
+        raise ValueError('unexpected_motor')
+    motors = []
+    for ident, joint in enumerate(ALL_ARM_JOINTS, 1):
+        item = by_id.get(ident, {})
+        if item.get('name') != joint.removesuffix('_joint') + '_motor':
+            raise ValueError(f'motor_mapping_mismatch:{ident}')
+        for key, low, high in [('status',0,65535), ('control_mode',-128,127), ('error_code',0,65535)]:
+            if type(item.get(key)) is not int or not low <= item[key] <= high:
+                raise ValueError(f'invalid_motor_field:{ident}:{key}')
+        motors.append({k:item[k] for k in ('id','name','status','control_mode','error_code')})
+    return {'timing':timing, 'source':ARM_STATE_TOPIC, 'motors':motors,
+            'nonzero_error_ids':[m['id'] for m in motors if m['error_code']],
+            'estop':None, 'fault':None, 'lead_through':None}
+
+
 class FactorySensors:
     def __init__(self, url='ws://192.168.1.112:9090'):
         self.url, self.lock, self.readers = url, threading.RLock(), {}
+        self.motor_query = threading.Lock()
+        self.joint_owners = set()
 
-    def start(self, camera_id=None, stream='color'):
+    def arm_diagnostics(self, connect=None):
+        """Bounded, dedicated read; never start or stop the shared joints stream."""
+        if connect is None:
+            from websocket import create_connection as connect
+        if not self.motor_query.acquire(blocking=False):
+            raise RuntimeError('motor_query_busy')
+        try:
+            ws = connect(self.url, timeout=1, http_proxy_host=None)
+            try:
+                ws.send(json.dumps({'op':'subscribe', 'topic':ARM_STATE_TOPIC,
+                                    'type':'mc_state_msgs/ActuatorState', 'queue_length':1, 'throttle_rate':50}))
+                deadline = time.monotonic() + 1
+                previous = None
+                while time.monotonic() < deadline:
+                    ws.settimeout(max(.001, deadline-time.monotonic()))
+                    raw = ws.recv()
+                    if len(raw) > 128*1024:
+                        raise ValueError('motor_frame_too_large')
+                    packet = json.loads(raw)
+                    if packet.get('op') != 'publish' or packet.get('topic') != ARM_STATE_TOPIC:
+                        continue
+                    sample = arm_motor_sample(packet['msg'])
+                    stamp = sample['timing']['source_stamp_ns']
+                    if previous is not None:
+                        gap = stamp - previous
+                        if not 0 < gap <= 150_000_000 or time.monotonic() - received > .15:
+                            raise RuntimeError('motor_feedback_gap_or_duplicate')
+                        return {**sample, 'source_gap_ms':gap/1e6, 'previous_nonzero_error_ids':errors}
+                    previous, received, errors = stamp, time.monotonic(), sample['nonzero_error_ids']
+                raise RuntimeError('motor_feedback_timeout')
+            finally:
+                ws.close(timeout=.2)
+        finally:
+            self.motor_query.release()
+
+    def start(self, camera_id=None, stream='color', owner='default'):
         key = (camera_id, stream) if camera_id else ('joints', '')
         with self.lock:
             if key not in self.readers:
@@ -166,6 +237,8 @@ class FactorySensors:
                 else:
                     reader = Subscription(self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], joint_sample, throttle_ms=33)
                 self.readers[key] = reader.start()
+            if not camera_id:
+                self.joint_owners.add(str(owner) if owner else 'default')
         return {'streams': [stream], 'read_only': True}
 
     def read(self, camera_id=None, stream='color'):
@@ -176,10 +249,17 @@ class FactorySensors:
             raise RuntimeError('factory_subscription_not_started')
         return reader.snapshot()
 
-    def stop(self, camera_id=None, stream='color'):
+    def stop(self, camera_id=None, stream='color', owner='default'):
         key = (camera_id, stream) if camera_id else ('joints', '')
         with self.lock:
+            if not camera_id:
+                self.joint_owners.discard(str(owner) if owner else 'default')
+                if self.joint_owners:
+                    return {'state': 'running', 'read_only': True, 'deferred': True,
+                            'owners': sorted(self.joint_owners)}
             reader = self.readers.pop(key, None)
+            if not camera_id:
+                self.joint_owners.clear()
         if reader:
             reader.close()
         return {'state': 'idle', 'read_only': True}
@@ -187,5 +267,6 @@ class FactorySensors:
     def close(self):
         with self.lock:
             readers, self.readers = list(self.readers.values()), {}
+            self.joint_owners.clear()
         for reader in readers:
             reader.close()

@@ -17,8 +17,13 @@ class FirmwareError(RuntimeError):
     failure where the request may still have arrived. Callers that gate motion
     must be able to tell the two apart, so the distinction is carried by the
     type and never by the message text. Subclasses ``RuntimeError`` so existing
-    handlers keep working.
+    handlers keep working. ``reason`` names the error's own reason field, such
+    as ``start_workflow_error`` or ``transport_error``, when it has one.
     """
+
+    def __init__(self, message, reason=None):
+        super().__init__(message)
+        self.reason = reason
 
 
 class FirmwareRpc:
@@ -85,7 +90,9 @@ class FirmwareRpc:
                 stream.cancel()
         for field in value.DESCRIPTOR.fields:
             if field.message_type and (field.name == 'error' or field.name.endswith('_error')) and value.HasField(field.name):
-                raise FirmwareError('firmware_error: ' + str(getattr(value,field.name))[:400])
+                error = getattr(value, field.name)
+                reason = error.WhichOneof('reason') if 'reason' in error.DESCRIPTOR.oneofs_by_name else None
+                raise FirmwareError('firmware_error: ' + str(error)[:400], reason)
         # Image bytes must not traverse protobuf JSON/base64 and then HTTP JSON.
         # Keep all other methods on the original dictionary contract.
         data = None

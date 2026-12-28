@@ -49,25 +49,6 @@ ARM_JOINT_FIELDS = (
     'wrist_roll',
     'wrist_pitch',
 )
-ARM_JOINT_DESCRIPTIONS = (
-    'Shoulder swing forward/back',
-    'Raise arm out to the side',
-    'Upper-arm twist',
-    'Elbow bend',
-    'Forearm twist',
-    'Wrist side-to-side',
-    'Wrist up/down',
-)
-# Zero pose and sign from the URDF joint axes, in symmetric coordinates.
-ARM_JOINT_REFERENCES = {
-    'shoulder_pitch': '-90 = arm hanging down, 0 = arm level forward, 90 = arm straight up. ',
-    'shoulder_roll': 'With the arm hanging, 0 = at the side, -90 = level out to the side. ',
-    'elbow_roll': '0 = straight, negative bends the forearm inward. ',
-}
-
-DEFAULT_HOLD_LIMIT_TOLERANCE_DEG = 0.5
-MOVE_COMPONENTS_ACTION = 'move_components_json'
-MOVE_TIMEOUT_MS = 35000
 
 
 def _rot_x(angle: float):
@@ -161,7 +142,7 @@ def derive_arm_mirror_signs(left_chain, right_chain) -> tuple[float, ...]:
 
 
 def parse_arm_urdf(
-    urdf_source: str | None,
+    urdf_source: str | None, *, velocity_limits: dict[str, float] | None = None,
 ) -> tuple[dict[str, tuple[float, float]], tuple[float, ...], ArmCollisionModel]:
     """Parse joint limits, mirror signs and the self-collision model from URDF XML.
 
@@ -185,6 +166,7 @@ def parse_arm_urdf(
         joints_by_name[name] = joint
 
     limits_rad: dict[str, tuple[float, float]] = {}
+    velocities = {}
     for name in ALL_ARM_JOINTS:
         elem = joints_by_name.get(name)
         if elem is None:
@@ -199,6 +181,10 @@ def parse_arm_urdf(
         if not math.isfinite(low) or not math.isfinite(high) or low >= high:
             raise ValueError(f'arm_urdf_limits_invalid:{name}')
         limits_rad[name] = (low, high)
+        velocity = float(limit.get('velocity', 'nan'))
+        if not math.isfinite(velocity) or velocity <= 0:
+            raise ValueError(f'arm_urdf_velocity_invalid:{name}')
+        velocities[name] = velocity
 
     lift = joints_by_name.get(LIFT_MODEL_NAME)
     if lift is None:
@@ -211,6 +197,7 @@ def parse_arm_urdf(
     model = ArmCollisionModel(
         {side: [joint[1:] for joint in chain] for side, chain in (('left', left_chain), ('right', right_chain))},
         lift_origin)
-    return limits_rad, derive_arm_mirror_signs(left_chain, right_chain), model
-
-
+    signs = derive_arm_mirror_signs(left_chain, right_chain)
+    if velocity_limits is not None:
+        velocity_limits.update(velocities)
+    return limits_rad, signs, model

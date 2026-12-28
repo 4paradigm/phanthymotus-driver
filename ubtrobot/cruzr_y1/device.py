@@ -163,7 +163,7 @@ def _acp_notify(action_id: str, status: str, result: dict, tool_name: str) -> No
         with opener.open(request, timeout=5):
             pass
     except Exception as exc:
-        print(f"[ACP] {tool_name} completion failed ({type(exc).__name__})", flush=True)
+        print(f"[ACP] {tool_name} completion failed for {action_id} ({type(exc).__name__})", flush=True)
 
 
 def _sensor_ack(snapshot: dict, state: str) -> dict:
@@ -1001,7 +1001,7 @@ def build_plugins(config: dict, namespace: str, ros2):
     if enabled('arm_gesture'):
         cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
     if enabled('teach'):
-        cards.append(TeachCard(plugins.get('teach', {}), worker, urdf=model.urdf))
+        cards.append(TeachCard(plugins['teach'], worker, gate, urdf=model.urdf))
     if enabled('camera'):
         cards.append(CameraCard(plugins.get('camera', {}), namespace, worker, ros2))
     for side in ('left','right'):

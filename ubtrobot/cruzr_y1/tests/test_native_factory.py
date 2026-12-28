@@ -145,6 +145,103 @@ class NativeFactoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             skills.call('skills.stop', {'action_id': 'operator-workflow'})
 
+    def motion_rpc(self, **replies):
+        """A scheduler whose answers can be replaced by method name; an exception is raised."""
+        ids = iter(range(1, 100))
+        def call(board, service, method, args=None):
+            reply = replies.get(method)
+            if callable(reply):
+                reply = reply(args)
+            if isinstance(reply, Exception):
+                raise reply
+            if reply is not None:
+                return reply
+            return {'ListSkills': {'ok': {'value': [{'package_id': 'atomic', 'metadata': {'skill_id': 'Motion'}}]}},
+                    'InFlightWorkflowStatus': {'current_none': {}},
+                    'CreateWorkflow': {'ok': {'id': 'w%d' % next(ids)}} if method == 'CreateWorkflow' else None,
+                    }.get(method) or {}
+        rpc = Mock()
+        rpc.call.side_effect = call
+        return rpc, replies
+
+    def ask(self, skills, ident, task):
+        return skills.call('skills.start', {'action_id': ident, 'skill': 'Motion', 'instruction': {'actionId': task}})
+
+    def test_lost_outcome_blocks_everything_but_leaving_lead_through(self):
+        for method in ('CreateWorkflow', 'StartWorkflow'):
+            with self.subTest(method=method):
+                rpc, replies = self.motion_rpc(**{method: TimeoutError('lost')})
+                skills = NativeSkills(rpc)
+                with self.assertRaises(TimeoutError):
+                    self.ask(skills, 'right', 'lead_through_start_right_arm')
+                self.assertEqual('unknown', skills.jobs['right']['state'])
+                del replies[method]
+                with self.assertRaisesRegex(RuntimeError, 'outcome_unknown'):
+                    self.ask(skills, 'other', 'lead_through_start_left_arm')
+                # The factory must still say that nothing is running.
+                for busy in ({'current': {'state': 'WORKFLOW_STATE_INTERRUPTED'}}, {'stale': {}}):
+                    replies['InFlightWorkflowStatus'] = busy
+                    with self.assertRaisesRegex(RuntimeError, 'factory_workflow_busy'):
+                        self.ask(skills, 'exit-' + next(iter(busy)), 'lead_through_stop_left_arm')
+                del replies['InFlightWorkflowStatus']
+                self.assertEqual('running', self.ask(skills, 'exit', 'lead_through_stop_left_arm')['state'])
+                self.assertEqual('unknown', skills.jobs['right']['state'])
+
+    def test_leaving_lead_through_waits_for_a_submission_in_progress(self):
+        seen = []
+        def start(args):
+            with self.assertRaisesRegex(RuntimeError, 'workflow_active'):
+                self.ask(skills, 'exit', 'lead_through_stop_left_arm')
+            seen.append(args)
+        rpc, _ = self.motion_rpc(StartWorkflow=start)
+        skills = NativeSkills(rpc)
+        self.ask(skills, 'one', 'lead_through_start_left_arm')
+        self.assertEqual(1, len(seen))
+
+    def test_only_the_schedulers_own_refusal_of_a_start_is_terminal(self):
+        for reason, state in (('start_workflow_error', 'failed'), ('transport_error', 'unknown'), (None, 'unknown')):
+            with self.subTest(reason=reason):
+                rpc, _ = self.motion_rpc(StartWorkflow=FirmwareError('firmware_error', reason))
+                skills = NativeSkills(rpc)
+                with self.assertRaises(FirmwareError):
+                    self.ask(skills, 'one', 'avatar/greetings')
+                self.assertEqual(state, skills.jobs['one']['state'])
+
+    def test_status_must_be_known_and_belong_to_the_workflow_asked_about(self):
+        rpc, replies = self.motion_rpc()
+        skills = NativeSkills(rpc)
+        self.ask(skills, 'one', 'avatar/greetings')
+        for status, error in (({'state': 'WORKFLOW_STATE_SUCCEEDED', 'workflow_id': 'w9'}, 'another_workflow'),
+                              ({'state': 11, 'workflow_id': 'w1'}, 'workflow_state_unknown:11')):
+            replies['ObserveWorkflowStatus'] = {'current': status}
+            with self.assertRaisesRegex(RuntimeError, error):
+                skills.call('skills.status', {'action_id': 'one'})
+            self.assertEqual('running', skills.jobs['one']['state'])
+        replies['ObserveWorkflowStatus'] = {'current': {'state': 'WORKFLOW_STATE_INTERRUPTED', 'workflow_id': 'w1'}}
+        self.assertEqual('interrupted', skills.call('skills.status', {'action_id': 'one'})['state'])
+        with self.assertRaisesRegex(RuntimeError, 'workflow_active'):
+            self.ask(skills, 'two', 'avatar/greetings')
+
+    def test_firmware_error_carries_its_reason_field(self):
+        try:
+            from firmware_rpc import FirmwareRpc
+            rpc = FirmwareRpc({'discovered': '127.0.0.1:1'})
+        except ImportError:
+            self.skipTest('grpc is not installed')
+        self.addCleanup(rpc.close)
+        name = 'rosa.behavior.grpc.WorkflowScheduler'
+        output = rpc.pool.FindServiceByName(name).methods_by_name['StartWorkflow'].output_type
+        for reason in ('start_workflow_error', 'transport_error'):
+            reply = rpc.factory.GetMessageClass(output)()
+            setattr(reply.error, reason, 1)
+            channel = Mock()
+            channel.unary_unary.return_value = lambda request, timeout: reply
+            rpc.channels['test'] = channel
+            with self.assertRaises(FirmwareError) as caught:
+                rpc.call('test', name, 'StartWorkflow', {'workflow_id': 'w1'})
+            self.assertEqual(reason, caught.exception.reason)
+        del rpc.channels['test']
+
     def test_canvas_stop_failure_keeps_admission_for_retry(self):
         original = Mock()
         original.dispatch.return_value = {'state': 'ready'}

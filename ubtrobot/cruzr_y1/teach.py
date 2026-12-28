@@ -11,10 +11,8 @@ that ends it. Both are tasks of the motion system, sent as the presets of
 asks for lead-through until it has confirmed that lead-through has ended,
 so that no other card can move an arm that is giving way.
 
-This card moves the joints itself: it reads them through the driver's joint
-telemetry, as the `joints` card does, and sends joint targets to the motion
-system in the form the motion system takes them. It does not go through the
-`arm_control` card.
+Hardware playback is blocked until a factory-protected, speed-bounded
+command is verified. Offline tests exercise the planner with a fake actuator.
 
 Before each move of a playback the arms are checked against the robot: on
 the way from where they are to where they are asked to go, no part of an
@@ -37,8 +35,8 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from arm_collision import MARGIN_M
-from arm_model import parse_arm_urdf
+from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
+from device import _motion_schema, _require_confirmation, _acp_notify
 from common.vendor_runtime import action_schema, tool
 
 NAME = 'teach'
@@ -49,28 +47,43 @@ LEAD_THROUGH = {
     'right': ('lead_through_start_right_arm', 'lead_through_stop_right_arm'),
 }
 # The joints of each arm, shoulder to wrist, as the robot names them.
-ARM_JOINTS = {
-    'left': ('L_shoulder_pitch_joint', 'L_shoulder_roll_joint', 'L_shoulder_yaw_joint', 'L_elbow_roll_joint',
-             'L_elbow_yaw_joint', 'L_wrist_roll_joint', 'L_wrist_pitch_joint'),
-    'right': ('R_shoulder_pitch_joint', 'R_shoulder_roll_joint', 'R_shoulder_yaw_joint', 'R_elbow_roll_joint',
-              'R_elbow_yaw_joint', 'R_wrist_roll_joint', 'R_wrist_pitch_joint'),
-}
+ARM_JOINTS = {'left': LEFT_ARM_JOINTS, 'right': RIGHT_ARM_JOINTS}
 # How often the angles of the arms are written down while they are led.
 SAMPLE_MS = 50
 # A recording is this long at most, and ends by itself there.
 MAX_RECORDING_S = 500
 # How long to wait for the motion system to say a task has ended, for the
-# tasks that begin and end lead-through. They end at once on the robot.
+# tasks that begin and end lead-through. Estimated; no Y1 teach measurements yet.
 TASK_TIMEOUT_S = 30
-# How long to wait for a move to its target, as the arm_control card does.
-MOVE_TIMEOUT_MS = 35000
+# How long to look for the outcome of a task after an answer was lost or it was
+# asked to stop. Estimated: the worker's own calls take up to 3 s each.
+SETTLE_S = 10
+# Planner estimates only, not verified physical safety limits.
 # No joint is turned more than this at a time on the way to a target.
 MAX_STEP_DEG = 30.0
 # How far a joint may be from its target for the arm to count as there.
 TOLERANCE_DEG = 0.5
-# How long to wait for the arms to come to rest after lead-through is asked
-# to end. It is to be found on the robot how the arms then behave.
-SETTLE_TIMEOUT_S = 10
+# Estimated feedback budgets, pending measurements on this hardware revision.
+MAX_GAP_MS = 3 * SAMPLE_MS
+STOP_REPLY_S = 1.0
+# How long the driver's own shutdown waits for lead-through to end. Docker kills
+# the container 10 s after asking it to stop, and other cards stop after this one.
+# Estimated: how long the exit takes on this robot has not been measured.
+SHUTDOWN_WAIT_S = 6.0
+# Provisional watchdog budgets, not measured stop times. Safety RPCs run
+# independently of the 20 Hz sampler; neither may silently stall the other.
+SAFETY_POLL_S = 0.25
+SAFETY_MAX_AGE_S = 1.0
+# Wrist roll (J6) against the wrist pitch (J7) range it leaves, in degrees, left
+# arm: left_j67_coupling in /etc/robot/motion-dc/joint_limits.toml of this Y1,
+# read 2026-12-24. The right arm's table is the same with the pitch negated.
+# The factory planner enforces such a coupling; that it uses these very rows is
+# not proved, so this check adds to the factory's and does not replace it.
+WRIST_COUPLING = (
+    (-57, -36, 26), (-55, -37, 27), (-50, -40, 29), (-45, -45, 31), (-40, -49, 34), (-35, -55, 36),
+    (-30, -61, 40), (-25, -68, 44), (-20, -77, 49), (-15, -86, 84), (-10, -84, 84), (-5, -84, 84),
+    (5, -84, 84), (10, -84, 84), (15, -84, 84), (20, -77, 84), (25, -69, 83), (30, -62, 73),
+    (35, -55, 65), (40, -50, 57), (45, -45, 51), (50, -41, 46), (55, -37, 41), (57, -35, 39))
 # Playback speeds, as a share of the speed of the recording.
 SPEEDS = ('0.25x', '0.5x', '1x', '2x')
 # A trajectory is kept under a name made of these.
@@ -88,12 +101,15 @@ class TrajectoryStore:
 
     @staticmethod
     def check_name(name):
-        if not isinstance(name, str) or not NAME_PATTERN.match(name):
+        if not isinstance(name, str) or not NAME_PATTERN.fullmatch(name):
             raise TeachError('name must be 1 to 40 letters, digits, - or _, and begin with a letter or a digit')
         return name
 
     def folder(self, name):
-        return self.root / self.check_name(name)
+        folder = self.root / self.check_name(name)
+        if folder.is_symlink():
+            raise TeachError('invalid_trajectory_folder')
+        return folder
 
     def exists(self, name):
         return (self.folder(name) / 'trajectory.json').exists()
@@ -105,24 +121,44 @@ class TrajectoryStore:
     def save(self, record):
         folder = self.folder(record['name'])
         folder.mkdir(parents=True, exist_ok=True)
-        # Written to a temporary file first, and moved into place: a file half
-        # written is not read as a trajectory.
-        temporary = folder / 'trajectory.json.part'
-        temporary.write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
-        temporary.replace(folder / 'trajectory.json')
+        # Publish without overwriting another writer's recording. A failed
+        # flush must not leave a readable, partially written trajectory.
+        temporary = folder / (uuid4().hex + '.part')
+        try:
+            with temporary.open('x', encoding='utf-8') as stream:
+                json.dump(record, stream, ensure_ascii=False, allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(temporary, folder / 'trajectory.json')
+            except FileExistsError as exc:
+                raise TeachError('a trajectory of this name already exists:' + record['name']) from exc
+        finally:
+            temporary.unlink(missing_ok=True)
+        for directory in (folder, self.root):
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
     def load(self, name):
         path = self.folder(name) / 'trajectory.json'
+        if path.is_symlink():
+            raise TeachError('invalid_trajectory_file')
         if not path.exists():
             raise TeachError('no trajectory of this name:' + name)
-        return json.loads(path.read_text(encoding='utf-8'))
+        record = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(record, dict) or record.get('name') != name or not isinstance(record.get('recorded_at'), str):
+            raise TeachError('invalid_trajectory_metadata')
+        return record
 
     def list(self):
         found = []
         for path in sorted(self.root.glob('*/trajectory.json')) if self.root.exists() else ():
             try:
-                record = json.loads(path.read_text(encoding='utf-8'))
-            except ValueError:
+                record = self.load(path.parent.name)
+            except (ValueError, TeachError, OSError):
                 continue
             found.append(summary(record))
         # Newest first.
@@ -130,15 +166,16 @@ class TrajectoryStore:
 
     def delete(self, name):
         record = self.load(name)
-        for path in self.folder(name).iterdir():
-            path.unlink()
-        self.folder(name).rmdir()
+        folder = self.folder(name)
+        (folder / 'trajectory.json').unlink()
+        if not any(folder.iterdir()):
+            folder.rmdir()
         return record
 
 def summary(record):
     """What is listed for a trajectory, without its points."""
     return {key: record[key] for key in ('name', 'state', 'end_reason', 'recorded_at', 'duration_s', 'point_count',
-                                         'arms') if key in record}
+                                         'arms', 'actual_hz', 'max_gap_ms') if key in record}
 
 def skill(skill_name, timeout_s=TASK_TIMEOUT_S):
     """The instruction that runs one task of the motion system, by its name there."""
@@ -154,10 +191,28 @@ class Robot:
         self.worker = worker
 
     def start_reading_joints(self):
-        self.worker.call('joints.start')
+        self.worker.call('joints.start', owner=NAME)
 
     def stop_reading_joints(self):
-        self.worker.call('joints.stop')
+        self.worker.call('joints.stop', owner=NAME)
+
+    def check_safety(self):
+        power = self.worker.call('battery.latest')
+        level = power.get('soc_percent')
+        if power.get('available') is not True or type(level) not in (int, float) or not 40 < level <= 100:
+            raise TeachError('battery_unavailable_or_not_above_40_percent')
+        # PowerManager reports current charging activity, not physical docking.
+        # False at full charge is not proof that the robot is disconnected.
+        if power.get('charging') is not False:
+            raise TeachError('charging_active_or_unknown')
+        status = self.worker.call('estop.latest')
+        if (status.get('coverage_complete') is not True or status.get('estop') is not False
+                or status.get('fault') is not False):
+            raise TeachError('estop_or_fault_active_or_unknown')
+        chassis = self.worker.call('chassis.status')
+        if (chassis.get('moving') is not False or chassis.get('mode') != 'CHASSIS_MODE_AUTONOMOUS'
+                or chassis.get('estop') is not False or chassis.get('fault') is not False):
+            raise TeachError('chassis_not_stationary_autonomous')
 
     def arm_angles(self, arms):
         """The angles of the given arms, in degrees, each as a list of seven, shoulder to wrist.
@@ -166,6 +221,11 @@ class Robot:
         is not a recording of where the arm was.
         """
         raw = self.worker.call('joints.latest')
+        stamp = (raw.get('timing') or {}).get('source_stamp_ns') if isinstance(raw, dict) else None
+        age = (raw.get('transport') or {}).get('receive_age_s') if isinstance(raw, dict) else None
+        if type(stamp) is not int or stamp <= 0 or type(age) not in (int, float) or not 0 <= age <= MAX_GAP_MS / 1000:
+            raise TeachError('joint_feedback_stale_or_unknown')
+        self.stamp = stamp
         states = raw.get('states') if isinstance(raw, dict) else None
         if not isinstance(states, list):
             raise TeachError('joint_angles_unavailable')
@@ -190,50 +250,85 @@ class Robot:
             raise TeachError('torso_position_unavailable')
         return float(position)
 
-    def run_move(self, angles):
-        """Turn the arms to these angles, in degrees, and wait for the move to end.
+    def require_protected_playback(self):
+        # mode 1 omits factory collision protection. Never substitute an unverified mode.
+        raise TeachError('factory_protected_playback_unverified')
 
-        Sent as one task of the motion system, in the form the arm_control card
-        sends it. That card sends its tasks through the same way; this is the
-        card sending them itself, which has yet to be tried on the robot.
-        """
-        return self._run('cruzr_teach_move_' + uuid4().hex, move_instruction(angles), MOVE_TIMEOUT_MS / 1000.0 + 5)
+    def run_move(self, angles, cancel):
+        self.require_protected_playback()
 
-    def run_task(self, task):
+    def run_task(self, task, cancel=None):
         """Run one task of the motion system and wait for it to end. Returns how it ended.
 
         The task is asked for by its name there. What comes back is the state
         the motion system reported: succeeded, failed or stopped.
         """
-        return self._run('cruzr_teach_' + uuid4().hex, skill(task), TASK_TIMEOUT_S + 5)
+        return self._run('cruzr_teach_' + uuid4().hex, skill(task), TASK_TIMEOUT_S + 5, cancel,
+                         leaving=any(task == pair[1] for pair in LEAD_THROUGH.values()))
 
-    def _run(self, ident, instruction, wait_s):
-        """Ask for one task and wait for it to end, stopping it if its status cannot be had or it runs too long."""
-        self.worker.call('skills.start', action_id=ident, skill='Motion', instruction=instruction)
+    def _run(self, ident, instruction, wait_s, cancel, leaving=False):
+        """Ask for one task and wait for it to end, stopping it if its status cannot be had or it runs too long.
+
+        A task that ends lead-through (`leaving`) is not stopped because an
+        answer was lost: stopping it could leave the arm giving way. Its
+        outcome is asked for again instead, until the time is up.
+        """
+        if cancel is not None and cancel.is_set():
+            raise TeachError('teach_cancelled')
+        name = str(instruction.get('actionId'))
+        try:
+            self.worker.call('skills.start', action_id=ident, skill='Motion', instruction=instruction)
+        except Exception as exc:
+            # The task may have begun all the same. Find out before anything else
+            # is asked for: the worker takes one task at a time.
+            out = self._settle(ident, stop=not leaving)
+            if leaving and out and out['state'] == 'succeeded':
+                return 'succeeded'
+            raise TeachError('task_start_failed:%s:%s' % (name, str(exc)[:120])) from exc
         deadline = time.monotonic() + wait_s
         while True:
-            try:
-                out = self.worker.call('skills.status', action_id=ident)
-            except Exception as exc:
-                self.worker.call('skills.stop', action_id=ident)
-                raise TeachError('task_status_lost:%s:%s' % (instruction.get('actionId'), exc)) from exc
+            if cancel is not None and cancel.is_set():
+                out = self._settle(ident, stop=True)
+                if out is None:
+                    raise TeachError('task_stop_unconfirmed:' + name)
+            else:
+                try:
+                    out = self.worker.call('skills.status', action_id=ident)
+                except Exception as exc:
+                    if not leaving or 'unknown_driver_workflow' in str(exc):
+                        self._settle(ident, stop=not leaving)
+                        raise TeachError('task_status_lost:%s:%s' % (name, exc)) from exc
+                    out = None
             state = out.get('state') if isinstance(out, dict) else None
             if state in ('succeeded', 'failed', 'stopped'):
                 if state != 'succeeded':
-                    raise TeachError('task_%s:%s:%s' % (state, instruction.get('actionId'), str(out.get('error') or '')[:120]))
+                    raise TeachError('task_%s:%s:%s' % (state, name, str(out.get('error') or '')[:120]))
                 return state
-            if time.monotonic() >= deadline:
-                self.worker.call('skills.stop', action_id=ident)
-                raise TeachError('task_timeout:' + str(instruction.get('actionId')))
+            if state == 'interrupted' or time.monotonic() >= deadline:
+                self._settle(ident, stop=True)
+                raise TeachError(('task_interrupted:' if state == 'interrupted' else 'task_timeout:') + name)
             time.sleep(0.1)
 
-def angles_between(before, after):
-    """How far each joint was turned, in degrees, as a dict from arm to a list of seven."""
-    return {arm: [b - a for a, b in zip(before[arm], after[arm])] for arm in before}
-
-def turned_fully(moved, degrees):
-    """Whether every joint of every arm turned by at least this many degrees, one way or the other."""
-    return all(abs(value) >= degrees for arm in moved for value in moved[arm])
+    def _settle(self, ident, stop):
+        """Wait up to SETTLE_S for a task to end, asking it to stop first if `stop`. Returns its last status, or None."""
+        deadline = time.monotonic() + SETTLE_S
+        while True:
+            if stop:
+                try:
+                    self.worker.call('skills.stop', action_id=ident)
+                    stop = False
+                except Exception:
+                    pass  # not submitted yet, or no answer: asked again below
+            try:
+                out = self.worker.call('skills.status', action_id=ident)
+                if out.get('state') in ('succeeded', 'failed', 'stopped'):
+                    return out
+            except Exception as exc:
+                if 'unknown_driver_workflow' in str(exc):
+                    return None  # never taken on, or forgotten by a restarted worker
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.1)
 
 def step_towards(current, target, limit_deg=MAX_STEP_DEG):
     """The angles to ask for next: as far towards the target as one step may go."""
@@ -241,6 +336,22 @@ def step_towards(current, target, limit_deg=MAX_STEP_DEG):
     for arm in current:
         step[arm] = [c + max(-limit_deg, min(limit_deg, t - c)) for c, t in zip(current[arm], target[arm])]
     return step
+
+def wrist_coupling_ok(arm, before, after):
+    """Whether the wrist keeps to WRIST_COUPLING all the way between two sets of seven angles.
+
+    Takes the tightest rows around the whole way, so nothing between two rows
+    or two samples is let through that a row next to it forbids.
+    """
+    low, high = sorted((before[5], after[5]))
+    if low < WRIST_COUPLING[0][0] or high > WRIST_COUPLING[-1][0]:
+        return False
+    first = max(i for i, row in enumerate(WRIST_COUPLING) if row[0] <= low)
+    last = min(i for i, row in enumerate(WRIST_COUPLING) if row[0] >= high)
+    rows = WRIST_COUPLING[min(first, last):max(first, last) + 1]
+    sign = 1 if arm == 'left' else -1
+    return all(max(row[1] for row in rows) <= sign * angles[6] <= min(row[2] for row in rows)
+               for angles in (before, after))
 
 class Recorder:
     """Writes down the angles of the arms while they are led, every SAMPLE_MS.
@@ -257,30 +368,62 @@ class Recorder:
         self.max_recording_s, self.clock = max_recording_s, clock
         self.points = []
         self.times_ms = []
+        self.source_ns = []
         self.started_at = None
         self.stop_requested = threading.Event()
         self.ended = threading.Event()
         self.lock = threading.Lock()
         self.thread = None
-        self.record = {'name': name, 'arms': list(self.arms), 'state': 'recording', 'sample_ms': SAMPLE_MS,
+        self.record = {'format_version': 1, 'name': name, 'arms': list(self.arms), 'state': 'recording', 'sample_ms': SAMPLE_MS,
+                       'angle_unit': 'deg', 'joint_names': {a: list(ARM_JOINTS[a]) for a in self.arms},
                        'recorded_at': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'end_reason': None, 'point_count': 0}
 
     def start(self):
         """Begin recording. Raises TeachError if the arms cannot be read at once."""
         first = self.robot.arm_angles(self.arms)
+        self.last_stamp = getattr(self.robot, 'stamp', None)
         self.started_at = self.clock()
+        self.last_sample_at = self.last_safe_at = self.started_at
         self.points.append(first)
         self.times_ms.append(0)
+        self.source_ns.append(self.last_stamp)
         self.thread = threading.Thread(target=self._run, name='cruzr-teach-record', daemon=True)
         self.thread.start()
 
-    def stop(self, reason='stopped_by_user'):
-        """End the recording and wait until it is written out. Returns the record."""
+    def watchdog(self, abort):
+        # No RPC here: a shared transport stall may block both readers.
+        while not self.stop_requested.wait(SAMPLE_MS / 1000):
+            if self.clock() - self.last_sample_at > MAX_GAP_MS / 1000:
+                abort('sampling_stalled')
+                return
+            if self.clock() - self.last_safe_at > SAFETY_MAX_AGE_S:
+                abort('safety_feedback_expired')
+                return
+
+    def monitor(self, check, abort):
+        """Only the owner starts this read-only monitor. Late replies belong to this recorder only."""
+        while not self.stop_requested.wait(SAFETY_POLL_S):
+            try:
+                began = self.clock()
+                check()
+                if self.clock() - self.last_safe_at > SAFETY_MAX_AGE_S:
+                    raise TeachError('safety_feedback_expired')
+                self.last_safe_at = began
+            except Exception as exc:
+                abort('safety_monitor:' + str(exc)[:120])
+                return
+
+    def request_stop(self, reason):
         with self.lock:
             if self.record['end_reason'] is None:
                 self.record['end_reason'] = reason
         self.stop_requested.set()
-        self.ended.wait(5)
+
+    def stop(self, reason='stopped_by_user'):
+        """End the recording and wait until it is written out. Returns the record."""
+        self.request_stop(reason)
+        if not self.ended.wait(5):
+            raise TeachError('recorder_stop_unconfirmed')
         return self.record
 
     def _run(self):
@@ -300,50 +443,55 @@ class Recorder:
                     break
                 try:
                     angles = self.robot.arm_angles(self.arms)
-                except TeachError as exc:
+                    if self.stop_requested.is_set():
+                        break
+                    stamp = getattr(self.robot, 'stamp', None)
+                    if self.last_stamp is not None and not 0 < stamp - self.last_stamp <= MAX_GAP_MS * 1000000:
+                        raise TeachError('joint_feedback_duplicate_or_gap')
+                    self.last_stamp = stamp
+                    self.last_sample_at = self.clock()
+                    elapsed = int(round((self.last_sample_at - self.started_at) * 1000))
+                    if not 0 < elapsed - self.times_ms[-1] <= MAX_GAP_MS:
+                        raise TeachError('sampling_gap')
+                except Exception as exc:
                     reason, state = str(exc), 'incomplete'
                     break
                 with self.lock:
                     self.points.append(angles)
-                    self.times_ms.append(int(round((self.clock() - self.started_at) * 1000)))
+                    self.times_ms.append(elapsed)
+                    self.source_ns.append(stamp)
         finally:
             with self.lock:
                 if self.record['end_reason'] is None:
                     self.record['end_reason'] = reason
-                self.record.update(state=state,
+                if self.record['end_reason'] not in ('length_limit', 'stopped_by_user'):
+                    state = 'incomplete'
+                gaps = [b-a for a,b in zip(self.times_ms, self.times_ms[1:])]
+                self.record.update(state=state, max_gap_ms=max(gaps, default=0),
+                                   actual_hz=round(len(gaps)*1000/self.times_ms[-1], 2) if gaps else None,
                                    duration_s=round(self.times_ms[-1] / 1000.0, 3) if self.times_ms else 0.0,
                                    point_count=len(self.points))
-            try:
-                self.store.save({**self.record, 'points': self.points, 'times_ms': self.times_ms})
-            except OSError as exc:
-                with self.lock:
-                    self.record.update(state='incomplete', end_reason='could_not_save:' + str(exc)[:80])
-            self.ended.set()
+            # Ask for exit before storage I/O; a blocked disk must not prolong traction.
             if self.on_ended is not None:
                 try:
                     self.on_ended(dict(self.record))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f'[teach] recording cleanup failed: {type(exc).__name__}', flush=True)
+            try:
+                kept = {**self.record, 'points': self.points, 'times_ms': self.times_ms}
+                if None not in self.source_ns:
+                    # When the robot measured each point, not when it was read here.
+                    kept['source_times_ms'] = [(ns - self.source_ns[0]) / 1e6 for ns in self.source_ns]
+                self.store.save(kept)
+            except Exception as exc:
+                with self.lock:
+                    self.record.update(state='incomplete', end_reason='could_not_save:' + str(exc)[:80])
+            finally:
+                self.ended.set()
 
     def _reason(self):
         with self.lock:
             return self.record['end_reason'] or 'stopped_by_user'
-
-def move_instruction(step):
-    """The instruction that turns the arms to the given angles, in degrees.
-
-    Written as the arm_control card writes it, in the form the motion system
-    takes: one task, naming the arms and, for each, its seven targets in
-    radians. Mode 1 goes straight to the goals, without the factory's own
-    check against the robot hitting itself; that check is not made here.
-    """
-    arms = [arm for arm in ('left', 'right') if arm in step]
-    return {'actionId': 'move_components_json',
-            'args': {'component_names': [arm + '_arm' for arm in arms],
-                     'mode': 1,
-                     'goals': [[math.radians(value) for arm in arms for value in step[arm]]],
-                     'durations': [1.0]},
-            'completionTimeoutMs': MOVE_TIMEOUT_MS}
 
 class TeachCard:
     """The card as the canvas sees it: one action to begin recording, one to end it, and so on.
@@ -353,43 +501,55 @@ class TeachCard:
     lead-through has been asked to end and the motion system has answered
     that it ended, and when a playback has finished or been stopped.
     """
-    MOTION_ACTIONS = ('start_trajectory', 'stop_trajectory', 'play', 'stop_motion', 'delete_trajectory')
+    MOTION_ACTIONS = ('start_trajectory', 'play')
 
-    def __init__(self, config, worker, store=None, clock=time.monotonic, urdf=None):
+    def __init__(self, config, worker, gate, store=None, clock=time.monotonic, urdf=None, notify=None):
+        self.gate, self.notify = gate, notify or _acp_notify
         self.robot = Robot(worker)
         # How the arms are built, for checking them against the robot before a
         # move. Until it is read no arm is moved: `arm_model_error` says why not.
         self.arm_model_error = None
         try:
-            _, _, self.collision_model = parse_arm_urdf(urdf if urdf is not None else (config or {}).get('urdf'))
+            self.velocities = {}
+            self.limits, _, self.collision_model = parse_arm_urdf(
+                urdf if urdf is not None else (config or {}).get('urdf'), velocity_limits=self.velocities)
         except (ValueError, TypeError, ET.ParseError) as exc:
             self.collision_model = None
             self.arm_model_error = str(exc)[:160]
-        settings = config.get('teach', {}) if isinstance(config, dict) else {}
+        settings = config or {}
         root = store.root if store is not None else Path(settings.get('data_dir') or os.environ.get('CRUZR_TEACH_DATA_DIR')
-                                                        or 'data/cruzr-y1-teach')
+                                                        or '/opt/phanthy-motus/data/cruzr_y1/teach')
         self.store = store if store is not None else TrajectoryStore(root)
         self.max_recording_s = float(settings.get('max_recording_s', MAX_RECORDING_S))
+        if not 0 < self.max_recording_s <= MAX_RECORDING_S:
+            raise ValueError('invalid_max_recording_s')
         self.clock = clock
         self.lock = threading.RLock()
         # The arms the card is keeping to itself, with why: led, or playing back.
         self.held = {}
         self.recorder = None
         self.playing = None
+        self.joints_started = False
         self.latest = {}
         self.active = None
+        self.owner = self.stopping = None
+        self.cancel = threading.Event()
+        self.finished = threading.Event()
+        self.finished.set()
+        self.stop_result = None
 
-    def definition(self):
+    def get_tool(self):
         schema = action_schema({
             'info': ([], '查看示教卡片的状态、参数和已录制的轨迹。'),
+            'motor_diagnostics': ([], '只读查看双臂14个电机的原始状态，不能据此判断急停或牵引状态。'),
+            'inspect_trajectory': (['name', 'speed'], '只读检查轨迹文件和模型限位，估算速度与加速度；不代表可以运动。'),
             'list_trajectories': ([], '列出已录制的轨迹：名称、录制时间、时长、点数和是否完整。'),
-            'start_trajectory': (['name', 'side', 'confirm_motion'],
+            'start_trajectory': (['name', 'side'],
                                  '让手臂进入牵引状态并开始录制关节角度。由操作者牵引手臂完成动作，再执行 stop_trajectory。会改变手臂的状态。'),
-            'stop_trajectory': (['confirm_motion'], '结束录制：让手臂退出牵引状态，确认后保存轨迹。'),
-            'play': (['name', 'speed', 'confirm_motion'],
-                     '回放一条轨迹：先运动到轨迹的起点，再按录制时的时间顺序重做关节角度。会移动手臂。'),
-            'stop_motion': (['confirm_motion'], '停止正在进行的回放或录制。退出牵引状态并释放手臂。'),
-            'delete_trajectory': (['name', 'confirm_motion'], '删除一条已录制的轨迹。'),
+            'stop_trajectory': ([], '请求结束录制；使用 info 确认退出结果。'),
+            'play': (['name', 'speed'], '检查轨迹；原厂保护和限速尚未验证，真机回放禁用。'),
+            'stop_motion': ([], '请求停止回放或录制，不是急停；使用 info 确认退出结果。'),
+            'delete_trajectory': (['name'], '删除一条已录制的轨迹。'),
             'start': ([], '启动卡片：开始读取关节角度。不产生运动。'),
             'stop': ([], '关闭卡片：退出牵引状态，停止回放，停止读取关节角度。')},
             {'name': {'type': 'string', 'maxLength': 40,
@@ -397,51 +557,81 @@ class TeachCard:
              'side': {'type': 'string', 'enum': ['left', 'right', 'both'], 'default': 'left',
                       'description': '哪条手臂进入牵引：left 左臂，right 右臂，both 双臂。'},
              'speed': {'type': 'string', 'enum': list(SPEEDS), 'default': '1x',
-                       'description': '回放速度，相对录制时的速度。'},
-             'confirm_motion': {'type': 'boolean', 'description': '手动输入 true，确认本次操作会改变手臂的状态。'}})
+                       'description': '采样点之间的等待倍率，不限制机械臂速度。'}})
+        _motion_schema(schema, self.MOTION_ACTIONS)
         schema['x-resource'] = ['arm_l', 'arm_r']
         schema['x-is-dangerous'] = True
         schema['x-completion'] = {'actions': list(self.MOTION_ACTIONS), 'timeout': self.max_recording_s * 4 + 60}
-        schema['x-hooks'] = {'on_interrupt_motion': {'action': 'stop_motion', 'params': {'confirm_motion': True}},
-                             'on_interrupt_all': {'action': 'stop'}}
-        return tool(NAME, 'actuator', 'Y1 牵引示教：牵引手臂录制动作，保存轨迹，并按录制的动作回放。', schema)
+        # Someone talking to the robot ends the action, not the card: `stop` would
+        # close it. Ending lead-through is a request, not an emergency stop, and a
+        # factory move under way may still finish; look at this again before
+        # playback is ever enabled.
+        schema['x-hooks'] = {hook: {'action': 'stop_motion'} for hook in ('on_interrupt_motion', 'on_interrupt_all')}
+        return tool(NAME, 'actuator', 'Y1 牵引示教：查看电机状态、录制和检查轨迹。真机回放暂不可用。', schema)
 
     def dispatch(self, action, args):
         """What the card does when asked. Returns a dict with a state, never raises to the caller."""
         args = args or {}
         try:
+            if action == 'inspect_trajectory':
+                record = self.store.load(args.get('name'))
+                report = self._inspect(record, args.get('speed', '1x'))
+                return {'state': 'completed', 'read_only': True, 'report': report}
+            if action == 'motor_diagnostics':
+                return {'state':'completed', 'read_only':True,
+                        'diagnostics':self.robot.worker.call('arm.diagnostics')}
             if action == 'info':
-                return {'state': 'ready' if not self.held else 'busy', 'held': dict(self.held),
-                        'recording': self.recorder.name if self.recorder is not None and not self.recorder.ended.is_set() else None,
-                        'trajectories': self.store.list(), 'latest': self.latest}
+                with self.lock:
+                    state = 'running' if self.owner else 'ready'
+                    if self.owner and self.stop_result and self.stop_result['state'] == 'error':
+                        state = 'error'
+                    info = {'state': state, 'held': dict(self.held), 'action_id': self.active,
+                            'recording': self.recorder.name if self.recorder and not self.recorder.ended.is_set() else None,
+                            'playing': self.playing, 'stopping': self.stopping is not None,
+                            'last_stop': self.stop_result, 'latest': self.latest,
+                            'arm_model_error': self.arm_model_error, 'hardware_playback_enabled': False}
+                return {**info, 'trajectories': self.store.list()}
             if action == 'list_trajectories':
                 return {'state': 'ready', 'trajectories': self.store.list()}
             if action == 'start':
-                self.robot.start_reading_joints()
+                self._subscribe_joints()
                 return {'state': 'ready'}
             if action == 'stop':
-                return self._interrupt()
+                return self._close()
             if action in ('stop_motion', 'stop_trajectory'):
-                _confirm(args)
-                return self._stop_what_is_going_on('stopped_by_user' if action == 'stop_trajectory' else 'cancelled')
+                return self._request_stop('stopped_by_user' if action == 'stop_trajectory' else 'cancelled')
             if action == 'delete_trajectory':
-                _confirm(args)
-                return self._delete(args)
+                with self.lock:
+                    if self.owner:
+                        raise TeachError('stop the recording or playback before deleting a trajectory')
+                    record = self.store.delete(args.get('name'))
+                    return {'state': 'ready', 'deleted': summary(record)}
             if action in ('start_trajectory', 'play'):
-                _confirm(args)
+                _require_confirmation(args)
                 with self.lock:
                     if self.held:
                         raise TeachError('arms_are_in_use:' + ','.join(sorted(self.held)))
-                    if self.active is not None:
+                    if self.owner is not None:
                         raise TeachError('a_teach_action_is_already_running')
                     ident = 'cruzr_teach_' + action + '_' + uuid4().hex
-                    self.active = ident
+                    self.gate.claim(ident)
+                    self.owner = self.active = ident
+                    self.cancel = threading.Event()
+                    self.finished = threading.Event()
+                    self.stop_result = None
+                    self.playing = args.get('name') if action == 'play' else None
                     self.latest = {}
-                threading.Thread(target=self._run, args=(ident, action, dict(args)), name='cruzr-teach-' + action,
-                                 daemon=True).start()
+                    try:
+                        threading.Thread(target=self._run, args=(ident, action, dict(args)), name='cruzr-teach-' + action,
+                                         daemon=True).start()
+                    except Exception:
+                        self.active = None
+                        self.finished.set()
+                        self._release()
+                        raise
                 return {'state': 'running', 'action_id': ident}
             return {'state': 'error', 'error': 'unknown_action:' + str(action)}
-        except TeachError as exc:
+        except (TeachError, ValueError) as exc:
             return {'state': 'error', 'error': str(exc)}
         except Exception as exc:
             return {'state': 'error', 'error': 'teach_error:' + type(exc).__name__ + ':' + str(exc)[:160]}
@@ -450,6 +640,7 @@ class TeachCard:
         """One action that takes time, in a thread: recording or playback."""
         status, result = 'error', {}
         try:
+            self._check_cancel()
             if action == 'start_trajectory':
                 result = self._begin_recording(args)
                 status = 'completed'
@@ -458,17 +649,26 @@ class TeachCard:
                 status = 'completed'
         except Exception as exc:
             result = {'error': str(exc)[:200] or type(exc).__name__}
-            # Whatever went wrong, the arms are not left led or part-way through a move.
-            try:
-                self._stop_what_is_going_on('failed:' + action)
-            except Exception as cleanup:
-                result['cleanup'] = 'the arms may still be in use: ' + str(cleanup)[:120]
+            if action == 'start_trajectory' and self.held:
+                try:
+                    self._end_lead_through(list(self.held))
+                except Exception as cleanup:
+                    result['cleanup'] = str(cleanup)[:200]
         finally:
             with self.lock:
-                if self.active == ident:
-                    self.active = None
-                self.latest = {'status': status, 'result': result, 'action': action}
-        return status, result
+                self.active = self.playing = None
+                if self.stopping is None and not self.held:
+                    self._release()
+                self.latest = {'action_id': ident, 'status': status, 'result': result, 'action': action}
+                self.finished.set()
+        try:
+            self.notify(ident, status, result, NAME)
+        except Exception as exc:
+            print(f'[ACP] teach completion failed for {ident} ({type(exc).__name__})', flush=True)
+
+    def _check_cancel(self):
+        if self.cancel.is_set():
+            raise TeachError('teach_cancelled')
 
     def _begin_recording(self, args):
         """Ask for lead-through on the arms asked for, then write down their angles from then on.
@@ -481,30 +681,41 @@ class TeachCard:
         name = self.store.check_name(args.get('name'))
         self.store.check_new(name)
         arms = _arms_of(args.get('side', 'left'))
-        with self.lock:
-            for arm in arms:
-                self.held[arm] = 'lead_through'
-        try:
-            self.robot.start_reading_joints()
-            # Written down before lead-through begins, so that the recording
-            # begins with where the arms were.
-            before = self.robot.arm_angles(arms)
-            for arm in arms:
-                self.robot.run_task(LEAD_THROUGH[arm][0])
-            recorder = Recorder(self.store, name, arms, self.robot, max_recording_s=self.max_recording_s, clock=self.clock)
-            recorder.points.append(before)
-            recorder.times_ms.append(0)
+        if self.collision_model is None:
+            raise TeachError('arm_model_unavailable:' + str(self.arm_model_error))
+        self._subscribe_joints()
+        self.robot.arm_angles(arms)
+        for arm in arms:
+            self.robot.check_safety()
+            self._check_cancel()
+            # Reserve even an uncertain start: a lost reply is not a rejection.
             with self.lock:
-                self.recorder = recorder
-            # From here the recorder owns the first point.
-            recorder.started_at = self.clock()
-            recorder.thread = threading.Thread(target=recorder._run, name='cruzr-teach-record', daemon=True)
-            recorder.thread.start()
-            return {'result': 'recording', 'name': name, 'arms': list(arms),
-                    'note': 'lead the arms by hand now, then run stop_trajectory'}
+                self.held[arm] = 'lead_through'
+            self.robot.run_task(LEAD_THROUGH[arm][0], self.cancel)
+        self._check_cancel()
+        owner = self.owner
+        def abort(reason):
+            with self.lock:
+                # A late end-of-recording callback must not repeat a stop that
+                # has already been answered; after a failure the user retries.
+                if owner == self.owner and not self.stopping and self.stop_result is None:
+                    recorder.request_stop(reason)
+                    self._request_stop(reason, wait=False)
+
+        recorder = Recorder(self.store, name, arms, self.robot, max_recording_s=self.max_recording_s,
+                            clock=self.clock, on_ended=lambda r: abort(r['end_reason']))
+        recorder.start()
+        with self.lock:
+            self.recorder = recorder
+        try:
+            threading.Thread(target=recorder.watchdog, args=(abort,),
+                             name='cruzr-teach-watchdog', daemon=True).start()
+            threading.Thread(target=recorder.monitor, args=(self.robot.check_safety, abort),
+                             name='cruzr-teach-safety', daemon=True).start()
         except Exception:
-            self._release(arms, 'failed_to_begin_recording')
+            recorder.request_stop('monitor_failed_to_start')
             raise
+        return {'result': 'recording', 'name': name, 'arms': list(arms), 'basis': 'workflow_succeeded'}
 
     def _end_lead_through(self, arms):
         """Ask for lead-through to end on these arms, and wait for the motion system to answer.
@@ -515,129 +726,232 @@ class TeachCard:
         move it until that is seen to by hand.
         """
         failed = []
+        if arms:
+            # A worker that was restarted has lost the subscription, and without
+            # it rest could never be confirmed. Asking again is harmless; failing
+            # to must not keep the arms from being asked to leave lead-through.
+            try:
+                self.robot.start_reading_joints()
+            except Exception as exc:
+                print(f'[teach] joint subscription not renewed: {type(exc).__name__}', flush=True)
         for arm in arms:
+            if self.held.get(arm) == 'settling':
+                continue
             try:
                 self.robot.run_task(LEAD_THROUGH[arm][1])
-            except TeachError as exc:
-                failed.append(str(exc))
+            except Exception as exc:
+                failed.append(arm + ':' + str(exc))
+                continue
+            with self.lock:
+                self.held[arm] = 'settling'
+        # Independent advancing samples, not a blind delay. This is a rest
+        # estimate only; firmware mode feedback still needs on-site verification.
+        settling = [arm for arm in arms if self.held.get(arm) == 'settling']
+        if settling:
+            first = self.robot.arm_angles(settling)
+            stamp = self.robot.stamp
+            for _ in range(3):
+                time.sleep(SAMPLE_MS / 1000)
+                now = self.robot.arm_angles(settling)
+                if self.robot.stamp <= stamp or not self._are_there(settling, first, now):
+                    raise TeachError('arm_rest_unconfirmed:' + ','.join(settling))
+                stamp = self.robot.stamp
+            with self.lock:
+                for arm in settling:
+                    self.held.pop(arm)
         if failed:
             raise TeachError('lead_through_may_not_have_ended:' + ';'.join(failed)[:200])
-        # The arms are given a moment to come to rest after they stop giving way.
-        time.sleep(0.3)
 
-    def _release(self, arms, why=''):
-        """Let go of these arms: no longer led, no longer moving."""
-        with self.lock:
-            for arm in arms:
-                self.held.pop(arm, None)
+    def _release(self):
+        # Called under self.lock, after the worker and any cleanup are done.
+        # The joint subscription outlives the action: a failed exit from
+        # lead-through needs feedback when the stop is tried again.
+        self.gate.release(self.owner)
+        self.owner = self.recorder = self.playing = None
 
-    def _stop_what_is_going_on(self, reason):
-        """End whatever is going on: a recording, a playback, or both, and let go of the arms."""
-        recorder, playing = self.recorder, self.playing
+    def _subscribe_joints(self):
         with self.lock:
-            arms = sorted(self.held)
-        outcome = {}
-        if recorder is not None and not recorder.ended.is_set():
-            with self.lock:
-                led = [arm for arm in arms if self.held.get(arm) == 'lead_through']
-            self._end_lead_through(led)
-            outcome['recording'] = dict(recorder.stop(reason))
-            with self.lock:
-                self.recorder = None
-        if playing is not None:
-            playing['cancel'].set()
-            playing['done'].wait(10)
-            outcome['playback'] = dict(playing.get('result') or {})
-        if not outcome:
-            # Nothing was going on. If an arm is still kept, it was left led by an earlier failure.
-            with self.lock:
-                led = [arm for arm in arms if self.held.get(arm) == 'lead_through']
-            if led:
-                self._end_lead_through(led)
-        self._release(arms)
-        self.robot.stop_reading_joints()
-        return {'state': 'idle', 'result': outcome}
+            self.robot.start_reading_joints()
+            self.joints_started = True
 
-    def _delete(self, args):
-        name = self.store.check_name(args.get('name'))
-        with self.lock:
-            if self.recorder is not None and self.recorder.name == name and not self.recorder.ended.is_set():
-                raise TeachError('stop the recording of this trajectory before deleting it')
-            if self.playing is not None and self.playing.get('name') == name:
-                raise TeachError('stop the playback of this trajectory before deleting it')
-        record = self.store.delete(name)
-        return {'state': 'ready', 'deleted': summary(record)}
-
-    def _interrupt(self):
-        """The card is being closed: end what is going on, and let go of the arms."""
-        with self.lock:
-            self.active = None
-        try:
-            reply = self._stop_what_is_going_on('card_stopped')
-        except Exception as exc:
-            reply = {'state': 'error', 'error': str(exc)[:200], 'held': sorted(self.held)}
+    def shutdown(self):
+        """Stop the card as the driver exits, which would cut short a stop left in the background."""
+        reply = self._close(SHUTDOWN_WAIT_S)
+        if reply['state'] == 'error':
+            print(f"[teach] shutdown left arms unconfirmed: {sorted(self.held)} {reply['error']}", flush=True)
         return reply
+
+    def _close(self, wait_s=None):
+        """Stop the card; give up its joint subscription only once nothing is going on."""
+        reply = self._request_stop('card_stopped', wait_s=wait_s)
+        with self.lock:
+            if reply['state'] == 'idle' and self.owner is None and self.joints_started:
+                try:
+                    self.robot.stop_reading_joints()
+                except Exception as exc:
+                    return {'state': 'error', 'error': 'joint_subscription_release_unconfirmed:' + str(exc)[:160]}
+                self.joints_started = False
+        return reply
+
+    def _request_stop(self, reason, wait=True, wait_s=None):
+        with self.lock:
+            if not self.owner:
+                return {'state': 'idle'}
+            self.cancel.set()
+            if self.stopping is None:
+                self.stopping = {'done': threading.Event()}
+                try:
+                    threading.Thread(target=self._cleanup, args=(reason, self.stopping), daemon=True).start()
+                except Exception:
+                    self.stopping = None
+                    raise
+            pending = self.stopping
+        if wait and pending['done'].wait(STOP_REPLY_S if wait_s is None else wait_s):
+            return pending['reply']
+        # CanvasCard must not close admission for retries on an unknown stop.
+        return {'state': 'error', 'error': 'stop_pending_check_info', 'stopping': True}
+
+    def _cleanup(self, reason, pending):
+        self.finished.wait()
+        outcome = {}
+        try:
+            if self.recorder:
+                self.recorder.request_stop(reason)
+            self._end_lead_through(list(self.held))
+            if self.recorder:
+                outcome['recording'] = dict(self.recorder.stop(reason))
+            outcome['physical_mode_confirmed'] = False
+            with self.lock:
+                self._release()
+            reply = {'state': 'idle', 'result': outcome}
+        except Exception as exc:
+            reply = {'state': 'error', 'error': str(exc)[:240], 'held': sorted(self.held)}
+        with self.lock:
+            self.stop_result = pending['reply'] = reply
+            self.stopping = None
+            pending['done'].set()
 
     # ---- Playback ----
 
-    def _play(self, args):
-        """Move the arms through the angles of a recording, in the order they were recorded.
-
-        First the arms go to where the recording began. Then, for each point
-        of the recording in turn, the arms are asked to go to its angles, and
-        each move is waited for before the next is asked for. How fast the
-        arms go is set by how fast the motion system makes a move, and the
-        speed asked for is kept to by waiting between points: it cannot make
-        the arms faster than they go.
-        """
-        name = self.store.check_name(args.get('name'))
-        record = self.store.load(name)
-        if record.get('state') != 'recorded' or len(record.get('points') or []) < 2:
-            raise TeachError('trajectory_is_not_complete:' + name)
-        speed_name = args.get('speed', '1x')
+    def _inspect(self, record, speed_name, cancel=None):
+        """File-only validation shared by inspection and playback, without robot I/O."""
+        if cancel is not None and cancel.is_set():
+            raise TeachError('teach_cancelled')
+        if record.get('state') != 'recorded' or not isinstance(record.get('points'), list) or len(record['points']) < 2:
+            raise TeachError('trajectory_is_not_complete:' + record['name'])
+        if type(record.get('format_version', 1)) is not int or record.get('format_version', 1) != 1:
+            raise TeachError('unsupported_trajectory_version')
         if speed_name not in SPEEDS:
             raise TeachError('speed must be one of ' + ', '.join(SPEEDS))
         share = float(speed_name.rstrip('x'))
+        if not isinstance(record.get('arms'), list) or not isinstance(record.get('times_ms'), list):
+            raise TeachError('invalid_trajectory_shape')
         arms = tuple(record['arms'])
         points, times_ms = record['points'], record['times_ms']
-        with self.lock:
-            self.playing = {'name': name, 'cancel': threading.Event(), 'done': threading.Event(), 'result': None}
-            playing = self.playing
+        if self.collision_model is None:
+            raise TeachError('arm_model_unavailable:' + str(self.arm_model_error))
+        if (arms not in (('left',), ('right',), ('left','right')) or len(times_ms) != len(points)
+                or type(record.get('point_count')) is not int or len(points) != record['point_count']
+                or len(points) > 1 + int(self.max_recording_s * 1000 / SAMPLE_MS)):
+            raise TeachError('invalid_trajectory_shape')
+        if record.get('angle_unit') != 'deg' or record.get('joint_names') != {a: list(ARM_JOINTS[a]) for a in arms}:
+            raise TeachError('unknown_joint_order_or_units')
+        for i, (point, stamp) in enumerate(zip(points, times_ms)):
+            if cancel is not None and cancel.is_set():
+                raise TeachError('teach_cancelled')
+            if type(stamp) is not int or (stamp != 0 if i == 0 else not 0 < stamp - times_ms[i-1] <= MAX_GAP_MS):
+                raise TeachError('invalid_trajectory_time')
+            if not isinstance(point, dict) or set(point) != set(arms):
+                raise TeachError('invalid_trajectory_shape')
             for arm in arms:
-                self.held[arm] = 'playing_back'
-        began = self.clock()
-        try:
-            self.robot.start_reading_joints()
-            self._go_to(arms, points[0], playing['cancel'])
-            waited_total = 0.0
-            for index in range(1, len(points)):
-                if playing['cancel'].is_set():
-                    raise TeachError('playback_cancelled')
-                self._go_to(arms, points[index], playing['cancel'])
-                # Each point is reached no sooner than it was reached in the recording.
-                due = times_ms[index] / 1000.0 / share
-                remaining = due - (self.clock() - began)
-                if remaining > 0:
-                    waited_total += remaining
-                    if playing['cancel'].wait(remaining):
-                        raise TeachError('playback_cancelled')
-            result = {'result': 'played', 'name': name, 'speed': speed_name, 'point_count': len(points),
-                      'recorded_s': round(times_ms[-1] / 1000.0, 3),
-                      'took_s': round(self.clock() - began, 3), 'waited_s': round(waited_total, 3)}
-            self._release(arms)
-            playing['result'] = result
-            return result
-        except Exception as exc:
-            self._release(arms)
-            playing['result'] = {'result': 'not_played', 'name': name, 'error': str(exc)[:200]}
-            raise
-        finally:
-            playing['done'].set()
-            with self.lock:
-                if self.playing is playing:
-                    self.playing = None
+                if not isinstance(point[arm], list) or len(point[arm]) != 7:
+                    raise TeachError('invalid_joint_count')
+                for joint, value in zip(ARM_JOINTS[arm], point[arm]):
+                    lo, hi = self.limits[joint]
+                    if type(value) not in (float, int) or not lo <= math.radians(value) <= hi:
+                        raise TeachError('joint_limit:' + joint)
+        if times_ms[-1] > self.max_recording_s * 1000 + MAX_GAP_MS:
+            raise TeachError('trajectory_too_long')
+        duration = times_ms[-1] / 1000
+        declared = record.get('duration_s', duration)
+        if type(declared) not in (int, float) or declared != duration:
+            raise TeachError('trajectory_duration_mismatch')
+        source = record.get('source_times_ms')
+        if source is not None and (
+                not isinstance(source, list) or len(source) != len(points)
+                or any(type(t) not in (int, float) or not math.isfinite(t) for t in source) or source[0] != 0
+                or any(not 0 < b - a <= MAX_GAP_MS for a, b in zip(source, source[1:]))):
+            raise TeachError('invalid_trajectory_source_time')
+        measured = times_ms if source is None else source
+        previous = {}
+        peak_velocity = peak_acceleration = None
+        max_gap = 0
+        # Reject impossible source data even at slower playback. This bounds
+        # segment averages only, not peak velocity, acceleration or braking.
+        for i in range(1, len(points)):
+            if cancel is not None and cancel.is_set():
+                raise TeachError('teach_cancelled')
+            # How fast the arm was led follows from the source times; how fast it
+            # would be sent back, from times_ms. Neither may break the limit.
+            dt = (measured[i] - measured[i-1]) / 1000
+            shortest = min(dt, (times_ms[i] - times_ms[i-1]) / 1000)
+            max_gap = max(max_gap, times_ms[i] - times_ms[i-1])
+            for arm in arms:
+                if not wrist_coupling_ok(arm, points[i-1][arm], points[i][arm]):
+                    raise TeachError(f'wrist_coupling_limit:{arm}:point={i}')
+                for j, joint in enumerate(ARM_JOINTS[arm]):
+                    delta = math.radians(points[i][arm][j] - points[i-1][arm][j])
+                    if abs(delta) * max(1.0, share) > self.velocities[joint] * shortest:
+                        raise TeachError(f'joint_velocity_limit:{joint}:point={i}')
+                    velocity = delta * share / dt
+                    if peak_velocity is None or abs(velocity) > peak_velocity['rad_s']:
+                        peak_velocity = {'joint': joint, 'segment_end': i, 'rad_s': abs(velocity)}
+                    if joint in previous:
+                        # Segment averages belong at interval midpoints, including irregular samples.
+                        midpoint_dt = (measured[i] - measured[i-2]) / (2000 * share)
+                        accel = abs(velocity - previous[joint]) / midpoint_dt
+                        if peak_acceleration is None or accel > peak_acceleration['rad_s2']:
+                            peak_acceleration = {'joint': joint, 'point': i-1, 'rad_s2': accel}
+                    previous[joint] = velocity
+        return {'name': record['name'], 'speed': speed_name, 'point_count': len(points),
+                'duration_s': duration, 'scaled_duration_s': duration / share,
+                'actual_hz': (len(points)-1) / duration, 'max_gap_ms': max_gap,
+                'kinematics_basis': 'read_times' if source is None else 'source_times',
+                'peak_segment_velocity': peak_velocity, 'peak_estimated_acceleration': peak_acceleration,
+                'unchecked': ['acceleration_limits', 'collision', 'start_pose', 'hardware_safety'],
+                'motion_authorized': False}
 
-    def _check_the_way(self, arms, step):
+    def _play(self, args):
+        """Check the same loaded snapshot, then check the live pose and path."""
+        name = self.store.check_name(args.get('name'))
+        record = self.store.load(name)
+        speed_name = args.get('speed', '1x')
+        self._inspect(record, speed_name, self.cancel)
+        share = float(speed_name.rstrip('x'))
+        arms = tuple(record['arms'])
+        points, times_ms = record['points'], record['times_ms']
+        self.robot.check_safety()
+        self._subscribe_joints()
+        current = self.robot.arm_angles(('left','right'))
+        if not self._are_there(arms, points[0], current):
+            raise TeachError('start_pose_mismatch')
+        lift = self.robot.torso_position()
+        for point in points:
+            self._check_cancel()
+            self._check_the_way(arms, point, current, lift)
+            current = {**current, **point}
+        self._check_cancel()
+        self.robot.require_protected_playback()
+        began = self.clock()
+        for point, stamp in zip(points[1:], times_ms[1:]):
+            if self.cancel.wait(max(0, stamp / 1000 / share - (self.clock() - began))):
+                raise TeachError('playback_cancelled')
+            self._go_to(arms, point, self.cancel)
+        self._check_cancel()
+        return {'result': 'played', 'name': name, 'speed': speed_name, 'point_count': len(points),
+                'recorded_s': times_ms[-1] / 1000, 'took_s': round(self.clock() - began, 3)}
+
+    def _check_the_way(self, arms, step, now=None, lift=None):
         """Whether the arms may go from where they are to the angles in `step`.
 
         The way is the straight path in the angles, for both arms: the arm
@@ -651,12 +965,12 @@ class TeachCard:
             raise TeachError('arm_model_unavailable:' + str(self.arm_model_error))
         # The check works in radians, as the joints report their angles; the
         # card keeps them in degrees.
-        now = self.robot.arm_angles(('left', 'right'))
+        now = now if now is not None else self.robot.arm_angles(('left', 'right'))
         goal = {**now, **{arm: step[arm] for arm in arms}}
         try:
             self.collision_model.check_path({arm: [math.radians(v) for v in angles] for arm, angles in now.items()},
                                             {arm: [math.radians(v) for v in angles] for arm, angles in goal.items()},
-                                            self.robot.torso_position())
+                                            self.robot.torso_position() if lift is None else lift)
         except ValueError as exc:
             raise TeachError('move_not_made:' + str(exc)[:160]) from None
 
@@ -692,17 +1006,13 @@ class TeachCard:
                 return
             step = step_towards(now, wanted)
             self._check_the_way(arms, step)
-            self.robot.run_move(step)
+            self.robot.check_safety()
+            self._check_cancel()
+            self.robot.run_move(step, cancel)
         raise TeachError('arms_did_not_reach_the_recorded_angles')
-
-
-def _confirm(args):
-    if args.get('confirm_motion') is not True:
-        raise TeachError('confirm_motion=true is required for an action that changes the arms')
 
 
 def _arms_of(side):
     if side not in ('left', 'right', 'both'):
         raise TeachError('side must be left, right or both')
     return ('left', 'right') if side == 'both' else (side,)
-
