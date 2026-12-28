@@ -33,11 +33,8 @@ class ReplayController:
     """Internal replay controller embedded in ActionRecordingCard (no standalone card)."""
     _notify = staticmethod(acp_notify)
 
-    def __init__(self, link, *, notify_prefix='action_recording', notify=None):
+    def __init__(self, link):
         self.link = link
-        self.notify_prefix = notify_prefix
-        if notify is not None:
-            self._notify = notify
         self._lock = threading.Lock()
         self._op_lock = threading.Lock()
         self._active = self._starting = None
@@ -123,7 +120,7 @@ class ReplayController:
                 with self._lock:
                     if self._stops or (self._active and self._active.pending):
                         return self._pending()
-                    run = _ReplayRun(f'q1_replay_{uuid4().hex}', prefix or self.notify_prefix)
+                    run = _ReplayRun(f'q1_replay_{uuid4().hex}', prefix or 'action_recording')
                     self._starting = run
                 try:
                     payload = {**args, "_action_id": run.action_id}

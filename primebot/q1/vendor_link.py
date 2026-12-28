@@ -193,7 +193,7 @@ class LinkSession:
 
 
 def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None, locomotion=False,
-             replay_enabled=False, replay_storage_dir=None):
+             replay_enabled=False):
     from common import logsafe
     logsafe.install(check_fd=False)
     motion = speech = None
@@ -242,8 +242,7 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
             session = LinkSession(transport, conn.send, motion, LedTransport(node, conn.send))
             if motion is not None:
                 from upper_replay import DEFAULT_REPLAY_DIR, attach_replay
-                storage = DEFAULT_REPLAY_DIR if replay_storage_dir is None else replay_storage_dir
-                session.replay = attach_replay(node, motion, replay_enabled, storage_dir=storage)
+                session.replay = attach_replay(node, motion, replay_enabled, storage_dir=DEFAULT_REPLAY_DIR)
                 # Only validated clips in the playback process are selectable.
                 session.replay.on_catalog = lambda names: conn.send(("replay_catalog", names))
                 session.replay.publish_catalog()
