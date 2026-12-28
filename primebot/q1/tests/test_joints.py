@@ -1,8 +1,11 @@
 """Contract tests for live telemetry mapping and stale-frame handling."""
+import json
 import math
 import time
 import unittest
+from threading import Event, Lock
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 from joints import JointsCard, decode_joints, model_joint_names, decode_orientation, attach_orientation
 
@@ -75,6 +78,43 @@ class JointContracts(unittest.TestCase):
         self.assertEqual(card._payload()["joints"], [])
         card.error = "Invalid frame"
         self.assertEqual(card._payload()["state"], "error")
+
+    def test_angle_projection_shares_the_tick_and_can_publish_independently(self):
+        from joint_angles import JointAnglesCard
+
+        card = JointsCard.__new__(JointsCard)
+        card.expected = model_joint_names()
+        card.error = None
+        card.reader = NS(pid=None)
+        card.lock, card.stopping = Lock(), Event()
+        card.receiver = NS(closed=False, poll=lambda: False)
+        card.message_type, card.publisher = NS, Mock()
+        card.output = [{"topic": "/q1/state/joints", "format": "sensor/skeleton"}]
+        node = Mock()
+        card.angles = JointAnglesCard("q1", node, NS)
+        card.enabled = True
+        card.sample = (time.monotonic(), decode_joints(message(card.expected), card.expected))
+
+        card._tick()
+        skeleton = json.loads(card.publisher.publish.call_args.args[0].data)
+        angles = json.loads(node.create_publisher.return_value.publish.call_args.args[0].data)
+        self.assertEqual(angles["timestamp_ms"], skeleton["timestamp_ms"])
+        self.assertEqual(angles["joints"], [
+            {"name": joint["name"], "q": joint["q"]} for joint in skeleton["joints"]
+        ])
+
+        card.dispatch("stop", {"_tool_name": "joint_angles"})
+        card._tick()
+        self.assertEqual(card.publisher.publish.call_count, 2)
+        self.assertEqual(node.create_publisher.return_value.publish.call_count, 1)
+
+        card.dispatch("stop", {"_tool_name": "joints"})
+        card.dispatch("start", {"_tool_name": "joint_angles"})
+        card.sample = (time.monotonic() - 2, card.sample[1])
+        card._tick()
+        self.assertEqual(card.publisher.publish.call_count, 2)
+        stale = card.dispatch("info", {"_tool_name": "joint_angles"})["data"]
+        self.assertEqual((stale["state"], stale["joints"]), ("stale", []))
 
 
 if __name__ == "__main__":
