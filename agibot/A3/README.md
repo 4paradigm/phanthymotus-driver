@@ -143,6 +143,51 @@ represented by joint angles alone.
 The remaining camera preview streams are rate-limited before JPEG encoding.
 This bounds queue growth and keeps the latest frame available to the dashboard.
 
+## Continuous velocity: `loco_servo`
+
+`loco_servo` lets ActuCore's `navi` card walk the robot. It subscribes to
+navi's `motus.control/1` twist stream (`/actucore/navi/cmd` by default; `vx`,
+`vy` in m/s, `wz` in rad/s, body frame) and hands every accepted command to the
+`loco` card's 20 Hz publisher, the same channel `loco.move` uses. The card
+contract is `x-humanoid/tianyi2.0/loco_servo.py`'s: `start`, `stop`, `pause`,
+`resume`, `info` and `config`; interrupt hooks pause; `x-resource` is `base`
+and `leg`.
+
+- **Dry run by default.** `dry_run: true` (the shipped `config.yaml`) validates,
+  clamps and counts commands without publishing anything. Turn it off in the
+  card's settings only after `info` shows the expected `output` for a dry-run
+  walk. A dry-run start issues no RPC.
+- **Limits.** Forward is the speed preset (`slow` 0.15, `normal` 0.30, `fast`
+  0.50 m/s), backward is −0.5 m/s, lateral ±0.3 m/s and yaw ±45°/s (`loco`'s
+  card caps). A live start reads `GetVelocityLimitValue` and narrows each axis
+  to the firmware's limit for that direction; `info` reports both. Commands
+  outside the declared space are rejected and a turn above `wz_limit` is
+  capped. The shared `ControlSink` enforces sequence, TTL (navi sends 200 ms),
+  observation age (600 ms) and a per-command acceleration step (0.5 m/s²,
+  90°/s², the publisher's own ramp).
+- **One owner.** While the stream holds the chassis, `loco.move` answers
+  `BUSY`. `pause` releases it; `resume` takes it back once the robot is in
+  `MOTION`, the firmware limits are readable and the chassis is at rest.
+  `mc_mode` posture changes and `loco.stop`/`stop_move` pause the card, and it
+  stays paused until an explicit `resume` or `start`. Nothing in the driver
+  arbitrates against the vendor's own navigation (`controlled_spatial`) or
+  `auto_charging`; Agent Core's `base` resource is the only guard there.
+- **Stopping.** A zero in the stream, or no valid command for 500 ms, ramps to
+  zero. The publisher exits after five zero frames, and the next non-zero
+  command restarts it behind a fresh `GetAction` gate. Leaving `MOTION`, losing
+  `GetAction` for 1.5 s or a publish failure brakes the stream and pauses the
+  card; `paused_reason` says which.
+
+Not yet verified on the robot (`a3-016`): the whole live path, since the unit
+tests drive it against a fake MDU and a fake publisher; navi's 10 Hz stream
+against the 20 Hz publisher; the stop distance after navi stops sending; and
+whether navi's publisher is discovered through the core-domain bridge in time.
+[LOCO_SERVO_ACCEPTANCE.md](LOCO_SERVO_ACCEPTANCE.md) is the on-robot procedure
+and where its results belong; until it passes keep the speed preset at `slow`.
+`simulate_navi.py` (in the image) publishes Navi's wire format on
+`/actucore/navi/cmd` and can drive the card over MCP for the dry-run and
+live stages. Navi also reads the `odom` card's declaration.
+
 ## Cameras: `ext_camera`
 
 `ext_camera` is one multi-instance sensor card for all ten streams in

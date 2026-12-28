@@ -243,7 +243,7 @@ FULL_PLUGINS = {
                                      f"{os.getpid()}" / "state.json")},
     "vision_capture": {"enabled": True},
     "mc_mode": {"enabled": True},
-    "loco": {"enabled": True}, "arm_control": {"enabled": True},
+    "loco": {"enabled": True}, "loco_servo": {"enabled": True}, "arm_control": {"enabled": True},
     "hand_control": {"enabled": True}, "head_control": {"enabled": True},
     "waist_control": {"enabled": True},
     "motion_play": {"enabled": True}, "tts": {"enabled": True},
