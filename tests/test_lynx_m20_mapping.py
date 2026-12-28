@@ -187,4 +187,102 @@ def test_tool_has_only_mapping_actions():
     card,*_ = fixture()
     spec = card.get_tool()
     assert spec["name"] == "map_building"
-    assert set(spec["inputSchema"]["properties"]["action"]["enum"]) == {"begin","save","status"}
+    assert set(spec["inputSchema"]["properties"]["action"]["enum"]) == {"begin","save","status","list_maps","switch_map"}
+
+
+def test_list_maps_is_read_only():
+    card, backend, _, _, old = fixture()
+    old["maps"]["partial"] = False
+    result = card.dispatch("list_maps", {})
+    assert result["maps"] == {"old": True, "partial": False}
+    assert result["active_map"] == "old"
+    assert [c[0] for c in backend.method_calls] == ["status"]
+
+
+TARGET = "test001-20261228-115407"
+
+
+def switch(card, name=TARGET, confirmed=True):
+    return card.dispatch("switch_map", {"map_name": name, "operator_confirmed": confirmed})
+
+
+def test_switch_after_save_and_repeat():
+    card, b, _, _, old = fixture()
+    saved = dict(old, maps={"old": True, TARGET: True})
+    active = dict(saved, active_map=TARGET)
+    started = dict(saved, mapping="active", localization="inactive")
+    b.status.side_effect = [old, started, started, saved, saved, active, active, active]
+    begin(card, name="test001")
+    assert card.dispatch("save", {"operator_confirmed": True})["state"] == "saved"
+    result = switch(card)
+    assert result["state"] == "switched" and result["active_map"] == TARGET
+    assert card.dispatch("status", {})["state"] == "idle"
+    assert switch(card)["state"] == "already_active"
+    b.switch_map.assert_called_once_with(TARGET)
+
+
+@pytest.mark.parametrize("case", ["incomplete", "missing", "moving", "navigation", "external",
+                                  "localization", "unconfirmed", "bad_name", "no_confirmation"])
+def test_switch_rejects_unsafe_requests(case):
+    card, b, nodes, _, old = fixture()
+    old["maps"][TARGET] = case != "incomplete"
+    name = TARGET
+    if case == "missing":
+        name = "unknown"
+    if case == "moving":
+        nodes.values["motion_info"]["data"]["vel_x"] = 1
+    if case == "navigation":
+        nodes.native._remember(report(7, {"NavStatus": {"Status": 1}, "LocationStatus": {"Location": 1}}))
+    if case == "external":
+        old["mapping"] = "active"
+    if case == "localization":
+        old["localization"] = "failed"
+    if case == "unconfirmed":
+        begin(card, name="different")
+    if case == "bad_name":
+        name = "../other"
+        old["maps"][name] = True
+    with pytest.raises(ValueError):
+        switch(card, name, "true" if case == "no_confirmation" else True)
+    b.switch_map.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["timeout", "wrong_map", "restart", "partial"])
+def test_uncertain_switch_blocks_navigation_and_retry(failure):
+    card, b, _, _, old = fixture()
+    old["maps"][TARGET] = True
+    after = dict(old, active_map=TARGET)
+    if failure == "wrong_map":
+        after["active_map"] = "old"
+    if failure == "restart":
+        after["localization"] = "failed"
+    if failure == "partial":
+        after["maps"] = {TARGET: False}
+    b.status.side_effect = [old] + [after] * 6
+    if failure == "timeout":
+        b.switch_map.side_effect = subprocess.TimeoutExpired("ssh", 60)
+        with pytest.raises(subprocess.TimeoutExpired):
+            switch(card)
+    else:
+        assert switch(card)["state"] == "unconfirmed"
+    assert card.dispatch("status", {})["state"] == "unconfirmed"
+    with pytest.raises(ValueError):
+        card.require_navigation_idle()
+    with pytest.raises(ValueError):
+        switch(card)
+    b.switch_map.assert_called_once_with(TARGET)
+
+
+def test_switch_fixed_commands(monkeypatch):
+    backend = mapping.NosMappingBackend({"identity_file": "/run/secrets/key",
+                                         "known_hosts": "/run/secrets/known"})
+    proc = Mock(return_value=SimpleNamespace(returncode=0, stdout=""))
+    monkeypatch.setattr(mapping.subprocess, "run", proc)
+    backend.switch_map(TARGET)
+    command = proc.call_args.args[0][-1]
+    assert command == ("cd /var/opt/robot/data/maps && sudo -n drmap apply " + TARGET +
+                       " && sudo -n systemctl restart localization.service")
+    for bad in ("-bad", "a;ls", "../b", "active", "a"*65):
+        with pytest.raises(ValueError):
+            backend.switch_map(bad)
+    proc.assert_called_once()

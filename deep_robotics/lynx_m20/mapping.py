@@ -14,6 +14,14 @@ from pathlib import PurePosixPath
 from common.vendor_runtime import action_schema, tool
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}\Z")
+MAP_DIR = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+
+
+def validate_map_dir(name):
+    if not isinstance(name, str) or not MAP_DIR.fullmatch(name) or name == "active":
+        raise ValueError("choose a valid map_name from list_maps")
+
+
 # Fixed script: no caller supplied shell expressions, no map contents or secrets.
 STATUS = r"""
 import json, os, pathlib, subprocess
@@ -72,7 +80,10 @@ class NosMappingBackend:
         ]
 
     def run(self, argv, timeout):
-        result = subprocess.run([*self.ssh, shlex.join(argv)], capture_output=True,
+        return self._execute(shlex.join(argv), timeout)
+
+    def _execute(self, command, timeout):
+        result = subprocess.run([*self.ssh, command], capture_output=True,
                                 text=True, timeout=timeout, check=False)
         if result.returncode:
             # Do not echo remote stderr/path details or private key information.
@@ -100,6 +111,12 @@ class NosMappingBackend:
             args.append("-b")
         self.run(args, 60)
 
+    def switch_map(self, name):
+        validate_map_dir(name)
+        apply = shlex.join(["sudo", "-n", "drmap", "apply", name])
+        self._execute("cd /var/opt/robot/data/maps && " + apply +
+                      " && sudo -n systemctl restart localization.service", 120)
+
     def save(self):
         self.run(["sudo", "-n", "drmap", "stop_mapping"], 180)
 
@@ -110,17 +127,24 @@ class M20MappingPlugin:
         self.backend = backend or NosMappingBackend(config)
         self.lock = threading.RLock()
         self.session = None
+        self.pending_switch = None
 
     def get_tool(self):
         return tool("map_building", "actuator",
-                    "M20 Pro 手动建图、保存与地图产物状态；不发送移动或导航指令",
+                    "M20 Pro 手动建图、保存、查询与切换历史地图；不发送移动或导航指令",
                     action_schema({
                         "begin": (["name", "activate", "operator_confirmed"],
                                   "启动建图；现场遥控器人工行走，明确选择是否激活新地图"),
                         "save": (["operator_confirmed"], "人工走完并静止后保存本次地图"),
+                        "switch_map": (["map_name", "operator_confirmed"],
+                                       "现场确认后切换完整地图并重启定位，需重新核实定位"),
+                        "list_maps": ([], "列出地图、文件检查结果和当前激活地图"),
                         "status": ([], "读取 NOS 建图、定位服务、地图与本次会话状态"),
                     }, {
                         "name": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$", "maxLength": 48},
+                        "map_name": {"type": "string", "maxLength": 64,
+                                     "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+                                     "description": "list_maps 返回的完整目录名，包含日期时间"},
                         "activate": {"type": "boolean", "default": False},
                         "operator_confirmed": {"type": "boolean", "default": False},
                     }))
@@ -161,6 +185,9 @@ class M20MappingPlugin:
     def status(self):
         data = self.backend.status()
         result = dict(data)
+        if self.pending_switch is not None:
+            result.update(state="unconfirmed", requested_map=self.pending_switch)
+            return result
         if self.session is None:
             result["state"] = "external_mapping" if data["mapping"] == "active" else "idle"
             return result
@@ -180,6 +207,30 @@ class M20MappingPlugin:
             result["state"] = "unconfirmed"
         return result
 
+    def _switch_map(self, name):
+        validate_map_dir(name)
+        before = self.status()
+        if (before["state"] not in ("idle", "saved") or before["mapping"] != "inactive"
+                or before["localization"] != "active"):
+            raise ValueError("switch requires idle mapping and active localization")
+        if before["maps"].get(name) is not True:
+            raise ValueError("map missing or incomplete")
+        self.guard(starting=True)
+        if before["active_map"] == name:
+            return dict(before, state="already_active")
+
+        # A lost SSH reply can mean apply succeeded but restart did not.
+        # Keep the interlock until both commands and the readback succeed.
+        self.pending_switch = name
+        self.backend.switch_map(name)
+        after = self.status()
+        if (after["mapping"] != "inactive" or after["localization"] != "active"
+                or after["active_map"] != name or after["maps"].get(name) is not True):
+            return after
+        self.pending_switch = None
+        self.session = None  # A saved session describes the previous activation.
+        return dict(after, state="switched", previous_map=before["active_map"])
+
     def require_navigation_idle(self):
         state = self.status()
         if state["mapping"] != "inactive" or state["state"] not in ("idle", "saved"):
@@ -191,12 +242,14 @@ class M20MappingPlugin:
                 return {"state": "ready", "manual_mapping": True}
             if action == "stop":
                 return {"state": "idle", "mapping_not_stopped": True}
-            if action == "status":
+            if action in ("status", "list_maps"):
                 return self.status()
-            if action not in ("begin", "save"):
+            if action not in ("begin", "save", "switch_map"):
                 raise ValueError("unsupported map action")
             if args.get("operator_confirmed") is not True:
                 raise ValueError("on-site operator confirmation required")
+            if action == "switch_map":
+                return self._switch_map(args.get("map_name"))
             if action == "begin":
                 name, activate = args.get("name"), args.get("activate")
                 if not isinstance(name, str) or not NAME.fullmatch(name) or type(activate) is not bool:
