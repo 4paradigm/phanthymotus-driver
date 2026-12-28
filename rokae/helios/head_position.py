@@ -30,7 +30,7 @@ MOTION_POLL_TIMEOUT = 0.1
 # 180° yaw travel is nominally 14.4 s at this scale. Allow time to settle.
 MOVE_TIMEOUT = 20.0
 STOP_CONFIRM_TIMEOUT = 3.0  # Allow braking and a fresh feedback cycle after the halt reply.
-SHUTDOWN_TIMEOUT = 27.5  # Covers an in-flight lease check and cleanup within the 30 s service grace.
+SHUTDOWN_TIMEOUT = 29.0  # One deadline for motion cleanup and ACP delivery within the 30 s service grace.
 COMPLETION_TIMEOUT = 90  # Covers admission, motion, the 12 s release, and ACP retries.
 
 
@@ -252,6 +252,7 @@ class HeliosHeadPosition:
         self.condition = threading.Condition()
         self.enabled = False
         self.cancel = None
+        self.pending_actions = 0
         self.last_result = None
 
     def get_tool(self):
@@ -295,7 +296,10 @@ class HeliosHeadPosition:
 
     def wait_for_shutdown(self, deadline):
         with self.condition:
-            return self.condition.wait_for(lambda: self.cancel is None, max(0, deadline - time.monotonic()))
+            return self.condition.wait_for(
+                lambda: self.cancel is None and self.pending_actions == 0,
+                max(0, deadline - time.monotonic()),
+            )
 
     def _cancel_motion(self):
         if self.cancel is None:
@@ -360,31 +364,38 @@ class HeliosHeadPosition:
                 action_id.written.set_result(None)
 
     def run_action(self, admission, target, cancel, completion):
-        result = {"action_id": str(admission), "target_deg": dict(zip(ANGLES, target))}
+        with self.condition:
+            self.pending_actions += 1
         try:
-            # Delay motion and terminal delivery until the MCP admission reply is written.
+            result = {"action_id": str(admission), "target_deg": dict(zip(ANGLES, target))}
             try:
-                admission.written.result(timeout=RESPONSE_WAIT_S)
-            except ResponseTimeout as exc:
-                raise RuntimeError("The MCP motion acceptance response was not sent in time") from exc
-            details = asyncio.run(self._execute(target, cancel))
-            result.update(state="completed", **details)
-        except HeadCancelled as exc:
-            result.update(state="cancelled")
-            if exc.release_warning:
-                result["release_warning"] = exc.release_warning
-        except Exception as exc:
-            result.update(state="error", error=error_text(exc))
+                # Delay motion and terminal delivery until the MCP admission reply is written.
+                try:
+                    admission.written.result(timeout=RESPONSE_WAIT_S)
+                except ResponseTimeout as exc:
+                    raise RuntimeError("The MCP motion acceptance response was not sent in time") from exc
+                details = asyncio.run(self._execute(target, cancel))
+                result.update(state="completed", **details)
+            except HeadCancelled as exc:
+                result.update(state="cancelled")
+                if exc.release_warning:
+                    result["release_warning"] = exc.release_warning
+            except Exception as exc:
+                result.update(state="error", error=error_text(exc))
+            finally:
+                with self.condition:
+                    self.last_result = result
+                    self.cancel = None
+                    self.motion_gate.release()
+            # Release motion ownership promptly while keeping shutdown aware of the receipt.
+            try:
+                asyncio.run(completion(result))
+            except Exception as exc:
+                print(f"[{self.PREFIX}] ACP {admission}: {error_text(exc)}", flush=True)
         finally:
             with self.condition:
-                self.last_result = result
-                self.cancel = None
-                self.motion_gate.release()
+                self.pending_actions -= 1
                 self.condition.notify_all()
-        try:
-            asyncio.run(completion(result))
-        except Exception as exc:
-            print(f"[{self.PREFIX}] ACP {admission}: {error_text(exc)}", flush=True)
 
     async def _execute(self, target, cancel):
         HeadPositionSession.check_cancel(cancel)

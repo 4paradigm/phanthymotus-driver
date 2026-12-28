@@ -613,12 +613,16 @@ def test_lifecycle_stop_returns_idle_and_respects_an_expired_shutdown_deadline()
     assert not card.wait_for_shutdown(time.monotonic())
 
 
-def test_shutdown_signals_head_then_stops_other_cards_before_waiting_for_cleanup(monkeypatch):
+def test_shutdown_stops_other_cards_and_awaits_head_completion(monkeypatch):
     entered = threading.Event()
     sibling_stopped = threading.Event()
+    delivery_started = threading.Event()
+    allow_delivery = threading.Event()
     finished = Future()
 
     async def completion(result):
+        delivery_started.set()
+        assert await asyncio.to_thread(allow_delivery.wait, 2)
         finished.set_result(result)
 
     card = HeliosHeadPosition(InexJointController(STATE_URL), motion_gate=threading.Lock(), completion=completion)
@@ -640,10 +644,16 @@ def test_shutdown_signals_head_then_stops_other_cards_before_waiting_for_cleanup
     card.response_sent(reply["action_id"])
     assert entered.wait(2)
     deadline = time.monotonic() + 2
-    bundle.stop_all()
+    try:
+        bundle.stop_all()
+        assert delivery_started.wait(2)
+        assert card.cancel is None
+        assert not card.motion_gate.locked()
+        assert not card.wait_for_shutdown(time.monotonic())
+    finally:
+        allow_delivery.set()
     assert card.wait_for_shutdown(deadline)
-    assert finished.result(timeout=2)["state"] == "cancelled"
-    assert not card.motion_gate.locked()
+    assert finished.result(timeout=0)["state"] == "cancelled"
 
 
 def test_head_time_budgets_cover_delayed_release():

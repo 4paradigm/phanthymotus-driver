@@ -94,8 +94,8 @@ def main():
               f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:
-        # stop_all visits head first and signals cancellation. Its iNex cleanup
-        # runs while the remaining cards and ROS shut down.
+        # stop_all visits head first and signals cancellation. Count all card
+        # shutdown work against the same deadline, including head cleanup and ACP.
         head_deadline = time.monotonic() + SHUTDOWN_TIMEOUT
         try:
             bundle.stop_all()
@@ -105,7 +105,7 @@ def main():
             rclpy.shutdown(context=context)
         finally:
             if not head.wait_for_shutdown(head_deadline):
-                print("[head] iNex cleanup did not finish before shutdown", flush=True)
+                print("[head] iNex cleanup or ACP delivery did not finish before shutdown", flush=True)
 
 
 if __name__ == "__main__":
