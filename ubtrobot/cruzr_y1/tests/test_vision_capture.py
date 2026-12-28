@@ -1,6 +1,5 @@
 """Offline Y1 media integration: real preview threads/encoder, fake reader and ROS."""
 import json
-import shutil
 import subprocess
 import sys
 import threading
@@ -339,7 +338,7 @@ class MediaTests(unittest.TestCase):
         self.assertEqual([], self.call("list")["files"])
         self.assertFalse(self.reader.stops)
 
-    @unittest.skipUnless(media.ffmpeg_executable() and shutil.which("ffprobe"), "requires ffmpeg + ffprobe")
+    @unittest.skipUnless(media.ffmpeg_executable(), "requires ffmpeg")
     def test_real_video_through_mcp_and_acp(self):
         for key in DEVICES:
             self.preview(key)
@@ -354,7 +353,7 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(Counter(DEVICES.values()), self.reader.starts)
         self.assertFalse(self.reader.stops)
 
-    @unittest.skipUnless(media.ffmpeg_executable() and shutil.which("ffprobe"), "requires ffmpeg + ffprobe")
+    @unittest.skipUnless(media.ffmpeg_executable(), "requires ffmpeg")
     def test_record_standalone_without_camera_or_ros(self):
         bundle = DriverBundle([CanvasCard(self.card)])
         handler = make_handler(lambda: bundle, "test", "y1")
@@ -389,15 +388,20 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(result["source_frames"], result["source_fps"])
         self.assertEqual(result, self.call("info")["last_recording"]["result"])
         path = result["file_path"]
-        streams = json.loads(subprocess.check_output([
-            "ffprobe", "-v", "error", "-show_streams", "-of", "json", path]))["streams"]
-        self.assertEqual(1, len(streams))
-        video = streams[0]
-        self.assertEqual(("h264", 640, 480, fps), (
-            video["codec_name"], video["width"], video["height"], int(video["nb_frames"])))
-        self.assertAlmostEqual(1, float(video["duration"]), places=2)
-        raw = subprocess.check_output([self.card.encoder, "-v", "error", "-i", path,
-                                       "-vf", "crop=4:4", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+        # The image ships FFmpeg alone. Decode once, without duplicating or dropping frames.
+        decoded = subprocess.run([
+            self.card.encoder, "-hide_banner", "-nostats", "-xerror", "-i", path,
+            "-map", "0:v:0", "-vf", "crop=4:4", "-fps_mode", "passthrough",
+            "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+        ], check=False, capture_output=True)
+        log = decoded.stderr.decode(errors="replace")
+        self.assertEqual(0, decoded.returncode, log)
+        info = log.partition("Stream mapping:")[0]
+        streams = [line for line in info.splitlines() if line.strip().startswith("Stream #0:")]
+        self.assertEqual(1, len(streams), info)
+        self.assertRegex(streams[0], r"\bVideo: h264\b.*\b640x480\b")
+        self.assertIn("Duration: 00:00:01.00,", info)
+        raw = decoded.stdout
         self.assertEqual(fps * 4 * 4 * 3, len(raw))
         self.assertGreater(min(raw[index::3]), 230)
         for channel in ({0, 1, 2} - {index}):
