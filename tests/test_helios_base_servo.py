@@ -157,6 +157,7 @@ def test_invalid_starts_do_not_subscribe(config, args):
     card._subscribe = lambda _: pytest.fail("subscription started")
     assert card.dispatch("start", args)["state"] == "error"
     assert card.relative._servo_cancel is None
+    assert card.dry and card.topic == servo.TOPIC
 
 
 def test_explicit_motion_interrupts_servo_and_unconfirmed_stop_blocks():
@@ -205,7 +206,7 @@ class Nav:
 
 def test_irregular_parent_exit_stops_and_releases(monkeypatch):
     nav = Nav()
-    packets = iter([True, [.06, -.1, time.monotonic() + 1]])
+    packets = iter([True, [.06, -.1, time.monotonic() + 1, False]])
     def receive(*_):
         packet = next(packets, None)
         if packet is None:
@@ -219,7 +220,7 @@ def test_irregular_parent_exit_stops_and_releases(monkeypatch):
 
 
 def test_no_replay_after_expiry_or_cancel_during_acquire(monkeypatch):
-    monkeypatch.setattr(worker, "request", lambda _, k: True if k == "admit" else [.1, .2, 0.])
+    monkeypatch.setattr(worker, "request", lambda _, k: True if k == "admit" else [.1, .2, 0., False])
     for cancelled in (True, False):
         nav, event = Nav(), threading.Event()
         if cancelled:
@@ -237,6 +238,65 @@ def test_refusal_never_brakes_another_owner(monkeypatch):
     assert not nav.calls
 
 
+@pytest.mark.parametrize("level,codes,expected", [
+    (0, [], "ready"), (1, [(2, 2)], "waking"), (1, [(2, 1), (116, 1)], "waking"),
+    (1, [], None), (1, [(116, 1)], None), (1, [(2, 2), (99, 1)], None), (2, [(2, 2)], None),
+])
+def test_wake_requires_explicit_fresh_motor_notice(clock, level, codes, expected):
+    health = worker.Health()
+    assert health() is None
+    notices = [SimpleNamespace(exception_moudle=m, exception_code=c) for m, c in codes]
+    health.observe(SimpleNamespace(robot_exception=level, exceptions=notices))
+    assert health() == expected
+    time.sleep(.31)
+    assert health() is None
+
+
+@pytest.mark.parametrize("moving", [True, False])
+def test_wake_window_expires_and_is_not_reset_by_zero_frames(clock, moving, monkeypatch):
+    nav = Nav()
+    start = time.monotonic()
+    duration = worker.motion.WAKE_S if moving else worker.motion.WAKE_MAX_S
+
+    def receive(_, name):
+        if name == "admit":
+            return True
+        time.sleep(duration / 2)
+        assert time.monotonic() <= start + duration
+        return [0., 0., time.monotonic() + .1, moving and name == "tick"]
+
+    monkeypatch.setattr(worker, "request", receive)
+    outcome = worker.run(nav, None, threading.Event(), lambda: "waking", .1, .25)
+    assert outcome == ("chassis_fault", True, True)
+    assert nav.calls == ["acquire", (0., 0.), (0., 0.), "release"]
+
+
+def test_timeout_during_wake_never_retries_or_writes(monkeypatch):
+    nav = Nav()
+
+    def timeout():
+        nav.calls.append("timeout")
+        raise TimeoutError
+
+    nav.set_third_speed_ctrl = timeout
+    monkeypatch.setattr(worker, "request", lambda *_: True)
+    assert worker.run(nav, None, threading.Event(), lambda: "waking", .1, .25)[0] == "control_refused"
+    assert nav.calls == ["timeout"]
+
+
+@pytest.mark.parametrize("exit_code,reason", [(None, "worker_startup_timeout"), (1, "worker_startup_failed")])
+def test_first_message_failure_is_distinct_from_unconfirmed_release(clock, exit_code, reason):
+    card = make(LIVE)
+
+    def receive(_):
+        time.sleep(.5)
+        raise TimeoutError
+
+    assert card._exchange(SimpleNamespace(recv=receive), SimpleNamespace(poll=lambda: exit_code)) == (
+        reason, None, None)
+    assert card.confirmed is None
+
+
 def wait_for(predicate):
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
@@ -247,7 +307,8 @@ def wait_for(predicate):
 
 
 @pytest.mark.parametrize("failure", ["none", "release", "stream", "feedback", "no_ack",
-                                     "arrived", "unsettled", "denied"])
+                                     "arrived", "unsettled", "denied", "late_reply",
+                                     "wake", "cancel_wake", "drift_wake"])
 def test_sdk_process_with_fake_vendor_modules(tmp_path, monkeypatch, failure):
     """Exercise the shipped worker script, fd passing, stop and ownership, without a network."""
     import subprocess
@@ -262,14 +323,16 @@ def test_sdk_process_with_fake_vendor_modules(tmp_path, monkeypatch, failure):
 class ClientConfig: pass
 def init_client(config): return True
 """)
-    (tmp_path / "exception.py").write_text("""
+    waking = failure.endswith("wake")
+    (tmp_path / "exception.py").write_text(f"""
 import threading, time
 from types import SimpleNamespace
 def has_exception_dev(): return True
 def exception_state(cb):
     def report():
         while True:
-            cb(SimpleNamespace(robot_exception=0, exceptions=[]))
+            codes = [SimpleNamespace(exception_moudle=2, exception_code=2)] if {waking} else []
+            cb(SimpleNamespace(robot_exception=int(bool(codes)), exceptions=codes))
             time.sleep(.01)
     threading.Thread(target=report,daemon=True).start()
 """)
@@ -279,9 +342,12 @@ Vector3 = Twist = SimpleNamespace
 def record(event):
     with open({str(log)!r}, "a") as out: print(event, file=out)
 def has_nav_dev(): return True
+attempts = 0
 def set_third_speed_ctrl():
+    global attempts
+    attempts += 1
     record("acquire")
-    return {failure != 'denied'}
+    return {failure != 'denied'} and attempts > {int(waking)}
 def send_third_expected_speed(cmd):
     record("drive" if cmd.linear.x or cmd.angular.z else "zero")
     return True
@@ -306,8 +372,15 @@ def close_third_speed_ctrl():
     start = card.dispatch("start", {"dry_run": False, "confirm_motion": True})
     assert start["state"] == "loading"
     try:
+        if waking:
+            wait_for(lambda: log.exists() and "acquire" in log.read_text())
+            card._receive(frame(100), card.cancel)
+            if failure == "cancel_wake":
+                card.dispatch("stop", {})
+            if failure == "drift_wake":
+                card.read = lambda: dict(sample(), position=[.02, 0, None])
         wait_for(lambda: card.state != "loading")
-        if failure == "denied":
+        if failure in ("denied", "cancel_wake", "drift_wake"):
             wait_for(lambda: not card.thread.is_alive())
             assert log.read_text().splitlines() == ["acquire"]
             assert card.fault == "control_refused" and card.confirmed is False
@@ -315,20 +388,30 @@ def close_third_speed_ctrl():
             assert card.dispatch("stop", {})["state"] == "error"
             assert card.dispatch("recover", {"confirm_control_free": "true"})["state"] == "error"
             confirmed = {"confirm_control_free": True}
-            monkeypatch.setattr(servo, "stationary", lambda read: False)
+            monkeypatch.setattr(servo, "stationary", lambda read, timeout: False)
             assert card.dispatch("recover", confirmed)["state"] == "error" and card.relative.busy()
-            monkeypatch.setattr(servo, "stationary", lambda read: True)
+            monkeypatch.setattr(servo, "stationary", lambda read, timeout: timeout == 2.)
             result = card.dispatch("recover", confirmed)
             assert result["state"] == "idle" and not card.relative.busy()
             assert all(result[key] is None for key in ("zero_accepted", "released", "stop_confirmed"))
             assert log.read_text().splitlines() == ["acquire"]
             return
         assert card.state == "ready", (card.fault, log.read_text() if log.exists() else "")
+        if waking:
+            assert log.read_text().splitlines()[:2] == ["acquire", "acquire"]
+            assert card.received == 0 and "drive" not in log.read_text()
         time.sleep(.005)
         card._receive(frame(), card.cancel)
         wait_for(lambda: log.exists() and "drive" in log.read_text())
         if failure == "feedback":
             card.read = lambda: dict(sample(), available=False)
+        elif failure == "late_reply":
+            def slow_once():
+                card.read = sample
+                time.sleep(.25)  # Worker waits only 100 ms for the next command.
+                return sample()
+
+            card.read = slow_once
         elif failure in ("arrived", "unsettled"):
             if failure == "unsettled":
                 card.read = lambda: dict(sample(), velocity=[.01, 0, None])
@@ -357,6 +440,9 @@ def close_third_speed_ctrl():
                 assert info["error"] == "command_expired"
             elif failure == "feedback":
                 assert info["error"] == "stale_feedback"
+            elif failure == "late_reply":
+                assert info["error"] == "TimeoutError" and info["state"] == "error"
+                assert log.read_text().splitlines().count("acquire") == 1
             else:
                 assert info["state"] == "paused"
                 assert card.dispatch("resume", {})["state"] == "error"
@@ -430,6 +516,7 @@ def test_failed_subscription_releases_reservation():
     card._subscribe = raise_error
     assert card.dispatch("start", {"dry_run": False, "confirm_motion": True})["state"] == "error"
     assert card.relative._servo_cancel is None and card.thread is None
+    assert card.dry and card.topic == servo.TOPIC
 
 
 def timed_peer(card):
@@ -449,6 +536,7 @@ def test_timed_motion_or_unconfirmed_stop_refuses_servo(block):
     setattr(drive, block, True)
     result = card.dispatch("start", {"dry_run": False, "confirm_motion": True})
     assert result["state"] == "error" and not card.relative.busy() and not card.thread
+    assert card.dry
 
 
 @pytest.mark.parametrize("action", ["move", "stop_move"])
@@ -508,12 +596,10 @@ def test_deployment_and_per_session_limits_only_tighten():
     assert caps[0] == .05 and caps[-1] == pytest.approx(math.radians(4))
 
 
-def test_preview_and_physical_receiver_must_not_be_enabled_together():
-    card = make(dict(LIVE, loco_servo={"enabled": True}))
-    for args in ({}, {"dry_run": False, "confirm_motion": True}):
-        assert "loco_servo" in card.dispatch("start", args)["error"]
-        assert not card.relative.busy() and card.thread is None
-    card = make({"loco_servo": {"enabled": False}})
+def test_canvas_topic_is_only_changed_after_admission():
+    card = make()
+    assert "error" in card.dispatch("start", {"input_topic": "/other", "dry_run": False})
+    assert card.topic == servo.TOPIC and card.dry
     assert card.dispatch("start", {"input_topics": ["/cmd"]})["input_topic"] == "/cmd"
     card.stop()
 
@@ -593,7 +679,7 @@ def test_worker_never_reports_failed_braking_as_accepted(monkeypatch, failure):
 
     nav.send_third_expected_speed = write
     health = iter([True, True, failure != "health"])
-    packets = iter([True, [.04, .1, time.monotonic() + 1], None])
+    packets = iter([True, [.04, .1, time.monotonic() + 1, False], None])
     monkeypatch.setattr(worker, "request", lambda *_: next(packets))
     reason, zero, release = worker.run(nav, None, threading.Event(), lambda: next(health), .1, .25)
     assert release and zero == (failure != "zero")

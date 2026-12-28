@@ -9,7 +9,32 @@ import sys
 import threading
 import time
 
-from rokae.helios.relative_move_worker import RATE_HZ, Exceptions
+from rokae.helios import relative_move_worker as motion
+
+
+class Health:
+    """Classify each complete SDK sample once, before publishing its receipt time."""
+
+    def __init__(self):
+        self.faults = motion.Exceptions()
+        self.latest = (0., None)
+        self.seen = threading.Event()
+
+    def observe(self, sample):
+        self.faults.on_state(sample)
+        level, codes, _ = self.faults.state
+        state = None
+        if level == 0:
+            state = "ready"
+        # The scheduler heartbeat alone is not evidence of motor wake-up.
+        elif codes & (motion.WAKE_CODES - {(116, 1)}) and self.faults.blocked(waking=True) is None:
+            state = "waking"
+        self.latest = time.monotonic(), state
+        self.seen.set()
+
+    def __call__(self):
+        stamp, state = self.latest
+        return state if time.monotonic() - stamp < motion.FRESH_S else None
 
 
 def request(channel, name):
@@ -17,19 +42,24 @@ def request(channel, name):
     return json.loads(channel.recv(512))
 
 
-def drive(nav, channel, cancel, healthy, max_v, max_w):
+def drive(nav, channel, cancel, health, max_v, max_w):
     """Pull exactly one expiring command per write. A dead parent cannot feed the base."""
-    period = 1 / RATE_HZ
+    period = 1 / motion.RATE_HZ
     pull = "tick"
+    started = time.monotonic()
+    moved = False
     while not cancel.is_set():
         began = time.monotonic()
         packet = request(channel, pull)
         if packet is None or cancel.is_set():
             return "stopped"
-        vx, wz, until = packet
+        vx, wz, until, moving = packet
         if not all(math.isfinite(x) for x in packet) or not (0 <= vx <= max_v and abs(wz) <= max_w):
             return "invalid_command"
-        if not healthy():
+        moved = moved or moving
+        state = health()
+        wake_limit = motion.WAKE_S if moved else motion.WAKE_MAX_S
+        if not state or (state == "waking" and time.monotonic() - started >= wake_limit):
             return "chassis_fault"
         cmd = twist(nav, vx, wz)
         if time.monotonic() >= until:
@@ -51,17 +81,29 @@ def twist(nav, vx, wz):
     return cmd
 
 
-def run(nav, channel, cancel, healthy, max_v, max_w):
-    if cancel.is_set() or not healthy() or not request(channel, "admit") or cancel.is_set():
-        return "not_admitted", None, None
-    if not healthy():
-        return "not_admitted", None, None
-    # Never retry or brake another owner on refusal. A timeout is ambiguous.
-    if not nav.set_third_speed_ctrl():
-        return "control_refused", None, None
+def run(nav, channel, cancel, health, max_v, max_w):
+    attempted = granted = False
+
+    def acquire():
+        nonlocal attempted, granted
+        # Recheck the parent session, feedback and fault stream on every try.
+        if not health() or not request(channel, "admit") or cancel.is_set() or not health():
+            raise motion.Stopped
+        attempted = True
+        granted = bool(nav.set_third_speed_ctrl())
+        if not granted and health() != "waking":
+            raise motion.Stopped  # A generic refusal is not permission to retry.
+        return granted
+
+    try:
+        motion.acquire_control(acquire, cancel, sleep=cancel.wait)
+    except (motion.Stopped, TimeoutError):
+        pass
+    if not granted:
+        return ("control_refused" if attempted else "not_admitted"), None, None
     zeroed = released = False
     try:
-        reason = drive(nav, channel, cancel, healthy, max_v, max_w)
+        reason = drive(nav, channel, cancel, health, max_v, max_w)
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
         reason = type(exc).__name__
     finally:
@@ -73,6 +115,7 @@ def run(nav, channel, cancel, healthy, max_v, max_w):
 
 
 def main(fd, host, port, max_v, max_w):
+    motion.LOG_NAME = "base_servo"
     channel = socket.socket(fileno=int(fd))
     channel.settimeout(0.1)
     cancel = threading.Event()
@@ -92,20 +135,10 @@ def main(fd, host, port, max_v, max_w):
     if not rpc.init_client(config) or not nav.has_nav_dev() or not exception.has_exception_dev():
         channel.send(b'["sdk_unavailable",null,null]')
         return
-    faults = Exceptions()
-    latest = 0.
-
-    def observe(sample):
-        nonlocal latest
-        faults.on_state(sample)
-        latest = time.monotonic()
-
-    def healthy():
-        return faults.blocked() is None and time.monotonic() - latest < 0.3
-
-    exception.exception_state(observe)
-    faults.seen.wait(1)
-    outcome = run(nav, channel, cancel, healthy, float(max_v), float(max_w))
+    health = Health()
+    exception.exception_state(health.observe)
+    health.seen.wait(1)
+    outcome = run(nav, channel, cancel, health, float(max_v), float(max_w))
     channel.send(json.dumps(outcome).encode())
 
 

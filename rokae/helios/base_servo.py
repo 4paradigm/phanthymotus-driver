@@ -15,7 +15,8 @@ from common.control import ControlSink, parse_descriptor
 from common.vendor_runtime import tool
 
 from .chassis_move import MAX_ANGULAR_DEG_S, MAX_LINEAR_M_S
-from .relative_move import DRIVER_ROOT, _positive
+from .feedback import positive_number
+from .relative_move import DRIVER_ROOT
 from .relative_move_worker import (
     ANGULAR_ACCEL,
     AT_REST_M,
@@ -48,13 +49,15 @@ def deployment(config):
 
 
 def descriptor(config):
+    def limit(key, default):
+        return positive_number(config.get(key, default), key)
+
     # The existing translation and turn caps are ceilings, not servo calibration.
-    vx = min(_positive(config, "servo_max_linear_m_s", 0.1), MAX_LINEAR_M_S,
-             _positive(config, "chassis_max_linear_m_s", MAX_LINEAR_M_S),
-             _positive(config, "relative_max_linear_m_s", 0.3))
-    wz = min(_positive(config, "servo_max_angular_rad_s", 0.25),
-             math.radians(min(MAX_ANGULAR_DEG_S, _positive(config, "chassis_max_angular_deg_s", MAX_ANGULAR_DEG_S))),
-             math.radians(_positive(config, "relative_max_angular_deg_s", 30)))
+    vx = min(limit("servo_max_linear_m_s", 0.1), MAX_LINEAR_M_S,
+             limit("chassis_max_linear_m_s", MAX_LINEAR_M_S), limit("relative_max_linear_m_s", 0.3))
+    wz = min(limit("servo_max_angular_rad_s", 0.25),
+             math.radians(min(MAX_ANGULAR_DEG_S, limit("chassis_max_angular_deg_s", MAX_ANGULAR_DEG_S))),
+             math.radians(limit("relative_max_angular_deg_s", 30)))
     raw = {
         "control_interface": "motus.control/1", "mode": "twist", "dof": 6,
         "joint_names": ["vx", "vy", "vz", "wx", "wy", "wz"], "frame": "base_link",
@@ -119,14 +122,11 @@ class HeliosBaseServo:
         except (ValueError, OverflowError):
             self.config_error = "invalid or missing servo speed limits; real motion disabled"
             self.raw, self.enabled = descriptor({k: v for k, v in config.items() if not k.startswith("servo_")}), False
-        preview = config.get("loco_servo")
-        self.preview_enabled = isinstance(preview, dict) and preview.get("enabled", True) is True
         self.host = config.get("odometry_sdk_host")
         self.port = str(config.get("odometry_sdk_port", 9003))
         if self.enabled and not self.host:
             self.config_error = "odometry SDK host required for real motion"
             self.enabled = False
-        self.enabled = self.enabled and not self.preview_enabled
         self.namespace, self.ros2 = namespace, ros2
         self.relative, self.read = relative, odometry.payload
         self.lock = threading.RLock()
@@ -182,7 +182,6 @@ class HeliosBaseServo:
         stopping = self.cancel.is_set() and self.state in ("loading", "ready")
         return {"state": "stopping" if stopping else self.state, "input_topic": self.topic, "dry_run": self.dry,
                 "topic_in": [{"topic": self.topic, "format": "control/velocity"}] if self.sub is not None else [],
-                "preview_enabled": self.preview_enabled,
                 "config_error": self.config_error,
                 "motion_enabled": self.enabled, "control_interface": copy.deepcopy(self.raw),
                 "last_seq": self.last_seq,
@@ -323,7 +322,9 @@ class HeliosBaseServo:
                     or self.writes or self.thread.is_alive()):
                 return {"state": "error", "error": "requires refused control and verified free ownership"}
             session = self.cancel
-        quiet = stationary(self.read)
+        # Bound this synchronous MCP call separately from motion shutdown.
+        # The full AT_REST_S interval of new observations is still required.
+        quiet = stationary(self.read, timeout=2.)
         with self.lock:
             if not quiet or self.cancel is not session or self.state != "error":
                 return {"state": "error", "error": "stationary feedback in the same session required"}
@@ -353,12 +354,11 @@ class HeliosBaseServo:
             if action not in ("start", "resume"):
                 return None
             try:
-                if self.preview_enabled:
-                    raise ValueError("disable loco_servo preview before starting base_servo")
                 if self.state != ("idle" if action == "start" else "paused"):
                     raise ValueError("stop before restarting, resume only from paused")
                 if self.thread and self.thread.is_alive():
                     raise ValueError("session is still stopping")
+                topic, dry = self.topic, self.dry
                 if action == "start":
                     topics = args.get("input_topics", [])
                     if not isinstance(topics, list) or len(topics) > 1:
@@ -372,19 +372,21 @@ class HeliosBaseServo:
                         raise ValueError("absolute input_topic required")
                     if type(dry) is not bool:
                         raise ValueError("dry_run must be boolean")
-                    self.topic, self.dry = topic, dry
-                    self.last_seq = -1
-                if not self.dry and (not self.enabled or args.get("confirm_motion") is not True):
+                if not dry and (not self.enabled or args.get("confirm_motion") is not True):
                     raise ValueError(self.config_error or "requires a verified deployment and confirm_motion=true")
-                self._begin()
+                self._begin(topic, dry)
+                if action == "start":
+                    self.last_seq = -1
                 return self._info()
             except (ValueError, TypeError, RuntimeError, ImportError, OSError) as exc:
                 return {"state": "error", "error": str(exc)}
 
-    def _begin(self):
+    def _begin(self, topic, dry):
         session = threading.Event()
-        if not self.dry:
+        if not dry:
             self.relative.reserve_servo(session)
+        previous = self.topic, self.dry
+        self.topic, self.dry = topic, dry
         self.cancel = session
         self.writes = 0
         self.want_idle = False
@@ -397,10 +399,11 @@ class HeliosBaseServo:
             self.thread = threading.Thread(target=self._run, name="helios-base-servo", daemon=True)
             self.thread.start()
         except Exception:
+            self.topic, self.dry = previous
             self.cancel.set()
             self.state = "idle"
             self.thread = None
-            if not self.dry:
+            if not dry:
                 self.relative.release_servo(self.cancel)
             self._detach()
             raise
@@ -469,7 +472,10 @@ class HeliosBaseServo:
 
     def _exchange(self, channel, proc):
         # The worker requests each sample, so a slow SDK cannot build a queue.
-        until = time.monotonic() + 4
+        # Allow for interpreter startup, SDK connection and first health sample.
+        # After admission each retry has its own handshake, not a longer lease.
+        until = time.monotonic() + 6
+        anchor = None
         while time.monotonic() < until:
             try:
                 message = channel.recv(512)
@@ -478,19 +484,25 @@ class HeliosBaseServo:
                     break
                 continue
             if message not in (b"admit", b"tick", b"ack"):
-                report = json.loads(message)
-                with self.lock:
-                    if report[0] == "not_admitted" and not self.cancel.is_set():
-                        self.fault = "preflight_refused"
-                    self.cancel.set()
-                    self._hold()
-                    self.state = "stopping"
-                return report
+                return self._report(message)
             with self.lock:
-                if not self.cancel.is_set() and not fresh(self.read(), time.time() * 1000):
-                    self.fault = "stale_feedback"
-                    self.cancel.set()
+                moving = False
+                if not self.cancel.is_set():
+                    sample = self.read()
+                    if not fresh(sample, time.time() * 1000):
+                        self.fault = "stale_feedback"
+                        self.cancel.set()
+                    else:
+                        moving = any((*sample["velocity"][:2], sample["yaw_speed"]))
                 if message == b"admit":
+                    if not self.cancel.is_set():
+                        x, y = sample["position"][:2]
+                        yaw = sample["rpy"][2]
+                        anchor = anchor or (x, y, yaw)
+                        if (moving or math.hypot(x - anchor[0], y - anchor[1]) > AT_REST_M
+                                or abs(math.remainder(yaw - anchor[2], math.tau)) > AT_REST_RAD):
+                            self.fault = "stationary_feedback_required"
+                            self.cancel.set()
                     if not self.cancel.is_set():
                         self.confirmed = False  # A lost acquire reply is ambiguous.
                     channel.send(json.dumps(not self.cancel.is_set()).encode())
@@ -505,7 +517,25 @@ class HeliosBaseServo:
                     self._tick()
                 packet = None
                 if not self.cancel.is_set():
-                    packet = [self.output[0], self.output[5], self.deadline or time.monotonic() + 0.1]
-                channel.send(json.dumps(packet).encode())
+                    packet = [self.output[0], self.output[5], self.deadline or time.monotonic() + 0.1, moving]
+                try:
+                    channel.send(json.dumps(packet).encode())
+                except OSError:
+                    # A slow parent may reply after the worker timed out, braked,
+                    # sent its report and closed. Read that datagram, never retry
+                    # the command. No report still means an unconfirmed stop.
+                    return self._report(channel.recv(512))
                 until = time.monotonic() + 1
+        if self.confirmed is None:
+            return ("worker_startup_timeout" if proc.poll() is None else "worker_startup_failed"), None, None
         raise RuntimeError("worker did not report release")
+
+    def _report(self, message):
+        report = json.loads(message)
+        with self.lock:
+            if report[0] == "not_admitted" and not self.cancel.is_set():
+                self.fault = "preflight_refused"
+            self.cancel.set()
+            self._hold()
+            self.state = "stopping"
+        return report
