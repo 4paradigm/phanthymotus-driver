@@ -6,7 +6,7 @@ import math
 import os
 import threading
 import time
-from factory_ros import CAMERAS, FactorySensors
+from factory_ros import CAMERAS, MANIP_FEEDS, FactorySensors
 from firmware_rpc import FirmwareRpc
 from native_skills import NativeSkills
 from joint_contract import LIFT_NATIVE_ID, lift_limits, lift_identity
@@ -48,6 +48,8 @@ class NativeBackend:
             # This is a local cached snapshot, not a blocking vendor call. Keep
             # joint telemetry out of the pool occupied by camera/network I/O.
             return self.factory.read()
+        if method == 'grasp.telemetry_latest':
+            return self._grasp_telemetry_latest()
         # Do not block the ROS reader or serialize camera frames behind status RPCs.
         return await asyncio.to_thread(self.call, method, params)
 
@@ -148,9 +150,58 @@ class NativeBackend:
             return self.factory.stop()
         if method == 'joints.latest':
             return self.factory.read()
+        if method.startswith('grasp.'):
+            return self._grasp(method, params)
         if method.startswith('camera.'):
             return self._camera(method, params)
         raise RuntimeError('native_method_not_yet_available: '+method)
+
+    def _grasp_telemetry_latest(self):
+        out = {'available': False, 'feeds': {}}
+        for name in MANIP_FEEDS:
+            try:
+                out['feeds'][name] = {'available': True, **self.factory.read_feed(name)}
+            except Exception as exc:
+                out['feeds'][name] = {'available': False, 'error': str(exc)}
+        required = ('left_eef', 'right_eef', 'left_ft', 'right_ft')
+        out['available'] = all(out['feeds'][k]['available'] for k in required)
+        return out
+
+    def _grasp(self, method, params=None):
+        params = params or {}
+        if method == 'grasp.telemetry_start':
+            started = [self.factory.start_feed(name) for name in MANIP_FEEDS]
+            return {'started': [s['feed'] for s in started], 'read_only': True}
+        if method == 'grasp.telemetry_stop':
+            for name in MANIP_FEEDS:
+                self.factory.stop_feed(name)
+            return {'state': 'idle', 'read_only': True}
+        if method == 'grasp.telemetry_latest':
+            return self._grasp_telemetry_latest()
+        if method == 'grasp.depth_capture':
+            camera_id = params.get('camera_id', 'camera-head-rgbd')
+            if camera_id not in CAMERAS:
+                raise ValueError('unsupported_grasp_depth_camera: ' + str(camera_id))
+            timeout_s = float(params.get('timeout_s', 3.0))
+            if not math.isfinite(timeout_s) or not 0.1 <= timeout_s <= 10.0:
+                raise ValueError('invalid_depth_capture_timeout')
+            lease = self.factory.acquire(camera_id, 'depth')
+            try:
+                deadline = time.monotonic() + timeout_s
+                last_err = None
+                while time.monotonic() < deadline:
+                    try:
+                        return self.factory.read(camera_id, 'depth')
+                    except Exception as exc:
+                        last_err = exc
+                        time.sleep(0.05)
+                raise RuntimeError('grasp_depth_capture_timeout: ' + str(last_err))
+            finally:
+                try:
+                    self.factory.release(lease)
+                except Exception:
+                    pass
+        raise RuntimeError('native_method_not_yet_available: ' + method)
 
     def _chest_panel(self, method, params=None):
         servo = 'rosanext.hardware.grpc.Servo'

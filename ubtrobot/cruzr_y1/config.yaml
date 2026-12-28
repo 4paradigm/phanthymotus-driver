@@ -25,6 +25,30 @@ plugins:
     hz: 1
   arm_gesture:
     enabled: true
+  dual_arm_grasp:
+    # Disabled by default until supervised on-robot validation completes.
+    enabled: false
+    backend: factory_primitives_v1
+    # Set true only during engineering calibration to expose direct torso XYZ target params.
+    debug_torso_target: false
+    # Verified on installed Cruzr Y1 (robot_rosa_client.cpp InitDefaultXTorsoEEPubWriters):
+    # /mc/manipulation/{left,right}_eef_calibrated/PoseStamped publishes X_TorsoEE with frame_id="".
+    allow_empty_eef_frame_id: true
+    # Visual coordinate space for (point_x, point_y): preview (640x480 letterbox) or native (640x360).
+    coordinate_space: preview
+    table_z_min_m: -0.28
+    # Light-force squeeze stop threshold (N); recommended 5.0~6.0 N for first supervised hardware grasp.
+    max_force_n: 8.0
+    max_force_cap_n: 15.0
+    collision_abort_n: 25.0
+    lift_height_m: 0.08
+    max_lift_height_m: 0.20
+    squeeze_step_m: 0.025
+    clearance_m: 0.04
+    # Place strategy: contact (lower torso + factory contact detection) or release_only.
+    place_mode: contact
+    # Optional fixed torso drop height (m) before place; null auto-uses last pick lift height.
+    drop_lift_m: null
   joints:
     enabled: true
     hz: 30
