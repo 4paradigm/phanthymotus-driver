@@ -1,9 +1,8 @@
 """Helios four-axis body card: leg lift j1..j3 and waist yaw j4.
 
-The card shares the driver's single InexJointController with arm_control, so the
-arm and the body never hold the iNex HMI lease at the same time from this
-process. Every motion or power action runs asynchronously and reports its
-outcome through ACP.
+Waist and arm_control share an InexJointController. The controller serializes
+their iNex HMI sessions. Each motion or power action reports its outcome
+asynchronously through ACP.
 """
 
 from __future__ import annotations

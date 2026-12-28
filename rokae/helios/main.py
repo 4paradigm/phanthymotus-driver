@@ -7,6 +7,7 @@ logsafe.install()
 import os
 import signal
 import threading
+import time
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -25,6 +26,7 @@ from .relative_move import HeliosRelativeMove
 from .chassis_move import HeliosChassisMove
 from .waist import HeliosWaist
 from .audio import HeliosMic, HeliosSpeaker
+from .head_position import SHUTDOWN_TIMEOUT, HeliosHeadPosition
 
 
 def main():
@@ -41,9 +43,13 @@ def main():
     namespace = resolve_namespace(config)
     depth_card = create_depth_card(config, ros2, namespace)
     chassis = chassis_feedback(config)
+    state_url = os.environ.get("HELIOS_STATE_URL", config["state_url"])
+    motion_enabled = os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1"
     arm_control = None
-    if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
-        arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
+    if motion_enabled:
+        arm_control = InexJointController(state_url)
+    # Arm, waist and head share one iNex lease holder per process.
+    head = HeliosHeadPosition(arm_control, motion_gate=motion_gate, config=config)
     relative_move, base_drive = HeliosRelativeMove(config), HeliosChassisMove(config)
     HeliosRelativeMove.share_base(relative_move, base_drive)  # one card drives the base at a time
     plugins = [HeliosJoints(config, namespace, ros2),
@@ -55,11 +61,10 @@ def main():
                relative_move,
                base_drive,
                HeliosJointMove(config, controller=arm_control),
-               # Shares arm_control's controller: one iNex lease holder per process.
                HeliosWaist(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
                HeliosMic(config, namespace, ros2),
-               HeliosSpeaker(config, ros2)]
+               HeliosSpeaker(config, ros2), head]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
@@ -90,11 +95,19 @@ def main():
               f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:
-        bundle.stop_all()
-        depth_card.join()
-        executor.shutdown()
-        server.server_close()
-        rclpy.shutdown(context=context)
+        # Use one deadline while head cleanup and ACP run alongside other cards' stops.
+        head_deadline = time.monotonic() + SHUTDOWN_TIMEOUT
+        try:
+            # Signal cancellation before any sibling stop can block. stop() is idempotent.
+            head.stop()
+            bundle.stop_all()
+            depth_card.join()
+            executor.shutdown()
+            server.server_close()
+            rclpy.shutdown(context=context)
+        finally:
+            if not head.wait_for_shutdown(head_deadline):
+                print("[head] iNex cleanup or ACP delivery did not finish before shutdown", flush=True)
 
 
 if __name__ == "__main__":
