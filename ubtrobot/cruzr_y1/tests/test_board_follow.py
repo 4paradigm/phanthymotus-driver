@@ -1,0 +1,148 @@
+"""The board session: what it sends, what it reads back, and how it says it ended."""
+import base64
+import io
+import json
+import subprocess
+import tarfile
+import unittest
+from unittest.mock import patch
+
+import board_follow
+import board_login
+
+URDF = '<robot name="cruzr_y1"><link name="base_link"/></robot>'
+
+
+class FakeStdin:
+    def __init__(self):
+        self.written = []
+        self.closed = False
+
+    def write(self, text):
+        self.written.append(text)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class FakeProcess:
+    def __init__(self, events=(), exits=True, final_code=0):
+        self.stdin = FakeStdin()
+        self.stdout = io.StringIO(''.join(json.dumps(event) + '\n' for event in events))
+        self.stderr = io.StringIO('')
+        self.returncode = None
+        self.exits = exits
+        self.final_code = final_code
+        self.terminated = False
+        self.killed = False
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if not self.exits:
+            raise subprocess.TimeoutExpired('ssh', timeout)
+        self.returncode = self.final_code
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+        self.exits = True
+
+    def kill(self):
+        self.killed = True
+        self.exits = True
+        self.returncode = -9
+
+
+class PayloadTests(unittest.TestCase):
+    def test_the_payload_carries_the_runner_the_arm_model_and_the_urdf(self):
+        raw = base64.b64decode(board_follow._payload(URDF))
+        with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as archive:
+            self.assertEqual({'follow_runner.py', 'arm_follow.py', 'arm_model.py', 'arm_collision.py',
+                              'joint_contract.py', 'armlink.py', 'arm_link.c', 'cruzr_y1.urdf'},
+                             set(archive.getnames()))
+            self.assertEqual(b'<robot', archive.extractfile('cruzr_y1.urdf').read()[:6])
+
+    def test_a_session_without_a_model_never_asks_the_board(self):
+        with patch.object(board_login, 'ssh_command') as ssh:
+            with self.assertRaises(board_follow.BoardFollowError) as caught:
+                board_follow.BoardFollow(None).start(60)
+        self.assertEqual('arm_urdf_unavailable', caught.exception.reason)
+        ssh.assert_not_called()
+
+    def test_the_remote_script_runs_the_runner_in_the_motion_container(self):
+        command = board_follow._remote(board_follow._payload(URDF), 30)
+        script = base64.b64decode(command[len('sh -c "$(echo '):-len(' | base64 -d)"')]).decode()
+        self.assertIn('walker-motion', script)
+        self.assertIn('manipulation_robot_app-', script)
+        self.assertIn('docker', script)
+        self.assertIn('gcc', script)
+        self.assertIn('follow_runner.py', script)
+        self.assertIn('timeout --signal=TERM', script)
+        # The runner's stdin is still the SSH connection, for the stop line.
+        self.assertNotIn('base64 -d | sh', script)
+
+
+class SessionTests(unittest.TestCase):
+    def start(self, events, **kw):
+        process = FakeProcess(events, **kw)
+        follow = board_follow.BoardFollow(URDF, popen=lambda *args, **kwargs: process)
+        with patch.object(board_login, 'ssh_command', return_value=['ssh', 'board', 'cmd']) as ssh:
+            follow.start(60)
+        self.command = ssh.call_args.args[0]
+        return follow, process
+
+    def test_events_are_read_and_an_asked_end_is_confirmed(self):
+        follow, process = self.start([{'event': 'ready', 'arm': 'left'},
+                                      {'event': 'ended', 'reason': 'stopped'}])
+        self.assertEqual('ready', follow.next_event(1)['event'])
+        self.assertEqual('ended', follow.next_event(1)['event'])
+        self.assertEqual('stopped', follow.stop(0.5)['reason'])
+        self.assertEqual(['stop\n'], process.stdin.written)
+        self.assertTrue(process.stdin.closed)
+
+    def test_a_session_that_ended_by_itself_is_not_asked_again(self):
+        follow, process = self.start([{'event': 'ready'},
+                                      {'event': 'ended', 'reason': 'arm_does_not_follow'}])
+        follow.next_event(1)
+        follow.next_event(1)
+        process.returncode = 0
+        self.assertEqual('arm_does_not_follow', follow.stop(0.5)['reason'])
+        self.assertEqual([], process.stdin.written)
+
+    def test_an_end_that_cannot_be_confirmed_is_reported(self):
+        follow, process = self.start([{'event': 'ready'}], exits=False)
+        follow.next_event(1)
+        with self.assertRaises(board_follow.BoardFollowError) as caught:
+            follow.stop(0.05)
+        self.assertTrue(caught.exception.reason.startswith('hand_guiding_stop_unconfirmed'))
+        self.assertTrue(process.terminated)
+
+    def test_an_ssh_error_is_a_short_reason_without_the_key(self):
+        follow = board_follow.BoardFollow(URDF)
+        with patch.object(board_login, 'ssh_command', side_effect=board_login.BoardError('board_key_missing')):
+            with self.assertRaises(board_follow.BoardFollowError) as caught:
+                follow.start(60)
+        self.assertEqual('board_key_missing', caught.exception.reason)
+        self.assertIsNone(follow.process)
+
+    def test_a_session_that_never_started_needs_no_stop(self):
+        follow = board_follow.BoardFollow(URDF)
+        self.assertEqual('not_started', follow.stop()['reason'])
+
+    def test_a_payload_that_would_not_fit_the_exec_request_is_refused(self):
+        follow = board_follow.BoardFollow(URDF)
+        with patch.object(board_follow, 'MAX_COMMAND_BYTES', 10):
+            with patch.object(board_login, 'ssh_command', return_value=['ssh', 'board', 'x' * 100]):
+                with self.assertRaises(board_follow.BoardFollowError) as caught:
+                    follow.start(60)
+        self.assertEqual('payload_too_large', caught.exception.reason)
+        self.assertIsNone(follow.process)
+
+
+if __name__ == '__main__':
+    unittest.main()

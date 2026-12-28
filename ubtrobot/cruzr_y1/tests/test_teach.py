@@ -2,6 +2,7 @@
 import json
 import math
 import random
+import queue
 import tempfile
 import threading
 import time
@@ -12,6 +13,7 @@ from unittest.mock import Mock, patch
 from cards import MotionGate
 from canvas_lifecycle import CanvasCard
 from arm_collision import MARGIN_M
+import board_follow
 from factory_ros import ARM_STATE_TOPIC, FactorySensors, arm_motor_sample
 from native_backend import NativeBackend
 import teach
@@ -1125,3 +1127,164 @@ class TeachCardTests(unittest.TestCase):
         self.assertEqual('error', self.card.latest['status'])
         self.assertEqual('arms_did_not_reach_the_recorded_angles', self.card.latest['result']['error'])
         self.assertEqual({}, self.card.dispatch('info', {})['held'])
+
+
+class FakeFollow:
+    """Stands in for the hand-guiding session on the motion board."""
+
+    def __init__(self, urdf, start_error=None, stop_error=None, ready=True):
+        self.urdf = urdf
+        self.events = queue.Queue()
+        self.started = None
+        self.stopped = False
+        self.start_error = start_error
+        self.stop_error = stop_error
+        self.ready = ready
+        self.ended = None
+
+    def start(self, seconds):
+        self.started = seconds
+        if self.start_error is not None:
+            raise self.start_error
+        if self.ready:
+            self.events.put({'event': 'ready', 'arm': 'left'})
+
+    def next_event(self, timeout=None):
+        try:
+            return self.events.get(timeout=timeout if timeout is not None else 0)
+        except queue.Empty:
+            return None
+
+    def stop(self):
+        self.stopped = True
+        if self.stop_error is not None:
+            raise self.stop_error
+        self.ended = self.ended or {'event': 'ended', 'reason': 'stopped'}
+        return self.ended
+
+    def reason(self):
+        return str((self.ended or {}).get('reason') or 'ended')
+
+    def end(self, reason='arm_does_not_follow'):
+        self.ended = {'event': 'ended', 'reason': reason}
+        self.events.put(self.ended)
+        self.events.put({'event': 'eof'})
+
+
+class HandGuidingTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.TemporaryDirectory()
+        self.addCleanup(self.root.cleanup)
+        self.store = TrajectoryStore(self.root.name)
+        self.worker = FakeWorker({**hanging('left'), **hanging('right')})
+        self.notify = Mock()
+        self.gate = MotionGate()
+        self.follow = None
+        self.follow_args = {}
+
+        def make(urdf):
+            self.follow = FakeFollow(urdf, **self.follow_args)
+            return self.follow
+
+        self.card = TeachCard({'urdf': URDF}, self.worker, self.gate, store=self.store, notify=self.notify,
+                              follower_factory=make)
+        self.card.dispatch('start', {})
+        # A stop that fails leaves the recorder thread saving the trajectory:
+        # wait for it before the temporary folder is removed.
+        self.addCleanup(self.wait_for_recorder)
+        self.addCleanup(self.card.dispatch, 'stop', {})
+
+    def wait_for_recorder(self):
+        recorder = self.card.recorder
+        if recorder is not None:
+            recorder.ended.wait(5)
+
+    def start(self, **args):
+        params = {'name': 'drag', 'mode': 'follow', 'confirm_motion': True}
+        params.update(args)
+        reply = self.card.dispatch('start_trajectory', params)
+        self.assertEqual('running', reply['state'], reply)
+        deadline = time.time() + 5
+        while self.card.active is not None and time.time() < deadline:
+            time.sleep(0.02)
+        return self.card.latest
+
+    def test_the_schema_offers_the_position_control_mode(self):
+        schema = CanvasCard(self.card).get_tool()['inputSchema']
+        self.assertEqual(['lead_through', 'follow'], schema['properties']['mode']['enum'])
+        self.assertEqual('lead_through', schema['properties']['mode']['default'])
+        self.assertIn('mode', schema['x-action-params']['start_trajectory']['params'])
+
+    def test_hand_guiding_runs_on_the_board_and_keeps_the_arm_until_it_ends(self):
+        latest = self.start()
+        self.assertEqual('completed', latest['status'], latest)
+        self.assertEqual('position_following', latest['result']['basis'])
+        self.assertEqual({'left': 'following'}, self.card.dispatch('info', {})['held'])
+        self.assertEqual([], self.worker.tasks_asked_for())
+        self.assertEqual(self.card.max_recording_s, self.follow.started)
+        busy = self.card.dispatch('start_trajectory',
+                                  {'name': 'again', 'mode': 'follow', 'confirm_motion': True})
+        self.assertEqual(('error', 'arms_are_in_use:left'), (busy['state'], busy['error']))
+        stopped = self.card.dispatch('stop_trajectory', {})
+        self.assertEqual('idle', stopped['state'], stopped)
+        self.assertTrue(self.follow.stopped)
+        self.assertEqual('stopped_by_user', stopped['result']['recording']['end_reason'])
+        self.assertEqual({}, self.card.dispatch('info', {})['held'])
+        self.assertEqual([], self.worker.tasks_asked_for())
+
+    def test_position_control_mode_is_only_for_the_left_arm(self):
+        for side in ('right', 'both'):
+            with self.subTest(side=side):
+                latest = self.start(side=side)
+                self.assertEqual('error', latest['status'])
+                self.assertIn('hand_guiding_is_only_available_for_the_left_arm', latest['result']['error'])
+                self.assertEqual({}, self.card.dispatch('info', {})['held'])
+                self.assertIsNone(self.gate.owner)
+
+    def test_an_unknown_mode_is_refused_before_the_board_is_asked(self):
+        latest = self.start(mode='drag')
+        self.assertEqual('error', latest['status'])
+        self.assertEqual('mode must be lead_through or follow', latest['result']['error'])
+        self.assertIsNone(self.follow)
+        self.assertIsNone(self.gate.owner)
+
+    def test_a_session_that_ends_unasked_aborts_the_recording(self):
+        self.start()
+        self.follow.end('arm_does_not_follow')
+        deadline = time.time() + 3
+        while self.card.dispatch('info', {})['held'] and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual({}, self.card.dispatch('info', {})['held'])
+        record = self.store.load('drag')
+        self.assertEqual('incomplete', record['state'])
+        self.assertTrue(record['end_reason'].startswith('hand_guiding_ended:arm_does_not_follow'),
+                        record['end_reason'])
+        self.assertTrue(self.follow.stopped)
+
+    def test_an_end_that_cannot_be_confirmed_keeps_the_arm(self):
+        self.start()
+        self.follow.stop_error = board_follow.BoardFollowError('hand_guiding_stop_unconfirmed:ssh_exit:1:')
+        stopped = self.card.dispatch('stop_trajectory', {})
+        self.assertEqual('error', stopped['state'])
+        self.assertIn('hand_guiding_stop_unconfirmed', stopped['error'])
+        self.assertEqual({'left': 'following'}, self.card.dispatch('info', {})['held'])
+        with self.assertRaises(ValueError):
+            self.gate.claim('arm_gesture')
+
+    def test_a_session_that_cannot_start_leaves_the_arm_free(self):
+        self.follow_args = {'start_error': board_follow.BoardFollowError('board_key_missing')}
+        latest = self.start()
+        self.assertEqual('error', latest['status'])
+        self.assertIn('hand_guiding_start_failed:board_key_missing', latest['result']['error'])
+        self.assertEqual({}, self.card.dispatch('info', {})['held'])
+        self.assertIsNone(self.gate.owner)
+
+    def test_a_session_that_never_reports_ready_leaves_the_arm_free(self):
+        self.follow_args = {'ready': False}
+        with patch.object(teach, 'FOLLOW_READY_S', 0.15):
+            latest = self.start()
+        self.assertEqual('error', latest['status'])
+        self.assertIn('hand_guiding_not_ready', latest['result']['error'])
+        self.assertEqual({}, self.card.dispatch('info', {})['held'])
+        self.assertIsNone(self.gate.owner)
+        self.assertTrue(self.follow.stopped)

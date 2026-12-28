@@ -35,6 +35,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+import board_follow
 import board_login
 from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 from device import _motion_schema, _require_confirmation, _acp_notify
@@ -56,6 +57,10 @@ MAX_RECORDING_S = 500
 # How long to wait for the motion system to say a task has ended, for the
 # tasks that begin and end lead-through. Estimated; no Y1 teach measurements yet.
 TASK_TIMEOUT_S = 30
+# How long to wait for the hand-guiding session on the motion board to start and
+# say its rest measurement is done. Estimated: the torque observer answers at
+# 10 Hz, the rest is 25 samples, and the board has to unpack and compile first.
+FOLLOW_READY_S = 20.0
 # How long to look for the outcome of a task after an answer was lost or it was
 # asked to stop. Estimated: the worker's own calls take up to 3 s each.
 SETTLE_S = 10
@@ -508,9 +513,14 @@ class TeachCard:
     """
     MOTION_ACTIONS = ('start_trajectory', 'play')
 
-    def __init__(self, config, worker, gate, store=None, clock=time.monotonic, urdf=None, notify=None):
+    def __init__(self, config, worker, gate, store=None, clock=time.monotonic, urdf=None, notify=None,
+                 follower_factory=None):
         self.gate, self.notify = gate, notify or _acp_notify
         self.robot = Robot(worker)
+        # The arm model as it was given, for the board session, which reads it
+        # again in the motion container. None until one is configured.
+        self.urdf = urdf if isinstance(urdf, str) else (config or {}).get('urdf')
+        self.follower_factory = follower_factory or board_follow.BoardFollow
         # How the arms are built, for checking them against the robot before a
         # move. Until it is read no arm is moved: `arm_model_error` says why not.
         self.arm_model_error = None
@@ -533,6 +543,8 @@ class TeachCard:
         # The arms the card is keeping to itself, with why: led, or playing back.
         self.held = {}
         self.recorder = None
+        self.following = None
+        self.follow_status = None
         self.playing = None
         self.joints_started = False
         self.latest = {}
@@ -549,8 +561,8 @@ class TeachCard:
             'motor_diagnostics': ([], '只读查看双臂14个电机的原始状态，不能据此判断急停或牵引状态。'),
             'inspect_trajectory': (['name', 'speed'], '只读检查轨迹文件和模型限位，估算速度与加速度；不代表可以运动。'),
             'list_trajectories': ([], '列出已录制的轨迹：名称、录制时间、时长、点数和是否完整。'),
-            'start_trajectory': (['name', 'side'],
-                                 '让手臂进入牵引状态并开始录制关节角度。由操作者牵引手臂完成动作，再执行 stop_trajectory。会改变手臂的状态。'),
+            'start_trajectory': (['name', 'side', 'mode'],
+                                 '让手臂进入牵引状态并开始录制关节角度。由操作者牵引手臂完成动作，再执行 stop_trajectory。mode=follow 时手臂留在位置控制下、目标随手推动，目前仅左臂，腕部不跟随。会改变手臂的状态。'),
             'stop_trajectory': ([], '请求结束录制；使用 info 确认退出结果。'),
             'play': (['name', 'speed'], '检查轨迹；原厂保护和限速尚未验证，真机回放禁用。'),
             'stop_motion': ([], '请求停止回放或录制，不是急停；使用 info 确认退出结果。'),
@@ -564,6 +576,8 @@ class TeachCard:
                       'description': '轨迹的名称，1 到 40 个字母、数字、- 或 _，以字母或数字开头。录制时不能与已有轨迹重名。'},
              'side': {'type': 'string', 'enum': ['left', 'right', 'both'], 'default': 'left',
                       'description': '哪条手臂进入牵引：left 左臂，right 右臂，both 双臂。'},
+             'mode': {'type': 'string', 'enum': ['lead_through', 'follow'], 'default': 'lead_through',
+                      'description': 'lead_through: 原厂牵引任务；follow: 位置控制下随手推动，仅左臂，腕部不跟随。'},
              'speed': {'type': 'string', 'enum': list(SPEEDS), 'default': '1x',
                        'description': '采样点之间的等待倍率，不限制机械臂速度。'}})
         _motion_schema(schema, self.MOTION_ACTIONS)
@@ -627,7 +641,8 @@ class TeachCard:
                         state = 'error'
                     info = {'state': state, 'held': dict(self.held), 'action_id': self.active,
                             'recording': self.recorder.name if self.recorder and not self.recorder.ended.is_set() else None,
-                            'playing': self.playing, 'stopping': self.stopping is not None,
+                            'playing': self.playing, 'following': self.following is not None,
+                            'stopping': self.stopping is not None, 'hand_guiding': self.follow_status,
                             'last_stop': self.stop_result, 'latest': self.latest,
                             'arm_model_error': self.arm_model_error, 'hardware_playback_enabled': False,
                             'board_key_saved': board_login.key_present()}
@@ -692,7 +707,7 @@ class TeachCard:
             result = {'error': str(exc)[:200] or type(exc).__name__}
             if action == 'start_trajectory' and self.held:
                 try:
-                    self._end_lead_through(list(self.held))
+                    self._end_held()
                 except Exception as cleanup:
                     result['cleanup'] = str(cleanup)[:200]
         finally:
@@ -721,11 +736,18 @@ class TeachCard:
         """
         name = self.store.check_name(args.get('name'))
         self.store.check_new(name)
+        mode = args.get('mode', 'lead_through')
         arms = _arms_of(args.get('side', 'left'))
         if self.collision_model is None:
             raise TeachError('arm_model_unavailable:' + str(self.arm_model_error))
+        if mode not in ('lead_through', 'follow'):
+            raise TeachError('mode must be lead_through or follow')
+        if mode == 'follow' and arms != ('left',):
+            raise TeachError('hand_guiding_is_only_available_for_the_left_arm')
         self._subscribe_joints()
         self.robot.arm_angles(arms)
+        if mode == 'follow':
+            return self._begin_following(name)
         for arm in arms:
             # For each arm anew: starting the one before may have taken half a minute.
             self.robot.check_safety()
@@ -758,6 +780,130 @@ class TeachCard:
             recorder.request_stop('monitor_failed_to_start')
             raise
         return {'result': 'recording', 'name': name, 'arms': list(arms), 'basis': 'workflow_succeeded'}
+
+    def _begin_following(self, name):
+        """Let a hand lead the left arm under position control, and record its angles.
+
+        The session runs on the motion board, which alone holds the arm's
+        command buffer. The arm is kept before the session is asked to start,
+        and is not let go until the session has reported that it ended and the
+        arm has been seen at rest. The wrist joints are not followed.
+        """
+        arms = ('left',)
+        self.robot.check_safety()
+        self._check_cancel()
+        with self.lock:
+            # Reserve even an uncertain start: a lost answer is not a rejection.
+            self.held['left'] = 'following'
+        try:
+            follower = self.follower_factory(self.urdf)
+            with self.lock:
+                self.following = follower
+            follower.start(self.max_recording_s)
+            deadline = time.monotonic() + FOLLOW_READY_S
+            ready = None
+            while time.monotonic() < deadline:
+                self._check_cancel()
+                event = follower.next_event(0.2)
+                if event is None:
+                    continue
+                if event.get('event') == 'ready':
+                    ready = event
+                    break
+                if event.get('event') in ('ended', 'eof'):
+                    raise TeachError('hand_guiding_ended_before_ready:'
+                                     + str(event.get('reason') or 'eof')[:120])
+            if ready is None:
+                raise TeachError('hand_guiding_not_ready')
+        except TeachError:
+            raise
+        except board_follow.BoardFollowError as exc:
+            raise TeachError('hand_guiding_start_failed:' + exc.reason) from None
+        except Exception as exc:
+            raise TeachError('hand_guiding_start_failed:' + type(exc).__name__ + ':' + str(exc)[:120]) from None
+        owner = self.owner
+
+        def abort(reason):
+            with self.lock:
+                if owner == self.owner and not self.stopping and self.stop_result is None:
+                    recorder.request_stop(reason)
+                    self._request_stop(reason, wait=False)
+
+        recorder = Recorder(self.store, name, arms, self.robot, max_recording_s=self.max_recording_s,
+                            clock=self.clock, on_ended=lambda r: abort(r['end_reason']))
+        recorder.start()
+        with self.lock:
+            self.recorder = recorder
+        try:
+            threading.Thread(target=recorder.watchdog, args=(abort,),
+                             name='cruzr-teach-watchdog', daemon=True).start()
+            threading.Thread(target=recorder.monitor, args=(self.robot.check_safety, abort),
+                             name='cruzr-teach-safety', daemon=True).start()
+            threading.Thread(target=self._watch_follow, args=(follower, abort),
+                             name='cruzr-teach-follow', daemon=True).start()
+        except Exception:
+            recorder.request_stop('monitor_failed_to_start')
+            raise
+        return {'result': 'recording', 'name': name, 'arms': list(arms), 'basis': 'position_following',
+                'mode': 'follow'}
+
+    def _watch_follow(self, follower, abort):
+        """Watch the board session; an end the card did not ask for aborts the recording."""
+        try:
+            while True:
+                event = follower.next_event(0.5)
+                if event is None:
+                    continue
+                kind = event.get('event')
+                if kind == 'follow':
+                    with self.lock:
+                        self.follow_status = event
+                elif kind == 'ended':
+                    if not self.cancel.is_set():
+                        abort('hand_guiding_ended:' + str(event.get('reason'))[:120])
+                    return
+                elif kind == 'eof':
+                    if not self.cancel.is_set():
+                        abort('hand_guiding_process_ended:' + str(follower.reason())[:160])
+                    return
+        except Exception as exc:
+            if not self.cancel.is_set():
+                abort('hand_guiding_monitor_failed:' + type(exc).__name__ + ':' + str(exc)[:120])
+
+    def _end_held(self):
+        """End whatever this card is keeping the arms for."""
+        led = [arm for arm, why in self.held.items() if why != 'following']
+        if led:
+            self._end_lead_through(led)
+        if any(why == 'following' for why in self.held.values()):
+            self._end_following()
+
+    def _end_following(self):
+        """End the board session, and only then let go of the arm, once it is seen at rest."""
+        arm = 'left'
+        with self.lock:
+            follower = self.following
+        if follower is None:
+            with self.lock:
+                self.held.pop(arm, None)
+            return
+        try:
+            follower.stop()
+        except board_follow.BoardFollowError as exc:
+            raise TeachError('hand_guiding_stop_unconfirmed:' + exc.reason) from None
+        except Exception as exc:
+            raise TeachError('hand_guiding_stop_unconfirmed:'
+                             + type(exc).__name__ + ':' + str(exc)[:120]) from None
+        first, stamp = self.robot.sample((arm,))
+        for _ in range(3):
+            time.sleep(SAMPLE_MS / 1000)
+            now, latest = self.robot.sample((arm,))
+            if latest <= stamp or not self._are_there((arm,), first, now):
+                raise TeachError('arm_rest_unconfirmed:' + arm)
+            stamp = latest
+        with self.lock:
+            self.following = None
+            self.held.pop(arm, None)
 
     def _end_lead_through(self, arms):
         """Ask for lead-through to end on these arms, and wait for the motion system to answer.
@@ -858,7 +1004,7 @@ class TeachCard:
         try:
             if self.recorder:
                 self.recorder.request_stop(reason)
-            self._end_lead_through(list(self.held))
+            self._end_held()
             if self.recorder:
                 outcome['recording'] = dict(self.recorder.stop(reason))
             outcome['physical_mode_confirmed'] = False
