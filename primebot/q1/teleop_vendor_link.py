@@ -112,7 +112,12 @@ class TeleopLinkSession(LinkSession):
 def _teleop_session(transport, send, motion, light, *, acquire_cancel):
     from teleop_robot import UpperBodyTeleopBackend
 
-    backend = UpperBodyTeleopBackend(motion) if motion is not None else None
+    # The shared node owns MC telemetry. MotionController's executor only
+    # services its own node, so a synchronous teleop RPC must pump this one.
+    def wait_for_state(delay):
+        transport.rclpy.spin_once(transport.node, timeout_sec=delay)
+
+    backend = UpperBodyTeleopBackend(motion, wait_for_state) if motion is not None else None
     return TeleopLinkSession(transport, send, motion, light, backend, acquire_cancel=acquire_cancel)
 
 

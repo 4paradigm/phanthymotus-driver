@@ -24,13 +24,110 @@ from common.teleop_contract import (
     validate_feedback,
 )
 from joints import JOINT_NAMES
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from teleop_vendor_link import TeleopLinkSession, TeleopVendorLink
 from teleop_control import MAX_JOINT_FEEDBACK_AGE_S, Q1TeleopControlCard
 from teleop_kinematics import DUAL_ARM_INDICES, Q1ArmKinematics, RelativeMapping
 
 
 class TeleopModeSharingTest(unittest.TestCase):
+    def _mode_backend(self):
+        from threading import Lock
+        from types import SimpleNamespace as NS
+        from teleop_robot import UpperBodyTeleopBackend
+
+        # Exercise the real switch and RPC logic without ROS or a robot.
+        services = Mock()
+        services.SetMcAction.Request = type("Request", (), {
+            "command": NS(action=NS()), "header": NS(),
+        })
+        messages = Mock(McActionStatus=NS(RUNNING=100), McFormState=NS(BIPEDAL=1),
+                        CommonState=NS(SUCCESS=1))
+        with patch.dict(sys.modules, {
+            "rclpy": Mock(), "rclpy.executors": Mock(), "rclpy.qos": Mock(),
+            "aimdk_msgs": Mock(), "aimdk_msgs.msg": messages, "aimdk_msgs.srv": services,
+        }):
+            sys.modules.pop("motion", None)
+            import motion
+
+        clock = _FakeClock()
+        patcher = patch.object(motion, "time", NS(
+            monotonic=lambda: clock() / 1e9, sleep=lambda delay: clock.advance_ms(delay * 1000)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        controller = motion.MotionController.__new__(motion.MotionController)
+        controller.close_deadline = None
+        controller.lock = Lock()
+        controller.node = Mock()
+        controller.executor = Mock()
+        controller.set_mode = Mock()
+        controller.set_mode.call_async.return_value.result.return_value.response = NS(
+            header=NS(code=0), state=NS(value=1, reason=""))
+        walk = NS(action_desc="BIPED_WALK_RUN", current_action=NS(value=1002), status=NS(value=100))
+        upper = NS(action_desc="BIPED_CUSTOM_UPPER", status=NS(value=100))
+        sample = NS(action_info=walk, lift_state=NS(is_lifted=False), is_fallen=False,
+                    form_state=NS(current_form=1))
+        controller.observe(sample)
+        controller.read_mode = Mock(return_value=walk)
+
+        def receive_state(delay):
+            clock.advance_ms(delay * 1000)
+            sample.action_info = upper if controller.set_mode.call_async.call_count == 1 else walk
+            controller.observe(sample)
+
+        backend = UpperBodyTeleopBackend.__new__(UpperBodyTeleopBackend)
+        backend._motion = controller
+        backend._wait_for_state = receive_state
+        backend._lock = Lock()
+        backend._authority = backend._source_registered = backend._mode_transition_pending = False
+        backend._restore_mode = None
+        backend._check_standing = Mock(return_value=walk)
+        backend._input_source = Mock()
+        return backend, upper
+
+    def test_mode_switch_pumps_vendor_telemetry_for_entry_and_release(self):
+        backend, upper = self._mode_backend()
+        backend._motion.read_mode.side_effect = [upper, upper, backend._motion.read_mode.return_value]
+        with patch.dict(sys.modules, {"aimdk_msgs.msg": Mock()}):
+            self.assertTrue(backend.acquire()["ok"])
+            self.assertTrue(backend.release()["ok"])
+        self.assertEqual(backend._motion.set_mode.call_async.call_count, 2)
+        self.assertFalse(backend.active)
+
+    def test_mode_request_not_sent_or_rejected_does_not_latch_rollback(self):
+        for failure in ("unavailable", "rejected"):
+            with self.subTest(failure=failure):
+                backend, _ = self._mode_backend()
+                client = backend._motion.set_mode
+                if failure == "unavailable":
+                    client.wait_for_service.return_value = False
+                else:
+                    client.call_async.return_value.result.return_value.response.state.value = 0
+                with patch.dict(sys.modules, {"aimdk_msgs.msg": Mock()}):
+                    self.assertFalse(backend.acquire()["ok"])
+                    self.assertTrue(backend.release()["ok"])
+                self.assertFalse(backend.active)
+                backend._input_source.assert_not_called()
+
+    def test_sent_request_with_lost_reply_rolls_back_after_late_entry(self):
+        backend, upper = self._mode_backend()
+        controller = backend._motion
+        walk = controller.read_mode.return_value
+        client = controller.set_mode
+        client.call_async.return_value.done.return_value = False
+        with patch.dict(sys.modules, {"aimdk_msgs.msg": Mock()}):
+            result = backend.acquire()
+            self.assertIn("服务超时", result["error"])
+            self.assertTrue(backend.cleanup_pending)
+            self.assertFalse(backend.release()["ok"])
+            controller.sample[1].action_info = upper
+            client.call_async.return_value.done.return_value = True
+            controller.read_mode.side_effect = [upper, walk]
+            self.assertTrue(backend.release()["ok"])
+        self.assertFalse(backend.active)
+        self.assertEqual(client.call_async.call_count, 2)
+        backend._input_source.assert_not_called()
+
     def test_teleop_entry_modes_come_from_the_walking_table(self):
         import waist
         from teleop_robot import ALLOWED_ENTRY_MODES, CUSTOM_UPPER_CODE, CUSTOM_UPPER_MODE, RELEASE_CODE, RELEASE_MODE
@@ -53,6 +150,7 @@ class TeleopModeSharingTest(unittest.TestCase):
 
         backend = UpperBodyTeleopBackend.__new__(UpperBodyTeleopBackend)
         backend._motion = Mock()
+        backend._wait_for_state = Mock()
         check = Mock()
         backend._switch_mode("BIPED_CUSTOM_UPPER", 1014, check_cancel=check)
         args, kwargs = backend._motion.switch_mode.call_args

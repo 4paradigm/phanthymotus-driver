@@ -231,7 +231,7 @@ class MotionController:
             raise RuntimeError("驱动正在关闭，已超出关闭时限")
         return min(seconds, remaining)
 
-    def call(self, client, request, keep=None, *, cancel=None):
+    def call(self, client, request, keep=None, *, cancel=None, request_pending=None):
         """One service call; *keep* runs at 100 Hz while it is pending (the waist's hold frames).
 
         *cancel* is the caller's stop event. It defaults to this worker's own, which a
@@ -251,6 +251,8 @@ class MotionController:
             header = request.header if setting_mode else request.request.header
             header.stamp = self.node.get_clock().now().to_msg()
             future = client.call_async(request)
+            if request_pending is not None:
+                request_pending.set()
         try:
             if keep is None:
                 self.executor.spin_until_future_complete(future, timeout_sec=self.budget(2))
@@ -295,13 +297,15 @@ class MotionController:
             raise RuntimeError("运控模式正在变化，请等 Q1 站稳后重试")
         return native
 
-    def request_mode(self, source, mode, code, keep=None, *, cancel=None):
+    def request_mode(self, source, mode, code, keep=None, *, cancel=None, request_pending=None):
         req = SetMcAction.Request()
         req.source = source
         req.command.action_desc = mode
         req.command.action.value = code
-        response = self.call(self.set_mode, req, keep, cancel=cancel).response
+        response = self.call(self.set_mode, req, keep, cancel=cancel, request_pending=request_pending).response
         if response.header.code or response.state.value != CommonState.SUCCESS:
+            if request_pending is not None:
+                request_pending.clear()
             raise RuntimeError(f"切换到 {mode} 被拒绝（code={response.header.code}, "
                                f"state={response.state.value}, reason={response.state.reason}）")
 
@@ -612,7 +616,8 @@ class MotionController:
                                      "message": "腰部已开始回正，本次相对转动未执行"}, waist.ACTION)
         return held["target"], held["center"] is not None
 
-    def switch_mode(self, desc, value, origins, *, keep=None, timeout=15, source=SOURCE, cancel=None):
+    def switch_mode(self, desc, value, origins, *, keep=None, timeout=15, source=SOURCE, cancel=None,
+                    wait_for_state=time.sleep, request_pending=None):
         """Request one SDK transition and wait until both telemetry and GetMcAction confirm it.
 
         A stop still leaves through this path. Confirmation normally allows 2 s for
@@ -622,7 +627,7 @@ class MotionController:
         self.budget(0)
         native = self.custom_state(origins + (desc,))
         if native.action_desc != desc:
-            self.request_mode(source, desc, value, keep, cancel=cancel)
+            self.request_mode(source, desc, value, keep, cancel=cancel, request_pending=request_pending)
         started = time.monotonic()
         while True:
             self.budget(0)
@@ -635,7 +640,7 @@ class MotionController:
             delay = self.budget(1 / waist.RATE_HZ)
             if time.monotonic() - started >= timeout:
                 raise RuntimeError(f"等待 {desc} 就绪超时，请确认机器人状态")
-            time.sleep(delay)
+            wait_for_state(delay)
 
     def wait_for_subscriber(self, publisher):
         """Like move()'s check, but bounded: discovery of a new publisher can take a moment."""

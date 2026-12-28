@@ -28,11 +28,12 @@ DEFAULT_SOURCE_TIMEOUT_MS = 500
 class UpperBodyTeleopBackend:
     """Vendor-domain controller for Q1 `BIPED_CUSTOM_UPPER` joint streaming."""
 
-    def __init__(self, motion):
+    def __init__(self, motion, wait_for_state):
         from aimdk_msgs.msg import McCustomJointCommand
         from rclpy.qos import qos_profile_sensor_data
 
         self._motion = motion
+        self._wait_for_state = wait_for_state
         self._node = motion.node
         self._lock = Lock()
         self._pub = self._node.create_publisher(
@@ -74,8 +75,18 @@ class UpperBodyTeleopBackend:
         Teleop never consults the loco worker's cancel event, which a finished stop leaves set.
         """
         origins = tuple(ALLOWED_ENTRY_MODES) if mode_desc == CUSTOM_UPPER_MODE else (CUSTOM_UPPER_MODE,)
-        self._motion.switch_mode(mode_desc, mode_code, origins, keep=check_cancel, timeout=timeout_s,
-                                 source=TELEOP_SOURCE, cancel=Event())
+        pending = Event() if mode_desc == CUSTOM_UPPER_MODE else None
+        try:
+            self._motion.switch_mode(mode_desc, mode_code, origins, keep=check_cancel, timeout=timeout_s,
+                                     source=TELEOP_SOURCE, cancel=Event(), wait_for_state=self._wait_for_state,
+                                     request_pending=pending)
+        except Exception:
+            # A sent request may still take effect after cancellation or timeout.
+            # A pre-dispatch failure or explicit rejection needs no rollback.
+            if pending is not None and not pending.is_set():
+                self._mode_transition_pending = False
+                self._restore_mode = None
+            raise
 
     def acquire(self, *, timeout_ms: int = DEFAULT_SOURCE_TIMEOUT_MS, deadline: float = math.inf, cancelled=None) -> dict:
         with self._lock:
@@ -144,8 +155,7 @@ class UpperBodyTeleopBackend:
             info = self._check_standing(require_custom_upper=False)
             check_deadline()
             if info.action_desc != CUSTOM_UPPER_MODE:
-                # Mark mode transition in flight BEFORE issuing SetMcAction so even a
-                # subsequent GetMcAction timeout triggers compensation/rollback.
+                # Preserve the original mode until the entry result is known.
                 self._restore_mode = (info.action_desc, int(info.current_action.value))
                 self._mode_transition_pending = True
                 if cancelled is None:
