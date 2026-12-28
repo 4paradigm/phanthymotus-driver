@@ -48,12 +48,12 @@ from common.urdf_topic import LatchedUrdfPublisher
 from head_servo import (
     DEFAULT_MAX_WY as _HEAD_DEFAULT_MAX_WY,
     DEFAULT_MAX_WZ as _HEAD_DEFAULT_MAX_WZ,
+    DEFAULT_YAW_MAX_DEG as _HEAD_DEFAULT_YAW_MAX_DEG,
+    DEFAULT_YAW_MIN_DEG as _HEAD_DEFAULT_YAW_MIN_DEG,
     HARD_MAX_PITCH_DEG_S as _HEAD_HARD_MAX_PITCH_DEG_S,
     HARD_MAX_YAW_DEG_S as _HEAD_HARD_MAX_YAW_DEG_S,
     HARD_PITCH_MAX_DEG as _HEAD_HARD_PITCH_MAX_DEG,
     HARD_PITCH_MIN_DEG as _HEAD_HARD_PITCH_MIN_DEG,
-    HARD_YAW_MAX_DEG as _HEAD_HARD_YAW_MAX_DEG,
-    HARD_YAW_MIN_DEG as _HEAD_HARD_YAW_MIN_DEG,
 )
 
 TORSO_JOINT_NAMES = (
@@ -74,16 +74,15 @@ ARM_DOF = len(ARM_JOINT_NAMES)      # 14
 HEAD_DOF = len(HEAD_JOINT_NAMES)    # 2
 DOF = len(WHOLE_BODY_JOINT_NAMES)   # 20
 
-# Kuavo 5-W v63 head mechanical/firmware limits imported from head_servo.py (single source
-# of truth, matching HeadPlugin at device.py:1119): +/-30 deg yaw / +/-25 deg pitch.
-# Note: ControlSink runs step 4 (_limit_step) BEFORE step 5 (_check_hard_limits) on the
-# slewed output. Because Kuavo 5-W #026 physically rests at +24.8 deg head pitch on
-# /sensors_data_raw, narrowing descriptor limits to +/-22 deg deadlocks ControlSink
-# permanently (every in-band target slews to +24.4 deg > +22 deg and is rejected without
-# advancing _last_values). Keeping +/-30/+/-25 deg matches HeadPlugin and admits resting
-# poses cleanly while still intersecting any narrower runtime URDF <limit>.
+# Kuavo 5-W v63 head command limits imported from head_servo.py (single source of truth):
+# - Yaw: +/-28 deg soft limit (head_servo.DEFAULT_YAW_*, 2 deg braking margin inside +/-30 deg
+#   mechanical stop; resting yaw on #026 is ~0 deg).
+# - Pitch: +/-25 deg (head_servo.HARD_PITCH_*, matching HeadPlugin at device.py:1119).
+#   ControlSink runs step 4 (_limit_step) BEFORE step 5 (_check_hard_limits) on the slewed
+#   output; because Kuavo 5-W #026 physically rests at +24.8 deg pitch on /sensors_data_raw,
+#   narrowing pitch to +/-22 deg deadlocks ControlSink permanently on every in-band command.
 HEAD_BOUNDS_RAD = (
-    (math.radians(_HEAD_HARD_YAW_MIN_DEG), math.radians(_HEAD_HARD_YAW_MAX_DEG)),
+    (math.radians(_HEAD_DEFAULT_YAW_MIN_DEG), math.radians(_HEAD_DEFAULT_YAW_MAX_DEG)),
     (math.radians(_HEAD_HARD_PITCH_MIN_DEG), math.radians(_HEAD_HARD_PITCH_MAX_DEG)),
 )
 DEFAULT_HEAD_YAW_MAX_SPEED_RAD_S = _HEAD_DEFAULT_MAX_WZ    # 0.45 rad/s (head_servo.DEFAULT_MAX_WZ)

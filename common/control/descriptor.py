@@ -106,6 +106,7 @@ class Group:
     # advisory 而生产者没标 optional → 拒绝协商**。两个名字故意不同，语义不对称，
     # 同名会让一次复制粘贴把「可以不执行」变成「已经没执行」。
     advisory: bool = False
+    cost_tier: int = 0
 
     @property
     def slice(self) -> slice:
@@ -542,7 +543,8 @@ def _parse_groups(raw, *, dof: int, default_mode: str = "") -> tuple:
         groups.append(Group(name=name, offset=offset, count=count,
                             unit=str(entry.get("unit") or ""),
                             resource=str(entry.get("resource") or ""),
-                            mode=mode, advisory=advisory))
+                            mode=mode, advisory=advisory,
+                            cost_tier=raw_tier))
 
     if expected != dof:
         raise DescriptorError(

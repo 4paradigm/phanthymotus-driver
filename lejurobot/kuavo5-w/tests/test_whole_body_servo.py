@@ -547,11 +547,12 @@ def test_head_bounds_match_mechanical_stops():
     import xml.etree.ElementTree as ET
     from whole_body_servo import HEAD_BOUNDS_RAD, _parse_urdf_head_bounds, build_descriptor
 
-    # Hardware/firmware limits match HeadPlugin & head_servo.HARD_* (+/-30 deg yaw, +/-25 deg pitch)
-    assert abs(math.degrees(HEAD_BOUNDS_RAD[0][1]) - 30.0) < 1e-6
+    # Yaw uses head_servo.DEFAULT_YAW_* (+/-28 deg soft braking margin); pitch matches
+    # HeadPlugin & head_servo.HARD_PITCH_* (+/-25 deg, admitting #026's +24.8 deg rest).
+    assert abs(math.degrees(HEAD_BOUNDS_RAD[0][1]) - 28.0) < 1e-6
     assert abs(math.degrees(HEAD_BOUNDS_RAD[1][1]) - 25.0) < 1e-6
 
-    # URDF narrower than +/-30/+/-25 narrows the intersection
+    # URDF narrower than +/-28/+/-25 narrows the intersection
     narrow_urdf = (
         '<robot name="narrow">'
         '<joint name="zhead_1_joint" type="revolute"><limit lower="-0.2" upper="0.2"/></joint>'
@@ -570,12 +571,32 @@ def test_head_bounds_match_mechanical_stops():
     )
     assert _parse_urdf_head_bounds(disjoint_urdf) is None
 
-    # All 5 declared disabled_collision_pairs exist verbatim in resource/kuavo5w_model.urdf
+    # Pin committed kuavo5w_model.urdf facts: disabled_collision_pairs, wire joint order,
+    # floor_z_m derivation (4 wheels at z=0.13035 m), absent support_radius_m, and Group.cost_tier.
     urdf_path = Path(__file__).resolve().parents[1] / "resource" / "kuavo5w_model.urdf"
     if urdf_path.exists():
-        urdf_links = {el.attrib.get("name") for el in ET.parse(urdf_path).getroot().findall("link")}
-        for a, b in build_descriptor(dry_run=True)["disabled_collision_pairs"]:
+        root = ET.parse(urdf_path).getroot()
+        urdf_links = {el.attrib.get("name") for el in root.findall("link")}
+        urdf_joints = {el.attrib.get("name"): el for el in root.findall("joint")}
+        desc = build_descriptor(dry_run=True)
+        for a, b in desc["disabled_collision_pairs"]:
             assert a in urdf_links and b in urdf_links, (a, b)
+        assert desc["floor_z_m"] == 0.0
+        assert "support_radius_m" not in desc
+        for wj in ("wheel_left_front_joint", "wheel_right_front_joint", "wheel_left_behind_joint", "wheel_right_behind_joint"):
+            xyz = [float(x) for x in urdf_joints[wj].find("origin").attrib["xyz"].split()]
+            assert xyz[2] == pytest.approx(0.13035, abs=1e-5)
+        # Wire order: torso[0:4], left arm zarm_l1..l7[4:11], right arm zarm_r1..r7[11:18], head[18:20]
+        assert list(desc["joint_names"][:4]) == ["knee_joint", "leg_joint", "waist_pitch_joint", "waist_yaw_joint"]
+        assert list(desc["joint_names"][4:11]) == [f"zarm_l{i}_joint" for i in range(1, 8)]
+        assert list(desc["joint_names"][11:18]) == [f"zarm_r{i}_joint" for i in range(1, 8)]
+        assert list(desc["joint_names"][18:20]) == ["zhead_1_joint", "zhead_2_joint"]
+        for jn in desc["joint_names"]:
+            assert jn in urdf_joints, jn
+        from common.control.descriptor import parse_descriptor
+        parsed = parse_descriptor(desc)
+        assert parsed.groups[0].name == "torso" and parsed.groups[0].cost_tier == 1
+        assert all(g.cost_tier == 0 for g in parsed.groups[1:])
 
 
 def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen():
