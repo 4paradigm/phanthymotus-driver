@@ -209,29 +209,47 @@ def test_shared_capture_and_watchdog(audio, tmp_path, monkeypatch):
     bridge = Bridge()
     mic = audio.S10MicPlugin(cfg, "test", SimpleNamespace(bridge=bridge))
     card = S10SoundDirectionPlugin(cfg, "test", mic)
-    pcm = recording(-90)
+    # Eight background blocks then two agreeing blocks. The last block is
+    # the first fresh result. Do not simulate a 32 ms ADC with OS sleep.
+    pcm = recording(-90)[:10 * doa.WINDOW]
     calls = []
     release = threading.Event()
+    taken = threading.Event()
+    real_get = mic.array_frames.get
+
+    def receive(**kwargs):
+        frame = real_get(**kwargs)
+        taken.set()
+        return frame
+
+    monkeypatch.setattr(mic.array_frames, "get", receive)
 
     class Pipe:
         count = 0
 
         def read(self, size):
-            # Throttle to real time. A separate test covers fragmented input.
             if self.count == len(pcm) // doa.FRAME:
                 release.wait(timeout=5)
                 return b""
+            if self.count and not taken.wait(timeout=4):
+                raise OSError("direction worker did not consume the previous frame")
+            taken.clear()
             start = self.count * doa.FRAME
-            time.sleep(0.032)
             self.count += 1
             return pcm[start:start + doa.FRAME].tobytes()
 
         def close(self):
             pass
 
+    pipe = Pipe()
+    clock = SimpleNamespace(time_ns=lambda: (EPOCH + pipe.count * doa.FRAME_US) * 1000,
+                            monotonic=time.monotonic, sleep=time.sleep)
+    monkeypatch.setattr(audio, "time", clock)
+    monkeypatch.setattr(sys.modules[S10SoundDirectionPlugin.__module__], "time", clock)
+
     def popen(cmd, **kwargs):
         calls.append(cmd)
-        return SimpleNamespace(stdout=Pipe(), stderr=None, poll=lambda: None,
+        return SimpleNamespace(stdout=pipe, stderr=None, poll=lambda: None,
                                terminate=release.set, wait=lambda timeout: None)
 
     monkeypatch.setattr(audio.subprocess, "Popen", popen)
@@ -248,21 +266,19 @@ def test_shared_capture_and_watchdog(audio, tmp_path, monkeypatch):
             assert msg.data == pcm[i * 512:(i + 1) * 512, 2].tobytes()
         event = next(m for m in bridge.messages if m["state"] == "fresh")
         stamps = [a.header.stamp.sec * 10**6 + a.header.stamp.nanosec // 1000 for a in bridge.audio]
+        assert stamps == [EPOCH + i * doa.FRAME_US for i in range(20)]
         assert event["audio_window_start_us"] in stamps
         assert event["audio_window_end_us"] - doa.FRAME_US in stamps
         assert abs(event["angle_deg"] + 90) < 3
         assert card.get_tool()["topic_out"] == [
             {"topic": "/test/sound_direction", "format": "sensor/sound-direction"}]
-        assert card.dispatch("stop", {}) == {"state": "idle"}
-        assert mic.capture_session is not None and not release.is_set()
-        bridge.fresh.clear()
-        card.start()
-        # A restarted estimator must learn its background again.
-        time.sleep(0.15)
-        assert not bridge.fresh.is_set()
         with card._lock:
             card._last_frame = time.monotonic() - STALE_S
             assert card.dispatch("info", {})["sound_direction"] == {"state": "stale"}
+        assert card.dispatch("stop", {}) == {"state": "idle"}
+        assert mic.capture_session is not None and not release.is_set()
+        card.start()
+        assert "angle_deg" not in card.dispatch("info", {})["sound_direction"]
         mic.stop()
         assert card.dispatch("info", {})["sound_direction"]["reason"] == "mic_unavailable"
     finally:
