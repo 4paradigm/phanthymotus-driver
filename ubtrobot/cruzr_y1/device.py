@@ -188,7 +188,10 @@ class CameraPlugin:
         self._stream_type = config.get("stream_type", "color")
         self._viewpoint = config.get("viewpoint")
         self._topic = f"/{namespace}/camera/{self._name.removeprefix('camera_')}"
+        self._capture_only = config.get("capture_only", False)
         self._hz = max(1.0, min(float(config.get("hz", 10.0)), 15.0))
+        if self._capture_only and self._stream_type == "record_color":
+            self._hz = 30.0
         self._running = False
         self._stop_event = threading.Event()
         self._thread = None
@@ -206,11 +209,14 @@ class CameraPlugin:
         self._frames_replaced = 0
         self._latest_rgb = None
 
-    def latest_rgb(self):
-        """One immutable (receipt_monotonic, JPEG) from this preview session."""
+    def latest_rgb(self, after=None, timeout=0):
+        """Return the latest JPEG, optionally waiting for the next receipt within this frame slot."""
         with self._frame_condition:
+            if timeout > 0:
+                self._frame_condition.wait_for(
+                    lambda: self._stop_event.is_set() or
+                    (self._latest_rgb is not None and self._latest_rgb[0] != after), timeout)
             return self._running and not self._stop_event.is_set(), self._latest_rgb
-
 
     def _ensure_ros(self):
         if self._ros2 is None or self._ros2.ctx_core is None:
@@ -231,7 +237,8 @@ class CameraPlugin:
         with self._lifecycle_lock:
             if self._running:
                 return _sensor_ack(self._state(), "running")
-            self._ensure_ros()
+            if not self._capture_only:
+                self._ensure_ros()
             if any(t is not None and t.is_alive() for t in (self._thread,self._encoder_thread)):
                 raise RuntimeError("previous_sensor_worker_still_stopping")
             self._camera_started = False
@@ -278,6 +285,11 @@ class CameraPlugin:
         self._stream_id = response["streams"][0]
         self._camera_started = True
 
+    @staticmethod
+    def _frame_key(frame):
+        stamp = (frame.get('timing') or {}).get('source_stamp_ns')
+        return frame.get('stream_id'), stamp or frame.get('source_stamp_ns', frame.get('timestamp'))
+
     def _capture_loop(self):
         interval = 1.0 / self._hz
         source_key = None
@@ -292,7 +304,7 @@ class CameraPlugin:
                 if frame.get('frame_unchanged'):
                     self._stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
                     continue
-                key = (frame.get('stream_id'),frame.get('source_stamp_ns',frame.get('timestamp')))
+                key = self._frame_key(frame)
                 with self._frame_condition:
                     if not self._stop_event.is_set() and (key[1] is None or key != source_key):
                         source_key = key
@@ -301,7 +313,7 @@ class CameraPlugin:
                         # Stamp before encoding so a queued old image cannot
                         # satisfy a later photo request. Keep pixels by reference.
                         self._pending_frame = dict(frame, _rgb_received=time.monotonic())
-                        self._frame_condition.notify()
+                        self._frame_condition.notify_all()
             except Exception as exc:
                 self._last_error = str(exc)[:256]
             self._stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
@@ -317,13 +329,17 @@ class CameraPlugin:
             self._publish_frame(frame)
 
     def _publish_frame(self, frame: dict):
-        from std_msgs.msg import Header
-        from sensor_msgs.msg import CompressedImage
         try:
-            key = (frame.get('stream_id'), frame.get('source_stamp_ns', frame.get('timestamp')))
+            key = self._frame_key(frame)
             if key[1] is not None and key == self._last_capture_key:
                 return
             wire_format, data, transform = self._encode_frame(frame)
+            if self._capture_only:
+                self._cache_rgb(frame, data)
+                self._last_capture_key = key
+                return
+            from std_msgs.msg import Header
+            from sensor_msgs.msg import CompressedImage
             msg = CompressedImage()
             msg.header = Header()
             timing, computation = camera_timing(frame)
@@ -334,9 +350,7 @@ class CameraPlugin:
                 return
             self._publisher.publish(msg)
             if wire_format == "jpeg":
-                with self._frame_condition:
-                    if not self._stop_event.is_set():
-                        self._latest_rgb = (frame.get("_rgb_received", time.monotonic()), data)
+                self._cache_rgb(frame, data)
             self._metadata = {field: frame.get(field) for field in self.FRAME_FIELDS}
             self._metadata.update(timing=timing, computation=computation,
                                   camera_info_raw=frame.get('camera_info_raw'),transport=frame.get('transport'),
@@ -347,6 +361,13 @@ class CameraPlugin:
             self._last_error = ""
         except Exception as exc:
             self._last_error = str(exc)[:256]
+
+    def _cache_rgb(self, frame, data):
+        with self._frame_condition:
+            if not self._stop_event.is_set():
+                self._latest_rgb = (frame.get("_rgb_received", time.monotonic()), data)
+                if self._capture_only:
+                    self._frame_condition.notify_all()
 
     def _encode_frame(self, frame):
         width = int(frame.get("width", 0))
@@ -1013,9 +1034,10 @@ def build_plugins(config: dict, namespace: str, ros2):
         cards.append(BaseServoPlugin(plugins.get('base_servo',{}),plugins.get('base_drive',{}),namespace,ros2,worker,gate))
     if enabled('arm_gesture'):
         cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
-    if enabled('camera'):
+    if enabled('camera') or enabled('vision_capture'):
         camera = CameraCard(plugins.get('camera', {}), namespace, worker, ros2)
-        cards.append(camera)
+        if enabled('camera'):
+            cards.append(camera)
         if enabled('vision_capture'):
             from vision_capture import VisionCapture
             cards.append(VisionCapture(camera))

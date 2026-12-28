@@ -106,7 +106,7 @@ Y1地图本体由导航板原厂SLAM/MapRepository保存：stop_mapping调用Com
 - **camera_left / camera_right** 为两张独立多实例sensor卡：device_path可选camera-chassis-front-stereo（前双目）或camera-chassis-rear-stereo（后双目），以及本侧camera-chassis-left-tof或camera-chassis-right-tof；没有channel字段。ToF自动输出image/depth-zlib到对应卡的/tof/depth，前后双目输出彩色。对前后双目，camera_left固定原厂VIEWPOINT_LEFT，camera_right固定VIEWPOINT_RIGHT，各自发布JPEG，路径为 `/<ns>/camera_left/<front_or_rear>/rgb` 和 `/<ns>/camera_right/<front_or_rear>/rgb`。例如两卡分别创建front实例，才能同时看到前双目左右目；再分别创建rear实例可看后双目。
 - 前后双目SC1346只有left/right彩色流，**无depth流**。通用camera拒绝这两个设备ID。旧画布中的前后双目camera节点应移除，换成camera_left/right；不会自动迁移或改写画布。四路按需发布，停止一目立即结束该卡输出；原厂硬件停止单流会影响另一目，因此同一前/后双目保留本驱动拥有的硬件流，最后一目退出时才批量停止。不会停止继承的原厂流。
 - 错误的设备/通道组合必须报错；拒绝配置后，该实例不能start，必须重新提交有效config。未配置实例也不能仅用instance_id启动，更不会默认回退头部相机。info不为未配置实例声明头部topic，避免误看缓存画面。旧camera中的ToF实例需删除，改为camera_left/right并选择本侧ToF设备；旧前后双目depth实例须修正或删除。
-- 每实例采集与编码分线程、单槽最新帧，DDS best-effort/depth1。原厂Image512k订阅在源头限制167ms/帧、queue_length=1（请求上限约6fps，多路实测约4–5fps）；关节仍100ms/10Hz。侧卡轮询6Hz，实际双目多路约3–4fps。
+- 每实例采集与编码分线程、单槽最新帧，DDS best-effort/depth1。预览的原厂Image512k订阅在源头限制167ms/帧、queue_length=1（请求上限约6fps，多路实测约4–5fps）；关节仍100ms/10Hz。侧卡轮询6Hz，实际双目多路约3–4fps。
 - 多路原图曾在15秒内由约2秒积压到8秒；250ms限流后七路同开不再增长到多秒。驱动目标轮询10Hz不代表原始相机或浏览器10fps。info含transport.subscription_throttle_ms/receive_age_s、frames_replaced和最近发布age_s；age_s不等于内容采集延迟。跨板时钟未校准，不将source/receipt差值当精确物理延迟。
 - 多双目同开时曾使RGB-D接收积压4–5秒，单纯缩小/JPEG压缩未解决。最终修复为原生CaptureFrame的protobuf bytes直接通过本地二进制帧传输（小JSON元数据+原始字节），绕过protobuf→base64→HTTP JSON→base64解码，避免大字符串处理争用RGB-D接收进程。双目仍1280×720、JPEG质量85；未引入额外有损压缩/缩图/依赖。原厂RGB-D rosbridge保持兼容JSON路径。
 - RGB-D从板端到Jetson仍使用rosbridge JSON，解码一次后走本地原图二进制传输；缓存帧用时间戳条件读取避免重复传图。未降低JPEG质量或源分辨率。
@@ -130,21 +130,21 @@ model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点�
 
 ### vision_capture 拍照和录像
 
-在同一张画布添加 `camera` 和 `vision_capture`，将 `camera` 的通道设为 `rgb`，开启智能控制。拍摄卡直接读取本驱动的预览帧，无需另连图像输入、麦克风或运动卡。要在左右腕间切换，可各开一个 `camera` 实例，拍摄时选择对应位置。
+只添加 **`vision_capture`** 并开启智能控制即可。选 `Capture Photo` 或 `Record Video` 和视角后执行。无需添加或连线 `camera`，不调用运动或麦克风接口。启用卡片、查看列表和删除文件均不会开流。
 
-| 视角 | `camera` 的 `device_path` | `vision_capture` 的 `camera` |
+| Camera | 参数值 | 对应原厂 RGB-D 设备 |
 |---|---|---|
-| 头部 | `camera-head-rgbd` | `head`（默认） |
-| 左腕 | `camera-left-arm-rgbd` | `left_wrist` |
-| 右腕 | `camera-right-arm-rgbd` | `right_wrist` |
+| Head | `head`（默认） | `camera-head-rgbd` |
+| Left Wrist | `left_wrist` | `camera-left-arm-rgbd` |
+| Right Wrist | `right_wrist` | `camera-right-arm-rgbd` |
 
-- `capture_photo` 等待所选预览在请求后新收到的一帧，最多 3 秒。可选 `image_name` 不含扩展名，留空自动命名，同名文件不会被覆盖。
-- `record_video` 每次录制一路无声 H.264 MP4，`duration_s` 为 1 至 30 的整数，默认 5 秒。`queued` 表示已受理，可从完成通知或 `info.last_recording` 查看结果。`cancel` 取消当前录像，停止拍摄卡会保留相机预览。
-- `list` 按时间倒序列出已保存文件。`delete` 的 `name` 填列表中的完整文件名，带 `.jpg` 或 `.mp4`。文件保存在 Jetson 的 `/opt/phanthy-motus/data/vision_capture/cruzr_y1/` 下，分为 `photos` 和 `videos`。
+- `Capture Photo`（`capture_photo`）等待请求后新收到的 RGB 帧，最多 3 秒。可选 `image_name` 不含扩展名，留空自动命名，同名文件不覆盖。
+- `Record Video`（`record_video`）每次录制一路无声 H.264 MP4，`duration_s` 为 1 至 30 的整数，默认 5 秒。`queued` 表示已受理，用 `action_id` 核对完成通知或 `info.last_recording`。`Cancel Recording`（`cancel`）取消当前录像并清理临时文件。
+- `List Files`（`list`）倒序列出存档。`Delete File`（`delete`）的 `name` 填列表中的完整文件名，带 `.jpg` 或 `.mp4`。文件保存在 Jetson 的 `/opt/phanthy-motus/data/vision_capture/cruzr_y1/` 下，分为 `photos` 和 `videos`。
 
-首次验收可用静止场景，在三路视野中放置不同标记，依次拍照并核对图像。在任一腕部启动 5 秒录像，按 action_id 核对完成回执和视频。再启动一次录像并取消，确认没有新增半成品，原相机预览仍可用。双腕属于 `camera`，不要选择底盘双目和 ToF 的 `camera_left` 或 `camera_right`。
+**取流与帧率**。保留 640×480 画幅和上下黑边。没有同视角 RGB 预览时，拍摄卡按需申请临时流，不发布 DDS 预览，完成、失败或取消后释放。单卡录像试用 33 ms 的 rosbridge 订阅间隔、30 Hz 轮询和 30 fps 编码。若所选视角已有 RGB 预览，复用该实例并按 6 fps 编码，既有预览仍为 167 ms 节流。录制期间新开的预览独立运行。停止拍摄不关闭用户预览。若所用流停止或超过 1 秒没有更新，任务失败并清理临时文件。遇到 `CAMERA_UNAVAILABLE` 可检查相机连接并重试。
 
-输出沿用预览的 640×480 画幅和上下黑边。录像以 6 fps 采样，输入较慢时会重复最近帧。`frames` 表示编码帧数，`source_frames` 表示其中取到的不同接收帧数。接收时间使用 Jetson 本地时钟，无法据此确定传感器曝光时间。若遇到 `CAMERA_UNAVAILABLE`，检查对应位置的 RGB 预览，恢复后重新拍摄。录制中流停止或持续超过 1 秒未更新时，任务失败并清理临时文件，不会换用其他相机。
+**真机复验**。单卡依次拍三张照片，核对各视角。对移动目标录 5 秒，检查受理回执 `target_fps=30`。结束后点 `List Files`，最近一次录像成功时对应文件会显示 `fps`（编码帧率）、`source_frames`（采到的不同接收帧数）、`source_fps`（该数量除以录像秒数）和 `repeated_frames`（重复使用的帧数）。统计只保存在当前进程最近一次录像结果中。5 秒视频即使编码 150 帧也可能含重复帧，需结合画面延迟判断，不能据此认定传感器达到 30 fps。再录一次并中途取消，确认未新增半成品且可继续拍摄。
 
 ## ext_mic / speaker 主机桥
 
@@ -209,7 +209,7 @@ spatial_map方向：现场点位P0=359.9636608889905、P1=266.1588220497117、P2
 
 本轮回归覆盖：直接MCP分发到已启动卡片时，缺失/非布尔确认不调用worker、不创建线程、不占资源；确认值透传导航，停止/取消保持可用。UI沿用通用布尔参数控件，不添加额外确认弹窗。
 
-关节显示实时性：joints默认30Hz，原厂关节订阅节流33ms；相机节流仍为167ms。配套Core对sensor/skeleton采用DDS depth=1与WebSocket队列1，慢消费者丢弃旧姿态、保留最新姿态，不改变音频有序转发。现场发现Core已更新但driver仍为fixed快照，本轮同步为原生prismatic模型；更新后前端WS链路5秒收到137帧（约27.24Hz，间隔中位数33.4ms），此前约9.97Hz。此为传感器流率测量，不是升降动作/声学或跨设备时钟端到端延迟测量。升级后重新打开一次joints面板加载模型。
+关节显示实时性：joints默认30Hz，原厂关节订阅节流33ms；相机预览节流仍为167ms。配套Core对sensor/skeleton采用DDS depth=1与WebSocket队列1，慢消费者丢弃旧姿态、保留最新姿态，不改变音频有序转发。现场发现Core已更新但driver仍为fixed快照，本轮同步为原生prismatic模型；更新后前端WS链路5秒收到137帧（约27.24Hz，间隔中位数33.4ms），此前约9.97Hz。此为传感器流率测量，不是升降动作/声学或跨设备时钟端到端延迟测量。升级后重新打开一次joints面板加载模型。
 
 多卡并发优化：相机共享注册表只保护所有权和状态，不再覆盖慢的camera.start/stop远端RPC；不同物理设备/流使用独立锁，同一物理流仍由最后所有者负责停止。joints.latest直接读取reader缓存，不占用相机/网络线程池。JSON/图像/深度/雷达发布使用depth=1、BEST_EFFORT的浅队列，雷达按源stamp/sequence跳过重复帧；音频仍保留有序队列和连续供数，不使用latest-only丢音频。新增慢实例与独立流隔离回归，driver测试254项通过。
 

@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 import vision_capture as media
 from camera import CameraCard
 from canvas_lifecycle import CanvasCard
-from device import CameraPlugin, build_plugins
+from device import CameraPlugin, WorkerError, build_plugins
 from PIL import Image
 
 from common.vendor_runtime import DriverBundle, make_handler
@@ -39,7 +39,7 @@ class Reader:
     def call(self, method, camera_id, **kwargs):
         if method == "camera.start":
             self.starts[camera_id] += 1
-            return {"streams": ["color"]}
+            return {"streams": [kwargs["stream_type"]]}
         if method == "camera.stop_streams":
             self.stops[camera_id] += 1
             return {"accepted": True}
@@ -99,13 +99,15 @@ class MediaTests(unittest.TestCase):
         for camera, capture in ((False, True), (True, False), (True, True)):
             config = {"plugins": {"camera": {"enabled": camera}, "vision_capture": {"enabled": capture}}}
             tools = {p.get_tool()["name"]: p.get_tool() for p in build_plugins(config, "test", None)}
-            self.assertEqual(camera and capture, "vision_capture" in tools)
+            self.assertEqual(capture, "vision_capture" in tools)
+            self.assertEqual(camera, "camera" in tools)
         schema = tools["vision_capture"]["inputSchema"]
         self.assertEqual(["record_video"], schema["x-completion"]["actions"])
         self.assertEqual(list(DEVICES), schema["properties"]["camera"]["enum"])
         for field in ("camera", "action"):
             prop = schema["properties"][field]
             self.assertEqual(prop["enum"], [opt["const"] for opt in prop["oneOf"]])
+            self.assertTrue(all(opt["title"].isascii() for opt in prop["oneOf"]))
         self.assertEqual(["name"], schema["x-action-params"]["delete"]["required"])
 
     def test_three_rgb_sources_identity_names_and_shared_ownership(self):
@@ -132,10 +134,105 @@ class MediaTests(unittest.TestCase):
         self.assertTrue(self.camera.rgb_source("head").latest_rgb()[0])
         self.assertIn("card_not_started", self.call("capture_photo")["error"])
 
+    def test_standalone_photos_open_only_selected_rgb_and_release(self):
+        with patch.object(CameraPlugin, "_ensure_ros", side_effect=AssertionError("Unexpected publisher")):
+            self.assertFalse(self.reader.starts)
+            for index, key in enumerate(DEVICES):
+                result = self.call("capture_photo", camera=key)
+                self.assertEqual("captured", result["state"], result)
+                with Image.open(result["file_path"]) as image:
+                    self.assertGreater(image.getpixel((320, 240))[index], 230)
+                self.assertEqual(self.reader.starts, self.reader.stops)
+                self.assertFalse(self.camera.shared.streams)
+            self.assertEqual(Counter(DEVICES.values()), self.reader.starts)
+            self.assertFalse(self.camera.nodes)
+
+    def test_standalone_recording_throttle_isolated_from_preview(self):
+        from factory_ros import FactorySensors
+        from native_backend import NativeBackend
+        factory = FactorySensors()
+        backend = NativeBackend(Mock(), rpc=Mock(), factory=factory)
+        device = DEVICES["head"]
+        with patch("factory_ros.Subscription.start", lambda self: self):
+            for kind in ("record_color", "color", "depth"):
+                reply = backend.call("camera.start", {"camera_id": device, "stream_type": kind})
+                self.assertEqual([kind], reply["streams"])
+        fast, preview, depth = [factory.readers[device, k] for k in ("record_color", "color", "depth")]
+        self.assertEqual(preview.topics, fast.topics)
+        self.assertEqual((33, 167, 167), (fast.throttle_ms, preview.throttle_ms, depth.throttle_ms))
+        backend.call("camera.stop_streams", {"camera_id": device, "streams": ["record_color"]})
+        self.assertTrue(fast.stop_event.is_set())
+        self.assertFalse(preview.stop_event.is_set())
+        self.assertFalse(depth.stop_event.is_set())
+        factory.close()
+
+    @unittest.skipUnless(media.ffmpeg_executable(), "requires ffmpeg")
+    def test_slow_source_reports_repeats_and_late_preview_survives(self):
+        original = self.reader.call
+        opened = threading.Event()
+
+        def slow(method, camera_id, **kwargs):
+            if method == "camera.capture_frame" and kwargs["stream_id"] == "record_color":
+                opened.set()
+                time.sleep(.08)
+            return original(method, camera_id, **kwargs)
+
+        with patch.object(self.reader, "call", slow):
+            reply = self.call("record_video", camera="head", duration_s=1)
+            self.bundle.action_response_sent(reply["action_id"])
+            self.assertTrue(opened.wait(2))
+            self.preview("head")
+            _, status, result = self.await_slot()
+        self.assertEqual("completed", status, result)
+        self.assertEqual(30, result["frames"])
+        self.assertGreater(result["repeated_frames"], 0)
+        self.assertLess(result["source_fps"], 30)
+        saved, = self.call("list")["files"]
+        self.assertEqual(result["source_fps"], saved["source_fps"])
+        self.assertEqual(result["repeated_frames"], saved["repeated_frames"])
+        self.assertTrue(self.camera.rgb_source("head").latest_rgb()[0])
+        self.assertEqual(1, self.reader.stops[DEVICES["head"]])
+        self.assertTrue(self.call("capture_photo")["ok"])
+
+    def test_failed_temporary_stop_does_not_pin_a_dead_owner(self):
+        original = self.reader.call
+
+        def fail_stop(method, **kwargs):
+            if method == "camera.stop_streams":
+                raise WorkerError("reader restarted")
+            return original(method, **kwargs)
+
+        with patch.object(self.reader, "call", fail_stop):
+            result = self.call("capture_photo")
+        self.assertFalse(result["ok"])
+        self.assertFalse(self.camera.shared.streams)
+        self.assertTrue(self.call("capture_photo")["ok"])
+        self.assertEqual(2, self.reader.starts[DEVICES["head"]])
+        self.assertFalse(self.camera.shared.streams)
+
+    def test_standalone_cancel_timeout_and_retry(self):
+        self.reader.frozen = True
+        with patch.object(media, "FIRST_FRAME_S", .12):
+            self.assertEqual("CAMERA_UNAVAILABLE", self.call("capture_photo")["code"])
+        self.assertEqual(self.reader.starts, self.reader.stops)
+        self.card.encoder = "unused"
+        reply = self.call("record_video", camera="right_wrist")
+        self.bundle.action_response_sent(reply["action_id"])
+        self.assertEqual(30, reply["target_fps"])
+        self.assertEqual("idle", self.call("cancel")["state"])
+        self.assertEqual("cancelled", self.await_slot()[1])
+        self.assertFalse(self.camera.shared.streams)
+        self.assertEqual(self.reader.starts, self.reader.stops)
+        self.assertEqual([], self.call("list")["files"])
+        self.reader.frozen = False
+        self.assertTrue(self.call("capture_photo")["ok"])
+
     def test_excludes_depth_wrong_camera_and_stale_image(self):
         self.preview("left_wrist", channel="depth")
-        self.assertEqual("CAMERA_UNAVAILABLE", self.call("capture_photo", camera="left_wrist")["code"])
-        self.assertEqual("CAMERA_UNAVAILABLE", self.call("record_video", camera="right_wrist")["code"])
+        with patch.object(self.reader, "frozen", True), patch.object(media, "FIRST_FRAME_S", .12):
+            self.assertEqual("CAMERA_UNAVAILABLE", self.call("capture_photo", camera="left_wrist")["code"])
+        self.assertEqual(2, self.reader.starts[DEVICES["left_wrist"]])
+        self.assertEqual(1, self.reader.stops[DEVICES["left_wrist"]])
         self.assertEqual("INVALID_CAMERA", self.call("capture_photo", camera="tof")["code"])
         self.preview()
         self.assertTrue(self.call("capture_photo")["ok"])
@@ -149,7 +246,7 @@ class MediaTests(unittest.TestCase):
         node = Mock()
         timer = threading.Event()
         with patch.object(media.time, "monotonic", side_effect=[1., 2.5, 2.5, 2.6, 2.6]):
-            source = media._Source("head", node, timer)
+            source = media._Source("head", node, timer, self.camera)
             node.latest_rgb.side_effect = [(True, (1.1, b"old")), (True, (2.55, b"new"))]
             self.assertEqual(b"new", source.take_frame().data)
 
@@ -168,7 +265,7 @@ class MediaTests(unittest.TestCase):
         self.assertEqual("captured", saved["state"])
         with Image.open(saved["file_path"]) as im:
             self.assertGreater(im.getpixel((320, 240))[2], 230)
-        self.assertEqual("CAMERA_UNAVAILABLE", self.call("capture_photo", camera="left_wrist")["code"])
+        self.assertEqual("captured", self.call("capture_photo", camera="left_wrist")["state"])
 
     def test_stop_interrupts_wait_and_allows_restart(self):
         self.reader.frozen = True
@@ -240,7 +337,24 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(Counter(DEVICES.values()), self.reader.starts)
         self.assertFalse(self.reader.stops)
 
-    def verify_clip(self, port, key, index):
+    @unittest.skipUnless(media.ffmpeg_executable() and shutil.which("ffprobe"), "requires ffmpeg + ffprobe")
+    def test_record_standalone_without_camera_or_ros(self):
+        bundle = DriverBundle([CanvasCard(self.card)])
+        handler = make_handler(lambda: bundle, "test", "y1")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        bundle.dispatch("vision_capture", {"action": "start"})
+        with patch.object(CameraPlugin, "_ensure_ros", side_effect=AssertionError("Unexpected publisher")):
+            for index, key in enumerate(DEVICES):
+                with self.subTest(camera=key):
+                    self.verify_clip(server.server_port, key, index, fps=30)
+                    self.assertFalse(self.camera.shared.streams)
+        self.assertEqual(Counter(DEVICES.values()), self.reader.starts)
+        self.assertEqual(self.reader.starts, self.reader.stops)
+
+    def verify_clip(self, port, key, index, fps=6):
         self.completed.clear()
         rpc = {"jsonrpc": "2.0", "id": index + 1, "method": "tools/call",
                "params": {"name": "vision_capture", "arguments": {
@@ -252,23 +366,29 @@ class MediaTests(unittest.TestCase):
         ident, status, result = self.await_slot()
         self.assertEqual((reply["action_id"], "completed"), (ident, status), result)
         self.assertEqual(key, result["camera"])
+        self.assertEqual(fps, reply["target_fps"])
+        self.assertEqual(fps, result["fps"])
+        self.assertEqual(fps, result["source_frames"] + result["repeated_frames"])
+        self.assertEqual(result["source_frames"], result["source_fps"])
         self.assertEqual(result, self.call("info")["last_recording"]["result"])
         path = result["file_path"]
         streams = json.loads(subprocess.check_output([
             "ffprobe", "-v", "error", "-show_streams", "-of", "json", path]))["streams"]
         self.assertEqual(1, len(streams))
         video = streams[0]
-        self.assertEqual(("h264", 640, 480, media.FPS), (
+        self.assertEqual(("h264", 640, 480, fps), (
             video["codec_name"], video["width"], video["height"], int(video["nb_frames"])))
         self.assertAlmostEqual(1, float(video["duration"]), places=2)
         raw = subprocess.check_output([self.card.encoder, "-v", "error", "-i", path,
                                        "-vf", "crop=4:4", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
-        self.assertEqual(media.FPS * 4 * 4 * 3, len(raw))
+        self.assertEqual(fps * 4 * 4 * 3, len(raw))
         self.assertGreater(min(raw[index::3]), 230)
         for channel in ({0, 1, 2} - {index}):
             self.assertLess(max(raw[channel::3]), 30)
         self.assertGreater(result["source_frames"], 1)
-        self.assertEqual(result["channel_reply_path"], self.call("list")["files"][0]["channel_reply_path"])
+        saved, = self.call("list")["files"]
+        self.assertEqual(result["channel_reply_path"], saved["channel_reply_path"])
+        self.assertEqual(result["source_fps"], saved["source_fps"])
         self.assertTrue(self.call("delete", name=result["filename"])["ok"])
         self.assertFalse(Path(path).exists())
 

@@ -159,10 +159,15 @@ class FactorySensors:
             if key not in self.readers:
                 if camera_id:
                     name = CAMERAS[camera_id]
-                    base = f'/sensor/camera/{name}/{stream}'
+                    # Separate lifetime for an on-demand recording. Never change
+                    # the rate or stop a color preview started during the take.
+                    recording = stream == 'record_color'
+                    channel = 'color' if recording else stream
+                    base = f'/sensor/camera/{name}/{channel}'
                     reader = Subscription(self.url, [(base+'/raw', 'shm_msgs/Image512k'),
                                                        (base+'/info', 'sensor_msgs/CameraInfo')],
-                                          lambda msg: image_frame(msg, stream), throttle_ms=167)
+                                          lambda msg: image_frame(msg, stream),
+                                          throttle_ms=33 if recording else 167)
                 else:
                     reader = Subscription(self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], joint_sample, throttle_ms=33)
                 self.readers[key] = reader.start()

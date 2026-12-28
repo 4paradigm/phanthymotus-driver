@@ -1,4 +1,4 @@
-"""JPEG photos and silent H.264 clips from Y1's running head and wrist previews."""
+"""JPEG photos and silent H.264 clips from Y1 head and wrist RGB streams."""
 
 import os
 import shutil
@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,20 +15,21 @@ from common import snapshot_archive as archive
 from common.ffmpeg import ffmpeg_executable
 from common.vendor_runtime import action_schema, tool
 
-CAMERAS = {"head": "头部", "left_wrist": "左腕", "right_wrist": "右腕"}
+CAMERAS = {"head": "Head", "left_wrist": "Left Wrist", "right_wrist": "Right Wrist"}
 FIRST_FRAME_S = 3
-FPS = 6  # The Y1 reader throttles new RGB frames to one per 167 ms.
+PREVIEW_FPS = 6
+RECORD_FPS = 30  # Standalone target. Report distinct sampled receipts separately.
 MAX_GAP_S = 1.0  # Allow jitter across several preview intervals, never loop a frozen feed.
 MAX_DURATION_S = 30
 DEFAULT_DURATION_S = 5
 ACTIONS = {
-    "capture_photo": (["camera", "image_name"], "从所选 RGB 预览获取一张新照片，保存 JPEG。"),
-    "record_video": (["camera", "duration_s"], "后台录制无声 MP4。完成后在 info 或 list 查看文件。"),
+    "capture_photo": (["camera", "image_name"], "按需获取所选 RGB 相机的新帧，保存 JPEG。"),
+    "record_video": (["camera", "duration_s"], "后台录制无声 MP4，单卡目标 30 fps，复用预览时为 6 fps。"),
     "list": ([], "按时间倒序列出本卡保存的照片和录像。"),
     "delete": (["name"], "按完整文件名删除一份存档。"),
     "cancel": ([], "取消当前录像并清理临时文件。"),
     "info": ([], "查看可用的 RGB 流、录制状态和最近一次拍摄结果。"),
-    "start": ([], "启用拍摄卡，使用已运行的 camera 彩色流。"),
+    "start": ([], "启用拍摄卡，拍摄时按需取流。"),
     "stop": ([], "停止拍摄，保留相机预览。"),
 }
 
@@ -35,20 +37,34 @@ ACTIONS = {
 class _Source:
     """One selected producer for the whole take, even if the canvas is reconfigured."""
 
-    def __init__(self, camera, node, cancel):
+    def __init__(self, camera, node, cancel, cameras):
+        self.cameras = cameras
         self.camera = camera
         self.node = node
         self.cancel = cancel
         self.requested = time.monotonic()
 
-    def latest(self):
-        running, frame = self.node.latest_rgb()
+    @contextmanager
+    def connected(self, *, recording=False):
+        # Pin an existing preview at dispatch. Cold start only after filename
+        # checks or recording admission. Never stop somebody else's preview.
+        if self.cancel.is_set():
+            raise archive.FrameUnavailable("拍摄已停止")
+        if self.node is not None:
+            yield self
+        else:
+            with self.cameras.temporary_rgb(self.camera, recording=recording) as node:
+                yield _Source(self.camera, node, self.cancel, self.cameras)
+
+    def latest(self, after=None, timeout=0):
+        running, frame = self.node.latest_rgb(after, timeout)
         if not running:
             raise archive.FrameUnavailable(f"{self.camera} 彩色流已停止")
         return frame
 
     def take_frame(self):
-        return archive.Frame(self.wait_new()[1], None)  # Only local receipt time is known.
+        with self.connected() as source:
+            return archive.Frame(source.wait_new()[1], None)  # Driver receipt, not exposure.
 
     def wait_new(self):
         deadline = self.requested + FIRST_FRAME_S
@@ -59,7 +75,7 @@ class _Source:
             self.cancel.wait(0.02)
         if self.cancel.is_set():
             raise archive.FrameUnavailable("拍摄已停止")
-        raise archive.FrameUnavailable(f"{self.camera} 未收到新的 RGB 帧，请检查相机预览")
+        raise archive.FrameUnavailable(f"{self.camera} 未收到新的 RGB 帧，请检查相机连接后重试")
 
 
 class VisionCapture:
@@ -80,17 +96,17 @@ class VisionCapture:
 
     def get_tool(self):
         schema = action_schema(ACTIONS, {
-            "camera": {"type": "string", "title": "拍摄视角", "enum": list(CAMERAS), "default": "head",
+            "camera": {"type": "string", "title": "Camera", "enum": list(CAMERAS), "default": "head",
                        "oneOf": [{"const": key, "title": label} for key, label in CAMERAS.items()],
-                       "description": "先启动 camera 的 rgb 通道。head 头部，left_wrist 左腕，right_wrist 右腕。"},
-            "duration_s": {"type": "integer", "title": "录像时长（秒）", "minimum": 1, "maximum": MAX_DURATION_S,
+                       "description": "RGB source. No camera card required."},
+            "duration_s": {"type": "integer", "title": "Duration (s)", "minimum": 1, "maximum": MAX_DURATION_S,
                            "default": DEFAULT_DURATION_S, "description": "录像时长，1 至 30 秒。"},
-            "image_name": {"type": "string", "title": "照片名", "description": "可选照片名，1–100 个英文字母、数字、下划线或连字符，首字符为字母或数字，不含扩展名。留空自动生成。"},
-            "name": {"type": "string", "title": "文件名", "description": "list 返回的完整文件名，包含 .jpg 或 .mp4。"},
+            "image_name": {"type": "string", "title": "Image Name", "description": "可选照片名，1–100 个英文字母、数字、下划线或连字符，首字符为字母或数字，不含扩展名。留空自动生成。"},
+            "name": {"type": "string", "title": "File Name", "description": "list 返回的完整文件名，包含 .jpg 或 .mp4。"},
         })
-        labels = {"capture_photo": "拍照", "record_video": "录像", "list": "查看文件",
-                  "delete": "删除文件", "cancel": "取消录像", "info": "查看拍摄状态",
-                  "start": "启动拍摄卡", "stop": "停止拍摄卡"}
+        labels = {"capture_photo": "Capture Photo", "record_video": "Record Video", "list": "List Files",
+                  "delete": "Delete File", "cancel": "Cancel Recording", "info": "Info",
+                  "start": "Start", "stop": "Stop"}
         schema["properties"]["action"]["oneOf"] = [{"const": key, "title": labels[key]} for key in ACTIONS]
         schema["x-action-params"]["delete"]["required"] = ["name"]
         schema.update({
@@ -167,8 +183,14 @@ class VisionCapture:
                 return archive.error("STORAGE_ERROR", "存档目录不能是符号链接")
             if action == "list":
                 files = [f for f in archive.list_all(self.output)["files"] if not Path(f["path"]).is_symlink()]
+                # Canvas hides info. Surface measured cadence for the matching
+                # last clip without writing sidecars or guessing from MP4 headers.
+                with self.slot.lock:
+                    last = (self.slot.last or {}).get("result", {})
                 for item in files:
                     item["channel_reply_path"] = self._channel_path(item["path"])
+                    if last.get("ok") and item["filename"] == last.get("filename"):
+                        item.update({k: last[k] for k in ("fps", "source_fps", "source_frames", "repeated_frames")})
                 return archive.ok("listed", files=files)
             if action == "delete":
                 return archive.delete_by_ext(self.output, args.get("name"))
@@ -176,8 +198,6 @@ class VisionCapture:
             if not isinstance(key, str) or key not in CAMERAS:
                 return archive.error("INVALID_CAMERA", "请选择 head、left_wrist 或 right_wrist")
             node = self.cameras.rgb_source(key)
-            if node is None or not node.latest_rgb()[0]:
-                return archive.error("CAMERA_UNAVAILABLE", f"请先在 camera 卡启动 {key} 的 rgb 预览")
             if action == "capture_photo":
                 return self._capture(key, node, args.get("image_name"))
             return self._admit(key, node, args.get("duration_s", DEFAULT_DURATION_S))
@@ -192,7 +212,7 @@ class VisionCapture:
         try:
             if self._stopped.is_set():
                 return archive.error("STOPPED", "拍摄已停止")
-            source = _Source(key, node, self._stopped)
+            source = _Source(key, node, self._stopped, self.cameras)
             result = archive.save_photo(source, self.output, name, auto_prefix=key)
             result["camera"] = key
             if result["ok"]:
@@ -210,25 +230,29 @@ class VisionCapture:
         with self._lifecycle, self.slot.lock:
             if self._stopped.is_set():
                 return archive.error("STOPPED", "拍摄已停止")
-            reply = self.slot.start(lambda s: self._record(s, key, node), duration_s=duration)
+            fps = PREVIEW_FPS if node is not None else RECORD_FPS
+            reply = self.slot.start(lambda s: self._record(s, key, node, fps), duration_s=duration)
             if not reply["ok"]:
                 reply.pop("action_id", None)
                 return reply
-            self._recording = {"camera": key, "duration_s": duration, "action_id": str(reply["action_id"])}
-            return {**reply, "camera": key, "media_type": "video", "expected_duration_s": duration}
+            self._recording = {"camera": key, "duration_s": duration, "action_id": str(reply["action_id"]),
+                               "target_fps": fps}
+            return {**reply, "camera": key, "media_type": "video", "expected_duration_s": duration,
+                    "target_fps": fps}
 
-    def _record(self, session, key, node):
+    def _record(self, session, key, node, fps):
         directory = self.output / "videos"
         directory.mkdir(parents=True, exist_ok=True)
         if shutil.disk_usage(directory).free < 64 * 1024**2:
             return archive.error("INSUFFICIENT_STORAGE", "录像需要至少 64 MiB 可用空间")
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%SZ")
         path = directory / f"{key}_{stamp}_{session.action_id[-8:]}.mp4"
-        source = _Source(key, node, session.cancel_event)
+        source = _Source(key, node, session.cancel_event, self.cameras)
         with tempfile.NamedTemporaryFile(dir=directory, prefix=".take-", suffix=".mp4") as tmp:
             session.set_temp_output(tmp.name)
             try:
-                updates = _encode(session, source, self.encoder, tmp.name)
+                with source.connected(recording=True) as active:
+                    updates = _encode(session, active, self.encoder, tmp.name, fps)
             except archive.FrameUnavailable as exc:
                 return archive.error("CAMERA_UNAVAILABLE", str(exc))
             if session.cancelled:
@@ -243,16 +267,18 @@ class VisionCapture:
             return archive.ok("recorded", camera=key, filename=path.name, file_path=str(path),
                               channel_reply_path=self._channel_path(path), media_type="video",
                               mime="video/mp4", size=size, recorded_duration_s=session.duration_s,
-                              frames=FPS * session.duration_s, source_frames=updates, fps=FPS, include_audio=False)
+                              frames=fps * session.duration_s, source_frames=updates, fps=fps,
+                              source_fps=round(updates / session.duration_s, 2),
+                              repeated_frames=fps * session.duration_s - updates, include_audio=False)
 
 
-def _encode(session, source, executable, output):
+def _encode(session, source, executable, output, fps):
     """Time the output locally. Never queue up JPEGs or block the preview producer."""
     received, data = source.wait_new()
-    count = session.duration_s * FPS
+    count = session.duration_s * fps
     command = [
         executable, "-nostdin", "-v", "error", "-xerror", "-y",
-        "-f", "mjpeg", "-framerate", str(FPS), "-i", "pipe:0", "-an",
+        "-f", "mjpeg", "-framerate", str(fps), "-i", "pipe:0", "-an",
         "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", "-pix_fmt", "yuv420p",
         "-maxrate", "3M", "-bufsize", "3M", "-movflags", "+faststart",
         "-progress", "pipe:1", "-stats_period", "60", "-f", "mp4", output,
@@ -268,13 +294,16 @@ def _encode(session, source, executable, output):
             start = time.monotonic()
             updates = 1
             for index in range(count):
-                due = start + index / FPS
+                due = start + index / fps
                 if session.cancel_event.wait(max(0, due - time.monotonic())):
                     return
                 if time.monotonic() - due > MAX_GAP_S:
                     raise RuntimeError("视频编码跟不上采集速度")
                 if index:
-                    frame = source.latest()
+                    # Absorb capture/encode jitter without stretching the clip or
+                    # queuing frames. The preview path keeps its original cadence.
+                    budget = max(0, due + 1 / fps - time.monotonic()) if fps == RECORD_FPS else 0
+                    frame = source.latest(received, budget)
                     if not frame or time.monotonic() - frame[0] > MAX_GAP_S:
                         raise archive.FrameUnavailable(f"{source.camera} 录像期间断流")
                     updates += int(frame[0] != received)

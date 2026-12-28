@@ -1,4 +1,5 @@
 """Multi-instance Y1 camera card; instances share physical stream ownership."""
+from contextlib import contextmanager
 import re
 import threading
 from device import CameraPlugin, DepthCameraPlugin
@@ -59,13 +60,20 @@ class StreamHandle:
             return self.close()
         return self.shared.worker.call(method, **params)
 
-    def close(self):
+    def close(self, *, final=False):
         with self.lock:
             self.closed = True
             entry = self.shared.streams.get(self.key)
             if entry and self.instance in entry['owners']:
                 if entry['owners'] == {self.instance}:
-                    self.shared.worker.call('camera.stop_streams', camera_id=self.key[0], streams=entry['reply']['streams'])
+                    try:
+                        self.shared.worker.call('camera.stop_streams', camera_id=self.key[0], streams=entry['reply']['streams'])
+                    except Exception:
+                        # A temporary owner cannot retry after its context exits.
+                        # The next start must re-admit the (idempotent) reader.
+                        if final:
+                            del self.shared.streams[self.key]
+                        raise
                     del self.shared.streams[self.key]
                 else:
                     entry['owners'].remove(self.instance)
@@ -125,6 +133,24 @@ class CameraCard:
                 if cfg['channel'] == 'rgb' and LOCATIONS[cfg['device_path']] == location:
                     return node
         return None
+
+    @contextmanager
+    def temporary_rgb(self, location, *, recording=False):
+        """Acquire only the selected RGB stream, without a canvas instance or DDS output."""
+        device = next(d for d in DEVICES if LOCATIONS[d] == location)
+        channel = 'record_color' if recording else 'rgb'
+        handle = self.shared.handle(object(), {'device_path': device, 'channel': channel})
+        node = CameraPlugin({'camera_id': device, 'name': 'capture_' + location,
+                             'capture_only': True, 'stream_type': 'record_color' if recording else 'color'},
+                            self.namespace, handle, None)
+        try:
+            node.start()
+            yield node
+        finally:
+            try:
+                node.stop()
+            finally:
+                handle.close(final=True)
 
     def _info(self, ident):
         if ident not in self.configs:
