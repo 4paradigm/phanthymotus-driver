@@ -90,10 +90,7 @@ class ControlStreamPlugin:
     resume_unconfirmed_error: str = "previous stop is unconfirmed"
     config_busy_error: str = "pause/stop and confirm stop before configuration"
     handover_unconfirmed_error: str = "servo stop is unconfirmed; explicit motion refused"
-    emit_on_watchdog: bool = False
-    emit_on_halt: bool = False
-    emit_on_receiver_exit: bool = False
-    emit_on_loop_error: bool = False
+    emit_hold_immediately: bool = False
     stop_terminates_unconfirmed_thread: bool = False
 
     def __init__(self, device, gate_lock, raw_descriptor: dict):
@@ -176,8 +173,8 @@ class ControlStreamPlugin:
         self._sink = ControlSink(
             self._descriptor,
             self._apply,
-            on_watchdog=lambda: self._hold("watchdog hold", emit=self.emit_on_watchdog),
-            on_abort=lambda: self._hold("watchdog stand-down", emit=self.emit_on_watchdog),
+            on_watchdog=lambda: self._hold("watchdog hold", emit=self.emit_hold_immediately),
+            on_abort=lambda: self._hold("watchdog stand-down", emit=self.emit_hold_immediately),
             clock=lambda: time.monotonic() * 1000,
             wall_clock=lambda: time.time() * 1000,
             max_ttl_ms=MAX_TTL_MS,
@@ -264,7 +261,7 @@ class ControlStreamPlugin:
             was_reserved = self._reserved
             self._hold(
                 "explicit stop" if stop else "explicit pause",
-                emit=self.emit_on_halt and was_reserved,
+                emit=self.emit_hold_immediately and was_reserved,
             )
             if stop:
                 self._running = False
@@ -389,7 +386,7 @@ class ControlStreamPlugin:
                 if self._process is not None and not self._process.is_alive():
                     self._error = "control input receiver exited"
                     self._paused = True
-                    self._hold("receiver exited", emit=self.emit_on_receiver_exit)
+                    self._hold("receiver exited", emit=self.emit_hold_immediately)
                 else:
                     if any(self._values) and now >= self._lease_until:
                         self._hold("command expiry", emit=True)
@@ -422,7 +419,7 @@ class ControlStreamPlugin:
                 with self._lock:
                     self._error = str(exc)
                     self._paused = True
-                    self._hold("runtime error", emit=self.emit_on_loop_error)
+                    self._hold("runtime error", emit=self.emit_hold_immediately)
             with self._lock:
                 if not self._running and not self._reserved:
                     return

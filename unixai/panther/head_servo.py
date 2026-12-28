@@ -15,6 +15,7 @@ from common.control import parse_descriptor
 from servo_stream import (
     ControlStreamPlugin,
     MAX_HZ,
+    MAX_OBS_AGE_MS,
     STOP_CONFIRM_REPETITIONS,
     WATCHDOG_MS,
     ZERO,
@@ -36,15 +37,14 @@ INPUT_FORMAT = "control/head_velocity"
 # - FEEDBACK_MAX_AGE_S = 0.15 s: dedicated /joint_states freshness bound. At
 #   max_wy/wz = 0.30 rad/s (~17.2 deg/s), 0.15 s limits pose lag to ~2.6 deg,
 #   strictly inside DEFAULT_MAX_LEAD_DEG = 5.0 deg.
-# - HEAD_MAX_OBS_AGE_MS = 300 ms: aligned with WATCHDOG_MS = 300 ms (~5.16 deg
-#   worst-case travel at 0.30 rad/s), providing lease headroom above ActuCore
-#   Navi camera/VOP observation timestamp age while staying tighter than
-#   base_servo's 500 ms ceiling.
+# - MAX_OBS_AGE_MS = 500 ms (shared with base_servo): matches ActuCore Navi's
+#   500 ms observation gate in actucore/config.yaml because adopt_head_limits
+#   only adopts velocity limits and does not override max_obs_age_ms from the
+#   head descriptor. Tighten only after measuring head_cmd obs_stamp_ms age.
 # - LEAD_HORIZON_S = 0.20 s: scales allowed forward lead proportionally to the
 #   commanded angular velocity (|w| * LEAD_HORIZON_S, capped at max_lead_deg).
 MAX_INTEGRATION_S = 0.15
 FEEDBACK_MAX_AGE_S = 0.15
-HEAD_MAX_OBS_AGE_MS = 300
 LEAD_HORIZON_S = 0.20
 DEFAULT_MAX_LEAD_DEG = 5.0
 
@@ -88,7 +88,7 @@ def descriptor(config: dict, head_config: dict) -> dict:
             "max_hz": hz,
             "expected_hz": hz,
             "watchdog_ms": WATCHDOG_MS,
-            "max_obs_age_ms": HEAD_MAX_OBS_AGE_MS,
+            "max_obs_age_ms": MAX_OBS_AGE_MS,
         },
     }
     parse_descriptor(result)
@@ -103,10 +103,7 @@ class HeadServoPlugin(ControlStreamPlugin):
     resume_unconfirmed_error = "previous head hold stop is unconfirmed"
     config_busy_error = "pause/stop and confirm hold before configuration"
     handover_unconfirmed_error = "head_servo hold is unconfirmed; explicit head motion refused"
-    emit_on_watchdog = True
-    emit_on_halt = True
-    emit_on_receiver_exit = True
-    emit_on_loop_error = True
+    emit_hold_immediately = True
     stop_terminates_unconfirmed_thread = True
 
     def __init__(self, device, config: dict):
@@ -197,6 +194,8 @@ class HeadServoPlugin(ControlStreamPlugin):
             require_confirmed=require_confirmed and not self._dry_run
         )
         with self._lock:
+            # Covers the stale-/joint_states bailout in _emit_stop (non-stale
+            # dry-run already releases _reserved inside _record_stop_confirm).
             if self._dry_run and self._reserved:
                 # Dry-run never published to hardware, so release ownership and
                 # clear the unconfirmed-stop latch so resume/pause/stop recover
@@ -254,8 +253,6 @@ class HeadServoPlugin(ControlStreamPlugin):
             dt = min(MAX_INTEGRATION_S, max(0.0, now - self._last_integrate))
         # Axis mapping (wz -> joint_head0, wy -> joint_head1); velocity-proportional
         # directional lead prevents small commands from saturating a fixed 5 deg error.
-        # Full hardware metrics must still be recorded in VALIDATION.md before flipping
-        # LIVE_MOTION_VALIDATED.
         cands = []
         for idx, base, meas, w, lim in (
             (0, base_yaw, meas_yaw, values[5], yaw_lim),
@@ -277,11 +274,9 @@ class HeadServoPlugin(ControlStreamPlugin):
             cands.append(_clamp(cand, lim[0], lim[1]))
         cand_yaw, cand_pitch = cands
         if not self._dry_run:
-            matched = self.device.head_servo_publish(
+            self.device.head_servo_publish(
                 cand_yaw, cand_pitch, moving=True
             )
-            if not matched:
-                raise RuntimeError("nonzero head stream output has no matched subscriber")
         self._target = None if stale else (cand_yaw, cand_pitch)
         self._last_integrate = now
         self._last_publish = now

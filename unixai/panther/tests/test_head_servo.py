@@ -179,8 +179,8 @@ class HeadServoSchemaTest(unittest.TestCase):
         self.assertEqual(iface["limits"]["upper"][:4], [0.0, 0.0, 0.0, 0.0])
         self.assertGreater(iface["limits"]["upper"][4], 0.0)
         self.assertGreater(iface["limits"]["upper"][5], 0.0)
-        self.assertEqual(iface["rate"]["max_obs_age_ms"], head_servo_module.HEAD_MAX_OBS_AGE_MS)
-        self.assertEqual(iface["rate"]["max_obs_age_ms"], 300)
+        self.assertEqual(iface["rate"]["max_obs_age_ms"], head_servo_module.MAX_OBS_AGE_MS)
+        self.assertEqual(iface["rate"]["max_obs_age_ms"], 500)
 
     def test_descriptor_rejects_speeds_above_head_limit_and_invalid_lead(self):
         head_cfg = _real_config()["plugins"]["head"]
@@ -386,7 +386,7 @@ class HeadServoStreamTest(unittest.TestCase):
             {"stamp_ms": 0},
             {"obs_stamp_ms": 0},
             {"obs_stamp_ms": None},
-            {"obs_stamp_ms": int(self.clock.wall() * 1000) - 350},
+            {"obs_stamp_ms": int(self.clock.wall() * 1000) - 550},
             {"stamp_ms": int(self.clock.wall() * 1000) + 120},
             {"ttl_ms": 10000},
             {"schema": "other"},

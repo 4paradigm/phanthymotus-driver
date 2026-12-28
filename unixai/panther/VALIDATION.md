@@ -312,11 +312,13 @@ pose `yaw=-0.01 deg, pitch=-0.01 deg`). Verified physical polarities:
 ### Configuration & remaining acceptance scope
 - Shipped `config.yaml` enables `head_servo` in live mode (`enabled: true`,
   `dry_run: false`) capped at the measured `0.30 rad/s` ceiling on both axes.
-- `HEAD_MAX_OBS_AGE_MS = 300 ms` aligns with `WATCHDOG_MS = 300 ms`
-  (`~5.16 deg` worst-case travel at `0.30 rad/s`). End-to-end ActuCore Navi
-  port-2 pairing and observation-age tuning remain to be verified once the
-  target host runs a post-`4paradigm/phanthymotus#476` `actucore`/`agent-core`
-  stack.
+- `MAX_OBS_AGE_MS = 500 ms` is shared with `base_servo` and matches ActuCore
+  Navi's `500 ms` observation gate (`actucore/config.yaml`), because
+  `adopt_head_limits` (`4paradigm/phanthymotus#476`) only adopts velocity
+  limits and does not override `max_obs_age_ms` from the head descriptor.
+  End-to-end ActuCore Navi port-2 pairing and head-specific observation-age
+  tuning remain to be verified once the target host runs a
+  post-`4paradigm/phanthymotus#476` `actucore`/`agent-core` stack.
 - `head_servo_publish(..., moving=False)` now checks that
   `head_forward_position_controller` is fresh and `active` before reporting
   `stop_confirmed=True`.
