@@ -875,6 +875,35 @@ class ReplayTest(unittest.TestCase):
                 self.assertFalse(replay._persist_clip("fail", [(0, STAND), (NS, STAND)], 1.))
             self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
 
+    def test_unnamed_finish_reports_unsaved_and_allows_naming_afterwards(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            replay = UpperReplay(self.check, self.commands.append, lambda: self.now, storage_dir=tmp)
+            replay.observe(self.now, STAND)
+            self.assertEqual(replay.handle("capture", {})["state"], "capturing")
+            for i in range(1, 52):
+                self.now += 20_000_000
+                pose = list(STAND)
+                pose[2] += .002 * i
+                replay.observe(self.now, tuple(pose))
+            ended = replay.handle("finish", {})
+            self.assertEqual(ended["state"], "ready")
+            self.assertIs(ended["saved"], False)
+            self.assertIs(ended["persisted"], False)
+            self.assertEqual(ended["saved_clips"], 0)
+            self.assertNotIn("clip_name", ended)
+            self.assertEqual(list(Path(tmp).glob("*.json")), [])
+            self.assertEqual(replay.handle("list_clips", {})["count"], 0)
+
+            saved = replay.handle("finish", {"clip_name": "named_later"})
+            self.assertEqual(saved["state"], "ready")
+            self.assertIs(saved["saved"], True)
+            self.assertIs(saved["persisted"], True)
+            self.assertEqual(saved["clip_name"], "named_later")
+            self.assertEqual(saved["saved_clips"], 1)
+            self.assertTrue((Path(tmp) / "named_later.json").is_file())
+            self.assertEqual(replay.handle("finish", {})["error"], "no_active_capture")
+
 
 class CompletionLink:
     def __init__(self, info):

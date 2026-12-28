@@ -437,7 +437,15 @@ class UpperReplay:
         if self.current_clip:
             result["clip_name"] = self.current_clip
             if self.current_clip in self.clips:
+                result["saved"] = True
                 result["persisted"] = self.clips[self.current_clip]["persisted"]
+        elif self.state == "ready" and self.frames:
+            result["saved"] = False
+            result["persisted"] = False
+            result.setdefault(
+                "message",
+                "轨迹仅暂存在内存中，未落盘保存也不会出现在 Arm Gesture 下拉框；可再次调用 finish_and_save_replay 并填写 clip_name 保存。",
+            )
         result["saved_clips"] = len(self.clips)
         if self.frames:
             result.update(duration_s=self.frames[-1][0] / NS, max_speed_scale=self.maximum)
@@ -479,11 +487,13 @@ class UpperReplay:
                 if self.capture is not None:
                     self.feedback(now)
                     self.finish(clip_name=clip_name)
-                elif self.auto_finished and self.state == "ready":
+                elif self.state == "ready" and self.frames:
                     if clip_name and not self.current_clip:
                         self._save_named(clip_name, self.frames, self.maximum)
                     elif clip_name and clip_name != self.current_clip:
                         raise ValueError("capture_already_saved")
+                    elif not self.auto_finished:
+                        raise ValueError("no_active_capture")
                 elif self.playing:
                     raise ValueError("replay_busy")
                 else:

@@ -110,7 +110,8 @@ class ActionRecordingCard:
                                "Finish exits teaching via abort without saving a library entry."),
             "finish_and_save_recording": ([], "End this recording and ask the Q1 to save it."),
             "finish_and_save_replay": (["clip_name"],
-                                      "Validate and save the newly captured local clip for replay."),
+                                      "Validate the newly captured local clip. Provide clip_name here or in start_replay "
+                                      "to persist it to disk for Arm Gesture; without a name it stays in memory only (saved=false)."),
             "play_recording": (["resource_key", "confirm"],
                                "Play a recording by name. Body control stays reserved until the Q1 confirms the end."),
             "play_replay": (["clip_name", "confirm"],
@@ -142,7 +143,8 @@ class ActionRecordingCard:
                             "description": "Choose custom_upper (BIPED_CUSTOM_UPPER) before play_replay, "
                                            "or walk_run (BIPED_WALK_RUN) to return to normal standing/walking."},
             "clip_name": {"type": "string", "title": "Replay clip name", "maxLength": 32,
-                          "description": "Optional name (1 to 32 letters, digits, underscores or hyphens) to save or play a local clip. Leave blank to use the latest clip."},
+                          "description": "Name (1 to 32 letters, digits, underscores or hyphens). Required in start_replay or finish_and_save_replay "
+                                         "to persist a clip to disk for Arm Gesture (saved=false without one). Leave blank on play_replay to use the latest clip."},
             "target_recording": {"type": "string", "title": "Current recording name",
                                  "description": "Enter the exact resource_key from list_recordings, e.g. Wave. "
                                                 "Omit the timestamp and .csv suffix."},
@@ -213,9 +215,9 @@ class ActionRecordingCard:
         try:
             info = self._replay.dispatch("info", {})
         except Exception:
-            return {"state": "unknown", "error": "replay_link_unavailable", "execution_confirmed": False}
+            return {"state": "busy", "error": "replay_status_busy", "execution_confirmed": False}
         if not isinstance(info, dict):
-            return {"state": "unknown", "error": "replay_invalid_response", "execution_confirmed": False}
+            return {"state": "busy", "error": "replay_status_busy", "execution_confirmed": False}
         return info
 
     def _replay_busy(self):

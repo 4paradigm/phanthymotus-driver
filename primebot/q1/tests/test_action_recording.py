@@ -1098,6 +1098,30 @@ class ActionRecordingReplayMergeTests(unittest.TestCase):
                 self.assertEqual(info["state"], "ready")
                 self.assertIsNone(info["session"])
 
+    def test_busy_or_failed_replay_poll_does_not_mark_idle_robot_unknown(self):
+        self.link.request = Mock(return_value={"state": "ready", "accepted": True, "mode_value": 1014})
+        for outcome in (
+            {"state": "busy", "error": "replay_status_busy", "execution_confirmed": False},
+            RuntimeError("poll timeout"),
+        ):
+            with self.subTest(outcome=outcome):
+                if isinstance(outcome, Exception):
+                    self.replay_link.responses["info"] = Mock(side_effect=outcome)
+                else:
+                    self.replay_link.responses["info"] = outcome
+                info = self.call("info")
+                self.assertEqual(info["state"], "ready")
+                self.assertIs(info["result_unknown"], False)
+                self.assertIs(info["body_control_reserved"], False)
+                self.assertEqual(info["replay"]["state"], "busy")
+                self.assertEqual(info["replay"]["error"], "replay_status_busy")
+
+                switched = self.call("switch_replay_mode", replay_mode="custom_upper", confirm=True)
+                self.assertEqual(switched["state"], "ready")
+                started = self.call("start_recording", confirm=True)
+                self.assertTrue(started["accepted"])
+                self.assertTrue(self.call("finish_and_save_recording")["save_confirmed"])
+
 
 if __name__ == "__main__":
     unittest.main()

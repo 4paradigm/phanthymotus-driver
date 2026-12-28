@@ -423,7 +423,7 @@ class VendorLink:
         replay_stop = kind == "replay" and payload[0] == "stop"
         # Read-only polls have their own request IDs and cannot start motion.
         # Keep the stop channel available while status polling is in flight.
-        replay_query = kind == "replay" and payload[0] == "info"
+        replay_query = kind == "replay" and payload[0] in ("info", "list_clips")
         epoch = self._replay_epoch
         exclusive = not (light or speech or replay_stop or replay_query)
         reserving = kind == "reserve_teaching"
@@ -492,6 +492,9 @@ class VendorLink:
                     # Leave the child time to answer its own timeout through the pipe.
                     conn.send((kind, rid, payload, deadline - 0.1 * timeout))
                 except (BrokenPipeError, OSError) as exc:
+                    if replay_query:
+                        return {"state": "busy", "error": "replay_status_busy", **slot["progress"],
+                                "message": f"回放状态暂不可用，厂家连接已断开：{exc}"}
                     return {"state": "unknown" if kind != "status" else "unavailable", **slot["progress"],
                             "message": f"厂家连接已断开：{exc}"}
             finally:
@@ -512,6 +515,9 @@ class VendorLink:
                 return slot["result"]
             if kind == "status":
                 return {"state": "unavailable", **none_sent, "message": "状态查询超时，机身状态暂不可用"}
+            if replay_query:
+                return {"state": "busy", "error": "replay_status_busy", **none_sent,
+                        "message": "回放状态查询超时，厂家链路正忙"}
             return {"state": "unknown", **slot["progress"], "execution_confirmed": False,
                     "message": "请求超时，结果未知；不自动重试"}
         finally:

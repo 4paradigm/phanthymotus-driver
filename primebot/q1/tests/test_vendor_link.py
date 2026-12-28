@@ -416,6 +416,16 @@ class VendorLinkTest(unittest.TestCase):
                 self.assertEqual(future.result(timeout=1)["id"], rid)
             self.assertFalse(link.busy())
 
+    def test_timed_out_replay_queries_return_busy_not_unknown(self):
+        link = VendorLink(93)
+        link._ready, link._conn = True, Mock(send=lambda _msg: None)
+        for action in ("info", "list_clips"):
+            with self.subTest(action=action):
+                result = link.request("replay", (action, {}), .05)
+                self.assertEqual(result["state"], "busy")
+                self.assertEqual(result["error"], "replay_status_busy")
+                self.assertFalse(result["execution_confirmed"])
+
     def test_requests_battery_completion_and_restart(self):
         link = VendorLink(93, target=fake_link)
         done = []

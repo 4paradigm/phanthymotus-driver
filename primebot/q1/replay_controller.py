@@ -161,6 +161,16 @@ class ReplayController:
                     if self._stops or (self._active and self._active.pending):
                         return self._pending()
                 return self.link.request('replay', (action, args), 1)
+        if action in ('info', 'list_clips'):
+            try:
+                result = self.link.request('replay', (action, args), 1)
+            except Exception:
+                return {'state': 'busy', 'error': 'replay_status_busy', 'execution_confirmed': False,
+                        'message': '回放状态查询暂忙，请稍后重试。'}
+            if not isinstance(result, dict):
+                return {'state': 'busy', 'error': 'replay_status_busy', 'execution_confirmed': False,
+                        'message': '回放状态返回无效，请稍后重试。'}
+            return result
         return self.link.request('replay', (action, args), 1)
 
     def response_sent(self, action_id):
