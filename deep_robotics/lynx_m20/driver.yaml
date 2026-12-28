@@ -10,8 +10,7 @@ description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces,
 build_context_extras:
   - ../../common
 # Cards this bundle exposes, for resource-center's driver marketplace listing.
-# Default Standard configuration, with both cameras and battery enabled.
-# Pro also registers odometry (raw pose) and navigation.
+# Standard defaults. Pro also registers odometry (raw pose) and navigation.
 cards:
   - { name: state,                 type: sensor }
   - { name: odom,                  type: sensor }

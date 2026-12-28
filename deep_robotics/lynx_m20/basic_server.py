@@ -36,8 +36,7 @@ def _finite_number(value):
 def _report_error(key, items):
     if not isinstance(items, dict):
         return "invalid"
-    code = items.get("ErrorCode", 0)
-    if str(code) != "0":
+    if (code := str(items.get("ErrorCode", 0))) != "0":
         return f"ErrorCode={code}"
     if key == "1002:7":
         status = items.get("LocationStatus")
@@ -45,8 +44,7 @@ def _report_error(key, items):
     groups = [items.get(field) for field in REPORT_GROUPS[key]]
     if key == "1002:5" and isinstance(items.get("BatteryList"), list):
         groups.extend(items["BatteryList"])
-    if not any(isinstance(group, dict) and _has_data(group) for group in groups):
-        return "invalid"
+    return None if any(_has_data(group) for group in groups if isinstance(group, dict)) else "invalid"
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -167,9 +165,9 @@ class BasicServerClient:
         expiry, payload, error = self._reports.get(key, (None, None, None))
         if error:
             return {"state": "invalid" if error == "invalid" else "error", "report": key, "error": error}
-        if expiry is not None and now < expiry:
-            return payload
-        return {"state": "waiting" if expiry is None else "stale", "report": key}
+        if expiry is None:
+            return {"state": "waiting", "report": key}
+        return payload if now < expiry else {"state": "stale", "report": key}
 
     def localization(self):
         report = self.report(7)

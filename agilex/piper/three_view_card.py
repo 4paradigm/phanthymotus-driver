@@ -92,11 +92,11 @@ class ThreeViewLive:
     @staticmethod
     def _reject_reason(message, now_ms):
         stamp = message.header.stamp
-        timestamp_ms = ros_stamp_ms(stamp.sec, stamp.nanosec)
-        if not timestamp_ms:
-            return "no_timestamp"
+        timestamp_ms = ros_stamp_ms(stamp.sec, stamp.nanosec) or 0
         age_ms = now_ms - timestamp_ms
         data = message.data
+        if timestamp_ms <= 0:
+            return "no_timestamp"
         if age_ms > MAX_AGE_MS:
             return "stale"
         if age_ms < -MAX_CLOCK_LEAD_MS:

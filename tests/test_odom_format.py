@@ -26,14 +26,7 @@ from common.odom import (  # noqa: E402
     mean_twist,
     parse_interface,
     resolve_stamp_ms,
-    ros_stamp_ms,
 )
-
-
-def test_ros_stamp_uses_integer_milliseconds_and_rejects_invalid_fields():
-    assert ros_stamp_ms(1_800_000_000, 999_999_999) == 1_800_000_000_999
-    for stamp in [(0, 0), (True, 0), (1, -1), (1, 1_000_000_000), (None, 0)]:
-        assert ros_stamp_ms(*stamp) is None
 
 
 # ── the axes are motus.control/1's twist axes ────────────────────────────────

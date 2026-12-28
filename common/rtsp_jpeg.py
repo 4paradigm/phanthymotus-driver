@@ -4,6 +4,7 @@ import subprocess
 import threading
 from collections import deque
 from contextlib import ExitStack, contextmanager
+from itertools import takewhile
 
 from common.snapshot_archive import terminate_process
 
@@ -45,10 +46,6 @@ def split_jpegs(buffer, chunk):
 def jpeg_frames(chunks, *, latest_only=False):
     """Preview drops older complete frames within a read, never a partial frame."""
     buffer = bytearray()
-    for chunk in chunks:
-        if not chunk:
-            break
+    for chunk in takewhile(bool, chunks):
         frames = split_jpegs(buffer, chunk)
-        if latest_only:
-            frames = deque(frames, maxlen=1)
-        yield from frames
+        yield from deque(frames, maxlen=1) if latest_only else frames

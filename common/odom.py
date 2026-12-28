@@ -381,8 +381,7 @@ def resolve_stamp_ms(*, vendor_ms, received_ms, max_skew_ms=MAX_CLOCK_SKEW_MS, a
     """Pick the timestamp to publish, and say where it came from.
 
     Returns `(stamp_ms, provenance)`; put the provenance straight into the
-    sample's `vendor` block. Set `allow_future=False` when the sample must
-    already pass the nonnegative age check in `is_fresh` at receipt.
+    sample's `vendor` block.
 
     The spec asks for **when the reading was taken**, and a vendor message
     normally carries that, so quote it. But `stamp_ms` has a second job the spec
@@ -422,7 +421,7 @@ def resolve_stamp_ms(*, vendor_ms, received_ms, max_skew_ms=MAX_CLOCK_SKEW_MS, a
                                           f"({vendor} ms)",
                           "stamp_skew_ms": received - vendor}
     skew = received - vendor
-    if abs(skew) > int(max_skew_ms) or (skew < 0 and not allow_future):
+    if abs(skew) > int(max_skew_ms) or (not allow_future and skew < 0):
         return received, {"stamp_source": "received",
                           "stamp_reason": f"vendor clock is {skew} ms off ours",
                           "stamp_skew_ms": skew}

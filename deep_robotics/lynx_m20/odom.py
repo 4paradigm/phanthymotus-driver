@@ -18,8 +18,7 @@ class M20OdomPlugin:
         self.publisher = nodes.core.create_publisher(String, topic, 10)
         self.interface = build_interface(provides=["vx", "vy", "wz"], rate_hz=self.RATE_HZ,
                                          timing={"stamp_source": "received"})
-        self._twists = []
-        self._latest = None
+        self._window = []
         nodes.robot.create_timer(1 / self.RATE_HZ, self._publish_window)
 
     def get_tool(self):
@@ -32,22 +31,21 @@ class M20OdomPlugin:
         vx, vy, wz = (motion.get(key) for key in ("vel_x", "vel_y", "vel_yaw"))
         if any(type(v) in (int, float) for v in (vx, vy, wz)):
             with self.nodes.lock:
-                self._twists.append((vx, vy, None, None, None, wz))
-                self._latest = motion, received_at, received_ms, stamp
+                self._window.append(((vx, vy, None, None, None, wz), motion, received_at, received_ms, stamp))
 
     def _publish_window(self):
         with self.nodes.lock:
-            if not self._twists:
-                return
-            twists, self._twists = self._twists, []
-            motion, received_at, received_ms, stamp = self._latest
+            window, self._window = self._window, []
+        if not window:
+            return
+        _, motion, received_at, received_ms, stamp = window[-1]
         vendor_ms = ros_stamp_ms(stamp.get("sec"), stamp.get("nanosec", 0))
         stamp_ms, vendor = resolve_stamp_ms(vendor_ms=vendor_ms, received_ms=received_ms, allow_future=False)
-        vendor.update(samples=len(twists), motion_state=motion.get("motion_state"), gait_state=motion.get("gait_state"))
+        vendor.update(samples=len(window), motion_state=motion.get("motion_state"), gait_state=motion.get("gait_state"))
         if self.nodes.is_pro:
             vendor["localization"] = self.nodes.native.localization()
-        sample = build_sample(stamp_ms=stamp_ms, twist=mean_twist(twists), vendor=vendor)
-        if self.nodes.publish_json(self.PREFIX, self.publisher, self._string_type, sample):
+        sample = build_sample(stamp_ms=stamp_ms, twist=mean_twist(row[0] for row in window), vendor=vendor)
+        if self.nodes._publish_json(self.PREFIX, self.publisher, self._string_type, sample):
             self.nodes._record_stream(self.PREFIX, sample, received_at)
 
     def dispatch(self, action, args):

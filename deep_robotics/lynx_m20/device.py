@@ -236,7 +236,7 @@ class M20Nodes:
 
         return publish
 
-    def publish_json(self, key, publisher, string_type, value) -> bool:
+    def _publish_json(self, key, publisher, string_type, value):
         # Serialization and enqueue can fail before the DDS worker sees a sample.
         try:
             payload = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
@@ -270,7 +270,7 @@ class M20Nodes:
             return
         with self.lock:
             self._joint_invalid = False
-        self.publish_json("joints", publisher, string_type, frame)
+        self._publish_json("joints", publisher, string_type, frame)
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
@@ -303,7 +303,7 @@ class M20Nodes:
                     self._last_gait = gait
                     self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
             elif as_json:
-                self.publish_json(key, publisher, string_type, value)
+                self._publish_json(key, publisher, string_type, value)
             else:
                 publisher.publish(msg)
         return callback

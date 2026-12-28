@@ -68,36 +68,31 @@ class M20CameraPlugin:
         if action == "stop":
             self.stop()
         with self._lock:
-            alive = self._thread and self._thread.is_alive()
-            if action == "start" and not alive:
+            if action == "start" and not (self._thread and self._thread.is_alive()):
                 self._startup_deadline = time.monotonic() + self.STARTUP_SECONDS
                 self._last_frame_at = self._last_error = self._publish_failure = None
                 self._stop.clear()
                 self._thread = threading.Thread(target=self._run, name=f"m20-{self.name}", daemon=True)
                 self._thread.start()
             stream, details = self._status()
-        state = self.LIFECYCLE_STATES.get(action, stream)
         if stream == "stopping" and action == "start":
             details["error"] = "相机仍在停止"
-        if "error" in details:
-            state = "error"
+        state = "error" if "error" in details else self.LIFECYCLE_STATES.get(action, stream)
         result = dict(details, state=state, stream_state=stream, topic_out=self.topic_out)
         if action == "info":
             power = self.native.report(5)
             side = "Front" if self.name == "camera_front" else "Back"
             for key in ("PatrolDevice", "Items", "DevEnable", "Video", side):
                 power = power.get(key) if isinstance(power, dict) else None
-            power_on = bool(power) if type(power) is int and power in (0, 1) else None
-            result.update(camera_info=self.camera_info, power_on=power_on)
+            result.update(camera_info=self.camera_info, power_on=bool(power) if type(power) is int and power in (0, 1) else None)
         elif action not in ("start", "stop"):
             result.update(source_url=self.url, source_format="video/h265")
         return result
 
     def _run(self):
-        command = _ffmpeg_command(self.url)
         while not self._stop.is_set():
             try:
-                with camera_process(command, stderr=PIPE) as proc:
+                with camera_process(_ffmpeg_command(self.url), stderr=PIPE) as proc:
                     with self._lock:
                         self._process, self._last_frame_at = proc, None
                     self._publish_frames(self._read_pipe(proc))
@@ -112,7 +107,7 @@ class M20CameraPlugin:
         # Check stderr first: a lost HEVC reference can still produce a valid JPEG.
         pipes, log = [proc.stderr, proc.stdout], b""
         startup = time.monotonic() + self.STARTUP_SECONDS
-        while pipes and not self._stop.is_set():
+        while not self._stop.is_set():
             last = self._last_frame_at
             if time.monotonic() >= (startup if last is None else last + self.STALE_SECONDS):
                 raise TimeoutError(self.STREAM_LOST)
