@@ -127,7 +127,6 @@ class LocoServoPlugin:
     def __init__(self, plugin_config, namespace, executor, proxy,
                  loco_plugin=None, state_source=None):
         config = dict(plugin_config or {})
-        self._namespace = namespace
         self._executor = executor
         self._proxy = proxy
         self.motion = loco_plugin
