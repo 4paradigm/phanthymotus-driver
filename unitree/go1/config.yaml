@@ -112,7 +112,8 @@ plugins:
     # unitree5990 hardware runs converged cleanly within 4 cm / 2 deg with lateral enabled.
     position_tolerance_m: 0.04
     angle_tolerance_deg: 2.0
-    # Shared MotionSafety guards (aligned with unitree/g1/config.yaml and verified on unitree5990).
+    # Inherited from shared MotionSafety.DEFAULTS (aligned with unitree/g1/config.yaml);
+    # observed not to false-trip across unitree5990 runs (abort guards covered by offline tests).
     safety:
       feedback_timeout_s: 0.5
       tilt_threshold_deg: 25.0

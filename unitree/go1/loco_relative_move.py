@@ -357,8 +357,10 @@ class LocoRelativeMovePlugin:
                 "type": "string",
                 "title": "转向方向",
                 "enum": ["left", "right"],
-                "default": "left",
-                "description": "当 angle > 0 时指定转向方向：left 为左转(+vyaw)，right 为右转(-vyaw)。",
+                "description": (
+                    "可选：当 angle > 0 时指定转向方向（left 为左转 +vyaw，right 为右转 -vyaw，省略时默认 left）；"
+                    "若直接用负角度表示右转请勿同时传 direction。"
+                ),
             },
         }
         return {
@@ -366,7 +368,7 @@ class LocoRelativeMovePlugin:
             "type": "actuator",
             "multiInstance": False,
             "description": (
-                "Go1 闭环相对位移与精确转向（HIGHLEVEL）。以接到指令时的机身位置和朝向为基准，"
+                "Go1 闭环相对位移与精确转向（HIGHLEVEL，闭环期间固定使用 trot 步态）。以接到指令时的机身位置和朝向为基准，"
                 f"支持按米前进/后退/横移与按角度原地转向，基于 HighState 位置与 IMU 航向实时闭环修正，"
                 f"到位（±{self.position_tolerance * 100:.0f}cm / ±{self.angle_tolerance_deg:.0f}°）"
                 "且确认停稳后通过 ACP 返回结果；支持 stop_move 主动取消及反馈超时/倾角/跳变自动保护停机。"
@@ -612,7 +614,14 @@ class LocoRelativeMovePlugin:
         }
 
     def dispatch_peer(self, plugin, tool_name: str, action: str, args: dict) -> dict | None:
-        """Arbitrate peer base cards (`loco`, `body_pose`, `gesture`, `special_motion`, `switch_gait`)."""
+        """Arbitrate peer base cards sharing `x-resource: base`.
+
+        Policy: because all base peers write the same HIGHLEVEL HighCmd channel, any
+        base peer stop/emergency action (`stop`, `stop_move`, `damp`, `stand_down`,
+        `interrupt_motion`, `interrupt_all`) intentionally cancels an active relative
+        move first so barge-in / emergency hooks from any base card reliably halt the
+        chassis. Non-stopping motion actions are blocked with `BASE_BUSY` until idle.
+        """
         with self.handoff_lock:
             stopping = action in ("stop", "stop_move", "damp", "stand_down",
                                   "interrupt_motion", "interrupt_all")
@@ -687,7 +696,10 @@ class LocoRelativeMovePlugin:
                 "mode": mode,
                 "mode_name": mode_name,
                 "telemetry_age_sec": age,
-                "admitted": bool(fresh and mode in ADMITTED_MODES),
+                "admitted": bool(
+                    fresh and isinstance(mode, int) and not isinstance(mode, bool)
+                    and mode in ADMITTED_MODES
+                ),
             },
             "settings": {
                 "translation_speed_m_s": self.speed,

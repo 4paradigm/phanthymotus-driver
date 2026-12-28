@@ -474,6 +474,7 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
         self.assertEqual(schema["x-hooks"]["on_interrupt_all"], {"action": "stop_move"})
         self.assertEqual(schema["x-completion"]["actions"], ["move"])
         self.assertEqual(schema["properties"]["y"]["maximum"], 5.0)
+        self.assertNotIn("default", schema["properties"]["direction"])
 
         # Validation cases
         self.assertAlmostEqual(card.plan({"x": 0.5, "y": -0.3, "angle": 90, "direction": "right"})["yaw"],
@@ -529,6 +530,14 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
         info_fresh = card.dispatch("info", {})
         self.assertTrue(info_fresh["feedback"]["fresh"])
         self.assertTrue(info_fresh["feedback"]["admitted"])
+
+        # Non-int modes (None / bool) must never be reported as admitted.
+        for bad_mode in (None, True, "1"):
+            bad_client = SimpleNamespace(
+                snapshot=lambda m=bad_mode: make_snapshot(mode=m, fresh=True, received_monotonic_s=99.5),
+            )
+            bad_card = lrm.LocoRelativeMovePlugin({}, "unitree5990", None, bad_client, clock=lambda: now[0])
+            self.assertFalse(bad_card.dispatch("info", {})["feedback"]["admitted"])
 
     def test_noop_and_unknown_action(self):
         client = SimulatedGo1Client()
@@ -811,7 +820,8 @@ class TestBasePeerArbitration(unittest.TestCase):
         self.assertEqual(bundle.dispatch("loco", {"action": "move", "vx": 0.2})["code"], "BASE_BUSY")
         self.assertEqual(bundle.dispatch("loco", {"action": "pause"})["code"], "BASE_BUSY")
         self.assertTrue(bundle.dispatch("loco", {"action": "info"})["ok"])
-        stop_via_peer = bundle.dispatch("loco", {"action": "stop"})
+        # Stopping any base peer (e.g. gesture.stop barge-in) cancels the active relative move.
+        stop_via_peer = bundle.dispatch("gesture", {"action": "stop"})
         self.assertTrue(stop_via_peer["ok"])
         self.assertFalse(rel.busy)
         self.assertFalse(notified.wait(0.05))
