@@ -338,6 +338,10 @@ def checked_playback_frames(sensors, frames):
     return checked, adjusted
 
 
+class _PlaybackCancelled(InterruptedError):
+    """The command stream lost authority or was explicitly cancelled."""
+
+
 class Player:
     """Replays a recording on the robot topics under the teleop leases."""
 
@@ -476,7 +480,7 @@ class Player:
         with self.bundle.tracker.lock:
             if self._stop.is_set() or not all(self.bundle.tracker.current(c, aid)
                                               for c, aid in self._leases.items()):
-                raise RuntimeError('playback_lease_cancelled')
+                raise _PlaybackCancelled('playback_lease_cancelled')
             self.bundle.state.require_motion(MODES)
             if self.bundle.state.motion_send_uncertain or self.bundle.state.motion_blocked:
                 raise RuntimeError('robot_control_reconciliation_required')
@@ -531,6 +535,9 @@ class Player:
                     self._send_checked(arms)
                     previous = arms
             outcome = 'cancelled' if self._stop.is_set() else 'completed'
+        except _PlaybackCancelled:
+            self._stop.set()
+            outcome = 'cancelled'
         except Exception as exc:
             with self._lock:
                 self._error = f'{type(exc).__name__}: {exc}'

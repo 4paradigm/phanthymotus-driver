@@ -66,10 +66,11 @@ plugins:
   controlled_spatial: {enabled: true}
   spatial_map: {enabled: true}
   arm: {enabled: true}
-  arm_gesture: {enabled: true}
+  # New gesture paths remain opt-in pending machine acceptance.
+  arm_gesture: {enabled: false}
   leg: {enabled: true}
   head: {enabled: true}
-  head_gesture: {enabled: true}
+  head_gesture: {enabled: false}
   # Intentionally on by default so the shipped navi canvas can wire it; the
   # canvas wiring itself is the opt-in: head_servo never subscribes or
   # publishes until an MCP start supplies a control/head_velocity input_topic.

@@ -136,6 +136,8 @@ class HeadServoTests(unittest.TestCase):
         self.assertEqual(self.call('head_servo', 'resume')['state'], 'error')
 
     def test_valid_gesture_pauses_servo_until_explicit_resume(self):
+        self.bundle.plugins.append(fixtures.driver.HeadGesturePlugin(self.bundle))
+        self.bundle._enabled.add('head_gesture')
         self.start()
         self.ros.raw()
         self.send()

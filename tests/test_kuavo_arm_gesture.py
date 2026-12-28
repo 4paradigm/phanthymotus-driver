@@ -320,6 +320,96 @@ class ArmGestureTests(unittest.TestCase):
         self.assertFalse(self.bundle.tracker.active)
         self.assertEqual(self.bundle.ros1.published, [])
 
+    def test_concurrent_cancels_invalidate_an_inflight_preview_without_losing_a_generation(self):
+        ident = self.save()
+        adapter = self.gesture.adapter
+        initial_epoch = adapter.execution_context()[0]
+        entered, release = threading.Event(), threading.Event()
+        simultaneous = threading.Barrier(3)
+        snapshots, preview_results, cancel_results = [0], [], []
+        snapshot = adapter._recording_snapshot
+
+        def blocked_validation(filename):
+            snapshots[0] += 1
+            # The first read belongs to the asset check. The second belongs to
+            # adapter.play, after it has captured its cancellation generation.
+            if snapshots[0] == 2:
+                entered.set()
+                if not release.wait(2.):
+                    raise TimeoutError('test did not release recording validation')
+            return snapshot(filename)
+
+        def cancel():
+            simultaneous.wait(1.)
+            cancel_results.append(self.call('cancel'))
+
+        self.bundle.ros1.published.clear()
+        preview_thread = threading.Thread(target=lambda: preview_results.append(
+            self.call('preview', gesture=ident)))
+        cancellations = [threading.Thread(target=cancel) for _ in range(2)]
+        with patch.object(adapter, '_recording_snapshot', side_effect=blocked_validation):
+            preview_thread.start()
+            try:
+                self.assertTrue(entered.wait(1.))
+                for thread in cancellations:
+                    thread.start()
+                simultaneous.wait(1.)
+                for thread in cancellations:
+                    thread.join(.5)
+                self.assertFalse(any(thread.is_alive() for thread in cancellations))
+                self.assertEqual([reply['state'] for reply in cancel_results], ['idle', 'idle'])
+                self.assertEqual(adapter.execution_context()[0], initial_epoch + 2)
+                self.assertTrue(adapter.player._stop.is_set())
+            finally:
+                release.set()
+                preview_thread.join(2.)
+                for thread in cancellations:
+                    if thread.ident is not None:
+                        thread.join(2.)
+        self.assertFalse(preview_thread.is_alive())
+        self.assertEqual(preview_results[0]['state'], 'error', preview_results)
+        self.assertIn('playback_cancelled_before_start', preview_results[0]['error'])
+        self.assertNotIn('preview_id', preview_results[0])
+        self.assertEqual(self.bundle.ros1.published, [])
+
+    def test_cross_thread_cancel_marks_blocked_prepare_before_it_can_send_motion(self):
+        ident = self.save()
+        preview = self.preview(ident)
+        adapter = self.gesture.adapter
+        initial_epoch = adapter.execution_context()[0]
+        entered, release = threading.Event(), threading.Event()
+        play_results, cancel_results = [], []
+
+        def blocked_prepare():
+            entered.set()
+            if not release.wait(2.):
+                raise TimeoutError('test did not release BaseArm preparation')
+
+        play_thread = threading.Thread(target=lambda: play_results.append(self.play(ident, preview)))
+        cancel_thread = threading.Thread(target=lambda: cancel_results.append(self.call('cancel')))
+        self.bundle.ros1.published.clear()
+        with patch.object(adapter.control._executor, 'prepare', side_effect=blocked_prepare):
+            play_thread.start()
+            try:
+                self.assertTrue(entered.wait(1.))
+                cancel_thread.start()
+                self.assertTrue(adapter.player._stop.wait(.5), 'cancel waited for the prepare lock')
+                self.assertEqual(adapter.execution_context()[0], initial_epoch + 1)
+                self.assertTrue(play_thread.is_alive())
+                self.assertEqual(self.bundle.ros1.published, [])
+            finally:
+                release.set()
+                play_thread.join(2.)
+                if cancel_thread.ident is not None:
+                    cancel_thread.join(2.)
+        self.assertFalse(play_thread.is_alive())
+        self.assertFalse(cancel_thread.is_alive())
+        self.assertEqual(play_results[0]['state'], 'error', play_results)
+        self.assertIn('playback_cancelled_before_start', play_results[0]['error'])
+        self.assertEqual(cancel_results[0]['state'], 'idle', cancel_results)
+        self.assertFalse(self.bundle.tracker.active)
+        self.assertEqual(self.bundle.ros1.published, [])
+
     def test_idle_cancel_does_not_stop_an_unrelated_teleop_recording(self):
         self.teaching.recorder.start({})
         control = self.teaching.adapter.control

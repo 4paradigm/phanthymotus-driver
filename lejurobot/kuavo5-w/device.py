@@ -1457,11 +1457,11 @@ class KuavoBundle:
             raise ValueError("motion_enabled must be a YAML boolean")
         plugins_cfg = config.get('plugins', {})
         gesture_cfg = plugins_cfg.get('head_gesture', {})
-        gesture_enabled = gesture_cfg.get('enabled', True) if isinstance(gesture_cfg, dict) else None
+        gesture_enabled = gesture_cfg.get('enabled', False) if isinstance(gesture_cfg, dict) else None
         if type(gesture_enabled) is not bool:
             raise ValueError('plugins.head_gesture.enabled must be a YAML boolean')
         arm_gesture_cfg = plugins_cfg.get('arm_gesture', {})
-        arm_gesture_enabled = arm_gesture_cfg.get('enabled', True) if isinstance(arm_gesture_cfg, dict) else None
+        arm_gesture_enabled = arm_gesture_cfg.get('enabled', False) if isinstance(arm_gesture_cfg, dict) else None
         if type(arm_gesture_enabled) is not bool:
             raise ValueError('plugins.arm_gesture.enabled must be a YAML boolean')
         capture_config = plugins_cfg.get('vision_capture', {})
@@ -1569,17 +1569,18 @@ class KuavoBundle:
         if self._teaching_loaded:
             self._enabled.add('kuavo5w_teaching')
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
-        # Follow the existing head allowlist on upgrades. Startup is read-only.
+        # New gesture paths require explicit opt-in, including persisted configs.
         if 'head' in self._enabled and gesture_enabled:
             self.plugins.append(HeadGesturePlugin(self))
             self._enabled.add('head_gesture')
         else:
             self._enabled.discard('head_gesture')
-        if 'arm' in self._enabled and arm_gesture_enabled:
+        recorder = self.teleop_recorder
+        if ('arm' in self._enabled and arm_gesture_enabled and self._teaching_loaded
+                and recorder is not None and teleop is not None and teleop.motion_ready):
             from kuavo_teleop.gestures import ArmGesturePlugin
-            recorder = self.teleop_recorder
             self.plugins.append(ArmGesturePlugin(self, control=teleop, recorder=recorder,
-                skills_directory=recorder.directory.parent / 'skills' if recorder else None,
+                skills_directory=recorder.directory.parent / 'skills',
                 asset_tool='kuavo5w_teaching'))
             self._enabled.add('arm_gesture')
         else:

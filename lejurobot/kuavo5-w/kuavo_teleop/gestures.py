@@ -19,9 +19,7 @@ class _GestureAdapter(KuavoTeachingAdapter):
         # A local cancel belongs to this player. It must not stop a different
         # teaching session or a PICO recording just because this card is idle.
         # Cancellation must also reach a play still inside validation/prepare.
-        self.epoch += 1
-        self.preview = None
-        playback = self.player.stop()
+        playback = self.cancel_playback()
         return {'state': 'idle', 'busy': playback['playing'],
                 'authority_released': not playback['playing'], 'physical_stop_confirmed': False}
 
