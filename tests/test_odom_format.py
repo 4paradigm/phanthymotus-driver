@@ -309,6 +309,26 @@ def test_an_unusable_vendor_stamp_falls_back_and_says_so(bad):
     assert provenance["stamp_reason"]
 
 
+@pytest.mark.parametrize("vendor_ms", [-40, 41_000, -41_000])
+def test_the_vendor_clock_can_be_measured_without_being_quoted(vendor_ms):
+    """For a consumer that drops a sample stamped ahead of its own clock."""
+    received = 1_758_537_600_500
+    stamp, provenance = resolve_stamp_ms(vendor_ms=received + vendor_ms,
+                                         received_ms=received, quote_vendor=False)
+    assert stamp == received
+    assert provenance["stamp_source"] == "received"
+    assert "not quoted" in provenance["stamp_reason"]
+    assert provenance["stamp_skew_ms"] == -vendor_ms
+
+
+def test_not_quoting_a_boot_relative_clock_keeps_its_reason():
+    stamp, provenance = resolve_stamp_ms(vendor_ms=3_412_000,
+                                         received_ms=1_758_537_600_500,
+                                         quote_vendor=False)
+    assert stamp == 1_758_537_600_500
+    assert "not a wall clock" in provenance["stamp_reason"]
+
+
 def test_the_fallback_is_still_fresh_against_our_own_clock():
     """The property that makes falling back the right call, not a shrug."""
     now = 1_758_537_600_500
