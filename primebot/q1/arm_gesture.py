@@ -5,9 +5,6 @@ from replay_controller import REPLAY_TIMEOUT_S
 from upper_replay import MAX_SCALE, MIN_SCALE, valid_clip_name, validate_speed_scale
 
 
-LABELS = {"welcome": "Welcome", "raise": "Raise", "salute": "Salute", "wave1": "Wave"}
-
-
 class ArmGestureCard:
     PREFIX = "arm_gesture"
 
@@ -34,10 +31,7 @@ class ArmGestureCard:
                   "description": "Save a named clip on Action Recording to add it here."}
         if names:
             choice["enum"] = list(names)
-            choice["oneOf"] = [
-                {"const": name, "title": f"{LABELS[name]} ({name}.json)" if name in LABELS else name + ".json"}
-                for name in names
-            ]
+            choice["oneOf"] = [{"const": name, "title": f"{name}.json"} for name in names]
         schema = action_schema(actions, {
             "clip_name": choice,
             "file_name": {"type": "string", "title": "Replay file", "minLength": 1, "maxLength": 37,
@@ -87,7 +81,7 @@ class ArmGestureCard:
         if action in ("info", "status", self.PREFIX):
             return self.recording.gesture_status()
         if action == "list_replays":
-            return self.recording.dispatch("list_replays", {})
+            return self.recording.list_replays()
         if action not in ("play", "play_file"):
             return self._reject("unknown_action")
         if not isinstance(args, dict) or args.get("confirm") is not True:

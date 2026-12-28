@@ -31,10 +31,10 @@ COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
 # Validate TTS and replay ROS message type support even when replay output is disabled at runtime.
 RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && \
     python3 -B -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId; \
-    from aimdk_msgs.msg import TtsStatus, JointCommand, McCustomJointCommand, JointStateArray; \
+    from aimdk_msgs.msg import TtsStatus, JointCommand, McCustomJointCommand; \
     from sensor_msgs.msg import JointState; \
     from rclpy.type_support import check_for_type_support; \
-    [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus, JointCommand, McCustomJointCommand, JointStateArray, JointState)]"'
+    [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus, JointCommand, McCustomJointCommand, JointState)]"'
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 # The review runner starts Python directly with its own PYTHONPATH and does
 # not source the ROS setup scripts. Expose the overlays through env vars for

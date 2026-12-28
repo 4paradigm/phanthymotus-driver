@@ -30,8 +30,7 @@ def build_plugins(config, namespace, ros, *, registration_refresh=None):
     link = VendorLink(config["ros"]["robot_domain_id"], registration_refresh=registration_refresh,
                       target=partial(run_link, loco_state_output=state.samples,
                                      imu_output=imu.samples, locomotion=True,
-                                     replay_enabled=replay_output_enabled(config),
-                                     replay_storage_dir=config.get("replay_storage_dir")))
+                                     replay_enabled=replay_output_enabled(config)))
     mic = MicCard.from_ros(namespace, ros, config.get("mic", {}))
     recording = ActionRecordingCard(config["ros"]["robot_domain_id"], motion_link=link,
                                     replay=ReplayController(link))

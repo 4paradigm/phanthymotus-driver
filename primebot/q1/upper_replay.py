@@ -7,7 +7,8 @@ from pathlib import Path
 from uuid import uuid4
 import time
 
-from joints import JOINT_NAMES, STAMP_MAX_FUTURE
+from joints import STAMP_MAX_FUTURE
+import waist
 
 REPLAY_BUDGET_S = 300
 MIN_SCALE, MAX_SCALE = .5, 2.
@@ -18,26 +19,45 @@ def validate_speed_scale(value):
         raise ValueError("invalid_speed_scale")
     return float(value)
 
-UPPER = JOINT_NAMES[12:]
+# Reuse waist.UPPER_JOINTS as the single source of truth; keep list type for existing callers/tests.
+UPPER = list(waist.UPPER_JOINTS)
 UPPER_TOPIC = "/upper_body_joint_states"
 CAPTURE_SECONDS = 30
+# Derived torque limit: ~5.0 N·m at kp=20. Q1 028 replay measured 0.006-0.014 rad
+# steady tracking error (0.110 rad transient on stop), leaving wide margin.
 TRACKING_LIMIT = .25  # rad, hard stop for waist_yaw + arm joints (~5.0 N·m at kp=20)
+# Estimate, not a measured limit: +0.05 rad above TRACKING_LIMIT for gravity droop.
+# Q1 028 replay measured waist_roll_error_rad = 0.011-0.023 rad.
 WAIST_ROLL_TRACKING_LIMIT = .30  # rad, hard stop for gravity-loaded waist_roll_joint
+# Estimates, not measured limits: progressive slowdown and hysteretic hold bands
+# placed below TRACKING_LIMIT before triggering the hard stop.
 SLOW_START = .14
 SLOW_FULL = .175
 HOLD_ENTER = .18
 HOLD_RELEASE = .12
+# Estimate, not a measured limit: 1 s grace window to let a lagging joint catch up.
 HOLD_TIMEOUT_NS = 1_000_000_000
+# Estimates, not measured limits: ~2x the ~18 Hz (102 ms max gap) /aima/hal/joint/state
+# rate measured in waist.py; target-image margins under load remain to be verified.
 FEEDBACK_TIMEOUT_MS = 200
 FEEDBACK_TIMEOUT_NS = FEEDBACK_TIMEOUT_MS * 1_000_000
 CAPTURE_MAX_GAP_NS = 200_000_000
+# Estimate, not a measured limit: 10x the 100 Hz control period to detect loop stalls;
+# target-image margins under load remain to be verified.
 TICK_TIMEOUT_NS = 100_000_000
+# Estimate, not a measured limit: allowance for dynamic overshoot and sensor calibration.
 FEEDBACK_LIMIT_MARGIN = .05  # rad, dynamic overshoot/calibration margin for live sensor feedback
+# Estimate, not a measured physical limit: conservative arm retiming cap.
+# On Q1 028, fist-bump capped at 1.176x ran smoothly (tracking_rad <= 0.0067 rad).
 VELOCITY = 1.5  # Maximum retimed arm joint speed, rad/s
+# Estimate, not a measured limit: conservative alignment speed below waist.MAX_SPEED_RAD_S (0.6).
+# Q1 028 ran initial, inter-cycle, and replay-after-stop alignments smoothly.
 APPROACH_VELOCITY = .40  # rad/s, smooth alignment speed to the first recorded frame (incl. waist neutral)
 # Waist joints are held at frame-0 neutral during trajectory playback and only
 # align during initial approach (<= APPROACH_VELOCITY); arms are capped at VELOCITY.
 JOINT_VELOCITIES = (APPROACH_VELOCITY, APPROACH_VELOCITY) + (VELOCITY,) * 8
+# Estimates, not measured limits: empirical feedforward and 100 Hz low-pass factors;
+# Q1 028 replays at 0.44x-1.18x tracked smoothly.
 VELOCITY_FEEDFORWARD_GAIN = .8  # Compensate ~80% of pure-position PD damping lag while keeping 20% margin
 VELOCITY_SMOOTH_ALPHA = .35  # First-order low-pass factor at 100 Hz to damp segment slope steps
 DEFAULT_REPLAY_DIR = "/opt/phanthy-motus/data/q1_replays"
@@ -196,6 +216,7 @@ class UpperReplay:
         path = self._clip_path(name)
         if path is None:
             return False
+        tmp = None
         try:
             self.storage_dir.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(f".{uuid4().hex}.tmp")
@@ -213,6 +234,11 @@ class UpperReplay:
             os.replace(tmp, path)
             return True
         except OSError:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
             return False
 
     def _resolve_clip_name(self, args):
@@ -491,7 +517,7 @@ class UpperReplay:
                 else:
                     frames, maximum, clip_name = self.frames, self.maximum, self.current_clip
                 if not frames:
-                    raise ValueError("confirmed_recording_required")
+                    raise ValueError("no_local_clip")
                 scale = validate_speed_scale(args.get("speed_scale", 1.))
                 cycles = args.get("cycles", 1)
                 if type(cycles) is not int or not 1 <= cycles <= 5:
@@ -688,6 +714,10 @@ class UpperReplay:
             self.last_target = target
             if at_end and self.hold_since is None:
                 if self.cycle == self.cycles:
+                    # Intentionally leave the arms at the final frame when stopping publication:
+                    # BIPED_CUSTOM_UPPER holds that target at waist.STIFFNESS/DAMPING so poses
+                    # can stay held or chain directly. Switching back to walk_run hands the arms
+                    # from this held pose to the walk controller.
                     self.state = "commands_sent"
                 else:
                     self.cycle += 1
@@ -710,7 +740,8 @@ def attach_replay(node, motion, enabled, storage_dir=DEFAULT_REPLAY_DIR):
         publisher = node.create_publisher(McCustomJointCommand, "/aima/mc/custom/joint/command",
                                           QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
         command = McCustomJointCommand()
-        command.joints = [JointCommand(name=name, velocity=0., stiffness=20., damping=3.) for name in UPPER]
+        command.joints = [JointCommand(name=name, velocity=0., stiffness=waist.STIFFNESS, damping=waist.DAMPING)
+                          for name in UPPER]
 
     def check():
         if publisher is None:

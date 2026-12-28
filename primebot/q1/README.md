@@ -349,9 +349,13 @@ driver after changing the setting. Check `action_recording.status` for
    exact clip name and `confirm_delete=true`.
 5. **status** shows the active clip, phase, cycle, position and tracking.
    **cancel** on Arm Gesture targets only that card's playback. **stop_replay**
-   on Action Recording can stop local playback or cancel capture. Verify
-   physical state before switching back to `walk_run`. Software cancellation
-   cannot replace the hardware emergency stop.
+   on Action Recording can stop local playback or cancel capture. When the final
+   repetition finishes, the driver stops publishing and intentionally leaves the
+   arms holding the last frame in `BIPED_CUSTOM_UPPER` rather than returning to
+   frame 0. Calling **switch_replay_mode** with `walk_run` hands the arms from
+   that held pose directly to the walk controller (`BIPED_WALK_RUN`). Verify
+   physical state and clearance before switching back to `walk_run`. Software
+   cancellation cannot replace the hardware emergency stop.
 
 ### Rate, limits and completion
 

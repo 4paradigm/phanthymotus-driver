@@ -710,10 +710,22 @@ class ActionRecordingCard:
                               "speed_scale": speed_scale, "cycles": cycles, "_uniform": True},
                               prefix="arm_gesture")
 
+    def list_replays(self):
+        if self._replay is None:
+            return {"state": "error", "error": "replay_unavailable", "accepted": False,
+                    "execution_confirmed": False}
+        return self._replay.dispatch("list_clips", {})
+
     def stop_gesture(self):
+        if self._replay is None:
+            return {"state": "error", "error": "replay_unavailable", "accepted": False,
+                    "execution_confirmed": False}
         return self._replay.stop(prefix="arm_gesture")
 
     def gesture_status(self):
+        if self._replay is None:
+            return {"state": "error", "error": "replay_unavailable", "accepted": False,
+                    "execution_confirmed": False, "body_control_reserved": False}
         info = self._replay_info()
         return {**info, "body_control_reserved": self._replay.owns("arm_gesture")}
 
@@ -795,10 +807,7 @@ class ActionRecordingCard:
                     payload["replay"] = replay_info
                 return payload
         if action == "list_replays":
-            if self._replay is None:
-                return {"state": "error", "error": "replay_unavailable", "accepted": False,
-                        "execution_confirmed": False}
-            return self._replay.dispatch("list_clips", {})
+            return self.list_replays()
         if action in REPLAY_ACTIONS:
             if self._replay is None:
                 return {"state": "error", "error": "replay_unavailable", "accepted": False,

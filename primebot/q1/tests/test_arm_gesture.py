@@ -77,7 +77,7 @@ class GestureTest(unittest.TestCase):
         self.link.request.assert_not_called()
         self.record("welcome")
         schema = self.gesture.get_tool()["inputSchema"]
-        self.assertEqual(schema["properties"]["clip_name"]["oneOf"][0]["title"], "Welcome (welcome.json)")
+        self.assertEqual(schema["properties"]["clip_name"]["oneOf"][0]["title"], "welcome.json")
         self.assertEqual(schema["x-completion"]["actions"], ["play", "play_file"])
         try:
             from jsonschema import Draft202012Validator
@@ -188,3 +188,20 @@ class GestureTest(unittest.TestCase):
         args = self.recording._notify.call_args.args
         self.assertEqual((args[1], args[3]), ("cancelled", "arm_gesture"))
         self.assertFalse(args[2]["execution_confirmed"])
+
+    def test_list_replays_uses_explicit_method_and_handles_missing_replay(self):
+        self.record("alpha")
+        with patch.object(self.recording, "dispatch", wraps=self.recording.dispatch) as spy:
+            listed = self.call("list_replays")
+        self.assertEqual([row["clip_name"] for row in listed["clips"]], ["alpha"])
+        spy.assert_not_called()
+
+        bare_recording = ActionRecordingCard(0, motion_link=self.link, robot=Mock(), replay=None)
+        bare_gesture = ArmGestureCard(bare_recording, self.link)
+        for action in ("status", "info", "stop", "cancel", "list_replays"):
+            result = bare_gesture.dispatch(action, {})
+            self.assertEqual(result["error"], "replay_unavailable")
+            self.assertFalse(result["accepted"])
+            self.assertFalse(result["execution_confirmed"])
+            if action in ("status", "info"):
+                self.assertFalse(result["body_control_reserved"])

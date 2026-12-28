@@ -850,6 +850,31 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(self.replay.state, "commands_sent")
         self.assertEqual(self.replay.last_velocity, (0.,) * len(UPPER))
 
+    def test_upper_matches_waist_constants(self):
+        import waist
+        self.assertEqual(UPPER, list(waist.UPPER_JOINTS))
+
+    def test_reloaded_empty_current_clip_returns_no_local_clip(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            replay = UpperReplay(self.check, self.commands.append, lambda: self.now, storage_dir=tmp)
+            replay.observe(self.now, STAND)
+            self.assertTrue(replay._persist_clip("saved", [(0, STAND), (NS, STAND)], 1.))
+            reloaded = UpperReplay(self.check, self.commands.append, lambda: self.now, storage_dir=tmp)
+            reloaded.observe(self.now, STAND)
+            self.assertIn("saved", reloaded.clips)
+            self.assertEqual(reloaded.handle("play", {"confirm": True})["error"], "no_local_clip")
+            self.assertEqual(reloaded.handle("play", {})["error"], "confirmed_recording_required")
+
+    def test_persist_clip_removes_temp_file_on_replace_error(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            replay = UpperReplay(self.check, self.commands.append, lambda: self.now, storage_dir=tmp)
+            with patch("upper_replay.os.replace", side_effect=OSError("disk full")):
+                self.assertFalse(replay._persist_clip("fail", [(0, STAND), (NS, STAND)], 1.))
+            self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
+
 
 class CompletionLink:
     def __init__(self, info):
