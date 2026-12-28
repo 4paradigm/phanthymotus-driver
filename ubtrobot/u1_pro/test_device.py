@@ -2409,6 +2409,47 @@ class U1CardContractTests(unittest.TestCase):
         self.assertEqual(cancel_res, {"state": "busy", "interrupted": False, "reason": "rpc_busy"})
         self.assertLess(elapsed, 0.5)
 
+    def test_catalog_retry_sampling_suppresses_spam_and_validates_shared_plugin_args(self):
+        import device
+
+        # `U1Nodes.motion_catalog(quiet=True)` stays silent on exception instead of spamming logs.
+        failing_nodes = object.__new__(device.U1Nodes)
+        failing_nodes.string_call = mock.Mock(side_effect=RuntimeError("vendor offline"))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(failing_nodes.motion_catalog(quiet=True), {})
+        self.assertEqual(out.getvalue(), "")
+
+        # `_ensure_catalog_loaded()` samples both empty-catalog and raised failures (1st + 12th).
+        nodes = FakeNodes()
+        audio = device.AudioPlugin(nodes)
+        expr = device.ExpressionPlugin(audio, motion_catalog={}, catalog_available=True)
+        head = device.HeadPlugin(audio, motion_catalog={}, catalog_available=True)
+        with self.assertRaises(ValueError):
+            device.FacePlayPlugin(
+                audio,
+                motion_catalog={},
+                catalog_available=True,
+                expression_plugin=expr,
+                head_plugin=head,
+            )
+
+        face = device.FacePlayPlugin(
+            audio,
+            expression_plugin=expr,
+            head_plugin=head,
+            catalog_loader=lambda: failing_nodes.motion_catalog(quiet=True),
+            schedule=lambda d, cb: None,
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            for _ in range(13):
+                self.assertFalse(face._ensure_catalog_loaded())
+        lines = [line for line in out.getvalue().splitlines() if "motion catalog refresh" in line]
+        self.assertEqual(len(lines), 2)
+        self.assertIn("attempt 1 failed: empty catalog", lines[0])
+        self.assertIn("attempt 12 failed: empty catalog", lines[1])
+
 
 if __name__ == "__main__":
     unittest.main()

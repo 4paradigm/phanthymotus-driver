@@ -938,7 +938,7 @@ class U1Nodes:
             raise ValueError("U1 Pro motion requires a vendor action id")
         return self.string_call("play_action", {"action": str(legacy_action)})
 
-    def motion_catalog(self) -> dict[str, dict[str, Any]]:
+    def motion_catalog(self, *, quiet: bool = False) -> dict[str, dict[str, Any]]:
         """Read the firmware motion catalog; return an empty map on failure."""
         try:
             response = self.string_call("motion_list", {})
@@ -953,7 +953,8 @@ class U1Nodes:
                     catalog[motion_id] = item
             return catalog
         except Exception as exc:
-            print(f"[U1 init] motion catalog unavailable: {str(exc)[:160]}", flush=True)
+            if not quiet:
+                print(f"[U1 init] motion catalog unavailable: {str(exc)[:160]}", flush=True)
             return {}
 
     def trigger_call(self, name: str) -> dict:
@@ -1132,6 +1133,20 @@ class U1Nodes:
             self._speaker_writer_last_progress = time.monotonic()
             pending_until = max(pending_until, time.monotonic()) + duration
             self._speaker_playing_until = pending_until
+
+    def speaker_is_active(self, now: float | None = None) -> bool:
+        """Report whether live perception PCM audio is currently queued or playing."""
+        if not getattr(self, "_speaker_forwarding", False):
+            return False
+        audio_queue = getattr(self, "_speaker_audio_queue", None)
+        if audio_queue is not None and not audio_queue.empty():
+            return True
+        current = time.monotonic() if now is None else now
+        playing_until = float(getattr(self, "_speaker_playing_until", float("-inf")))
+        if current < playing_until:
+            return True
+        last_frame = float(getattr(self, "_speaker_last_frame_at", float("-inf")))
+        return (current - last_frame) < SPEAKER_ACTIVE_WINDOW_S
 
     @staticmethod
     def _mark_pulse_failed(nodes, error: str) -> None:
@@ -1514,16 +1529,10 @@ class AudioPlugin:
         with self._lock:
             if self._active and self._active.get("kind") == "play_text":
                 return True
-        if not getattr(self.nodes, "_speaker_forwarding", False):
-            return False
-        audio_queue = getattr(self.nodes, "_speaker_audio_queue", None)
-        if audio_queue is not None and not audio_queue.empty():
-            return True
-        playing_until = float(getattr(self.nodes, "_speaker_playing_until", float("-inf")))
-        if current < playing_until:
-            return True
-        last_frame = float(getattr(self.nodes, "_speaker_last_frame_at", float("-inf")))
-        return (current - last_frame) < SPEAKER_ACTIVE_WINDOW_S
+        checker = getattr(self.nodes, "speaker_is_active", None)
+        if callable(checker):
+            return bool(checker(current))
+        return U1Nodes.speaker_is_active(self.nodes, current)
 
     def active_auto(self, now: float | None = None) -> dict | None:
         current = self._clock() if now is None else now
@@ -2424,19 +2433,29 @@ class FacePlayPlugin:
         catalog_loader=None,
     ):
         self.audio = audio
-        self._expression = expression_plugin or ExpressionPlugin(
-            audio, motion_catalog, catalog_available
-        )
-        self._head = head_plugin or HeadPlugin(
-            audio, motion_catalog, catalog_available
-        )
+        if expression_plugin is not None and head_plugin is not None:
+            if motion_catalog is not None or catalog_available:
+                raise ValueError(
+                    "pass motion_catalog/catalog_available only when constructing standalone fallback plugins"
+                )
+            self._expression = expression_plugin
+            self._head = head_plugin
+        else:
+            self._expression = expression_plugin or ExpressionPlugin(
+                audio, motion_catalog, catalog_available
+            )
+            self._head = head_plugin or HeadPlugin(
+                audio, motion_catalog, catalog_available
+            )
         self._raw_plugin_config = dict(plugin_config) if isinstance(plugin_config, dict) else None
         self._catalog_lock = threading.Lock()
         self._catalog_stop = threading.Event()
         self._catalog_thread: threading.Thread | None = None
         self._catalog_loader = catalog_loader
         self._catalog_fail_count = 0
-        self._catalog_loaded = bool(self.expressions) or not catalog_available
+        self._catalog_loaded = bool(self.expressions) or (
+            not catalog_available and catalog_loader is None
+        )
         self._catalog_version = 0
         self._cached_tool: dict | None = None
         self._cached_tool_version: tuple[int, int] | None = None
@@ -2480,23 +2499,27 @@ class FacePlayPlugin:
             self._cached_tool = None
         return True
 
+    def _log_catalog_refresh_failure(self, reason: str) -> None:
+        self._catalog_fail_count += 1
+        if self._catalog_fail_count == 1 or self._catalog_fail_count % 12 == 0:
+            print(
+                f"[face_play] motion catalog refresh attempt {self._catalog_fail_count} failed: "
+                f"{reason[:160]}",
+                flush=True,
+            )
+
     def _ensure_catalog_loaded(self) -> bool:
         if self._catalog_loaded or not callable(self._catalog_loader):
             return self._catalog_loaded
         try:
             catalog = self._catalog_loader()
         except Exception as exc:
-            self._catalog_fail_count += 1
-            if self._catalog_fail_count == 1 or self._catalog_fail_count % 12 == 0:
-                print(
-                    f"[face_play] motion catalog refresh attempt {self._catalog_fail_count} failed: "
-                    f"{str(exc)[:160]}",
-                    flush=True,
-                )
+            self._log_catalog_refresh_failure(str(exc))
             return False
         if self._apply_motion_catalog(catalog):
             self._catalog_fail_count = 0
             return True
+        self._log_catalog_refresh_failure("empty catalog")
         return False
 
     def _start_catalog_refresh(self) -> None:
@@ -3079,11 +3102,13 @@ def build_plugins(config: dict, namespace: str, ros) -> list:
                FacePlayPlugin(
                    audio,
                    face_play_cfg,
-                   motion_catalog,
-                   catalog_available,
                    expression_plugin=expression_plugin,
                    head_plugin=head_plugin,
-                   catalog_loader=nodes.motion_catalog if catalog_available else None,
+                   catalog_loader=(
+                       (lambda: nodes.motion_catalog(quiet=True))
+                       if catalog_available
+                       else None
+                   ),
                ),
                head_plugin,
                SystemControlsPlugin(nodes),

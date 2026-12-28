@@ -88,6 +88,7 @@ TURN_STAGE_TIMEOUT_SEC = 60.0
 SPEECH_IDLE_FALLBACK_SEC = 15.0
 SPEECH_MAX_NO_IDLE_SEC = 60.0
 MAX_SPEECH_STREAM_RESCHEDULES = 150
+MAX_SPEECH_FALLBACK_RESCHEDULES = 24
 
 # High-level face + head mood combos orchestrated by `face_play.play`.
 # Each combo pairs a visible facial expression with a complementary head cue
@@ -936,16 +937,16 @@ class U1FaceArbiter:
             plan = ("play_auto", op_seq, "on_speaking", next_expr, action_code, False, now)
         return self._execute_plan(plan)
 
-    def _speech_idle_fallback(self, seq: int) -> dict[str, Any]:
+    def _speech_idle_fallback(self, seq: int, _retries: int = 0) -> dict[str, Any]:
         """Self-heal `_speaking` if one of the paired `on_idle` hooks was dropped."""
         with self._lock:
             if seq != self.speech_seq or not self._speaking:
                 return {"state": "skipped", "reason": "superseded"}
             now = self._clock()
-            if self._is_backend_speaking(now):
+            if self._is_backend_speaking(now) and _retries < MAX_SPEECH_FALLBACK_RESCHEDULES:
                 self._schedule(
                     5.0,
-                    lambda seq=seq: self._speech_idle_fallback(seq),
+                    lambda seq=seq, r=_retries + 1: self._speech_idle_fallback(seq, r),
                 )
                 return {"state": "skipped", "reason": "speech_still_playing"}
             plan = self._decide_finish_speech_locked(seq)
@@ -962,6 +963,14 @@ class U1FaceArbiter:
             outcome = self.backend.cancel_auto(expected_vendor_uuid=expected_uuid)
             if outcome.get("state") == "error":
                 return outcome
+            if outcome.get("state") == "busy":
+                with self._lock:
+                    return self._skip_locked(str(outcome.get("reason") or "rpc_busy"))
+            with self._lock:
+                if expected_uuid is None or self.active_vendor_uuid == expected_uuid:
+                    self.showing = None
+                    self.showing_expression = None
+                    self.active_vendor_uuid = None
             return plan[1]
         if kind != "play_auto":
             raise AssertionError(f"unknown arbiter plan: {kind!r}")
@@ -1284,9 +1293,6 @@ class U1FaceArbiter:
             return self._decide_play_idle_if_configured_locked(now, preempt=True)
         self._op_seq += 1
         self._in_flight = None
-        self.showing = None
-        self.showing_expression = None
-        self.active_vendor_uuid = None
         return ("cancel_auto", {"state": "stopped", "hook": "on_idle"}, active_auto.get("vendor_uuid"))
 
     def _decide_play_idle_if_configured_locked(self, now: float, *, preempt: bool) -> tuple:

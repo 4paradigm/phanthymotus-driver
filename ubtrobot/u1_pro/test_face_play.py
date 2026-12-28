@@ -22,6 +22,7 @@ from face_play import (  # noqa: E402
     DEFAULT_MIN_PREEMPT_SEC,
     DEFAULT_SPEECH_END_GRACE_SEC,
     HOOKS,
+    MAX_SPEECH_FALLBACK_RESCHEDULES,
     SPEECH_IDLE_FALLBACK_SEC,
     SPEECH_MAX_NO_IDLE_SEC,
     U1FaceArbiter,
@@ -648,6 +649,39 @@ class U1FaceArbiterTests(unittest.TestCase):
         outcomes = self.timers.advance(DEFAULT_SPEECH_END_GRACE_SEC + 0.05)
         self.assertEqual(outcomes[0]["state"], "playing")
         self.assertEqual(outcomes[0]["expression"], "happy")
+
+    def test_cancel_auto_rpc_busy_preserves_showing_state_and_skips(self):
+        self.arbiter.configure({"on_idle": "off"})
+        started = self.arbiter.on_hook("on_thinking")
+        self.assertEqual(started["state"], "playing")
+        expected_uuid = started["vendor_uuid"]
+        self.timers.advance(1.5)
+
+        original_cancel = self.backend.cancel_auto
+        self.backend.cancel_auto = lambda expected_vendor_uuid=None: {
+            "state": "busy",
+            "interrupted": False,
+            "reason": "rpc_busy",
+        }
+        try:
+            result = self.arbiter.on_hook("on_idle")
+        finally:
+            self.backend.cancel_auto = original_cancel
+
+        self.assertEqual(result, {"state": "skipped", "reason": "rpc_busy"})
+        self.assertEqual(self.arbiter.showing, "on_thinking")
+        self.assertEqual(self.arbiter.showing_expression, "thinking")
+        self.assertEqual(self.arbiter.active_vendor_uuid, expected_uuid)
+
+    def test_speech_idle_fallback_stops_after_max_reschedules(self):
+        self.backend.speech_playing = True
+        self.assertEqual(self.arbiter.on_hook("on_speaking")["state"], "playing")
+        self.backend.finish_auto(self.arbiter)
+
+        # Even if `is_speech_playing()` stays wedged True forever, fallback self-heals after the cap.
+        self.timers.advance(SPEECH_MAX_NO_IDLE_SEC + MAX_SPEECH_FALLBACK_RESCHEDULES * 5.0 + 10.0)
+        self.assertFalse(self.arbiter.speaking)
+        self.assertEqual(self.timers.pending_count(), 0)
 
 
 if __name__ == "__main__":
