@@ -739,7 +739,7 @@ class WholeBodyServo:
                 "applied_count": self._applied_count,
                 "hold_count": self._hold_count,
                 "holding": bool(self._sink.stats().get("holding", False)) if self._sink is not None else False,
-                "hold_frame_policy": "clamped_measured_pose",
+                "hold_frame_policy": "unclamped_measured_pose",
                 "stood_down": bool(self._sink.stats().get("stood_down", False)) if self._sink is not None else False,
                 "last_outcome": dict(self._last_outcome) if self._last_outcome else None,
             }
@@ -1347,10 +1347,11 @@ class WholeBodyServo:
             raise exc
 
     def _hold(self, *, expected_session: int | None = None, allow_paused: bool = False) -> str | None:
-        """Publish one measured-pose hold frame clamped to the active descriptor's [lower, upper].
+        """Publish one raw unclamped measured-pose hold frame consistently across all stop/pause/preempt/watchdog paths.
 
-        Only marks ``motion_send_uncertain`` when an actual ROS 1 publish raises; a transient
-        missing-feedback gap fails closed via error/pause without latching delivery uncertainty.
+        Publishing the raw measured pose freezes the robot in place without commanding an
+        unrequested move even if a joint sagged slightly past a bound. Only marks
+        ``motion_send_uncertain`` when an actual ROS 1 publish raises.
         """
         q = self._measured_q20()
         if q is None:
@@ -1365,10 +1366,6 @@ class WholeBodyServo:
                 raise InterruptedError("whole_body_servo hold superseded by session change")
             sink = self._sink
         q_hold = list(q)
-        if sink is not None:
-            lo = sink.descriptor.lower
-            hi = sink.descriptor.upper
-            q_hold = [max(lo[i], min(hi[i], q_hold[i])) for i in range(DOF)]
         try:
             self._publish_atomic(q_hold, expected_session=expected_session, allow_paused=allow_paused, count_as_applied=False)
             if sink is not None:
