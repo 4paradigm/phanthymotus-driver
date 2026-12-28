@@ -16,7 +16,7 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, `head`, and `head_gesture`.
+- Actuators: `base_drive`, `base_servo`, `loco_relative_move`, `arm_control`, `gripper`, `lifting`, `head`, and `head_gesture`.
 - Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
@@ -196,13 +196,32 @@ physical standstill. The vendor's own `cmd_vel_timeout` must be in `(0, 0.5]` s
 before real stream start; it provides the controller-side process-death backstop.
 No timeout parameter is changed by the card.
 
-`base_drive`, `controlled_spatial` Nav2 goals and `base_servo` share an explicit
-chassis gate. Stream start/resume refuses an existing call motion, pending
-stop or Nav2 goal. A new explicit `base_drive` motion or Nav2 goal pauses the
+`base_drive`, `loco_relative_move`, `controlled_spatial` Nav2 goals and `base_servo` share an explicit
+chassis gate. Stream start/resume refuses an existing call motion, relative move, pending
+stop or Nav2 goal. A new explicit `base_drive` motion, `loco_relative_move` or Nav2 goal pauses the
 stream first and refuses handover if zero output is unconfirmed. Once paused,
 old queued commands cannot resume the stream. A Nav2 cancellation retains
 ownership until its terminal result. This arbitration covers this driver's
 cards; external vendor/remote-control publishers remain separate authorities.
+
+## Closed-loop relative displacement: loco_relative_move
+
+`loco_relative_move` executes bounded omnidirectional relative translation
+(`x`, `y` in the starting body frame, combined planar distance `<= 5 m`) and
+relative heading alignment (`yaw_deg` in `[-180, 180]` deg) with speed tiers
+`slow`, `normal`, and `fast` capped at Panther's existing `base_drive` ceilings
+(`0.50 m/s` linear, `45 deg/s` angular).
+
+It reuses Panther's domain-0 `/odom` stream with unwrapped yaw, freshness checks,
+`_odom_segment` continuity, and pose-jump guards, running a 20 Hz proportional
+deceleration loop on `/cmd_vel` with settle verification, stall/timeout
+watchdogs, confirmed zero-velocity stop, interrupt hooks, and ACP completion
+callbacks. **Scope boundary & residual risks:** pure odometry local closed-loop
+control only; it does not perform LiDAR obstacle avoidance and does not enforce
+a sustained-overspeed latch on measured `/odom` twist (if an external vendor or
+remote-control authority drives the base simultaneously on `/cmd_vel`, the card
+relies on its jump/stall/timeout guards and operator stop rather than an
+overspeed abort).
 
 ## Controlled mapping and navigation
 

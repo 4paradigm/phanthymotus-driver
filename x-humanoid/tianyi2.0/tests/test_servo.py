@@ -149,6 +149,7 @@ def _stub_ros():
 
     body.msg.SetMotorPosition = SetMotorPosition
     body.msg.CmdSetMotorPosition = CmdSetMotorPosition
+    body.msg.MotorStatusMsg = type("MotorStatusMsg", (), {})
     sys.modules.update({"bodyctrl_msgs": body, "bodyctrl_msgs.msg": body.msg})
     return Node
 
@@ -303,23 +304,26 @@ def test_no_completion_is_declared():
     assert "x-completion" not in make_plugin().get_tool()["inputSchema"]
 
 
-def test_both_interrupt_hooks_stop_it():
+def test_both_interrupt_hooks_pause_it():
     hooks = make_plugin().get_tool()["inputSchema"]["x-hooks"]
-    assert hooks["on_interrupt_all"]["action"] == "stop"
-    assert hooks["on_interrupt_motion"]["action"] == "stop"
+    assert hooks["on_interrupt_all"]["action"] == "pause"
+    assert hooks["on_interrupt_motion"]["action"] == "pause"
 
 
 # ── refusals ─────────────────────────────────────────────────────────────────
 
-def test_start_requires_explicit_confirmation():
-    result = make_plugin().dispatch("start", {"input_topic": "/x",
-                                              "confirm_motion": False})
-    assert result["state"] == "error"
-    assert "confirm_motion" in result["message"]
+def test_start_refuses_duplicate_start_while_running():
+    plugin = make_plugin()
+    started = plugin.dispatch("start", {"input_topic": "/x"})
+    assert started["state"] == "running"
+    duplicate = plugin.dispatch("start", {"input_topic": "/x"})
+    assert duplicate["state"] == "error"
+    assert "运行" in duplicate["message"]
+    assert plugin.dispatch("stop", {})["state"] == "idle"
 
 
 def test_start_refuses_without_an_input_topic():
-    result = make_plugin().dispatch("start", {"confirm_motion": True})
+    result = make_plugin().dispatch("start", {})
     assert result["state"] == "error"
     assert "input_topic" in result["message"]
 
@@ -403,7 +407,7 @@ def test_an_out_of_range_shoulder_never_reaches_the_robot():
     plugin = wired_plugin()
     clock = [1_000_000]
     sink = ControlSink(servo_mod.build_descriptor(), plugin._apply,
-                       clock=lambda: clock[0])
+                       clock=lambda: clock[0], wall_clock=lambda: clock[0])
 
     beyond = math.radians(ArmPlugin._LEFT_POSE_LIMITS[1][1] + 10)
     values = [0.0] * 26
@@ -419,7 +423,7 @@ def test_a_finger_beyond_full_closure_is_rejected():
     plugin = wired_plugin()
     clock = [1_000_000]
     sink = ControlSink(servo_mod.build_descriptor(), plugin._apply,
-                       clock=lambda: clock[0])
+                       clock=lambda: clock[0], wall_clock=lambda: clock[0])
 
     values = [0.0] * 26
     values[14] = 1.5                                 # closure only runs 0..1
@@ -432,7 +436,7 @@ def test_a_valid_command_reaches_every_publisher():
     plugin = wired_plugin()
     clock = [1_000_000]
     sink = ControlSink(servo_mod.build_descriptor(), plugin._apply,
-                       clock=lambda: clock[0])
+                       clock=lambda: clock[0], wall_clock=lambda: clock[0])
 
     outcome = sink.submit(_message([0.0] * 14 + [0.2] * 12, clock[0]))
 
