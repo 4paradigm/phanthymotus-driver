@@ -430,7 +430,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         self.assertEqual(link.acquires, 0)
         self.assertEqual(link.commands, [])
         self.assertFalse(card.info()["engaged"])
-        self.assertEqual(card._check_live_admission(), f"kinematics_model_missing:{Path('/nonexistent/q1_v3.urdf')}")
+        self.assertEqual(card._check_live_admission(), "kinematics_model_missing:/nonexistent/q1_v3.urdf")
 
     def test_explicit_builtin_model_keeps_live_available_for_offline_tests(self):
         card, _, _, _, _ = self._make_card(mode="live")

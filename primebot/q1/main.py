@@ -14,6 +14,7 @@ from imu import ImuCard
 from joints import JointsCard
 from led import LedCard
 from mic import MicCard
+from speaker import SpeakerCard
 from preset_postures import PresetPosturesCard
 from loco import LocoCard, WaistCard
 from loco_state import LocoStateCard
@@ -49,6 +50,8 @@ def build_plugins(config, namespace, ros, *, registration_refresh=None):
     mic = MicCard.from_ros(namespace, ros, config.get("mic", {}))
     recording = ActionRecordingCard(config["ros"]["robot_domain_id"], motion_link=link,
                                     replay=ReplayController(link))
+    speaker = SpeakerCard(ros, link, config.get("speaker", {}), mic_server=mic.pulse_server,
+                          mic_topic=mic.topic_out[0]["topic"])
     # Reverse shutdown closes BatteryCard's vendor link before the telemetry queues.
     return [
         state,
@@ -57,7 +60,8 @@ def build_plugins(config, namespace, ros, *, registration_refresh=None):
         LedCard(link, config.get("light", {})),
         PresetPosturesCard(link),
         recording,
-        NativeTtsCard(link),
+        speaker,
+        NativeTtsCard(link, speaker=speaker, volume=speaker.volume),
         mic,
         LocoCard(link),
         WaistCard(link),
