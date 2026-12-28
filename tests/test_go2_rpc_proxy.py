@@ -30,19 +30,29 @@ def test_expired_move_returns_a_quiet_error_without_running(proxy, capsys):
     assert capsys.readouterr().out == ""
 
 
-@pytest.mark.parametrize("method", ["StopMove", "Damp"])
-def test_only_the_last_expired_stop_runs(method):
+def test_only_the_last_expired_stop_move_runs():
     client = mock.Mock()
-    getattr(client, method).return_value = 0
+    client.StopMove.return_value = 0
     commands = queue.Queue()
-    stale = {"id": 1, "client": "sport", "method": method, "deadline": time.monotonic() - 1}
+    stale = {"id": 1, "client": "sport", "method": "StopMove", "deadline": time.monotonic() - 1}
     commands.put({**stale, "id": 2})
     reply = rpc_proxy._execute_rpc(client, stale, commands)
     assert reply["id"] == 1 and "error" in reply
     assert client.mock_calls == []
 
     assert rpc_proxy._execute_rpc(client, commands.get_nowait(), commands) == {"id": 2, "result": 0}
-    assert client.mock_calls == [mock.call.SetTimeout(0.5), getattr(mock.call, method)()]
+    assert client.mock_calls == [mock.call.SetTimeout(0.5), mock.call.StopMove()]
+
+
+def test_expired_damp_runs_even_when_another_command_is_queued():
+    client = mock.Mock()
+    client.Damp.return_value = 0
+    commands = queue.Queue()
+    damp = {"id": 1, "client": "sport", "method": "Damp", "deadline": time.monotonic() - 1}
+    commands.put({"id": 2, "client": "sport", "method": "Move", "args": (0.2, 0, 0),
+                  "deadline": time.monotonic() + 10})
+    assert rpc_proxy._execute_rpc(client, damp, commands) == {"id": 1, "result": 0}
+    assert client.mock_calls == [mock.call.SetTimeout(0.5), mock.call.Damp()]
 
 
 def test_sport_timeout_uses_remaining_time_and_resets_for_default_call(proxy):

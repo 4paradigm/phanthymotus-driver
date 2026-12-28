@@ -8,6 +8,8 @@ Go2-specific is the transport (``SportClient.Move`` / ``StopMove`` through the
 bundle's RpcProxy) and the posture source (``loco_state``'s FSM code from
 ``rt/sportmodestate``). Go2's ``Move`` walks in its standing modes directly, so
 there is no S10-style mode/gait preparation before the stream takes over.
+Posture refusals return normally after holding and rebasing so arriving
+commands do not trip the silence watchdog while the stream stays armed.
 """
 
 from __future__ import annotations

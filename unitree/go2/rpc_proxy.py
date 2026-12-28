@@ -24,8 +24,8 @@ def _execute_rpc(client, cmd, cmd_queue):
     if cmd["client"] == "sport":
         remaining = cmd["deadline"] - time.monotonic()
         if remaining <= 0:
-            # Keep the last stop even if its caller has already timed out.
-            if method not in ("StopMove", "Damp") or not cmd_queue.empty():
+            # Never drop an emergency Damp behind later commands; coalesce expired StopMove to the last one.
+            if method != "Damp" and (method != "StopMove" or not cmd_queue.empty()):
                 return {"id": cmd["id"], "error": "request expired", "expired": True}
             timeout = 0.5
         else:
