@@ -51,6 +51,9 @@ RUN PKGS="dbus"; \
      apt-get install -y --no-install-recommends --allow-unauthenticated ${PKGS}) && \
     rm -rf /var/lib/apt/lists/*
 
+# Optional camera deps: opencv-python-headless<4.11 requires numpy>=1.21.2, already
+# satisfied by ros-base's apt numpy 1.21.5; `--no-deps` prevents pip from installing
+# a newer numpy wheel that would shadow ros-base's numpy for Humble C extensions.
 COPY requirements.txt /work/requirements.txt
 RUN if [ "${INSTALL_CAMERA_DEPS}" = "1" ]; then \
         pip3 install --no-cache-dir --no-deps -i ${PYPI_MIRROR} -r /work/requirements.txt; \

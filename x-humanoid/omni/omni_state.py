@@ -1391,7 +1391,8 @@ class LocoStatePlugin:
         self._hub = hub
         self._hz = max(1.0, min(50.0, float(self._cfg.get("hz", 10.0))))
         self._interval = 1.0 / self._hz
-        self._stale_timeout_s = float(self._cfg.get("stale_timeout_s", 1.5))
+        self._stale_timeout_s = float(self._cfg.get("stale_timeout_s", 0.5))
+        self._leg_telemetry_stale_s = float(self._cfg.get("leg_telemetry_stale_s", 0.2))
 
         self._state_topic = f"/{namespace}/loco/state"
         self._odom_topic = f"/{namespace}/state/odom"
@@ -1492,7 +1493,10 @@ class LocoStatePlugin:
         walk_mode = int(sample["walk_mode"])
         # Verified in libcommunication.so: is_console_control == (device_type == NAV_CTRL)
         is_console = bool(sample["is_console_control"])
-        fsm_state, fsm_source = self._hub.resolve_fsm_state(max_age_s=self._stale_timeout_s)
+        fsm_state, fsm_source = self._hub.resolve_fsm_state(
+            max_age_s=self._stale_timeout_s,
+            cmd_ctrl_max_age_s=self._leg_telemetry_stale_s,
+        )
         balanced = fsm_state == FSM_LOCO_MODE
 
         odom_msg = build_sample(

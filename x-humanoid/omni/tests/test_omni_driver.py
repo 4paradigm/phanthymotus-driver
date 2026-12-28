@@ -2671,6 +2671,16 @@ def test_motion_fsm_uses_tight_cmd_ctrl_staleness_and_enable_auto_rechecks_estop
     assert snap["fsm_state_source"] == "cmd_ctrl_stale"
     assert snap["balanced"] is False
 
+    # LocoStatePlugin uses the exact same default 0.5s / 0.2s bounds so /loco/state never disagrees with loco.move
+    cfg_ls = yaml.safe_load((OMNI_DIR / "config.yaml").read_text(encoding="utf-8"))["plugins"]["loco_state"]
+    ls = LocoStatePlugin(cfg_ls, "omni_test", None, hub)
+    motion, _ = hub.get_motion()
+    ls._on_motion_sample(motion)
+    assert ls._latest_state is not None
+    assert ls._latest_state["fsm_state"] == FSM_UNKNOWN
+    assert ls._latest_state["fsm_state_source"] == "cmd_ctrl_stale"
+    assert ls._latest_state["balanced"] is False
+
     # enable_auto closed-loop toggle must abort immediately if e-stop trips between pulses
     _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=False)
     hub._cmd_ctrl_mono = time.monotonic()

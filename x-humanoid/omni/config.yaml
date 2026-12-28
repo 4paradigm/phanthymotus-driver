@@ -56,7 +56,9 @@ plugins:
     enabled: true
     hz: 10.0
     status_topic: "/hric/motion/status"
-    stale_timeout_s: 1.5
+    # Aligned with plugins.loco (0.5s / 0.2s) so /loco/state and loco.move never disagree on `balanced`
+    stale_timeout_s: 0.5
+    leg_telemetry_stale_s: 0.2
 
   loco:
     enabled: true
@@ -86,7 +88,8 @@ plugins:
     # - /power/status (~20 Hz): dt min=48.9 ms, p50=50.6 ms, p99=51.7 ms, max=52.15 ms
     # - /hric/motion/status (~255 Hz): dt min=0.85 ms, p50=2.48 ms, p99=3.71 ms, max=5.45 ms
     # 0.5 s matches vendor ros_service.yaml cmd_vel_timeout (0.5 s) and sits ~9.6x above
-    # measured /power/status max inter-arrival jitter (~10 missed frames).
+    # measured /power/status max inter-arrival jitter (~10 missed frames); trade-off: worst-case
+    # 0.5 s latency to detect a freshly dropped /power/status feed on the e-stop gate.
     status_stale_s: 0.5
     # Dedicated freshness bound for 400-645 Hz /body/status & /body/cmd_ctrl in the
     # leg-actuation tracking gate (measured /body/status max dt=2.90 ms, p99=2.13 ms;

@@ -1674,9 +1674,10 @@ class LocoPlugin:
                         "error": "无法发布 /sbus_data/event（SbusData 发布器不可用）。请按遥控器 C 键或紧急时调用 emergency_stop。",
                         "next_action": "按物理遥控器 C 键，或紧急时调用 emergency_stop",
                     }
-                # Poll for REAL telemetry confirmation — NEVER write tracked FSM_PASSIVE before observing it!
-                # resolve_fsm_state() only returns FSM_PASSIVE when corroborated by live /body/cmd_ctrl,
-                # never from uncorroborated in-memory tracked state.
+                # Poll for REAL telemetry confirmation before reporting `confirmed_by_telemetry=True`.
+                # Even though our own `/sbus_data/event` pulse echoes into `_update_tracked_fsm_from_sbus_locked`,
+                # `resolve_fsm_state()` never trusts uncorroborated tracked state for PASSIVE — it only
+                # returns FSM_PASSIVE when corroborated by live `/body/cmd_ctrl` (or a walk_mode change).
                 wait_end = time.monotonic() + 0.25
                 while time.monotonic() < wait_end:
                     s = self._snapshot()

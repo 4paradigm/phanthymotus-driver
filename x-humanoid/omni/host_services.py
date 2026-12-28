@@ -489,8 +489,9 @@ def ensure_host_services(
         for u, r in results.items()
     )
     print(
-        f"[host_services] summary: backend={client.backend} shm_adjusted={total_adjusted} "
-        f"warning={'yes' if 'shm_warning' in out else 'no'} units=[{unit_summary}]",
+        f"[host_services] summary: backend={client.backend} shm_gid={effective_gid} "
+        f"shm_adjusted={total_adjusted} warning={'yes' if 'shm_warning' in out else 'no'} "
+        f"units=[{unit_summary}]",
         flush=True,
     )
     return _record(out)
