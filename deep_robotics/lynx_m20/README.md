@@ -127,3 +127,53 @@ A canvas or Solution that switched lamps through `device` fails with
 `Unsupported device action: lights` after upgrading; replace that step with the
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
+
+## M20 Pro 可选执行卡 thermal_config
+
+直接访问[海康 ISAPI 热成像协议第 22、23 节](https://open.hikvision.com/hardware/v2/08%E5%8D%8F%E8%AE%AE%E9%80%8F%E4%BC%A0/%E7%83%AD%E6%88%90%E5%83%8F%E5%8A%9F%E8%83%BD.html) 的
+`/ISAPI/Thermal/channels/{channel}/thermometry/{scene}`。一张卡绑定一个通道和预置场景。无需安装视频、测温或云台卡。默认不注册，不改动标准版清单。
+
+### 部署与授权
+
+仅在确认相机支持 HTTPS、Digest、ThermometryScene、场景 ID 与坐标系后使用。将下面的设置合并到现有 Compose 服务中，不要替换已有 DDS 挂载。示例地址来自文档保留网段。
+
+```yaml
+services:
+  deep-robotics-lynx-m20:
+    environment:
+      M20_MODEL_VARIANT: pro
+      M20_THERMAL_CONFIG: "1"
+    volumes:
+      - /etc/pm/m20-thermal.json:/run/secrets/m20-thermal.json:ro
+      - /etc/pm/camera-ca.pem:/run/secrets/camera-ca.pem:ro
+```
+
+宿主机 JSON 仅允许部署账号读取，使用相机专用账号，不纳入版本库。证书须匹配目标 IPv4 地址。使用系统信任链时省略 ca_file 和 CA 挂载。首次部署保持只读。
+
+```json
+{"host":"192.0.2.1","channel":2,"scene":3,"username":"<account>","password":"<secret>","ca_file":"/run/secrets/camera-ca.pem","allow_write":false}
+```
+
+启用后配置文件缺失或无效会阻止本次驱动启动。移除启用标志可恢复原配置。部署前先在测试环境校验配置。正式写入须备份场景原始 XML，确认独占配置权，在测试场景开启 allow_write 并重启。无定时写入，不自动回滚。
+
+### 调用顺序
+
+向 MCP 工具 `thermal_config` 分别传入下列 arguments。get 读取配置，preview 仅在内存修改副本，返回 before、after 和原 revision。apply 需要重复相同变更并显式确认。下列数值只用于演示，不代表实际材料参数。
+
+```json
+{"action":"get"}
+{"action":"preview","rule_id":1,"emissivity":0.87,"distance_m":8}
+{"action":"apply","rule_id":1,"emissivity":0.87,"distance_m":8,"revision":"<preview revision>","confirm":true}
+```
+
+在不存在的编号上新建时要求显式 create 和完整字段，反射温度补偿初始关闭。新建示例：
+
+```json
+{"action":"preview","create":true,"rule_id":2,"name":"motor","enabled":false,"shape":"region","vertices":[[100,100],[300,100],[300,250],[100,250]],"emissivity":0.92,"distance_m":3}
+```
+
+- 规则编号 1–40，设备可能有更小上限。点使用 `"shape":"point","vertices":[[100,100]]`。多边形用 3–10 个不重复、无自交的顶点，不重复首点。整数坐标依据 get 的 size，最大 1000。暂不写入线段几何。用 enabled=false 停用，未实现物理删除。
+- 发射率 0.01–1，存在 emissivityMode 时切换至 customsettings。距离为整数米 0–100，仅允许米制或协议默认单位。保留其他规则、反射参数和识别到的扩展字段，不回写实时温度。
+- get 和核验成功的 apply 向 `/<namespace>/thermal_config/state` 发布 JSON 配置快照。仅 apply 的 verified=true 表示重新读取后整场景配置匹配，不代表温度精度。publish_error 表示状态发布失败，勿据此重复写入。
+- 设备接口整场景 PUT。版本校验可拦截已观察到的变化，无法阻止外部客户端在最后一次 GET 和 PUT 之间抢写。请求超时、相机拒绝或回读不一致时，先重新 get 并人工比对备份，禁止盲目重试。设备对 XML 字段排序或默认值的调整也可能导致严格回读失败。
+- 实机验收时先查型号、固件、预置位和账号权限。用无业务关联的测试场景核对相机界面、坐标及其他规则不变，再恢复原配置并复核。未在实机验证。
