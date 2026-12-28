@@ -8,15 +8,33 @@ import os
 import threading
 import time
 from factory_ros import CAMERAS, FactorySensors
-from firmware_rpc import FirmwareRpc
+from firmware_rpc import FirmwareError, FirmwareRpc
 from native_skills import NativeSkills
 from joint_contract import LIFT_NATIVE_ID, lift_limits, lift_identity
-from spatial_backend import SpatialBackend,MapTags
+from spatial_backend import AUTO, PARKED, SpatialBackend, MapTags
 from telemetry import source_timing
 
 CHASSIS = 'rosa.hardware.grpc.Chassis'
 CAMERA = 'rosa.hardware.grpc.CameraService'
-_CHASSIS_WRITES = ('chassis.servo_admit', 'chassis.drive', 'chassis.stop')
+_CHASSIS_WRITES = ('chassis.servo_admit', 'chassis.servo_unpark', 'chassis.servo_reconcile',
+                   'chassis.drive', 'chassis.stop')
+
+
+def _stationary(status, modes):
+    if (status.get('mode') not in modes or status.get('moving') is not False
+            or status.get('estop') is not False or status.get('fault') is not False):
+        raise RuntimeError('base_servo_requires_stationary_healthy_autonomous_chassis')
+
+
+def _mode_stamp(status):
+    # ChassisStatus is a state snapshot. Its timestamp may be unchanged for
+    # hours at rest. Zero also accompanies an empty proto3 status message.
+    value = status.get('timestamp')
+    if type(value) is str and value.isascii() and value.isdecimal():
+        value = int(value)
+    if type(value) is not int or value <= 0:
+        raise RuntimeError('chassis_mode_timestamp_missing')
+    return value
 
 
 class NativeBackend:
@@ -37,6 +55,8 @@ class NativeBackend:
         self._last_chassis_write = 0
         self._servo_session = None
         self._servo_seq = 0
+        self._park_request = None
+        self._unpark_pending = None
         self._drive_checked_at = float("-inf")
         self._drive_active=False
         self._chest_lock = threading.RLock()
@@ -124,6 +144,93 @@ class NativeBackend:
             return self._camera(method, params)
         raise RuntimeError('native_method_not_yet_available: '+method)
 
+    def _servo_interlocks(self):
+        if (self.spatial.mapping_owned or self.spatial.mapping_restore_pending
+                or self.spatial.invoke('Mapper', 'GetStatus').get('value', {}).get('state') != 'MAPPING_STATE_IDLE'):
+            raise RuntimeError('loco_servo_mapper_busy_or_unknown')
+        for service, method, field in [('EStopControl', 'GetStatus', 'is_active'),
+                                       ('PowerManager', 'GetBatteryStatus', 'charging')]:
+            result = self.rpc.call('navigation', 'rosanext.system.grpc.' + service, method, timeout=.15)
+            if result.get('value', {}).get(field) is not False:
+                raise RuntimeError('loco_servo_admission_blocked_' + field)
+
+    def _unpark(self, session, params, arrival):
+        # A single-use request is issued only by the read-only admission check.
+        # The caller checks for pause/stop before committing it. No queued
+        # request may outlive its original idle/health checks or a newer owner.
+        request = self._park_request
+        if (not session or not request or session != request[0] or self._drive_active
+                or request[1] != self._last_chassis_write or arrival <= request[1]
+                or params.get('confirm_motion') is not True):
+            raise RuntimeError('loco_servo_stale_unpark_request')
+        self._park_request = None
+        self._last_chassis_write = arrival
+        _, _, previous, checked_at = request
+        watchdog = params.get('watchdog_ms')
+        if type(watchdog) is not int or not 20 <= watchdog <= 100:
+            raise ValueError('invalid_unpark_watchdog')
+        with self.spatial.lock:
+            # Full checks just ran before the client cancellation checkpoint.
+            # Keep the final write window narrow and re-read the parked state.
+            if self.spatial.mapping_owned or self.spatial.mapping_restore_pending:
+                raise RuntimeError('loco_servo_mapper_busy_or_unknown')
+            status = self.rpc.call('navigation', CHASSIS, 'ObserveStatus', timeout=.1).get('current', {})
+            _stationary(status, (PARKED,))
+            if _mode_stamp(status) != previous or not 0 <= time.monotonic() - checked_at <= .3:
+                raise RuntimeError('loco_servo_stale_unpark_request')
+            # Parked -> Autonomous requires Drive, not Stop. Never accept
+            # caller-supplied velocity, retry the write or reset an E-stop.
+            self._servo_session = None
+            self._unpark_pending = (session, previous)
+            try:
+                self.rpc.call('navigation', CHASSIS, 'Drive', {
+                    'velocity': {'linear_x': 0., 'linear_y': 0., 'angular_z': 0.},
+                    'watchdog_timeout': watchdog * 1_000_000}, timeout=.2)
+            except FirmwareError:
+                # A definitive firmware refusal differs from a lost reply.
+                self._unpark_pending = None
+                raise
+            for attempt in range(8):
+                if attempt:
+                    time.sleep(.04)
+                status = self.rpc.call('navigation', CHASSIS, 'ObserveStatus', timeout=.1).get('current', {})
+                _stationary(status, (PARKED, AUTO))
+                if status['mode'] == AUTO and _mode_stamp(status) > previous:
+                    break
+            else:
+                raise RuntimeError('loco_servo_autonomous_mode_unconfirmed')
+            self.spatial.idle()
+            self._servo_interlocks()
+            status = self.call('chassis.status', {})
+            _stationary(status, (AUTO,))
+            if _mode_stamp(status) <= previous:
+                raise RuntimeError('loco_servo_autonomous_mode_unconfirmed')
+            self._unpark_pending = None
+            self._servo_session, self._servo_seq = session, 0
+            self._drive_checked_at = checked_at
+            return {'admitted': True, 'servo_session': session, 'chassis': status,
+                    'factory_navigation_idle': True, 'mode_switched': True}
+
+    def _reconcile_unpark(self, session, arrival):
+        # Read-only recovery after a lost reply. The same write lock also
+        # fences a timed-out unpark waiting in the executor. Never re-park
+        # blindly or overwrite another operator's mode.
+        pending = self._unpark_pending
+        if not session or (pending and pending[0] != session) or self._drive_active:
+            raise RuntimeError('loco_servo_unpark_owner_mismatch')
+        if self._park_request and self._park_request[0] == session:
+            self._park_request = None
+        self._last_chassis_write = max(arrival, self._last_chassis_write)
+        status = self.call('chassis.status', {})
+        _stationary(status, (PARKED, AUTO))
+        stamp = _mode_stamp(status)
+        if pending and stamp <= pending[1]:
+            raise RuntimeError('loco_servo_autonomous_mode_unconfirmed')
+        if self._servo_session == session:
+            self._servo_session = None
+        self._unpark_pending = None
+        return {'stationary': True, 'servo_session': session, 'chassis': status}
+
     def _chassis_write(self, method, params, arrival):
         # HTTP 超时不取消后台 RPC。只串行化底盘写操作，读数和相机不等这个锁。
         session = params.get('servo_session')
@@ -131,6 +238,12 @@ class NativeBackend:
             if not isinstance(session, str) or not session:
                 raise ValueError('invalid_servo_session')
         with self._chassis_lock:
+            if method == 'chassis.servo_reconcile':
+                return self._reconcile_unpark(session, arrival)
+            if self._unpark_pending:
+                raise RuntimeError('loco_servo_unpark_unconfirmed')
+            if method == 'chassis.servo_unpark':
+                return self._unpark(session, params, arrival)
             if session is None or method == 'chassis.servo_admit':
                 if arrival < self._last_chassis_write:
                     return {'accepted': False, 'reason': 'stale_chassis_request'}
@@ -141,10 +254,22 @@ class NativeBackend:
                     raise RuntimeError('chassis_servo_busy')
                 checked_at = time.monotonic()
                 self.spatial.idle()
+                loco = session is not None and params.get('prepare_parked') is True
+                if loco:
+                    self._servo_interlocks()
                 status = self.call('chassis.status', {})
-                if (status.get('mode') != 'CHASSIS_MODE_AUTONOMOUS' or status.get('moving') is not False
-                        or status.get('estop') is not False or status.get('fault') is not False):
-                    raise RuntimeError('base_servo_requires_stationary_healthy_autonomous_chassis')
+                if loco:
+                    stamp = _mode_stamp(status)
+                if loco and status.get('mode') == PARKED:
+                    _stationary(status, (PARKED,))
+                    # The previous owner must not wake the parked chassis with
+                    # a delayed, otherwise valid velocity during this handoff.
+                    self._servo_session = None
+                    self._park_request = (session, arrival, stamp, checked_at)
+                    self._last_chassis_write = arrival
+                    return {'admitted': False, 'servo_session': session, 'parked': True}
+                _stationary(status, (AUTO,))
+                self._park_request = None
                 self._servo_session, self._servo_seq = session, 0
                 self._last_chassis_write = arrival
                 result = {'admitted': True, 'chassis': status, 'factory_navigation_idle': True}

@@ -50,12 +50,16 @@ class LocoServoPlugin:
         self.session = None
         self.seq = 0
         self.stop_confirmed = None
+        self.mode_transition = None
+        self.unpark_unconfirmed = False
         self.tuning = False
         self.navi = NaviContract(self.raw)
         self.gate.bind_servo(OWNER, self.pause_for_explicit_command)
 
     def pause_for_explicit_command(self, reason):
         """The gate reserves the next owner until this stop has been confirmed."""
+        if self.unpark_unconfirmed:
+            return False
         result = self.dispatch('pause', {'_handover_reason': reason})
         return result['state'] == 'paused' and result.get('terminal_confirmed') is True
 
@@ -72,7 +76,7 @@ class LocoServoPlugin:
     def _info(self):
         with self.lock:
             stream = self.stream
-            waiting = self.running and not self.paused and not self.active
+            waiting = self.running and not self.paused and not self.active and not self.unpark_unconfirmed
             armed = self.active and self.session is not None
             mode = ('故障，须检查停车结果' if self.error else '未启动' if not self.running
                     else '已暂停' if self.paused else '待确认，确认现场安全后执行 resume 申请实控'
@@ -84,6 +88,10 @@ class LocoServoPlugin:
             limits = self.raw['limits']['upper']
             last = stream.last if stream else None
             summary = f"Y1 底盘连续速度控制 · {mode}。"
+            if self.unpark_unconfirmed:
+                summary += '驻车切换尚未确认，未接收速度指令。'
+            elif armed and self.mode_transition == 'parked_to_autonomous':
+                summary += '已从驻车切换到自主模式。'
             if stream and self.active:
                 counts = stream.counts
                 x, y, *_, yaw = stream.output
@@ -125,6 +133,8 @@ class LocoServoPlugin:
                 },
                 'error': self.error, 'config_error': self.config_error,
                 'armed': armed, 'awaiting_confirmation': waiting,
+                'mode_transition': self.mode_transition,
+                'mode_check_required': self.unpark_unconfirmed,
                 'control_interface': self.raw, 'input_topic': self.topic,
                 'topic_in': [{'format': 'control/velocity', 'topic': self.topic}],
                 'owner': self.gate.owner, 'stop_confirmed': self.stop_confirmed,
@@ -218,6 +228,30 @@ class LocoServoPlugin:
         if args.get('confirm_motion', wired_resume) is not True:
             raise ValueError('wired canvas resume or confirm_motion=true required')
 
+    def _admit(self):
+        session = self.session
+        result = self.worker.call('chassis.servo_admit', confirm_motion=True,
+                                  servo_session=session, prepare_parked=True)
+        if result.get('servo_session') != session:
+            raise RuntimeError('loco_servo_admission_or_session_not_confirmed')
+        parked = result.get('parked') is True and result.get('admitted') is False
+        if parked:
+            with self.lock:
+                if self.cancel.is_set() or self.gate.owner != OWNER:
+                    raise RuntimeError('loco_servo_start_cancelled')
+                self.unpark_unconfirmed = True
+                self.mode_transition = 'pending'
+            result = self.worker.call('chassis.servo_unpark', confirm_motion=True,
+                                      servo_session=session, watchdog_ms=min(self.watchdog, 100))
+        if (result.get('admitted') is not True or result.get('servo_session') != session
+                or (parked and result.get('mode_switched') is not True)):
+            raise RuntimeError('loco_servo_admission_or_session_not_confirmed')
+        with self.lock:
+            self.unpark_unconfirmed = False
+            self.mode_transition = 'parked_to_autonomous' if parked else 'already_autonomous'
+            if self.cancel.is_set():
+                raise RuntimeError('loco_servo_start_cancelled')
+
     def _activate(self, *, resume_args=None):
         if resume_args is not None:
             self._check_resume(resume_args)
@@ -227,11 +261,9 @@ class LocoServoPlugin:
             self.gate.claim(OWNER)
             self.session, self.seq = uuid.uuid4().hex, 0
         try:
+            self.mode_transition = None
             if self.session:
-                result = self.worker.call('chassis.servo_admit', confirm_motion=True,
-                                          servo_session=self.session)
-                if result.get('admitted') is not True or result.get('servo_session') != self.session:
-                    raise RuntimeError('loco_servo_admission_or_session_not_confirmed')
+                self._admit()
             stream = VelocityStream(self.raw, self.settings, self.navi)
             self._subscribe(stream)
             with self.lock:
@@ -243,9 +275,15 @@ class LocoServoPlugin:
                 self.active, self.paused = True, False
                 self.thread = threading.Thread(target=self._run, name='y1-loco-servo', daemon=True)
                 self.thread.start()
-        except Exception:
+        except Exception as exc:
             self.active = False
             self.thread = None
+            if self.unpark_unconfirmed:
+                # A missing worker reply doesn't cancel a hardware write.
+                # Retain the gate until an explicit pause/stop checks status.
+                self.mode_transition = 'unconfirmed'
+                self.error = f'{exc}；模式未确认，核实底盘状态后执行 pause 或 stop'
+                raise RuntimeError(self.error) from exc
             self._release()
             raise
 
@@ -265,7 +303,14 @@ class LocoServoPlugin:
         return self.worker.call(method, servo_session=self.session, servo_seq=self.seq, **params)
 
     def _brake(self):
-        # 调用者持有 io。没有下发过速度的会话绝不对底盘发 Stop。
+        # 调用者持有 io。准备阶段只发过全零请求，失败时只读核对，不自动驻车或重发。
+        if self.unpark_unconfirmed:
+            result = self.worker.call('chassis.servo_reconcile', servo_session=self.session)
+            if result.get('stationary') is not True or result.get('servo_session') != self.session:
+                raise RuntimeError('loco_servo_mode_recheck_failed')
+            self.unpark_unconfirmed = False
+            self.mode_transition = 'stationary_rechecked'
+            self.stop_confirmed = True
         with self.lock:
             needed = self.stop_confirmed is False
             if needed:
@@ -509,6 +554,7 @@ class LocoServoPlugin:
                     wired = 'input_topic' in args or bool(topics)
                     self.canvas_instance = instance if wired and isinstance(instance, str) and instance.strip() else None
                     self.topic, self.running, self.paused = topic, True, False
+                    self.mode_transition = None
                     self.stream = self.feedback = self.stop_confirmed = None
                     # 普通画布 start 不携带本次人工确认。实控只由独立 resume 激活。
                     if self.settings['dry_run']:

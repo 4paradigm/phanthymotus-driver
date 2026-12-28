@@ -32,11 +32,13 @@ class ServoTests(unittest.TestCase):
             'rclpy.qos': SimpleNamespace(qos_profile_sensor_data=object()),
             'std_msgs.msg': SimpleNamespace(String=object())}))
         self.gate, self.worker, self.rpc = MotionGate(), Mock(), Mock()
-        self.status = dict(mode='CHASSIS_MODE_AUTONOMOUS', moving=False, estop=False, fault=False)
+        self.status = dict(mode='CHASSIS_MODE_AUTONOMOUS', moving=False, estop=False,
+                           fault=False, timestamp='1798103713472487935')
         self.writes = []
         self.rpc.call.side_effect = self.factory_call
         backend = NativeBackend(Mock(), self.rpc, Mock())
         backend.spatial.idle = Mock()
+        self.backend = backend
         self.worker.call.side_effect = lambda method, **kw: backend.call(method, kw)
         self.card = LocoServoPlugin({}, {}, 'test', self.ros, self.worker, self.gate)
         self.bundle = DriverBundle([CanvasCard(self.card)])
@@ -47,6 +49,12 @@ class ServoTests(unittest.TestCase):
         return patcher.start()
 
     def factory_call(self, board, device, operation, args=None, **kwargs):
+        if device.endswith('.Mapper'):
+            return {'value': {'state': 'MAPPING_STATE_IDLE'}}
+        if device.endswith('.EStopControl'):
+            return {'value': {'is_active': False}}
+        if device.endswith('.PowerManager'):
+            return {'value': {'charging': False}}
         if operation == 'ObserveStatus':
             return {'current': self.status}
         if operation not in ('Drive', 'Stop'):
@@ -134,6 +142,212 @@ class ServoTests(unittest.TestCase):
         self.call('start', instance_id='card-1')
         self.assertIn('wired canvas', self.call('resume', input_topic=topic)['error'])
         self.assertIsNone(self.gate.owner)
+
+    def parked_canvas(self, *, mapper='MAPPING_STATE_IDLE', estop=False, charging=False, on_drive=None):
+        topic = '/actucore/navi/cmd'
+        self.call('config', dry_run=False)
+        self.status.update(mode='CHASSIS_MODE_PARKED', timestamp='1798102922054992611')
+
+        def factory(board, service, operation, args=None, **kwargs):
+            if service.endswith('.Mapper'):
+                return {'value': {'state': mapper}}
+            if service.endswith('.EStopControl'):
+                return {'value': {'is_active': estop}}
+            if service.endswith('.PowerManager'):
+                return {'value': {'charging': charging}}
+            response = self.factory_call(board, service, operation, args, **kwargs)
+            if operation == 'Drive' and len(self.writes) == 1:
+                if on_drive:
+                    on_drive()
+                else:
+                    self.status.update(mode='CHASSIS_MODE_AUTONOMOUS', timestamp='1798103713472487935')
+            return response
+
+        self.rpc.call.side_effect = factory
+        self.assertTrue(self.call('start', instance_id='one', input_topic=topic)['awaiting_confirmation'])
+        self.worker.call.assert_not_called()
+        return topic
+
+    def test_wired_resume_exits_park_with_one_zero_before_subscribing(self):
+        topic = self.parked_canvas()
+        self.assertEqual('error', self.call('resume', input_topic=topic, confirm_motion=False)['state'])
+        self.assertFalse(self.writes)
+        armed = self.call('resume', input_topic=topic)
+        self.assertTrue(armed['armed'])
+        self.assertEqual('parked_to_autonomous', armed['mode_transition'])
+        self.assertFalse(armed['mode_check_required'])
+        self.assertEqual([(-1000, 'Drive', {'velocity': {'linear_x': 0., 'linear_y': 0., 'angular_z': 0.},
+                                           'watchdog_timeout': 100_000_000})], self.writes)
+        self.card._tick()
+        self.assertEqual(0, self.call('info')['counts']['drive_calls'])
+        self.assertEqual('paused', self.call('pause')['state'])
+        self.assertEqual('already_autonomous', self.call('resume', input_topic=topic)['mode_transition'])
+        self.assertEqual(1, len(self.writes))
+        self.ms += 50
+        self.send()
+        self.card._tick()
+        self.assertGreater(self.writes[-1][2]['velocity']['linear_x'], 0.)
+
+    def test_no_takeover_of_free_drive_emergency_unknown_or_unhealthy_park(self):
+        topic = self.parked_canvas()
+        for change in (dict(mode='CHASSIS_MODE_FREE_DRIVE'), dict(mode='CHASSIS_MODE_ESTOPPED'),
+                       dict(mode=None), dict(estop=True), dict(moving=True), dict(fault=True),
+                       dict(timestamp='0'), dict(timestamp=None), dict(fault=None)):
+            with self.subTest(change=change), patch.dict(self.status, change):
+                self.assertEqual('error', self.call('resume', input_topic=topic)['state'])
+                self.assertIsNone(self.gate.owner)
+        self.assertFalse(self.writes)
+        self.node.create_subscription.assert_not_called()
+
+    def test_lost_unpark_response_keeps_gate_until_pause_rechecks_stationary(self):
+        def lost():
+            self.status.update(mode='CHASSIS_MODE_AUTONOMOUS', timestamp='1798103713472487935')
+            raise TimeoutError('lost_reply')
+
+        topic = self.parked_canvas(on_drive=lost)
+        self.assertIn('lost_reply', self.call('resume', input_topic=topic)['error'])
+        self.assertFalse(self.call('info')['armed'])
+        self.assertTrue(self.call('info')['mode_check_required'])
+        self.assertEqual(OWNER, self.gate.owner)
+        self.assertEqual('error', self.call('resume', input_topic=topic)['state'])
+        with self.assertRaisesRegex(RuntimeError, 'unpark_unconfirmed'):
+            self.backend.call('chassis.drive', dict(vx=.1, vy=0., wz=0., watchdog_ms=100))
+        self.status['moving'] = True
+        self.assertEqual('error', self.call('pause')['state'])
+        self.assertEqual(OWNER, self.gate.owner)
+        self.status['moving'] = False
+        self.assertTrue(self.call('pause')['terminal_confirmed'])
+        self.assertIsNone(self.gate.owner)
+        self.assertEqual(1, len(self.writes))
+        self.node.create_subscription.assert_not_called()
+
+    def test_failed_mode_readback_is_not_retried_or_armed(self):
+        topic = self.parked_canvas(on_drive=lambda: self.status.update(mode='CHASSIS_MODE_AUTONOMOUS'))
+        with patch('native_backend.time.sleep', create=True):
+            self.assertIn('autonomous_mode_unconfirmed', self.call('resume', input_topic=topic)['error'])
+        self.assertEqual('error', self.call('pause')['state'])
+        self.assertTrue(self.call('info')['mode_check_required'])
+        self.status['timestamp'] = '1798103713472487935'
+        self.assertTrue(self.call('stop')['terminal_confirmed'])
+        self.assertEqual(1, len(self.writes))
+        self.node.create_subscription.assert_not_called()
+
+    def test_old_park_snapshot_cannot_resolve_uncertain_write_or_handover(self):
+        def timeout():
+            raise TimeoutError('no_reply')
+        topic = self.parked_canvas(on_drive=timeout)
+        self.assertEqual('error', self.call('resume', input_topic=topic)['state'])
+        with self.assertRaisesRegex(ValueError, 'stop_unconfirmed'):
+            self.gate.claim_explicit('other', 'base_drive.move')
+        self.assertEqual('error', self.call('pause')['state'])
+        self.assertEqual(OWNER, self.gate.owner)
+        self.status['timestamp'] = '1798103713472487935'
+        self.assertTrue(self.call('pause')['terminal_confirmed'])
+        self.assertEqual(1, len(self.writes))
+
+    def test_new_autonomous_session_cannot_skip_interlocks_after_failed_prepare(self):
+        topic = self.parked_canvas(charging=True)
+        self.status.update(mode='CHASSIS_MODE_AUTONOMOUS')
+        self.assertIn('blocked_charging', self.call('resume', input_topic=topic)['error'])
+        self.assertIsNone(self.gate.owner)
+        self.node.create_subscription.assert_not_called()
+        self.assertFalse(self.writes)
+
+    def test_park_request_is_session_bound_single_use_and_time_limited(self):
+        self.parked_canvas()
+        admit = dict(servo_session='a', confirm_motion=True, prepare_parked=True)
+        commit = dict(servo_session='a', confirm_motion=True, watchdog_ms=100)
+        for old in ({'confirm_motion': True}, dict(admit, prepare_parked=False)):
+            with self.assertRaisesRegex(RuntimeError, 'autonomous_chassis'):
+                self.backend.call('chassis.servo_admit', old)
+        self.assertTrue(self.backend.call('chassis.servo_admit', admit)['parked'])
+        for changes in ({'servo_session': 'other'}, {'confirm_motion': False}):
+            with self.assertRaisesRegex(RuntimeError, 'stale_unpark'):
+                self.backend.call('chassis.servo_unpark', {**commit, **changes})
+        self.ms += 301
+        with self.assertRaisesRegex(RuntimeError, 'stale_unpark'):
+            self.backend.call('chassis.servo_unpark', commit)
+        self.assertFalse(self.writes)
+        self.assertTrue(self.backend.call('chassis.servo_admit', admit)['parked'])
+        self.assertTrue(self.backend.call('chassis.servo_unpark', commit)['admitted'])
+        with self.assertRaisesRegex(RuntimeError, 'stale_unpark'):
+            self.backend.call('chassis.servo_unpark', commit)
+        self.assertEqual(1, len(self.writes))
+
+    def test_cancel_after_park_check_never_sends_mode_request(self):
+        topic = self.parked_canvas()
+        def cancel(method, **params):
+            result = self.backend.call(method, params)
+            self.card.cancel.set()
+            return result
+        self.worker.call.side_effect = cancel
+        self.assertIn('cancelled', self.call('resume', input_topic=topic)['error'])
+        self.assertEqual(1, self.worker.call.call_count)
+        self.assertFalse(self.writes)
+        self.assertIsNone(self.gate.owner)
+
+    def test_park_preflight_fences_previous_owner_and_rechecks_mode_before_write(self):
+        self.parked_canvas()
+        with patch.dict(self.status, mode='CHASSIS_MODE_AUTONOMOUS'):
+            self.backend.call('chassis.servo_admit', dict(servo_session='old', confirm_motion=True))
+        self.backend.call('chassis.servo_admit', dict(servo_session='new', confirm_motion=True,
+                                                      prepare_parked=True))
+        stale = self.backend.call('chassis.drive', dict(servo_session='old', servo_seq=1, vx=.1, vy=0.,
+                                                        wz=0., watchdog_ms=100, expires_wall_ms=1_000_000_000))
+        self.assertEqual('stale_servo_session', stale['reason'])
+        self.status['mode'] = 'CHASSIS_MODE_FREE_DRIVE'
+        with self.assertRaisesRegex(RuntimeError, 'stationary_healthy'):
+            self.backend.call('chassis.servo_unpark', dict(servo_session='new', confirm_motion=True,
+                                                          watchdog_ms=100))
+        self.assertFalse(self.writes)
+
+    def test_stop_requested_during_zero_does_not_arm_or_subscribe(self):
+        def cancelled():
+            self.status.update(mode='CHASSIS_MODE_AUTONOMOUS', timestamp='1798103713472487935')
+            self.card.cancel.set()
+        topic = self.parked_canvas(on_drive=cancelled)
+        self.assertIn('cancelled', self.call('resume', input_topic=topic)['error'])
+        self.assertEqual(1, len(self.writes))
+        self.assertIsNone(self.gate.owner)
+        self.assertFalse(self.call('info')['armed'])
+        self.node.create_subscription.assert_not_called()
+
+    def test_mode_change_requires_health_before_and_after_zero(self):
+        topic = self.parked_canvas(on_drive=lambda: self.status.update(fault=True))
+        self.assertEqual('error', self.call('resume', input_topic=topic)['state'])
+        self.assertEqual('error', self.call('pause')['state'])
+        self.assertEqual(OWNER, self.gate.owner)
+        self.assertEqual(1, len(self.writes))
+        self.node.create_subscription.assert_not_called()
+        self.status.update(fault=False, timestamp='1798103713472487935')
+        self.assertEqual('paused', self.call('pause')['state'])
+
+    def test_new_charging_signal_after_zero_prevents_this_and_next_resume(self):
+        def switched():
+            self.status.update(mode='CHASSIS_MODE_AUTONOMOUS', timestamp='1798103713472487935')
+        topic = self.parked_canvas(on_drive=switched)
+        normal = self.rpc.call.side_effect
+        def charge(board, service, op, *args, **kwargs):
+            if service.endswith('.PowerManager') and self.writes:
+                return {'value': {'charging': True}}
+            return normal(board, service, op, *args, **kwargs)
+        self.rpc.call.side_effect = charge
+        self.assertIn('blocked_charging', self.call('resume', input_topic=topic)['error'])
+        self.assertTrue(self.call('pause')['terminal_confirmed'])
+        self.assertIn('blocked_charging', self.call('resume', input_topic=topic)['error'])
+        self.node.create_subscription.assert_not_called()
+        self.assertEqual(1, len(self.writes))
+
+    def test_unpark_requires_idle_mapper_system_estop_clear_and_no_charging(self):
+        for changes in (dict(mapper='MAPPING_STATE_MAPPING'), dict(mapper=None), dict(estop=True),
+                        dict(estop=None), dict(charging=True), dict(charging=None)):
+            with self.subTest(changes=changes):
+                self.worker.call.reset_mock()
+                topic = self.parked_canvas(**changes)
+                self.assertEqual('error', self.call('resume', input_topic=topic)['state'])
+                self.assertFalse(self.writes)
+                self.node.create_subscription.assert_not_called()
+                self.assertTrue(self.call('stop')['terminal_confirmed'])
 
     def test_invalid_config_cannot_fall_back_to_real_mode(self):
         self.call('config', dry_run=False)
