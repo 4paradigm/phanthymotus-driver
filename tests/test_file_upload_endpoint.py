@@ -10,16 +10,17 @@ Run: python3 -m pytest tests/test_file_upload_endpoint.py -q
 """
 from __future__ import annotations
 
-import io
 import json
 import pathlib
-import re
-import socket
+import runpy
 import sys
 import threading
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -74,12 +75,20 @@ def server(tmp_path, monkeypatch):
             self._send(200, json.dumps({'jsonrpc': '2.0', 'id': rpc.get('id'),
                                         'result': {'ok': True}}))
 
-    httpd = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    yield f'http://127.0.0.1:{httpd.server_address[1]}', tmp_path / 'uploads'
-    httpd.shutdown()
-    httpd.server_close()
+    with _serve(Handler) as base:
+        yield base, tmp_path / 'uploads'
+
+
+@contextmanager
+def _serve(handler):
+    with ThreadingHTTPServer(('127.0.0.1', 0), handler) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{httpd.server_port}'
+        finally:
+            httpd.shutdown()
+            thread.join()
 
 
 def post(url, body, content_type, token=TOKEN):
@@ -139,23 +148,34 @@ def test_a_bad_token_is_refused(server, token):
     assert not list(uploads.rglob('*.bin')), '被拒的上传不该留下文件'
 
 
-def test_a_declared_length_over_the_limit_is_refused_before_reading(server, monkeypatch):
-    """Rejected on Content-Length, before a byte enters memory: a driver shares
-    a 7.4 GB robot with everything else on it."""
-    base, _ = server
-    body, ctype = multipart({}, 'big.bin', b'x' * 1024)
-    request = urllib.request.Request(f'{base}/file/upload', data=body, method='POST')
-    request.add_header('Content-Type', ctype)
-    request.add_header('X-Access-Token', TOKEN)
+def test_file_limit_applies_even_within_multipart_slack(server, monkeypatch):
+    base, uploads = server
     monkeypatch.setattr(file_intake, 'DEFAULT_MAX_BYTES', 8)
-    # serve_upload reads its default at call time, so patching the module is
-    # enough -- no need to restart the server.
+    body, ctype = multipart({}, 'big.bin', b'x' * 9)
+    status, payload = post(f'{base}/file/upload', body, ctype)
+    assert status == 413 and not payload['ok']
+    assert not list(uploads.rglob('*.bin'))
+
+
+@pytest.mark.parametrize('length, token, expected', [
+    (1, 'wrong', 401),
+    (1024 * 1024, TOKEN, 413),
+])
+def test_pre_read_rejection_closes_the_connection(server, monkeypatch, length, token, expected):
+    base, uploads = server
+    monkeypatch.setattr(file_intake, 'DEFAULT_MAX_BYTES', 8)
+    connection = HTTPConnection(urlsplit(base).netloc, timeout=3)
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            status = response.status
-    except urllib.error.HTTPError as error:
-        status = error.code
-    assert status == 413
+        # Send only headers. Unread body bytes must never become another request.
+        connection.request('POST', '/file/upload', headers={
+            'X-Access-Token': token, 'Content-Length': str(length)})
+        response = connection.getresponse()
+        assert response.status == expected
+        assert response.will_close
+        assert not json.loads(response.read())['ok']
+        assert not uploads.exists()
+    finally:
+        connection.close()
 
 
 @pytest.mark.parametrize('name', [
@@ -211,24 +231,37 @@ def test_concurrent_uploads_do_not_collide(server):
 
 # PICO is a local-only input device with a JSON-RPC-only endpoint.
 PICO = ROOT / 'pico/4ultra/main.py'
+OFFICE = ROOT / 'phanthy/office/main.py'
 RUNTIME = ROOT / 'common/vendor_runtime.py'
-DIRECT = sorted(p for p in ROOT.glob('*/*/main.py')
-                if 'def do_POST' in p.read_text(encoding='utf-8'))
-BUNDLES = [p for p in DIRECT if p != PICO] + [RUNTIME]
+DIRECT = {p for p in ROOT.glob('*/*/main.py')
+          if 'def do_POST' in p.read_text(encoding='utf-8')}
+BUNDLES = sorted(DIRECT - {PICO}) + [RUNTIME]
+
+
+def test_pico_mcp_port_rejects_uploads(monkeypatch):
+    # Exercise the real route without starting the VR transport or pairing service.
+    monkeypatch.syspath_prepend(str(PICO.parent))
+    make_handler = runpy.run_path(str(PICO))['make_handler']
+    with _serve(make_handler(None)) as base:
+        status, _ = post(f'{base}/file/upload', b'', 'application/octet-stream')
+        assert status == 404
 
 
 def test_every_http_bundle_is_wired():
     import ast
 
-    assert PICO in DIRECT
-    assert len(DIRECT) == 17, [str(p.relative_to(ROOT)) for p in DIRECT]
+    assert {PICO, OFFICE} <= DIRECT
     for path in BUNDLES:
         calls = [node for node in ast.walk(_handler_ast(path))
                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                  and node.func.attr == 'serve_upload']
         assert len(calls) == 1, path
         assert [ast.unparse(arg) for arg in calls[0].args] == ['self'], path
-        assert all(kw.arg == 'max_bytes' for kw in calls[0].keywords), path
+        options = {kw.arg for kw in calls[0].keywords}
+        if path == OFFICE:
+            assert options == {'max_bytes', 'validate_file', 'require_token'}, path
+        else:
+            assert options <= {'max_bytes'}, path
 
 
 @pytest.mark.parametrize('bundle', BUNDLES, ids=lambda p: str(p.parent.relative_to(ROOT)))

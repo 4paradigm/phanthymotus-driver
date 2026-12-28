@@ -78,6 +78,7 @@ import re
 import shutil
 import time
 import unicodedata
+from typing import Callable
 
 log = logging.getLogger(__name__)
 
@@ -159,22 +160,13 @@ def safe_subdir(subdir: str) -> str:
 # and the DDS profile, no ACCESS_TOKEN, and it mounts `dds-local.xml` as a single
 # file rather than the directory holding `.env`.
 #
-# So this endpoint is gated by *reachability*, not by a secret: it binds the same
-# host-network port the MCP server already serves `tools/call` on, and anything
-# that can reach it can already drive the plugin. The token check is here so that
-# a deployment which does distribute one gets enforcement for free, and so the
-# check is not something to remember to add later.
+# Services may require a configured token for untrusted callers. The default
+# still permits uploads without a token when none is configured.
 _ENV_CANDIDATES = ("/opt/phanthy-motus/.env", "/work/.env")
 
 
 def access_token() -> str:
-    """ACCESS_TOKEN for this service, or "" when it has none.
-
-    Empty disables the check, which mirrors agent-core's own behaviour
-    (`auth.init()` prints "authentication disabled" and lets everything
-    through). A dev deployment therefore works untouched, and one that sets the
-    variable on the perception container enforces it on both ends automatically.
-    """
+    """Return the configured token or an empty string. The caller sets policy."""
     from os import environ
     direct = environ.get("ACCESS_TOKEN", "").strip()
     if direct:
@@ -191,17 +183,12 @@ def access_token() -> str:
     return ""
 
 
-def check_token(provided: str | None, expected: str | None) -> None:
-    """Compare an access token in constant time.
-
-    A write-anything endpoint on a host-network container is worth gating even
-    though `tools/call` next to it is not: MCP calls are bounded by the tool
-    schema, an upload is bounded only by the disk. When the service has no token
-    configured this is a no-op, so a development deployment still works.
-    """
-    if not expected:
+def check_token(provided: str | None, expected: str | None, *, required: bool = False) -> None:
+    """An unconfigured token is allowed only when the caller makes it optional."""
+    if not expected and not required:
         return
-    if not provided or not hmac.compare_digest(str(provided), str(expected)):
+    if not (expected and provided and provided.isascii() and expected.isascii()
+            and hmac.compare_digest(provided, expected)):
         raise IntakeError("invalid or missing access token", status=401)
 
 
@@ -343,6 +330,7 @@ def handle_upload(
     provided_token: str | None = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
     retention_days: int = DEFAULT_RETENTION_DAYS,
+    validate_file: Callable[[str, io.BytesIO], None] | None = None,
 ) -> tuple[int, dict]:
     """Whole endpoint: auth, parse, store, prune. Returns `(status, payload)`.
 
@@ -353,6 +341,12 @@ def handle_upload(
     try:
         check_token(provided_token, token)
         filename, stream, fields = parse_multipart(headers, body)
+        # A driver may reject content before creating any persistent file.
+        # The callback raises IntakeError with the desired HTTP status; rewind
+        # after validation so storage receives the complete original bytes.
+        if validate_file is not None:
+            validate_file(filename, stream)
+            stream.seek(0)
         result = store_stream(
             stream, filename, base_dir,
             max_bytes=max_bytes, subdir=fields.get("subdir", ""),
@@ -398,6 +392,9 @@ def serve_upload(
     base_dir: str | None = None,
     max_bytes: int | None = None,
     retention_days: int | None = None,
+    validate_file: Callable[[str, io.BytesIO], None] | None = None,
+    *,
+    require_token: bool = False,
 ) -> bool:
     """Answer `POST /file/upload` on a bare `ThreadingHTTPServer` handler.
 
@@ -431,26 +428,30 @@ def serve_upload(
         length = int(handler.headers.get("Content-Length", 0) or 0)
     except ValueError:
         length = -1
-    if length <= 0 or length > max_bytes + _MULTIPART_SLACK:
-        # Reject on the declared length before reading a byte: the body is read
-        # into memory here, and a driver shares a 7.4 GB robot with everything
-        # else on it.
-        status, payload = 413, {"ok": False, "error": f"upload must be 1..{max_bytes} bytes"}
+    try:
+        if length <= 0 or length > max_bytes + _MULTIPART_SLACK:
+            raise IntakeError(f"upload must be 1..{max_bytes} bytes", status=413)
+        check_token(handler.headers.get("X-Access-Token"), access_token(), required=require_token)
+    except IntakeError as error:
+        # Leave the body unread and close so it cannot be parsed as another request.
+        handler.close_connection = True
+        status, payload = error.status, {"ok": False, "error": error.message}
     else:
         status, payload = handle_upload(
             handler.headers,
             handler.rfile.read(length),
             base_dir,
-            token=access_token(),
-            provided_token=handler.headers.get("X-Access-Token"),
             max_bytes=max_bytes,
             retention_days=retention_days,
+            validate_file=validate_file,
         )
 
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(body)))
+    if getattr(handler, "close_connection", False):
+        handler.send_header("Connection", "close")
     handler.end_headers()
     try:
         handler.wfile.write(body)
