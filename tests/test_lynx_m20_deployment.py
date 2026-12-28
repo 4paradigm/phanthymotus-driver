@@ -134,7 +134,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
         }
-        for variant in ("standard", "pro"):
+        for variant, enabled in (("standard", False), ("pro", False), ("standard", True), ("pro", True)):
+            config["scan_deskew"]["enabled"] = enabled
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
@@ -147,6 +148,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
                         extra = {"odometry", "navigation"} if variant == "pro" else set()
+                        if enabled and variant == "pro":
+                            extra.add("scan_deskew")
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
@@ -163,6 +166,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
                             for card in cards:
                                 name = card["name"]
                                 with self.subTest(card=name):
+                                    if name == "scan_deskew":
+                                        self.assertEqual(f"{base}/scan_deskew/cloud", card["topic_out"][0]["topic"])
+                                        self.assertEqual("blocked", bundle.dispatch(name, {"action": "start"})["state"])
+                                        continue
                                     if name == "model":
                                         self.assertIn("urdf", bundle.dispatch(name, {}))
                                         continue
