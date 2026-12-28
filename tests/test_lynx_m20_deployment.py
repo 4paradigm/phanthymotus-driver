@@ -189,7 +189,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                         if name in ("joints", "imu"):
                                             self.assertEqual(card["topic_out"], reply["topic_out"])
                             safe_stop.assert_called_once_with(reason="command")
-                        native.request.assert_not_called()
+                        self.assertTrue(native.request.call_count)
+                        self.assertTrue(all(call.args[:2] == (1101, 7)
+                                            for call in native.request.call_args_list))
                         native.close.assert_not_called()
                         core.destroy_node.assert_not_called()
                         robot.destroy_node.assert_not_called()

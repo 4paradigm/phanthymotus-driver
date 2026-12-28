@@ -45,9 +45,13 @@ class HibernateCardTests(unittest.TestCase):
         self.native.read_report.return_value = reply({"ControlUsageMode": 0})
         self.motion = {"state": 4, "age_s": 0.1, "vel_x": 0.0, "vel_y": 0.0, "vel_yaw": 0.0}
         self.nodes = Mock(native=self.native, is_pro=False,
-                          chassis_command_lock=threading.Lock(), sleep_interlock=False)
+                          chassis_command_lock=threading.Lock(), sleep_interlock=False,
+                          sleep_state_known=True)
         self.nodes.run_motion.side_effect = lambda *args, **kwargs: device.M20Nodes.run_motion(
             self.nodes, *args, **kwargs,
+        )
+        self.nodes.refresh_sleep_interlock.side_effect = lambda: device.M20Nodes.refresh_sleep_interlock(
+            self.nodes,
         )
         self.nodes.motion_active.return_value = False
         self.nodes.motion_summary.side_effect = lambda: self.motion.copy()
@@ -181,7 +185,11 @@ class HibernateCardTests(unittest.TestCase):
             TimeoutError(),
         ):
             with self.subTest(status=bad_status):
-                self.native.request.side_effect = [reply({"ErrorCode": 0}), bad_status]
+                self.native.request.side_effect = [
+                    reply({"ErrorCode": 0}), bad_status,
+                    reply({"Code": "0x0000", "Sleep": True}),
+                    reply({"Code": "0x0000", "Sleep": True}),
+                ]
                 self.assertFalse(self.call("wake")["physical_state_confirmed"])
                 self.assertEqual("sleep_not_cleared", motion.dispatch("axis", {})["reason"])
                 self.assertEqual("sleep_not_cleared", nav.dispatch("goal", goal)["reason"])
@@ -262,7 +270,7 @@ class HibernateCardTests(unittest.TestCase):
               patch.object(time, "sleep", side_effect=advance)):
             started = clock[0]
             result = self.call("wake")
-        self.assertEqual(5.0, clock[0] - started)
+        self.assertEqual(2.0, clock[0] - started)
         self.assertTrue(result["confirmation_timed_out"])
         self.assertEqual(("unconfirmed", "sleep_state_mismatch"), (result["state"], result["reason"]))
         self.assertFalse(result["physical_state_confirmed"])
@@ -276,6 +284,20 @@ class HibernateCardTests(unittest.TestCase):
         self.assertFalse(result["physical_state_confirmed"])
         self.assertFalse(self.nodes.sleep_interlock)
         self.assertEqual("moved", self.nodes.run_motion(lambda: "moved"))
+
+    def test_first_base_command_rederives_sleep_state_after_restart(self):
+        self.nodes.sleep_state_known = False
+        self.native.request.return_value = reply({"Code": "0x0000", "Sleep": False})
+        self.assertEqual("moved", self.nodes.run_motion(lambda: "moved"))
+        self.native.request.assert_called_once_with(1101, 7, None)
+
+        self.native.request.reset_mock()
+        self.nodes.sleep_state_known = False
+        self.native.request.return_value = reply({"Code": "0x0000", "Sleep": True})
+        blocked = self.nodes.run_motion(lambda: "moved")
+        self.assertEqual("sleep_not_cleared", blocked["reason"])
+        self.assertTrue(self.nodes.sleep_interlock)
+        self.native.request.assert_called_once_with(1101, 7, None)
 
     def test_ros_stand_transition_starts_after_releasing_the_interlock(self):
         self.nodes.motion_summary.return_value = {"state": 1}
@@ -301,7 +323,11 @@ class HibernateCardTests(unittest.TestCase):
         charging = device.M20ChargePlugin(self.nodes)
         for action in ("start_charging", "stop_charging"):
             self.assertEqual("sleep_not_cleared", charging.dispatch(action, {})["reason"])
-        self.native.request.assert_not_called()
+        self.assertEqual([
+            call(1101, 7, None),
+            call(1101, 7, None),
+        ], self.native.request.call_args_list)
+        self.native.request.reset_mock()
         charging.dispatch("reset", {})
         self.native.request.assert_called_once_with(2, 24, {"Charge": 2})
         self.assertTrue(self.nodes.sleep_interlock)

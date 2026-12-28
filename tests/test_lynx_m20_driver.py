@@ -56,6 +56,7 @@ class FakeNodes:
         self.native = FakeNative()
         self.chassis_command_lock = threading.Lock()
         self.sleep_interlock = False
+        self.sleep_state_known = True
         self.last_velocity = None
         self.motion_event_topic = "/host/lynx_m20/motion_events"
         self.events = []
@@ -88,6 +89,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes._motion_shutdown = False
         nodes.chassis_command_lock = threading.Lock()
         nodes.sleep_interlock = False
+        nodes.sleep_state_known = True
         nodes._active_motion = None
         nodes.events = []
         nodes.nav_frames = []

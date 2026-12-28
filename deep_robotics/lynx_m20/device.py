@@ -137,6 +137,7 @@ class M20Nodes:
         self._motion_shutdown = False
         self.chassis_command_lock = threading.Lock()
         self.sleep_interlock = False
+        self.sleep_state_known = False
         self.motion_event_topic = f"/{namespace}/lynx_m20/motion_events"
         self.motion_event_pub = self.core.create_publisher(String, self.motion_event_topic, 50)
         self._motion_event_seq = 0
@@ -511,12 +512,29 @@ class M20Nodes:
         if not self.chassis_command_lock.acquire(blocking=False):
             return {"state": "precondition_failed", "reason": "chassis_busy", "message": "The chassis is busy."}
         try:
+            if not allow_while_asleep and (not self.sleep_state_known or self.sleep_interlock):
+                self.refresh_sleep_interlock()
             if self.sleep_interlock and not allow_while_asleep:
+                if hasattr(self, "publish_motion_event"):
+                    self.publish_motion_event("motion_command_blocked", reason="sleep_not_cleared")
                 return {"state": "precondition_failed", "reason": "sleep_not_cleared",
                         "message": "Wake the robot and wait for confirmation first."}
             return command(*args)
         finally:
             self.chassis_command_lock.release()
+
+    def refresh_sleep_interlock(self):
+        result = _send_native_command(self.native, 1101, 7)
+        items = _status_items(result)
+        code = items.get("Code", 0)
+        sleep = items.get("Sleep")
+        if code not in (0, "0", "0x0000"):
+            return False
+        if type(sleep) is bool or (type(sleep) is int and sleep in (0, 1)):
+            self.sleep_state_known = True
+            self.sleep_interlock = bool(sleep)
+            return True
+        return False
 
     def snapshot(self):
         errors = self.core.errors()
@@ -906,7 +924,7 @@ def _reported_mode(report: dict) -> str | None:
 
 
 class M20HibernatePlugin:
-    CONFIRM_WAIT_S = 5.0  # Bounded retry window chosen for the synchronous MCP action.
+    CONFIRM_WAIT_S = 2.0  # Bounded retry window chosen for the synchronous MCP action.
     POLL_INTERVAL_S = 0.25
 
     def __init__(self, nodes):
@@ -1034,6 +1052,8 @@ class M20HibernatePlugin:
                 break
 
         if observed is sleep:
+            self.nodes.sleep_state_known = True
+            self.nodes.sleep_interlock = sleep
             if not sleep:
                 self._woke_at = time.monotonic()
                 self.nodes.sleep_interlock = False

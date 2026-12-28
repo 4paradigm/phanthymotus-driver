@@ -8,6 +8,9 @@ normal or assist mode.
 
 Matching readback returns `state: success`. Errors include `reason` and `message`.
 Hibernation readiness failures also list the conditions in `sleep_blockers`.
+The synchronous retry window is 2 seconds. A base command re-reads
+`1101/7` after startup or while the sleep interlock is set, and releases the
+interlock only after observing `Sleep: 0`.
 
 ## Hardware result
 
