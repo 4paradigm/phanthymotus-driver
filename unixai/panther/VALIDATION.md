@@ -309,19 +309,68 @@ pose `yaw=-0.01 deg, pitch=-0.01 deg`). Verified physical polarities:
 | 2 (yaw right + 300 ms WD hold) | `wz=-0.30 rad/s` (`17.19 deg/s`) | `0.57 s` / `-9.68 deg` | `16.98 deg/s` | `2.44` / `3.12 deg` | `0.00 deg` | `1.00 s` / `1.24 deg` | `110 ms` | `-0.00 deg` (`0.01 deg`) |
 | 3 (pitch down + 1.5 s gravity hold) | `wy=+0.15 rad/s` (`8.59 deg/s`) | `0.96 s` / `+7.96 deg` | `8.29 deg/s` | `1.19` / `1.61 deg` | `0.00 deg` | `1.47 s` / `0.68 deg` | `105 ms` | `+0.00 deg` (`0.00 deg`) |
 
-### Configuration & remaining acceptance scope
+### Built PR-image end-to-end verification (2026-12-28, commit `8248cf86`)
+- **Host & image**: Beijing 3F UniX AI Panther Pro (`t-desktop`,
+  `10.100.129.74`), image
+  `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/unixai/panther:release.261228.8248cf8`
+  (`sha256:7b550049562791447d28ba9ae5f2956f4f20be79d4cfeae738c511fc95a6d33c`),
+  launched via `run-pr-image.sh` (`GET /health` →
+  `{"state": "running", "driver": "unixai-panther-driver"}`).
+- **Method**: Exercised live over HTTP MCP (`http://127.0.0.1:15792/mcp`),
+  FastDDS domain-42 `/actucore/navi/head_cmd` (`qos_profile_sensor_data`), and
+  independent domain-0 `/joint_states` monitoring (start pose
+  `yaw=+0.00 deg, pitch=-0.00 deg`). All 8 cases passed:
+  1. **Schema & idle**: `head_servo` registered in `tools/list`
+     (`control/head_velocity -> /actucore/navi/head_cmd`, `x-resource: head`,
+     `max_wy=max_wz=0.30 rad/s`, `max_hz=expected_hz=10.0 Hz`,
+     `watchdog_ms=300`, `max_obs_age_ms=500`); initial `info` →
+     `state=idle, dry_run=False, reserved=False, stop_confirmed=True`.
+  2. **Lifecycle & config guard**: `start` matched FastDDS domain-42
+     subscriber (`subs=1`); `config(dry_run=True)` refused while armed
+     (`pause/stop and confirm hold before configuration`); `pause` confirmed
+     (`state=paused, stop_confirmed=True`); `config` toggled `dry_run`
+     `True -> False`; `resume` armed (`state=ready, reserved=True`).
+  3. **Invalid rejection + yaw left (`wz=+0.20 rad/s`) + explicit zero hold**:
+     rejected 2 invalid frames (`rejected=2, applied=0`, including stale
+     observation `653.48 ms > 500 ms`); live stream entered `running`
+     (`mid_applied=5`), slewed yaw `+0.00 -> +8.46 deg` (peak `+9.35 deg`,
+     pitch drift `+0.00 deg`), explicit zero held with `0.02 deg` tail span
+     and `stop_confirmed=True`.
+  4. **Yaw right (`wz=-0.25 rad/s`) + 300 ms watchdog silence hold**: silence
+     triggered watchdog hold (`holds 3 -> 7`), slewed yaw `+8.46 -> -0.85 deg`
+     (pitch drift `-0.00 deg`), post-watchdog hold tail span `0.00 deg`,
+     `state=ready, stop_confirmed=True`.
+  5. **Pitch down (`wy=+0.15 rad/s`) + explicit zero hold**: slewed pitch
+     `-0.00 -> +5.53 deg` (yaw drift `+0.00 deg`), gravity-loaded hold tail
+     span `0.01 deg`, `stop_confirmed=True`.
+  6. **Handover `head_servo -> head home`**: calling `head(home)` while armed
+     automatically paused `head_servo`
+     (`state=paused, reserved=False, stop_confirmed=True`) and homed head to
+     `(-0.15, +0.68) deg`.
+  7. **Handover `head_servo <-> head_gesture nod`**: calling
+     `head_gesture(nod, 10 deg, 1 cycle, low)` while armed paused `head_servo`
+     (`state=paused, stop_confirmed=True`); `head_servo(resume)` mid-gesture
+     was refused (`explicit head motion is still active; call stop first`);
+     after gesture completed, `head_servo(resume)` succeeded (`ready`) and
+     `head_servo(stop)` returned `idle` (`reserved=False, stop_confirmed=True`).
+  8. **Sibling regression & logs**: `head=ready`, `head_gesture=ready`,
+     `base_servo={state: idle, stop_confirmed: True}`, final pose
+     `(+0.00, +0.11) deg`. `docker logs` showed clean startup
+     (`HeadServoPlugin started`, MCP registered at `:15792/mcp`), only the two
+     throttled resume log lines (`explicit resume`, `watchdog hold`), and zero
+     tracebacks or errors.
+
+### Configuration & remaining scope
 - Shipped `config.yaml` enables `head_servo` in live mode (`enabled: true`,
-  `dry_run: false`) capped at the measured `0.30 rad/s` ceiling on both axes.
+  `dry_run: false`) capped at the hardware-validated `0.30 rad/s` ceiling on
+  both axes.
 - `MAX_OBS_AGE_MS = 500 ms` is shared with `base_servo` and matches ActuCore
   Navi's `500 ms` observation gate (`actucore/config.yaml`), because
   `adopt_head_limits` (`4paradigm/phanthymotus#476`) only adopts velocity
   limits and does not override `max_obs_age_ms` from the head descriptor.
-  End-to-end ActuCore Navi port-2 pairing and head-specific observation-age
-  tuning remain to be verified once the target host runs a
-  post-`4paradigm/phanthymotus#476` `actucore`/`agent-core` stack.
-- `head_servo_publish(..., moving=False)` now checks that
+- `head_servo_publish(..., moving=False)` checks that
   `head_forward_position_controller` is fresh and `active` before reporting
   `stop_confirmed=True`.
-- Final PR-image MCP/Canvas lifecycle checks (`start`/`pause`/`resume`/`stop`)
-  and `head`/`head_gesture` handover tests remain to be captured on the built
-  PR image during on-site acceptance.
+- End-to-end live ActuCore Navi port-2 pairing (replacing the domain-42
+  acceptance publisher) remains gated on upgrading the host's
+  `actucore`/`agent-core` stack past `4paradigm/phanthymotus#476`.
