@@ -87,7 +87,17 @@ def analyze(path):
     blocks = samples[:frames // WINDOW * WINDOW].reshape(-1, WINDOW, channels)
     centered = blocks - blocks.mean(axis=1, keepdims=True)
     active = blocks.std(axis=1) >= 10
-    fft = np.fft.rfft(centered * np.hanning(WINDOW)[None, :, None], n=2 * WINDOW, axis=1)
+    window = np.hanning(WINDOW)
+    fft = np.fft.rfft(centered * window[None, :, None], n=2 * WINDOW, axis=1)
+    # PHAT gives a weak bin the same weight as speech. Exclude fan tones,
+    # quiet passbands and spectral leakage before normalizing the cross-power.
+    freq = np.fft.rfftfreq(2 * WINDOW, 1 / RATE)
+    fft[:, (freq < 300) | (freq > 5500)] = 0
+    mag = np.abs(fft)
+    band_rms = np.sqrt(np.sum(mag ** 2, axis=1) / (WINDOW * np.sum(window ** 2)))
+    fft[mag <= mag.max(axis=1, keepdims=True) * 0.01] = 0
+    fft *= (band_rms >= 10)[:, None, :]
+    offsets = np.arange(-MAX_LAG, MAX_LAG + 1)
     pairs = []
     for i, j in itertools.combinations(range(channels), 2):
         a, b = samples[:, i], samples[:, j]
@@ -97,20 +107,31 @@ def analyze(path):
         # Positive lag means j arrives later than i. Report frame support and
         # dispersion; never interpret a zero-energy or copied track as a delay.
         lags = []
+        negative = 0
         if not duplicate and usable.any():
             cross = fft[usable, :, j] * fft[usable, :, i].conj()
             gcc = np.fft.irfft(cross / np.maximum(np.abs(cross), 1e-12), axis=1)
-            local = gcc[:, np.arange(-MAX_LAG, MAX_LAG + 1)]
-            peaks = np.argmax(local, axis=1)
-            strong = (local.max(axis=1) >= 0.12) & (peaks > 0) & (peaks < 2 * MAX_LAG)
+            local = gcc[:, offsets]
+            # An inverted channel produces a negative main peak. Its sign
+            # describes polarity, not which microphone heard the sound first.
+            magnitude = np.abs(local)
+            peaks = np.argmax(magnitude, axis=1)
+            main = magnitude.max(axis=1)
+            outside = np.abs(offsets - offsets[peaks, None]) > 2
+            rival = np.max(magnitude * outside, axis=1)
+            strong = ((main >= 0.12) & (rival <= 0.8 * main)
+                      & (peaks > 0) & (peaks < 2 * MAX_LAG))
             # Same three-point interpolation as BUMI for sub-sample delays.
             k = peaks[strong]
-            left, middle, right = (local[strong, k + offset] for offset in (-1, 0, 1))
+            sign = np.sign(local[strong, k])
+            negative = int(np.sum(sign < 0))
+            left, middle, right = (sign * local[strong, k + offset] for offset in (-1, 0, 1))
             curvature = np.maximum(2 * middle - left - right, 1e-12)
             lags = k - MAX_LAG + 0.5 * (right - left) / curvature
         pairs.append({"pair": [i + 1, j + 1], "identical": bool(np.array_equal(a, b)),
                       "possible_copy": duplicate, "correlation": corr,
                       "active_windows": int(usable.sum()), "strong_windows": len(lags),
+                      "negative_peak_windows": negative,
                       "median_lag_samples": round(float(np.median(lags)), 3) if len(lags) else None,
                       "lag_std_samples": round(float(np.std(lags)), 3) if len(lags) else None})
     return {"wav": str(path), "rate": rate, "frames": frames, "channels": levels, "pairs": pairs,

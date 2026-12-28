@@ -1,8 +1,8 @@
 """Calibrated S10 array DOA. Adapted from noetix/bumi/sound_direction.py.
 
-No geometry assumptions. A signature is the three delays relative to the
-first selected microphone, in samples. Both calibration and live capture
-use the same channel selection and GCC-PHAT implementation.
+No geometry assumptions. A signature contains delays relative to the first
+selected microphone, in samples. Both calibration and live capture use the
+same channel selection and GCC-PHAT implementation.
 """
 
 import math
@@ -15,6 +15,7 @@ FRAME = 512
 FRAME_US = FRAME * 1_000_000 // RATE
 WINDOW = 2 * FRAME
 MAX_LAG = 24  # +/- 1.5 ms, as on Bumi
+MAX_CLOSURE_ERROR = 0.5  # samples, across the three edges of a microphone triangle
 CONVENTION = "robot_front_0_left_positive_ccw"
 _HANN = np.hanning(WINDOW)[:, None]
 _FREQ = np.fft.rfftfreq(2 * WINDOW, 1 / RATE)
@@ -25,10 +26,10 @@ _GATE_BAND = _BAND[::2]
 def channel_indices(mapping, channels):
     """The field report and calibration use one-based CH numbers."""
     if not (type(channels) is int and 4 <= channels <= 8
-            and isinstance(mapping, list) and len(mapping) == 4
+            and isinstance(mapping, list) and len(mapping) in (3, 4)
             and all(type(ch) is int and 1 <= ch <= channels for ch in mapping)
-            and len(set(mapping)) == 4):
-        raise ValueError("Select four distinct native microphone channels")
+            and len(set(mapping)) == len(mapping)):
+        raise ValueError("Select three or four distinct native microphone channels")
     return [ch - 1 for ch in mapping]
 
 
@@ -40,12 +41,14 @@ def validate_calibration(data, device, channels):
     indices = channel_indices(data.get("mic_channels"), channels)
     for axis in ("front", "right"):
         values = data.get(axis)
-        if not (isinstance(values, list) and len(values) == 3
+        if not (isinstance(values, list) and len(values) == len(indices) - 1
                 and all(type(v) in (int, float) and abs(v) < MAX_LAG for v in values)):
             raise ValueError("Invalid delay signature")
     basis = np.column_stack((data["front"], data["right"])).astype(float)
     if np.min(np.linalg.norm(basis, axis=0)) < 0.5 or np.linalg.cond(basis) > 20:
         raise ValueError("Front and right delays cannot resolve two axes")
+    if len(indices) == 3 and np.linalg.svd(basis, compute_uv=False)[-1] < 0.5:
+        raise ValueError("Insufficient separation along the weaker axis")
     # Channels which are copies in both measurements do not supply a baseline.
     positions = np.vstack(([0, 0], basis))
     if any(np.linalg.norm(a - b) < 0.15 for i, a in enumerate(positions)
@@ -55,12 +58,18 @@ def validate_calibration(data, device, channels):
 
 
 def estimate_signature(samples):
-    """Estimate sub-sample delays on a single 64 ms, four-channel block."""
-    if samples.shape != (WINDOW, 4) or not np.isfinite(samples).all():
+    """Estimate sub-sample delays on one 64 ms block of selected microphones."""
+    if samples.shape not in ((WINDOW, 3), (WINDOW, 4)) or not np.isfinite(samples).all():
         return None
+    count = samples.shape[1]
     head = samples - samples.mean(axis=0)
-    if (np.min(head.std(axis=0)) < 10 or np.max(np.mean(np.abs(samples.astype(float)) >= 32767, axis=0)) > 0.01
-            or any(np.array_equal(head[:, i], head[:, j]) for i in range(4) for j in range(i))):
+    if (np.min(head.std(axis=0)) < 10
+            or np.max(np.mean(np.abs(samples.astype(float)) >= 32767, axis=0)) > 0.01):
+        return None
+    # Digital copies can differ by a gain, DC offset or polarity. A high
+    # correlation alone is expected for real microphones near broadside.
+    normalized = head / np.linalg.norm(head, axis=0)
+    if np.max(np.abs(np.triu(normalized.T @ normalized, k=1))) >= 0.999999:
         return None
     spectrum = np.fft.rfft(head * _HANN, n=2 * WINDOW, axis=0)
     # Ignore fan fundamentals and very weak bins. PHAT would otherwise give
@@ -68,23 +77,35 @@ def estimate_signature(samples):
     spectrum[~_BAND] = 0
     mag = np.abs(spectrum)
     useful = mag > mag.max(axis=0) * 0.01
-    cross = spectrum[:, 1:] * spectrum[:, :1].conj()
+    # Two delays alone exactly fit a 2x2 basis. Independently measure the
+    # third edge so a bad peak cannot pass on a zero projection residual.
+    ref, other = ([0, 0, 1], [1, 2, 2]) if count == 3 else ([0, 0, 0], [1, 2, 3])
+    cross = spectrum[:, other] * spectrum[:, ref].conj()
     phat = cross / np.maximum(np.abs(cross), 1e-12)
-    phat *= useful[:, 1:] & useful[:, :1]
+    phat *= useful[:, other] & useful[:, ref]
     gcc = np.fft.irfft(phat, axis=0)
     nearby = gcc[np.arange(-MAX_LAG, MAX_LAG + 1)]
     delays = []
+    polarity = 1
     for curve in nearby.T:
-        peak = int(np.argmax(curve))
+        # An inverted mic changes the GCC sign, not the acoustic delay.
+        # For three mics the product of the three pair signs must be +1.
+        scores = np.abs(curve) if count == 3 else curve
+        peak = int(np.argmax(scores))
+        if count == 3 and curve[peak] < 0:
+            polarity *= -1
+            curve = -curve
         if peak in (0, 2 * MAX_LAG) or curve[peak] < 0.12:
             return None
         # Reject competing peaks outside the main lobe (echo / two sources).
-        if np.max(curve[np.abs(np.arange(len(curve)) - peak) > 2]) > 0.8 * curve[peak]:
+        if np.max(scores[np.abs(np.arange(len(curve)) - peak) > 2]) > 0.8 * curve[peak]:
             return None
         left, mid, right = curve[peak - 1:peak + 2]
         offset = 0.5 * (right - left) / max(2 * mid - left - right, 1e-12)
         delays.append(float(peak + offset - MAX_LAG))
-    return np.array(delays)
+    if count == 3 and (polarity < 0 or abs(delays[0] + delays[2] - delays[1]) > MAX_CLOSURE_ERROR):
+        return None
+    return np.array(delays[:count - 1])
 
 
 def estimate_angle(signature, basis):

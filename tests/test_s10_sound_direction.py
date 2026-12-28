@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import yaml
+
 from deep_robotics.s10_pro import sound_direction as doa
 from deep_robotics.s10_pro.direction_card import STALE_S, S10SoundDirectionPlugin
 from deep_robotics.s10_pro.tools.calibrate_sound_direction import AXES, calibrate
@@ -140,6 +141,63 @@ def test_calibrate_with_polarity_check_and_remapped_channels(tmp_path):
         calibrate({**paths, "back": paths["front"]}, DEVICE, [4, 1, 2, 3])
     with pytest.raises(ValueError, match="insufficient"):
         calibrate(paths, DEVICE, [1, 2, 3, 6])
+
+
+def triangle(angle, seed=11):
+    """Simulate three mics, one inverted, a copy of CH3 and two quiet tracks."""
+    pcm = np.vstack((np.zeros((8 * doa.WINDOW, 6), dtype="<i2"), synthetic(angle, seed=seed)))
+    pcm[:, 1] *= -1
+    pcm[:, 3] = pcm[:, 2]
+    pcm[:, 4:] = 1
+    return pcm
+
+
+def test_three_verified_mics_in_six_channel_stream(tmp_path):
+    paths = {}
+    for axis, angle in AXES.items():
+        paths[axis] = tmp_path / (axis + ".wav")
+        with wave.open(str(paths[axis]), "wb") as out:
+            out.setparams((6, 2, 16000, 0, "NONE", ""))
+            out.writeframes(triangle(angle).tobytes())
+    with pytest.raises(ValueError, match="insufficient"):
+        calibrate(paths, DEVICE, [1, 2, 3, 4])
+    with pytest.raises(ValueError, match="insufficient"):
+        calibrate(paths, DEVICE, [1, 3, 4])
+    data = calibrate(paths, DEVICE, [1, 2, 3])
+    np.testing.assert_allclose(data["front"], [4, 0], atol=0.1)
+    np.testing.assert_allclose(data["right"], [0, 4], atol=0.1)
+    for angle in (0, 45, 90, 135, 180, -135, -90, -45):
+        events = stream(doa.Estimator(data, DEVICE, 6), triangle(angle, seed=42))
+        angles = [event["angle_deg"] for event in events if event["state"] == "fresh"]
+        assert len(angles) >= 8
+        assert all(abs((a - angle + 180) % 360 - 180) < 6 for a in angles)
+
+
+def test_triangle_requires_two_resolvable_axes_and_matching_delays():
+    cfg = {**CAL, "mic_channels": [1, 2, 3], "front": [2, 4], "right": [1, 2]}
+    for change in ({}, {"right": [1.3, 2]}, {"front": [4, 0, 4]}, {"mic_channels": [1, 2]}):
+        with pytest.raises(ValueError):
+            doa.Estimator({**cfg, **change}, DEVICE, 6)
+
+
+@pytest.mark.parametrize("peaks", [((2, 1), (4, 1), (-1, 1)), ((2, -1), (4, 1), (2, 1))])
+def test_triangle_rejects_inconsistent_delay_or_sign(monkeypatch, peaks):
+    curves = np.zeros((2 * doa.WINDOW, 3))
+    for pair, (lag, sign) in enumerate(peaks):
+        curves[lag, pair] = sign * 0.5
+    samples = synthetic(45)[:doa.WINDOW, :3]
+    monkeypatch.setattr(np.fft, "irfft", lambda *_a, **_kw: curves)
+    assert doa.estimate_signature(samples) is None
+
+
+def test_gain_adjusted_copies_and_single_tone_cannot_establish_direction():
+    x = np.random.default_rng(18).integers(-2000, 2000, doa.WINDOW)
+    delayed = np.roll(x, 4)
+    copies = np.column_stack((x, delayed, 2 * x + 20, -2 * delayed))
+    tone = np.sin(2 * np.pi * 1000 * np.arange(doa.WINDOW) / doa.RATE) * 6000
+    for count in (3, 4):
+        assert doa.estimate_signature(copies[:, :count]) is None
+        assert doa.estimate_signature(np.column_stack([np.roll(tone, n) for n in range(count)])) is None
 
 
 @pytest.fixture

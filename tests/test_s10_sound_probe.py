@@ -4,6 +4,7 @@ import wave
 
 import numpy as np
 import pytest
+
 from deep_robotics.s10_pro.tools import probe_sound_direction as probe
 
 
@@ -80,6 +81,41 @@ def test_explicit_raw_capture_and_offline_delay_report(alsa, tmp_path, monkeypat
     assert pairs[1, 4]["median_lag_samples"] is None
     assert pairs[1, 5]["strong_windows"] == 0
     assert pairs[5, 6]["correlation"] is None
+
+
+def _analyze_pair(tmp_path, first, second):
+    path = tmp_path / "pair.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((2, 2, probe.RATE, 0, "NONE", ""))
+        wav.writeframes(np.column_stack([first, second]).astype("<i2").tobytes())
+    return probe.analyze(path)["pairs"][0]
+
+
+@pytest.mark.parametrize("freq", [235, 1000, 6500])
+def test_single_tone_has_no_usable_delay(tmp_path, freq):
+    t = np.arange(probe.RATE) / probe.RATE
+    tone = 10000 * np.sin(2 * np.pi * freq * t)
+    pair = _analyze_pair(tmp_path, tone, np.roll(tone, 3))
+    assert pair["active_windows"] > 0
+    assert pair["strong_windows"] == 0
+    assert pair["median_lag_samples"] is None
+
+
+@pytest.mark.parametrize("lag", [-4, 3])
+def test_inverted_broadband_preserves_delay_sign(tmp_path, lag):
+    signal = np.random.default_rng(3).integers(-1000, 1000, probe.RATE)
+    fan = 9000 * np.sin(2 * np.pi * 235 * np.arange(probe.RATE) / probe.RATE)
+    pair = _analyze_pair(tmp_path, signal + fan, -np.roll(signal, lag) - fan)
+    assert pair["correlation"] < -0.9
+    assert pair["negative_peak_windows"] == pair["strong_windows"] == pair["active_windows"]
+    assert pair["median_lag_samples"] == pytest.approx(lag, abs=0.02)
+
+
+def test_competing_echoes_have_no_unique_delay(tmp_path):
+    signal = np.random.default_rng(4).integers(-1000, 1000, probe.RATE)
+    pair = _analyze_pair(tmp_path, signal, np.roll(signal, 7) - np.roll(signal, -7))
+    assert pair["active_windows"] > 0
+    assert pair["strong_windows"] == 0
 
 
 def test_bad_capture_size_leaves_no_file(alsa, tmp_path, monkeypatch):

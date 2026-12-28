@@ -16,7 +16,7 @@ charging and navigation.
 | `loco_servo` | `control/velocity` (`motus.control/1`, twist) | bounded continuous velocity commands to the native S10 TCP controller; dry-run by default |
 | Odom | `/MOTION_INFO`, optional LIO and the existing body IMU feed | `state/odom` with measured body velocities, followed by a `data/json` motion snapshot |
 | `mic` | AOS ALSA capture device, local or SSH-forwarded | `/{namespace}/mic/audio`, `audio/pcm-16k` (`audio_msgs/msg/AudioChunk`), for the Perception ASR card |
-| `sound_direction` | The same capture, with four verified microphone channels and per-device calibration | `/{namespace}/sound_direction`, `sensor/sound-direction` (`std_msgs/msg/String`), for ASR wake direction |
+| `sound_direction` | The same capture, with three or four verified microphone channels and per-device calibration | `/{namespace}/sound_direction`, `sensor/sound-direction` (`std_msgs/msg/String`), for ASR wake direction |
 | `speaker` | connected `audio/pcm-16k` input topic | plays TTS PCM on the AOS ALSA playback device, locally or over SSH |
 
 The microphone captures mono S16LE at 16 kHz in 32 ms frames and publishes
@@ -76,15 +76,25 @@ python3 tools/probe_sound_direction.py --analyze front.wav
 Use an initial 0.5–1 s of background, followed by one speaker at a fixed
 distance. Repeat at right, back and left with separate WAV files. Compare
 levels, copies and delay changes across directions. Rule out reference and
-processed channels. Use four synchronous microphones with reproducible
-direction-dependent delays. A linear, cloned, ambiguous or unverified array
-is insufficient. Keep recordings private and outside the repository.
+processed channels. Select three or four distinct synchronous microphones
+with reproducible delays that resolve both axes. A copy contributes no
+additional baseline. If two tracks match, exclude the duplicate and verify
+the remaining tracks in all four directions before calibration. Keep
+recordings private and outside the repository.
 
 ```bash
 python3 tools/calibrate_sound_direction.py --device hw:CARD=Speaker,DEV=0 --mic-channels 1 2 3 4 \
     --front front.wav --right right.wav --back back.wav --left left.wav \
     --output sound_direction_calibration.json
 ```
+
+For three verified microphones, pass only their three one-based numbers to
+`--mic-channels`. Keep the full native channel count for capture. The three-mic
+estimator checks all three pairs. The delay from the first to the third must
+match the sum of the two intermediate delays within half a sample, and the
+three peak polarities must be consistent. A negative peak alone does not
+identify a microphone or a direction. The offline analyzer reports the
+number of such peaks in `negative_peak_windows`.
 
 The offline tools require NumPy for analysis and calibration. The calibration
 tool fits front/right delay signatures, then checks all four labels including

@@ -90,8 +90,8 @@ def main():
     for name in AXES:
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--device", required=True, help="Exact native hw: device used for capture")
-    parser.add_argument("--mic-channels", type=int, nargs=4, required=True,
-                        help="Verified microphone numbers, one-based, in fixed order")
+    parser.add_argument("--mic-channels", type=int, nargs="+", required=True,
+                        help="Three or four verified microphone numbers, one-based, in fixed order")
     parser.add_argument("--output", type=Path, required=True, help="New local JSON path")
     args = parser.parse_args()
     try:
