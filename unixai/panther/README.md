@@ -450,9 +450,11 @@ intersection of the bundled vendor URDF (`resource/panther.urdf`) and live
 `/robot_description` limits before controller switching begins, right-arm poses
 are mirrored from left-arm definitions with `ARM_MIRROR_SIGNS`, and segment
 average joint speed stays within `arm_control.max_speed_deg_s` (`30 deg/s`;
-`low=0.4x / 12 deg/s` default, `medium=0.7x / 21 deg/s`, `high=1.0x / 30 deg/s`,
-matching `arm_control`'s single-point `FollowJointTrajectory` timing semantics,
-with `reset` always enforced `low`). It shares `device._arm_lock` and
+`low=0.4x / 12 deg/s` default, `medium=0.7x / 21 deg/s`, matching
+`arm_control`'s single-point `FollowJointTrajectory` timing semantics, with
+`reset` always enforced `low`; single-arm gestures `wave`/`raise`/`handshake`
+accept `left`/`right`, while `welcome` and `reset` also support mirrored `both`;
+peak `hold_s` is bounded to `[0.5, 2.0] s`). It shares `device._arm_lock` and
 `device._arm_active` for bidirectional arbitration with `arm_control`,
 `teleop_control`, and `panther_teaching`, restores
 `dual_arm_forward_position_controller` on exit, and gates ACP completion behind

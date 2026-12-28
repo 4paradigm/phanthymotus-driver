@@ -326,6 +326,60 @@ class PantherArmGestureSchemaAndPlanningTest(unittest.TestCase):
         )
         self.assertNotIn("arm_gesture", {p.name for p in built})
 
+    def test_build_plugins_falls_back_on_misconfigured_arm_control_config(self):
+        class FakeDevice:
+            topics = {}
+
+            def schema_joint_limits_deg(self):
+                return _bundled_limits_deg()
+
+            def __getattr__(self, _name):
+                return lambda *_args, **_kwargs: None
+
+        bad_cases = (
+            ("missing_home_pose", {"enabled": True, "max_duration_s": 20.0, "max_speed_deg_s": 30.0}),
+            (
+                "non_positive_speed",
+                {
+                    "enabled": True,
+                    "max_duration_s": 20.0,
+                    "max_speed_deg_s": 0.0,
+                    "home_pose_deg": {name: 0.0 for name in (*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS)},
+                },
+            ),
+            (
+                "incomplete_home_pose",
+                {
+                    "enabled": True,
+                    "max_duration_s": 20.0,
+                    "max_speed_deg_s": 30.0,
+                    "home_pose_deg": {"joint_la0": 0.0},
+                },
+            ),
+            (
+                "nan_speed",
+                {
+                    "enabled": True,
+                    "max_duration_s": 20.0,
+                    "max_speed_deg_s": float("nan"),
+                    "home_pose_deg": {name: 0.0 for name in (*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS)},
+                },
+            ),
+        )
+        for name, bad_arm in bad_cases:
+            with self.subTest(case=name):
+                built = plugins.build_plugins(
+                    {"plugins": {"arm_control": bad_arm, "arm_gesture": {"enabled": True}}},
+                    "test",
+                    FakeDevice(),
+                )
+                names = {p.name for p in built}
+                self.assertEqual(names, {"arm_control", "arm_gesture"})
+                gesture = next(p for p in built if p.name == "arm_gesture")
+                tool = gesture.get_tool()
+                self.assertEqual(tool["inputSchema"]["x-completion"]["timeout"], 120)
+                self.assertEqual(tool["inputSchema"]["properties"]["speed"]["enum"], ["low", "medium"])
+
     def test_all_preset_gestures_validate_against_bundled_panther_urdf_and_mirror(self):
         arm_cfg = _real_config()["plugins"]["arm_control"]
         bundled = _bundled_limits_rad()
@@ -369,12 +423,18 @@ class PantherArmGestureSchemaAndPlanningTest(unittest.TestCase):
     def test_validation_rejects_invalid_arguments_and_forces_reset_low_speed(self):
         arm_cfg = _real_config()["plugins"]["arm_control"]
 
-        _, reset_meta = arm_gesture.plan_arm_gesture("reset", {"speed": "high"}, arm_cfg)
+        _, reset_meta = arm_gesture.plan_arm_gesture("reset", {"speed": "medium"}, arm_cfg)
         self.assertEqual(reset_meta["speed"], "low")
         self.assertEqual(reset_meta["side"], "both")
 
         with self.assertRaises(ValueError):
             arm_gesture.plan_arm_gesture("handshake", {"side": "both"}, arm_cfg)
+        with self.assertRaises(ValueError):
+            arm_gesture.plan_arm_gesture("wave", {"side": "both"}, arm_cfg)
+        with self.assertRaises(ValueError):
+            arm_gesture.plan_arm_gesture("raise", {"side": "both"}, arm_cfg)
+        with self.assertRaises(ValueError):
+            arm_gesture.plan_arm_gesture("wave", {"speed": "high"}, arm_cfg)
         with self.assertRaises(ValueError):
             arm_gesture.plan_arm_gesture("wave", {"cycles": 0}, arm_cfg)
         with self.assertRaises(ValueError):
@@ -384,7 +444,7 @@ class PantherArmGestureSchemaAndPlanningTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             arm_gesture.plan_arm_gesture("welcome", {"hold_s": 0.1}, arm_cfg)
         with self.assertRaises(ValueError):
-            arm_gesture.plan_arm_gesture("raise", {"hold_s": 6.0}, arm_cfg)
+            arm_gesture.plan_arm_gesture("raise", {"hold_s": 2.5}, arm_cfg)
         with self.assertRaises(ValueError):
             arm_gesture.plan_arm_gesture("raise", {"hold_s": float("nan")}, arm_cfg)
         with self.assertRaises(ValueError):
@@ -426,7 +486,7 @@ class PantherArmGestureExecutionTest(unittest.TestCase):
             patch.dict(sys.modules, _fake_ros_trajectory_modules()),
             patch.object(device_module, "_notify_completion", side_effect=_capture),
         ):
-            reply = device.arm_gesture({"action": "wave", "side": "right", "cycles": 2, "speed": "high"})
+            reply = device.arm_gesture({"action": "wave", "side": "right", "cycles": 2, "speed": "medium"})
             self.assertEqual(reply["state"], "queued")
             self.assertIsInstance(reply["action_id"], AdmittedAction)
             self.assertEqual(reply["side"], "right")
@@ -597,18 +657,25 @@ class PantherArmGestureExecutionTest(unittest.TestCase):
             self.assertTrue(handles)
             self.assertTrue(handles[0].result_started.wait(timeout=2.0))
 
+            # In-flight info reports state=moving and active metadata.
+            moving_info = device.arm_gesture({"action": "info"})
+            self.assertEqual(moving_info["state"], "moving")
+            self.assertEqual(moving_info["active"]["action_id"], str(reply["action_id"]))
+            self.assertEqual(moving_info["active"]["action"], "raise")
+
             # Active arm_gesture blocks a second arm_gesture, arm_control, and live teleop_prepare.
             with self.assertRaisesRegex(RuntimeError, "already active"):
                 device.arm_gesture({"action": "wave"})
             with self.assertRaisesRegex(RuntimeError, "already active"):
                 device.arm({"action": "home", "side": "left"})
-            with self.assertRaisesRegex(RuntimeError, "cannot start while arm_control"):
+            with self.assertRaisesRegex(RuntimeError, "cannot start while arm motion"):
                 device.teleop_prepare(live=True)
 
             # stop_move cancels the in-flight goal handle cleanly and restores controllers.
             stop_res = device.arm_gesture({"action": "stop_move"})
             self.assertTrue(stop_res["stopped"])
             self.assertEqual(stop_res["state"], "idle")
+            self.assertIn("reset", stop_res["note"])
             self.assertTrue(handles[0].cancelled)
             self.assertTrue(done.wait(timeout=2.0))
 
@@ -634,7 +701,7 @@ class PantherArmGestureExecutionTest(unittest.TestCase):
             patch.dict(sys.modules, _fake_ros_trajectory_modules()),
             patch.object(device_module, "_notify_completion", side_effect=_capture),
         ):
-            reply = device.arm_gesture({"action": "handshake", "side": "right", "hold_s": 5.0, "speed": "high"})
+            reply = device.arm_gesture({"action": "handshake", "side": "right", "hold_s": 2.0, "speed": "medium"})
             device.arm_gesture_response_sent(reply["action_id"])
             time.sleep(0.12)
             t0 = time.monotonic()

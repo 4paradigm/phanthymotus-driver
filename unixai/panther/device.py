@@ -22,7 +22,6 @@ from uuid import uuid4
 
 from arm_gesture import (
     ARM_GESTURE_ACTIONS,
-    ARM_GESTURE_RESPONSE_BARRIER_S,
     arm_gesture_duration_s,
     arm_gesture_segment_duration_s,
     arm_gesture_speeds_deg_s,
@@ -1697,7 +1696,10 @@ class PantherDevice:
         if action in ("start", "info"):
             return self._arm_info("arm_gesture")
         if action in ("stop", "stop_move"):
-            return self._stop_arm("cancelled_by_request", wait_s=10.0)
+            result = self._stop_arm("cancelled_by_request", wait_s=10.0)
+            if result.get("stopped"):
+                result["note"] = "arm stopped in place; call reset to return arms to home"
+            return result
         if action not in ARM_GESTURE_ACTIONS:
             raise ValueError(f"unsupported arm_gesture action: {action}")
 
@@ -1877,10 +1879,10 @@ class PantherDevice:
             with self._arm_lock:
                 if self._arm_active is active:
                     self._arm_active = None
-            if not self._arm_gesture_gate.wait(action_id, ARM_GESTURE_RESPONSE_BARRIER_S):
+            if not self._arm_gesture_gate.wait(action_id, HEAD_GESTURE_RESPONSE_BARRIER_S):
                 print(
                     f"[completion] arm_gesture action_id={action_id} "
-                    f"response barrier timed out after {ARM_GESTURE_RESPONSE_BARRIER_S}s; "
+                    f"response barrier timed out after {HEAD_GESTURE_RESPONSE_BARRIER_S}s; "
                     "sending completion anyway",
                     flush=True,
                 )
@@ -1903,15 +1905,12 @@ class PantherDevice:
                 print(f"[{card_label}] cancel failed: {exc}", flush=True)
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=wait_s)
-        response = {
+        return {
             "state": "idle" if not thread or not thread.is_alive() else "stopping",
             "stopped": True,
             "reason": reason,
             "action_id": action_id,
         }
-        if card_label == "arm_gesture":
-            response["note"] = "arm stopped in place; call reset to return arms to home"
-        return response
 
     def arm_joint_positions(self, *, max_age_s: float = 2.0) -> list[float] | None:
         joint_msg, received = self._get("joints")
@@ -1940,7 +1939,7 @@ class PantherDevice:
     def teleop_prepare(self, live: bool = True, *, enable_gripper: bool = True) -> dict:
         with self._arm_lock:
             if live and self._arm_active is not None:
-                raise RuntimeError("teleop_control cannot start while arm_control motion is active")
+                raise RuntimeError("teleop_control cannot start while arm motion is active")
             if self.arm_joint_positions() is None:
                 raise RuntimeError("fresh /joint_states for all 16 arm joints is required")
             ordered = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)

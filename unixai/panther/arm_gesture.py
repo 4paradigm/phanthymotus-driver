@@ -18,26 +18,27 @@ from contracts import (
 ARM_GESTURE_ACTIONS = ("wave", "welcome", "raise", "handshake", "reset")
 
 # Speed tiers anchored to arm_control.max_speed_deg_s (30.0 deg/s in shipped
-# config.yaml): low=12 deg/s, medium=21 deg/s, high=30 deg/s. Every tier stays
-# at or below the arm_control ceiling; reset is always forced to low.
+# config.yaml): low=12 deg/s (default), medium=21 deg/s. Both tiers are
+# hardware-verified on Beijing 3F Panther Pro (VALIDATION.md, 2026-12-28);
+# full-ceiling 1.0x (30 deg/s) is intentionally omitted until verified.
 ARM_GESTURE_SPEED_RATIOS: dict[str, float] = {
     "low": 0.4,
     "medium": 0.7,
-    "high": 1.0,
 }
 ARM_GESTURE_SPEED_DEFAULT = "low"
 
-# Bounded repetitions and hold durations keep gestures short and interruptible.
+# Bounded repetitions and hold durations matching hardware-verified runs
+# (VALIDATION.md, 2026-12-28): cycles [1, 3], hold_s [0.5, 2.0] s.
 ARM_GESTURE_CYCLES_MIN = 1
 ARM_GESTURE_CYCLES_MAX = 3
 ARM_GESTURE_CYCLES_DEFAULT = 2
 
 ARM_GESTURE_HOLD_MIN_S = 0.5
-ARM_GESTURE_HOLD_MAX_S = 5.0
+ARM_GESTURE_HOLD_MAX_S = 2.0
 ARM_GESTURE_DEFAULT_HOLD_S: dict[str, float] = {
-    "welcome": 2.0,
-    "raise": 2.0,
-    "handshake": 2.5,
+    "welcome": 1.5,
+    "raise": 1.5,
+    "handshake": 1.5,
 }
 
 # Minimum trajectory duration for a non-zero gesture segment so short wrist
@@ -48,10 +49,10 @@ ARM_GESTURE_MIN_SEGMENT_S = 0.6
 # (covers controller switching and the 5 s ACP response barrier). Matches
 # Panther head_gesture's pattern; over-estimate, not a measured bound.
 ARM_GESTURE_COMPLETION_BUFFER_S = 20
-ARM_GESTURE_RESPONSE_BARRIER_S = 5.0
 
-# Default side and allowed sides per semantic gesture. Handshake is single-arm
-# only; all other gestures support left, right, or mirrored both arms.
+# Default side and allowed sides per semantic gesture. Single-arm gestures
+# (wave, raise, handshake) accept left or right; welcome and reset also accept
+# mirrored both arms (matching the dual-arm paths hardware-verified on Panther).
 ARM_GESTURE_DEFAULT_SIDE: dict[str, str] = {
     "wave": "right",
     "welcome": "both",
@@ -60,9 +61,9 @@ ARM_GESTURE_DEFAULT_SIDE: dict[str, str] = {
     "reset": "both",
 }
 ARM_GESTURE_ALLOWED_SIDES: dict[str, tuple[str, ...]] = {
-    "wave": ("left", "right", "both"),
+    "wave": ("left", "right"),
     "welcome": ("left", "right", "both"),
-    "raise": ("left", "right", "both"),
+    "raise": ("left", "right"),
     "handshake": ("left", "right"),
     "reset": ("left", "right", "both"),
 }
@@ -98,7 +99,7 @@ class ArmGestureWaypoint:
 
 
 def arm_gesture_speeds_deg_s(arm_cfg: dict) -> dict[str, float]:
-    """Return ``{low, medium, high}`` arm gesture speeds in deg/s."""
+    """Return ``{low, medium}`` arm gesture speeds in deg/s."""
     max_speed = finite_number(
         (arm_cfg or {}).get("max_speed_deg_s", ARM_MAX_SPEED_DEG_S),
         "max_speed_deg_s",
@@ -168,7 +169,7 @@ def plan_arm_gesture(
     else:
         speed_name = ARM_GESTURE_SPEED_DEFAULT if raw_speed is None else str(raw_speed)
         if speed_name not in ARM_GESTURE_SPEED_RATIOS:
-            raise ValueError("speed must be low, medium, or high")
+            raise ValueError("speed must be low or medium")
 
     home_targets = _home_rad_for_sides(arm_cfg, sides)
     meta: dict = {"side": side, "sides": list(sides), "speed": speed_name}
@@ -268,9 +269,9 @@ def arm_gesture_worst_case_duration_s(
         return start
 
     cases = (
-        ("wave", {"side": "both", "cycles": ARM_GESTURE_CYCLES_MAX, "speed": "low"}),
+        ("wave", {"side": "right", "cycles": ARM_GESTURE_CYCLES_MAX, "speed": "low"}),
         ("welcome", {"side": "both", "hold_s": ARM_GESTURE_HOLD_MAX_S, "speed": "low"}),
-        ("raise", {"side": "both", "hold_s": ARM_GESTURE_HOLD_MAX_S, "speed": "low"}),
+        ("raise", {"side": "right", "hold_s": ARM_GESTURE_HOLD_MAX_S, "speed": "low"}),
         ("handshake", {"side": "right", "hold_s": ARM_GESTURE_HOLD_MAX_S, "speed": "low"}),
         ("reset", {"side": "both"}),
     )
@@ -292,142 +293,3 @@ def arm_gesture_completion_timeout_s(
         math.ceil(arm_gesture_worst_case_duration_s(arm_cfg, model_limits_rad))
         + ARM_GESTURE_COMPLETION_BUFFER_S,
     )
-
-
-def build_arm_gesture_schema(
-    arm_cfg: dict,
-    model_limits_rad: dict[str, tuple[float, float]] | None = None,
-) -> dict:
-    """Build the MCP inputSchema for Panther's ``arm_gesture`` actuator card."""
-    speeds = arm_gesture_speeds_deg_s(arm_cfg)
-    timeout_s = arm_gesture_completion_timeout_s(arm_cfg, model_limits_rad)
-    speed_label = (
-        f"low=0.4x ({speeds['low']:g} deg/s), "
-        f"medium=0.7x ({speeds['medium']:g} deg/s), "
-        f"high=1.0x ({speeds['high']:g} deg/s)"
-    )
-    return {
-        "type": "object",
-        "properties": {
-            "action": {
-                "type": "string",
-                "enum": [
-                    "start",
-                    "info",
-                    "wave",
-                    "welcome",
-                    "raise",
-                    "handshake",
-                    "reset",
-                    "stop_move",
-                    "stop",
-                ],
-            },
-            "side": {
-                "type": "string",
-                "enum": ["left", "right", "both"],
-                "description": (
-                    "Arm side: left, right, or mirrored both "
-                    "(defaults: wave/raise/handshake=right, welcome/reset=both; "
-                    "handshake accepts left or right only)"
-                ),
-            },
-            "cycles": {
-                "type": "integer",
-                "minimum": ARM_GESTURE_CYCLES_MIN,
-                "maximum": ARM_GESTURE_CYCLES_MAX,
-                "default": ARM_GESTURE_CYCLES_DEFAULT,
-                "description": (
-                    f"[{ARM_GESTURE_CYCLES_MIN}, {ARM_GESTURE_CYCLES_MAX}] wave "
-                    f"repetitions (default {ARM_GESTURE_CYCLES_DEFAULT})"
-                ),
-            },
-            "hold_s": {
-                "type": "number",
-                "minimum": ARM_GESTURE_HOLD_MIN_S,
-                "maximum": ARM_GESTURE_HOLD_MAX_S,
-                "description": (
-                    f"[{ARM_GESTURE_HOLD_MIN_S:g}, {ARM_GESTURE_HOLD_MAX_S:g}] s "
-                    "hold time at gesture peak (defaults: welcome/raise=2 s, handshake=2.5 s)"
-                ),
-            },
-            "speed": {
-                "type": "string",
-                "title": (
-                    f"Speed (low=0.4/{speeds['low']:g}, medium=0.7/{speeds['medium']:g}, "
-                    f"high=1.0/{speeds['high']:g} deg/s; default {ARM_GESTURE_SPEED_DEFAULT})"
-                ),
-                "enum": list(ARM_GESTURE_SPEED_RATIOS),
-                "default": ARM_GESTURE_SPEED_DEFAULT,
-                "description": f"{speed_label}; default {ARM_GESTURE_SPEED_DEFAULT}",
-            },
-        },
-        "required": ["action"],
-        "additionalProperties": False,
-        "x-action-params": {
-            "wave": {
-                "params": ["side", "cycles", "speed"],
-                "description": (
-                    f"Wave hello with one or both arms and return home "
-                    f"(defaults: side=right, cycles={ARM_GESTURE_CYCLES_DEFAULT}, "
-                    f"speed={ARM_GESTURE_SPEED_DEFAULT})"
-                ),
-            },
-            "welcome": {
-                "params": ["side", "hold_s", "speed"],
-                "description": (
-                    f"Open welcoming gesture, hold, and return home "
-                    f"(defaults: side=both, hold_s={ARM_GESTURE_DEFAULT_HOLD_S['welcome']:g} s, "
-                    f"speed={ARM_GESTURE_SPEED_DEFAULT})"
-                ),
-            },
-            "raise": {
-                "params": ["side", "hold_s", "speed"],
-                "description": (
-                    f"Raise hand high, hold, and return home "
-                    f"(defaults: side=right, hold_s={ARM_GESTURE_DEFAULT_HOLD_S['raise']:g} s, "
-                    f"speed={ARM_GESTURE_SPEED_DEFAULT})"
-                ),
-            },
-            "handshake": {
-                "params": ["side", "hold_s", "speed"],
-                "description": (
-                    f"Extend one arm forward for a handshake, hold, and return home "
-                    f"(defaults: side=right, hold_s={ARM_GESTURE_DEFAULT_HOLD_S['handshake']:g} s, "
-                    f"speed={ARM_GESTURE_SPEED_DEFAULT})"
-                ),
-            },
-            "reset": {
-                "params": ["side"],
-                "description": (
-                    f"Return selected arm(s) to the configured home pose at low speed "
-                    f"(0.4x = {speeds['low']:g} deg/s; default side=both)"
-                ),
-            },
-            "stop_move": {
-                "params": [],
-                "description": "Stop and cancel the active arm gesture immediately",
-            },
-            "stop": {
-                "params": [],
-                "description": "Cancel the active arm gesture",
-            },
-            "start": {
-                "params": [],
-                "description": "Check arm controller and joint feedback readiness",
-            },
-            "info": {
-                "params": [],
-                "description": "Read arm controller, feedback, and active motion status",
-            },
-        },
-        "x-resource": ["arm_l", "arm_r"],
-        "x-completion": {
-            "actions": list(ARM_GESTURE_ACTIONS),
-            "timeout": timeout_s,
-        },
-        "x-hooks": {
-            "on_interrupt_motion": {"action": "stop"},
-            "on_interrupt_all": {"action": "stop"},
-        },
-    }
