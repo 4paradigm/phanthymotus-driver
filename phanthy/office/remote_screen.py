@@ -568,6 +568,8 @@ class ScreenHub:
         self._paired_records: dict[str, dict[str, Any]] = {}
         self._selected_screen_id: str = ""
         self._started: bool = True
+        self._home_scene: dict[str, Any] | None = None
+        self._closed_on_request = False
         self._last_pair_help: str = ""
         self._load_paired_sync()
 
@@ -622,6 +624,45 @@ class ScreenHub:
     def get_selected_screen_id(self) -> str:
         with self._lock:
             return self._selected_screen_id
+
+    # ── Home scene (avatar_screen) ────────────────────────────────────────────
+
+    def _home_scene_for(self, entry: ScreenEntry) -> dict[str, Any]:
+        if self._home_scene is not None:
+            return self._home_scene
+        return {"kind": "ready", "title": f"已连接到 {entry.name}", "ts": time.time()}
+
+    def set_home_scene(self, scene: dict[str, Any] | None, *, redraw: bool = True) -> None:
+        """What a connected screen shows while nothing is cast onto it; None is the plain ready page."""
+        with self._lock:
+            old, self._home_scene = self._home_scene, scene
+            home_kinds = {"ready", (old or {}).get("kind")}
+            at_home = [
+                e for e in self._screens.values()
+                if (e.current_scene or {}).get("kind") in home_kinds
+            ]
+            scenes = [(e, self._home_scene_for(e)) for e in at_home]
+            if not redraw:
+                for entry, home in scenes:
+                    entry.current_scene = home
+        if redraw:
+            for entry, home in scenes:
+                self._push_scene(entry, home)
+
+    def broadcast_avatar(self, event: dict[str, Any]) -> int:
+        """Send a conversation event to every screen that is showing the avatar right now."""
+        with self._lock:
+            clients = [
+                q for e in self._screens.values()
+                if e.state == "connected" and (e.current_scene or {}).get("kind") == "avatar"
+                for q in e.sse_clients
+            ]
+        return self._push_to_queues(clients, {"type": "avatar", **event})
+
+    def closed_on_request(self) -> bool:
+        """True after `disconnect`, until something connects again."""
+        with self._lock:
+            return self._closed_on_request
 
     # ── Token verification ────────────────────────────────────────────────────
 
@@ -1115,7 +1156,8 @@ class ScreenHub:
             entry.last_error = ""
             entry.viewer_ready.clear()
             entry.state = "connecting"
-            entry.current_scene = {"kind": "ready", "title": f"已连接到 {entry.name}", "ts": time.time()}
+            entry.current_scene = self._home_scene_for(entry)
+            self._closed_on_request = False
             query = urlencode({
                 "screen_id": entry.screen_id,
                 "token": entry.display_token,
@@ -1175,6 +1217,7 @@ class ScreenHub:
         notify_list: list[tuple[ScreenEntry, list[queue.Queue[dict[str, Any]]]]] = []
         disconnected: list[dict[str, Any]] = []
         with self._lock:
+            self._closed_on_request = True
             self._prune_stale_locked()
             target_key = (screen_id or "").strip()
             if target_key:
@@ -1481,7 +1524,8 @@ class ScreenHub:
         if err or entry is None:
             return err or _stopped_error()
 
-        scene = {"kind": "ready", "title": f"已连接到 {entry.name}", "ts": time.time()}
+        with self._lock:
+            scene = self._home_scene_for(entry)
         self._push_scene(entry, scene)
         return {
             "ok": True,

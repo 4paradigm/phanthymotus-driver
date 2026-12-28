@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Avatar</title>
+<style>
+:root { --ink: #3a1a0c; --cream: #fff6ea; --org: #c4673a; }
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  width: 100vw; height: 100vh; overflow: hidden; color: var(--cream); background: var(--org);
+  font-family: "PingFang SC", "MiSans", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+}
+#bg { position: fixed; inset: 0; background: radial-gradient(circle 58vh at 71.6% 45%, #e08a58 0, #e08a58 99.6%, transparent 100%), linear-gradient(180deg, #c96b3d, #b9582d); }
+#character { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+header { position: fixed; left: 4.6vw; top: 5vh; display: flex; align-items: center; gap: 1.6vh; font-size: 3vh; font-weight: 600; }
+header img { height: 5.6vh; border-radius: 1.6vh; box-shadow: 0 0 0 .3vh rgba(255, 246, 234, .55); }
+#counter { position: fixed; left: 0; right: 0; bottom: 0; height: 17vh; background: linear-gradient(180deg, #fffdf9 0, #fffdf9 2.2vh, #efe5d8 2.3vh, #f8f1e7 5vh, #efe6da 100%); box-shadow: 0 -1.4vh 3vh rgba(74, 26, 8, .16); }
+
+/* Items lined up on the counter while nobody is talking. */
+#items { position: fixed; left: 3vw; right: 3vw; bottom: 0; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; transition: transform .7s cubic-bezier(.3, .8, .2, 1), opacity .4s; }
+#items div { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 39vh; padding-bottom: 2.4vh; color: var(--ink); font-size: 3.2vh; font-weight: 600; line-height: 1.25; text-align: center; }
+#items img { height: 23.5vh; max-width: 100%; object-fit: contain; margin-bottom: 1.5vh; filter: drop-shadow(0 1vh .9vh rgba(74, 26, 8, .28)); }
+#items small { min-height: 1.25em; font-size: 2.7vh; font-weight: 400; color: #8a6350; }
+body.talk #items, body.has-item #items { transform: translateY(46vh); opacity: 0; }
+
+/* Conversation */
+#say { position: fixed; left: 4.6vw; top: 15vh; width: 45.6vw; height: 64vh; display: flex; flex-direction: column; gap: 4.4vh; }
+#user { align-self: flex-start; max-width: 100%; background: var(--cream); color: var(--ink); font-size: 4.4vh; line-height: 1.35; font-weight: 500; padding: 1.9vh 3.4vh; border-radius: 3.4vh 3.4vh 3.4vh .9vh; transform-origin: 0 100%; animation: pop .35s cubic-bezier(.2, 1.2, .4, 1); }
+#user:empty { display: none; }
+@keyframes pop { from { transform: scale(.7); opacity: 0; } }
+#bot { font-size: 8vh; line-height: 1.32; font-weight: 600; letter-spacing: -.01em; }
+#bot.reply { max-height: calc(3 * 1.32em); overflow: hidden; }
+#bot.reply > div { transition: transform .45s cubic-bezier(.3, .8, .2, 1); }
+#bot span { opacity: .38; transition: opacity .14s; }
+#bot span.on { opacity: 1; }
+#bot.hello { font-size: 11.5vh; line-height: 1.18; font-weight: 700; }
+#bot.hello div { white-space: pre-line; }
+#bot p { font-size: 4vh; margin-top: 2.6vh; font-weight: 400; }
+.dots { display: flex; gap: 2vh; padding-top: 2vh; }
+.dots i { width: 2.8vh; height: 2.8vh; border-radius: 50%; background: var(--cream); animation: dot 1s infinite ease-in-out; }
+.dots i:nth-child(2) { animation-delay: .16s; }
+.dots i:nth-child(3) { animation-delay: .32s; }
+@keyframes dot { 0%, 100% { transform: translateY(0); opacity: .45; } 40% { transform: translateY(-1.6vh); opacity: 1; } }
+.wave { display: flex; gap: .9vh; align-items: center; height: 7vh; }
+.wave i { width: 1.1vh; height: 100%; border-radius: 1vh; background: var(--cream); transform: scaleY(.2); animation: wave .8s infinite ease-in-out alternate; }
+@keyframes wave { to { transform: scaleY(1); } }
+
+/* The one item being talked about. */
+#item { position: fixed; left: 4.6vw; bottom: 0; height: 30vh; display: flex; align-items: flex-end; gap: 2.6vh; color: var(--ink); transform: translateY(40vh); transition: transform .75s cubic-bezier(.2, 1.15, .35, 1); padding-bottom: 3.4vh; }
+body.has-item #item { transform: none; }
+#item img { height: 27vh; filter: drop-shadow(0 1.2vh 1vh rgba(74, 26, 8, .3)); margin-bottom: 1.6vh; }
+#item img[hidden] { display: none; }
+#item b { display: block; font-size: 4.4vh; font-weight: 600; line-height: 1.2; }
+#item span { font-size: 3.1vh; color: #8a6350; }
+</style>
+</head>
+<body>
+<div id="bg"></div>
+<canvas id="character"></canvas>
+<div id="counter"></div>
+<header><img src="img/motus.svg" alt=""><span id="brand"></span></header>
+<section id="say"><div id="user"></div><div id="bot"></div></section>
+<section id="items"></section>
+<section id="item"><img id="itemImage" alt="" hidden><div><b id="itemTitle"></b><span id="itemNote"></span></div></section>
+<script type="module" src="main.js"></script>
+</body>
+</html>

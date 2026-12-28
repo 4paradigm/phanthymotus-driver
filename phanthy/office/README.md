@@ -1,9 +1,10 @@
 # Phanthy 办公室场景（phanthy/office）
 
-办公室场景的设备驱动（端口 `15750`），包含两张 `actuator` 卡片：
+办公室场景的设备驱动（端口 `15750`），包含三张 `actuator` 卡片：
 
 1. **`visitor_badge`** — 前台访客查询与访客贴打印：通过 SSH 操作前台 Windows 电脑，查询当天的访客（默认未入场，也可按状态查已入场/已离场/全部）并打印访客贴。
 2. **`remote_screen`** — 电脑大屏投屏：配对局域网电脑待机脚本，投屏文字/倒计时、图片、视频、画布连线的实时 ROS 2 视频/JSON 流，以及 HTTP(S) 网页。
+3. **`avatar_screen`** — 大屏数字人：跟着对话听、想、说，口型对着机器人的语音动，并显示双方说的话。
 
 ---
 
@@ -81,6 +82,8 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 | `windows/deps.txt` | 构建时 | Windows 依赖清单（sha256 固定），构建镜像时下载 |
 | `remote_screen.py` | 机器人 | `remote_screen` 卡片、配对持久化、`ScreenHub` 与懒加载 ROS 2 流中继 |
 | `screen_http.py` | 机器人 | 端口 15750 扩展 HTTP 路由（`/file/upload`、PC 待机轮询、SSE、MJPEG、Range 媒体流、启动器下载） |
+| `avatar_screen.py` | 机器人 | `avatar_screen` 卡片：把语音、识别文字和系统钩子转给大屏 |
+| `screen/avatar/` | 电脑浏览器 | 数字人页面；`main.js` 管对话和口型，`character.js` 是人物本身 |
 | `screen/stage.html` | 电脑浏览器 | 零外部依赖的全屏投屏页（文字/倒计时、图片、视频、实时流、网页） |
 | `screen/screen_agent.{ps1,py}` | 目标电脑 | 零依赖后台待机脚本，支持首次交互配置与开机自启动 |
 
@@ -125,3 +128,38 @@ Agent / 画布 ── remote_screen 卡片 ──HTTP/SSE/MJPEG──> 电脑待
 | `show_stream` | `input_topic`, `title`, `screen_id` | 投屏画布连线的实时 ROS 2 `image/jpeg` 视频流或 `data/json` 结构化数据流 |
 | `show_url` | `url`, `title`, `screen_id` | 在沙箱 iframe 中展示 `http://` 或 `https://` 网页 |
 | `clear` | `screen_id`（可选） | 清空当前画面并保持连接 |
+
+---
+
+## 三、`avatar_screen`（大屏数字人）
+
+```
+tts ──audio/pcm-16k──> avatar_screen ──SSE──> 大屏上的数字人（口型跟着声音动）
+asr ──data/json──────>      │                （显示顾客说的话）
+Agent Core 系统钩子 ────────┘                （听 / 想 / 说 / 待机）
+```
+
+和 `remote_screen` 共用配对和窗口，先按上一节配对好屏幕。启动后会自动打开大屏；电脑或浏览器重启后也会自动连回来，
+主动 `disconnect` 过就不再自动打开，直到下次 `connect` 或重新启动卡片。
+`remote_screen` 投别的内容时会盖住数字人，`clear` 之后回到数字人。
+
+**画布连线**：把 TTS 的音频输出和 ASR 的文字输出都连到这张卡，顺序不限。只连 TTS 也能用，只是不显示顾客说的话。
+声音仍由扬声器卡播放；没有扬声器时，可以在设置里打开「由屏幕出声」。
+
+| 动作 | 参数 | 用途 |
+|---|---|---|
+| `show_item` | `title`, `note`, `image_url` | 在数字人旁边展示正在聊的一样东西（如一杯饮品） |
+| `hide_item` | 无 | 收起它 |
+
+听、想、说、待机由系统钩子驱动，不是大模型的动作。
+
+| 设置 | 说明 |
+|---|---|
+| 左上角名称、待机大字、待机小字 | 没人说话时的画面 |
+| 待机展示 | 每行一个：`名称 \| 图片网址 \| 小字`，最多 8 个 |
+| 口型延后（毫秒） | 嘴比声音先动时调大，蓝牙音响通常要几百毫秒 |
+| 由屏幕出声 | 默认关；接了扬声器再打开会听到两遍 |
+
+**机器人回复的字幕**来自 `on_speaking` 钩子的 `text` 参数。钩子没带文字时，说话期间显示声波，口型不受影响。
+
+**换人物**：只替换 `screen/avatar/character.js`，接口写在 `main.js` 开头。`vendor/three.min.js` 是 three.js（MIT）的打包文件，大屏不需要外网。

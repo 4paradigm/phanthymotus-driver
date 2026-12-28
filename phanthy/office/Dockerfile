@@ -23,7 +23,7 @@ RUN mkdir -p /work/windows/deps && cd /work/windows/deps && \
 COPY common/       /work/common/
 COPY windows/      /work/windows/
 COPY screen/       /work/screen/
-COPY main.py device.py frontdesk.py remote_screen.py screen_http.py config.yaml /work/
+COPY main.py device.py frontdesk.py remote_screen.py avatar_screen.py screen_http.py config.yaml /work/
 COPY deploy/       /deploy/
 
 ENV PYTHONUNBUFFERED=1

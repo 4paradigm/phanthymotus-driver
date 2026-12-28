@@ -672,6 +672,15 @@
       background: #fff;
     }
 
+    .avatar-iframe {
+      position: fixed;
+      inset: 0;
+      z-index: 5;
+      width: 100%;
+      height: 100%;
+      border: 0;
+    }
+
     /* ── Disconnected View & Auth Banner ───────────────────────────────── */
     .status-card {
       display: flex;
@@ -777,6 +786,7 @@
       sceneRunId: 0,
       sceneCleanups: [],
       jsonStreamView: null,
+      avatar: null,
     };
 
     // ── Safe DOM & URL Validation Helpers (Zero innerHTML) ────────────────────
@@ -885,6 +895,9 @@
           break;
         case 'url':
           renderUrlScene(data);
+          break;
+        case 'avatar':
+          renderAvatarScene(data);
           break;
         case 'ready':
         default:
@@ -1371,6 +1384,22 @@
       }
     }
 
+    // The avatar_screen character: our own page, so it is fed directly instead of being sandboxed.
+    function renderAvatarScene(scene) {
+      const iframe = el('iframe', 'avatar-iframe');
+      iframe.title = 'Avatar';
+      iframe.src = '/screen/avatar/index.html';
+      iframe.addEventListener('load', () => {
+        iframe.contentWindow.avatar?.({ event: 'config', scene });
+        state.avatar = iframe.contentWindow;
+      });
+      registerSceneCleanup(() => {
+        state.avatar = null;
+        iframe.remove();
+      });
+      dom.stageContent.replaceChildren(iframe);
+    }
+
     function handleServerEvent(raw, fallbackType = '') {
       let msg;
       try {
@@ -1405,6 +1434,11 @@
         case 'stream_data': {
           setConnDot('online');
           updateJsonStreamData(msg);
+          return;
+        }
+
+        case 'avatar': {
+          state.avatar?.avatar?.(msg);
           return;
         }
 

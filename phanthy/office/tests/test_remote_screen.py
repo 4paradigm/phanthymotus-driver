@@ -71,7 +71,7 @@ def _mcp_rpc(port: int, method: str, params: dict | None = None, req_id: int = 1
 
 
 class _OfficeServerHarness:
-    """Starts a real ThreadingHTTPServer on an ephemeral port with both office plugins."""
+    """Starts a real ThreadingHTTPServer on an ephemeral port with the office plugins."""
 
     def __init__(self, tmpdir: str) -> None:
         self.tmpdir = pathlib.Path(tmpdir)
@@ -111,7 +111,7 @@ class _OfficeServerHarness:
 
 
 class DriverContractAndSchemaTest(unittest.TestCase):
-    def test_build_plugins_loads_visitor_badge_and_remote_screen(self) -> None:
+    def test_build_plugins_loads_every_office_card(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg = {
                 "mcp_port": 15750,
@@ -122,7 +122,7 @@ class DriverContractAndSchemaTest(unittest.TestCase):
             }
             plugins = office_device.build_plugins(cfg)
             prefixes = [p.PREFIX for p in plugins]
-            self.assertEqual(prefixes, ["visitor_badge", "remote_screen"])
+            self.assertEqual(prefixes, ["visitor_badge", "remote_screen", "avatar_screen"])
 
     def test_schema_pure_data_casting_no_games_no_qr_plain_english(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

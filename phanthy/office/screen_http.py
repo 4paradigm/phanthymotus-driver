@@ -7,6 +7,7 @@ Subclasses `common.vendor_runtime.make_handler` without touching `common/`:
   - POST /screen/agent/status       (browser opened / closed / error reports)
   - POST /screen/agent/unregister   (best-effort agent shutdown)
   - GET  /screen                    (serves screen/stage.html)
+  - GET  /screen/avatar/{file}      (the avatar_screen page: static files only, no data)
   - GET  /screen/events             (SSE stream gated by display_token)
   - GET  /screen/stream.mjpeg       (live MJPEG from RosStreamRelay, gated by display_token)
   - GET  /screen/media/{media_id}   (Range/206 image & video streaming with CSP sandbox)
@@ -14,7 +15,7 @@ Subclasses `common.vendor_runtime.make_handler` without touching `common/`:
   - GET  /screen/agent.py           (Python PC standby agent)
 
 The port is open to the LAN because the screens connect to it. Everything Agent Core
-uses (`remote_screen` / `visitor_badge` calls and `/file/upload`) is loopback-only.
+uses (`remote_screen` / `avatar_screen` / `visitor_badge` calls and `/file/upload`) is loopback-only.
 There is no launcher route: a checksum served next to the script it covers proves
 nothing, so `remote_screen.install_help` puts it in the card settings instead.
 """
@@ -38,6 +39,12 @@ _SCREEN_DIR = _OFFICE_DIR / "screen"
 _STAGE_HTML = _SCREEN_DIR / "stage.html"
 _AGENT_PS1 = _SCREEN_DIR / "screen_agent.ps1"
 _AGENT_PY = _SCREEN_DIR / "screen_agent.py"
+_AVATAR_DIR = _SCREEN_DIR / "avatar"
+_AVATAR_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
 
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _LOG_TOKEN_RE = re.compile(r"(token=)[^&\s\"']+")
@@ -79,7 +86,8 @@ def make_office_handler(
     driver_id: str,
 ):
     BaseHandler = make_handler(
-        bundle_getter, server_name, driver_id, local_only_tools=("remote_screen", "visitor_badge"),
+        bundle_getter, server_name, driver_id,
+        local_only_tools=("remote_screen", "avatar_screen", "visitor_badge"),
     )
 
     class OfficeHandler(BaseHandler):
@@ -345,6 +353,15 @@ def make_office_handler(
 
             if path == "/screen":
                 self._serve_static_file(_STAGE_HTML, "text/html; charset=utf-8")
+                return
+
+            if path.startswith("/screen/avatar/"):
+                file = (_AVATAR_DIR / path[len("/screen/avatar/"):]).resolve()
+                content_type = _AVATAR_TYPES.get(file.suffix)
+                if content_type is None or not file.is_relative_to(_AVATAR_DIR):
+                    self.send_json(404, {"error": "not found"})
+                    return
+                self._serve_static_file(file, content_type)
                 return
 
             if path == "/screen/events":

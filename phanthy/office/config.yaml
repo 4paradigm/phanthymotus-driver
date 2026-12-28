@@ -18,3 +18,4 @@ plugins:
     screen_id: ""
     pair_code: ""           # the code displayed by the PC to pair, not a shared secret
     paired_file: /opt/phanthy-motus/data/remote_screen/paired.json
+  avatar_screen: {}         # texts and items come from the card's config dialog
