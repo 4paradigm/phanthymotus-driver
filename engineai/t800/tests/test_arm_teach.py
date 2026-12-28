@@ -1368,6 +1368,43 @@ def test_upper_body_and_arms_p2p_trajectory_and_head_arbitration(tmp_path: Path)
     assert bad_play["code"] == "limit_exceeded" and "J16_ELBOW_PITCH_L" in bad_play["error"]
 
 
+def test_upper_body_launch_releases_head_when_worker_thread_fails_to_start(tmp_path: Path, monkeypatch) -> None:
+    env = _TeachHarness(tmp_path)
+
+    class _FakeJointPlan:
+        def __init__(self):
+            self.owner: str | None = None
+
+        def acquire_head(self, owner: str) -> dict | None:
+            if self.owner not in (None, owner):
+                return {"error": "head is busy", "owner": self.owner}
+            self.owner = owner
+            return None
+
+        def release_head(self, owner: str) -> None:
+            if self.owner == owner:
+                self.owner = None
+
+    joint_plan = _FakeJointPlan()
+    env.controller.set_joint_plan(joint_plan)
+
+    def _cannot_start(self) -> None:
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AT.threading.Thread, "start", _cannot_start)
+        failed = env.p2p.dispatch("begin_drag", {"side": "upper_body", "confirm": True})
+
+    assert failed["state"] == "error" and failed["code"] == "start_failed"
+    assert joint_plan.owner is None
+    assert env.p2p.motion_active() is False
+    # Nothing is left behind: the same session can start normally afterwards.
+    assert env.p2p.dispatch("begin_drag", {"side": "upper_body", "confirm": True})["state"] == "dragging"
+    assert joint_plan.owner == "point2point_teach"
+    assert env.p2p.dispatch("end_drag", {})["state"] == "drag_ended"
+    assert joint_plan.owner is None
+
+
 def test_shared_controller_lifecycle_tears_down_ros_node_on_last_stop(tmp_path: Path) -> None:
     events: list[str] = []
 

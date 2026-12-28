@@ -1021,6 +1021,7 @@ class T800ArmTeachController:
                 blocking_outputs=blockers,
             )
         ready_ev = threading.Event()
+        start_error: Exception | None = None
         with self._lock:
             if self._dry_run_by_owner.get(owner, True):
                 return _error_reply(
@@ -1124,7 +1125,21 @@ class T800ArmTeachController:
                 name=f"t800-{owner}-{operation}",
             )
             self._worker = thread
-            thread.start()
+            try:
+                thread.start()
+            except Exception as exc:  # noqa: BLE001 — target() never runs, so undo what it would clean up
+                self._worker = None
+                self._owner = None
+                self._active_operation = None
+                self._active_side = None
+                self._invalidate_health_cache()
+                self._status_by_owner[owner].update(state="error", code="start_failed", error=str(exc))
+                start_error = exc
+
+        if start_error is not None:
+            # The head was acquired above; release it outside our lock, as target() does.
+            self._release_head_owner()
+            return _error_reply("start_failed", f"示教线程启动失败: {start_error}")
 
         if async_action:
             return dict(base_status)
