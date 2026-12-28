@@ -503,6 +503,139 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             status = self.nodes.lidar_status("lidar")
             self.assertEqual(("invalid", 1.0), (status["state"], status["age_s"]))
 
+    def test_gps_filters_unusable_coordinates_in_stream_query_and_state(self):
+        nodes, publisher = self.nodes, Mock()
+        nodes.streams["gps"] = dict(topic="/core/gps", robot_topic="/GNSS", format="data/json")
+        plugin = m20.M20StatePlugin(nodes)
+        receive = nodes._callback("gps", publisher, as_json=True, string_type=SimpleNamespace)
+        for quality, lat, lon, fix in ((0, 12, 34, "no_fix"), (None, 12, 34, "unknown"),
+                                       (1, float("nan"), 34, "unknown"), (1, 91, 34, "unknown"),
+                                       (2, 12, -181, "unknown"), (True, 12, 34, "unknown"), (1, 0, 0, "reported")):
+            with self.subTest(quality=quality, lat=lat, lon=lon):
+                receive({"header": {"frame_id": 7}, "data": {"fixquality": quality, "latitude": lat,
+                                                          "longitude": lon, "numsatellites": 9}})
+                frame = json.loads(publisher.publish.call_args.args[0].data)
+                self.assertEqual((fix, "/GNSS", 7), (frame["fix_status"], frame["source"], frame["header"]["frame_id"]))
+                self.assertIsNone(frame["gps_enabled"])
+                data = frame["data"]
+                self.assertEqual(9, data["numsatellites"])
+                expected = (lat, lon) if fix == "reported" else (None, None)
+                self.assertEqual(expected, (data["latitude"], data["longitude"]))
+                for action in ("info", "query"):
+                    self.assertEqual(data, plugin.dispatch(action, {"_tool_name": "gps"})["data"])
+                self.assertEqual(data, nodes.snapshot()["gps"]["data"])
+
+    def test_gps_uses_newer_native_fix_during_dds_no_fix_and_expires_it(self):
+        nodes = self.nodes
+        nodes.streams["gps"] = dict(topic="/core/gps", robot_topic="/GPS")
+        nodes._gps_publisher = Mock()
+        nodes.core = Mock()
+        nodes.core.errors.return_value = {}
+        nodes._start_state_stream(SimpleNamespace, "/core/state")
+        tick = nodes.robot.create_timer.call_args.args[1]
+        receive = nodes._callback("gps", nodes._gps_publisher, as_json=True, string_type=SimpleNamespace)
+        client = nodes.native
+        client._tcp = Mock()
+        reply = protocol.encode_frame(1, 100, 100)
+        gps = {"FixQuality": 1, "Latitude": 10, "Longitude": 20, "Speed": 5}
+        items = {"DevEnable": {"GPS": 1}, "GPS": gps}
+        client._tcp.recv.return_value = reply + protocol.encode_frame(2, 1002, 5, items)
+        with patch.object(time, "monotonic", return_value=0) as now:
+            self.assertEqual("waiting_for_sample", nodes.gps_frame()["data_status"])
+            receive({"data": {"fixquality": 0}})
+            self.assertEqual("no_fix", nodes.gps_frame()["fix_status"])
+            now.return_value = 2
+            client.request(100, 100)
+            tick()
+            self.assertEqual("reported", nodes.gps_frame()["fix_status"])
+            self.assertTrue(json.loads(nodes._gps_publisher.publish.call_args.args[0].data)["gps_enabled"])
+            now.return_value = 3
+            tick()
+            frame = json.loads(nodes._gps_publisher.publish.call_args.args[0].data)
+            self.assertEqual(("basic_server:1002:5", 10, 1), (frame["source"], frame["data"]["latitude"], frame["age_s"]))
+            self.assertEqual("fresh", nodes.snapshot()["stream_status"]["gps"]["state"])
+            now.return_value = 5
+            tick()
+            stale = json.loads(nodes._gps_publisher.publish.call_args.args[0].data)
+            self.assertEqual("stale", stale["data_status"])
+            self.assertIsNone(stale["gps_enabled"])
+            self.assertIsNone(stale["data"]["latitude"])
+            self.assertEqual("last_known", nodes.snapshot()["stream_status"]["gps"]["state"])
+            nodes.core.errors.return_value = {"/core/gps": "publish_failed"}
+            self.assertEqual("publish_error", nodes.snapshot()["stream_status"]["gps"]["state"])
+            client._close_tcp()
+            self.assertIsNone(client.gps_report())
+            receive({"data": {"fixquality": 1, "latitude": 12, "longitude": 34}})
+            self.assertEqual("/GPS", nodes.gps_frame()["source"])
+            self.assertEqual("reported", nodes.gps_frame()["fix_status"])
+
+    def test_gps_switch_and_satellite_status_reach_card_and_state(self):
+        nodes = self.nodes
+        nodes.streams["gps"] = dict(topic="/core/gps", robot_topic="/GPS", format="data/json")
+        plugin = m20.M20StatePlugin(nodes)
+        for flag, quality, expected, fix in ((1, 0, True, "no_fix"), (0, 1, False, "disabled"),
+                                              (1, 1, True, "reported"), (1, 2, True, "unknown"),
+                                              ("0", 1, None, "reported"), (2, 0, None, "no_fix")):
+            with self.subTest(flag=flag, quality=quality):
+                gps = {"FixQuality": quality, "Latitude": 30, "Longitude": 120,
+                       "VisibleSatellites": 0 if quality == 0 else 12}
+                items = {"DevEnable": {"GPS": flag}, "GPS": gps}
+                nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 5, "Items": items}}, time.monotonic())
+                frames = [plugin.dispatch(action, {"_tool_name": "gps"}) for action in ("info", "query")]
+                for frame in [*frames, nodes.snapshot()["gps"]]:
+                    self.assertIs(frame["gps_enabled"], expected)
+                    self.assertEqual(fix, frame["fix_status"])
+                    self.assertEqual(30 if fix == "reported" else None, frame["data"]["latitude"])
+                    self.assertEqual("no_visible_satellites" if quality == 0 else None, frame.get("fix_reason"))
+
+    def test_gps_switch_gates_dds_and_valid_dds_wins_over_native(self):
+        nodes, publisher = self.nodes, Mock()
+        nodes.streams["gps"] = dict(topic="/core/gps", robot_topic="/GPS")
+        receive = nodes._callback("gps", publisher, as_json=True, string_type=SimpleNamespace)
+        with patch.object(time, "monotonic", return_value=1) as now:
+            def report(items):
+                nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 5, "Items": items}}, now.return_value)
+            report({"DevEnable": {"GPS": 0}})
+            self.assertEqual("disabled", nodes.gps_frame()["fix_status"])
+            receive({"data": {"fixquality": 1, "latitude": 10, "longitude": 20}})
+            frame = json.loads(publisher.publish.call_args.args[0].data)
+            self.assertEqual(("disabled", False, None), (frame["fix_status"], frame["gps_enabled"], frame["data"]["latitude"]))
+            now.return_value = 2
+            report({"DevEnable": {"GPS": 1}})
+            receive({"data": {"fixquality": 1, "latitude": 30, "longitude": 40}})
+            self.assertIs(json.loads(publisher.publish.call_args.args[0].data)["gps_enabled"], True)
+            now.return_value = 3
+            report({"DevEnable": {"GPS": 1}, "GPS": {"FixQuality": 1, "Latitude": 50, "Longitude": 60}})
+            self.assertEqual(30, nodes.gps_frame()["data"]["latitude"])
+            now.return_value = 4
+            receive({"data": {"fixquality": 0}})
+            self.assertEqual("no_fix", nodes.gps_frame()["fix_status"])
+            nodes.native._close_tcp()
+            self.assertIsNone(nodes.gps_frame()["gps_enabled"])
+
+    def test_failed_status_query_cannot_erase_or_refresh_gps_push(self):
+        client = self.nodes.native
+        client._tcp = Mock()
+        items = {"DevEnable": {"GPS": 1}, "GPS": {"FixQuality": 1, "Latitude": 10, "Longitude": 20}}
+        push = protocol.encode_frame(0, 1002, 5, items)
+        rejected = protocol.encode_frame(1, 1002, 5, {"ErrorCode": 57347})
+        client._tcp.recv.side_effect = [push, rejected]
+        with patch.object(time, "monotonic", side_effect=[1, 1, 1, 1.4, 1.4]):
+            reply = client.request(1002, 5)
+        self.assertEqual(57347, reply["PatrolDevice"]["Items"]["ErrorCode"])
+        self.assertEqual(1, client.gps_report().received_at)
+        self.assertTrue(client.gps_report().enabled)
+
+    def test_gps_rejects_missing_native_reports(self):
+        client = self.nodes.native
+        gps = {"FixQuality": 1, "Latitude": 10, "Longitude": 20}
+        for items in ({"GPS": None}, {}, {"GPS": {"Other": 1}}):
+            with self.subTest(items=items):
+                client._remember({"PatrolDevice": {"Type": 1002, "Command": 5, "Items": {"GPS": gps}}}, 1)
+                self.assertIsNotNone(client.gps_report())
+                client._remember({"PatrolDevice": {"Type": 1002, "Command": 5, "Items": items}}, 2)
+                self.assertIsNone(client.gps_report())
+
     def test_joint_stream_recovers_from_invalid_frames(self):
         nodes = self.nodes
         nodes._joint_drops = 0

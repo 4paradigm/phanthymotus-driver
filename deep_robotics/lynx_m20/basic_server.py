@@ -8,10 +8,19 @@ import struct
 import threading
 import time
 from datetime import datetime
+from typing import NamedTuple
 
 
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
+GPS_FIELDS = ("Latitude", "Longitude", "Speed", "Course", "FixQuality", "NumSatellites",
+              "Altitude", "PDOP", "HDOP", "VDOP", "TotalMessages", "CurrentMessage", "VisibleSatellites")
+
+
+class GPSReport(NamedTuple):
+    received_at: float
+    data: dict
+    enabled: bool | None
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -92,6 +101,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
+        self._gps = None
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -104,11 +114,26 @@ class BasicServerClient:
             self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=self.timeout)
             self._tcp.settimeout(self.timeout)
 
-    def _remember(self, payload: dict) -> None:
+    def _remember(self, payload: dict, received_at: float) -> None:
         body = payload.get("PatrolDevice", {})
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             self.latest[key] = payload
+            if key == "1002:5":
+                items = body.get("Items")
+                # A rejected status query is not a new telemetry sample.
+                if not isinstance(items, dict) or items.get("ErrorCode"):
+                    return
+                switches = items.get("DevEnable")
+                flag = switches.get("GPS") if isinstance(switches, dict) else None
+                enabled = bool(flag) if type(flag) is int and flag in (0, 1) else None
+                gps = items.get("GPS")
+                data = {k.lower(): gps[k] for k in GPS_FIELDS if k in gps} if isinstance(gps, dict) else {}
+                self._gps = GPSReport(received_at, data, enabled) if data or enabled is not None else None
+
+    def gps_report(self) -> GPSReport | None:
+        with self._state_lock:
+            return self._gps
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -119,8 +144,13 @@ class BasicServerClient:
             self._tcp.sendall(encode_frame(message_id, message_type, command, items))
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
-                for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
-                    self._remember(payload)
+                chunk = self._tcp.recv(65536)
+                received_at = time.monotonic()
+                frames = self._decoder.feed(chunk)
+                # A pushed GPS report can follow the matching reply in the same read.
+                for _, payload in frames:
+                    self._remember(payload, received_at)
+                for received_id, payload in frames:
                     body = payload.get("PatrolDevice", {})
                     if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
                         return payload
@@ -162,6 +192,8 @@ class BasicServerClient:
                 except OSError: pass
                 self._tcp = None
             self._decoder = StreamDecoder()
+            with self._state_lock:
+                self._gps = None
 
     def _close_udp(self):
         with self._udp_lock:

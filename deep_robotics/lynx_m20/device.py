@@ -21,6 +21,7 @@ MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4,
 STREAM_STALE_AFTER_S = 3.0
 MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
+GPS_NATIVE_SOURCE = "basic_server:1002:5"
 
 
 def _state_json_value(value):
@@ -29,6 +30,32 @@ def _state_json_value(value):
     if isinstance(value, list):
         return [_state_json_value(item) for item in value]
     return None if isinstance(value, float) and not math.isfinite(value) else value
+
+
+def _gps_frame(sample, source, age, gps_enabled=None):
+    status = "waiting_for_sample" if age is None else "received"
+    if age is not None and age >= STREAM_STALE_AFTER_S:
+        status = "stale"
+    data = sample.get("data") if status == "received" else None
+    data = data if isinstance(data, dict) else {}
+    quality = data.get("fixquality")
+    lat, lon = data.get("latitude"), data.get("longitude")
+    fix = "unknown"
+    if gps_enabled is False:
+        fix = "disabled"
+    elif type(quality) is int and quality == 0:
+        fix = "no_fix"
+    elif (type(quality) is int and quality > 0 and (source != GPS_NATIVE_SOURCE or quality == 1)
+          and type(lat) in (int, float) and -90 <= lat <= 90
+          and type(lon) in (int, float) and -180 <= lon <= 180):
+        fix = "reported"
+    if fix != "reported":
+        data = dict(data, latitude=None, longitude=None)
+    frame = {**sample, "data": data, "gps_enabled": gps_enabled, "fix_status": fix,
+             "data_status": status, "source": source, "age_s": None if age is None else round(age, 3)}
+    if fix == "no_fix" and data.get("visiblesatellites") == 0:
+        frame["fix_reason"] = "no_visible_satellites"
+    return frame
 
 
 def _joint_frame(value):
@@ -179,11 +206,15 @@ class M20Nodes:
             as_json = fmt in ("data/json", "sensor/skeleton")
             core_msg_type = String if as_json else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth)
+            qos = depth
+            if key == "gps":
+                self._gps_publisher = pub
+                qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
             self.robot.create_subscription(
                 msg_type,
                 robot_topic,
                 self._callback(key, pub, as_json=as_json, string_type=String),
-                depth,
+                qos,
             )
 
         self._start_state_stream(String, f"/{namespace}/lynx_m20/state")
@@ -193,7 +224,12 @@ class M20Nodes:
         self.state_output = [{"topic": topic, "format": "data/json"}]
         publisher = self.core.create_publisher(string_type, topic, 1)
         def publish():
-            payload = json.dumps(self.snapshot(), ensure_ascii=False, allow_nan=False)
+            snapshot = self.snapshot()
+            gps = snapshot["gps"]
+            # Live DDS frames are forwarded immediately by the normal subscription.
+            if gps["data_status"] != "received" or gps["source"] == GPS_NATIVE_SOURCE:
+                self._publish_json("gps", self._gps_publisher, string_type, gps)
+            payload = json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
             publisher.publish(string_type(data=payload))
         self.robot.create_timer(1.0, publish)
 
@@ -298,6 +334,8 @@ class M20Nodes:
                     self._last_gait = gait
                     self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
             elif as_json:
+                if key == "gps":
+                    value = self.gps_frame()
                 self._publish_json(key, publisher, string_type, value)
             else:
                 publisher.publish(msg)
@@ -497,11 +535,36 @@ class M20Nodes:
             "vel_x": data.get("vel_x"), "vel_y": data.get("vel_y"), "vel_yaw": data.get("vel_yaw"),
         }
 
+    def gps_frame(self):
+        with self.lock:
+            sample = self.values.get("gps", {})
+            received = self._received_at.get("gps")
+        source = self.streams["gps"]["robot_topic"]
+        report = self.native.gps_report()
+        now = time.monotonic()
+        enabled = report.enabled if report and now - report.received_at < STREAM_STALE_AFTER_S else None
+        dds = _gps_frame(sample, source, None if received is None else max(0, now - received), enabled)
+        if not report or dds["fix_status"] == "reported" or (received is not None and report.received_at <= received):
+            return dds
+        # The device can report a fix or switch off between two DDS frames.
+        native = _gps_frame({"data": _state_json_value(report.data)}, GPS_NATIVE_SOURCE,
+                            max(0, now - report.received_at), enabled)
+        if dds["data_status"] != "received" or native["fix_status"] in ("reported", "disabled"):
+            return native
+        return dds
+
     def snapshot(self):
         errors = self.core.errors()
         with self.lock:
             now = time.monotonic()
             values = dict(self.values, stream_status={key: self._stream_status(key, now, errors) for key in self.streams})
+        if "gps" in self.streams:
+            gps = values["gps"] = self.gps_frame()
+            status = values["stream_status"]["gps"]
+            status.update(source=gps["source"], age_s=gps["age_s"])
+            if status["state"] != "publish_error":
+                status["state"] = {"waiting_for_sample": "waiting", "received": "fresh",
+                                   "stale": "last_known"}[gps["data_status"]]
         if errors:
             values["publish_errors"] = errors
         motion = values.get("motion_info", {})
@@ -597,6 +660,9 @@ class M20StatePlugin:
             return self.nodes.native.request(1002, native_queries[name])
         if name != "state" and name not in self.streams and name not in self.nodes.rtsp_streams:
             return None
+        if name == "gps" and action not in ("start", "stop"):
+            return {"state": "ready" if action == "info" else "running", "topic_out": self._topic_out(name),
+                    **self.streams[name], **self.nodes.gps_frame()}
         if state := self.LIFECYCLE_STATES.get(action):
             return {"state": state, "topic_out": self._topic_out(name)}
         if name == "state": return self.nodes.snapshot()
