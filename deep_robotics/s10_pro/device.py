@@ -1960,7 +1960,10 @@ def build_plugins(config, namespace=None, ros2=None):
                S10ChargePlugin(native)]
     if str(config.get("model_variant", "standard")).lower() == "pro":
         from audio import S10MicPlugin, S10SpeakerPlugin
+        from deep_robotics.s10_pro.direction_card import S10SoundDirectionPlugin
+        mic = S10MicPlugin(config, namespace or "", nodes)
         plugins.extend([S10ControlledSpatialPlugin(config, navigation),
-                        S10MicPlugin(config, namespace or "", nodes), S10SpeakerPlugin(config),
+                        mic, S10SoundDirectionPlugin(config, namespace or "", mic),
+                        S10SpeakerPlugin(config),
                         FrontDepthPlugin(config, namespace or "", nodes)])
     return plugins
