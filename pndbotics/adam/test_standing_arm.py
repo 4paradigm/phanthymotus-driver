@@ -100,7 +100,7 @@ class MotionTests(unittest.TestCase):
     def test_all_axes_and_rate_retarget_reset(self):
         self.assertEqual(JOINTS, tuple(device.ADAM_PRO_JOINTS))
         self.assertEqual(set(arm.NAMES), set(JOINTS[17:]))
-        self.assertEqual(arm.MAX_SPEED, device.ArmControlPlugin._MAX_VELOCITY_RAD_S)
+        self.assertAlmostEqual(math.degrees(arm.MAX_SPEED), 0.2 * 50)
         self.assertEqual(arm.PEAK, device.ArmControlPlugin._EASE_PEAK_RATE)
         pose = arm.arm_angles([0.]*31, JOINTS)
         motion = arm.ArmMotion(pose)
@@ -109,24 +109,36 @@ class MotionTests(unittest.TestCase):
             if goal is None:
                 msg["action"] = "reset"
             for i in range(90 if n < 4 else 500):
-                motion.accept(msg)
+                motion.accept(msg, motion.reference)
                 before = motion.reference
                 motion.step(before, i*.01, .085 if i == 10 else .01)
                 self.assertLessEqual(abs(before["left_elbow"]-motion.reference["left_elbow"]),
-                                     math.degrees(.005)+1e-9)
+                                     .1+1e-9)
         self.assertAlmostEqual(motion.reference["left_elbow"], 0)
         with self.assertRaises(ValueError):
-            motion.accept(dict(id=6, action="move", targets={"left_elbow": 13}))
+            motion.accept(dict(id=6, action="move", targets={"left_elbow": 13}), pose)
 
     def test_error_against_reference_not_final_or_single_outlier(self):
         m = arm.ArmMotion({"left_elbow": 0.})
-        m.accept(dict(id=1, action="move", targets={"left_elbow": -80}))
-        for t in range(140):
+        m.accept(dict(id=1, action="move", targets={"left_elbow": -80}), m.reference)
+        for t in range(190):
             m.step({"left_elbow": m.reference["left_elbow"] + (14 if t == 19 else 4)}, .01*t, .01)
         self.assertLess(m.reference["left_elbow"], -1)
         m.step({"left_elbow": m.reference["left_elbow"] + 13}, 2., .01)
         with self.assertRaisesRegex(ValueError, "left_elbow tracking error"):
             m.step({"left_elbow": m.reference["left_elbow"] + 13}, 2.16, .01)
+
+    def test_terminal_response_is_directional_and_resets_on_retarget(self):
+        q = {"left_elbow": -10., "right_elbow": -5.}
+        motion = arm.ArmMotion(q)
+        motion.accept(dict(id=1, action="move", targets={"left_elbow": -15.}), q)
+        for value, result in [(-9., "unconfirmed"), (-10.04, "unconfirmed"), (-10.05, "moved")]:
+            obs = dict(q, left_elbow=value, right_elbow=-30.)
+            self.assertEqual(motion.report(obs, q)["response"], {"left_elbow": result})
+        motion.accept(dict(id=2, action="move", targets={"right_elbow": -8.}), q)
+        self.assertEqual(motion.report(q, q)["response"], {"right_elbow": "unconfirmed"})
+        motion.accept(dict(id=3, action="hold"), q)
+        self.assertEqual(motion.report(q, q)["response"], {})
 
     def test_actual_discovery_ready(self):
         f = receiver.ReceiverTests()
@@ -149,7 +161,7 @@ class MotionTests(unittest.TestCase):
     def test_real_nuc_loop_holds_18_and_reports_residual(self):
         f = self.fixture()
         def current():
-            if len(f.published) >= 105:
+            if len(f.published) >= 135:
                 f.msg.update(op="finish")
             return f.msg
         f.inbox.current = current
@@ -167,6 +179,7 @@ class MotionTests(unittest.TestCase):
         self.assertTrue(result["segment_complete"])
         self.assertEqual(result["actual_deg"]["right_elbow"], 0)
         self.assertEqual(result["goal_error_deg"]["right_elbow"], -6)
+        self.assertEqual(result["response"], {"right_elbow": "unconfirmed"})
         self.assertLess(len(json.dumps(result)), 7900)
 
     def test_rejects_wrong_grant_and_power_loss(self):

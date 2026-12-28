@@ -225,7 +225,7 @@ def track(inbox, sensors, ros, session, gate, config):
             # Send the aligned baseline once before consuming the first request.
             previous_arm = arm.reference, arm.goal
             if writes:
-                arm.accept(msg["arm"])
+                arm.accept(msg["arm"], measured)
                 values.update(arm.step(measured, now, dt))
             require_session(session)
             latest = command(inbox)
