@@ -127,3 +127,49 @@ A canvas or Solution that switched lamps through `device` fails with
 `Unsupported device action: lights` after upgrading; replace that step with the
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
+
+## M20 Pro 可选云台预置位 ptz_preset
+
+使用独立 ISAPI Digest 客户端，设备保存当前位置。无新增 Python 包。
+Standard 和未启用的 Pro 不注册此工具，沿用默认市场清单。启动不会访问相机。
+先核对相机型号、固件、通道、完整列表格式、可写编号和厂商保留命令。
+以下为待验证的海康 ISAPI v2 协议假设，不能仅凭支持 PTZ 旋转判定支持预置位。
+
+给 M20 服务单独追加权限受限的 env_file，勿把相机密码写进仓库或共享环境文件。
+使用专用最小权限账户，优先选用受信任证书的 HTTPS。仅隔离网络可考虑 HTTP。
+示例地址及编号均须替换，编号白名单只允许经现场确认的普通空闲槽位。
+
+```dotenv
+M20_MODEL_VARIANT_DEFAULT=pro
+M20_PTZ_PRESET=1
+M20_PTZ_ORIGIN=https://192.168.1.2
+M20_PTZ_CHANNEL=1
+M20_PTZ_USER=replace_me
+M20_PTZ_PASSWORD=replace_me
+M20_PTZ_SLOTS=2
+M20_PTZ_EXCLUSIVE=0
+M20_PTZ_EDIT=0
+M20_PTZ_MOVE=0
+```
+
+1. 重建服务容器后通过 tools/list 核对 ptz_preset。先只读执行 list，和设备管理页逐项对照。
+   预期 GET /ISAPI/PTZCtrl/channels/{channel}/presets 返回 PTZPresetList。
+   不支持分页、缺项列表或使用占位记录标记空槽的设备。
+2. 写入前确保机器人静止、云台路径无阻、可现场停止、无巡航、跟踪、其他写入方或 PTZ 控制者。
+   EXCLUSIVE 是部署者对独占条件的声明，进程锁只串行化本卡请求，无法阻止外部并发。
+   确认条件后 EXCLUSIVE=1 并按需分别设置 EDIT=1（保存和删除）、MOVE=1（移动）。
+3. 以下每行是一次独立 tools/call 的 params 示例，逐步核验，不能批量执行。
+
+```jsonl
+{"name":"ptz_preset","arguments":{"action":"list"}}
+{"name":"ptz_preset","arguments":{"action":"save","id":2,"name":"仪表A","confirm":true}}
+{"name":"ptz_preset","arguments":{"action":"goto","id":2,"name":"仪表A","confirm":true}}
+{"name":"ptz_preset","arguments":{"action":"delete","id":2,"name":"仪表A","confirm":true}}
+```
+
+save 使用 PUT /{id}，拒绝已列出的编号。delete 使用 DELETE /{id}，仅删除核对后的测试点。
+verified 仅代表编号和名称在回读列表中符合预期，不验证位置。goto 使用 PUT /{id}/goto，
+accepted 仅代表收到成功回执，arrived 为 null。需现场核对视角、停稳和删除结果。
+请求超时或回读不符时先查设备，禁止盲目重试。成功结果带 action 发布至
+`/<namespace>/state/ptz_preset`，仅表示最近一次成功操作，不代表实时云台状态。
+完成后移除授权并重建服务容器。
