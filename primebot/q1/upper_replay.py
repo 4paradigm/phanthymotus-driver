@@ -738,17 +738,19 @@ class UpperReplay:
             self.abort(str(exc))
 
 
-def attach_replay(node, motion, enabled, storage_dir=DEFAULT_REPLAY_DIR):
+def attach_replay(node, motion, enabled, storage_dir=DEFAULT_REPLAY_DIR, *, shared_publisher=None):
     from sensor_msgs.msg import JointState
     from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 
     publisher = None
     if enabled:
         from aimdk_msgs.msg import JointCommand, McCustomJointCommand
-        # Q1 SDK interface table for this topic: Best Effort / Volatile /
-        # Depth=10, 100 Hz; its MC consumes this sensor-data QoS.
-        publisher = node.create_publisher(McCustomJointCommand, "/aima/mc/custom/joint/command",
-                                          QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
+        # Teleop already owns a Best Effort writer on this topic. A second
+        # writer would violate the exclusive publisher check even when idle.
+        publisher = shared_publisher
+        if publisher is None:
+            publisher = node.create_publisher(McCustomJointCommand, "/aima/mc/custom/joint/command",
+                                              QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
         command = McCustomJointCommand()
         command.joints = [JointCommand(name=name, velocity=0., stiffness=waist.STIFFNESS, damping=waist.DAMPING)
                           for name in UPPER]

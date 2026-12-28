@@ -34,6 +34,8 @@ def battery_state(msg):
 class LinkSession:
     """Child-side command handling, separate from ROS so it can be tested with a fake transport."""
 
+    upper_publisher = None
+
     def __init__(self, transport, send, motion=None, light=None):
         from preset_postures import PresetController, MotionTracker
         self._controller, self._tracker_type = PresetController, MotionTracker
@@ -179,6 +181,13 @@ class LinkSession:
             t.deadline = float("inf")
         self.send(("reply", rid, result))
 
+    def close(self):
+        pass
+
+    @property
+    def streaming(self):
+        return False
+
     def tick(self):
         if self.light is not None:
             self.light.tick()
@@ -193,10 +202,10 @@ class LinkSession:
 
 
 def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None, locomotion=False,
-             replay_enabled=False):
+             replay_enabled=False, session_factory=LinkSession):
     from common import logsafe
     logsafe.install(check_fd=False)
-    motion = speech = None
+    motion = speech = session = None
     from sdk_network import vendor_node
     try:
         try:
@@ -239,10 +248,11 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
                 node.create_subscription(McCommonState, "/aima/mc/common/state",
                                          observe_motion, qos_profile_sensor_data)
             transport = RobotTransport(node, cancelled, float("inf"))
-            session = LinkSession(transport, conn.send, motion, LedTransport(node, conn.send))
+            session = session_factory(transport, conn.send, motion, LedTransport(node, conn.send))
             if motion is not None:
                 from upper_replay import DEFAULT_REPLAY_DIR, attach_replay
-                session.replay = attach_replay(node, motion, replay_enabled, storage_dir=DEFAULT_REPLAY_DIR)
+                session.replay = attach_replay(node, motion, replay_enabled, storage_dir=DEFAULT_REPLAY_DIR,
+                                               shared_publisher=session.upper_publisher)
                 # Only validated clips in the playback process are selectable.
                 session.replay.on_catalog = lambda names: conn.send(("replay_catalog", names))
                 session.replay.publish_catalog()
@@ -291,13 +301,20 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
                 rclpy.spin_once(node, timeout_sec=.05)
             conn.send(("initialized",))
             while rclpy.ok() and not closing:
+                streaming = session.streaming
+                if streaming and conn.poll():
+                    receive()
+                    if closing:
+                        break
                 if inbox:
                     session.handle(*inbox.popleft())
-                rclpy.spin_once(node, timeout_sec=.02 if locomotion else .05)
+                rclpy.spin_once(node, timeout_sec=.005 if streaming else (.02 if locomotion else .05))
                 session.tick()
         finally:
             if speech is not None:
                 speech.close()
+            if session is not None:
+                session.close()
             if motion is not None:
                 # The MC state reaches the motion worker through this node: keep it spinning
                 # while a waist turn eases back, or the turn stops on a stale state.

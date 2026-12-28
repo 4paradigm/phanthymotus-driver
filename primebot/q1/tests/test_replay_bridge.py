@@ -16,6 +16,7 @@ from replay_controller import ReplayController
 from arm_gesture import ArmGestureCard
 from upper_replay import JOINT_VELOCITIES, UPPER, attach_replay
 from vendor_link import LinkSession
+from teleop_vendor_link import TeleopLinkSession, _teleop_session
 
 # SDK custom-upper example stand pose, radians (2 waist + 8 arm joints).
 STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)
@@ -23,6 +24,66 @@ STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .
 
 def stamp(t):
     return NS(sec=t // 10**9, nanosec=t % 10**9)
+
+
+class TeleopReplayIntegrationTest(unittest.TestCase):
+    def test_shared_publisher_and_output_guard(self):
+        node = Mock()
+        node.count_publishers.return_value = 1
+        motion = Mock(node=node, state={"busy": False})
+        motion.standing_mode.return_value = NS(action_desc="BIPED_CUSTOM_UPPER")
+        msgs = NS(JointCommand=NS, McCustomJointCommand=lambda: NS(header=NS(sequence=0, stamp=stamp(0))))
+        qos = NS(QoSProfile=NS, ReliabilityPolicy=NS(BEST_EFFORT=1), qos_profile_sensor_data=object())
+        with patch.dict(sys.modules, {"aimdk_msgs.msg": msgs, "rclpy.qos": qos,
+                                      "sensor_msgs.msg": NS(JointState=NS)}):
+            session = _teleop_session(Mock(), Mock(), motion, None, acquire_cancel=Mock())
+            writer = node.create_publisher.return_value
+            writer.get_subscription_count.return_value = 1
+            self.assertIs(session.upper_publisher, writer)
+            for enabled in (False, True):
+                replay = attach_replay(node, motion, enabled, storage_dir=None,
+                                       shared_publisher=session.upper_publisher)
+                self.assertEqual(replay.output_enabled, enabled)
+                if not enabled:
+                    with self.assertRaisesRegex(ValueError, "upper_replay_disabled"):
+                        replay.check()
+                    continue
+                replay.check()
+                node.get_clock.return_value.now.return_value.to_msg.return_value = stamp(1)
+                replay.publish(STAND)
+                writer.publish.assert_called_once()
+                node.count_publishers.return_value = 2
+                with self.assertRaisesRegex(ValueError, "exclusive_publisher_required"):
+                    replay.check()
+            node.create_publisher.assert_called_once()
+
+    def test_teleop_and_replay_exclusion_in_both_directions(self):
+        replies = []
+        backend = Mock(active=False, cleanup_pending=False)
+        session = TeleopLinkSession(Mock(), replies.append, teleop=backend)
+        session.replay = Mock(playing=True, capture=None)
+        def call(kind, action):
+            session.handle(kind, "id", (action, {}), time.monotonic() + 1)
+            return replies.pop()[2]
+
+        for playing, capture in ((True, None), (False, [])):
+            session.replay.playing, session.replay.capture = playing, capture
+            self.assertFalse(call("teleop", "availability")["available"])
+            self.assertFalse(call("teleop", "acquire")["ok"])
+            self.assertFalse(call("teleop", "command")["ok"])
+        backend.acquire.assert_not_called()
+        backend.command.assert_not_called()
+        session.replay.capture = None
+        self.assertTrue(call("teleop", "availability")["available"])
+        backend.active = True
+        for op in ("capture", "play"):
+            self.assertFalse(call("replay", op)["accepted"])
+        self.assertFalse(call("replay_mode", "custom_upper")["accepted"])
+        session.replay.handle.assert_not_called()
+        session.replay.handle.return_value = {"state": "idle"}
+        self.assertEqual(call("replay", "info")["state"], "idle")
+        self.assertEqual(call("replay", "list_clips")["state"], "idle")
+        backend.release.assert_not_called()
 
 
 class ReplayBridgeTest(unittest.TestCase):
