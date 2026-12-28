@@ -80,6 +80,7 @@ def test_cold_descriptor_and_image():
     tool, = bundle.get_all_tools()
     assert tool["type"] == "actuator" and tool["topic_in"][0]["format"] == "control/velocity"
     assert tool["inputSchema"]["x-hooks"]["on_interrupt_motion"]["action"] == "pause"
+    assert tool["inputSchema"]["x-completion"]["actions"] == ["retry_stop"]
     assert {"name": card.PREFIX, "type": "actuator"} in yaml.safe_load((DRIVER / "driver.yaml").read_text())["cards"]
     docker = (DRIVER / "Dockerfile").read_text()
     assert all(file in docker for file in ("common/control/", "base_servo.py", "base_servo_worker.py"))
@@ -306,6 +307,22 @@ def wait_for(predicate):
     pytest.fail("timed out waiting for servo state")
 
 
+def retry_stop(card, monkeypatch):
+    calls = []
+    monkeypatch.setattr(servo, "acp_notify", lambda *args, tool: calls.append((*args, tool)))
+    bundle = DriverBundle([card])
+    reply = bundle.dispatch("base_servo", {"action": "retry_stop", "confirm_exclusive": True})
+    assert reply["state"] == "stopping" and not calls
+    assert reply["action_id"].response_mark
+    bundle.action_response_sent(reply["action_id"])
+    card.thread.join(5)
+    assert not card.thread.is_alive() and len(calls) == 1
+    action_id, status, result, tool = calls[0]
+    assert action_id == reply["action_id"] and tool == "base_servo"
+    assert status == ("completed" if result["state"] == "idle" else "error")
+    return result
+
+
 @pytest.mark.parametrize("failure", ["none", "release", "stream", "feedback", "no_ack",
                                      "arrived", "unsettled", "denied", "late_reply", "late_no_ack",
                                      "wake", "cancel_wake", "drift_wake"])
@@ -319,6 +336,18 @@ def test_sdk_process_with_fake_vendor_modules(tmp_path, monkeypatch, failure):
     if not sdk.is_file() and sys.version_info < (3, 11):
         pytest.skip("worker requires Python -P")
     log = tmp_path / "commands"
+    (tmp_path / "localization.py").touch()
+    (tmp_path / "odometry.py").write_text(f"""
+import threading, time
+from types import SimpleNamespace
+def has_odom_dev(): return {failure == 'release'}
+def odom_state(cb):
+    def report():
+        while True:
+            cb(SimpleNamespace(x=0., y=0., theta=0., timestamp_ns=time.monotonic_ns()))
+            time.sleep(.02)
+    threading.Thread(target=report, daemon=True).start()
+""")
     (tmp_path / "py_client_common.py").write_text("""
 class ClientConfig: pass
 def init_client(config): return True
@@ -353,6 +382,7 @@ def send_third_expected_speed(cmd):
     return True
 def close_third_speed_ctrl():
     record("release")
+    if not attempts and {failure == 'no_ack'}: return True
     if {failure in ('no_ack', 'late_no_ack')}: raise RuntimeError("lost reply")
     return {failure != 'release'}
 """)
@@ -387,6 +417,7 @@ def close_third_speed_ctrl():
             wait_for(lambda: not card.thread.is_alive())
             assert log.read_text().splitlines() == ["acquire"]
             assert card.fault == "control_refused" and card.confirmed is False
+            assert card.dispatch("retry_stop", {"confirm_exclusive": True})["state"] == "error"
             assert "error" in drive.dispatch("move", {"vx": .1, "duration_s": 1})
             assert card.dispatch("stop", {})["state"] == "error"
             assert card.dispatch("recover", {"confirm_control_free": "true"})["state"] == "error"
@@ -396,6 +427,7 @@ def close_third_speed_ctrl():
             monkeypatch.setattr(servo, "stationary", lambda read, timeout: timeout == 2.)
             result = card.dispatch("recover", confirmed)
             assert result["state"] == "idle" and not card.relative.busy()
+            assert not card.cancel.is_set()
             assert all(result[key] is None for key in ("zero_accepted", "released", "stop_confirmed"))
             assert log.read_text().splitlines() == ["acquire"]
             return
@@ -439,6 +471,34 @@ def close_third_speed_ctrl():
             assert card.dispatch("resume", {"confirm_motion": True})["state"] == "error"
             assert card.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
             assert "error" in card.relative.dispatch("move", {"x_m": .1})
+            token = card.cancel
+            before = log.read_text()
+            card.read = sample
+            result = retry_stop(card, monkeypatch)
+            events = log.read_text()[len(before):].splitlines()
+            if failure == "unsettled":
+                assert not events and len(processes) == 1  # Only feedback was missing.
+            else:
+                assert events[-1] == "release" and set(events[:-1]) == {"zero"}
+                assert len(processes) == 2
+            if failure == "late_no_ack":
+                assert result["state"] == "error" and card.relative.busy()
+                assert card.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
+                return
+            if failure == "release":
+                assert result["state"] == "error" and result["stop_basis"] == "at_rest"
+                assert result["stop_confirmed"] is False and card.relative.busy()
+                assert card.dispatch("recover", {})["state"] == "error"
+                result = card.dispatch("recover", {"confirm_control_free": True})
+                assert result["released"] is result["zero_accepted"] is None
+                assert result["stop_basis"] == "verified_free"
+            else:
+                assert result["released"] and result["zero_accepted"]
+                assert result["stop_basis"] == "released"
+            assert result["state"] == "idle" and result["stop_confirmed"] and not card.relative.busy()
+            assert token is not card.cancel and not card.cancel.is_set()
+            assert card.dispatch("resume", {"confirm_motion": True})["state"] == "error"
+            assert log.read_text() == before + "".join(e + "\n" for e in events)
         else:
             assert info["stop_confirmed"] and info["released"] and info["zero_accepted"], info
             assert card.relative._servo_cancel is None
@@ -731,6 +791,127 @@ def test_stop_unconfirmed_locks_timed_motion_until_feedback(monkeypatch):
     assert card.state == "error" and card.relative.busy()
     assert "error" in drive.dispatch("move", {"vx": .1, "duration_s": 1})
     assert not drive._responses and card.dispatch("stop", {})["stop_confirmed"] is False
+
+
+@pytest.mark.parametrize("values", [servo.ZERO, None])
+def test_watchdog_preserves_prior_fault(clock, values):
+    card = active()
+    card.dry = False
+    card._receive(frame(values=values), card.cancel)
+    card.fault = "stale_feedback"
+    time.sleep(.4)
+    card._tick()
+    assert card.cancel.is_set() and card.fault == "stale_feedback"
+
+
+def locked_servo():
+    card = make(LIVE)
+    card.relative.reserve_servo(card.cancel)
+    card.dry = card.confirmed = False
+    card.state, card.fault = "error", "stop_unconfirmed"
+    card.cancel.set()
+    return card
+
+
+@pytest.mark.parametrize("failure", ["spawn", "crash", "timeout", "empty", "malformed", "refused",
+                                     "unknown_basis", "wrong_status", "wrong_reason", "wrong_type"])
+def test_failed_retry_keeps_lock_and_allows_another_attempt(monkeypatch, failure):
+    import os
+    import subprocess
+
+    card = locked_servo()
+    token = card.cancel
+    killed = []
+
+    def spawn(child, fd):
+        assert child is None
+        if failure == "spawn":
+            raise OSError
+        result = {"stop_confirmed": True, "stop_reason": "stopped", "stop_basis": "released"}
+        report = {"status": "cancelled", "result": result}
+        if failure == "wrong_status":
+            report["status"] = "error"
+        elif failure == "wrong_reason":
+            result["stop_reason"] = "worker_timeout"
+        elif failure == "unknown_basis":
+            result["stop_basis"] = "other"
+        elif failure in ("refused", "wrong_type"):
+            result["stop_confirmed"] = False if failure == "refused" else 1
+        os.write(fd, {"empty": b"", "malformed": b"{"}.get(failure, json.dumps(report).encode()))
+
+        def wait(timeout=None):
+            if failure == "timeout" and timeout:
+                raise subprocess.TimeoutExpired("stop_only", timeout)
+            if failure == "timeout":
+                killed.append("reaped")
+            return int(failure == "crash")
+
+        return SimpleNamespace(wait=wait, kill=lambda: killed.append("kill"))
+
+    monkeypatch.setattr(card, "_spawn", spawn)
+    monkeypatch.setattr(servo, "stationary", lambda *a, **kw: True)
+    result = retry_stop(card, monkeypatch)
+    assert result["state"] == "error" and result["recovery_error"] and result["stop_confirmed"] is False
+    assert card.cancel is token and card.relative.busy()
+    assert card.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
+    if failure == "timeout":
+        assert killed == ["kill", "reaped"]
+    monkeypatch.setattr(card, "_stop_only", lambda: "released")
+    assert retry_stop(card, monkeypatch)["state"] == "idle" and not card.relative.busy()
+
+
+def test_retry_serializes_motion_and_checks_feedback_again(monkeypatch):
+    card = locked_servo()
+    drive = timed_peer(card)
+    calls = []
+    start, finish = threading.Event(), threading.Event()
+
+    def stop_only():
+        start.set()
+        assert finish.wait(3)
+        return "released"
+
+    monkeypatch.setattr(card, "_stop_only", stop_only)
+    monkeypatch.setattr(servo, "acp_notify", lambda *a, **kw: calls.append(a))
+    card.read = lambda: 1 / 0
+    for flag in (None, False, 1, "true"):
+        assert card.dispatch("retry_stop", {"confirm_exclusive": flag})["state"] == "error"
+    args = {"confirm_exclusive": True}
+    reply = card.dispatch("retry_stop", args)
+    assert start.wait(2)
+    try:
+        assert card.dispatch("stop", {})["state"] == "stopping"
+        for action in ("start", "resume", "retry_stop", "recover"):
+            assert card.dispatch(action, args)["state"] == "error"
+        assert "error" in drive.dispatch("move", {"vx": .1, "duration_s": 1})
+        assert "error" in card.relative.dispatch("move", {"x_m": .1})
+    finally:
+        finish.set()
+    wait_for(lambda: card.state == "error")
+    card.response_sent("wrong_id")
+    assert not calls and card.relative.busy() and card.confirmed is False
+    assert card.recovery_error == "ZeroDivisionError"
+    card.response_sent(reply["action_id"])
+    card.thread.join(2)
+    assert len(calls) == 1 and calls[0][1] == "error"
+    monkeypatch.setattr(card, "_stop_only", lambda: pytest.fail("duplicate release"))
+    monkeypatch.setattr(servo, "stationary", lambda *a, **kw: False)
+    assert retry_stop(card, monkeypatch)["state"] == "error" and card.relative.busy()
+    monkeypatch.setattr(servo, "stationary", lambda *a, **kw: True)
+    assert retry_stop(card, monkeypatch)["state"] == "idle" and not card.relative.busy()
+
+
+def test_retry_thread_start_failure_preserves_interlock(monkeypatch):
+    card = locked_servo()
+
+    def fail(_):
+        raise RuntimeError
+
+    monkeypatch.setattr(threading.Thread, "start", fail)
+    assert card.dispatch("retry_stop", {"confirm_exclusive": True})["state"] == "error"
+    assert card.thread is card.retry_id is None and card.relative.busy()
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        card.stop()
 
 
 def test_service_opt_in_requires_independent_session_confirmation(monkeypatch):

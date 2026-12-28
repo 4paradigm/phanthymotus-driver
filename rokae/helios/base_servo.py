@@ -10,13 +10,14 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from uuid import uuid4
 
 from common.control import ControlSink, parse_descriptor
 from common.vendor_runtime import tool
 
 from .chassis_move import MAX_ANGULAR_DEG_S, MAX_LINEAR_M_S
 from .feedback import positive_number
-from .relative_move import DRIVER_ROOT
+from .relative_move import DRIVER_ROOT, RESPONSE_WAIT_S, ActionId, acp_notify
 from .relative_move_worker import (
     ANGULAR_ACCEL,
     AT_REST_M,
@@ -34,6 +35,7 @@ COMMAND_CAP_MS = 3 * 1000 // HZ
 NAVI_FIELDS = {"schema", "source", "seq", "stamp_ms", "obs_stamp_ms", "ttl_ms",
                "priority", "mode", "dof", "values", "control_interface"}
 TOPIC = "/actucore/navi/cmd"
+RETRY_TIMEOUT_S = 25  # Same worker budget as relative_move's 15 s stop_only + 10 s grace.
 
 
 def deployment(config):
@@ -141,6 +143,9 @@ class HeliosBaseServo:
         self.state, self.topic, self.dry = "idle", TOPIC, True
         self.writes = 0
         self.fault = self.last = self.zeroed = self.released = self.confirmed = None
+        self.stop_basis = self.recovery_error = None
+        self.retry_id = None
+        self.response = threading.Event()
         self.received = self.accepted = self.rejected = 0
         self.output = ZERO
         self.deadline = 0.
@@ -152,7 +157,8 @@ class HeliosBaseServo:
             "start": (["input_topic", "input_topics", "dry_run", "confirm_motion"], "订阅 Navi 速度流，默认空跑"),
             "pause": ([], "暂停并停车释放控速"), "stop": ([], "停用订阅并停车释放控速"),
             "resume": (["confirm_motion"], "重新准入，只接受恢复后生成的帧"),
-            "recover": (["confirm_control_free"], "仅在控速申请被拒后，人工核对控制权并重新检查停稳"),
+            "retry_stop": (["confirm_exclusive"], "停车未确认时重试零速与交权，复查新鲜停稳反馈"),
+            "recover": (["confirm_control_free"], "仅在申请被拒或重试仅证实静止时，人工核对控制权并复查停稳"),
             "info": ([], "查询控制描述、帧统计、停车与释放证据"),
         }
         schema = {"type": "object", "required": ["action"], "properties": {
@@ -162,9 +168,11 @@ class HeliosBaseServo:
                              "description": "画布传入的唯一底盘速度话题"},
             "dry_run": {"type": "boolean", "default": True, "description": "空跑不申请控速、不写底盘"},
             "confirm_control_free": {"type": "boolean", "description": "现场已独立核实无遗留控速且底盘静止"},
+            "confirm_exclusive": {"type": "boolean", "description": "已排除其他控制方，现场允许本次重试停车和交权"},
             "confirm_motion": {"type": "boolean", "description": "本次实控已核实独占、失联保护和现场急停"}},
             "x-action-params": {k: {"params": p, "description": d} for k, (p, d) in actions.items()},
             "x-resource": "base", "x-is-dangerous": True,
+            "x-completion": {"actions": ["retry_stop"], "timeout": 45},
             "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                         "on_interrupt_all": {"action": "pause"}}}
         card = tool(self.PREFIX, "actuator", "执行官方 Navi 连续速度，前进 m/s、偏航 rad/s，默认空跑。",
@@ -178,10 +186,11 @@ class HeliosBaseServo:
 
     def stop(self):
         self.dispatch("stop", {})
-        if self.thread:
-            self.thread.join(timeout=9)
-            if self.thread.is_alive() or self.confirmed is False:
-                raise RuntimeError("base_servo stop unconfirmed; verify physical stop and control ownership on site")
+        thread = self.thread
+        if thread:
+            thread.join(timeout=RETRY_TIMEOUT_S + 15 if self.retry_id else 9)
+        if (thread and thread.is_alive()) or self.confirmed is False:
+            raise RuntimeError("base_servo stop unconfirmed; verify physical stop and control ownership on site")
 
     def _info(self):
         stopping = self.cancel.is_set() and self.state in ("loading", "ready")
@@ -193,6 +202,7 @@ class HeliosBaseServo:
                 "received": self.received, "accepted": self.accepted, "rejected": self.rejected,
                 "last": self.last, "output": list(self.output), "error": self.fault,
                 "acknowledged_writes": self.writes,
+                "stop_basis": self.stop_basis, "recovery_error": self.recovery_error,
                 "remaining_ms": max(0, int((self.deadline - time.monotonic()) * 1000)),
                 "zero_accepted": self.zeroed, "released": self.released, "stop_confirmed": self.confirmed}
 
@@ -303,7 +313,8 @@ class HeliosBaseServo:
         moving = bool(self.deadline)
         outcome = self.sink.tick()
         if outcome and not self.dry and self.accepted:
-            self.fault = "command_expired" if moving else None
+            if moving and not self.fault:
+                self.fault = "command_expired"
             self.cancel.set()
         if outcome and moving:
             self.last = {"verdict": "hold", "reason": outcome.reason}
@@ -311,29 +322,105 @@ class HeliosBaseServo:
             frame, self.pending = self.pending, None
             self._submit(frame)
 
-    def _recover(self, args):
-        # Only a final refusal report proves that drive() never ran. Neither a
-        # lost report nor a failed zero/release can use this read-only path.
+    def _recover(self, action, args):
         with self.lock:
-            if (args.get("confirm_control_free") is not True or self.state != "error"
-                    or self.fault != "control_refused" or self.confirmed is not False
-                    or self.writes or self.thread.is_alive()):
-                return {"state": "error", "error": "requires refused control and verified free ownership"}
-            session = self.cancel
-        # Bound this synchronous MCP call separately from motion shutdown.
-        # The full AT_REST_S interval of new observations is still required.
-        quiet = stationary(self.read, timeout=2.)
+            if (self.state != "error" or self.confirmed is not False or self.dry or not self.enabled
+                    or (self.thread and self.thread.is_alive())):
+                return {"state": "error", "error": "requires a finished, unconfirmed live session"}
+            if action == "retry_stop":
+                if self.fault != "stop_unconfirmed" or args.get("confirm_exclusive") is not True:
+                    return {"state": "error", "error": "requires stop_unconfirmed and verified exclusive access"}
+                action_id = ActionId(f"helios_servo_stop_{uuid4().hex[:12]}")
+                self.retry_id = action_id
+                self.response.clear()
+                self.state = "stopping"
+                try:
+                    self.thread = threading.Thread(target=self._retry_stop, args=(action_id,), daemon=True)
+                    self.thread.start()
+                except (RuntimeError, OSError) as exc:
+                    self.thread = self.retry_id = None
+                    self.state = "error"
+                    return {"state": "error", "error": type(exc).__name__}
+                return {"state": "stopping", "action_id": action_id}
+            refused = self.fault == "control_refused" and not self.writes
+            if args.get("confirm_control_free") is not True or not (refused or self.stop_basis == "at_rest"):
+                return {"state": "error", "error": "requires refusal or at_rest and verified free ownership"}
+            self.state = "stopping"  # Serialize read-only checks with retries and new sessions.
+        return self._finish_recovery("refused" if refused else "verified_free")
+
+    def response_sent(self, action_id):
         with self.lock:
-            if not quiet or self.cancel is not session or self.state != "error":
-                return {"state": "error", "error": "stationary feedback in the same session required"}
-            self.relative.release_servo(session)
-            self.confirmed = self.fault = None  # No motion session, no fabricated release ack.
-            self.state = "idle"
+            if self.retry_id == action_id:
+                self.response.set()
+
+    def _retry_stop(self, action_id):
+        # If both receipts survived, only the fresh stop observation needs retrying.
+        basis = "released" if self.zeroed is True and self.released is True else None
+        error = None
+        if not basis:
+            try:
+                basis = self._stop_only()
+            except Exception as exc:  # noqa: BLE001 - preserve interlock on any worker failure
+                error = type(exc).__name__
+        reply = self._finish_recovery(basis, error)
+        self.response.wait(RESPONSE_WAIT_S)
+        status = "completed" if reply["state"] == "idle" else "error"
+        try:
+            acp_notify(action_id, status, reply, tool=self.PREFIX)
+        finally:
+            with self.lock:
+                self.retry_id = None
+
+    def _finish_recovery(self, basis, error=None):
+        try:
+            if basis and not stationary(self.read, timeout=2.):
+                error = "stationary_feedback_required"
+        except Exception as exc:  # noqa: BLE001 - feedback failures must leave recovery retryable
+            error = type(exc).__name__
+        with self.lock:
+            if basis == "released":
+                self.zeroed = self.released = True
+            elif basis == "at_rest":
+                # The SDK did not acknowledge both operations. Rest alone cannot prove ownership.
+                self.zeroed = self.released = None
+                error = error or "verify_control_free"
+            if basis not in ("refused", "verified_free"):
+                self.stop_basis = basis
+            if error or not basis:
+                self.state = "error"
+                self.recovery_error = error or "stop_only_failed"
+            else:
+                self.relative.release_servo(self.cancel)
+                self.cancel = threading.Event()
+                self.confirmed = None if basis == "refused" else True
+                self.stop_basis = basis
+                self.state = "idle"
+                self.fault = self.recovery_error = None
             return self._info()
 
+    def _stop_only(self):
+        # No command socket or motion callback is passed to the recovery interpreter.
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb", buffering=0) as results:
+            with os.fdopen(writer, "wb") as out:
+                proc = self._spawn(None, out.fileno())
+            try:
+                code = proc.wait(timeout=RETRY_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+            os.set_blocking(reader, False)
+            report = json.loads(results.read(4096))
+        result = report["result"]
+        if (code == 0 and report["status"] == "cancelled" and result.get("stop_confirmed") is True
+                and result.get("stop_reason") == "stopped" and result.get("stop_basis") in ("released", "at_rest")):
+            return result["stop_basis"]
+        return None
+
     def dispatch(self, action, args):
-        if action == "recover":
-            return self._recover(args)
+        if action in ("recover", "retry_stop"):
+            return self._recover(action, args)
         with self.lock:
             if action == "info":
                 return self._info()
@@ -389,6 +476,7 @@ class HeliosBaseServo:
         self.writes = 0
         self.want_idle = False
         self.fault = self.confirmed = self.zeroed = self.released = self.last = None
+        self.stop_basis = self.recovery_error = None
         self.received = self.accepted = self.rejected = 0
         try:
             self._reset()
@@ -476,15 +564,22 @@ class HeliosBaseServo:
         if reason != "stopped":
             self.fault = reason
         if self.confirmed is False:
-            self.confirmed = zeroed is True and released is True and stationary(self.read)
+            if zeroed is True and released is True:
+                self.stop_basis = "released"
+                self.confirmed = stationary(self.read)
             if not self.confirmed:
                 self.fault = "stop_unconfirmed"
 
     def _spawn(self, child, result_fd):
         caps = self.raw["limits"]["upper"]
-        args = ["/opt/sdk-python/bin/python3.12", "-P", str(Path(__file__).with_name("base_servo_worker.py")),
-                str(child.fileno()), self.host, self.port, str(caps[0]), str(caps[5]), str(result_fd)]
-        return subprocess.Popen(args, pass_fds=(child.fileno(), result_fd), env={
+        args = ["/opt/sdk-python/bin/python3.12", "-P", str(Path(__file__).with_name("base_servo_worker.py"))]
+        if child is None:
+            args.extend(["stop_only", self.host, self.port, str(result_fd)])
+            fds = (result_fd,)
+        else:
+            args.extend([str(child.fileno()), self.host, self.port, str(caps[0]), str(caps[5]), str(result_fd)])
+            fds = (child.fileno(), result_fd)
+        return subprocess.Popen(args, pass_fds=fds, env={
             **os.environ, "PYTHONPATH": os.pathsep.join(("/opt/vmr-sdk/lib", str(DRIVER_ROOT))),
             "LD_LIBRARY_PATH": "/opt/vmr-sdk/lib"})
 

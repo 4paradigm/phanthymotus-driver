@@ -61,7 +61,7 @@ def drive(nav, channel, cancel, health, max_v, max_w):
         wake_limit = motion.WAKE_S if moved else motion.WAKE_MAX_S
         if not state or (state == "waking" and time.monotonic() - started >= wake_limit):
             return "chassis_fault"
-        cmd = twist(nav, vx, wz)
+        cmd = motion.twist(nav, vx, 0., wz)
         if time.monotonic() >= until:
             return "expired"
         if cancel.is_set():
@@ -71,14 +71,6 @@ def drive(nav, channel, cancel, health, max_v, max_w):
         pull = "ack"
         cancel.wait(max(0, period - (time.monotonic() - began)))
     return "stopped"
-
-
-def twist(nav, vx, wz):
-    cmd = nav.Twist()
-    cmd.linear, cmd.angular = nav.Vector3(), nav.Vector3()
-    cmd.linear.x, cmd.linear.y, cmd.linear.z = vx, 0., 0.
-    cmd.angular.x, cmd.angular.y, cmd.angular.z = 0., 0., wz
-    return cmd
 
 
 def run(nav, channel, cancel, health, max_v, max_w):
@@ -108,7 +100,7 @@ def run(nav, channel, cancel, health, max_v, max_w):
         reason = type(exc).__name__
     finally:
         try:
-            zeroed = bool(nav.send_third_expected_speed(twist(nav, 0., 0.)))
+            zeroed = bool(nav.send_third_expected_speed(motion.twist(nav, 0., 0., 0.)))
         finally:
             released = bool(nav.close_third_speed_ctrl())
     return reason, zeroed, released
@@ -142,6 +134,10 @@ def main(fd, host, port, max_v, max_w):
 
 if __name__ == "__main__":
     try:
+        if sys.argv[1] == "stop_only":
+            _, _, host, port, result_fd = sys.argv
+            motion.LOG_NAME = "base_servo"
+            os._exit(motion.serve(host, port, 15, result_fd, "stop_only", None))
         outcome = main(*sys.argv[1:-1])
         os.write(int(sys.argv[-1]), json.dumps(outcome).encode())
     except Exception as exc:  # noqa: BLE001 - never hang in SDK teardown

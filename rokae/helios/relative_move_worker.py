@@ -475,6 +475,14 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
     return serve(host, port, timeout_s, result_fd, mode, motion)
 
 
+def twist(nav, vx, vy, wz):
+    command = nav.Twist()
+    command.linear, command.angular = nav.Vector3(), nav.Vector3()
+    command.linear.x, command.linear.y, command.linear.z = vx, vy, 0.0
+    command.angular.x, command.angular.y, command.angular.z = 0.0, 0.0, wz
+    return command
+
+
 def serve(host, port, timeout_s, result_fd, mode, motion):
     """Connect, wait for feedback and a startable base, acquire speed control, run
     motion(feedback, exceptions, send, stop, deadline) -> (status, result), then zero the speed
@@ -523,13 +531,6 @@ def serve(host, port, timeout_s, result_fd, mode, motion):
     if not nav.has_nav_dev():
         return finish("error", {"stop_reason": "chassis has no navigation device"})
 
-    def twist(vx, vy, wz):
-        command = nav.Twist()
-        command.linear, command.angular = nav.Vector3(), nav.Vector3()
-        command.linear.x, command.linear.y, command.linear.z = vx, vy, 0.0
-        command.angular.x, command.angular.y, command.angular.z = 0.0, 0.0, wz
-        return command
-
     def release():
         """Zero the speed and release speed control; True only if the SDK accepted both.
 
@@ -539,7 +540,7 @@ def serve(host, port, timeout_s, result_fd, mode, motion):
         zeroed, began = False, time.monotonic()
         for _ in range(5):
             try:
-                zeroed = bool(nav.send_third_expected_speed(twist(0.0, 0.0, 0.0))) or zeroed
+                zeroed = bool(nav.send_third_expected_speed(twist(nav, 0.0, 0.0, 0.0))) or zeroed
             except Exception as exc:
                 log(f"zero speed failed: {exc}")
             if time.monotonic() - began > RELEASE_ZERO_S:
@@ -629,7 +630,7 @@ def serve(host, port, timeout_s, result_fd, mode, motion):
         return finish("cancelled", {"stop_reason": "cancelled", "stop_confirmed": True})
     status, result = "error", {"stop_reason": "worker_exception"}
     try:
-        status, result = motion(feedback, exceptions, lambda *v: nav.send_third_expected_speed(twist(*v)),
+        status, result = motion(feedback, exceptions, lambda *v: nav.send_third_expected_speed(twist(nav, *v)),
                                 stop, deadline)
     finally:
         confirmed = release()
