@@ -2,7 +2,11 @@
 
 适用现场为 Jetson 10.10.20.126、NUC 10.10.20.127、PndControl V1.4.0、Traditional MPC Stand。这个实验会向厂商发送真实上身参考。新版尚未通过带运动的画布闭环验收。请使用独立测试画布，停止其他动作和自动化，保留可靠悬挂、防转保护、净空和现场急停监护。**开启厂商接收本身就可能摆臂和张手，发生在第一帧之前。双手须空，人员远离机器人。**
 
-## 部署
+## 当前现场的增量更新
+
+已有 release.261225.75fa120 镜像和接收者修复时，使用 [双轴部署及回滚说明](standing_deploy/dual/README.md)。在 Adam 驱动目录执行 `python3 standing_deploy/dual/build.py ~/Downloads/Adam-Dual` 可生成配套包。保留已有证书和网络配置。下文全量部署和回退只适用于从旧开发者驱动开始的安装。
+
+## 全量部署
 
 本包由 PR 的源代码和对应的 Adam CI 镜像版本生成。仅拉取通用驱动镜像会沿用默认配置，无法替代双机部署。Jetson 的 compose.yaml 在启动时设置 ADAM_HEAD_BACKEND=standing_mpc 并挂载本机证书。保留默认部署的原有行为，开发者模式仍需单独允许全身接管。
 
@@ -18,7 +22,7 @@
        nohup bash run.sh >server.log 2>&1 </dev/null & echo $! >server.pid
        tail server.log
 
-   日志应出现 listening 和 46576。进程只接受来自 Jetson 的双向证书认证连接。勿把此端口转发到其他网络。NUC 的 eth0 用于被动 DDS，ROS_LOCALHOST_ONLY=1 仅在该进程中设置。
+   日志应出现 listening 和 46576。进程只接受来自 Jetson 的双向证书认证连接。启动脚本只为这个 NUC 进程选择已安装的 rmw_cyclonedds_cpp。画布、厂商进程和 SDK 网卡配置不变。勿把此端口转发到其他网络。NUC 的 eth0 用于被动 DDS，ROS_LOCALHOST_ONLY=1 仅在该进程中设置。
 
 3. Jetson 在原 Adam 容器仍存在时拉取指定的 PR 镜像，再切换。需要可访问镜像仓库。此包针对已核对的 Pro 现场镜像和挂载。不要在其他机型直接使用。
 
@@ -32,11 +36,17 @@
 
 1. 连接 Adam camera_head → VOP → Navi，Navi 的 head_cmd 只接 Adam head_servo，不接底盘。实例后端固定为 standing_mpc。无需勾选额外许可或在终端输入确认文字。后端须匹配驱动启动配置，无法在持有写入器的进程中热切换。该实例只允许一条输入。
 2. 启动画布。用 head_servo 下拉框选 tracking_status 并点执行。查看 standing.phase。约 3 秒的发现完成后，waiting_retarget 表示已在监听新事件。此时没有运动发布者。不要在监听前开启厂商接收。
-3. 用 Navi 的 list_visible_objects 核对 VOP 的目标 key。执行 rotate_to，target 填该 key，actuator 选 head，continuous 设 true，search 显式设 false（留空可能触发搜索）。可在接入前准备 Navi，head_servo 会丢弃此前输入。
+3. 每次重启画布，重新用 Navi 的 list_visible_objects 核对 VOP 的目标 key。执行 rotate_to，target 填该 key，actuator 选 head，continuous 设 true，search 显式设 false（留空可能触发搜索）。可在接入前准备 Navi，head_servo 会丢弃此前输入。
 4. 由现场人员按已验证的厂商操作开启 Retarget 接收。等待 settling → ready，确认双臂、双手和站姿正常。确认监护到位后在 head_servo 手动选 follow 并执行一次。仅此步允许创建本机 /joint_states 发布者。对齐完成后进入 tracking。开始与恢复只放在画布动作枚举中，不列入当前 Agent Core 的模型工具。MCP 无法辨别直接 API 调用者的身份，请限制本机及画布访问。
-5. 仅用固定目标、小偏移，画面中无人，保持在相对起点 0 至 +5° 的偏航区间。正向对应 Navi 的正 wz。超出范围不会继续转动。先核对实测变化方向、双腿平衡、其余关节和抖动，再考虑下一次实验。查看 standing.actual_deg、target_deg、writes、input_seq、fault。写入计数不能证明 MPC 采纳或电机已动。
+5. 仅用固定目标、小偏移，画面中无人，核对 tracking_status 中的 profile 和 range_deg。兼容档保持在相对起点 0 至 +5° 的偏航区间。正向对应 Navi 的正 wz。超出范围不会继续转动。先核对实测变化方向、双腿平衡、其余关节和抖动，再考虑下一次实验。查看 standing.actual_deg、target_deg、writes、input_seq、fault。写入计数不能证明 MPC 采纳或电机已动。
 6. pause、零速或视觉输入到期时冻结最后的参考角，仍持续发布保持参考。resume 后仅采纳新指令。目标丢失后不搜索，重新出现需要新鲜检测。结束时选 end_follow，确认 phase=finished，Navi 执行 stop_navigation，现场按厂商流程退出遥操，核对 retarget end、Stand 和实际站姿，再停止画布。结束不会自动转回起点或切换厂商模式。直接停止画布也会请求停发，仍需独立确认退出。
 7. 若链路断开、反馈过期、急停或接收者消失，会停止本程序输出，不自动重拨或恢复旧目标。发生异常时由现场监护按厂商应急流程处置，不能依赖软件停发来保证机身静止。确认已退出接收、站姿正常并排除原因后，停止并重新启动测试画布，以新会话重新接入。
+
+## 接入诊断
+
+NUC 在静稳后用同一次 ROS 图查询检查 /joint_states 的订阅者。接收者尚未出现、名称或可靠性尚未解析时，在已有 3 秒接入窗口内继续观察，不延长窗口。等待中仍检查接收会话、反馈、急停和中止。仅接受唯一的 adam_joint_state_subscriber 且可靠性为 RELIABLE。其他发布者、多个接收者或明确不匹配的端点会阻止接入。进入 ready 后锁定端点，消失或更换即停止，不重新绑定。
+
+日志里的 inspection 记录接入前 ROS 图，receiver_discovery 按变化记录节点名、命名空间、消息类型、可靠性和 GID。若一直未就绪，先查看这些记录及 output_stopped。看到 /robot_states 反馈或已知节点名本身不能证明接收已开启，也不能替代 follow。
 
 ## 记录与回滚
 
@@ -64,8 +74,14 @@ NUC 每次连接产生 ~/adam-standing-logs/standing-*.jsonl。可按时间对�
 
 - Jetson 复用原 motus.control/1、ControlSink、实例隔离、生命周期和限速。300 ms 从 Navi 收到检测起算，未覆盖相机及 VOP，capture_time_verified=false。现有现场 Navi 协商为 10 Hz、200 ms TTL。跨机使用单会话 TLS 1.3、序号、单调时钟对齐和最新值，约 50 Hz 心跳。截止时间不延长，500 ms 心跳失效时退出，检测到断开则立即停发。
 - NUC 读取 Stand、PAC 和已有 DDS 状态。识别新 retarget start 后，允许实测肩肘向中性位调整。连续 500 ms 静稳后锁定，ROS 匹配后再核对新反馈。仅发送 19 项身体参考，非颈部 17 项不变，不填腿、高度或手指。两个主机均不创建 LowCmd 或 HandCmd 发布者。切换前后手指行为由厂商决定。
-- NUC 以 100 Hz 生成参考。初期 Yaw 为接入后起点至 +5°，总角度仍受 ±55° 限制。Pitch 默认锁定，仅离线验证了双轴，单独完成现场验收前保持关闭。参考速率上限来自实测 5°、2 秒五次曲线的 4.6875°/s 峰值，起步限制加速度，反向不沿旧方向滑行。零速直接停止积分，位置保持连续。未做时延增益补偿。
+- NUC 以 100 Hz 生成参考。默认 legacy 的 Yaw 为接入后起点至 +5°，总角度仍受 ±55° 限制。Pitch 默认锁定，仅离线验证了双轴，单独完成现场验收前保持关闭。参考速率上限来自实测 5°、2 秒五次曲线的 4.6875°/s 峰值，起步限制加速度，反向按加速度减速，若上游限速仍给出旧符号则先归零。零速直接停止积分，位置保持连续。未做时延增益补偿。
 - 真机记录 1798194542294629769 对应 standing-arm-settle。实测 4.5751°、回程残差 0.4704°、T50 约 168 ms。历史结果仅支持该次 Yaw 往返。170 ms 纯延迟敏感性回放在限速下出现约 0.797° 的参考差，无法预测真实闭环稳定性。新链路带载时序、闭环超调、Pitch、断流后的厂商保持和实际交权仍须现场核实。
+
+## 双向控制与观测
+
+dual_small 使用起点附近两轴 ±5°，dual 使用绝对 Yaw ±55°、Pitch ±45°。保持 [厂商颈部范围](https://wiki.pndbotics.com/robot/humanoid_robot/) 内的原驱动主动边界。完整档每轴 12°/s、45°/s² 为待实测的工程初值，低于原 0.5 rad/s 速率上限。按 168 ms 估计约 2° 延迟差，满速反向的理想刹车距离约 1.6°。这两项不替代实际闭环验证。临近边界按剩余距离减速，反馈提前量 5° 和异常跟踪差 10° 独立于行程设置。两轴均以零速立即保持，不向编码器位置回跳。
+
+离线复现时，将仓库根和 Adam 目录加入 PYTHONPATH，执行 `python3 standing_deploy/replay.py 上周Yaw.jsonl 历史Navi.jsonl 本轮画布NUC.jsonl 输出目录`。历史输入回放不含视觉反馈。闭环模拟采用延迟和摩擦假设，不能替代 MPC 或真机验收。
 
 ## 从同一提交生成部署目录
 

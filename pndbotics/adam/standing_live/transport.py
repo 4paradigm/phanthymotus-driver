@@ -139,7 +139,7 @@ class LocalRos:
                          start_parameter_services=False, use_global_arguments=False)
         self.message = JointState
         self.received = 0
-        self.pub = self.peer = None
+        self.pub = self.peer = self.discovery = None
         self.node.create_subscription(JointState, "/robot_states", self.record, qos_profile_sensor_data)
         self.executor = SingleThreadedExecutor(context=self.context)
         self.executor.add_node(self.node)
@@ -159,17 +159,39 @@ class LocalRos:
     def observe(self):
         self.executor.spin_once(timeout_sec=0.)
 
-    def receiver(self):
+    def receiver(self, *, discovering=False):
         from rclpy.qos import ReliabilityPolicy
         peers = self.node.get_subscriptions_info_by_topic("/joint_states")
         writers = self.node.get_publishers_info_by_topic("/joint_states")
+        if discovering:
+            # Log the exact sample used for admission, including unresolved DDS names.
+            snapshot = dict(subscribers=[
+                dict(node=p.node_name, namespace=p.node_namespace, type=p.topic_type,
+                     reliability=p.qos_profile.reliability.name, gid=bytes(p.endpoint_gid).hex())
+                for p in peers], writers=[w.node_name for w in writers])
+            if snapshot != self.discovery:
+                self.discovery = snapshot
+                emit("receiver_discovery", **snapshot)
         if len(writers) != int(self.pub is not None) or any(
                 w.node_name != self.node.get_name() for w in writers):
             raise ValueError("another /joint_states publisher is present")
-        if (len(peers) != 1 or peers[0].node_name != "adam_joint_state_subscriber"
-                or peers[0].qos_profile.reliability != ReliabilityPolicy.RELIABLE):
+        # Discovery can lag the endpoint. Never wait on an ownership conflict
+        # or substitute a new endpoint once a receiver has been selected.
+        pending = discovering and self.peer is None and self.pub is None
+        if pending and not peers:
+            return None
+        if len(peers) != 1:
             raise ValueError("exclusive SPPRO receiver unavailable")
-        gid = bytes(peers[0].endpoint_gid)
+        peer = peers[0]
+        name, qos = peer.node_name, peer.qos_profile.reliability
+        expected = "adam_joint_state_subscriber"
+        if name != expected or qos != ReliabilityPolicy.RELIABLE:
+            if (pending and name in ("", "_NODE_NAME_UNKNOWN_", expected)
+                    and qos in (ReliabilityPolicy.RELIABLE, ReliabilityPolicy.UNKNOWN,
+                                ReliabilityPolicy.SYSTEM_DEFAULT)):
+                return None
+            raise ValueError("exclusive SPPRO receiver unavailable")
+        gid = bytes(peer.endpoint_gid)
         if self.peer is not None and self.peer != gid:
             raise ValueError("SPPRO receiver changed")
         return gid

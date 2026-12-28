@@ -8,12 +8,23 @@ from collections import deque
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 
-from .transport import (Sensors, LocalRos, Session, JOINTS, IY, IP, PERIOD,
-                           OBSERVE_SEC, aligned, emit, preflight)
-from .transition import Pair, Transition, crossing, MAX_AGE
 from .hand_feedback import add_readers, read_hands, require_hand_data
-from .motion import Neck
 from .link import ZERO, serve
+from .motion import AXES, PROFILES, Neck, profile
+from .transition import MAX_AGE, Pair, Transition, crossing
+from .transport import (
+    IP,
+    IY,
+    JOINTS,
+    OBSERVE_SEC,
+    PERIOD,
+    LocalRos,
+    Sensors,
+    Session,
+    aligned,
+    emit,
+    preflight,
+)
 
 EXIT = ("post handle", "stop", "end", "session cleared")
 NECK = ("dof_pos/neckPitch", "dof_pos/neckYaw")
@@ -69,7 +80,14 @@ def observe(sensors, ros, event):
     return Pair(state, cmd), pac
 
 
-def ready_session(inbox, sensors, ros, session):
+def feedback(state, cmd, pac, now):
+    return dict(actual_deg=angles([state["q"][IP], state["q"][IY]]),
+                mpc_deg=angles([cmd["q"][IP], cmd["q"][IY]]),
+                feedback_age_ms=(now-state["received"])*1000,
+                emergency_stop=pac["emergency_stop"])
+
+
+def ready_session(inbox, sensors, ros, session, config=None):
     # The three-second discovery period and the passive settle gate come from
     # the measured arm-settle program, not the older pre-switch hold prototype.
     end = time.monotonic() + OBSERVE_SEC
@@ -80,6 +98,7 @@ def ready_session(inbox, sensors, ros, session):
     preflight(pair.state, pair.cmd, pac, time.monotonic(), entering=True)
     require_hand_data(pair)
     graph = ros.graph()
+    emit("inspection", graph=graph)
     if graph["writers"] or graph["subscribers"] or session.status() is not None:
         raise ValueError("SPPRO already active; wait for a fresh vendor session")
     history = deque([pair], maxlen=2 + math.ceil(MAX_AGE/PERIOD))
@@ -115,23 +134,29 @@ def ready_session(inbox, sensors, ros, session):
             if report["stage"] != "candidate":
                 raise ValueError(f"pose changed while waiting for follow: {report}")
             ros.receiver()
+            inbox.status = dict(inbox.status, **feedback(pair.state, pair.cmd, pac, now))
             if msg and msg["op"] == "follow" and msg["grant"] == grant:
                 return gate
-        elif (report["stage"] == "candidate" and now-(pac["poll_age_ms"]+1)/1000 > session.start_at
-              and all(s["hand"]["received"] >= session.start_at for _, s in pair.streams())
-              and ros.graph()["subscribers"]):
-            ros.peer = ros.receiver()
-            gate.lock()
-            grant = secrets.token_hex(16)
-            emit("capture", lowstate=pair.state, existing_cmd=pair.cmd, power=pac)
-            inbox.status = dict(phase="ready", grant=grant,
-                                actual_deg=angles([pair.state["q"][IP], pair.state["q"][IY]]))
         elif now >= deadline:
+            if report["stage"] == "candidate" and ros.discovery is not None:
+                raise ValueError(f"SPPRO discovery timeout after {OBSERVE_SEC}s: {ros.discovery}")
             raise ValueError(f"SPPRO entry did not settle in {OBSERVE_SEC}s: {report}")
+        elif (report["stage"] == "candidate" and now-(pac["poll_age_ms"]+1)/1000 > session.start_at
+              and all(s["hand"]["received"] >= session.start_at for _, s in pair.streams())):
+            # Poll once per tick so feedback, stop and PAC checks keep running.
+            peer = ros.receiver(discovering=True)
+            if peer is not None:
+                ros.peer = peer
+                gate.lock()
+                grant = secrets.token_hex(16)
+                emit("capture", lowstate=pair.state, existing_cmd=pair.cmd, power=pac)
+                preview = Neck((pair.state["q"][IP], pair.state["q"][IY]), config=config)
+                inbox.status = dict(phase="ready", grant=grant, writes=0, publishing=False, vendor_event="start",
+                                    **preview.settings(), **feedback(pair.state, pair.cmd, pac, now))
         time.sleep(PERIOD)
 
 
-def track(inbox, sensors, ros, session, gate, pitch):
+def track(inbox, sensors, ros, session, gate, config):
     def stable(pair, pac):
         preflight(pair.state, pair.cmd, pac, time.monotonic(), entering=True)
         require_hand_data(pair, gate.anchor)
@@ -147,7 +172,7 @@ def track(inbox, sensors, ros, session, gate, pitch):
     connected = time.time_ns()
     last = due = time.monotonic()
     neck = None
-    writes = 0
+    writes = nonzero_ticks = 0
     while True:
         time.sleep(max(0., due-time.monotonic()))
         msg = command(inbox)
@@ -168,38 +193,54 @@ def track(inbox, sensors, ros, session, gate, pitch):
             if min(state["source_ns"], cmd["source_ns"]) <= connected:
                 continue
             base = aligned(state["q"])
-            neck = Neck(actual, pitch)
-            emit("baseline", names=JOINTS, state=state, existing_cmd=cmd)
+            neck = Neck(actual, config=config)
+            settings = neck.settings()
+            emit("baseline", names=JOINTS, state=state, existing_cmd=cmd, **settings)
             preflight(state, cmd, pac, time.monotonic(), entering=True)
         last = now
         paused = msg["op"] != "follow"
-        rates = msg["rate"] if writes and not paused and time.monotonic_ns() < msg["until"] else ZERO
+        remaining = msg["until"] - time.monotonic_ns()
+        if not writes:
+            hold = "alignment"
+        elif paused:
+            hold = "pause"
+        elif not msg["until"]:
+            hold = "no_lease"
+        elif remaining <= 0:
+            hold = "expired"
+        else:
+            hold = "" if any(msg["rate"]) else "zero"
+        rates = ZERO if hold else msg["rate"]
         previous = neck.target
         values = base.copy()
         values.update(zip(NECK, neck.step(actual, rates, dt)))
         require_session(session)
         latest = command(inbox)
-        if latest["op"] != msg["op"] or (rates != ZERO and (
-                time.monotonic_ns() >= msg["until"] or latest["rate"] != msg["rate"])):
+        if latest["op"] != msg["op"] or (any(rates) and (
+                time.monotonic_ns() >= min(msg["until"], latest["until"]) or latest["rate"] != msg["rate"])):
             # Pause or resume raced this tick. Do not leak an unissued step.
             neck.target, neck.speed = previous, [0., 0.]
             continue
         publish_ns = ros.send(values)
         writes += 1
         phase = "paused" if paused else "tracking"
-        inbox.status = dict(phase=phase, writes=writes, actual_deg=angles(actual),
-                            target_deg=angles(neck.target), pitch_enabled=pitch,
-                            feedback_age_ms=(now-state["received"])*1000,
-                            emergency_stop=pac["emergency_stop"], input_seq=msg["seq"])
+        nonzero_ticks += int(any(rates))
+        detail = dict(input_seq=msg["seq"], navi_seq=msg.get("navi_seq"),
+                      lease_ms=round(remaining/1e6, 2) if msg["until"] else None,
+                      hold=hold, limited=dict(zip(AXES, neck.limited)),
+                      link_rate_rad_s=msg["rate"], output_deg_s=angles(neck.speed))
+        inbox.status = dict(phase=phase, writes=writes, publishing=True, vendor_event="start",
+                            target_deg=angles(neck.target), nonzero_ticks=nonzero_ticks,
+                            **detail, **settings, **feedback(state, cmd, pac, now))
         emit("sample", stage=phase, lowstate=state, existing_cmd=cmd, power=pac, reference=values,
-             sent=True, publish_ns=publish_ns, input_seq=msg["seq"], rates=rates)
+             sent=True, publish_ns=publish_ns, rates=rates, navi=msg.get("counts"), **detail)
 
 
-def run(inbox, sensors, ros, session, pitch=False):
+def run(inbox, sensors, ros, session, config=None):
     reason, fault = "control_fault", ""
     try:
-        gate = ready_session(inbox, sensors, ros, session)
-        track(inbox, sensors, ros, session, gate, pitch)
+        gate = ready_session(inbox, sensors, ros, session, config)
+        track(inbox, sensors, ros, session, gate, config)
     except Stopped as exc:
         reason = str(exc)
     except ConnectionError as exc:
@@ -221,9 +262,15 @@ def run(inbox, sensors, ros, session, pitch=False):
         except ValueError as exc:
             fault = str(exc)
         outcome = classify(reason, marker)
-        inbox.status = dict(inbox.status, phase="finished", outcome=outcome,
+        inbox.status = dict(inbox.status, phase="finished", outcome=outcome, publishing=False,
                             fault="" if outcome == "vendor_exit" else fault,
                             vendor_event=marker, release_confirmed=None)
+        # end_follow keeps observing the vendor. Once the operator also
+        # closes the canvas, retire the idle socket so a new TLS handshake
+        # does not queue behind the post-stop window. Still report unknown
+        # release and require fresh discovery. Keep fault observation intact.
+        if reason == "user_stop" and inbox.latest and inbox.latest["op"] == "stop":
+            break
         if time.monotonic() >= end or marker == "end" or session.end_seen is True:
             break
         try:
@@ -247,7 +294,17 @@ def main():
     parser.add_argument("--tls", required=True)
     parser.add_argument("--logs", type=Path, default=Path.home()/"adam-standing-logs")
     parser.add_argument("--enable-pitch", action="store_true", help="only after separate pitch validation")
+    parser.add_argument("--profile", choices=PROFILES, default="legacy")
+    parser.add_argument("--pitch-range", nargs=2, type=float, metavar=("MIN", "MAX"), help="dual absolute deg")
+    parser.add_argument("--yaw-range", nargs=2, type=float, metavar=("MIN", "MAX"), help="dual absolute deg")
+    parser.add_argument("--speed-deg-s", type=float)
+    parser.add_argument("--accel-deg-s2", type=float)
     args = parser.parse_args()
+    try:
+        config = profile(args.profile, enable_pitch=args.enable_pitch, pitch_range=args.pitch_range,
+                         yaw_range=args.yaw_range, speed_deg_s=args.speed_deg_s, accel_deg_s2=args.accel_deg_s2)
+    except ValueError as exc:
+        parser.error(str(exc))
     if os.getenv("ROS_LOCALHOST_ONLY") != "1" or os.getenv("ROS_DOMAIN_ID", "0") != "0":
         parser.error("requires NUC ROS_LOCALHOST_ONLY=1 and ROS_DOMAIN_ID=0")
     os.umask(0o077)
@@ -258,14 +315,14 @@ def main():
         path = args.logs / f"standing-{time.time_ns()}.jsonl"
         with ExitStack() as close:
             close.enter_context(redirect_stdout(close.enter_context(path.open("x", buffering=1))))
-            emit("begin", sid=sid, pitch=args.enable_pitch)
+            emit("begin", sid=sid, pitch=config.pitch, profile=config.name)
             sensors.latest.clear()
             sensors.hands.clear()
             session = Session()
             close.callback(session.close)
             ros = LocalRos()
             close.callback(ros.close)
-            run(inbox, sensors, ros, session, args.enable_pitch)
+            run(inbox, sensors, ros, session, config)
 
     try:
         serve(args.tls, handle)

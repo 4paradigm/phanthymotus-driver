@@ -233,32 +233,41 @@ class HeadServoCore:
             self.sink.rebase([0.] * 6)
         return event
 
-    def receive(self, token, payload):
+    @staticmethod
+    def _decode(payload):
         try:
-            frame = json.loads(payload)
+            return json.loads(payload)
         except (ValueError, TypeError, RecursionError):
-            frame = None
+            return None
+
+    def receive(self, token, payload):
+        frame = self._decode(payload)
         with self.control_lock:
             if token is not self.session or self.session is None or self.paused:
                 return
-            # Snapshot readiness at receipt. The first poll may finish before
-            # the next writer tick, which must never revive an earlier command.
-            waiting = (self.writes == 0 and not self._lowcmd_active()
-                       and self.power.cached_status().get("first_poll_pending"))
-            self._tick()
-            try:
-                outcome = self.sink.submit(frame)
-            except (ValueError, TypeError, OverflowError) as exc:
-                self.reason = str(exc)
-                return
-            self.reason = "" if outcome.applied else outcome.reason
-            if outcome.applied:
-                self.command_until_ms = outcome.expires_at_ms
-            if waiting and outcome.applied:
-                # Keep the sink's sequence checks, but discard the velocity.
-                self._hold()
-                self.sink.rebase([0.] * 6)
-                self.reason = "waiting for a fresh head_cmd after PAC startup"
+            self._submit(frame)
+
+    def _submit(self, frame):
+        # Snapshot readiness at receipt. The first poll may finish before
+        # the next writer tick, which must never revive an earlier command.
+        waiting = (self.writes == 0 and not self._lowcmd_active()
+                   and self.power.cached_status().get("first_poll_pending"))
+        self._tick()
+        try:
+            outcome = self.sink.submit(frame)
+        except (ValueError, TypeError, OverflowError) as exc:
+            self.reason = str(exc)
+            return
+        self.reason = "" if outcome.applied else outcome.reason
+        if outcome.applied:
+            self.command_until_ms = outcome.expires_at_ms
+        if waiting and outcome.applied:
+            # Keep the sink's sequence checks, but discard the velocity.
+            self._hold()
+            self.sink.rebase([0.] * 6)
+            self.reason = "waiting for a fresh head_cmd after PAC startup"
+            return
+        return outcome
 
     def _feedback(self, *, takeover=False):
         state, stamp = self.feedback.servo_feedback()
