@@ -152,8 +152,9 @@ def joint_sample(message):
 class FactorySensors:
     def __init__(self, url='ws://192.168.1.112:9090'):
         self.url, self.lock, self.readers = url, threading.RLock(), {}
+        self.joint_owners = set()
 
-    def start(self, camera_id=None, stream='color'):
+    def start(self, camera_id=None, stream='color', owner='default'):
         key = (camera_id, stream) if camera_id else ('joints', '')
         with self.lock:
             if key not in self.readers:
@@ -166,6 +167,8 @@ class FactorySensors:
                 else:
                     reader = Subscription(self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], joint_sample, throttle_ms=33)
                 self.readers[key] = reader.start()
+            if not camera_id:
+                self.joint_owners.add(str(owner) if owner else 'default')
         return {'streams': [stream], 'read_only': True}
 
     def read(self, camera_id=None, stream='color'):
@@ -176,9 +179,13 @@ class FactorySensors:
             raise RuntimeError('factory_subscription_not_started')
         return reader.snapshot()
 
-    def stop(self, camera_id=None, stream='color'):
+    def stop(self, camera_id=None, stream='color', owner='default'):
         key = (camera_id, stream) if camera_id else ('joints', '')
         with self.lock:
+            if not camera_id:
+                self.joint_owners.discard(str(owner) if owner else 'default')
+                if self.joint_owners:
+                    return {'state': 'running', 'read_only': True, 'deferred': True}
             reader = self.readers.pop(key, None)
         if reader:
             reader.close()
@@ -187,5 +194,6 @@ class FactorySensors:
     def close(self):
         with self.lock:
             readers, self.readers = list(self.readers.values()), {}
+            self.joint_owners.clear()
         for reader in readers:
             reader.close()
