@@ -39,8 +39,24 @@ class PiperDeploymentTests(unittest.TestCase):
     def test_repo_deployment_checks_and_motion_default(self):
         violations, _ = check(str(SERVICE), "agilex/piper")
         self.assertEqual(violations, [])
-        self.assertEqual(self.environment["PIPER_MOTION_ENABLED"], "${PIPER_MOTION_ENABLED:-0}")
+        self.assertEqual(self.environment["PIPER_MOTION_ENABLED"], "${PIPER_MOTION_ENABLED-1}")
         self.assertEqual(self.environment["PIPER_CAMERA_ENABLED"], "0")
+
+    def test_motion_override_at_driver_start(self):
+        for value, allowed in [('1', True), ('0', False), ('', False)]:
+            with self.subTest(value=value), patch.dict('os.environ', {'PIPER_MOTION_ENABLED': value}):
+                plugins = build_plugins({}, 'agilex', None)
+                try:
+                    runtime = plugins[0]
+                    self.assertEqual(runtime.motion_enabled, allowed)
+                    if allowed:
+                        runtime.require_motion_permission()
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            runtime.require_motion_permission()
+                    self.assertIsNone(runtime.driver)
+                finally:
+                    DriverBundle(plugins).stop_all()
 
     def test_can_service_uses_non_privileged_realsense_device_rules(self):
         self.assertFalse(self.service.get('privileged', False))
