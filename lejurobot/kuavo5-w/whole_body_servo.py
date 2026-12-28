@@ -373,6 +373,7 @@ class WholeBodyServo:
         self._leases: dict[str, str] = {}
         self._generation: int | None = None
         self._last_pub_deg: tuple[int, list[float], list[float], list[float]] | None = None
+        self._last_leg_pub_mono: float = 0.0
         self._bounds_cache: tuple[float, list | None, list | None, list | None] = (0.0, None, None, None)
 
     def _read_runtime_urdf(self) -> str:
@@ -1287,14 +1288,20 @@ class WholeBodyServo:
                 raise RuntimeError("ROS 1 bridge unavailable")
             # Lock-serialized sequential dispatch across the 3 ROS 1 topics; if the bridge drops
             # mid-tick, the exception escalates to bundle.pause() + motion_send_uncertain.
-            # On steady-state 50 Hz streaming frames (count_as_applied=True), only publish
-            # channels whose target actually changed (> 1e-3 deg) so arm-only motion never
-            # spams /lb_leg_traj (lower-body MPC) or /robot_head_motion_data at 50 Hz.
+            # On steady-state 50 Hz streaming frames (count_as_applied=True):
+            # - Only publish channels whose target actually changed (> 1e-3 deg) so arm-only
+            #   motion never spams /lb_leg_traj or /robot_head_motion_data.
+            # - Throttle /lb_leg_traj to <= ~8.3 Hz (120 ms min interval) during streaming
+            #   because Kuavo's lower-body MPC treats each /lb_leg_traj message as a new
+            #   setpoint ramp; 50 Hz micro-increments cause visible waist/leg jitter.
+            #   Hold/baseline frames (force_all=True) always flush immediately.
             cur_session = self._session if expected_session is None else expected_session
             prev = self._last_pub_deg
             force_all = (not count_as_applied) or (prev is None) or (prev[0] != cur_session)
             eps_deg = 1e-3
-            pub_leg = force_all or any(abs(a - b) > eps_deg for a, b in zip(leg_deg, prev[1]))
+            now_mono = time.monotonic()
+            leg_changed = force_all or any(abs(a - b) > eps_deg for a, b in zip(leg_deg, prev[1]))
+            pub_leg = force_all or (leg_changed and (now_mono - self._last_leg_pub_mono >= 0.12))
             pub_arm = force_all or any(abs(a - b) > eps_deg for a, b in zip(arm_deg, prev[2]))
             pub_head = force_all or any(abs(a - b) > eps_deg for a, b in zip(head_deg, prev[3]))
             if pub_leg:
@@ -1309,6 +1316,7 @@ class WholeBodyServo:
                         "effort": [],
                     },
                 )
+                self._last_leg_pub_mono = now_mono if count_as_applied else 0.0
             if pub_arm:
                 ros1.publish(
                     "/kuavo_arm_traj",

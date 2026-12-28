@@ -968,3 +968,27 @@ def test_worker_failure_hold_fenced_against_concurrent_preempt():
         assert bundle.ros1.published == []
     finally:
         servo.close()
+
+
+def test_leg_traj_streaming_cadence_throttled_but_hold_flushes_immediately():
+    """Steady-state streaming throttles /lb_leg_traj to <= ~8.3 Hz while _hold() flushes immediately."""
+    bundle = _FakeBundle(verified=True)
+    servo = WholeBodyServo(bundle, node=_FakeNode())
+    try:
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
+        bundle.ros1.published.clear()
+        # First streaming frame (force_all on new session) publishes all 3 topics
+        servo._publish_atomic([0.0] * DOF, count_as_applied=True)
+        assert sum(1 for t, _, _ in bundle.ros1.published if t == "/lb_leg_traj") == 1
+        # Immediate second streaming frame with leg delta is throttled (< 120 ms), while arm still publishes
+        q2 = [0.0] * DOF
+        q2[0] = 0.01
+        q2[TORSO_DOF] = 0.01
+        servo._publish_atomic(q2, count_as_applied=True)
+        assert sum(1 for t, _, _ in bundle.ros1.published if t == "/lb_leg_traj") == 1
+        assert sum(1 for t, _, _ in bundle.ros1.published if t == "/kuavo_arm_traj") == 2
+        # Hold frame (count_as_applied=False) flushes /lb_leg_traj immediately regardless of interval
+        servo._publish_atomic(q2, count_as_applied=False)
+        assert sum(1 for t, _, _ in bundle.ros1.published if t == "/lb_leg_traj") == 2
+    finally:
+        servo.close()
