@@ -629,7 +629,7 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
     try:
         assert servo2.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         info = servo2.dispatch("info")
-        assert info["hold_frame_policy"] == "unclamped_measured_pose"
+        assert info["hold_frame_policy"] == "clamped_measured_pose"
         ci = info["control_interface"]
         assert abs(math.degrees(ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1]) - 25.0) < 1e-6
         assert ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1] == pytest.approx(servo2._sink.descriptor.upper[TORSO_DOF + ARM_DOF + 1])
@@ -668,6 +668,17 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
         assert len(head_holds) == 1
         assert head_holds[0]["joint_data"][1] == pytest.approx(24.8, abs=1e-4)
         assert math.degrees(servo2._sink._last_values[TORSO_DOF + ARM_DOF + 1]) == pytest.approx(24.8, abs=1e-4)
+        # If an encoder spike/post-contact reading exceeds declared limits (+26.5 deg > +25.0 deg),
+        # _hold() clamps the published hold frame to +25.0 deg instead of publishing unchecked values.
+        q_spike = list(q_rest)
+        q_spike[TORSO_DOF + ARM_DOF + 1] = math.radians(26.5)
+        bundle2.sensors.joint_positions = lambda: (q_spike, time.monotonic(), None)
+        bundle2.ros1.published.clear()
+        assert servo2._hold() is None
+        head_clamped = [msg for topic, _, msg in bundle2.ros1.published if topic == "/robot_head_motion_data"]
+        assert len(head_clamped) == 1
+        assert head_clamped[0]["joint_data"][1] == pytest.approx(25.0, abs=1e-4)
+        assert math.degrees(servo2._sink._last_values[TORSO_DOF + ARM_DOF + 1]) == pytest.approx(25.0, abs=1e-4)
     finally:
         servo2.close()
 
