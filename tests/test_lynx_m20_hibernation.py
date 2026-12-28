@@ -46,7 +46,9 @@ class HibernateCardTests(unittest.TestCase):
         self.motion = {"state": 4, "age_s": 0.1, "vel_x": 0.0, "vel_y": 0.0, "vel_yaw": 0.0}
         self.nodes = Mock(native=self.native, is_pro=False,
                           chassis_command_lock=threading.Lock(), sleep_interlock=False)
-        self.nodes.run_motion.side_effect = lambda command, *args: device.M20Nodes.run_motion(self.nodes, command, *args)
+        self.nodes.run_motion.side_effect = lambda *args, **kwargs: device.M20Nodes.run_motion(
+            self.nodes, *args, **kwargs,
+        )
         self.nodes.motion_active.return_value = False
         self.nodes.motion_summary.side_effect = lambda: self.motion.copy()
         self.plugin = device.M20HibernatePlugin(self.nodes)
@@ -71,7 +73,8 @@ class HibernateCardTests(unittest.TestCase):
         self.assertEqual("base", schema["x-resource"])
         self.assertEqual({"state": "ready"}, self.call("start"))
         self.assertEqual({"state": "idle"}, self.call("stop"))
-        self.assertTrue(self.call("info")["sleep_ready"])
+        self.native.read_report.return_value = None
+        self.assertEqual({"state": "ready"}, self.call("info"))
         for action in ("check", "sleep_status", "sleep", "mode", "lights", "auto_sleep"):
             with self.subTest(action=action), self.assertRaises(ValueError):
                 self.call(action)
@@ -105,7 +108,7 @@ class HibernateCardTests(unittest.TestCase):
         self.assertTrue(self.plugin._check()["sleep_ready"])
         self.motion["age_s"] = 4
         self.assertEqual("fresh_lying_feedback_required", self.call("hibernate")["reason"])
-        self.assertEqual([call(1002, 6), call(1002, 6)], self.native.request.call_args_list)
+        self.assertEqual([call(1002, 6, None), call(1002, 6, None)], self.native.request.call_args_list)
 
     def test_pro_checks_idle_navigation_and_rechecks_freshness(self):
         self.nodes.is_pro = True
@@ -126,6 +129,23 @@ class HibernateCardTests(unittest.TestCase):
         self.native.request.side_effect = idle_after_motion_ages
         self.assertEqual("fresh_lying_feedback_required", self.call("hibernate")["reason"])
         self.native.request.assert_called_once_with(1007, 1, None)
+
+    def test_mode_fallback_cannot_authorize_sleep_with_expired_motion(self):
+        self.nodes.is_pro = True
+        self.native.read_report.return_value = None
+
+        def request(_, command, items=None):
+            if command == 1:
+                return reply({"ErrorCode": 0, "Status": 0})
+            if self.native.request.call_count == 3:
+                self.motion["age_s"] = 4
+            return reply({"ControlUsageMode": 0})
+
+        self.native.request.side_effect = request
+        result = self.call("hibernate")
+        self.assertEqual("fresh_lying_feedback_required", result["reason"])
+        self.assertEqual([call(1002, 6, None), call(1007, 1, None), call(1002, 6, None)],
+                         self.native.request.call_args_list)
 
     def test_native_payloads_and_internal_readback(self):
         for action, target, observed in (
@@ -266,24 +286,32 @@ class HibernateCardTests(unittest.TestCase):
             motion.dispatch("stand", {"transport": "ros2"})
         self.assertEqual([call(1), call(17)], self.nodes.publish_motion_state.call_args_list)
 
-    def test_read_only_pro_check_does_not_hold_the_motion_lock(self):
-        self.nodes.is_pro = True
-        entered, release = threading.Event(), threading.Event()
+    def test_blocked_ros_stand_transition_reports_failure(self):
+        self.motion["state"] = 1
+        with self.nodes.chassis_command_lock:
+            device.M20MotionPlugin(self.nodes)._enter_rl()
+        self.nodes.publish_motion_state.assert_not_called()
+        self.nodes.publish_motion_event.assert_called_once_with(
+            "motion_command_failed", action="stand", transport="ros2", error="chassis_busy",
+        )
 
-        def request(*_):
-            entered.set()
-            self.assertTrue(release.wait(2))
-            return reply({"ErrorCode": 0, "Status": 0})
-
-        self.native.request.side_effect = request
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            task = pool.submit(self.plugin._preflight)
-            try:
-                self.assertTrue(entered.wait(2))
-                self.assertEqual("moved", self.nodes.run_motion(lambda: "moved"))
-            finally:
-                release.set()
-            self.assertTrue(task.result()["sleep_ready"])
+    def test_sleep_interlock_blocks_docking_but_allows_reset_and_lights(self):
+        self.nodes.sleep_interlock = True
+        self.native.request.return_value = reply({"ErrorCode": 0})
+        charging = device.M20ChargePlugin(self.nodes)
+        for action in ("start_charging", "stop_charging"):
+            self.assertEqual("sleep_not_cleared", charging.dispatch(action, {})["reason"])
+        self.native.request.assert_not_called()
+        charging.dispatch("reset", {})
+        self.native.request.assert_called_once_with(2, 24, {"Charge": 2})
+        self.assertTrue(self.nodes.sleep_interlock)
+        with self.nodes.chassis_command_lock:
+            self.assertEqual("chassis_busy", charging.dispatch("reset", {})["reason"])
+        self.native.request.reset_mock()
+        lights = device.M20LightsPlugin(self.nodes)
+        result = lights.dispatch("lights", {"front": "off", "rear": "off"})
+        self.assertEqual("acknowledged", result["state"])
+        self.native.request.assert_called_once_with(1101, 2, {"Front": 0, "Back": 0})
 
 
 if __name__ == "__main__":

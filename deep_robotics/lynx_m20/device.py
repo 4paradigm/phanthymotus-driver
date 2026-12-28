@@ -506,12 +506,12 @@ class M20Nodes:
         with self._motion_condition:
             return self._motion_command is not None
 
-    def run_motion(self, command, *args):
+    def run_motion(self, command, *args, allow_while_asleep=False):
         # Never queue a new movement behind a sleep or wake command.
         if not self.chassis_command_lock.acquire(blocking=False):
             return {"state": "precondition_failed", "reason": "chassis_busy", "message": "The chassis is busy."}
         try:
-            if self.sleep_interlock:
+            if self.sleep_interlock and not allow_while_asleep:
                 return {"state": "precondition_failed", "reason": "sleep_not_cleared",
                         "message": "Wake the robot and wait for confirmation first."}
             return command(*args)
@@ -683,7 +683,11 @@ class M20MotionPlugin:
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if self.nodes.motion_summary()["state"] == 1:
-                self.nodes.run_motion(self.nodes.publish_motion_state, 17)
+                result = self.nodes.run_motion(self.nodes.publish_motion_state, 17)
+                if result.get("state") == "precondition_failed":
+                    self.nodes.publish_motion_event(
+                        "motion_command_failed", action="stand", transport="ros2", error=result["reason"],
+                    )
                 return
             time.sleep(0.1)
 
@@ -761,14 +765,21 @@ class M20ChargePlugin:
         values = {"stop_charging": 0, "start_charging": 1, "reset": 2}
         if action not in values:
             raise ValueError(f"Unsupported charging action: {action}")
-        value = values[action]
-        def send_charge():
-            if args.get("transport", "native") == "native":
-                return self.nodes.native.request(2, 24, {"Charge": value})
-            from drdds.msg import StdMsgInt32
-            msg = StdMsgInt32(); msg.value = value; self.nodes.charge_pub.publish(msg)
-            return {"state": "published", "topic": self.nodes.config["topics"]["charge"], "value": value}
-        return self.nodes.run_motion(send_charge)
+        # Reset clears the charging state. Only docking and undocking require motion.
+        return self.nodes.run_motion(
+            self._send_charge, values[action], args.get("transport", "native"),
+            allow_while_asleep=action == "reset",
+        )
+
+    def _send_charge(self, value: int, transport: str) -> dict:
+        if transport == "native":
+            return self.nodes.native.request(2, 24, {"Charge": value})
+        from drdds.msg import StdMsgInt32
+
+        msg = StdMsgInt32()
+        msg.value = value
+        self.nodes.charge_pub.publish(msg)
+        return {"state": "published", "topic": self.nodes.config["topics"]["charge"], "value": value}
 
 
 LIGHT_SWITCHES = {"off": False, "on": True}
@@ -843,7 +854,7 @@ class M20LightsPlugin:
             },
             "required": ["front", "rear"],
         }
-        schema["x-resource"] = "base"
+        schema["x-resource"] = "lights"
         return tool("lights", "actuator", "Lynx M20 front and rear lights control", schema)
 
     def start(self): pass
@@ -862,10 +873,7 @@ class M20LightsPlugin:
             or rear not in LIGHT_SWITCHES
         ):
             raise ValueError("front and rear must each be 'on' or 'off'")
-        return self.nodes.run_motion(
-            _send_lights, self.nodes.native,
-            LIGHT_SWITCHES[front], LIGHT_SWITCHES[rear],
-        )
+        return _send_lights(self.nodes.native, LIGHT_SWITCHES[front], LIGHT_SWITCHES[rear])
 
 
 STATIONARY_SPEED_LIMIT = 0.05  # Conservative engineering threshold in m/s, not a hardware measurement.
@@ -887,8 +895,8 @@ def _status_items(reply: dict) -> dict:
     return {}
 
 
-def _reported_mode(report: dict | None) -> str | None:
-    items = _status_items(_native_reply(report))
+def _reported_mode(report: dict) -> str | None:
+    items = _status_items(report)
     basic = items.get("BasicStatus", items)
     mode = basic.get("ControlUsageMode") if isinstance(basic, dict) else None
     outer_mode = items.get("ControlUsageMode", mode)
@@ -922,6 +930,15 @@ class M20HibernatePlugin:
         pass
 
     def _check(self) -> dict:
+        report = self.nodes.native.read_report(
+            "1002:6", since=self._woke_at, max_age=STREAM_STALE_AFTER_S,
+        )
+        if report is None and self.nodes.native.enabled:
+            report = _send_native_command(self.nodes.native, 1002, 6)
+        else:
+            report = _native_reply(report)
+        mode = _reported_mode(report)
+        # Sample posture after the potentially blocking mode query.
         motion = self.nodes.motion_summary()
         age = motion.get("age_s")
         fresh = type(age) in (int, float) and 0 <= age <= STREAM_STALE_AFTER_S
@@ -932,15 +949,6 @@ class M20HibernatePlugin:
             or abs(speeds[2]) > STATIONARY_YAW_LIMIT
         )
         active = self.nodes.motion_active()
-        report = self.nodes.native.read_report(
-            "1002:6", since=self._woke_at, max_age=STREAM_STALE_AFTER_S,
-        )
-        if report is None and self.nodes.native.enabled:
-            try:
-                report = self.nodes.native.request(1002, 6)
-            except (OSError, TimeoutError, ValueError):
-                report = None
-        mode = _reported_mode(report)
         blockers = {}
         if self.nodes.native.enabled is False:
             blockers["disabled"] = "Enable basic_server first."
@@ -976,16 +984,15 @@ class M20HibernatePlugin:
             if not self._navigation_idle():
                 return {**check, "sleep_ready": False, "sleep_blockers": ["navigation_not_idle"],
                         "message": "Ensure the navigation task has ended."}
+            # Navigation I/O can outlast the previous motion sample.
             check = self._check()
         return check
 
     def dispatch(self, action, args):
-        if action == "start":
+        if action in ("start", "info"):
             return {"state": "ready"}
         if action == "stop":
             return {"state": "idle"}
-        if action == "info":
-            return {"state": "ready", **self._check()}
         if action not in ("hibernate", "wake"):
             raise ValueError(f"Unsupported hibernation action: {action}")
         if not self.nodes.chassis_command_lock.acquire(blocking=False):

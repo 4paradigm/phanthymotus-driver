@@ -43,7 +43,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
-- 休眠：独立 `hibernation` Actuator 卡片（Standard / Pro 均注册），支持休眠条件检查、进入休眠和唤醒。详见下文 [休眠](#休眠)。
+- 休眠：独立 `hibernation` Actuator 卡片（Standard / Pro 均注册），支持进入休眠和唤醒。进入休眠前自动检查条件。详见下文 [休眠](#休眠)。
 - 设备状态：16 关节反馈、双电池和温度。
 - `imu` 将 `/IMU` 的姿态、角速度和线加速度等字段以 `data/json` 发布到 `/<ns>/lynx_m20/imu`。
 - **Standard 和 Pro** 的 `joints` 在 `/<ns>/lynx_m20/state/joints` 输出 `sensor/skeleton`，画布通过 `model` 加载骨架。原始关节 JSON 请从聚合状态 `state.joints` 读取。
@@ -137,7 +137,9 @@ the standalone `lights` card with `"off"`/`"on"` switch values. See
 
 选择操作后点击执行。驱动使用 `1101/7` 自动回读，重试窗口为 5 秒。回读与目标一致时返回 `state: success`。失败时通过 JSON 的 `reason` 和 `message` 说明原因。
 
-休眠或唤醒结果不明确时，驱动限制新的底盘运动和导航目标，仍可停止运动、软急停或取消导航。唤醒请求在机器人原本已唤醒且回读失败时不会新增互锁。休眠请求回读不明确时，重新执行 `wake`，回读确认唤醒后恢复运动。后续手动休眠会读取新的模式反馈。原 `device` 卡的 `sleep` 和 `wake` 分别迁移为 `hibernation` 的 `hibernate` 和 `wake`。原设备卡的模式切换、自动休眠和独立休眠查询按产品范围移除，旧画布流程需要改用当前休眠卡和机器人端已有模式控制。当前驱动不会替用户切换 `ControlUsageMode`，Pro 导航任务也需要机器人已经处于导航模式。协议字段见[云深处 M20 模式接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)。
+休眠期间或休眠结果不明确时，驱动限制新的底盘运动、导航目标和充电进出桩。停止运动、软急停和取消导航仍可用。灯光使用独立资源，实际效果以设备反馈为准。充电异常复位 `reset` 可在休眠互锁期间执行，仍需等待正在执行的底盘命令结束。重新执行 `wake` 并回读确认唤醒后，驱动解除互锁。后续手动休眠会读取新的模式反馈。
+
+原 `device` 卡的 `sleep` 和 `wake` 分别迁移为 `hibernation` 的 `hibernate` 和 `wake`。模式切换、自动休眠和独立休眠查询已移除。旧画布需要通过机器人端切换 `ControlUsageMode`。协议字段见[云深处 M20 模式接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)。
 
 `0.05 m/s` 是用于判断线速度静止的保守工程阈值，`0.05 rad/s` 是用于判断角速度静止的保守工程阈值。`5 秒` 是同步回读的固定重试窗口，两者都不是供应商硬件测量值。M20 Pro 的导航状态 `0` 表示空闲、`4` 表示完成，`0x2300` 表示单点任务完成，`0x2302` 表示任务取消。来源是云深处 M20 导航任务接口。
 

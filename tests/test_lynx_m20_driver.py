@@ -419,7 +419,7 @@ class LynxM20ContractTests(unittest.TestCase):
     def test_charging_actions_have_distinct_names_and_keep_protocol(self):
         from unittest.mock import Mock
         nodes = Mock()
-        nodes.run_motion.side_effect = lambda command, *args: command(*args)
+        nodes.run_motion.side_effect = lambda command, *args, **kwargs: command(*args)
         plugin = m20.M20ChargePlugin(nodes)
         actions = plugin.get_tool()["inputSchema"]["properties"]["action"]["enum"]
         self.assertEqual({"start_charging", "stop_charging", "reset"}, set(actions))
@@ -464,7 +464,7 @@ class LynxM20ContractTests(unittest.TestCase):
         }
         result = m20.M20HibernatePlugin(nodes)._check()
         self.assertTrue(result["sleep_ready"])
-        nodes.native.request.assert_called_once_with(1002, 6)
+        nodes.native.request.assert_called_once_with(1002, 6, None)
 
     def test_unknown_hibernation_and_navigation_actions_fail_without_commands(self):
         from unittest.mock import Mock
