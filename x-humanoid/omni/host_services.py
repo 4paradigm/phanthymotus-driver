@@ -1,21 +1,36 @@
-"""Idempotent one-click host systemd service bootstrap for X-humanoid Omni.
+"""Start and watch X-humanoid Omni's host systemd services from the container.
 
-When deployed via `deploy/service.yml` with `/run/dbus/system_bus_socket`
-mounted (same pattern as `agilex/bunker-mini/deploy/service.yml`), the driver
-can start Omni's pre-installed host services (`body_control.service`,
-`rl_control.service`, `livox_mid360s.service`) automatically without requiring
-an operator to SSH in and run `bash omni_run.sh`.
+Omni's robot stack runs on the host as three pre-installed units
+(`body_control`, `livox_mid360s`, `rl_control`). With the host system D-Bus
+socket mounted (`deploy/service.yml`) the driver talks to systemd directly, so
+nobody has to SSH in and run `bash omni_run.sh`.
 
-Safety guarantees:
-  * Strictly idempotent (`StartUnit(..., "replace")`): NEVER calls `RestartUnit`
-    and NEVER calls `StopUnit` (so container restarts or `stop-project` can
-    never disturb or drop a standing robot).
-  * Checks live telemetry (`OmniTelemetryHub`) BEFORE calling systemd so a
-    manually launched tmux `omni_run.sh` session is detected and left untouched.
-  * `rl_control` boots strictly into `PASSIVE` (zero-torque protection); motors
-    remain passive until an operator presses RC button `D`.
-  * Controlled by `OMNI_AUTO_START_HOST_SERVICES` env var (default `"1"`) and
-    `config.yaml` `host_services.auto_start`.
+`HostServiceSupervisor` does two things:
+
+* **Bootstrap** (`ensure_host_services`): at container start, start any unit
+  that is not running, in order, waiting for its telemetry before the next one.
+  A unit whose telemetry already arrives (e.g. a manual `omni_run.sh` in tmux)
+  is left alone.
+* **Watch** (`check_once`, every `check_interval_s`): report each unit's health
+  (`ok` / `no_telemetry` / `stopped` / `failed` / `unknown`) to the hub, where
+  `loco` surfaces it, and start a unit again when systemd reports it `failed`
+  (crashed). `rl_control` is only started once `body_control` is healthy.
+
+What it never does: `StopUnit` or `RestartUnit`, so neither a container restart
+nor `stop-project` can drop a standing robot; restart a unit that is still
+`active` but has gone quiet (that needs a human, the robot may be standing);
+or start a unit that is `inactive` after bootstrap — a clean stop means somebody
+stopped it on purpose. `rl_control` always boots into PASSIVE (zero torque).
+
+FastDDS shared memory: `body_control` runs as root and creates its
+`/dev/shm/fastrtps_*` files 0644, which `rl_control` (User=nvidia) cannot open,
+so `/body/cmd_ctrl` never reaches the legs. With `shm_group_gid` set, every
+check re-grants group-rw on those files; it is idempotent, so it only touches
+files created since the last check (e.g. after systemd restarted
+`body_control` on its own).
+
+`OMNI_AUTO_START_HOST_SERVICES=0` (or `host_services.auto_start: false`) turns
+all of it off.
 """
 from __future__ import annotations
 
@@ -151,6 +166,16 @@ class _SystemdDBusClient:
             return tokens[-1].strip('"') if tokens else None
 
         return None
+
+    def reset_failed(self, unit: str) -> None:
+        """ResetFailedUnit: clear systemd's start rate limit so StartUnit is accepted."""
+        if self._busctl:
+            self._run([self._busctl, f"--address={self._addr}", "call", _SYSTEMD_DEST,
+                       _SYSTEMD_PATH, _SYSTEMD_MGR, "ResetFailedUnit", "s", unit], 5.0)
+        elif self._dbus_send:
+            self._run([self._dbus_send, f"--bus={self._addr}", "--print-reply",
+                       f"--dest={_SYSTEMD_DEST}", _SYSTEMD_PATH,
+                       f"{_SYSTEMD_MGR}.ResetFailedUnit", f"string:{unit}"], 5.0)
 
     def start_unit(self, unit: str) -> tuple[bool, str]:
         """Call systemd StartUnit(unit, 'replace'). Strictly idempotent."""
@@ -451,22 +476,159 @@ def ensure_host_services(
     return _record(out)
 
 
-def start_host_services_async(host_cfg: dict | None, *, hub: Any = None) -> threading.Thread | None:
-    """Run `ensure_host_services` in a non-blocking background daemon thread."""
-    cfg = dict(host_cfg or {})
-    if not _env_enabled(cfg):
+def _unit_entries(cfg: dict) -> list[dict]:
+    out = []
+    for entry in cfg.get("units") or []:
+        entry = {"unit": entry} if isinstance(entry, str) else dict(entry)
+        if str(entry.get("unit", "")).strip() in ALLOWED_HOST_UNITS:
+            out.append(entry)
+    return out
+
+
+def _telemetry_age(hub: Any, key: str | None) -> float | None:
+    if hub is None or key not in ("body", "motion"):
+        return None
+    try:
+        return hub.stats().get(f"{key}_age_s")
+    except Exception:
         return None
 
-    def _worker() -> None:
-        try:
-            ensure_host_services(cfg, hub=hub)
-        except Exception as exc:
-            print(f"[host_services] unexpected bootstrap error: {exc}", flush=True)
 
-    t = threading.Thread(
-        target=_worker,
-        daemon=True,
-        name="omni_host_services",
-    )
-    t.start()
-    return t
+class HostServiceSupervisor:
+    """Bundle member with no card: bootstraps the host units, then watches them."""
+
+    RESTART_DEPENDS_ON = {"rl_control.service": "body_control.service"}
+
+    def __init__(
+        self,
+        host_cfg: dict | None,
+        hub: Any,
+        *,
+        socket_path: str = DEFAULT_DBUS_SOCKET,
+        shm_dir: str = "/dev/shm",
+        runner: Callable[[list[str], float], tuple[int, str, str]] | None = None,
+        which: Callable[[str], str | None] = shutil.which,
+        clock: Callable[[], float] = time.monotonic,
+        chown_fn: Callable[[str, int, int], None] = os.chown,
+    ):
+        self._cfg = dict(host_cfg or {})
+        self._hub = hub
+        self._socket_path = socket_path
+        self._shm_dir = shm_dir
+        self._runner = runner
+        self._which = which
+        self._clock = clock
+        self._chown_fn = chown_fn
+        self._client: _SystemdDBusClient | None = None
+        self._units = _unit_entries(self._cfg)
+        self._interval = max(1.0, float(self._cfg.get("check_interval_s", 5.0)))
+        self._fresh_s = max(0.1, float(self._cfg.get("telemetry_fresh_s", 2.0)))
+        self._backoff_max = max(self._interval, float(self._cfg.get("restart_backoff_max_s", 120.0)))
+        self._gid = _resolve_shm_group_gid(self._cfg.get("shm_group_gid"))
+        self._restart: dict[str, dict[str, Any]] = {}
+        self._bootstrap: dict[str, Any] = {}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def get_tools(self) -> list[dict]:
+        return []
+
+    def start(self) -> None:
+        if not _env_enabled(self._cfg):
+            self._record({"enabled": False})
+            return
+        if self._thread is not None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="omni_host_services")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _record(self, result: dict) -> dict:
+        if self._hub is not None and hasattr(self._hub, "set_host_services_result"):
+            self._hub.set_host_services_result(result)
+        return result
+
+    def _loop(self) -> None:
+        try:
+            self._bootstrap = ensure_host_services(
+                self._cfg, hub=self._hub, socket_path=self._socket_path, shm_dir=self._shm_dir,
+                chown_fn=self._chown_fn, runner=self._runner, which=self._which,
+            )
+        except Exception as exc:
+            print(f"[host_services] bootstrap error: {exc}", flush=True)
+        if self._bootstrap.get("skipped"):
+            return  # no D-Bus socket / CLI / units: nothing to watch, already reported
+        while not self._stop.wait(self._interval):
+            try:
+                self.check_once()
+            except Exception as exc:
+                print(f"[host_services] check error: {exc}", flush=True)
+
+    def _unit_health(self, unit: str, key: str | None, state: str | None) -> str:
+        age = _telemetry_age(self._hub, key)
+        if age is not None and age <= self._fresh_s:
+            return "ok"
+        if state in ("active", "activating"):
+            return "no_telemetry" if key else "ok"
+        if state == "failed":
+            return "failed"
+        if state in ("inactive", "deactivating"):
+            return "stopped"
+        return "unknown"
+
+    def check_once(self) -> dict:
+        if self._client is None:
+            self._client = _SystemdDBusClient(self._socket_path, runner=self._runner, which=self._which)
+        client = self._client
+        now = self._clock()
+        units: dict[str, dict[str, Any]] = {}
+        for entry in self._units:
+            unit = str(entry["unit"]).strip()
+            key = entry.get("telemetry_key")
+            try:
+                state = client.get_unit_active_state(unit)
+            except Exception:
+                state = None
+            health = self._unit_health(unit, key, state)
+            rs = self._restart.setdefault(unit, {"restarts": 0, "backoff": self._interval, "next": 0.0})
+            info: dict[str, Any] = {"state": state, "health": health, "restarts": rs["restarts"]}
+            if health == "ok":
+                rs["backoff"] = self._interval
+            elif health == "failed" and entry.get("restart_on_failure", True):
+                dep = self.RESTART_DEPENDS_ON.get(unit)
+                if dep and units.get(dep, {}).get("health") != "ok":
+                    info["waiting_for"] = dep
+                elif now >= rs["next"]:
+                    client.reset_failed(unit)
+                    if unit == "rl_control.service":
+                        self._grant_shm()
+                    ok, detail = client.start_unit(unit)
+                    rs["restarts"] += 1
+                    info["restarts"] = rs["restarts"]
+                    info["health"] = "restarting" if ok else "failed"
+                    if not ok:
+                        info["last_error"] = detail[:200]
+                    rs["next"] = now + rs["backoff"]
+                    rs["backoff"] = min(rs["backoff"] * 2, self._backoff_max)
+                    print(f"[host_services] {unit} was failed; start {'ok' if ok else 'failed: ' + detail[:120]} "
+                          f"(attempt {rs['restarts']}, next retry >= {rs['backoff']:.0f}s)", flush=True)
+            if rs.get("last_health") != info["health"]:
+                if rs.get("last_health") is not None:
+                    print(f"[host_services] {unit}: {rs['last_health']} -> {info['health']} (systemd {state})", flush=True)
+                rs["last_health"] = info["health"]
+            units[unit] = info
+        self._grant_shm()
+        result = {
+            "enabled": True,
+            "healthy": all(u["health"] == "ok" for u in units.values()),
+            "units": units,
+        }
+        if self._bootstrap.get("shm_warning"):
+            result["shm_warning"] = self._bootstrap["shm_warning"]
+        return self._record(result)
+
+    def _grant_shm(self) -> int:
+        return _grant_fastdds_shm_group(self._shm_dir, target_gid=self._gid, chown_fn=self._chown_fn)

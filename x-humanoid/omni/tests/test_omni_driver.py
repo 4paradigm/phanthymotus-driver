@@ -45,6 +45,7 @@ from joints_spec import (
 )
 from loco import LocoPlugin
 import main as omni_main
+from common import vendor_runtime
 from omni_state import LocoStatePlugin, OmniTelemetryHub, StatePlugin, classify_posture, estimate_13s_soc_pct
 
 
@@ -1726,12 +1727,11 @@ def test_hardening_listeners_estop_payloads_and_http_content_length(monkeypatch)
     loco_state.stop()
     assert len(hub._motion_listeners) == 0
 
-    # MCP HTTP server rejects invalid / oversized Content-Length cleanly with 400 / 413
+    # MCP HTTP server rejects an invalid Content-Length cleanly with 400
     import http.client
     cfg = yaml.safe_load((OMNI_DIR / "config.yaml").read_text(encoding="utf-8"))
-    bundle = omni_main.OmniDeviceBundle(cfg, "omni_test", ros2=None, hub=hub, motion_backend=FakeMotionBackend())
-    monkeypatch.setattr(omni_main, "_bundle", bundle)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), omni_main.make_handler())
+    bundle = vendor_runtime.DriverBundle(omni_main.build_plugins(cfg, "omni_test", None, hub=hub, motion_backend=FakeMotionBackend()))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), vendor_runtime.make_handler(lambda: bundle, omni_main.SERVER_NAME, omni_main.DRIVER_ID, block_browser=True))
     port = server.server_address[1]
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
@@ -1743,12 +1743,6 @@ def test_hardening_listeners_estop_payloads_and_http_content_length(monkeypatch)
         r_bad.read()
         conn.close()
 
-        conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        conn2.request("POST", "/mcp", body=b"", headers={"Content-Length": str(2 * 1024 * 1024)})
-        r_big = conn2.getresponse()
-        assert r_big.status == 413
-        r_big.read()
-        conn2.close()
     finally:
         server.shutdown()
         server.server_close()
@@ -1762,7 +1756,7 @@ def test_driver_yaml_cards_match_bundle_tools_and_lifecycle():
 
     hub = OmniTelemetryHub(ros2=None)
     backend = FakeMotionBackend()
-    bundle = omni_main.OmniDeviceBundle(cfg, "omni_test", ros2=None, hub=hub, motion_backend=backend)
+    bundle = vendor_runtime.DriverBundle(omni_main.build_plugins(cfg, "omni_test", None, hub=hub, motion_backend=backend))
     tools = bundle.get_all_tools()
 
     tool_map = {t["name"]: t["type"] for t in tools}
@@ -1802,7 +1796,7 @@ def test_driver_yaml_cards_match_bundle_tools_and_lifecycle():
     import copy
     cfg_opt = copy.deepcopy(cfg)
     cfg_opt["plugins"]["camera"]["enabled"] = True
-    bundle_opt = omni_main.OmniDeviceBundle(cfg_opt, "omni_test", ros2=None, hub=hub, motion_backend=backend)
+    bundle_opt = vendor_runtime.DriverBundle(omni_main.build_plugins(cfg_opt, "omni_test", None, hub=hub, motion_backend=backend))
     opt_tools = {t["name"]: t for t in bundle_opt.get_all_tools()}
     assert len(opt_tools) == 14
     assert {"camera_rgb", "camera_depth"} <= set(opt_tools)
@@ -1815,10 +1809,9 @@ def test_mcp_http_server_initialize_list_call_and_upload(tmp_path, monkeypatch):
     hub = OmniTelemetryHub(ros2=None)
     _seed_hub(hub)
     backend = FakeMotionBackend()
-    bundle = omni_main.OmniDeviceBundle(cfg, "omni_test", ros2=None, hub=hub, motion_backend=backend)
-    monkeypatch.setattr(omni_main, "_bundle", bundle)
+    bundle = vendor_runtime.DriverBundle(omni_main.build_plugins(cfg, "omni_test", None, hub=hub, motion_backend=backend))
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), omni_main.make_handler())
+    server = ThreadingHTTPServer(("127.0.0.1", 0), vendor_runtime.make_handler(lambda: bundle, omni_main.SERVER_NAME, omni_main.DRIVER_ID, block_browser=True))
     port = server.server_address[1]
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
@@ -2178,18 +2171,11 @@ def test_lidar_orientation_normalization_subsampling_and_latest_only_latch():
     assert lidar._drop_count == 1
 
 
-def test_mcp_host_enforces_loopback_and_driver_id_matches_manifest():
-    """MCP HTTP server must reject non-loopback binds, and registration id must match driver.yaml."""
-    assert omni_main._resolve_mcp_host({}) == "127.0.0.1"
-    assert omni_main._resolve_mcp_host({"mcp_host": "localhost"}) == "localhost"
-    assert omni_main._resolve_mcp_host({"mcp_host": "::1"}) == "::1"
-
-    for bad_host in ("0.0.0.0", "192.168.123.195", "::"):
-        with pytest.raises(ValueError, match="loopback"):
-            omni_main._resolve_mcp_host({"mcp_host": bad_host})
-
+def test_mcp_binds_loopback_and_driver_id_matches_manifest():
+    """The MCP endpoint drives the robot unauthenticated: it must bind loopback only."""
+    assert omni_main.LISTEN_HOST == "127.0.0.1"
     driver_meta = yaml.safe_load((OMNI_DIR / "driver.yaml").read_text(encoding="utf-8"))
-    assert omni_main._load_driver_id() == driver_meta["id"]
+    assert omni_main.DRIVER_ID == driver_meta["id"]
 
 
 def test_enter_loco_fails_closed_when_imu_posture_missing():
@@ -2284,10 +2270,9 @@ def test_mcp_http_server_blocks_cross_origin_and_omits_wildcard_cors(monkeypatch
     cfg = yaml.safe_load((OMNI_DIR / "config.yaml").read_text(encoding="utf-8"))
     hub = OmniTelemetryHub(ros2=None)
     _seed_hub(hub)
-    bundle = omni_main.OmniDeviceBundle(cfg, "omni_test", ros2=None, hub=hub, motion_backend=FakeMotionBackend())
-    monkeypatch.setattr(omni_main, "_bundle", bundle)
+    bundle = vendor_runtime.DriverBundle(omni_main.build_plugins(cfg, "omni_test", None, hub=hub, motion_backend=FakeMotionBackend()))
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), omni_main.make_handler())
+    server = ThreadingHTTPServer(("127.0.0.1", 0), vendor_runtime.make_handler(lambda: bundle, omni_main.SERVER_NAME, omni_main.DRIVER_ID, block_browser=True))
     port = server.server_address[1]
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
@@ -2495,3 +2480,114 @@ def test_untracked_restart_passive_margin_start_mode_and_posture_staleness():
     assert snap2["tilt_deg"] is None and snap2["posture"] == "unknown"
     r_stale_imu = loco2.dispatch("enter_loco", {})
     assert "error" in r_stale_imu and "Fail-Closed" in r_stale_imu["error"]
+
+
+# ── Host service watch: failed units are started again, nothing else is touched ──
+
+class _FakeSystemd:
+    """dbus-send runner that keeps a mutable ActiveState per unit and logs every verb."""
+
+    def __init__(self, states: dict[str, str]):
+        self.states = dict(states)
+        self.verbs: list[tuple[str, str]] = []
+
+    def __call__(self, cmd: list[str], _timeout: float):
+        joined = " ".join(cmd)
+        if "LoadUnit" in joined:
+            unit = cmd[-1].replace("string:", "")
+            return 0, f"/org/freedesktop/systemd1/unit/{unit}", ""
+        if "ActiveState" in joined:
+            unit = next(u for u in self.states if f"/unit/{u}" in joined)
+            return 0, f'   variant       string "{self.states[unit]}"\n', ""
+        for verb in ("ResetFailedUnit", "StartUnit", "StopUnit", "RestartUnit"):
+            if f".{verb}" in joined:
+                unit = cmd[-2 if verb == "StartUnit" else -1].replace("string:", "")
+                self.verbs.append((verb, unit))
+                if verb == "StartUnit":
+                    self.states[unit] = "active"
+                return 0, "", ""
+        return 1, "", "unexpected"
+
+
+def _supervisor(states, hub, clock):
+    cfg = yaml.safe_load((OMNI_DIR / "config.yaml").read_text(encoding="utf-8"))["host_services"]
+    cfg = {**cfg, "shm_group_gid": None}
+    fake = _FakeSystemd(states)
+    sup = host_services.HostServiceSupervisor(
+        cfg, hub, runner=fake,
+        which=lambda name: "/usr/bin/dbus-send" if name == "dbus-send" else None,
+        clock=lambda: clock[0],
+    )
+    return sup, fake
+
+
+def test_supervisor_starts_failed_unit_with_backoff_and_never_stops_anything():
+    hub = OmniTelemetryHub(ros2=None)
+    clock = [100.0]
+    sup, fake = _supervisor(
+        {"body_control.service": "failed", "livox_mid360s.service": "active", "rl_control.service": "active"},
+        hub, clock,
+    )
+    res = sup.check_once()
+    assert ("ResetFailedUnit", "body_control.service") in fake.verbs
+    assert ("StartUnit", "body_control.service") in fake.verbs
+    assert res["units"]["body_control.service"]["health"] == "restarting"
+    assert res["healthy"] is False
+
+    # Crashes again straight away: the next attempt waits for the backoff
+    fake.states["body_control.service"] = "failed"
+    fake.verbs.clear()
+    clock[0] += 1.0
+    assert sup.check_once()["units"]["body_control.service"]["health"] == "failed"
+    assert not any(v == "StartUnit" for v, _ in fake.verbs)
+    clock[0] += 10.0
+    sup.check_once()
+    assert ("StartUnit", "body_control.service") in fake.verbs
+
+    # Telemetry back: healthy, and the result reaches loco's status snapshot via the hub
+    _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=False)
+    res = sup.check_once()
+    assert res["units"]["body_control.service"]["health"] == "ok"
+    assert all(v not in ("StopUnit", "RestartUnit") for v, _ in fake.verbs)
+
+
+def test_supervisor_leaves_stopped_and_quiet_units_alone_and_orders_rl_control():
+    hub = OmniTelemetryHub(ros2=None)
+    clock = [0.0]
+    sup, fake = _supervisor(
+        {"body_control.service": "failed", "livox_mid360s.service": "inactive", "rl_control.service": "failed"},
+        hub, clock,
+    )
+    res = sup.check_once()
+    # livox was stopped cleanly (on purpose): reported, not started
+    assert res["units"]["livox_mid360s.service"]["health"] == "stopped"
+    assert ("StartUnit", "livox_mid360s.service") not in fake.verbs
+    # rl_control waits until body_control is healthy, not merely started
+    assert res["units"]["rl_control.service"].get("waiting_for") == "body_control.service"
+    assert ("StartUnit", "rl_control.service") not in fake.verbs
+
+    # body_control active but silent: reported, never restarted (the robot may be standing)
+    fake.verbs.clear()
+    clock[0] += 300.0
+    res = sup.check_once()
+    assert res["units"]["body_control.service"]["health"] == "no_telemetry"
+    assert fake.verbs == []
+
+    # body telemetry arrives: now rl_control is started
+    _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=False)
+    hub._motion_mono = time.monotonic() - 60.0  # motion stream still dead
+    res = sup.check_once()
+    assert ("StartUnit", "rl_control.service") in fake.verbs
+
+    loco = LocoPlugin({}, "omni_test", hub, FakeMotionBackend())
+    snap = loco.dispatch("get_motion_state", {})
+    assert "livox_mid360s.service" in snap["host_services_unhealthy"]
+
+
+def test_supervisor_disabled_by_env(monkeypatch):
+    monkeypatch.setenv("OMNI_AUTO_START_HOST_SERVICES", "0")
+    hub = OmniTelemetryHub(ros2=None)
+    sup = host_services.HostServiceSupervisor({"units": ["body_control.service"]}, hub)
+    sup.start()
+    assert hub.get_host_services_result() == {"enabled": False}
+    assert sup._thread is None

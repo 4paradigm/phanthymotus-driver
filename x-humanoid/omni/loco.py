@@ -640,6 +640,13 @@ class LocoPlugin:
         )
         if isinstance(hs_res, dict) and hs_res.get("shm_warning"):
             snap["host_services_warning"] = hs_res["shm_warning"]
+        if isinstance(hs_res, dict) and hs_res.get("healthy") is False:
+            # Which host unit is down, so the operator is not left reading stale telemetry
+            snap["host_services_unhealthy"] = {
+                unit: info.get("health")
+                for unit, info in (hs_res.get("units") or {}).items()
+                if info.get("health") != "ok"
+            }
         return snap
 
     @staticmethod

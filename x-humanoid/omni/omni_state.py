@@ -269,6 +269,9 @@ class OmniTelemetryHub:
         with self._lock:
             self._remote_listeners = [x for x in self._remote_listeners if x != cb]
 
+    def get_tools(self) -> list[dict]:
+        return []  # bundle member with no card of its own
+
     def start(self) -> None:
         with self._lock:
             if self._started or self._ros2 is None:

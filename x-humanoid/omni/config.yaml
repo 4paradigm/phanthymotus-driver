@@ -1,23 +1,27 @@
 mcp_port: 15753
-ros_namespace: ""   # Leave empty to auto-use sanitized hostname
+ros_namespace: ""   # empty = sanitized hostname
 name: "X-humanoid Omni Bundle"
 
-# Robot-side ROS2 stack runs on host domain 0 (loopback 127.0.0.1);
-# Agent Core runs on domain 42 (loopback 127.0.0.1).
-robot_domain_id: 0
-core_domain_id: 42
+# Omni's own ROS 2 stack is domain 0 on the host; Agent Core is domain 42.
+# Both stay on loopback via /opt/phanthy-motus/dds-local.xml.
+ros:
+  robot_domain_id: 0
+  core_domain_id: 42
 
-# One-click host service bootstrap via mounted /run/dbus/system_bus_socket.
-# Strictly idempotent (StartUnit only; never restarts/stops running services).
-# Set OMNI_AUTO_START_HOST_SERVICES=0 to disable.
+# Start and watch Omni's host systemd units through the mounted system D-Bus
+# (see host_services.py). Never stops or restarts a running unit.
+# OMNI_AUTO_START_HOST_SERVICES=0 turns it off.
 host_services:
   auto_start: true
   startup_wait_s: 1.5
-  # Enabled by default for zero-SSH Jetson Thor Omni deployments where host
-  # body_control.service (User=root) and rl_control.service (User=nvidia, gid=1000)
-  # share FastDDS SHM/semaphores. Set to match `getent group nvidia` on target host,
-  # or comment out / omit to disable host /dev/shm chmod completely.
+  check_interval_s: 5.0        # health check period after bootstrap
+  telemetry_fresh_s: 2.0       # telemetry older than this = unit not healthy
+  restart_backoff_max_s: 120.0 # a unit that keeps failing is retried at most this often
+  # rl_control (User=nvidia) must open body_control's root-owned FastDDS SHM files;
+  # grant group-rw to this gid (`getent group nvidia`). Omit to leave /dev/shm alone.
   shm_group_gid: 1000
+  # A unit systemd reports `failed` is started again (rl_control only once
+  # body_control is healthy); `restart_on_failure: false` on a unit only reports it.
   units:
     - unit: "body_control.service"
       telemetry_key: "body"

@@ -38,7 +38,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 WORKDIR /work
 
 # Runtime-only OS utilities:
-# - Default build installs ONLY `dbus` (for zero-SSH host service bootstrap),
+# - Default build installs ONLY `dbus` (host_services.py talks to host systemd),
 #   avoiding OpenCV/glib bloat and leaving ros-base's apt numpy 1.21.5 untouched.
 # - Pass `--build-arg INSTALL_CAMERA_DEPS=1` when building for D455-equipped units
 #   that enable optional `plugins.camera.enabled: true` (adds libglib2.0-0 + OpenCV).
