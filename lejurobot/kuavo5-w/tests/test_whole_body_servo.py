@@ -608,6 +608,7 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
     try:
         assert servo2.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         info = servo2.dispatch("info")
+        assert info["hold_frame_policy"] == "unclamped_measured_pose"
         ci = info["control_interface"]
         assert abs(math.degrees(ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1]) - 25.0) < 1e-6
         assert ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1] == pytest.approx(servo2._sink.descriptor.upper[TORSO_DOF + ARM_DOF + 1])

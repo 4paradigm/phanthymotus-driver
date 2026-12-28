@@ -74,10 +74,12 @@ DOF = len(WHOLE_BODY_JOINT_NAMES)   # 20
 
 # Kuavo 5-W v63 head mechanical/firmware limits imported from head_servo.py (single source
 # of truth, matching HeadPlugin at device.py:1119): +/-30 deg yaw / +/-25 deg pitch.
-# Note: head_servo's operator-configurable soft-limit narrowing applies only to head_servo's
-# velocity-integration path; this absolute position-streaming path uses the hardware/firmware
-# envelope intersected with runtime URDF <limit> so ControlSink admits resting poses up to
-# +/-25 deg (e.g. +24.8 deg measured on #026) without deadlocking on rebase.
+# Note: ControlSink runs step 4 (_limit_step) BEFORE step 5 (_check_hard_limits) on the
+# slewed output. Because Kuavo 5-W #026 physically rests at +24.8 deg head pitch on
+# /sensors_data_raw, narrowing descriptor limits to +/-22 deg deadlocks ControlSink
+# permanently (every in-band target slews to +24.4 deg > +22 deg and is rejected without
+# advancing _last_values). Keeping +/-30/+/-25 deg matches HeadPlugin and admits resting
+# poses cleanly while still intersecting any narrower runtime URDF <limit>.
 HEAD_BOUNDS_RAD = (
     (math.radians(_HEAD_HARD_YAW_MIN_DEG), math.radians(_HEAD_HARD_YAW_MAX_DEG)),
     (math.radians(_HEAD_HARD_PITCH_MIN_DEG), math.radians(_HEAD_HARD_PITCH_MAX_DEG)),
@@ -735,6 +737,7 @@ class WholeBodyServo:
                 "applied_count": self._applied_count,
                 "hold_count": self._hold_count,
                 "holding": bool(self._sink.stats().get("holding", False)) if self._sink is not None else False,
+                "hold_frame_policy": "unclamped_measured_pose",
                 "stood_down": bool(self._sink.stats().get("stood_down", False)) if self._sink is not None else False,
                 "last_outcome": dict(self._last_outcome) if self._last_outcome else None,
             }
