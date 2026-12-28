@@ -14,7 +14,7 @@ python3 -m pip install -r mgiteach/prepall/requirements.txt
 PYTHONPATH=. python3 mgiteach/prepall/main.py
 ```
 
-Agent Core 默认注册地址为 `https://localhost:15678`，可通过 `AGENT_CORE_URL` 指定。MCP 地址为 `http://localhost:15754/mcp`。
+Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/service.yml` 中经 `extra_hosts` 映射到 `127.0.0.1`），并需同步挂载 Agent Core 自签名证书 `AGENT_CORE_CA_CERT`（默认 `/opt/phanthy-motus/data/certs/cert.pem`，由 `${PREPALL_CA_DIR}` 只读挂载）。MCP 地址为 `http://localhost:15754/mcp`。
 
 ## 卡片架构（6 张 Sensor 卡 + 5 张 Actuator 卡）
 
@@ -62,11 +62,14 @@ PREPALL_ISW_URL=http://<ISW_IP>:10090
 
 安全与异步机制：
 
-- **ACP 异步完成协议**：除局部急停/阻塞解除外的全部状态变更写动作在完成参数校验与仪器状态预检后立即返回 `{"state": "running", "action_id": ...}`，由后台线程执行 ISW 请求并在 HTTP 响应写出后（通过 `common/vendor_runtime.py` 的 `response_sent` 钩子消除竞态）复用 `common.snapshot_archive.acp_notify` 向 `$AGENT_CORE_URL/api/acp/complete` 上报 `completed` / `error`。
-- **超时与不重试**：`timeout_s`（默认 5 秒）与 `control_timeout_s`（默认 120 秒，上限 300 秒）以及急停短超时 `stop_timeout = min(timeout_s, 5)` 均为待 P8 实机实测校准的未实测默认估算值（必须在开启 `live` 模式供 LLM 调度前完成实机测量）。代码中 `ISWClient` 强制校验 `5 * timeout_s < 30`（确保 `device_status` 最多 5 路串行读取始终低于 Agent Core 30 秒传感器超时），全部非急停写动作走后台线程与 ACP `x-completion`（上限 `control_timeout_s + timeout_s + 30` 秒），绝不阻塞 MCP 调用。状态变更请求若发生超时、连接复位或未明确返回 `isSuccess=true`，**绝不自动重试**，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout` / `control_transport_error` / `ambiguous_reply`）或 `confirmed`，并在结果中保留 ISW 原始响应。
-- **急停与阻塞解除优先通道**：在 `live` 模式下，`device` 通过 `x-hooks` 声明 `on_interrupt_motion`（`stop_all_device`）与 `on_interrupt_dialog`（`resolve_dialog`，附默认参数 `user_selection="5"`），`modules` 声明 `on_interrupt_scan` / `on_interrupt_temp` / `on_interrupt_shaker` / `on_interrupt_pcr`（均附默认目标模块 `params`），全部免内部锁、使用短超时（`min(timeout_s, 5)` 秒）并在超时时直接返回 `accepted` 而不阻塞二次回读。注：Agent Core 仅在用户对话 barge-in 时自动触发 `on_interrupt_all` / `on_interrupt_speak`，上述驱动自定义 `on_interrupt_*` 钩子**不会**因普通对话自动触发，其核心作用是经由 `hooks.is_interrupt_binding` 获得 ACP 屏障豁免（使 LLM 显式调用或 `/api/hooks/fire` 触发时绕过 155 s 屏障直达硬件）。由于 `_sync_control_no_lock` 不会等待在途异步写请求结束，显式触发急停/局部停止时可能与前一条运动 HTTP 请求并发抵达 IController（ISW 的 `StopAllDevice` / `SetDialogDealInfo` 设计即为阻塞态并发中断接口，仍需在 P8 实机联调时确认其并发行为）。在默认 `live_readonly` 模式下有意拒绝包含 `stop_all_device` 在内的所有写接口且不声明 `x-hooks`，防止纯监控容器误中断他人在 IController 上运行的实验流程。
+- **ACP 异步完成协议与 CA 校验**：除局部急停/阻塞解除外的全部状态变更写动作在完成参数校验与仪器状态预检后立即返回 `{"state": "running", "action_id": ...}`，由后台线程执行 ISW 请求并在 HTTP 响应写出后（通过 `common/vendor_runtime.py` 的 `response_sent` 钩子消除竞态）复用 `common.snapshot_archive.acp_notify(retries=2, verify_ack=True, require_ca_cert=True)` 向 `$AGENT_CORE_URL/api/acp/complete` 上报 `completed` / `error`。与 `qarmbot/armcafe`、`realman/rm75_6f_v` 一致，`require_ca_cert=True` 强制要求 `https://` 与有效的 `AGENT_CORE_CA_CERT` 文件（`CERT_REQUIRED`，同时关闭 `check_hostname` 以兼容 Agent Core 无 SAN 的自签名证书）；若部署时覆盖 `${PREPALL_CA_DIR}` 或 `AGENT_CORE_CA_CERT`，请确保证书文件存在且可读，否则完成回调会失败并等到 `x-completion` 超时。
+- **超时与不重试**：`timeout_s`（默认 5 秒）与 `control_timeout_s`（默认 120 秒，上限 300 秒）以及急停短超时 `stop_timeout = min(timeout_s, 5)` 均为待 P8 实机实测校准的未实测默认估算值（必须在开启 `live` 模式供 LLM 调度前完成实机测量）。代码中 `ISWClient` 强制校验 `5 * timeout_s < 30`（确保 `device_status` 最多 5 路串行读取始终低于 Agent Core 30 秒传感器超时），全部非急停写动作走后台线程与 ACP `x-completion`（上限 `control_timeout_s + timeout_s + 30` 秒），绝不阻塞 MCP 调用。状态变更请求若发生超时、连接复位、未明确返回 `isSuccess=true` 或回读状态不一致，**绝不自动重试**，转为返回 `state: accepted` 并向 ACP 上报 `status="error"`（仅 `state == "confirmed"` 上报 `completed`）。
+- **急停与阻塞解除优先通道（含 `on_interrupt_dialog` 副作用说明）**：在 `live` 模式下，`device` 通过 `x-hooks` 声明 `on_interrupt_motion`（`stop_all_device`）与 `on_interrupt_dialog`（`resolve_dialog`，附默认参数 `user_selection="5"`），`modules` 声明 `on_interrupt_scan` / `on_interrupt_temp` / `on_interrupt_shaker` / `on_interrupt_pcr`（均附默认目标模块 `params`），全部免内部锁、使用短超时（`min(timeout_s, 5)` 秒）并在超时时直接返回 `accepted` 而不阻塞二次回读。
+  - **刻意不绑定自动语音打断**：Agent Core 仅在用户对话 barge-in 时自动触发 `on_interrupt_all` / `on_interrupt_speak`；本驱动刻意不绑定 `on_interrupt_all`，避免用户在移液或 PCR 运行期间正常提问时误停整机（急停须由用户/LLM 显式调用 `device.stop_all_device` 或手动触发 `POST /api/hooks/fire {"hook": "on_interrupt_motion"}`）。
+  - **`on_interrupt_dialog` 屏障豁免副作用**：由于 Agent Core 当前仅对 `on_interrupt_*` 放行 ACP 屏障，调用 `resolve_dialog` 解除状态 700 阻塞时，Agent Core 会顺带将该挂起动作标记为 `cancelled`；若操作者传入 `user_selection="5"`（Ok）使仪器继续执行原步骤，LLM 在发起下一步动作前应先读取 `device_status` 确认仪器已恢复空闲。
+  - 由于 `_sync_control_no_lock` 不会等待在途异步写请求结束，显式触发急停/局部停止时可能与前一条运动 HTTP 请求并发抵达 IController（ISW 的 `StopAllDevice` / `SetDialogDealInfo` 设计即为阻塞态并发中断接口，仍需在 P8 实机联调时确认其并发行为）。在默认 `live_readonly` 模式下有意拒绝包含 `stop_all_device` 在内的所有写接口且不声明 `x-hooks`，防止纯监控容器误中断他人在 IController 上运行的实验流程。
 - **共享资源屏障说明**：5 张 `actuator` 卡共享同一个 `x-resource: "prepall_deck"`（单台移液工作站台面与机械臂互斥），因此挂在 `worktable` / `pipette` / `modules` 上的 8 项带参只读查询在运动动作执行期间会按 ACP 屏障排队，而 6 张纯 `sensor` 卡完全不受屏障阻塞，可随时并发读取整机状态。
-- **网络与浏览器隔离**：MCP 回环服务启用 `block_browser=True` 拒绝跨源浏览器简单请求（防 CSRF）；`ISWClient` 显式使用 `ProxyHandler({})` 绕过容器代理环境变量，禁止 HTTP 重定向、限制响应体不超过 4 MiB、对远端错误信息做 `unicode_escape` 转义和 200 字符截断；ACP 回调复用 `common.snapshot_archive.acp_notify(retries=1, verify_hostname=True)`。
+- **网络与浏览器隔离**：MCP 回环服务启用 `block_browser=True` 拒绝跨源浏览器简单请求（防 CSRF）；`ISWClient` 显式使用 `ProxyHandler({})` 绕过容器代理环境变量，禁止 HTTP 重定向、限制响应体不超过 4 MiB、对远端错误信息做 `unicode_escape` 转义和 200 字符截断；ACP 回调复用 `common.snapshot_archive.acp_notify(retries=2, verify_ack=True, require_ca_cert=True)`。
 
 ## ISW V16 协议映射与注意事项
 

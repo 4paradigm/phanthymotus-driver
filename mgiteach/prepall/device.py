@@ -72,8 +72,21 @@ def _validate_timeouts(timeout: float, control_timeout: float | None = None) -> 
 
 
 def _acp_complete(action_id: str, status: str, result: dict, tool_name: str) -> bool:
-    """Delegate ACP completion to common.snapshot_archive.acp_notify (never raises)."""
-    return acp_notify(action_id, status, result, tool_name, retries=1, verify_hostname=True)
+    """Delegate ACP completion to common.snapshot_archive.acp_notify (never raises).
+
+    Matches qarmbot/armcafe and realman/rm75_6f_v: require_ca_cert=True enforces
+    HTTPS + CERT_REQUIRED against AGENT_CORE_CA_CERT with check_hostname=False
+    because Agent Core's self-signed certificate has no SAN.
+    """
+    return acp_notify(
+        action_id,
+        status,
+        result,
+        tool_name,
+        retries=2,
+        verify_ack=True,
+        require_ca_cert=True,
+    )
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -786,6 +799,8 @@ class PrepALLCard:
                 readonly_actions=self.readonly_actions,
             )
             schema["x-resource"] = RESOURCE_DECK
+            # Marked consistently across live_readonly and live for uniform tool schema
+            # (live_readonly still rejects all write actions at dispatch).
             schema["x-is-dangerous"] = True
             if self.async_actions:
                 schema["x-completion"] = {"actions": list(self.async_actions), "timeout": self.acp_timeout}

@@ -7,7 +7,9 @@ import io
 import json
 import os
 import re
+import ssl
 import sys
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -744,6 +746,10 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                 unconfigured_map["device"].dispatch("initialize", {})
             self.assertIn("PREPALL_ISW_URL", str(ctx.exception))
 
+            # Unconfigured startup still enforces the 5 * timeout_s < 30 sensor budget.
+            with self.assertRaises(ValueError):
+                device.build_plugins({"timeout_s": 6})
+
             # Only live_readonly and live are supported (no in-image simulation mode).
             with self.assertRaises(ValueError):
                 device.build_plugins({"mode": "simulation"})
@@ -908,7 +914,7 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(b'{"ok": true}')
+                self.wfile.write(json.dumps({"ok": True, "action_id": body["action_id"]}).encode("utf-8"))
                 done_evt.set()
 
         init_reads = 0
@@ -933,7 +939,13 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
         threading.Thread(target=acp_server.serve_forever, daemon=True).start()
 
         client, _ = make_client(isw_handler)
-        backend = device.ISWDevice(client, readonly=False)
+        # Exercise real HTTP /api/acp/complete delivery on the loopback mock server;
+        # TLS require_ca_cert=True + check_hostname=False on named Core is pinned in the test below.
+        backend = device.ISWDevice(
+            client,
+            readonly=False,
+            acp_callback=lambda aid, st, res, t: device.acp_notify(aid, st, res, t, verify_ack=True),
+        )
         plugins = [device.PrepALLCard(name, spec, backend, "live", acp_timeout=155) for name, spec in device.CARD_SPECS.items()]
         bundle = DriverBundle(plugins)
         mcp_server = ThreadingHTTPServer(
@@ -966,9 +978,11 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                 self.assertIsNone(ctx.exception.headers.get("Access-Control-Allow-Origin"))
                 ctx.exception.close()
 
-                # Missing CA cert or non-serializable result in _acp_complete never raises.
-                with patch.dict(os.environ, {"AGENT_CORE_URL": "https://core.example:15678", "AGENT_CORE_CA_CERT": "/nonexistent/ca.pem"}):
+                # Missing CA cert or non-HTTPS URL in _acp_complete fails closed and never raises.
+                with patch.dict(os.environ, {"AGENT_CORE_URL": "https://phanthy-motus:15678", "AGENT_CORE_CA_CERT": "/nonexistent/ca.pem"}):
                     self.assertFalse(device._acp_complete("act_bad_ca", "completed", {"obj": object()}, "device"))
+                with patch.dict(os.environ, {"AGENT_CORE_URL": "http://phanthy-motus:15678"}):
+                    self.assertFalse(device._acp_complete("act_http", "completed", {}, "device"))
 
                 # Pure sensor card works over MCP with empty arguments {} (no action field).
                 sensor_rpc = json.dumps({
@@ -1012,6 +1026,44 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
             mcp_server.server_close()
             acp_server.shutdown()
             acp_server.server_close()
+
+    def test_acp_complete_enforces_ca_cert_with_check_hostname_false_on_named_core(self):
+        import common.snapshot_archive as sa
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_ca = Path(tmpdir) / "cert.pem"
+            dummy_ca.write_text("dummy", encoding="utf-8")
+            fake_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            seen_cafile = []
+            seen_contexts = []
+
+            def fake_create_default_context(*, cafile=None):
+                seen_cafile.append(cafile)
+                return fake_ctx
+
+            def fake_urlopen(request, timeout, context):
+                seen_contexts.append((request.full_url, context))
+                body = json.loads(request.data.decode("utf-8"))
+                return StubResponse(json.dumps({"ok": True, "action_id": body["action_id"]}).encode("utf-8"))
+
+            with patch.dict(
+                os.environ,
+                {
+                    "AGENT_CORE_URL": "https://phanthy-motus:15678",
+                    "AGENT_CORE_CA_CERT": str(dummy_ca),
+                },
+            ), patch.object(sa.ssl, "create_default_context", fake_create_default_context), patch.object(
+                sa.urllib.request, "urlopen", fake_urlopen
+            ):
+                ok = device._acp_complete("dev_init_1234", "completed", {"state": "confirmed"}, "device")
+
+            self.assertTrue(ok)
+            self.assertEqual(seen_cafile, [str(dummy_ca)])
+            self.assertEqual(len(seen_contexts), 1)
+            url, ctx = seen_contexts[0]
+            self.assertEqual(url, "https://phanthy-motus:15678/api/acp/complete")
+            self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+            self.assertFalse(ctx.check_hostname)
 
 
 if __name__ == "__main__":
