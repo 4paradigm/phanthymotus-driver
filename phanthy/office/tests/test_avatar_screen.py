@@ -188,12 +188,21 @@ class AvatarScreenTest(unittest.TestCase):
         self.start_on_screen()
         self.close_browser()
         self.wait_for(lambda: self.opened == 2 and self.scene() == "avatar")
-        time.sleep(0.3)   # the card has seen it connected again
+        self.assertFalse(self.server.screen_plugin.dispatch("disconnect", {"screen_id": "typo"})["ok"])
+        self.assertFalse(self.hub.closed_on_request())
         self.server.screen_plugin.dispatch("disconnect", {})
         time.sleep(0.6)
         self.assertEqual(self.opened, 2)
         self.assertTrue(self.server.screen_plugin.dispatch("connect", {})["browser_ready"])
         self.assertEqual(self.scene(), "avatar")
+
+    def test_a_disconnect_right_after_opening_is_respected(self) -> None:
+        self.addCleanup(setattr, avatar_screen, "RETRY_S", avatar_screen.RETRY_S)
+        avatar_screen.RETRY_S = 0.4
+        self.start_on_screen()
+        self.server.screen_plugin.dispatch("disconnect", {})   # before the card looked again
+        time.sleep(1.0)
+        self.assertEqual((self.opened, self.entry.state), (1, "standby"))
 
     def test_stop_closes_the_screen_only_if_the_avatar_is_on_it(self) -> None:
         tap = self.start_on_screen()

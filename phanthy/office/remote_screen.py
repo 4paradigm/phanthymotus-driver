@@ -1217,7 +1217,6 @@ class ScreenHub:
         notify_list: list[tuple[ScreenEntry, list[queue.Queue[dict[str, Any]]]]] = []
         disconnected: list[dict[str, Any]] = []
         with self._lock:
-            self._closed_on_request = True
             self._prune_stale_locked()
             target_key = (screen_id or "").strip()
             if target_key:
@@ -1231,6 +1230,7 @@ class ScreenHub:
                 targets = [entry]
             else:
                 targets = [e for e in self._screens.values() if e.state in ("connected", "connecting")]
+            self._closed_on_request = True
 
             for entry in targets:
                 clients = list(entry.sse_clients)

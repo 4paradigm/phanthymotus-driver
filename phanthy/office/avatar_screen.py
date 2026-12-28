@@ -278,15 +278,16 @@ class AvatarScreenPlugin:
     def _keep_open(self, stop: threading.Event) -> None:
         """Open the paired screen, and again after the PC or its browser restarted."""
         delay = 0.0
-        opened_once = False
+        opened = False
         while not stop.wait(delay):
             delay = RETRY_S
             if self.hub.list_screens()["connected_count"]:
-                opened_once = True
+                opened = True
                 continue
-            if opened_once and self.hub.closed_on_request():
+            if opened and self.hub.closed_on_request():
                 continue
             result = self.hub.connect(cancel_event=stop)
+            opened = opened or bool(result.get("ok"))
             if result.get("browser_ready") is False or result.get("error") == "browser_launch_failed":
                 delay = REOPEN_S
 

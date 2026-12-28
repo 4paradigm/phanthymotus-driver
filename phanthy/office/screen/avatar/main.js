@@ -272,8 +272,9 @@ function configure(scene) {
 const handlers = {
   config: (m) => configure(m.scene || {}),
   wake: () => { if (!shown) listen(); },
-  // Voice activity alone also means passers-by: it only counts inside a conversation.
-  hearing: () => { if (talking && !shown) listen(); },
+  // Voice activity alone also means passers-by: it only counts inside a conversation, and
+  // does not prolong the listening, or a noisy place would never get back to the greeting.
+  hearing: () => { if (talking && !shown && state !== 'listening') listen(); },
   user: (m) => {
     answered = false;
     showUser(m.text);
