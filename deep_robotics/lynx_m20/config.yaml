@@ -33,3 +33,7 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+sdk_deploy:
+  enabled: false
+  prerequisites_confirmed: false

@@ -127,3 +127,31 @@ A canvas or Solution that switched lamps through `device` fails with
 `Unsupported device action: lights` after upgrading; replace that step with the
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
+
+## M20 Pro SDK Deploy (exclusive, off by default)
+
+Set model_variant to pro and set both sdk_deploy.enabled and
+sdk_deploy.prerequisites_confirmed to true in config.yaml, then restart.
+This replaces the entire plugin set with sdk_deploy. It does not start
+basic_server or verify other processes. Before opting in, confirm firmware
+1.1.8, SDK authorization, handset SDK mode, exclusive access (no other
+controllers or robots on the domain), and a running ROS 2 rl_deploy.
+Never store the authorization code in this config. Keep physical emergency
+stop available. Test on a secured rig first. Damping may cause collapse.
+
+Read status and /<ns>/lynx_m20/sdk_deploy/state (10 Hz JSON). Require online,
+telemetry_fresh, robot M20, command_source ros2 and safety_mode zero.
+Request stand from idle/lie_down, then rl_control from stand. Wait for
+current_state on each transition. lie_down accepts stand or rl_control.
+damping requests joint damping. All four and move require confirm=true.
+move accepts x/y in m/s and yaw in rad/s (absolute maxima 0.7/0.5/0.7).
+Renew before 250 ms; the 50 Hz timer sends zero on expiry or lost feedback.
+stop sends zero velocity, not an emergency stop or a posture change.
+Use the vendor 0.25 s watchdog as well. Zero input can still drift.
+pending records an unconfirmed request, not execution. If rejected, inspect
+rejected_commands and actual posture before requesting another transition.
+
+[SDK source](https://github.com/DeepRoboticsLab/sdk_deploy/tree/603206852b92bdc9c7214ce55c9b5b28efe434b5/src/M20_sdk_deploy).
+RobotStatus.msg comes from src/drdds/msg at that revision (RobotStatus.LICENSE).
+The image builds it alongside the pinned drdds messages. No M20s mode
+switching, zero calibration, point playback or external card tools are used.
