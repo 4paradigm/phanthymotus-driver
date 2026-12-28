@@ -1,7 +1,7 @@
 import sys, tempfile, unittest
 from pathlib import Path
 import numpy as np
-sys.path.insert(0,str(Path(__file__).parents[4]/'T800-C'/'nav2'))
+sys.path.insert(0, str(Path(__file__).parents[1]))
 from map_from_pcd import convert, write_map
 class MapTests(unittest.TestCase):
  def test_height_filter_and_unknowns(self):

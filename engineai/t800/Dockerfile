@@ -80,7 +80,7 @@ COPY requirements-relocalization.txt /tmp/t800-requirements-relocalization.txt
 RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/t800-requirements-relocalization.txt
 
 COPY common/ /work/common/
-COPY main.py device.py ext_mic.py control.py head_servo.py native_sdk.py virtual_gamepad.py teleop_kinematics.py teleop_control.py config.yaml driver.yaml controlled_spatial_map.py relocalization.py nav2_plan.py guide_nav_adapter.py nav2_transport.py /work/
+COPY main.py device.py ext_mic.py control.py head_servo.py native_sdk.py virtual_gamepad.py teleop_kinematics.py teleop_control.py config.yaml driver.yaml controlled_spatial_map.py relocalization.py nav2_plan.py guide_nav_adapter.py nav2_transport.py map_from_pcd.py /work/
 # 与 unitree/g1 一致：开机音作为小型规范资源随 driver 构建上下文打包，
 # 不依赖运行时或镜像构建时的外部网络。
 COPY resource/ /work/resource/
