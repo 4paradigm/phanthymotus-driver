@@ -77,6 +77,15 @@
 
 ## Navi 底盘速度执行与停稳确认
 
+| 参数 | 取值依据与现场核对 |
+|---|---|
+| 0.1 m/s、0.25 rad/s | 仅为模拟前进和偏航选取的空跑限值，无实测标定。实控必须分别设置现场核定值。 |
+| 100 ms、200 ms | 官方 Navi 以 10 Hz 发送，单周期 100 ms。非零帧预留一个周期，避免下一帧前观测已过期。指令与看门狗按 `negotiate.ttl_ms` 的两周期设上限。实测间隔过长时排查链路，禁止延长旧速度。 |
+| 500 ms | Navi 策略默认观测年龄上限。实控需显式设置并核实图像采集至执行时延，不能用策略默认值替代测量。 |
+| 50 Hz | 原厂 SDK 写入循环沿用相对移动的 `RATE_HZ`。现场记录实际写入间隔、拒绝、唤醒耗时、零速和交权回执，确认固件支持该频率。 |
+
+离线核对模型工具只有 `pause` 和 `info`，画布仍可直接启停。唤醒申请明确被拒后注入过期反馈和位姿漂移，检查 `error` 保留原始原因，`stop_basis=refused` 单独记录拒绝。模拟关停与停车重试并发，核对交权、连续停稳及 ACP 终态。现场先核对实际部署的关闭宽限，禁止用强杀进程测试停车。
+
 在 Driver 仓库根目录运行 `python -m pytest -q tests/test_helios_base_servo.py tests/test_control_sink.py tests/test_helios_chassis_move.py tests/test_helios_relative_move.py tests/test_helios_odometry.py tests/test_helios_dual_imu.py`。伺服用例使用模拟订阅、假时钟和本地 SDK 替身，检查协议、断流、抢占、停稳证据、失败锁定和工作进程退出。用 `python scripts/check_service_yml.py rokae/helios` 检查部署片段。
 
 离线检查 200 ms 的协商指令到期时归零，超过上限时拒绝，较短指令不延长。先送重复、过期和观测余量不足的帧，再送格式错误的帧，核对 `dropped`、`rejected` 和 `first_rejection`。工作进程给出双回执后，确认 `stopping` 可同时显示双回执与尚未停稳的状态，重复发停机请求不会跳过复查。故障期间 `pause` 保留错误，未确认停车时 `stop` 也不能解锁。

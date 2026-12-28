@@ -87,6 +87,26 @@ def test_cold_descriptor_and_image():
     assert all(file in docker for file in ("common/control/", "base_servo.py", "base_servo_worker.py"))
 
 
+def test_model_actions_cannot_arm_resume_or_attest_for_operator():
+    card = make(LIVE)
+    bundle = DriverBundle([card])
+    schema = card.get_tool()["inputSchema"]
+    assert set(schema["properties"]["action"]["enum"]) == {"pause", "info"}
+    assert set(schema["x-action-params"]) == {"pause", "info"}
+    assert schema["x-action-params"]["info"]["readOnly"] is True
+    assert all(not spec["params"] for spec in schema["x-action-params"].values())
+    assert all(hook["action"] == "pause" for hook in schema["x-hooks"].values())
+    # Canvas calls dispatch directly, independently of the model's split actions.
+    assert bundle.dispatch("base_servo", {"action": "start"})["dry_run"]
+    try:
+        assert bundle.dispatch("base_servo", {"action": "info"})["state"] == "ready"
+        bundle.dispatch("base_servo", {"action": "stop"})
+        card.thread.join(1)
+        assert card.state == "idle"
+    finally:
+        card.stop()
+
+
 @pytest.mark.parametrize("bad", [
     {"schema": "wrong"}, {"source": "other"}, {"dof": 3}, {"seq": True}, {"ttl_ms": 0},
     {"ttl_ms": 5000}, {"obs_stamp_ms": None}, {"mode": "joint_position"}, {"values": [0, 0]},
@@ -465,7 +485,7 @@ def retry_stop(card, monkeypatch):
 
 @pytest.mark.parametrize("failure", ["none", "release", "stream", "feedback", "no_ack",
                                      "arrived", "unsettled", "denied", "late_reply", "late_no_ack",
-                                     "wake", "cancel_wake", "drift_wake", "timed_wake", "relative_wake",
+                                     "wake", "cancel_wake", "drift_wake", "stale_wake", "timed_wake", "relative_wake",
                                      "acquire_error", "acquire_timeout", "acquire_no_zero", "acquire_no_release"])
 def test_sdk_process_with_fake_vendor_modules(tmp_path, monkeypatch, failure):
     """Exercise the shipped worker script, fd passing, stop and ownership, without a network."""
@@ -560,6 +580,8 @@ def close_third_speed_ctrl():
                 card.dispatch("stop", {})
             if failure == "drift_wake":
                 card.read = lambda: dict(sample(), position=[.02, 0, None])
+            if failure == "stale_wake":
+                card.read = lambda: dict(sample(), available=False)
         wait_for(lambda: card.state != "loading")
         if failure.startswith("acquire_"):
             wait_for(lambda: not card.thread.is_alive())
@@ -575,18 +597,23 @@ def close_third_speed_ctrl():
                 assert info["error"] == "acquire_error" and info["stop_confirmed"]
                 assert not card.relative.busy()
             return
-        if failure in ("denied", "cancel_wake", "drift_wake"):
+        if failure in ("denied", "cancel_wake", "drift_wake", "stale_wake"):
             wait_for(lambda: not card.thread.is_alive())
             assert log.read_text().splitlines() == ["acquire"]
-            assert card.fault == "control_refused" and card.confirmed is False
+            expected = {"drift_wake": "stationary_feedback_required", "stale_wake": "stale_feedback"}
+            info = card.dispatch("info", {})
+            assert info["error"] == expected.get(failure, "control_refused")
+            assert info["stop_basis"] == "refused" and info["stop_confirmed"] is False
             assert card.dispatch("retry_stop", {"confirm_exclusive": True})["state"] == "error"
             assert "error" in drive.dispatch("move", {"vx": .1, "duration_s": 1})
             assert card.dispatch("stop", {})["state"] == "error"
             assert card.dispatch("recover", {"confirm_control_free": "true"})["state"] == "error"
             confirmed = {"confirm_control_free": True}
-            monkeypatch.setattr(servo, "stationary", lambda read, timeout: False)
+            monkeypatch.setattr(servo, "stationary", lambda read: False)
             assert card.dispatch("recover", confirmed)["state"] == "error" and card.relative.busy()
-            monkeypatch.setattr(servo, "stationary", lambda read, timeout: timeout == 2.)
+            assert card.fault == info["error"] and card.stop_basis == "refused"
+            card.read = sample
+            monkeypatch.setattr(servo, "stationary", lambda read: servo.fresh(read(), time.time() * 1000))
             result = card.dispatch("recover", confirmed)
             assert result["state"] == "idle" and not card.relative.busy()
             assert not card.cancel.is_set()
@@ -1114,6 +1141,77 @@ def locked_servo():
     card.state, card.fault = "error", "stop_unconfirmed"
     card.cancel.set()
     return card
+
+
+def test_recovery_requires_actual_refusal_and_no_writes():
+    card = locked_servo()
+    card.fault = "control_refused"
+    args = {"confirm_control_free": True}
+    assert card.dispatch("recover", args)["state"] == "error"
+    card.stop_basis, card.writes = "refused", 1
+    assert card.dispatch("recover", args)["state"] == "error" and card.relative.busy()
+
+
+def test_driver_shutdown_reserves_arm_and_servo_time_and_rejects_new_work(monkeypatch):
+    service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["rokae-helios"]
+    card = locked_servo()
+    waits = []
+    card.thread = SimpleNamespace(join=lambda timeout: waits.append(timeout), is_alive=lambda: True)
+    card.retry_id = "in_flight"
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        card.stop()
+    assert servo.RETRY_TIMEOUT_S + 2.5 + servo.RESPONSE_WAIT_S + 5 <= waits[0]
+    assert waits[0] + 30 < int(service["stop_grace_period"].removesuffix("s"))
+    assert card.relative.busy()
+    card.thread = card.retry_id = None
+    monkeypatch.setattr(card, "_stop_only", lambda: pytest.fail("new worker during shutdown"))
+    assert card.dispatch("retry_stop", {"confirm_exclusive": True})["state"] == "error"
+    assert card.dispatch("info", {})["error"] == "stop_unconfirmed"
+    idle = make()
+    idle.stop()
+    assert idle.dispatch("start", {})["state"] == "error" and idle.thread is None
+
+
+def test_shutdown_drains_inflight_retry_and_delivers_completion(monkeypatch):
+    card = locked_servo()
+    events = []
+    joining = threading.Event()
+
+    def release():
+        assert joining.wait(2)
+        events.append("release")
+        return "released"
+
+    monkeypatch.setattr(card, "_stop_only", release)
+    monkeypatch.setattr(servo, "acp_notify", lambda aid, state, result, tool: events.append((aid, state)))
+    reply = card.dispatch("retry_stop", {"confirm_exclusive": True})
+    card.response_sent(reply["action_id"])
+    join = card.thread.join
+
+    def drain(timeout):
+        joining.set()
+        join(min(timeout, 4))
+
+    monkeypatch.setattr(card.thread, "join", drain)
+    card.stop()
+    assert events == ["release", (reply["action_id"], "completed")]
+    assert card.confirmed and card.released and card.zeroed and not card.relative.busy()
+    assert card.retry_id is None and not card.thread.is_alive()
+
+
+def test_refused_recovery_needs_new_rest_evidence_even_after_stale_wake(clock):
+    card = locked_servo()
+    card.fault, card.stop_basis = "stale_feedback", "refused"
+    check = {"confirm_control_free": True}
+    frozen = sample()
+    card.read = lambda: frozen
+    assert card.dispatch("recover", check)["recovery_error"] == "stationary_feedback_required"
+    assert card.fault == "stale_feedback" and card.relative.busy()
+    fresh_after = time.monotonic() + 1.2
+    card.read = lambda: sample() if time.monotonic() >= fresh_after else frozen
+    assert card.dispatch("recover", check)["state"] == "idle"
+    assert time.monotonic() >= fresh_after + 1 and not card.relative.busy()
+    assert card.confirmed is card.zeroed is card.released is None
 
 
 @pytest.mark.parametrize("failure", ["spawn", "crash", "timeout", "empty", "malformed", "refused",

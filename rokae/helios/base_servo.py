@@ -149,6 +149,7 @@ class HeliosBaseServo:
         self.node = self.sub = self.thread = None
         self.cancel = threading.Event()
         self.resting = None
+        self.closing = False
         self.want_idle = True
         self.state, self.topic, self.dry = "idle", TOPIC, True
         self.writes = 0
@@ -168,23 +169,17 @@ class HeliosBaseServo:
         self.obs_drops = 0
 
     def get_tool(self):
+        # Agent Core splits this list into model tools. The canvas dispatches
+        # directly. Never ask a model to attest to site conditions.
         actions = {
-            "start": (["input_topic", "input_topics", "dry_run", "confirm_motion"], "订阅 Navi 速度流，默认空跑"),
             "pause": ([], "请求暂停，stopping 期间须查询 info 核对停车与交权，保留故障"),
-            "stop": ([], "请求停止，stopping 期间须查询 info 核对停车与交权，未确认时保持锁定"),
-            "resume": (["confirm_motion"], "重新准入，只接受恢复后生成的帧"),
-            "retry_stop": (["confirm_exclusive"], "停车未确认时重试零速与交权，复查新鲜停稳反馈"),
-            "recover": (["confirm_control_free"], "仅在申请被拒或重试仅证实静止时，人工核对控制权并复查停稳"),
-            "info": ([], "查询控制描述、帧统计、停车与释放证据"),
+            "info": ([], "只读状态 idle/loading/ready/stopping/paused/error、帧统计及停车与交权证据"),
         }
         schema = action_schema(actions, {
             "input_topic": {"type": "string", "description": f"绝对 ROS 速度话题，缺省 {TOPIC}"},
             "input_topics": {"type": "array", "items": {"type": "string"}, "maxItems": 1,
-                             "description": "画布传入的唯一底盘速度话题"},
-            "dry_run": {"type": "boolean", "default": True, "description": "空跑不申请控速、不写底盘"},
-            "confirm_control_free": {"type": "boolean", "description": "现场已独立核实无遗留控速且底盘静止"},
-            "confirm_exclusive": {"type": "boolean", "description": "已排除其他控制方，现场允许本次重试停车和交权"},
-            "confirm_motion": {"type": "boolean", "description": "本次实控已核实观测时效、独占、失联保护和现场急停"}})
+                             "description": "画布传入的唯一底盘速度话题"}})
+        schema["x-action-params"]["info"]["readOnly"] = True
         schema.update({
             "x-resource": "base", "x-is-dangerous": True,
             "x-completion": {"actions": ["retry_stop"], "timeout": 45},
@@ -200,10 +195,15 @@ class HeliosBaseServo:
         pass
 
     def stop(self):
-        self.dispatch("stop", {})
-        thread = self.thread
+        # Process teardown only. Serialize with admission, then let the worker
+        # publish its stop evidence and complete ACP without holding the lock.
+        with self.lock:
+            self.closing = True
+            self.dispatch("stop", {})
+            thread = self.thread
+            timeout = RETRY_TIMEOUT_S + 15 if self.retry_id else 9
         if thread:
-            thread.join(timeout=RETRY_TIMEOUT_S + 15 if self.retry_id else 9)
+            thread.join(timeout=timeout)
         if (thread and thread.is_alive()) or self.confirmed is False:
             raise RuntimeError("base_servo stop unconfirmed; verify physical stop and control ownership on site")
 
@@ -367,7 +367,7 @@ class HeliosBaseServo:
 
     def _recover(self, action, args):
         with self.lock:
-            if (self.state != "error" or self.confirmed is not False or self.dry or not self.enabled
+            if (self.closing or self.state != "error" or self.confirmed is not False or self.dry or not self.enabled
                     or (self.thread and self.thread.is_alive())):
                 return {"state": "error", "error": "requires a finished, unconfirmed live session"}
             if action == "retry_stop":
@@ -385,7 +385,7 @@ class HeliosBaseServo:
                     self.state = "error"
                     return {"state": "error", "error": type(exc).__name__}
                 return {"state": "stopping", "action_id": action_id}
-            refused = self.fault == "control_refused" and not self.writes
+            refused = self.stop_basis == "refused" and not self.writes
             if args.get("confirm_control_free") is not True or not (refused or self.stop_basis == "at_rest"):
                 return {"state": "error", "error": "requires refusal or at_rest and verified free ownership"}
             self.state = "stopping"  # Serialize read-only checks with retries and new sessions.
@@ -416,7 +416,7 @@ class HeliosBaseServo:
 
     def _finish_recovery(self, basis, error=None):
         try:
-            if basis and not stationary(self.read, timeout=2.):
+            if basis and not stationary(self.read):
                 error = "stationary_feedback_required"
         except Exception as exc:  # noqa: BLE001 - feedback failures must leave recovery retryable
             error = type(exc).__name__
@@ -482,6 +482,8 @@ class HeliosBaseServo:
                 return self._info()
             if action not in ("start", "resume"):
                 return None
+            if self.closing:
+                return {"state": "error", "error": "driver shutting down"}
             try:
                 if self.state != ("idle" if action == "start" else "paused"):
                     raise ValueError("stop before restarting, resume only from paused")
@@ -603,10 +605,12 @@ class HeliosBaseServo:
                 self.confirmed = None  # The worker exited before calling the acquire API.
                 return
             if reason == "control_refused":
-                # An explicit refusal never authorizes braking another owner.
-                self.fault = reason
+                # A retry can end on stale feedback or drift after an explicit
+                # refusal. Keep that cause separate from the worker evidence.
+                self.stop_basis = "refused"
+                self.fault = self.fault or reason
                 return
-            if reason != "stopped":
+            if reason != "stopped" and not self.fault:
                 self.fault = reason
             if self.confirmed is not False:
                 return
