@@ -21,8 +21,6 @@ class HeadGestureTests(unittest.TestCase):
     def setUp(self):
         fixtures.DriverContractTests.setUp(self)
         self.addCleanup(self.callback_patch.stop)
-        self.bundle.plugins.append(fixtures.driver.HeadGesturePlugin(self.bundle))
-        self.bundle._enabled.add('head_gesture')
 
     def start_motion(self, action, **params):
         reply = self.call('head_gesture', action, **params)
@@ -251,10 +249,10 @@ class HeadGestureTests(unittest.TestCase):
                         'scan': ['cycles', 'scan_amplitude_deg', 'scan_hold_s', 'speed']}
             self.assertEqual(spec['params'], expected.get(name, []))
 
-    def test_gesture_requires_explicit_opt_in_and_head_enabled(self):
+    def test_gesture_defaults_on_with_head_enabled_and_respects_explicit_disable(self):
         for plugins, expected in [
-                ({'head': {'enabled': True}}, False),
-                ({'head': {'enabled': True}, 'head_gesture': {}}, False),
+                ({'head': {'enabled': True}}, True),
+                ({'head': {'enabled': True}, 'head_gesture': {}}, True),
                 ({'head': {'enabled': True}, 'head_gesture': {'enabled': True}}, True),
                 ({'head': {'enabled': False}, 'head_gesture': {'enabled': True}}, False),
                 ({'head': {'enabled': True}, 'head_gesture': {'enabled': False}}, False)]:

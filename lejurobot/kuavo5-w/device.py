@@ -1457,11 +1457,11 @@ class KuavoBundle:
             raise ValueError("motion_enabled must be a YAML boolean")
         plugins_cfg = config.get('plugins', {})
         gesture_cfg = plugins_cfg.get('head_gesture', {})
-        gesture_enabled = gesture_cfg.get('enabled', False) if isinstance(gesture_cfg, dict) else None
+        gesture_enabled = gesture_cfg.get('enabled', True) if isinstance(gesture_cfg, dict) else None
         if type(gesture_enabled) is not bool:
             raise ValueError('plugins.head_gesture.enabled must be a YAML boolean')
         arm_gesture_cfg = plugins_cfg.get('arm_gesture', {})
-        arm_gesture_enabled = arm_gesture_cfg.get('enabled', False) if isinstance(arm_gesture_cfg, dict) else None
+        arm_gesture_enabled = arm_gesture_cfg.get('enabled', True) if isinstance(arm_gesture_cfg, dict) else None
         if type(arm_gesture_enabled) is not bool:
             raise ValueError('plugins.arm_gesture.enabled must be a YAML boolean')
         capture_config = plugins_cfg.get('vision_capture', {})
@@ -1569,7 +1569,7 @@ class KuavoBundle:
         if self._teaching_loaded:
             self._enabled.add('kuavo5w_teaching')
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
-        # New gesture paths require explicit opt-in, including persisted configs.
+        # Discover gestures by default when dependencies are loaded; explicit disable wins.
         if 'head' in self._enabled and gesture_enabled:
             self.plugins.append(HeadGesturePlugin(self))
             self._enabled.add('head_gesture')

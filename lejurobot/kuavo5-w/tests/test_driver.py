@@ -480,14 +480,13 @@ class DriverContractTests(unittest.TestCase):
         self.assertTrue(self.bundle.state.snapshot()['motion_enabled'])
         tools = {tool["name"]: tool for tool in self.bundle.get_all_tools()}
         metadata = yaml.safe_load((ROOT / "driver.yaml").read_text())
-        # The catalogue includes opt-in cards that this persisted configuration
-        # must not register. Inspect their definitions without enabling them.
+        # Preview teleop cannot register arm_gesture. Inspect its definition
+        # without enabling live motion in this catalogue test.
         self.assertEqual({c['name'] for c in metadata['cards']} - set(tools),
-                         {'head_gesture', 'arm_gesture'})
+                         {'arm_gesture'})
         from kuavo_teleop.gestures import ArmGesturePlugin
-        for plugin in (driver.HeadGesturePlugin(self.bundle), ArmGesturePlugin(self.bundle)):
-            definition = plugin.get_tool()
-            tools[definition['name']] = definition
+        definition = ArmGesturePlugin(self.bundle).get_tool()
+        tools[definition['name']] = definition
         self.assertEqual(set(tools), {c["name"] for c in metadata["cards"]})
         for name, tool in tools.items():
             if tool['type'] != 'actuator':

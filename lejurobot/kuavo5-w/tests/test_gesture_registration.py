@@ -1,4 +1,4 @@
-"""Gesture discovery requires opt-in and loaded playback dependencies."""
+"""Gestures default on, respecting explicit disables and loaded dependencies."""
 import os
 from pathlib import Path
 import tempfile
@@ -19,19 +19,23 @@ class GestureRegistrationTests(unittest.TestCase):
                 for card in ('head_gesture', 'arm_gesture'):
                     if card not in names:
                         self.assertIsNone(bundle.dispatch(card, {'action': 'start'}))
+                    else:
+                        self.assertEqual(bundle.dispatch(card, {'action': 'start'})['state'], 'ready')
                 self.assertEqual(ros.published, [])
                 self.assertEqual(ros.sent_services, [])
                 return names
             finally:
                 bundle.close()
 
-    def test_fresh_and_persisted_configs_default_both_gestures_off(self):
+    def test_fresh_and_persisted_configs_enable_gestures_when_dependencies_are_loaded(self):
         shipped = yaml.safe_load((Path(fixtures.ROOT) / 'config.yaml').read_text())
         for card in ('head_gesture', 'arm_gesture'):
-            self.assertIs(shipped['plugins'][card]['enabled'], False)
+            self.assertIs(shipped['plugins'][card]['enabled'], True)
         for config in ({}, shipped, {'plugins': {'head': {'enabled': True}, 'arm': {'enabled': True}}}):
             with self.subTest(config=config):
-                self.assertTrue({'head_gesture', 'arm_gesture'}.isdisjoint(self.names(config)))
+                names = self.names(config)
+                self.assertIn('head_gesture', names)
+                self.assertNotIn('arm_gesture', names)  # No live teleop dependency in these configurations.
 
     def test_arm_gesture_requires_all_configured_dependencies(self):
         for teleop, teaching, expected in [
@@ -40,7 +44,7 @@ class GestureRegistrationTests(unittest.TestCase):
                 ({'enabled': True, 'mode': 'preview'}, {'enabled': True}, False),
                 ({'enabled': True, 'mode': 'live'}, {'enabled': False}, False),
                 ({'enabled': True, 'mode': 'live'}, {'enabled': True}, True)]:
-            plugins = {'arm': {'enabled': True}, 'arm_gesture': {'enabled': True}}
+            plugins = {'arm': {'enabled': True}}
             if teleop is not None:
                 plugins['teleop_control'] = teleop
             if teaching is not None:

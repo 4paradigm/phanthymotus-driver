@@ -42,7 +42,7 @@ plugins:
 
 回放倍速范围 0.5–2，默认 1，实际速度受原回放器的限速约束。修改动作或倍率、停止本卡、断连或预览过期后，需要重新预览。每次预览及执行都会重新核验录制哈希、模型绑定和本机试运行回执，原文件发生变化会拒绝执行。动作目录只读取保存的标签，最终能否回放以预览和执行检查为准。回放使用独立动作 ID，通过 ACP 回报终态，`info.playback` 提供结果。
 
-卡片复用已配置为 `mode: live` 的 `teleop_control` 执行器、共享录制器和 `kuavo5w_teaching` 命名空间下的资产目录。这些依赖由机器人 bundle 显式注入，卡片不读取 teaching 插件内部结构。播放已有动作无需佩戴 PICO，仍需有效本体反馈和控制状态。新安装和未配置本卡的旧配置默认关闭。仅当显式设置 `plugins.arm_gesture.enabled: true`，同时启用 `arm`、`kuavo5w_teaching` 及具有可用执行器的 live 遥操卡后，才注册本卡。缺少依赖时不向工具列表发布空壳卡片。`start` 不启用电机或恢复控制。
+卡片复用已配置为 `mode: live` 的 `teleop_control` 执行器、共享录制器和 `kuavo5w_teaching` 命名空间下的资产目录。这些依赖由机器人 bundle 显式注入，卡片不读取 teaching 插件内部结构。播放已有动作无需佩戴 PICO，仍需有效本体反馈和控制状态。新安装和未写本卡项的持久配置均默认开启 `arm_gesture`，显式设置 `plugins.arm_gesture.enabled: false` 仍会关闭本卡。注册仍需启用 `arm`、`kuavo5w_teaching` 及具有可用执行器的 live 遥操卡，缺少依赖时不向工具列表发布空壳卡片。构造和 `start` 不发送运动指令，也不自动启用电机或恢复控制。
 
 双臂动作仍占用原回放器的运动资源。停止表示停止本卡命令流，不表示已确认机器人物理静止。显式 `stop_move` 会请求全身暂停，不能代替硬件急停。动作目录在卡片构造、`start` 或 `list` 时刷新，最多扫描 256 个目录项并保留 128 条动作。工具发现和 `info` 只读取内存快照，预览及执行仍重新校验文件。保存新动作后先执行本卡 `list`，再刷新工具列表更新下拉选项。真机验收需使用已知录制，核对动作选择、倍率、取消、异常反馈及其他动作卡互斥。
 
@@ -52,7 +52,7 @@ Dockerfile 只增加 `kuavo_teleop/gestures.py` 的复制项，没有新增运�
 
 ## 头部动作 head_gesture
 
-`head_gesture`、`head` 和 `head_servo` 共用头部通道。执行手势时会暂停 `head_servo`，手势结束后需要显式 `resume` 才能恢复已连接的导航输入。若 `head` 正在执行动作，手势会返回忙碌。本卡在新安装和未配置本卡的旧配置中均默认关闭，须显式设置 `plugins.head_gesture.enabled: true` 并保留 `head` 才会注册。关闭 `head` 也会关闭新卡。启动卡片不发运动指令，`info` 可查看实测角度、当前头部占用者和控制状态。执行动作可能自动恢复控制并切到 BaseArm，请先确认工作空间和控制权。视觉导航可能依赖头部跟随，导航时请勿插入头部动作。
+`head_gesture`、`head` 和 `head_servo` 共用头部通道。执行手势时会暂停 `head_servo`，手势结束后需要显式 `resume` 才能恢复已连接的导航输入。若 `head` 正在执行动作，手势会返回忙碌。本卡在新安装和未写本卡项的持久配置中均默认开启，显式设置 `plugins.head_gesture.enabled: false` 仍会关闭本卡。注册仍依赖 `head`，关闭 `head` 也会关闭本卡。构造和启动卡片均不发运动指令，`info` 可查看实测角度、当前头部占用者和控制状态。执行动作可能自动恢复控制并切到 BaseArm，请先确认工作空间和控制权。视觉导航可能依赖头部跟随，导航时请勿插入头部动作。
 
 卡面采用 [Panther #914](https://github.com/4paradigm/phanthymotus-driver/pull/914) 的动作参数和 [Q5 #901](https://github.com/4paradigm/phanthymotus-driver/pull/901) 的下拉标题。点头、摇头和扫视默认各做 2 次，`cycles` 可选 1–3。每次动作以正前方为中心，起始偏差超过 1° 时先平滑归中。
 

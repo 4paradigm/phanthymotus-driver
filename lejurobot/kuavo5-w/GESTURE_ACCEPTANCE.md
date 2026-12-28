@@ -1,6 +1,10 @@
 # Kuavo 手势真机验收记录
 
-当前状态为未完成，`head_gesture` 和 `arm_gesture` 默认关闭。此表是待填写的记录模板，不是通过证据。
+当前真机验收状态为未完成，`hardware_validated` 保持 `false`。此表供现场填写实际结果，各项尚未执行。
+
+`head_gesture` 和 `arm_gesture` 在新安装和未写手势项的持久配置中均默认开启，显式 `enabled: false` 仍会关闭对应卡片。`head_gesture` 注册依赖 `head`，`arm_gesture` 注册依赖 `arm`、`kuavo5w_teaching` 及具有可用执行器的 live 遥操卡。
+
+卡片构造和 `start` 不发送运动指令。默认开启不改变本表的未验收状态，运动参数、实际响应及取消行为仍需按以下项目完成现场验证。
 
 ## 测试环境
 
