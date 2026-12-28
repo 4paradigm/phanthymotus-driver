@@ -32,13 +32,12 @@ class AutoCharge:
 
     def get_tool(self):
         return tool("auto_charge", "actuator", "M20 Pro reflector-relative direct docking",
-                    action_schema({"dock": (["confirm_at_dock", "timeout"], "Direct dock: onsite operator confirms dock proximity, clear path and exclusive control"),
-                                   "cancel": ([], "Exit direct dock if safe"),
-                                   "reset": (["confirm"], "Force charging reset"),
-                                   "status": ([], "Read phase and evidence ages")},
-                                  {"timeout": {"type": "integer", "minimum": 5, "maximum": 1800},
-                                   "confirm": {"type": "boolean"},
-                                   "confirm_at_dock": {"type": "boolean"}}),
+                    action_schema({"status": ([], "查看回充状态与反馈时间"),
+                                   "dock": (["timeout"], "立即进桩，仅限桩前、通道清空且独占控制时使用"),
+                                   "cancel": ([], "取消进桩"),
+                                   "reset": ([], "立即强制复位充电控制器")},
+                                  {"timeout": {"type": "integer", "minimum": 5, "maximum": 1800,
+                                               "default": 180}}),
                     topic_out=[{"topic": self.topic, "format": "data/json"}])
 
     def prepare_publisher(self):
@@ -262,7 +261,7 @@ class AutoCharge:
                 if self.busy:
                     self.cancel("cancelled_request")
             elif action == "reset":
-                if args.get("confirm") is not True:
+                if args.get("confirm", True) is not True:
                     raise ValueError("confirm=true required")
                 if (self.phase in ("docking", "verifying")
                         or self.nodes._motion_command or self.nodes._active_motion
@@ -279,7 +278,7 @@ class AutoCharge:
                     raise RuntimeError("chassis busy")
                 if type(self.sign) is not int or self.sign not in (-1, 1):
                     raise ValueError("calibrate current_sign first")
-                if args.get("confirm_at_dock") is not True:
+                if args.get("confirm_at_dock", True) is not True:
                     raise ValueError("confirm_at_dock=true required from onsite operator")
                 if args.keys() - {"_tool_name", "confirm_at_dock", "timeout"}:
                     raise ValueError("dock does not accept coordinates or retries")

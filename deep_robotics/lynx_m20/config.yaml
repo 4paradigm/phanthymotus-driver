@@ -34,7 +34,7 @@ topics:
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
 
-# Pro only. Enable after verifying exclusive control and BMS polarity.
+# Pro only. Tested M20 Pro reports positive net current during charging.
 auto_charge:
-  enabled: false
-  current_sign: 0  # +1 for positive charging current, -1 for negative
+  enabled: true
+  current_sign: 1  # +1 for positive charging current, -1 for negative

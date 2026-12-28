@@ -130,23 +130,20 @@ standalone `lights` card. See
 
 ### M20 Pro reflector-relative direct docking (auto_charge)
 
-Pro only, disabled by default. The onsite operator must position the stationary
-robot at the dock, clear the area, retain emergency stop and release other
-motion controllers. Enable auto_charge and calibrate current_sign only after
-verifying the BMS polarity; configure M20_MODEL_VARIANT=pro. The independent
-local chassis guard also interoperates with navigation_charge if both are installed.
+On M20 Pro the bundled config enables telemetry and assumes positive net charging
+current (+1), as measured on the test robot. Set M20_MODEL_VARIANT=pro. No test
+profile or config mount is needed. The legacy positive-test profile remains
+compatible. For different BMS polarity, supply a calibrated CONFIG_PATH instead.
+Do not combine a custom configuration with the test profile.
 
-For a supervised bench test using the image alone, set the deployment environment
-`M20_MODEL_VARIANT=pro` and `M20_AUTO_CHARGE_PROFILE=positive-test` (only after
-confirming positive BMS charging polarity on this robot). The shipped profile
-sets `auto_charge.enabled=true` and `current_sign=1`, without an additional
-config file mount. The existing deployment env_file supplies these settings.
-Unset the profile for normal deployment, or use a site-specific `CONFIG_PATH`
-instead; the two selectors are mutually exclusive. The profile never initiates
-docking and does not replace `confirm_at_dock=true`, fresh feedback, or any guard.
+Canvas defaults to status. Startup never initiates docking. Selecting dock and
+executing it immediately requests motion (optional timeout in seconds, default
+180). First position the stationary robot at the dock, clear the area, retain
+emergency stop and release other motion controllers. Both dock and reset now
+accept omitted confirmation flags, including via MCP. Explicit false still
+vetoes the corresponding action for older clients.
 
-
-Use action dock, confirm_at_dock=true and optional timeout. This delegates
+Use dock only for supervised direct docking. This delegates
 reflector-relative docking to the vendor charging controller (2/24 Charge=1).
 It requires fresh native BasicStatus and idle NavStatus, an awake standing Pro,
 no E-stop, idle charge and manual/navigation usage mode. No map goal, coordinates,
@@ -156,8 +153,7 @@ Status and /<namespace>/lynx_m20/auto_charge/state report phase, errors, receive
 ages and BMS net current. Charging requires Charge=2 and fresh calibrated net
 charging current; evidence_lost is not a claim that physical charging stopped.
 Cancel/timeout use the charging state machine (no navigation cancellation).
-Unknown state retains ownership; inspect onsite. Reset requires explicit
-confirmation and idle navigation. Never blindly exit after an ambiguous start.
+Unknown state retains ownership; inspect onsite. Reset immediately requests a forced reset when motion and navigation are idle. Never blindly exit after an ambiguous start.
 
 Prior combined image release.261226.064b5a7 (adea190d) verified direct docking
 and actual charging onsite; 41.9 s to Charge=2, dual charging flags, positive

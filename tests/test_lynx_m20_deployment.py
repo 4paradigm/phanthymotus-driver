@@ -66,11 +66,11 @@ class DeploymentTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     device.resolve_model_variant({"model_variant": "pro"})
 
-    def test_auto_charge_test_profile_requires_explicit_positive_pro_selection(self):
+    def test_pro_auto_charge_enabled_with_or_without_legacy_profile(self):
         shipped = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True):
             entry.apply_auto_charge_profile(shipped)
-            self.assertEqual({"enabled": False, "current_sign": 0}, shipped["auto_charge"])
+            self.assertEqual({"enabled": True, "current_sign": 1}, shipped["auto_charge"])
         with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro",
                                      "M20_AUTO_CHARGE_PROFILE": "positive-test"}, clear=True), \
                 patch.object(entry, "load_config", return_value=shipped), \

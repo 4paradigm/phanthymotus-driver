@@ -47,7 +47,26 @@ class TestDirectDock(unittest.TestCase):
         self.assertEqual(self.card.phase, "charging")
         self.nodes.native.request.assert_called_once()
 
-    def test_requires_operator_confirmation_and_no_coordinates(self):
+    def test_canvas_defaults_to_status_and_hides_confirmations(self):
+        schema = self.card.get_tool()["inputSchema"]
+        self.assertEqual(schema["properties"]["action"]["enum"][0], "status")
+        for key in ("confirm", "confirm_at_dock"):
+            self.assertNotIn(key, schema["properties"])
+        self.assertEqual(schema["x-action-params"]["dock"]["params"], ["timeout"])
+        self.assertEqual(schema["x-action-params"]["reset"]["params"], [])
+
+    def test_dock_without_form_flags(self):
+        self.card.dispatch("dock", {})
+        self.nodes.native.request.assert_called_once_with(2, 24, {"Charge": 1})
+
+    def test_reset_without_form_flags(self):
+        with self.assertRaises(ValueError):
+            self.card.dispatch("reset", {"confirm": False})
+        self.nodes.native.request.assert_not_called()
+        self.card.dispatch("reset", {})
+        self.nodes.native.request.assert_called_once_with(2, 24, {"Charge": 2})
+
+    def test_rejects_explicit_veto_invalid_flags_and_coordinates(self):
         for args in ({"confirm_at_dock": False}, {"confirm_at_dock": 1}, {"x": 0}, {"retries": 1}, {"timeout": True}):
             with self.assertRaises(ValueError):
                 self.dock(**args)
