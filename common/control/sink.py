@@ -762,6 +762,7 @@ class ControlSink:
             return None
         expected_hz = self.descriptor.expected_hz
         nom_dt = (1.0 / expected_hz) if (self._burst_velocity_window and expected_hz and expected_hz > 0) else 0.0
+        path_checks: list[tuple[list[tuple[float, ...]], float]] = []
         if nom_dt > 0.0 and wall_dt < nom_dt:
             # Opt-in socket-bridge jitter handling: when a frame arrives earlier than
             # `1 / expected_hz` in wall time, derive the per-step interval from the
@@ -782,17 +783,29 @@ class ControlSink:
             if step_dt > wall_dt:
                 window_s = _BURST_WINDOW_TICKS * nom_dt
                 anchor = None
+                anchor_ts: int | None = None
                 for ts_h, vals_h in reversed(self._apply_history):
                     span_s = (now - ts_h) / 1000.0
                     if span_s >= window_s:
                         anchor = (vals_h, span_s)
+                        anchor_ts = ts_h
                         break
                 if anchor is None and self._apply_history:
                     ts_0, vals_0 = self._apply_history[0]
                     if ts_0 < self._last_apply_ms:
                         anchor = (vals_0, max((now - ts_0) / 1000.0, nom_dt))
+                        anchor_ts = ts_0
                 if anchor is not None:
                     checks.append(anchor)
+                    if anchor_ts is not None:
+                        # A net-displacement anchor alone misses an oscillating stream:
+                        # +d, -d, +d ... has zero net motion but high path speed. Bound
+                        # the total variation along every applied sample in the same
+                        # wall-clock horizon, including the candidate frame.
+                        path = [anchor[0]]
+                        path.extend(vals_h for ts_h, vals_h in self._apply_history if ts_h > anchor_ts)
+                        path.append(values)
+                        path_checks.append((path, anchor[1]))
         else:
             checks = [(self._last_values, wall_dt)]
 
@@ -817,6 +830,31 @@ class ControlSink:
                         Verdict.REJECTED,
                         f"{self.descriptor.joint_names[offset]} would rotate at "
                         f"{speed:.3f} rad/s (limit {max_velocity[offset]})",
+                    )
+        for path, span_s in path_checks:
+            for i in range(len(values)):
+                if i in self._advisory_indices or i in self._quat_component_indices:
+                    continue
+                path_len = sum(abs(b[i] - a[i]) for a, b in zip(path, path[1:]))
+                path_speed = path_len / span_s
+                if path_speed > max_velocity[i]:
+                    return Outcome(
+                        Verdict.REJECTED,
+                        f"{self.descriptor.joint_names[i]} sustained path would move at "
+                        f"{path_speed:.3f} (limit {max_velocity[i]})",
+                    )
+            for offset in self._eef_quat_offsets:
+                span = slice(offset, offset + 4)
+                path_len = sum(
+                    rotation.angle_between(a[span], b[span])
+                    for a, b in zip(path, path[1:])
+                )
+                path_speed = path_len / span_s
+                if path_speed > max_velocity[offset]:
+                    return Outcome(
+                        Verdict.REJECTED,
+                        f"{self.descriptor.joint_names[offset]} sustained path would rotate at "
+                        f"{path_speed:.3f} rad/s (limit {max_velocity[offset]})",
                     )
         return None
 

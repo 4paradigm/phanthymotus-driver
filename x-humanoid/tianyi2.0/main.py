@@ -662,11 +662,15 @@ class TianyiDeviceBundle:
             (tool_name == "servo" and action in ("start", "resume"))
             or (tool_name == "arm_gesture" and arm_motion_action)
         )
-        needs_arm_guard = arm_servo is not None and (
-            (tool_name == "arm_servo" and action != "info")
-            or (tool_name == "servo" and action in ("start", "resume"))
-            or arm_motion_action
-            or arm_release_action
+        # Even when arm_servo is rolled back/disabled, discrete arm/gesture motion
+        # must still be guarded against an active 26-DoF servo stream.
+        needs_arm_guard = arm_motion_action or (
+            arm_servo is not None
+            and (
+                (tool_name == "arm_servo" and action != "info")
+                or (tool_name == "servo" and action in ("start", "resume"))
+                or arm_release_action
+            )
         )
         if needs_hand_guard or needs_arm_guard:
             # Lock order: `_hand_command_lock` (if needed) -> `_arm_command_lock` (if needed),
@@ -676,7 +680,14 @@ class TianyiDeviceBundle:
             arm_ctx = self._arm_command_lock if needs_arm_guard else nullcontext()
             with hand_ctx:
                 if needs_hand_guard:
-                    side = "both" if tool_name == "servo" else str(args.get("side") or "both")
+                    if tool_name == "servo":
+                        side = "both"
+                    elif tool_name == "arm_gesture" and action == "salute":
+                        # ArmGesturePlugin resolves salute_side before side (and defaults to
+                        # right); the guard must inspect the hand that will actually open.
+                        side = str(args.get("salute_side") or args.get("side") or "right")
+                    else:
+                        side = str(args.get("side") or "both")
                     hand_problem = self._hand_motion_problem(side)
                     if hand_problem:
                         return {
@@ -686,6 +697,15 @@ class TianyiDeviceBundle:
                         }
                 with arm_ctx:
                     if needs_arm_guard:
+                        if arm_motion_action and self._servo_active():
+                            return {
+                                "state": "error",
+                                "owner": "servo",
+                                "error": (
+                                    "servo (26-DoF) reserves arms and hands; "
+                                    f"pause/stop servo before {tool_name}.{action}"
+                                ),
+                            }
                         if tool_name == "servo" and arm_servo.reserves_arms():
                             return {
                                 "state": "error",
@@ -695,7 +715,7 @@ class TianyiDeviceBundle:
                                     f"pause/stop arm_servo before servo.{action}"
                                 ),
                             }
-                        if arm_motion_action and arm_servo.reserves_arms():
+                        if arm_motion_action and arm_servo is not None and arm_servo.reserves_arms():
                             return {
                                 "state": "error",
                                 "owner": "arm_servo",

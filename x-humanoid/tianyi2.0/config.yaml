@@ -113,6 +113,9 @@ plugins:
     # 独立末端抓取卡（Inspire 6-DoF 灵巧手），配合 ActuCore armnavi + ik + arm_servo：
     # - 在 info() 中声明 motus.eef_profile/1（左右手镜像 TCP 偏移 + 包络半径）；
     # - 负责抵近后的 prepare_grasp / grasp / hold / release，原 hand 卡保持纯手势/控指；
+    # - LLM 闭环：抵近后 plan_grasp（只读）→ prepare_grasp（提交所选手型/力度）→
+    #   armnavi.align_and_insert（IK）→ grasp → 确认 confirmed_held 后 retreat → check_grasp；
+    #   详见 GRASP_LOOP.md；
     # - 注意：与 hand 卡共享 x-resource: ["hand_l", "hand_r"]，同画布请二选一避免资源冲突。
     enabled: true
     stage_delay_s: 0.25

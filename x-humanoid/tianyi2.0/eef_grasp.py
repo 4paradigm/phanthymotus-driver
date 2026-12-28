@@ -22,16 +22,73 @@ Implements the end-effector half of the `armnavi` + `ik` + driver architecture:
 from __future__ import annotations
 
 import math
+import queue
 import threading
 import time
+import uuid
 from typing import Any, Sequence
 
 EEF_PROFILE_SCHEMA = "motus.eef_profile/1"
+GRASP_PLAN_SCHEMA = "motus.grasp_plan/1"
 
 # Inspire 6-DoF finger channel order (matches hardware IDs 1..6).
 FINGER_NAMES = ("little", "ring", "middle", "index", "thumb_bend", "thumb_rotation")
 GRASP_TYPES = ("auto", "power", "pinch", "wide", "support")
 FORCE_LEVELS = ("gentle", "medium", "firm")
+
+# Guidance offered by the read-only `plan_grasp` action. The physical angle tables
+# below remain the single source of truth; these notes only describe the tradeoffs
+# so a multimodal LLM can choose a hand strategy from the observed object structure.
+_GRASP_TYPE_GUIDE: dict[str, dict[str, Any]] = {
+    "power": {
+        "display_name": "包络抓握（power）",
+        "summary": "四指与拇指对置包裹物体，以较大的掌指接触面包住侧壁。",
+        "best_for": [
+            "瓶、杯、盒等有可包覆侧壁、能容下指腹的物体",
+            "重心较稳、表面连续且宽度在 Inspire 单手舒适范围内的物体",
+        ],
+        "cautions": [
+            "薄壁、易碎、易变形物体应降低力度并确认接触面",
+            "宽度超过约 11 cm 时仅返回规划与告警，需确认实际包络可达",
+        ],
+    },
+    "pinch": {
+        "display_name": "指尖捏取（pinch）",
+        "summary": "收起无名指和小指，以拇指对置食指、中指形成局部捏取。",
+        "best_for": [
+            "较薄、较小的边缘、片状物或只露出局部的可捏部位",
+            "需要避开周围遮挡、只能局部接触的物体",
+        ],
+        "cautions": [
+            "不适合重物、湿滑或接触面积很小的表面",
+            "先确认目标部位能承受捏取力，优先使用 gentle 档",
+        ],
+    },
+    "wide": {
+        "display_name": "宽口包络抓握（wide）",
+        "summary": "预先张开较大口径，再以四指和拇指对置包覆较宽的物体。",
+        "best_for": [
+            "口径较大的杯、罐等接近或超过普通 power 宽度的物体",
+            "有明显侧壁且可被张开后的手指跨过的物体",
+        ],
+        "cautions": [
+            "超过约 11 cm 时准确性显著下降，优先考虑 support 或双手协同",
+            "插入和闭合前先确认张开的指尖不会扫到周边物体",
+        ],
+    },
+    "support": {
+        "display_name": "掌面托举（support）",
+        "summary": "手掌作为承托面，四指与拇指保持较展开的托举姿态，以支撑为主。",
+        "best_for": [
+            "有可进入的底部或侧面支撑面、适合托起的较重/较大物体",
+            "外形规则、靠掌面承重比靠指尖夹紧更稳的物体",
+        ],
+        "cautions": [
+            "不等同于强力夹持；需确认物体重心落在支撑面内",
+            "球形、易滚或没有托举空间的物体不宜直接使用",
+        ],
+    },
+}
 
 # ── Geometry grounded in resource/tianyi2_model.urdf ─────────────────────────
 # In both `left_palm_link` and `right_palm_link`:
@@ -176,6 +233,53 @@ def normalize_side(side: str | None, *, handoff: dict | None = None) -> str:
         if arm in ("arm_r", "right", "right_arm", "r"):
             return "right"
     return "right"
+
+
+def _handoff_binding(handoff: dict | None) -> dict | None:
+    """Compact identity of an armnavi approach snapshot for plan-commit checks."""
+    if not isinstance(handoff, dict) or not handoff:
+        return None
+    binding: dict[str, Any] = {}
+    arm = str(handoff.get("arm") or "").strip().lower()
+    if arm in ("arm_l", "left", "left_arm", "l"):
+        binding["arm"] = "left"
+    elif arm in ("arm_r", "right", "right_arm", "r"):
+        binding["arm"] = "right"
+    elif arm:
+        binding["arm"] = arm
+    for key in ("target", "frame", "profile"):
+        value = handoff.get(key)
+        if value is not None and str(value).strip():
+            binding[key] = str(value).strip()
+    for key in ("target_position_base", "target_extent_m", "tcp_pose_base"):
+        value = handoff.get(key)
+        if isinstance(value, (list, tuple)) and value:
+            try:
+                nums = [float(v) for v in value]
+            except (TypeError, ValueError):
+                continue
+            if all(math.isfinite(v) for v in nums):
+                binding[key] = [round(v, 4) for v in nums]
+    return binding or None
+
+
+def _handoff_binding_conflict(prepared: dict | None, current: dict | None) -> str:
+    """Return a reason when a new approach snapshot cannot use the committed plan."""
+    if not prepared or not current:
+        return ""
+    for key in ("target", "frame", "profile", "arm"):
+        if key in prepared and key in current and prepared[key] != current[key]:
+            return f"{key} 已从 {prepared[key]!r} 变为 {current[key]!r}"
+    for key in ("target_position_base", "tcp_pose_base"):
+        if key in prepared and key in current:
+            old, new = prepared[key], current[key]
+            if len(old) != len(new) or any(abs(a - b) > 0.005 for a, b in zip(old, new)):
+                return f"{key} 已变化（超过 5 mm）"
+    if "target_extent_m" in prepared and "target_extent_m" in current:
+        old, new = prepared["target_extent_m"], current["target_extent_m"]
+        if len(old) != len(new) or any(abs(a - b) > 0.002 for a, b in zip(old, new)):
+            return "target_extent_m 已变化（超过 2 mm）"
+    return ""
 
 
 def infer_object_width_m(
@@ -369,6 +473,72 @@ def plan_grasp_alignment(
     }
 
 
+def describe_grasp_options(
+    side: str | None,
+    *,
+    handoff: dict | None = None,
+    object_width_m: float | None = None,
+    force_level: str = "medium",
+) -> dict[str, Any]:
+    """Return read-only Inspire strategy candidates for an LLM to choose from.
+
+    The width-based `auto_selected` entry is only a fallback recommendation. The
+    caller remains free to choose any concrete strategy from the observed object
+    structure; no motor command is sent by this function.
+    """
+    resolved_side = normalize_side(side, handoff=handoff)
+    width_m = infer_object_width_m(object_width_m=object_width_m, handoff=handoff)
+    force = str(force_level or "medium").strip().lower()
+    if force not in FORCE_LEVELS:
+        raise ValueError(f"force_level must be one of {', '.join(FORCE_LEVELS)}, got {force_level!r}")
+    auto_type = select_grasp_type("auto", width_m)
+    options: list[dict[str, Any]] = []
+    for gtype in ("power", "pinch", "wide", "support"):
+        plan = plan_grasp_alignment(
+            resolved_side,
+            grasp_type=gtype,
+            handoff=handoff,
+            object_width_m=object_width_m,
+            force_level=force,
+        )
+        guide = _GRASP_TYPE_GUIDE[gtype]
+        options.append(
+            {
+                "grasp_type": gtype,
+                "display_name": guide["display_name"],
+                "summary": guide["summary"],
+                "best_for": list(guide["best_for"]),
+                "cautions": list(guide["cautions"]),
+                "auto_selected": gtype == auto_type,
+                "preshape_angles": list(plan["preshape_angles"]),
+                "grasp_angles": list(plan["grasp_angles"]),
+                "align_and_insert": dict(plan["align_and_insert"]),
+                "warnings": list(plan["warnings"]),
+            }
+        )
+    return {
+        "schema": GRASP_PLAN_SCHEMA,
+        "side": resolved_side,
+        "arm": "arm_l" if resolved_side == "left" else ("arm_r" if resolved_side == "right" else ""),
+        "object_width_m": round(width_m, 4) if width_m is not None else None,
+        "force_level": force,
+        "auto_selected": auto_type,
+        "options": options,
+        "hardware_command_sent": False,
+    }
+
+
+def _grasp_outcome(status: str) -> str:
+    """Normalize evaluator status into a stable closed-loop outcome token."""
+    if status == "held":
+        return "held"
+    if status == "closed_empty":
+        return "empty"
+    if status == "no_feedback":
+        return "no_feedback"
+    return "uncertain"
+
+
 def needs_staged_thumb_opposition(
     commanded_angles: Sequence[int],
     measured_open_ratios: Sequence[float] | None = None,
@@ -554,6 +724,8 @@ class TianyiEefGraspPlugin:
         self._cmd_exec_lock = threading.Lock()
         self._hand_feedback: dict[str, dict] = {}
         self._last_grasp_plan: dict[str, dict] = {}
+        self._committed_grasps: dict[str, dict] = {}
+        self._last_grasp_feedback: dict[str, dict] = {}
         self._holding_sides: set[str] = set()
         self._pub_node = None
         self._core_node = None
@@ -565,6 +737,12 @@ class TianyiEefGraspPlugin:
         self._last_req_id = ""
         self._in_flight_req_id = ""
         self._last_ack: dict | None = None
+        # All accepted request IDs, including pending (`None`) and completed acks.
+        # This is what makes retries idempotent across overlapping requests.
+        self._request_acks: dict[str, dict | None] = {}
+        self._cmd_queue: queue.Queue = queue.Queue()
+        self._cmd_worker: threading.Thread | None = None
+        self._cmd_generation = 0
 
     def get_tool(self) -> dict:
         return {
@@ -572,17 +750,21 @@ class TianyiEefGraspPlugin:
             "type": "actuator",
             "description": (
                 "天轶 2.0 末端抓取执行器（Inspire 灵巧手）— 配合 armnavi 抵近后的预塑形、分阶段抓取、"
-                "稳定握持与安全释放；并在 info() 中声明 motus.eef_profile/1 供 armnavi / ik 自动对齐 TCP。"
+                "稳定握持、抓握后复查与安全释放。支路：plan_grasp（只读列出可选策略）→ "
+                "prepare_grasp（提交所选手型并预塑形）→ armnavi/ik 推进 → grasp → check_grasp（只读复查）→ "
+                "armnavi/ik 抬升；并在 info() 中声明 motus.eef_profile/1 供 armnavi / ik 自动对齐 TCP。"
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["prepare_grasp", "grasp", "hold", "release", "info"],
+                        "enum": ["plan_grasp", "prepare_grasp", "grasp", "hold", "release", "check_grasp", "info"],
                         "description": (
-                            "prepare_grasp=抵近后按目标尺寸预塑形并计算对准推进参数 | "
+                            "plan_grasp=抵近完成后只读比较 power/pinch/wide/support 手型的几何与适用说明，不驱动硬件 | "
+                            "prepare_grasp=提交由调用方/大模型选定的 grasp_type/force_level，预塑形并返回 plan_id 与推进参数 | "
                             "grasp/hold=分阶段对指抓握并校验反馈 | "
+                            "check_grasp=不驱动手指，仅用新鲜反馈复查当前抓握是否仍成立 | "
                             "release=先松四指再回大拇指安全释放 | "
                             "info=查询状态与 motus.eef_profile/1"
                         ),
@@ -597,7 +779,7 @@ class TianyiEefGraspPlugin:
                         "type": "string",
                         "enum": list(GRASP_TYPES),
                         "default": "auto",
-                        "description": "抓取手型：auto(按目标宽度自动选) | power(包络侧抓) | pinch(捏取) | wide(大口径) | support(托举)",
+                        "description": "抓取手型：auto(仅无已提交方案时按目标宽度自动选；已 prepare 后沿用提交的方案) | power(包络抓握) | pinch(指尖捏取) | wide(宽口包络) | support(掌面托举)。LLM 可在 plan_grasp 后显式选择任意一种，而非被宽度自动选项限制",
                     },
                     "force_level": {
                         "type": "string",
@@ -617,14 +799,23 @@ class TianyiEefGraspPlugin:
                         "type": "number",
                         "description": "grasp/hold 后等待手部反馈判稳的秒数（默认 0.35，0 表示不等待）",
                     },
+                    "rationale": {
+                        "type": "string",
+                        "description": "可选：记录大模型依据物体结构选择该手型/力度的理由，仅用于回显和审计，不改变控制参数",
+                    },
                 },
                 "required": ["action"],
                 "x-is-dangerous": True,
                 "x-resource": ["hand_l", "hand_r"],
                 "x-action-params": {
+                    "plan_grasp": {
+                        "params": ["side", "grasp_type", "object_width_m", "handoff", "force_level"],
+                        "readOnly": True,
+                        "description": "只读、不驱动手：抵近完成后把 power/pinch/wide/support 的适用结构、注意事项、预塑形/闭合角与推进参数一起提供给大模型选择；传入具体 grasp_type 时另回显 selected_option",
+                    },
                     "prepare_grasp": {
-                        "params": ["side", "grasp_type", "object_width_m", "handoff"],
-                        "description": "armnavi 抵近完成后调用：预先对置拇指、张开四指，并返回 align_and_insert 推进参数",
+                        "params": ["side", "grasp_type", "force_level", "object_width_m", "handoff", "rationale"],
+                        "description": "在抵近完成后提交大模型选定的手型与力度：预塑形并返回 plan_id 与 align_and_insert 推进参数；持物时会拒绝",
                     },
                     "grasp": {
                         "params": ["side", "grasp_type", "object_width_m", "handoff", "force_level", "wait_s"],
@@ -637,6 +828,11 @@ class TianyiEefGraspPlugin:
                     "release": {
                         "params": ["side", "handoff"],
                         "description": "先张开四指再复位拇指，平滑安全松开手中物体",
+                    },
+                    "check_grasp": {
+                        "params": ["side", "handoff"],
+                        "readOnly": True,
+                        "description": "只读复查：对已提交/已执行的抓握，用当前新鲜手部位置与力矩反馈判断 held/empty/uncertain/no_feedback，不驱动手指",
                     },
                     "info": {
                         "params": [],
@@ -654,7 +850,7 @@ class TianyiEefGraspPlugin:
                 {
                     "topic": self._state_topic,
                     "format": "state/grasp",
-                    "desc": "抓取执行结果、对准推进参数与力/位反馈（motus.grasp/1，可回连 armnavi）",
+                    "desc": "抓取执行结果、plan_id、confirmed_held/outcome、对准推进参数与力/位反馈（motus.grasp/1，可回连 armnavi）",
                 },
             ],
         }
@@ -825,34 +1021,87 @@ class TianyiEefGraspPlugin:
             now_ms = int(time.time() * 1000)
             if abs(now_ms - int(raw_stamp)) < 86_400_000 and (now_ms - int(raw_stamp)) > 5000:
                 return
+        cached_ack = None
         with self._state_lock:
-            if req_id == self._in_flight_req_id:
-                return
-            if req_id == self._last_req_id:
-                cached_ack = dict(self._last_ack) if isinstance(self._last_ack, dict) else None
-                if cached_ack is not None:
-                    self._publish_grasp_state(cached_ack)
-                return
-            self._in_flight_req_id = req_id
-            self._last_req_id = req_id
-            self._last_ack = None
+            if req_id in self._request_acks:
+                cached = self._request_acks[req_id]
+                cached_ack = dict(cached) if isinstance(cached, dict) else None
+                if cached_ack is None:
+                    return  # pending request: retry must not enqueue a second execution
+            else:
+                # Bound completed history while never discarding pending requests.
+                if len(self._request_acks) >= 64:
+                    for old_id in list(self._request_acks):
+                        if len(self._request_acks) < 64:
+                            break
+                        if self._request_acks[old_id] is not None:
+                            self._request_acks.pop(old_id, None)
+                self._request_acks[req_id] = None
+                self._in_flight_req_id = req_id
+                self._last_req_id = req_id
+                self._last_ack = None
+                worker = self._cmd_worker
+                if worker is None or not worker.is_alive():
+                    worker = threading.Thread(
+                        target=self._grasp_cmd_worker,
+                        daemon=True,
+                        name="eef_grasp_cmd",
+                    )
+                    self._cmd_worker = worker
+                    worker.start()
+                self._cmd_queue.put((req_id, op, payload, self._cmd_generation))
+        if cached_ack is not None:
+            self._publish_grasp_state(cached_ack)
+        return
 
-        # Run in a daemon thread so ROS spin callback never blocks on stage_delay_s / feedback_wait_s
-        threading.Thread(
-            target=self._handle_grasp_cmd,
-            args=(req_id, op, payload),
-            daemon=True,
-            name="eef_grasp_cmd",
-        ).start()
+    def _grasp_cmd_worker(self) -> None:
+        """Single FIFO worker: serialized execution in arrival order, no per-request races."""
+        while True:
+            item = self._cmd_queue.get()
+            try:
+                if item is None:
+                    return
+                req_id, op, payload, generation = item
+                if generation != self._cmd_generation:
+                    self._finish_stale_queued_cmd(req_id, op, "eef_grasp stopped before execution")
+                    continue
+                self._handle_grasp_cmd(req_id, op, payload)
+            except Exception as exc:
+                # Never let one malformed command kill the worker and strand later commands.
+                print(f"[TianyiEefGraspPlugin] WARNING: queued grasp command failed: {exc}")
+                if isinstance(item, tuple) and len(item) >= 2:
+                    self._finish_stale_queued_cmd(item[0], item[1], f"internal error: {exc}")
+            finally:
+                self._cmd_queue.task_done()
+
+    def _finish_stale_queued_cmd(self, req_id: str, op: str, reason: str) -> None:
+        """Cache an error ack for a command invalidated by stop or an internal failure."""
+        ack = {
+            "schema": "motus.grasp/1",
+            "req_id": req_id,
+            "op": op,
+            "status": "error",
+            "error": reason,
+            "stamp_ms": int(time.time() * 1000),
+        }
+        with self._state_lock:
+            if isinstance(self._request_acks.get(req_id), dict):
+                return  # never overwrite a real completion ack
+            self._request_acks[req_id] = dict(ack)
+            if self._in_flight_req_id == req_id:
+                self._in_flight_req_id = ""
+            if self._last_req_id == req_id:
+                self._last_ack = dict(ack)
+        self._publish_grasp_state(ack)
 
     def _handle_grasp_cmd(self, req_id: str, op: str, payload: dict) -> dict:
         cmd_args = {
             k: payload[k]
-            for k in ("side", "grasp_type", "force_level", "object_width_m", "handoff", "wait_s")
+            for k in ("side", "grasp_type", "force_level", "object_width_m", "handoff", "wait_s", "rationale")
             if k in payload and payload[k] is not None
         }
-        # Serialize concurrent `control/grasp` commands so back-to-back grasp/release
-        # messages never interleave `/inspire_hand/ctrl/*` writes or race on `_holding_sides`.
+        # Serialize direct `dispatch` calls in tests/tools against the queue worker and
+        # keep staged `/inspire_hand/ctrl/*` sequences from interleaving.
         with self._cmd_exec_lock:
             try:
                 if self._command_executor is not None:
@@ -861,22 +1110,30 @@ class TianyiEefGraspPlugin:
                     res = self.dispatch(op, cmd_args)
             except Exception as exc:
                 res = {"state": "error", "error": str(exc)}
-        is_err = isinstance(res, dict) and (res.get("state") == "error" or "error" in res)
+        if not isinstance(res, dict):
+            res = {"state": "error", "error": "grasp command returned no result"}
+        is_err = res.get("state") == "error" or "error" in res
         ack = {
             "schema": "motus.grasp/1",
             "req_id": req_id,
             "op": op,
             "status": "error" if is_err else "done",
-            "side": (res or {}).get("side", cmd_args.get("side", "auto")),
-            "held": (res or {}).get("held"),
-            "hand_locked": (res or {}).get("hand_locked"),
-            "held_sides": (res or {}).get("held_sides"),
-            "grasp_status": (res or {}).get("grasp_status"),
-            "align_and_insert": (res or {}).get("align_and_insert"),
-            "error": str((res or {}).get("error") or "") if is_err else "",
+            "side": res.get("side", cmd_args.get("side", "auto")),
+            "held": res.get("held"),
+            "confirmed_held": res.get("confirmed_held"),
+            "hand_locked": res.get("hand_locked"),
+            "held_sides": res.get("held_sides"),
+            "grasp_status": res.get("grasp_status"),
+            "outcome": res.get("outcome"),
+            "plan_id": res.get("plan_id"),
+            "object_detected": res.get("object_detected"),
+            "feedback": res.get("feedback"),
+            "align_and_insert": res.get("align_and_insert"),
+            "error": str(res.get("error") or "") if is_err else "",
             "stamp_ms": int(time.time() * 1000),
         }
         with self._state_lock:
+            self._request_acks[req_id] = dict(ack)
             if self._in_flight_req_id == req_id:
                 self._in_flight_req_id = ""
             if self._last_req_id == req_id:
@@ -890,9 +1147,30 @@ class TianyiEefGraspPlugin:
             # closed around any held object until `release` is called, so bundle-level
             # arbitration must keep protecting the hand from `hand`/`servo`/`arm_gesture`.
             with self._state_lock:
+                self._cmd_generation += 1
                 self._last_req_id = ""
                 self._in_flight_req_id = ""
                 self._last_ack = None
+                # Commands accepted by the bridge but not yet started must not fire
+                # after a stop/restart. Keep their req_ids so duplicates stay answered.
+                while True:
+                    try:
+                        item = self._cmd_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    try:
+                        if isinstance(item, tuple):
+                            q_req, q_op = item[0], item[1]
+                            self._request_acks[q_req] = {
+                                "schema": "motus.grasp/1",
+                                "req_id": q_req,
+                                "op": q_op,
+                                "status": "error",
+                                "error": "eef_grasp stopped before execution",
+                                "stamp_ms": int(time.time() * 1000),
+                            }
+                    finally:
+                        self._cmd_queue.task_done()
             self._teardown_core_node_locked()
             node = self._pub_node
             self._pub_node = None
@@ -964,6 +1242,21 @@ class TianyiEefGraspPlugin:
         with self._state_lock:
             return sorted(self._holding_sides)
 
+    def committed_grasps(self) -> dict[str, dict]:
+        """Non-sensitive summary of physically preshaped plans, for info/recovery."""
+        with self._state_lock:
+            plans = dict(self._committed_grasps)
+        return {
+            side: {
+                "plan_id": plan.get("plan_id"),
+                "grasp_type": plan.get("grasp_type"),
+                "force_level": plan.get("force_level"),
+                "object_width_m": plan.get("object_width_m"),
+                "rationale": plan.get("rationale", ""),
+            }
+            for side, plan in sorted(plans.items())
+        }
+
     def _send_angles(self, side: str, angles: Sequence[int]) -> dict:
         with self._io_lock:
             if not self._left_pub or not self._right_pub:
@@ -979,6 +1272,43 @@ class TianyiEefGraspPlugin:
                 return {"state": "moving", "side": side, "angles": list(angles)}
             except Exception as exc:
                 return {"state": "error", "error": str(exc)}
+
+    def _committed_plan_for(self, sides: list[str]) -> tuple[dict | None, str]:
+        """Return the single committed plan covering `sides`, or a mismatch reason."""
+        with self._state_lock:
+            plans = [self._committed_grasps.get(s) for s in sides]
+        if all(plan is None for plan in plans):
+            return None, ""
+        if any(plan is None for plan in plans):
+            return None, "所选两侧手并未全部完成同一抓握方案的预塑形，请分别抓取或重新 prepare_grasp"
+        ids = {plan.get("plan_id") for plan in plans}
+        if len(ids) != 1:
+            return None, "所选两侧手已提交不同抓握方案，请使用单侧抓取或重新以同一方案 prepare_grasp"
+        return dict(plans[0]), ""
+
+    @staticmethod
+    def _aggregate_feedback(sides: list[str], feedback_by_side: dict[str, dict]) -> tuple:
+        primary_fb = feedback_by_side[sides[0]]
+        if len(sides) == 1:
+            return primary_fb["held"], primary_fb["object_detected"], primary_fb["status"], primary_fb
+        all_fbs = [feedback_by_side[s] for s in sides]
+        if any(fb["status"] == "closed_empty" for fb in all_fbs):
+            return False, False, "closed_empty", feedback_by_side
+        if all(fb["held"] is True for fb in all_fbs):
+            return True, True, "held", feedback_by_side
+        if all(fb["status"] == "no_feedback" for fb in all_fbs):
+            return None, None, "no_feedback", feedback_by_side
+        return None, None, "uncertain", feedback_by_side
+
+    def _update_holding_latches(self, sides: list[str], feedback_by_side: dict[str, dict]) -> tuple[bool, list[str]]:
+        with self._state_lock:
+            for s in sides:
+                if feedback_by_side[s]["held"] is False:
+                    self._holding_sides.discard(s)
+                else:
+                    # Unknown/uncertain keeps the physical hand protected from conflicting cards.
+                    self._holding_sides.add(s)
+            return any(s in self._holding_sides for s in sides), sorted(self._holding_sides)
 
     def dispatch(self, action: str, args: dict) -> dict:
         args = args or {}
@@ -996,10 +1326,40 @@ class TianyiEefGraspPlugin:
                     pass
             return None
 
+        if action == "plan_grasp":
+            handoff = _parse_handoff(args.get("handoff"))
+            requested_type = str(args.get("grasp_type") or "auto").strip().lower()
+            try:
+                if requested_type not in GRASP_TYPES:
+                    raise ValueError(f"grasp_type must be one of {', '.join(GRASP_TYPES)}, got {requested_type!r}")
+                result = describe_grasp_options(
+                    args.get("side"),
+                    handoff=handoff,
+                    object_width_m=args.get("object_width_m"),
+                    force_level=args.get("force_level", "medium"),
+                )
+            except ValueError as exc:
+                return {"state": "error", "error": str(exc)}
+            if requested_type not in ("auto", ""):
+                result["selected_option"] = next(
+                    option for option in result["options"] if option["grasp_type"] == requested_type
+                )
+            return {
+                **result,
+                "state": "ok",
+                "mode": "plan_grasp",
+            }
+
         if action == "prepare_grasp":
             if not self._started:
                 self.start()
             handoff = _parse_handoff(args.get("handoff"))
+            raw_rationale = args.get("rationale")
+            if raw_rationale is not None and not isinstance(raw_rationale, str):
+                return {"state": "error", "error": "rationale must be a string"}
+            rationale = (raw_rationale or "").strip()
+            if len(rationale) > 2000:
+                return {"state": "error", "error": "rationale is too long (max 2000 characters)"}
             try:
                 plan = plan_grasp_alignment(
                     args.get("side"),
@@ -1011,17 +1371,40 @@ class TianyiEefGraspPlugin:
             except ValueError as exc:
                 return {"state": "error", "error": str(exc)}
             side = plan["side"]
+            if self.is_holding(side):
+                return {
+                    "state": "error",
+                    "code": "grasp_holding",
+                    "error": (
+                        f"当前 {self.held_sides()} 正在持物，prepare_grasp 会张开手指；"
+                        "请先显式 release，再为下一次抓取预塑形"
+                    ),
+                }
             result = self._send_angles(side, plan["preshape_angles"])
             if "error" in result:
                 return result
+            plan_id = f"plan_{uuid.uuid4().hex[:12]}"
+            committed = {
+                **plan,
+                "plan_id": plan_id,
+                "requested_grasp_type": str(args.get("grasp_type") or "auto").strip().lower(),
+                "rationale": rationale,
+                "handoff_binding": _handoff_binding(handoff),
+            }
             sides = ["left", "right"] if side == "both" else [side]
             with self._state_lock:
                 for s in sides:
-                    self._last_grasp_plan[s] = plan
+                    self._last_grasp_plan[s] = committed
+                    self._committed_grasps[s] = committed
+                    self._last_grasp_feedback.pop(s, None)
             return {
                 **result,
                 "mode": "prepare_grasp",
+                "plan_id": plan_id,
+                "prepared": True,
                 "grasp_type": plan["grasp_type"],
+                "force_level": plan["force_level"],
+                "rationale": rationale,
                 "preshape_angles": plan["preshape_angles"],
                 "recommended_grasp_angles": plan["grasp_angles"],
                 "align_and_insert": plan["align_and_insert"],
@@ -1033,16 +1416,83 @@ class TianyiEefGraspPlugin:
             if not self._started:
                 self.start()
             handoff = _parse_handoff(args.get("handoff"))
+            requested_type = str(args.get("grasp_type") or "auto").strip().lower()
             try:
-                plan = plan_grasp_alignment(
-                    args.get("side"),
-                    grasp_type=args.get("grasp_type", "auto"),
-                    handoff=handoff,
-                    object_width_m=args.get("object_width_m"),
-                    force_level=args.get("force_level", "medium"),
-                )
+                side = normalize_side(args.get("side"), handoff=handoff)
+                if requested_type not in GRASP_TYPES:
+                    raise ValueError(f"grasp_type must be one of {', '.join(GRASP_TYPES)}, got {requested_type!r}")
             except ValueError as exc:
                 return {"state": "error", "error": str(exc)}
+            sides = ["left", "right"] if side == "both" else [side]
+            committed, mismatch = self._committed_plan_for(sides)
+            if mismatch:
+                return {"state": "error", "code": "grasp_plan_mismatch", "error": mismatch}
+            if committed is not None:
+                binding_problem = _handoff_binding_conflict(
+                    committed.get("handoff_binding"), _handoff_binding(handoff)
+                )
+                if binding_problem:
+                    return {
+                        "state": "error",
+                        "code": "grasp_plan_mismatch",
+                        "error": (
+                            f"本次 handoff 与已提交的抓握方案（plan_id={committed['plan_id']}）不匹配："
+                            f"{binding_problem}；请重新 prepare_grasp"
+                        ),
+                    }
+                if args.get("object_width_m") is not None:
+                    try:
+                        requested_width = infer_object_width_m(object_width_m=args["object_width_m"])
+                    except ValueError as exc:
+                        return {"state": "error", "error": str(exc)}
+                    committed_width = committed.get("object_width_m")
+                    if committed_width is None or abs(float(requested_width) - float(committed_width)) > 0.002:
+                        return {
+                            "state": "error",
+                            "code": "grasp_plan_mismatch",
+                            "error": (
+                                f"本次 object_width_m={requested_width:.4f} 与已提交方案 "
+                                f"{committed_width!r} 不一致；请重新 prepare_grasp"
+                            ),
+                        }
+                if requested_type not in ("auto", committed["grasp_type"]):
+                    return {
+                        "state": "error",
+                        "code": "grasp_plan_mismatch",
+                        "error": (
+                            f"已预塑形/提交的手型是 {committed['grasp_type']}（plan_id={committed['plan_id']}），"
+                            f"但本次 grasp 请求 {requested_type}；请先重新 prepare_grasp，不能直接改变手型闭合"
+                        ),
+                    }
+                explicit_force = args.get("force_level")
+                if explicit_force is not None:
+                    req_force = str(explicit_force).strip().lower()
+                    if req_force not in FORCE_LEVELS:
+                        return {
+                            "state": "error",
+                            "error": f"force_level must be one of {', '.join(FORCE_LEVELS)}, got {explicit_force!r}",
+                        }
+                    if req_force != committed["force_level"]:
+                        return {
+                            "state": "error",
+                            "code": "grasp_plan_mismatch",
+                            "error": (
+                                f"已提交方案的力度档位是 {committed['force_level']}，本次请求 {req_force}；"
+                                "请重新 prepare_grasp"
+                            ),
+                        }
+                plan = committed
+            else:
+                try:
+                    plan = plan_grasp_alignment(
+                        side,
+                        grasp_type=requested_type,
+                        handoff=handoff,
+                        object_width_m=args.get("object_width_m"),
+                        force_level=args.get("force_level", "medium"),
+                    )
+                except ValueError as exc:
+                    return {"state": "error", "error": str(exc)}
             # Validate wait_s BEFORE commanding hardware so bad arguments never move the hand.
             wait_s = self._feedback_wait_s
             if args.get("wait_s") is not None:
@@ -1055,10 +1505,7 @@ class TianyiEefGraspPlugin:
                 if not math.isfinite(wait_s):
                     return {"state": "error", "error": f"wait_s must be finite, got {args.get('wait_s')!r}"}
 
-            side = plan["side"]
             target_angles = plan["grasp_angles"]
-            sides = ["left", "right"] if side == "both" else [side]
-
             staged = False
             baseline_efforts_by_side: dict[str, list[float] | None] = {}
             for s in sides:
@@ -1096,43 +1543,81 @@ class TianyiEefGraspPlugin:
                     measured_efforts=fb["efforts"] if fb else None,
                     baseline_efforts=baseline_efforts_by_side.get(s),
                 )
-            primary_fb = feedback_by_side[sides[0]]
-            if len(sides) == 1:
-                agg_held = primary_fb["held"]
-                agg_detected = primary_fb["object_detected"]
-                agg_status = primary_fb["status"]
-            else:
-                all_fbs = [feedback_by_side[s] for s in sides]
-                if any(fb["status"] == "closed_empty" for fb in all_fbs):
-                    agg_held, agg_detected, agg_status = False, False, "closed_empty"
-                elif all(fb["held"] is True for fb in all_fbs):
-                    agg_held, agg_detected, agg_status = True, True, "held"
-                elif all(fb["status"] == "no_feedback" for fb in all_fbs):
-                    agg_held, agg_detected, agg_status = None, None, "no_feedback"
-                else:
-                    agg_held, agg_detected, agg_status = None, None, "uncertain"
+            agg_held, agg_detected, agg_status, agg_feedback = self._aggregate_feedback(sides, feedback_by_side)
+            hand_locked, held_sides = self._update_holding_latches(sides, feedback_by_side)
             with self._state_lock:
                 for s in sides:
-                    if feedback_by_side[s]["held"] is False:
-                        self._holding_sides.discard(s)
-                    else:
-                        # Conservative latch: lock hand when held=True or feedback unavailable/uncertain (None).
-                        self._holding_sides.add(s)
-                hand_locked = any(s in self._holding_sides for s in sides)
-                held_sides = sorted(self._holding_sides)
+                    self._last_grasp_feedback[s] = {
+                        "plan_id": plan.get("plan_id"),
+                        "grasp_type": plan["grasp_type"],
+                        "target_angles": list(target_angles),
+                        "baseline_efforts": baseline_efforts_by_side.get(s),
+                        "grasped_at_mono": time.monotonic(),
+                    }
+            outcome = _grasp_outcome(agg_status)
             return {
                 **result,
                 "mode": action,
+                "plan_id": plan.get("plan_id"),
+                "prepared": plan.get("plan_id") is not None,
                 "grasp_type": plan["grasp_type"],
                 "force_level": plan["force_level"],
                 "staged_thumb_opposition": staged,
                 "held": agg_held,
+                "confirmed_held": agg_held is True,
                 "hand_locked": hand_locked,
                 "held_sides": held_sides,
                 "object_detected": agg_detected,
                 "grasp_status": agg_status,
-                "feedback": feedback_by_side if len(sides) > 1 else primary_fb,
+                "outcome": outcome,
+                "feedback": agg_feedback,
                 "warnings": plan["warnings"],
+            }
+
+        if action == "check_grasp":
+            handoff = _parse_handoff(args.get("handoff"))
+            try:
+                side = normalize_side(args.get("side"), handoff=handoff)
+            except ValueError as exc:
+                return {"state": "error", "error": str(exc)}
+            sides = ["left", "right"] if side == "both" else [side]
+            with self._state_lock:
+                records = {s: dict(self._last_grasp_feedback[s]) if s in self._last_grasp_feedback else None for s in sides}
+            if any(rec is None for rec in records.values()):
+                missing = [s for s, rec in records.items() if rec is None]
+                return {
+                    "state": "error",
+                    "code": "no_grasp_plan",
+                    "error": f"所选侧 {missing} 尚无已执行的抓握可供复查，请先完成 prepare_grasp → grasp",
+                }
+            feedback_by_side = {}
+            for s in sides:
+                rec = records[s]
+                fb = self._fresh_feedback(s)
+                feedback_by_side[s] = evaluate_grasp_feedback(
+                    rec["target_angles"],
+                    fb["positions"] if fb else None,
+                    grasp_type=rec["grasp_type"],
+                    measured_efforts=fb["efforts"] if fb else None,
+                    baseline_efforts=rec["baseline_efforts"],
+                )
+            agg_held, agg_detected, agg_status, agg_feedback = self._aggregate_feedback(sides, feedback_by_side)
+            hand_locked, held_sides = self._update_holding_latches(sides, feedback_by_side)
+            plan_ids = {rec["plan_id"] for rec in records.values()}
+            return {
+                "state": "ok",
+                "mode": "check_grasp",
+                "side": side,
+                "plan_id": next(iter(plan_ids)) if len(plan_ids) == 1 else sorted(str(p) for p in plan_ids),
+                "grasp_type": records[sides[0]]["grasp_type"],
+                "held": agg_held,
+                "confirmed_held": agg_held is True,
+                "hand_locked": hand_locked,
+                "held_sides": held_sides,
+                "object_detected": agg_detected,
+                "grasp_status": agg_status,
+                "outcome": _grasp_outcome(agg_status),
+                "feedback": agg_feedback,
             }
 
         if action == "release":
@@ -1163,6 +1648,9 @@ class TianyiEefGraspPlugin:
             with self._state_lock:
                 for s in sides:
                     self._holding_sides.discard(s)
+                    self._committed_grasps.pop(s, None)
+                    self._last_grasp_plan.pop(s, None)
+                    self._last_grasp_feedback.pop(s, None)
             return {**final_res, "mode": "release", "released": True}
 
         if action == "start":
@@ -1185,6 +1673,7 @@ class TianyiEefGraspPlugin:
                 "state": "ready",
                 "eef_profile": self._eef_profile(),
                 "held_sides": self.held_sides(),
+                "committed_grasps": self.committed_grasps(),
                 "topic_out": [{"topic": self._state_topic, "format": "state/grasp"}],
                 "grasp_input": self._cmd_input_topic,
             }
@@ -1194,6 +1683,7 @@ class TianyiEefGraspPlugin:
                 "state": "ready",
                 "eef_profile": self._eef_profile(),
                 "held_sides": self.held_sides(),
+                "committed_grasps": self.committed_grasps(),
                 "topic_out": [{"topic": self._state_topic, "format": "state/grasp"}],
                 "grasp_input": self._cmd_input_topic,
             }

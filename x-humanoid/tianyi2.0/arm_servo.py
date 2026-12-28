@@ -250,11 +250,16 @@ class TianyiArmServoPlugin:
         self._last_outcome: dict | None = None
         self._last_safety_error: str = ""
         self._apply_aborted: bool = False
+        # A direct hardware hold (pause/watchdog/abort) writes a measured pose that
+        # bypasses ControlSink. The next live command must rebase onto fresh
+        # feedback instead of slewing from the stale pre-hold target.
+        self._needs_rebase: bool = False
         self._rejects: list[str] = []
 
         # Live domain-0 safety & feedback state (aligned with PR #790 head_servo).
         self._fb_lock = threading.Lock()
         self._arm_pos: dict[int, float] = {}
+        self._arm_pos_mono: dict[int, float] = {}
         self._arm_errors: dict[int, int] = {}
         self._arm_status_mono: float = 0.0
         self._power_status: dict | None = None
@@ -465,10 +470,12 @@ class TianyiArmServoPlugin:
                     measured = self._fresh_measured_arm_pose()
                     if measured is not None:
                         sink.rebase(measured[0] + measured[1])
+                        self._needs_rebase = False
                     else:
                         # No live arm pose yet: clear dry-run baseline so first live frame
                         # waits for fresh telemetry and rebases before applying.
                         sink.reset()
+                        self._needs_rebase = False
 
             new_desc_raw = None
             new_desc = None
@@ -558,6 +565,7 @@ class TianyiArmServoPlugin:
                     on_watchdog=self._hold,
                     burst_velocity_window=True,
                 )
+                self._needs_rebase = False
                 measured = self._fresh_measured_arm_pose()
                 if measured is not None:
                     self._sink.rebase(measured[0] + measured[1])
@@ -613,11 +621,18 @@ class TianyiArmServoPlugin:
                 if not self._running or self._sink is None:
                     return {"state": "error", "error": "arm_servo 未启动，请先在画布启动后再 resume"}
                 sink = self._sink
+                dry_run = self._dry_run
             # Re-anchor slew baseline BEFORE clearing `_paused` so no command slips in
             # against a stale pre-pause baseline.
             measured = self._fresh_measured_arm_pose()
+            if not dry_run and measured is None:
+                return {
+                    "state": "error",
+                    "error": "等待完整的 14-DoF 双臂实测关节角（/arm/status），拒绝在无实测基线时恢复",
+                }
             if measured is not None:
                 sink.rebase(measured[0] + measured[1])
+                self._needs_rebase = False
             with self._lock:
                 self._paused = False
         return self._info()
@@ -694,6 +709,7 @@ class TianyiArmServoPlugin:
             "hold_commands": hold_commands,
             "last_safety_error": safety_error,
             "last_values": last_vals,
+            "awaiting_rebase": bool(self._needs_rebase),
             "sink": sink_stats,
             "last_outcome": last,
             "recent_rejects": rejects,
@@ -799,6 +815,7 @@ class TianyiArmServoPlugin:
                 sink = self._sink
                 paused = self._paused
                 dry_run = self._dry_run
+                needs_rebase = self._needs_rebase
             if sink is None or paused:
                 return
             # Check safety gate BEFORE sink.submit() so blocked commands NEVER advance
@@ -814,7 +831,7 @@ class TianyiArmServoPlugin:
                 # On cold-start first live frame (once /arm/status has arrived), rebase
                 # ControlSink onto the physical measured arm joints so the very first
                 # command is step-clamped against reality.
-                if not sink.has_baseline:
+                if not sink.has_baseline or needs_rebase:
                     measured = self._fresh_measured_arm_pose()
                     if measured is None:
                         msg = "等待完整的 14-DoF 双臂实测关节角（/arm/status），拒绝无基线首帧下发"
@@ -824,6 +841,7 @@ class TianyiArmServoPlugin:
                         self._record(Verdict.ABORTED.value, msg)
                         return
                     sink.rebase(measured[0] + measured[1])
+                    self._needs_rebase = False
             self._apply_aborted = False
             outcome = sink.submit(payload)
             if self._apply_aborted:
@@ -833,12 +851,17 @@ class TianyiArmServoPlugin:
                 measured = self._fresh_measured_arm_pose()
                 if measured is not None:
                     sink.rebase(measured[0] + measured[1])
+                    self._needs_rebase = False
                 else:
                     sink.reset()
+                    self._needs_rebase = False
                 return
         self._record(outcome.verdict.value, outcome.reason, outcome.warnings)
 
     def _tick(self):
+        # Refresh the latched URDF even after a bridge restart with no further MCP calls.
+        # `republish_if_stale` throttles this to its 5 s interval.
+        self._ensure_urdf_published()
         with self._sink_lock:
             with self._lock:
                 sink = self._sink
@@ -879,9 +902,17 @@ class TianyiArmServoPlugin:
                 try:
                     pos = float(s.pos)
                 except (TypeError, ValueError):
+                    self._arm_pos.pop(mid, None)
+                    self._arm_pos_mono.pop(mid, None)
                     continue
                 if math.isfinite(pos):
                     self._arm_pos[mid] = pos
+                    self._arm_pos_mono[mid] = now
+                else:
+                    # Never let a non-finite sample inherit the timestamp/value of an
+                    # older healthy sample for this motor.
+                    self._arm_pos.pop(mid, None)
+                    self._arm_pos_mono.pop(mid, None)
             if saw_arm_motor:
                 self._arm_status_mono = now
 
@@ -906,6 +937,7 @@ class TianyiArmServoPlugin:
             power_mono = self._power_status_mono
             arm_errors = dict(self._arm_errors)
             arm_mono = self._arm_status_mono
+            arm_pos_mono = dict(self._arm_pos_mono)
 
         if sub_error:
             return f"安全状态订阅不可用（{sub_error}），拒绝下发双臂伺服指令"
@@ -917,6 +949,17 @@ class TianyiArmServoPlugin:
             return f"等待新鲜的本体电源/急停状态（{POWER_STATUS_TOPIC} 超时或未收到），拒绝下发双臂伺服指令"
         if require_fresh and not arm_fresh:
             return f"等待新鲜的双臂电机状态（{ARM_STATUS_TOPIC} 超时或未收到），拒绝下发双臂伺服指令"
+        if require_fresh:
+            stale_positions = [
+                mid
+                for mid in ALL_ARM_MOTOR_IDS
+                if mid not in arm_pos_mono or (now - arm_pos_mono[mid]) > STATUS_MAX_AGE_S
+            ]
+            if stale_positions:
+                return (
+                    f"双臂实测关节角不完整或过期（motor_ids={stale_positions}，{ARM_STATUS_TOPIC}），"
+                    "等待完整的 14-DoF 实测反馈，拒绝下发双臂伺服指令"
+                )
 
         if power is not None:
             if power.get("is_estop") or power.get("is_remote_estop"):
@@ -934,7 +977,12 @@ class TianyiArmServoPlugin:
         with self._fb_lock:
             if not self._arm_status_mono or (now - self._arm_status_mono) > STATUS_MAX_AGE_S:
                 return None
-            if not all(mid in self._arm_pos for mid in ALL_ARM_MOTOR_IDS):
+            if not all(
+                mid in self._arm_pos
+                and mid in self._arm_pos_mono
+                and (now - self._arm_pos_mono[mid]) <= STATUS_MAX_AGE_S
+                for mid in ALL_ARM_MOTOR_IDS
+            ):
                 return None
             left = [self._arm_pos[11 + i] for i in range(7)]
             right = [self._arm_pos[21 + i] for i in range(7)]
@@ -1011,6 +1059,7 @@ class TianyiArmServoPlugin:
         with self._lock:
             if self._dry_run or self._arm_pub is None:
                 return
+            self._needs_rebase = True
         if self._safety_problem(require_fresh=False):
             return
         measured = self._fresh_measured_arm_pose()

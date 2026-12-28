@@ -1415,3 +1415,30 @@ def test_a_non_boolean_advisory_is_refused():
     raw["groups"][1]["advisory"] = "false"
     with pytest.raises(DescriptorError, match="advisory"):
         parse_descriptor(raw)
+
+
+def test_burst_window_bounds_path_variation_not_only_net_displacement():
+    """Alternating +d/-d commands have near-zero net displacement but sustained
+    overspeed. The burst allowance must reject the return leg instead of letting
+    a 100 Hz oscillator pass indefinitely under 30 Hz timestamp stamps."""
+    raw = descriptor_dict()
+    del raw["limits"]["max_delta_per_step"]
+    raw["limits"]["max_velocity"] = [0.5, 0.5]
+    clock = FakeClock()
+    sink = ControlSink(
+        parse_descriptor(raw), Recorder(), clock=clock, wall_clock=clock,
+        burst_velocity_window=True,
+    )
+    stamp = clock()
+    assert sink.submit(message(clock, [0.0, 0.0], seq=1, stamp_ms=stamp)).verdict is Verdict.APPLIED
+    # First early frame is the documented bounded burst (one direction, max step).
+    clock.advance(10)
+    stamp += 33
+    assert sink.submit(message(clock, [0.0165, 0.0], seq=2, stamp_ms=stamp)).verdict is Verdict.APPLIED
+    # Returning 0.0165 within 10 ms wall time is a second overspeed leg; net
+    # displacement from the old anchor is zero, so only the path check catches it.
+    clock.advance(10)
+    stamp += 33
+    rejected = sink.submit(message(clock, [0.0, 0.0], seq=3, stamp_ms=stamp))
+    assert rejected.verdict is Verdict.REJECTED
+    assert "sustained path would move at" in rejected.reason
