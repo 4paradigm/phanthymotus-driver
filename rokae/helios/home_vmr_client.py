@@ -36,7 +36,7 @@ class ChargeJob:
 
 class VmrClient:
     def __init__(self, config):
-        runtime = Path(os.environ.get("HELIOS_VMR_RUNTIME", config.get("vmr_runtime", "/opt/vmr-runtime")))
+        runtime = Path(config.get("vmr_runtime", "/opt/vmr-runtime"))
         self.python = runtime / "sdk-python/bin/python3.12"
         self.lib = runtime / "vmr-sdk/lib"
         self.host = str(config.get("sdk_host", "192.168.0.100"))

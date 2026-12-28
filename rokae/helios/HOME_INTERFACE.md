@@ -58,8 +58,7 @@ from VMR localization (when fresh and consistent) and bounded by the net
 commanded reverse, so retries can never extend the `vslot_max_distance_m`
 safety cap and the slow tier is a position, not a per-attempt budget.  Live
 `charge_arrive` stops the base immediately; zero speed is confirmed before SDK
-control is released.  `async_charge_task` is issued after the approach; VMR owns
-motor enablement.
+control is released.  `async_charge_task` is issued after the approach.
 
 Calibration: seat the base on the dock by hand and read `dock_vision.apex_y`,
 `bis` and `apex_x` from `home.status`; write them to `vslot_y_ref`,
@@ -116,9 +115,11 @@ disarm it.  It starts motion without a new command, so enable it only where
 that is acceptable.
 
 `go_home` requires `confirm_move=true` and localized pose health
-(`localization_ok_statuses`, confidence and age limits). It does **not** gate on
-`motor_enable`: the chassis reports 0 even in auto mode under the idle-guard, so
-that field is not an auto-mode flag. Charger telemetry is used for charge
+(`localization_ok_statuses`, confidence and age limits). The card has **no**
+chassis-mode or motor-enable gate of its own: `motor_enable` reads 0 even in auto
+mode under the idle-guard, so it is not an auto-mode flag, and motion is left to
+VMR (`async_NavigateTo`, speed control, `async_charge_task`). Do not rely on the
+card to keep a base in manual mode still. Charger telemetry is used for charge
 confirmation after motion, not as a navigation precondition.
 
 ## Deployment
@@ -130,9 +131,11 @@ Settings live under `home:` in `config.yaml`. The map must be loaded,
 localization valid, and a charging point registered before `go_home`.
 
 The deployment also mounts a writable data directory for the dock database and
-the Core CA certificate for ACP completion. It grants `NET_RAW` and host IPC
-because the VMR runtime needs them; this was verified against the installed
-full runtime.
+traces (`/var/lib/helios-home`); `compose.no-arm-motion.yml` keeps both home
+mounts. No extra capability or host IPC is needed: on the robot the VMR worker
+(client init, localization, nav, robot_task, map_manager) and the rear
+point-cloud subscription ran with `cap_drop: ALL` and private IPC, and the home
+card reached `ready` with a stable V-block fit.
 
 `go_home` only reports success after both a positive charging current and, by
 default, `charge_arrive`/on-dock confirmation. Set `require_on_dock: false` only

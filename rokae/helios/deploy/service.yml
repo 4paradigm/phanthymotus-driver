@@ -4,9 +4,6 @@ rokae-helios:
   network_mode: host
   read_only: true
   cap_drop: [ALL]
-  # home card: the vendor VMR client (auto-charge) needs raw sockets and host IPC.
-  cap_add: [NET_RAW]
-  ipc: host
   security_opt: [no-new-privileges:true]
   tmpfs:
     - /tmp:rw,nosuid,nodev,size=16m
@@ -102,7 +99,6 @@ rokae-helios:
     - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
     - HELIOS_STATE_URL=${HELIOS_STATE_URL:-ws://192.168.0.161:8888/ws}
     - HELIOS_BATTERY_STATE_URL=${HELIOS_BATTERY_STATE_URL:-ws://192.168.0.100/ws/AGVInfo}
-    - HELIOS_VMR_RUNTIME=/opt/vmr-runtime
     # base_drive opt-ins; empty falls back to config.yaml (off).
     - HELIOS_CHASSIS_MOTION_ENABLED=${HELIOS_CHASSIS_MOTION_ENABLED:-}
     - HELIOS_CHASSIS_ALLOW_LATERAL=${HELIOS_CHASSIS_ALLOW_LATERAL:-}

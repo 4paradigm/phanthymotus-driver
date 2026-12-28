@@ -72,23 +72,13 @@ def parse_frame(raw):
 
 
 class ChargerReader:
-    """Charging state over a ``charger`` view of the chassis AGVInfo stream.
+    """Charging state over the ``charger`` view of the chassis AGVInfo stream
+    (``odometry.chassis_feedback``), shared with ``battery``/``loco_state``."""
 
-    The Helios driver passes the view shared with ``battery``/``loco_state``
-    (one websocket); without one a private stream is opened on the same URL.
-    """
-
-    def __init__(self, config, client=None):
-        self.stale_timeout_s = float(config.get("charger_stale_timeout_s", 3))
+    def __init__(self, config, client):
         self.charging_current_min_ma = float(config.get("charging_current_min_ma", 500))
         self.current_is_negative = bool(config.get("charging_current_negative", False))
         self.require_on_dock = bool(config.get("require_on_dock", True))
-        if client is None:
-            from .feedback import SharedStreamFeedback
-            client = SharedStreamFeedback(
-                str(config.get("charger_state_url", "ws://192.168.0.100/ws/AGVInfo")),
-                {"charger": parse_frame}, binary=True, max_msg_size=8 * 1024 * 1024,
-                stale_timeout_s=self.stale_timeout_s).view("charger", self.stale_timeout_s)
         self.client = client
 
     def start(self):

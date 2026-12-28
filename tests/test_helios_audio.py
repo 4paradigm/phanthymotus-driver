@@ -371,9 +371,7 @@ def test_service_allows_alsa_through_a_read_only_dev_bind():
     # Besides ALSA only the camera/IMU V4L2 nodes and capture-vi channels (tested in test_helios_camera).
     assert {rule.split(":")[0] for rule in rules} == {"81", "504", "116"}
     assert "- /dev:/dev:ro" in service
-    assert not re.search(r"^\s*(devices|privileged):", service, re.M)
-    # Only NET_RAW is added, for the home card's VMR runtime.
-    assert re.findall(r"^\s*cap_add:.*$", service, re.M) == ["  cap_add: [NET_RAW]"]
+    assert not re.search(r"^\s*(devices|privileged|cap_add):", service, re.M)
 
 
 def test_speaker_start_declares_input_topic():

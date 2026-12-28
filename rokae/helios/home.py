@@ -157,7 +157,6 @@ class HomeCard:
         self._lock = threading.RLock()
         self._pool = None
         self._job = None
-        self._simple_actions = {}
         self._accepting = True
         self._available = False
         self._start_error = None
@@ -541,6 +540,8 @@ class HomeCard:
                 except Exception:
                     confirmed = False
                     job["cancel_retry"] = True
+                # A confirmed cancel is the terminal reply: no ACP completion.
+                job["reply_terminal"] = confirmed
                 self._submit_locked_job(job, self._run_job, job, charge_job, int(timeout))
                 if confirmed:
                     with self._lock:
@@ -576,10 +577,6 @@ class HomeCard:
             job = self._job
         if job is not None and job["action_id"] == action_id:
             job["response_sent"].set()
-            return
-        entry = self._simple_actions.get(str(action_id))
-        if entry is not None:
-            entry["response_sent"].set()
 
     def _confirm_cancel(self, job_id, *, attempts=5, delay=0.2):
         """Retry VMR cancel until the stop is confirmed (bounded)."""
@@ -656,14 +653,7 @@ class HomeCard:
                     self._redock_disarm_locked()
             print(f"[home] auto re-dock {status}", flush=True)
             return
-        if self.notify is None:
-            job["response_sent"].wait(10)
-        with self._lock:
-            if self._job is job:
-                self._job = None
-            if status == "completed":
-                self._redock_arm_locked(job)
-        self._deliver(job["action_id"], status, result)
+        self._finish(job, status, result, arm=status == "completed")
 
     def _relay(self, args):
         self._require_no_active_job("relay")
@@ -725,6 +715,7 @@ class HomeCard:
                 confirmed = self._confirm_cancel(undock_job.job_id)
                 if not confirmed:
                     job["cancel_retry"] = True
+                job["reply_terminal"] = confirmed
                 self._submit_locked_job(job, self._run_undock, job, undock_job)
                 if confirmed:
                     with self._lock:
@@ -757,12 +748,21 @@ class HomeCard:
             print(f"[home] {job['action_id']} undock stop pending; job kept for retry",
                   flush=True)
             return
-        if self.notify is None:
+        self._finish(job, status, result)
+
+    def _finish(self, job, status, result, arm=False):
+        """Release the job slot and post the ACP completion, unless the
+        dispatch reply was already terminal (synchronously confirmed cancel)."""
+        terminal = job.get("reply_terminal")
+        if self.notify is None and not terminal:
             job["response_sent"].wait(10)
         with self._lock:
             if self._job is job:
                 self._job = None
-        self._deliver(job["action_id"], status, result)
+            if arm:
+                self._redock_arm_locked(job)
+        if not terminal:
+            self._deliver(job["action_id"], status, result)
 
     def _cancel(self):
         with self._lock:

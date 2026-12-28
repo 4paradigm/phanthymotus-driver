@@ -188,7 +188,7 @@ def test_go_home_uses_selected_dock_when_name_omitted(home):
 
 
 def test_cancel_during_charge_rpc_cancels_returned_job(home):
-    plugin, fake, _, _ = home
+    plugin, fake, received, done = home
     plugin.dispatch("register_dock", {"name": "main"})
     original_charge = fake.charge
     charge_started = threading.Event()
@@ -216,6 +216,9 @@ def test_cancel_during_charge_rpc_cancels_returned_job(home):
     assert result["value"]["state"] == "cancelled"
     assert fake.cancelled == ["job-1"]
     assert plugin.dispatch("status", {})["active_job"] is False
+    # The synchronous "cancelled" reply is terminal: no second ACP completion.
+    assert not done.wait(0.5)
+    assert received == []
 
 
 def test_cancel_active_go_home(home):
@@ -521,6 +524,8 @@ def test_charger_shares_the_chassis_subscription():
 
     views = chassis_feedback({"battery_state_url": "ws://127.0.0.1:9/ws/AGVInfo",
                               "home": {"charger_stale_timeout_s": 3}})
+    assert "charger_state_url" not in __import__("yaml").safe_load(
+        open("rokae/helios/config.yaml"))["home"]
     assert views["charger"].stream is views["batteries"].stream
     message = UiDatagram()
     message.robot_base.data_pool = json.dumps({

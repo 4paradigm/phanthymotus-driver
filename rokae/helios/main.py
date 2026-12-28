@@ -50,7 +50,11 @@ def main():
     HeliosRelativeMove.share_base(relative_move, base_drive)  # one card drives the base at a time
     # Auto-charge: AGVInfo charging telemetry is internal to the home card
     # (home.status.charger), read from the chassis stream battery/loco_state share.
-    charger = ChargerReader(config["home"], client=chassis["charger"])
+    home = config.get("home")
+    if home is None:
+        # Keep the rest of the driver up on a config without the section.
+        print("[helios] config has no home: section; home card disabled", flush=True)
+    charger = ChargerReader(home, client=chassis["charger"]) if home is not None else None
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
@@ -64,8 +68,9 @@ def main():
                HeliosWaist(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
                HeliosMic(config, namespace, ros2),
-               HeliosSpeaker(config, ros2),
-               HomeCard(config["home"], charger=charger)]
+               HeliosSpeaker(config, ros2)]
+    if home is not None:
+        plugins.append(HomeCard(home, charger=charger))
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
@@ -79,7 +84,8 @@ def main():
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     try:
-        charger.start()
+        if charger is not None:
+            charger.start()
         for plugin in plugins:
             plugin.start()  # Fail startup if model or DDS initialization fails.
         spin = threading.Thread(target=executor.spin, daemon=True)
@@ -98,7 +104,8 @@ def main():
         server.serve_forever()
     finally:
         bundle.stop_all()
-        charger.stop()
+        if charger is not None:
+            charger.stop()
         depth_card.join()
         executor.shutdown()
         server.server_close()
