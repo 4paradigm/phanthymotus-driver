@@ -96,7 +96,7 @@ NUC 每次连接产生 ~/adam-standing-logs/standing-*.jsonl。可按时间对�
 
 ## 双向控制与观测
 
-dual_small 使用起点附近两轴 ±5°，dual 使用绝对 Yaw ±55°、Pitch ±45°。保持 [厂商颈部范围](https://wiki.pndbotics.com/robot/humanoid_robot/) 内的原驱动主动边界。完整档每轴 12°/s、45°/s² 为待实测的工程初值，低于原 0.5 rad/s 速率上限。按 168 ms 估计约 2° 延迟差，满速反向的理想刹车距离约 1.6°。这两项不替代实际闭环验证。临近边界按剩余距离减速，反馈提前量 5° 和异常跟踪差 10° 独立于行程设置。两轴均以零速立即保持，不向编码器位置回跳。
+dual_small 使用起点附近两轴 ±5°，dual 使用绝对 Yaw ±55°、Pitch ±45°。保持 [厂商颈部范围](https://wiki.pndbotics.com/robot/humanoid_robot/) 内的原驱动主动边界。完整档每轴 12°/s、45°/s² 为待实测的工程初值，低于原 0.5 rad/s 速率上限。按 168 ms 估计约 2° 延迟差，满速反向的理想刹车距离约 1.6°。这两项不替代实际闭环验证。临近边界按剩余距离减速，反馈提前量 15° 和异常跟踪差 20°（原 5°/10° 按现场要求 +10°）独立于行程设置。两轴均以零速立即保持，不向编码器位置回跳。
 
 离线复现时，将仓库根和 Adam 目录加入 PYTHONPATH，执行 `python3 standing_deploy/replay.py 上周Yaw.jsonl 历史Navi.jsonl 本轮画布NUC.jsonl 输出目录`。历史输入回放不含视觉反馈。闭环模拟采用延迟和摩擦假设，不能替代 MPC 或真机验收。
 
