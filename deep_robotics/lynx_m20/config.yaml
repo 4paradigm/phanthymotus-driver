@@ -15,6 +15,8 @@ basic_server:
   udp_port: 30000
   tcp_port: 30001
   timeout: 1.5
+relativeloco:
+  enabled: true
 battery:
   enabled: true
   stale_after_s: 3.0

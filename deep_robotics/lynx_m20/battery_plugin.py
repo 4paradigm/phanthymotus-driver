@@ -21,6 +21,8 @@ class M20BatteryPlugin:
         self._input_topic = config.get("topics", {}).get("battery", "/BATTERY_DATA")
         self._output_topic = f"/{namespace}/state/battery"
         self._monitor = BatteryMonitor(config.get("battery", {}), self._input_topic)
+        self._motion_sample = None
+        self._motion_stamp = None
         self._monotonic = monotonic
         self._wall_time = wall_time
         self._lock = threading.Lock()
@@ -72,6 +74,7 @@ class M20BatteryPlugin:
         """During bundle shutdown, release endpoints owned by Battery."""
         with self._lock:
             self._state = "closed"
+            self._motion_sample = None
             if self._timer is not None:
                 self._robot.destroy_timer(self._timer)
                 self._timer = None
@@ -84,6 +87,56 @@ class M20BatteryPlugin:
         with self._lock:
             if self._state != "closed":
                 self._monitor.observe(msg, self._monotonic(), self._wall_time())
+                self._record_motion_sample()
+
+    def _record_motion_sample(self):
+        if not self._unique_source():
+            return
+        # The vendor clock is not necessarily Unix time. Compare source order,
+        # and measure freshness on the receiver's monotonic clock.
+        monitor = self._monitor
+        source = monitor.source_stamp
+        stamp = (source["sec"], source["nanosec"]) if source is not None else None
+        error, lower = None, None
+        if ((stamp is None and self._motion_stamp is not None)
+                or (stamp is not None and stamp <= (self._motion_stamp or (0, 0)))):
+            error = "源时间未更新、倒退或丢失"
+        else:
+            self._motion_stamp = stamp
+            if monitor.data_quality != "valid":
+                error = "无法核实双槽电量，请检查两个槽位的有效读数"
+            else:
+                lower = min(slot["soc_percent"] for slot in monitor.slots)
+        # One immutable reading per callback lets motion avoid the publisher
+        # lock and never consumes a mix of old and new slots.
+        self._motion_sample = (monitor.received_at_monotonic, lower, error)
+
+    def _unique_source(self):
+        try:
+            count = self._robot.count_publishers(self._input_topic)
+        except Exception:
+            # Discovery failure must not take down the independent Battery card.
+            count = None
+        if type(count) is int and count == 1:
+            return True
+        # Once a conflict was observed, wait for a new unambiguous frame.
+        self._motion_sample = None
+        return False
+
+    def motion_feedback(self, *, cached_only=False):
+        topic = self._input_topic
+        if not cached_only and not self._unique_source():
+            raise ValueError(f"{topic} 电量来源缺失或冲突，请核对唯一发布端")
+        sample = self._motion_sample
+        if sample is None:
+            raise ValueError(f"{topic} 无电量反馈")
+        received, lower, error = sample
+        age = self._monotonic() - received
+        if not 0 <= age < min(3., self._monitor.stale_after_s):
+            raise ValueError(f"{topic} 电量反馈过期或时间异常，接收已过 {age:.3f} 秒")
+        if error:
+            raise ValueError(f"{topic} 电量反馈异常，{error}")
+        return dict(topic=topic, min_soc_percent=lower, age_ms=round(age * 1000, 3))
 
     def _publish_if_changed(self):
         from std_msgs.msg import String
