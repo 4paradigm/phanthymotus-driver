@@ -21,7 +21,6 @@ from schemas import (
     _build_action_schema,
     _format_labware_json,
     _normalize_channels,
-    _normalize_wells,
     _require_bool,
     _require_int,
     _require_number,
@@ -40,7 +39,6 @@ from schemas import (
     validate_scanner_name,
     validate_unload_tip,
 )
-from simulator import PrepALLSimulator
 
 
 class ISWTransportError(RuntimeError):
@@ -309,6 +307,7 @@ class ISWDevice:
         if action == "initialize":
             status = self._dispatch_sensor("initialization_status", {})
             if as_bool(self.field(status, "status")) is True:
+                # Short-circuit returns no action_id so Agent Core does not register an ACP pending.
                 return {"state": "confirmed", "initialization_status": status}
             # Status 100 (uninitialized/未复位) is permitted only here so a freshly powered-on P8 can initialize.
             self._require_device_status(("100", "200", "idle"), "仪器当前状态不允许初始化")
@@ -369,6 +368,7 @@ class ISWDevice:
             if not isinstance(current_name, str) or not current_name.strip():
                 raise RuntimeError("ISW 未返回有效的当前工作台名称")
             if current_name == name:
+                # Short-circuit returns no action_id so Agent Core does not register an ACP pending.
                 return {"state": "confirmed", "current_workstation": current}
             # V16 p.56: default isSyncCalibrator=false avoids unintended calibration sync;
             # operator may explicitly set sync_calibrator=true once confirmed on-site.
@@ -636,13 +636,11 @@ class ISWDevice:
                     readback=readback,
                     **(params or {}),
                 )
-                # Report "error" to ACP when a transport/timeout/ambiguous-reply issue remains unconfirmed
-                # by readback so Agent Core/LLM sees uncertainty instead of assuming physical completion.
-                uncertain = (
-                    result.get("state") != "confirmed"
-                    and any(result.get(k) for k in ("control_timeout", "control_transport_error", "ambiguous_reply"))
-                )
-                status = "error" if uncertain else "completed"
+                # Only an explicitly confirmed result (matching readback when configured)
+                # reports "completed" to ACP; any unconfirmed "accepted" state — including
+                # timeout, transport reset, ambiguous reply, or post-write readback mismatch —
+                # reports "error" so the LLM never proceeds on unverified hardware state.
+                status = "completed" if result.get("state") == "confirmed" else "error"
             except Exception as exc:  # noqa: BLE001 — ACP barrier must always be released
                 result = {"state": "failed", "error": str(exc)[:300]}
                 status = "error"
@@ -788,11 +786,12 @@ class PrepALLCard:
                 readonly_actions=self.readonly_actions,
             )
             schema["x-resource"] = RESOURCE_DECK
+            schema["x-is-dangerous"] = True
             if self.async_actions:
                 schema["x-completion"] = {"actions": list(self.async_actions), "timeout": self.acp_timeout}
             if self.hooks and self.mode != "live_readonly":
                 schema["x-hooks"] = dict(self.hooks)
-        mode_label = {"simulation": "simulation", "live_readonly": "ISW read-only", "live": "ISW live"}[self.mode]
+        mode_label = {"live_readonly": "ISW read-only", "live": "ISW live"}[self.mode]
         definition = tool(self.name, self.kind, f"PrepALL {self.label} ({mode_label})", schema)
         if self.kind == "sensor":
             definition["annotations"] = {"readOnlyHint": True}
@@ -856,32 +855,26 @@ class PrepALLCard:
 
 
 def build_plugins(config: dict) -> list[PrepALLCard]:
-    # Fail closed: require explicit PREPALL_MODE=simulation to expose in-memory simulator backend.
+    # Fail closed: default to live_readonly; require explicit PREPALL_MODE=live to enable writes.
     mode = os.environ.get("PREPALL_MODE") or config.get("mode", "live_readonly")
-    acp_timeout = 180
-    if mode == "simulation":
-        if (os.environ.get("PREPALL_ISW_URL") or config.get("isw_url", "") or "").strip():
-            raise ValueError("PREPALL_MODE=simulation 不能与 PREPALL_ISW_URL / isw_url 同时配置，防止实机环境误入模拟模式")
-        backend = PrepALLSimulator()
-    elif mode in ("live", "live_readonly"):
-        timeout_s = float(config.get("timeout_s", 5))
-        control_timeout_s = float(config.get("control_timeout_s", 120))
-        url = (os.environ.get("PREPALL_ISW_URL") or config.get("isw_url", "") or "").strip()
-        if url:
-            client = ISWClient(url, timeout_s, control_timeout=control_timeout_s)
-        else:
-            # Stay up and register in fail-closed unconfigured state instead of crash-looping under restart: always.
-            _validate_timeouts(timeout_s, control_timeout_s)
-            client = None
-            level = "WARNING" if mode == "live" else "INFO"
-            print(
-                f"[prepall] {level} mode={mode} started unconfigured (all calls refused): "
-                "set PREPALL_ISW_URL or config isw_url",
-                file=sys.stderr,
-                flush=True,
-            )
-        backend = ISWDevice(client, readonly=mode == "live_readonly")
-        acp_timeout = int(control_timeout_s) + int(timeout_s) + 30
+    if mode not in ("live", "live_readonly"):
+        raise ValueError("mode 必须为 live_readonly 或 live")
+    timeout_s = float(config.get("timeout_s", 5))
+    control_timeout_s = float(config.get("control_timeout_s", 120))
+    url = (os.environ.get("PREPALL_ISW_URL") or config.get("isw_url", "") or "").strip()
+    if url:
+        client = ISWClient(url, timeout_s, control_timeout=control_timeout_s)
     else:
-        raise ValueError("mode 必须为 simulation、live 或 live_readonly")
+        # Stay up and register in fail-closed unconfigured state instead of crash-looping under restart: always.
+        _validate_timeouts(timeout_s, control_timeout_s)
+        client = None
+        level = "WARNING" if mode == "live" else "INFO"
+        print(
+            f"[prepall] {level} mode={mode} started unconfigured (all calls refused): "
+            "set PREPALL_ISW_URL or config isw_url",
+            file=sys.stderr,
+            flush=True,
+        )
+    backend = ISWDevice(client, readonly=mode == "live_readonly")
+    acp_timeout = int(control_timeout_s) + int(timeout_s) + 30
     return [PrepALLCard(name, spec, backend, mode, acp_timeout=acp_timeout) for name, spec in CARD_SPECS.items()]

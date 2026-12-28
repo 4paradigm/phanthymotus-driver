@@ -428,6 +428,27 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
             dev.dispatch("worktable", "switch_workstation", {"name": "Config2"})
         self.assertFalse(any("SwitchWorkstation" in c[1] for c in opener.calls))
 
+    def test_readback_disagreement_after_issuccess_reports_acp_error(self):
+        def mismatched_handler(_m, path, _p, _b):
+            if path.endswith("GetInstrumentDeviceStatus"):
+                return {"id": 0, "Status": 200, "IsSuccess": True}
+            if path.endswith("GetAllWorkstationNames"):
+                return {"id": 0, "names": ["Config1", "Config2"]}
+            if path.endswith("GetCurrentUsedWorkstationName"):
+                # Always remains Config1 even after SwitchWorkstation claims isSuccess=True.
+                return {"id": 0, "usedWorkstationName": "Config1"}
+            if path.endswith("SwitchWorkstation"):
+                return {"id": 0, "isSuccess": True, "message": ""}
+            raise AssertionError(path)
+
+        client, _ = make_client(mismatched_handler)
+        acp = ACPCollector()
+        dev = device.ISWDevice(client, readonly=False, acp_callback=acp)
+        _, evt = run_async_action(dev, acp, "worktable", "switch_workstation", {"name": "Config2"})
+        self.assertEqual(evt[1], "error")
+        self.assertEqual(evt[2]["state"], "accepted")
+        self.assertEqual(evt[2]["current_workstation"]["usedWorkstationName"], "Config1")
+
     def test_pipette_labware_and_modules_v16_contracts(self):
         def handler(_m, path, params, _b):
             if path.endswith("GetInstrumentDeviceStatus"):
@@ -564,15 +585,23 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
             dev.dispatch("labware", "pickup", {"area": "Stack", "lane_or_stack": "Stack1", "pos_or_level": "L1", "labware": "x"})
 
     def test_minimal_declared_required_params_succeed_for_every_actuator_action(self):
-        def handler(_m, path, _p, _b):
+        state = {"initialized": False, "ws": "Config1"}
+
+        def handler(_m, path, params, _b):
             if path.endswith("GetInitializeStatus"):
-                return {"id": 0, "Status": False, "IsSuccess": True}
+                return {"id": 0, "Status": state["initialized"], "IsSuccess": True}
+            if path.endswith("/Initialize"):
+                state["initialized"] = True
+                return {"id": 0, "isSuccess": True, "message": ""}
             if path.endswith("GetInstrumentDeviceStatus"):
                 return {"id": 0, "Status": "Idle", "IsSuccess": True}
             if path.endswith("GetAllWorkstationNames"):
                 return {"id": 0, "names": ["Config1", "Config2"]}
             if path.endswith("GetCurrentUsedWorkstationName"):
-                return {"id": 0, "usedWorkstationName": "Config1"}
+                return {"id": 0, "usedWorkstationName": state["ws"]}
+            if path.endswith("SwitchWorkstation"):
+                state["ws"] = params["configName"]
+                return {"id": 0, "isSuccess": True, "message": ""}
             return {"id": 0, "isSuccess": True, "IsSuccess": True, "Message": "", "message": ""}
 
         client, _ = make_client(handler)
@@ -715,14 +744,13 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                 unconfigured_map["device"].dispatch("initialize", {})
             self.assertIn("PREPALL_ISW_URL", str(ctx.exception))
 
-            # Simulation mode refuses to start when an ISW URL is also configured (prevents accidental fake results on a live rig).
+            # Only live_readonly and live are supported (no in-image simulation mode).
             with self.assertRaises(ValueError):
-                device.build_plugins({"mode": "simulation", "isw_url": "http://127.0.0.1:10090"})
+                device.build_plugins({"mode": "simulation"})
 
             for cfg in (
                 {"mode": "live_readonly", "isw_url": "http://127.0.0.1:10090", "timeout_s": 5, "control_timeout_s": 120},
                 {"mode": "live", "isw_url": "http://127.0.0.1:10090", "timeout_s": 5, "control_timeout_s": 120},
-                {"mode": "simulation"},
             ):
                 plugins = device.build_plugins(cfg)
                 runtime_cards = [(p.get_tool()["name"], p.get_tool()["type"]) for p in plugins]
@@ -800,13 +828,13 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                 for name in ACTUATOR_CARDS:
                     schema = tools[name]["inputSchema"]
                     self.assertEqual(schema["x-resource"], "prepall_deck")
+                    self.assertTrue(schema["x-is-dangerous"])
                     self.assertTrue(schema["x-completion"]["actions"])
-                    if cfg["mode"] in ("live", "live_readonly"):
-                        expected_acp = int(cfg["control_timeout_s"]) + int(cfg["timeout_s"]) + 30
-                        self.assertEqual(schema["x-completion"]["timeout"], expected_acp)
-                        self.assertGreater(schema["x-completion"]["timeout"], cfg["control_timeout_s"] + cfg["timeout_s"])
+                    expected_acp = int(cfg["control_timeout_s"]) + int(cfg["timeout_s"]) + 30
+                    self.assertEqual(schema["x-completion"]["timeout"], expected_acp)
+                    self.assertGreater(schema["x-completion"]["timeout"], cfg["control_timeout_s"] + cfg["timeout_s"])
                     self.assertEqual(set(schema["properties"]["action"]["enum"]), set(schema["x-action-params"]))
-                # Interrupt/stop actions must be barrier-exempt (on_interrupt_*) in live/simulation
+                # Interrupt/stop actions must be barrier-exempt (on_interrupt_*) in live mode
                 # WITHOUT binding on_interrupt_all / on_interrupt_speak (so user chat barge-in never aborts pipetting).
                 if cfg["mode"] == "live_readonly":
                     self.assertNotIn("x-hooks", tools["device"]["inputSchema"])
@@ -828,23 +856,21 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                             self.assertIn("params", binding)
 
                     # Every declared x-hooks binding must succeed when fired directly with only its params.
-                    if cfg["mode"] == "simulation":
-                        card_map = {p.name: p for p in plugins}
-                        for cname, hooks in (("device", dev_hooks), ("modules", mod_hooks)):
-                            for binding in hooks.values():
-                                reply = card_map[cname].dispatch(binding["action"], dict(binding["params"]))
-                                self.assertEqual(reply["result"]["state"], "completed")
-                    elif cfg["mode"] == "live":
-                        ok_client, _ = make_client(lambda *_: {"id": 0, "isSuccess": True, "message": ""})
-                        ok_dev = device.ISWDevice(ok_client, readonly=False)
-                        for cname, hooks in (("device", dev_hooks), ("modules", mod_hooks)):
-                            for binding in hooks.values():
-                                res = ok_dev.dispatch(cname, binding["action"], dict(binding["params"]))
-                                self.assertEqual(res["state"], "confirmed")
+                    ok_client, _ = make_client(lambda *_: {"id": 0, "isSuccess": True, "message": ""})
+                    ok_dev = device.ISWDevice(ok_client, readonly=False)
+                    for cname, hooks in (("device", dev_hooks), ("modules", mod_hooks)):
+                        for binding in hooks.values():
+                            res = ok_dev.dispatch(cname, binding["action"], dict(binding["params"]))
+                            self.assertEqual(res["state"], "confirmed")
 
     def test_per_card_lifecycle_is_reversible_and_isolated(self):
-        with patch.dict(os.environ, {}, clear=True):
-            plugins = {p.name: p for p in device.build_plugins({"mode": "simulation"})}
+        client, _ = make_client(lambda *_: {"id": 0, "Status": "Idle", "State": False, "isSuccess": True, "IsSuccess": True})
+        acp = ACPCollector()
+        backend = device.ISWDevice(client, readonly=False, acp_callback=acp)
+        plugins = {
+            name: device.PrepALLCard(name, spec, backend, "live", acp_timeout=155)
+            for name, spec in device.CARD_SPECS.items()
+        }
         bundle = DriverBundle(list(plugins.values()))
         bundle.start_all()
 
@@ -856,32 +882,15 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
         self.assertEqual(plugins["worktable"].dispatch("stop", {})["state"], "idle")
         with self.assertRaises(ValueError):
             plugins["worktable"].dispatch("reset_deck", {})
-        self.assertEqual(bundle.dispatch("device_status", {})["result"]["device_status"]["Status"], 100)
+        self.assertEqual(bundle.dispatch("device_status", {})["result"]["device_status"]["Status"], "Idle")
         self.assertEqual(plugins["worktable"].dispatch("start", {})["state"], "ready")
 
-        # Full simulator workflow across pure sensor snapshots and actuator cards.
-        plugins["device"].dispatch("initialize", {})
+        # Stopping a sensor card blocks it until restarted, without affecting other cards.
+        self.assertEqual(plugins["safety_interlock"].dispatch("stop", {})["state"], "idle")
+        with self.assertRaises(ValueError):
+            bundle.dispatch("safety_interlock", {})
+        self.assertEqual(plugins["safety_interlock"].dispatch("start", {})["state"], "running")
         self.assertTrue(bundle.dispatch("safety_interlock", {})["result"]["emergency_stop"]["isSuccess"])
-        plugins["worktable"].dispatch("switch_workstation", {"name": "Demo-A"})
-        plugins["worktable"].dispatch("load_deck", {"deck_json": '{"Labwares": []}'})
-        self.assertEqual(bundle.dispatch("worktable_state", {})["result"]["current_workstation"]["usedWorkstationName"], "Demo-A")
-        self.assertTrue(bundle.dispatch("labware_catalog", {})["result"]["tip_infos"]["infos"])
-        plugins["pipette"].dispatch("load_tip", {"lane": "Lane1", "pos": "POS1", "labware": "t", "start_well": "A1", "channel": "1,2"})
-        self.assertEqual(plugins["pipette"].dispatch("tip_status", {"channel_no": "1"})["result"]["Status"], 1)
-        self.assertEqual(bundle.dispatch("pipette_sensors", {})["result"]["tips_status"]["Status"], 1)
-        plugins["pipette"].dispatch("aspirate", {"lane": "Lane2", "pos": "POS1", "labware": "p", "start_well": "A1", "channel": "1,2", "volume": 20, "liquid_class": "w", "tip_type": "t"})
-        plugins["labware"].dispatch("transfer", {"source_area": "Deck", "source_lane_or_stack": "Lane1", "source_pos_or_level": "POS1", "labware": "p", "target_area": "Deck", "target_lane_or_stack": "Lane2", "target_pos_or_level": "POS2"})
-        plugins["modules"].dispatch("temp_set", {"temp_module": "TempControl1", "temp": 37})
-        self.assertEqual(plugins["modules"].dispatch("temp_query", {"temp_module": "TempControl1"})["result"]["resultValue"], 37.0)
-        self.assertEqual(bundle.dispatch("module_telemetry", {})["result"]["temp"]["TempControl1"]["resultValue"], 37.0)
-        # Simulator shares schemas.py validators with live backend (e.g. stop_scan, aspirate post_air_volume).
-        with self.assertRaises(ValueError):
-            plugins["modules"].dispatch("stop_scan", {"scanner_name": "InvalidScanner"})
-        with self.assertRaises(ValueError):
-            plugins["pipette"].dispatch("aspirate", {
-                "lane": "Lane2", "pos": "POS1", "labware": "p", "start_well": "A1", "channel": "1",
-                "volume": 20, "liquid_class": "w", "tip_type": "t", "post_air_volume": 2000,
-            })
         bundle.stop_all()
 
     def test_end_to_end_http_mcp_and_acp_callback_ordering(self):
