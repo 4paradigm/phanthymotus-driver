@@ -30,6 +30,23 @@ HZ = 10
 TOPIC = "/actucore/navi/cmd"
 
 
+def deployment(config):
+    """An explicit opt-in must have two positive site limits. Keep the other cards usable."""
+    profile = dict(config)
+    flag = os.environ.get("HELIOS_SERVO_MOTION_ENABLED")
+    if flag:
+        profile["servo_motion_enabled"] = flag == "1"
+    keys = ("servo_max_linear_m_s", "servo_max_angular_rad_s")
+    for key in keys:
+        value = os.environ.get("HELIOS_" + key.upper())
+        if value:
+            profile[key] = float(value)
+    enabled = profile.get("servo_motion_enabled") is True
+    if enabled and not all(key in profile for key in keys):
+        raise ValueError("real motion requires explicit linear and angular limits")
+    return descriptor(profile), enabled
+
+
 def descriptor(config):
     # The existing translation and turn caps are ceilings, not servo calibration.
     vx = min(_positive(config, "servo_max_linear_m_s", 0.1), MAX_LINEAR_M_S,
@@ -96,11 +113,20 @@ class HeliosBaseServo:
     PREFIX = "base_servo"
 
     def __init__(self, config, namespace, ros2, relative, odometry):
-        self.raw = descriptor(config)
+        self.config_error = None
+        try:
+            self.raw, self.enabled = deployment(config)
+        except (ValueError, OverflowError):
+            self.config_error = "invalid or missing servo speed limits; real motion disabled"
+            self.raw, self.enabled = descriptor({k: v for k, v in config.items() if not k.startswith("servo_")}), False
         preview = config.get("loco_servo")
         self.preview_enabled = isinstance(preview, dict) and preview.get("enabled", True) is True
-        self.enabled = (not self.preview_enabled and config.get("servo_motion_enabled") is True
-                        and "servo_max_linear_m_s" in config and "servo_max_angular_rad_s" in config)
+        self.host = config.get("odometry_sdk_host")
+        self.port = str(config.get("odometry_sdk_port", 9003))
+        if self.enabled and not self.host:
+            self.config_error = "odometry SDK host required for real motion"
+            self.enabled = False
+        self.enabled = self.enabled and not self.preview_enabled
         self.namespace, self.ros2 = namespace, ros2
         self.relative, self.read = relative, odometry.payload
         self.lock = threading.RLock()
@@ -121,6 +147,7 @@ class HeliosBaseServo:
             "start": (["input_topic", "input_topics", "dry_run", "confirm_motion"], "订阅 Navi 速度流，默认空跑"),
             "pause": ([], "暂停并停车释放控速"), "stop": ([], "停用订阅并停车释放控速"),
             "resume": (["confirm_motion"], "重新准入，只接受恢复后生成的帧"),
+            "recover": (["confirm_control_free"], "仅在控速申请被拒后，人工核对控制权并重新检查停稳"),
             "info": ([], "查询控制描述、帧统计、停车与释放证据"),
         }
         schema = {"type": "object", "required": ["action"], "properties": {
@@ -129,6 +156,7 @@ class HeliosBaseServo:
             "input_topics": {"type": "array", "items": {"type": "string"}, "maxItems": 1,
                              "description": "画布传入的唯一底盘速度话题"},
             "dry_run": {"type": "boolean", "default": True, "description": "空跑不申请控速、不写底盘"},
+            "confirm_control_free": {"type": "boolean", "description": "现场已独立核实无遗留控速且底盘静止"},
             "confirm_motion": {"type": "boolean", "description": "本次实控已核实独占、失联保护和现场急停"}},
             "x-action-params": {k: {"params": p, "description": d} for k, (p, d) in actions.items()},
             "x-resource": "base", "x-is-dangerous": True,
@@ -155,6 +183,7 @@ class HeliosBaseServo:
         return {"state": "stopping" if stopping else self.state, "input_topic": self.topic, "dry_run": self.dry,
                 "topic_in": [{"topic": self.topic, "format": "control/velocity"}] if self.sub is not None else [],
                 "preview_enabled": self.preview_enabled,
+                "config_error": self.config_error,
                 "motion_enabled": self.enabled, "control_interface": copy.deepcopy(self.raw),
                 "last_seq": self.last_seq,
                 "received": self.received, "accepted": self.accepted, "rejected": self.rejected,
@@ -259,7 +288,15 @@ class HeliosBaseServo:
         self.last_seq = frame["seq"]
         self.output = result.values
         self.deadline = result.expires_at_ms / 1000 if any(self.output) else 0.
-        self.next_frame = (int(time.monotonic() * 1000) + 1000 // HZ) / 1000
+        # Pace against the prior slot. Scheduling from every late SDK poll
+        # accumulates jitter until perfectly regular Navi commands expire.
+        # Never bank missed slots or extend the lease issued by ControlSink.
+        now = int(time.monotonic() * 1000)
+        slot = round(self.next_frame * 1000)
+        period = 1000 // HZ
+        if not self.deadline or not slot or now - slot >= period:
+            slot = now
+        self.next_frame = (slot + period) / 1000
 
     def _tick(self, *, flush=True):
         if not self.dry and not self.accepted and time.monotonic() >= self.first_frame_deadline:
@@ -277,7 +314,27 @@ class HeliosBaseServo:
             frame, self.pending = self.pending, None
             self._submit(frame)
 
+    def _recover(self, args):
+        # Only a final refusal report proves that drive() never ran. Neither a
+        # lost report nor a failed zero/release can use this read-only path.
+        with self.lock:
+            if (args.get("confirm_control_free") is not True or self.state != "error"
+                    or self.fault != "control_refused" or self.confirmed is not False
+                    or self.writes or self.thread.is_alive()):
+                return {"state": "error", "error": "requires refused control and verified free ownership"}
+            session = self.cancel
+        quiet = stationary(self.read)
+        with self.lock:
+            if not quiet or self.cancel is not session or self.state != "error":
+                return {"state": "error", "error": "stationary feedback in the same session required"}
+            self.relative.release_servo(session)
+            self.confirmed = self.fault = None  # No motion session, no fabricated release ack.
+            self.state = "idle"
+            return self._info()
+
     def dispatch(self, action, args):
+        if action == "recover":
+            return self._recover(args)
         with self.lock:
             if action == "info":
                 return self._info()
@@ -318,7 +375,7 @@ class HeliosBaseServo:
                     self.topic, self.dry = topic, dry
                     self.last_seq = -1
                 if not self.dry and (not self.enabled or args.get("confirm_motion") is not True):
-                    raise ValueError("requires a verified deployment and confirm_motion=true")
+                    raise ValueError(self.config_error or "requires a verified deployment and confirm_motion=true")
                 self._begin()
                 return self._info()
             except (ValueError, TypeError, RuntimeError, ImportError, OSError) as exc:
@@ -381,7 +438,7 @@ class HeliosBaseServo:
         with parent, child:
             caps = self.raw["limits"]["upper"]
             args = ["/opt/sdk-python/bin/python3.12", "-P", str(Path(__file__).with_name("base_servo_worker.py")),
-                    str(child.fileno()), self.relative._host, str(self.relative._port), str(caps[0]), str(caps[5])]
+                    str(child.fileno()), self.host, self.port, str(caps[0]), str(caps[5])]
             proc = subprocess.Popen(args, pass_fds=(child.fileno(),), env={
                 **os.environ, "PYTHONPATH": os.pathsep.join(("/opt/vmr-sdk/lib", str(DRIVER_ROOT))),
                 "LD_LIBRARY_PATH": "/opt/vmr-sdk/lib"})

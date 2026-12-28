@@ -77,6 +77,11 @@ def main(fd, host, port, max_v, max_w):
     channel.settimeout(0.1)
     cancel = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: cancel.set())
+    try:
+        from common import logsafe
+        logsafe.install()
+    except Exception as exc:  # noqa: BLE001 - logging must not interfere with stopping
+        print("logsafe unavailable:", type(exc).__name__, file=sys.stderr, flush=True)
     import exception
     import nav
     import py_client_common as rpc

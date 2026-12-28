@@ -20,9 +20,16 @@ DRIVER = Path(__file__).resolve().parents[1] / "rokae/helios"
 LIVE = {"servo_motion_enabled": True, "servo_max_linear_m_s": 0.1, "servo_max_angular_rad_s": 0.25}
 
 
+@pytest.fixture(autouse=True)
+def isolate_servo_config(monkeypatch):
+    for key in LIVE:
+        monkeypatch.delenv("HELIOS_" + key.upper(), raising=False)
+
+
 def make(config=None):
     relative = HeliosRelativeMove({})
-    card = servo.HeliosBaseServo(config or {}, "test", None, relative, SimpleNamespace(payload=sample))
+    config = {"odometry_sdk_host": "simulated.invalid", **(config or {})}
+    card = servo.HeliosBaseServo(config, "test", None, relative, SimpleNamespace(payload=sample))
     card._subscribe = lambda session: None
     return card
 
@@ -285,10 +292,11 @@ def close_third_speed_ctrl():
 """)
     original = subprocess.Popen
 
-    def spawn(argv, *, env, pass_fds):
+    def spawn(argv, *, env, **kwargs):
         assert argv[0] == "/opt/sdk-python/bin/python3.12"
+        assert argv[4] == "simulated.invalid"
         env = dict(env, PYTHONPATH=str(tmp_path) + ":" + str(DRIVER.parents[1]))
-        return original([python, *argv[1:]], env=env, pass_fds=pass_fds)
+        return original([python, *argv[1:]], env=env, **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", spawn)
     if failure not in ("arrived", "unsettled"):
@@ -304,6 +312,16 @@ def close_third_speed_ctrl():
             assert log.read_text().splitlines() == ["acquire"]
             assert card.fault == "control_refused" and card.confirmed is False
             assert "error" in drive.dispatch("move", {"vx": .1, "duration_s": 1})
+            assert card.dispatch("stop", {})["state"] == "error"
+            assert card.dispatch("recover", {"confirm_control_free": "true"})["state"] == "error"
+            confirmed = {"confirm_control_free": True}
+            monkeypatch.setattr(servo, "stationary", lambda read: False)
+            assert card.dispatch("recover", confirmed)["state"] == "error" and card.relative.busy()
+            monkeypatch.setattr(servo, "stationary", lambda read: True)
+            result = card.dispatch("recover", confirmed)
+            assert result["state"] == "idle" and not card.relative.busy()
+            assert all(result[key] is None for key in ("zero_accepted", "released", "stop_confirmed"))
+            assert log.read_text().splitlines() == ["acquire"]
             return
         assert card.state == "ready", (card.fault, log.read_text() if log.exists() else "")
         time.sleep(.005)
@@ -330,6 +348,7 @@ def close_third_speed_ctrl():
             assert info["stop_confirmed"] is False
             assert info["state"] == "error" and card.relative._servo_cancel is not None
             assert card.dispatch("resume", {"confirm_motion": True})["state"] == "error"
+            assert card.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
             assert "error" in card.relative.dispatch("move", {"x_m": .1})
         else:
             assert info["stop_confirmed"] and info["released"] and info["zero_accepted"]
@@ -597,3 +616,62 @@ def test_stop_unconfirmed_locks_timed_motion_until_feedback(monkeypatch):
     assert card.state == "error" and card.relative.busy()
     assert "error" in drive.dispatch("move", {"vx": .1, "duration_s": 1})
     assert not drive._responses and card.dispatch("stop", {})["stop_confirmed"] is False
+
+
+def test_service_opt_in_requires_independent_session_confirmation(monkeypatch):
+    service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["rokae-helios"]
+    config = yaml.safe_load((DRIVER / "config.yaml").read_text())
+    for key, value in (("MOTION_ENABLED", "1"), ("MAX_LINEAR_M_S", ".04"), ("MAX_ANGULAR_RAD_S", ".12")):
+        name = "HELIOS_SERVO_" + key
+        assert name + "=${" + name + ":-}" in service["environment"]
+        monkeypatch.setenv(name, value)
+    card = make(config)
+    info = card.dispatch("info", {})
+    assert info["motion_enabled"] and info["dry_run"] and not info["config_error"]
+    assert info["control_interface"]["limits"]["upper"] == [.04, 0, 0, 0, 0, .12]
+    assert "error" in card.dispatch("start", {"dry_run": False})
+    assert card.thread is None and not card.relative.busy()
+    monkeypatch.setenv("HELIOS_SERVO_MOTION_ENABLED", "0")
+    assert not make(LIVE).enabled
+
+
+@pytest.mark.parametrize("bad", ["", "nan", "inf", "-1", "0", "fast"])
+def test_partial_or_invalid_deployment_remains_disarmed(monkeypatch, bad):
+    monkeypatch.setenv("HELIOS_SERVO_MOTION_ENABLED", "1")
+    monkeypatch.setenv("HELIOS_SERVO_MAX_LINEAR_M_S", bad)
+    monkeypatch.setenv("HELIOS_SERVO_MAX_ANGULAR_RAD_S", ".12")
+    card = make()
+    assert not card.enabled and card.dispatch("info", {})["config_error"]
+    assert "error" in card.dispatch("start", {"dry_run": False, "confirm_motion": True})
+    assert not card.relative.busy() and card.thread is None
+
+
+@pytest.mark.parametrize("bad", [0, -0.1, "0.1", True, None, math.inf, math.nan])
+def test_invalid_yaml_limit_does_not_break_bootstrap(bad):
+    card = make(dict(LIVE, servo_max_linear_m_s=bad))
+    bundle = DriverBundle([card])
+    bundle.start_all()
+    info = bundle.dispatch("base_servo", {"action": "info"})
+    assert info["config_error"] and not info["motion_enabled"]
+    assert "error" in card.dispatch("start", {"dry_run": False, "confirm_motion": True})
+    assert card.thread is None
+
+
+def test_sdk_poll_jitter_does_not_accumulate_into_false_command_expiry(clock):
+    card = active()
+    card.dry = False
+    start = time.monotonic()
+    # Nominal 10 Hz producer, one 5 ms early delivery, SDK refresh every 23 ms.
+    events = [(i * .1 - (.005 if i == 1 else 0), i + 1) for i in range(100)]
+    events.extend((i * .023, 0) for i in range(431))
+    for delay, seq in sorted(events):
+        clock[0] = start + delay
+        if seq:
+            card._receive(frame(seq), card.cancel)
+        else:
+            card._tick()
+        assert not card.cancel.is_set(), (delay, card.last_seq, card.fault)
+    assert card.last_seq >= 99
+    time.sleep(.21)
+    card._tick()
+    assert card.cancel.is_set() and card.output == servo.ZERO
