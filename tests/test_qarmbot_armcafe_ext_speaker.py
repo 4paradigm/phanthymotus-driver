@@ -261,7 +261,7 @@ class ExtSpeakerTests(unittest.TestCase):
         self.assertEqual(1, len(self.processes))
         self.assertEqual("ready", self.call("info")["state"])
         self.run.return_value.stdout = SINKS
-        self.processes[0].returncode = 1
+        self.processes[0].crash(1)
         self.assertEqual("ready", self.call(input_topic="/ns/tts/a")["state"])
         self.assertEqual(2, len(self.processes))
         self.assertTrue(self.processes[0].stdin.closed)
@@ -296,6 +296,18 @@ class ExtSpeakerTests(unittest.TestCase):
         restarted = self.call(input_topic=TOPIC)
         self.assertEqual(JACK, restarted["device_index"])
         self.assertIn(f"--device={JACK}", self.processes[-1].command)
+        self.assertFalse(self.call("info")["pending_restart"])
+
+    def test_pending_device_survives_repeat_start_and_topic_change(self):
+        self.run.return_value.stdout = THREE
+        self.call(input_topic=TOPIC, device_index=USB)
+        self.call("config", device_index=JACK)
+        self.assertEqual(USB, self.call(input_topic=TOPIC)["device_index"])
+        self.assertEqual(1, len(self.processes))
+        self.assertEqual(USB, self.call(input_topic="/ns/tts/new")["device_index"])
+        self.assertTrue(self.call("info")["pending_restart"])
+        self.call("stop")
+        self.assertEqual(JACK, self.call(input_topic=TOPIC)["device_index"])
         self.assertFalse(self.call("info")["pending_restart"])
 
     def test_selection_rules(self):
@@ -390,6 +402,17 @@ class ExtSpeakerTests(unittest.TestCase):
         self.assertEqual(1, play.dropped)
         self.assertEqual(b"\x02\x00", play.buffer.get_nowait())
         self.assertEqual(1, play.buffer.maxsize)
+
+    def test_idle_player_exit_releases_sink_without_another_chunk(self):
+        self.call(input_topic=TOPIC, device_index=USB)
+        self.processes[0].crash(1, b"sink gone\n")
+        self.wait_for(lambda: not self.call("info")["active_instances"])
+        info = self.call("info")
+        self.assertEqual("error", info["state"])
+        self.assertEqual("paplay exited with code 1: sink gone", info["error"])
+        self.node.return_value.destroy_node.assert_called_once()
+        other = self.call(instance_id="card-b", input_topic=TOPIC, device_index=USB)
+        self.assertEqual("ready", other["state"])
 
     def test_player_exit_is_reported_with_its_stderr(self):
         self.call(input_topic=TOPIC, device_index=USB)

@@ -303,7 +303,10 @@ class ExtSpeakerPlugin:
         with self._lock:
             if self._closed:
                 return _error("ext_speaker is shutting down")
-            if not device:
+            pending = current is not None and current.pending_restart
+            if pending:
+                device = current.device
+            elif not device:
                 device = self._selection.get(key, self._selection.get("", ""))
             if not device:
                 if len(devices) != 1:
@@ -311,7 +314,6 @@ class ExtSpeakerPlugin:
                 device = next(iter(devices))
             if device not in devices:
                 return _error("Selected speaker is unavailable")
-            current = self._playbacks.get(key)
             if (current is not None and current.device == device and current.topic == topic
                     and not current.error and _alive(current)
                     and current.process is not None and current.process.poll() is None):
@@ -322,11 +324,11 @@ class ExtSpeakerPlugin:
             if any(other != key and p.device == device and (p.thread is None or p.thread.is_alive())
                    for other, p in self._playbacks.items()):
                 return _error("Speaker is in use by another ext_speaker instance")
-            previous = self._playbacks.get(key)
-            play = _Playback(device, topic)
+            play = _Playback(device, topic, pending_restart=pending)
             self._playbacks[key] = play
-            self._selection[key] = device
-        self._release(previous)
+            if not pending:
+                self._selection[key] = device
+        self._release(current)
         try:
             play.process = _spawn_player(device)
         except OSError as exc:
@@ -465,12 +467,14 @@ class ExtSpeakerPlugin:
                 try:
                     pcm = play.buffer.get(timeout=0.1)
                 except queue.Empty:
-                    continue
+                    pcm = None
                 if play.cancel.is_set():
                     return
                 process = play.process
                 if process is None or process.poll() is not None:
                     raise RuntimeError(_player_error(process) or "paplay is not running")
+                if pcm is None:
+                    continue
                 try:
                     _write_all(process.stdin, pcm)
                 except OSError as exc:
