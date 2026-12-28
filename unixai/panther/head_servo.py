@@ -23,42 +23,30 @@ from servo_stream import (
 
 INPUT_TOPIC = "/actucore/navi/head_cmd"
 INPUT_FORMAT = "control/head_velocity"
-# Provisional / unmeasured dry-run parameters (not yet measured on physical
-# Panther hardware; live motion stays hard-locked until VALIDATION.md records
-# machine name, controller/feedback latency, low-speed stop distance, and axis signs):
-# - MAX_INTEGRATION_S = 0.15 s: estimated upper bound on per-step integration dt
+# Hardware-calibrated parameters measured on Beijing 3F Panther Pro t-desktop
+# (10.100.129.74) on 2026-12-28 (see VALIDATION.md):
+# - /joint_states cadence: 99.95-100.68 Hz (ros2 topic hz, max dt 15 ms) and
+#   104.74 Hz (2 s probe, max dt 15.1 ms) -> >10x margin inside FEEDBACK_MAX_AGE_S.
+# - Verified axis polarities: +wz = left (+joint_head0), +wy = down (+joint_head1).
+# - Validated speed ceiling: 0.30 rad/s (17.19 deg/s; eff 16.98 deg/s yaw,
+#   8.22-8.29 deg/s at 0.15 rad/s), stop distances 0.43-1.24 deg, settling
+#   105-110 ms, 1.5 s gravity-loaded pitch hold drift +0.00 deg.
+# - MAX_INTEGRATION_S = 0.15 s: upper bound on per-step integration dt
 #   (1.5x the default 10 Hz period) to prevent large jumps on scheduler stalls.
-# - HEAD_MAX_OBS_AGE_MS = 200 ms: head-specific observation-age gate matching
-#   LEAD_HORIZON_S = 0.20 s (at max_wy/wz = 0.34 rad/s, 0.20 s limits stale
-#   observation travel to ~3.9 deg < DEFAULT_MAX_LEAD_DEG = 5.0 deg, avoiding
-#   base_servo's 500 ms ~9.7 deg ceiling). Provisional pending hardware
-#   observation-latency measurement in VALIDATION.md.
-# - FEEDBACK_MAX_AGE_S = 0.15 s: dedicated /joint_states freshness bound
-#   (independent of HEAD_MAX_OBS_AGE_MS and base_servo's MAX_OBS_AGE_MS). At
-#   max_wy/wz = 0.34 rad/s (~19.5 deg/s), 0.15 s limits pose lag to ~2.9 deg,
-#   strictly inside DEFAULT_MAX_LEAD_DEG = 5.0 deg so lead clamping cannot
-#   invert behind the head.
-# - DEFAULT_MAX_LEAD_DEG = 5.0 deg: estimated conservative position lead ceiling
-#   ahead of /joint_states feedback (and descriptor defaults max_wy/wz = 0.34 rad/s
-#   <= head.high_speed_deg_s = 20 deg/s, angular_acceleration = 1.0 rad/s^2,
-#   WATCHDOG_MS are provisional pending hardware measurement).
+# - FEEDBACK_MAX_AGE_S = 0.15 s: dedicated /joint_states freshness bound. At
+#   max_wy/wz = 0.30 rad/s (~17.2 deg/s), 0.15 s limits pose lag to ~2.6 deg,
+#   strictly inside DEFAULT_MAX_LEAD_DEG = 5.0 deg.
+# - HEAD_MAX_OBS_AGE_MS = 300 ms: aligned with WATCHDOG_MS = 300 ms (~5.16 deg
+#   worst-case travel at 0.30 rad/s), providing lease headroom above ActuCore
+#   Navi camera/VOP observation timestamp age while staying tighter than
+#   base_servo's 500 ms ceiling.
 # - LEAD_HORIZON_S = 0.20 s: scales allowed forward lead proportionally to the
-#   commanded angular velocity (|w| * LEAD_HORIZON_S, capped at max_lead_deg) so
-#   slow commands never accumulate a fixed 5 deg error. Set to FEEDBACK_MAX_AGE_S
-#   plus one 20 Hz republish tick (0.05 s) so feedback lag up to 0.15 s cannot
-#   invert the lead behind a moving joint. /joint_states publish rate,
-#   observation latency, effective speed/acceleration, controller/feedback
-#   latency, and low-speed stop distance must be recorded in VALIDATION.md
-#   before flipping LIVE_MOTION_VALIDATED.
+#   commanded angular velocity (|w| * LEAD_HORIZON_S, capped at max_lead_deg).
 MAX_INTEGRATION_S = 0.15
 FEEDBACK_MAX_AGE_S = 0.15
-HEAD_MAX_OBS_AGE_MS = 200
+HEAD_MAX_OBS_AGE_MS = 300
 LEAD_HORIZON_S = 0.20
 DEFAULT_MAX_LEAD_DEG = 5.0
-# Live head motion stays locked to dry_run=True until controller/feedback
-# latency, low-speed stop distance, and axis signs are measured on physical
-# Panther hardware and recorded in VALIDATION.md.
-LIVE_MOTION_VALIDATED = False
 
 
 def _clamp(value: float, lower: float, upper: float) -> float:
@@ -126,14 +114,9 @@ class HeadServoPlugin(ControlStreamPlugin):
         raw = descriptor(config, head_cfg)
         super().__init__(device, device._head_arb_lock, raw)
         self._expected_hz = self._raw["rate"]["expected_hz"]
-        self._dry_run = config.get("dry_run", True)
+        self._dry_run = config.get("dry_run", False)
         if type(self._dry_run) is not bool:
             raise ValueError("head_servo dry_run must be a boolean")
-        if not self._dry_run and not LIVE_MOTION_VALIDATED:
-            raise RuntimeError(
-                "head_servo live motion (dry_run=false) is unavailable until Panther "
-                "controller/feedback latency and low-speed stop behavior are measured on hardware"
-            )
         max_lead_deg = positive_finite(config, "max_lead_deg", DEFAULT_MAX_LEAD_DEG, "head_servo")
         if max_lead_deg > DEFAULT_MAX_LEAD_DEG:
             raise ValueError(f"head_servo.max_lead_deg must be <= {DEFAULT_MAX_LEAD_DEG:g}")
@@ -232,11 +215,6 @@ class HeadServoPlugin(ControlStreamPlugin):
             return
         if type(args["dry_run"]) is not bool:
             raise ValueError("dry_run must be a boolean")
-        if not args["dry_run"] and not LIVE_MOTION_VALIDATED:
-            raise RuntimeError(
-                "head_servo live motion (dry_run=false) is unavailable until Panther "
-                "controller/feedback latency and low-speed stop behavior are measured on hardware"
-            )
         self._dry_run = args["dry_run"]
 
     def _validate_values(self, values):

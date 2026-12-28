@@ -16,7 +16,7 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, `head`, `head_gesture`, and `head_servo` (disabled by default until hardware validation).
+- Actuators: `base_drive`, `base_servo`, `loco_relative_move`, `arm_control`, `gripper`, `lifting`, `head`, `head_gesture`, and `head_servo`.
 - Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
@@ -196,13 +196,32 @@ physical standstill. The vendor's own `cmd_vel_timeout` must be in `(0, 0.5]` s
 before real stream start; it provides the controller-side process-death backstop.
 No timeout parameter is changed by the card.
 
-`base_drive`, `controlled_spatial` Nav2 goals and `base_servo` share an explicit
-chassis gate. Stream start/resume refuses an existing call motion, pending
-stop or Nav2 goal. A new explicit `base_drive` motion or Nav2 goal pauses the
+`base_drive`, `loco_relative_move`, `controlled_spatial` Nav2 goals and `base_servo` share an explicit
+chassis gate. Stream start/resume refuses an existing call motion, relative move, pending
+stop or Nav2 goal. A new explicit `base_drive` motion, `loco_relative_move` or Nav2 goal pauses the
 stream first and refuses handover if zero output is unconfirmed. Once paused,
 old queued commands cannot resume the stream. A Nav2 cancellation retains
 ownership until its terminal result. This arbitration covers this driver's
 cards; external vendor/remote-control publishers remain separate authorities.
+
+## Closed-loop relative displacement: loco_relative_move
+
+`loco_relative_move` executes bounded omnidirectional relative translation
+(`x`, `y` in the starting body frame, combined planar distance `<= 5 m`) and
+relative heading alignment (`yaw_deg` in `[-180, 180]` deg) with speed tiers
+`slow`, `normal`, and `fast` capped at Panther's existing `base_drive` ceilings
+(`0.50 m/s` linear, `45 deg/s` angular).
+
+It reuses Panther's domain-0 `/odom` stream with unwrapped yaw, freshness checks,
+`_odom_segment` continuity, and pose-jump guards, running a 20 Hz proportional
+deceleration loop on `/cmd_vel` with settle verification, stall/timeout
+watchdogs, confirmed zero-velocity stop, interrupt hooks, and ACP completion
+callbacks. **Scope boundary & residual risks:** pure odometry local closed-loop
+control only; it does not perform LiDAR obstacle avoidance and does not enforce
+a sustained-overspeed latch on measured `/odom` twist (if an external vendor or
+remote-control authority drives the base simultaneously on `/cmd_vel`, the card
+relies on its jump/stall/timeout guards and operator stop rather than an
+overspeed abort).
 
 ## Continuous head velocity control: head_servo
 
@@ -212,48 +231,35 @@ stream over an isolated FastDDS domain-42 receiver shared with `base_servo` in
 ActuCore Navi port 2 producer contract in `4paradigm/phanthymotus#476`; using
 `control/head_velocity` prevents canvas auto-wiring from binding the chassis
 `control/velocity` stream; `start(input_topic)` selects another canvas wire).
-Only `wy` (pitch angular velocity, provisional sign polarity pending hardware
-verification) and `wz` (yaw angular velocity, provisional sign polarity pending
-hardware verification) are actuated; nonzero `vx`/`vy`/`vz`/`wx` are rejected.
-Accepted velocities are integrated into bounded `[joint_head0, joint_head1]`
-position targets on `/head_forward_position_controller/commands`, clamped
-directionally per axis to `min(max_lead_deg, |w| * LEAD_HORIZON_S)`
-(`LEAD_HORIZON_S = 0.20 s`, `max_lead_deg = 5.0°` hard cap, with zero-velocity
-axis latching during single-axis motion) around live `/joint_states` feedback
-(requiring samples within provisional `FEEDBACK_MAX_AGE_S = 0.15 s` so lag stays
-strictly inside the lead window, and bounding command observation age with
-provisional `HEAD_MAX_OBS_AGE_MS = 200 ms`) and to the intersection of configured
-head bounds and live `/robot_description` URDF limits.
+Only `wy` (pitch angular velocity, `+` = down / `+joint_head1`) and `wz` (yaw
+angular velocity, `+` = left / `+joint_head0`) are actuated; nonzero
+`vx`/`vy`/`vz`/`wx` are rejected. Accepted velocities are integrated into
+bounded `[joint_head0, joint_head1]` position targets on
+`/head_forward_position_controller/commands`, clamped directionally per axis to
+`min(max_lead_deg, |w| * LEAD_HORIZON_S)` (`LEAD_HORIZON_S = 0.20 s`,
+`max_lead_deg = 5.0°` hard cap, with zero-velocity axis latching during
+single-axis motion) around live `/joint_states` feedback (`FEEDBACK_MAX_AGE_S =
+0.15 s`, `HEAD_MAX_OBS_AGE_MS = 300 ms`) and to the intersection of configured
+head bounds, bundled URDF, and live `/robot_description` limits.
 
-`head_servo` ships **disabled by default** (`enabled: false`) and locked to
-**dry-run validation mode** (`dry_run: true`, `LIVE_MOTION_VALIDATED = False`)
-until a matching `control/head_velocity` producer
-(`4paradigm/phanthymotus#476`) is available on the target host and Panther
-hardware measurements (`/joint_states` publish rate, observation/controller/
-feedback latency, effective speed/acceleration, low-speed stop distance, and
-axis signs) are recorded in `VALIDATION.md` before flipping
-`LIVE_MOTION_VALIDATED`, setting `enabled: true`, or adding the card to
-`driver.yaml`. On explicit zero commands, command TTL/observation expiry, 300 ms
-watchdog silence, `pause`, `stop`, receiver exit, or explicit `head` handover,
-the hold path latches the measured pose **once** on entry (clamped to effective
-limits) and re-publishes that fixed setpoint so `head_forward_position_controller`
-maintains restoring torque rather than drifting with measured motion (and if
-`/joint_states` is stale on entry, publishes the last verified safe measured
-pose from the current session to pull the controller off any forward lead target
-while surfacing `stop_unconfirmed` and the feedback error). `head`,
-`head_gesture`, and `head_servo` share `_head_arb_lock`:
-explicit `head` (`look`/`home`) and `head_gesture` motions pause `head_servo`
-and refuse handover if hold confirmation fails, while explicit `head` /
-`head_gesture` `stop`/`cancel` always stop active motion and report
-`head_servo` hold state without failing on an unconfirmed servo hold. Offline unit tests cover
-descriptor validation, integration and velocity-proportional lead clamping,
-single-axis latching, 10 Hz/20 Hz admission ramps, fixed latched hold
-publication (including stale-feedback fallback, dry-run handover recovery, and
-thread exit), receiver exit, `device.close()` unconfirmed-stop logging, dry-run
-lock enforcement, and arbitration; physical hardware measurement (`/joint_states`
-publish rate, controller/feedback latency, effective speed/acceleration,
-low-speed stop distance, and axis signs) is pending and must be recorded in
-`VALIDATION.md` before flipping `LIVE_MOTION_VALIDATED` or `enabled`.
+`head_servo` is enabled by default (`enabled: true`, `dry_run: false`, capped
+at the hardware-validated `max_wy_rad_s = max_wz_rad_s = 0.30 rad/s` ceiling
+measured on `t-desktop` on 2026-12-28; see `VALIDATION.md`). Operators can
+still switch `dry_run: true` via `config` while paused or stopped. On explicit
+zero commands, command TTL/observation expiry, 300 ms watchdog silence, `pause`,
+`stop`, receiver exit, or explicit `head`/`head_gesture` handover, the hold path
+latches the measured pose **once** on entry (clamped to effective limits) and
+re-publishes that fixed setpoint so `head_forward_position_controller` maintains
+restoring torque rather than drifting with measured motion; stop confirmation
+requires both a matched subscriber and a fresh active
+`head_forward_position_controller`. If `/joint_states` is stale on entry, the
+live path publishes the last verified safe measured pose from the current
+session while surfacing `stop_unconfirmed` and the feedback error. `head`,
+`head_gesture`, and `head_servo` share `_head_arb_lock`: explicit `head`
+(`look`/`home`) and `head_gesture` motions pause `head_servo` and refuse
+handover if hold confirmation fails, while explicit `head` / `head_gesture`
+`stop`/`cancel` always stop active motion and report `head_servo` hold state
+without failing on an unconfirmed servo hold.
 
 ## Controlled mapping and navigation
 

@@ -61,8 +61,8 @@ class FakeHeadDevice:
                     "enabled": True,
                     "dry_run": False,
                     "expected_hz": 10.0,
-                    "max_wy_rad_s": 0.34,
-                    "max_wz_rad_s": 0.34,
+                    "max_wy_rad_s": 0.30,
+                    "max_wz_rad_s": 0.30,
                     "angular_acceleration_rad_s2": 1.0,
                     "max_lead_deg": 5.0,
                 },
@@ -128,13 +128,15 @@ def make_cmd(clock: Clock, seq: int = 1, values=None, ttl_ms: int = 300, **overr
 
 
 class HeadServoSchemaTest(unittest.TestCase):
-    def test_config_defaults_to_dry_run_and_manifest_declares_head_servo(self):
+    def test_config_defaults_to_live_and_manifest_declares_head_servo(self):
         cfg = _real_config()
-        self.assertIs(cfg["plugins"]["head_servo"]["enabled"], False)
-        self.assertIs(cfg["plugins"]["head_servo"]["dry_run"], True)
+        self.assertIs(cfg["plugins"]["head_servo"]["enabled"], True)
+        self.assertIs(cfg["plugins"]["head_servo"]["dry_run"], False)
+        self.assertEqual(cfg["plugins"]["head_servo"]["max_wy_rad_s"], 0.30)
+        self.assertEqual(cfg["plugins"]["head_servo"]["max_wz_rad_s"], 0.30)
         driver_yaml = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
-        # Disabled-by-default cards stay out of driver.yaml until validated and enabled (matching servo).
-        self.assertNotIn({"name": "head_servo", "type": "actuator"}, driver_yaml["cards"])
+        self.assertIn({"name": "head_servo", "type": "actuator"}, driver_yaml["cards"])
+        self.assertIn("head servo", driver_yaml["description"].lower())
         dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("servo_stream.py", dockerfile)
         self.assertIn("head_servo.py", dockerfile)
@@ -143,7 +145,7 @@ class HeadServoSchemaTest(unittest.TestCase):
         minimal_cfg = {
             "plugins": {
                 "head": cfg["plugins"]["head"],
-                "head_servo": {**cfg["plugins"]["head_servo"], "enabled": True},
+                "head_servo": cfg["plugins"]["head_servo"],
             }
         }
         built = plugins.build_plugins(minimal_cfg, "test", device)
@@ -178,7 +180,7 @@ class HeadServoSchemaTest(unittest.TestCase):
         self.assertGreater(iface["limits"]["upper"][4], 0.0)
         self.assertGreater(iface["limits"]["upper"][5], 0.0)
         self.assertEqual(iface["rate"]["max_obs_age_ms"], head_servo_module.HEAD_MAX_OBS_AGE_MS)
-        self.assertEqual(iface["rate"]["max_obs_age_ms"], 200)
+        self.assertEqual(iface["rate"]["max_obs_age_ms"], 300)
 
     def test_descriptor_rejects_speeds_above_head_limit_and_invalid_lead(self):
         head_cfg = _real_config()["plugins"]["head"]
@@ -197,16 +199,20 @@ class HeadServoSchemaTest(unittest.TestCase):
         tolerated = HeadServoPlugin(device_no_head, {"dry_run": True})
         self.assertIs(tolerated._dry_run, True)
 
-    def test_live_motion_is_locked_to_dry_run_until_hardware_validation(self):
-        self.assertFalse(head_servo_module.LIVE_MOTION_VALIDATED)
+    def test_dry_run_config_toggle_and_validation(self):
         device = FakeHeadDevice()
-        with self.assertRaisesRegex(RuntimeError, "unavailable until Panther"):
-            HeadServoPlugin(device, {"dry_run": False})
-        servo = HeadServoPlugin(device, {"dry_run": True})
-        res = servo.dispatch("config", {"dry_run": False})
-        self.assertEqual(res["state"], "error")
-        self.assertIn("unavailable until Panther", res["error"])
-        self.assertIs(servo._dry_run, True)
+        servo = HeadServoPlugin(device, {"dry_run": False})
+        self.assertIs(servo._dry_run, False)
+        toggled = servo.dispatch("config", {"dry_run": True})
+        self.assertEqual(toggled["state"], "idle")
+        self.assertIs(toggled["dry_run"], True)
+        restored = servo.dispatch("config", {"dry_run": False})
+        self.assertEqual(restored["state"], "idle")
+        self.assertIs(restored["dry_run"], False)
+        bad = servo.dispatch("config", {"dry_run": "no"})
+        self.assertEqual(bad["state"], "error")
+        self.assertIn("boolean", bad["error"])
+        self.assertIs(servo._dry_run, False)
 
 
 class HeadServoStreamTest(unittest.TestCase):
@@ -214,13 +220,10 @@ class HeadServoStreamTest(unittest.TestCase):
         self.clock = Clock()
         self.patch_mono = patch("head_servo.time.monotonic", self.clock.mono)
         self.patch_wall = patch("head_servo.time.time", self.clock.wall)
-        self.patch_live = patch.object(head_servo_module, "LIVE_MOTION_VALIDATED", True)
         self.patch_mono.start()
         self.patch_wall.start()
-        self.patch_live.start()
         self.addCleanup(self.patch_mono.stop)
         self.addCleanup(self.patch_wall.stop)
-        self.addCleanup(self.patch_live.stop)
         self.device = FakeHeadDevice()
         self.servo = HeadServoPlugin(
             self.device, self.device._cfg["plugins"]["head_servo"]
@@ -245,12 +248,12 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertAlmostEqual(pitch1, 0.01, places=5)
 
         # Repeatedly drive yaw while measured feedback stays at 0 -> velocity-proportional
-        # directional lead caps at 0.34 * LEAD_HORIZON_S (strictly <= max_lead_rad).
+        # directional lead caps at 0.30 * LEAD_HORIZON_S (strictly <= max_lead_rad).
         max_lead = math.radians(5.0)
-        expected_lead = min(max_lead, 0.34 * head_servo_module.LEAD_HORIZON_S)
+        expected_lead = min(max_lead, 0.30 * head_servo_module.LEAD_HORIZON_S)
         for seq in range(2, 25):
             self.clock.advance(0.1)
-            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, 0.34]))
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, 0.30]))
         last_yaw, _, _ = self.device.published[-1]
         self.assertLessEqual(last_yaw, max_lead + 1e-6)
         self.assertAlmostEqual(last_yaw, expected_lead, places=6)
@@ -259,10 +262,10 @@ class HeadServoStreamTest(unittest.TestCase):
         self.device.measured = (0.0, math.radians(19.0))
         self.servo._target = None
         self.clock.advance(0.1)
-        self.send(make_cmd(self.clock, seq=30, values=[0, 0, 0, 0, 0.34, 0.0]))
+        self.send(make_cmd(self.clock, seq=30, values=[0, 0, 0, 0, 0.30, 0.0]))
         for seq in range(31, 45):
             self.clock.advance(0.1)
-            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.34, 0.0]))
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.30, 0.0]))
         _, last_pitch, _ = self.device.published[-1]
         self.assertLessEqual(last_pitch, math.radians(20.0) + 1e-9)
 
@@ -281,29 +284,29 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertLess(low_yaw, math.radians(1.0))
 
         # Tighter configured max_lead_deg still caps high-speed velocity-proportional lead.
-        tight_cfg = {**self.device._cfg["plugins"]["head_servo"], "max_lead_deg": 3.5}
+        tight_cfg = {**self.device._cfg["plugins"]["head_servo"], "max_lead_deg": 3.0}
         tight_servo = HeadServoPlugin(self.device, tight_cfg)
         tight_servo._running = True
         tight_servo._arm()
         tight_servo._inbox = queue.Queue()
-        self.assertGreater(0.34 * head_servo_module.LEAD_HORIZON_S, math.radians(3.5))
+        self.assertGreater(0.30 * head_servo_module.LEAD_HORIZON_S, math.radians(3.0))
         for seq in range(1, 15):
             self.clock.advance(0.1)
             tight_servo._inbox.put(
-                (make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, 0.34]), self.clock.mono())
+                (make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, 0.30]), self.clock.mono())
             )
             tight_servo._step()
         tight_yaw, _, _ = self.device.published[-1]
-        self.assertAlmostEqual(tight_yaw, math.radians(3.5), places=6)
+        self.assertAlmostEqual(tight_yaw, math.radians(3.0), places=6)
 
         # Reversing velocity must drop positive lead immediately instead of holding ahead.
         for seq in range(20, 35):
             self.clock.advance(0.1)
-            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, 0.34]))
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, 0.30]))
         self.assertGreater(self.device.published[-1][0], 0.0)
         for seq in range(35, 50):
             self.clock.advance(0.1)
-            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, -0.34]))
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, -0.30]))
         rev_yaw, _, _ = self.device.published[-1]
         self.assertLess(self.servo._values[5], 0.0)
         self.assertLessEqual(rev_yaw, 0.0)
@@ -316,12 +319,12 @@ class HeadServoStreamTest(unittest.TestCase):
     def test_single_axis_motion_latches_stationary_axis_without_drift(self):
         # Pure yaw command latches pitch at measured 0.0 and ignores subsequent drift.
         self.device.measured = (0.0, 0.0)
-        self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.0, 0.34]))
+        self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.0, 0.30]))
         self.assertAlmostEqual(self.device.published[-1][1], 0.0, places=6)
         for seq, pitch_drift in ((2, 0.01), (3, 0.03), (4, 0.05)):
             self.device.measured = (0.0, pitch_drift)
             self.clock.advance(0.1)
-            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, 0.34]))
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, 0.30]))
             self.assertAlmostEqual(self.device.published[-1][1], 0.0, places=6)
 
         # Dual-axis -> pure yaw transition drops pitch forward lead and latches at current pose.
@@ -346,7 +349,7 @@ class HeadServoStreamTest(unittest.TestCase):
         for seq in range(1, 4):
             if seq > 1:
                 self.clock.advance(0.1)
-            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.34, 0.34]))
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.30, 0.30]))
             wy, wz = self.servo._values[4], self.servo._values[5]
             self.assertAlmostEqual(wy - prev_wy, 0.1, places=6)
             self.assertAlmostEqual(wz - prev_wz, 0.1, places=6)
@@ -367,7 +370,7 @@ class HeadServoStreamTest(unittest.TestCase):
         for seq in range(5, 11):
             if seq > 5:
                 self.clock.advance(0.05)
-            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.34, 0.34]))
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.30, 0.30]))
         elapsed_s = self.clock.mono() - start_t  # 0.25 s -> 3 admitted steps (0.0, 0.1, 0.2 s)
         self.assertAlmostEqual(elapsed_s, 0.25, places=6)
         self.assertAlmostEqual(self.servo._values[4], 0.3, places=6)
@@ -383,7 +386,7 @@ class HeadServoStreamTest(unittest.TestCase):
             {"stamp_ms": 0},
             {"obs_stamp_ms": 0},
             {"obs_stamp_ms": None},
-            {"obs_stamp_ms": int(self.clock.wall() * 1000) - 250},
+            {"obs_stamp_ms": int(self.clock.wall() * 1000) - 350},
             {"stamp_ms": int(self.clock.wall() * 1000) + 120},
             {"ttl_ms": 10000},
             {"schema": "other"},
@@ -861,6 +864,22 @@ class PantherDeviceHeadServoBridgeTest(unittest.TestCase):
                 dev.head_servo_publish(0.13, -0.04, moving=True)
             dev._cache["controllers"] = ({"head_forward_position_controller": "active"}, time.monotonic())
 
+            # Hold publish confirms only when BOTH subscriber is matched AND controller is active.
+            self.assertTrue(dev.head_servo_publish(0.1, -0.05, moving=False))
+            dev._cache["controllers"] = (
+                {"head_forward_position_controller": "inactive"},
+                time.monotonic(),
+            )
+            self.assertFalse(dev.head_servo_publish(0.1, -0.05, moving=False))
+            dev._cache["controllers"] = (
+                {"head_forward_position_controller": "active"},
+                time.monotonic() - 4.0,
+            )
+            self.assertFalse(dev.head_servo_publish(0.1, -0.05, moving=False))
+            dev._cache["controllers"] = (
+                {"head_forward_position_controller": "active"},
+                time.monotonic(),
+            )
             dev._head_pub = NS(get_subscription_count=lambda: 0, publish=lambda msg: sent.append(list(msg.data)))
             with self.assertRaisesRegex(RuntimeError, "subscriber disappeared"):
                 dev.head_servo_publish(0.15, -0.04, moving=True)

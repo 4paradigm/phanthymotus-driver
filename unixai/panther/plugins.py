@@ -373,6 +373,12 @@ def build_plugins(config, namespace, device):
         device._base_servo = servo
         plugins.append(servo)
 
+    if on("loco_relative_move"):
+        from loco_relative_move import LocoRelativeMovePlugin
+        relative_move = LocoRelativeMovePlugin(device, enabled["loco_relative_move"])
+        device._loco_relative_move = relative_move
+        plugins.append(relative_move)
+
     if on("head_servo"):
         from head_servo import HeadServoPlugin
         head_servo = HeadServoPlugin(device, enabled["head_servo"])
