@@ -73,8 +73,11 @@ e-stop present.
 | `cap_reached` after losing the block, stopped at 0.35 m by `vslot_blind_max_m` | 1 | 040525 |
 | `align_timeout` x3 (first fit 35° off, block not seen again) | 1 | 061401 |
 
-- Push-in after `charge_arrive`: 11/11 seated runs, 1.33-3.89 cm, every one
-  ended on `target` with `charge_arrive` held, and every one was followed by a
+- Push-in after `charge_arrive`: 11/11 seated runs, 1.33-3.89 cm measured at
+  the zero command.  The push *target* is capped at 3.5 cm past the first
+  contact; the measured stop point passed the target by at most 0.45 cm
+  (localization updates at ~10 Hz while reversing at 3 cm/s).  Every run ended
+  on `target` with `charge_arrive` held, and every one was followed by a
   `completed` ACP result, i.e. charging current measured with
   `charge_arrive` (`require_charge_confirmation: true`).
 - Blind reverse past the last fresh detection (fused track age ≤ 0.4 s):
@@ -100,10 +103,12 @@ only motion):
 
 Straight-line exit within the known 1.5-3 cm `moveRelative` overshoot, no
 sideways drift beyond 1.3 cm, heading held within 0.5°.
+Manual mode (operator-confirmed): with the chassis in manual mode the home
+card's motion is not executed; the card adds no separate mode gate (see
+HOME_INTERFACE.md).
+
 ### Not run on the robot
 - `auto_redock` (off by default, `auto_redock: false`). Its trigger and
   limits are covered by unit tests only; it starts the same `go_home` path
   recorded above. Enable it only after an on-robot record is added here.
-- Behaviour with the chassis in manual mode. The card has no mode gate of its
-  own (see HOME_INTERFACE.md); motion is left to VMR.
 

@@ -438,9 +438,9 @@ def test_home_refuses_motion_while_another_base_card_moves(home):
     HeliosRelativeMove.share_base(plugin, other)
     plugin.dispatch("register_dock", {"name": "main"})
     other.moving = True
-    with pytest.raises(RuntimeError, match="base_drive is moving"):
+    with pytest.raises(RuntimeError, match="another card is moving"):
         plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
-    with pytest.raises(RuntimeError, match="base_drive is moving"):
+    with pytest.raises(RuntimeError, match="another card is moving"):
         plugin.dispatch("undock", {"confirm_move": True})
     assert fake.charged is None and fake.undocked is None
     other.moving, other._stop_fault = False, {"error": "x"}
@@ -468,7 +468,29 @@ def test_main_links_home_into_base_ownership():
     src = (Path(__file__).parents[1] / "rokae/helios/main.py").read_text()
     assert "base_cards.append(home_card)" in src
     assert "share_base(*base_cards)" in src
-    assert "home_card._base_lock = HeliosRelativeMove._base_lock" in src
+    assert "home_card._base_lock" not in src
+
+
+def test_share_base_gives_every_card_the_one_base_lock(home):
+    """share_base() is the declared link: it sets the lock on every card."""
+    from rokae.helios.relative_move import HeliosRelativeMove
+    plugin, _, _, _ = home
+    other = _BaseCard()
+    HeliosRelativeMove.share_base(plugin, other)
+    assert plugin._base_lock is HeliosRelativeMove._base_lock
+    assert other._base_lock is HeliosRelativeMove._base_lock
+
+
+def test_worker_dock_signature_defaults_equal_calibrated_config():
+    """_vslot_dock's own defaults must be the calibrated values too."""
+    import inspect
+    from rokae.helios.home import _DOCK_OPTS
+    from rokae.helios.home_vmr_worker import Worker
+    params = inspect.signature(Worker._vslot_dock).parameters
+    for name, (kind, default, *key) in _DOCK_OPTS.items():
+        if name not in params:
+            continue        # charge-only options (charge_on_miss, dock_here_wait_s, ...)
+        assert params[name].default == default, (name, params[name].default, default)
 
 
 def test_dock_defaults_equal_calibrated_config():
@@ -1008,7 +1030,7 @@ def test_vslot_dock_slows_down_and_stops_on_arrival():
 
     result = asyncio.run(worker._vslot_dock(
         job, 5.0, max_distance=0.6, fast_speed=0.15, slow_speed=0.05,
-        slow_when_remaining=0.2, tick=0.01))
+        slow_when_remaining=0.2, tick=0.01, align=False))
     assert result["reason"] == "on_dock"
     assert worker.nav.commands  # issued reverse commands
     assert all(s < 0 for s in worker.nav.commands)  # all negative (reverse)
@@ -1057,7 +1079,7 @@ def test_vslot_dock_never_exceeds_cap():
 
     result = asyncio.run(worker._vslot_dock(
         job, 5.0, max_distance=0.1, fast_speed=0.3, slow_speed=0.05,
-        slow_when_remaining=0.2, tick=0.01))
+        slow_when_remaining=0.2, tick=0.01, align=False))
     # The safety invariant: integrated reverse distance never exceeds the cap,
     # and every commanded reverse step is bounded by the per-tick allowance.
     # (With a no-op mock sleep, elapsed ~= 0 so it may end on timeout instead
@@ -1350,7 +1372,8 @@ _FAST = dict(max_distance=0.6, fast_speed=0.3, slow_speed=0.1,
              align_from_m=0.5, align_hold_s=0.05, align_timeout_s=3.0,
              bad_duration_s=0.15, seat_wait_s=0.3, stall_s=0.5,
              backoff_m=0.15, vision_wait_s=0.3, stall_start_s=0.2,
-             settle_s=0.5, align_mode="servo")
+             settle_s=0.5, align_mode="servo",
+             align_lat_tol_m=None, align_ang_tol_deg=None)   # servo: coarse tol
 
 
 def _run_dock(sim, timeout=20.0, vision=True, **kw):
@@ -1564,7 +1587,7 @@ def test_vslot_stops_immediately_when_seated():
     w.nav = Nav()
     w._on_dock = lambda: True  # seated from the first tick
     job = {"cancel": threading.Event()}
-    result = asyncio.run(w._vslot_dock(job, 5.0, max_distance=0.6))
+    result = asyncio.run(w._vslot_dock(job, 5.0, max_distance=0.6, align=False))
     assert result["reason"] == "on_dock"
     assert result["docked"] is True
     assert not any(s < 0 for s in w.nav.steps), "no reverse once seated"

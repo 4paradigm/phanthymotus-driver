@@ -121,7 +121,7 @@ home:
   vslot_charge_task_when_docked: true   # 贴桩后先开继电器，再下发 VMR 充电任务触发充电；其返回码不决定成败，由充电电流确认。实测不下发时 8 次贴桩均无电流
   vslot_dock_here_wait_s: 15     # dock_here 等待识别到桩的最长时间（秒）。实测桩前 0.3-0.9 m 有效拟合约每 0.3-1 s 一帧，视觉进程每约 3.7 s 重启一次清队列；原 5 s 窗口 7 次 dock_here 有 5 次未识别（2026-12-28）
   vslot_push_min_m: 0.012       # 首次 charge_arrive 后至少再压入（米）；实测 charge_arrive 比贴桩基准早 1.2–2.4 cm（弹簧触点）
-  vslot_push_max_m: 0.035       # 首次 charge_arrive 后最多再压入（米），硬上限；顶死（1.5 s 不动）提前停
+  vslot_push_max_m: 0.035       # 首次 charge_arrive 后压入目标点的上限（米）：目标 = min(贴桩点 + vslot_seat_overtravel_m, 起始 + 此值)，到达目标即发零速；定位约 10 Hz 刷新，发零速时实测最多越过目标约 0.5 cm（实测最大 3.89 cm）；顶死（1.5 s 不动）提前停
   vslot_push_speed_mps: 0.03    # 压入速度（米/秒）
   vslot_align_mode: step        # step: 静止测量→VMR 闭环原地转/定距平移→停稳再测；servo: 旧的 20Hz 速度伺服
   vslot_step_lateral_sign: 1    # step 模式横移方向（moveRelative 方向角 +90°=左，实测确认）；首步限 15 cm；定位显示反向移动才判发散停止

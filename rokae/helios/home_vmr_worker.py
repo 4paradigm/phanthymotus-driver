@@ -727,28 +727,28 @@ class Worker:
     async def _vslot_dock(self, job, timeout, max_distance=0.6,
                           fast_speed=0.15, slow_speed=0.05,
                           slow_when_remaining=0.2, tick=0.05,
-                          align=False, k_lat=0.0, k_ang=0.02, k_y=0.8,
-                          y_ref=-0.046, angle_ref=92.8,
+                          align=True, k_lat=0.0, k_ang=0.02, k_y=0.8,
+                          y_ref=-0.0388, angle_ref=92.1,
                           max_yaw_rate=0.20, align_from_m=0.50,
                           max_lateral_speed=0.05, fine_from_m=0.15,
-                          coarse_lat_tol_m=0.02, coarse_ang_tol_deg=2.0,
-                          fine_lat_tol_m=0.01, fine_ang_tol_deg=1.0,
+                          coarse_lat_tol_m=0.015, coarse_ang_tol_deg=1.5,
+                          fine_lat_tol_m=0.008, fine_ang_tol_deg=0.8,
                           lateral_sign=1.0, yaw_sign=1.0,
                           max_attempts=3, backoff_m=0.20,
                           abort_lat_tol_m=0.03, abort_ang_tol_deg=3.0,
                           bad_duration_s=0.5, commit_m=0.06,
                           seat_wait_s=1.5, stall_s=2.0, stall_min_progress_m=0.01,
-                          pre_align=True, align_timeout_s=8.0, align_hold_s=0.3,
+                          pre_align=True, align_timeout_s=60.0, align_hold_s=0.3,
                           align_min_lateral_speed=0.01, align_min_yaw_rate=0.02,
                           diverge_lat_m=0.015, diverge_ang_deg=3.0,
                           require_vision=False, vision_wait_s=1.5,
-                          seat_apex_x=None, seat_overtravel_m=0.02,
+                          seat_apex_x=None, seat_overtravel_m=0.015,
                           odom_disagree_m=0.10, cmd_cap_factor=1.5,
-                          align_lat_tol_m=None, align_ang_tol_deg=None,
-                          decouple=True, vision_max_distance=None,
-                          align_response_s=3.0, max_align_shift_m=0.5,
+                          align_lat_tol_m=0.008, align_ang_tol_deg=1.0,
+                          decouple=True, vision_max_distance=1.5,
+                          align_response_s=3.0, max_align_shift_m=0.6,
                           settle_s=2.5, settle_still_m=0.004, diverge_grace_s=1.5,
-                          align_mode="step", step_lateral_sign=1.0, max_align_steps=6,
+                          align_mode="step", step_lateral_sign=1.0, max_align_steps=8,
                           stall_start_s=3.0, at_seat_m=0.03,
                           step_lat_tol=0.015, step_ang_tol=1.5,
                           push_min_m=0.012, push_max_m=0.035, push_speed=0.03,
@@ -1730,9 +1730,12 @@ class Worker:
         seat (spring contacts) and stopping right there left the contacts
         barely touching: in 8 of 8 seated runs on 2026-12-23 no charging
         current followed.  Keep reversing slowly to the measured seat
-        (``s_goal + seat_overtravel_m``), at least ``push_min_m`` and never
-        more than ``push_max_m`` past the first contact; stop early when the
-        base no longer moves (fully home against the block).
+        (``s_goal + seat_overtravel_m``), at least ``push_min_m``; the target
+        is capped at ``push_max_m`` past the first contact and zero speed is
+        commanded when the measured position reaches it (the stop point can
+        pass the target by one localization update, ~0.5 cm at 3 cm/s).
+        Stop early when the base no longer moves (fully home against the
+        block).
         """
         s0 = update_position()
         goal = track.get("s_goal")
@@ -1861,7 +1864,9 @@ class Worker:
             wait_s = float(wait_s) if _finite(wait_s) else 15.0
             why = await self._wait_dock_visible(
                 job, min(max(1.0, min(wait_s, 60.0)), timeout))
-            if why is not None and not job["cancel"].is_set():
+            if job["cancel"].is_set():
+                raise RuntimeError("charge task cancelled")
+            if why is not None:
                 raise RuntimeError(
                     "dock not recognised behind the base (" + why + "); place the "
                     "base 0.3-0.9 m in front of the dock, rear facing it, keep the "

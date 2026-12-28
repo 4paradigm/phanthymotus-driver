@@ -84,8 +84,11 @@ abort tolerance go on to the insert.
 
 **Seat.**  The first `charge_arrive` closes 1.2-2.4 cm before the calibrated
 seat (spring contacts).  The base keeps reversing slowly to the measured seat
-(`vslot_seat_overtravel_m`), at least `vslot_push_min_m` and at most
-`vslot_push_max_m` past the first contact, and stops early when pressed home.
+(`vslot_seat_overtravel_m`), at least `vslot_push_min_m`, and the push target
+is capped at `vslot_push_max_m` past the first contact; it stops early when
+pressed home.  Zero speed is commanded when the measured position reaches the
+target, so the stop point can pass the target by up to one localization update
+(~0.5 cm at 3 cm/s; 3.89 cm measured against the 3.5 cm target cap).
 Reaching the seat without `charge_arrive` ends the dock with
 `at_seat_no_contact` (pile off or contacts open), with no retry.  When seated,
 the charging relay is switched on and the VMR charge task is issued at the
@@ -120,9 +123,10 @@ that is acceptable.
 (`localization_ok_statuses`, confidence and age limits). The card has **no**
 chassis-mode or motor-enable gate of its own: `motor_enable` reads 0 even in auto
 mode under the idle-guard, so it is not an auto-mode flag, and motion is left to
-VMR (`async_NavigateTo`, speed control, `async_charge_task`). Do not rely on the
-card to keep a base in manual mode still. Charger telemetry is used for charge
-confirmation after motion, not as a navigation precondition.
+VMR (`async_NavigateTo`, speed control, `async_charge_task`). With the chassis
+in manual mode the base does not execute the home card's motion (confirmed on
+the robot). Charger telemetry is used for charge confirmation after motion,
+not as a navigation precondition.
 
 ## Deployment
 

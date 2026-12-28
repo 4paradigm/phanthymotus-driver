@@ -71,7 +71,6 @@ def main():
     base_cards = [relative_move, base_drive]
     if home is not None:
         home_card = HomeCard(home, charger=charger)
-        home_card._base_lock = HeliosRelativeMove._base_lock
         base_cards.append(home_card)
         plugins.append(home_card)
     HeliosRelativeMove.share_base(*base_cards)  # one card drives the base at a time

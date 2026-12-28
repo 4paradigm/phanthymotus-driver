@@ -15,6 +15,7 @@ from common.vendor_runtime import action_schema, tool
 
 from .home_store import DockStore
 from .home_vmr_client import VmrClient, VmrUnavailable
+from .relative_move import HeliosRelativeMove, base_taken
 
 _MAX_GO_HOME_TIMEOUT = 1800
 
@@ -167,7 +168,7 @@ class HomeCard:
         # (HeliosRelativeMove.share_base): one card drives the chassis.
         self._peers = ()
         self._stop_fault = None
-        self._base_lock = threading.Lock()
+        self._base_lock = HeliosRelativeMove._base_lock
 
     def busy(self):
         """True while a go_home/dock_here/undock job holds the base."""
@@ -176,13 +177,10 @@ class HomeCard:
             return self._job is not None
 
     def _claim_base_locked(self):
-        """Under self._lock: refuse when a linked base card is moving."""
-        for card in self._peers:
-            if card.busy():
-                raise RuntimeError(f"{card.PREFIX} is moving or stopping the base; stop it first")
-            if getattr(card, "_stop_fault", None) is not None:
-                raise RuntimeError(f"the last stop of {card.PREFIX} is unconfirmed; "
-                                   "send its stop_move first")
+        """Under the base lock: refuse when another linked base card is moving."""
+        taken = base_taken(self)
+        if taken:
+            raise RuntimeError(taken.get("error") or "another card is moving the base")
 
     def get_tool(self):
         schema = action_schema(
