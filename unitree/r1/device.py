@@ -722,14 +722,15 @@ class SmartMotionPlugin:
     PREFIX = "smart_motion"
 
     def __init__(self, plugin_config: dict, namespace: str, executor,
-                 speaker_plugin=None, loco_plugin=None, loco_servo_plugin=None):
+                 speaker_plugin=None, loco_plugin=None, loco_servo_plugin=None,
+                 relative_move_plugin=None):
         self._speaker = speaker_plugin
         self._loco = loco_plugin
-        # There are two ways the chassis moves, and an interrupt that knows about
-        # only one of them stops the robot in the demo and not in the case that
-        # matters. `loco.stop_move` does nothing about a policy that is still
-        # publishing velocities 10 times a second.
+        # Every path that drives the chassis must be interrupted together:
+        # `loco_servo` (10 Hz stream), `loco_relative_move` (20 Hz closed-loop
+        # worker), and `loco` (explicit velocity command).
         self._loco_servo = loco_servo_plugin
+        self._relative_move = relative_move_plugin
 
     def get_tool(self) -> dict:
         return {
@@ -787,10 +788,13 @@ class SmartMotionPlugin:
                 return self._speaker._node.resume()
             return {"error": "no speaker plugin"}
         elif action == "status":
-            return {
+            status_out = {
                 "speak": self._speaker.dispatch("info", {}) if self._speaker else None,
                 "motion": self._loco.dispatch("info", {}) if self._loco else None,
             }
+            if self._relative_move is not None:
+                status_out["loco_relative_move"] = self._relative_move.dispatch("info", {})
+            return status_out
         return None
 
     def _do_interrupt_speak(self) -> dict | None:
@@ -799,15 +803,20 @@ class SmartMotionPlugin:
         return {"error": "no speaker plugin"}
 
     def _do_interrupt_motion(self) -> dict | None:
-        """Stop both paths to the chassis.
+        """Stop all paths to the chassis.
 
-        The streaming card is paused **first**: pausing it after `stop_move`
-        would leave a window in which its next published command restarts the
-        robot the operator just stopped.
+        Active streaming and closed-loop writers are stopped **before**
+        `loco.stop_move`: stopping them after would leave a window in which a
+        worker's next command restarts the robot the operator just stopped.
         """
         out = {}
         if self._loco_servo:
             out["loco_servo"] = self._loco_servo.dispatch("pause", {})
+        if self._relative_move and (
+            getattr(self._relative_move, "busy", False)
+            or getattr(self._relative_move, "faulted", False)
+        ):
+            out["loco_relative_move"] = self._relative_move.dispatch("stop_move", {})
         if self._loco:
             out["loco"] = self._loco.dispatch("stop_move", {})
         if not out:
@@ -988,6 +997,8 @@ class _LocoStateNode(Node):
         self._burst_size = 0
         self._stamp_ms = 0
         self._stamp_provenance: dict = {}
+        self._listeners: list = []
+        self._listeners_lock = threading.Lock()
 
         # Deferred until the DDS link is up, instead of attempted once in the
         # constructor. The old version caught the failure, logged one warning,
@@ -1086,6 +1097,37 @@ class _LocoStateNode(Node):
                               "机器人在发但我们收不到，或者它确实没在发")
         return out
 
+    def add_listener(self, listener) -> None:
+        """Register an in-process 495 Hz `(vx, vy, yaw_rate, roll, pitch, yaw)` callback."""
+        with self._listeners_lock:
+            if listener not in self._listeners:
+                self._listeners.append(listener)
+
+    def remove_listener(self, listener) -> None:
+        with self._listeners_lock:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+    def _notify_listeners(self, msg) -> None:
+        with self._listeners_lock:
+            listeners = tuple(self._listeners)
+        if not listeners:
+            return
+        try:
+            vel = msg.velocity
+            rpy = msg.imu_state.rpy
+            vx = float(vel[0])
+            vy = float(vel[1])
+            rate = float(msg.yaw_speed)
+            roll, pitch, yaw = float(rpy[0]), float(rpy[1]), float(rpy[2])
+        except Exception:                                      # noqa: BLE001
+            return
+        for fn in listeners:
+            try:
+                fn(vx, vy, rate, roll, pitch, yaw)
+            except Exception as exc:                           # noqa: BLE001
+                self.get_logger().warn(f"odom listener failed: {exc}")
+
     def _on_odom(self, msg) -> None:
         """Every reading is measured; one in fifty is published.
 
@@ -1098,6 +1140,7 @@ class _LocoStateNode(Node):
         neutral choice.
         """
         now = time.monotonic()
+        self._notify_listeners(msg)
         self._accumulate(msg)
         if now - self._last_odom_time < self._ODOM_INTERVAL:
             return
@@ -1233,6 +1276,10 @@ class LocoStatePlugin:
         self._motion_topic = f"/{namespace}/state/odom"
         self._node = _LocoStateNode(self._odom_topic, self._motion_topic)
         executor.add_node(self._node)
+
+    @property
+    def node(self) -> _LocoStateNode:
+        return self._node
 
     def _odom_interface(self) -> dict:
         from common.odom import build_interface
@@ -1394,6 +1441,9 @@ class LocoPlugin:
 
     def is_moving(self) -> bool:
         return self._moving
+
+    def is_fsm_busy(self) -> bool:
+        return self._fsm_busy.locked()
 
     def _preempt_servo(self, reason: str) -> bool:
         """An explicit `loco` action outranks a streaming policy.

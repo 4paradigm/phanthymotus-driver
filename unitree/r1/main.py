@@ -75,6 +75,8 @@ class R1DeviceBundle:
                  audio_client,
                  loco_client):
         self._plugins: list = []
+        self._loco_servo_plugin = None
+        self._point_card = None
         plugins_cfg = cfg.get("plugins", {})
 
         if plugins_cfg.get("mic", {}).get("enabled", False):
@@ -98,8 +100,9 @@ class R1DeviceBundle:
             print("[bundle] LedPlugin loaded")
 
         if plugins_cfg.get("loco", {}).get("enabled", False):
-            from device import LocoStatePlugin, LocoPlugin
-            self._plugins.append(LocoStatePlugin(plugins_cfg["loco"], namespace, executor))
+            from device import LocoStatePlugin, LocoPlugin, _loco_acp_notify
+            loco_state = LocoStatePlugin(plugins_cfg["loco"], namespace, executor)
+            self._plugins.append(loco_state)
             loco = LocoPlugin(plugins_cfg["loco"], namespace, executor, loco_client)
             self._plugins.append(loco)
             print("[bundle] LocoStatePlugin + LocoPlugin loaded")
@@ -111,11 +114,76 @@ class R1DeviceBundle:
             # ways this robot can be moving.
             if plugins_cfg.get("loco_servo", {}).get("enabled", False):
                 from loco_servo import LocoServoPlugin
-                self._plugins.append(LocoServoPlugin(
+                servo_plugin = LocoServoPlugin(
                     plugins_cfg["loco_servo"], namespace, executor, loco_client,
                     loco_plugin=loco,
-                ))
+                )
+                self._loco_servo_plugin = servo_plugin
+                self._plugins.append(servo_plugin)
                 print("[bundle] LocoServoPlugin loaded")
+
+            if plugins_cfg.get("loco_relative_move", {}).get("enabled", False):
+                from loco_relative_move import (
+                    COMMAND_LEASE_S,
+                    LocoRelativeMovePlugin,
+                    R1RelativeBackend,
+                    STANDING_FSM,
+                )
+                from relative_feedback import R1PoseFeedback
+
+                rel_cfg = plugins_cfg.get("loco_relative_move", {}) or {}
+                safety_cfg = rel_cfg.get("safety", {}) or {}
+                feedback = R1PoseFeedback(
+                    timeout=safety_cfg.get("feedback_timeout_s", 0.5),
+                    velocity_scale=rel_cfg.get("velocity_scale", 1.0),
+                )
+                loco_state.node.add_listener(feedback.update_sample)
+
+                def close_relative_feedback():
+                    loco_state.node.remove_listener(feedback.update_sample)
+
+                def relative_base_available():
+                    moving = bool(loco.is_moving())
+                    fsm_busy = bool(loco.is_fsm_busy())
+                    return {
+                        "available": not moving and not fsm_busy,
+                        "loco_moving": moving,
+                        "fsm_sequence_running": fsm_busy,
+                    }
+
+                def relative_locomotion_admission():
+                    code, fsm_id = loco_client.GetFsmId()
+                    admitted = code == 0 and fsm_id == STANDING_FSM
+                    return {
+                        "admitted": admitted,
+                        "code": code,
+                        "fsm_id": fsm_id,
+                        "required_fsm_id": STANDING_FSM,
+                        "source": "GetFsmId",
+                    }
+
+                backend = R1RelativeBackend(
+                    loco_client,
+                    feedback,
+                    close=close_relative_feedback,
+                    command_duration=rel_cfg.get("command_lease_s", COMMAND_LEASE_S),
+                )
+                self._point_card = LocoRelativeMovePlugin(
+                    rel_cfg,
+                    backend,
+                    _loco_acp_notify,
+                    can_start=relative_base_available,
+                    admission=relative_locomotion_admission,
+                )
+                self._point_card.enable_http_response_gate(True)
+                if self._loco_servo_plugin is not None:
+                    self._point_card.set_loco_servo(self._loco_servo_plugin)
+                    if hasattr(self._loco_servo_plugin, "attach_relative_move"):
+                        self._loco_servo_plugin.attach_relative_move(self._point_card)
+                self._plugins.append(self._point_card)
+                print("[bundle] LocoRelativeMovePlugin loaded (495Hz body-velocity + IMU yaw closed-loop)")
+        elif plugins_cfg.get("loco_relative_move", {}).get("enabled", False):
+            raise ValueError("loco_relative_move requires the loco_state publisher (enable loco)")
 
         if plugins_cfg.get("state", {}).get("enabled", False):
             from device import StatePlugin
@@ -147,16 +215,19 @@ class R1DeviceBundle:
             from device import SmartMotionPlugin
             speaker_plugin = next((p for p in self._plugins if getattr(p, 'PREFIX', '') == 'speaker'), None)
             loco_plugin = next((p for p in self._plugins if getattr(p, 'PREFIX', '') == 'loco'), None)
-            servo_plugin = next((p for p in self._plugins if getattr(p, 'PREFIX', '') == 'locoservo'), None)
+            servo_plugin = self._loco_servo_plugin
+            rel_plugin = self._point_card
             self._plugins.append(SmartMotionPlugin(
                 plugins_cfg.get("smart_motion", {}), namespace, executor,
                 speaker_plugin=speaker_plugin,
                 loco_plugin=loco_plugin,
                 loco_servo_plugin=servo_plugin,
+                relative_move_plugin=rel_plugin,
             ))
             print(f"[bundle] SmartMotionPlugin loaded (speaker={'yes' if speaker_plugin else 'no'}, "
                   f"loco={'yes' if loco_plugin else 'no'}, "
-                  f"loco_servo={'yes' if servo_plugin else 'no'})")
+                  f"loco_servo={'yes' if servo_plugin else 'no'}, "
+                  f"loco_relative_move={'yes' if rel_plugin else 'no'})")
 
     def start_all(self) -> None:
         for i, p in enumerate(self._plugins):
@@ -169,9 +240,26 @@ class R1DeviceBundle:
         print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
 
     def stop_all(self) -> None:
-        for p in self._plugins:
+        # Stop active closed-loop and streaming chassis controllers first so
+        # LocoStatePlugin feedback stays alive while stop confirmation runs.
+        priority = [
+            p for p in self._plugins
+            if getattr(p, "PREFIX", "") in ("loco_relative_move", "locoservo")
+        ]
+        remaining = [p for p in self._plugins if p not in priority]
+        for p in priority + remaining:
             p.stop()
         print("[bundle] All plugins stopped")
+
+    def action_response_sent(self, action_id: str) -> None:
+        """Notify async cards that the MCP HTTP response carrying `action_id` has flushed."""
+        for p in self._plugins:
+            response_sent = getattr(p, "response_sent", None)
+            if callable(response_sent):
+                try:
+                    response_sent(action_id)
+                except Exception as exc:
+                    print(f"[bundle] {type(p).__name__} response_sent failed: {exc}", flush=True)
 
     def get_all_tools(self) -> list:
         tools = []
@@ -191,7 +279,26 @@ class R1DeviceBundle:
                         return p.dispatch(tool_name, args)
                     action = args.pop("action", tool_name)
                     args['_tool_name'] = tool_name
-                    result = p.dispatch(action, args)
+                    point = getattr(self, "_point_card", None)
+                    resource = tool_def.get("inputSchema", {}).get("x-resource")
+                    is_base = (
+                        resource == "base"
+                        or (isinstance(resource, list) and "base" in resource)
+                        or tool_name in ("loco", "switch_mode", "loco_servo")
+                    )
+                    interrupts_motion = (
+                        tool_name == "smart_motion"
+                        and action in ("interrupt_motion", "interrupt_all")
+                    )
+                    if (
+                        point is not None
+                        and tool_name != "loco_relative_move"
+                        and (is_base or interrupts_motion)
+                        and tool_def["type"] == "actuator"
+                    ):
+                        result = point.dispatch_base(p, action, args)
+                    else:
+                        result = p.dispatch(action, args)
                     # A plugin that only knows its own verbs declines these
                     # rather than failing at them — see common/lifecycle.py.
                     if action in _lifecycle.LIFECYCLE_ACTIONS and _lifecycle.is_declined(result):
@@ -305,7 +412,13 @@ def make_handler():
                     if result is None:
                         err(-32601, f"Unknown tool: {name}")
                     else:
-                        ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        try:
+                            ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        finally:
+                            action_id = result.get("action_id") if isinstance(result, dict) else None
+                            notify_sent = getattr(_bundle, "action_response_sent", None)
+                            if isinstance(action_id, str) and action_id and callable(notify_sent):
+                                notify_sent(action_id)
                 else:
                     err(-32601, f"Method not found: {method}")
             except Exception as e:

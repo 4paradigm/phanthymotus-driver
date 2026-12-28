@@ -31,6 +31,19 @@ plugins:
     # descriptor would make the sink refuse the whole command and the robot
     # would not turn either. info() reports it and counts what it suppressed.
     rotate_only: false
+  # 底盘闭环相对位移与精确转向卡片：使用 495Hz 体坐标系速度梯形积分 + IMU 解缠绕航向反馈
+  # （不依赖 R1 上失真的 rt/odommodestate.position），适配 R1 站立起步行走死区
+  # （平移 0.4 m/s、旋转 1.0 rad/s），并与 loco / loco_servo / smart_motion 双向仲裁。
+  loco_relative_move:
+    enabled: true
+    translation_speed: 0.5
+    min_translation_speed: 0.4
+    rotation_speed: 1.2
+    min_rotation_speed: 1.0
+    command_lease_s: 1.0
+    stop_lead_s: 0.0
+    velocity_scale: 1.0
+    diagnostics_dir: /opt/phanthy-motus/data/relative_motion
   state:
     enabled: true
   asr:

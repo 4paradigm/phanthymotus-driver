@@ -244,6 +244,7 @@ class LocoServoPlugin:
         self._executor = executor
         self._client = loco_client
         self._loco = loco_plugin
+        self._relative_move = None
         config = plugin_config or {}
 
         self._expected_hz = float(config.get("expected_hz", DEFAULT_EXPECTED_HZ))
@@ -314,6 +315,10 @@ class LocoServoPlugin:
         if loco_plugin is not None and hasattr(loco_plugin, "attach_servo"):
             # Lets `loco.move` pause this card before it touches the chassis.
             loco_plugin.attach_servo(self)
+
+    def attach_relative_move(self, relative_move) -> None:
+        """Register `loco_relative_move` so this stream will not start over an active point task."""
+        self._relative_move = relative_move
 
     # ── tool ─────────────────────────────────────────────────────────────────
 
@@ -618,11 +623,17 @@ class LocoServoPlugin:
     # ── arbitration with the call-shaped card ────────────────────────────────
 
     def _chassis_conflict(self) -> str:
-        """Refuse to start while `loco` is driving the same chassis.
+        """Refuse to start while `loco` or `loco_relative_move` is driving the chassis.
 
         Starting anyway produces two sources writing velocities at different rates,
         which reads on the robot as a stutter and in the logs as nothing at all.
         """
+        if self._relative_move is not None and (
+            getattr(self._relative_move, "busy", False)
+            or getattr(self._relative_move, "faulted", False)
+        ):
+            return ("loco_relative_move 卡片正在占用底盘（运动中或停车未确认）—— "
+                    "请先等待完成或调用 loco_relative_move 的 stop_move。")
         if self._loco is None or not getattr(self._loco, "is_moving", None):
             return ""
         if self._loco.is_moving():
