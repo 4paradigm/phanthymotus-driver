@@ -4987,6 +4987,18 @@ class WaistPlugin:
 # HandPlugin (actuator)
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _inspire_hand_command(angles: list):
+    """Inspire hand target from percentages (0=open, 100=closed) in HandPlugin._FINGER_NAMES order.
+
+    The hardware maps position 1.0 to open and 0.0 to closed, so invert.
+    """
+    from sensor_msgs.msg import JointState
+    msg = JointState()
+    msg.name = [str(i + 1) for i in range(6)]
+    msg.position = [(100 - a) / 100.0 for a in angles]
+    return msg
+
+
 class HandPlugin:
     """Inspire 灵巧手控制.
 
@@ -5168,11 +5180,6 @@ class HandPlugin:
         if not self._left_pub or not self._right_pub:
             return {"error": "publishers not initialized"}
         try:
-            from sensor_msgs.msg import JointState
-            # Angles are in percentage (0=open, 100=closed).
-            # Hardware maps position 1.0 → open, 0.0 → closed, so invert.
-            positions = [(100 - a) / 100.0 for a in angles]
-
             pubs = []
             if side in ("left", "both"):
                 pubs.append(self._left_pub)
@@ -5180,10 +5187,7 @@ class HandPlugin:
                 pubs.append(self._right_pub)
 
             for pub in pubs:
-                msg = JointState()
-                msg.name = [str(i + 1) for i in range(6)]
-                msg.position = positions
-                pub.publish(msg)
+                pub.publish(_inspire_hand_command(angles))
 
             return {"state": "moving", "side": side, "angles": angles}
         except Exception as e:

@@ -339,11 +339,8 @@ def test_thread_pool_env_pinned_before_imports_and_in_container_specs():
     assert got_override["OMP_NUM_THREADS"] == "1"
     assert got_override["OPENCV_FOR_THREADS_NUM"] == "1"
 
-    # 2. Dockerfile and deploy/service.yml also pin them for every child process.
-    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-    for var in required:
-        assert f"ENV {var}=1" in dockerfile
-
+    # 2. deploy/service.yml also pins them for the container runtime (avoiding a
+    # redundant third copy in Dockerfile since main.py covers non-container runs).
     service_txt = (ROOT / "deploy" / "service.yml").read_text(encoding="utf-8")
     service = yaml.safe_load(service_txt)
     if isinstance(service, dict) and "tianyi2" in service:
