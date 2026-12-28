@@ -44,7 +44,26 @@ class TestNavigationCharge(unittest.TestCase):
         self.card.observe(SimpleNamespace(data=[slot]))
 
     def start(self, **kw):
-        return self.card.dispatch("start", {**self.goal, **kw})
+        return self.card.dispatch("navigate_to_dock", {**self.goal, **kw})
+
+    def test_canvas_lifecycle_ignores_confirmed_persisted_goal(self):
+        from common.vendor_runtime import DriverBundle
+        bundle = DriverBundle([self.card])
+        actions = bundle.get_all_tools()[0]["inputSchema"]["properties"]["action"]["enum"]
+        self.assertNotIn("start", actions)
+        self.assertIn("navigate_to_dock", actions)
+        self.assertEqual(actions[0], "status")
+        for args in ({}, self.goal, {**self.goal, "confirm_navigation": False}):
+            result = bundle.dispatch("navigation_charge", {"action": "start", **args})
+            self.assertEqual(result["state"], "ready")
+            self.assertEqual(result["phase"], "idle")
+            self.assertFalse(result["busy"])
+            self.assertEqual(result["attempt"], 0)
+        self.assertFalse(self.calls)
+        self.nodes.native.report.assert_not_called()
+        result = bundle.dispatch("navigation_charge", {"action": "navigate_to_dock", **self.goal})
+        self.assertEqual(result["phase"], "navigating")
+        self.assertEqual(self.calls[-1][2]["PointInfo"], 3)
 
     def test_evidence(self):
         self.sample(100)

@@ -61,10 +61,10 @@ class NavigationCharge:
                              ("timeout", 5, 1800), ("retries", 0, 3)):
             fields[k] = {"type": "integer", "minimum": low, "maximum": high}
         return tool("navigation_charge", "actuator", "M20 Pro autonomous docking",
-                    action_schema({"start": (list(fields)+["confirm_navigation"], "Navigate to surveyed charge point with onsite confirmation"),
+                    action_schema({"status": ([], "Read phase and evidence ages"),
+                                   "navigate_to_dock": (list(fields)+["confirm_navigation"], "Navigate to surveyed charge point with onsite confirmation"),
                                    "cancel": ([], "Cancel navigation then exit dock if needed"),
-                                   "reset": (["confirm"], "Force charging reset"),
-                                   "status": ([], "Read phase and evidence ages")},
+                                   "reset": (["confirm"], "Force charging reset")},
                                   {**fields, "confirm": {"type": "boolean"},
                                    "confirm_navigation": {"type": "boolean"}}),
                     topic_out=[{"topic": self.topic, "format": "data/json"}])
@@ -275,7 +275,9 @@ class NavigationCharge:
 
     def dispatch(self, action, args):
         with self.lock:
-            if action == "info" or (action == "start" and not (args.keys() - {"_tool_name"})):
+            # Canvas lifecycle start may include stored business parameters.
+            # It must never submit a navigation goal, even if confirmed.
+            if action in ("info", "start"):
                 return {"state": "ready", **self.status()}
             if action == "stop":
                 return {"state": "idle" if not self.busy else "busy", **self.status()}
@@ -301,7 +303,7 @@ class NavigationCharge:
                 self.estop.clear()
                 self.submitted_at = self.clock()
                 self.phase = "reset_request"
-            elif action == "start":
+            elif action == "navigate_to_dock":
                 if self.busy or self.nodes._motion_command or self.nodes._active_motion:
                     raise RuntimeError("chassis busy")
                 if type(self.sign) is not int or self.sign not in (-1, 1):

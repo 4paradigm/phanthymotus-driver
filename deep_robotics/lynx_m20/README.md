@@ -110,7 +110,8 @@ test area, local supervision and emergency stop. Enable navigation_charge and
 set current_sign after calibration. This Card submits a map charging point
 through the native navigation task, not a standalone reflector-relative command.
 
-The start action requires confirm_navigation=true from the onsite operator,
+Canvas lifecycle `start` acknowledges readiness only, even with saved goal parameters.
+The explicit `navigate_to_dock` action requires confirm_navigation=true from the onsite operator,
 x/y/yaw, and accepts optional z, map_id, gait, speed, timeout and
 retries. Fresh LocationStatus must indicate valid map localization and the
 navigation/charge controller must be idle. Only explicit native rejection may
