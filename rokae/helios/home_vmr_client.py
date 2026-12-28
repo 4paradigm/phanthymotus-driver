@@ -141,8 +141,6 @@ class VmrClient:
             return
         if code != 75:      # 75 = planned restart to flush the SDK queue
             print(f"[home] dock vision exited (code {code}); restarting", flush=True)
-        else:
-            self._vision_restarts = getattr(self, "_vision_restarts", 0) + 1
         with self._lock:
             if self._vision_process is proc:
                 self._vision_process = None

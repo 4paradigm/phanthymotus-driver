@@ -656,7 +656,7 @@ class Worker:
             except Exception:
                 fused = None
             if fused is not None:
-                return {k: fused[k] for k in ("apex_x", "apex_y", "bis")}
+                return {k: fused[k] for k in ("apex_x", "apex_y", "bis", "age_s")}
         return self._direct_dock_features(raw, max_age_s)
 
     def _direct_dock_features(self, d, max_age_s=0.4, max_lag_s=0.5):
@@ -837,6 +837,7 @@ class Worker:
         # calibrated and vision is on; otherwise the blind cap applies.
         vision_range = bool(align and seat_apex_x is not None)
         blind_max_m = max(0.05, float(blind_max_m))
+        fresh_det_s = 0.4   # same freshness as the direct fit (max_age_s)
         # A still base may legitimately report a bit-identical pose until the
         # chassis starts (up to ~2 s): only call the pose frozen after the
         # stall detector would have fired.
@@ -1063,7 +1064,11 @@ class Worker:
             if not vision_range or feats is None:
                 return
             track["s_goal"] = track["s"] + (seat_apex_x - feats["apex_x"])
-            track["s_fix"] = track["s"]
+            # The blind cap counts from the last FRESH detection: a fused
+            # track held through an occlusion (up to hold_s) is not "seen".
+            age = feats.get("age_s")
+            if age is None or age <= fresh_det_s:
+                track["s_fix"] = track["s"]
 
         def travel_limit():
             if vision_range and track["s_goal"] is not None:
@@ -1343,9 +1348,22 @@ class Worker:
             except Exception:
                 release_confirmed = False
         if not (stop_confirmed and release_confirmed):
-            raise RuntimeError(
-                "VMR V-slot reverse stop not confirmed "
-                f"(zero={stop_confirmed}, release={release_confirmed})")
+            # Keep the evidence of the failure that matters most.
+            error = ("VMR V-slot reverse stop not confirmed "
+                     f"(zero={stop_confirmed}, release={release_confirmed})")
+            runlog.write(ev="end", state="stop_unconfirmed", reason=error,
+                         attempts=attempts, distance_m=round(track["s"], 3),
+                         commanded_m=round(track["s_cmd"], 3), history=history)
+            runlog.close()
+            self._runlog = None
+            try:
+                _atomic_json(trace_path + ".last", {
+                    "state": "stop_unconfirmed", "reason": error, "attempts": attempts,
+                    "distance_m": round(track["s"], 3), "trace_file": runlog.path,
+                    "history": history})
+            except (OSError, ValueError):
+                pass
+            raise RuntimeError(error)
         update_position()
         result = {"state": "docked" if docked else "not_docked",
                   "docked": docked,
@@ -1835,6 +1853,19 @@ class Worker:
         # deadline in card.py is sized for exactly this one budget).
         deadline = time.monotonic() + timeout
         coarse = None
+        if not navigate and dock_method == "vslot" and (dock_opts or {}).get("align"):
+            # dock_here: the base was put near the dock by hand.  Only
+            # proceed when the dock is actually recognised behind it
+            # (independent of navigate_approach).
+            wait_s = (dock_opts or {}).get("dock_here_wait_s", 15.0)
+            wait_s = float(wait_s) if _finite(wait_s) else 15.0
+            why = await self._wait_dock_visible(
+                job, min(max(1.0, min(wait_s, 60.0)), timeout))
+            if why is not None and not job["cancel"].is_set():
+                raise RuntimeError(
+                    "dock not recognised behind the base (" + why + "); place the "
+                    "base 0.3-0.9 m in front of the dock, rear facing it, keep the "
+                    "area behind it clear, and retry")
         if approach and self.nav is not None:
             if navigate:
                 # Stage in front of the dock (the base faces away from it), so
@@ -1850,18 +1881,6 @@ class Worker:
                         theta=pose.theta)
                 await self._navigate_async(job, target,
                                            max(0.1, deadline - time.monotonic()))
-            elif dock_method == "vslot" and (dock_opts or {}).get("align"):
-                # dock_here: the base was put near the dock by hand.  Only
-                # proceed when the dock is actually recognised behind it.
-                wait_s = (dock_opts or {}).get("dock_here_wait_s", 15.0)
-                wait_s = float(wait_s) if _finite(wait_s) else 15.0
-                why = await self._wait_dock_visible(
-                    job, min(max(1.0, min(wait_s, 60.0)), timeout))
-                if why is not None and not job["cancel"].is_set():
-                    raise RuntimeError(
-                        "dock not recognised behind the base (" + why + "); place the "
-                        "base 0.3-0.9 m in front of the dock, rear facing it, keep the "
-                        "area behind it clear, and retry")
             if job["cancel"].is_set():
                 raise RuntimeError("charge task cancelled")
             coarse_budget = deadline - time.monotonic()

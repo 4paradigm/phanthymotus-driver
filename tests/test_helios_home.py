@@ -47,7 +47,6 @@ class FakeCharger:
         self.state = {
             "available": True,
             "state": "idle",
-            "motor_enable": "1",
             "charge_confirmed": True,
         }
 
@@ -265,14 +264,15 @@ def test_go_home_not_blocked_by_stale_charger_telemetry(home):
     assert fake.charged is not None
 
 
-def test_go_home_not_blocked_by_motor_enable_zero(home):
-    """motor_enable=0 also occurs in auto mode (idle-guard); must not block."""
-    plugin, fake, _, _ = home
-    plugin.dispatch("register_dock", {"name": "main"})
-    plugin.charger.state["motor_enable"] = "0"
-    result = plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
-    assert result["state"] == "running"  # VMR owns motor enablement
-    assert fake.charged is not None
+def test_charger_reading_carries_no_motor_enable(home):
+    """motor_enable=0 also occurs in auto mode (idle-guard): it is not parsed,
+    so it cannot gate motion."""
+    from rokae.helios import charger
+    from rokae.helios.chassis_battery_pb2 import UiDatagram
+    import json
+    message = UiDatagram()
+    message.robot_base.data_pool = json.dumps({"battery/current": "1", "motor_enable": "0"})
+    assert "motor_enable" not in charger.parse_frame(message.SerializeToString())
 
 
 def test_register_dock_requires_fresh_pose(home):
@@ -342,11 +342,9 @@ def test_go_home_rejects_low_confidence(home):
     assert fake.charged is None
 
 
-def test_undock_not_blocked_by_motor_enable_zero(home):
-    """Undock must not gate on motor_enable (0 is normal in auto idle)."""
+def test_undock_starts_with_confirm(home):
     plugin, fake, _, _ = home
     plugin.dispatch("register_dock", {"name": "main"})
-    plugin.charger.state["motor_enable"] = "0"
     result = plugin.dispatch("undock", {"confirm_move": True})
     assert result["state"] == "running"
     assert fake.undocked is not None
@@ -419,6 +417,112 @@ def test_deliver_refuses_http_core_url(monkeypatch):
     plugin = HomeCard({"db_path": tempfile.mktemp()}, notify=None, charger=None)
     plugin._deliver("act-1", "completed", {})  # must return without sending
     assert called == []
+
+
+class _BaseCard:
+    PREFIX = "base_drive"
+
+    def __init__(self):
+        self.moving = False
+        self._stop_fault = None
+
+    def busy(self):
+        return self.moving
+
+
+def test_home_refuses_motion_while_another_base_card_moves(home):
+    """One card drives the chassis: home joins HeliosRelativeMove.share_base."""
+    from rokae.helios.relative_move import HeliosRelativeMove
+    plugin, fake, _, _ = home
+    other = _BaseCard()
+    HeliosRelativeMove.share_base(plugin, other)
+    plugin.dispatch("register_dock", {"name": "main"})
+    other.moving = True
+    with pytest.raises(RuntimeError, match="base_drive is moving"):
+        plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    with pytest.raises(RuntimeError, match="base_drive is moving"):
+        plugin.dispatch("undock", {"confirm_move": True})
+    assert fake.charged is None and fake.undocked is None
+    other.moving, other._stop_fault = False, {"error": "x"}
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        plugin.dispatch("dock_here", {"name": "main", "confirm_move": True})
+
+
+def test_base_cards_refuse_while_home_holds_the_base(home):
+    from rokae.helios.relative_move import HeliosRelativeMove
+    plugin, fake, _, _ = home
+    relative = HeliosRelativeMove({}, popen=lambda *a, **k: None, notify=lambda *a, **k: None)
+    HeliosRelativeMove.share_base(relative, plugin)
+    plugin.dispatch("register_dock", {"name": "main"})
+    blocking = BlockingJob()
+    fake.job = blocking
+    plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert blocking.entered.wait(3)
+    assert plugin.busy() is True
+    with HeliosRelativeMove._base_lock:
+        assert "another card" in relative._base_taken()["error"]
+    blocking.release.set()
+
+
+def test_main_links_home_into_base_ownership():
+    src = (Path(__file__).parents[1] / "rokae/helios/main.py").read_text()
+    assert "base_cards.append(home_card)" in src
+    assert "share_base(*base_cards)" in src
+    assert "home_card._base_lock = HeliosRelativeMove._base_lock" in src
+
+
+def test_dock_defaults_equal_calibrated_config():
+    """No second, drifting copy of the calibrated values."""
+    import yaml
+    from rokae.helios.home import _DOCK_OPTS
+    cfg = yaml.safe_load((Path(__file__).parents[1] / "rokae/helios/config.yaml")
+                         .read_text())["home"]
+    for name, (kind, default, *key) in _DOCK_OPTS.items():
+        k = key[0] if key else f"vslot_{name}"
+        assert k in cfg, k
+        assert kind(cfg[k]) == default, (k, cfg[k], default)
+    assert cfg["nav_standoff_m"] == 0.45 and cfg["charging_current_negative"] is True
+
+
+def test_unconfirmed_stop_keeps_the_trace(tmp_path):
+    sim = SimBase()
+
+    async def fail_close():
+        return False
+    sim.async_close_third_speed_ctrl = fail_close
+    w = _sim_worker(sim)
+    w.trace_dir = str(tmp_path)
+    w.vision_state_path = str(tmp_path / "v.json")
+    job = {"cancel": threading.Event()}
+    with pytest.raises(RuntimeError, match="stop not confirmed"):
+        asyncio.run(w._vslot_dock(job, 20.0, **_FAST))
+    assert w._runlog is None
+    import json
+    trace = next(tmp_path.glob("dock-*.jsonl")).read_text().splitlines()
+    assert json.loads(trace[-1])["state"] == "stop_unconfirmed"
+    assert json.loads((tmp_path / "v.json.trace.last").read_text())["state"] == "stop_unconfirmed"
+
+
+def test_held_fused_track_does_not_refresh_the_blind_cap():
+    """A fused estimate held through occlusion (age > 0.4 s) is not 'seen'."""
+    class HeldFusion(SimBase):
+        def features(self):
+            f = super().features()
+            f["age_s"] = 0.0 if self.x >= 2.05 else 2.5   # held after 0.15 m
+            return f
+    sim = HeldFusion(x=2.2, seat_x=0.75)
+    start = sim.x
+    r = _run_dock(sim, max_attempts=1, blind_max_m=0.35, seat_apex_x=-0.75,
+                  vision_max_distance=1.5, seat_overtravel_m=0.02)
+    assert r["docked"] is False
+    assert start - sim.min_x <= 0.15 + 0.35 + 0.03
+
+
+def test_dock_here_checks_the_dock_even_without_navigate_approach():
+    src = (Path(__file__).parents[1] / "rokae/helios/home_vmr_worker.py").read_text()
+    i = src.index("async def _charge_async")
+    body = src[i:src.index("if approach and self.nav is not None", i)]
+    assert "_wait_dock_visible" in body
 
 
 def test_relay_and_undock_rejected_while_go_home_active(home):
@@ -507,7 +611,8 @@ def test_charger_frame_accepts_numeric_strings_and_marks_docked():
         def snapshot(self):
             return self.state
     view = View()
-    reader = charger.ChargerReader({"charging_current_min_ma": 500}, client=view)
+    reader = charger.ChargerReader({"charging_current_min_ma": 500,
+                                    "charging_current_negative": False}, client=view)
     status = reader.snapshot()
     assert status["available"] is True
     assert status["charging"] is False

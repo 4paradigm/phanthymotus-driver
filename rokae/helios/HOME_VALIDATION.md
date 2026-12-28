@@ -55,3 +55,55 @@ Blind reverse after losing the V block (30 traces, 2026-12-23): in seated runs
 the base reversed at most 0.19 m past the last live fused fit →
 `vslot_blind_max_m: 0.35` caps reverse past the last fit; it does not bind in
 any seated run.
+
+## 2026-12-28 — merged Helios container
+
+Same robot and pile, map `shanghai1224ex_topotest_topotest`. The home card ran
+inside `embodied-rokae-helios` (images `release.261228.6feb2ac` 04:03-05:16
+and `release.261228.0eccc64` 06:08-06:20, UTC). Actions were started from the
+canvas; each result is the ACP completion recorded by Agent Core, and each
+dock has its trace (`dock-20261228-<time>.jsonl`). Operator with a physical
+e-stop present.
+
+### go_home / dock_here (16 docks)
+| Result | Runs | Traces |
+|---|---|---|
+| seated, `completed` | 11 | 040312, 040715, 042601, 051155, 051410, 051608, 060849, 061043, 061148, 061717, 061853 |
+| `align_too_far` (dock moved ~0.65 m sideways by hand; vision followed it and the 0.6 m shift cap stopped the base) | 3 | 042709, 042820, 050949 |
+| `cap_reached` after losing the block, stopped at 0.35 m by `vslot_blind_max_m` | 1 | 040525 |
+| `align_timeout` x3 (first fit 35° off, block not seen again) | 1 | 061401 |
+
+- Push-in after `charge_arrive`: 11/11 seated runs, 1.33-3.89 cm, every one
+  ended on `target` with `charge_arrive` held, and every one was followed by a
+  `completed` ACP result, i.e. charging current measured with
+  `charge_arrive` (`require_charge_confirmation: true`).
+- Blind reverse past the last fresh detection (fused track age ≤ 0.4 s):
+  at most 0.24 m over all 23 seated runs of 12-23 and 12-28 →
+  `vslot_blind_max_m 0.35` does not bind on a seated run.
+- `dock_here` (05:13-05:16, image `6feb2ac`, fixed 5 s wait): 5 of 7 calls
+  failed with "dock not recognised" right after `undock`; the other 2 seated.
+  Rear fits arrive only every ~0.3-1 s at that range and perception restarts
+  every ~3.7 s, so the wait is now `vslot_dock_here_wait_s: 15`.
+
+### undock (9 runs)
+`rokae_undock` completed 9/9 (04:05, 04:25, 04:26, 05:13, 05:15, 06:10,
+06:11, 06:12, 06:18). Relay off first, then `moveRelative` straight away from
+the dock. Displacement from the seated pose (end of a dock trace) to the start
+of the next dock trace, for the pairs where that next trace began 0-2 s after
+the next action was called (no navigation in between, so the undock is the
+only motion):
+
+| From → to | Forward | Lateral | Yaw |
+|---|---|---|---|
+| 061043 → 061148 | 1.031 m | −0.013 m | 0.2° |
+| 061717 → 061853 | 1.016 m | −0.008 m | −0.1° |
+
+Straight-line exit within the known 1.5-3 cm `moveRelative` overshoot, no
+sideways drift beyond 1.3 cm, heading held within 0.5°.
+### Not run on the robot
+- `auto_redock` (off by default, `auto_redock: false`). Its trigger and
+  limits are covered by unit tests only; it starts the same `go_home` path
+  recorded above. Enable it only after an on-robot record is added here.
+- Behaviour with the chassis in manual mode. The card has no mode gate of its
+  own (see HOME_INTERFACE.md); motion is left to VMR.
+

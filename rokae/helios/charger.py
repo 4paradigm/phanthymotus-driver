@@ -65,9 +65,6 @@ def parse_frame(raw):
         "charge_arrive": arrive,
         "on_dock": bool(on_dock),
         "soc_pct": _pack_soc(pool.get("multi_battery_info")),
-        "battery_charge_count": _number(pool.get("battery/charge_num"), "charge count"),
-        "loc_status": pool.get("loc_status"),
-        "motor_enable": pool.get("motor_enable"),
     }
 
 
@@ -77,7 +74,7 @@ class ChargerReader:
 
     def __init__(self, config, client):
         self.charging_current_min_ma = float(config.get("charging_current_min_ma", 500))
-        self.current_is_negative = bool(config.get("charging_current_negative", False))
+        self.current_is_negative = bool(config.get("charging_current_negative", True))
         self.require_on_dock = bool(config.get("require_on_dock", True))
         self.client = client
 
@@ -99,13 +96,11 @@ class ChargerReader:
         current_value = current * (-1 if self.current_is_negative else 1) if current is not None else None
         charging = current_value is not None and current_value >= self.charging_current_min_ma
         confirmed = bool(charging and (reading.get("on_dock") or not self.require_on_dock))
-        soc = reading.get("soc_pct")
         reading.update({
             "available": True,
             "state": "charging" if confirmed else "current_positive" if charging else "idle",
             "charging": bool(charging),
             "charge_confirmed": confirmed,
-            "full": soc is not None and soc >= 98,
             "age_ms": raw.get("age_ms"),
         })
         return reading

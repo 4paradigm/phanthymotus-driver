@@ -44,18 +44,20 @@ class _MarkedActionId(str):
 
 # V-slot dock options: worker option -> (type, default, config key).  The key
 # defaults to ``vslot_<option>``; units follow the key suffix (_m, _mps, ...).
-# Meanings and measured bases are documented next to each key in config.yaml.
+# Meanings and measured bases are documented next to each key in config.yaml;
+# the defaults here equal those calibrated values (test-enforced), so a key
+# dropped from config.yaml never falls back to an uncalibrated number.
 _DOCK_OPTS = {
     "max_distance": (float, 0.6, "vslot_max_distance_m"),
     "fast_speed": (float, 0.15, "vslot_fast_speed_mps"),
     "slow_speed": (float, 0.05, "vslot_slow_speed_mps"),
     "slow_when_remaining": (float, 0.2, "vslot_slow_when_remaining_m"),
-    "align": (bool, False),
-    "k_lat": (float, 0.8),
+    "align": (bool, True),
+    "k_lat": (float, 0.0),
     "k_ang": (float, 0.02),
     "k_y": (float, 0.8),
-    "y_ref": (float, -0.046),
-    "angle_ref": (float, 92.8),
+    "y_ref": (float, -0.0388),
+    "angle_ref": (float, 92.1),
     "max_yaw_rate": (float, 0.20, "vslot_max_yaw_rate_rps"),
     "align_from_m": (float, 0.50),
     "max_lateral_speed": (float, 0.05, "vslot_max_lateral_speed_mps"),
@@ -67,7 +69,7 @@ _DOCK_OPTS = {
     "lateral_sign": (float, 1.0),
     "yaw_sign": (float, 1.0),
     "pre_align": (bool, True),
-    "align_timeout_s": (float, 8.0),
+    "align_timeout_s": (float, 60.0),
     "align_hold_s": (float, 0.3),
     "align_min_lateral_speed": (float, 0.01, "vslot_align_min_lateral_mps"),
     "align_min_yaw_rate": (float, 0.02, "vslot_align_min_yaw_rps"),
@@ -102,7 +104,7 @@ _DOCK_OPTS = {
     "push_speed": (float, 0.03, "vslot_push_speed_mps"),
     "align_mode": (str, "step"),
     "step_lateral_sign": (float, 1.0),
-    "max_align_steps": (int, 6),
+    "max_align_steps": (int, 8),
     "stall_start_s": (float, 3.0),
     "at_seat_m": (float, 0.03),
     "step_lat_tol": (float, 0.015, "vslot_step_lat_tol_m"),
@@ -144,7 +146,7 @@ class HomeCard:
         self.dock_relearn_max_m = float(config.get("dock_relearn_max_m", 0.8))
         # Navigate to a staging pose this far in front of the stored dock so a
         # dock moved by hand is approached from the front and seen by vision.
-        self.nav_standoff = float(config.get("nav_standoff_m", 0.0))
+        self.nav_standoff = float(config.get("nav_standoff_m", 0.45))
         self.auto_redock = bool(config.get("auto_redock", False))
         self.redock_grace_s = float(config.get("auto_redock_grace_s", 20))
         self.redock_max_offset_m = float(config.get("auto_redock_max_offset_m", 1.0))
@@ -161,6 +163,26 @@ class HomeCard:
         self._accepting = True
         self._available = False
         self._start_error = None
+        # Base ownership shared with loco_relative_move/base_drive
+        # (HeliosRelativeMove.share_base): one card drives the chassis.
+        self._peers = ()
+        self._stop_fault = None
+        self._base_lock = threading.Lock()
+
+    def busy(self):
+        """True while a go_home/dock_here/undock job holds the base."""
+        with self._lock:
+            self._clear_stale_job_locked()
+            return self._job is not None
+
+    def _claim_base_locked(self):
+        """Under self._lock: refuse when a linked base card is moving."""
+        for card in self._peers:
+            if card.busy():
+                raise RuntimeError(f"{card.PREFIX} is moving or stopping the base; stop it first")
+            if getattr(card, "_stop_fault", None) is not None:
+                raise RuntimeError(f"the last stop of {card.PREFIX} is unconfirmed; "
+                                   "send its stop_move first")
 
     def get_tool(self):
         schema = action_schema(
@@ -501,12 +523,13 @@ class HomeCard:
         if dock is None:
             label = requested_name if requested_name is not None else self.default_dock
             raise RuntimeError(f"no charging point {label!r} on map {map_name!r}")
-        with self._lock:
+        with self._base_lock, self._lock:
             if not self._accepting:
                 raise RuntimeError("home card is stopped")
             self._clear_stale_job_locked()
             if self._job is not None:
                 raise RuntimeError("another go_home action is active")
+            self._claim_base_locked()
             job = {
                 "action_id": (f"rokae_home_auto_{uuid4().hex}" if internal
                               else f"rokae_home_{uuid4().hex}"),
@@ -694,12 +717,13 @@ class HomeCard:
         self._require_localization(snapshot)
         # undock is a cancellable motion action: use the same job slot as
         # go_home so cancel/stop/interrupt reach the VMR handle.
-        with self._lock:
+        with self._base_lock, self._lock:
             if not self._accepting or self._pool is None:
                 raise RuntimeError("home card is not started")
             self._clear_stale_job_locked()
             if self._job is not None:
                 raise RuntimeError("another motion task is active")
+            self._claim_base_locked()
             job = {
                 "action_id": f"rokae_undock_{uuid4().hex}",
                 "kind": "undock",
