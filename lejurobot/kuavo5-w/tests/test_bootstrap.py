@@ -23,6 +23,21 @@ def encoded(value):
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_host_payload_ships_the_canonical_logsafe_module(self):
+        files = bootstrap.payload_files()
+        self.assertEqual(base64.b64decode(files['host/logsafe.py']),
+                         (ROOT.parents[1] / 'common/logsafe.py').read_bytes())
+        self.assertIn('host/logsafe.py', remote.FILES)
+        self.assertIn('logsafe.py', remote.OWNED['host'])
+
+    def test_image_layout_loads_logsafe_beside_work_modules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'common').mkdir()
+            (root / 'common/logsafe.py').write_text('image writer')
+            with patch.object(bootstrap, 'ROOT', root):
+                self.assertEqual(bootstrap.logsafe_source(), 'image writer')
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -67,6 +82,26 @@ class BootstrapTests(unittest.TestCase):
             bootstrap.SshTransport(self.directory).run('host', bootstrap.DEFAULTS['host'], {}, '',
                                                       {'host': {'password': 'test-secret'}})
         self.assertEqual(run.call_args.kwargs['env']['SSHPASS'], 'test-secret')
+
+    def test_open_module_launches_versioned_chassis_script_without_source_injection(self):
+        from upper_velocity_bridge import REMOTE_BRIDGE_SCRIPT
+        fake_stdin = unittest.mock.MagicMock()
+        fake_proc = types.SimpleNamespace(stdin=fake_stdin, stdout=unittest.mock.MagicMock())
+        with patch.object(bootstrap.subprocess, 'Popen', return_value=fake_proc) as popen:
+            bootstrap.SshTransport(self.directory).open_module(
+                'chassis', bootstrap.DEFAULTS['chassis'], {'master': 'http://127.0.0.1:11311'},
+                REMOTE_BRIDGE_SCRIPT, {})
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[-1], 'python3 ' + REMOTE_BRIDGE_SCRIPT)
+        with self.assertRaisesRegex(bootstrap.ProvisionError, 'invalid_remote_script_path'):
+            bootstrap.SshTransport(self.directory).open_module(
+                'chassis', bootstrap.DEFAULTS['chassis'], {}, 'relative;rm -rf /', {})
+
+    def test_incompressible_oversized_payload_is_rejected_before_spawn(self):
+        source = base64.b64encode(os.urandom(150_000)).decode()
+        with self.assertRaisesRegex(bootstrap.ProvisionError, 'payload_too_large'):
+            bootstrap.SshTransport(self.directory)._prepare(
+                'chassis', bootstrap.DEFAULTS['chassis'], {}, source, {})
 
     def test_operator_requested_defaults_and_explicit_opt_out(self):
         result = types.SimpleNamespace(returncode=0, stdout=b'{"ok":true}')
@@ -362,8 +397,9 @@ class RemoteTests(unittest.TestCase):
             def execute(command, **kwargs):
                 if command[0] == 'python3':
                     roots['chassis'].mkdir(exist_ok=True)
-                    source = Path(command[1]).with_name('speaker_relay.py')
-                    (roots['chassis'] / 'speaker_relay.py').write_bytes(source.read_bytes())
+                    for name in remote.OWNED['chassis']:
+                        source = Path(command[1]).with_name(name)
+                        (roots['chassis'] / name).write_bytes(source.read_bytes())
                     (units / 'kuavo5w-speaker.service').write_text('generated-unit')
                 return types.SimpleNamespace(stdout=b'loaded\n' if command[:3] == ['systemctl', 'show', 'jaten.service'] else b'active\n', returncode=0)
             with patch.dict(remote.ROOTS, roots), patch.object(remote, 'UNIT_DIR', units), \

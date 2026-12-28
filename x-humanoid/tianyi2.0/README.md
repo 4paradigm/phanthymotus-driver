@@ -188,8 +188,10 @@ can be used as a precision target. This follows the upstream
 ## Locomotion servo card
 
 `loco_servo` is a separate actuator for an incoming `control/velocity` stream.
-It defaults to `/actucore/navi/cmd` on agent-core's domain 42 and accepts JSON
-`std_msgs/String` messages using the shared `motus.control/1` twist contract:
+Its `start` action requires an explicit `input_topic` (or `input_topics`) wired
+from a `control/velocity` producer on agent-core's domain 42 (for example
+`/actucore/navi/cmd`), and accepts JSON `std_msgs/String` messages using the
+shared `motus.control/1` twist contract:
 
 ```json
 {
@@ -566,6 +568,38 @@ not establish that another controller took over; inspect the recorded details.
 Official references: [platform and heartbeat API](https://developer.slamtec.com/docs/slamware/cpp-sdk-en/4.6.2_rtm/slamware_core_platform/),
 [velocity action](https://developer.slamtec.com/docs/slamware/cpp-sdk-en/2.8.2_rtm/VelocityControlMoveAction/),
 [SDK downloads](https://www.slamtec.com/en/support).
+
+## Head servo card
+
+`head_servo` is a continuous angular-velocity actuator for Tianyi 2.0's head
+(`head_link`, domain-42 `control/head_velocity` input -> domain-0 `/head/cmd_pos`
+position increments). It accepts `motus.control/1` `twist` messages using `wy`
+(pitch rad/s, down-positive) and `wz` (yaw rad/s, left-positive); `vx`, `vy`,
+`vz`, and `wx` are pinned to `[0, 0]`.
+
+- **Default dry-run**: new cards default to `dry_run: true`, validating and
+  counting incoming commands without publishing to `/head/cmd_pos`. No real
+  head motion occurs until `dry_run: false` is explicitly set in `start` or
+  `config`.
+- **Lifecycle & arbitration**: bundle startup is inert; only MCP/canvas `start`
+  with an explicit `input_topic` (wired from a `control/head_velocity` producer
+  such as `navi` port 2) subscribes to the stream—unwired `start` fails closed
+  without falling back to a hardcoded topic. `head_servo` and
+  `head` / `head_gesture` share atomic bidirectional arbitration: active head
+  gestures block `head_servo` start/resume, and a running `head_servo` blocks
+  discrete head/gesture motions until paused or stopped.
+- **Safety & limits**: hardware caps are `pitch [-25°, +25°]`,
+  `yaw [-90°, +90°]`, with conservative default soft limits
+  `pitch [-18°, +22°]`, `yaw [-85°, +85°]` (leaving margin before mechanical
+  stops), angular-velocity caps (`max_wy` default `0.6 rad/s`, `max_wz` default
+  `1.0 rad/s`), and position lead clamping (`max_lead_deg` default `8°`). Commands are blocked on stale
+  `/head/status`, motor faults, robot power-off, or `/power/board/key_status`
+  emergency stop. Explicit zero-velocity braking after motion, the 500 ms
+  watchdog, `pause`, and `stop` each publish a single feedback-anchored hold
+  command so the motor controller stops immediately without coasting to the
+  `max_lead_deg` lookahead, and live `config` updates call
+  `ControlSink.reconfigure()` in place so sequence arbitration and
+  `max_delta_per_step` baselines survive.
 
 ## Head camera snapshot card
 

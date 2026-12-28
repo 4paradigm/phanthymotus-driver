@@ -105,7 +105,8 @@ class CoreBridge:
                 if _should_log_failure(count):
                     print(f"[dds-bridge] tap failed lane={lane} count={count}: {exc!r}", flush=True)
 
-    def publish(self, lane, topic, msg_type, serialize_message, message):
+    def publish(self, lane, topic, msg_type, serialize_message, message) -> bool:
+        """Report local queue acceptance. DDS delivery happens in a separate process."""
         if self._taps:
             self._run_taps(lane, message)
         try:
@@ -125,7 +126,9 @@ class CoreBridge:
                     accepted = False
                 if not accepted:
                     self._dropped[lane] += 1
+                    return False
             self._counts[lane] += 1
+            return True
         except Exception as exc:
             self._errors[lane] = self._errors.get(lane, 0) + 1
             count = self._errors[lane]
@@ -133,6 +136,7 @@ class CoreBridge:
             if count == 1 or count % 100 == 0:
                 print(f"[dds-bridge] enqueue failed lane={lane} topic={_safe_topic(topic)} "
                       f"count={count}: {exc!r}", flush=True)
+            return False
 
     def _restart_lane(self, lane):
         with self._lock:
@@ -336,8 +340,8 @@ class _BridgePublisher:
         self._serialize = serialize_message
 
     def publish(self, message):
-        self._bridge.publish(self._lane, self.topic, self._msg_type,
-                             self._serialize, message)
+        return self._bridge.publish(self._lane, self.topic, self._msg_type,
+                                    self._serialize, message)
 
 
 def _run_publisher(messages, profile, domain, lane, queue_depth=1):
