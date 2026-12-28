@@ -399,6 +399,43 @@ class ControlOwnershipTests(unittest.TestCase):
             servo.close()
             self.release_all()
 
+    def test_whole_body_servo_stale_baseline_during_preparation_does_not_pause_bundle(self):
+        """Transient baseline drop during start_motion preparation must NOT trip bundle.pause()."""
+        servo, json_mod = self._make_real_whole_body_servo()
+        self.ros.raw()
+        orig_jp = self.bundle.sensors.joint_positions
+        try:
+            res = servo.dispatch('start', {'input_topic': '/actucore/spatial/cmd'})
+            self.assertEqual(res['state'], 'ready', res)
+            q0, _, _ = orig_jp()
+            target = list(q0)
+            target[4] += 0.005
+
+            # Force start_motion down the real preparation path (mode != 3) and expire
+            # sensor feedback only AFTER the pre-flight check passes (inside _publish_initial).
+            self.bundle.state.mode = 2
+            calls = {'n': 0}
+
+            def _stale_after_preflight():
+                calls['n'] += 1
+                if calls['n'] >= 2:
+                    return (q0, time.monotonic() - 10.0, None)
+                return orig_jp()
+
+            self.bundle.sensors.joint_positions = _stale_after_preflight
+            servo._on_ros_msg(self._fresh_wb_msg(json_mod, target, seq=1))
+            self.assertTrue(
+                wait_until(lambda: (servo.dispatch('info').get('last_outcome') or {}).get('verdict') == 'dropped', timeout=2.0)
+            )
+            info = servo.dispatch('info')
+            self.assertFalse(info['paused'])
+            self.assertFalse(self.bundle.state.motion_blocked)
+            self.assertEqual(self.bundle.control_ownership()['active_resources'], {})
+        finally:
+            self.bundle.sensors.joint_positions = orig_jp
+            servo.close()
+            self.release_all()
+
 
 if __name__ == '__main__':
     unittest.main()

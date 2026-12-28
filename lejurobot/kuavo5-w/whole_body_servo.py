@@ -465,28 +465,31 @@ class WholeBodyServo:
         own submit() freshness check decides whether the queued command is still valid afterward.
         """
 
-        def _validate():
-            with self._lock:
-                if (
-                    self._paused
-                    or not self._running
-                    or self._epoch != getattr(self.bundle, "_stop_epoch", 0)
-                    or (expected_session is not None and self._session != expected_session)
-                ):
-                    raise InterruptedError("whole_body_servo superseded by stop")
-            busy = self._tracker_busy_channels()
-            if busy:
-                raise _TransientLeaseError(f"channels busy: {', '.join(busy)}; stop current action first")
-            if self._measured_q20() is None:
-                raise _TransientLeaseError("measured 20-DoF joint baseline unavailable")
+        # Run pre-flight checks BEFORE entering bundle.start_motion() so transient card-level
+        # conditions (busy channels, stale baseline, superseded stop) never raise inside
+        # device.py's preparation-path try/except (which calls bundle.pause() on any exception).
+        with self._lock:
+            if (
+                self._paused
+                or not self._running
+                or self._epoch != getattr(self.bundle, "_stop_epoch", 0)
+                or (expected_session is not None and self._session != expected_session)
+            ):
+                raise InterruptedError("whole_body_servo superseded by stop")
+        busy = self._tracker_busy_channels()
+        if busy:
+            raise _TransientLeaseError(f"channels busy: {', '.join(busy)}; stop current action first")
+        if self._measured_q20() is None:
+            raise _TransientLeaseError("measured 20-DoF joint baseline unavailable")
 
         published_initial = False
+        skip_reason = ""
 
         def _publish_initial():
-            nonlocal published_initial
-            # Never raise InterruptedError through bundle.start_motion() — device.py wraps any
-            # publish() exception as _UncertainMotionSend (permanent lockout). If preempted
-            # before publishing, skip cleanly so lines below release the primary lease.
+            nonlocal published_initial, skip_reason
+            # Never raise through bundle.start_motion() — device.py wraps any publish()
+            # exception as _UncertainMotionSend (permanent lockout). If preempted or sensor
+            # feedback went stale during preparation, skip cleanly and handle after return.
             try:
                 with self._lock:
                     if (
@@ -495,6 +498,7 @@ class WholeBodyServo:
                         or self._epoch != getattr(self.bundle, "_stop_epoch", 0)
                         or (expected_session is not None and self._session != expected_session)
                     ):
+                        skip_reason = "superseded"
                         return
                     sink = self._sink
                 # Read live measured pose after start_motion() (which may block across ROS 1
@@ -502,6 +506,7 @@ class WholeBodyServo:
                 # measured-pose hold frame before ControlSink admits any queued command.
                 q_now = self._measured_q20()
                 if q_now is None:
+                    skip_reason = "baseline_unavailable"
                     return
                 # Cancel residual /cmd_head_vel integration before absolute /robot_head_motion_data.
                 # Safe here because the secondary 'head' lease is already held (acquired below before
@@ -514,6 +519,7 @@ class WholeBodyServo:
                     sink.rebase(q_now)
                 published_initial = True
             except InterruptedError:
+                skip_reason = "superseded"
                 return
 
         # Acquire secondary channels (lower_body, head) with a no-op publish BEFORE acquiring
@@ -531,20 +537,7 @@ class WholeBodyServo:
                 except Exception:
                     pass
 
-        def _validate_primary():
-            with self._lock:
-                if (
-                    self._paused
-                    or not self._running
-                    or self._epoch != getattr(self.bundle, "_stop_epoch", 0)
-                    or (expected_session is not None and self._session != expected_session)
-                ):
-                    raise InterruptedError("whole_body_servo superseded by stop")
-            if self._measured_q20() is None:
-                raise _TransientLeaseError("measured 20-DoF joint baseline unavailable")
-
         try:
-            first_sec = True
             for ch in _TRACKER_CHANNELS:
                 if ch == _PRIMARY_CHANNEL:
                     continue
@@ -553,18 +546,17 @@ class WholeBodyServo:
                     self.PREFIX,
                     (CARD_CONTROL_MODE,),
                     lambda: None,
-                    _validate if first_sec else None,
+                    None,
                     request_epoch=self._epoch,
                     notify=False,
                 )
-                first_sec = False
                 secondary_leases[ch] = sec_lease[0]
             lease = self.bundle.start_motion(
                 _PRIMARY_CHANNEL,
                 self.PREFIX,
                 (CARD_CONTROL_MODE,),
                 _publish_initial,
-                _validate_primary,
+                None,
                 request_epoch=self._epoch,
                 notify=False,
             )
@@ -614,19 +606,22 @@ class WholeBodyServo:
         # Atomically check pause/stop fence and commit all three leases under ONE lock
         # so preempt()/pause()/mark_paused() cannot slip between check and commit.
         with self._lock:
-            superseded = (
-                not published_initial
-                or self._paused
+            is_fenced = (
+                self._paused
                 or not self._running
                 or self._epoch != getattr(self.bundle, "_stop_epoch", 0)
                 or (expected_session is not None and self._session != expected_session)
             )
+            superseded = (not published_initial) or is_fenced
             if not superseded:
                 self._leases = all_leases
                 self._generation = generation
         if superseded:
             # Never call _hold() when superseded: preempt()/pause() already held & released,
             # and another card (e.g. leg.move_joints) may already own /lb_leg_traj.
+            if not is_fenced and skip_reason == "baseline_unavailable":
+                _finish_leases(all_leases, "cancelled")
+                raise _TransientLeaseError("measured 20-DoF joint baseline unavailable")
             _finish_leases(all_leases, "preempted")
             raise InterruptedError("whole_body_servo superseded during start_motion")
 
