@@ -829,6 +829,153 @@ class TestBasePeerArbitration(unittest.TestCase):
         self.assertTrue(notified.wait(2.0))
         bundle.stop_all()
 
+    def test_peer_contract_validation_and_nonblocking_snapshot_reuse(self):
+        client = SimulatedGo1Client()
+
+        class MissingIsBusyPeer:
+            def get_tool(self):
+                return {"name": "rogue_base", "type": "actuator",
+                        "inputSchema": {"properties": {"action": {"enum": ["move"]}},
+                                        "x-resource": "base"}}
+
+        with self.assertRaises(TypeError):
+            lrm.LocoRelativeMovePlugin({}, "unitree5990", None, client,
+                                       peer_plugins=[MissingIsBusyPeer()])
+
+        class MissingStopForHandoffPeer:
+            def get_tool(self):
+                return {"name": "rogue_stop", "type": "actuator",
+                        "inputSchema": {"properties": {"action": {"enum": ["move", "stop"]}},
+                                        "x-resource": "base"}}
+
+            def is_busy(self, snapshot=None):
+                return False
+
+        with self.assertRaises(TypeError):
+            lrm.LocoRelativeMovePlugin({}, "unitree5990", None, client,
+                                       peer_plugins=[MissingStopForHandoffPeer()])
+
+        # Busy peer without stop_for_handoff fails closed during stop_move.
+        class UnstoppableBusyPeer:
+            def get_tool(self):
+                return {"name": "busy_no_stop", "type": "actuator",
+                        "inputSchema": {"properties": {"action": {"enum": ["drive"]}},
+                                        "x-resource": "base"}}
+
+            def is_busy(self, snapshot=None):
+                return True
+
+        card_unstoppable = lrm.LocoRelativeMovePlugin(
+            {"settle_seconds": 0.05}, "unitree5990", None, client,
+            notify=lambda *a, **k: None, peer_plugins=[UnstoppableBusyPeer()],
+        )
+        stop_fail = card_unstoppable.dispatch("stop_move", {})
+        self.assertFalse(stop_fail["ok"])
+        self.assertEqual(stop_fail["code"], "STOP_UNCONFIRMED")
+        self.assertTrue(card_unstoppable.faulted)
+
+        # LocoRelativeMovePlugin uses peer_base_guard rather than invoking peer.dispatch directly.
+        self.assertFalse(hasattr(card_unstoppable, "dispatch_peer"))
+        self.assertTrue(callable(getattr(card_unstoppable, "peer_base_guard", None)))
+
+        # LocoPlugin.is_busy(snapshot=snap) settles pending posture without calling client.snapshot().
+        loco = controllers.make_loco({}, "unitree5990", None, client)
+        orig_set_posture = client.set_posture
+        client.mode = 5
+        client.set_posture = lambda mode, **kw: {"mode": int(mode)}
+        self.assertTrue(loco.dispatch("stand_up", {})["ok"])
+        client.set_posture = orig_set_posture
+
+        snap_calls = [0]
+        orig_snapshot = client.snapshot
+
+        def counting_snapshot():
+            snap_calls[0] += 1
+            return orig_snapshot()
+
+        client.snapshot = counting_snapshot
+        settled_snap = {"fresh": True, "mode": 1}
+        self.assertFalse(loco.is_busy(snapshot=settled_snap))
+        self.assertEqual(snap_calls[0], 0)
+
+        # Move admission fetches snapshot and checks peer.is_busy outside command_lock,
+        # and reuses the single snapshot without extra SDK RPCs.
+        client.mode = 1
+        client.set_posture = lambda mode, **kw: {"mode": int(mode)}
+        self.assertTrue(loco.dispatch("stand_up", {})["ok"])
+        client.set_posture = orig_set_posture
+
+        card = lrm.LocoRelativeMovePlugin(
+            {"settle_seconds": 0.05}, "unitree5990", None, client,
+            notify=lambda *a, **k: None, peer_plugins=[loco],
+        )
+        card.CONTROL_PERIOD_S = 0.01
+        lock_free_during_snapshot = []
+        lock_free_during_is_busy = []
+
+        def check_command_lock_free(out_list):
+            acquired = [False]
+
+            def probe():
+                got = card.command_lock.acquire(blocking=False)
+                acquired[0] = got
+                if got:
+                    card.command_lock.release()
+
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join(timeout=1.0)
+            out_list.append(acquired[0])
+
+        snap_calls[0] = 0
+
+        def instrumented_snapshot():
+            snap_calls[0] += 1
+            if snap_calls[0] == 1:
+                check_command_lock_free(lock_free_during_snapshot)
+            return orig_snapshot()
+
+        orig_is_busy = loco.is_busy
+
+        def instrumented_is_busy(snapshot=None):
+            check_command_lock_free(lock_free_during_is_busy)
+            return orig_is_busy(snapshot=snapshot)
+
+        client.snapshot = instrumented_snapshot
+        loco.is_busy = instrumented_is_busy
+        res = card.dispatch("move", {"x": 0.5})
+        self.assertTrue(res["ok"])
+        self.assertEqual(lock_free_during_snapshot, [True])
+        self.assertEqual(lock_free_during_is_busy, [True])
+        # info does not block on handoff_lock.
+        with card.handoff_lock:
+            info_result = [None]
+            t = threading.Thread(target=lambda: info_result.__setitem__(0, card.dispatch("info", {})))
+            t.start()
+            t.join(timeout=1.0)
+            self.assertFalse(t.is_alive())
+            self.assertTrue(info_result[0]["ok"])
+        card.response_sent(res["action_id"])
+        self.assertTrue(card.dispatch("stop_move", {})["ok"])
+
+    def test_go1_actuators_uniform_x_resource(self):
+        import ext_devices
+        import sensors
+
+        client = SimulatedGo1Client()
+        expected = {
+            "beep": (ext_devices.make_beep({}, "unitree5990", None, client), "mouth"),
+            "speaker": (ext_devices.make_speaker({}, "unitree5990", None, client), "mouth"),
+            "face_light": (ext_devices.make_face_light({}, "unitree5990", None, client), "face_light"),
+            "system_health": (ext_devices.make_system_health({}, "unitree5990", None, client), "system_health"),
+            "activity_monitor": (sensors.make_activity_monitor({}, "unitree5990", None, client), "activity_monitor"),
+        }
+        for name, (plugin, resource) in expected.items():
+            tool = plugin.get_tool()
+            self.assertEqual(tool["name"], name)
+            self.assertEqual(tool["type"], "actuator")
+            self.assertEqual(tool["inputSchema"].get("x-resource"), resource)
+
 
 class TestGo1SdkClientAndPackaging(unittest.TestCase):
     def test_udp_reconnects_after_persistent_send_errors_and_honors_explicit_gait(self):
@@ -1054,6 +1201,58 @@ class TestGo1SdkClientAndPackaging(unittest.TestCase):
             cmd_q.put(None)
             worker.join(timeout=2.0)
             self.assertFalse(worker.is_alive())
+
+    def test_udp_loop_error_is_throttled_and_invalidates_stop_move(self):
+        class FakeCmd:
+            mode = 0
+
+        class FakeState:
+            pass
+
+        class ThrowingUDP:
+            def __init__(self, level, local_port, target_ip, target_port):
+                pass
+
+            def SetIpPort(self, ip, port):
+                pass
+
+            def InitCmdData(self, cmd):
+                pass
+
+            def received_packet_count(self):
+                return 0
+
+            def Recv(self):
+                raise RuntimeError("persistent recv boom")
+
+        fake_sdk = types.ModuleType("robot_interface")
+        fake_sdk.UDP = ThrowingUDP
+        fake_sdk.HighCmd = FakeCmd
+        fake_sdk.HighState = FakeState
+
+        logged = []
+
+        def fake_print(*args, **kwargs):
+            logged.append(" ".join(str(a) for a in args))
+
+        self.assertGreater(go1_sdk_client.SEND_STALE_S, 0.0)
+        with patch.dict("sys.modules", {"robot_interface": fake_sdk}), \
+                patch.object(go1_sdk_client, "LOOP_HZ", 200.0), \
+                patch("builtins.print", side_effect=fake_print):
+            client = go1_sdk_client.Go1HighSdkClient()
+            client._last_send_ok_at = time.monotonic()
+            client.start()
+            try:
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and client.diagnostics()["send_error"] < 15:
+                    time.sleep(0.01)
+                self.assertGreaterEqual(client.diagnostics()["send_error"], 15)
+                self.assertFalse(client.stop_move()["stopped"])
+            finally:
+                client.stop()
+
+        loop_error_lines = [line for line in logged if "[Go1HighSdk] loop error:" in line]
+        self.assertEqual(len(loop_error_lines), 1)
 
     def test_packaging_files_and_yaml_metadata(self):
         dockerfile = (GO1_DIR / "Dockerfile").read_text()

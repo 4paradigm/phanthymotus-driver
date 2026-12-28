@@ -74,6 +74,13 @@ def make_plugin(plugin_config, namespace, executor, client):
 | `get_tool(self)` | 声明这张卡的 MCP 工具（`name`/`type`/`description`/`inputSchema`/可选 `topic_out`） | 一个 dict（多工具卡可改实现 `get_tools()` 返回 list） |
 | `start(self)` / `stop(self)` | 生命周期钩子 | — |
 | `dispatch(self, action, args)` | 处理一次调用 | plain dict 或 `None`（`None` = 未知 action） |
+| `is_busy(self, snapshot=None)` | **仅 `x-resource: "base"` 控制卡必选**：回报当前是否正在驱动底盘或等待姿态稳定（可复用调用方传入的 `snapshot` 避免阻塞 SDK IPC） | `bool` |
+| `stop_for_handoff(self)` | **仅含 `stop` 动作的 `x-resource: "base"` 控制卡必选**：响应 `loco_relative_move.stop_move` 交接并立即停机 | plain dict（`{"ok": True, ...}`） |
+
+**底盘互斥与 `x-resource` 契约**（防止多张底盘卡同写 `HighCmd` 与全局屏障误阻塞）：
+
+- 所有 `type: "actuator"` 控制卡都应在 `inputSchema` 中显式声明 `x-resource`（底盘运动类用 `"base"`、发声类用 `"mouth"`、独立外设/只读诊断用各自通道名如 `"face_light"` / `"system_health"` / `"activity_monitor"`）；避免出现“部分声明、部分留空”导致未声明卡被其它异步动作阻塞（详见仓库根 `README_dev.md` 的 *Physical Resources (`x-resource`)*）。
+- 凡声明 `x-resource: "base"` 的控制卡，`Go1Bundle` 会按 schema 自动发现并传入 `loco_relative_move` 做驱动内底盘仲裁：`LocoRelativeMovePlugin.__init__` 会在启动时强制校验每个 base peer 实现 `is_busy(snapshot=None)`（含 `stop` 动作的还须实现 `stop_for_handoff()`），缺失直接抛 `TypeError`；运行时由 `Go1Bundle.dispatch()` 通过 `rel.peer_base_guard(...)` 串行化并亲自调用各卡的 `dispatch()`（不在卡片之间直接调用 `dispatch()`）。
 
 `make_plugin` 的入参：`plugin_config` 是 `config.yaml` 里该卡的子 dict；`namespace` 用于填 topic；
 `executor` 是 rclpy executor（可能为 `None`）；`client` 是共享的只读 SDK client。
@@ -157,6 +164,7 @@ def move(self, vx, vy, vyaw, gait=1):
 - 失败：`{ok: false, code, message}`，`code` ∈ `INVALID_ARGUMENT` / `PRECONDITION_FAILED` / `SAFETY_LIMIT` / `RESOURCE_BUSY` 等。
 - **越界 / 缺 confirm 一律拒绝，不静默截断**。
 - **安全控制**：危险动作（关电、特殊动作、低层）必须在 `inputSchema` 中标记 `x-is-dangerous: true`，并要求用户通过 `confirm` 参数确认（传 `true` 才执行）。
+- **底盘共享仲裁**：新增驱动 `HighCmd` 底盘的控制卡时，必须声明 `"x-resource": "base"` 并实现 `is_busy(self, snapshot=None) -> bool`（若支持 `stop` 动作还须实现 `stop_for_handoff(self) -> dict`），以便与 `loco_relative_move` 在 `Go1Bundle.dispatch()` 中完成驱动内互斥与停机交接。
 
 **③ 在 `config.yaml` 打开它**，**同时在 `main.py` 的 `Go1Bundle.__init__` 中添加对应导入和创建逻辑**。控制卡必须**上真机验证量程与安全**后才能上架。
 

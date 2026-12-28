@@ -42,6 +42,7 @@ VY_MAX = 0.6            # 平移 m/s
 VYAW_MAX = 2.0          # 偏航 rad/s
 MOVE_WATCHDOG_S = 0.5   # 看门狗：超过此时长无新 move → 自动回 idle(mode=0) 停下（控制卡停发即自停）
 SNAPSHOT_STALE_S = 1.0  # 超过此时长未收到新 UDP HighState → snapshot()["fresh"] 置为 False
+SEND_STALE_S = 1.0      # 超过此时长未成功发出 UDP HighCmd → stop_move() 拒绝回报 stopped=True
 RECONNECT_SEND_ERRORS = 250  # 连续发送失败次数阈值（500Hz 下约 0.5s），触发重建 UDP socket
 RECONNECT_COOLDOWN_S = 2.0   # UDP 重建最小冷却间隔（秒），避免网络未就绪时高频建连
 
@@ -272,6 +273,9 @@ class Go1HighSdkClient:
         period = 1.0 / LOOP_HZ
         consecutive_send_errors = 0
         last_reconnect_at = 0.0
+        loop_error_logged = False
+        last_loop_error_msg = ""
+        last_loop_error_at = 0.0
         while self._running:
             try:
                 if self._udp is None:
@@ -320,11 +324,22 @@ class Go1HighSdkClient:
                     and (time.monotonic() - self._snapshot_received_at) <= SNAPSHOT_STALE_S,
                 )
                 self._read_udp_state()         # 尽力拉底层 CRC/丢包/标志错误计数
+                loop_error_logged = False
+                last_loop_error_msg = ""
             except Exception as e:
+                self._last_send_ok_at = 0.0
                 self._bump("send_error")
                 consecutive_send_errors += 1
                 self._set_diag("accessible", False)
-                print(f"[Go1HighSdk] loop error: {e}", flush=True)
+                now = time.monotonic()
+                err_msg = str(e)
+                if (not loop_error_logged
+                        or (err_msg != last_loop_error_msg
+                            and now - last_loop_error_at >= RECONNECT_COOLDOWN_S)):
+                    loop_error_logged = True
+                    last_loop_error_msg = err_msg
+                    last_loop_error_at = now
+                    print(f"[Go1HighSdk] loop error: {err_msg}", flush=True)
             self._bump("total_count")
             time.sleep(period)
 
@@ -437,7 +452,7 @@ class Go1HighSdkClient:
             self._running
             and self._udp is not None
             and self._last_send_ok_at > 0.0
-            and (time.monotonic() - self._last_send_ok_at) <= SNAPSHOT_STALE_S
+            and (time.monotonic() - self._last_send_ok_at) <= SEND_STALE_S
         )
         if not sending:
             return {"stopped": False, "error": "UDP transport is not sending"}

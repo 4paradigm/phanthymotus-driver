@@ -21,6 +21,8 @@ Execution model:
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 import math
 from pathlib import Path
 import threading
@@ -56,6 +58,50 @@ def acp_notify(action_id: str, status: str, result: dict,
     return _common_acp_notify(action_id, status, result, tool=tool, retries=2)
 
 
+def _tool_names_and_actions(peer) -> tuple[str, set[str]]:
+    tools = (
+        peer.get_tools() if hasattr(peer, "get_tools") else (
+            [peer.get_tool()] if hasattr(peer, "get_tool") else []
+        )
+    )
+    names = [str(td.get("name")) for td in tools if isinstance(td, dict) and td.get("name")]
+    actions: set[str] = set()
+    for td in tools:
+        if not isinstance(td, dict):
+            continue
+        props = (td.get("inputSchema") or {}).get("properties") or {}
+        enum = (props.get("action") or {}).get("enum") or []
+        actions.update(str(a) for a in enum)
+    return (names[0] if names else type(peer).__name__), actions
+
+
+def _peer_is_busy(peer, snapshot: dict | None = None) -> bool:
+    checker = peer.is_busy
+    if snapshot is not None:
+        try:
+            params = inspect.signature(checker).parameters
+            if "snapshot" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                return bool(checker(snapshot=snapshot))
+        except (TypeError, ValueError):
+            pass
+    return bool(checker())
+
+
+class _PeerBaseGuard:
+    """Handoff guard yielded by `LocoRelativeMovePlugin.peer_base_guard()`."""
+
+    def __init__(self, blocked: dict | None = None, cancelled: dict | None = None):
+        self.blocked = blocked
+        self.cancelled = cancelled
+
+    def finalize(self, peer_result: dict | None) -> dict | None:
+        if self.cancelled is not None and self.cancelled.get("ret") != 0:
+            return {**self.cancelled, "peer_result": peer_result}
+        return peer_result
+
+
 class Go1PoseTracker:
     """Extracts, validates, and unwraps planar pose feedback from Go1 `snapshot()`."""
 
@@ -77,9 +123,10 @@ class Go1PoseTracker:
         self._last_seq = None
         self.odom_generation += 1
 
-    def read_pose(self) -> tuple[dict, dict]:
+    def read_pose(self, snap: dict | None = None) -> tuple[dict, dict]:
         """Return `(pose, raw_snapshot)` or raise `SafetyViolation`."""
-        snap = self._client.snapshot() if self._client is not None else {"fresh": False}
+        if snap is None:
+            snap = self._client.snapshot() if self._client is not None else {"fresh": False}
         now = self._clock()
         if not isinstance(snap, dict) or snap.get("fresh") is not True:
             raise SafetyViolation(
@@ -222,6 +269,18 @@ class LocoRelativeMovePlugin:
         self._notify = notify
         self._clock = clock
         self._peers: list = list(peer_plugins or [])
+        for peer in self._peers:
+            peer_name, peer_actions = _tool_names_and_actions(peer)
+            if not callable(getattr(peer, "is_busy", None)):
+                raise TypeError(
+                    f"Base peer {peer_name!r} must implement is_busy(snapshot=None) "
+                    "for driver-local base arbitration (see unitree/go1/CONTRIBUTING.md)"
+                )
+            if "stop" in peer_actions and not callable(getattr(peer, "stop_for_handoff", None)):
+                raise TypeError(
+                    f"Stoppable base peer {peer_name!r} must implement stop_for_handoff() "
+                    "for driver-local base arbitration (see unitree/go1/CONTRIBUTING.md)"
+                )
 
         self.speed = float(cfg.get("translation_speed", 0.30))
         self.yaw_speed = float(cfg.get("rotation_speed", 0.50))
@@ -292,16 +351,14 @@ class LocoRelativeMovePlugin:
     def busy(self) -> bool:
         return self.active is not None
 
-    def _busy_peer_name(self) -> str:
+    def _busy_peer_name(self, snapshot: dict | None = None) -> str:
         for peer in self._peers:
-            checker = getattr(peer, "is_busy", None)
-            if callable(checker):
-                try:
-                    if checker():
-                        tool_def = peer.get_tool() if hasattr(peer, "get_tool") else {}
-                        return str(tool_def.get("name") or type(peer).__name__)
-                except Exception:  # noqa: BLE001
-                    continue
+            peer_name, _ = _tool_names_and_actions(peer)
+            try:
+                if _peer_is_busy(peer, snapshot=snapshot):
+                    return peer_name
+            except Exception:  # noqa: BLE001
+                return peer_name
         return ""
 
     def get_tool(self) -> dict:
@@ -482,30 +539,43 @@ class LocoRelativeMovePlugin:
                 worker.join(timeout=8.0)
 
     def dispatch(self, action: str, args: dict | None) -> dict | None:
+        if action == "info":
+            return self._info()
         with self.handoff_lock:
             return self._dispatch(action, dict(args or {}))
 
     def _dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
             return {"state": "ready"}
-        if action == "info":
-            return self._info()
         if action in ("stop", "stop_move"):
             peer_stop_acknowledged_at = None
             if not self.busy:
                 for peer in self._peers:
-                    stop_peer = getattr(peer, "stop_for_handoff", None)
-                    is_busy = getattr(peer, "is_busy", None)
-                    if callable(stop_peer) and callable(is_busy) and is_busy():
-                        reply = stop_peer()
-                        if reply.get("ok") is not True:
+                    peer_name, _ = _tool_names_and_actions(peer)
+                    # Pass a non-fresh snapshot sentinel so emergency stop never blocks on
+                    # a snapshot RPC before halting a busy or posture-transitioning peer.
+                    if _peer_is_busy(peer, snapshot={"fresh": False}):
+                        stop_peer = getattr(peer, "stop_for_handoff", None)
+                        if not callable(stop_peer):
+                            with self.command_lock:
+                                self.faulted = True
                             if action == "stop":
-                                with self.command_lock:
-                                    self.faulted = True
                                 return {"state": "idle"}
-                            tool_def = peer.get_tool() if hasattr(peer, "get_tool") else {}
-                            owner = str(tool_def.get("name") or type(peer).__name__)
-                            return {**reply, "card": self.PREFIX, "owner": owner,
+                            msg = f"Busy base peer '{peer_name}' does not implement stop_for_handoff()"
+                            return {"ok": False, "code": "STOP_UNCONFIRMED", "error": msg,
+                                    "message": msg, "card": self.PREFIX, "owner": peer_name,
+                                    "ret": None, "state": "stop_failed",
+                                    "stop_confirmed_by_feedback": False}
+                        reply = stop_peer()
+                        if not isinstance(reply, dict) or reply.get("ok") is not True:
+                            with self.command_lock:
+                                self.faulted = True
+                            if action == "stop":
+                                return {"state": "idle"}
+                            err_payload = dict(reply) if isinstance(reply, dict) else {"error": str(reply)}
+                            err_payload.setdefault("ok", False)
+                            return {**err_payload,
+                                    "card": self.PREFIX, "owner": peer_name,
                                     "ret": None, "state": "stop_failed",
                                     "stop_confirmed_by_feedback": False}
                         peer_stop_acknowledged_at = self._clock()
@@ -525,6 +595,7 @@ class LocoRelativeMovePlugin:
         except (ValueError, TypeError, OverflowError) as exc:
             return {"ok": False, "code": "INVALID_ARGUMENT", "error": str(exc), "message": str(exc)}
 
+        # Fast local state checks under command_lock without any blocking SDK RPC.
         with self.command_lock:
             if self.closed:
                 return {"ok": False, "code": "SHUT_DOWN",
@@ -540,29 +611,54 @@ class LocoRelativeMovePlugin:
                 return {"ok": True, "ret": 0, "card": self.PREFIX,
                         "state": "idle", "noop": True}
 
-            busy_peer = self._busy_peer_name()
-            if busy_peer:
-                msg = f"Base is busy ({busy_peer} is running); stop it first"
-                return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg,
-                        "owner": busy_peer}
-
+        # Fetch one SDK snapshot outside command_lock and reuse it for both peer busy
+        # checks (so LocoPlugin.is_busy makes zero extra RPCs) and pose/admission checks.
+        snap_error: Exception | None = None
+        snap: dict = {"fresh": False}
+        if self._client is not None:
             try:
-                initial, snap = self._tracker.read_pose()
-                admission = self._check_admission(snap)
-                safety = MotionSafety(self.speed, self.yaw_speed, self.safety_config)
-                safety.check(initial, self._clock())
-            except SafetyViolation as exc:
-                return {
-                    "ok": False,
-                    "code": "PRECONDITION_FAILED",
-                    "error": str(exc),
-                    "message": str(exc),
-                    "safety_reason": exc.reason,
-                    **exc.details,
-                }
+                raw_snap = self._client.snapshot()
+                snap = raw_snap if isinstance(raw_snap, dict) else {"fresh": False}
             except Exception as exc:  # noqa: BLE001
-                return {"ok": False, "code": "INTERNAL_ERROR",
-                        "error": str(exc), "message": str(exc)}
+                snap_error = exc
+
+        busy_peer = self._busy_peer_name(snapshot=snap)
+        if busy_peer:
+            msg = f"Base is busy ({busy_peer} is running); stop it first"
+            return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg,
+                    "owner": busy_peer}
+
+        try:
+            if snap_error is not None:
+                raise snap_error
+            initial, snap = self._tracker.read_pose(snap=snap)
+            admission = self._check_admission(snap)
+            safety = MotionSafety(self.speed, self.yaw_speed, self.safety_config)
+            safety.check(initial, self._clock())
+        except SafetyViolation as exc:
+            return {
+                "ok": False,
+                "code": "PRECONDITION_FAILED",
+                "error": str(exc),
+                "message": str(exc),
+                "safety_reason": exc.reason,
+                **exc.details,
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "code": "INTERNAL_ERROR",
+                    "error": str(exc), "message": str(exc)}
+
+        with self.command_lock:
+            if self.closed:
+                return {"ok": False, "code": "SHUT_DOWN",
+                        "error": "loco_relative_move is shut down",
+                        "message": "loco_relative_move is shut down"}
+            if self.faulted:
+                msg = "Previous stop or safety check was not cleared; call stop_move first"
+                return {"ok": False, "code": "FAULT_LATCHED", "error": msg, "message": msg}
+            if self.busy:
+                msg = "loco_relative_move is already running"
+                return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
 
             now = self._clock()
             action_id = f"go1_rel_{uuid4().hex[:8]}"
@@ -602,33 +698,35 @@ class LocoRelativeMovePlugin:
             "control": "closed_loop",
         }
 
-    def dispatch_peer(self, plugin, tool_name: str, action: str, args: dict) -> dict | None:
-        """Arbitrate peer base cards sharing `x-resource: base`.
+    @contextlib.contextmanager
+    def peer_base_guard(self, tool_name: str, action: str):
+        """Arbitrate a sibling `x-resource: base` call without invoking its `dispatch()`.
 
-        Policy: because all base peers write the same HIGHLEVEL HighCmd channel, any
-        base peer stop/emergency action (`stop`, `stop_move`, `damp`, `stand_down`,
-        `interrupt_motion`, `interrupt_all`) intentionally cancels an active relative
-        move first so barge-in / emergency hooks from any base card reliably halt the
-        chassis. Non-stopping motion actions are blocked with `BASE_BUSY` until idle.
+        `Go1Bundle.dispatch()` remains the sole caller of every card's `dispatch()`.
+        Policy: any peer stop/emergency action (`stop`, `stop_move`, `damp`,
+        `stand_down`, `interrupt_motion`, `interrupt_all`) cancels an active or
+        fault-latched relative move first so barge-in / emergency hooks from any
+        base card halt the chassis. Non-stopping peer motion actions are blocked
+        with `BASE_BUSY` until idle, while `start`/`info` bypass the handoff lock.
         """
+        stopping = action in ("stop", "stop_move", "damp", "stand_down",
+                              "interrupt_motion", "interrupt_all")
+        if action in ("start", "info"):
+            yield _PeerBaseGuard()
+            return
         with self.handoff_lock:
-            stopping = action in ("stop", "stop_move", "damp", "stand_down",
-                                  "interrupt_motion", "interrupt_all")
             cancelled = None
             if stopping and (self.busy or self.faulted):
                 cancelled = self._cancel_and_stop()
-
-            lifecycle_or_read = action in ("start", "info")
             with self.command_lock:
-                if not stopping and not lifecycle_or_read:
-                    if self.busy or self.faulted or (cancelled is not None and cancelled.get("ret") != 0):
-                        msg = (f"loco_relative_move is {'running' if self.busy else 'fault-latched'}; "
-                               f"call stop_move before '{tool_name}.{action}'")
-                        return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
-                result = plugin.dispatch(action, args)
-                if cancelled is not None and cancelled.get("ret") != 0:
-                    return {**cancelled, "peer_result": result}
-                return result
+                if not stopping and (self.busy or self.faulted):
+                    msg = (f"loco_relative_move is {'running' if self.busy else 'fault-latched'}; "
+                           f"call stop_move before '{tool_name}.{action}'")
+                    yield _PeerBaseGuard(
+                        blocked={"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
+                    )
+                    return
+            yield _PeerBaseGuard(cancelled=cancelled)
 
     def _check_admission(self, snap: dict) -> dict:
         mode = snap.get("mode")

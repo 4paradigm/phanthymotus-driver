@@ -277,7 +277,10 @@ class Go1Bundle:
                     args["_tool_name"] = tool_name
                     rel = self._relative_move_plugin
                     if rel is not None and p is not rel and _tool_uses_base(tool_def):
-                        return rel.dispatch_peer(p, tool_name, action, args)
+                        with rel.peer_base_guard(tool_name, action) as guard:
+                            if guard.blocked is not None:
+                                return guard.blocked
+                            return guard.finalize(p.dispatch(action, args))
                     return p.dispatch(action, args)
         return None
 

@@ -1015,6 +1015,7 @@ class ActivityMonitorPlugin:
                     }
                 },
                 "required": ["action"],
+                "x-resource": "activity_monitor",
             },
             "topic_out": (
                 [{"topic": self._topic, "format": "data/json"}] if self._node else []),

@@ -1133,7 +1133,8 @@ class SysHealthPlugin:
                 "inputSchema": {"type": "object",
                                 "properties": {"action": {"type": "string", "enum": ["robot_info"],
                                                            "description": "Get robot overall status / health info"}},
-                                "required": ["action"]}}
+                                "required": ["action"],
+                                "x-resource": "system_health"}}
 
     def dispatch(self, action, args):
         if action == "start":

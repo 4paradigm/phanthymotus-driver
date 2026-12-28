@@ -85,7 +85,7 @@ class LocoPlugin:
         self._pending_posture_mode = None
         self._pending_posture_since = 0.0
 
-    def is_busy(self):
+    def is_busy(self, snapshot=None):
         with self._tlock:
             pending_mode = self._pending_posture_mode
             pending_since = self._pending_posture_since
@@ -101,19 +101,21 @@ class LocoPlugin:
                 if self._pending_posture_mode == pending_mode:
                     self._pending_posture_mode = None
             return False
-        snap_fn = getattr(self._client, "snapshot", None)
-        if callable(snap_fn):
-            try:
-                snap = snap_fn()
-            except Exception:
-                snap = None
-            if isinstance(snap, dict) and snap.get("fresh") is True:
-                settled = _POSTURE_SETTLED_MODES_LOCO.get(pending_mode, frozenset({pending_mode}))
-                if snap.get("mode") in settled:
-                    with self._tlock:
-                        if self._pending_posture_mode == pending_mode:
-                            self._pending_posture_mode = None
-                    return False
+        snap = snapshot
+        if snap is None:
+            snap_fn = getattr(self._client, "snapshot", None)
+            if callable(snap_fn):
+                try:
+                    snap = snap_fn()
+                except Exception:
+                    snap = None
+        if isinstance(snap, dict) and snap.get("fresh") is True:
+            settled = _POSTURE_SETTLED_MODES_LOCO.get(pending_mode, frozenset({pending_mode}))
+            if snap.get("mode") in settled:
+                with self._tlock:
+                    if self._pending_posture_mode == pending_mode:
+                        self._pending_posture_mode = None
+                return False
         return True
 
     def start(self):
@@ -357,7 +359,7 @@ class BodyPosePlugin:
         self._body_height = 0.0
         self._foot_raise = 0.0
 
-    def is_busy(self):
+    def is_busy(self, snapshot=None):
         return False
 
     def start(self):
@@ -506,7 +508,7 @@ class SwitchGaitPlugin:
     def __init__(self, plugin_config, namespace, executor, client):
         self._client = client
 
-    def is_busy(self):
+    def is_busy(self, snapshot=None):
         return False
 
     def start(self):
@@ -604,7 +606,7 @@ class GesturePlugin:
         self._thread = None
         self._cur = {"roll": 0.0, "pitch": 0.0, "yaw": 0.0, "h": 0.0}
 
-    def is_busy(self):
+    def is_busy(self, snapshot=None):
         return self._lock.locked()
 
     def stop_for_handoff(self):
@@ -898,7 +900,7 @@ class SpecialMotionPlugin:
         self._stabilize_timeout = float(cfg.get("stabilize_timeout_s", 3.0))
         self._settle_s = float(cfg.get("stabilize_settle_s", 0.5))
 
-    def is_busy(self):
+    def is_busy(self, snapshot=None):
         with self._lock:
             return self._running_seq is not None
 
