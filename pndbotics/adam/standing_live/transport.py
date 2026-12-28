@@ -37,14 +37,15 @@ def aligned(q):
     return {k: by_name[k.removeprefix("dof_pos/")] for k in BODY}
 
 
-def preflight(state, cmd, pac, now, *, entering=False):
+def preflight(state, cmd, pac, now, *, entering=False, event_utc_ns=None):
     for name, data in (("LowState", state), ("existing LowCmd", cmd)):
         if data is None:
             raise ValueError("missing " + name)
         age = now - data["received"]
         if not 0 <= age <= MAX_AGE:
             raise ValueError(f"{name} age {age:.3f}s outside 0..{MAX_AGE}s")
-        source_age = (time.time_ns() - data["source_ns"]) / 1e9
+        wall_ns = time.time_ns() if event_utc_ns is None else event_utc_ns
+        source_age = (wall_ns - data["source_ns"]) / 1e9
         if not 0 <= source_age <= MAX_AGE:
             raise ValueError(f"{name} source age {source_age:.3f}s outside 0..{MAX_AGE}s")
         if len(data["q"]) != 31 or not all(map(math.isfinite, data["q"])):
@@ -249,7 +250,7 @@ def body_message(msg, stamp, values):
 class Session:
     """Watch only new events from the running MPC service. Stand alone is not ownership."""
     def __init__(self):
-        self.event = self.start_at = None
+        self.event = self.start_at = self.start_utc_ns = None
         self.end_seen = False
         self.armed_at = None
         self.log = subprocess.Popen(
@@ -282,6 +283,7 @@ class Session:
                         marker = "unexpected start"
                     else:
                         self.start_at = stamp
+                        self.start_utc_ns = int(entry["__REALTIME_TIMESTAMP"]) * 1000
                 if marker == "end":
                     self.end_seen = True
                 self.event = marker

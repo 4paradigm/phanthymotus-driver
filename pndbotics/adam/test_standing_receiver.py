@@ -34,7 +34,7 @@ class ReceiverTests(unittest.TestCase):
         self.io.node.get_publishers_info_by_topic.side_effect = lambda _: self.writers
         self.io.node.get_subscriptions_info_by_topic.side_effect = lambda _: self.peers
         self.box = NS(status={}, current=self.current)
-        self.session = Mock(start_at=13.12)
+        self.session = Mock(start_at=13.12, start_utc_ns=13_120_000_000)
         self.session.status.side_effect = lambda: "start" if self.now >= self.session.start_at else None
         self.interrupt = None
         self.sent = []
@@ -66,7 +66,7 @@ class ReceiverTests(unittest.TestCase):
     def read(self):
         ns = int(self.now * 1e9)
         hand = dict(received=self.now, source_ns=ns, source=1, changes=0, position=[0]*12)
-        state = dict(received=self.now, source_ns=ns, source=2, q=[0.]*31, dq=[0.]*31,
+        state = dict(received=self.now, source_ns=ns, source=2, tick=ns, q=[0.]*31, dq=[0.]*31,
                      state=[0]*31, hand=hand)
         cmd = dict(state, source=3)
         if self.stale:

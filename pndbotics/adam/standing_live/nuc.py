@@ -26,6 +26,10 @@ from .transport import (
     preflight,
 )
 
+# journalctl can deliver start after many healthy ticks. Retain one observation
+# window for crossing only, independent of the live feedback/hand age limit.
+ENTRY_HISTORY = 2 + math.ceil(OBSERVE_SEC / PERIOD)
+HAND_WINDOW = 2 + math.ceil(MAX_AGE / PERIOD)
 EXIT = ("post handle", "stop", "end", "session cleared")
 NECK = ("dof_pos/neckPitch", "dof_pos/neckYaw")
 
@@ -101,19 +105,24 @@ def ready_session(inbox, sensors, ros, session, config=None):
     emit("inspection", graph=graph)
     if graph["writers"] or graph["subscribers"] or session.status() is not None:
         raise ValueError("SPPRO already active; wait for a fresh vendor session")
-    history = deque([pair], maxlen=2 + math.ceil(MAX_AGE/PERIOD))
+    history = deque([pair], maxlen=ENTRY_HISTORY)
     session.arm()
     inbox.status = dict(phase="waiting_retarget")
     while session.status() is None:
         command(inbox)
         pair, pac = observe(sensors, ros, "before_entry")
         preflight(pair.state, pair.cmd, pac, time.monotonic())
-        require_hand_data(pair, history[0])
+        require_hand_data(pair, history[max(0, len(history) - HAND_WINDOW)])
         history.append(pair)
         time.sleep(PERIOD)
     require_session(session)
     anchor, delayed = crossing(history, session.start_at)
-    preflight(anchor.state, anchor.cmd, pac, time.monotonic(), entering=True)
+    # Both anchor streams must have been fresh at the actual journal event.
+    # Live reads on either side still use the current clocks, never this snapshot.
+    preflight(anchor.state, anchor.cmd, pac, session.start_at, entering=True,
+              event_utc_ns=session.start_utc_ns)
+    emit("entry_anchor", tick=anchor.state["tick"], replay_frames=len(delayed),
+         age_ms=[(session.start_at-s["received"])*1000 for _, s in anchor.streams()])
     gate = Transition(anchor, session.start_at, JOINTS)
     for pair in delayed:
         gate.observe(pair)
