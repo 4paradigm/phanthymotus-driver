@@ -3277,10 +3277,123 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertTrue(body["is_interrupted"])
         self.assertEqual(result["trace_id"], "t-1")
 
-    def test_tts_rejects_oversized_text(self):
+    def test_tts_rejects_text_too_long_to_finish_in_one_action(self):
         tts = find_plugin(self.plugins, "tts")
         with self.assertRaises(ValueError):
-            tts.dispatch("speak", {"text": "字" * 400})  # 1200 bytes > 1024
+            tts.dispatch("speak", {"text": "字" * (device.TTS_MAX_TOTAL_CHARS + 1)})
+        self.assertEqual(self.transport.calls_to("TTSService", "PlayTTS"), [])
+
+    def test_tts_text_that_fits_one_call_is_not_capped(self):
+        # 1024 ASCII bytes fit one PlayTTS call, as they did before splitting existed.
+        tts = find_plugin(self.plugins, "tts")
+        text = "a" * device.TTS_MAX_TEXT_BYTES
+        with patch.object(device, "_acp_notify"):
+            result = tts.dispatch("speak", {"text": text})
+            tts.dispatch("stop", {})
+        (_, body), = self.transport.calls_to("TTSService", "PlayTTS")
+        self.assertEqual(body["text"], text)
+        self.assertNotIn("pieces", result)
+
+    def test_split_tts_text_keeps_short_text_whole(self):
+        self.assertEqual(device._split_tts_text("你好。"), ["你好。"])
+        self.assertEqual(device._split_tts_text(""), [""])
+
+    def test_split_tts_text_cuts_at_sentence_ends_within_the_byte_limit(self):
+        sentences = ["这是第%d句话，内容稍微长一点。" % i for i in range(40)]
+        text = "".join(sentences)
+        pieces = device._split_tts_text(text)
+        self.assertGreater(len(pieces), 1)
+        self.assertEqual("".join(pieces), text)
+        for piece in pieces:
+            self.assertLessEqual(len(piece.encode("utf-8")), device.TTS_MAX_TEXT_BYTES)
+            self.assertTrue(piece.endswith("。"), piece[-5:])
+
+    def test_split_tts_text_falls_back_to_commas_then_characters(self):
+        clauses = "，".join(["逗号分开的一小段话"] * 60)          # no sentence end at all
+        pieces = device._split_tts_text(clauses)
+        self.assertEqual("".join(pieces), clauses)
+        self.assertTrue(all(len(p.encode("utf-8")) <= device.TTS_MAX_TEXT_BYTES for p in pieces))
+        self.assertTrue(all(p.endswith("，") for p in pieces[:-1]))
+        plain = "字" * 400                                          # no punctuation at all
+        pieces = device._split_tts_text(plain)
+        self.assertEqual("".join(pieces), plain)
+        self.assertEqual([len(p.encode("utf-8")) for p in pieces], [1023, 177])
+
+    def _long_speech(self):
+        # 3 bytes per character: 340 characters just fit one PlayTTS call.
+        first, second = "甲" * 300 + "。", "乙" * 50 + "。"
+        return first, second, first + second
+
+    def test_tts_long_text_plays_its_pieces_in_turn_as_one_action(self):
+        tts = find_plugin(self.plugins, "tts")
+        tts._POLL_INTERVAL_S = 0.01
+        first, second, text = self._long_speech()
+        traces = iter(["t-1", "t-2"])
+        self.transport.handler = lambda url, service: (
+            {"trace_id": next(traces)} if service.startswith("TTSService/PlayTTS")
+            else {"state": 2})
+        settled = threading.Event()
+        with patch.object(device, "_fire_hook") as fire, \
+             patch.object(device, "_acp_notify", side_effect=lambda *args: settled.set()) as notify:
+            result = tts.dispatch("speak", {"text": text})
+            self.assertTrue(settled.wait(2), "no ACP completion")
+        self.assertEqual([body["text"] for _, body in self.transport.calls_to("TTSService", "PlayTTS")],
+                         [first, second])
+        self.assertEqual((result["pieces"], result["piece"]), (2, 1))
+        notify.assert_called_once()
+        action_id, status, payload, tool = notify.call_args.args
+        self.assertEqual((action_id, status, tool), (result["action_id"], "completed", "tts"))
+        self.assertEqual((payload["piece"], payload["pieces"], payload["trace_id"]), (2, 2, "t-2"))
+        # The talking face starts once and ends once, not between the pieces.
+        self.assertEqual(fire.call_args_list, [call("on_speaking"),
+                                               call("on_idle", {"after_speech": True})])
+
+    def test_tts_stop_during_a_long_text_drops_the_remaining_pieces(self):
+        tts = find_plugin(self.plugins, "tts")
+        tts._POLL_INTERVAL_S = 0.05
+        _, _, text = self._long_speech()
+        self.transport.responses["TTSService/PlayTTS"] = {"trace_id": "t-1"}
+        self.transport.responses["TTSService/GetAudioStatus"] = {"state": 1}   # still playing
+        with patch.object(device, "_acp_notify") as notify:
+            result = tts.dispatch("speak", {"text": text})
+            self.assertEqual(tts.dispatch("stop", {})["state"], "idle")
+            time.sleep(0.3)
+        self.assertEqual(len(self.transport.calls_to("TTSService", "PlayTTS")), 1)
+        self.assertEqual(tts._pending_pieces, [])
+        (_, body), = self.transport.calls_to("TTSService", "StopTTSTraceId")
+        self.assertEqual(body["trace_id"], "t-1")
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[:2], (result["action_id"], "cancelled"))
+
+    def test_tts_new_speak_replaces_the_rest_of_a_long_text(self):
+        tts = find_plugin(self.plugins, "tts")
+        tts._POLL_INTERVAL_S = 0.2
+        _, _, text = self._long_speech()
+        self.transport.responses["TTSService/PlayTTS"] = {"trace_id": "t-long"}
+        self.transport.responses["TTSService/GetAudioStatus"] = {"state": 1}
+        with patch.object(device, "_acp_notify"):
+            tts.dispatch("speak", {"text": text})
+            self.transport.responses["TTSService/PlayTTS"] = {"trace_id": "t-short"}
+            tts.dispatch("speak", {"text": "换个话题。"})
+            self.assertEqual(tts._pending_pieces, [])
+            tts.dispatch("stop", {})
+
+    def test_tts_failed_second_piece_reports_error(self):
+        tts = find_plugin(self.plugins, "tts")
+        tts._POLL_INTERVAL_S = 0.01
+        _, _, text = self._long_speech()
+        replies = iter([{"trace_id": "t-1"}, {"is_sucess": False, "error_message": "busy"}])
+        self.transport.handler = lambda url, service: (
+            next(replies) if service.startswith("TTSService/PlayTTS") else {"state": 2})
+        settled = threading.Event()
+        with patch.object(device, "_acp_notify", side_effect=lambda *args: settled.set()) as notify:
+            result = tts.dispatch("speak", {"text": text})
+            self.assertTrue(settled.wait(2), "no ACP completion")
+        notify.assert_called_once()
+        action_id, status, payload, _ = notify.call_args.args
+        self.assertEqual((action_id, status), (result["action_id"], "error"))
+        self.assertIn("piece 2", payload["error"])
+        self.assertIn("busy", payload["error"])
 
     def test_tts_schema_declares_x_completion(self):
         schema = find_plugin(self.plugins, "tts").get_tool()["inputSchema"]
