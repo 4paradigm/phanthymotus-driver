@@ -1,19 +1,18 @@
-"""Bounded A/V collection for the S10 Pro ``vision_capture`` card.
+"""Bounded A/V collection for a ``vision_capture`` recording.
 
 Spool JPEG frames and PCM, and own the audio timeline. The loop is the
 camera- and transport-independent half of a recording: the start timeout, the
 ``duration_s`` window, video interruption, media clock validation, spool limits
-and frame ordering, with the primitives it validates against.
+and frame ordering.
 
-S10's microphone stamps each chunk with its SSH arrival time, so chunks are
-laid back to back on a sample clock by :class:`SampleClockAssembler`; the clock
-is re-anchored only when samples were really lost.
+How PCM chunks land on the timeline depends on how the robot stamps them, so
+the caller passes the placement in (``place_audio``); without one, each chunk's
+stamp is taken as the time of its last sample. S10 passes its
+``SampleClockAssembler`` (``deep_robotics/s10_pro/bridge_recording.py``).
 
-The loop is the A3 driver's recording loop, brought here for this card. A3, G1
-and bumi carry their own copies; one shared loop for all of them is tracked in
-#999.
+Taken from the A3 driver's recording loop. S10 Pro is the only user today;
+A3, G1 and bumi still carry their own loops, and moving them here is #999.
 """
-
 
 from __future__ import annotations
 
@@ -24,60 +23,9 @@ import wave
 from array import array
 from collections import deque
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Optional, Protocol
 
-JPEG_SOI = b"\xff\xd8"
-JPEG_EOI = b"\xff\xd9"
-
-
-def looks_like_jpeg(data):
-    return data.startswith(JPEG_SOI) and data.endswith(JPEG_EOI)
-
-
-# SOF markers that carry the frame dimensions: baseline, extended, progressive
-# and the lossless/arithmetic variants.  C4 (DHT), C8 (JPG) and CC (DAC) are
-# deliberately absent — they are not frame headers.
-_SOF_MARKERS = frozenset(
-    (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
-     0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF))
-
-
-def jpeg_dimensions(data):
-    """Return ``(width, height)`` from a JPEG header, or None if unparsable.
-
-    Only the header is walked, so a truncated payload returns None instead of a
-    guessed size.
-    """
-    data = bytes(data or b"")
-    size = len(data)
-    if size < 4 or not data.startswith(JPEG_SOI):
-        return None
-    index = 2
-    while index + 1 < size:
-        if data[index] != 0xFF:
-            index += 1
-            continue
-        marker = data[index + 1]
-        # Fill bytes (FF FF ...) precede a marker; skip the extra FF.
-        if marker == 0xFF:
-            index += 1
-            continue
-        if marker == 0x00 or 0xD0 <= marker <= 0xD9:
-            index += 2
-            continue
-        if index + 3 >= size:
-            return None
-        length = (data[index + 2] << 8) | (data[index + 3])
-        if length < 2:
-            return None
-        if marker in _SOF_MARKERS:
-            if index + 8 >= size:
-                return None
-            height = (data[index + 5] << 8) | data[index + 6]
-            width = (data[index + 7] << 8) | (data[index + 8])
-            return (width, height) if width and height else None
-        index += 2 + length
-    return None
+from common.jpeg import jpeg_dimensions
 
 
 RATE = 16000
@@ -193,58 +141,17 @@ class AudioTimeline:
         return info
 
 
-class SampleClockAssembler:
-    """Lay arecord chunks back to back; re-anchor only on a real gap.
-
-    The chunk stamps come from arrival times, so their spacing jitters with SSH
-    and scheduling while the samples themselves are continuous. Stamps mark the
-    first sample; the timeline wants the last, so each is shifted by the chunk
-    duration. The first chunk anchors the clock; each later chunk is placed
-    right after the previous one. When a chunk arrives more than ``MAX_GAP_S``
-    after the sample clock says it should have ended, samples were lost
-    upstream: the clock jumps to the arrival time and the timeline pads the
-    hole with silence.
-    """
-
-    def __init__(self, timeline):
-        self.timeline = timeline
-        self.clock_end_ns = None
-        self.reanchors = 0
-
-    def mark_interrupted(self):
-        self.timeline.mark_interrupted()
-
-    def add(self, stamp_ns, pcm):
-        """*stamp_ns* is the chunk's first-sample time, as audio.py publishes it."""
-        if not pcm or len(pcm) % 2 or len(pcm) > RATE * 2:
-            raise RecordingError("INVALID_AUDIO", "Expected bounded mono 16 kHz s16le PCM")
-        duration_ns = round(len(pcm) // 2 * 1e9 / RATE)
-        stamped_end = stamp_ns + duration_ns
-        if self.clock_end_ns is None:
-            placed = stamped_end
-        else:
-            placed = self.clock_end_ns + duration_ns
-            if stamped_end - placed > MAX_GAP_S * 1e9:
-                placed = stamped_end
-                self.reanchors += 1
-        self.clock_end_ns = placed
-        self.timeline.add(placed, pcm)
-
-    def finish(self):
-        return {**self.timeline.finish(),
-                "audio_timestamp_mode": "arrival_anchored_sample_clock",
-                "audio_reanchors": self.reanchors}
-
-
 def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
-            *, collect_audio=True, start_timeout_s=DEFAULT_START_TIMEOUT_S) -> CollectResult:
+            *, collect_audio=True, start_timeout_s=DEFAULT_START_TIMEOUT_S,
+            place_audio: Optional[Callable[["AudioTimeline"], object]] = None) -> CollectResult:
     """Spool JPEGs and PCM, validate all timing constraints.
 
     The first video frame opens the window. *collect_audio=False* records video
     only; with audio, a dead or silent microphone is reported in the result
     instead of aborting the take. *start_timeout_s* bounds the wait for the
-    first video frame. PCM is placed on the timeline by
-    :class:`SampleClockAssembler`.
+    first video frame. *place_audio* wraps the :class:`AudioTimeline` in the
+    robot's placement (an object with ``add``, ``mark_interrupted`` and
+    ``finish``); left as None, chunks go onto the timeline by their stamps.
 
     Returns a :class:`CollectResult`.  Raises :class:`RecordingError` on any
     violation: cancelled, unavailable, clock jump, spool limit.
@@ -310,7 +217,9 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
                 origin_mono = received - age
                 deadline = origin_mono + duration_s
                 if collect_audio:
-                    timeline = SampleClockAssembler(AudioTimeline(wav, origin, duration_s))
+                    timeline = AudioTimeline(wav, origin, duration_s)
+                    if place_audio is not None:
+                        timeline = place_audio(timeline)
                     for stamp, pcm in pre_audio:
                         timeline.add(stamp, pcm)
                 pre_audio.clear()

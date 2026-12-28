@@ -27,8 +27,9 @@ DRIVER = ROOT / "deep_robotics" / "s10_pro"
 sys.path.insert(0, str(ROOT))
 
 from common import snapshot_archive as sa  # noqa: E402
-from deep_robotics.s10_pro import av_recording as recording  # noqa: E402
-from deep_robotics.s10_pro import media_collect  # noqa: E402
+from common import av_recording as recording  # noqa: E402
+from common import media_collect  # noqa: E402
+from deep_robotics.s10_pro import bridge_recording  # noqa: E402
 from deep_robotics.s10_pro.domain_bridge import CoreBridge  # noqa: E402
 from deep_robotics.s10_pro.vision_capture import (  # noqa: E402
     ACTIONS, PROPERTIES, LANE, OWNER, S10VisionCapturePlugin)
@@ -265,10 +266,11 @@ def test_card_is_off_by_default_and_registers_when_enabled(monkeypatch):
 
 def test_dockerfile_installs_the_encoders():
     # Module copies are checked by tests/test_dockerfile_copies.py (import graph);
-    # this pins the apt packages the recorder shells out to.
+    # this pins the encoder check to the binary the recorder runs.
     lines = (DRIVER / "Dockerfile").read_text().splitlines()
-    gate = [line for line in lines if line.startswith("RUN ffmpeg") and "-encoders" in line]
+    gate = [line for line in lines if line.startswith("RUN ") and "-encoders" in line]
     assert len(gate) == 1
+    assert "ffmpeg_executable()" in gate[0]
     assert "' libx264 '" in gate[0] and "' aac '" in gate[0]
 
 
@@ -312,7 +314,7 @@ def test_a_failed_camera_release_is_retried_by_the_next_stop():
         if len(calls) == 1:
             raise RuntimeError("busy")
 
-    source = recording.BridgeInput(bridge, "camera_front", "mic_audio",
+    source = bridge_recording.BridgeInput(bridge, "camera_front", "mic_audio",
                                    acquire_camera=lambda: True, release_camera=release)
     source.start(lambda *item: None)
     with pytest.raises(RuntimeError):
@@ -342,7 +344,7 @@ def test_a_failed_start_reports_its_own_error_not_the_cleanup_one():
         raise RuntimeError("release failed")
 
     bridge = Bridge()
-    source = recording.BridgeInput(bridge, "camera_front", "mic_audio",
+    source = bridge_recording.BridgeInput(bridge, "camera_front", "mic_audio",
                                    acquire_camera=lambda: True, release_camera=release)
     with pytest.raises(ValueError, match="no mic lane"):
         source.start(lambda *item: None)
@@ -365,6 +367,24 @@ def test_the_result_says_audio_was_requested_when_the_mic_is_off(tmp_path, monke
     assert result["audio_state"] == "mic_not_capturing"
 
 
+def test_the_card_places_mic_audio_on_the_sample_clock(tmp_path, monkeypatch):
+    """S10 mic stamps are SSH arrival times; the recorder must get S10's placement."""
+    _short(monkeypatch)
+    nodes = FakeNodes()
+    plugin, notified = _plugin(tmp_path, nodes)
+    hosts = []
+
+    def fake_record_av(host, session, collect_audio, audio_meta):
+        hosts.append(host)
+        return {"ok": True}
+
+    monkeypatch.setattr(recording, "record_av", fake_record_av)
+    admitted = plugin.dispatch("record_video", {"include_audio": False})
+    plugin.response_sent(admitted["action_id"])
+    assert _wait(lambda: notified)
+    assert hosts and hosts[0].place_audio is bridge_recording.SampleClockAssembler
+
+
 def test_the_input_source_ignores_mic_messages_of_another_format():
     """The recorder muxes mono 16 kHz PCM, so that is the only mic format it takes.
 
@@ -377,7 +397,7 @@ def test_the_input_source_ignores_mic_messages_of_another_format():
     bridge._taps_lock = threading.Lock()
     bridge._tap_failures = {}
     got = []
-    source = recording.BridgeInput(bridge, "camera_front", "mic_audio")
+    source = bridge_recording.BridgeInput(bridge, "camera_front", "mic_audio")
     source.start(lambda kind, stamp, data: got.append((kind, data)))
 
     def mic(fmt):
@@ -511,7 +531,7 @@ def test_sample_clock_keeps_bunched_arrivals_and_pads_real_gaps():
     wav = _Wav()
     origin = 1_000_000_000_000
     timeline = media_collect.AudioTimeline(wav, origin, 2)
-    assembler = media_collect.SampleClockAssembler(timeline)
+    assembler = bridge_recording.SampleClockAssembler(timeline)
     chunk = struct.pack("<512h", *([1000] * 512))  # 32 ms
     # audio.py stamps the first sample. Ten chunks arrive in two bunches of
     # five (SSH jitter), starting exactly at the window origin: nothing lost.
@@ -837,7 +857,7 @@ def test_first_sample_stamp_at_origin_is_not_clipped():
     wav = _Wav()
     origin = 5_000_000_000
     timeline = media_collect.AudioTimeline(wav, origin, 1)
-    assembler = media_collect.SampleClockAssembler(timeline)
+    assembler = bridge_recording.SampleClockAssembler(timeline)
     assembler.add(origin, struct.pack("<512h", *([1234] * 512)))
     assert timeline.position == 512 and timeline.padded == 0 and timeline.trimmed == 0
     assert struct.unpack("<h", bytes(wav.data[:2]))[0] == 1234
@@ -857,6 +877,29 @@ def test_bridge_tap_failures_are_throttled(capsys):
         bridge._run_taps("camera_front", object())
     lines = [line for line in capsys.readouterr().out.splitlines() if "tap failed" in line]
     assert len(lines) == 2 and "count=1:" in lines[0] and "count=100:" in lines[1]
+
+
+def test_a_working_tap_resets_the_failure_count(capsys):
+    bridge = CoreBridge.__new__(CoreBridge)
+    bridge._taps = {}
+    bridge._taps_lock = threading.Lock()
+    bridge._tap_failures = {}
+    failing = [True]
+
+    def flaky(_message):
+        if failing[0]:
+            raise RuntimeError("boom")
+
+    bridge.add_tap("camera_front", flaky)
+    for _ in range(5):
+        bridge._run_taps("camera_front", object())
+    failing[0] = False
+    bridge._run_taps("camera_front", object())
+    assert bridge._tap_failures == {}
+    failing[0] = True
+    bridge._run_taps("camera_front", object())
+    lines = [line for line in capsys.readouterr().out.splitlines() if "tap failed" in line]
+    assert len(lines) == 2 and "count=1:" in lines[1]
 
 
 def test_input_buffer_rejects_stale_stamps():

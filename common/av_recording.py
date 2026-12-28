@@ -1,28 +1,20 @@
-"""Video recording for the S10 Pro ``vision_capture`` card.
+"""Video recording for a ``vision_capture`` card.
 
-Two halves:
-
-- the input source, :class:`BridgeInput`: the card taps ``CoreBridge`` in
-  process. The S10 driver publishes the front camera and the microphone into
-  Agent Core's DDS domain from loopback-only bridge processes, so a second
-  subscriber inside the driver would need its own DDS profile. Instead both
-  inputs come from taps: the bridge hands the recorder each message object
-  before it is queued for DDS, with the stamp the publisher put in the header.
-- the recorder: a bounded input buffer, the ffmpeg concat list and encode
-  command, the hidden-temp-file encode with cancel and timeout, and
-  :func:`record_av`, which collects, encodes and publishes one take.
+A bounded input buffer, the ffmpeg concat list and encode command, the
+hidden-temp-file encode with cancel and timeout, and :func:`record_av`, which
+collects, encodes and publishes one take.
 
 The card supplies a :class:`RecordingHost` whose ``source`` is an input source
 with two methods: ``start(put)`` begins delivering video and audio and calls
 ``put(kind, stamp_ns, data)`` for each item, and ``stop()`` ends delivery.
 
-This is the A3 driver's recorder, brought here for this card. A3, G1 and bumi
-carry their own copies; one shared recorder for all of them is tracked in #999.
+Taken from the A3 driver's recorder. S10 Pro is the only user today
+(``deep_robotics/s10_pro/bridge_recording.py`` is its input source); A3, G1
+and bumi still carry their own recorders, and moving them here is #999.
 
 ``media_collect`` owns the collection loop and audio placement; this module
 imports it one-way.
 """
-
 
 import re
 import subprocess
@@ -38,8 +30,8 @@ from uuid import uuid4
 
 from common import snapshot_archive as sa
 from common.ffmpeg import ffmpeg_executable
-from deep_robotics.s10_pro.media_collect import (
-    DEFAULT_START_TIMEOUT_S, RATE, RecordingError, collect, looks_like_jpeg)
+from common.jpeg import looks_like_jpeg
+from common.media_collect import DEFAULT_START_TIMEOUT_S, RATE, RecordingError, collect
 
 ENCODE_TIMEOUT_S = 30
 MAX_QUEUE_ITEMS = 512
@@ -195,8 +187,11 @@ class RecordingHost:
     # How long to wait for the first video frame (a cold camera can be slow to
     # start); the card sets it from ``frame_wait_s``.
     start_timeout_s: float = DEFAULT_START_TIMEOUT_S
-    timestamp_source: str = "bridge_publish_header"
+    timestamp_source: str = "header_stamp"
     camera: Optional[str] = None
+    # Wraps the audio timeline in the robot's PCM placement; see
+    # media_collect.collect. None places chunks by their stamps.
+    place_audio: Optional[Callable] = None
 
 
 def _encode(session, spool_dir, frames, output_dir, audio_path=None):
@@ -269,7 +264,8 @@ def record_av(host, session, *, collect_audio=True, audio_meta=None):
         with tempfile.TemporaryDirectory(prefix=".av-", dir=str(directory)) as tmp:
             result = collect(buffer, Path(tmp), session.duration_s, session.cancel_event,
                              collect_audio=collect_audio,
-                             start_timeout_s=host.start_timeout_s)
+                             start_timeout_s=host.start_timeout_s,
+                             place_audio=host.place_audio)
             # Stop feeding the buffer before the CPU-heavy encode.
             stopped = stop_source(host.source)
             audio_path = (Path(tmp) / "audio.wav") if collect_audio else None
@@ -325,106 +321,3 @@ def record_av(host, session, *, collect_audio=True, audio_meta=None):
             # plus the final name if this take published it. A refused publish
             # registers nothing final, so an earlier recording's file survives.
             session.discard_output()
-
-def message_stamp_ns(message):
-    """ROS header stamp of *message* in nanoseconds, or 0 when absent."""
-    header = getattr(message, "header", None)
-    stamp = getattr(header, "stamp", None)
-    if stamp is None:
-        return 0
-    return int(getattr(stamp, "sec", 0)) * 1_000_000_000 + int(getattr(stamp, "nanosec", 0))
-
-
-class BridgeInput:
-    """Input source for :class:`RecordingHost`: the bridge's video and mic lanes.
-
-    ``start(put)`` keeps the front RTSP pull alive for the take and adds a tap
-    per lane; every message is handed to ``put`` with its header stamp.
-    ``stop()`` removes the taps and releases the camera. It is idempotent, so
-    the recorder may call it after a successful collection and again during
-    cleanup.
-
-    The S10 mic stamps are SSH arrival times, so PCM is placed on a sample
-    clock: see ``SampleClockAssembler``.
-    """
-
-    def __init__(self, bridge, video_lane, audio_lane, *, collect_audio=True,
-                 acquire_camera: Optional[Callable[[], Optional[bool]]] = None,
-                 release_camera: Optional[Callable[[], None]] = None,
-                 unconfigured_message="The camera stream is not configured"):
-        self._bridge = bridge
-        self._video_lane = video_lane
-        self._audio_lane = audio_lane
-        self._unconfigured_message = unconfigured_message
-        self._collect_audio = collect_audio
-        self._acquire_camera = acquire_camera
-        self._release_camera = release_camera
-        self._taps = []
-        self._camera_held = False
-        self.started = False
-
-    def start(self, put):
-        if self.started:
-            return
-        if self._acquire_camera is not None:
-            # False: the lane has no RTSP URL or media_workers is off. Waiting
-            # start_timeout_s for a frame that cannot come would misreport a
-            # config error as a slow stream.
-            if self._acquire_camera() is False:
-                raise RecordingError("CAMERA_UNAVAILABLE", self._unconfigured_message)
-            self._camera_held = True
-
-        def on_video(message):
-            put("video", message_stamp_ns(message), bytes(getattr(message, "data", b"") or b""))
-
-        def on_audio(message):
-            # The recorder muxes mono 16 kHz s16le PCM. audio.py is the only
-            # publisher on the mic lane today; anything else is ignored here
-            # instead of reaching the buffer, where it would end the take.
-            if getattr(message, "format", None) != "audio/pcm-16k":
-                return
-            put("audio", message_stamp_ns(message), bytes(getattr(message, "data", b"") or b""))
-
-        try:
-            self._bridge.add_tap(self._video_lane, on_video)
-            self._taps.append((self._video_lane, on_video))
-            if self._collect_audio:
-                self._bridge.add_tap(self._audio_lane, on_audio)
-                self._taps.append((self._audio_lane, on_audio))
-        except Exception:
-            # Report why the start failed, not a cleanup error on top of it;
-            # record_av calls stop() again in its cleanup and retries there.
-            try:
-                self.stop()
-            except Exception:
-                pass
-            raise
-        self.started = True
-
-    def stop(self):
-        """Remove the taps and release the camera.
-
-        Raises when a tap or the camera could not be released, and keeps what
-        is still held, so the recorder's cleanup can call ``stop()`` again and
-        retry instead of leaving the front lane held by a finished take.
-        """
-        kept = []
-        for lane, callback in self._taps:
-            try:
-                self._bridge.remove_tap(lane, callback)
-            except Exception:
-                kept.append((lane, callback))
-        self._taps = kept
-        failure = None
-        if self._camera_held and self._release_camera is not None:
-            try:
-                self._release_camera()
-                self._camera_held = False
-            except Exception as exc:
-                print(f"[vision_capture] release_camera failed: {exc}", flush=True)
-                failure = exc
-        self.started = False
-        if failure is not None:
-            raise failure
-        if kept:
-            raise RuntimeError(f"could not remove {len(kept)} bridge tap(s)")

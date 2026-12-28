@@ -1,9 +1,10 @@
-"""Tests for the S10 Pro collection loop: ``deep_robotics/s10_pro/media_collect.py``.
+"""Tests for the collection loop S10 Pro uses: ``common/media_collect.py``.
 
 Tests use StubBuffer to bypass InputBuffer's wall-clock stamp validation
 and focus on collect's own logic: deadlines, idle detection, clock drift,
-spool limits, and frame ordering. PCM is placed by ``SampleClockAssembler``,
-which is also exercised through the card in ``test_s10_vision_capture.py``.
+spool limits, and frame ordering. Without ``place_audio`` PCM is placed by its
+stamps; S10's ``SampleClockAssembler`` is exercised through the card in
+``test_s10_vision_capture.py``.
 """
 
 import sys
@@ -16,8 +17,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from deep_robotics.s10_pro import media_collect
-from deep_robotics.s10_pro.media_collect import collect, CollectResult, RecordingError
+from common import media_collect
+from common.media_collect import collect, CollectResult, RecordingError
 
 
 JPEG = b"\xff\xd8payload\xff\xd9"
@@ -180,7 +181,7 @@ class TestFrameOrdering:
 class TestCompletion:
     def test_collect_uses_the_real_input_buffer(self, tmp_path):
         # Real InputBuffer pacing: wall-clock stamps, 32 ms audio chunks.
-        from deep_robotics.s10_pro.av_recording import InputBuffer
+        from common.av_recording import InputBuffer
         pcm32 = b"\x00\x01" * 512  # 32 ms at 16 kHz, like the A3 media node
         buf = InputBuffer()
         stop = threading.Event()
@@ -281,3 +282,42 @@ def test_video_only_collect_skips_audio(tmp_path):
     assert result.audio_info is None
     assert result.frames
     assert not (tmp_path / "audio.wav").exists()
+
+
+def test_place_audio_wraps_the_timeline(tmp_path):
+    """The caller's placement receives every chunk and reports the result."""
+    origin = time.monotonic()
+    items = [_frame("video", 0.0, origin)]
+    for i in range(1, 30):
+        items.append(_frame("video", i * 0.033, origin))
+        items.append(_frame("audio", i * 0.033, origin))
+    seen = []
+
+    class Placement:
+        def __init__(self, timeline):
+            self.timeline = timeline
+
+        def mark_interrupted(self):
+            self.timeline.mark_interrupted()
+
+        def add(self, stamp_ns, pcm):
+            seen.append(stamp_ns)
+            self.timeline.add(stamp_ns, pcm)
+
+        def finish(self):
+            return {**self.timeline.finish(), "placed_by": "caller"}
+
+    result = collect(StubBuffer(items), tmp_path, 1, threading.Event(), place_audio=Placement)
+    assert result.audio_info["placed_by"] == "caller"
+    assert len(seen) == 29
+
+
+def test_without_place_audio_chunks_go_by_their_stamps(tmp_path):
+    origin = time.monotonic()
+    items = [_frame("video", 0.0, origin)]
+    for i in range(1, 30):
+        items.append(_frame("video", i * 0.033, origin))
+        items.append(_frame("audio", i * 0.033, origin))
+    result = collect(StubBuffer(items), tmp_path, 1, threading.Event())
+    assert "placed_by" not in result.audio_info
+    assert result.audio_info["audio_samples"] == 16000

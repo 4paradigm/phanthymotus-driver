@@ -104,6 +104,12 @@ class CoreBridge:
                     self._tap_failures[lane] = count
                 if _should_log_failure(count):
                     print(f"[dds-bridge] tap failed lane={lane} count={count}: {exc!r}", flush=True)
+            else:
+                # As in _run_publisher: a delivery that works again starts the
+                # count over, so the next failure is logged.
+                if lane in self._tap_failures:
+                    with self._taps_lock:
+                        self._tap_failures.pop(lane, None)
 
     def publish(self, lane, topic, msg_type, serialize_message, message) -> bool:
         """Report local queue acceptance. DDS delivery happens in a separate process."""
