@@ -791,8 +791,24 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                         self.assertEqual(schema["x-completion"]["timeout"], expected_acp)
                         self.assertGreater(schema["x-completion"]["timeout"], cfg["control_timeout_s"] + cfg["timeout_s"])
                     self.assertEqual(set(schema["properties"]["action"]["enum"]), set(schema["x-action-params"]))
-                # stop_all_device must NOT bind on_interrupt_all (user chat barge-in must never abort pipetting).
-                self.assertNotIn("x-hooks", tools["device"]["inputSchema"])
+                # Interrupt/stop actions must be barrier-exempt (on_interrupt_*) in live/simulation
+                # WITHOUT binding on_interrupt_all / on_interrupt_speak (so user chat barge-in never aborts pipetting).
+                if cfg["mode"] == "live_readonly":
+                    self.assertNotIn("x-hooks", tools["device"]["inputSchema"])
+                    self.assertNotIn("x-hooks", tools["modules"]["inputSchema"])
+                else:
+                    dev_hooks = tools["device"]["inputSchema"]["x-hooks"]
+                    mod_hooks = tools["modules"]["inputSchema"]["x-hooks"]
+                    self.assertEqual(dev_hooks["on_interrupt_motion"], {"action": "stop_all_device"})
+                    self.assertEqual(dev_hooks["on_interrupt_dialog"], {"action": "resolve_dialog"})
+                    self.assertEqual(mod_hooks["on_interrupt_scan"], {"action": "stop_scan"})
+                    self.assertEqual(mod_hooks["on_interrupt_temp"], {"action": "temp_stop"})
+                    self.assertEqual(mod_hooks["on_interrupt_shaker"], {"action": "heater_shaker_stop"})
+                    self.assertEqual(mod_hooks["on_interrupt_pcr"], {"action": "pcr_stop"})
+                    for hooks in (dev_hooks, mod_hooks):
+                        self.assertNotIn("on_interrupt_all", hooks)
+                        self.assertNotIn("on_interrupt_speak", hooks)
+                        self.assertTrue(all(h.startswith("on_interrupt") for h in hooks))
 
     def test_per_card_lifecycle_is_reversible_and_isolated(self):
         with patch.dict(os.environ, {}, clear=True):

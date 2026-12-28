@@ -406,8 +406,8 @@ CARD_SPECS: dict[str, dict] = {
             "move_robot_to_safe": ([], [], "Move pipette robotic arm to safe position (ACP async)"),
             "move_claw_to_safe": ([], [], "Move gripper claw to safe position (ACP async)"),
             "initialize_data": ([], [], "Clear residual deck, sample, and tip state from previous runs (ACP async)"),
-            "stop_all_device": ([], [], "Emergency stop all hardware (explicit call only, lock-free short timeout; not bound to chat barge-in)"),
-            "resolve_dialog": (["dialog_id", "user_selection", "user_content"], ["user_selection"], "Respond to a blocking dialog (status 700); note 3 - Stop aborts the active protocol"),
+            "stop_all_device": ([], [], "Emergency stop all hardware (bypasses ACP barrier via on_interrupt_motion; not fired on chat barge-in)"),
+            "resolve_dialog": (["dialog_id", "user_selection", "user_content"], ["user_selection"], "Respond to a blocking dialog (status 700, bypasses ACP barrier via on_interrupt_dialog); note 3 - Stop aborts the active protocol"),
         },
         "properties": {
             "dialog_id": {"type": "string", "description": "Blocking dialog ID; leave empty to match all pending commands"},
@@ -415,6 +415,10 @@ CARD_SPECS: dict[str, dict] = {
             "user_content": {"type": "string", "description": "Optional callback payload text"},
         },
         "async_actions": ["initialize", "home_all", "move_robot_to_safe", "move_claw_to_safe", "initialize_data"],
+        "hooks": {
+            "on_interrupt_motion": {"action": "stop_all_device"},
+            "on_interrupt_dialog": {"action": "resolve_dialog"},
+        },
     },
     "worktable": {
         "kind": "actuator",
@@ -624,5 +628,11 @@ CARD_SPECS: dict[str, dict] = {
             "open_door": _bool_select(False, "Also open PCR door when stopping (default false)"),
         },
         "async_actions": ["scan", "temp_set", "heater_shaker_set", "pcr_door", "pcr_run"],
+        "hooks": {
+            "on_interrupt_scan": {"action": "stop_scan"},
+            "on_interrupt_temp": {"action": "temp_stop"},
+            "on_interrupt_shaker": {"action": "heater_shaker_stop"},
+            "on_interrupt_pcr": {"action": "pcr_stop"},
+        },
     },
 }

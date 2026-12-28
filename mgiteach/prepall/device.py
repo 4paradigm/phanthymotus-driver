@@ -215,7 +215,7 @@ class ISWDevice:
     def _safe_sensor_read(self, action: str, args: dict | None = None) -> dict:
         try:
             return self._dispatch_sensor(action, args or {})
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
             return {"error": str(exc)}
 
     def _read_sensor_snapshot(self, tool_name: str) -> dict:
@@ -978,6 +978,7 @@ class PrepALLCard:
         self.properties = spec.get("properties", {})
         self.readonly_actions = tuple(spec.get("readonly_actions", ()))
         self.async_actions = list(spec.get("async_actions", []))
+        self.hooks = spec.get("hooks")
         self.backend = backend
         self.mode = mode
         self.acp_timeout = acp_timeout
@@ -1008,6 +1009,8 @@ class PrepALLCard:
             schema["x-resource"] = RESOURCE_DECK
             if self.async_actions:
                 schema["x-completion"] = {"actions": list(self.async_actions), "timeout": self.acp_timeout}
+            if self.hooks and self.mode != "live_readonly":
+                schema["x-hooks"] = dict(self.hooks)
         mode_label = {"simulation": "simulation", "live_readonly": "ISW read-only", "live": "ISW live"}[self.mode]
         definition = tool(self.name, self.kind, f"PrepALL {self.label} ({mode_label})", schema)
         if self.kind == "sensor":
