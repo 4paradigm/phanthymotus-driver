@@ -18,7 +18,7 @@ import pytest
 import yaml
 
 from common.vendor_runtime import DriverBundle, load_config, make_handler
-from rokae.helios import head
+from rokae.helios import head, inex_session
 from rokae.helios.arm_teach import AcceptedTeachAction
 from rokae.helios.head import HeliosHead, InexHeadSession
 
@@ -143,9 +143,9 @@ def timed_session(monkeypatch, mock_head_socket):
 
 
 @pytest.mark.parametrize("action, args, expected_seconds", [
-    ("nod", {}, 4 * (0.9 + 0.45 + 0.15 + 2 + 0.9)),
-    ("scan", {}, 8 * 3.40 + (25 + 7 * 25.5) / 25 + 4 * 1.9),
-    ("shake", {"cycles": 5}, 4.40 + 9 * (2.40 + 1.5 * 50.5 / 25) + 4.42),
+    ("nod", {}, 4 * (0.9 + 0.45 + 0.45 + 2 + 0.9)),
+    ("scan", {}, 8 * 3.70 + (25 + 7 * 25.5) / 25 + 4 * 1.9),
+    ("shake", {"cycles": 5}, 4.70 + 9 * (2.70 + 1.5 * 50.5 / 25) + 4.72),
 ])
 def test_preflight_reserves_travel_dwell_and_one_inflight_renewal(monkeypatch, timed_session, action, args, expected_seconds):
     driver = enabled_driver()
@@ -187,7 +187,7 @@ def test_slow_renewal_never_spends_next_move_or_cleanup_time(monkeypatch, timed_
     timed_session.ensure_head_power.side_effect = use_remaining_power_time
     monkeypatch.setattr(head.asyncio, "wait_for", use_whole_window)
     asyncio.run(enabled_driver().execute([((25, 0), 0), ((0, 0), 0)], 25, threading.Event()))
-    assert limits == pytest.approx([4.40, 3.52 + 0.1])
+    assert limits == pytest.approx([4.70, 3.82 + 0.1])
     assert clock.monotonic() == pytest.approx(head.MAX_SEQUENCE_SECONDS)
 
 
@@ -634,6 +634,63 @@ def reset_feedback(monkeypatch, mock_head_socket):
     return readings
 
 
+@pytest.mark.parametrize("pitch, powered, after_check, expected, loads", [
+    (0.1, False, None, "error", 0),
+    (0.1, True, None, "error", 0),
+    (0.0, True, 0.1, "error", 0),
+    (0.0, True, None, "completed", 2),
+    (0.51, True, None, "completed", 1),
+])
+def test_small_nod_reports_if_all_targets_are_skipped(
+    monkeypatch, configured_core, reset_feedback, pitch, powered, after_check, expected, loads,
+):
+    readings = reset_feedback
+    readings[head.JOINT]["pos"]["head"][1] = math.radians(pitch)
+    if not powered:
+        readings[head.SYSTEM].update(powered_mask=0, state=0)
+    sent, targets = [], []
+    if after_check is not None:
+        # Feedback can change between preflight and the first move.
+        async def refresh_pose(session, deadline):
+            readings[head.JOINT]["pos"]["head"][1] = math.radians(after_check)
+
+        monkeypatch.setattr(InexHeadSession, "ensure_head_power", refresh_pose)
+
+    async def rpc(session, method, params, **kwargs):
+        sent.append(method)
+        if method == "session/status":
+            return {"mine": session.owned, "held": session.owned}
+        if method in ("session/acquire", "session/heartbeat"):
+            return {"mine": True}
+        if method == "session/release":
+            return {}
+        if method == "robot/load_joint_waypoints":
+            targets.append(params["waypoints"][0]["joints"])
+            return {"status": 0}
+        if method == "robot/start_joint_waypoint_path":
+            readings[head.JOINT]["pos"]["head"] = list(map(math.radians, targets[-1]))
+            return {"motion_active": 1}
+        raise AssertionError(method)
+
+    monkeypatch.setattr(InexHeadSession, "rpc", rpc)
+    monkeypatch.setattr(InexHeadSession, "head_limits", AsyncMock(return_value=head.HEAD_MODEL_LIMITS_DEG))
+    driver = enabled_driver()
+    complete = capture_completion(monkeypatch)
+    action = driver.dispatch("nod", {"confirm_motion": True, "nod_amplitude": 0.51, "cycles": 1})
+    worker = driver.worker
+    driver.response_sent(action["action_id"])
+    action_id, status, result = complete()
+    worker.join(timeout=2)
+    assert not worker.is_alive() and action_id == action["action_id"]
+    assert status == result["state"] == expected
+    assert "robot/power_on" not in sent
+    assert len(targets) == sent.count("robot/start_joint_waypoint_path") == loads
+    assert sent[-2:] == ["session/release", "session/status"]
+    if not loads:
+        assert "未执行" in result["error"]
+    assert driver.dispatch("stop", {}) == {"state": "idle"}
+
+
 @pytest.mark.parametrize("event, expected, error", [
     ("idle", "completed", None),
     ("stop", "cancelled", None),
@@ -912,7 +969,8 @@ def test_head_rechecks_control_and_feedback_between_load_and_start(event, native
 
     async def receive(timeout):
         if socket.send_json.await_count == 4:
-            assert 0 < timeout <= head.LEASE_INTERVAL_S
+            # Subtracting large monotonic timestamps can round up slightly.
+            assert 0 < timeout <= head.RPC_TIMEOUT_S + 1e-6
             if event == "stop":
                 cancelled.set()
             if event == "timeout":
@@ -947,6 +1005,47 @@ def test_head_rechecks_control_and_feedback_between_load_and_start(event, native
         ]
         native_head.stdin.write.assert_called_once_with(b"cancel\n")
         assert not frames and session.load_state is None and not session.owned
+
+
+def test_post_load_status_can_span_a_heartbeat_interval(monkeypatch):
+    clock = Mock()
+    clock.monotonic.return_value = 0.0
+    monkeypatch.setattr(head, "time", clock)
+    monkeypatch.setattr(inex_session, "time", clock)
+    replies, sent = [], []
+    readings = feedback()
+
+    async def send(request):
+        method = request["method"]
+        sent.append(method)
+        if method == "robot/load_joint_waypoints":
+            result = {"status": 0}
+        elif method == "robot/start_joint_waypoint_path":
+            result = {"motion_active": 1, "status": 0}
+        else:
+            assert method in ("session/heartbeat", "session/status")
+            result = {"mine": True, "held": True}
+        replies.append({"id": request["id"], "result": result})
+        if method == "robot/start_joint_waypoint_path":
+            reached = feedback()
+            reached[head.JOINT]["pos"]["head"][0] = math.radians(10)
+            replies.extend({"method": topic, "params": reached[topic]} for topic in head.TOPICS)
+
+    async def receive(timeout):
+        if len(sent) == 4:
+            assert sent[-2:] == ["robot/load_joint_waypoints", "session/status"]
+            assert timeout == pytest.approx(0.45)
+            clock.monotonic.return_value += 0.25
+        return replies.pop(0)
+
+    assert head.LEASE_INTERVAL_S == 0.15
+    session = InexHeadSession(Mock(send_json=send, receive_json=receive), threading.Event())
+    session.state = {k: (0, v) for k, v in readings.items()}
+    session.owned = True
+    asyncio.run(session.move([10, 0], 25))
+    assert sent == ["session/heartbeat", "session/status", "robot/load_joint_waypoints",
+                    "session/status", "robot/start_joint_waypoint_path", "session/heartbeat", "session/status"]
+    assert not session.pending and not session.motion_requested
 
 
 def test_scan_dwell_renews_lease_until_operator_takes_over(monkeypatch):
@@ -1391,7 +1490,7 @@ def test_head_start_and_halt_use_controller_deadlines_without_slowing_heartbeat(
             assert params == {"part": 3, "waypoints": [{"joints": [25, 0], "blend_deg": 0}], "speed_scale": 1.0}
             return {"status": 0}
         if method == "session/status":
-            assert timeout == (head.LEASE_INTERVAL_S if session.load_state else None)
+            assert timeout is None and session.rpc_timeout == 0.45
             return {"mine": True, "held": True}
         assert timeout == 2
         if method == "robot/start_joint_waypoint_path":
@@ -2024,7 +2123,7 @@ def test_unconfirmed_completion_blocks_next_motion(monkeypatch, capsys, reply_wr
         driver.response_sent(head.AdmittedAction(action_id))
     else:
         monkeypatch.setattr(head, "MCP_RESPONSE_TIMEOUT_SECONDS", 0)
-    driver.run_action(action_id, [], 25, {}, cancelled, notify)
+    driver.run_action(action_id, [], 25, {}, cancelled, notify, action="reset")
     if reply_written:
         notify.assert_awaited_once_with("head_gesture_test", "completed", {"state": "completed"})
         reason = "did not acknowledge"
@@ -2055,7 +2154,7 @@ def test_callback_exception_keeps_motion_blocked(monkeypatch, capsys, failure):
     action_id = "head_gesture_bad_ack"
     driver._completion_gate.open(action_id)
     driver.response_sent(head.AdmittedAction(action_id))
-    driver.run_action(action_id, [], 25, {}, threading.Event(), AsyncMock(side_effect=failure))
+    driver.run_action(action_id, [], 25, {}, threading.Event(), AsyncMock(side_effect=failure), action="reset")
 
     assert type(failure).__name__ in capsys.readouterr().out
     assert driver.dispatch("info", {})["completion_failed"] is True
@@ -2082,7 +2181,7 @@ def test_long_motion_does_not_add_another_mcp_timeout(monkeypatch):
     monkeypatch.setattr(driver, "execute", AsyncMock())
     action_id = "head_gesture_test"
     monkeypatch.setattr(driver._completion_gate, "wait", Mock(return_value=True))
-    driver.run_action(action_id, [], 25, {}, threading.Event(), AsyncMock())
+    driver.run_action(action_id, [], 25, {}, threading.Event(), AsyncMock(), action="reset")
     driver._completion_gate.wait.assert_called_once_with(action_id, timeout=0)
     schema = driver.get_tool()["inputSchema"]
     assert head.MAX_SEQUENCE_SECONDS == 52

@@ -114,12 +114,12 @@ PARAMETERS = {
 
 
 def _move_timeout(distance_deg, speed_deg_s):
-    # Budget one lease interval for the post-load ownership round trip.
+    # Load and the ownership recheck each need a full RPC window.
     # Only the start acknowledgement overlaps travel.
     # Arrival feedback can be buffered during the last inline renewal.
     travel = distance_deg / speed_deg_s
     travel_window = travel + max(FEEDBACK_MAX_AGE_S, travel / 2)
-    return (2 * RENEWAL_TIMEOUT_S + RPC_TIMEOUT_S + LEASE_INTERVAL_S
+    return (2 * RENEWAL_TIMEOUT_S + 2 * RPC_TIMEOUT_S
             + max(RPC_REPLY_TIMEOUT_S, travel_window))
 
 
@@ -460,13 +460,14 @@ class InexHeadSession(InexSocketSession):
             raise RuntimeError("Current head pose is outside the allowed start range")
         return angles
 
-    async def move(self, target, speed_deg_s):
+    async def move(self, target, speed_deg_s) -> bool:
+        """Return whether a waypoint was started and reached."""
         if self.check():
             raise RuntimeError("iNex planner is busy")
         current = self.start_angles_deg()
         travel_deg = max(abs(a - b) for a, b in zip(current, target))
         if travel_deg <= HEAD_TARGET_TOLERANCE_DEG:
-            return
+            return False
         await self.renew_lease()
         if self.check():
             raise RuntimeError("iNex planner became busy")
@@ -492,7 +493,7 @@ class InexHeadSession(InexSocketSession):
         self.start_angles_deg()
         # A takeover can race the load acknowledgement. Do not start a new
         # segment on the pre-load heartbeat while a control event is buffered.
-        status = await self.rpc("session/status", {}, timeout=LEASE_INTERVAL_S)
+        status = await self.rpc("session/status", {})
         if not self.owned or status.get("mine") is False:
             self.control_transferred()
         if status.get("mine") is not True or status.get("held") is not True:
@@ -518,7 +519,7 @@ class InexHeadSession(InexSocketSession):
                     and all(abs(a - b) <= HEAD_TARGET_TOLERANCE_DEG
                             for a, b in zip(self.head_angles_deg(), target))):
                 self.motion_requested = False
-                return
+                return True
             await self.receive(0.08)
 
     async def dwell(self, seconds):
@@ -800,6 +801,7 @@ class HeliosHead:
             cancelled = threading.Event()
             worker = threading.Thread(
                 target=self.run_action, args=(action_id, waypoints, speed, result, cancelled, callback),
+                kwargs={"action": action},
                 name="helios-head-gesture", daemon=True,
             )
             if self.motion_gate is not None and not self.motion_gate.acquire(blocking=False):
@@ -824,10 +826,12 @@ class HeliosHead:
         if isinstance(action_id, AdmittedAction):
             self._completion_gate.release(str(action_id))
 
-    def run_action(self, action_id, waypoints, speed, result, cancelled, callback):
+    def run_action(self, action_id, waypoints, speed, result, cancelled, callback, *, action):
         response_deadline = time.monotonic() + MCP_RESPONSE_TIMEOUT_SECONDS
         try:
-            asyncio.run(self.execute(waypoints, speed, cancelled))
+            moved = asyncio.run(self.execute(waypoints, speed, cancelled))
+            if not moved and action != "reset":
+                raise ValueError("所有目标均在到位容差内，未执行头部手势，请增大幅度")
             status = "completed"
         except HeadMotionCancelled:
             status = "cancelled"
@@ -876,7 +880,7 @@ class HeliosHead:
             return [((amplitude, 0), dwell), center, ((-amplitude, 0), dwell), center] * cycles
         return [((-amplitude, 0), 0), ((amplitude, 0), 0)] * cycles + [center]
 
-    async def execute(self, waypoints, speed_deg_s, cancelled):
+    async def execute(self, waypoints, speed_deg_s, cancelled) -> bool:
         sequence_deadline = time.monotonic() + MAX_SEQUENCE_SECONDS
         if cancelled.is_set():
             raise HeadMotionCancelled("Head action cancelled")
@@ -916,14 +920,13 @@ class HeliosHead:
                     if any(low >= high for low, high in bounds):
                         raise RuntimeError("iNex 头部软限位与原厂模型没有有效交集")
                     session.start_bounds = bounds
-                    current = session.start_angles_deg()
+                    initial = session.start_angles_deg()
+                    current = initial
                     plan = []
-                    needs_motion = False
                     for target, hold in waypoints:
                         if any(not low <= value <= high for value, (low, high) in zip(target, bounds)):
                             raise ValueError(f"头部目标 {target} 超出 iNex 允许范围")
                         distance = max(abs(a - b) for a, b in zip(current, target))
-                        needs_motion |= distance > HEAD_TARGET_TOLERANCE_DEG
                         # A previous waypoint can finish anywhere inside its tolerance.
                         if plan:
                             distance += HEAD_TARGET_TOLERANCE_DEG
@@ -933,8 +936,11 @@ class HeliosHead:
                         dwell_s = hold + RENEWAL_TIMEOUT_S if hold else 0
                         plan.append((target, hold, move_s, dwell_s))
                         current = target
-                    if not needs_motion:
-                        return
+                    # A skipped target does not change the pose. Check all
+                    # targets against the measured pose before requesting power.
+                    if all(abs(a - b) <= HEAD_TARGET_TOLERANCE_DEG
+                           for target, _ in waypoints for a, b in zip(initial, target)):
+                        return False
                     if not (INEX_SDK_DIR / "env.sh").is_file() or not INEX_MACHINE_ID_FILE.is_file():
                         raise RuntimeError("Head queue cleanup requires the iNex SDK and machine ID")
                     host = urlsplit(self.url).hostname
@@ -952,6 +958,7 @@ class HeliosHead:
                     if planned_seconds > remaining:
                         raise ValueError("等待头部上电后剩余时间不足，请缩短动作")
 
+                    moved = False
                     for target, hold, move_s, dwell_s in plan:
                         remaining = sequence_deadline - time.monotonic()
                         if remaining < travel_remaining:
@@ -963,7 +970,8 @@ class HeliosHead:
                         travel_remaining -= base_move_s + dwell_s
                         move_s = base_move_s + min(RENEWAL_TIMEOUT_S, spare)
                         try:
-                            await asyncio.wait_for(session.move(list(target), speed_deg_s), move_s)
+                            if await asyncio.wait_for(session.move(list(target), speed_deg_s), move_s):
+                                moved = True
                         except (asyncio.TimeoutError, TimeoutError) as exc:
                             actual = [round(angle, 2) for angle in session.head_angles_deg()]
                             raise TimeoutError(
@@ -978,6 +986,7 @@ class HeliosHead:
                                 await asyncio.wait_for(session.dwell(hold), min(dwell_s, available))
                             except (asyncio.TimeoutError, TimeoutError) as exc:
                                 raise TimeoutError(f"头部观察停留超时。{exc}") from exc
+                    return moved
                 except Exception as exc:
                     failure = str(exc) or type(exc).__name__
                     if isinstance(exc, HeadCleanupError):

@@ -30,6 +30,27 @@ def test_lease_renewal_detects_takeover_after_successful_heartbeat(side, heartbe
     assert [call.args[0] for call in client.rpc.await_args_list] == ["session/heartbeat", "session/status"]
 
 
+@pytest.mark.parametrize("side", ["head", "left", "right", "body"])
+@pytest.mark.parametrize("mine", [False, True, None, 0])
+def test_release_needs_explicit_loss_on_the_original_connection(side, mine):
+    if side == "head":
+        client = InexHeadSession(None, threading.Event())
+        release = client.release_lease
+    else:
+        client = joint_controller.InexSession(side)
+        client.client = Mock(close=AsyncMock())
+        release = client.close
+    client.owned = True
+    client.rpc = AsyncMock(side_effect=[{}, {} if mine is None else {"mine": mine}])
+    if mine is False:
+        asyncio.run(release())
+    else:
+        with pytest.raises(RuntimeError, match="cannot confirm"):
+            asyncio.run(release())
+    assert not client.owned
+    assert [c.args[0] for c in client.rpc.await_args_list] == ["session/release", "session/status"]
+
+
 @pytest.fixture
 def session():
     socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock())
@@ -101,6 +122,28 @@ def test_head_soft_limit_exception_does_not_relax_joint_checks(side, axes, ack, 
     else:
         with pytest.raises(RuntimeError, match="robot/get_soft_limits"):
             asyncio.run(client.soft_limits())
+
+
+@pytest.mark.parametrize("reply, head_accepts, joint_accepts", [
+    ({"motion_mode": 1, "motion_active": 1}, True, False),
+    ({"motion_mode": 1, "motion_active": False}, False, False),
+    ({"status": 0}, True, True),
+    ({"status": 1}, False, False),
+])
+def test_head_halt_acknowledgement_does_not_relax_joint_protocol(session, reply, head_accepts, joint_accepts):
+    # This checks the provisional acknowledgement only, not standstill.
+    frame = {"id": 1, "result": reply}
+    session.socket.receive_json.return_value = frame
+    joint = joint_controller.InexSession("left")
+    joint.owned = True
+    joint.socket = Mock(send_json=AsyncMock())
+    joint.receive = AsyncMock(return_value=frame)
+    for request, accepts in ((session.request_halt, head_accepts), (joint.halt, joint_accepts)):
+        if accepts:
+            asyncio.run(request())
+        else:
+            with pytest.raises(RuntimeError):
+                asyncio.run(request())
 
 
 def test_power_error_message_is_transport_neutral():
