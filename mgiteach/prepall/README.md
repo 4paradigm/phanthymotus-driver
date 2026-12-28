@@ -14,7 +14,7 @@ python3 -m pip install -r mgiteach/prepall/requirements.txt
 PREPALL_MODE=simulation PYTHONPATH=. python3 mgiteach/prepall/main.py
 ```
 
-Agent Core 默认注册地址为 `https://localhost:15678`，可通过 `AGENT_CORE_URL` 指定。MCP 地址为 `http://localhost:15753/mcp`。
+Agent Core 默认注册地址为 `https://localhost:15678`，可通过 `AGENT_CORE_URL` 指定。MCP 地址为 `http://localhost:15754/mcp`。
 
 ## 卡片架构（6 张 Sensor 卡 + 5 张 Actuator 卡）
 
@@ -39,8 +39,8 @@ Agent Core 默认注册地址为 `https://localhost:15678`，可通过 `AGENT_CO
 
 | 卡片名 | 职责 | 包含动作 |
 |---|---|---|
-| `device` | 整机控制 | `initialize`、`home_all`、`move_robot_to_safe`、`move_claw_to_safe`（ACP 异步）；`initialize_data`（同步）；`stop_all_device`（急停，声明 `x-hooks.on_interrupt_all` 免屏障直达，短超时）、`resolve_dialog`（解除状态 700 阻塞对话框，免锁直达） |
-| `worktable` | 工作台与台面 | `compatible_locations`（只读查询）；`switch_workstation`（ACP 异步，默认 `sync_calibrator=false`）、`load_deck`（`POST /v1/DeckApi/LoadDeck`）、`load_deck_by_path`、`reset_deck` |
+| `device` | 整机控制 | `initialize`、`home_all`、`move_robot_to_safe`、`move_claw_to_safe`、`initialize_data`（全 ACP 异步）；`stop_all_device`（急停，声明 `x-hooks.on_interrupt_all` 免屏障直达，短超时）、`resolve_dialog`（解除状态 700 阻塞对话框，免锁短超时直达） |
+| `worktable` | 工作台与台面 | `compatible_locations`（只读查询）；`switch_workstation`（默认 `sync_calibrator=false`）、`load_deck`（`POST /v1/DeckApi/LoadDeck`）、`load_deck_by_path`、`reset_deck`（全 ACP 异步） |
 | `pipette` | 8 通道移液 | `tip_status`、`channel_temp`（只读查询）；无状态单步移液（全 ACP 异步）：`load_tip`、`unload_tip`、`aspirate`、`dispense`、`mix`、`goto` |
 | `labware` | 夹爪耗材搬运 | 单步搬运（全 ACP 异步）：`transfer`、`pickup`、`putdown` |
 | `modules` | 选配模块控制 | `temp_query`、`heater_shaker_query`、`heater_shaker_running`、`pcr_methods`、`pcr_status`（只读查询）；`scan`（机械臂扫码返回 `Bacode`）、`stop_scan`、`temp_set`/`temp_stop`、`heater_shaker_set`/`heater_shaker_stop`、`pcr_door`/`pcr_run`/`pcr_stop` |
@@ -62,10 +62,10 @@ PREPALL_ISW_URL=http://<ISW_IP>:10090
 
 安全与异步机制：
 
-- **ACP 异步完成协议**：长耗时物理动作在完成参数校验与仪器状态预检后立即返回 `{"state": "running", "action_id": ...}`，由后台线程执行 ISW 请求并在 HTTP 响应写出后（通过 `common/vendor_runtime.py` 的 `response_sent` 钩子消除竞态）向 `$AGENT_CORE_URL/api/acp/complete` 上报 `completed` / `error`。
-- **超时与不重试**：`timeout_s`（默认 5 秒，上限 15 秒）与 `control_timeout_s`（默认 120 秒，上限 300 秒）当前均为待 P8 实机实测校准的初版估算值。代码中 `ISWClient` 强制校验同步预算 `3 * timeout_s < 55` 与 `timeout_s + min(control_timeout_s, 25) < 55`（低于 Agent Core 60 秒 HTTP 超时），长耗时动作走后台线程与 ACP `x-completion`（上限 `control_timeout_s + timeout_s + 30` 秒）。状态变更请求若发生超时、连接复位或未明确返回 `isSuccess=true`，**绝不自动重试**，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout` / `control_transport_error` / `ambiguous_reply`）或 `confirmed`，并在结果中保留 ISW 原始响应。
+- **ACP 异步完成协议**：除局部急停/阻塞解除外的全部状态变更写动作在完成参数校验与仪器状态预检后立即返回 `{"state": "running", "action_id": ...}`，由后台线程执行 ISW 请求并在 HTTP 响应写出后（通过 `common/vendor_runtime.py` 的 `response_sent` 钩子消除竞态）复用 `common.snapshot_archive.acp_notify` 向 `$AGENT_CORE_URL/api/acp/complete` 上报 `completed` / `error`。
+- **超时与不重试**：`timeout_s`（默认 5 秒，上限 10 秒）与 `control_timeout_s`（默认 120 秒，上限 300 秒）当前均为待 P8 实机实测校准的初版估算值。代码中 `ISWClient` 强制校验 `5 * timeout_s < 55`（对应 `device_status` 传感器最大 5 路串行读取；默认 5 秒满足 `5 × 5 = 25 s < 30 s` Agent Core 传感器超时），全部非急停写动作走后台线程与 ACP `x-completion`（上限 `control_timeout_s + timeout_s + 30` 秒），绝不阻塞 MCP 调用。状态变更请求若发生超时、连接复位或未明确返回 `isSuccess=true`，**绝不自动重试**，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout` / `control_transport_error` / `ambiguous_reply`）或 `confirmed`，并在结果中保留 ISW 原始响应。
 - **急停与阻塞解除优先通道**：在 `live` 模式下，仅 `stop_all_device` 通过 `x-hooks.on_interrupt_all` 免受 Agent Core ACP 屏障阻塞（可在异步动作执行中随时触发整机急停）；其余局部停止与对话框解除动作（`resolve_dialog`、`stop_scan`、`temp_stop`、`heater_shaker_stop`、`pcr_stop`）绕过驱动内部互斥锁和空闲态门禁并使用短超时（`min(timeout_s, 5)` 秒，画布直接调用或屏障释放后立即可执行）。在默认 `live_readonly` 模式下有意拒绝包含 `stop_all_device` 在内的所有写接口（且不声明 `x-hooks`），防止纯监控容器误中断他人在 IController 上运行的实验流程。
-- **网络隔离**：`ISWClient` 与 ACP 回调均显式使用 `ProxyHandler({})` 绕过容器代理环境变量，且禁止 HTTP 重定向、限制响应体不超过 4 MiB、对远端错误信息做 `unicode_escape` 转义和 200 字符截断。
+- **网络与浏览器隔离**：MCP 回环服务启用 `block_browser=True` 拒绝跨源浏览器简单请求（防 CSRF）；`ISWClient` 显式使用 `ProxyHandler({})` 绕过容器代理环境变量，禁止 HTTP 重定向、限制响应体不超过 4 MiB、对远端错误信息做 `unicode_escape` 转义和 200 字符截断；ACP 回调复用 `common.snapshot_archive.acp_notify(retries=1, verify_hostname=True)`。
 
 ## ISW V16 协议映射与注意事项
 

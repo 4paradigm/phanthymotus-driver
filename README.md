@@ -34,7 +34,7 @@ Each driver is a standalone [MCP](https://modelcontextprotocol.io) HTTP server t
 | `linkerhand/l20_lite` | LinkerHand L20 Lite | 15733 | USB-RS485/Modbus 115200, 10-joint position/speed/torque control and state reads |
 | [`phanthy/office`](phanthy/office/README.md) | Office scene: front-desk Windows PC + printer | 15750 | Over SSH: list today's visitors and print their badge from the visitor-management site |
 | [`qarmbot/armcafe`](qarmbot/armcafe/README.md) | QarmBot ArmCafe Coffee Machine | 15752 | Cloud REST API (2 actuator cards): status/menu queries, single/multi-cup ordering with latte art upload, and ops_password-gated O&M controls |
-| [`mgiteach/prepall`](mgiteach/prepall/README.md) | MGI PrepALL P8 Liquid Handler | 15753 | HTTP ISW V16 driver: 6 sensor cards (safety interlock, device status, worktable state, labware catalog, pipette sensors, module telemetry) + 5 ACP actuator cards; fail-closed `live_readonly` default |
+| [`mgiteach/prepall`](mgiteach/prepall/README.md) | MGI PrepALL P8 Liquid Handler | 15754 | HTTP ISW V16 driver: 6 sensor cards (safety interlock, device status, worktable state, labware catalog, pipette sensors, module telemetry) + 5 ACP actuator cards; fail-closed `live_readonly` default |
 
 ## Quick Start
 

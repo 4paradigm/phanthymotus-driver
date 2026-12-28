@@ -25,7 +25,7 @@
 | [`linkerhand/l20`](linkerhand/l20/README.md) | 灵心巧手 L20-10 | 15734 | USB-CAN、16 主动关节控制、数字手势、自适应接触停止抓握与独立触觉感知，共四张卡片 |
 | `phanthy/remote_control` | 远程控制桥接 | 15710 | 远程控制中继 |
 | [`qarmbot/armcafe`](qarmbot/armcafe/README.md) | 千臂智能咖啡机（QarmBot ArmCafe） | 15752 | 云端 REST API（两张 actuator 卡片）：状态与菜单查询、单/多杯下单制作与艺术拉花上传、口令门控全量云端运维 |
-| [`mgiteach/prepall`](mgiteach/prepall/README.md) | 华大智造 MGI PrepALL P8 移液站 | 15753 | 经 HTTP ISW V16 提供 6 张分域感知卡（安全联锁、整机状态、台面状态、耗材目录、移液传感、模块遥测）+ 5 张 ACP 执行卡，默认 `live_readonly` |
+| [`mgiteach/prepall`](mgiteach/prepall/README.md) | 华大智造 MGI PrepALL P8 移液站 | 15754 | 经 HTTP ISW V16 提供 6 张分域感知卡（安全联锁、整机状态、台面状态、耗材目录、移液传感、模块遥测）+ 5 张 ACP 执行卡，默认 `live_readonly` |
 
 ## 快速开始
 

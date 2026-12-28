@@ -7,16 +7,14 @@ import json
 import math
 import os
 import socket
-import ssl
 import sys
 import threading
-import time
-import urllib.request
 import uuid
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from common.snapshot_archive import acp_notify
 from common.vendor_runtime import action_schema, tool
 
 
@@ -171,47 +169,21 @@ def _encode_query_value(value) -> str:
     return str(value)
 
 
-def _validate_timeouts(timeout: float, control_timeout: float | None = None) -> tuple[float, float, float]:
-    """Validate read/control/sync timeouts against Agent Core's 60 s HTTP cap and ACP ceiling."""
-    if not 0 < timeout <= 15:
-        raise ValueError("timeout_s 必须大于 0 秒且不超过 15 秒（保障同步预检低于 Agent Core 60 秒超时）")
+def _validate_timeouts(timeout: float, control_timeout: float | None = None) -> tuple[float, float]:
+    """Validate read/control timeouts against the max 5-read sensor fan-out and ACP ceiling."""
+    if not 0 < timeout <= 10:
+        raise ValueError("timeout_s 必须大于 0 秒且不超过 10 秒（保障 5 次串行传感器读取低于 Agent Core 超时上限）")
     ctrl_timeout = timeout if control_timeout is None else control_timeout
     if not 0 < ctrl_timeout <= 300:
         raise ValueError("control_timeout_s 必须大于 0 秒且不超过 300 秒")
-    sync_ctrl_timeout = min(ctrl_timeout, 25.0)
-    if timeout * 3 >= 55 or timeout + sync_ctrl_timeout >= 55:
-        raise ValueError("同步超时预算须满足 3*timeout_s < 55 且 timeout_s + sync_control_timeout < 55")
-    return timeout, ctrl_timeout, sync_ctrl_timeout
+    if timeout * 5 >= 55:
+        raise ValueError("单次读取超时预算须满足 5*timeout_s < 55（对应 device_status 最大 5 路串行读取）")
+    return timeout, ctrl_timeout
 
 
-def _acp_complete(action_id: str, status: str, result: dict, tool_name: str) -> None:
-    """POST async action completion to Agent Core (README_dev § ACP)."""
-    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/") + "/api/acp/complete"
-    parsed = urlsplit(url)
-    ca_cert = os.environ.get("AGENT_CORE_CA_CERT") or None
-    ctx = ssl.create_default_context(cafile=ca_cert)
-    # Only skip TLS cert verification when no CA cert is configured and the target is loopback.
-    if not ca_cert and parsed.hostname in ("localhost", "127.0.0.1", "::1"):
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-    body = json.dumps(
-        {
-            "action_id": action_id,
-            "status": status,
-            "result": result,
-            "tool": tool_name,
-            "ts": time.time(),
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
-    opener = build_opener(ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
-    try:
-        req = Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-        with opener.open(req, timeout=5):
-            pass
-    except Exception as exc:  # noqa: BLE001 — log bounded exception type per vendor_runtime.py
-        kind = type(exc).__name__[:80]
-        print(f"[ACP] callback failed for {action_id} ({kind})", file=sys.stderr, flush=True)
+def _acp_complete(action_id: str, status: str, result: dict, tool_name: str) -> bool:
+    """Delegate ACP completion to common.snapshot_archive.acp_notify (never raises)."""
+    return acp_notify(action_id, status, result, tool_name, retries=1, verify_hostname=True)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -231,11 +203,10 @@ class ISWClient:
             or url.fragment
         ):
             raise ValueError("isw_url 必须是 ISW 的 HTTP(S) 主机地址和端口")
-        timeout, ctrl_timeout, sync_ctrl_timeout = _validate_timeouts(timeout, control_timeout)
+        timeout, ctrl_timeout = _validate_timeouts(timeout, control_timeout)
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.control_timeout = ctrl_timeout
-        self.sync_control_timeout = sync_ctrl_timeout
         self.stop_timeout = min(timeout, 5.0)
         # Bypass container http_proxy/https_proxy env vars when talking to LAN ISW.
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
@@ -532,7 +503,12 @@ class ISWDevice:
             )
         if action == "initialize_data":
             self._require_device_status(("200", "idle"), "请在仪器空闲时清理流程数据")
-            return self._sync_control_locked("LhsInstrument/InitializeData", Instrumentname="")
+            return self._start_async_control(
+                "device",
+                "initialize_data",
+                "LhsInstrument/InitializeData",
+                params={"Instrumentname": ""},
+            )
         raise ValueError(f"device 不支持动作 {action}")
 
     # ── Worktable card ───────────────────────────────────────────────────────
@@ -577,7 +553,9 @@ class ISWDevice:
             else:
                 raise ValueError("参数 deck_json 必须为非空台面 JSON 对象或字符串")
             self._require_device_status(("200", "idle"), "请在仪器空闲时加载台面")
-            return self._sync_control_locked(
+            return self._start_async_control(
+                "worktable",
+                "load_deck",
                 "DeckApi/LoadDeck",
                 method="POST",
                 body={"deckJsonValue": deck_str},
@@ -592,16 +570,24 @@ class ISWDevice:
             if project_type not in _ALLOWED_PROJECT_TYPES:
                 raise ValueError("参数 run_project_type 必须为 LhsLibrary、LhsWDDebug 或留空")
             self._require_device_status(("200", "idle"), "请在仪器空闲时加载台面")
-            return self._sync_control_locked(
+            return self._start_async_control(
+                "worktable",
+                "load_deck_by_path",
                 "DeckApi/LoadDeckByPath",
-                userName=user_name,
-                deckJsonPath=deck_path,
-                runProjectName=project_name,
-                runProjectType=project_type,
+                params={
+                    "userName": user_name,
+                    "deckJsonPath": deck_path,
+                    "runProjectName": project_name,
+                    "runProjectType": project_type,
+                },
             )
         if action == "reset_deck":
             self._require_device_status(("200", "idle"), "请在仪器空闲时卸载台面")
-            return self._sync_control_locked("DeckApi/ResetDeck")
+            return self._start_async_control(
+                "worktable",
+                "reset_deck",
+                "DeckApi/ResetDeck",
+            )
         raise ValueError(f"worktable 不支持动作 {action}")
 
     # ── Pipette card (8-channel stateless LHSSingleStep_*) ───────────────────
@@ -1036,16 +1022,8 @@ class ISWDevice:
             raise ValueError(message)
         return device
 
-    def _sync_control_locked(self, endpoint: str, *, method: str = "GET", body: dict | None = None, **params) -> dict:
-        if not self.lock.acquire(blocking=False):
-            raise ValueError("另一个设备动作正在执行")
-        try:
-            return self._execute_control(endpoint, timeout=self.client.sync_control_timeout, method=method, body=body, **params)
-        finally:
-            self.lock.release()
-
     def _sync_control_no_lock(self, endpoint: str, *, method: str = "GET", body: dict | None = None, **params) -> dict:
-        # Stop / dialog-unblock endpoints use a short timeout so interrupt hooks never stall for 25 s.
+        # Stop / dialog-unblock endpoints use a short timeout so interrupt hooks never stall.
         return self._execute_control(endpoint, timeout=self.client.stop_timeout, method=method, body=body, **params)
 
     def _start_async_control(
@@ -1367,19 +1345,19 @@ class PrepALLSimulator:
         elif self.deck is None and tool_name in ("pipette", "labware"):
             raise ValueError("请先加载模拟台面")
         elif action == "load_tip":
-            channels = {int(c) for c in _normalize_channels(args.get("channel", "1")).split(",")}
+            channels = {int(c) for c in _normalize_channels(args.get("channel")).split(",")}
             _normalize_wells(args)
             if self.tip_loaded & channels:
                 raise ValueError("所选通道模拟吸头已装载")
             self.tip_loaded |= channels
         elif action == "unload_tip":
-            channels = {int(c) for c in _normalize_channels(args.get("channel", "1")).split(",")}
+            channels = {int(c) for c in _normalize_channels(args.get("channel")).split(",")}
             _normalize_wells(args)
             if not channels.issubset(self.tip_loaded):
                 raise ValueError("请先装载模拟吸头")
             self.tip_loaded -= channels
         elif action in ("aspirate", "dispense", "mix"):
-            channels = {int(c) for c in _normalize_channels(args.get("channel", "1")).split(",")}
+            channels = {int(c) for c in _normalize_channels(args.get("channel")).split(",")}
             _normalize_wells(args)
             if not channels.issubset(self.tip_loaded):
                 raise ValueError("请先装载模拟吸头")
@@ -1394,6 +1372,7 @@ class PrepALLSimulator:
         elif action == "temp_set":
             module = _require_str(args.get("temp_module") or args.get("module"), "temp_module")
             self.temps[module] = _require_number(args.get("temp"), "temp", minimum=4.0, maximum=105.0)
+            _require_number(args.get("duration", 0), "duration", minimum=0.0)
         elif action == "temp_stop":
             module = _require_str(args.get("temp_module") or args.get("module"), "temp_module")
             self.temps[module] = 25.0
@@ -1405,8 +1384,11 @@ class PrepALLSimulator:
                 raise ValueError("is_set_heater 与 is_set_shaker 至少需启用一项")
             if is_heater:
                 self.shaker_temp[module] = _require_number(args.get("temp"), "temp", minimum=4.0, maximum=105.0)
+                _require_number(args.get("temp_duration", 0), "temp_duration", minimum=0.0)
             if is_shaker:
+                _require_int(args.get("direction", 1), "direction", minimum=1, maximum=6)
                 _require_int(args.get("speed"), "speed", minimum=100, maximum=2000)
+                _require_number(args.get("shaker_duration", 0), "shaker_duration", minimum=0.0)
                 self.shaker_running[module] = True
         elif action == "heater_shaker_stop":
             module = _require_str(args.get("shaker_module") or args.get("module"), "shaker_module")
@@ -1591,7 +1573,7 @@ CARD_SPECS: dict[str, dict] = {
             "home_all": ([], [], "Home all motor axes (ACP async)"),
             "move_robot_to_safe": ([], [], "Move pipette robotic arm to safe position (ACP async)"),
             "move_claw_to_safe": ([], [], "Move gripper claw to safe position (ACP async)"),
-            "initialize_data": ([], [], "Clear residual deck, sample, and tip state from previous runs"),
+            "initialize_data": ([], [], "Clear residual deck, sample, and tip state from previous runs (ACP async)"),
             "stop_all_device": ([], [], "Emergency stop all hardware (bypasses ACP barrier via on_interrupt_all hook)"),
             "resolve_dialog": (["dialog_id", "user_selection", "user_content"], ["user_selection"], "Respond to a blocking dialog (status 700) to return to idle"),
         },
@@ -1600,7 +1582,7 @@ CARD_SPECS: dict[str, dict] = {
             "user_selection": _str_select(_DIALOG_SELECTION_OPTIONS, "Dialog response action (use 3 - Stop to clear blocking state)", default="3"),
             "user_content": {"type": "string", "description": "Optional callback payload text"},
         },
-        "async_actions": ["initialize", "home_all", "move_robot_to_safe", "move_claw_to_safe"],
+        "async_actions": ["initialize", "home_all", "move_robot_to_safe", "move_claw_to_safe", "initialize_data"],
         "hooks": {"on_interrupt_all": {"action": "stop_all_device"}},
     },
     "worktable": {
@@ -1610,9 +1592,9 @@ CARD_SPECS: dict[str, dict] = {
         "actions": {
             "compatible_locations": (["alias"], ["alias"], "Query all compatible deck/stack locations for a labware alias (read-only)"),
             "switch_workstation": (["name", "sync_calibrator"], ["name"], "Switch to a saved workstation configuration and read back confirmation (ACP async; sync_calibrator defaults to false)"),
-            "load_deck": (["deck_json"], ["deck_json"], "Load deck layout from JSON content (POST /v1/DeckApi/LoadDeck)"),
-            "load_deck_by_path": (["user_name", "deck_json_path", "run_project_name", "run_project_type"], [], "Load deck file from instrument path or project name"),
-            "reset_deck": ([], [], "Unload current deck and restore initial instrument layout"),
+            "load_deck": (["deck_json"], ["deck_json"], "Load deck layout from JSON content (POST /v1/DeckApi/LoadDeck, ACP async)"),
+            "load_deck_by_path": (["user_name", "deck_json_path", "run_project_name", "run_project_type"], [], "Load deck file from instrument path or project name (ACP async; requires at least one of deck_json_path or run_project_name)"),
+            "reset_deck": ([], [], "Unload current deck and restore initial instrument layout (ACP async)"),
         },
         "properties": {
             "alias": {"type": "string", "description": "Labware alias from Deck.json (inspect worktable_state sensor first)"},
@@ -1628,7 +1610,7 @@ CARD_SPECS: dict[str, dict] = {
                 default="",
             ),
         },
-        "async_actions": ["switch_workstation"],
+        "async_actions": ["switch_workstation", "load_deck", "load_deck_by_path", "reset_deck"],
     },
     "pipette": {
         "kind": "actuator",

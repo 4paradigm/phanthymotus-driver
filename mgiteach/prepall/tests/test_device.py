@@ -154,15 +154,14 @@ class TestISWClientAndValidation(unittest.TestCase):
         with self.assertRaises(ValueError):
             device.ISWClient("http://192.168.1.10:10090", 0)
         with self.assertRaises(ValueError):
-            device.ISWClient("http://192.168.1.10:10090", 16.0)
+            device.ISWClient("http://192.168.1.10:10090", 11.0)
         with self.assertRaises(ValueError):
             device.ISWClient("http://192.168.1.10:10090", 5.0, control_timeout=0)
         with self.assertRaises(ValueError):
             device.ISWClient("http://192.168.1.10:10090", 5.0, control_timeout=301)
-        valid = device.ISWClient("http://192.168.1.10:10090", 15.0, control_timeout=300.0)
-        self.assertEqual(valid.sync_control_timeout, 25.0)
-        self.assertLess(valid.timeout * 3, 55.0)
-        self.assertLess(valid.timeout + valid.sync_control_timeout, 55.0)
+        valid = device.ISWClient("http://192.168.1.10:10090", 10.0, control_timeout=300.0)
+        self.assertEqual(valid.stop_timeout, 5.0)
+        self.assertLess(valid.timeout * 5, 55.0)
 
     def test_channel_and_labware_helpers(self):
         self.assertEqual(device._normalize_channels("1, 2, 8"), "1,2,8")
@@ -367,12 +366,15 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
         self.assertTrue(evt[2]["response"]["isSuccess"])
         self.assertEqual(evt[2]["current_workstation"]["usedWorkstationName"], "Config2")
 
-        res = dev.dispatch("worktable", "load_deck", {"deck_json": {"Labwares": []}})
-        self.assertEqual(res["state"], "confirmed")
-        res = dev.dispatch("worktable", "load_deck_by_path", {"run_project_name": "Proj1", "run_project_type": "LhsLibrary"})
-        self.assertEqual(res["state"], "confirmed")
-        res = dev.dispatch("worktable", "reset_deck", {})
-        self.assertEqual(res["state"], "confirmed")
+        _, evt = run_async_action(dev, acp, "worktable", "load_deck", {"deck_json": {"Labwares": []}})
+        self.assertEqual(evt[1], "completed")
+        self.assertEqual(evt[2]["state"], "confirmed")
+        _, evt = run_async_action(dev, acp, "worktable", "load_deck_by_path", {"run_project_name": "Proj1", "run_project_type": "LhsLibrary"})
+        self.assertEqual(evt[1], "completed")
+        self.assertEqual(evt[2]["state"], "confirmed")
+        _, evt = run_async_action(dev, acp, "worktable", "reset_deck", {})
+        self.assertEqual(evt[1], "completed")
+        self.assertEqual(evt[2]["state"], "confirmed")
 
     def test_switch_workstation_fails_closed_when_current_name_missing(self):
         def handler(_m, path, _p, _b):
@@ -819,7 +821,10 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
         backend = device.ISWDevice(client, readonly=False)
         plugins = [device.PrepALLCard(name, spec, backend, "live", acp_timeout=155) for name, spec in device.CARD_SPECS.items()]
         bundle = DriverBundle(plugins)
-        mcp_server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(lambda: bundle, "mgiteach-prepall", "mgiteach-prepall-driver"))
+        mcp_server = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(lambda: bundle, "mgiteach-prepall", "mgiteach-prepall-driver", block_browser=True),
+        )
         mcp_port = mcp_server.server_address[1]
         threading.Thread(target=mcp_server.serve_forever, daemon=True).start()
 
@@ -828,10 +833,27 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                 os.environ,
                 {
                     "AGENT_CORE_URL": f"http://127.0.0.1:{acp_port}",
-                    "http_proxy": "http://127.0.0.1:1",
+                    "no_proxy": "127.0.0.1,localhost",
                 },
             ):
                 opener = device.build_opener(ProxyHandler({}))
+
+                # Cross-origin browser requests are blocked (block_browser=True).
+                browser_req = Request(
+                    f"http://127.0.0.1:{mcp_port}/mcp",
+                    data=b'{"jsonrpc":"2.0","id":9,"method":"tools/list"}',
+                    headers={"Content-Type": "text/plain", "Origin": "http://evil.example"},
+                    method="POST",
+                )
+                with self.assertRaises(device.HTTPError) as ctx:
+                    opener.open(browser_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+                self.assertIsNone(ctx.exception.headers.get("Access-Control-Allow-Origin"))
+                ctx.exception.close()
+
+                # Missing CA cert or non-serializable result in _acp_complete never raises.
+                with patch.dict(os.environ, {"AGENT_CORE_URL": "https://core.example:15678", "AGENT_CORE_CA_CERT": "/nonexistent/ca.pem"}):
+                    self.assertFalse(device._acp_complete("act_bad_ca", "completed", {"obj": object()}, "device"))
 
                 # Pure sensor card works over MCP with empty arguments {} (no action field).
                 sensor_rpc = json.dumps({

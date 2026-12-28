@@ -4,8 +4,8 @@ category: driver
 hardware_provider: mgiteach
 hardware_model: prepall
 image_name: mgiteach-prepall
-port: 15753
-mcp_url: "http://localhost:15753/mcp"
+port: 15754
+mcp_url: "http://localhost:15754/mcp"
 description: "MGI PrepALL P8 自动化移液工作站（基于 IController ISW V16 HTTP API）：6 张分域感知卡（安全联锁、整机状态、台面状态、耗材目录、移液传感、模块遥测）+ 5 张 ACP 执行卡（设备、工作台、8通道移液、夹爪搬运、扫码/温控/热振荡/PCR），默认 fail-closed 的 live_readonly 模式"
 build_context_extras:
   - ../../common

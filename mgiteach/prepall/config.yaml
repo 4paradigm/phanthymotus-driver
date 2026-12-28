@@ -1,10 +1,10 @@
 name: MGI PrepALL P8
-mcp_port: 15753
+mcp_port: 15754
 mode: live_readonly
 isw_url: ""
 # Initial estimated timeouts (pending P8 on-device measurement):
-# - timeout_s <= 15 s (enforces 3*timeout_s < 55 s and timeout_s + sync_control_timeout < 55 s,
-#   where sync_control_timeout = min(control_timeout_s, 25 s), staying under Agent Core's 60 s HTTP cap).
+# - timeout_s <= 10 s (enforces 5*timeout_s < 55 s for the 5-call device_status sensor snapshot;
+#   default 5 s keeps 5*5 = 25 s under Agent Core's 30 s sensor timeout).
 # - control_timeout_s <= 300 s applies to background ACP async actions
 #   (x-completion timeout = control_timeout_s + timeout_s + 30 s).
 timeout_s: 5

@@ -32,7 +32,7 @@ def main():
             raise DriverStopping("Driver is stopping")
         return bundle
 
-    handler = make_handler(active_bundle, "mgiteach-prepall", DRIVER_ID)
+    handler = make_handler(active_bundle, "mgiteach-prepall", DRIVER_ID, block_browser=True)
     # Bind loopback only (matching qarmbot/armcafe): container uses network_mode: host and Agent Core is local.
     with ThreadingHTTPServer(("127.0.0.1", port), handler) as server:
         def _shutdown(*_):
