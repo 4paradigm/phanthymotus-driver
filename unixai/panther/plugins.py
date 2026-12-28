@@ -96,6 +96,26 @@ class SensorPlugin:
                 "topic_out": [self.device.topics[card] for card in self.topic_cards]}
 
 
+class LaserScanPlugin(SensorPlugin):
+    def dispatch(self, action, args):
+        result = super().dispatch(action, args)
+        if action == "stop":
+            return result
+        if not result["data"].get("available"):
+            result["state"] = "waiting_for_data" if action == "start" else "unavailable"
+        # The wire frame is invariant even before the first scan. Only
+        # base_link samples are forwarded; the URDF pose is already applied.
+        result["scan_interface"] = {
+            "schema": "motus.scan/1",
+            "points_topic": result["topic_out"][0]["topic"],
+            "frame_id": "base_link",
+            "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "urdf"},
+            "self_filter_box": {"front": 0.15, "rear": 0.15, "half_width": 0.14},
+            "rate_hz": 5.0,
+        }
+        return result
+
+
 class JointsPlugin(SensorPlugin):
     def get_tools(self):
         return [super().get_tool(), {
@@ -316,7 +336,7 @@ def build_plugins(config, namespace, device):
             cls = ImuPlugin if name == "imu" else OdomPlugin if name == "odom" else SensorPlugin
             plugins.append(cls(device, name, description, [name]))
     if on("laser_scan"):
-        plugins.append(SensorPlugin(
+        plugins.append(LaserScanPlugin(
             device, "laser_scan", "Panther planar XYZ point cloud projected from /scan",
             ["laser_scan"],
         ))
@@ -513,10 +533,6 @@ def build_plugins(config, namespace, device):
              "start": {"params": [], "description": "Check controller and feedback readiness"},
              "info": {"params": [], "description": "Read controller and feedback readiness"}}, "waist")
         plugins.append(ActuatorPlugin(device, "lifting", "Panther lifting position control", schema, device.lifting))
-    if on("head_face_follow"):
-        from core_bridge import output_topics
-        from head_face_follow import HeadFaceFollow
-        plugins.append(HeadFaceFollow(device, output_topics(namespace)["camera_color"]["topic"]))
     if on("head"):
         head_limits = device.schema_joint_limits_deg() or {}
         try:

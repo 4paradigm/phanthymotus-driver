@@ -204,12 +204,12 @@ def effective_head_cfg_bounds_deg(
     pitch_lo = finite_number(cfg.get("pitch_min_deg", -86.0), "pitch_min_deg")
     pitch_hi = finite_number(cfg.get("pitch_max_deg", 20.0), "pitch_max_deg")
     if model_limits_deg:
-        if HEAD_YAW_JOINT in model_limits_deg:
-            m_lo, m_hi = model_limits_deg[HEAD_YAW_JOINT]
-            yaw_lo = max(yaw_lo, float(m_lo))
-            yaw_hi = min(yaw_hi, float(m_hi))
         if HEAD_PITCH_JOINT in model_limits_deg:
             m_lo, m_hi = model_limits_deg[HEAD_PITCH_JOINT]
+            yaw_lo = max(yaw_lo, float(m_lo))
+            yaw_hi = min(yaw_hi, float(m_hi))
+        if HEAD_YAW_JOINT in model_limits_deg:
+            m_lo, m_hi = model_limits_deg[HEAD_YAW_JOINT]
             pitch_lo = max(pitch_lo, -float(m_hi))
             pitch_hi = min(pitch_hi, -float(m_lo))
     if yaw_lo > yaw_hi or pitch_lo > pitch_hi:

@@ -325,13 +325,22 @@ frame in the robot's live `/robot_description` (`link_front_radar` ->
 ROS `PointCloud2` carries `base_link` with the original scan timestamp. The choice
 depends only on each message's own `frame_id`, so concurrent scan callbacks cannot
 mix frames. Until the live model arrives, or if it lacks that joint, scans keep
-their own frame; `info` reports `cloud_frame` and the reason in `mount_error`.
+their own frame on ROS only. Core receives only `base_link` points; `info` reports `cloud_frame` and the reason in `mount_error`.
 The vendor URDF bundled with the driver is not used for this: it names the link
 `link_front_lidar` and places it about 2-3 cm from the live pose. The card publishes `sensor/pointcloud` at up to 5 Hz on
 `/<namespace>/panther/laser_scan/pointcloud`, keeping the binary stream separate
 from the legacy JSON topic. ROS consumers on
 the body domain can subscribe to `/<namespace>/panther/laser_scan/points`
-as `sensor_msgs/msg/PointCloud2`, with the source frame and scan timestamp.
+as `sensor_msgs/msg/PointCloud2` with the scan timestamp.
+
+Wire `laser_scan` port 0 directly to Navi's `sensor/pointcloud` input alongside
+VOP (from `camera_color`), registered `camera_depth` and `odom`. Connect Navi
+`cmd` to `base_servo`. The top-level `scan_interface` in info/start describes
+`motus.scan/1` at up to 5 Hz. The live URDF fixed joint is applied once (observed
+xyz 0.22584, 0, 0.26558 m; zero RPY); the residual mount is identity. This is
+nominal geometry, not a measured calibration. The filter uses the same central
+0.30 × 0.28 m region as controlled_spatial. Verify actual coverage and self
+returns on the target chassis before relying on obstacle avoidance.
 
 The first camera card started on the canvas reuses an already-active host
 `panther_orbbec.service` without taking ownership. Otherwise it creates a
@@ -439,15 +448,14 @@ controller active state are re-checked during execution (controller cache
 freshness allows `3.5 s` — >2 cycles of the `1.0 s` poll timer — and fails
 closed on stale/missing/inactive state). Schema amplitude bounds and defaults
 are derived via `device.schema_joint_limits_deg()` inside the verified Panther
-envelope (`joint_head0` `[-0.349, 1.482] rad` / `[-20.0, 84.9] deg`, live
-`[-19.94, 85.94] deg`): `nod` `[5, 20]°` (default `12°`), `shake` and `scan`
+envelope (model Z axis `joint_head1`, yaw capped at ±85°): `nod` `[5, 20]°` (default `12°`), `shake` and `scan`
 `[5, 15]°` (default `15°`), and `scan_hold_s` `[0.2, 1.0] s` (default `0.8 s`).
 Every field description and the `speed` title show the active defaults directly
 on the card, and `cancel` exposes a visible stop action in the canvas dropdown.
 Only `head_gesture` rejects an out-of-limit starting pose (`head home` remains
 the recovery path). `x-completion.timeout` is derived from the configured
-worst-case duration (with the shipped config and bundled URDF, `72.0 s` for
-`cycles: 3` at `low` speed) plus a conservative 15 s delivery buffer (`87 s`
+worst-case duration (with the shipped config and bundled URDF, `75.65 s` for
+`cycles: 3` at `low` speed) plus a conservative 15 s delivery buffer (`91 s`
 total; only the 5 s HTTP response barrier is on the critical path;
 `_notify_completion` retries run in a detached thread), and ACP completion
 waits behind `CompletionGate` until the MCP HTTP response carrying the
@@ -457,7 +465,7 @@ runtime freshness or controller abort ends the gesture with `status="error"`
 and leaves `head_forward_position_controller` holding its last commanded
 setpoint rather than returning home. The `head` card's schema bounds likewise
 reflect `config ∩ bundled URDF` (rounded inward to `0.1°`, so `yaw_deg`
-advertises `[-19.9, 84.9]°` instead of `[-90, 90]°`).
+advertises `[-85, 85]°` instead of `[-90, 90]°`).
 Offline unit tests cover bundled URDF validation, limit intersection, planning,
 arbitration, runtime aborts, response ordering, hold timing, and cancellation.
 
@@ -619,15 +627,3 @@ image reference, and starts it as an isolated Compose project.
 
 
 Joint skeleton preview publishes up to 30Hz, bounded by the actual `/joint_states` arrival rate. Each message is a measured pose; no interpolation or predicted lift positions are generated. The matching Core skeleton relay uses latest-only buffering for a slow viewer.
-
-## Panther 头部人脸跟随（head_face_follow）
-
-画布接线：`camera_color → vop → head_face_follow`。VOP 打开 `publish_bbox` 并识别 `person`。使用同一台机器的 640×480 RGB；跟随卡片内部读取同源画面与 `/unixai_panther/panther/camera/rgb/objects`。不需要额外拖入 `head` 或 `decision_core`。
-
-`start` 绑定输入，`follow` 开始，`info` 查询，`pause` 停止追加位置目标并保留绑定，`stop` 解除绑定。暂停不会回零，也不会撤回已发送的目标。与 head 和 head_gesture 共用头部工作线程；已有动作时跟随拒绝启动，新手动动作可替换跟随。
-
-VOP 人体框只用于筛选，OpenCV 正脸中心决定转动方向。初选靠近画面中心的脸，随后按空间连续性关联；多人接近时等待，不识别身份。连续两次定位后进入 tracking。无脸进入 waiting_face；输入超 450 ms 进入 waiting_for_data。侧脸、背面和遮挡可能导致丢失，重新捕获时可能换人。VOP 使用发布时间扣除推理耗时估计观测时间，与 RGB 接收时间容差 250 ms，并非硬件帧同步。
-
-跟随使用 head 高速档 `high_speed_deg_s`（默认 20°/s），保留 2° 前瞻限制。水平死区为半宽的 4.5%，竖直死区为半高的 7%。人脸偏左时增加 yaw，偏右时减小 yaw。两轴独立限幅；`info.yaw_limit` 为 `left` 或 `right` 时表示该方向目标已被限位截断，俯仰仍可跟随。`speed_deg_s` 表示指令速度上限。
-
-实机验收待完成：记录镜像、话题频率、关节与图像时间；分别测试左右上下移动时偏差是否减小、居中抖动、多人交叉、遮挡、断流、暂停、手动接管和限位附近动作。阈值为初始工程值。

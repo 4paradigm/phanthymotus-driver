@@ -99,6 +99,7 @@ plugins:
       shape: "circle"
       half_width: 0.33
       radius: 0.37
+      turn_radius_m: 0.37
       source: "configured"
       provenance: "Operator-selected 0.33 m chassis half-width, checked against vendor CAD; retain vendor Nav2 0.37 m turning radius"
   arm_control:
@@ -140,11 +141,10 @@ plugins:
     min_position_m: 0.4
     max_position_m: 0.65
     home_position_m: 0.6
-  head_face_follow: {enabled: true}
   head:
     enabled: true
-    yaw_min_deg: -90.0
-    yaw_max_deg: 90.0
+    yaw_min_deg: -85.0
+    yaw_max_deg: 85.0
     pitch_min_deg: -86.0
     pitch_max_deg: 20.0
     high_speed_deg_s: 20.0

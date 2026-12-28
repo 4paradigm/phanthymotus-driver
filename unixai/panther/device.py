@@ -618,7 +618,10 @@ class PantherDevice:
         cloud.data = array("B", points)
         cloud.is_dense = True
         self._laser_cloud_pub.publish(cloud)
-        self._bridge.publish("laser_scan", points)
+        # Core's packed XYZ stream has no per-frame header. Never mix sensor
+        # coordinates into the base_link stream advertised to Navi.
+        if mount is not None or msg.header.frame_id == "base_link":
+            self._bridge.publish("laser_scan", points)
 
     def _publish_odom_window(self) -> None:
         with self._lock:
@@ -861,7 +864,10 @@ class PantherDevice:
             cloud = {"cloud_frame": "base_link" if mounted else frame}
             if not mounted and frame in self._laser_mount_errors:
                 cloud["mount_error"] = self._laser_mount_errors[frame]
-            return {"available": True, **self._laser_payload(msg, received, self._laser_source or "/scan"),
+            ready = mounted or frame == "base_link"
+            if not ready:
+                cloud.setdefault("mount_error", "unknown scan frame: " + frame)
+            return {"available": ready, **self._laser_payload(msg, received, self._laser_source or "/scan"),
                     **cloud,
                     **self._callback_health(card)}
         msg, received = self._get(card)
@@ -1811,7 +1817,10 @@ class PantherDevice:
         missing = [name for name in HEAD_JOINTS if name not in live_limits]
         if missing:
             raise RuntimeError("live URDF limits are required for: " + ", ".join(missing))
-        urdf_limits = intersect_joint_limits(HEAD_JOINTS, self._model_joint_limits, live_limits)
+        model_bounds = intersect_joint_limits(HEAD_JOINTS, self._model_joint_limits, live_limits)
+        # Controller slots are yaw, pitch; the URDF axes are pitch, yaw.
+        yaw, pitch = HEAD_JOINTS
+        urdf_limits = {yaw: model_bounds[pitch], pitch: model_bounds[yaw]}
         plugins_cfg = self._cfg.get("plugins", {})
         cfg = dict(plugins_cfg.get("head", {}))
         if plugin_name != "head":
@@ -1930,10 +1939,6 @@ class PantherDevice:
                 if self._head_active is active:
                     self._head_active = None
             _notify_completion(active["action_id"], status, result, "head")
-
-    def finish_face_follow(self, ident, status, result):
-        self._head_gesture_gate.wait(ident, timeout=3.0)
-        _notify_completion(ident, status, result, 'head_face_follow')
 
     def head_gesture_response_sent(self, action_id) -> None:
         if isinstance(action_id, AdmittedAction):

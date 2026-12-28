@@ -23,7 +23,7 @@ def test_laser_card_publishes_xyz_and_preserves_scan_header_for_ros():
     device._laser_cloud_fields = object()
     device._laser_cloud_pub = Mock()
     device._bridge = Mock()
-    header = SimpleNamespace(frame_id="front_laser", stamp=object())
+    header = SimpleNamespace(frame_id="base_link", stamp=object())
     device._on_laser(SimpleNamespace(
         header=header, angle_min=-math.pi / 2, angle_increment=math.pi / 2,
         range_min=0.1, range_max=8.0,
