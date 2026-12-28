@@ -131,6 +131,40 @@ def test_a_command_older_than_start_is_dropped():
     assert c.dispatch("info", {})["last_command"]["verdict"] == "DROPPED"
 
 
+@pytest.mark.parametrize("field", ["stamp_ms", "obs_stamp_ms"])
+@pytest.mark.parametrize("ahead_ms", [100, 101, 60_000])
+def test_future_timestamp_tolerance(field, ahead_ms):
+    c = started()
+    now = c._barrier_ms + 1
+    c._sink._clock = c._sink._wall_clock = lambda: now
+    payload = command([0.02, 0, 0, 0, 0, 0], stamp_ms=now)
+    payload[field] += ahead_ms
+    c._on_message(Msg(payload))
+    last = c.dispatch("info", {})["last_command"]
+    if ahead_ms == 100:
+        assert (last["verdict"], last["reason"]) == ("APPLIED", "")
+        assert c._proxy.moves == [(0.02, 0., 0.)]
+    else:
+        assert last["verdict"] == "REJECTED" and "future" in last["reason"]
+        assert c._proxy.moves == [] and c._proxy.stops == 0
+
+
+@pytest.mark.parametrize("observation", ["missing", "null"])
+def test_an_observation_timestamp_is_required(observation):
+    c = started()
+    now = c._barrier_ms + 1
+    c._sink._clock = c._sink._wall_clock = lambda: now
+    payload = command([0.02, 0, 0, 0, 0, 0], stamp_ms=now)
+    if observation == "missing":
+        del payload["obs_stamp_ms"]
+    else:
+        payload["obs_stamp_ms"] = None
+    c._on_message(Msg(payload))
+    last = c.dispatch("info", {})["last_command"]
+    assert last["verdict"] == "REJECTED" and "obs_stamp_ms" in last["reason"]
+    assert c._proxy.moves == [] and c._proxy.stops == 0
+
+
 def test_rotate_only_zeroes_translation_but_keeps_the_turn():
     proxy = FakeProxy()
     c = started(proxy=proxy, rotate_only=True)
@@ -437,6 +471,26 @@ def test_an_expired_command_stops_the_chassis():
     assert proxy.stops == stops + 1
 
 
+@pytest.mark.parametrize("vx", [0.1, 0.0])
+def test_a_refused_command_neither_stops_nor_extends_the_previous_move(vx):
+    c = started()
+    now = c._barrier_ms + 1
+    c._sink._clock = c._sink._wall_clock = lambda: now
+    c._on_message(Msg(command([0.02, 0, 0, 0, 0, 0], stamp_ms=now, ttl_ms=100)))
+    now += 50
+    payload = command([vx, 0, 0, 0, 0, 0], seq=2, stamp_ms=now)
+    payload["obs_stamp_ms"] += 60_000
+    c._on_message(Msg(payload))
+    assert c.dispatch("info", {})["last_command"]["verdict"] == "REJECTED"
+    assert c._proxy.moves == [(0.02, 0., 0.)] and c._proxy.stops == 0
+    now += 49
+    c._tick()
+    assert c._proxy.stops == 0
+    now += 1
+    c._tick()
+    assert c._proxy.stops == 1
+
+
 def test_a_long_command_ttl_is_clamped_to_500_ms():
     proxy = FakeProxy()
     c = started(proxy=proxy)
@@ -629,14 +683,49 @@ def test_loco_cannot_take_over_a_stopped_stream_until_confirmation():
     assert proxy.stops == 3 and len(proxy.moves) == 1
 
 
-def test_start_without_a_topic_says_what_to_wire():
-    assert "input_topic" in card().dispatch("start", {})["message"]
+@pytest.mark.parametrize("args", [{}, {"input_topic": " ", "input_topics": ["", " "]}])
+def test_start_without_a_topic_says_what_to_wire(args):
+    assert card().dispatch("start", args) == {
+        "state": "error", "message": "缺少 input_topic，请连接 control/velocity 输出"}
 
 
 def test_start_accepts_the_canvas_input_topics_list():
     c = card()
     r = c.dispatch("start", {"input_topics": ["/actucore/navi/cmd"], "instance_id": "x"})
     assert r["state"] == "ready" and r["input"] == "/actucore/navi/cmd"
+
+
+@pytest.mark.parametrize("args", [
+    {"input_topics": ["/z", "/a"]},
+    {"input_topic": "/z", "input_topics": ["/z", "/a"]},
+    {"input_topic": " /z ", "input_topics": ["", " /a ", "/a"]},
+])
+def test_start_rejects_multiple_velocity_inputs_before_configuring_or_opening(args):
+    c = card()
+    before = c.dispatch("info", {})
+    reply = c.dispatch("start", {**args, "speed_preset": "slow", "dry_run": True})
+    assert reply["state"] == "error"
+    assert "control/velocity" in reply["message"] and "/z、/a" in reply["message"]
+    assert "删除" in reply["message"]
+    assert c._node is c._ticker is c._sink is None
+    assert c.dispatch("info", {}) == before
+    assert c._proxy.moves == [] and c._proxy.stops == 0
+    assert c.dispatch("start", {"input_topic": "/z"})["state"] == "ready"
+
+
+@pytest.mark.parametrize("args", [
+    {"input_topics": [" ", "/t", " /t "]},
+    {"input_topic": " /t ", "input_topics": ["/t"]},
+    {"input_topic": "/t", "input_topics": None},
+])
+def test_start_merges_duplicate_velocity_inputs(args):
+    reply = card().dispatch("start", args)
+    assert reply["state"] == "ready" and reply["input"] == "/t"
+
+
+@pytest.mark.parametrize("topics", [42, "/t", ["/t", None]])
+def test_start_rejects_malformed_input_topics(topics):
+    assert card().dispatch("start", {"input_topics": topics})["state"] == "error"
 
 
 # ── posture ──────────────────────────────────────────────────────────────────

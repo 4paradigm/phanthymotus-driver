@@ -50,6 +50,10 @@ MAX_HZ = 20.0
 WATCHDOG_MS = 500
 MAX_COMMAND_TTL_MS = 500
 MAX_OBS_AGE_MS = 500
+# navi, the camera driver and this card share the host clock, but capture
+# times mapped from the device clock may be slightly ahead. We chose one
+# navi period at 10 Hz (100 ms) as the margin without measuring the skew.
+FUTURE_TOLERANCE_MS = 100
 # Unitree's Go2 specification gives a static standing envelope of 700 x 310 mm
 # (length x width). navi adds its own margin.
 FOOTPRINT_HALF_WIDTH = 0.310 / 2.0
@@ -293,7 +297,8 @@ class LocoServoPlugin:
     def _new_sink(self):
         # ControlSink clamps longer TTLs to the descriptor's max_command_ttl_ms.
         self._sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold,
-                                 on_abort=self._hold, hold_on_command_expiry=True)
+                                 on_abort=self._hold, hold_on_command_expiry=True,
+                                 future_tolerance_ms=FUTURE_TOLERANCE_MS, require_observation=True)
         self._last_output = [0.] * 6
         self._sink.rebase(self._last_output)
 
@@ -320,12 +325,23 @@ class LocoServoPlugin:
                 stopped = self._stop(restarting=True)
                 if stopped["state"] == "error":
                     return stopped
-            topic = str(args.get("input_topic") or "").strip()
-            if not topic:
-                topics = args.get("input_topics") or []
-                topic = str(topics[0] if topics else "").strip()
-            if not topic:
+            # agent-core also sends the first of input_topics as input_topic.
+            inputs = args.get("input_topics") or []
+            if not isinstance(inputs, list):
+                return {"state": "error", "message": "input_topics 必须是列表"}
+            topics = []
+            for raw in [args.get("input_topic") or "", *inputs]:
+                if not isinstance(raw, str):
+                    return {"state": "error", "message": "输入话题必须是字符串"}
+                name = raw.strip()
+                if name and name not in topics:
+                    topics.append(name)
+            if not topics:
                 return {"state": "error", "message": "缺少 input_topic，请连接 control/velocity 输出"}
+            if len(topics) > 1:
+                return {"state": "error", "message": (
+                    f"loco_servo 只能连接一个 control/velocity 输入，当前连接了{'、'.join(topics)}，请删除多余的连线")}
+            topic = topics[0]
             if self._executor is None:
                 return {"state": "error", "message": "没有 ROS 上下文，无法接入 control/velocity"}
             owner = self._other_chassis_owner()
