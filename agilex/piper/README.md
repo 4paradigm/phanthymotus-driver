@@ -1,5 +1,55 @@
 # PiPER arm control and monitoring
 
+## Optional dual-arm ActuCore IK (#544)
+
+One driver instance owns both SocketCAN buses. The existing `joints` card combines
+two measured snapshots. Connect **Joints → IK → PiPER Dual Arm Servo** on the
+canvas. Leave IK's arm group, tip and URDF override empty. The driver advertises
+`arm_l` at offset 0 and `arm_r` at offset 6, each with six angles in radians.
+One IK command carries both targets. A single-arm action keeps the other six
+measured angles. Gripper opening is outside this stream. The original manual
+`arm_control` and wrist camera remain attached to the left runtime.
+
+1. In a deployment copy of `config.yaml`, enable `dual_arm.enabled` and verify
+   the physical assignments of `left_can_interface` and `right_can_interface`.
+   The pair overrides the single-arm `can_interface`. Keep other CAN writers off
+   both buses. Only one driver should own the pair.
+2. The world origin is the left base. The configured right base is 740 mm
+   along −Y, facing the same direction. Verify equal height and no fore/aft
+   offset before live use. The `right_xyz_rpy` order is [x,y,z,roll,pitch,yaw]
+   in metres and radians (Rz Ry Rx). Each TCP is
+   the reference finger origin midpoint, 135.8 mm along local link6 Z. Verify
+   the actual tool and base frames. The IK chain does not model the full
+   gripper envelope, payload, table or surroundings.
+3. Keep `dry_run: true` for initial verification. Start Joints, check both arms
+   in IK `get_pose` and inspect `arm_servo.info` for the descriptor and frame
+   counters. Dry run uses real feedback, does not simulate subsequent movement
+   and never sends motor commands. Missing data, skew over 50 ms or age over
+   200 ms suppresses the paired skeleton. IK fetches the retained model on
+   `/<namespace>/piper/arm_servo/urdf`.
+4. Live operation requires verified calibration, explicit motion permission on
+   both runtimes and both arms already stationary, enabled and in CAN control.
+   Streaming never prepares, enables or exits teaching. `calibration_verified`
+   and `dry_run` are deployment settings. Default limits (20 Hz, 0.25° per
+   step, 250 ms watchdog) have only been tested offline. Both targets are
+   checked before sequential SDK writes. CAN writes cannot be atomic.
+   Pause or stop before manual operations. A stream timeout requests a measured
+   hold, and a failed hold blocks servo restart until driver restart and
+   inspection. Software hold cannot replace hardware emergency stop.
+
+With streaming stopped, the explicit `arm_servo.exit_teaching_and_hold`
+action requires current operator confirmation (`workspace_clear: true`),
+live configuration, motion permission and both arms already enabled.
+It checks both controllers and firmware compatibility for teaching arms,
+then performs the existing measured-pose handoff left first, right second.
+An arm already in CAN mode receives no mode command. A partial switch
+cannot be rolled back automatically. Inspect both arms if takeover fails.
+Success leaves streaming off. Start a new stream separately after verification.
+
+Run `python -m pytest tests/test_piper_arm_servo.py` from the driver repository.
+Add the #544 checkout's `actucore` directory to PYTHONPATH for the optional
+IK integration test. The test uses two recording SDKs and simulated mounts.
+
 The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
 **On camera** (`piper_camera_live`), **Depth camera** (`piper_camera_depth`),
 and **External RealSense** (`ext_camera`).
