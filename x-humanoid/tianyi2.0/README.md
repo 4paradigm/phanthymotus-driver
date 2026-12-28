@@ -304,15 +304,12 @@ properties for a planner to consume, not operator tuning knobs. Tianyi leaves
 the block absent until the response has been measured or obtained from a
 traceable vendor specification; it does not publish guessed timing values.
 
-Tianyi admits observations up to and including 1000 ms old. At DDS publication,
-1120 of 1162 nonzero commands in the November 24 afternoon recording and 769
-of 800 in the evening recording were within 1000 ms. At 800 ms those counts
-were 985 and 692. Age is the DDS publication timestamp minus `obs_stamp_ms`;
-delivery and processing can increase the age before the driver checks it.
-These recordings characterize input delay. Physical stopping distance requires
-a separate measurement.
+Tianyi admits observations up to and including 600 ms old (`MAX_OBS_AGE_MS = 600`).
+Age is the DDS publication timestamp minus `obs_stamp_ms`; delivery and processing
+can increase the age before the driver checks it. Any future loosening of this
+admission limit requires measuring physical stopping distance on hardware first.
 
-Input TTL and observation age (1000ms) are admission checks: an already-stale
+Input TTL and observation age (600ms) are admission checks: an already-stale
 command is dropped and cannot resume motion or renew the watchdog. Once
 admitted, a command no longer stops motion at its producer's per-frame TTL
 (commonly 200ms). Its execution deadline ends 500ms after the original
@@ -326,9 +323,9 @@ without cancelling the held SDK action or its firmware heartbeat. A fresh
 accepted frame can then update the same action directly. If no new valid frame
 arrives for 1000ms, the action is cancelled and its heartbeat stops.
 IPC, local queue and SDK reply time consume the original receive budgets,
-never renew them. A detection older than 1000ms is never admitted, however
+never renew them. A detection older than 600ms is never admitted, however
 many new packets reuse it. `control_interface.rate.watchdog_ms` reports 500 and
-`max_obs_age_ms` reports 1000 (admission). Navi sets its velocity-feedback gap
+`max_obs_age_ms` reports 600 (admission). Navi sets its velocity-feedback gap
 from its own configuration, which defaults to 300ms. Deploy Python and the native
 worker together; staged stopping requires the worker's advertised capability.
 Python uses the original monotonic receipt time for its silence watchdog; the
