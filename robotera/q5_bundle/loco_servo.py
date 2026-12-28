@@ -46,18 +46,20 @@ ZERO = (0.0,) * DOF
 DEFAULT_INPUT_TOPIC = "/actucore/navi/cmd"
 _TOPIC_RE = re.compile(r"^/[A-Za-z_][A-Za-z0-9_/]*$")
 
-# Speed presets with paired observation-age and watchdog limits.
+# Speed presets with paired observation-age, watchdog, and subprocess lease limits.
 # Default is "slow" (0.15 m/s), matching the path verified on Beijing Q5 #010.
 # With hold_on_command_expiry=False, worst-case travel on a stale perception
-# frame is v * (max_obs_age_ms + watchdog_ms). Tightening both windows for
-# higher presets keeps that execution bound <= 0.25 m across all presets:
-#   slow:   0.15 * (0.60 + 0.50) = 0.165 m
-#   normal: 0.30 * (0.40 + 0.40) = 0.240 m
-#   fast:   0.50 * (0.25 + 0.25) = 0.250 m
+# frame is v * (max_obs_age_ms + watchdog_ms), and the process-crash backstop
+# is v * command_lease_s (one frame beyond watchdog_ms). All presets stay
+# <= 0.25 m on both paths:
+#   slow:   0.15 * (0.60 + 0.50) = 0.165 m, lease 0.60 s -> 0.090 m
+#   normal: 0.30 * (0.40 + 0.40) = 0.240 m, lease 0.50 s -> 0.150 m
+#   fast:   0.50 * (0.25 + 0.25) = 0.250 m, lease 0.35 s -> 0.175 m
 MAX_STALE_TRAVEL_M = 0.25
 SPEED_PRESETS = {"slow": 0.15, "normal": 0.30, "fast": 0.50}
 PRESET_MAX_OBS_AGE_MS = {"slow": 600, "normal": 400, "fast": 250}
 PRESET_WATCHDOG_MS = {"slow": 500, "normal": 400, "fast": 250}
+PRESET_COMMAND_LEASE_S = {"slow": 0.60, "normal": 0.50, "fast": 0.35}
 DEFAULT_SPEED_PRESET = "slow"
 
 DEFAULT_EXPECTED_HZ = 10.0
@@ -66,7 +68,7 @@ WATCHDOG_MS = PRESET_WATCHDOG_MS[DEFAULT_SPEED_PRESET]
 MAX_OBS_AGE_MS = PRESET_MAX_OBS_AGE_MS[DEFAULT_SPEED_PRESET]
 MAX_TTL_MS = 600
 FUTURE_TOLERANCE_MS = 50
-DEFAULT_COMMAND_LEASE_S = 0.6
+DEFAULT_COMMAND_LEASE_S = PRESET_COMMAND_LEASE_S[DEFAULT_SPEED_PRESET]
 
 # Conservative chosen software acceleration caps (not hardware maximums
 # measured on Q5; chosen so a policy cannot kick the chassis and verified for
@@ -397,6 +399,9 @@ class Plugin:
     def _effective_vx_limit(self) -> float:
         return min(SPEED_PRESETS[self._speed_preset], self._max_vx_ceiling)
 
+    def _effective_command_lease_s(self) -> float:
+        return min(self._command_lease_s, PRESET_COMMAND_LEASE_S[self._speed_preset])
+
     def _build_current_descriptor(self) -> dict:
         vx_limit = self._effective_vx_limit()
         return build_descriptor(
@@ -457,7 +462,7 @@ class Plugin:
                 "Q5 差速底盘连续速度控制（control/velocity）：订阅一路 motus.control/1 twist "
                 f"指令流（6 维，仅接受 vx/wz，≤{self._expected_hz:g} Hz），经 ControlSink 校验与 "
                 f"{WATCHDOG_MS}ms 看门狗保护后驱动底盘。普通定长走动请用 base_drive，本卡专供 "
-                "actucore/navi 等策略使用；默认开启 dry_run 空跑。"
+                "actucore/navi 等策略使用；默认开启 dry_run 空跑，首次真机实走前请在卡片齿轮配置中关闭空跑保护。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -1038,7 +1043,7 @@ class Plugin:
                 self._hold("zero_command")
                 return
 
-            ok = self._transport.stream_velocity(vx, wz, self._command_lease_s)
+            ok = self._transport.stream_velocity(vx, wz, self._effective_command_lease_s())
             if ok:
                 self._hardware_moving = True
                 if applied == 1 or applied % 50 == 0:
@@ -1110,7 +1115,7 @@ class Plugin:
                 "vx_limit": self._effective_vx_limit(),
                 "wz_limit": self._max_wz,
                 "require_fsm_ready": self._require_fsm_ready,
-                "command_lease_s": self._command_lease_s,
+                "command_lease_s": self._effective_command_lease_s(),
                 "suppressed_translations": self._suppressed_translations,
                 "applied": self._applied,
                 "holds": self._holds,

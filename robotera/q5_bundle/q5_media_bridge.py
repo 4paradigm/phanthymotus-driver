@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
 """
-q5_bridge_worker.py — 独立子进程 DDS bridge，将 Q5 sensor snapshot 发布到 Domain 42 (FastDDS)。
+q5_media_bridge.py — 独立子进程 DDS bridge，连接 Q5 驱动与 Domain 42 (FastDDS)。
 
 架构：
   - 子进程（spawn 模式）拥有独立的 rclpy 节点（Domain 42/FastDDS）
-  - 父进程通过 multiprocessing.Queue 推送 sensor snapshot
-  - 数据驱动发布：收到 snapshot 立即转换为标准 ROS2 msg 并发布（实时，非 2Hz polling）
-  - 发布类型：sensor_msgs/JointState, sensor_msgs/BatteryState, sensor_msgs/Imu,
-             nav_msgs/Odometry, std_msgs/String 等
+  - 父进程通过 multiprocessing.Queue 推送 sensor snapshot / media / audio，
+    并按需订阅 speaker PCM 与 control/velocity（motus.control/1）指令流
+  - 数据驱动发布：收到 snapshot / media / audio 立即转换为标准 ROS2 msg 并发布
+  - 发布类型：std_msgs/String、sensor_msgs/CompressedImage、sensor_msgs/Image、
+             std_msgs/UInt8MultiArray、audio_msgs/AudioChunk 等
 
 与 G1 safety_harness.py 模式一致：独立 subprocess 拥有自己的 DDS + ROS2 节点。
 
 父进程调用方式：
-    from q5_bridge_worker import BridgeWorker
+    from q5_media_bridge import BridgeWorker
     bridge = BridgeWorker("q5")
     bridge.start()
     ...
     bridge.shutdown()
 
-子进程通过命令行 args 获取 Queue：
-    python3 q5_bridge_worker.py _cmd_q_pid <pid> _sensor_q_pid <pid> _debug <0|1>
-    Queue 对象由 spawn target 函数接收。
+子进程由 spawn 启动 ``_run_bridge_subprocess(cmd_q, sensor_q, media_qs,
+audio_q, speaker_q, velocity_q, debug, namespace)`` 接收各 Queue。
 """
 
 import multiprocessing as mp

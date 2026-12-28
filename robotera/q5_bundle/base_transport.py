@@ -29,7 +29,6 @@ except Exception:
     _HAS_RCLPY = False
 
 TOPIC = "/wr1_base_drive_controller/cmd_vel"
-NODE = "q5_base_drive"
 # Single source of truth for Q5 chassis deployment guardrails and transport
 # defaults, shared by both base_drive and loco_servo.
 MAX_LINEAR_X_MPS = 0.50
@@ -299,14 +298,19 @@ class BaseTransport:
         checker = getattr(plugin, "is_moving", None)
         return bool(checker()) if callable(checker) else False
 
-    def pause_servo_for_explicit(self, reason: str = "") -> bool:
+    def pause_servo_for_explicit(self, reason: str = "", *, brake: bool = True) -> bool:
         """Pause a running loco_servo before an explicit base_drive action."""
         with self._peer_lock:
             servo = self._servo
         if servo is None:
             return False
         pauser = getattr(servo, "pause_for_explicit_command", None)
-        return bool(pauser(reason)) if callable(pauser) else False
+        if not callable(pauser):
+            return False
+        try:
+            return bool(pauser(reason, brake=brake))
+        except TypeError:
+            return bool(pauser(reason))
 
     def start(self) -> bool:
         with self._io_lock:

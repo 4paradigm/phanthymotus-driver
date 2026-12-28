@@ -311,7 +311,7 @@ class Q5BasicSensorTests(unittest.TestCase):
         self.assertEqual(notifications[-1][1], "cancelled")
 
     def test_base_drive_stop_behind_continuous_move_publishes_zero(self):
-        scheduler = base_drive._CommandScheduler(publish_rate=10.0, stop_repetitions=3)
+        scheduler = base_transport._CommandScheduler(publish_rate=10.0, stop_repetitions=3)
         scheduler.accept({"kind": "move", "linear_x": 0.2, "angular_z": 0.0, "duration_s": -1}, 0.0)
         scheduler.accept({"kind": "stop"}, 0.0)
         self.assertEqual(scheduler.next_output(0.0), (0.0, 0.0))

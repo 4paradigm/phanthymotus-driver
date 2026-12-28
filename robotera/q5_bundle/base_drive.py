@@ -20,7 +20,6 @@ from base_transport import (
     MAX_ANGULAR_Z_RADPS,
     MAX_LINEAR_X_MPS,
     TOPIC,
-    _CommandScheduler,  # Re-exported for test_basic_sensors.py
     get_transport,
 )
 from control_contract import q5_active_status, q5_is_control_ready
@@ -230,10 +229,14 @@ class Plugin:
         with self._action_lock:
             return self._active_action is not None
 
-    def _pause_servo(self, reason: str) -> None:
+    def _pause_servo(self, reason: str, *, brake: bool = True) -> bool:
         pauser = getattr(self._driver, "pause_servo_for_explicit", None)
-        if callable(pauser):
-            pauser(reason)
+        if not callable(pauser):
+            return False
+        try:
+            return bool(pauser(reason, brake=brake))
+        except TypeError:
+            return bool(pauser(reason))
 
     def stop(self):
         self._pause_servo("base_drive.stop")
@@ -269,9 +272,14 @@ class Plugin:
 
     def _start_async_action(self, action: str, linear_x: float, angular_z: float,
                             angular_z_degps: float, duration_s: float, supplied_action_id=None):
-        self._pause_servo(f"base_drive.{action}")
+        # Pause loco_servo without queueing a separate stop ahead of our move so
+        # the shared subprocess never inserts a 300 ms zero-burst stall; if move
+        # fails below, issue an explicit stop so the chassis does not coast.
+        paused_servo = self._pause_servo(f"base_drive.{action}", brake=False)
         self._cancel_for_replacement()
         if not self._driver.move(linear_x, angular_z, duration_s):
+            if paused_servo:
+                self._driver.stop()
             return _failure("ROS_UNAVAILABLE",
             "Q5 base-drive CycloneDDS publisher is unavailable; no velocity command was sent",
                             status=self._control_status())

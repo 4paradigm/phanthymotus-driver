@@ -477,19 +477,24 @@ def test_speed_preset_updates_descriptor_and_caps_velocity():
     assert normal["control_interface"]["limits"]["upper"][0] == pytest.approx(0.30)
     assert normal["control_interface"]["rate"]["max_obs_age_ms"] == 400
     assert normal["control_interface"]["rate"]["watchdog_ms"] == 400
+    assert card.dispatch("info", {})["command_lease_s"] == pytest.approx(0.50)
 
     fast = card.dispatch("config", {"speed_preset": "fast"})
     assert fast["ok"] is True
     assert fast["control_interface"]["limits"]["upper"][0] == pytest.approx(0.50)
     assert fast["control_interface"]["rate"]["max_obs_age_ms"] == 250
     assert fast["control_interface"]["rate"]["watchdog_ms"] == 250
+    assert card.dispatch("info", {})["command_lease_s"] == pytest.approx(0.35)
 
-    # Pin the real execution stale-travel bound v * (obs + watchdog) <= MAX_STALE_TRAVEL_M.
+    # Pin both the normal-path stale-travel bound v * (obs + watchdog) and the
+    # process-crash backstop v * command_lease_s <= MAX_STALE_TRAVEL_M.
     for preset, vx in loco_servo.SPEED_PRESETS.items():
         obs_ms = loco_servo.PRESET_MAX_OBS_AGE_MS[preset]
         wd_ms = loco_servo.PRESET_WATCHDOG_MS[preset]
-        worst_case_travel_m = vx * (obs_ms + wd_ms) / 1000.0
-        assert worst_case_travel_m <= loco_servo.MAX_STALE_TRAVEL_M + 1e-9
+        lease_s = loco_servo.PRESET_COMMAND_LEASE_S[preset]
+        assert lease_s > wd_ms / 1000.0
+        assert vx * (obs_ms + wd_ms) / 1000.0 <= loco_servo.MAX_STALE_TRAVEL_M + 1e-9
+        assert vx * lease_s <= loco_servo.MAX_STALE_TRAVEL_M + 1e-9
 
     # At fast (max_obs_age_ms=250), a 450 ms old observation must be dropped.
     try:
@@ -517,18 +522,22 @@ def test_base_drive_preempts_loco_servo_and_blocks_restart_while_moving():
         client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
         assert _wait_until(lambda: len(driver.moves) == 1)
 
-        # Explicit base_drive move preempts and pauses loco_servo first.
+        # Explicit base_drive move preempts and pauses loco_servo directly
+        # without queueing a redundant stop burst ahead of the new move.
+        stops_before = driver.stops
         res = drive.dispatch("forward", {"speed_mps": 0.2, "duration_s": 2.0})
         assert res["ok"] is True
         assert card.dispatch("info", {})["state"] == "paused"
-        assert driver.stops >= 1
+        assert driver.stops == stops_before
+        assert driver.moves[-1] == pytest.approx((0.2, 0.0, 2.0))
 
         # loco_servo refuses to resume while base_drive is moving.
         denied = card.dispatch("resume", {})
         assert denied["state"] == "error"
 
-        # Canceling base_drive frees the chassis for loco_servo again.
+        # Canceling base_drive stops the chassis and frees it for loco_servo again.
         drive.dispatch("cancel", {})
+        assert driver.stops > stops_before
         assert drive.is_moving() is False
         assert card.dispatch("resume", {})["state"] == "running"
     finally:
