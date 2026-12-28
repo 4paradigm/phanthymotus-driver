@@ -18,6 +18,18 @@ def test_joint_and_socket_clients_share_protocol_definitions():
     assert InexRpcError is inex_sdk_rpc.InexRpcError
 
 
+@pytest.mark.parametrize("side", ["head", "left", "right", "body"])
+@pytest.mark.parametrize("heartbeat", [{"mine": True}, {"ok": True}, {"status": 0}])
+def test_lease_renewal_detects_takeover_after_successful_heartbeat(side, heartbeat):
+    client = InexHeadSession(None, threading.Event()) if side == "head" else joint_controller.InexSession(side)
+    client.owned = True
+    client.rpc = AsyncMock(side_effect=[heartbeat, {"held": True, "mine": False}])
+    with pytest.raises(RuntimeError, match="控制权已转移|cannot verify iNex control lease"):
+        asyncio.run(client.renew_lease())
+    assert not client.owned
+    assert [call.args[0] for call in client.rpc.await_args_list] == ["session/heartbeat", "session/status"]
+
+
 @pytest.fixture
 def session():
     socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock())
@@ -280,8 +292,12 @@ def test_control_broadcast_without_explicit_loss_keeps_lease(session, broadcast)
     session.socket.receive_json.side_effect = [
         {"method": "session/control", "params": broadcast},
         {"id": 1, "result": {"mine": True}},
+        {"id": 2, "result": {"mine": True, "held": True}},
     ]
     asyncio.run(session.renew_lease())
+    assert [call.args[0]["method"] for call in session.socket.send_json.await_args_list] == [
+        "session/heartbeat", "session/status",
+    ]
     assert session.owned and not session.pending
 
 

@@ -135,7 +135,7 @@ class InexSocketSession:
 
     async def confirm_lease(self):
         status = await self.rpc("session/status", {})
-        if status.get("mine") is not True:
+        if status.get("mine") is not True or ("held" in status and status["held"] is not True):
             self.control_transferred()
 
     async def renew_lease(self):
@@ -144,11 +144,13 @@ class InexSocketSession:
             self.control_transferred()
         if reply.get("ok", True) is not True:
             raise RuntimeError("iNex 控制权续期失败")
-        # A validated status-only acknowledgement does not prove ownership.
-        if "mine" not in reply and (reply.get("ok") is True or reply.get("status") == 0):
-            await self.confirm_lease()
-        elif reply.get("mine") is not True:
+        acknowledged = (reply.get("mine") is True if "mine" in reply
+                        else reply.get("ok") is True or reply.get("status") == 0)
+        if not acknowledged:
             raise RuntimeError("无法确认 iNex 控制权")
+        # Match joint_controller.InexSession: a takeover can follow even a
+        # positive heartbeat. Check ownership again on this same socket.
+        await self.confirm_lease()
 
     async def release_lease(self):
         if not self.owned:

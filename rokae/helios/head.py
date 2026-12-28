@@ -956,8 +956,12 @@ class HeliosHead:
                         remaining = sequence_deadline - time.monotonic()
                         if remaining < travel_remaining:
                             raise TimeoutError("剩余时间不足，未下发下一个头部动作")
-                        travel_remaining -= move_s - RENEWAL_TIMEOUT_S + dwell_s
-                        move_s = min(move_s, remaining - travel_remaining - dwell_s)
+                        # Keep this dwell and all later travel reserved. Only
+                        # the uncommitted time can extend the current renewal.
+                        spare = remaining - travel_remaining
+                        base_move_s = move_s - RENEWAL_TIMEOUT_S
+                        travel_remaining -= base_move_s + dwell_s
+                        move_s = base_move_s + min(RENEWAL_TIMEOUT_S, spare)
                         try:
                             await asyncio.wait_for(session.move(list(target), speed_deg_s), move_s)
                         except (asyncio.TimeoutError, TimeoutError) as exc:
