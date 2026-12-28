@@ -70,10 +70,27 @@ NUC 每次连接产生 ~/adam-standing-logs/standing-*.jsonl。可按时间对�
 
 原容器启动后刷新画布，删除或停用实验连线。不要让旧画布自动重启跟随。
 
+## 接入静稳判据（2026-12-28 修订）
+
+真机进入遥操时，厂商会先调整肩肘到中性位，同时可能小幅调整腰和踝。旧版把 0.08594°（STILL × NOMINAL）的“单周期对齐预算”拿来限制整个切换期相对接入前 anchor 的累计变化，并把任何一次超过 STILL 的瞬时速度永久记为 failure，导致 1.084 s 的踝关节瞬时调整就中止接入。修订后：
+
+- **切换期（尚未 lock）**：允许厂商自主调整上身与腿；不再用 anchor 的累计偏差判定。每个采样须满足全 31 轴 |dq| 与两路位置差分速度均 ≤ STILL=0.15 rad/s 才算静稳。超过 STILL 但 ≤ SWITCH_SPEED=1.0 rad/s 的瞬时调整不记为 failure，只清空静稳窗口，等它停下来再重新计满 QUIET=0.5 s。> SWITCH_SPEED 的单采样速度或连续 > STILL 超过 MOTION_LIMIT=1.0 s 仍立即 blocked_rate。肩/肘 6 轴在中性位 ±11°（原 1° + 10°）内，且静稳窗口成立，才进入 candidate。
+- **lock 后**：以锁定时捕获的姿态为基线，19 个上身轴相对捕获姿态偏差超过 ALIGN=10.08594°（原 0.08594° + 10°）→ wait_offset；静稳窗口内的姿态漂移也使用该预算。等待 follow 期间出现可恢复的 wait_motion/wait_offset 不再 control_fault，仅回到 settling，窗口重新满足后再次 ready；grant 保留。
+- **preflight** 只做硬件/通信/急停/状态码/限位等硬检查，不再对单帧 dq 施加 STILL 门槛（该判断统一由 Transition 的静稳窗口承担）。`track` 的 `stable` 与首次发布前检查同样改为等待 candidate。
+- **首次发布参考**取同一拍实测 `aligned(state["q"])`，`Neck` 原点为实测角；回放中与同拍实测完全一致（0° 差）。
+- 按现场要求，保护性角度阈值 +10°：NEUTRAL 1→11°，ALIGN 0.08594→10.08594°，LEAD 5→15°，TRACKING_ERROR 10→20°。机械限位 ±60°、当前 dual_small 行程 ±5°、dual 行程以及速度/加速度上限未改。
+
+离线回放 `~/Downloads/adam-ankle.jsonl.gz`（头部 pitch 40°、672×376，仅日志数据，非真机验证）：
+
+- 修改前（32193f57）：1.084 s 读到 `dq.anklePitch_Left=-10.07°/s, dq.anklePitch_Right=-11.69°/s`，`retarget entry speed outside settle envelope`，未进入 candidate。
+- 修改后：1.084 s 记为 wait_motion；1.573 s 最后一次超 STILL；1.584 s 起连续静稳，0.5 s 窗口在 **2.084 s** 成立并 candidate → lock（3 s 截止内约剩 1 s）；2.117 s 首次发布；首个 reference 与同拍实测 19 轴差 0°。
+- 既往成功日志 `standing-1798425885506269500.jsonl`：candidate/capture 1.353 s（旧 1.821 s），首次发布参考同样 0° 差。
+- 既往 59.565 s 等待 follow 时踝 0.266→0.503 rad/s 的瞬时调整：旧 preflight 会中止；新判据下不超过 1.0 rad/s 上限、持续 < 1 s，可恢复。
+
 ## 实现和验证边界
 
 - Jetson 复用原 motus.control/1、ControlSink、实例隔离、生命周期和限速。300 ms 从 Navi 收到检测起算，未覆盖相机及 VOP，capture_time_verified=false。现有现场 Navi 协商为 10 Hz、200 ms TTL。跨机使用单会话 TLS 1.3、序号、单调时钟对齐和最新值，约 50 Hz 心跳。截止时间不延长，500 ms 心跳失效时退出，检测到断开则立即停发。
-- NUC 读取 Stand、PAC 和已有 DDS 状态。识别新 retarget start 后，允许实测肩肘向中性位调整。连续 500 ms 静稳后锁定，ROS 匹配后再核对新反馈。仅发送 19 项身体参考，非颈部 17 项不变，不填腿、高度或手指。两个主机均不创建 LowCmd 或 HandCmd 发布者。切换前后手指行为由厂商决定。
+- NUC 读取 Stand、PAC 和已有 DDS 状态。识别新 retarget start 后，允许实测肩肘向中性位调整；短暂超过静稳速度的调整只重置静稳窗口，不中止任务（详见下文“接入静稳判据”）。连续 500 ms 静稳后锁定，ROS 匹配后再核对新反馈。仅发送 19 项身体参考，非颈部 17 项不变，不填腿、高度或手指。两个主机均不创建 LowCmd 或 HandCmd 发布者。切换前后手指行为由厂商决定。
 - NUC 以 100 Hz 生成参考。默认 legacy 的 Yaw 为接入后起点至 +5°，总角度仍受 ±55° 限制。Pitch 默认锁定，仅离线验证了双轴，单独完成现场验收前保持关闭。参考速率上限来自实测 5°、2 秒五次曲线的 4.6875°/s 峰值，起步限制加速度，反向按加速度减速，若上游限速仍给出旧符号则先归零。零速直接停止积分，位置保持连续。未做时延增益补偿。
 - 真机记录 1798194542294629769 对应 standing-arm-settle。实测 4.5751°、回程残差 0.4704°、T50 约 168 ms。历史结果仅支持该次 Yaw 往返。170 ms 纯延迟敏感性回放在限速下出现约 0.797° 的参考差，无法预测真实闭环稳定性。新链路带载时序、闭环超调、Pitch、断流后的厂商保持和实际交权仍须现场核实。
 

@@ -99,7 +99,7 @@ def ready_session(inbox, sensors, ros, session, config=None):
         command(inbox)
         pair, pac = observe(sensors, ros, "discovery")
         time.sleep(PERIOD)
-    preflight(pair.state, pair.cmd, pac, time.monotonic(), entering=True)
+    preflight(pair.state, pair.cmd, pac, time.monotonic())
     require_hand_data(pair)
     graph = ros.graph()
     emit("inspection", graph=graph)
@@ -119,7 +119,7 @@ def ready_session(inbox, sensors, ros, session, config=None):
     anchor, delayed = crossing(history, session.start_at)
     # Both anchor streams must have been fresh at the actual journal event.
     # Live reads on either side still use the current clocks, never this snapshot.
-    preflight(anchor.state, anchor.cmd, pac, session.start_at, entering=True,
+    preflight(anchor.state, anchor.cmd, pac, session.start_at,
               event_utc_ns=session.start_utc_ns)
     emit("entry_anchor", tick=anchor.state["tick"], replay_frames=len(delayed),
          age_ms=[(session.start_at-s["received"])*1000 for _, s in anchor.streams()])
@@ -134,18 +134,23 @@ def ready_session(inbox, sensors, ros, session, config=None):
         require_session(session)
         pair, pac = observe(sensors, ros, "entry")
         now = time.monotonic()
-        preflight(pair.state, pair.cmd, pac, now, entering=bool(grant))
+        preflight(pair.state, pair.cmd, pac, now)
         require_hand_data(pair, anchor)
         report = gate.observe(pair)
         if gate.failure:
             raise ValueError(f"retarget entry speed outside settle envelope: {gate.failure}")
         if grant:
-            if report["stage"] != "candidate":
-                raise ValueError(f"pose changed while waiting for follow: {report}")
             ros.receiver()
             inbox.status = dict(inbox.status, **feedback(pair.state, pair.cmd, pac, now))
-            if msg and msg["op"] == "follow" and msg["grant"] == grant:
-                return gate
+            if report["stage"] == "candidate":
+                inbox.status = dict(inbox.status, phase="ready")
+                if msg and msg["op"] == "follow" and msg["grant"] == grant:
+                    return gate
+            elif inbox.status.get("phase") == "ready":
+                # A transient adjustment only clears the quiet window. Keep the
+                # grant and wait for candidate again instead of aborting the
+                # whole session; the operator can follow once it is ready.
+                inbox.status = dict(inbox.status, phase="settling")
         elif now >= deadline:
             if report["stage"] == "candidate" and ros.discovery is not None:
                 raise ValueError(f"SPPRO discovery timeout after {OBSERVE_SEC}s: {ros.discovery}")
@@ -167,10 +172,15 @@ def ready_session(inbox, sensors, ros, session, config=None):
 
 def track(inbox, sensors, ros, session, gate, config):
     def stable(pair, pac):
-        preflight(pair.state, pair.cmd, pac, time.monotonic(), entering=True)
+        # Transition is the single quiet/settle judge. preflight keeps the hard
+        # checks (freshness, PAC, fault codes, limits); it must not veto a
+        # brief adjustment on a single sample.
+        preflight(pair.state, pair.cmd, pac, time.monotonic())
         require_hand_data(pair, gate.anchor)
-        if gate.observe(pair)["stage"] != "candidate":
-            raise ValueError("upper body changed while matching the receiver")
+        report = gate.observe(pair)
+        if gate.failure:
+            raise ValueError(f"retarget entry speed outside settle envelope: {gate.failure}")
+        return report["stage"] == "candidate"
 
     def connecting():
         command(inbox)
@@ -198,14 +208,20 @@ def track(inbox, sensors, ros, session, gate, config):
         preflight(state, cmd, pac, now)
         actual = state["q"][IP], state["q"][IY]
         if neck is None:
-            stable(pair, pac)
-            if min(state["source_ns"], cmd["source_ns"]) <= connected:
+            if not stable(pair, pac):
+                # Recoverable adjustment or a fresh quiet window: keep waiting
+                # for a candidate instead of aborting the session.
+                last = now
                 continue
+            if min(state["source_ns"], cmd["source_ns"]) <= connected:
+                last = now
+                continue
+            # First reference continues from the measured pose of this same
+            # tick: aligned(state.q) plus a Neck whose origin is `actual`.
             base = aligned(state["q"])
             neck = Neck(actual, config=config)
             settings = neck.settings()
             emit("baseline", names=JOINTS, state=state, existing_cmd=cmd, **settings)
-            preflight(state, cmd, pac, time.monotonic(), entering=True)
         last = now
         paused = msg["op"] != "follow"
         remaining = msg["until"] - time.monotonic_ns()

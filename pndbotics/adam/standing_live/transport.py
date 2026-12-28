@@ -9,7 +9,7 @@ import time
 
 from estop import EStopPlugin
 from standing_mpc import StandingStatus
-from .transition import MAX_AGE, NOMINAL as PERIOD, STILL
+from .transition import MAX_AGE, NOMINAL as PERIOD
 
 PAC_MS = 1000
 OBSERVE_SEC = 3.
@@ -37,7 +37,12 @@ def aligned(q):
     return {k: by_name[k.removeprefix("dof_pos/")] for k in BODY}
 
 
-def preflight(state, cmd, pac, now, *, entering=False, event_utc_ns=None):
+def preflight(state, cmd, pac, now, *, event_utc_ns=None):
+    """Hard readiness checks only. Quiet/settle speed is Transition's job.
+
+    A single instantaneous dq spike is a normal vendor adjustment; judging it
+    here would duplicate (and contradict) the recoverable quiet-window gate.
+    """
     for name, data in (("LowState", state), ("existing LowCmd", cmd)):
         if data is None:
             raise ValueError("missing " + name)
@@ -57,8 +62,8 @@ def preflight(state, cmd, pac, now, *, entering=False, event_utc_ns=None):
     if len(state["state"]) != 31 or len(state["dq"]) != 31:
         raise ValueError("incomplete motor feedback")
     for i, (status, dq) in enumerate(zip(state["state"], state["dq"], strict=True)):
-        if status or not math.isfinite(dq) or (entering and abs(dq) > STILL):
-            raise ValueError(f"{JOINTS[i]} code={status}, dq={dq} rad/s (entry limit {STILL})")
+        if status or not math.isfinite(dq):
+            raise ValueError(f"{JOINTS[i]} code={status}, dq={dq} rad/s")
     if max(abs(state["q"][i]) for i in (IY, IP)) > math.radians(60):
         raise ValueError("neck feedback outside mechanical range ±60°")
 

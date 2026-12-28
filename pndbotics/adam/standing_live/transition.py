@@ -4,17 +4,32 @@ from dataclasses import dataclass
 from math import degrees, isfinite, radians
 
 MAX_AGE = 0.150             # existing freshness limit, seconds
-STILL = 0.15                # existing entry limit, rad/s
+STILL = 0.15                # quiet-window speed limit, rad/s
 NOMINAL = 0.010             # 100 Hz nominal
-ALIGN = STILL * NOMINAL     # existing handover offset budget only, radians
+QUIET = 0.50                # required continuous quiet window, seconds
 UPPER = range(12, 31)
 # While there is no publisher, these six axes can settle toward neutral on retarget start.
-# The measured pause before the final elbow correction lasted ~0.37 s.
-QUIET = 0.50
 SWITCH_AXES = frozenset(f"{j}_{s}" for j in ("shoulderPitch", "shoulderRoll", "elbow")
                         for s in ("Left", "Right"))
-SWITCH_SPEED = 0.5  # project upper-body speed cap, NOT a manufacturer's speed rating
-NEUTRAL = radians(1.)  # expanded acceptance around zero, observed max residual 0.534 deg
+# Single-sample danger cap. The old 0.5 rad/s (project upper-body cap) was only
+# 0.6% below a measured 0.503 rad/s ankle correction during a post-capture
+# vendor adjustment, aborting a session that was otherwise settled. Use
+# 1.0 rad/s (~57 deg/s, about 2x the largest measured adjustment peak) for the
+# hard ceiling; a sustained burst is separately bounded by MOTION_LIMIT below.
+SWITCH_SPEED = 1.0  # single-sample danger cap, NOT a manufacturer's speed rating
+# Acceptance band around the shoulder/elbow neutral position. Observed residual
+# was 0.534 deg; the field request raises this settle angle threshold by 10 deg.
+NEUTRAL = radians(1. + 10.)
+# A transient vendor adjustment may exceed STILL. The longest measured settle
+# burst was 457 ms; continuous over-STILL motion longer than 1 s is persistent.
+MOTION_LIMIT = 1.0
+# One control tick at the still speed: 0.15 rad/s * 10 ms = 0.08594 deg.
+# This is the handover/window drift budget only: post-capture changes and
+# quiet-window spread must stay inside it. Per the field request, the settle
+# angle threshold is raised by 10 deg (effective 10.08594 deg). It is NOT a
+# cumulative bound against the pre-session anchor while the vendor switches:
+# the vendor's own stance adjustment is allowed before the capture.
+ALIGN = STILL * NOMINAL + radians(10.0)
 
 
 @dataclass(frozen=True)
@@ -47,7 +62,19 @@ def check_pair(pair):
 
 
 class Transition:
-    """Keep the pre-session anchor immutable. A candidate is NEVER publish permission."""
+    """Keep the pre-session anchor immutable. A candidate is NEVER publish permission.
+
+    During the vendor's retarget switch the shared posture is allowed to move
+    (shoulders/elbows to neutral, plus waist/leg adjustments). Those movements
+    are not compared with the pre-session anchor. A sample is quiet when every
+    measured and commanded axis is at or below STILL; a quiet window must last
+    QUIET seconds and must not drift more than ALIGN. A single transient over
+    STILL only restarts that window. Only a speed above SWITCH_SPEED (dangerous)
+    or a continuous over-STILL burst longer than MOTION_LIMIT (persistent)
+    latches self.failure. After lock the captured posture is the drift
+    reference for all upper-body axes.
+    """
+
     def __init__(self, anchor, start, names):
         check_pair(anchor)
         self.anchor = self.prev = anchor
@@ -56,9 +83,10 @@ class Transition:
         self.locked = None
         self.start = start
         self.failure = None
+        self.failure_kind = None
+        self.motion_since = None
         self.quiet_since = None
         self.window = []
-        self.first_displaced = None
         self.last = None
 
     def lock(self):
@@ -90,26 +118,27 @@ class Transition:
             if dt == 0 and data['q'] != prev['q']:
                 raise ValueError(tag + ' inconsistent duplicate timestamp')
             gaps[tag] = round(dt*1000, 6)
+            frozen = None
+            if self.locked is not None:
+                frozen = self.locked.cmd if tag == 'LowCmd' else self.locked.state
             for i in UPPER:
                 key = tag + '.' + self.names[i]
-                origin = base['q'][i]
-                if i in self.arms and self.locked is not None:
-                    frozen = self.locked.cmd if tag == 'LowCmd' else self.locked.state
-                    origin = frozen['q'][i]
                 position = data['q'][i]
-                change = position - origin
-                # Do not absorb arbitrary displacement, even if it eventually stops.
-                toward_zero = (i in switching and
-                               min(origin, 0.) - ALIGN <= position <= max(origin, 0.) + ALIGN)
-                step = data['q'][i] - prev['q'][i]
+                step = position - prev['q'][i]
                 steps.append(abs(step))
-                if abs(change) > ALIGN and not (neutral and toward_zero):
-                    offsets[key] = degrees(change)
+                # The pre-session anchor is only a starting reference. While the
+                # vendor switches, its autonomous adjustment is allowed; once the
+                # posture is captured, drift from that capture is the handover
+                # budget (all upper-body axes, not only the arms).
+                if frozen is not None:
+                    change = position - frozen['q'][i]
+                    if abs(change) > ALIGN:
+                        offsets[key] = degrees(change)
                 if dt > 0:
                     speed = step / dt
                     fastest = max(fastest, abs(speed))
                     if abs(speed) > STILL:
-                        if toward_zero and origin * speed < 0 and abs(speed) <= SWITCH_SPEED:
+                        if abs(speed) <= SWITCH_SPEED:
                             moving[key] = speed
                         else:
                             rates[key] = degrees(speed)
@@ -118,17 +147,30 @@ class Transition:
                 raise ValueError(f"{self.names[i]} invalid dq")
             if abs(dq) > STILL:
                 key = 'dq.' + self.names[i]
-                if (i in switching and abs(dq) <= SWITCH_SPEED
-                        and dq * self.anchor.state["q"][i] < 0):
+                if abs(dq) <= SWITCH_SPEED:
                     moving[key] = dq
                 else:
                     rates[key] = degrees(dq)
+        stamp = pair.state['source_ns'] / 1e9
         if rates and self.failure is None:
             self.failure = dict(rates)
-        if offsets and self.first_displaced is None:
-            self.first_displaced = dict(offsets)
+            self.failure_kind = 'speed'
+        # Only a continuous over-STILL burst counts as persistent. A brief
+        # over-limit sample is a recoverable adjustment: it clears the quiet
+        # window but is not latched into self.failure.
+        if moving or rates:
+            if self.motion_since is None:
+                self.motion_since = stamp
+            elif (self.failure is None and self.motion_since is not None
+                    and stamp - self.motion_since > MOTION_LIMIT):
+                self.failure = {k: round(degrees(v), 3) for k, v in moving.items()}
+                if not self.failure:
+                    self.failure = dict(rates)
+                self.failure_kind = 'persistent'
+        else:
+            self.motion_since = None
         # A new pair must actually have been received on both streams. Duplicates
-        # cannot count toward the stability interval. Use both source clocks.
+        # cannot count toward the stability interval.
         if offsets or moving or self.failure:
             self.window.clear()
             self.quiet_since = None
@@ -141,7 +183,7 @@ class Transition:
                     a['source_ns']-b['source_ns'] >= int(QUIET*1e9)
                     for (_,a),(_,b) in zip(pair.streams(), self.window[1].streams())):
                 self.window.pop(0)
-            # Reject a slow sweep from one edge of the budget to the other.
+            # Reject a slow sweep inside the quiet window.
             if any(max(col)-min(col)>ALIGN for field in ('state','cmd')
                    for col in zip(*(getattr(p,field)['q'][12:] for p in self.window))):
                 self.quiet_since = pair
@@ -158,6 +200,8 @@ class Transition:
             stage='wait_motion'
         elif elapsed < QUIET:
             stage='wait_window'
+        elif self.locked is None and not neutral:
+            stage='wait_neutral'
         else:
             stage='candidate'
         self.prev = pair
@@ -166,5 +210,7 @@ class Transition:
                          peak_step_deg=degrees(max(steps)), offset_deg=offsets,
                          fast_deg_s=rates, speed_limit_deg_s=degrees(STILL),
                          align_limit_deg=degrees(ALIGN), quiet_required_ms=QUIET*1000,
-                         neutral_arms=neutral)
+                         neutral_arms=neutral, locked=self.locked is not None,
+                         motion_limit_ms=MOTION_LIMIT*1000,
+                         failure_kind=self.failure_kind)
         return self.last

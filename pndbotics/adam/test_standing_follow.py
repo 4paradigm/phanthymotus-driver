@@ -30,6 +30,9 @@ class LoopTests(TestCase):
         self.gate = Mock()
         self.gate.anchor = self.pair()
         self.gate.observe.return_value = {"stage": "candidate"}
+        self.gate.failure = None
+        self.gate.failure_kind = None
+        self.gate.locked = None
         stack.enter_context(patch.object(nuc, "emit"))
         for key, val in (
             ("monotonic", lambda: self.t),
@@ -161,11 +164,23 @@ class LoopTests(TestCase):
             nuc.track(self.inbox, self, self.ros, self.session, self.gate, profile())
         self.assertFalse(self.published)
 
-    def test_match_cannot_reanchor_a_shifted_arm(self):
-        self.gate.observe.side_effect = [{"stage": "candidate"}, {"stage": "wait_offset"}]
-        with self.assertRaisesRegex(ValueError, "upper body changed"):
+    def test_match_waits_after_shifted_arm_then_recovers(self):
+        # A wait_offset sample loses candidate for that tick; track must wait
+        # for candidate again instead of aborting the session.
+        stages = iter([{"stage": "candidate"}, {"stage": "wait_offset"},
+                       {"stage": "candidate"}])
+        self.gate.observe.side_effect = lambda pair: next(stages, {"stage": "candidate"})
+
+        def tick():
+            if len(self.published) == 3:
+                self.msg.update(op="stop")
+            return self.msg
+
+        self.inbox.current = tick
+        with self.assertRaises(nuc.Stopped):
             nuc.track(self.inbox, self, self.ros, self.session, self.gate, profile())
-        self.assertFalse(self.published)
+        self.assertEqual(len(self.published), 3)
+        self.assertEqual(self.published[0], nuc.aligned(self.q))
 
     def test_dual_output_and_mpc_are_independent(self):
         def tick():
@@ -227,7 +242,8 @@ class ServoTests(TestCase):
         neck = Neck([0, 0], config=profile("dual"))
         for _ in range(150):
             neck.step((0, 0), (0.2, 0.2), 0.01)
-        self.assertAlmostEqual(math.degrees(neck.target[0]), 5)
+        # lead threshold +10 deg per field request: 5 -> 15 deg
+        self.assertAlmostEqual(math.degrees(neck.target[0]), 15)
         self.assertEqual(neck.limited, ["lead", "lead"])
         for q in ((-0.1, 0), (0, math.nan)):
             with self.assertRaises(ValueError):

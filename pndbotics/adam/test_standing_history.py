@@ -91,7 +91,10 @@ class EntryHistoryTests(unittest.TestCase):
         self.assertIs(anchor, rows[0])
         self.assertEqual(delayed, rows[1:])
 
-    def test_delayed_motion_is_not_skipped(self):
+    def test_brief_adjustment_delays_settle_but_does_not_abort(self):
+        # A transient above STILL (but below the switch-speed cap) is a normal
+        # vendor adjustment. It restarts the quiet window and the capture is
+        # still reached after the motion stops.
         f = self.setup_entry(0.2433)
         read = f.read
 
@@ -102,8 +105,42 @@ class EntryHistoryTests(unittest.TestCase):
             return state, cmd, pac
 
         f.read = transient
-        with self.assertRaisesRegex(ValueError, "entry speed"):
-            f.ready()
+        gate = f.ready()
+        self.assertIsNotNone(gate.locked)
+        self.assertEqual(f.box.status["phase"], "ready")
+
+    def test_transient_after_grant_returns_to_settling_and_recovers(self):
+        # After the capture/grant a brief adjustment loses candidate. Keep the
+        # grant, show settling again, and return to ready after a fresh quiet
+        # window instead of aborting the session.
+        f = self.setup_entry(0.2433)
+        base_current = f.box.current
+        state = {"ready": 0}
+
+        def current():
+            if f.box.status.get("phase") == "ready":
+                state["ready"] += 1
+                if state["ready"] < 60:
+                    return {"op": "wait"}
+            return base_current()
+
+        f.box.current = current
+        read = f.read
+
+        def transient():
+            st, cmd, pac = read()
+            if f.box.status.get("phase") == "ready" and state["ready"] == 1:
+                st["dq"][nuc.IY] = 0.33
+            return st, cmd, pac
+
+        f.read = transient
+        gate = f.ready()
+        self.assertIsNotNone(gate.locked)
+        self.assertEqual(f.box.status["phase"], "ready")
+        # It really went through the settling phase again (ready counter stayed
+        # below the follow threshold until a new candidate window formed).
+        self.assertGreaterEqual(state["ready"], 60)
+        self.assertTrue(f.box.status.get("grant"))
 
     def test_past_anchor_still_checked_at_start(self):
         f = self.setup_entry(0.2433)

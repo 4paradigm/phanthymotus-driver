@@ -11,8 +11,10 @@ SPEED = math.radians(4.6875)
 ACCEL = math.radians(7.21687836487)
 MECHANICAL = math.radians(60)
 LIMITS = tuple(map(math.radians, (45, 55)))  # same active bounds as head_servo
-LEAD = math.radians(5)
-TRACKING_ERROR = math.radians(10)
+# Soft angle thresholds account for the real robot's steady-state error:
+# per the field request, all protective angle thresholds get +10 deg.
+LEAD = math.radians(5 + 10)
+TRACKING_ERROR = math.radians(10 + 10)
 MAX_SPEED = 0.5
 PROFILES = ("legacy", "dual_small", "dual")
 
