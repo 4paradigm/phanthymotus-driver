@@ -2776,6 +2776,7 @@ class LocomotionPlugin:
         schema["x-hooks"] = {
             "on_interrupt_motion": {"action": "stop_move"},
         }
+        schema["x-resource"] = "base"
         return {
             "name": "loco",
             "type": "actuator",
@@ -6156,6 +6157,7 @@ class SpeakerPlugin:
                 "on_interrupt_speak": {"action": "stop"},
             },
         }
+        schema["x-resource"] = "mouth"
         return {
             "name": "speaker",
             "type": "actuator",
@@ -7122,7 +7124,6 @@ class ControlledSpatialPlugin:
         )
         self._nav_min_speed_m_s = float(plugin_config.get("nav_min_speed_m_s", 0.15))  # 保守初估：克服起步死区
         self._pose_fresh_s = float(plugin_config.get("nav_pose_fresh_s", 1.0))  # 沿用 ros.source_timeout_sec=1.0
-        self._nav2_plan_enabled = bool(plugin_config.get("nav2_plan_enabled", False))
         for name, value, bound in (
             ("navigation_timeout_s", self._nav_timeout_s, 3600),
             ("nav_arrival_radius_m", self._nav_arrival_radius_m, 5.0),
@@ -7217,11 +7218,6 @@ class ControlledSpatialPlugin:
                 "stop_nav": ([], "取消当前导航或重定位"),
                 "get_pose": ([], "查询活动地图位姿，无活动地图时返回里程计位姿"),
         }
-        if self._nav2_plan_enabled:
-            actions["plan_path"] = (
-                ["start_x", "start_y", "start_yaw", "x", "y", "yaw", "footprint_radius_m", "gait_margin_m", "costmap_version"],
-                "只在已由外部部署并接线的 Nav2 map 代价地图规划 P0 到 P1，返回路径与净空，不发送运动指令",
-            )
         schema = action_schema(
             actions,
             {
@@ -7230,12 +7226,6 @@ class ControlledSpatialPlugin:
                 "name": {"type": "string", "description": "标记名称"},
                 "description": {"type": "string", "description": "标记描述（可选）"},
                 "tag_name": {"type": "string", "description": "导航目标标记名称（需与 tag_place 名称完全一致）"},
-                "start_x": {"type": "number", "description": "Nav2 map 起点 X，米"},
-                "start_y": {"type": "number", "description": "Nav2 map 起点 Y，米"},
-                "start_yaw": {"type": "number", "description": "起点朝向，rad"},
-                "footprint_radius_m": {"type": "number", "description": "机身外接圆半径，米，若已含步态摆幅则步态余量填 0"},
-                "gait_margin_m": {"type": "number", "minimum": 0, "default": 0, "description": "额外步态摆幅余量，米，规划复核时计入"},
-                "costmap_version": {"type": "string", "description": "可选，要求与上次规划的代价地图摘要相同"},
                 "x": {"type": "number", "description": "目标 X 坐标，米（活动地图坐标系）"},
                 "y": {"type": "number", "description": "目标 Y 坐标，米（活动地图坐标系）"},
                 "yaw": {"type": "number", "description": "目标朝向，rad"},
@@ -7263,8 +7253,7 @@ class ControlledSpatialPlugin:
                 "T800 人工控制建图、语义标记与里程计导航卡片（与 unitree/g1 controlled_spatial 对齐）。"
                 "人工遥控行走时按 Odin2 里程计位姿累积点云，生成并保存 .pcd 地图。"
                 "支持开始/停止/取消建图、状态查询、地图管理、语义标记（tag）管理、已保存地图加载和全局重定位，"
-                + ("可通过 plan_path 在已接线的外部 Nav2 地图只规划，不执行路径。" if self._nav2_plan_enabled else "")
-                + "以及基于里程计闭环的 navigate_to_tag / navigate_to_pose 导航（无避障，需空旷场地）。"
+                "以及基于里程计闭环的 navigate_to_tag / navigate_to_pose 导航（无避障，需空旷场地）。"
             ),
             "inputSchema": schema,
         }
@@ -7293,11 +7282,6 @@ class ControlledSpatialPlugin:
         self._db.close()
 
     def dispatch(self, action: str, args: dict) -> dict:
-        if action == "plan_path":
-            if not self._nav2_plan_enabled:
-                return {"state": "failed", "error": "Nav2 planning is disabled; deploy and enable an external Nav2 stack first"}
-            from nav2_plan import plan_path
-            return plan_path(self._node, args)
         if action == "relocalize":
             return self._relocalize()
         if action in ("start_mapping", "stop_mapping", "cancel_mapping", "load_map", "delete_map",

@@ -59,7 +59,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `native_node_control` | actuator | Native SDK 已注册 LogicNode 的动态 start/stop |
 | `virtual_gamepad` | actuator | Native SDK LCM 虚拟手柄：12 按键、6 模拟量和 7 种官方组合键 |
 | `safety` | actuator | 零速度、覆盖释放、关节阻尼及 passive/idle/stand 组合动作 |
-| `controlled_spatial` | actuator | 手动遥控建图（Odin2 里程计点云累积 → `.pcd`）、语义标记、全局重定位（`relocalize`）与里程计闭环导航（`navigate_to_tag`/`navigate_to_pose`/`stop_nav`，无避障）；外部 Nav2 规划为显式可选能力 |
+| `controlled_spatial` | actuator | 手动遥控建图（Odin2 里程计点云累积 → `.pcd`）、语义标记、全局重定位（`relocalize`）与里程计闭环导航（`navigate_to_tag`/`navigate_to_pose`/`stop_nav`，无避障） |
 | `native_sdk` | actuator | Native SDK status/start/stop/restart |
 
 所有动作差异通过 `x-action-params` 声明。`loco` 始终要求机器人处于
@@ -320,39 +320,17 @@ PulseAudio——这是官方「aplay 播放 + pactl 音量」模型成立的前�
 压低读前缓冲；部署侧设置 `PULSE_LATENCY_MSEC=40` 控制 PulseAudio
 tsched 延迟上限（见 `deploy/service.yml`）。
 
-### controlled_spatial 在外部 Nav2 地图上只规划
+### Nav2 规划的范围
 
-`plan_path` 复用 T800 Driver 的机器人域 ROS 节点，但 T800 driver 不启动 Nav2
-服务器。镜像只提供 `nav2_msgs` 接口，外部部署必须自行启动 planner、global_costmap
-和对应服务，并在 driver 配置中设置 `nav2_plan_enabled: true`。默认配置关闭该动作，
-避免向画布暴露没有服务端的规划入口。起点、目标均显式给出，使用 Nav2 的 `map`
-坐标、米和弧度。
-`footprint_radius_m` 是机身外接圆半径，`gait_margin_m` 是额外步态摆幅余量（米，默认 0）。
-若给定的半径已经包含摆幅，无需再传余量。整条路线和转身使用两者之和
-`swept_radius_m` 复核。该参数不会改写外部 Nav2 配置，规划服务与控制器应单独设置相同包络。
-以下为合成场景，不能直接套用到真机。
-
-```json
-{"action":"plan_path","start_x":1.05,"start_y":2.85,"start_yaw":0,"x":5.05,"y":2.85,"yaw":0,"footprint_radius_m":0.35}
-```
-
-成功时 `state=planned`。下游按顺序读取 `path_xy_m`（每点为 [x,y]），
-`goal` 保留目标朝向。`min_clearance_m` 为整条折线的圆形包络相对致命障碍、
-未知栅格和地图边缘的保守净空下界。`costmap_version` 是全局代价地图几何与内容的摘要，
-可在下次调用时传回以拒绝变化的快照，不能替代 A 提供的业务地图版本。
-服务超时、前后快照不一致、异常坐标系、空路径、终点偏离或净空不足返回
-`state=failed` 和 `error`。仅有规划结果时不会发送导航目标或速度，
-`navigation_goal_sent=false`。规划不验证实时定位、足迹标定或动态制动能力。
-
-PCD 转换为 Nav2 地图时使用随包的 `map_from_pcd.py`。实际部署需要核对 Odin2
-点云坐标系、机器人足迹、`map → odom → base_footprint` 和唯一的 `/cmd_vel`
-发布者。当前 controlled_spatial 的生产导航仍走 T800 的里程计闭环，规划结果不会
-自动下发给运动控制器。
+当前 PR 保留 T800 自身的里程计闭环导航。Nav2 planner、global costmap、地图转换
+和 `NavigateToPose` 传输没有在 T800 driver 中启动或接线，因此不作为本 PR 的运行时
+能力。需要 Nav2 全局规划和避障时，应单独提供部署、坐标变换、唯一速度控制器和联合
+验收，再另建集成 PR。
 
 ### controlled_spatial 建图、全局重定位与导航
 
 驱动镜像在 ROS 接口编译通过后安装重定位依赖。若在镜像外运行重定位或相关测试，
-请在 `engineai/t800` 目录执行 `python3 -m pip install -r requirements.txt -r requirements-relocalization.txt`。
+请在 `engineai/t800` 目录执行 `python3 -m pip install -r requirements.txt`。
 
 用 `start_mapping` 开始人工遥控建图，`tag_place` 记录地点，`stop_mapping` 保存
 XYZ 点云和标记。建图和重定位共用 Odin2 的 `cloud/slam` 和 `odometry`。

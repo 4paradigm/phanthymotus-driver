@@ -1,7 +1,7 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
 ARG PYPI_MIRROR=https://pypi.org/simple/
 ARG ROS_APT_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/ros2/ubuntu
-ARG UBUNTU_APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports
+ARG UBUNTU_APT_MIRROR=http://ports.ubuntu.com/ubuntu-ports
 FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR
 ARG ROS_APT_MIRROR
@@ -27,7 +27,7 @@ RUN test -s /usr/share/keyrings/ros2-archive-keyring.gpg || \
         python3-colcon-common-extensions \
         python3-pip \
         ros-humble-rmw-cyclonedds-cpp \
-        ros-humble-nav2-msgs ros-humble-nav-msgs \
+        ros-humble-nav-msgs \
         ros-humble-sensor-msgs \
         pulseaudio-utils \
         alsa-utils \
@@ -71,12 +71,8 @@ RUN echo "[t800] checking ROS interface build dependencies" && \
     . /t800_ws/install/setup.sh && \
     python3 -c "from interface_protocol.msg import BodyVelCmd, Heartbeat, LinkInfo, MotionStateRequest; from nav_msgs.msg import Odometry; from sensor_msgs.msg import CompressedImage, Image, PointCloud2; print('T800 ROS imports ok')"
 
-# Keep the ROS interface build cache independent of relocalization dependencies.
-COPY requirements-relocalization.txt /tmp/t800-requirements-relocalization.txt
-RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/t800-requirements-relocalization.txt
-
 COPY common/ /work/common/
-COPY main.py device.py ext_mic.py control.py head_servo.py native_sdk.py virtual_gamepad.py teleop_kinematics.py teleop_control.py config.yaml driver.yaml controlled_spatial_map.py relocalization.py nav2_plan.py map_from_pcd.py /work/
+COPY main.py device.py ext_mic.py control.py head_servo.py native_sdk.py virtual_gamepad.py teleop_kinematics.py teleop_control.py config.yaml driver.yaml controlled_spatial_map.py relocalization.py /work/
 # 与 unitree/g1 一致：开机音作为小型规范资源随 driver 构建上下文打包，
 # 不依赖运行时或镜像构建时的外部网络。
 COPY resource/ /work/resource/

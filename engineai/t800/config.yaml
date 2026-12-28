@@ -133,9 +133,6 @@ plugins:
     max_points: 5000000
     odometry_topic: /manifold/ODIN2/device0/odometry
     pointcloud_topic: /manifold/ODIN2/device0/cloud/slam
-    # Nav2 规划仅在外部已启动 planner、global_costmap 和对应服务时启用。
-    # T800 driver 本身不启动 Nav2，默认关闭避免暴露不可用动作。
-    nav2_plan_enabled: false
     # 里程计闭环导航参数（无避障，速度上限运行时始终受 loco.speed_limits() 夹紧；
     # 以下均为未在 T800 真机标定的初始保守值或沿用 g1/驱动默认基准，见 README）
     navigation_timeout_s: 180      # 沿用 g1 契约初值
