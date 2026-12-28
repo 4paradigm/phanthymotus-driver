@@ -150,6 +150,93 @@ def _format_labware_json(value: str, label: str = "labware") -> str:
     return json.dumps({"LabwareId": text}, ensure_ascii=False)
 
 
+def validate_scanner_name(args: dict) -> str:
+    scanner = _require_str(args.get("scanner_name", "RobotScaner"), "scanner_name")
+    if scanner not in _ALLOWED_SCANNER_NAMES:
+        raise ValueError("scanner_name 必须为 TubeScaner 或 RobotScaner")
+    return scanner
+
+
+def validate_load_deck(args: dict) -> str:
+    raw_deck = args.get("deck_json")
+    if isinstance(raw_deck, dict):
+        return json.dumps(raw_deck, ensure_ascii=False)
+    if isinstance(raw_deck, str) and raw_deck.strip():
+        try:
+            parsed = json.loads(raw_deck)
+        except ValueError as exc:
+            raise ValueError("参数 deck_json 必须是合法的 JSON 对象字符串") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("参数 deck_json 必须解析为 JSON 对象")
+        return json.dumps(parsed, ensure_ascii=False)
+    raise ValueError("参数 deck_json 必须为非空台面 JSON 对象或字符串")
+
+
+def validate_load_deck_by_path(args: dict) -> tuple[str, str, str, str]:
+    user_name = str(args.get("user_name", "admin") or "admin").strip()
+    deck_path = str(args.get("deck_json_path", "") or "").strip()
+    project_name = str(args.get("run_project_name", "") or "").strip()
+    project_type = str(args.get("run_project_type", "") or "").strip()
+    if not deck_path and not project_name:
+        raise ValueError("参数 deck_json_path 与 run_project_name 至少需提供一个")
+    if project_type not in _ALLOWED_PROJECT_TYPES:
+        raise ValueError("参数 run_project_type 必须为 LhsLibrary、LhsWDDebug 或留空")
+    return user_name, deck_path, project_name, project_type
+
+
+def validate_area_location(args: dict, prefix: str = "") -> tuple[str, str, str, str]:
+    area_key = f"{prefix}area"
+    lane_key = f"{prefix}lane_or_stack"
+    pos_key = f"{prefix}pos_or_level"
+    stack_key = f"{prefix}stack_type"
+    area = _require_str(args.get(area_key), area_key)
+    if area not in _ALLOWED_AREAS:
+        raise ValueError(f"{area_key} 必须为 Deck 或 Stack")
+    lane_or_stack = _require_str(args.get(lane_key), lane_key)
+    pos_or_level = _require_str(args.get(pos_key), pos_key)
+    stack_type = str(args.get(stack_key, "") or "").strip()
+    if area == "Stack" and not stack_type:
+        raise ValueError(f"{area_key}=Stack 时必须提供 {stack_key}")
+    return area, lane_or_stack, pos_or_level, stack_type
+
+
+def validate_goto(args: dict) -> tuple[str, str, str, bool, bool]:
+    target = _require_str(args.get("target"), "target")
+    lane = str(args.get("lane", "") or "").strip()
+    grid_or_pos = str(args.get("grid_or_pos", "") or "").strip()
+    if target.lower() == "position" and (not lane or not grid_or_pos):
+        raise ValueError("target=Position 时必须提供 lane 和 grid_or_pos")
+    is_robot = False if args.get("is_robot") is None else _require_bool(args["is_robot"], "is_robot")
+    is_goto_tool = False if args.get("is_goto_tool") is None else _require_bool(args["is_goto_tool"], "is_goto_tool")
+    return target, lane, grid_or_pos, is_robot, is_goto_tool
+
+
+def validate_heater_shaker_set(args: dict) -> dict:
+    module = _require_str(args.get("shaker_module"), "shaker_module")
+    raw_heater = args.get("is_set_heater")
+    raw_shaker = args.get("is_set_shaker")
+    # Fail closed when omitted or "": enable an axis only if its setpoint is supplied.
+    is_heater = (args.get("temp") is not None) if raw_heater in (None, "") else _require_bool(raw_heater, "is_set_heater")
+    is_shaker = (args.get("speed") is not None) if raw_shaker in (None, "") else _require_bool(raw_shaker, "is_set_shaker")
+    if not is_heater and not is_shaker:
+        raise ValueError("is_set_heater 与 is_set_shaker 至少需启用一项（或提供 temp / speed）")
+    temp = _require_number(args.get("temp"), "temp", minimum=4.0, maximum=105.0) if is_heater else 0.0
+    temp_duration = _require_number(args.get("temp_duration", 0), "temp_duration", minimum=0.0) if is_heater else 0.0
+    direction = _require_int(args.get("direction", 1), "direction", minimum=1, maximum=6) if is_shaker else 0
+    speed = _require_int(args.get("speed"), "speed", minimum=100, maximum=2000) if is_shaker else 0
+    shaker_duration = _require_number(args.get("shaker_duration", 0), "shaker_duration", minimum=0.0) if is_shaker else 0.0
+    return {
+        "Module": module,
+        "IsSetHeater": is_heater,
+        "Temp": temp,
+        "TempDuration": temp_duration,
+        "IsSetShaker": is_shaker,
+        "Direction": direction,
+        "Speed": speed,
+        "ShakerDuration": shaker_duration,
+    }
+
+
 # ── JSON Schema dropdown helpers ─────────────────────────────────────────────
 
 def _str_select(options: list[str | tuple[str, str]], description: str, *, default: str | None = None) -> dict:
@@ -235,17 +322,31 @@ _SHAKER_DIRECTION_OPTIONS: list[str | tuple[str, str]] = [
 ]
 
 
+_OPT_AUTO_BOOL_OPTIONS: list[str | tuple[str, str]] = [
+    ("", "Auto (enable when setpoint provided)"),
+    ("true", "true"),
+    ("false", "false"),
+]
+
+_SYSTEM_LIFECYCLE_ACTIONS: dict[str, tuple[list[str], list[str], str]] = {
+    "info": ([], [], "Return card status and mode summary"),
+    "start": ([], [], "Enable this card"),
+    "stop": ([], [], "Disable this card"),
+}
+
+
 def _build_action_schema(
     actions: dict,
     properties: dict,
     *,
     readonly_actions: set[str] | tuple[str, ...] = (),
 ) -> dict:
-    """Wrap common.vendor_runtime.action_schema with per-action required and readOnly flags."""
-    base_actions = {name: (spec[0], spec[2]) for name, spec in actions.items()}
+    """Wrap common.vendor_runtime.action_schema with lifecycle actions, per-action required, and readOnly flags."""
+    all_actions = {**_SYSTEM_LIFECYCLE_ACTIONS, **actions}
+    base_actions = {name: (spec[0], spec[2]) for name, spec in all_actions.items()}
     schema = action_schema(base_actions, properties)
-    readonly_set = set(readonly_actions)
-    for name, (_, req, _) in actions.items():
+    readonly_set = set(readonly_actions) | {"info"}
+    for name, (_, req, _) in all_actions.items():
         entry = schema["x-action-params"][name]
         entry["required"] = list(req)
         if name in readonly_set:
@@ -387,7 +488,7 @@ CARD_SPECS: dict[str, dict] = {
             "goto": (["target", "lane", "grid_or_pos", "is_robot", "is_goto_tool"], ["target"], "Move pipette or robotic arm to Home or a deck position (ACP async)"),
         },
         "properties": {
-            "channel_no": _str_select(_CHANNEL_NO_OPTIONS, "Pipette channel number for tip presence query (0-8)", default="1"),
+            "channel_no": _str_select(_CHANNEL_NO_OPTIONS, "Pipette channel number for tip presence query (0-8; 0 = all/default)", default="0"),
             "channels": {"type": "string", "default": "1,2,3,4,5,6,7,8", "description": "Comma-separated channel numbers (1-8) for temperature query; empty queries all 8"},
             "lane": _str_select(_LANE_OPTIONS, "Deck lane (Lane1-Lane4)", default="Lane1"),
             "pos": _str_select(_POS_OPTIONS, "Deck position (POS1-POS4)", default="POS1"),
@@ -509,9 +610,9 @@ CARD_SPECS: dict[str, dict] = {
             "shaker_module": _str_select(_SHAKER_MODULE_OPTIONS, "Heater-shaker module name (HeatShaker1-2)", default="HeatShaker1"),
             "temp": {"type": "number", "minimum": 4, "maximum": 105, "description": "Target temperature in degrees Celsius (4-105; required when is_set_heater=true)"},
             "duration": {"type": "number", "minimum": 0, "default": 0, "description": "Temperature hold duration in seconds (>= 0; 0 = continuous)"},
-            "is_set_heater": _bool_select(True, "Enable heating (when omitted, defaults to true only if temp is provided; at least one axis required)"),
+            "is_set_heater": _str_select(_OPT_AUTO_BOOL_OPTIONS, "Enable heating (Auto enables when temp is provided; at least one axis required)", default=""),
             "temp_duration": {"type": "number", "minimum": 0, "default": 0, "description": "Heating duration in seconds (>= 0)"},
-            "is_set_shaker": _bool_select(True, "Enable shaking (when omitted, defaults to true only if speed is provided; at least one axis required)"),
+            "is_set_shaker": _str_select(_OPT_AUTO_BOOL_OPTIONS, "Enable shaking (Auto enables when speed is provided; at least one axis required)", default=""),
             "direction": _str_select(_SHAKER_DIRECTION_OPTIONS, "Shaking motion direction (1-6)", default="1"),
             "speed": {"type": "integer", "minimum": 100, "maximum": 2000, "description": "Shaking speed in rpm (100-2000, e.g. 1200; required when is_set_shaker=true)"},
             "shaker_duration": {"type": "number", "minimum": 0, "default": 0, "description": "Shaking duration in seconds (>= 0)"},

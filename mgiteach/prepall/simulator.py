@@ -6,12 +6,19 @@ import threading
 
 from schemas import (
     CARD_SPECS,
+    _ALLOWED_DISPENSE_MODES,
     _normalize_channels,
     _normalize_wells,
     _require_bool,
     _require_int,
     _require_number,
     _require_str,
+    validate_area_location,
+    validate_goto,
+    validate_heater_shaker_set,
+    validate_load_deck,
+    validate_load_deck_by_path,
+    validate_scanner_name,
 )
 
 
@@ -184,16 +191,12 @@ class PrepALLSimulator:
             self.deck = None
             self.tip_loaded.clear()
         elif action == "load_deck":
-            if not args.get("deck_json"):
-                raise ValueError("参数 deck_json 不能为空")
+            validate_load_deck(args)
             self.deck = "inline-deck"
             self.tip_loaded.clear()
         elif action == "load_deck_by_path":
-            path = str(args.get("deck_json_path", "") or "").strip()
-            proj = str(args.get("run_project_name", "") or "").strip()
-            if not path and not proj:
-                raise ValueError("参数 deck_json_path 与 run_project_name 至少需提供一个")
-            self.deck = path or proj
+            _, deck_path, proj, _ = validate_load_deck_by_path(args)
+            self.deck = deck_path or proj
             self.tip_loaded.clear()
         elif action == "reset_deck":
             self.deck = None
@@ -215,16 +218,26 @@ class PrepALLSimulator:
         elif action in ("aspirate", "dispense", "mix"):
             channels = {int(c) for c in _normalize_channels(args.get("channel")).split(",")}
             _normalize_wells(args)
+            if action == "dispense":
+                mode = _require_str(args.get("dispense_mode", "volume"), "dispense_mode").lower()
+                if mode not in _ALLOWED_DISPENSE_MODES:
+                    raise ValueError("参数 dispense_mode 必须为 volume 或 empty")
             if not channels.issubset(self.tip_loaded):
                 raise ValueError("请先装载模拟吸头")
         elif action == "goto":
-            _require_str(args.get("target"), "target")
-        elif action in ("transfer", "pickup", "putdown"):
+            validate_goto(args)
+        elif action == "transfer":
+            validate_area_location(args, "source_")
+            validate_area_location(args, "target_")
+            _require_str(args.get("labware"), "labware")
+        elif action in ("pickup", "putdown"):
+            validate_area_location(args)
             _require_str(args.get("labware"), "labware")
         elif action == "scan":
+            validate_area_location(args)
             _require_str(args.get("labware"), "labware")
         elif action == "stop_scan":
-            pass
+            validate_scanner_name(args)
         elif action == "temp_set":
             module = _require_str(args.get("temp_module"), "temp_module")
             self.temps[module] = _require_number(args.get("temp"), "temp", minimum=4.0, maximum=105.0)
@@ -233,18 +246,11 @@ class PrepALLSimulator:
             module = _require_str(args.get("temp_module"), "temp_module")
             self.temps[module] = 25.0
         elif action == "heater_shaker_set":
-            module = _require_str(args.get("shaker_module"), "shaker_module")
-            is_heater = (args.get("temp") is not None) if args.get("is_set_heater") is None else _require_bool(args["is_set_heater"], "is_set_heater")
-            is_shaker = (args.get("speed") is not None) if args.get("is_set_shaker") is None else _require_bool(args["is_set_shaker"], "is_set_shaker")
-            if not is_heater and not is_shaker:
-                raise ValueError("is_set_heater 与 is_set_shaker 至少需启用一项（或提供 temp / speed）")
-            if is_heater:
-                self.shaker_temp[module] = _require_number(args.get("temp"), "temp", minimum=4.0, maximum=105.0)
-                _require_number(args.get("temp_duration", 0), "temp_duration", minimum=0.0)
-            if is_shaker:
-                _require_int(args.get("direction", 1), "direction", minimum=1, maximum=6)
-                _require_int(args.get("speed"), "speed", minimum=100, maximum=2000)
-                _require_number(args.get("shaker_duration", 0), "shaker_duration", minimum=0.0)
+            params = validate_heater_shaker_set(args)
+            module = params["Module"]
+            if params["IsSetHeater"]:
+                self.shaker_temp[module] = params["Temp"]
+            if params["IsSetShaker"]:
                 self.shaker_running[module] = True
         elif action == "heater_shaker_stop":
             module = _require_str(args.get("shaker_module"), "shaker_module")

@@ -18,10 +18,7 @@ from common.vendor_runtime import tool
 from schemas import (
     CARD_SPECS,
     RESOURCE_DECK,
-    _ALLOWED_AREAS,
     _ALLOWED_DISPENSE_MODES,
-    _ALLOWED_PROJECT_TYPES,
-    _ALLOWED_SCANNER_NAMES,
     _build_action_schema,
     _format_labware_json,
     _normalize_channels,
@@ -31,6 +28,12 @@ from schemas import (
     _require_number,
     _require_str,
     as_bool,
+    validate_area_location,
+    validate_goto,
+    validate_heater_shaker_set,
+    validate_load_deck,
+    validate_load_deck_by_path,
+    validate_scanner_name,
 )
 from simulator import PrepALLSimulator
 
@@ -287,21 +290,11 @@ class ISWDevice:
         if action == "list_labware":
             return self.client.request("DeckApi/GetAllExperimentLabware")
         if action == "all_labware_definitions":
-            culture_name = str(args.get("culture_name", "") or "").strip()
-            return self.client.request("LabwareApi/GetAllLabware", cultureName=culture_name)
+            return self.client.request("LabwareApi/GetAllLabware", cultureName="")
         if action == "tip_infos":
             return self.client.request("LhsInstrument/GetTipsInfos")
         if action == "liquid_classes":
-            params = {}
-            if args.get("name"):
-                params["Name"] = _require_str(args["name"], "name")
-            if args.get("tip_volume") is not None:
-                params["TipVolume"] = _require_int(args["tip_volume"], "tip_volume", minimum=1)
-            if args.get("is_conductive") not in (None, ""):
-                params["IsConductive"] = _require_bool(args["is_conductive"], "is_conductive")
-            if args.get("is_filtered") not in (None, ""):
-                params["IsFiltered"] = _require_bool(args["is_filtered"], "is_filtered")
-            return self.client.request("LhsInstrument/GetAllLiquidClass", **params)
+            return self.client.request("LhsInstrument/GetAllLiquidClass")
         if action == "compatible_locations":
             alias = _require_str(args.get("alias"), "alias")
             return self.client.request("DeckApi/GetAllCompatibleLocation", alias=alias)
@@ -424,19 +417,7 @@ class ISWDevice:
                 readback=("current_workstation", "usedworkstationname", name),
             )
         if action == "load_deck":
-            raw_deck = args.get("deck_json")
-            if isinstance(raw_deck, dict):
-                deck_str = json.dumps(raw_deck, ensure_ascii=False)
-            elif isinstance(raw_deck, str) and raw_deck.strip():
-                try:
-                    parsed = json.loads(raw_deck)
-                except ValueError as exc:
-                    raise ValueError("参数 deck_json 必须是合法的 JSON 对象字符串") from exc
-                if not isinstance(parsed, dict):
-                    raise ValueError("参数 deck_json 必须解析为 JSON 对象")
-                deck_str = json.dumps(parsed, ensure_ascii=False)
-            else:
-                raise ValueError("参数 deck_json 必须为非空台面 JSON 对象或字符串")
+            deck_str = validate_load_deck(args)
             self._require_device_status(("200", "idle"), "请在仪器空闲时加载台面")
             return self._start_async_control(
                 "worktable",
@@ -446,14 +427,7 @@ class ISWDevice:
                 body={"deckJsonValue": deck_str},
             )
         if action == "load_deck_by_path":
-            user_name = str(args.get("user_name", "admin") or "admin").strip()
-            deck_path = str(args.get("deck_json_path", "") or "").strip()
-            project_name = str(args.get("run_project_name", "") or "").strip()
-            project_type = str(args.get("run_project_type", "") or "").strip()
-            if not deck_path and not project_name:
-                raise ValueError("参数 deck_json_path 与 run_project_name 至少需提供一个")
-            if project_type not in _ALLOWED_PROJECT_TYPES:
-                raise ValueError("参数 run_project_type 必须为 LhsLibrary、LhsWDDebug 或留空")
+            user_name, deck_path, project_name, project_type = validate_load_deck_by_path(args)
             self._require_device_status(("200", "idle"), "请在仪器空闲时加载台面")
             return self._start_async_control(
                 "worktable",
@@ -695,13 +669,7 @@ class ISWDevice:
                 },
             )
         if action == "goto":
-            target = _require_str(args.get("target"), "target")
-            lane = str(args.get("lane", "") or "").strip()
-            grid_or_pos = str(args.get("grid_or_pos", "") or "").strip()
-            if target.lower() == "position" and (not lane or not grid_or_pos):
-                raise ValueError("target=Position 时必须提供 lane 和 grid_or_pos")
-            is_robot = False if args.get("is_robot") is None else _require_bool(args["is_robot"], "is_robot")
-            is_goto_tool = False if args.get("is_goto_tool") is None else _require_bool(args["is_goto_tool"], "is_goto_tool")
+            target, lane, grid_or_pos, is_robot, is_goto_tool = validate_goto(args)
             self._require_device_status(("200", "idle"), "请在仪器空闲时执行移液器定位")
             return self._start_async_control(
                 "pipette",
@@ -721,20 +689,8 @@ class ISWDevice:
 
     def _dispatch_labware(self, action: str, args: dict) -> dict:
         if action == "transfer":
-            src_area = _require_str(args.get("source_area"), "source_area")
-            dst_area = _require_str(args.get("target_area"), "target_area")
-            if src_area not in _ALLOWED_AREAS or dst_area not in _ALLOWED_AREAS:
-                raise ValueError("source_area 和 target_area 必须为 Deck 或 Stack")
-            src_lane = _require_str(args.get("source_lane_or_stack"), "source_lane_or_stack")
-            src_pos = _require_str(args.get("source_pos_or_level"), "source_pos_or_level")
-            src_stack = str(args.get("source_stack_type", "") or "").strip()
-            if src_area == "Stack" and not src_stack:
-                raise ValueError("source_area=Stack 时必须提供 source_stack_type")
-            dst_lane = _require_str(args.get("target_lane_or_stack"), "target_lane_or_stack")
-            dst_pos = _require_str(args.get("target_pos_or_level"), "target_pos_or_level")
-            dst_stack = str(args.get("target_stack_type", "") or "").strip()
-            if dst_area == "Stack" and not dst_stack:
-                raise ValueError("target_area=Stack 时必须提供 target_stack_type")
+            src_area, src_lane, src_pos, src_stack = validate_area_location(args, "source_")
+            dst_area, dst_lane, dst_pos, dst_stack = validate_area_location(args, "target_")
             labware = _format_labware_json(args.get("labware"), "labware")
             target_labware = _format_labware_json(args.get("target_labware") or args.get("labware"), "target_labware")
             self._require_device_status(("200", "idle"), "请在仪器空闲时执行耗材搬运")
@@ -757,14 +713,7 @@ class ISWDevice:
                 },
             )
         if action in ("pickup", "putdown"):
-            area = _require_str(args.get("area"), "area")
-            if area not in _ALLOWED_AREAS:
-                raise ValueError("area 必须为 Deck 或 Stack")
-            lane_or_stack = _require_str(args.get("lane_or_stack"), "lane_or_stack")
-            pos_or_level = _require_str(args.get("pos_or_level"), "pos_or_level")
-            stack_type = str(args.get("stack_type", "") or "").strip()
-            if area == "Stack" and not stack_type:
-                raise ValueError("area=Stack 时必须提供 stack_type")
+            area, lane_or_stack, pos_or_level, stack_type = validate_area_location(args)
             labware = _format_labware_json(args.get("labware"), "labware")
             endpoint = "LhsInstrument/LhsSingleStep_PickUp" if action == "pickup" else "LhsInstrument/LhsSingleStep_PutDown"
             self._require_device_status(("200", "idle"), "请在仪器空闲时执行夹爪抓取/放置")
@@ -786,14 +735,7 @@ class ISWDevice:
 
     def _dispatch_modules(self, action: str, args: dict) -> dict:
         if action == "scan":
-            area = _require_str(args.get("area"), "area")
-            if area not in _ALLOWED_AREAS:
-                raise ValueError("area 必须为 Deck 或 Stack")
-            lane_or_stack = _require_str(args.get("lane_or_stack"), "lane_or_stack")
-            pos_or_level = _require_str(args.get("pos_or_level"), "pos_or_level")
-            stack_type = str(args.get("stack_type", "") or "").strip()
-            if area == "Stack" and not stack_type:
-                raise ValueError("area=Stack 时必须提供 stack_type")
+            area, lane_or_stack, pos_or_level, stack_type = validate_area_location(args)
             labware = _require_str(args.get("labware"), "labware")
             is_verify = False if args.get("is_verify") is None else _require_bool(args["is_verify"], "is_verify")
             verify_params = str(args.get("verify_params", "") or "")
@@ -813,9 +755,7 @@ class ISWDevice:
                 },
             )
         if action == "stop_scan":
-            scanner = _require_str(args.get("scanner_name", "RobotScaner"), "scanner_name")
-            if scanner not in _ALLOWED_SCANNER_NAMES:
-                raise ValueError("scanner_name 必须为 TubeScaner 或 RobotScaner")
+            scanner = validate_scanner_name(args)
             return self._sync_control_no_lock("LhsInstrument/StopScan", ScanerName=scanner)
         if action == "temp_set":
             module = _require_str(args.get("temp_module"), "temp_module")
@@ -832,32 +772,13 @@ class ISWDevice:
             module = _require_str(args.get("temp_module"), "temp_module")
             return self._sync_control_no_lock("LhsInstrument/TempStop", Module=module)
         if action == "heater_shaker_set":
-            module = _require_str(args.get("shaker_module"), "shaker_module")
-            # Fail closed when a toggle is omitted: enable an axis only if its setpoint is supplied.
-            is_heater = (args.get("temp") is not None) if args.get("is_set_heater") is None else _require_bool(args["is_set_heater"], "is_set_heater")
-            is_shaker = (args.get("speed") is not None) if args.get("is_set_shaker") is None else _require_bool(args["is_set_shaker"], "is_set_shaker")
-            if not is_heater and not is_shaker:
-                raise ValueError("is_set_heater 与 is_set_shaker 至少需启用一项（或提供 temp / speed）")
-            temp = _require_number(args.get("temp"), "temp", minimum=4.0, maximum=105.0) if is_heater else 0.0
-            temp_duration = _require_number(args.get("temp_duration", 0), "temp_duration", minimum=0.0) if is_heater else 0.0
-            direction = _require_int(args.get("direction", 1), "direction", minimum=1, maximum=6) if is_shaker else 0
-            speed = _require_int(args.get("speed"), "speed", minimum=100, maximum=2000) if is_shaker else 0
-            shaker_duration = _require_number(args.get("shaker_duration", 0), "shaker_duration", minimum=0.0) if is_shaker else 0.0
+            params = validate_heater_shaker_set(args)
             self._require_device_status(("200", "idle"), "请在仪器空闲时设置温控振荡")
             return self._start_async_control(
                 "modules",
                 "heater_shaker_set",
                 "LhsInstrument/HeaterShakerSet",
-                params={
-                    "Module": module,
-                    "IsSetHeater": is_heater,
-                    "Temp": temp,
-                    "TempDuration": temp_duration,
-                    "IsSetShaker": is_shaker,
-                    "Direction": direction,
-                    "Speed": speed,
-                    "ShakerDuration": shaker_duration,
-                },
+                params=params,
             )
         if action == "heater_shaker_stop":
             module = _require_str(args.get("shaker_module"), "shaker_module")
@@ -1168,8 +1089,10 @@ def build_plugins(config: dict) -> list[PrepALLCard]:
             # Stay up and register in fail-closed unconfigured state instead of crash-looping under restart: always.
             _validate_timeouts(timeout_s, control_timeout_s)
             client = None
+            level = "WARNING" if mode == "live" else "INFO"
             print(
-                f"[prepall] mode={mode} started unconfigured: set PREPALL_ISW_URL or config isw_url",
+                f"[prepall] {level} mode={mode} started unconfigured (all calls refused): "
+                "set PREPALL_ISW_URL or config isw_url",
                 file=sys.stderr,
                 flush=True,
             )

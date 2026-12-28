@@ -517,15 +517,15 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
         )
         self.assertEqual(evt[1], "completed")
 
-        # Heating-only (speed omitted => shaker defaults off) and shaking-only (temp omitted => heater defaults off).
+        # Heating-only (default "" / omitted toggles => shaker off) and shaking-only (heater off).
         _, evt = run_async_action(
             dev, acp, "modules", "heater_shaker_set",
-            {"shaker_module": "HeatShaker1", "temp": 42},
+            {"shaker_module": "HeatShaker1", "is_set_heater": "", "is_set_shaker": "", "temp": 42},
         )
         self.assertEqual(evt[1], "completed")
         _, evt = run_async_action(
             dev, acp, "modules", "heater_shaker_set",
-            {"shaker_module": "HeatShaker1", "speed": 1200},
+            {"shaker_module": "HeatShaker1", "is_set_heater": "", "is_set_shaker": "", "speed": 1200},
         )
         self.assertEqual(evt[1], "completed")
         # Omitting both setpoints and toggles fails closed.
@@ -738,6 +738,9 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                     props = schema["properties"]
                     self.assertEqual(props["action"]["description"], "Action to perform")
                     self.assertNotIn("oneOf", props["action"])
+                    # Every actuator card declares lifecycle verbs so Agent Core mcp_manage probes info.
+                    for sys_act in ("info", "start", "stop"):
+                        self.assertIn(sys_act, props["action"]["enum"], f"{name} missing lifecycle verb {sys_act}")
                     for prop_name, prop_def in props.items():
                         self.assertIn("type", prop_def, f"{name}.{prop_name} missing JSON Schema type")
                         self.assertTrue(
@@ -749,7 +752,7 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                             self.assertEqual(set(prop_def.get("enum", [])), {True, False}, f"{name}.{prop_name} boolean missing dropdown enum")
                         if "enum" in prop_def and "oneOf" in prop_def:
                             self.assertEqual([o["const"] for o in prop_def["oneOf"]], prop_def["enum"])
-                    readonly_expected = set(device.CARD_SPECS[name].get("readonly_actions", ()))
+                    readonly_expected = set(device.CARD_SPECS[name].get("readonly_actions", ())) | {"info"}
                     for act_name, meta in schema["x-action-params"].items():
                         for p in meta["params"]:
                             self.assertIn(p, props, f"{name}.{act_name} param {p} missing from properties")
@@ -759,6 +762,13 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                             self.assertTrue(meta.get("readOnly"), f"{name}.{act_name} should mark readOnly=True")
                         else:
                             self.assertNotIn("readOnly", meta)
+
+                # heater_shaker_set toggles default to "" (Auto) so single-axis calls work from Canvas.
+                mod_props = tools["modules"]["inputSchema"]["properties"]
+                self.assertEqual(mod_props["is_set_heater"]["default"], "")
+                self.assertEqual(mod_props["is_set_shaker"]["default"], "")
+                # channel_no default aligns with pipette_sensors snapshot (0 = all/default).
+                self.assertEqual(tools["pipette"]["inputSchema"]["properties"]["channel_no"]["default"], "0")
 
                 # Verify key finite-choice parameters are dropdowns (enum), not free-text inputs.
                 for card_name, dropdown_fields in (
@@ -816,6 +826,9 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
         plugins["modules"].dispatch("temp_set", {"temp_module": "TempControl1", "temp": 37})
         self.assertEqual(plugins["modules"].dispatch("temp_query", {"temp_module": "TempControl1"})["result"]["resultValue"], 37.0)
         self.assertEqual(bundle.dispatch("module_telemetry", {})["result"]["temp"]["TempControl1"]["resultValue"], 37.0)
+        # Simulator shares schemas.py validators with live backend (e.g. stop_scan scanner validation).
+        with self.assertRaises(ValueError):
+            plugins["modules"].dispatch("stop_scan", {"scanner_name": "InvalidScanner"})
         bundle.stop_all()
 
     def test_end_to_end_http_mcp_and_acp_callback_ordering(self):
