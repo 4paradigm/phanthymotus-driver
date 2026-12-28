@@ -3,24 +3,16 @@
 The plan follows from the box as measured in the image and from a few measured
 dimensions of the robot, so a box at another place or of another width gets
 another set of joint targets instead of a stored sequence of poses.
+
+It is made for the clamps, not for the wrists. Where the two clamps are to
+hold the box is worked out first, on its two side walls; from that follows
+where the wrists have to go, with each clamp hanging below its wrist as it
+does when the robot is ready to handle a box.
 """
-CLAMP_CLEARANCE_M = 0.03
-WRIST_DROP = 0.30
+from carton_gripper import CLAMPING_LINE_M, PAD_M
 
-
-class Plan:
-    def __init__(self, lift, left_wrist, right_wrist, left_joints, right_joints, box):
-        self.lift = lift
-        self.left_wrist = left_wrist
-        self.right_wrist = right_wrist
-        self.left_joints = left_joints
-        self.right_joints = right_joints
-        self.box = box
-
-    def as_dict(self):
-        return {'lift_m': self.lift, 'left_wrist': self.left_wrist, 'right_wrist': self.right_wrist,
-                'left_joints_deg': [round(v * 57.2958, 1) for v in self.left_joints],
-                'right_joints_deg': [round(v * 57.2958, 1) for v in self.right_joints], 'box': self.box}
+# How far below the shoulders the wrists are kept, so that the arms reach the box without stretching.
+WRIST_DROP = 0.27
 
 
 def box_geometry(measured):
@@ -79,48 +71,47 @@ def approach_moves(robot):
     return [(step, 0.0) for step in steps]
 
 
+def hold_targets(geometry, robot):
+    """Where the two clamps are to hold the box: on its two side walls, at the top edge.
+
+    Each point is in metres from the robot's base. x is along the wall, as far
+    behind the box's front face as `clamp_behind_front_m` says, so that the
+    clamp, which is about as deep as that, has wall under all of it. y is at a
+    side wall; the box's sideways offset in the image, positive to the robot's
+    right, moves both the same way. z is where the top of the clamp's pad is
+    to be, `hold_below_top_cm` below the top of the box: level with the top
+    edge of a plain wall, or under the lip of a bin's rim.
+    """
+    centre_y = -geometry['offset_cm'] / 100.0
+    half = geometry['width_cm'] / 200.0
+    x = robot['front_offset_m'] + geometry['distance_cm'] / 100.0 + robot['clamp_behind_front_m']
+    z = geometry['height_cm'] / 100.0 - robot['hold_below_top_cm'] / 100.0
+    return (round(x, 4), round(centre_y + half, 4), round(z, 4)), (round(x, 4), round(centre_y - half, 4), round(z, 4))
+
+
 def lift_target(geometry, robot):
     """Lift position that keeps the wrists within easy reach of the box; None when out of range.
 
-    The clamp has to come down to the box, so the lower the box the lower the
-    lift, but the wrists are kept no further than WRIST_DROP below the shoulders.
+    The clamps have to come down to the box, and each hangs below its wrist,
+    so the lower the box the lower the lift; but the wrists are kept no
+    further than WRIST_DROP below the shoulders.
     """
-    clamp_z = (geometry['height_cm'] - robot['grip_below_top_cm']) / 100.0 + robot['clamp_below_wrist_m']
-    position = clamp_z - robot['shoulder_height_m'] + WRIST_DROP
+    wrist_z = geometry['height_cm'] / 100.0 - robot['hold_below_top_cm'] / 100.0 + PAD_M
+    position = wrist_z - robot['shoulder_height_m'] + WRIST_DROP
     low, high = robot['lift_range_m']
     return round(min(high, max(low, position)), 3)
 
 
-def wrist_targets(geometry, robot, lift):
-    """Where both wrists go so that the clamp sits on the two sides of the box."""
-    spread = max(geometry['width_cm'] / 200.0 + CLAMP_CLEARANCE_M, robot['min_spread_m'])
-    if spread > robot['max_spread_m']:
-        return None
-    # The box is seldom exactly on the centre line: its sideways offset in the
-    # image (positive to the robot's right) shifts both wrists the same way.
-    centre_y = -geometry['offset_cm'] / 100.0
-    # Where the near face of the box ends up once the base is aligned, plus
-    # how far the jaw reaches past it, less the wrist's own distance behind
-    # the tip of the jaw.
-    near_face = robot['front_offset_m'] + robot['grasp_distance_cm'] / 100.0
-    forward = near_face + robot['hook_depth_m'] - robot['wrist_behind_tip_m']
-    # Height above the floor, which is the frame the kinematics works in.
-    height = (geometry['height_cm'] - robot['grip_below_top_cm']) / 100.0 + robot['clamp_below_wrist_m']
-    return ((round(forward, 4), round(centre_y + spread, 4), round(height, 4)),
-            (round(forward, 4), round(centre_y - spread, 4), round(height, 4)))
+def wrist_targets(holds, robot):
+    """Where both wrists go for the clamps to hold at `holds` (left, right), as they hang in the ready pose.
 
-
-def plan(measured, robot, left_model, right_model):
-    """The grasp for one box: lift position and joint values for both arms, or a reason."""
-    geometry = box_geometry(measured)
-    lift = lift_target(geometry, robot)
-    if lift is None:
-        return None, 'lift_out_of_range'
-    targets = wrist_targets(geometry, robot, lift)
-    if targets is None:
-        return None, 'box_too_wide'
-    left = left_model.inverse(targets[0], lift)
-    right = right_model.inverse(targets[1], lift)
-    if left is None or right is None:
-        return None, 'wrists_out_of_reach'
-    return Plan(lift, targets[0], targets[1], left, right, geometry), None
+    Each clamp holds below its wrist by the height of its pad, and inboard of
+    it by the clamping line; `clamp_axial_m` is how far the clamping line is
+    along the wrist's axis, which is the wrist link's local -X on both arms,
+    so in the ready pose it points straight ahead. The wrists are to keep the
+    orientation they have in the ready pose, which is what keeps the trays up.
+    """
+    axial, sideways, below = robot['clamp_axial_m'], CLAMPING_LINE_M, PAD_M
+    left, right = holds
+    return ((round(left[0] - axial, 4), round(left[1] + sideways, 4), round(left[2] + below, 4)),
+            (round(right[0] - axial, 4), round(right[1] - sideways, 4), round(right[2] + below, 4)))

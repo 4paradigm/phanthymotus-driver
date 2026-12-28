@@ -3,7 +3,7 @@ import math
 import unittest
 from pathlib import Path
 
-from carton_kinematics import (ARM, ArmModel, left_raw_to_symmetric_deg, mirror_signs,
+from carton_kinematics import (ARM, ArmModel, left_raw_to_symmetric_deg, mirror_signs, rotation_of,
                                right_raw_to_symmetric_deg, symmetric_deg_to_left_raw, symmetric_deg_to_right_raw)
 
 URDF = (Path(__file__).resolve().parent.parent / 'resource' / 'cruzr_y1.urdf').read_text(encoding='utf-8')
@@ -67,3 +67,44 @@ class KinematicsTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# The pose the factory calls box handling preparation, in symmetric degrees as the arm card reports angles.
+READY_DEG = (-90.33, -68.20, -126.89, -108.19, 17.10, -4.72, -40.28)
+
+
+class OrientationTests(unittest.TestCase):
+    """The wrist brought to a place with its orientation kept, as a clamp hanging from it needs."""
+
+    def ready(self, side, signs):
+        values = [math.radians(v) for v in READY_DEG]
+        return values if side == 'left' else [v * s for v, s in zip(values, signs)]
+
+    def test_the_wrist_is_brought_to_a_place_with_the_orientation_it_is_asked_for(self):
+        # A carton 22 cm high on the floor: where a wrist goes for its clamp
+        # to be above one of the carton's side walls, with the torso at -0.25 m.
+        signs = mirror_signs(URDF)
+        for side, turn in (('left', 1.0), ('right', -1.0)):
+            with self.subTest(side=side):
+                model = ArmModel(URDF, side)
+                ready = self.ready(side, signs)
+                wanted = rotation_of(model.forward(ready, 0.0))
+                target = (0.695, turn * 0.281, 0.347)
+                solution = model.inverse(target, -0.25, seed=ready, orientation=wanted)
+                self.assertIsNotNone(solution)
+                at = model.position(solution, -0.25)
+                self.assertTrue(all(abs(a - b) < 0.001 for a, b in zip(at, target)), at)
+                for have, want in zip(rotation_of(model.forward(solution, -0.25)), wanted):
+                    self.assertTrue(all(abs(a - b) < 0.01 for a, b in zip(have, want)))
+
+    def test_a_place_that_cannot_be_reached_with_that_orientation_is_refused(self):
+        # The same place with the torso 5 cm higher: the arm cannot keep its
+        # wrist turned as asked there, and says so instead of arriving turned.
+        signs = mirror_signs(URDF)
+        for side, turn in (('left', 1.0), ('right', -1.0)):
+            with self.subTest(side=side):
+                model = ArmModel(URDF, side)
+                ready = self.ready(side, signs)
+                wanted = rotation_of(model.forward(ready, 0.0))
+                self.assertIsNone(model.inverse((0.695, turn * 0.281, 0.347), -0.20, seed=ready, orientation=wanted))
+

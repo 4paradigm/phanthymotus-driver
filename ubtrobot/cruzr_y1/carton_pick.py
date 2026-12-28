@@ -5,14 +5,15 @@ has: vop detections from the perception topic, base alignment through the
 odometry loop of base_drive, the lift, and joint targets found by inverse
 kinematics from the URDF and reached with the joint control of arm_control.
 The robot decides how to grasp from what it sees: the box's distance, sideways
-offset and width give the base motion, the lift position and both wrist
-positions, and those give the joint angles. The language model only starts,
-places or cancels it.
+offset and width give the base motion, the lift position, where on its two
+side walls the clamps are to hold the box, and from that the wrist positions
+and the joint angles. The language model only starts, places or cancels it.
 
 The robot's own dimensions come from configuration and have to be measured on
 the robot first; until they are marked measured, the card refuses to grasp.
 """
 import json
+import math
 import threading
 import time
 import urllib.request
@@ -20,24 +21,28 @@ from uuid import uuid4
 
 from camera import CameraCard
 from carton_camera import Camera
-from carton_kinematics import (ARM_JOINT_FIELDS, ArmModel, left_raw_to_symmetric_deg, mirror_signs,
+from carton_gripper import CLAMPING_LINE_M, axes_in_world, hold_point, in_wrist, tray_level
+from carton_kinematics import (ARM_JOINT_FIELDS, ArmModel, left_raw_to_symmetric_deg, mirror_signs, rotation_of,
                                right_raw_to_symmetric_deg, symmetric_deg_to_left_raw, symmetric_deg_to_right_raw)
-from carton_plan import aligned, approach_moves, base_moves, box_geometry, lift_target, wrist_targets
+from carton_plan import aligned, approach_moves, base_moves, box_geometry, hold_targets, lift_target, wrist_targets
 from cards import BaseDrivePlugin, _acp_notify
 from common.vendor_runtime import tool, action_schema
 from device import _motion_schema, _require_confirmation
 from lift import LiftPlugin
 
-try:
-    from arm_control import ArmControlPlugin
-except ImportError:  # the joint control card arrives with its own pull request
-    ArmControlPlugin = None
+from arm_control import ArmControlPlugin, parse_arm_urdf
+from arm_collision import MARGIN_M, STEP_M
 
 TERMINAL = ('succeeded', 'failed', 'stopped')
 BOX_NAMES = ('cardboard box', 'box')
+# What the card has to be told about the robot before it grasps. The three
+# about the clamp: how far below the top of the box the top of its pad is to
+# be, how far behind the box's front face it holds a side wall, and how far
+# along the wrist's axis its clamping line is from the face that meets the
+# wrist (see carton_gripper.py; 0 until it is measured on the robot).
 ROBOT_DIMENSIONS = ('grasp_distance_cm', 'align_distance_cm', 'forward_scale', 'sideways_scale', 'align_tolerance_cm',
-                    'grip_below_top_cm', 'clamp_below_wrist_m', 'shoulder_height_m', 'front_offset_m', 'hook_depth_m',
-                    'wrist_behind_tip_m', 'min_spread_m', 'max_spread_m', 'lift_range_m')
+                    'hold_below_top_cm', 'clamp_behind_front_m', 'clamp_axial_m', 'shoulder_height_m', 'front_offset_m',
+                    'max_spread_m', 'lift_range_m')
 # How the head camera is mounted: its height above the floor, how far it looks
 # down, and how far behind the robot's front edge it sits. Measured on
 # 2026-12-23 from a board lying on the floor at a measured distance.
@@ -68,7 +73,9 @@ WRIST_TOLERANCE_M = 0.005
 # reported them after running it, on 2026-12-24, in symmetric degrees as the
 # arm card reports angles: the same for both arms, shoulder to wrist.
 # Measured on the robot in that pose: the clamps 95 cm apart and 123 cm
-# above the floor.
+# above the floor, hanging below the wrists with their trays up. That is
+# the pose from which how a clamp sits on its wrist is worked out, and the
+# one whose wrist orientation the wrists keep wherever they go to hold a box.
 ARMS_UP_DEG = (-90.33, -68.20, -126.89, -108.19, 17.10, -4.72, -40.28)
 # How far each joint may be from that pose for the arms to count as raised.
 ARMS_UP_TOLERANCE_DEG = 3.0
@@ -185,6 +192,13 @@ class CartonPickPlugin:
         self.left_model = ArmModel(urdf, 'left')
         self.right_model = ArmModel(urdf, 'right')
         self.signs = mirror_signs(urdf)
+        self.ready_raw = {'left': symmetric_deg_to_left_raw(ARMS_UP_DEG),
+                          'right': symmetric_deg_to_right_raw(ARMS_UP_DEG, self.signs)}
+        self.models = {'left': self.left_model, 'right': self.right_model}
+        # How each clamp is fixed to its wrist, worked out from the ready
+        # pose, and the orientation of each wrist in that pose.
+        self.clamp_fixed = {side: in_wrist(model, self.ready_raw[side]) for side, model in self.models.items()}
+        self.ready_turn = {side: rotation_of(model.forward(self.ready_raw[side], 0.0)) for side, model in self.models.items()}
         self.eye = Camera(**{**DEFAULT_CAMERA, **(config.get('camera') or {})})
         # The camera's pose was measured from a board on the floor. The card
         # still does not grasp until what it measures has been compared with
@@ -215,10 +229,9 @@ class CartonPickPlugin:
         self.base_events = {}
         self.grasp_lift = None
         parts = parts or {}
-        if not parts.get('arm') and ArmControlPlugin is None:
-            raise RuntimeError('arm_control_unavailable: the joint control card is not installed')
         self.base = parts.get('base') or BaseDrivePlugin(config.get('base_drive', {}), worker, gate, notify=self._base_notified)
         self.arm = parts.get('arm') or ArmControlPlugin(config.get('arm_control', {}), worker, gate, urdf)
+        self.collision = getattr(self.arm, 'collision_model', None) or parse_arm_urdf(urdf)[2]
         self.lift = parts.get('lift') or LiftPlugin(config.get('lifting', {}), worker, gate, urdf)
         self.camera = parts.get('camera') or CameraCard({}, namespace, worker, ros2)
         self.vop = parts.get('vop') or VopClient(self.vop_url)
@@ -466,6 +479,60 @@ class CartonPickPlugin:
             symmetric_deg_to_right_raw([right_now[field] for field in ARM_JOINT_FIELDS], self.signs), lift)
         return left, right
 
+    def _raw_pose(self, angles):
+        left, right = angles
+        return {'left': symmetric_deg_to_left_raw([left[f] for f in ARM_JOINT_FIELDS]),
+                'right': symmetric_deg_to_right_raw([right[f] for f in ARM_JOINT_FIELDS], self.signs)}
+
+    def _joint_goal(self, left, right):
+        return (dict(zip(ARM_JOINT_FIELDS, left_raw_to_symmetric_deg(left))),
+                dict(zip(ARM_JOINT_FIELDS, right_raw_to_symmetric_deg(right, self.signs))))
+
+    @staticmethod
+    def _step(now, goal):
+        limit = 30.0 - STEP_MARGIN_DEG
+        step = {}
+        for prefix, current, target in zip(('l_', 'r_'), now, goal):
+            for field in ARM_JOINT_FIELDS:
+                delta = target[field] - current[field]
+                if abs(delta) > JOINT_TOLERANCE_DEG:
+                    step[prefix + field] = round(current[field] + max(-limit, min(limit, delta)), 2)
+        return step
+
+    def _preflight(self, stages):
+        """Replay the same capped, rounded commands as execution. A number is a lift stage."""
+        now, lift = self._current_deg(), self._lift_now()
+        pose = self._raw_pose(now)
+        for name, target in stages:
+            self._safety_clear()
+            try:
+                if isinstance(target, (int, float)):
+                    count = math.ceil(abs(target - lift) / STEP_M)
+                    for i in range(1, count + 1):
+                        height = lift + (target - lift) * i / count
+                        for pair, gap in self.collision.clearances(pose, height).items():
+                            if gap < MARGIN_M:
+                                raise ValueError(f'self_collision: {pair} at lift {height:.3f} m')
+                    lift = target
+                    continue
+                goal = self._joint_goal(*target)
+                if name == 'arms_up' and all(abs(a[f] - b[f]) <= ARMS_UP_TOLERANCE_DEG
+                                             for a, b in zip(now, goal) for f in ARM_JOINT_FIELDS):
+                    continue
+                for _ in range(MAX_STEPS_PER_TARGET):
+                    step = self._step(now, goal)
+                    if not step:
+                        break
+                    now = tuple({f: step.get(prefix + f, arm[f]) for f in ARM_JOINT_FIELDS}
+                                for prefix, arm in zip(('l_', 'r_'), now))
+                    end = self._raw_pose(now)
+                    self.collision.check_path(pose, end, lift)
+                    pose = end
+                else:
+                    raise ValueError('joint_step_limit')
+            except ValueError as exc:
+                raise RuntimeError(f'preflight:{name}:{exc}') from exc
+
     def _move_joints(self, left_raw, right_raw, targets=None):
         """Step both arms towards raw URDF joint values, at most 30 degrees per move.
 
@@ -473,19 +540,12 @@ class CartonPickPlugin:
         until the wrists really are there, within WRIST_TOLERANCE_M: a joint
         that is a degree off can put the wrist centimetres away from the box.
         """
-        left_target = dict(zip(ARM_JOINT_FIELDS, left_raw_to_symmetric_deg(left_raw)))
-        right_target = dict(zip(ARM_JOINT_FIELDS, right_raw_to_symmetric_deg(right_raw, self.signs)))
+        left_target, right_target = self._joint_goal(left_raw, right_raw)
         self._log('arm_target', left=[round(v, 1) for v in left_target.values()],
                   right=[round(v, 1) for v in right_target.values()])
         for _ in range(MAX_STEPS_PER_TARGET):
             self._area_clear()
-            left_now, right_now = self._current_deg()
-            step = {}
-            for prefix, target, now in (('l_', left_target, left_now), ('r_', right_target, right_now)):
-                for field in ARM_JOINT_FIELDS:
-                    delta = target[field] - now[field]
-                    if abs(delta) > JOINT_TOLERANCE_DEG:
-                        step[prefix + field] = round(now[field] + max(-30.0 + STEP_MARGIN_DEG, min(30.0 - STEP_MARGIN_DEG, delta)), 2)
+            step = self._step(self._current_deg(), (left_target, right_target))
             if not step:
                 break
             reply = self.arm.dispatch('move_separate', {**step, 'confirm_motion': True})
@@ -599,28 +659,34 @@ class CartonPickPlugin:
         raise RuntimeError('align_failed')
 
     def _grasp(self, geometry, robot, lift, height_offset_m=0.0):
-        """Joint values that put the clamp on the box, optionally raised by `height_offset_m`.
+        """Joint values that put the clamps on the two side walls of the box, optionally raised by `height_offset_m`.
 
-        `geometry` is the box as measured where it could be seen whole, with
-        its distance set to where the base has driven since: close in, the
-        picture no longer shows where the box is.
+        The wrists go where the clamps, hanging below them as they do in the
+        ready pose, hold at the top edges of the walls; to keep the clamps
+        hanging that way, each wrist keeps the orientation it has in the
+        ready pose. `geometry` is the box as measured where it could be seen
+        whole, with its distance set to where the base has driven since:
+        close in, the picture no longer shows where the box is.
         """
-        targets = wrist_targets(geometry, robot, lift)
-        if targets is None:
-            raise RuntimeError('box_too_wide')
-        targets = tuple((x, y, z + height_offset_m) for x, y, z in targets)
+        self._check(geometry['width_cm'] / 200.0 + CLAMPING_LINE_M <= robot['max_spread_m'], 'box_too_wide')
+        holds = tuple((x, y, z + height_offset_m) for x, y, z in hold_targets(geometry, robot))
+        targets = wrist_targets(holds, robot)
         for x, y, z in targets:
             self._check(WRIST_X_M[0] <= x <= WRIST_X_M[1] and abs(y) <= WRIST_Y_M and WRIST_Z_M[0] <= z <= WRIST_Z_M[1],
                         'wrist_target_out_of_bounds')
         self._area_clear()
-        left = self.left_model.inverse(targets[0], lift)
-        right = self.right_model.inverse(targets[1], lift)
-        self._check(left is not None and right is not None, 'wrists_out_of_reach')
-        # The solution must really put the wrists there, within a centimetre.
-        for model, solution, target in ((self.left_model, left, targets[0]), (self.right_model, right, targets[1])):
-            reached = model.position(solution, lift)
-            self._check(all(abs(a - b) <= 0.01 for a, b in zip(reached, target)), 'wrist_target_out_of_reach')
-        return left, right, targets
+        sides = ('left', 'right')
+        solutions = [self.models[side].inverse(targets[index], lift, seed=self.ready_raw[side],
+                                               orientation=self.ready_turn[side]) for index, side in enumerate(sides)]
+        self._check(all(solution is not None for solution in solutions), 'wrists_out_of_reach')
+        # The solution must really make the clamps hold there, within a
+        # centimetre, and with their trays level.
+        for index, side in enumerate(sides):
+            held = hold_point(self.models[side], solutions[index], lift, self.clamp_fixed[side], robot['clamp_axial_m'])
+            self._check(all(abs(a - b) <= 0.01 for a, b in zip(held, holds[index])), 'hold_target_out_of_reach')
+            self._check(tray_level(axes_in_world(self.models[side], solutions[index], lift, self.clamp_fixed[side])),
+                        'clamp_not_level')
+        return solutions[0], solutions[1], targets
 
     def _lift_to(self, position):
         self._lift(position)
@@ -671,7 +737,7 @@ class CartonPickPlugin:
             return
         self._area_clear()
         self._log('arms_up')
-        self._move_joints(symmetric_deg_to_left_raw(ARMS_UP_DEG), symmetric_deg_to_right_raw(ARMS_UP_DEG, self.signs))
+        self._move_joints(self.ready_raw['left'], self.ready_raw['right'])
         self._check(self._arms_up(), 'arms_not_raised')
 
     def _approach(self, robot):
@@ -711,13 +777,17 @@ class CartonPickPlugin:
         seen = self._align(self.robot)
         return {'result': 'aligned', 'box': seen, 'distance_cm': self.robot['align_distance_cm']}
 
-    def _reach_over_box(self, robot):
+    def _return_stages(self):
+        return [('arms_up', (self.ready_raw['left'], self.ready_raw['right'])),
+                ('lift_home', self.initial_lift), ('home', (self.home_left, self.home_right))]
+
+    def _reach_over_box(self, robot, picking=False):
         """Get the arms to above the box, and stop there.
 
         Drives the last stretch up to the box on the base's own measure of
         the distance, raises the arms, lowers the torso, and puts the arms
-        out so that the wrists hang a little above the two sides of the box.
-        Returns the box as it will be grasped.
+        out so that the clamps hang a little above the top edges of the box's
+        two side walls, trays up. Returns the box as it will be grasped.
 
         The arms are raised before the torso moves, and the card reads their
         angles to make sure they are: with the arms hanging at the robot's
@@ -726,15 +796,25 @@ class CartonPickPlugin:
         # The box is measured where it can be seen whole; the base then
         # drives the rest of the way on the base's own measure of the distance.
         seen = self._align(robot)
-        self._approach(robot)
         geometry = {**seen, 'distance_cm': robot['grasp_distance_cm']}
+        height = lift_target(geometry, robot)
+        self._check(height is not None, 'lift_out_of_range')
+        above = self._grasp(geometry, robot, height, APPROACH_ABOVE_M)
+        stages = [('arms_up', (self.ready_raw['left'], self.ready_raw['right'])),
+                  ('lower', height), ('above', above[:2])]
+        grasp = None
+        if picking:
+            grasp = self._grasp(geometry, robot, height)
+            stages.extend([('grasp', grasp[:2]), ('pick_up', self.initial_lift), ('place', height)])
+        self._preflight(stages + self._return_stages())
+        self._area_clear()
+        self._approach(robot)
         # The arms are raised before the torso moves, so that a torso going
         # down cannot carry them into the floor.
         self._raise_arms()
-        self._lift_to(lift_target(geometry, robot) or self._fail('lift_out_of_range'))
-        above = self._grasp(geometry, robot, self.lift_position, APPROACH_ABOVE_M)
+        self._lift_to(height)
         self._move_joints(above[0], above[1], above[2])
-        return geometry
+        return geometry, grasp
 
     def _raise_only(self):
         """Raise the arms to the pose they are raised to before the torso goes down, and stop there.
@@ -763,11 +843,12 @@ class CartonPickPlugin:
 
         The second step of trying the card on the robot: the arms come near
         the box for the first time, and do not touch it. The wrists end a
-        little above the two sides of the box. What the card did is left as
-        it is, for someone to look at; `retract` puts it back.
+        little above the top edges of the box's two side walls, trays up and
+        fingers over them. What the card did is left as it is, for someone to
+        look at; `retract` puts it back.
         """
         self._begin_pick()
-        geometry = self._reach_over_box(self.robot)
+        geometry, _ = self._reach_over_box(self.robot)
         self._log('over_the_box', **geometry)
         return {'result': 'over_the_box', 'box': geometry, 'torso_m': self.lift_position}
 
@@ -785,6 +866,7 @@ class CartonPickPlugin:
         self.deadline = time.monotonic() + self.max_run_s
         self._area_clear()
         torso_is_low = self._lift_now() < self.initial_lift - 0.005
+        self._preflight(self._return_stages() if torso_is_low else self._return_stages()[-1:])
         if torso_is_low:
             self._raise_arms()
             self._lift(self.initial_lift)
@@ -796,14 +878,14 @@ class CartonPickPlugin:
         self._begin_pick()
         for attempt, distance in enumerate([self.robot['grasp_distance_cm']] + self.retry_cm):
             robot = {**self.robot, 'grasp_distance_cm': distance}
-            geometry = self._reach_over_box(robot)
-            self.grasp_lift = self.lift_position
-            grasp = self._grasp(geometry, robot, self.lift_position)
+            geometry, grasp = self._reach_over_box(robot, picking=True)
             self._move_joints(grasp[0], grasp[1], grasp[2])
             self._log('grasp', **geometry)
             self._lift_to(self.initial_lift)
             if self._verify_grasp():
+                self.grasp_lift = lift_target(geometry, robot)
                 return {'result': 'holding', 'retried': attempt > 0, 'box': geometry}
+            self._preflight(self._return_stages()[-1:])
             self._retract()
         raise RuntimeError('not_grasped')
 
@@ -819,9 +901,12 @@ class CartonPickPlugin:
         self._check(self.grasp_lift is not None, 'nothing_held')
         self.deadline = time.monotonic() + self.max_run_s
         self._area_clear()
+        self._preflight([('place', self.grasp_lift)] + self._return_stages())
+        self._area_clear()
         self._lift(self.grasp_lift)
-        self._retract()
+        self._raise_arms()
         self._lift(self.initial_lift)
+        self._retract()
         self.grasp_lift = None
         return {'result': 'placed'}
 

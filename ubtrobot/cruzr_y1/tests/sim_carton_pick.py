@@ -23,20 +23,28 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 import carton_pick
+from arm_control import parse_arm_urdf
 from carton_camera import PICTURE_HEIGHT, PAD_TOP, Camera
-from carton_kinematics import ARM_JOINT_FIELDS, ArmModel
-from carton_pick import CartonPickPlugin
+from carton_gripper import axes_in_world, hold_point, in_wrist, tray_level
+from carton_kinematics import ARM_JOINT_FIELDS, ArmModel, mirror_signs, symmetric_deg_to_left_raw, symmetric_deg_to_right_raw
+from carton_pick import ARMS_UP_DEG, CartonPickPlugin
 
 URDF = (HERE.parent / 'resource' / 'cruzr_y1.urdf').read_text(encoding='utf-8')
 LEFT = ArmModel(URDF, 'left')
 RIGHT = ArmModel(URDF, 'right')
+MODELS = {'left': LEFT, 'right': RIGHT}
 
 ROBOT = {
     'measured': True, 'grasp_distance_cm': 35, 'align_distance_cm': 55, 'forward_scale': 0.9, 'sideways_scale': 0.8,
-    'align_tolerance_cm': 4, 'grip_below_top_cm': 6, 'clamp_below_wrist_m': 0.15, 'shoulder_height_m': 0.875,
-    'front_offset_m': 0.275, 'hook_depth_m': 0.0, 'wrist_behind_tip_m': 0.10, 'min_spread_m': 0.15,
-    'max_spread_m': 0.55, 'lift_range_m': [-0.35, 0.4], 'min_move_m': 0.01,
+    'align_tolerance_cm': 4, 'hold_below_top_cm': 0, 'clamp_behind_front_m': 0.07, 'clamp_axial_m': 0.154,
+    'shoulder_height_m': 0.875, 'front_offset_m': 0.275, 'max_spread_m': 0.55, 'lift_range_m': [-0.35, 0.4],
+    'min_move_m': 0.01,
 }
+
+# How each clamp sits on its wrist, as the card works it out from the ready pose.
+SIGNS = mirror_signs(URDF)
+READY_RAW = {'left': symmetric_deg_to_left_raw(ARMS_UP_DEG), 'right': symmetric_deg_to_right_raw(ARMS_UP_DEG, SIGNS)}
+CLAMP_FIXED = {side: in_wrist(model, READY_RAW[side]) for side, model in MODELS.items()}
 
 # The head camera as it was measured on the robot on 2026-12-23: the same
 # values the card is configured with.
@@ -185,6 +193,7 @@ class SimArm:
 
     def __init__(self, world, hanging=False):
         self.world = world
+        self.collision_model = parse_arm_urdf(URDF)[2]
         start = self.HANGING if hanging else (0.0,) * len(ARM_JOINT_FIELDS)
         self.current = {side: dict(zip(ARM_JOINT_FIELDS, start)) for side in ('left', 'right')}
         self.moves = 0
@@ -205,6 +214,13 @@ class SimArm:
                 current.update({prefix + '_' + f: v for f, v in self.current[side].items()})
             return {'state': 'ready', 'current_deg': current}
         if action == 'move_separate':
+            left, right = ([args.get(prefix + f, self.current[side][f]) for f in ARM_JOINT_FIELDS]
+                           for side, prefix in (('left', 'l_'), ('right', 'r_')))
+            goal = {'left': symmetric_deg_to_left_raw(left), 'right': symmetric_deg_to_right_raw(right, SIGNS)}
+            try:
+                self.collision_model.check_path(self.world.joints, goal, self.world.lift)
+            except ValueError as exc:
+                return {'state': 'error', 'error': str(exc)}
             self.moves += 1
             for side, prefix in (('left', 'l_'), ('right', 'r_')):
                 for field in ARM_JOINT_FIELDS:
@@ -291,18 +307,20 @@ class SimWorker:
             return {'estop': None, 'sources': {'system': system}}
 
 
+def clamps_now(world):
+    """Where each clamp holds and how it is turned, from forward kinematics of the arms as they stand."""
+    return [(hold_point(model, world.joints[side], world.lift, CLAMP_FIXED[side], ROBOT['clamp_axial_m']),
+             axes_in_world(model, world.joints[side], world.lift, CLAMP_FIXED[side])) for side, model in MODELS.items()]
+
+
 def grasp_is_real(world):
-    """Forward kinematics decides whether the hooks really sit on the two sides of the box."""
-    left = LEFT.position(world.joints['left'], world.lift)
-    right = RIGHT.position(world.joints['right'], world.lift)
-    near_face = ROBOT['front_offset_m'] + ROBOT['grasp_distance_cm'] / 100.0
-    forward = near_face + ROBOT['hook_depth_m'] - ROBOT['wrist_behind_tip_m']
-    clamp_z = (world.box['height'] * 100.0 - ROBOT['grip_below_top_cm']) / 100.0 + ROBOT['clamp_below_wrist_m']
+    """Forward kinematics decides whether the clamps really hold the box at the top edges of its two side walls, trays up."""
     centre_y = world.box['y'] - world.base[1]
-    half = world.box['width'] / 2 + 0.03
-    wanted = [(forward, centre_y + half, clamp_z), (forward, centre_y - half, clamp_z)]
-    for wrist, target in zip((left, right), wanted):
-        if any(abs(a - b) > 0.03 for a, b in zip(wrist, target)):
+    x = ROBOT['front_offset_m'] + ROBOT['grasp_distance_cm'] / 100.0 + ROBOT['clamp_behind_front_m']
+    wanted = [(x, centre_y + world.box['width'] / 2, world.box['height']),
+              (x, centre_y - world.box['width'] / 2, world.box['height'])]
+    for (held, axes), target in zip(clamps_now(world), wanted):
+        if any(abs(a - b) > 0.03 for a, b in zip(held, target)) or not tray_level(axes):
             return False
     return True
 
@@ -310,7 +328,8 @@ def grasp_is_real(world):
 def run(box_x, box_y, width=0.51, height=0.22):
     carton_pick.ARM_JOINT_FIELDS = ARM_JOINT_FIELDS
     world = World(box_x, box_y, width, height)
-    base, arm, lift = SimBase(world), SimArm(world), SimLift(world)
+    base, arm, lift = SimBase(world), SimArm(world, hanging=True), SimLift(world)
+    world.lift = 0.38
     config = {'robot': ROBOT, 'camera': CAMERA_POSE, 'camera_trusted': True, 'retry_distances_cm': [30, 40]}
     plugin = CartonPickPlugin(config, SimWorker(), None, URDF, 'cruzr', None,
                               parts={'vision': SimVision(world), 'base': base, 'arm': arm, 'lift': lift})
@@ -319,7 +338,9 @@ def run(box_x, box_y, width=0.51, height=0.22):
     real_move = plugin._move_joints
     def traced(left, right, targets=None):
         trace.append(('wrist', LEFT.position(left, world.lift), RIGHT.position(right, world.lift)))
-        return real_move(left, right)
+        trace.append(('clamp', [(hold_point(model, q, world.lift, CLAMP_FIXED[side], ROBOT['clamp_axial_m']))
+                                for side, model, q in (('left', LEFT, left), ('right', RIGHT, right))]))
+        return real_move(left, right, targets)
     plugin._move_joints = traced
     real_dispatch = base.dispatch
     def traced_base(action, args):
@@ -369,16 +390,27 @@ def _scene(row, case):
     # the box on the floor
     bx0, by0 = top(box['x'], box['y'] + box['width'] / 2)
     bx1, by1 = top(box['x'] + box['depth'], box['y'] - box['width'] / 2)
-    parts.append('<rect x="%.0f" y="%.0f" width="%.0f" height="%.0f" fill="#f0dcb5" stroke="#a97c2b"/>' % (bx0, by0, bx1 - bx0, by1 - by0))
+    # The box lies ahead of the robot, which is up the page, so its nearer corner is the lower one on the page.
+    parts.append('<rect x="%.0f" y="%.0f" width="%.0f" height="%.0f" fill="#f0dcb5" stroke="#a97c2b"/>'
+                 % (min(bx0, bx1), min(by0, by1), abs(bx1 - bx0), abs(by1 - by0)))
     # both arms, at the grasp (or at the last target reached)
     wrists = [rest for kind, *rest in trace if kind == 'wrist']
     if wrists:
+        # The arms are told in metres from the robot's base; the page shows the
+        # room, so where the base ended is added, as it is to the robot below.
         left, right = wrists[-1]
+        base = trace[-1][1]
         for shoulder, wrist in ((L_LEFT_SHOULDER, left), (L_RIGHT_SHOULDER, right)):
-            sx, sy = top(shoulder[0] + trace[-1][1][0], shoulder[1] + trace[-1][1][1])
-            wx, wy = top(wrist[0], wrist[1])
+            sx, sy = top(shoulder[0] + base[0], shoulder[1] + base[1])
+            wx, wy = top(wrist[0] + base[0], wrist[1] + base[1])
             parts.append('<line x1="%.0f" y1="%.0f" x2="%.0f" y2="%.0f" stroke="#2b6cb0" stroke-width="4" stroke-linecap="round"/>' % (sx, sy, wx, wy))
             parts.append('<circle cx="%.0f" cy="%.0f" r="5" fill="%s"/>' % (wx, wy, '#2f9e44' if row['held_for_real'] else '#c92a2a'))
+    # where the clamps hold, at the grasp (or at the last target reached)
+    clamps = [rest for kind, *rest in trace if kind == 'clamp']
+    if clamps:
+        for held in clamps[-1][0]:
+            hx, hy = top(held[0] + trace[-1][1][0], held[1] + trace[-1][1][1])
+            parts.append('<rect x="%.0f" y="%.0f" width="9" height="9" fill="none" stroke="#1f4e8c" stroke-width="2"/>' % (hx - 4, hy - 4))
     label = 'held' if row['held_for_real'] else (row['error'] or row['status'])
     parts.append('<text x="%d" y="%d" font-size="13" fill="#3b3a36">box %s, %d cm wide, %d cm high - %s%s</text>' % (
         margin, 14, '(%d cm ahead, %d cm %s)' % (round((case[0] - World.FRONT_OFFSET_M) * 100), abs(case[1]) * 100,
@@ -412,8 +444,9 @@ def main():
                         '<h1>Cruzr Y1 sees a box and decides how to grasp it</h1>'
                         '<p>Each picture is one run of the real card code against the simulated robot, seen from above '
                         '(the robot faces up the page). Blue is the robot, sand is the box, the orange line is where the '
-                        'base drove, the thick lines are the two arms and the dots are the wrists. A green dot means the '
-                        'hooks really ended up on the two sides of the box; red means they did not. %d of %d runs held '
+                        'base drove, the thick lines are the two arms, the dots are the wrists and the small squares are '
+                        'where the clamps hold. A green dot means the clamps really ended up at the top edges of the '
+                        'box\'s two side walls, trays up; red means they did not. %d of %d runs held '
                         'the box.</p>%s' % (sum(1 for r in rows if r['held_for_real']), len(rows), panels), encoding='utf-8')
         print('written', path)
 

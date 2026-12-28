@@ -15,15 +15,17 @@ import sim_carton_pick as sim
 from carton_pick import CartonPickPlugin
 
 NEAR = sim.World.FRONT_OFFSET_M
+INITIAL_LIFT = 0.38
 
 
-def build(box=(NEAR + 0.80, 0.0), config=None, size=(0.51, 0.22, None), arms_hanging=False):
+def build(box=(NEAR + 0.80, 0.0), config=None, size=(0.51, 0.22, None), arms_hanging=True):
     """The card against a simulated robot. `size` is the box's width, height and depth.
 
     `arms_hanging` starts with the arms at the robot's sides, as they are after
     the robot is switched on, instead of stretched out straight ahead.
     """
     world = sim.World(box[0], box[1], size[0], size[1], size[2])
+    world.lift = INITIAL_LIFT
     base, arm, lift = sim.SimBase(world), sim.SimArm(world, hanging=arms_hanging), sim.SimLift(world)
     worker = sim.SimWorker()
     settings = {'robot': dict(sim.ROBOT), 'camera': dict(sim.CAMERA_POSE), 'camera_trusted': True,
@@ -58,32 +60,29 @@ class CartonPickTests(unittest.TestCase):
                 self.assertEqual(0, arm.moves)
                 self.assertEqual([], lift.calls)
 
-    def test_approach_puts_the_wrists_above_the_box_and_does_not_grasp(self):
+    def test_approach_puts_the_clamps_above_the_box_walls_and_does_not_grasp(self):
         # The second step of trying the card on the robot: the arms come near
-        # the box for the first time. They end above its two sides, a little
-        # higher than they would to grasp, and the box is left on the floor.
-        # The arms here start stretched out straight, which is not how they
-        # hang on the robot; see the test after this one for what that hides.
+        # the box for the first time. The clamps end over the top edges of its
+        # two side walls, a little higher than they would to grasp, trays up,
+        # and the box is left on the floor.
         plugin, world, base, arm, lift, worker = build((NEAR + 0.70, 0.15))
         result = self.run_action(plugin, 'approach')
         self.assertEqual(('completed', 'over_the_box'), (result['status'], result['result']['result']), result)
         self.assertAlmostEqual(0.35, world.near_face(), delta=0.04)
         self.assertFalse(world.held)
         self.assertLess(result['result']['torso_m'], -0.1)
-        left = sim.LEFT.position(world.joints['left'], world.lift)
-        right = sim.RIGHT.position(world.joints['right'], world.lift)
         centre = world.box['y'] - world.base[1]
-        to_grasp = (world.box['height'] - sim.ROBOT['grip_below_top_cm'] / 100.0) + sim.ROBOT['clamp_below_wrist_m']
-        for wrist, side in ((left, 1), (right, -1)):
-            self.assertAlmostEqual(centre + side * (world.box['width'] / 2 + 0.03), wrist[1], delta=0.03)
-            self.assertAlmostEqual(to_grasp + 0.10, wrist[2], delta=0.02)
+        for (held, axes), side in zip(sim.clamps_now(world), (1, -1)):
+            self.assertAlmostEqual(centre + side * world.box['width'] / 2, held[1], delta=0.02)
+            self.assertAlmostEqual(world.box['height'] + 0.10, held[2], delta=0.02)
+            self.assertTrue(sim.tray_level(axes))
         self.assertNotIn('grasp', [record['event'] for record in result['records']])
 
     def test_retract_after_an_approach_puts_the_arms_and_the_torso_back(self):
         plugin, world, base, arm, lift, worker = build(arms_hanging=True)
         began = {side: list(world.joints[side]) for side in ('left', 'right')}
         self.run_action(plugin, 'approach')
-        self.assertNotEqual(0.0, world.lift)
+        self.assertLess(world.lift, INITIAL_LIFT)
         # As the torso goes back up, the arms are to be raised, not hanging or reaching out.
         arms_when_the_torso_rose = []
         real_lift = plugin._lift
@@ -96,7 +95,7 @@ class CartonPickTests(unittest.TestCase):
         self.assertTrue(result['result']['torso_was_low'])
         self.assertEqual([True], arms_when_the_torso_rose)
         # The torso is back where it was, and the arms are back where they were.
-        self.assertEqual(0.0, world.lift)
+        self.assertEqual(INITIAL_LIFT, world.lift)
         for side in ('left', 'right'):
             for before, after in zip(began[side], world.joints[side]):
                 self.assertAlmostEqual(before, after, delta=1e-6)
@@ -180,7 +179,7 @@ class CartonPickTests(unittest.TestCase):
         self.assertEqual(('completed', 'raised'), (result['status'], result['result']['result']), result)
         self.assertEqual([], base.moves)
         self.assertEqual([], lift.calls)
-        self.assertEqual(0.0, world.lift)
+        self.assertEqual(INITIAL_LIFT, world.lift)
         for side in ('left', 'right'):
             for field, wanted in zip(sim.ARM_JOINT_FIELDS, carton_pick.ARMS_UP_DEG):
                 self.assertAlmostEqual(wanted, arm.current[side][field], delta=carton_pick.JOINT_TOLERANCE_DEG + 0.01)
@@ -274,7 +273,7 @@ class CartonPickTests(unittest.TestCase):
         # at once with the torso not found, for reading the record as a number.
         plugin, world, base, arm, lift, worker = build()
         self.assertIsInstance(lift.dispatch('info', {})['position'], dict)
-        self.assertEqual(0.0, plugin._lift_now())
+        self.assertEqual(INITIAL_LIFT, plugin._lift_now())
         result = self.run_action(plugin, 'align')
         self.assertEqual('completed', result['status'], result)
         lift.calls.append(-0.3)
@@ -470,7 +469,7 @@ class CartonPickTests(unittest.TestCase):
         self.assertAlmostEqual(35, world.near_face() * 100, delta=5)
         # The lift went down to the box and came back up with it.
         self.assertLess(min(lift.calls), -0.2)
-        self.assertEqual(lift.calls[-1], 0.0)
+        self.assertEqual(lift.calls[-1], INITIAL_LIFT)
         # The arms went in above the box, came down onto it, and the box came up.
         self.assertGreaterEqual(arm.moves, 2)
         self.assertIn('grasped', [r['event'] for r in result['records']])
@@ -520,6 +519,32 @@ class CartonPickTests(unittest.TestCase):
         self.assertEqual('cancelled', plugin.latest['status'])
         self.assertEqual(0, arm.moves)
 
+    def test_place_from_hanging_clears_chassis_in_five_layouts(self):
+        for distance, offset in ((.8, 0), (.8, .15), (.8, -.2), (.6, .05), (1.1, .3)):
+            with self.subTest(distance=distance, offset=offset):
+                card, world, base, arm, lift, _ = build((NEAR + distance, offset), arms_hanging=True)
+                world.lift = .38
+                picked = self.run_action(card, 'pick')
+                self.assertEqual('completed', picked['status'], picked)
+                self.assertTrue(world.held)
+                placed = self.run_action(card, 'place')
+                self.assertEqual('completed', placed['status'], placed)
+                self.assertAlmostEqual(.38, world.lift)
+                self.assertFalse(world.held)
+                for angles in arm.current.values():
+                    for field, angle in zip(sim.ARM_JOINT_FIELDS, arm.HANGING):
+                        self.assertAlmostEqual(angle, angles[field], delta=.3)
+
+    def test_unsafe_return_blocks_last_approach_before_motion(self):
+        for hanging, obstacle in ((False, 'right arm'), (True, 'chassis')):
+            with self.subTest(obstacle=obstacle):
+                card, world, base, arm, lift, _ = build((NEAR + .55, 0), arms_hanging=hanging)
+                world.lift = 0.0
+                result = self.run_action(card, 'pick')
+                self.assertIn('preflight:home:self_collision', result['result']['error'])
+                self.assertIn(obstacle, result['result']['error'])
+                self.assertEqual(([], 0, []), (base.moves, arm.moves, lift.calls))
+
     def test_place_lowers_the_box_and_folds_the_arms_back(self):
         plugin, world, base, arm, lift, worker = build()
         self.run_action(plugin, 'pick')
@@ -529,7 +554,7 @@ class CartonPickTests(unittest.TestCase):
         self.assertAlmostEqual(min(lift.calls), lift.calls[-2], delta=0.03)
 
     def test_snapshot_reports_the_joint_angles(self):
-        plugin, *_ = build()
+        plugin, *_ = build(arms_hanging=False)
         snapshot = plugin.dispatch('snapshot', {})
         self.assertEqual({field: 0.0 for field in sim.ARM_JOINT_FIELDS}, snapshot['left_deg'])
         self.assertEqual(snapshot['left_deg'], snapshot['right_deg'])

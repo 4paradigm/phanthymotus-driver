@@ -53,6 +53,25 @@ def _rotation(axis, angle):
             (t * x * z - s * y, t * y * z + s * x, t * z * z + c))
 
 
+def rotation_of(matrix):
+    """A frame's rotation as three columns: where each of its axes points."""
+    return [tuple(matrix[i][k] for i in range(3)) for k in range(3)]
+
+
+def transpose(rotation):
+    return [tuple(rotation[j][i] for j in range(3)) for i in range(3)]
+
+
+def multiply_rotations(a, b):
+    """Both given by their columns: the product's column j is a applied to b's column j."""
+    return [tuple(sum(a[k][i] * b[j][k] for k in range(3)) for i in range(3)) for j in range(3)]
+
+
+def turned_by(vector, rotation):
+    """Where a vector given in a frame points once that frame is turned by `rotation`."""
+    return [sum(rotation[k][i] * vector[k] for k in range(3)) for i in range(3)]
+
+
 def _axis_rotation(axis, angle):
     matrix = [list(row) + [0.0] for row in _rotation(axis, angle)]
     matrix.append([0.0, 0.0, 0.0, 1.0])
@@ -103,12 +122,18 @@ class ArmModel:
         matrix = self.forward(q, lift)
         return [matrix[i][3] for i in range(3)]
 
-    def inverse(self, target, lift, seed=None, iterations=600, tolerance=0.0005, damping=0.05):
+    def inverse(self, target, lift, seed=None, iterations=600, tolerance=0.0005, damping=0.05, orientation=None,
+                turn_tolerance=0.0087):
         """Joint values that put the wrist at `target` (x, y, z in metres from the base).
 
-        Position only; the wrist orientation is left to a later stage. Several
-        starting points are tried, because the arm has more than one branch;
-        returns None when no branch reaches the target within the URDF limits.
+        With `orientation`, the rotation the wrist frame is to have (three
+        columns, saying where each of its axes is to point), the wrist is
+        turned to it as well; `turn_tolerance` is how far off it may be, as
+        the sine of the angle. Without it the wrist's orientation is left to
+        whatever branch gets there. Several starting points are tried, because
+        the arm has more than one branch; with `seed` that is the first, so
+        that a solution near a known pose is found before any other. Returns
+        None when no branch reaches the target within the URDF limits.
         """
         limits = self.limits[1:]
         low = [min(max(0.0, a), b) if a <= 0 <= b else (a + b) / 2 for a, b in limits]
@@ -123,20 +148,32 @@ class ArmModel:
                 frames, wrist = self.frames(q, lift)
                 error = [target[i] - wrist[i][3] for i in range(3)]
                 distance = math.sqrt(sum(e * e for e in error))
-                if distance < tolerance:
+                # How far the wrist is from the wanted turn: half the sum of
+                # the cross products of the axes it has and the axes it is to have.
+                turned = [0.0, 0.0, 0.0]
+                if orientation is not None:
+                    for have, want in zip(rotation_of(wrist), orientation):
+                        turned[0] += (have[1] * want[2] - have[2] * want[1]) / 2
+                        turned[1] += (have[2] * want[0] - have[0] * want[2]) / 2
+                        turned[2] += (have[0] * want[1] - have[1] * want[0]) / 2
+                off = distance + math.sqrt(sum(e * e for e in turned))
+                if distance < tolerance and off - distance < turn_tolerance:
                     return q
-                if best_error is None or distance < best_error:
-                    best, best_error = list(q), distance
+                if best_error is None or off < best_error:
+                    best, best_error = list(q), off
                 columns = []
                 for frame in frames[1:]:
                     axis = [frame[i][2] for i in range(3)]
                     origin = [frame[i][3] for i in range(3)]
                     offset = [wrist[i][3] - origin[i] for i in range(3)]
-                    columns.append((axis[1] * offset[2] - axis[2] * offset[1],
-                                    axis[2] * offset[0] - axis[0] * offset[2],
-                                    axis[0] * offset[1] - axis[1] * offset[0]))
-                jac_t_j = [[sum(columns[i][k] * columns[j][k] for k in range(3)) for j in range(7)] for i in range(7)]
-                jac_t_e = [sum(columns[i][k] * error[k] for k in range(3)) for i in range(7)]
+                    column = (axis[1] * offset[2] - axis[2] * offset[1],
+                              axis[2] * offset[0] - axis[0] * offset[2],
+                              axis[0] * offset[1] - axis[1] * offset[0])
+                    columns.append(column + tuple(axis) if orientation is not None else column)
+                whole = error + (turned if orientation is not None else [])
+                jac_t_j = [[sum(columns[i][k] * columns[j][k] for k in range(len(whole))) for j in range(7)]
+                           for i in range(7)]
+                jac_t_e = [sum(columns[i][k] * whole[k] for k in range(len(whole))) for i in range(7)]
                 for i in range(7):
                     jac_t_j[i][i] += damping * damping
                 delta = _solve(jac_t_j, jac_t_e)

@@ -150,10 +150,13 @@ class ArmControlTests(unittest.TestCase):
         config = yaml.safe_load((self.root / 'config.yaml').read_text(encoding='utf-8'))
         manifest = yaml.safe_load((self.root / 'driver.yaml').read_text(encoding='utf-8'))
         self.assertIn('arm_control', config['plugins'])
-        self.assertIs(False, config['plugins']['arm_control']['enabled'])
+        # This branch registers arm_control alongside carton_pick.
+        self.assertIs(True, config['plugins']['arm_control']['enabled'])
         self.assertIs(ArmControlPlugin.PRESETS, FactoryMotionPlugin.PRESETS)
-        self.assertNotIn('arm_control', [c['name'] for c in manifest['cards']])
-        self.assertNotIn('arm_control', [p.get_tool()['name'] for p in build_plugins(config, 'test', None)])
+        self.assertIn('arm_control', [c['name'] for c in manifest['cards']])
+        disabled = copy.deepcopy(config)
+        disabled['plugins']['arm_control']['enabled'] = False
+        self.assertNotIn('arm_control', [p.get_tool()['name'] for p in build_plugins(disabled, 'test', None)])
 
         enabled_cfg = copy.deepcopy(config)
         enabled_cfg['plugins']['arm_control']['enabled'] = True
@@ -605,7 +608,8 @@ class ArmControlTests(unittest.TestCase):
         model = parse_arm_urdf(self.urdf_text)[2]
         q = [0.45, -0.8, 0.6, -0.75, 0.35, -0.25, 0.4]
         zero_wrist = _arm_fk(self.urdf_text, LEFT_ARM_JOINTS, [0.0] * 7)[1]
-        with patch('arm_collision.ARM_SPHERES', ((5, *zero_wrist, 0.01),)):
+        with patch('arm_collision.ARM_SPHERES', ((5, *zero_wrist, 0.01),)), \
+                patch('arm_collision.GRIPPER_SPHERES', ()):
             (_, left, _), = model._spheres('left', q)
             (_, right, _), = model._spheres('right', q)
         for side_names, got in ((LEFT_ARM_JOINTS, left), (RIGHT_ARM_JOINTS, right)):

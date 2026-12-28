@@ -1,8 +1,9 @@
 """Self-collision check for the straight joint-space moves of the Y1 arm_control card.
 
-Shapes enclose the factory avatar_description/avatar_v1 STL meshes. The display is
-not in those meshes: its size follows the outline in resource/cruzr_y1.urdf and
-its depth is an estimate. Loads, tools, people and objects nearby are not covered.
+Shapes enclose the factory avatar_description/avatar_v1 STL meshes, and the
+clamp on each wrist is enclosed as well. The display is not in those meshes: its
+size follows the outline in resource/cruzr_y1.urdf and its depth is an estimate.
+Loads, people and objects nearby are not covered.
 """
 from __future__ import annotations
 
@@ -45,6 +46,34 @@ ARM_SPHERES = (
     (6, 0.701, 0.159, -0.001, 0.049),
     (6, 0.754, 0.232, 0.000, 0.046),
     (6, 0.821, 0.100, 0.011, 0.046),
+)
+# The clamp on each wrist: 2x4x2 spheres that enclose it (left arm, all joints
+# at 0, lift frame). Its mounting face is 99.5 mm from the wrist pitch joint along
+# the link's local -X, measured on the vendor wrist model taken from the motion
+# board; both arms are alike. The vendor drawing then gives the clamp 84.2 mm of
+# depth forward of that face, 89.1 mm across (60.1 mm outboard of the wrist
+# axis, where the plate is, and 28.9 mm inboard, where the tray reaches) and
+# 171.9 mm from the top of its flange to the bottom of its tray, 142.9 mm of it
+# below the axis. The spheres are cells of that box, each just large enough to
+# reach its corners, so any pose of the clamp is enclosed. The right clamp
+# mirrors the left one in y, as the collision model mirrors every shape.
+GRIPPER_SPHERES = (
+    (6, 0.8101, 0.2383, 0.0075, 0.0374),
+    (6, 0.8101, 0.2383, -0.0355, 0.0374),
+    (6, 0.8101, 0.2383, -0.0784, 0.0374),
+    (6, 0.8101, 0.2383, -0.1214, 0.0374),
+    (6, 0.8101, 0.1938, 0.0075, 0.0374),
+    (6, 0.8101, 0.1938, -0.0355, 0.0374),
+    (6, 0.8101, 0.1938, -0.0784, 0.0374),
+    (6, 0.8101, 0.1938, -0.1214, 0.0374),
+    (6, 0.8521, 0.2383, 0.0075, 0.0374),
+    (6, 0.8521, 0.2383, -0.0355, 0.0374),
+    (6, 0.8521, 0.2383, -0.0784, 0.0374),
+    (6, 0.8521, 0.2383, -0.1214, 0.0374),
+    (6, 0.8521, 0.1938, 0.0075, 0.0374),
+    (6, 0.8521, 0.1938, -0.0355, 0.0374),
+    (6, 0.8521, 0.1938, -0.0784, 0.0374),
+    (6, 0.8521, 0.1938, -0.1214, 0.0374),
 )
 # The shoulder and upper arm cannot reach the own body within the URDF limits.
 FIRST_LINK_NEAR_BODY = 3
@@ -121,7 +150,7 @@ class ArmCollisionModel:
             frames.append((rot, pos))
         mirror = 1.0 if side == 'left' else -1.0
         out = []
-        for link, x, y, z, radius in ARM_SPHERES:
+        for link, x, y, z, radius in ARM_SPHERES + GRIPPER_SPHERES:
             rot, pos = frames[link]
             out.append((link, tuple(a + b for a, b in zip(_mat_vec(rot, (x, y * mirror, z)), pos)), radius))
         return out
