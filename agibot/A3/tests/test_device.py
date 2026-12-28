@@ -234,6 +234,7 @@ FULL_PLUGINS = {
                            "head_stereo_left_fisheye", "head_stereo_right_fisheye", "armpit_right_fisheye",
                            "chest_front_d457_rgb", "chest_front_d457_depth", "waist_front_d415_rgb",
                            "waist_front_d415_depth"]},
+    "obstacle_monitor": {"enabled": True},
     "lidar_cloud": {"enabled": True}, "battery": {"enabled": True},
     "estop": {"enabled": True},
     # A path that never exists: inventory tests must not read or write the

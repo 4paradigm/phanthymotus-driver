@@ -65,6 +65,8 @@ plugins:
       jpeg_quality: 30
       max_fps: 6
       local_jpeg_quality: 50
+  obstacle_monitor:
+    enabled: true
   lidar_cloud:
     enabled: true
   battery:
