@@ -18,7 +18,6 @@ per-direction deployment calibration. No trigger threshold is shipped.
 from __future__ import annotations
 
 from dataclasses import asdict
-import math
 import threading
 import time
 from contextlib import ExitStack
@@ -31,107 +30,12 @@ from agilex.piper.completion import run_async
 
 PREFIX = "force_interact"
 MOTION_ACTIONS = ("handover_give", "handover_receive")
-FEEDBACK_MAX_AGE_S = 0.5
 POLL_INTERVAL_S = 0.02
 BASELINE_SAMPLES = 5
 # Estimated timing and travel defaults for supervised testing only.
 DEFAULT_TIMEOUT_S = 15.0
 DEFAULT_GIVE_OPEN_WIDTH_MM = 65.0
 DEFAULT_RECEIVE_CLOSE_WIDTH_MM = 5.0
-HIGH_SPD_CAN_IDS = tuple(range(0x251, 0x257))
-
-
-def read_effort_snapshot(driver, *, now: float | None = None) -> dict:
-    """Read one fresh joint/gripper effort and motor-health snapshot from driver.
-
-    Pure passive read of SDK caches — never connects, clears faults, or sends
-    CAN control frames. Raises RuntimeError if required feedback is missing,
-    stale (> FEEDBACK_MAX_AGE_S), or non-finite.
-    """
-    if driver is None or getattr(driver, "arm", None) is None:
-        raise RuntimeError("PiPER CAN receiver is not connected")
-    arm = driver.arm
-    ts_now = time.time() if now is None else float(now)
-
-    # Reuse driver's existing joint/status/low-speed freshness validation first.
-    arm_state = driver.get_state()
-    high_spd = arm.GetArmHighSpdInfoMsgs()
-    low_spd = arm.GetArmLowSpdInfoMsgs()
-
-    if hasattr(arm, "frame_times") and hasattr(arm, "frame_lock"):
-        with arm.frame_lock:
-            high_times = [arm.frame_times.get(cid, 0.0) for cid in HIGH_SPD_CAN_IDS]
-        if any(not math.isfinite(t) or abs(ts_now - t) > FEEDBACK_MAX_AGE_S for t in high_times):
-            raise RuntimeError("High-speed motor effort CAN frames are stale (> 0.5 s)")
-        high_stamp = min(high_times)
-    else:
-        high_stamp = float(getattr(high_spd, "time_stamp", 0.0))
-        if not math.isfinite(high_stamp) or abs(ts_now - high_stamp) > FEEDBACK_MAX_AGE_S:
-            raise RuntimeError("High-speed motor effort feedback is stale (> 0.5 s)")
-
-    joint_effort_nm = []
-    motor_current_a = []
-    motor_speed_rad_s = []
-    motor_temp_c = []
-    foc_temp_c = []
-    bus_voltage_v = []
-    collision_joints = []
-    stall_joints = []
-
-    for i in range(1, 7):
-        hi_m = getattr(high_spd, f"motor_{i}")
-        lo_m = getattr(low_spd, f"motor_{i}")
-        if not getattr(hi_m, "can_id", 0):
-            raise RuntimeError(f"Motor {i} telemetry has not been received yet")
-        effort = float(hi_m.effort) / 1000.0
-        current = float(hi_m.current) / 1000.0
-        speed = float(hi_m.motor_speed) / 1000.0
-        m_temp = float(getattr(lo_m, "motor_temp", 0.0))
-        f_temp = float(getattr(lo_m, "foc_temp", 0.0))
-        vol = float(getattr(lo_m, "vol", 0.0)) / 10.0
-        if not all(math.isfinite(v) for v in (effort, current, speed, m_temp, f_temp, vol)):
-            raise RuntimeError(f"Non-finite motor {i} effort/status telemetry")
-        joint_effort_nm.append(round(effort, 4))
-        motor_current_a.append(round(current, 4))
-        motor_speed_rad_s.append(round(speed, 4))
-        motor_temp_c.append(round(m_temp, 2))
-        foc_temp_c.append(round(f_temp, 2))
-        bus_voltage_v.append(round(vol, 2))
-        foc = lo_m.foc_status
-        if getattr(foc, "collision_status", False):
-            collision_joints.append(i)
-        if getattr(foc, "stall_status", False):
-            stall_joints.append(i)
-
-    grip = driver.get_gripper()
-    if not all(math.isfinite(v) for v in (grip.width_mm, grip.effort_nm, grip.feedback_time)):
-        raise RuntimeError("Non-finite gripper feedback")
-
-    feedback_time = min(float(arm_state.feedback_time), high_stamp, float(grip.feedback_time))
-    data_age_ms = max(0, int(round((ts_now - feedback_time) * 1000)))
-    return {
-        "joint_effort_nm": joint_effort_nm,
-        "motor_current_a": motor_current_a,
-        "motor_speed_rad_s": motor_speed_rad_s,
-        "motor_temp_c": motor_temp_c,
-        "foc_temp_c": foc_temp_c,
-        "bus_voltage_v": bus_voltage_v,
-        "gripper_width_mm": round(float(grip.width_mm), 3),
-        "gripper_effort_nm": round(float(grip.effort_nm), 4),
-        "gripper_enabled": bool(grip.enabled),
-        "gripper_error_code": int(grip.error_code),
-        "collision_joints": collision_joints,
-        "stall_joints": stall_joints,
-        "motor_faults": list(arm_state.motor_faults),
-        "arm_status": arm_state.arm_status,
-        "control_mode": arm_state.control_mode,
-        "error_code": int(arm_state.error_code),
-        "enabled": list(arm_state.enabled),
-        "feedback_time": feedback_time,
-        "data_age_ms": data_age_ms,
-        "timestamp_ms": int(round(feedback_time * 1000)),
-        "effort_unit": "N·m",
-    }
 
 
 def effort_delta_nm(sample: dict, baseline_joints: list[float], baseline_gripper: float) -> tuple[float, str]:
@@ -256,7 +160,7 @@ class PiperForceInteractPlugin:
         try:
             if self.runtime.closed or self.runtime.driver is None:
                 return None, "PiPER CAN receiver is not connected"
-            return read_effort_snapshot(self.runtime.driver), None
+            return self.runtime.driver.get_effort(), None
         except Exception as exc:
             return None, public_error(exc)
         finally:
@@ -314,7 +218,11 @@ class PiperForceInteractPlugin:
             target_width_mm = number(
                 args, "close_width_mm", DEFAULT_RECEIVE_CLOSE_WIDTH_MM, 0.0, 70.0
             )
+        # Installed firmware and payload determine the longest normal pause.
+        stall_timeout = (number(profile, "stall_timeout_s", None, .05, 5.)
+                         if action == "handover_receive" else None)
         return {
+            "stall_timeout_s": stall_timeout,
             "threshold_nm": threshold_nm,
             "timeout_s": timeout_s,
             "confirm_samples": confirm_samples,
@@ -340,7 +248,7 @@ class PiperForceInteractPlugin:
         def sample():
             self._check_motion()
             # Stale feedback invalidates the consecutive contact evidence.
-            snap = read_effort_snapshot(driver)
+            snap = driver.get_effort()
             if snap["error_code"] or snap["motor_faults"]:
                 raise RuntimeError(f"Arm fault: {snap['error_code']} {snap['motor_faults']}")
             if not snap["gripper_enabled"] or snap["gripper_error_code"]:
@@ -382,8 +290,8 @@ class PiperForceInteractPlugin:
             raise ValueError("Target width conflicts with the handover direction")
         self._check_motion()
         actual = driver.move_gripper(
-            target, params["torque_nm"], require_permission=self._check_motion,
-            guard_closing=action == "handover_receive",
+            target, params["torque_nm"], require_permission=self.runtime.require_motion_permission,
+            stall_timeout_s=params["stall_timeout_s"],
         )
         self._check_motion()
         return {"state": "completed", "action": action, "triggered": True,

@@ -12,12 +12,10 @@ from unittest.mock import Mock, patch
 
 import yaml
 
-from agilex.piper.arm import ArmState, GripperState, PiperDriver
+from agilex.piper.arm import ArmState, GripperState, HIGH_SPD_CAN_IDS, PiperDriver
 from agilex.piper.force_interact import (
-    HIGH_SPD_CAN_IDS,
     PiperForceInteractPlugin,
     effort_delta_nm,
-    read_effort_snapshot,
 )
 
 
@@ -84,6 +82,8 @@ class _FakeArm:
 
 
 class _FakeDriver:
+    get_effort = PiperDriver.get_effort
+
     def __init__(self, *, now=None):
         self.cancelled = threading.Event()
         self.arm = _FakeArm(now=now)
@@ -149,7 +149,7 @@ class _FakeRuntime(UnifiedControlPlugin):
         self.receipts = []
         self.config["force_interact"] = {
             action: dict(threshold_nm=.3, confirm_samples=3 if action == "handover_give" else 2,
-                         torque_nm=.5)
+                         torque_nm=.5, stall_timeout_s=.3)
             for action in ("handover_give", "handover_receive")
         }
 
@@ -196,6 +196,16 @@ class PiperForceInteractTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "stale"):
             card.dispatch("read_effort", {})
 
+    def test_missing_motor_fields_are_not_zero_readings(self):
+        for field in ("vol", "foc_temp", "motor_temp"):
+            with self.subTest(field=field):
+                driver = _FakeDriver()
+                low = driver.arm.GetArmLowSpdInfoMsgs()
+                delattr(low.motor_2, field)
+                driver.arm.GetArmLowSpdInfoMsgs = lambda: low
+                with self.assertRaisesRegex(RuntimeError, "Missing"):
+                    driver.get_effort()
+
     def test_calibration_cannot_be_bypassed(self):
         runtime = _FakeRuntime(_FakeDriver())
         card = PiperForceInteractPlugin(runtime)
@@ -203,6 +213,9 @@ class PiperForceInteractTests(unittest.TestCase):
         for overrides in (dict(threshold_nm=.1), dict(confirm_samples=2), dict(torque_nm=.6)):
             with self.assertRaises(ValueError):
                 card.dispatch("handover_give", dict(workspace_clear=True, **overrides))
+        del runtime.config["force_interact"]["handover_receive"]["stall_timeout_s"]
+        with self.assertRaisesRegex(ValueError, "stall_timeout_s"):
+            card.dispatch("handover_receive", dict(workspace_clear=True, stall_timeout_s=.2))
         del runtime.config["force_interact"]
         with self.assertRaisesRegex(ValueError, "calibration"):
             card.dispatch("handover_give", dict(workspace_clear=True, threshold_nm=.5))
@@ -222,8 +235,7 @@ class PiperForceInteractTests(unittest.TestCase):
 
     def test_read_effort_passive_snapshot_and_stale_rejection(self):
         driver = _FakeDriver()
-        driver.arm.foc_statuses[2] = _make_foc_status(collision_status=True)
-        driver.arm.foc_statuses[4] = _make_foc_status(stall_status=True)
+        driver.motor_faults = ("J3:collision_status", "J5:stall_status")
         runtime = _FakeRuntime(driver, motion_enabled=False)
         plugin = PiperForceInteractPlugin(runtime)
 
@@ -241,13 +253,13 @@ class PiperForceInteractTests(unittest.TestCase):
         with driver.arm.frame_lock:
             driver.arm.frame_times[HIGH_SPD_CAN_IDS[0]] = time.time() - 2.0
         with self.assertRaisesRegex(RuntimeError, "stale"):
-            read_effort_snapshot(driver)
+            driver.get_effort()
 
         # Missing motor can_id == 0 must fail closed.
         driver.refresh_timestamps()
         driver.arm.can_ids[1] = 0
         with self.assertRaisesRegex(RuntimeError, "not been received"):
-            read_effort_snapshot(driver)
+            driver.get_effort()
 
     def test_handover_give_opens_gripper_after_sustained_tug(self):
         driver = _FakeDriver()
@@ -397,7 +409,7 @@ class PiperForceInteractTests(unittest.TestCase):
                 def advance(dt):
                     nonlocal ticks
                     ticks += 1
-                    driver.refresh_timestamps(driver.now + .001)
+                    driver.refresh_timestamps()
                     if ticks >= 5:
                         driver.gripper_effort_nm = 1.
 
@@ -466,7 +478,7 @@ class PiperForceInteractTests(unittest.TestCase):
                 driver.arm.efforts_milli[2] = 900
 
         card._sleep = advance
-        stamps = iter([.01, .01, .02, .03])
+        stamps = iter([.01, .01, .02, .03, .32])
 
         def blocked(dt):
             driver.gripper_width_mm = 28.
@@ -474,11 +486,11 @@ class PiperForceInteractTests(unittest.TestCase):
             driver.now = next(stamps)
 
         driver.refresh_timestamps(0.)
-        with patch("agilex.piper.arm.time.time", return_value=.008), patch(
+        with patch("time.monotonic", new=lambda: driver.now), patch("time.time", return_value=.008), patch(
                 "agilex.piper.arm.time.sleep", side_effect=blocked):
             with self.assertRaisesRegex(RuntimeError, "contact unverified"):
                 card.dispatch("handover_receive", args)
-        self.assertEqual(driver.now, .03)
+        self.assertEqual(driver.now, .32)
         self.assertEqual(driver.arm.GripperCtrl.call_args.args[0], 28000)
         self.assertFalse(hasattr(driver, "require_control_permission"))
 
@@ -491,25 +503,42 @@ class PiperForceInteractTests(unittest.TestCase):
         def advance(dt):
             clock[0] += dt
         def feedback():
-            width = max(5., 7. - clock[0] * 2)
+            width = max(5., 7. - max(0., clock[0] - .2) * 2)
             effort = .5 if clock[0] < .4 else -.5
             return GripperState(width, effort, True, 0, clock[0])
         driver.get_gripper = feedback
         with patch("time.time", new=lambda: clock[0]), patch("time.monotonic", new=lambda: clock[0]), patch(
                 "time.sleep", new=advance):
-            grip = driver.move_gripper(5., require_permission=lambda: None, guard_closing=True)
+            grip = driver.move_gripper(5., require_permission=lambda: None, stall_timeout_s=.3)
         self.assertEqual(grip.width_mm, 5.)
 
-    def test_revocation_prevents_followup_and_sends_only_measured_hold(self):
+    def test_interrupt_holds_only_with_permission(self):
+        for revoke in (False, True):
+            with self.subTest(revoke=revoke):
+                driver = PiperDriver()
+                driver.arm = Mock()
+                driver.get_state = _FakeDriver().get_state
+                driver.get_gripper = lambda: GripperState(28., .1, True, 0, time.time())
+                driver.gripper_range = lambda: (0., 70.)
+                runtime = _FakeRuntime(driver)
+                def interrupt(dt):
+                    runtime.motion_enabled = not revoke
+                    driver.cancel_motion()
+                with patch("time.sleep", new=interrupt), self.assertRaisesRegex(RuntimeError, "cancelled"):
+                    driver.move_gripper(5., require_permission=runtime.require_motion_permission)
+                targets = [c.args[0] for c in driver.arm.GripperCtrl.call_args_list]
+                self.assertEqual(targets, [5000, 5000] if revoke else [5000, 5000, 28000])
+
+    def test_revocation_prevents_followup_and_hold(self):
         driver = PiperDriver()
         driver.arm = Mock()
         driver.get_state = _FakeDriver().get_state
         driver.get_gripper = Mock(return_value=GripperState(28., .1, True, 0, time.time()))
         driver.gripper_range = lambda: (0., 70.)
-        permission = Mock(side_effect=[None, RuntimeError("revoked")])
+        permission = Mock(side_effect=[None, RuntimeError("revoked"), RuntimeError("revoked")])
         with self.assertRaisesRegex(RuntimeError, "revoked"):
             driver.move_gripper(5., require_permission=permission)
-        self.assertEqual([c.args[0] for c in driver.arm.GripperCtrl.call_args_list], [5000, 28000])
+        self.assertEqual([c.args[0] for c in driver.arm.GripperCtrl.call_args_list], [5000])
 
     def test_effort_delta_helper(self):
         sample = {"joint_effort_nm": [0.1, 0.2, -0.5, 0.0, 0.0, 0.0], "gripper_effort_nm": 0.1}
@@ -557,7 +586,7 @@ class PiperForceInteractTests(unittest.TestCase):
         driver.arm.GetArmLowSpdInfoMsgs = lambda: lo_ns
         driver.refresh_timestamps(now)
 
-        snap = read_effort_snapshot(driver, now=now)
+        snap = driver.get_effort(now=now)
         self.assertEqual(snap["joint_effort_nm"], [0.35] * 6)
         self.assertEqual(snap["motor_current_a"], [0.25] * 6)
         self.assertEqual(snap["motor_speed_rad_s"], [0.1] * 6)

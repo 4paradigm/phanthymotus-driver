@@ -64,15 +64,27 @@ Start the card with the arm pre-positioned. Each `handover_give` (open) or
 `handover_receive` (close) requires manual motion permission and explicit
 `workspace_clear=true`. Confirm that fingers are clear of the gripper.
 The card samples a baseline and waits for consecutive fresh effort changes.
-For receive, three distinct observations without closing progress more than
-0.5 mm above target trigger a measured-width hold attempt and an error.
-This estimated stall check ignores echoed torque. Only reaching the target returns `target_width`,
+Receive also requires a deployment-only stall_timeout_s. Measure the
+longest normal startup and closing pause under supervision. Select a
+no-progress window above that pause and below the 5 s travel deadline.
+Without fresh progress outside the 0.5 mm arrival tolerance, the driver
+attempts a hold and reports an error. Echoed torque cannot confirm contact.
+Only reaching the target returns `target_width`,
 which does not verify object retention.
 Stale feedback aborts the attempt. The shared PiPER completion path reports
 fast outcomes directly and delivers longer tasks via ACP with a 120 s timeout
 to cover up to 90 s waiting plus gripper travel and delivery.
 `stopmotion` interrupts the active handover. `stop` also closes the card
-and revokes manual permission. Check actual standstill after cancellation.
+and revokes manual permission. A cancellation may send one measured-width
+hold only while motion permission remains. Revocation blocks the hold too.
+Check actual standstill after cancellation. A stop request cannot guarantee
+that the controller has abandoned its last target.
+
+Verify all six high-speed IDs (0x251–0x256) update within 500 ms on the
+installed firmware. This requirement applies to effort reads and handover
+only. The manual trigger arms a wait for a future event with a fixed
+target width. Review that width before confirming workspace clearance.
+There is no separate preview token for this action.
 
 ## Three-view live video on ALOHA
 
