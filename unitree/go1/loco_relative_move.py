@@ -341,15 +341,17 @@ class LocoRelativeMovePlugin:
     def busy(self) -> bool:
         return self.active is not None
 
-    def _busy_peer_name(self, snapshot: dict | None = None) -> str:
+    def _busy_peer_info(self, snapshot: dict | None = None) -> tuple[str, str]:
         for peer in self._peers:
             peer_name, _ = _tool_names_and_actions(peer)
             try:
                 if _peer_is_busy(peer, snapshot=snapshot):
-                    return peer_name
-            except Exception:  # noqa: BLE001
-                return peer_name
-        return ""
+                    reason_fn = getattr(peer, "busy_reason", None)
+                    reason = str(reason_fn() or "").strip() if callable(reason_fn) else ""
+                    return peer_name, reason
+            except Exception as exc:  # noqa: BLE001
+                return peer_name, f"is_busy check failed: {exc}"
+        return "", ""
 
     def get_tool(self) -> dict:
         props: dict = {
@@ -618,11 +620,15 @@ class LocoRelativeMovePlugin:
             except Exception as exc:  # noqa: BLE001
                 snap_error = exc
 
-        busy_peer = self._busy_peer_name(snapshot=snap)
+        busy_peer, busy_reason = self._busy_peer_info(snapshot=snap)
         if busy_peer:
-            msg = f"Base is busy ({busy_peer} is running); stop it first"
-            return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg,
-                    "owner": busy_peer}
+            detail = f"{busy_peer}: {busy_reason}" if busy_reason else f"{busy_peer} is running"
+            msg = f"Base is busy ({detail}); stop it first"
+            out = {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg,
+                   "owner": busy_peer}
+            if busy_reason:
+                out["peer_reason"] = busy_reason
+            return out
 
         try:
             if snap_error is not None:

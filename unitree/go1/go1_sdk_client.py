@@ -45,6 +45,7 @@ SNAPSHOT_STALE_S = 1.0  # 超过此时长未收到新 UDP HighState → snapshot
 SEND_STALE_S = 1.0      # 超过此时长未成功发出 UDP HighCmd → stop_move() 拒绝回报 stopped=True
 RECONNECT_SEND_ERRORS = 250  # 连续发送失败次数阈值（500Hz 下约 0.5s），触发重建 UDP socket
 RECONNECT_COOLDOWN_S = 2.0   # UDP 重建最小冷却间隔（秒），避免网络未就绪时高频建连
+UDP_STATE_POLL_TICKS = 100   # 每 100 次 500Hz 循环（~5Hz）同步一次底层 udpState，避免热路径高频跨 pybind 加锁
 
 # HighState.mode（Go1 legacy comm.h）
 MODE_NAMES = {0: "idle", 1: "force_stand", 2: "walk", 5: "stand_down",
@@ -276,6 +277,7 @@ class Go1HighSdkClient:
         loop_error_logged = False
         last_loop_error_msg = ""
         last_loop_error_at = 0.0
+        udp_state_ticks = 0
         while self._running:
             try:
                 if self._udp is None:
@@ -323,7 +325,9 @@ class Go1HighSdkClient:
                     self._snapshot_received_at > 0.0
                     and (time.monotonic() - self._snapshot_received_at) <= SNAPSHOT_STALE_S,
                 )
-                self._read_udp_state()         # 尽力拉底层 CRC/丢包/标志错误计数
+                if udp_state_ticks % UDP_STATE_POLL_TICKS == 0:
+                    self._read_udp_state()     # 降频拉底层 CRC/丢包/标志错误计数（~5Hz）
+                udp_state_ticks += 1
                 loop_error_logged = False
                 last_loop_error_msg = ""
             except Exception as e:
@@ -354,20 +358,24 @@ class Go1HighSdkClient:
             self._diag[key] = value
 
     def _read_udp_state(self) -> None:
-        """若 robot_interface.UDP 暴露了 udpState，则把底层 CRC/丢包/标志错误计数填进诊断。
+        """若 robot_interface.UDP 暴露了 udpState，则把底层 CRC/丢包/标志错误计数批量填进诊断。
         没暴露就静默跳过——绝不抛异常污染上面的 send_error 计数。"""
         us = getattr(self._udp, "udpState", None)
         if us is None:
             return
+        updates = {}
         for src, dst in (("FlagError", "flag_error"),
                          ("RecvCRCError", "recv_crc_error"),
                          ("RecvLoseError", "recv_lose_error")):
             try:
                 v = getattr(us, src, None)
                 if v is not None:
-                    self._set_diag(dst, int(v))
+                    updates[dst] = int(v)
             except Exception:
                 pass
+        if updates:
+            with self._diag_lock:
+                self._diag.update(updates)
 
     def diagnostics(self) -> dict:
         """UDP 通信健康快照（线程安全拷贝）。STUB 下计数恒为 0、accessible=False。"""

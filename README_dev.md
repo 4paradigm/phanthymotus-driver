@@ -1484,9 +1484,10 @@ sibling chassis cards (`unitree/g1` and `unitree/go1`), use the shared
 `with rel.peer_base_guard(tool_name, action, args) as guard:` and remains the
 sole caller of each card's `dispatch()`. The guard cancels active relative
 motion on peer stop/interrupt actions, blocks non-stopping peer motion while
-relative motion is active or fault-latched, and releases locks before yielding
-while tracking in-flight peer calls so synchronous peers cannot block
-concurrent `stop_move`. Drivers without a central SDK motion coordinator
+relative motion is active or fault-latched, serializes non-stopping peers
+against each other via a dedicated peer lock, and releases `handoff_lock` /
+`command_lock` before yielding while tracking in-flight peer calls so
+synchronous peers cannot block concurrent `stop_move`. Drivers without a central SDK motion coordinator
 (such as `unitree/go1`, unlike G1's `SmartMotion`) additionally require base
 peers to implement `is_busy(snapshot=None)` (and `stop_for_handoff()` on
 stoppable peers) so the relative card can detect and hand off active peer

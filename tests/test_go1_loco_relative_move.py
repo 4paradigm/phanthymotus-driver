@@ -834,12 +834,17 @@ class TestBasePeerArbitration(unittest.TestCase):
         self.assertEqual(client.stop_calls, stops_before + 1)
         self.assertFalse(loco.is_busy())
 
-        # STOP_UNCONFIRMED when SDK does not acknowledge stop_move.
+        # STOP_UNCONFIRMED when SDK does not acknowledge stop_move, and BASE_BUSY surfaces reason.
         client.stop_reply_override = False
         stop_fail = loco.dispatch("stop", {})
         self.assertFalse(stop_fail["ok"])
         self.assertEqual(stop_fail["code"], "STOP_UNCONFIRMED")
         self.assertTrue(loco.is_busy())
+        blocked_unconfirmed = card.dispatch("move", {"x": 0.3})
+        self.assertEqual(blocked_unconfirmed["code"], "BASE_BUSY")
+        self.assertEqual(blocked_unconfirmed["owner"], "loco")
+        self.assertIn("STOP_UNCONFIRMED", blocked_unconfirmed["message"])
+        self.assertIn("STOP_UNCONFIRMED", blocked_unconfirmed.get("peer_reason", ""))
 
         # Restoring stop ack clears busy, then POSTURE_UNCONFIRMED latches stop_unconfirmed.
         client.stop_reply_override = None
@@ -1046,7 +1051,7 @@ class TestBasePeerArbitration(unittest.TestCase):
             "beep": (ext_devices.make_beep({}, "unitree5990", None, client), "mouth"),
             "speaker": (ext_devices.make_speaker({}, "unitree5990", None, client), "mouth"),
             "face_light": (ext_devices.make_face_light({}, "unitree5990", None, client), "face_light"),
-            "vision_capture": (vision_capture.make_vision_capture({}, "unitree5990", None, client), "vision_capture"),
+            "vision_capture": (vision_capture.make_vision_capture({}, "unitree5990", None, client), "camera"),
         }
         for name, (plugin, resource) in expected_actuators.items():
             tool = plugin.get_tool()
@@ -1458,6 +1463,85 @@ class TestGo1SdkClientAndPackaging(unittest.TestCase):
         loop_error_lines = [line for line in logged if "[Go1HighSdk] loop error:" in line]
         self.assertEqual(len(loop_error_lines), 1)
 
+    def test_udp_state_poll_is_throttled_off_500hz_hot_path(self):
+        udp_state_reads = [0]
+
+        class FakeCmd:
+            mode = 0
+            gaitType = 0
+            velocity = [0.0, 0.0]
+            yawSpeed = 0.0
+
+        class FakeState:
+            mode = 1
+            gaitType = 1
+            progress = 0.0
+            bodyHeight = 0.3
+            footRaiseHeight = 0.0
+            yawSpeed = 0.0
+            velocity = [0.0, 0.0, 0.0]
+            position = [0.0, 0.0, 0.3]
+            imu = None
+            motorState = None
+            footForce = None
+            footPosition2Body = None
+            footSpeed2Body = None
+            rangeObstacle = None
+            wirelessRemote = None
+            bms = None
+
+        class CountingUDP:
+            def __init__(self, level, local_port, target_ip, target_port):
+                self.recv_count = 0
+
+            def SetIpPort(self, ip, port):
+                pass
+
+            def InitCmdData(self, cmd):
+                cmd.mode = 0
+
+            def received_packet_count(self):
+                return self.recv_count
+
+            def Recv(self):
+                self.recv_count += 1
+                return 0
+
+            def GetRecv(self, state):
+                pass
+
+            def SetSend(self, cmd):
+                pass
+
+            def Send(self):
+                return 1
+
+            @property
+            def udpState(self):
+                udp_state_reads[0] += 1
+                return SimpleNamespace(FlagError=1, RecvCRCError=2, RecvLoseError=3)
+
+        fake_sdk = types.ModuleType("robot_interface")
+        fake_sdk.UDP = CountingUDP
+        fake_sdk.HighCmd = FakeCmd
+        fake_sdk.HighState = FakeState
+
+        with patch.dict("sys.modules", {"robot_interface": fake_sdk}), \
+                patch.object(go1_sdk_client, "LOOP_HZ", 500.0), \
+                patch.object(go1_sdk_client, "UDP_STATE_POLL_TICKS", 20):
+            client = go1_sdk_client.Go1HighSdkClient()
+            client.start()
+            try:
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and client.diagnostics()["send_count"] < 25:
+                    time.sleep(0.01)
+                diag = client.diagnostics()
+                self.assertGreaterEqual(diag["send_count"], 25)
+                self.assertEqual((diag["flag_error"], diag["recv_crc_error"], diag["recv_lose_error"]), (1, 2, 3))
+                self.assertLessEqual(udp_state_reads[0], diag["send_count"] // 10 + 2)
+            finally:
+                client.stop()
+
     def test_packaging_files_and_yaml_metadata(self):
         dockerfile = (GO1_DIR / "Dockerfile").read_text()
         self.assertIn("COPY loco_relative_move.py /work/loco_relative_move.py", dockerfile)
@@ -1471,6 +1555,7 @@ class TestGo1SdkClientAndPackaging(unittest.TestCase):
             cfg = yaml.safe_load((GO1_DIR / "config.yaml").read_text())
             rel_cfg = cfg["plugins"]["loco_relative_move"]
             self.assertIn("loco_relative_move", cfg["plugins"])
+            self.assertIs(rel_cfg.get("enabled"), False)
             if "safety" in rel_cfg:
                 self.assertTrue(
                     set(rel_cfg["safety"].items()) <= set(lrm.MotionSafety.DEFAULTS.items())

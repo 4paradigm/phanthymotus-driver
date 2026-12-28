@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import threading
 import time
 from uuid import uuid4
 
@@ -523,6 +524,7 @@ class BasePeerArbitrator:
     def __init__(self, handoff_lock, command_lock):
         self._handoff_lock = handoff_lock
         self._command_lock = command_lock
+        self._peer_lock = threading.RLock()
         self._in_flight: dict[str, int] = {}
 
     def in_flight_owner(self) -> str:
@@ -543,25 +545,29 @@ class BasePeerArbitrator:
         if passthrough:
             yield PeerBaseGuard()
             return
-        blocked = None
-        cancelled = None
-        tracked = False
-        with self._handoff_lock:
-            if stopping and is_busy_or_faulted():
-                cancelled = cancel_and_stop()
-            with self._command_lock:
-                if not stopping and is_busy_or_faulted():
-                    blocked = make_blocked_error()
-                elif not stopping:
-                    self._in_flight[tool_name] = self._in_flight.get(tool_name, 0) + 1
-                    tracked = True
-        if blocked is not None:
-            yield PeerBaseGuard(blocked=blocked)
-            return
-        try:
+        if stopping:
+            with self._handoff_lock:
+                cancelled = cancel_and_stop() if is_busy_or_faulted() else None
             yield PeerBaseGuard(cancelled=cancelled)
-        finally:
-            if tracked:
+            return
+        # Serialize non-stopping sibling base peers against each other with
+        # `_peer_lock` while releasing `handoff_lock` / `command_lock` before
+        # yielding so `stop_move` / stopping peers can still interrupt immediately.
+        # Strict lock order: `_peer_lock` -> `_handoff_lock` -> `_command_lock`.
+        with self._peer_lock:
+            blocked = None
+            with self._handoff_lock:
+                with self._command_lock:
+                    if is_busy_or_faulted():
+                        blocked = make_blocked_error()
+                    else:
+                        self._in_flight[tool_name] = self._in_flight.get(tool_name, 0) + 1
+            if blocked is not None:
+                yield PeerBaseGuard(blocked=blocked)
+                return
+            try:
+                yield PeerBaseGuard()
+            finally:
                 with self._command_lock:
                     remaining = self._in_flight.get(tool_name, 0) - 1
                     if remaining > 0:

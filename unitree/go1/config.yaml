@@ -104,10 +104,10 @@ plugins:
   loco:                         # 基础运动:三维速度 move + 站起/趴下/平衡/姿态/身高
     enabled: true
   loco_relative_move:           # 闭环相对位移/转向(HIGHLEVEL + HighState 闭环; 已在 unitree5990 真机验证直行/横移/转向/急停)
-    # Enabled to match every other card in Go1's shipped bundle; fails closed on non-standing
-    # HighState.mode admission and uses shared MotionSafety.DEFAULTS from common/relative_motion.py
-    # (no overrides; observed not to false-trip across unitree5990 runs).
-    enabled: true
+    # Default disabled in shipped config per motion-card safety policy; enable on verified Go1 robots.
+    # Fails closed on non-standing HighState.mode admission and uses shared MotionSafety.DEFAULTS
+    # from common/relative_motion.py (no overrides; observed not to false-trip across unitree5990 runs).
+    enabled: false
     allow_lateral: true
     # Tightened from common/relative_motion.py defaults (0.08 m / 5.0 deg) after
     # unitree5990 hardware runs converged cleanly within 4 cm / 2 deg with lateral enabled.

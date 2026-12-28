@@ -380,7 +380,7 @@ def test_only_video_declares_acp_completion():
     assert schema["x-completion"] == {"actions": ["record_video"], "timeout": 120}
     assert "start_recording" not in schema["properties"]["action"]["enum"]
     assert "stop_recording" not in schema["properties"]["action"]["enum"]
-    assert schema["x-resource"] == "vision_capture"
+    assert schema["x-resource"] == "camera"
 
 
 def test_video_accepts_before_save_and_releases_position(tmp_path, monkeypatch):

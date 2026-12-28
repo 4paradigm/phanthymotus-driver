@@ -110,6 +110,18 @@ class LocoPlugin:
                 return False
         return True
 
+    def busy_reason(self) -> str:
+        with self._tlock:
+            if self._stop_unconfirmed:
+                return "STOP_UNCONFIRMED (UDP transport not sending or stop unacknowledged)"
+            if self._thread is not None and self._thread.is_alive():
+                return "timed velocity move active"
+            if time.monotonic() < self._move_busy_until:
+                return "velocity watchdog active"
+            if self._pending_posture_mode is not None:
+                return f"posture mode={self._pending_posture_mode} awaiting HighState confirmation"
+        return ""
+
     def start(self):
         pass
 

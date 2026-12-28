@@ -44,6 +44,12 @@ from pathlib import Path
 import yaml
 
 try:
+    from common.vendor_runtime import DriverBundle
+except ImportError:  # running directly from unitree/go1 checkout without PYTHONPATH=.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from common.vendor_runtime import DriverBundle
+
+try:
     import rclpy
     import rclpy.executors
     _HAS_ROS2 = True
@@ -76,15 +82,14 @@ def _plugin_uses_base(plugin) -> bool:
     return any(_tool_uses_base(td) for td in tools)
 
 
-class Go1Bundle:
+class Go1Bundle(DriverBundle):
     """按 config 装配启用的卡片；对外提供 tools 列表与 dispatch。
 
     装配规则：按 config.plugins 中 enabled 的卡名，从对应聚合模块调用 make_<卡名> 工厂函数。
     """
 
     def __init__(self, cfg, namespace, executor, client):
-        self._plugins = []
-        self.plugins = self._plugins
+        super().__init__([])
         self._relative_move_plugin = None
         self._base_peers = []
         pc = cfg.get("plugins", {}) or {}
@@ -236,38 +241,33 @@ class Go1Bundle:
             self._plugins.append(self._relative_move_plugin)
             print("[bundle] loco_relative_move loaded")
 
-        print(f"[bundle] {len(self._plugins)} plugins loaded", flush=True)
+        print(f"[bundle] {len(self.plugins)} plugins loaded", flush=True)
+
+    @property
+    def _plugins(self):
+        return self.plugins
 
     def start_all(self):
-        for i, p in enumerate(self._plugins):
+        for i, p in enumerate(self.plugins):
             try:
                 p.start()
             except Exception as e:
                 print(f"[bundle] Plugin {i} ({type(p).__module__}) start() FAILED: {e}", flush=True)
                 import traceback
                 traceback.print_exc()
-        print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
+        print(f"[bundle] All {len(self.plugins)} plugins started", flush=True)
 
     def stop_all(self):
-        for p in self._plugins:
+        for p in self.plugins:
             try:
                 getattr(p, "shutdown", p.stop)()
             except Exception:
                 pass
         print("[bundle] All plugins stopped")
 
-    def get_all_tools(self):
-        tools = []
-        for p in self._plugins:
-            if hasattr(p, "get_tools"):
-                tools.extend(p.get_tools())
-            else:
-                tools.append(p.get_tool())
-        return tools
-
     def dispatch(self, tool_name, args):
         args = dict(args or {})
-        for p in self._plugins:
+        for p in self.plugins:
             plugin_tools = p.get_tools() if hasattr(p, "get_tools") else [p.get_tool()]
             for tool_def in plugin_tools:
                 if tool_def["name"] == tool_name:
@@ -283,11 +283,6 @@ class Go1Bundle:
                             return guard.finalize(p.dispatch(action, args))
                     return p.dispatch(action, args)
         return None
-
-    def action_response_sent(self, action_id):
-        """Delegate to the shared DriverBundle.action_response_sent helper."""
-        from common.vendor_runtime import DriverBundle
-        DriverBundle.action_response_sent(self, action_id)
 
 
 _bundle = None

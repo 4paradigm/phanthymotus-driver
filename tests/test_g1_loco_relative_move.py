@@ -1076,7 +1076,7 @@ class TestBaseOwnership(unittest.TestCase):
 
     def test_peer_base_guard_releases_handoff_lock_during_peer_dispatch(self):
         backend = FeedbackBackend()
-        entered, release = threading.Event(), threading.Event()
+        entered, release, second_entered = threading.Event(), threading.Event(), threading.Event()
         card = LocoRelativeMovePlugin({}, backend, lambda *args, **kwargs: None,
                                       admission=lambda: {'admitted': True})
         def slow_peer():
@@ -1085,6 +1085,11 @@ class TestBaseOwnership(unittest.TestCase):
                 entered.set()
                 release.wait(2)
                 return guard.finalize({'ret': 0})
+        def second_peer():
+            with card.peer_base_guard('smart_motion', 'move', {}) as guard:
+                self.assertIsNone(guard.blocked)
+                second_entered.set()
+                return guard.finalize({'ret': 0})
         t = threading.Thread(target=slow_peer, daemon=True)
         t.start()
         self.assertTrue(entered.wait(1))
@@ -1092,9 +1097,16 @@ class TestBaseOwnership(unittest.TestCase):
         acquired = card.handoff_lock.acquire(blocking=False)
         self.assertTrue(acquired)
         card.handoff_lock.release()
+        # A second non-stopping peer must still serialize behind the first peer.
+        t2 = threading.Thread(target=second_peer, daemon=True)
+        t2.start()
+        self.assertFalse(second_entered.wait(0.05))
         release.set()
         t.join(2)
+        t2.join(2)
+        self.assertTrue(second_entered.is_set())
         self.assertFalse(t.is_alive())
+        self.assertFalse(t2.is_alive())
 
     def test_safety_owner_reports_unavailable_until_stop_repeats_are_drained(self):
         from test_g1_loco_timing import World
