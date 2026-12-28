@@ -11,6 +11,7 @@ import threading
 import time
 from array import array
 
+from body_pose import BodyPose, guarded
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
 from m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf, ordered_joints
@@ -640,6 +641,7 @@ class M20MotionPlugin:
     }))
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
+    @guarded
     def dispatch(self, action, args):
         try:
             return self._dispatch(action, args)
@@ -671,7 +673,18 @@ class M20MotionPlugin:
                         if self.nodes.motion_summary()["state"] == 1:
                             self.nodes.publish_motion_state(17); return
                         time.sleep(0.1)
-                threading.Thread(target=enter_rl, daemon=True).start()
+                pose = getattr(self.nodes, "pose", None)
+                if isinstance(pose, BodyPose):
+                    pose.stand_pending = True
+
+                def finish_stand():
+                    try:
+                        enter_rl()
+                    finally:
+                        if isinstance(pose, BodyPose):
+                            pose.stand_pending = False
+
+                threading.Thread(target=finish_stand, daemon=True).start()
                 result["transition"] = [1, 17]
             return result
         if action == "gait":
@@ -723,6 +736,7 @@ class M20ChargePlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @guarded
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -843,6 +857,7 @@ class M20DevicePlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @guarded
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -866,6 +881,7 @@ class M20ProNavigationPlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @guarded
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -891,6 +907,13 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        if nodes.is_pro and config.get("body_pose", {}).get("enabled") is True:
+            from std_msgs.msg import String
+            topic = f"/{namespace}/lynx_m20/body_pose/state"
+            pub = nodes.core.create_publisher(String, topic, 5)
+            nodes.pose = BodyPose(nodes, lambda state: nodes._publish_json(
+                "body_pose", pub, String, state), True, topic)
+            plugins.append(nodes.pose)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

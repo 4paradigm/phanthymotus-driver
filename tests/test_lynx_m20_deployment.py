@@ -134,8 +134,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
         }
-        for variant in ("standard", "pro"):
-            with self.subTest(variant=variant):
+        for variant, enabled in (("standard", True), ("pro", False), ("pro", True)):
+            config["body_pose"]["enabled"] = enabled
+            with self.subTest(variant=variant, pose=enabled):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
@@ -147,6 +148,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
                         extra = {"odometry", "navigation"} if variant == "pro" else set()
+                        if variant == "pro" and enabled:
+                            extra.add("body_pose")
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
