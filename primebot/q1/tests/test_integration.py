@@ -14,7 +14,7 @@ class IntegratedEntryContract(unittest.TestCase):
         tree = ast.parse(path.read_text())
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
-        names = ("BatteryCard", "JointsCard", "JointAnglesCard", "ExpressionCard", "LedCard", "MicCard",
+        names = ("BatteryCard", "JointsCard", "JointAnglesCard", "JointCommandCard", "ExpressionCard", "LedCard", "MicCard",
                  "PresetPosturesCard", "VendorLink", "LocoCard", "WaistCard", "LocoStateCard",
                  "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
@@ -41,7 +41,7 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
                           "ActionRecordingCard", "NativeTtsCard", "MicCard", "LocoCard", "WaistCard",
-                          "JointsCard", "JointAnglesCard", "ExpressionCard",
+                          "JointsCard", "JointAnglesCard", "JointCommandCard", "ExpressionCard",
                           "CameraRgbCard", "VisionCaptureCard"])
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=constructors["VendorLink"].return_value)
         constructors["NativeTtsCard"].assert_called_once_with(constructors["VendorLink"].return_value)

@@ -5,14 +5,15 @@ from contextlib import nullcontext
 from threading import Event, Lock, Thread
 
 from relative_motion import RelativeMotion, brake_sample, displacement, settled_sample
+import joint_move
 import joints
 import waist
 
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-from aimdk_msgs.msg import (CommonState, JointCommand, JointStateArray, McActionStatus, McCustomJointCommand,
-                            McFormState, McInputAction, McLocomotionVelocity)
+from aimdk_msgs.msg import (CommonState, JointCommand, JointCommandArray, JointStateArray, McActionStatus,
+                            McCustomJointCommand, McFormState, McInputAction, McLocomotionVelocity)
 from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource
 
 SOURCE = "phanthymotus_q1"
@@ -45,6 +46,22 @@ def body_fault(sample, fresh_s=.5):
     return None
 
 
+def hal_pose(msg):
+    """All 22 joint positions from a JointStateArray, in canonical order, or None.
+
+    The HAL silently drops a joint whose name it cannot match, so a frame missing
+    one would leave that motor on its last command: refuse the whole pose instead.
+    """
+    positions = {}
+    for joint in msg.joints:
+        if not math.isfinite(joint.position):
+            return None
+        positions[joint.name] = joint.position
+    if set(positions) != set(joints.JOINT_NAMES):
+        return None
+    return {name: positions[name] for name in joints.JOINT_NAMES}
+
+
 class MotionCancelled(Exception):
     """The driver stopped dispatching an active mode transition."""
 
@@ -67,7 +84,7 @@ class MotionController:
         self.closing = Event()
         self.worker = None
         # The new upper-body motion card defaults to disabled on every restart. Operators use start (启用腰部卡) in the panel.
-        self.disabled_tools = {waist.TOOL}
+        self.disabled_tools = {waist.TOOL, joint_move.TOOL}
         self.active_tool = None
         self.cleanup_source = True
         self.state = {"state": "idle", "busy": False}
@@ -75,6 +92,13 @@ class MotionController:
         self.held = None
         # The completion writer of the accepted command the worker reports next.
         self.pending = None
+        # Latest /aima/hal/joint/state, used to establish the HAL ramp's start pose.
+        self.hal_state = None
+        self.node.create_subscription(JointStateArray, joints.JOINT_TOPIC, self.observe_hal,
+                                      qos_profile_sensor_data)
+
+    def observe_hal(self, msg):
+        self.hal_state = (time.monotonic(), msg)
 
     def observe(self, msg):
         self.sample = (time.monotonic(), msg)
@@ -135,6 +159,27 @@ class MotionController:
             if self.state["busy"]:
                 return {"error": "上一条指令仍在执行", **self.state}
             self.active_tool = tool_name
+            if action == joint_move.ACTION:
+                # The HAL path has no MC mode to stand in: the operator has already
+                # taken the robot over (低层运控开发), so the walking guards do not apply.
+                # Names are checked here so a typo never starts a worker; the start
+                # pose is read inside it, off the lock the info/status calls share.
+                try:
+                    joint_move.checked_targets(args["targets"])
+                except ValueError as exc:
+                    self.state = {"state": "failed", "busy": False, "message": str(exc)}
+                    return {"error": str(exc), **self.state}
+                self.cancel.clear()
+                self.state = {"state": "preparing", "busy": True, "action": action}
+                self.worker = Thread(target=self.run, args=(action, args), daemon=True)
+                self.pending = completion
+                try:
+                    self.worker.start()
+                except RuntimeError as exc:
+                    self.worker = self.pending = None
+                    self.state = {"state": "failed", "busy": False, "message": str(exc)}
+                    return {"error": str(exc), **self.state}
+                return {**self.state, "accepted": True}
             try:
                 self.standing_mode()
             except ValueError as exc:
@@ -175,7 +220,9 @@ class MotionController:
 
     def run(self, action, args):
         try:
-            if action == waist.ACTION:
+            if action == joint_move.ACTION:
+                result = self.move_joints(args)
+            elif action == waist.ACTION:
                 result = self.turn_waist(args)
             else:
                 result = self.move(action, args) or {}
@@ -424,6 +471,150 @@ class MotionController:
                 raise RuntimeError("等待机器人收步超时")
             self.cancel.wait(0.02)
 
+    # -- whole-body joint targets through the low-level HAL -------------------
+
+    def fresh_hal_pose(self):
+        """Every joint's current position, read from a fresh /aima/hal/joint/state.
+
+        The low-level path has no MC mode to switch, so this is the only
+        precondition: without a complete, recent pose the ramp has no start.
+        """
+        deadline = time.monotonic() + joint_move.START_TIMEOUT_S
+        while True:
+            if self.cancel.is_set():
+                raise MotionCancelled()
+            sample = self.hal_state
+            if sample is not None and time.monotonic() - sample[0] <= joint_move.STATE_FRESH_S:
+                pose = hal_pose(sample[1])
+                if pose is not None:
+                    return pose
+            if time.monotonic() >= deadline:
+                raise ValueError("未收到完整的 22 关节实时状态，未发送关节指令；"
+                                 "请确认已切入低层运控开发且关节状态在发布")
+            self.executor.spin_once(timeout_sec=.01)
+
+    @staticmethod
+    def hal_target(start, targets):
+        """The full 22-joint goal: named joints at their target, the rest held.
+
+        Every frame must carry all 22 joints, and the HAL drops a frame missing
+        one, so unspecified joints keep the pose just measured.
+        """
+        unknown = joint_move.checked_targets(targets)
+        return {**start, **unknown}
+
+    def move_joints(self, args):
+        """Ease every joint to the goal, hold, then stream soft-shutdown frames."""
+        start = self.fresh_hal_pose()
+        if self.cancel.is_set():
+            raise MotionCancelled()
+        goal = self.hal_target(start, args["targets"])
+        planned = joint_move.plan(start, goal, args["duration_s"])
+        steps, span = planned["steps"], planned["span_s"]
+        with self.lock:
+            self.state = {**self.state, "state": "preparing_stream", "transition_s": round(span, 3)}
+        # The HAL example's QoS: Best Effort / Volatile / depth 10.
+        publisher = self.node.create_publisher(
+            JointCommandArray, joint_move.COMMAND_TOPIC,
+            QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
+        stream = {"pose": dict(start), "sequence": 0, "guard": joint_move.RateGuard()}
+        try:
+            self.wait_for_subscriber(publisher, joint_move.SUBSCRIBER_WAIT_S)
+            with self.lock:
+                self.state = {**self.state, "state": "moving", "frames": steps}
+            completed = self.ramp(publisher, stream, goal, steps)
+            measured = self.measured_hal_pose()
+            if completed:
+                with self.lock:
+                    self.state = {**self.state, "state": "holding"}
+                self.hal_hold(publisher, stream, args["hold_s"])
+            result = {"transition_s": round(span, 3), "transition_completed": completed,
+                      "stopped": self.cancel.is_set(), "hold_s": args["hold_s"],
+                      "frames_planned": steps, "frames_published": stream["sequence"]}
+            unit = args.get("unit", "deg")
+            result["requested_targets"] = joint_move.to_report(args["targets"], unit)
+            result["position_unit"] = unit
+            if measured is not None:
+                result["measured"] = joint_move.to_report(measured, unit)
+            return result
+        finally:
+            # The manual's soft shutdown: stiffness 0 with damping keeps the robot
+            # in its damping protection state. Sent on every exit path, including
+            # a failure mid-ramp, because a dropped stream leaves the last frame's
+            # gains in force.
+            with self.lock:
+                self.state = {**self.state, "state": "shutting_down"}
+            try:
+                self.hal_soft_shutdown(publisher, stream)
+            finally:
+                self.node.destroy_publisher(publisher)
+
+    def ramp(self, publisher, stream, goal, steps):
+        """One cosine ramp at RATE_HZ; False if stopped or the stream fell too slow."""
+        next_tick = time.monotonic()
+        previous = dict(stream["pose"])
+        for pose in joint_move.frames_since(previous, goal, steps):
+            if self.cancel.is_set():
+                return False
+            stream["pose"] = pose
+            next_tick = self.hal_tick(publisher, stream, next_tick)
+        return True
+
+    def hal_hold(self, publisher, stream, seconds):
+        end = time.monotonic() + seconds
+        next_tick = time.monotonic()
+        while time.monotonic() < end and not self.cancel.is_set():
+            next_tick = self.hal_tick(publisher, stream, next_tick)
+
+    def hal_tick(self, publisher, stream, next_tick):
+        """Publish one full-body frame on schedule; raise if the rate fell too low."""
+        time.sleep(self.budget(max(0, next_tick - time.monotonic())))
+        self.budget(0)
+        now = time.monotonic()
+        self.publish_hal(publisher, stream, joint_move.STIFFNESS, joint_move.DAMPING)
+        stream["guard"].note(now)
+        problem = stream["guard"].problem(now)
+        if problem:
+            raise RuntimeError(problem)
+        period = 1 / joint_move.RATE_HZ
+        self.executor.spin_once(timeout_sec=0)
+        return next_tick + period if next_tick + period > now else now + period
+
+    def hal_soft_shutdown(self, publisher, stream):
+        """Send the shutdown frame a few times, best effort: never raise from here.
+
+        The frames keep the last commanded pose, so the robot settles from where
+        it is into damping rather than dropping to a zero-angle guess.
+        """
+        for _ in range(joint_move.SHUTDOWN_FRAMES):
+            try:
+                self.publish_hal(publisher, stream, joint_move.SHUTDOWN_STIFFNESS,
+                                 joint_move.SHUTDOWN_DAMPING)
+                time.sleep(1 / joint_move.RATE_HZ)
+            except Exception as exc:
+                print(f"[joints] 软关机帧发送失败：{exc}", flush=True)
+                return
+        with self.lock:
+            self.state = {**self.state, "soft_shutdown_sent": True}
+
+    def publish_hal(self, publisher, stream, stiffness, damping):
+        if stream["pose"] is None:
+            return
+        msg = JointCommandArray()
+        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.header.sequence = stream["sequence"]
+        stream["sequence"] += 1
+        for name in joints.JOINT_NAMES:
+            msg.joints.append(JointCommand(name=name, position=stream["pose"][name], velocity=0.0,
+                                           effort=0.0, stiffness=stiffness, damping=damping))
+        publisher.publish(msg)
+
+    def measured_hal_pose(self):
+        sample = self.hal_state
+        if not sample or time.monotonic() - sample[0] > joint_move.STATE_FRESH_S:
+            return None
+        return hal_pose(sample[1])
+
     # -- waist turn through BIPED_CUSTOM_UPPER --------------------------------
 
     def turn_waist(self, args):
@@ -626,9 +817,9 @@ class MotionController:
                 raise RuntimeError(f"等待 {desc} 就绪超时，请确认机器人状态")
             time.sleep(delay)
 
-    def wait_for_subscriber(self, publisher):
+    def wait_for_subscriber(self, publisher, wait_s=1):
         """Like move()'s check, but bounded: discovery of a new publisher can take a moment."""
-        deadline = time.monotonic() + 1
+        deadline = time.monotonic() + wait_s
         while not publisher.get_subscription_count():
             if self.cancel.is_set():
                 raise MotionCancelled()

@@ -45,3 +45,7 @@ class LocoAction(PipeAction):
 
 class WaistAction(PipeAction):
     """A ``waist`` turn or center: reported back in BIPED_WALK_RUN, or on arrival while held."""
+
+
+class JointMoveAction(PipeAction):
+    """A ``joint_command`` whole-body move: reported once the soft-shutdown frames are sent."""

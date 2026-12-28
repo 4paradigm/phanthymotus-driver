@@ -469,6 +469,58 @@ been measured. The joint leans right for positive `waist_roll_joint`, so the car
 both ways.
 `/aima/hal/joint/state` arrives at about 19 Hz.
 
+## Whole-body joint targets with `joint_command`
+
+For one joint, call `joint_command` with `action: "move_joint"`, the exact `name`
+from `joint_angles`, and the absolute target `angle`. For example, after enabling
+the card with `{"action":"start"}` under the conditions below, command the left
+elbow to 30 degrees with:
+
+```json
+{"action":"move_joint","name":"left_elbow_joint","angle":30,"unit":"deg","confirm":true}
+```
+
+`move_joint` uses the same limits, duration, hold time, confirmation, and stop
+behavior as `move_joints`.
+
+`move_joints` turns any named subset of the 22 joints to target angles and lets the
+unnamed joints hold their current measured angle. Target angles are in degrees by
+default (`unit: "rad"` switches to radians). It is the only card that drives all 22
+joints. It goes through the low-level HAL (`/aima/hal/joint/command`,
+`JointCommandArray`), not the motion controller, so it needs the operator to switch
+the robot into **低层运控开发** first. That switch turns the high-level MC off, so
+walking, waist turns and factory motions stop, and a standing robot loses the
+controller that holds it up — the robot must be lying down or suspended before use.
+The card is therefore disabled at start (`start` enables it) and every `move_joints`
+needs `confirm: true`; the schema marks it `x-is-dangerous` and claims the base, both
+legs, the waist and both arms as resources.
+
+The SDK 关节控制 rules are enforced:
+
+- **Full frame every time.** Every published frame carries all 22 joints, in
+  `joints.JOINT_NAMES` order. A partial pose is refused rather than dropped.
+- **0.2 rad per frame.** The cosine ramp's frame count has a floor of
+  `π/2·travel/0.2` (with 25% margin) so no single-frame step exceeds the HAL cap;
+  `duration_s` can only slow the move, never speed it past the cap.
+- **500 Hz stream, ≥150 Hz watchdog.** Frames stream at `RATE_HZ`; a rate guard
+  aborts and soft-shuts down if the achieved rate falls under `MIN_RATE_HZ`.
+- **Soft shutdown on every exit.** Once `hold_s` elapses (default 1 s) the worker
+  sends `SHUTDOWN_FRAMES` frames with stiffness 0 / damping 5, so the robot settles
+  into the damping protection state instead of dropping. This runs on normal
+  completion, cancellation and error alike.
+
+Each `targets` angle is checked against the SDK limit table (`joint_move.LIMITS`);
+out-of-limit, non-finite, unknown-joint and boolean targets are rejected before any
+command reaches the worker. The accepted reply echoes `position_unit`; the completion
+report carries `transition_s`, `transition_completed`, `frames_planned`/`frames_published`,
+`stop_move`/`stopped` and the measured end pose, and the worker's `state` records
+`soft_shutdown_sent`. `stop_move` cancels a running move and
+sends the soft-shutdown frames immediately. Because taking the HAL path turns the MC
+off, do not enable `waist` and `joint_command` at the same time: both start disabled,
+and `start` enables one without tracking the other, so the operator is responsible for
+enabling only the card in use and for restoring the MC with the remote control
+afterwards.
+
 ## Deployment
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
@@ -663,7 +715,7 @@ The container needs host networking, the canonical read-only Core DDS profile, a
 
 ### Verification
 
-Offline tests cover joints, ROS 2 reader startup/profile selection, deployment, Jetson/skeleton and expression contracts. The pre-existing battery suite requires ROS/vendor messages. An earlier integrated image on the Orin reported `state=live`, 22 joints, `transport=ros2`, and live IMU; that predates the current locomotion merge and ROS 2-only refactor, so it is not acceptance evidence for this revision.
+Offline tests cover joints, ROS 2 reader startup/profile selection, deployment, Jetson/skeleton and expression contracts; `test_joint_command.py` covers the 22-joint limits, the cosine ramp's step-cap floor, the confirm gate and the full-frame builder without ROS. The pre-existing battery suite requires ROS/vendor messages. An earlier integrated image on the Orin reported `state=live`, 22 joints, `transport=ros2`, and live IMU; that predates the current locomotion merge and ROS 2-only refactor, so it is not acceptance evidence for this revision.
 
 Not verified yet: elbow-angle accuracy against the physical arm; full-mesh/overlay rendering (Core front-end change, not part of this driver).
 
