@@ -287,9 +287,7 @@ class DualDomainROS2:
         # Domain 0: the tianyi body controller, on 192.168.41.x.
         self.ctx_tianyi = Context()
         rclpy.init(context=self.ctx_tianyi, domain_id=0)
-        # The multithreaded body executor starves Python camera/IMU workers
-        # under mixed sensor load; serial callbacks avoid its GIL contention.
-        self.executor_tianyi = rclpy.executors.SingleThreadedExecutor(context=self.ctx_tianyi)
+        self.executor_tianyi = rclpy.executors.MultiThreadedExecutor(context=self.ctx_tianyi)
 
         # Domain 42: Agent Core, on this same host. `/remote_control/message` carries
         # *commands* and DDS has no addressing, so every ROS_DOMAIN_ID=42 subscriber on

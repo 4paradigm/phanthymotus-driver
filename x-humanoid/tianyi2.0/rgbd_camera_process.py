@@ -69,10 +69,6 @@ class _DummyExecutor:
 
 def _run_child():
     """Child process entrypoint: hosts RgbdCameraPlugin on its own GIL."""
-    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-    os.environ.setdefault("OMP_NUM_THREADS", "1")
-    os.environ.setdefault("MKL_NUM_THREADS", "1")
-
     script_dir = str(Path(__file__).resolve().parent)
     if script_dir not in sys.path:
         sys.path.insert(0, script_dir)

@@ -923,11 +923,7 @@ class StatePlugin:
                 "is_power_on": msg.is_power_on.data,
             }
 
-    _force_last_left = 0.0
-    _force_last_right = 0.0
-
     def _on_force_left(self, msg):
-        self._force_last_left = time.monotonic()
         with self._lock:
             self._force_left = {
                 "fx": msg.wrench.force.x,
@@ -939,7 +935,6 @@ class StatePlugin:
             }
 
     def _on_force_right(self, msg):
-        self._force_last_right = time.monotonic()
         with self._lock:
             self._force_right = {
                 "fx": msg.wrench.force.x,
