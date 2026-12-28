@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Protocol
 
 from estop import EStopPlugin
+from standing_live.arm import ARM_JOINT_CONTROLS, ease
 from leg_odometry import AdamLegOdometry, odom_interface as leg_odom_interface
 from battery_status import BatteryStatusReceiver
 try:
@@ -447,26 +448,6 @@ ROS2_UPPER_BODY_JOINTS = [
     "dof_pos/hand_middle_Right", "dof_pos/hand_index_Right",
     "dof_pos/hand_thumb_1_Right", "dof_pos/hand_thumb_2_Right",
 ]
-
-# Human-facing Adam Pro upper-body controls. Limits come from the vendor's
-# product overview, converted from radians to degrees. The card deliberately
-# uses stable semantic ids rather than leaking ROS topic/joint names.
-ARM_JOINT_CONTROLS = {
-    "left_shoulder_pitch": ("左肩前后摆", "shoulderPitch_Left", -207.0, 117.0),
-    "right_shoulder_pitch": ("右肩前后摆", "shoulderPitch_Right", -207.0, 117.0),
-    "left_shoulder_roll": ("左肩向内/外摆", "shoulderRoll_Left", -36.0, 160.0),
-    "right_shoulder_roll": ("右肩向内/外摆", "shoulderRoll_Right", -160.0, 36.0),
-    "left_shoulder_yaw": ("左上臂旋转", "shoulderYaw_Left", -148.0, 148.0),
-    "right_shoulder_yaw": ("右上臂旋转", "shoulderYaw_Right", -148.0, 148.0),
-    "left_elbow": ("左肘弯曲", "elbow_Left", -143.0, 12.0),
-    "right_elbow": ("右肘弯曲", "elbow_Right", -143.0, 12.0),
-    "left_wrist_yaw": ("左手腕旋转", "wristYaw_Left", -153.0, 153.0),
-    "right_wrist_yaw": ("右手腕旋转", "wristYaw_Right", -153.0, 153.0),
-    "left_wrist_pitch": ("左手腕俯仰", "wristPitch_Left", -55.0, 55.0),
-    "right_wrist_pitch": ("右手腕俯仰", "wristPitch_Right", -55.0, 55.0),
-    "left_wrist_roll": ("左手腕侧摆", "wristRoll_Left", -55.0, 55.0),
-    "right_wrist_roll": ("右手腕侧摆", "wristRoll_Right", -55.0, 55.0),
-}
 
 ARM_POSES = {
     "neutral": ("自然下垂", {}),
@@ -1808,16 +1789,7 @@ class ArmControlPlugin:
                 self._last_error = f"rt/lowstate read failed: {exc}"
                 self._stop_event.wait(0.1)
 
-    @classmethod
-    def _ease(cls, progress: float) -> float:
-        """Quintic (minimum-jerk) easing: zero velocity/acceleration at both ends.
-
-        Unlike a fixed-step rate limiter, this never introduces a velocity
-        corner, so arm motion starts and ends smoothly instead of creeping at
-        max speed and then stopping dead.
-        """
-        u = max(0.0, min(1.0, progress))
-        return u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+    _ease = staticmethod(ease)
 
     def _seed_hold_locked(self, q):
         """Start from one complete LowState, without any previous arm segment."""
@@ -5398,7 +5370,12 @@ class AdamDeviceBundle:
                 self._plugins.append(HeadControlPlugin(arm))
         # Safety checks follow the constructed plugins, independent of tool aliases.
         self._arm = arm
-        if plugins_cfg.get("head_servo", {}).get("enabled", False):
+        if plugins_cfg.get("arm", {}).get("backend") == "standing_mpc":
+            if plugins_cfg["arm"].get("enabled", True):
+                from standing_arm import StandingArm
+                self._plugins.append(StandingArm())
+                print("[adam] arm_control: standing_mpc (exclusive SPPRO)", flush=True)
+        elif plugins_cfg.get("head_servo", {}).get("enabled", False):
             if not standing and arm is None:
                 print(f"[adam] WARNING: {HEAD_SERVO_ARM_REQUIRED}", flush=True)
             if standing:

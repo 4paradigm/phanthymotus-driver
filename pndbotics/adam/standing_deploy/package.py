@@ -29,7 +29,7 @@ def package(out, tag):
         app.writestr("__main__.py", "from standing_live.nuc import main\nmain()\n")
         for file in ("estop.py", "standing_mpc.py"):
             app.write(DRIVER / file, file)
-        for name in ("__init__", "hand_feedback", "link", "motion", "nuc", "transition", "transport"):
+        for name in ("__init__", "arm", "hand_feedback", "link", "motion", "nuc", "transition", "transport"):
             file = f"standing_live/{name}.py"
             app.write(DRIVER / file, file)
     hashes = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(out)}\n"

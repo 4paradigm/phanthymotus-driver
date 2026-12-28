@@ -12,6 +12,8 @@ JETSON = "10.10.20.126"
 NUC = "10.10.20.127"
 
 PORT = 46576
+HEAD_PROTOCOL = "adam-stand/1"
+ARM_PROTOCOL = "adam-stand-arm/1"
 WATCHDOG_NS = 500_000_000
 ZERO = (0., 0.)
 
@@ -44,7 +46,7 @@ def tls(directory, server):
 
 
 class Client:
-    def __init__(self, directory, port=PORT, *, host=NUC, source=JETSON):
+    def __init__(self, directory, port=PORT, *, host=NUC, source=JETSON, protocol=HEAD_PROTOCOL):
         ctx = tls(directory, False)
         raw = socket.create_connection((host, port), .5, (source, 0))
         configure(raw)
@@ -53,7 +55,7 @@ class Client:
         self.seq = 0
         try:
             self.sid = secrets.token_hex(16)
-            hello = dict(protocol="adam-stand/1", sid=self.sid)
+            hello = dict(protocol=protocol, sid=self.sid)
             send(self.sock, hello)
             if read(self.file) != hello:
                 raise ValueError("Standing peer mismatch")
@@ -145,7 +147,7 @@ class Inbox:
                 self.closed.set()
 
 
-def serve(directory, handler, *, port=PORT, host=NUC, source=JETSON):
+def serve(directory, handler, *, port=PORT, host=NUC, source=JETSON, protocol=HEAD_PROTOCOL):
     ctx = tls(directory, True)
     with socket.socket() as server:
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -162,7 +164,7 @@ def serve(directory, handler, *, port=PORT, host=NUC, source=JETSON):
                     configure(raw)
                     with ctx.wrap_socket(raw, server_side=True) as sock, sock.makefile("rb") as file:
                         hello = read(file)
-                        if hello["protocol"] != "adam-stand/1":
+                        if hello["protocol"] != protocol:
                             raise ValueError("wrong service")
                         inbox = Inbox()
                         send(sock, hello)

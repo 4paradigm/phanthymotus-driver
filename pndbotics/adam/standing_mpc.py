@@ -6,9 +6,12 @@ def standing_profile(config):
     backend = config.get("plugins", {}).get("head_servo", {}).get("backend", "lowcmd")
     if backend not in ("lowcmd", "developer_lowcmd", "standing", "standing_mpc"):
         raise ValueError(f"Unknown head_servo.backend={backend!r}, expected developer_lowcmd or standing_mpc")
-    standing = backend in ("standing", "standing_mpc")
+    arm = config.get("plugins", {}).get("arm", {}).get("backend", "developer_lowcmd")
+    if arm not in ("developer_lowcmd", "standing_mpc"):
+        raise ValueError(f"Unknown arm.backend={arm!r}")
+    standing = arm == "standing_mpc" or backend in ("standing", "standing_mpc")
     if standing and config.get("variant") != "pro":
-        raise ValueError("Standing head_servo requires Adam Pro (SPPRO)")
+        raise ValueError("Standing requires Adam Pro (SPPRO)")
     return standing
 
 

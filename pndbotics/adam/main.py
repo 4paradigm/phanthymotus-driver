@@ -56,6 +56,11 @@ def _load_config() -> dict:
         if backend not in ("developer_lowcmd", "standing_mpc"):
             raise ValueError(f"Invalid ADAM_HEAD_BACKEND={backend!r}")
         cfg["plugins"]["head_servo"].update(enabled=True, backend=backend)
+    arm_backend = os.environ.get("ADAM_ARM_BACKEND")
+    if arm_backend is not None:
+        if arm_backend != "standing_mpc":
+            raise ValueError(f"Invalid ADAM_ARM_BACKEND={arm_backend!r}")
+        cfg["plugins"].setdefault("arm", {})["backend"] = arm_backend
     return cfg
 
 

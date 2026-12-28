@@ -9,7 +9,8 @@ from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 
 from .hand_feedback import add_readers, read_hands, require_hand_data
-from .link import ZERO, serve
+from .link import ARM_PROTOCOL, HEAD_PROTOCOL, ZERO, serve
+from .arm import ArmMotion, arm_angles
 from .motion import AXES, PROFILES, Neck, profile
 from .transition import MAX_AGE, Pair, Transition, crossing
 from .transport import (
@@ -84,7 +85,10 @@ def observe(sensors, ros, event):
     return Pair(state, cmd), pac
 
 
-def feedback(state, cmd, pac, now):
+def feedback(state, cmd, pac, now, config=None):
+    if config == "arm":
+        return dict(actual_deg=arm_angles(state["q"], JOINTS), mpc_deg=arm_angles(cmd["q"], JOINTS),
+                    feedback_age_ms=(now-state["received"])*1000, emergency_stop=pac["emergency_stop"])
     return dict(actual_deg=angles([state["q"][IP], state["q"][IY]]),
                 mpc_deg=angles([cmd["q"][IP], cmd["q"][IY]]),
                 feedback_age_ms=(now-state["received"])*1000,
@@ -143,7 +147,7 @@ def ready_session(inbox, sensors, ros, session, config=None):
             if report["stage"] != "candidate":
                 raise ValueError(f"pose changed while waiting for follow: {report}")
             ros.receiver()
-            inbox.status = dict(inbox.status, **feedback(pair.state, pair.cmd, pac, now))
+            inbox.status = dict(inbox.status, **feedback(pair.state, pair.cmd, pac, now, config))
             if msg and msg["op"] == "follow" and msg["grant"] == grant:
                 return gate
         elif now >= deadline:
@@ -159,9 +163,10 @@ def ready_session(inbox, sensors, ros, session, config=None):
                 gate.lock()
                 grant = secrets.token_hex(16)
                 emit("capture", lowstate=pair.state, existing_cmd=pair.cmd, power=pac)
-                preview = Neck((pair.state["q"][IP], pair.state["q"][IY]), config=config)
+                preview = (dict(profile="arm") if config == "arm" else
+                           Neck((pair.state["q"][IP], pair.state["q"][IY]), config=config).settings())
                 inbox.status = dict(phase="ready", grant=grant, writes=0, publishing=False, vendor_event="start",
-                                    **preview.settings(), **feedback(pair.state, pair.cmd, pac, now))
+                                    **preview, **feedback(pair.state, pair.cmd, pac, now, config))
         time.sleep(PERIOD)
 
 
@@ -176,11 +181,12 @@ def track(inbox, sensors, ros, session, gate, config):
         command(inbox)
         stable(*observe(sensors, ros, "connecting"))
 
+    token = inbox.status["grant"] if config == "arm" else None
     inbox.status = dict(phase="aligning")
     ros.connect(session, connecting)
     connected = time.time_ns()
     last = due = time.monotonic()
-    neck = None
+    neck = arm = None
     writes = nonzero_ticks = 0
     while True:
         time.sleep(max(0., due-time.monotonic()))
@@ -197,16 +203,47 @@ def track(inbox, sensors, ros, session, gate, config):
         require_hand_data(pair, gate.anchor)
         preflight(state, cmd, pac, now)
         actual = state["q"][IP], state["q"][IY]
-        if neck is None:
+        if neck is None and arm is None:
             stable(pair, pac)
             if min(state["source_ns"], cmd["source_ns"]) <= connected:
                 continue
             base = aligned(state["q"])
-            neck = Neck(actual, config=config)
-            settings = neck.settings()
+            if config == "arm":
+                arm = ArmMotion(arm_angles(state["q"], JOINTS))
+                settings = dict(profile="arm")
+            else:
+                neck = Neck(actual, config=config)
+                settings = neck.settings()
             emit("baseline", names=JOINTS, state=state, existing_cmd=cmd, **settings)
             preflight(state, cmd, pac, time.monotonic(), entering=True)
         last = now
+        if arm is not None:
+            if msg["op"] != "follow" or msg.get("grant") != token:
+                raise ValueError("invalid arm session grant")
+            measured = arm_angles(state["q"], JOINTS)
+            values = base.copy()
+            # Send the aligned baseline once before consuming the first request.
+            previous_arm = arm.reference, arm.goal
+            if writes:
+                arm.accept(msg["arm"])
+                values.update(arm.step(measured, now, dt))
+            require_session(session)
+            latest = command(inbox)
+            if latest.get("grant") != token or latest["op"] != "follow":
+                raise ValueError("arm session changed before publication")
+            if latest["arm"]["id"] != msg["arm"]["id"]:
+                # Nothing sent this tick. Retarget from the last issued sample.
+                arm.reference, arm.goal = previous_arm
+                continue
+            publish_ns = ros.send(values)
+            writes += 1
+            info = feedback(state, cmd, pac, now, config)
+            info.update(arm.report(measured, info["mpc_deg"]))
+            inbox.status = dict(phase="tracking", profile="arm", writes=writes, publishing=True,
+                                vendor_event="start", **info)
+            emit("sample", stage="arm", lowstate=state, existing_cmd=cmd, power=pac,
+                 reference=values, publish_ns=publish_ns, applied_id=arm.request)
+            continue
         paused = msg["op"] != "follow"
         remaining = msg["until"] - time.monotonic_ns()
         if not writes:
@@ -301,6 +338,7 @@ def run(inbox, sensors, ros, session, config=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tls", required=True)
+    parser.add_argument("--arm", action="store_true", help="arm_control only, no head commands")
     parser.add_argument("--logs", type=Path, default=Path.home()/"adam-standing-logs")
     parser.add_argument("--enable-pitch", action="store_true", help="only after separate pitch validation")
     parser.add_argument("--profile", choices=PROFILES, default="legacy")
@@ -324,16 +362,16 @@ def main():
         path = args.logs / f"standing-{time.time_ns()}.jsonl"
         with ExitStack() as close:
             close.enter_context(redirect_stdout(close.enter_context(path.open("x", buffering=1))))
-            emit("begin", sid=sid, pitch=config.pitch, profile=config.name)
+            emit("begin", sid=sid, pitch=config.pitch, profile="arm" if args.arm else config.name)
             sensors.latest.clear()
             sensors.hands.clear()
             session = Session()
             close.callback(session.close)
             ros = LocalRos()
             close.callback(ros.close)
-            run(inbox, sensors, ros, session, config)
+            run(inbox, sensors, ros, session, "arm" if args.arm else config)
 
     try:
-        serve(args.tls, handle)
+        serve(args.tls, handle, protocol=ARM_PROTOCOL if args.arm else HEAD_PROTOCOL)
     finally:
         sensors.close()
