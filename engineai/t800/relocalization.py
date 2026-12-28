@@ -213,6 +213,14 @@ _WORKER_ERRORS = {
 }
 
 
+def _compact_worker_cloud(points, max_points):
+    """Keep the deterministic feature grid while bounding spawn IPC memory."""
+    xy = _features(points)
+    step = max(1, math.ceil(len(xy) / max_points))
+    xy = xy[::step]
+    return np.column_stack((xy, np.zeros(len(xy), dtype=np.float32)))
+
+
 def register_isolated(
     points, scan, verification, cancelled, deadline, *, subprocess_min_points=5_000
 ):
@@ -224,12 +232,18 @@ def register_isolated(
     if len(points) < subprocess_min_points:
         return register(points, scan, verification, cancelled, deadline)
 
+    # The child uses the same feature extraction, so send compact XYZ clouds
+    # instead of pickling the raw multi-million-point PCD and two live scans.
+    worker_points = _compact_worker_cloud(points, 100_000)
+    worker_scan = _compact_worker_cloud(scan, 3_000)
+    worker_verification = _compact_worker_cloud(verification, 3_000)
+
     ctx = multiprocessing.get_context("spawn")
     parent_conn, child_conn = ctx.Pipe(duplex=False)
     timeout_s = max(0.0, deadline - time.monotonic())
     proc = ctx.Process(
         target=_register_worker,
-        args=(child_conn, points, scan, verification, timeout_s),
+        args=(child_conn, worker_points, worker_scan, worker_verification, timeout_s),
         daemon=True,
     )
     reply = None

@@ -633,11 +633,8 @@ class T800DeviceBundle:
                     interrupt_group is not None
                     and definition["type"] == "actuator"
                     and (tool_name in self._MOTION_OUTPUT_TOOLS or (
-                        tool_name == "controlled_spatial"
-                        and (
-                            action in self._STOP_ACTIONS
-                            or action in definition["inputSchema"].get("x-completion", {}).get("actions", ())
-                        )
+                        action in self._STOP_ACTIONS
+                        or action in definition["inputSchema"].get("x-completion", {}).get("actions", ())
                     ))
                 ):
                     interrupt_actions = {

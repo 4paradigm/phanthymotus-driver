@@ -199,6 +199,27 @@ class SpatialTests(unittest.TestCase):
         self.assertEqual(len(self.s._node.subscriptions), 1)
         self.assertIsNone(self.s.pose_for_map("hall"))
 
+    def test_relocalization_holds_navigation_activity_until_cancelled(self):
+        started = threading.Event()
+        release = threading.Event()
+        results = []
+
+        def capture(*args):
+            started.set()
+            release.wait(2)
+            return self.scan, self.scan
+
+        with patch.object(self.s, "_capture_scans", side_effect=capture):
+            thread = threading.Thread(target=lambda: results.append(self.action("relocalize", {})))
+            thread.start()
+            self.assertTrue(started.wait(2))
+            self.assertTrue(self.s.nav_active())
+            self.assertEqual({"state": "canceling"}, self.action("stop_nav", {}))
+            release.set()
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertIn("error", results[0])
+
     def test_mapping_does_not_apply_odom_twice(self):
         self.action("start_mapping", {"map_name": "other"})
         self.assertIn("error", self.action("relocalize", {}))

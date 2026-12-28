@@ -22,8 +22,8 @@ RUN test -s /usr/share/keyrings/ros2-archive-keyring.gpg || \
         > /etc/apt/sources.list && \
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros2-archive-keyring.gpg] ${ROS_APT_MIRROR} $(. /etc/os-release && echo $UBUNTU_CODENAME) main" \
         > /etc/apt/sources.list.d/ros2.list && \
-    apt-get -o Acquire::Retries=5 update && \
-    apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
         python3-colcon-common-extensions \
         python3-pip \
         ros-humble-rmw-cyclonedds-cpp \

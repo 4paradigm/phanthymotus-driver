@@ -1,4 +1,6 @@
 PyYAML==6.0.3
 lcm==1.5.0
 numpy==2.0.2
+# Global relocalization uses FFT/EDT and cKDTree. A NumPy-only nearest-neighbour
+# fallback would be O(map_points × scan_points) on the supported multi-million-point maps.
 scipy==1.14.1

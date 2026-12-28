@@ -331,6 +331,8 @@ tsched 延迟上限（见 `deploy/service.yml`）。
 
 驱动镜像在 ROS 接口编译通过后安装重定位依赖。若在镜像外运行重定位或相关测试，
 请在 `engineai/t800` 目录执行 `python3 -m pip install -r requirements.txt`。
+其中 `scipy==1.14.1` 用于全局匹配的 FFT、水平面距离变换和 cKDTree。
+纯 NumPy 近邻搜索会在展厅地图的百万级点云上退化为点数乘积复杂度，因此不作为运行时回退。
 
 用 `start_mapping` 开始人工遥控建图，`tag_place` 记录地点，`stop_mapping` 保存
 XYZ 点云和标记。建图和重定位共用 Odin2 的 `cloud/slam` 和 `odometry`。

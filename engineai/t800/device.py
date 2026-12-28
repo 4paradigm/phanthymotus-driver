@@ -7828,7 +7828,12 @@ class ControlledSpatialPlugin:
                 return {"error": "map not localized; call relocalize first"}
         speed = args.get("speed", 0.5)
         if type(speed) not in (float, int) or not self._NAV_SPEED_MIN_M_S <= speed <= self._NAV_SPEED_MAX_M_S:
-            return {"error": "speed must be a number within [0.2, 0.8] m/s"}
+            return {
+                "error": (
+                    "speed must be a number within "
+                    f"[{self._NAV_SPEED_MIN_M_S:g}, {self._NAV_SPEED_MAX_M_S:g}] m/s"
+                )
+            }
         max_vx, _, max_vyaw = self._locomotion.speed_limits()
         effective_speed = min(float(speed), float(max_vx))
         effective_turn = min(self._nav_max_turn_rad_s, float(max_vyaw))
@@ -8006,6 +8011,17 @@ class ControlledSpatialPlugin:
                         }
 
             expiry = min(deadline, stamp + self._pose_fresh_s)
+            remaining = expiry - time.monotonic()
+            if remaining < self._nav_loop_interval_s:
+                if deadline - time.monotonic() <= self._nav_loop_interval_s:
+                    return {
+                        "status": "error",
+                        "error": f"navigation timed out after {self._nav_timeout_s:g}s",
+                    }
+                return {
+                    "status": "error",
+                    "error": "odometry pose is too close to stale for another navigation step",
+                }
             result = self._locomotion.navigation_step({
                 "vx": vx, "vy": vy, "vyaw": vyaw,
                 "duration": self._nav_step_duration_s,
@@ -8052,7 +8068,7 @@ class ControlledSpatialPlugin:
 
     def nav_active(self) -> bool:
         with self._nav_lock:
-            return self._nav_action_id is not None
+            return self._nav_action_id is not None or self._reloc_cancel is not None
 
     def _brake_navigation(self):
         if self._nav_braked:
