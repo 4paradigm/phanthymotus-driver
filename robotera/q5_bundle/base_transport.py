@@ -305,12 +305,7 @@ class BaseTransport:
         if servo is None:
             return False
         pauser = getattr(servo, "pause_for_explicit_command", None)
-        if not callable(pauser):
-            return False
-        try:
-            return bool(pauser(reason, brake=brake))
-        except TypeError:
-            return bool(pauser(reason))
+        return bool(pauser(reason, brake=brake)) if callable(pauser) else False
 
     def start(self) -> bool:
         with self._io_lock:

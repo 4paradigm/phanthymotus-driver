@@ -604,6 +604,34 @@ def test_stop_while_preempted_does_not_cancel_inflight_base_drive():
         card.dispatch("stop", {})
 
 
+def test_pause_and_config_while_preempted_do_not_cancel_inflight_base_drive():
+    """Calling pause or config on a preempted loco_servo must not stop base_drive."""
+    card, client, driver, transport, mono, wall = _make_card(dry_run=False)
+    drive = base_drive.Plugin({}, "q5", executor=None, client=client)
+    try:
+        assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
+        client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == 1)
+
+        res = drive.dispatch("forward", {"speed_mps": 0.2, "duration_s": 5.0})
+        assert res["ok"] is True
+        assert card.dispatch("info", {})["state"] == "paused"
+        stops_after_preempt = driver.stops
+        last_move = driver.moves[-1]
+
+        # on_interrupt_motion -> pause, plus speed_preset/dry_run config edits
+        # while base_drive owns the chassis must never queue a stop.
+        assert card.dispatch("pause", {})["state"] == "paused"
+        assert card.dispatch("config", {"speed_preset": "normal"})["ok"] is True
+        assert card.dispatch("config", {"dry_run": True})["ok"] is True
+        assert driver.stops == stops_after_preempt
+        assert driver.moves[-1] == last_move
+        assert drive.is_moving() is True
+    finally:
+        drive.dispatch("cancel", {})
+        card.dispatch("stop", {})
+
+
 def test_configure_transport_is_independent_of_plugin_order():
     """Bundle-level configure_transport prevents first-caller-wins config drift."""
     cfg = {

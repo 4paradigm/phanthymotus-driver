@@ -43,7 +43,6 @@ AXIS_NAMES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 DOF = 6
 ZERO = (0.0,) * DOF
 
-DEFAULT_INPUT_TOPIC = "/actucore/navi/cmd"
 _TOPIC_RE = re.compile(r"^/[A-Za-z_][A-Za-z0-9_/]*$")
 
 # Speed presets with paired observation-age, watchdog, and subprocess lease limits.
@@ -501,7 +500,6 @@ class Plugin:
             "topic_in": [
                 {
                     "format": "control/velocity",
-                    "default_topic": DEFAULT_INPUT_TOPIC,
                     "desc": "motus.control/1 twist，6 维 [vx,vy,vz,wx,wy,wz]（仅 vx/wz）",
                 }
             ],
@@ -1066,9 +1064,10 @@ class Plugin:
             self._holds += 1
             self._last_applied_values = ZERO
             dry_run = self._dry_run and not force_physical
-            sink = self._sink
 
-        if dry_run:
+        # Never queue a physical stop onto the shared subprocess while
+        # base_drive owns the chassis (e.g. pause/config/stop while preempted).
+        if dry_run or self._transport.base_drive_active():
             with self._lock:
                 self._hardware_moving = False
             return True

@@ -231,12 +231,7 @@ class Plugin:
 
     def _pause_servo(self, reason: str, *, brake: bool = True) -> bool:
         pauser = getattr(self._driver, "pause_servo_for_explicit", None)
-        if not callable(pauser):
-            return False
-        try:
-            return bool(pauser(reason, brake=brake))
-        except TypeError:
-            return bool(pauser(reason))
+        return bool(pauser(reason, brake=brake)) if callable(pauser) else False
 
     def stop(self):
         self._pause_servo("base_drive.stop")
