@@ -1,5 +1,6 @@
 """U1 Pro photos and silent MP4 recordings from the existing RGB streams."""
 
+import io
 import math
 import os
 import shutil
@@ -16,14 +17,10 @@ from common.ffmpeg import ffmpeg_executable
 from common.vendor_runtime import action_schema, tool
 
 FIRST_FRAME_S = 5
-# Real U1 Pro hardware converts 2048x1536 YUYV to 1024x768 JPEG on CPU at ~5 fps.
-# Pacing the encoder at 5 fps avoids duplicating half the frames and cuts ARM64
-# libx264 CPU contention in half, while keeping reported frame counts accurate.
-FPS = 5
-# Measured on U1 Pro 10.120.26.242: CPU YUYV->JPEG runs ~5 fps idle with up to
-# ~0.91 s frame gaps under concurrent libx264 encoding. 2.0 s tolerates that
-# ARM64 jitter (at most 10 held frames at 5 fps) while still aborting promptly
-# on a genuine camera disconnect.
+FPS = 10
+# U1 Pro converts 2048x1536 YUYV to 1024x768 JPEG on CPU (~5 fps idle, with
+# up to ~0.9s frame gaps under concurrent libx264 encoding). Tolerate 2.0s of
+# encode jitter while still aborting promptly on genuine camera disconnects.
 MAX_GAP_S = 2.0
 DEFAULT_DURATION_S = 5
 MAX_DURATION_S = 300
@@ -31,6 +28,21 @@ COMPLETION_GRACE_S = 45  # First-frame wait, encoder flush and ACP delivery.
 MAX_VIDEO_BYTES = 128 * 1024**2
 MIN_FREE_BYTES = 64 * 1024**2
 ARCHIVE_SUBDIR = 'u1_pro'
+
+
+def jpeg_dimensions(data, *, decode=False):
+    """Read baseline/progressive JPEG headers with the existing camera dependency."""
+    from PIL import Image
+
+    if not data.startswith(b'\xff\xd8') or not data.endswith(b'\xff\xd9'):
+        return None
+    try:
+        with Image.open(io.BytesIO(data), formats=('JPEG',)) as image:
+            if decode:
+                image.load()
+            return image.size
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return None
 
 
 class UnsupportedResolution(archive.FrameUnavailable):
@@ -74,11 +86,10 @@ class _Frames:
 
     def frame_info(self):
         running, frame = self.eye.latest_frame()
-        return {'camera': self.camera, 'running': running,
-                'valid': bool(frame and archive.jpeg_dimensions(frame[1])),
+        return {'camera': self.camera, 'running': running, 'valid': bool(frame and jpeg_dimensions(frame[1])),
                 'frame_age_s': round(time.monotonic() - frame[0], 3) if frame else None}
 
-    def take_frame(self):
+    def take_frame(self, *, decode=True):
         deadline = self.requested + FIRST_FRAME_S
         while not self.cancel.is_set() and time.monotonic() < deadline:
             frame = self.latest()
@@ -87,7 +98,7 @@ class _Frames:
                 break
             if frame and frame[0] > self.requested:
                 seen, data = frame
-                self.dimensions = archive.jpeg_dimensions(data)
+                self.dimensions = jpeg_dimensions(data, decode=decode)
                 if self.cancel.is_set() or time.monotonic() >= deadline:
                     break
                 if self.dimensions:
@@ -347,7 +358,8 @@ class VisionCapturePlugin:
                 return archive.error('RECORD_FAILED', f'MP4 大小 {size} 字节超过上限 {limit} 字节')
             # The final hard link shares this inode. Allow channel readers to
             # read a finished clip while keeping the in-progress file private.
-            os.fchmod(tmp.fileno(), 0o644)
+            if hasattr(os, 'fchmod'):
+                os.fchmod(tmp.fileno(), 0o644)
             os.fsync(tmp.fileno())
             archive.publish_file(tmp.name, path)
             session.set_final_output(path)
@@ -362,7 +374,7 @@ class VisionCapturePlugin:
 
 def _encode(session, source, output, limit, executable):
     """Pace JPEG sampling by wall time, with bounded backpressure and no frame queue."""
-    first = source.take_frame()
+    first = source.take_frame(decode=False)
     width, height = source.dimensions
     if width * height > 4096 * 2160 or width % 2 or height % 2:
         raise UnsupportedResolution(f'RGB resolution {width}x{height} requires even dimensions and at most 8847360 pixels')
@@ -396,7 +408,7 @@ def _encode(session, source, output, limit, executable):
                     if not frame or frame[0] <= source.requested or time.monotonic() - frame[0] > MAX_GAP_S:
                         raise archive.FrameUnavailable(f'{source.camera} 录像期间断流')
                     data = frame[1]
-                    if archive.jpeg_dimensions(data) != source.dimensions:
+                    if jpeg_dimensions(data) != source.dimensions:
                         raise archive.FrameUnavailable('RGB resolution changed during recording')
                 try:
                     writer.sendall(data)
