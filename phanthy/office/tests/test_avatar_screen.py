@@ -70,7 +70,7 @@ class AvatarScreenTest(unittest.TestCase):
                     _, self.viewer, hello = self.hub.attach_sse(SID, self.entry.display_token)
                     self.events.append(hello)
                 elif command == "close":
-                    self.close_browser()
+                    self.close_browser(wait=False)
                 while self.viewer is not None and not self.viewer.empty():
                     self.events.append(self.viewer.get_nowait())
 
@@ -79,9 +79,13 @@ class AvatarScreenTest(unittest.TestCase):
         self.addCleanup(thread.join, 3)
         self.addCleanup(stop.set)
 
-    def close_browser(self) -> None:
+    def close_browser(self, *, wait: bool = True) -> None:
+        if wait:
+            # attach_sse marks the screen connected before returning self.viewer.
+            self.wait_for(lambda: self.viewer is not None)
         viewer, self.viewer = self.viewer, None
-        self.hub.detach_sse(self.entry, viewer)
+        if viewer is not None:
+            self.hub.detach_sse(self.entry, viewer)
 
     def wait_for(self, check, seconds: float = 5.0):
         deadline = time.monotonic() + seconds
