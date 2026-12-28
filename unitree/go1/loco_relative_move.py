@@ -35,7 +35,7 @@ from common.relative_motion import (
     save_motion_diagnostics,
     wrap,
 )
-from common.snapshot_archive import acp_notify as _common_acp_notify
+from common.snapshot_archive import CompletionGate, acp_notify as _common_acp_notify
 
 CARD_LOCO_RELATIVE_MOVE = "loco_relative_move"
 
@@ -278,8 +278,7 @@ class LocoRelativeMovePlugin:
 
         self.command_lock = threading.RLock()
         self.handoff_lock = threading.RLock()
-        self._response_lock = threading.Lock()
-        self._response_events: dict[str, threading.Event] = {}
+        self._completion_gate = CompletionGate()
         self.active: dict | None = None
         self.faulted = False
         self.closed = False
@@ -287,10 +286,7 @@ class LocoRelativeMovePlugin:
 
     def response_sent(self, action_id: str) -> None:
         """Release a terminal ACP callback after the MCP caller receives action_id."""
-        with self._response_lock:
-            event = self._response_events.pop(action_id, None)
-        if event is not None:
-            event.set()
+        self._completion_gate.release(action_id)
 
     @property
     def busy(self) -> bool:
@@ -475,12 +471,9 @@ class LocoRelativeMovePlugin:
 
     def _shutdown(self) -> None:
         self.closed = True
-        with self._response_lock:
-            pending_events = list(self._response_events.values())
-            self._response_events.clear()
-        for event in pending_events:
-            event.set()
         job = self.active
+        if job is not None:
+            self._completion_gate.release(job["id"])
         if job is not None or self.faulted:
             self._cancel_and_stop()
         if job is not None:
@@ -573,14 +566,11 @@ class LocoRelativeMovePlugin:
 
             now = self._clock()
             action_id = f"go1_rel_{uuid4().hex[:8]}"
-            response_event = threading.Event()
-            with self._response_lock:
-                self._response_events[action_id] = response_event
+            self._completion_gate.open(action_id)
             job = {
                 "id": action_id,
                 "cancel": threading.Event(),
                 "motion_done": threading.Event(),
-                "response_sent": response_event,
                 "stop_confirmed": False,
                 "deadline": now + self.MAX_MOTION_SECONDS,
                 "initial": initial,
@@ -599,8 +589,7 @@ class LocoRelativeMovePlugin:
                 worker.start()
             except Exception:
                 self.active = None
-                with self._response_lock:
-                    self._response_events.pop(action_id, None)
+                self._completion_gate.close(action_id)
                 raise
 
         return {
@@ -1012,11 +1001,7 @@ class LocoRelativeMovePlugin:
                     self.active = None
                 job["motion_done"].set()
 
-            response_event = job.get("response_sent")
-            if isinstance(response_event, threading.Event):
-                response_event.wait(timeout=5.0)
-            with self._response_lock:
-                self._response_events.pop(job["id"], None)
+            self._completion_gate.wait(job["id"], timeout=5.0)
             self._notify(job["id"], status, summary, tool=self.PREFIX)
 
 

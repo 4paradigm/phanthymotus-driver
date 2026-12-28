@@ -32,7 +32,7 @@ COPY unitree_legged_sdk /opt/unitree_legged_sdk
 RUN cd /opt/unitree_legged_sdk && mkdir -p build && cd build && \
     cmake -DPYTHON_BUILD=ON .. && make -j"$(nproc)" && \
     find /opt/unitree_legged_sdk/lib/python -name 'robot_interface*.so' -exec cp -v {} /work/ \; && \
-    cd /work && python3 -c 'from robot_interface import UDP; assert callable(UDP.received_packet_count)'
+    cd /work && python3 -c 'from robot_interface import UDP; assert callable(UDP.received_packet_count) and hasattr(UDP, "udpState")'
 
 COPY common/ /work/common/
 COPY main.py           /work/main.py

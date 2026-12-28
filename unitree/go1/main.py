@@ -84,6 +84,7 @@ class Go1Bundle:
 
     def __init__(self, cfg, namespace, executor, client):
         self._plugins = []
+        self.plugins = self._plugins
         self._relative_move_plugin = None
         self._base_peers = []
         pc = cfg.get("plugins", {}) or {}
@@ -281,16 +282,9 @@ class Go1Bundle:
         return None
 
     def action_response_sent(self, action_id):
-        """Tell asynchronous cards their action_id is now visible to the MCP caller."""
-        if not action_id:
-            return
-        for p in self._plugins:
-            cb = getattr(p, "response_sent", None)
-            if cb is not None:
-                try:
-                    cb(action_id)
-                except Exception as e:
-                    print(f"[bundle] response_sent({action_id}) failed: {e}", flush=True)
+        """Delegate to the shared DriverBundle.action_response_sent helper."""
+        from common.vendor_runtime import DriverBundle
+        DriverBundle.action_response_sent(self, action_id)
 
 
 _bundle = None

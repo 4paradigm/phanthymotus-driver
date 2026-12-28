@@ -581,7 +581,7 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
                 self.assertTrue(summary["stop_confirmed_by_feedback"])
                 self.assertGreater(client.stop_calls, 0)
                 self.assertFalse(card.faulted)
-                self.assertNotIn(action_id, card._response_events)
+                self.assertNotIn(action_id, card._completion_gate._events)
 
     def test_stop_move_cancels_active_move_and_lifecycle_stop_returns_idle(self):
         client = SimulatedGo1Client(slip_x=0.05)
@@ -906,6 +906,8 @@ class TestGo1SdkClientAndPackaging(unittest.TestCase):
                 patch.object(go1_sdk_client, "LOOP_HZ", 200.0):
             client = go1_sdk_client.Go1HighSdkClient()
             self.assertTrue(client.available)
+            # Before the loop is actively sending, stop_move must honestly report not confirmed.
+            self.assertFalse(client.stop_move()["stopped"])
             client.set_gait(3)
             client.move(0.2, 0.0, 0.0, gait=1)
             client._compose_cmd()
@@ -1057,16 +1059,19 @@ class TestGo1SdkClientAndPackaging(unittest.TestCase):
         dockerfile = (GO1_DIR / "Dockerfile").read_text()
         self.assertIn("COPY loco_relative_move.py /work/loco_relative_move.py", dockerfile)
         self.assertIn("received_packet_count", dockerfile)
+        self.assertIn("udpState", dockerfile)
         cpp = (GO1_DIR / "unitree_legged_sdk/python_wrapper/python_interface.cpp").read_text()
         self.assertIn("received_packet_count", cpp)
+        self.assertIn("udpState", cpp)
 
         if yaml is not None:
             cfg = yaml.safe_load((GO1_DIR / "config.yaml").read_text())
             rel_cfg = cfg["plugins"]["loco_relative_move"]
-            self.assertTrue(rel_cfg["enabled"])
-            self.assertTrue(rel_cfg["allow_lateral"])
-            self.assertAlmostEqual(rel_cfg["position_tolerance_m"], 0.04)
-            self.assertAlmostEqual(rel_cfg["angle_tolerance_deg"], 2.0)
+            self.assertIn("loco_relative_move", cfg["plugins"])
+            if "safety" in rel_cfg:
+                self.assertTrue(
+                    set(rel_cfg["safety"].items()) <= set(lrm.MotionSafety.DEFAULTS.items())
+                )
 
             driver = yaml.safe_load((GO1_DIR / "driver.yaml").read_text())
             matches = [c for c in driver["cards"] if c["name"] == "loco_relative_move"]

@@ -189,6 +189,7 @@ class Go1HighSdkClient:
         self._thread = None
         self._snapshot: dict = {}
         self._snapshot_received_at = 0.0
+        self._last_send_ok_at = 0.0
         self._recv_seq = 0
         self._reconnect_fail_logged = False
         # 控制目标（move()/stop_move() 写，_loop 读并合成 HighCmd）；None=只发 idle 心跳。
@@ -294,6 +295,7 @@ class Go1HighSdkClient:
                 self._udp.SetSend(self._cmd)
                 send_result = self._udp.Send()
                 if send_result < 0:
+                    self._last_send_ok_at = 0.0
                     self._bump("send_error")
                     consecutive_send_errors += 1
                     now = time.monotonic()
@@ -309,6 +311,7 @@ class Go1HighSdkClient:
                         )
                         self._reconnect_udp()
                 else:
+                    self._last_send_ok_at = time.monotonic()
                     self._bump("send_count")
                     consecutive_send_errors = 0
                 self._set_diag(
@@ -425,11 +428,19 @@ class Go1HighSdkClient:
         return {"vx": vx, "vy": vy, "vyaw": vyaw, "gait": g}
 
     def stop_move(self):
-        """清除速度目标 → 下一循环回 idle(mode=0) 停下站稳。"""
+        """清除速度目标 → 下一循环回 idle(mode=0) 停下站稳；传输不可用时如实报告未确认。"""
         with self._lock:
             self._move_cmd = None
             self._move_deadline = 0.0
             self._posture = None
+        sending = (
+            self._running
+            and self._udp is not None
+            and self._last_send_ok_at > 0.0
+            and (time.monotonic() - self._last_send_ok_at) <= SNAPSHOT_STALE_S
+        )
+        if not sending:
+            return {"stopped": False, "error": "UDP transport is not sending"}
         return {"stopped": True}
 
     def set_posture(self, mode, euler=(0.0, 0.0, 0.0), body_height=0.0,
