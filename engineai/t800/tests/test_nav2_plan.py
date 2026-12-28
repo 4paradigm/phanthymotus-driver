@@ -34,6 +34,7 @@ class PlanTests(unittest.TestCase):
     def setUp(self):
         self.spatial = device.ControlledSpatialPlugin.__new__(device.ControlledSpatialPlugin)
         self.node = self.spatial._node = Mock()
+        self.spatial._nav2_plan_enabled = True
         self.args = dict(start_x=0., start_y=0., start_yaw=0., x=2., y=0.,
                          yaw=math.pi, footprint_radius_m=.35)
         self.map = costmap()
@@ -52,6 +53,13 @@ class PlanTests(unittest.TestCase):
         ctx = patch.dict(sys.modules, modules)
         ctx.start()
         self.addCleanup(ctx.stop)
+
+    def test_plan_path_fails_fast_when_external_nav2_is_not_enabled(self):
+        self.spatial._nav2_plan_enabled = False
+        result = self.spatial.dispatch("plan_path", self.args)
+        self.assertEqual("failed", result["state"])
+        self.assertIn("disabled", result["error"])
+        self.node.create_client.assert_not_called()
 
     def plan(self, **kwargs):
         result = self.spatial.dispatch("plan_path", {**self.args, **kwargs})

@@ -7077,7 +7077,8 @@ class ControlledSpatialPlugin:
     _NAV_K_YAW = 1.0                      # 保守初估 P 增益 (s^-1)：待真机原地转向阻尼标定
     _NAV_TURN_THRESHOLD_RAD = 0.5         # 保守初估 (~28.6°)：偏航过大时先原地转向对准
     _NAV_ARRIVAL_HYSTERESIS_STEPS = 2     # 设计约束：至少 2 帧递增时间戳观测均达标，防单帧抖动误判
-    _NAV_STALL_MOVE_EPSILON = 0.05        # 保守初估 (0.05m / 0.05rad)：判定“确有移动”的进度阈值
+    _NAV_STALL_DISTANCE_EPSILON_M = 0.05 # 保守初估：5cm 平移进度阈值，待真机标定
+    _NAV_STALL_YAW_EPSILON_RAD = 0.05    # 保守初估：约2.9°转向进度阈值，待真机标定
     _NAV_STEP_LEASE_MAX_S = 3.0           # 保守初估：单步看门狗租约上限，失联最迟 3s 内自动归零
     _VOXEL_PACK_LIMIT = 1 << 20           # 3×21-bit 打包进非负 int64，0.05m 下覆盖约 ±52 km
     _VOXEL_KEY_MERGE_BATCH = 20_000       # 增量体素 set 攒满后归并到排序 int64 主数组
@@ -7113,8 +7114,15 @@ class ControlledSpatialPlugin:
         self._nav_step_duration_s = float(plugin_config.get("nav_step_duration_s", 0.5))  # 保守初估：单步看门狗租约
         self._nav_loop_interval_s = float(plugin_config.get("nav_loop_interval_s", 0.05))  # 保守初估：20Hz 闭环刷新
         self._nav_stall_timeout_s = float(plugin_config.get("nav_stall_timeout_s", 5.0))  # 保守初估：无避障防顶撞停机
+        self._nav_stall_distance_epsilon_m = float(
+            plugin_config.get("nav_stall_distance_epsilon_m", self._NAV_STALL_DISTANCE_EPSILON_M)
+        )
+        self._nav_stall_yaw_epsilon_rad = float(
+            plugin_config.get("nav_stall_yaw_epsilon_rad", self._NAV_STALL_YAW_EPSILON_RAD)
+        )
         self._nav_min_speed_m_s = float(plugin_config.get("nav_min_speed_m_s", 0.15))  # 保守初估：克服起步死区
         self._pose_fresh_s = float(plugin_config.get("nav_pose_fresh_s", 1.0))  # 沿用 ros.source_timeout_sec=1.0
+        self._nav2_plan_enabled = bool(plugin_config.get("nav2_plan_enabled", False))
         for name, value, bound in (
             ("navigation_timeout_s", self._nav_timeout_s, 3600),
             ("nav_arrival_radius_m", self._nav_arrival_radius_m, 5.0),
@@ -7123,6 +7131,8 @@ class ControlledSpatialPlugin:
             ("nav_step_duration_s", self._nav_step_duration_s, self._NAV_STEP_LEASE_MAX_S),
             ("nav_loop_interval_s", self._nav_loop_interval_s, 1.0),
             ("nav_stall_timeout_s", self._nav_stall_timeout_s, 3600),
+            ("nav_stall_distance_epsilon_m", self._nav_stall_distance_epsilon_m, 5.0),
+            ("nav_stall_yaw_epsilon_rad", self._nav_stall_yaw_epsilon_rad, math.pi),
             ("nav_min_speed_m_s", self._nav_min_speed_m_s, 2.0),
             ("nav_pose_fresh_s", self._pose_fresh_s, 10.0),
         ):
@@ -7167,11 +7177,6 @@ class ControlledSpatialPlugin:
         self._nav_label: str | None = None
         self._last_navigation: dict | None = None
         self._pose_ts = 0.0  # monotonic stamp，导航用位姿新鲜度判定
-        # Optional C-stage Nav2 adapter. It is injected by the offline/ROS
-        # integration harness and remains disabled for the existing vendor
-        # odometry navigation path unless explicitly installed.
-        self._guide_adapter = None
-
         # 启动时从 DB 恢复上次的 active_map（持久化）
         if self._db.get_state("map_status") == "mapping":
             self._db.set_state("map_status", "idle")  # No capture survives a driver restart.
@@ -7195,8 +7200,7 @@ class ControlledSpatialPlugin:
         )
 
     def get_tool(self) -> dict:
-        schema = action_schema(
-            {
+        actions = {
                 "start_mapping": (["map_name", "overwrite"], "开始建图，用遥控器或 loco 控制机器人行走。若同名地图已存在需 overwrite=true 才允许覆盖"),
                 "stop_mapping": ([], "停止建图，体素下采样后保存 .pcd 地图和本次标记"),
                 "cancel_mapping": ([], "取消建图，丢弃本次点云和标记"),
@@ -7208,21 +7212,24 @@ class ControlledSpatialPlugin:
                 "list_tags": ([], "列出当前活动地图的所有标记，含相对机器人的距离和方位"),
                 "load_map": (["map_name"], "加载已有地图，导航前须执行 relocalize"),
                 "relocalize": ([], "保持静止，用 Odin2 实时点云在活动地图中全局重定位，无需初始位姿，返回地图位姿和匹配质量"),
-                "plan_path": (["start_x", "start_y", "start_yaw", "x", "y", "yaw", "footprint_radius_m", "gait_margin_m", "costmap_version"],
-                              "只在外部 Nav2 的 map 代价地图规划 P0 到 P1，返回路径与净空，不发送运动指令"),
-                "navigate_to_tag": (["tag_name", "speed"], "导航到指定语义标记，异步执行，到达后经 ACP 回调完成（Nav2 适配器或里程计闭环）"),
-                "navigate_to_pose": (["x", "y", "yaw", "speed"], "导航到活动地图坐标，异步执行，到达后经 ACP 回调完成（Nav2 适配器或里程计闭环）"),
+                "navigate_to_tag": (["tag_name", "speed"], "导航到指定语义标记，异步执行，到达后经 ACP 回调完成"),
+                "navigate_to_pose": (["x", "y", "yaw", "speed"], "导航到活动地图坐标，异步执行，到达后经 ACP 回调完成"),
                 "stop_nav": ([], "取消当前导航或重定位"),
                 "get_pose": ([], "查询活动地图位姿，无活动地图时返回里程计位姿"),
-            },
+        }
+        if self._nav2_plan_enabled:
+            actions["plan_path"] = (
+                ["start_x", "start_y", "start_yaw", "x", "y", "yaw", "footprint_radius_m", "gait_margin_m", "costmap_version"],
+                "只在已由外部部署并接线的 Nav2 map 代价地图规划 P0 到 P1，返回路径与净空，不发送运动指令",
+            )
+        schema = action_schema(
+            actions,
             {
                 "map_name": {"type": "string", "description": "地图名称"},
                 "overwrite": {"type": "boolean", "description": "地图已存在时是否覆盖（默认 false，防止误操作覆盖已有地图）", "default": False},
                 "name": {"type": "string", "description": "标记名称"},
                 "description": {"type": "string", "description": "标记描述（可选）"},
                 "tag_name": {"type": "string", "description": "导航目标标记名称（需与 tag_place 名称完全一致）"},
-                "map_id": {"type": "string", "description": "可选，Nav2 适配器要求的地图 ID"},
-                "map_version": {"type": "string", "description": "可选，Nav2 适配器要求的地图版本"},
                 "start_x": {"type": "number", "description": "Nav2 map 起点 X，米"},
                 "start_y": {"type": "number", "description": "Nav2 map 起点 Y，米"},
                 "start_yaw": {"type": "number", "description": "起点朝向，rad"},
@@ -7256,8 +7263,8 @@ class ControlledSpatialPlugin:
                 "T800 人工控制建图、语义标记与里程计导航卡片（与 unitree/g1 controlled_spatial 对齐）。"
                 "人工遥控行走时按 Odin2 里程计位姿累积点云，生成并保存 .pcd 地图。"
                 "支持开始/停止/取消建图、状态查询、地图管理、语义标记（tag）管理、已保存地图加载和全局重定位，"
-                "可通过 plan_path 在外部 Nav2 地图只规划，不执行路径。"
-                "以及基于里程计闭环的 navigate_to_tag / navigate_to_pose 导航（无避障，需空旷场地）。"
+                + ("可通过 plan_path 在已接线的外部 Nav2 地图只规划，不执行路径。" if self._nav2_plan_enabled else "")
+                + "以及基于里程计闭环的 navigate_to_tag / navigate_to_pose 导航（无避障，需空旷场地）。"
             ),
             "inputSchema": schema,
         }
@@ -7286,22 +7293,9 @@ class ControlledSpatialPlugin:
         self._db.close()
 
     def dispatch(self, action: str, args: dict) -> dict:
-        guide_adapter = getattr(self, "_guide_adapter", None)
-        if guide_adapter is not None and action in ("navigate_to_tag", "navigate_to_pose", "stop_nav", "get_pose"):
-            if action == "navigate_to_tag":
-                return guide_adapter.navigate_to_tag(
-                    args.get("tag_name", ""), args.get("action_id"),
-                    args.get("map_id"), args.get("map_version"),
-                )
-            if action == "navigate_to_pose":
-                return guide_adapter.navigate_to_pose(
-                    args.get("x"), args.get("y"), args.get("yaw"), args.get("action_id"),
-                    args.get("map_id"), args.get("map_version"),
-                )
-            if action == "stop_nav":
-                return guide_adapter.stop_nav(args.get("action_id"), args.get("goal_uuid"))
-            return guide_adapter.get_pose(self._get_pose_tuple)
         if action == "plan_path":
+            if not self._nav2_plan_enabled:
+                return {"state": "failed", "error": "Nav2 planning is disabled; deploy and enable an external Nav2 stack first"}
             from nav2_plan import plan_path
             return plan_path(self._node, args)
         if action == "relocalize":
@@ -7315,27 +7309,6 @@ class ControlledSpatialPlugin:
                     return {"error": "stop navigation before changing the active map"}
                 return self._dispatch_spatial(action, args)
         return self._dispatch_spatial(action, args)
-
-    def install_guide_adapter(self, adapter) -> None:
-        """Install the C-stage adapter before accepting guide actions.
-
-        Injection keeps the normal T800 vendor navigation behavior unchanged
-        and gives the ROS2 simulator one explicit control boundary to test.
-        """
-        if adapter is None or not all(hasattr(adapter, name) for name in
-                                     ("navigate_to_tag", "navigate_to_pose", "stop_nav", "get_pose")):
-            raise TypeError("guide adapter must provide navigate_to_tag, navigate_to_pose, stop_nav and get_pose")
-        with self._nav_lock:
-            if self.nav_active():
-                raise RuntimeError("stop navigation before installing guide adapter")
-            self._guide_adapter = adapter
-
-    def _get_pose_tuple(self):
-        result = self._get_pose_action()
-        if "error" in result:
-            raise RuntimeError(result["error"])
-        pose = result.get("pose") or {}
-        return pose["x"], pose["y"], pose["yaw"]
 
     def _dispatch_spatial(self, action, args):
         if action in ("start",):
@@ -8030,11 +8003,12 @@ class ControlledSpatialPlugin:
                     stall_pose = pose
                     stall_since = now
                 else:
-                    moved = max(
-                        math.hypot(pose["x"] - stall_pose["x"], pose["y"] - stall_pose["y"]),
-                        abs(self._wrap_angle(pose["yaw"] - stall_pose["yaw"])),
+                    distance_m = math.hypot(
+                        pose["x"] - stall_pose["x"], pose["y"] - stall_pose["y"]
                     )
-                    if moved > self._NAV_STALL_MOVE_EPSILON:
+                    yaw_delta_rad = abs(self._wrap_angle(pose["yaw"] - stall_pose["yaw"]))
+                    if (distance_m > self._nav_stall_distance_epsilon_m or
+                            yaw_delta_rad > self._nav_stall_yaw_epsilon_rad):
                         stall_pose = pose
                         stall_since = now
                     elif now - stall_since > self._nav_stall_timeout_s:

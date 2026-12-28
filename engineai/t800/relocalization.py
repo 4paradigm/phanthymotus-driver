@@ -187,6 +187,8 @@ def register(points, scan, verification, cancelled, deadline):
 
 def _register_worker(conn, points, scan, verification, timeout_s):
     """Run global registration in a fresh process to avoid GIL contention with ROS callbacks."""
+    from common import logsafe
+    logsafe.install(check_fd=False)
     try:
         result = register(
             points,

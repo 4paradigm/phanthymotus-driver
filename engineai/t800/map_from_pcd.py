@@ -1,28 +1,9 @@
 """Convert a T800 XYZ PCD into a conservative Nav2 2-D occupancy map."""
 from __future__ import annotations
-import argparse, math, struct
+import argparse
 from pathlib import Path
 import numpy as np
-
-def read_pcd(path):
-    with open(path, 'rb') as f:
-        header, raw = {}, []
-        while True:
-            line=f.readline()
-            if not line: raise ValueError('PCD header ended before DATA')
-            text=line.decode('ascii').strip()
-            if text:
-                parts=text.split(); header[parts[0]]=parts[1:]
-            if text.startswith('DATA '): break
-        count=int(header['POINTS'][0]); fields=header.get('FIELDS', [])
-        if fields[:3] != ['x','y','z']: raise ValueError('PCD must contain x y z first')
-        if header['DATA']==['ascii']:
-            points=np.loadtxt(f,dtype=np.float32,ndmin=2,max_rows=count)
-        elif header['DATA']==['binary']:
-            points=np.frombuffer(f.read(),dtype='<f4',count=count*len(fields)).reshape(count,len(fields))[:,:3]
-        else: raise ValueError('only ASCII and binary PCD are supported')
-    if points.shape != (count,3) or not np.isfinite(points).all(): raise ValueError('invalid PCD points')
-    return points
+from relocalization import read_pcd
 
 def convert(points, resolution=.05, z_min=-2., z_max=1.5, margin=.5):
     if resolution <= 0 or z_min >= z_max: raise ValueError('invalid map parameters')
