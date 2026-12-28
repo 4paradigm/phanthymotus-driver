@@ -1264,6 +1264,16 @@ def test_loco_preferences_do_not_pause_the_servo():
     assert servo.reasons == []
 
 
+def test_switch_joystick_pauses_the_servo_before_handing_off():
+    proxy = FakeProxy()
+    proxy.SwitchJoystick = lambda flag: 0
+    plugin = _device_loco()({}, "go2", None, proxy)
+    servo = FakeServo()
+    plugin.attach_servo(servo)
+    assert plugin.dispatch("switch_joystick", {"flag": True}) == {"ret": 0, "flag": True}
+    assert servo.reasons == ["loco.switch_joystick"]
+
+
 def test_loco_info_and_unknown_do_not_pause_or_claim_the_servo():
     plugin = _device_loco()({}, "go2", None, FakeProxy())
     servo = FakeServo()
@@ -1297,7 +1307,7 @@ def test_every_loco_dispatch_action_is_classified():
         for tool in cls({}, "go2", None, FakeProxy()).get_tools()
         for action in tool["inputSchema"]["properties"]["action"]["enum"]
     }
-    non_motion = {"speed_level", "switch_joystick", "auto_recovery_set", "auto_recovery_get"}
+    non_motion = {"speed_level", "auto_recovery_set", "auto_recovery_get"}
     assert actions == schema_actions == cls._MOTION_ACTIONS | non_motion
     assert cls._MOTION_ACTIONS.isdisjoint(non_motion)
 

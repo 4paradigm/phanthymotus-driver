@@ -600,14 +600,15 @@ class LocoPlugin:
     """Go2 locomotion control via SportClient RPC — exposes 4 tools."""
     PREFIX = "loco"
 
-    # Actions below actually command the chassis and pause loco_servo first.
+    # Actions below actually command the chassis (or hand it to the native
+    # joystick) and pause loco_servo first.
     _MOTION_ACTIONS = {
         "move", "stop_move", "balance_stand", "stand_up", "stand_down",
-        "recovery_stand", "damp", "euler", "free_walk", "free_bound",
-        "free_jump", "free_avoid", "classic_walk", "walk_upright",
-        "cross_step", "trot_run", "static_walk", "economic_gait",
-        "switch_avoid_mode", "hello", "stretch", "content", "heart",
-        "scrape", "sit", "rise_sit", "pose", "dance1", "dance2",
+        "recovery_stand", "damp", "euler", "switch_joystick", "free_walk",
+        "free_bound", "free_jump", "free_avoid", "classic_walk",
+        "walk_upright", "cross_step", "trot_run", "static_walk",
+        "economic_gait", "switch_avoid_mode", "hello", "stretch", "content",
+        "heart", "scrape", "sit", "rise_sit", "pose", "dance1", "dance2",
         "front_flip", "back_flip", "left_flip", "front_jump",
         "front_pounce", "hand_stand",
     }
