@@ -214,7 +214,7 @@ class ReplayTest(unittest.TestCase):
                 result = self.owner.dispatch("finish", {})
                 self.assertEqual(result["state"], "ready")
                 self.assertEqual(self.play()["state"], "playing")
-                self.owner.dispatch("stop", {})
+                self.owner.stop()
 
     def test_stale(self):
         self.play()
@@ -448,7 +448,7 @@ class ReplayTest(unittest.TestCase):
 
     def test_stop_during_hold_is_immediate(self):
         self.enter_hold()
-        self.owner.dispatch("stop", {})
+        self.owner.stop()
         self.advance(10)
         self.assertEqual(len(self.commands), 1)
         self.assertEqual(self.replay.state, "stopped")
@@ -1012,7 +1012,7 @@ class ReplayCompletionTest(unittest.TestCase):
         reply = card.dispatch("play", {"confirm": True})
         card.response_sent(reply["action_id"])
         self.assertTrue(link.info_seen.wait(1))
-        card.dispatch("stop", {})
+        card.stop()
         self.wait(done)
         args = events[0][0]
         self.assertEqual(args[1], "cancelled")
@@ -1057,7 +1057,7 @@ class ReplayCompletionTest(unittest.TestCase):
         self.assertEqual(result["error"], "play_unconfirmed")
         self.assertEqual(result["stop_state"], "unknown")
         self.assertEqual(card.dispatch("capture", {})["error"], "replay_action_pending")
-        self.assertEqual(card.dispatch("stop", {})["state"], "idle")
+        self.assertEqual(card.stop()["state"], "idle")
         self.assertEqual(card.dispatch("capture", {})["state"], "capturing")
         self.assertEqual([c.args[1][0] for c in link.request.call_args_list],
                          ["play", "stop", "stop", "capture"])
@@ -1075,10 +1075,10 @@ class ReplayCompletionTest(unittest.TestCase):
         card.response_sent(reply["action_id"])
         self.wait(done)
         self.assertEqual(events[0][0][2]["error"], "completion_timeout")
-        self.assertEqual(card.dispatch("stop", {})["state"], "unknown")
+        self.assertEqual(card.stop()["state"], "unknown")
         self.assertEqual(card.dispatch("play", {"confirm": True})["error"], "replay_action_pending")
         link.request = original
-        self.assertEqual(card.dispatch("stop", {})["state"], "idle")
+        self.assertEqual(card.stop()["state"], "idle")
         self.assertEqual(card.dispatch("capture", {})["state"], "ready")
         self.assertEqual(len(events), 1)
 

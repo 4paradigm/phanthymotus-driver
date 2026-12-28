@@ -66,9 +66,6 @@ class ReplayController:
         with self._lock:
             return self._active is not None and self._active.timed_out
 
-    def start(self):
-        return {'state': 'ready'}
-
     def _request_stop(self):
         try:
             result = self.link.request('replay', ('stop', {}), 1)
@@ -119,10 +116,6 @@ class ReplayController:
                 'message': '无法确认回放是否结束；请在现场确认机身状态，不要假定已经停止或到位。'}
 
     def dispatch(self, action, args, *, prefix=None):
-        if action == 'start':
-            return self.start()
-        if action == 'stop':
-            return self.stop()
         if action not in ('capture', 'finish', 'play', 'info', 'list_clips', 'delete_clip'):
             return {'error': 'unknown_action'}
         if action == 'play':
@@ -161,17 +154,16 @@ class ReplayController:
                     if self._stops or (self._active and self._active.pending):
                         return self._pending()
                 return self.link.request('replay', (action, args), 1)
-        if action in ('info', 'list_clips'):
-            try:
-                result = self.link.request('replay', (action, args), 1)
-            except Exception:
-                return {'state': 'busy', 'error': 'replay_status_busy', 'execution_confirmed': False,
-                        'message': '回放状态查询暂忙，请稍后重试。'}
-            if not isinstance(result, dict):
-                return {'state': 'busy', 'error': 'replay_status_busy', 'execution_confirmed': False,
-                        'message': '回放状态返回无效，请稍后重试。'}
-            return result
-        return self.link.request('replay', (action, args), 1)
+        # Only read-only actions ('info', 'list_clips') reach here.
+        try:
+            result = self.link.request('replay', (action, args), 1)
+        except Exception:
+            return {'state': 'busy', 'error': 'replay_status_busy', 'execution_confirmed': False,
+                    'message': '回放状态查询暂忙，请稍后重试。'}
+        if not isinstance(result, dict):
+            return {'state': 'busy', 'error': 'replay_status_busy', 'execution_confirmed': False,
+                    'message': '回放状态返回无效，请稍后重试。'}
+        return result
 
     def response_sent(self, action_id):
         """Start reporting only once Core has received the original action ID."""
