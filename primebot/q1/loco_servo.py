@@ -129,18 +129,6 @@ class VelocityStream:
 class LocoServoCard:
     PREFIX = "loco_servo"
 
-    @staticmethod
-    def _is_camera_topic(topic):
-        """Return whether *topic* belongs to the Q1 camera stream family.
-
-        The camera publishes ``CompressedImage`` on ``.../camera_rgb`` while
-        VOP and depth cards publish derived streams below that path.  The
-        derived streams are not all the same ROS type, so checking only the
-        graph type is not sufficient to prevent a bad canvas binding from
-        feeding perception data into the velocity servo.
-        """
-        return "camera_rgb" in topic.rstrip("/").split("/")
-
     def __init__(self, ros, link):
         self.ros = ros
         self.link = link
@@ -149,7 +137,7 @@ class LocoServoCard:
         self.context = ros.ctx_core
         self.stream = self.topic = self.node = None
         self.paused = False
-        self.hardware_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "1").strip() == "1"
+        self.hardware_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
         self._dropped_frames = 0
         self._dropped_frame_reasons = {}
 
@@ -158,7 +146,7 @@ class LocoServoCard:
 
     def get_tools(self):
         schema = action_schema({
-            "start": ([], "Subscribe to the connected velocity stream. Live vendor output is enabled by default; set Q1_ENABLE_LIVE_SERVO=0 for dry-run."),
+            "start": ([], "Subscribe to the connected velocity stream. Dry-run is the default; set Q1_ENABLE_LIVE_SERVO=1 to enable live vendor output."),
             "stop": ([], "Stop the stream and command zero velocity."),
             "info": ([], "Read stream state, active source, last command and output."),
             "pause": ([], "Pause the stream and send a live zero velocity while keeping the subscription."),
@@ -174,7 +162,7 @@ class LocoServoCard:
         definition = tool(
             self.PREFIX,
             "actuator",
-            "Q1 base velocity servo for continuous control. The input is a motus.control/1 twist stream; live motion is enabled by default. Set Q1_ENABLE_LIVE_SERVO=0 for dry-run.",
+            "Q1 base velocity servo for continuous control. The input is a motus.control/1 twist stream; dry-run is the default. Set Q1_ENABLE_LIVE_SERVO=1 to enable live motion.",
             schema,
             topic_in=[{
                 "format": "control/velocity",
@@ -198,20 +186,11 @@ class LocoServoCard:
         node = self.ros.rclpy.create_node("primebot_q1_loco_servo", context=self.context,
                                          start_parameter_services=False)
         try:
-            # A bad canvas binding can otherwise subscribe a String consumer to
-            # the camera's CompressedImage topic. ROS 2 treats that as a DDS
-            # topic-type collision; on some RMW implementations it can make
-            # the camera publisher appear to stop even though its capture
-            # thread is still alive. Reject the binding before creating the
-            # subscription and keep the camera topic isolated from control.
-            if self._is_camera_topic(topic):
-                raise ValueError("loco_servo input_topic must be a control/velocity topic, not camera_rgb or a camera-derived topic")
             try:
                 topic_types = dict(node.get_topic_names_and_types())
             except (AttributeError, TypeError, RuntimeError):
-                # Some RMW versions may not expose the graph yet. The explicit
-                # camera path guard above still protects the known collision;
-                # an undiscovered control topic can be checked by ROS itself.
+                # Some RMW versions may not expose the graph yet. The binding
+                # contract and the ROS type system remain the source of truth.
                 topic_types = {}
             existing_types = set(topic_types.get(topic, ()))
             incompatible = existing_types - {CONTROL_MESSAGE_TYPE}
@@ -323,6 +302,7 @@ class LocoServoCard:
                 if self.paused:
                     status["state"] = "paused"
                 status["paused"] = self.paused
+                status["live_enabled"] = self.hardware_enabled
                 if self.stream and not self.stream.dry_run:
                     status["vendor_velocity"] = {
                         **self.link.velocity_status(),

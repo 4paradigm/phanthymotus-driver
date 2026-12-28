@@ -110,19 +110,15 @@ Add **Actuator → `loco_servo`** from the PrimeBot Q1 Explorer Bundle on port
 `15748`. Connect a `control/velocity` producer such as `navi`, or supply an
 absolute `input_topic` on the Core DDS domain. The card expects `motus.control/1`
 `twist` frames. It validates source priority, sequence, observation freshness,
-command TTL, and slew. After arbitration, the shared `ControlSink` step-clamps admitted values,
-then applies the radial norm check to the clamped vector. A command is rejected only
-when that applied vector still exceeds the declared `0.30 m/s` envelope. The source
-keeps ownership and sequence state when a frame is rejected because arbitration is
-committed only after the apply callback succeeds. Yaw changes
-are clamped per step and values above the `0.30 rad/s` envelope are rejected once
-step clamping cannot bring them within the limit. Nonzero `vz`, `wx`, or `wy` are
-rejected.
+command TTL, and slew. The shared `ControlSink` proportionally scales planar
+velocity into the declared `0.30 m/s` Euclidean norm envelope while preserving
+per-axis step limits. Yaw is limited to `0.30 rad/s` per axis. Nonzero `vz`,
+`wx`, or `wy` are rejected.
 The descriptor leaves `min_magnitude` at zero because Q1 deadband has not been
 measured; gait deadband handling remains with the controller. The `0.20` step
 value is an estimated `MAX_ACCEL_STEP`, not a measured deadband.
 
-`start` defaults to live vendor output. Set `Q1_ENABLE_LIVE_SERVO=0` for dry-run.
+`start` defaults to dry-run. Set `Q1_ENABLE_LIVE_SERVO=1` to enable live vendor output.
 Only use live mode during attended commissioning with a clear movement area and
 an operator at the emergency stop.
 Agent Core starts connected cards with their input topic and does not forward

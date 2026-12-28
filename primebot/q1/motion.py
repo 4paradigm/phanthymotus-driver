@@ -87,7 +87,7 @@ class MotionController:
         self.servo_last_publish = 0.0
         self.servo_last_seq = -1
         self.servo_rearm_required = False
-        self.servo_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "1").strip() == "1"
+        self.servo_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
         self.servo_external_motion = False
         # A continuous command may arrive while Q1 is safely standing in a
         # non-WALK biped mode. Mode switching is asynchronous so the vendor

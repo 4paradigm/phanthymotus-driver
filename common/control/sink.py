@@ -656,20 +656,95 @@ class ControlSink:
         self._holder_priority = int(message.get("priority", 0))
         self._holder_seen_ms = now
 
+    def _scale_radial_limits(self, values: list[float], clamped: list[str], *,
+                             step_bounds: dict[int, tuple[float, float]] | None = None) -> None:
+        """Scale active axes into each declared radial envelope.
+
+        A radial envelope is a speed budget shared by named axes. A command
+        outside that budget is still meaningful, so reduce it proportionally
+        instead of rejecting the whole frame. When slew bounds are present,
+        project the scaled vector into their intersection so radial scaling
+        cannot undo a per-axis step clamp. Advisory axes are excluded because
+        the driver does not execute them.
+        """
+        for radial in self.descriptor.radial_limits:
+            indices = tuple(index for index in radial.indices
+                            if index not in self._advisory_indices)
+            if not indices:
+                continue
+            # Radial scaling must not hide a single-axis hard-limit violation.
+            # Leave such a vector unchanged so `_check_hard_limits` can reject
+            # it with the precise axis and bound.
+            if any(values[index] < self.descriptor.lower[index]
+                   or values[index] > self.descriptor.upper[index]
+                   for index in indices):
+                continue
+            original = {index: values[index] for index in indices}
+
+            def candidate(scale: float) -> dict[int, float]:
+                projected = {}
+                for index, value in original.items():
+                    value *= scale
+                    if step_bounds is not None and index in step_bounds:
+                        lower, upper = step_bounds[index]
+                        value = min(max(value, lower), upper)
+                    projected[index] = value
+                return projected
+
+            def norm(projected: dict[int, float]) -> float:
+                return math.sqrt(sum(projected[index] ** 2 for index in indices))
+
+            current = candidate(1.0)
+            if norm(current) <= radial.max_norm:
+                continue
+            if step_bounds is None:
+                scaled = candidate(radial.max_norm / norm(current))
+            else:
+                # The previous applied vector is in the step box and has
+                # already passed this radial envelope. The closest-to-zero
+                # point in that box is therefore a feasible lower bracket.
+                low, high = 0.0, 1.0
+                if norm(candidate(low)) > radial.max_norm:
+                    continue
+                for _ in range(60):
+                    middle = (low + high) / 2.0
+                    if norm(candidate(middle)) <= radial.max_norm:
+                        low = middle
+                    else:
+                        high = middle
+                scaled = candidate(low)
+
+            for index, value in scaled.items():
+                if value != values[index]:
+                    values[index] = value
+                    name = self.descriptor.joint_names[index]
+                    if name not in clamped:
+                        clamped.append(name)
+
     def _clamp_step(self, values: tuple[float, ...]):
-        """4. Limit how far one step may move. Clamp, do not reject.
+        """4. Limit radial and per-axis step changes. Clamp, do not reject.
 
         A clamped point is still going where the policy meant to go, just more
         slowly. Rejecting here would break the motion into stutters for what is
         usually one noisy sample.
         """
-        limits = self.descriptor.max_delta_per_step
-        if limits is None or self._last_values is None:
-            return values, []
-
         out = list(values)
         clamped = []
-        for i, (want, previous, limit) in enumerate(zip(values, self._last_values, limits)):
+        limits = self.descriptor.max_delta_per_step
+        step_bounds = None
+        if limits is not None and self._last_values is not None:
+            step_bounds = {}
+            for i, (previous, limit) in enumerate(zip(self._last_values, limits)):
+                if i in self._advisory_indices or i in self._quat_component_indices:
+                    continue
+                if self.descriptor.zero_immediate and values[i] == 0.0:
+                    step_bounds[i] = (0.0, 0.0)
+                else:
+                    step_bounds[i] = (previous - limit, previous + limit)
+        if limits is None or self._last_values is None:
+            self._scale_radial_limits(out, clamped)
+            return tuple(out), clamped
+        for i, (want, previous, limit) in enumerate(zip(out, self._last_values, limits)):
             if i in self._advisory_indices or i in self._quat_component_indices:
                 # 不执行的维不必钳 —— 钳了只会让状态回报里那个数看起来被平滑过，
                 # 而它根本没有去过任何地方。姿态在下面按角度整体钳。
@@ -701,6 +776,7 @@ class ControlSink:
             if was_limited:
                 out[span] = list(limited_quaternion)
                 clamped.append(self.descriptor.joint_names[offset])
+        self._scale_radial_limits(out, clamped, step_bounds=step_bounds)
         return tuple(out), clamped
 
     def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
@@ -733,9 +809,13 @@ class ControlSink:
                 )
 
         for radial in self.descriptor.radial_limits:
-            norm = math.sqrt(sum(values[index] ** 2 for index in radial.indices))
+            indices = tuple(index for index in radial.indices
+                            if index not in self._advisory_indices)
+            if not indices:
+                continue
+            norm = math.sqrt(sum(values[index] ** 2 for index in indices))
             if norm > radial.max_norm:
-                axes = ", ".join(self.descriptor.joint_names[index] for index in radial.indices)
+                axes = ", ".join(self.descriptor.joint_names[index] for index in indices)
                 return Outcome(
                     Verdict.REJECTED,
                     f"radial norm of {axes} is {norm:.3f} (limit {radial.max_norm:.3f})",

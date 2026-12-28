@@ -19,11 +19,10 @@ MAX_OBSERVATION_AGE_MS = 500
 FUTURE_TOLERANCE_MS = 50
 
 
-def validate_frame(frame, *, now_ms=None):
+def validate_frame(frame):
     """Validate only the serialized frame shape crossing into the vendor link.
 
-    ``now_ms`` remains accepted for compatibility with older callers, but time
-    and motion-envelope policy is enforced once by ControlSink. A stop frame may
+    Time and motion-envelope policy is enforced once by ControlSink. A stop frame may
     carry ``obs_stamp_ms=None`` because it is a driver-generated primitive and
     has no sensor observation to timestamp.
     """

@@ -1359,7 +1359,7 @@ def test_radial_limit_declaration_resolves_named_axes():
     assert descriptor.radial_limits[0].max_norm == 0.5
 
 
-def test_radial_rejection_does_not_commit_arbitration_or_source_state():
+def test_radial_limit_scales_without_rejecting_or_losing_arbitration():
     clock, apply = FakeClock(), Recorder()
     raw = descriptor_dict(
         limits={
@@ -1371,21 +1371,76 @@ def test_radial_rejection_does_not_commit_arbitration_or_source_state():
     sink = make_sink(clock, apply, raw)
 
     assert sink.submit(message(clock, [0.0, 0.0], seq=1)).verdict is Verdict.APPLIED
-    lease_before = sink._holder_seen_ms
     clock.advance(10)
-
-    rejected = sink.submit(message(clock, [0.4, 0.4], seq=1,
-                                  source="teleop", priority=90))
-
-    assert rejected.verdict is Verdict.REJECTED
-    assert "radial norm" in rejected.reason
-    assert sink.stats()["holder"] == "vla"
-    assert sink._holder_seen_ms == lease_before
-    assert sink._seq_by_source.get("teleop") is None
-
-    # The same sequence can still be accepted, and the high-priority source can
-    # take the channel only after its command passes the shared hard limit.
-    applied = sink.submit(message(clock, [0.1, 0.0], seq=1,
+    outcome = sink.submit(message(clock, [0.4, 0.4], seq=1,
                                  source="teleop", priority=90))
-    assert applied.verdict is Verdict.APPLIED
+
+    assert outcome.verdict is Verdict.CLAMPED
+    assert math.hypot(*apply.last) <= 0.5
     assert sink.stats()["holder"] == "teleop"
+    assert sink._seq_by_source["teleop"] == 1
+
+
+def test_radial_scaling_preserves_per_axis_step_limits():
+    raw = descriptor_dict(
+        limits={
+            "lower": [-1.0, -1.0],
+            "upper": [1.0, 1.0],
+            "max_delta_per_step": [0.1, 0.1],
+            "radial": [{"axes": ["shoulder", "elbow"], "max_norm": 0.5}],
+        },
+    )
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, raw)
+
+    assert sink.submit(message(clock, [0.35, 0.35], seq=1)).verdict is Verdict.APPLIED
+    clock.advance(10)
+    outcome = sink.submit(message(clock, [0.5, -0.5], seq=2))
+
+    assert outcome.verdict is Verdict.CLAMPED
+    assert math.hypot(*apply.last) <= 0.5 + 1e-12
+    assert all(abs(current - previous) <= 0.1 + 1e-12
+               for current, previous in zip(apply.last, (0.35, 0.35)))
+
+
+def test_radial_descriptor_rejects_invalid_declarations():
+    invalid = [
+        {"radial": {"axes": ["shoulder", "elbow"], "max_norm": 0.5}},
+        {"radial": [{"axes": ["shoulder"], "max_norm": 0.5}]},
+        {"radial": [{"axes": ["shoulder", "shoulder"], "max_norm": 0.5}]},
+        {"radial": [{"axes": ["shoulder", "wrist"], "max_norm": 0.5}]},
+        {"radial": [{"axes": ["shoulder", "elbow"], "max_norm": 0}]},
+        {"radial": [{"axes": ["shoulder", "elbow"], "max_norm": math.inf}]},
+    ]
+    for limits_update in invalid:
+        raw = descriptor_dict()
+        raw["limits"].update(limits_update)
+        with pytest.raises(DescriptorError, match="radial"):
+            parse_descriptor(raw)
+
+
+def test_radial_limit_ignores_advisory_axes():
+    raw = descriptor_dict(
+        mode="twist",
+        joint_names=["shoulder", "elbow"],
+        groups=[
+            {"name": "driven", "offset": 0, "count": 1, "mode": "twist"},
+            {"name": "advisory", "offset": 1, "count": 1, "mode": "twist", "advisory": True},
+        ],
+        units={"linear": "m/s"},
+        limits={
+            "lower": [-1.0, -1.0],
+            "upper": [1.0, 1.0],
+            "radial": [{"axes": ["shoulder", "elbow"], "max_norm": 0.5}],
+        },
+    )
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, raw)
+    outcome = sink.submit(message(clock, [0.4, 99.0], mode="twist"))
+    assert outcome.verdict is Verdict.APPLIED
+    assert apply.last == (0.4, 99.0)
+
+
+def test_control_sink_requires_an_apply_callback():
+    with pytest.raises(TypeError, match="requires apply"):
+        ControlSink(descriptor_dict())

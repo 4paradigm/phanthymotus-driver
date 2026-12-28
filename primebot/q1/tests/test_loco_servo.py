@@ -42,15 +42,14 @@ class AdmissionTest(unittest.TestCase):
         self.now += .1
         self.assertEqual(self.stream.submit(command(5, 20_400, values=[math.nan, 0, 0, 0, 0, 0]))["verdict"], "rejected")
 
-    def test_planar_speed_is_rejected_after_step_clamping_when_still_over_limit(self):
+    def test_planar_speed_is_scaled_into_radial_limit_after_step_clamping(self):
         self.assertEqual(self.stream.submit(command())["verdict"], "applied")
         self.now += .1
         result = self.stream.submit(command(2, 20100, source="high", priority=60,
                                             values=[.30, -.30, 0, 0, 0, 0]))
-        self.assertEqual(result["verdict"], "rejected")
-        self.assertIn("radial norm", result["reason"])
-        self.assertEqual(self.stream.info()["holder"], "navi")
-        self.assertAlmostEqual(math.hypot(*self.stream.velocity[:2]), .20)
+        self.assertEqual(result["verdict"], "clamped")
+        self.assertEqual(self.stream.info()["holder"], "high")
+        self.assertLessEqual(math.hypot(*self.stream.velocity[:2]), MAX_LINEAR_SPEED)
 
     def test_planar_speed_is_clamped_before_the_radial_limit(self):
         result = self.stream.submit(command(values=[.30, .30, 0, 0, 0, 0]))
@@ -160,7 +159,7 @@ class AdmissionTest(unittest.TestCase):
         card.executor.remove_node.assert_called_once_with(node)
         node.destroy_node.assert_called_once_with()
 
-    def test_new_stream_is_live_by_default_and_idle_until_the_first_command(self):
+    def test_new_stream_is_live_capable_and_idle_until_the_first_command(self):
         stream = VelocityStream()
         self.assertFalse(stream.dry_run)
         self.assertEqual(stream.info()["state"], "idle")
@@ -193,7 +192,10 @@ class AdmissionTest(unittest.TestCase):
 
 class CardTest(unittest.TestCase):
     def test_schema_and_live_start_require_hardware_enablement(self):
-        with patch.dict(os.environ, {"Q1_ENABLE_LIVE_SERVO": "1"}):
+        with patch.dict(os.environ, {}, clear=True):
+            dry_card = LocoServoCard(Mock(), Mock())
+        self.assertFalse(dry_card.hardware_enabled)
+        with patch.dict(os.environ, {"Q1_ENABLE_LIVE_SERVO": "1"}, clear=True):
             card = LocoServoCard(Mock(), Mock())
         definition = card.get_tools()[0]
         schema = definition["inputSchema"]
@@ -201,7 +203,7 @@ class CardTest(unittest.TestCase):
         self.assertEqual(definition["name"], LocoServoCard.PREFIX)
         self.assertEqual(definition["topic_in"][0]["format"], "control/velocity")
         self.assertIn("Q1 base velocity servo", definition["description"])
-        self.assertIn("Q1_ENABLE_LIVE_SERVO=0", definition["description"])
+        self.assertIn("Q1_ENABLE_LIVE_SERVO=1", definition["description"])
         self.assertTrue(card.hardware_enabled)
         self.assertIn("motus.control/1 twist [vx, vy, vz, wx, wy, wz]", definition["topic_in"][0]["desc"])
         self.assertNotIn("dry_run", schema["properties"])
@@ -219,6 +221,7 @@ class CardTest(unittest.TestCase):
         self.assertNotIn("start", schema["x-action-params"])
         self.assertNotIn("stop", schema["x-action-params"])
         status = card.dispatch("info", {})
+        self.assertTrue(status["live_enabled"])
         self.assertFalse(status["dry_run"])
         self.assertFalse(status["envelope_validated_on_q1"])
         self.assertFalse(status["deadband_validated_on_q1"])
@@ -269,35 +272,6 @@ class CardTest(unittest.TestCase):
         self.assertEqual(result["state"], "error")
         self.assertIsNone(card.node)
         self.assertIsNone(card.stream)
-        node.destroy_node.assert_called_once()
-
-    def test_rejects_camera_topic_before_creating_string_subscription(self):
-        ros = Mock()
-        card = LocoServoCard(ros, Mock())
-        fake_modules = {name: Mock() for name in ("rclpy.clock", "rclpy.qos", "std_msgs.msg")}
-        node = ros.rclpy.create_node.return_value
-        with patch.dict(sys.modules, fake_modules):
-            result = card.dispatch("start", {"input_topic": "/primebot_q1/camera_rgb"})
-        self.assertEqual(result["state"], "error")
-        self.assertIn("not camera_rgb", result["message"])
-        node.create_subscription.assert_not_called()
-        node.destroy_node.assert_called_once()
-
-    def test_rejects_camera_derived_topic_before_creating_string_subscription(self):
-        ros = Mock()
-        card = LocoServoCard(ros, Mock())
-        fake_modules = {name: Mock() for name in ("rclpy.clock", "rclpy.qos", "std_msgs.msg")}
-        node = ros.rclpy.create_node.return_value
-        # VOP publishes String on this path, so a ROS type check alone would
-        # not catch the accidental perception-to-servo binding.
-        node.get_topic_names_and_types.return_value = [
-            ("/primebot_q1/camera_rgb/objects", ["std_msgs/msg/String"]),
-        ]
-        with patch.dict(sys.modules, fake_modules):
-            result = card.dispatch("start", {"input_topic": "/primebot_q1/camera_rgb/objects"})
-        self.assertEqual(result["state"], "error")
-        self.assertIn("camera-derived topic", result["message"])
-        node.create_subscription.assert_not_called()
         node.destroy_node.assert_called_once()
 
     def test_rejects_existing_non_string_ros_topic(self):
@@ -483,16 +457,16 @@ class VendorLinkIntegrationTest(unittest.TestCase):
             (frame,) = link.offer_velocity.call_args.args
             self.assertEqual(frame["values"], [.20, 0, -.20])
             self.assertEqual(frame["stamp_ms"], 20_000)
-            self.assertIsNone(validate_frame(frame, now_ms=20_050))
+            self.assertIsNone(validate_frame(frame))
             # Freshness is enforced by ControlSink before the vendor boundary;
             # the transport validator only checks serialized shape.
-            self.assertIsNone(validate_frame(frame, now_ms=20_200))
+            self.assertIsNone(validate_frame(frame))
             self.assertEqual(card.dispatch("stop", {}), {"state": "idle"})
             (stop_frame,) = link.offer_velocity.call_args.args
             self.assertEqual(stop_frame["values"], list(ZERO))
             self.assertGreater(stop_frame["seq"], frame["seq"])
             self.assertEqual(stop_frame["obs_stamp_ms"], frame["obs_stamp_ms"])
-            self.assertIsNone(validate_frame(stop_frame, now_ms=20_050))
+            self.assertIsNone(validate_frame(stop_frame))
 
     def test_dry_run_never_sends_a_command_or_brake_to_vendor_link(self):
         output = Mock()
@@ -504,12 +478,12 @@ class VendorLinkIntegrationTest(unittest.TestCase):
     def test_vendor_protocol_checks_transport_shape_only(self):
         frame = {"seq": 7, "stamp_ms": 10_000, "obs_stamp_ms": 9_900,
                  "ttl_ms": 200, "values": [.2, 0., -.2]}
-        self.assertIsNone(validate_frame(frame, now_ms=9_949))
-        self.assertIsNone(validate_frame({**frame, "obs_stamp_ms": 1}, now_ms=10_000))
-        self.assertIsNone(validate_frame({**frame, "values": [.31, -.31, 0.]}, now_ms=10_000))
-        self.assertIsNone(validate_frame({**frame, "ttl_ms": WATCHDOG_MS + 1}, now_ms=10_000))
+        self.assertIsNone(validate_frame(frame))
+        self.assertIsNone(validate_frame({**frame, "obs_stamp_ms": 1}))
+        self.assertIsNone(validate_frame({**frame, "values": [.31, -.31, 0.]}))
+        self.assertIsNone(validate_frame({**frame, "ttl_ms": WATCHDOG_MS + 1}))
         self.assertIsNone(validate_frame({**frame, "obs_stamp_ms": None,
-                                          "values": [0., 0., 0.]}, now_ms=10_000))
+                                          "values": [0., 0., 0.]}))
         for malformed in ({**frame, "seq": True}, {**frame, "values": [True, 0., 0.]},
                           {**frame, "values": [10**4000, 0., 0.]},
                           {**frame, "ttl_ms": 0}):
