@@ -1074,6 +1074,28 @@ class TestBaseOwnership(unittest.TestCase):
         self.assertIn('error', result[0])
         self.assertEqual(backend.calls, [])
 
+    def test_peer_base_guard_releases_handoff_lock_during_peer_dispatch(self):
+        backend = FeedbackBackend()
+        entered, release = threading.Event(), threading.Event()
+        card = LocoRelativeMovePlugin({}, backend, lambda *args, **kwargs: None,
+                                      admission=lambda: {'admitted': True})
+        def slow_peer():
+            with card.peer_base_guard('loco', 'move', {}) as guard:
+                self.assertIsNone(guard.blocked)
+                entered.set()
+                release.wait(2)
+                return guard.finalize({'ret': 0})
+        t = threading.Thread(target=slow_peer, daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(1))
+        # handoff_lock must be free so an interrupt/stop_move is not queued behind a slow peer.
+        acquired = card.handoff_lock.acquire(blocking=False)
+        self.assertTrue(acquired)
+        card.handoff_lock.release()
+        release.set()
+        t.join(2)
+        self.assertFalse(t.is_alive())
+
     def test_safety_owner_reports_unavailable_until_stop_repeats_are_drained(self):
         from test_g1_loco_timing import World
         path = Path(__file__).resolve().parents[1] / 'unitree/g1/safety_harness.py'

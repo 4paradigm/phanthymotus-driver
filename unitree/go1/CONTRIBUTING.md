@@ -79,8 +79,8 @@ def make_plugin(plugin_config, namespace, executor, client):
 
 **底盘互斥与 `x-resource` 契约**（防止多张底盘卡同写 `HighCmd` 与全局屏障误阻塞）：
 
-- 所有 `type: "actuator"` 控制卡都应在 `inputSchema` 中显式声明 `x-resource`（底盘运动类用 `"base"`、发声类用 `"mouth"`、独立外设/只读诊断用各自通道名如 `"face_light"` / `"system_health"` / `"activity_monitor"`）；避免出现“部分声明、部分留空”导致未声明卡被其它异步动作阻塞（详见仓库根 `README_dev.md` 的 *Physical Resources (`x-resource`)*）。
-- 凡声明 `x-resource: "base"` 的控制卡，`Go1Bundle` 会按 schema 自动发现并传入 `loco_relative_move` 做驱动内底盘仲裁：`LocoRelativeMovePlugin.__init__` 会在启动时强制校验每个 base peer 实现 `is_busy(snapshot=None)`（含 `stop` 动作的还须实现 `stop_for_handoff()`），缺失直接抛 `TypeError`；运行时由 `Go1Bundle.dispatch()` 通过 `rel.peer_base_guard(...)` 串行化并亲自调用各卡的 `dispatch()`（不在卡片之间直接调用 `dispatch()`）。
+- 所有占有物理执行资源的 `type: "actuator"` 控制卡都应在 `inputSchema` 中显式声明真实物理通道 `x-resource`（底盘用 `"base"`、发声用 `"mouth"`、面灯用 `"face_light"`、拍照录像用 `"vision_capture"`）；纯只读不占执行通道的卡优先声明为 `type: "sensor"`（如 `activity_monitor`），涉及主机敏感诊断需保留 `type: "actuator"` 的（如 `system_health`）保持不声明 `x-resource` 并写明原因（详见仓库根 `README_dev.md` 的 *Physical Resources (`x-resource`)*）。
+- 凡声明 `x-resource: "base"` 的控制卡，`Go1Bundle` 会按 schema 自动发现并传入 `loco_relative_move` 做驱动内底盘仲裁：`LocoRelativeMovePlugin.__init__` 会在启动时强制校验每个 base peer 实现 `is_busy(snapshot=None)`（含 `stop` 动作的还须实现 `stop_for_handoff()`），缺失直接抛 `TypeError`；运行时由 `Go1Bundle.dispatch()` 通过共享 `common.relative_motion.BasePeerArbitrator`（`rel.peer_base_guard(...)`，与 G1 共用同一仲裁模式）串行化并亲自调用各卡的 `dispatch()`。
 
 `make_plugin` 的入参：`plugin_config` 是 `config.yaml` 里该卡的子 dict；`namespace` 用于填 topic；
 `executor` 是 rclpy executor（可能为 `None`）；`client` 是共享的只读 SDK client。

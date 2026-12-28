@@ -6,7 +6,7 @@ import threading
 import time
 from uuid import uuid4
 
-from common.relative_motion import MotionTrace, save_motion_diagnostics
+from common.relative_motion import BasePeerArbitrator, MotionTrace, save_motion_diagnostics
 
 try:
     from .relative_feedback import RelativeController, MotionSafety, SafetyViolation
@@ -35,6 +35,7 @@ class LocoRelativeMovePlugin:
         # Serialize callers across the entire handoff, including the feedback
         # wait. The worker only takes command_lock and can therefore finish.
         self.handoff_lock = threading.RLock()
+        self._arbitrator = BasePeerArbitrator(self.handoff_lock, self.command_lock)
         self.active = None
         self.faulted = False
         self.closed = False
@@ -186,6 +187,9 @@ class LocoRelativeMovePlugin:
                 return {"error": "Previous stop was not confirmed; retry stop_move first"}
             if self.busy:
                 return {"error": "loco_relative_move is already running"}
+            in_flight = self._arbitrator.in_flight_owner()
+            if in_flight:
+                return {"error": f"Base is busy ({in_flight} is running); stop existing loco/navigation movement first"}
             if target['x'] == 0 and target['y'] == 0 and target['yaw'] == 0:
                 return {"ret": 0, "state": "idle", "noop": True}
             # Take the base from a running velocity stream before, not after,
@@ -236,16 +240,11 @@ class LocoRelativeMovePlugin:
                 {'locomotion_admission': state})
         return state
 
-    def dispatch_base(self, plugin, action, args):
-        with self.handoff_lock:
-            return self._dispatch_base(plugin, action, args)
-
-    def _dispatch_base(self, plugin, action, args):
+    def peer_base_guard(self, tool_name, action, args=None):
+        """Arbitrate a sibling base action via the shared `BasePeerArbitrator`."""
+        args = args or {}
         stopping = action in ("stop_move", "emergency_stop", "stop", "interrupt_motion") or (
             action == "switch_mode" and args.get("mode") == "emergency_stop")
-        cancelled = None
-        if stopping and (self.busy or self.faulted):
-            cancelled = self.cancel_and_stop()
         querying = action.startswith("get_") or action in ("list", "list_tags", "list_maps", "check")
         # `pause` brakes the peer card and `info` only reads it. Refusing either
         # while this task holds the base is the wrong way round: `pause` is what
@@ -254,13 +253,24 @@ class LocoRelativeMovePlugin:
         # stop. Neither cancels this task, so they pass through rather than
         # joining `stopping`.
         braking = action in ("pause", "info")
-        with self.command_lock:
-            if (self.busy or self.faulted) and not stopping and not querying and not braking:
-                return {"error": "loco_relative_move is running; stop it before another base action"}
-            result = plugin.dispatch(action, args)
-            if cancelled is not None and cancelled.get("ret") != 0:
-                return {**cancelled, "peer_result": result}
-            return result
+        return self._arbitrator.guard(
+            tool_name or "base",
+            stopping=stopping,
+            passthrough=querying or braking,
+            is_busy_or_faulted=lambda: self.busy or self.faulted,
+            cancel_and_stop=self.cancel_and_stop,
+            make_blocked_error=lambda: {
+                "error": "loco_relative_move is running; stop it before another base action"
+            },
+        )
+
+    def dispatch_base(self, plugin, action, args):
+        """Backwards-compatible helper wrapping `peer_base_guard()`."""
+        tool_name = (args or {}).get("_tool_name") or getattr(plugin, "PREFIX", "base")
+        with self.peer_base_guard(tool_name, action, args) as guard:
+            if guard.blocked is not None:
+                return guard.blocked
+            return guard.finalize(plugin.dispatch(action, args))
 
     def cancel_and_stop(self):
         with self.handoff_lock:

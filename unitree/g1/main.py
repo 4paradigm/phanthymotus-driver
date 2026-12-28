@@ -388,7 +388,8 @@ class G1DeviceBundle:
                                or tool_name in ("loco", "switch_mode", "switch_mode_expert", "spatial"))
                     interrupts_motion = tool_name == "smart_motion" and action == "interrupt_motion"
                     if point and tool_name != "loco_relative_move" and (is_base or interrupts_motion) and tool_def["type"] == "actuator":
-                        result = point.dispatch_base(p, action, args)
+                        with point.peer_base_guard(tool_name, action, args) as guard:
+                            result = guard.blocked if guard.blocked is not None else guard.finalize(p.dispatch(action, args))
                     else:
                         result = p.dispatch(action, args)
                     # A plugin that only knows its own verbs declines these

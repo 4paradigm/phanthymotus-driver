@@ -803,6 +803,11 @@ class TestBasePeerArbitration(unittest.TestCase):
         client.set_posture = lambda mode, **kw: {"mode": int(mode)}
         self.assertTrue(loco.dispatch("stand_up", {})["ok"])
         self.assertTrue(loco.is_busy())
+        # Pending posture must NOT expire by wall clock without fresh settled HighState.mode.
+        future_now = time.monotonic() + 60.0
+        with patch.object(controllers.time, "monotonic", return_value=future_now):
+            self.assertTrue(loco.is_busy(snapshot={"fresh": True, "mode": 5}))
+            self.assertTrue(loco.is_busy(snapshot={"fresh": False}))
         self.assertEqual(card.dispatch("move", {"x": 0.3})["code"], "BASE_BUSY")
         # Once HighState reports force_stand (mode=1), loco is no longer busy.
         client.mode = 1
@@ -1034,20 +1039,36 @@ class TestBasePeerArbitration(unittest.TestCase):
     def test_go1_actuators_uniform_x_resource(self):
         import ext_devices
         import sensors
+        import vision_capture
 
         client = SimulatedGo1Client()
-        expected = {
+        expected_actuators = {
             "beep": (ext_devices.make_beep({}, "unitree5990", None, client), "mouth"),
             "speaker": (ext_devices.make_speaker({}, "unitree5990", None, client), "mouth"),
             "face_light": (ext_devices.make_face_light({}, "unitree5990", None, client), "face_light"),
-            "system_health": (ext_devices.make_system_health({}, "unitree5990", None, client), "system_health"),
-            "activity_monitor": (sensors.make_activity_monitor({}, "unitree5990", None, client), "activity_monitor"),
+            "vision_capture": (vision_capture.make_vision_capture({}, "unitree5990", None, client), "vision_capture"),
         }
-        for name, (plugin, resource) in expected.items():
+        for name, (plugin, resource) in expected_actuators.items():
             tool = plugin.get_tool()
             self.assertEqual(tool["name"], name)
             self.assertEqual(tool["type"], "actuator")
             self.assertEqual(tool["inputSchema"].get("x-resource"), resource)
+
+        # Read-only activity_monitor is a sensor (exempt from ACP barrier, no invented x-resource).
+        activity_tool = sensors.make_activity_monitor({}, "unitree5990", None, client).get_tool()
+        self.assertEqual(activity_tool["name"], "activity_monitor")
+        self.assertEqual(activity_tool["type"], "sensor")
+        self.assertNotIn("x-resource", activity_tool["inputSchema"])
+
+        # system_health stays operator-only actuator with deliberately undeclared x-resource.
+        health_tool = ext_devices.make_system_health({}, "unitree5990", None, client).get_tool()
+        self.assertEqual(health_tool["name"], "system_health")
+        self.assertEqual(health_tool["type"], "actuator")
+        self.assertNotIn("x-resource", health_tool["inputSchema"])
+
+        # Retired G1 feedback_skew_s config key is tolerated for backwards compatibility.
+        safety = lrm.MotionSafety(0.3, 0.5, {"feedback_skew_s": 0.5})
+        self.assertNotIn("feedback_skew_s", safety.config)
 
     def test_special_motion_interrupt_handoff_and_nonblocking_peer_guard(self):
         client = SimulatedGo1Client(mode=1)

@@ -88,7 +88,7 @@ Nano 板 (.13/.14/.15)              Pi 驱动容器 (.161)
 - **状态卡读取**：无业务输入。`action=info`（或 `read`/`get`）返回最新数据 + `topic_out`；每条数据带 `timestamp_ms` / `control_level` / `fresh`，**无新包不伪造**。
 - **生命周期**：每张卡都处理 `start`/`stop`：`start → {"state":"running"}`、`stop → {"state":"idle"}`。
 - **`dispatch()` 返回**：一律 plain dict（或 `None`），由 MCP 处理器自动包 `{"content":[...]}`，**不要**自己预包。
-- **底盘资源仲裁（`x-resource: "base"`）**：所有底盘控制卡（`loco` / `loco_relative_move` / `body_pose` / `switch_gait` / `gesture` / `special_motion`）均声明 `"x-resource": "base"`；其余 `actuator` 分别声明各自通道（`mouth` / `face_light` / `system_health` / `activity_monitor`）。底盘卡须实现 `is_busy(snapshot=None)`（含 `stop` 动作的须实现 `stop_for_handoff()`），由 `Go1Bundle.dispatch()` 通过 `loco_relative_move.peer_base_guard()` 统一仲裁（详见 [CONTRIBUTING.md](CONTRIBUTING.md) §2）。
+- **底盘资源仲裁（`x-resource: "base"`）**：所有底盘控制卡（`loco` / `loco_relative_move` / `body_pose` / `switch_gait` / `gesture` / `special_motion`）均声明 `"x-resource": "base"`；其余物理执行卡按真实通道声明（`mouth` / `face_light` / `vision_capture`），只读活动度统计 `activity_monitor` 为 `sensor`，主机诊断 `system_health` 按 `README_dev.md` 保留 `actuator` 且不发明虚拟通道。底盘卡须实现 `is_busy(snapshot=None)`（含 `stop` 动作的须实现 `stop_for_handoff()`），由 `Go1Bundle.dispatch()` 通过 `common.relative_motion.BasePeerArbitrator`（`loco_relative_move.peer_base_guard()`，与 G1 一致）统一仲裁（详见 [CONTRIBUTING.md](CONTRIBUTING.md) §2）。
 - **ROS2 可选**：装了 rclpy → 按各卡频率发 topic；没装 → 只支持 MCP `action=info` 轮询（`topic_out` 为空）。
 - **`topic_out` 格式**：每个条目必须是 `{"topic": "/path/to/topic", "format": "data/json"}` 对象，不能是裸字符串。
 

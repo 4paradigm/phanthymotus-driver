@@ -21,7 +21,6 @@ Execution model:
 
 from __future__ import annotations
 
-import contextlib
 import inspect
 import math
 from pathlib import Path
@@ -30,6 +29,7 @@ import time
 from uuid import uuid4
 
 from common.relative_motion import (
+    BasePeerArbitrator,
     MotionSafety,
     MotionTrace,
     RelativeController,
@@ -87,19 +87,6 @@ def _accepts_snapshot(checker) -> bool:
 
 def _peer_is_busy(peer, snapshot: dict | None = None) -> bool:
     return bool(peer.is_busy(snapshot=snapshot))
-
-
-class _PeerBaseGuard:
-    """Handoff guard yielded by `LocoRelativeMovePlugin.peer_base_guard()`."""
-
-    def __init__(self, blocked: dict | None = None, cancelled: dict | None = None):
-        self.blocked = blocked
-        self.cancelled = cancelled
-
-    def finalize(self, peer_result: dict | None) -> dict | None:
-        if self.cancelled is not None and self.cancelled.get("ret") != 0:
-            return {**self.cancelled, "peer_result": peer_result}
-        return peer_result
 
 
 class Go1PoseTracker:
@@ -339,8 +326,8 @@ class LocoRelativeMovePlugin:
 
         self.command_lock = threading.RLock()
         self.handoff_lock = threading.RLock()
+        self._arbitrator = BasePeerArbitrator(self.handoff_lock, self.command_lock)
         self._completion_gate = CompletionGate()
-        self._in_flight_peers: dict[str, int] = {}
         self.active: dict | None = None
         self.faulted = False
         self.closed = False
@@ -611,11 +598,11 @@ class LocoRelativeMovePlugin:
             if self.busy:
                 msg = "loco_relative_move is already running"
                 return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
-            if self._in_flight_peers:
-                owner = next(iter(self._in_flight_peers))
-                msg = f"Base is busy ({owner} is running); stop it first"
+            in_flight = self._arbitrator.in_flight_owner()
+            if in_flight:
+                msg = f"Base is busy ({in_flight} is running); stop it first"
                 return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg,
-                        "owner": owner}
+                        "owner": in_flight}
             if target["x"] == 0.0 and target["y"] == 0.0 and target["yaw"] == 0.0:
                 return {"ok": True, "ret": 0, "card": self.PREFIX,
                         "state": "idle", "noop": True}
@@ -668,11 +655,11 @@ class LocoRelativeMovePlugin:
             if self.busy:
                 msg = "loco_relative_move is already running"
                 return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
-            if self._in_flight_peers:
-                owner = next(iter(self._in_flight_peers))
-                msg = f"Base is busy ({owner} is running); stop it first"
+            in_flight = self._arbitrator.in_flight_owner()
+            if in_flight:
+                msg = f"Base is busy ({in_flight} is running); stop it first"
                 return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg,
-                        "owner": owner}
+                        "owner": in_flight}
 
             now = self._clock()
             action_id = f"go1_rel_{uuid4().hex[:8]}"
@@ -712,54 +699,33 @@ class LocoRelativeMovePlugin:
             "control": "closed_loop",
         }
 
-    @contextlib.contextmanager
-    def peer_base_guard(self, tool_name: str, action: str):
-        """Arbitrate a sibling `x-resource: base` call without invoking its `dispatch()`.
+    def peer_base_guard(self, tool_name: str, action: str, args: dict | None = None):
+        """Arbitrate a sibling `x-resource: base` call via `BasePeerArbitrator`.
 
         `Go1Bundle.dispatch()` remains the sole caller of every card's `dispatch()`.
         Policy: any peer stop/emergency action (`stop`, `stop_move`, `damp`,
         `stand_down`, `interrupt_motion`, `interrupt_all`) cancels an active or
         fault-latched relative move first so barge-in / emergency hooks from any
         base card halt the chassis. Non-stopping peer motion actions are blocked
-        with `BASE_BUSY` until idle, while `start`/`info` bypass the handoff lock.
-
-        Both `handoff_lock` and `command_lock` are released before yielding so a
-        synchronous peer call (e.g. `special_motion`) never blocks concurrent
-        `stop_move` / interrupt handoff, while `_in_flight_peers` prevents a
-        concurrent `loco_relative_move.move` from starting in the race window.
+        with `BASE_BUSY` until idle, while `start`/`info` pass through.
         """
+        del args
         stopping = action in ("stop", "stop_move", "damp", "stand_down",
                               "interrupt_motion", "interrupt_all")
-        if action in ("start", "info"):
-            yield _PeerBaseGuard()
-            return
-        blocked = None
-        cancelled = None
-        tracked = False
-        with self.handoff_lock:
-            if stopping and (self.busy or self.faulted):
-                cancelled = self._cancel_and_stop()
-            with self.command_lock:
-                if not stopping and (self.busy or self.faulted):
-                    msg = (f"loco_relative_move is {'running' if self.busy else 'fault-latched'}; "
-                           f"call stop_move before '{tool_name}.{action}'")
-                    blocked = {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
-                elif not stopping:
-                    self._in_flight_peers[tool_name] = self._in_flight_peers.get(tool_name, 0) + 1
-                    tracked = True
-        if blocked is not None:
-            yield _PeerBaseGuard(blocked=blocked)
-            return
-        try:
-            yield _PeerBaseGuard(cancelled=cancelled)
-        finally:
-            if tracked:
-                with self.command_lock:
-                    remaining = self._in_flight_peers.get(tool_name, 0) - 1
-                    if remaining > 0:
-                        self._in_flight_peers[tool_name] = remaining
-                    else:
-                        self._in_flight_peers.pop(tool_name, None)
+
+        def _blocked():
+            msg = (f"loco_relative_move is {'running' if self.busy else 'fault-latched'}; "
+                   f"call stop_move before '{tool_name}.{action}'")
+            return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
+
+        return self._arbitrator.guard(
+            tool_name,
+            stopping=stopping,
+            passthrough=action in ("start", "info"),
+            is_busy_or_faulted=lambda: self.busy or self.faulted,
+            cancel_and_stop=self._cancel_and_stop,
+            make_blocked_error=_blocked,
+        )
 
     def _check_admission(self, snap: dict) -> dict:
         mode = snap.get("mode")

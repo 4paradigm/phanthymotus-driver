@@ -1130,11 +1130,14 @@ class SysHealthPlugin:
                  "'how is the robot / robot status / is anything wrong'. Checks the compute board "
                  "(CPU temp/load, memory, disk, power throttle, network, key process) and robot subsystems "
                  "(battery, comm link, motion state); returns per-item OK/WARNING/CRITICAL + overall verdict."),
+                # Deliberately no x-resource: read-only host/robot diagnostics occupies
+                # no physical actuator channel, and keeps type="actuator" (rather than
+                # "sensor") so viewer-role peers cannot inspect host CPU/network/process
+                # state (see README_dev.md "Physical Resources (x-resource)").
                 "inputSchema": {"type": "object",
                                 "properties": {"action": {"type": "string", "enum": ["robot_info"],
                                                            "description": "Get robot overall status / health info"}},
-                                "required": ["action"],
-                                "x-resource": "system_health"}}
+                                "required": ["action"]}}
 
     def dispatch(self, action, args):
         if action == "start":

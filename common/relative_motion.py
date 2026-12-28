@@ -8,6 +8,7 @@ timestamp-driven standstill confirmation stay in one place without drifting.
 from __future__ import annotations
 
 from collections import deque
+import contextlib
 import json
 import math
 import os
@@ -45,6 +46,8 @@ class MotionSafety:
 
     def __init__(self, speed: float, yaw_speed: float, config: dict | None = None):
         self.config = {**self.DEFAULTS, **(config or {})}
+        # Compatibility shim: drop retired G1 config key so existing robot configs keep loading.
+        self.config.pop("feedback_skew_s", None)
         for key, value in list(self.config.items()):
             if (key not in self.DEFAULTS
                     or isinstance(value, bool)
@@ -491,3 +494,77 @@ def save_motion_diagnostics(
                 "action_id": action_id,
             }
     return summary
+
+
+class PeerBaseGuard:
+    """Result yielded by `BasePeerArbitrator.guard()` for a sibling base card."""
+
+    def __init__(self, blocked: dict | None = None, cancelled: dict | None = None):
+        self.blocked = blocked
+        self.cancelled = cancelled
+
+    def finalize(self, peer_result: dict | None) -> dict | None:
+        if self.cancelled is not None and self.cancelled.get("ret") != 0:
+            return {**self.cancelled, "peer_result": peer_result}
+        return peer_result
+
+
+class BasePeerArbitrator:
+    """Shared driver-local base arbitration for closed-loop relative-move cards.
+
+    Used by both `unitree/g1` and `unitree/go1` so `Bundle.dispatch()` stays the
+    sole caller of every card's `dispatch()`. Both `handoff_lock` and
+    `command_lock` are released before yielding to the peer's `dispatch()` so a
+    synchronous peer call cannot block concurrent `stop_move` / interrupt handoff,
+    while `_in_flight` prevents a concurrent closed-loop move from starting in the
+    handoff window.
+    """
+
+    def __init__(self, handoff_lock, command_lock):
+        self._handoff_lock = handoff_lock
+        self._command_lock = command_lock
+        self._in_flight: dict[str, int] = {}
+
+    def in_flight_owner(self) -> str:
+        with self._command_lock:
+            return next(iter(self._in_flight), "")
+
+    @contextlib.contextmanager
+    def guard(
+        self,
+        tool_name: str,
+        *,
+        stopping: bool,
+        passthrough: bool,
+        is_busy_or_faulted,
+        cancel_and_stop,
+        make_blocked_error,
+    ):
+        if passthrough:
+            yield PeerBaseGuard()
+            return
+        blocked = None
+        cancelled = None
+        tracked = False
+        with self._handoff_lock:
+            if stopping and is_busy_or_faulted():
+                cancelled = cancel_and_stop()
+            with self._command_lock:
+                if not stopping and is_busy_or_faulted():
+                    blocked = make_blocked_error()
+                elif not stopping:
+                    self._in_flight[tool_name] = self._in_flight.get(tool_name, 0) + 1
+                    tracked = True
+        if blocked is not None:
+            yield PeerBaseGuard(blocked=blocked)
+            return
+        try:
+            yield PeerBaseGuard(cancelled=cancelled)
+        finally:
+            if tracked:
+                with self._command_lock:
+                    remaining = self._in_flight.get(tool_name, 0) - 1
+                    if remaining > 0:
+                        self._in_flight[tool_name] = remaining
+                    else:
+                        self._in_flight.pop(tool_name, None)

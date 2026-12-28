@@ -18,9 +18,6 @@ build_context_extras:
 # DEPTH_ENABLE=1 / PCL_ENABLE=1 and are on-demand (camera opens only while a
 # Pi-side card is streaming, so they don't fight the RGB card for the device
 # outside of active streams). system_health is enabled as a sibling plugin.
-# activity_monitor is listed as
-# `actuator` because that's what its own get_tool() declares in sensors.py,
-# even though the card is read-only (samples velocity/mode, action=report).
 cards:
   - { name: loco_state,         type: sensor }
   - { name: battery,            type: sensor }
@@ -39,7 +36,7 @@ cards:
   - { name: joints,             type: sensor }
   - { name: remote_controller,  type: sensor }
   - { name: model,              type: resource }
-  - { name: activity_monitor,   type: actuator }
+  - { name: activity_monitor,   type: sensor }
   - { name: beep,               type: actuator }
   - { name: speaker,            type: actuator }
   - { name: loco,               type: actuator }
