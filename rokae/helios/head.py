@@ -17,14 +17,14 @@ from uuid import uuid4
 import aiohttp
 
 from common import logsafe
-from common.snapshot_archive import AdmittedAction, CompletionGate
 from common.vendor_runtime import action_schema, tool
 from .arm_teach import core_tls_context
 from .feedback import GROUPS, validate_url
 from .inex_sdk_rpc import HEAD_MOTION_PART, InexRpcError, decode_plan_feedback, decode_plan_motion_reply
-from .inex_session import InexSocketSession
+from .inex_session import InexSocketSession, owns_lease
 from .joint_controller import (ESTOP, INEX_MACHINE_ID_FILE, INEX_SDK_DIR, JOINT,
                                LEASE_RELEASE_TIMEOUT_S, PLAN, RPC_REPLY_TIMEOUT_S, SYSTEM, TOPICS)
+from .joint_move import ActionId
 
 
 FEEDBACK_AXES = {group: len(names) for group, names in GROUPS.items()}
@@ -169,9 +169,7 @@ def completion_callback():
 
 
 async def notify_completion(action_id, status, result, *, core_url, context):
-    # Teaching's notify_core does not check the action ID. snapshot_archive.acp_notify
-    # checks it but urllib can follow redirects and only bounds socket operations.
-    # Keep the preflight TLS context and a total deadline per non-redirecting POST.
+    # Use the preflight TLS context and a total deadline per non-redirecting POST.
     payload = {"action_id": action_id, "status": status, "result": result,
                "tool": HeliosHead.PREFIX, "ts": time.time()}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=ACP_REQUEST_S)) as client:
@@ -252,7 +250,9 @@ def _queue_worker(host):
     # SDK 1.0.3 uses its default routing on the same machine. Forcing the
     # board's machine_id as a remote peer can break RPC while topics still flow.
     os.environ.update(INEX_CONNECT=f"tcp/{host}:7447", RUST_LOG="off")
-    # Never inherit an unrelated peer list from the SDK installation.
+    # iNex SDK 1.0.3 env.sh:21-32 exports peer_whitelist IDs as
+    # INEX_PEER_WHITELIST. INEX_MACHINE_ID identifies this client machine
+    # (include/inex/client.h:54), not the endpoint to which it connects.
     if os.getenv("INEX_PEER_WHITELIST") or not _local_sdk_endpoint(host):
         os.environ["INEX_PEER_WHITELIST"] = peer
     from inex import Client
@@ -277,7 +277,6 @@ def _queue_worker(host):
 class InexHeadSession(InexSocketSession):
     rpc_timeout = RPC_TIMEOUT_S
     halt_timeout = RPC_REPLY_TIMEOUT_S
-    legacy_ack_methods = frozenset({"robot/halt", "robot/start_joint_waypoint_path"})
 
     def __init__(self, socket, cancelled):
         super().__init__(socket, HEAD_MOTION_PART)
@@ -288,19 +287,6 @@ class InexHeadSession(InexSocketSession):
         self.load_state = None
         self.motion_requested = False
         self.queue_host = None
-
-    async def rpc(self, method, params, timeout=None, *, check_feedback=None):
-        reply = await super().rpc(method, params, timeout, check_feedback=check_feedback)
-        if method in self.legacy_ack_methods and "status" not in reply and "error_code" not in reply:
-            # Some iNex HMIs expose only MotionRep's mode and activity.
-            # MotionRep stays active during BRAKING. For halt this is only
-            # a provisional reply: halt() still needs post-brake feedback.
-            allowed = {(0, 0), (0, 1), (1, 1)} if method == "robot/halt" else {(1, 1)}
-            if (reply.keys() != {"motion_mode", "motion_active"}
-                    or any(type(value) is not int for value in reply.values())
-                    or (reply["motion_mode"], reply["motion_active"]) not in allowed):
-                raise InexRpcError(f"Unexpected iNex {method} motion acknowledgement")
-        return reply
 
     def control_transferred(self):
         self.owned = False
@@ -321,8 +307,25 @@ class InexHeadSession(InexSocketSession):
             return
 
     async def renew_lease(self):
-        await super().renew_lease()
+        await self._heartbeat()
+        await self.confirm_lease()
         self.next_beat = time.monotonic() + LEASE_INTERVAL_S
+
+    async def confirm_lease(self, *, before_start=False):
+        status = await self.rpc("session/status", {})
+        if not self.owned or status.get("mine") is False:
+            self.control_transferred()
+        if owns_lease(status):
+            return
+        if before_start:
+            # Abort the start. Cleanup must obtain a new positive status
+            # before it can cancel the acknowledged, unstarted waypoint.
+            raise InexRpcError("Cannot verify head control before waypoint start")
+        if (status.get("mine") is True and "held" not in status
+                and not self.motion_requested and not self.load_state):
+            # No motion or queue to clean up. Release our own grant in close().
+            raise InexRpcError("Missing held in iNex session/status")
+        self.control_transferred()
 
     @staticmethod
     def require_available_control(status):
@@ -350,7 +353,7 @@ class InexHeadSession(InexSocketSession):
             status = await self.rpc("session/status", {}, timeout=RPC_REPLY_TIMEOUT_S)
         except Exception as exc:
             raise HeadCleanupError("未确认 iNex 控制权归属，请在 HMI 核对") from exc
-        if status.get("mine") is True and status.get("held") is True:
+        if owns_lease(status):
             self.owned = True
         elif status.get("mine") is False and type(status.get("held")) is bool:
             self.require_available_control(status)
@@ -493,11 +496,7 @@ class InexHeadSession(InexSocketSession):
         self.start_angles_deg()
         # A takeover can race the load acknowledgement. Do not start a new
         # segment on the pre-load heartbeat while a control event is buffered.
-        status = await self.rpc("session/status", {})
-        if not self.owned or status.get("mine") is False:
-            self.control_transferred()
-        if status.get("mine") is not True or status.get("held") is not True:
-            raise InexRpcError("Cannot verify head control before waypoint start")
+        await self.confirm_lease(before_start=True)
         # The status round trip may itself have delivered a stop or new feedback.
         if self.check():
             raise RuntimeError("iNex planner became busy before head waypoint start")
@@ -591,9 +590,7 @@ class InexHeadSession(InexSocketSession):
                     await self.renew_lease()
             if line != b"ready\n":
                 raise InexRpcError("Head SDK worker not ready")
-            status = await self.rpc("session/status", {})
-            if not self.owned or status.get("mine") is not True or status.get("held") is not True:
-                self.control_transferred()
+            await self.confirm_lease()
             proc.stdin.write(b"cancel\n")
             await proc.stdin.drain()
             if await proc.stdout.readline() != b"cleared\n" or await proc.wait() != 0:
@@ -653,7 +650,8 @@ class HeliosHead:
         self.cancelled = None
         self.worker = None
         self.active_id = None
-        self._completion_gate = CompletionGate()
+        # One admitted action per card, reserved until ACP delivery finishes.
+        self._response_sent = threading.Event()
         self.last_error = None
         self.completion_failed = False
         self.shutdown_deadline = None
@@ -809,22 +807,23 @@ class HeliosHead:
             self.cancelled = cancelled
             self.active_id = action_id
             self.worker = worker
-            self._completion_gate.open(action_id)
+            self._response_sent.clear()
             try:
                 worker.start()
             except RuntimeError:
-                self._completion_gate.close(action_id)
                 if self.motion_gate is not None:
                     self.motion_gate.release()
                 self.cancelled = None
                 self.active_id = None
                 self.worker = None
                 return {"error": "Could not start head action worker"}
-        return {"state": "running", "action_id": AdmittedAction(action_id), **result}
+        return {"state": "running", "action_id": ActionId(action_id), **result}
 
     def response_sent(self, action_id):
-        if isinstance(action_id, AdmittedAction):
-            self._completion_gate.release(str(action_id))
+        if isinstance(action_id, ActionId):
+            with self.lock:
+                if self.active_id == action_id:
+                    self._response_sent.set()
 
     def run_action(self, action_id, waypoints, speed, result, cancelled, callback, *, action):
         response_deadline = time.monotonic() + MCP_RESPONSE_TIMEOUT_SECONDS
@@ -853,7 +852,7 @@ class HeliosHead:
         # Only a successfully acknowledged callback may rearm motion.
         completion_failed = True
         try:
-            if not self._completion_gate.wait(action_id, timeout=max(0, response_deadline - time.monotonic())):
+            if not self._response_sent.wait(timeout=max(0, response_deadline - time.monotonic())):
                 raise TimeoutError("MCP response hook did not release the completion")
             asyncio.run(callback(action_id, status, {"state": status, **result}))
             completion_failed = False

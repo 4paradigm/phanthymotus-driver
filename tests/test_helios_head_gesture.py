@@ -21,6 +21,7 @@ from common.vendor_runtime import DriverBundle, load_config, make_handler
 from rokae.helios import head, inex_session
 from rokae.helios.arm_teach import AcceptedTeachAction
 from rokae.helios.head import HeliosHead, InexHeadSession
+from rokae.helios.joint_move import ActionId
 
 
 TEST_CONFIG = {"state_url": "ws://inex.test:8888/ws"}
@@ -71,10 +72,10 @@ def test_head_worker_start_failure_closes_admission(monkeypatch, configured_core
     worker = Mock()
     worker.return_value.start.side_effect = RuntimeError("cannot start thread")
     monkeypatch.setattr(head.threading, "Thread", worker)
-    close = Mock(wraps=driver._completion_gate.close)
-    monkeypatch.setattr(driver._completion_gate, "close", close)
     assert "error" in driver.dispatch("reset", {"confirm_motion": True})
-    close.assert_called_once_with(worker.call_args.kwargs["args"][0])
+    driver.response_sent(ActionId(worker.call_args.kwargs["args"][0]))
+    assert driver.active_id is None and driver.worker is None
+    assert not driver._response_sent.is_set()
     assert not gate.locked()
     assert driver.dispatch("info", {})["state"] == "ready"
 
@@ -844,13 +845,14 @@ def test_body_power_bit_does_not_count_as_head_power():
 
 def test_head_rejects_boolean_position_received_with_heartbeat(monkeypatch):
     session = InexHeadSession(None, threading.Event())
+    session.owned = True
     readings = feedback()
     now = time.monotonic()
     session.state = {topic: (now, value) for topic, value in readings.items()}
 
     async def receive_heartbeat(*_):
         readings["joint/state"]["pos"]["waist"][0] = True
-        return {"mine": True}
+        return {"mine": True, "held": True}
 
     rpc = AsyncMock(side_effect=receive_heartbeat)
     monkeypatch.setattr(session, "rpc", rpc)
@@ -911,12 +913,58 @@ def test_contradictory_ownership_prevents_power_on(held):
     assert [call.args[0] for call in session.rpc.await_args_list] == ["session/heartbeat", "session/status"]
 
 
+@pytest.mark.parametrize("powered", [False, True])
+def test_renewal_without_held_refuses_power_and_loading_and_releases_own_session(powered, native_head):
+    # A valid pre-acquire reply does not guarantee later status frames are complete.
+    replies = [{"mine": False, "held": False}, {"mine": True}, {"ok": True}, {"mine": True},
+               {}, {"mine": False}]
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(side_effect=[
+        {"id": i, "result": result} for i, result in enumerate(replies, 1)
+    ]))
+    session = InexHeadSession(socket, threading.Event())
+    readings = feedback()
+    if not powered:
+        readings[head.SYSTEM].update(powered_mask=0, state=0)
+    session.state = {k: (time.monotonic(), v) for k, v in readings.items()}
+
+    async def attempt():
+        await session.acquire_control()
+        try:
+            with pytest.raises(RuntimeError, match="held"):
+                if powered:
+                    await session.move([10, 0], 3)
+                else:
+                    await session.ensure_head_power(time.monotonic() + 5)
+        finally:
+            await session.close()
+
+    asyncio.run(attempt())
+    assert [c.args[0]["method"] for c in socket.send_json.await_args_list] == [
+        "session/status", "session/acquire", "session/heartbeat", "session/status",
+        "session/release", "session/status",
+    ]
+    assert not session.owned and not session.pending and not session.motion_requested
+    assert session.load_state is None
+    native_head.stdin.write.assert_not_called()
+
+
+def test_missing_held_during_motion_preserves_unconfirmed_stop_warning():
+    session = InexHeadSession(None, threading.Event())
+    session.owned = session.motion_requested = True
+    session.rpc = AsyncMock(side_effect=[{"mine": True}, {"mine": True}])
+    with pytest.raises(head.HeadCleanupError, match="未确认头部停止"):
+        asyncio.run(session.renew_lease())
+    asyncio.run(session.close())
+    assert not session.owned
+    assert [c.args[0] for c in session.rpc.await_args_list] == ["session/heartbeat", "session/status"]
+
+
 @pytest.mark.parametrize("heartbeat", [{"status": 0}, {"mine": True}])
 @pytest.mark.parametrize("mine", [True, False, 1, None])
 def test_head_heartbeat_checks_ownership_before_move(mine, heartbeat):
     replies = [
         {"id": 1, "result": heartbeat},
-        {"id": 2, "result": {} if mine is None else {"mine": mine}},
+        {"id": 2, "result": {"held": True} if mine is None else {"mine": mine, "held": True}},
         {"id": 3, "result": {"status": 0}},
         {"id": 4, "result": {"held": True, "mine": True}},
         {"id": 5, "result": {"motion_mode": 1, "motion_active": 1}},
@@ -993,7 +1041,7 @@ def test_head_rechecks_control_and_feedback_between_load_and_start(event, native
     assert [c.args[0]["method"] for c in socket.send_json.await_args_list] == [
         "session/heartbeat", "session/status", "robot/load_joint_waypoints", "session/status",
     ]
-    if event == "timeout":
+    if event in ("timeout", "missing"):
         # A late reply to the timed-out check cannot authorize cancellation.
         frames.extend([
             {"id": 5, "result": {"held": True, "mine": True}},
@@ -1060,7 +1108,7 @@ def test_scan_dwell_renews_lease_until_operator_takes_over(monkeypatch):
         async def send_json(self, message):
             assert message["params"] == {}
             sent.append(message["method"])
-            result = {"ok": True} if message["method"] == "session/heartbeat" else {"mine": True}
+            result = {"ok": True} if message["method"] == "session/heartbeat" else {"mine": True, "held": True}
             self.reply = {"id": message["id"], "result": result}
 
         reply = None
@@ -1172,7 +1220,10 @@ def _plan(seq=4, active=0, part=3, mode=3, state=0, fault=0, index=0, count=1):
 ])
 def test_head_sdk_worker_pins_endpoint_and_selects_peer_before_connect(
         monkeypatch, native_head, host, source, inherited, expected_peer, valid_queue):
-    monkeypatch.setattr(os, "environ", {"INEX_PEER_WHITELIST": inherited} if inherited else {})
+    env = {"INEX_MACHINE_ID": "local-client"}
+    if inherited:
+        env["INEX_PEER_WHITELIST"] = inherited
+    monkeypatch.setattr(os, "environ", env)
     route = MagicMock()
     route.__enter__.return_value.getsockname.return_value = (source, 0)
     if source is None:
@@ -1186,6 +1237,7 @@ def test_head_sdk_worker_pins_endpoint_and_selects_peer_before_connect(
     def connect(timeout_ms):
         assert os.getenv("INEX_CONNECT") == f"tcp/{host}:7447"
         assert os.getenv("INEX_PEER_WHITELIST") == expected_peer
+        assert os.getenv("INEX_MACHINE_ID") == "local-client"
         return 0
 
     client.connect.side_effect = connect
@@ -1513,16 +1565,15 @@ def test_head_start_and_halt_use_controller_deadlines_without_slowing_heartbeat(
 def test_head_cannot_release_a_teaching_admission_or_a_plain_id():
     driver = enabled_driver()
     teach = AcceptedTeachAction("point2point_teach")
-    motion = head.AdmittedAction("head-id")
-    driver._completion_gate.open(str(motion))
+    motion = ActionId("head-id")
+    driver.active_id = str(motion)
     driver.response_sent(teach)
     driver.response_sent(str(motion))
-    driver.response_sent(head.AdmittedAction("unrelated-id"))
-    assert not driver._completion_gate.wait(str(motion), timeout=0)
-    driver._completion_gate.open(str(motion))
+    driver.response_sent(ActionId("unrelated-id"))
+    assert not driver._response_sent.is_set()
     driver.response_sent(motion)
     driver.response_sent(motion)
-    assert driver._completion_gate.wait(str(motion), timeout=0)
+    assert driver._response_sent.is_set()
     assert not teach.written.done()
 
 
@@ -1563,6 +1614,9 @@ def test_rejected_gesture_does_not_fail_later_teardown(monkeypatch, configured_c
     complete = capture_completion(monkeypatch)
     retry = driver.dispatch("reset", {"confirm_motion": True})
     worker = driver.worker
+    driver.response_sent(action["action_id"])
+    driver.response_sent(str(retry["action_id"]))
+    assert not driver._response_sent.is_set()
     driver.response_sent(retry["action_id"])
     assert complete()[:2] == (retry["action_id"], "completed")
     worker.join(timeout=2)
@@ -2118,9 +2172,9 @@ def test_unconfirmed_completion_blocks_next_motion(monkeypatch, capsys, reply_wr
     monkeypatch.setattr(driver, "execute", execute)
     cancelled = threading.Event()
     action_id = "head_gesture_test"
-    driver._completion_gate.open(action_id)
+    driver.active_id = action_id
     if reply_written:
-        driver.response_sent(head.AdmittedAction(action_id))
+        driver.response_sent(ActionId(action_id))
     else:
         monkeypatch.setattr(head, "MCP_RESPONSE_TIMEOUT_SECONDS", 0)
     driver.run_action(action_id, [], 25, {}, cancelled, notify, action="reset")
@@ -2152,8 +2206,8 @@ def test_callback_exception_keeps_motion_blocked(monkeypatch, capsys, failure):
     driver = enabled_driver()
     monkeypatch.setattr(driver, "execute", AsyncMock())
     action_id = "head_gesture_bad_ack"
-    driver._completion_gate.open(action_id)
-    driver.response_sent(head.AdmittedAction(action_id))
+    driver.active_id = action_id
+    driver.response_sent(ActionId(action_id))
     driver.run_action(action_id, [], 25, {}, threading.Event(), AsyncMock(side_effect=failure), action="reset")
 
     assert type(failure).__name__ in capsys.readouterr().out
@@ -2180,9 +2234,9 @@ def test_long_motion_does_not_add_another_mcp_timeout(monkeypatch):
     monkeypatch.setattr(head, "time", clock)
     monkeypatch.setattr(driver, "execute", AsyncMock())
     action_id = "head_gesture_test"
-    monkeypatch.setattr(driver._completion_gate, "wait", Mock(return_value=True))
+    monkeypatch.setattr(driver._response_sent, "wait", Mock(return_value=True))
     driver.run_action(action_id, [], 25, {}, threading.Event(), AsyncMock(), action="reset")
-    driver._completion_gate.wait.assert_called_once_with(action_id, timeout=0)
+    driver._response_sent.wait.assert_called_once_with(timeout=0)
     schema = driver.get_tool()["inputSchema"]
     assert head.MAX_SEQUENCE_SECONDS == 52
     assert head.HALT_CONFIRM_S == 4

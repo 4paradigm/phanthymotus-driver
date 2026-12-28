@@ -7,7 +7,12 @@ from .inex_sdk_rpc import InexRpcError
 from .joint_controller import LEASE_RELEASE_TIMEOUT_S, PLAN, RPC_REPLY_TIMEOUT_S, TOPICS
 
 
-def checked_result(method, response, *, require_motion_ack=True):
+def owns_lease(status):
+    """Only a direct status response can positively confirm head ownership."""
+    return status.get("mine") is True and status.get("held") is True
+
+
+def checked_result(method, response):
     error = response.get("error")
     if error is not None:
         code = error.get("code") if isinstance(error, dict) else None
@@ -19,6 +24,7 @@ def checked_result(method, response, *, require_motion_ack=True):
     for field in ("status", "error_code", "reject_reason"):
         if field in result and (type(result[field]) is not int or result[field] != 0):
             raise InexRpcError(f"iNex rejected {method} ({field})")
+    has_status = "status" in result or "error_code" in result
     # Power uses CodeRep.code. head_limits validates the two axes and bounds
     # on a data-only reply to the read-only soft-limit query.
     if method == "robot/power_on":
@@ -27,9 +33,16 @@ def checked_result(method, response, *, require_motion_ack=True):
             raise InexRpcError("iNex 上电回执缺少有效的整数 code，未确认上电，请在 HMI 核对")
         if code != 0:
             raise InexRpcError(f"iNex 上电失败 (iNex code {code})")
-    elif (require_motion_ack and method != "robot/get_soft_limits"
-          and method.startswith(("robot/", "plan/"))
-          and not ({"status", "error_code"} & result.keys())):
+    elif method in ("robot/halt", "robot/start_joint_waypoint_path") and not has_status:
+        # Older HMIs return MotionRep only. A halt can be acknowledged
+        # while braking, so the caller still checks post-brake feedback.
+        allowed = {(0, 0), (0, 1), (1, 1)} if method == "robot/halt" else {(1, 1)}
+        if (result.keys() != {"motion_mode", "motion_active"}
+                or any(type(value) is not int for value in result.values())
+                or (result["motion_mode"], result["motion_active"]) not in allowed):
+            raise InexRpcError(f"Unexpected iNex {method} motion acknowledgement")
+    elif (method != "robot/get_soft_limits" and method.startswith(("robot/", "plan/"))
+          and not has_status):
         fields = ", ".join(sorted(result)[:12]) or "none"
         raise InexRpcError(f"iNex {method} did not acknowledge success (result fields: {fields})")
     if method != "session/heartbeat" and result.get("ok", True) is not True:
@@ -42,7 +55,6 @@ class InexSocketSession:
 
     rpc_timeout = 3.0
     halt_timeout = None
-    legacy_ack_methods = frozenset()
 
     def __init__(self, socket, part):
         self.socket = socket
@@ -120,10 +132,7 @@ class InexSocketSession:
                 await receive(remaining)
                 if check_feedback is not None:
                     check_feedback()
-            return checked_result(
-                method, self.pending[request_id],
-                require_motion_ack=method not in self.legacy_ack_methods,
-            )
+            return checked_result(method, self.pending[request_id])
         finally:
             del self.pending[request_id]
 
@@ -133,12 +142,7 @@ class InexSocketSession:
             raise InexRpcError("iNex control is already owned")
         self.owned = True
 
-    async def confirm_lease(self):
-        status = await self.rpc("session/status", {})
-        if status.get("mine") is not True or ("held" in status and status["held"] is not True):
-            self.control_transferred()
-
-    async def renew_lease(self):
+    async def _heartbeat(self):
         reply = await self.rpc("session/heartbeat", {})
         if reply.get("mine") is False:
             self.control_transferred()
@@ -148,9 +152,6 @@ class InexSocketSession:
                         else reply.get("ok") is True or reply.get("status") == 0)
         if not acknowledged:
             raise RuntimeError("无法确认 iNex 控制权")
-        # Match joint_controller.InexSession: a takeover can follow even a
-        # positive heartbeat. Check ownership again on this same socket.
-        await self.confirm_lease()
 
     async def release_lease(self):
         if not self.owned:

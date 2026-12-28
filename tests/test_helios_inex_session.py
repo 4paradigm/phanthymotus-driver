@@ -20,14 +20,44 @@ def test_joint_and_socket_clients_share_protocol_definitions():
 
 @pytest.mark.parametrize("side", ["head", "left", "right", "body"])
 @pytest.mark.parametrize("heartbeat", [{"mine": True}, {"ok": True}, {"status": 0}])
-def test_lease_renewal_detects_takeover_after_successful_heartbeat(side, heartbeat):
-    client = InexHeadSession(None, threading.Event()) if side == "head" else joint_controller.InexSession(side)
+@pytest.mark.parametrize("takeover", [False, True])
+def test_renewal_and_release_match_the_same_socket_replies(side, heartbeat, takeover):
+    # Use the actual RPC loops. A duplicate heartbeat acknowledgement must
+    # never stand in for a status reply, even when it contains both flags.
+    frames = [
+        {"id": 1, "result": heartbeat},
+        {"id": 1, "result": {"mine": True, "held": True}},
+        {"id": 2, "result": {"mine": not takeover, "held": True}},
+        {"method": "session/control", "params": {"mine": False}},
+        {"id": 3, "result": {}},
+        {"id": 4, "result": {"mine": False, "held": False}},
+    ]
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(side_effect=frames), close=AsyncMock())
+    if side == "head":
+        client = InexHeadSession(socket, threading.Event())
+    else:
+        client = joint_controller.InexSession(side)
+        client.socket = socket
+        client.client = Mock(close=AsyncMock())
     client.owned = True
-    client.rpc = AsyncMock(side_effect=[heartbeat, {"held": True, "mine": False}])
-    with pytest.raises(RuntimeError, match="控制权已转移|cannot verify iNex control lease"):
-        asyncio.run(client.renew_lease())
+
+    async def exercise():
+        if takeover:
+            with pytest.raises(RuntimeError, match="控制权已转移|cannot verify iNex control lease"):
+                await client.renew_lease()
+        else:
+            await client.renew_lease()
+        assert client.owned is (not takeover)
+        await client.close()
+
+    asyncio.run(exercise())
+    methods = ["session/heartbeat", "session/status"]
+    if not takeover:
+        methods += ["session/release", "session/status"]
+    assert [c.args[0] for c in socket.send_json.await_args_list] == [
+        {"jsonrpc": "2.0", "id": i, "method": method, "params": {}} for i, method in enumerate(methods, 1)
+    ]
     assert not client.owned
-    assert [call.args[0] for call in client.rpc.await_args_list] == ["session/heartbeat", "session/status"]
 
 
 @pytest.mark.parametrize("side", ["head", "left", "right", "body"])
