@@ -65,6 +65,8 @@ TORSO_JOINT_NAMES = (
 ARM_JOINT_NAMES = tuple(
     f"zarm_{side}{i}_joint" for side in ("l", "r") for i in range(1, 8)
 )
+# Wire convention: zhead_1_joint is yaw (left-positive), zhead_2_joint is pitch
+# (down-positive, matching /sensors_data_raw q[19] and /robot_head_motion_data.joint_data[1]).
 HEAD_JOINT_NAMES = ("zhead_1_joint", "zhead_2_joint")
 WHOLE_BODY_JOINT_NAMES = TORSO_JOINT_NAMES + ARM_JOINT_NAMES + HEAD_JOINT_NAMES
 TORSO_DOF = len(TORSO_JOINT_NAMES)  # 4
@@ -195,6 +197,22 @@ def _parse_urdf_head_bounds(urdf_xml: str) -> list[tuple[float, float]] | None:
             return None
         out.append((lo, hi))
     return out
+
+
+def _check_baseline_in_bounds(q0: list[float], desc: dict) -> str | None:
+    """Fail closed if the measured rest pose is outside verified [lower, upper] bounds."""
+    limits = desc.get("limits") or {}
+    lower = limits.get("lower") or ()
+    upper = limits.get("upper") or ()
+    names = desc.get("joint_names") or WHOLE_BODY_JOINT_NAMES
+    for i, val in enumerate(q0):
+        if i < len(lower) and i < len(upper):
+            if val < lower[i] or val > upper[i]:
+                return (
+                    f"measured baseline for {names[i]} ({val:.4f} rad) "
+                    f"outside verified bounds [{lower[i]:.4f}, {upper[i]:.4f}] (fail-closed)"
+                )
+    return None
 
 
 def build_descriptor(
@@ -722,12 +740,14 @@ class WholeBodyServo:
         limits_verified = bool(leg_b and arm_b and head_b)
         ros1 = getattr(self.bundle, "ros1", None)
         ros1_connected = bool(getattr(ros1, "connection", (False, 0))[0]) if ros1 is not None else False
+        ownership_fn = getattr(self.bundle, "control_ownership", None)
+        control_ownership = ownership_fn() if callable(ownership_fn) else None
         with self._lock:
             out = {
-                "state": "paused" if self._paused else ("running" if self._running else "idle"),
+                "state": "idle" if not self._running else ("paused" if self._paused else "running"),
                 "running": self._running and not self._paused,
                 "connected": self._running and (self._dry_run or ros1_connected),
-                "paused": self._paused,
+                "paused": self._running and self._paused,
                 "dry_run": self._dry_run,
                 "limits_verified": limits_verified,
                 "urdf_topic": self._urdf_topic,
@@ -741,6 +761,8 @@ class WholeBodyServo:
                 "stood_down": bool(self._sink.stats().get("stood_down", False)) if self._sink is not None else False,
                 "last_outcome": dict(self._last_outcome) if self._last_outcome else None,
             }
+            if control_ownership is not None:
+                out["control_ownership"] = control_ownership
             if self._urdf_pub.last_error:
                 out["urdf_error"] = self._urdf_pub.last_error
             if self._error:
@@ -822,6 +844,10 @@ class WholeBodyServo:
             urdf_topic=self._urdf_topic,
             dry_run=self._dry_run,
         )
+        if q0 is not None and not self._dry_run:
+            oob = _check_baseline_in_bounds(q0, desc)
+            if oob is not None:
+                return {"state": "error", "error": oob}
         sink = ControlSink(
             desc,
             apply=self._apply,
@@ -1043,6 +1069,10 @@ class WholeBodyServo:
             urdf_topic=self._urdf_topic,
             dry_run=self._dry_run,
         )
+        if q0 is not None and not self._dry_run:
+            oob = _check_baseline_in_bounds(q0, desc)
+            if oob is not None:
+                return {"state": "error", "error": oob}
         new_sink = ControlSink(
             desc,
             apply=self._apply,
@@ -1073,7 +1103,8 @@ class WholeBodyServo:
         # sends zero_head() / /enable_control=False. Lock order: tracker.lock -> _pub_lock -> _lock.
         with self._pub_lock:
             with self._lock:
-                self._paused = True
+                if self._running:
+                    self._paused = True
                 self._pending_cmd = None
                 self._session += 1
                 self._leases.clear()
@@ -1183,15 +1214,15 @@ class WholeBodyServo:
                     finally:
                         self._tick_session = None
                     if tick_out is not None:
-                        prev_reason = None
+                        prev_verdict = None
                         with self._lock:
                             if self._session == session:
-                                prev_reason = (self._last_outcome or {}).get("reason")
+                                prev_verdict = (self._last_outcome or {}).get("verdict")
                                 self._last_outcome = {
                                     "verdict": tick_out.verdict.value,
                                     "reason": tick_out.reason,
                                 }
-                        if tick_out.reason != prev_reason:
+                        if tick_out.verdict.value != prev_verdict:
                             _log(f"tick verdict={tick_out.verdict.value} reason={tick_out.reason}")
                 check_snap = None
                 with self._lock:

@@ -762,6 +762,39 @@ def test_initial_publish_uncertain_motion_send_pauses_bundle_and_clears_primary_
         servo.close()
 
 
+def test_start_and_resume_refuse_out_of_bounds_baseline_and_idle_mark_paused_stays_idle():
+    # 1. Idle card after bundle.pause() -> mark_paused() must stay state="idle", paused=False
+    bundle = _FakeBundle(verified=True)
+    bundle.control_ownership = lambda: {"arms": None, "lower_body": None, "head": None}
+    servo = WholeBodyServo(bundle, node=_FakeNode())
+    try:
+        servo.mark_paused()
+        info = servo.dispatch("info")
+        assert info["state"] == "idle"
+        assert info["paused"] is False
+        assert info["control_ownership"] == {"arms": None, "lower_body": None, "head": None}
+
+        # 2. Out-of-bounds measured baseline (+26.0 deg > +25.0 deg head pitch) must fail closed on start
+        q_oob = [0.0] * DOF
+        q_oob[TORSO_DOF + ARM_DOF + 1] = math.radians(26.0)
+        bundle.sensors.joint_positions = lambda: (q_oob, time.monotonic(), None)
+        res = servo.dispatch("start", {"input_topic": "/a/cmd"})
+        assert res["state"] == "error"
+        assert "outside verified bounds" in res["error"]
+
+        # 3. Valid baseline starts cleanly, then out-of-bounds baseline fails closed on resume
+        q_ok = [0.0] * DOF
+        bundle.sensors.joint_positions = lambda: (q_ok, time.monotonic(), None)
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
+        assert servo.dispatch("pause")["state"] == "paused"
+        bundle.sensors.joint_positions = lambda: (q_oob, time.monotonic(), None)
+        res_resume = servo.dispatch("resume")
+        assert res_resume["state"] == "error"
+        assert "outside verified bounds" in res_resume["error"]
+    finally:
+        servo.close()
+
+
 def test_preempt_between_primary_and_secondary_lease_leaves_no_stale_lease():
     bundle = _FakeBundle(verified=True)
     orig_begin = bundle.tracker.begin
