@@ -1,0 +1,454 @@
+"""Guard ActuCore Navi twist commands before handing a lease to the VMR worker."""
+
+import copy
+import json
+import math
+import os
+import re
+import socket
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+from common.control import ControlSink, parse_descriptor
+from common.vendor_runtime import tool
+
+from .chassis_move import MAX_ANGULAR_DEG_S, MAX_LINEAR_M_S
+from .relative_move import DRIVER_ROOT, _positive
+from .relative_move_worker import (
+    ANGULAR_ACCEL,
+    AT_REST_M,
+    AT_REST_RAD,
+    AT_REST_S,
+    FRESH_S,
+    LINEAR_ACCEL,
+)
+
+ZERO = (0.,) * 6
+HZ = 10
+TOPIC = "/actucore/navi/cmd"
+
+
+def descriptor(config):
+    # The existing translation and turn caps are ceilings, not servo calibration.
+    vx = min(_positive(config, "servo_max_linear_m_s", 0.1), MAX_LINEAR_M_S,
+             _positive(config, "chassis_max_linear_m_s", MAX_LINEAR_M_S),
+             _positive(config, "relative_max_linear_m_s", 0.3))
+    wz = min(_positive(config, "servo_max_angular_rad_s", 0.25),
+             math.radians(min(MAX_ANGULAR_DEG_S, _positive(config, "chassis_max_angular_deg_s", MAX_ANGULAR_DEG_S))),
+             math.radians(_positive(config, "relative_max_angular_deg_s", 30)))
+    raw = {
+        "control_interface": "motus.control/1", "mode": "twist", "dof": 6,
+        "joint_names": ["vx", "vy", "vz", "wx", "wy", "wz"], "frame": "base_link",
+        "groups": [{"name": "base", "resource": "base", "offset": 0, "count": 6}],
+        "units": {"linear": "m/s", "angular": "rad/s", "time": "s"}, "force_torque": None,
+        "limits": {"lower": [0, 0, 0, 0, 0, -wz], "upper": [vx, 0, 0, 0, 0, wz],
+                   "max_delta_per_step": [LINEAR_ACCEL / HZ, 1e-6, 1e-6, 1e-6, 1e-6,
+                                          ANGULAR_ACCEL / HZ], "zero_immediate": True},
+        "rate": {"expected_hz": HZ, "max_hz": HZ, "watchdog_ms": 300,
+                 "max_command_ttl_ms": 300, "max_obs_age_ms": 500},
+    }
+    parse_descriptor(raw)
+    return raw
+
+
+def fresh(sample, now):
+    try:
+        stamps = sample["sample_timestamps_ms"]
+        measured = (sample["position"][0], sample["position"][1], sample["rpy"][2],
+                    sample["velocity"][0], sample["velocity"][1], sample["yaw_speed"])
+        return (sample["available"] is True
+                and all(type(v) in (int, float) and math.isfinite(v) for v in measured)
+                and all(0 <= now - stamps[k] <= FRESH_S * 1000 for k in ("pose", "speed")))
+    except (TypeError, KeyError, IndexError, OverflowError):
+        return False
+
+
+def stationary(read, timeout=2.5, *, cancel=None):
+    """Require new speed AND pose observations across a quiet interval after release."""
+    start = time.time() * 1000
+    end = time.monotonic() + timeout
+    anchor = None
+    while time.monotonic() < end:
+        if cancel is not None and cancel.is_set():
+            return False
+        sample = read()
+        if (not fresh(sample, time.time() * 1000)
+                or min(sample["sample_timestamps_ms"].values()) <= start
+                or any(v != 0 for v in (*sample["velocity"][:2], sample["yaw_speed"]))):
+            anchor = None
+        else:
+            stamps = sample["sample_timestamps_ms"]
+            x, y = sample["position"][:2]
+            yaw = sample["rpy"][2]
+            if (anchor is None or math.hypot(x - anchor[0], y - anchor[1]) > AT_REST_M
+                    or abs(math.remainder(yaw - anchor[2], math.tau)) > AT_REST_RAD):
+                anchor = x, y, yaw, max(stamps.values()), time.monotonic()
+            elif (min(stamps.values()) - anchor[3] >= AT_REST_S * 1000
+                  and time.monotonic() - anchor[4] >= AT_REST_S):
+                return True
+        time.sleep(0.04)
+    return False
+
+
+class HeliosBaseServo:
+    PREFIX = "base_servo"
+
+    def __init__(self, config, namespace, ros2, relative, odometry):
+        self.raw = descriptor(config)
+        preview = config.get("loco_servo")
+        self.preview_enabled = isinstance(preview, dict) and preview.get("enabled", True) is True
+        self.enabled = (not self.preview_enabled and config.get("servo_motion_enabled") is True
+                        and "servo_max_linear_m_s" in config and "servo_max_angular_rad_s" in config)
+        self.namespace, self.ros2 = namespace, ros2
+        self.relative, self.read = relative, odometry.payload
+        self.lock = threading.RLock()
+        self.node = self.sub = self.thread = None
+        self.cancel = threading.Event()
+        self.want_idle = True
+        self.state, self.topic, self.dry = "idle", TOPIC, True
+        self.writes = 0
+        self.fault = self.last = self.zeroed = self.released = self.confirmed = None
+        self.received = self.accepted = self.rejected = 0
+        self.output = ZERO
+        self.deadline = 0.
+        self.sink = None
+        self.last_seq = -1
+
+    def get_tool(self):
+        actions = {
+            "start": (["input_topic", "input_topics", "dry_run", "confirm_motion"], "订阅 Navi 速度流，默认空跑"),
+            "pause": ([], "暂停并停车释放控速"), "stop": ([], "停用订阅并停车释放控速"),
+            "resume": (["confirm_motion"], "重新准入，只接受恢复后生成的帧"),
+            "info": ([], "查询控制描述、帧统计、停车与释放证据"),
+        }
+        schema = {"type": "object", "required": ["action"], "properties": {
+            "action": {"type": "string", "enum": list(actions)},
+            "input_topic": {"type": "string", "description": f"绝对 ROS 速度话题，缺省 {TOPIC}"},
+            "input_topics": {"type": "array", "items": {"type": "string"}, "maxItems": 1,
+                             "description": "画布传入的唯一底盘速度话题"},
+            "dry_run": {"type": "boolean", "default": True, "description": "空跑不申请控速、不写底盘"},
+            "confirm_motion": {"type": "boolean", "description": "本次实控已核实独占、失联保护和现场急停"}},
+            "x-action-params": {k: {"params": p, "description": d} for k, (p, d) in actions.items()},
+            "x-resource": "base", "x-is-dangerous": True,
+            "x-hooks": {"on_interrupt_motion": {"action": "pause"},
+                        "on_interrupt_all": {"action": "pause"}}}
+        card = tool(self.PREFIX, "actuator", "执行官方 Navi 连续速度，前进 m/s、偏航 rad/s，默认空跑。",
+                    schema, topic_in=[{"format": "control/velocity", "default_topic": TOPIC}])
+        card["control_interface"] = copy.deepcopy(self.raw)
+        return card
+
+    def start(self):
+        # Bundle bootstrap must never arm, subscribe or open a vendor client.
+        pass
+
+    def stop(self):
+        self.dispatch("stop", {})
+        if self.thread:
+            self.thread.join(timeout=9)
+            if self.thread.is_alive() or self.confirmed is False:
+                raise RuntimeError("base_servo stop unconfirmed")
+
+    def _info(self):
+        stopping = self.cancel.is_set() and self.state in ("loading", "ready")
+        return {"state": "stopping" if stopping else self.state, "input_topic": self.topic, "dry_run": self.dry,
+                "topic_in": [{"topic": self.topic, "format": "control/velocity"}] if self.sub is not None else [],
+                "preview_enabled": self.preview_enabled,
+                "motion_enabled": self.enabled, "control_interface": copy.deepcopy(self.raw),
+                "last_seq": self.last_seq,
+                "received": self.received, "accepted": self.accepted, "rejected": self.rejected,
+                "last": self.last, "output": list(self.output), "error": self.fault,
+                "acknowledged_writes": self.writes,
+                "remaining_ms": max(0, int((self.deadline - time.monotonic()) * 1000)),
+                "zero_accepted": self.zeroed, "released": self.released, "stop_confirmed": self.confirmed}
+
+    def _subscribe(self, session):
+        from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
+        from std_msgs.msg import String
+
+        self.node = Node("helios_base_servo", namespace=self.namespace, context=self.ros2.ctx_core)
+        self.ros2.executor_core.add_node(self.node)
+        self.sub = self.node.create_subscription(
+            String, self.topic, lambda msg: self._receive(msg.data, session), qos_profile_sensor_data)
+
+    def _detach(self):
+        if self.node is not None:
+            self.ros2.executor_core.remove_node(self.node)
+            self.node.destroy_node()
+            self.node = self.sub = None
+
+    def _hold(self):
+        self.output = ZERO
+        self.deadline = 0.
+        self.sink.rebase(ZERO)
+        self.pending = None
+
+    def _reset(self):
+        self.first_frame_deadline = time.monotonic() + 3
+        self.sink = ControlSink(
+            self.raw, lambda *_: None, on_watchdog=self._hold, on_abort=self._hold,
+            hold_on_command_expiry=True, require_live_lease=True, require_observation=True,
+            max_ttl_ms=300, future_tolerance_ms=30, min_stamp_ms=time.time() * 1000)
+        self._hold()
+        self.next_frame = 0.
+
+    def _check_target(self, frame):
+        # Navi also produces six-axis head commands. Check both explicit routing
+        # and its periodic descriptor echo; never interpret preview-only frames.
+        echo = frame.get("control_interface", {})
+        if not isinstance(echo, dict) or echo.get("control_interface", "motus.control/1") != "motus.control/1":
+            raise ValueError("invalid descriptor echo")
+        expected = {k: self.raw[k] for k in ("frame", "mode", "dof", "joint_names", "units")}
+        expected.update(format="control/velocity", resource="base", frame_id="base_link")
+        for meta in (frame, echo):
+            groups = meta.get("groups", self.raw["groups"])
+            if (not isinstance(groups, list) or len(groups) != 1 or not isinstance(groups[0], dict)
+                    or any(groups[0].get(k) != v for k, v in self.raw["groups"][0].items())):
+                raise ValueError("expected one base group")
+            for item in (meta, groups[0]):
+                if (item.get("dry_run", False) is not False or item.get("physical_output", True) is not True
+                        or any(item.get(k, v) != v for k, v in expected.items())):
+                    raise ValueError("not a base command")
+
+    def _receive(self, data, session):
+        with self.lock:
+            if session is not self.cancel or session.is_set() or self.state != "ready":
+                return
+            self.received += 1
+            try:
+                frame = json.loads(data) if len(data) <= 65536 else None
+                if not isinstance(frame, dict) or frame.get("source") != "mcp__actucore__navi":
+                    raise ValueError("invalid Navi source")
+                self._check_target(frame)
+                if type(frame.get("seq")) is not int or frame["seq"] <= self.last_seq:
+                    raise ValueError("stale sequence")
+                values = frame.get("values")
+                if not isinstance(values, list) or len(values) != 6:
+                    raise ValueError("expected six twist axes")
+                limits = self.raw["limits"]
+                # ControlSink clamps steps before checking limits. Reject out-of-domain
+                # inputs first, so a bad command cannot become legal through clamping.
+                if not all(type(v) in (int, float) and lo <= v <= hi
+                           for v, lo, hi in zip(values, limits["lower"], limits["upper"])):
+                    raise ValueError("invalid axis or limit")
+                self._tick(flush=False)
+                if session.is_set():
+                    return
+                if any(values) and time.monotonic() < self.next_frame:
+                    if self.pending is not None and frame["seq"] <= self.pending["seq"]:
+                        raise ValueError("out-of-order queued command")
+                    # Only the latest sample survives a burst. Revalidate at use, never
+                    # extend its TTL or give a queued nonzero command priority over zero.
+                    self.pending = frame
+                    return
+                self._submit(frame)
+            except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+                self.rejected += 1
+                self.last = {"verdict": "rejected", "reason": str(exc)[:160]}
+
+    def _submit(self, frame):
+        result = self.sink.submit(frame)
+        self.last = {"verdict": result.verdict.value, "reason": result.reason}
+        if not result.applied:
+            self.rejected += 1
+            return
+        self.pending = None
+        self.accepted += 1
+        self.last_seq = frame["seq"]
+        self.output = result.values
+        self.deadline = result.expires_at_ms / 1000 if any(self.output) else 0.
+        self.next_frame = (int(time.monotonic() * 1000) + 1000 // HZ) / 1000
+
+    def _tick(self, *, flush=True):
+        if not self.dry and not self.accepted and time.monotonic() >= self.first_frame_deadline:
+            self.fault = "no_command"
+            self.cancel.set()
+            return
+        moving = bool(self.deadline)
+        outcome = self.sink.tick()
+        if outcome and not self.dry and self.accepted:
+            self.fault = "command_expired" if moving else None
+            self.cancel.set()
+        if outcome and moving:
+            self.last = {"verdict": "hold", "reason": outcome.reason}
+        if flush and self.pending and not self.cancel.is_set() and time.monotonic() >= self.next_frame:
+            frame, self.pending = self.pending, None
+            self._submit(frame)
+
+    def dispatch(self, action, args):
+        with self.lock:
+            if action == "info":
+                return self._info()
+            if action in ("pause", "stop"):
+                self.cancel.set()
+                if self.sink:
+                    self._hold()
+                if self.state == "error" and self.confirmed is not False:
+                    self.state = "idle"
+                if self.state in ("ready", "loading", "stopping"):
+                    self.state = "stopping"
+                elif self.state == "paused" and action == "stop":
+                    self.state = "idle"
+                self.want_idle = action == "stop" or self.want_idle
+                return self._info()
+            if action not in ("start", "resume"):
+                return None
+            try:
+                if self.preview_enabled:
+                    raise ValueError("disable loco_servo preview before starting base_servo")
+                if self.state != ("idle" if action == "start" else "paused"):
+                    raise ValueError("stop before restarting, resume only from paused")
+                if self.thread and self.thread.is_alive():
+                    raise ValueError("session is still stopping")
+                if action == "start":
+                    topics = args.get("input_topics", [])
+                    if not isinstance(topics, list) or len(topics) > 1:
+                        raise ValueError("expected one Navi topic")
+                    topic = args.get("input_topic", topics[0] if topics else TOPIC)
+                    dry = args.get("dry_run", True)
+                    if topics and topics[0] != topic:
+                        raise ValueError("conflicting Navi topics")
+                    if (not isinstance(topic, str) or len(topic) > 240
+                            or not re.fullmatch(r"(/[A-Za-z_][A-Za-z0-9_]*)+", topic)):
+                        raise ValueError("absolute input_topic required")
+                    if type(dry) is not bool:
+                        raise ValueError("dry_run must be boolean")
+                    self.topic, self.dry = topic, dry
+                    self.last_seq = -1
+                if not self.dry and (not self.enabled or args.get("confirm_motion") is not True):
+                    raise ValueError("requires a verified deployment and confirm_motion=true")
+                self._begin()
+                return self._info()
+            except (ValueError, TypeError, RuntimeError, ImportError, OSError) as exc:
+                return {"state": "error", "error": str(exc)}
+
+    def _begin(self):
+        session = threading.Event()
+        if not self.dry:
+            self.relative.reserve_servo(session)
+        self.cancel = session
+        self.writes = 0
+        self.want_idle = False
+        self.fault = self.confirmed = self.zeroed = self.released = self.last = None
+        self.received = self.accepted = self.rejected = 0
+        try:
+            self._reset()
+            self._subscribe(self.cancel)
+            self.state = "ready" if self.dry else "loading"
+            self.thread = threading.Thread(target=self._run, name="helios-base-servo", daemon=True)
+            self.thread.start()
+        except Exception:
+            self.cancel.set()
+            self.state = "idle"
+            self.thread = None
+            if not self.dry:
+                self.relative.release_servo(self.cancel)
+            self._detach()
+            raise
+
+    def _run(self):
+        try:
+            if self.dry:
+                while not self.cancel.wait(0.01):
+                    with self.lock:
+                        self._tick()
+            else:
+                self._live()
+        except Exception as exc:  # noqa: BLE001 - fail closed at the thread boundary
+            self.fault = "stop_unconfirmed" if self.confirmed is False else type(exc).__name__
+        finally:
+            with self.lock:
+                self.cancel.set()
+                self._hold()
+                if not self.dry and self.confirmed is not False:
+                    self.relative.release_servo(self.cancel)
+                if self.confirmed is False or (self.fault and not self.want_idle):
+                    self.state = "error"
+                else:
+                    self.state = "idle" if self.want_idle else "paused"
+                self._detach()
+
+    def _live(self):
+        if not stationary(self.read, cancel=self.cancel):
+            if not self.cancel.is_set():
+                self.fault = "stationary_feedback_required"
+            return
+        if self.cancel.is_set():
+            return
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        with parent, child:
+            caps = self.raw["limits"]["upper"]
+            args = ["/opt/sdk-python/bin/python3.12", "-P", str(Path(__file__).with_name("base_servo_worker.py")),
+                    str(child.fileno()), self.relative._host, str(self.relative._port), str(caps[0]), str(caps[5])]
+            proc = subprocess.Popen(args, pass_fds=(child.fileno(),), env={
+                **os.environ, "PYTHONPATH": os.pathsep.join(("/opt/vmr-sdk/lib", str(DRIVER_ROOT))),
+                "LD_LIBRARY_PATH": "/opt/vmr-sdk/lib"})
+            child.close()
+            parent.settimeout(0.05)
+            try:
+                reason, zeroed, released = self._exchange(parent, proc)
+            finally:
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        self.zeroed, self.released = zeroed, released
+        if reason == "not_admitted":
+            self.confirmed = None  # The worker exited before calling the acquire API.
+            return
+        if reason == "control_refused":
+            # Refusal and timeout can look alike. Do not brake another owner or unlock.
+            self.fault = reason
+            return
+        if reason != "stopped":
+            self.fault = reason
+        if self.confirmed is False:
+            self.confirmed = zeroed is True and released is True and stationary(self.read)
+            if not self.confirmed:
+                self.fault = "stop_unconfirmed"
+
+    def _exchange(self, channel, proc):
+        # The worker requests each sample, so a slow SDK cannot build a queue.
+        until = time.monotonic() + 4
+        while time.monotonic() < until:
+            try:
+                message = channel.recv(512)
+            except TimeoutError:
+                if proc.poll() is not None:
+                    break
+                continue
+            if message not in (b"admit", b"tick", b"ack"):
+                report = json.loads(message)
+                with self.lock:
+                    if report[0] == "not_admitted" and not self.cancel.is_set():
+                        self.fault = "preflight_refused"
+                    self.cancel.set()
+                    self._hold()
+                    self.state = "stopping"
+                return report
+            with self.lock:
+                if not self.cancel.is_set() and not fresh(self.read(), time.time() * 1000):
+                    self.fault = "stale_feedback"
+                    self.cancel.set()
+                if message == b"admit":
+                    if not self.cancel.is_set():
+                        self.confirmed = False  # A lost acquire reply is ambiguous.
+                    channel.send(json.dumps(not self.cancel.is_set()).encode())
+                    until = time.monotonic() + 1
+                    continue
+                if message == b"ack":
+                    self.writes += 1  # Each ack requests the next sample.
+                if not self.cancel.is_set() and self.state == "loading":
+                    self._reset()  # Discard every frame generated during acquisition.
+                    self.state = "ready"
+                if not self.cancel.is_set():
+                    self._tick()
+                packet = None
+                if not self.cancel.is_set():
+                    packet = [self.output[0], self.output[5], self.deadline or time.monotonic() + 0.1]
+                channel.send(json.dumps(packet).encode())
+                until = time.monotonic() + 1
+        raise RuntimeError("worker did not report release")

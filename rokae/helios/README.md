@@ -12,6 +12,7 @@
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 | `base_drive` | actuator | 按 `vx`/`vy`/`vyaw` 和 `duration_s` 移动，在名义终点（速度×时长）停车，通过 ACP 完成；默认关闭 |
+| `base_servo` | actuator | 接收 ActuCore Navi 的 `control/velocity`，默认仅校验速度帧 |
 | `loco_relative_move` | actuator | 按起始机体系前进 / 左移后转向，闭环到位后通过 ACP 完成 |
 | `mic` | sensor | AIUI 麦克风阵列选定声道，`audio/pcm-16k`，接 Perception ASR |
 | `speaker` | actuator | 播放 `audio/pcm-16k`（如 Perception TTS），见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md) |
@@ -151,6 +152,18 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 缺失值保留 null，不补零。不推断 SOH、设计容量或充电状态。单体电压尺度依据实机原始值和总压一致性，仍需厂家明确单位确认。BMS 版本字符串仍会解析校验，但不再发布。协议、来源及限制见 [BATTERY_INTERFACE.md](BATTERY_INTERFACE.md)。
 
 关节默认 1 秒、电池默认 3 秒无有效报文即过期。断线、无效、过期或停止时清空相应数据；无关报文不刷新有效期。关节流的 `received_at_ms` 是 Driver 接收时间；`timestamp_ms` 是发布时刻。没有厂家采样时间，无法仅凭接收计数排除控制器内部数据冻结。
+
+### 视觉导航底盘伺服 `base_servo`
+
+把同一个前视 `camera_rgb` 实例同时接给 `vop` 与 `visual_depth`，将检测结果、深度图和本底盘 `loco_state` 的 `state/odom` 接到 ActuCore `navi`。从 Navi 的 `cmd` 输出（端口 0，`control/velocity`）单独连到本卡。不要同时接入速度预览卡。若同一部署显式启用只读 `loco_servo`，本卡会拒绝启动，避免两套限值参与协商。原生深度与 RGB 是不同光学来源，直接接入前须做时间同步和空间配准。应在目标范围内独立核验深度、视场角及车体净距。
+
+- `info` 在未启动时就提供 `control_interface`。接收 `motus.control/1` 的六轴 `twist`，顺序为 `vx vy vz wx wy wz`，坐标系为 `base_link`。只接受前进速度 `vx`（m/s）和左右偏航 `wz`（rad/s），禁止横移和倒车。输入源为官方 `mcp__actucore__navi`。
+- `start(input_topic, dry_run, confirm_motion)` 按画布实际话题订阅，也接受单元素 `input_topics`，多个话题或两种写法冲突时拒绝启动。缺省话题为 `/actucore/navi/cmd`。每次 start 默认 `dry_run=true`，不占底盘、不启动 SDK 工作者。项目启动后先核对 `info`，再由 Navi 选择目标并执行 `navigate_to`。本卡不发起目标搜索。画布自动启动默认空跑。切换实控前先取消旧目标，单独停止空跑会话，确认 `idle` 后按原话题显式启动实控。等待 `ready` 后才允许发送新目标。3 秒内没有首个有效帧会退出控速。
+- 期望 10 Hz，ControlSink 限制步长、观测年龄 500 ms、指令有效期上限 300 ms、未来时差 30 ms 和看门狗 300 ms。突发非零帧仅保留最新候选，零速优先。实控进程沿用相对移动的 SDK 刷新频率，每次写入前检查剩余有效期。过期或断流不续发旧速度。
+- `pause`、`stop` 和系统运动中断先阻断新帧。收到 `stopping` 后轮询 `info`，检查 `zero_accepted`、`released`、`stop_confirmed`，后者要求新鲜实测速度为零且位姿持续稳定。空跑不产生物理停稳证明。`accepted` 为通过检查的帧数，`output` 为限幅后的输出，`acknowledged_writes` 为工作进程已确认的循环写入次数。三者均不能证明到达。
+- `resume` 仅用于已暂停的会话，重新准入并丢弃旧帧，保留上次接受的序号下限。停止后重新 start。先取消上游旧目标。实控期间收到有效的定时或相对移动请求会中断伺服并拒绝本次移动，确认停稳后由调用方另发新目标。停车未确认将锁住本进程内的新底盘动作，须人工核验现场和控制权，不可通过重启绕开。
+
+**实控限制**　发布配置 `servo_motion_enabled: false`。空跑上限 0.1 m/s 和 0.25 rad/s 仅用于离线验证。只有在独立验证 VMR 排他、底盘自身断流停车、健康和急停、可用空间、反馈时效和制动距离后，才可在经批准的部署配置中启用并明确设置 `servo_max_linear_m_s`、`servo_max_angular_rad_s`。二者还受定时移动和相对移动速度上限约束。伺服、定时移动各有独立开关，开启其中一张卡不会启用另一张。没有通过画布永久开启实控的选项。实控启动要求本次指定 `dry_run=false` 且 `confirm_motion=true`，恢复亦需重新确认。直接调用的并发保护仅覆盖同一进程的定时移动、相对移动和本卡。外部导航、回充、跟随或其他 Driver 仍须独立排除。SDK 调用挂起或整机断电时，软件看门狗无法保证物理制动。
 
 ### 定时移动 `base_drive`
 

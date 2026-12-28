@@ -23,6 +23,7 @@ from .joint_move import HeliosJointMove, TOOL_NAME
 from .joint_controller import InexJointController
 from .relative_move import HeliosRelativeMove
 from .chassis_move import HeliosChassisMove
+from .base_servo import HeliosBaseServo
 from .waist import HeliosWaist
 from .audio import HeliosMic, HeliosSpeaker
 
@@ -46,14 +47,16 @@ def main():
         arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
     relative_move, base_drive = HeliosRelativeMove(config), HeliosChassisMove(config)
     HeliosRelativeMove.share_base(relative_move, base_drive)  # one card drives the base at a time
+    odometry = HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"])
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
                depth_card,
                HeliosImu(config, namespace, ros2),
-               HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
+               odometry,
                relative_move,
                base_drive,
+               HeliosBaseServo(config, namespace, ros2, relative_move, odometry),
                HeliosJointMove(config, controller=arm_control),
                # Shares arm_control's controller: one iNex lease holder per process.
                HeliosWaist(config, controller=arm_control),

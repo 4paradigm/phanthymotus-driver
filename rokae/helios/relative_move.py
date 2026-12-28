@@ -97,6 +97,7 @@ class HeliosRelativeMove:
         # action_id -> event set once the MCP response carrying it has been sent (response_sent).
         self._responses = {}
         self._peers = ()
+        self._servo_cancel = None
 
     @staticmethod
     def share_base(*cards):
@@ -105,7 +106,29 @@ class HeliosRelativeMove:
 
     def busy(self):
         with self._lock:
-            return bool(self._stopping or self._stops_pending or self._proc is not None)
+            return bool(self._stopping or self._stops_pending or self._proc is not None
+                        or self._servo_cancel is not None)
+
+    def reserve_servo(self, cancel):
+        """Use the same admission lock as both move cards. No SDK calls under the lock."""
+        with HeliosRelativeMove._base_lock, self._lock:
+            if (self._servo_cancel is not None or self._stopping or self._stops_pending
+                    or self._proc is not None or self._stop_fault is not None or self._base_taken()):
+                raise ValueError("base busy or stop unconfirmed")
+            self._servo_cancel = cancel
+
+    def release_servo(self, cancel):
+        with HeliosRelativeMove._base_lock, self._lock:
+            if self._servo_cancel is cancel:
+                self._servo_cancel = None
+
+    def _interrupt_servo(self):
+        # Under _base_lock. Only signal; never join the owner or queue the user's move.
+        for card in (self, *self._peers):
+            if card._servo_cancel is not None:
+                card._servo_cancel.set()
+                return True
+        return False
 
     def _base_taken(self):
         """Called under _base_lock: why another base card keeps this one from moving, or None.
@@ -203,6 +226,8 @@ class HeliosRelativeMove:
     def _start(self, launch, reply=None):
         action_id = f"helios_move_{uuid4().hex[:12]}"
         with HeliosRelativeMove._base_lock, self._lock:
+            if self._interrupt_servo():
+                return {"state": "error", "error": "servo interrupted; check base_servo.info before a new move"}
             if self._stopping or self._stops_pending or self._proc is not None:
                 return {"error": "the base is already moving or stopping; send stop_move first"}
             if self._stop_fault is not None:
@@ -293,7 +318,9 @@ class HeliosRelativeMove:
 
     def _stop_move_async(self):
         """ACP stop: a confirmed stop can take up to ~15 s, so report it through a completion."""
-        with self._lock:
+        with HeliosRelativeMove._base_lock, self._lock:
+            if self._interrupt_servo():
+                return {"state": "stopping", "stopped": False, "message": "check base_servo.info for stop confirmation"}
             if self._proc is None and self._stop_fault is None and not self._stops_pending:
                 return {"state": "idle", "stopped": False}
             self._stops_pending += 1
