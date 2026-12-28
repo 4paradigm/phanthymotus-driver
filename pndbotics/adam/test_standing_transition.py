@@ -8,7 +8,7 @@ import unittest
 
 from standing_live.motion import LEAD, TRACKING_ERROR
 from standing_live.transition import (ALIGN, MOTION_LIMIT, NEUTRAL, QUIET, STILL,
-                                      SWITCH_SPEED, Pair, Transition)
+                                      SWITCH_SPEED, WINDOW_DRIFT, Pair, Transition)
 from standing_live.transport import JOINTS, preflight
 
 ANKLE_L = JOINTS.index("anklePitch_Left")
@@ -46,8 +46,48 @@ class SettleGateTests(unittest.TestCase):
     def test_thresholds_raised_by_ten_degrees(self):
         self.assertAlmostEqual(math.degrees(NEUTRAL), 11.0, places=6)
         self.assertAlmostEqual(math.degrees(ALIGN), 10.085943669269623, places=6)
+        # window-internal drift budget stays the original STILL * NOMINAL
+        self.assertAlmostEqual(math.degrees(WINDOW_DRIFT), 0.085943669269623, places=6)
         self.assertAlmostEqual(math.degrees(LEAD), 15.0, places=6)
         self.assertAlmostEqual(math.degrees(TRACKING_ERROR), 20.0, places=6)
+
+    def test_slow_neck_drift_never_looks_still(self):
+        # 4 deg/s on the neck: below STILL per sample (0.0698 rad/s), so only
+        # the window-spread check can reject it. With WINDOW_DRIFT=0.08594 deg
+        # a 0.5 s window (2 deg spread) must never become candidate.
+        gate = gate_for()
+        neck = JOINTS.index("neckPitch")
+        for i in range(1, 260):
+            q = [0.0] * 31
+            q[neck] = math.radians(4.0) * (i * 0.01)
+            r = gate.observe(pair(i * 0.01, q=q))
+            self.assertNotEqual(r["stage"], "candidate", i)
+        self.assertIsNone(gate.failure)
+        # After motion stops a fresh window settles normally.
+        stopped = list(q)
+        for i in range(260, 330):
+            r = gate.observe(pair(i * 0.01, q=stopped))
+        self.assertEqual(gate.last["stage"], "candidate")
+        gate.lock()
+
+    def test_post_grant_slow_drift_drops_candidate_then_recovers(self):
+        gate = gate_for()
+        for i in range(60):
+            gate.observe(pair(i * 0.01))
+        gate.lock()
+        neck = JOINTS.index("neckPitch")
+        q = [0.0] * 31
+        for i in range(1, 120):          # 4 deg/s for 1.2 s after grant
+            q[neck] = math.radians(4.0) * (i * 0.01)
+            r = gate.observe(pair(0.60 + i * 0.01, q=q))
+            # A sliding window needs ~3 samples (21 ms) to see 0.08594 deg of
+            # drift; after that it can never remain candidate while drifting.
+            if i > 3:
+                self.assertNotEqual(r["stage"], "candidate", i)
+        self.assertIsNone(gate.failure)
+        for i in range(120, 200):
+            r = gate.observe(pair(0.60 + i * 0.01, q=q))
+        self.assertEqual(gate.last["stage"], "candidate")
 
     def test_brief_adjustment_restarts_window_but_does_not_fail(self):
         gate = gate_for()

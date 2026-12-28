@@ -75,16 +75,17 @@ NUC 每次连接产生 ~/adam-standing-logs/standing-*.jsonl。可按时间对�
 真机进入遥操时，厂商会先调整肩肘到中性位，同时可能小幅调整腰和踝。旧版把 0.08594°（STILL × NOMINAL）的“单周期对齐预算”拿来限制整个切换期相对接入前 anchor 的累计变化，并把任何一次超过 STILL 的瞬时速度永久记为 failure，导致 1.084 s 的踝关节瞬时调整就中止接入。修订后：
 
 - **切换期（尚未 lock）**：允许厂商自主调整上身与腿；不再用 anchor 的累计偏差判定。每个采样须满足全 31 轴 |dq| 与两路位置差分速度均 ≤ STILL=0.15 rad/s 才算静稳。超过 STILL 但 ≤ SWITCH_SPEED=1.0 rad/s 的瞬时调整不记为 failure，只清空静稳窗口，等它停下来再重新计满 QUIET=0.5 s。> SWITCH_SPEED 的单采样速度或连续 > STILL 超过 MOTION_LIMIT=1.0 s 仍立即 blocked_rate。肩/肘 6 轴在中性位 ±11°（原 1° + 10°）内，且静稳窗口成立，才进入 candidate。
-- **lock 后**：以锁定时捕获的姿态为基线，19 个上身轴相对捕获姿态偏差超过 ALIGN=10.08594°（原 0.08594° + 10°）→ wait_offset；静稳窗口内的姿态漂移也使用该预算。等待 follow 期间出现可恢复的 wait_motion/wait_offset 不再 control_fault，仅回到 settling，窗口重新满足后再次 ready；grant 保留。
+- **lock 后**：以锁定时捕获的姿态为基线，19 个上身轴相对捕获姿态偏差超过 ALIGN=10.08594°（原 0.08594° + 10°，只作切换/接入后的姿态偏差容许范围）→ wait_offset。静稳窗口内部的姿态变化仍用独立的、原来的 **WINDOW_DRIFT = STILL × NOMINAL = 0.08594°**（窗口内 max-min），用于识别持续慢漂（例如颈部 4°/s）；两者不混用。等待 follow 期间出现可恢复的 wait_motion/wait_offset 不再 control_fault，仅回到 settling，窗口重新满足后再次 ready；grant 保留。
 - **preflight** 只做硬件/通信/急停/状态码/限位等硬检查，不再对单帧 dq 施加 STILL 门槛（该判断统一由 Transition 的静稳窗口承担）。`track` 的 `stable` 与首次发布前检查同样改为等待 candidate。
 - **首次发布参考**取同一拍实测 `aligned(state["q"])`，`Neck` 原点为实测角；回放中与同拍实测完全一致（0° 差）。
-- 按现场要求，保护性角度阈值 +10°：NEUTRAL 1→11°，ALIGN 0.08594→10.08594°，LEAD 5→15°，TRACKING_ERROR 10→20°。机械限位 ±60°、当前 dual_small 行程 ±5°、dual 行程以及速度/加速度上限未改。
+- 按现场要求，保护性角度阈值 +10°：NEUTRAL 1→11°，ALIGN（接入后姿态偏差）0.08594→10.08594°，LEAD 5→15°，TRACKING_ERROR 10→20°；静稳窗口内部 WINDOW_DRIFT 保持原 0.08594°，不回退为 10°。机械限位 ±60°、当前 dual_small 行程 ±5°、dual 行程以及速度/加速度上限未改。`motion.py` 的跟踪误差异常消息改为读取实际 `TRACKING_ERROR`（20°）并打印触发时的实际偏差。
 
 离线回放 `~/Downloads/adam-ankle.jsonl.gz`（头部 pitch 40°、672×376，仅日志数据，非真机验证）：
 
 - 修改前（32193f57）：1.084 s 读到 `dq.anklePitch_Left=-10.07°/s, dq.anklePitch_Right=-11.69°/s`，`retarget entry speed outside settle envelope`，未进入 candidate。
-- 修改后：1.084 s 记为 wait_motion；1.573 s 最后一次超 STILL；1.584 s 起连续静稳，0.5 s 窗口在 **2.084 s** 成立并 candidate → lock（3 s 截止内约剩 1 s）；2.117 s 首次发布；首个 reference 与同拍实测 19 轴差 0°。
-- 既往成功日志 `standing-1798425885506269500.jsonl`：candidate/capture 1.353 s（旧 1.821 s），首次发布参考同样 0° 差。
+- 修改后（WINDOW_DRIFT 恢复 0.08594°）：1.084 s 记为 wait_motion；1.573 s 最后一次超 STILL；0.5 s 窗口在 **2.4317 s** 成立并 candidate → lock/capture 2.4319 s（3 s 截止内约剩 0.63 s），2.4645 s 首次发布；首个 reference 与同拍实测 19 轴差 0°。
+- 持续 4°/s 颈部漂移（每拍 0.0698 rad/s，低于 STILL）不会进入 candidate；停止后在安静窗口结束后重新 candidate。
+- 既往成功日志 `standing-1798425885506269500.jsonl`：candidate/capture 1.8205 s（与原版 1.821 s 相同），首次发布参考同样 0° 差。
 - 既往 59.565 s 等待 follow 时踝 0.266→0.503 rad/s 的瞬时调整：旧 preflight 会中止；新判据下不超过 1.0 rad/s 上限、持续 < 1 s，可恢复。
 
 ## 实现和验证边界

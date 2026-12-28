@@ -97,7 +97,11 @@ class Neck:
             if not math.isfinite(q) or abs(q) > MECHANICAL or not math.isfinite(rate):
                 raise ValueError(f"invalid {AXES[i]} feedback or rate: {q}, {rate} rad, rad/s")
             if abs(target - q) > TRACKING_ERROR:
-                raise ValueError(f"{AXES[i]} tracking error {math.degrees(target - q):.2f}° > 10°")
+                raise ValueError(
+                    f"{AXES[i]} tracking error {math.degrees(target - q):.2f}° "
+                    f"(|error|={math.degrees(abs(target - q)):.2f}°) "
+                    f"exceeds ±{math.degrees(TRACKING_ERROR):g}°"
+                )
             self.limited[i] = ""
             if not rate or (i == 0 and not self.config.pitch):
                 # Zero/expiry/pause must hold the reference, never coast or jump to q.

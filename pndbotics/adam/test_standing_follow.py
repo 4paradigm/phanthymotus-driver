@@ -249,6 +249,17 @@ class ServoTests(TestCase):
             with self.assertRaises(ValueError):
                 neck.step(q, (0, 0), 0.01)
 
+    def test_tracking_error_message_reports_configured_threshold_and_actual(self):
+        neck = Neck([0, 0], config=profile("dual"))
+        for _ in range(150):
+            neck.step((0, 0), (0.2, 0.2), 0.01)
+        with self.assertRaises(ValueError) as caught:
+            neck.step((-0.1, -0.1), (0, 0), 0.01)
+        message = str(caught.exception)
+        self.assertIn("±20°", message)          # TRACKING_ERROR is 20 deg now
+        self.assertIn("20.73°", message)         # actual deviation at trigger
+        self.assertNotIn("> 10°", message)
+
     def test_custom_profile(self):
         for kw in (
             {"speed_deg_s": 30},

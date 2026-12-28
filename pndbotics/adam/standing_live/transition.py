@@ -24,12 +24,16 @@ NEUTRAL = radians(1. + 10.)
 # burst was 457 ms; continuous over-STILL motion longer than 1 s is persistent.
 MOTION_LIMIT = 1.0
 # One control tick at the still speed: 0.15 rad/s * 10 ms = 0.08594 deg.
-# This is the handover/window drift budget only: post-capture changes and
-# quiet-window spread must stay inside it. Per the field request, the settle
-# angle threshold is raised by 10 deg (effective 10.08594 deg). It is NOT a
-# cumulative bound against the pre-session anchor while the vendor switches:
-# the vendor's own stance adjustment is allowed before the capture.
-ALIGN = STILL * NOMINAL + radians(10.0)
+# WINDOW_DRIFT is the quiet-window internal spread budget only (max-min of
+# each upper-body axis inside the 0.5 s window). It restores the original
+# STILL * NOMINAL value so a slow continuous drift (e.g. 4 deg/s neck motion)
+# can never be mistaken for a still window.
+WINDOW_DRIFT = STILL * NOMINAL
+# Handover/post-capture pose bias tolerance. Per the field request, the
+# protective settle angle threshold is raised by 10 deg (effective
+# 10.08594 deg). It is used for the change from the captured/locked pose and
+# is NOT a cumulative bound against the pre-session anchor during the switch.
+ALIGN = WINDOW_DRIFT + radians(10.0)
 
 
 @dataclass(frozen=True)
@@ -68,11 +72,12 @@ class Transition:
     (shoulders/elbows to neutral, plus waist/leg adjustments). Those movements
     are not compared with the pre-session anchor. A sample is quiet when every
     measured and commanded axis is at or below STILL; a quiet window must last
-    QUIET seconds and must not drift more than ALIGN. A single transient over
-    STILL only restarts that window. Only a speed above SWITCH_SPEED (dangerous)
-    or a continuous over-STILL burst longer than MOTION_LIMIT (persistent)
-    latches self.failure. After lock the captured posture is the drift
-    reference for all upper-body axes.
+    QUIET seconds and its internal spread must stay inside WINDOW_DRIFT
+    (STILL * NOMINAL = 0.08594 deg). A single transient over STILL only
+    restarts that window. Only a speed above SWITCH_SPEED (dangerous) or a
+    continuous over-STILL burst longer than MOTION_LIMIT (persistent) latches
+    self.failure. After lock the captured posture is the drift reference for
+    all upper-body axes, with the wider ALIGN (10.08594 deg) pose bias budget.
     """
 
     def __init__(self, anchor, start, names):
@@ -183,8 +188,10 @@ class Transition:
                     a['source_ns']-b['source_ns'] >= int(QUIET*1e9)
                     for (_,a),(_,b) in zip(pair.streams(), self.window[1].streams())):
                 self.window.pop(0)
-            # Reject a slow sweep inside the quiet window.
-            if any(max(col)-min(col)>ALIGN for field in ('state','cmd')
+            # A slow sweep inside the quiet window is NOT still: use the
+            # original one-tick drift budget (0.08594 deg), not the wider
+            # post-capture pose bias tolerance.
+            if any(max(col)-min(col)>WINDOW_DRIFT for field in ('state','cmd')
                    for col in zip(*(getattr(p,field)['q'][12:] for p in self.window))):
                 self.quiet_since = pair
                 self.window = [pair]
@@ -209,7 +216,9 @@ class Transition:
                          delta_ms=gaps, fastest_deg_s=degrees(fastest), moving_rad_s=moving,
                          peak_step_deg=degrees(max(steps)), offset_deg=offsets,
                          fast_deg_s=rates, speed_limit_deg_s=degrees(STILL),
-                         align_limit_deg=degrees(ALIGN), quiet_required_ms=QUIET*1000,
+                         align_limit_deg=degrees(ALIGN),
+                         window_drift_limit_deg=degrees(WINDOW_DRIFT),
+                         quiet_required_ms=QUIET*1000,
                          neutral_arms=neutral, locked=self.locked is not None,
                          motion_limit_ms=MOTION_LIMIT*1000,
                          failure_kind=self.failure_kind)
