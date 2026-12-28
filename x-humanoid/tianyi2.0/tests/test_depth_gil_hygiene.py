@@ -903,7 +903,7 @@ def test_rgbd_camera_process_pipe_joint_source_and_wiring():
     assert src.sample_motor_positions("head", 2_000_000_000) is None
 
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-    assert "rgbd_camera_process.py" in dockerfile
+    assert "COPY *.py" in dockerfile or "rgbd_camera_process.py" in dockerfile
     main_src = (ROOT / "main.py").read_text(encoding="utf-8")
     assert "RgbdCameraProcessProxy" in main_src
 

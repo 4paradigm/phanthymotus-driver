@@ -773,7 +773,8 @@ def test_bundle_registers_weigh_off_by_default():
     assert "weigh_state" not in cfg["plugins"]
     cards = (BUNDLE / "driver.yaml").read_text(encoding="utf-8")
     assert re.search(r"name: weigh,\s+type: actuator", cards) and "weigh_state" not in cards
-    assert "weigh.py" in (BUNDLE / "Dockerfile").read_text(encoding="utf-8")
+    dockerfile_text = (BUNDLE / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY *.py" in dockerfile_text or "weigh.py" in dockerfile_text
 
 
 def test_low_load_correction_interpolates(tmp_path):
