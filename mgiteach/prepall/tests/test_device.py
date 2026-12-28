@@ -177,6 +177,10 @@ class TestISWClientAndValidation(unittest.TestCase):
         self.assertEqual(device._format_labware_json('{"LabwareId": "uuid-123"}'), '{"LabwareId": "uuid-123"}')
         with self.assertRaises(ValueError):
             device._format_labware_json("{bad-json")
+        # _require_number accepts numeric strings consistently with _require_int.
+        self.assertEqual(device._require_number("37.5", "temp", minimum=4, maximum=105), 37.5)
+        with self.assertRaises(ValueError):
+            device._require_number("not-a-num", "temp")
 
 
 class TestISWSensorsAndReadonly(unittest.TestCase):
@@ -263,6 +267,21 @@ class TestISWSensorsAndReadonly(unittest.TestCase):
                 dev.dispatch(tool_name, action, {})
             self.assertIn("live_readonly", str(ctx.exception))
 
+    def test_sensor_snapshot_partial_failure_preserves_healthy_readings(self):
+        def partial_handler(_m, path, _p, _b):
+            if path.endswith("GetModuleModeSetting"):
+                return URLError("module modes unavailable")
+            if path.endswith("GetInstrumentDeviceStatus"):
+                return {"id": 0, "Status": "Idle", "IsSuccess": True}
+            return {"id": 0, "Status": True, "IsSuccess": True}
+
+        client, _ = make_client(partial_handler)
+        dev = device.ISWDevice(client, readonly=True)
+        snap = dev.dispatch("device_status", "device_status", {})
+        self.assertEqual(snap["device_status"]["Status"], "Idle")
+        self.assertTrue(snap["initialization_status"]["Status"])
+        self.assertIn("error", snap["module_modes"])
+
 
 class TestISWLiveActuatorsAndACP(unittest.TestCase):
     def test_initialize_short_circuits_and_async_acp_completion(self):
@@ -322,7 +341,9 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
             self.assertEqual(stop_res["state"], "confirmed")
             dlg_res = dev.dispatch("device", "resolve_dialog", {"user_selection": 3})
             self.assertEqual(dlg_res["state"], "confirmed")
-            # Stop/unblock hooks must use short stop_timeout (<= 5 s), not the 25 s sync_control_timeout.
+            with self.assertRaises(ValueError):
+                dev.dispatch("device", "resolve_dialog", {"user_selection": "0"})
+            # Stop/unblock hooks must use short stop_timeout (<= 5 s).
             self.assertEqual(opener.calls[-2][4], 5.0)
             self.assertEqual(opener.calls[-1][4], 5.0)
         finally:
@@ -419,7 +440,8 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
             if path.endswith("RobotScan"):
                 return {"id": 0, "Bacode": "BC-001", "IsSuccess": True, "Message": ""}
             if path.endswith("HeaterShakerSet"):
-                self.assertEqual(params["Speed"], "1200")
+                expected_speed = "1200" if params["IsSetShaker"] == "true" else "0"
+                self.assertEqual(params["Speed"], expected_speed)
                 return {"id": 0, "isSuccess": True, "message": ""}
             if path.endswith("Pcr/RunMethod"):
                 self.assertEqual(params["PcrName"], "PCR1")
@@ -491,7 +513,19 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
 
         _, evt = run_async_action(
             dev, acp, "modules", "heater_shaker_set",
-            {"shaker_module": "HeatShaker1", "is_set_heater": True, "temp": 37, "is_set_shaker": True, "direction": "1", "speed": 1200},
+            {"shaker_module": "HeatShaker1", "is_set_heater": True, "temp": "37", "is_set_shaker": True, "direction": "1", "speed": 1200},
+        )
+        self.assertEqual(evt[1], "completed")
+
+        # Heating-only (no speed required) and shaking-only (no temp required) succeed cleanly.
+        _, evt = run_async_action(
+            dev, acp, "modules", "heater_shaker_set",
+            {"shaker_module": "HeatShaker1", "is_set_heater": True, "temp": 42, "is_set_shaker": False},
+        )
+        self.assertEqual(evt[1], "completed")
+        _, evt = run_async_action(
+            dev, acp, "modules", "heater_shaker_set",
+            {"shaker_module": "HeatShaker1", "is_set_heater": False, "is_set_shaker": True, "speed": 1200},
         )
         self.assertEqual(evt[1], "completed")
 
@@ -565,13 +599,21 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
             ("modules", "pcr_run"): {"pcr_name": "PCR1", "method_name": "M1"},
             ("modules", "pcr_stop"): {"pcr_name": "PCR1"},
         }
+        # Actions whose additional requirements depend on mutually-exclusive or toggle parameters
+        # (explicitly documented in each action's x-action-params description).
+        conditional_required = {
+            ("worktable", "load_deck_by_path"),
+            ("modules", "heater_shaker_set"),
+        }
         for card_name in ACTUATOR_CARDS:
             spec = device.CARD_SPECS[card_name]
             readonly_actions = set(spec.get("readonly_actions", ()))
             for act_name, (_, req, _) in spec["actions"].items():
                 args = minimal_args[(card_name, act_name)]
-                if act_name != "load_deck_by_path":
+                if (card_name, act_name) not in conditional_required:
                     self.assertEqual(set(args.keys()), set(req), f"{card_name}.{act_name} test keys must match declared required")
+                else:
+                    self.assertTrue(set(req).issubset(set(args.keys())))
                 res, evt = run_async_action(dev, acp, card_name, act_name, args)
                 if evt is not None:
                     self.assertEqual(evt[1], "completed", f"{card_name}.{act_name} ACP failed: {evt}")

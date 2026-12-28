@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import http.client
 import json
-import math
 import os
 import socket
 import sys
@@ -15,14 +14,25 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from common.snapshot_archive import acp_notify
-from common.vendor_runtime import action_schema, tool
-
-
-RESOURCE_DECK = "prepall_deck"
-_ALLOWED_AREAS = ("Deck", "Stack")
-_ALLOWED_SCANNER_NAMES = ("TubeScaner", "RobotScaner")
-_ALLOWED_PROJECT_TYPES = ("", "LhsLibrary", "LhsWDDebug")
-_ALLOWED_DISPENSE_MODES = ("volume", "empty")
+from common.vendor_runtime import tool
+from schemas import (
+    CARD_SPECS,
+    RESOURCE_DECK,
+    _ALLOWED_AREAS,
+    _ALLOWED_DISPENSE_MODES,
+    _ALLOWED_PROJECT_TYPES,
+    _ALLOWED_SCANNER_NAMES,
+    _build_action_schema,
+    _format_labware_json,
+    _normalize_channels,
+    _normalize_wells,
+    _require_bool,
+    _require_int,
+    _require_number,
+    _require_str,
+    as_bool,
+)
+from simulator import PrepALLSimulator
 
 
 class ISWTransportError(RuntimeError):
@@ -39,130 +49,6 @@ class _ActionId(str):
     response_mark = "acp_action_id"
 
 
-def as_bool(value):
-    """Normalize JSON/ISW boolean flags that may arrive as bool, int 0/1, or strings."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int) and value in (0, 1):
-        return bool(value)
-    if isinstance(value, str):
-        text = value.strip().lower()
-        if text in ("true", "1"):
-            return True
-        if text in ("false", "0"):
-            return False
-    return None
-
-
-def _require_str(value, label: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"参数 {label} 必须为非空字符串")
-    return value.strip()
-
-
-def _require_bool(value, label: str) -> bool:
-    parsed = as_bool(value)
-    if parsed is None:
-        raise ValueError(f"参数 {label} 必须为布尔值")
-    return parsed
-
-
-def _require_int(value, label: str, *, minimum: int | None = None, maximum: int | None = None) -> int:
-    if isinstance(value, bool):
-        raise ValueError(f"参数 {label} 必须为整数")
-    if isinstance(value, str):
-        text = value.strip()
-        if not text or not (text.isdigit() or (text.startswith("-") and text[1:].isdigit())):
-            raise ValueError(f"参数 {label} 必须为整数")
-        parsed = int(text)
-    elif isinstance(value, int):
-        parsed = value
-    else:
-        raise ValueError(f"参数 {label} 必须为整数")
-    if minimum is not None and parsed < minimum:
-        raise ValueError(f"参数 {label} 不能小于 {minimum}")
-    if maximum is not None and parsed > maximum:
-        raise ValueError(f"参数 {label} 不能大于 {maximum}")
-    return parsed
-
-
-def _require_number(
-    value,
-    label: str,
-    *,
-    minimum: float | None = None,
-    maximum: float | None = None,
-    exclusive_min: float | None = None,
-) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"参数 {label} 必须为数值")
-    num = float(value)
-    if not math.isfinite(num):
-        raise ValueError(f"参数 {label} 必须为有限数值")
-    if minimum is not None and num < minimum:
-        raise ValueError(f"参数 {label} 不能小于 {minimum}")
-    if exclusive_min is not None and num <= exclusive_min:
-        raise ValueError(f"参数 {label} 必须大于 {exclusive_min}")
-    if maximum is not None and num > maximum:
-        raise ValueError(f"参数 {label} 不能大于 {maximum}")
-    return num
-
-
-def _normalize_channels(value) -> str:
-    """Validate 8-channel PrepALL P8 channel specification (1..8)."""
-    if isinstance(value, bool):
-        raise ValueError("参数 channel 必须为 1~8 的通道编号（如 '1,2,3,4'）")
-    if isinstance(value, int):
-        items = [value]
-    elif isinstance(value, (list, tuple)):
-        items = list(value)
-    elif isinstance(value, str):
-        parts = [p.strip() for p in value.split(",") if p.strip()]
-        if not parts:
-            raise ValueError("参数 channel 不能为空")
-        items = []
-        for part in parts:
-            if not part.isdigit():
-                raise ValueError(f"无效的通道编号：{part}")
-            items.append(int(part))
-    else:
-        raise ValueError("参数 channel 必须为 1~8 的通道编号（如 '1,2,3,4'）")
-    seen: set[int] = set()
-    normalized: list[str] = []
-    for ch in items:
-        if isinstance(ch, bool) or not isinstance(ch, int) or not 1 <= ch <= 8:
-            raise ValueError(f"PrepALL P8 通道编号必须在 1~8 之间，收到：{ch}")
-        if ch in seen:
-            raise ValueError(f"通道编号重复：{ch}")
-        seen.add(ch)
-        normalized.append(str(ch))
-    if not normalized:
-        raise ValueError("参数 channel 不能为空")
-    return ",".join(normalized)
-
-
-def _normalize_wells(args: dict) -> tuple[str, str]:
-    start_well = str(args.get("start_well", "") or "").strip()
-    wells = str(args.get("wells", "") or "").strip()
-    if not start_well and not wells:
-        raise ValueError("参数 start_well 与 wells 至少需提供一个")
-    return start_well, wells
-
-
-def _format_labware_json(value: str, label: str = "labware") -> str:
-    """Wrap raw labwareId as V16 '{"LabwareId": "..."}' JSON string when needed."""
-    text = _require_str(value, label)
-    if text.startswith("{"):
-        try:
-            parsed = json.loads(text)
-        except ValueError as exc:
-            raise ValueError(f"参数 {label} 不是合法的 JSON 字符串") from exc
-        if not isinstance(parsed, dict) or not any(k.lower() == "labwareid" and str(v).strip() for k, v in parsed.items()):
-            raise ValueError(f"参数 {label} JSON 对象缺少非空的 LabwareId")
-        return json.dumps(parsed, ensure_ascii=False)
-    return json.dumps({"LabwareId": text}, ensure_ascii=False)
-
-
 def _encode_query_value(value) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -172,12 +58,10 @@ def _encode_query_value(value) -> str:
 def _validate_timeouts(timeout: float, control_timeout: float | None = None) -> tuple[float, float]:
     """Validate read/control timeouts against the max 5-read sensor fan-out and ACP ceiling."""
     if not 0 < timeout <= 10:
-        raise ValueError("timeout_s 必须大于 0 秒且不超过 10 秒（保障 5 次串行传感器读取低于 Agent Core 超时上限）")
+        raise ValueError("timeout_s 必须大于 0 秒且不超过 10 秒（5 路串行传感器读取上限 50 秒，低于 Agent Core 60 秒超时）")
     ctrl_timeout = timeout if control_timeout is None else control_timeout
     if not 0 < ctrl_timeout <= 300:
         raise ValueError("control_timeout_s 必须大于 0 秒且不超过 300 秒")
-    if timeout * 5 >= 55:
-        raise ValueError("单次读取超时预算须满足 5*timeout_s < 55（对应 device_status 最大 5 路串行读取）")
     return timeout, ctrl_timeout
 
 
@@ -332,37 +216,37 @@ class ISWDevice:
             return {"error": str(exc)}
 
     def _read_sensor_snapshot(self, tool_name: str) -> dict:
-        """Read an aggregated domain snapshot for a pure sensor card (<= 5 ISW calls, under 30 s)."""
+        """Read an aggregated domain snapshot for a pure sensor card (<= 5 ISW calls, partial-failure safe)."""
         if tool_name == "safety_interlock":
             return {
-                "emergency_stop": self._dispatch_sensor("emergency_stop_status", {}),
-                "sliding_door": self._dispatch_sensor("sliding_door_status", {}),
-                "flip_door": self._dispatch_sensor("flip_door_status", {}),
+                "emergency_stop": self._safe_sensor_read("emergency_stop_status"),
+                "sliding_door": self._safe_sensor_read("sliding_door_status"),
+                "flip_door": self._safe_sensor_read("flip_door_status"),
             }
         if tool_name == "device_status":
             return {
-                "device_status": self._dispatch_sensor("device_status", {}),
-                "initialization_status": self._dispatch_sensor("initialization_status", {}),
-                "module_modes": self._dispatch_sensor("module_modes", {}),
-                "module_positions": self._dispatch_sensor("module_positions", {}),
-                "sample_flux": self._dispatch_sensor("sample_flux", {}),
+                "device_status": self._safe_sensor_read("device_status"),
+                "initialization_status": self._safe_sensor_read("initialization_status"),
+                "module_modes": self._safe_sensor_read("module_modes"),
+                "module_positions": self._safe_sensor_read("module_positions"),
+                "sample_flux": self._safe_sensor_read("sample_flux"),
             }
         if tool_name == "worktable_state":
             return {
-                "workstations": self._dispatch_sensor("list_workstations", {}),
-                "current_workstation": self._dispatch_sensor("current_workstation", {}),
-                "labware": self._dispatch_sensor("list_labware", {}),
+                "workstations": self._safe_sensor_read("list_workstations"),
+                "current_workstation": self._safe_sensor_read("current_workstation"),
+                "labware": self._safe_sensor_read("list_labware"),
             }
         if tool_name == "labware_catalog":
             return {
-                "labware_definitions": self._dispatch_sensor("all_labware_definitions", {}),
-                "tip_infos": self._dispatch_sensor("tip_infos", {}),
-                "liquid_classes": self._dispatch_sensor("liquid_classes", {}),
+                "labware_definitions": self._safe_sensor_read("all_labware_definitions"),
+                "tip_infos": self._safe_sensor_read("tip_infos"),
+                "liquid_classes": self._safe_sensor_read("liquid_classes"),
             }
         if tool_name == "pipette_sensors":
             return {
-                "tips_status": self._dispatch_sensor("tip_status", {"channel_no": 0}),
-                "channel_temp": self._dispatch_sensor("channel_temp", {}),
+                "tips_status": self._safe_sensor_read("tip_status", {"channel_no": 0}),
+                "channel_temp": self._safe_sensor_read("channel_temp"),
             }
         if tool_name == "module_telemetry":
             return {
@@ -456,9 +340,9 @@ class ISWDevice:
             # Emergency stop must bypass busy lock and idle gate.
             return self._sync_control_no_lock("LhsInstrument/StopAllDevice", Instrumentname="")
         if action == "resolve_dialog":
-            # Dialog unblock (status 700) must bypass busy lock and idle gate.
+            # Dialog unblock (status 700) must bypass busy lock and idle gate (1=Ignore..5=Ok).
             dialog_id = str(args.get("dialog_id", "") or "").strip()
-            selection = _require_int(args.get("user_selection"), "user_selection", minimum=0, maximum=5)
+            selection = _require_int(args.get("user_selection"), "user_selection", minimum=1, maximum=5)
             content = str(args.get("user_content", "") or "")
             return self._sync_control_no_lock(
                 "LhsInstrument/SetDialogDealInfo",
@@ -1157,643 +1041,6 @@ class ISWDevice:
     @staticmethod
     def field(data: dict, name: str):
         return next((value for key, value in data.items() if key.lower() == name), None)
-
-
-class PrepALLSimulator:
-    """In-memory simulator mirroring all 11 cards for hardware-free canvas validation."""
-
-    layout = {"Demo-A": ("deck-a",), "Demo-B": ("deck-b",)}
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.initialized = False
-        self.workstation = "Demo-A"
-        self.deck = None
-        self.tip_loaded: set[int] = set()
-        self.temps: dict[str, float] = {"TempControl1": 25.0, "TempControl2": 25.0}
-        self.shaker_temp: dict[str, float] = {"HeatShaker1": 25.0, "HeatShaker2": 25.0}
-        self.shaker_running: dict[str, bool] = {"HeatShaker1": False, "HeatShaker2": False}
-        self.pcr_state: dict[str, dict] = {
-            "PCR1": {"State": "Idle", "DoorOpen": False, "CurrentMethod": "", "Temperature": 25.0},
-        }
-        self.sequence = 0
-
-    def is_busy(self) -> bool:
-        return self.lock.locked()
-
-    def dispatch(self, tool_name: str, action: str, args: dict) -> dict:
-        spec = CARD_SPECS.get(tool_name)
-        if spec is None:
-            raise ValueError(f"不支持的卡片 {tool_name}")
-        with self.lock:
-            if spec["kind"] == "sensor":
-                if action != tool_name:
-                    raise ValueError(f"{tool_name} 传感器不支持动作 {action}")
-                return self._read_sensor_snapshot(tool_name)
-            if action not in spec["actions"]:
-                raise ValueError(f"{tool_name} 不支持动作 {action}")
-            if action in spec.get("readonly_actions", ()):
-                return self._dispatch_sensor(action, args)
-            return self._dispatch_actuator(tool_name, action, args)
-
-    def _read_sensor_snapshot(self, tool_name: str) -> dict:
-        if tool_name == "safety_interlock":
-            return {
-                "emergency_stop": self._dispatch_sensor("emergency_stop_status", {}),
-                "sliding_door": self._dispatch_sensor("sliding_door_status", {}),
-                "flip_door": self._dispatch_sensor("flip_door_status", {}),
-            }
-        if tool_name == "device_status":
-            return {
-                "device_status": self._dispatch_sensor("device_status", {}),
-                "initialization_status": self._dispatch_sensor("initialization_status", {}),
-                "module_modes": self._dispatch_sensor("module_modes", {}),
-                "module_positions": self._dispatch_sensor("module_positions", {}),
-                "sample_flux": self._dispatch_sensor("sample_flux", {}),
-            }
-        if tool_name == "worktable_state":
-            return {
-                "workstations": self._dispatch_sensor("list_workstations", {}),
-                "current_workstation": self._dispatch_sensor("current_workstation", {}),
-                "labware": self._dispatch_sensor("list_labware", {}),
-            }
-        if tool_name == "labware_catalog":
-            return {
-                "labware_definitions": self._dispatch_sensor("all_labware_definitions", {}),
-                "tip_infos": self._dispatch_sensor("tip_infos", {}),
-                "liquid_classes": self._dispatch_sensor("liquid_classes", {}),
-            }
-        if tool_name == "pipette_sensors":
-            return {
-                "tips_status": self._dispatch_sensor("tip_status", {"channel_no": 0}),
-                "channel_temp": self._dispatch_sensor("channel_temp", {}),
-            }
-        if tool_name == "module_telemetry":
-            return {
-                "temp": {"TempControl1": self._dispatch_sensor("temp_query", {"temp_module": "TempControl1"})},
-                "heater_shaker": {
-                    "HeatShaker1": {
-                        "temp": self._dispatch_sensor("heater_shaker_query", {"shaker_module": "HeatShaker1"}),
-                        "running": self._dispatch_sensor("heater_shaker_running", {"shaker_module": "HeatShaker1"}),
-                    },
-                },
-                "pcr": {"PCR1": self._dispatch_sensor("pcr_status", {"pcr_name": "PCR1"})},
-            }
-        raise ValueError(f"不支持的传感器卡片 {tool_name}")
-
-    def _dispatch_sensor(self, action: str, args: dict) -> dict:
-        if action == "device_status":
-            return {"Status": "Idle" if self.initialized else 100}
-        if action == "initialization_status":
-            return {"Status": self.initialized}
-        if action == "emergency_stop_status":
-            return {"isSuccess": True, "triggered": False}
-        if action == "sliding_door_status":
-            return {"State": False, "IsSuccess": True}
-        if action == "flip_door_status":
-            return {"State": False, "IsSuccess": True}
-        if action == "module_modes":
-            return {"pipette": True, "gripper": True, "PCR": True, "heatShaker": True, "deckScanner": True}
-        if action == "module_positions":
-            return {"ModulePosInfos": [{"ModuleName": "HeatShaker1", "Pos": "Lane4_POS2"}], "IsSuccess": True}
-        if action == "sample_flux":
-            return {"Sampleflux": 8, "isSuccess": True}
-        if action == "list_workstations":
-            return {"names": list(self.layout)}
-        if action == "current_workstation":
-            return {"usedWorkstationName": self.workstation, "deck": self.deck}
-        if action == "list_labware":
-            return {"ExperimentLabwares": ["demo-tips", "demo-source", "demo-target"] if self.deck else []}
-        if action == "all_labware_definitions":
-            return {"LabwareList": [{"Id": "demo-plate-96", "Name": "96-Well Plate"}], "isSuccess": True}
-        if action == "tip_infos":
-            return {"infos": [{"id": "demo-tip-300", "name": "Boxed Tips, 300uL", "rowCount": 8, "colCount": 12}]}
-        if action == "liquid_classes":
-            return {"liquidClassList": [{"id": "demo-water", "name": "Water", "isHidden": False}]}
-        if action == "compatible_locations":
-            alias = _require_str(args.get("alias"), "alias")
-            return {"alias": alias, "locations": [{"alias": "Lane2_POS1", "well": "A1"}]}
-        if action == "tip_status":
-            ch = _require_int(args.get("channel_no"), "channel_no", minimum=0, maximum=8)
-            loaded = bool(self.tip_loaded) if ch == 0 else (ch in self.tip_loaded)
-            return {"No": ch, "Status": 1 if loaded else 0, "IsSuccess": True}
-        if action == "channel_temp":
-            raw_channels = args.get("channels")
-            if raw_channels in (None, ""):
-                channels = [1, 2, 3, 4, 5, 6, 7, 8]
-            else:
-                channels = [int(c) for c in _normalize_channels(raw_channels).split(",")]
-            return {"Temp": {str(c): 24.5 for c in channels}, "IsSuccess": True}
-        if action == "temp_query":
-            module = _require_str(args.get("temp_module") or args.get("module"), "temp_module")
-            return {"isSuccess": True, "resultValue": self.temps.get(module, 25.0)}
-        if action == "heater_shaker_query":
-            module = _require_str(args.get("shaker_module") or args.get("module"), "shaker_module")
-            return {"isSuccess": True, "resultValue": self.shaker_temp.get(module, 25.0)}
-        if action == "heater_shaker_running":
-            module = _require_str(args.get("shaker_module") or args.get("module"), "shaker_module")
-            return {"isSuccess": True, "isRunning": self.shaker_running.get(module, False)}
-        if action == "pcr_methods":
-            pcr_name = _require_str(args.get("pcr_name"), "pcr_name")
-            return {"PcrName": pcr_name, "PcrMethodName": ["DEMO_PCR_30C"], "IsSuccess": True}
-        if action == "pcr_status":
-            pcr_name = _require_str(args.get("pcr_name"), "pcr_name")
-            info = self.pcr_state.get(pcr_name, {"State": "Idle", "DoorOpen": False, "CurrentMethod": "", "Temperature": 25.0})
-            return {"PcrName": pcr_name, **info, "IsSuccess": True}
-        raise ValueError(f"不支持的模拟查询动作 {action}")
-
-    def _dispatch_actuator(self, tool_name: str, action: str, args: dict) -> dict:
-        if action == "stop_all_device":
-            for k in self.shaker_running:
-                self.shaker_running[k] = False
-            for info in self.pcr_state.values():
-                info["State"] = "Idle"
-        elif action == "resolve_dialog":
-            _require_int(args.get("user_selection"), "user_selection", minimum=0, maximum=5)
-        elif action == "initialize":
-            self.initialized = True
-        elif action == "home_all":
-            self.initialized = True
-        elif not self.initialized:
-            raise ValueError("请先执行模拟初始化")
-        elif action in ("move_robot_to_safe", "move_claw_to_safe", "initialize_data"):
-            if action == "initialize_data":
-                self.deck = None
-                self.tip_loaded.clear()
-        elif action == "switch_workstation":
-            name = _require_str(args.get("name"), "name")
-            if name not in self.layout:
-                raise ValueError("请选择模拟工作台列表中的名称")
-            self.workstation = name
-            self.deck = None
-            self.tip_loaded.clear()
-        elif action == "load_deck":
-            if not args.get("deck_json"):
-                raise ValueError("参数 deck_json 不能为空")
-            self.deck = "inline-deck"
-            self.tip_loaded.clear()
-        elif action == "load_deck_by_path":
-            path = str(args.get("deck_json_path", "") or "").strip()
-            proj = str(args.get("run_project_name", "") or "").strip()
-            if not path and not proj:
-                raise ValueError("参数 deck_json_path 与 run_project_name 至少需提供一个")
-            self.deck = path or proj
-            self.tip_loaded.clear()
-        elif action == "reset_deck":
-            self.deck = None
-            self.tip_loaded.clear()
-        elif self.deck is None and tool_name in ("pipette", "labware"):
-            raise ValueError("请先加载模拟台面")
-        elif action == "load_tip":
-            channels = {int(c) for c in _normalize_channels(args.get("channel")).split(",")}
-            _normalize_wells(args)
-            if self.tip_loaded & channels:
-                raise ValueError("所选通道模拟吸头已装载")
-            self.tip_loaded |= channels
-        elif action == "unload_tip":
-            channels = {int(c) for c in _normalize_channels(args.get("channel")).split(",")}
-            _normalize_wells(args)
-            if not channels.issubset(self.tip_loaded):
-                raise ValueError("请先装载模拟吸头")
-            self.tip_loaded -= channels
-        elif action in ("aspirate", "dispense", "mix"):
-            channels = {int(c) for c in _normalize_channels(args.get("channel")).split(",")}
-            _normalize_wells(args)
-            if not channels.issubset(self.tip_loaded):
-                raise ValueError("请先装载模拟吸头")
-        elif action == "goto":
-            _require_str(args.get("target"), "target")
-        elif action in ("transfer", "pickup", "putdown"):
-            _require_str(args.get("labware"), "labware")
-        elif action == "scan":
-            _require_str(args.get("labware"), "labware")
-        elif action == "stop_scan":
-            pass
-        elif action == "temp_set":
-            module = _require_str(args.get("temp_module") or args.get("module"), "temp_module")
-            self.temps[module] = _require_number(args.get("temp"), "temp", minimum=4.0, maximum=105.0)
-            _require_number(args.get("duration", 0), "duration", minimum=0.0)
-        elif action == "temp_stop":
-            module = _require_str(args.get("temp_module") or args.get("module"), "temp_module")
-            self.temps[module] = 25.0
-        elif action == "heater_shaker_set":
-            module = _require_str(args.get("shaker_module") or args.get("module"), "shaker_module")
-            is_heater = True if args.get("is_set_heater") is None else _require_bool(args["is_set_heater"], "is_set_heater")
-            is_shaker = True if args.get("is_set_shaker") is None else _require_bool(args["is_set_shaker"], "is_set_shaker")
-            if not is_heater and not is_shaker:
-                raise ValueError("is_set_heater 与 is_set_shaker 至少需启用一项")
-            if is_heater:
-                self.shaker_temp[module] = _require_number(args.get("temp"), "temp", minimum=4.0, maximum=105.0)
-                _require_number(args.get("temp_duration", 0), "temp_duration", minimum=0.0)
-            if is_shaker:
-                _require_int(args.get("direction", 1), "direction", minimum=1, maximum=6)
-                _require_int(args.get("speed"), "speed", minimum=100, maximum=2000)
-                _require_number(args.get("shaker_duration", 0), "shaker_duration", minimum=0.0)
-                self.shaker_running[module] = True
-        elif action == "heater_shaker_stop":
-            module = _require_str(args.get("shaker_module") or args.get("module"), "shaker_module")
-            self.shaker_running[module] = False
-        elif action == "pcr_door":
-            pcr_name = _require_str(args.get("pcr_name"), "pcr_name")
-            open_door = _require_bool(args.get("open"), "open")
-            self.pcr_state.setdefault(pcr_name, {"State": "Idle", "DoorOpen": False, "CurrentMethod": "", "Temperature": 25.0})["DoorOpen"] = open_door
-        elif action == "pcr_run":
-            pcr_name = _require_str(args.get("pcr_name"), "pcr_name")
-            method_name = _require_str(args.get("method_name"), "method_name")
-            self.pcr_state[pcr_name] = {"State": "Running", "DoorOpen": False, "CurrentMethod": method_name, "Temperature": 95.0}
-        elif action == "pcr_stop":
-            pcr_name = _require_str(args.get("pcr_name"), "pcr_name")
-            entry = self.pcr_state.setdefault(pcr_name, {"State": "Idle", "DoorOpen": False, "CurrentMethod": "", "Temperature": 25.0})
-            entry["State"] = "Idle"
-            if args.get("open_door"):
-                entry["DoorOpen"] = True
-
-        self.sequence += 1
-        return {
-            "state": "completed",
-            "sequence": self.sequence,
-            "workstation": self.workstation,
-            "deck": self.deck,
-            "tips_loaded": sorted(self.tip_loaded),
-        }
-
-
-# ── Card specifications (shared across live, live_readonly and simulation) ────
-
-def _str_select(options: list[str | tuple[str, str]], description: str, *, default: str | None = None) -> dict:
-    """Build a JSON Schema string dropdown (enum, plus oneOf when labels differ from values)."""
-    pairs = [(o, o) if isinstance(o, str) else o for o in options]
-    prop: dict = {
-        "type": "string",
-        "enum": [value for value, _ in pairs],
-        "description": description,
-    }
-    if any(value != title for value, title in pairs):
-        prop["oneOf"] = [{"const": value, "title": title} for value, title in pairs]
-    if default is not None:
-        prop["default"] = default
-    return prop
-
-
-def _bool_select(
-    default: bool,
-    description: str,
-    *,
-    true_title: str = "true",
-    false_title: str = "false",
-) -> dict:
-    """Build a JSON Schema boolean dropdown whose first option matches the safe default."""
-    ordered = [(True, true_title), (False, false_title)] if default else [(False, false_title), (True, true_title)]
-    prop: dict = {
-        "type": "boolean",
-        "enum": [value for value, _ in ordered],
-        "default": default,
-        "description": description,
-    }
-    if true_title != "true" or false_title != "false":
-        prop["oneOf"] = [{"const": value, "title": title} for value, title in ordered]
-    return prop
-
-
-_LANE_OPTIONS = ["Lane1", "Lane2", "Lane3", "Lane4"]
-_POS_OPTIONS = ["POS1", "POS2", "POS3", "POS4"]
-_AREA_OPTIONS = ["Deck", "Stack"]
-_LANE_OR_STACK_OPTIONS = [
-    *_LANE_OPTIONS,
-    "Stack1",
-    "Stack2",
-    "Stack3",
-    "Stack4",
-    "Stack5",
-]
-_POS_OR_LEVEL_OPTIONS = [
-    *_POS_OPTIONS,
-    "L1",
-    "L2",
-    "L3",
-    "L4",
-    "L5",
-]
-_STACK_TYPE_OPTIONS: list[str | tuple[str, str]] = [
-    ("", "None (Deck)"),
-    "stack type d",
-    "stack type e",
-    "stack type f",
-]
-_TEMP_MODULE_OPTIONS = ["TempControl1", "TempControl2", "TempControl3", "TempControl4"]
-_SHAKER_MODULE_OPTIONS = ["HeatShaker1", "HeatShaker2"]
-_DIALOG_SELECTION_OPTIONS: list[str | tuple[str, str]] = [
-    ("3", "3 - Stop (abort and return to idle)"),
-    ("5", "5 - Ok"),
-    ("1", "1 - Ignore"),
-    ("2", "2 - Retry"),
-    ("4", "4 - TimeOut"),
-    ("0", "0 - None"),
-]
-_CHANNEL_NO_OPTIONS: list[str | tuple[str, str]] = [
-    ("0", "0 - All / Default"),
-    *[(str(i), f"{i} - Channel {i}") for i in range(1, 9)],
-]
-_SHAKER_DIRECTION_OPTIONS: list[str | tuple[str, str]] = [
-    ("1", "1 - Counterclockwise"),
-    ("2", "2 - Clockwise"),
-    ("3", "3 - RightUp"),
-    ("4", "4 - RightDown"),
-    ("5", "5 - UpDown"),
-    ("6", "6 - LeftRight"),
-]
-
-
-def _build_action_schema(
-    actions: dict,
-    properties: dict,
-    *,
-    readonly_actions: set[str] | tuple[str, ...] = (),
-) -> dict:
-    """Wrap common.vendor_runtime.action_schema with per-action required and readOnly flags."""
-    base_actions = {name: (spec[0], spec[2]) for name, spec in actions.items()}
-    schema = action_schema(base_actions, properties)
-    readonly_set = set(readonly_actions)
-    for name, (_, req, _) in actions.items():
-        entry = schema["x-action-params"][name]
-        entry["required"] = list(req)
-        if name in readonly_set:
-            entry["readOnly"] = True
-    return schema
-
-
-CARD_SPECS: dict[str, dict] = {
-    "safety_interlock": {
-        "kind": "sensor",
-        "label": "Safety interlock sensor (emergency stop, sliding door, flip door)",
-        "actions": {},
-        "properties": {},
-        "async_actions": [],
-    },
-    "device_status": {
-        "kind": "sensor",
-        "label": "Instrument runtime status sensor (status code, initialization, module modes/positions, sample flux)",
-        "actions": {},
-        "properties": {},
-        "async_actions": [],
-    },
-    "worktable_state": {
-        "kind": "sensor",
-        "label": "Worktable live state sensor (workstations, current workstation, loaded labware)",
-        "actions": {},
-        "properties": {},
-        "async_actions": [],
-    },
-    "labware_catalog": {
-        "kind": "sensor",
-        "label": "Labware and liquid-class catalog sensor (labware definitions, tip infos, liquid classes)",
-        "actions": {},
-        "properties": {},
-        "async_actions": [],
-    },
-    "pipette_sensors": {
-        "kind": "sensor",
-        "label": "Pipette hardware sensor (all-channel tip presence and channel temperatures)",
-        "actions": {},
-        "properties": {},
-        "async_actions": [],
-    },
-    "module_telemetry": {
-        "kind": "sensor",
-        "label": "Optional module telemetry sensor (TempControl1, HeatShaker1, PCR1)",
-        "actions": {},
-        "properties": {},
-        "async_actions": [],
-    },
-    "device": {
-        "kind": "actuator",
-        "label": "Instrument lifecycle and safety control",
-        "actions": {
-            "initialize": ([], [], "Initialize instrument and read back status (ACP async; short-circuits if already initialized)"),
-            "home_all": ([], [], "Home all motor axes (ACP async)"),
-            "move_robot_to_safe": ([], [], "Move pipette robotic arm to safe position (ACP async)"),
-            "move_claw_to_safe": ([], [], "Move gripper claw to safe position (ACP async)"),
-            "initialize_data": ([], [], "Clear residual deck, sample, and tip state from previous runs (ACP async)"),
-            "stop_all_device": ([], [], "Emergency stop all hardware (bypasses ACP barrier via on_interrupt_all hook)"),
-            "resolve_dialog": (["dialog_id", "user_selection", "user_content"], ["user_selection"], "Respond to a blocking dialog (status 700) to return to idle"),
-        },
-        "properties": {
-            "dialog_id": {"type": "string", "description": "Blocking dialog ID; leave empty to match all pending commands"},
-            "user_selection": _str_select(_DIALOG_SELECTION_OPTIONS, "Dialog response action (use 3 - Stop to clear blocking state)", default="3"),
-            "user_content": {"type": "string", "description": "Optional callback payload text"},
-        },
-        "async_actions": ["initialize", "home_all", "move_robot_to_safe", "move_claw_to_safe", "initialize_data"],
-        "hooks": {"on_interrupt_all": {"action": "stop_all_device"}},
-    },
-    "worktable": {
-        "kind": "actuator",
-        "label": "Workstation and deck management",
-        "readonly_actions": ["compatible_locations"],
-        "actions": {
-            "compatible_locations": (["alias"], ["alias"], "Query all compatible deck/stack locations for a labware alias (read-only)"),
-            "switch_workstation": (["name", "sync_calibrator"], ["name"], "Switch to a saved workstation configuration and read back confirmation (ACP async; sync_calibrator defaults to false)"),
-            "load_deck": (["deck_json"], ["deck_json"], "Load deck layout from JSON content (POST /v1/DeckApi/LoadDeck, ACP async)"),
-            "load_deck_by_path": (["user_name", "deck_json_path", "run_project_name", "run_project_type"], [], "Load deck file from instrument path or project name (ACP async; requires at least one of deck_json_path or run_project_name)"),
-            "reset_deck": ([], [], "Unload current deck and restore initial instrument layout (ACP async)"),
-        },
-        "properties": {
-            "alias": {"type": "string", "description": "Labware alias from Deck.json (inspect worktable_state sensor first)"},
-            "name": {"type": "string", "description": "Saved workstation configuration name (e.g. Config1; inspect worktable_state sensor first)"},
-            "sync_calibrator": _bool_select(False, "Whether to synchronize calibration/position-learning data when switching workstation (default false; confirm direction on site)"),
-            "deck_json": {"type": "string", "description": "Full Deck.json JSON string containing Labwares"},
-            "user_name": {"type": "string", "default": "admin", "description": "Instrument-side user name (default admin)"},
-            "deck_json_path": {"type": "string", "description": "Deck JSON filename under Custom/Deck (including .json); optional when run_project_name is set"},
-            "run_project_name": {"type": "string", "description": "Project folder name; when non-empty, loads that project's Deck.json"},
-            "run_project_type": _str_select(
-                [("", "None (use deck_json_path)"), ("LhsLibrary", "LhsLibrary (Standard)"), ("LhsWDDebug", "LhsWDDebug (Debug)")],
-                "Project library type when loading by run_project_name",
-                default="",
-            ),
-        },
-        "async_actions": ["switch_workstation", "load_deck", "load_deck_by_path", "reset_deck"],
-    },
-    "pipette": {
-        "kind": "actuator",
-        "label": "8-channel single-step pipetting",
-        "readonly_actions": ["tip_status", "channel_temp"],
-        "actions": {
-            "tip_status": (["channel_no"], ["channel_no"], "Query tip presence for channel 0-8 (0 = all/default; read-only)"),
-            "channel_temp": (["channels"], [], "Query pipette channel temperatures (comma-separated 1-8; empty = all 8; read-only)"),
-            "load_tip": (["lane", "pos", "labware", "start_well", "wells", "is_auto_step", "channel"], ["lane", "pos", "labware", "start_well", "channel"], "Load tips on selected channels (ACP async)"),
-            "unload_tip": (["is_return", "lane", "pos", "labware", "start_well", "wells", "channel"], ["lane", "pos", "labware", "start_well", "channel"], "Unload tips from selected channels (ACP async)"),
-            "aspirate": (
-                [
-                    "lane", "pos", "labware", "start_well", "wells", "is_auto_step", "channel",
-                    "volume", "liquid_class", "tip_type", "pre_air_volume", "height", "rate",
-                    "delay", "post_air_volume", "offset_x", "offset_y", "tip_touch_times",
-                    "tip_touch_height", "tip_touch_offset", "is_in_run", "pos_well",
-                ],
-                ["lane", "pos", "labware", "start_well", "channel", "volume", "liquid_class", "tip_type"],
-                "Single-step aspirate on selected channels (ACP async)",
-            ),
-            "dispense": (
-                [
-                    "lane", "pos", "labware", "start_well", "wells", "is_auto_step", "channel",
-                    "dispense_mode", "volume", "liquid_class", "tip_type", "height", "rate",
-                    "delay", "offset_x", "offset_y", "tip_touch_times", "tip_touch_height",
-                    "tip_touch_offset", "is_in_run", "pos_well",
-                ],
-                ["lane", "pos", "labware", "start_well", "channel", "dispense_mode", "volume", "liquid_class", "tip_type"],
-                "Single-step dispense on selected channels (ACP async; volume > 0 for volume mode, 0 allowed for empty mode)",
-            ),
-            "mix": (
-                [
-                    "lane", "pos", "labware", "start_well", "wells", "channel", "mix_times",
-                    "volume", "liquid_class", "tip_type", "pre_air_volume", "aspirate_height",
-                    "dispense_height", "empty_height", "aspirate_rate", "dispense_rate",
-                    "empty_rate", "delay_after_aspirate", "delay_after_dispense",
-                    "delay_after_empty", "delay_after_loop", "tip_touch_times",
-                    "tip_touch_height", "tip_touch_offset", "is_in_run", "pos_well",
-                ],
-                ["lane", "pos", "labware", "start_well", "channel", "mix_times", "volume", "liquid_class", "tip_type"],
-                "Single-step mix on selected channels (ACP async)",
-            ),
-            "goto": (["target", "lane", "grid_or_pos", "is_robot", "is_goto_tool"], ["target"], "Move pipette or robotic arm to Home or a deck position (ACP async)"),
-        },
-        "properties": {
-            "channel_no": _str_select(_CHANNEL_NO_OPTIONS, "Pipette channel number for tip presence query (0-8)", default="1"),
-            "channels": {"type": "string", "default": "1,2,3,4,5,6,7,8", "description": "Comma-separated channel numbers (1-8) for temperature query; empty queries all 8"},
-            "lane": _str_select(_LANE_OPTIONS, "Deck lane (Lane1-Lane4)", default="Lane1"),
-            "pos": _str_select(_POS_OPTIONS, "Deck position (POS1-POS4)", default="POS1"),
-            "labware": {"type": "string", "description": "Labware UUID (LabwareId) or alias from worktable_state sensor"},
-            "start_well": {"type": "string", "description": "Starting well (e.g. A1 or 1); overridden when wells is non-empty"},
-            "wells": {"type": "string", "description": "Comma-separated well list (e.g. 1,2,3,4), matching channel count; takes precedence over start_well"},
-            "is_auto_step": _bool_select(True, "Auto-step across wells per channel when only start_well is provided (default true)"),
-            "channel": {"type": "string", "default": "1", "description": "Comma-separated active pipette channels (1-8, e.g. 1 or 1,2,3,4,5,6,7,8)"},
-            "is_return": _bool_select(False, "Return tips to original tip rack on unload (default false = eject to waste)"),
-            "volume": {"type": "number", "minimum": 0, "description": "Liquid volume in uL (>0 for aspirate, mix, and volume dispense; 0 allowed for empty dispense)"},
-            "dispense_mode": _str_select(["volume", "empty"], "Dispense mode (volume or empty)", default="volume"),
-            "liquid_class": {"type": "string", "description": "Liquid class UUID from labware_catalog sensor"},
-            "tip_type": {"type": "string", "description": "Tip type UUID or alias from labware_catalog sensor"},
-            "pre_air_volume": {"type": "number", "minimum": 0, "description": "Pre-aspirate air volume in uL (>= 0, default 0)"},
-            "post_air_volume": {"type": "number", "minimum": 0, "maximum": 1032, "description": "Post-aspirate air volume in uL (0-1032, default 0)"},
-            "height": {"type": "number", "description": "Z-axis aspirate/dispense height in mm (default 0)"},
-            "rate": {"type": "integer", "minimum": 1, "description": "Aspirate/dispense rate (positive integer, default 100)"},
-            "delay": {"type": "number", "minimum": 0, "description": "Post-aspirate/dispense delay in seconds (>= 0, default 0)"},
-            "offset_x": {"type": "number", "description": "Well X-axis offset in mm (default 0)"},
-            "offset_y": {"type": "number", "description": "Well Y-axis offset in mm (default 0)"},
-            "tip_touch_times": {"type": "integer", "minimum": 0, "description": "Tip touch-off count (>= 0, default 0)"},
-            "tip_touch_height": {"type": "number", "description": "Tip touch-off height in mm (default 0)"},
-            "tip_touch_offset": {"type": "number", "description": "Tip touch-off lateral offset in mm (default 0)"},
-            "is_in_run": _bool_select(True, "Execute in run-state context (default true)"),
-            "pos_well": {"type": "string", "description": "Optional positional well identifier"},
-            "mix_times": {"type": "integer", "minimum": 1, "description": "Number of mix cycles (integer >= 1)"},
-            "aspirate_height": {"type": "number", "description": "Mix aspirate height in mm (default 0)"},
-            "dispense_height": {"type": "number", "description": "Mix dispense height in mm (default 0)"},
-            "empty_height": {"type": "number", "description": "Mix empty height in mm (default 0)"},
-            "aspirate_rate": {"type": "integer", "minimum": 1, "description": "Mix aspirate speed in uL/s (default 100)"},
-            "dispense_rate": {"type": "number", "exclusiveMinimum": 0, "description": "Mix dispense speed in uL/s (default 100)"},
-            "empty_rate": {"type": "number", "exclusiveMinimum": 0, "description": "Mix empty speed in uL/s (default 100)"},
-            "delay_after_aspirate": {"type": "number", "minimum": 0, "description": "Delay after mix aspirate in seconds (>= 0, default 0)"},
-            "delay_after_dispense": {"type": "number", "minimum": 0, "description": "Delay after mix dispense in seconds (>= 0, default 0)"},
-            "delay_after_empty": {"type": "number", "minimum": 0, "description": "Delay after mix empty in seconds (>= 0, default 0)"},
-            "delay_after_loop": {"type": "number", "minimum": 0, "description": "Delay after each mix loop in seconds (>= 0, default 0)"},
-            "target": _str_select(["Home", "Position"], "Target type (Position requires lane and grid_or_pos)", default="Home"),
-            "grid_or_pos": _str_select(
-                [("", "None (Home)"), *_POS_OPTIONS, ("1", "1 (Deck A Grid 1)"), ("2", "2 (Deck A Grid 2)"), ("3", "3 (Deck A Grid 3)"), ("4", "4 (Deck A Grid 4)"), ("5", "5 (Deck A Grid 5)")],
-                "Target grid or deck position (required when target=Position; POS1-POS4 for BCD deck, 1-5 for A deck)",
-                default="",
-            ),
-            "is_robot": _bool_select(False, "Move gripper robotic arm instead of pipette head (default false)"),
-            "is_goto_tool": _bool_select(False, "Move to tool position (default false)"),
-        },
-        "async_actions": ["load_tip", "unload_tip", "aspirate", "dispense", "mix", "goto"],
-    },
-    "labware": {
-        "kind": "actuator",
-        "label": "Gripper labware transfer",
-        "actions": {
-            "transfer": (
-                [
-                    "source_area", "source_lane_or_stack", "source_pos_or_level", "source_stack_type",
-                    "labware", "target_area", "target_lane_or_stack", "target_pos_or_level",
-                    "target_stack_type", "target_labware",
-                ],
-                [
-                    "source_area", "source_lane_or_stack", "source_pos_or_level", "labware",
-                    "target_area", "target_lane_or_stack", "target_pos_or_level",
-                ],
-                "Transfer labware from source location to target location (ACP async)",
-            ),
-            "pickup": (["area", "lane_or_stack", "pos_or_level", "stack_type", "labware"], ["area", "lane_or_stack", "pos_or_level", "labware"], "Pick up labware from a deck or stack position (ACP async)"),
-            "putdown": (["area", "lane_or_stack", "pos_or_level", "stack_type", "labware"], ["area", "lane_or_stack", "pos_or_level", "labware"], "Put down held labware at a deck or stack position (ACP async)"),
-        },
-        "properties": {
-            "source_area": _str_select(_AREA_OPTIONS, "Source area (Deck or Stack)", default="Deck"),
-            "source_lane_or_stack": _str_select(_LANE_OR_STACK_OPTIONS, "Source lane (Lane1-4) or stack (Stack1-5)", default="Lane1"),
-            "source_pos_or_level": _str_select(_POS_OR_LEVEL_OPTIONS, "Source deck position (POS1-4) or stack level (L1-L5)", default="POS1"),
-            "source_stack_type": _str_select(_STACK_TYPE_OPTIONS, "Source stack carrier type (required when source_area=Stack; empty for Deck)", default=""),
-            "target_area": _str_select(_AREA_OPTIONS, "Target area (Deck or Stack)", default="Deck"),
-            "target_lane_or_stack": _str_select(_LANE_OR_STACK_OPTIONS, "Target lane (Lane1-4) or stack (Stack1-5)", default="Lane2"),
-            "target_pos_or_level": _str_select(_POS_OR_LEVEL_OPTIONS, "Target deck position (POS1-4) or stack level (L1-L5)", default="POS1"),
-            "target_stack_type": _str_select(_STACK_TYPE_OPTIONS, "Target stack carrier type (required when target_area=Stack; empty for Deck)", default=""),
-            "labware": {"type": "string", "description": "Source labware UUID (LabwareId from worktable_state sensor)"},
-            "target_labware": {"type": "string", "description": "Target labware UUID (defaults to labware when empty)"},
-            "area": _str_select(_AREA_OPTIONS, "Operation area (Deck or Stack)", default="Deck"),
-            "lane_or_stack": _str_select(_LANE_OR_STACK_OPTIONS, "Lane (Lane1-4) or stack (Stack1-5)", default="Lane1"),
-            "pos_or_level": _str_select(_POS_OR_LEVEL_OPTIONS, "Deck position (POS1-4) or stack level (L1-L5)", default="POS1"),
-            "stack_type": _str_select(_STACK_TYPE_OPTIONS, "Stack carrier type (required when area=Stack; empty for Deck)", default=""),
-        },
-        "async_actions": ["transfer", "pickup", "putdown"],
-    },
-    "modules": {
-        "kind": "actuator",
-        "label": "Barcode scanner, temperature, heater-shaker, and PCR modules",
-        "readonly_actions": ["temp_query", "heater_shaker_query", "heater_shaker_running", "pcr_methods", "pcr_status"],
-        "actions": {
-            "temp_query": (["temp_module"], ["temp_module"], "Query current temperature of a temperature control module (read-only)"),
-            "heater_shaker_query": (["shaker_module"], ["shaker_module"], "Query current temperature of a heater-shaker module (read-only)"),
-            "heater_shaker_running": (["shaker_module"], ["shaker_module"], "Query whether a heater-shaker module is running (read-only)"),
-            "pcr_methods": (["pcr_name"], ["pcr_name"], "List available PCR methods for a PCR module (read-only)"),
-            "pcr_status": (["pcr_name"], ["pcr_name"], "Query PCR module status, temperature, and elapsed time (read-only)"),
-            "scan": (["area", "lane_or_stack", "pos_or_level", "stack_type", "labware", "is_verify", "verify_params"], ["area", "lane_or_stack", "pos_or_level", "labware"], "Scan labware barcode with robotic arm scanner (ACP async; returns Bacode)"),
-            "stop_scan": (["scanner_name"], [], "Stop barcode scanner (RobotScaner or TubeScaner)"),
-            "temp_set": (["temp_module", "temp", "duration"], ["temp_module", "temp"], "Set temperature module target (4-105 C) and duration (ACP async)"),
-            "temp_stop": (["temp_module"], ["temp_module"], "Stop specified temperature module"),
-            "heater_shaker_set": (
-                ["shaker_module", "is_set_heater", "temp", "temp_duration", "is_set_shaker", "direction", "speed", "shaker_duration"],
-                ["shaker_module", "temp", "speed"],
-                "Configure heater-shaker temperature and/or shaking (ACP async; both enabled by default)",
-            ),
-            "heater_shaker_stop": (["shaker_module", "is_stop_temp", "is_stop_shaker"], ["shaker_module"], "Stop heating and/or shaking on a heater-shaker module"),
-            "pcr_door": (["pcr_name", "open"], ["pcr_name", "open"], "Open or close PCR module door (ACP async)"),
-            "pcr_run": (["pcr_name", "method_name"], ["pcr_name", "method_name"], "Start specified PCR program method (ACP async)"),
-            "pcr_stop": (["pcr_name", "method_name", "open_door"], ["pcr_name"], "Stop PCR program (stops and opens door when method_name is omitted or open_door=true)"),
-        },
-        "properties": {
-            "area": _str_select(_AREA_OPTIONS, "Scan area (Deck or Stack)", default="Deck"),
-            "lane_or_stack": _str_select(_LANE_OR_STACK_OPTIONS, "Scan lane (Lane1-4) or stack (Stack1-5)", default="Lane4"),
-            "pos_or_level": _str_select(_POS_OR_LEVEL_OPTIONS, "Scan deck position (POS1-4) or stack level (L1-L5)", default="POS1"),
-            "stack_type": _str_select(_STACK_TYPE_OPTIONS, "Stack carrier type (required when area=Stack; empty for Deck)", default=""),
-            "labware": {"type": "string", "description": "Labware UUID (LabwareId) to scan"},
-            "is_verify": _bool_select(False, "Enable barcode verification (default false)"),
-            "verify_params": {"type": "string", "description": "Barcode verification rule parameters (used when is_verify=true)"},
-            "scanner_name": _str_select(["RobotScaner", "TubeScaner"], "Scanner device to stop", default="RobotScaner"),
-            "temp_module": _str_select(_TEMP_MODULE_OPTIONS, "Temperature control module name (TempControl1-4)", default="TempControl1"),
-            "shaker_module": _str_select(_SHAKER_MODULE_OPTIONS, "Heater-shaker module name (HeatShaker1-2)", default="HeatShaker1"),
-            "temp": {"type": "number", "minimum": 4, "maximum": 105, "description": "Target temperature in degrees Celsius (4-105)"},
-            "duration": {"type": "number", "minimum": 0, "default": 0, "description": "Temperature hold duration in seconds (>= 0; 0 = continuous)"},
-            "is_set_heater": _bool_select(True, "Enable heating (default true; at least one of is_set_heater/is_set_shaker must be true)"),
-            "temp_duration": {"type": "number", "minimum": 0, "default": 0, "description": "Heating duration in seconds (>= 0)"},
-            "is_set_shaker": _bool_select(True, "Enable shaking (default true; at least one of is_set_heater/is_set_shaker must be true)"),
-            "direction": _str_select(_SHAKER_DIRECTION_OPTIONS, "Shaking motion direction (1-6)", default="1"),
-            "speed": {"type": "integer", "minimum": 100, "maximum": 2000, "description": "Shaking speed in rpm (100-2000, e.g. 1200)"},
-            "shaker_duration": {"type": "number", "minimum": 0, "default": 0, "description": "Shaking duration in seconds (>= 0)"},
-            "is_stop_temp": _bool_select(True, "Stop heating (default true)"),
-            "is_stop_shaker": _bool_select(True, "Stop shaking (default true)"),
-            "pcr_name": {"type": "string", "default": "PCR1", "description": "PCR module name from PcrConfig.json (default PCR1)"},
-            "open": _bool_select(True, "PCR door target state", true_title="Open (true)", false_title="Close (false)"),
-            "method_name": {"type": "string", "description": "PCR method name (query via modules.pcr_methods)"},
-            "open_door": _bool_select(False, "Also open PCR door when stopping (default false)"),
-        },
-        "async_actions": ["scan", "temp_set", "heater_shaker_set", "pcr_door", "pcr_run"],
-    },
-}
 
 
 class PrepALLCard:
