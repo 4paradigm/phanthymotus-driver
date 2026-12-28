@@ -15,6 +15,7 @@ cards:
   - { name: joints,      type: sensor }
   - { name: joint_state, type: sensor }
   - { name: loco_state,  type: sensor }
+  - { name: odom,        type: sensor }
   - { name: battery,     type: sensor }
   - { name: lidar_cloud, type: sensor }
   - { name: lidar_map,   type: sensor }
