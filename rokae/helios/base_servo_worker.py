@@ -133,18 +133,17 @@ def main(fd, host, port, max_v, max_w):
     config.ip, config.port = host, int(port)
     config.connect_timeout_ms, config.call_timeout_ms = 1000, 100
     if not rpc.init_client(config) or not nav.has_nav_dev() or not exception.has_exception_dev():
-        channel.send(b'["sdk_unavailable",null,null]')
-        return
+        return "sdk_unavailable", None, None
     health = Health()
     exception.exception_state(health.observe)
     health.seen.wait(1)
-    outcome = run(nav, channel, cancel, health, float(max_v), float(max_w))
-    channel.send(json.dumps(outcome).encode())
+    return run(nav, channel, cancel, health, float(max_v), float(max_w))
 
 
 if __name__ == "__main__":
     try:
-        main(*sys.argv[1:])
+        outcome = main(*sys.argv[1:-1])
+        os.write(int(sys.argv[-1]), json.dumps(outcome).encode())
     except Exception as exc:  # noqa: BLE001 - never hang in SDK teardown
         print(type(exc).__name__, file=sys.stderr, flush=True)
         os._exit(1)  # No final report means unconfirmed, even if the SDK may have stopped.

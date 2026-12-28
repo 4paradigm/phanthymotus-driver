@@ -28,6 +28,11 @@ from .relative_move_worker import (
 
 ZERO = (0.,) * 6
 HZ = 10
+# Estimated ceiling of three nominal periods, not measured braking latency.
+COMMAND_CAP_MS = 3 * 1000 // HZ
+# ActuCore Navi _command_message: build_message plus the negotiated echo.
+NAVI_FIELDS = {"schema", "source", "seq", "stamp_ms", "obs_stamp_ms", "ttl_ms",
+               "priority", "mode", "dof", "values", "control_interface"}
 TOPIC = "/actucore/navi/cmd"
 
 
@@ -66,8 +71,8 @@ def descriptor(config):
         "limits": {"lower": [0, 0, 0, 0, 0, -wz], "upper": [vx, 0, 0, 0, 0, wz],
                    "max_delta_per_step": [LINEAR_ACCEL / HZ, 1e-6, 1e-6, 1e-6, 1e-6,
                                           ANGULAR_ACCEL / HZ], "zero_immediate": True},
-        "rate": {"expected_hz": HZ, "max_hz": HZ, "watchdog_ms": 300,
-                 "max_command_ttl_ms": 300, "max_obs_age_ms": 500},
+        "rate": {"expected_hz": HZ, "max_hz": HZ, "watchdog_ms": COMMAND_CAP_MS,
+                 "max_command_ttl_ms": COMMAND_CAP_MS, "max_obs_age_ms": 500},
     }
     parse_descriptor(raw)
     return raw
@@ -176,7 +181,7 @@ class HeliosBaseServo:
         if self.thread:
             self.thread.join(timeout=9)
             if self.thread.is_alive() or self.confirmed is False:
-                raise RuntimeError("base_servo stop unconfirmed")
+                raise RuntimeError("base_servo stop unconfirmed; verify physical stop and control ownership on site")
 
     def _info(self):
         stopping = self.cancel.is_set() and self.state in ("loading", "ready")
@@ -214,31 +219,29 @@ class HeliosBaseServo:
         self.pending = None
 
     def _reset(self):
+        self.first_seq = self.last_seq + 1
         self.first_frame_deadline = time.monotonic() + 3
         self.sink = ControlSink(
             self.raw, lambda *_: None, on_watchdog=self._hold, on_abort=self._hold,
             hold_on_command_expiry=True, require_live_lease=True, require_observation=True,
-            max_ttl_ms=300, future_tolerance_ms=30, min_stamp_ms=time.time() * 1000)
+            max_ttl_ms=COMMAND_CAP_MS, future_tolerance_ms=30, min_stamp_ms=time.time() * 1000)
         self._hold()
         self.next_frame = 0.
 
     def _check_target(self, frame):
-        # Navi also produces six-axis head commands. Check both explicit routing
-        # and its periodic descriptor echo; never interpret preview-only frames.
-        echo = frame.get("control_interface", {})
-        if not isinstance(echo, dict) or echo.get("control_interface", "motus.control/1") != "motus.control/1":
-            raise ValueError("invalid descriptor echo")
-        expected = {k: self.raw[k] for k in ("frame", "mode", "dof", "joint_names", "units")}
-        expected.update(format="control/velocity", resource="base", frame_id="base_link")
-        for meta in (frame, echo):
-            groups = meta.get("groups", self.raw["groups"])
-            if (not isinstance(groups, list) or len(groups) != 1 or not isinstance(groups[0], dict)
-                    or any(groups[0].get(k) != v for k, v in self.raw["groups"][0].items())):
-                raise ValueError("expected one base group")
-            for item in (meta, groups[0]):
-                if (item.get("dry_run", False) is not False or item.get("physical_output", True) is not True
-                        or any(item.get(k, v) != v for k, v in expected.items())):
-                    raise ValueError("not a base command")
+        # No extensions on this input: in particular, never execute a preview
+        # or a differently routed stream. Navi echoes our negotiated descriptor.
+        if (frame.keys() - NAVI_FIELDS or frame.get("source") != "mcp__actucore__navi"
+                or frame.get("control_interface", self.raw) != self.raw):
+            raise ValueError("expected negotiated Navi base command")
+        # The wire contract forbids requesting reverse, lateral motion or speeds
+        # beyond the negotiated caps even when a step clamp could mask them.
+        values = frame.get("values")
+        desc = self.sink.descriptor
+        if (not isinstance(values, list) or len(values) != desc.dof
+                or values[1:5] != [0, 0, 0, 0] or not 0 <= values[0] <= desc.upper[0]
+                or not desc.lower[5] <= values[5] <= desc.upper[5]):
+            raise ValueError("unsupported Helios twist request")
 
     def _receive(self, data, session):
         with self.lock:
@@ -247,26 +250,21 @@ class HeliosBaseServo:
             self.received += 1
             try:
                 frame = json.loads(data) if len(data) <= 65536 else None
-                if not isinstance(frame, dict) or frame.get("source") != "mcp__actucore__navi":
-                    raise ValueError("invalid Navi source")
+                if not isinstance(frame, dict):
+                    raise TypeError("expected Navi command")
                 self._check_target(frame)
-                if type(frame.get("seq")) is not int or frame["seq"] <= self.last_seq:
-                    raise ValueError("stale sequence")
-                values = frame.get("values")
-                if not isinstance(values, list) or len(values) != 6:
-                    raise ValueError("expected six twist axes")
-                limits = self.raw["limits"]
-                # ControlSink clamps steps before checking limits. Reject out-of-domain
-                # inputs first, so a bad command cannot become legal through clamping.
-                if not all(type(v) in (int, float) and lo <= v <= hi
-                           for v, lo, hi in zip(values, limits["lower"], limits["upper"])):
-                    raise ValueError("invalid axis or limit")
+                # The sink owns replay checks within this session. Only the
+                # pre-resume floor and the not-yet-submitted slot live here.
+                seq = frame.get("seq")
+                if type(seq) is not int or seq < self.first_seq:
+                    raise ValueError("invalid or pre-resume sequence")
                 self._tick(flush=False)
                 if session.is_set():
                     return
-                if any(values) and time.monotonic() < self.next_frame:
-                    if self.pending is not None and frame["seq"] <= self.pending["seq"]:
-                        raise ValueError("out-of-order queued command")
+                nonzero = any(frame["values"])
+                if nonzero and self.pending is not None and seq <= self.pending["seq"]:
+                    raise ValueError("out-of-order queued command")
+                if nonzero and time.monotonic() < self.next_frame:
                     # Only the latest sample survives a burst. Revalidate at use, never
                     # extend its TTL or give a queued nonzero command priority over zero.
                     self.pending = frame
@@ -375,8 +373,6 @@ class HeliosBaseServo:
                 if not dry and (not self.enabled or args.get("confirm_motion") is not True):
                     raise ValueError(self.config_error or "requires a verified deployment and confirm_motion=true")
                 self._begin(topic, dry)
-                if action == "start":
-                    self.last_seq = -1
                 return self._info()
             except (ValueError, TypeError, RuntimeError, ImportError, OSError) as exc:
                 return {"state": "error", "error": str(exc)}
@@ -385,8 +381,10 @@ class HeliosBaseServo:
         session = threading.Event()
         if not dry:
             self.relative.reserve_servo(session)
-        previous = self.topic, self.dry
+        previous = self.topic, self.dry, self.last_seq
         self.topic, self.dry = topic, dry
+        if self.state == "idle":
+            self.last_seq = -1
         self.cancel = session
         self.writes = 0
         self.want_idle = False
@@ -399,7 +397,7 @@ class HeliosBaseServo:
             self.thread = threading.Thread(target=self._run, name="helios-base-servo", daemon=True)
             self.thread.start()
         except Exception:
-            self.topic, self.dry = previous
+            self.topic, self.dry, self.last_seq = previous
             self.cancel.set()
             self.state = "idle"
             self.thread = None
@@ -429,6 +427,9 @@ class HeliosBaseServo:
                 else:
                     self.state = "idle" if self.want_idle else "paused"
                 self._detach()
+            if self.fault:
+                print(f"[base_servo] {self.fault} zero={self.zeroed} released={self.released} "
+                      f"stop_confirmed={self.confirmed}", flush=True)
 
     def _live(self):
         if not stationary(self.read, cancel=self.cancel):
@@ -439,22 +440,31 @@ class HeliosBaseServo:
             return
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         with parent, child:
-            caps = self.raw["limits"]["upper"]
-            args = ["/opt/sdk-python/bin/python3.12", "-P", str(Path(__file__).with_name("base_servo_worker.py")),
-                    str(child.fileno()), self.host, self.port, str(caps[0]), str(caps[5])]
-            proc = subprocess.Popen(args, pass_fds=(child.fileno(),), env={
-                **os.environ, "PYTHONPATH": os.pathsep.join(("/opt/vmr-sdk/lib", str(DRIVER_ROOT))),
-                "LD_LIBRARY_PATH": "/opt/vmr-sdk/lib"})
-            child.close()
-            parent.settimeout(0.05)
-            try:
-                reason, zeroed, released = self._exchange(parent, proc)
-            finally:
+            # Keep the terminal report independent of late sends on the command
+            # socket. Like relative_move, use a single small write to a result pipe.
+            result_r, result_w = os.pipe()
+            with os.fdopen(result_r, "rb", buffering=0) as results:
+                with os.fdopen(result_w, "wb") as writer:
+                    proc = self._spawn(child, writer.fileno())
+                child.close()
+                parent.settimeout(0.05)
                 try:
-                    proc.wait(timeout=0.5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+                    fallback = self._exchange(parent, proc)
+                finally:
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                os.set_blocking(result_r, False)
+                data = results.read(512)
+        with self.lock:
+            reason, zeroed, released = json.loads(data) if data else fallback
+            if reason == "not_admitted" and not self.cancel.is_set():
+                self.fault = "preflight_refused"
+            self.cancel.set()
+            self._hold()
+            self.state = "stopping"
         self.zeroed, self.released = zeroed, released
         if reason == "not_admitted":
             self.confirmed = None  # The worker exited before calling the acquire API.
@@ -470,6 +480,14 @@ class HeliosBaseServo:
             if not self.confirmed:
                 self.fault = "stop_unconfirmed"
 
+    def _spawn(self, child, result_fd):
+        caps = self.raw["limits"]["upper"]
+        args = ["/opt/sdk-python/bin/python3.12", "-P", str(Path(__file__).with_name("base_servo_worker.py")),
+                str(child.fileno()), self.host, self.port, str(caps[0]), str(caps[5]), str(result_fd)]
+        return subprocess.Popen(args, pass_fds=(child.fileno(), result_fd), env={
+            **os.environ, "PYTHONPATH": os.pathsep.join(("/opt/vmr-sdk/lib", str(DRIVER_ROOT))),
+            "LD_LIBRARY_PATH": "/opt/vmr-sdk/lib"})
+
     def _exchange(self, channel, proc):
         # The worker requests each sample, so a slow SDK cannot build a queue.
         # Allow for interpreter startup, SDK connection and first health sample.
@@ -483,8 +501,10 @@ class HeliosBaseServo:
                 if proc.poll() is not None:
                     break
                 continue
+            except OSError:
+                break
             if message not in (b"admit", b"tick", b"ack"):
-                return self._report(message)
+                break
             with self.lock:
                 moving = False
                 if not self.cancel.is_set():
@@ -505,37 +525,23 @@ class HeliosBaseServo:
                             self.cancel.set()
                     if not self.cancel.is_set():
                         self.confirmed = False  # A lost acquire reply is ambiguous.
-                    channel.send(json.dumps(not self.cancel.is_set()).encode())
-                    until = time.monotonic() + 1
-                    continue
-                if message == b"ack":
-                    self.writes += 1  # Each ack requests the next sample.
-                if not self.cancel.is_set() and self.state == "loading":
-                    self._reset()  # Discard every frame generated during acquisition.
-                    self.state = "ready"
-                if not self.cancel.is_set():
-                    self._tick()
-                packet = None
-                if not self.cancel.is_set():
-                    packet = [self.output[0], self.output[5], self.deadline or time.monotonic() + 0.1, moving]
+                    packet = not self.cancel.is_set()
+                else:
+                    if message == b"ack":
+                        self.writes += 1  # Each ack requests the next sample.
+                    if not self.cancel.is_set() and self.state == "loading":
+                        self._reset()  # Discard every frame generated during acquisition.
+                        self.state = "ready"
+                    if not self.cancel.is_set():
+                        self._tick()
+                    packet = None
+                    if not self.cancel.is_set():
+                        packet = [self.output[0], self.output[5], self.deadline or time.monotonic() + 0.1, moving]
                 try:
                     channel.send(json.dumps(packet).encode())
                 except OSError:
-                    # A slow parent may reply after the worker timed out, braked,
-                    # sent its report and closed. Read that datagram, never retry
-                    # the command. No report still means an unconfirmed stop.
-                    return self._report(channel.recv(512))
+                    break  # Never resend. Read only the independent final report.
                 until = time.monotonic() + 1
         if self.confirmed is None:
             return ("worker_startup_timeout" if proc.poll() is None else "worker_startup_failed"), None, None
-        raise RuntimeError("worker did not report release")
-
-    def _report(self, message):
-        report = json.loads(message)
-        with self.lock:
-            if report[0] == "not_admitted" and not self.cancel.is_set():
-                self.fault = "preflight_refused"
-            self.cancel.set()
-            self._hold()
-            self.state = "stopping"
-        return report
+        return "stop_unconfirmed", None, None

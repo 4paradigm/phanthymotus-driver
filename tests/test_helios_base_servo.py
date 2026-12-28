@@ -307,7 +307,7 @@ def wait_for(predicate):
 
 
 @pytest.mark.parametrize("failure", ["none", "release", "stream", "feedback", "no_ack",
-                                     "arrived", "unsettled", "denied", "late_reply",
+                                     "arrived", "unsettled", "denied", "late_reply", "late_no_ack",
                                      "wake", "cancel_wake", "drift_wake"])
 def test_sdk_process_with_fake_vendor_modules(tmp_path, monkeypatch, failure):
     """Exercise the shipped worker script, fd passing, stop and ownership, without a network."""
@@ -353,16 +353,19 @@ def send_third_expected_speed(cmd):
     return True
 def close_third_speed_ctrl():
     record("release")
-    if {failure == 'no_ack'}: raise RuntimeError("lost reply")
+    if {failure in ('no_ack', 'late_no_ack')}: raise RuntimeError("lost reply")
     return {failure != 'release'}
 """)
     original = subprocess.Popen
+    processes = []
 
     def spawn(argv, *, env, **kwargs):
         assert argv[0] == "/opt/sdk-python/bin/python3.12"
         assert argv[4] == "simulated.invalid"
         env = dict(env, PYTHONPATH=str(tmp_path) + ":" + str(DRIVER.parents[1]))
-        return original([python, *argv[1:]], env=env, **kwargs)
+        proc = original([python, *argv[1:]], env=env, **kwargs)
+        processes.append(proc)
+        return proc
 
     monkeypatch.setattr(subprocess, "Popen", spawn)
     if failure not in ("arrived", "unsettled"):
@@ -405,10 +408,11 @@ def close_third_speed_ctrl():
         wait_for(lambda: log.exists() and "drive" in log.read_text())
         if failure == "feedback":
             card.read = lambda: dict(sample(), available=False)
-        elif failure == "late_reply":
+        elif failure in ("late_reply", "late_no_ack"):
             def slow_once():
                 card.read = sample
-                time.sleep(.25)  # Worker waits only 100 ms for the next command.
+                # Force peer exit before the late send, independent of scheduler jitter.
+                processes[0].wait(timeout=2)
                 return sample()
 
             card.read = slow_once
@@ -425,7 +429,9 @@ def close_third_speed_ctrl():
         wait_for(lambda: not card.thread.is_alive())
         assert log.read_text().splitlines()[-2:] == ["zero", "release"]
         info = card.dispatch("info", {})
-        if failure in ("release", "no_ack", "unsettled"):
+        if failure in ("release", "no_ack", "late_no_ack", "unsettled"):
+            if failure == "late_no_ack":
+                assert info["zero_accepted"] is None and info["released"] is None
             if failure == "unsettled":
                 assert info["released"] and info["zero_accepted"] and info["error"] == "stop_unconfirmed"
             assert info["stop_confirmed"] is False
@@ -434,7 +440,7 @@ def close_third_speed_ctrl():
             assert card.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
             assert "error" in card.relative.dispatch("move", {"x_m": .1})
         else:
-            assert info["stop_confirmed"] and info["released"] and info["zero_accepted"]
+            assert info["stop_confirmed"] and info["released"] and info["zero_accepted"], info
             assert card.relative._servo_cancel is None
             if failure == "stream":
                 assert info["error"] == "command_expired"
@@ -588,6 +594,29 @@ def test_misdirected_or_preview_frames_never_drive(clock, bad):
     card = active()
     card._receive(frame(**bad), card.cancel)
     assert card.output == servo.ZERO and card.rejected == 1
+
+
+def test_negotiated_echo_and_resume_sequence_floor(clock):
+    card = active()
+    card._receive(frame(10, control_interface=card.raw), card.cancel)
+    assert card.accepted == 1
+    time.sleep(.11)
+    card._receive(frame(10), card.cancel)
+    assert card.last["verdict"] == "dropped" and card.rejected == 1
+    card._reset()
+    time.sleep(.01)
+    card._receive(frame(10), card.cancel)
+    assert card.rejected == 2 and card.output == servo.ZERO
+
+
+def test_due_nonzero_cannot_replace_newer_pending_seq(clock):
+    card = active()
+    card._receive(frame(1), card.cancel)
+    card._receive(frame(4), card.cancel)
+    time.sleep(.11)
+    card._receive(frame(3), card.cancel)
+    card._tick()
+    assert card.rejected == 1 and card.last_seq == 4
 
 
 def test_deployment_and_per_session_limits_only_tighten():
