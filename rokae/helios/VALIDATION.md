@@ -26,7 +26,7 @@
 
 2026-12-23，现场使用 ARM64 镜像 `release.261223.a8b123b`（提交 `5ac553d`）复测画布 `cancel` 通过。16:23:17，`head` 受理 yaw 90°、pitch 0° 的目标，动作 ID 为 `helios-teach-d15c1a84dc154b2681c93708c522edc4`。16:23:21，`cancel` 返回 `cancelling`，操作人员观察到头部停稳。16:23:22，同一动作的 ACP 终态为 `cancelled`，表明驱动完成停稳与 iNex 租约释放检查。16:23:39，卡片状态为 `ready`，`last_result` 保留同一动作的取消终态。[Bot 构建记录](https://github.com/4paradigm/phanthymotus-driver/pull/1019#issuecomment-7985252638)
 
-本次现场验收范围为画布上的指定角度、预设方向和手动取消。Core 中断钩子使用模拟测试覆盖。
+本次现场验收覆盖画布上的指定角度、预设方向、手动取消，以及头部运动中停止驱动容器。Core 中断钩子使用模拟测试覆盖。
 
 2026-12-24，现场在 Helios 真机上使用镜像 `release.261224.9ef583e`（提交 `9ef583e`）复测画布。12:38:49，`move_pos` 的目标为 yaw 60°、pitch 0°，ACP 返回 `completed`。12:39:02，`look_at forward` 回到 yaw 0°、pitch 0°，返回 `completed`。再次向 yaw 60° 运动时，12:39:09 发出 `cancel`，回执为 `cancelling`，操作人员观察到头部停稳，同一动作在 12:39:12 返回 `cancelled`。[现场复测记录](https://github.com/4paradigm/phanthymotus-driver/pull/1030#issuecomment-8020830424) · [对应镜像构建](https://github.com/4paradigm/phanthymotus-driver/pull/1030#issuecomment-8020640924)
 
@@ -36,7 +36,9 @@
 
 提交 `3fbaba8e` 的启动回执异常分支仅经过本地模拟。发送运动指令后，如果启动回执缺失、报错或状态不明确，驱动对头部分区发送 `robot/halt` 并以新鲜反馈确认停稳。只有回执明确带有整数 `motion_active: 0` 才会跳过制动。回执报错且无法排除运动时，也进入已实测版手动取消所用的制动清理路径。
 
-驱动在头部运动中关停的场景由本地 iNex 模拟覆盖，包括头部分区制动、停稳、释放租约和等待 ACP 终态投递。真机关停仍待验证。现场需用本 PR 的构建镜像记录头部是否停稳、驱动是否在容器停止宽限期内退出，以及恢复后能否重新取得 iNex 控制权。保留镜像标签和驱动关停日志。
+驱动在头部运动中关停的场景由本地 iNex 模拟覆盖，包括头部分区制动、停稳、释放租约和等待 ACP 终态投递。
+
+现场在 Helios-2.1 上使用镜像 `release.261228.1f14b3e`（提交 `c652eaefb`）验证了运动中关停。13:06:32，画布受理目标 yaw 90°、pitch 0°，动作 ID 为 `helios-head-c8f48054d916465ebe1aff06b9e5d899`。头部仍在运动时执行 `docker stop -t 30 embodied-rokae-helios`，现场观察到头部停稳，画布于 13:06:36 收到同一动作的 `cancelled` 终态。停止命令实际耗时 1.450 秒，容器状态为 `exited`，退出码为 0，现场提供的驱动日志中未出现关停超时告警。现场确认重启容器后可重新取得 iNex 控制权。[对应镜像构建](https://github.com/4paradigm/phanthymotus-driver/pull/1030#issuecomment-8138249379)
 
 20 秒到位超时根据 50% 默认速度下的标称 12.5°/s 估算，180° 行程约需 14.4 秒，余量留给加减速和停稳。这个估算尚无 −90° 到 +90° 全行程的实测数据。制动应答后等待 3 秒是给头部减速和刷新反馈预留的工程估算。现场日志只记录了从发出取消到收到 ACP 终态的总耗时，未单独测量制动应答到头部停稳的间隔。
 
