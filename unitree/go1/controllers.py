@@ -39,6 +39,7 @@ VYAW_MAX_DEG_LOCO = 90.0
 DURATION_MAX_LOCO = 300.0
 M_IDLE_LOCO = 0
 M_FORCE_STAND_LOCO, M_STAND_DOWN_LOCO, M_STAND_UP_LOCO, M_DAMP_LOCO, M_RECOVERY_LOCO = 1, 5, 6, 7, 8
+POSTURE_CONFIRM_TIMEOUT_S = 5.0
 _POSTURE_SETTLED_MODES_LOCO = {
     M_STAND_UP_LOCO: frozenset({M_IDLE_LOCO, M_FORCE_STAND_LOCO, M_STAND_UP_LOCO}),
     M_FORCE_STAND_LOCO: frozenset({M_IDLE_LOCO, M_FORCE_STAND_LOCO}),
@@ -82,16 +83,23 @@ class LocoPlugin:
         self._move_busy_until = 0.0
         self._stop_unconfirmed = False
         self._pending_posture_mode = None
+        self._pending_posture_since = 0.0
 
     def is_busy(self):
         with self._tlock:
             pending_mode = self._pending_posture_mode
+            pending_since = self._pending_posture_since
             base_busy = (self._stop_unconfirmed
                          or time.monotonic() < self._move_busy_until
                          or (self._thread is not None and self._thread.is_alive()))
         if base_busy:
             return True
         if pending_mode is None:
+            return False
+        if time.monotonic() - pending_since >= POSTURE_CONFIRM_TIMEOUT_S:
+            with self._tlock:
+                if self._pending_posture_mode == pending_mode:
+                    self._pending_posture_mode = None
             return False
         snap_fn = getattr(self._client, "snapshot", None)
         if callable(snap_fn):
@@ -271,9 +279,10 @@ class LocoPlugin:
             "recovery_stand": M_RECOVERY_LOCO,
             "damp": M_DAMP_LOCO,
         }[action]
-        # Hold posture as busy until fresh HighState.mode confirms arrival or stop clears it.
+        # Hold posture as busy until fresh HighState.mode confirms arrival or timeout/stop clears it.
         with self._tlock:
             self._pending_posture_mode = mode
+            self._pending_posture_since = time.monotonic()
         try:
             reply = c.set_posture(mode)
         except Exception:

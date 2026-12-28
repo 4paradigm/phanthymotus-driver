@@ -21,10 +21,7 @@ Execution model:
 
 from __future__ import annotations
 
-from collections import deque
-import json
 import math
-import os
 from pathlib import Path
 import threading
 import time
@@ -32,8 +29,10 @@ from uuid import uuid4
 
 from common.relative_motion import (
     MotionSafety,
+    MotionTrace,
     RelativeController,
     SafetyViolation,
+    save_motion_diagnostics,
     wrap,
 )
 from common.snapshot_archive import acp_notify as _common_acp_notify
@@ -55,51 +54,6 @@ def acp_notify(action_id: str, status: str, result: dict,
                tool: str = CARD_LOCO_RELATIVE_MOVE) -> bool:
     """POST terminal ACP completion event via the shared repo helper (with retries)."""
     return _common_acp_notify(action_id, status, result, tool=tool, retries=2)
-
-
-class MotionTrace:
-    """Bounded rolling preview plus full diagnostic history on error."""
-
-    def __init__(self, initial: dict, target: dict, settings: dict):
-        self.started = time.monotonic()
-        self.wall_time = time.time()
-        self.records: deque = deque(maxlen=400)
-        self.total = 0
-        self.all_records: list = []
-        self.initial = dict(initial)
-        self.target = dict(target)
-        self.settings = dict(settings)
-
-    def add(self, event: str, **fields) -> dict:
-        now = time.monotonic()
-        record = {"event": event, "elapsed_s": round(now - self.started, 4), **fields}
-        self.records.append(record)
-        self.all_records.append(record)
-        self.total += 1
-        return record
-
-    def export(self, full: bool = False) -> dict:
-        def clean(value):
-            if isinstance(value, float) and not math.isfinite(value):
-                return None
-            if isinstance(value, dict):
-                return {k: clean(v) for k, v in value.items()}
-            if isinstance(value, (list, tuple, deque)):
-                return [clean(v) for v in value]
-            return value
-
-        return clean({
-            "version": 1,
-            "started_unix_s": self.wall_time,
-            "started_monotonic_s": self.started,
-            "time_basis": "udp_receive_monotonic",
-            "initial": self.initial,
-            "requested_target": self.target,
-            "settings": self.settings,
-            "record_count": self.total,
-            "dropped_records": 0 if full else max(0, self.total - len(self.records)),
-            "records": self.all_records if full else list(self.records),
-        })
 
 
 class Go1PoseTracker:
@@ -276,7 +230,7 @@ class LocoRelativeMovePlugin:
         self.min_distance = float(cfg.get("min_distance_m", 0.15))
         self.max_distance = float(cfg.get("max_distance_m", 5.0))
         self.min_angle_deg = float(cfg.get("min_angle_deg", 10.0))
-        self.max_angle_deg = float(cfg.get("max_angle_deg", 360.0))
+        self.max_angle_deg = float(cfg.get("max_angle_deg", 180.0))
         self.position_tolerance = float(
             cfg.get("position_tolerance_m", RelativeController.POSITION_TOLERANCE)
         )
@@ -307,8 +261,8 @@ class LocoRelativeMovePlugin:
         if not (math.isfinite(self.angle_tolerance_deg) and self.angle_tolerance_deg > 0):
             raise ValueError("angle_tolerance_deg must be positive")
         if not (math.isfinite(self.min_angle_deg)
-                and self.angle_tolerance_deg < self.min_angle_deg <= self.max_angle_deg <= 360.0):
-            raise ValueError("min_angle_deg must exceed angle_tolerance_deg and be <= max_angle_deg")
+                and self.angle_tolerance_deg < self.min_angle_deg <= self.max_angle_deg <= 180.0):
+            raise ValueError("min_angle_deg must exceed angle_tolerance_deg and be <= max_angle_deg <= 180")
 
         self.safety_config = dict(cfg.get("safety") or {})
         MotionSafety(self.speed, self.yaw_speed, self.safety_config)
@@ -840,8 +794,11 @@ class LocoRelativeMovePlugin:
     def _confirm_stop(self, *, acknowledged_at: float | None = None) -> bool:
         if acknowledged_at is None:
             with self.command_lock:
-                if self._send_stop()["ret"] != 0 and self._send_stop()["ret"] != 0:
-                    return False
+                first_stop = self._send_stop()
+                if first_stop["ret"] != 0:
+                    retry_stop = self._send_stop()
+                    if retry_stop["ret"] != 0:
+                        return False
                 acknowledged_at = self._clock()
         deadline = self._clock() + 3.0
         stable_since: float | None = None
@@ -873,57 +830,15 @@ class LocoRelativeMovePlugin:
         return False
 
     def _save_diagnostics(self, action_id: str, status: str, result: dict) -> dict:
-        """Persist full trace locally on failure and keep ACP payload compact (<560 chars)."""
-        if status != "error" and not result.get("error"):
-            result = {k: v for k, v in result.items() if k != "motion_trace"}
-        payload = json.dumps(
-            {"action_id": action_id, "status": status, "result": result},
-            ensure_ascii=True,
-            allow_nan=False,
+        """Persist full trace locally and keep ACP payload compact (<560 chars)."""
+        return save_motion_diagnostics(
+            self.diagnostics_dir,
+            action_id,
+            status,
+            result,
+            extra_summary={"card": self.PREFIX},
+            log_prefix="[loco_relative_move]",
         )
-        summary: dict = {"card": self.PREFIX}
-        for key in ("safety_reason", "stop_confirmed_by_feedback"):
-            if key in result:
-                summary[key] = result[key]
-        if result.get("error"):
-            summary["error"] = str(result["error"])[:120]
-        for key in ("position_error_m", "angle_error_deg", "phase", "corrections"):
-            if key in result:
-                val = result[key]
-                summary[key] = round(val, 4) if isinstance(val, float) else val
-
-        if status == "error" or result.get("error"):
-            temp_path = None
-            try:
-                self.diagnostics_dir.mkdir(parents=True, exist_ok=True)
-                dest = self.diagnostics_dir / f"{action_id}.json"
-                temp_path = dest.with_suffix(f".{uuid4().hex}.tmp")
-                with temp_path.open("x", encoding="utf-8") as fh:
-                    fh.write(payload)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(temp_path, dest)
-                summary["diagnostics_file"] = str(dest)
-                print(f"[loco_relative_move] action_id={action_id} status={status} "
-                      f"error={summary.get('error')} diagnostics_file={dest}", flush=True)
-            except Exception as exc:  # noqa: BLE001
-                if temp_path is not None:
-                    try:
-                        temp_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                print(f"[loco_relative_move] diagnostics write failed for {action_id}: {exc}",
-                      flush=True)
-                summary["diagnostics_error"] = "Failed to save trace file"
-
-        if len(json.dumps(summary, ensure_ascii=True)) > 560:
-            summary = {
-                "card": self.PREFIX,
-                "action_id": action_id,
-                "stop_confirmed_by_feedback": result.get("stop_confirmed_by_feedback"),
-                **({"error": str(result["error"])[:100]} if result.get("error") else {}),
-            }
-        return summary
 
     def _run(self, job: dict, target: dict) -> None:
         status = "error"

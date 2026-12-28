@@ -7,7 +7,13 @@ timestamp-driven standstill confirmation stay in one place without drifting.
 
 from __future__ import annotations
 
+from collections import deque
+import json
 import math
+import os
+from pathlib import Path
+import time
+from uuid import uuid4
 
 
 def wrap(angle: float) -> float:
@@ -360,3 +366,128 @@ class RelativeController:
             self.settle_since = pose["odom_stamp"]
         # Keying settle_since off odom_stamp requires fresh advancing telemetry samples.
         return pose["odom_stamp"] - self.settle_since >= self.settle_seconds
+
+
+class MotionTrace:
+    """Bounded rolling preview plus full diagnostic history on error; no per-tick stdout."""
+
+    def __init__(
+        self,
+        initial: dict,
+        target: dict,
+        settings: dict,
+        *,
+        time_basis: str = "local_callback_receive; source_capture_time_unavailable",
+    ):
+        self.started = time.monotonic()
+        self.wall_time = time.time()
+        self.records: deque = deque(maxlen=400)
+        self.total = 0
+        self.all_records: list = []
+        self.initial = dict(initial)
+        self.target = dict(target)
+        self.settings = dict(settings)
+        self.time_basis = time_basis
+
+    def add(self, event: str, **fields) -> dict:
+        now = time.monotonic()
+        record = {"event": event, "elapsed_s": now - self.started, **fields}
+        self.records.append(record)
+        self.all_records.append(record)
+        self.total += 1
+        return record
+
+    def export(self, full: bool = False) -> dict:
+        def clean(value):
+            if isinstance(value, float) and not math.isfinite(value):
+                return None
+            if isinstance(value, dict):
+                return {k: clean(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple, deque)):
+                return [clean(v) for v in value]
+            return value
+
+        return clean({
+            "version": 1,
+            "started_unix_s": self.wall_time,
+            "started_monotonic_s": self.started,
+            "time_basis": self.time_basis,
+            "initial": self.initial,
+            "requested_target": self.target,
+            "settings": self.settings,
+            "record_count": self.total,
+            "dropped_records": 0 if full else max(0, self.total - len(self.records)),
+            "records": self.all_records if full else list(self.records),
+        })
+
+
+def save_motion_diagnostics(
+    diagnostics_dir: Path,
+    action_id: str,
+    status: str,
+    result: dict,
+    *,
+    extra_summary: dict | None = None,
+    log_prefix: str = "[RelativeMotion]",
+) -> dict:
+    """Persist motion diagnostics locally and keep the ACP summary below 600 chars."""
+    if status != "error" and not result.get("error"):
+        result = {k: v for k, v in result.items() if k != "motion_trace"}
+    payload = json.dumps(
+        {"action_id": action_id, "status": status, "result": result},
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    summary: dict = dict(extra_summary or {})
+    for key in ("safety_reason", "stop_confirmed_by_feedback"):
+        if key in result:
+            summary[key] = result[key]
+    if result.get("error"):
+        summary["error"] = str(result["error"])[:120]
+    for key in ("position_error_m", "angle_error_deg", "phase", "corrections"):
+        if key in result:
+            value = result[key]
+            summary[key] = round(value, 4) if isinstance(value, float) else value
+
+    temporary = None
+    try:
+        diagnostics_dir.mkdir(parents=True, exist_ok=True)
+        destination = diagnostics_dir / f"{action_id}.json"
+        temporary = destination.with_suffix(f".{uuid4().hex}.tmp")
+        with temporary.open("x", encoding="utf-8") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+        summary["diagnostics_file"] = str(destination)
+        if len(json.dumps(summary, ensure_ascii=True)) > 560:
+            summary = {"diagnostics_file": str(destination)}
+        if len(json.dumps(summary, ensure_ascii=True)) > 560:
+            summary = {"diagnostics": "See container log for file path", "action_id": action_id}
+        if status == "error" or result.get("error"):
+            print(
+                f"{log_prefix} action_id={action_id} status={status} "
+                f"error={summary.get('error')} diagnostics_file={destination}",
+                flush=True,
+            )
+    except Exception as exc:  # noqa: BLE001
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+        chunks = [payload[i:i + 700] for i in range(0, len(payload), 700)]
+        print(
+            f"{log_prefix} action_id={action_id} diagnostics_write_failed={str(exc)[:160]} "
+            f"chunks={len(chunks)}",
+            flush=True,
+        )
+        for index, chunk in enumerate(chunks, 1):
+            print(f"[RelativeMotionData] {action_id} {index}/{len(chunks)} {chunk}", flush=True)
+        summary["diagnostics_error"] = "Failed to save trace file; see container log"
+        if len(json.dumps(summary, ensure_ascii=True)) > 560:
+            summary = {
+                "diagnostics_error": "Failed to save trace file; see container log",
+                "action_id": action_id,
+            }
+    return summary

@@ -8,45 +8,12 @@ import threading
 import time
 from uuid import uuid4
 
+from common.relative_motion import MotionTrace, save_motion_diagnostics
+
 try:
     from .relative_feedback import RelativeController, MotionSafety, SafetyViolation
 except ImportError:
     from relative_feedback import RelativeController, MotionSafety, SafetyViolation
-
-
-class MotionTrace:
-    """Recent preview plus full history for the time-limited task; no per-tick stdout."""
-    def __init__(self, initial, target, settings):
-        self.started = time.monotonic()
-        self.wall_time = time.time()
-        self.records = deque(maxlen=400)
-        self.total = 0
-        self.all_records = []
-        self.initial, self.target, self.settings = dict(initial), dict(target), settings
-
-    def add(self, event, **fields):
-        now = time.monotonic()
-        record = dict(event=event, elapsed_s=now - self.started, **fields)
-        self.records.append(record)
-        self.all_records.append(record)
-        self.total += 1
-        return record
-
-    def export(self, full=False):
-        def clean(value):
-            if isinstance(value, float) and not math.isfinite(value):
-                return None
-            if isinstance(value, dict):
-                return {key: clean(item) for key, item in value.items()}
-            if isinstance(value, (list, tuple, deque)):
-                return [clean(item) for item in value]
-            return value
-        return clean(dict(version=1, started_unix_s=self.wall_time,
-                          started_monotonic_s=self.started,
-                          time_basis='local_callback_receive; source_capture_time_unavailable',
-                          initial=self.initial, requested_target=self.target, settings=self.settings,
-                          record_count=self.total, dropped_records=0 if full else max(0, self.total - len(self.records)),
-                          records=self.all_records if full else self.records))
 
 
 class LocoRelativeMovePlugin:
@@ -339,49 +306,13 @@ class LocoRelativeMovePlugin:
 
     def _save_diagnostics(self, action_id, status, result):
         """Keep the complete result locally and keep ACP below its 600-char cap."""
-        if status != 'error' and not result.get('error'):
-            result = {key: value for key, value in result.items() if key != 'motion_trace'}
-        payload = json.dumps(dict(action_id=action_id, status=status, result=result),
-                             ensure_ascii=True, allow_nan=False)
-        summary = {key: result[key] for key in (
-            'safety_reason', 'stop_confirmed_by_feedback') if key in result}
-        if 'error' in result:
-            summary['error'] = str(result['error'])[:120]
-        for key in ('position_error_m', 'angle_error_deg', 'phase'):
-            if key in result:
-                value = result[key]
-                summary[key] = round(value, 4) if isinstance(value, float) else value
-        temporary = None
-        try:
-            self.diagnostics_dir.mkdir(parents=True, exist_ok=True)
-            destination = self.diagnostics_dir / (action_id + '.json')
-            temporary = destination.with_suffix('.' + uuid4().hex + '.tmp')
-            with temporary.open('x', encoding='utf-8') as stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, destination)
-            summary['diagnostics_file'] = str(destination)
-            # An unusually long configured path must not break the ACP limit.
-            if len(json.dumps(summary, ensure_ascii=True)) > 560:
-                summary = dict(diagnostics_file=str(destination))
-            if len(json.dumps(summary, ensure_ascii=True)) > 560:
-                summary = dict(diagnostics='See container log for file path', action_id=action_id)
-            if status == 'error' or result.get('error'):
-                print(f'[RelativeMotion] action_id={action_id} status={status} error={summary.get("error")} diagnostics_file={destination}', flush=True)
-        except Exception as exc:
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            # Numbered, small records allow recovery via docker logs on disk failure.
-            chunks = [payload[i:i+700] for i in range(0, len(payload), 700)]
-            print(f'[RelativeMotion] action_id={action_id} diagnostics_write_failed={str(exc)[:160]} chunks={len(chunks)}', flush=True)
-            for index, chunk in enumerate(chunks):
-                print(f'[RelativeMotionData] {action_id} {index+1}/{len(chunks)} {chunk}', flush=True)
-            summary['diagnostics_error'] = 'File write failed; full numbered data in docker logs'
-        return summary
+        return save_motion_diagnostics(
+            self.diagnostics_dir,
+            action_id,
+            status,
+            result,
+            log_prefix='[RelativeMotion]',
+        )
 
     def _send_stop(self):
         trace = self.active.get('trace') if self.active else None

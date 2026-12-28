@@ -236,12 +236,20 @@ class Go1HighSdkClient:
     def _init_sdk(self) -> None:
         try:
             import robot_interface as sdk  # unitree_legged_sdk pybind11 绑定
-            self._sdk = sdk
-            self._open_udp()
-            self.available = True
-            print(f"[Go1HighSdk] robot_interface ready → {self._target_ip}:{self._target_port}", flush=True)
         except Exception as e:
             print(f"[Go1HighSdk] ⚠ STUB（robot_interface 不可用: {e}）", flush=True)
+            return
+        self._sdk = sdk
+        self.available = True
+        try:
+            self._open_udp()
+            print(f"[Go1HighSdk] robot_interface ready → {self._target_ip}:{self._target_port}", flush=True)
+        except Exception as e:  # noqa: BLE001
+            self._udp = None
+            print(
+                f"[Go1HighSdk] initial UDP open failed ({e}); will retry in background loop",
+                flush=True,
+            )
 
     def start(self) -> None:
         if self.available and not self._running:

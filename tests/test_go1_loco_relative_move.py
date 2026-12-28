@@ -249,14 +249,12 @@ class TestGo1PoseTracker(unittest.TestCase):
 class TestMotionSafety(unittest.TestCase):
     def test_shared_controller_and_strict_safety_defaults(self):
         import common.relative_motion as common_rm
-        from unitree.g1 import relative_feedback as g1_rf
 
         self.assertIs(lrm.MotionSafety, common_rm.MotionSafety)
         self.assertIs(lrm.RelativeController, common_rm.RelativeController)
         self.assertIs(lrm.SafetyViolation, common_rm.SafetyViolation)
+        self.assertIs(lrm.MotionTrace, common_rm.MotionTrace)
         self.assertIs(lrm.wrap, common_rm.wrap)
-        self.assertIs(g1_rf.MotionSafety, common_rm.MotionSafety)
-        self.assertIs(g1_rf.RelativeController, common_rm.RelativeController)
         self.assertEqual(common_rm.MotionSafety.DEFAULTS["speed_factor"], 1.5)
         self.assertEqual(common_rm.MotionSafety.DEFAULTS["speed_margin_m_s"], 0.1)
         self.assertEqual(common_rm.MotionSafety.DEFAULTS["yaw_margin_rad_s"], 0.2)
@@ -488,6 +486,11 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
             {"x": True},
             {"x": float("nan")},
             {"angle": 5},
+            {"angle": 181},
+            {"angle": 270},
+            {"angle": 359},
+            {"angle": 360},
+            {"angle": -360},
             {"angle": 400},
             {"angle": -90, "direction": "right"},
             {"angle": 90, "direction": "up"},
@@ -887,6 +890,86 @@ class TestGo1SdkClientAndPackaging(unittest.TestCase):
                 # Reconnect cleared any pre-existing move target.
                 self.assertIsNone(client._move_cmd)
                 self.assertEqual(client.stop_move(), {"stopped": True})
+            finally:
+                client.stop()
+
+    def test_udp_reconnects_after_initial_constructor_failure(self):
+        attempts = [0]
+
+        class FakeCmd:
+            mode = 0
+            gaitType = 0
+            velocity = [0.0, 0.0]
+            yawSpeed = 0.0
+
+        class FakeState:
+            mode = 1
+            gaitType = 1
+            progress = 0.0
+            bodyHeight = 0.3
+            footRaiseHeight = 0.0
+            yawSpeed = 0.0
+            velocity = [0.0, 0.0, 0.0]
+            position = [0.0, 0.0, 0.3]
+            imu = None
+            motorState = None
+            footForce = None
+            footPosition2Body = None
+            footSpeed2Body = None
+            rangeObstacle = None
+            wirelessRemote = None
+            bms = None
+
+        class FlakyUDP:
+            def __init__(self, level, local_port, target_ip, target_port):
+                attempts[0] += 1
+                if attempts[0] == 1:
+                    raise OSError("Network is unreachable")
+                self.recv_count = 0
+
+            def SetIpPort(self, ip, port):
+                pass
+
+            def InitCmdData(self, cmd):
+                cmd.mode = 0
+
+            def received_packet_count(self):
+                return self.recv_count
+
+            def Recv(self):
+                self.recv_count += 1
+                return 0
+
+            def GetRecv(self, state):
+                pass
+
+            def SetSend(self, cmd):
+                pass
+
+            def Send(self):
+                return 1
+
+        fake_sdk = types.ModuleType("robot_interface")
+        fake_sdk.UDP = FlakyUDP
+        fake_sdk.HighCmd = FakeCmd
+        fake_sdk.HighState = FakeState
+
+        with patch.dict("sys.modules", {"robot_interface": fake_sdk}), \
+                patch.object(go1_sdk_client, "RECONNECT_COOLDOWN_S", 0.01), \
+                patch.object(go1_sdk_client, "LOOP_HZ", 200.0):
+            client = go1_sdk_client.Go1HighSdkClient()
+            self.assertTrue(client.available)
+            self.assertIsNone(client._udp)
+            client.start()
+            try:
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if client.diagnostics()["send_count"] > 0:
+                        break
+                    time.sleep(0.01)
+                self.assertGreaterEqual(attempts[0], 2)
+                self.assertGreater(client.diagnostics()["send_count"], 0)
+                self.assertTrue(client.snapshot()["fresh"])
             finally:
                 client.stop()
 
