@@ -1481,8 +1481,9 @@ owner of the hardware at a time, explicitly — is the same.
 For closed-loop `loco_relative_move` cards sharing `x-resource: "base"` with
 sibling chassis cards (`unitree/g1` and `unitree/go1`), use the shared
 `common.relative_motion.BasePeerArbitrator`: the bundle's `dispatch()` enters
-`with rel.peer_base_guard(tool_name, action, args) as guard:` and remains the
-sole caller of each card's `dispatch()`. The guard cancels active relative
+`with rel.peer_base_guard(tool_name, action, args) as guard:` (with G1 keeping
+`dispatch_base()` as a thin wrapper over the same guard for existing callers
+such as `waist.py`). The guard cancels active relative
 motion on peer stop/interrupt actions, blocks non-stopping peer motion while
 relative motion is active or fault-latched, serializes non-stopping peers
 against each other via a dedicated peer lock, and releases `handoff_lock` /
