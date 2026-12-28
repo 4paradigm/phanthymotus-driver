@@ -435,10 +435,10 @@ class LocoRelativeMovePlugin:
         if direction not in ("left", "right"):
             raise ValueError("direction must be 'left' or 'right'")
 
-        if angle < 0.0 and explicit_dir and direction == "right":
+        if angle < 0.0 and explicit_dir:
             raise ValueError(
-                "Ambiguous negative angle with direction='right'; "
-                "pass a non-negative angle with direction='right', or omit direction"
+                f"Ambiguous negative angle ({angle:g}) with explicit direction={direction!r}; "
+                "pass a non-negative angle with direction='left'/'right', or omit direction"
             )
 
         if angle != 0.0 and not (self.min_angle_deg <= abs(angle) <= self.max_angle_deg):
@@ -646,6 +646,26 @@ class LocoRelativeMovePlugin:
         return state
 
     def _info(self) -> dict:
+        # Read SDK snapshot outside command_lock so status polls cannot stall the 20 Hz loop.
+        snap = self._client.snapshot() if self._client is not None else {"fresh": False}
+        now = self._clock()
+        mode = snap.get("mode") if isinstance(snap, dict) else None
+        mode_name = snap.get("mode_name", "unknown") if isinstance(snap, dict) else "unknown"
+        age = snap.get("telemetry_age_sec") if isinstance(snap, dict) else None
+        stamp = snap.get("received_monotonic_s") if isinstance(snap, dict) else None
+        if (isinstance(snap, dict) and snap.get("fresh") is True
+                and isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+                and math.isfinite(float(stamp)) and float(stamp) > 0.0):
+            age_val = now - float(stamp)
+            fresh = -1e-6 <= age_val <= self._feedback_timeout
+            age = round(max(0.0, age_val), 3)
+        else:
+            fresh = bool(
+                isinstance(snap, dict) and snap.get("fresh") is True
+                and isinstance(age, (int, float)) and not isinstance(age, bool)
+                and 0.0 <= float(age) <= self._feedback_timeout
+            )
+
         with self.command_lock:
             busy = self.busy
             faulted = self.faulted
@@ -653,12 +673,6 @@ class LocoRelativeMovePlugin:
                      "stop_failed" if faulted else "idle")
             active_id = self.active["id"] if self.active else None
             last = dict(self.last_result) if self.last_result else None
-
-        snap = self._client.snapshot() if self._client is not None else {"fresh": False}
-        fresh = bool(isinstance(snap, dict) and snap.get("fresh") is True)
-        mode = snap.get("mode") if isinstance(snap, dict) else None
-        mode_name = snap.get("mode_name", "unknown") if isinstance(snap, dict) else "unknown"
-        age = snap.get("telemetry_age_sec") if isinstance(snap, dict) else None
 
         return {
             "ok": True,

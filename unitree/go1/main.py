@@ -64,6 +64,18 @@ def _resolve_namespace(cfg: dict) -> str:
     return re.sub(r"[^a-zA-Z0-9_]", "_", socket.gethostname())
 
 
+def _tool_uses_base(tool_def: dict) -> bool:
+    if tool_def.get("type") != "actuator":
+        return False
+    res = (tool_def.get("inputSchema") or {}).get("x-resource")
+    return res == "base" or (isinstance(res, list) and "base" in res)
+
+
+def _plugin_uses_base(plugin) -> bool:
+    tools = plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()]
+    return any(_tool_uses_base(td) for td in tools)
+
+
 class Go1Bundle:
     """按 config 装配启用的卡片；对外提供 tools 列表与 dispatch。
 
@@ -140,47 +152,28 @@ class Go1Bundle:
         # 控制卡 - 从 controllers.py 导入
         if pc.get("loco", {}).get("enabled", False):
             import controllers
-            p = controllers.make_loco(pc["loco"], namespace, executor, client)
-            self._plugins.append(p)
-            self._base_peers.append(p)
+            self._plugins.append(controllers.make_loco(pc["loco"], namespace, executor, client))
             print("[bundle] loco loaded")
 
         if pc.get("body_pose", {}).get("enabled", False):
             import controllers
-            p = controllers.make_body_pose(pc["body_pose"], namespace, executor, client)
-            self._plugins.append(p)
-            self._base_peers.append(p)
+            self._plugins.append(controllers.make_body_pose(pc["body_pose"], namespace, executor, client))
             print("[bundle] body_pose loaded")
 
         if pc.get("switch_gait", {}).get("enabled", False):
             import controllers
-            p = controllers.make_switch_gait(pc["switch_gait"], namespace, executor, client)
-            self._plugins.append(p)
-            self._base_peers.append(p)
+            self._plugins.append(controllers.make_switch_gait(pc["switch_gait"], namespace, executor, client))
             print("[bundle] switch_gait loaded")
 
         if pc.get("gesture", {}).get("enabled", False):
             import controllers
-            p = controllers.make_gesture(pc["gesture"], namespace, executor, client)
-            self._plugins.append(p)
-            self._base_peers.append(p)
+            self._plugins.append(controllers.make_gesture(pc["gesture"], namespace, executor, client))
             print("[bundle] gesture loaded")
 
         if pc.get("special_motion", {}).get("enabled", False):
             import controllers
-            p = controllers.make_special_motion(pc["special_motion"], namespace, executor, client)
-            self._plugins.append(p)
-            self._base_peers.append(p)
+            self._plugins.append(controllers.make_special_motion(pc["special_motion"], namespace, executor, client))
             print("[bundle] special_motion loaded")
-
-        if pc.get("loco_relative_move", {}).get("enabled", False):
-            import loco_relative_move
-            self._relative_move_plugin = loco_relative_move.make_loco_relative_move(
-                pc["loco_relative_move"], namespace, executor, client,
-                peer_plugins=self._base_peers,
-            )
-            self._plugins.append(self._relative_move_plugin)
-            print("[bundle] loco_relative_move loaded")
 
         # 外部设备 - 从 ext_devices.py 导入
         if pc.get("beep", {}).get("enabled", False):
@@ -232,6 +225,16 @@ class Go1Bundle:
             self._plugins.append(camera.make_camera_pointcloud(pc["camera_pointcloud"], namespace, executor, client))
             print("[bundle] camera_pointcloud loaded")
 
+        if pc.get("loco_relative_move", {}).get("enabled", False):
+            import loco_relative_move
+            self._base_peers = [p for p in self._plugins if _plugin_uses_base(p)]
+            self._relative_move_plugin = loco_relative_move.make_loco_relative_move(
+                pc["loco_relative_move"], namespace, executor, client,
+                peer_plugins=self._base_peers,
+            )
+            self._plugins.append(self._relative_move_plugin)
+            print("[bundle] loco_relative_move loaded")
+
         print(f"[bundle] {len(self._plugins)} plugins loaded", flush=True)
 
     def start_all(self):
@@ -272,7 +275,7 @@ class Go1Bundle:
                     action = args.pop("action", tool_name)
                     args["_tool_name"] = tool_name
                     rel = self._relative_move_plugin
-                    if rel is not None and p in self._base_peers:
+                    if rel is not None and p is not rel and _tool_uses_base(tool_def):
                         return rel.dispatch_peer(p, tool_name, action, args)
                     return p.dispatch(action, args)
         return None

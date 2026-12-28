@@ -203,6 +203,7 @@ class LocoPlugin:
                     "recovery_stand": {"params": [], "description": "跌倒后恢复站立"},
                     "damp": {"params": [], "description": "阻尼/软停"},
                 },
+                "x-resource": "base",
             },
         }
 
@@ -404,6 +405,7 @@ class BodyPosePlugin:
                                               "description": "抬脚高度偏移(相对默认抬脚,可正可负)"},
                     "reset": {"params": [], "description": "姿态角/高度偏移/抬脚偏移全部复位为 0"},
                 },
+                "x-resource": "base",
             },
         }
 
@@ -530,6 +532,7 @@ class SwitchGaitPlugin:
                            "description": ("切到 %s%s" % (name, "（须 confirm=true）" if need else ""))}
                     for name, (gt, need) in _GAITS.items()
                 },
+                "x-resource": "base",
             },
         }
 
@@ -810,6 +813,7 @@ class GesturePlugin:
                     "welcome": {"params": [], "description": "欢迎套餐(作揖+点头)"},
                     "stop": {"params": [], "description": "立即停下、打断进行中的动作、回正站立"},
                 },
+                "x-resource": "base",
             },
         }
 
@@ -930,6 +934,7 @@ class SpecialMotionPlugin:
                     "stop": {"params": [],
                              "description": "立即回到平衡站立（打断/兜底）"},
                 },
+                "x-resource": "base",
             },
         }
 

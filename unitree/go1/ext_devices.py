@@ -159,7 +159,8 @@ class BeepPlugin:
               "beep": {"params": ["duration_sec", "frequency_hz"],
                        "description": "播放指定时长和频率的蜂鸣音"},
               "set_volume": {"params": ["volume_percent"], "description": "设置扬声器音量 0–100%"},
-              "get_volume": {"params": [], "description": "读取当前扬声器音量"}}}}
+              "get_volume": {"params": [], "description": "读取当前扬声器音量"}},
+            "x-resource": "mouth"}}
 
     def start(self):
         pass
@@ -407,7 +408,8 @@ class SpeakerPlugin:
             "required": ["action"],
             "x-action-params": {
               "set_volume": {"params": ["volume_percent"], "description": "设置扬声器音量 0–100%"},
-              "get_volume": {"params": [], "description": "读取当前扬声器音量"}}}}
+              "get_volume": {"params": [], "description": "读取当前扬声器音量"}},
+            "x-resource": "mouth"}}
 
     def start(self):
         pass

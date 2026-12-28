@@ -492,6 +492,7 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
             {"angle": 360},
             {"angle": -360},
             {"angle": 400},
+            {"angle": -90, "direction": "left"},
             {"angle": -90, "direction": "right"},
             {"angle": 90, "direction": "up"},
         ):
@@ -505,6 +506,29 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
         self.assertEqual(y_prop["maximum"], 0)
         self.assertIn("allow_lateral=false", y_prop["description"])
         self.assertEqual(card_no_lat.dispatch("move", {"y": 0.3})["code"], "INVALID_ARGUMENT")
+
+    def test_info_freshness_matches_feedback_timeout(self):
+        now = [100.0]
+        # Snapshot claims fresh=True (within 1.0 s SNAPSHOT_STALE_S) but is 0.7 s old (> 0.5 s timeout).
+        client = SimpleNamespace(
+            snapshot=lambda: make_snapshot(mode=1, fresh=True, received_monotonic_s=99.3),
+        )
+        card = lrm.LocoRelativeMovePlugin(
+            {"safety": {"feedback_timeout_s": 0.5}},
+            "unitree5990",
+            None,
+            client,
+            clock=lambda: now[0],
+        )
+        info = card.dispatch("info", {})
+        self.assertFalse(info["feedback"]["fresh"])
+        self.assertFalse(info["feedback"]["admitted"])
+        self.assertEqual(card.dispatch("move", {"x": 0.3})["safety_reason"], "feedback_stale")
+
+        now[0] = 99.6
+        info_fresh = card.dispatch("info", {})
+        self.assertTrue(info_fresh["feedback"]["fresh"])
+        self.assertTrue(info_fresh["feedback"]["admitted"])
 
     def test_noop_and_unknown_action(self):
         client = SimulatedGo1Client()
@@ -691,6 +715,7 @@ class TestBasePeerArbitration(unittest.TestCase):
 
         for peer in (loco, body_pose, switch_gait, gesture, special):
             self.assertFalse(peer.is_busy())
+            self.assertEqual(peer.get_tool()["inputSchema"].get("x-resource"), "base")
         for peer in (loco, gesture, special):
             self.assertTrue(peer.stop_for_handoff()["ok"])
         self.assertFalse(hasattr(body_pose, "stop_for_handoff"))
