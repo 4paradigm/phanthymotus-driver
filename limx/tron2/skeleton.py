@@ -5,8 +5,7 @@ import hashlib
 import xml.etree.ElementTree as ET
 from functools import lru_cache
 
-from reset import ARM_NAMES
-from state import configuration as reported_configuration
+from state import ARM_NAMES, configuration as reported_configuration
 
 JOINT_NAMES = ARM_NAMES + ['head_pitch_Joint', 'head_yaw_Joint']
 MODEL_PATH = Path(__file__).with_name('resource') / 'tron2_dach.urdf'

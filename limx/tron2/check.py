@@ -7,7 +7,7 @@ import urllib.request
 
 BASE = 'http://127.0.0.1:15791'
 from device import VERSION
-CARDS = {'joints'}
+SKELETON_TOPICS = {'joints': '/limx_tron2/state/joints', 'joint_state': '/limx_tron2/joint_state'}
 from camera import CAMERA_SOURCES
 
 
@@ -30,9 +30,9 @@ def rpc(method, params=None):
     return body['result']
 
 
-def read_samples():
+def read_samples(cards=('joints',)):
     samples = {}
-    for name in CARDS:
+    for name in cards:
         result = rpc('tools/call', {'name': name, 'arguments': {
             'action': 'info', 'instance_id': 'readonly-check', '_trace_id': 'readonly-check-trace'}})
         if result.get('isError'):
@@ -106,8 +106,12 @@ def run_check(timeout=20, camera=False):
                 schema.get('x-resource')!=['arm_l','arm_r','head']:
             raise ValueError('Pose schema or shared physical resources differ')
     names = {tool['name'] for tool in tools}
-    expected = {**dict.fromkeys(CARDS | {'battery'} | set(CAMERA_SOURCES), 'sensor'), 'loco_servo_arm':'actuator', 'loco_leg':'actuator', 'arm_control': 'actuator', 'pose': 'actuator', 'move_head': 'actuator', 'gripper': 'actuator', 'model': 'resource', 'head_visual_follow':'actuator'}
-    if not CARDS <= names or names - set(expected) or any(tool['type'] != expected[tool['name']] for tool in tools):
+    cards = names & SKELETON_TOPICS.keys()
+    actuators = {'loco_servo_arm', 'loco_leg', 'arm_control', 'pose', 'move_head', 'safety_guard',
+                 'gripper', 'gripper_left', 'gripper_right', 'head_visual_follow'}
+    expected = {**dict.fromkeys(cards | {'battery'} | set(CAMERA_SOURCES), 'sensor'),
+                **dict.fromkeys(actuators, 'actuator'), 'model': 'resource'}
+    if not cards or names - set(expected) or any(tool['type'] != expected[tool['name']] for tool in tools):
         raise ValueError('Expected skeleton sensor, optional camera/arm_control and model resource')
     camera_tools = {tool['name']: tool for tool in tools if tool['name'] in CAMERA_SOURCES}
     for name, camera_tool in camera_tools.items():
@@ -136,9 +140,10 @@ def run_check(timeout=20, camera=False):
                       if joint.get('name', '').startswith('display_hand_gripper_')]
     if mode == 'upper_limb' and (len(display_joints) != 8 or any(joint.get('type') != 'fixed' for joint in display_joints)):
         raise ValueError('Fixed left/right gripper display outlines are missing')
-    joint_tool = next(tool for tool in tools if tool['name'] == 'joints')
-    if joint_tool['topic_out'] != [{'topic': '/limx_tron2/state/joints', 'format': 'sensor/skeleton'}]:
-        raise ValueError('Joint card must use the native sensor/skeleton protocol')
+    for name in cards:
+        joint_tool = next(tool for tool in tools if tool['name'] == name)
+        if joint_tool['topic_out'] != [{'topic': SKELETON_TOPICS[name], 'format': 'sensor/skeleton'}]:
+            raise ValueError('Joint card must use the native sensor/skeleton protocol')
     arm_tool = next((tool for tool in tools if tool['name'] == 'arm_control'), None)
     if arm_tool and (arm_tool['inputSchema'].get('x-completion') != {
             'actions': ['move', 'reset'], 'timeout': 120}
@@ -154,7 +159,7 @@ def run_check(timeout=20, camera=False):
                 (props['pitch_deg'].get('minimum'),props['pitch_deg'].get('maximum')) != (-60,45) or \
                 (props['yaw_deg'].get('minimum'),props['yaw_deg'].get('maximum')) != (-88,88):
             raise ValueError('Head limits, schema or ACP tracking differ from the reviewed card')
-    for name in CARDS:
+    for name in cards:
         for action in ('start', 'info', 'stop'):
             result = rpc('tools/call', {'name': name,
                 'arguments': {'action': action, 'instance_id': 'readonly-check',
@@ -173,15 +178,15 @@ def run_check(timeout=20, camera=False):
                 motion_readiness = data.get('motion_readiness')
             if data.get('motion_sent') is not False:
                 raise ValueError('Lifecycle must not send motion')
-    before = read_samples()
+    before = read_samples(cards)
     time.sleep(1)
-    after = read_samples()
-    for name in CARDS:
+    after = read_samples(cards)
+    for name in cards:
         if not before[name]['available'] or not after[name]['available']:
             raise ValueError('Sensor unavailable: ' + name)
-    joint = after['joints']
-    if joint['received_at'] <= before['joints']['received_at']:
-        raise ValueError('Joint response receipt did not update')
+        if after[name]['received_at'] <= before[name]['received_at']:
+            raise ValueError('Joint response receipt did not update: ' + name)
+    joint = after['joints' if 'joints' in cards else 'joint_state']
     values = joint['data']
     from skeleton import skeleton_stream
     skeleton_data = skeleton_stream(joint, {'mode': mode})

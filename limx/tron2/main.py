@@ -63,9 +63,9 @@ def load_settings():
     if settings['stale_after_seconds'] < settings['poll_interval_seconds']:
         raise ValueError('Stale threshold must cover the poll interval')
     plugins = config.get('plugins', {})
-    allowed = {'loco_servo_arm', 'loco_leg', 'battery','joints','joint_state', 'arm_control', 'move_head', 'pose', 'gripper', 'gripper_left', 'gripper_right','head_visual_follow'} | set(CAMERA_SOURCES)
+    allowed = {'safety_guard', 'loco_servo_arm', 'loco_leg', 'battery','joints','joint_state', 'arm_control', 'move_head', 'pose', 'gripper', 'gripper_left', 'gripper_right','head_visual_follow'} | set(CAMERA_SOURCES)
     if not isinstance(plugins, dict) or set(plugins) - allowed:
-        raise ValueError('Only TRON2 sensor, arm_control and gripper plugins may be configured')
+        raise ValueError('Only TRON2 driver plugins may be configured')
     enabled = []
     for name, value in plugins.items():
         if not isinstance(value, dict) or type(value.get('enabled')) is not bool:
@@ -101,6 +101,13 @@ async def identify_configuration(reader):
         reader.configuration['mode'], reader.configuration['state'])
 
 
+def make_app(adapter):
+    app = web.Application(client_max_size=64 * 1024)
+    app.router.add_post('/mcp', adapter.rpc)
+    app.router.add_get('/health', adapter.health)
+    return app
+
+
 async def run():
     from device import Adapter, SENSOR_TOPICS, PORT, LOG
     from ros2 import JsonPublisher
@@ -127,9 +134,7 @@ async def run():
             ca = os.environ.get('AGENT_CORE_CA_CERT')
             if ca:
                 adapter.core_ssl = ssl.create_default_context(cafile=ca)
-            app = web.Application(client_max_size=16 * 1024)
-            app.router.add_post('/mcp', adapter.rpc)
-            app.router.add_get('/health', adapter.health)
+            app = make_app(adapter)
             runner = web.AppRunner(app, access_log=None)
             await runner.setup()
             await web.TCPSite(runner, '127.0.0.1', PORT).start()
@@ -146,6 +151,7 @@ async def run():
                 for task in done:
                     task.result()
             finally:
+                await adapter.safety.cancel_and_wait()
                 await adapter.close_lower(shutting_down=True)
                 await adapter.arm_servo.close()
                 if adapter.follow_runtime is not None:
@@ -162,6 +168,7 @@ async def run():
         if adapter is not None and adapter.follow_runtime is not None:
             await adapter.follow_runtime.close()
         if adapter is not None:
+            await adapter.safety.cancel_and_wait()
             await adapter.close_lower(shutting_down=True)
             await adapter.arm_servo.close()
         if runner:

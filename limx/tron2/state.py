@@ -1,6 +1,22 @@
 """Read-only TRON2 values. Receipt age is not measurement age."""
 import math
 
+ARM_NAMES = ['proximal_pitch_L_Joint', 'proximal_roll_L_Joint', 'proximal_yaw_L_Joint',
+             'elbow_L_Joint', 'wrist_yaw_L_Joint', 'wrist_pitch_L_Joint', 'wrist_roll_L_Joint',
+             'proximal_pitch_R_Joint', 'proximal_roll_R_Joint', 'proximal_yaw_R_Joint',
+             'elbow_R_Joint', 'wrist_yaw_R_Joint', 'wrist_pitch_R_Joint', 'wrist_roll_R_Joint']
+
+# LimX SDK guide 3.6.1: left arm 7 then right arm 7 (radians), no head.
+ARM_LOWER = (-3.1416, -.2618, -3.6652, -2.6180, -1.7453, -.7854, -1.5708,
+             -3.1416, -3.1940, -1.4835, -2.6180, -1.3963, -.7854, -1.5708)
+ARM_UPPER = (2.6005, 3.1940, 1.4835, .2618, 1.3963, .7854, 1.5708,
+             2.6005, .2618, 3.6652, .2618, 1.7453, .7854, 1.5708)
+
+# Operator requests the DACH manual/URDF limits for both axes. Pitch motion
+# was reported working on 0.7.3; yaw endpoints are not yet field-verified.
+# Preserve native vendor signs and exact degree-to-radian conversion.
+HEAD_RAD_LIMITS = ((math.radians(-45), math.radians(60)), (-math.pi/2, math.pi/2))
+
 STATUS_FIELDS = ('imu', 'camera', 'motor', 'sw_version', 'status',
                  'tele_operation', 'working_mode', 'working_mode_valid',
                  'collision_enable', 'collision_enable_valid',

@@ -1,7 +1,7 @@
 mcp_port: 15791
 robot:
   url: ws://10.192.1.2:5000
-  # Optional identity lock. Blank learns the first notified serial for this process.
+  # Optional identity lock. Blank learns the first notified serial per connection.
   serial: ""
   poll_interval_seconds: 0.5
   response_timeout_seconds: 5
@@ -12,6 +12,7 @@ plugins:
   battery: {enabled: true}
   joints: {enabled: true}
   arm_control: {enabled: true}
+  safety_guard: {enabled: true}  # 仅控制 MCP 工具可见性，不关闭输出检查
   pose: {enabled: true}
   move_head: {enabled: true}
   gripper: {enabled: true}

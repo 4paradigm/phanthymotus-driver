@@ -143,6 +143,9 @@ def combined_tool():
             'properties':{
                 'side':{'type':'string','enum':['left','right'],'title':'Gripper side','description':'Select the left or right gripper.'},
                 'opening_mm':{'type':'number','minimum':0,'maximum':85,'title':'Opening (mm)','description':'Nominal gap from 0 to 85 mm. Zero is closed.'},
+                'hold_band_mm':{'type':'array','minItems':2,'maxItems':2,
+                    'items':{'type':'number','exclusiveMinimum':0,'maximum':MAX_OPENING_MM},
+                    'description':'Optional [low, high] mm. Verify a stable stopped gap in this range, not physical contact.'},
                 'speed':{'type':'number','exclusiveMinimum':0,'maximum':100,'description':'Relative speed, greater than 0 and up to 100.'},
                 'force':{'type':'number','minimum':0,'maximum':100,'description':'Relative force, 0–100. Values are not in newtons.'}},
             'required':['side','opening_mm','speed','force'],
@@ -150,18 +153,29 @@ def combined_tool():
             'x-resource':['arm_l','arm_r'], 'x-completion':{'timeout':ACP_TIMEOUT}}}
 
 
+def hold_band_mm(band, target_mm):
+    if (not isinstance(band, list) or len(band) != 2 or
+            not all(type(v) in (int, float) and 0 < v <= MAX_OPENING_MM for v in band) or
+            band[0] >= band[1] or target_mm >= band[1]):
+        raise ValueError('hold_band_mm 须满足 0 < 下限 < 上限 ≤ 85，且目标开口小于上限')
+    return band.copy()
+
+
 def combined_arguments(args):
     """Validate everything before waiting, recovery, ownership or hardware I/O."""
-    if not isinstance(args,dict) or set(args)-{'side','opening_mm','speed','force','instance_id','_trace_id'}:
+    if not isinstance(args,dict) or set(args)-{'side','opening_mm','speed','force','hold_band_mm','instance_id','_trace_id'}:
         raise ValueError('请刷新夹爪卡片；只接受Gripper side、开口大小、速度和力档位')
     side=args.get('side')
     if side not in ('left','right'):
         raise ValueError('请选择left左爪或right右爪')
-    values={k:v for k,v in args.items() if k!='side'}
+    values={k:v for k,v in args.items() if k not in ('side','hold_band_mm')}
     command('open',values,side)
     # Zero millimetres retains the existing guarded close handover internally.
     action='close' if args['opening_mm']==0 else 'open'
-    return side,action,normalize_arguments(action,values)
+    values = normalize_arguments(action, values)
+    if 'hold_band_mm' in args:
+        values['hold_band_mm'] = hold_band_mm(args['hold_band_mm'], args['opening_mm'])
+    return side, action, values
 
 
 class Gripper:
@@ -437,8 +451,13 @@ class Gripper:
             raise self.blocked_error()
 
     async def dispatch(self, action, args):
-        data = command(action, args, self.side)
+        controls = args
+        if isinstance(args, dict) and 'hold_band_mm' in args:
+            controls = args.copy()
+            controls.pop('hold_band_mm')
+        data = command(action, controls, self.side)
         requested_mm = opening_mm(args.get('opening_mm')) if action == 'open' else 0
+        band = tuple(hold_band_mm(args['hold_band_mm'], requested_mm)) if 'hold_band_mm' in args else None
         await self.wait_previous(action, allow_blocked=action == 'close')
         previous_error = None
         if self.active:
@@ -466,6 +485,8 @@ class Gripper:
                'target_mm': requested_mm,
                'ws': self.reader.ws, 'serial': self.reader.serial, 'motion_sent': False,
                'vendor_acknowledged': False}
+        if band is not None:
+            job['hold_band_mm'] = band
         if previous_error:
             job['previous_action_error'] = previous_error
         self.active = job
@@ -479,6 +500,8 @@ class Gripper:
     async def verify_target(self, job, checkpoint=None):
         start = None; matches = 0
         replacement = None; stationary_start = None; stationary_samples = 0; stationary_opening = None
+        band = job.get('hold_band_mm')
+        previous = None
         last_stamp = job['before_timestamp']
         deadline = time.monotonic() + TIMEOUT
         while time.monotonic() < deadline:
@@ -493,16 +516,31 @@ class Gripper:
             stamp = result['data']['vendor_timestamp_ms']
             now = time.monotonic()
             if stamp is None or stamp <= last_stamp:
+                previous = None
                 start = None; matches = 0
                 stationary_start = None; stationary_samples = 0; stationary_opening = None
                 await asyncio.sleep(POLL_SECONDS)
                 continue
             last_stamp = stamp
-            if abs(actual - job['target']) <= TOLERANCE and \
-                    (not (job.get('no_op') or job.get('parent_action_id')) or job['reported_speed'] == 0):
+            if band is not None:
+                estimate = mm_estimate(actual)
+                reached = band[0] <= estimate <= band[1]
+                if previous is not None and abs(actual - previous) > TOLERANCE:
+                    start = None; matches = 0
+                previous = actual
+                matched = reached and job['reported_speed'] == 0
+            else:
+                reached = abs(actual - job['target']) <= TOLERANCE
+                matched = reached and (not (job.get('no_op') or job.get('parent_action_id')) or job['reported_speed'] == 0)
+            if matched:
                 start = now if start is None else start
                 matches += 1
                 if matches >= 3 and now - start >= STABILITY_SECONDS:
+                    if band is not None:
+                        return {'target_opening_verified': True, 'reported_opening': actual,
+                                'verified_samples': matches, 'grasp_verified': True, 'hold_stall_verified': True,
+                                'reported_opening_mm_estimate': estimate,
+                                'verification': 'stable_hold_band', 'no_op': bool(job.get('no_op'))}
                     return {'target_opening_verified': True, 'reported_opening': actual,
                             'verified_samples': matches, 'grasp_verified': False,
                             'verification': 'already_at_target_fresh_feedback' if job.get('no_op') else 'post_ack_correlated_vendor_state',
@@ -517,7 +555,7 @@ class Gripper:
             can_replace = job['action'] == 'open' and job.get('vendor_acknowledged') is True and \
                 job['motion_sent'] is True and not job.get('no_op') and waiting and \
                 waiting['action'] == 'close' and not waiting['cancel'].is_set() and not self.closed and \
-                abs(actual-job['target']) > TOLERANCE and job['reported_speed'] == 0
+                not reached and job['reported_speed'] == 0
             if can_replace:
                 if replacement is not waiting or stationary_opening is None or \
                         abs(actual-stationary_opening) > TOLERANCE:
@@ -594,7 +632,7 @@ class Gripper:
         result.update(action=job['action'], side=job['side'], target_opening=job['target'],
                       target_opening_raw=job['target'], target_opening_mm=job['target_mm'],
                       opening_mapping=OPENING_MAPPING, opening_mm_is_calibrated=False,
-                      motion_sent=job['motion_sent'], grasp_verified=False,
+                      motion_sent=job['motion_sent'],
                       motion_may_continue=status != 'completed' and job['motion_sent'] is not False,
                       no_op=bool(job.get('no_op')), vendor_acknowledged=job['vendor_acknowledged'])
         if 'previous_action_error' in job:
@@ -602,6 +640,7 @@ class Gripper:
         if 'stationary_target_miss' in job:
             result['stationary_target_miss'] = job['stationary_target_miss']
         result.setdefault('target_opening_verified', False)
+        result.setdefault('grasp_verified', False)
         result.update({k: job[k] for k in ('reported_opening','reported_speed') if k in job})
         if 'reported_opening' in job:
             result['reported_opening_mm_estimate'] = mm_estimate(job['reported_opening'])

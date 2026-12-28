@@ -17,7 +17,7 @@ This package is that agreement. Two halves:
   takes absolute or incremental positions.
 - `sink` — `ControlSink`, the check chain every command passes before it
   reaches a motor: contract reconciliation, freshness, arbitration between
-  sources, clamping, hard limits, force-torque abort, watchdog, and escalation.
+  sources, clamping, hard limits, collision, force-torque abort, watchdog, and escalation.
 
 Deliberately free of ROS, of any vendor SDK, and of the bundles themselves —
 the same reason `common/lifecycle.py` is. Subscribing to a topic and decoding
@@ -38,6 +38,7 @@ from .descriptor import (
     Group,
     parse_descriptor,
 )
+from .retractor import RetractPlan, RetractStep, SafeBreadcrumbRetractor
 from .sink import ControlSink, Outcome, Verdict
 
 __all__ = [
@@ -51,4 +52,16 @@ __all__ = [
     "ControlSink",
     "Outcome",
     "Verdict",
+    "RetractPlan",
+    "RetractStep",
+    "SafeBreadcrumbRetractor",
 ]
+
+
+def __getattr__(name):
+    # Drivers without a geometric guard need not install NumPy.
+    if name in {"CollisionGuard", "CapsuleSpec", "ContactableObject", "StaticObstacle",
+                "HeldObjectSpec", "SafetyCheckResult", "DynamicIntrusionProvider"}:
+        from . import collision_guard
+        return getattr(collision_guard, name)
+    raise AttributeError(name)

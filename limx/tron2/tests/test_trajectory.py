@@ -141,7 +141,8 @@ class TrajectoryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_center_ack_and_arrival_precede_first_servo_and_no_child_acp(self):
         self.accept_feedback(HOME+[.2,.3]);events=[]
-        async def center(q,duration):
+        async def center(q,duration,*,guard):
+            guard()
             events.append('center_send');self.accept_feedback(HOME+[0,0])
             return {'status':'accepted','motion_sent':True}
         async def arrival(job):events.append('center_verified');return {'arrival_verified':True}

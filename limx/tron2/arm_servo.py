@@ -9,13 +9,14 @@ import asyncio
 import json
 import math
 import os
+import re
 from pathlib import Path
 import threading
 import time
 
 from common.control import ControlSink, parse_descriptor
 from skeleton import skeleton_stream, JOINT_NAMES
-from vendor import ARM_LOWER, ARM_UPPER, HEAD_RAD_LIMITS, motion_readiness, reject_constant
+from vendor import ARM_LOWER, ARM_UPPER, HEAD_RAD_LIMITS, motion_readiness, reject_constant, safety_for
 
 SERVO_LOWER = tuple(ARM_LOWER) + tuple(low for low, _ in HEAD_RAD_LIMITS)
 SERVO_UPPER = tuple(ARM_UPPER) + tuple(high for _, high in HEAD_RAD_LIMITS)
@@ -93,6 +94,7 @@ class ArmServoPlugin:
         if type(dry) is not bool:
             raise ValueError('loco_servo_arm.dry_run must be boolean')
         self.dry_run = dry
+        self.verify_only = False
         self.descriptor_raw = build_descriptor(hz)
         self.descriptor = parse_descriptor(self.descriptor_raw)
         self.publisher = None
@@ -105,12 +107,14 @@ class ArmServoPlugin:
         self.gripper_target = None
         self.gripper_task = None
         self.gripper_commands = 0
+        self._speed_scale = 1.0
+        self._gripper_limits = {}
         self.deadline = 0.
         self.output_task = self.watchdog_task = None
         self.commands = self.applied = self.overwritten = 0
         self.last_outcome = self.error = None
         self.max_output_gap = 0.
-        self._pending_deadline = 0.
+        self._session_start_ms = 0
         self._mailbox_lock = threading.Lock()
         self._mailbox = None
         self._scheduled = False
@@ -123,6 +127,8 @@ class ArmServoPlugin:
             'inputSchema': {'type': 'object', 'properties': {
                 'action': {'type': 'string', 'enum': ['start', 'stop', 'pause', 'resume', 'info', 'config']},
                 'input_topic': {'type': 'string', 'description': 'Topic carrying the control/joint command stream.'},
+                'verify_only': {'type': 'boolean', 'enum': [True],
+                    'description': 'Isolated dry-run verification only. Use the same unique topic to start and stop.'},
                 'dry_run': {'type': 'boolean', 'description': 'Required for config. True validates only, false enables output. Resume after changing this option.'}},
                 'required': ['action'],
                 'x-action-params': {
@@ -138,7 +144,7 @@ class ArmServoPlugin:
     def info(self):
         return {'state': 'ready' if self.running else 'idle',
             'paused': self.running and self.paused,
-            'input': self.input_topic, 'dry_run': self.dry_run,
+            'input': self.input_topic, 'dry_run': self.dry_run, 'verify_only': self.verify_only,
             'control_interface': self.descriptor_raw, 'output_target_hz': OUTPUT_HZ,
             'commands_submitted': self.commands, 'gripper_commands_acknowledged': self.gripper_commands, 'targets_applied': self.applied,
             'mailbox_overwritten': self.overwritten, 'last_outcome': self.last_outcome,
@@ -149,13 +155,18 @@ class ArmServoPlugin:
             'physical_stop_verified': False, 'motion_sent': False}
 
     def _conflict(self, token=None):
+        safety_for(self.reader).ensure_available()
+        self._check_owners(token)
+
+    def _check_owners(self, token=None, *, require_stopped=False):
         for owner in getattr(self.adapter, 'grippers', {}).values():
             if owner.active or owner.recovering or owner.pose_step or owner.waiting:
                 raise ValueError('夹爪动作正在占用控制权')
         if self.adapter.motion.active or self.adapter.head.active:
             raise ValueError('双臂或头部动作正在占用控制权')
         follow = self.adapter.follow_runtime
-        if follow is not None and follow.info().get('state') not in ('idle', 'paused', 'stopped', 'settled'):
+        info = follow.info() if follow is not None else {'state': 'idle'}
+        if info.get('state') not in ('idle', 'paused', 'stopped', 'settled') or (require_stopped and info.get('active')):
             raise ValueError('请先暂停人物头部跟随')
         if self.reader.move_pending or self.reader.head_pending or (self.reader._pose_servo is not None and self.reader._pose_servo is not token):
             raise ValueError('厂家运动通道正在占用')
@@ -185,12 +196,40 @@ class ArmServoPlugin:
         self.gripper_target = None
         self.deadline = 0.
 
+    def check_pose(self, values):
+        """Step 6: strip both grippers and screen from actual native feedback."""
+        safety = safety_for(self.reader)
+        safety.ensure_available()
+        target = [values[i] for i in ARM_INDICES]
+        result = safety.check_trajectory([safety.current_q(), target])
+        if result.kind == 'dynamic_intrusion' and not self.dry_run:
+            safety.on_intrusion(result)
+        self._speed_scale = result.recommended_speed_scale
+        if result.safe:
+            self._gripper_limits = (max(1, int(100 * self._speed_scale)),
+                                    min(50, int(result.max_gripper_force)) if result.in_contactable_approach else 50)
+        return result
+
+    def _collision_abort(self, result):
+        self._clear()
+        if not self.dry_run:
+            safety_for(self.reader).on_collision_abort(result)
+
+    def _output_error(self, exc):
+        self._clear()
+        if getattr(exc, 'code', None) in ('dynamic_intrusion', 'lease_expired'):
+            self.last_outcome = {'verdict': 'dropped', 'reason': str(exc)}
+            return  # Only a new, rechecked target may restart the stream.
+        self.error = str(exc)
+        self.paused = True
+
     def _apply(self, values, gripper):
         if gripper is not None:
             raise ValueError('夹爪须填写18维values的索引7和15，不接受单独gripper字段')
+        if self.target is None:
+            self._reset_limiter = True
         self.target = [values[i] for i in ARM_INDICES]
         self.gripper_target = tuple(values[i] for i in GRIPPER_INDICES)
-        self.deadline = self._pending_deadline
         self.applied += 1
         if self.output_task is None or self.output_task.done():
             self.output_task = asyncio.create_task(self._output())
@@ -218,27 +257,49 @@ class ArmServoPlugin:
             if not isinstance(item[0], str) or len(item[0]) > 32768:
                 raise ValueError('控制消息超过32KB或不是JSON文本')
             message = json.loads(item[0], parse_constant=reject_constant)
-            self._feedback()
+            measured, _ = self._feedback()
+            if self.target is not None and time.monotonic() >= self.deadline:
+                self._clear()
             if self.output_task is None or self.output_task.done():
                 self._conflict()
-            now = time.time() * 1000
-            # Validate before any timestamp arithmetic; ControlSink owns the rest.
             if not isinstance(message, dict):
                 raise ValueError('控制消息必须为JSON对象')
-            stamp, ttl = message.get('stamp_ms'), message.get('ttl_ms')
-            if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in (stamp, ttl)):
-                raise ValueError('stamp_ms/ttl_ms必须为有限数值')
+            stamp = message.get('stamp_ms')
+            if isinstance(stamp, (int, float)) and stamp < self._session_start_ms:
+                raise ValueError('控制消息早于本次启动或恢复')
             if message.get('gripper') is not None:
                 raise ValueError('双夹爪须放在18维values的索引7和15，不接受单独gripper字段')
             values = message.get('values')
             if isinstance(values, list) and len(values) == 18:
+                # Reject invalid destinations before step clamping can mask them.
+                for i in ARM_INDICES:
+                    v = values[i]
+                    if type(v) not in (int, float) or not self.descriptor.lower[i] <= v <= self.descriptor.upper[i]:
+                        raise ValueError('关节目标超出伺服允许范围')
                 for i in GRIPPER_INDICES:
                     v = values[i]
                     if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not 0 <= v <= 1:
                         raise ValueError('夹爪目标必须为0～1归一化开口度')
-            self._pending_deadline = time.monotonic() + max(0., (stamp + ttl - now) / 1000)
+                # Rebuild even after a rejected packet: its provisional baseline
+                # must never become the starting point for the next accepted step.
+                joints = self.target
+                if joints is None or sum(abs(a-b) for a, b in zip(joints, measured)) > .20:
+                    joints = measured  # first, restart, or excessive tracking lag (L1 radians)
+                baseline = list(values)
+                for i, actual in zip(ARM_INDICES, joints):
+                    baseline[i] = actual
+                # No claw feedback: keep active slew limits; first/restart uses request.
+                if self.gripper_target is not None:
+                    for i, opening in zip(GRIPPER_INDICES, self.gripper_target):
+                        baseline[i] = opening
+                self.sink.rebase(baseline)
             outcome = self.sink.submit(message)
+            if outcome.expires_at_ms is not None:
+                # Sink lease includes observation age and watchdog, not only command TTL.
+                self.deadline = outcome.expires_at_ms / 1000
             self.last_outcome = {'verdict': outcome.verdict.value, 'reason': outcome.reason}
+            if outcome.collision is not None:
+                self.last_outcome['collision'] = outcome.collision
         except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
             self.last_outcome = {'verdict': 'rejected', 'reason': str(exc)}
 
@@ -248,6 +309,7 @@ class ArmServoPlugin:
             self._conflict()
             q, stamp = self._feedback()
             limiter = Limiter(q)
+            self._reset_limiter = False
             last = time.monotonic()
             changed_at = last
             # Use the reader's existing exclusive writer and faster feedback lease.
@@ -267,23 +329,26 @@ class ArmServoPlugin:
                         stamp, changed_at = current_stamp, now
                     if now - changed_at > MAX_FEEDBACK_AGE:
                         raise ValueError('关节反馈时间戳停止更新')
+                    if self._reset_limiter:
+                        limiter = Limiter(q)
+                        self._reset_limiter = False
+                        last = now
                     dt = now - last
+                    self.max_output_gap = max(self.max_output_gap, dt)
                     if sent and dt > MAX_OUTPUT_GAP:
                         raise ValueError('ServoJ输出间隔超过50ms，不补发')
-                    self.max_output_gap = max(self.max_output_gap, dt)
                     if max(abs(a-b) for a,b in zip(q, limiter.q)) > TRACKING_LIMIT:
                         raise ValueError('实际关节与当前输出轨迹偏差超过8度')
-                    target = limiter.step(self.target, max(1e-6, dt))
+                    target = limiter.step(self.target, max(1e-6, dt * self._speed_scale))
                     if not self.dry_run:
+                        token['deadline'] = self.deadline
                         await self.reader.send_arm_servoj(target, token)
                         self.commands += 1
                     sent += 1
                     last = now
                     await asyncio.sleep(max(0., 1 / OUTPUT_HZ - (time.monotonic() - now)))
         except Exception as exc:
-            self.error = str(exc)
-            self.paused = True
-            self._clear()
+            self._output_error(exc)
         finally:
             self._clear()
             if self.gripper_task is not None:
@@ -299,18 +364,21 @@ class ArmServoPlugin:
                 if time.monotonic() >= self.deadline:
                     return
                 target = self.gripper_target
-                if target is not None and target != previous:
+                # The grippers can arrive before the joints. Cap the approach
+                # from the swept command as well as at measured feedback.
+                command = (target, self._gripper_limits)
+                if target is not None and command != previous:
                     self._conflict(token)
                     self._feedback()
                     if not self.dry_run:
+                        token['deadline'] = self.deadline
+                        token['gripper_limits'] = self._gripper_limits
                         await self.reader.send_arm_grippers(target, token)
                         self.gripper_commands += 1
-                    previous = target
+                    previous = command
                 await asyncio.sleep(1 / self.descriptor.expected_hz)
         except Exception as exc:
-            self.error = '夹爪控制失败: ' + str(exc)
-            self.paused = True
-            self._clear()
+            self._output_error(exc)
 
     async def _watchdog(self):
         while self.running:
@@ -332,6 +400,26 @@ class ArmServoPlugin:
 
     async def call(self, args):
         action = args.get('action', 'info')
+        verify = args.get('verify_only', False)
+        if 'verify_only' in args:
+            topic = args.get('input_topic')
+            if (verify is not True or action not in ('start', 'stop') or not isinstance(topic, str)
+                    or not re.fullmatch(r'/verify_safety_guard/v[0-9a-f]{32}', topic)):
+                raise ValueError('Invalid verification action or topic')
+            if action == 'start':
+                if self.running or self.watchdog_task is not None or args.get('dry_run') is not True:
+                    raise ValueError('Verification requires an idle servo and explicit dry_run')
+                safety = safety_for(self.reader)
+                safety._require_idle(clearing=True)
+                status = safety.status()
+                if (status['busy'] or status['motion_uncertain'] or status['manual_unload_required']
+                        or status['holding'] is not None or status['recovery'] != 'idle'
+                        or status['intrusion']['intruded']):
+                    raise ValueError('Verification requires idle safety')
+            elif not (self.verify_only and self.running and self.dry_run and topic == self.input_topic):
+                raise ValueError('Verification session not owned')
+        if self.verify_only and action not in ('info', 'stop', 'pause'):
+            raise ValueError('Verification session active')
         if action == 'info':
             return self.info()
         if action == 'config':
@@ -340,6 +428,8 @@ class ArmServoPlugin:
             if args['dry_run'] != self.dry_run:
                 await self.preempt()
                 self.dry_run = args['dry_run']
+            else:
+                await safety_for(self.reader).cancel_and_wait()
             return self.info()
         if action == 'start':
             if self.running:
@@ -351,32 +441,45 @@ class ArmServoPlugin:
                 raise ValueError('ROS订阅尚未初始化')
             self._conflict()
             self.loop = asyncio.get_running_loop()
-            self.sink = ControlSink(self.descriptor, self._apply, on_watchdog=self._clear, on_abort=self._clear)
+            self._session_start_ms = int(time.time() * 1000)
+            self.sink = ControlSink(self.descriptor, self._apply, on_watchdog=self._clear,
+                future_tolerance_ms=20, require_live_lease=True,
+                on_abort=self._clear, collision_guard=self, on_collision_abort=self._collision_abort)
+            if verify:
+                self._prior_dry_run = self.dry_run
+                self.dry_run = self.verify_only = True
             self.input_topic = topic
             self.running, self.paused, self.error = True, False, None
             try:
                 self._subscription_generation += 1
                 sid = self._subscription_generation
                 self.subscription = self.publisher.subscribe_json(topic, lambda raw: self._receive(raw, self._generation)
-                    if sid == self._subscription_generation else None)
+                    if not verify and sid == self._subscription_generation else None)
                 self.watchdog_task = asyncio.create_task(self._watchdog())
             except Exception:
                 self.running = False
+                if verify:
+                    self.dry_run, self.verify_only = self._prior_dry_run, False
                 raise
             return self.info()
         if action in ('stop', 'pause'):
             self.paused = True
-            await self._cancel_output()
+            if not self.verify_only:
+                await safety_for(self.reader).cancel_and_wait()
+                await self._cancel_output()
             if action == 'stop':
                 self.running = False
                 self._subscription_generation += 1
                 if self.subscription is not None:
                     self.publisher.unsubscribe(self.subscription)
                     self.subscription = None
+                if self.verify_only:
+                    self.dry_run, self.verify_only = self._prior_dry_run, False
                 if self.watchdog_task is not None:
-                    self.watchdog_task.cancel()
-                    await asyncio.gather(self.watchdog_task, return_exceptions=True)
-                    self.watchdog_task = None
+                    # Detach before yielding: a concurrent start owns its new watchdog.
+                    watchdog, self.watchdog_task = self.watchdog_task, None
+                    watchdog.cancel()
+                    await asyncio.gather(watchdog, return_exceptions=True)
             return self.info()
         if action == 'resume':
             if not self.running:
@@ -384,13 +487,13 @@ class ArmServoPlugin:
             self._conflict()
             self._feedback()
             self.error = None
+            self._session_start_ms = int(time.time() * 1000)
             self.paused = False
             return self.info()
         raise ValueError('不支持的loco_servo_arm动作')
 
     async def preempt(self):
-        if self.running:
-            await self.call({'action': 'pause'})
+        await self.call({'action': 'pause'})
 
     async def close(self):
         await self.call({'action': 'stop'})

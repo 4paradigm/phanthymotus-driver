@@ -15,7 +15,7 @@ for.
   3. arbitration     priority, then latest seq                   → DROPPED
   4. step clamp      max_delta_per_step                          → CLAMPED
   5. hard limits     position bounds, max_velocity               → REJECTED
-  6. collision       *not implemented* — see below
+  6. collision       geometry → ABORTED; dynamic intrusion → DROPPED (hold)
   7. force-torque    per-axis absolute threshold                 → ABORTED
   8. continuity      *caller's job* — see below
   9. watchdog        no valid command within watchdog_ms         → hold
@@ -43,17 +43,9 @@ observation, and the step clamp (step 4) still holds against `_last_values`,
 which survives. Whatever wires this class to a topic should announce the
 resumption, exactly as it should for a hold.
 
-Two of those are honest gaps rather than implementations:
-
-**6. Collision re-validation is not here and cannot be faked.** MoveIt Pro
-checks every point of a chunk against a planning scene, with padding, and keeps
-monitoring the scene so that an object appearing mid-run stops the robot. We
-have no planning scene — only a URDF from a driver's `resource` tool, with no
-scene representation and no FK/collision runtime. `workspace` (an optional
-Cartesian bounding box in the descriptor) catches a policy running away; it
-catches nothing at all on a tabletop. Until a scene representation exists, the
-real mitigations are procedural: run in simulation until you trust the policy,
-then first real runs at reduced speed with a person and a physical e-stop.
+**6. Collision re-validation** checks the actual clamped candidate with the
+driver’s scene. A predicted collision is not measured contact: refuse the
+command and notify recovery, but do not latch the force-torque stop.
 
 **8. Continuity — smoothing, densifying and blending chunks, and sizing the
 committed window — belongs to whatever executes a trajectory, which is the
@@ -92,7 +84,7 @@ class Verdict(str, Enum):
     CLAMPED = "clamped"      # applied, but a step was limited on the way
     DROPPED = "dropped"      # stale, out of order, or outranked — routine
     REJECTED = "rejected"    # contract or limit violation — somebody must see this
-    ABORTED = "aborted"      # force-torque, or escalation after repeated silence
+    ABORTED = "aborted"      # force-torque, predicted collision, or watchdog escalation
 
 
 # Verdicts that mean the command never reached `apply`.
@@ -107,6 +99,7 @@ class Outcome:
     warnings: list[str] = field(default_factory=list)
     # Applied commands only. Same monotonic clock and units as ControlSink.clock.
     expires_at_ms: float | None = None
+    collision: dict | None = None
 
     @property
     def applied(self) -> bool:
@@ -166,6 +159,8 @@ class ControlSink:
             crossed. Defaults to `on_watchdog`. This is what keeps a robot from
             holding an arm in the air indefinitely while the agent believes the
             action is still running.
+        collision_guard: optional driver adapter with check_pose(values).
+        on_collision_abort: geometric rejection callback receiving the result.
         escalate_after: consecutive watchdog periods before escalating.
         hold_on_command_expiry: for velocity sinks, also call on_watchdog when
             the applied command or its observation expires. These holds do not
@@ -189,6 +184,8 @@ class ControlSink:
         *,
         on_watchdog=None,
         on_abort=None,
+        collision_guard=None,
+        on_collision_abort=None,
         escalate_after: int = 5,
         hold_on_command_expiry: bool = False,
         clock=None,
@@ -220,6 +217,8 @@ class ControlSink:
         self._advisory_indices = self.descriptor.advisory_indices
 
         self._apply = apply
+        self._collision_guard = collision_guard
+        self._on_collision_abort = on_collision_abort
         self._on_watchdog = on_watchdog
         self._on_abort = on_abort if on_abort is not None else on_watchdog
         self._escalate_after = escalate_after
@@ -293,6 +292,11 @@ class ControlSink:
         outcome = self._check_hard_limits(values, now)
         if outcome is not None:
             return self._count(outcome)
+
+        if self._collision_guard is not None:
+            outcome = self._check_collision(values, expires_at_ms)
+            if outcome is not None:
+                return self._count(outcome)
 
         gripper = message.get("gripper")
         self._apply(values, float(gripper) if gripper is not None else None)
@@ -740,6 +744,39 @@ class ControlSink:
                     f"{speed:.3f} rad/s (limit {max_velocity[offset]})",
                 )
         return None
+
+    def _check_collision(self, values, expires_at_ms) -> Outcome | None:
+        """6. Predicted contact is non-latching; unavailable geometry cannot pass."""
+        try:
+            result = self._collision_guard.check_pose(values)
+            safe = result.safe is True and result.kind == "safe"
+            if not safe:
+                detail = result.to_dict()
+                reason = (f"{result.kind}: closest_pair={result.closest_pair}, "
+                          f"min_clearance_m={result.min_clearance_m}; {result.reason}")
+        except Exception as exc:
+            self._holding = True
+            if self._on_watchdog is not None:
+                self._on_watchdog()
+            return Outcome(Verdict.ABORTED, f"collision guard unavailable: {exc}")
+
+        # Recovery can itself command motion. Its trigger must still be live.
+        if self._clock() >= expires_at_ms:
+            self._holding = True
+            if self._on_watchdog is not None:
+                self._on_watchdog()
+            return Outcome(Verdict.DROPPED, "expired during collision check")
+        if safe:
+            return None
+
+        self._holding = True
+        if result.kind == "dynamic_intrusion":
+            if self._on_watchdog is not None:
+                self._on_watchdog()
+            return Outcome(Verdict.DROPPED, reason, collision=detail)
+        if self._on_collision_abort is not None:
+            self._on_collision_abort(result)
+        return Outcome(Verdict.ABORTED, reason, collision=detail)
 
     # ── helpers ──────────────────────────────────────────────────────────────
 

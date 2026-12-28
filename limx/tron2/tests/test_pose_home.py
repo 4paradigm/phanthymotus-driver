@@ -109,7 +109,8 @@ class HomePreparationTests(unittest.IsolatedAsyncioTestCase):
         async def home_arrival(job):
             events.append('home_verified');self.accept_feedback()
             return {'arrival_verified':True}
-        async def head(q,duration):
+        async def head(q,duration,*,guard):
+            guard()
             events.append('head');self.assertEqual(self.position[:14],HOME)
             self.accept_feedback(HOME+q);return {'status':'accepted','motion_sent':True}
         async def gesture(owner,job,frame,admitted):
