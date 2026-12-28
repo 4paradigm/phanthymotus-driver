@@ -7,6 +7,7 @@ from battery import BatteryCard
 from camera_rgb import CameraRgbCard
 from expression import ExpressionCard
 from imu import ImuCard
+from joint_angles import JointAnglesCard
 from joints import JointsCard
 from led import LedCard
 from mic import MicCard
@@ -39,6 +40,7 @@ def build_plugins(config, namespace, ros):
         mic,
         LocoCard(link),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
+        JointAnglesCard(namespace, ros, config["ros"]["robot_domain_id"]),
         ExpressionCard(config["ros"]["robot_domain_id"]),
         CameraRgbCard(namespace, ros, config.get("camera_rgb", {})),
         VisionCaptureCard(config.get("vision_capture", {}),
