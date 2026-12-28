@@ -591,7 +591,7 @@ Add **PrimeBot Q1 Explorer Bundle → tts**. The card uses the Q1 vendor DDS lin
 | `speak` | `text` (1–360 characters), `interrupt` (default `false`) | firmware acceptance and an ACP action ID |
 | `interrupt` | `trace_id` from `speak` | requests a stop for that sentence |
 | `interrupt_all` | — | requests a stop for every pending sentence from this card |
-| `get_volume` / `set_volume` | `volume` 0–100 for set | firmware volume |
+| `get_volume` / `set_volume` | `volume` 0–100 for set | selected Pulse sink if configured, otherwise firmware volume |
 
 `interrupt: true` requests pre-emption of the current same-priority sentence.
 ACP waits for a trace-matched terminal event on `/interaction/tts_status`.
@@ -599,6 +599,152 @@ END reports completion. STOP reports cancellation when the card requested a
 stop or pre-emption, and completion otherwise. A stop by the vendor assistant
 can therefore be labelled completed on firmware that reports only STOP.
 ERROR, NOT_INQUE and a missing terminal event after 120 seconds report an error.
+
+## Speaker
+
+Connect `remote_mic`, `remote_audio` or a TTS provider that publishes
+`audio/pcm-16k` to `speaker`. Q1's native `tts` plays directly through the
+firmware and has no PCM output. The speaker receives ROS 2
+`audio_msgs/msg/AudioChunk` messages and
+converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback.
+
+The card has no instance settings. Connect the source and run the canvas.
+The playback endpoint must be reachable at startup (see below).
+Only `get_volume` and `set_volume` are manual controls.
+
+- `start` subscribes to the canvas-provided `input_topic`. `stop` unsubscribes,
+  discards queued audio and closes the playback connection.
+- `get_volume` reads the output volume (the highest channel on Pulse).
+  `set_volume` takes an integer from 0 to 100 and checks the readback.
+  Pulse must report the requested percentage on every channel. As on `tts`,
+  success returns `state: ready`, `ret: 0` and `volume`. Device failures return
+  `ret: 1`, `error`, `message` and `execution_uncertain`.
+- `info` reports the input topic, playback mode, sample counts, dropped samples,
+  playback errors and the negotiated Pulse buffer duration.
+
+The speaker has no `interrupt` action or barge-in hook. A barge-in event alone
+does not flush queued PCM.
+
+Native `tts.speak` takes priority over PCM. Before sending a sentence to the
+firmware, the driver interrupts TCP playback and discards queued audio. It
+waits up to 200 ms for the writer, allowing a slow connection or drain to
+finish in the background before restarting the writer. The
+subscription remains attached, `info` reports `paused` and new PCM is ignored.
+A new `start` is refused while native speech owns the output. After the last
+sentence ends, fails or is cancelled, playback resumes on fresh input unless
+`speaker.stop` was called. A rejected request releases its hold immediately.
+
+Each PCM message can contain up to 256 KiB. Larger messages count towards
+`invalid_chunks` and `dropped_input_samples`. The paced queue holds up to 200 blocks
+of 20 ms each (four seconds) plus an end marker. The DDS subscription accepts
+201 pending messages in this mode. Send PCM at playback speed. One message
+can contain multiple blocks, and BEST_EFFORT delivery can lose messages
+before the driver sees them. The sample counters cover received PCM only.
+
+The onboard `mic` card's output and `/remote_control/mic` use low-latency
+live playback automatically. All other topics use paced playback, suitable for
+files and synthesized speech. For renamed external microphones, replace
+`speaker.live_topics` in `config.yaml` with the full topic names, for example
+`["/relay/mic"]`. An empty list keeps only the onboard microphone live.
+Matching is exact. Check `info.live` after starting the card.
+
+For live input, DDS and the playback queue each
+hold up to twelve 32 ms blocks so two browser bursts can briefly overlap.
+Chunks arriving less than 16 ms apart share a schedule for up to one burst.
+A later packet starts its own schedule, even when earlier audio arrived late.
+Live Pulse playback opens before subscribing. It waits 32 ms for a full
+eight-block burst, or up to 112 ms for smaller packets. Frames older than
+80 ms are rejected when their timestamps are comparable to the host clock.
+Missing, future or more than 10 s old timestamps use local arrival time.
+The writer skips blocks more than 128 ms behind schedule on Pulse or 80 ms on TCP.
+
+The live writer can shorten a pause when speech is waiting. It keeps two
+blocks in reserve and estimates when the next browser packet is due to avoid
+creating a gap inside a word. It can also trim quiet blocks more than 64 ms
+behind schedule. Both policies only skip full blocks with a peak at or
+below 120 in signed 16-bit PCM (about -49 dBFS). This heuristic can also
+trim very quiet speech.
+
+After an overflow, the writer drains the four extra slots. While at least
+eight blocks remain, each new block replaces the quietest of the oldest
+four. Once two or fewer blocks remain, the queue accepts overlapping bursts
+again. Severe stalls can still cause lost syllables.
+
+`info` reports the input samples skipped by each policy as
+`skipped_quiet_samples` and `trimmed_samples`, separately from
+`dropped_input_samples` (overflows, late or unwritten audio). Paced playback
+bypasses both policies.
+
+Onboard, the default backend sends PCM to the vendor TCP endpoint at `127.0.0.1:6001`
+and shares the native TTS volume services on the vendor link.
+On an external Jetson Orin, playback first tries `<Q1_ROBOT_IP>:6001` over
+the direct wired interface. If that legacy TCP listener is absent, the default
+Q1 path falls back to the board's persistent PulseAudio endpoint at
+`tcp:<Q1_ROBOT_IP>:4713`, using the built-in speaker sink. This keeps the card
+pull-and-use when the board's vendor Pulse service is enabled at boot.
+A missing direct route or both unavailable audio endpoints produces a playback
+error. Set `Q1_SPEAKER_HOST` or `speaker.host` to use an explicit TCP target.
+Explicit host or port overrides never redirect to the board's Pulse fallback.
+[PrimeBot SDK audio interfaces](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/docs/zh/接口说明.md)
+
+### External Jetson and Q1 cold starts
+
+Connect the microphone to Speaker and run the canvas. No per-card settings,
+SSH keys or startup commands are needed on the Jetson once the Q1 has been
+commissioned. Pulling a Jetson image alone cannot install a service on a
+separate motion board.
+
+**Board commissioning** uses the Q1 vendor Pulse service on the private wired
+link. Install and enable
+[`deploy/motus-q1-pulse-tcp.service`](deploy/motus-q1-pulse-tcp.service) and
+[`deploy/motus-q1-pulse-tcp.sh`](deploy/motus-q1-pulse-tcp.sh) once as the Q1
+audio user. The service binds PulseAudio to `tcp:<Q1_ROBOT_IP>:4713`, waits for
+the audio session after boot, and restores the listener after a Pulse restart.
+For a standard board deployment, run the following as that audio user from the
+checked-out repository, then enable user lingering for the audio user.
+
+```bash
+install -Dm600 primebot/q1/deploy/motus-q1-pulse-tcp.service \
+  "$HOME/.config/systemd/user/motus-q1-pulse-tcp.service"
+install -Dm700 primebot/q1/deploy/motus-q1-pulse-tcp.sh \
+  "$HOME/.local/lib/motus-q1-pulse-tcp"
+systemctl --user daemon-reload
+systemctl --user enable --now motus-q1-pulse-tcp.service
+loginctl enable-linger "$(id -un)"
+```
+
+The same two files are copied to `/deploy/` in the driver image for a standard
+deployment pipeline.
+Raw PCM has no authentication, so keep the link private. No per-card settings,
+SSH keys or startup commands are required on the Jetson.
+
+The driver first tries the legacy `<Q1_ROBOT_IP>:6001` PCM listener. If it is
+absent on the default direct Q1 link, it automatically uses the persistent
+Pulse endpoint at `tcp:<Q1_ROBOT_IP>:4713` and the built-in speaker sink.
+It retries startup for at most two seconds, before subscribing to the source.
+A longer outage returns an error so the canvas can roll back. During playback,
+the writer reconnects on fresh input after a disconnect. Audio sent during an
+outage can be lost. No SSH client or private key is required by the driver.
+
+For diagnosis on the board, check `systemctl --user status motus-q1-pulse-tcp`,
+`pactl --server=tcp:<Q1_ROBOT_IP>:4713 info` and `ss -ltn 'sport = :4713'`.
+Explicit `speaker.host` or `speaker.port` overrides do not use this fallback.
+
+A sink selects Pulse playback. Set it through `Q1_PULSE_PLAYBACK_SINK` or
+`speaker.pulse_sink` in `config.yaml`. With neither set, playback stays on TCP.
+Playback and `pactl` use the first configured server in this order:
+
+1. `Q1_SPEAKER_PULSE_SERVER`
+2. `speaker.pulse_server` in `config.yaml`
+3. `PULSE_SERVER` in the container (legacy deployments)
+4. The mic server (`Q1_MIC_PULSE_SERVER` or `mic.pulse_server`)
+5. The PulseAudio client default
+
+Set the playback server explicitly when recording and playback use different
+hosts. Playback settings do not enable recording.
+Volume changes affect all streams on the selected sink and persist after
+the speaker stops. Playback uses `libpulse0` and volume control uses `pactl`
+from `pulseaudio-utils`.
 
 ## Photos and video with `vision_capture`
 
@@ -617,27 +763,31 @@ default true) and are video-only otherwise.
 
 ## Tests
 
-The unit tests, including the microphone capture and lifecycle tests, need no ROS and run
-anywhere, from the repository root:
+Run the host tests from the repository root on Linux. Exclude the modules
+that require ROS and the Q1 SDK. The DDS cases in the other modules skip
+automatically when their dependencies are absent.
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests --ignore=primebot/q1/tests/test_battery.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests \
+  --ignore=primebot/q1/tests/test_battery.py
 ```
 
-Three tests run inside the driver image, against local publishers on isolated domains and
+Four tests run inside the driver image, against local publishers on isolated domains and
 never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
 process), `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
 `McCommonState` playback states: a gesture completing, a routine interrupted by
-`stop_motion`, a basic posture settling) and `test_waist_robot.py` (a simulated MC on domains
+`stop_motion`, a basic posture settling), `test_waist_robot.py` (a simulated MC on domains
 91/92 for `waist`: a full turn, a stop during the transition and during the hold, a lift, the mode being taken away,
-missing joint state, no command subscriber and exclusion against `loco`):
+missing joint state, no command subscriber and exclusion against `loco`), and
+`test_speaker.py` (MCP, `AudioChunk` playback and volume services on domains 87/88).
 
 ```bash
 docker run --rm --network none \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
   <driver image> bash -ec '/usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py &&
-    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_waist_robot.py'
+    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_waist_robot.py &&
+    /usr/bin/python3 -B -m unittest /work/primebot/q1/tests/test_speaker.py'
 ```
 
 The image registers its ROS and overlay paths both through environment variables and a
