@@ -277,6 +277,13 @@ class Go1Bundle:
                     return p.dispatch(action, args)
         return None
 
+    def action_response_sent(self, action_id):
+        """Tell asynchronous cards their action_id is now visible to the MCP caller."""
+        for p in self._plugins:
+            cb = getattr(p, "response_sent", None)
+            if cb is not None:
+                cb(action_id)
+
 
 _bundle = None
 
@@ -366,9 +373,7 @@ def make_handler():
                 elif method == "tools/call":
                     name = params.get("name", "")
                     args = dict(params.get("arguments") or {})
-                    response_sent_event = threading.Event()
-                    if name == "loco_relative_move" and args.get("action") == "move":
-                        args["_response_sent_event"] = response_sent_event
+                    action_id = None
                     try:
                         result = _bundle.dispatch(name, args)
                         if result is None:
@@ -377,9 +382,12 @@ def make_handler():
                             # 插件直接返回 MCP content（如图像），不包装为 text
                             ok({"content": result["__mcp_content__"]})
                         else:
+                            if isinstance(result, dict):
+                                action_id = result.get("action_id")
                             ok({"content": [{"type": "text", "text": json.dumps(result)}]})
                     finally:
-                        response_sent_event.set()
+                        if action_id:
+                            _bundle.action_response_sent(action_id)
                 else:
                     err(-32601, f"Method not found: {method}")
             except Exception as e:

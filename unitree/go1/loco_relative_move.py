@@ -26,13 +26,9 @@ import json
 import math
 import os
 from pathlib import Path
-import ssl
 import threading
 import time
-import urllib.parse
-import urllib.request
 from uuid import uuid4
-
 
 from common.relative_motion import (
     MotionSafety,
@@ -40,6 +36,7 @@ from common.relative_motion import (
     SafetyViolation,
     wrap,
 )
+from common.snapshot_archive import acp_notify as _common_acp_notify
 
 CARD_LOCO_RELATIVE_MOVE = "loco_relative_move"
 
@@ -51,39 +48,13 @@ CARD_LOCO_RELATIVE_MOVE = "loco_relative_move"
 ADMITTED_MODES = frozenset({0, 1, 2, 6})
 
 _TROT_GAIT = 1
-_AGENT_CORE_URL = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
 _DEFAULT_MAX_CORRECTIONS = 3
 
 
 def acp_notify(action_id: str, status: str, result: dict,
-               tool: str = CARD_LOCO_RELATIVE_MOVE) -> None:
-    """POST terminal ACP completion event to Agent Core."""
-    url = os.environ.get("AGENT_CORE_URL", _AGENT_CORE_URL).rstrip("/")
-    ctx = ssl.create_default_context()
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme == "https" and parsed.hostname in ("localhost", "127.0.0.1", "::1"):
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-    payload = json.dumps({
-        "action_id": action_id,
-        "status": status,
-        "result": result,
-        "tool": tool,
-        "ts": time.time(),
-    }).encode("utf-8")
-    try:
-        req = urllib.request.Request(
-            f"{url}/api/acp/complete",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
-            print(f"[loco_relative_move] ACP notify {action_id} ({status}) -> {resp.status}",
-                  flush=True)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[loco_relative_move] ACP notify FAILED for {action_id}: "
-              f"{type(exc).__name__}: {exc}", flush=True)
+               tool: str = CARD_LOCO_RELATIVE_MOVE) -> bool:
+    """POST terminal ACP completion event via the shared repo helper (with retries)."""
+    return _common_acp_notify(action_id, status, result, tool=tool, retries=2)
 
 
 class MotionTrace:
@@ -362,10 +333,19 @@ class LocoRelativeMovePlugin:
 
         self.command_lock = threading.RLock()
         self.handoff_lock = threading.RLock()
+        self._response_lock = threading.Lock()
+        self._response_events: dict[str, threading.Event] = {}
         self.active: dict | None = None
         self.faulted = False
         self.closed = False
         self.last_result: dict | None = None
+
+    def response_sent(self, action_id: str) -> None:
+        """Release a terminal ACP callback after the MCP caller receives action_id."""
+        with self._response_lock:
+            event = self._response_events.pop(action_id, None)
+        if event is not None:
+            event.set()
 
     @property
     def busy(self) -> bool:
@@ -551,6 +531,11 @@ class LocoRelativeMovePlugin:
 
     def _shutdown(self) -> None:
         self.closed = True
+        with self._response_lock:
+            pending_events = list(self._response_events.values())
+            self._response_events.clear()
+        for event in pending_events:
+            event.set()
         job = self.active
         if job is not None or self.faulted:
             self._cancel_and_stop()
@@ -580,7 +565,9 @@ class LocoRelativeMovePlugin:
                                 with self.command_lock:
                                     self.faulted = True
                                 return {"state": "idle"}
-                            return {**reply, "card": self.PREFIX, "owner": "loco",
+                            tool_def = peer.get_tool() if hasattr(peer, "get_tool") else {}
+                            owner = str(tool_def.get("name") or type(peer).__name__)
+                            return {**reply, "card": self.PREFIX, "owner": owner,
                                     "ret": None, "state": "stop_failed",
                                     "stop_confirmed_by_feedback": False}
                         peer_stop_acknowledged_at = self._clock()
@@ -595,7 +582,6 @@ class LocoRelativeMovePlugin:
         if action != "move":
             return None
 
-        response_sent_event = args.pop("_response_sent_event", None)
         try:
             target = self.plan(args)
         except (ValueError, TypeError, OverflowError) as exc:
@@ -641,11 +627,15 @@ class LocoRelativeMovePlugin:
                         "error": str(exc), "message": str(exc)}
 
             now = self._clock()
+            action_id = f"go1_rel_{uuid4().hex[:8]}"
+            response_event = threading.Event()
+            with self._response_lock:
+                self._response_events[action_id] = response_event
             job = {
-                "id": f"go1_rel_{uuid4().hex[:8]}",
+                "id": action_id,
                 "cancel": threading.Event(),
                 "motion_done": threading.Event(),
-                "response_sent": response_sent_event,
+                "response_sent": response_event,
                 "stop_confirmed": False,
                 "deadline": now + self.MAX_MOTION_SECONDS,
                 "initial": initial,
@@ -664,6 +654,8 @@ class LocoRelativeMovePlugin:
                 worker.start()
             except Exception:
                 self.active = None
+                with self._response_lock:
+                    self._response_events.pop(action_id, None)
                 raise
 
         return {
@@ -685,7 +677,7 @@ class LocoRelativeMovePlugin:
             if stopping and (self.busy or self.faulted):
                 cancelled = self._cancel_and_stop()
 
-            lifecycle_or_read = action in ("start", "info", "pause")
+            lifecycle_or_read = action in ("start", "info")
             with self.command_lock:
                 if (self.busy or self.faulted) and not stopping and not lifecycle_or_read:
                     msg = (f"loco_relative_move is {'running' if self.busy else 'fault-latched'}; "
@@ -1090,6 +1082,8 @@ class LocoRelativeMovePlugin:
             response_event = job.get("response_sent")
             if isinstance(response_event, threading.Event):
                 response_event.wait(timeout=5.0)
+            with self._response_lock:
+                self._response_events.pop(job["id"], None)
             self._notify(job["id"], status, summary, tool=self.PREFIX)
 
 

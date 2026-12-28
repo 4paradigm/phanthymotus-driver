@@ -206,7 +206,8 @@ class Go1HighSdkClient:
 
     def _open_udp(self) -> None:
         udp = self._sdk.UDP(HIGHLEVEL, self._local_port, self._target_ip, self._target_port)
-        # Explicitly connect the SDK socket before sending on Go1 EDU.
+        # Go1 EDU hardware requires an explicit SetIpPort() connect before Send()
+        # delivers HighCmd frames reliably (verified on unitree5990).
         udp.SetIpPort(self._target_ip, self._target_port)
         cmd = self._sdk.HighCmd()
         state = self._sdk.HighState()
@@ -267,14 +268,11 @@ class Go1HighSdkClient:
                     self._set_diag("accessible", False)
                     time.sleep(period)
                     continue
-                count_packets = getattr(self._udp, "received_packet_count", None)
-                previous_count = count_packets() if count_packets is not None else None
+                previous_count = self._udp.received_packet_count()
                 recv_result = self._udp.Recv()
-                # A zero status alone cannot establish that the receive buffer changed.
-                received = (
-                    recv_result >= 0 and count_packets() > previous_count
-                    if count_packets is not None else recv_result > 0
-                )
+                # A zero status alone cannot establish that the receive buffer changed;
+                # Dockerfile verifies robot_interface.UDP.received_packet_count at build time.
+                received = recv_result >= 0 and self._udp.received_packet_count() > previous_count
                 if received:
                     self._udp.GetRecv(self._state)
                     self._bump("recv_count")
@@ -303,7 +301,7 @@ class Go1HighSdkClient:
                 self._set_diag(
                     "accessible",
                     self._snapshot_received_at > 0.0
-                    and (time.monotonic() - self._snapshot_received_at) <= 2.0,
+                    and (time.monotonic() - self._snapshot_received_at) <= SNAPSHOT_STALE_S,
                 )
                 self._read_udp_state()         # 尽力拉底层 CRC/丢包/标志错误计数
             except Exception as e:

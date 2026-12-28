@@ -103,9 +103,11 @@ plugins:
 
   loco:                         # 基础运动:三维速度 move + 站起/趴下/平衡/姿态/身高
     enabled: true
-  loco_relative_move:
+  loco_relative_move:           # 闭环相对位移/转向(HIGHLEVEL + HighState 闭环; 已在 unitree5990 真机验证直行/横移/转向/急停)
     enabled: true
     allow_lateral: true
+    # Tightened from common/relative_motion.py defaults (0.08 m / 5.0 deg) after
+    # unitree5990 hardware runs converged cleanly within 4 cm / 2 deg with lateral enabled.
     position_tolerance_m: 0.04
     angle_tolerance_deg: 2.0
   body_pose:                    # 机身姿态/高度:set_attitude(roll/pitch/yaw)/set_body_height/set_foot_raise_height/reset(能力卡片§4.3)

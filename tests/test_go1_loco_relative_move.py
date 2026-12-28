@@ -547,12 +547,11 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
         ):
             with self.subTest(args=args):
                 card, client, notices, done = self._make_card()
-                response_sent = threading.Event()
-                reply = card.dispatch("move", {**args, "_response_sent_event": response_sent})
+                reply = card.dispatch("move", args)
                 self.assertTrue(reply["ok"] and reply["state"] == "moving")
-                # Worker must wait for response_sent before invoking ACP notify.
-                time.sleep(0.05)
-                response_sent.set()
+                # Worker must hold ACP notify until response_sent(action_id) is signalled.
+                self.assertFalse(done.wait(0.05))
+                card.response_sent(reply["action_id"])
                 self.assertTrue(done.wait(5.0), msg=f"did not finish for {args}")
                 action_id, status, summary, tool = notices[0]
                 self.assertEqual(action_id, reply["action_id"])
@@ -561,12 +560,14 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
                 self.assertTrue(summary["stop_confirmed_by_feedback"])
                 self.assertGreater(client.stop_calls, 0)
                 self.assertFalse(card.faulted)
+                self.assertNotIn(action_id, card._response_events)
 
     def test_stop_move_cancels_active_move_and_lifecycle_stop_returns_idle(self):
         client = SimulatedGo1Client(slip_x=0.05)
         card, _, notices, done = self._make_card(client=client)
         reply = card.dispatch("move", {"x": 2.0})
         self.assertTrue(reply["ok"])
+        card.response_sent(reply["action_id"])
         self.assertTrue(client.moved_event.wait(1.0))
 
         stop_res = card.dispatch("stop_move", {})
@@ -608,6 +609,7 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
             card.diagnostics_dir = Path(tmpdir)
             reply = card.dispatch("move", {"x": 0.3})
             self.assertTrue(reply["ok"])
+            card.response_sent(reply["action_id"])
             self.assertTrue(done.wait(5.0))
             _, status, summary, _ = notices[0]
             self.assertEqual(status, "error")
@@ -627,17 +629,20 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
         card.MAX_MOTION_SECONDS = 0.05
         with tempfile.TemporaryDirectory() as tmpdir:
             card.diagnostics_dir = Path(tmpdir)
-            card.dispatch("move", {"x": 2.0})
+            reply = card.dispatch("move", {"x": 2.0})
+            card.response_sent(reply["action_id"])
             self.assertTrue(done.wait(3.0))
         self.assertEqual(notices[0][1], "error")
         self.assertIn("deadline", notices[0][2]["error"])
 
-    def test_acp_notify_tls_bypass_requires_exact_https_loopback(self):
+    def test_acp_notify_delegates_to_shared_helper_with_strict_loopback_tls(self):
+        import common.snapshot_archive as snapshot_archive
+
         cases = [
             ("https://localhost:15678", True),
             ("https://localhost:15678/", True),
             ("https://127.0.0.1:15678", True),
-            ("https://[::1]:15678", True),
+            ("https://[::1]:15678", False),
             ("https://localhost.attacker.example:15678", False),
             ("https://localhost:15678@attacker.example", False),
             ("https://core.example:15678", False),
@@ -650,8 +655,10 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
                 resp.__enter__ = Mock(return_value=resp)
                 resp.__exit__ = Mock(return_value=False)
                 with patch.dict("os.environ", {"AGENT_CORE_URL": url}), \
-                        patch.object(lrm.urllib.request, "urlopen", return_value=resp) as mock_open:
-                    lrm.acp_notify("go1_rel_tls", "completed", {"ok": True})
+                        patch.object(snapshot_archive.urllib.request, "urlopen",
+                                     return_value=resp) as mock_open:
+                    ok = lrm.acp_notify("go1_rel_tls", "completed", {"ok": True})
+                    self.assertTrue(ok)
                     req = mock_open.call_args.args[0]
                     self.assertFalse("//api/acp/complete" in req.full_url)
                     self.assertTrue(req.full_url.endswith("/api/acp/complete"))
@@ -686,6 +693,53 @@ class TestBasePeerArbitration(unittest.TestCase):
         self.assertTrue(stopped["ok"] and stopped["state"] == "idle")
         self.assertFalse(loco.is_busy())
 
+    def test_loco_plugin_fail_closed_confirmations_and_uniform_peer_contract(self):
+        client = SimulatedGo1Client()
+        peers = [
+            controllers.make_loco({}, "unitree5990", None, client),
+            controllers.make_body_pose({}, "unitree5990", None, client),
+            controllers.make_switch_gait({}, "unitree5990", None, client),
+            controllers.make_gesture({}, "unitree5990", None, client),
+            controllers.make_special_motion({}, "unitree5990", None, client),
+        ]
+        for peer in peers:
+            self.assertFalse(peer.is_busy())
+            self.assertTrue(peer.stop_for_handoff()["ok"])
+
+        loco = peers[0]
+        # MOVE_UNCONFIRMED when SDK returns non-dict/None, and watchdog keeps loco busy.
+        client.move_reply_override = None
+        client.move = lambda *a, **k: None
+        res = loco.dispatch("move", {"vx": 0.2})
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "MOVE_UNCONFIRMED")
+        self.assertTrue(loco.is_busy())
+
+        # Subsequent stand_up while _move_busy_until is active must send stop_move first.
+        stops_before = client.stop_calls
+        up_res = loco.dispatch("stand_up", {})
+        self.assertTrue(up_res["ok"])
+        self.assertEqual(client.stop_calls, stops_before + 1)
+
+        # STOP_UNCONFIRMED when SDK does not acknowledge stop_move.
+        client.stop_reply_override = False
+        stop_fail = loco.dispatch("stop", {})
+        self.assertFalse(stop_fail["ok"])
+        self.assertEqual(stop_fail["code"], "STOP_UNCONFIRMED")
+        self.assertTrue(loco.is_busy())
+
+        # Restoring stop ack clears busy, then POSTURE_UNCONFIRMED latches stop_unconfirmed.
+        client.stop_reply_override = None
+        self.assertTrue(loco.dispatch("stop", {})["ok"])
+        self.assertFalse(loco.is_busy())
+        client.set_posture = lambda *a, **k: {"mode": 999}
+        posture_fail = loco.dispatch("stand_up", {})
+        self.assertFalse(posture_fail["ok"])
+        self.assertEqual(posture_fail["code"], "POSTURE_UNCONFIRMED")
+        self.assertTrue(loco.is_busy())
+        self.assertTrue(loco.dispatch("stop", {})["ok"])
+        self.assertFalse(loco.is_busy())
+
     def test_dispatch_peer_arbitration_and_bundle_wiring(self):
         if go1_main is None:
             self.skipTest("PyYAML not installed in host Python")
@@ -704,19 +758,25 @@ class TestBasePeerArbitration(unittest.TestCase):
         rel = bundle._relative_move_plugin
         self.assertIsNotNone(rel)
         self.assertEqual(len(bundle._base_peers), 5)
-        rel._notify = lambda *a, **k: None
+        notified = threading.Event()
+        rel._notify = lambda *a, **k: notified.set()
         rel.CONTROL_PERIOD_S = 0.01
 
-        # Start relative move; peer motion commands must be blocked, info allowed, stop cancels.
+        # Start relative move; peer motion commands (and unknown "pause") must be blocked,
+        # info allowed, and stop cancels cleanly.
         started = bundle.dispatch("loco_relative_move", {"action": "move", "x": 2.0})
         self.assertTrue(started["ok"])
         self.assertTrue(client.moved_event.wait(1.0))
 
         self.assertEqual(bundle.dispatch("loco", {"action": "move", "vx": 0.2})["code"], "BASE_BUSY")
+        self.assertEqual(bundle.dispatch("loco", {"action": "pause"})["code"], "BASE_BUSY")
         self.assertTrue(bundle.dispatch("loco", {"action": "info"})["ok"])
         stop_via_peer = bundle.dispatch("loco", {"action": "stop"})
         self.assertTrue(stop_via_peer["ok"])
         self.assertFalse(rel.busy)
+        self.assertFalse(notified.wait(0.05))
+        bundle.action_response_sent(started["action_id"])
+        self.assertTrue(notified.wait(2.0))
         bundle.stop_all()
 
 

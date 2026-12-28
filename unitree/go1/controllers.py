@@ -320,6 +320,12 @@ class BodyPosePlugin:
         self._body_height = 0.0
         self._foot_raise = 0.0
 
+    def is_busy(self):
+        return False
+
+    def stop_for_handoff(self):
+        return self._ok("stop", {"stopped": True})
+
     def start(self):
         pass
 
@@ -465,6 +471,14 @@ class SwitchGaitPlugin:
     def __init__(self, plugin_config, namespace, executor, client):
         self._client = client
 
+    def is_busy(self):
+        return False
+
+    def stop_for_handoff(self):
+        return {"ok": True, "card": CARD_SWITCH_GAIT, "action": "stop",
+                "control_level": CONTROL_LEVEL_SWITCH_GAIT,
+                "applied": {"stopped": True}, "timestamp_ms": _ms_sg()}
+
     def start(self):
         pass
 
@@ -561,6 +575,9 @@ class GesturePlugin:
 
     def is_busy(self):
         return self._lock.locked()
+
+    def stop_for_handoff(self):
+        return self.dispatch("stop", {})
 
     def start(self):
         pass
@@ -852,6 +869,9 @@ class SpecialMotionPlugin:
     def is_busy(self):
         with self._lock:
             return self._running_seq is not None
+
+    def stop_for_handoff(self):
+        return self.dispatch("stop", {})
 
     def start(self):
         pass
