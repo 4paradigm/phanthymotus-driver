@@ -35,7 +35,7 @@ Agent Core 默认注册地址为 `https://localhost:15678`，可通过 `AGENT_CO
 
 | 卡片名 | 职责 | 包含动作 |
 |---|---|---|
-| `device` | 整机控制 | `initialize`、`home_all`、`move_robot_to_safe`、`move_claw_to_safe`（ACP 异步）；`initialize_data`（同步）；`stop_all_device`（急停，声明 `x-hooks.on_interrupt_all` 与 `on_interrupt_motion` 免屏障直达）、`resolve_dialog`（解除状态 700 阻塞对话框，免锁直达） |
+| `device` | 整机控制 | `initialize`、`home_all`、`move_robot_to_safe`、`move_claw_to_safe`（ACP 异步）；`initialize_data`（同步）；`stop_all_device`（急停，声明 `x-hooks.on_interrupt_all` 免屏障直达，短超时）、`resolve_dialog`（解除状态 700 阻塞对话框，免锁直达） |
 | `worktable` | 工作台与台面 | `switch_workstation`（ACP 异步，默认 `sync_calibrator=false`）、`load_deck`（`POST /v1/DeckApi/LoadDeck`）、`load_deck_by_path`、`reset_deck` |
 | `pipette` | 8 通道移液 | 无状态单步移液（全 ACP 异步）：`load_tip`、`unload_tip`、`aspirate`、`dispense`、`mix`、`goto` |
 | `labware` | 夹爪耗材搬运 | 单步搬运（全 ACP 异步）：`transfer`、`pickup`、`putdown` |
@@ -60,7 +60,7 @@ PREPALL_ISW_URL=http://<ISW_IP>:10090
 
 - **ACP 异步完成协议**：长耗时物理动作在完成参数校验与仪器状态预检后立即返回 `{"state": "running", "action_id": ...}`，由后台线程执行 ISW 请求并在 HTTP 响应写出后（通过 `common/vendor_runtime.py` 的 `response_sent` 钩子消除竞态）向 `$AGENT_CORE_URL/api/acp/complete` 上报 `completed` / `error`。
 - **超时与不重试**：`timeout_s`（默认 5 秒，上限 15 秒）与 `control_timeout_s`（默认 120 秒，上限 300 秒）当前均为待 P8 实机实测校准的初版估算值。代码中 `ISWClient` 强制校验同步预算 `3 * timeout_s < 55` 与 `timeout_s + min(control_timeout_s, 25) < 55`（低于 Agent Core 60 秒 HTTP 超时），长耗时动作走后台线程与 ACP `x-completion`（上限 `control_timeout_s + timeout_s + 30` 秒）。状态变更请求若发生超时、连接复位或未明确返回 `isSuccess=true`，**绝不自动重试**，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout` / `control_transport_error` / `ambiguous_reply`）或 `confirmed`，并在结果中保留 ISW 原始响应。
-- **急停与阻塞解除优先通道**：`stop_all_device`、`resolve_dialog`、`stop_scan`、`temp_stop`、`heater_shaker_stop`、`pcr_stop` 绕过互斥锁与空闲态门禁，`stop_all_device` 同时声明 `x-hooks.on_interrupt_all` 与 `x-hooks.on_interrupt_motion`，确保 Agent Core 自动打断（barge-in）与手动急停均可免屏障触发硬件急停。
+- **急停与阻塞解除优先通道**：`stop_all_device`、`resolve_dialog`、`stop_scan`、`temp_stop`、`heater_shaker_stop`、`pcr_stop` 绕过互斥锁与空闲态门禁并使用短超时（`min(timeout_s, 5)` 秒），`stop_all_device` 声明 `x-hooks.on_interrupt_all`，确保 Agent Core 自动打断（barge-in）与手动急停均可免屏障触发硬件急停且不阻塞。
 - **网络隔离**：`ISWClient` 与 ACP 回调均显式使用 `ProxyHandler({})` 绕过容器代理环境变量，且禁止 HTTP 重定向、限制响应体不超过 4 MiB、对远端错误信息做 `unicode_escape` 转义和 200 字符截断。
 
 ## ISW V16 协议映射与注意事项
@@ -69,6 +69,6 @@ PREPALL_ISW_URL=http://<ISW_IP>:10090
 
 - **安全联锁与整机**：`GetInstrumentDeviceStatus`（p.217–218，`100`未复位/`200`或`Idle`空闲/`300`运行/`400`暂停/`500`错误/`600`复位/`700`阻塞，文档提示该接口可能阻塞）、`GetInitializeStatus`（p.93–94）、`Initialize`（p.93，query 键名按协议原文拼为 `Instrumentname`）、`HomeAll`（p.97–98）、`MoveRobotToSafe`（p.103）、`MoveClawToSafe`（p.103–104）、`InitializeData`（p.95）、`StopAllDevice`（p.108）、`SetDialogDealInfo`（p.218–219）、`GetSlidingDoorStatus`（p.198）、`GetFlipDoorStatus`（p.199）、`InstrumentGetEmergencyStopRealStatus`（p.207）、`GetModuleModeSetting`（p.10）、`GetModulePosInfo`（p.319–320）、`GetSampleflux`（p.319）。
 - **工作台与耗材目录**：`GetAllWorkstationNames`（p.57–58）、`GetCurrentUsedWorkstationName`（p.58–59）、`SwitchWorkstation`（p.56–57，`isSyncCalibrator` 协议未明确覆盖方向，默认传 `false`，实机联调需现场确认）、`POST /v1/DeckApi/LoadDeck`（p.19–22）、`LoadDeckByPath`（p.23–26）、`ResetDeck`（p.27）、`GetAllExperimentLabware`（p.41–45）、`LabwareApi/GetAllLabware`（p.78–79）、`GetTipsInfos`（p.281–282）、`GetAllLiquidClass`（p.290）、`GetAllCompatibleLocation`（p.66–68）。
-- **8 通道移液与移液传感**：`InstrumentGetTipsStatus`（p.211，`No` 0~8）、`POST /v1/LhsInstrument/GetChanelTemp`（p.175，请求体键名按协议原文拼为 `Chanels`）、`LHSSingleStep_LoadTips`（p.221–222）、`LHSSingleStep_UnloadTips`（p.226–227）、`LHSSingleStep_Aspirate`（p.235–238，`Labware` 按协议自动封装为 `{"LabwareId": "..."}` JSON 字符串）、`LHSSingleStep_Dispense`（p.245–248）、`LhsSingleStep_Mix`（p.257–259）、`LhsSingleStep_GoTo`（p.264–265）。
+- **8 通道移液与移液传感**：`InstrumentGetTipsStatus`（p.211，`No` 0~8）、`POST /v1/LhsInstrument/GetChanelTemp`（p.175，请求体键名按协议原文拼为 `Chanels`）、`LHSSingleStep_LoadTips`（p.221–222，原始 `Labware` UUID）、`LHSSingleStep_UnloadTips`（p.226–227，原始 `Labware` UUID）、`LHSSingleStep_Aspirate`（p.235–238，按协议示例封装为 `{"LabwareId": "..."}` JSON 字符串）、`LHSSingleStep_Dispense`（p.245–248，按协议示例传原始字符串，待实机确认）、`LhsSingleStep_Mix`（p.257–259，按协议示例传原始字符串，待实机确认）、`LhsSingleStep_GoTo`（p.264–265）。
 - **夹爪搬运**：`LhsSingleStep_Transfer`（p.267–269，源板位键名按协议原文拼为 `SourcePOSoSourceLevel`，`Labware`/`TargetLabware` 封装为 `{"LabwareId": "..."}`）、`LhsSingleStep_PickUp`（p.270–271）、`LhsSingleStep_PutDown`（p.273–274）。
 - **选配模块与遥测**：`RobotScan`（p.134–136，返回字段 `Bacode`）、`StopScan`（p.134，`ScanerName`）、`QueryTemp`（p.140–141）、`TempSet`（p.186–187，4~105℃）、`TempStop`（p.187）、`TempAndShaker/Query`（p.436–437，`tempname`）、`TempAndShaker/IsRunningStatus`（p.453–454，`shakername`）、`HeaterShakerSet`（p.163–164，100~2000 rpm、方向 1~6）、`HeaterShakerStop`（p.164–165）、`Pcr/GetAllMethods`（p.412–413）、`Pcr/GetPcrOperation`（p.407–408）、`Pcr/OpenDoor` & `CloseDoor`（p.404–405）、`Pcr/RunMethod`（p.406–407）、`Pcr/StopMethod`（p.408–409）、`Pcr/Stop`（p.409）。
