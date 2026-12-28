@@ -135,7 +135,7 @@ class ISWClient:
                 method="POST",
             )
         else:
-            encoded = {"id": "0"}
+            encoded = {"id": 0}
             for key, value in params.items():
                 if value is not None:
                     encoded[key] = _encode_query_value(value)
@@ -202,6 +202,16 @@ class ISWDevice:
         with self._cfg_lock:
             return self.client is not None
 
+    def _snapshot_client(self) -> ISWClient:
+        with self._cfg_lock:
+            client = self.client
+            mode = self.mode
+        if client is None:
+            raise ValueError(
+                f"尚未配置 ISW 地址（mode={mode}），请在 Agent Core Web UI 的 device 卡片配置或设置 PREPALL_ISW_URL"
+            )
+        return client
+
     def reconfigure(self, *, isw_url=None, mode=None) -> dict:
         """Hot-update shared ISW URL and/or operating mode for all 11 cards."""
         new_url = None if isw_url is None else str(isw_url).strip()
@@ -211,20 +221,29 @@ class ISWDevice:
         if new_mode is not None and new_mode not in ("live_readonly", "live"):
             raise ValueError("mode 必须为 live_readonly 或 live")
         new_client = ISWClient(new_url, self._timeout_s, control_timeout=self._control_timeout_s) if new_url else None
-        with self._cfg_lock:
-            if new_client is not None and self.lock.locked():
+        acquired_write_lock = False
+        if new_client is not None:
+            # Acquire self.lock non-blockingly before _cfg_lock (same lock order as _start_async_control)
+            # so an in-flight write can never race with swapping the target ISW endpoint.
+            acquired_write_lock = self.lock.acquire(blocking=False)
+            if not acquired_write_lock:
                 raise ValueError("设备动作正在执行，无法切换 ISW 地址")
-            if new_client is not None:
-                self.client = new_client
-            if new_mode is not None:
-                self.readonly = new_mode == "live_readonly"
-                self.mode = new_mode
-            return {
-                "status": "ok",
-                "adapter_ok": self.client is not None,
-                "mode": self.mode,
-                "isw_url": self.client.base_url if self.client is not None else "",
-            }
+        try:
+            with self._cfg_lock:
+                if new_client is not None:
+                    self.client = new_client
+                if new_mode is not None:
+                    self.readonly = new_mode == "live_readonly"
+                    self.mode = new_mode
+                return {
+                    "status": "ok",
+                    "adapter_ok": self.client is not None,
+                    "mode": self.mode,
+                    "isw_url": self.client.base_url if self.client is not None else "",
+                }
+        finally:
+            if acquired_write_lock:
+                self.lock.release()
 
     def is_busy(self) -> bool:
         return self.lock.locked()
@@ -239,8 +258,14 @@ class ISWDevice:
         spec = CARD_SPECS.get(tool_name)
         if spec is None:
             raise ValueError(f"不支持的卡片 {tool_name}")
-        if self.client is None:
-            raise ValueError(f"尚未配置 ISW 地址（mode={self.mode}），请在 Agent Core 环境或 compose .env 中设置 PREPALL_ISW_URL")
+        with self._cfg_lock:
+            client = self.client
+            mode = self.mode
+            readonly = self.readonly
+        if client is None:
+            raise ValueError(
+                f"尚未配置 ISW 地址（mode={mode}），请在 Agent Core Web UI 的 device 卡片配置或设置 PREPALL_ISW_URL"
+            )
         if spec["kind"] == "sensor":
             if action != tool_name:
                 raise ValueError(f"{tool_name} 传感器不支持动作 {action}")
@@ -249,10 +274,10 @@ class ISWDevice:
             raise ValueError(f"{tool_name} 不支持动作 {action}")
         if action in spec.get("readonly_actions", ()):
             return self._dispatch_sensor(action, args)
-        if self.readonly:
+        if readonly:
             # Deliberate safety policy: live_readonly forbids ALL writes (including stop_all_device)
             # so a read-only monitoring container cannot halt a protocol started by another operator.
-            raise ValueError(f"当前为 {self.mode} 只读模式，禁止执行写控制动作 {action}（本模式只读，请勿重试）")
+            raise ValueError(f"当前为 {mode} 只读模式，禁止执行写控制动作 {action}（本模式只读，请勿重试）")
         if tool_name == "device":
             return self._dispatch_device(action, args)
         if tool_name == "worktable":
@@ -277,64 +302,65 @@ class ISWDevice:
 
     # ── Sensor / read-only endpoints (never acquire self.lock) ───────────────
 
-    def _dispatch_sensor(self, action: str, args: dict) -> dict:
+    def _dispatch_sensor(self, action: str, args: dict, *, client: ISWClient | None = None) -> dict:
+        active_client = client if client is not None else self._snapshot_client()
         if action == "device_status":
-            return self.client.request("LhsInstrument/GetInstrumentDeviceStatus", Instrumentname="")
+            return active_client.request("LhsInstrument/GetInstrumentDeviceStatus", Instrumentname="")
         if action == "initialization_status":
-            return self.client.request("LhsInstrument/GetInitializeStatus", Instrumentname="")
+            return active_client.request("LhsInstrument/GetInitializeStatus", Instrumentname="")
         if action == "emergency_stop_status":
-            return self.client.request("LhsInstrument/InstrumentGetEmergencyStopRealStatus", Instrumentname="")
+            return active_client.request("LhsInstrument/InstrumentGetEmergencyStopRealStatus", Instrumentname="")
         if action == "sliding_door_status":
-            return self.client.request("LhsInstrument/GetSlidingDoorStatus", Instrumentname="")
+            return active_client.request("LhsInstrument/GetSlidingDoorStatus", Instrumentname="")
         if action == "flip_door_status":
-            return self.client.request("LhsInstrument/GetFlipDoorStatus", Instrumentname="")
+            return active_client.request("LhsInstrument/GetFlipDoorStatus", Instrumentname="")
         if action == "module_modes":
-            return self.client.request("CustomSetting/GetModuleModeSetting")
+            return active_client.request("CustomSetting/GetModuleModeSetting")
         if action == "module_positions":
-            return self.client.request("LhsInstrument/GetModulePosInfo", Instrumentname="")
+            return active_client.request("LhsInstrument/GetModulePosInfo", Instrumentname="")
         if action == "sample_flux":
-            return self.client.request("LhsInstrument/GetSampleflux", Instrumentname="")
+            return active_client.request("LhsInstrument/GetSampleflux", Instrumentname="")
         if action == "list_workstations":
-            return self.client.request("DeckApi/GetAllWorkstationNames")
+            return active_client.request("DeckApi/GetAllWorkstationNames")
         if action == "current_workstation":
-            return self.client.request("DeckApi/GetCurrentUsedWorkstationName")
+            return active_client.request("DeckApi/GetCurrentUsedWorkstationName")
         if action == "list_labware":
-            return self.client.request("DeckApi/GetAllExperimentLabware")
+            return active_client.request("DeckApi/GetAllExperimentLabware")
         if action == "all_labware_definitions":
-            return self.client.request("LabwareApi/GetAllLabware", cultureName="")
+            return active_client.request("LabwareApi/GetAllLabware", cultureName="")
         if action == "tip_infos":
-            return self.client.request("LhsInstrument/GetTipsInfos")
+            return active_client.request("LhsInstrument/GetTipsInfos")
         if action == "liquid_classes":
-            return self.client.request("LhsInstrument/GetAllLiquidClass")
+            return active_client.request("LhsInstrument/GetAllLiquidClass")
         if action == "compatible_locations":
             alias = _require_str(args.get("alias"), "alias")
-            return self.client.request("DeckApi/GetAllCompatibleLocation", alias=alias)
+            return active_client.request("DeckApi/GetAllCompatibleLocation", alias=alias)
         if action == "tip_status":
             channel_no = _require_int(args.get("channel_no"), "channel_no", minimum=0, maximum=8)
-            return self.client.request("LhsInstrument/InstrumentGetTipsStatus", No=channel_no)
+            return active_client.request("LhsInstrument/InstrumentGetTipsStatus", No=channel_no)
         if action == "channel_temp":
             raw_channels = args.get("channels")
             if raw_channels in (None, ""):
                 channels = [1, 2, 3, 4, 5, 6, 7, 8]
             else:
                 channels = [int(c) for c in _normalize_channels(raw_channels).split(",")]
-            return self.client.request("LhsInstrument/GetChanelTemp", method="POST", body={"Chanels": channels})
+            return active_client.request("LhsInstrument/GetChanelTemp", method="POST", body={"Chanels": channels})
         if action == "temp_query":
             module = _require_str(args.get("temp_module"), "temp_module")
-            return self.client.request("LhsInstrument/QueryTemp", tempName=module)
+            return active_client.request("LhsInstrument/QueryTemp", tempName=module)
         if action == "heater_shaker_query":
             module = _require_str(args.get("shaker_module"), "shaker_module")
             # V16 p.437 table spells query param as "tempname".
-            return self.client.request("TempAndShaker/Query", tempname=module)
+            return active_client.request("TempAndShaker/Query", tempname=module)
         if action == "heater_shaker_running":
             module = _require_str(args.get("shaker_module"), "shaker_module")
-            return self.client.request("TempAndShaker/IsRunningStatus", shakername=module)
+            return active_client.request("TempAndShaker/IsRunningStatus", shakername=module)
         if action == "pcr_methods":
             pcr_name = _require_str(args.get("pcr_name"), "pcr_name")
-            return self.client.request("Pcr/GetAllMethods", PcrName=pcr_name)
+            return active_client.request("Pcr/GetAllMethods", PcrName=pcr_name)
         if action == "pcr_status":
             pcr_name = _require_str(args.get("pcr_name"), "pcr_name")
-            return self.client.request("Pcr/GetPcrOperation", PcrName=pcr_name)
+            return active_client.request("Pcr/GetPcrOperation", PcrName=pcr_name)
         raise ValueError(f"不支持的只读查询动作 {action}")
 
     # ── Device card ──────────────────────────────────────────────────────────
@@ -355,6 +381,7 @@ class ISWDevice:
                 UserContent=content,
             )
         if action == "initialize":
+            # V16 p.94 response example: {"id": 0, "Status": true, "IsSuccess": true, "Message": ""}
             status = self._dispatch_sensor("initialization_status", {})
             if as_bool(self.field(status, "status")) is True:
                 # Short-circuit returns no action_id so Agent Core does not register an ACP pending.
@@ -413,6 +440,7 @@ class ISWDevice:
             names = self.field(self._dispatch_sensor("list_workstations", {}), "names")
             if not isinstance(names, list) or name not in names:
                 raise ValueError("所选工作台不在 ISW 当前列表中")
+            # V16 p.59 response example: {"id": 0, "usedWorkstationName": "Config1", "usedWorkstationContent": {...}}
             current = self._dispatch_sensor("current_workstation", {})
             current_name = self.field(current, "usedworkstationname")
             if not isinstance(current_name, str) or not current_name.strip():
@@ -648,9 +676,11 @@ class ISWDevice:
     def _sync_control_no_lock(self, endpoint: str, *, method: str = "GET", body: dict | None = None, **params) -> dict:
         # Stop / dialog-unblock endpoints use a short timeout and skip follow-up device_status
         # readback on timeout/error so an e-stop never stalls on a second blocking endpoint.
+        client = self._snapshot_client()
         return self._execute_control(
             endpoint,
-            timeout=self.client.stop_timeout,
+            timeout=client.stop_timeout,
+            client=client,
             method=method,
             body=body,
             skip_readback=True,
@@ -670,6 +700,13 @@ class ISWDevice:
     ) -> dict:
         if not self.lock.acquire(blocking=False):
             raise ValueError("另一个设备动作正在执行")
+        try:
+            # Capture the target client while holding self.lock so reconfigure() cannot swap
+            # self.client underneath an in-flight write or its follow-up readback.
+            client = self._snapshot_client()
+        except Exception:
+            self.lock.release()
+            raise
         action_id = f"{tool_name}_{action}_{uuid.uuid4().hex[:8]}"
         ready_event = threading.Event()
         with self._events_lock:
@@ -679,7 +716,8 @@ class ISWDevice:
             try:
                 result = self._execute_control(
                     endpoint,
-                    timeout=self.client.control_timeout,
+                    timeout=client.control_timeout,
+                    client=client,
                     method=method,
                     body=body,
                     readback=readback,
@@ -716,6 +754,7 @@ class ISWDevice:
         endpoint: str,
         *,
         timeout: float,
+        client: ISWClient | None = None,
         method: str = "GET",
         body: dict | None = None,
         readback: tuple[str, str, object] | None = None,
@@ -724,10 +763,11 @@ class ISWDevice:
     ) -> dict:
         # State-changing ISW requests must NEVER be retried automatically on timeout
         # or post-send transport failures; fall through to status readback instead.
+        active_client = client if client is not None else self._snapshot_client()
         transport_issue = None
         reply = None
         try:
-            reply = self.client.request(endpoint, timeout=timeout, method=method, body=body, **params)
+            reply = active_client.request(endpoint, timeout=timeout, method=method, body=body, **params)
         except ISWTimeoutError:
             transport_issue = "timeout"
         except ISWTransportError:
@@ -743,6 +783,7 @@ class ISWDevice:
                     rb_action,
                     rb_key,
                     rb_expected,
+                    client=active_client,
                     transport_issue=None if confirmed_reply else "ambiguous_reply",
                     reply=reply,
                 )
@@ -750,7 +791,14 @@ class ISWDevice:
             if not confirmed_reply:
                 if skip_readback:
                     return {"state": "accepted", "ambiguous_reply": True, "response": reply}
-                return self.readback("device_status", "status", None, transport_issue="ambiguous_reply", reply=reply)
+                return self.readback(
+                    "device_status",
+                    "status",
+                    None,
+                    client=active_client,
+                    transport_issue="ambiguous_reply",
+                    reply=reply,
+                )
             return {"state": "confirmed", "response": reply}
 
         if skip_readback:
@@ -758,8 +806,8 @@ class ISWDevice:
             return {"state": "accepted", flag: True}
         if readback is not None:
             rb_action, rb_key, rb_expected = readback
-            return self.readback(rb_action, rb_key, rb_expected, transport_issue=transport_issue)
-        return self.readback("device_status", "status", None, transport_issue=transport_issue)
+            return self.readback(rb_action, rb_key, rb_expected, client=active_client, transport_issue=transport_issue)
+        return self.readback("device_status", "status", None, client=active_client, transport_issue=transport_issue)
 
     def readback(
         self,
@@ -767,6 +815,7 @@ class ISWDevice:
         key: str,
         expected,
         *,
+        client: ISWClient | None = None,
         transport_issue: str | None = None,
         reply: dict | None = None,
     ) -> dict:
@@ -780,7 +829,7 @@ class ISWDevice:
         if reply is not None:
             extra["response"] = reply
         try:
-            status = self._dispatch_sensor(action, {})
+            status = self._dispatch_sensor(action, {}, client=client)
         except RuntimeError as exc:
             return {"state": "accepted", **extra, "readback_error": str(exc)}
         if expected is None:
@@ -851,7 +900,10 @@ class PrepALLCard:
             schema["x-is-dangerous"] = True
             if self.async_actions:
                 schema["x-completion"] = {"actions": list(self.async_actions), "timeout": self.acp_timeout}
-            if self.hooks and self.mode != "live_readonly":
+            if self.hooks:
+                # Declared consistently across live_readonly and live because Agent Core's
+                # hooks.register() is additive-only across hot action="config" mode switches;
+                # live_readonly still refuses stop_all_device at dispatch with zero hardware effect.
                 schema["x-hooks"] = dict(self.hooks)
         mode_label = {"live_readonly": "ISW read-only", "live": "ISW live"}[self.mode]
         definition = tool(self.name, self.kind, f"PrepALL {self.label} ({mode_label})", schema)

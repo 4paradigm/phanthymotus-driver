@@ -792,14 +792,18 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
             finally:
                 unconfigured_map["device"].backend.lock.release()
 
-            # Switching back to live_readonly with empty isw_url keeps existing URL and re-locks writes.
+            # Switching back to live_readonly with empty isw_url keeps existing URL,
+            # keeps x-hooks schema consistent with Agent Core's additive hook registry,
+            # and re-locks all writes (including stop_all_device) at dispatch.
             relocked = unconfigured_map["device"].dispatch("config", {"isw_url": "", "mode": "live_readonly"})
             self.assertTrue(relocked["adapter_ok"])
             self.assertEqual(relocked["isw_url"], "http://192.168.1.20:10090")
             self.assertEqual(relocked["mode"], "live_readonly")
-            self.assertNotIn("x-hooks", unconfigured_map["device"].get_tool()["inputSchema"])
+            self.assertIn("x-hooks", unconfigured_map["device"].get_tool()["inputSchema"])
             with self.assertRaises(ValueError):
                 unconfigured_map["device"].dispatch("initialize", {})
+            with self.assertRaises(ValueError):
+                unconfigured_map["device"].dispatch("stop_all_device", {})
 
             # Unconfigured startup still enforces the 5 * timeout_s < 30 sensor budget.
             with self.assertRaises(ValueError):
@@ -898,21 +902,64 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
                 # Only global e-stop (stop_all_device) binds non-barge-in on_interrupt_motion;
                 # resolve_dialog and scoped module stops omit x-hooks so they never cancel active pipetting.
                 self.assertNotIn("x-hooks", tools["modules"]["inputSchema"])
-                if cfg["mode"] == "live_readonly":
-                    self.assertNotIn("x-hooks", tools["device"]["inputSchema"])
-                else:
-                    dev_hooks = tools["device"]["inputSchema"]["x-hooks"]
-                    self.assertEqual(dev_hooks, {"on_interrupt_motion": {"action": "stop_all_device", "params": {}}})
-                    self.assertNotIn("on_interrupt_all", dev_hooks)
-                    self.assertNotIn("on_interrupt_speak", dev_hooks)
-                    self.assertNotIn("on_interrupt_dialog", dev_hooks)
-
+                dev_hooks = tools["device"]["inputSchema"]["x-hooks"]
+                self.assertEqual(dev_hooks, {"on_interrupt_motion": {"action": "stop_all_device", "params": {}}})
+                self.assertNotIn("on_interrupt_all", dev_hooks)
+                self.assertNotIn("on_interrupt_speak", dev_hooks)
+                self.assertNotIn("on_interrupt_dialog", dev_hooks)
+                if cfg["mode"] == "live":
                     # Every declared x-hooks binding must succeed when fired directly with only its params.
                     ok_client, _ = make_client(lambda *_: {"id": 0, "isSuccess": True, "message": ""})
                     ok_dev = device.ISWDevice(ok_client, readonly=False)
                     for binding in dev_hooks.values():
                         res = ok_dev.dispatch("device", binding["action"], dict(binding["params"]))
                         self.assertEqual(res["state"], "confirmed")
+
+    def test_reconfigure_rejects_url_swap_while_async_control_is_in_flight(self):
+        entered_control = threading.Event()
+        release_control = threading.Event()
+        init_reads = 0
+
+        def blocking_handler(_m, path, _p, _b):
+            nonlocal init_reads
+            if path.endswith("GetInitializeStatus"):
+                init_reads += 1
+                return {"id": 0, "Status": False if init_reads == 1 else True, "IsSuccess": True}
+            if path.endswith("GetInstrumentDeviceStatus"):
+                return {"id": 0, "Status": 100, "IsSuccess": True}
+            if path.endswith("/Initialize"):
+                entered_control.set()
+                self.assertTrue(release_control.wait(timeout=3.0))
+                return {"id": 0, "isSuccess": True, "message": ""}
+            raise AssertionError(path)
+
+        orig_client, orig_opener = make_client(blocking_handler)
+        acp = ACPCollector()
+        backend = device.ISWDevice(orig_client, readonly=False, acp_callback=acp)
+        dev_card = device.PrepALLCard("device", device.CARD_SPECS["device"], backend, "live", acp_timeout=155)
+
+        reply = dev_card.dispatch("initialize", {})
+        self.assertEqual(reply["state"], "running")
+        dev_card.response_sent(reply["action_id"])
+        self.assertTrue(entered_control.wait(timeout=3.0), "async initialize worker never entered control request")
+
+        try:
+            with self.assertRaises(ValueError):
+                dev_card.dispatch("config", {"isw_url": "http://192.168.1.99:10090"})
+            # Switching mode to live_readonly without changing URL is still permitted to block new writes.
+            mode_res = dev_card.dispatch("config", {"mode": "live_readonly"})
+            self.assertTrue(mode_res["adapter_ok"])
+            self.assertEqual(mode_res["mode"], "live_readonly")
+            self.assertEqual(mode_res["isw_url"], orig_client.base_url)
+        finally:
+            release_control.set()
+
+        _, status, result, tool_name = acp.wait_for(reply["action_id"])
+        self.assertEqual(tool_name, "device")
+        self.assertEqual(status, "completed")
+        self.assertEqual(result["state"], "confirmed")
+        self.assertIs(backend.client, orig_client)
+        self.assertEqual(len(orig_opener.calls), 4)
 
     def test_per_card_lifecycle_is_reversible_and_isolated(self):
         client, _ = make_client(lambda *_: {"id": 0, "Status": "Idle", "State": False, "isSuccess": True, "IsSuccess": True})
