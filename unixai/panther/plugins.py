@@ -164,6 +164,8 @@ class ActuatorPlugin:
             self.device.cancel_drive()
         elif self.name == "arm_control":
             self.device.arm({"action": "stop"})
+        elif self.name == "arm_gesture":
+            self.device.arm_gesture({"action": "stop"})
         elif self.name == "head":
             self.device.head({"action": "stop"})
         elif self.name == "head_gesture":
@@ -178,6 +180,8 @@ class ActuatorPlugin:
     def response_sent(self, action_id):
         if self.name == "head_gesture":
             self.device.head_gesture_response_sent(action_id)
+        elif self.name == "arm_gesture":
+            self.device.arm_gesture_response_sent(action_id)
 
 
 class CameraPlugin:
@@ -488,6 +492,30 @@ def build_plugins(config, namespace, device):
             True,
         )
         plugins.append(ActuatorPlugin(device, "arm_control", "Safe P2P arm control with verified controller switching", schema, device.arm))
+    if on("arm_gesture"):
+        if not on("arm_control"):
+            print(
+                "[arm_gesture] plugins.arm_control is disabled; skipping arm_gesture registration",
+                flush=True,
+            )
+        else:
+            from arm_gesture import build_arm_gesture_schema
+            model_limits_deg = device.schema_joint_limits_deg() or {}
+            model_limits_rad = {
+                name: (math.radians(lo), math.radians(hi))
+                for name, (lo, hi) in model_limits_deg.items()
+            }
+            schema = build_arm_gesture_schema(
+                enabled["arm_control"],
+                model_limits_rad=model_limits_rad or None,
+            )
+            plugins.append(ActuatorPlugin(
+                device,
+                "arm_gesture",
+                "Semantic dual-arm gestures (wave, welcome, raise, handshake, reset) with verified trajectory switching",
+                schema,
+                device.arm_gesture,
+            ))
     if on("teleop_control"):
         from device import _notify_completion
         from teleop_control import TeleopControlPlugin

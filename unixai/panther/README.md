@@ -16,7 +16,7 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `base_servo`, `loco_relative_move`, `arm_control`, `gripper`, `lifting`, `head`, and `head_gesture`.
+- Actuators: `base_drive`, `base_servo`, `loco_relative_move`, `arm_control`, `arm_gesture`, `gripper`, `lifting`, `head`, and `head_gesture`.
 - Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
@@ -441,6 +441,21 @@ replacement under `_head_arb_lock` after input/limit validation; if a prior head
 worker has not finished stopping within the join timeout, the new command is
 rejected with `previous head motion is still stopping; call stop and retry`
 rather than launching a second concurrent trajectory publisher.
+
+`arm_gesture` builds semantic 8-DOF dual-arm gestures (`wave`, `welcome`,
+`raise`, `handshake`, and low-speed `reset`, plus visible `stop_move` and
+lifecycle `stop`) on top of `arm_control`'s verified controller-switching and
+`FollowJointTrajectory` execution path. Every waypoint is validated against the
+intersection of the bundled vendor URDF (`resource/panther.urdf`) and live
+`/robot_description` limits before controller switching begins, right-arm poses
+are mirrored from left-arm definitions with `ARM_MIRROR_SIGNS`, and joint peak
+speed stays within `arm_control.max_speed_deg_s` (`30 deg/s`; `low=0.4x`,
+`medium=0.7x`, `high=1.0x`, with `reset` enforced `low`). It shares
+`device._arm_lock` and `device._arm_active` for bidirectional arbitration with
+`arm_control`, `teleop_control`, and `panther_teaching`, restores
+`dual_arm_forward_position_controller` on exit, and gates ACP completion behind
+`CompletionGate`/`AdmittedAction`. Scope boundary: preset semantic gestures
+only (no inverse-kinematics point moves, visual grasping, or base motion).
 
 `head_gesture` builds semantic 2-DOF head gestures (`nod`, `shake`, `scan`, and
 `reset`, with `reset` enforced low-speed only) on top of the same verified head

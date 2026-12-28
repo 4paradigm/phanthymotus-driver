@@ -20,6 +20,14 @@ from array import array
 from pathlib import Path
 from uuid import uuid4
 
+from arm_gesture import (
+    ARM_GESTURE_ACTIONS,
+    ARM_GESTURE_RESPONSE_BARRIER_S,
+    arm_gesture_duration_s,
+    arm_gesture_segment_duration_s,
+    arm_gesture_speeds_deg_s,
+    plan_arm_gesture,
+)
 from contracts import (
     ARM_JOINT_FIELDS,
     ARM_MAX_SPEED_DEG_S,
@@ -241,6 +249,7 @@ class PantherDevice:
         self._controller_query_lock = threading.Lock()
         self._arm_lock = threading.RLock()
         self._arm_active = None
+        self._arm_gesture_gate = CompletionGate()
         self._teleop_active = False
         self._teleop_grippers_owned = False
         self._head_lock = threading.RLock()
@@ -1401,27 +1410,31 @@ class PantherDevice:
         if not response.ok:
             raise RuntimeError("controller manager rejected arm mode switch")
 
+    def _arm_info(self, card_name: str) -> dict:
+        with self._arm_lock:
+            active = ({key: self._arm_active[key] for key in
+                       ("action_id", "action", "side", "duration_s")
+                       if key in self._arm_active}
+                      if self._arm_active else None)
+        states = self.controller_states()
+        self._require_controllers(states, (
+            "dual_arm_forward_position_controller",
+            "left_arm_joint_trajectory_position_controller",
+            "right_arm_joint_trajectory_position_controller",
+        ))
+        if not fresh(self._get("joints")[1]):
+            raise RuntimeError(f"fresh /joint_states is required for {card_name}")
+        if not self._joint_limits:
+            raise RuntimeError(f"live /robot_description limits are required for {card_name}")
+        return {"state": "moving" if active else "ready", "active": active,
+                "controllers": states,
+                "joint_state_fresh": fresh(self._get("joints")[1]),
+                "limits_loaded": bool(self._joint_limits)}
+
     def arm(self, args: dict) -> dict:
         action = args.get("action", "move")
         if action in ("start", "info"):
-            with self._arm_lock:
-                active = ({key: self._arm_active[key] for key in
-                           ("action_id", "action", "side", "duration_s")}
-                          if self._arm_active else None)
-            states = self.controller_states()
-            self._require_controllers(states, (
-                "dual_arm_forward_position_controller",
-                "left_arm_joint_trajectory_position_controller",
-                "right_arm_joint_trajectory_position_controller",
-            ))
-            if not fresh(self._get("joints")[1]):
-                raise RuntimeError("fresh /joint_states is required for arm_control")
-            if not self._joint_limits:
-                raise RuntimeError("live /robot_description limits are required for arm_control")
-            return {"state": "moving" if active else "ready", "active": active,
-                    "controllers": states,
-                    "joint_state_fresh": fresh(self._get("joints")[1]),
-                    "limits_loaded": bool(self._joint_limits)}
+            return self._arm_info("arm_control")
         if action in ("stop", "cancel"):
             return self._stop_arm("cancelled_by_request", wait_s=10.0)
         if action not in ("move", "move_separate", "home"):
@@ -1561,11 +1574,81 @@ class PantherDevice:
             result["note"] = f"duration lengthened to keep every joint at or below {max_speed:g} deg/s"
         return result
 
-    def _run_arm(self, active: dict, targets: dict[str, list[float]]) -> None:
+    def _activate_arm_trajectory_controllers(
+        self, sides
+    ) -> tuple[bool, list[str], list[str]]:
+        """Switch requested arms to trajectory controllers; return restore plan."""
+        states = self.controller_states()
+        forward = "dual_arm_forward_position_controller"
+        requested = [f"{side}_arm_joint_trajectory_position_controller" for side in sides]
+        activate = [name for name in requested if states.get(name) != "active"]
+        deactivate = [forward] if states.get(forward) == "active" else []
+        self._switch_controllers_exact(activate, deactivate)
+        return bool(activate or deactivate), list(deactivate), list(activate)
+
+    def _send_arm_trajectory_segment(
+        self, active: dict, targets: dict[str, list[float]], duration_s: float
+    ) -> dict:
+        """Send one FollowJointTrajectory segment across active arms and await completion."""
         from builtin_interfaces.msg import Duration
         from control_msgs.action import FollowJointTrajectory
         from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
+        segment_handles: dict[str, object] = {}
+        try:
+            for arm_side, positions in targets.items():
+                if active["stop"].is_set():
+                    return {}
+                client = self._arm_actions[arm_side]
+                if not client.wait_for_server(timeout_sec=3.0):
+                    raise RuntimeError(f"{arm_side} FollowJointTrajectory action is unavailable")
+                trajectory = JointTrajectory()
+                trajectory.joint_names = list(
+                    LEFT_ARM_JOINTS if arm_side == "left" else RIGHT_ARM_JOINTS
+                )
+                point = JointTrajectoryPoint()
+                point.positions = list(positions)
+                point.time_from_start = Duration(
+                    sec=int(duration_s),
+                    nanosec=int((duration_s % 1.0) * 1_000_000_000),
+                )
+                trajectory.points = [point]
+                goal = FollowJointTrajectory.Goal()
+                goal.trajectory = trajectory
+                handle = self._wait_future(client.send_goal_async(goal), 5.0)
+                if not handle.accepted:
+                    raise RuntimeError(f"{arm_side} trajectory goal was rejected")
+                cancel_now = False
+                with self._arm_lock:
+                    active["handles"][arm_side] = handle
+                    segment_handles[arm_side] = handle
+                    cancel_now = active["stop"].is_set()
+                if cancel_now:
+                    try:
+                        handle.cancel_goal_async()
+                    except Exception as exc:
+                        print(f"[arm_control] cancel failed: {exc}", flush=True)
+                    return {}
+            results = {}
+            for arm_side, handle in list(segment_handles.items()):
+                wrapped = self._wait_future(handle.get_result_async(), duration_s + 8.0)
+                results[arm_side] = {
+                    "status": int(wrapped.status),
+                    "error_code": int(wrapped.result.error_code),
+                    "error_string": wrapped.result.error_string,
+                }
+                if wrapped.result.error_code != 0 and not active["stop"].is_set():
+                    raise RuntimeError(
+                        f"{arm_side} trajectory failed: {wrapped.result.error_string}"
+                    )
+            return results
+        finally:
+            with self._arm_lock:
+                for arm_side, handle in segment_handles.items():
+                    if active["handles"].get(arm_side) is handle:
+                        active["handles"].pop(arm_side, None)
+
+    def _run_arm(self, active: dict, targets: dict[str, list[float]]) -> None:
         action_id = active["action_id"]
         restore_activate: list[str] = []
         restore_deactivate: list[str] = []
@@ -1573,48 +1656,18 @@ class PantherDevice:
         result: dict = {"side": active["side"], "duration_s": active["duration_s"]}
         status = "error"
         try:
-            states = self.controller_states()
-            forward = "dual_arm_forward_position_controller"
-            requested = [f"{side}_arm_joint_trajectory_position_controller" for side in targets]
-            activate = [name for name in requested if states.get(name) != "active"]
-            deactivate = [forward] if states.get(forward) == "active" else []
-            restore_activate = list(deactivate)
-            restore_deactivate = list(activate)
             if active["stop"].is_set():
                 status = "cancelled"
                 return
-            self._switch_controllers_exact(activate, deactivate)
-            switched = bool(activate or deactivate)
-            for arm_side, positions in targets.items():
-                if active["stop"].is_set():
-                    status = "cancelled"
-                    return
-                client = self._arm_actions[arm_side]
-                if not client.wait_for_server(timeout_sec=3.0):
-                    raise RuntimeError(f"{arm_side} FollowJointTrajectory action is unavailable")
-                trajectory = JointTrajectory()
-                trajectory.joint_names = list(LEFT_ARM_JOINTS if arm_side == "left" else RIGHT_ARM_JOINTS)
-                point = JointTrajectoryPoint(); point.positions = positions
-                duration = active["duration_s"]
-                point.time_from_start = Duration(sec=int(duration),
-                                                   nanosec=int((duration % 1.0) * 1_000_000_000))
-                trajectory.points = [point]
-                goal = FollowJointTrajectory.Goal(); goal.trajectory = trajectory
-                handle = self._wait_future(client.send_goal_async(goal), 5.0)
-                if not handle.accepted:
-                    raise RuntimeError(f"{arm_side} trajectory goal was rejected")
-                with self._arm_lock:
-                    active["handles"][arm_side] = handle
-            results = {}
-            for arm_side, handle in list(active["handles"].items()):
-                wrapped = self._wait_future(handle.get_result_async(), active["duration_s"] + 8.0)
-                results[arm_side] = {"status": int(wrapped.status),
-                                     "error_code": int(wrapped.result.error_code),
-                                     "error_string": wrapped.result.error_string}
-                if wrapped.result.error_code != 0 and not active["stop"].is_set():
-                    raise RuntimeError(f"{arm_side} trajectory failed: {wrapped.result.error_string}")
+            switched, restore_activate, restore_deactivate = (
+                self._activate_arm_trajectory_controllers(targets.keys())
+            )
+            results = self._send_arm_trajectory_segment(active, targets, active["duration_s"])
+            if active["stop"].is_set():
+                status = "cancelled"
+                return
             result["result"] = results
-            status = "cancelled" if active["stop"].is_set() else "completed"
+            status = "completed"
         except Exception as exc:
             result["error"] = f"{type(exc).__name__}: {exc}"
             status = "cancelled" if active["stop"].is_set() else "error"
@@ -1631,6 +1684,211 @@ class PantherDevice:
                 if self._arm_active is active:
                     self._arm_active = None
             _notify_completion(action_id, status, result, "arm_control")
+
+    def arm_gesture_response_sent(self, action_id) -> None:
+        if isinstance(action_id, AdmittedAction):
+            self._arm_gesture_gate.release(str(action_id))
+
+    def arm_gesture(self, args: dict) -> dict:
+        action = args.get("action", "wave")
+        if action in ("start", "info"):
+            return self._arm_info("arm_gesture")
+        if action in ("stop", "stop_move"):
+            return self._stop_arm("cancelled_by_request", wait_s=10.0)
+        if action not in ARM_GESTURE_ACTIONS:
+            raise ValueError(f"unsupported arm_gesture action: {action}")
+
+        self._ensure_motion_ready()
+        arm_cfg = self._cfg["plugins"]["arm_control"]
+        joint_msg, received = self._get("joints")
+        if joint_msg is None or not fresh(received):
+            raise RuntimeError("fresh /joint_states is required for arm_gesture")
+        if not self._joint_limits:
+            raise RuntimeError("live /robot_description limits are required for arm_gesture")
+
+        waypoints, meta = plan_arm_gesture(action, args, arm_cfg)
+        sides = tuple(meta["sides"])
+        current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)}
+        hold_limit_tolerance = math.radians(float(arm_cfg.get("hold_limit_tolerance_deg", 0.5)))
+
+        start_by_side: dict[str, list[float]] = {}
+        limits_by_side: dict[str, dict[str, tuple[float, float]]] = {}
+        for arm_side in sides:
+            names = LEFT_ARM_JOINTS if arm_side == "left" else RIGHT_ARM_JOINTS
+            missing = [name for name in names if name not in current]
+            if missing:
+                raise RuntimeError(f"fresh /joint_states is missing: {', '.join(missing)}")
+            start_vals = [finite_number(current[name], f"current.{name}") for name in names]
+            effective_limits = intersect_joint_limits(
+                names, self._model_joint_limits, self._joint_limits
+            )
+            limits_by_side[arm_side] = effective_limits
+            start_by_side[arm_side] = validate_joint_target(
+                names,
+                start_vals,
+                effective_limits,
+                current,
+                commanded_joint_names=set(),
+                hold_limit_tolerance_rad=hold_limit_tolerance,
+            )
+
+        for waypoint in waypoints:
+            for arm_side, target_vals in waypoint.targets_rad.items():
+                names = LEFT_ARM_JOINTS if arm_side == "left" else RIGHT_ARM_JOINTS
+                validate_joint_target(
+                    names,
+                    target_vals,
+                    limits_by_side[arm_side],
+                    current,
+                    commanded_joint_names=set(names),
+                    hold_limit_tolerance_rad=0.0,
+                )
+
+        speed_name = meta["speed"]
+        speed_deg_s = arm_gesture_speeds_deg_s(arm_cfg)[speed_name]
+        speed_rad_s = math.radians(speed_deg_s)
+        estimated_s = arm_gesture_duration_s(start_by_side, waypoints, speed_rad_s)
+
+        action_id = f"panther_arm_gesture_{uuid4().hex[:12]}"
+        active = {
+            "action_id": action_id,
+            "action": action,
+            "card": "arm_gesture",
+            "side": meta["side"],
+            "speed": speed_name,
+            "speed_deg_s": speed_deg_s,
+            "duration_s": round(estimated_s, 2),
+            "stop": threading.Event(),
+            "handles": {},
+            "thread": None,
+        }
+        with self._arm_lock:
+            if self._arm_active:
+                raise RuntimeError("an arm move is already active; call stop first")
+            if self._teleop_active:
+                raise RuntimeError("arm_gesture cannot run while teleop_control is active")
+            thread = threading.Thread(
+                target=self._run_arm_gesture,
+                args=(active, start_by_side, waypoints, speed_rad_s, meta),
+                daemon=True,
+                name=f"panther_arm_gesture_{action}",
+            )
+            active["thread"] = thread
+            self._arm_gesture_gate.open(action_id)
+            self._arm_active = active
+            try:
+                thread.start()
+            except Exception:
+                if self._arm_active is active:
+                    self._arm_active = None
+                active["thread"] = None
+                self._arm_gesture_gate.close(action_id)
+                raise
+
+        response = {
+            "state": "queued",
+            "action_id": AdmittedAction(action_id),
+            "action": action,
+            "side": meta["side"],
+            "speed": speed_name,
+            "speed_deg_s": speed_deg_s,
+            "waypoints": len(waypoints),
+            "estimated_duration_s": round(estimated_s, 2),
+        }
+        for key in ("cycles", "hold_s"):
+            if key in meta:
+                response[key] = meta[key]
+        return response
+
+    def _check_arm_gesture_runtime_ready(self) -> None:
+        self._ensure_motion_ready()
+        joint_msg, received = self._get("joints")
+        if joint_msg is None or not fresh(received):
+            raise RuntimeError("fresh /joint_states lost during arm_gesture")
+
+    def _run_arm_gesture(
+        self,
+        active: dict,
+        start_by_side: dict[str, list[float]],
+        waypoints: list,
+        speed_rad_s: float,
+        meta: dict,
+    ) -> None:
+        action_id = active["action_id"]
+        restore_activate: list[str] = []
+        restore_deactivate: list[str] = []
+        switched = False
+        status = "completed"
+        result: dict = {
+            "action": active["action"],
+            "side": active["side"],
+            "speed": active["speed"],
+            "speed_deg_s": active["speed_deg_s"],
+            "waypoints": len(waypoints),
+            "completed_waypoints": 0,
+        }
+        for key in ("cycles", "hold_s"):
+            if key in meta:
+                result[key] = meta[key]
+        prev_by_side = {side: list(vals) for side, vals in start_by_side.items()}
+        try:
+            if active["stop"].is_set():
+                status = "cancelled"
+                return
+            switched, restore_activate, restore_deactivate = (
+                self._activate_arm_trajectory_controllers(meta["sides"])
+            )
+            for waypoint in waypoints:
+                if active["stop"].is_set():
+                    status = "cancelled"
+                    break
+                self._check_arm_gesture_runtime_ready()
+                seg_s = arm_gesture_segment_duration_s(
+                    prev_by_side, waypoint.targets_rad, speed_rad_s
+                )
+                self._send_arm_trajectory_segment(active, waypoint.targets_rad, seg_s)
+                if active["stop"].is_set():
+                    status = "cancelled"
+                    break
+                prev_by_side = {
+                    side: list(vals) for side, vals in waypoint.targets_rad.items()
+                }
+                if waypoint.hold_s > 0.0:
+                    deadline = time.monotonic() + waypoint.hold_s
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            break
+                        if active["stop"].wait(min(0.1, remaining)):
+                            status = "cancelled"
+                            break
+                        self._check_arm_gesture_runtime_ready()
+                if status != "completed":
+                    break
+                result["completed_waypoints"] += 1
+        except Exception as exc:
+            result["error"] = f"{type(exc).__name__}: {exc}"
+            status = "cancelled" if active["stop"].is_set() else "error"
+        finally:
+            try:
+                if switched:
+                    self._switch_controllers_exact(restore_activate, restore_deactivate)
+                result["controllers_restored"] = True
+            except Exception as exc:
+                result["controllers_restored"] = False
+                result["restore_error"] = f"{type(exc).__name__}: {exc}"
+                status = "error"
+            with self._arm_lock:
+                if self._arm_active is active:
+                    self._arm_active = None
+            if not self._arm_gesture_gate.wait(action_id, ARM_GESTURE_RESPONSE_BARRIER_S):
+                print(
+                    f"[completion] arm_gesture action_id={action_id} "
+                    f"response barrier timed out after {ARM_GESTURE_RESPONSE_BARRIER_S}s; "
+                    "sending completion anyway",
+                    flush=True,
+                )
+            _notify_completion(action_id, status, result, "arm_gesture")
 
     def _stop_arm(self, reason: str, wait_s: float) -> dict:
         with self._arm_lock:
