@@ -176,8 +176,22 @@ class TestDirectDock(unittest.TestCase):
         actions = self.card.get_tool()["inputSchema"]["properties"]["action"]["enum"]
         self.assertNotIn("start", actions)
         with self.assertRaises(ValueError):
-            self.card.dispatch("start", {"x": 1, "y": 2, "yaw": 0})
+            self.card.dispatch("dock", {"confirm_at_dock": True, "x": 1, "y": 2, "yaw": 0})
         self.nodes.native.request.assert_not_called()
+
+    def test_canvas_lifecycle_start_ignores_saved_action_params(self):
+        from common.vendor_runtime import DriverBundle
+        bundle = DriverBundle([self.card])
+        for params in ({}, {"confirm_at_dock": True, "timeout": 180},
+                       {"confirm": True}, {"x": 1, "y": 2, "yaw": 0}):
+            with self.subTest(params=params):
+                result = bundle.dispatch("auto_charge", {"action": "start", **params})
+                self.assertEqual(result["state"], "ready")
+                self.assertEqual(result["phase"], "idle")
+                self.assertFalse(result["busy"])
+                self.assertEqual(result["attempt"], 0)
+        self.nodes.native.request.assert_not_called()
+        self.nodes.native.report.assert_not_called()
 
     def test_navigation_charge_peer_blocks(self):
         self.nodes.navigation_charge = SimpleNamespace(busy=True)

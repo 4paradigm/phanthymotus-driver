@@ -245,7 +245,9 @@ class AutoCharge:
 
     def dispatch(self, action, args):
         with self.lock:
-            if action == "info" or (action == "start" and not (args.keys() - {"_tool_name"})):
+            # Canvas lifecycle start may carry the saved action parameters. It
+            # must only acknowledge readiness, never submit a docking command.
+            if action in ("info", "start"):
                 return {"state": "ready", **self.status()}
             if action == "stop":
                 return {"state": "idle" if not self.busy else "busy", **self.status()}
