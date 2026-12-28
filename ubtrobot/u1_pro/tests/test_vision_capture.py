@@ -42,18 +42,55 @@ class CameraTests(unittest.TestCase):
         eye._publisher = Mock()
         msg = SimpleNamespace(Header=lambda: SimpleNamespace(stamp=SimpleNamespace()))
         data = jpeg()
-        before = time.monotonic()
+        received = time.monotonic() - 1
         with patch.dict(sys.modules, {'std_msgs.msg': msg}):
-            eye._publish_frame(data, {}, 100)
+            eye._publish_frame(data, {}, 100, received)
         running, (stamp, frame) = eye.latest_frame()
         self.assertTrue(running)
-        self.assertLessEqual(before, stamp)
-        self.assertLessEqual(stamp, time.monotonic())
+        self.assertEqual(stamp, received)
         self.assertIs(frame, data)
         eye.stop()
         self.assertEqual(eye.latest_frame(), (False, None))
         self.assertIsNone(eye._latest_jpeg)
         self.assertIsNone(eye._latest_frame_monotonic)
+
+    def test_frame_age_includes_queue_and_conversion(self):
+        for entry in ('dds', 'shared'):
+            with self.subTest(entry=entry):
+                eye = device.EyeCameraPlugin(
+                    SimpleNamespace(namespace='test', CompressedImage=SimpleNamespace), 'left')
+                eye.running, eye._publisher, eye._frame_worker = True, Mock(), Mock()
+                data = jpeg()
+                clock = Mock(return_value=100.0)
+                msg = SimpleNamespace(Header=lambda: SimpleNamespace(stamp=SimpleNamespace()))
+
+                def convert(payload, _metadata):
+                    clock.return_value = 100.8
+                    return payload
+
+                with patch.object(device.time, 'monotonic', clock), \
+                        patch.object(device, '_jpeg_from_frame', side_effect=convert), \
+                        patch.dict(sys.modules, {'std_msgs.msg': msg}):
+                    if entry == 'dds':
+                        eye._on_frame(SimpleNamespace(width=len(data), height=1, step=len(data),
+                                                      encoding='jpeg', data=data))
+                    else:
+                        eye._on_shared_frame(data, {'eye': 'left'}, 0)
+                    clock.return_value = 100.4
+                    eye._publish_frame(*eye._frame_queue.get_nowait())
+                # A request made at 100.1 must not accept this older frame.
+                self.assertEqual(eye.latest_frame(), (True, (100.0, data)))
+
+    def test_conversion_finishing_after_stop_is_not_cached(self):
+        eye = device.EyeCameraPlugin(SimpleNamespace(namespace='test', CompressedImage=SimpleNamespace), 'left')
+        eye.running, eye._publisher = True, Mock()
+        eye._frame_worker_stop.set()
+        msg = SimpleNamespace(Header=lambda: SimpleNamespace(stamp=SimpleNamespace()))
+        with patch.dict(sys.modules, {'std_msgs.msg': msg}):
+            eye._publish_frame(jpeg(), {}, 100, time.monotonic())
+        self.assertEqual(eye._last_error, '')
+        self.assertEqual(eye.latest_frame(), (True, None))
+        self.assertFalse(eye._frame_ready.is_set())
 
     def test_registration_reuses_both_eyes(self):
         nodes = SimpleNamespace(namespace='test', mic_topic='/mic', initialize_robot=Mock(),

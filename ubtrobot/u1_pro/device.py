@@ -1701,6 +1701,7 @@ class EyeCameraPlugin:
             return True, (self._latest_frame_monotonic, self._latest_jpeg)
 
     def _on_shared_frame(self, payload: bytes, metadata: dict, timestamp_ns: int):
+        received = time.monotonic()
         if not isinstance(metadata, dict):
             return
         labels = " ".join(str(metadata.get(key, "")) for key in (
@@ -1710,11 +1711,11 @@ class EyeCameraPlugin:
         has_right = "right" in labels
         if has_left == has_right or (self.eye == "left") != has_left:
             return
-        self._enqueue_frame(payload, metadata, timestamp_ns)
+        self._enqueue_frame(payload, metadata, timestamp_ns, received)
 
-    def _enqueue_frame(self, payload: bytes, metadata: dict, timestamp_ns: int):
+    def _enqueue_frame(self, payload: bytes, metadata: dict, timestamp_ns: int, received: float):
         """Keep only the newest frame so conversion never creates latency."""
-        item = (payload, dict(metadata), timestamp_ns)
+        item = (payload, dict(metadata), timestamp_ns, received)
         try:
             self._frame_queue.put_nowait(item)
         except queue.Full:
@@ -1730,10 +1731,10 @@ class EyeCameraPlugin:
     def _process_frames(self):
         while not self._frame_worker_stop.is_set():
             try:
-                payload, metadata, timestamp_ns = self._frame_queue.get(timeout=0.1)
+                payload, metadata, timestamp_ns, received = self._frame_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
-            self._publish_frame(payload, metadata, timestamp_ns)
+            self._publish_frame(payload, metadata, timestamp_ns, received)
 
     def _stop_frame_worker(self):
         worker = self._frame_worker
@@ -1748,7 +1749,7 @@ class EyeCameraPlugin:
             except queue.Empty:
                 break
 
-    def _publish_frame(self, payload: bytes, metadata: dict, timestamp_ns: int):
+    def _publish_frame(self, payload: bytes, metadata: dict, timestamp_ns: int, received: float):
         try:
             jpeg = _jpeg_from_frame(payload, metadata)
             message = self.nodes.CompressedImage()
@@ -1765,9 +1766,10 @@ class EyeCameraPlugin:
             with self._frame_condition:
                 if self._frame_worker_stop.is_set():
                     return
-                # Monotonic stamp of when the driver finished converting and
-                # caching the JPEG (vendor timestamp_ns is wall-clock).
-                self._latest_frame_monotonic = time.monotonic()
+                # When the raw frame reached the driver, before copying, queueing
+                # and JPEG conversion. This is not the sensor capture time;
+                # vendor timestamp_ns is wall-clock.
+                self._latest_frame_monotonic = received
                 self._latest_jpeg = jpeg
                 self._frames += 1
                 self._frame_condition.notify_all()
@@ -1779,6 +1781,7 @@ class EyeCameraPlugin:
 
     def _on_frame(self, frame):
         """Compatibility adapter for tests and deployments exposing Image6m."""
+        received = time.monotonic()
         header = getattr(frame, "header", None)
         metadata = {"width": int(frame.width), "height": int(frame.height),
                     "step": int(frame.step), "encoding": _message_text(frame.encoding),
@@ -1790,9 +1793,9 @@ class EyeCameraPlugin:
         if self._frame_worker is None:
             # Preserve the direct callback contract used by ROS-free tests and
             # by callers that feed a frame before card start.
-            self._publish_frame(payload, metadata, timestamp)
+            self._publish_frame(payload, metadata, timestamp, received)
         else:
-            self._enqueue_frame(payload, metadata, timestamp)
+            self._enqueue_frame(payload, metadata, timestamp, received)
 
     def _state(self):
         result = {
