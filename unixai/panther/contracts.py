@@ -179,7 +179,7 @@ def head_home_pose_deg(head_cfg: dict) -> tuple[float, float]:
     )
 
 
-def _int_in_range(value, field: str, minimum: int, maximum: int) -> int:
+def int_in_range(value, field: str, minimum: int, maximum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{field} must be an integer")
     if not minimum <= value <= maximum:
@@ -187,7 +187,7 @@ def _int_in_range(value, field: str, minimum: int, maximum: int) -> int:
     return value
 
 
-def _float_in_range(value, field: str, minimum: float, maximum: float) -> float:
+def float_in_range(value, field: str, minimum: float, maximum: float) -> float:
     number = finite_number(value, field)
     if not minimum <= number <= maximum:
         raise ValueError(f"{field} must be in [{minimum:g}, {maximum:g}]")
@@ -272,7 +272,7 @@ def plan_head_gesture(
 
     bounds = head_gesture_amplitude_bounds_deg(head_cfg, model_limits_deg)
     raw_cycles = args.get("cycles")
-    cycles = _int_in_range(
+    cycles = int_in_range(
         HEAD_GESTURE_CYCLES_DEFAULT if raw_cycles is None else raw_cycles,
         "cycles",
         HEAD_GESTURE_CYCLES_MIN,
@@ -283,7 +283,7 @@ def plan_head_gesture(
     if action == "nod":
         nod_min, nod_max, nod_default = bounds["nod"]
         raw_amp = args.get("nod_amplitude_deg")
-        amp_deg = _float_in_range(
+        amp_deg = float_in_range(
             nod_default if raw_amp is None else raw_amp,
             "nod_amplitude_deg",
             nod_min,
@@ -298,7 +298,7 @@ def plan_head_gesture(
     elif action == "shake":
         shake_min, shake_max, shake_default = bounds["shake"]
         raw_amp = args.get("shake_amplitude_deg")
-        amp_deg = _float_in_range(
+        amp_deg = float_in_range(
             shake_default if raw_amp is None else raw_amp,
             "shake_amplitude_deg",
             shake_min,
@@ -313,14 +313,14 @@ def plan_head_gesture(
     elif action == "scan":
         scan_min, scan_max, scan_default = bounds["scan"]
         raw_amp = args.get("scan_amplitude_deg")
-        amp_deg = _float_in_range(
+        amp_deg = float_in_range(
             scan_default if raw_amp is None else raw_amp,
             "scan_amplitude_deg",
             scan_min,
             scan_max,
         )
         raw_hold = args.get("scan_hold_s")
-        hold_s = _float_in_range(
+        hold_s = float_in_range(
             HEAD_GESTURE_SCAN_HOLD_DEFAULT_S if raw_hold is None else raw_hold,
             "scan_hold_s",
             HEAD_GESTURE_SCAN_HOLD_MIN_S,

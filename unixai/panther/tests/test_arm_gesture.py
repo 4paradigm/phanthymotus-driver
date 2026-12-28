@@ -490,6 +490,56 @@ class PantherArmGestureExecutionTest(unittest.TestCase):
         self.assertEqual(len(sent_goals), 4)
         self.assertAlmostEqual(sent_goals[-1]["positions"][4], 0.0, places=6)
 
+        # Also verify reset recovers cleanly from the same out-of-limit resting elbow.
+        device2, sent_goals2, _, _ = _make_device(
+            current_right_deg=[0.0, 0.0, 0.0, 0.0, 4.75, 0.0, 0.0, 0.0]
+        )
+        completions2: list[tuple] = []
+        done2 = threading.Event()
+
+        def _capture2(action_id, status, result, card):
+            completions2.append((action_id, status, result, card))
+            done2.set()
+
+        with (
+            patch.dict(sys.modules, _fake_ros_trajectory_modules()),
+            patch.object(device_module, "_notify_completion", side_effect=_capture2),
+        ):
+            reply2 = device2.arm_gesture({"action": "reset", "side": "right"})
+            device2.arm_gesture_response_sent(reply2["action_id"])
+            self.assertTrue(done2.wait(timeout=3.0))
+
+        self.assertEqual(completions2[0][1], "completed")
+        self.assertEqual(len(sent_goals2), 1)
+        self.assertAlmostEqual(sent_goals2[0]["positions"][4], 0.0, places=6)
+
+    def test_stale_joint_states_during_hold_aborts_and_restores_controllers(self):
+        device, _, switches, _ = _make_device()
+        completions: list[tuple] = []
+        done = threading.Event()
+
+        def _capture(action_id, status, result, card):
+            completions.append((action_id, status, result, card))
+            done.set()
+
+        with (
+            patch.dict(sys.modules, _fake_ros_trajectory_modules()),
+            patch.object(device_module, "_notify_completion", side_effect=_capture),
+        ):
+            reply = device.arm_gesture({"action": "handshake", "side": "right", "hold_s": 2.0, "speed": "low"})
+            device.arm_gesture_response_sent(reply["action_id"])
+            time.sleep(0.08)
+            # Expire /joint_states while the worker is holding at gesture peak.
+            msg, _ = device._cache["joints"]
+            device._cache["joints"] = (msg, time.monotonic() - 10.0)
+            self.assertTrue(done.wait(timeout=2.0))
+
+        self.assertEqual(completions[0][1], "error")
+        self.assertIn("fresh /joint_states lost", completions[0][2]["error"])
+        self.assertTrue(completions[0][2]["controllers_restored"])
+        self.assertEqual(len(switches), 2)
+        self.assertIsNone(device._arm_active)
+
     def test_welcome_both_arms_and_handshake_single_arm_speed_bounds(self):
         device, sent_goals, switches, _ = _make_device()
         completions: list[tuple] = []

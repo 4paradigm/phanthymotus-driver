@@ -10,6 +10,8 @@ from contracts import (
     LEFT_ARM_JOINTS,
     RIGHT_ARM_JOINTS,
     finite_number,
+    float_in_range,
+    int_in_range,
     mirrored_arm_degrees,
 )
 
@@ -23,7 +25,7 @@ ARM_GESTURE_SPEED_RATIOS: dict[str, float] = {
     "medium": 0.7,
     "high": 1.0,
 }
-ARM_GESTURE_SPEED_DEFAULT = "medium"
+ARM_GESTURE_SPEED_DEFAULT = "low"
 
 # Bounded repetitions and hold durations keep gestures short and interruptible.
 ARM_GESTURE_CYCLES_MIN = 1
@@ -93,21 +95,6 @@ class ArmGestureWaypoint:
     label: str
     targets_rad: dict[str, list[float]]
     hold_s: float = 0.0
-
-
-def _int_in_range(value, field: str, minimum: int, maximum: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{field} must be an integer")
-    if not minimum <= value <= maximum:
-        raise ValueError(f"{field} must be in [{minimum}, {maximum}]")
-    return value
-
-
-def _float_in_range(value, field: str, minimum: float, maximum: float) -> float:
-    number = finite_number(value, field)
-    if not minimum <= number <= maximum:
-        raise ValueError(f"{field} must be in [{minimum:g}, {maximum:g}]")
-    return number
 
 
 def arm_gesture_speeds_deg_s(arm_cfg: dict) -> dict[str, float]:
@@ -193,7 +180,7 @@ def plan_arm_gesture(
 
     if action == "wave":
         raw_cycles = args.get("cycles")
-        cycles = _int_in_range(
+        cycles = int_in_range(
             ARM_GESTURE_CYCLES_DEFAULT if raw_cycles is None else raw_cycles,
             "cycles",
             ARM_GESTURE_CYCLES_MIN,
@@ -212,7 +199,7 @@ def plan_arm_gesture(
         return waypoints, meta
 
     raw_hold = args.get("hold_s")
-    hold_s = _float_in_range(
+    hold_s = float_in_range(
         ARM_GESTURE_DEFAULT_HOLD_S[action] if raw_hold is None else raw_hold,
         "hold_s",
         ARM_GESTURE_HOLD_MIN_S,

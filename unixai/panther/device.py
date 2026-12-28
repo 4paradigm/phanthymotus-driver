@@ -1627,7 +1627,8 @@ class PantherDevice:
                     try:
                         handle.cancel_goal_async()
                     except Exception as exc:
-                        print(f"[arm_control] cancel failed: {exc}", flush=True)
+                        card_label = active.get("card", "arm_control")
+                        print(f"[{card_label}] cancel failed: {exc}", flush=True)
                     return {}
             results = {}
             for arm_side, handle in list(segment_handles.items()):
@@ -1672,14 +1673,16 @@ class PantherDevice:
             result["error"] = f"{type(exc).__name__}: {exc}"
             status = "cancelled" if active["stop"].is_set() else "error"
         finally:
-            try:
-                if switched:
+            if switched:
+                try:
                     self._switch_controllers_exact(restore_activate, restore_deactivate)
-                result["controllers_restored"] = True
-            except Exception as exc:
+                    result["controllers_restored"] = True
+                except Exception as exc:
+                    result["controllers_restored"] = False
+                    result["restore_error"] = f"{type(exc).__name__}: {exc}"
+                    status = "error"
+            else:
                 result["controllers_restored"] = False
-                result["restore_error"] = f"{type(exc).__name__}: {exc}"
-                status = "error"
             with self._arm_lock:
                 if self._arm_active is active:
                     self._arm_active = None
@@ -1861,14 +1864,16 @@ class PantherDevice:
             result["error"] = f"{type(exc).__name__}: {exc}"
             status = "cancelled" if active["stop"].is_set() else "error"
         finally:
-            try:
-                if switched:
+            if switched:
+                try:
                     self._switch_controllers_exact(restore_activate, restore_deactivate)
-                result["controllers_restored"] = True
-            except Exception as exc:
+                    result["controllers_restored"] = True
+                except Exception as exc:
+                    result["controllers_restored"] = False
+                    result["restore_error"] = f"{type(exc).__name__}: {exc}"
+                    status = "error"
+            else:
                 result["controllers_restored"] = False
-                result["restore_error"] = f"{type(exc).__name__}: {exc}"
-                status = "error"
             with self._arm_lock:
                 if self._arm_active is active:
                     self._arm_active = None
@@ -1890,15 +1895,23 @@ class PantherDevice:
             handles = list(active["handles"].values())
             thread = active.get("thread")
             action_id = active["action_id"]
+            card_label = active.get("card", "arm_control")
         for handle in handles:
             try:
                 handle.cancel_goal_async()
             except Exception as exc:
-                print(f"[arm_control] cancel failed: {exc}", flush=True)
+                print(f"[{card_label}] cancel failed: {exc}", flush=True)
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=wait_s)
-        return {"state": "idle" if not thread or not thread.is_alive() else "stopping",
-                "stopped": True, "reason": reason, "action_id": action_id}
+        response = {
+            "state": "idle" if not thread or not thread.is_alive() else "stopping",
+            "stopped": True,
+            "reason": reason,
+            "action_id": action_id,
+        }
+        if card_label == "arm_gesture":
+            response["note"] = "arm stopped in place; call reset to return arms to home"
+        return response
 
     def arm_joint_positions(self, *, max_age_s: float = 2.0) -> list[float] | None:
         joint_msg, received = self._get("joints")
