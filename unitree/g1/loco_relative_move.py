@@ -1,9 +1,7 @@
 """Closed-loop relative pose movement through a direct, no-reply SDK client."""
 import math
 import json
-import os
 from pathlib import Path
-from collections import deque
 import threading
 import time
 from uuid import uuid4

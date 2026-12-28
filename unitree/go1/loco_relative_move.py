@@ -698,6 +698,10 @@ class LocoRelativeMovePlugin:
             return self._cancel_and_stop()
 
     def _cancel_and_stop(self, *, peer_stop_acknowledged_at: float | None = None) -> dict:
+        # Signal cancellation immediately without waiting for an in-flight RPC holding command_lock.
+        active_job = self.active
+        if active_job is not None:
+            active_job["cancel"].set()
         with self.command_lock:
             job = self.active
             if job is not None:

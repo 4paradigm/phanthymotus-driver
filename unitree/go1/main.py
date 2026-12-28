@@ -279,10 +279,15 @@ class Go1Bundle:
 
     def action_response_sent(self, action_id):
         """Tell asynchronous cards their action_id is now visible to the MCP caller."""
+        if not action_id:
+            return
         for p in self._plugins:
             cb = getattr(p, "response_sent", None)
             if cb is not None:
-                cb(action_id)
+                try:
+                    cb(action_id)
+                except Exception as e:
+                    print(f"[bundle] response_sent({action_id}) failed: {e}", flush=True)
 
 
 _bundle = None

@@ -190,6 +190,7 @@ class Go1HighSdkClient:
         self._snapshot: dict = {}
         self._snapshot_received_at = 0.0
         self._recv_seq = 0
+        self._reconnect_fail_logged = False
         # 控制目标（move()/stop_move() 写，_loop 读并合成 HighCmd）；None=只发 idle 心跳。
         self._move_cmd = None       # (vx, vy, vyaw, gait) 或 None
         self._move_deadline = 0.0   # monotonic 截止；过期即回 idle
@@ -226,11 +227,14 @@ class Go1HighSdkClient:
         self._udp = None
         try:
             self._open_udp()
+            self._reconnect_fail_logged = False
             print(f"[Go1HighSdk] UDP reconnected → {self._target_ip}:{self._target_port}", flush=True)
             return True
         except Exception as e:  # noqa: BLE001
             self._udp = None
-            print(f"[Go1HighSdk] UDP reconnect failed: {e}", flush=True)
+            if not self._reconnect_fail_logged:
+                self._reconnect_fail_logged = True
+                print(f"[Go1HighSdk] UDP reconnect failed: {e}", flush=True)
             return False
 
     def _init_sdk(self) -> None:
