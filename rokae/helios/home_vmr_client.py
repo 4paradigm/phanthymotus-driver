@@ -191,7 +191,7 @@ class VmrClient:
                     and self._ready and not self._error):
                 return
             if not self.installed:
-                raise VmrUnavailable(f"VMR runtime is not installed under {self.python.parents[1]}")
+                raise VmrUnavailable(f"VMR runtime is not installed under {self.python.parents[2]}")
             self._ready = False
             self._error = None
             self._responses.clear()

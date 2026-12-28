@@ -171,7 +171,8 @@ _VSLOT_OPTS = (
     "push_min_m", "push_max_m", "push_speed", "blind_max_m",
 )
 # Options used by _charge_async only (not passed to _vslot_dock).
-_CHARGE_OPTS = ("charge_on_miss", "charge_task_when_docked", "nav_standoff")
+_CHARGE_OPTS = ("charge_on_miss", "charge_task_when_docked", "nav_standoff",
+                "dock_here_wait_s")
 _VSLOT_BOOL = ("align", "pre_align", "require_vision", "decouple")
 _VSLOT_STR = ("align_mode",)
 
@@ -1299,7 +1300,11 @@ class Worker:
                         seat_overtravel_m=seat_overtravel_m, push_min_m=push_min_m,
                         push_max_m=push_max_m, push_speed=push_speed, tick=tick)
                     if push in ("cancelled", "timeout", "speed_command_rejected"):
+                        # Seated (charge_arrive) but the contacts were not
+                        # pressed home: do not report a clean dock.
                         outcome, fatal = push, True
+                        if push == "speed_command_rejected":
+                            docked = False
 
                 history.append({"attempt": attempts, "outcome": outcome,
                                 "s": round(track["s"], 3)})
@@ -1782,12 +1787,40 @@ class Worker:
             await asyncio.sleep(tick)
 
     async def _wait_dock_visible(self, job, timeout):
+        """Wait for a usable dock fit; on failure return why it was not usable.
+
+        On the robot the rear camera delivers a validated V fit only every
+        ~0.3-1 s at dock_here range, the perception child restarts every
+        ~3.7 s to flush the SDK queue, and the fused track needs 3 agreeing
+        frames: a 5 s window right after undock missed the dock in 5 of 7
+        dock_here calls (2026-12-28) while go_home, which waits through
+        alignment, docked.  The window now spans several restart cycles, and
+        the failure names what the perception reported.
+        """
         end = time.monotonic() + max(0.1, timeout)
+        seen = {}
         while time.monotonic() < end and not job["cancel"].is_set():
             if self._dock_vision_features() is not None:
-                return True
+                return None
+            raw = self._dock_vision_raw()
+            if raw is None:
+                why = "no perception output"
+            elif raw.get("error"):
+                why = str(raw["error"])
+            elif raw.get("stale"):
+                why = "no point cloud frames"
+            elif raw.get("reject"):
+                why = f"V block rejected ({raw['reject']})"
+            elif not raw.get("stable"):
+                why = "V block fit not stable"
+            else:
+                why = "fused track not confident"
+            seen[why] = seen.get(why, 0) + 1
             await asyncio.sleep(0.1)
-        return False
+        if not seen:
+            return "cancelled"
+        return ", ".join(f"{k} x{v}" for k, v in
+                         sorted(seen.items(), key=lambda kv: -kv[1])[:3])
 
     async def _charge_async(self, job_id, pose, timeout, approach=True,
                             avoidance=None, coarse_dock=True,
@@ -1820,10 +1853,15 @@ class Worker:
             elif dock_method == "vslot" and (dock_opts or {}).get("align"):
                 # dock_here: the base was put near the dock by hand.  Only
                 # proceed when the dock is actually recognised behind it.
-                if not await self._wait_dock_visible(job, min(5.0, timeout)):
+                wait_s = (dock_opts or {}).get("dock_here_wait_s", 15.0)
+                wait_s = float(wait_s) if _finite(wait_s) else 15.0
+                why = await self._wait_dock_visible(
+                    job, min(max(1.0, min(wait_s, 60.0)), timeout))
+                if why is not None and not job["cancel"].is_set():
                     raise RuntimeError(
-                        "dock not recognised behind the base; move it to ~0.3-0.6 m "
-                        "in front of the dock, rear facing it, and retry")
+                        "dock not recognised behind the base (" + why + "); place the "
+                        "base 0.3-0.9 m in front of the dock, rear facing it, keep the "
+                        "area behind it clear, and retry")
             if job["cancel"].is_set():
                 raise RuntimeError("charge task cancelled")
             coarse_budget = deadline - time.monotonic()

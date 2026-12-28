@@ -86,11 +86,12 @@ class DockStore:
         if name is not None:
             name = _text(name, "name")
         with self._lock:
+            selected = self._db.execute(
+                "SELECT name FROM selected WHERE map=?", (map_name,)
+            ).fetchone()
+            selected_name = selected["name"] if selected else None
             if name is None:
-                selected = self._db.execute(
-                    "SELECT name FROM selected WHERE map=?", (map_name,)
-                ).fetchone()
-                name = selected["name"] if selected else None
+                name = selected_name
             if name is None:
                 return None
             row = self._db.execute(
@@ -105,7 +106,7 @@ class DockStore:
             "y": row["y"],
             "theta": row["theta"],
             "created_at": row["created_at"],
-            "selected": name == self.selected_name(map_name),
+            "selected": name == selected_name,
         }
 
     def selected_name(self, map_name):

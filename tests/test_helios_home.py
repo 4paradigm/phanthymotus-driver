@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 import threading
 from types import SimpleNamespace
 
@@ -2120,6 +2121,24 @@ def test_push_in_stops_when_pressed_home():
     assert sim.min_x >= sim.seat_x - 1e-9
 
 
+def test_push_in_speed_rejection_is_not_reported_as_clean_dock():
+    sim = SpringSim(x=1.35, early=0.02, press=0.006)
+    w = _sim_worker(sim)
+    orig = w._vslot_push_in
+
+    async def rejecting(*a, **k):
+        await orig(*a, **k)
+        return "speed_command_rejected"
+
+    w._vslot_push_in = rejecting
+    job = {"cancel": threading.Event()}
+    r = asyncio.run(w._vslot_dock(job, 20.0, **dict(
+        _FAST, seat_overtravel_m=0.015, push_min_m=0.012, push_max_m=0.035,
+        push_speed=0.03, seat_apex_x=-0.75, vision_max_distance=1.5)))
+    assert r["docked"] is False
+    assert r["reason"] == "speed_command_rejected"
+
+
 def test_nav_step_reports_step_error_not_rebind():
     from rokae.helios.home_vmr_worker import Worker
 
@@ -2269,3 +2288,67 @@ def test_stop_racing_go_home_submit_cancels_accepted_task(home):
         plugin.dispatch("go_home", {"name": "main", "confirm_move": True, "timeout": 60})
     assert fake.cancelled == [fake.job.job_id]
     assert plugin._job is None
+
+
+def test_dock_here_waits_for_a_late_fit_and_names_the_reason():
+    """On the robot the first usable fit arrives seconds after undock; a fit
+    that appears inside the window is used, and a miss says why."""
+    from rokae.helios.home_vmr_worker import Worker
+    import time as _t
+    w = object.__new__(Worker)
+    t0 = _t.monotonic()
+    w._dock_vision_features = lambda: ({"apex_x": -1.0, "apex_y": 0.0, "bis": 92.0}
+                                       if _t.monotonic() - t0 > 0.6 else None)
+    w._dock_vision_raw = lambda: {"stable": False, "stale": False}
+    job = {"cancel": threading.Event()}
+    assert asyncio.run(w._wait_dock_visible(job, 2.0)) is None
+    w._dock_vision_features = lambda: None
+    why = asyncio.run(w._wait_dock_visible(job, 0.3))
+    assert "not stable" in why
+
+
+def test_dock_here_wait_is_configurable_and_passed_to_the_worker(home):
+    plugin, fake, _, _ = home
+    assert plugin.dock_opts["dock_here_wait_s"] == 15.0
+    from rokae.helios.home_vmr_worker import _CHARGE_OPTS
+    assert "dock_here_wait_s" in _CHARGE_OPTS
+
+
+def test_chassis_probe_refuses_when_the_home_card_cannot_be_queried(monkeypatch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "probe", Path(__file__).parents[1] / "scripts/rokae_helios_chassis_probe.py")
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    monkeypatch.setenv("HELIOS_MCP_URL", "http://127.0.0.1:9/mcp")
+    assert "cannot query" in probe._active_job()
+    assert "15747" in Path(spec.origin).read_text()
+    assert probe._task_error({"err_code": 0, "data": {"result": 0}}, "x") is None
+    assert probe._task_error(False, "x") == "x rejected"
+
+
+def test_info_is_a_short_blurb_not_the_schema(home):
+    plugin, _, _, _ = home
+    info = plugin.dispatch("info", {})
+    assert info["name"] == "home" and "confirm_move" in info["safety"]
+    assert "inputSchema" not in info
+    assert plugin.dispatch("home", {}) is None
+
+
+def test_store_get_reports_selection_from_one_read(tmp_path):
+    store = DockStore(tmp_path / "docks.db")
+    store.open()
+    try:
+        store.upsert("m", "a", 1, 2, 0.1)
+        store.upsert("m", "b", 3, 4, 0.2)
+        assert store.get("m")["name"] == "b" and store.get("m")["selected"] is True
+        assert store.get("m", "a")["selected"] is False
+    finally:
+        store.close()
+
+
+def test_missing_runtime_names_the_mount():
+    from rokae.helios.home_vmr_client import VmrClient, VmrUnavailable
+    client = VmrClient({"vmr_runtime": "/nonexistent/vmr-runtime"})
+    with pytest.raises(VmrUnavailable, match=r"under /nonexistent/vmr-runtime$"):
+        client.start()

@@ -74,11 +74,25 @@ def _wrap(a):
 
 
 def _task_error(result, label):
+    """SDK task result -> error string or None (standalone: no driver import)."""
+    if result is None or result is True:
+        return None
+    if result is False:
+        return f"{label} rejected"
+    get = result.get if isinstance(result, dict) else (lambda k: getattr(result, k, None))
     try:
-        from rokae.helios.home_vmr_worker import _task_error as impl
-        return impl(result, label)
-    except Exception:
-        return None if result in (True, 0, None) else f"{label}: {result!r}"
+        code = int(get("err_code") or 0)
+    except (TypeError, ValueError):
+        code = -1
+    if code != 0:
+        return f"{label} failed: err_code={code} {get('err_message') or ''}".strip()
+    data = get("data")
+    plain = get("result") if data is None else (
+        data.get("result") if isinstance(data, dict) else getattr(data, "result", None))
+    try:
+        return None if plain is None or int(plain) == 0 else f"{label} failed: result={plain}"
+    except (TypeError, ValueError):
+        return f"{label} failed: result={plain!r}"
 
 
 class Poses:
@@ -112,20 +126,24 @@ def _vision(path):
 
 
 def _active_job():
-    """Best-effort: refuse to run while the home card has a motion job."""
+    """Ask the Helios driver whether the home card has a motion job.
+
+    Fails closed: if the card cannot be queried this returns an error string,
+    so the probe never binds base speed control next to a running dock.
+    """
+    url = os.environ.get("HELIOS_MCP_URL", "http://127.0.0.1:15747/mcp")
     try:
         import urllib.request
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                            "params": {"name": "home",
                                       "arguments": {"action": "status"}}}).encode()
-        req = urllib.request.Request("http://127.0.0.1:15753/mcp", body,
-                                     {"Content-Type": "application/json"})
+        req = urllib.request.Request(url, body, {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=8) as resp:
             out = json.load(resp)
         status = json.loads(out["result"]["content"][0]["text"])
-        return bool(status.get("active_job"))
-    except Exception:
-        return None
+    except Exception as exc:
+        return f"cannot query the home card at {url}: {exc}"
+    return "the home card has an active job" if status.get("active_job") else None
 
 
 def _in_frame(p0, p):
@@ -326,7 +344,7 @@ def main():
         return 1
     busy = _active_job()
     if busy:
-        print("home card has an active job; cancel it first.")
+        print(f"Refusing to move the base: {busy}. Cancel the job or set HELIOS_MCP_URL.")
         return 1
     try:
         return asyncio.run(run(args))

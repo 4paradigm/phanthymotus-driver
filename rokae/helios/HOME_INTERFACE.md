@@ -10,7 +10,7 @@ management and VMR auto-charging.
 - `register_dock`: save the current localized pose as a charging point and select it
 - `set_dock` / `delete_dock`: select or remove a charging point
 - `go_home`: navigate to the dock, recognise the V block, align, reverse in and confirm charging
-- `dock_here`: same final dock without navigation, for a base placed 0.3–0.6 m in front of the dock (rear facing it)
+- `dock_here`: same final dock without navigation, for a base placed 0.3–0.9 m in front of the dock (rear facing it); waits up to `vslot_dock_here_wait_s` (15 s) for a usable V-block fit and names what the perception reported when none appears
 - `set_auto_redock`: enable/disable automatic re-dock after the base is pushed off a dock (opt-in)
 - `cancel`: cancel the active charge task
 - `set_dock_type`: select VMR `ChargeDockType` 0/1/2
@@ -97,9 +97,11 @@ the charge task.
 Every dock run is logged to `dock_trace_dir`
 (`/var/lib/helios-home/traces/dock-<time>.jsonl`, newest 40 kept); the action
 result names the file.  On-robot measurements behind the configuration are in
-[VALIDATION.md](VALIDATION.md).  `scripts/rokae_helios_chassis_probe.py`
+[HOME_VALIDATION.md](HOME_VALIDATION.md).  `scripts/rokae_helios_chassis_probe.py`
 measures the chassis response; it is a supervised development tool and is not
-part of the image.
+part of the image. It refuses to run unless the Helios driver
+(`HELIOS_MCP_URL`, default `http://127.0.0.1:15747/mcp`) confirms the home card
+has no active job.
 
 Perception timing: the SDK queues every rear cloud while the plain-Python fit
 runs at ~4 Hz; the perception process restarts its subscription when the queue

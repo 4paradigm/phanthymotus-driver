@@ -96,6 +96,7 @@ _DOCK_OPTS = {
     "diverge_grace_s": (float, 1.5),
     "charge_on_miss": (bool, False),
     "charge_task_when_docked": (bool, True),
+    "dock_here_wait_s": (float, 15.0),
     "push_min_m": (float, 0.012),
     "push_max_m": (float, 0.035),
     "push_speed": (float, 0.03, "vslot_push_speed_mps"),
@@ -174,7 +175,7 @@ class HomeCard:
                 "go_home": (["name", "timeout", "dock_type", "confirm_move"],
                             "导航到充电点，深度相机识别 V 型块对准后倒车入桩并确认充电"),
                 "dock_here": (["name", "timeout", "dock_type", "confirm_move"],
-                              "机器人已被放到桩前 0.3-0.6 米（尾部朝桩）时，不导航，直接识别对准入桩充电"),
+                              "机器人已被放到桩前 0.3-0.9 米（尾部朝桩）时，不导航，识别到桩后对准入桩充电（最多等 15 秒识别）"),
                 "set_auto_redock": (["enabled", "confirm_move"],
                                     "开关掉桩自动回充：成功充电后被推离桩且静止一段时间，自动重新回桩"),
                 "cancel": ([], "取消当前回桩充电任务"),
@@ -293,8 +294,14 @@ class HomeCard:
         return {"state": "idle"}
 
     def dispatch(self, action, args):
-        if action in ("info", "home"):
-            return self.get_tool()
+        if action == "info":
+            return {"name": "home", "type": "actuator",
+                    "purpose": "充电点管理与自动回桩充电：register_dock 保存充电点，"
+                               "go_home 导航回桩，dock_here 在桩前直接入桩，undock 退桩，"
+                               "status 只读查看定位、充电点和充电状态。",
+                    "safety": "go_home/dock_here/undock/relay/set_auto_redock 需要 "
+                              "confirm_move=true；一次只运行一个运动任务，可用 cancel 取消；"
+                              "同一时间只能有一张卡驱动底盘。"}
         if action == "status":
             return self._status()
         if action == "start":
