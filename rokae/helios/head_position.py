@@ -64,6 +64,7 @@ class HeadPositionSession(InexSession):
 
     rpc_send_timeout_s = 0.5
     rpc_reply_timeout_s = 1.5
+    halt_reply_may_omit_status = True  # release() confirms braking from fresh feedback.
 
     def __init__(self):
         super().__init__("head")
@@ -72,7 +73,8 @@ class HeadPositionSession(InexSession):
 
     async def acquire(self):
         await self.wait_feedback()
-        # The head PTP HMI session uses the lease field and hold heartbeat from PR #649.
+        # Use the PTP lease from PR #649. move() renews it with hold=True;
+        # the waypoint keepalive does not carry the hold flag.
         await self.acquire_lease("Motus Helios Head Position", lease="")
 
     async def limits(self):

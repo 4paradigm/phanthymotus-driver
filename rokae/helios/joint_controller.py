@@ -146,6 +146,7 @@ def missing_motion_artifacts():
 class InexSession:
     rpc_send_timeout_s = RPC_SEND_TIMEOUT_S
     rpc_reply_timeout_s = RPC_REPLY_TIMEOUT_S
+    halt_reply_may_omit_status = False
 
     def __init__(self, side):
         self.side = side
@@ -371,7 +372,7 @@ class InexSession:
             for field in ("status", "reject_reason", "error_code"):
                 if field in reply and _integer(reply[field], field) != 0:
                     raise InexRejected(f"iNex rejected {method}: {field}={reply[field]}", result=reply)
-            # Some head HMI replies omit status. Those callers verify the
+            # Some HMI replies omit status. Those callers verify the
             # motion result from feedback and still reject explicit errors.
             if not feedback_ack and not method.startswith("session/") and not ({"status", "error_code"} & reply.keys()):
                 fields = ", ".join(sorted(reply)[:12]) or "none"
@@ -564,7 +565,7 @@ class InexSession:
     async def halt(self, *, lease=True):
         if self.native is None:
             await self.rpc("robot/halt", {"part": self.part, "brake_level": 0}, lease=lease,
-                           feedback_ack=self.side == "head")
+                           feedback_ack=self.halt_reply_may_omit_status)
         else:
             await self._native_command("halt", (), lease=lease)
 

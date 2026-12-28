@@ -614,11 +614,22 @@ def test_lifecycle_stop_returns_idle_and_respects_an_expired_shutdown_deadline()
 
 
 def test_shutdown_stops_other_cards_and_awaits_head_completion(monkeypatch):
-    entered = threading.Event()
+    motion_started = threading.Event()
     sibling_stopped = threading.Event()
     delivery_started = threading.Event()
     allow_delivery = threading.Event()
     finished = Future()
+    socket = InexSocket(halt_reply={})
+    send_json = socket.send_json
+
+    async def track_start(request):
+        await send_json(request)
+        if request["method"] == "robot/start_movetojoint":
+            socket.active = 1
+            motion_started.set()
+
+    monkeypatch.setattr(socket, "send_json", track_start)
+    use_socket(monkeypatch, socket)
 
     async def completion(result):
         delivery_started.set()
@@ -627,30 +638,33 @@ def test_shutdown_stops_other_cards_and_awaits_head_completion(monkeypatch):
 
     card = HeliosHeadPosition(InexJointController(STATE_URL), motion_gate=threading.Lock(), completion=completion)
 
-    async def execute(target, cancel):
-        entered.set()
-        assert await asyncio.to_thread(cancel.wait, 2)
-        assert await asyncio.to_thread(sibling_stopped.wait, 2)
-        raise head_position.HeadCancelled("Head motion cancelled")
-
     def stop_sibling():
-        assert card.cancel.is_set()
+        assert not card.enabled
         sibling_stopped.set()
 
-    monkeypatch.setattr(card, "_execute", execute)
     bundle = DriverBundle([SimpleNamespace(stop=stop_sibling), card])
     card.start()
     reply = card.dispatch("move_pos", {"yaw": 8, "confirm_motion": True})
     card.response_sent(reply["action_id"])
-    assert entered.wait(2)
-    deadline = time.monotonic() + 2
     try:
+        assert motion_started.wait(2)
+        deadline = time.monotonic() + 2
         bundle.stop_all()
+        assert sibling_stopped.is_set()
         assert delivery_started.wait(2)
+        assert socket.active == 0
+        assert socket.owner is None
+        assert socket.commands[-4:] == [
+            ("robot/halt", {"part": 3, "brake_level": 0}),
+            ("session/heartbeat", {"hold": False}),
+            ("session/release", {}),
+            ("session/status", {}),
+        ]
         assert card.cancel is None
         assert not card.motion_gate.locked()
         assert not card.wait_for_shutdown(time.monotonic())
     finally:
+        card.stop()
         allow_delivery.set()
     assert card.wait_for_shutdown(deadline)
     assert finished.result(timeout=0)["state"] == "cancelled"
