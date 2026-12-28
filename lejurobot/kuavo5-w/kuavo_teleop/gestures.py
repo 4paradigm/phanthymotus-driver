@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+from itertools import islice
 
 from common.vendor_runtime import action_schema, tool
 from common.skill_workbench.service import ASSET_SCHEMA
@@ -26,6 +27,10 @@ class _GestureAdapter(KuavoTeachingAdapter):
 
 
 class _GestureWorkbench(KuavoTeachingWorkbench):
+    def __init__(self, adapter, directory, name):
+        super().__init__(adapter, directory, name)
+        self._catalogue_cache = ((), 0, False)
+
     def _read_asset(self, asset_id):
         asset, recording = super()._read_asset(asset_id)
         if asset.get('effect_confirmed') is not True or asset.get('trial', {}).get('status') != 'completed':
@@ -35,11 +40,12 @@ class _GestureWorkbench(KuavoTeachingWorkbench):
 
     def _execution_policy(self, args):
         # The gesture card always requires this execution's explicit consent.
-        return {'enabled': False, 'source': 'manual', 'supported': False}
+        return {'enabled': False, 'source': 'manual', 'binding_changed': False, 'supported': False}
 
     def _play(self, recording, args, purpose, draft_id=None):
-        # This card reads Player.status directly and has no authoring draft to
-        # observe. Keep one motion worker and its single ACP completion.
+        # Busy checks live in adapter.info()/playback_active(), which asks this
+        # card's playing(). info reads Player.status directly, so a draft
+        # observer and TeachingPlugin.pending/last_run are unnecessary here.
         result = self.adapter.play(recording['filename'], dict(args,
             _recording_sha256=recording['sha256'],
             _preview_scope=('gesture', args['asset_id'], recording['gesture_metadata'])))
@@ -47,45 +53,58 @@ class _GestureWorkbench(KuavoTeachingWorkbench):
         return result
 
     def catalogue(self):
-        """Read bounded labels only. Preview/run revalidate recording and model."""
-        gestures, rejected = [], 0
+        """Return a copy of the published snapshot without filesystem reads."""
+        gestures, rejected, truncated = self._catalogue_cache
+        return [dict(entry) for entry in gestures], rejected, truncated
+
+    def refresh_catalogue(self):
+        """Refresh bounded labels on start/list. Preview/play validate again."""
+        gestures, rejected, scanned, truncated = [], 0, 0, False
         try:
-            paths = self.directory.iterdir()
-            for index, path in enumerate(paths):
-                if index >= 1024 or len(gestures) >= 128:
-                    return gestures, rejected, True
-                if not re.fullmatch(r'[a-f0-9]{32}\.json', path.name):
-                    continue
-                try:
-                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                    with os.fdopen(fd, 'r', encoding='utf-8') as stream:
-                        info = os.fstat(stream.fileno())
-                        if not stat.S_ISREG(info.st_mode) or info.st_size > 32768:
-                            raise ValueError('invalid_teaching_asset')
-                        asset = json.load(stream)
-                    if (asset.get('schema') != ASSET_SCHEMA or asset.get('id') != path.stem
-                            or asset.get('adapter') != self.name or asset.get('effect_confirmed') is not True
-                            or asset.get('trial', {}).get('status') != 'completed'):
-                        raise ValueError('unverified_gesture')
-                    name = asset['metadata']['name']
-                    if not isinstance(name, str) or not name.strip() or len(name) > 128:
-                        raise ValueError('invalid_gesture_name')
-                    gestures.append({'gesture': path.stem, 'name': name,
-                                     'description': str(asset['metadata'].get('description', ''))[:1000],
-                                     'conditions': str(asset['metadata'].get('conditions', ''))[:1000],
-                                     'recording_validation': 'required_on_preview_and_play'})
-                except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError):
-                    rejected += 1
+            # scandir stays lazy even for a directory with many unrelated files.
+            with os.scandir(self.directory) as paths:
+                for path in islice(paths, 256):
+                    scanned += 1
+                    if not re.fullmatch(r'[a-f0-9]{32}\.json', path.name):
+                        continue
+                    try:
+                        fd = os.open(path.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                        with os.fdopen(fd, 'r', encoding='utf-8') as stream:
+                            info = os.fstat(stream.fileno())
+                            if not stat.S_ISREG(info.st_mode) or info.st_size > 32768:
+                                raise ValueError('invalid_teaching_asset')
+                            asset = json.load(stream)
+                        ident = path.name[:-5]
+                        if (asset.get('schema') != ASSET_SCHEMA or asset.get('id') != ident
+                                or asset.get('adapter') != self.name or asset.get('effect_confirmed') is not True
+                                or asset.get('trial', {}).get('status') != 'completed'):
+                            raise ValueError('unverified_gesture')
+                        name = asset['metadata']['name']
+                        if not isinstance(name, str) or not name.strip() or len(name) > 128:
+                            raise ValueError('invalid_gesture_name')
+                        gestures.append({'gesture': ident, 'name': name,
+                                         'description': str(asset['metadata'].get('description', ''))[:1000],
+                                         'conditions': str(asset['metadata'].get('conditions', ''))[:1000],
+                                         'recording_validation': 'required_on_preview_and_play'})
+                    except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError):
+                        rejected += 1
+                    if len(gestures) >= 128:
+                        truncated = True
+                        break
+                truncated = truncated or scanned == 256
         except FileNotFoundError:
             pass
         except OSError:
-            return [], rejected + 1, False
-        return sorted(gestures, key=lambda item: (item['name'], item['gesture'])), rejected, False
+            gestures, rejected = [], rejected + 1
+        # Atomic snapshot publication keeps tools/list independent of a refresh.
+        self._catalogue_cache = (tuple(sorted(gestures, key=lambda item: (item['name'], item['gesture']))),
+                                 rejected, truncated)
+        return self.catalogue()
 
 
 class ArmGesturePlugin:
     PREFIX = 'arm_gesture'
-    HINT = '在 kuavo5w_teaching 中录制或导入动作，完成本机试运行并确认效果后保存。新动作保存后刷新工具列表。'
+    HINT = '在 kuavo5w_teaching 中录制或导入动作，完成本机试运行并确认效果后保存。执行本卡 list 刷新目录，再刷新工具列表更新下拉菜单。'
     ACTIONS = {
         'start': ([], '启用动作卡'),
         'info': ([], '查看动作状态'),
@@ -98,15 +117,16 @@ class ArmGesturePlugin:
         'stop_move': ([], '请求全身软件暂停'),
     }
 
-    def __init__(self, bundle, teaching=None):
+    def __init__(self, bundle, *, control=None, recorder=None, skills_directory=None,
+                 asset_tool='kuavo5w_teaching'):
         self.bundle = bundle
         self.workbench = None
         self.adapter = None
-        if teaching is not None:
-            self.adapter = _GestureAdapter(bundle, teaching.recorder, teaching.adapter.control,
-                                           tool_name=self.PREFIX)
+        if recorder is not None and skills_directory is not None:
+            self.adapter = _GestureAdapter(bundle, recorder, control, tool_name=self.PREFIX)
             # Assets keep their original teaching namespace and validation.
-            self.workbench = _GestureWorkbench(self.adapter, teaching.workbench.directory, teaching.PREFIX)
+            self.workbench = _GestureWorkbench(self.adapter, skills_directory, asset_tool)
+            self.workbench.refresh_catalogue()
 
     def _catalogue(self):
         return self.workbench.catalogue() if self.workbench else ([], 0, False)
@@ -136,7 +156,7 @@ class ArmGesturePlugin:
             'gesture', 'preview_id', 'confirm', 'workspace_clear', 'take_control']
         schema.update({'x-resource': ['arm_l', 'arm_r'], 'x-is-dangerous': True,
                        'x-completion': {'actions': ['play'], 'timeout': COMPLETION_TIMEOUT},
-                       'x-hooks': {hook: {'action': 'stop_move'}
+                       'x-hooks': {hook: {'action': 'stop'}
                                    for hook in ('on_interrupt_motion', 'on_interrupt_all')},
                        'x-stop': {'pending_flags': {'busy': True, 'authority_released': False}}})
         return tool(self.PREFIX, 'actuator', '库瓦索 5-W 双臂预设动作，复用本机已试运行并保存的技能。' + self.HINT, schema)
@@ -144,6 +164,7 @@ class ArmGesturePlugin:
     def start(self):
         if self.workbench:
             self.workbench.start()
+            self.workbench.refresh_catalogue()
         return {'state': 'ready'}
 
     def stop(self):
@@ -167,18 +188,20 @@ class ArmGesturePlugin:
                 self.stop()
                 return result
             if action in ('info', 'list'):
+                if action == 'list' and self.workbench:
+                    self.workbench.refresh_catalogue()
                 choices, rejected, truncated = self._catalogue()
                 player = self.adapter.player.status() if self.adapter else {}
                 live = bool(self.adapter and self.adapter.control and self.adapter.control.motion_ready)
                 return {'state': 'running' if player.get('playing') else 'ready',
                         'gestures': choices, 'rejected_assets': rejected, 'catalogue_truncated': truncated,
                         'motion_available': live,
-                        'dependency_error': None if live else 'explicit_live_teleop_and_teaching_required',
+                        'dependency_error': None if live else 'explicit_live_teleop_and_saved_assets_required',
                         'busy': bool(player.get('playing')), 'playback': player, 'hint': self.HINT}
             if action not in ('preview', 'play'):
                 raise ValueError('unknown_arm_gesture_action')
             if self.workbench is None:
-                raise ValueError('kuavo5w_teaching_required')
+                raise ValueError('arm_gesture_dependencies_unavailable')
             if action == 'play' and any(args.get(key) is not True
                                        for key in ('confirm', 'workspace_clear', 'take_control')):
                 raise ValueError('explicit_gesture_confirmation_required')

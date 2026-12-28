@@ -110,6 +110,53 @@ class HeadGestureTests(unittest.TestCase):
         self.assertFalse(result['measured_convergence'])
         self.assertAlmostEqual(result['max_waypoint_error_deg'], 1.95)
 
+    def test_minimum_nod_with_five_degree_residual_uses_one_measured_center(self):
+        for residual in (-5., 5.):
+            with self.subTest(residual=residual):
+                self.callbacks.clear()
+                self.ros.published.clear()
+                self.follow_motion('nod', start=(0., residual),
+                    feedback=lambda yaw, pitch: (yaw, pitch + residual),
+                    cycles=1, nod_amplitude_deg=5)
+                result = self.callbacks[0][3]
+                self.assertTrue(result['approximate'])
+                self.assertAlmostEqual(result['max_waypoint_error_deg'], 5.)
+                self.assertAlmostEqual(result['max_relative_error_deg'], 0.)
+                self.assertAlmostEqual(result['center_measured_deg']['pitch'], -residual)
+                self.assertAlmostEqual(result['measured_deg']['pitch'], -residual)
+
+    def test_minimum_nod_preserves_five_degree_residual_on_held_axis(self):
+        self.follow_motion('nod', start=(5., 0.), feedback=lambda yaw, pitch: (5., pitch),
+                           cycles=1, nod_amplitude_deg=5)
+        self.assertAlmostEqual(self.callbacks[0][3]['max_relative_error_deg'], 0.)
+
+    def test_minimum_shake_and_scan_with_five_degree_yaw_residual(self):
+        for action, params in [('shake', {'shake_amplitude_deg': 5}),
+                               ('scan', {'scan_amplitude_deg': 5, 'scan_hold_s': .2})]:
+            with self.subTest(action=action):
+                self.callbacks.clear()
+                self.ros.published.clear()
+                self.follow_motion(action, start=(5., 0.), feedback=lambda yaw, pitch: (yaw + 5., pitch),
+                                   cycles=1, **params)
+                self.assertAlmostEqual(self.callbacks[0][3]['max_relative_error_deg'], 0.)
+                self.assertAlmostEqual(self.callbacks[0][3]['max_waypoint_error_deg'], 5.)
+
+    def test_return_cannot_accumulate_a_new_center_offset(self):
+        peaked = False
+
+        def drift(yaw, pitch):
+            nonlocal peaked
+            if pitch >= 5:
+                peaked = True
+            return yaw, pitch + (3. if peaked and pitch < 5. else 0.)
+
+        # 0 -> 5 -> 3 leaves the final residual below the absolute 5° cap,
+        # but fails to return within 2° of this action's measured origin.
+        self.follow_motion('nod', feedback=drift, expected='error',
+                           cycles=1, nod_amplitude_deg=5)
+        self.assertIn([0., 0.], self.targets())
+        self.assertIn('relative_error_deg=', self.callbacks[0][3]['reason'])
+
     def assert_stationary_nod_rejected(self, residual):
         # Fresh samples, but no movement. Initial centering may pass, then
         # either the peak or the return to centre must fail.
@@ -127,6 +174,9 @@ class HeadGestureTests(unittest.TestCase):
 
     def test_motionless_head_near_peak_cannot_complete_nod(self):
         self.assert_stationary_nod_rejected(4.)
+
+    def test_motionless_head_at_peak_cannot_complete_nod(self):
+        self.assert_stationary_nod_rejected(5.)
 
     def test_gesture_cannot_preempt_or_cancel_plain_head(self):
         plain = self.call('head', 'move_pos', yaw=4.)

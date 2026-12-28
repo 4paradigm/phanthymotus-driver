@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -23,7 +24,9 @@ class ArmGestureTests(unittest.TestCase):
         self.teaching, self.bundle = self.fixture.make(str(self.folder))
         # Keep saved assets isolated from the shared parent of temporary dirs.
         self.teaching.workbench.directory = self.folder / 'skills'
-        self.gesture = ArmGesturePlugin(self.bundle, self.teaching)
+        self.gesture = ArmGesturePlugin(
+            self.bundle, control=self.teaching.adapter.control, recorder=self.teaching.recorder,
+            skills_directory=self.teaching.workbench.directory, asset_tool=self.teaching.PREFIX)
         self.bundle.plugins.append(self.gesture)
         self.addCleanup(self.teaching.stop)
         self.addCleanup(self.gesture.stop)
@@ -75,11 +78,48 @@ class ArmGestureTests(unittest.TestCase):
         self.assertEqual(field['oneOf'], [{'const': ident, 'title': '挥手'}])
         self.assertEqual(schema['x-completion']['actions'], ['play'])
         self.assertEqual(schema['x-resource'], ['arm_l', 'arm_r'])
-        self.assertEqual(schema['x-hooks']['on_interrupt_motion']['action'], 'stop_move')
-        self.assertEqual(schema['x-hooks']['on_interrupt_all']['action'], 'stop_move')
+        self.assertEqual(schema['x-hooks']['on_interrupt_motion']['action'], 'stop')
+        self.assertEqual(schema['x-hooks']['on_interrupt_all']['action'], 'stop')
         self.assertIn('confirm', schema['x-action-params']['play']['required'])
         self.assertFalse(schema['properties']['confirm']['default'])
         self.assertEqual(self.bundle.ros1.published, [])
+
+    def test_tool_discovery_uses_cached_labels_and_list_refreshes_new_assets(self):
+        first = self.save('挥手')
+        self.call('list')
+        second = self.save('迎宾')
+        with patch('kuavo_teleop.gestures.os.scandir', side_effect=AssertionError('unexpected directory read')), \
+                patch('kuavo_teleop.gestures.os.open', side_effect=AssertionError('unexpected file read')):
+            for _ in range(3):
+                schema = self.gesture.get_tool()['inputSchema']
+                self.assertEqual(schema['properties']['gesture']['enum'], [first])
+                self.assertEqual([entry['gesture'] for entry in self.call('info')['gestures']], [first])
+        result = self.call('list')
+        self.assertEqual({entry['gesture'] for entry in result['gestures']}, {first, second})
+        self.assertEqual(set(self.gesture.get_tool()['inputSchema']['properties']['gesture']['enum']),
+                         {first, second})
+
+    def test_catalogue_refresh_caps_entries_and_returns_independent_snapshots(self):
+        original = self.save()
+        asset = json.loads(self.asset_path(original).read_text())
+        for value in range(140):
+            ident = f'{value:032x}'
+            asset['id'] = ident
+            self.asset_path(ident).write_text(json.dumps(asset))
+        result = self.call('list')
+        self.assertEqual(len(result['gestures']), 128)
+        self.assertTrue(result['catalogue_truncated'])
+        result['gestures'][0]['name'] = 'changed by caller'
+        self.assertNotEqual(self.call('info')['gestures'][0]['name'], 'changed by caller')
+
+    def test_catalogue_refresh_stops_after_256_directory_entries(self):
+        entries = iter([SimpleNamespace(name='unrelated')] * 300)
+        with patch('kuavo_teleop.gestures.os.scandir') as scan:
+            scan.return_value.__enter__.return_value = entries
+            result = self.call('list')
+        self.assertEqual(result['gestures'], [])
+        self.assertTrue(result['catalogue_truncated'])
+        self.assertEqual(sum(1 for _ in entries), 44)
 
     def test_unavailable_dependency_is_visible_and_cannot_execute(self):
         card = ArmGesturePlugin(self.bundle)
@@ -113,6 +153,7 @@ class ArmGestureTests(unittest.TestCase):
         preview = self.preview(ident)
         self.assertEqual(preview['gesture'], ident)
         self.assertTrue(preview['confirmation_required'])
+        self.assertFalse(preview['execution_policy']['binding_changed'])
         self.assertEqual(preview['execution_arguments']['gesture'], ident)
         self.assertFalse(preview['execution_arguments']['confirm'])
         for key in ('confirm', 'workspace_clear', 'take_control'):
@@ -244,7 +285,8 @@ class ArmGestureTests(unittest.TestCase):
             refused = self.teaching.adapter.control.dispatch('record_start', {})
             self.assertEqual(refused['state'], 'error', refused)
             self.assertEqual(len(self.bundle.ros1.published), before)
-            reply = self.call('cancel')
+            hook_action = self.gesture.get_tool()['inputSchema']['x-hooks']['on_interrupt_motion']['action']
+            reply = self.call(hook_action)
             self.assertEqual(reply['state'], 'idle', reply)
         player._thread.join(2.)
         self.assertFalse(self.gesture.playing())

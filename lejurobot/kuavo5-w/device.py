@@ -1253,6 +1253,12 @@ class HeadGesturePlugin(_KuavoPlugin):
                           'head_owner': owner[1] if owner else None,
                           'gesture': self._gesture if active else None,
                           'limits_deg': {name: [lo, hi] for name, lo, hi in HEAD_LIMITS_DEG},
+                          'gesture_validation': {
+                              'hardware_validated': False,
+                              'absolute_residual_limit_deg': gestures.RESIDUAL_LIMIT_DEG,
+                              'relative_error_fraction': gestures.RELATIVE_ERROR_FRACTION,
+                              'tracking_abort_deg': gestures.MAX_TRACKING_DEG,
+                              'settle_timeout_s': gestures.SETTLE_TIMEOUT},
                           'control_ownership': self.bundle.control_ownership()}
                 try:
                     (yaw, pitch), _, _ = self._sample()
@@ -1360,11 +1366,13 @@ class HeadGesturePlugin(_KuavoPlugin):
         return result if result.get('error') else {'state': 'idle'}
 
     def _run(self, aid, cancelled, generation, issued, action, speed, command, points):
-        worst = 0.
+        worst = relative_worst = 0.
+        center = command
         try:
             for index, (target, hold) in enumerate(points):
-                # Bound the stable-residual allowance by the motion size. Even
-                # the smallest gesture must actually leave centre and return.
+                # Compare every peak and return against the same measured
+                # centre. A static residual must not consume a small gesture's
+                # relative tolerance or turn an unchanged pose into a gesture.
                 amplitude = max(gestures.distance(command, gestures.HOME),
                                 gestures.distance(target, gestures.HOME))
                 for frame in gestures.segment(command, target, speed):
@@ -1383,26 +1391,29 @@ class HeadGesturePlugin(_KuavoPlugin):
                 # Check every peak. A final home reading alone is not evidence
                 # of movement. Scan dwell starts only after verified arrival.
                 final = index == len(points) - 1
-                # Initial centering (and reset) uses head.zero's stable-residual
-                # allowance. Scaling it by the tiny initial offset rejects a
-                # healthy static residual before the gesture can even begin.
                 centering = index == 0 and target == gestures.HOME
-                tolerance = 5. if centering else min(5., .4 * amplitude)
+                relative_tolerance = min(gestures.RESIDUAL_LIMIT_DEG,
+                                         gestures.RELATIVE_ERROR_FRACTION * amplitude)
                 result = self._settle(aid, cancelled, generation, stamp, target, hold,
-                                      tolerance, final)
+                    final, None if centering else center, relative_tolerance)
                 if result is None:
                     return
-                measured, error = result
+                measured, error, relative_error = result
+                if centering:
+                    center = measured
                 worst = max(worst, error)
+                relative_worst = max(relative_worst, relative_error)
             self.tracker.finish(self.CHANNEL, aid, self.PREFIX, 'completed', {
                 'gesture': action, 'completion_basis': 'measured_head_gesture',
                 'measured_convergence': worst <= 1., 'approximate': worst > 1.,
                 'max_waypoint_error_deg': round(worst, 4),
+                'max_relative_error_deg': round(relative_worst, 4),
+                'center_measured_deg': {'yaw': center[0], 'pitch': -center[1]},
                 'measured_deg': {'yaw': measured[0], 'pitch': -measured[1]}})
         except Exception as exc:
             self.bundle.pause(_safe_log(str(exc)), status='error', expected=(self.CHANNEL, aid))
 
-    def _settle(self, aid, cancelled, generation, stamp, target, hold, tolerance, final):
+    def _settle(self, aid, cancelled, generation, stamp, target, hold, final, center, relative_tolerance):
         sent = time.monotonic()
         exact, plateau = _StableFeedback(.3), _StableFeedback(1.)
         reached = None
@@ -1413,25 +1424,30 @@ class HeadGesturePlugin(_KuavoPlugin):
                 measured, captured, current = self._checked_pose(generation)
                 now = time.monotonic()
                 error = gestures.distance(measured, target)
+                relative_error = (0. if center is None else gestures.distance(
+                    tuple(value - origin for value, origin in zip(measured, center)), target))
+                relative_ok = center is None or relative_error <= relative_tolerance
                 if now - sent > gestures.SETTLE_TIMEOUT + hold:
                     raise TimeoutError(f'head gesture missed target {target}, measured_deg={measured}, '
-                                       f'error_deg={error:.2f}, tolerance_deg={max(1., tolerance):.2f}')
+                        f'error_deg={error:.2f}, relative_error_deg={relative_error:.2f}, '
+                        f'relative_tolerance_deg={relative_tolerance:.2f}')
                 if current <= stamp or captured < sent:
                     continue
                 stamp = current
-                if error > 1.:
+                if error > 1. or not relative_ok:
                     exact.reset()
-                if error > tolerance:
+                if error > gestures.RESIDUAL_LIMIT_DEG or not relative_ok:
                     plateau.reset()
-                close = error <= 1. and (not final or exact.update(measured, current / 1e9, now))
-                near = error <= tolerance and plateau.update(measured, current / 1e9, now)
+                close = relative_ok and error <= 1. and (not final or exact.update(measured, current / 1e9, now))
+                near = (relative_ok and error <= gestures.RESIDUAL_LIMIT_DEG
+                        and plateau.update(measured, current / 1e9, now))
                 if not (close or near):
                     reached = None
                     continue
                 if reached is None:
                     reached = (captured, now)
                 if min(captured - reached[0], now - reached[1]) >= hold:
-                    return measured, error
+                    return measured, error, relative_error
 
 
 class KuavoBundle:
@@ -1514,11 +1530,10 @@ class KuavoBundle:
         if not isinstance(teaching_config, dict) or type(teaching_config.get('enabled', False)) is not bool:
             raise ValueError('plugins.kuavo5w_teaching.enabled must be a YAML boolean')
         self._teaching_loaded = teaching_config.get('enabled', False)
-        teaching = None
         if self._teaching_loaded:
             from kuavo_teleop.teaching import KuavoTeachingPlugin
-            teaching = KuavoTeachingPlugin(teaching_config, namespace, ros2_node, bundle=self, control=teleop)
-            self.plugins.append(teaching)
+            self.plugins.append(KuavoTeachingPlugin(teaching_config, namespace, ros2_node,
+                                                   bundle=self, control=teleop))
         self.spatial = ControlledSpatialPlugin(self, config.get('controlled_spatial', {}))
         self.spatial_map = SpatialMap(ros2_node, namespace, self.spatial.archive,
                                       self.spatial.store, self.spatial.preview_pose_updates)
@@ -1562,7 +1577,10 @@ class KuavoBundle:
             self._enabled.discard('head_gesture')
         if 'arm' in self._enabled and arm_gesture_enabled:
             from kuavo_teleop.gestures import ArmGesturePlugin
-            self.plugins.append(ArmGesturePlugin(self, teaching))
+            recorder = self.teleop_recorder
+            self.plugins.append(ArmGesturePlugin(self, control=teleop, recorder=recorder,
+                skills_directory=recorder.directory.parent / 'skills' if recorder else None,
+                asset_tool='kuavo5w_teaching'))
             self._enabled.add('arm_gesture')
         else:
             self._enabled.discard('arm_gesture')

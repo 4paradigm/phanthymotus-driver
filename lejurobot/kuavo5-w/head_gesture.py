@@ -9,8 +9,15 @@ MOTIONS = ('nod', 'shake', 'scan', 'reset')
 PERIOD = .05
 HOME = (0., 0.)
 SETTLE_TIMEOUT = 2.5
-# Software abort threshold. Allow for the existing 5° static offset plus
-# 150 ms of tracking lag at 20°/s. Never enlarge a commanded angle to compensate.
+# Software policies, not measured hardware safety limits. Historical v63
+# absolute-position tests show direction-dependent residuals (see
+# ROBOT_INSPECTION.md, 2026-11-18/19), not a fixed 5 degree offset.
+# The residual cap comes from head.move_pos/zero. Tracking and settling budgets
+# remain uncalibrated on Kuavo. Never enlarge commands to compensate.
+RESIDUAL_LIMIT_DEG = 5.
+# Requiring relative error below half the amplitude makes the peak and return
+# acceptance regions disjoint. 0.4 is a software choice, not a measured ratio.
+RELATIVE_ERROR_FRACTION = .4
 MAX_TRACKING_DEG = 8.
 # Longest path: centre from 30 deg, then three 15 deg scans at 6 deg/s.
 # Cosine easing takes <=56 s, plus 6 s of holds and 8 x 2.5 s of settling.
