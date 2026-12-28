@@ -146,12 +146,13 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
-                        extra = {"odometry", "navigation"} if variant == "pro" else set()
+                        extra = {"odometry", "navigation", "body_spectrum"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
                         base = "/lynx_m20/lynx_m20"
                         topics = [call.args[1] for call in core.create_publisher.call_args_list]
+                        self.assertEqual(int(variant == "pro"), topics.count("/lynx_m20/body_spectrum/state"))
                         for name in ("lidar", "lidar_rear", "state", "imu"):
                             self.assertEqual(1, topics.count(f"{base}/{name}"), name)
                         self.assertEqual(1, topics.count("/lynx_m20/state/battery"))
