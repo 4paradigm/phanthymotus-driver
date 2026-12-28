@@ -373,6 +373,12 @@ def build_plugins(config, namespace, device):
         device._base_servo = servo
         plugins.append(servo)
 
+    if on("arm_servo"):
+        from arm_servo import ArmServoPlugin
+        arm_servo = ArmServoPlugin(device, enabled["arm_servo"], namespace)
+        device._arm_servo = arm_servo
+        plugins.append(arm_servo)
+
     if on("loco_relative_move"):
         from loco_relative_move import LocoRelativeMovePlugin
         relative_move = LocoRelativeMovePlugin(device, enabled["loco_relative_move"])
@@ -508,6 +514,11 @@ def build_plugins(config, namespace, device):
              "start": {"params": [], "description": "Check controller and feedback readiness"},
              "info": {"params": [], "description": "Read controller and feedback readiness"}}, ["hand_l", "hand_r"])
         plugins.append(ActuatorPlugin(device, "gripper", "Left/right Panther gripper position control", schema, device.gripper))
+    if on("eef_grasp"):
+        from eef_grasp import PantherEefGraspPlugin
+        eef_grasp = PantherEefGraspPlugin(device, enabled["eef_grasp"], namespace)
+        device._eef_grasp = eef_grasp
+        plugins.append(eef_grasp)
     if on("lifting"):
         schema = _action_schema(
             ["start", "info", "set_position", "home", "stop"],
@@ -657,4 +668,3 @@ def build_plugins(config, namespace, device):
             device.head_gesture,
         ))
     return plugins
-
