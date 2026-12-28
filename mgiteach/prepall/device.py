@@ -215,17 +215,22 @@ class ISWClient:
             or url.fragment
         ):
             raise ValueError("isw_url 必须是 ISW 的 HTTP(S) 主机地址和端口")
-        # Worst-case synchronous preflight before async dispatch (switch_workstation) is 3 reads.
+        # Synchronous HTTP budget (< 55 s, under Agent Core's 60 s cap):
+        # - async preflight worst case (switch_workstation) is 3 reads: 3 * timeout < 55 s
+        # - sync control worst case (load_deck/reset_deck) is 1 read + 1 sync control: timeout + sync_control_timeout < 55 s
+        # Background ACP async actions use control_timeout (capped at 300 s so prepall_deck barrier stays bounded).
         if not 0 < timeout <= 15:
             raise ValueError("timeout_s 必须大于 0 秒且不超过 15 秒（保障同步预检低于 Agent Core 60 秒超时）")
         ctrl_timeout = timeout if control_timeout is None else control_timeout
-        if not 0 < ctrl_timeout <= 600:
-            raise ValueError("control_timeout_s 必须大于 0 秒且不超过 600 秒")
+        if not 0 < ctrl_timeout <= 300:
+            raise ValueError("control_timeout_s 必须大于 0 秒且不超过 300 秒")
+        sync_ctrl_timeout = min(ctrl_timeout, 25.0)
+        if timeout * 3 >= 55 or timeout + sync_ctrl_timeout >= 55:
+            raise ValueError("同步超时预算须满足 3*timeout_s < 55 且 timeout_s + sync_control_timeout < 55")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.control_timeout = ctrl_timeout
-        # Synchronous write commands (e.g. load_deck, stop_all_device) stay strictly under Agent Core's 60 s HTTP cap.
-        self.sync_control_timeout = min(ctrl_timeout, 25.0)
+        self.sync_control_timeout = sync_ctrl_timeout
         # Bypass container http_proxy/https_proxy env vars when talking to LAN ISW.
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
@@ -383,15 +388,8 @@ class ISWDevice:
             raw_channels = args.get("channels")
             if raw_channels in (None, ""):
                 channels = [1, 2, 3, 4, 5, 6, 7, 8]
-            elif isinstance(raw_channels, str):
-                parts = [p.strip() for p in raw_channels.split(",") if p.strip()]
-                if not parts:
-                    raise ValueError("参数 channels 不能为空")
-                channels = [_require_int(p, "channels", minimum=0, maximum=8) for p in parts]
-            elif isinstance(raw_channels, list) and raw_channels:
-                channels = [_require_int(c, "channels[]", minimum=0, maximum=8) for c in raw_channels]
             else:
-                raise ValueError("参数 channels 必须为逗号分隔通道字符串或非空整数数组（0~8）")
+                channels = [int(c) for c in _normalize_channels(raw_channels).split(",")]
             return self.client.request("LhsInstrument/GetChanelTemp", method="POST", body={"Chanels": channels})
         if action == "temp_query":
             module = _require_str(args.get("temp_module") or args.get("module"), "temp_module")
@@ -1055,6 +1053,7 @@ class ISWDevice:
                     rb_key,
                     rb_expected,
                     transport_issue=None if confirmed_reply else "ambiguous_reply",
+                    reply=reply,
                 )
                 return rb_result
             if not confirmed_reply:
@@ -1172,10 +1171,8 @@ class PrepALLSimulator:
             raw_channels = args.get("channels")
             if raw_channels in (None, ""):
                 channels = [1, 2, 3, 4, 5, 6, 7, 8]
-            elif isinstance(raw_channels, str):
-                channels = [_require_int(p, "channels", minimum=0, maximum=8) for p in raw_channels.split(",") if p.strip()]
             else:
-                channels = [_require_int(c, "channels[]", minimum=0, maximum=8) for c in raw_channels]
+                channels = [int(c) for c in _normalize_channels(raw_channels).split(",")]
             return {"Temp": {str(c): 24.5 for c in channels}, "IsSuccess": True}
         if action == "temp_query":
             module = _require_str(args.get("temp_module") or args.get("module"), "temp_module")

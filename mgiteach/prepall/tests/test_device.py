@@ -157,7 +157,11 @@ class TestISWClientAndValidation(unittest.TestCase):
         with self.assertRaises(ValueError):
             device.ISWClient("http://192.168.1.10:10090", 5.0, control_timeout=0)
         with self.assertRaises(ValueError):
-            device.ISWClient("http://192.168.1.10:10090", 5.0, control_timeout=601)
+            device.ISWClient("http://192.168.1.10:10090", 5.0, control_timeout=301)
+        valid = device.ISWClient("http://192.168.1.10:10090", 15.0, control_timeout=300.0)
+        self.assertEqual(valid.sync_control_timeout, 25.0)
+        self.assertLess(valid.timeout * 3, 55.0)
+        self.assertLess(valid.timeout + valid.sync_control_timeout, 55.0)
 
     def test_channel_and_labware_helpers(self):
         self.assertEqual(device._normalize_channels("1, 2, 8"), "1,2,8")
@@ -207,6 +211,11 @@ class TestISWSensorsAndReadonly(unittest.TestCase):
         self.assertEqual(dev.dispatch("module_telemetry", "heater_shaker_query", {"shaker_module": "HeatShaker1"})["resultValue"], 37.0)
         self.assertTrue(dev.dispatch("module_telemetry", "heater_shaker_running", {"shaker_module": "HeatShaker1"})["isRunning"])
         self.assertEqual(dev.dispatch("module_telemetry", "pcr_status", {"pcr_name": "PCR1"})["State"], "Idle")
+
+        # channel_temp reuses strict 1..8 non-duplicate channel validation.
+        for bad_channels in ("0", "1,1", "9", [0], [1, 1]):
+            with self.assertRaises(ValueError):
+                dev.dispatch("pipette_sensors", "channel_temp", {"channels": bad_channels})
 
         # Cross-sensor-card action calls are rejected.
         with self.assertRaises(ValueError):
@@ -263,6 +272,7 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
         self.assertEqual(action_id, reply["action_id"])
         self.assertEqual(status, "completed")
         self.assertEqual(result["state"], "confirmed")
+        self.assertEqual(result["response"]["isSuccess"], 1)
         self.assertEqual(tool_name, "device")
         self.assertFalse(dev.is_busy())
 
@@ -323,6 +333,7 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
         _, evt = run_async_action(dev, acp, "worktable", "switch_workstation", {"name": "Config2"})
         self.assertEqual(evt[1], "completed")
         self.assertEqual(evt[2]["state"], "confirmed")
+        self.assertTrue(evt[2]["response"]["isSuccess"])
         self.assertEqual(evt[2]["current_workstation"]["usedWorkstationName"], "Config2")
 
         res = dev.dispatch("worktable", "load_deck", {"deck_json": {"Labwares": []}})

@@ -45,7 +45,7 @@ Agent Core 默认注册地址为 `https://localhost:15678`，可通过 `AGENT_CO
 
 镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 120`）。由于 `deploy/service.yml` 由 Agent Core 通过 `docker compose` 拉起，部署时需在 **Agent Core 的运行环境或 compose `.env`** 中配置 `PREPALL_ISW_URL=http://<ISW_IP>:10090`（协议默认端口为 `10090`）。
 
-- `live_readonly` 模式下，6 张 `sensor` 卡的全部 22 项只读感知直连 ISW 生效；5 张 `actuator` 卡的所有写控制动作均 fail-closed 拒绝并返回当前模式提示。
+- `live_readonly` 模式下，全部 11 张卡均按 `driver.yaml` 注册（保持画布布局与资源中心清单一致）：6 张 `sensor` 卡的全部 22 项只读感知直连 ISW 生效；5 张 `actuator` 卡的所有写控制动作均 fail-closed 拒绝并返回当前模式提示，需显式设置 `PREPALL_MODE=live` 后启用。
 
 ## 外挂板实机部署（`live` 模式）
 
@@ -59,7 +59,7 @@ PREPALL_ISW_URL=http://<ISW_IP>:10090
 安全与异步机制：
 
 - **ACP 异步完成协议**：长耗时物理动作在完成参数校验与仪器状态预检后立即返回 `{"state": "running", "action_id": ...}`，由后台线程执行 ISW 请求并在 HTTP 响应写出后（通过 `common/vendor_runtime.py` 的 `response_sent` 钩子消除竞态）向 `$AGENT_CORE_URL/api/acp/complete` 上报 `completed` / `error`。
-- **超时与不重试**：`timeout_s`（默认 5 秒，上限 15 秒，确保同步预检 `< 45` 秒）和 `control_timeout_s`（默认 120 秒，上限 600 秒）当前均为待 P8 实机实测校准的初版估算值。状态变更请求若发生超时、连接复位或未明确返回 `isSuccess=true`，**绝不自动重试**，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout` / `control_transport_error` / `ambiguous_reply`）或 `confirmed`。
+- **超时与不重试**：`timeout_s`（默认 5 秒，上限 15 秒）与 `control_timeout_s`（默认 120 秒，上限 300 秒）当前均为待 P8 实机实测校准的初版估算值。代码中 `ISWClient` 强制校验同步预算 `3 * timeout_s < 55` 与 `timeout_s + min(control_timeout_s, 25) < 55`（低于 Agent Core 60 秒 HTTP 超时），长耗时动作走后台线程与 ACP `x-completion`（上限 `control_timeout_s + timeout_s + 30` 秒）。状态变更请求若发生超时、连接复位或未明确返回 `isSuccess=true`，**绝不自动重试**，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout` / `control_transport_error` / `ambiguous_reply`）或 `confirmed`，并在结果中保留 ISW 原始响应。
 - **急停与阻塞解除优先通道**：`stop_all_device`、`resolve_dialog`、`stop_scan`、`temp_stop`、`heater_shaker_stop`、`pcr_stop` 绕过互斥锁与空闲态门禁，`stop_all_device` 同时声明 `x-hooks.on_interrupt_motion` 以免受 Agent Core 屏障阻塞。
 - **网络隔离**：`ISWClient` 与 ACP 回调均显式使用 `ProxyHandler({})` 绕过容器代理环境变量，且禁止 HTTP 重定向、限制响应体不超过 4 MiB、对远端错误信息做 `unicode_escape` 转义和 200 字符截断。
 
