@@ -26,9 +26,7 @@ plugins:
   arm_gesture:
     enabled: true
   arm_control:
-    enabled: false
-    # To enable, also add { name: arm_control, type: actuator } to driver.yaml
-    # cards, right after arm_gesture.
+    enabled: true
     # Estimated margin for stationary joints reading slightly past a URDF
     # limit, not hardware-measured.
     hold_limit_tolerance_deg: 0.5

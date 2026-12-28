@@ -151,16 +151,13 @@ class ArmControlTests(unittest.TestCase):
     def test_schema_contract_english_only_and_symmetric_ranges(self):
         config = yaml.safe_load((self.root / 'config.yaml').read_text(encoding='utf-8'))
         manifest = yaml.safe_load((self.root / 'driver.yaml').read_text(encoding='utf-8'))
-        self.assertIn('arm_control', config['plugins'])
-        self.assertIs(False, config['plugins']['arm_control']['enabled'])
+        self.assertIs(True, config['plugins']['arm_control']['enabled'])
         self.assertIs(ArmControlPlugin.PRESETS, FactoryMotionPlugin.PRESETS)
-        self.assertNotIn('arm_control', [c['name'] for c in manifest['cards']])
-        self.assertNotIn('arm_control', [p.get_tool()['name'] for p in build_plugins(config, 'test', None)])
+        self.assertIn('arm_control', [c['name'] for c in manifest['cards']])
+        self.assertIn('arm_control', [p.get_tool()['name'] for p in build_plugins(config, 'test', None)])
 
-        enabled_cfg = copy.deepcopy(config)
-        enabled_cfg['plugins']['arm_control']['enabled'] = True
-        enabled_names = [p.get_tool()['name'] for p in build_plugins(enabled_cfg, 'test', None)]
-        self.assertIn('arm_control', enabled_names)
+        config['plugins']['arm_control']['enabled'] = False
+        self.assertNotIn('arm_control', [p.get_tool()['name'] for p in build_plugins(config, 'test', None)])
 
         card, _, _, _, _ = self._make_card()
         defn = card.get_tool()
