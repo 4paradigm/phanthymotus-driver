@@ -132,6 +132,10 @@ standalone `lights` card. See
 
 仅在 M20_MODEL_VARIANT=pro 下注册。保持 basic_server 可用，人工确认地图、定位、导航模式、站立状态和急停，独占控制端。先在隔离空场验证低速单点，确认停机手段后再测试多点。以下调用会实发移动指令。
 
+PM 画布默认选中 status。选 run_patrol，在 waypoints_json 粘贴航点数组（只填下例中方括号及其内容），核对地图坐标和路径后点击执行。画布保留 start 作为系统动作，不显示在下拉框中。暂停、继续和取消分别选 pause、resume、cancel 后执行。
+
+直接调用 MCP 时仍可用 start 和原生 waypoints 数组，例如：
+
 ```json
 {"action":"start","waypoints":[{"x":1,"y":0,"yaw":0,"point_type":0,"gait":"agile_flat","speed":1,"manner":0,"obs_mode":0,"nav_mode":1,"timeout":60},{"x":2,"y":0,"yaw":1.57,"speed":1}]}
 ```

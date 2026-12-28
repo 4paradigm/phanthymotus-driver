@@ -209,3 +209,25 @@ def test_handoff_with_delayed_push(card):
     card.tick()
     assert card.report["state"] == "running" and card.report["index"] == 1
     assert n.submit_patrol_goal.call_count == 2
+
+
+def test_canvas_run_patrol(card):
+    schema = card.get_tool()["inputSchema"]
+    visible = [a for a in schema["properties"]["action"]["enum"]
+               if a not in {"start", "stop", "info", "config"}]
+    assert "run_patrol" in visible and visible[0] == "status"
+    assert schema["x-action-params"]["run_patrol"]["params"] == ["waypoints_json"]
+    assert schema["properties"]["waypoints_json"]["type"] == "string"
+    card.dispatch("start", {})
+    assert not card.nodes.native.calls
+    result = card.dispatch("run_patrol", {"waypoints_json": '[{"x":1,"y":2,"yaw":0,"speed":1}]'})
+    assert result["state"] == "running"
+    assert card.nodes.native.submit_patrol_goal.call_count == 1
+    assert card.nodes.native.calls[0][2]["Speed"] == 1
+
+
+@pytest.mark.parametrize("raw", [None, "", "bad", "[]", "{}", '[{"x":1,"y":2,"yaw":0},{}]'])
+def test_invalid_canvas_route_never_moves(card, raw):
+    with pytest.raises(ValueError, match="waypoints_json"):
+        card.dispatch("run_patrol", {"waypoints_json": raw})
+    assert not card.nodes.native.calls

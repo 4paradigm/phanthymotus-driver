@@ -57,12 +57,21 @@ class PatrolTask:
         self.report = dict(state="idle", index=None, results=[], reason=None)
 
     def get_tool(self):
-        actions = {"start": (["waypoints"], "顺序执行航点，立即移动"),
-                   "pause": ([], "取消当前目标并保留进度"), "resume": ([], "重新下发当前点"),
-                   "cancel": ([], "终止巡检"), "status": ([], "读取任务状态")}
-        schema = action_schema(actions, {"waypoints": {"type": "array", "minItems": 1,
-            "items": {"type": "object", "required": ["x", "y", "yaw"],
-                      "additionalProperties": False, "properties": FIELDS}}})
+        # Canvas hides lifecycle actions and submits text inputs as strings.
+        actions = {
+            "status": ([], "读取任务状态"),
+            "run_patrol": (["waypoints_json"], "开始巡检，执行后立即移动"),
+            "pause": ([], "取消当前目标并保留进度"),
+            "resume": ([], "重新下发当前点"),
+            "cancel": ([], "终止巡检"),
+            "start": (["waypoints"], "通过 MCP 数组顺序执行航点"),
+        }
+        schema = action_schema(actions, {
+            "waypoints_json": {"type": "string", "description": "粘贴航点 JSON 数组，每点必填 x、y、yaw。执行后立即移动。"},
+            "waypoints": {"type": "array", "minItems": 1,
+                          "items": {"type": "object", "required": ["x", "y", "yaw"],
+                                    "additionalProperties": False, "properties": FIELDS}},
+        })
         return tool("patrol_task", "actuator", "M20 Pro 多点顺序巡检，坐标 m，偏航 rad，超时 s",
                     schema, topic_out=[{"topic": self.topic, "format": "data/json"}])
 
@@ -239,13 +248,24 @@ class PatrolTask:
                     self.finish("cancelled")
             elif action == "pause" and state == "running":
                 self.finish("paused")
-            elif (action == "start" and not self.active and state != "paused") or (
+            elif (action in ("run_patrol", "start") and not self.active and state != "paused") or (
                     action == "resume" and state == "paused"):
-                if action == "start":
-                    points = args.get("waypoints")
+                if action != "resume":
+                    field = "waypoints_json" if action == "run_patrol" else "waypoints"
+                    points = args.get(field)
+                    if action == "run_patrol":
+                        if not isinstance(points, str):
+                            raise ValueError("waypoints_json required")
+                        try:
+                            points = json.loads(points)
+                        except json.JSONDecodeError as exc:
+                            raise ValueError(f"invalid waypoints_json: {exc}") from exc
                     if not isinstance(points, list) or not points:
-                        raise ValueError("waypoints required")
-                    self.route = [waypoint(p) for p in points]
+                        raise ValueError(f"{field} requires a non-empty array")
+                    try:
+                        self.route = [waypoint(p) for p in points]
+                    except ValueError as exc:
+                        raise ValueError(f"{field}: {exc}") from exc
                     self.interrupt.clear()
                     self.report = dict(index=0, results=[dict(state="pending") for _ in points])
                 try:
