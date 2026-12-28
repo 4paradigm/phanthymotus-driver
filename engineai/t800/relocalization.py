@@ -143,18 +143,27 @@ def _refine(tree, scan, angle, centre):
 
 def register(points, scan, verification, cancelled, deadline):
     """Return map <- odom (metres, radians) only for one distinct, repeatable match."""
+    _check_budget(cancelled, deadline)
+    features = tuple(_features(p) for p in (points, scan, verification))
+    return _register_features(*features, cancelled, deadline)
+
+
+def _check_budget(cancelled, deadline):
+    if cancelled.is_set():
+        raise ValueError("relocalization cancelled (robot moved or stopped)")
+    if time.monotonic() >= deadline:
+        raise ValueError("relocalization timed out")
+
+
+def _register_features(target, first, second, cancelled, deadline):
+    """Inputs are deduplicated XY features, never re-project them as XYZ."""
     from scipy.spatial import cKDTree
 
     def check():
-        if cancelled.is_set():
-            raise ValueError("relocalization cancelled (robot moved or stopped)")
-        if time.monotonic() >= deadline:
-            raise ValueError("relocalization timed out")
+        _check_budget(cancelled, deadline)
 
     check()
-    target = _features(points)
     tree = cKDTree(target)
-    first, second = (_features(p) for p in (scan, verification))
     pivot = first.mean(axis=0)
     first = first[::math.ceil(len(first) / 1500)] - pivot
     second = second[::math.ceil(len(second) / 1500)] - pivot
@@ -190,7 +199,7 @@ def _register_worker(conn, points, scan, verification, timeout_s):
     from common import logsafe
     logsafe.install(check_fd=False)
     try:
-        result = register(
+        result = _register_features(
             points,
             scan,
             verification,
@@ -217,27 +226,24 @@ def _compact_worker_cloud(points, max_points):
     """Keep the deterministic feature grid while bounding spawn IPC memory."""
     xy = _features(points)
     step = max(1, math.ceil(len(xy) / max_points))
-    xy = xy[::step]
-    return np.column_stack((xy, np.zeros(len(xy), dtype=np.float32)))
+    return np.ascontiguousarray(xy[::step])
 
 
 def register_isolated(
     points, scan, verification, cancelled, deadline, *, subprocess_min_points=5_000
 ):
     """Run register() in a spawn subprocess for large clouds so ROS callbacks cannot starve it."""
-    if cancelled.is_set():
-        raise ValueError("relocalization cancelled (robot moved or stopped)")
-    if time.monotonic() >= deadline:
-        raise ValueError("relocalization timed out")
     if len(points) < subprocess_min_points:
         return register(points, scan, verification, cancelled, deadline)
 
-    # The child uses the same feature extraction, so send compact XYZ clouds
-    # instead of pickling the raw multi-million-point PCD and two live scans.
+    # Bound IPC without re-running height filtering or grid selection in the child.
+    _check_budget(cancelled, deadline)
     worker_points = _compact_worker_cloud(points, 100_000)
+    _check_budget(cancelled, deadline)
     worker_scan = _compact_worker_cloud(scan, 3_000)
     worker_verification = _compact_worker_cloud(verification, 3_000)
 
+    _check_budget(cancelled, deadline)
     ctx = multiprocessing.get_context("spawn")
     parent_conn, child_conn = ctx.Pipe(duplex=False)
     timeout_s = max(0.0, deadline - time.monotonic())
@@ -254,10 +260,7 @@ def register_isolated(
             if parent_conn.poll(0.05):
                 reply = parent_conn.recv()
                 break
-            if cancelled.is_set():
-                raise ValueError("relocalization cancelled (robot moved or stopped)")
-            if time.monotonic() >= deadline:
-                raise ValueError("relocalization timed out")
+            _check_budget(cancelled, deadline)
             if not proc.is_alive():
                 if parent_conn.poll(0.05):
                     reply = parent_conn.recv()
@@ -265,6 +268,8 @@ def register_isolated(
                 raise RuntimeError(
                     f"relocalization worker exited unexpectedly (code={proc.exitcode})"
                 )
+    except EOFError as exc:
+        raise RuntimeError("relocalization worker exited without a result") from exc
     finally:
         try:
             child_conn.close()
@@ -284,6 +289,7 @@ def register_isolated(
             else:
                 proc.join(timeout=1.0)
 
+    _check_budget(cancelled, deadline)
     if reply is None:
         raise RuntimeError("relocalization worker returned no result")
     if reply[0] == "ok":

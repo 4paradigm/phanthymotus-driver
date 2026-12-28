@@ -859,48 +859,36 @@ class RepeatingCommand:
         return self.snapshot()
 
     def _run(self, stop_event: threading.Event) -> None:
-        try:
-            while not stop_event.wait(self._period):
-                now = self._clock()
-                with self._publish_lock:
-                    with self._lock:
-                        owns_stream = (
-                            self._stop_event is stop_event
-                            and not stop_event.is_set()
-                        )
-                        deadline = self._deadline
-                        command = self._command
-                    if (
-                        not owns_stream
-                        or command is None
-                        or (deadline is not None and now >= deadline)
-                    ):
-                        break
-                    self._publisher(command)
-                    with self._lock:
-                        if self._stop_event is stop_event:
-                            self._last_publish_at = now
-                            self._publish_count += 1
-        except Exception as exc:
-            with self._lock:
-                if self._stop_event is stop_event:
-                    self._last_error = str(exc)
-        finally:
+        while not stop_event.wait(self._period):
+            # Decide expiry and finish under one lock. A retarget must either
+            # renew before this decision or start a new stream after the zero.
             with self._publish_lock:
                 with self._lock:
-                    owns_stream = self._stop_event is stop_event
-                if owns_stream:
-                    try:
-                        self._stop_publisher()
-                    except Exception as exc:
+                    if self._stop_event is not stop_event or stop_event.is_set():
+                        return
+                    deadline = self._deadline
+                    command = self._command
+                error = None
+                try:
+                    now = self._clock()
+                    if command is not None and (deadline is None or now < deadline):
+                        self._publisher(command)
                         with self._lock:
-                            if self._last_error is None:
-                                self._last_error = f"stop publish failed: {exc}"
-                    finally:
-                        with self._lock:
-                            if self._stop_event is stop_event:
-                                self._stop_event = None
-                                self._command = None
+                            self._last_publish_at = now
+                            self._publish_count += 1
+                        continue
+                except Exception as exc:
+                    error = str(exc)
+                try:
+                    self._stop_publisher()
+                except Exception as exc:
+                    error = error or f"stop publish failed: {exc}"
+                finally:
+                    with self._lock:
+                        self._last_error = error
+                        self._stop_event = None
+                        self._command = None
+                return
 
     def stop(self) -> bool:
         with self._lifecycle_lock:

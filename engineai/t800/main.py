@@ -121,6 +121,12 @@ class DualDomainROS2:
 
     @staticmethod
     def _is_invalid_handle(exc: BaseException) -> bool:
+        try:
+            from rclpy._rclpy_pybind11 import InvalidHandle
+        except ImportError:
+            pass  # Older rclpy builds and offline tests may lack the binding.
+        else:
+            return isinstance(exc, InvalidHandle)
         message = str(exc)
         return (
             type(exc).__name__ == "InvalidHandle"
@@ -186,6 +192,11 @@ class DualDomainROS2:
                     task["claimed"] = True
                     should_run = True
             if not should_run:
+                print(
+                    f"[ros2] {label} executor already claimed task, "
+                    f"completion unconfirmed after {timeout}s",
+                    flush=True,
+                )
                 return None
             print(
                 f"[ros2] {label} executor task timed out after {timeout}s; running inline",

@@ -3061,8 +3061,10 @@ class LocomotionPlugin:
             ownership_error = self._ownership_error_locked(owner)
             if ownership_error is not None:
                 return ownership_error
-            if self._navigation_owner is not None:
-                self._navigation_owner.set()
+            # A manual request conflicting with navigation returned above.
+            # Only a rejected step from the current owner cancels navigation.
+            if owner is not None:
+                owner.set()
             self._halt_locked()
         return {"error": error, "code": code}
 
@@ -7073,6 +7075,7 @@ class ControlledSpatialPlugin:
 
     # 以下控制增益与阈值均为保守初估值（未在 T800 真机标定）；
     # 平移与转向速度运行时始终受 loco.speed_limits() 二次夹紧。
+    _RELOCALIZE_TIMEOUT_S = 20
     _NAV_SPEED_MIN_M_S = 0.2              # 保守初估：用户可调速度下限（高于起步死区）
     _NAV_SPEED_MAX_M_S = 0.8              # 保守初估：用户可调速度上限（<= 默认 max_vx=2.0 的 40%）
     _NAV_K_LINEAR = 0.5                   # 保守初估 P 增益 (s^-1)：1m 误差给 0.5 m/s，待真机调优
@@ -7158,6 +7161,7 @@ class ControlledSpatialPlugin:
         self._odom_frames = None
         self._reloc_cancel = None
         self._reloc_origin = None
+        self._reloc_fault = None
         self._current_pose: dict | None = None
         self._point_chunks: list[np.ndarray] = []
         self._point_count = 0
@@ -7212,7 +7216,7 @@ class ControlledSpatialPlugin:
                 "untag_place": (["name"], "删除指定名称的位置标记"),
                 "list_tags": ([], "列出当前活动地图的所有标记，含相对机器人的距离和方位"),
                 "load_map": (["map_name"], "加载已有地图，导航前须执行 relocalize"),
-                "relocalize": ([], "保持静止，用 Odin2 实时点云在活动地图中全局重定位，无需初始位姿，返回地图位姿和匹配质量"),
+                "relocalize": ([], "保持静止，用 Odin2 实时点云在活动地图中全局重定位，无需初始位姿，立即返回 action_id，完成后通过 ACP 返回地图位姿和匹配质量"),
                 "navigate_to_tag": (["tag_name", "speed"], "导航到指定语义标记，异步执行，到达后经 ACP 回调完成"),
                 "navigate_to_pose": (["x", "y", "yaw", "speed"], "导航到活动地图坐标，异步执行，到达后经 ACP 回调完成"),
                 "stop_nav": ([], "取消当前导航或重定位"),
@@ -7239,8 +7243,8 @@ class ControlledSpatialPlugin:
             },
             "建图与导航动作",
             completion=(
-                ["navigate_to_tag", "navigate_to_pose"],
-                int(self._nav_timeout_s) + 15,
+                ["navigate_to_tag", "navigate_to_pose", "relocalize"],
+                max(math.ceil(self._nav_timeout_s), self._RELOCALIZE_TIMEOUT_S) + 15,
             ),
         )
         schema["x-resource"] = "base"
@@ -7300,7 +7304,8 @@ class ControlledSpatialPlugin:
         if action == "info":
             with self._nav_lock:
                 nav = {
-                    "state": "navigating" if self.nav_active() else "idle",
+                    "state": ("relocalizing" if self._reloc_cancel is not None else
+                              "navigating" if self.nav_active() else "idle"),
                     "target": self._nav_target,
                     "label": self._nav_label,
                     "last_navigation": self._last_navigation,
@@ -7689,6 +7694,7 @@ class ControlledSpatialPlugin:
         if self._active_map:
             self._map_from_odom = None
             if self._reloc_cancel is not None:
+                self._reloc_fault = reason
                 self._reloc_cancel.set()
 
     def _relocalize(self):
@@ -7705,32 +7711,82 @@ class ControlledSpatialPlugin:
                 return {"error": "locomotion is busy or needs a successful stop"}
             with self._lock:
                 self._map_from_odom = None
-                self._reloc_cancel = cancel
-                self._reloc_origin = self._current_pose
                 first_stamp = self._odom_stamp if self._pose_fresh_locked() else None
-
-        deadline = time.monotonic() + 20.
-        try:
+                if first_stamp is not None:
+                    self._reloc_cancel = cancel
+                    self._reloc_origin = self._current_pose
+                    self._reloc_fault = None
             if first_stamp is None:
-                return {"error": "no fresh odometry pose"}
-            points = read_pcd(record["pcd_path"])
-            pair = self._capture_scans(cancel, first_stamp, deadline)
-            transform, score, overlap = register_clouds(points, *pair, cancel, deadline)
-            with self._nav_lock, self._lock:
-                if (cancel.is_set() or time.monotonic() >= deadline or not self._pose_fresh_locked()
-                        or self._odom_stamp <= first_stamp):
-                    return {"error": "relocalization interrupted or odometry stale"}
-                self._map_from_odom = transform
-                return {"status": "relocalized", "map": name, "frame": "map",
-                        "pose": self._map_pose_locked(), "score": score, "overlap": overlap}
-        except (OSError, ValueError, KeyError, IndexError, RuntimeError) as exc:
-            return {"error": f"relocalization failed: {exc}", "map": name}
-        finally:
-            with self._nav_lock:
-                with self._lock:
-                    self._reloc_origin = self._reloc_cancel = None
                 if self._locomotion is not None:
                     self._locomotion.release_navigation(cancel)
+                return {"error": "no fresh odometry pose"}
+
+            action_id = f"t800_reloc_{uuid4().hex[:12]}"
+            deadline = time.monotonic() + self._RELOCALIZE_TIMEOUT_S
+            self._nav_action_id = action_id
+            try:
+                self._nav_thread = threading.Thread(
+                    target=self._relocalize_worker,
+                    args=(action_id, name, record, cancel, first_stamp, deadline),
+                    daemon=True, name="t800-relocalize",
+                )
+                self._nav_thread.start()
+            except RuntimeError as exc:
+                self._nav_thread = None
+                self._release_relocalization(cancel)
+                return {"error": f"cannot start relocalization: {exc}"}
+            return {"status": "relocalizing", "action_id": action_id, "map": name}
+
+    def _release_relocalization(self, cancel):
+        # Caller owns _nav_lock, including on thread start failure.
+        with self._lock:
+            self._reloc_origin = self._reloc_cancel = self._reloc_fault = None
+        self._nav_action_id = None
+        if self._locomotion is not None:
+            self._locomotion.release_navigation(cancel)
+
+    def _relocalize_worker(self, action_id, name, record, cancel, first_stamp, deadline):
+        error = None
+        try:
+            points = read_pcd(record["pcd_path"])
+            if cancel.is_set() or time.monotonic() >= deadline:
+                raise ValueError("relocalization cancelled or timed out")
+            pair = self._capture_scans(cancel, first_stamp, deadline)
+            transform, score, overlap = register_clouds(points, *pair, cancel, deadline)
+        except Exception as exc:
+            error = f"relocalization failed: {exc}"
+
+        # Serialize the final commit with stop_nav and odometry invalidation.
+        # No ROS subscription, file I/O or ACP transport runs under these locks.
+        status = "error"
+        result = {"map": name}
+        with self._nav_lock:
+            try:
+                with self._lock:
+                    if self._reloc_fault:
+                        result["error"] = self._reloc_fault
+                    elif cancel.is_set():
+                        status = "cancelled"
+                        result["reason"] = "relocalization cancelled"
+                    elif time.monotonic() >= deadline:
+                        result["error"] = "relocalization timed out"
+                    elif error:
+                        result["error"] = error
+                    elif not self._pose_fresh_locked() or self._odom_stamp <= first_stamp:
+                        result["error"] = "relocalization interrupted or odometry stale"
+                    else:
+                        pose = map_pose(self._current_pose, transform)
+                        self._map_from_odom = transform
+                        status = "completed"
+                        result.update(status="relocalized", frame="map", pose=pose,
+                                      score=score, overlap=overlap)
+            except Exception as exc:
+                status, result = "error", {"map": name, "error": str(exc)}
+            finally:
+                self._release_relocalization(cancel)
+        _notify_acp_completion(
+            "controlled_spatial", action_id, status, result, self._RELOCALIZE_TIMEOUT_S + 15,
+        )
 
     def _capture_scans(self, cancel, first_stamp, deadline):
         from sensor_msgs.msg import PointCloud2
@@ -8091,7 +8147,7 @@ class ControlledSpatialPlugin:
         with self._nav_lock:
             if self._reloc_cancel is not None:
                 self._reloc_cancel.set()
-                return {"state": "canceling"}
+                return {"state": "canceling", "action_id": self._nav_action_id}
             if not self.nav_active():
                 return {"state": "idle"}
             self._nav_cancel.set()
@@ -8235,6 +8291,7 @@ class ControlledSpatialPlugin:
                 math.hypot(position.x - origin["x"], position.y - origin["y"]) > .05
                 or abs(self._wrap_angle(yaw - origin["yaw"])) > .05
             ):
+                self._reloc_fault = "robot moved during relocalization"
                 self._reloc_cancel.set()
             self._odom_frames = frames
             self._odom_stamp = stamp

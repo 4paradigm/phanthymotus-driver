@@ -101,7 +101,21 @@ class SpatialTests(unittest.TestCase):
     def odom(self, stamp, x=1., frame="odom"):
         self.s._on_odometry(odometry_message(x=x, y=2., stamp=stamp, frame_id=frame))
 
-    def localize(self, scan=None):
+    def finish_relocalization(self, expected="completed"):
+        notify = NotifyRecorder()
+        with patch.object(device, "_notify_acp_completion", notify):
+            accepted = self.action("relocalize", {})
+            self.assertEqual(accepted.get("status"), "relocalizing", accepted)
+            self.assertTrue(notify.event.wait(24))
+            self.s._nav_thread.join(1)
+        self.assertEqual(len(notify.calls), 1)
+        tool, action_id, status, result, _ = notify.calls[0]
+        self.assertEqual((tool, action_id), ("controlled_spatial", accepted["action_id"]))
+        self.assertEqual(status, expected, result)
+        self.assertFalse(self.s.nav_active())
+        return result
+
+    def localize(self, scan=None, expected="completed"):
         if scan is None:
             scan = self.scan
         subscribe = self.s._node.create_subscription
@@ -126,7 +140,7 @@ class SpatialTests(unittest.TestCase):
 
         try:
             with patch.object(self.s._node, "create_subscription", emit):
-                result = self.action("relocalize", {})
+                result = self.finish_relocalization(expected)
         finally:
             done.set()
             if stream.is_alive():
@@ -169,7 +183,7 @@ class SpatialTests(unittest.TestCase):
 
     def test_failed_match_never_reuses_prior_alignment(self):
         self.s._map_from_odom = (2., 1., .5)
-        self.assertIn("insufficient", self.localize(self.scan[:5])["error"])
+        self.assertIn("insufficient", self.localize(self.scan[:5], "error")["error"])
         self.assertIn("error", self.action("get_pose", {}))
         self.assertFalse(self.loco.moves)
 
@@ -187,38 +201,75 @@ class SpatialTests(unittest.TestCase):
             sub = subscribe(*args)
             subscribed.set()
             return sub
-        results = []
-        with patch.object(self.s._node, "create_subscription", capture):
-            t = threading.Thread(target=lambda: results.append(self.action("relocalize", {})))
-            t.start()
+        notify = NotifyRecorder()
+        with patch.object(self.s._node, "create_subscription", capture), \
+                patch.object(device, "_notify_acp_completion", notify):
+            accepted = self.action("relocalize", {})
             self.assertTrue(subscribed.wait(2))
             self.assertIn("error", self.action("delete_map", {"map_name": "hall"}))
-            self.assertEqual(self.action("stop_nav", {})["state"], "canceling")
-            t.join(2)
-        self.assertIn("error", results[0])
+            self.assertEqual(self.action("stop_nav", {})["action_id"], accepted["action_id"])
+            self.assertTrue(notify.event.wait(2))
+        self.assertEqual(notify.statuses(accepted["action_id"]), ["cancelled"])
         self.assertEqual(len(self.s._node.subscriptions), 1)
         self.assertIsNone(self.s.pose_for_map("hall"))
 
     def test_relocalization_holds_navigation_activity_until_cancelled(self):
         started = threading.Event()
         release = threading.Event()
-        results = []
+        notify = NotifyRecorder()
 
         def capture(*args):
             started.set()
             release.wait(2)
             return self.scan, self.scan
 
-        with patch.object(self.s, "_capture_scans", side_effect=capture):
-            thread = threading.Thread(target=lambda: results.append(self.action("relocalize", {})))
-            thread.start()
+        with patch.object(self.s, "_capture_scans", side_effect=capture), \
+                patch.object(device, "_notify_acp_completion", notify):
+            accepted = self.action("relocalize", {})
             self.assertTrue(started.wait(2))
+            self.assertFalse(notify.event.is_set())
             self.assertTrue(self.s.nav_active())
-            self.assertEqual({"state": "canceling"}, self.action("stop_nav", {}))
+            self.assertIn("error", self.action("relocalize", {}))
+            self.assertEqual(self.action("info", {})["navigation"]["state"], "relocalizing")
+            self.assertEqual({"state": "canceling", "action_id": accepted["action_id"]},
+                             self.action("stop_nav", {}))
             release.set()
-            thread.join(2)
-        self.assertFalse(thread.is_alive())
-        self.assertIn("error", results[0])
+            self.assertTrue(notify.event.wait(2))
+        self.assertEqual(notify.statuses(), ["cancelled"])
+        self.assertFalse(self.s.nav_active())
+        self.assertIsNone(self.loco.owner)
+
+    def test_extra_pcd_field_invalidates_old_alignment_without_motion(self):
+        self.s._map_from_odom = (1., 0., .5)
+        path = Path(self.s._db.get_map("hall")["pcd_path"])
+        path.write_bytes(b"FIELDS x y z intensity\nSIZE 4 4 4 4\nTYPE F F F F\n"
+                         b"POINTS 1\nDATA ascii\n0 0 0 1\n")
+        result = self.finish_relocalization("error")
+        self.assertIn("XYZ PCD", result["error"])
+        self.assertIsNone(self.s.pose_for_map("hall"))
+        self.assertIsNone(self.loco.owner)
+        self.assertFalse(self.loco.moves)
+
+    def test_timeout_drops_result_and_acp_budget_covers_short_navigation(self):
+        self.s._nav_timeout_s = 1
+        completion = self.s.get_tool()["inputSchema"]["x-completion"]
+        self.assertEqual(completion["timeout"], 35)
+        self.s._RELOCALIZE_TIMEOUT_S = 0
+        self.assertIn("timed out", self.finish_relocalization("error")["error"])
+        self.assertIsNone(self.loco.owner)
+
+    def test_stale_odom_and_start_failure_reject_without_acp(self):
+        notify = NotifyRecorder()
+        with patch.object(device, "_notify_acp_completion", notify):
+            self.s._pose_ts -= 2
+            self.assertIn("error", self.action("relocalize", {}))
+            self.assertIsNone(self.loco.owner)
+            self.odom(10.1)
+            with patch.object(threading.Thread, "start", side_effect=RuntimeError("start failed")):
+                self.assertIn("start failed", self.action("relocalize", {})["error"])
+            self.assertIsNone(self.loco.owner)
+            self.assertFalse(self.s.nav_active())
+        self.assertFalse(notify.calls)
 
     def test_mapping_does_not_apply_odom_twice(self):
         self.action("start_mapping", {"map_name": "other"})
@@ -285,7 +336,7 @@ class SpatialTests(unittest.TestCase):
                 return (1., 2., 0.), .99, .99
             with patch.object(device, "register_clouds", side_effect=during_fit) as fit:
                 with patch.object(self.s, "_capture_scans", return_value=(self.scan, self.scan)):
-                    self.assertIn("error", self.action("relocalize", {}))
+                    self.finish_relocalization("cancelled" if fault == "interrupt" else "error")
                 fit.assert_called_once()
             self.assertIsNone(self.s.pose_for_map("hall"))
             self.assertIsNone(self.loco.owner)
@@ -342,7 +393,7 @@ class SpatialTests(unittest.TestCase):
         self.s._locomotion = loco
         loco.start()
         self.addCleanup(loco.stop)
-        self.assertIn("error", self.localize(self.scan[:5]))
+        self.assertIn("error", self.localize(self.scan[:5], "error"))
         self.assertFalse(loco._publisher.messages)
         owner = threading.Event()
         self.assertTrue(loco.claim_navigation(owner))

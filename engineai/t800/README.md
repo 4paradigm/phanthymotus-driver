@@ -329,10 +329,13 @@ tsched 延迟上限（见 `deploy/service.yml`）。
 
 ### controlled_spatial 建图、全局重定位与导航
 
-驱动镜像在 ROS 接口编译通过后安装重定位依赖。若在镜像外运行重定位或相关测试，
+驱动镜像在编译 ROS 接口前安装重定位依赖。若在镜像外运行重定位或相关测试，
 请在 `engineai/t800` 目录执行 `python3 -m pip install -r requirements.txt`。
 其中 `scipy==1.14.1` 用于全局匹配的 FFT、水平面距离变换和 cKDTree。
 纯 NumPy 近邻搜索会在展厅地图的百万级点云上退化为点数乘积复杂度，因此不作为运行时回退。
+固定基础镜像上的[历史构建](https://github.com/4paradigm/phanthymotus-driver/pull/925#issuecomment-8143727293)
+在未安装该依赖时无法导入 SciPy。CPython 3.10 的 manylinux aarch64 wheel 约 34 MiB，
+包内文件解压合计约 110 MiB，实际镜像增量须比较同一基线构建的镜像层。
 
 用 `start_mapping` 开始人工遥控建图，`tag_place` 记录地点，`stop_mapping` 保存
 XYZ 点云和标记。建图和重定位共用 Odin2 的 `cloud/slam` 和 `odometry`。
@@ -365,9 +368,12 @@ XYZ 点云和标记。建图和重定位共用 Odin2 的 `cloud/slam` 和 `odome
 
 1. 调用 `load_map(map_name="hall")` 切换到已保存的地图。返回 `localized: false`。
    仅在 `controlled_spatial_map` 选择预览地图不会切换导航地图。
-2. 保持机器人静止，调用 `relocalize`，无需原点、标记或初始朝向。动作同步返回，
-   不发送速度，不自动启动导航。可用 `stop_nav` 取消。
-3. 仅在 `status="relocalized"` 时使用返回的 `map`、`frame="map"`、`pose`、
+2. 保持机器人静止，调用 `relocalize`，无需初始位姿。受理后立即返回
+   `{"status":"relocalizing","action_id":"t800_reloc_…","map":"hall"}`。
+   无可用地图、里程计过期或底盘忙等准入失败直接返回 `error`，无需等待回调。
+   定位不发送速度，不自动启动导航。可用 `stop_nav` 取消。
+3. 下游按同一 `action_id` 等待 ACP 完成。仅当回调 `status="completed"` 且
+   `result.status="relocalized"` 时使用 `result` 中的 `map`、`frame="map"`、`pose`、
    `score` 和 `overlap`。平面位置 x、y 单位为米，yaw 为弧度。z、俯仰和横滚沿用
    里程计，不定位楼层。`get_pose`、`tag_place`、`list_tags`、地图预览和两种导航
    持续使用同一个平面变换。无活动地图时 `get_pose` 的 `frame` 为 `odom`。
@@ -382,13 +388,34 @@ XYZ 点云和标记。建图和重定位共用 Odin2 的 `cloud/slam` 和 `odome
 0.06，则拒绝歧义结果。这些值需真机标定。当前支持 T800 保存的 ASCII / binary
 XYZ PCD，最多 500 万点，单轴平面跨度不超过 150 m。
 
-采集等待上限 3 s，点云和里程计时间戳差不超过 150 ms，整次定位按 10 s 预算
+采集等待上限 3 s，点云和里程计时间戳差不超过 150 ms，整次定位按 20 s 预算
 检查超时。移动超过 5 cm 或转动超过 0.05 rad、数据中断、地图损坏或匹配不可靠时
-返回错误，不沿用旧变换。定位未完成时禁止按地图导航及写入标记。定位成功后靠
+通过 ACP 返回 `error`，主动取消返回 `cancelled`。两者均不沿用旧变换。
+定位未完成时禁止按地图导航及写入标记。定位成功后靠
 里程计跟踪，不持续做点云校正。里程计断流、坐标系变化或检测到突跳会使变换失效，
 正在执行的导航会退出并请求归零。无特征或重复的走廊可换到结构更独特的位置重试。
 
+#### 任务调度与权限
+
+`controlled_spatial` 和 `loco` 都占用 `base`，`speaker` 声明 `mouth`，让 Core
+能独立调度扬声器。此声明不涵盖单独的 `tts` 卡。重定位和两种导航共用
+`x-completion` 超时（两个预算中较长者加 15 s，默认 195 s）。
+`get_pose`、`list_tags`、`mapping_status`、`list_maps` 保留 actuator 权限，
+在 Core 等待底盘动作完成时这些查询也可能排队。请使用 ACP 结果驱动下游，
+避免依赖执行中的轮询。没有新增 viewer 权限。
+
+建图与定位临时订阅销毁由对应 ROS 域的执行线程调度，避免与 `spin_once` 争用句柄。
+状态、视觉、空间和扬声器订阅使用独立回调组，降低单路阻塞对其他数据流的影响。
+切换步态时校验新鲜的 `motion_state` 和精确固件状态名，恢复时允许重申原状态。
+状态过期会拒绝切换，需先排查数据源。
+
 #### 里程计闭环导航
+
+ActuCore 的 `navi` 输出 `motus.control/1`，其卡死检测依赖可选输入 `motus.odom/1`。
+当前 T800 缺少相应的
+里程计发布端与基于 `ControlSink` 的底盘接收端。此版本在驱动内使用本次会话的
+地图变换，复用唯一的 `loco` 速度出口、步态检查和看门狗。后续接通这两个接口、
+验证坐标系和中断行为后，才能把航点跟踪迁移到 ActuCore，避免双路控制。
 
 导航（`navigate_to_tag` / `navigate_to_pose`）复用 unitree/g1 的工具契约
 与 ACP 到达回调模式：动作立即返回 `action_id` 并异步执行，到达后经 ACP
@@ -409,12 +436,21 @@ Odin2 里程计闭环航点跟踪：导航线程按位姿误差（先原地转�
 `stop_nav` 直接请求归零，释放失败通过错误回执报告，软件回执不能证明物理停车。
 里程计必须有递增的有效时间戳（Odin2 重启导致时间戳回退时需重启驱动以重置单调水位）；单次里程计断流超过 `nav_pose_fresh_s`（默认 1.0s）会直接以 `error` 终止本次导航并归零速度流（fail-closed，不保留目标自动续跑）。重新启动驱动后须重新执行 `relocalize`。
 平移与转向速度运行时始终按 `loco.speed_limits()`（即 `control.max_vx` / `control.max_vyaw`）夹紧。
+`speed` 是调用方设置的速度上限，最小可选上限为 0.2 m/s。
+`nav_min_speed_m_s` 是接近目标时比例控制的前进速度下限，默认 0.15 m/s，
+仍受上述上限约束。转向和停车允许前进速度为零。
 
 默认控制增益与安全阈值依据（**以下均为初始值，尚未在 T800 真机标定**）：
 - 沿用 `unitree/g1` 契约初值：`navigation_timeout_s=180`、`nav_arrival_radius_m=0.30`、`nav_yaw_tolerance_rad=0.15`。
 - 沿用本驱动 `ros.source_timeout_sec` 基准：`nav_pose_fresh_s=1.0`（假设真机 Odin2 里程计发布频率显著高于 1Hz，须在真机实测确认）。
 - 保守估计初值（待真机标定）：`speed` 范围 `0.2–0.8 m/s`（默认 `0.5`，低于默认 `max_vx=2.0` 的 40%）、`nav_min_speed_m_s=0.15`、`nav_max_turn_rad_s=0.6`、P 增益 `_NAV_K_LINEAR=0.5` / `_NAV_K_YAW=1.0`、原地转向阈值 `0.5 rad`、失速超时 `nav_stall_timeout_s=5.0` 与进度阈值 `0.05 m/rad`（无避障场景下避免长时间顶撞）、刷新周期 `0.05s` 与看门狗租约 `0.5s`（上限 `3.0s`）。
 - 设计约束：连续 `2` 帧不同里程计时间戳观测达标（防单帧抖动/重放误报到达）。
+
+**合并前真机记录（待测）**。记录机器、镜像、地图、时间、动作 ID、日志及视频。
+核对 Odin2 频率、静止漂移、重定位与已知点偏差。仅在受控空场、现场安全员可接管时
+验证坐标与标记两种到达误差、连续步态、途中 `stop_nav` 和 `loco.stop_move` 的
+取消回调及实际停车。记录非 walk 拒绝、断流、失速与看门狗保护结果。
+离线测试、零速度指令和 ACP 回执均不能替代物理停车证据。
 
 ## PICO 双臂遥操
 

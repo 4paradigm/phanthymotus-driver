@@ -537,6 +537,45 @@ class RepeatingCommandTests(unittest.TestCase):
         self.assertFalse(stream.snapshot().active)
         self.assertEqual([True], stops)
 
+    def test_retarget_after_expiry_cannot_be_stopped_by_old_worker(self):
+        # Suspend the expiring worker just after it releases the publish lock.
+        released = threading.Event()
+        resume = threading.Event()
+        caller = threading.current_thread()
+        workers = []
+        packets = []
+        lock = threading.Lock()
+
+        class PauseOnce:
+            def __enter__(self):
+                lock.acquire()
+
+            def __exit__(self, *_):
+                lock.release()
+                worker = threading.current_thread()
+                if worker.name == "t800-command-stream" and not workers:
+                    workers.append(worker)
+                    released.set()
+                    resume.wait(2)
+
+        stream = RepeatingCommand(
+            lambda cmd: packets.append(cmd["value"]), lambda: packets.append(0),
+            rate_hz=100, clock=lambda: 0 if threading.current_thread() is caller else 1,
+        )
+        stream._publish_lock = PauseOnce()
+        try:
+            stream.start({"value": 1}, 1)
+            self.assertTrue(released.wait(1))
+            self.assertTrue(stream.retarget({"value": 2}, -1).active)
+            resume.set()
+            workers[0].join(1)
+            self.assertFalse(workers[0].is_alive())
+            self.assertTrue(stream.snapshot().active)
+            self.assertEqual(packets[:3], [1, 0, 2])
+        finally:
+            resume.set()
+            stream.stop()
+
     def test_retarget_publish_failure_stops_stream_fail_closed(self):
         stops = []
         calls = 0

@@ -156,7 +156,7 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         for action in ("navigate_to_tag", "navigate_to_pose", "stop_nav", "get_pose"):
             self.assertIn(action, enum)
         completion = schema["x-completion"]
-        self.assertEqual(["navigate_to_tag", "navigate_to_pose"], completion["actions"])
+        self.assertEqual(["navigate_to_tag", "navigate_to_pose", "relocalize"], completion["actions"])
         self.assertEqual(195, completion["timeout"])
         self.assertEqual("base", schema["x-resource"])
         self.assertEqual(

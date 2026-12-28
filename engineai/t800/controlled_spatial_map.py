@@ -478,7 +478,7 @@ class ControlledSpatialMapNode:
         has_cloud_points = bool(len(map_pts))
 
         if not has_cloud_points:
-            fallback_points = self._build_fallback_points(maps, active_map, pose, active_tags)
+            fallback_points = self._build_fallback_points(pose, active_tags)
             if point_source == "none":
                 point_source = "fallback"
             now = time.monotonic()
@@ -576,20 +576,11 @@ class ControlledSpatialMapNode:
     # ------------------------------------------------------------------
     def _build_fallback_points(
         self,
-        maps: list[dict],
-        active_map: str | None,
         pose: dict | None,
-        active_tags: list[dict] | None = None,
+        tags: list[dict],
     ) -> list[tuple]:
         """Ground cross + border skeleton so an empty map is still visible."""
         points: list[tuple] = []
-        tags = active_tags or []
-        if active_tags is None and active_map:
-            try:
-                tags = self._db.list_pois(active_map)
-            except Exception:
-                tags = []
-
         xs = [float(t["x"]) for t in tags if _is_finite(t.get("x"))]
         ys = [float(t["y"]) for t in tags if _is_finite(t.get("y"))]
         if pose:

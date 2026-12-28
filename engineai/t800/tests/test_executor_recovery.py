@@ -82,6 +82,14 @@ def _make_rclpy_module():
 
 
 class DualDomainROS2RecoveryTests(unittest.TestCase):
+    def test_native_invalid_handle_type_takes_priority_over_message(self):
+        binding = types.ModuleType("rclpy._rclpy_pybind11")
+        binding.InvalidHandle = InvalidHandle
+        with patch.dict(sys.modules, {binding.__name__: binding}):
+            check = t800_main.DualDomainROS2._is_invalid_handle
+            self.assertTrue(check(InvalidHandle("message changed")))
+            self.assertFalse(check(RuntimeError("unexpected Destroyable error")))
+
     def test_robot_executor_recovers_from_invalid_handle_and_keeps_spinning(self):
         raised = False
         resumed = threading.Event()
@@ -173,6 +181,27 @@ class DualDomainROS2RecoveryTests(unittest.TestCase):
                 ros2.shutdown()
 
         self.assertEqual(ros2.run_on_executor("robot", lambda: "after"), "after")
+
+    def test_claimed_executor_task_timeout_is_logged_without_replay(self):
+        executor = FakeSpinExecutor()
+        ros2 = _make_dual_domain_ros2(executor, FakeSpinExecutor())
+        release = threading.Event()
+        calls = []
+
+        def slow_task():
+            calls.append(threading.current_thread())
+            release.wait(timeout=2)
+
+        ros2.start_spin()
+        try:
+            with patch("builtins.print") as log:
+                ros2.run_on_executor("robot", slow_task, timeout=.25)
+                self.assertIn("completion unconfirmed", str(log.call_args_list))
+            self.assertEqual(calls, [ros2._threads_by_label["robot"]])
+        finally:
+            release.set()
+            with patch.dict(sys.modules, {"rclpy": _make_rclpy_module()}):
+                ros2.shutdown()
 
     def test_run_on_executor_timeout_executes_fn_at_most_once(self):
         entered = threading.Event()
