@@ -1,0 +1,162 @@
+"""Hand guiding of a Y1 arm that stays under position control.
+
+The arm is never let go of. While a hand pushes it, the joint targets move a
+little the way it is pushed; when the hand lets go they stay where they are.
+
+What the hand does is read from the joints themselves: the torque observer of
+the motion system says what each joint should need to hold the arm
+(`predicted_torque`), the joint states say what it does need (`effort`). A push
+towards positive angles takes load off the motor, so the push is
+-(effort - predicted), less what that is at rest. Measured on the left arm on
+2026-12-28 with the arm held: rest noise below 0.01 Nm, pushes 1 to 10 Nm, and
+about 0.1 Nm left after letting go. The left shoulder pitch followed a hand this
+way on the robot the same day, 3 degrees either way at 3 deg/s, lagging its
+target by about 0.08 s; the other joints have not been tried moving.
+
+This file only does the arithmetic. It talks to nothing, and whoever sends its
+targets must stop sending when `fault` is set.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+# Estimated, to be tuned on the robot. Order: shoulder pitch, roll, yaw, elbow
+# roll, yaw, wrist roll, pitch. The wrist did not respond in the measurement, as
+# it was not pushed; an infinite threshold holds a joint where it is.
+PUSH_NM = (1.2, 1.2, 0.5, 0.8, 0.4, math.inf, math.inf)
+# deg/s for each Nm beyond the threshold, towards positive and negative angles. Tuned after
+# an operator tried each joint alone at 6 deg/s on 2026-12-28: raising the arm outwards
+# (shoulder roll, negative) took twice the push of lowering it, and the two twisting joints,
+# where the hand has little leverage, felt heavy at 6 Nm and sat at top speed 9 tenths of the time.
+GAIN_UP = (2.5, 2.5, 4.0, 3.0, 4.0, 0.0, 0.0)
+GAIN_DOWN = (2.5, 3.5, 4.0, 3.0, 4.0, 0.0, 0.0)
+# deg/s. In simulation the twisting joints swing by 1 to 4 deg in a firm grip at gain 6, or at 4 with 15 deg/s.
+MAX_SPEED = (10.0, 10.0, 10.0, 10.0, 10.0, 0.0, 0.0)
+
+
+@dataclass(frozen=True)
+class Settings:
+    push_nm: tuple = PUSH_NM
+    gain_up: tuple = GAIN_UP
+    gain_down: tuple = GAIN_DOWN
+    max_speed: tuple = MAX_SPEED
+    accel: float = 60.0           # deg/s2, speeding up
+    decel: float = 150.0          # deg/s2, once the hand lets go
+    leash: float = 2.0            # deg a target may lead the measured joint; the factory refuses jumps of 5
+    max_lag: float = 3.5          # deg between target and joint before the arm counts as not following
+    limit_margin: float = 3.0     # deg kept from the joint limits
+    # A heavy hand is followed at top speed like any other. Pushes of up to 35 Nm were seen from an
+    # operator; holding still at 20 until below 3 left the elbow standing for 13 s of a 90 s trial.
+    # Only what is hardly a hand any more, a jam or a bad estimate, holds the arm.
+    hold_push_nm: float = 50.0
+    resume_push_nm: float = 20.0
+    max_gap_s: float = 0.1        # between joint readings
+    # The observer answers every 0.1 s but now and then stalls for over a second. Its last answer
+    # still serves while the arm has hardly moved since.
+    max_moved_since_prediction: float = 3.0   # deg
+    max_prediction_age_s: float = 2.0
+    # A firm grip turns the loop into a swing: on the robot the shoulder and elbow shook at 4 Hz
+    # while the forearm was being twisted. Each time a push reverses soon after it last did, that
+    # joint is made less responsive; it recovers once the pushes stop reversing.
+    reversal_nm: float = 0.8
+    reversal_s: float = 0.5
+    calm_factor: float = 0.5
+    calm_least: float = 0.05
+    calm_recovery_s: float = 3.0
+    rest_samples: int = 25
+    rest_spread_nm: float = 0.3   # the arm must be left alone while its rest is taken
+
+
+class ArmFollower:
+    """Targets for one arm. `limits` are (low, high) in degrees; `allowed(now, next)` vets each step."""
+
+    def __init__(self, limits, allowed=lambda now, then: True, settings=Settings()):
+        self.limits, self.allowed, self.set = limits, allowed, settings
+        self.count = len(limits)
+        self.rest, self.bias = [], None
+        self.target = None
+        self.speed = [0.0] * self.count
+        self.push = [0.0] * self.count
+        self.calm = [1.0] * self.count
+        self.side = [0] * self.count
+        self.turned = [-math.inf] * self.count
+        self.stamp = self.predicted_at = self.angles_then = None
+        self.blocked = self.waiting = self.overpushed = False
+        self.fault = None
+
+    def step(self, stamp, angles, effort, predicted, predicted_stamp):
+        """Take one joint reading; return the targets to send, or None while there is nothing to send."""
+        if self.fault:
+            return None
+        s = self.set
+        values = (stamp, predicted_stamp, *angles, *effort, *predicted)
+        if any(len(v) != self.count for v in (angles, effort, predicted)) or not all(map(math.isfinite, values)):
+            return self._stop('invalid_feedback')
+        if stamp == self.stamp:
+            # The bridge now and then delivers a frame twice. A stream of nothing else
+            # does not advance the stamp: the sender must time that by its own clock.
+            return list(self.target) if self.target else None
+        if self.stamp is not None and not 0 < stamp - self.stamp <= s.max_gap_s:
+            return self._stop('joint_feedback_gap')
+        age = abs(stamp - predicted_stamp)
+        if age > s.max_prediction_age_s:
+            return self._stop('torque_prediction_stale')
+        dt = 0.0 if self.stamp is None else stamp - self.stamp
+        self.stamp = stamp
+        load = [p - e for e, p in zip(effort, predicted)]
+        if self.bias is None:
+            return self._take_rest(load, angles)
+        self.push = [value - rest for value, rest in zip(load, self.bias)]
+        if any(abs(t - a) > s.max_lag for t, a in zip(self.target, angles)):
+            return self._stop('arm_does_not_follow')
+        hardest = max(map(abs, self.push))
+        self.overpushed = hardest > (s.resume_push_nm if self.overpushed else s.hold_push_nm)
+        if predicted_stamp != self.predicted_at:
+            self.predicted_at, self.angles_then = predicted_stamp, list(angles)
+        self.waiting = max(abs(a - b) for a, b in zip(angles, self.angles_then)) > s.max_moved_since_prediction
+        if self.waiting or self.overpushed:
+            self.speed = [0.0] * self.count
+            return list(self.target)
+        then = []
+        for i, push in enumerate(self.push):
+            self.calm[i] = min(1.0, self.calm[i] * math.exp(dt / s.calm_recovery_s))
+            side = (push > s.reversal_nm) - (push < -s.reversal_nm)
+            if side and side != self.side[i]:
+                if self.side[i] and stamp - self.turned[i] < s.reversal_s:
+                    self.calm[i] = max(s.calm_least, self.calm[i] * s.calm_factor)
+                self.side[i], self.turned[i] = side, stamp
+            over = max(0.0, abs(push) - s.push_nm[i])
+            wanted = math.copysign(min(s.max_speed[i], over * (s.gain_up if push > 0 else s.gain_down)[i] * self.calm[i]), push) if over else 0.0
+            speeding_up = abs(wanted) > abs(self.speed[i]) and wanted * self.speed[i] >= 0
+            change = (s.accel if speeding_up else s.decel) * dt
+            self.speed[i] += max(-change, min(change, wanted - self.speed[i]))
+            aim = self.target[i] + self.speed[i] * dt
+            if self.speed[i]:
+                aim = max(angles[i] - s.leash, min(angles[i] + s.leash, aim))
+                low, high = self.limits[i][0] + s.limit_margin, self.limits[i][1] - s.limit_margin
+                # Outside the margin the way back in stays open, the way out does not.
+                aim = max(min(low, self.target[i]), min(max(high, self.target[i]), aim))
+            then.append(aim)
+        self.blocked = then != self.target and not self.allowed(list(self.target), then)
+        if self.blocked:
+            self.speed = [0.0] * self.count
+        else:
+            self.target = then
+        return list(self.target)
+
+    def _take_rest(self, load, angles):
+        self.rest.append(load)
+        if len(self.rest) < self.set.rest_samples:
+            return None
+        columns = list(zip(*self.rest))
+        if any(max(c) - min(c) > self.set.rest_spread_nm for c in columns):
+            return self._stop('arm_not_at_rest')
+        self.bias = [sum(c) / len(c) for c in columns]
+        self.target = list(angles)
+        return list(self.target)
+
+    def _stop(self, reason):
+        self.fault = reason
+        self.speed = [0.0] * self.count
+        return None

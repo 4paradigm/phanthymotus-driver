@@ -6,11 +6,21 @@ RUN . /opt/ros/humble/setup.sh && colcon build --merge-install --install-base /o
 
 FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR=https://pypi.org/simple/
+# The base image's apt mirror resolves only inside the Tencent VPC, as phanthy/office says too.
+ARG UBUNTU_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports
+# ssh, ssh-keygen and ssh-keyscan, for the teach card to reach the motion board;
+# installed only when the base image does not have them yet.
+RUN set -eu; \
+    grep -RIl 'mirrors.tencentyun.com/ubuntu-ports' /etc/apt 2>/dev/null | \
+        xargs -r sed -i "s#https*://mirrors[.]tencentyun[.]com/ubuntu-ports#${UBUNTU_MIRROR}#g"; \
+    if [ "$(dpkg-query -W -f='${Status}' openssh-client 2>/dev/null || true)" != "install ok installed" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends openssh-client && rm -rf /var/lib/apt/lists/*; \
+    fi
 COPY --from=audio-builder /opt/cruzr-y1-audio/ /opt/cruzr-y1-audio/
 
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py teach.py arm_collision.py arm_model.py joint_contract.py base_servo.py controlled_spatial.py spatial_map.py spatial_backend.py camera.py rpc.py device.py cards.py lift.py chest_panel.py interaction.py canvas_lifecycle.py firmware_rpc.py factory_ros.py native_backend.py native_skills.py telemetry.py external_ros.py reader_process.py smoke_external.py config.yaml driver.yaml requirements.txt /work/
+COPY main.py teach.py board_login.py arm_collision.py arm_model.py joint_contract.py base_servo.py controlled_spatial.py spatial_map.py spatial_backend.py camera.py rpc.py device.py cards.py lift.py chest_panel.py interaction.py canvas_lifecycle.py firmware_rpc.py factory_ros.py native_backend.py native_skills.py telemetry.py external_ros.py reader_process.py smoke_external.py config.yaml driver.yaml requirements.txt /work/
 
 RUN python3 -m pip install --no-cache-dir --index-url "${PYPI_MIRROR}" --timeout 120 --retries 5 -r /work/requirements.txt
 

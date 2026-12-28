@@ -35,6 +35,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+import board_login
 from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 from device import _motion_schema, _require_confirmation, _acp_notify
 from common.vendor_runtime import action_schema, tool
@@ -555,8 +556,11 @@ class TeachCard:
             'stop_motion': ([], '请求停止回放或录制，不是急停；使用 info 确认退出结果。'),
             'delete_trajectory': (['name'], '删除一条已录制的轨迹。'),
             'start': ([], '启动卡片：开始读取关节角度。不产生运动。'),
-            'stop': ([], '关闭卡片：退出牵引状态，停止回放，停止读取关节角度。')},
-            {'name': {'type': 'string', 'maxLength': 40,
+            'stop': ([], '关闭卡片：退出牵引状态，停止回放，停止读取关节角度。'),
+            'config': (['board_key'], '保存在这张卡片的设置窗口里填写的内容。')},
+            {'board_key': {'type': 'string', 'format': 'password', 'x-sensitive': True,
+                           'description': '登录运控板的私钥，在卡片的设置窗口里填写。'},
+             'name': {'type': 'string', 'maxLength': 40,
                       'description': '轨迹的名称，1 到 40 个字母、数字、- 或 _，以字母或数字开头。录制时不能与已有轨迹重名。'},
              'side': {'type': 'string', 'enum': ['left', 'right', 'both'], 'default': 'left',
                       'description': '哪条手臂进入牵引：left 左臂，right 右臂，both 双臂。'},
@@ -571,12 +575,44 @@ class TeachCard:
         # factory move under way may still finish; look at this again before
         # playback is ever enabled.
         schema['x-hooks'] = {hook: {'action': 'stop_motion'} for hook in ('on_interrupt_motion', 'on_interrupt_all')}
-        return tool(NAME, 'actuator', 'Y1 牵引示教：查看电机状态、录制和检查轨迹。真机回放暂不可用。', schema)
+        definition = tool(NAME, 'actuator', 'Y1 牵引示教：查看电机状态、录制和检查轨迹。真机回放暂不可用。', schema)
+        # Behind the gear. A secret: masked, and never packed into a shared solution.
+        definition['configSchema'] = {'type': 'object', 'properties': {'board_key': {
+            'type': 'string', 'format': 'password', 'x-sensitive': True, 'scope': 'shared',
+            'description': '登录运控板的 SSH 私钥，粘贴整个私钥文件的内容。留空不会删除已保存的私钥。'
+                           '首次连接会信任并保存运控板的身份。'}}}
+        return definition
+
+    def _take_settings(self, args):
+        """Take what was saved behind the gear. It is sent when saved, and again at every start."""
+        given = args.get('board_key')
+        if not isinstance(given, str) or not given.strip():
+            return {'state': 'idle', 'board_key_saved': board_login.key_present()}
+        before = board_login.kept_key()
+        try:
+            changed = board_login.store_key(given)
+        except board_login.BoardError as exc:
+            # A code only; nothing of the key is repeated.
+            return {'state': 'error', 'error': 'board_key_rejected:' + exc.reason, 'adapter_ok': False}
+        reply = {'state': 'completed', 'board_key_saved': True}
+        if changed:
+            try:
+                board_login.check()
+                reply['board_login'] = 'ok'
+            except board_login.BoardError as exc:
+                reply['board_login'] = exc.reason
+                if exc.reason == 'driver_key_not_authorized':
+                    # A key pasted by mistake must not shut out the one that worked.
+                    board_login.put_back(before)
+                    return {'state': 'error', 'error': 'board_key_rejected:not_accepted_by_the_board', 'adapter_ok': False}
+        return reply
 
     def dispatch(self, action, args):
         """What the card does when asked. Returns a dict with a state, never raises to the caller."""
         args = args or {}
         try:
+            if action == 'config':
+                return self._take_settings(args)
             if action == 'inspect_trajectory':
                 record = self.store.load(args.get('name'))
                 report = self._inspect(record, args.get('speed', '1x'))
@@ -593,7 +629,8 @@ class TeachCard:
                             'recording': self.recorder.name if self.recorder and not self.recorder.ended.is_set() else None,
                             'playing': self.playing, 'stopping': self.stopping is not None,
                             'last_stop': self.stop_result, 'latest': self.latest,
-                            'arm_model_error': self.arm_model_error, 'hardware_playback_enabled': False}
+                            'arm_model_error': self.arm_model_error, 'hardware_playback_enabled': False,
+                            'board_key_saved': board_login.key_present()}
                 return {**info, 'trajectories': self.store.list()}
             if action == 'list_trajectories':
                 return {'state': 'ready', 'trajectories': self.store.list()}
