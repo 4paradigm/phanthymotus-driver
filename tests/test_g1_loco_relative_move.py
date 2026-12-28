@@ -568,6 +568,26 @@ class TestClosedLoopCard(unittest.TestCase):
         self.assertTrue(all(not any(command) for command in backend.calls[boundary:]))
         self.assertTrue(card.faulted)
 
+    def test_confirm_stop_rejects_frozen_timestamp(self):
+        frozen_stamp = time.monotonic()
+        class FrozenStopBackend:
+            def __init__(self):
+                self.calls = []
+            def command(self, vx, vy, rate):
+                self.calls.append((vx, vy, rate))
+                return 0
+            def snapshot(self):
+                return pose(0., 0., 0., speed=0., rate=0., stamp=frozen_stamp)
+        backend = FrozenStopBackend()
+        card = LocoRelativeMovePlugin({}, backend, lambda *a, **k: None)
+        t = [frozen_stamp]
+        def fake_monotonic():
+            t[0] += 0.6
+            return t[0]
+        with patch('time.monotonic', side_effect=fake_monotonic), patch('time.sleep'):
+            self.assertFalse(card._confirm_stop())
+        self.assertTrue(backend.calls)
+
     def test_trace_is_bounded_serializable_and_marks_missing_source_time(self):
         trace = MotionTrace(pose(), {'yaw': 1.}, {})
         for i in range(450):

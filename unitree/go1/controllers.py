@@ -160,7 +160,7 @@ class LocoPlugin:
     def _timed_move(self, vx, vy, vyaw, duration, cancel):
         end = time.monotonic() + duration
         while not cancel.is_set() and time.monotonic() < end:
-            self._client.move(vx, vy, vyaw, gait=_TROT)
+            self._client.move(vx, vy, vyaw)
             if cancel.wait(0.1):
                 return
         if not cancel.is_set():
@@ -258,13 +258,16 @@ class LocoPlugin:
         if action == "stop":
             return ok({"stopped": True})
         if action == "move":
-            applied = {"vx": vx, "vy": vy, "vyaw_deg": vyaw_deg, "gait": _TROT}
+            desired_gait = (
+                c.desired_gait() if callable(getattr(c, "desired_gait", None)) else _TROT
+            )
+            applied = {"vx": vx, "vy": vy, "vyaw_deg": vyaw_deg, "gait": desired_gait}
             if duration > 0:
                 self._start_timed(vx, vy, vyaw, duration)
                 applied["duration"] = duration
                 return ok(applied)
             try:
-                reply = c.move(vx, vy, vyaw, gait=_TROT)
+                reply = c.move(vx, vy, vyaw)
             except Exception:
                 reply = None
             finally:
@@ -274,6 +277,8 @@ class LocoPlugin:
             if not isinstance(reply, dict) or reply.get("error"):
                 return {"ok": False, "card": CARD_LOCO, "action": action,
                         "code": "MOVE_UNCONFIRMED", "error": "SDK did not acknowledge move"}
+            if "gait" in reply:
+                applied["gait"] = reply["gait"]
             return ok(applied)
         mode = {
             "stand_up": M_STAND_UP_LOCO,
@@ -617,6 +622,9 @@ class GesturePlugin:
 
     def stop(self):
         self._cancel.set()
+        worker = self._thread
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=1.0)
         try:
             self._client.stop_move()
             self._client.set_posture(_FORCE_STAND_G)
@@ -887,6 +895,10 @@ class SpecialMotionPlugin:
     def __init__(self, plugin_config, namespace, executor, client):
         self._client = client
         self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._done = threading.Event()
+        self._done.set()
+        self._seq_thread = None
         self._running_seq = None
         self._seq_id = 0
 
@@ -910,11 +922,28 @@ class SpecialMotionPlugin:
     def start(self):
         pass
 
-    def stop(self):
+    def _cancel_and_stand(self) -> tuple[bool, bool]:
+        self._cancel.set()
+        with self._lock:
+            seq_thread = self._seq_thread
+        if seq_thread is not None and seq_thread is not threading.current_thread():
+            seq_stopped = self._done.wait(timeout=1.5)
+        else:
+            seq_stopped = True
         try:
-            self._client.set_posture(M_FORCE_STAND_SM)
+            reply = self._client.set_posture(M_FORCE_STAND_SM)
+            posture_ok = (
+                isinstance(reply, dict)
+                and not reply.get("error")
+                and type(reply.get("mode")) is int
+                and reply["mode"] == M_FORCE_STAND_SM
+            )
         except Exception:
-            pass
+            posture_ok = False
+        return seq_stopped, posture_ok
+
+    def stop(self):
+        self._cancel_and_stand()
 
     def get_tool(self):
         return {
@@ -947,7 +976,20 @@ class SpecialMotionPlugin:
             return {"ok": True, "card": CARD_SPECIAL_MOTION, "action": "info", "control_level": CONTROL_LEVEL_SPECIAL_MOTION,
                     "applied": {"running_seq": self._running_seq}, "timestamp_ms": _ms_sm()}
         if action == "stop":
-            self._client.set_posture(M_FORCE_STAND_SM)
+            seq_stopped, posture_ok = self._cancel_and_stand()
+            if not seq_stopped or not posture_ok:
+                reason = (
+                    "special motion worker did not exit on cancel"
+                    if not seq_stopped
+                    else "SDK did not acknowledge return to balance_stand"
+                )
+                return {
+                    "ok": False, "code": "STOP_UNCONFIRMED",
+                    "error": reason, "message": reason,
+                    "card": CARD_SPECIAL_MOTION, "action": "stop",
+                    "control_level": CONTROL_LEVEL_SPECIAL_MOTION,
+                    "timestamp_ms": _ms_sm(),
+                }
             return {"ok": True, "card": CARD_SPECIAL_MOTION, "action": "stop", "control_level": CONTROL_LEVEL_SPECIAL_MOTION,
                     "applied": {"mode": M_FORCE_STAND_SM}, "timestamp_ms": _ms_sm()}
 
@@ -969,6 +1011,9 @@ class SpecialMotionPlugin:
                                f"special motion '{self._running_seq}' is already running")
             self._seq_id += 1
             seq_id = self._seq_id
+            self._cancel.clear()
+            self._done.clear()
+            self._seq_thread = threading.current_thread()
             self._running_seq = action
 
         try:
@@ -977,6 +1022,8 @@ class SpecialMotionPlugin:
         finally:
             with self._lock:
                 self._running_seq = None
+                self._seq_thread = None
+                self._done.set()
 
     def _current_mode(self):
         return self._client.snapshot().get("mode")
@@ -990,19 +1037,23 @@ class SpecialMotionPlugin:
     def _wait_mode(self, target: int, timeout: float) -> bool:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            if self._cancel.is_set():
+                return False
             if self._current_mode() == target:
                 return True
-            time.sleep(0.05)
-        return self._current_mode() == target
+            if self._cancel.wait(0.05):
+                return False
+        return (not self._cancel.is_set()) and self._current_mode() == target
 
     def _hold_and_sample(self, mode_code: int, duration: float) -> list:
         samples = []
         start = time.monotonic()
         deadline = start + duration
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not self._cancel.is_set():
             self._client.set_posture(mode_code)
             samples.append([round(time.monotonic() - start, 2), self._current_progress()])
-            time.sleep(0.2)
+            if self._cancel.wait(0.2):
+                break
         return samples
 
     def _run_sequence(self, action: str, mode_code: int,
@@ -1013,6 +1064,15 @@ class SpecialMotionPlugin:
         client.set_posture(M_FORCE_STAND_SM)
         stood = self._wait_mode(M_FORCE_STAND_SM, self._stabilize_timeout)
         steps["balance_stand_confirmed"] = stood
+        if self._cancel.is_set():
+            client.set_posture(M_FORCE_STAND_SM)
+            steps["cancelled"] = True
+            return {
+                "ok": False, "code": "CANCELLED",
+                "message": f"special motion '{action}' cancelled before firing",
+                "card": CARD_SPECIAL_MOTION, "action": action, "control_level": CONTROL_LEVEL_SPECIAL_MOTION,
+                "sequence_id": seq_id, "state": "cancelled", "steps": steps, "timestamp_ms": _ms_sm(),
+            }
         if not stood:
             client.set_posture(M_FORCE_STAND_SM)
             return {
@@ -1023,7 +1083,15 @@ class SpecialMotionPlugin:
                 "card": CARD_SPECIAL_MOTION, "action": action, "control_level": CONTROL_LEVEL_SPECIAL_MOTION,
                 "sequence_id": seq_id, "steps": steps, "timestamp_ms": _ms_sm(),
             }
-        time.sleep(self._settle_s)
+        if self._cancel.wait(self._settle_s):
+            client.set_posture(M_FORCE_STAND_SM)
+            steps["cancelled"] = True
+            return {
+                "ok": False, "code": "CANCELLED",
+                "message": f"special motion '{action}' cancelled during pre-settle",
+                "card": CARD_SPECIAL_MOTION, "action": action, "control_level": CONTROL_LEVEL_SPECIAL_MOTION,
+                "sequence_id": seq_id, "state": "cancelled", "steps": steps, "timestamp_ms": _ms_sm(),
+            }
 
         client.set_posture(mode_code)
         entered = self._wait_mode(mode_code, min(1.5, self._stabilize_timeout))
@@ -1033,6 +1101,15 @@ class SpecialMotionPlugin:
         steps["progress_max"] = max((p for _, p in samples), default=0.0)
 
         client.set_posture(M_FORCE_STAND_SM)
+        if self._cancel.is_set():
+            steps["cancelled"] = True
+            return {
+                "ok": False, "code": "CANCELLED",
+                "message": f"special motion '{action}' cancelled",
+                "card": CARD_SPECIAL_MOTION, "action": action, "control_level": CONTROL_LEVEL_SPECIAL_MOTION,
+                "sequence_id": seq_id, "mode": mode_code, "duration_s": duration,
+                "state": "cancelled", "steps": steps, "timestamp_ms": _ms_sm(),
+            }
         returned = self._wait_mode(M_FORCE_STAND_SM, self._stabilize_timeout)
         steps["returned_to_stand"] = returned
 

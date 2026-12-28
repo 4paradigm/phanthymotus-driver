@@ -108,6 +108,7 @@ class SimulatedGo1Client:
         self.posture_calls: list[tuple] = []
         self.move_reply_override = None
         self.stop_reply_override = None
+        self._desired_gait = 1
         self.moved_event = threading.Event()
         self._last_stamp = time.monotonic()
 
@@ -151,7 +152,17 @@ class SimulatedGo1Client:
             self.vy = by
             self.yaw_speed = w
             self.mode = 2
-            return {"vx": vx, "vy": vy, "vyaw": vyaw, "gait": gait}
+            eff_gait = self._desired_gait if gait is None else int(gait)
+            return {"vx": vx, "vy": vy, "vyaw": vyaw, "gait": eff_gait}
+
+    def set_gait(self, gait):
+        with self._lock:
+            self._desired_gait = int(gait)
+            return self._desired_gait
+
+    def desired_gait(self):
+        with self._lock:
+            return self._desired_gait
 
     def stop_move(self):
         with self._lock:
@@ -479,7 +490,9 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
         # Validation cases
         self.assertAlmostEqual(card.plan({"x": 0.5, "y": -0.3, "angle": 90, "direction": "right"})["yaw"],
                                -math.pi / 2)
+        self.assertAlmostEqual(card.plan({"angle": 90, "direction": None})["yaw"], math.pi / 2)
         self.assertAlmostEqual(card.plan({"angle": -90})["yaw"], -math.pi / 2)
+        self.assertAlmostEqual(card.plan({"angle": -90, "direction": None})["yaw"], -math.pi / 2)
         for bad in (
             {"x": 0.05},
             {"x": 6.0},
@@ -600,6 +613,7 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
 
         # Lifecycle stop must return {"state": "idle"} even if feedback is missing,
         # while still latching internal faulted state.
+        card.STOP_CONFIRM_TIMEOUT_S = 0.08
         client.fresh = False
         lifecycle = card.dispatch("stop", {})
         self.assertEqual(lifecycle, {"state": "idle"})
@@ -607,10 +621,55 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
         self.assertEqual(card.dispatch("move", {"x": 0.5})["code"], "FAULT_LATCHED")
 
         # Restoring fresh feedback and calling stop_move clears the fault latch.
+        card.STOP_CONFIRM_TIMEOUT_S = 3.0
         client.fresh = True
         cleared = card.dispatch("stop_move", {})
         self.assertTrue(cleared["ok"] and cleared["state"] == "idle")
         self.assertFalse(card.faulted)
+
+    def test_confirm_stop_retries_transient_hiccup_and_completion_stop_failure_errors(self):
+        # Transient stale packet inside _confirm_stop should retry and still confirm standstill.
+        client = SimulatedGo1Client()
+        card, _, _, _ = self._make_card(client=client)
+        orig_snapshot = client.snapshot
+        calls = [0]
+
+        def flaky_snapshot():
+            calls[0] += 1
+            if calls[0] == 1:
+                return {"fresh": False}
+            return orig_snapshot()
+
+        client.snapshot = flaky_snapshot
+        self.assertTrue(card._confirm_stop())
+        self.assertGreaterEqual(calls[0], 2)
+
+        # If stop_move fails right as the controller finishes settling (done=True),
+        # the action must fail with stop_confirmed_by_feedback=False and latch faulted.
+        client2 = SimulatedGo1Client()
+        card2, _, notices, done = self._make_card(client=client2)
+        card2.STOP_CONFIRM_TIMEOUT_S = 0.1
+        orig_stop = client2.stop_move
+        stop_count = [0]
+
+        def fail_after_settling_starts():
+            stop_count[0] += 1
+            # Let the first stop tick settle velocity to 0, then fail subsequent stops.
+            if stop_count[0] >= 2:
+                return {"stopped": False, "error": "UDP transport is not sending"}
+            return orig_stop()
+
+        client2.stop_move = fail_after_settling_starts
+        with tempfile.TemporaryDirectory() as tmpdir:
+            card2.diagnostics_dir = Path(tmpdir)
+            reply = card2.dispatch("move", {"x": 0.3})
+            self.assertTrue(reply["ok"])
+            card2.response_sent(reply["action_id"])
+            self.assertTrue(done.wait(5.0))
+        _, status, summary, _ = notices[0]
+        self.assertEqual(status, "error")
+        self.assertFalse(summary["stop_confirmed_by_feedback"])
+        self.assertTrue(card2.faulted)
 
     def test_non_latching_goal_residual_allows_next_move_without_fault_latch(self):
         client = SimulatedGo1Client(x=0.0, y=0.0, slip_x=1.0)
@@ -842,6 +901,20 @@ class TestBasePeerArbitration(unittest.TestCase):
             lrm.LocoRelativeMovePlugin({}, "unitree5990", None, client,
                                        peer_plugins=[MissingIsBusyPeer()])
 
+        # A peer whose is_busy() omits the required `snapshot` parameter must also fail fast.
+        class ZeroArgIsBusyPeer:
+            def get_tool(self):
+                return {"name": "zero_arg_base", "type": "actuator",
+                        "inputSchema": {"properties": {"action": {"enum": ["move"]}},
+                                        "x-resource": "base"}}
+
+            def is_busy(self):
+                return False
+
+        with self.assertRaises(TypeError):
+            lrm.LocoRelativeMovePlugin({}, "unitree5990", None, client,
+                                       peer_plugins=[ZeroArgIsBusyPeer()])
+
         class MissingStopForHandoffPeer:
             def get_tool(self):
                 return {"name": "rogue_stop", "type": "actuator",
@@ -975,6 +1048,116 @@ class TestBasePeerArbitration(unittest.TestCase):
             self.assertEqual(tool["name"], name)
             self.assertEqual(tool["type"], "actuator")
             self.assertEqual(tool["inputSchema"].get("x-resource"), resource)
+
+    def test_special_motion_interrupt_handoff_and_nonblocking_peer_guard(self):
+        client = SimulatedGo1Client(mode=1)
+        special = controllers.make_special_motion(
+            {"jump_yaw_left_duration_s": 3.0, "stabilize_settle_s": 0.05},
+            "unitree5990", None, client,
+        )
+        card = lrm.LocoRelativeMovePlugin(
+            {"settle_seconds": 0.05}, "unitree5990", None, client,
+            notify=lambda *a, **k: None, peer_plugins=[special],
+        )
+        card.CONTROL_PERIOD_S = 0.01
+
+        entered_special = threading.Event()
+        orig_set_posture = client.set_posture
+
+        def tracking_set_posture(mode, **kw):
+            if mode == 10:
+                entered_special.set()
+            return orig_set_posture(mode, **kw)
+
+        client.set_posture = tracking_set_posture
+
+        # Simulate Go1Bundle.dispatch running special_motion inside peer_base_guard.
+        sm_result = {}
+
+        def run_special():
+            with card.peer_base_guard("special_motion", "jump_yaw_left") as guard:
+                self.assertIsNone(guard.blocked)
+                sm_result["reply"] = guard.finalize(
+                    special.dispatch("jump_yaw_left", {"confirm": True})
+                )
+
+        t = threading.Thread(target=run_special, daemon=True)
+        t.start()
+        self.assertTrue(entered_special.wait(2.0), "special_motion did not enter mode=10")
+
+        # Concurrent relative move must be blocked while special_motion is in flight.
+        blocked = card.dispatch("move", {"x": 0.3})
+        self.assertEqual(blocked["code"], "BASE_BUSY")
+        self.assertEqual(blocked["owner"], "special_motion")
+
+        # stop_move must NOT block for the remaining 3 s of special_motion;
+        # it interrupts special_motion immediately and leaves no trailing mode=10 calls.
+        t0 = time.monotonic()
+        stopped = card.dispatch("stop_move", {})
+        elapsed = time.monotonic() - t0
+        self.assertTrue(stopped["ok"] and stopped["state"] == "idle", msg=stopped)
+        self.assertLess(elapsed, 1.5)
+        t.join(timeout=1.5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(sm_result["reply"]["state"], "cancelled")
+        self.assertFalse(special.is_busy())
+        posture_count_after_stop = len(client.posture_calls)
+        time.sleep(0.25)
+        self.assertEqual(
+            [m for m, *_ in client.posture_calls[posture_count_after_stop:] if m == 10],
+            [],
+        )
+
+        # If SDK fails to acknowledge return to balance_stand, stop_for_handoff fails closed.
+        client.set_posture = lambda *a, **k: {"error": "transport down"}
+        fail_stop = special.stop_for_handoff()
+        self.assertFalse(fail_stop["ok"])
+        self.assertEqual(fail_stop["code"], "STOP_UNCONFIRMED")
+
+    def test_switch_gait_applies_to_loco_while_relative_move_stays_trot(self):
+        client = SimulatedGo1Client()
+        loco = controllers.make_loco({}, "unitree5990", None, client)
+        switch_gait = controllers.make_switch_gait({}, "unitree5990", None, client)
+        card = lrm.LocoRelativeMovePlugin(
+            {"settle_seconds": 0.05}, "unitree5990", None, client,
+            notify=lambda *a, **k: None, peer_plugins=[loco, switch_gait],
+        )
+        card.CONTROL_PERIOD_S = 0.01
+
+        switched = switch_gait.dispatch("trot_run", {"confirm": True})
+        self.assertTrue(switched["ok"])
+        self.assertEqual(client.desired_gait(), 2)
+
+        # Untimed loco.move passes gait=None so client uses desired_gait (2).
+        mv = loco.dispatch("move", {"vx": 0.2})
+        self.assertTrue(mv["ok"])
+        self.assertEqual(mv["applied"]["gait"], 2)
+        self.assertIsNone(client.move_calls[-1][3])
+        self.assertTrue(loco.dispatch("stop", {})["ok"])
+
+        # Timed loco.move also passes gait=None so switch_gait takes effect.
+        client.move_calls.clear()
+        tmv = loco.dispatch("move", {"vx": 0.2, "duration": 0.3})
+        self.assertTrue(tmv["ok"])
+        self.assertEqual(tmv["applied"]["gait"], 2)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and not client.move_calls:
+            time.sleep(0.01)
+        self.assertTrue(client.move_calls)
+        self.assertIsNone(client.move_calls[-1][3])
+        self.assertTrue(loco.dispatch("stop", {})["ok"])
+
+        # loco_relative_move still explicitly commands trot (gait=1).
+        client.move_calls.clear()
+        rel = card.dispatch("move", {"x": 0.3})
+        self.assertTrue(rel["ok"])
+        self.assertTrue(client.moved_event.wait(1.0))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and not client.move_calls:
+            time.sleep(0.01)
+        self.assertEqual(client.move_calls[0][3], 1)
+        card.response_sent(rel["action_id"])
+        self.assertTrue(card.dispatch("stop_move", {})["ok"])
 
 
 class TestGo1SdkClientAndPackaging(unittest.TestCase):

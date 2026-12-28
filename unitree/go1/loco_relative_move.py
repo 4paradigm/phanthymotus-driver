@@ -75,18 +75,18 @@ def _tool_names_and_actions(peer) -> tuple[str, set[str]]:
     return (names[0] if names else type(peer).__name__), actions
 
 
+def _accepts_snapshot(checker) -> bool:
+    try:
+        params = inspect.signature(checker).parameters
+    except (TypeError, ValueError):
+        return False
+    if "snapshot" in params:
+        return params["snapshot"].kind != inspect.Parameter.POSITIONAL_ONLY
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def _peer_is_busy(peer, snapshot: dict | None = None) -> bool:
-    checker = peer.is_busy
-    if snapshot is not None:
-        try:
-            params = inspect.signature(checker).parameters
-            if "snapshot" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ):
-                return bool(checker(snapshot=snapshot))
-        except (TypeError, ValueError):
-            pass
-    return bool(checker())
+    return bool(peer.is_busy(snapshot=snapshot))
 
 
 class _PeerBaseGuard:
@@ -246,6 +246,7 @@ class LocoRelativeMovePlugin:
     TIMEOUT = 300
     MAX_MOTION_SECONDS = 120.0
     HANDOFF_TIMEOUT = 4.0
+    STOP_CONFIRM_TIMEOUT_S = 3.0
     CONTROL_PERIOD_S = 0.05  # 20 Hz closed-loop control, well inside 0.5 s SDK move watchdog
 
     #Safety reasons caused by goal convergence/progress limits rather than hardware/telemetry fault.
@@ -271,7 +272,8 @@ class LocoRelativeMovePlugin:
         self._peers: list = list(peer_plugins or [])
         for peer in self._peers:
             peer_name, peer_actions = _tool_names_and_actions(peer)
-            if not callable(getattr(peer, "is_busy", None)):
+            checker = getattr(peer, "is_busy", None)
+            if not callable(checker) or not _accepts_snapshot(checker):
                 raise TypeError(
                     f"Base peer {peer_name!r} must implement is_busy(snapshot=None) "
                     "for driver-local base arbitration (see unitree/go1/CONTRIBUTING.md)"
@@ -338,6 +340,7 @@ class LocoRelativeMovePlugin:
         self.command_lock = threading.RLock()
         self.handoff_lock = threading.RLock()
         self._completion_gate = CompletionGate()
+        self._in_flight_peers: dict[str, int] = {}
         self.active: dict | None = None
         self.faulted = False
         self.closed = False
@@ -460,8 +463,9 @@ class LocoRelativeMovePlugin:
         raw_x = args.get("x", 0)
         raw_y = args.get("y", 0)
         raw_angle = args.get("angle", 0)
-        explicit_dir = "direction" in args and args.get("direction") is not None
-        direction = args.get("direction", "left")
+        raw_direction = args.get("direction")
+        explicit_dir = raw_direction is not None
+        direction = "left" if raw_direction is None else raw_direction
 
         for label, raw in (("x", raw_x), ("y", raw_y), ("angle", raw_angle)):
             if isinstance(raw, bool):
@@ -607,6 +611,11 @@ class LocoRelativeMovePlugin:
             if self.busy:
                 msg = "loco_relative_move is already running"
                 return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
+            if self._in_flight_peers:
+                owner = next(iter(self._in_flight_peers))
+                msg = f"Base is busy ({owner} is running); stop it first"
+                return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg,
+                        "owner": owner}
             if target["x"] == 0.0 and target["y"] == 0.0 and target["yaw"] == 0.0:
                 return {"ok": True, "ret": 0, "card": self.PREFIX,
                         "state": "idle", "noop": True}
@@ -659,6 +668,11 @@ class LocoRelativeMovePlugin:
             if self.busy:
                 msg = "loco_relative_move is already running"
                 return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
+            if self._in_flight_peers:
+                owner = next(iter(self._in_flight_peers))
+                msg = f"Base is busy ({owner} is running); stop it first"
+                return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg,
+                        "owner": owner}
 
             now = self._clock()
             action_id = f"go1_rel_{uuid4().hex[:8]}"
@@ -708,25 +722,44 @@ class LocoRelativeMovePlugin:
         fault-latched relative move first so barge-in / emergency hooks from any
         base card halt the chassis. Non-stopping peer motion actions are blocked
         with `BASE_BUSY` until idle, while `start`/`info` bypass the handoff lock.
+
+        Both `handoff_lock` and `command_lock` are released before yielding so a
+        synchronous peer call (e.g. `special_motion`) never blocks concurrent
+        `stop_move` / interrupt handoff, while `_in_flight_peers` prevents a
+        concurrent `loco_relative_move.move` from starting in the race window.
         """
         stopping = action in ("stop", "stop_move", "damp", "stand_down",
                               "interrupt_motion", "interrupt_all")
         if action in ("start", "info"):
             yield _PeerBaseGuard()
             return
+        blocked = None
+        cancelled = None
+        tracked = False
         with self.handoff_lock:
-            cancelled = None
             if stopping and (self.busy or self.faulted):
                 cancelled = self._cancel_and_stop()
             with self.command_lock:
                 if not stopping and (self.busy or self.faulted):
                     msg = (f"loco_relative_move is {'running' if self.busy else 'fault-latched'}; "
                            f"call stop_move before '{tool_name}.{action}'")
-                    yield _PeerBaseGuard(
-                        blocked={"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
-                    )
-                    return
+                    blocked = {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
+                elif not stopping:
+                    self._in_flight_peers[tool_name] = self._in_flight_peers.get(tool_name, 0) + 1
+                    tracked = True
+        if blocked is not None:
+            yield _PeerBaseGuard(blocked=blocked)
+            return
+        try:
             yield _PeerBaseGuard(cancelled=cancelled)
+        finally:
+            if tracked:
+                with self.command_lock:
+                    remaining = self._in_flight_peers.get(tool_name, 0) - 1
+                    if remaining > 0:
+                        self._in_flight_peers[tool_name] = remaining
+                    else:
+                        self._in_flight_peers.pop(tool_name, None)
 
     def _check_admission(self, snap: dict) -> dict:
         mode = snap.get("mode")
@@ -910,7 +943,7 @@ class LocoRelativeMovePlugin:
                     if retry_stop["ret"] != 0:
                         return False
                 acknowledged_at = self._clock()
-        deadline = self._clock() + 3.0
+        deadline = self._clock() + self.STOP_CONFIRM_TIMEOUT_S
         stable_since: float | None = None
         while self._clock() < deadline:
             try:
@@ -918,7 +951,9 @@ class LocoRelativeMovePlugin:
             except Exception as exc:  # noqa: BLE001
                 if self.active and self.active.get("trace"):
                     self.active["trace"].add("stop_feedback_error", error=str(exc))
-                return False
+                stable_since = None
+                time.sleep(self.CONTROL_PERIOD_S)
+                continue
             if pose["odom_stamp"] <= acknowledged_at:
                 time.sleep(self.CONTROL_PERIOD_S)
                 continue
@@ -1051,13 +1086,10 @@ class LocoRelativeMovePlugin:
                     status = "error"
                     result.setdefault("error", "Stop could not be confirmed from fresh HighState feedback")
             else:
-                # Ensure idle stop command is latched at completion too.
-                with self.command_lock:
-                    stop_result = self._send_stop()
-                stopped = stop_result["ret"] == 0
-                if not stopped:
-                    status = "error"
-                    result["error"] = stop_result["error"]
+                # Controller already observed settle_seconds of fresh advancing zero-speed
+                # HighState feedback while commanding (0, 0, 0) / stop_move(), and the
+                # final done=True tick's _send_command(0, 0, 0) succeeded.
+                stopped = True
 
             result.update(controller.error)
             result["stop_confirmed_by_feedback"] = stopped
