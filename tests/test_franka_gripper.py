@@ -225,7 +225,7 @@ class GripperCardTests(unittest.TestCase):
         session = self.start()
         for args in ({}, {"width_mm": True}, {"width_mm": float("nan")},
                      {"width_mm": 81}, {"width_mm": -1}, {"width_mm": 20, "speed_mm_s": 0},
-                     {"width_mm": 20, "force_n": 20}, {"width_mm": 20, "min_width_mm": -1}):
+                     {"width_mm": 20, "force_n": 9}, {"width_mm": 20, "min_width_mm": -1}):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 self.call("grasp", **args)
         with self.assertRaises(ValueError):

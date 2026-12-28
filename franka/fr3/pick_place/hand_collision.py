@@ -30,9 +30,38 @@ def frame(profile, measured=None):
         if not np.allclose(actual, expected, atol=1e-5):
             raise ValueError('SDK tool frame changed; recheck the hand calibration')
     else:
-        # Standard URDF TCP; deployed profiles use the explicit measured frame.
-        actual = flange_to_hand.copy(); actual[2, 3] = .1034
+        if measured is not None:
+            actual = transform(np.asarray(measured).reshape(4,4,order='F'),'F_T_EE')
+        else:
+            # Offline callers without SDK feedback retain the standard TCP.
+            actual = flange_to_hand.copy(); actual[2, 3] = .1034
     return np.linalg.solve(actual, flange_to_hand)
+
+
+def solid_boxes(ee_to_hand, widths=(0., .08)):
+    """Conservative solid housing and finger opening-sweep boxes in SDK EE.
+
+    Each finger component's endpoint hull is bounded in Hand axes, retaining
+    the space between separate components instead of filling one huge hull.
+    """
+    from .planning import rigid, rotation
+    bounds = [(np.array([-.03164,-.10399,-.02593]),np.array([.03164,.10043,.06596]))]
+    for side in (0,1):
+        joint_r = rotation((0,0,1),side*math.pi)
+        for index,(position,rpy,size) in enumerate(FINGER_BOXES):
+            if side and index==2:rpy=[-math.pi/6,0,math.pi]
+            x,y,z=rpy
+            r=rotation((0,0,1),z)@rotation((0,1,0),y)@rotation((1,0,0),x)
+            pieces=[]
+            for width in widths:
+                joint=rigid(joint_r,[0,0,.0584])
+                joint[:3,3]+=joint_r@np.array([0,width/2,0])
+                part=joint@rigid(r,position)
+                pieces.append((SIGNS*np.asarray(size)/2)@part[:3,:3].T+part[:3,3])
+            points=np.vstack(pieces);bounds.append((points.min(axis=0),points.max(axis=0)))
+    return [dict(center=(ee_to_hand[:3,:3]@((low+high)/2)+ee_to_hand[:3,3]).tolist(),
+                 axes=ee_to_hand[:3,:3].tolist(),half=((high-low)/2).tolist(),
+                 kind='housing' if i==0 else 'finger')for i,(low,high) in enumerate(bounds)]
 
 
 def vertices(ee_to_hand):

@@ -54,7 +54,7 @@ class VisionEndpointTests(unittest.TestCase):
             p.apply_arm_mapping({'left': '172.16.0.8', 'right': '172.16.0.9'})
         p.apply_arm_mapping(original)  # An unchanged mapping is safe during motion.
         p.active = None
-        p.last_result = {'result': {'holding_object_possible': True}}
+        p.remember_recovery({'action_id': 'old'}, {'holding_object_possible': True})
         with self.assertRaises(RuntimeError):
             p.apply_arm_mapping({'left': '172.16.0.8', 'right': '172.16.0.9'})
         self.assertEqual(p.addresses, original)

@@ -70,6 +70,43 @@ class GraspTargetTests(unittest.TestCase):
                           extra_retreat_mm=12, only_yaw=initial['yaw_deg'])
 
 
+    def test_negative_clearance_advances_whole_layers(self):
+        initial = grasp_targets(self.observation, self.scene, self.profile)[0]
+        pose = np.array(initial['poses'][1])
+        normal = -pose[:3, 2]
+        centre = np.array(self.scene['centre_base_mm'])
+        self.scene['visible_surface_base_mm'] = [
+            (centre + normal*z + pose[:3, 1]*y).tolist()
+            for z in (0, 10, 20) for y in (-10, 10)
+        ]
+        for clearance_mm, shift_mm in ((-12, 20), (-5, 10), (0, 0), (0.5, 0)):
+            def clearance(target):
+                return clearance_mm/1000 + (target[:3, 3]-pose[:3, 3]) @ normal
+            pick = grasp_targets(self.observation, self.scene, self.profile,
+                                 only_yaw=initial['yaw_deg'], clearance_at=clearance)[0]
+            np.testing.assert_allclose(np.array(pick['poses'][1])[:3, 3],
+                                       pose[:3, 3]+normal*shift_mm/1000)
+
+    def test_rectangular_outline_cannot_be_overridden_by_narrow_contact_patch(self):
+        centre = np.asarray(self.scene['centre_base_mm'])
+        baseline = grasp_targets(self.observation, self.scene, self.profile)[0]
+        axes = np.asarray(baseline['poses'][1])[:3, :2].T
+        x, y = axes
+        self.scene.update(diameter_mm=66.1, footprint_base_mm=[
+            (centre + i * 43.4 * x + j * 33.05 * y).tolist()
+            for i, j in ((1,1),(-1,1),(-1,-1),(1,-1))],
+            visible_surface_base_mm=[(centre + u * k).tolist() for u in axes for k in (-10,10)])
+        picks = grasp_targets(self.observation, self.scene, self.profile)
+        nominal = [pick for pick in picks if pick['short_side_deviation_deg'] < .001]
+        self.assertEqual(len(nominal), 2)
+        self.assertTrue(any(4.9 < pick['short_side_deviation_deg'] < 10.1 for pick in picks))
+        for pick in nominal:
+            self.assertEqual(pick['short_side_rank'], 0)
+            self.assertAlmostEqual(pick['required_opening_mm'], 66.1)
+            self.assertAlmostEqual(pick['grasp_width_mm'], 20)
+        with self.assertRaisesRegex(ValueError, '86.8 mm'):
+            grasp_targets(self.observation, self.scene, self.profile, only_yaw=nominal[0]['yaw_deg']+90)
+
     def test_vertical_offset_raises_all_grasp_and_placement_targets(self):
         from franka.fr3.pick_place.geometry import transform
         from franka.fr3.pick_place.transfer import image_table_axes

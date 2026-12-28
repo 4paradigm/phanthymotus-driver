@@ -29,12 +29,17 @@ _INITIALIZE = '''
 import numpy as np
 from _fr3_spline.remote_execution import RemoteExecution
 from _fr3_spline.kinematics import Kinematics
+from _fr3_spline.grasp_obstacles import Guard
 
 execution = RemoteExecution.__new__(RemoteExecution)
 execution.model = Kinematics(request['q'], np.asarray(request['actual']).reshape(4, 4, order='F'),
                              **worker_state['resources'])
 execution.profile, execution.scene = request['profile'], request['scene']
 execution.hand_points = np.asarray(request['hand_points'])
+execution.hand_boxes = request.get('hand_boxes')
+execution.obstacle_field = request.get('obstacle_field')
+execution.open_obstacle_guard = Guard(execution.obstacle_field, request['open_hand_boxes']) if execution.obstacle_field else None
+execution.obstacle_guard = Guard(execution.obstacle_field,execution.hand_boxes) if execution.obstacle_field else None
 surface = request['visible_surface']
 execution.visible_surface = np.asarray(surface) if surface is not None else None
 execution.options = {'speed_deg_s': request['speed']}
@@ -49,6 +54,7 @@ from _fr3_spline.hand_collision import TableClearanceError
 
 execution = worker_state['execution']
 execution.q = request['q']
+execution.basket_constraint = request.get('basket_constraint')
 deadline = time.monotonic() + request['budget']
 
 def check():
@@ -74,7 +80,7 @@ def load(session):
 
     folder = Path(__file__).parent
     modules = {'planning': 'import math\nimport numpy as np\n' + getsource(rigid) + getsource(rotation)}
-    for name in ('arm_collision', 'execution', 'hand_collision', 'kinematics', 'remote_execution'):
+    for name in ('arm_collision', 'execution', 'hand_collision', 'kinematics', 'grasp_obstacles', 'remote_execution'):
         modules[name] = (folder / (name + '.py')).read_text()
     resources = {'urdf': (folder.parent / 'resource/fr3.urdf').read_text(),
                  'limits': (JOINT_LOWER, JOINT_UPPER)}
@@ -91,7 +97,9 @@ def initialize(execution, state):
     surface = execution.visible_surface
     execution.arm.call(_INITIALIZE, dict(
         q=execution.q, actual=state['O_T_EE'], profile=profile, scene=scene,
-        hand_points=execution.hand_points.tolist(), visible_surface=None if surface is None else surface.tolist(),
+        hand_points=execution.hand_points.tolist(),
+        open_hand_boxes=getattr(execution,'open_hand_boxes',None),
+        hand_boxes=getattr(execution,'hand_boxes',None),obstacle_field=getattr(execution,'obstacle_field',None), visible_surface=None if surface is None else surface.tolist(),
         speed=execution.options['speed_deg_s'], action_id=execution.active.get('action_id')), 15)
 
 
@@ -100,6 +108,7 @@ def checked_spline(execution, stage, target, plan, cartesian, joint):
     budget = deadline - time.monotonic()
     result = execution.arm.call(_BUILD, dict(
         q=execution.q, budget=budget,
+        basket_constraint=getattr(execution, 'basket_constraint', None),
         arguments=[stage, np.asarray(target).tolist(), plan, cartesian, joint]), min(budget, 40))
     if 'error' in result:
         types = {'TableClearanceError': TableClearanceError, 'ValueError': ValueError,

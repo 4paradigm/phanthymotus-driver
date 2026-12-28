@@ -57,7 +57,7 @@ class GripperSession(RobotSession):
         target.update(width_m=width_m, speed_m_s=speed_m_s, speed_source=speed_source)
         verb, fields = "MOVE", (speed_m_s, width_m, timeout_s)
         if action == "grasp":
-            _number(force_n, "force_n", 30, 70)
+            _number(force_n, "force_n", 10, 70)
             _number(epsilon_inner_m, "epsilon_inner_m", 0, 0.08)
             _number(epsilon_outer_m, "epsilon_outer_m", 0, 0.08)
             target.update(force_n=force_n, epsilon_inner_m=epsilon_inner_m,
@@ -111,7 +111,7 @@ class GripperSession(RobotSession):
                 _number(parameters.get("speed_m_s"), "Native speed_m_s", 0, 0.1, positive=True)
                 expected_keys.update(("width_m", "speed_m_s"))
             if action == "grasp":
-                _number(parameters.get("force_n"), "Native force_n", 30, 70)
+                _number(parameters.get("force_n"), "Native force_n", 10, 70)
                 _number(parameters.get("epsilon_inner_m"), "Native epsilon_inner_m", 0, 0.08)
                 _number(parameters.get("epsilon_outer_m"), "Native epsilon_outer_m", 0, 0.08)
                 expected_keys.update(("force_n", "epsilon_inner_m", "epsilon_outer_m"))

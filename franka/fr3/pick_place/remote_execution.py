@@ -7,8 +7,9 @@ from scipy.interpolate import BPoly
 from scipy.spatial.transform import Rotation
 
 from .execution import OBSERVATION_TOLERANCE_DEG, PickExecution
-from .hand_collision import check_table, check_descent_curve, check_path_table, frame, table_clearance, vertices
+from .hand_collision import check_table, check_descent_curve, check_path_table, frame, table_clearance, vertices, solid_boxes
 from .kinematics import Kinematics
+from .grasp_obstacles import Guard, STAGES
 
 
 # FR3 FCI joint limits, with a 1% margin for strict native comparisons.
@@ -41,7 +42,18 @@ class RemoteExecution(PickExecution):
         super().__init__(active, arm, hand, options)
         self.profile, self.scene = profile, scene
         self.flange_to_ee = np.asarray(state['F_T_EE']).reshape(4, 4, order='F')
-        self.hand_points = vertices(frame(profile, state['F_T_EE']))
+        hand_frame = frame(profile, state['F_T_EE'])
+        self.hand_points = vertices(hand_frame)
+        self.planned_opening = min(self.fresh(hand)['max_width'], .08)
+        if not 0 < self.planned_opening <= .08:
+            raise ValueError('Invalid calibrated hand opening')
+        # Include the same ±1 mm tolerated by the live width check.
+        self.open_hand_boxes = solid_boxes(hand_frame, (max(0., self.planned_opening-.001),
+                                                       min(.08, self.planned_opening+.001)))
+        self.hand_boxes = solid_boxes(hand_frame, (0., min(.08, self.planned_opening+.001)))
+        self.obstacle_field = active.get('obstacle_field')
+        self.obstacle_guard = Guard(self.obstacle_field,self.hand_boxes) if self.obstacle_field else None
+        self.open_obstacle_guard = Guard(self.obstacle_field, self.open_hand_boxes) if self.obstacle_field else None
         self.q = list(state['q'])
         self.goals = {}
         self.visible_surface = (np.asarray(scene['visible_surface_base_mm']) / 1000
@@ -205,6 +217,9 @@ class RemoteExecution(PickExecution):
             plan['descent_planes'] = descent_planes
             plan['descent_min_gap_m'] = minimum_gap
         plan['segments'] = list(zip((times[1:] * factor).tolist(), controls.tolist()))
+        basket = getattr(self, 'basket_constraint', None)
+        if basket and stage in ('move_to_place', 'place_descend', 'place_lift'):
+            plan['basket_guard'] = basket
         retimed = time.monotonic()
         self.validate_path(stage, plan, sample_scale=factor)
         print(f"[fr3 timing] action={self.active.get('action_id')} stage={stage} "
@@ -216,6 +231,12 @@ class RemoteExecution(PickExecution):
         return stage, plan
 
     def validate_path(self, stage, plan, *, sample_scale=1.):
+        self.validate_basket_path(plan)
+        obstacle_guard = getattr(self,'obstacle_guard',None) if stage in STAGES else None
+        if obstacle_guard:
+            plan['grasp_scene_guard'] = True
+            if stage in ('approach', 'descend', 'miss_retreat'):
+                obstacle_guard = getattr(self, 'open_obstacle_guard', None) or obstacle_guard
         plane = self.scene or self.profile.get('table_plane')
         if plane:
             table = np.asarray(plane.get('table_point_base_mm', plane.get('point_base_mm'))) / 1000
@@ -230,6 +251,8 @@ class RemoteExecution(PickExecution):
         for stop, controls in plan['segments']:
             self.check()
             curve = BPoly(np.asarray(controls)[:, None, :], [start, stop])
+            if obstacle_guard:
+                obstacle_guard.check_curve(self.model,curve,stage,self.check)
             if 'descent_planes' in plan:
                 minimum = min(minimum, check_descent_curve(
                     self.model, curve, self.hand_points, plan['descent_planes'], self.check,
@@ -252,15 +275,34 @@ class RemoteExecution(PickExecution):
                         raise ValueError(f'Arm self-collision clearance violated during {stage}')
                     if plane:
                         check_path_table(self.model, q, self.hand_points, table, normal, stage, self.profile)
-                    if self.visible_surface is not None and stage in ('approach', 'descend'):
+                    if obstacle_guard is None and self.visible_surface is not None and stage in ('approach', 'descend'):
                         ee = self.model.pose(q)
                         local = (self.visible_surface - ee[:3, 3]) @ ee[:3, :3]
                         if np.any(np.all((local >= [-.03164, -.10399, -.12944])
                                          & (local <= [.03164, .10043, -.03744]), axis=1)):
                             raise ValueError(f'Hand housing intersects the target during {stage}')
             start = stop
+        if stage == 'descend' and getattr(self, 'open_obstacle_guard', None) and plan['segments']:
+            # Once stopped at the grasp pose, the hand can sweep inward.
+            self.obstacle_guard.check(self.model.pose(curve(stop)), 'pick_close')
         if 'descent_planes' in plan:
             plan['descent_gap_bound_mm'] = minimum * 1000
+
+    def validate_basket_path(self, plan):
+        guard = plan.get('basket_guard')
+        if not guard:
+            return
+        points = np.vstack((self.hand_points, np.asarray(guard['load_check_points_ee'])))
+        plane = (np.asarray(guard['rim_plane_point_base_m']), np.asarray(guard['rim_plane_normal_base']))
+        start = 0.
+        minimum = math.inf
+        for stop, controls in plan['segments']:
+            self.check()
+            curve = BPoly(np.asarray(controls)[:, None, :], [start, stop])
+            minimum = min(minimum, check_descent_curve(self.model, curve, points, [plane], self.check,
+                          minimum_gap=guard['release_clearance_mm']/1000))
+            start = stop
+        plan['basket_clearance_bound_mm'] = minimum*1000
 
     def descent_limits(self):
         plane = self.scene or self.profile.get('table_plane')
@@ -290,6 +332,10 @@ class RemoteExecution(PickExecution):
                 raise ValueError('Invalid calibrated table plane')
             descent_planes.append((fixed_table, fixed_normal))
         return descent_planes, minimum_gap
+
+    def grasp_table_clearance(self, target):
+        planes, _ = self.descent_limits()
+        return min(table_clearance(target, self.hand_points, table, normal) for table, normal in planes)
 
     def check_descent_target(self, target, stage):
         planes, minimum_gap = self.descent_limits()
@@ -332,18 +378,30 @@ class RemoteExecution(PickExecution):
                     raise RuntimeError('Hand left its open position before grasp')
             def check_live_descent(state):
                 actual = np.asarray(state['O_T_EE']).reshape(4, 4, order='F')
-                gap = min(table_clearance(actual, self.hand_points, table, normal)
-                          for table, normal in trajectory['descent_planes'])
-                minimum_gap = trajectory['descent_min_gap_m']
-                if not math.isfinite(gap) or gap < minimum_gap:
-                    raise RuntimeError(f'Measured hand clearance {gap*1000:.2f} mm below {minimum_gap*1000:g} mm during {stage}')
+                if trajectory.get('grasp_scene_guard'):
+                    guard = self.open_obstacle_guard if stage in ('approach', 'descend', 'miss_retreat') else self.obstacle_guard
+                    guard.check(actual,stage)
+                if 'descent_planes' in trajectory:
+                    gap = min(table_clearance(actual, self.hand_points, table, normal)
+                              for table, normal in trajectory['descent_planes'])
+                    minimum_gap = trajectory['descent_min_gap_m']
+                    if not math.isfinite(gap) or gap < minimum_gap:
+                        raise RuntimeError(f'Measured hand clearance {gap*1000:.2f} mm below {minimum_gap*1000:g} mm during {stage}')
+                guard = trajectory.get('basket_guard')
+                if guard:
+                    points = np.vstack((self.hand_points, np.asarray(guard['load_check_points_ee'])))
+                    gap = table_clearance(actual, points, np.asarray(guard['rim_plane_point_base_m']),
+                                          np.asarray(guard['rim_plane_normal_base']))
+                    if not math.isfinite(gap) or gap < guard['release_clearance_mm']/1000:
+                        raise RuntimeError(f'Measured basket clearance below release margin during {stage}')
 
-            if stage in ('descend', 'miss_retreat', 'place_descend'):
+            guarded = stage in ('descend', 'miss_retreat', 'place_descend') or bool(trajectory.get('basket_guard')) or bool(trajectory.get('grasp_scene_guard'))
+            if guarded:
                 check_live_descent(self.fresh(self.arm))
             command = local.move_timed(self.active['owner'], trajectory['segments'],
                                        math.radians(self.options['speed_deg_s']), tolerance, duration + 8)
             self.wait(self.arm, command, duration + 10, 'command_id',
-                      arm_feedback=check_live_descent if stage in ('descend', 'miss_retreat', 'place_descend') else None)
+                      arm_feedback=check_live_descent if guarded else None)
             target = np.asarray(trajectory['points'][-1]['positions'])[order]
             deadline = time.monotonic() + 5
             while True:
@@ -363,7 +421,7 @@ class RemoteExecution(PickExecution):
                         f'max speed={math.degrees(speed):.3f} deg/s (limit=0.573 deg/s)'
                     )
                 self.active['cancel'].wait(.05)
-            if stage in ('descend', 'miss_retreat', 'place_descend'):
+            if guarded:
                 check_live_descent(sample)
             self.arm_commands += 1
         self.active['last_completed_stage'] = stage
@@ -372,6 +430,8 @@ class RemoteExecution(PickExecution):
         self.active['stage'] = stage
         hand = self.fresh(self.hand)
         opening = self.opening = min(hand['max_width'], .08)
+        if getattr(self, 'planned_opening', opening) != opening:
+            raise RuntimeError('Calibrated hand opening changed since planning')
         if opening <= 0:
             raise RuntimeError('Invalid calibrated hand opening')
         if abs(hand['width'] - opening) <= .001 and not hand['is_grasped']:
@@ -399,6 +459,9 @@ class RemoteExecution(PickExecution):
             self.active['cancel'].wait(.02)
 
     def grasp(self, width):
+        if self.obstacle_guard:
+            state = self.idle()
+            self.obstacle_guard.check(np.asarray(state['O_T_EE']).reshape(4, 4, order='F'), 'pick_close')
         self.active.update(stage='pick_close', holding_object_possible=True)
         failure = None
         for attempt in range(2):

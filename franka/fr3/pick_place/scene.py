@@ -207,7 +207,9 @@ def fit_outline(points, target, table, normal, outline):
             or contour[:,0].max()>=grid.shape[1]-1 or contour[:,1].max()>=grid.shape[0]-1
             or np.max(np.linalg.norm(contour-[x,y],axis=1))>outline['selection_radius']*.95):
         raise ValueError('Target outline reaches the selection boundary')
-    selected=points[labels[coordinates[:,1],coordinates[:,0]]==label]
+    target_mask = labels[coordinates[:,1], coordinates[:,0]] == label
+    selected = points[target_mask]
+    selected_pixels = coordinates[target_mask]*2
     outline['contour']=contour*2
     if len(selected) < 100:
         raise ValueError('Insufficient depth inside the target outline')
@@ -254,4 +256,6 @@ def fit_outline(points, target, table, normal, outline):
                 table_point_base_mm=(table*1000).tolist(),model='convex_image_envelope',
                 outline_widths_mm=((high-low)*1000).tolist(),
                 footprint_base_mm=(footprint*1000).tolist(),
-                visible_surface_base_mm=(selected*1000).tolist())
+                visible_surface_base_mm=(selected*1000).tolist(),
+                visible_surface_pixels=selected_pixels,
+                target_pixel=[x*2, y*2])

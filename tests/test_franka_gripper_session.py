@@ -129,7 +129,7 @@ class GripperSessionTests(PipeSessionCase):
         cases = [dict(width_m=value) for value in (None, True, -.001, .081, float("nan"),
                                                  float("inf"), "0.02")]
         cases += [dict(speed_m_s=value) for value in (0, -.01, .101, True, float("nan"))]
-        cases += [dict(force_n=value) for value in (29, 71, False, float("inf"))]
+        cases += [dict(force_n=value) for value in (9, 71, False, float("inf"))]
         cases += [dict(epsilon_inner_m=value) for value in (-.001, .081, True)]
         cases += [dict(epsilon_outer_m=value) for value in (-.001, .081, float("nan"))]
         cases += [dict(timeout_s=value) for value in (0, 121, True)]
@@ -139,6 +139,13 @@ class GripperSessionTests(PipeSessionCase):
         with self.assertRaisesRegex(ValueError, "Unknown gripper action"):
             session.command(owner, "unknown")
         self.assertEqual(factory.commands(), [])
+
+    def test_ten_newtons_is_forwarded_without_scaling_or_clamping(self):
+        _, session, factory, owner = self.session('success')
+        command = session.command(owner, 'grasp', width_m=.02, force_n=10)
+        self.assertEqual(session.wait(command, 2)['status'], 'succeeded')
+        self.assertEqual(float(factory.commands()[0][4]), 10)
+        self.assertEqual(session.motion(command)['target']['force_n'], 10)
 
     def test_width_checked_against_latest_calibrated_maximum(self):
         _, session, factory, owner = self.session("smallmax")
