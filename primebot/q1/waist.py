@@ -14,6 +14,14 @@ import math
 TOOL = "waist"
 ACTION = "turn_waist"
 CUSTOM_UPPER = ("BIPED_CUSTOM_UPPER", 1014)
+# SDK mode names shared by walking (motion.py), the waist and teleop. Teleop's card
+# runs outside the vendor process, so the tables live here, free of ROS imports.
+WALK = ("BIPED_WALK_RUN", 1002)
+# Stationary biped modes with a direct SDK transition to WALK.
+STANDING_MODES = frozenset({"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_UPPER",
+                            "BIPED_WALK_RUN_DEFAULT", "BIPED_BLIND_TERRAIN", "BIPED_RUN"})
+# Teleop takes the arms only from WALK or a standing mode; terrain and run gaits are excluded.
+TELEOP_ENTRY_MODES = (STANDING_MODES | {WALK[0]}) - {"BIPED_BLIND_TERRAIN", "BIPED_RUN"}
 
 # List all ten joints by name in every frame. The SDK treats missing joints as 0 rad.
 UPPER_JOINTS = (
