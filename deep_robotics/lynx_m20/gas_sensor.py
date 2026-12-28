@@ -52,12 +52,11 @@ def decode_frame(raw: bytes) -> dict[str, float]:
     if not isinstance(rows, list) or len(rows) != len(UNITS):
         raise ValueError("expected six channels")
     result = {}
-    seen = set()
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("invalid channel")
         name = row.get("name")
-        if name not in UNITS or name in seen or row.get("unit") != UNITS[name]:
+        if name not in UNITS or name.lower() in result or row.get("unit") != UNITS[name]:
             raise ValueError("unexpected, duplicate or mismatched channel")
         raw_value = row.get("value")
         if isinstance(raw_value, bool):
@@ -65,7 +64,6 @@ def decode_frame(raw: bytes) -> dict[str, float]:
         value = float(raw_value)
         if not math.isfinite(value):
             raise ValueError("nonfinite concentration")
-        seen.add(name)
         result[name.lower()] = value
     return result
 

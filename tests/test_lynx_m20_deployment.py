@@ -208,39 +208,26 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 device.build_plugins({}, "lynx_m20", Mock())
         nodes.close.assert_called_once_with(stop_motion=False)
 
-    def test_optional_gas_failure_keeps_pro_navigation(self):
-        module = "deep_robotics.lynx_m20.gas_sensor"
-        for failure in (
-            patch.dict(sys.modules, {module: None}),
-            patch(module + ".GasSensorPlugin", side_effect=KeyError("cfg")),
-        ):
-            nodes = Mock(is_pro=True, streams={})
-            with (
-                self.subTest(failure=failure),
-                patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True),
-                patch.object(device, "M20Nodes", return_value=nodes),
-                failure,
-            ):
-                plugins = device.build_plugins({"battery": {"enabled": False}}, "test", Mock())
-                self.assertTrue(any(isinstance(p, device.M20ProNavigationPlugin) for p in plugins))
-                self.assertFalse(any(getattr(p, "PREFIX", None) == "gas_sensor" for p in plugins))
-                nodes.core.start.assert_called_once()
-                nodes.close.assert_not_called()
-
-    def test_failed_gas_publisher_is_not_advertised_to_core(self):
+    def test_optional_gas_failures_are_isolated_from_pro_registration(self):
         from common.vendor_runtime import DriverBundle
 
-        for authorized, failure in (("false", None), ("true", RuntimeError("duplicate lane"))):
+        module = "deep_robotics.lynx_m20.gas_sensor"
+        string_module = {"std_msgs.msg": SimpleNamespace(String=Mock())}
+        failures = {
+            "missing module": (patch.dict(sys.modules, {module: None}), None),
+            "constructor": (patch(module + ".GasSensorPlugin", side_effect=KeyError("cfg")), None),
+            "no publisher": (patch.dict(sys.modules, string_module), None),
+            "duplicate lane": (patch.dict(sys.modules, string_module), RuntimeError("duplicate lane")),
+        }
+        for name, (failure, publisher_error) in failures.items():
             nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
             nodes.core.create_publisher.return_value = None
-            nodes.core.create_publisher.side_effect = failure
+            nodes.core.create_publisher.side_effect = publisher_error
             with (
-                self.subTest(authorized=authorized),
-                patch.dict(os.environ, {
-                    "M20_MODEL_VARIANT": "pro", "M20_GAS_RELAY_EXCLUSIVE": authorized,
-                }, clear=True),
+                self.subTest(failure=name),
+                patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro", "M20_GAS_RELAY_EXCLUSIVE": "true"}, clear=True),
                 patch.object(device, "M20Nodes", return_value=nodes),
-                patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=Mock())}),
+                failure,
                 patch("socket.socket") as sock,
                 self.assertLogs(level="WARNING") as logs,
             ):
