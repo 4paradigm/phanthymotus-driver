@@ -373,6 +373,12 @@ def build_plugins(config, namespace, device):
         device._base_servo = servo
         plugins.append(servo)
 
+    if on("loco_relative_move"):
+        from loco_relative_move import LocoRelativeMovePlugin
+        relative_move = LocoRelativeMovePlugin(device, enabled["loco_relative_move"])
+        device._loco_relative_move = relative_move
+        plugins.append(relative_move)
+
     if on("base_drive"):
         cfg = enabled["base_drive"]
         schema = _action_schema(

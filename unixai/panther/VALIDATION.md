@@ -244,5 +244,41 @@ This follow-up adds no Docker packages, mounts or card declarations.
 
 - **Hardware run on `ae319a3`** (one Panther, saved map): `load_map` returned `localized`; `navigate_to_tag` completed a 0.67 m goal with about 0.23 m overshoot; the next 3.6 m goal aborted about 0.7 m short. Self returns at base_link x 0.15..0.27, y -0.18..-0.08 passed the old `self_filter_box_m` and blocked the Nav2 controller and spin recovery.
 - **Filter box change**: the wider box covers all 676 near-body returns in 10 recorded `/scan` frames. On image `release.261223.cfaf1de`, 10 `/scan` frames had zero near-body returns and `p0`/`p1`/`p2` goals completed, relying on temporary on-robot Nav2 parameters (`GoalAngleCritic.threshold_to_consider=0.2`, `vx_max=0.2`). **Building a new map is not verified on hardware yet.**
-- **Navigation speed limit**: optional `speed` and near-goal deceleration are covered by offline unit tests only; **not verified on physical Panther hardware**.
+- **Navigation speed limit (2026-12-28, `d9aa4df`, image `release.261223.fde313d`)**: Nav2 `vx_max` 0.4 as shipped on the robot; `GoalAngleCritic.threshold_to_consider` still set to 0.2 by hand. Four consecutive goals completed without recovery and the operator saw no overshoot. Speeds are from logged poses; stop errors are the reported pose at rest against the tag.
+  - `speed: 0.5` was rejected and no goal was sent.
+  - `p0`, speed omitted, 0.7 m away: at most 0.15 m/s, stopped 0.04 m from the tag (about 0.23 m overshoot before this change).
+  - `p1`, `speed: 0.2`, 3.8 m: 0.16-0.21 m/s, then about 0.15 m/s near the goal, 28 s, stopped 0.11 m from the tag.
+  - `p2`, speed omitted, 3 m: about 0.4 m/s, then about 0.15 m/s near the goal, 18 s, stopped 0.14 m from the tag.
+  - Back to `p0`, speed omitted, 6.8 m path: about 0.4 m/s, then about 0.15 m/s near the goal, 33 s, stopped 0.02 m and 4 degrees from the tag. A laser-to-map match put the robot 0.19 m from the tag, so localization error is larger than the reported stop error.
+  - Not tested: `stop_nav` during motion and routes longer than about 7 m.
 - **Covered offline**: host socket detection and `/unix_slam/*` fallback when absent; `_host_mode` protocol, empty-reply, `ok: false`, and connection errors; `list_maps`; `load_map` (success without `_call`, unknown map, switch failure clearing `active_map` and blocking navigation, unsettled `_localize` returning `localizing` and blocking navigation); `start_mapping` (duplicate, missing-scan, and active-nav guards; rollback to previous map or `idle`; combined error when rollback fails); `stop_mapping` (archive-before-switch order, missing `<name>.yaml` guard, switch-failure cleanup); archived `free_thresh` clamping (`0.25 -> 0.196` leaving vendor original and `0.196` untouched); and `unload_map`.
+
+## Closed-loop relative base motion (`loco_relative_move`) — 2026-12-24
+
+- **Machine**: Beijing 3F UniX AI Panther Pro (`10.100.129.74`).
+- **Tested image**: `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/unixai/panther:release.261223.65d5c5a` (commit `65d5c5a`), running with shipped defaults (`plugins.loco_relative_move.enabled: true`, `movebase3_drive_controller` active, `/cmd_vel` matched, `/odom` fresh).
+- **Measured quantitative moves (body frame, pure `/odom` closed-loop, no obstacle avoidance)**:
+  - Forward `+0.50 m` (`slow`, `panther_relmove_35bcbbd4b17b`): actual `x=0.4888 m, y=0.0006 m, yaw=-0.17 deg`, error **`1.12 cm` / `0.17 deg`**, `0` corrections, `5.18 s`, `stop_confirmed=true` (11 zeros).
+  - Backward `-0.50 m` (`normal`, `panther_relmove_58d12c644b3c`): actual `x=-0.4867 m, y=0.0006 m, yaw=-0.42 deg`, error **`1.33 cm` / `0.42 deg`**, `0` corrections, `3.95 s`, `stop_confirmed=true` (11 zeros).
+  - Strafe left `+0.20 m` (`normal`, `panther_relmove_0d8441c7c274`): actual `x=0.0008 m, y=0.1894 m, yaw=-0.39 deg`, error **`1.07 cm` / `0.39 deg`**, `0` corrections, `3.05 s`, `stop_confirmed=true` (11 zeros).
+  - Strafe right `-0.20 m` (`normal`, `panther_relmove_d5baeed7acf7`): actual `x=0.0001 m, y=-0.1896 m, yaw=0.01 deg`, error **`1.04 cm` / `-0.01 deg`**, `0` corrections, `3.34 s`, `stop_confirmed=true` (10 zeros).
+  - Rotate left `+90 deg` (`normal`, `panther_relmove_dfb167ed4462`): actual `x=0.0003 m, y=-0.0069 m, yaw=90.16 deg`, error **`0.69 cm` / `-0.16 deg`**, `0` corrections, `5.30 s`, `stop_confirmed=true` (10 zeros).
+  - Rotate right `-90 deg` (`normal`, `panther_relmove_ae6cd3fb4cdd`): actual `x=0.0020 m, y=0.0008 m, yaw=-89.57 deg`, error **`0.21 cm` / `-0.43 deg`**, `0` corrections, `5.21 s`, `stop_confirmed=true` (11 zeros).
+- **Arbitration, interruption & canvas UI**:
+  - Calling `base_drive.move` while `loco_relative_move` (`panther_relmove_85c1d26da7d2`, `x=0.5, slow`) was running was rejected via `_base_gate` (`loco_relative_move owns the chassis; stop it and confirm zero velocity first`).
+  - Calling `loco_relative_move.stop` 1 s into that move halted cleanly at `x=0.0969 m` (`status=cancelled`, `reason=cancelled_by_request`, `stop_confirmed=true`, 11 zeros, `1.74 s`).
+  - Verified `loco_relative_move` card rendered and dispatched on the Web Canvas (`panther_relmove_5ac124725225`).
+- **Final-revision hardware verification — 2026-12-24**:
+  - **Machine**: Beijing 3F UniX AI Panther Pro (`10.100.129.74`).
+  - **Tested image**: `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/unixai/panther:release.261224.eebd8c1` (commit `d07025d`), running with shipped defaults (`cmd_vel_timeout <= 0.5 s` check passed on `start`, `DEFAULT_POS_JUMP_SLACK_M=0.05 m`, `DEFAULT_YAW_JUMP_SLACK_DEG=5.0 deg`, speed-scaled stall budget `max_stall_travel_m=0.40 m` / `0.8 s` floor):
+    - Forward `+0.50 m` (`normal`, `panther_relmove_4d2c5a9f82f8`): actual `x=0.4886 m, y=-0.0009 m, yaw=-0.31 deg`, error **`1.14 cm` / `0.31 deg`**, `0` corrections, `settled=true`, `3.99 s`, `stop_confirmed=true` (11 zeros).
+    - Backward `-0.50 m` (`normal`, `panther_relmove_cc9844e337b3`): actual `x=-0.4905 m, y=0.0006 m, yaw=-0.48 deg`, error **`0.95 cm` / `0.48 deg`**, `0` corrections, `settled=true`, `4.41 s`, `stop_confirmed=true` (11 zeros).
+    - Fast forward `+0.30 m` (`fast`, `panther_relmove_41630b0949b3`): actual `x=0.2912 m, y=0.0 m, yaw=0.04 deg`, error **`0.88 cm` / `-0.04 deg`**, `0` corrections, `settled=true`, `3.55 s`, `stop_confirmed=true` (10 zeros).
+    - Fast backward `-0.30 m` (`fast`, `panther_relmove_d57052a54f1e`): actual `x=-0.2890 m, y=-0.0001 m, yaw=0.06 deg`, error **`1.10 cm` / `-0.06 deg`**, `0` corrections, `settled=true`, `3.15 s`, `stop_confirmed=true` (11 zeros).
+    - Strafe left `+0.30 m` (`normal`, `panther_relmove_2285ad35b006`): actual `x=0.0006 m, y=0.2915 m, yaw=-0.45 deg`, error **`0.86 cm` / `0.45 deg`**, `0` corrections, `settled=true`, `3.37 s`, `stop_confirmed=true` (11 zeros).
+    - Strafe right `-0.30 m` (`normal`, `panther_relmove_e0715bdd8638`): actual `x=0.0004 m, y=-0.2876 m, yaw=0.12 deg`, error **`1.24 cm` / `-0.12 deg`**, `0` corrections, `settled=true`, `3.08 s`, `stop_confirmed=true` (11 zeros).
+    - Rotate left `+90 deg` (`normal`, `panther_relmove_06f913491804`): actual `x=0.0033 m, y=-0.0025 m, yaw=89.64 deg`, error **`0.42 cm` / `0.36 deg`**, `0` corrections, `settled=true`, `6.18 s`, `stop_confirmed=true` (11 zeros).
+    - Rotate right `-90 deg` (`normal`, `panther_relmove_170325ad4e22`): actual `x=0.0006 m, y=0.0002 m, yaw=-89.63 deg`, error **`0.06 cm` / `-0.37 deg`**, `0` corrections, `settled=true`, `5.27 s`, `stop_confirmed=true` (11 zeros).
+    - Cross-card `base_drive.stop` preemption (`panther_relmove_b6d4f6b9bd77`, `x=0.5, slow` -> `base_drive.stop` at 1 s): halted at `x=0.0761 m`, returning `state=idle, stopped=true, stop_confirmed=true, reason=cancelled_by_base_drive` (11 zeros, `1.57 s`).
+    - Sub-tolerance `move(x=0.02, y=0, yaw_deg=0)` previously confirmed on `b02e76c` (`release.261224.5db1e1c`): returned synchronously `state=idle, noop=true, requested_below_tolerance=true, stop_confirmed=true` without commanding motion.
+  - **On-site Master acceptance — 2026-12-25**: verified live on Beijing 3F Panther Pro (`10.100.129.74`) with image `release.261224.645e70a` (commit `1d30819`) via Web Canvas and MCP; the only post-acceptance change is renaming the public cancel action from `cancel` to `stop_move` (and updating `x-hooks`) to match `unitree/g1`, `agilex/bunker-mini`, `rokae/helios`, `noetix/bumi`, and `primebot/q1`.
