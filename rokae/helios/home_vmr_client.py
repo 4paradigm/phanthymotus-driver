@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 from pathlib import Path
@@ -162,7 +161,7 @@ class VmrClient:
         ven["VMR_PORT"] = str(self.port)
         try:
             self._vision_process = subprocess.Popen(
-                [str(self.python), "-P", "-m", "rokae.helios_home.dock_vision",
+                [str(self.python), "-P", "-m", "rokae.helios.dock_vision",
                  self.vision_state_path],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -210,7 +209,7 @@ class VmrClient:
             try:
                 with child:
                     self._process = subprocess.Popen(
-                        [str(self.python), "-P", "-m", "rokae.helios_home.vmr_worker",
+                        [str(self.python), "-P", "-m", "rokae.helios.home_vmr_worker",
                          self.host, str(self.port), str(child.fileno())],
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,

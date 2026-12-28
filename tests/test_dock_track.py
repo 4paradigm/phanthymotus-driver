@@ -3,7 +3,7 @@
 import math
 import random
 
-from rokae.helios_home import dock_track as dt
+from rokae.helios import dock_track as dt
 
 
 def test_base_map_roundtrip():

@@ -44,5 +44,14 @@ Measured values behind the configuration:
 - Charging current is reported negative on this chassis (−8200 mA while
   charging, +1800 mA off the dock) → `charging_current_negative: true`.
 
-Open: the push-in and post-seat charge trigger above are validated in
-simulation only; the next on-robot runs confirm charging current.
+Push-in on the robot (image `release.261223.48a0224`, trace
+`dock-20261223-104821.jsonl`): `charge_arrive` at s = 1.230 m, push-in target
+1.261 m (seat + 0.015), pushed 3.47 cm at 0.03 m/s and stopped on `target`;
+`go_home` then reported `completed`, which with `require_charge_confirmation:
+true` means a charging current was measured with `charge_arrive`. One run so
+far; further runs extend this record.
+
+Blind reverse after losing the V block (30 traces, 2026-12-23): in seated runs
+the base reversed at most 0.19 m past the last live fused fit →
+`vslot_blind_max_m: 0.35` caps reverse past the last fit; it does not bind in
+any seated run.

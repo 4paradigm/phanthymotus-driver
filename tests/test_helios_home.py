@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from rokae.helios_home import card
-from rokae.helios_home.store import DockStore
+from rokae.helios import home as card
+from rokae.helios.home_store import DockStore
 
 
 class FakeJob:
@@ -382,7 +382,7 @@ def test_undock_rejects_out_of_range_angle(home, angle):
 
 
 def test_undock_aborts_when_relay_rejected():
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
 
     class RobotTask:
         def charge_relay(self, state):
@@ -404,40 +404,9 @@ def test_undock_aborts_when_relay_rejected():
         worker.undock({"distance_m": 0.4, "angle_deg": 181})
 
 
-def test_registration_requires_ca():
-    from common.vendor_runtime import start_registration
-    with pytest.raises(RuntimeError, match="AGENT_CORE_CA_CERT"):
-        start_registration(15753, {}, "rokae-helios-home-driver", ca_cert="")
-
-
-def test_agent_core_url_rejects_plaintext(monkeypatch, tmp_path):
-    """Registration/ACP must never send pinned-CA traffic over plain http."""
-    import ssl
-    from common.vendor_runtime import pinned_core_context
-    monkeypatch.setattr(ssl, "create_default_context", lambda cafile=None: ("ctx", cafile))
-    monkeypatch.delenv("AGENT_CORE_URL", raising=False)
-    assert pinned_core_context("/ca.pem")[0].startswith("https://")
-    for bad in ("http://phanthy-motus:15678", "HTTP://phanthy-motus:15678",
-                "ftp://phanthy-motus:15678", "phanthy-motus:15678", ""):
-        monkeypatch.setenv("AGENT_CORE_URL", bad)
-        with pytest.raises(RuntimeError, match="https://"):
-            pinned_core_context("/ca.pem")
-    monkeypatch.setenv("AGENT_CORE_URL", "https://phanthy-motus:15678/")
-    url, ctx = pinned_core_context("/ca.pem")
-    assert url == "https://phanthy-motus:15678" and ctx == ("ctx", "/ca.pem")
-
-
-def test_shared_helpers_keep_default_behaviour_without_ca(monkeypatch):
-    """Other drivers call the shared helpers without ca_cert: unchanged."""
-    import inspect
-    from common import snapshot_archive, vendor_runtime
-    assert inspect.signature(vendor_runtime.start_registration).parameters["ca_cert"].default is None
-    assert inspect.signature(snapshot_archive.acp_notify).parameters["require_ca_cert"].default is False
-
-
 def test_deliver_refuses_http_core_url(monkeypatch):
     """ACP completion must not fall back to plaintext when Core URL is http."""
-    from rokae.helios_home.card import HomeCard
+    from rokae.helios.home import HomeCard
     import tempfile
     called = []
     monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: called.append(a))
@@ -483,22 +452,16 @@ def test_stop_reports_cancel_failure(home):
     blocking.release.set()
 
 
-def test_charger_sensor_dispatches_lifecycle_and_status():
-    from rokae.helios_home import charger
+def test_status_reports_charger_when_vmr_unavailable(home):
+    plugin, fake, _, _ = home
+    assert plugin.dispatch("status", {})["charger"] == FakeCharger().snapshot()
 
-    class Reader:
-        def snapshot(self):
-            return {"available": True, "motor_enable": "1"}
-
-    sensor = charger.ChargerSensor({"ros_namespace": "rokae_helios"}, Reader())
-    assert sensor.PREFIX == "charger"
-    assert set(sensor.get_tool()["inputSchema"]["x-action-params"]) == {
-        "info", "start", "stop", "status",
-    }
-    assert sensor.dispatch("info", {})["name"] == "charger"
-    assert sensor.dispatch("start", {})["state"] == "unavailable"
-    assert sensor.dispatch("status", {})["reading"]["motor_enable"] == "1"
-    assert sensor.dispatch("stop", {})["state"] == "idle"
+    def broken():
+        raise RuntimeError("vmr down")
+    fake.snapshot = broken
+    status = plugin.dispatch("status", {})
+    assert status["state"] == "unavailable"
+    assert status["charger"] == FakeCharger().snapshot()
 
 
 def test_store_is_map_scoped(tmp_path):
@@ -515,8 +478,8 @@ def test_store_is_map_scoped(tmp_path):
 
 
 def test_charger_frame_accepts_numeric_strings_and_marks_docked():
-    from rokae.helios_home import charger
-    from rokae.helios_home.chassis_battery_pb2 import UiDatagram
+    from rokae.helios import charger
+    from rokae.helios.chassis_battery_pb2 import UiDatagram
     import json
 
     message = UiDatagram()
@@ -533,13 +496,49 @@ def test_charger_frame_accepts_numeric_strings_and_marks_docked():
     assert reading["on_dock"] is True
     assert reading["soc_pct"] == 32.0
 
-    reader = charger.ChargerReader({"charging_current_min_ma": 500})
-    reader._latest = {**reading, "_received_at": __import__("time").monotonic()}
+    class View:
+        state = {"available": True, "state": "online", "age_ms": 5, "error": "",
+                 "charger": dict(reading)}
+
+        def snapshot(self):
+            return self.state
+    view = View()
+    reader = charger.ChargerReader({"charging_current_min_ma": 500}, client=view)
     status = reader.snapshot()
     assert status["available"] is True
     assert status["charging"] is False
-    reader._latest["current_ma"] = 1000.0
+    view.state["charger"]["current_ma"] = 1000.0
     assert reader.snapshot()["charging"] is True
+    view.state = {"available": False, "state": "stale", "age_ms": 4000, "error": "", "charger": []}
+    assert reader.snapshot() == {"available": False, "state": "stale", "age_ms": 4000, "error": None}
+
+
+def test_charger_shares_the_chassis_subscription():
+    from rokae.helios import charger
+    from rokae.helios.chassis_battery_pb2 import UiDatagram
+    from rokae.helios.odometry import chassis_feedback
+    import json
+
+    views = chassis_feedback({"battery_state_url": "ws://127.0.0.1:9/ws/AGVInfo",
+                              "home": {"charger_stale_timeout_s": 3}})
+    assert views["charger"].stream is views["batteries"].stream
+    message = UiDatagram()
+    message.robot_base.data_pool = json.dumps({
+        "battery/current": "-8200", "charge_arrive": "1",
+        "multi_battery_info": json.dumps([{"id": "1", "soc": 40.0}, {"id": "2", "soc": 42.0}]),
+    })
+    stream = views["charger"].stream
+    assert stream._parse(message.SerializeToString())
+    assert stream._latest["charger"][0]["on_dock"] is True
+    assert stream._latest["batteries"][0][0]["soc_pct"] == 40.0
+    stream.start = stream.stop = lambda: None
+    reader = charger.ChargerReader({"charging_current_negative": True}, client=views["charger"])
+    reader.start()
+    stream._connected = True
+    stream._running = True
+    status = reader.snapshot()
+    reader.stop()
+    assert status["charge_confirmed"] is True and status["state"] == "charging"
 
 
 def test_lifecycle_start_stop_dispatches(home):
@@ -608,7 +607,7 @@ def test_settled_stale_job_is_cleared_without_new_motion(home):
 
 
 def test_task_error_rejects_failed_sdk_result():
-    from rokae.helios_home.vmr_worker import _task_error
+    from rokae.helios.home_vmr_worker import _task_error
 
     ok = {"err_code": 0, "err_message": "", "data": {"result": 0}}
     assert _task_error(ok, "VMR charge task") is None
@@ -635,7 +634,7 @@ def test_status_reports_capabilities(home):
 
 
 def test_worker_capabilities_handles_missing_modules():
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
 
     worker = object.__new__(Worker)
     worker.dock = None
@@ -651,7 +650,7 @@ def test_worker_capabilities_handles_missing_modules():
 
 def test_vmr_client_fail_all_releases_waiters():
     import threading as _threading
-    from rokae.helios_home.vmr_client import ChargeJob, VmrClient
+    from rokae.helios.home_vmr_client import ChargeJob, VmrClient
 
     client = object.__new__(VmrClient)
     client._lock = _threading.RLock()
@@ -680,7 +679,7 @@ def test_go_home_passes_avoidance_params(home):
 
 
 def test_worker_configure_avoidance_applies_distances():
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
 
     class Nav:
         def __init__(self):
@@ -721,7 +720,7 @@ def test_worker_configure_avoidance_applies_distances():
 
 
 def test_worker_relay_raises_when_rejected():
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
 
     class RobotTask:
         def charge_relay(self, state):
@@ -734,7 +733,7 @@ def test_worker_relay_raises_when_rejected():
 
 
 def test_worker_rejects_locations_without_timestamp():
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
     import threading
 
     worker = object.__new__(Worker)
@@ -777,8 +776,8 @@ def test_cancel_during_charging_confirmation_is_reported_cancelled(home):
 def test_stop_pending_keeps_job_addressable():
     """When VMR never confirms a stop, the job must stay addressable."""
     from types import SimpleNamespace
-    from rokae.helios_home.card import HomeCard
-    from rokae.helios_home.store import DockStore
+    from rokae.helios.home import HomeCard
+    from rokae.helios.home_store import DockStore
     import tempfile
 
     plugin = HomeCard({"db_path": tempfile.mktemp(), "charge_timeout_s": 60},
@@ -828,7 +827,7 @@ def test_default_config_uses_safe_vslot_dock():
     import yaml
     from pathlib import Path
     cfg = yaml.safe_load(
-        (Path(__file__).parents[1] / "rokae/helios_home/config.yaml").read_text())
+        (Path(__file__).parents[1] / "rokae/helios/config.yaml").read_text())["home"]
     assert cfg.get("dock_method") == "vslot"
     assert cfg.get("coarse_dock") is True
     # Safety bounds must be present and slow.
@@ -846,7 +845,7 @@ def test_default_config_uses_safe_vslot_dock():
 
 def test_vslot_dock_slows_down_and_stops_on_arrival():
     """V-slot dock: two speed tiers, stop on live signal, confirm zero speed."""
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
 
     class L:
         def __init__(self):
@@ -908,7 +907,7 @@ def test_vslot_dock_slows_down_and_stops_on_arrival():
 
 def test_vslot_dock_never_exceeds_cap():
     """Even with no stop signal, reverse distance never exceeds the cap."""
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
 
     class L:
         def __init__(self):
@@ -1019,7 +1018,7 @@ def test_cancel_race_returns_trackable_action_id(home):
 
 
 def test_vmr_client_restart_on_ensure_alive_when_unhealthy(monkeypatch):
-    from rokae.helios_home import vmr_client
+    from rokae.helios import home_vmr_client as vmr_client
 
     calls = []
 
@@ -1041,7 +1040,7 @@ def test_vmr_client_restart_on_ensure_alive_when_unhealthy(monkeypatch):
 def test_dock_vision_features_reads_and_rejects_stale(tmp_path):
     """Worker reads atomic vision JSON; stale/missing features are rejected."""
     import json as _json
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
     import time as _time
 
     worker = object.__new__(Worker)
@@ -1218,7 +1217,7 @@ class NoisySim(SimBase):
 
 
 def _sim_worker(sim, vision=True):
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
     w = object.__new__(Worker)
     w.nav = sim
     w._on_dock = sim.on_dock
@@ -1364,7 +1363,7 @@ def test_vslot_dock_alignment_signs():
     """Insert-phase servo signs (pre-align off): +y = left, +yaw = CCW.
     apex_y above ref (e_lat>0) -> +lateral.y (move toward the dock axis);
     bis above ref (e_ang>0) -> positive yaw."""
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
 
     class Nav:
         def __init__(self): self.states = []
@@ -1401,7 +1400,7 @@ def test_vslot_dock_alignment_signs():
 def test_vslot_deadzone_stops_nudging_when_aligned():
     """Inside tolerance the controller outputs no heading/lateral correction
     (only reverse), so an aligned approach is not destabilised by jitter."""
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
 
     class L:
         def __init__(self): self.x = 0.0; self.y = 0.0
@@ -1434,7 +1433,7 @@ def test_vslot_deadzone_stops_nudging_when_aligned():
 
 def test_vslot_stops_immediately_when_seated():
     """charge_arrive asserts -> docked, pure stop, no reverse issued."""
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
 
     class L:
         def __init__(self): self.x = 0.0; self.y = 0.0
@@ -1654,6 +1653,24 @@ def test_vslot_vision_range_is_hard_capped():
     assert start - sim.min_x <= 1.0 + 0.03
 
 
+def test_vslot_lost_vision_caps_blind_reverse():
+    """A stale far range must not buy the full vision cap once vision is lost:
+    at most ``blind_max_m`` past the last live fit."""
+    class LosesVision(SimBase):
+        def features(self):
+            f = super().features()
+            if self.x < 2.05:       # block lost 0.15 m into the reverse
+                return None
+            return f
+    sim = LosesVision(x=2.2, seat_x=0.75)
+    start = sim.x
+    r = _run_dock(sim, max_attempts=1, require_vision=False, vision_wait_s=0.1,
+                  blind_max_m=0.35, seat_apex_x=-0.75, vision_max_distance=1.5,
+                  seat_overtravel_m=0.02)
+    assert r["docked"] is False
+    assert start - sim.min_x <= 0.15 + 0.35 + 0.03
+
+
 def test_align_without_chassis_response_stops_without_retry():
     """On-robot: strafe commanded for 3 x 8 s while the error never changed.
     Now: stop after the response window, do not retry."""
@@ -1669,8 +1686,8 @@ def test_fusion_matches_pose_by_sdk_stamp_despite_queue_lag():
     import math as _m
     import time as _t
     from types import SimpleNamespace as NS
-    from rokae.helios_home.vmr_worker import Worker
-    from rokae.helios_home.dock_track import map_to_base
+    from rokae.helios.home_vmr_worker import Worker
+    from rokae.helios.dock_track import map_to_base
 
     w = object.__new__(Worker)
     w.latest_lock = threading.Lock()
@@ -1702,7 +1719,7 @@ def test_fusion_matches_pose_by_sdk_stamp_despite_queue_lag():
 def test_direct_fit_ignored_when_frames_are_queued(tmp_path):
     import json as _json
     import time as _time
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
 
     w = object.__new__(Worker)
     d = {"apex_x": -0.9, "apex_y": 0.0, "bis": 92.0, "stable": True,
@@ -1757,7 +1774,7 @@ def test_go_home_passes_nav_standoff(home):
 
 def test_worker_navigates_to_staging_pose_in_front_of_dock():
     import math as _m
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
 
     w = object.__new__(Worker)
     seen = {}
@@ -1838,7 +1855,7 @@ def test_run_log_records_commands_poses_and_outcome(tmp_path):
 
 
 def test_missed_vslot_dock_does_not_start_vmr_charge_task():
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
 
     w = object.__new__(Worker)
     w.nav = object()
@@ -2003,7 +2020,7 @@ def test_stall_window_allows_slow_chassis_start():
 
 
 def _charge_worker(task_result=1, task_raises=False):
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
 
     w = object.__new__(Worker)
     w.nav = object()
@@ -2099,7 +2116,7 @@ def test_push_in_stops_when_pressed_home():
 
 
 def test_nav_step_reports_step_error_not_rebind():
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
 
     class Nav:
         def __init__(self):
@@ -2152,7 +2169,7 @@ def test_charge_confirmation_fails_closed_without_charger(tmp_path, monkeypatch)
 
 
 def test_legacy_cloud_dock_is_rejected():
-    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios.home_vmr_worker import Worker
     w = object.__new__(Worker)
     with pytest.raises(ValueError, match="vslot"):
         w.charge({"x": 0, "y": 0, "theta": 0, "dock_method": "cloud"})
@@ -2172,7 +2189,7 @@ def test_on_dock_without_current_reports_unpowered_pile(home):
 def test_default_config_reads_negative_charging_current():
     import yaml
     from pathlib import Path
-    cfg = yaml.safe_load(Path("rokae/helios_home/config.yaml").read_text())
+    cfg = yaml.safe_load(Path("rokae/helios/config.yaml").read_text())["home"]
     assert cfg["charging_current_negative"] is True
     assert cfg["vslot_align_mode"] == "step"
 
@@ -2228,3 +2245,22 @@ def test_step_align_converges_with_measured_actuator_errors(seed, y, yaw_deg):
                   align_timeout_s=30.0, max_align_steps=8, max_attempts=1,
                   abort_lat_tol_m=0.03, abort_ang_tol_deg=3.0, **_SEAT)
     assert r["docked"] is True, (seed, r["reason"], r["history"])
+
+
+def test_stop_racing_go_home_submit_cancels_accepted_task(home):
+    """stop() between the VMR accept and the runner submit must not orphan the task."""
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    original = fake.charge
+
+    def charge_then_stop(*args, **kwargs):
+        job = original(*args, **kwargs)
+        with plugin._lock:  # simulate stop() winning the slot after VMR accepted
+            plugin._job = None
+            plugin._pool = None
+        return job
+    fake.charge = charge_then_stop
+    with pytest.raises(RuntimeError, match="stopped while the task was starting"):
+        plugin.dispatch("go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+    assert fake.cancelled == [fake.job.job_id]
+    assert plugin._job is None

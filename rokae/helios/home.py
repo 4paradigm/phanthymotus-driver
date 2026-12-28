@@ -13,8 +13,8 @@ from uuid import uuid4
 from common.snapshot_archive import acp_notify
 from common.vendor_runtime import action_schema, tool
 
-from .store import DockStore
-from .vmr_client import VmrClient, VmrUnavailable
+from .home_store import DockStore
+from .home_vmr_client import VmrClient, VmrUnavailable
 
 _MAX_GO_HOME_TIMEOUT = 1800
 
@@ -42,6 +42,73 @@ class _MarkedActionId(str):
     response_mark = True
 
 
+# V-slot dock options: worker option -> (type, default, config key).  The key
+# defaults to ``vslot_<option>``; units follow the key suffix (_m, _mps, ...).
+# Meanings and measured bases are documented next to each key in config.yaml.
+_DOCK_OPTS = {
+    "max_distance": (float, 0.6, "vslot_max_distance_m"),
+    "fast_speed": (float, 0.15, "vslot_fast_speed_mps"),
+    "slow_speed": (float, 0.05, "vslot_slow_speed_mps"),
+    "slow_when_remaining": (float, 0.2, "vslot_slow_when_remaining_m"),
+    "align": (bool, False),
+    "k_lat": (float, 0.8),
+    "k_ang": (float, 0.02),
+    "k_y": (float, 0.8),
+    "y_ref": (float, -0.046),
+    "angle_ref": (float, 92.8),
+    "max_yaw_rate": (float, 0.20, "vslot_max_yaw_rate_rps"),
+    "align_from_m": (float, 0.50),
+    "max_lateral_speed": (float, 0.05, "vslot_max_lateral_speed_mps"),
+    "fine_from_m": (float, 0.15),
+    "coarse_lat_tol_m": (float, 0.015),
+    "coarse_ang_tol_deg": (float, 1.5),
+    "fine_lat_tol_m": (float, 0.008),
+    "fine_ang_tol_deg": (float, 0.8),
+    "lateral_sign": (float, 1.0),
+    "yaw_sign": (float, 1.0),
+    "pre_align": (bool, True),
+    "align_timeout_s": (float, 8.0),
+    "align_hold_s": (float, 0.3),
+    "align_min_lateral_speed": (float, 0.01, "vslot_align_min_lateral_mps"),
+    "align_min_yaw_rate": (float, 0.02, "vslot_align_min_yaw_rps"),
+    "diverge_lat_m": (float, 0.015),
+    "diverge_ang_deg": (float, 3.0),
+    "max_attempts": (int, 3),
+    "backoff_m": (float, 0.20),
+    "abort_lat_tol_m": (float, 0.03),
+    "abort_ang_tol_deg": (float, 3.0),
+    "bad_duration_s": (float, 0.5),
+    "commit_m": (float, 0.06),
+    "seat_wait_s": (float, 1.5),
+    "stall_s": (float, 2.0),
+    "require_vision": (bool, False),
+    "vision_wait_s": (float, 1.5),
+    "seat_overtravel_m": (float, 0.015),
+    "cmd_cap_factor": (float, 1.5),
+    "align_lat_tol_m": (float, 0.008),
+    "align_ang_tol_deg": (float, 1.0),
+    "decouple": (bool, True),
+    "vision_max_distance": (float, 1.5, "vslot_vision_max_distance_m"),
+    "blind_max_m": (float, 0.35),
+    "align_response_s": (float, 3.0),
+    "max_align_shift_m": (float, 0.6),
+    "settle_s": (float, 2.5),
+    "diverge_grace_s": (float, 1.5),
+    "charge_on_miss": (bool, False),
+    "charge_task_when_docked": (bool, True),
+    "push_min_m": (float, 0.012),
+    "push_max_m": (float, 0.035),
+    "push_speed": (float, 0.03, "vslot_push_speed_mps"),
+    "align_mode": (str, "step"),
+    "step_lateral_sign": (float, 1.0),
+    "max_align_steps": (int, 6),
+    "stall_start_s": (float, 3.0),
+    "at_seat_m": (float, 0.03),
+    "step_lat_tol": (float, 0.015, "vslot_step_lat_tol_m"),
+    "step_ang_tol": (float, 1.5, "vslot_step_ang_tol_deg"),
+}
+
+
 class HomeCard:
     PREFIX = "home"
 
@@ -64,88 +131,10 @@ class HomeCard:
         self.coarse_dock = bool(config.get("coarse_dock", True))
         self.dock_method = str(config.get("dock_method", "vslot"))
         # V-slot reverse: safety-capped, frame-by-frame, stop on live signal.
-        self.dock_opts = {
-            "max_distance": float(config.get("vslot_max_distance_m", 0.6)),
-            "fast_speed": float(config.get("vslot_fast_speed_mps", 0.15)),
-            "slow_speed": float(config.get("vslot_slow_speed_mps", 0.05)),
-            "slow_when_remaining": float(config.get("vslot_slow_when_remaining_m", 0.2)),
-            # Rear-camera 3-DOF closed-loop alignment (dock_vision fit).
-            "align": bool(config.get("vslot_align", False)),
-            "k_lat": float(config.get("vslot_k_lat", 0.8)),
-            "k_ang": float(config.get("vslot_k_ang", 0.02)),
-            "k_y": float(config.get("vslot_k_y", 0.8)),
-            "y_ref": float(config.get("vslot_y_ref", -0.046)),
-            "angle_ref": float(config.get("vslot_angle_ref", 92.8)),
-            "max_yaw_rate": float(config.get("vslot_max_yaw_rate_rps", 0.20)),
-            "align_from_m": float(config.get("vslot_align_from_m", 0.50)),
-            # Omni lateral correction + two-tier (coarse/fine) deadzone.
-            "max_lateral_speed": float(config.get("vslot_max_lateral_speed_mps", 0.05)),
-            "fine_from_m": float(config.get("vslot_fine_from_m", 0.15)),
-            "coarse_lat_tol_m": float(config.get("vslot_coarse_lat_tol_m", 0.015)),
-            "coarse_ang_tol_deg": float(config.get("vslot_coarse_ang_tol_deg", 1.5)),
-            "fine_lat_tol_m": float(config.get("vslot_fine_lat_tol_m", 0.008)),
-            "fine_ang_tol_deg": float(config.get("vslot_fine_ang_tol_deg", 0.8)),
-            # Control signs (base frame +y left, +yaw CCW).  Flip only after an
-            # on-robot trace shows the error growing.
-            "lateral_sign": float(config.get("vslot_lateral_sign", 1.0)),
-            "yaw_sign": float(config.get("vslot_yaw_sign", 1.0)),
-            # Align-before-insert, retry with absolute position tracking.
-            "pre_align": bool(config.get("vslot_pre_align", True)),
-            "align_timeout_s": float(config.get("vslot_align_timeout_s", 8.0)),
-            "align_hold_s": float(config.get("vslot_align_hold_s", 0.3)),
-            "align_min_lateral_speed": float(config.get("vslot_align_min_lateral_mps", 0.01)),
-            "align_min_yaw_rate": float(config.get("vslot_align_min_yaw_rps", 0.02)),
-            "diverge_lat_m": float(config.get("vslot_diverge_lat_m", 0.015)),
-            "diverge_ang_deg": float(config.get("vslot_diverge_ang_deg", 3.0)),
-            "max_attempts": int(config.get("vslot_max_attempts", 3)),
-            "backoff_m": float(config.get("vslot_backoff_m", 0.20)),
-            "abort_lat_tol_m": float(config.get("vslot_abort_lat_tol_m", 0.03)),
-            "abort_ang_tol_deg": float(config.get("vslot_abort_ang_tol_deg", 3.0)),
-            "bad_duration_s": float(config.get("vslot_bad_duration_s", 0.5)),
-            "commit_m": float(config.get("vslot_commit_m", 0.06)),
-            "seat_wait_s": float(config.get("vslot_seat_wait_s", 1.5)),
-            "stall_s": float(config.get("vslot_stall_s", 2.0)),
-            "require_vision": bool(config.get("vslot_require_vision", False)),
-            "vision_wait_s": float(config.get("vslot_vision_wait_s", 1.5)),
-            "seat_apex_x": (float(config["vslot_seat_apex_x"])
-                            if config.get("vslot_seat_apex_x") is not None else None),
-            "seat_overtravel_m": float(config.get("vslot_seat_overtravel_m", 0.015)),
-            "cmd_cap_factor": float(config.get("vslot_cmd_cap_factor", 1.5)),
-            # Stationary alignment target before insertion (tighter than the
-            # coarse insert deadzone now that the fused track is ~mm-level).
-            "align_lat_tol_m": float(config.get("vslot_align_lat_tol_m", 0.008)),
-            "align_ang_tol_deg": float(config.get("vslot_align_ang_tol_deg", 1.0)),
-            # Lateral error = base distance from the dock axis (heading-free).
-            "decouple": bool(config.get("vslot_decouple", True)),
-            # Dock moved by hand: with seat_apex_x calibrated the measured
-            # range decides how far to reverse, bounded by this hard cap.
-            "vision_max_distance": float(config.get("vslot_vision_max_distance_m", 1.5)),
-            "align_response_s": float(config.get("vslot_align_response_s", 3.0)),
-            "max_align_shift_m": float(config.get("vslot_max_align_shift_m", 0.6)),
-            # Stop for real before aligning; ignore divergence while the
-            # chassis is still answering the previous command.
-            "settle_s": float(config.get("vslot_settle_s", 2.5)),
-            "diverge_grace_s": float(config.get("vslot_diverge_grace_s", 1.5)),
-            # Start the VMR charge task even when the V-slot dock missed.
-            "charge_on_miss": bool(config.get("vslot_charge_on_miss", False)),
-            # Run the VMR charge task even after charge_arrive (old behaviour).
-            "charge_task_when_docked": bool(config.get("vslot_charge_task_when_docked", True)),
-            # Seat the spring contacts after charge_arrive (bounded push-in).
-            "push_min_m": float(config.get("vslot_push_min_m", 0.012)),
-            "push_max_m": float(config.get("vslot_push_max_m", 0.035)),
-            "push_speed": float(config.get("vslot_push_speed_mps", 0.03)),
-            # Measure-step-measure alignment with VMR closed-loop motions
-            # ("step") or the continuous 20 Hz speed servo ("servo").
-            "align_mode": str(config.get("vslot_align_mode", "step")),
-            "step_lateral_sign": float(config.get("vslot_step_lateral_sign", 1.0)),
-            "max_align_steps": int(config.get("vslot_max_align_steps", 6)),
-            "stall_start_s": float(config.get("vslot_stall_start_s", 3.0)),
-            "at_seat_m": float(config.get("vslot_at_seat_m", 0.03)),
-            # Step-alignment target, matched to what the chassis can execute
-            # (moves overshoot ~1.5 cm, rotations < ~2.4 deg are unreliable).
-            "step_lat_tol": float(config.get("vslot_step_lat_tol_m", 0.015)),
-            "step_ang_tol": float(config.get("vslot_step_ang_tol_deg", 1.5)),
-        }
+        self.dock_opts = {name: kind(config.get(key[0] if key else f"vslot_{name}", default))
+                          for name, (kind, default, *key) in _DOCK_OPTS.items()}
+        apex = config.get("vslot_seat_apex_x")
+        self.dock_opts["seat_apex_x"] = float(apex) if apex is not None else None
         # Auto re-dock after the base is knocked / pushed off a dock it had
         # successfully docked on.  Opt-in: it starts motion without a new
         # command, so it is off unless enabled in config or via set_auto_redock.
@@ -371,16 +360,20 @@ class HomeCard:
         self._require_available()
         return self.client.snapshot()
 
+    def _charger_snapshot(self):
+        return self.charger.snapshot() if self.charger is not None else None
+
     def _status(self):
         if not self._accepting:
             return {"state": "stopped", "accepted": False,
                     "active_job": self._job is not None,
-                    "charger": self.charger.snapshot() if self.charger is not None else None}
+                    "charger": self._charger_snapshot()}
         try:
             snapshot = self._snapshot()
         except Exception as exc:
             return {"state": "unavailable", "error": str(exc) or type(exc).__name__,
-                    "accepted": self._accepting, "active_job": self._job is not None}
+                    "accepted": self._accepting, "active_job": self._job is not None,
+                    "charger": self._charger_snapshot()}
         map_name = snapshot.get("map_name") or ""
         dock = self.store.get(map_name) if map_name else None
         return {
@@ -391,7 +384,7 @@ class HomeCard:
             "loc_status": snapshot.get("status"),
             "age_ms": snapshot.get("age_ms"),
             "dock": dock,
-            "charger": self.charger.snapshot() if self.charger is not None else None,
+            "charger": self._charger_snapshot(),
             "active_job": self._job is not None,
             "capabilities": snapshot.get("capabilities"),
             "dock_vision": snapshot.get("dock_vision"),
@@ -548,7 +541,7 @@ class HomeCard:
                 except Exception:
                     confirmed = False
                     job["cancel_retry"] = True
-                self._pool.submit(self._run_job, job, charge_job, int(timeout))
+                self._submit_locked_job(job, self._run_job, job, charge_job, int(timeout))
                 if confirmed:
                     with self._lock:
                         if self._job is job:
@@ -556,12 +549,27 @@ class HomeCard:
                     return {"state": "cancelled", "action_id": job["action_id"], "dock": dock}
                 return {"state": "cancelling", "action_id": _MarkedActionId(job["action_id"]),
                         "dock": dock}
-            self._pool.submit(self._run_job, job, charge_job, int(timeout))
+            self._submit_locked_job(job, self._run_job, job, charge_job, int(timeout))
         except Exception:
             with self._lock:
-                self._job = None
+                if self._job is job:
+                    self._job = None
             raise
         return {"state": "running", "action_id": _MarkedActionId(job["action_id"]), "dock": dock}
+
+    def _submit_locked_job(self, job, fn, *args):
+        # Submit under the lock that owns the job slot: a stop()/start() racing
+        # this call either already took the job (and cancelled it) or must wait
+        # until the runner is queued on the live pool.
+        with self._lock:
+            if self._job is job and self._pool is not None:
+                self._pool.submit(fn, *args)
+                return
+        # The slot was taken by stop()/start(): never leave the accepted VMR
+        # task running untracked.
+        if job.get("job_id"):
+            self.client.cancel(job["job_id"])
+        raise RuntimeError("home card stopped while the task was starting")
 
     def response_sent(self, action_id):
         with self._lock:
@@ -626,7 +634,7 @@ class HomeCard:
         except Exception as exc:
             status = "cancelled" if job["cancel"].is_set() else "error"
             result = {"error": str(exc) or type(exc).__name__,
-                      "charger": self.charger.snapshot() if self.charger is not None else None}
+                      "charger": self._charger_snapshot()}
         if job.get("stop_pending"):
             # Stop never confirmed: keep the job slot for further cancel/stop
             # and do not post a terminal completion that would hide motion.
@@ -717,7 +725,7 @@ class HomeCard:
                 confirmed = self._confirm_cancel(undock_job.job_id)
                 if not confirmed:
                     job["cancel_retry"] = True
-                self._pool.submit(self._run_undock, job, undock_job)
+                self._submit_locked_job(job, self._run_undock, job, undock_job)
                 if confirmed:
                     with self._lock:
                         if self._job is job:
@@ -725,7 +733,7 @@ class HomeCard:
                     return {"state": "cancelled", "action_id": job["action_id"]}
                 return {"state": "cancelling",
                         "action_id": _MarkedActionId(job["action_id"])}
-            self._pool.submit(self._run_undock, job, undock_job)
+            self._submit_locked_job(job, self._run_undock, job, undock_job)
         except Exception:
             with self._lock:
                 if self._job is job:

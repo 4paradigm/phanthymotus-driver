@@ -15,7 +15,7 @@ It MOVES THE BASE (a few cm per step, net displacement ~0).  Run it only with
 a person next to the robot and the e-stop in reach, with the base 0.5-0.8 m in
 front of the dock (rear facing it) and no go_home/dock_here running:
 
-  sudo docker exec -i embodied-rokae-helios-home sh -c \
+  sudo docker exec -i embodied-rokae-helios sh -c \
     'PYTHONPATH=/driver:/opt/vmr-runtime/vmr-sdk/lib \
      LD_LIBRARY_PATH=/opt/vmr-runtime/vmr-sdk/lib \
      /opt/vmr-runtime/sdk-python/bin/python3.12 - --confirm' \
@@ -75,7 +75,7 @@ def _wrap(a):
 
 def _task_error(result, label):
     try:
-        from rokae.helios_home.vmr_worker import _task_error as impl
+        from rokae.helios.home_vmr_worker import _task_error as impl
         return impl(result, label)
     except Exception:
         return None if result in (True, 0, None) else f"{label}: {result!r}"

@@ -8,7 +8,7 @@ import math
 
 import pytest
 
-from rokae.helios_home import dock_vision as dv
+from rokae.helios import dock_vision as dv
 
 
 class P:

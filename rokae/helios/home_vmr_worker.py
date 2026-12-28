@@ -168,7 +168,7 @@ _VSLOT_OPTS = (
     "align_response_s", "max_align_shift_m", "settle_s",
     "diverge_grace_s", "align_mode", "step_lateral_sign", "max_align_steps",
     "stall_start_s", "at_seat_m", "step_lat_tol", "step_ang_tol",
-    "push_min_m", "push_max_m", "push_speed",
+    "push_min_m", "push_max_m", "push_speed", "blind_max_m",
 )
 # Options used by _charge_async only (not passed to _vslot_dock).
 _CHARGE_OPTS = ("charge_on_miss", "charge_task_when_docked", "nav_standoff")
@@ -750,7 +750,8 @@ class Worker:
                           align_mode="step", step_lateral_sign=1.0, max_align_steps=6,
                           stall_start_s=3.0, at_seat_m=0.03,
                           step_lat_tol=0.015, step_ang_tol=1.5,
-                          push_min_m=0.012, push_max_m=0.035, push_speed=0.03):
+                          push_min_m=0.012, push_max_m=0.035, push_speed=0.03,
+                          blind_max_m=0.35):
         """Final-metre dock into the V block: align, insert, seat, retry.
 
         Position is tracked ABSOLUTELY along the docking axis for the whole
@@ -834,6 +835,7 @@ class Worker:
         # Vision decides how far to reverse only when the seated range is
         # calibrated and vision is on; otherwise the blind cap applies.
         vision_range = bool(align and seat_apex_x is not None)
+        blind_max_m = max(0.05, float(blind_max_m))
         # A still base may legitimately report a bit-identical pose until the
         # chassis starts (up to ~2 s): only call the pose frozen after the
         # stall detector would have fired.
@@ -848,7 +850,7 @@ class Worker:
         track = {"s_cmd": 0.0, "vx_rev": 0.0, "last": time.monotonic(),
                  "odom0": self._odom_pose(), "odom_ok": None, "s": 0.0,
                  "odom_last": None, "odom_changed": time.monotonic(),
-                 "s_goal": None, "ph": "approach", "f": None}
+                 "s_goal": None, "s_fix": None, "ph": "approach", "f": None}
         track["odom_ok"] = track["odom0"] is not None
 
         def s_odom():
@@ -1060,11 +1062,14 @@ class Worker:
             if not vision_range or feats is None:
                 return
             track["s_goal"] = track["s"] + (seat_apex_x - feats["apex_x"])
+            track["s_fix"] = track["s"]
 
         def travel_limit():
             if vision_range and track["s_goal"] is not None:
+                # Past the last live fit only ``blind_max_m`` more: a stale
+                # range can never buy the full vision cap without vision.
                 return max(0.0, min(track["s_goal"] + abs(seat_overtravel_m),
-                                    vision_max_distance))
+                                    vision_max_distance, track["s_fix"] + blind_max_m))
             return max_distance
 
         def stop_reason():

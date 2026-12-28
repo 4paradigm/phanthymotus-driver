@@ -4,6 +4,9 @@ rokae-helios:
   network_mode: host
   read_only: true
   cap_drop: [ALL]
+  # home card: the vendor VMR client (auto-charge) needs raw sockets and host IPC.
+  cap_add: [NET_RAW]
+  ipc: host
   security_opt: [no-new-privileges:true]
   tmpfs:
     - /tmp:rw,nosuid,nodev,size=16m
@@ -45,6 +48,10 @@ rokae-helios:
   volumes:
     # Teaching points and trajectories persist across upgrades.
     - /opt/phanthy-motus/data/helios-arm-teach:/var/lib/helios-teach
+    # home card: dock registry and per-dock traces; vendor VMR runtime (robot_task,
+    # map_manager, point_cloud) which the image's /opt/vmr-sdk does not carry.
+    - /opt/phanthy-motus/data/helios_home:/var/lib/helios-home
+    - /opt/phanthy-motus/vendor/vmr-runtime:/opt/vmr-runtime:ro
     - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     # The Orbbec SDK reads device properties from the udev database.
@@ -95,6 +102,7 @@ rokae-helios:
     - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
     - HELIOS_STATE_URL=${HELIOS_STATE_URL:-ws://192.168.0.161:8888/ws}
     - HELIOS_BATTERY_STATE_URL=${HELIOS_BATTERY_STATE_URL:-ws://192.168.0.100/ws/AGVInfo}
+    - HELIOS_VMR_RUNTIME=/opt/vmr-runtime
     # base_drive opt-ins; empty falls back to config.yaml (off).
     - HELIOS_CHASSIS_MOTION_ENABLED=${HELIOS_CHASSIS_MOTION_ENABLED:-}
     - HELIOS_CHASSIS_ALLOW_LATERAL=${HELIOS_CHASSIS_ALLOW_LATERAL:-}
