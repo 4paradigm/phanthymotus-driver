@@ -16,6 +16,8 @@ from .trajectory_teach import TrajectoryTeach
 from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
+from .camera_capture import CameraSources
+from .vision_capture import VisionCapture
 from .depth import create_depth_card
 from .imu import HeliosImu
 from .odometry import HeliosOdometry, chassis_feedback
@@ -40,6 +42,7 @@ def main():
     motion_gate = threading.Lock()
     namespace = resolve_namespace(config)
     depth_card = create_depth_card(config, ros2, namespace)
+    cameras = CameraSources(config)
     chassis = chassis_feedback(config)
     arm_control = None
     if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
@@ -48,7 +51,8 @@ def main():
     HeliosRelativeMove.share_base(relative_move, base_drive)  # one card drives the base at a time
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
-               HeliosCamera(config, namespace, ros2),
+               HeliosCamera(config, namespace, ros2, cameras=cameras),
+               VisionCapture(cameras),
                depth_card,
                HeliosImu(config, namespace, ros2),
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
