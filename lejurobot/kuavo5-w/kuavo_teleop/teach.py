@@ -400,13 +400,27 @@ class Player:
             self.bundle.state.require_motion(MODES)
             with self.bundle.tracker.lock:
                 self._acquire(frames[0])
-            self._published, self._error, self._file = 0, None, name
-            self._speed = speed
-            self._state = 'playing'
-            self._outcome = 'running'
-            self._thread = threading.Thread(target=self._run, args=(frames, speed),
-                                            name='kuavo-teleop-playback', daemon=True)
-            self._thread.start()
+                self._published, self._error, self._file = 0, None, name
+                self._speed = speed
+                self._state = 'playing'
+                self._outcome = 'running'
+                thread = threading.Thread(target=self._run, args=(frames, speed),
+                                          name='kuavo-teleop-playback', daemon=True)
+                try:
+                    thread.start()
+                    self._thread = thread
+                    if self.await_response:
+                        self.bundle.tracker.admit('arms', self._action_id)
+                except Exception:
+                    self._stop.set()
+                    self._response_sent.set()
+                    self._thread = None
+                    self._state = self._outcome = 'error'
+                    for channel, aid in self._leases.items():
+                        self.bundle.tracker.finish(channel, aid, self.tool_name, 'error',
+                                                   {'reason': 'playback_worker_start_failed'})
+                    self._leases.clear()
+                    raise
             return {'state': 'playing', 'file': name, 'frames': len(frames), 'speed': speed,
                     'speed_scale': speed,
                     'rounding_adjustments': rounding_adjustments,
@@ -426,6 +440,8 @@ class Player:
 
     def response_sent(self, action_id):
         if str(action_id) == str(self._action_id):
+            if self.await_response:
+                self.bundle.tracker.responses.release(action_id)
             self._response_sent.set()
 
     # -- internals -------------------------------------------------------
@@ -433,7 +449,8 @@ class Player:
         self.bundle.sensors.validate_joint_target('arm', first['arms'])
         try:
             for channel in CHANNELS:
-                aid, _ = self.bundle.tracker.begin(channel, self.tool_name, notify=channel == 'arms')
+                aid, _ = self.bundle.tracker.begin(channel, self.tool_name,
+                                                  notify=channel == 'arms' and not self.await_response)
                 self._leases[channel] = aid
             self._action_id = self._leases['arms']
         except Exception:
@@ -491,11 +508,15 @@ class Player:
                     break
                 for channel, aid in self._leases.items():
                     if not self.bundle.tracker.current(channel, aid):
-                        raise RuntimeError('playback_lease_cancelled')
+                        self._stop.set()
+                        break
                 due = origin + (frame['t_ns'] / 1e9) / speed
                 while not self._stop.is_set():
                     remaining = due - time.monotonic()
                     if remaining <= 0:
+                        break
+                    if not all(self.bundle.tracker.current(c, aid) for c, aid in self._leases.items()):
+                        self._stop.set()
                         break
                     time.sleep(min(remaining, .05))
                 if self._stop.is_set():
@@ -519,6 +540,8 @@ class Player:
                 outcome = 'error'
                 if self._error is None:
                     self._error = 'playback_response_not_confirmed'
+            if outcome == 'completed' and self._stop.is_set():
+                outcome = 'cancelled'
             with self._lock, self.bundle.tracker.lock:
                 for channel, aid in reversed(list(self._leases.items())):
                     if self.bundle.tracker.current(channel, aid):

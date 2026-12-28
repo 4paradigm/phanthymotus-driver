@@ -40,7 +40,7 @@ class HeadGestureTests(unittest.TestCase):
         self.assertEqual([event[:3] for event in self.callbacks], [(aid, 'head_gesture', status)])
         self.assertNotIn('head', self.bundle.tracker._active)
 
-    def follow_motion(self, action, start=(0., 0.), **params):
+    def follow_motion(self, action, start=(0., 0.), *, feedback=None, expected='completed', **params):
         self.measured(*start)
         aid = self.start_motion(action, **params)
 
@@ -54,13 +54,15 @@ class HeadGestureTests(unittest.TestCase):
                 refresh = time.monotonic() + 1.
             self.ros.emit('/mobile_manipulator/lb_mpc_control_mode', 3)
             positions = self.targets()
-            self.measured(*(positions[-1] if positions else start))
+            pose = positions[-1] if positions else start
+            self.measured(*(feedback(*pose) if feedback else pose))
             return bool(self.callbacks)
 
-        self.assertTrue(wait_until(echo, timeout=5.), self.targets())
-        self.assert_terminal(aid, 'completed')
+        self.assertTrue(wait_until(echo, timeout=10.), self.targets())
+        self.assert_terminal(aid, expected)
         positions = self.targets()
-        self.assertEqual(positions[-1], [0., 0.])
+        if expected == 'completed':
+            self.assertEqual(positions[-1], [0., 0.])
         return positions
 
     def test_scan_waits_at_each_side_and_returns_home(self):
@@ -88,6 +90,43 @@ class HeadGestureTests(unittest.TestCase):
     def test_reset_interpolates_both_axes_from_feedback(self):
         positions = self.follow_motion('reset', start=(2., -1.))
         self.assertTrue(any(0 < yaw < 2 and -1 < pitch < 0 for yaw, pitch in positions))
+
+    def test_low_speed_nod_with_static_yaw_residual_reaches_peak_and_returns(self):
+        positions = self.follow_motion('nod', start=(1.95, 0.), feedback=lambda yaw, pitch: (1.95, pitch),
+                                       cycles=1, nod_amplitude_deg=5, speed='low')
+        self.assertLess(positions.index([0., 0.]), positions.index([0., 5.]))
+        result = self.callbacks[0][3]
+        self.assertTrue(result['approximate'])
+        self.assertFalse(result['measured_convergence'])
+        self.assertAlmostEqual(result['max_waypoint_error_deg'], 1.95)
+        self.assertAlmostEqual(result['measured_deg']['pitch'], 0.)
+
+    def test_reset_accepts_a_stable_small_residual_as_approximate(self):
+        started = time.monotonic()
+        self.follow_motion('reset', start=(0., 1.95), feedback=lambda yaw, pitch: (0., 1.95))
+        self.assertGreaterEqual(time.monotonic() - started, 1.)
+        result = self.callbacks[0][3]
+        self.assertTrue(result['approximate'])
+        self.assertFalse(result['measured_convergence'])
+        self.assertAlmostEqual(result['max_waypoint_error_deg'], 1.95)
+
+    def assert_stationary_nod_rejected(self, residual):
+        # Fresh samples, but no movement. Initial centering may pass, then
+        # either the peak or the return to centre must fail.
+        pose = (0., residual)
+        positions = self.follow_motion('nod', start=pose, feedback=lambda yaw, pitch: pose,
+                                       expected='error', cycles=1, nod_amplitude_deg=5)
+        self.assertIn([0., 5.], positions)
+        self.assertIn('missed target', self.callbacks[0][3]['reason'])
+
+    def test_motionless_head_near_home_cannot_complete_nod(self):
+        self.assert_stationary_nod_rejected(1.95)
+
+    def test_motionless_head_halfway_to_peak_cannot_complete_nod(self):
+        self.assert_stationary_nod_rejected(2.5)
+
+    def test_motionless_head_near_peak_cannot_complete_nod(self):
+        self.assert_stationary_nod_rejected(4.)
 
     def test_gesture_cannot_preempt_or_cancel_plain_head(self):
         plain = self.call('head', 'move_pos', yaw=4.)

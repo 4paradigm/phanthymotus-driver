@@ -1777,6 +1777,8 @@ runpy.run_module('kuavo_teleop.preview', run_name='__main__')
 
 class FakeTracker:
     def __init__(self):
+        from common.snapshot_archive import CompletionGate
+        self.responses = CompletionGate()
         self.lock = threading.RLock()
         self.active = set()
         self.finished = []
@@ -1787,6 +1789,11 @@ class FakeTracker:
         self.active.add((channel, self.next_aid))
         self.last_channel = channel
         return (self.next_aid, False)
+
+    def admit(self, channel, action_id):
+        if not self.current(channel, action_id):
+            raise InterruptedError('motion stopped before admission')
+        self.responses.open(action_id)
 
     def current(self, channel, aid):
         return (channel, aid) in self.active

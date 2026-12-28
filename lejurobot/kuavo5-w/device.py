@@ -1383,8 +1383,13 @@ class HeadGesturePlugin(_KuavoPlugin):
                 # Check every peak. A final home reading alone is not evidence
                 # of movement. Scan dwell starts only after verified arrival.
                 final = index == len(points) - 1
+                # Initial centering (and reset) uses head.zero's stable-residual
+                # allowance. Scaling it by the tiny initial offset rejects a
+                # healthy static residual before the gesture can even begin.
+                centering = index == 0 and target == gestures.HOME
+                tolerance = 5. if centering else min(5., .4 * amplitude)
                 result = self._settle(aid, cancelled, generation, stamp, target, hold,
-                                      min(5., .4 * amplitude), final)
+                                      tolerance, final)
                 if result is None:
                     return
                 measured, error = result
@@ -1409,7 +1414,8 @@ class HeadGesturePlugin(_KuavoPlugin):
                 now = time.monotonic()
                 error = gestures.distance(measured, target)
                 if now - sent > gestures.SETTLE_TIMEOUT + hold:
-                    raise TimeoutError(f'head gesture missed target {target}, error_deg={error:.2f}')
+                    raise TimeoutError(f'head gesture missed target {target}, measured_deg={measured}, '
+                                       f'error_deg={error:.2f}, tolerance_deg={max(1., tolerance):.2f}')
                 if current <= stamp or captured < sent:
                     continue
                 stamp = current
@@ -1438,6 +1444,10 @@ class KuavoBundle:
         gesture_enabled = gesture_cfg.get('enabled', True) if isinstance(gesture_cfg, dict) else None
         if type(gesture_enabled) is not bool:
             raise ValueError('plugins.head_gesture.enabled must be a YAML boolean')
+        arm_gesture_cfg = plugins_cfg.get('arm_gesture', {})
+        arm_gesture_enabled = arm_gesture_cfg.get('enabled', True) if isinstance(arm_gesture_cfg, dict) else None
+        if type(arm_gesture_enabled) is not bool:
+            raise ValueError('plugins.arm_gesture.enabled must be a YAML boolean')
         capture_config = plugins_cfg.get('vision_capture', {})
         capture_enabled = capture_config.get('enabled', True) if isinstance(capture_config, dict) else None
         if type(capture_enabled) is not bool:
@@ -1504,10 +1514,11 @@ class KuavoBundle:
         if not isinstance(teaching_config, dict) or type(teaching_config.get('enabled', False)) is not bool:
             raise ValueError('plugins.kuavo5w_teaching.enabled must be a YAML boolean')
         self._teaching_loaded = teaching_config.get('enabled', False)
+        teaching = None
         if self._teaching_loaded:
             from kuavo_teleop.teaching import KuavoTeachingPlugin
-            self.plugins.append(KuavoTeachingPlugin(teaching_config, namespace, ros2_node,
-                                                   bundle=self, control=teleop))
+            teaching = KuavoTeachingPlugin(teaching_config, namespace, ros2_node, bundle=self, control=teleop)
+            self.plugins.append(teaching)
         self.spatial = ControlledSpatialPlugin(self, config.get('controlled_spatial', {}))
         self.spatial_map = SpatialMap(ros2_node, namespace, self.spatial.archive,
                                       self.spatial.store, self.spatial.preview_pose_updates)
@@ -1549,6 +1560,12 @@ class KuavoBundle:
             self._enabled.add('head_gesture')
         else:
             self._enabled.discard('head_gesture')
+        if 'arm' in self._enabled and arm_gesture_enabled:
+            from kuavo_teleop.gestures import ArmGesturePlugin
+            self.plugins.append(ArmGesturePlugin(self, teaching))
+            self._enabled.add('arm_gesture')
+        else:
+            self._enabled.discard('arm_gesture')
         self._auto_start = [aliases.get(name, name) for name in self._auto_start if name not in ('state', 'switch_mode', 'waist', 'mic')]
         # Existing configurations keep their RGB allowlist. Exposing capture
         # does not start a sensor or record anything at boot. Unlike teleop,

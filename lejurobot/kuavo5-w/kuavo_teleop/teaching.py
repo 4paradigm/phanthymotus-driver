@@ -36,12 +36,12 @@ class KuavoTeachingAdapter:
     checks = (("feedback", "本体反馈"), ("model", "运行时模型"),
               ("control", "控制状态"), ("transport", "PICO 通道"))
 
-    def __init__(self, bundle, recorder, control=None):
+    def __init__(self, bundle, recorder, control=None, *, tool_name="kuavo5w_teaching"):
         # `control` is the teleop card this adapter drives, injected by the
         # bundle. None means it was not loaded: every motion path then refuses
         # and `info` reports the dependency instead of guessing.
         self.bundle, self.recorder, self.control = bundle, recorder, control
-        self.player = Player(bundle, recorder.directory, tool_name="kuavo5w_teaching",
+        self.player = Player(bundle, recorder.directory, tool_name=tool_name,
                              await_response=True)
         self.preview = None
         self.epoch = 0
@@ -244,8 +244,17 @@ class KuavoTeachingAdapter:
                 raise ValueError("teaching_preview_mismatch_or_expired")
             executor = control._executor
             self.preview = None
+            epoch = context[0]
+
+            def prepare():
+                if self.epoch != epoch:
+                    raise ValueError('playback_cancelled_before_start')
+                executor.prepare()
+                if self.epoch != epoch:
+                    raise ValueError('playback_cancelled_before_start')
+
             self._call("stop")
-            result = self.player.play(filename, speed=speed, recording_data=data, prepare=executor.prepare)
+            result = self.player.play(filename, speed=speed, recording_data=data, prepare=prepare)
             return dict(result, state="running")
 
     def wait(self, action_id):

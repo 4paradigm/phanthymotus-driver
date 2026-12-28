@@ -28,6 +28,26 @@ plugins:
 录制回放 `teleop_control.play` 会接管双臂并先移向录制起点，每次须确认移动路径、回放空间和双臂接管，并显式传 `confirm: true`。卡面默认不勾选确认。
 无机器人时可使用独立预览入口；配对、录制及验收步骤见 [遥操与示教说明](kuavo_teleop/README.md)。
 
+## 双臂预设动作 arm_gesture
+
+`arm_gesture` 将本机 `kuavo5w_teaching` 中已试运行完成、经用户确认效果并保存的技能显示为动作下拉菜单。可以将录制命名为“挥手”“迎宾”等。动作来源是本机示教资产，首次没有录制时目录为空，`list` 会给出录制提示。卡片不附带通用关节轨迹，也不使用其他机型的预设编号。
+
+| 动作 | 使用方法 |
+| --- | --- |
+| `list` / `info` | 查看动作名称、资产 ID、使用条件、本卡回放状态和依赖状态 |
+| `preview` | 在“手臂动作”下拉中选本机动作及 `speed_scale`，读取预览编号、时长、使用条件与设备绑定，预览不发送运动指令 |
+| `play` | 使用同一动作、同一倍率和 60 秒内的预览编号。确认移动到录制起点及整段动作路径后，显式勾选 `confirm`、`workspace_clear` 和 `take_control` |
+| `cancel` / `stop` | 停止本卡回放并使本卡预览失效。空闲时不会取消其他卡的录制或回放 |
+| `stop_move` | 全身软件暂停，与运动中断钩子共用 |
+
+回放倍速范围 0.5–2，默认 1，实际速度受原回放器的限速约束。修改动作或倍率、停止本卡、断连或预览过期后，需要重新预览。每次预览及执行都会重新核验录制哈希、模型绑定和本机试运行回执，原文件发生变化会拒绝执行。动作目录只读取保存的标签，最终能否回放以预览和执行检查为准。回放使用独立动作 ID，通过 ACP 回报终态，`info.playback` 提供结果。
+
+卡片复用已配置为 `mode: live` 的 `teleop_control` 执行器和 `kuavo5w_teaching` 的资产目录。播放已有动作无需佩戴 PICO，但仍需有效本体反馈、控制状态和已配置的执行器。原有 `arm` 启用时默认显示，可用 `plugins.arm_gesture.enabled: false` 关闭。缺少依赖时卡片可查询状态，运动请求会被拒绝。`start` 不启用电机或恢复控制。
+
+双臂动作仍占用原回放器的运动资源。停止表示停止本卡命令流，不表示已确认机器人物理静止。`stop_move` 和运动中断可能暂停全身，不能代替硬件急停。保存新动作后刷新工具列表可更新下拉选项，亦可通过 `list` 获取资产 ID。真机验收需使用已知录制，核对动作选择、倍率、取消、异常反馈及其他动作卡互斥。
+
+Dockerfile 只增加 `kuavo_teleop/gestures.py` 的复制项，没有新增运行依赖或基础镜像。新增源码会产生相应的小幅镜像体积增量，实际压缩增量待构建确认。
+
 ## 头部动作 head_gesture
 
 `head_gesture`、`head` 和 `head_servo` 共用头部通道。执行手势时会暂停 `head_servo`，手势结束后需要显式 `resume` 才能恢复已连接的导航输入。若 `head` 正在执行动作，手势会返回忙碌。旧配置启用 `head` 时默认显示新卡，可用 `plugins.head_gesture.enabled: false` 单独关闭。关闭 `head` 也会关闭新卡。启动卡片不发运动指令，`info` 可查看实测角度、当前头部占用者和控制状态。执行动作可能自动恢复控制并切到 BaseArm，请先确认工作空间和控制权。视觉导航可能依赖头部跟随，导航时请勿插入头部动作。
@@ -43,7 +63,7 @@ plugins:
 
 `speed` 选 `low`、`medium`、`high`（默认），分别限制目标角速度峰值为 6、12、20°/s。按 20 Hz 余弦插值，偏航限制 ±30°、俯仰 ±25°。卡面俯仰正值向上，控制器正值向下。首验可用 `{"action":"nod","cycles":1,"nod_amplitude_deg":5,"speed":"low"}`。
 
-运动返回 `action_id` 后，通过 ACP 回报终态。每个转折点核验新采集的实测反馈，归中还需稳定 0.3 秒。正常到位误差不超过 1°。沿用头部卡的近似到位策略时，需稳定 1 秒，残差不超过动作幅度的 40% 且最多 5°。结果中的 `approximate` 和 `max_waypoint_error_deg` 标明是否近似和各到位点中的最大误差。指令速度和插值参数仍待本机型运动验收。
+运动返回 `action_id` 后，通过 ACP 回报终态。每个转折点核验新采集的实测反馈，最终归中还需稳定 0.3 秒。正常到位误差不超过 1°。沿用头部卡的近似到位策略时，需稳定 1 秒。开始动作前的归中和独立 `reset` 允许最多 5° 的稳定残差，避免较小的初始偏差使整个动作无法开始。动作峰值和动作结束后的归中仍要求残差不超过幅度的 40% 且最多 5°。结果中的 `approximate` 和 `max_waypoint_error_deg` 标明是否近似和各到位点中的最大误差。指令速度和插值参数仍待本机型运动验收。
 
 在画布点 `cancel` 或停止本卡会取消当前手势，并在反馈和控制有效时发送一次实测姿态保持指令。不会自动归中，也不能据此确认物理静止。需要立即取消时请直接操作卡片，语言模型发起的普通调用可能排队。**`stop_move` 是全身软件暂停**，与运动中断钩子共用。中断正在进行的控制恢复、反馈失效、跟踪异常或发送失败也可能触发全身暂停。软件暂停不能代替硬件急停。
 
@@ -405,6 +425,7 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | `base_servo` | `pause`、`resume`、`config`（`speed_preset` / `dry_run`）；生命周期 `start/stop/info` | ActuCore navi 的 `control/velocity` → `/cmd_vel` |
 | `head_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore navi 的 `control/head_velocity` → `/cmd_head_vel`（默认开启供 `navi` 头部跟随，未连线 `start` 前不订阅也不发控） |
 | `arm` | `set`、`zero`、`stop_move` | `/kuavo_arm_traj` |
+| `arm_gesture` | `list`、`preview`、`play`、`cancel`、`stop_move`、`start/stop/info` | 本机已验证示教资产，复用 `/kuavo_arm_traj` 回放 |
 | `leg` | `set`、`zero`、`move_joints`、`stop_move` | `/lb_leg_traj` |
 | `head` | `move_pos`、`zero`、`stop_move` | `/robot_head_motion_data`；停止残余速度用`/cmd_head_vel` |
 | `head_gesture` | `nod`、`shake`、`scan`、`reset`、`cancel`、`stop_move`、`start/stop/info` | 复用 `head` 的绝对角度话题及实测关节反馈 |

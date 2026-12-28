@@ -66,6 +66,7 @@ plugins:
   controlled_spatial: {enabled: true}
   spatial_map: {enabled: true}
   arm: {enabled: true}
+  arm_gesture: {enabled: true}
   leg: {enabled: true}
   head: {enabled: true}
   head_gesture: {enabled: true}
