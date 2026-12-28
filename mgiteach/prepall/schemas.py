@@ -305,7 +305,7 @@ CARD_SPECS: dict[str, dict] = {
             "move_robot_to_safe": ([], [], "Move pipette robotic arm to safe position (ACP async)"),
             "move_claw_to_safe": ([], [], "Move gripper claw to safe position (ACP async)"),
             "initialize_data": ([], [], "Clear residual deck, sample, and tip state from previous runs (ACP async)"),
-            "stop_all_device": ([], [], "Emergency stop all hardware (bypasses ACP barrier via on_interrupt_all hook)"),
+            "stop_all_device": ([], [], "Emergency stop all hardware (explicit call only, lock-free short timeout; not bound to chat barge-in)"),
             "resolve_dialog": (["dialog_id", "user_selection", "user_content"], ["user_selection"], "Respond to a blocking dialog (status 700); note 3 - Stop aborts the active protocol"),
         },
         "properties": {
@@ -314,7 +314,6 @@ CARD_SPECS: dict[str, dict] = {
             "user_content": {"type": "string", "description": "Optional callback payload text"},
         },
         "async_actions": ["initialize", "home_all", "move_robot_to_safe", "move_claw_to_safe", "initialize_data"],
-        "hooks": {"on_interrupt_all": {"action": "stop_all_device"}},
     },
     "worktable": {
         "kind": "actuator",
@@ -324,7 +323,8 @@ CARD_SPECS: dict[str, dict] = {
             "compatible_locations": (["alias"], ["alias"], "Query all compatible deck/stack locations for a labware alias (read-only)"),
             "switch_workstation": (["name", "sync_calibrator"], ["name"], "Switch to a saved workstation configuration and read back confirmation (ACP async; sync_calibrator defaults to false)"),
             "load_deck": (["deck_json"], ["deck_json"], "Load deck layout from JSON content (POST /v1/DeckApi/LoadDeck, ACP async)"),
-            "load_deck_by_path": (["user_name", "deck_json_path", "run_project_name", "run_project_type"], [], "Load deck file from instrument path or project name (ACP async; both fields are optional individually but at least one of deck_json_path or run_project_name is required)"),
+            # JSON Schema cannot express either-or required; runtime requires deck_json_path or run_project_name.
+            "load_deck_by_path": (["user_name", "deck_json_path", "run_project_name", "run_project_type"], [], "Load deck file from instrument path or project name (ACP async; requires at least one of deck_json_path or run_project_name)"),
             "reset_deck": ([], [], "Unload current deck and restore initial instrument layout (ACP async)"),
         },
         "properties": {
@@ -489,7 +489,7 @@ CARD_SPECS: dict[str, dict] = {
             "heater_shaker_set": (
                 ["shaker_module", "is_set_heater", "temp", "temp_duration", "is_set_shaker", "direction", "speed", "shaker_duration"],
                 ["shaker_module"],
-                "Configure heater-shaker temperature and/or shaking (ACP async; both toggles default to true - provide temp when is_set_heater=true and speed when is_set_shaker=true)",
+                "Configure heater-shaker temperature and/or shaking (ACP async; omitted toggles default to true only when temp/speed is supplied, at least one axis required)",
             ),
             "heater_shaker_stop": (["shaker_module", "is_stop_temp", "is_stop_shaker"], ["shaker_module"], "Stop heating and/or shaking on a heater-shaker module"),
             "pcr_door": (["pcr_name", "open"], ["pcr_name", "open"], "Open or close PCR module door (ACP async)"),
@@ -509,9 +509,9 @@ CARD_SPECS: dict[str, dict] = {
             "shaker_module": _str_select(_SHAKER_MODULE_OPTIONS, "Heater-shaker module name (HeatShaker1-2)", default="HeatShaker1"),
             "temp": {"type": "number", "minimum": 4, "maximum": 105, "description": "Target temperature in degrees Celsius (4-105; required when is_set_heater=true)"},
             "duration": {"type": "number", "minimum": 0, "default": 0, "description": "Temperature hold duration in seconds (>= 0; 0 = continuous)"},
-            "is_set_heater": _bool_select(True, "Enable heating (default true; requires temp when true; at least one of is_set_heater/is_set_shaker must be true)"),
+            "is_set_heater": _bool_select(True, "Enable heating (when omitted, defaults to true only if temp is provided; at least one axis required)"),
             "temp_duration": {"type": "number", "minimum": 0, "default": 0, "description": "Heating duration in seconds (>= 0)"},
-            "is_set_shaker": _bool_select(True, "Enable shaking (default true; requires speed when true; at least one of is_set_heater/is_set_shaker must be true)"),
+            "is_set_shaker": _bool_select(True, "Enable shaking (when omitted, defaults to true only if speed is provided; at least one axis required)"),
             "direction": _str_select(_SHAKER_DIRECTION_OPTIONS, "Shaking motion direction (1-6)", default="1"),
             "speed": {"type": "integer", "minimum": 100, "maximum": 2000, "description": "Shaking speed in rpm (100-2000, e.g. 1200; required when is_set_shaker=true)"},
             "shaker_duration": {"type": "number", "minimum": 0, "default": 0, "description": "Shaking duration in seconds (>= 0)"},

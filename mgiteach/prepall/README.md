@@ -39,7 +39,7 @@ Agent Core 默认注册地址为 `https://localhost:15678`，可通过 `AGENT_CO
 
 | 卡片名 | 职责 | 包含动作 |
 |---|---|---|
-| `device` | 整机控制 | `initialize`、`home_all`、`move_robot_to_safe`、`move_claw_to_safe`、`initialize_data`（全 ACP 异步）；`stop_all_device`（急停，声明 `x-hooks.on_interrupt_all` 免屏障直达，短超时）、`resolve_dialog`（解除状态 700 阻塞对话框，免锁短超时直达） |
+| `device` | 整机控制 | `initialize`、`home_all`、`move_robot_to_safe`、`move_claw_to_safe`、`initialize_data`（全 ACP 异步）；`stop_all_device`（显式急停，免锁短超时直达，刻意不绑定 `on_interrupt_all` 防止对话打断误停移液）、`resolve_dialog`（解除状态 700 阻塞对话框，默认 `5 - Ok`，免锁短超时直达） |
 | `worktable` | 工作台与台面 | `compatible_locations`（只读查询）；`switch_workstation`（默认 `sync_calibrator=false`）、`load_deck`（`POST /v1/DeckApi/LoadDeck`）、`load_deck_by_path`、`reset_deck`（全 ACP 异步） |
 | `pipette` | 8 通道移液 | `tip_status`、`channel_temp`（只读查询）；无状态单步移液（全 ACP 异步）：`load_tip`、`unload_tip`、`aspirate`、`dispense`、`mix`、`goto` |
 | `labware` | 夹爪耗材搬运 | 单步搬运（全 ACP 异步）：`transfer`、`pickup`、`putdown` |
@@ -63,8 +63,8 @@ PREPALL_ISW_URL=http://<ISW_IP>:10090
 安全与异步机制：
 
 - **ACP 异步完成协议**：除局部急停/阻塞解除外的全部状态变更写动作在完成参数校验与仪器状态预检后立即返回 `{"state": "running", "action_id": ...}`，由后台线程执行 ISW 请求并在 HTTP 响应写出后（通过 `common/vendor_runtime.py` 的 `response_sent` 钩子消除竞态）复用 `common.snapshot_archive.acp_notify` 向 `$AGENT_CORE_URL/api/acp/complete` 上报 `completed` / `error`。
-- **超时与不重试**：`timeout_s`（默认 5 秒，上限 10 秒）与 `control_timeout_s`（默认 120 秒，上限 300 秒）以及急停短超时 `stop_timeout = min(timeout_s, 5)` 均为待 P8 实机实测校准的初版估算值（必须在开启 `live` 模式供 LLM 调度前完成实机测量）。代码中 `ISWClient` 强制校验 `0 < timeout_s <= 10`（确保 `device_status` 最多 5 路串行读取上限不超过 50 秒；默认 5 秒满足 `5 × 5 = 25 s < 30 s` Agent Core 传感器超时），全部非急停写动作走后台线程与 ACP `x-completion`（上限 `control_timeout_s + timeout_s + 30` 秒），绝不阻塞 MCP 调用。状态变更请求若发生超时、连接复位或未明确返回 `isSuccess=true`，**绝不自动重试**，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout` / `control_transport_error` / `ambiguous_reply`）或 `confirmed`，并在结果中保留 ISW 原始响应。
-- **急停与阻塞解除优先通道**：在 `live` 模式下，仅 `stop_all_device` 通过 `x-hooks.on_interrupt_all` 免受 Agent Core ACP 屏障阻塞（可在异步动作执行中随时触发整机急停）；其余局部停止与对话框解除动作（`resolve_dialog`、`stop_scan`、`temp_stop`、`heater_shaker_stop`、`pcr_stop`）绕过驱动内部互斥锁和空闲态门禁并使用短超时（`min(timeout_s, 5)` 秒，画布直接调用或屏障释放后立即可执行）。由于 `_sync_control_no_lock` 不会等待在途异步写请求结束，急停/局部停止可能与前一条运动 HTTP 请求并发抵达 IController（ISW 的 `StopAllDevice` / `SetDialogDealInfo` 设计即为阻塞态并发中断接口，仍需在 P8 实机联调时确认其并发行为）。在默认 `live_readonly` 模式下有意拒绝包含 `stop_all_device` 在内的所有写接口（且不声明 `x-hooks`），防止纯监控容器误中断他人在 IController 上运行的实验流程。
+- **超时与不重试**：`timeout_s`（默认 5 秒）与 `control_timeout_s`（默认 120 秒，上限 300 秒）以及急停短超时 `stop_timeout = min(timeout_s, 5)` 均为待 P8 实机实测校准的未实测默认估算值（必须在开启 `live` 模式供 LLM 调度前完成实机测量）。代码中 `ISWClient` 强制校验 `5 * timeout_s < 30`（确保 `device_status` 最多 5 路串行读取始终低于 Agent Core 30 秒传感器超时），全部非急停写动作走后台线程与 ACP `x-completion`（上限 `control_timeout_s + timeout_s + 30` 秒），绝不阻塞 MCP 调用。状态变更请求若发生超时、连接复位或未明确返回 `isSuccess=true`，**绝不自动重试**，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout` / `control_transport_error` / `ambiguous_reply`）或 `confirmed`，并在结果中保留 ISW 原始响应。
+- **急停与阻塞解除优先通道**：`stop_all_device` 与其余局部停止/对话框解除动作（`resolve_dialog`、`stop_scan`、`temp_stop`、`heater_shaker_stop`、`pcr_stop`）均绕过驱动内部互斥锁和空闲态门禁并使用短超时（`min(timeout_s, 5)` 秒）。刻意**不将 `stop_all_device` 绑定到 `x-hooks.on_interrupt_all`**，因为 Agent Core 会在有挂起动作时于每次新用户发言自动触发 `on_interrupt_all`（若绑定会导致用户对话打断正在执行的吸液/排液流程，使移液头停在孔位内）。由于 `_sync_control_no_lock` 不会等待在途异步写请求结束，显式触发急停/局部停止时可能与前一条运动 HTTP 请求并发抵达 IController（ISW 的 `StopAllDevice` / `SetDialogDealInfo` 设计即为阻塞态并发中断接口，仍需在 P8 实机联调时确认其并发行为）。在默认 `live_readonly` 模式下有意拒绝包含 `stop_all_device` 在内的所有写接口，防止纯监控容器误中断他人在 IController 上运行的实验流程。
 - **网络与浏览器隔离**：MCP 回环服务启用 `block_browser=True` 拒绝跨源浏览器简单请求（防 CSRF）；`ISWClient` 显式使用 `ProxyHandler({})` 绕过容器代理环境变量，禁止 HTTP 重定向、限制响应体不超过 4 MiB、对远端错误信息做 `unicode_escape` 转义和 200 字符截断；ACP 回调复用 `common.snapshot_archive.acp_notify(retries=1, verify_hostname=True)`。
 
 ## ISW V16 协议映射与注意事项

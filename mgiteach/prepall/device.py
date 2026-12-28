@@ -56,9 +56,9 @@ def _encode_query_value(value) -> str:
 
 
 def _validate_timeouts(timeout: float, control_timeout: float | None = None) -> tuple[float, float]:
-    """Validate read/control timeouts against the max 5-read sensor fan-out and ACP ceiling."""
-    if not 0 < timeout <= 10:
-        raise ValueError("timeout_s 必须大于 0 秒且不超过 10 秒（5 路串行传感器读取上限 50 秒，低于 Agent Core 60 秒超时）")
+    """Validate read/control timeouts against Agent Core's 30 s sensor cap (5 serial reads) and ACP ceiling."""
+    if not (0 < timeout and timeout * 5 < 30):
+        raise ValueError("timeout_s 必须大于 0 秒且满足 5*timeout_s < 30（保障 5 路串行传感器快照低于 Agent Core 30 秒超时）")
     ctrl_timeout = timeout if control_timeout is None else control_timeout
     if not 0 < ctrl_timeout <= 300:
         raise ValueError("control_timeout_s 必须大于 0 秒且不超过 300 秒")
@@ -316,14 +316,14 @@ class ISWDevice:
                 channels = [int(c) for c in _normalize_channels(raw_channels).split(",")]
             return self.client.request("LhsInstrument/GetChanelTemp", method="POST", body={"Chanels": channels})
         if action == "temp_query":
-            module = _require_str(args.get("temp_module") or args.get("module"), "temp_module")
+            module = _require_str(args.get("temp_module"), "temp_module")
             return self.client.request("LhsInstrument/QueryTemp", tempName=module)
         if action == "heater_shaker_query":
-            module = _require_str(args.get("shaker_module") or args.get("module"), "shaker_module")
+            module = _require_str(args.get("shaker_module"), "shaker_module")
             # V16 p.437 table spells query param as "tempname".
             return self.client.request("TempAndShaker/Query", tempname=module)
         if action == "heater_shaker_running":
-            module = _require_str(args.get("shaker_module") or args.get("module"), "shaker_module")
+            module = _require_str(args.get("shaker_module"), "shaker_module")
             return self.client.request("TempAndShaker/IsRunningStatus", shakername=module)
         if action == "pcr_methods":
             pcr_name = _require_str(args.get("pcr_name"), "pcr_name")
@@ -354,6 +354,7 @@ class ISWDevice:
             status = self._dispatch_sensor("initialization_status", {})
             if as_bool(self.field(status, "status")) is True:
                 return {"state": "confirmed", "initialization_status": status}
+            # Status 100 (uninitialized/未复位) is permitted only here so a freshly powered-on P8 can initialize.
             self._require_device_status(("100", "200", "idle"), "仪器当前状态不允许初始化")
             # V16 p.93 spells the query key literally as "Instrumentname".
             return self._start_async_control(
@@ -817,7 +818,7 @@ class ISWDevice:
                 raise ValueError("scanner_name 必须为 TubeScaner 或 RobotScaner")
             return self._sync_control_no_lock("LhsInstrument/StopScan", ScanerName=scanner)
         if action == "temp_set":
-            module = _require_str(args.get("temp_module") or args.get("module"), "temp_module")
+            module = _require_str(args.get("temp_module"), "temp_module")
             temp = _require_number(args.get("temp"), "temp", minimum=4.0, maximum=105.0)
             duration = _require_number(args.get("duration", 0), "duration", minimum=0.0)
             self._require_device_status(("200", "idle"), "请在仪器空闲时设置温控")
@@ -828,14 +829,15 @@ class ISWDevice:
                 params={"Module": module, "Temp": temp, "Duration": duration},
             )
         if action == "temp_stop":
-            module = _require_str(args.get("temp_module") or args.get("module"), "temp_module")
+            module = _require_str(args.get("temp_module"), "temp_module")
             return self._sync_control_no_lock("LhsInstrument/TempStop", Module=module)
         if action == "heater_shaker_set":
-            module = _require_str(args.get("shaker_module") or args.get("module"), "shaker_module")
-            is_heater = True if args.get("is_set_heater") is None else _require_bool(args["is_set_heater"], "is_set_heater")
-            is_shaker = True if args.get("is_set_shaker") is None else _require_bool(args["is_set_shaker"], "is_set_shaker")
+            module = _require_str(args.get("shaker_module"), "shaker_module")
+            # Fail closed when a toggle is omitted: enable an axis only if its setpoint is supplied.
+            is_heater = (args.get("temp") is not None) if args.get("is_set_heater") is None else _require_bool(args["is_set_heater"], "is_set_heater")
+            is_shaker = (args.get("speed") is not None) if args.get("is_set_shaker") is None else _require_bool(args["is_set_shaker"], "is_set_shaker")
             if not is_heater and not is_shaker:
-                raise ValueError("is_set_heater 与 is_set_shaker 至少需启用一项")
+                raise ValueError("is_set_heater 与 is_set_shaker 至少需启用一项（或提供 temp / speed）")
             temp = _require_number(args.get("temp"), "temp", minimum=4.0, maximum=105.0) if is_heater else 0.0
             temp_duration = _require_number(args.get("temp_duration", 0), "temp_duration", minimum=0.0) if is_heater else 0.0
             direction = _require_int(args.get("direction", 1), "direction", minimum=1, maximum=6) if is_shaker else 0
@@ -858,7 +860,7 @@ class ISWDevice:
                 },
             )
         if action == "heater_shaker_stop":
-            module = _require_str(args.get("shaker_module") or args.get("module"), "shaker_module")
+            module = _require_str(args.get("shaker_module"), "shaker_module")
             stop_temp = True if args.get("is_stop_temp") is None else _require_bool(args["is_stop_temp"], "is_stop_temp")
             stop_shaker = True if args.get("is_stop_shaker") is None else _require_bool(args["is_stop_shaker"], "is_stop_shaker")
             return self._sync_control_no_lock(
@@ -1055,7 +1057,6 @@ class PrepALLCard:
         self.properties = spec.get("properties", {})
         self.readonly_actions = tuple(spec.get("readonly_actions", ()))
         self.async_actions = list(spec.get("async_actions", []))
-        self.hooks = spec.get("hooks")
         self.backend = backend
         self.mode = mode
         self.acp_timeout = acp_timeout
@@ -1086,8 +1087,6 @@ class PrepALLCard:
             schema["x-resource"] = RESOURCE_DECK
             if self.async_actions:
                 schema["x-completion"] = {"actions": list(self.async_actions), "timeout": self.acp_timeout}
-            if self.hooks and self.mode != "live_readonly":
-                schema["x-hooks"] = dict(self.hooks)
         mode_label = {"simulation": "simulation", "live_readonly": "ISW read-only", "live": "ISW live"}[self.mode]
         definition = tool(self.name, self.kind, f"PrepALL {self.label} ({mode_label})", schema)
         if self.kind == "sensor":

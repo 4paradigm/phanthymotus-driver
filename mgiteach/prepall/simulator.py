@@ -141,13 +141,13 @@ class PrepALLSimulator:
                 channels = [int(c) for c in _normalize_channels(raw_channels).split(",")]
             return {"Temp": {str(c): 24.5 for c in channels}, "IsSuccess": True}
         if action == "temp_query":
-            module = _require_str(args.get("temp_module") or args.get("module"), "temp_module")
+            module = _require_str(args.get("temp_module"), "temp_module")
             return {"isSuccess": True, "resultValue": self.temps.get(module, 25.0)}
         if action == "heater_shaker_query":
-            module = _require_str(args.get("shaker_module") or args.get("module"), "shaker_module")
+            module = _require_str(args.get("shaker_module"), "shaker_module")
             return {"isSuccess": True, "resultValue": self.shaker_temp.get(module, 25.0)}
         if action == "heater_shaker_running":
-            module = _require_str(args.get("shaker_module") or args.get("module"), "shaker_module")
+            module = _require_str(args.get("shaker_module"), "shaker_module")
             return {"isSuccess": True, "isRunning": self.shaker_running.get(module, False)}
         if action == "pcr_methods":
             pcr_name = _require_str(args.get("pcr_name"), "pcr_name")
@@ -226,18 +226,18 @@ class PrepALLSimulator:
         elif action == "stop_scan":
             pass
         elif action == "temp_set":
-            module = _require_str(args.get("temp_module") or args.get("module"), "temp_module")
+            module = _require_str(args.get("temp_module"), "temp_module")
             self.temps[module] = _require_number(args.get("temp"), "temp", minimum=4.0, maximum=105.0)
             _require_number(args.get("duration", 0), "duration", minimum=0.0)
         elif action == "temp_stop":
-            module = _require_str(args.get("temp_module") or args.get("module"), "temp_module")
+            module = _require_str(args.get("temp_module"), "temp_module")
             self.temps[module] = 25.0
         elif action == "heater_shaker_set":
-            module = _require_str(args.get("shaker_module") or args.get("module"), "shaker_module")
-            is_heater = True if args.get("is_set_heater") is None else _require_bool(args["is_set_heater"], "is_set_heater")
-            is_shaker = True if args.get("is_set_shaker") is None else _require_bool(args["is_set_shaker"], "is_set_shaker")
+            module = _require_str(args.get("shaker_module"), "shaker_module")
+            is_heater = (args.get("temp") is not None) if args.get("is_set_heater") is None else _require_bool(args["is_set_heater"], "is_set_heater")
+            is_shaker = (args.get("speed") is not None) if args.get("is_set_shaker") is None else _require_bool(args["is_set_shaker"], "is_set_shaker")
             if not is_heater and not is_shaker:
-                raise ValueError("is_set_heater 与 is_set_shaker 至少需启用一项")
+                raise ValueError("is_set_heater 与 is_set_shaker 至少需启用一项（或提供 temp / speed）")
             if is_heater:
                 self.shaker_temp[module] = _require_number(args.get("temp"), "temp", minimum=4.0, maximum=105.0)
                 _require_number(args.get("temp_duration", 0), "temp_duration", minimum=0.0)
@@ -247,7 +247,7 @@ class PrepALLSimulator:
                 _require_number(args.get("shaker_duration", 0), "shaker_duration", minimum=0.0)
                 self.shaker_running[module] = True
         elif action == "heater_shaker_stop":
-            module = _require_str(args.get("shaker_module") or args.get("module"), "shaker_module")
+            module = _require_str(args.get("shaker_module"), "shaker_module")
             self.shaker_running[module] = False
         elif action == "pcr_door":
             pcr_name = _require_str(args.get("pcr_name"), "pcr_name")

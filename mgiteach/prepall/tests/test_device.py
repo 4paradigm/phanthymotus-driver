@@ -154,14 +154,14 @@ class TestISWClientAndValidation(unittest.TestCase):
         with self.assertRaises(ValueError):
             device.ISWClient("http://192.168.1.10:10090", 0)
         with self.assertRaises(ValueError):
-            device.ISWClient("http://192.168.1.10:10090", 11.0)
+            device.ISWClient("http://192.168.1.10:10090", 6.0)
         with self.assertRaises(ValueError):
             device.ISWClient("http://192.168.1.10:10090", 5.0, control_timeout=0)
         with self.assertRaises(ValueError):
             device.ISWClient("http://192.168.1.10:10090", 5.0, control_timeout=301)
-        valid = device.ISWClient("http://192.168.1.10:10090", 10.0, control_timeout=300.0)
+        valid = device.ISWClient("http://192.168.1.10:10090", 5.5, control_timeout=300.0)
         self.assertEqual(valid.stop_timeout, 5.0)
-        self.assertLess(valid.timeout * 5, 55.0)
+        self.assertLess(valid.timeout * 5, 30.0)
 
     def test_channel_and_labware_helpers(self):
         self.assertEqual(device._normalize_channels("1, 2, 8"), "1,2,8")
@@ -517,17 +517,20 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
         )
         self.assertEqual(evt[1], "completed")
 
-        # Heating-only (no speed required) and shaking-only (no temp required) succeed cleanly.
+        # Heating-only (speed omitted => shaker defaults off) and shaking-only (temp omitted => heater defaults off).
         _, evt = run_async_action(
             dev, acp, "modules", "heater_shaker_set",
-            {"shaker_module": "HeatShaker1", "is_set_heater": True, "temp": 42, "is_set_shaker": False},
+            {"shaker_module": "HeatShaker1", "temp": 42},
         )
         self.assertEqual(evt[1], "completed")
         _, evt = run_async_action(
             dev, acp, "modules", "heater_shaker_set",
-            {"shaker_module": "HeatShaker1", "is_set_heater": False, "is_set_shaker": True, "speed": 1200},
+            {"shaker_module": "HeatShaker1", "speed": 1200},
         )
         self.assertEqual(evt[1], "completed")
+        # Omitting both setpoints and toggles fails closed.
+        with self.assertRaises(ValueError):
+            dev.dispatch("modules", "heater_shaker_set", {"shaker_module": "HeatShaker1"})
 
         _, evt = run_async_action(
             dev, acp, "modules", "pcr_run",
@@ -778,13 +781,8 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                         self.assertEqual(schema["x-completion"]["timeout"], expected_acp)
                         self.assertGreater(schema["x-completion"]["timeout"], cfg["control_timeout_s"] + cfg["timeout_s"])
                     self.assertEqual(set(schema["properties"]["action"]["enum"]), set(schema["x-action-params"]))
-                if cfg["mode"] == "live_readonly":
-                    self.assertNotIn("x-hooks", tools["device"]["inputSchema"])
-                else:
-                    self.assertEqual(
-                        tools["device"]["inputSchema"]["x-hooks"],
-                        {"on_interrupt_all": {"action": "stop_all_device"}},
-                    )
+                # stop_all_device must NOT bind on_interrupt_all (user chat barge-in must never abort pipetting).
+                self.assertNotIn("x-hooks", tools["device"]["inputSchema"])
 
     def test_per_card_lifecycle_is_reversible_and_isolated(self):
         with patch.dict(os.environ, {}, clear=True):
