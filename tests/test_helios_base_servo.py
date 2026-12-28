@@ -17,7 +17,8 @@ from rokae.helios import base_servo_worker as worker
 from rokae.helios.relative_move import HeliosRelativeMove
 
 DRIVER = Path(__file__).resolve().parents[1] / "rokae/helios"
-LIVE = {"servo_motion_enabled": True, "servo_max_linear_m_s": 0.1, "servo_max_angular_rad_s": 0.25}
+LIVE = {"servo_motion_enabled": True, "servo_max_linear_m_s": 0.1, "servo_max_angular_rad_s": 0.25,
+        "servo_max_obs_age_ms": 500}
 
 
 @pytest.fixture(autouse=True)
@@ -124,11 +125,68 @@ def test_burst_zero_discards_pending_and_observation_expires_first(clock):
     card._receive(frame(3, servo.ZERO), card.cancel)
     assert not card.pending and card.output == servo.ZERO
     time.sleep(.11)
-    card._receive(frame(4, obs_stamp_ms=time.time() * 1000 - 450), card.cancel)
+    card._receive(frame(4, obs_stamp_ms=time.time() * 1000 - 350), card.cancel)
     assert card.output[0] > 0
-    time.sleep(.051)
+    time.sleep(.151)
     card._tick()
     assert card.output == servo.ZERO
+
+
+@pytest.mark.parametrize("dry", [True, False])
+@pytest.mark.parametrize("age", [400, 450, 500, 750])
+def test_old_observation_never_starts_a_short_motion_pulse(clock, dry, age):
+    card = active()
+    card.dry = dry
+    card._receive(frame(obs_stamp_ms=int(time.time() * 1000) - age), card.cancel)
+    info = card.dispatch("info", {})
+    assert info["obs_drops"] == info["rejected"] == 1 and not info["accepted"]
+    assert info["peak_obs_age_ms"] == age and card.output == servo.ZERO
+    assert "observation age" in info["first_rejection"]["reason"]
+    time.sleep(.1)
+    card._receive(frame(2), card.cancel)
+    assert card.output[0] > 0 and card.last_seq == 2
+    assert card.dispatch("info", {})["first_rejection"] == info["first_rejection"]
+    card._receive(frame(3, servo.ZERO, obs_stamp_ms=int(time.time() * 1000) - 450), card.cancel)
+    assert card.output == servo.ZERO and card.last_seq == 3 and card.obs_drops == 1
+
+
+def test_queued_observation_rechecked_without_extending_previous_lease(clock):
+    card = active()
+    card.dry = False
+    card._receive(frame(), card.cancel)
+    deadline = card.deadline
+    card._receive(frame(2, obs_stamp_ms=int(time.time() * 1000) - 350), card.cancel)
+    assert card.pending
+    time.sleep(.11)
+    card._tick()
+    assert not card.pending and card.obs_drops == 1 and card.deadline == deadline
+    time.sleep(.10)
+    card._tick()
+    assert card.cancel.is_set() and card.fault == "command_expired" and card.output == servo.ZERO
+
+
+def test_late_newer_observation_cannot_resurrect_pending_motion(clock):
+    card = active()
+    card._receive(frame(1, servo.ZERO), card.cancel)
+    card._receive(frame(2), card.cancel)
+    time.sleep(.11)
+    card._receive(frame(3, obs_stamp_ms=int(time.time() * 1000) - 450), card.cancel)
+    card._tick()
+    assert card.last_seq == 1 and card.pending is None and card.output == servo.ZERO
+
+
+def test_deployment_age_limit_applies_before_motion_and_survives_descriptor_echo(clock):
+    card = make(dict(LIVE, servo_max_obs_age_ms=350))
+    card._reset()
+    card.state = "ready"
+    time.sleep(.01)
+    now = int(time.time() * 1000)
+    assert card.raw["rate"]["max_obs_age_ms"] == 350
+    card._receive(frame(obs_stamp_ms=now - 250, control_interface=card.raw), card.cancel)
+    assert card.obs_drops == 1 and card.output == servo.ZERO
+    card._receive(frame(2, obs_stamp_ms=now - 249, control_interface=card.raw), card.cancel)
+    assert card.accepted == 1 and card.output[0] > 0
+    assert card.deadline - time.monotonic() == pytest.approx(.101, abs=.001)
 
 
 def test_dry_run_lifecycle_no_sdk_and_no_old_frames(monkeypatch):
@@ -293,7 +351,8 @@ def test_first_message_failure_is_distinct_from_unconfirmed_release(clock, exit_
         time.sleep(.5)
         raise TimeoutError
 
-    assert card._exchange(SimpleNamespace(recv=receive), SimpleNamespace(poll=lambda: exit_code)) == (
+    channel = SimpleNamespace(recv=receive, settimeout=lambda _: None)
+    assert card._exchange(channel, SimpleNamespace(poll=lambda: exit_code)) == (
         reason, None, None)
     assert card.confirmed is None
 
@@ -917,13 +976,15 @@ def test_retry_thread_start_failure_preserves_interlock(monkeypatch):
 def test_service_opt_in_requires_independent_session_confirmation(monkeypatch):
     service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["rokae-helios"]
     config = yaml.safe_load((DRIVER / "config.yaml").read_text())
-    for key, value in (("MOTION_ENABLED", "1"), ("MAX_LINEAR_M_S", ".04"), ("MAX_ANGULAR_RAD_S", ".12")):
+    for key, value in (("MOTION_ENABLED", "1"), ("MAX_LINEAR_M_S", ".04"), ("MAX_ANGULAR_RAD_S", ".12"),
+                       ("MAX_OBS_AGE_MS", "420")):
         name = "HELIOS_SERVO_" + key
         assert name + "=${" + name + ":-}" in service["environment"]
         monkeypatch.setenv(name, value)
     card = make(config)
     info = card.dispatch("info", {})
     assert info["motion_enabled"] and info["dry_run"] and not info["config_error"]
+    assert info["control_interface"]["rate"]["max_obs_age_ms"] == 420
     assert info["control_interface"]["limits"]["upper"] == [.04, 0, 0, 0, 0, .12]
     assert "error" in card.dispatch("start", {"dry_run": False})
     assert card.thread is None and not card.relative.busy()
@@ -936,10 +997,30 @@ def test_partial_or_invalid_deployment_remains_disarmed(monkeypatch, bad):
     monkeypatch.setenv("HELIOS_SERVO_MOTION_ENABLED", "1")
     monkeypatch.setenv("HELIOS_SERVO_MAX_LINEAR_M_S", bad)
     monkeypatch.setenv("HELIOS_SERVO_MAX_ANGULAR_RAD_S", ".12")
+    monkeypatch.setenv("HELIOS_SERVO_MAX_OBS_AGE_MS", "420")
     card = make()
     assert not card.enabled and card.dispatch("info", {})["config_error"]
     assert "error" in card.dispatch("start", {"dry_run": False, "confirm_motion": True})
     assert not card.relative.busy() and card.thread is None
+
+
+@pytest.mark.parametrize("limit", [None, 0, 100, 501, 1000, 123.5, True, "500", math.inf, math.nan])
+def test_motion_requires_explicit_bounded_observation_limit(limit):
+    config = dict(LIVE, servo_max_obs_age_ms=limit)
+    if limit is None:
+        del config["servo_max_obs_age_ms"]
+    card = make(config)
+    assert not card.enabled and "servo_max_obs_age_ms" in card.config_error
+    assert "error" in card.dispatch("start", {"dry_run": False, "confirm_motion": True})
+    assert not card.relative.busy() and card.thread is None
+    assert card.dispatch("start", {})["dry_run"]
+    card.stop()
+
+
+@pytest.mark.parametrize("bad", ["0", "100", "500.5", "1000", "nan"])
+def test_invalid_observation_env_disarms_even_with_valid_yaml(monkeypatch, bad):
+    monkeypatch.setenv("HELIOS_SERVO_MAX_OBS_AGE_MS", bad)
+    assert not make(LIVE).enabled
 
 
 @pytest.mark.parametrize("bad", [0, -0.1, "0.1", True, None, math.inf, math.nan])
@@ -951,6 +1032,43 @@ def test_invalid_yaml_limit_does_not_break_bootstrap(bad):
     assert info["config_error"] and not info["motion_enabled"]
     assert "error" in card.dispatch("start", {"dry_run": False, "confirm_motion": True})
     assert card.thread is None
+
+
+@pytest.mark.parametrize("early_ms", [78, 84, 85])
+def test_exchange_services_due_frame_between_worker_pulls(clock, early_ms):
+    card = active()
+    card.dry = False
+    origin = time.monotonic()
+    # First two arrivals bunch up. Subsequent ones are exactly 100 ms apart.
+    events = [(origin + (100 * i - early_ms) / 1000, i + 1) for i in range(1, 30)]
+    events.extend((origin + .023 * i, 0) for i in range(1, 131))
+    events.sort(reverse=True)
+    sent = []
+    channel = SimpleNamespace(send=sent.append)
+    channel.settimeout = lambda wait: setattr(channel, "timeout", wait)
+
+    def receive(_):
+        until = time.monotonic() + channel.timeout
+        while events:
+            when, seq = events[-1]
+            if when > until:
+                clock[0] = until
+                raise TimeoutError
+            events.pop()
+            clock[0] = when
+            if not seq:
+                return b"tick"
+            card._receive(frame(seq), card.cancel)
+        return b""
+
+    channel.recv = receive
+    card._receive(frame(), card.cancel)
+    card._exchange(channel, SimpleNamespace(poll=lambda: None))
+    assert not card.cancel.is_set() and card.last_seq == 30
+    assert len(sent) == 130 and all(json.loads(x) is not None for x in sent)
+    time.sleep(.21)
+    card._tick()
+    assert card.cancel.is_set() and card.fault == "command_expired"
 
 
 def test_sdk_poll_jitter_does_not_accumulate_into_false_command_expiry(clock):

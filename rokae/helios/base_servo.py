@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from common.control import ControlSink, parse_descriptor
-from common.vendor_runtime import tool
+from common.vendor_runtime import action_schema, tool
 
 from .chassis_move import MAX_ANGULAR_DEG_S, MAX_LINEAR_M_S
 from .feedback import positive_number
@@ -29,8 +29,11 @@ from .relative_move_worker import (
 
 ZERO = (0.,) * 6
 HZ = 10
+PERIOD_MS = 1000 // HZ
+# Navi's default observation ceiling. Only dry runs may rely on this fallback.
+OBS_CAP_MS = 500
 # Estimated ceiling of three nominal periods, not measured braking latency.
-COMMAND_CAP_MS = 3 * 1000 // HZ
+COMMAND_CAP_MS = 3 * PERIOD_MS
 # ActuCore Navi _command_message: build_message plus the negotiated echo.
 NAVI_FIELDS = {"schema", "source", "seq", "stamp_ms", "obs_stamp_ms", "ttl_ms",
                "priority", "mode", "dof", "values", "control_interface"}
@@ -39,19 +42,19 @@ RETRY_TIMEOUT_S = 25  # Same worker budget as relative_move's 15 s stop_only + 1
 
 
 def deployment(config):
-    """An explicit opt-in must have two positive site limits. Keep the other cards usable."""
+    """Require site speed and observation limits before arming."""
     profile = dict(config)
     flag = os.environ.get("HELIOS_SERVO_MOTION_ENABLED")
     if flag:
         profile["servo_motion_enabled"] = flag == "1"
-    keys = ("servo_max_linear_m_s", "servo_max_angular_rad_s")
-    for key in keys:
+    limits = {"servo_max_linear_m_s": float, "servo_max_angular_rad_s": float, "servo_max_obs_age_ms": int}
+    for key, parse in limits.items():
         value = os.environ.get("HELIOS_" + key.upper())
         if value:
-            profile[key] = float(value)
+            profile[key] = parse(value)
     enabled = profile.get("servo_motion_enabled") is True
-    if enabled and not all(key in profile for key in keys):
-        raise ValueError("real motion requires explicit linear and angular limits")
+    if enabled and not limits.keys() <= profile.keys():
+        raise ValueError("real motion requires speed and observation limits")
     return descriptor(profile), enabled
 
 
@@ -59,6 +62,9 @@ def descriptor(config):
     def limit(key, default):
         return positive_number(config.get(key, default), key)
 
+    obs_limit = config.get("servo_max_obs_age_ms", OBS_CAP_MS)
+    if type(obs_limit) is not int or not PERIOD_MS < obs_limit <= OBS_CAP_MS:
+        raise ValueError("observation limit must cover one Navi period and stay within the policy ceiling")
     # The existing translation and turn caps are ceilings, not servo calibration.
     vx = min(limit("servo_max_linear_m_s", 0.1), MAX_LINEAR_M_S,
              limit("chassis_max_linear_m_s", MAX_LINEAR_M_S), limit("relative_max_linear_m_s", 0.3))
@@ -74,7 +80,7 @@ def descriptor(config):
                    "max_delta_per_step": [LINEAR_ACCEL / HZ, 1e-6, 1e-6, 1e-6, 1e-6,
                                           ANGULAR_ACCEL / HZ], "zero_immediate": True},
         "rate": {"expected_hz": HZ, "max_hz": HZ, "watchdog_ms": COMMAND_CAP_MS,
-                 "max_command_ttl_ms": COMMAND_CAP_MS, "max_obs_age_ms": 500},
+                 "max_command_ttl_ms": COMMAND_CAP_MS, "max_obs_age_ms": obs_limit},
     }
     parse_descriptor(raw)
     return raw
@@ -127,7 +133,8 @@ class HeliosBaseServo:
         try:
             self.raw, self.enabled = deployment(config)
         except (ValueError, OverflowError):
-            self.config_error = "invalid or missing servo speed limits; real motion disabled"
+            self.config_error = (f"check servo speed limits and servo_max_obs_age_ms "
+                                 f"({PERIOD_MS} < integer <= {OBS_CAP_MS}); real motion disabled")
             self.raw, self.enabled = descriptor({k: v for k, v in config.items() if not k.startswith("servo_")}), False
         self.host = config.get("odometry_sdk_host")
         self.port = str(config.get("odometry_sdk_port", 9003))
@@ -147,6 +154,8 @@ class HeliosBaseServo:
         self.retry_id = None
         self.response = threading.Event()
         self.received = self.accepted = self.rejected = 0
+        self.peak_obs_age_ms = self.first_rejection = None
+        self.obs_drops = 0
         self.output = ZERO
         self.deadline = 0.
         self.sink = None
@@ -161,20 +170,19 @@ class HeliosBaseServo:
             "recover": (["confirm_control_free"], "仅在申请被拒或重试仅证实静止时，人工核对控制权并复查停稳"),
             "info": ([], "查询控制描述、帧统计、停车与释放证据"),
         }
-        schema = {"type": "object", "required": ["action"], "properties": {
-            "action": {"type": "string", "enum": list(actions)},
+        schema = action_schema(actions, {
             "input_topic": {"type": "string", "description": f"绝对 ROS 速度话题，缺省 {TOPIC}"},
             "input_topics": {"type": "array", "items": {"type": "string"}, "maxItems": 1,
                              "description": "画布传入的唯一底盘速度话题"},
             "dry_run": {"type": "boolean", "default": True, "description": "空跑不申请控速、不写底盘"},
             "confirm_control_free": {"type": "boolean", "description": "现场已独立核实无遗留控速且底盘静止"},
             "confirm_exclusive": {"type": "boolean", "description": "已排除其他控制方，现场允许本次重试停车和交权"},
-            "confirm_motion": {"type": "boolean", "description": "本次实控已核实独占、失联保护和现场急停"}},
-            "x-action-params": {k: {"params": p, "description": d} for k, (p, d) in actions.items()},
+            "confirm_motion": {"type": "boolean", "description": "本次实控已核实观测时效、独占、失联保护和现场急停"}})
+        schema.update({
             "x-resource": "base", "x-is-dangerous": True,
             "x-completion": {"actions": ["retry_stop"], "timeout": 45},
             "x-hooks": {"on_interrupt_motion": {"action": "pause"},
-                        "on_interrupt_all": {"action": "pause"}}}
+                        "on_interrupt_all": {"action": "pause"}}})
         card = tool(self.PREFIX, "actuator", "执行官方 Navi 连续速度，前进 m/s、偏航 rad/s，默认空跑。",
                     schema, topic_in=[{"format": "control/velocity", "default_topic": TOPIC}])
         card["control_interface"] = copy.deepcopy(self.raw)
@@ -200,6 +208,8 @@ class HeliosBaseServo:
                 "motion_enabled": self.enabled, "control_interface": copy.deepcopy(self.raw),
                 "last_seq": self.last_seq,
                 "received": self.received, "accepted": self.accepted, "rejected": self.rejected,
+                "peak_obs_age_ms": self.peak_obs_age_ms, "obs_drops": self.obs_drops,
+                "first_rejection": self.first_rejection,
                 "last": self.last, "output": list(self.output), "error": self.fault,
                 "acknowledged_writes": self.writes,
                 "stop_basis": self.stop_basis, "recovery_error": self.recovery_error,
@@ -249,9 +259,12 @@ class HeliosBaseServo:
         values = frame.get("values")
         desc = self.sink.descriptor
         if (not isinstance(values, list) or len(values) != desc.dof
-                or values[1:5] != [0, 0, 0, 0] or not 0 <= values[0] <= desc.upper[0]
-                or not desc.lower[5] <= values[5] <= desc.upper[5]):
+                or not all(type(v) in (int, float) and lo <= v <= hi
+                           for v, lo, hi in zip(values, desc.lower, desc.upper))):
             raise ValueError("unsupported Helios twist request")
+        stamp = frame.get("obs_stamp_ms")
+        if type(stamp) not in (int, float) or not math.isfinite(stamp):
+            raise ValueError("finite obs_stamp_ms required")
 
     def _receive(self, data, session):
         with self.lock:
@@ -281,15 +294,32 @@ class HeliosBaseServo:
                     return
                 self._submit(frame)
             except (ValueError, TypeError, OverflowError, RecursionError) as exc:
-                self.rejected += 1
-                self.last = {"verdict": "rejected", "reason": str(exc)[:160]}
+                self._reject("rejected", str(exc))
+
+    def _reject(self, verdict, reason):
+        self.rejected += 1
+        self.last = {"verdict": verdict, "reason": reason[:160]}
+        if self.first_rejection is None:
+            self.first_rejection = self.last.copy()
 
     def _submit(self, frame):
+        # Check at use, including time spent in the burst slot. Never start a
+        # motion pulse on a picture that expires before the next nominal frame.
+        if any(frame["values"]):
+            self.pending = None  # A newer sample supersedes the slot even if it is too old to drive.
+            age = int(time.time() * 1000) - frame["obs_stamp_ms"]
+            if self.peak_obs_age_ms is None or age > self.peak_obs_age_ms:
+                self.peak_obs_age_ms = age
+            limit = self.sink.descriptor.max_obs_age_ms
+            if limit - age <= PERIOD_MS:
+                self.obs_drops += 1
+                self._reject("dropped", f"observation age {age:g} ms, need >{PERIOD_MS} ms left of {limit} ms")
+                return
         result = self.sink.submit(frame)
-        self.last = {"verdict": result.verdict.value, "reason": result.reason}
         if not result.applied:
-            self.rejected += 1
+            self._reject(result.verdict.value, result.reason)
             return
+        self.last = {"verdict": result.verdict.value, "reason": result.reason}
         self.pending = None
         self.accepted += 1
         self.last_seq = frame["seq"]
@@ -300,10 +330,9 @@ class HeliosBaseServo:
         # Never bank missed slots or extend the lease issued by ControlSink.
         now = int(time.monotonic() * 1000)
         slot = round(self.next_frame * 1000)
-        period = 1000 // HZ
-        if not self.deadline or not slot or now - slot >= period:
+        if not self.deadline or not slot or now - slot >= PERIOD_MS:
             slot = now
-        self.next_frame = (slot + period) / 1000
+        self.next_frame = (slot + PERIOD_MS) / 1000
 
     def _tick(self, *, flush=True):
         if not self.dry and not self.accepted and time.monotonic() >= self.first_frame_deadline:
@@ -478,6 +507,8 @@ class HeliosBaseServo:
         self.fault = self.confirmed = self.zeroed = self.released = self.last = None
         self.stop_basis = self.recovery_error = None
         self.received = self.accepted = self.rejected = 0
+        self.peak_obs_age_ms = self.first_rejection = None
+        self.obs_drops = 0
         try:
             self._reset()
             self._subscribe(self.cancel)
@@ -535,7 +566,6 @@ class HeliosBaseServo:
                 with os.fdopen(result_w, "wb") as writer:
                     proc = self._spawn(child, writer.fileno())
                 child.close()
-                parent.settimeout(0.05)
                 try:
                     fallback = self._exchange(parent, proc)
                 finally:
@@ -590,11 +620,22 @@ class HeliosBaseServo:
         until = time.monotonic() + 6
         anchor = None
         while time.monotonic() < until:
+            # A queued frame can become due between SDK pulls. Waiting for the
+            # next pull may miss the previous command's expiry by a few ms.
+            # This timer only advances the sink. Only a worker pull can send.
+            wait = 0.05
+            with self.lock:
+                if self.state == "ready" and self.pending and not self.cancel.is_set():
+                    wait = min(wait, max(.001, self.next_frame - time.monotonic()))
             try:
+                channel.settimeout(wait)
                 message = channel.recv(512)
             except TimeoutError:
                 if proc.poll() is not None:
                     break
+                with self.lock:
+                    if self.state == "ready" and self.pending and not self.cancel.is_set():
+                        self._tick()
                 continue
             except OSError:
                 break

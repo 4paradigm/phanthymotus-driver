@@ -42,7 +42,8 @@ imu_cameras:
 # Navi dry-run profile. Real operation needs verified site limits, exclusive
 # VMR access, device-side timeout protection and per-session confirmation.
 servo_motion_enabled: false
-# To arm, also set measured servo_max_linear_m_s and servo_max_angular_rad_s.
+# To arm, also set measured servo_max_linear_m_s, servo_max_angular_rad_s
+# and servo_max_obs_age_ms (integer ms, above one 100 ms period, at most 500).
 
 # base_drive: open-loop timed movement (same SDK host/port as odometry above).
 chassis_motion_enabled: false  # opt in per deployment: HELIOS_CHASSIS_MOTION_ENABLED=1
