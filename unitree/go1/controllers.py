@@ -624,16 +624,36 @@ class GesturePlugin:
     def start(self):
         pass
 
-    def stop(self):
+    def _stop_and_ack(self) -> tuple[bool, bool, bool]:
         self._cancel.set()
         worker = self._thread
+        worker_stopped = True
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout=1.0)
+            worker_stopped = not worker.is_alive()
         try:
-            self._client.stop_move()
-            self._client.set_posture(_FORCE_STAND_G)
+            stop_reply = self._client.stop_move()
+            stop_ok = (
+                isinstance(stop_reply, dict)
+                and stop_reply.get("stopped") is True
+                and not stop_reply.get("error")
+            )
         except Exception:
-            pass
+            stop_ok = False
+        try:
+            posture_reply = self._client.set_posture(_FORCE_STAND_G)
+            posture_ok = (
+                isinstance(posture_reply, dict)
+                and not posture_reply.get("error")
+                and type(posture_reply.get("mode")) is int
+                and posture_reply["mode"] == _FORCE_STAND_G
+            )
+        except Exception:
+            posture_ok = False
+        return worker_stopped, stop_ok, posture_ok
+
+    def stop(self):
+        self._stop_and_ack()
 
     def _glide(self, pitch=0.0, roll=0.0, yaw=0.0, h=0.0, dur=0.5, hz=50) -> bool:
         tgt = {"roll": _clamp_g(roll, _ATT_MAX_G), "pitch": _clamp_g(pitch, _ATT_MAX_G),
@@ -835,7 +855,20 @@ class GesturePlugin:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
-            self.stop()
+            worker_stopped, stop_ok, posture_ok = self._stop_and_ack()
+            if not (worker_stopped and stop_ok and posture_ok):
+                reason = (
+                    "gesture worker did not exit on cancel"
+                    if not worker_stopped
+                    else "SDK did not acknowledge gesture stop"
+                )
+                return {
+                    "ok": False, "code": "STOP_UNCONFIRMED",
+                    "error": reason, "message": reason,
+                    "card": CARD_GESTURE, "action": "stop",
+                    "control_level": CONTROL_LEVEL_GESTURE,
+                    "timestamp_ms": _ms_g(),
+                }
             return {"ok": True, "card": CARD_GESTURE, "action": "stop", "control_level": CONTROL_LEVEL_GESTURE,
                     "applied": {"stopped": True}, "timestamp_ms": _ms_g()}
         if action == "info":

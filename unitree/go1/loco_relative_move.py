@@ -673,6 +673,7 @@ class LocoRelativeMovePlugin:
             job = {
                 "id": action_id,
                 "cancel": threading.Event(),
+                "preempted_by_emergency": threading.Event(),
                 "motion_done": threading.Event(),
                 "stop_confirmed": False,
                 "deadline": now + self.MAX_MOTION_SECONDS,
@@ -709,15 +710,23 @@ class LocoRelativeMovePlugin:
         """Arbitrate a sibling `x-resource: base` call via `BasePeerArbitrator`.
 
         `Go1Bundle.dispatch()` remains the sole caller of every card's `dispatch()`.
-        Policy: any peer stop/emergency action (`stop`, `stop_move`, `damp`,
-        `stand_down`, `interrupt_motion`, `interrupt_all`) cancels an active or
-        fault-latched relative move first so barge-in / emergency hooks from any
-        base card halt the chassis. Non-stopping peer motion actions are blocked
-        with `BASE_BUSY` until idle, while `start`/`info` pass through.
+        Policy:
+        - Emergency posture-drop actions (`damp`, `stand_down`) cancel an active
+          relative move *immediately* (without waiting 3-4 s on standstill
+          confirmation) and latch `faulted` so the emergency action is never delayed
+          and the worker never issues a trailing `stop_move()` that would overwrite
+          the emergency posture.
+        - Ordinary peer stop/interrupt actions (`stop`, `stop_move`,
+          `interrupt_motion`, `interrupt_all`) run `_cancel_and_stop()` first to
+          confirm standstill before handing off.
+        - Non-stopping peer motion actions are blocked with `BASE_BUSY` until idle,
+          while `start`/`info` pass through.
         """
         del args
-        stopping = action in ("stop", "stop_move", "damp", "stand_down",
-                              "interrupt_motion", "interrupt_all")
+        emergency_immediate = action in ("damp", "stand_down")
+        stopping = emergency_immediate or action in (
+            "stop", "stop_move", "interrupt_motion", "interrupt_all",
+        )
 
         def _blocked():
             msg = (f"loco_relative_move is {'running' if self.busy else 'fault-latched'}; "
@@ -729,9 +738,38 @@ class LocoRelativeMovePlugin:
             stopping=stopping,
             passthrough=action in ("start", "info"),
             is_busy_or_faulted=lambda: self.busy or self.faulted,
-            cancel_and_stop=self._cancel_and_stop,
+            cancel_and_stop=(
+                self._cancel_immediate_for_emergency
+                if emergency_immediate
+                else self._cancel_and_stop
+            ),
             make_blocked_error=_blocked,
         )
+
+    def _cancel_immediate_for_emergency(self) -> dict:
+        """Preempt active closed-loop motion immediately for `damp` / `stand_down`.
+
+        Sets `preempted_by_emergency` and `cancel`, then briefly acquires
+        `command_lock` so any in-flight control tick finishes before returning,
+        without waiting on `_confirm_stop()`. Latches `faulted=True` until an
+        explicit `stop_move` confirms fresh standstill.
+        """
+        active_job = self.active
+        if active_job is not None:
+            active_job["preempted_by_emergency"].set()
+            active_job["cancel"].set()
+        with self.command_lock:
+            job = self.active
+            if job is not None:
+                job["preempted_by_emergency"].set()
+                job["cancel"].set()
+            self.faulted = True
+        return {
+            "ret": 0,
+            "state": "emergency_preempted",
+            "stop_acknowledged": True,
+            "error": None,
+        }
 
     def _check_admission(self, snap: dict) -> dict:
         mode = snap.get("mode")
@@ -1052,7 +1090,16 @@ class LocoRelativeMovePlugin:
                 result["safety_reason"] = exc.reason
                 result.update(exc.details)
         finally:
-            if status != "completed":
+            if job["preempted_by_emergency"].is_set():
+                # Emergency peer action (`damp` / `stand_down`) took immediate
+                # ownership of the chassis; do NOT issue a trailing `stop_move()`
+                # that would overwrite its `set_posture(damp/stand_down)` command.
+                stopped = False
+                result.setdefault(
+                    "error",
+                    "Preempted by emergency peer action (damp/stand_down); call stop_move to clear fault",
+                )
+            elif status != "completed":
                 stopped = self._confirm_stop()
                 if not stopped:
                     status = "error"

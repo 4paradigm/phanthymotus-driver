@@ -804,7 +804,7 @@ def make_model(plugin_config, namespace, executor, client):
 
 
 # ============================================================================
-# activity_monitor.py — Go1 活动度统计卡 (sensor, read-only)
+# activity_monitor.py — Go1 活动度统计卡 (actuator, read-only)
 # ============================================================================
 
 _CARD_ACTIVITY = "activity_monitor"
@@ -1003,8 +1003,11 @@ class ActivityMonitorPlugin:
         desc = _DESC_ACTIVITY + (
             f" — → {self._topic}" if self._node else " — poll via MCP action=report")
         return {
-            "name": _CARD_ACTIVITY, "type": "sensor",
+            "name": _CARD_ACTIVITY, "type": "actuator",
             "multiInstance": False, "description": desc,
+            # Deliberately no x-resource: read-only activity summary occupies no
+            # physical actuator channel, and keeps its existing type="actuator"
+            # rather than retyping to "sensor" so viewer-role permissions stay unchanged.
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -46,7 +46,13 @@ import yaml
 try:
     from common.vendor_runtime import DriverBundle
 except ImportError:  # running directly from unitree/go1 checkout without PYTHONPATH=.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    _repo_root = next(
+        (p for p in Path(__file__).resolve().parents if (p / "common").is_dir()),
+        None,
+    )
+    if _repo_root is None:
+        raise
+    sys.path.insert(0, str(_repo_root))
     from common.vendor_runtime import DriverBundle
 
 try:

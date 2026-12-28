@@ -1059,13 +1059,13 @@ class TestBasePeerArbitration(unittest.TestCase):
             self.assertEqual(tool["type"], "actuator")
             self.assertEqual(tool["inputSchema"].get("x-resource"), resource)
 
-        # Read-only activity_monitor is a sensor (exempt from ACP barrier, no invented x-resource).
+        # Read-only activity_monitor and system_health keep type="actuator" with deliberately
+        # undeclared x-resource (no viewer-role widening and no invented virtual channels).
         activity_tool = sensors.make_activity_monitor({}, "unitree5990", None, client).get_tool()
         self.assertEqual(activity_tool["name"], "activity_monitor")
-        self.assertEqual(activity_tool["type"], "sensor")
+        self.assertEqual(activity_tool["type"], "actuator")
         self.assertNotIn("x-resource", activity_tool["inputSchema"])
 
-        # system_health stays operator-only actuator with deliberately undeclared x-resource.
         health_tool = ext_devices.make_system_health({}, "unitree5990", None, client).get_tool()
         self.assertEqual(health_tool["name"], "system_health")
         self.assertEqual(health_tool["type"], "actuator")
@@ -1139,6 +1139,78 @@ class TestBasePeerArbitration(unittest.TestCase):
         fail_stop = special.stop_for_handoff()
         self.assertFalse(fail_stop["ok"])
         self.assertEqual(fail_stop["code"], "STOP_UNCONFIRMED")
+
+    def test_damp_and_stand_down_preempt_immediately_without_overwriting_posture(self):
+        for action, expected_mode in (("damp", 7), ("stand_down", 5)):
+            with self.subTest(action=action):
+                client = SimulatedGo1Client(slip_x=0.05)
+                loco = controllers.make_loco({}, "unitree5990", None, client)
+                done = threading.Event()
+                notices = []
+
+                def notify(aid, status, summary, tool=None):
+                    notices.append((aid, status, summary, tool))
+                    done.set()
+
+                card = lrm.LocoRelativeMovePlugin(
+                    {"settle_seconds": 0.05}, "unitree5990", None, client,
+                    notify=notify, peer_plugins=[loco],
+                )
+                card.CONTROL_PERIOD_S = 0.01
+                confirm_called = [False]
+
+                def slow_confirm(*a, **k):
+                    confirm_called[0] = True
+                    time.sleep(3.0)
+                    return False
+
+                card._confirm_stop = slow_confirm
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    card.diagnostics_dir = Path(tmpdir)
+                    started = card.dispatch("move", {"x": 2.0})
+                    self.assertTrue(started["ok"])
+                    card.response_sent(started["action_id"])
+                    self.assertTrue(client.moved_event.wait(1.0))
+
+                    t0 = time.monotonic()
+                    with card.peer_base_guard("loco", action, {}) as guard:
+                        self.assertIsNone(guard.blocked)
+                        res = guard.finalize(loco.dispatch(action, {}))
+                    elapsed = time.monotonic() - t0
+                    self.assertTrue(res["ok"], msg=res)
+                    self.assertLess(elapsed, 0.5)
+                    self.assertFalse(confirm_called[0])
+                    self.assertTrue(done.wait(2.0))
+                    # Worker must NOT issue a trailing stop_move() that clears damp/stand_down.
+                    self.assertEqual(client.mode, expected_mode)
+                    self.assertTrue(card.faulted)
+                    self.assertFalse(notices[0][2]["stop_confirmed_by_feedback"])
+
+    def test_gesture_stop_for_handoff_is_transport_honest(self):
+        client = SimulatedGo1Client()
+        gesture = controllers.make_gesture({}, "unitree5990", None, client)
+
+        # Healthy transport cancels running gesture and confirms stop.
+        self.assertTrue(gesture.dispatch("nod", {"times": 5})["ok"])
+        self.assertTrue(gesture.is_busy())
+        ok_stop = gesture.stop_for_handoff()
+        self.assertTrue(ok_stop["ok"], msg=ok_stop)
+        self.assertFalse(gesture.is_busy())
+
+        # Unacknowledged stop_move fails closed with STOP_UNCONFIRMED.
+        client.stop_reply_override = {"stopped": False, "error": "UDP transport is not sending"}
+        fail_stop = gesture.stop_for_handoff()
+        self.assertFalse(fail_stop["ok"])
+        self.assertEqual(fail_stop["code"], "STOP_UNCONFIRMED")
+        client.stop_reply_override = None
+
+        # Unacknowledged return-to-stand posture also fails closed with STOP_UNCONFIRMED.
+        orig_set_posture = client.set_posture
+        client.set_posture = lambda *a, **k: {"error": "transport down"}
+        fail_posture = gesture.stop_for_handoff()
+        self.assertFalse(fail_posture["ok"])
+        self.assertEqual(fail_posture["code"], "STOP_UNCONFIRMED")
+        client.set_posture = orig_set_posture
 
     def test_switch_gait_applies_to_loco_while_relative_move_stays_trot(self):
         client = SimulatedGo1Client()
