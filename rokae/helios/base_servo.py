@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from common.control import ControlSink, parse_descriptor
+from common.control import ControlSink, Verdict, parse_descriptor
 from common.vendor_runtime import action_schema, tool
 
 from .chassis_move import MAX_ANGULAR_DEG_S, MAX_LINEAR_M_S
@@ -32,8 +32,9 @@ HZ = 10
 PERIOD_MS = 1000 // HZ
 # Navi's default observation ceiling. Only dry runs may rely on this fallback.
 OBS_CAP_MS = 500
-# Estimated ceiling of three nominal periods, not measured braking latency.
-COMMAND_CAP_MS = 3 * PERIOD_MS
+# Match ActuCore control_stream.negotiate.ttl_ms at 10 Hz. Never extend
+# Navi's two-period lease, even on a frame claiming a longer lifetime.
+COMMAND_CAP_MS = 2 * PERIOD_MS
 # ActuCore Navi _command_message: build_message plus the negotiated echo.
 NAVI_FIELDS = {"schema", "source", "seq", "stamp_ms", "obs_stamp_ms", "ttl_ms",
                "priority", "mode", "dof", "values", "control_interface"}
@@ -153,18 +154,22 @@ class HeliosBaseServo:
         self.stop_basis = self.recovery_error = None
         self.retry_id = None
         self.response = threading.Event()
-        self.received = self.accepted = self.rejected = 0
-        self.peak_obs_age_ms = self.first_rejection = None
-        self.obs_drops = 0
+        self._reset_stats()
         self.output = ZERO
         self.deadline = 0.
         self.sink = None
         self.last_seq = -1
 
+    def _reset_stats(self):
+        self.received = self.accepted = self.rejected = self.dropped = 0
+        self.peak_obs_age_ms = self.first_rejection = None
+        self.obs_drops = 0
+
     def get_tool(self):
         actions = {
             "start": (["input_topic", "input_topics", "dry_run", "confirm_motion"], "订阅 Navi 速度流，默认空跑"),
-            "pause": ([], "暂停并停车释放控速"), "stop": ([], "停用订阅并停车释放控速"),
+            "pause": ([], "请求暂停，stopping 期间须查询 info 核对停车与交权，保留故障"),
+            "stop": ([], "请求停止，stopping 期间须查询 info 核对停车与交权，未确认时保持锁定"),
             "resume": (["confirm_motion"], "重新准入，只接受恢复后生成的帧"),
             "retry_stop": (["confirm_exclusive"], "停车未确认时重试零速与交权，复查新鲜停稳反馈"),
             "recover": (["confirm_control_free"], "仅在申请被拒或重试仅证实静止时，人工核对控制权并复查停稳"),
@@ -207,10 +212,11 @@ class HeliosBaseServo:
                 "config_error": self.config_error,
                 "motion_enabled": self.enabled, "control_interface": copy.deepcopy(self.raw),
                 "last_seq": self.last_seq,
-                "received": self.received, "accepted": self.accepted, "rejected": self.rejected,
+                "received": self.received, "accepted": self.accepted,
+                "dropped": self.dropped, "rejected": self.rejected,
                 "peak_obs_age_ms": self.peak_obs_age_ms, "obs_drops": self.obs_drops,
-                "first_rejection": self.first_rejection,
-                "last": self.last, "output": list(self.output), "error": self.fault,
+                "first_rejection": copy.copy(self.first_rejection),
+                "last": copy.copy(self.last), "output": list(self.output), "error": self.fault,
                 "acknowledged_writes": self.writes,
                 "stop_basis": self.stop_basis, "recovery_error": self.recovery_error,
                 "remaining_ms": max(0, int((self.deadline - time.monotonic()) * 1000)),
@@ -279,14 +285,16 @@ class HeliosBaseServo:
                 # The sink owns replay checks within this session. Only the
                 # pre-resume floor and the not-yet-submitted slot live here.
                 seq = frame.get("seq")
-                if type(seq) is not int or seq < self.first_seq:
-                    raise ValueError("invalid or pre-resume sequence")
+                if type(seq) is not int or seq < 0:
+                    raise ValueError("invalid sequence")
+                if seq < self.first_seq:
+                    return self._discard(Verdict.DROPPED, "pre-resume sequence")
                 self._tick(flush=False)
                 if session.is_set():
                     return
                 nonzero = any(frame["values"])
                 if nonzero and self.pending is not None and seq <= self.pending["seq"]:
-                    raise ValueError("out-of-order queued command")
+                    return self._discard(Verdict.DROPPED, "out-of-order queued command")
                 if nonzero and time.monotonic() < self.next_frame:
                     # Only the latest sample survives a burst. Revalidate at use, never
                     # extend its TTL or give a queued nonzero command priority over zero.
@@ -294,13 +302,16 @@ class HeliosBaseServo:
                     return
                 self._submit(frame)
             except (ValueError, TypeError, OverflowError, RecursionError) as exc:
-                self._reject("rejected", str(exc))
+                self._discard(Verdict.REJECTED, str(exc))
 
-    def _reject(self, verdict, reason):
+    def _discard(self, verdict, reason):
+        self.last = {"verdict": verdict.value, "reason": reason[:160]}
+        if verdict is Verdict.DROPPED:
+            self.dropped += 1
+            return
         self.rejected += 1
-        self.last = {"verdict": verdict, "reason": reason[:160]}
         if self.first_rejection is None:
-            self.first_rejection = self.last.copy()
+            self.first_rejection = self.last
 
     def _submit(self, frame):
         # Check at use, including time spent in the burst slot. Never start a
@@ -313,11 +324,11 @@ class HeliosBaseServo:
             limit = self.sink.descriptor.max_obs_age_ms
             if limit - age <= PERIOD_MS:
                 self.obs_drops += 1
-                self._reject("dropped", f"observation age {age:g} ms, need >{PERIOD_MS} ms left of {limit} ms")
+                self._discard(Verdict.DROPPED, f"observation age {age:g} ms, need >{PERIOD_MS} ms left of {limit} ms")
                 return
         result = self.sink.submit(frame)
         if not result.applied:
-            self._reject(result.verdict.value, result.reason)
+            self._discard(result.verdict, result.reason)
             return
         self.last = {"verdict": result.verdict.value, "reason": result.reason}
         self.pending = None
@@ -457,7 +468,8 @@ class HeliosBaseServo:
                 self.cancel.set()
                 if self.sink:
                     self._hold()
-                if self.state == "error" and self.confirmed is not False:
+                if action == "stop" and self.state == "error" and self.confirmed is not False:
+                    self.fault = None
                     self.state = "idle"
                 if self.state in ("ready", "loading", "stopping"):
                     self.state = "stopping"
@@ -506,9 +518,7 @@ class HeliosBaseServo:
         self.want_idle = False
         self.fault = self.confirmed = self.zeroed = self.released = self.last = None
         self.stop_basis = self.recovery_error = None
-        self.received = self.accepted = self.rejected = 0
-        self.peak_obs_age_ms = self.first_rejection = None
-        self.obs_drops = 0
+        self._reset_stats()
         try:
             self._reset()
             self._subscribe(self.cancel)
@@ -534,14 +544,15 @@ class HeliosBaseServo:
             else:
                 self._live()
         except Exception as exc:  # noqa: BLE001 - fail closed at the thread boundary
-            self.fault = "stop_unconfirmed" if self.confirmed is False else type(exc).__name__
+            with self.lock:
+                self.fault = "stop_unconfirmed" if self.confirmed is False else type(exc).__name__
         finally:
             with self.lock:
                 self.cancel.set()
                 self._hold()
                 if not self.dry and self.confirmed is not False:
                     self.relative.release_servo(self.cancel)
-                if self.confirmed is False or (self.fault and not self.want_idle):
+                if self.confirmed is False or self.fault:
                     self.state = "error"
                 else:
                     self.state = "idle" if self.want_idle else "paused"
@@ -552,8 +563,9 @@ class HeliosBaseServo:
 
     def _live(self):
         if not stationary(self.read, cancel=self.cancel):
-            if not self.cancel.is_set():
-                self.fault = "stationary_feedback_required"
+            with self.lock:
+                if not self.cancel.is_set():
+                    self.fault = "stationary_feedback_required"
             return
         if self.cancel.is_set():
             return
@@ -583,20 +595,27 @@ class HeliosBaseServo:
             self.cancel.set()
             self._hold()
             self.state = "stopping"
-        self.zeroed, self.released = zeroed, released
-        if reason == "not_admitted":
-            self.confirmed = None  # The worker exited before calling the acquire API.
-            return
-        if reason == "control_refused":
-            # Refusal and timeout can look alike. Do not brake another owner or unlock.
-            self.fault = reason
-            return
-        if reason != "stopped":
-            self.fault = reason
-        if self.confirmed is False:
-            if zeroed is True and released is True:
-                self.stop_basis = "released"
-                self.confirmed = stationary(self.read)
+            self.zeroed, self.released = zeroed, released
+            if reason == "not_admitted":
+                self.confirmed = None  # The worker exited before calling the acquire API.
+                return
+            if reason == "control_refused":
+                # Refusal and timeout can look alike. Do not brake another owner or unlock.
+                self.fault = reason
+                return
+            if reason != "stopped":
+                self.fault = reason
+            if self.confirmed is not False:
+                return
+            if zeroed is not True or released is not True:
+                self.fault = "stop_unconfirmed"
+                return
+            self.stop_basis = "released"
+        # cancel already blocks motion. It must not cancel the independent
+        # post-release proof. Keep info/stop responsive throughout this wait.
+        quiet = stationary(self.read)
+        with self.lock:
+            self.confirmed = quiet
             if not self.confirmed:
                 self.fault = "stop_unconfirmed"
 

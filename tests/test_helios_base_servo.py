@@ -100,6 +100,38 @@ def test_rejected_frames_never_drive(clock, bad):
     assert card.rejected == 1 and card.output == servo.ZERO
 
 
+def test_drops_cannot_hide_first_contract_error(clock):
+    card = active()
+    card._receive(frame(obs_stamp_ms=int(time.time() * 1000) - 450), card.cancel)
+    card._receive(frame(2, servo.ZERO), card.cancel)
+    card._receive(frame(2, servo.ZERO), card.cancel)
+    time.sleep(.11)
+    card._receive(frame(3, stamp_ms=int(time.time() * 1000) - 100, ttl_ms=50), card.cancel)
+    info = card.dispatch("info", {})
+    assert info["first_rejection"] is None and info["rejected"] == 0
+    assert info["dropped"] == 3 and info["obs_drops"] == 1
+    card._receive(frame(4, mode="joint_position"), card.cancel)
+    first = card.dispatch("info", {})["first_rejection"]
+    assert first["verdict"] == "rejected" and "mode" in first["reason"]
+    card._receive(frame(5, values=[.5, 0, 0, 0, 0, 0]), card.cancel)
+    card._receive(frame(6), card.cancel)
+    assert card.first_rejection == first and card.rejected == 2 and card.dropped == 3
+    assert card.last_seq == 6 and card.output[0] > 0
+
+
+def test_navi_ttl_is_the_command_ceiling(clock):
+    card = active()
+    desc = card.sink.descriptor
+    assert desc.watchdog_ms == desc.max_command_ttl_ms == 200
+    card._receive(frame(ttl_ms=201), card.cancel)
+    assert card.rejected == 1 and card.output == servo.ZERO
+    card._receive(frame(2, ttl_ms=200), card.cancel)
+    assert card.last_seq == 2 and card.output[0] > 0
+    clock[0] = card.deadline
+    card._tick()
+    assert card.output == servo.ZERO
+
+
 def test_sequence_expiry_and_large_wall_clock(clock):
     card = active()
     now = time.time() * 1000
@@ -107,11 +139,11 @@ def test_sequence_expiry_and_large_wall_clock(clock):
         card._receive(bad, card.cancel)
     card._receive(frame(4), card.cancel)
     assert card.accepted == 1 and 0 < card.output[0] < 0.08 and card.output[5] < 0
-    assert card.rejected == 4
+    assert card.rejected == 3 and card.dropped == 1
     time.sleep(.11)
     for seq in (4, 3):
         card._receive(frame(seq), card.cancel)
-    assert card.rejected == 6
+    assert card.rejected == 3 and card.dropped == 3
     time.sleep(.091)
     card._tick()
     assert card.output == servo.ZERO and card.last["verdict"] == "hold"
@@ -139,9 +171,10 @@ def test_old_observation_never_starts_a_short_motion_pulse(clock, dry, age):
     card.dry = dry
     card._receive(frame(obs_stamp_ms=int(time.time() * 1000) - age), card.cancel)
     info = card.dispatch("info", {})
-    assert info["obs_drops"] == info["rejected"] == 1 and not info["accepted"]
+    assert info["obs_drops"] == info["dropped"] == 1 and not info["accepted"]
     assert info["peak_obs_age_ms"] == age and card.output == servo.ZERO
-    assert "observation age" in info["first_rejection"]["reason"]
+    assert "observation age" in info["last"]["reason"]
+    assert info["first_rejection"] is None and not info["rejected"]
     time.sleep(.1)
     card._receive(frame(2), card.cancel)
     assert card.output[0] > 0 and card.last_seq == 2
@@ -579,6 +612,76 @@ def close_third_speed_ctrl():
             card.stop()
 
 
+@pytest.mark.parametrize("confirmed", [None, True, False])
+def test_pause_cannot_acknowledge_fault_or_unlock_stop(confirmed):
+    card = locked_servo()
+    card.confirmed = confirmed
+    if confirmed is not False:
+        card.relative.release_servo(card.cancel)
+        card.fault = "command_expired" if confirmed else "preflight_refused"
+    paused = card.dispatch("pause", {})
+    assert paused["state"] == "error" and paused["error"] == card.fault
+    stopped = card.dispatch("stop", {})
+    if confirmed is False:
+        assert stopped["state"] == "error" and stopped["error"] == "stop_unconfirmed"
+        assert card.relative.busy()
+    else:
+        assert stopped["state"] == "idle" and stopped["error"] is None
+        assert stopped["stop_confirmed"] is confirmed
+
+
+def test_fault_arriving_during_stop_requires_acknowledgement(monkeypatch):
+    card = make(LIVE)
+    card._reset()
+    card.dry = False
+    card.state = "ready"
+    card.dispatch("stop", {})
+
+    def fail():
+        raise OSError
+
+    monkeypatch.setattr(card, "_live", fail)
+    card._run()
+    assert card.state == "error" and card.fault == "OSError"
+    assert card.dispatch("stop", {})["error"] is None
+
+
+def test_report_visible_as_one_snapshot_before_rest_check(monkeypatch):
+    card = make(LIVE)
+    card._reset()
+    card.state = "ready"
+    card.dry = card.confirmed = False
+    card.relative.reserve_servo(card.cancel)
+    snapshots = []
+
+    class SnapshotLock:
+        # Observe every publication boundary without relying on thread timing.
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            snapshots.append(card._info())
+
+    card.lock = SnapshotLock()
+    card._spawn = lambda *args: SimpleNamespace(wait=lambda **kw: 0)
+    card._exchange = lambda *args: ("stopped", True, True)
+
+    def stationary(read, **kwargs):
+        if card.state == "ready":
+            return True
+        assert card.cancel.is_set() and kwargs.get("cancel") is None
+        assert card.relative.busy() and card.confirmed is False
+        assert card.dispatch("stop", {})["state"] == "stopping"
+        return True
+
+    monkeypatch.setattr(servo, "stationary", stationary)
+    card._run()
+    report = next(s for s in snapshots if s["state"] == "stopping")
+    assert report["zero_accepted"] is report["released"] is True
+    assert report["stop_basis"] == "released" and report["stop_confirmed"] is False
+    assert card.state == "idle" and card.confirmed and not card.relative.busy()
+
+
 def test_stop_during_start_never_acquires(monkeypatch):
     entered, finish = threading.Event(), threading.Event()
 
@@ -721,11 +824,11 @@ def test_negotiated_echo_and_resume_sequence_floor(clock):
     assert card.accepted == 1
     time.sleep(.11)
     card._receive(frame(10), card.cancel)
-    assert card.last["verdict"] == "dropped" and card.rejected == 1
+    assert card.last["verdict"] == "dropped" and card.dropped == 1
     card._reset()
     time.sleep(.01)
     card._receive(frame(10), card.cancel)
-    assert card.rejected == 2 and card.output == servo.ZERO
+    assert card.dropped == 2 and not card.rejected and card.output == servo.ZERO
 
 
 def test_due_nonzero_cannot_replace_newer_pending_seq(clock):
@@ -735,7 +838,7 @@ def test_due_nonzero_cannot_replace_newer_pending_seq(clock):
     time.sleep(.11)
     card._receive(frame(3), card.cancel)
     card._tick()
-    assert card.rejected == 1 and card.last_seq == 4
+    assert card.dropped == 1 and card.first_rejection is None and card.last_seq == 4
 
 
 def test_deployment_and_per_session_limits_only_tighten():
@@ -765,7 +868,7 @@ def test_resume_keeps_sequence_and_requires_a_new_command(clock):
     card._reset()
     time.sleep(.02)
     card._receive(frame(8), card.cancel)
-    assert card.output == servo.ZERO and card.rejected == 1
+    assert card.output == servo.ZERO and card.dropped == 1 and not card.rejected
     card._receive(frame(9), card.cancel)
     assert card.output[0] > 0
 
@@ -799,7 +902,7 @@ def test_due_burst_cannot_preempt_zero_or_replace_a_newer_sample(clock):
     card._receive(frame(1), card.cancel)
     card._receive(frame(4), card.cancel)
     card._receive(frame(2), card.cancel)
-    assert card.pending["seq"] == 4 and card.rejected == 1
+    assert card.pending["seq"] == 4 and card.dropped == 1 and not card.rejected
     time.sleep(.11)
     card._receive(frame(5, servo.ZERO), card.cancel)
     assert card.output == servo.ZERO and card.pending is None and card.accepted == 2
