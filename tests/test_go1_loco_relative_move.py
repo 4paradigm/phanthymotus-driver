@@ -898,6 +898,26 @@ class TestBasePeerArbitration(unittest.TestCase):
         self.assertTrue(notified.wait(2.0))
         bundle.stop_all()
 
+        # Disabled config must not construct loco_relative_move.
+        disabled_bundle = go1_main.Go1Bundle(
+            {"plugins": {"loco": {"enabled": True}, "loco_relative_move": {"enabled": False}}},
+            "unitree5990", None, client,
+        )
+        self.assertIsNone(disabled_bundle._relative_move_plugin)
+        self.assertEqual([t["name"] for t in disabled_bundle.get_all_tools()], ["loco"])
+        disabled_bundle.stop_all()
+
+        # _tool_uses_base / _plugin_uses_base discover only actuator base cards.
+        self.assertTrue(go1_main._tool_uses_base(
+            {"name": "loco", "type": "actuator", "inputSchema": {"x-resource": "base"}}
+        ))
+        self.assertFalse(go1_main._tool_uses_base(
+            {"name": "loco_state", "type": "sensor", "inputSchema": {"x-resource": "base"}}
+        ))
+        self.assertFalse(go1_main._tool_uses_base(
+            {"name": "speaker", "type": "actuator", "inputSchema": {"x-resource": "mouth"}}
+        ))
+
     def test_peer_contract_validation_and_nonblocking_snapshot_reuse(self):
         client = SimulatedGo1Client()
 
@@ -1186,6 +1206,47 @@ class TestBasePeerArbitration(unittest.TestCase):
                     self.assertTrue(card.faulted)
                     self.assertFalse(notices[0][2]["stop_confirmed_by_feedback"])
 
+        # Even if a stalled SDK RPC holds command_lock for 1.5 s inside a worker tick,
+        # emergency preemption must bound the wait (<= 0.2 s) and let damp proceed promptly.
+        client_stall = SimulatedGo1Client(slip_x=0.05)
+        loco_stall = controllers.make_loco({}, "unitree5990", None, client_stall)
+        card_stall = lrm.LocoRelativeMovePlugin(
+            {"settle_seconds": 0.05}, "unitree5990", None, client_stall,
+            notify=lambda *a, **k: None, peer_plugins=[loco_stall],
+        )
+        stalled_job = {
+            "id": "stalled",
+            "cancel": threading.Event(),
+            "preempted_by_emergency": threading.Event(),
+        }
+        card_stall.active = stalled_job
+        lock_held = threading.Event()
+        release_lock = threading.Event()
+
+        def hold_command_lock():
+            with card_stall.command_lock:
+                lock_held.set()
+                release_lock.wait(2.0)
+
+        holder = threading.Thread(target=hold_command_lock, daemon=True)
+        holder.start()
+        self.assertTrue(lock_held.wait(1.0))
+        try:
+            t0 = time.monotonic()
+            with card_stall.peer_base_guard("loco", "damp", {}) as guard:
+                res = guard.finalize(loco_stall.dispatch("damp", {}))
+            elapsed = time.monotonic() - t0
+            self.assertTrue(res["ok"])
+            self.assertLess(elapsed, 0.7)
+            self.assertTrue(stalled_job["cancel"].is_set())
+            self.assertTrue(stalled_job["preempted_by_emergency"].is_set())
+            self.assertEqual(client_stall.mode, 7)
+            self.assertTrue(card_stall.faulted)
+        finally:
+            card_stall.active = None
+            release_lock.set()
+            holder.join(timeout=2.0)
+
     def test_gesture_stop_for_handoff_is_transport_honest(self):
         client = SimulatedGo1Client()
         gesture = controllers.make_gesture({}, "unitree5990", None, client)
@@ -1355,6 +1416,18 @@ class TestGo1SdkClientAndPackaging(unittest.TestCase):
                 # Reconnect cleared any pre-existing move target.
                 self.assertIsNone(client._move_cmd)
                 self.assertEqual(client.stop_move(), {"stopped": True})
+
+                # stop_move() clears ordinary posture (force_stand=1) back to idle,
+                # but preserves protective damp (7) and stand_down (5) postures.
+                client.set_posture(1)
+                self.assertEqual(client.stop_move(), {"stopped": True})
+                self.assertIsNone(client._posture)
+
+                for protected_mode in (5, 7):
+                    client.set_posture(protected_mode)
+                    self.assertEqual(client.stop_move(), {"stopped": True})
+                    self.assertIsNotNone(client._posture)
+                    self.assertEqual(client._posture["mode"], protected_mode)
             finally:
                 client.stop()
 

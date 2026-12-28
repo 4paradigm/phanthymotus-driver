@@ -50,6 +50,8 @@ UDP_STATE_POLL_TICKS = 100   # 每 100 次 500Hz 循环（~5Hz）同步一次底
 # HighState.mode（Go1 legacy comm.h）
 MODE_NAMES = {0: "idle", 1: "force_stand", 2: "walk", 5: "stand_down",
               6: "stand_up", 7: "damp", 8: "recovery", 10: "jump_yaw", 11: "straight_hand"}
+# stop_move() 不会覆盖的保护性静态姿态（趴下 / 阻尼）；需显式 stand_up / balance_stand 恢复站立
+_PROTECTED_STOP_POSTURES = frozenset({5, 7})
 
 GAIT_NAMES = {0: "idle", 1: "trot", 2: "trot_run", 3: "climb_stair", 4: "trot_obstacle"}
 
@@ -451,11 +453,14 @@ class Go1HighSdkClient:
         return {"vx": vx, "vy": vy, "vyaw": vyaw, "gait": g}
 
     def stop_move(self):
-        """清除速度目标 → 下一循环回 idle(mode=0) 停下站稳；传输不可用时如实报告未确认。"""
+        """清除速度目标 → 下一循环回 idle(mode=0) 停下站稳；传输不可用时如实报告未确认。
+        若当前正处于保护/趴下姿态（damp=7 / stand_down=5），保留该姿态不被切回 idle。"""
         with self._lock:
             self._move_cmd = None
             self._move_deadline = 0.0
-            self._posture = None
+            if (self._posture is not None
+                    and self._posture.get("mode") not in _PROTECTED_STOP_POSTURES):
+                self._posture = None
         sending = (
             self._running
             and self._udp is not None

@@ -85,10 +85,6 @@ def _accepts_snapshot(checker) -> bool:
     return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
-def _peer_is_busy(peer, snapshot: dict | None = None) -> bool:
-    return bool(peer.is_busy(snapshot=snapshot))
-
-
 class Go1PoseTracker:
     """Extracts, validates, and unwraps planar pose feedback from Go1 `snapshot()`."""
 
@@ -257,6 +253,7 @@ class LocoRelativeMovePlugin:
         self._notify = notify
         self._clock = clock
         self._peers: list = list(peer_plugins or [])
+        self._peer_entries: list[tuple[object, str]] = []
         for peer in self._peers:
             peer_name, peer_actions = _tool_names_and_actions(peer)
             checker = getattr(peer, "is_busy", None)
@@ -270,6 +267,7 @@ class LocoRelativeMovePlugin:
                     f"Stoppable base peer {peer_name!r} must implement stop_for_handoff() "
                     "for driver-local base arbitration (see unitree/go1/CONTRIBUTING.md)"
                 )
+            self._peer_entries.append((peer, peer_name))
 
         self.speed = float(cfg.get("translation_speed", 0.30))
         self.yaw_speed = float(cfg.get("rotation_speed", 0.50))
@@ -342,10 +340,9 @@ class LocoRelativeMovePlugin:
         return self.active is not None
 
     def _busy_peer_info(self, snapshot: dict | None = None) -> tuple[str, str]:
-        for peer in self._peers:
-            peer_name, _ = _tool_names_and_actions(peer)
+        for peer, peer_name in self._peer_entries:
             try:
-                if _peer_is_busy(peer, snapshot=snapshot):
+                if bool(peer.is_busy(snapshot=snapshot)):
                     reason_fn = getattr(peer, "busy_reason", None)
                     reason = str(reason_fn() or "").strip() if callable(reason_fn) else ""
                     return peer_name, reason
@@ -543,11 +540,10 @@ class LocoRelativeMovePlugin:
         if action in ("stop", "stop_move"):
             peer_stop_acknowledged_at = None
             if not self.busy:
-                for peer in self._peers:
-                    peer_name, _ = _tool_names_and_actions(peer)
+                for peer, peer_name in self._peer_entries:
                     # Pass a non-fresh snapshot sentinel so emergency stop never blocks on
                     # a snapshot RPC before halting a busy or posture-transitioning peer.
-                    if _peer_is_busy(peer, snapshot={"fresh": False}):
+                    if bool(peer.is_busy(snapshot={"fresh": False})):
                         stop_peer = getattr(peer, "stop_for_handoff", None)
                         if not callable(stop_peer):
                             with self.command_lock:
@@ -749,21 +745,27 @@ class LocoRelativeMovePlugin:
     def _cancel_immediate_for_emergency(self) -> dict:
         """Preempt active closed-loop motion immediately for `damp` / `stand_down`.
 
-        Sets `preempted_by_emergency` and `cancel`, then briefly acquires
-        `command_lock` so any in-flight control tick finishes before returning,
-        without waiting on `_confirm_stop()`. Latches `faulted=True` until an
-        explicit `stop_move` confirms fresh standstill.
+        Sets `preempted_by_emergency` and `cancel`, then makes a bounded attempt
+        (<= 0.2 s) to acquire `command_lock` so a stalled SDK RPC inside the 20 Hz
+        worker tick cannot delay `damp`/`stand_down` for seconds. Even on timeout,
+        `preempted_by_emergency` and `cancel` ensure the worker skips trailing
+        velocity/stop commands and latches `faulted=True`.
         """
         active_job = self.active
         if active_job is not None:
             active_job["preempted_by_emergency"].set()
             active_job["cancel"].set()
-        with self.command_lock:
-            job = self.active
-            if job is not None:
-                job["preempted_by_emergency"].set()
-                job["cancel"].set()
+        acquired = self.command_lock.acquire(timeout=0.2)
+        try:
+            if acquired:
+                job = self.active
+                if job is not None:
+                    job["preempted_by_emergency"].set()
+                    job["cancel"].set()
             self.faulted = True
+        finally:
+            if acquired:
+                self.command_lock.release()
         return {
             "ret": 0,
             "state": "emergency_preempted",

@@ -153,7 +153,7 @@ class LocoPlugin:
             if worker is None:
                 return True
             cancel.set()
-        worker.join(timeout=1.0)
+        worker.join(timeout=1.5)
         with self._tlock:
             if worker.is_alive():
                 return False
@@ -629,7 +629,7 @@ class GesturePlugin:
         worker = self._thread
         worker_stopped = True
         if worker is not None and worker is not threading.current_thread():
-            worker.join(timeout=1.0)
+            worker.join(timeout=2.5)
             worker_stopped = not worker.is_alive()
         try:
             stop_reply = self._client.stop_move()
@@ -964,7 +964,7 @@ class SpecialMotionPlugin:
         with self._lock:
             seq_thread = self._seq_thread
         if seq_thread is not None and seq_thread is not threading.current_thread():
-            seq_stopped = self._done.wait(timeout=1.5)
+            seq_stopped = self._done.wait(timeout=2.5)
         else:
             seq_stopped = True
         try:
