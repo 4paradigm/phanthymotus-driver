@@ -285,7 +285,7 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
                 return {"id": 0, "isSuccess": True, "message": ""}
             return {"id": 0, "Status": 700, "IsSuccess": True}
 
-        client, _ = make_client(handler)
+        client, opener = make_client(handler, timeout=5.0, control_timeout=120.0)
         dev = device.ISWDevice(client, readonly=False)
         self.assertTrue(dev.lock.acquire(blocking=False))
         try:
@@ -295,6 +295,9 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
             self.assertEqual(stop_res["state"], "confirmed")
             dlg_res = dev.dispatch("device", "resolve_dialog", {"user_selection": 3})
             self.assertEqual(dlg_res["state"], "confirmed")
+            # Stop/unblock hooks must use short stop_timeout (<= 5 s), not the 25 s sync_control_timeout.
+            self.assertEqual(opener.calls[-2][4], 5.0)
+            self.assertEqual(opener.calls[-1][4], 5.0)
         finally:
             dev.lock.release()
 
@@ -418,8 +421,8 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
         _, evt = run_async_action(
             dev, acp, "pipette", "dispense",
             {
-                "lane": "Lane3", "pos": "POS1", "labware": "BBP-1", "wells": "1,2",
-                "channel": "1,2", "dispense_mode": "empty", "liquid_class": "lc-uuid", "tip_type": "tip-uuid",
+                "lane": "Lane3", "pos": "POS1", "labware": "BBP-1", "start_well": "A1", "wells": "1,2",
+                "channel": "1,2", "dispense_mode": "empty", "volume": 0, "liquid_class": "lc-uuid", "tip_type": "tip-uuid",
             },
         )
         self.assertEqual(evt[1], "completed")
@@ -432,6 +435,13 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
             },
         )
         self.assertEqual(evt[1], "completed")
+
+        # Verify documented V16 Labware wire formats per pipette action (raw vs JSON-wrapped).
+        by_path = {c[1].rsplit("/", 1)[-1]: c[2] for c in client.opener.calls}
+        self.assertEqual(by_path["LHSSingleStep_LoadTips"]["Labware"], "tip-uuid")
+        self.assertEqual(json.loads(by_path["LHSSingleStep_Aspirate"]["Labware"]), {"LabwareId": "plate-uuid"})
+        self.assertEqual(by_path["LHSSingleStep_Dispense"]["Labware"], "BBP-1")
+        self.assertEqual(by_path["LhsSingleStep_Mix"]["Labware"], "BBP-1")
 
         _, evt = run_async_action(
             dev, acp, "labware", "transfer",
@@ -467,9 +477,67 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
         with self.assertRaises(ValueError):
             dev.dispatch("modules", "temp_set", {"temp_module": "TempControl1", "temp": 200})
         with self.assertRaises(ValueError):
-            dev.dispatch("modules", "heater_shaker_set", {"shaker_module": "HeatShaker1"})
+            dev.dispatch("modules", "heater_shaker_set", {"shaker_module": "HeatShaker1", "is_set_heater": False, "is_set_shaker": False})
         with self.assertRaises(ValueError):
             dev.dispatch("labware", "pickup", {"area": "Stack", "lane_or_stack": "Stack1", "pos_or_level": "L1", "labware": "x"})
+
+    def test_minimal_declared_required_params_succeed_for_every_actuator_action(self):
+        def handler(_m, path, _p, _b):
+            if path.endswith("GetInitializeStatus"):
+                return {"id": 0, "Status": False, "IsSuccess": True}
+            if path.endswith("GetInstrumentDeviceStatus"):
+                return {"id": 0, "Status": "Idle", "IsSuccess": True}
+            if path.endswith("GetAllWorkstationNames"):
+                return {"id": 0, "names": ["Config1", "Config2"]}
+            if path.endswith("GetCurrentUsedWorkstationName"):
+                return {"id": 0, "usedWorkstationName": "Config1"}
+            return {"id": 0, "isSuccess": True, "IsSuccess": True, "Message": "", "message": ""}
+
+        client, _ = make_client(handler)
+        acp = ACPCollector()
+        dev = device.ISWDevice(client, readonly=False, acp_callback=acp)
+        minimal_args = {
+            ("device", "initialize"): {},
+            ("device", "home_all"): {},
+            ("device", "move_robot_to_safe"): {},
+            ("device", "move_claw_to_safe"): {},
+            ("device", "initialize_data"): {},
+            ("device", "stop_all_device"): {},
+            ("device", "resolve_dialog"): {"user_selection": "3"},
+            ("worktable", "switch_workstation"): {"name": "Config2"},
+            ("worktable", "load_deck"): {"deck_json": '{"Labwares": []}'},
+            ("worktable", "load_deck_by_path"): {"deck_json_path": "Deck.json"},
+            ("worktable", "reset_deck"): {},
+            ("pipette", "load_tip"): {"lane": "Lane1", "pos": "POS1", "labware": "tip-1", "start_well": "A1", "channel": "1"},
+            ("pipette", "unload_tip"): {"lane": "Lane1", "pos": "POS1", "labware": "tip-1", "start_well": "A1", "channel": "1"},
+            ("pipette", "aspirate"): {"lane": "Lane1", "pos": "POS1", "labware": "plate-1", "start_well": "A1", "channel": "1", "volume": 10, "liquid_class": "lc-1", "tip_type": "tip-1"},
+            ("pipette", "dispense"): {"lane": "Lane1", "pos": "POS1", "labware": "plate-1", "start_well": "A1", "channel": "1", "dispense_mode": "volume", "volume": 10, "liquid_class": "lc-1", "tip_type": "tip-1"},
+            ("pipette", "mix"): {"lane": "Lane1", "pos": "POS1", "labware": "plate-1", "start_well": "A1", "channel": "1", "mix_times": 2, "volume": 10, "liquid_class": "lc-1", "tip_type": "tip-1"},
+            ("pipette", "goto"): {"target": "Home"},
+            ("labware", "transfer"): {"source_area": "Deck", "source_lane_or_stack": "Lane1", "source_pos_or_level": "POS1", "labware": "p-1", "target_area": "Deck", "target_lane_or_stack": "Lane2", "target_pos_or_level": "POS2"},
+            ("labware", "pickup"): {"area": "Deck", "lane_or_stack": "Lane1", "pos_or_level": "POS1", "labware": "p-1"},
+            ("labware", "putdown"): {"area": "Deck", "lane_or_stack": "Lane1", "pos_or_level": "POS1", "labware": "p-1"},
+            ("modules", "scan"): {"area": "Deck", "lane_or_stack": "Lane4", "pos_or_level": "POS1", "labware": "p-1"},
+            ("modules", "stop_scan"): {},
+            ("modules", "temp_set"): {"temp_module": "TempControl1", "temp": 37},
+            ("modules", "temp_stop"): {"temp_module": "TempControl1"},
+            ("modules", "heater_shaker_set"): {"shaker_module": "HeatShaker1", "temp": 37, "speed": 1200},
+            ("modules", "heater_shaker_stop"): {"shaker_module": "HeatShaker1"},
+            ("modules", "pcr_door"): {"pcr_name": "PCR1", "open": True},
+            ("modules", "pcr_run"): {"pcr_name": "PCR1", "method_name": "M1"},
+            ("modules", "pcr_stop"): {"pcr_name": "PCR1"},
+        }
+        for card_name in ACTUATOR_CARDS:
+            spec = device.CARD_SPECS[card_name]
+            for act_name, (_, req, _) in spec["actions"].items():
+                args = minimal_args[(card_name, act_name)]
+                if act_name != "load_deck_by_path":
+                    self.assertEqual(set(args.keys()), set(req), f"{card_name}.{act_name} test keys must match declared required")
+                res, evt = run_async_action(dev, acp, card_name, act_name, args)
+                if evt is not None:
+                    self.assertEqual(evt[1], "completed", f"{card_name}.{act_name} ACP failed: {evt}")
+                else:
+                    self.assertIn(res["state"], ("confirmed", "accepted"))
 
     def test_async_control_timeout_transport_and_ambiguous_reply_fall_through_without_retry(self):
         cases = [
@@ -523,6 +591,10 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 unconfigured_map["device"].dispatch("initialize", {})
             self.assertIn("PREPALL_ISW_URL", str(ctx.exception))
+
+            # Simulation mode refuses to start when an ISW URL is also configured (prevents accidental fake results on a live rig).
+            with self.assertRaises(ValueError):
+                device.build_plugins({"mode": "simulation", "isw_url": "http://127.0.0.1:10090"})
 
             for cfg in (
                 {"mode": "live_readonly", "isw_url": "http://127.0.0.1:10090", "timeout_s": 5, "control_timeout_s": 120},
@@ -595,10 +667,7 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                     self.assertEqual(set(schema["properties"]["action"]["enum"]), set(schema["x-action-params"]))
                 self.assertEqual(
                     tools["device"]["inputSchema"]["x-hooks"],
-                    {
-                        "on_interrupt_all": {"action": "stop_all_device"},
-                        "on_interrupt_motion": {"action": "stop_all_device"},
-                    },
+                    {"on_interrupt_all": {"action": "stop_all_device"}},
                 )
 
     def test_per_card_lifecycle_is_reversible_and_isolated(self):

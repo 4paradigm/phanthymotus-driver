@@ -171,6 +171,19 @@ def _encode_query_value(value) -> str:
     return str(value)
 
 
+def _validate_timeouts(timeout: float, control_timeout: float | None = None) -> tuple[float, float, float]:
+    """Validate read/control/sync timeouts against Agent Core's 60 s HTTP cap and ACP ceiling."""
+    if not 0 < timeout <= 15:
+        raise ValueError("timeout_s 必须大于 0 秒且不超过 15 秒（保障同步预检低于 Agent Core 60 秒超时）")
+    ctrl_timeout = timeout if control_timeout is None else control_timeout
+    if not 0 < ctrl_timeout <= 300:
+        raise ValueError("control_timeout_s 必须大于 0 秒且不超过 300 秒")
+    sync_ctrl_timeout = min(ctrl_timeout, 25.0)
+    if timeout * 3 >= 55 or timeout + sync_ctrl_timeout >= 55:
+        raise ValueError("同步超时预算须满足 3*timeout_s < 55 且 timeout_s + sync_control_timeout < 55")
+    return timeout, ctrl_timeout, sync_ctrl_timeout
+
+
 def _acp_complete(action_id: str, status: str, result: dict, tool_name: str) -> None:
     """POST async action completion to Agent Core (README_dev § ACP)."""
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/") + "/api/acp/complete"
@@ -192,8 +205,9 @@ def _acp_complete(action_id: str, status: str, result: dict, tool_name: str) -> 
         req = Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
         with opener.open(req, timeout=5):
             pass
-    except Exception as exc:  # noqa: BLE001 — log every failed callback per README_dev
-        print(f"[ACP] callback failed for {action_id}: {exc}", file=sys.stderr, flush=True)
+    except Exception as exc:  # noqa: BLE001 — log bounded exception type per vendor_runtime.py
+        kind = type(exc).__name__[:80]
+        print(f"[ACP] callback failed for {action_id} ({kind})", file=sys.stderr, flush=True)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -213,22 +227,12 @@ class ISWClient:
             or url.fragment
         ):
             raise ValueError("isw_url 必须是 ISW 的 HTTP(S) 主机地址和端口")
-        # Synchronous HTTP budget (< 55 s, under Agent Core's 60 s cap):
-        # - async preflight worst case (switch_workstation) is 3 reads: 3 * timeout < 55 s
-        # - sync control worst case (load_deck/reset_deck) is 1 read + 1 sync control: timeout + sync_control_timeout < 55 s
-        # Background ACP async actions use control_timeout (capped at 300 s so prepall_deck barrier stays bounded).
-        if not 0 < timeout <= 15:
-            raise ValueError("timeout_s 必须大于 0 秒且不超过 15 秒（保障同步预检低于 Agent Core 60 秒超时）")
-        ctrl_timeout = timeout if control_timeout is None else control_timeout
-        if not 0 < ctrl_timeout <= 300:
-            raise ValueError("control_timeout_s 必须大于 0 秒且不超过 300 秒")
-        sync_ctrl_timeout = min(ctrl_timeout, 25.0)
-        if timeout * 3 >= 55 or timeout + sync_ctrl_timeout >= 55:
-            raise ValueError("同步超时预算须满足 3*timeout_s < 55 且 timeout_s + sync_control_timeout < 55")
+        timeout, ctrl_timeout, sync_ctrl_timeout = _validate_timeouts(timeout, control_timeout)
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.control_timeout = ctrl_timeout
         self.sync_control_timeout = sync_ctrl_timeout
+        self.stop_timeout = min(timeout, 5.0)
         # Bypass container http_proxy/https_proxy env vars when talking to LAN ISW.
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
@@ -544,6 +548,7 @@ class ISWDevice:
         if action == "load_tip":
             lane = _require_str(args.get("lane"), "lane")
             pos = _require_str(args.get("pos"), "pos")
+            # V16 p.222: LHSSingleStep_LoadTips takes raw tip labwareId string.
             labware = _require_str(args.get("labware"), "labware")
             channel = _normalize_channels(args.get("channel"))
             start_well, wells = _normalize_wells(args)
@@ -566,6 +571,7 @@ class ISWDevice:
         if action == "unload_tip":
             lane = _require_str(args.get("lane"), "lane")
             pos = _require_str(args.get("pos"), "pos")
+            # V16 p.227: LHSSingleStep_UnloadTips takes raw tip labwareId string.
             labware = _require_str(args.get("labware"), "labware")
             channel = _normalize_channels(args.get("channel"))
             start_well, wells = _normalize_wells(args)
@@ -588,6 +594,7 @@ class ISWDevice:
         if action == "aspirate":
             lane = _require_str(args.get("lane"), "lane")
             pos = _require_str(args.get("pos"), "pos")
+            # V16 p.236/238: LHSSingleStep_Aspirate wraps Labware as '{"LabwareId": "..."}'.
             labware = _format_labware_json(args.get("labware"), "labware")
             channel = _normalize_channels(args.get("channel"))
             start_well, wells = _normalize_wells(args)
@@ -640,6 +647,7 @@ class ISWDevice:
         if action == "dispense":
             lane = _require_str(args.get("lane"), "lane")
             pos = _require_str(args.get("pos"), "pos")
+            # V16 p.246/248: LHSSingleStep_Dispense takes raw labware string/alias (pending P8 confirmation).
             labware = _require_str(args.get("labware"), "labware")
             channel = _normalize_channels(args.get("channel"))
             start_well, wells = _normalize_wells(args)
@@ -695,6 +703,7 @@ class ISWDevice:
         if action == "mix":
             lane = _require_str(args.get("lane"), "lane")
             pos = _require_str(args.get("pos"), "pos")
+            # V16 p.257/259: LhsSingleStep_Mix takes raw labware string/alias (pending P8 confirmation).
             labware = _require_str(args.get("labware"), "labware")
             channel = _normalize_channels(args.get("channel"))
             start_well, wells = _normalize_wells(args)
@@ -891,8 +900,8 @@ class ISWDevice:
             return self._sync_control_no_lock("LhsInstrument/TempStop", Module=module)
         if action == "heater_shaker_set":
             module = _require_str(args.get("shaker_module") or args.get("module"), "shaker_module")
-            is_heater = False if args.get("is_set_heater") is None else _require_bool(args["is_set_heater"], "is_set_heater")
-            is_shaker = False if args.get("is_set_shaker") is None else _require_bool(args["is_set_shaker"], "is_set_shaker")
+            is_heater = True if args.get("is_set_heater") is None else _require_bool(args["is_set_heater"], "is_set_heater")
+            is_shaker = True if args.get("is_set_shaker") is None else _require_bool(args["is_set_shaker"], "is_set_shaker")
             if not is_heater and not is_shaker:
                 raise ValueError("is_set_heater 与 is_set_shaker 至少需启用一项")
             temp = _require_number(args.get("temp"), "temp", minimum=4.0, maximum=105.0) if is_heater else 0.0
@@ -974,7 +983,8 @@ class ISWDevice:
             self.lock.release()
 
     def _sync_control_no_lock(self, endpoint: str, *, method: str = "GET", body: dict | None = None, **params) -> dict:
-        return self._execute_control(endpoint, timeout=self.client.sync_control_timeout, method=method, body=body, **params)
+        # Stop / dialog-unblock endpoints use a short timeout so interrupt hooks never stall for 25 s.
+        return self._execute_control(endpoint, timeout=self.client.stop_timeout, method=method, body=body, **params)
 
     def _start_async_control(
         self,
@@ -1515,10 +1525,7 @@ CARD_SPECS: dict[str, dict] = {
             "user_content": {"type": "string", "description": "附加回调内容，可选，一般留空"},
         },
         "async_actions": ["initialize", "home_all", "move_robot_to_safe", "move_claw_to_safe"],
-        "hooks": {
-            "on_interrupt_all": {"action": "stop_all_device"},
-            "on_interrupt_motion": {"action": "stop_all_device"},
-        },
+        "hooks": {"on_interrupt_all": {"action": "stop_all_device"}},
     },
     "worktable": {
         "kind": "actuator",
@@ -1548,8 +1555,8 @@ CARD_SPECS: dict[str, dict] = {
         "kind": "actuator",
         "label": "8 通道移液控制",
         "actions": {
-            "load_tip": (["lane", "pos", "labware", "start_well", "wells", "is_auto_step", "channel"], ["lane", "pos", "labware", "channel"], "8 通道单步扎吸头（ACP 异步完成）"),
-            "unload_tip": (["is_return", "lane", "pos", "labware", "start_well", "wells", "channel"], ["lane", "pos", "labware", "channel"], "8 通道单步退吸头（ACP 异步完成）"),
+            "load_tip": (["lane", "pos", "labware", "start_well", "wells", "is_auto_step", "channel"], ["lane", "pos", "labware", "start_well", "channel"], "8 通道单步扎吸头（ACP 异步完成）"),
+            "unload_tip": (["is_return", "lane", "pos", "labware", "start_well", "wells", "channel"], ["lane", "pos", "labware", "start_well", "channel"], "8 通道单步退吸头（ACP 异步完成）"),
             "aspirate": (
                 [
                     "lane", "pos", "labware", "start_well", "wells", "is_auto_step", "channel",
@@ -1557,7 +1564,7 @@ CARD_SPECS: dict[str, dict] = {
                     "delay", "post_air_volume", "offset_x", "offset_y", "tip_touch_times",
                     "tip_touch_height", "tip_touch_offset", "is_in_run", "pos_well",
                 ],
-                ["lane", "pos", "labware", "channel", "volume", "liquid_class", "tip_type"],
+                ["lane", "pos", "labware", "start_well", "channel", "volume", "liquid_class", "tip_type"],
                 "8 通道单步吸液（ACP 异步完成）",
             ),
             "dispense": (
@@ -1567,8 +1574,8 @@ CARD_SPECS: dict[str, dict] = {
                     "delay", "offset_x", "offset_y", "tip_touch_times", "tip_touch_height",
                     "tip_touch_offset", "is_in_run", "pos_well",
                 ],
-                ["lane", "pos", "labware", "channel", "dispense_mode", "liquid_class", "tip_type"],
-                "8 通道单步排液（ACP 异步完成；volume 模式需传 volume）",
+                ["lane", "pos", "labware", "start_well", "channel", "dispense_mode", "volume", "liquid_class", "tip_type"],
+                "8 通道单步排液（ACP 异步完成；volume 模式需传大于 0 的 volume，empty 模式可传 0）",
             ),
             "mix": (
                 [
@@ -1579,7 +1586,7 @@ CARD_SPECS: dict[str, dict] = {
                     "delay_after_empty", "delay_after_loop", "tip_touch_times",
                     "tip_touch_height", "tip_touch_offset", "is_in_run", "pos_well",
                 ],
-                ["lane", "pos", "labware", "channel", "mix_times", "volume", "liquid_class", "tip_type"],
+                ["lane", "pos", "labware", "start_well", "channel", "mix_times", "volume", "liquid_class", "tip_type"],
                 "8 通道单步混匀（ACP 异步完成）",
             ),
             "goto": (["target", "lane", "grid_or_pos", "is_robot", "is_goto_tool"], ["target"], "移动移液器或机械臂至指定板位或回 Home（ACP 异步完成）"),
@@ -1593,7 +1600,7 @@ CARD_SPECS: dict[str, dict] = {
             "is_auto_step": _bool_select(True, "仅填 start_well 时是否按通道自动步进（默认是）"),
             "channel": {"type": "string", "default": "1", "description": "启用的移液通道列表（1~8 逗号分隔，如 1 或 1,2,3,4,5,6,7,8）"},
             "is_return": _bool_select(False, "退吸头时是否放回原吸头盒（默认否，直接丢弃到废料槽）"),
-            "volume": {"type": "number", "exclusiveMinimum": 0, "description": "移液/排液/混匀体积（单位：μL，必须大于 0）"},
+            "volume": {"type": "number", "minimum": 0, "description": "移液/排液/混匀体积（单位：μL；吸液/混匀与 volume 排液须大于 0，empty 排空可传 0）"},
             "dispense_mode": _str_select([("volume", "按体积排液 (volume)"), ("empty", "全部排空 (empty)")], "选择排液模式", default="volume"),
             "liquid_class": {"type": "string", "description": "液体类 UUID（通过 labware_catalog.liquid_classes 查询获取）"},
             "tip_type": {"type": "string", "description": "吸头类型 UUID 或别名（通过 labware_catalog.tip_infos 查询获取）"},
@@ -1620,7 +1627,7 @@ CARD_SPECS: dict[str, dict] = {
             "delay_after_dispense": {"type": "number", "minimum": 0, "description": "混匀排液后等待时间（单位：s，>=0，默认 0）"},
             "delay_after_empty": {"type": "number", "minimum": 0, "description": "混匀排空后等待时间（单位：s，>=0，默认 0）"},
             "delay_after_loop": {"type": "number", "minimum": 0, "description": "混匀循环后等待时间（单位：s，>=0，默认 0）"},
-            "target": _str_select([("Position", "移动到指定板位 (Position)"), ("Home", "回到原点 (Home)")], "选择定位目标类型", default="Position"),
+            "target": _str_select([("Home", "回到原点 (Home)"), ("Position", "移动到指定板位 (Position)")], "选择定位目标类型（选 Position 时须同时提供 lane 和 grid_or_pos）", default="Home"),
             "grid_or_pos": _str_select(
                 [("", "不指定（Home 时留空）"), *_POS_OPTIONS, ("1", "A 型底板网格 1"), ("2", "A 型底板网格 2"), ("3", "A 型底板网格 3"), ("4", "A 型底板网格 4"), ("5", "A 型底板网格 5")],
                 "选择目标网格或板位（target=Position 时必填；BCD 底板选 POS1~POS4，A 底板选 1~5）",
@@ -1678,8 +1685,8 @@ CARD_SPECS: dict[str, dict] = {
             "temp_stop": (["temp_module"], ["temp_module"], "停止指定温控模块"),
             "heater_shaker_set": (
                 ["shaker_module", "is_set_heater", "temp", "temp_duration", "is_set_shaker", "direction", "speed", "shaker_duration"],
-                ["shaker_module"],
-                "设置热振荡模块加热/振荡参数（ACP 异步完成）",
+                ["shaker_module", "temp", "speed"],
+                "设置热振荡模块加热/振荡参数（ACP 异步完成；默认同时启用加热与振荡，也可显式关闭其一）",
             ),
             "heater_shaker_stop": (["shaker_module", "is_stop_temp", "is_stop_shaker"], ["shaker_module"], "停止热振荡模块的加热和/或振荡"),
             "pcr_door": (["pcr_name", "open"], ["pcr_name", "open"], "控制 PCR 开关门（ACP 异步完成）"),
@@ -1699,9 +1706,9 @@ CARD_SPECS: dict[str, dict] = {
             "shaker_module": _str_select(_SHAKER_MODULE_OPTIONS, "选择热振荡模块名称（HeatShaker1~2）", default="HeatShaker1"),
             "temp": {"type": "number", "minimum": 4, "maximum": 105, "description": "目标温度（单位：℃，范围 4~105）"},
             "duration": {"type": "number", "minimum": 0, "default": 0, "description": "温控持续时间（单位：s，>=0，0 表示持续控温）"},
-            "is_set_heater": _bool_select(False, "是否启用加热功能（与 is_set_shaker 至少选一项为是）"),
+            "is_set_heater": _bool_select(True, "是否启用加热功能（默认是；与 is_set_shaker 至少选一项为是）"),
             "temp_duration": {"type": "number", "minimum": 0, "default": 0, "description": "加热持续时间（单位：s，>=0）"},
-            "is_set_shaker": _bool_select(False, "是否启用振荡功能（与 is_set_heater 至少选一项为是）"),
+            "is_set_shaker": _bool_select(True, "是否启用振荡功能（默认是；与 is_set_heater 至少选一项为是）"),
             "direction": _str_select(_SHAKER_DIRECTION_OPTIONS, "选择振荡方向（1~6）", default="1"),
             "speed": {"type": "integer", "minimum": 100, "maximum": 2000, "description": "振荡转速（单位：rpm，范围 100~2000，如 1200）"},
             "shaker_duration": {"type": "number", "minimum": 0, "default": 0, "description": "振荡持续时间（单位：s，>=0）"},
@@ -1816,6 +1823,8 @@ def build_plugins(config: dict) -> list[PrepALLCard]:
     mode = os.environ.get("PREPALL_MODE") or config.get("mode", "live_readonly")
     acp_timeout = 180
     if mode == "simulation":
+        if (os.environ.get("PREPALL_ISW_URL") or config.get("isw_url", "") or "").strip():
+            raise ValueError("PREPALL_MODE=simulation 不能与 PREPALL_ISW_URL / isw_url 同时配置，防止实机环境误入模拟模式")
         backend = PrepALLSimulator()
     elif mode in ("live", "live_readonly"):
         timeout_s = float(config.get("timeout_s", 5))
@@ -1825,7 +1834,7 @@ def build_plugins(config: dict) -> list[PrepALLCard]:
             client = ISWClient(url, timeout_s, control_timeout=control_timeout_s)
         else:
             # Stay up and register in fail-closed unconfigured state instead of crash-looping under restart: always.
-            ISWClient("http://127.0.0.1:10090", timeout_s, control_timeout=control_timeout_s)
+            _validate_timeouts(timeout_s, control_timeout_s)
             client = None
             print(
                 f"[prepall] mode={mode} started unconfigured: set PREPALL_ISW_URL or config isw_url",
