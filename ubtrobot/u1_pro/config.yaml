@@ -12,10 +12,16 @@ ros:
 plugins:
   face_play:
     auto_enabled: true
-    # Measured on Shenzhen U1 Pro: blink=0.89s, smile=6.40s, thinking=7.32s,
-    # interrupt_action_audio=~0.61s. `cooldown_sec` limits re-driving the 25
-    # physical facial servos; `min_preempt_sec` (> 0.61s interrupt latency)
-    # lets a started expression ramp visibly before a higher stage preempts it.
+    # Continue with subtle rhythmic face/head beats (`nod`, `smile`, `got_it`)
+    # during long spoken replies so the robot stays visibly alive until speech ends.
+    speaking_keepalive: true
+    speaking_beat_pause_sec: 1.2
+    # Measured on Shenzhen U1 Pro: blink=0.89s, nod=2.44s, smile=6.40s,
+    # thinking=7.32s, interrupt_action_audio=~0.61s. `cooldown_sec` limits
+    # re-driving the 25 physical facial/head servos; `min_preempt_sec` (> 0.61s
+    # interrupt latency) lets a started preset ramp visibly before preemption.
+    # `manual_hold_sec: 10.0` matches AgiBot A3's documented ~10s manual priority
+    # window; `error_hold_sec: 3.0` covers one error head-shake before resuming.
     cooldown_sec: 2.5
     min_preempt_sec: 1.0
     manual_hold_sec: 10.0
@@ -23,11 +29,11 @@ plugins:
     speech_end_grace_sec: 0.4
     effects:
       on_kws_wakeup: "off"
-      on_hearing: "gaze"
+      on_hearing: "tilt"
       on_thinking: "thinking"
-      on_speaking: "smile"
-      on_error: "confused"
-      # Closing blink runs on silent turns and long speech (after `on_speaking`
-      # completes); shorter utterances let `smile` finish naturally instead of
-      # hard-cutting the facial servos.
-      on_idle: "blink"
+      on_speaking: "happy"
+      on_error: "shake"
+      # Closing happy runs on silent turns and long speech (after
+      # `on_speaking` completes); shorter utterances let `happy` finish
+      # naturally instead of hard-cutting the servos.
+      on_idle: "happy"

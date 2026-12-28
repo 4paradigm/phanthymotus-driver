@@ -205,15 +205,15 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.timers.advance(0.5)
         self.assertEqual(self.arbiter.showing, "on_thinking")
 
-        # Reaching 1.0s triggers the delayed preemption into `smile`.
+        # Reaching 1.0s triggers the delayed preemption into `happy`.
         self.timers.advance(0.25)
         self.assertEqual(self.arbiter.showing, "on_speaking")
-        self.assertEqual(self.arbiter.showing_expression, "smile")
+        self.assertEqual(self.arbiter.showing_expression, "happy")
         self.assertEqual(
             self.backend.calls[-2:],
             [
                 ("interrupt_auto", "thinking"),
-                ("play_auto", "on_speaking", "smile", "A007", True),
+                ("play_auto", "on_speaking", "happy", "A023", True),
             ],
         )
 
@@ -223,7 +223,7 @@ class U1FaceArbiterTests(unittest.TestCase):
         second = self.arbiter.on_hook("on_speaking")
         self.assertEqual(second["state"], "playing")
         self.assertTrue(second["preempted"])
-        self.assertEqual(second["expression"], "smile")
+        self.assertEqual(second["expression"], "happy")
 
     def test_multi_sentence_speech_grace_avoids_inter_sentence_blinks(self):
         self.assertEqual(self.arbiter.on_hook("on_speaking")["state"], "playing")
@@ -260,7 +260,7 @@ class U1FaceArbiterTests(unittest.TestCase):
         outcomes = self.timers.advance(DEFAULT_SPEECH_END_GRACE_SEC + 0.05)
         self.assertEqual(outcomes[0]["state"], "playing")
         self.assertEqual(outcomes[0]["hook"], "on_idle")
-        self.assertEqual(outcomes[0]["expression"], "blink")
+        self.assertEqual(outcomes[0]["expression"], "happy")
 
     def test_silent_turn_settlement_handles_short_medium_and_long_thinking_turns(self):
         # 1) A silent turn that never triggered a face produces no unsolicited blink.
@@ -273,11 +273,11 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.assertEqual(settled["state"], "scheduled")
         self.timers.advance(0.7)
         self.assertEqual(self.arbiter.showing, "on_idle")
-        self.assertEqual(self.arbiter.showing_expression, "blink")
+        self.assertEqual(self.arbiter.showing_expression, "happy")
         self.backend.finish_auto(self.arbiter)
 
         # 3) Long silent turn (10s): `thinking` finishes at 7.3s, `on_hearing` stays blocked at 8.5s,
-        #    and `on_idle` at 10s still plays the closing blink once.
+        #    and `on_idle` at 10s still plays the closing happy once.
         self.timers.advance(5.0)
         self.arbiter.configure({"on_hearing": "gaze"})
         self.assertEqual(self.arbiter.on_hook("on_thinking")["state"], "playing")
@@ -288,7 +288,7 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.timers.advance(1.5)
         closing = self.arbiter.on_hook("on_idle")
         self.assertEqual(closing["state"], "playing")
-        self.assertEqual(closing["expression"], "blink")
+        self.assertEqual(closing["expression"], "happy")
         self.backend.finish_auto(self.arbiter)
         self.assertEqual(self.arbiter.on_hook("on_idle"), {"state": "skipped", "reason": "already_idle"})
 
@@ -328,11 +328,11 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.timers.advance(1.2)
         self.assertEqual(self.arbiter.on_hook("on_hearing")["reason"], "error_hold")
 
-        # Hold expires at 3.0s while speech is STILL ongoing -> transitions to `smile`.
+        # Hold expires at 3.0s while speech is STILL ongoing -> transitions to `happy`.
         outcomes = self.timers.advance(DEFAULT_ERROR_HOLD_SEC - 1.2 + 0.05)
         self.assertEqual(outcomes[0]["state"], "playing")
         self.assertEqual(outcomes[0]["hook"], "on_speaking")
-        self.assertEqual(outcomes[0]["expression"], "smile")
+        self.assertEqual(outcomes[0]["expression"], "happy")
 
         # Now test short error apology that ends BEFORE error_hold_sec expires.
         self.backend.finish_auto(self.arbiter)
@@ -419,7 +419,7 @@ class U1FaceArbiterTests(unittest.TestCase):
         outcomes = self.timers.advance(DEFAULT_SPEECH_END_GRACE_SEC + 0.05)
         self.assertFalse(self.arbiter.speaking)
         self.assertEqual(outcomes[0]["state"], "playing")
-        self.assertEqual(outcomes[0]["expression"], "blink")
+        self.assertEqual(outcomes[0]["expression"], "happy")
         self.backend.finish_auto(self.arbiter)
 
         # Ordering A: TTS fires `on_idle` first, followed 10ms later by Core's `on_idle`.
@@ -434,7 +434,7 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.assertEqual(self.arbiter.on_hook("on_idle")["state"], "scheduled")
         outcomes = self.timers.advance(DEFAULT_SPEECH_END_GRACE_SEC + 0.05)
         self.assertFalse(self.arbiter.speaking)
-        self.assertEqual(outcomes[0]["expression"], "blink")
+        self.assertEqual(outcomes[0]["expression"], "happy")
         self.backend.finish_auto(self.arbiter)
 
         # Crash fallback: if the second `on_idle` is lost, `SPEECH_IDLE_FALLBACK_SEC` heals `speaking`.
@@ -463,7 +463,7 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.backend.speech_playing = False
         self.timers.advance(DEFAULT_SPEECH_END_GRACE_SEC + 0.1)
         self.assertFalse(self.arbiter.speaking)
-        self.assertEqual(self.arbiter.showing_expression, "blink")
+        self.assertEqual(self.arbiter.showing_expression, "happy")
 
     def test_backend_play_auto_runs_without_holding_arbiter_lock(self):
         lock_was_free = []
@@ -506,10 +506,10 @@ class U1FaceArbiterTests(unittest.TestCase):
         old_res = arbiter.on_hook("on_thinking")
         self.assertEqual(old_res, {"state": "skipped", "reason": "superseded"})
         self.assertEqual(arbiter.showing, "on_speaking")
-        self.assertEqual(arbiter.showing_expression, "smile")
+        self.assertEqual(arbiter.showing_expression, "happy")
         self.assertIsNotNone(backend.active_auto(self.clock()))
-        self.assertEqual(backend.active_auto(self.clock())["expression"], "smile")
-        self.assertNotIn(("cancel_auto", "smile"), backend.calls)
+        self.assertEqual(backend.active_auto(self.clock())["expression"], "happy")
+        self.assertNotIn(("cancel_auto", "happy"), backend.calls)
 
     def test_speaking_auto_recovers_when_all_on_idle_hooks_are_lost(self):
         self.arbiter.configure({"on_hearing": "gaze"})
@@ -546,7 +546,7 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.assertFalse(self.arbiter.speaking)
         self.assertEqual(self.backend.active_auto()["expression"], "thinking")
         self.assertNotIn(("interrupt_auto", "thinking"), self.backend.calls)
-        self.assertEqual(self.arbiter.on_hook("on_idle")["expression"], "blink")
+        self.assertEqual(self.arbiter.on_hook("on_idle")["expression"], "happy")
 
     def test_emotion_resolution_and_prompt_guide_follow_available_catalog(self):
         full_catalog = {
@@ -582,6 +582,72 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.assertNotIn("laugh", minimal_guide)
         self.assertNotIn("surprised", minimal_guide)
         self.assertEqual(build_emotion_prompt_guide({}), "")
+
+    def test_settled_thinking_timer_respects_manual_hold_sec(self):
+        # Thinking starts, silent turn ends within `min_preempt_sec` -> schedules settle timer.
+        self.assertEqual(self.arbiter.on_hook("on_thinking")["state"], "playing")
+        self.timers.advance(0.3)
+        settled = self.arbiter.on_hook("on_idle")
+        self.assertEqual(settled["state"], "scheduled")
+
+        # Before the settle timer fires, a manual gesture runs and finishes, arming `manual_hold_sec`.
+        self.timers.advance(0.2)
+        self.backend.manual_at = self.clock()
+        self.backend.manual_busy = False
+
+        # Settle timer fires at t+1.0s: MUST yield to `manual_hold_sec` instead of firing `on_idle`.
+        outcomes = self.timers.advance(0.6)
+        self.assertEqual(outcomes[0], {"state": "skipped", "reason": "superseded"})
+        self.assertNotIn("on_idle", [call[1] for call in self.backend.calls if call[0] == "play_auto"])
+
+    def test_long_speech_keepalive_chains_rhythmic_beats_while_audio_streams(self):
+        rich_catalog = {
+            **CATALOG,
+            "nod": ("A014", "点头"),
+            "shake": ("A011", "摇头"),
+            "tilt": ("A010", "歪头"),
+            "got_it": ("A030", "想到了"),
+        }
+        arbiter = U1FaceArbiter(
+            self.backend,
+            rich_catalog,
+            clock=self.clock,
+            schedule=self.timers.schedule,
+        )
+        arbiter.set_canvas_active(True, "inst-1")
+        self.backend.speech_playing = True
+
+        # Initial speaking beat plays `happy`.
+        first = arbiter.on_hook("on_speaking")
+        self.assertEqual(first["state"], "playing")
+        self.assertEqual(first["expression"], "happy")
+
+        # Beat 1 finishes while audio continues -> after 1.2s pause, plays `nod`.
+        self.timers.advance(5.0)
+        self.backend.finish_auto(arbiter)
+        outcomes = self.timers.advance(1.25)
+        self.assertEqual(outcomes[0]["state"], "playing")
+        self.assertEqual(outcomes[0]["expression"], "nod")
+
+        # Beat 2 finishes while audio continues -> after 1.2s pause, plays `smile`.
+        self.timers.advance(2.5)
+        self.backend.finish_auto(arbiter)
+        outcomes = self.timers.advance(1.25)
+        self.assertEqual(outcomes[0]["state"], "playing")
+        self.assertEqual(outcomes[0]["expression"], "smile")
+
+        # Beat 3 finishes, audio stops before next beat -> keepalive does NOT fire.
+        self.timers.advance(6.0)
+        self.backend.finish_auto(arbiter)
+        self.backend.speech_playing = False
+        outcomes = self.timers.advance(1.25)
+        self.assertEqual(outcomes[0], {"state": "skipped", "reason": "speech_not_active"})
+
+        # Speech ends -> closing `happy` fires cleanly.
+        arbiter.on_hook("on_idle")
+        outcomes = self.timers.advance(DEFAULT_SPEECH_END_GRACE_SEC + 0.05)
+        self.assertEqual(outcomes[0]["state"], "playing")
+        self.assertEqual(outcomes[0]["expression"], "happy")
 
 
 if __name__ == "__main__":

@@ -43,35 +43,118 @@ STAGE_RANK = {
 }
 
 OFF_CHOICE = "off"
+# Expressive face + head choreography defaults for Shenzhen U1 Pro:
+# pairing head cues (`tilt`, `nod`, `shake`) with large facial motions (`happy`,
+# `thinking`) makes dialogue state transitions immediately visible on the physical
+# robot instead of blending into the firmware's subtle breathing/blinking idle.
 DEFAULT_EFFECTS: dict[str, str] = {
     "on_kws_wakeup": OFF_CHOICE,
-    "on_hearing": "gaze",
+    "on_hearing": "tilt",
     "on_thinking": "thinking",
-    "on_speaking": "smile",
-    "on_error": "confused",
-    "on_idle": "blink",
+    "on_speaking": "happy",
+    "on_error": "shake",
+    "on_idle": "happy",
+}
+# Fallbacks when a catalog exposes only facial presets (no head gestures).
+DEFAULT_EFFECT_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "on_hearing": ("gaze",),
+    "on_speaking": ("smile",),
+    "on_error": ("confused",),
+    "on_idle": ("nod", "blink"),
 }
 
 # Servo-pacing defaults measured on Shenzhen U1 Pro (10.120.26.242):
-#   blink (A001) ~0.89 s, smile (A007) ~6.40 s, thinking (A029) ~7.32 s,
-#   interrupt_action_audio round-trip ~0.61 s.
+#   blink (A001) ~0.89 s, nod (A014) ~2.44 s, smile (A007) ~6.40 s,
+#   thinking (A029) ~7.32 s, interrupt_action_audio round-trip ~0.61 s.
 # - `DEFAULT_COOLDOWN_SEC = 2.5`: bounds repeated re-triggers on the 25-DOF
 #   physical silicone servos (unlike AgiBot A3's 0.5 s LCD video throttle).
 # - `DEFAULT_MIN_PREEMPT_SEC = 1.0`: exceeds the ~0.61 s interrupt latency so a
 #   started servo preset ramps visibly before a higher-rank stage preempts it.
+# - `DEFAULT_MANUAL_HOLD_SEC = 10.0`: matches AgiBot A3's documented ~10 s
+#   manual-priority window so explicit motions are not overwritten immediately.
+# - `DEFAULT_ERROR_HOLD_SEC = 3.0`: covers one error head-shake/prompt (~2.5-3 s)
+#   before resuming normal speaking/idle transitions.
 DEFAULT_COOLDOWN_SEC = 2.5
 DEFAULT_MIN_PREEMPT_SEC = 1.0
 DEFAULT_MANUAL_HOLD_SEC = 10.0
 DEFAULT_ERROR_HOLD_SEC = 3.0
 DEFAULT_SPEECH_END_GRACE_SEC = 0.4
+DEFAULT_SPEAKING_KEEPALIVE = True
+DEFAULT_SPEAKING_BEAT_PAUSE_SEC = 1.2
+MAX_SPEAKING_BEATS = 4
+SPEAKING_KEEPALIVE_CYCLE: tuple[str, ...] = ("nod", "smile", "got_it", "happy")
 AUTO_STALE_TIMEOUT_SEC = 20.0
 TURN_STAGE_TIMEOUT_SEC = 60.0
 SPEECH_IDLE_FALLBACK_SEC = 15.0
 SPEECH_MAX_NO_IDLE_SEC = 60.0
 MAX_SPEECH_STREAM_RESCHEDULES = 150
 
+# High-level face + head mood combos orchestrated by `face_play.play`.
+# Each combo pairs a visible facial expression with a complementary head cue
+# (delegated through `ExpressionPlugin` + `HeadPlugin`) under a single ACP id.
+MOOD_COMBOS: dict[str, tuple[tuple[str, ...], str]] = {
+    "welcome": (("happy", "nod"), "欢迎/打招呼/自我介绍（开心+点头）"),
+    "agree": (("nod", "smile"), "赞同/确认/收到/好的（点头+微笑）"),
+    "cheerful": (("laugh", "nod"), "幽默/夸赞/庆祝好消息（大笑+点头）"),
+    "amazed": (("surprised", "look_up"), "惊叹/意外发现（惊讶+抬头）"),
+    "apologize": (("shake", "sad"), "抱歉/遗憾/无法完成/安慰（摇头+难过）"),
+    "puzzled": (("tilt", "confused"), "疑惑/没听清/追问确认（歪头+困惑）"),
+    "inspired": (("got_it", "nod"), "灵机一动/开始知识解答（想到了+点头）"),
+    "farewell": (("blow_kiss", "nod"), "热情告别/感谢欢送（飞吻+点头）"),
+}
+
+COMBO_ALIASES: dict[str, str] = {
+    "greeting": "welcome",
+    "greet": "welcome",
+    "hello": "welcome",
+    "hi": "welcome",
+    "欢迎": "welcome",
+    "你好": "welcome",
+    "打招呼": "welcome",
+    "问候": "welcome",
+    "ok": "agree",
+    "yes": "agree",
+    "confirm": "agree",
+    "同意": "agree",
+    "赞同": "agree",
+    "好的": "agree",
+    "没问题": "agree",
+    "收到": "agree",
+    "太棒了": "cheerful",
+    "庆祝": "cheerful",
+    "赞美": "cheerful",
+    "真棒": "cheerful",
+    "wow": "amazed",
+    "惊叹": "amazed",
+    "不可思议": "amazed",
+    "真厉害": "amazed",
+    "sorry": "apologize",
+    "apology": "apologize",
+    "apologetic": "apologize",
+    "抱歉": "apologize",
+    "对不起": "apologize",
+    "不好意思帮不上": "apologize",
+    "遗憾": "apologize",
+    "疑惑": "puzzled",
+    "没听清": "puzzled",
+    "不确定": "puzzled",
+    "不解": "puzzled",
+    "灵感": "inspired",
+    "灵机一动": "inspired",
+    "讲解": "inspired",
+    "解答": "inspired",
+    "科普": "inspired",
+    "明白了": "inspired",
+    "bye": "farewell",
+    "goodbye": "farewell",
+    "再见": "farewell",
+    "拜拜": "farewell",
+    "告别": "farewell",
+    "欢送": "farewell",
+}
+
 # Concise scene hints surfaced in `face_play.list` and tool descriptions so an LLM
-# chooses visibly expressive U1 Pro presets during emotional turns (Scheme D).
+# chooses visibly expressive U1 Pro presets during emotional turns.
 EXPRESSION_GUIDES: dict[str, str] = {
     "happy": "欢迎/赞美/开心回答",
     "laugh": "讲笑话/逗趣/大笑",
@@ -100,6 +183,11 @@ EXPRESSION_GUIDES: dict[str, str] = {
     "blink": "自然眨眼/收尾",
     "close_eyes": "闭眼休息",
     "open_mouth": "张嘴惊叹",
+    "nod": "点头肯定/赞同收尾",
+    "shake": "摇头否定/抱歉纠错",
+    "tilt": "歪头聆听/好奇思考",
+    "look_up": "抬头惊叹/思考",
+    "look_down": "低头害羞/遗憾",
 }
 
 # Semantic emotion intents (EN/ZH) mapped to canonical firmware expression names.
@@ -262,16 +350,69 @@ def resolve_expression_name(
     return None
 
 
+def available_mood_combos(
+    available: dict[str, tuple[str, str]],
+) -> dict[str, tuple[tuple[str, ...], str]]:
+    """Return mood combos whose full step sequence is supported by *available*."""
+    return {
+        name: (steps, desc)
+        for name, (steps, desc) in MOOD_COMBOS.items()
+        if len(steps) >= 2 and all(step in available for step in steps)
+    }
+
+
+def resolve_play_steps(
+    raw: Any,
+    available: dict[str, tuple[str, str]],
+) -> tuple[str, list[tuple[str, str, str]], str] | None:
+    """Resolve a mood combo or single motion into ordered firmware playback steps.
+
+    Returns ``(resolved_name, [(motion_key, motion_id, label), ...], description)``
+    or ``None`` if no matching motion exists in *available*.
+    """
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+
+    # 1. Exact canonical single motion key takes precedence only if not a combo key;
+    #    combo names (`welcome`, `agree`, ...) are disjoint from raw motion keys.
+    combo_key = cleaned if cleaned in MOOD_COMBOS else COMBO_ALIASES.get(cleaned)
+    if combo_key is not None:
+        raw_steps, desc = MOOD_COMBOS[combo_key]
+        resolved_steps = [
+            (key, available[key][0], available[key][1])
+            for key in raw_steps
+            if key in available
+        ]
+        if resolved_steps:
+            return combo_key, resolved_steps, desc
+
+    single = resolve_expression_name(raw, available)
+    if single is not None:
+        motion_id, label = available[single]
+        return single, [(single, motion_id, label)], EXPRESSION_GUIDES.get(single, label)
+    return None
+
+
 def build_emotion_prompt_guide(available: dict[str, tuple[str, str]]) -> str:
-    """Build a concise LLM-facing scene-to-expression cheatsheet for *available*."""
-    items = [
+    """Build a concise LLM-facing scene-to-choreography cheatsheet for *available*."""
+    combos = available_mood_combos(available)
+    parts: list[str] = []
+    if combos:
+        combo_items = [
+            f"{desc}→{name}" for name, (_steps, desc) in combos.items()
+        ]
+        parts.append("推荐面部+头部组合神态：" + "；".join(combo_items) + "。")
+    expr_items = [
         f"{EXPRESSION_GUIDES[key]}→{key}"
         for key in _PROMPT_GUIDE_ORDER
         if key in available and key in EXPRESSION_GUIDES
     ]
-    if not items:
-        return ""
-    return "常用强情绪推荐：" + "，".join(items) + "。"
+    if expr_items:
+        parts.append("常用单表情推荐：" + "，".join(expr_items) + "。")
+    return " ".join(parts)
 
 
 def _start_timer(delay: float, callback: Callable[[], None]) -> None:
@@ -324,6 +465,19 @@ def normalize_effect_choice(
     return None
 
 
+def _default_effect_for_hook(
+    hook: str, available: dict[str, tuple[str, str]]
+) -> str | None:
+    primary = normalize_effect_choice(DEFAULT_EFFECTS.get(hook), hook, available, strict=False)
+    if primary is not None:
+        return primary
+    for fallback in DEFAULT_EFFECT_FALLBACKS.get(hook, ()):
+        choice = normalize_effect_choice(fallback, hook, available, strict=False)
+        if choice is not None:
+            return choice
+    return None
+
+
 def parse_face_play_config(
     raw: dict[str, Any] | None,
     available: dict[str, tuple[str, str]],
@@ -342,14 +496,27 @@ def parse_face_play_config(
         "manual_hold_sec": DEFAULT_MANUAL_HOLD_SEC,
         "error_hold_sec": DEFAULT_ERROR_HOLD_SEC,
         "speech_end_grace_sec": DEFAULT_SPEECH_END_GRACE_SEC,
+        "speaking_keepalive": DEFAULT_SPEAKING_KEEPALIVE,
+        "speaking_beat_pause_sec": DEFAULT_SPEAKING_BEAT_PAUSE_SEC,
         "effects": {
-            hook: normalize_effect_choice(expr, hook, available, strict=False)
-            for hook, expr in DEFAULT_EFFECTS.items()
+            hook: _default_effect_for_hook(hook, available)
+            for hook in HOOKS
         },
     }
 
     if "auto_enabled" in source:
         current["auto_enabled"] = _require_bool(source["auto_enabled"], "auto_enabled")
+    if "speaking_keepalive" in source:
+        current["speaking_keepalive"] = _require_bool(
+            source["speaking_keepalive"], "speaking_keepalive"
+        )
+    if "speaking_beat_pause_sec" in source:
+        current["speaking_beat_pause_sec"] = _require_float(
+            source["speaking_beat_pause_sec"],
+            "speaking_beat_pause_sec",
+            minimum=0.3,
+            maximum=10.0,
+        )
     if "cooldown_sec" in source:
         current["cooldown_sec"] = _require_float(
             source["cooldown_sec"], "cooldown_sec", minimum=0.5, maximum=30.0
@@ -437,10 +604,13 @@ class U1FaceArbiter:
         self.showing: str | None = None
         self.showing_expression: str | None = None
         self.active_vendor_uuid: str | None = None
+        self.active_action_id: str | None = None
         self._in_flight: dict[str, Any] | None = None
         self._finished_uuids: deque[str] = deque(maxlen=32)
+        self._finished_action_ids: deque[str] = deque(maxlen=32)
 
         self._speaking = False
+        self._speech_beats = 0
         self._turn_open = False
         self._speech_open = False
         self._turn_thinking_until = float("-inf")
@@ -449,6 +619,7 @@ class U1FaceArbiter:
         self._error_until = float("-inf")
         self._last_hook_at: dict[str, float] = {}
         self._last_auto_at = float("-inf")
+        self._last_auto_expression: str | None = None
 
         self._op_seq = 0
         self.speech_seq = 0
@@ -558,7 +729,12 @@ class U1FaceArbiter:
             self._in_flight = None
             self.pending_seq += 1
 
-    def note_manual_play(self, expression_name: str, vendor_uuid: str | None = None) -> None:
+    def note_manual_play(
+        self,
+        expression_name: str,
+        vendor_uuid: str | None = None,
+        action_id: str | None = None,
+    ) -> None:
         with self._lock:
             now = self._clock()
             self._op_seq += 1
@@ -569,14 +745,20 @@ class U1FaceArbiter:
             self._turn_had_face = False
             self._error_until = float("-inf")
             self._manual_until = now + self._settings["manual_hold_sec"]
-            if vendor_uuid and vendor_uuid in self._finished_uuids:
+            already_done = (
+                (vendor_uuid and vendor_uuid in self._finished_uuids)
+                or (action_id and action_id in self._finished_action_ids)
+            )
+            if already_done:
                 self.showing = None
                 self.showing_expression = None
                 self.active_vendor_uuid = None
+                self.active_action_id = None
             else:
                 self.showing = "manual"
                 self.showing_expression = expression_name
                 self.active_vendor_uuid = vendor_uuid
+                self.active_action_id = action_id
 
     def note_cancelled(self) -> None:
         with self._lock:
@@ -590,16 +772,44 @@ class U1FaceArbiter:
             self.showing = None
             self.showing_expression = None
             self.active_vendor_uuid = None
+            self.active_action_id = None
 
-    def on_playback_finished(self, vendor_uuid: str | None, _success: bool = True) -> None:
-        if not vendor_uuid:
+    def on_playback_finished(
+        self,
+        vendor_uuid: str | None,
+        _success: bool = True,
+        *,
+        action_id: str | None = None,
+    ) -> None:
+        if not vendor_uuid and not action_id:
             return
         with self._lock:
-            self._finished_uuids.append(vendor_uuid)
-            if self.active_vendor_uuid == vendor_uuid:
+            if vendor_uuid:
+                self._finished_uuids.append(vendor_uuid)
+            if action_id:
+                self._finished_action_ids.append(action_id)
+            matches_active = (
+                (vendor_uuid and self.active_vendor_uuid == vendor_uuid)
+                or (action_id and self.active_action_id == action_id)
+            )
+            was_speaking_auto = bool(matches_active and self.showing == "on_speaking")
+            if matches_active:
                 self.active_vendor_uuid = None
+                self.active_action_id = None
                 self.showing = None
                 self.showing_expression = None
+            if (
+                _success
+                and was_speaking_auto
+                and self.canvas_active
+                and self._settings["auto_enabled"]
+                and self._settings["speaking_keepalive"]
+                and self._speaking
+                and self._speech_beats < MAX_SPEAKING_BEATS
+            ):
+                seq = self.speech_seq
+                delay = self._settings["speaking_beat_pause_sec"]
+                self._schedule(delay, lambda seq=seq: self._continue_speaking_beat(seq))
 
     def on_hook(self, hook: str) -> dict[str, Any]:
         if hook not in self.HOOKS:
@@ -670,12 +880,60 @@ class U1FaceArbiter:
             if seq != self.pending_seq or not self.canvas_active or not self._settings["auto_enabled"]:
                 return self._skip_locked("superseded")
             now = self._clock()
-            if self._speaking or now < self._error_until or self.backend.is_manual_busy():
+            if (
+                self._speaking
+                or now < self._error_until
+                or self.backend.is_manual_busy()
+                or self._in_manual_hold_locked(now)
+            ):
                 return self._skip_locked("superseded")
             active_auto = self._effective_active_auto_locked(now)
             if active_auto is None or active_auto.get("hook") != "on_thinking":
                 return self._skip_locked("already_idle")
             plan = self._decide_play_idle_if_configured_locked(now, preempt=True)
+        return self._execute_plan(plan)
+
+    def _continue_speaking_beat(self, seq: int) -> dict[str, Any]:
+        """Keep long speech visibly alive by chaining rhythmic face/head beats."""
+        with self._lock:
+            if (
+                seq != self.speech_seq
+                or not self._speaking
+                or not self.canvas_active
+                or not self._settings["auto_enabled"]
+                or not self._settings["speaking_keepalive"]
+            ):
+                return {"state": "skipped", "reason": "superseded"}
+            if self._speech_beats >= MAX_SPEAKING_BEATS:
+                return {"state": "skipped", "reason": "beat_limit"}
+            now = self._clock()
+            if (
+                now < self._error_until
+                or self.backend.is_manual_busy()
+                or self._in_manual_hold_locked(now)
+            ):
+                return {"state": "skipped", "reason": "superseded"}
+            if not self._is_backend_speaking(now):
+                return {"state": "skipped", "reason": "speech_not_active"}
+            if self._effective_active_auto_locked(now) is not None:
+                return {"state": "skipped", "reason": "auto_action_active"}
+            candidates = [m for m in SPEAKING_KEEPALIVE_CYCLE if m in self.available]
+            if not candidates:
+                return {"state": "skipped", "reason": "unconfigured"}
+            beat_idx = max(0, self._speech_beats - 1)
+            next_expr = candidates[beat_idx % len(candidates)]
+            if next_expr == self._last_auto_expression and len(candidates) > 1:
+                next_expr = candidates[(beat_idx + 1) % len(candidates)]
+            action_code, _label = self.available[next_expr]
+            self._op_seq += 1
+            op_seq = self._op_seq
+            self._in_flight = {
+                "op_seq": op_seq,
+                "hook": "on_speaking",
+                "expression": next_expr,
+                "started_at": now,
+            }
+            plan = ("play_auto", op_seq, "on_speaking", next_expr, action_code, False, now)
         return self._execute_plan(plan)
 
     def _speech_idle_fallback(self, seq: int) -> dict[str, Any]:
@@ -735,6 +993,9 @@ class U1FaceArbiter:
             else:
                 self._last_hook_at[hook] = now
                 self._last_auto_at = now
+                self._last_auto_expression = expr_name
+                if hook == "on_speaking":
+                    self._speech_beats += 1
                 self._turn_had_face = hook != "on_idle"
                 self.triggered += 1
                 if vendor_uuid and vendor_uuid in self._finished_uuids:
@@ -773,6 +1034,8 @@ class U1FaceArbiter:
             "manual_hold_sec": self._settings["manual_hold_sec"],
             "error_hold_sec": self._settings["error_hold_sec"],
             "speech_end_grace_sec": self._settings["speech_end_grace_sec"],
+            "speaking_keepalive": self._settings["speaking_keepalive"],
+            "speaking_beat_pause_sec": self._settings["speaking_beat_pause_sec"],
             "effects": {
                 hook: (expr or OFF_CHOICE)
                 for hook, expr in self._settings["effects"].items()
@@ -822,11 +1085,14 @@ class U1FaceArbiter:
             self._turn_thinking_until = now + TURN_STAGE_TIMEOUT_SEC
         elif hook == "on_speaking":
             self._turn_thinking_until = float("-inf")
+            was_speaking = self._speaking
             self.speech_seq += 1
             self._speech_turn_seq = self._turn_seq
             will_track = bool(effects.get("on_speaking") or effects.get("on_idle"))
             self._speaking = will_track
             self._speech_open = will_track
+            if not was_speaking:
+                self._speech_beats = 0
             if will_track:
                 seq = self.speech_seq
                 self._schedule(
@@ -1030,6 +1296,12 @@ class U1FaceArbiter:
         last_idle = self._last_hook_at.get("on_idle")
         if last_idle is not None and now - last_idle < self._settings["cooldown_sec"]:
             return ("return", self._skip_locked("cooldown"))
+        if (
+            not preempt
+            and expr_name == self._last_auto_expression
+            and (now - self._last_auto_at) < self._settings["cooldown_sec"]
+        ):
+            return ("return", self._skip_locked("recent_same_motion"))
         action_code, _label = self.available[expr_name]
         self._op_seq += 1
         op_seq = self._op_seq

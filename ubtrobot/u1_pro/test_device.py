@@ -1770,7 +1770,11 @@ class U1CardContractTests(unittest.TestCase):
 
         # Check `list`, `config`, and `info` while active, and ensure `stop` does not kill `tts`.
         listing = face_play.dispatch("list", {})
-        self.assertEqual(len(listing["expressions"]), len(device.ExpressionPlugin.EXPRESSIONS))
+        self.assertEqual(
+            len(listing["expressions"]),
+            len(device.ExpressionPlugin.EXPRESSIONS) + len(device.HeadPlugin.HEAD_ACTIONS),
+        )
+        self.assertGreaterEqual(len(listing["combos"]), 8)
         cfg_res = face_play.dispatch("config", {"on_hearing": "gaze", "cooldown_sec": 3.0})
         self.assertEqual(cfg_res["config"]["effects"]["on_hearing"], "gaze")
         self.assertEqual(cfg_res["config"]["cooldown_sec"], 3.0)
@@ -1862,7 +1866,7 @@ class U1CardContractTests(unittest.TestCase):
         clock[0] += 1.5
         preempted = face_play.dispatch("effect", {"hook_id": "on_speaking"})
         self.assertEqual(preempted["state"], "playing")
-        self.assertEqual(preempted["expression"], "smile")
+        self.assertEqual(preempted["expression"], "happy")
         self.assertEqual(face_play.arbiter.showing, "on_speaking")
 
     def test_face_play_holds_speaking_while_speaker_pcm_stream_is_active(self):
@@ -2100,30 +2104,44 @@ class U1CardContractTests(unittest.TestCase):
 
         queued = face_play.dispatch("play", {"emotion": "抱歉", "action_id": "emo-1"})
         self.assertEqual(queued["state"], "queued")
-        self.assertEqual(queued["expression"], "sad")
-        self.assertEqual(queued["motion_id"], "A021")
-        self.assertEqual(nodes.string_calls[-1][1]["action"], "A021")
+        self.assertEqual(queued["expression"], "apologize")
+        self.assertEqual(queued["steps"], ["shake", "sad"])
+        self.assertEqual(queued["motion_id"], "A011")
+        self.assertEqual(nodes.string_calls[-1][1]["action"], "A011")
         self.assertEqual(
             face_play.dispatch("effect", {"hook_id": "on_speaking"}),
             {"state": "skipped", "reason": "vendor_action_busy"},
         )
 
-        # Finish `sad`, then verify English alias + Chinese label work too, and unknown fails closed.
+        # Finish both steps of `apologize` (`shake` -> `sad`), then verify `welcome` combo and Chinese single label.
         audio._on_playback_state({
             "uuid": audio._active["vendor_uuid"],
             "phase": "result",
             "success": True,
             "state_name": "COMPLETED",
         })
+        deadline = device.time.monotonic() + 2.0
+        while (
+            audio.active_snapshot() is None
+            or audio.active_snapshot().get("vendor_uuid") is None
+        ) and device.time.monotonic() < deadline:
+            device.time.sleep(0.01)
+        self.assertEqual(nodes.string_calls[-1][1]["action"], "A021")
+        audio._on_playback_state({
+            "uuid": audio.active_snapshot()["vendor_uuid"],
+            "phase": "result",
+            "success": True,
+            "state_name": "COMPLETED",
+        })
+        self.assertIsNone(audio.active_snapshot())
+        self.assertIsNone(face_play.arbiter.showing)
+
         queued_welcome = face_play.dispatch("play", {"name": "welcome", "action_id": "emo-2"})
-        self.assertEqual(queued_welcome["expression"], "happy")
+        self.assertEqual(queued_welcome["expression"], "welcome")
+        self.assertEqual(queued_welcome["steps"], ["happy", "nod"])
         self.assertEqual(queued_welcome["motion_id"], "A023")
-        audio._on_playback_state({
-            "uuid": audio._active["vendor_uuid"],
-            "phase": "result",
-            "success": True,
-            "state_name": "COMPLETED",
-        })
+        with mock.patch.object(device, "_acp_notify"):
+            self.assertTrue(face_play.dispatch("cancel", {})["interrupted"])
         queued_zh = face_play.dispatch("play", {"name": "大笑", "action_id": "emo-3"})
         self.assertEqual(queued_zh["expression"], "laugh")
         self.assertEqual(queued_zh["motion_id"], "A033")
@@ -2257,17 +2275,17 @@ class U1CardContractTests(unittest.TestCase):
             motion_catalog={},
             catalog_available=True,
             catalog_loader=flaky_loader,
-            catalog_retry_sec=0.05,
             schedule=lambda d, cb: None,
         )
         self.assertEqual(face_play.expressions, {})
         self.assertNotIn("enum", face_play.get_tool()["inputSchema"]["properties"]["name"])
 
         # Background refresh in `start()` populates catalog and restores default effects.
-        face_play.start()
-        deadline = device.time.monotonic() + 2.0
-        while not face_play.expressions and device.time.monotonic() < deadline:
-            device.time.sleep(0.02)
+        with mock.patch.object(device, "CATALOG_RETRY_SEC", 0.05):
+            face_play.start()
+            deadline = device.time.monotonic() + 2.0
+            while not face_play.expressions and device.time.monotonic() < deadline:
+                device.time.sleep(0.02)
         try:
             self.assertEqual(set(face_play.expressions), {"blink", "smile", "surprised", "thinking"})
             schema = face_play.get_tool()
@@ -2323,6 +2341,73 @@ class U1CardContractTests(unittest.TestCase):
         self.assertFalse(result["interrupted"])
         notify.assert_called_once()
         self.assertEqual(notify.call_args.args[:2], ("race-done", "completed"))
+
+    def test_face_play_combo_completes_both_steps_under_single_acp_id(self):
+        import device
+
+        nodes = FakeNodes()
+        audio = device.AudioPlugin(nodes)
+        expr = device.ExpressionPlugin(audio)
+        head = device.HeadPlugin(audio)
+        face = device.FacePlayPlugin(
+            audio,
+            expression_plugin=expr,
+            head_plugin=head,
+            schedule=lambda d, cb: None,
+        )
+
+        with mock.patch.object(device, "_acp_notify") as notify:
+            queued = face.dispatch("play", {"name": "welcome", "action_id": "combo-1"})
+            self.assertEqual(queued["state"], "queued")
+            self.assertEqual(queued["steps"], ["happy", "nod"])
+            self.assertEqual(nodes.string_calls[-1][1]["action"], "A023")
+
+            # Step 1 finishes -> must NOT emit ACP completion yet; spawns step 2 (`nod` = A014).
+            step1_uuid = audio.active_snapshot()["vendor_uuid"]
+            audio._on_playback_state({
+                "uuid": step1_uuid,
+                "phase": "result",
+                "success": True,
+                "state_name": "COMPLETED",
+            })
+            notify.assert_not_called()
+
+            deadline = device.time.monotonic() + 2.0
+            while len(nodes.string_calls) < 2 and device.time.monotonic() < deadline:
+                device.time.sleep(0.01)
+            self.assertEqual(nodes.string_calls[-1][1]["action"], "A014")
+            step2_uuid = audio.active_snapshot()["vendor_uuid"]
+            self.assertNotEqual(step2_uuid, step1_uuid)
+
+            # Step 2 finishes -> emits single ACP completed and clears arbiter state.
+            audio._on_playback_state({
+                "uuid": step2_uuid,
+                "phase": "result",
+                "success": True,
+                "state_name": "COMPLETED",
+            })
+            notify.assert_called_once()
+            self.assertEqual(notify.call_args.args[:2], ("combo-1", "completed"))
+            self.assertIsNone(audio.active_snapshot())
+            self.assertIsNone(face.arbiter.showing)
+
+    def test_hook_play_auto_and_cancel_auto_fail_fast_when_rpc_lock_is_busy(self):
+        import device
+
+        nodes = FakeNodes()
+        audio = device.AudioPlugin(nodes)
+        with mock.patch.object(device, "HOOK_RPC_LOCK_TIMEOUT_S", 0.02):
+            audio._rpc_lock.acquire()
+            try:
+                t0 = device.time.monotonic()
+                play_res = audio.play_auto("happy", "A023", "on_speaking")
+                cancel_res = audio.cancel_auto()
+                elapsed = device.time.monotonic() - t0
+            finally:
+                audio._rpc_lock.release()
+        self.assertEqual(play_res, {"accepted": False, "reason": "rpc_busy"})
+        self.assertEqual(cancel_res, {"state": "busy", "interrupted": False, "reason": "rpc_busy"})
+        self.assertLess(elapsed, 0.5)
 
 
 if __name__ == "__main__":

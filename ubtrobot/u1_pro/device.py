@@ -60,6 +60,27 @@ VENDOR_ACTION_RESOURCE = "u1_action"
 # `DriverBundle.action_response_sent()` (for example a disconnected HTTP client
 # or an older `common.vendor_runtime` without the hook).
 EARLY_SETTLE_FALLBACK_S = 1.0
+# Keep `x-hooks` lock acquisition well inside Agent Core's 5 s hook timeout
+# (`call_tool_direct` in `agent-core/src/mcp_client.py`) so a slow sibling RPC
+# never stalls a hook call.
+HOOK_RPC_LOCK_TIMEOUT_S = 0.25
+# Background retry cadence when the vendor motion catalog is not yet available at boot.
+CATALOG_RETRY_SEC = 5.0
+
+
+def _filter_motion_table(
+    table: dict[str, tuple[str, str]],
+    motion_catalog: dict[str, dict[str, Any]] | None,
+    catalog_available: bool,
+) -> dict[str, tuple[str, str]]:
+    """Return *table* filtered to firmware-declared motions when a catalog is authoritative."""
+    if not catalog_available:
+        return dict(table)
+    return {
+        name: value
+        for name, value in table.items()
+        if motion_catalog and value[0] in motion_catalog
+    }
 
 
 class _U1ActionId(str):
@@ -1483,7 +1504,10 @@ class AudioPlugin:
         with self._lock:
             if not self._active:
                 return None
-            return {k: v for k, v in self._active.items() if k != "dispatching"}
+            return {
+                k: v for k, v in self._active.items()
+                if k not in ("dispatching", "follow_up", "pending_step")
+            }
 
     def is_speech_playing(self, now: float | None = None) -> bool:
         current = self._clock() if now is None else now
@@ -1561,9 +1585,20 @@ class AudioPlugin:
         *,
         auto_only: bool = False,
         expected_vendor_uuid: str | None = None,
+        lock_timeout: float | None = None,
     ) -> dict:
         """Interrupt active playback only if owned by *tool_name* (sibling-safe)."""
-        with self._rpc_lock:
+        effective_timeout = (
+            HOOK_RPC_LOCK_TIMEOUT_S
+            if lock_timeout is None and auto_only
+            else lock_timeout
+        )
+        if effective_timeout is not None:
+            if not self._rpc_lock.acquire(timeout=effective_timeout):
+                return {"state": "busy", "interrupted": False, "reason": "rpc_busy"}
+        else:
+            self._rpc_lock.acquire()
+        try:
             with self._lock:
                 active = self._active
                 if not active or active.get("tool_name") != tool_name:
@@ -1572,10 +1607,18 @@ class AudioPlugin:
                     return {"state": "busy", "interrupted": False}
                 if expected_vendor_uuid is not None and active.get("vendor_uuid") != expected_vendor_uuid:
                     return {"state": "idle", "interrupted": False}
-            try:
-                response, cancelled = self._interrupt_active(active)
-            except Exception as exc:
-                return {"state": "error", "interrupted": False, "interrupt_error": str(exc)}
+                if active.get("pending_step"):
+                    self._active = None
+                    response, cancelled = {"success": True}, True
+                else:
+                    response, cancelled = None, None
+            if cancelled is None:
+                try:
+                    response, cancelled = self._interrupt_active(active)
+                except Exception as exc:
+                    return {"state": "error", "interrupted": False, "interrupt_error": str(exc)}
+        finally:
+            self._rpc_lock.release()
         if not cancelled:
             return {"state": "idle", "interrupted": False}
         if not active.get("auto"):
@@ -1604,7 +1647,9 @@ class AudioPlugin:
         early_result: dict | None = None
         rpc_failed_reason: str | None = None
         final_uuid = ""
-        with self._rpc_lock:
+        if not self._rpc_lock.acquire(timeout=HOOK_RPC_LOCK_TIMEOUT_S):
+            return {"accepted": False, "reason": "rpc_busy"}
+        try:
             if abort_if is not None and abort_if():
                 return {"accepted": False, "reason": "superseded"}
             now = self._clock()
@@ -1663,6 +1708,8 @@ class AudioPlugin:
                             if early_result is not None:
                                 settled_early = self._active
                                 self._active = None
+        finally:
+            self._rpc_lock.release()
         if preempted is not None:
             self._notify_completion_listeners(preempted, False, {"state_name": "PREEMPTED"})
         if settled_early is not None and early_result is not None:
@@ -1679,6 +1726,7 @@ class AudioPlugin:
         tool_name: str = "audio",
         *,
         hold_manual: bool = True,
+        follow_up: list[tuple[str, dict]] | None = None,
     ) -> dict:
         preempted_auto = None
         settled_early = None
@@ -1687,6 +1735,7 @@ class AudioPlugin:
         rpc_exc: Exception | None = None
         vendor_failed_msg: str | None = None
         result = None
+        queued_follow_up = [(str(k), dict(p)) for k, p in (follow_up or ())]
         with self._rpc_lock:
             with self._lock:
                 active = self._active
@@ -1718,6 +1767,8 @@ class AudioPlugin:
                     "auto": False,
                     "started_at": now,
                     "dispatching": True,
+                    "pending_step": False,
+                    "follow_up": queued_follow_up,
                 }
                 self._active = active_record
             try:
@@ -1756,7 +1807,7 @@ class AudioPlugin:
         if preempted_auto is not None:
             self._notify_completion_listeners(preempted_auto, False, {"state_name": "PREEMPTED"})
         if settled_early is not None and early_result is not None:
-            self._finish_active_action(settled_early, early_result)
+            self._settle_or_advance_action(settled_early, early_result)
         if rpc_exc is not None:
             _acp_notify(action_id, "error", {"state": "error", "message": str(rpc_exc)}, tool_name)
             raise rpc_exc
@@ -1765,6 +1816,84 @@ class AudioPlugin:
             _acp_notify(action_id, "error", error, tool_name)
             raise RuntimeError(vendor_failed_msg)
         return {"state": "queued", "action_id": _U1ActionId(action_id), "request": result}
+
+    def _run_follow_up_step(self, placeholder: dict, kind: str, payload: dict) -> None:
+        """Dispatch the next step of a multi-step combo off the ROS callback thread."""
+        settled_early = None
+        early_result: dict | None = None
+        err_msg: str | None = None
+        with self._rpc_lock:
+            with self._lock:
+                if self._active is not placeholder:
+                    return
+                vendor_uuid = str(uuid.uuid4())
+                vendor_payload = dict(payload)
+                vendor_payload["uuid"] = vendor_uuid
+                placeholder["vendor_uuid"] = vendor_uuid
+                placeholder["kind"] = kind
+                placeholder["pending_step"] = False
+                placeholder["started_at"] = self._clock()
+            try:
+                result = self.nodes.string_call(kind, vendor_payload)
+            except Exception as exc:
+                with self._lock:
+                    if self._active is placeholder:
+                        self._active = None
+                err_msg = str(exc)
+            else:
+                if _vendor_request_failed(result):
+                    with self._lock:
+                        if self._active is placeholder:
+                            self._active = None
+                    err_msg = str(result.get("message") or result.get("error") or "vendor rejected follow-up step")
+                else:
+                    returned_uuid = _vendor_action_uuid(result)
+                    final_uuid = returned_uuid or vendor_uuid
+                    with self._lock:
+                        early_result = self._recent_results.pop(final_uuid, None)
+                        if self._active is placeholder:
+                            if returned_uuid:
+                                placeholder["vendor_uuid"] = returned_uuid
+                            if early_result is not None:
+                                settled_early = placeholder
+                                self._active = None
+        if err_msg is not None:
+            self._finish_active_action(
+                placeholder,
+                {"success": False, "state_name": "FAILED", "message": err_msg[:256]},
+            )
+        elif settled_early is not None and early_result is not None:
+            self._settle_or_advance_action(settled_early, early_result)
+
+    def _settle_or_advance_action(self, active: dict, data: dict) -> None:
+        state_name = str(data.get("state_name") or data.get("state") or "").upper()
+        failed = state_name == "FAILED" or data.get("success") is False
+        success = not failed and (data.get("success") is True or state_name == "COMPLETED")
+        follow_up = list(active.get("follow_up") or ())
+        if success and follow_up:
+            next_kind, next_payload = follow_up[0]
+            placeholder = {
+                **active,
+                "vendor_uuid": None,
+                "pending_step": True,
+                "follow_up": follow_up[1:],
+                "started_at": self._clock(),
+            }
+            with self._lock:
+                if self._active is None:
+                    self._active = placeholder
+                else:
+                    placeholder = None
+            if placeholder is not None:
+                thread = threading.Thread(
+                    target=self._run_follow_up_step,
+                    args=(placeholder, next_kind, next_payload),
+                    daemon=True,
+                    name="u1-combo-step",
+                )
+                thread.start()
+                return
+        self._finish_active_action(active, data)
 
     def _defer_acp_notify(self, action_id: str, notify_args: tuple[Any, ...]) -> None:
         """Hold an early-settled ACP completion until the MCP reply has been sent."""
@@ -1837,7 +1966,7 @@ class AudioPlugin:
                     self._recent_results.popitem(last=False)
                 return
             self._active = None
-        self._finish_active_action(active, data)
+        self._settle_or_advance_action(active, data)
 
     def dispatch(self, action, args):
         if action == "start":
@@ -2188,9 +2317,38 @@ class ExpressionPlugin:
                  catalog_available: bool = False):
         self.audio = audio
         self.running = False
-        if catalog_available:
-            self.EXPRESSIONS = {name: value for name, value in self.EXPRESSIONS.items()
-                                if motion_catalog and value[0] in motion_catalog}
+        self.EXPRESSIONS = _filter_motion_table(
+            type(self).EXPRESSIONS, motion_catalog, catalog_available
+        )
+
+    def available_motions(self) -> dict[str, tuple[str, str]]:
+        return dict(self.EXPRESSIONS)
+
+    def apply_motion_catalog(self, motion_catalog: dict[str, dict[str, Any]] | None) -> bool:
+        filtered = _filter_motion_table(type(self).EXPRESSIONS, motion_catalog, True)
+        if not filtered:
+            return False
+        self.EXPRESSIONS = filtered
+        return True
+
+    def play_motion(
+        self,
+        name: str,
+        action_id: str,
+        *,
+        tool_name: str | None = None,
+        follow_up: list[tuple[str, dict]] | None = None,
+    ) -> dict:
+        if name not in self.EXPRESSIONS:
+            raise ValueError("expression.play requires one of the declared expression names")
+        legacy_action, _motion_name = self.EXPRESSIONS[name]
+        return self.audio.queue_action(
+            "play_action",
+            {"action": legacy_action},
+            action_id,
+            tool_name or self.PREFIX,
+            follow_up=follow_up,
+        )
 
     def get_tool(self):
         actions = {
@@ -2221,11 +2379,8 @@ class ExpressionPlugin:
             return self.start()
         if action == "play":
             name = str(args.get("name", "")).strip().lower()
-            if name not in self.EXPRESSIONS:
-                raise ValueError("expression.play requires one of the declared expression names")
-            legacy_action, _motion_name = self.EXPRESSIONS[name]
             action_id = str(args.get("action_id") or uuid.uuid4())[:128]
-            return self.audio.queue_action("play_action", {"action": legacy_action}, action_id, "expression")
+            return self.play_motion(name, action_id)
         if action in ("interrupt", "stop"):
             return self.stop()
         if action == "info":
@@ -2234,21 +2389,25 @@ class ExpressionPlugin:
 
 
 class FacePlayPlugin:
-    """State-linked bionic facial expression card (`face_play`) with `x-hooks` arbitration.
+    """State-linked dialogue choreography card (`face_play`) combining face + head cues.
 
-    Mirrors AgiBot A3's `face_play` contract (`list`, `play`, `cancel`, `info`,
-    and hidden `effect` bindings under `x-hooks`), adapted for U1 Pro's 25-DOF
-    physical facial servos and shared `u1_action` motion queue.
+    Delegates raw facial and head motion catalogs/playback to `ExpressionPlugin`
+    and `HeadPlugin` (no duplicated static motion tables), adding:
+    - `x-hooks` dialogue-stage choreography (`tilt` → `thinking` → `happy` +
+      mid-speech rhythmic keepalive beats → `nod` / `shake`);
+    - multi-step face + head mood combos (`welcome`, `agree`, `cheerful`,
+      `amazed`, `apologize`, `puzzled`, `inspired`, `farewell`) under one ACP id;
+    - Canvas `configSchema` controls with sibling-safe arbitration on `u1_action`.
     """
 
     PREFIX = "face_play"
     HOOK_TITLES = {
-        "on_kws_wakeup": ("唤醒表情", "触发唤醒词时自动播放的表情（off 为不触发）"),
-        "on_hearing": ("聆听表情", "检测到用户开口说话时自动播放的表情（思考/说话期间自动抑制）"),
-        "on_thinking": ("思考表情", "Agent 开始思考回合时自动播放的表情"),
-        "on_speaking": ("说话表情", "语音播报开始时自动播放的表情（配合感知 TTS → speaker 边说边动）"),
-        "on_error": ("异常表情", "Agent 请求异常或报错播报时自动播放的表情"),
-        "on_idle": ("收尾空闲表情", "播报或回合结束时自动播放的自然收尾表情"),
+        "on_kws_wakeup": ("唤醒神态", "触发唤醒词时自动播放的表情或头部动作（off 为不触发）"),
+        "on_hearing": ("聆听神态", "检测到用户开口说话时自动触发的神态（默认歪头 tilt，思考/说话期间自动抑制）"),
+        "on_thinking": ("思考神态", "Agent 开始思考回合时自动触发的神态（默认思考 thinking）"),
+        "on_speaking": ("说话神态", "语音播报开始时自动触发的神态（默认开心 happy，长句可自动续播）"),
+        "on_error": ("异常神态", "Agent 请求异常或报错播报时自动触发的神态（默认摇头 shake）"),
+        "on_idle": ("收尾神态", "长句播报或无语音回合结束时自动触发的收尾动作（默认开心 happy）"),
     }
 
     def __init__(
@@ -2258,25 +2417,25 @@ class FacePlayPlugin:
         motion_catalog: dict[str, dict[str, Any]] | None = None,
         catalog_available: bool = False,
         *,
+        expression_plugin: ExpressionPlugin | None = None,
+        head_plugin: HeadPlugin | None = None,
         clock=time.monotonic,
         schedule=None,
         catalog_loader=None,
-        catalog_retry_sec: float = 5.0,
     ):
         self.audio = audio
+        self._expression = expression_plugin or ExpressionPlugin(
+            audio, motion_catalog, catalog_available
+        )
+        self._head = head_plugin or HeadPlugin(
+            audio, motion_catalog, catalog_available
+        )
         self._raw_plugin_config = dict(plugin_config) if isinstance(plugin_config, dict) else None
         self._catalog_lock = threading.Lock()
         self._catalog_stop = threading.Event()
         self._catalog_thread: threading.Thread | None = None
-        self._catalog_retry_sec = max(0.05, float(catalog_retry_sec))
         self._catalog_loader = catalog_loader
-        self.expressions = dict(ExpressionPlugin.EXPRESSIONS)
-        if catalog_available:
-            self.expressions = {
-                name: value
-                for name, value in self.expressions.items()
-                if motion_catalog and value[0] in motion_catalog
-            }
+        self._catalog_fail_count = 0
         self._catalog_loaded = bool(self.expressions) or not catalog_available
         self._catalog_version = 0
         self._cached_tool: dict | None = None
@@ -2290,23 +2449,32 @@ class FacePlayPlugin:
         )
         self.audio.add_completion_listener(self._on_playback_complete)
 
+    @property
+    def expressions(self) -> dict[str, tuple[str, str]]:
+        """Combined live catalog delegated from `ExpressionPlugin` and `HeadPlugin`."""
+        return {
+            **self._expression.available_motions(),
+            **self._head.available_motions(),
+        }
+
     def _on_playback_complete(self, active: dict, success: bool, _data: dict) -> None:
         if active.get("tool_name") == self.PREFIX:
-            self.arbiter.on_playback_finished(active.get("vendor_uuid"), success)
+            self.arbiter.on_playback_finished(
+                active.get("vendor_uuid"),
+                success,
+                action_id=active.get("action_id"),
+            )
 
     def _apply_motion_catalog(self, catalog: dict[str, dict[str, Any]] | None) -> bool:
         if not isinstance(catalog, dict) or not catalog:
             return False
-        filtered = {
-            name: value
-            for name, value in ExpressionPlugin.EXPRESSIONS.items()
-            if value[0] in catalog
-        }
-        if not filtered:
+        expr_ok = self._expression.apply_motion_catalog(catalog)
+        head_ok = self._head.apply_motion_catalog(catalog)
+        if not (expr_ok or head_ok):
             return False
-        self.arbiter.set_available(filtered, initial_config=self._raw_plugin_config)
+        combined = self.expressions
+        self.arbiter.set_available(combined, initial_config=self._raw_plugin_config)
         with self._catalog_lock:
-            self.expressions = filtered
             self._catalog_loaded = True
             self._catalog_version += 1
             self._cached_tool = None
@@ -2318,9 +2486,18 @@ class FacePlayPlugin:
         try:
             catalog = self._catalog_loader()
         except Exception as exc:
-            print(f"[face_play] motion catalog refresh failed: {str(exc)[:160]}", flush=True)
+            self._catalog_fail_count += 1
+            if self._catalog_fail_count == 1 or self._catalog_fail_count % 12 == 0:
+                print(
+                    f"[face_play] motion catalog refresh attempt {self._catalog_fail_count} failed: "
+                    f"{str(exc)[:160]}",
+                    flush=True,
+                )
             return False
-        return self._apply_motion_catalog(catalog)
+        if self._apply_motion_catalog(catalog):
+            self._catalog_fail_count = 0
+            return True
+        return False
 
     def _start_catalog_refresh(self) -> None:
         with self._catalog_lock:
@@ -2334,7 +2511,7 @@ class FacePlayPlugin:
                 while not self._catalog_stop.is_set():
                     if self._ensure_catalog_loaded():
                         return
-                    self._catalog_stop.wait(self._catalog_retry_sec)
+                    self._catalog_stop.wait(CATALOG_RETRY_SEC)
 
             thread = threading.Thread(target=_loop, daemon=True, name="u1-face-catalog")
             self._catalog_thread = thread
@@ -2367,15 +2544,31 @@ class FacePlayPlugin:
                 "auto_enabled": {
                     "type": "boolean",
                     "title": "启用对话状态自动联动",
-                    "description": "开启智能控制后，随思考、说话、收尾与异常状态自动触发预设表情。",
+                    "description": "开启智能控制后，随聆听、思考、说话、收尾与异常状态自动触发面部与头部神态。",
                     "default": defaults["auto_enabled"],
                     "scope": "shared",
                 },
+                "speaking_keepalive": {
+                    "type": "boolean",
+                    "title": "长句播报中段自动续播",
+                    "description": "语音播报时间较长时，在首段表情结束后自动衔接点头/微笑等节律动作，避免后半段僵住。",
+                    "default": defaults["speaking_keepalive"],
+                    "scope": "shared",
+                },
                 **hook_props,
+                "speaking_beat_pause_sec": {
+                    "type": "number",
+                    "title": "长句续播停顿间隔（秒）",
+                    "description": "长句播报期间相邻两段神态动作之间的自然停顿。",
+                    "minimum": 0.3,
+                    "maximum": 10.0,
+                    "default": defaults["speaking_beat_pause_sec"],
+                    "scope": "shared",
+                },
                 "cooldown_sec": {
                     "type": "number",
                     "title": "同状态冷却时间（秒）",
-                    "description": "防止实体面部舵机短时间重复触发。",
+                    "description": "防止实体面部与头部舵机短时间重复触发。",
                     "minimum": 0.5,
                     "maximum": 30.0,
                     "default": defaults["cooldown_sec"],
@@ -2383,8 +2576,8 @@ class FacePlayPlugin:
                 },
                 "manual_hold_sec": {
                     "type": "number",
-                    "title": "手动表情优先保持（秒）",
-                    "description": "手动调用表情或头部动作后，自动状态表情让路的时长（原生 TTS 播报期间会自动让路，播完即恢复）。",
+                    "title": "手动神态优先保持（秒）",
+                    "description": "手动调用神态组合、表情或头部动作后，自动状态神态让路的时长（原生 TTS 播报期间自动让路，播完即恢复）。",
                     "minimum": 0.0,
                     "maximum": 120.0,
                     "default": defaults["manual_hold_sec"],
@@ -2399,30 +2592,40 @@ class FacePlayPlugin:
         defaults: dict[str, Any],
     ) -> dict:
         emotion_guide = u1_face_play.build_emotion_prompt_guide(expressions)
+        combos = u1_face_play.available_mood_combos(expressions)
         play_desc = (
-            "主动播放指定的仿生面部表情（与感知 tts 的 mouth 通道独立，可在 tts.speak 前或同轮调用，实现边做表情边说话）。"
-            "触发后在保护窗口内自动覆盖默认微表情，完成后经 ACP 回报；平淡事实性问答无需调用，每轮最多调用一次。"
+            "主动演出「面部表情 + 头部动作」组合神态或单个表情（与感知 tts 的 mouth 通道独立，可在 tts.speak 前或同轮并行调用，实现边说话边做醒目神态）。"
+            "每次回复都建议按语境挑一个贴合的组合神态（打招呼用 welcome、解答/讲解用 inspired、赞同用 agree、幽默/夸赞用 cheerful、惊叹用 amazed、抱歉/安慰用 apologize、追问用 puzzled、道别用 farewell）；每轮最多调用一次。"
         )
         if emotion_guide:
             play_desc = f"{play_desc} {emotion_guide}"
         actions = {
-            "start": ([], "启用 U1 Pro 表情播放与对话状态自动联动卡片（启动本身不触发舵机动作）。"),
-            "list": ([], "列出固件可用预设表情（名称、动作 ID、中文说明与推荐情绪场景）及当前状态联动配置。"),
+            "start": ([], "启用 U1 Pro 对话神态编排与情绪演出卡片（启动本身不触发舵机动作）。"),
+            "list": ([], "列出可用的面部+头部组合神态、固件预设表情/头部动作及当前联动配置。"),
             "play": (["name"], play_desc),
-            "cancel": ([], "打断本卡片当前正在播放的表情（不会干扰其他卡片正在执行的 tts 或 head 动作）。"),
-            "interrupt": ([], "立即打断本卡片当前正在播放的表情。"),
-            "stop": ([], "停止本卡片及对话状态自动表情联动；若本卡片有动作正在播放则一并打断。"),
-            "info": ([], "查询卡片启用状态、当前动作队列及状态表情仲裁统计。"),
+            "cancel": ([], "打断本卡片当前正在播放的神态演出（不会干扰其他卡片正在执行的 tts 或 head 动作）。"),
+            "interrupt": ([], "立即打断本卡片当前正在播放的神态演出。"),
+            "stop": ([], "停止本卡片及对话状态自动神态联动；若本卡片有动作正在播放则一并打断。"),
+            "info": ([], "查询卡片启用状态、当前动作队列及神态仲裁统计。"),
         }
         name_prop: dict[str, Any] = {
             "type": "string",
             "description": (
-                "预设表情名称（优先传英文标准名，也兼容中文标签或常见情绪词如 欢迎/抱歉/惊讶/happy/laugh/surprised/got_it/sad/shy）。"
+                "神态组合名（优先推荐 welcome/agree/inspired/cheerful/amazed/apologize/puzzled/farewell）"
+                "或单个表情/头部动作名（兼容中文如 欢迎/赞同/抱歉/疑惑/开心/大笑/惊讶/点头/歪头）。"
             ),
         }
-        if expressions:
-            name_prop["enum"] = sorted(expressions)
+        combo_keys = list(combos)
+        motion_keys = sorted(expressions)
+        if combo_keys or motion_keys:
+            name_prop["enum"] = combo_keys + motion_keys
             name_prop["oneOf"] = [
+                {
+                    "const": key,
+                    "title": f"{combos[key][1]} ({key}: {'+'.join(combos[key][0])})",
+                }
+                for key in combo_keys
+            ] + [
                 {
                     "const": key,
                     "title": (
@@ -2431,7 +2634,7 @@ class FacePlayPlugin:
                         else f"{expressions[key][1]} ({key})"
                     ),
                 }
-                for key in sorted(expressions)
+                for key in motion_keys
             ]
         schema = action_schema(actions, {
             "name": name_prop,
@@ -2446,9 +2649,9 @@ class FacePlayPlugin:
             for hook in u1_face_play.HOOKS
         }
         tool_desc = (
-            "U1 Pro 仿生面部表情播放与对话状态自动联动：x-hooks 仅在思考/说话/空闲/异常时提供基础微表情；"
-            "当回复带有明显情绪（如欢迎、赞美、幽默、惊讶、抱歉、安慰、灵机一动、害羞、晚安）时，"
-            "应主动在说话前或与 tts.speak 同轮调用 play 展示强情绪表情（手动表情、头部动作与原生 TTS 优先）。"
+            "U1 Pro 对话神态编排与情绪演出（面部表情 + 头部动作联动）：x-hooks 在聆听(歪头)/思考/说话(开心+长句自动续播点头微笑)/异常(摇头)/收尾(点头)自动驱动基础神态；"
+            "对话回复时建议主动与感知 tts.speak 同轮调用 play 演出更醒目的面部+头部组合神态"
+            "（welcome/agree/inspired/cheerful/amazed/apologize/puzzled/farewell）。"
         )
         definition = tool(
             self.PREFIX,
@@ -2503,6 +2706,33 @@ class FacePlayPlugin:
             for key in sorted(expressions)
         ]
 
+    def _list_combos(self) -> list[dict[str, Any]]:
+        combos = u1_face_play.available_mood_combos(self.expressions)
+        return [
+            {
+                "name": key,
+                "steps": list(steps),
+                "description": desc,
+            }
+            for key, (steps, desc) in combos.items()
+        ]
+
+    def _delegate_play_step(
+        self,
+        motion_key: str,
+        action_id: str,
+        follow_up: list[tuple[str, dict]] | None = None,
+    ) -> dict:
+        if motion_key in self._expression.available_motions():
+            return self._expression.play_motion(
+                motion_key, action_id, tool_name=self.PREFIX, follow_up=follow_up
+            )
+        if motion_key in self._head.available_motions():
+            return self._head.play_motion(
+                motion_key, action_id, tool_name=self.PREFIX, follow_up=follow_up
+            )
+        raise ValueError("face_play.play requires one of the declared expression or mood names")
+
     def dispatch(self, action, args):
         if action == "start":
             self.arbiter.set_canvas_active(True, args.get("instance_id"))
@@ -2546,6 +2776,7 @@ class FacePlayPlugin:
             expressions = self.expressions
             return {
                 "state": "ready" if info["canvas_active"] else "idle",
+                "combos": self._list_combos(),
                 "expressions": self._list_expressions(),
                 "prompt_guide": u1_face_play.build_emotion_prompt_guide(expressions),
                 "config": info["config"],
@@ -2553,13 +2784,15 @@ class FacePlayPlugin:
         if action == "play":
             expressions = self.expressions
             raw_name = args.get("name") or args.get("expression") or args.get("emotion") or ""
-            name = u1_face_play.resolve_expression_name(raw_name, expressions)
-            if name is None:
-                raise ValueError("face_play.play requires one of the declared expression names")
-            legacy_action, motion_name = expressions[name]
+            resolved = u1_face_play.resolve_play_steps(raw_name, expressions)
+            if resolved is None:
+                raise ValueError("face_play.play requires one of the declared expression or mood names")
+            resolved_name, steps, desc = resolved
+            first_key, first_id, first_label = steps[0]
+            follow_up = [("play_action", {"action": motion_id}) for _k, motion_id, _lbl in steps[1:]]
             action_id = str(args.get("action_id") or uuid.uuid4())[:128]
             self.arbiter.prepare_manual_play()
-            queued = self.audio.queue_action("play_action", {"action": legacy_action}, action_id, self.PREFIX)
+            queued = self._delegate_play_step(first_key, action_id, follow_up=follow_up or None)
             if queued.get("state") == "queued":
                 returned_uuid = _vendor_action_uuid(queued.get("request") or {})
                 active = self.audio.active_snapshot()
@@ -2568,12 +2801,13 @@ class FacePlayPlugin:
                     if active and active.get("action_id") == action_id
                     else returned_uuid
                 )
-                self.arbiter.note_manual_play(name, vendor_uuid)
+                self.arbiter.note_manual_play(resolved_name, vendor_uuid, action_id=action_id)
                 return {
                     **queued,
-                    "expression": name,
-                    "motion_id": legacy_action,
-                    "label": motion_name,
+                    "expression": resolved_name,
+                    "motion_id": first_id,
+                    "label": desc if len(steps) > 1 else first_label,
+                    "steps": [step_key for step_key, _mid, _lbl in steps],
                 }
             return queued
         if action == "effect":
@@ -2710,9 +2944,38 @@ class HeadPlugin:
                  catalog_available: bool = False):
         self.audio = audio
         self.running = False
-        if catalog_available:
-            self.HEAD_ACTIONS = {name: value for name, value in self.HEAD_ACTIONS.items()
-                                 if motion_catalog and value[0] in motion_catalog}
+        self.HEAD_ACTIONS = _filter_motion_table(
+            type(self).HEAD_ACTIONS, motion_catalog, catalog_available
+        )
+
+    def available_motions(self) -> dict[str, tuple[str, str]]:
+        return dict(self.HEAD_ACTIONS)
+
+    def apply_motion_catalog(self, motion_catalog: dict[str, dict[str, Any]] | None) -> bool:
+        filtered = _filter_motion_table(type(self).HEAD_ACTIONS, motion_catalog, True)
+        if not filtered:
+            return False
+        self.HEAD_ACTIONS = filtered
+        return True
+
+    def play_motion(
+        self,
+        name: str,
+        action_id: str,
+        *,
+        tool_name: str | None = None,
+        follow_up: list[tuple[str, dict]] | None = None,
+    ) -> dict:
+        if name not in self.HEAD_ACTIONS:
+            raise ValueError("head.play requires one of the declared head motion names")
+        legacy_action, _motion_name = self.HEAD_ACTIONS[name]
+        return self.audio.queue_action(
+            "play_action",
+            {"action": legacy_action},
+            action_id,
+            tool_name or self.PREFIX,
+            follow_up=follow_up,
+        )
 
     def get_tool(self):
         actions = {
@@ -2746,11 +3009,8 @@ class HeadPlugin:
             return self.start()
         if action == "play":
             name = str(args.get("name", "")).strip().lower()
-            if name not in self.HEAD_ACTIONS:
-                raise ValueError("head.play requires one of the declared head motion names")
-            legacy_action, _motion_name = self.HEAD_ACTIONS[name]
             action_id = str(args.get("action_id") or uuid.uuid4())[:128]
-            return self.audio.queue_action("play_action", {"action": legacy_action}, action_id, "head")
+            return self.play_motion(name, action_id)
         if action in ("interrupt", "stop"):
             return self.stop()
         if action == "info":
@@ -2811,17 +3071,21 @@ def build_plugins(config: dict, namespace: str, ros) -> list:
     catalog_available = hasattr(nodes, "motion_catalog")
     camera_left = EyeCameraPlugin(nodes, "left")
     camera_right = EyeCameraPlugin(nodes, "right")
+    expression_plugin = ExpressionPlugin(audio, motion_catalog, catalog_available)
+    head_plugin = HeadPlugin(audio, motion_catalog, catalog_available)
     face_play_cfg = (config.get("plugins") or {}).get("face_play") if isinstance(config, dict) else None
     plugins = [_LifecyclePlugin(nodes), MicPlugin(nodes), SpeakerPlugin(nodes), audio,
-               ExpressionPlugin(audio, motion_catalog, catalog_available),
+               expression_plugin,
                FacePlayPlugin(
                    audio,
                    face_play_cfg,
                    motion_catalog,
                    catalog_available,
+                   expression_plugin=expression_plugin,
+                   head_plugin=head_plugin,
                    catalog_loader=nodes.motion_catalog if catalog_available else None,
                ),
-               HeadPlugin(audio, motion_catalog, catalog_available),
+               head_plugin,
                SystemControlsPlugin(nodes),
                camera_left, camera_right]
     return plugins
