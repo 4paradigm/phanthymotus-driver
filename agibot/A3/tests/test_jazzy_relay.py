@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -65,6 +66,24 @@ class JazzyRelayPreflightTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text())[1:], ["map", 17, 4, 2, 3, 0, 0, 0, 1, "base", 0.8])
             self.assertEqual(os.environ["ROS_DOMAIN_ID"], "232")
             self.assertEqual(os.environ["ROS_DISCOVERY_SERVER"], "host:11811")
+
+    def test_depth_relay_outputs_little_endian_and_ignores_row_padding(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        msg = SimpleNamespace(
+            width=2, height=2, step=6, encoding="16UC1", is_bigendian=True,
+            data=bytes.fromhex("00000123 ffff 04560789 ffff"), header=object(),
+        )
+        with patch.dict(sys.modules, {"sensor_msgs.msg": SimpleNamespace(CompressedImage=SimpleNamespace)}):
+            with patch.object(jazzy_relay, "_record_source_size") as record:
+                out = jazzy_relay._encode_image(msg, "chest_front_d457_depth")
+            record.assert_called_once_with("chest_front_d457_depth", 2, 2)
+
+        depth = np.frombuffer(zlib.decompress(out.data), dtype="<u2").reshape(480, 640)
+        np.testing.assert_array_equal(depth[::240, ::320], [[0, 0x123], [0x456, 0x789]])
+        self.assertIs(out.header, msg.header)
 
     def test_image_dependencies_are_imported_and_reported(self):
         calls = []

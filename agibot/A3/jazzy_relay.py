@@ -17,7 +17,11 @@ import signal
 import struct
 import threading
 import time
-import zlib
+
+try:
+    from .depth_image import compress_depth
+except ImportError:  # The host launcher runs this script from /tmp.
+    from depth_image import compress_depth
 
 try:
     from common import logsafe
@@ -329,15 +333,13 @@ def _encode_image(msg, key, profile=None, *, preview=None):
     profile = profile or {}
     out = CompressedImage()
     if key.endswith("_depth"):
-        import numpy as np
-        width, height = int(msg.width), int(msg.height)
-        step = int(msg.step or width * 2)
-        raw = np.frombuffer(bytes(msg.data), dtype=np.uint8)
-        depth = raw[:step * height].reshape(height, step)[:, :width * 2].reshape(height, width, 2)
-        _record_source_size(key, width, height)
-        depth = _depth_to_contract(depth.view(np.uint16).reshape(height, width))
+        try:
+            data = compress_depth(msg, _depth_to_contract)
+        except (ValueError, TypeError, AttributeError):
+            return None
+        _record_source_size(key, int(msg.width), int(msg.height))
         out.format = "16UC1; compressedDepth zlib"
-        out.data = list(zlib.compress(np.ascontiguousarray(depth).tobytes(), 1))
+        out.data = data
     else:
         import cv2
         import numpy as np

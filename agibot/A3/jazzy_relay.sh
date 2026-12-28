@@ -13,7 +13,8 @@ start)
   if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null \
       && grep -q "Jazzy input ready" "$ROOT/relay.log" 2>/dev/null \
       && cmp -s "$SOURCE" "$HOST_SOURCE" \
-      && cmp -s /work/agibot/A3/spatial_cloud.py /proc/1/root/tmp/spatial_cloud.py; then exit 0; fi
+      && cmp -s /work/agibot/A3/spatial_cloud.py /proc/1/root/tmp/spatial_cloud.py \
+      && cmp -s /work/agibot/A3/depth_image.py /proc/1/root/tmp/depth_image.py; then exit 0; fi
   if [[ -f "$CHILD_PIDFILE" ]]; then kill "$(cat "$CHILD_PIDFILE")" 2>/dev/null || true; fi
   if [[ -f "$PIDFILE" ]]; then kill "$(cat "$PIDFILE")" 2>/dev/null || true; fi
   rm -f "$PIDFILE" "$CHILD_PIDFILE"
@@ -29,6 +30,7 @@ start)
   # /tmp path are visible.  PID/network namespaces are still entered for DDS.
   cp "$SOURCE" "$HOST_SOURCE"
   cp /work/agibot/A3/spatial_cloud.py /proc/1/root/tmp/spatial_cloud.py
+  cp /work/agibot/A3/depth_image.py /proc/1/root/tmp/depth_image.py
   # The relay runs with the host Python, outside /work. Ship the same atomic,
   # control-character-safe log writer as a single module beside the entrypoint.
   cp /work/common/logsafe.py "$HOST_LOGSAFE"
