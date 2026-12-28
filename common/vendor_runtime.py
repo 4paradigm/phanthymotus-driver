@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import ipaddress
 import json
 import os
 import re
@@ -254,7 +255,25 @@ class DriverBundle:
                       flush=True)
 
 
-def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, driver_id: str):
+def make_handler(
+    bundle_getter: Callable[[], DriverBundle],
+    server_name: str,
+    driver_id: str,
+    *,
+    local_only_tools: tuple[str, ...] = (),
+    upload_max_bytes: int | None = None,
+    block_browser: bool = False,
+):
+    """MCP handler. `block_browser=True` answers any request carrying an `Origin`
+    header with 403 and never sends CORS headers: Agent Core calls drivers
+    server-to-server, so only a web page would send one, and a loopback driver
+    that moves a robot must not be reachable from a page (simple-request CSRF).
+    """
+    cors = {} if block_browser else {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Accept",
+    }
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             msg = fmt % args
@@ -270,26 +289,42 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
+            for key, value in cors.items():
+                self.send_header(key, value)
             self.end_headers()
             self.wfile.write(body)
 
+        def refuse_browser(self) -> bool:
+            if block_browser and self.headers.get("Origin"):
+                self.send_json(403, {"error": "cross-origin browser requests are forbidden"})
+                return True
+            return False
+
         def do_GET(self):
+            if self.refuse_browser():
+                return
             if self.path == "/health":
                 self.send_json(200, {"state": "running", "driver": driver_id})
             else:
                 self.send_json(404, {"error": "not found"})
 
         def do_OPTIONS(self):
+            if block_browser:
+                self.send_json(405, {"error": "method not allowed"})
+                return
             self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
+            for key, value in cors.items():
+                self.send_header(key, value)
             self.end_headers()
 
         def do_POST(self):
+            if self.refuse_browser():
+                return
+            if upload_max_bytes is not None:
+                from common import file_intake
+
+                if file_intake.serve_upload(self, max_bytes=upload_max_bytes):
+                    return
             if self.path != "/mcp":
                 self.send_json(404, {"error": "not found"})
                 return
@@ -322,6 +357,12 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                     ok({"tools": bundle.get_all_tools()})
                 elif method == "tools/call":
                     name = params.get("name", "")
+                    if name in local_only_tools and (
+                        "Origin" in self.headers
+                        or not ipaddress.ip_address(self.client_address[0]).is_loopback
+                    ):
+                        error(-32600, f"{name} requires loopback without Origin")
+                        return
                     result = bundle.dispatch(name, params.get("arguments") or {})
                     # A card may mark a string in its result to say "tell me
                     # when this reply is out" (an admitted recording holds its
@@ -357,7 +398,11 @@ def start_registration(
     config: dict,
     driver_id: str,
     advertise_host: str = "localhost",
+    *,
+    refresh_event: threading.Event | None = None,
+    min_refresh_interval_s: float = 5.0,
 ) -> None:
+    """Register periodically, with optional coalesced early heartbeats between successful attempts."""
     import ssl
     import time
     import urllib.request
@@ -374,14 +419,19 @@ def start_registration(
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
 
+    wake = refresh_event if refresh_event is not None else threading.Event()
+    min_interval = max(0.0, float(min_refresh_interval_s))
+
     def loop():
         announced = False
         failures = 0
         while True:
             try:
+                wake.clear()
                 request = urllib.request.Request(f"{url}/api/mcp", data=payload, headers={"Content-Type": "application/json"}, method="POST")
                 with urllib.request.urlopen(request, timeout=3, context=context):
                     pass
+                last_ok = time.monotonic()
                 if not announced:
                     print(
                         f"[register] registered {config.get('name', driver_id)} "
@@ -390,7 +440,10 @@ def start_registration(
                     )
                     announced = True
                 failures = 0
-                time.sleep(30)
+                if wake.wait(30) and min_interval > 0:
+                    remaining = min_interval - (time.monotonic() - last_ok)
+                    if remaining > 0:
+                        time.sleep(remaining)
             except Exception as exc:
                 failures += 1
                 if failures == 1 or failures % 12 == 0:
@@ -416,6 +469,8 @@ def run_driver(
     *,
     listen_host: str = "",
     config: dict | None = None,
+    registration_refresh: threading.Event | None = None,
+    block_browser: bool = False,
 ) -> None:
     # Every driver routed through this helper gets the atomic line writer, so a
     # noisy plugin cannot tear a Docker log record. Idempotent if main.py already
@@ -446,7 +501,7 @@ def run_driver(
             raise DriverStopping("Driver is stopping")
         return bundle
 
-    server = ThreadingHTTPServer((listen_host, port), make_handler(active_bundle, server_name, driver_id))
+    server = ThreadingHTTPServer((listen_host, port), make_handler(active_bundle, server_name, driver_id, block_browser=block_browser))
 
     def shutdown(signum=None, _frame=None):
         # One-shot gate. A second signal can interrupt the first handler on the main thread.
@@ -461,7 +516,7 @@ def run_driver(
     signal.signal(signal.SIGINT, shutdown)
     try:
         # Agent Core can probe MCP as soon as it receives the registration.
-        start_registration(port, config, driver_id)
+        start_registration(port, config, driver_id, refresh_event=registration_refresh)
         server.serve_forever()
     finally:
         shutdown()

@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from rokae.helios.inex_sdk_rpc import InexRpcError, InexSdkRpc, MotionReply, decode_arm_plan_feedback
+from rokae.helios.inex_sdk_rpc import InexRpcError, InexSdkRpc, MotionReply, decode_plan_feedback
 from rokae.helios.inex_sdk_worker import serve
 
 
@@ -56,12 +56,12 @@ def test_native_plan_status_distinguishes_arms_without_using_global_for_arm_stat
         return struct.pack("<6I2d", id_, 3, state, 0, 0, total, 0.0, 0.0)
 
     raw = struct.pack("<QI4x", 42, 1) + part(0, 0, 0) + part(3, 0, 0) + part(1, 2, 1) + part(2, 0, 0)
-    left = decode_arm_plan_feedback(raw, "left")
-    right = decode_arm_plan_feedback(raw, "right")
+    left = decode_plan_feedback(raw, "left")
+    right = decode_plan_feedback(raw, "right")
     assert (left.sequence, left.planner_state, left.waypoint_total) == (42, 2, 1)
     assert (right.global_active, right.planner_state, right.waypoint_total) == (1, 0, 0)
     with pytest.raises(InexRpcError, match="expected 176 bytes"):
-        decode_arm_plan_feedback(raw[:-1], "right")
+        decode_plan_feedback(raw[:-1], "right")
 
 
 def test_native_commands_only_address_requested_arm_and_do_not_loop():

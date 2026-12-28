@@ -1,0 +1,41 @@
+x-humanoid-omni:
+  image: __IMAGE__
+  container_name: embodied-x-humanoid-omni
+  network_mode: host
+  # No privileged / ipc: host / pid: host / /dev. The extra rights below all serve
+  # host_services.py, which starts and watches Omni's host units (README "Host services"):
+  # - system D-Bus socket: talk to systemd (StartUnit / ResetFailedUnit on three
+  #   allowlisted units; never StopUnit / RestartUnit). Equivalent to host-root systemd
+  #   access — MCP is loopback-only for that reason.
+  # - apparmor:unconfined: docker-default blocks D-Bus on Ubuntu 24.04.
+  # - /dev/shm + CHOWN/FOWNER: let rl_control (nvidia) open body_control's root FastDDS
+  #   SHM files (0660 to host_services.shm_group_gid).
+  # Note: dds-local.xml constrains THIS container's DDS traffic (domain 0 & 42) to
+  # loopback; host vendor units run with their own FastDDS defaults unless configured
+  # with a loopback profile on the host.
+  # With OMNI_AUTO_START_HOST_SERVICES=0 all four host-service rights can be removed.
+  cap_drop:
+    - ALL
+  cap_add:
+    - CHOWN
+    - FOWNER
+  security_opt:
+    - no-new-privileges:true
+    - apparmor:unconfined
+  volumes:
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    - /dev/shm:/dev/shm:rw
+    - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
+  environment:
+    - ROS_DOMAIN_ID=42
+    - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
+    - OMNI_AUTO_START_HOST_SERVICES=${OMNI_AUTO_START_HOST_SERVICES:-1}
+    - PYTHONUNBUFFERED=1
+    - RCUTILS_COLORIZED_OUTPUT=0
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+  restart: always

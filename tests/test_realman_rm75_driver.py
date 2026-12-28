@@ -61,7 +61,8 @@ class RealManRM75ImageContractTests(unittest.TestCase):
                    for source in line.split()[1:-1]]
         copied = {path.name for pattern in sources for path in DRIVER.glob(pattern)}
         required = {"config.yaml", "driver.yaml", "main.py", "device.py", "hardware.py", "servo.py",
-                    "camera.py", "realsense.py", "vision_capture.py", "rm75_weigh.py", "wrist_scale.py", "numeric.py"}
+                    "camera.py", "realsense.py", "vision_capture.py", "rm75_weigh.py", "wrist_scale.py", "numeric.py",
+                    "teaching.py", "trajectory.py"}
         self.assertEqual(copied, required)
         camera = (DRIVER / "camera.py").read_text()
         self.assertNotIn("v4l2-ctl", camera)
@@ -123,6 +124,7 @@ class RealManRM75ImageContractTests(unittest.TestCase):
         from servo import RM75ServoPlugin
         from pick_place import PickPlacePlugin
         from rm75_weigh import WeighPlugin
+        from teaching import TeachPlugin
 
         calls = []
 
@@ -138,7 +140,7 @@ class RealManRM75ImageContractTests(unittest.TestCase):
             )
         self.assertEqual(
             [device.RM75SDKClient, device.RM75Plugin, device.GripperPlugin,
-             RM75ServoPlugin, device.CartesianPlugin, PickPlacePlugin, WeighPlugin, FakeCamera],
+             RM75ServoPlugin, device.CartesianPlugin, PickPlacePlugin, WeighPlugin, TeachPlugin, FakeCamera],
             [type(plugin) for plugin in enabled],
         )
         self.assertIs(enabled[0], enabled[1].client._client)
@@ -153,7 +155,7 @@ class RealManRM75ImageContractTests(unittest.TestCase):
         disabled = device.build_plugins({}, "rm75", ros2)
         self.assertEqual(
             [device.RM75SDKClient, device.RM75Plugin, device.GripperPlugin,
-             RM75ServoPlugin, device.CartesianPlugin, PickPlacePlugin, WeighPlugin],
+             RM75ServoPlugin, device.CartesianPlugin, PickPlacePlugin, WeighPlugin, TeachPlugin],
             [type(plugin) for plugin in disabled],
         )
 

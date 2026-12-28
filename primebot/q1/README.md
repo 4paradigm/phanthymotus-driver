@@ -332,6 +332,143 @@ While a motion is running, select `status` or `stop_move` on either Q1 locomotio
 
 After a successful stop, the originating card reports `cancelled` to Core using the original `action_id`. The card status becomes `stopped`. An ordinary agent-issued actuator call on the occupied base goes through the ACP barrier; use the canvas control above for an immediate operator stop.
 
+## Waist turns with `waist`
+
+Unlike `loco` and `preset_postures`, which are enabled by default, **`waist` starts
+disabled**. Turning the waist requires the undocumented upper-body mode
+`BIPED_CUSTOM_UPPER` (1014), which also drives both arms. Every frame on
+`/aima/mc/custom/joint/command` must carry commands for all ten upper-body joints.
+
+Add **PrimeBot Q1 Explorer Bundle → waist** to the panel. After each driver startup,
+the operator must select **启用腰部卡** (`start`) before running `turn`. Use `stop`
+to disable the card again. While disabled, `turn` returns “腰部卡已停用” and sends
+no commands to the robot, even with `confirm=true`.
+
+As with `preset_postures` and `action_recording`, check that the waist and both arms
+have room to move and explicitly pass `confirm=true` for every `turn`. The controls
+`center`, `stop_move`, `status`, `info`, `start` and `stop` require no confirmation.
+
+| Parameter | Range | Meaning |
+|---|---|---|
+| `yaw_deg` | −60 to 60 | Waist yaw target from upright; positive turns to the robot's left |
+| `roll_deg` | −5 to 5 | Waist roll target from upright; positive leans to the robot's left, as for yaw |
+| `hold_s` | 0 to 10 (default 1) | Hold at the target before returning; with 0 a fresh reading may show the joint still in motion because it lags 0.3–0.5 s |
+| `duration_s` | 0.5 to 10 (default 1.5) | One-way transition time; lengthened automatically so the cosine profile never exceeds 0.6 rad/s (a conservative estimate, not a measured limit) |
+
+While still in `BIPED_WALK_RUN`, the card waits up to 1 s for all ten joints on
+`/aima/hal/joint/state` to establish the start pose, then up to 1 s for the MC to subscribe
+to the command topic. As soon as it requests `BIPED_CUSTOM_UPPER`, the card streams frames
+holding that pose. The MC ignores them until it enters the mode. If entry confirmation
+times out, the card reports `error` and attempts to restore `BIPED_WALK_RUN`.
+On successful entry, it eases the waist to the target
+at 100 Hz (stiffness 20, damping 3, as in the SDK example), holds, eases back to the start
+pose and switches back to `BIPED_WALK_RUN`. Only then is the action `completed`. The result
+reports `target_yaw_deg`, `target_roll_deg`, `transition_s` and `transition_completed`.
+The last field tells you whether the command profile finished, not whether the joint
+reached the target. The card reads `measured_yaw_deg` and `measured_roll_deg` at the end
+of the hold, in degrees rounded to two decimal places. If stopped during the outward
+turn or hold, it samples both angles when it handles the stop, before returning.
+`measurement_note` then reads “停止时的实测角度，随后已回正到起始姿态”. In either case,
+if the joint state is incomplete or more than 0.3 s old, both fields are `null` and
+`measurement_note` explains why.
+
+The SDK limits are
+±90° yaw and ±15° roll; the card keeps a margin because exceeding them can trip the
+firmware's joint protection.
+
+### Holding a pose with `keep`
+
+| Parameter / action | Meaning |
+|---|---|
+| `keep` (boolean, default `false`) | On `turn`: stay at the target instead of returning; `hold_s` is ignored |
+| `turn` while held | Relative: `yaw_deg` and `roll_deg` are added to the held target. Needs `confirm=true` |
+| `center` | Ease back to the start pose and switch to `BIPED_WALK_RUN`. No confirmation |
+
+With `keep=true` the card eases to the target, settles 0.3 s and reports the `turn`
+`completed` to Agent Core with the measured angles, but stays in `BIPED_CUSTOM_UPPER`
+and keeps streaming the held pose at 100 Hz. `status` then shows `state` `held`,
+`held: true`, `target_yaw_deg`, `target_roll_deg` and the measured angles.
+The measured fields are refreshed from joint state while it is fresh and become
+unavailable when that state is older than 0.3 s.
+There is no time limit.
+
+While held, each `turn` is relative to the held target, for example +30° followed by
+`yaw_deg=10` holds 40°. A sum outside −60…60° yaw or −5…5° roll is refused with
+“累计…超出…” and nothing moves. A relative turn completes on arrival; another `turn`
+during its transition is refused with “上一条指令仍在执行”.
+
+`center` eases back to the start pose at the 0.6 rad/s cap and then switches to
+`BIPED_WALK_RUN`; it completes after the switch, with `centered: true` and the angles
+measured before the return. Without a held pose `center` sends nothing and says so.
+`stop_move`, `stop` (disabling the card), the interrupt hooks and a driver shutdown end
+a hold the same way. A relative turn still moving is then reported `cancelled`.
+
+The body stays reserved while the waist is held.
+
+| Command | Refusal |
+|---|---|
+| `loco` and `loco_relative_move` motion commands | `error` is “腰部保持中，请先用 waist 的 center 回正” alongside the current motion state |
+| `preset_postures` | `state: busy`, `accepted: false`, `execution_confirmed: false`, `message` is “腰部保持中，请先用 waist 的 center 回正” |
+| `action_recording` requests that need body control | `state: rejected`, `accepted: false`, `message` is “Body control is busy or its status is unknown. No command was sent.” |
+
+Falls, lifts, a stale MC state and mode takeovers end a hold exactly as they end a turn
+(below).
+
+The card shares the locomotion worker, so a turn is refused while `loco`,
+`loco_relative_move`, a preset or an `action_recording` session is running, and the reverse.
+Because both cards use the same worker, calling `stop_move` on `waist` also stops
+an active `loco` action, and vice versa. This shared emergency stop is intentional and
+matches the `on_interrupt_motion` and `on_interrupt_all` bindings. Calling `stop` disables
+that card and cancels the active task only if it belongs to that card.
+
+The card sets `x-is-dangerous` to `true`, declares `x-resource`
+`base`, `waist`, `arm_l` and `arm_r`, and binds `on_interrupt_motion` / `on_interrupt_all`
+to `stop_move`, which ends the turn or hold early and eases back to the starting pose
+at the 0.6 rad/s peak speed limit before leaving the mode. A stop during the return
+also uses this limit for the remaining distance, ignoring `duration_s`. A stopped
+turn reports `stopped` in `status` and `cancelled` to Agent Core.
+
+Before the card sends the `BIPED_CUSTOM_UPPER` request, `stop_move` cancels preparation
+without requesting that mode or sending any joint frames. Once the request is sent,
+`stop_move` cannot interrupt the wait for entry. The card holds the start pose while
+it waits. The confirmation loop has a 2 s timeout after the request succeeds. Service
+calls have separate timeouts (up to 1 s for discovery and 2 s for a response).
+If stopped before the waist leaves the start pose, the card skips the return motion
+and the 0.3 s settling hold and goes straight back to `BIPED_WALK_RUN` after entry.
+
+- If the robot falls, is lifted or another controller changes the mode, the card stops
+  turning the waist within 0.1 s (MC state arrives at 50 Hz). It sends at most one more
+  frame, then stops publishing and reports `error`. The upper body no longer receives
+  a command stream. The card sends no further `SetMcAction` requests. A mode switch
+  already requested may still take effect.
+- If the MC state goes stale (older than 0.1 s), the card stops publishing all waist
+  commands, including hold frames, and reports `error`. If the last sample still shows
+  `BIPED_CUSTOM_UPPER` and is at most 0.5 s old, the card requests `BIPED_WALK_RUN`
+  once on exit. It sends no hold frames while the state is stale and cannot confirm
+  the switch.
+
+To recover, use the remote control to switch to `BIPED_WALK_RUN` or the MC's damping or
+standing mode. Check that the robot is standing steadily before sending another command.
+The card does not try to take the mode back on its own.
+
+With no complete joint state, or no subscriber on the
+command topic, it sends no joint command and never leaves `BIPED_WALK_RUN`. If the driver
+shuts down mid-turn, a hard 6 s deadline covers the return at the speed cap, settling
+and the switch to `BIPED_WALK_RUN`, including all service calls. This leaves 1 s before
+the parent terminates the child at 7 s. If the MC service does not respond in time,
+the card gives up and logs a warning. The robot may still be in `BIPED_CUSTOM_UPPER`.
+Use the remote control to restore `BIPED_WALK_RUN`. On the robot, `docker stop` took
+1.67 s during a turn.
+
+Measured with the same command sequence on the Shanghai Q1 Explorer (2026-12-17, stiffness 20): commands of +5°, +20°
+and ±60° reached 3.9°, 17.7° and about ±55° from the start pose.
+Mode changes in both directions were accepted every time.
+With the card image (2026-12-18), a 5° roll to the right measured 7.5°: roll overshoots
+under gravity where yaw falls short, so the card limits roll to ±5° until a larger roll has
+been measured. The joint leans right for positive `waist_roll_joint`, so the card negates roll
+both ways.
+`/aima/hal/joint/state` arrives at about 19 Hz.
+
 ## Deployment
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
@@ -454,7 +591,7 @@ Add **PrimeBot Q1 Explorer Bundle → tts**. The card uses the Q1 vendor DDS lin
 | `speak` | `text` (1–360 characters), `interrupt` (default `false`) | firmware acceptance and an ACP action ID |
 | `interrupt` | `trace_id` from `speak` | requests a stop for that sentence |
 | `interrupt_all` | — | requests a stop for every pending sentence from this card |
-| `get_volume` / `set_volume` | `volume` 0–100 for set | firmware volume |
+| `get_volume` / `set_volume` | `volume` 0–100 for set | selected Pulse sink if configured, otherwise firmware volume |
 
 `interrupt: true` requests pre-emption of the current same-priority sentence.
 ACP waits for a trace-matched terminal event on `/interaction/tts_status`.
@@ -462,6 +599,152 @@ END reports completion. STOP reports cancellation when the card requested a
 stop or pre-emption, and completion otherwise. A stop by the vendor assistant
 can therefore be labelled completed on firmware that reports only STOP.
 ERROR, NOT_INQUE and a missing terminal event after 120 seconds report an error.
+
+## Speaker
+
+Connect `remote_mic`, `remote_audio` or a TTS provider that publishes
+`audio/pcm-16k` to `speaker`. Q1's native `tts` plays directly through the
+firmware and has no PCM output. The speaker receives ROS 2
+`audio_msgs/msg/AudioChunk` messages and
+converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback.
+
+The card has no instance settings. Connect the source and run the canvas.
+The playback endpoint must be reachable at startup (see below).
+Only `get_volume` and `set_volume` are manual controls.
+
+- `start` subscribes to the canvas-provided `input_topic`. `stop` unsubscribes,
+  discards queued audio and closes the playback connection.
+- `get_volume` reads the output volume (the highest channel on Pulse).
+  `set_volume` takes an integer from 0 to 100 and checks the readback.
+  Pulse must report the requested percentage on every channel. As on `tts`,
+  success returns `state: ready`, `ret: 0` and `volume`. Device failures return
+  `ret: 1`, `error`, `message` and `execution_uncertain`.
+- `info` reports the input topic, playback mode, sample counts, dropped samples,
+  playback errors and the negotiated Pulse buffer duration.
+
+The speaker has no `interrupt` action or barge-in hook. A barge-in event alone
+does not flush queued PCM.
+
+Native `tts.speak` takes priority over PCM. Before sending a sentence to the
+firmware, the driver interrupts TCP playback and discards queued audio. It
+waits up to 200 ms for the writer, allowing a slow connection or drain to
+finish in the background before restarting the writer. The
+subscription remains attached, `info` reports `paused` and new PCM is ignored.
+A new `start` is refused while native speech owns the output. After the last
+sentence ends, fails or is cancelled, playback resumes on fresh input unless
+`speaker.stop` was called. A rejected request releases its hold immediately.
+
+Each PCM message can contain up to 256 KiB. Larger messages count towards
+`invalid_chunks` and `dropped_input_samples`. The paced queue holds up to 200 blocks
+of 20 ms each (four seconds) plus an end marker. The DDS subscription accepts
+201 pending messages in this mode. Send PCM at playback speed. One message
+can contain multiple blocks, and BEST_EFFORT delivery can lose messages
+before the driver sees them. The sample counters cover received PCM only.
+
+The onboard `mic` card's output and `/remote_control/mic` use low-latency
+live playback automatically. All other topics use paced playback, suitable for
+files and synthesized speech. For renamed external microphones, replace
+`speaker.live_topics` in `config.yaml` with the full topic names, for example
+`["/relay/mic"]`. An empty list keeps only the onboard microphone live.
+Matching is exact. Check `info.live` after starting the card.
+
+For live input, DDS and the playback queue each
+hold up to twelve 32 ms blocks so two browser bursts can briefly overlap.
+Chunks arriving less than 16 ms apart share a schedule for up to one burst.
+A later packet starts its own schedule, even when earlier audio arrived late.
+Live Pulse playback opens before subscribing. It waits 32 ms for a full
+eight-block burst, or up to 112 ms for smaller packets. Frames older than
+80 ms are rejected when their timestamps are comparable to the host clock.
+Missing, future or more than 10 s old timestamps use local arrival time.
+The writer skips blocks more than 128 ms behind schedule on Pulse or 80 ms on TCP.
+
+The live writer can shorten a pause when speech is waiting. It keeps two
+blocks in reserve and estimates when the next browser packet is due to avoid
+creating a gap inside a word. It can also trim quiet blocks more than 64 ms
+behind schedule. Both policies only skip full blocks with a peak at or
+below 120 in signed 16-bit PCM (about -49 dBFS). This heuristic can also
+trim very quiet speech.
+
+After an overflow, the writer drains the four extra slots. While at least
+eight blocks remain, each new block replaces the quietest of the oldest
+four. Once two or fewer blocks remain, the queue accepts overlapping bursts
+again. Severe stalls can still cause lost syllables.
+
+`info` reports the input samples skipped by each policy as
+`skipped_quiet_samples` and `trimmed_samples`, separately from
+`dropped_input_samples` (overflows, late or unwritten audio). Paced playback
+bypasses both policies.
+
+Onboard, the default backend sends PCM to the vendor TCP endpoint at `127.0.0.1:6001`
+and shares the native TTS volume services on the vendor link.
+On an external Jetson Orin, playback first tries `<Q1_ROBOT_IP>:6001` over
+the direct wired interface. If that legacy TCP listener is absent, the default
+Q1 path falls back to the board's persistent PulseAudio endpoint at
+`tcp:<Q1_ROBOT_IP>:4713`, using the built-in speaker sink. This keeps the card
+pull-and-use when the board's vendor Pulse service is enabled at boot.
+A missing direct route or both unavailable audio endpoints produces a playback
+error. Set `Q1_SPEAKER_HOST` or `speaker.host` to use an explicit TCP target.
+Explicit host or port overrides never redirect to the board's Pulse fallback.
+[PrimeBot SDK audio interfaces](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/docs/zh/接口说明.md)
+
+### External Jetson and Q1 cold starts
+
+Connect the microphone to Speaker and run the canvas. No per-card settings,
+SSH keys or startup commands are needed on the Jetson once the Q1 has been
+commissioned. Pulling a Jetson image alone cannot install a service on a
+separate motion board.
+
+**Board commissioning** uses the Q1 vendor Pulse service on the private wired
+link. Install and enable
+[`deploy/motus-q1-pulse-tcp.service`](deploy/motus-q1-pulse-tcp.service) and
+[`deploy/motus-q1-pulse-tcp.sh`](deploy/motus-q1-pulse-tcp.sh) once as the Q1
+audio user. The service binds PulseAudio to `tcp:<Q1_ROBOT_IP>:4713`, waits for
+the audio session after boot, and restores the listener after a Pulse restart.
+For a standard board deployment, run the following as that audio user from the
+checked-out repository, then enable user lingering for the audio user.
+
+```bash
+install -Dm600 primebot/q1/deploy/motus-q1-pulse-tcp.service \
+  "$HOME/.config/systemd/user/motus-q1-pulse-tcp.service"
+install -Dm700 primebot/q1/deploy/motus-q1-pulse-tcp.sh \
+  "$HOME/.local/lib/motus-q1-pulse-tcp"
+systemctl --user daemon-reload
+systemctl --user enable --now motus-q1-pulse-tcp.service
+loginctl enable-linger "$(id -un)"
+```
+
+The same two files are copied to `/deploy/` in the driver image for a standard
+deployment pipeline.
+Raw PCM has no authentication, so keep the link private. No per-card settings,
+SSH keys or startup commands are required on the Jetson.
+
+The driver first tries the legacy `<Q1_ROBOT_IP>:6001` PCM listener. If it is
+absent on the default direct Q1 link, it automatically uses the persistent
+Pulse endpoint at `tcp:<Q1_ROBOT_IP>:4713` and the built-in speaker sink.
+It retries startup for at most two seconds, before subscribing to the source.
+A longer outage returns an error so the canvas can roll back. During playback,
+the writer reconnects on fresh input after a disconnect. Audio sent during an
+outage can be lost. No SSH client or private key is required by the driver.
+
+For diagnosis on the board, check `systemctl --user status motus-q1-pulse-tcp`,
+`pactl --server=tcp:<Q1_ROBOT_IP>:4713 info` and `ss -ltn 'sport = :4713'`.
+Explicit `speaker.host` or `speaker.port` overrides do not use this fallback.
+
+A sink selects Pulse playback. Set it through `Q1_PULSE_PLAYBACK_SINK` or
+`speaker.pulse_sink` in `config.yaml`. With neither set, playback stays on TCP.
+Playback and `pactl` use the first configured server in this order:
+
+1. `Q1_SPEAKER_PULSE_SERVER`
+2. `speaker.pulse_server` in `config.yaml`
+3. `PULSE_SERVER` in the container (legacy deployments)
+4. The mic server (`Q1_MIC_PULSE_SERVER` or `mic.pulse_server`)
+5. The PulseAudio client default
+
+Set the playback server explicitly when recording and playback use different
+hosts. Playback settings do not enable recording.
+Volume changes affect all streams on the selected sink and persist after
+the speaker stops. Playback uses `libpulse0` and volume control uses `pactl`
+from `pulseaudio-utils`.
 
 ## Photos and video with `vision_capture`
 
@@ -480,24 +763,31 @@ default true) and are video-only otherwise.
 
 ## Tests
 
-The unit tests, including the microphone capture and lifecycle tests, need no ROS and run
-anywhere, from the repository root:
+Run the host tests from the repository root on Linux. Exclude the modules
+that require ROS and the Q1 SDK. The DDS cases in the other modules skip
+automatically when their dependencies are absent.
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests --ignore=primebot/q1/tests/test_battery.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests \
+  --ignore=primebot/q1/tests/test_battery.py
 ```
 
-Two tests run inside the driver image, against local publishers on isolated domains and
+Four tests run inside the driver image, against local publishers on isolated domains and
 never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
-process) and `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
+process), `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
 `McCommonState` playback states: a gesture completing, a routine interrupted by
-`stop_motion`, a basic posture settling):
+`stop_motion`, a basic posture settling), `test_waist_robot.py` (a simulated MC on domains
+91/92 for `waist`: a full turn, a stop during the transition and during the hold, a lift, the mode being taken away,
+missing joint state, no command subscriber and exclusion against `loco`), and
+`test_speaker.py` (MCP, `AudioChunk` playback and volume services on domains 87/88).
 
 ```bash
 docker run --rm --network none \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
   <driver image> bash -ec '/usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
-    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py'
+    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py &&
+    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_waist_robot.py &&
+    /usr/bin/python3 -B -m unittest /work/primebot/q1/tests/test_speaker.py'
 ```
 
 The image registers its ROS and overlay paths both through environment variables and a
@@ -538,3 +828,17 @@ The Dockerfile reuses the same generated vendor message workspace for all cards 
 Building this branch does not update any running robot container.
 
 The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
+
+### PICO 双臂遥操验收
+
+画布上的 `teleop_control` 由主服务入口 `main.py` 注册。独立入口 `deploy/jetson_main.py` 只组合关节与表情卡。执行 `status` 可以读取当前模式、控制权、输入及指令计数。
+
+本卡消费 `motus.teleop.command/1`，用 PICO 双手握持、标定和释放事件管理输入。Q1 的接管还依赖厂家模式切换、输入源注册与注销，以及腰部保持指令。PICO 会话负责手势和渐入，厂家适配层负责模式及控制权。每条 live 运动或保持指令在写入厂家进程前经过通用 ControlSink，检查时效、关节限位和限速；看门狗超时触发厂家控制权释放。NumPy 用于 FK/IK；基础镜像缺少系统 NumPy 时安装会增加镜像大小。
+
+进入、退出 `BIPED_CUSTOM_UPPER` 与腰部卡走同一个 `MotionController.switch_mode`：一次请求后，运控遥测和 `GetMcAction` 都确认才算切换完成。可进入的模式表和 1014、1002 两个模式号只在 `waist.py` 维护一份。
+
+**live 必须使用本机 URDF。** FK/IK 读取 `/opt/phanthy-motus/models/q1/q1_v3.urdf`（可用 `Q1_MODEL_PATH` 覆盖）。该文件缺失时，`shadow` 用内置的 Q1 v3 参数继续预览，live 准入返回 `kinematics_model_missing:<路径>`，不会用内置参数驱动手臂。`status` 的 `kinematics_model` 显示当前使用的模型。
+
+**Live 合并验收待完成，当前仅用于受控实机验证。** 先前镜像 `release.261218.434c2c8` 曾在板载 NVIDIA Jetson 的 Q1 探索版观察到手臂跟随。当前版本仍需重新验证。仍需在目标 Q1 探索版记录固件、实际关节与运控状态流频率和最大间隔，核对 300/300 ms 新鲜度门限（关节反馈沿用 `waist.py` 实测的 0.3 s）；记录 50 Hz 指令间隔、1 rad/s 限速、0.4 s 渐入和 500 ms 输入源租约的实测结果。接管失败、正常退出和输入源注销也需要厂家状态回读，记录切换前后的模式及控制方。
+
+全量测试可在一次性 Q1 测试容器内运行：挂载与镜像同一提交的仓库，在仓库根目录执行 `bash primebot/q1/tests/run_in_image.sh`。脚本加载 ROS 和厂家工作空间，准备 pytest 和 JSON Schema 测试依赖，再运行整套 Q1 测试。首次安装依赖需要软件源网络和相应权限。
