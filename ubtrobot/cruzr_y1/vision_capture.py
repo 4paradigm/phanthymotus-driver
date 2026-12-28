@@ -17,6 +17,7 @@ from common.vendor_runtime import action_schema, tool
 
 CAMERAS = {"head": "Head", "left_wrist": "Left Wrist", "right_wrist": "Right Wrist"}
 FIRST_FRAME_S = 3
+COLD_FIRST_FRAME_S = 5  # Temporary streams also wait for reader RPC and rosbridge subscription.
 PREVIEW_FPS = 6
 RECORD_FPS = 30  # Standalone target. Report distinct sampled receipts separately.
 MAX_GAP_S = 1.0  # Allow jitter across several preview intervals, never loop a frozen feed.
@@ -37,12 +38,13 @@ ACTIONS = {
 class _Source:
     """One selected producer for the whole take, even if the canvas is reconfigured."""
 
-    def __init__(self, camera, node, cancel, cameras):
+    def __init__(self, camera, node, cancel, cameras, *, cold_start=False):
         self.cameras = cameras
         self.camera = camera
         self.node = node
         self.cancel = cancel
         self.requested = time.monotonic()
+        self.deadline = self.requested + (COLD_FIRST_FRAME_S if cold_start else FIRST_FRAME_S)
 
     @contextmanager
     def connected(self, *, recording=False):
@@ -54,7 +56,7 @@ class _Source:
             yield self
         else:
             with self.cameras.temporary_rgb(self.camera, recording=recording) as node:
-                yield _Source(self.camera, node, self.cancel, self.cameras)
+                yield _Source(self.camera, node, self.cancel, self.cameras, cold_start=True)
 
     def latest(self, after=None, timeout=0):
         running, frame = self.node.latest_rgb(after, timeout)
@@ -67,8 +69,7 @@ class _Source:
             return archive.Frame(source.wait_new()[1], None)  # Driver receipt, not exposure.
 
     def wait_new(self):
-        deadline = self.requested + FIRST_FRAME_S
-        while not self.cancel.is_set() and time.monotonic() < deadline:
+        while not self.cancel.is_set() and time.monotonic() < self.deadline:
             frame = self.latest()
             if frame and frame[0] > self.requested and time.monotonic() - frame[0] <= MAX_GAP_S:
                 return frame
@@ -200,7 +201,9 @@ class VisionCapture:
             node = self.cameras.rgb_source(key)
             if action == "capture_photo":
                 return self._capture(key, node, args.get("image_name"))
-            return self._admit(key, node, args.get("duration_s", DEFAULT_DURATION_S))
+            if action == "record_video":
+                return self._admit(key, node, args.get("duration_s", DEFAULT_DURATION_S))
+            return archive.error("UNKNOWN_ACTION", "不支持此拍摄操作")
         except OSError as exc:
             return archive.error("STORAGE_ERROR", str(exc))
 

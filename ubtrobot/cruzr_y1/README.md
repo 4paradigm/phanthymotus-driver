@@ -138,7 +138,7 @@ model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点�
 | Left Wrist | `left_wrist` | `camera-left-arm-rgbd` |
 | Right Wrist | `right_wrist` | `camera-right-arm-rgbd` |
 
-- `Capture Photo`（`capture_photo`）等待请求后新收到的 RGB 帧，最多 3 秒。可选 `image_name` 不含扩展名，留空自动命名，同名文件不覆盖。
+- `Capture Photo`（`capture_photo`）获取请求后新收到的 RGB 帧。拍照和录像按需开流时最多等 5 秒首帧，复用已有 RGB 预览时最多等 3 秒，收到新帧即继续。可选 `image_name` 不含扩展名，留空自动命名，同名文件不覆盖。
 - `Record Video`（`record_video`）每次录制一路无声 H.264 MP4，`duration_s` 为 1 至 30 的整数，默认 5 秒。`queued` 表示已受理，用 `action_id` 核对完成通知或 `info.last_recording`。`Cancel Recording`（`cancel`）取消当前录像并清理临时文件。
 - `List Files`（`list`）倒序列出存档。`Delete File`（`delete`）的 `name` 填列表中的完整文件名，带 `.jpg` 或 `.mp4`。文件保存在 Jetson 的 `/opt/phanthy-motus/data/vision_capture/cruzr_y1/` 下，分为 `photos` 和 `videos`。
 

@@ -8,6 +8,7 @@ import time
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -210,9 +211,25 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(2, self.reader.starts[DEVICES["head"]])
         self.assertFalse(self.camera.shared.streams)
 
+    def test_only_cold_stream_allows_first_frame_after_three_seconds(self):
+        node = Mock()
+        node.latest_rgb.return_value = (True, (3.2, b"fresh"))
+        cameras = Mock()
+        cameras.temporary_rgb.return_value = nullcontext(node)
+        clock = Mock()
+        with patch.object(media, "time", clock):
+            clock.monotonic.return_value = 0.
+            preview = media._Source("head", node, threading.Event(), cameras)
+            cold = media._Source("head", None, threading.Event(), cameras)
+            with cold.connected() as active:
+                clock.monotonic.return_value = 3.25
+                self.assertEqual(b"fresh", active.wait_new()[1])
+                with self.assertRaises(media.archive.FrameUnavailable):
+                    preview.wait_new()
+
     def test_standalone_cancel_timeout_and_retry(self):
         self.reader.frozen = True
-        with patch.object(media, "FIRST_FRAME_S", .12):
+        with patch.object(media, "COLD_FIRST_FRAME_S", .12):
             self.assertEqual("CAMERA_UNAVAILABLE", self.call("capture_photo")["code"])
         self.assertEqual(self.reader.starts, self.reader.stops)
         self.card.encoder = "unused"
@@ -229,7 +246,7 @@ class MediaTests(unittest.TestCase):
 
     def test_excludes_depth_wrong_camera_and_stale_image(self):
         self.preview("left_wrist", channel="depth")
-        with patch.object(self.reader, "frozen", True), patch.object(media, "FIRST_FRAME_S", .12):
+        with patch.object(self.reader, "frozen", True), patch.object(media, "COLD_FIRST_FRAME_S", .12):
             self.assertEqual("CAMERA_UNAVAILABLE", self.call("capture_photo", camera="left_wrist")["code"])
         self.assertEqual(2, self.reader.starts[DEVICES["left_wrist"]])
         self.assertEqual(1, self.reader.stops[DEVICES["left_wrist"]])
