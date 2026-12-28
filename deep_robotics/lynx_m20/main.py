@@ -40,8 +40,24 @@ def configure_body_dds(path, config):
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(path)
 
 
+def apply_auto_charge_profile(config):
+    """Select an explicit, image-bundled bench profile; never enable implicitly."""
+    profile = os.environ.get("M20_AUTO_CHARGE_PROFILE", "").strip()
+    if not profile:
+        return
+    if profile != "positive-test":
+        raise ValueError("Unknown M20_AUTO_CHARGE_PROFILE")
+    if resolve_model_variant(config) != "pro":
+        raise ValueError("M20 auto charge profile requires Pro")
+    if "CONFIG_PATH" in os.environ:
+        raise ValueError("Select either CONFIG_PATH or M20_AUTO_CHARGE_PROFILE")
+    config["auto_charge"] = {**config.get("auto_charge", {}),
+                             "enabled": True, "current_sign": 1}
+
+
 def main():
     config = load_config(__file__)
+    apply_auto_charge_profile(config)
     name = str(config.get("name", ""))
     if resolve_model_variant(config) == "pro" and name and not name.endswith(" Pro"):
         config["name"] = f"{name} Pro"

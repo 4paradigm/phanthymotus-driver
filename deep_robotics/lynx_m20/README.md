@@ -136,6 +136,16 @@ motion controllers. Enable auto_charge and calibrate current_sign only after
 verifying the BMS polarity; configure M20_MODEL_VARIANT=pro. The independent
 local chassis guard also interoperates with navigation_charge if both are installed.
 
+For a supervised bench test using the image alone, set the deployment environment
+`M20_MODEL_VARIANT=pro` and `M20_AUTO_CHARGE_PROFILE=positive-test` (only after
+confirming positive BMS charging polarity on this robot). The shipped profile
+sets `auto_charge.enabled=true` and `current_sign=1`, without an additional
+config file mount. The existing deployment env_file supplies these settings.
+Unset the profile for normal deployment, or use a site-specific `CONFIG_PATH`
+instead; the two selectors are mutually exclusive. The profile never initiates
+docking and does not replace `confirm_at_dock=true`, fresh feedback, or any guard.
+
+
 Use action dock, confirm_at_dock=true and optional timeout. This delegates
 reflector-relative docking to the vendor charging controller (2/24 Charge=1).
 It requires fresh native BasicStatus and idle NavStatus, an awake standing Pro,
