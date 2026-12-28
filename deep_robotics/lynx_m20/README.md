@@ -136,12 +136,12 @@ profile or config mount is needed. The legacy positive-test profile remains
 compatible. For different BMS polarity, supply a calibrated CONFIG_PATH instead.
 Do not combine a custom configuration with the test profile.
 
-Canvas defaults to status. Startup never initiates docking. Selecting dock and
-executing it immediately requests motion (optional timeout in seconds, default
-180). First position the stationary robot at the dock, clear the area, retain
-emergency stop and release other motion controllers. Both dock and reset now
-accept omitted confirmation flags, including via MCP. Explicit false still
-vetoes the corresponding action for older clients.
+Canvas offers only `dock` and `cancel`, with no additional inputs. Startup never
+initiates docking. Executing the first option (`dock`) immediately requests
+motion. First position the stationary robot at the dock, clear the area, retain
+emergency stop and release other motion controllers. There is no docking time
+limit or timed exit. Transport timeouts and feedback freshness checks still apply.
+An explicit `confirm_at_dock=false` from older clients vetoes docking.
 
 Use dock only for supervised direct docking. This delegates
 reflector-relative docking to the vendor charging controller (2/24 Charge=1).
@@ -149,11 +149,30 @@ It requires fresh native BasicStatus and idle NavStatus, an awake standing Pro,
 no E-stop, idle charge and manual/navigation usage mode. No map goal, coordinates,
 localization confidence, route planning, automatic retry or fallback is used.
 
-Status and /<namespace>/lynx_m20/auto_charge/state report phase, errors, receive
-ages and BMS net current. Charging requires Charge=2 and fresh calibrated net
-charging current; evidence_lost is not a claim that physical charging stopped.
-Cancel/timeout use the charging state machine (no navigation cancellation).
-Unknown state retains ownership; inspect onsite. Reset immediately requests a forced reset when motion and navigation are idle. Never blindly exit after an ambiguous start.
+The driver publishes phase, errors, receive ages and BMS net current on
+`/<namespace>/lynx_m20/auto_charge/state` every 0.5 seconds. Charging requires
+Charge=2 and fresh calibrated net charging current. A phase of `evidence_lost`
+means the driver cannot confirm ongoing charging.
+
+Executing `cancel` checks fresh navigation and charging reports even when the
+handheld controller initiated docking. With idle navigation, no conflicting
+motion and no E-stop, Charge=1 or 2 permits a single exit request (2/24 Charge=0).
+Charge=3 means exit is already underway. The driver waits for a new Charge=0
+report and idle navigation before releasing the chassis. Acknowledgement alone
+does not confirm physical exit. The phase changes from `cancelled_request`
+to `exiting` when the robot reports Charge=3. The driver also tracks an exit
+initiated by the handheld controller during a card-initiated docking cycle.
+Repeated clicks during exit do not resend the command. Refused or unconfirmed
+requests return errors to Canvas. Inspect the robot onsite if the controller
+reports `unknown` and retains the chassis.
+
+An idle report before the first sign of docking does not prove that the
+robot will stay still. If docking or verification was observed and the robot
+returns directly to idle before charging is confirmed, the driver reports
+`ended` with an error explaining that charging was unconfirmed.
+
+`status` and `reset` remain available to existing callers outside the dropdown.
+Reset requests a forced controller reset when motion and navigation are idle.
 
 Prior combined image release.261226.064b5a7 (adea190d) verified direct docking
 and actual charging onsite; 41.9 s to Charge=2, dual charging flags, positive

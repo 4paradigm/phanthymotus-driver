@@ -24,6 +24,7 @@ class AutoCharge:
         self.phase = "idle"
         self.mode = "direct"
         self.submitted_at = None
+        self.dock_observed = False
         self.error = None
         self.raw = {}
         self.sample = (None, [])
@@ -32,12 +33,8 @@ class AutoCharge:
 
     def get_tool(self):
         return tool("auto_charge", "actuator", "M20 Pro reflector-relative direct docking",
-                    action_schema({"status": ([], "查看回充状态与反馈时间"),
-                                   "dock": (["timeout"], "立即进桩，仅限桩前、通道清空且独占控制时使用"),
-                                   "cancel": ([], "取消进桩"),
-                                   "reset": ([], "立即强制复位充电控制器")},
-                                  {"timeout": {"type": "integer", "minimum": 5, "maximum": 1800,
-                                               "default": 180}}),
+                    action_schema({"dock": ([], "立即进桩，仅限桩前、通道清空且独占控制时使用"),
+                                   "cancel": ([], "取消进桩或退出充电桩，包括遥控器发起的充电")}, {}),
                     topic_out=[{"topic": self.topic, "format": "data/json"}])
 
     def prepare_publisher(self):
@@ -104,8 +101,9 @@ class AutoCharge:
     def basic(self):
         return self.pushed(1002, 6)["BasicStatus"]
 
-    def charge(self):
-        value = self.basic()["Charge"]
+    @staticmethod
+    def charge(basic):
+        value = basic.get("Charge")
         if type(value) is not int or value not in range(6):
             raise ValueError("invalid Charge")
         return value
@@ -128,44 +126,58 @@ class AutoCharge:
                 or any(type(basic.get(k)) is not int for k in
                        ("MotionState", "HES", "Sleep", "ControlUsageMode", "Charge"))):
             raise RuntimeError("direct docking requires awake, standing, idle Pro in manual/navigation mode without E-stop")
-        if self.estop.is_set() or self.done.is_set() or self.clock() >= self.deadline:
-            raise RuntimeError("stopped or timeout")
+        if self.estop.is_set() or self.done.is_set():
+            raise RuntimeError("stopped")
         self.attempt = 1
+        self.dock_observed = False
         self.phase, self.busy, self.error = "docking", True, None
         self.sample = None, []
         self.submitted_at = self.clock()
-        try:
-            self.read(2, 24, {"Charge": 1})
-        except Rejected as exc:
-            self.phase, self.busy, self.error = "failed", False, str(exc)
-        except Exception as exc:
-            # An unacknowledged request may already have initiated motion. Do not retry,
-            # issue a blind exit, or release the local chassis guard.
-            self.phase, self.error = "unknown", str(exc)
+        self.read(2, 24, {"Charge": 1})
 
-    def cancel(self, reason):
+    def cancel(self):
+        # A handheld controller can start charging without a local dock request.
+        # Only locally pending commands require a report newer than submission.
+        if self.phase in ("cancelled_request", "exiting"):
+            raise RuntimeError("已在等待退桩完成，未重复发送指令，请检查机器人状态")
+        if self.phase == "reset_request":
+            raise RuntimeError("充电控制器正在复位，未发送退桩指令")
+        sent = False
         try:
-            if self.estop.is_set() or self.navigation() != 0:
-                raise RuntimeError("unsafe direct cancellation; check onsite")
+            if self.nodes._motion_command or self.nodes._active_motion:
+                raise RuntimeError("底盘有其他运动指令，请先停止运动")
+            if self.navigation() != 0:
+                raise RuntimeError("导航未空闲，无法退桩")
             basic = self.basic()
-            if type(basic.get("HES")) is not int or basic["HES"] != 0:
-                raise RuntimeError("E-stop active or unknown")
-            charge = basic.get("Charge")
-            if type(charge) is not int or charge not in range(6):
-                raise ValueError("invalid Charge")
-            if self.submitted_at is None or self.raw["1002/6"][0] <= self.submitted_at:
-                raise RuntimeError("no fresh post-start dock status")
+            if self.estop.is_set() or type(basic.get("HES")) is not int or basic["HES"] != 0:
+                if self.busy:
+                    self.phase = "unknown"
+                raise RuntimeError("急停已触发或状态未知 (E-stop)")
+            if self.done.is_set():
+                raise RuntimeError("充电控制器已停止")
+            charge = self.charge(basic)
+            if self.busy and self.submitted_at is not None and self.raw["1002/6"][0] <= self.submitted_at:
+                raise RuntimeError("尚未收到上一条指令之后的新状态，未发送退桩指令")
             if charge == 0:
-                raise RuntimeError("idle report cannot confirm pending direct start cancelled")
-            if charge in (1, 2):
-                self.read(2, 24, {"Charge": 0})
-            elif charge != 3:
-                raise RuntimeError("unknown dock condition")
-            self.phase, self.busy = reason, True
+                raise RuntimeError("机器人上报空闲 (Charge=0)，未发送退桩指令")
+            if charge not in (1, 2, 3):
+                raise RuntimeError(f"无法确认充电状态 (Charge={charge})，请现场检查")
+
+            # Claim the chassis before writing. A lost reply cannot rule out motion.
+            self.busy, self.phase, self.error = True, "unknown", None
             self.submitted_at = self.clock()
+            if charge != 3:
+                sent = True
+                self.read(2, 24, {"Charge": 0})
+                self.submitted_at = self.clock()
+            self.phase = "exiting" if charge == 3 else "cancelled_request"
+            return "机器人正在退桩，未重复发送指令" if charge == 3 else "退桩指令已受理，等待机器人上报空闲"
         except Exception as exc:
-            self.phase, self.busy = "unknown", True
-            self.error = f"{self.error or reason}: cancel failed: {exc}"
+            if sent and not isinstance(exc, Rejected):
+                self.error = f"退桩指令回执未确认，机器人可能已开始移动，请现场检查：{exc}"
+            else:
+                self.error = f"取消充电失败：{exc}"
+            raise RuntimeError(self.error) from exc
 
     def tick(self):
         with self.lock:
@@ -174,53 +186,55 @@ class AutoCharge:
             if not self.busy or self.phase == "unknown":
                 return
             try:
-                if self.phase in ("cancelled_request", "timeout", "reset_request", "failed", "shutdown"):
-                    if self.navigation() == 0 and self.charge() == 0:
-                        if self.raw["1002/6"][0] <= self.submitted_at:
-                            return
-                        self.busy = False
-                        if self.phase in ("cancelled_request", "reset_request"):
-                            self.phase = "idle"
-                    return
-                if self.phase not in ("charging", "ended", "evidence_lost") and self.clock() >= self.deadline:
-                    self.cancel("timeout")
-                    return
                 nav = self.navigation()
                 basic = self.basic()
-                if (nav != 0 or type(basic.get("HES")) is not int or basic["HES"] != 0
-                        or type(basic.get("ControlUsageMode")) is not int
-                        or basic["ControlUsageMode"] not in (0, 1)):
-                    raise RuntimeError("external navigation, mode change or E-stop during direct docking")
-                charge = basic.get("Charge")
-                if type(charge) is not int or charge not in range(6):
-                    raise ValueError("invalid Charge")
+                if type(basic.get("HES")) is not int or basic["HES"] != 0:
+                    raise RuntimeError("急停已触发或状态未知 (E-stop)")
+                charge = self.charge(basic)
                 if self.raw["1002/6"][0] <= self.submitted_at:
                     return
+                if self.phase == "reset_request":
+                    if nav == 0 and charge == 0:
+                        self.phase, self.busy = "idle", False
+                    return
+                if nav != 0 or charge >= 4:
+                    raise RuntimeError(f"回充状态异常 (Status={nav}, Charge={charge})，请现场检查")
+                # Exit can be initiated from the handheld controller in any phase.
+                if charge == 3:
+                    self.phase, self.error = "exiting", None
+                    return
+                if self.phase in ("cancelled_request", "exiting"):
+                    if charge == 0:
+                        self.phase, self.busy = "idle", False
+                    elif self.phase == "exiting":
+                        raise RuntimeError(f"退桩中断 (Charge={charge})，请现场检查")
+                    return
+                if (type(basic.get("ControlUsageMode")) is not int
+                        or basic["ControlUsageMode"] not in (0, 1)):
+                    raise RuntimeError("control mode change during direct docking")
+                if charge == 0:
+                    # Idle may precede the first sign of motion. Only a previously
+                    # observed docking/charging cycle can have ended here.
+                    if self.dock_observed:
+                        if self.phase not in ("charging", "evidence_lost"):
+                            self.error = "机器人已回到空闲，充电未确认"
+                        self.phase, self.busy = "ended", False
+                    return
+                self.dock_observed = True
                 stamp, currents = self.sample
                 evidence = (stamp is not None and self.clock() - stamp <= 3
                             and currents and sum(currents) * self.sign > 0)
                 if self.phase in ("charging", "evidence_lost"):
-                    self.phase = "charging" if evidence else "evidence_lost"
                     if charge != 2:
-                        self.phase = "ended"
-                        self.busy = charge != 0 or nav != 0
+                        raise RuntimeError(f"充电状态异常 (Charge={charge})，请现场检查")
+                    self.phase = "charging" if evidence else "evidence_lost"
                     return
-                if self.phase == "ended":
-                    self.busy = charge != 0 or nav != 0
-                    return
-                if self.clock() >= self.deadline:
-                    self.cancel("timeout")
-                    return
-                if charge >= 3:
-                    raise RuntimeError(f"unexpected Status={nav}, Charge={charge}")
-                self.phase = ("docking", "docking", "verifying")[charge]
-                if charge == 2 and evidence:
-                    self.phase = "charging"
+                self.phase = "docking" if charge == 1 else ("charging" if evidence else "verifying")
             except Exception as exc:
                 self.error = str(exc)
                 self.phase = "unknown"
 
-    def status(self):
+    def status(self, message=None):
         stamp, currents = self.sample
         now = self.clock()
         phase = self.phase
@@ -229,10 +243,18 @@ class AutoCharge:
             if (stamp is None or now - min(stamp, report_time) > 3
                     or not currents or sum(currents) * self.sign <= 0):
                 phase = "evidence_lost"
-        return dict(phase=phase, mode=self.mode, busy=self.busy, ready=self.ready, attempt=self.attempt,
-                    error=self.error, currents_a=currents,
-                    battery_age_s=None if stamp is None else now - stamp,
-                    reports={k: dict(age_s=now-t, raw=v) for k, (t, v) in self.raw.items()})
+        result = dict(phase=phase, mode=self.mode, busy=self.busy, ready=self.ready, attempt=self.attempt,
+                      error=self.error, currents_a=currents,
+                      battery_age_s=None if stamp is None else now - stamp,
+                      reports={k: dict(age_s=now-t, raw=v) for k, (t, v) in self.raw.items()})
+        if message is None and phase == "docking" and not self.dock_observed:
+            message = "进桩指令已受理，尚未确认进桩"
+        if message is None and phase == "exiting":
+            message = "机器人正在退桩"
+        if message is None and phase == "cancelled_request":
+            charge = self.raw["1002/6"][1]["Items"]["BasicStatus"]["Charge"]
+            message = f"等待退桩完成，机器人仍上报 Charge={charge}"
+        return {"message": message, **result} if message else result
 
     def run(self):
         while not self.done.wait(0.5):
@@ -258,12 +280,12 @@ class AutoCharge:
             if peer is not None and peer.busy:
                 raise RuntimeError("navigation_charge owns chassis")
             if action == "cancel":
-                if self.busy:
-                    self.cancel("cancelled_request")
+                message = self.cancel()
+                return self.status(message)
             elif action == "reset":
                 if args.get("confirm", True) is not True:
                     raise ValueError("confirm=true required")
-                if (self.phase in ("docking", "verifying")
+                if (self.phase in ("docking", "verifying", "cancelled_request", "exiting")
                         or self.nodes._motion_command or self.nodes._active_motion
                         or self.navigation() != 0):
                     raise RuntimeError("cancel active motion first")
@@ -280,20 +302,23 @@ class AutoCharge:
                     raise ValueError("calibrate current_sign first")
                 if args.get("confirm_at_dock", True) is not True:
                     raise ValueError("confirm_at_dock=true required from onsite operator")
-                if args.keys() - {"_tool_name", "confirm_at_dock", "timeout"}:
-                    raise ValueError("dock does not accept coordinates or retries")
-                timeout = args.get("timeout", 180)
-                if type(timeout) is not int or not 5 <= timeout <= 1800:
-                    raise ValueError("timeout")
+                if args.keys() - {"_tool_name", "confirm_at_dock"}:
+                    raise ValueError("dock does not accept timeout, coordinates or retries")
                 if self.estop.is_set():
                     raise RuntimeError("soft E-stop latched")
-                self.deadline = self.clock() + timeout
                 self.attempt, self.raw = 0, {}
                 self.submitted_at = None
                 try:
                     self.submit_direct()
                 except Exception as exc:
-                    self.error, self.phase = str(exc), "unknown" if self.busy else "failed"
+                    # Only an explicit rejection rules out motion after submission.
+                    if isinstance(exc, Rejected):
+                        self.busy = False
+                    self.phase = "unknown" if self.busy else "failed"
+                    self.error = (f"进桩指令回执未确认，机器人可能已开始移动，请现场检查：{exc}"
+                                  if self.busy else f"进桩失败：{exc}")
+                    raise RuntimeError(self.error) from exc
+                return self.status()
             else:
                 raise ValueError(action)
             return self.status()
