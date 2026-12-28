@@ -27,6 +27,8 @@ plugins:
     enabled: true
   teach:
     # Off: the lead-through tasks it runs have not been tried on the robot.
+    # Even when enabled it refuses to record or play on this hardware: the
+    # driver has no verified e-stop/fault source for the arms (see estop).
     # To enable, also add { name: teach, type: actuator } to driver.yaml cards,
     # right after arm_gesture.
     enabled: false

@@ -87,6 +87,9 @@ class FakeRobot:
         self.readings = 0
         self.lock = threading.Lock()
 
+    def sample(self, arms):
+        return self.arm_angles(arms), None
+
     def arm_angles(self, arms):
         with self.lock:
             self.readings += 1
@@ -253,10 +256,6 @@ class HelperTests(unittest.TestCase):
         target = {'left': [10.0, 20.0, -40.0]}
         self.assertEqual({'left': [10.0, 40.0, -20.0]}, step_towards(current, target))
         self.assertEqual(target, step_towards(target, target))
-
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 class FakeWorker:
@@ -611,6 +610,71 @@ class TeachCardTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'already within 2 cm of .* and would get closer'):
             model.check_path(arms(inside), arms(inside - .5), .38)
         model.check_path(arms(inside), arms(elbow + 10), .38)  # the way out stays open
+
+    def test_real_backend_without_an_arm_safety_source_refuses_lead_through(self):
+        rpc = Mock()
+        rpc.call.side_effect = lambda board, service, method, args=None: {
+            'GetStatus': {'value': {'is_active': False, 'trigger_sources': []}},
+            'ObserveStatus': {'current': {'estop': False, 'fault': False}},
+            'GetJointIds': {'ok': {'value': ['joint-torso-lift']}},
+            'ObserveStatuses': {'current': {'statuses': [
+                {'joint_id': 'joint-torso-lift', 'estop': False, 'fault': False}]}}}[method]
+        backend, real = NativeBackend(Mock(), rpc, Mock()), self.worker.call
+        self.worker.call = lambda method, **kw: backend.call(method, kw) if method == 'estop.latest' else real(method, **kw)
+        self.assertEqual('estop_or_fault_active_or_unknown', self.start_recording()['result']['error'])
+        self.assertEqual([], self.worker.tasks_asked_for())
+
+    def test_exit_that_takes_too_long_is_not_stopped(self):
+        self.start_recording()
+        real = self.worker.call
+        def call(method, **kw):
+            out = real(method, **kw)
+            return {'state': 'running'} if method == 'skills.status' else out
+        self.worker.call = call
+        with patch.object(teach, 'TASK_TIMEOUT_S', -4.8):
+            reply = self.card.dispatch('stop_motion', {})
+        self.assertIn('task_timeout:lead_through_stop_left_arm', reply['error'])
+        self.assertNotIn('skills.stop', [method for method, _ in self.worker.calls])
+        self.assertEqual({'left': 'lead_through'}, self.card.held)
+        self.assertIsNotNone(self.gate.owner)
+        self.worker.call = real
+        self.assertEqual('idle', self.card.dispatch('stop_motion', {})['state'])
+
+    def test_unchecked_shoulder_links_reach_nothing_but_the_torso_they_sit_on(self):
+        from arm_collision import BASE_BOXES, LIFT_BOXES, _box_distance
+        from joint_contract import lift_limits
+        model = self.card.collision_model
+        ox, oy, oz = model.lift_origin
+        low, high = lift_limits()
+        boxes = list(LIFT_BOXES['head'])
+        for step in range(16):
+            lift = low + (high - low) * step / 15
+            boxes += [tuple((x - ox, y - oy, z - oz - lift) for x, y, z in box)
+                      for part in BASE_BOXES.values() for box in part]
+        for side in ('left', 'right'):
+            pitch, roll = (self.card.limits[j] for j in teach.ARM_JOINTS[side][:2])
+            for i in range(67):
+                for j in range(35):
+                    angles = [pitch[0] + (pitch[1] - pitch[0]) * i / 66, roll[0] + (roll[1] - roll[0]) * j / 34] + [0.] * 5
+                    for link, centre, radius in model._spheres(side, angles)[:5]:
+                        self.assertLess(link, model.first_link_near_body)
+                        self.assertGreaterEqual(min(_box_distance(centre, box) for box in boxes) - radius, MARGIN_M)
+
+    def test_upper_arm_and_torso_height_count_in_the_check(self):
+        model = self.card.collision_model
+        start = {side: [math.radians(v) for v in hanging(side).values()] for side in ('left', 'right')}
+        def left(*degrees):
+            return {**start, 'left': [math.radians(v) for v in (*degrees, 0., 0., 0.)]}
+        # Here the upper arm alone is within the margin of the column.
+        near = left(-84., 0., -123., -105.)
+        self.assertLess(model.clearances(near, -.35)[('left arm', 'column')], MARGIN_M)
+        with patch.object(model, 'first_link_near_body', 3):
+            self.assertGreater(model.clearances(near, -.35)[('left arm', 'column')], MARGIN_M)
+        # The same way is clear with the torso up and not with it down.
+        goal = left(-83., 0., -16., 41.)
+        model.check_path(start, goal, .38)
+        with self.assertRaisesRegex(ValueError, 'self_collision: left arm .* column'):
+            model.check_path(start, goal, -.35)
 
     def test_clamp_spheres_enclose_the_clamp_on_both_wrists(self):
         import arm_model

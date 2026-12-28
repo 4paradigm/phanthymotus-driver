@@ -105,6 +105,7 @@ class ArmCollisionModel:
     in the lift frame at zero pose; the right arm mirrors the left one.
     """
     reach_m = ARM_REACH_M
+    first_link_near_body = FIRST_LINK_NEAR_BODY
 
     def __init__(self, chains, lift_origin):
         self.chains = chains
@@ -143,7 +144,7 @@ class ArmCollisionModel:
             for name, boxes in body.items():
                 out[(f'{side} arm', name)] = min(
                     _box_distance(center, box) - radius
-                    for link, center, radius in spheres if link >= FIRST_LINK_NEAR_BODY for box in boxes)
+                    for link, center, radius in spheres if link >= self.first_link_near_body for box in boxes)
         return out
 
     def check_path(self, start, goal, lift):

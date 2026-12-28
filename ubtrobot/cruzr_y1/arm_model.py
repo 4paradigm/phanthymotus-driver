@@ -66,7 +66,12 @@ CLAMP_CELLS = (2, 2, 3)
 
 
 class ClampedArmCollisionModel(ArmCollisionModel):
-    """The arms with a passive clamp on each wrist."""
+    """The arms with a passive clamp on each wrist, and the upper arm checked against the body.
+
+    Within the URDF limits the upper arm can come up against the column and the head. The two
+    shoulder links before it are mounted on the torso and stay clear of everything else.
+    """
+    first_link_near_body = 2
 
     def __init__(self, chains, lift_origin):
         super().__init__(chains, lift_origin)

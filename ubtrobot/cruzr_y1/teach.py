@@ -220,12 +220,15 @@ class Robot:
         Raises TeachError when an angle is missing: a recording with a gap in it
         is not a recording of where the arm was.
         """
+        return self.sample(arms)[0]
+
+    def sample(self, arms):
+        """The angles as arm_angles gives them, with the source stamp of that same reading."""
         raw = self.worker.call('joints.latest')
         stamp = (raw.get('timing') or {}).get('source_stamp_ns') if isinstance(raw, dict) else None
         age = (raw.get('transport') or {}).get('receive_age_s') if isinstance(raw, dict) else None
         if type(stamp) is not int or stamp <= 0 or type(age) not in (int, float) or not 0 <= age <= MAX_GAP_MS / 1000:
             raise TeachError('joint_feedback_stale_or_unknown')
-        self.stamp = stamp
         states = raw.get('states') if isinstance(raw, dict) else None
         if not isinstance(states, list):
             raise TeachError('joint_angles_unavailable')
@@ -239,7 +242,7 @@ class Robot:
                     raise TeachError('joint_angles_unavailable:' + joint)
                 taken.append(math.degrees(value))
             angles[arm] = taken
-        return angles
+        return angles, stamp
 
     def torso_position(self):
         """Where the torso is, in metres, as the lift card tells it: a number, or a record with the number in it."""
@@ -270,8 +273,10 @@ class Robot:
         """Ask for one task and wait for it to end, stopping it if its status cannot be had or it runs too long.
 
         A task that ends lead-through (`leaving`) is not stopped because an
-        answer was lost: stopping it could leave the arm giving way. Its
-        outcome is asked for again instead, until the time is up.
+        answer was lost or the time is up: stopping it could leave the arm
+        giving way. The arm stays kept and the caller is told. Only one the
+        motion system reports interrupted is stopped: it no longer runs, and
+        while it waits to be restored the exit cannot be asked for again.
         """
         if cancel is not None and cancel.is_set():
             raise TeachError('teach_cancelled')
@@ -305,7 +310,8 @@ class Robot:
                     raise TeachError('task_%s:%s:%s' % (state, name, str(out.get('error') or '')[:120]))
                 return state
             if state == 'interrupted' or time.monotonic() >= deadline:
-                self._settle(ident, stop=True)
+                if state == 'interrupted' or not leaving:
+                    self._settle(ident, stop=True)
                 raise TeachError(('task_interrupted:' if state == 'interrupted' else 'task_timeout:') + name)
             time.sleep(0.1)
 
@@ -380,8 +386,7 @@ class Recorder:
 
     def start(self):
         """Begin recording. Raises TeachError if the arms cannot be read at once."""
-        first = self.robot.arm_angles(self.arms)
-        self.last_stamp = getattr(self.robot, 'stamp', None)
+        first, self.last_stamp = self.robot.sample(self.arms)
         self.started_at = self.clock()
         self.last_sample_at = self.last_safe_at = self.started_at
         self.points.append(first)
@@ -442,10 +447,9 @@ class Recorder:
                     reason = self._reason()
                     break
                 try:
-                    angles = self.robot.arm_angles(self.arms)
+                    angles, stamp = self.robot.sample(self.arms)
                     if self.stop_requested.is_set():
                         break
-                    stamp = getattr(self.robot, 'stamp', None)
                     if self.last_stamp is not None and not 0 < stamp - self.last_stamp <= MAX_GAP_MS * 1000000:
                         raise TeachError('joint_feedback_duplicate_or_gap')
                     self.last_stamp = stamp
@@ -686,6 +690,7 @@ class TeachCard:
         self._subscribe_joints()
         self.robot.arm_angles(arms)
         for arm in arms:
+            # For each arm anew: starting the one before may have taken half a minute.
             self.robot.check_safety()
             self._check_cancel()
             # Reserve even an uncertain start: a lost reply is not a rejection.
@@ -748,14 +753,13 @@ class TeachCard:
         # estimate only; firmware mode feedback still needs on-site verification.
         settling = [arm for arm in arms if self.held.get(arm) == 'settling']
         if settling:
-            first = self.robot.arm_angles(settling)
-            stamp = self.robot.stamp
+            first, stamp = self.robot.sample(settling)
             for _ in range(3):
                 time.sleep(SAMPLE_MS / 1000)
-                now = self.robot.arm_angles(settling)
-                if self.robot.stamp <= stamp or not self._are_there(settling, first, now):
+                now, latest = self.robot.sample(settling)
+                if latest <= stamp or not self._are_there(settling, first, now):
                     raise TeachError('arm_rest_unconfirmed:' + ','.join(settling))
-                stamp = self.robot.stamp
+                stamp = latest
             with self.lock:
                 for arm in settling:
                     self.held.pop(arm)

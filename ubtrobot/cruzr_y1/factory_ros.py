@@ -201,10 +201,16 @@ class FactorySensors:
                 ws.send(json.dumps({'op':'subscribe', 'topic':ARM_STATE_TOPIC,
                                     'type':'mc_state_msgs/ActuatorState', 'queue_length':1, 'throttle_rate':50}))
                 deadline = time.monotonic() + 1
-                previous = None
+                previous = received = errors = None
                 while time.monotonic() < deadline:
                     ws.settimeout(max(.001, deadline-time.monotonic()))
-                    raw = ws.recv()
+                    try:
+                        raw = ws.recv()
+                    except Exception as exc:
+                        # The socket's own timeout is what is left until the deadline.
+                        if time.monotonic() >= deadline - .01:
+                            raise RuntimeError('motor_feedback_timeout') from exc
+                        raise
                     if len(raw) > 128*1024:
                         raise ValueError('motor_frame_too_large')
                     packet = json.loads(raw)
