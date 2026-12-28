@@ -7157,6 +7157,7 @@ class ControlledSpatialPlugin:
         self._frame_count = 0
         self._lock = threading.Lock()
         self._nav_lock = threading.RLock()
+        self._map_action_lock = threading.Lock()
         self._odom_stamp = None
         self._nav_stop_error = None
         self._nav_braked = False
@@ -7268,20 +7269,33 @@ class ControlledSpatialPlugin:
             _run_on_ros_executor(self._ros2, "robot", _remove_and_destroy_node)
         except Exception:
             pass
-        self._db.close()
+        # Shutdown may wait for persistence, motion interrupts above must not.
+        with self._map_action_lock:
+            self._db.close()
 
     def dispatch(self, action: str, args: dict) -> dict:
-        if action == "relocalize":
-            return self._relocalize()
-        if action in ("start_mapping", "stop_mapping", "cancel_mapping", "load_map", "delete_map",
-                      "navigate_to_tag", "navigate_to_pose", "tag_place", "list_tags", "untag_place"):
+        if action not in ("start_mapping", "stop_mapping", "cancel_mapping", "load_map",
+                          "delete_map", "relocalize", "navigate_to_tag", "navigate_to_pose",
+                          "tag_place", "list_tags", "untag_place"):
+            return self._dispatch_spatial(action, args)
+
+        # Do not queue a motion request behind PCD I/O while the bundle holds
+        # its motion gate. stop_nav and nav_active never take this lock.
+        if not self._map_action_lock.acquire(blocking=False):
+            return {"error": "mapping operation in progress; retry after it finishes"}
+        try:
+            if action == "relocalize":
+                return self._relocalize()
             with self._nav_lock:
                 if self._reloc_cancel is not None:
                     return {"error": "relocalization in progress; call stop_nav to cancel"}
                 if action in ("start_mapping", "load_map", "delete_map") and self.nav_active():
                     return {"error": "stop navigation before changing the active map"}
-                return self._dispatch_spatial(action, args)
-        return self._dispatch_spatial(action, args)
+                if action in ("navigate_to_tag", "navigate_to_pose"):
+                    return self._dispatch_spatial(action, args)
+            return self._dispatch_spatial(action, args)
+        finally:
+            self._map_action_lock.release()
 
     def _dispatch_spatial(self, action, args):
         if action in ("start",):

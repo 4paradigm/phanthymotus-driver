@@ -383,6 +383,50 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         self.assertEqual(["error"], self.notifier.statuses(result["action_id"]))
         self.assertIn("stale", spatial._last_navigation["error"])
 
+    def test_map_save_does_not_block_motion_gate_or_interrupt(self):
+        from unittest.mock import patch
+        import numpy as np
+
+        spatial = self.make_spatial()
+        spatial.dispatch("start_mapping", {"map_name": "large"})
+        spatial._point_chunks = [np.array([[1., 2., 3.]], dtype=np.float32)]
+        writing = threading.Event()
+        release = threading.Event()
+        checked = threading.Event()
+        saved, responses = [], []
+        save = spatial._save_map
+
+        def paused_save(*args):
+            writing.set()
+            release.wait(5)
+            return save(*args)
+
+        def check_gate():
+            responses.append(spatial.nav_active())
+            responses.append(spatial.dispatch("stop_nav", {}))
+            responses.append(spatial.dispatch("start_mapping", {"map_name": "next"}))
+            responses.append(spatial.dispatch("relocalize", {}))
+            checked.set()
+
+        with patch.object(spatial, "_save_map", side_effect=paused_save):
+            writer = threading.Thread(target=lambda: saved.append(spatial.dispatch("stop_mapping", {})))
+            probe = threading.Thread(target=check_gate)
+            writer.start()
+            try:
+                self.assertTrue(writing.wait(2))
+                probe.start()
+                self.assertTrue(checked.wait(1), "motion gate waited for PCD disk I/O")
+            finally:
+                release.set()
+                writer.join(3)
+                if probe.ident is not None:
+                    probe.join(3)
+        self.assertEqual(responses[:2], [False, {"state": "idle"}])
+        for result in responses[2:]:
+            self.assertIn("mapping", result["error"])
+        self.assertEqual(saved[0]["state"], "saved")
+        self.assertEqual(spatial.dispatch("start_mapping", {"map_name": "next"})["state"], "mapping")
+
     def test_stop_error_is_not_arrival(self):
         loco = SimulatedLocomotion(None)
         spatial = self.make_spatial(locomotion=loco)

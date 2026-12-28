@@ -333,9 +333,12 @@ tsched 延迟上限（见 `deploy/service.yml`）。
 请在 `engineai/t800` 目录执行 `python3 -m pip install -r requirements.txt`。
 其中 `scipy==1.14.1` 用于全局匹配的 FFT、水平面距离变换和 cKDTree。
 纯 NumPy 近邻搜索会在展厅地图的百万级点云上退化为点数乘积复杂度，因此不作为运行时回退。
-固定基础镜像上的[历史构建](https://github.com/4paradigm/phanthymotus-driver/pull/925#issuecomment-8143727293)
-在未安装该依赖时无法导入 SciPy。CPython 3.10 的 manylinux aarch64 wheel 约 34 MiB，
-包内文件解压合计约 110 MiB，实际镜像增量须比较同一基线构建的镜像层。
+固定基础镜像未提供可导入的 SciPy。读取 PCD 和地图预览只用 NumPy，
+配准时才导入 SciPy。CPython 3.10 的 ARM64 wheel 约 34 MiB，解压文件约 110 MiB。
+本地在同一 linux/arm64 基础镜像（摘要前缀 `82d45949e7c3`）上分别复制
+`f96f5700` 和本分支的 requirements.txt 并执行相同的 `pip3 install --no-cache-dir`。
+Docker 报告的镜像大小从 1,199,932,992 增至 1,377,587,380 字节，依赖层对照增量约
+169.4 MiB。该测量不含后续 ROS 编译和源码复制，未测整镜像传输体积。
 
 用 `start_mapping` 开始人工遥控建图，`tag_place` 记录地点，`stop_mapping` 保存
 XYZ 点云和标记。建图和重定位共用 Odin2 的 `cloud/slam` 和 `odometry`。
@@ -355,6 +358,9 @@ XYZ 点云和标记。建图和重定位共用 Odin2 的 `cloud/slam` 和 `odome
 3. `buffer_full=true` 表示点数已到上限，后续点云不会写入。确认采集范围后调用
    `stop_mapping` 保存本次地图与标记。覆盖同名地图时旧标记也会被替换。
    `cancel_mapping` 丢弃本次点云和标记，保留先前保存的地图与标记。
+
+保存或取消期间，新建图、地图切换、标记操作、重定位及导航等冲突请求会立即返回
+忙错误，待前一次操作完成后再发起。停止请求和运动状态检查无需等待 PCD 写盘。
 
 建图时若检测到异常速度、位姿突跳、里程计时间倒退、断流后恢复或坐标系改变，
 `mapping_status` 返回 `state="mapping_error"` 和具体的 `mapping_error`。此时会冻结采集，
