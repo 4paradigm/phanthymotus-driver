@@ -18,7 +18,7 @@ from common.vendor_runtime import action_schema, tool
 
 from .chassis_move import MAX_ANGULAR_DEG_S, MAX_LINEAR_M_S
 from .feedback import positive_number
-from .relative_move import DRIVER_ROOT, RESPONSE_WAIT_S, ActionId, acp_notify
+from .relative_move import DRIVER_ROOT
 from .relative_move_worker import (
     ANGULAR_ACCEL,
     AT_REST_M,
@@ -169,7 +169,6 @@ class HeliosBaseServo:
         self.fault = self.last = self.zeroed = self.released = self.confirmed = None
         self.stop_basis = self.recovery_error = None
         self.retry_id = None
-        self.response = threading.Event()
         self._reset_stats()
         self.output = ZERO
         self.deadline = 0.
@@ -193,10 +192,11 @@ class HeliosBaseServo:
             "input_topic": {"type": "string", "description": f"绝对 ROS 速度话题，缺省 {TOPIC}"},
             "input_topics": {"type": "array", "items": {"type": "string"}, "maxItems": 1,
                              "description": "画布传入的唯一底盘速度话题"}})
+        # Operator recovery uses the raw MCP call and polls info by retry_id.
+        # No split model action or ACP pending entry exists for that path.
         schema["x-action-params"]["info"]["readOnly"] = True
         schema.update({
             "x-resource": "base", "x-is-dangerous": True,
-            "x-completion": {"actions": ["retry_stop"], "timeout": 45},
             "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                         "on_interrupt_all": {"action": "pause"}}})
         card = tool(self.PREFIX, "actuator", "执行官方 Navi 连续速度，前进 m/s、偏航 rad/s，默认空跑。",
@@ -210,7 +210,7 @@ class HeliosBaseServo:
 
     def stop(self):
         # Process teardown only. Serialize with admission, then let the worker
-        # publish its stop evidence and complete ACP without holding the lock.
+        # publish its stop evidence without holding the lock.
         with self.lock:
             self.closing = True
             self.dispatch("stop", {})
@@ -235,7 +235,7 @@ class HeliosBaseServo:
                 "last": copy.copy(self.last), "output": list(self.output), "error": self.fault,
                 "acknowledged_writes": self.writes,
                 "servo_call_timeout_ms": self.call_timeout_ms, "sdk_peak_ms": self.sdk_peak_ms.copy(),
-                "stop_basis": self.stop_basis, "recovery_error": self.recovery_error,
+                "stop_basis": self.stop_basis, "recovery_error": self.recovery_error, "retry_id": self.retry_id,
                 "remaining_ms": max(0, int((self.deadline - time.monotonic()) * 1000)),
                 "zero_accepted": self.zeroed, "released": self.released, "stop_confirmed": self.confirmed}
 
@@ -274,10 +274,12 @@ class HeliosBaseServo:
         self.next_frame = 0.
 
     def _check_target(self, frame):
-        # No extensions on this input: in particular, never execute a preview
-        # or a differently routed stream. Navi echoes our descriptor only every
-        # 50 commands. Check it when present, including after a resume.
-        if (frame.keys() - NAVI_FIELDS or frame.get("source") != "mcp__actucore__navi"
+        for key in frame:
+            if key not in NAVI_FIELDS:
+                label = key if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,47}", key) else "<invalid>"
+                raise ValueError(f"unsupported Navi field: {label}")
+        # Core passes the descriptor through unchanged. Navi echoes it every 50 commands.
+        if (frame.get("source") != "mcp__actucore__navi"
                 or frame.get("control_interface", self.raw) != self.raw):
             raise ValueError("expected negotiated Navi base command")
         # The wire contract forbids requesting reverse, lateral motion or speeds
@@ -390,30 +392,26 @@ class HeliosBaseServo:
             if action == "retry_stop":
                 if self.fault != "stop_unconfirmed" or args.get("confirm_exclusive") is not True:
                     return {"state": "error", "error": "requires stop_unconfirmed and verified exclusive access"}
-                action_id = ActionId(f"helios_servo_stop_{uuid4().hex[:12]}")
-                self.retry_id = action_id
-                self.response.clear()
-                self.state = "stopping"
+                retry_id = uuid4().hex
                 try:
-                    self.thread = threading.Thread(target=self._retry_stop, args=(action_id,), daemon=True)
+                    self.thread = threading.Thread(target=self._retry_stop, daemon=True)
                     self.thread.start()
                 except (RuntimeError, OSError) as exc:
-                    self.thread = self.retry_id = None
-                    self.state = "error"
+                    self.thread = None
                     return {"state": "error", "error": type(exc).__name__}
-                return {"state": "stopping", "action_id": action_id}
+                # _finish_recovery takes this same lock before publishing a result.
+                self.retry_id = retry_id
+                self.recovery_error = None
+                self.state = "stopping"
+                return {"state": "stopping", "retry_id": retry_id}
             refused = self.stop_basis == "refused" and not self.writes
             if args.get("confirm_control_free") is not True or not (refused or self.stop_basis == "at_rest"):
                 return {"state": "error", "error": "requires refusal or at_rest and verified free ownership"}
+            self.retry_id = self.recovery_error = None
             self.state = "stopping"  # Serialize read-only checks with retries and new sessions.
         return self._finish_recovery("refused" if refused else "verified_free")
 
-    def response_sent(self, action_id):
-        with self.lock:
-            if self.retry_id == action_id:
-                self.response.set()
-
-    def _retry_stop(self, action_id):
+    def _retry_stop(self):
         # If both receipts survived, only the fresh stop observation needs retrying.
         basis = "released" if self.zeroed is True and self.released is True else None
         error = None
@@ -422,14 +420,7 @@ class HeliosBaseServo:
                 basis = self._stop_only()
             except Exception as exc:  # noqa: BLE001 - preserve interlock on any worker failure
                 error = type(exc).__name__
-        reply = self._finish_recovery(basis, error)
-        self.response.wait(RESPONSE_WAIT_S)
-        status = "completed" if reply["state"] == "idle" else "error"
-        try:
-            acp_notify(action_id, status, reply, tool=self.PREFIX)
-        finally:
-            with self.lock:
-                self.retry_id = None
+        self._finish_recovery(basis, error)
 
     def _finish_recovery(self, basis, error=None):
         try:
@@ -538,7 +529,7 @@ class HeliosBaseServo:
         self.writes = 0
         self.want_idle = False
         self.fault = self.confirmed = self.zeroed = self.released = self.last = None
-        self.stop_basis = self.recovery_error = None
+        self.retry_id = self.stop_basis = self.recovery_error = None
         self._reset_stats()
         try:
             self._reset()

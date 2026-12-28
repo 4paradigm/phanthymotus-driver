@@ -1736,6 +1736,14 @@ to that is to refuse — not to apply the first `dof` values and hope.
 Payload is JSON in a `std_msgs/String`, like the perception cards: 30 Hz x 14 DOF
 is about 30 KB/s, and the dashboard can render it directly.
 
+**Helios Navi only.** [`rokae/helios/base_servo`](rokae/helios/README.md) accepts
+a single `twist` from `mcp__actucore__navi`. The allowed top-level keys are
+`schema`, `source`, `seq`, `stamp_ms`, `obs_stamp_ms`, `ttl_ms`, `priority`, `mode`,
+`dof`, `values` and the optional unmodified `control_interface` echo. Extensions
+such as `gripper` and `chunk` reject the frame without renewing the command.
+Check `info.first_rejection` and coordinate changes with the receiver before
+adding a field to Navi's output. Other consumers may accept different keys.
+
 ### `twist` — the limit fields mean something different here
 
 Every other mode carries **positions**; `twist` carries **velocities**. The

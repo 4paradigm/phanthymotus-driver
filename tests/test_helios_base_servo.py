@@ -81,7 +81,7 @@ def test_cold_descriptor_and_image():
     tool, = bundle.get_all_tools()
     assert tool["type"] == "actuator" and tool["topic_in"][0]["format"] == "control/velocity"
     assert tool["inputSchema"]["x-hooks"]["on_interrupt_motion"]["action"] == "pause"
-    assert tool["inputSchema"]["x-completion"]["actions"] == ["retry_stop"]
+    assert "x-completion" not in tool["inputSchema"]  # operator polls info, no Core pending action
     assert {"name": card.PREFIX, "type": "actuator"} in yaml.safe_load((DRIVER / "driver.yaml").read_text())["cards"]
     docker = (DRIVER / "Dockerfile").read_text()
     assert all(file in docker for file in ("common/control/", "base_servo.py", "base_servo_worker.py"))
@@ -118,6 +118,16 @@ def test_rejected_frames_never_drive(clock, bad):
     card = active()
     card._receive(frame(**bad), card.cancel)
     assert card.rejected == 1 and card.output == servo.ZERO
+
+
+@pytest.mark.parametrize("key, label", [("gripper", "gripper"), ("chunk", "chunk"),
+                                        ("unsafe\nkey", "<invalid>"), ("k" * 200, "<invalid>")])
+def test_extension_reports_only_a_bounded_field_name(clock, key, label):
+    card = active()
+    card._receive(frame(**{key: "private value"}), card.cancel)
+    info = card.dispatch("info", {})
+    assert info["first_rejection"]["reason"] == f"unsupported Navi field: {label}"
+    assert info["accepted"] == 0 and info["output"] == list(servo.ZERO)
 
 
 def test_drops_cannot_hide_first_contract_error(clock):
@@ -270,6 +280,30 @@ def test_invalid_starts_do_not_subscribe(config, args):
     assert card.dispatch("start", args)["state"] == "error"
     assert card.relative._servo_cancel is None
     assert card.dry and card.topic == servo.TOPIC
+
+
+@pytest.mark.parametrize("args", [{}, {"x_m": 0, "y_m": 0, "yaw_deg": 0}, {"yaw_deg": 999}, {"x_m": True}])
+def test_invalid_move_preserves_servo(args):
+    card = make(LIVE)
+    card.relative.reserve_servo(card.cancel)
+    with pytest.raises(ValueError):
+        card.relative.dispatch("move", args)
+    assert not card.cancel.is_set()
+
+
+@pytest.mark.parametrize("attr", ["_stopping", "_stops_pending", "_proc", "_stop_fault"])
+@pytest.mark.parametrize("peer", [False, True])
+def test_refused_move_does_not_signal_servo(attr, peer):
+    card = make(LIVE)
+    drive = timed_peer(card)
+    card.relative.reserve_servo(card.cancel)
+    # Inject a refusal independently of the normal single-owner invariant.
+    setattr(card.relative if peer else drive, attr, True)
+    assert "error" in drive.dispatch("move", {"vx": .1, "duration_s": 1})
+    assert not card.cancel.is_set() and not drive._responses
+    # Explicit stop must still reach the servo, even if moves are barred.
+    assert drive.dispatch("stop_move", {})["state"] == "stopping"
+    assert card.cancel.is_set()
 
 
 def test_explicit_motion_interrupts_servo_and_unconfirmed_stop_blocks():
@@ -486,19 +520,16 @@ def wait_for(predicate):
     pytest.fail("timed out waiting for servo state")
 
 
-def retry_stop(card, monkeypatch):
-    calls = []
-    monkeypatch.setattr(servo, "acp_notify", lambda *args, tool: calls.append((*args, tool)))
+def retry_stop(card):
     bundle = DriverBundle([card])
+    previous = bundle.dispatch("base_servo", {"action": "info"})["retry_id"]
     reply = bundle.dispatch("base_servo", {"action": "retry_stop", "confirm_exclusive": True})
-    assert reply["state"] == "stopping" and not calls
-    assert reply["action_id"].response_mark
-    bundle.action_response_sent(reply["action_id"])
+    assert reply["state"] == "stopping" and reply["retry_id"] and reply["retry_id"] != previous
+    assert "action_id" not in reply
     card.thread.join(5)
-    assert not card.thread.is_alive() and len(calls) == 1
-    action_id, status, result, tool = calls[0]
-    assert action_id == reply["action_id"] and tool == "base_servo"
-    assert status == ("completed" if result["state"] == "idle" else "error")
+    result = bundle.dispatch("base_servo", {"action": "info"})
+    assert not card.thread.is_alive() and result["retry_id"] == reply["retry_id"]
+    assert result["state"] in ("idle", "error")
     return result
 
 
@@ -740,7 +771,7 @@ def close_third_speed_ctrl():
             token = card.cancel
             before = log.read_text()
             card.read = sample
-            result = retry_stop(card, monkeypatch)
+            result = retry_stop(card)
             events = log.read_text()[len(before):].splitlines()
             if failure == "unsettled":
                 assert not events and len(processes) == 1  # Only feedback was missing.
@@ -1269,7 +1300,7 @@ def test_driver_shutdown_reserves_arm_and_servo_time_and_rejects_new_work(monkey
     card.retry_id = "in_flight"
     with pytest.raises(RuntimeError, match="unconfirmed"):
         card.stop()
-    assert servo.RETRY_TIMEOUT_S + 2.5 + servo.RESPONSE_WAIT_S + 5 <= waits[0]
+    assert servo.RETRY_TIMEOUT_S + 2.5 + 5 <= waits[0]
     assert waits[0] + 30 < int(service["stop_grace_period"].removesuffix("s"))
     assert card.relative.busy()
     card.thread = card.retry_id = None
@@ -1281,7 +1312,7 @@ def test_driver_shutdown_reserves_arm_and_servo_time_and_rejects_new_work(monkey
     assert idle.dispatch("start", {})["state"] == "error" and idle.thread is None
 
 
-def test_shutdown_drains_inflight_retry_and_delivers_completion(monkeypatch):
+def test_shutdown_drains_inflight_retry_and_preserves_operator_result(monkeypatch):
     card = locked_servo()
     events = []
     joining = threading.Event()
@@ -1292,9 +1323,8 @@ def test_shutdown_drains_inflight_retry_and_delivers_completion(monkeypatch):
         return "released"
 
     monkeypatch.setattr(card, "_stop_only", release)
-    monkeypatch.setattr(servo, "acp_notify", lambda aid, state, result, tool: events.append((aid, state)))
     reply = card.dispatch("retry_stop", {"confirm_exclusive": True})
-    card.response_sent(reply["action_id"])
+    assert card.dispatch("info", {})["retry_id"] == reply["retry_id"]
     join = card.thread.join
 
     def drain(timeout):
@@ -1303,9 +1333,9 @@ def test_shutdown_drains_inflight_retry_and_delivers_completion(monkeypatch):
 
     monkeypatch.setattr(card.thread, "join", drain)
     card.stop()
-    assert events == ["release", (reply["action_id"], "completed")]
+    assert events == ["release"] and card.dispatch("info", {})["retry_id"] == reply["retry_id"]
     assert card.confirmed and card.released and card.zeroed and not card.relative.busy()
-    assert card.retry_id is None and not card.thread.is_alive()
+    assert not card.thread.is_alive()
 
 
 def test_refused_recovery_needs_new_rest_evidence_even_after_stale_wake(clock):
@@ -1360,20 +1390,19 @@ def test_failed_retry_keeps_lock_and_allows_another_attempt(monkeypatch, failure
 
     monkeypatch.setattr(card, "_spawn", spawn)
     monkeypatch.setattr(servo, "stationary", lambda *a, **kw: True)
-    result = retry_stop(card, monkeypatch)
+    result = retry_stop(card)
     assert result["state"] == "error" and result["recovery_error"] and result["stop_confirmed"] is False
     assert card.cancel is token and card.relative.busy()
     assert card.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
     if failure == "timeout":
         assert killed == ["kill", "reaped"]
     monkeypatch.setattr(card, "_stop_only", lambda: "released")
-    assert retry_stop(card, monkeypatch)["state"] == "idle" and not card.relative.busy()
+    assert retry_stop(card)["state"] == "idle" and not card.relative.busy()
 
 
 def test_retry_serializes_motion_and_checks_feedback_again(monkeypatch):
     card = locked_servo()
     drive = timed_peer(card)
-    calls = []
     start, finish = threading.Event(), threading.Event()
 
     def stop_only():
@@ -1382,7 +1411,6 @@ def test_retry_serializes_motion_and_checks_feedback_again(monkeypatch):
         return "released"
 
     monkeypatch.setattr(card, "_stop_only", stop_only)
-    monkeypatch.setattr(servo, "acp_notify", lambda *a, **kw: calls.append(a))
     card.read = lambda: 1 / 0
     for flag in (None, False, 1, "true"):
         assert card.dispatch("retry_stop", {"confirm_exclusive": flag})["state"] == "error"
@@ -1398,17 +1426,15 @@ def test_retry_serializes_motion_and_checks_feedback_again(monkeypatch):
     finally:
         finish.set()
     wait_for(lambda: card.state == "error")
-    card.response_sent("wrong_id")
-    assert not calls and card.relative.busy() and card.confirmed is False
-    assert card.recovery_error == "ZeroDivisionError"
-    card.response_sent(reply["action_id"])
     card.thread.join(2)
-    assert len(calls) == 1 and calls[0][1] == "error"
+    assert card.relative.busy() and card.confirmed is False
+    assert card.dispatch("info", {})["retry_id"] == reply["retry_id"]
+    assert card.recovery_error == "ZeroDivisionError"
     monkeypatch.setattr(card, "_stop_only", lambda: pytest.fail("duplicate release"))
     monkeypatch.setattr(servo, "stationary", lambda *a, **kw: False)
-    assert retry_stop(card, monkeypatch)["state"] == "error" and card.relative.busy()
+    assert retry_stop(card)["state"] == "error" and card.relative.busy()
     monkeypatch.setattr(servo, "stationary", lambda *a, **kw: True)
-    assert retry_stop(card, monkeypatch)["state"] == "idle" and not card.relative.busy()
+    assert retry_stop(card)["state"] == "idle" and not card.relative.busy()
 
 
 def test_retry_thread_start_failure_preserves_interlock(monkeypatch):

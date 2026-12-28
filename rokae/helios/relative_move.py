@@ -110,16 +110,19 @@ class HeliosRelativeMove:
             card._peers = tuple(other for other in cards if other is not card)
             card._servo_notices = notices
 
+    def _moving_or_stopping(self):
+        # Under this card's lock. A servo reservation is checked separately.
+        return self._stopping or self._stops_pending or self._proc is not None
+
     def busy(self):
         with self._lock:
-            return bool(self._stopping or self._stops_pending or self._proc is not None
-                        or self._servo_cancel is not None)
+            return bool(self._moving_or_stopping() or self._servo_cancel is not None)
 
     def reserve_servo(self, cancel):
         """Use the same admission lock as both move cards. No SDK calls under the lock."""
         with HeliosRelativeMove._base_lock, self._lock:
-            if (self._servo_cancel is not None or self._stopping or self._stops_pending
-                    or self._proc is not None or self._stop_fault is not None or self._base_taken()):
+            if (self._servo_cancel is not None or self._moving_or_stopping()
+                    or self._stop_fault is not None or self._base_taken()):
                 raise ValueError("base busy or stop unconfirmed")
             self._servo_cancel = cancel
             return self._servo_notices.pop() if self._servo_notices else None
@@ -138,16 +141,15 @@ class HeliosRelativeMove:
                 return True
         return False
 
-    def _base_taken(self):
-        """Called under _base_lock: why another base card keeps this one from moving, or None.
-
-        busy() first: a worker that ends in between leaves its stop fault behind."""
+    def _base_taken(self, *, interruptible=False):
+        """Under _base_lock, check peer workers and their stop results before signalling a servo."""
         for card in self._peers:
-            if card.busy():
-                return {"error": "another card is moving or stopping the base; stop it first"}
-            if card._stop_fault is not None:
-                return {"state": "error", "error": f"the last stop of {card.PREFIX} is unconfirmed; send its "
-                        "stop_move to retry zero speed and release before moving", "result": card._stop_fault}
+            with card._lock:
+                if card._moving_or_stopping() or (not interruptible and card._servo_cancel is not None):
+                    return {"error": "another card is moving or stopping the base; stop it first"}
+                if card._stop_fault is not None:
+                    return {"state": "error", "error": f"the last stop of {card.PREFIX} is unconfirmed; send its "
+                            "stop_move to retry zero speed and release before moving", "result": card._stop_fault}
         return None
 
     def get_tools(self):
@@ -164,7 +166,7 @@ class HeliosRelativeMove:
             },
             "x-action-params": {
                 "move": {"params": ["x_m", "y_m", "yaw_deg"],
-                         "description": "Move the base relative to where it stands now: x_m metres forward and "
+                         "description": "Provide a non-zero displacement or turn: x_m metres forward and "
                                         "y_m metres left in the starting body frame, then turn yaw_deg degrees "
                                         "(counterclockwise positive). Position first, then heading; completes "
                                         "once the settled pose is within 3 cm and 1.5° of the target."},
@@ -224,6 +226,8 @@ class HeliosRelativeMove:
         if action != "move":
             return None  # driver contract: unknown actions take the bundle's unsupported-action path
         x, y, yaw = (_arg(args, key) for key in ("x_m", "y_m", "yaw_deg"))
+        if not (x or y or yaw):
+            raise ValueError("move needs a non-zero x_m, y_m or yaw_deg")
         if max(abs(x), abs(y)) > MAX_DISTANCE_M or abs(yaw) > MAX_YAW_DEG:
             raise ValueError(f"x_m/y_m are limited to ±{MAX_DISTANCE_M:g} m and yaw_deg to ±{MAX_YAW_DEG:g}°")
         timeout = OVERHEAD_S + 2 * (math.hypot(x, y) / self._max_linear + abs(yaw) / self._max_angular)
@@ -234,16 +238,16 @@ class HeliosRelativeMove:
     def _start(self, launch, reply=None):
         action_id = f"helios_move_{uuid4().hex[:12]}"
         with HeliosRelativeMove._base_lock, self._lock:
-            if self._interrupt_servo():
-                return {"state": "error", "error": "servo interrupted; check base_servo.info before a new move"}
-            if self._stopping or self._stops_pending or self._proc is not None:
+            if self._moving_or_stopping():
                 return {"error": "the base is already moving or stopping; send stop_move first"}
             if self._stop_fault is not None:
                 return {"state": "error", "error": "previous stop is unconfirmed; send stop_move to retry "
                         "zero speed and release before moving", "result": self._stop_fault}
-            taken = self._base_taken()
+            taken = self._base_taken(interruptible=True)
             if taken:
                 return taken
+            if self._interrupt_servo():
+                return {"state": "error", "error": "servo interrupted; check base_servo.info before a new move"}
             self._responses[action_id] = threading.Event()
             try:
                 launch(action_id)
@@ -330,6 +334,7 @@ class HeliosRelativeMove:
     def _stop_move_async(self):
         """ACP stop: a confirmed stop can take up to ~15 s, so report it through a completion."""
         with HeliosRelativeMove._base_lock, self._lock:
+            # An explicit stop targets the servo even when this move card is idle.
             if self._interrupt_servo():
                 return {"state": "stopping", "stopped": False, "message": "check base_servo.info for stop confirmation"}
             if self._proc is None and self._stop_fault is None and not self._stops_pending:

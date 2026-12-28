@@ -114,6 +114,8 @@ rokae-helios:
   # Shutdown confirms the arm is standing still: halt, up to 4 s of feedback
   # polling, then cancel and a queue check, each RPC capped at 6 s.
   # Service-wide, even when servo is off. Keep 30 s for arm shutdown. A retry can
-  # need 40 s for stop_only, fresh feedback and ACP, plus 5 s scheduling slack.
+  # need 40 s for stop_only, feedback and cleanup, plus 5 s scheduling slack.
+  # Core's driver stop (5 s) and forced removal bypass this budget. Quiesce
+  # actions and verify release first. See README before enabling live control.
   stop_grace_period: 75s
   restart: always
