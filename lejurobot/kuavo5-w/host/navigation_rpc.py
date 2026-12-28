@@ -15,6 +15,173 @@ import base64
 import fcntl
 import shutil
 import urllib.request
+from contextlib import contextmanager
+import stat
+
+STOP_EPOCH_PATH = '/tmp/motus-kuavo-native-stop-epoch'
+
+
+@contextmanager
+def stop_epoch_file(exclusive=False):
+    fd = os.open(STOP_EPOCH_PATH, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise RuntimeError('native_navigation_stop_epoch_insecure')
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        with os.fdopen(fd, 'r+', closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(fd)
+
+
+def stop_epoch(advance=False):
+    with stop_epoch_file(advance) as stream:
+        value = int(stream.read() or '0')
+        if advance:
+            value += 1
+            stream.seek(0)
+            stream.write(str(value))
+            stream.truncate()
+            stream.flush()
+        return value
+
+
+def guarded_navigation_release(expected_epoch, release):
+    # A stop increments under an exclusive lock before dispatching its hold.
+    # It either prevents this release, or follows an already-started release.
+    with stop_epoch_file() as stream:
+        if int(stream.read() or '0') != expected_epoch:
+            raise RuntimeError('native_navigation_superseded_by_stop')
+        return release()
+
+
+def tracker_live_message(message):
+    header = getattr(message, '_connection_header', {}) or {}
+    return header.get('callerid') == '/lqr_path_track' and header.get('latching') == '0'
+
+
+def confirm_software_stop(rospy, expected, require_healthy=False):
+    from jaten_msgs.msg import RobotChassisState
+    end = time.monotonic() + 3.
+    while time.monotonic() < end:
+        state = rospy.wait_for_message('/jaten_behavior_manager/robot_state', RobotChassisState, timeout=1.)
+        if require_healthy and (state.estop or state.bumper or state.driver_error):
+            raise RuntimeError('chassis_hardware_stop_or_fault_active')
+        if state.soft_estop == expected:
+            return
+    raise RuntimeError('chassis_software_stop_feedback_unconfirmed')
+
+
+def confirm_empty_held_tracker(rospy, Odometry):
+    """A rejected cancel is idempotent only with an empty, finished tracker."""
+    from jaten_msgs.msg import PathTrackState, MotionState
+    confirm_software_stop(rospy, True)
+    def empty():
+        path = rospy.wait_for_message('/mpc_path_track/path_track_state', PathTrackState, timeout=2.)
+        motion = rospy.wait_for_message('/mpc_path_track/motion_state', MotionState, timeout=2.)
+        if (not tracker_live_message(path) or not tracker_live_message(motion)
+                or path.num_edge_remain != 0 or list(path.edges_remain)
+                or motion.motion_type != 2):
+            raise RuntimeError('native_tracker_cancel_rejected_and_not_empty')
+    empty()
+    confirm_stationary(rospy, Odometry)
+    empty()
+    confirm_software_stop(rospy, True)
+
+
+def tracker_process_identity():
+    """A respawned LQR process cannot confirm the previous goal's path."""
+    import rosgraph
+    import xmlrpc.client
+    class BoundedTransport(xmlrpc.client.Transport):
+        def make_connection(self, host):
+            connection = super().make_connection(host)
+            connection.timeout = 1.
+            return connection
+    try:
+        uri = rosgraph.Master('/motus_navigation_rpc').lookupNode('/lqr_path_track')
+        with xmlrpc.client.ServerProxy(uri, transport=BoundedTransport()) as proxy:
+            code, _, pid = proxy.getPid('/motus_navigation_rpc')
+        if code != 1 or type(pid) is not int or pid <= 0:
+            raise ValueError('invalid_pid')
+        return uri, pid
+    except Exception:
+        raise RuntimeError('native_navigation_tracker_unavailable') from None
+
+
+def select_navigation_source(rospy, expected='nav_mpc_path_track'):
+    """One finite switch request with a new mux acknowledgement, never a latch."""
+    import threading
+    from std_msgs.msg import String
+    if expected not in ('nav_mpc_path_track', 'nav_mpc_move_base'):
+        raise ValueError('unsupported_navigation_source')
+    condition = threading.Condition()
+    seen = {'initial': False, 'sent': False, 'source': None}
+    def feedback(message):
+        with condition:
+            seen['initial'] = True
+            if seen['sent']:
+                seen['source'] = message.data
+            condition.notify_all()
+    subscriber = rospy.Subscriber('/twist_mux_new/out/nav_source_used', String, feedback, queue_size=10)
+    publisher = None
+    try:
+        publisher = rospy.Publisher('/twist_mux_new/in/switch/nav_source', String, queue_size=1, latch=False)
+        end = time.monotonic() + 3.
+        with condition:
+            while not seen['initial'] or not publisher.get_num_connections():
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError('native_navigation_mux_unavailable')
+                condition.wait(min(.05, remaining))
+            # Drain the initial retained value before issuing the switch.
+            seen['sent'] = True
+            publisher.publish(String(data=expected))
+            while seen['source'] != expected:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError('native_navigation_mux_handoff_unconfirmed')
+                condition.wait(remaining)
+    finally:
+        subscriber.unregister()
+        if publisher is not None:
+            publisher.unregister()
+
+
+def remote_joy_neutral(message, owner):
+    header = getattr(message, '_connection_header', {}) or {}
+    axes, buttons = getattr(message, 'axes', ()), getattr(message, 'buttons', ())
+    return (isinstance(owner, str) and owner.startswith('/')
+            and header.get('callerid') == owner and header.get('latching') == '0'
+            and len(axes) == 8 and len(buttons) == 11
+            and all(type(v) in (int, float) and math.isfinite(v) and abs(v) <= 1.05 for v in axes)
+            and all(abs(axes[i]) <= .03 for i in (0, 1, 3, 4, 6, 7))
+            and all(type(v) is int and v == 0 for v in buttons))
+
+
+def try_idle_handoff(rospy):
+    """Reuse a healthy idle AUTO chassis without cycling software_estop."""
+    from jaten_msgs.msg import MotionState, PathTrackState, RobotChassisState
+    from nav_msgs.msg import Odometry
+    state = rospy.wait_for_message('/jaten_behavior_manager/robot_state', RobotChassisState, timeout=2.)
+    if state.estop or state.bumper or state.driver_error:
+        raise RuntimeError('chassis_hardware_stop_or_fault_active')
+    if state.soft_estop or state.manual_mode or state.mapping or not state.driver_enable:
+        return None
+    motion = rospy.wait_for_message('/mpc_path_track/motion_state', MotionState, timeout=2.)
+    path = rospy.wait_for_message('/mpc_path_track/path_track_state', PathTrackState, timeout=2.)
+    if not tracker_live_message(motion) or not tracker_live_message(path):
+        raise RuntimeError('chassis_idle_handoff_feedback_stale')
+    if not (motion.motion_type == 2 and path.num_edge_remain == 0 and not list(path.edges_remain)):
+        return None
+    epoch = stop_epoch()
+    confirm_stationary(rospy, Odometry)
+    guarded_navigation_release(epoch, lambda: select_navigation_source(rospy, 'nav_mpc_move_base'))
+    return {'success': True, 'stationary': True, 'software_estop': False,
+            'old_task_cancelled': True, 'released': False,
+            'velocity_source': 'nav_mpc_move_base',
+            'completion_basis': 'fresh_idle_tracker_and_stationary_odometry'}
 
 
 def map_archive_read(operation, args, root=Path('/home/jt/jmap_config/jmaps')):
@@ -347,6 +514,8 @@ def main(request):
     types = {'navigate': MoveToTarget, 'check': CheckArrived, 'cancel': SetDispatchMode}
     operation = request['operation']
     args = request.get('args', {})
+    if operation in ('soft_stop', 'cancel'):
+        stop_epoch(advance=True)
     # Verify the native cancellation and submission really have one owner.
     services = dict(rosgraph.Master('/motus_navigation_rpc').getSystemState()[2])
     owners = [services.get(name, []) for name in names.values()]
@@ -362,12 +531,13 @@ def main(request):
             raise RuntimeError('native_navigation_service_abi_mismatch')
     if operation == 'probe':
         return {'owner': owners[0][0], 'services': names}
-    if operation in ('prepare', 'soft_stop'):
+    if operation in ('prepare', 'upper_handoff', 'soft_stop'):
+        preparation_epoch = stop_epoch()
         from jaten_msgs.msg import RobotChassisState
         proxy = rospy.ServiceProxy(names['cancel'], types['cancel'])
         def state():
             return rospy.wait_for_message('/jaten_behavior_manager/robot_state', RobotChassisState, timeout=2.)
-        def command(mode):
+        def command(mode, allow_empty_cancel=False):
             request['_command_unresolved'] = True
             try:
                 response = proxy(control_mode=mode)
@@ -376,30 +546,51 @@ def main(request):
                 raise
             request['_command_unresolved'] = False
             if not response.success:
+                if mode == 2 and allow_empty_cancel:
+                    confirm_empty_held_tracker(rospy, Odometry)
+                    return False
                 raise RuntimeError('chassis_preparation_command_rejected')
+            return True
         def healthy(value):
             if value.estop or value.bumper or value.driver_error:
                 raise RuntimeError('chassis_hardware_stop_or_fault_active')
         if operation == 'soft_stop':
             command(0)
-            command(2)
+            confirm_software_stop(rospy, True)
+            command(2, allow_empty_cancel=True)
             confirm_stationary(rospy, Odometry)
             if not state().soft_estop:
                 raise RuntimeError('chassis_soft_stop_unconfirmed')
-            return {'success': True, 'stationary': True, 'software_estop': True}
+            return {'success': True, 'stationary': True, 'software_estop': True,
+                    'older_release_fenced': True}
         request['_preparation_stage'] = 'read_fault_state'
         healthy(state())
-        request['_preparation_stage'] = 'cancel_old_task'
-        command(2)  # Cancel old tasks BEFORE releasing a software stop.
+        if operation == 'upper_handoff':
+            request['_preparation_stage'] = 'idle_handoff'
+            idle_result = try_idle_handoff(rospy)
+            if idle_result is not None:
+                return idle_result
+            request['_preparation_stage'] = 'hold_software_stop'
+            command(0)
+            confirm_software_stop(rospy, True)
+            request['_preparation_stage'] = 'cancel_old_task'
+            command(2, allow_empty_cancel=True)  # Cancel old tasks BEFORE releasing a software stop.
+        else:
+            request['_preparation_stage'] = 'cancel_old_task'
+            command(2)  # Cancel old tasks BEFORE releasing a software stop.
         request['_preparation_stage'] = 'confirm_cancel_stationary'
         confirm_stationary(rospy, Odometry)
         current = state()
         healthy(current)
         released = bool(current.soft_estop)
         try:
+            if operation == 'upper_handoff':
+                if current.manual_mode or current.mapping or not current.driver_enable:
+                    raise RuntimeError('boot_remote_requires_healthy_auto_nonmapping')
+                select_navigation_source(rospy, 'nav_mpc_move_base')
             if released:
                 request['_preparation_stage'] = 'release_software_stop'
-                command(1)
+                guarded_navigation_release(preparation_epoch, lambda: command(1))
             request['_preparation_stage'] = 'confirm_release_state'
             end = time.monotonic() + 3.
             while time.monotonic() < end:
@@ -408,8 +599,11 @@ def main(request):
                 if not current.soft_estop:
                     request['_preparation_stage'] = 'confirm_release_stationary'
                     confirm_stationary(rospy, Odometry)
-                    return {'success': True, 'stationary': True, 'software_estop': False,
-                            'old_task_cancelled': True, 'released': released}
+                    result = {'success': True, 'stationary': True, 'software_estop': False,
+                              'old_task_cancelled': True, 'released': released}
+                    if operation == 'upper_handoff':
+                        result['velocity_source'] = 'nav_mpc_move_base'
+                    return result
             raise RuntimeError('chassis_release_feedback_unconfirmed')
         except Exception:
             try:
@@ -449,13 +643,23 @@ def main(request):
     return {name: getattr(response, name) for name in response.__slots__}
 
 
-def confirm_stationary(rospy, Odometry):
+def confirm_stationary(rospy, Odometry, guard=None):
     # A successful cancel response alone is not evidence of stopping.
     # Require new, distinctly stamped, stationary odometry spanning .3s.
     issued = time.time()
     end, since, previous = time.monotonic() + 5., None, None
     while time.monotonic() < end:
-        msg = rospy.wait_for_message('/odom', Odometry, timeout=1.)
+        if guard is not None:
+            guard()
+        try:
+            msg = rospy.wait_for_message('/odom', Odometry, timeout=.1 if guard is not None else 1.)
+        except rospy.ROSException:
+            if guard is None:
+                raise
+            guard()
+            continue
+        if guard is not None:
+            guard()
         stamp = msg.header.stamp.to_sec()
         if stamp <= issued or not 0 <= time.time() - stamp <= .5 or (previous is not None and stamp <= previous):
             continue
@@ -470,18 +674,27 @@ def confirm_stationary(rospy, Odometry):
     raise RuntimeError('native_navigation_stop_not_confirmed')
 
 
+def rpc_error_code(exc):
+    value = str(exc)
+    if (isinstance(exc, RuntimeError) and re.fullmatch(r'[a-z][a-z0-9_]{0,159}', value)
+            and value.startswith(('native_', 'chassis_', 'boot_remote_'))):
+        return value
+    return 'native_navigation_rpc_failed'
+
+
 if __name__ == '__main__':
     request = None
     try:
         request = json.load(sys.stdin)
         print(json.dumps({'ok': True, 'result': main(request)}), flush=True)
-    except Exception:
+    except Exception as exc:
         # A completed rejection/feedback failure can be stopped and retried.
         # A ROS transport failure may leave the controller service executing.
-        if isinstance(request, dict) and request.get('operation') == 'prepare':
+        if isinstance(request, dict) and request.get('operation') in ('prepare', 'upper_handoff'):
             result = {'success': False, 'stage': request.get('_preparation_stage', 'validate_runtime'),
+                      'error_code': rpc_error_code(exc),
                       'delivery_uncertain': bool(
                 request.get('_command_unresolved') or request.get('_older_command_unresolved'))}
             print(json.dumps({'ok': True, 'result': result}), flush=True)
         else:
-            print(json.dumps({'ok': False, 'error': 'native_navigation_rpc_failed'}), flush=True)
+            print(json.dumps({'ok': False, 'error': rpc_error_code(exc)}), flush=True)

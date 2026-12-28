@@ -23,6 +23,7 @@ from .odometry import HeliosOdometry, chassis_feedback
 from .joint_move import HeliosJointMove, TOOL_NAME
 from .joint_controller import InexJointController
 from .relative_move import HeliosRelativeMove
+from .chassis_move import HeliosChassisMove
 from .waist import HeliosWaist
 from .audio import HeliosMic, HeliosSpeaker
 from .head_position import SHUTDOWN_TIMEOUT, HeliosHeadPosition
@@ -48,13 +49,16 @@ def main():
     if motion_enabled:
         arm_control = InexJointController(state_url)
     head = HeliosHeadPosition(arm_control, motion_gate=motion_gate)
+    relative_move, base_drive = HeliosRelativeMove(config), HeliosChassisMove(config)
+    HeliosRelativeMove.share_base(relative_move, base_drive)  # one card drives the base at a time
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
                depth_card,
                HeliosImu(config, namespace, ros2),
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
-               HeliosRelativeMove(config),
+               relative_move,
+               base_drive,
                HeliosJointMove(config, controller=arm_control),
                HeliosWaist(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),

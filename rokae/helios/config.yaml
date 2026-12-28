@@ -39,6 +39,18 @@ depth_cameras:
 imu_cameras:
   head: {uid: gmsl2-0, frame_id: helios_gemini_head_imu_frame}
   chest: {uid: gmsl2-2, frame_id: helios_gemini_chest_imu_frame}
+# base_drive: open-loop timed movement (same SDK host/port as odometry above).
+chassis_motion_enabled: false  # opt in per deployment: HELIOS_CHASSIS_MOTION_ENABLED=1
+chassis_allow_lateral: false   # opt in per deployment: HELIOS_CHASSIS_ALLOW_LATERAL=1
+chassis_max_linear_m_s: 1.5     # vx and vy together; the fastest speed tested on the robot, may only be lowered
+chassis_max_angular_deg_s: 180  # tested, may only be lowered
+chassis_max_duration_s: 12      # one move; the longest one tested, raise deliberately (at most 3525)
+# base_drive calibration per direction (forward, backward, left, right, turn_left, turn_right).
+# Enter the error measured at a speed (measured - requested, m or deg) and it is compensated, e.g.
+# {forward: {error: [[0.5, 0.03], [1.0, 0.08]]}, turn_left: {error: [[90, -4]]}}.
+# The base model (scale, accel, decel, lag_s) defaults to CALIBRATION in chassis_move.py.
+# HELIOS_BASE_DRIVE_CALIBRATION takes the same mapping as JSON and wins.
+chassis_calibration: {}
 # Audio: iFlytek AIUI USB array (8 ch, 16 kHz) and onboard codec line-out.
 mic_device: plughw:CARD=AIUIUSBMC,DEV=0
 mic_channels: 8
