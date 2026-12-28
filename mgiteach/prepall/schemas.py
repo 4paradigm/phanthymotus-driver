@@ -179,7 +179,7 @@ def _validate_safe_filename(value: str, label: str) -> str:
 
 
 def validate_load_deck_by_path(args: dict) -> tuple[str, str, str, str]:
-    user_name = str(args.get("user_name", "admin") or "admin").strip()
+    user_name = _validate_safe_filename(str(args.get("user_name", "admin") or "admin").strip(), "user_name")
     deck_path = _validate_safe_filename(str(args.get("deck_json_path", "") or "").strip(), "deck_json_path")
     project_name = _validate_safe_filename(str(args.get("run_project_name", "") or "").strip(), "run_project_name")
     project_type = str(args.get("run_project_type", "") or "").strip()
@@ -656,7 +656,7 @@ CARD_SPECS: dict[str, dict] = {
             "move_claw_to_safe": ([], [], "Move gripper claw to safe position (ACP async)"),
             "initialize_data": ([], [], "Clear residual deck, sample, and tip state from previous runs (ACP async)"),
             "stop_all_device": ([], [], "Emergency stop all hardware (bypasses ACP barrier via on_interrupt_motion; not fired on chat barge-in)"),
-            "resolve_dialog": (["dialog_id", "user_selection", "user_content"], ["user_selection"], "Respond to a blocking dialog (status 700, bypasses ACP barrier via on_interrupt_dialog); note 3 - Stop aborts the active protocol"),
+            "resolve_dialog": (["dialog_id", "user_selection", "user_content"], ["user_selection"], "Respond to a blocking dialog (status 700); note 3 - Stop aborts the active protocol"),
         },
         "properties": {
             "dialog_id": {"type": "string", "description": "Blocking dialog ID; leave empty to match all pending commands"},
@@ -666,7 +666,6 @@ CARD_SPECS: dict[str, dict] = {
         "async_actions": ["initialize", "home_all", "move_robot_to_safe", "move_claw_to_safe", "initialize_data"],
         "hooks": {
             "on_interrupt_motion": {"action": "stop_all_device", "params": {}},
-            "on_interrupt_dialog": {"action": "resolve_dialog", "params": {"user_selection": "5"}},
         },
     },
     "worktable": {

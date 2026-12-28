@@ -410,6 +410,8 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
         for bad_path in ("../secret.json", "/etc/passwd", "sub\\deck.json"):
             with self.assertRaises(ValueError):
                 dev.dispatch("worktable", "load_deck_by_path", {"deck_json_path": bad_path})
+            with self.assertRaises(ValueError):
+                dev.dispatch("worktable", "load_deck_by_path", {"deck_json_path": "Deck.json", "user_name": bad_path})
         _, evt = run_async_action(dev, acp, "worktable", "reset_deck", {})
         self.assertEqual(evt[1], "completed")
         self.assertEqual(evt[2]["state"], "confirmed")
@@ -733,12 +735,18 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
         self.assertEqual([n for n, t in manifest_cards if t == "actuator"], list(ACTUATOR_CARDS))
 
         with patch.dict(os.environ, {}, clear=True):
-            # Default (unset mode + unset URL) stays up in fail-closed unconfigured state instead of crash-looping.
+            # Default (unset mode + unset URL) stays up and reports state="error" so Agent Core
+            # marks cards failed instead of falling through to "ready" on an unknown state string.
             unconfigured_plugins = device.build_plugins({})
             self.assertEqual([(p.get_tool()["name"], p.get_tool()["type"]) for p in unconfigured_plugins], manifest_cards)
             unconfigured_map = {p.name: p for p in unconfigured_plugins}
-            self.assertEqual(unconfigured_map["device_status"].dispatch("start", {})["state"], "unconfigured")
-            self.assertEqual(unconfigured_map["device"].dispatch("info", {})["state"], "unconfigured")
+            start_reply = unconfigured_map["device_status"].dispatch("start", {})
+            info_reply = unconfigured_map["device"].dispatch("info", {})
+            self.assertEqual(start_reply["state"], "error")
+            self.assertFalse(start_reply["configured"])
+            self.assertEqual(info_reply["state"], "error")
+            self.assertFalse(info_reply["configured"])
+            self.assertIn("PREPALL_ISW_URL", info_reply["error"])
             with self.assertRaises(ValueError) as ctx:
                 unconfigured_map["device_status"].dispatch("device_status", {})
             self.assertIn("PREPALL_ISW_URL", str(ctx.exception))
@@ -840,20 +848,17 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
                     self.assertEqual(schema["x-completion"]["timeout"], expected_acp)
                     self.assertGreater(schema["x-completion"]["timeout"], cfg["control_timeout_s"] + cfg["timeout_s"])
                     self.assertEqual(set(schema["properties"]["action"]["enum"]), set(schema["x-action-params"]))
-                # Only global device interrupts (stop_all_device, resolve_dialog) bind non-barge-in on_interrupt_*;
-                # scoped module stops intentionally omit x-hooks so stopping one module does not cancel pipetting.
+                # Only global e-stop (stop_all_device) binds non-barge-in on_interrupt_motion;
+                # resolve_dialog and scoped module stops omit x-hooks so they never cancel active pipetting.
                 self.assertNotIn("x-hooks", tools["modules"]["inputSchema"])
                 if cfg["mode"] == "live_readonly":
                     self.assertNotIn("x-hooks", tools["device"]["inputSchema"])
                 else:
                     dev_hooks = tools["device"]["inputSchema"]["x-hooks"]
-                    self.assertEqual(dev_hooks["on_interrupt_motion"], {"action": "stop_all_device", "params": {}})
-                    self.assertEqual(dev_hooks["on_interrupt_dialog"], {"action": "resolve_dialog", "params": {"user_selection": "5"}})
+                    self.assertEqual(dev_hooks, {"on_interrupt_motion": {"action": "stop_all_device", "params": {}}})
                     self.assertNotIn("on_interrupt_all", dev_hooks)
                     self.assertNotIn("on_interrupt_speak", dev_hooks)
-                    self.assertTrue(all(h.startswith("on_interrupt") for h in dev_hooks))
-                    for binding in dev_hooks.values():
-                        self.assertIn("params", binding)
+                    self.assertNotIn("on_interrupt_dialog", dev_hooks)
 
                     # Every declared x-hooks binding must succeed when fired directly with only its params.
                     ok_client, _ = make_client(lambda *_: {"id": 0, "isSuccess": True, "message": ""})

@@ -215,7 +215,7 @@ class ISWDevice:
         if self.readonly:
             # Deliberate safety policy: live_readonly forbids ALL writes (including stop_all_device)
             # so a read-only monitoring container cannot halt a protocol started by another operator.
-            raise ValueError(f"当前为 {self.mode} 只读模式，禁止执行写控制动作 {action}")
+            raise ValueError(f"当前为 {self.mode} 只读模式，禁止执行写控制动作 {action}（本模式只读，请勿重试）")
         if tool_name == "device":
             return self._dispatch_device(action, args)
         if tool_name == "worktable":
@@ -747,6 +747,8 @@ class ISWDevice:
         except RuntimeError as exc:
             return {"state": "accepted", **extra, "readback_error": str(exc)}
         if expected is None:
+            # Deliberately fail-closed: without a verifiable expected readback value,
+            # an unconfirmed write stays "accepted" (so ACP receives status="error").
             return {"state": "accepted", **extra, action: status}
         value = self.field(status, key)
         if expected is True:
@@ -824,8 +826,11 @@ class PrepALLCard:
         if action == "start":
             self._stopped = False
             if not configured:
+                # Report state="error" so Agent Core's tool_state_of() marks the card failed
+                # instead of falling through to "ready" on an unrecognised state string.
                 reply = {
-                    "state": "unconfigured",
+                    "state": "error",
+                    "configured": False,
                     "error": f"mode={self.mode} 尚未配置 PREPALL_ISW_URL / isw_url",
                     "mode": self.mode,
                 }
@@ -842,7 +847,8 @@ class PrepALLCard:
         if action == "info":
             if not configured:
                 reply = {
-                    "state": "unconfigured",
+                    "state": "error",
+                    "configured": False,
                     "error": f"mode={self.mode} 尚未配置 PREPALL_ISW_URL / isw_url",
                     "mode": self.mode,
                 }

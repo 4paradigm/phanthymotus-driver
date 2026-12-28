@@ -4,7 +4,7 @@ FROM ${ROS_BASE_IMAGE}
 # no pip install needed.
 WORKDIR /work
 COPY common/ ./common/
-COPY main.py device.py schemas.py config.yaml ./
+COPY *.py config.yaml ./
 COPY deploy/ /deploy/
 ENV PYTHONUNBUFFERED=1
 ENV RCUTILS_COLORIZED_OUTPUT=0
