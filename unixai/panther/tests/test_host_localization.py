@@ -1,6 +1,7 @@
 """Offline tests for host-managed static localization in controlled_spatial."""
 import io
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from controlled_spatial import ControlledSpatialPlugin
+from controlled_spatial import ControlledSpatialPlugin, filter_body_returns
 
 
 class HostLocalizationTest(unittest.TestCase):
@@ -161,7 +162,7 @@ class HostLocalizationTest(unittest.TestCase):
             result = p.dispatch('load_map', {'map_name': 'room'})
             self.assertEqual(result['state'], 'localizing')
             self.assertIn('did not settle', result['error'])
-            self.assertGreaterEqual(fake_now, 20.0)
+            self.assertGreaterEqual(fake_now, 18.0)
             self.assertFalse(p.localization_verified)
             nav_result = p.dispatch('navigate_to_pose', {'x': 1.0, 'y': 0.0, 'yaw': 0.0})
 
@@ -400,7 +401,7 @@ class HostLocalizationTest(unittest.TestCase):
             with patch('controlled_spatial.socket.socket', return_value=ok_sock):
                 res = p._host_mode('static', 'room')
             self.assertEqual(res, {'ok': True, 'mode': 'static'})
-            ok_sock.settimeout.assert_called_once_with(45)
+            ok_sock.settimeout.assert_called_once_with(25)
             ok_sock.connect.assert_called_once_with(str(self.sock_path))
             sent = json.loads(ok_sock.sendall.call_args.args[0].decode('utf-8'))
             self.assertEqual(sent, {'action': 'static', 'map_name': 'room'})
@@ -418,6 +419,29 @@ class HostLocalizationTest(unittest.TestCase):
             with patch('controlled_spatial.socket.socket', return_value=refused_sock):
                 with self.assertRaisesRegex(RuntimeError, 'Connection refused'):
                     p._host_mode('mapping')
+
+
+    def test_bundled_self_filter_box_filters_chassis_and_keeps_external_points(self):
+        import numpy as np
+        import yaml
+
+        cfg_path = Path(__file__).resolve().parents[1] / 'config.yaml'
+        cfg = yaml.safe_load(cfg_path.read_text(encoding='utf-8'))
+        box = cfg['plugins']['controlled_spatial']['self_filter_box_m']
+        self.assertEqual(box, [-0.28, 0.28, -0.23, 0.23])
+        for x, y, should_filter in (
+            (0.273, -0.18, True),
+            (-0.27, 0.22, True),
+            (0.0, 0.30, False),
+            (0.33, 0.0, False),
+        ):
+            scan = SimpleNamespace(
+                header=object(), angle_min=math.atan2(y, x), angle_increment=0.0,
+                range_min=0.05, range_max=10.0, ranges=[math.hypot(x, y)],
+            )
+            filtered, count = filter_body_returns(scan, np.eye(4), box)
+            self.assertEqual(count, 1 if should_filter else 0, (x, y))
+            self.assertEqual(math.isnan(filtered.ranges[0]), should_filter, (x, y))
 
 
 if __name__ == '__main__':

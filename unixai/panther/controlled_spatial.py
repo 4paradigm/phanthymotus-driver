@@ -436,7 +436,8 @@ class ControlledSpatialPlugin:
         request = {'action': action} if map_name is None else {'action': action, 'map_name': map_name}
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                client.settimeout(45)
+                # Keep cumulative wait steps under Agent Core's 60 s tool call timeout.
+                client.settimeout(25)
                 client.connect(str(self.host_socket))
                 client.sendall((json.dumps(request) + '\n').encode('utf-8'))
                 with client.makefile('rb') as stream:
@@ -516,7 +517,7 @@ class ControlledSpatialPlugin:
         with self.lock:
             if self.nav:
                 raise RuntimeError('Stop navigation before setting the pose')
-        if not self._wait_until(lambda: self.initial_pose_pub.get_subscription_count() > 0, timeout=15):
+        if not self._wait_until(lambda: self.initial_pose_pub.get_subscription_count() > 0, timeout=12):
             raise RuntimeError('No localization subscriber on /initialpose')
         message = self.initial_pose_type()
         stamp = self.node.get_clock().now()
@@ -538,7 +539,7 @@ class ControlledSpatialPlugin:
 
         # Check the live base-frame TF after the seed, allowing for SLAM's
         # scan-matching period. A cached /pose message cannot confirm the seed.
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 8
         stable_since = None
         last_stamp = stamp_s
         while time.monotonic() < deadline:
@@ -656,7 +657,7 @@ class ControlledSpatialPlugin:
             if host:
                 self._host_mode('mapping')
             try:
-                if host and not self._wait_until(lambda: self.services['reset'].service_is_ready(), timeout=30):
+                if host and not self._wait_until(lambda: self.services['reset'].service_is_ready(), timeout=20):
                     raise RuntimeError('/unix_slam/reset is unavailable')
                 self._call('reset')
                 self._call('set_localization_mode', data=False)
@@ -753,7 +754,7 @@ class ControlledSpatialPlugin:
                 return {**result, 'message': 'This map has no saved start pose. Build and save a new map to use verified navigation.'}
             result['seed_source'] = 'mapping_start_pose'
             try:
-                if not self._wait_until(lambda: self.grid is not None, timeout=30 if host else 8):
+                if not self._wait_until(lambda: self.grid is not None, timeout=12 if host else 8):
                     raise RuntimeError('No fresh occupancy grid after loading the map')
                 pose = self._localize(seed)
             except RuntimeError as exc:

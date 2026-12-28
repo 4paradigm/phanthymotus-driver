@@ -203,10 +203,10 @@ plugins:
     # Set to "" on dual-lidar variants whose native merger already works.
     single_lidar_topic: "/lidar_front/scan"
     base_frame: "base_link"
-    # Box in base_link x/y: the 0.45 x 0.65 m body, plus 0.055 m in front for
-    # self returns seen up to x=0.273. Leaked returns become a Nav2 obstacle on
+    # Chassis box in base_link x/y from the vendor mh3_movebase base_link mesh
+    # (x +-0.277 m, y +-0.227 m). Leaked body returns become a Nav2 obstacle on
     # the robot itself. Ray frame and time stay intact for SLAM's own TF lookup.
-    self_filter_box_m: [-0.225, 0.28, -0.325, 0.325]
+    self_filter_box_m: [-0.28, 0.28, -0.23, 0.23]
     require_origin_localization: true
     navigator_state_service: "/bt_navigator/get_state"
     native_slam_pcd_dir: "/opt/phanthy-motus/data/maps"
@@ -214,7 +214,8 @@ plugins:
     vendor_map_dir: "/home/unix_ai/map_dir"
     service_timeout_s: 20
     navigation_timeout_s: 180
-    # Must match Nav2 vx_max on the robot; if Nav2 is lower, motion is slower, never faster.
+    # Sent as a percentage of this value to /speed_limit, so speed is accurate in m/s only
+    # when this matches Nav2 vx_max (higher Nav2 vx_max moves faster; lower moves slower).
     navigation_max_speed_mps: 0.4
     approach_speed_mps: 0.15
     approach_distance_m: 1.0
