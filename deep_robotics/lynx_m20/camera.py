@@ -1,21 +1,22 @@
 """On-demand RTSP camera bridge for the Lynx M20."""
 
-import selectors
-import subprocess
+import select
 import threading
 import time
 from array import array
+from subprocess import PIPE
 
+from common.camera_info import build as camera_info
 from common.rtsp_jpeg import camera_process, jpeg_frames
 from common.vendor_runtime import tool
-from deep_robotics.lynx_m20.camera_specs import HEIGHT, WIDTH, declare as declare_camera
+
+WIDTH, HEIGHT = 480, 360
 
 
 def _ffmpeg_command(url: str) -> list[str]:
-    # Wait for a keyframe on every connection before emitting JPEGs.
+    # Wait for a keyframe, then keep at most one frame per 30 Hz tick.
     video_filter = (
         r"select=if(key\,st(0\,1)\,ld(0)),"
-        # One frame per 30 Hz tick. Allow for rounding at exact frame boundaries.
         r"select=isnan(prev_selected_t)+gt(floor(t*30+1e-6)\,floor(prev_selected_t*30+1e-6)),"
         f"scale='min({WIDTH},iw)':'min({HEIGHT},ih)':force_original_aspect_ratio=decrease:"
         f"force_divisible_by=2:flags=fast_bilinear,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
@@ -24,17 +25,15 @@ def _ffmpeg_command(url: str) -> list[str]:
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
         "-rtsp_transport", "tcp", "-stimeout", "5000000", "-threads", "2",
         "-fflags", "+discardcorrupt", "-flags", "low_delay", "-err_detect", "explode",
-        "-filter_threads", "1", "-i", url,
-        "-map", "0:v:0", "-an", "-vf", video_filter, "-vsync", "vfr",
+        "-filter_threads", "1", "-i", url, "-map", "0:v:0", "-an", "-vf", video_filter, "-vsync", "vfr",
         "-threads", "1", "-q:v", "5", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
     ]
 
 
 class M20CameraPlugin:
     PREFIX = "camera"
-    STALE_SECONDS = 5.0
-    STARTUP_SECONDS = 10.0
-    MISSING_REFERENCE = b"Could not find ref with POC"
+    LIFECYCLE_STATES = {"info": "ready", "start": "running", "stop": "idle"}
+    STARTUP_SECONDS, STALE_SECONDS = 10.0, 5.0
     STREAM_LOST = "RTSP stream stopped delivering frames"
 
     def __init__(self, nodes, namespace: str, name: str, url: str):
@@ -42,33 +41,21 @@ class M20CameraPlugin:
 
         self.name, self.url = name, url
         self.core, self.native = nodes.core, nodes.native
-        self.clock = nodes.robot.get_clock()
-        self._image_type = CompressedImage
+        self.clock, self._image_type = nodes.robot.get_clock(), CompressedImage
         self.topic = f"/{namespace}/lynx_m20/{name}"
         self.topic_out = [{"topic": self.topic, "format": "image/jpeg"}]
-        self.camera_info = declare_camera(name, self.topic, self.topic_out[0]["format"])
+        camera_id = f"deep_robotics/lynx_m20/{name}"
+        self.camera_info = [camera_info(**self.topic_out[0], id=camera_id, width=WIDTH, height=HEIGHT,
+                                        half_fov_rad=None, source="unknown", pipeline=[camera_id])]
         self.publisher = self.core.create_publisher(CompressedImage, self.topic, 2)
-        self._lock = threading.Lock()
-        self._stop = threading.Event()
+        self._lock, self._stop = threading.Lock(), threading.Event()
         self._stop.set()
         self._thread = self._process = None
-        self._startup_deadline = 0.0
-        self._last_frame_at = self._last_error = self._publish_failure = None
 
-    def get_tool(self) -> dict:
+    def get_tool(self):
         return tool(self.name, "sensor", f"山猫 M20 {self.name} JPEG 图像流", topic_out=self.topic_out)
 
-    def start(self):
-        """Bundle startup is idle. Only the canvas starts a stream."""
-
-    def _start_stream_locked(self):
-        if self._thread and self._thread.is_alive():
-            return
-        self._startup_deadline = time.monotonic() + self.STARTUP_SECONDS
-        self._last_frame_at = self._last_error = self._publish_failure = None
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name=f"m20-camera-{self.name}", daemon=True)
-        self._thread.start()
+    def start(self): pass  # Only a canvas start request opens the camera.
 
     def stop(self):
         with self._lock:
@@ -81,118 +68,96 @@ class M20CameraPlugin:
         if action == "stop":
             self.stop()
         with self._lock:
-            if action == "start":
-                self._start_stream_locked()
-            result = self._status(action)
-        result["topic_out"] = self.topic_out
+            alive = self._thread and self._thread.is_alive()
+            if action == "start" and not alive:
+                self._startup_deadline = time.monotonic() + self.STARTUP_SECONDS
+                self._last_frame_at = self._last_error = self._publish_failure = None
+                self._stop.clear()
+                self._thread = threading.Thread(target=self._run, name=f"m20-{self.name}", daemon=True)
+                self._thread.start()
+            stream, details = self._status()
+        state = self.LIFECYCLE_STATES.get(action, stream)
+        if stream == "stopping" and action == "start":
+            details["error"] = "相机仍在停止"
+        if "error" in details:
+            state = "error"
+        result = dict(details, state=state, stream_state=stream, topic_out=self.topic_out)
         if action == "info":
-            result.update(camera_info=self.camera_info, power_on=self._power_on())
+            power = self.native.report(5)
+            side = "Front" if self.name == "camera_front" else "Back"
+            for key in ("PatrolDevice", "Items", "DevEnable", "Video", side):
+                power = power.get(key) if isinstance(power, dict) else None
+            power_on = bool(power) if type(power) is int and power in (0, 1) else None
+            result.update(camera_info=self.camera_info, power_on=power_on)
         elif action not in ("start", "stop"):
             result.update(source_url=self.url, source_format="video/h265")
         return result
-
-    def _power_on(self):
-        side = "Front" if self.name == "camera_front" else "Back"
-        power = self.native.report(5)
-        for key in ("PatrolDevice", "Items", "DevEnable", "Video", side):
-            power = power.get(key) if isinstance(power, dict) else None
-        return bool(power) if type(power) is int and power in (0, 1) else None
 
     def _run(self):
         command = _ffmpeg_command(self.url)
         while not self._stop.is_set():
             try:
-                with camera_process(command, stderr=subprocess.PIPE) as process:
+                with camera_process(command, stderr=PIPE) as proc:
                     with self._lock:
-                        self._process, self._last_frame_at = process, None
-                    self._publish_frames(self._read_pipe(process))
-                code = process.returncode
-                failure = None if code in (None, 0, -15) else f"ffmpeg exited with {code}"
+                        self._process, self._last_frame_at = proc, None
+                    self._publish_frames(self._read_pipe(proc))
+                error = f"ffmpeg exited with {proc.returncode}" if proc.returncode else self.STREAM_LOST
             except (OSError, ValueError) as exc:
-                failure = str(exc)
+                error = str(exc).replace(self.url, "RTSP")[:180]
             with self._lock:
-                self._process = None
-                if failure and not self._stop.is_set():
-                    self._last_error = failure
-            self._stop.wait(1.0)
+                self._process, self._last_error = None, error
+            self._stop.wait(1)
 
-    def _read_pipe(self, process):
-        stderr_tail = b""
-        startup_deadline = time.monotonic() + self.STARTUP_SECONDS
-        with selectors.DefaultSelector() as selector:
-            for stream in (process.stdout, process.stderr):
-                selector.register(stream, selectors.EVENT_READ)
-            while selector.get_map() and not self._stop.is_set():
-                with self._lock:
-                    last = self._last_frame_at
-                deadline = startup_deadline if last is None else last + self.STALE_SECONDS
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(self.STREAM_LOST)
-                events = selector.select(min(remaining, 0.25))
-                # Check stderr first: a valid JPEG can conceal a lost HEVC reference.
-                for key, _ in sorted(events, key=lambda item: item[0].fileobj is not process.stderr):
-                    stream = key.fileobj
-                    chunk = stream.read(65536)
-                    if not chunk:
-                        selector.unregister(stream)
-                    elif stream is process.stdout:
-                        yield chunk
-                    else:
-                        stderr_tail = (stderr_tail + chunk)[-4096:]
-                        if self.MISSING_REFERENCE in stderr_tail:
-                            if last is not None:
-                                raise ValueError("H.265 缺少参考帧，正在重新连接相机")
-                            stderr_tail = b""  # Mid-GOP join: wait for the first keyframe.
-        log = stderr_tail.decode(errors="replace").strip().splitlines()
-        if log:
-            raise ValueError(log[-1].replace(self.url, "RTSP")[:180])
+    def _read_pipe(self, proc):
+        # Check stderr first: a lost HEVC reference can still produce a valid JPEG.
+        pipes, log = [proc.stderr, proc.stdout], b""
+        startup = time.monotonic() + self.STARTUP_SECONDS
+        while pipes and not self._stop.is_set():
+            last = self._last_frame_at
+            if time.monotonic() >= (startup if last is None else last + self.STALE_SECONDS):
+                raise TimeoutError(self.STREAM_LOST)
+            ready, _, _ = select.select(pipes, [], [], 0.25)
+            if proc.stderr in ready:
+                data = proc.stderr.read(65536)
+                if not data:
+                    pipes.remove(proc.stderr)
+                log = (log + data)[-4096:]
+                if b"Could not find ref with POC" in log:
+                    if last is not None:
+                        raise ValueError("H.265 缺少参考帧，正在重新连接相机")
+                    log = b""
+            if proc.stdout in ready:
+                if not (data := proc.stdout.read(65536)):
+                    break
+                yield data
+        if log.strip():
+            raise ValueError(log.decode(errors="replace").strip().splitlines()[-1])
 
     def _publish_frames(self, chunks):
         for frame in jpeg_frames(chunks, latest_only=True):
-            message = self._image_type()
-            message.header.stamp = self.clock.now().to_msg()
-            message.format = "jpeg"
-            message.data = array("B", frame)
-            with self._lock:
-                if self._stop.is_set():
-                    return
-                self._last_frame_at, self._last_error = time.monotonic(), None
+            if self._stop.is_set():
+                return
+            image = self._image_type(format="jpeg", data=array("B", frame))
+            image.header.stamp = self.clock.now().to_msg()
             failure = None
             try:
-                self.publisher.publish(message)
+                self.publisher.publish(image)
             except Exception as exc:
                 failure = str(exc) or type(exc).__name__
             with self._lock:
-                self._publish_failure = failure
+                self._last_frame_at, self._last_error, self._publish_failure = time.monotonic(), None, failure
 
-    def _status(self, action):
-        if self._stop.is_set() and self._thread and self._thread.is_alive():
-            if action == "start":
-                return dict(state="error", stream_state="stopping", error="相机仍在停止")
-            return dict(state="stopping", stream_state="stopping")
-        # A concurrent restart after join belongs to the next session.
-        if action == "stop" or self._stop.is_set():
-            return dict(state="ready", stream_state="idle") if action == "info" else dict(state="idle")
+    def _status(self):
+        if self._stop.is_set():
+            return ("stopping" if self._thread and self._thread.is_alive() else "idle"), {}
         if failure := self.core.errors().get(self.topic) or self._publish_failure:
-            return dict(state="error", stream_state="publish_error", error=failure)
-
-        now, error = time.monotonic(), self._last_error
-        result = {"state": "waiting"}
+            return "publish_error", {"error": failure}
+        now = time.monotonic()
         if self._last_frame_at is not None:
             age = now - self._last_frame_at
-            result["last_frame_age_s"] = round(age, 3)
             if age <= self.STALE_SECONDS and self._process and self._process.poll() is None:
-                result["state"] = "running"
-            else:
-                error = error or self.STREAM_LOST
-        if error:
-            result.update(state="unavailable", error=error)
-        if action not in ("start", "info"):
-            return result
-        result["stream_state"] = result["state"]
-        if result["state"] == "running":
-            return result
+                return "running", {"last_frame_age_s": round(age, 3)}
+            return "unavailable", {"last_frame_age_s": round(age, 3), "error": self._last_error or self.STREAM_LOST}
         if now < self._startup_deadline:
-            return dict(result, state="running" if action == "start" else "loading", message="等待相机首帧")
-        return dict(result, state="error", error=error or "相机未收到有效帧")
+            return "waiting", {"message": "等待相机首帧"}
+        return "unavailable", {"error": self._last_error or "相机未收到有效帧"}

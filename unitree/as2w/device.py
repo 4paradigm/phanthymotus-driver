@@ -115,14 +115,11 @@ def _finite(value):
 
 def _timespec_ms(stamp):
     """Convert Unitree's TimeSpec to epoch milliseconds when usable."""
+    from common.odom import ros_stamp_ms
     try:
-        sec = int(stamp.sec)
-        nanosec = int(stamp.nanosec)
-    except (AttributeError, TypeError, ValueError):
+        return ros_stamp_ms(int(stamp.sec), int(stamp.nanosec))
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return None
-    if sec <= 0 and nanosec <= 0:
-        return None
-    return sec * 1000 + nanosec // 1_000_000
 
 
 def _quaternion_yaw(quaternion):

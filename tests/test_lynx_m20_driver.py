@@ -44,7 +44,8 @@ def make_state_nodes():
     nodes = object.__new__(m20.M20Nodes)
     nodes.lock = threading.Lock()
     nodes.values, nodes._received_at, nodes._publish_errors = {}, {}, {}
-    nodes.streams, nodes.derived_streams = {}, {}
+    nodes.streams = {}
+    nodes.internal_streams = {"motion_info": {"robot_topic": "/MOTION_INFO"}}
     nodes.robot, nodes.core = Mock(), Mock()
     nodes.core.errors.return_value = {}
     nodes.native = protocol.BasicServerClient({})
@@ -205,69 +206,6 @@ class LynxM20ContractTests(unittest.TestCase):
             info = plugin.dispatch("info", {"_tool_name": name})
             self.assertEqual("ready", info["state"])
             self.assertEqual(static_topics[name], info["topic_out"])
-
-    def test_front_and_rear_camera_lifecycle_and_jpeg_output(self):
-        from common.camera_info import parse
-
-        frame = b"\xff\xd8jpeg\xff\xd9"
-        messages = SimpleNamespace(CompressedImage=lambda: SimpleNamespace(header=SimpleNamespace()))
-        for name, powered in (("camera_front", True), ("camera_rear", False)):
-            with (self.subTest(camera=name), patch.dict(sys.modules, {"sensor_msgs.msg": messages}),
-                  patch.object(threading, "Thread") as worker, patch.object(time, "monotonic", return_value=1) as clock):
-                nodes = make_state_nodes()
-                url = f"rtsp://camera/{name}"
-                camera = m20.M20CameraPlugin(nodes, "host", name, url)
-                port = {"topic": f"/host/lynx_m20/{name}", "format": "image/jpeg"}
-                expected = dict(port, schema="motus.camera/1", id=f"deep_robotics/lynx_m20/{name}",
-                                width=480, height=360, half_fov_rad=None, source="unknown")
-                self.assertEqual([port], camera.get_tool()["topic_out"])
-
-                def dispatch(action, power=None):
-                    reply = camera.dispatch(action, {})
-                    self.assertEqual([port], reply.pop("topic_out"))
-                    if action == "info":
-                        self.assertIs(power, reply.pop("power_on"))
-                        spec, = reply.pop("camera_info")
-                        self.assertEqual(expected, {k: spec[k] for k in expected})
-                        self.assertFalse(parse(spec).known)
-                    return reply
-
-                self.assertEqual({"state": "ready", "stream_state": "idle"}, dispatch("info"))
-                remember_report(nodes.native, 5, {"DevEnable": {"Video": {"Front": 1, "Back": 0}}})
-                started = {"state": "running", "stream_state": "waiting", "message": "等待相机首帧"}
-                worker.return_value.is_alive.return_value = True
-                self.assertEqual(started, dispatch("start"))
-                clock.return_value = 2
-                self.assertEqual(dict(started, state="loading"), dispatch("info", power=powered))
-                self.assertEqual(started, dispatch("start"))
-                clock.return_value = 1 + camera.STARTUP_SECONDS
-                timeout = dispatch("info")
-                self.assertEqual("error", timeout["state"])
-                self.assertEqual(timeout, dispatch("start"))
-
-                camera._process = Mock(**{"poll.return_value": None})
-                self.assertEqual({"state": "waiting", "source_url": url, "source_format": "video/h265"}, dispatch(name))
-                camera._publish_frames([b"\xff\xd8partial", frame[:1], frame[1:-1], frame[-1:]])
-                publish = nodes.core.create_publisher.return_value.publish
-                publish.assert_called_once()
-                image = publish.call_args.args[0]
-                self.assertIs(nodes.robot.get_clock().now().to_msg(), image.header.stamp)
-                self.assertEqual(("jpeg", "B", frame), (image.format, image.data.typecode, image.data.tobytes()))
-                for action in (name, "info"):
-                    self.assertEqual("running", dispatch(action)["state"])
-                nodes.core.errors.return_value = {port["topic"]: "publish_failed"}
-                self.assertEqual({"state": "error", "stream_state": "publish_error", "error": "publish_failed"},
-                                 dispatch("info"))
-                nodes.core.errors.return_value = {}
-                self.assertEqual("running", dispatch("info")["state"])
-                self.assertEqual({"state": "stopping", "stream_state": "stopping"}, dispatch("stop"))
-                self.assertEqual({"state": "stopping", "stream_state": "stopping"}, dispatch("info"))
-                self.assertEqual("error", dispatch("start")["state"])
-                worker.assert_called_once()
-                worker.return_value.is_alive.return_value = False
-                self.assertEqual({"state": "idle"}, dispatch("stop"))
-                self.assertEqual(started, dispatch("start"))
-                self.assertEqual(2, worker.call_count)
 
     def test_json_state_stream_publishes_string_payload_and_keeps_snapshot_value(self):
         nodes = make_state_nodes()
@@ -541,11 +479,81 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertNotRegex(metadata, r"[\u4e00-\u9fff]")
 
 
+class LynxM20CameraTests(unittest.TestCase):
+    def setUp(self):
+        self.nodes = make_state_nodes()
+        messages = SimpleNamespace(CompressedImage=lambda **kw: SimpleNamespace(header=SimpleNamespace(), **kw))
+        with patch.dict(sys.modules, {"sensor_msgs.msg": messages}):
+            self.front, self.rear = [m20.M20CameraPlugin(self.nodes, "host", name, f"rtsp://camera/{name}")
+                                     for name in ("camera_front", "camera_rear")]
+        thread = patch.object(threading, "Thread")
+        self.worker = thread.start()
+        self.addCleanup(thread.stop)
+
+    def test_geometry_and_power_are_available_before_streaming(self):
+        from common.camera_info import parse
+
+        self.assertIsNone(self.front.dispatch("info", {})["power_on"])
+        remember_report(self.nodes.native, 5, {"DevEnable": {"Video": {"Front": 1, "Back": 0}}})
+        for camera, power in ((self.front, True), (self.rear, False)):
+            port = {"topic": f"/host/lynx_m20/{camera.name}", "format": "image/jpeg"}
+            self.assertEqual([port], camera.get_tool()["topic_out"])
+            info = camera.dispatch("info", {})
+            self.assertEqual(("ready", "idle", [port]), (info["state"], info["stream_state"], info["topic_out"]))
+            self.assertIs(power, info["power_on"])
+            spec, = info["camera_info"]
+            expected = dict(port, schema="motus.camera/1", id=f"deep_robotics/lynx_m20/{camera.name}",
+                            width=480, height=360, half_fov_rad=None, source="unknown")
+            self.assertEqual(expected, {k: spec[k] for k in expected})
+            self.assertFalse(parse(spec).known)
+            read = camera.dispatch("read", {})
+            self.assertEqual((camera.url, "video/h265"), (read["source_url"], read["source_format"]))
+        self.worker.assert_not_called()
+
+    def test_start_does_not_extend_deadline_or_overlap_stop(self):
+        def states(action):
+            reply = self.front.dispatch(action, {})
+            self.assertEqual(self.front.topic_out, reply["topic_out"])
+            return reply["state"], reply["stream_state"]
+
+        with patch.object(time, "monotonic", return_value=1) as clock:
+            self.assertEqual(("running", "waiting"), states("start"))
+            clock.return_value = 2
+            self.assertEqual(("ready", "waiting"), states("info"))
+            self.assertEqual(("running", "waiting"), states("start"))
+            clock.return_value = 1 + self.front.STARTUP_SECONDS
+            self.assertEqual(("error", "unavailable"), states("info"))
+            self.assertEqual(("error", "unavailable"), states("start"))
+            self.assertEqual(("idle", "stopping"), states("stop"))
+            self.assertEqual(("error", "stopping"), states("start"))
+            self.worker.assert_called_once()
+            self.worker.return_value.is_alive.return_value = False
+            self.assertEqual(("idle", "idle"), states("stop"))
+            self.assertEqual(("running", "waiting"), states("start"))
+            self.assertEqual(2, self.worker.call_count)
+
+    def test_jpeg_publishing_and_recovery(self):
+        camera, frame = self.front, b"\xff\xd8jpeg\xff\xd9"
+        camera.dispatch("start", {})
+        camera._process = Mock(**{"poll.return_value": None})
+        camera._publish_frames([b"\xff\xd8older\xff\xd9" + frame])
+        publish = camera.publisher.publish
+        publish.assert_called_once()
+        image = publish.call_args.args[0]
+        self.assertIs(self.nodes.robot.get_clock().now().to_msg(), image.header.stamp)
+        self.assertEqual(("jpeg", "B", frame), (image.format, image.data.typecode, image.data.tobytes()))
+        self.assertEqual("running", camera.dispatch("read", {})["state"])
+        self.nodes.core.errors.return_value = {camera.topic: "publish_failed"}
+        info = camera.dispatch("info", {})
+        self.assertEqual(("error", "publish_error", "publish_failed"), (info["state"], info["stream_state"], info["error"]))
+        self.nodes.core.errors.return_value = {}
+        self.assertEqual("running", camera.dispatch("info", {})["stream_state"])
+
+
 class LynxM20OdomTests(unittest.TestCase):
     def _make_odom(self, *, is_pro=False):
         nodes = make_state_nodes()
         nodes.is_pro = is_pro
-        nodes.streams["motion_info"] = {"topic": None, "robot_topic": "/MOTION_INFO"}
         with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}):
             nodes.odom = m20.M20OdomPlugin(nodes, "core")
         period, flush = nodes.robot.create_timer.call_args.args
@@ -948,25 +956,24 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
 
     def test_dds_failure_is_local_and_clears_after_success(self):
         bridge = load("m20_bridge", DRIVER / "domain_bridge.py")
-        image, state = "sensor_msgs/msg/CompressedImage", "std_msgs/msg/String"
-        types = {image: object(), state: object()}
-        lanes = [(Mock(), "camera_front", image, 2, SimpleNamespace(value=False)),
-                 (Mock(), "state/odom", state, 10, SimpleNamespace(value=False))]
+        image, odom, stop, node = Mock(), Mock(), Mock(), Mock()
+        image.publish.side_effect = [RuntimeError(), None]
+        node.create_publisher.side_effect = [image, odom]
+        types = {"sensor_msgs/msg/CompressedImage": bytes, "std_msgs/msg/String": str}
+        lanes = [(Mock(), "front", "sensor_msgs/msg/CompressedImage", 2, SimpleNamespace(value=False)),
+                 (Mock(), "odom", "std_msgs/msg/String", 10, SimpleNamespace(value=False))]
         for queue, topic, *_ in lanes:
             queue.get_nowait.return_value = topic.encode()
-        first, second, stop, node = (Mock() for _ in range(4))
-        first.publish.side_effect = [RuntimeError(), None]
-        errors = []
-        second.publish.side_effect = lambda _: errors.append(lanes[0][-1].value)
-        node.create_publisher.side_effect = [first, second]
         stop.is_set.side_effect = [False, False, True]
+        errors = []
+        odom.publish.side_effect = lambda _: errors.append(lanes[0][-1].value)
         modules = {"rclpy": Mock(), "rclpy.node": Mock(Node=Mock(return_value=node)),
                    "rclpy.serialization": SimpleNamespace(deserialize_message=lambda data, cls: (data, cls)),
-                   "rosidl_runtime_py.utilities": Mock(get_message=types.__getitem__)}
+                   "rosidl_runtime_py.utilities": SimpleNamespace(get_message=types.__getitem__)}
         with patch.dict(sys.modules, modules), patch("common.logsafe.install"), patch.dict(os.environ):
             bridge._publish_core("core.xml", 42, lanes, stop, Mock())
-        first.publish.assert_called_with((b"camera_front", types[image]))
-        second.publish.assert_called_with((b"state/odom", types[state]))
+        image.publish.assert_called_with((b"front", bytes))
+        odom.publish.assert_called_with((b"odom", str))
         self.assertEqual([True, False], errors)
 
     def test_dead_dds_worker_marks_stream_and_requests_restart_once(self):

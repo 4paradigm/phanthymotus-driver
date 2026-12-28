@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from threading import RLock
 from time import time_ns
 
+from common.odom import ros_stamp_ms
 from common.vendor_runtime import tool
 
 
@@ -91,11 +92,11 @@ class ThreeViewLive:
     @staticmethod
     def _reject_reason(message, now_ms):
         stamp = message.header.stamp
-        timestamp_ms = stamp.sec * 1000 + stamp.nanosec // 1_000_000
+        timestamp_ms = ros_stamp_ms(stamp.sec, stamp.nanosec)
+        if not timestamp_ms:
+            return "no_timestamp"
         age_ms = now_ms - timestamp_ms
         data = message.data
-        if timestamp_ms <= 0:
-            return "no_timestamp"
         if age_ms > MAX_AGE_MS:
             return "stale"
         if age_ms < -MAX_CLOCK_LEAD_MS:

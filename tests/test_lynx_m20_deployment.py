@@ -4,7 +4,6 @@ from __future__ import annotations
 import importlib.util
 import os
 import queue
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -35,12 +34,10 @@ bridge = load("lynx_m20_foundation_bridge", DRIVER / "domain_bridge.py")
 
 class DeploymentTests(unittest.TestCase):
     def test_camera_caps_fast_input_without_duplicating_slow_frames(self):
+        from common.ffmpeg import ffmpeg_executable
         from deep_robotics.lynx_m20.camera import _ffmpeg_command
 
-        exe = shutil.which("ffmpeg")
-        if not exe and importlib.util.find_spec("imageio_ffmpeg"):
-            import imageio_ffmpeg
-            exe = imageio_ffmpeg.get_ffmpeg_exe()
+        exe = ffmpeg_executable()
         if not exe:
             self.skipTest("FFmpeg required for the JPEG rate check")
 
@@ -75,7 +72,6 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("battery_plugin.py", dockerfile)
         self.assertIn("odom.py", dockerfile)
         self.assertIn("camera.py", dockerfile)
-        self.assertIn("camera_specs.py", dockerfile)
         self.assertRegex(dockerfile, r"ffmpeg -hide_banner -decoders \| grep .*hevc")
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
@@ -193,7 +189,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                             if name != disabled:
                                 camera = bundle.dispatch(name, {"action": "read"})
                                 self.assertEqual(f"rtsp://{native.host}:8554/{path}", camera["source_url"])
-                        for name in device.NATIVE_REPORTS:
+                        for name in ("native_motion_status", "native_device_status", "native_basic_status"):
                             self.assertNotIn(f"{base}/{name}", topics)
                             self.assertNotIn("topic_out", by_name[name])
                         self.assertEqual(1, topics.count("/lynx_m20/state/battery"))
@@ -238,8 +234,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 core.destroy_node.assert_called_once()
 
     def test_startup_failure_cleans_up_without_sending_stop_command(self):
-        nodes = Mock(is_pro=True, streams={"motion_info": {"robot_topic": "/MOTION_INFO", "topic": None}},
-                     derived_streams={})
+        nodes = Mock(is_pro=True, streams={}, internal_streams={"motion_info": {"robot_topic": "/MOTION_INFO"}})
         nodes.core.start.side_effect = RuntimeError("worker unavailable")
         with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True), patch.object(device, "M20Nodes", return_value=nodes), patch.dict(
                 sys.modules, {"std_msgs.msg": SimpleNamespace(String=type("String", (), {})),

@@ -370,6 +370,13 @@ def mean_twist(readings) -> list:
 MAX_CLOCK_SKEW_MS = 2000
 
 
+def ros_stamp_ms(sec, nanosec):
+    """Convert a valid, nonzero ROS time to milliseconds without floating-point rounding."""
+    if type(sec) is int and type(nanosec) is int and sec >= 0 and 0 <= nanosec < 1_000_000_000:
+        return sec * 1000 + nanosec // 1_000_000 if sec or nanosec else None
+    return None
+
+
 def resolve_stamp_ms(*, vendor_ms, received_ms, max_skew_ms=MAX_CLOCK_SKEW_MS, allow_future=True):
     """Pick the timestamp to publish, and say where it came from.
 

@@ -8,7 +8,7 @@ import queue
 import threading
 import time
 
-from common.rtsp_jpeg import camera_process, jpeg_frames
+from common.rtsp_jpeg import camera_process, split_jpegs
 from deep_robotics.s10_pro.undistortion import raw_command
 
 
@@ -107,8 +107,8 @@ class MediaWorkers:
 
                 # Only decoded frames may be discarded: the RTSP reader must
                 # keep consuming H.264 reference frames even when remap is slow.
-                with camera_process(_rtsp_command(url), report_error=report) as capture:
-                    with camera_process(command, capture.stdout, report) as converter:
+                with camera_process(_rtsp_command(url), stderr=report) as capture:
+                    with camera_process(command, capture.stdout, stderr=report) as converter:
                         capture.stdout.close()
                         self._rtsp_processes[lane] = (capture, converter)
                         if stopped() or (controller and generation != controller.generation(lane)):
@@ -132,25 +132,26 @@ class MediaWorkers:
                     time.sleep(1)
 
     def _read_mjpeg(self, lane, stream, generation=None, stop_event=None):
-        def chunks():
-            while not self._closed and (stop_event is None or not stop_event.is_set()):
-                yield stream.read(65536)
-
-        for frame in jpeg_frames(chunks()):
-            controller = getattr(self, "camera_undistortion", None)
-            if controller and generation != controller.generation(lane):
-                continue
-            try:
-                if controller:
-                    controller.publish_if_current(lane, generation,
-                        lambda: self._on_result(lane, None, frame))
-                else:
-                    self._on_result(lane, None, frame)
-            except Exception as exc:
-                count = self._rtsp_frame_failures.get(lane, 0) + 1
-                self._rtsp_frame_failures[lane] = count
-                if count == 1 or count % 100 == 0:
-                    print(f"[rtsp] {lane} frame publish failed count={count}: {exc}", flush=True)
+        buffer = bytearray()
+        while not self._closed and (stop_event is None or not stop_event.is_set()):
+            chunk = stream.read(65536)
+            if not chunk:
+                return
+            for frame in split_jpegs(buffer, chunk):
+                controller = getattr(self, "camera_undistortion", None)
+                if controller and generation != controller.generation(lane):
+                    continue
+                try:
+                    if controller:
+                        controller.publish_if_current(lane, generation,
+                            lambda: self._on_result(lane, None, frame))
+                    else:
+                        self._on_result(lane, None, frame)
+                except Exception as exc:
+                    count = self._rtsp_frame_failures.get(lane, 0) + 1
+                    self._rtsp_frame_failures[lane] = count
+                    if count == 1 or count % 100 == 0:
+                        print(f"[rtsp] {lane} frame publish failed count={count}: {exc}", flush=True)
 
     def rtsp_alive(self, lane):
         processes = self._rtsp_processes.get(lane)

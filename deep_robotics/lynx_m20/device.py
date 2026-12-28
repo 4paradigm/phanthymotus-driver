@@ -10,10 +10,9 @@ import struct
 import threading
 import time
 from array import array
-from itertools import chain
 
-from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
+from deep_robotics.lynx_m20.basic_server import BasicServerClient
 from deep_robotics.lynx_m20.camera import M20CameraPlugin
 from deep_robotics.lynx_m20.odom import M20OdomPlugin
 from m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf, ordered_joints
@@ -24,11 +23,6 @@ MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4,
 STREAM_STALE_AFTER_S = 3.0
 MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
-NATIVE_REPORTS = {
-    "native_motion_status": (4, "机器人上报的运控与 16 关节状态"),
-    "native_device_status": (5, "机器人上报的双电池、温度和相机状态，不含可用的灯光回读"),
-    "native_basic_status": (6, "机器人上报的运动、步态、模式、充电和休眠状态"),
-}
 
 
 def _state_json_value(value):
@@ -137,7 +131,6 @@ class M20Nodes:
         self._joint_invalid = False
         self._joint_drops = 0
         self.streams = {}
-        self.derived_streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
         self._motion_condition = threading.Condition(threading.Lock())
@@ -154,9 +147,9 @@ class M20Nodes:
             daemon=True,
             name="m20-motion-stream",
         )
-        # One internal subscription feeds state, motion events and velocity odometry.
+        # Internal feedback for state and motion events.
         motion_topic = topics.get("motion_info", "/MOTION_INFO")
-        self.streams["motion_info"] = {"robot_topic": motion_topic, "topic": None}
+        self.internal_streams = {"motion_info": {"robot_topic": motion_topic}}
         self.robot.create_subscription(MotionInfo, motion_topic, self._callback("motion_info", None), 20)
         streams = [
             ("imu", Imu, "/IMU", "data/json", 50),
@@ -243,7 +236,7 @@ class M20Nodes:
 
         return publish
 
-    def publish_json(self, key, publisher, string_type, value, received_at=None):
+    def publish_json(self, key, publisher, string_type, value) -> bool:
         # Serialization and enqueue can fail before the DDS worker sees a sample.
         try:
             payload = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
@@ -253,13 +246,10 @@ class M20Nodes:
                 self._publish_errors[key] = str(exc) or type(exc).__name__
             if key == "joints":
                 self._log_joint_drop(exc)
-            return
+            return False
         with self.lock:
             self._publish_errors.pop(key, None)
-            # Raw ROS streams already record receipt, even when forwarding fails.
-            if received_at is not None:
-                self._received_at[key] = received_at
-                self.values[key] = value
+        return True
 
     def _log_joint_drop(self, exc):
         self._joint_drops += 1
@@ -516,23 +506,22 @@ class M20Nodes:
         errors = self.core.errors()
         with self.lock:
             now = time.monotonic()
-            streams = chain(self.streams.items(), self.derived_streams.items())
-            statuses = {key: self._stream_status(key, stream, now, errors) for key, stream in streams}
+            statuses = {key: self._stream_status(key, now, errors) for key in self.internal_streams | self.streams}
             values = dict(self.values, stream_status=statuses)
         if errors:
             values["publish_errors"] = errors
         motion = values.get("motion_info", {})
         if motion.get("data", {}).get("payload") == 0:
-            # Hide zero load in the summary without mutating the cached feedback.
+            # Hide zero load only in the dashboard summary, never in the vendor stream.
             values["motion_info"] = dict(motion, data={k: v for k, v in motion["data"].items() if k != "payload"})
         values["basic_server"] = _state_json_value(self.native.snapshot())
         return values
 
-    def _stream_status(self, key, stream, now, errors):
-        received_at = self._received_at.get(key)
-        age = None if received_at is None else max(0, now - received_at)
+    def _stream_status(self, key, now, errors):
+        age = now - self._received_at[key] if key in self._received_at else None
         state = "fresh"
-        failure = errors.get(stream["topic"]) or self._publish_errors.get(key)
+        stream = self.streams.get(key) or self.internal_streams[key]
+        failure = errors.get(stream.get("topic")) or self._publish_errors.get(key)
         if failure:
             state = "publish_error"
         elif key in LIDAR_CARDS and self.values.get(key, {}).get("error"):
@@ -552,8 +541,7 @@ class M20Nodes:
     def stream_snapshot(self, key):
         errors = self.core.errors()
         with self.lock:
-            stream = self.streams.get(key) or self.derived_streams[key]
-            return self.values.get(key), self._stream_status(key, stream, time.monotonic(), errors)
+            return self.values.get(key), self._stream_status(key, time.monotonic(), errors)
 
     def lidar_status(self, key):
         sample, status = self.stream_snapshot(key)
@@ -586,7 +574,7 @@ class M20StatePlugin:
 
     def __init__(self, nodes):
         self.nodes = nodes
-        self.streams = {key: stream for key, stream in nodes.streams.items() if stream["topic"]}
+        self.streams = {key: stream for key, stream in nodes.streams.items() if key != M20OdomPlugin.PREFIX}
 
     def _topic_out(self, name):
         if name == "state":
@@ -597,18 +585,23 @@ class M20StatePlugin:
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态", topic_out=self._topic_out("state"))]
         result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=self._topic_out(key)) for key in self.streams)
-        result.extend(tool(name, "sensor", description) for name, (_, description) in NATIVE_REPORTS.items())
-        result.append(tool("model", "resource", "云深处山猫 M20 关节骨架模型"))
+        result.extend([
+            tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
+            tool("native_device_status", "sensor", "查询双电池、温度和相机状态（Type=1002 Cmd=5）；不含可用的灯光回读"),
+            tool("native_basic_status", "sensor", "查询运动、步态、模式、充电和休眠状态（Type=1002 Cmd=6）"),
+            tool("model", "resource", "云深处山猫 M20 关节骨架模型"),
+        ])
         return result
     def start(self): self.nodes.native.start()
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
         if name == "model": return {"urdf": kinematic_urdf()}
-        if name in NATIVE_REPORTS:
+        native_queries = {"native_motion_status": 4, "native_device_status": 5, "native_basic_status": 6}
+        if name in native_queries:
             if action in ("info", "start"): return {"state": "ready"}
             if action == "stop": return {"state": "idle"}
-            return _state_json_value(self.nodes.native.report(NATIVE_REPORTS[name][0]))
+            return _state_json_value(self.nodes.native.report(native_queries[name]))
         if name != "state" and name not in self.streams:
             return None
         if state := self.LIFECYCLE_STATES.get(action):
@@ -896,13 +889,11 @@ def build_plugins(config, namespace, ros2):
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
+    if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
         nodes.odom = M20OdomPlugin(nodes, namespace)
         plugins.append(nodes.odom)
-        if nodes.is_pro:
-            plugins.append(M20ProNavigationPlugin(nodes))
-        for side, stream in (("front", "video1"), ("rear", "video2")):
-            name = f"{M20CameraPlugin.PREFIX}_{side}"
+        for name, stream in (("camera_front", "video1"), ("camera_rear", "video2")):
             if config.get(name, {}).get("enabled", True) is True:
                 url = f"rtsp://{nodes.native.host}:8554/{stream}"
                 plugins.append(M20CameraPlugin(nodes, namespace, name, url))

@@ -24,10 +24,8 @@ REPORT_GROUPS = {
 
 
 def _has_data(value):
-    if isinstance(value, dict):
-        return any(map(_has_data, value.values()))
-    if isinstance(value, list):
-        return any(map(_has_data, value))
+    if isinstance(value, (dict, list)):
+        return any(map(_has_data, value.values() if isinstance(value, dict) else value))
     return math.isfinite(value) if isinstance(value, float) else value not in (None, "")
 
 
@@ -36,20 +34,19 @@ def _finite_number(value):
 
 
 def _report_error(key, items):
-    """Reject failed replies and reports with no data for this command."""
     if not isinstance(items, dict):
         return "invalid"
     code = items.get("ErrorCode", 0)
-    if type(code) not in (int, str) or code not in (0, "0"):
+    if str(code) != "0":
         return f"ErrorCode={code}"
     if key == "1002:7":
-        location = items.get("LocationStatus")
-        value = location.get("Location") if isinstance(location, dict) else None
-        return None if _finite_number(value) else "invalid"
+        status = items.get("LocationStatus")
+        return None if isinstance(status, dict) and _finite_number(status.get("Location")) else "invalid"
     groups = [items.get(field) for field in REPORT_GROUPS[key]]
     if key == "1002:5" and isinstance(items.get("BatteryList"), list):
         groups.extend(items["BatteryList"])
-    return None if any(isinstance(group, dict) and _has_data(group) for group in groups) else "invalid"
+    if not any(isinstance(group, dict) and _has_data(group) for group in groups):
+        return "invalid"
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -123,15 +120,14 @@ class BasicServerClient:
         # Reliable TCP requests may block for up to ``timeout`` while waiting
         # for a reply.  Keep them independent from the 20 Hz UDP velocity
         # stream so a slow heartbeat can never delay motion or its zero frame.
-        self._tcp_lock = threading.Lock()
+        self._tcp_lock = threading.RLock()
         self._udp_lock = threading.Lock()
         self._message_id_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._message_id = 0
         self._stop = threading.Event()
         self._thread = None
-        self._reports: dict[str, tuple[float, dict]] = {}
-        self._report_errors = {}
+        self._reports = {}  # key -> (expiry, valid payload, error)
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -141,14 +137,14 @@ class BasicServerClient:
 
     @contextmanager
     def _tcp_session(self):
-        with self._tcp_lock:
-            try:
-                if self._tcp is None:
-                    self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=self.timeout)
-                yield self._tcp
-            except (OSError, ValueError):
-                self._close_tcp()
-                raise
+        if self._tcp is None:
+            self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=self.timeout)
+            self._tcp.settimeout(self.timeout)
+        try:
+            yield
+        except (OSError, ValueError):
+            self._close_tcp()
+            raise
 
     def _remember(self, payload: dict) -> dict:
         body = payload.get("PatrolDevice") if isinstance(payload, dict) else None
@@ -157,27 +153,23 @@ class BasicServerClient:
         key = f"{body.get('Type')}:{body.get('Command')}"
         error = _report_error(key, body.get("Items")) if key in REPORT_GROUPS else None
         with self._state_lock:
-            if error:
-                self._reports.pop(key, None)
-                self._report_errors[key] = error
-            else:
-                self._report_errors.pop(key, None)
-                self._reports[key] = time.monotonic() + REPORT_STALE_AFTER_S, payload
+            expiry = time.monotonic() + REPORT_STALE_AFTER_S
+            self._reports[key] = (expiry, None if error else payload, error)
         return body
 
     def report(self, command: int) -> dict:
-        """Return the current heartbeat report or its status."""
         if not self.enabled:
             return {"state": "disabled"}
-        key = f"1002:{command}"
         with self._state_lock:
-            expires_at, payload = self._reports.get(key, (None, None))
-            error = self._report_errors.get(key)
+            return self._report(f"1002:{command}", time.monotonic())
+
+    def _report(self, key, now):
+        expiry, payload, error = self._reports.get(key, (None, None, None))
         if error:
             return {"state": "invalid" if error == "invalid" else "error", "report": key, "error": error}
-        if expires_at is not None and time.monotonic() < expires_at:
+        if expiry is not None and now < expiry:
             return payload
-        return {"state": "waiting" if expires_at is None else "stale", "report": key}
+        return {"state": "waiting" if expiry is None else "stale", "report": key}
 
     def localization(self):
         report = self.report(7)
@@ -191,13 +183,13 @@ class BasicServerClient:
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
             return {"state": "disabled"}
-        with self._tcp_session() as tcp:
+        with self._tcp_lock, self._tcp_session():
             message_id = self._next_id()
-            tcp.sendall(encode_frame(message_id, message_type, command, items))
+            self._tcp.sendall(encode_frame(message_id, message_type, command, items))
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
                 try:
-                    data = tcp.recv(65536)
+                    data = self._tcp.recv(65536)
                 except TimeoutError:
                     break
                 if not data:
@@ -210,7 +202,7 @@ class BasicServerClient:
                 if response is not None:
                     self._reply_timeouts = 0
                     return response
-            # Allow one late reply, but never keep a half-open socket indefinitely.
+            # One late reply is tolerated. Two timeouts indicate a half-open session.
             self._reply_timeouts += 1
             if self._reply_timeouts >= 2:
                 self._close_tcp()
@@ -242,26 +234,22 @@ class BasicServerClient:
     def snapshot(self) -> dict:
         with self._state_lock:
             now = time.monotonic()
-            latest, stale = {}, []
-            for key, (expires_at, payload) in self._reports.items():
-                latest[key] = payload
-                if key in REPORT_GROUPS and now >= expires_at:
-                    stale.append(key)
-            return {"enabled": self.enabled, "host": self.host, "connected": self._tcp is not None,
-                    "last_error": self.last_error, "reports": latest, "stale_reports": stale,
-                    "report_errors": dict(self._report_errors)}
+            latest = {k: data for k, (_, data, error) in self._reports.items() if not error}
+            errors = {k: error for k, (_, _, error) in self._reports.items() if error}
+            stale = [k for k in latest if k in REPORT_GROUPS and self._report(k, now).get("state") == "stale"]
+            return dict(enabled=self.enabled, host=self.host, connected=self._tcp is not None,
+                        last_error=self.last_error, reports=latest, stale_reports=stale, report_errors=errors)
 
     def _close_tcp(self):
-        # Caller holds _tcp_lock. Invalidate reports before another request can reconnect.
-        with self._state_lock:
-            tcp, self._tcp = self._tcp, None
+        with self._tcp_lock:
+            if self._tcp:
+                try: self._tcp.close()
+                except OSError: pass
+                self._tcp = None
+            self._decoder = StreamDecoder()
             self._reply_timeouts = 0
-            self._reports.clear()
-            self._report_errors.clear()
-        self._decoder = StreamDecoder()
-        if tcp is not None:
-            try: tcp.close()
-            except OSError: pass
+            with self._state_lock:
+                self._reports.clear()
 
     def _close_udp(self):
         with self._udp_lock:
@@ -271,8 +259,7 @@ class BasicServerClient:
                 self._udp = None
 
     def _close_sockets(self):
-        with self._tcp_lock:
-            self._close_tcp()
+        self._close_tcp()
         self._close_udp()
 
     def close(self) -> None:
