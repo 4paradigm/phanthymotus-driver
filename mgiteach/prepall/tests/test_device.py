@@ -511,13 +511,22 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
         self.assertEqual([n for n, t in manifest_cards if t == "actuator"], list(ACTUATOR_CARDS))
 
         with patch.dict(os.environ, {}, clear=True):
+            # Default (unset mode + unset URL) stays up in fail-closed unconfigured state instead of crash-looping.
+            unconfigured_plugins = device.build_plugins({})
+            self.assertEqual([(p.get_tool()["name"], p.get_tool()["type"]) for p in unconfigured_plugins], manifest_cards)
+            unconfigured_map = {p.name: p for p in unconfigured_plugins}
+            self.assertEqual(unconfigured_map["device_status"].dispatch("start", {})["state"], "unconfigured")
+            self.assertEqual(unconfigured_map["device"].dispatch("info", {})["state"], "unconfigured")
             with self.assertRaises(ValueError) as ctx:
-                device.build_plugins({})
-            self.assertIn("live_readonly", str(ctx.exception))
+                unconfigured_map["device_status"].dispatch("device_status", {})
+            self.assertIn("PREPALL_ISW_URL", str(ctx.exception))
+            with self.assertRaises(ValueError) as ctx:
+                unconfigured_map["device"].dispatch("initialize", {})
+            self.assertIn("PREPALL_ISW_URL", str(ctx.exception))
 
             for cfg in (
-                {"mode": "live_readonly", "isw_url": "http://127.0.0.1:10090"},
-                {"mode": "live", "isw_url": "http://127.0.0.1:10090"},
+                {"mode": "live_readonly", "isw_url": "http://127.0.0.1:10090", "timeout_s": 5, "control_timeout_s": 120},
+                {"mode": "live", "isw_url": "http://127.0.0.1:10090", "timeout_s": 5, "control_timeout_s": 120},
                 {"mode": "simulation"},
             ):
                 plugins = device.build_plugins(cfg)
@@ -579,10 +588,17 @@ class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
                     schema = tools[name]["inputSchema"]
                     self.assertEqual(schema["x-resource"], "prepall_deck")
                     self.assertTrue(schema["x-completion"]["actions"])
+                    if cfg["mode"] in ("live", "live_readonly"):
+                        expected_acp = int(cfg["control_timeout_s"]) + int(cfg["timeout_s"]) + 30
+                        self.assertEqual(schema["x-completion"]["timeout"], expected_acp)
+                        self.assertGreater(schema["x-completion"]["timeout"], cfg["control_timeout_s"] + cfg["timeout_s"])
                     self.assertEqual(set(schema["properties"]["action"]["enum"]), set(schema["x-action-params"]))
                 self.assertEqual(
                     tools["device"]["inputSchema"]["x-hooks"],
-                    {"on_interrupt_motion": {"action": "stop_all_device"}},
+                    {
+                        "on_interrupt_all": {"action": "stop_all_device"},
+                        "on_interrupt_motion": {"action": "stop_all_device"},
+                    },
                 )
 
     def test_per_card_lifecycle_is_reversible_and_isolated(self):

@@ -173,9 +173,7 @@ def _encode_query_value(value) -> str:
 
 def _acp_complete(action_id: str, status: str, result: dict, tool_name: str) -> None:
     """POST async action completion to Agent Core (README_dev § ACP)."""
-    import os as _os
-
-    url = _os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/") + "/api/acp/complete"
+    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/") + "/api/acp/complete"
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -297,7 +295,7 @@ class ISWClient:
 class ISWDevice:
     """Live MGI PrepALL P8 backend over ISW V16 HTTP API with ACP async execution."""
 
-    def __init__(self, client: ISWClient, *, readonly: bool, acp_callback=None):
+    def __init__(self, client: ISWClient | None, *, readonly: bool, acp_callback=None):
         self.client = client
         self.readonly = readonly
         self.mode = "live_readonly" if readonly else "live"
@@ -305,6 +303,9 @@ class ISWDevice:
         self._acp_callback = acp_callback or _acp_complete
         self._events_lock = threading.Lock()
         self._response_events: dict[str, threading.Event] = {}
+
+    def is_configured(self) -> bool:
+        return self.client is not None
 
     def is_busy(self) -> bool:
         return self.lock.locked()
@@ -321,6 +322,8 @@ class ISWDevice:
             raise ValueError(f"不支持的卡片 {tool_name}")
         if action not in spec["actions"]:
             raise ValueError(f"{tool_name} 不支持动作 {action}")
+        if self.client is None:
+            raise ValueError(f"尚未配置 ISW 地址（mode={self.mode}），请在 Agent Core 环境或 compose .env 中设置 PREPALL_ISW_URL")
         if spec["kind"] == "sensor":
             return self._dispatch_sensor(action, args)
         if self.readonly:
@@ -1512,7 +1515,10 @@ CARD_SPECS: dict[str, dict] = {
             "user_content": {"type": "string", "description": "附加回调内容，可选，一般留空"},
         },
         "async_actions": ["initialize", "home_all", "move_robot_to_safe", "move_claw_to_safe"],
-        "hooks": {"on_interrupt_motion": {"action": "stop_all_device"}},
+        "hooks": {
+            "on_interrupt_all": {"action": "stop_all_device"},
+            "on_interrupt_motion": {"action": "stop_all_device"},
+        },
     },
     "worktable": {
         "kind": "actuator",
@@ -1756,8 +1762,19 @@ class PrepALLCard:
     def dispatch(self, action: str, args: dict) -> dict:
         busy_fn = getattr(self.backend, "is_busy", None)
         busy = bool(callable(busy_fn) and busy_fn())
+        configured_fn = getattr(self.backend, "is_configured", None)
+        configured = True if not callable(configured_fn) else bool(configured_fn())
         if action == "start":
             self._stopped = False
+            if not configured:
+                reply = {
+                    "state": "unconfigured",
+                    "error": f"mode={self.mode} 尚未配置 PREPALL_ISW_URL / isw_url",
+                    "mode": self.mode,
+                }
+                if self.kind == "sensor":
+                    reply["topic_out"] = []
+                return reply
             return {"state": "running" if self.kind == "sensor" else "ready", "mode": self.mode}
         if action == "stop":
             self._stopped = True
@@ -1766,6 +1783,17 @@ class PrepALLCard:
                 reply["busy"] = busy
             return reply
         if action == "info":
+            if not configured:
+                reply = {
+                    "state": "unconfigured",
+                    "error": f"mode={self.mode} 尚未配置 PREPALL_ISW_URL / isw_url",
+                    "mode": self.mode,
+                }
+                if self.kind == "sensor":
+                    reply["topic_out"] = []
+                else:
+                    reply["busy"] = busy
+                return reply
             if self.kind == "sensor":
                 return {"state": "idle" if self._stopped else "running", "topic_out": [], "mode": self.mode}
             return {"state": "idle" if self._stopped else "ready", "busy": busy, "mode": self.mode}
@@ -1790,12 +1818,20 @@ def build_plugins(config: dict) -> list[PrepALLCard]:
     if mode == "simulation":
         backend = PrepALLSimulator()
     elif mode in ("live", "live_readonly"):
-        url = os.environ.get("PREPALL_ISW_URL") or config.get("isw_url", "")
-        if not url:
-            raise ValueError(f"mode={mode} 需要通过 PREPALL_ISW_URL 或配置文件 isw_url 指定 ISW 地址")
         timeout_s = float(config.get("timeout_s", 5))
         control_timeout_s = float(config.get("control_timeout_s", 120))
-        client = ISWClient(url, timeout_s, control_timeout=control_timeout_s)
+        url = (os.environ.get("PREPALL_ISW_URL") or config.get("isw_url", "") or "").strip()
+        if url:
+            client = ISWClient(url, timeout_s, control_timeout=control_timeout_s)
+        else:
+            # Stay up and register in fail-closed unconfigured state instead of crash-looping under restart: always.
+            ISWClient("http://127.0.0.1:10090", timeout_s, control_timeout=control_timeout_s)
+            client = None
+            print(
+                f"[prepall] mode={mode} started unconfigured: set PREPALL_ISW_URL or config isw_url",
+                file=sys.stderr,
+                flush=True,
+            )
         backend = ISWDevice(client, readonly=mode == "live_readonly")
         acp_timeout = int(control_timeout_s) + int(timeout_s) + 30
     else:

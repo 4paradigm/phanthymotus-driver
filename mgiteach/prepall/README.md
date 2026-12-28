@@ -1,6 +1,6 @@
 # MGI PrepALL P8
 
-基于《MGI PrepALL P8 IController接口协议-V16-中文.pdf》（适用 IController V1.7.0）实现的纯 HTTP（无 ROS/DDS）MCP 硬件驱动，默认采用 fail-closed 的 `live_readonly` 模式（未配置 `PREPALL_ISW_URL` / `isw_url` 时拒绝启动，防止未配置容器误报动作完成）。
+基于《MGI PrepALL P8 IController接口协议-V16-中文.pdf》（适用 IController V1.7.0）实现的纯 HTTP（无 ROS/DDS）MCP 硬件驱动，默认采用 fail-closed 的 `live_readonly` 模式（未配置 `PREPALL_ISW_URL` / `isw_url` 时保持服务存活注册并上报 `state: unconfigured`，同时拒绝所有查询与控制调用，避免在 `restart: always` 下陷入重启循环或误报动作完成）。
 
 在仓库根目录安装本地开发依赖（镜像构建阶段直接复用 `ros-base` 自带的 `python3-yaml`）：
 
@@ -35,7 +35,7 @@ Agent Core 默认注册地址为 `https://localhost:15678`，可通过 `AGENT_CO
 
 | 卡片名 | 职责 | 包含动作 |
 |---|---|---|
-| `device` | 整机控制 | `initialize`、`home_all`、`move_robot_to_safe`、`move_claw_to_safe`（ACP 异步）；`initialize_data`（同步）；`stop_all_device`（急停，声明 `x-hooks.on_interrupt_motion` 免屏障直达）、`resolve_dialog`（解除状态 700 阻塞对话框，免锁直达） |
+| `device` | 整机控制 | `initialize`、`home_all`、`move_robot_to_safe`、`move_claw_to_safe`（ACP 异步）；`initialize_data`（同步）；`stop_all_device`（急停，声明 `x-hooks.on_interrupt_all` 与 `on_interrupt_motion` 免屏障直达）、`resolve_dialog`（解除状态 700 阻塞对话框，免锁直达） |
 | `worktable` | 工作台与台面 | `switch_workstation`（ACP 异步，默认 `sync_calibrator=false`）、`load_deck`（`POST /v1/DeckApi/LoadDeck`）、`load_deck_by_path`、`reset_deck` |
 | `pipette` | 8 通道移液 | 无状态单步移液（全 ACP 异步）：`load_tip`、`unload_tip`、`aspirate`、`dispense`、`mix`、`goto` |
 | `labware` | 夹爪耗材搬运 | 单步搬运（全 ACP 异步）：`transfer`、`pickup`、`putdown` |
@@ -60,7 +60,7 @@ PREPALL_ISW_URL=http://<ISW_IP>:10090
 
 - **ACP 异步完成协议**：长耗时物理动作在完成参数校验与仪器状态预检后立即返回 `{"state": "running", "action_id": ...}`，由后台线程执行 ISW 请求并在 HTTP 响应写出后（通过 `common/vendor_runtime.py` 的 `response_sent` 钩子消除竞态）向 `$AGENT_CORE_URL/api/acp/complete` 上报 `completed` / `error`。
 - **超时与不重试**：`timeout_s`（默认 5 秒，上限 15 秒）与 `control_timeout_s`（默认 120 秒，上限 300 秒）当前均为待 P8 实机实测校准的初版估算值。代码中 `ISWClient` 强制校验同步预算 `3 * timeout_s < 55` 与 `timeout_s + min(control_timeout_s, 25) < 55`（低于 Agent Core 60 秒 HTTP 超时），长耗时动作走后台线程与 ACP `x-completion`（上限 `control_timeout_s + timeout_s + 30` 秒）。状态变更请求若发生超时、连接复位或未明确返回 `isSuccess=true`，**绝不自动重试**，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout` / `control_transport_error` / `ambiguous_reply`）或 `confirmed`，并在结果中保留 ISW 原始响应。
-- **急停与阻塞解除优先通道**：`stop_all_device`、`resolve_dialog`、`stop_scan`、`temp_stop`、`heater_shaker_stop`、`pcr_stop` 绕过互斥锁与空闲态门禁，`stop_all_device` 同时声明 `x-hooks.on_interrupt_motion` 以免受 Agent Core 屏障阻塞。
+- **急停与阻塞解除优先通道**：`stop_all_device`、`resolve_dialog`、`stop_scan`、`temp_stop`、`heater_shaker_stop`、`pcr_stop` 绕过互斥锁与空闲态门禁，`stop_all_device` 同时声明 `x-hooks.on_interrupt_all` 与 `x-hooks.on_interrupt_motion`，确保 Agent Core 自动打断（barge-in）与手动急停均可免屏障触发硬件急停。
 - **网络隔离**：`ISWClient` 与 ACP 回调均显式使用 `ProxyHandler({})` 绕过容器代理环境变量，且禁止 HTTP 重定向、限制响应体不超过 4 MiB、对远端错误信息做 `unicode_escape` 转义和 200 字符截断。
 
 ## ISW V16 协议映射与注意事项
