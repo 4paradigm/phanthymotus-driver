@@ -53,7 +53,7 @@ RUN PKGS="dbus"; \
 
 COPY requirements.txt /work/requirements.txt
 RUN if [ "${INSTALL_CAMERA_DEPS}" = "1" ]; then \
-        pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /work/requirements.txt; \
+        pip3 install --no-cache-dir --no-deps -i ${PYPI_MIRROR} -r /work/requirements.txt; \
     fi
 
 COPY --from=builder /omni_ws/install /omni_ws/install
@@ -66,7 +66,7 @@ ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
 
 COPY resource/ /work/resource/
 COPY common/ /work/common/
-COPY *.py config.yaml driver.yaml /work/
+COPY main.py loco.py omni_state.py joints_spec.py host_services.py camera.py config.yaml driver.yaml /work/
 COPY deploy/ /deploy/
 
 # Loopback-only MCP endpoint (main.py binds 127.0.0.1:15753 under network_mode: host)

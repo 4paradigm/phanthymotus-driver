@@ -259,7 +259,6 @@ class OmniMotionBackend:
 
 class LocoPlugin:
     PREFIX = "loco"
-    STOP_PRIORITY = 0
 
     _FORBIDDEN_RAW_MODES = {
         "damp", "zero_torque", "passive", "passive_stop",
@@ -361,6 +360,7 @@ class LocoPlugin:
         # Active move worker state
         self._move_lock = threading.Lock()
         self._move_cancel: threading.Event | None = None
+        self._move_vel_done: threading.Event | None = None
         self._move_thread: threading.Thread | None = None
         self._move_active: bool = False
         self._move_action_id: str | None = None
@@ -890,9 +890,11 @@ class LocoPlugin:
     def _cancel_active_move(self, *, send_zero: bool = True) -> bool:
         with self._move_lock:
             cancel = self._move_cancel
+            vel_done = self._move_vel_done
             thread = self._move_thread
             was_active = self._move_active
             self._move_cancel = None
+            self._move_vel_done = None
             self._move_thread = None
             self._move_active = False
             self._move_action_id = None
@@ -901,6 +903,9 @@ class LocoPlugin:
             cancel.set()
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1.0)
+            if thread.is_alive() and vel_done is not None:
+                # Worker may still be blocked in post-velocity `_acp_notify`; confirm velocity loop ended.
+                vel_done.wait(timeout=0.5)
         if send_zero:
             self._send_zero_burst()
         return was_active
@@ -913,6 +918,7 @@ class LocoPlugin:
         duration: float,
         cancel: threading.Event,
         action_id: str | None,
+        vel_done: threading.Event | None = None,
     ) -> None:
         period = 1.0 / self._cmd_publish_hz
         start_mono = time.monotonic()
@@ -959,10 +965,13 @@ class LocoPlugin:
             detail["error"] = f"{type(exc).__name__}: {exc}"
         finally:
             self._send_zero_burst()
+            if vel_done is not None:
+                vel_done.set()
             with self._move_lock:
                 if self._move_cancel is cancel:
                     self._move_active = False
                     self._move_cancel = None
+                    self._move_vel_done = None
                     self._move_thread = None
                     self._move_action_id = None
                     self._move_vel = (0.0, 0.0, 0.0)
@@ -1807,9 +1816,21 @@ class LocoPlugin:
             vyaw_deg = max(-self._max_vyaw_deg, min(self._max_vyaw_deg, vyaw_deg))
             vyaw_rad = math.radians(vyaw_deg)
 
+            with self._move_lock:
+                prev_thread = self._move_thread
+                prev_vel_done = self._move_vel_done
             self._cancel_active_move(send_zero=False)
+            if (
+                prev_thread is not None
+                and prev_thread.is_alive()
+                and (prev_vel_done is None or not prev_vel_done.is_set())
+            ):
+                return {
+                    "error": "上一次移动任务的速度发布线程尚未退出，已拒绝启动并发移动以防速度冲突。",
+                }
 
             cancel = threading.Event()
+            vel_done = threading.Event()
             # Matches unitree/g1/device.py: continuous moves (duration <= 0) enter an
             # unbounded motion state until `stop_move`, so omit `action_id` and let
             # Agent Core skip registering an ACP completion barrier (which would
@@ -1817,12 +1838,13 @@ class LocoPlugin:
             action_id = f"omni_move_{uuid4().hex[:8]}" if duration > 0.0 else None
             thread = threading.Thread(
                 target=self._run_move_loop,
-                args=(vx, vy, vyaw_rad, duration, cancel, action_id),
+                args=(vx, vy, vyaw_rad, duration, cancel, action_id, vel_done),
                 daemon=True,
                 name="omni_loco_move",
             )
             with self._move_lock:
                 self._move_cancel = cancel
+                self._move_vel_done = vel_done
                 self._move_thread = thread
                 self._move_active = True
                 self._move_action_id = action_id

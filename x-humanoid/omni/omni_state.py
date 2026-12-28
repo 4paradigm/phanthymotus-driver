@@ -1705,6 +1705,9 @@ def _pack_pointcloud_xyz(
 
 
 class LidarPlugin:
+    """Livox Mid-360 bridge publishing `sensor/pointcloud` (`[u32 point_step=12][u32 N][f32 x,y,z * N]`,
+    matching `agent-core/web/js/renderers/pointcloud.js:5,163-167`)."""
+
     PREFIX = "lidar"
 
     def __init__(self, plugin_config: dict, namespace: str, ros2: Any):

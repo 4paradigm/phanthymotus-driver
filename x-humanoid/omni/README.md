@@ -16,8 +16,11 @@ host (Ubuntu 24.04, ROS 2 Jazzy, domain 0)          this container (ros-base Hum
 ```
 
 - Dual-domain ROS, the MCP server and registration are `common/vendor_runtime.py`; `main.py`
-  only lists the bundle members. Both domains run on the loopback FastDDS profile
-  (`/opt/phanthy-motus/dds-local.xml`), so nothing leaves the host.
+  only lists the bundle members. Both domains inside this container run on the loopback FastDDS
+  profile (`/opt/phanthy-motus/dds-local.xml`), so this container emits no LAN/multicast DDS
+  traffic. (Note: Omni's pre-installed host units `body_control` and `rl_control` run under
+  their own FastDDS defaults including SHM — restricting the host domain-0 stack to loopback
+  requires host-side DDS configuration outside this container.)
 - Vendor messages (`msgs/`) are compiled in the Dockerfile's builder stage.
 
 | File | What it owns |

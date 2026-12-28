@@ -2591,3 +2591,46 @@ def test_supervisor_disabled_by_env(monkeypatch):
     sup.start()
     assert hub.get_host_services_result() == {"enabled": False}
     assert sup._thread is None
+
+
+def test_shm_group_gid_resolution_by_int_and_group_name(monkeypatch):
+    """_resolve_shm_group_gid accepts positive int GIDs and group names (fail-closed if missing)."""
+    assert host_services._resolve_shm_group_gid(1000) == 1000
+    assert host_services._resolve_shm_group_gid("1000") == 1000
+    assert host_services._resolve_shm_group_gid(None) is None
+    assert host_services._resolve_shm_group_gid(0) is None
+    assert host_services._resolve_shm_group_gid(-1) is None
+    assert host_services._resolve_shm_group_gid(True) is None
+
+    import types
+    fake_gr = types.SimpleNamespace(gr_gid=1000)
+    monkeypatch.setattr(host_services.grp, "getgrnam", lambda name: fake_gr if name == "nvidia" else (_ for _ in ()).throw(KeyError(name)))
+    assert host_services._resolve_shm_group_gid("nvidia") == 1000
+    assert host_services._resolve_shm_group_gid("no_such_group") is None
+
+
+def test_move_refuses_overlap_if_previous_velocity_worker_stuck():
+    """Back-to-back move must refuse to spawn a second velocity writer if the prior loop did not exit."""
+    hub = OmniTelemetryHub(ros2=None)
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
+    backend = FakeMotionBackend()
+    loco = LocoPlugin({}, "omni_test", hub, backend)
+
+    release = threading.Event()
+    stuck_thread = threading.Thread(target=release.wait, args=(5.0,), daemon=True)
+    stuck_thread.start()
+    try:
+        with loco._move_lock:
+            loco._move_thread = stuck_thread
+            loco._move_cancel = threading.Event()
+            loco._move_vel_done = threading.Event()  # never set -> simulates stuck velocity publisher
+            loco._move_active = True
+        # Bypass slow joins during test by making join return immediately while thread stays alive
+        stuck_thread.join = lambda timeout=None: None  # type: ignore[method-assign]
+        loco._move_vel_done.wait = lambda timeout=None: False  # type: ignore[method-assign]
+
+        res = loco.dispatch("move", {"vx": 0.1, "duration": 0.5})
+        assert "error" in res and "并发移动" in res["error"]
+    finally:
+        release.set()
+        threading.Thread.join(stuck_thread, timeout=2.0)

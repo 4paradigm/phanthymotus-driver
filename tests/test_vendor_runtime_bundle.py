@@ -308,5 +308,96 @@ class ResponseGateMarkerTests(unittest.TestCase):
         self.assertEqual(result["action_id"], "aid")
 
 
+class BrowserOriginBlockingTests(unittest.TestCase):
+    """Contract tests for `vendor_runtime.make_handler(..., block_browser=...)`."""
+
+    def _start_server(self, *, block_browser: bool, upload_max_bytes: int | None = None):
+        from http.server import ThreadingHTTPServer
+
+        class _StubBundle:
+            def get_all_tools(self):
+                return []
+
+            def dispatch(self, name, args):
+                return {"ok": True}
+
+        bundle = _StubBundle()
+        handler_cls = vendor_runtime.make_handler(
+            lambda: bundle,
+            "test-server",
+            "test-driver",
+            upload_max_bytes=upload_max_bytes,
+            block_browser=block_browser,
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_port
+
+    def _request(self, port: int, method: str, path: str, *, body: bytes = b"", headers: dict | None = None):
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            raw = resp.read()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, hdrs, raw
+        finally:
+            conn.close()
+
+    def test_block_browser_rejects_origin_and_options_without_cors(self):
+        port = self._start_server(block_browser=True, upload_max_bytes=1024)
+        rpc_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
+
+        # Non-browser loopback calls succeed and emit no wildcard CORS headers
+        st, hdrs, _ = self._request(port, "GET", "/health")
+        self.assertEqual(st, 200)
+        self.assertNotIn("access-control-allow-origin", hdrs)
+
+        st, hdrs, _ = self._request(
+            port, "POST", "/mcp", body=rpc_body, headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st, 200)
+        self.assertNotIn("access-control-allow-origin", hdrs)
+
+        # Any browser Origin header is rejected with 403 on GET, /mcp, and /file/upload
+        for method, path, body in (
+            ("GET", "/health", b""),
+            ("POST", "/mcp", rpc_body),
+            ("POST", "/file/upload", b"x"),
+        ):
+            st, hdrs, _ = self._request(
+                port,
+                method,
+                path,
+                body=body,
+                headers={"Origin": "https://evil.example", "Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 403, f"{method} {path} with Origin must be 403")
+            self.assertNotIn("access-control-allow-origin", hdrs)
+
+        # Preflight OPTIONS is refused with 405 and no CORS headers
+        st, hdrs, _ = self._request(
+            port, "OPTIONS", "/mcp", headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(st, 405)
+        self.assertNotIn("access-control-allow-origin", hdrs)
+
+    def test_default_block_browser_false_preserves_wildcard_cors(self):
+        port = self._start_server(block_browser=False)
+
+        st, hdrs, _ = self._request(port, "OPTIONS", "/mcp", headers={"Origin": "https://ui.example"})
+        self.assertEqual(st, 204)
+        self.assertEqual(hdrs.get("access-control-allow-origin"), "*")
+
+        st, hdrs, _ = self._request(port, "GET", "/health", headers={"Origin": "https://ui.example"})
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("access-control-allow-origin"), "*")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -35,6 +35,7 @@ all of it off.
 from __future__ import annotations
 
 import glob
+import grp
 import os
 import re
 import shutil
@@ -218,10 +219,29 @@ def _telemetry_already_live(hub: Any, key: str | None) -> bool:
     return False
 
 
-def _resolve_shm_group_gid(configured_gid: int | None) -> int | None:
-    """Return explicit positive GID for opt-in 0660 SHM grant, or None to skip SHM chmod."""
-    if configured_gid is None:
+def _resolve_shm_group_gid(configured_gid: int | str | None) -> int | None:
+    """Return explicit positive GID for 0660 SHM grant, or None to skip SHM chmod.
+
+    Accepts either:
+      - a positive integer (or numeric string), required inside containers where the
+        host's `/etc/group` is not mounted (e.g. `1000` for Jetson Thor's `nvidia` group), or
+      - a group name string resolved via `grp.getgrnam`, failing closed to `None` if absent.
+    """
+    if configured_gid is None or isinstance(configured_gid, bool):
         return None
+    if isinstance(configured_gid, str):
+        raw = configured_gid.strip()
+        if not raw:
+            return None
+        try:
+            gid = int(raw)
+        except ValueError:
+            try:
+                gid = grp.getgrnam(raw).gr_gid
+            except KeyError:
+                return None
+            return gid if gid > 0 else None
+        return gid if gid > 0 else None
     try:
         gid = int(configured_gid)
     except (TypeError, ValueError):

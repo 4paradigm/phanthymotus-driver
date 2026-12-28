@@ -10,7 +10,10 @@ x-humanoid-omni:
   # - apparmor:unconfined: docker-default blocks D-Bus on Ubuntu 24.04.
   # - /dev/shm + CHOWN/FOWNER: let rl_control (nvidia) open body_control's root FastDDS
   #   SHM files (0660 to host_services.shm_group_gid).
-  # With OMNI_AUTO_START_HOST_SERVICES=0 all four can be removed.
+  # Note: dds-local.xml constrains THIS container's DDS traffic (domain 0 & 42) to
+  # loopback; host vendor units run with their own FastDDS defaults unless configured
+  # with a loopback profile on the host.
+  # With OMNI_AUTO_START_HOST_SERVICES=0 all four host-service rights can be removed.
   cap_drop:
     - ALL
   cap_add:
@@ -22,7 +25,6 @@ x-humanoid-omni:
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - /dev/shm:/dev/shm:rw
-    - /opt/phanthy-motus/data:/opt/phanthy-motus/data
     - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
   environment:
     - ROS_DOMAIN_ID=42
