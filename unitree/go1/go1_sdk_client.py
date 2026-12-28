@@ -446,6 +446,14 @@ class Go1HighSdkClient:
         vy = self._clamp(vy, VY_MAX)
         vyaw = self._clamp(vyaw, VYAW_MAX)
         with self._lock:
+            if (self._posture is not None
+                    and self._posture.get("mode") in _PROTECTED_STOP_POSTURES):
+                return {
+                    "error": (
+                        f"Robot is in protected posture mode={self._posture['mode']}; "
+                        "stand up before moving"
+                    )
+                }
             g = self._desired_gait if gait is None else int(gait)
             self._move_cmd = (vx, vy, vyaw, g)
             self._move_deadline = time.monotonic() + MOVE_WATCHDOG_S

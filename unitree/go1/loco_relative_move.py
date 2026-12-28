@@ -339,6 +339,11 @@ class LocoRelativeMovePlugin:
     def busy(self) -> bool:
         return self.active is not None
 
+    def is_busy(self, snapshot: dict | None = None) -> bool:
+        """Implement the uniform `x-resource: base` peer contract."""
+        del snapshot
+        return self.busy or self.faulted
+
     def _busy_peer_info(self, snapshot: dict | None = None) -> tuple[str, str]:
         for peer, peer_name in self._peer_entries:
             try:
@@ -913,10 +918,13 @@ class LocoRelativeMovePlugin:
         return result
 
     def _send_command(self, vx: float, vy: float, vyaw: float) -> int:
+        job = self.active
+        if job is not None and job["preempted_by_emergency"].is_set():
+            return -1
         if vx == 0.0 and vy == 0.0 and vyaw == 0.0:
             return 0 if self._send_stop()["ret"] == 0 else -1
         applied = self._client.move(vx, vy, vyaw, gait=_TROT_GAIT)
-        if not isinstance(applied, dict):
+        if not isinstance(applied, dict) or applied.get("error"):
             return -1
         return 0
 

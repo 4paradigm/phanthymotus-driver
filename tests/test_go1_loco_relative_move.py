@@ -480,6 +480,8 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
         self.assertEqual(tool["name"], "loco_relative_move")
         self.assertEqual(tool["type"], "actuator")
         self.assertEqual(schema["x-resource"], "base")
+        self.assertFalse(card.is_busy())
+        self.assertFalse(card.is_busy(snapshot={"fresh": True, "mode": 1}))
         self.assertEqual(set(schema["properties"]["action"]["enum"]), set(schema["x-action-params"]))
         self.assertEqual(schema["x-hooks"]["on_interrupt_motion"], {"action": "stop_move"})
         self.assertEqual(schema["x-hooks"]["on_interrupt_all"], {"action": "stop_move"})
@@ -1246,6 +1248,85 @@ class TestBasePeerArbitration(unittest.TestCase):
             card_stall.active = None
             release_lock.set()
             holder.join(timeout=2.0)
+
+        # In-flight move() that lands AFTER emergency damp/stand_down must NOT overwrite
+        # the protected posture on Go1HighSdkClient.
+        created_udps = []
+
+        class FakeCmd:
+            mode = 0
+            gaitType = 0
+            velocity = [0.0, 0.0]
+            yawSpeed = 0.0
+            euler = [0.0, 0.0, 0.0]
+            bodyHeight = 0.0
+            footRaiseHeight = 0.0
+            speedLevel = 0
+
+        class FakeState:
+            mode = 1
+            gaitType = 1
+            progress = 0.0
+            bodyHeight = 0.3
+            footRaiseHeight = 0.0
+            yawSpeed = 0.0
+            velocity = [0.0, 0.0, 0.0]
+            position = [0.0, 0.0, 0.3]
+            imu = None
+            motorState = None
+            footForce = None
+            footPosition2Body = None
+            footSpeed2Body = None
+            rangeObstacle = None
+            wirelessRemote = None
+            bms = None
+
+        class SimpleUDP:
+            def __init__(self, *a):
+                created_udps.append(self)
+
+            def SetIpPort(self, *a):
+                pass
+
+            def InitCmdData(self, cmd):
+                cmd.mode = 0
+
+        fake_sdk = types.ModuleType("robot_interface")
+        fake_sdk.UDP = SimpleUDP
+        fake_sdk.HighCmd = FakeCmd
+        fake_sdk.HighState = FakeState
+
+        with patch.dict("sys.modules", {"robot_interface": fake_sdk}):
+            sdk_client = go1_sdk_client.Go1HighSdkClient()
+            move_entered = threading.Event()
+            allow_late_move = threading.Event()
+            orig_move = sdk_client.move
+            late_reply = []
+
+            def delayed_move():
+                move_entered.set()
+                allow_late_move.wait(2.0)
+                late_reply.append(orig_move(0.3, 0.0, 0.0, gait=1))
+
+            t_move = threading.Thread(target=delayed_move, daemon=True)
+            t_move.start()
+            self.assertTrue(move_entered.wait(1.0))
+            # Emergency damp arrives first and sets protected posture mode=7.
+            sdk_client.set_posture(7)
+            allow_late_move.set()
+            t_move.join(timeout=2.0)
+            self.assertIn("error", late_reply[0])
+            self.assertIsNone(sdk_client._move_cmd)
+            self.assertEqual(sdk_client._posture["mode"], 7)
+            sdk_client._compose_cmd()
+            self.assertEqual(sdk_client._cmd.mode, 7)
+
+            # Once stand_up/balance_stand explicitly clears damp, move() works again.
+            sdk_client.set_posture(1)
+            ok_move = sdk_client.move(0.2, 0.0, 0.0, gait=1)
+            self.assertNotIn("error", ok_move)
+            sdk_client._compose_cmd()
+            self.assertEqual(sdk_client._cmd.mode, 2)
 
     def test_gesture_stop_for_handoff_is_transport_honest(self):
         client = SimulatedGo1Client()

@@ -105,8 +105,11 @@ plugins:
     enabled: true
   loco_relative_move:           # 闭环相对位移/转向(HIGHLEVEL + HighState 闭环; 已在 unitree5990 真机验证直行/横移/转向/急停)
     # Default disabled in shipped config per motion-card safety policy; enable on verified Go1 robots.
-    # Fails closed on non-standing HighState.mode admission and uses shared MotionSafety.DEFAULTS
-    # from common/relative_motion.py (no overrides; observed not to false-trip across unitree5990 runs).
+    # Fails closed on non-standing HighState.mode admission ({0, 1, 2, 6} only; sit/crouch/damp are
+    # rejected) and inherits shared MotionSafety.DEFAULTS from common/relative_motion.py:
+    # tilt_threshold_deg=25 / tilt_stop_deg=35 are conservative flat-ground quadruped trot limits
+    # (normal flat-floor Go1 trot pitch/roll stays well below 10 deg; >35 deg indicates tip-over or
+    # extreme slope), and speed_factor=1.5 + margins observed not to false-trip on unitree5990.
     enabled: false
     allow_lateral: true
     # Tightened from common/relative_motion.py defaults (0.08 m / 5.0 deg) after

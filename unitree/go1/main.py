@@ -251,19 +251,13 @@ class Go1Bundle(DriverBundle):
 
     @property
     def _plugins(self):
+        # Backwards-compatible alias for existing Go1 tests (`test_go1_face_light.py`,
+        # `test_vision_capture.py`) that inspect `bundle._plugins`.
         return self.plugins
 
-    def start_all(self):
-        for i, p in enumerate(self.plugins):
-            try:
-                p.start()
-            except Exception as e:
-                print(f"[bundle] Plugin {i} ({type(p).__module__}) start() FAILED: {e}", flush=True)
-                import traceback
-                traceback.print_exc()
-        print(f"[bundle] All {len(self.plugins)} plugins started", flush=True)
-
     def stop_all(self):
+        # Overrides DriverBundle.stop_all() because VisionCapturePlugin exposes a
+        # distinct `shutdown()` that drains accepted recording workers beyond `stop()`.
         for p in self.plugins:
             try:
                 getattr(p, "shutdown", p.stop)()
