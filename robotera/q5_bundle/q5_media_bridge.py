@@ -145,7 +145,7 @@ class BridgeWorker:
                 break
 
     def pop_velocity_commands(self) -> list:
-        """Drain queued (generation, raw_json, received_monotonic) velocity frames."""
+        """Drain queued (generation, raw_json) velocity frames."""
         items = []
         while True:
             try:
@@ -301,7 +301,7 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
         if not isinstance(raw, str) or len(raw) > 65536:
             return
         # Forward raw JSON verbatim — never rewrite producer stamp_ms / obs_stamp_ms.
-        entry = (velocity_generation, raw, time.monotonic())
+        entry = (velocity_generation, raw)
         try:
             velocity_q.put_nowait(entry)
         except queue.Full:

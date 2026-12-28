@@ -86,7 +86,7 @@ class FakeQ5Client:
         self.fsm_fresh = fsm_fresh
         self.joint_fresh = joint_fresh
         self._lock = threading.Lock()
-        self._vel_queue: list[tuple[int, str, float]] = []
+        self._vel_queue: list[tuple[int, str]] = []
         self.subscribed: list[tuple[str, int]] = []
         self.cleared = 0
         if with_bridge:
@@ -129,7 +129,7 @@ class FakeQ5Client:
         raw = payload if isinstance(payload, str) else json.dumps(payload)
         with self._lock:
             gen = generation if generation is not None else (self.subscribed[-1][1] if self.subscribed else 0)
-            self._vel_queue.append((gen, raw, time.monotonic()))
+            self._vel_queue.append((gen, raw))
 
 
 def _twist_msg(
@@ -258,7 +258,7 @@ def test_inbox_prioritizes_zero_and_drops_stale_generations():
     assert inbox.put(json.dumps(_twist_msg([0.1, 0, 0, 0, 0, 0], seq=1)), generation=2) is True
     assert inbox.put(json.dumps(_twist_msg([0.2, 0, 0, 0, 0, 0], seq=2)), generation=2) is True
     assert inbox.put(json.dumps(_twist_msg([0.0, 0, 0, 0, 0, 0], seq=3)), generation=2) is True
-    raw, _ = inbox.take()
+    raw = inbox.take()
     assert json.loads(raw)["values"] == [0.0, 0, 0, 0, 0, 0]
     assert inbox.take() is None
     assert inbox.info()["coalesced"] == 2
@@ -277,6 +277,21 @@ def test_dry_run_default_validates_without_touching_hardware():
         assert _wait_until(lambda: card.dispatch("info", {})["applied"] == 1)
         assert driver.moves == []
         assert driver.stops == 0
+    finally:
+        card.dispatch("stop", {})
+
+
+def test_dry_run_works_on_bench_even_when_q5_fsm_not_ready():
+    """Dry run must not require physical robot readiness (matches configSchema)."""
+    client = FakeQ5Client(lifecycle="inactive", fsm_state=2, joint_fresh=False)
+    card, _, driver, _, mono, wall = _make_card(client=client, dry_run=True, require_fsm_ready=True)
+    try:
+        assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
+        client.push_velocity(_twist_msg([0.02, 0, 0, 0, 0, 0.1], seq=1, stamp_ms=wall[0]))
+        assert _wait_until(lambda: card.dispatch("info", {})["applied"] == 1)
+        info = card.dispatch("info", {})
+        assert info["refused"] == 0
+        assert driver.moves == []
     finally:
         card.dispatch("stop", {})
 
@@ -490,6 +505,103 @@ def test_base_drive_preempts_loco_servo_and_blocks_restart_while_moving():
     finally:
         drive.dispatch("cancel", {})
         card.dispatch("stop", {})
+
+
+def test_apply_preemption_branch_does_not_self_deadlock():
+    """If base_drive becomes active mid-stream, _apply preempts without self-deadlock."""
+    card, client, driver, transport, mono, wall = _make_card(dry_run=False)
+    active = [False]
+
+    class _ToggleDrive:
+        def is_moving(self) -> bool:
+            return active[0]
+
+    transport.register_base_drive(_ToggleDrive())
+    try:
+        assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
+        client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == 1)
+
+        active[0] = True
+        mono[0] += 100
+        wall[0] += 100
+        client.push_velocity(_twist_msg([0.06, 0, 0, 0, 0, 0], seq=2, stamp_ms=wall[0]))
+        assert _wait_until(lambda: card.dispatch("info", {})["state"] == "paused")
+        assert driver.stops >= 1
+    finally:
+        card.dispatch("stop", {})
+
+
+def test_concurrent_speed_preset_config_info_and_poll_no_deadlock():
+    """Concurrent config(speed_preset=...), info(), and poll_once() must never deadlock."""
+    card, client, driver, _, mono, wall = _make_card(dry_run=False)
+    errors: list[Exception] = []
+    done = threading.Event()
+    try:
+        assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
+
+        def _spam_config():
+            presets = ("slow", "normal", "fast")
+            try:
+                for i in range(60):
+                    res = card.dispatch("config", {"speed_preset": presets[i % 3]})
+                    assert res["ok"] is True
+                    info = card.dispatch("info", {})
+                    assert "sink" in info
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_spam_config, daemon=True)
+        t.start()
+        seq = 1
+        while not done.is_set() and seq <= 120:
+            client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0.05], seq=seq, stamp_ms=wall[0]))
+            card.poll_once()
+            seq += 1
+            mono[0] += 50
+            wall[0] += 50
+            time.sleep(0.002)
+        t.join(timeout=3.0)
+        assert not t.is_alive(), "Deadlock detected between config(speed_preset) and poll_once"
+        assert errors == []
+    finally:
+        card.dispatch("stop", {})
+
+
+def test_base_drive_supports_minimal_fake_driver_without_pause_servo():
+    """Preserve compatibility with test_basic_sensors.py's 3-method fake Driver."""
+    class _MinimalDriver:
+        def move(self, *args):
+            return True
+
+        def stop(self):
+            return True
+
+        def get_status(self):
+            return {"subproc_alive": True, "publisher_ready": True}
+
+    client = FakeQ5Client()
+    drive = base_drive.Plugin({}, "q5", executor=None, client=client)
+    drive._driver = _MinimalDriver()
+    queued = drive.dispatch("forward", {"speed_mps": 0.2, "duration_s": -1})
+    assert queued["state"] == "queued"
+    stopped = drive.dispatch("cancel", {})
+    assert stopped["state"] == "idle"
+    assert drive.stop() == {"state": "idle"}
+
+
+def test_base_transport_declares_verified_q5_dds_contract():
+    """Mirror test_basic_sensors.py transport source checks."""
+    drive_src = Path(base_drive.__file__).read_text(encoding="utf-8")
+    transport_src = Path(base_transport.__file__).read_text(encoding="utf-8")
+    assert "reliability=ReliabilityPolicy.RELIABLE" in transport_src
+    assert 'os.environ["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"' in transport_src
+    assert 'plugin_config.get("publish_rate_hz", 10.0)' in drive_src
+    assert 'plugin_config.get("frame_id", "")' in drive_src
+    assert "msg.header.stamp =" not in drive_src
+    assert "msg.header.stamp =" not in transport_src
 
 
 def test_stop_returns_clean_idle_without_historical_error():

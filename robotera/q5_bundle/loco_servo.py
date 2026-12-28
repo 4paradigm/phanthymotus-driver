@@ -137,11 +137,10 @@ class _LatestControlInbox:
             self._generation = int(generation)
             self._active = bool(active)
 
-    def put(self, raw_json: str, generation: int | None = None, received_at: float | None = None) -> bool:
+    def put(self, raw_json: str, generation: int | None = None) -> bool:
         if not isinstance(raw_json, str) or len(raw_json) > 65536:
             return False
         zero = _is_zero_twist_json(raw_json)
-        entry = (raw_json, received_at if received_at is not None else time.monotonic())
         with self._lock:
             if not self._active:
                 return False
@@ -151,13 +150,13 @@ class _LatestControlInbox:
             if zero:
                 self._coalesced += int(self._motion is not None) + int(self._zero is not None)
                 self._motion = None
-                self._zero = entry
+                self._zero = raw_json
             else:
                 self._coalesced += int(self._motion is not None)
-                self._motion = entry
+                self._motion = raw_json
             return True
 
-    def take(self):
+    def take(self) -> str | None:
         with self._lock:
             if not self._active:
                 return None
@@ -351,7 +350,6 @@ class Plugin:
 
         self._lock = threading.RLock()
         self._lifecycle_lock = threading.RLock()
-        self._sink_lock = threading.Lock()
         self._inbox = _LatestControlInbox()
         self._worker_stop = threading.Event()
         self._worker_thread: threading.Thread | None = None
@@ -613,9 +611,8 @@ class Plugin:
                 self._inbox.activate(self._generation, False)
 
             if self._running and self._sink is not None and preset_changed:
-                with self._sink_lock:
-                    self._sink.reconfigure(self._descriptor)
-                    self._sink.rebase(ZERO)
+                self._sink.reconfigure(self._descriptor)
+                self._sink.rebase(ZERO)
 
         if need_hold:
             # Always send physical zeros if we were previously live.
@@ -769,10 +766,8 @@ class Plugin:
                 self._inbox.activate(self._generation, False)
             self._hold("pause")
             with self._lock:
-                sink = self._sink
-            if sink is not None:
-                with self._sink_lock:
-                    sink.rebase(ZERO)
+                if self._sink is not None:
+                    self._sink.rebase(ZERO)
             return {"state": "paused", "input": self._input_topic}
 
         # Resuming: create a fresh sink with updated min_stamp_ms so commands
@@ -834,13 +829,10 @@ class Plugin:
             self._inbox.activate(self._generation, False)
             was_moving = self._hardware_moving
             dry_run = self._dry_run
-        if was_moving and not dry_run:
-            self._hold(f"preempted:{reason}" if reason else "preempted")
-        with self._lock:
-            sink = self._sink
-        if sink is not None:
-            with self._sink_lock:
-                sink.rebase(ZERO)
+            if was_moving and not dry_run:
+                self._hold(f"preempted:{reason}" if reason else "preempted")
+            if self._sink is not None:
+                self._sink.rebase(ZERO)
         print(
             "[loco_servo] paused by explicit base_drive command"
             + (f": {reason}" if reason else ""),
@@ -872,9 +864,7 @@ class Plugin:
         if callable(pop_vel):
             for item in pop_vel():
                 if isinstance(item, tuple) and len(item) >= 2:
-                    gen, raw = item[0], item[1]
-                    rec = item[2] if len(item) >= 3 else None
-                    self._inbox.put(raw, generation=gen, received_at=rec)
+                    self._inbox.put(item[1], generation=item[0])
                 elif isinstance(item, str):
                     self._inbox.put(item)
 
@@ -883,20 +873,14 @@ class Plugin:
                 return
             sink = self._sink
 
-        entry = self._inbox.take()
-        if entry is not None:
-            raw_json, _rec = entry
-            self._submit_raw(raw_json, sink)
+            raw_json = self._inbox.take()
+            if raw_json is not None:
+                self._submit_raw(raw_json, sink)
 
-        with self._lock:
-            tick_sink = sink if (self._running and not self._paused and self._sink is sink) else None
-        if tick_sink is not None:
-            with self._sink_lock:
-                outcome = tick_sink.tick()
+            if self._running and not self._paused and self._sink is sink:
+                outcome = sink.tick()
                 if outcome is not None and not outcome.applied:
-                    tick_sink.rebase(ZERO)
-            if outcome is not None and not outcome.applied:
-                with self._lock:
+                    sink.rebase(ZERO)
                     self._last_command = {
                         "verdict": outcome.verdict.value,
                         "reason": outcome.reason,
@@ -907,29 +891,26 @@ class Plugin:
         try:
             command = json.loads(raw_json)
         except (ValueError, TypeError):
-            with self._lock:
-                self._last_command = {
-                    "verdict": "rejected",
-                    "reason": "malformed json",
-                    "at": time.time(),
-                }
+            self._last_command = {
+                "verdict": "rejected",
+                "reason": "malformed json",
+                "at": time.time(),
+            }
             return
-        with self._sink_lock:
-            outcome = sink.submit(command)
-            if outcome is not None and outcome.applied:
-                if outcome.values is not None and not any(outcome.values):
-                    sink.rebase(ZERO)
-                elif self._last_applied_values != outcome.values:
-                    # Keep the slew baseline synchronized with the actual output
-                    # (for example when rotate_only zeroes vx or readiness refused).
-                    sink.rebase(self._last_applied_values)
+        outcome = sink.submit(command)
+        if outcome is not None and outcome.applied:
+            if outcome.values is not None and not any(outcome.values):
+                sink.rebase(ZERO)
+            elif self._last_applied_values != outcome.values:
+                # Keep the slew baseline synchronized with the actual output
+                # (for example when rotate_only zeroes vx, preempted, or readiness refused).
+                sink.rebase(self._last_applied_values)
         if outcome is not None:
-            with self._lock:
-                self._last_command = {
-                    "verdict": outcome.verdict.value,
-                    "reason": outcome.reason,
-                    "at": time.time(),
-                }
+            self._last_command = {
+                "verdict": outcome.verdict.value,
+                "reason": outcome.reason,
+                "at": time.time(),
+            }
 
     # ── Q5 readiness gate & motor boundary ───────────────────────────────────
 
@@ -957,60 +938,65 @@ class Plugin:
 
         with self._lock:
             if self._paused or not self._running:
+                self._last_applied_values = ZERO
                 return
             rotate_only = self._rotate_only
             dry_run = self._dry_run
 
-        if self._transport.base_drive_active():
-            self.pause_for_explicit_command("base_drive_active")
-            return
+            if self._transport.base_drive_active():
+                self._last_applied_values = ZERO
+                self.pause_for_explicit_command("base_drive_active")
+                return
 
-        if rotate_only and vx != 0.0:
-            with self._lock:
+            if rotate_only and vx != 0.0:
                 if self._suppressed_translations == 0:
                     print(
                         f"[loco_servo] rotate_only: 抑制平移 vx={vx:+.3f}，仅执行 wz={wz:+.3f}",
                         flush=True,
                     )
                 self._suppressed_translations += 1
-            vx = 0.0
+                vx = 0.0
 
-        problem = self._readiness_problem()
-        if problem:
-            with self._lock:
+            actual_values = (vx, 0.0, 0.0, 0.0, 0.0, wz)
+
+            # Dry run validates and counts commands without requiring physical
+            # robot readiness (matches configSchema: 才允许物理输出).
+            if dry_run:
+                self._readiness_problem_msg = ""
+                self._applied += 1
+                self._last_applied_values = actual_values
+                applied = self._applied
+                if applied == 1 or applied % 50 == 0:
+                    print(
+                        f"[loco_servo] DRY RUN Twist(vx={vx:+.3f}, wz={wz:+.3f}) "
+                        f"[#{applied}]",
+                        flush=True,
+                    )
+                return
+
+            problem = self._readiness_problem()
+            if problem:
                 self._refused += 1
                 self._readiness_problem_msg = problem
                 self._last_applied_values = ZERO
                 count = self._refused
                 was_moving = self._hardware_moving
-            if count == 1 or count % 100 == 0:
-                print(f"[loco_servo] 拒绝执行（第 {count} 条）：{problem}", flush=True)
-            if was_moving:
-                self._hold("readiness_lost")
-            return
+                if count == 1 or count % 100 == 0:
+                    print(f"[loco_servo] 拒绝执行（第 {count} 条）：{problem}", flush=True)
+                if was_moving:
+                    self._hold("readiness_lost")
+                return
 
-        actual_values = (vx, 0.0, 0.0, 0.0, 0.0, wz)
-        with self._lock:
             self._readiness_problem_msg = ""
             self._applied += 1
             self._last_applied_values = actual_values
             applied = self._applied
 
-        if dry_run:
-            if applied == 1 or applied % 50 == 0:
-                print(
-                    f"[loco_servo] DRY RUN Twist(vx={vx:+.3f}, wz={wz:+.3f}) "
-                    f"[#{applied}]",
-                    flush=True,
-                )
-            return
+            if vx == 0.0 and wz == 0.0:
+                self._hold("zero_command")
+                return
 
-        if vx == 0.0 and wz == 0.0:
-            self._hold("zero_command")
-            return
-
-        ok = self._transport.stream_velocity(vx, wz, self._command_lease_s)
-        with self._lock:
+            ok = self._transport.stream_velocity(vx, wz, self._command_lease_s)
             if ok:
                 self._hardware_moving = True
                 if applied == 1 or applied % 50 == 0:

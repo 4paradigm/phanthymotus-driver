@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import base_drive
+import base_transport
 import battery
 import control_contract
 import diagnostics
@@ -211,16 +212,19 @@ class Q5BasicSensorTests(unittest.TestCase):
         self.assertEqual(move["code"], "ROS_UNAVAILABLE")
 
     def test_base_drive_declares_reliable_qos_for_the_verified_q5_controller(self):
-        with open(base_drive.__file__, encoding="utf-8") as source:
+        with open(base_transport.__file__, encoding="utf-8") as source:
             self.assertIn("reliability=ReliabilityPolicy.RELIABLE", source.read())
 
     def test_base_drive_uses_the_verified_vendor_sdk_transport_contract(self):
         with open(base_drive.__file__, encoding="utf-8") as source:
-            text = source.read()
-        self.assertIn('os.environ["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"', text)
-        self.assertIn('plugin_config.get("publish_rate_hz", 10.0)', text)
-        self.assertIn('plugin_config.get("frame_id", "")', text)
-        self.assertNotIn("msg.header.stamp =", text)
+            drive_text = source.read()
+        with open(base_transport.__file__, encoding="utf-8") as source:
+            transport_text = source.read()
+        self.assertIn('os.environ["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"', transport_text)
+        self.assertIn('plugin_config.get("publish_rate_hz", 10.0)', drive_text)
+        self.assertIn('plugin_config.get("frame_id", "")', drive_text)
+        self.assertNotIn("msg.header.stamp =", drive_text)
+        self.assertNotIn("msg.header.stamp =", transport_text)
 
     def test_hand_control_does_not_expose_raw_multi_joint_set_action(self):
         plugin = hand_control.Plugin.__new__(hand_control.Plugin)

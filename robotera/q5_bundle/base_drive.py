@@ -228,8 +228,13 @@ class Plugin:
         with self._action_lock:
             return self._active_action is not None
 
+    def _pause_servo(self, reason: str) -> None:
+        pauser = getattr(self._driver, "pause_servo_for_explicit", None)
+        if callable(pauser):
+            pauser(reason)
+
     def stop(self):
-        self._driver.pause_servo_for_explicit("base_drive.stop")
+        self._pause_servo("base_drive.stop")
         self._driver.stop()
         self._finish_active("cancelled", {"reason": "plugin_stopped"})
         return {"state": "idle"}
@@ -262,7 +267,7 @@ class Plugin:
 
     def _start_async_action(self, action: str, linear_x: float, angular_z: float,
                             angular_z_degps: float, duration_s: float, supplied_action_id=None):
-        self._driver.pause_servo_for_explicit(f"base_drive.{action}")
+        self._pause_servo(f"base_drive.{action}")
         self._cancel_for_replacement()
         if not self._driver.move(linear_x, angular_z, duration_s):
             return _failure("ROS_UNAVAILABLE",
@@ -299,7 +304,7 @@ class Plugin:
                     "active_command": active["command"] if active else None,
                     "safety": self._control_status()}
         if action in ("cancel", "stop"):
-            self._driver.pause_servo_for_explicit(f"base_drive.{action}")
+            self._pause_servo(f"base_drive.{action}")
             self._driver.stop()
             active = self._finish_active("cancelled", {"reason": "cancelled_by_request"})
             return {"ok": True, "state": "idle", "reason": "command",
