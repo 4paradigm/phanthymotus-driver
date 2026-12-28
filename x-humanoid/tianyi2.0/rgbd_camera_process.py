@@ -77,11 +77,14 @@ def _run_child():
     if script_dir not in sys.path:
         sys.path.insert(0, script_dir)
 
-    # Redirect stdout -> stderr so all ROS/plugin print() logs appear in docker logs
-    # without ever interfering with the JSON-RPC control pipe on fd 1.
+    # Child fd 1 is a private subprocess.PIPE (not the container log), and fd 2
+    # is the inherited container stderr. Save the RPC pipe before redirecting
+    # stdout -> stderr, then install logsafe so child log writes stay atomic.
     rpc_out = os.fdopen(os.dup(1), "w", buffering=1)
     os.dup2(2, 1)
     sys.stdout = sys.stderr
+    from common import logsafe
+    logsafe.install()
 
     # Read initial startup config line from stdin before initializing ROS 2.
     init_line = sys.stdin.readline()

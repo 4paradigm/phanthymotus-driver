@@ -209,13 +209,15 @@ def test_bundle_exits_map_localization_before_enabling_velocity(
                                                 "input_topic": "invalid"})
         assert invalid["state"] == "error" and not calls
         if opening != "start":
-            assert bundle.dispatch("loco_servo", {"action": "start"})["state"] == "running"
+            assert bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})["state"] == "running"
             if opening == "resume":
                 assert bundle.dispatch("loco_servo", {"action": "pause"})["state"] == "paused"
                 assert bundle.dispatch("loco_servo", {"action": "config", "dry_run": False})["ok"]
             assert not calls
 
         args = {"action": opening}
+        if opening == "start":
+            args["input_topic"] = "/actucore/navi/cmd"
         if opening != "resume":
             args["dry_run"] = False
         result = bundle.dispatch("loco_servo", args)
@@ -224,10 +226,10 @@ def test_bundle_exits_map_localization_before_enabling_velocity(
         assert not localization_enabled
         assert calls == [("GET", localization_path), ("GET", action_path),
                          ("PUT", localization_path), ("GET", localization_path)]
-        assert bundle.dispatch("loco_servo", {"action": "start"})["state"] == "running"
+        assert bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})["state"] == "running"
         assert len(calls) == 4
         assert bundle.dispatch("loco_servo", {"action": "stop"})["state"] == "idle"
-        assert bundle.dispatch("loco_servo", {"action": "start"})["state"] == "running"
+        assert bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})["state"] == "running"
         assert calls[4:] == [("GET", localization_path)]
     finally:
         bundle.stop_all()
@@ -258,7 +260,7 @@ def test_malformed_current_action_does_not_disable_localization(
     card = process_setup.module.LocoServoPlugin(
         config, "ubuntu", process_setup.ros, slamtec_client=SlamtecClient("http://chassis"))
     try:
-        result = card.dispatch("start", {})
+        result = card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
         assert calls == [("GET", localization_path), ("GET", action_path)]
         assert result["state"] == "error" and "busy or unknown" in result["error"], result
         assert card._process is None and card._sender is None
@@ -280,7 +282,7 @@ def test_process_does_not_arm_if_map_localization_cannot_be_disabled(
     card = process_setup.module.LocoServoPlugin(
         config, "ubuntu", process_setup.ros, slamtec_client=client)
     try:
-        result = card.dispatch("start", {})
+        result = card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
         assert result["state"] == "error" and "map localization" in result["error"], result
         assert writes == ([] if blocked == "active_navigation" else [False])
         assert not card.reserves_chassis()
@@ -320,7 +322,7 @@ def test_failed_live_takeover_leaves_original_localization(process_setup, monkey
             raise OSError("worker unavailable")
         monkeypatch.setattr(card, "_spawn", fail)
 
-    result = card.dispatch("start", {})
+    result = card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
     assert result["state"] == "error"
     assert client.enabled == (failure != "already_disabled")
     assert client.writes == ([] if failure in ("spawn", "already_disabled") else [False, True])
@@ -352,7 +354,7 @@ def test_lost_live_reply_defers_localization_restore_until_release(process_setup
         return result
 
     monkeypatch.setattr(card, "_rpc", lose_ack)
-    result = card.dispatch("start", {})
+    result = card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
     assert result["state"] == "error" and result["localization_rollback_pending"]
     assert not card.pause_for_explicit_command() and card.stop()["state"] == "error"
     assert client.writes == [False]

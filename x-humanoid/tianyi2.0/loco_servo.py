@@ -17,7 +17,7 @@ from slamtec_velocity import (ChassisBusy, CommandLeaseExpired,
                               SlamtecVelocityBackend, StaleVelocityCommand)
 
 WATCHDOG_MS = 500
-MAX_OBS_AGE_MS = 1000
+MAX_OBS_AGE_MS = 600
 CANCEL_AFTER_MS = 1000
 FOLLOW_KEYS = ("wz_limit",)
 SPEED_PRESETS = {"slow": 0.15, "normal": 0.30, "fast": 0.50}
@@ -166,8 +166,10 @@ def _start_input_topic(args):
     topic = args.get("input_topic")
     if not topic:
         topics = args.get("input_topics")
-        topic = topics[0] if isinstance(topics, list) and topics else INPUT_TOPIC
-    if not isinstance(topic, str) or not topic.strip().startswith("/"):
+        topic = topics[0] if isinstance(topics, list) and topics else ""
+    if not isinstance(topic, str) or not topic.strip():
+        raise ValueError("input_topic is required; connect a control/velocity source")
+    if not topic.strip().startswith("/"):
         raise ValueError("input_topic must be an absolute ROS topic")
     return topic.strip()
 
