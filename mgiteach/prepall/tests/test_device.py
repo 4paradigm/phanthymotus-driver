@@ -1,4 +1,4 @@
-"""Unit tests for MGI PrepALL P8 driver safety gates, ISW client, and simulator."""
+"""Unit tests for MGI PrepALL P8 11-card driver (6 sensor + 5 actuator, ISW V16 HTTP, ACP async)."""
 
 from __future__ import annotations
 
@@ -7,12 +7,16 @@ import io
 import json
 import os
 import sys
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
-from urllib.request import ProxyHandler
+from urllib.request import ProxyHandler, Request, urlopen
+
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DRIVER_DIR = Path(__file__).resolve().parents[1]
@@ -20,7 +24,19 @@ for path in (str(REPO_ROOT), str(DRIVER_DIR)):
     if path not in sys.path:
         sys.path.insert(0, path)
 
+from common.vendor_runtime import DriverBundle, make_handler, marked_strings  # noqa: E402
 import device  # noqa: E402
+
+
+SENSOR_CARDS = (
+    "safety_interlock",
+    "device_status",
+    "worktable_state",
+    "labware_catalog",
+    "pipette_sensors",
+    "module_telemetry",
+)
+ACTUATOR_CARDS = ("device", "worktable", "pipette", "labware", "modules")
 
 
 class StubResponse(io.BytesIO):
@@ -36,24 +52,64 @@ class StubOpener:
         self.handler = handler
         self.calls = []
 
-    def open(self, url, timeout=None):
-        parsed = urlsplit(url)
+    def open(self, target, timeout=None):
+        if isinstance(target, Request):
+            method = target.get_method()
+            parsed = urlsplit(target.full_url)
+            body = json.loads(target.data.decode("utf-8")) if target.data else None
+        else:
+            method = "GET"
+            parsed = urlsplit(target)
+            body = None
         params = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(parsed.query, keep_blank_values=True).items()}
-        self.calls.append((parsed.path, params, timeout))
-        result = self.handler(parsed.path, params)
+        self.calls.append((method, parsed.path, params, body, timeout))
+        result = self.handler(method, parsed.path, params, body)
         if isinstance(result, Exception):
             raise result
         return StubResponse(json.dumps(result).encode("utf-8"))
 
 
-def make_client(handler):
-    client = device.ISWClient("http://192.168.1.10:10090", 5.0)
+def make_client(handler, *, timeout=5.0, control_timeout=120.0):
+    client = device.ISWClient("http://192.168.1.10:10090", timeout, control_timeout=control_timeout)
     opener = StubOpener(handler)
     client.opener = opener
     return client, opener
 
 
-class TestISWClientAndBool(unittest.TestCase):
+class ACPCollector:
+    """Captures ACP callbacks and lets tests deterministically wait for completion."""
+
+    def __init__(self):
+        self.events = []
+        self._cond = threading.Condition()
+
+    def __call__(self, action_id: str, status: str, result: dict, tool_name: str):
+        with self._cond:
+            self.events.append((action_id, status, result, tool_name))
+            self._cond.notify_all()
+
+    def wait_for(self, action_id: str, timeout: float = 3.0):
+        with self._cond:
+            ok = self._cond.wait_for(
+                lambda: any(evt[0] == action_id for evt in self.events),
+                timeout=timeout,
+            )
+            if not ok:
+                raise AssertionError(f"Timed out waiting for ACP completion callback for {action_id}")
+            return next(evt for evt in self.events if evt[0] == action_id)
+
+
+def run_async_action(dev: device.ISWDevice, acp: ACPCollector, tool_name: str, action: str, args: dict):
+    reply = dev.dispatch(tool_name, action, args)
+    if "action_id" not in reply:
+        return reply, None
+    action_id = reply["action_id"]
+    dev.response_sent(action_id)
+    event = acp.wait_for(action_id)
+    return reply, event
+
+
+class TestISWClientAndValidation(unittest.TestCase):
     def test_as_bool_normalizes_variants(self):
         for val in (True, 1, "1", "true", "True", " TRUE "):
             self.assertIs(device.as_bool(val), True)
@@ -62,26 +118,26 @@ class TestISWClientAndBool(unittest.TestCase):
         for val in (None, 2, 1.0, 0.0, "yes", ""):
             self.assertIsNone(device.as_bool(val))
 
-    def test_request_rejects_non_truthy_issuccess_and_escapes_message(self):
+    def test_request_get_post_and_error_escaping(self):
         for bad in (False, 0, "0", "false", "False", "OK", 2, None):
-            client, _ = make_client(lambda *_: {"id": 0, "isSuccess": bad, "message": "bad\nline\x1b[31m" + "x" * 250})
+            client, _ = make_client(
+                lambda *_: {"id": 0, "isSuccess": bad, "message": "bad\nline\x1b[31m" + "x" * 250}
+            )
             with self.assertRaises(RuntimeError) as ctx:
-                client.read("device_status")
+                client.request("LhsInstrument/GetInstrumentDeviceStatus")
             text = str(ctx.exception)
             self.assertNotIn("\n", text)
             self.assertNotIn("\x1b", text)
             self.assertIn("\\n", text)
             self.assertLessEqual(len(text.split("：", 1)[1]), 200)
 
-        # Read endpoints that omit isSuccess entirely (e.g. GetAllWorkstationNames) still pass.
-        client, _ = make_client(lambda *_: {"id": 0, "names": ["Config1"]})
-        self.assertEqual(client.read("list_workstations")["names"], ["Config1"])
-
-    def test_request_accepts_truthy_issuccess_and_null_code(self):
-        for good in (True, 1, "1", "true", "True"):
-            client, _ = make_client(lambda *_: {"id": 0, "isSuccess": good, "code": None, "Status": "Idle"})
-            reply = client.read("device_status")
-            self.assertEqual(reply["Status"], "Idle")
+        client, opener = make_client(lambda *_: {"id": 0, "isSuccess": True})
+        client.request("DeckApi/SwitchWorkstation", configName="Config1", isSyncCalibrator=False)
+        client.request("DeckApi/LoadDeck", method="POST", body={"deckJsonValue": '{"Labwares": []}'})
+        self.assertEqual(opener.calls[0][0], "GET")
+        self.assertEqual(opener.calls[0][2]["isSyncCalibrator"], "false")
+        self.assertEqual(opener.calls[1][0], "POST")
+        self.assertEqual(opener.calls[1][3], {"id": 0, "deckJsonValue": '{"Labwares": []}'})
 
     def test_client_bypasses_env_proxy(self):
         with patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:9999", "https_proxy": "http://127.0.0.1:9999"}):
@@ -89,7 +145,7 @@ class TestISWClientAndBool(unittest.TestCase):
         proxy_handlers = [h for h in client.opener.handlers if isinstance(h, ProxyHandler)]
         self.assertTrue(all(not h.proxies for h in proxy_handlers))
 
-    def test_client_validates_url_and_timeout(self):
+    def test_client_validates_url_and_timeouts(self):
         with self.assertRaises(ValueError):
             device.ISWClient("", 5.0)
         with self.assertRaises(ValueError):
@@ -97,93 +153,145 @@ class TestISWClientAndBool(unittest.TestCase):
         with self.assertRaises(ValueError):
             device.ISWClient("http://192.168.1.10:10090", 0)
         with self.assertRaises(ValueError):
+            device.ISWClient("http://192.168.1.10:10090", 16.0)
+        with self.assertRaises(ValueError):
             device.ISWClient("http://192.168.1.10:10090", 5.0, control_timeout=0)
         with self.assertRaises(ValueError):
-            device.ISWClient("http://192.168.1.10:10090", 5.0, control_timeout=45)
+            device.ISWClient("http://192.168.1.10:10090", 5.0, control_timeout=601)
+
+    def test_channel_and_labware_helpers(self):
+        self.assertEqual(device._normalize_channels("1, 2, 8"), "1,2,8")
+        self.assertEqual(device._normalize_channels([3, 4]), "3,4")
         with self.assertRaises(ValueError):
-            device.ISWClient("http://192.168.1.10:10090", 4.9, control_timeout=40)
+            device._normalize_channels("0")
         with self.assertRaises(ValueError):
-            device.ISWClient("http://192.168.1.10:10090", 10.0, control_timeout=30)
+            device._normalize_channels("9")
+        with self.assertRaises(ValueError):
+            device._normalize_channels("1,1")
+
+        self.assertEqual(device._format_labware_json("uuid-123"), '{"LabwareId": "uuid-123"}')
+        self.assertEqual(device._format_labware_json('{"LabwareId": "uuid-123"}'), '{"LabwareId": "uuid-123"}')
+        with self.assertRaises(ValueError):
+            device._format_labware_json("{bad-json")
 
 
-class TestISWDeviceSafety(unittest.TestCase):
-    def test_readonly_blocks_controls_and_allows_reads(self):
-        client, opener = make_client(lambda *_: {"id": 0, "Status": "Idle", "IsSuccess": True})
+class TestISWSensorsAndReadonly(unittest.TestCase):
+    def test_readonly_allows_all_6_sensor_cards_isolates_actions_and_blocks_actuators(self):
+        def handler(method, path, params, body):
+            if path.endswith("GetChanelTemp"):
+                self.assertEqual(method, "POST")
+                self.assertEqual(body["Chanels"], [1, 2])
+                return {"id": 0, "Temp": {"1": 25.0, "2": 25.1}, "IsSuccess": True}
+            if path.endswith("TempAndShaker/Query"):
+                self.assertEqual(params["tempname"], "HeatShaker1")
+                return {"id": 0, "resultValue": 37.0, "isSuccess": True}
+            if path.endswith("TempAndShaker/IsRunningStatus"):
+                self.assertEqual(params["shakername"], "HeatShaker1")
+                return {"id": 0, "isRunning": True, "isSuccess": True}
+            if path.endswith("Pcr/GetPcrOperation"):
+                self.assertEqual(params["PcrName"], "PCR1")
+                return {"id": 0, "State": "Idle", "Temperature": 25.0, "IsSuccess": True}
+            return {"id": 0, "Status": "Idle", "State": False, "IsSuccess": True}
+
+        client, _ = make_client(handler)
         dev = device.ISWDevice(client, readonly=True)
 
-        self.assertEqual(dev.dispatch("device_status", {})["Status"], "Idle")
+        # Each of the 6 domain sensor cards serves its own actions cleanly.
+        self.assertTrue(dev.dispatch("safety_interlock", "emergency_stop_status", {})["IsSuccess"])
+        self.assertFalse(dev.dispatch("safety_interlock", "sliding_door_status", {})["State"])
+        self.assertEqual(dev.dispatch("device_status", "device_status", {})["Status"], "Idle")
+        self.assertTrue(dev.dispatch("worktable_state", "compatible_locations", {"alias": "Plate1"})["IsSuccess"])
+        self.assertTrue(dev.dispatch("labware_catalog", "tip_infos", {})["IsSuccess"])
+        self.assertEqual(dev.dispatch("pipette_sensors", "channel_temp", {"channels": "1,2"})["Temp"]["1"], 25.0)
+        self.assertTrue(dev.dispatch("pipette_sensors", "tip_status", {"channel_no": "1"})["IsSuccess"])
+        self.assertEqual(dev.dispatch("module_telemetry", "heater_shaker_query", {"shaker_module": "HeatShaker1"})["resultValue"], 37.0)
+        self.assertTrue(dev.dispatch("module_telemetry", "heater_shaker_running", {"shaker_module": "HeatShaker1"})["isRunning"])
+        self.assertEqual(dev.dispatch("module_telemetry", "pcr_status", {"pcr_name": "PCR1"})["State"], "Idle")
+
+        # Cross-sensor-card action calls are rejected.
         with self.assertRaises(ValueError):
-            dev.dispatch("initialize", {})
+            dev.dispatch("safety_interlock", "temp_query", {"module": "TempControl1"})
         with self.assertRaises(ValueError):
-            dev.dispatch("switch_workstation", {"name": "Config1"})
+            dev.dispatch("labware_catalog", "device_status", {})
+
+        # All 5 actuator cards fail closed in live_readonly.
+        for tool_name, action in (
+            ("device", "initialize"),
+            ("device", "stop_all_device"),
+            ("worktable", "switch_workstation"),
+            ("pipette", "aspirate"),
+            ("labware", "transfer"),
+            ("modules", "temp_set"),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                dev.dispatch(tool_name, action, {})
+            self.assertIn("live_readonly", str(ctx.exception))
+
+
+class TestISWLiveActuatorsAndACP(unittest.TestCase):
+    def test_initialize_short_circuits_and_async_acp_completion(self):
+        client, opener = make_client(lambda *_: {"id": 0, "Status": "true", "IsSuccess": True})
+        acp = ACPCollector()
+        dev = device.ISWDevice(client, readonly=False, acp_callback=acp)
+        res, evt = run_async_action(dev, acp, "device", "initialize", {})
+        self.assertEqual(res["state"], "confirmed")
+        self.assertIsNone(evt)
         self.assertEqual(len(opener.calls), 1)
 
-    def test_non_blocking_lock_rejects_concurrent_control(self):
-        client, opener = make_client(lambda *_: {"id": 0, "Status": "Idle", "IsSuccess": True})
-        dev = device.ISWDevice(client, readonly=False)
+        init_reads = 0
 
-        self.assertTrue(dev.lock.acquire(blocking=False))
-        try:
-            with self.assertRaises(ValueError):
-                dev.dispatch("initialize", {})
-            # Status reads must remain available while a prepare lock is held.
-            self.assertEqual(dev.dispatch("device_status", {})["Status"], "Idle")
-        finally:
-            dev.lock.release()
-        self.assertEqual(len(opener.calls), 1)
-
-    def test_initialize_short_circuits_when_already_initialized_numeric_or_str(self):
-        for truthy in (True, 1, "true"):
-            client, opener = make_client(lambda *_: {"id": 0, "Status": truthy, "IsSuccess": True})
-            dev = device.ISWDevice(client, readonly=False)
-            res = dev.dispatch("initialize", {})
-            self.assertEqual(res["state"], "confirmed")
-            self.assertEqual(len(opener.calls), 1)
-
-    def test_initialize_rejects_busy_or_error_status(self):
-        for status in (300, 400, 500, 600, 700, "Running"):
-            def handler(path, _params):
-                if path.endswith("GetInitializeStatus"):
-                    return {"id": 0, "Status": False, "IsSuccess": True}
-                return {"id": 0, "Status": status, "IsSuccess": True}
-
-            client, opener = make_client(handler)
-            dev = device.ISWDevice(client, readonly=False)
-            with self.assertRaises(ValueError):
-                dev.dispatch("initialize", {})
-            self.assertFalse(any("Initialize?" in c[0] or c[0].endswith("/Initialize") for c in opener.calls))
-
-    def test_initialize_accepts_1_and_str_true_from_control_and_readback(self):
-        init_calls = 0
-
-        def handler(path, _params):
-            nonlocal init_calls
+        def handler(_m, path, params, _b):
+            nonlocal init_reads
             if path.endswith("GetInitializeStatus"):
-                init_calls += 1
-                return {"id": 0, "Status": False if init_calls == 1 else "true", "IsSuccess": True}
+                init_reads += 1
+                return {"id": 0, "Status": False if init_reads == 1 else True, "IsSuccess": True}
             if path.endswith("GetInstrumentDeviceStatus"):
                 return {"id": 0, "Status": 100, "IsSuccess": True}
             if path.endswith("/Initialize"):
+                self.assertEqual(params["Instrumentname"], "")
                 return {"id": 0, "isSuccess": 1, "message": ""}
             raise AssertionError(path)
 
         client, _ = make_client(handler)
+        acp = ACPCollector()
+        dev = device.ISWDevice(client, readonly=False, acp_callback=acp)
+        reply = dev.dispatch("device", "initialize", {})
+        self.assertEqual(reply["state"], "running")
+        self.assertEqual(marked_strings(reply), [reply["action_id"]])
+        dev.response_sent(reply["action_id"])
+        action_id, status, result, tool_name = acp.wait_for(reply["action_id"])
+        self.assertEqual(action_id, reply["action_id"])
+        self.assertEqual(status, "completed")
+        self.assertEqual(result["state"], "confirmed")
+        self.assertEqual(tool_name, "device")
+        self.assertFalse(dev.is_busy())
+
+    def test_emergency_stop_and_resolve_dialog_bypass_busy_lock_and_idle_gate(self):
+        def handler(_m, path, params, _b):
+            if path.endswith("StopAllDevice"):
+                return {"id": 0, "isSuccess": True, "message": ""}
+            if path.endswith("SetDialogDealInfo"):
+                self.assertEqual(params["UserSelection"], "3")
+                return {"id": 0, "isSuccess": True, "message": ""}
+            return {"id": 0, "Status": 700, "IsSuccess": True}
+
+        client, _ = make_client(handler)
         dev = device.ISWDevice(client, readonly=False)
-        res = dev.dispatch("initialize", {})
-        self.assertEqual(res["state"], "confirmed")
-
-    def test_switch_workstation_refuses_when_not_idle(self):
-        for status in (100, 300, 400, 500, 600, 700, "Running"):
-            client, opener = make_client(lambda *_: {"id": 0, "Status": status, "IsSuccess": True})
-            dev = device.ISWDevice(client, readonly=False)
+        self.assertTrue(dev.lock.acquire(blocking=False))
+        try:
             with self.assertRaises(ValueError):
-                dev.dispatch("switch_workstation", {"name": "Config1"})
-            self.assertEqual(len(opener.calls), 1)
+                dev.dispatch("device", "home_all", {})
+            stop_res = dev.dispatch("device", "stop_all_device", {})
+            self.assertEqual(stop_res["state"], "confirmed")
+            dlg_res = dev.dispatch("device", "resolve_dialog", {"user_selection": 3})
+            self.assertEqual(dlg_res["state"], "confirmed")
+        finally:
+            dev.lock.release()
 
-    def test_switch_workstation_validates_list_and_sends_sync_false(self):
+    def test_switch_workstation_and_load_deck_post(self):
         current_ws = "Config1"
 
-        def handler(path, params):
+        def handler(method, path, params, body):
             nonlocal current_ws
             if path.endswith("GetInstrumentDeviceStatus"):
                 return {"id": 0, "Status": 200, "IsSuccess": True}
@@ -195,85 +303,37 @@ class TestISWDeviceSafety(unittest.TestCase):
                 self.assertEqual(params["configName"], "Config2")
                 self.assertEqual(params["isSyncCalibrator"], "false")
                 current_ws = "Config2"
-                return {"id": 0, "isSuccess": "true", "message": ""}
+                return {"id": 0, "isSuccess": True, "message": ""}
+            if path.endswith("LoadDeck"):
+                self.assertEqual(method, "POST")
+                self.assertIn("Labwares", json.loads(body["deckJsonValue"]))
+                return {"id": 0, "isSuccess": True, "message": ""}
+            if path.endswith("LoadDeckByPath"):
+                self.assertEqual(params["runProjectName"], "Proj1")
+                self.assertEqual(params["runProjectType"], "LhsLibrary")
+                return {"id": 0, "isSuccess": True, "message": ""}
+            if path.endswith("ResetDeck"):
+                return {"id": 0, "isSuccess": True, "message": ""}
             raise AssertionError(path)
 
-        client, opener = make_client(handler)
-        client.control_timeout = 30.0
-        dev = device.ISWDevice(client, readonly=False)
-        with self.assertRaises(ValueError):
-            dev.dispatch("switch_workstation", {"name": "Unknown"})
+        client, _ = make_client(handler)
+        acp = ACPCollector()
+        dev = device.ISWDevice(client, readonly=False, acp_callback=acp)
 
-        opener.calls.clear()
-        res = dev.dispatch("switch_workstation", {"name": "Config2"})
+        _, evt = run_async_action(dev, acp, "worktable", "switch_workstation", {"name": "Config2"})
+        self.assertEqual(evt[1], "completed")
+        self.assertEqual(evt[2]["state"], "confirmed")
+        self.assertEqual(evt[2]["current_workstation"]["usedWorkstationName"], "Config2")
+
+        res = dev.dispatch("worktable", "load_deck", {"deck_json": {"Labwares": []}})
         self.assertEqual(res["state"], "confirmed")
-        self.assertEqual(res["current_workstation"]["usedWorkstationName"], "Config2")
-        # Worst-case switch_workstation executes 4 reads + 1 control within the 55 s synchronous budget.
-        self.assertEqual(len(opener.calls), 5)
-        self.assertLess(sum(call[2] for call in opener.calls), 55.0)
-
-    def test_readback_returns_accepted_on_mismatch_or_error(self):
-        client, _ = make_client(lambda *_: {"id": 0, "usedWorkstationName": "Config1"})
-        dev = device.ISWDevice(client, readonly=False)
-        self.assertEqual(dev.readback("current_workstation", "usedworkstationname", "Config2")["state"], "accepted")
-
-        err_client, _ = make_client(lambda *_: OSError("timeout"))
-        err_dev = device.ISWDevice(err_client, readonly=False)
-        res = err_dev.readback("current_workstation", "usedworkstationname", "Config2")
-        self.assertEqual(res["state"], "accepted")
-        self.assertIn("readback_error", res)
-
-    def test_control_timeout_falls_through_to_readback_without_retry(self):
-        init_calls = 0
-
-        def handler(path, _params):
-            nonlocal init_calls
-            if path.endswith("GetInitializeStatus"):
-                init_calls += 1
-                return {"id": 0, "Status": False, "IsSuccess": True}
-            if path.endswith("GetInstrumentDeviceStatus"):
-                return {"id": 0, "Status": 100, "IsSuccess": True}
-            if path.endswith("/Initialize"):
-                return TimeoutError("read timed out")
-            raise AssertionError(path)
-
-        client, opener = make_client(handler)
-        client.control_timeout = 30.0
-        dev = device.ISWDevice(client, readonly=False)
-        res = dev.dispatch("initialize", {})
-        self.assertEqual(res["state"], "accepted")
-        self.assertTrue(res["control_timeout"])
-        # Control request was issued exactly once with control_timeout and never retried.
-        ctrl_calls = [c for c in opener.calls if c[0].endswith("/Initialize")]
-        self.assertEqual(len(ctrl_calls), 1)
-        self.assertEqual(ctrl_calls[0][2], 30.0)
-
-    def test_control_transport_reset_falls_through_to_readback_without_retry(self):
-        for exc in (
-            URLError(ConnectionResetError("RemoteDisconnected")),
-            http.client.IncompleteRead(b"partial"),
-            http.client.BadStatusLine(""),
-        ):
-            def handler(path, _params, err=exc):
-                if path.endswith("GetInitializeStatus"):
-                    return {"id": 0, "Status": False, "IsSuccess": True}
-                if path.endswith("GetInstrumentDeviceStatus"):
-                    return {"id": 0, "Status": 100, "IsSuccess": True}
-                if path.endswith("/Initialize"):
-                    return err
-                raise AssertionError(path)
-
-            client, opener = make_client(handler)
-            client.control_timeout = 30.0
-            dev = device.ISWDevice(client, readonly=False)
-            res = dev.dispatch("initialize", {})
-            self.assertEqual(res["state"], "accepted")
-            self.assertTrue(res["control_transport_error"])
-            ctrl_calls = [c for c in opener.calls if c[0].endswith("/Initialize")]
-            self.assertEqual(len(ctrl_calls), 1)
+        res = dev.dispatch("worktable", "load_deck_by_path", {"run_project_name": "Proj1", "run_project_type": "LhsLibrary"})
+        self.assertEqual(res["state"], "confirmed")
+        res = dev.dispatch("worktable", "reset_deck", {})
+        self.assertEqual(res["state"], "confirmed")
 
     def test_switch_workstation_fails_closed_when_current_name_missing(self):
-        def handler(path, _params):
+        def handler(_m, path, _p, _b):
             if path.endswith("GetInstrumentDeviceStatus"):
                 return {"id": 0, "Status": 200, "IsSuccess": True}
             if path.endswith("GetAllWorkstationNames"):
@@ -285,114 +345,347 @@ class TestISWDeviceSafety(unittest.TestCase):
         client, opener = make_client(handler)
         dev = device.ISWDevice(client, readonly=False)
         with self.assertRaises(RuntimeError):
-            dev.dispatch("switch_workstation", {"name": "Config2"})
-        self.assertFalse(any("SwitchWorkstation" in c[0] for c in opener.calls))
+            dev.dispatch("worktable", "switch_workstation", {"name": "Config2"})
+        self.assertFalse(any("SwitchWorkstation" in c[1] for c in opener.calls))
 
-    def test_stop_dispatch_reports_busy_while_control_lock_held(self):
-        client, _ = make_client(lambda *_: {"id": 0, "Status": "Idle", "IsSuccess": True})
-        dev = device.ISWDevice(client, readonly=False)
-        card = device.PrepALLCard("prepall_device", device.DEVICE, dev, "live")
+    def test_pipette_labware_and_modules_v16_contracts(self):
+        def handler(_m, path, params, _b):
+            if path.endswith("GetInstrumentDeviceStatus"):
+                return {"id": 0, "Status": "Idle", "IsSuccess": True}
+            if path.endswith("LHSSingleStep_LoadTips"):
+                self.assertEqual(params["Channel"], "1,2")
+                self.assertEqual(params["IsAutoStep"], "true")
+                return {"id": 0, "IsSuccess": True, "Message": ""}
+            if path.endswith("LHSSingleStep_Aspirate"):
+                self.assertEqual(json.loads(params["Labware"]), {"LabwareId": "plate-uuid"})
+                self.assertEqual(params["AspirateVolume"], "50.0")
+                return {"id": 0, "IsSuccess": True, "Message": ""}
+            if path.endswith("LHSSingleStep_Dispense"):
+                self.assertEqual(params["DispenseMode"], "empty")
+                return {"id": 0, "IsSuccess": True, "Message": ""}
+            if path.endswith("LhsSingleStep_Mix"):
+                self.assertEqual(params["MixTimes"], "3")
+                return {"id": 0, "IsSuccess": True, "Message": ""}
+            if path.endswith("LhsSingleStep_Transfer"):
+                self.assertEqual(params["SourcePOSoSourceLevel"], "L1")
+                self.assertEqual(params["TargetPOSOrTargetLevel"], "POS2")
+                self.assertEqual(json.loads(params["Labware"]), {"LabwareId": "plate-1"})
+                self.assertEqual(json.loads(params["TargetLabware"]), {"LabwareId": "plate-1"})
+                return {"id": 0, "IsSuccess": True, "Message": ""}
+            if path.endswith("RobotScan"):
+                return {"id": 0, "Bacode": "BC-001", "IsSuccess": True, "Message": ""}
+            if path.endswith("HeaterShakerSet"):
+                self.assertEqual(params["Speed"], "1200")
+                return {"id": 0, "isSuccess": True, "message": ""}
+            if path.endswith("Pcr/RunMethod"):
+                self.assertEqual(params["PcrName"], "PCR1")
+                self.assertEqual(params["methodName"], "START_85")
+                return {"id": 0, "isSuccess": True, "message": ""}
+            if path.endswith("Pcr/StopMethod"):
+                return {"id": 0, "isSuccess": True, "message": ""}
+            raise AssertionError(path)
 
-        self.assertEqual(card.dispatch("stop", {}), {"state": "idle", "busy": False, "mode": "live"})
-        self.assertTrue(dev.lock.acquire(blocking=False))
-        try:
-            self.assertEqual(card.dispatch("stop", {}), {"state": "idle", "busy": True, "mode": "live"})
-        finally:
-            dev.lock.release()
-        self.assertEqual(card.dispatch("stop", {}), {"state": "idle", "busy": False, "mode": "live"})
+        client, _ = make_client(handler)
+        acp = ACPCollector()
+        dev = device.ISWDevice(client, readonly=False, acp_callback=acp)
 
+        _, evt = run_async_action(
+            dev, acp, "pipette", "load_tip",
+            {"lane": "Lane1", "pos": "POS1", "labware": "tip-uuid", "start_well": "A1", "channel": "1,2"},
+        )
+        self.assertEqual(evt[1], "completed")
 
-class TestSimulatorAndPlugins(unittest.TestCase):
-    def test_simulator_enforces_deck_tip_pipette_order(self):
-        sim = device.PrepALLSimulator()
+        _, evt = run_async_action(
+            dev, acp, "pipette", "aspirate",
+            {
+                "lane": "Lane2", "pos": "POS1", "labware": "plate-uuid", "start_well": "A1",
+                "channel": "1,2", "volume": 50, "liquid_class": "lc-uuid", "tip_type": "tip-uuid",
+            },
+        )
+        self.assertEqual(evt[1], "completed")
+
+        _, evt = run_async_action(
+            dev, acp, "pipette", "dispense",
+            {
+                "lane": "Lane3", "pos": "POS1", "labware": "BBP-1", "wells": "1,2",
+                "channel": "1,2", "dispense_mode": "empty", "liquid_class": "lc-uuid", "tip_type": "tip-uuid",
+            },
+        )
+        self.assertEqual(evt[1], "completed")
+
+        _, evt = run_async_action(
+            dev, acp, "pipette", "mix",
+            {
+                "lane": "Lane3", "pos": "POS1", "labware": "BBP-1", "start_well": "A1",
+                "channel": "1", "mix_times": 3, "volume": 20, "liquid_class": "lc-uuid", "tip_type": "tip-uuid",
+            },
+        )
+        self.assertEqual(evt[1], "completed")
+
+        _, evt = run_async_action(
+            dev, acp, "labware", "transfer",
+            {
+                "source_area": "Stack", "source_lane_or_stack": "Stack1", "source_pos_or_level": "L1",
+                "source_stack_type": "stack type f", "labware": "plate-1",
+                "target_area": "Deck", "target_lane_or_stack": "Lane1", "target_pos_or_level": "POS2",
+            },
+        )
+        self.assertEqual(evt[1], "completed")
+
+        _, evt = run_async_action(
+            dev, acp, "modules", "scan",
+            {"area": "Deck", "lane_or_stack": "Lane4", "pos_or_level": "POS1", "labware": "plate-1"},
+        )
+        self.assertEqual(evt[2]["response"]["Bacode"], "BC-001")
+
+        _, evt = run_async_action(
+            dev, acp, "modules", "heater_shaker_set",
+            {"shaker_module": "HeatShaker1", "is_set_heater": True, "temp": 37, "is_set_shaker": True, "direction": "1", "speed": 1200},
+        )
+        self.assertEqual(evt[1], "completed")
+
+        _, evt = run_async_action(
+            dev, acp, "modules", "pcr_run",
+            {"pcr_name": "PCR1", "method_name": "START_85"},
+        )
+        self.assertEqual(evt[1], "completed")
+
+        stop_res = dev.dispatch("modules", "pcr_stop", {"pcr_name": "PCR1", "method_name": "START_85"})
+        self.assertEqual(stop_res["state"], "confirmed")
+
         with self.assertRaises(ValueError):
-            sim.dispatch("load_deck", {"name": "deck-a"})
-
-        sim.dispatch("initialize", {})
+            dev.dispatch("modules", "temp_set", {"temp_module": "TempControl1", "temp": 200})
         with self.assertRaises(ValueError):
-            sim.dispatch("load_tip", {})
-
-        sim.dispatch("switch_workstation", {"name": "Demo-A"})
+            dev.dispatch("modules", "heater_shaker_set", {"shaker_module": "HeatShaker1"})
         with self.assertRaises(ValueError):
-            sim.dispatch("load_deck", {"name": "deck-b"})
+            dev.dispatch("labware", "pickup", {"area": "Stack", "lane_or_stack": "Stack1", "pos_or_level": "L1", "labware": "x"})
 
-        sim.dispatch("load_deck", {"name": "deck-a"})
-        with self.assertRaises(ValueError):
-            sim.dispatch("aspirate", {})
+    def test_async_control_timeout_transport_and_ambiguous_reply_fall_through_without_retry(self):
+        cases = [
+            (TimeoutError("read timed out"), "control_timeout"),
+            (URLError(ConnectionResetError("reset")), "control_transport_error"),
+            (http.client.IncompleteRead(b"partial"), "control_transport_error"),
+            (http.client.BadStatusLine(""), "control_transport_error"),
+            ({"id": 0}, "ambiguous_reply"),
+        ]
+        for outcome, expected_flag in cases:
+            def handler(_m, path, _p, _b, result=outcome):
+                if path.endswith("GetInitializeStatus"):
+                    return {"id": 0, "Status": False, "IsSuccess": True}
+                if path.endswith("GetInstrumentDeviceStatus"):
+                    return {"id": 0, "Status": 100, "IsSuccess": True}
+                if path.endswith("/Initialize"):
+                    return result
+                raise AssertionError(path)
 
-        sim.dispatch("load_tip", {})
-        with self.assertRaises(ValueError):
-            sim.dispatch("load_tip", {})
+            client, opener = make_client(handler, control_timeout=45.0)
+            acp = ACPCollector()
+            dev = device.ISWDevice(client, readonly=False, acp_callback=acp)
+            _, evt = run_async_action(dev, acp, "device", "initialize", {})
+            self.assertEqual(evt[1], "completed")
+            self.assertEqual(evt[2]["state"], "accepted")
+            self.assertTrue(evt[2][expected_flag])
+            ctrl_calls = [c for c in opener.calls if c[1].endswith("/Initialize")]
+            self.assertEqual(len(ctrl_calls), 1)
+            self.assertEqual(ctrl_calls[0][4], 45.0)
+            self.assertFalse(dev.is_busy())
 
-        res = sim.dispatch("aspirate", {})
-        self.assertEqual(res["state"], "completed")
-        self.assertTrue(res["tip_loaded"])
 
-        sim.dispatch("unload_tip", {})
-        with self.assertRaises(ValueError):
-            sim.dispatch("dispense", {})
+class TestCardsSchemasManifestAndSimulator(unittest.TestCase):
+    def test_manifest_matches_all_modes_and_schemas_are_valid(self):
+        manifest = yaml.safe_load((DRIVER_DIR / "driver.yaml").read_text(encoding="utf-8"))
+        manifest_cards = [(c["name"], c["type"]) for c in manifest["cards"]]
+        self.assertEqual(len(manifest_cards), 11)
+        self.assertEqual([n for n, t in manifest_cards if t == "sensor"], list(SENSOR_CARDS))
+        self.assertEqual([n for n, t in manifest_cards if t == "actuator"], list(ACTUATOR_CARDS))
 
-        # Switching workstation resets loaded deck and tip state.
-        sim.dispatch("load_tip", {})
-        sim.dispatch("switch_workstation", {"name": "Demo-B"})
-        with self.assertRaises(ValueError):
-            sim.dispatch("load_tip", {})
-
-    def test_build_plugins_modes_and_fail_closed_default(self):
         with patch.dict(os.environ, {}, clear=True):
-            # Default (unset mode) fails closed to live_readonly and refuses to start without ISW URL.
             with self.assertRaises(ValueError) as ctx:
                 device.build_plugins({})
             self.assertIn("live_readonly", str(ctx.exception))
-            self.assertIn("PREPALL_ISW_URL", str(ctx.exception))
 
-            sim_cards = device.build_plugins({"mode": "simulation"})
-            self.assertEqual(len(sim_cards), 5)
+            for cfg in (
+                {"mode": "live_readonly", "isw_url": "http://127.0.0.1:10090"},
+                {"mode": "live", "isw_url": "http://127.0.0.1:10090"},
+                {"mode": "simulation"},
+            ):
+                plugins = device.build_plugins(cfg)
+                runtime_cards = [(p.get_tool()["name"], p.get_tool()["type"]) for p in plugins]
+                self.assertEqual(runtime_cards, manifest_cards)
 
-            live_cards = device.build_plugins({"mode": "live", "isw_url": "http://127.0.0.1:10090"})
-            self.assertEqual([c.name for c in live_cards], ["prepall_device", "prepall_worktable"])
-            all_live_actions = set()
-            for card in live_cards:
-                all_live_actions.update(card.actions.keys())
-            self.assertIn("initialize", all_live_actions)
-            self.assertIn("switch_workstation", all_live_actions)
-            for sim_only in ("aspirate", "dispense", "move", "scan", "heat", "shake"):
-                self.assertNotIn(sim_only, all_live_actions)
+                tools = {p.get_tool()["name"]: p.get_tool() for p in plugins}
+                for name in SENSOR_CARDS:
+                    sensor = tools[name]
+                    self.assertEqual(sensor["type"], "sensor")
+                    self.assertTrue(sensor["annotations"]["readOnlyHint"])
+                    self.assertNotIn("x-resource", sensor["inputSchema"])
+                    self.assertNotIn("x-completion", sensor["inputSchema"])
+                    for meta in sensor["inputSchema"]["x-action-params"].values():
+                        self.assertTrue(meta["readOnly"])
 
-            with self.assertRaises(ValueError) as ctx:
-                device.build_plugins({"mode": "live", "isw_url": ""})
-            self.assertIn("PREPALL_ISW_URL", str(ctx.exception))
+                for name, t in tools.items():
+                    schema = t["inputSchema"]
+                    props = schema["properties"]
+                    # Every action dropdown carries Chinese oneOf titles matching enum.
+                    action_prop = props["action"]
+                    self.assertEqual([o["const"] for o in action_prop["oneOf"]], action_prop["enum"])
+                    for prop_name, prop_def in props.items():
+                        self.assertIn("type", prop_def, f"{name}.{prop_name} missing JSON Schema type")
+                        self.assertTrue(
+                            isinstance(prop_def.get("description"), str) and prop_def["description"].strip(),
+                            f"{name}.{prop_name} missing non-empty description",
+                        )
+                        # Every boolean property is exposed as a dropdown (enum + oneOf) for the canvas UI.
+                        if prop_def["type"] == "boolean":
+                            self.assertEqual(set(prop_def.get("enum", [])), {True, False}, f"{name}.{prop_name} boolean missing dropdown enum")
+                            self.assertEqual([o["const"] for o in prop_def["oneOf"]], prop_def["enum"])
+                        if "enum" in prop_def:
+                            if "oneOf" in prop_def:
+                                self.assertEqual([o["const"] for o in prop_def["oneOf"]], prop_def["enum"])
+                    for act_name, meta in schema["x-action-params"].items():
+                        for p in meta["params"]:
+                            self.assertIn(p, props, f"{name}.{act_name} param {p} missing from properties")
+                        for r in meta.get("required", []):
+                            self.assertIn(r, meta["params"], f"{name}.{act_name} required {r} not in params")
 
-    def test_card_plugin_contract_and_dispatch_lifecycle(self):
+                # Verify key finite-choice parameters are dropdowns (enum + oneOf), not free-text inputs.
+                for card_name, dropdown_fields in (
+                    ("labware_catalog", ("culture_name", "is_conductive", "is_filtered")),
+                    ("pipette_sensors", ("channel_no",)),
+                    ("module_telemetry", ("temp_module", "shaker_module")),
+                    ("device", ("user_selection",)),
+                    ("worktable", ("sync_calibrator", "run_project_type")),
+                    ("pipette", ("lane", "pos", "dispense_mode", "target", "grid_or_pos")),
+                    ("labware", ("source_area", "source_lane_or_stack", "source_pos_or_level", "source_stack_type", "target_area", "area")),
+                    ("modules", ("area", "lane_or_stack", "pos_or_level", "stack_type", "scanner_name", "temp_module", "shaker_module", "direction", "open")),
+                ):
+                    props = tools[card_name]["inputSchema"]["properties"]
+                    for field in dropdown_fields:
+                        self.assertIn("enum", props[field], f"{card_name}.{field} should be a dropdown")
+                        self.assertIn("oneOf", props[field], f"{card_name}.{field} should carry oneOf titles")
+
+                for name in ACTUATOR_CARDS:
+                    schema = tools[name]["inputSchema"]
+                    self.assertEqual(schema["x-resource"], "prepall_deck")
+                    self.assertTrue(schema["x-completion"]["actions"])
+                    self.assertEqual(set(schema["properties"]["action"]["enum"]), set(schema["x-action-params"]))
+                self.assertEqual(
+                    tools["device"]["inputSchema"]["x-hooks"],
+                    {"on_interrupt_motion": {"action": "stop_all_device"}},
+                )
+
+    def test_per_card_lifecycle_is_reversible_and_isolated(self):
         with patch.dict(os.environ, {}, clear=True):
-            cards = {c.name: c for c in device.build_plugins({"mode": "simulation"})}
-        dev_card = cards["prepall_device"]
-        wt_card = cards["prepall_worktable"]
-        self.assertEqual(dev_card.PREFIX, dev_card.name)
+            plugins = {p.name: p for p in device.build_plugins({"mode": "simulation"})}
+        bundle = DriverBundle(plugins)
+        bundle.start_all()
 
-        dev_card.start()
-        self.assertEqual(dev_card.dispatch("start", {}), {"state": "ready", "mode": "simulation"})
-        self.assertEqual(dev_card.dispatch("info", {}), {"state": "ready", "mode": "simulation"})
+        self.assertEqual(plugins["safety_interlock"].dispatch("start", {})["state"], "running")
+        self.assertEqual(plugins["device_status"].dispatch("info", {})["topic_out"], [])
+        self.assertEqual(plugins["device"].dispatch("start", {})["state"], "ready")
+
+        # Stopping worktable leaves sensors and other cards working, and start re-enables worktable.
+        self.assertEqual(plugins["worktable"].dispatch("stop", {})["state"], "idle")
         with self.assertRaises(ValueError):
-            dev_card.dispatch("nonexistent_action", {})
+            plugins["worktable"].dispatch("reset_deck", {})
+        self.assertEqual(plugins["device_status"].dispatch("device_status", {})["result"]["Status"], 100)
+        self.assertEqual(plugins["worktable"].dispatch("start", {})["state"], "ready")
 
-        # Stopping one card must not stop sibling cards sharing the same backend.
-        self.assertEqual(wt_card.dispatch("stop", {}), {"state": "idle", "busy": False, "mode": "simulation"})
-        self.assertEqual(wt_card.dispatch("info", {}), {"state": "idle", "mode": "simulation"})
-        with self.assertRaises(ValueError):
-            wt_card.dispatch("list_workstations", {})
-        self.assertEqual(dev_card.dispatch("device_status", {})["result"]["Status"], 100)
+        # Full simulator workflow across sensor and actuator cards.
+        plugins["device"].dispatch("initialize", {})
+        self.assertTrue(plugins["safety_interlock"].dispatch("emergency_stop_status", {})["result"]["isSuccess"])
+        plugins["worktable"].dispatch("switch_workstation", {"name": "Demo-A"})
+        plugins["worktable"].dispatch("load_deck", {"deck_json": '{"Labwares": []}'})
+        self.assertEqual(plugins["worktable_state"].dispatch("current_workstation", {})["result"]["usedWorkstationName"], "Demo-A")
+        self.assertTrue(plugins["labware_catalog"].dispatch("tip_infos", {})["result"]["infos"])
+        plugins["pipette"].dispatch("load_tip", {"lane": "Lane1", "pos": "POS1", "labware": "t", "start_well": "A1", "channel": "1,2"})
+        self.assertEqual(plugins["pipette_sensors"].dispatch("tip_status", {"channel_no": 1})["result"]["Status"], 1)
+        plugins["pipette"].dispatch("aspirate", {"lane": "Lane2", "pos": "POS1", "labware": "p", "start_well": "A1", "channel": "1,2", "volume": 20, "liquid_class": "w", "tip_type": "t"})
+        plugins["labware"].dispatch("transfer", {"source_area": "Deck", "source_lane_or_stack": "Lane1", "source_pos_or_level": "POS1", "labware": "p", "target_area": "Deck", "target_lane_or_stack": "Lane2", "target_pos_or_level": "POS2"})
+        plugins["modules"].dispatch("temp_set", {"temp_module": "TempControl1", "temp": 37})
+        self.assertEqual(plugins["module_telemetry"].dispatch("temp_query", {"temp_module": "TempControl1"})["result"]["resultValue"], 37.0)
+        bundle.stop_all()
 
-        # start() / dispatch("start") must cleanly recover a stopped card.
-        self.assertEqual(wt_card.dispatch("start", {}), {"state": "ready", "mode": "simulation"})
-        self.assertIn("names", wt_card.dispatch("list_workstations", {})["result"])
+    def test_end_to_end_http_mcp_and_acp_callback_ordering(self):
+        received = []
+        done_evt = threading.Event()
 
-        # Plugin-level stop/start are also per-card and reversible.
-        dev_card.stop()
-        with self.assertRaises(ValueError):
-            dev_card.dispatch("device_status", {})
-        dev_card.start()
-        self.assertEqual(dev_card.dispatch("device_status", {})["result"]["Status"], 100)
+        class MockAgentCoreHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                received.append((self.path, body))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+                done_evt.set()
+
+        init_reads = 0
+
+        def isw_handler(_m, path, _p, _b):
+            nonlocal init_reads
+            if path.endswith("GetInitializeStatus"):
+                init_reads += 1
+                return {"id": 0, "Status": False if init_reads == 1 else True, "IsSuccess": True}
+            if path.endswith("GetInstrumentDeviceStatus"):
+                return {"id": 0, "Status": 100, "IsSuccess": True}
+            if path.endswith("/Initialize"):
+                return {"id": 0, "isSuccess": True, "message": ""}
+            raise AssertionError(path)
+
+        acp_server = ThreadingHTTPServer(("127.0.0.1", 0), MockAgentCoreHandler)
+        acp_port = acp_server.server_address[1]
+        threading.Thread(target=acp_server.serve_forever, daemon=True).start()
+
+        client, _ = make_client(isw_handler)
+        backend = device.ISWDevice(client, readonly=False)
+        plugins = [device.PrepALLCard(name, spec, backend, "live", acp_timeout=155) for name, spec in device.CARD_SPECS.items()]
+        bundle = DriverBundle(plugins)
+        mcp_server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(lambda: bundle, "mgiteach-prepall", "mgiteach-prepall-driver"))
+        mcp_port = mcp_server.server_address[1]
+        threading.Thread(target=mcp_server.serve_forever, daemon=True).start()
+
+        try:
+            with patch.dict(
+                os.environ,
+                {
+                    "AGENT_CORE_URL": f"http://127.0.0.1:{acp_port}",
+                    "http_proxy": "http://127.0.0.1:1",
+                },
+            ):
+                rpc_body = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "device", "arguments": {"action": "initialize"}},
+                }).encode("utf-8")
+                req = Request(f"http://127.0.0.1:{mcp_port}/mcp", data=rpc_body, headers={"Content-Type": "application/json"}, method="POST")
+                opener = device.build_opener(ProxyHandler({}))
+                with opener.open(req, timeout=5) as resp:
+                    rpc_reply = json.loads(resp.read().decode("utf-8"))
+                payload = json.loads(rpc_reply["result"]["content"][0]["text"])
+                self.assertEqual(payload["state"], "running")
+                action_id = payload["action_id"]
+                self.assertTrue(action_id.startswith("device_initialize_"))
+
+                self.assertTrue(done_evt.wait(timeout=3.0), "ACP callback never arrived")
+                self.assertEqual(len(received), 1)
+                path, acp_body = received[0]
+                self.assertEqual(path, "/api/acp/complete")
+                self.assertEqual(acp_body["action_id"], action_id)
+                self.assertEqual(acp_body["status"], "completed")
+                self.assertEqual(acp_body["tool"], "device")
+                self.assertEqual(acp_body["result"]["state"], "confirmed")
+                self.assertIsInstance(acp_body["ts"], (int, float))
+        finally:
+            mcp_server.shutdown()
+            mcp_server.server_close()
+            acp_server.shutdown()
+            acp_server.server_close()
 
 
 if __name__ == "__main__":

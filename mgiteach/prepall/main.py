@@ -4,10 +4,10 @@
 import signal
 import sys
 from http.server import ThreadingHTTPServer
-from threading import Thread
+from threading import Lock, Thread
 
 from common import logsafe
-from common.vendor_runtime import DriverBundle, load_config, make_handler, start_registration
+from common.vendor_runtime import DriverBundle, DriverStopping, load_config, make_handler, start_registration
 from device import build_plugins
 
 
@@ -25,9 +25,18 @@ def main():
         sys.exit(2)
     bundle = DriverBundle(plugins)
     bundle.start_all()
-    handler = make_handler(lambda: bundle, "mgiteach-prepall", DRIVER_ID)
+    stopping = Lock()
+
+    def active_bundle():
+        if stopping.locked():
+            raise DriverStopping("Driver is stopping")
+        return bundle
+
+    handler = make_handler(active_bundle, "mgiteach-prepall", DRIVER_ID)
     with ThreadingHTTPServer(("", port), handler) as server:
         def _shutdown(*_):
+            if not stopping.acquire(blocking=False):
+                return
             bundle.stop_all()
             Thread(target=server.shutdown, daemon=True).start()
 
@@ -38,7 +47,8 @@ def main():
         try:
             server.serve_forever()
         finally:
-            bundle.stop_all()
+            if stopping.acquire(blocking=False):
+                bundle.stop_all()
 
 
 if __name__ == "__main__":

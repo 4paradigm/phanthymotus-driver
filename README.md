@@ -33,7 +33,7 @@ Each driver is a standalone [MCP](https://modelcontextprotocol.io) HTTP server t
 | `pnpbotics/adam` | PNPbotics Adam Humanoid | 15702 | State, locomotion (gRPC), upper body control, dexterous hands, 3D model |
 | `linkerhand/l20_lite` | LinkerHand L20 Lite | 15733 | USB-RS485/Modbus 115200, 10-joint position/speed/torque control and state reads |
 | [`phanthy/office`](phanthy/office/README.md) | Office scene: front-desk Windows PC + printer | 15750 | Over SSH: list today's visitors and print their badge from the visitor-management site |
-| [`mgiteach/prepall`](mgiteach/prepall/README.md) | MGI PrepALL P8 Liquid Handler | 15752 | HTTP ISW status/worktable queries and gated device preparation (fail-closed `live_readonly` default; explicit `simulation` mode) |
+| [`mgiteach/prepall`](mgiteach/prepall/README.md) | MGI PrepALL P8 Liquid Handler | 15752 | HTTP ISW V16 driver: 6 sensor cards (safety interlock, device status, worktable state, labware catalog, pipette sensors, module telemetry) + 5 ACP actuator cards; fail-closed `live_readonly` default |
 
 ## Quick Start
 

@@ -1,8 +1,8 @@
 # MGI PrepALL P8
 
-驱动通过 MCP 暴露执行卡。默认采用 fail-closed 的 `live_readonly` 模式（未配置 `PREPALL_ISW_URL` / `isw_url` 时拒绝启动，防止未配置容器误报动作完成）。
+基于《MGI PrepALL P8 IController接口协议-V16-中文.pdf》（适用 IController V1.7.0）实现的纯 HTTP（无 ROS/DDS）MCP 硬件驱动，默认采用 fail-closed 的 `live_readonly` 模式（未配置 `PREPALL_ISW_URL` / `isw_url` 时拒绝启动，防止未配置容器误报动作完成）。
 
-在仓库根目录安装依赖：
+在仓库根目录安装本地开发依赖（镜像构建阶段直接复用 `ros-base` 自带的 `python3-yaml`）：
 
 ```sh
 python3 -m pip install -r mgiteach/prepall/requirements.txt
@@ -16,39 +16,59 @@ PREPALL_MODE=simulation PYTHONPATH=. python3 mgiteach/prepall/main.py
 
 Agent Core 默认注册地址为 `https://localhost:15678`，可通过 `AGENT_CORE_URL` 指定。MCP 地址为 `http://localhost:15752/mcp`。
 
-## 画布验证（显式 `PREPALL_MODE=simulation`）
+## 卡片架构（6 张 Sensor 卡 + 5 张 Actuator 卡）
 
-1. 在设备卡执行 `initialize`，再用 `device_status` 查看状态。
-2. 用工作台卡列出工作台，切换到 `Demo-A` 并加载 `deck-a`。另一个工作台 `Demo-B` 对应 `deck-b`。
-3. 加入模拟移液、搬运或模块节点。移液卡会检查模拟台面和吸头状态，耗材搬运（`move`）与模块动作（`scan`/`heat`/`shake`）同样会检查是否已加载模拟台面，适合验证前置步骤及错误传播。
+所有模式（`live_readonly` / `live` / `simulation`）均注册与 `driver.yaml` 完全一致的 **11 张卡片**；卡片命名遵循仓库惯例不带驱动前缀（Agent Core 自动挂载 `mcp__mgiteach-prepall-driver__<card>__<action>` 命名空间）：
 
-模拟节点只返回流程状态，不模拟实验数据或物理过程。结果包含 `mode: simulation` 和递增的动作序号。
+### Sensor 卡（只读、无 `topic_out` 按需查询、免 ACP 屏障、连续调用自动并发）
+
+| 卡片名 | 职责类别 | 包含动作 |
+|---|---|---|
+| `safety_interlock` | 安全联锁传感 | `emergency_stop_status`（急停开关）、`sliding_door_status`（推拉门）、`flip_door_status`（翻盖门） |
+| `device_status` | 整机运行状态 | `device_status`（100~700）、`initialization_status`、`module_modes`、`module_positions`、`sample_flux` |
+| `worktable_state` | 台面实时状态 | `list_workstations`、`current_workstation`、`list_labware`、`compatible_locations` |
+| `labware_catalog` | 耗材与液体库 | `all_labware_definitions`、`tip_infos`、`liquid_classes` |
+| `pipette_sensors` | 移液器硬件传感 | `tip_status`（0~8 通道吸头在位检测）、`channel_temp`（`POST GetChanelTemp` 通道温度） |
+| `module_telemetry` | 选配模块遥测 | `temp_query`、`heater_shaker_query`、`heater_shaker_running`、`pcr_status`、`pcr_methods` |
+
+### Actuator 卡（共享 `x-resource: "prepall_deck"`，长耗时物理动作走 ACP 异步完成）
+
+| 卡片名 | 职责 | 包含动作 |
+|---|---|---|
+| `device` | 整机控制 | `initialize`、`home_all`、`move_robot_to_safe`、`move_claw_to_safe`（ACP 异步）；`initialize_data`（同步）；`stop_all_device`（急停，声明 `x-hooks.on_interrupt_motion` 免屏障直达）、`resolve_dialog`（解除状态 700 阻塞对话框，免锁直达） |
+| `worktable` | 工作台与台面 | `switch_workstation`（ACP 异步，默认 `sync_calibrator=false`）、`load_deck`（`POST /v1/DeckApi/LoadDeck`）、`load_deck_by_path`、`reset_deck` |
+| `pipette` | 8 通道移液 | 无状态单步移液（全 ACP 异步）：`load_tip`、`unload_tip`、`aspirate`、`dispense`、`mix`、`goto` |
+| `labware` | 夹爪耗材搬运 | 单步搬运（全 ACP 异步）：`transfer`、`pickup`、`putdown` |
+| `modules` | 选配模块控制 | `scan`（机械臂扫码返回 `Bacode`）、`stop_scan`、`temp_set`/`temp_stop`、`heater_shaker_set`/`heater_shaker_stop`、`pcr_door`/`pcr_run`/`pcr_stop` |
 
 ## ISW 状态联调（默认 `live_readonly`）
 
-镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 30`）。由于 `deploy/service.yml` 由 Agent Core 通过 `docker compose` 拉起，部署时需在 **Agent Core 的运行环境或 compose `.env`** 中配置 `PREPALL_ISW_URL=http://<ISW_IP>:10090`（协议默认端口为 `10090`），而非宿主机临时终端；本地直接运行或自定义 compose 挂载配置文件时，也可通过 `CONFIG_PATH` 指定自定义 YAML。
+镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 120`）。由于 `deploy/service.yml` 由 Agent Core 通过 `docker compose` 拉起，部署时需在 **Agent Core 的运行环境或 compose `.env`** 中配置 `PREPALL_ISW_URL=http://<ISW_IP>:10090`（协议默认端口为 `10090`）。
 
-`live_readonly` 与 `live` 模式发布 `prepall_device`、`prepall_worktable` 两张卡（与 `driver.yaml` 清单一致；其余三张画布占位卡仅在显式 `PREPALL_MODE=simulation` 时注册）。只读模式支持查询初始化状态、设备状态、模块模式、工作台列表、当前工作台和台面耗材，结果保留 ISW 原始字段并标记为 `live_readonly`。
+- `live_readonly` 模式下，6 张 `sensor` 卡的全部 22 项只读感知直连 ISW 生效；5 张 `actuator` 卡的所有写控制动作均 fail-closed 拒绝并返回当前模式提示。
 
-## 外挂板实机部署
+## 外挂板实机部署（`live` 模式）
 
-使用 host 网络部署驱动，并在 Agent Core 的部署环境（或 compose `.env`）中配置以下变量。ISW 地址使用从外挂板可访问的仪器 IP，例如：
+在 Agent Core 的部署环境（或 compose `.env`）中配置：
 
 ```sh
 PREPALL_MODE=live
 PREPALL_ISW_URL=http://<ISW_IP>:10090
 ```
 
-也可用挂载配置文件的 `mode` 和 `isw_url`。实机模式在设备卡提供初始化，在工作台卡提供已保存工作台切换，并保留两张卡原有的查询。切换前会检查设备空闲及目标工作台存在，并传递 `isSyncCalibrator=false`。`timeout_s`（默认 5 秒）和 `control_timeout_s`（默认 30 秒）当前均为待 P8 实机联调实测校准的初版估算值，且强制满足 `4 * timeout_s + control_timeout_s < 55`（覆盖 `switch_workstation` 最坏 4 次读 + 1 次控制，低于 Agent Core 的 60 秒同步调用超时）。控制请求若发生读超时不会自动重试，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout: true`）或 `confirmed`；`confirmed` 表示已从 ISW 读回目标状态。ISW 必须允许来自外挂板的请求来源。
+安全与异步机制：
 
-移液、耗材搬运和实验模块的流程占位仅在模拟模式提供。模拟模式和实机模式由部署配置选择，画布调用不能更改连接目标。
+- **ACP 异步完成协议**：长耗时物理动作在完成参数校验与仪器状态预检后立即返回 `{"state": "running", "action_id": ...}`，由后台线程执行 ISW 请求并在 HTTP 响应写出后（通过 `common/vendor_runtime.py` 的 `response_sent` 钩子消除竞态）向 `$AGENT_CORE_URL/api/acp/complete` 上报 `completed` / `error`。
+- **超时与不重试**：`timeout_s`（默认 5 秒，上限 15 秒，确保同步预检 `< 45` 秒）和 `control_timeout_s`（默认 120 秒，上限 600 秒）当前均为待 P8 实机实测校准的初版估算值。状态变更请求若发生超时、连接复位或未明确返回 `isSuccess=true`，**绝不自动重试**，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout` / `control_transport_error` / `ambiguous_reply`）或 `confirmed`。
+- **急停与阻塞解除优先通道**：`stop_all_device`、`resolve_dialog`、`stop_scan`、`temp_stop`、`heater_shaker_stop`、`pcr_stop` 绕过互斥锁与空闲态门禁，`stop_all_device` 同时声明 `x-hooks.on_interrupt_motion` 以免受 Agent Core 屏障阻塞。
+- **网络隔离**：`ISWClient` 与 ACP 回调均显式使用 `ProxyHandler({})` 绕过容器代理环境变量，且禁止 HTTP 重定向、限制响应体不超过 4 MiB、对远端错误信息做 `unicode_escape` 转义和 200 字符截断。
 
-## ISW 协议依据与返回样例
+## ISW V16 协议映射与注意事项
 
-代码中的接口路径、状态码和字段名均对照《MGI PrepALL P8 IController接口协议-V16-中文.pdf》（适用 IController V1.7.0）：
+所有路径、参数名和状态码均对照《MGI PrepALL P8 IController接口协议-V16-中文.pdf》（避开文档标注 `【已弃用】` 与 96 通道 `LHS96SingleStep_*` 接口）：
 
-- **设备状态**（`GET /v1/LhsInstrument/GetInstrumentDeviceStatus`，V16 第 217–218 页）：状态编码定义为 `100`（启动后未复位）、`200`（空闲）、`300`（运行）、`400`（暂停）、`500`（错误）、`600`（复位）、`700`（阻塞），同页返回示例为 `{"id": 0, "Status": "Idle", "IsSuccess": true, "Message": ""}`。因此初始化允许 `100` / `200` / `Idle`，切换工作台仅允许 `200` / `Idle`。注：协议第 217 页提示该接口可能阻塞。
-- **初始化与状态**（`GET /v1/LhsInstrument/Initialize`、`GetInitializeStatus`，V16 第 93–94 页）：返回示例分别为 `{"id": 0, "isSuccess": true, "message": ""}` 与 `{"id": 0, "Status": true, "IsSuccess": true, "Message": ""}`。
-- **工作台列表与当前工作台**（`GET /v1/DeckApi/GetAllWorkstationNames`、`GetCurrentUsedWorkstationName`，V16 第 57–59 页）：返回示例分别为 `{"id": 0, "names": ["Config5", "Config4", ...]}` 与 `{"id": 0, "usedWorkstationName": "Config1", "usedWorkstationContent": {...}}`。
-- **切换工作台**（`GET /v1/DeckApi/SwitchWorkstation`，V16 第 56–57 页）：参数为 `configName` 与 `isSyncCalibrator`（“是否同步校准”，协议未展开说明覆盖方向，驱动默认传 `false` 以避免自动同步位置学习数据，实机联调时需结合现场确认），返回示例 `{"id": 0, "isSuccess": true, "message": ""}`。
-- **模块模式与台面耗材**（`GET /v1/CustomSetting/GetModuleModeSetting` 第 10 页、`GET /v1/DeckApi/GetAllExperimentLabware` 第 41 页）：结果原样透传。
+- **安全联锁与整机**：`GetInstrumentDeviceStatus`（p.217–218，`100`未复位/`200`或`Idle`空闲/`300`运行/`400`暂停/`500`错误/`600`复位/`700`阻塞，文档提示该接口可能阻塞）、`GetInitializeStatus`（p.93–94）、`Initialize`（p.93，query 键名按协议原文拼为 `Instrumentname`）、`HomeAll`（p.97–98）、`MoveRobotToSafe`（p.103）、`MoveClawToSafe`（p.103–104）、`InitializeData`（p.95）、`StopAllDevice`（p.108）、`SetDialogDealInfo`（p.218–219）、`GetSlidingDoorStatus`（p.198）、`GetFlipDoorStatus`（p.199）、`InstrumentGetEmergencyStopRealStatus`（p.207）、`GetModuleModeSetting`（p.10）、`GetModulePosInfo`（p.319–320）、`GetSampleflux`（p.319）。
+- **工作台与耗材目录**：`GetAllWorkstationNames`（p.57–58）、`GetCurrentUsedWorkstationName`（p.58–59）、`SwitchWorkstation`（p.56–57，`isSyncCalibrator` 协议未明确覆盖方向，默认传 `false`，实机联调需现场确认）、`POST /v1/DeckApi/LoadDeck`（p.19–22）、`LoadDeckByPath`（p.23–26）、`ResetDeck`（p.27）、`GetAllExperimentLabware`（p.41–45）、`LabwareApi/GetAllLabware`（p.78–79）、`GetTipsInfos`（p.281–282）、`GetAllLiquidClass`（p.290）、`GetAllCompatibleLocation`（p.66–68）。
+- **8 通道移液与移液传感**：`InstrumentGetTipsStatus`（p.211，`No` 0~8）、`POST /v1/LhsInstrument/GetChanelTemp`（p.175，请求体键名按协议原文拼为 `Chanels`）、`LHSSingleStep_LoadTips`（p.221–222）、`LHSSingleStep_UnloadTips`（p.226–227）、`LHSSingleStep_Aspirate`（p.235–238，`Labware` 按协议自动封装为 `{"LabwareId": "..."}` JSON 字符串）、`LHSSingleStep_Dispense`（p.245–248）、`LhsSingleStep_Mix`（p.257–259）、`LhsSingleStep_GoTo`（p.264–265）。
+- **夹爪搬运**：`LhsSingleStep_Transfer`（p.267–269，源板位键名按协议原文拼为 `SourcePOSoSourceLevel`，`Labware`/`TargetLabware` 封装为 `{"LabwareId": "..."}`）、`LhsSingleStep_PickUp`（p.270–271）、`LhsSingleStep_PutDown`（p.273–274）。
+- **选配模块与遥测**：`RobotScan`（p.134–136，返回字段 `Bacode`）、`StopScan`（p.134，`ScanerName`）、`QueryTemp`（p.140–141）、`TempSet`（p.186–187，4~105℃）、`TempStop`（p.187）、`TempAndShaker/Query`（p.436–437，`tempname`）、`TempAndShaker/IsRunningStatus`（p.453–454，`shakername`）、`HeaterShakerSet`（p.163–164，100~2000 rpm、方向 1~6）、`HeaterShakerStop`（p.164–165）、`Pcr/GetAllMethods`（p.412–413）、`Pcr/GetPcrOperation`（p.407–408）、`Pcr/OpenDoor` & `CloseDoor`（p.404–405）、`Pcr/RunMethod`（p.406–407）、`Pcr/StopMethod`（p.408–409）、`Pcr/Stop`（p.409）。
