@@ -65,13 +65,21 @@ class T800GuideNavAdapter:
         station=self.stations.get(tag_name)
         if station is None: raise GuideAdapterError('unknown_tag')
         if station['map_id'] != map_id or station['map_version'] != map_version: raise GuideAdapterError('station_map_mismatch')
+        return self._start_goal(tag_name, station['x_m'], station['y_m'], station['yaw_rad'], action_id, map_version)
+    def navigate_to_pose(self, x_m, y_m, yaw_rad, action_id=None, map_id=None, map_version=None):
+        if not self.map_state.localized: raise GuideAdapterError('localization_not_ready')
+        if map_id != self.map_state.map_id or map_version != self.map_state.map_version: raise GuideAdapterError('map_mismatch')
+        values = (float(x_m), float(y_m), float(yaw_rad))
+        if not all(math.isfinite(value) for value in values): raise GuideAdapterError('invalid_pose')
+        return self._start_goal('pose', *values, action_id, map_version)
+    def _start_goal(self, tag_name, x_m, y_m, yaw_rad, action_id, map_version):
         if self.active is not None: raise GuideAdapterError('navigation_active')
         action_id=action_id or 't800-guide-'+uuid.uuid4().hex[:12]
-        goal=self.nav_client.send_goal(station['x_m'],station['y_m'],station['yaw_rad'])
+        goal=self.nav_client.send_goal(x_m, y_m, yaw_rad)
         goal_uuid=str(goal['goal_uuid'])
         self.active=ActiveGoal(action_id,goal_uuid,tag_name,map_version,self.clock())
         self.lease.bind(goal_uuid)
-        return {'state':'accepted','action_id':action_id,'goal_uuid':goal_uuid,'tag_name':tag_name,'frame_id':'map','target':{k:station[k] for k in ('x_m','y_m','yaw_rad')},'map_version':map_version}
+        return {'state':'accepted','action_id':action_id,'goal_uuid':goal_uuid,'tag_name':tag_name,'frame_id':'map','target':{'x_m':x_m,'y_m':y_m,'yaw_rad':yaw_rad},'map_version':map_version}
     def callback(self, action_id, goal_uuid, state, **payload):
         g=self.active
         if g is None or (action_id,goal_uuid)!=(g.action_id,g.goal_uuid): return {'accepted':False,'reason':'stale_goal'}
@@ -80,7 +88,7 @@ class T800GuideNavAdapter:
             result={'accepted':True,'state':state,'action_id':action_id,'goal_uuid':goal_uuid,**payload}
             if self.terminal_callback is not None:
                 self.terminal_callback(result)
-            if state!='succeeded': self.active=None
+            self.active=None
             return result
         return {'accepted':True,'state':state,'action_id':action_id,'goal_uuid':goal_uuid,**payload}
     def stop_nav(self, action_id=None, goal_uuid=None):

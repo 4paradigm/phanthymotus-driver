@@ -7187,8 +7187,8 @@ class ControlledSpatialPlugin:
                 "relocalize": ([], "保持静止，用 Odin2 实时点云在活动地图中全局重定位，无需初始位姿，返回地图位姿和匹配质量"),
                 "plan_path": (["start_x", "start_y", "start_yaw", "x", "y", "yaw", "footprint_radius_m", "gait_margin_m", "costmap_version"],
                               "只在外部 Nav2 的 map 代价地图规划 P0 到 P1，返回路径与净空，不发送运动指令"),
-                "navigate_to_tag": (["tag_name", "speed"], "导航到指定语义标记，异步执行，到达后经 ACP 回调完成（里程计闭环，无避障）"),
-                "navigate_to_pose": (["x", "y", "yaw", "speed"], "导航到活动地图坐标，异步执行，到达后经 ACP 回调完成"),
+                "navigate_to_tag": (["tag_name", "speed"], "导航到指定语义标记，异步执行，到达后经 ACP 回调完成（Nav2 适配器或里程计闭环）"),
+                "navigate_to_pose": (["x", "y", "yaw", "speed"], "导航到活动地图坐标，异步执行，到达后经 ACP 回调完成（Nav2 适配器或里程计闭环）"),
                 "stop_nav": ([], "取消当前导航或重定位"),
                 "get_pose": ([], "查询活动地图位姿，无活动地图时返回里程计位姿"),
             },
@@ -7198,6 +7198,8 @@ class ControlledSpatialPlugin:
                 "name": {"type": "string", "description": "标记名称"},
                 "description": {"type": "string", "description": "标记描述（可选）"},
                 "tag_name": {"type": "string", "description": "导航目标标记名称（需与 tag_place 名称完全一致）"},
+                "map_id": {"type": "string", "description": "可选，Nav2 适配器要求的地图 ID"},
+                "map_version": {"type": "string", "description": "可选，Nav2 适配器要求的地图版本"},
                 "start_x": {"type": "number", "description": "Nav2 map 起点 X，米"},
                 "start_y": {"type": "number", "description": "Nav2 map 起点 Y，米"},
                 "start_yaw": {"type": "number", "description": "起点朝向，rad"},
@@ -7259,10 +7261,15 @@ class ControlledSpatialPlugin:
 
     def dispatch(self, action: str, args: dict) -> dict:
         guide_adapter = getattr(self, "_guide_adapter", None)
-        if guide_adapter is not None and action in ("navigate_to_tag", "stop_nav", "get_pose"):
+        if guide_adapter is not None and action in ("navigate_to_tag", "navigate_to_pose", "stop_nav", "get_pose"):
             if action == "navigate_to_tag":
                 return guide_adapter.navigate_to_tag(
                     args.get("tag_name", ""), args.get("action_id"),
+                    args.get("map_id"), args.get("map_version"),
+                )
+            if action == "navigate_to_pose":
+                return guide_adapter.navigate_to_pose(
+                    args.get("x"), args.get("y"), args.get("yaw"), args.get("action_id"),
                     args.get("map_id"), args.get("map_version"),
                 )
             if action == "stop_nav":
@@ -7290,8 +7297,8 @@ class ControlledSpatialPlugin:
         and gives the ROS2 simulator one explicit control boundary to test.
         """
         if adapter is None or not all(hasattr(adapter, name) for name in
-                                     ("navigate_to_tag", "stop_nav", "get_pose")):
-            raise TypeError("guide adapter must provide navigate_to_tag, stop_nav and get_pose")
+                                     ("navigate_to_tag", "navigate_to_pose", "stop_nav", "get_pose")):
+            raise TypeError("guide adapter must provide navigate_to_tag, navigate_to_pose, stop_nav and get_pose")
         with self._nav_lock:
             if self.nav_active():
                 raise RuntimeError("stop navigation before installing guide adapter")
