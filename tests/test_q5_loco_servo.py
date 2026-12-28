@@ -206,7 +206,7 @@ def test_descriptor_matches_q5_differential_wheeled_contract():
     for idx in (1, 2, 3, 4):
         assert raw["limits"]["lower"][idx] == 0.0
         assert raw["limits"]["upper"][idx] == 0.0
-    assert raw["limits"]["upper"][0] == pytest.approx(0.30)
+    assert raw["limits"]["upper"][0] == pytest.approx(0.15)
     assert raw["limits"]["upper"][5] == pytest.approx(math.radians(45.0))
     assert raw["footprint"]["source"] == "vendor-spec"
     assert raw["footprint"]["half_width"] == pytest.approx(0.260)
@@ -340,7 +340,7 @@ def test_rotate_only_zeros_vx_and_preserves_wz():
         assert card.dispatch("config", {"rotate_only": False})["ok"] is True
         mono[0] += 100
         wall[0] += 100
-        client.push_velocity(_twist_msg([0.20, 0, 0, 0, 0, 0.14], seq=2, stamp_ms=wall[0]))
+        client.push_velocity(_twist_msg([0.15, 0, 0, 0, 0, 0.14], seq=2, stamp_ms=wall[0]))
         assert _wait_until(lambda: len(driver.moves) == 2)
         assert driver.moves[1][0] == pytest.approx(0.03)
     finally:
@@ -348,14 +348,14 @@ def test_rotate_only_zeros_vx_and_preserves_wz():
 
 
 def test_aged_valid_observation_ramps_smoothly_without_micro_holds():
-    """Regression test for Q5 #010 stutter with ~450 ms Orin perception latency."""
-    card, client, driver, _, mono, wall = _make_card(dry_run=False)
+    """Regression test for Q5 #010 stutter with ~450 ms Orin perception latency on slow preset."""
+    card, client, driver, _, mono, wall = _make_card(dry_run=False, speed_preset="slow")
     try:
         card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
         for seq in range(1, 11):
             client.push_velocity(
                 _twist_msg(
-                    [0.30, 0, 0, 0, 0, 0.12],
+                    [0.15, 0, 0, 0, 0, 0.12],
                     seq=seq,
                     stamp_ms=wall[0],
                     obs_stamp_ms=wall[0] - 450,
@@ -368,8 +368,8 @@ def test_aged_valid_observation_ramps_smoothly_without_micro_holds():
         info = card.dispatch("info", {})
         assert info["holds"] == 0
         assert driver.stops == 0
-        # 10 ticks * 0.03 m/s per tick reaches the 0.30 m/s normal ceiling smoothly.
-        assert driver.moves[-1][0] == pytest.approx(0.30)
+        # 5 ticks * 0.03 m/s per tick reaches the 0.15 m/s slow ceiling smoothly and holds steady.
+        assert driver.moves[-1][0] == pytest.approx(0.15)
         assert driver.moves[-1][1] == pytest.approx(0.12)
     finally:
         card.dispatch("stop", {})
@@ -468,11 +468,31 @@ def test_config_disabling_dry_run_pauses_instead_of_moving_silently():
 
 
 def test_speed_preset_updates_descriptor_and_caps_velocity():
-    card, *_ = _make_card(speed_preset="slow")
+    card, client, driver, _, mono, wall = _make_card(dry_run=False, speed_preset="slow")
     assert card.dispatch("info", {})["vx_limit"] == pytest.approx(0.15)
-    res = card.dispatch("config", {"speed_preset": "fast"})
-    assert res["ok"] is True
-    assert res["control_interface"]["limits"]["upper"][0] == pytest.approx(0.50)
+    assert card.dispatch("info", {})["control_interface"]["rate"]["max_obs_age_ms"] == 600
+
+    normal = card.dispatch("config", {"speed_preset": "normal"})
+    assert normal["ok"] is True
+    assert normal["control_interface"]["limits"]["upper"][0] == pytest.approx(0.30)
+    assert normal["control_interface"]["rate"]["max_obs_age_ms"] == 400
+
+    fast = card.dispatch("config", {"speed_preset": "fast"})
+    assert fast["ok"] is True
+    assert fast["control_interface"]["limits"]["upper"][0] == pytest.approx(0.50)
+    assert fast["control_interface"]["rate"]["max_obs_age_ms"] == 250
+
+    # At fast (max_obs_age_ms=250), a 450 ms old observation must be dropped.
+    try:
+        card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        client.push_velocity(
+            _twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0], obs_stamp_ms=wall[0] - 450)
+        )
+        assert _wait_until(lambda: (card.dispatch("info", {})["last"] or {}).get("verdict") == "dropped")
+        assert driver.moves == []
+    finally:
+        card.dispatch("stop", {})
+
     bad = card.dispatch("config", {"speed_preset": "turbo"})
     assert bad["ok"] is False
 
@@ -507,29 +527,68 @@ def test_base_drive_preempts_loco_servo_and_blocks_restart_while_moving():
         card.dispatch("stop", {})
 
 
-def test_apply_preemption_branch_does_not_self_deadlock():
-    """If base_drive becomes active mid-stream, _apply preempts without self-deadlock."""
+def test_apply_preemption_yields_without_cancelling_inflight_base_drive():
+    """Defensive preemption in _apply must yield without queueing a stop on base_drive's move."""
     card, client, driver, transport, mono, wall = _make_card(dry_run=False)
-    active = [False]
-
-    class _ToggleDrive:
-        def is_moving(self) -> bool:
-            return active[0]
-
-    transport.register_base_drive(_ToggleDrive())
+    drive = base_drive.Plugin({}, "q5", executor=None, client=client)
     try:
         assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
         client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
         assert _wait_until(lambda: len(driver.moves) == 1)
 
-        active[0] = True
+        # Simulate the narrow race where base_drive already queued its move and
+        # became active while loco_servo is still unpaused.
+        assert transport.move(0.20, 0.0, 2.0) is True
+        with drive._action_lock:
+            drive._active_action = {
+                "action_id": "base_drive_race",
+                "command": {"action": "forward", "linear_x": 0.20, "duration_s": 2.0},
+                "stop_event": threading.Event(),
+            }
+        stops_before = driver.stops
+        last_move_before = driver.moves[-1]
+
         mono[0] += 100
         wall[0] += 100
         client.push_velocity(_twist_msg([0.06, 0, 0, 0, 0, 0], seq=2, stamp_ms=wall[0]))
         assert _wait_until(lambda: card.dispatch("info", {})["state"] == "paused")
-        assert driver.stops >= 1
+        # Crucial: no stop was queued onto the shared subprocess, and base_drive's
+        # in-flight move remains the latest command on the chassis.
+        assert driver.stops == stops_before
+        assert driver.moves[-1] == last_move_before
     finally:
+        drive.dispatch("cancel", {})
         card.dispatch("stop", {})
+
+
+def test_configure_transport_is_independent_of_plugin_order():
+    """Bundle-level configure_transport prevents first-caller-wins config drift."""
+    cfg = {
+        "plugins": {
+            "base_drive": {
+                "enabled": False,
+                "frame_id": "base_link_custom",
+                "publish_rate_hz": 12.0,
+                "stop_repetitions": 4,
+                "max_linear_x_mps": 0.40,
+                "max_angular_z_radps": 0.60,
+            },
+            "loco_servo": {
+                "enabled": True,
+            },
+        }
+    }
+    client = FakeQ5Client()
+    transport = base_transport.configure_transport(client, cfg, enabled=False)
+    # Even when loco_servo is constructed alone (base_drive disabled), it receives
+    # the bundle transport settings and inherits the shared deployment ceilings.
+    card = loco_servo.Plugin(cfg["plugins"]["loco_servo"], "q5", executor=None, client=client)
+    assert card._transport is transport
+    assert transport.frame_id == "base_link_custom"
+    assert transport.publish_rate == pytest.approx(12.0)
+    assert transport.stop_repetitions == 4
+    assert card._max_vx_ceiling == pytest.approx(0.40)
+    assert card._max_wz == pytest.approx(0.60)
 
 
 def test_concurrent_speed_preset_config_info_and_poll_no_deadlock():

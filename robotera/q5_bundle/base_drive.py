@@ -17,6 +17,8 @@ import threading
 import time
 
 from base_transport import (
+    MAX_ANGULAR_Z_RADPS,
+    MAX_LINEAR_X_MPS,
     NODE,
     TOPIC,
     _CommandScheduler,
@@ -54,8 +56,8 @@ def _number(value, field: str):
 class Plugin:
     def __init__(self, plugin_config, namespace, executor, client):
         self._client = client
-        self._max_linear = float(plugin_config.get("max_linear_x_mps", 0.50))
-        self._max_angular = float(plugin_config.get("max_angular_z_radps", math.radians(45.0)))
+        self._max_linear = float(plugin_config.get("max_linear_x_mps", MAX_LINEAR_X_MPS))
+        self._max_angular = float(plugin_config.get("max_angular_z_radps", MAX_ANGULAR_Z_RADPS))
         self._max_angular_deg = math.degrees(self._max_angular)
         self._max_duration = float(plugin_config.get("max_duration_s", 5.0))
         self._publish_rate = float(plugin_config.get("publish_rate_hz", 10.0))
@@ -66,6 +68,8 @@ class Plugin:
             publish_rate=self._publish_rate,
             stop_repetitions=self._stop_repetitions,
             frame_id=self._frame_id,
+            max_linear_x_mps=self._max_linear,
+            max_angular_z_radps=self._max_angular,
             enabled=executor is not None,
         )
         self._driver.register_base_drive(self)

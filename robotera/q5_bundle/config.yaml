@@ -17,14 +17,13 @@ plugins:
     stop_repetitions: 3
   loco_servo:
     enabled: true
-    # Keep dry_run enabled on first real-robot bring-up; switch off on the card
-    # once navi negotiation, velocity signs, and watchdog braking are verified.
+    # Keep dry_run enabled by default; default speed_preset="slow" (0.15 m/s)
+    # matches the path verified on Beijing Q5 #010. Ceilings (max_vx/max_wz)
+    # inherit from the shared base_drive / base_transport deployment limits.
     dry_run: true
     rotate_only: false
-    speed_preset: "normal"  # slow=0.15, normal=0.30, fast=0.50 m/s
+    speed_preset: "slow"    # slow=0.15(obs<=600ms), normal=0.30(obs<=400ms), fast=0.50(obs<=250ms)
     expected_hz: 10.0
-    max_vx: 0.50
-    max_wz: 0.7853981634    # 45 deg/s, aligned with base_drive
     linear_acceleration: 0.30
     angular_acceleration: 1.50
     min_vx: 0.0

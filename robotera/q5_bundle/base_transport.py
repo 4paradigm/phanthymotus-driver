@@ -30,6 +30,10 @@ except Exception:
 
 TOPIC = "/wr1_base_drive_controller/cmd_vel"
 NODE = "q5_base_drive"
+# Single source of truth for Q5 chassis deployment guardrails and transport
+# defaults, shared by both base_drive and loco_servo.
+MAX_LINEAR_X_MPS = 0.50
+MAX_ANGULAR_Z_RADPS = math.radians(45.0)
 DEFAULT_PUBLISH_RATE_HZ = 10.0
 DEFAULT_STOP_REPETITIONS = 3
 DEFAULT_FRAME_ID = ""
@@ -258,13 +262,20 @@ class BaseTransport:
         publish_rate: float = DEFAULT_PUBLISH_RATE_HZ,
         stop_repetitions: int = DEFAULT_STOP_REPETITIONS,
         frame_id: str = DEFAULT_FRAME_ID,
+        max_linear_x_mps: float = MAX_LINEAR_X_MPS,
+        max_angular_z_radps: float = MAX_ANGULAR_Z_RADPS,
         enabled: bool = True,
         driver=None,
     ):
+        self.publish_rate = float(publish_rate)
+        self.stop_repetitions = int(stop_repetitions)
+        self.frame_id = str(frame_id)
+        self.max_linear_x_mps = float(max_linear_x_mps)
+        self.max_angular_z_radps = float(max_angular_z_radps)
         self._driver = driver if driver is not None else _SubprocDriver(
-            publish_rate=publish_rate,
-            stop_repetitions=stop_repetitions,
-            frame_id=frame_id,
+            publish_rate=self.publish_rate,
+            stop_repetitions=self.stop_repetitions,
+            frame_id=self.frame_id,
             enabled=enabled,
         )
         self._io_lock = threading.Lock()
@@ -321,12 +332,47 @@ class BaseTransport:
         return dict(self._driver.get_status())
 
 
+def configure_transport(
+    client,
+    bundle_cfg: dict | None,
+    *,
+    enabled: bool = True,
+) -> BaseTransport:
+    """Create and attach the bundle-shared BaseTransport from bundle config.
+
+    Called once by ``main.py`` before plugin construction so transport settings
+    (rate, stop burst, frame_id, deployment ceilings) never depend on plugin
+    ordering or whether ``base_drive`` is enabled.
+    """
+    cfg = bundle_cfg if isinstance(bundle_cfg, dict) else {}
+    plugins = cfg.get("plugins") if isinstance(cfg.get("plugins"), dict) else {}
+    base_cfg = cfg.get("base_transport")
+    if not isinstance(base_cfg, dict):
+        base_cfg = plugins.get("base_drive") if isinstance(plugins.get("base_drive"), dict) else {}
+
+    transport = BaseTransport(
+        publish_rate=float(base_cfg.get("publish_rate_hz", DEFAULT_PUBLISH_RATE_HZ)),
+        stop_repetitions=int(base_cfg.get("stop_repetitions", DEFAULT_STOP_REPETITIONS)),
+        frame_id=str(base_cfg.get("frame_id", DEFAULT_FRAME_ID)),
+        max_linear_x_mps=float(base_cfg.get("max_linear_x_mps", MAX_LINEAR_X_MPS)),
+        max_angular_z_radps=float(base_cfg.get("max_angular_z_radps", MAX_ANGULAR_Z_RADPS)),
+        enabled=enabled,
+    )
+    try:
+        setattr(client, "_q5_base_transport", transport)
+    except Exception:
+        pass
+    return transport
+
+
 def get_transport(
     client,
     *,
     publish_rate: float = DEFAULT_PUBLISH_RATE_HZ,
     stop_repetitions: int = DEFAULT_STOP_REPETITIONS,
     frame_id: str = DEFAULT_FRAME_ID,
+    max_linear_x_mps: float = MAX_LINEAR_X_MPS,
+    max_angular_z_radps: float = MAX_ANGULAR_Z_RADPS,
     enabled: bool = True,
 ) -> BaseTransport:
     """Return the bundle-shared BaseTransport attached to ``client``."""
@@ -336,6 +382,8 @@ def get_transport(
             publish_rate=publish_rate,
             stop_repetitions=stop_repetitions,
             frame_id=frame_id,
+            max_linear_x_mps=max_linear_x_mps,
+            max_angular_z_radps=max_angular_z_radps,
             enabled=enabled,
         )
         try:

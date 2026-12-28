@@ -29,7 +29,11 @@ import re
 import threading
 import time
 
-from base_transport import get_transport
+from base_transport import (
+    MAX_ANGULAR_Z_RADPS as WZ_CEILING,
+    MAX_LINEAR_X_MPS as VX_CEILING,
+    get_transport,
+)
 from common.control import ControlSink, parse_descriptor
 from control_contract import q5_is_control_ready
 
@@ -42,20 +46,26 @@ ZERO = (0.0,) * DOF
 DEFAULT_INPUT_TOPIC = "/actucore/navi/cmd"
 _TOPIC_RE = re.compile(r"^/[A-Za-z_][A-Za-z0-9_/]*$")
 
-# Deployment guardrails matching Q5 base_drive (0.50 m/s, 45 deg/s).
-VX_CEILING = 0.50
-WZ_CEILING = math.radians(45.0)
+# Speed presets and paired observation-age limits.
+# Default is "slow" (0.15 m/s), matching the path verified on Beijing Q5 #010.
+# Higher presets tighten max_obs_age_ms so worst-case travel on a stale
+# perception frame stays bounded (<= 12.5 cm: 0.15*0.6=9 cm, 0.30*0.4=12 cm,
+# 0.50*0.25=12.5 cm).
 SPEED_PRESETS = {"slow": 0.15, "normal": 0.30, "fast": 0.50}
-DEFAULT_SPEED_PRESET = "normal"
+PRESET_MAX_OBS_AGE_MS = {"slow": 600, "normal": 400, "fast": 250}
+DEFAULT_SPEED_PRESET = "slow"
 
 DEFAULT_EXPECTED_HZ = 10.0
 MAX_HZ = 20.0
 WATCHDOG_MS = 500
-MAX_OBS_AGE_MS = 600
+MAX_OBS_AGE_MS = PRESET_MAX_OBS_AGE_MS[DEFAULT_SPEED_PRESET]
 MAX_TTL_MS = 600
 FUTURE_TOLERANCE_MS = 50
 DEFAULT_COMMAND_LEASE_S = 0.6
 
+# Conservative chosen software acceleration caps (not hardware maximums
+# measured on Q5; chosen so a policy cannot kick the chassis and verified for
+# smooth 4-step ramp-up to 0.15 m/s on Beijing Q5 #010).
 DEFAULT_LINEAR_ACCEL = 0.30   # m/s^2 -> 0.03 m/s per frame @ 10 Hz
 DEFAULT_ANGULAR_ACCEL = 1.50  # rad/s^2 -> 0.15 rad/s per frame @ 10 Hz
 PINNED_ACCEL = 1e-6
@@ -191,6 +201,7 @@ def build_descriptor(
     min_vx: float = DEFAULT_MIN_VX,
     min_wz: float = DEFAULT_MIN_WZ,
     min_wz_moving: float = DEFAULT_MIN_WZ_MOVING,
+    max_obs_age_ms: int = MAX_OBS_AGE_MS,
     footprint_half_width: float = DEFAULT_FOOTPRINT_HALF_WIDTH_M,
     footprint_source: str = DEFAULT_FOOTPRINT_SOURCE,
 ) -> dict:
@@ -213,6 +224,7 @@ def build_descriptor(
         raise ValueError("loco_servo.min_vx must not exceed max_vx")
     if min_wz > max_wz or min_wz_moving > max_wz:
         raise ValueError("loco_servo.min_wz must not exceed max_wz")
+    max_obs_age_ms = int(_positive_finite(max_obs_age_ms, "max_obs_age_ms"))
     footprint_half_width = _positive_finite(footprint_half_width, "footprint_half_width")
     if footprint_source not in VALID_FOOTPRINT_SOURCES:
         raise ValueError(f"loco_servo.footprint_source must be one of {VALID_FOOTPRINT_SOURCES}")
@@ -249,7 +261,7 @@ def build_descriptor(
             "max_hz": MAX_HZ,
             "expected_hz": expected_hz,
             "watchdog_ms": WATCHDOG_MS,
-            "max_obs_age_ms": MAX_OBS_AGE_MS,
+            "max_obs_age_ms": max_obs_age_ms,
         },
         "force_torque": None,
         "footprint": {
@@ -298,13 +310,19 @@ class Plugin:
         self._clock = clock or (lambda: int(time.monotonic() * 1000))
         self._wall_clock = wall_clock or (lambda: int(time.time() * 1000))
 
+        self._transport = transport if transport is not None else get_transport(
+            client, enabled=executor is not None
+        )
+        default_vx_ceiling = getattr(self._transport, "max_linear_x_mps", VX_CEILING)
+        default_wz_ceiling = getattr(self._transport, "max_angular_z_radps", WZ_CEILING)
+
         self._expected_hz = _positive_finite(cfg.get("expected_hz", DEFAULT_EXPECTED_HZ), "expected_hz")
         if self._expected_hz > MAX_HZ:
             raise ValueError(f"loco_servo.expected_hz must be <= {MAX_HZ}")
-        self._max_vx_ceiling = _positive_finite(cfg.get("max_vx", VX_CEILING), "max_vx")
+        self._max_vx_ceiling = _positive_finite(cfg.get("max_vx", default_vx_ceiling), "max_vx")
         if self._max_vx_ceiling > VX_CEILING:
             raise ValueError(f"loco_servo.max_vx must be <= {VX_CEILING}")
-        self._max_wz = _positive_finite(cfg.get("max_wz", WZ_CEILING), "max_wz")
+        self._max_wz = _positive_finite(cfg.get("max_wz", default_wz_ceiling), "max_wz")
         if self._max_wz > WZ_CEILING + 1e-6:
             raise ValueError(f"loco_servo.max_wz must be <= {WZ_CEILING:.6f}")
 
@@ -343,9 +361,6 @@ class Plugin:
         self._descriptor_raw = self._build_current_descriptor()
         self._descriptor = parse_descriptor(self._descriptor_raw)
 
-        self._transport = transport if transport is not None else get_transport(
-            client, enabled=executor is not None
-        )
         self._transport.register_servo(self)
 
         self._lock = threading.RLock()
@@ -386,6 +401,7 @@ class Plugin:
             min_vx=min(self._min_vx, vx_limit),
             min_wz=self._min_wz,
             min_wz_moving=self._min_wz_moving,
+            max_obs_age_ms=PRESET_MAX_OBS_AGE_MS[self._speed_preset],
             footprint_half_width=self._footprint_half_width,
             footprint_source=self._footprint_source,
         )
@@ -497,8 +513,8 @@ class Plugin:
                         "enum": list(SPEED_PRESETS),
                         "default": self._speed_preset,
                         "description": (
-                            "前进速度上限档位：slow=0.15 / normal=0.30 / fast=0.50 m/s"
-                            "（不超过部署上限，修改后重启 navi 以读取新上限）"
+                            "前进速度上限档位：slow=0.15(obs≤600ms) / normal=0.30(obs≤400ms) / "
+                            "fast=0.50 m/s(obs≤250ms)（默认 slow 为真机实测档位，修改后重启 navi 读取新上限）"
                         ),
                     },
                     "require_fsm_ready": {
@@ -819,8 +835,15 @@ class Plugin:
 
     # ── arbitration with base_drive ──────────────────────────────────────────
 
-    def pause_for_explicit_command(self, reason: str = "") -> bool:
-        """Called by BaseTransport before an explicit base_drive command runs."""
+    def pause_for_explicit_command(self, reason: str = "", *, brake: bool = True) -> bool:
+        """Called when explicit base_drive motion takes ownership of the chassis.
+
+        ``brake=True`` (the default, used by ``base_drive`` *before* queuing its
+        own move) sends a physical stop first. ``brake=False`` is used by
+        ``_apply`` when ``base_drive`` is already active so the servo yields
+        without cancelling the in-flight ``base_drive`` command on the shared
+        subprocess queue.
+        """
         with self._lock:
             if not self._running or self._paused:
                 return False
@@ -829,8 +852,11 @@ class Plugin:
             self._inbox.activate(self._generation, False)
             was_moving = self._hardware_moving
             dry_run = self._dry_run
-            if was_moving and not dry_run:
+            if brake and was_moving and not dry_run:
                 self._hold(f"preempted:{reason}" if reason else "preempted")
+            else:
+                self._hardware_moving = False
+                self._last_applied_values = ZERO
             if self._sink is not None:
                 self._sink.rebase(ZERO)
         print(
@@ -944,8 +970,10 @@ class Plugin:
             dry_run = self._dry_run
 
             if self._transport.base_drive_active():
+                # base_drive already owns the chassis and has queued its move;
+                # yield without issuing a stop that would cancel it.
                 self._last_applied_values = ZERO
-                self.pause_for_explicit_command("base_drive_active")
+                self.pause_for_explicit_command("base_drive_active", brake=False)
                 return
 
             if rotate_only and vx != 0.0:

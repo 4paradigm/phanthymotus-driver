@@ -327,6 +327,12 @@ def main():
     except Exception as exc:
         print(f"[bundle] camera worker unavailable, using in-process cards: {exc}", flush=True)
 
+    try:
+        from base_transport import configure_transport
+        configure_transport(client, cfg, enabled=executor is not None)
+    except Exception as exc:
+        print(f"[bundle] base transport init deferred: {exc}", flush=True)
+
     _bundle = Q5Bundle(cfg, namespace, executor, client)
     _bundle.start_all()
 
