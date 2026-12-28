@@ -313,10 +313,10 @@ def test_tool_schema_declares_group_resources_hooks_and_dangerous():
     assert schema["x-hooks"]["on_interrupt_motion"] == {"action": "pause"}
     assert schema["x-hooks"]["on_interrupt_all"] == {"action": "pause"}
     action_params = schema["x-action-params"]
-    assert action_params["start"]["params"] == ["input_topic"]
-    for act in ("start", "stop", "info", "pause", "resume"):
-        assert act in action_params
+    assert set(action_params.keys()) == {"pause", "resume"}
+    for act in ("pause", "resume"):
         assert action_params[act].get("description")
+    assert set(schema["properties"]["action"]["enum"]) == {"start", "stop", "info", "pause", "resume"}
 
 
 def test_info_omits_fabricated_limits_when_unverified():

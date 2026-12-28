@@ -686,18 +686,6 @@ class WholeBodyServo:
                     "on_interrupt_all": {"action": "pause"},
                 },
                 "x-action-params": {
-                    "start": {
-                        "params": ["input_topic"],
-                        "description": "启动 20-DoF 统一关节位置伺服并订阅上游 control/joint 绝对话题",
-                    },
-                    "stop": {
-                        "params": [],
-                        "description": "停止 20-DoF 伺服、发送当前姿态保持帧并释放通道租约",
-                    },
-                    "info": {
-                        "params": [],
-                        "description": "查询 20-DoF 伺服运行状态、校验限位与 motus.control/1 接口描述符",
-                    },
                     "pause": {
                         "params": [],
                         "description": "暂停 20-DoF 伺服、保持当前姿态并释放通道租约",
