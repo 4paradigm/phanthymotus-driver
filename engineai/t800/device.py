@@ -7734,9 +7734,7 @@ class ControlledSpatialPlugin:
     def _relocalize_worker(self, action_id, name, record, cancel, first_stamp, deadline):
         error = None
         try:
-            points = read_pcd(record["pcd_path"])
-            if cancel.is_set() or time.monotonic() >= deadline:
-                raise ValueError("relocalization cancelled or timed out")
+            points = read_pcd(record["pcd_path"], cancelled=cancel, deadline=deadline)
             pair = self._capture_scans(cancel, first_stamp, deadline)
             transform, score, overlap = register_clouds(points, *pair, cancel, deadline)
         except Exception as exc:

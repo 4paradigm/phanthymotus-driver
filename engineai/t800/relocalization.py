@@ -8,8 +8,9 @@ import time
 import numpy as np
 
 
-def read_pcd(path):
-    """Read the XYZ ASCII and uncompressed binary PCDs saved by T800."""
+def read_pcd(path, *, cancelled=None, deadline=math.inf, max_points=None):
+    """Validate all XYZ rows, retaining only a strided sample for the viewer."""
+    _check_budget(cancelled, deadline)
     with open(path, "rb") as f:
         header = {}
         for _ in range(64):
@@ -25,14 +26,29 @@ def read_pcd(path):
         count = int(header["POINTS"][0])
         if not 0 < count <= 5_000_000:
             raise ValueError("invalid PCD point count")
-        if header.get("DATA") == ["ascii"]:
-            points = np.loadtxt(f, dtype=np.float32, ndmin=2, max_rows=count + 1)
-        elif header.get("DATA") == ["binary"]:
-            points = np.fromfile(f, dtype="<f4", count=count * 3).reshape(-1, 3)
-        else:
+        encoding = header.get("DATA")
+        if encoding not in (["ascii"], ["binary"]):
             raise ValueError("unsupported PCD encoding")
-    if points.shape != (count, 3) or not np.isfinite(points).all():
-        raise ValueError("incomplete or non-finite PCD")
+        step = max(1, math.ceil(count / max_points)) if max_points else 1
+        points = np.empty((math.ceil(count / step), 3), dtype=np.float32)
+        # Bound temporary storage and check for cancellation between reads.
+        batch = 65536
+        for start in range(0, count, batch):
+            _check_budget(cancelled, deadline)
+            size = min(count - start, batch)
+            if encoding == ["ascii"]:
+                rows = np.loadtxt(f, dtype=np.float32, ndmin=2, max_rows=size)
+            else:
+                rows = np.fromfile(f, dtype="<f4", count=size * 3).reshape(-1, 3)
+            if rows.shape != (size, 3) or not np.isfinite(rows).all():
+                raise ValueError("incomplete or non-finite PCD")
+            offset = (-start) % step
+            selected = rows[offset::step]
+            index = (start + offset) // step
+            points[index:index + len(selected)] = selected
+        if encoding == ["ascii"] and any(line.split(b"#", 1)[0].strip() for line in f):
+            raise ValueError("extra PCD rows")
+        _check_budget(cancelled, deadline)
     return points
 
 
@@ -149,7 +165,7 @@ def register(points, scan, verification, cancelled, deadline):
 
 
 def _check_budget(cancelled, deadline):
-    if cancelled.is_set():
+    if cancelled is not None and cancelled.is_set():
         raise ValueError("relocalization cancelled (robot moved or stopped)")
     if time.monotonic() >= deadline:
         raise ValueError("relocalization timed out")

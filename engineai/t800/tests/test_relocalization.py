@@ -68,6 +68,26 @@ class RegistrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inconsistent"):
             self.solve(scan, scan, scan + [5, 0, 0])
 
+    def test_chunked_pcd_checks_budget_and_preserves_preview_stride(self):
+        from unittest.mock import Mock
+
+        count = 65539
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "large.pcd"
+            header = f"FIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nPOINTS {count}\nDATA ascii\n"
+            path.write_text(header + "".join(f"{i} 2 3\n" for i in range(count)))
+            np.testing.assert_equal(read_pcd(path, max_points=22000)[:, 0], np.arange(0, count, 3))
+            cancel = Mock()
+            cancel.is_set.side_effect = [False, False, True]
+            with self.assertRaisesRegex(ValueError, "cancelled"):
+                read_pcd(path, cancelled=cancel)
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                read_pcd(path, deadline=time.monotonic() - 1)
+            with path.open("a") as f:
+                f.write("1 2 3\n")
+            with self.assertRaisesRegex(ValueError, "extra PCD rows"):
+                read_pcd(path)
+
     def test_binary_and_truncated_pcd(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "map.pcd"
@@ -282,6 +302,28 @@ class SpatialTests(unittest.TestCase):
         np.testing.assert_allclose(self.s._global_points, expected, atol=1e-6)
         self.action("cancel_mapping", {})
         self.assertIn("error", self.action("relocalize", {}))
+
+    def test_view_teardown_uses_each_owning_executor_once(self):
+        with patch.dict(sys.modules, {"device": device}):
+            from controlled_spatial_map import make_plugin
+        cfg = dict(self.cfg, cloud_dir=self.cfg["map_save_dir"])
+        view = make_plugin(cfg, "robot", self.ros, client=self.s)
+        self.addCleanup(view.stop)
+        events = []
+        def route(label, fn, timeout):
+            events.append(label)
+            return fn()
+        self.ros.run_on_executor = route
+        self.ros.executor_core.remove_node = self.ros.executor_core.nodes.remove
+        self.ros.executor_robot.remove_node = self.ros.executor_robot.nodes.remove
+        node = view._map_node
+        node._pub_node.destroy_node = lambda: events.append("publisher")
+        node._sub_node.destroy_node = lambda: events.append("subscriber")
+        view.stop()
+        node.stop()
+        self.assertEqual(events, ["core", "publisher", "robot", "subscriber"])
+        self.assertNotIn(node._pub_node, self.ros.executor_core.nodes)
+        self.assertNotIn(node._sub_node, self.ros.executor_robot.nodes)
 
     def test_map_view_payload_uses_the_corrected_pose_only_for_active_map(self):
         with patch.dict(sys.modules, {"device": device}):

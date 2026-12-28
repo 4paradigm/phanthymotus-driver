@@ -23,7 +23,7 @@ from std_msgs.msg import UInt8MultiArray
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import PointCloud2
 
-from device import _MappingDB, _BEST_EFFORT
+from device import _MappingDB, _BEST_EFFORT, _run_on_ros_executor
 from relocalization import read_pcd
 
 
@@ -60,6 +60,7 @@ class ControlledSpatialMapNode:
         import numpy as np
 
         ControlledSpatialMapNode.np = np
+        self._ros2 = ros2
         os.makedirs(cloud_dir, exist_ok=True)
 
         # Subscriptions live on the robot domain (odometry + point cloud),
@@ -152,15 +153,20 @@ class ControlledSpatialMapNode:
                 self._worker.join(timeout=2)
         except Exception:
             pass
-        try:
+        def destroy_publisher():
             with self._publish_lock:
+                self._ros2.executor_core.remove_node(self._pub_node)
                 self._pub_node.destroy_node()
-        except Exception:
-            pass
-        try:
+
+        def destroy_subscriber():
+            self._ros2.executor_robot.remove_node(self._sub_node)
             self._sub_node.destroy_node()
-        except Exception:
-            pass
+
+        for domain, destroy in (("core", destroy_publisher), ("robot", destroy_subscriber)):
+            try:
+                _run_on_ros_executor(self._ros2, domain, destroy)
+            except Exception as exc:
+                print(f"[ControlledSpatialMapNode] {domain} teardown failed: {exc}", flush=True)
 
     # ------------------------------------------------------------------
     # pose / status accessors
@@ -172,13 +178,12 @@ class ControlledSpatialMapNode:
             self._active_map = name
         if pcd_path:
             try:
-                points = read_pcd(pcd_path)
+                points = read_pcd(pcd_path, cancelled=self._closing, max_points=self.MAX_SEND_POINTS)
             except (OSError, ValueError, KeyError, IndexError) as exc:
                 print(f"[ControlledSpatialMapNode] cannot read PCD: {exc}", flush=True)
             else:
-                step = max(1, math.ceil(len(points) / self.MAX_SEND_POINTS))
                 with self._map_buffer_lock:
-                    self._render_cloud_points = points[::step].copy()
+                    self._render_cloud_points = points
                     self._render_cloud_revision = self._map_buffer_revision
                 with self._lock:
                     self._point_source = "local_pcd"
