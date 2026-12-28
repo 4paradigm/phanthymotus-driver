@@ -66,7 +66,7 @@ ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
 
 COPY resource/ /work/resource/
 COPY common/ /work/common/
-COPY main.py loco.py omni_state.py joints_spec.py host_services.py camera.py config.yaml driver.yaml /work/
+COPY *.py config.yaml driver.yaml /work/
 COPY deploy/ /deploy/
 
 # Loopback-only MCP endpoint (main.py binds 127.0.0.1:15753 under network_mode: host)

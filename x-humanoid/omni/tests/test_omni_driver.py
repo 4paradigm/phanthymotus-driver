@@ -922,10 +922,11 @@ def test_fsm_state_resolution_when_walk_mode_stuck_at_zero():
     _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=True)
     hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_active)
 
+    loco_cmd = {mid: val + 0.12 for mid, val in FIXED_POSE_TARGET_BY_MOTOR_ID.items()}
+
     def _on_mode(req_mode, _swing):
         assert req_mode == SetModeRequest.LOCO
         # Simulate LocoMode RL policy outputs departing from static FixedPose default angles
-        loco_cmd = {mid: val + 0.12 for mid, val in FIXED_POSE_TARGET_BY_MOTOR_ID.items()}
         threading.Timer(0.06, lambda: hub.ingest_cmd_ctrl_dict(loco_cmd, kp_by_id=kp_active)).start()
         return {"success": True, "error_code": 0}
 
@@ -943,6 +944,8 @@ def test_fsm_state_resolution_when_walk_mode_stuck_at_zero():
     assert notified[0][2]["fsm_state"] == FSM_LOCO_MODE
     assert hub.resolve_fsm_state()[0] == FSM_LOCO_MODE
 
+    # Refresh live 400 Hz /body/cmd_ctrl stream (offline hub had only the one-shot Timer sample)
+    hub.ingest_cmd_ctrl_dict(loco_cmd, kp_by_id=kp_active)
     # loco.move must now admit motion despite walk_mode==0!
     mv = loco.dispatch("move", {"vx": 0.25, "duration": 0.06})
     assert mv["state"] == "moving"
@@ -1091,6 +1094,7 @@ def test_unconfirmed_transitions_never_fabricate_fsm_state_and_passive_near_fixe
             "fixed_pose_ramp_s": 0.05,
             # Static offline hub is not refreshed during the ~0.58 s two-attempt C-pulse poll
             "status_stale_s": 1.0,
+            "leg_telemetry_stale_s": 1.0,
         },
         "omni_test", hub, backend_noop,
         acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
@@ -2634,3 +2638,52 @@ def test_move_refuses_overlap_if_previous_velocity_worker_stuck():
     finally:
         release.set()
         threading.Thread.join(stuck_thread, timeout=2.0)
+
+
+def test_dockerfile_glob_matches_expected_runtime_modules():
+    """Dockerfile uses `COPY *.py` to avoid stale hand-maintained lists; verify no stray .py files exist."""
+    dockerfile_text = (OMNI_DIR / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY *.py config.yaml driver.yaml /work/" in dockerfile_text
+    top_level_py = {p.name for p in OMNI_DIR.glob("*.py")}
+    assert top_level_py == {
+        "main.py",
+        "loco.py",
+        "omni_state.py",
+        "joints_spec.py",
+        "host_services.py",
+        "camera.py",
+    }
+
+
+def test_motion_fsm_uses_tight_cmd_ctrl_staleness_and_enable_auto_rechecks_estop():
+    """In-flight FSM check must fail closed on 0.2s cmd_ctrl staleness, and enable_auto aborts mid-loop on e-stop."""
+    hub = OmniTelemetryHub(ros2=None)
+    _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=True)
+    hub._tracked_fsm_state = FSM_LOCO_MODE
+    hub._cmd_ctrl = {mid: 0.25 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
+    hub._cmd_ctrl_kp = {mid: 150.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
+    hub._cmd_ctrl_mono = time.monotonic() - 0.30  # > leg_telemetry_stale_s (0.2s), < status_stale_s (0.5s)
+
+    backend = FakeMotionBackend()
+    loco = LocoPlugin({"status_stale_s": 0.5, "leg_telemetry_stale_s": 0.2}, "omni_test", hub, backend)
+    snap = loco.dispatch("get_motion_state", {})
+    assert snap["fsm_state"] == FSM_UNKNOWN
+    assert snap["fsm_state_source"] == "cmd_ctrl_stale"
+    assert snap["balanced"] is False
+
+    # enable_auto closed-loop toggle must abort immediately if e-stop trips between pulses
+    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=False)
+    hub._cmd_ctrl_mono = time.monotonic()
+    pulses = []
+
+    def _trip_estop_on_first_pulse(payload):
+        pulses.append(payload)
+        if len(pulses) == 1:
+            hub._power["estop"] = {"is_estop": True, "is_remote_estop": False, "active": True}
+        return True
+
+    backend2 = FakeMotionBackend(on_sbus=_trip_estop_on_first_pulse)
+    loco2 = LocoPlugin({"mode_switch_password": "pw", "sbus_pulse_timeout_s": 1.0}, "omni_test", hub, backend2)
+    res = loco2.dispatch("enable_auto", {"password": "pw"})
+    assert "error" in res and "急停" in res["error"]
+    assert len(pulses) == 2  # press + release of the single first pulse only; aborted before attempt 2

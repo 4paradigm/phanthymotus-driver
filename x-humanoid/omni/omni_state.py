@@ -733,13 +733,21 @@ class OmniTelemetryHub:
                 return None, None
             return dict(self._cmd_ctrl_kp), max(0.0, time.monotonic() - self._cmd_ctrl_mono)
 
-    def resolve_fsm_state(self, max_age_s: float = 0.5) -> tuple[str, str]:
+    def resolve_fsm_state(
+        self,
+        max_age_s: float = 0.5,
+        cmd_ctrl_max_age_s: float | None = None,
+    ) -> tuple[str, str]:
         """Resolve logical FSM state (`passive`/`fixed_pose`/`loco_mode`/`run_mode`/`transitional`/`unknown`).
 
         Uses MotionStatus.walk_mode directly whenever it is non-zero. When vendor
         libcommunication.so leaves walk_mode==0 (omni-87 kStateToWalkMode mismatch),
         combines /body/cmd_ctrl target signature with tracked SBUS/service transitions.
+        `cmd_ctrl_max_age_s` allows tightening `/body/cmd_ctrl` freshness (e.g. 0.2 s
+        on the motion path, matching `leg_telemetry_stale_s`) independently of
+        `/hric/motion/status` `max_age_s`.
         """
+        effective_cmd_age_s = max_age_s if cmd_ctrl_max_age_s is None else cmd_ctrl_max_age_s
         now = time.monotonic()
         with self._lock:
             motion = self._motion
@@ -768,7 +776,7 @@ class OmniTelemetryHub:
 
         # wm == WalkMode.STOP (0): on omni-87, libcommunication.so reports 0 for all 4 policies.
         # Classify from live /body/cmd_ctrl (kp + target pos) when available, else tracked state / passive.
-        if cmd_ctrl is not None and cmd_age is not None and cmd_age <= max_age_s:
+        if cmd_ctrl is not None and cmd_age is not None and cmd_age <= effective_cmd_age_s:
             key_ids = FIXED_POSE_KEY_MOTOR_IDS
             present = [mid for mid in key_ids if mid in cmd_ctrl and mid in FIXED_POSE_TARGET_BY_MOTOR_ID]
             if present:
@@ -823,7 +831,7 @@ class OmniTelemetryHub:
         # state nor assume PASSIVE (which could let enter_fixed_pose pulse D at a balancing robot).
         if cmd_ctrl is None or cmd_age is None:
             return FSM_UNKNOWN, "cmd_ctrl_missing"
-        if cmd_age > max_age_s:
+        if cmd_age > effective_cmd_age_s:
             return FSM_UNKNOWN, "cmd_ctrl_stale"
         return FSM_UNKNOWN, "cmd_ctrl_incomplete"
 

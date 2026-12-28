@@ -574,7 +574,10 @@ class LocoPlugin:
         is_console = bool(motion["is_console_control"]) if motion is not None else None
         authority = ("AUTO" if is_console else "MANUAL") if is_console is not None else "UNKNOWN"
         fsm_state, fsm_source = (
-            self._hub.resolve_fsm_state(max_age_s=self._status_stale_s)
+            self._hub.resolve_fsm_state(
+                max_age_s=self._status_stale_s,
+                cmd_ctrl_max_age_s=self._leg_telemetry_stale_s,
+            )
             if hasattr(self._hub, "resolve_fsm_state")
             else (FSM_UNKNOWN, "unavailable")
         )
@@ -1017,6 +1020,15 @@ class LocoPlugin:
                         error="已触发 emergency_stop 锁死，中止权限切换。",
                         next_action="重启宿主机 rl_control.service",
                     )
+                if target_auto:
+                    pre_snap = self._snapshot()
+                    estop_err = self._estop_gate_error(pre_snap)
+                    if estop_err is not None:
+                        return self._reply(
+                            pre_snap,
+                            error=f"中止切换 AUTO：{estop_err}",
+                            next_action="解除物理/遥控急停并确认 /power/status 正常后再重试",
+                        )
                 attempts += 1
                 sent = self._send_sbus_pulse(
                     {"a": 1, "e": 1, "f": 1, "key_event_new": SbusKeyEvent.KEY_A_DOWN, "key_event_old": SbusKeyEvent.KEY_A_UP},
@@ -1032,6 +1044,14 @@ class LocoPlugin:
                 wait_end = min(deadline, time.monotonic() + 0.22)
                 while time.monotonic() < wait_end:
                     snap = self._snapshot()
+                    if target_auto:
+                        estop_err = self._estop_gate_error(snap)
+                        if estop_err is not None:
+                            return self._reply(
+                                snap,
+                                error=f"中止切换 AUTO：{estop_err}",
+                                next_action="解除物理/遥控急停并确认 /power/status 正常后再重试",
+                            )
                     if snap["is_console_control"] is target_auto:
                         return {
                             "status": "completed",
