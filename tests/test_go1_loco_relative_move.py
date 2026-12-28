@@ -262,6 +262,22 @@ class TestGo1PoseTracker(unittest.TestCase):
 
 
 class TestMotionSafety(unittest.TestCase):
+    def test_shared_controller_and_strict_safety_defaults(self):
+        import common.relative_motion as common_rm
+        from unitree.g1 import relative_feedback as g1_rf
+
+        self.assertIs(lrm.MotionSafety, common_rm.MotionSafety)
+        self.assertIs(lrm.RelativeController, common_rm.RelativeController)
+        self.assertIs(lrm.SafetyViolation, common_rm.SafetyViolation)
+        self.assertIs(lrm.wrap, common_rm.wrap)
+        self.assertIs(g1_rf.MotionSafety, common_rm.MotionSafety)
+        self.assertIs(g1_rf.RelativeController, common_rm.RelativeController)
+        self.assertEqual(common_rm.MotionSafety.DEFAULTS["speed_factor"], 1.5)
+        self.assertEqual(common_rm.MotionSafety.DEFAULTS["speed_margin_m_s"], 0.1)
+        self.assertEqual(common_rm.MotionSafety.DEFAULTS["yaw_margin_rad_s"], 0.2)
+        self.assertEqual(common_rm.MotionSafety.DEFAULTS["position_jump_slack_m"], 0.1)
+        self.assertEqual(common_rm.MotionSafety.DEFAULTS["angle_jump_slack_deg"], 10.0)
+
     def test_invalid_config_rejected(self):
         with self.assertRaises(ValueError):
             lrm.MotionSafety(0.3, 0.5, {"unknown_key": 1.0})

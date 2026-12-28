@@ -34,6 +34,13 @@ import urllib.request
 from uuid import uuid4
 
 
+from common.relative_motion import (
+    MotionSafety,
+    RelativeController,
+    SafetyViolation,
+    wrap,
+)
+
 CARD_LOCO_RELATIVE_MOVE = "loco_relative_move"
 
 # Go1 HighState.mode values permitted to start / continue closed-loop motion:
@@ -45,10 +52,7 @@ ADMITTED_MODES = frozenset({0, 1, 2, 6})
 
 _TROT_GAIT = 1
 _AGENT_CORE_URL = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
-
-
-def wrap(angle: float) -> float:
-    return math.atan2(math.sin(angle), math.cos(angle))
+_DEFAULT_MAX_CORRECTIONS = 3
 
 
 def acp_notify(action_id: str, status: str, result: dict,
@@ -80,13 +84,6 @@ def acp_notify(action_id: str, status: str, result: dict,
     except Exception as exc:  # noqa: BLE001
         print(f"[loco_relative_move] ACP notify FAILED for {action_id}: "
               f"{type(exc).__name__}: {exc}", flush=True)
-
-
-class SafetyViolation(RuntimeError):
-    def __init__(self, reason: str, message: str, details: dict | None = None):
-        super().__init__(message)
-        self.reason = reason
-        self.details = dict(details or {})
 
 
 class MotionTrace:
@@ -132,117 +129,6 @@ class MotionTrace:
             "dropped_records": 0 if full else max(0, self.total - len(self.records)),
             "records": self.all_records if full else list(self.records),
         })
-
-
-class MotionSafety:
-    """Latched per-job safety monitor driven by fresh sensor timestamps."""
-
-    DEFAULTS = {
-        "feedback_timeout_s": 0.5,
-        "tilt_threshold_deg": 25.0,
-        "tilt_stop_deg": 35.0,
-        "tilt_hold_s": 0.15,
-        "speed_factor": 1.6,
-        "speed_margin_m_s": 0.15,
-        "yaw_margin_rad_s": 0.25,
-        "overspeed_hold_s": 0.2,
-        "position_jump_slack_m": 0.15,
-        "angle_jump_slack_deg": 12.0,
-    }
-
-    def __init__(self, speed: float, yaw_speed: float, config: dict | None = None):
-        self.config = {**self.DEFAULTS, **(config or {})}
-        for key, value in list(self.config.items()):
-            if (key not in self.DEFAULTS
-                    or isinstance(value, bool)
-                    or not isinstance(value, (int, float))
-                    or not math.isfinite(float(value))
-                    or float(value) <= 0.0):
-                raise ValueError(f"Invalid motion safety setting: {key}")
-            self.config[key] = float(value)
-        if self.config["tilt_stop_deg"] < self.config["tilt_threshold_deg"]:
-            raise ValueError("tilt_stop_deg must not be below tilt_threshold_deg")
-        self.speed_limit = speed * self.config["speed_factor"] + self.config["speed_margin_m_s"]
-        self.angular_limit = yaw_speed * self.config["speed_factor"] + self.config["yaw_margin_rad_s"]
-        self.previous: dict | None = None
-        self.since: dict[str, float] = {}
-        self.last_stamp: dict[str, float] = {}
-        self.violation: SafetyViolation | None = None
-
-    def _fail(self, reason: str, message: str, details: dict | None = None) -> None:
-        self.violation = SafetyViolation(reason, message, details)
-        raise self.violation
-
-    def _sustained(self, name: str, exceeded: bool, stamp: float, duration: float) -> None:
-        if self.last_stamp.get(name) == stamp:
-            return
-        self.last_stamp[name] = stamp
-        if not exceeded:
-            self.since.pop(name, None)
-        else:
-            start = self.since.setdefault(name, stamp)
-            if stamp - start >= duration - 1e-9:
-                self._fail(name, f"{name} persisted for {stamp - start:.3f}s")
-
-    def check(self, pose: dict, now: float) -> None:
-        if self.violation is not None:
-            raise self.violation
-        c = self.config
-        required = ("x", "y", "yaw", "roll", "pitch", "speed",
-                    "yaw_rate", "angular_speed", "odom_stamp")
-        if any(k not in pose or isinstance(pose[k], bool) or not math.isfinite(pose[k])
-               for k in required):
-            self._fail("feedback_invalid", "Missing or nonfinite safety feedback")
-        if now - pose["odom_stamp"] < -1e-6:
-            self._fail("feedback_invalid", "Feedback timestamp is in the future")
-        if now - pose["odom_stamp"] > c["feedback_timeout_s"]:
-            self._fail("feedback_stale",
-                       f"HighState feedback is stale ({now - pose['odom_stamp']:.3f}s)")
-        tilt_deg = math.degrees(max(abs(pose["roll"]), abs(pose["pitch"])))
-        if tilt_deg >= c["tilt_stop_deg"]:
-            self._fail("tilt", f"Severe body tilt: {tilt_deg:.1f} deg")
-        prev = self.previous
-        if prev is not None:
-            if pose.get("odom_generation", 0) != prev.get("odom_generation", 0):
-                self._fail("odom_reset",
-                           "Odometry reference reinitialized during active motion")
-            dt = pose["odom_stamp"] - prev["odom_stamp"]
-            if dt < -1e-9:
-                self._fail("feedback_invalid", "Feedback timestamps moved backwards")
-            dt = max(0.0, dt)
-            step_dist = math.hypot(pose["x"] - prev["x"], pose["y"] - prev["y"])
-            if step_dist > self.speed_limit * dt + c["position_jump_slack_m"]:
-                self._fail("position_jump",
-                           f"Odometry position jumped {step_dist:.3f}m in {dt:.3f}s")
-            yaw_delta = abs(pose["yaw"] - prev["yaw"])
-            max_yaw_delta = self.angular_limit * dt + math.radians(c["angle_jump_slack_deg"])
-            if yaw_delta > max_yaw_delta:
-                self._fail("attitude_jump",
-                           "Odometry heading changed beyond sample-time limit",
-                           {"odom_heading_jump": {
-                               "previous_raw_yaw_deg": (math.degrees(prev["raw_yaw"])
-                                                        if "raw_yaw" in prev else None),
-                               "current_raw_yaw_deg": (math.degrees(pose["raw_yaw"])
-                                                       if "raw_yaw" in pose else None),
-                               "previous_unwrapped_yaw_deg": math.degrees(prev["yaw"]),
-                               "current_unwrapped_yaw_deg": math.degrees(pose["yaw"]),
-                               "sample_interval_s": dt,
-                               "actual_change_deg": math.degrees(yaw_delta),
-                               "allowed_change_deg": math.degrees(max_yaw_delta),
-                               "yaw_speed_rad_s": pose["yaw_rate"],
-                           }})
-            rp_delta = max(abs(pose["roll"] - prev["roll"]),
-                           abs(pose["pitch"] - prev["pitch"]))
-            if rp_delta > max_yaw_delta:
-                self._fail("attitude_jump",
-                           "Body roll/pitch changed beyond sample-time limit")
-        self.previous = dict(pose)
-        self._sustained("tilt", tilt_deg >= c["tilt_threshold_deg"],
-                        pose["odom_stamp"], c["tilt_hold_s"])
-        self._sustained("linear_overspeed", pose["speed"] > self.speed_limit,
-                        pose["odom_stamp"], c["overspeed_hold_s"])
-        self._sustained("angular_overspeed", pose["angular_speed"] > self.angular_limit,
-                        pose["odom_stamp"], c["overspeed_hold_s"])
 
 
 class Go1PoseTracker:
@@ -388,207 +274,6 @@ class Go1PoseTracker:
         return pose, snap
 
 
-class RelativeController:
-    """Two-stage decoupled planar pose controller (translate -> settle -> rotate -> settle)."""
-
-    DEFAULT_POSITION_TOLERANCE = 0.08
-    DEFAULT_ANGLE_TOLERANCE_DEG = 5.0
-    DEFAULT_SETTLE_SECONDS = 0.5
-    DEFAULT_STOP_SPEED = 0.05
-    DEFAULT_STOP_YAW_RATE = 0.05
-    DEFAULT_STALL_SECONDS = 10.0
-    MAX_CORRECTIONS = 3
-
-    def __init__(
-        self,
-        initial: dict,
-        target: dict,
-        speed: float,
-        yaw_speed: float,
-        now: float,
-        *,
-        min_speed: float = 0.18,
-        min_yaw_speed: float = 0.25,
-        position_tolerance: float = DEFAULT_POSITION_TOLERANCE,
-        angle_tolerance_rad: float = math.radians(DEFAULT_ANGLE_TOLERANCE_DEG),
-        settle_seconds: float = DEFAULT_SETTLE_SECONDS,
-        stop_speed: float = DEFAULT_STOP_SPEED,
-        stop_yaw_rate: float = DEFAULT_STOP_YAW_RATE,
-        stall_seconds: float = DEFAULT_STALL_SECONDS,
-        allow_lateral: bool = True,
-    ):
-        if not math.isfinite(min_speed) or not 0 < min_speed <= speed:
-            raise ValueError("min_translation_speed must be in (0, translation_speed]")
-        if not math.isfinite(min_yaw_speed) or not 0 < min_yaw_speed <= yaw_speed:
-            raise ValueError("min_rotation_speed must be in (0, rotation_speed]")
-        if not math.isfinite(position_tolerance) or position_tolerance <= 0:
-            raise ValueError("position_tolerance_m must be positive")
-        if not math.isfinite(angle_tolerance_rad) or angle_tolerance_rad <= 0:
-            raise ValueError("angle_tolerance_deg must be positive")
-
-        self.position_tolerance = float(position_tolerance)
-        self.angle_tolerance = float(angle_tolerance_rad)
-        self.settle_seconds = float(settle_seconds)
-        self.stop_speed = float(stop_speed)
-        self.stop_yaw_rate = float(stop_yaw_rate)
-        self.stall_seconds = float(stall_seconds)
-
-        self.allow_lateral = allow_lateral
-        self.initial = dict(initial)
-        c, s = math.cos(initial["odom_yaw"]), math.sin(initial["odom_yaw"])
-        self.x = initial["x"] + c * target["x"] - s * target["y"]
-        self.y = initial["y"] + s * target["x"] + c * target["y"]
-        self.yaw = initial["yaw"] + target["yaw"]
-        self.requested_turn = target["yaw"]
-        self.speed = float(speed)
-        self.yaw_speed = float(yaw_speed)
-        self.min_speed = float(min_speed)
-        self.min_yaw_speed = float(min_yaw_speed)
-
-        has_translation = target["x"] != 0.0 or target["y"] != 0.0
-        self.pure_turn = not has_translation and target["yaw"] != 0.0
-        self.final_turn_started = not has_translation
-        self.phase = "rotate" if (not has_translation and target["yaw"] != 0.0) else "translate"
-        self.corrections = 0
-        self.settle_since: float | None = None
-        self.best = float("inf")
-        self.progress_time = now
-        self.error: dict = {}
-
-    def update_error(self, pose: dict) -> tuple[float, float, float, float]:
-        ex, ey = self.x - pose["x"], self.y - pose["y"]
-        heading_target = self.yaw if self.final_turn_started else self.initial["yaw"]
-        ea = wrap(heading_target - pose["yaw"])
-        # Preserve requested direction around the 180-degree wrap tie.
-        if (abs(abs(self.requested_turn) - math.pi) < 1e-9
-                and abs(abs(ea) - math.pi) <= self.angle_tolerance
-                and ea * self.requested_turn < 0):
-            ea = math.copysign(2.0 * math.pi - abs(ea), self.requested_turn)
-        distance = math.hypot(ex, ey)
-        self.error = {
-            "position_error_m": distance,
-            "angle_error_deg": math.degrees(wrap(self.yaw - pose["yaw"])),
-            "heading_error_deg": math.degrees(ea),
-            "phase": self.phase,
-            "corrections": self.corrections,
-        }
-        return ex, ey, ea, distance
-
-    def step(self, pose: dict, now: float) -> tuple[tuple[float, float, float], bool]:
-        ex, ey, ea, distance = self.update_error(pose)
-        if self.phase == "rotate":
-            settling_error = None
-            if abs(ea) <= self.angle_tolerance:
-                settling_error = (
-                    "Rotation settling timed out: angle within tolerance, "
-                    f"speed={pose['speed']:.3f} m/s, "
-                    f"angular_speed={pose['angular_speed']:.3f} rad/s"
-                )
-            self._progress(0.2 * abs(ea), now, settling_error)
-            if abs(ea) <= self.angle_tolerance:
-                if self._settled(pose):
-                    if distance <= self.position_tolerance:
-                        return (0.0, 0.0, 0.0), True
-                    if (not self.allow_lateral and self.pure_turn
-                            or self.corrections >= self.MAX_CORRECTIONS):
-                        raise SafetyViolation(
-                            "position_residual",
-                            f"Position drift {distance:.3f}m remained outside "
-                            f"{self.position_tolerance:.3f}m after {self.corrections} corrections",
-                            {"position_error_m": round(distance, 4)},
-                        )
-                    self.corrections += 1
-                    self._transition("translate", now)
-                return (0.0, 0.0, 0.0), False
-            self.settle_since = None
-            rot = math.copysign(
-                min(self.yaw_speed, max(self.min_yaw_speed, 1.2 * abs(ea))),
-                ea,
-            )
-            return (0.0, 0.0, rot), False
-
-        # Translate phase
-        settling_error = None
-        if distance <= self.position_tolerance:
-            settling_error = (
-                "Translation settling timed out: position within tolerance, "
-                f"speed={pose['speed']:.3f} m/s, "
-                f"angular_speed={pose['angular_speed']:.3f} rad/s"
-            )
-        self._progress(distance, now, settling_error)
-        if distance <= self.position_tolerance:
-            settled = self._settled(pose)
-            if settled and (not self.final_turn_started or abs(ea) > self.angle_tolerance):
-                if self.final_turn_started:
-                    if self.corrections >= self.MAX_CORRECTIONS:
-                        raise SafetyViolation(
-                            "heading_residual",
-                            f"Heading error {math.degrees(abs(ea)):.2f} deg remained outside "
-                            f"{math.degrees(self.angle_tolerance):.1f} deg after {self.corrections} corrections",
-                            {"angle_error_deg": round(math.degrees(ea), 3)},
-                        )
-                    self.corrections += 1
-                self.final_turn_started = True
-                self._transition("rotate", now)
-                return (0.0, 0.0, 0.0), False
-            return (0.0, 0.0, 0.0), settled
-
-        self.settle_since = None
-        heading = self.initial["odom_yaw"] + (pose["yaw"] - self.initial["yaw"])
-        c, s = math.cos(heading), math.sin(heading)
-        errors = [c * ex + s * ey, -s * ex + c * ey]
-        axis_deadband = self.position_tolerance / math.sqrt(2.0)
-        if not self.allow_lateral:
-            longitudinal = errors[0]
-            if abs(longitudinal) <= axis_deadband:
-                raise SafetyViolation(
-                    "lateral_residual",
-                    "Position remains outside tolerance with lateral correction disabled",
-                    {"position_error_m": round(distance, 4),
-                     "longitudinal_error_m": round(longitudinal, 4),
-                     "lateral_error_m": round(errors[1], 4)},
-                )
-            speed = min(self.speed, max(self.min_speed, 0.8 * abs(longitudinal)))
-            return (math.copysign(speed, longitudinal), 0.0, 0.0), False
-        velocity = [0.0, 0.0]
-        active = [i for i in range(2) if abs(errors[i]) > axis_deadband]
-        if not active:
-            active = [max(range(2), key=lambda i: abs(errors[i]))]
-        if len(active) == 2 and self.speed < math.sqrt(2.0) * self.min_speed:
-            active = [max(active, key=lambda i: abs(errors[i]))]
-        magnitudes = [max(self.min_speed, 0.8 * abs(errors[i])) for i in active]
-        base = len(active) * (self.min_speed ** 2)
-        extra = sum(val ** 2 - self.min_speed ** 2 for val in magnitudes)
-        scale = min(1.0, max(0.0, self.speed ** 2 - base) / extra) if extra > 0 else 1.0
-        for i, val in zip(active, magnitudes):
-            bounded = math.sqrt(self.min_speed ** 2 + scale * (val ** 2 - self.min_speed ** 2))
-            velocity[i] = math.copysign(bounded, errors[i])
-        return (velocity[0], velocity[1], 0.0), False
-
-    def _transition(self, phase: str, now: float) -> None:
-        self.phase = phase
-        self.error["phase"] = phase
-        self.settle_since = None
-        self.best = float("inf")
-        self.progress_time = now
-
-    def _progress(self, score: float, now: float, stalled_message: str | None = None) -> None:
-        if score < self.best - 0.005:
-            self.best = score
-            self.progress_time = now
-        if now - self.progress_time > self.stall_seconds:
-            raise RuntimeError(stalled_message or f"No progress in {self.phase} phase")
-
-    def _settled(self, pose: dict) -> bool:
-        if pose["speed"] > self.stop_speed or pose["angular_speed"] > self.stop_yaw_rate:
-            self.settle_since = None
-            return False
-        if self.settle_since is None:
-            self.settle_since = pose["odom_stamp"]
-        # Requires odom_stamp itself to advance across fresh UDP packets.
-        return pose["odom_stamp"] - self.settle_since >= self.settle_seconds
-
-
 class LocoRelativeMovePlugin:
     """Go1 closed-loop relative displacement and turn card."""
 
@@ -629,16 +314,16 @@ class LocoRelativeMovePlugin:
         self.min_angle_deg = float(cfg.get("min_angle_deg", 10.0))
         self.max_angle_deg = float(cfg.get("max_angle_deg", 360.0))
         self.position_tolerance = float(
-            cfg.get("position_tolerance_m", RelativeController.DEFAULT_POSITION_TOLERANCE)
+            cfg.get("position_tolerance_m", RelativeController.POSITION_TOLERANCE)
         )
         self.angle_tolerance_deg = float(
-            cfg.get("angle_tolerance_deg", RelativeController.DEFAULT_ANGLE_TOLERANCE_DEG)
+            cfg.get("angle_tolerance_deg", math.degrees(RelativeController.ANGLE_TOLERANCE))
         )
         self.settle_seconds = float(
-            cfg.get("settle_seconds", RelativeController.DEFAULT_SETTLE_SECONDS)
+            cfg.get("settle_seconds", RelativeController.SETTLE_SECONDS)
         )
         self.stall_seconds = float(
-            cfg.get("stall_seconds", RelativeController.DEFAULT_STALL_SECONDS)
+            cfg.get("stall_seconds", RelativeController.STALL_SECONDS)
         )
         self.distance_scale = float(cfg.get("distance_scale", 1.0))
         self.allow_lateral = bool(cfg.get("allow_lateral", True))
@@ -1190,8 +875,8 @@ class LocoRelativeMovePlugin:
                     pose=dict(pose),
                     stable_since_monotonic_s=stable_since,
                 )
-            if (pose["speed"] <= RelativeController.DEFAULT_STOP_SPEED
-                    and pose["angular_speed"] <= RelativeController.DEFAULT_STOP_YAW_RATE):
+            if (pose["speed"] <= RelativeController.STOP_SPEED
+                    and pose["angular_speed"] <= RelativeController.STOP_YAW_RATE):
                 if stable_since is None:
                     stable_since = pose["odom_stamp"]
                 if pose["odom_stamp"] - stable_since >= self.settle_seconds:
@@ -1271,6 +956,7 @@ class LocoRelativeMovePlugin:
             settle_seconds=self.settle_seconds,
             stall_seconds=self.stall_seconds,
             allow_lateral=self.allow_lateral,
+            max_corrections=_DEFAULT_MAX_CORRECTIONS,
         )
         trace = MotionTrace(
             job["initial"],
