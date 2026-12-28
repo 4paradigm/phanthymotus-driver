@@ -898,6 +898,36 @@ class TestBasePeerArbitration(unittest.TestCase):
         self.assertFalse(notified.wait(0.05))
         bundle.action_response_sent(started["action_id"])
         self.assertTrue(notified.wait(2.0))
+        # Go1Bundle.dispatch must not inject undeclared `_tool_name` into plugin args.
+        seen_args = []
+
+        class StrictArgsPlugin:
+            def get_tool(self):
+                return {"name": "strict_card", "type": "actuator",
+                        "inputSchema": {"additionalProperties": False, "properties": {"action": {"type": "string"}}}}
+
+            def dispatch(self, action, args):
+                seen_args.append((action, dict(args)))
+                return {"ok": True}
+
+            def stop(self):
+                pass
+
+        bundle.plugins.append(StrictArgsPlugin())
+        self.assertTrue(bundle.dispatch("strict_card", {"action": "ping", "value": 1})["ok"])
+        self.assertEqual(seen_args, [("ping", {"value": 1})])
+        self.assertNotIn("_tool_name", seen_args[0][1])
+
+        orig_loco_dispatch = bundle._base_peers[0].dispatch
+        loco_seen_args = []
+
+        def spy_loco_dispatch(action, args):
+            loco_seen_args.append(dict(args))
+            return orig_loco_dispatch(action, args)
+
+        bundle._base_peers[0].dispatch = spy_loco_dispatch
+        self.assertTrue(bundle.dispatch("loco", {"action": "info"})["ok"])
+        self.assertEqual(loco_seen_args, [{}])
         bundle.stop_all()
 
         # Disabled config must not construct loco_relative_move.
@@ -1062,6 +1092,42 @@ class TestBasePeerArbitration(unittest.TestCase):
             self.assertTrue(info_result[0]["ok"])
         card.response_sent(res["action_id"])
         self.assertTrue(card.dispatch("stop_move", {})["ok"])
+
+        # While LocoPlugin has a pending posture, stop/stop_for_handoff, stop_move,
+        # damp, and stand_down must never block on client.snapshot() RPCs.
+        for emergency_action in ("stop", "damp", "stand_down"):
+            client.set_posture = lambda mode, **kw: {"mode": int(mode)}
+            self.assertTrue(loco.dispatch("stand_up", {})["ok"])
+            client.set_posture = orig_set_posture
+            snap_calls[0] = 0
+            client.snapshot = counting_snapshot
+            loco.is_busy = orig_is_busy
+            out = loco.dispatch(emergency_action, {})
+            self.assertTrue(out["ok"], msg=(emergency_action, out))
+            self.assertEqual(snap_calls[0], 0, msg=emergency_action)
+
+        # Full stop_move handoff into a posture-pending LocoPlugin must make zero
+        # client.snapshot() RPCs before/during peer stop_for_handoff().
+        client.set_posture = lambda mode, **kw: {"mode": int(mode)}
+        self.assertTrue(loco.dispatch("stand_up", {})["ok"])
+        client.set_posture = orig_set_posture
+        snap_calls[0] = 0
+        client.snapshot = counting_snapshot
+        snap_calls_during_handoff = []
+        orig_stop_for_handoff = loco.stop_for_handoff
+
+        def wrapped_stop_for_handoff():
+            before = snap_calls[0]
+            out = orig_stop_for_handoff()
+            snap_calls_during_handoff.append((before, snap_calls[0]))
+            return out
+
+        loco.stop_for_handoff = wrapped_stop_for_handoff
+        card._confirm_stop = lambda *a, **k: True
+        handoff_stop = card.dispatch("stop_move", {})
+        self.assertTrue(handoff_stop["ok"], msg=handoff_stop)
+        self.assertEqual(snap_calls_during_handoff, [(0, 0)])
+        self.assertFalse(loco.is_busy(snapshot={"fresh": False}))
 
     def test_go1_actuators_uniform_x_resource(self):
         import ext_devices
@@ -1688,6 +1754,89 @@ class TestGo1SdkClientAndPackaging(unittest.TestCase):
 
         loop_error_lines = [line for line in logged if "[Go1HighSdk] loop error:" in line]
         self.assertEqual(len(loop_error_lines), 1)
+
+    def test_udp_reconnects_after_persistent_loop_exceptions(self):
+        created = []
+
+        class FakeCmd:
+            mode = 0
+            gaitType = 0
+            velocity = [0.0, 0.0]
+            yawSpeed = 0.0
+            euler = [0.0, 0.0, 0.0]
+            bodyHeight = 0.0
+            footRaiseHeight = 0.0
+            speedLevel = 0
+
+        class FakeState:
+            mode = 1
+            gaitType = 1
+            progress = 0.0
+            bodyHeight = 0.3
+            footRaiseHeight = 0.0
+            yawSpeed = 0.0
+            velocity = [0.0, 0.0, 0.0]
+            position = [0.0, 0.0, 0.3]
+            imu = None
+            motorState = None
+            footForce = None
+            footPosition2Body = None
+            footSpeed2Body = None
+            rangeObstacle = None
+            wirelessRemote = None
+            bms = None
+
+        class RecoveringRecvUDP:
+            def __init__(self, level, local_port, target_ip, target_port):
+                self.instance_id = len(created)
+                self.recv_count = 0
+                created.append(self)
+
+            def SetIpPort(self, ip, port):
+                pass
+
+            def InitCmdData(self, cmd):
+                cmd.mode = 0
+
+            def received_packet_count(self):
+                return self.recv_count
+
+            def Recv(self):
+                if self.instance_id == 0:
+                    raise RuntimeError("broken socket recv")
+                self.recv_count += 1
+                return 0
+
+            def GetRecv(self, state):
+                pass
+
+            def SetSend(self, cmd):
+                pass
+
+            def Send(self):
+                return 1
+
+        fake_sdk = types.ModuleType("robot_interface")
+        fake_sdk.UDP = RecoveringRecvUDP
+        fake_sdk.HighCmd = FakeCmd
+        fake_sdk.HighState = FakeState
+
+        with patch.dict("sys.modules", {"robot_interface": fake_sdk}), \
+                patch.object(go1_sdk_client, "LOOP_HZ", 200.0), \
+                patch.object(go1_sdk_client, "RECONNECT_SEND_ERRORS", 3), \
+                patch.object(go1_sdk_client, "RECONNECT_COOLDOWN_S", 0.01):
+            client = go1_sdk_client.Go1HighSdkClient()
+            client.start()
+            try:
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and client.diagnostics()["send_count"] < 2:
+                    time.sleep(0.01)
+                self.assertGreaterEqual(len(created), 2)
+                self.assertGreaterEqual(client.diagnostics()["send_error"], 3)
+                self.assertGreaterEqual(client.diagnostics()["send_count"], 2)
+                self.assertTrue(client.stop_move()["stopped"])
+            finally:
+                client.stop()
 
     def test_udp_state_poll_is_throttled_off_500hz_hot_path(self):
         udp_state_reads = [0]

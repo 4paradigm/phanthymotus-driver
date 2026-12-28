@@ -274,7 +274,6 @@ class Go1Bundle(DriverBundle):
                     if tool_def["type"] == "resource":
                         return p.dispatch(tool_name, args)
                     action = args.pop("action", tool_name)
-                    args["_tool_name"] = tool_name
                     rel = self._relative_move_plugin
                     if rel is not None and p is not rel and _tool_uses_base(tool_def):
                         with rel.peer_base_guard(tool_name, action, args) as guard:

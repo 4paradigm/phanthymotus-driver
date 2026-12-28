@@ -280,6 +280,21 @@ class Go1HighSdkClient:
         last_loop_error_msg = ""
         last_loop_error_at = 0.0
         udp_state_ticks = 0
+
+        def maybe_reconnect(reason: str, now_ts: float) -> None:
+            nonlocal consecutive_send_errors, last_reconnect_at
+            if (self._sdk is not None
+                    and consecutive_send_errors >= RECONNECT_SEND_ERRORS
+                    and now_ts - last_reconnect_at >= RECONNECT_COOLDOWN_S):
+                consecutive_send_errors = 0
+                last_reconnect_at = now_ts
+                print(
+                    f"[Go1HighSdk] {reason}; reconnecting → "
+                    f"{self._target_ip}:{self._target_port}",
+                    flush=True,
+                )
+                self._reconnect_udp()
+
         while self._running:
             try:
                 if self._udp is None:
@@ -306,18 +321,7 @@ class Go1HighSdkClient:
                     self._last_send_ok_at = 0.0
                     self._bump("send_error")
                     consecutive_send_errors += 1
-                    now = time.monotonic()
-                    if (self._sdk is not None
-                            and consecutive_send_errors >= RECONNECT_SEND_ERRORS
-                            and now - last_reconnect_at >= RECONNECT_COOLDOWN_S):
-                        consecutive_send_errors = 0
-                        last_reconnect_at = now
-                        print(
-                            f"[Go1HighSdk] UDP send failed repeatedly; reconnecting → "
-                            f"{self._target_ip}:{self._target_port}",
-                            flush=True,
-                        )
-                        self._reconnect_udp()
+                    maybe_reconnect("UDP send failed repeatedly", time.monotonic())
                 else:
                     self._last_send_ok_at = time.monotonic()
                     self._bump("send_count")
@@ -346,6 +350,7 @@ class Go1HighSdkClient:
                     last_loop_error_msg = err_msg
                     last_loop_error_at = now
                     print(f"[Go1HighSdk] loop error: {err_msg}", flush=True)
+                maybe_reconnect("UDP loop failed repeatedly", now)
             self._bump("total_count")
             time.sleep(period)
 

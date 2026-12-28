@@ -248,7 +248,16 @@ class LocoPlugin:
                             "recovery_stand", "damp"):
             return None
 
-        was_busy = self.is_busy()
+        # `stop` always invokes _stop_velocity() and `damp` immediately commands
+        # protective damp (which clears _move_cmd on the SDK); neither nor
+        # `stand_down` may block on a 2 s client.snapshot() RPC while a posture
+        # transition is pending.
+        if action in ("stop", "damp"):
+            was_busy = False
+        elif action == "stand_down":
+            was_busy = self.is_busy(snapshot={"fresh": False})
+        else:
+            was_busy = self.is_busy()
         worker_stopped = self._cancel_timed()
         stop_acknowledged = True
         if action == "stop" or was_busy:
@@ -306,6 +315,9 @@ class LocoPlugin:
             return {"ok": False, "card": CARD_LOCO, "action": action,
                     "code": "POSTURE_UNCONFIRMED",
                     "error": "SDK did not acknowledge the requested posture"}
+        if action == "damp":
+            with self._tlock:
+                self._move_busy_until = 0.0
         return {**ok({"mode": mode}), "sdk_acknowledged": True,
                 "posture_confirmed_by_feedback": False}
 
