@@ -63,17 +63,18 @@ DEFAULT_EFFECT_FALLBACKS: dict[str, tuple[str, ...]] = {
     "on_idle": ("nod", "blink"),
 }
 
-# Servo-pacing defaults measured on Shenzhen U1 Pro (10.120.26.242):
+# Measured preset durations / RPC latency on Shenzhen U1 Pro (10.120.26.242):
 #   blink (A001) ~0.89 s, nod (A014) ~2.44 s, smile (A007) ~6.40 s,
 #   thinking (A029) ~7.32 s, interrupt_action_audio round-trip ~0.61 s.
-# - `DEFAULT_COOLDOWN_SEC = 2.5`: bounds repeated re-triggers on the 25-DOF
-#   physical silicone servos (unlike AgiBot A3's 0.5 s LCD video throttle).
-# - `DEFAULT_MIN_PREEMPT_SEC = 1.0`: exceeds the ~0.61 s interrupt latency so a
-#   started servo preset ramps visibly before a higher-rank stage preempts it.
-# - `DEFAULT_MANUAL_HOLD_SEC = 10.0`: matches AgiBot A3's documented ~10 s
-#   manual-priority window so explicit motions are not overwritten immediately.
-# - `DEFAULT_ERROR_HOLD_SEC = 3.0`: covers one error head-shake/prompt (~2.5-3 s)
-#   before resuming normal speaking/idle transitions.
+# - `DEFAULT_MIN_PREEMPT_SEC = 1.0`: set above the ~0.61 s interrupt latency so
+#   a started servo preset ramps visibly before a higher-rank stage preempts it.
+# Policy / estimated thresholds (not hardware-measured on U1 Pro):
+# - `DEFAULT_COOLDOWN_SEC = 2.5`: engineering pacing policy to avoid repeatedly
+#   re-driving the 25-DOF physical servos back-to-back.
+# - `DEFAULT_MANUAL_HOLD_SEC = 10.0`: policy estimate borrowed from AgiBot A3's
+#   documented ~10 s manual-priority window.
+# - `DEFAULT_ERROR_HOLD_SEC = 3.0`: policy estimate covering one error
+#   head-shake before resuming normal speaking/idle transitions.
 DEFAULT_COOLDOWN_SEC = 2.5
 DEFAULT_MIN_PREEMPT_SEC = 1.0
 DEFAULT_MANUAL_HOLD_SEC = 10.0
@@ -387,7 +388,10 @@ def resolve_play_steps(
             for key in raw_steps
             if key in available
         ]
-        if resolved_steps:
+        # Require the full combo sequence so what is accepted matches
+        # `available_mood_combos`; partial catalogs fall through to single-motion
+        # alias resolution with an accurate single-step name and label.
+        if len(resolved_steps) == len(raw_steps):
             return combo_key, resolved_steps, desc
 
     single = resolve_expression_name(raw, available)

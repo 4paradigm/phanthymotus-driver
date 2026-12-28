@@ -16,12 +16,18 @@ plugins:
     # during long spoken replies so the robot stays visibly alive until speech ends.
     speaking_keepalive: true
     speaking_beat_pause_sec: 1.2
-    # Measured on Shenzhen U1 Pro: blink=0.89s, nod=2.44s, smile=6.40s,
-    # thinking=7.32s, interrupt_action_audio=~0.61s. `cooldown_sec` limits
-    # re-driving the 25 physical facial/head servos; `min_preempt_sec` (> 0.61s
-    # interrupt latency) lets a started preset ramp visibly before preemption.
-    # `manual_hold_sec: 10.0` matches AgiBot A3's documented ~10s manual priority
-    # window; `error_hold_sec: 3.0` covers one error head-shake before resuming.
+    # Measured preset durations / RPC latency on Shenzhen U1 Pro (10.120.26.242):
+    #   blink=0.89s, nod=2.44s, smile=6.40s, thinking=7.32s,
+    #   interrupt_action_audio=~0.61s.
+    # - `min_preempt_sec: 1.0`: set above the ~0.61s interrupt round-trip so a
+    #   started preset ramps visibly before a higher stage preempts it.
+    # Policy / estimated thresholds (not hardware-measured on U1 Pro):
+    # - `cooldown_sec: 2.5`: engineering pacing policy to avoid repeatedly
+    #   re-driving the 25-DOF facial/head servos back-to-back.
+    # - `manual_hold_sec: 10.0`: policy estimate borrowed from AgiBot A3's
+    #   documented ~10s manual-priority window.
+    # - `error_hold_sec: 3.0`: policy estimate covering one error head-shake
+    #   before resuming normal speaking/idle hooks.
     cooldown_sec: 2.5
     min_preempt_sec: 1.0
     manual_hold_sec: 10.0

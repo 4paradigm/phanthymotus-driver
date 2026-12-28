@@ -29,6 +29,7 @@ from face_play import (  # noqa: E402
     build_emotion_prompt_guide,
     parse_face_play_config,
     resolve_expression_name,
+    resolve_play_steps,
 )
 
 
@@ -682,6 +683,26 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.timers.advance(SPEECH_MAX_NO_IDLE_SEC + MAX_SPEECH_FALLBACK_RESCHEDULES * 5.0 + 10.0)
         self.assertFalse(self.arbiter.speaking)
         self.assertEqual(self.timers.pending_count(), 0)
+
+    def test_resolve_play_steps_requires_full_combo_or_degrades_truthfully(self):
+        # Partial catalog has `happy` (A023) but lacks `nod` (A014): must NOT advertise or
+        # return a 2-step `welcome` combo; falls through cleanly to single-step `happy`.
+        degraded = resolve_play_steps("welcome", CATALOG)
+        self.assertIsNotNone(degraded)
+        name, steps, label = degraded
+        self.assertEqual(name, "happy")
+        self.assertEqual(steps, [("happy", "A023", "开心")])
+        self.assertNotIn("点头", label)
+
+        # Partial catalog lacks BOTH steps of `amazed` (`surprised` + `look_up`) -> None.
+        self.assertIsNone(resolve_play_steps("amazed", CATALOG))
+
+        # Full catalog resolves `welcome` to both steps with combo label.
+        full = {**CATALOG, "nod": ("A014", "点头")}
+        combo = resolve_play_steps("welcome", full)
+        self.assertIsNotNone(combo)
+        self.assertEqual(combo[0], "welcome")
+        self.assertEqual([s[0] for s in combo[1]], ["happy", "nod"])
 
 
 if __name__ == "__main__":

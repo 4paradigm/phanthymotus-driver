@@ -2450,6 +2450,43 @@ class U1CardContractTests(unittest.TestCase):
         self.assertIn("attempt 1 failed: empty catalog", lines[0])
         self.assertIn("attempt 12 failed: empty catalog", lines[1])
 
+    def test_combo_cancel_during_pending_step_aborts_step2_and_notifies_cancelled(self):
+        import device
+
+        nodes = FakeNodes()
+        audio = device.AudioPlugin(nodes)
+        face = device.FacePlayPlugin(audio, schedule=lambda d, cb: None)
+        placeholder = {
+            "action_id": "combo-gap-1",
+            "vendor_uuid": None,
+            "kind": "play_action",
+            "tool_name": "face_play",
+            "auto": False,
+            "started_at": 100.0,
+            "dispatching": False,
+            "pending_step": True,
+            "follow_up": [],
+        }
+        audio._active = placeholder
+        face.arbiter.note_manual_play("welcome", None, action_id="combo-gap-1")
+
+        with mock.patch.object(device, "_acp_notify") as notify:
+            stopped = face.dispatch("cancel", {})
+            # Follow-up worker acquiring `_rpc_lock` after cancel must see `_active`
+            # was cleared and MUST NOT send step 2 to hardware.
+            audio._run_follow_up_step(placeholder, "play_action", {"action": "A014"})
+        self.assertTrue(stopped["interrupted"])
+        self.assertEqual(nodes.interrupts, 0)
+        self.assertEqual(nodes.string_calls, [])
+        self.assertIsNone(audio.active_snapshot())
+        self.assertIsNone(face.arbiter.showing)
+        notify.assert_called_once_with(
+            "combo-gap-1",
+            "cancelled",
+            {"state": "cancelled", "action_id": "combo-gap-1"},
+            "face_play",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

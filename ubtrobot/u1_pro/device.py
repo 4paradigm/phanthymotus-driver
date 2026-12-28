@@ -1594,16 +1594,10 @@ class AudioPlugin:
         *,
         auto_only: bool = False,
         expected_vendor_uuid: str | None = None,
-        lock_timeout: float | None = None,
     ) -> dict:
         """Interrupt active playback only if owned by *tool_name* (sibling-safe)."""
-        effective_timeout = (
-            HOOK_RPC_LOCK_TIMEOUT_S
-            if lock_timeout is None and auto_only
-            else lock_timeout
-        )
-        if effective_timeout is not None:
-            if not self._rpc_lock.acquire(timeout=effective_timeout):
+        if auto_only:
+            if not self._rpc_lock.acquire(timeout=HOOK_RPC_LOCK_TIMEOUT_S):
                 return {"state": "busy", "interrupted": False, "reason": "rpc_busy"}
         else:
             self._rpc_lock.acquire()
