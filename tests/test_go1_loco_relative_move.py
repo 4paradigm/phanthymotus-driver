@@ -246,21 +246,6 @@ class TestGo1PoseTracker(unittest.TestCase):
             tracker.read_pose()
         self.assertEqual(c.exception.reason, "feedback_invalid")
 
-    def test_distance_scale_validation_and_scaling(self):
-        for bad in (0.0, -1.0, True, float("nan"), float("inf")):
-            with self.assertRaises(ValueError):
-                lrm.Go1PoseTracker(None, distance_scale=bad)
-        client = SimpleNamespace(
-            snapshot=lambda: make_snapshot(x=1.0, y=-0.5, vx=0.2, vy=0.1, received_monotonic_s=10.0)
-        )
-        tracker = lrm.Go1PoseTracker(client, clock=lambda: 10.0, distance_scale=1.1)
-        pose, _ = tracker.read_pose()
-        self.assertAlmostEqual(pose["x"], 1.1)
-        self.assertAlmostEqual(pose["y"], -0.55)
-        self.assertAlmostEqual(pose["vx"], 0.22)
-        self.assertAlmostEqual(pose["vy"], 0.11)
-
-
 class TestMotionSafety(unittest.TestCase):
     def test_shared_controller_and_strict_safety_defaults(self):
         import common.relative_motion as common_rm
@@ -694,32 +679,59 @@ class TestBasePeerArbitration(unittest.TestCase):
         self.assertFalse(loco.is_busy())
 
     def test_loco_plugin_fail_closed_confirmations_and_uniform_peer_contract(self):
-        client = SimulatedGo1Client()
-        peers = [
-            controllers.make_loco({}, "unitree5990", None, client),
-            controllers.make_body_pose({}, "unitree5990", None, client),
-            controllers.make_switch_gait({}, "unitree5990", None, client),
-            controllers.make_gesture({}, "unitree5990", None, client),
-            controllers.make_special_motion({}, "unitree5990", None, client),
-        ]
-        for peer in peers:
-            self.assertFalse(peer.is_busy())
-            self.assertTrue(peer.stop_for_handoff()["ok"])
+        client = SimulatedGo1Client(mode=5)
+        loco = controllers.make_loco({}, "unitree5990", None, client)
+        body_pose = controllers.make_body_pose({}, "unitree5990", None, client)
+        switch_gait = controllers.make_switch_gait({}, "unitree5990", None, client)
+        gesture = controllers.make_gesture({}, "unitree5990", None, client)
+        special = controllers.make_special_motion({}, "unitree5990", None, client)
 
-        loco = peers[0]
+        for peer in (loco, body_pose, switch_gait, gesture, special):
+            self.assertFalse(peer.is_busy())
+        for peer in (loco, gesture, special):
+            self.assertTrue(peer.stop_for_handoff()["ok"])
+        self.assertFalse(hasattr(body_pose, "stop_for_handoff"))
+        self.assertFalse(hasattr(switch_gait, "stop_for_handoff"))
+
+        # stand_up clears busy once HighState.mode confirms standing, so the documented
+        # loco.stand_up -> loco_relative_move.move sequence succeeds without an extra stop.
+        client.mode = 5
+        card = lrm.LocoRelativeMovePlugin(
+            {"settle_seconds": 0.05}, "unitree5990", None, client,
+            notify=lambda *a, **k: None, peer_plugins=[loco, body_pose, switch_gait],
+        )
+        card.CONTROL_PERIOD_S = 0.01
+        self.assertEqual(card.dispatch("move", {"x": 0.3})["code"], "PRECONDITION_FAILED")
+        orig_set_posture = client.set_posture
+        # Simulate posture still transitioning (mode remains stand_down=5).
+        client.set_posture = lambda mode, **kw: {"mode": int(mode)}
+        self.assertTrue(loco.dispatch("stand_up", {})["ok"])
+        self.assertTrue(loco.is_busy())
+        self.assertEqual(card.dispatch("move", {"x": 0.3})["code"], "BASE_BUSY")
+        # Once HighState reports force_stand (mode=1), loco is no longer busy.
+        client.mode = 1
+        self.assertFalse(loco.is_busy())
+        moved = card.dispatch("move", {"x": 0.3})
+        self.assertTrue(moved["ok"] and moved["state"] == "moving")
+        card.response_sent(moved["action_id"])
+        self.assertTrue(card.dispatch("stop_move", {})["ok"])
+        client.set_posture = orig_set_posture
+
         # MOVE_UNCONFIRMED when SDK returns non-dict/None, and watchdog keeps loco busy.
-        client.move_reply_override = None
+        orig_move = client.move
         client.move = lambda *a, **k: None
         res = loco.dispatch("move", {"vx": 0.2})
         self.assertFalse(res["ok"])
         self.assertEqual(res["code"], "MOVE_UNCONFIRMED")
         self.assertTrue(loco.is_busy())
+        client.move = orig_move
 
         # Subsequent stand_up while _move_busy_until is active must send stop_move first.
         stops_before = client.stop_calls
         up_res = loco.dispatch("stand_up", {})
         self.assertTrue(up_res["ok"])
         self.assertEqual(client.stop_calls, stops_before + 1)
+        self.assertFalse(loco.is_busy())
 
         # STOP_UNCONFIRMED when SDK does not acknowledge stop_move.
         client.stop_reply_override = False

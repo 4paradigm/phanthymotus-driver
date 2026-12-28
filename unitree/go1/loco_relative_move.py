@@ -105,17 +105,10 @@ class MotionTrace:
 class Go1PoseTracker:
     """Extracts, validates, and unwraps planar pose feedback from Go1 `snapshot()`."""
 
-    def __init__(self, client, *, clock=time.monotonic, timeout: float = 0.5,
-                 distance_scale: float = 1.0):
-        if (isinstance(distance_scale, bool)
-                or not isinstance(distance_scale, (int, float))
-                or not math.isfinite(float(distance_scale))
-                or float(distance_scale) <= 0.0):
-            raise ValueError("distance_scale must be a finite positive number")
+    def __init__(self, client, *, clock=time.monotonic, timeout: float = 0.5):
         self._client = client
         self._clock = clock
         self._timeout = float(timeout)
-        self._distance_scale = float(distance_scale)
         self._lock = threading.Lock()
         self._last_yaw: float | None = None
         self._unwrapped = 0.0
@@ -185,10 +178,10 @@ class Go1PoseTracker:
 
         try:
             rpy = imu["rpy_rad"]
-            x = float(pos[0]) * self._distance_scale
-            y = float(pos[1]) * self._distance_scale
-            vx = float(vel[0]) * self._distance_scale
-            vy = float(vel[1]) * self._distance_scale
+            x = float(pos[0])
+            y = float(pos[1])
+            vx = float(vel[0])
+            vy = float(vel[1])
             roll, pitch, raw_yaw = float(rpy[0]), float(rpy[1]), float(rpy[2])
             yaw_rate = float(yaw_rate_raw)
             if not all(math.isfinite(v) for v in (x, y, vx, vy, roll, pitch, raw_yaw, yaw_rate)):
@@ -296,7 +289,6 @@ class LocoRelativeMovePlugin:
         self.stall_seconds = float(
             cfg.get("stall_seconds", RelativeController.STALL_SECONDS)
         )
-        self.distance_scale = float(cfg.get("distance_scale", 1.0))
         self.allow_lateral = bool(cfg.get("allow_lateral", True))
         self.diagnostics_dir = Path(cfg.get("diagnostics_dir", "/tmp/go1-relative-motion"))
 
@@ -328,7 +320,6 @@ class LocoRelativeMovePlugin:
             self._client,
             clock=self._clock,
             timeout=self._feedback_timeout,
-            distance_scale=self.distance_scale,
         )
 
         self.command_lock = threading.RLock()
@@ -558,7 +549,8 @@ class LocoRelativeMovePlugin:
             if not self.busy:
                 for peer in self._peers:
                     stop_peer = getattr(peer, "stop_for_handoff", None)
-                    if callable(stop_peer) and peer.is_busy():
+                    is_busy = getattr(peer, "is_busy", None)
+                    if callable(stop_peer) and callable(is_busy) and is_busy():
                         reply = stop_peer()
                         if reply.get("ok") is not True:
                             if action == "stop":
@@ -671,7 +663,7 @@ class LocoRelativeMovePlugin:
     def dispatch_peer(self, plugin, tool_name: str, action: str, args: dict) -> dict | None:
         """Arbitrate peer base cards (`loco`, `body_pose`, `gesture`, `special_motion`, `switch_gait`)."""
         with self.handoff_lock:
-            stopping = action in ("stop", "stop_move", "damp",
+            stopping = action in ("stop", "stop_move", "damp", "stand_down",
                                   "interrupt_motion", "interrupt_all")
             cancelled = None
             if stopping and (self.busy or self.faulted):
@@ -679,10 +671,11 @@ class LocoRelativeMovePlugin:
 
             lifecycle_or_read = action in ("start", "info")
             with self.command_lock:
-                if (self.busy or self.faulted) and not stopping and not lifecycle_or_read:
-                    msg = (f"loco_relative_move is {'running' if self.busy else 'fault-latched'}; "
-                           f"call stop_move before '{tool_name}.{action}'")
-                    return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
+                if not stopping and not lifecycle_or_read:
+                    if self.busy or self.faulted or (cancelled is not None and cancelled.get("ret") != 0):
+                        msg = (f"loco_relative_move is {'running' if self.busy else 'fault-latched'}; "
+                               f"call stop_move before '{tool_name}.{action}'")
+                        return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
                 result = plugin.dispatch(action, args)
                 if cancelled is not None and cancelled.get("ret") != 0:
                     return {**cancelled, "peer_result": result}
@@ -703,8 +696,10 @@ class LocoRelativeMovePlugin:
 
     def _info(self) -> dict:
         with self.command_lock:
-            state = ("moving" if self.busy else
-                     "stop_failed" if self.faulted else "idle")
+            busy = self.busy
+            faulted = self.faulted
+            state = ("moving" if busy else
+                     "stop_failed" if faulted else "idle")
             active_id = self.active["id"] if self.active else None
             last = dict(self.last_result) if self.last_result else None
 
@@ -719,8 +714,8 @@ class LocoRelativeMovePlugin:
             "card": self.PREFIX,
             "action": "info",
             "state": state,
-            "busy": self.busy,
-            "faulted": self.faulted,
+            "busy": busy,
+            "faulted": faulted,
             "active_action_id": active_id,
             "feedback": {
                 "fresh": fresh,
@@ -738,7 +733,6 @@ class LocoRelativeMovePlugin:
                 "angle_tolerance_deg": self.angle_tolerance_deg,
                 "min_distance_m": self.min_distance,
                 "max_distance_m": self.max_distance,
-                "distance_scale": self.distance_scale,
                 "allow_lateral": self.allow_lateral,
             },
             "last_result": last,
@@ -846,7 +840,7 @@ class LocoRelativeMovePlugin:
     def _confirm_stop(self, *, acknowledged_at: float | None = None) -> bool:
         if acknowledged_at is None:
             with self.command_lock:
-                if self._send_stop()["ret"] != 0:
+                if self._send_stop()["ret"] != 0 and self._send_stop()["ret"] != 0:
                     return False
                 acknowledged_at = self._clock()
         deadline = self._clock() + 3.0
@@ -960,7 +954,6 @@ class LocoRelativeMovePlugin:
                 "min_rotation_speed": self.min_yaw_speed,
                 "position_tolerance_m": self.position_tolerance,
                 "angle_tolerance_deg": self.angle_tolerance_deg,
-                "distance_scale": self.distance_scale,
                 "safety": dict(job["safety"].config),
             },
         )

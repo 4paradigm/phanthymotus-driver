@@ -37,7 +37,15 @@ _TROT = 1
 VX_MAX_LOCO, VY_MAX_LOCO = 1.0, 0.8
 VYAW_MAX_DEG_LOCO = 90.0
 DURATION_MAX_LOCO = 300.0
+M_IDLE_LOCO = 0
 M_FORCE_STAND_LOCO, M_STAND_DOWN_LOCO, M_STAND_UP_LOCO, M_DAMP_LOCO, M_RECOVERY_LOCO = 1, 5, 6, 7, 8
+_POSTURE_SETTLED_MODES_LOCO = {
+    M_STAND_UP_LOCO: frozenset({M_IDLE_LOCO, M_FORCE_STAND_LOCO, M_STAND_UP_LOCO}),
+    M_FORCE_STAND_LOCO: frozenset({M_IDLE_LOCO, M_FORCE_STAND_LOCO}),
+    M_RECOVERY_LOCO: frozenset({M_IDLE_LOCO, M_FORCE_STAND_LOCO}),
+    M_STAND_DOWN_LOCO: frozenset({M_STAND_DOWN_LOCO}),
+    M_DAMP_LOCO: frozenset({M_DAMP_LOCO}),
+}
 
 
 def _ms_loco():
@@ -73,13 +81,32 @@ class LocoPlugin:
         self._tlock = threading.Lock()
         self._move_busy_until = 0.0
         self._stop_unconfirmed = False
-        self._posture_pending = False
+        self._pending_posture_mode = None
 
     def is_busy(self):
         with self._tlock:
-            return (self._stop_unconfirmed or self._posture_pending
-                    or time.monotonic() < self._move_busy_until
-                    or (self._thread is not None and self._thread.is_alive()))
+            pending_mode = self._pending_posture_mode
+            base_busy = (self._stop_unconfirmed
+                         or time.monotonic() < self._move_busy_until
+                         or (self._thread is not None and self._thread.is_alive()))
+        if base_busy:
+            return True
+        if pending_mode is None:
+            return False
+        snap_fn = getattr(self._client, "snapshot", None)
+        if callable(snap_fn):
+            try:
+                snap = snap_fn()
+            except Exception:
+                snap = None
+            if isinstance(snap, dict) and snap.get("fresh") is True:
+                settled = _POSTURE_SETTLED_MODES_LOCO.get(pending_mode, frozenset({pending_mode}))
+                if snap.get("mode") in settled:
+                    with self._tlock:
+                        if self._pending_posture_mode == pending_mode:
+                            self._pending_posture_mode = None
+                    return False
+        return True
 
     def start(self):
         pass
@@ -103,7 +130,7 @@ class LocoPlugin:
             self._stop_unconfirmed = not confirmed
             if confirmed:
                 self._move_busy_until = 0.0
-                self._posture_pending = False
+                self._pending_posture_mode = None
         return confirmed
 
     def _cancel_timed(self):
@@ -244,9 +271,9 @@ class LocoPlugin:
             "recovery_stand": M_RECOVERY_LOCO,
             "damp": M_DAMP_LOCO,
         }[action]
-        # The SDK holds this target until another command clears it.
+        # Hold posture as busy until fresh HighState.mode confirms arrival or stop clears it.
         with self._tlock:
-            self._posture_pending = True
+            self._pending_posture_mode = mode
         try:
             reply = c.set_posture(mode)
         except Exception:
@@ -322,9 +349,6 @@ class BodyPosePlugin:
 
     def is_busy(self):
         return False
-
-    def stop_for_handoff(self):
-        return self._ok("stop", {"stopped": True})
 
     def start(self):
         pass
@@ -473,11 +497,6 @@ class SwitchGaitPlugin:
 
     def is_busy(self):
         return False
-
-    def stop_for_handoff(self):
-        return {"ok": True, "card": CARD_SWITCH_GAIT, "action": "stop",
-                "control_level": CONTROL_LEVEL_SWITCH_GAIT,
-                "applied": {"stopped": True}, "timestamp_ms": _ms_sg()}
 
     def start(self):
         pass
