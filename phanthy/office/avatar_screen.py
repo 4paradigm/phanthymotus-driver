@@ -30,7 +30,7 @@ TEXT_FORMAT = "data/json"
 # Published by the TTS cards on the audio topic after the last frame of an utterance.
 AUDIO_EOF_MAGIC = b"\x01\x00\xff\xff\x01\x00\xff\xff"
 MAX_TEXT_CHARS = 600
-MAX_ITEMS = 8
+MAX_ITEMS = 40
 RETRY_S = 3.0
 # After asking the PC to open its browser: opening again would close the one still starting.
 REOPEN_S = 20.0
@@ -221,7 +221,7 @@ class AvatarScreenPlugin:
                           "default": _DEFAULTS["title"], "description": "没人说话时显示，可以换行"},
                 "subtitle": {"type": "string", "title": "待机小字", "scope": "shared", "default": ""},
                 "items": {"type": "string", "title": "待机展示", "scope": "shared", "format": "textarea", "default": "",
-                          "description": f"每行一个：名称 | 图片网址 | 小字，最多 {MAX_ITEMS} 个；留空就不显示"},
+                          "description": f"每行一个：名称 | 图片网址 | 小字，最多 {MAX_ITEMS} 个，超过 6 个会自动滚动；留空就不显示"},
                 "mouth_delay_ms": {"type": "integer", "title": "口型延后（毫秒）", "scope": "shared",
                                    "minimum": 0, "maximum": 3000, "default": 0,
                                    "description": "嘴比扬声器的声音先动时调大，蓝牙音响通常要几百毫秒"},
@@ -381,9 +381,11 @@ class AvatarScreenPlugin:
         except (TypeError, ValueError):
             return {"status": "error", "code": "bad_delay", "error": "口型延后要填毫秒数"}
         with self._lock:
-            for key in ("brand", "title", "subtitle", "items"):
+            for key in ("brand", "title", "subtitle"):
                 if key in args:
                     self._cfg[key] = str(args[key] or "")[:2000]
+            if "items" in args:
+                self._cfg["items"] = str(args["items"] or "")
             self._cfg["mouth_delay_ms"] = delay
             if "play_sound" in args:
                 self._cfg["play_sound"] = args["play_sound"] in (True, "true", "True", 1, "1")

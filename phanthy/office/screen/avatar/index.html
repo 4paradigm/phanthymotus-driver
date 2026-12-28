@@ -17,11 +17,19 @@ header img { height: 5.6vh; border-radius: 1.6vh; box-shadow: 0 0 0 .3vh rgba(25
 #counter { position: fixed; left: 0; right: 0; bottom: 0; height: 17vh; background: linear-gradient(180deg, #fffdf9 0, #fffdf9 2.2vh, #efe5d8 2.3vh, #f8f1e7 5vh, #efe6da 100%); box-shadow: 0 -1.4vh 3vh rgba(74, 26, 8, .16); }
 
 /* Items lined up on the counter while nobody is talking. */
-#items { position: fixed; left: 3vw; right: 3vw; bottom: 0; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; transition: transform .7s cubic-bezier(.3, .8, .2, 1), opacity .4s; }
-#items div { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 39vh; padding-bottom: 2.4vh; color: var(--ink); font-size: 3.2vh; font-weight: 600; line-height: 1.25; text-align: center; }
+#items { position: fixed; left: 3vw; right: 3vw; bottom: 0; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); transition: transform .7s cubic-bezier(.3, .8, .2, 1), opacity .4s; }
+#items.scroll { left: 0; right: 0; display: block; overflow: hidden; }
+#items .track { display: flex; width: max-content; animation: items-scroll var(--scroll-s, 28s) linear infinite; will-change: transform; }
+#items .group { display: flex; flex-shrink: 0; }
+#items .item { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 39vh; padding: 0 .6vw 2.4vh; min-width: 0; color: var(--ink); font-size: 3.2vh; font-weight: 600; line-height: 1.25; text-align: center; }
+#items.scroll .item { flex: 0 0 calc(94vw / 6); width: calc(94vw / 6); }
 #items img { height: 23.5vh; max-width: 100%; object-fit: contain; margin-bottom: 1.5vh; filter: drop-shadow(0 1vh .9vh rgba(74, 26, 8, .28)); }
+#items img[hidden] { display: none; }
+#items .item span, #items .item small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #items small { min-height: 1.25em; font-size: 2.7vh; font-weight: 400; color: #8a6350; }
 body.talk #items, body.has-item #items { transform: translateY(46vh); opacity: 0; }
+body.talk #items .track, body.has-item #items .track { animation-play-state: paused; }
+@keyframes items-scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
 
 /* Conversation */
 #say { position: fixed; left: 4.6vw; top: 15vh; width: 45.6vw; height: 64vh; display: flex; flex-direction: column; gap: 4.4vh; }

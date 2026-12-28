@@ -238,8 +238,24 @@ class AvatarScreenTest(unittest.TestCase):
 
     def test_bad_settings_are_refused_and_change_nothing(self) -> None:
         before = dict(self.card._cfg)
-        for bad in ({"items": "拿铁 | file:///etc/passwd"}, {"items": "\n".join("abcdefghi")}, {"mouth_delay_ms": "快"}):
+        too_many = "\n".join(f"item{i}" for i in range(avatar_screen.MAX_ITEMS + 1))
+        for bad in ({"items": "拿铁 | file:///etc/passwd"}, {"items": too_many}, {"mouth_delay_ms": "快"}):
             self.assertEqual(self.card.dispatch("config", {"title": "x", **bad})["status"], "error")
+        self.assertEqual(self.card._cfg, before)
+
+    def test_forty_items_with_long_urls_reach_the_screen_intact(self) -> None:
+        self.start_on_screen()
+        pad = "a" * 40
+        urls = [f"https://cdn.example.com/menu/drinks/2026/item_{i:02d}_{pad}.png" for i in range(40)]
+        raw = "\n".join(f"饮品{i} | {url} | 热" for i, url in enumerate(urls))
+        self.assertGreater(len(raw), 2000)
+        self.assertEqual(self.card.dispatch("config", {"items": raw}), {"status": "ok"})
+        items = self.entry.current_scene["items"]
+        self.assertEqual(len(items), 40)
+        self.assertEqual([item["image_url"] for item in items], urls)
+        before = dict(self.card._cfg)
+        over = raw + "\n饮品40 | https://cdn.example.com/extra.png | 冰"
+        self.assertEqual(self.card.dispatch("config", {"items": over})["code"], "bad_items")
         self.assertEqual(self.card._cfg, before)
 
     def test_items_need_a_title_and_a_web_picture(self) -> None:

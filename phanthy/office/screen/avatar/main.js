@@ -18,6 +18,8 @@ const REST_S = 12; // keep the last exchange on screen this long
 const THINK_S = 60; // no sign of the turn's end: give up waiting
 const NO_REPLY_S = 1.5; // the turn ended; speech may still be on its way
 const CHAR_S = 0.21; // guess of the speaking pace, only until the whole utterance has arrived
+const VISIBLE_ITEMS = 6; // more than this scrolls horizontally across the counter
+const ITEM_SCROLL_S = 4; // seconds to advance by one item slot
 
 const $ = (id) => document.getElementById(id);
 const clamp = (v, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
@@ -250,18 +252,43 @@ function showItem(item) {
   showImage($('itemImage'), item.image_url);
 }
 
+function makeItemCell(item) {
+  const cell = document.createElement('div');
+  cell.className = 'item';
+  const img = new Image();
+  const title = document.createElement('span');
+  const note = document.createElement('small');
+  showImage(img, item.image_url);
+  title.textContent = item.title || '';
+  note.textContent = item.note || '';
+  cell.append(img, title, note);
+  return cell;
+}
+
 function configure(scene) {
   config = scene;
   $('brand').textContent = scene.brand || '';
-  $('items').replaceChildren(...(scene.items || []).map((item) => {
-    const cell = document.createElement('div');
-    const img = new Image();
-    const note = document.createElement('small');
-    showImage(img, item.image_url);
-    note.textContent = item.note || '';
-    cell.append(img, item.title, note);
-    return cell;
-  }));
+  const items = scene.items || [];
+  const box = $('items');
+  const scrolling = items.length > VISIBLE_ITEMS;
+  box.classList.toggle('scroll', scrolling);
+  if (scrolling) {
+    // Duplicate the row inside an inner track so -50% wraps seamlessly without colliding with #items' hide transform.
+    const track = document.createElement('div');
+    track.className = 'track';
+    track.style.setProperty('--scroll-s', `${items.length * ITEM_SCROLL_S}s`);
+    const first = document.createElement('div');
+    first.className = 'group';
+    first.append(...items.map(makeItemCell));
+    const copy = document.createElement('div');
+    copy.className = 'group';
+    copy.setAttribute('aria-hidden', 'true');
+    copy.append(...items.map(makeItemCell));
+    track.append(first, copy);
+    box.replaceChildren(track);
+  } else {
+    box.replaceChildren(...items.map(makeItemCell));
+  }
   showItem(scene.item);
   audio?.close();
   audio = scene.play_sound ? new AudioContext({ sampleRate: RATE }) : null;
