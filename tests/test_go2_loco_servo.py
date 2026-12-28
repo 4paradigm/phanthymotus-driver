@@ -1292,8 +1292,14 @@ def test_every_loco_dispatch_action_is_classified():
             and isinstance(node.comparators[0].value, str))
     }
     cls = _device_loco()
-    assert actions == cls._MOTION_ACTIONS | cls._NON_MOTION
-    assert cls._MOTION_ACTIONS.isdisjoint(cls._NON_MOTION)
+    schema_actions = {
+        action
+        for tool in cls({}, "go2", None, FakeProxy()).get_tools()
+        for action in tool["inputSchema"]["properties"]["action"]["enum"]
+    }
+    non_motion = {"speed_level", "switch_joystick", "auto_recovery_set", "auto_recovery_get"}
+    assert actions == schema_actions == cls._MOTION_ACTIONS | non_motion
+    assert cls._MOTION_ACTIONS.isdisjoint(non_motion)
 
 
 def test_loco_reports_a_continuous_move_as_moving():

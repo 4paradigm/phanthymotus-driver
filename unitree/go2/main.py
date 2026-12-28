@@ -374,12 +374,13 @@ def _start_registration(mcp_port: int, name: str, category: str):
     threading.Thread(target=_run, daemon=True, name="register").start()
 
 
-_SPIN_ERROR_LIMIT = 10  # About one 500 ms loco_servo watchdog interval at 50 ms per retry.
+_SPIN_ERROR_TIMEOUT_S = 0.5  # One loco_servo watchdog interval (500 ms).
 
 
-def _spin_forever(executor, ok, recoverable, on_fault, sleep=time.sleep):
+def _spin_forever(executor, ok, recoverable, on_fault, sleep=time.sleep, monotonic=time.monotonic):
     # Keep spinning after errors because loco_servo's watchdog runs on this thread.
-    errors = consecutive = 0
+    errors = 0
+    first_error_at = None
     last_logged_type = None
     while ok():
         try:
@@ -388,11 +389,13 @@ def _spin_forever(executor, ok, recoverable, on_fault, sleep=time.sleep):
             if not ok():
                 return
             errors += 1
-            consecutive += 1
+            now = monotonic()
+            if first_error_at is None:
+                first_error_at = now
             if type(exc) is not last_logged_type or errors % 100 == 0:
                 print(f"[bundle] spin_once error #{errors}:\n{traceback.format_exc()}", end="", flush=True)
                 last_logged_type = type(exc)
-            broken = consecutive >= _SPIN_ERROR_LIMIT
+            broken = now - first_error_at >= _SPIN_ERROR_TIMEOUT_S
             if broken or not isinstance(exc, recoverable):
                 # Retry an unconfirmed StopMove even if the ROS timer cannot run.
                 try:
@@ -401,7 +404,7 @@ def _spin_forever(executor, ok, recoverable, on_fault, sleep=time.sleep):
                     print(f"[bundle] on_fault failed:\n{traceback.format_exc()}", end="", flush=True)
             sleep(0.05)
         else:
-            consecutive = 0
+            first_error_at = None
 
 
 def main():

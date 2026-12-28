@@ -28,7 +28,7 @@ def load_main():
             if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in (
                 "_spin_forever", "Go2DeviceBundle", "main")
             or isinstance(n, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id == "_SPIN_ERROR_LIMIT" for t in n.targets)]
+                isinstance(t, ast.Name) and t.id == "_SPIN_ERROR_TIMEOUT_S" for t in n.targets)]
     ns = {"time": time, "traceback": traceback}
     exec(compile(ast.Module(body=body, type_ignores=[]), "main.py", "exec"), ns)
     return ns
@@ -37,13 +37,29 @@ def load_main():
 spin_forever = load_main()["_spin_forever"]
 
 
-def run_spins(outcomes, on_fault, recoverable=InvalidHandle):
+def run_spins(outcomes, on_fault, recoverable=InvalidHandle, spin_dt=0.0):
     # End on a success so ok() stays true while handling the last error.
+    now_ms = 0
+    spin_ms = round(spin_dt * 1000)
     executor = Mock()
-    executor.spin_once.side_effect = outcomes + [None]
     sleeps = []
+
+    def spin_once(timeout_sec=0.1):
+        nonlocal now_ms
+        idx = executor.spin_once.call_count - 1
+        outcome = outcomes[idx] if idx < len(outcomes) else None
+        now_ms += spin_ms
+        if outcome is not None:
+            raise outcome
+
+    def fake_sleep(dt):
+        nonlocal now_ms
+        sleeps.append(dt)
+        now_ms += round(dt * 1000)
+
+    executor.spin_once.side_effect = spin_once
     spin_forever(executor, lambda: executor.spin_once.call_count <= len(outcomes),
-                 recoverable, on_fault, sleeps.append)
+                 recoverable, on_fault, fake_sleep, lambda: now_ms / 1000.0)
     assert executor.spin_once.call_args_list == [call(timeout_sec=0.1)] * (len(outcomes) + 1)
     assert sleeps == [0.05] * sum(outcome is not None for outcome in outcomes)
 
@@ -55,18 +71,25 @@ def test_spin_skips_one_destroyed_handle(capsys):
     assert "InvalidHandle: node destroyed" in capsys.readouterr().out
 
 
-def test_success_resets_the_consecutive_error_count():
+def test_success_resets_the_consecutive_error_window():
     on_fault = Mock()
-    errors = [InvalidHandle("stale") for _ in range(9)]
+    errors = [InvalidHandle("stale") for _ in range(10)]
     run_spins(errors + [None] + errors, on_fault, recoverable=(ValueError, InvalidHandle))
     on_fault.assert_not_called()
 
 
-def test_spin_reports_the_tenth_and_each_further_consecutive_error():
+def test_spin_reports_after_the_watchdog_window_for_fast_errors():
     on_fault = Mock()
-    run_spins([InvalidHandle(f"stale {i}") for i in range(1, 13)], on_fault)
+    run_spins([InvalidHandle(f"stale {i}") for i in range(1, 14)], on_fault)
     assert on_fault.call_args_list == [
-        call(f"ROS 收消息线程异常：InvalidHandle: stale {i}", True) for i in (10, 11, 12)]
+        call(f"ROS 收消息线程异常：InvalidHandle: stale {i}", True) for i in (11, 12, 13)]
+
+
+def test_slow_spin_errors_bound_the_stop_delay_by_elapsed_time():
+    on_fault = Mock()
+    run_spins([InvalidHandle(f"stale {i}") for i in range(1, 7)], on_fault, spin_dt=0.1)
+    assert on_fault.call_args_list == [
+        call(f"ROS 收消息线程异常：InvalidHandle: stale {i}", True) for i in (5, 6)]
 
 
 def test_spin_continues_after_callback_error():
@@ -92,14 +115,14 @@ def test_one_foreign_error_is_visible_until_a_successful_restart():
     assert c.dispatch("info", {})["receive_error"] is None
 
 
-def test_ten_consecutive_errors_disarm_and_the_next_retries_the_stop():
+def test_sustained_errors_disarm_and_the_next_retries_the_stop():
     proxy = FakeProxy()
     proxy.StopMove = Mock(side_effect=[3104, 0])
     c = started(proxy=proxy)
-    run_spins([RuntimeError(f"failure {i}") for i in range(1, 12)], c.receive_fault)
+    run_spins([RuntimeError(f"failure {i}") for i in range(1, 13)], c.receive_fault)
     info = c.dispatch("info", {})
-    assert info["state"] == "error" and "failure 10" in info["message"]
-    assert info["receive_error"].endswith("failure 11")
+    assert info["state"] == "error" and "failure 11" in info["message"]
+    assert info["receive_error"].endswith("failure 12")
     assert proxy.StopMove.call_count == 2 and not info["stop_pending"]
 
 
@@ -116,7 +139,7 @@ def test_broken_spin_services_an_ended_stream_without_disarming_it(pending):
     stops = proxy.stops
     run_spins([RuntimeError("camera")], c.receive_fault)
     assert proxy.stops == stops and c.dispatch("info", {})["stop_deferred"]
-    run_spins([InvalidHandle("gone") for _ in range(10)], c.receive_fault)
+    run_spins([InvalidHandle("gone") for _ in range(11)], c.receive_fault)
     info = c.dispatch("info", {})
     assert proxy.stops == stops + 1
     assert not info["stop_pending"] and not info["stop_deferred"]

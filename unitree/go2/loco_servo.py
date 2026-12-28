@@ -271,16 +271,16 @@ class LocoServoPlugin:
                     if not self._hold():
                         self._paused = True
                         raise RuntimeError("StopMove unconfirmed; settings remain unchanged")
-                    if self._running and self._dry_run and not candidate["dry_run"]:
-                        # Saving settings must not activate an existing stream.
-                        # Only a subsequent start/resume drives the chassis.
-                        self._paused = True
-                changed = {k: v for k, v in candidate.items() if current.get(k) != v}
-                self._settings, self._dry_run = candidate, candidate["dry_run"]
-                self._descriptor_raw, self._descriptor = raw, parsed
                 if self._sink is not None:
                     # Same twist layout. The hold rebased velocity.
                     self._sink.reconfigure(parsed)
+                if self._running and self._dry_run and not candidate["dry_run"]:
+                    # Saving settings must not activate an existing stream.
+                    # Only a subsequent start/resume drives the chassis.
+                    self._paused = True
+                changed = {k: v for k, v in candidate.items() if current.get(k) != v}
+                self._settings, self._dry_run = candidate, candidate["dry_run"]
+                self._descriptor_raw, self._descriptor = raw, parsed
                 self._barrier_ms = int(time.time() * 1000)
                 state = "idle" if not self._running else "paused" if self._paused else "running"
             print("[loco_servo] config: " + ", ".join(f"{k}={v}" for k, v in changed.items()),

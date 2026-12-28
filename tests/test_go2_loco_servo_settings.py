@@ -147,6 +147,19 @@ def test_a_setting_change_with_an_unconfirmed_stop_is_refused():
     assert c.dispatch("info", {})["speed_preset"] == "normal"
 
 
+def test_failed_sink_reconfigure_leaves_settings_unchanged():
+    c = started(dry_run=True)
+    before = c.dispatch("info", {})
+
+    def fail(_descriptor):
+        raise ValueError("incompatible descriptor")
+
+    c._sink.reconfigure = fail
+    r = c.dispatch("config", {"speed_preset": "slow", "dry_run": False})
+    assert r["ok"] is False and "incompatible descriptor" in r["message"]
+    assert c.dispatch("info", {}) == before
+
+
 def test_start_applies_settings_from_the_canvas():
     c = card()
     r = c.dispatch("start", {"input_topic": "/t", "speed_preset": "slow"})

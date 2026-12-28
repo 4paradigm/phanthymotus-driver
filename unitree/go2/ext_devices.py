@@ -765,8 +765,8 @@ class ExtCameraPlugin:
                 'The mount is disabled; keep only the measured camera and restart the driver.'
             )
             log.warning('[ext_camera] %s', self._mount_error)
-            for session in self._sessions.values():
-                session.drop_mount()
+            return list(self._sessions.values())
+        return []
 
     def get_tools(self) -> list:
         devices = [{"const": d["path"], "title": f"{d['name']} ({d['path']})"}
@@ -961,6 +961,10 @@ class ExtCameraPlugin:
             # One V4L2 snapshot for the probe and validation, outside the plugin lock.
             devices = _enumerate_ext_cameras()
             self._read_intrinsics(instance_id, args, devices)
+            with self._lock:
+                sessions_to_drop = self._remember_realsense(devices)
+            for session in sessions_to_drop:
+                session.drop_mount()
         with self._lock:
             if action == 'info':
                 return self._info(instance_id)
@@ -974,7 +978,6 @@ class ExtCameraPlugin:
                 return self._info(instance_id)
             if action not in ('config', 'start'):
                 return None
-            self._remember_realsense(devices)
             if any(key != instance_id and key.replace('-', '_') == instance_id.replace('-', '_')
                    for key in self._instance_configs):
                 raise ValueError('instance_id collides with an existing ROS topic')

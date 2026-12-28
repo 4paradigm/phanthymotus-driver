@@ -600,9 +600,6 @@ class LocoPlugin:
     """Go2 locomotion control via SportClient RPC — exposes 4 tools."""
     PREFIX = "loco"
 
-    # Preference actions for the completeness test. Dispatch checks only _MOTION_ACTIONS.
-    _NON_MOTION = {"speed_level", "switch_joystick", "auto_recovery_set",
-                   "auto_recovery_get"}
     # Actions below actually command the chassis and pause loco_servo first.
     _MOTION_ACTIONS = {
         "move", "stop_move", "balance_stand", "stand_up", "stand_down",

@@ -600,6 +600,31 @@ class BodyMountDeclarationTests(unittest.TestCase):
         self.assertNotIn('body_mount', decl['vendor'])
         self.assertNotIn('timestamp_semantics', decl['vendor'])
 
+    def test_drop_mount_runs_outside_the_lock_so_other_instances_stay_responsive(self):
+        first = {**self.devices[0], 'usb_path': 'usb-a'}
+        second = {**self.devices[0], 'path': '/dev/video10', 'usb_path': 'usb-b'}
+        webcam = self.devices[1]
+        plugin = self.mounted_plugin([first, webcam], {'usb-a': 'serial-a', 'usb-b': 'serial-b'})
+        plugin.dispatch('start', {'instance_id': 'card-a', 'device_path': first['path'], 'channel': 'depth'})
+        plugin.dispatch('start', {'instance_id': 'card-b', 'device_path': webcam['path'], 'channel': 'rgb'})
+        session = plugin._sessions['usb-a']
+        seen = []
+        original_drop = session.drop_mount
+
+        def slow_drop():
+            done = threading.Event()
+            worker = threading.Thread(target=lambda: (
+                seen.append(plugin.dispatch('info', {'instance_id': 'card-b'})), done.set()))
+            worker.start()
+            self.assertTrue(done.wait(2), 'info blocked while dropping mount')
+            original_drop()
+
+        session.drop_mount = slow_drop
+        ext._enumerate_ext_cameras.return_value = [first, second, webcam]
+        plugin.dispatch('config', {'instance_id': 'card-a', 'device_path': first['path'], 'channel': 'depth'})
+        self.assertEqual(session.drop_calls, 1)
+        self.assertEqual(seen[0]['state'], 'running')
+
     def test_mount_stays_disabled_after_second_camera_disappears(self):
         first = {**self.devices[0], 'usb_path': 'usb-a'}
         second = {**self.devices[0], 'path': '/dev/video10', 'usb_path': 'usb-b'}
