@@ -25,7 +25,7 @@ PRESETS = {"forward": (0, 0), "left": (45, 0), "right": (-45, 0),
 # Use the 50% scale exercised in the head PTP test, nominally 12.5°/s
 # against the factory 25°/s at full scale reported in PR #649.
 SPEED_SCALE = 0.5
-ANGLE_TOLERANCE = 0.5  # Same position tolerance as iNex waypoint teaching.
+ANGLE_TOLERANCE = 0.5  # Fixed head position tolerance in degrees.
 MOTION_POLL_TIMEOUT = 0.1
 # 180° yaw travel is nominally 14.4 s at this scale. Allow time to settle.
 MOVE_TIMEOUT = 20.0

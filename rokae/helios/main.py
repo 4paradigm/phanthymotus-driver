@@ -95,10 +95,11 @@ def main():
               f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:
-        # stop_all visits head first and signals cancellation. Count all card
-        # shutdown work against the same deadline, including head cleanup and ACP.
+        # Use one deadline while head cleanup and ACP run alongside other cards' stops.
         head_deadline = time.monotonic() + SHUTDOWN_TIMEOUT
         try:
+            # Signal cancellation before any sibling stop can block. stop() is idempotent.
+            head.stop()
             bundle.stop_all()
             depth_card.join()
             executor.shutdown()
