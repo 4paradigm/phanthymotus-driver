@@ -73,9 +73,13 @@ def _run_child():
     if script_dir not in sys.path:
         sys.path.insert(0, script_dir)
 
-    # Child fd 1 is a private subprocess.PIPE (not the container log), and fd 2
-    # is the inherited container stderr. Save the RPC pipe before redirecting
-    # stdout -> stderr, then install logsafe so child log writes stay atomic.
+    # Child fd 1 must be a private subprocess.PIPE (not the container log), and
+    # fd 2 is the inherited container stderr. Fail closed if fd 1 is not a FIFO
+    # before saving the RPC pipe, redirecting stdout -> stderr, and installing
+    # logsafe so child log writes stay atomic.
+    import stat
+    if not stat.S_ISFIFO(os.fstat(1).st_mode):
+        raise RuntimeError("_run_child requires stdout (fd 1) to be a private IPC pipe")
     rpc_out = os.fdopen(os.dup(1), "w", buffering=1)
     os.dup2(2, 1)
     sys.stdout = sys.stderr
