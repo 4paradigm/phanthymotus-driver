@@ -60,7 +60,7 @@ PREPALL_ISW_URL=http://<ISW_IP>:10090
 
 - **ACP 异步完成协议**：长耗时物理动作在完成参数校验与仪器状态预检后立即返回 `{"state": "running", "action_id": ...}`，由后台线程执行 ISW 请求并在 HTTP 响应写出后（通过 `common/vendor_runtime.py` 的 `response_sent` 钩子消除竞态）向 `$AGENT_CORE_URL/api/acp/complete` 上报 `completed` / `error`。
 - **超时与不重试**：`timeout_s`（默认 5 秒，上限 15 秒）与 `control_timeout_s`（默认 120 秒，上限 300 秒）当前均为待 P8 实机实测校准的初版估算值。代码中 `ISWClient` 强制校验同步预算 `3 * timeout_s < 55` 与 `timeout_s + min(control_timeout_s, 25) < 55`（低于 Agent Core 60 秒 HTTP 超时），长耗时动作走后台线程与 ACP `x-completion`（上限 `control_timeout_s + timeout_s + 30` 秒）。状态变更请求若发生超时、连接复位或未明确返回 `isSuccess=true`，**绝不自动重试**，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout` / `control_transport_error` / `ambiguous_reply`）或 `confirmed`，并在结果中保留 ISW 原始响应。
-- **急停与阻塞解除优先通道**：`stop_all_device`、`resolve_dialog`、`stop_scan`、`temp_stop`、`heater_shaker_stop`、`pcr_stop` 绕过互斥锁与空闲态门禁并使用短超时（`min(timeout_s, 5)` 秒），`stop_all_device` 声明 `x-hooks.on_interrupt_all`，确保 Agent Core 自动打断（barge-in）与手动急停均可免屏障触发硬件急停且不阻塞。
+- **急停与阻塞解除优先通道**：在 `live` 模式下，`stop_all_device`、`resolve_dialog`、`stop_scan`、`temp_stop`、`heater_shaker_stop`、`pcr_stop` 绕过互斥锁与空闲态门禁并使用短超时（`min(timeout_s, 5)` 秒），`stop_all_device` 声明 `x-hooks.on_interrupt_all`，确保 Agent Core 自动打断（barge-in）与手动急停均可免屏障触发硬件急停且不阻塞；在默认 `live_readonly` 模式下有意拒绝包含 `stop_all_device` 在内的所有写接口（且不声明 `x-hooks`），防止纯监控容器误中断他人在 IController 上运行的实验流程。
 - **网络隔离**：`ISWClient` 与 ACP 回调均显式使用 `ProxyHandler({})` 绕过容器代理环境变量，且禁止 HTTP 重定向、限制响应体不超过 4 MiB、对远端错误信息做 `unicode_escape` 转义和 200 字符截断。
 
 ## ISW V16 协议映射与注意事项

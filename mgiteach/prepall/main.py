@@ -33,7 +33,8 @@ def main():
         return bundle
 
     handler = make_handler(active_bundle, "mgiteach-prepall", DRIVER_ID)
-    with ThreadingHTTPServer(("", port), handler) as server:
+    # Bind loopback only (matching qarmbot/armcafe): container uses network_mode: host and Agent Core is local.
+    with ThreadingHTTPServer(("127.0.0.1", port), handler) as server:
         def _shutdown(*_):
             if not stopping.acquire(blocking=False):
                 return

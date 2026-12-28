@@ -187,9 +187,12 @@ def _validate_timeouts(timeout: float, control_timeout: float | None = None) -> 
 def _acp_complete(action_id: str, status: str, result: dict, tool_name: str) -> None:
     """POST async action completion to Agent Core (README_dev § ACP)."""
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/") + "/api/acp/complete"
+    parsed = urlsplit(url)
     ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    # Only skip TLS cert verification for loopback Agent Core (self-signed cert without SAN).
+    if parsed.hostname in ("localhost", "127.0.0.1", "::1"):
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
     body = json.dumps(
         {
             "action_id": action_id,

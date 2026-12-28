@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
-from urllib.request import ProxyHandler, Request, urlopen
+from urllib.request import ProxyHandler, Request
 
 import yaml
 
