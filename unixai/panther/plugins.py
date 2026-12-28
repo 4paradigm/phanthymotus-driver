@@ -501,15 +501,18 @@ def build_plugins(config, namespace, device):
         else:
             from arm_gesture import (
                 ARM_GESTURE_ACTIONS,
+                ARM_GESTURE_ALLOWED_SIDES,
                 ARM_GESTURE_CYCLES_DEFAULT,
                 ARM_GESTURE_CYCLES_MAX,
                 ARM_GESTURE_CYCLES_MIN,
-                ARM_GESTURE_DEFAULT_HOLD_S,
+                ARM_GESTURE_DEFAULT_SIDE,
+                ARM_GESTURE_HOLD_DEFAULT_S,
                 ARM_GESTURE_HOLD_MAX_S,
                 ARM_GESTURE_HOLD_MIN_S,
                 ARM_GESTURE_SPEED_DEFAULT,
                 ARM_GESTURE_SPEED_RATIOS,
                 arm_gesture_completion_timeout_s,
+                arm_gesture_side_description,
                 arm_gesture_speeds_deg_s,
             )
             arm_cfg = enabled.get("arm_control", {})
@@ -524,130 +527,127 @@ def build_plugins(config, namespace, device):
                     arm_cfg, model_limits_rad=model_limits_rad or None
                 )
             except (ValueError, TypeError, RuntimeError) as exc:
-                # Fall back to safe static hints so a misconfigured arm_control
-                # block never prevents the rest of the bundle from registering;
-                # dispatch still validates config, bundled URDF, and live URDF.
+                # Skip arm_gesture rather than crashing the whole bundle or
+                # advertising gestures whose home/speed config cannot execute.
                 print(
-                    f"[arm_gesture] invalid arm_control config ({exc}); using fallback schema hints",
+                    f"[arm_gesture] invalid arm_control config ({exc}); skipping arm_gesture registration",
                     flush=True,
                 )
-                speeds = arm_gesture_speeds_deg_s({})
-                timeout_s = 120
-            speed_label = (
-                f"low=0.4x ({speeds['low']:g} deg/s), "
-                f"medium=0.7x ({speeds['medium']:g} deg/s)"
-            )
-            schema = _action_schema(
-                ["start", "info", "wave", "welcome", "raise", "handshake", "reset", "stop_move", "stop"],
-                {
-                    "side": {
-                        "type": "string",
-                        "enum": ["left", "right", "both"],
-                        "description": (
-                            "Arm side: left, right, or mirrored both "
-                            "(defaults: wave/raise/handshake=right [left/right only], "
-                            "welcome/reset=both [left/right/both])"
-                        ),
+            else:
+                speed_label = ", ".join(
+                    f"{tier}={ARM_GESTURE_SPEED_RATIOS[tier]:g}x ({speeds[tier]:g} deg/s)"
+                    for tier in ARM_GESTURE_SPEED_RATIOS
+                )
+                all_allowed_sides = [
+                    side
+                    for side in ("left", "right", "both")
+                    if any(side in sides for sides in ARM_GESTURE_ALLOWED_SIDES.values())
+                ]
+                schema = _action_schema(
+                    ["start", "info", "wave", "welcome", "raise", "handshake", "reset", "stop_move", "stop"],
+                    {
+                        "side": {
+                            "type": "string",
+                            "enum": all_allowed_sides,
+                            "description": arm_gesture_side_description(),
+                        },
+                        "cycles": {
+                            "type": "integer",
+                            "minimum": ARM_GESTURE_CYCLES_MIN,
+                            "maximum": ARM_GESTURE_CYCLES_MAX,
+                            "default": ARM_GESTURE_CYCLES_DEFAULT,
+                            "description": (
+                                f"[{ARM_GESTURE_CYCLES_MIN}, {ARM_GESTURE_CYCLES_MAX}] wave "
+                                f"repetitions (default {ARM_GESTURE_CYCLES_DEFAULT})"
+                            ),
+                        },
+                        "hold_s": {
+                            "type": "number",
+                            "minimum": ARM_GESTURE_HOLD_MIN_S,
+                            "maximum": ARM_GESTURE_HOLD_MAX_S,
+                            "default": ARM_GESTURE_HOLD_DEFAULT_S,
+                            "description": (
+                                f"[{ARM_GESTURE_HOLD_MIN_S:g}, {ARM_GESTURE_HOLD_MAX_S:g}] s "
+                                f"hold time at gesture peak (default {ARM_GESTURE_HOLD_DEFAULT_S:g} s)"
+                            ),
+                        },
+                        "speed": {
+                            "type": "string",
+                            "title": f"Speed ({speed_label}; default {ARM_GESTURE_SPEED_DEFAULT})",
+                            "enum": list(ARM_GESTURE_SPEED_RATIOS),
+                            "default": ARM_GESTURE_SPEED_DEFAULT,
+                            "description": f"{speed_label}; default {ARM_GESTURE_SPEED_DEFAULT}",
+                        },
                     },
-                    "cycles": {
-                        "type": "integer",
-                        "minimum": ARM_GESTURE_CYCLES_MIN,
-                        "maximum": ARM_GESTURE_CYCLES_MAX,
-                        "default": ARM_GESTURE_CYCLES_DEFAULT,
-                        "description": (
-                            f"[{ARM_GESTURE_CYCLES_MIN}, {ARM_GESTURE_CYCLES_MAX}] wave "
-                            f"repetitions (default {ARM_GESTURE_CYCLES_DEFAULT})"
-                        ),
+                    {
+                        "wave": {
+                            "params": ["side", "cycles", "speed"],
+                            "description": (
+                                f"Wave hello ({'/'.join(ARM_GESTURE_ALLOWED_SIDES['wave'])}) and return home "
+                                f"(defaults: side={ARM_GESTURE_DEFAULT_SIDE['wave']}, "
+                                f"cycles={ARM_GESTURE_CYCLES_DEFAULT}, speed={ARM_GESTURE_SPEED_DEFAULT})"
+                            ),
+                        },
+                        "welcome": {
+                            "params": ["side", "hold_s", "speed"],
+                            "description": (
+                                f"Open welcoming gesture ({'/'.join(ARM_GESTURE_ALLOWED_SIDES['welcome'])}), "
+                                f"hold, and return home (defaults: side={ARM_GESTURE_DEFAULT_SIDE['welcome']}, "
+                                f"hold_s={ARM_GESTURE_HOLD_DEFAULT_S:g} s, speed={ARM_GESTURE_SPEED_DEFAULT})"
+                            ),
+                        },
+                        "raise": {
+                            "params": ["side", "hold_s", "speed"],
+                            "description": (
+                                f"Raise arm high ({'/'.join(ARM_GESTURE_ALLOWED_SIDES['raise'])}), "
+                                f"hold, and return home (defaults: side={ARM_GESTURE_DEFAULT_SIDE['raise']}, "
+                                f"hold_s={ARM_GESTURE_HOLD_DEFAULT_S:g} s, speed={ARM_GESTURE_SPEED_DEFAULT})"
+                            ),
+                        },
+                        "handshake": {
+                            "params": ["side", "hold_s", "speed"],
+                            "description": (
+                                f"Extend arm forward ({'/'.join(ARM_GESTURE_ALLOWED_SIDES['handshake'])}), "
+                                f"hold, and return home (defaults: side={ARM_GESTURE_DEFAULT_SIDE['handshake']}, "
+                                f"hold_s={ARM_GESTURE_HOLD_DEFAULT_S:g} s, speed={ARM_GESTURE_SPEED_DEFAULT})"
+                            ),
+                        },
+                        "reset": {
+                            "params": ["side"],
+                            "description": (
+                                f"Return arm(s) ({'/'.join(ARM_GESTURE_ALLOWED_SIDES['reset'])}) "
+                                f"to configured home pose at low speed ({speeds['low']:g} deg/s; "
+                                f"default side={ARM_GESTURE_DEFAULT_SIDE['reset']})"
+                            ),
+                        },
+                        "stop_move": {
+                            "params": [],
+                            "description": "Stop and cancel the active arm gesture immediately",
+                        },
+                        "stop": {
+                            "params": [],
+                            "description": "Cancel the active arm gesture",
+                        },
+                        "start": {
+                            "params": [],
+                            "description": "Check arm controller and joint feedback readiness",
+                        },
+                        "info": {
+                            "params": [],
+                            "description": "Read arm controller, feedback, and active motion status",
+                        },
                     },
-                    "hold_s": {
-                        "type": "number",
-                        "minimum": ARM_GESTURE_HOLD_MIN_S,
-                        "maximum": ARM_GESTURE_HOLD_MAX_S,
-                        "default": ARM_GESTURE_DEFAULT_HOLD_S["welcome"],
-                        "description": (
-                            f"[{ARM_GESTURE_HOLD_MIN_S:g}, {ARM_GESTURE_HOLD_MAX_S:g}] s "
-                            f"hold time at gesture peak (default {ARM_GESTURE_DEFAULT_HOLD_S['welcome']:g} s)"
-                        ),
-                    },
-                    "speed": {
-                        "type": "string",
-                        "title": (
-                            f"Speed (low=0.4/{speeds['low']:g}, medium=0.7/{speeds['medium']:g} "
-                            f"deg/s; default {ARM_GESTURE_SPEED_DEFAULT})"
-                        ),
-                        "enum": list(ARM_GESTURE_SPEED_RATIOS),
-                        "default": ARM_GESTURE_SPEED_DEFAULT,
-                        "description": f"{speed_label}; default {ARM_GESTURE_SPEED_DEFAULT}",
-                    },
-                },
-                {
-                    "wave": {
-                        "params": ["side", "cycles", "speed"],
-                        "description": (
-                            f"Wave hello with left or right arm and return home "
-                            f"(defaults: side=right, cycles={ARM_GESTURE_CYCLES_DEFAULT}, "
-                            f"speed={ARM_GESTURE_SPEED_DEFAULT})"
-                        ),
-                    },
-                    "welcome": {
-                        "params": ["side", "hold_s", "speed"],
-                        "description": (
-                            f"Open welcoming gesture, hold, and return home "
-                            f"(defaults: side=both, hold_s={ARM_GESTURE_DEFAULT_HOLD_S['welcome']:g} s, "
-                            f"speed={ARM_GESTURE_SPEED_DEFAULT})"
-                        ),
-                    },
-                    "raise": {
-                        "params": ["side", "hold_s", "speed"],
-                        "description": (
-                            f"Raise left or right arm high, hold, and return home "
-                            f"(defaults: side=right, hold_s={ARM_GESTURE_DEFAULT_HOLD_S['raise']:g} s, "
-                            f"speed={ARM_GESTURE_SPEED_DEFAULT})"
-                        ),
-                    },
-                    "handshake": {
-                        "params": ["side", "hold_s", "speed"],
-                        "description": (
-                            f"Extend left or right arm forward for a handshake, hold, and return home "
-                            f"(defaults: side=right, hold_s={ARM_GESTURE_DEFAULT_HOLD_S['handshake']:g} s, "
-                            f"speed={ARM_GESTURE_SPEED_DEFAULT})"
-                        ),
-                    },
-                    "reset": {
-                        "params": ["side"],
-                        "description": (
-                            f"Return selected arm(s) to the configured home pose at low speed "
-                            f"(0.4x = {speeds['low']:g} deg/s; default side=both)"
-                        ),
-                    },
-                    "stop_move": {
-                        "params": [],
-                        "description": "Stop and cancel the active arm gesture immediately",
-                    },
-                    "stop": {
-                        "params": [],
-                        "description": "Cancel the active arm gesture",
-                    },
-                    "start": {
-                        "params": [],
-                        "description": "Check arm controller and joint feedback readiness",
-                    },
-                    "info": {
-                        "params": [],
-                        "description": "Read arm controller, feedback, and active motion status",
-                    },
-                },
-                ["arm_l", "arm_r"],
-                {"actions": list(ARM_GESTURE_ACTIONS), "timeout": timeout_s},
-                True,
-            )
-            plugins.append(ActuatorPlugin(
-                device,
-                "arm_gesture",
-                "Semantic dual-arm gestures (wave, welcome, raise, handshake, reset) with verified trajectory switching",
-                schema,
-                device.arm_gesture,
-            ))
+                    ["arm_l", "arm_r"],
+                    {"actions": list(ARM_GESTURE_ACTIONS), "timeout": timeout_s},
+                    True,
+                )
+                plugins.append(ActuatorPlugin(
+                    device,
+                    "arm_gesture",
+                    "Semantic dual-arm gestures (wave, welcome, raise, handshake, reset) with verified trajectory switching",
+                    schema,
+                    device.arm_gesture,
+                ))
     if on("teleop_control"):
         from device import _notify_completion
         from teleop_control import TeleopControlPlugin

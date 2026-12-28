@@ -17,29 +17,24 @@ from contracts import (
 
 ARM_GESTURE_ACTIONS = ("wave", "welcome", "raise", "handshake", "reset")
 
-# Speed tiers anchored to arm_control.max_speed_deg_s (30.0 deg/s in shipped
-# config.yaml): low=12 deg/s (default), medium=21 deg/s. Both tiers are
-# hardware-verified on Beijing 3F Panther Pro (VALIDATION.md, 2026-12-28);
-# full-ceiling 1.0x (30 deg/s) is intentionally omitted until verified.
+# Speed tier anchored to arm_control.max_speed_deg_s (30.0 deg/s in shipped
+# config.yaml): low=0.4x (12 deg/s), hardware-verified across all five presets
+# on Beijing 3F Panther Pro (VALIDATION.md, 2026-12-28). Faster tiers are
+# omitted until every preset is verified at those speeds.
 ARM_GESTURE_SPEED_RATIOS: dict[str, float] = {
     "low": 0.4,
-    "medium": 0.7,
 }
 ARM_GESTURE_SPEED_DEFAULT = "low"
 
-# Bounded repetitions and hold durations matching hardware-verified runs
-# (VALIDATION.md, 2026-12-28): cycles [1, 3], hold_s [0.5, 2.0] s.
+# Bounded repetitions and hold durations matching completed hardware-verified
+# runs (VALIDATION.md, 2026-12-28): cycles [1, 3], hold_s [0.5, 1.5] s.
 ARM_GESTURE_CYCLES_MIN = 1
 ARM_GESTURE_CYCLES_MAX = 3
 ARM_GESTURE_CYCLES_DEFAULT = 2
 
 ARM_GESTURE_HOLD_MIN_S = 0.5
-ARM_GESTURE_HOLD_MAX_S = 2.0
-ARM_GESTURE_DEFAULT_HOLD_S: dict[str, float] = {
-    "welcome": 1.5,
-    "raise": 1.5,
-    "handshake": 1.5,
-}
+ARM_GESTURE_HOLD_MAX_S = 1.5
+ARM_GESTURE_HOLD_DEFAULT_S = 1.5
 
 # Minimum trajectory duration for a non-zero gesture segment so short wrist
 # sweeps stay smooth without jerky acceleration. Conservative engineering value.
@@ -72,10 +67,10 @@ ARM_GESTURE_ALLOWED_SIDES: dict[str, tuple[str, ...]] = {
 #   (joint_la0..joint_la7) =
 #   (shoulder_rot, shoulder_abd/pitch, shoulder_raise/roll, elbow_rot,
 #    elbow_flex, wrist_1, wrist_2, wrist_3).
-# Every pose is designed to stay well inside resource/panther.urdf limits and
-# clear of the torso/head via an explicit preparation frame before and after
-# the peak gesture; right-arm targets are mirrored with ARM_MIRROR_SIGNS.
-# Candidate poses require low-speed clear-area calibration on Panther hardware.
+# Every pose stays inside resource/panther.urdf limits and clears the torso/head
+# via an explicit preparation frame before and after the peak gesture; right-arm
+# targets are mirrored with ARM_MIRROR_SIGNS. Verified at low speed (12 deg/s)
+# on Beijing 3F Panther Pro (10.100.129.74, VALIDATION.md, 2026-12-28).
 _LEFT_POSES_DEG: dict[str, tuple[float, ...]] = {
     "wave_prep": (0.0, -35.0, 22.0, 0.0, -55.0, 0.0, 0.0, 0.0),
     "wave_a": (0.0, -65.0, 38.0, 12.0, -95.0, 0.0, -20.0, 0.0),
@@ -99,7 +94,7 @@ class ArmGestureWaypoint:
 
 
 def arm_gesture_speeds_deg_s(arm_cfg: dict) -> dict[str, float]:
-    """Return ``{low, medium}`` arm gesture speeds in deg/s."""
+    """Return configured arm gesture speeds in deg/s (keyed by ARM_GESTURE_SPEED_RATIOS)."""
     max_speed = finite_number(
         (arm_cfg or {}).get("max_speed_deg_s", ARM_MAX_SPEED_DEG_S),
         "max_speed_deg_s",
@@ -145,6 +140,16 @@ def _home_rad_for_sides(arm_cfg: dict, sides: tuple[str, ...]) -> dict[str, list
     }
 
 
+def arm_gesture_side_description() -> str:
+    """Derive the schema side description directly from ARM_GESTURE_ALLOWED_SIDES."""
+    parts = [
+        f"{action}: default {ARM_GESTURE_DEFAULT_SIDE[action]} "
+        f"[{'/'.join(ARM_GESTURE_ALLOWED_SIDES[action])}]"
+        for action in ARM_GESTURE_ACTIONS
+    ]
+    return "Arm side per action (" + "; ".join(parts) + ")"
+
+
 def plan_arm_gesture(
     action: str,
     args: dict,
@@ -169,7 +174,8 @@ def plan_arm_gesture(
     else:
         speed_name = ARM_GESTURE_SPEED_DEFAULT if raw_speed is None else str(raw_speed)
         if speed_name not in ARM_GESTURE_SPEED_RATIOS:
-            raise ValueError("speed must be low or medium")
+            allowed_speeds = ", ".join(ARM_GESTURE_SPEED_RATIOS)
+            raise ValueError(f"speed must be one of: {allowed_speeds}")
 
     home_targets = _home_rad_for_sides(arm_cfg, sides)
     meta: dict = {"side": side, "sides": list(sides), "speed": speed_name}
@@ -201,7 +207,7 @@ def plan_arm_gesture(
 
     raw_hold = args.get("hold_s")
     hold_s = float_in_range(
-        ARM_GESTURE_DEFAULT_HOLD_S[action] if raw_hold is None else raw_hold,
+        ARM_GESTURE_HOLD_DEFAULT_S if raw_hold is None else raw_hold,
         "hold_s",
         ARM_GESTURE_HOLD_MIN_S,
         ARM_GESTURE_HOLD_MAX_S,

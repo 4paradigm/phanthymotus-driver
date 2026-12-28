@@ -449,17 +449,18 @@ lifecycle `stop`) on top of `arm_control`'s verified controller-switching and
 intersection of the bundled vendor URDF (`resource/panther.urdf`) and live
 `/robot_description` limits before controller switching begins, right-arm poses
 are mirrored from left-arm definitions with `ARM_MIRROR_SIGNS`, and segment
-average joint speed stays within `arm_control.max_speed_deg_s` (`30 deg/s`;
-`low=0.4x / 12 deg/s` default, `medium=0.7x / 21 deg/s`, matching
-`arm_control`'s single-point `FollowJointTrajectory` timing semantics, with
-`reset` always enforced `low`; single-arm gestures `wave`/`raise`/`handshake`
-accept `left`/`right`, while `welcome` and `reset` also support mirrored `both`;
-peak `hold_s` is bounded to `[0.5, 2.0] s`). It shares `device._arm_lock` and
-`device._arm_active` for bidirectional arbitration with `arm_control`,
-`teleop_control`, and `panther_teaching`, restores
-`dual_arm_forward_position_controller` on exit, and gates ACP completion behind
-`CompletionGate`/`AdmittedAction`. Scope boundary: preset semantic gestures
-only (no inverse-kinematics point moves, visual grasping, or base motion).
+average joint speed is bounded to the hardware-verified `low` tier
+(`0.4x` of `arm_control.max_speed_deg_s` = `12 deg/s`, matching `arm_control`'s
+single-point `FollowJointTrajectory` timing semantics; single-arm gestures
+`wave`/`raise`/`handshake` accept `left`/`right`, while `welcome` and `reset`
+also support mirrored `both`; peak `hold_s` is bounded to `[0.5, 1.5] s`). It
+shares `device._arm_lock` and `device._arm_active` for bidirectional arbitration
+with `arm_control`, `teleop_control`, and `panther_teaching`, scopes its own
+`stop_move`/`stop` to in-flight `arm_gesture` motions so it cannot cancel an
+active `arm_control` move, restores `dual_arm_forward_position_controller` on
+exit, and gates ACP completion behind `CompletionGate`/`AdmittedAction`. Scope
+boundary: preset semantic gestures only (no inverse-kinematics point moves,
+visual grasping, or base motion).
 
 `head_gesture` builds semantic 2-DOF head gestures (`nod`, `shake`, `scan`, and
 `reset`, with `reset` enforced low-speed only) on top of the same verified head

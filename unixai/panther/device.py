@@ -68,7 +68,8 @@ from spatial_inputs import odom_pose, stamp_ns
 
 
 MODEL_PATH = Path(__file__).with_name("resource") / "panther.urdf"
-HEAD_GESTURE_RESPONSE_BARRIER_S = 5.0
+GESTURE_RESPONSE_BARRIER_S = 5.0
+HEAD_GESTURE_RESPONSE_BARRIER_S = GESTURE_RESPONSE_BARRIER_S
 # Deliberate trade-off over a tighter ~2.2 s bound: _poll_controllers runs on a
 # 1.0 s timer and skips ticks when a prior future is still in flight or errors,
 # so one slow list_controllers round trip plus a skipped tick eats ~2 s.
@@ -1696,7 +1697,9 @@ class PantherDevice:
         if action in ("start", "info"):
             return self._arm_info("arm_gesture")
         if action in ("stop", "stop_move"):
-            result = self._stop_arm("cancelled_by_request", wait_s=10.0)
+            result = self._stop_arm(
+                "cancelled_by_request", wait_s=10.0, only_card="arm_gesture"
+            )
             if result.get("stopped"):
                 result["note"] = "arm stopped in place; call reset to return arms to home"
             return result
@@ -1879,25 +1882,27 @@ class PantherDevice:
             with self._arm_lock:
                 if self._arm_active is active:
                     self._arm_active = None
-            if not self._arm_gesture_gate.wait(action_id, HEAD_GESTURE_RESPONSE_BARRIER_S):
+            if not self._arm_gesture_gate.wait(action_id, GESTURE_RESPONSE_BARRIER_S):
                 print(
                     f"[completion] arm_gesture action_id={action_id} "
-                    f"response barrier timed out after {HEAD_GESTURE_RESPONSE_BARRIER_S}s; "
+                    f"response barrier timed out after {GESTURE_RESPONSE_BARRIER_S}s; "
                     "sending completion anyway",
                     flush=True,
                 )
             _notify_completion(action_id, status, result, "arm_gesture")
 
-    def _stop_arm(self, reason: str, wait_s: float) -> dict:
+    def _stop_arm(self, reason: str, wait_s: float, *, only_card: str | None = None) -> dict:
         with self._arm_lock:
             active = self._arm_active
             if not active:
+                return {"state": "idle", "stopped": False}
+            card_label = active.get("card", "arm_control")
+            if only_card is not None and card_label != only_card:
                 return {"state": "idle", "stopped": False}
             active["stop"].set()
             handles = list(active["handles"].values())
             thread = active.get("thread")
             action_id = active["action_id"]
-            card_label = active.get("card", "arm_control")
         for handle in handles:
             try:
                 handle.cancel_goal_async()

@@ -374,11 +374,7 @@ class PantherArmGestureSchemaAndPlanningTest(unittest.TestCase):
                     FakeDevice(),
                 )
                 names = {p.name for p in built}
-                self.assertEqual(names, {"arm_control", "arm_gesture"})
-                gesture = next(p for p in built if p.name == "arm_gesture")
-                tool = gesture.get_tool()
-                self.assertEqual(tool["inputSchema"]["x-completion"]["timeout"], 120)
-                self.assertEqual(tool["inputSchema"]["properties"]["speed"]["enum"], ["low", "medium"])
+                self.assertEqual(names, {"arm_control"})
 
     def test_all_preset_gestures_validate_against_bundled_panther_urdf_and_mirror(self):
         arm_cfg = _real_config()["plugins"]["arm_control"]
@@ -423,7 +419,7 @@ class PantherArmGestureSchemaAndPlanningTest(unittest.TestCase):
     def test_validation_rejects_invalid_arguments_and_forces_reset_low_speed(self):
         arm_cfg = _real_config()["plugins"]["arm_control"]
 
-        _, reset_meta = arm_gesture.plan_arm_gesture("reset", {"speed": "medium"}, arm_cfg)
+        _, reset_meta = arm_gesture.plan_arm_gesture("reset", {"speed": "low"}, arm_cfg)
         self.assertEqual(reset_meta["speed"], "low")
         self.assertEqual(reset_meta["side"], "both")
 
@@ -433,6 +429,8 @@ class PantherArmGestureSchemaAndPlanningTest(unittest.TestCase):
             arm_gesture.plan_arm_gesture("wave", {"side": "both"}, arm_cfg)
         with self.assertRaises(ValueError):
             arm_gesture.plan_arm_gesture("raise", {"side": "both"}, arm_cfg)
+        with self.assertRaises(ValueError):
+            arm_gesture.plan_arm_gesture("wave", {"speed": "medium"}, arm_cfg)
         with self.assertRaises(ValueError):
             arm_gesture.plan_arm_gesture("wave", {"speed": "high"}, arm_cfg)
         with self.assertRaises(ValueError):
@@ -444,7 +442,7 @@ class PantherArmGestureSchemaAndPlanningTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             arm_gesture.plan_arm_gesture("welcome", {"hold_s": 0.1}, arm_cfg)
         with self.assertRaises(ValueError):
-            arm_gesture.plan_arm_gesture("raise", {"hold_s": 2.5}, arm_cfg)
+            arm_gesture.plan_arm_gesture("raise", {"hold_s": 2.0}, arm_cfg)
         with self.assertRaises(ValueError):
             arm_gesture.plan_arm_gesture("raise", {"hold_s": float("nan")}, arm_cfg)
         with self.assertRaises(ValueError):
@@ -486,7 +484,7 @@ class PantherArmGestureExecutionTest(unittest.TestCase):
             patch.dict(sys.modules, _fake_ros_trajectory_modules()),
             patch.object(device_module, "_notify_completion", side_effect=_capture),
         ):
-            reply = device.arm_gesture({"action": "wave", "side": "right", "cycles": 2, "speed": "medium"})
+            reply = device.arm_gesture({"action": "wave", "side": "right", "cycles": 2, "speed": "low"})
             self.assertEqual(reply["state"], "queued")
             self.assertIsInstance(reply["action_id"], AdmittedAction)
             self.assertEqual(reply["side"], "right")
@@ -586,7 +584,7 @@ class PantherArmGestureExecutionTest(unittest.TestCase):
             patch.dict(sys.modules, _fake_ros_trajectory_modules()),
             patch.object(device_module, "_notify_completion", side_effect=_capture),
         ):
-            reply = device.arm_gesture({"action": "handshake", "side": "right", "hold_s": 2.0, "speed": "low"})
+            reply = device.arm_gesture({"action": "handshake", "side": "right", "hold_s": 1.5, "speed": "low"})
             device.arm_gesture_response_sent(reply["action_id"])
             time.sleep(0.08)
             # Expire /joint_states while the worker is holding at gesture peak.
@@ -613,7 +611,7 @@ class PantherArmGestureExecutionTest(unittest.TestCase):
             patch.dict(sys.modules, _fake_ros_trajectory_modules()),
             patch.object(device_module, "_notify_completion", side_effect=_capture),
         ):
-            reply = device.arm_gesture({"action": "welcome", "side": "both", "hold_s": 0.5, "speed": "medium"})
+            reply = device.arm_gesture({"action": "welcome", "side": "both", "hold_s": 0.5, "speed": "low"})
             device.arm_gesture_response_sent(reply["action_id"])
             self.assertTrue(done.wait(timeout=3.0))
 
@@ -688,6 +686,52 @@ class PantherArmGestureExecutionTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "teleop_control is active"):
             device.arm_gesture({"action": "wave"})
 
+    def test_arm_gesture_stop_does_not_cancel_active_arm_control_motion(self):
+        block = threading.Event()
+        handles: list[_FakeGoalHandle] = []
+
+        def _make_handle(_side, _seq):
+            h = _FakeGoalHandle(block_event=block)
+            handles.append(h)
+            return h
+
+        device, _, _, _ = _make_device(
+            current_left_deg=[0.0, -30.0, 15.0, 0.0, -40.0, 0.0, 0.0, 0.0],
+            handle_factory=_make_handle,
+        )
+        completions: list[tuple] = []
+        done = threading.Event()
+
+        def _capture(action_id, status, result, card):
+            completions.append((action_id, status, result, card))
+            done.set()
+
+        with (
+            patch.dict(sys.modules, _fake_ros_trajectory_modules()),
+            patch.object(device_module, "_notify_completion", side_effect=_capture),
+        ):
+            device.arm({"action": "home", "side": "left"})
+            deadline = time.monotonic() + 2.0
+            while not handles and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(handles)
+            self.assertTrue(handles[0].result_started.wait(timeout=2.0))
+
+            # arm_gesture.stop_move must leave arm_control's active goal untouched.
+            res = device.arm_gesture({"action": "stop_move"})
+            self.assertFalse(res["stopped"])
+            self.assertEqual(res["state"], "idle")
+            self.assertFalse(handles[0].cancelled)
+            self.assertIsNotNone(device._arm_active)
+
+            # Releasing arm_control's goal allows it to finish normally as completed.
+            block.set()
+            self.assertTrue(done.wait(timeout=2.0))
+
+        self.assertEqual(completions[0][3], "arm_control")
+        self.assertEqual(completions[0][1], "completed")
+        self.assertTrue(completions[0][2]["controllers_restored"])
+
     def test_stop_during_hold_cancels_promptly(self):
         device, _, _, _ = _make_device()
         completions: list[tuple] = []
@@ -701,7 +745,7 @@ class PantherArmGestureExecutionTest(unittest.TestCase):
             patch.dict(sys.modules, _fake_ros_trajectory_modules()),
             patch.object(device_module, "_notify_completion", side_effect=_capture),
         ):
-            reply = device.arm_gesture({"action": "handshake", "side": "right", "hold_s": 2.0, "speed": "medium"})
+            reply = device.arm_gesture({"action": "handshake", "side": "right", "hold_s": 1.5, "speed": "low"})
             device.arm_gesture_response_sent(reply["action_id"])
             time.sleep(0.12)
             t0 = time.monotonic()
