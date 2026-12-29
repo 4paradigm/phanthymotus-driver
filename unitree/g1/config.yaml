@@ -48,7 +48,7 @@ plugins:
   arm_servo:
     enabled: true
     model: g1_23  # g1_23 (5+5) or g1_29 (7+7)
-    dry_run: true  # Canvas: pause, configure and confirm live takeover, then resume.
+    dry_run: true  # Canvas gear: enable_motion=true takes over both arms for this session.
   arm:
     enabled: true
   # 转腰控制（与 servo 不同）：servo 收模型的连续关节流，start 之后每一帧都能动关节，

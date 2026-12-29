@@ -416,17 +416,15 @@ def test_skeleton_preserves_names_order_and_unmapped_slots():
 def test_gear_is_manual_and_start_ignores_saved_live_settings():
     card, _ = setup_card()
     tool = card.get_tool()
-    assert tool["configSchema"]["properties"]["dry_run"]["default"] is True
-    assert tool["configSchema"]["properties"]["confirm"]["default"] is False
+    fields = tool["configSchema"]["properties"]
+    assert list(fields) == ["enable_motion"] and fields["enable_motion"]["default"] is False
     assert "config" not in tool["inputSchema"]["x-action-params"]
     assert "config" in tool["inputSchema"]["properties"]["action"]["enum"]
     with patch.object(servo, "ArmSdkChannel") as sdk:
-        live = dict(dry_run=False, confirm=True)
+        live = dict(enable_motion=True)
         assert card.dispatch("config", live)["state"] == "error"
         assert card.dispatch("start", dict(input_topic="/ik", **live))["dry_run"]
-        assert card.dispatch("config", live)["state"] == "error"
-        card.dispatch("pause", {})
-        for args in ({"dry_run": False}, dict(dry_run=False, confirm=1),
+        for args in ({"dry_run": False}, dict(enable_motion=1),
                      dict(dry_run="false", confirm=True)):
             assert card.dispatch("config", args)["state"] == "error"
         sdk.assert_not_called()
@@ -443,45 +441,45 @@ def test_gear_switch_ownership_slew_and_revert(monkeypatch):
     sdk.publish_servo_position.side_effect = write
     monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
     monkeypatch.setattr(servo.time, "sleep", lambda _: None)
-    live = dict(dry_run=False, confirm=True)
+    live = dict(enable_motion=True)
     start(card)
     old = card.generation
-    card.dispatch("pause", {})
     peer.occupies_arms.return_value = True
     assert "error" in guard.dispatch(card, "config", live)
     sdk.open.assert_not_called()
     peer.occupies_arms.return_value = False
     motors[15].q = .2
     result = guard.dispatch(card, "config", live)
-    assert result["state"] == "paused" and result["owns_arms"] and not result["dry_run"]
+    assert result["state"] == "running" and result["owns_arms"] and not result["dry_run"]
     assert guard.busy() and sdk.weight == 1.
-    assert guard.dispatch(card, "resume", {})["state"] == "running"
     card.receive(command(card), old)
     assert card.frames == 0
-    card.receive(command(card), card.generation)
+    card.receive(command(card, obs_stamp_ms=card.live_floor), card.generation)
+    assert card.frames == 0
+    stamp = card.live_floor + 1
+    card.receive(command(card, stamp_ms=stamp, obs_stamp_ms=stamp), card.generation)
     assert card.last[0] == pytest.approx(.19)
-    result = guard.dispatch(card, "config", {"dry_run": True})
-    assert result["dry_run"] and result["state"] == "paused" and not guard.busy()
+    result = guard.dispatch(card, "config", {"enable_motion": False})
+    assert result["dry_run"] and result["state"] == "running" and not guard.busy()
     assert sdk.weight == 0.
-    assert guard.dispatch(card, "resume", {})["state"] == "running"
-    card.dispatch("pause", {})
+    assert guard.dispatch(card, "config", live)["state"] == "error"
+    card.last_input_ns -= 300_000_000
     guard.dispatch(card, "config", live)
     assert card.occupies_arms()
     assert card.dispatch("stop", {})["dry_run"]
     assert start(card)["dry_run"]
 
 
-def test_gear_rejects_801_and_recovers_paused_dry():
+def test_gear_rejects_801_and_restores_running_dry():
     card, _ = setup_card()
     start(card)
-    card.dispatch("pause", {})
     card.get_fsm = lambda: dict(fsm_id=801, ts=time.time())
     with patch.object(servo, "ArmSdkChannel") as sdk:
-        result = card.dispatch("config", dict(dry_run=False, confirm=True))
+        result = card.dispatch("config", dict(enable_motion=True))
         assert result["state"] == "error" and "FSM" in result["message"]
         sdk.assert_not_called()
-    assert card.dry and card.paused and card.topic == "/ik"
-    assert card.dispatch("resume", {})["state"] == "running"
+    assert card.dry and not card.paused and card.topic == "/ik"
+    assert card.dispatch("info", {})["state"] == "running"
 
 
 def test_failed_switch_to_dry_retains_channel_until_stop_retry(monkeypatch):
@@ -490,11 +488,25 @@ def test_failed_switch_to_dry_retains_channel_until_stop_retry(monkeypatch):
     monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
     monkeypatch.setattr(servo.time, "sleep", lambda _: None)
     start(card)
-    card.dispatch("pause", {})
-    assert card.dispatch("config", dict(dry_run=False, confirm=True))["owns_arms"]
+    assert card.dispatch("config", dict(enable_motion=True))["owns_arms"]
     sdk.publish_servo_position.return_value = False
-    assert card.dispatch("config", dict(dry_run=True))["state"] == "error"
+    assert card.dispatch("config", dict(enable_motion=False))["state"] == "error"
     assert card.occupies_arms() and not card.dry
     assert card.dispatch("resume", {})["state"] == "error"
     sdk.publish_servo_position.return_value = True
     assert card.dispatch("stop", {})["dry_run"] and not card.occupies_arms()
+
+
+def test_enable_motion_never_clears_pause_or_fault():
+    card, motors = setup_card()
+    start(card)
+    with patch.object(servo, "ArmSdkChannel") as sdk:
+        card.dispatch("pause", {})
+        assert card.dispatch("config", {"enable_motion": True})["state"] == "error"
+        assert card.paused and card.dry
+        card.dispatch("resume", {})
+        motors[15].q = float("nan")
+        card.tick()
+        assert card.dispatch("config", {"enable_motion": True})["state"] == "error"
+        assert card.paused and card.dry
+        sdk.assert_not_called()

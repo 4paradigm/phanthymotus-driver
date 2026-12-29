@@ -45,7 +45,7 @@ class ArmOwnership:
     def dispatch(self, plugin, action, args):
         if plugin is self.card:
             claiming = (action in ("start", "resume")
-                        or (action == "config" and args.get("dry_run") is False))
+                        or (action == "config" and args.get("enable_motion") is True))
         elif any(plugin is peer for peer in self.peers):
             claiming = action in ("start", "resume", "execute", "release", "finish")
         else:
@@ -123,6 +123,8 @@ class G1ArmServo:
         self.topic = self.error = ""
         self.frames = self.generation = 0
         self.observation_floor = 0
+        self.last_input_ns = None
+        self.live_floor = None
         self.watchdog_state = None
         self.paused = self.releasing = False
         self.last = None
@@ -139,10 +141,9 @@ class G1ArmServo:
             # Persistent gear settings are never accepted as start parameters.
             # Keep config out of the functions expanded for decision_core.
             "configSchema": {"type": "object", "properties": {
-                "dry_run": {"type": "boolean", "default": True,
-                            "description": "空跑。先暂停，再取消勾选并确认接管双臂。"},
-                "confirm": {"type": "boolean", "default": False,
-                            "description": "已确认现场安全、双臂控制权和急停，允许本次真机接管。"},
+                "enable_motion": {"type": "boolean", "default": False,
+                                  "title": "真机运动使能",
+                                  "description": "真机运动使能。Yes 保存后立即接管双臂，请先确认现场安全、急停可用且 IK 已停止。No 交权并空跑。"},
             }},
             "description": f"G1 {self.model} 双臂关节位置，先左后右，弧度。dry_run={self.dry}",
             "topic_in": [{"format": "control/joint", "desc": f"{len(self.ids)} joints, rad"}],
@@ -285,42 +286,56 @@ class G1ArmServo:
         self.releasing = False
 
     def _configure(self, args):
-        dry = args.get("dry_run", self.dry)
-        if type(dry) is not bool:
-            raise ValueError("dry_run must be boolean")
-        if dry == self.dry:
+        live = args.get("enable_motion")
+        if type(live) is not bool:
+            raise ValueError("set enable_motion to a boolean in the canvas gear")
+        if live == (not self.dry):
             return
         if not self.topic:
-            if not dry:
-                raise ValueError("start in dry run and pause before live takeover")
+            if live:
+                raise ValueError("start the project in dry run before enabling motion")
             self.dry = True
             return
-        if not dry:
-            if args.get("confirm") is not True or not self.paused or self.sink is not None:
-                raise ValueError("pause first and explicitly set confirm=true for live takeover")
+        if live:
             if self.get_fsm is None:
                 raise ValueError("live arm_servo requires loco FSM feedback")
+            if self.paused or self.interrupt.is_set():
+                raise ValueError("resolve pause or fault in dry run before enabling motion")
+            if (self.last_input_ns is not None and
+                    time.monotonic_ns() - self.last_input_ns < WATCHDOG_MS * 1_000_000):
+                raise ValueError("wait for the IK stream to stop before enabling motion")
 
+        # Fence callbacks from the old subscription and never reuse a simulated
+        # target as the physical ramp baseline. A failed release remains retryable.
         topic = self.topic
         self._release()
-        self.paused, self.dry = True, dry
+        self.paused, self.dry = True, not live
         self.frames = 0
         self.error = ""
-        if dry:
-            self.topic = topic
-            log.warning("arm_servo released to paused dry run")
-            return
+        self.live_floor = None
         try:
-            self.interrupt.clear()
             self.last = self._feedback()
-            self._takeover()
+            if live:
+                self._takeover()
+                self.live_floor = time.time_ns() // 1_000_000
+            if self.interrupt.is_set():
+                if live:
+                    raise RuntimeError("arm takeover interrupted")
+                self.topic = topic
+                return
+            self._listen(topic)
         except Exception:
-            # A failed handback must retain the channel for explicit stop retry.
             self._release()
             self.topic, self.paused, self.dry = topic, True, True
+            self.live_floor = None
+            if live and not self.interrupt.is_set():
+                try:
+                    self.last = self._feedback()
+                    self._listen(topic)
+                except Exception:
+                    log.exception("arm_servo could not restore dry run, remaining paused")
             raise
-        self.topic = topic
-        log.warning("arm_servo live takeover confirmed, paused until resume")
+        log.warning("arm_servo mode switched enable_motion=%s", live)
 
     def _takeover(self):
         self.channel = ArmSdkChannel(grippers=False, driven_arm_ids=self.ids,
@@ -354,6 +369,7 @@ class G1ArmServo:
                     self.interrupt.clear()
                     self.last = self._feedback()
                     self.frames = 0
+                    self.live_floor = self.last_input_ns = None
                     try:
                         if not self.dry:
                             self._takeover()
@@ -388,7 +404,7 @@ class G1ArmServo:
                 log.error("arm_servo %s failed: %s", action, exc)
                 return dict(state="error", message=self.error)
             state = "paused" if self.paused else self.watchdog_state or ("running" if self.topic else "idle")
-            return dict(state=state,
+            return dict(state=state, enable_motion=not self.dry,
                         input=self.topic, owns_arms=self.channel is not None, dry_run=self.dry, model=self.model, accepted_frames=self.frames,
                         control_interface=self.raw, last_error=self.error,
                         sink=self.sink.stats() if self.sink else None)
@@ -398,9 +414,15 @@ class G1ArmServo:
             if self.interrupt.is_set() or self.paused or generation != self.generation or self.sink is None:
                 return
             try:
+                self.last_input_ns = time.monotonic_ns()
                 self.sink.tick()
                 if not self.paused:
                     command = json.loads(data)
+                    if self.live_floor is not None and isinstance(command, dict):
+                        stamp = command.get("obs_stamp_ms")
+                        if type(stamp) not in (int, float) or stamp <= self.live_floor:
+                            self.error = "waiting for post-takeover observation"
+                            return
                     if self.watchdog_state == "stood_down" and isinstance(command, dict):
                         stamp = command.get("obs_stamp_ms")
                         if type(stamp) not in (int, float) or stamp <= self.observation_floor:
