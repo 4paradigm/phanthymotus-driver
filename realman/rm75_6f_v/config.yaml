@@ -5,8 +5,7 @@ arm_dof: 7
 arm_ip: ""
 tcp_port: 8080
 weigh:
-  # See WEIGH.md. The pick card supplies motion settings at the start of each job.
-  # scale: 1.0
+  # scale = uncalibrated reading / reference mass (see WEIGH.md)
   vision:
     enabled: false
     camera_serial: ""

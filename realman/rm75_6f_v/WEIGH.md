@@ -34,20 +34,10 @@
 
 Jetson 与 RM75-6F-V，按 VOP 标签选择目标，沿用 `vision_pick_and_drop` 的抓取设置。
 
-2026-12-29，13:10:48 以 10% 速度启动空爪任务 `weigh_50173924f4f54ee2a4147c1451c6bf16`，13:10:49 在 `move_to_observation` 阶段调用 `stopmotion`。
-
-13:10:50 任务已取消（`status=cancelled`、`valid=false`、`recovery_required=false`），卡片空闲，视觉订阅有效。缓停后间隔 0.55 秒读取两次关节角，最大差值为 0.008°。
-
-称重任务 `weigh_7dfbaa3c4b0b44cbbddf2b653e99c33e`（`target=orange`）耗时 48 秒，读数为 **68.2 克**。机械臂已回程，夹爪已合上。
-
-当前 `read` 成功状态示例
-
-```json
-{
-  "state": "completed", "status": "completed",
-  "ok": true, "valid": true, "returned": true, "gripper_closed": true
-}
-```
+| 实机测试 | `action_id` | 执行过程 | 结果 |
+|---|---|---|---|
+| 2026-12-29 目标称重 | `weigh_7dfbaa3c4b0b44cbbddf2b653e99c33e` | 14:04:34 执行 `weigh`（`target=orange`），17:05:22 完成，耗时 48 秒。14:06:06 调用 `read`。 | `status=completed`、`valid=true`，读数 **68.2 克**。机械臂已回程，夹爪已合上。 |
+| 2026-12-29 空爪中断 | `weigh_50173924f4f54ee2a4147c1451c6bf16` | 13:10:48 以 10% 速度启动，13:10:49 在 `move_to_observation` 阶段调用 `stopmotion`，13:10:50 取消完成。 | `status=cancelled`、`valid=false`、`recovery_required=false`。卡片空闲，视觉订阅有效。缓停后间隔 0.55 秒读取两次关节角，最大差值为 0.008°。 |
 
 自动化测试覆盖全零补偿读数、恢复锁下拒绝读数、确认空爪并核验静止后复位解锁，以及取消后清除重量。
 
@@ -57,13 +47,15 @@ Jetson 与 RM75-6F-V，按 VOP 标签选择目标，沿用 `vision_pick_and_drop
 
 SDK 以 `ctypes.c_float * 6` 返回六维力数据。所有驱动共用的 `common/vendor_runtime.py` 在 `jsonable` 中将 `ctypes.Array` 转为数值列表，保留各轴读数，无新增依赖。
 
-每次称重通过 `motion_config()` 读取抓取卡的运动配置快照。两张卡各自向 `pick_place.observation.make_observation()` 传入本次图像、检测结果、位姿和控制器地址。观察关节角、运行速度、X/Y 补偿、夹持力和抓取下降距离在抓取卡设置。称重放回使用本次闭爪前记录的位姿，普通搬运继续使用 `place_descent_mm`。任务中途修改只影响下次称重。
+称重卡齿轮可设置观察关节角、运行速度、X/Y 补偿、夹持力和抓取下降距离。未设置的项通过 `motion_config()` 沿用视觉抓取卡的配置。每次称重启动时固定本次参数，无参 `read` 的 `motion_config` 显示生效值。
+
+两张卡各自向 `pick_place.observation.make_observation()` 传入本次图像、检测结果、位姿和控制器地址。称重放回使用本次闭爪前记录的位姿，普通搬运继续使用 `place_descent_mm`。
 
 `weigh` 和 `vision_pick_and_drop` 保留最近收帧时间，连续 VOP 消息之间无需重新等待停稳。
 
 放回时，实测抓取位姿与规划位置的 XY 坐标可能有偏差。放回下探和松爪上抬前，机械臂须在起点 1 mm 内停稳，同时与目标竖直路径的 XY 偏差不得超过 2 mm。这里的 2 mm 是沿用抓取卡运动中横向偏差上限的工程估计。到位时 XY 偏差仍须在 1 mm 内。
 
-在抓取卡齿轮中设置「本卡片运行速度」。当前称重卡取该设置、工位上限 `safety.max_speed_percent` 和驱动上限 10% 中的最小值，观察、水平、升降和回程共用这一速度。工位上限默认为 10%。无参 `read` 返回实际采用的 `speed_percent`。
+观察、水平、升降和回程共用一个速度，上限取 `safety.max_speed_percent` 和 10% 中的较小值。工位上限为 1～100 的整数，默认 10%。
 
 在 `config.yaml` 的 `weigh.vision` 中按实测值配置以下项目，默认关闭。不得用示例位置或臆测开度代替现场验证。
 
@@ -77,6 +69,8 @@ SDK 以 `ctypes.c_float * 6` 返回六维力数据。所有驱动共用的 `comm
 ## 静置与复采
 
 `wait_s` 上限 30 秒是限制找物等待时间的工程估计。回程后最多检查 12 次空爪闭合反馈，相邻检查间隔 0.15 秒，按连续 4 次达标留出反馈波动余量。该上限也是工程估计，不重复发送闭爪指令。
+
+`weigh.scale` 为未校准读数除以标准重量。例如 100 克砝码读出 105 克，填 `1.05`，称重结果按读数除以该系数计算。未设置或填 `1.0` 时按未校准处理。
 
 `read(action_id)` 返回 `mass_g`、`calibrated`、`scale_source` 和 `warnings`。未校准时摘要用“约”并取整到克，数值字段保留原读数。
 

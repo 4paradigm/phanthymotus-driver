@@ -71,6 +71,10 @@ class WristScale:
     def valid_scale(value):
         return is_finite_number(value) and value > 0
 
+    @staticmethod
+    def is_calibrated(value):
+        return WristScale.valid_scale(value) and value != 1.0
+
     def __init__(self, client, config, *, clock=time.monotonic):
         self.client = client
         self._clock = clock
@@ -190,11 +194,12 @@ class WristScale:
             return error_result("below_resolution", "竖直力差无法与波动或零点漂移区分", **diagnostics)
         raw_g = abs(delta) * 1000 / G
         mass_g = raw_g / (self.scale or 1.0)
+        calibrated = self.is_calibrated(self.scale)
         return {**self.stats(reading), **diagnostics, "state": "completed", "valid": True,
                 "delta_z_n": round(delta, 5),
                 "mass_g": round(mass_g, 1), "mass_kg": round(mass_g / 1000, 4),
                 "tare_age_s": round(reading.timestamp - self.zero.timestamp, 2),
                 "raw_kg": round(raw_g / 1000, 4), "scale": self.scale or 1.0,
-                "calibrated": self.scale is not None,
-                "scale_source": "manual" if self.scale is not None else "default",
-                "warnings": [] if self.scale is not None else ["uncalibrated"]}
+                "calibrated": calibrated,
+                "scale_source": "manual" if calibrated else "default",
+                "warnings": [] if calibrated else ["uncalibrated"]}

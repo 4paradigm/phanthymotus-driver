@@ -1079,7 +1079,7 @@ class TransferTests(unittest.TestCase):
                 self.commands.clear()
                 disturbed, restored = [], []
                 def disturb(method, args):
-                    if self.plugin._active["stage"] == disturbed_stage and not disturbed:
+                    if self.plugin._active.stage == disturbed_stage and not disturbed:
                         disturbed.append((self.pose[:], self.now + 30, len(self.commands)))
                         self.pose[2 if disturbed_stage in ("pick_lift", "move_to_place") else 0] += .0015
                 def recover():

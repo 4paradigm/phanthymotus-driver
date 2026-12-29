@@ -560,7 +560,10 @@ def preflight_arm(client, *, require_enabled: bool = True) -> dict:
 
 def motion_speed_limit(safety) -> int:
     cap = 10
-    return min(int(safety.get("max_speed_percent", cap)), cap)
+    limit = safety.get("max_speed_percent", cap)
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("Invalid safety.max_speed_percent")
+    return min(limit, cap)
 
 
 def effective_joint_limits(client) -> list[tuple[float, float]]:

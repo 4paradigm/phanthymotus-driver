@@ -191,7 +191,7 @@ sys.exit(not result.wasSuccessful())
         config = {"ext_camera": {"enabled": False, "serial_number": "unrelated"},
                   "vision_capture": {"enabled": False, "output_dir": "/unrelated"}}
         card = PickPlacePlugin(RM75SDKClient({}).exclusive_client(), config)
-        self.assertIsInstance(card._inputs, ObservationInputs)
+        self.assertIsInstance(card.inputs, ObservationInputs)
         self.assertIsNone(card._observation)
         self.assertEqual(card.dispatch("config", {})["speed_percent"], 50)
 

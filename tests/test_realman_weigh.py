@@ -30,6 +30,16 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(result["mass_g"], 100)
         self.assertEqual(result["baseline_source"], "interpolated")
 
+    def test_scale_direction_and_identity(self):
+        for factor, grams, calibrated in ((1.0, 105, False), (1.05, 100, True)):
+            scale = WristScale(None, {"scale": factor})
+            scale.tare(window(2))
+            result = scale.measure(window(2 + .105 * G, 1))
+            self.assertEqual(result["mass_g"], grams)
+            self.assertEqual(result["calibrated"], calibrated)
+            self.assertEqual(result["scale_source"], "manual" if calibrated else "default")
+            self.assertEqual(result["warnings"], [] if calibrated else ["uncalibrated"])
+
     def test_pose(self):
         load = window(3, 1, 1.1)
         self.assertEqual(self.scale.measure(load, window(2, 2))["code"], "baseline_pose_mismatch")
@@ -86,7 +96,7 @@ class ScaleTests(unittest.TestCase):
 
 class CardTests(unittest.TestCase):
     def setUp(self):
-        self.card = weigh.WeighPlugin(Mock(), {}, None, {}, motion_config=Mock(), inputs=Mock())
+        self.card = weigh.WeighPlugin(Mock(), {}, None, {}, motion_config=Mock(return_value={}), inputs=Mock())
 
     def start_cycle(self):
         with patch.object(weigh, "Completion") as completion:
@@ -180,7 +190,7 @@ class CardTests(unittest.TestCase):
         settled.assert_called_once()
         self.assertEqual(reset["state"], "reset")
         self.assertFalse(self.card.arm.motion_lock.locked())
-        self.assertFalse(self.card._recovery)
+        self.assertFalse(self.card._motion_blocked)
 
     def test_cancel_after_measurement_clears_mass(self):
         cycle = self.start_cycle()
@@ -219,7 +229,25 @@ class CardTests(unittest.TestCase):
         self.assertEqual(schema["x-completion"]["actions"], ["weigh"])
         self.assertEqual(self.card.dispatch("weigh", {})["code"], "confirmation_required")
         self.assertEqual(self.card.dispatch("cancel", {})["code"], "unsupported_action")
-        self.assertEqual(self.card.dispatch("config", {})["code"], "unsupported_action")
+
+    def test_motion_config(self):
+        source = {"speed_percent": 50, "x_compensation_mm": 17}
+        self.card.motion_config.return_value = source
+        props = self.card.get_tool()["configSchema"]["properties"]
+        self.assertEqual(props["speed_percent"]["maximum"], 10)
+        self.assertEqual(props["speed_percent"]["default"], 10)
+        self.assertEqual(props["x_compensation_mm"]["default"], 17)
+        self.assertNotIn("place_descent_mm", props)
+        self.assertTrue(self.card.dispatch("config", {"speed_percent": 7, "pick_grip_force": 23})["ok"])
+        for invalid in ({"speed_percent": 11}, {"pick_grip_force": 3.9}, {"place_descent_mm": 20},
+                        {"observation_joints_deg": "0,0"}, {"x_compensation_mm": 8, "pick_descent_mm": 0}):
+            self.assertEqual(self.card.dispatch("config", invalid)["code"], "INVALID_CONFIG")
+        self.assertEqual(source["speed_percent"], 50)
+        source["x_compensation_mm"] = 18
+        config = self.card.dispatch("read", {})["motion_config"]
+        self.assertEqual(config["speed_percent"], 7)
+        self.assertEqual(config["x_compensation_mm"], 18)
+        self.assertEqual(config["pick_grip_force"], 23)
 
     def test_calibration_status_matches_scale_validation(self):
         self.card.motion_config.return_value = {"speed_percent": 10}
@@ -231,6 +259,8 @@ class CardTests(unittest.TestCase):
                 self.assertFalse(self.card.dispatch("info", {})["calibrated"])
                 with self.assertRaises(ValueError):
                     WristScale(None, self.card.settings)
+        self.card.settings["scale"] = 1.0
+        self.assertFalse(self.card.dispatch("read", {})["calibrated"])
         self.card.settings["scale"] = 1.05
         self.assertTrue(self.card.dispatch("read", {})["calibrated"])
         self.assertEqual(WristScale(None, self.card.settings).scale, 1.05)
@@ -267,11 +297,14 @@ class CardTests(unittest.TestCase):
     @patch.object(weigh.threading, "Thread", Mock())
     def test_motion_deadline_and_speed_at_start(self):
         self.configure_station()
+        self.assertTrue(self.card.dispatch("config", {"pick_grip_force": 25})["ok"])
         for safety, expected in [({}, 300), ({"max_motion_seconds": 120}, 120)]:
             with self.subTest(safety=safety), patch.dict(self.card.safety, safety):
                 reply = self.card.dispatch("weigh", {"confirm_motion": True, "target": "pear"})
                 self.assertEqual(reply["state"], "running")
                 self.assertEqual(self.card._active.config["speed_percent"], 10)
+                self.assertEqual(self.card._active.config["pick_grip_force"], 25)
+                self.assertEqual(self.card.dispatch("config", {"speed_percent": 7})["code"], "ACTION_IN_PROGRESS")
                 self.assertEqual(self.card._active.motion_seconds, expected)
                 schema = self.card.get_tool()["inputSchema"]
                 self.assertEqual(schema["x-completion"]["timeout"], expected + 30)
@@ -464,13 +497,14 @@ class CardTests(unittest.TestCase):
             motion.return_value.settled.side_effect = None
             reply = self.card.dispatch("reset", args)
             self.assertEqual(reply["state"], "reset")
-            self.assertFalse(self.card._recovery)
+            self.assertFalse(self.card._motion_blocked)
             self.assertFalse(lock.locked())
 
     def test_invalid_speed_returns_error(self):
-        self.card.safety["max_speed_percent"] = 101
-        for action in ("read", "info"):
-            self.assertEqual(self.card.dispatch(action, {})["code"], "preflight_failed")
+        for limit in (101, 3.9, True):
+            self.card.safety["max_speed_percent"] = limit
+            for action in ("read", "info"):
+                self.assertEqual(self.card.dispatch(action, {})["code"], "preflight_failed")
 
     def test_weigh_rejects_undeclared_side(self):
         reply = self.card.dispatch("weigh", {"target": "pear", "confirm_motion": True, "side": "right"})
@@ -526,7 +560,7 @@ class CardTests(unittest.TestCase):
     def test_recovery_blocks_completed_read(self):
         result = dict(object="orange", mass_g=70, ok=True, valid=True, returned=True, gripper_closed=True)
         self.card._last_job = dict(action_id="current", status="completed", result=result)
-        self.card._recovery = True
+        self.card._motion_blocked = True
         reply = self.card.dispatch("read", {"action_id": "current"})
         self.assertTrue(reply["recovery_required"])
         self.assertFalse(reply["valid"])

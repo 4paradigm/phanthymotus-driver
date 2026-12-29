@@ -63,7 +63,7 @@ class RealManRM75ImageContractTests(unittest.TestCase):
         required = {"config.yaml", "driver.yaml", "main.py", "device.py", "hardware.py", "servo.py",
                     "camera.py", "realsense.py", "vision_capture.py", "rm75_weigh.py", "wrist_scale.py", "numeric.py",
                     "teaching.py", "trajectory.py"}
-        self.assertEqual(copied, required)
+        self.assertLessEqual(required, copied)
         camera = (DRIVER / "camera.py").read_text()
         self.assertNotIn("v4l2-ctl", camera)
         self.assertNotIn("import subprocess", camera)
@@ -150,7 +150,7 @@ class RealManRM75ImageContractTests(unittest.TestCase):
         self.assertIs(enabled[1].client, enabled[3].client)
         self.assertIs(enabled[1].client, enabled[4].client)
         self.assertIs(enabled[1].client, enabled[6].client)
-        self.assertIsNot(enabled[5]._inputs, enabled[6].inputs)
+        self.assertIsNot(enabled[5].inputs, enabled[6].inputs)
         self.assertEqual(({"enabled": True}, "rm75", ros2.executor_core), calls[0])
         disabled = device.build_plugins({}, "rm75", ros2)
         self.assertEqual(

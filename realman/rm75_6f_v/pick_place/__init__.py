@@ -2,7 +2,6 @@
 
 import copy
 import math
-import threading
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
@@ -12,6 +11,7 @@ from .inputs import ObservationInputs
 from .geometry import displacement, positions, rotation_degrees
 from .transfer import Transfer
 from .completion import Completion
+from .runner import MotionJob, MotionRunner
 from hardware import JOINT_LIMITS_DEG
 
 
@@ -85,27 +85,21 @@ def validate_config(config, properties):
             config[name] = int(value)
 
 
-class PickPlacePlugin:
+class PickPlacePlugin(MotionRunner):
     PREFIX = "vision_pick_and_drop"
 
     def __init__(self, client, config, namespace="rm75", ros2=None, inputs=None):
         self.client = client
         self._ros2 = ros2
-        self._inputs = inputs if inputs is not None else ObservationInputs(ros2)
+        super().__init__(client, inputs if inputs is not None else ObservationInputs(ros2))
         self._config_properties = copy.deepcopy(CONFIG_PROPERTIES)
         self._config = {name: prop["default"] for name, prop in self._config_properties.items()}
         validate_config(self._config, self._config_properties)
-        self._config_lock = threading.RLock()
-        self._active = None
-        self._starting = None
-        self._stopping = False
-        self._last_result = None
         self._observation = None
-        self._motion_blocked = False
 
     def motion_config(self):
         """Return one consistent copy of the shared motion settings for a new job."""
-        with self._config_lock:
+        with self._lock:
             return {key: self._config[key] for key in (
                 "observation_joints_deg", "speed_percent", "x_compensation_mm",
                 "y_compensation_mm", "pick_grip_force", "pick_descent_mm", "place_descent_mm",
@@ -199,84 +193,36 @@ class PickPlacePlugin:
             "对短暂反馈波动先等待并核验，再继续剩余步骤；真实故障或取消会停止。"
             "失败时检查 transfer_completed、holding_object_possible、release_completed、recovery_required，"
             "持物或停稳状态待处理时不要从头重复搬运。卡片不自动判断实际搬运效果，由调用方根据新观察决定后续操作。"),
-                          schema, topic_in=self._inputs.topics())
+                          schema, topic_in=self.inputs.topics())
         definition["configSchema"] = {
             "type": "object", "properties": copy.deepcopy(self._config_properties), "additionalProperties": False,
         }
         return [definition]
 
-    def start(self, args=None):
-        # Reserve activation without holding the action lock during ROS setup.
-        with self._config_lock:
-            if self._active is not None or self._starting is not None or self._stopping:
-                return {"state": "error", "message": "Card is busy; wait before rebinding inputs"}
-            cancel = threading.Event()
-            self._starting = cancel
-            before = self._inputs.identity()
-        try:
-            self._inputs.start(args, cancel=cancel)
-        except Exception as exc:
-            return {"state": "idle"} if cancel.is_set() else {"state": "error", "message": str(exc)}
-        finally:
-            with self._config_lock:
-                if before != self._inputs.identity():
-                    self._observation = None
-                self._starting = None
-        return {"state": "idle"} if cancel.is_set() else self.dispatch("info", {})
+    def _invalidate_snapshot(self):
+        self._observation = None
 
-    def stop(self):
-        with self._config_lock:
-            if self._stopping:
-                return {"state": "stopping"}
-            self._stopping = True
-            if self._starting is not None:
-                self._starting.set()
-            self._observation = None
-        try:
-            self._cancel()
-            with self._config_lock:
-                active = self._active
-            if active is not None:
-                active["done"].wait()
-            with self._config_lock:
-                if self._active is not None:
-                    return {"state": "stopping"}
-            self._inputs.stop()
-            return {"state": "error" if self._motion_blocked else "idle",
-                    "motion_blocked": self._motion_blocked}
-        finally:
-            with self._config_lock:
-                self._stopping = False
+    def _idle_reply(self):
+        return {"state": "error" if self._motion_blocked else "idle",
+                "motion_blocked": self._motion_blocked}
 
     def _cancel(self):
-        with self._config_lock:
-            active = self._active
+        with self._lock:
+            active = self._interrupt_locked()
             if active is None:
-                return {"state": "error" if self._motion_blocked else "idle",
-                        "motion_blocked": self._motion_blocked}
-            if active.get("finished"):
-                return {"state": "completed"}
-            active["cancel"].set()
-            self._observation = None
-            # Same lock as submission: cancellation cannot be followed by another command.
-            if active["motion_sent"]:
-                try:
-                    active["stop_requested"] = True
-                    self.client.command("rm_set_arm_slow_stop")
-                except Exception as exc:
-                    active["stop_error"] = str(exc)
-            return {"state": "stopping"}
+                return self._idle_reply()
+            return {"state": "completed" if active.finished else "stopping"}
 
     def _invalidate_changed_source(self):
         if (self._observation is not None
-                and self._observation["result"].get("input_identity") != self._inputs.identity()):
+                and self._observation["result"].get("input_identity") != self.inputs.identity()):
             self._observation = None
 
     def _execute(self, action, args):
         if args.get("confirm_motion") is not True:
             return {"state": "error", "code": "CONFIRMATION_REQUIRED",
                     "message": "confirm_motion must be true for every movement request"}
-        with self._config_lock:
+        with self._lock:
             if self._starting is not None or self._stopping:
                 return {"state": "error", "message": "Card inputs are starting or stopping"}
             if not self.client.connected:
@@ -290,183 +236,139 @@ class PickPlacePlugin:
                 return {"state": "error", "code": "OBSERVATION_REQUIRED", "observation_required": True,
                         "message": "Run observe and obtain new detections before transferring. "
                                    "No usable photograph is available; each photograph permits only one transfer."}
-            if self._active is not None or not self.client.motion_lock.acquire(blocking=False):
+            if self._active is not None:
                 return {"state": "error", "message": "Another device action is active"}
             try:
-                active = {"config": dict(self._config), "cancel": threading.Event(),
-                          "done": threading.Event(), "motion_sent": False,
-                          "action_id": f"vision_pick_and_drop_{action}_{uuid4().hex}", "action": action}
+                active = MotionJob(f"{self.PREFIX}_{action}", dict(self._config),
+                                   Completion(args.get("_tool_name", self.PREFIX)))
+                active.action = action
                 if action != "observe":
-                    active["rotation_deg"] = rotation_degrees(args)
+                    active.rotation_deg = rotation_degrees(args)
+                    active.displacement_mm = None
                     if action == "grab_by":
-                        active["positions"] = positions(args, ("start_point_x", "start_point_y"))
-                        active["displacement_mm"] = displacement(args, active["rotation_deg"])
+                        active.positions = positions(args, ("start_point_x", "start_point_y"))
+                        active.displacement_mm = displacement(args, active.rotation_deg)
                     else:
-                        active["positions"] = positions(args)
-                    active["observation"] = dict(self._observation)
-                active["completion"] = Completion(args.get("_tool_name", self.PREFIX))
-                self._active = active
-                threading.Thread(target=self._run_action, args=(active,),
-                                 name=active["action_id"], daemon=True).start()
+                        active.positions = positions(args)
+                    active.observation = dict(self._observation)
+                    active.transfer = active.transfer_result = None
+                    active.return_completed = False
+                if not self._launch_locked(active):
+                    return {"state": "error", "message": "Another device action is active"}
                 if action == "observe":
                     self._observation = None
             except Exception as exc:
-                self._active = None
-                self.client.motion_lock.release()
                 return {"state": "error", "message": str(exc)}
-        return {"state": "running", "action_id": active["action_id"]}
+        return {"state": "running", "action_id": active.action_id}
 
-    def _run_action(self, active):
-        try:
-            terminal = (self._run_observe(active) if active["action"] == "observe"
-                        else self._run_transfer(active))
-        except Exception as exc:
-            # Include failures in worker setup in the same terminal contract.
-            status, result = self._failure(active, exc)
-            terminal = self._finish(active, status, result)
-        try:
-            callback, error = active["completion"].send(active["action_id"], terminal["state"],
-                {**terminal["result"], "observation_required": terminal["observation_required"]})
-        except Exception as exc:
-            callback, error = "failed", str(exc)
-        with self._config_lock:
-            # Update this record, not a newer action's completion.
-            terminal["callback"] = callback
-            if error:
-                terminal["callback_error"] = error
+    def _run_job(self, active):
+        active.motion = ObservationMotion(self.client, active.cancel)
+        active.result = self._observe(active) if active.action == "observe" else self._run_transfer(active)
+        return "completed"
+
+    def _terminal(self, active, status):
+        self._motion_blocked = bool(active.stop_error)
+        return {"state": status, "observation_required": self._observation is None}
+
+    def _notice(self, terminal):
+        return {**terminal["result"], "observation_required": terminal["observation_required"]}
 
     def _failure(self, active, exc):
-        if active["motion_sent"]:
-            try:
-                if not active.get("stop_requested"):
-                    self.client.command("rm_set_arm_slow_stop")
-                ObservationMotion(self.client, threading.Event()).settled()
-            except Exception as stop_exc:
-                active["stop_error"] = str(stop_exc)
-                self._motion_blocked = True
         result = {"ok": False, "message": str(exc)}
-        if active.get("stop_error"):
-            result["stop_error"] = active["stop_error"]
-        return "cancelled" if active["cancel"].is_set() else "error", result
-
-    def _finish(self, active, status, result):
-        with self._config_lock:
-            terminal = {"state": status, "result": result, "action_id": active["action_id"],
-                        "callback": "pending",
-                        "observation_required": self._observation is None}
-            self._last_result = terminal
-            self._active = None
-            if not self._motion_blocked:
-                self.client.motion_lock.release()
-            active["done"].set()
-        return terminal
-
-    def _run_transfer(self, active):
-        motion = ObservationMotion(self.client, active["cancel"])
-        def send(method, *args):
-            with self._config_lock:
-                motion.check_cancel()
-                # Moving the scene consumes the photograph; invalid input does not.
-                self._observation = None
-                active["motion_sent"] = True
-                self.client.command(method, *args)
-
-        def stage(value):
-            active["stage"] = value
-
-        transfer, transfer_result = None, None
-        observe_after = active["config"]["observe_after_transfer"]
-        try:
-            transfer = Transfer(self.client, motion, active["observation"], active["config"],
-                                active["positions"], send, stage, active.get("displacement_mm"),
-                                rotation_deg=active["rotation_deg"])
-            transfer_result = transfer.run()
-            result = {**transfer_result, "transfer_completed": True,
-                      "observe_after_transfer": observe_after, "recovery_required": False,
-                      "observation": {"skipped": True, "reason": "disabled"}}
-            stage("returning")
-            observation = self._observe(active, capture=observe_after)
-            result.update(final_pose=observation["pose"], return_completed=True)
-            if observe_after:
-                result["observation"] = observation
-            with self._config_lock:
-                if not active.get("finished"):
-                    motion.check_cancel()
-                active["finished"] = True
-            status = "completed"
-        except Exception as exc:
-            status, result = self._failure(active, exc)
-            result.update(transfer.progress() if transfer is not None else {})
-            result["stage"] = active.get("stage", "checking")
-            # Preserve a completed transfer if returning/observing subsequently fails.
-            # This describes command completion, not whether the object was grasped.
-            result = {**(transfer_result or {}), **result,
+        if active.stop_error:
+            result["stop_error"] = active.stop_error
+        if active.action != "observe":
+            transfer_result = active.transfer_result
+            observe_after = active.config["observe_after_transfer"]
+            if active.transfer is not None:
+                result.update(active.transfer.progress())
+            result = {**(transfer_result or {}), **result, "stage": active.stage,
                       "transfer_completed": transfer_result is not None,
-                      "return_completed": active.get("return_completed", False),
+                      "return_completed": active.return_completed,
                       "observe_after_transfer": observe_after,
-                      "recovery_required": result.get("holding_object_possible", False) or self._motion_blocked,
+                      "recovery_required": result.get("holding_object_possible", False) or bool(active.stop_error),
                       "observation": {"ok": False, "message": str(exc)} if transfer_result is not None and observe_after
                                      else {"skipped": True, "reason": "transfer_incomplete" if observe_after else "disabled"}}
             if result["recovery_required"]:
                 result["recovery_message"] = "动作已停止；夹爪可能仍持物或停稳尚未确认。请人工确认并安全处理，勿直接重新观察或从头重复搬运。"
             if transfer_result is not None:
-                result.pop("final_pose", None)  # The return may have moved beyond the place pose.
-        return self._finish(active, status, result)
+                result.pop("final_pose", None)
+        active.result = result
+        return "cancelled" if active.cancel.is_set() else "error"
+
+    def _run_transfer(self, active):
+        def send(method, *args):
+            with self._lock:
+                active.motion.check_cancel()
+                self._observation = None
+                active.sent = True
+                self.client.command(method, *args)
+
+        def stage(value):
+            active.stage = value
+
+        observe_after = active.config["observe_after_transfer"]
+        active.transfer = Transfer(self.client, active.motion, active.observation, active.config,
+                                   active.positions, send, stage, active.displacement_mm,
+                                   rotation_deg=active.rotation_deg)
+        active.transfer_result = active.transfer.run()
+        result = {**active.transfer_result, "transfer_completed": True,
+                  "observe_after_transfer": observe_after, "recovery_required": False,
+                  "observation": {"skipped": True, "reason": "disabled"}}
+        stage("returning")
+        observation = self._observe(active, capture=observe_after)
+        result.update(final_pose=observation["pose"], return_completed=True)
+        if observe_after:
+            result["observation"] = observation
+        return result
 
     def _make_observation(self, photo, active, feedback, frames):
         if "input_identity" not in photo:
-            photo = dict(photo, input_identity=self._inputs.identity())
+            photo = dict(photo, input_identity=self.inputs.identity())
         return make_observation(photo, active["observation_id"], active["config"], feedback, frames,
                                 endpoint=self.client.status()["endpoint"])
-
-    def _run_observe(self, active):
-        try:
-            result = self._observe(active)
-            status = "completed"
-        except Exception as exc:
-            status, result = self._failure(active, exc)
-        return self._finish(active, status, result)
 
     def _observe(self, active, capture=True):
         # Shared by observe and a completed transfer, under the same device lock,
         # cancellation token and action_id. Only the outer action sends completion.
         if capture:
-            active["observation_id"] = "vision_pick_and_drop_observe_" + uuid4().hex
-        motion = ObservationMotion(self.client, active["cancel"])
-        config = active["config"]
+            observation_id = "vision_pick_and_drop_observe_" + uuid4().hex
+        motion = active.motion
+        config = active.config
 
         def send(method, *args):
-            with self._config_lock:
+            with self._lock:
                 motion.check_cancel()
-                active["motion_sent"] = True
+                active.sent = True
                 self.client.command(method, *args)
 
-        inputs = self._inputs if active["action"] == "observe" else None
+        inputs = self.inputs if active.action == "observe" else None
         target, frames, feedback = motion.move_to_observation(config, send, inputs)
 
         def camera_ready():
-            state = self._inputs.info()
+            state = self.inputs.info()
             if state["state"] == "error":
                 raise RuntimeError(state.get("error") or "Observation input feedback stopped")
             return state["state"] == "running" and state["fresh"]
 
-        if active["action"] != "observe":
-            active["return_completed"] = True
+        if active.action != "observe":
+            active.return_completed = True
         if not capture:
-            with self._config_lock:
+            with self._lock:
                 motion.check_cancel()
-                active["finished"] = True
+                active.finished = True
             return {"pose": list(feedback["pose"])}
-        if active["action"] != "observe":
-            active["stage"] = "observing"
+        if active.action != "observe":
+            active.stage = "observing"
 
-        photo, feedback = motion.capture_at_observation(self._inputs, target, frames, feedback, camera_ready)
-        observation = self._make_observation(photo, active, feedback, frames)
+        photo, feedback = motion.capture_at_observation(self.inputs, target, frames, feedback, camera_ready)
+        observation = self._make_observation(photo, {"observation_id": observation_id, "config": config},
+                                             feedback, frames)
         result = copy.deepcopy(observation["result"])
-        with self._config_lock:
+        with self._lock:
             motion.check_cancel()
             self._observation = observation
-            active["finished"] = True
+            active.finished = True
         return result
 
     def dispatch(self, action, args):
@@ -474,7 +376,7 @@ class PickPlacePlugin:
             updates = {key: value for key, value in args.items() if key not in ("_tool_name", "instance_id")}
             if updates.keys() - CONFIG_PROPERTIES.keys():
                 return {"ok": False, "code": "INVALID_CONFIG", "message": "Unknown vision_pick_and_drop configuration field"}
-            with self._config_lock:
+            with self._lock:
                 if self._active is not None:
                     return {"ok": False, "code": "ACTION_IN_PROGRESS", "message": "Wait for the current action to finish before configuring"}
                 config = {**self._config, **updates}
@@ -493,13 +395,13 @@ class PickPlacePlugin:
         if action == "cancel":
             return self._cancel()
         if action == "info":
-            with self._config_lock:
+            with self._lock:
                 self._invalidate_changed_source()
                 return {"state": "running" if self._active else "error" if self._motion_blocked else "ready",
-                        "topic_in": self._inputs.topics(), "inputs": self._inputs.info(),
+                        "topic_in": self.inputs.topics(), "inputs": self.inputs.info(),
                         "motion_blocked": self._motion_blocked,
                         "observation_required": self._observation is None,
-                        "last_result": copy.deepcopy(self._last_result),
+                        "last_result": copy.deepcopy(self._last_job),
                         "observation": copy.deepcopy(self._observation["result"] if self._observation is not None else None)}
         if action in MOTION_ACTIONS:
             return self._execute(action, args)
