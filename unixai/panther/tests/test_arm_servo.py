@@ -209,6 +209,34 @@ class ConfigConflictTest(unittest.TestCase):
         self.assertEqual(res["state"], "error")
         self.assertIn("teleop_control", res["error"])
 
+    def test_live_start_refused_while_grasp_task_active_but_local_start_allowed(self):
+        device = FakeDevice()
+        plugin = ArmServoPlugin(device, {"dry_run": False}, "ns")
+
+        class ActiveGraspTask:
+            def is_active(self):
+                return True
+
+        device._grasp_task = ActiveGraspTask()
+        res = plugin.dispatch("start", {"input_topic": "/test/ik"})
+        self.assertEqual(res["state"], "error")
+        self.assertIn("grasp", res["error"])
+        # The grasp task itself calls start_local, which must not reject itself.
+        plugin._check_conflict(allow_grasp_task=True)
+
+    def test_start_in_progress_is_refused_and_stop_cancels_it(self):
+        device = FakeDevice()
+        plugin = ArmServoPlugin(device, {"dry_run": True}, "ns")
+        plugin._starting = True
+        plugin._start_generation = 7
+        res = plugin.dispatch("start", {"input_topic": "/test/ik"})
+        self.assertEqual(res["state"], "error")
+        self.assertIn("in progress", res["error"])
+        res = plugin.dispatch("stop", {})
+        self.assertEqual(res["state"], "idle")
+        self.assertFalse(plugin._starting)
+        self.assertEqual(plugin._start_generation, 8)
+
     def test_live_start_requires_fresh_measured_joints_and_live_limits(self):
         device = FakeDevice()
         plugin = ArmServoPlugin(device, {"dry_run": False}, "ns")

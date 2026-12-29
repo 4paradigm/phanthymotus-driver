@@ -238,6 +238,8 @@ class ArmServoPlugin:
         self._urdf_published = None
 
         self._running = False
+        self._starting = False
+        self._start_generation = 0
         self._paused = False
         self._holding = False
         self._target = None
@@ -501,7 +503,7 @@ class ArmServoPlugin:
         if err:
             return {"state": "error", "error": err}
         with self._lock:
-            if self._running or self._paused:
+            if self._running or self._paused or self._starting:
                 return {"state": "error", "error": "stop arm_servo before changing configuration"}
             updated = {}
             if new_dry is not None:
@@ -513,12 +515,16 @@ class ArmServoPlugin:
             self._refresh_descriptor(verified=False)
         return {"status": "ok", "updated": updated, **self._info()}
 
-    def _check_conflict(self):
+    def _check_conflict(self, *, allow_grasp_task: bool = False):
         dev = self.device
         if getattr(dev, "_arm_active", None) is not None:
             raise RuntimeError("arm_control motion is active")
         if getattr(dev, "_teleop_active", False) or getattr(dev, "_teleop_grippers_owned", False):
             raise RuntimeError("teleop_control is active")
+        if not allow_grasp_task:
+            task = getattr(dev, "_grasp_task", None)
+            if task is not None and task.is_active():
+                raise RuntimeError("grasp task is active; finish or stop it before starting arm_servo")
 
     def _start_stream(self, args: dict) -> dict:
         topic = str(args.get("input_topic") or "").strip()
@@ -541,6 +547,8 @@ class ArmServoPlugin:
                 if arg_dry is not None or arg_speed is not None:
                     raise RuntimeError("arm_servo is running; stop before changing configuration")
                 return self._info()
+            if self._starting:
+                raise RuntimeError("arm_servo start is already in progress")
             if arg_dry is not None:
                 self._dry_run = arg_dry
             if arg_speed is not None:
@@ -553,27 +561,50 @@ class ArmServoPlugin:
                 if not verified:
                     raise RuntimeError("live /robot_description limits are required")
                 self._validate_measured(self.device.arm_joint_positions(max_age_s=0.5), limits)
+            # Reserve the start before releasing the lock for process spawning.
+            # stop()/pause_for_explicit_command() invalidate this generation.
+            self._starting = True
+            self._start_generation += 1
+            generation = self._start_generation
 
-        self._ensure_urdf_publisher()
-        inbox, closing, process = self._spawn_receiver(topic)
-
-        with self._lock:
-            self._inbox = inbox
-            self._closing = closing
-            self._process = process
-            self._input_topic = topic
-            try:
-                self._arm_session()
-            except Exception:
-                self._discard_receiver_locked()
-                raise
-            self._running = True
-            self._paused = False
-            self._error = ""
-            self._loop_closing.clear()
-            thread = threading.Thread(target=self._loop, daemon=True, name="panther_arm_servo")
-            self._loop_thread = thread
-            thread.start()
+        inbox = closing = process = None
+        try:
+            self._ensure_urdf_publisher()
+            inbox, closing, process = self._spawn_receiver(topic)
+            with self._lock:
+                if not self._starting or self._start_generation != generation:
+                    raise RuntimeError("arm_servo start was cancelled")
+                if not self._dry_run:
+                    # Ownership can change while the receiver process starts.
+                    self._check_conflict()
+                self._inbox = inbox
+                self._closing = closing
+                self._process = process
+                self._input_topic = topic
+                # Ownership of the spawned receiver moved into the plugin;
+                # local variables must not close it on the success path.
+                inbox = closing = process = None
+                try:
+                    self._arm_session()
+                except Exception:
+                    self._cleanup_failed_session_locked()
+                    self._discard_receiver_locked()
+                    raise
+                self._running = True
+                self._paused = False
+                self._error = ""
+                self._loop_closing.clear()
+                thread = threading.Thread(target=self._loop, daemon=True, name="panther_arm_servo")
+                self._loop_thread = thread
+                thread.start()
+        finally:
+            with self._lock:
+                if self._start_generation == generation:
+                    self._starting = False
+            # Cancelled or failed before ownership transfer: release the
+            # receiver that was spawned outside the lock.
+            if process is not None or closing is not None or inbox is not None:
+                self._close_receiver(process, closing, inbox)
         print(
             f"[arm_servo] streaming {topic} -> {FORWARD} (16-DoF, frame={FRAME}, dry_run={self._dry_run})",
             flush=True,
@@ -589,20 +620,26 @@ class ArmServoPlugin:
         never opens a Domain-42 receiver.
         """
         with self._lock:
-            if self._running:
-                raise RuntimeError("arm_servo is already running; stop it before starting a grasp task")
+            if self._running or self._starting:
+                raise RuntimeError("arm_servo is already running/starting; stop it before starting a grasp task")
             if dry_run is not None:
                 if type(dry_run) is not bool:
                     raise ValueError("arm_servo.dry_run must be boolean")
                 self._dry_run = dry_run
             self._refresh_descriptor(verified=not self._dry_run)
             if not self._dry_run:
-                self._check_conflict()
+                # start_local is called by the active grasp task itself; every
+                # other owner (arm_control/teleop) is still rejected.
+                self._check_conflict(allow_grasp_task=True)
                 limits, verified = _limits(self.device, require_live=True)
                 if not verified:
                     raise RuntimeError("live /robot_description limits are required")
                 self._validate_measured(self.device.arm_joint_positions(max_age_s=0.5), limits)
-            self._arm_session()
+            try:
+                self._arm_session()
+            except Exception:
+                self._cleanup_failed_session_locked()
+                raise
             self._running = True
             self._paused = False
             self._local_mode = True
@@ -656,7 +693,9 @@ class ArmServoPlugin:
         with self._lock:
             if not self._local_mode:
                 return self._info()
-        return self._stop_stream()
+            # Keep the lock held across check and stop (RLock) so a concurrent
+            # remote start cannot slip in between and be stopped by mistake.
+            return self._stop_stream()
 
     def _spawn_receiver(self, topic: str):
         ctx = mp.get_context("spawn")
@@ -813,8 +852,23 @@ class ArmServoPlugin:
         self._rejects.clear()
         self._local_seq = 0
 
+    def _cleanup_failed_session_locked(self):
+        """Restore controllers if session setup switched them before failing."""
+        if not self._dry_run and self._controllers_owned:
+            try:
+                self._restore_controllers()
+            except Exception as exc:
+                self._error = (
+                    f"{self._error}; controller restore failed: {exc}"
+                    if self._error
+                    else f"controller restore failed: {exc}"
+                )
+            self._controllers_owned = False
+
     def _resume(self) -> dict:
         with self._lock:
+            if self._starting:
+                raise RuntimeError("arm_servo start is still in progress")
             if not self._running or self._sink is None:
                 raise RuntimeError("arm_servo is not running; start it first")
             if not self._paused:
@@ -827,6 +881,7 @@ class ArmServoPlugin:
             try:
                 self._arm_session()
             except Exception as exc:
+                self._cleanup_failed_session_locked()
                 self._error = str(exc)
                 raise
             self._paused = False
@@ -855,6 +910,11 @@ class ArmServoPlugin:
         """Called under ``device._arm_lock`` before arm_control/teleop takes the arms."""
         del sides
         with self._lock:
+            if self._starting:
+                # Cancel a start that is still spawning its receiver; the
+                # pending start will discard that receiver when it wakes up.
+                self._starting = False
+                self._start_generation += 1
             if not self._running or self._paused:
                 return
             if self._dry_run:
@@ -874,6 +934,10 @@ class ArmServoPlugin:
     def _stop_stream(self) -> dict:
         error = None
         with self._lock:
+            was_starting = self._starting
+            if was_starting:
+                self._starting = False
+                self._start_generation += 1
             was_running = self._running
             topic = self._input_topic
             if was_running:
@@ -915,7 +979,9 @@ class ArmServoPlugin:
         with self._lock:
             sink = self._sink
             state = "idle"
-            if self._running:
+            if self._starting:
+                state = "starting"
+            elif self._running:
                 if self._paused:
                     state = "paused"
                 elif self._target is not None and time.monotonic() < self._lease_until:

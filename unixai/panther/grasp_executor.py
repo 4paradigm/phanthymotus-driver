@@ -387,6 +387,7 @@ class PantherGraspTaskPlugin:
         self._grasp_cfg = dict(self._task_cfg.get("grasp") or {})
         self._workspace_cfg = dict(self._task_cfg.get("workspace") or {})
         self._stage_cfg = dict(self._task_cfg.get("stage_tolerances") or {})
+        self._partial_handoff_cfg = dict(self._task_cfg.get("partial_handoff") or {})
         self._cli_cfg = dict(self._task_cfg.get("cli") or {})
         seed = self._task_cfg.get("dry_run_seed") or {}
         right_deg = _finite_vector(seed.get("right_joint_deg", [0.0] * 8), "dry_run_seed.right_joint_deg", 8)
@@ -411,6 +412,8 @@ class PantherGraspTaskPlugin:
         self._plan_signature: tuple | None = None
         self._plan_result: dict | None = None
         self._records: list[dict] = []
+        self._initial_q16: list[float] | None = None
+        self._history_evicted = False
         self._last_result: dict | None = None
         self._last_error: str | None = None
         self._last_error_code: str | None = None
@@ -714,6 +717,24 @@ class PantherGraspTaskPlugin:
             float(cfg.get("pos_m", default_pos)),
             float(cfg.get("rot_rad", default_rot)),
         )
+
+    def _handoff_acceptable(self, stage: str, result: dict) -> bool:
+        """Accept COMPLETED, or a PARTIAL within a configured hand-off bound."""
+        state = result.get("state")
+        if state == "COMPLETED":
+            return True
+        if state != "PARTIAL":
+            return False
+        defaults = {"pregrasp": (0.050, 0.20), "approach": (0.030, 0.15)}
+        default_pos, default_rot = defaults.get(stage, (0.0, 0.0))
+        cfg = self._partial_handoff_cfg.get(stage) or {}
+        max_pos = float(cfg.get("pos_m", default_pos))
+        max_rot = float(cfg.get("rot_rad", default_rot))
+        pos_error = result.get("pos_error_m")
+        rot_error = result.get("rot_error_rad")
+        if not isinstance(pos_error, (int, float)) or not isinstance(rot_error, (int, float)):
+            return False
+        return pos_error <= max_pos and rot_error <= max_rot
 
     def _validate_joint_limits(self, model: RightArmModel, q_right, *, index=None, label=""):
         values = np.asarray(q_right, dtype=np.float64)
@@ -1341,6 +1362,9 @@ class PantherGraspTaskPlugin:
         # Internal only: lets a blocking finger-feedback wait return promptly
         # when the separate stop HTTP thread sets the task stop event.
         call_args["_cancel_event"] = self._stop_event
+        # Internal owner token: external eef_grasp calls must not move the
+        # gripper while this task owns the pick sequence.
+        call_args["_grasp_task_owner"] = self
         result = self._eef_grasp.dispatch(action, call_args)
         if isinstance(result, dict) and result.get("state") == "error":
             if self._stop_event.is_set():
@@ -1547,6 +1571,8 @@ class PantherGraspTaskPlugin:
         last_index = -1
         stopped = False
         stall = False
+        stall_armed = False
+        plan_start_q = np.asarray(plan.start_q, dtype=np.float64)
         fault: dict | None = None
         arm_started = False
         stop_error: str | None = None
@@ -1572,7 +1598,7 @@ class PantherGraspTaskPlugin:
             return True
 
         def check_tracking(now: float, setpoint: np.ndarray, elapsed_s: float):
-            nonlocal over_since, fault, best_remaining, best_remaining_time, stall
+            nonlocal over_since, fault, best_remaining, best_remaining_time, stall, stall_armed
             error = float(np.max(np.abs(q_actual_right - setpoint)))
             if error > track_limit:
                 if over_since is None:
@@ -1589,6 +1615,31 @@ class PantherGraspTaskPlugin:
                 over_since = None
             remaining = float(np.max(np.abs(final_target - q_actual_right)))
             if remaining <= stall_min:
+                best_remaining = remaining
+                best_remaining_time = now
+                return
+            # A stall means there is still a meaningful motion demand but the
+            # measured joints stop following it.  Once the commanded setpoint
+            # has reached the final target, a persistent measured offset is
+            # steady-state tracking error, not a stalled trajectory; judging it
+            # here would make ordinary few-degree servo error abort the task.
+            command_remaining = float(np.max(np.abs(final_target - setpoint)))
+            if command_remaining <= stall_min:
+                if remaining < best_remaining - stall_progress:
+                    best_remaining = remaining
+                    best_remaining_time = now
+                return
+            # Do not arm stall detection during the slow quintic start-up ramp.
+            # Arm it only after the planned setpoint itself has moved beyond
+            # stall_progress from the trajectory start; then time the lack of
+            # actual progress.
+            if not stall_armed:
+                setpoint_travel = float(np.max(np.abs(setpoint - plan_start_q)))
+                if setpoint_travel <= stall_progress:
+                    best_remaining = remaining
+                    best_remaining_time = now
+                    return
+                stall_armed = True
                 best_remaining = remaining
                 best_remaining_time = now
                 return
@@ -1686,7 +1737,13 @@ class PantherGraspTaskPlugin:
                 "duration_s": 0.0,
             }
         finally:
-            if arm_started:
+            local_stream = arm_started
+            if not local_stream:
+                try:
+                    local_stream = bool(arm._info().get("local_mode"))
+                except Exception:
+                    local_stream = False
+            if local_stream:
                 try:
                     arm.stop_local()
                 except Exception as exc:
@@ -1793,8 +1850,12 @@ class PantherGraspTaskPlugin:
                 "lift_m": lift_m,
             }
             max_records = int(self._motion_cfg.get("max_history_records", 30))
+            if self._initial_q16 is None:
+                self._initial_q16 = list(q16_start)
             self._records.append(entry)
-            del self._records[:-max_records]
+            if len(self._records) > max_records:
+                del self._records[:-max_records]
+                self._history_evicted = True
             result["record_id"] = entry["id"]
             result["history_records"] = len(self._records)
         self._last_result = result
@@ -2012,10 +2073,25 @@ class PantherGraspTaskPlugin:
             model, plan, kind="lift", target_pose=target_pose, stage="lift", lift_m=lift_m
         )
         post_check = self._check_grasp_result_locked()
+        motion_state = motion_result.get("state")
+        start_pose = motion_result.get("start_pose_xyzw_m") or []
+        actual_pose = motion_result.get("actual_pose_xyzw_m") or []
+        if len(start_pose) >= 3 and len(actual_pose) >= 3:
+            measured_lift_m = float(actual_pose[2]) - float(start_pose[2])
+        else:
+            measured_lift_m = float(motion_result.get("spatial_progress_m") or 0.0)
+        ratio = float(self._approach_cfg.get("lift_partial_min_progress_ratio", 0.75))
+        ratio = min(1.0, max(0.0, ratio))
+        partial_lift_accepted = (
+            motion_state == "PARTIAL" and measured_lift_m >= lift_m * ratio
+        )
         response = {
-            "state": motion_result.get("state"),
+            "state": motion_state,
             "dry_run": False,
             "lift_m": lift_m,
+            "measured_lift_m": round(measured_lift_m, 6),
+            "lift_motion_state": motion_state,
+            "lift_partial_accepted": partial_lift_accepted,
             "frame": BASE_LINK,
             "lift_axis": "+Z base_link",
             "motion": motion_result,
@@ -2028,12 +2104,12 @@ class PantherGraspTaskPlugin:
             "method": (post_check.get("feedback") or {}).get("method"),
             "hardware_command_sent": motion_result.get("hardware_command_sent", False),
         }
-        if motion_result.get("state") != "COMPLETED":
+        if motion_state != "COMPLETED" and not partial_lift_accepted:
             response.update({
                 "state": "error",
                 "code": "lift_incomplete",
                 "error": (
-                    f"lift motion ended {motion_result.get('state')}: position error "
+                    f"lift motion ended {motion_state}: position error "
                     f"{motion_result.get('pos_error_m')} m; not claiming a successful lift"
                 ),
                 "motion": motion_result,
@@ -2056,6 +2132,11 @@ class PantherGraspTaskPlugin:
             self._last_error_code = "grasp_lost"
         else:
             response["state"] = "COMPLETED"
+            if motion_state != "COMPLETED":
+                response["note"] = (
+                    "lift motion ended PARTIAL within accepted steady-state progress; "
+                    "post-lift gripper feedback still confirms holding"
+                )
         return response
 
     def _release_locked(self) -> dict:
@@ -2087,6 +2168,12 @@ class PantherGraspTaskPlugin:
     # ── history: undo / home / place ─────────────────────────────────────────
 
     def _reverse_record_locked(self, record: dict, *, kind: str) -> dict:
+        if record.get("needs_resync"):
+            raise TaskError(
+                "history_resync_required",
+                "the previous reverse was interrupted without fresh joint feedback; "
+                "call recover to re-sync the recorded endpoint, then retry",
+            )
         q16, q_source = self._read_q16()
         if not q_source.startswith("live"):
             raise TaskError("feedback_unavailable", f"{kind} requires fresh measured joints")
@@ -2147,25 +2234,54 @@ class PantherGraspTaskPlugin:
         )
         return result
 
-    def _trim_record_after_partial_reverse(self, record: dict, reverse_result: dict, q16_now) -> None:
-        """Preserve only the forward history still ahead of the measured pose."""
+    def _trim_record_to_measured(self, record: dict, q16_now) -> None:
+        """Trim commands to the measured current point (never ahead of it)."""
         commands = [list(q) for q in (record.get("commands") or [])]
-        fraction = float(reverse_result.get("path_fraction") or 0.0)
-        remaining_count = max(1, int(math.ceil(len(commands) * max(0.0, 1.0 - fraction))))
-        remaining = commands[:remaining_count]
         current_right = [float(v) for v in q16_now[8:16]]
-        if remaining and float(np.max(np.abs(np.asarray(remaining[-1]) - np.asarray(current_right)))) > 1e-9:
-            remaining.append(current_right)
+        if commands:
+            current = np.asarray(current_right, dtype=np.float64)
+            nearest = min(
+                range(len(commands)),
+                key=lambda index: float(np.max(np.abs(np.asarray(commands[index]) - current))),
+            )
+            # Keep only commands before the nearest point and terminate at the
+            # measured pose.  This works for any quintic time sampling and
+            # avoids appending a current pose behind setpoints that are ahead
+            # of it (which would make the history non-monotonic).
+            remaining = commands[:nearest] + [current_right]
+        else:
+            remaining = []
         record["commands"] = remaining
         record["end_q16"] = list(q16_now)
         record["end_q_deg"] = [round(math.degrees(v), 3) for v in q16_now[8:16]]
         record["end_pose"] = None
         record["after_partial_reverse"] = True
+        record["needs_resync"] = False
+
+    def _trim_record_after_partial_reverse(self, record: dict, reverse_result: dict, q16_now) -> None:
+        """Preserve the executed forward history up to the measured pose.
+
+        If feedback was unavailable at the interruption, flag the record for a
+        later re-sync from fresh measured joints (recover) instead of leaving a
+        stale endpoint that makes undo/home fail with history_mismatch forever.
+        """
+        del reverse_result
+        if q16_now is None:
+            record["needs_resync"] = True
+            record["after_partial_reverse"] = True
+            return
+        self._trim_record_to_measured(record, q16_now)
 
     def _validate_reverse_chain_locked(self, records: list[dict], q_right_now: np.ndarray, model: RightArmModel):
         bind_tol = float(self._motion_cfg.get("history_rebind_tol_rad", 0.20))
         current = np.asarray(q_right_now, dtype=np.float64)
         for record in reversed(records):
+            if record.get("needs_resync"):
+                raise TaskError(
+                    "history_resync_required",
+                    f"record {record.get('id')} was interrupted without fresh joint feedback; "
+                    "call recover before undo/home",
+                )
             end_q16 = record.get("end_q16") or []
             if len(end_q16) != 16:
                 raise TaskError("history_invalid", "history record lacks measured end joints")
@@ -2218,15 +2334,64 @@ class PantherGraspTaskPlugin:
     def _home_locked(self) -> dict:
         self._check_stop_locked()
         if not self._records:
-            q16, _ = self._read_q16()
+            q16, q_source = self._read_q16()
+            if self._initial_q16 is None:
+                return {
+                    "state": "NO_HISTORY",
+                    "classification": "NO_HISTORY",
+                    "moved": False,
+                    "completed": False,
+                    "history_records": 0,
+                    "message": (
+                        "no recorded arm motions in this task session; "
+                        "home cannot verify or return to an initial pose"
+                    ),
+                    "joints_right_deg": [round(math.degrees(v), 3) for v in q16[8:16]],
+                    "holding_preserved": True,
+                }
+            initial_right = list(self._initial_q16[8:16])
+            tol_pos, tol_rot = self._stage_tolerance("home")
+            if q_source.startswith("live"):
+                model, _meta = self._load_model()
+                pos_error, rot_error, _actual = model.pose_error(model.pose7(initial_right), q16[8:16])
+            else:
+                pos_error = float(np.max(np.abs(np.asarray(q16[8:16]) - np.asarray(initial_right))))
+                rot_error = 0.0
+            if pos_error <= tol_pos and rot_error <= tol_rot:
+                return {
+                    "state": "COMPLETED",
+                    "classification": "COMPLETED",
+                    "moved": False,
+                    "completed": True,
+                    "history_records": 0,
+                    "message": "already at the recorded initial pose; no records remain to replay",
+                    "joints_right_deg": [round(math.degrees(v), 3) for v in q16[8:16]],
+                    "holding_preserved": True,
+                }
             return {
-                "state": "COMPLETED",
+                "state": "error",
+                "code": "home_history_unavailable",
+                "error": (
+                    "recorded arm motions are empty and the measured pose is not at the recorded "
+                    "initial pose; the full return path is not available"
+                ),
+                "classification": "NO_HISTORY",
                 "moved": False,
+                "completed": False,
                 "history_records": 0,
-                "message": "no recorded arm motions; already at the recorded initial pose",
+                "measured_pose_error_m": round(pos_error, 6),
+                "measured_rotation_error_rad": round(rot_error, 6),
                 "joints_right_deg": [round(math.degrees(v), 3) for v in q16[8:16]],
                 "holding_preserved": True,
             }
+        if self._history_evicted:
+            raise TaskError(
+                "home_history_unavailable",
+                "oldest motion records were evicted by max_history_records; "
+                "the full path back to the initial pose is no longer available; "
+                "re-plan or use explicit arm control",
+                history_records=len(self._records),
+            )
         q16, q_source = self._read_q16()
         if not q_source.startswith("live"):
             raise TaskError("feedback_unavailable", "home requires fresh measured joints")
@@ -2266,6 +2431,31 @@ class PantherGraspTaskPlugin:
                 "message": "home did not complete; only the executed portion was removed from history",
             }
         final_q16, _ = self._read_q16()
+        initial_q16 = self._initial_q16 or (self._records[0].get("start_q16") if self._records else None)
+        final_pos_error = 0.0
+        final_rot_error = 0.0
+        if initial_q16 is not None:
+            final_pos_error, final_rot_error, _final_pose = model.pose_error(
+                model.pose7(initial_q16[8:16]), final_q16[8:16]
+            )
+        tol_pos, tol_rot = self._stage_tolerance("home")
+        if final_pos_error > tol_pos or final_rot_error > tol_rot:
+            return {
+                "state": "PARTIAL",
+                "classification": "PARTIAL",
+                "code": "home_position_mismatch",
+                "undone_record_ids": undone,
+                "remaining_records": 0,
+                "holding_preserved": True,
+                "joints_right_deg": [round(math.degrees(v), 3) for v in final_q16[8:16]],
+                "measured_pose_error_m": round(final_pos_error, 6),
+                "measured_rotation_error_rad": round(final_rot_error, 6),
+                "last_motion": last_result,
+                "message": (
+                    "all recorded paths were replayed, but the measured pose is still outside "
+                    "the home tolerance of the recorded initial pose"
+                ),
+            }
         return {
             "state": "COMPLETED",
             "classification": "COMPLETED",
@@ -2273,6 +2463,8 @@ class PantherGraspTaskPlugin:
             "remaining_records": 0,
             "holding_preserved": True,
             "joints_right_deg": [round(math.degrees(v), 3) for v in final_q16[8:16]],
+            "measured_pose_error_m": round(final_pos_error, 6),
+            "measured_rotation_error_rad": round(final_rot_error, 6),
             "last_motion": last_result,
             "message": "returned along the recorded arm paths; no gripper command was sent",
         }
@@ -2299,13 +2491,30 @@ class PantherGraspTaskPlugin:
         result = self._reverse_record_locked(record, kind="place")
         if result.get("state") == "COMPLETED":
             self._records.pop()
-            result["placed"] = True
+            post_check = self._check_grasp_result_locked()
+            result["placed"] = post_check.get("confirmed_held") is True
             result["released"] = False
             result["record_id"] = record.get("id")
             result["pre_place_check"] = before
-            result["post_place_check"] = self._check_grasp_result_locked()
+            result["post_place_check"] = post_check
             result["history_records"] = len(self._records)
-            result["note"] = "lowered along the recorded lift path; gripper remains closed; call release explicitly"
+            if post_check.get("confirmed_held") is not True:
+                result.update({
+                    "state": "error",
+                    "classification": "error",
+                    "code": "grasp_lost",
+                    "error": (
+                        "lowering completed, but post-place gripper feedback no longer confirms "
+                        "holding the object; not claiming a placed object"
+                    ),
+                    "suggestion": "do not open automatically; inspect the object and call recover/release explicitly",
+                })
+                self._last_error = result["error"]
+                self._last_error_code = "grasp_lost"
+            else:
+                result["note"] = (
+                    "lowered along the recorded lift path; gripper remains closed; call release explicitly"
+                )
         else:
             q_now = self._device_safe_joints(0.8)
             if q_now is not None:
@@ -2320,7 +2529,9 @@ class PantherGraspTaskPlugin:
         if self.is_moving():
             raise TaskError("busy", "cannot recover while the task is moving; call stop first")
         arm_state = self._arm_servo._info()
-        if arm_state.get("state") == "paused" and arm_state.get("local_mode"):
+        if arm_state.get("local_mode"):
+            # A failed start_local can leave a local stream/controller claim
+            # behind even when its final state is ready/paused/running.
             self._arm_servo.stop_local()
         elif arm_state.get("state") not in ("idle", "paused"):
             raise TaskError(
@@ -2347,6 +2558,11 @@ class PantherGraspTaskPlugin:
         q16, q_source = self._read_q16()
         if not q_source.startswith("live"):
             raise TaskError("feedback_unavailable", "recover requires fresh measured joints")
+        resynced = 0
+        for record in self._records:
+            if record.get("needs_resync"):
+                self._trim_record_to_measured(record, q16)
+                resynced += 1
         model, meta = self._load_model(strict_live=False)
         self._stop_event.clear()
         self._last_error = None
@@ -2361,6 +2577,7 @@ class PantherGraspTaskPlugin:
             "model": meta,
             "gripper": self._gripper_snapshot(),
             "history_records": len(self._records),
+            "history_resynced_records": resynced,
             "holding_preserved": True,
             "note": "readiness rechecked; holding latch and recorded history were preserved",
         }
@@ -2428,7 +2645,12 @@ class PantherGraspTaskPlugin:
                 model, pregrasp_plan, kind="pregrasp", target_pose=pregrasp_pose, stage="pregrasp"
             )
             steps.append({"stage": "pregrasp", "result": pregrasp_result})
-            if pregrasp_result.get("state") != "COMPLETED":
+            # A position-controlled arm can finish with a small steady-state
+            # offset that is classified PARTIAL.  The approach below is
+            # re-planned from the measured joints and the grasp result is
+            # gated by fresh gripper feedback, so PARTIAL is a usable handoff
+            # here; FAULT/STALLED/STOPPED still stop the pick.
+            if not self._handoff_acceptable("pregrasp", pregrasp_result):
                 raise TaskError(
                     "pregrasp_incomplete",
                     f"pick stopped at pregrasp: {pregrasp_result.get('state')}",
@@ -2454,7 +2676,11 @@ class PantherGraspTaskPlugin:
                 model, approach_plan, kind="approach", target_pose=target_pose, stage="approach"
             )
             steps.append({"stage": "approach", "result": approach_result})
-            if approach_result.get("state") != "COMPLETED":
+            # As with pregrasp, a normal few-degree servo offset can leave the
+            # measured TCP slightly outside the completion tolerance.  Closing
+            # the gripper is still safe to attempt: success is never inferred
+            # from motion, only from the real finger-position feedback below.
+            if not self._handoff_acceptable("approach", approach_result):
                 raise TaskError(
                     "approach_incomplete",
                     f"pick stopped at approach: {approach_result.get('state')}",

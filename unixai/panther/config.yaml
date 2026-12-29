@@ -190,6 +190,9 @@ plugins:
     minimum_clearance_mm: 5.0
     settle_timeout_s: 2.0
     preshape_timeout_s: 1.5
+    # A settled reading only counts as a pre-open/release result when it is
+    # within this normalized position tolerance of the commanded target.
+    settle_position_tolerance: 0.02
     holding_threshold: 0.012
     feedback_max_age_s: 0.5
     poll_interval_s: 0.05

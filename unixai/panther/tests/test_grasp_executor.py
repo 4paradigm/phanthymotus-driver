@@ -7,6 +7,7 @@ the gripper feedback and task state are what make a grasp/lift pass or fail.
 
 from __future__ import annotations
 
+import math
 import sys
 import threading
 import time
@@ -350,6 +351,221 @@ def test_few_degrees_of_steady_error_and_small_jitter_do_not_abort(tmp_path):
     assert result["state"] == "COMPLETED", result
     assert result["confirmed_held"] is True
     assert all(step["result"].get("state") != "FAULT" for step in result["steps"])
+
+
+def test_three_degree_steady_error_does_not_stall_at_final_hold(tmp_path):
+    task, device, arm, eef = build_stack(tmp_path, motion=FAST_MOTION)
+    # Persistent 3-degree offset on the wrist joint: the final hold must be
+    # treated as steady-state error (COMPLETED/PARTIAL), never as a stall,
+    # just because the measured pose cannot reach the commanded float target.
+    arm.error_vector = [0.0] * 7 + [math.radians(3.0)]
+    _live(task)
+    result = task.dispatch("pick", _target_args())
+    assert result["state"] == "COMPLETED", result
+    assert result["confirmed_held"] is True
+    assert all(step["result"].get("state") != "STALLED" for step in result["steps"])
+
+
+def test_slow_quintic_start_is_not_misclassified_as_stall(tmp_path):
+    motion = {
+        **FAST_MOTION,
+        "control_hz": 50.0,
+        "max_joint_speed_rad_s": 0.17,
+        "max_joint_accel_rad_s2": 0.45,
+        "settle_hold_s": 0.10,
+        "stall_time_s": 0.20,
+        "stall_grace_s": 0.0,
+        "max_trajectory_s": 40.0,
+    }
+    task, device, arm, eef = build_stack(tmp_path, motion=motion)
+    _live(task)
+    q0 = list(device.arm_joint_positions()[8:16])
+    q1 = list(q0)
+    q1[7] += math.radians(12.0)
+    plan = time_parameterize_joint_path(
+        [q0, q1],
+        control_hz=50.0,
+        max_speed_rad_s=0.17,
+        max_accel_rad_s2=0.45,
+        max_duration_s=40.0,
+    )
+    model, _meta = task._load_model()
+    result = task._execute_trajectory_locked(
+        model,
+        plan,
+        kind="pregrasp",
+        target_pose=model.pose7(q1),
+        stage="pregrasp",
+        record=False,
+    )
+    assert result["state"] == "COMPLETED", result
+
+
+def test_pick_accepts_partial_pregrasp_and_replans_from_measured_pose(tmp_path):
+    stages = {
+        "pregrasp": {"pos_m": 0.001, "rot_rad": 0.001},
+        "approach": {"pos_m": 0.05, "rot_rad": 0.20},
+        "lift": {"pos_m": 0.05, "rot_rad": 0.20},
+    }
+    task, device, arm, eef = build_stack(tmp_path, motion=FAST_MOTION, stage=stages)
+    arm.error_vector = [0.0] * 7 + [math.radians(1.0)]
+    _live(task)
+    result = task.dispatch("pick", _target_args())
+    assert result["state"] == "COMPLETED", result
+    states = {step["stage"]: step["result"].get("state") for step in result["steps"]}
+    assert states["pregrasp"] == "PARTIAL"
+    assert states["approach"] == "COMPLETED"
+    assert result["confirmed_held"] is True
+
+
+def test_pick_continues_after_partial_approach_with_steady_error(tmp_path):
+    task, device, arm, eef = build_stack(tmp_path, motion=FAST_MOTION)
+    # ~1 degree steady error on joints 4-7 puts the approach TCP slightly
+    # outside the completion tolerance (PARTIAL), but the arm still reached
+    # the grasp station and the lift completes normally.
+    arm.error_vector = [0.0, 0.0, 0.0, 0.0, *([math.radians(1.0)] * 4)]
+    _live(task)
+    result = task.dispatch("pick", _target_args())
+    assert result["state"] == "COMPLETED", result
+    states = {step["stage"]: step["result"].get("state") for step in result["steps"]}
+    assert states["approach"] == "PARTIAL"
+    assert states["lift"] == "COMPLETED"
+    assert result["confirmed_held"] is True
+
+
+def test_partial_handoff_outside_configured_bound_still_aborts_pick(tmp_path):
+    task, device, arm, eef = build_stack(tmp_path, motion=FAST_MOTION)
+    arm.error_vector = [0.0, 0.0, 0.0, 0.0, *([math.radians(2.0)] * 4)]
+    task._partial_handoff_cfg = {
+        "pregrasp": {"pos_m": 0.001, "rot_rad": 0.001},
+        "approach": {"pos_m": 0.001, "rot_rad": 0.001},
+    }
+    _live(task)
+    result = task.dispatch("pick", _target_args())
+    assert result["state"] == "error", result
+    assert result["code"] == "pregrasp_incomplete"
+
+
+def test_two_degree_steady_error_on_ra1_still_lifts_with_held_confirmation(tmp_path):
+    task, device, arm, eef = build_stack(tmp_path, motion=FAST_MOTION)
+    # ~2 degree steady error on joint_ra1 exceeds the strict 15 mm lift
+    # completion tolerance, but the arm still lifts most of the request and
+    # the gripper feedback confirms the object is held.
+    arm.error_vector = [0.0, math.radians(2.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    _live(task)
+    result = task.dispatch("pick", _target_args())
+    assert result["state"] == "COMPLETED", result
+    lift_step = next(step for step in result["steps"] if step["stage"] == "lift")
+    lift = lift_step["result"]
+    assert lift["state"] == "COMPLETED"
+    assert lift["lift_motion_state"] == "PARTIAL"
+    assert lift["lift_partial_accepted"] is True
+    assert lift["measured_lift_m"] >= 0.075
+    assert lift["confirmed_held"] is True
+
+
+def test_recover_after_ordinary_motion_fault_restores_usable_task(tmp_path):
+    task, device, arm, eef = build_stack(tmp_path, motion=FAST_MOTION)
+    _live(task)
+    _set_target(task)
+    original_submit = arm.submit_local
+
+    def broken_submit(values, *, ttl_ms=150.0):
+        raise RuntimeError("simulated arm stream failure")
+
+    arm.submit_local = broken_submit
+    failed = task.dispatch("pregrasp")
+    assert failed["state"] == "FAULT", failed
+    assert task.is_moving() is False
+    arm.submit_local = original_submit
+    recovered = task.dispatch("recover")
+    assert recovered["state"] == "ok", recovered
+    assert recovered["recovered"] is True
+    assert recovered["holding_preserved"] is True
+    # The task remains usable after recover, without restarting the driver.
+    retry = task.dispatch("pregrasp")
+    assert retry["state"] == "COMPLETED", retry
+
+
+def test_partial_trim_uses_measured_pose_and_never_keeps_setpoints_ahead(tmp_path):
+    task, device, arm, eef = build_stack(tmp_path, motion=FAST_MOTION)
+    record = {
+        "commands": [[i / 10.0] + [0.0] * 7 for i in range(11)],
+        "start_q16": [0.0] * 16,
+        "end_q16": [0.0] * 8 + [1.0] + [0.0] * 7,
+    }
+    q16_now = [0.0] * 8 + [0.55] + [0.0] * 7
+    task._trim_record_to_measured(record, q16_now)
+    trimmed = record["commands"]
+    assert trimmed[-1] == [0.55] + [0.0] * 7
+    assert all(command[0] <= 0.55 + 1e-9 for command in trimmed)
+    assert all(
+        all(b >= a - 1e-12 for a, b in zip(before, after))
+        for before, after in zip(trimmed, trimmed[1:])
+    )
+
+
+def test_reverse_without_feedback_requires_recover_then_resyncs_history(tmp_path):
+    task, device, arm, eef = build_stack(tmp_path, motion=FAST_MOTION)
+    _live(task)
+    _set_target(task)
+    assert task.dispatch("pregrasp")["state"] == "COMPLETED"
+    record = task._records[-1]
+    task._trim_record_after_partial_reverse(record, {}, None)
+    assert record["needs_resync"] is True
+    blocked = task.dispatch("undo")
+    assert blocked["state"] == "error"
+    assert blocked["code"] == "history_resync_required"
+    recovered = task.dispatch("recover")
+    assert recovered["state"] == "ok", recovered
+    assert recovered["history_resynced_records"] == 1
+    assert record["needs_resync"] is False
+    undone = task.dispatch("undo")
+    assert undone["state"] == "COMPLETED", undone
+    assert task._records == []
+
+
+def test_home_without_history_does_not_claim_initial_pose(tmp_path):
+    task, device, arm, eef = build_stack(tmp_path, motion=FAST_MOTION)
+    _live(task)
+    home = task.dispatch("home")
+    assert home["state"] == "NO_HISTORY", home
+    assert home["completed"] is False
+    assert home["history_records"] == 0
+
+
+def test_home_refuses_when_old_history_was_evicted(tmp_path):
+    task, device, arm, eef = build_stack(tmp_path, motion=FAST_MOTION)
+    _live(task)
+    _set_target(task)
+    assert task.dispatch("pregrasp")["state"] == "COMPLETED"
+    task._history_evicted = True
+    home = task.dispatch("home")
+    assert home["state"] == "error", home
+    assert home["code"] == "home_history_unavailable"
+
+
+def test_place_reports_grasp_lost_when_hold_fails_during_lowering(tmp_path, monkeypatch):
+    task, device, arm, eef = build_stack(tmp_path, motion=FAST_MOTION)
+    _live(task)
+    assert task.dispatch("pick", _target_args())["state"] == "COMPLETED"
+    original_check = task._check_grasp_result_locked
+    calls = {"n": 0}
+
+    def check_then_drop():
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            device.gripper.hold_enabled = False
+            device.gripper.position = device.gripper.last_command
+        return original_check()
+
+    monkeypatch.setattr(task, "_check_grasp_result_locked", check_then_drop)
+    place = task.dispatch("place")
+    assert place["state"] == "error", place
+    assert place["code"] == "grasp_lost"
+    assert place["placed"] is False
+    assert place["released"] is False
+    assert place["post_place_check"]["confirmed_held"] is False
 
 
 def test_motor_lag_and_settle_window_are_tolerated(tmp_path):

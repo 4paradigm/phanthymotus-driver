@@ -551,6 +551,7 @@ class PantherEefGraspPlugin:
         self._minimum_clearance_mm = opt_float("minimum_clearance_mm", 5.0, 0.0, 50.0)
         self._settle_timeout_s = opt_float("settle_timeout_s", 2.0, 0.0, 5.0)
         self._preshape_timeout_s = opt_float("preshape_timeout_s", 1.5, 0.0, 5.0)
+        self._settle_position_tolerance = opt_float("settle_position_tolerance", 0.02, 0.001, 0.2)
         self._holding_threshold = opt_float("holding_threshold", 0.012, 0.0, 0.2)
         self._contact_effort = opt_float("contact_effort", 0.12, 0.0, 1.0)
         self._effort_position_limit = opt_float("effort_position_limit", 0.90, 0.0, 1.0)
@@ -575,6 +576,7 @@ class PantherEefGraspPlugin:
         self._committed_grasps: dict[str, dict] = {}
         self._last_grasp_feedback: dict[str, dict] = {}
         self._holding_sides: set[str] = set()
+        self._inflight_sides: set[str] = set()
         self._request_acks: dict[str, dict | None] = {}
         self._cmd_input_topic = ""
         self._bridge_inbox = None
@@ -818,11 +820,22 @@ class PantherEefGraspPlugin:
             worker.start()
 
     def _stop_bridge(self):
+        # Cancel any in-flight settle wait before taking the IO lock.  A
+        # bridge command holds that lock while waiting for finger feedback, so
+        # acquiring it first would make stop() wait for the full timeout.
+        if self._bridge_stop is not None:
+            self._bridge_stop.set()
+        if self._bridge_closing is not None:
+            try:
+                self._bridge_closing.set()
+            except Exception:
+                pass
         with self._io_lock:
             closing, process, inbox = self._bridge_closing, self._bridge_process, self._bridge_inbox
             worker, worker_stop = self._bridge_worker, self._bridge_stop
             self._bridge_closing = self._bridge_process = self._bridge_inbox = None
             self._bridge_worker = None
+            self._bridge_stop = None
             self._cmd_input_topic = ""
             if worker_stop is not None:
                 worker_stop.set()
@@ -901,12 +914,16 @@ class PantherEefGraspPlugin:
         return 5_000 < delta_ms < 86_400_000
 
     def _execute_bridge_op(self, op: str, cmd_args: dict) -> dict:
+        cancel_event = self._bridge_stop
+        dispatch_args = dict(cmd_args)
+        if cancel_event is not None:
+            dispatch_args["_cancel_event"] = cancel_event
         with self._io_lock:
             try:
                 if self._command_executor is not None:
-                    res = self._command_executor(op, cmd_args)
+                    res = self._command_executor(op, dispatch_args)
                 else:
-                    res = self.dispatch(op, cmd_args)
+                    res = self.dispatch(op, dispatch_args)
             except Exception as exc:
                 res = {"state": "error", "error": str(exc)}
         if not isinstance(res, dict):
@@ -972,7 +989,60 @@ class PantherEefGraspPlugin:
         self.device.eef_grasp_command(side, position)
         return {"state": "commanded", "side": side, "position": round(position, 5)}
 
-    def _wait_settled(self, side: str, command_time: float, timeout_s: float, cancel_event=None):
+    def _mark_inflight(self, side: str) -> None:
+        with self._state_lock:
+            self._inflight_sides.add(side)
+
+    def _clear_inflight(self, side: str) -> None:
+        with self._state_lock:
+            self._inflight_sides.discard(side)
+
+    def _settled_position_ready(
+        self,
+        position: float,
+        *,
+        target_position: float | None = None,
+        baseline_position: float | None = None,
+        require_target: bool = False,
+        require_progress: bool = False,
+    ) -> bool:
+        """Decide whether a settled reading is evidence for the command result.
+
+        Stationary pre-command feedback is not a result.  Free-space moves
+        (pre-open / release) must be near their requested target.  A closing
+        grasp may stop short of its target on an object, but only after the
+        fingers have actually moved from the pre-command position toward the
+        closure target.
+        """
+        tolerance = self._settle_position_tolerance
+        near_target = (
+            target_position is not None and abs(position - target_position) <= tolerance
+        )
+        if require_target:
+            return near_target
+        if require_progress:
+            if target_position is None or baseline_position is None:
+                return False
+            travel = abs(target_position - baseline_position)
+            if travel <= tolerance:
+                return near_target
+            direction = 1.0 if target_position > baseline_position else -1.0
+            progress = (position - baseline_position) * direction
+            return near_target or progress >= max(tolerance, 0.05 * travel)
+        return True
+
+    def _wait_settled(
+        self,
+        side: str,
+        command_time: float,
+        timeout_s: float,
+        cancel_event=None,
+        *,
+        target_position: float | None = None,
+        baseline_position: float | None = None,
+        require_target: bool = False,
+        require_progress: bool = False,
+    ):
         """Wait for fresh post-command samples to settle; returns (position, steady, feedback)."""
         history: list[float] = []
         last_seen = None
@@ -990,15 +1060,34 @@ class PantherEefGraspPlugin:
                     history.append(float(fb["position"]))
                     last_seen = received
                     last_fb = fb
-            if settled(history):
+            if settled(history) and self._settled_position_ready(
+                history[-1],
+                target_position=target_position,
+                baseline_position=baseline_position,
+                require_target=require_target,
+                require_progress=require_progress,
+            ):
                 return history[-1], True, last_fb or fb
             if time.monotonic() >= deadline:
                 position = history[-1] if history else (fb.get("position") if fb else None)
                 return position, False, last_fb or fb
             if self._poll_interval_s > 0.0:
-                time.sleep(self._poll_interval_s)
+                if cancel_event is not None:
+                    cancel_event.wait(self._poll_interval_s)
+                else:
+                    time.sleep(self._poll_interval_s)
 
-    def _observe_settled(self, side: str, timeout_s: float, cancel_event=None):
+    def _observe_settled(
+        self,
+        side: str,
+        timeout_s: float,
+        cancel_event=None,
+        *,
+        target_position: float | None = None,
+        baseline_position: float | None = None,
+        require_target: bool = False,
+        require_progress: bool = False,
+    ):
         """Observe fresh feedback for a short window without sending a command."""
         history: list[float] = []
         last_seen = None
@@ -1016,13 +1105,22 @@ class PantherEefGraspPlugin:
                     history.append(float(fb["position"]))
                     last_seen = received
                     last_fb = fb
-            if settled(history):
+            if settled(history) and self._settled_position_ready(
+                history[-1],
+                target_position=target_position,
+                baseline_position=baseline_position,
+                require_target=require_target,
+                require_progress=require_progress,
+            ):
                 return history[-1], True, last_fb or fb
             if time.monotonic() >= deadline:
                 position = history[-1] if history else (fb.get("position") if fb else None)
                 return position, False, last_fb or fb
             if self._poll_interval_s > 0.0:
-                time.sleep(self._poll_interval_s)
+                if cancel_event is not None:
+                    cancel_event.wait(self._poll_interval_s)
+                else:
+                    time.sleep(self._poll_interval_s)
 
     def set_dry_run(self, dry_run: bool) -> None:
         """Switch the physical command gate only when no grasp state would hide.
@@ -1057,12 +1155,12 @@ class PantherEefGraspPlugin:
     def is_holding(self, side: str = "both") -> bool:
         with self._state_lock:
             if side in ("both", "", None):
-                return bool(self._holding_sides)
-            return side in self._holding_sides
+                return bool(self._holding_sides or self._inflight_sides)
+            return side in self._holding_sides or side in self._inflight_sides
 
     def held_sides(self) -> list[str]:
         with self._state_lock:
-            return sorted(self._holding_sides)
+            return sorted(self._holding_sides | self._inflight_sides)
 
     def committed_grasps(self) -> dict[str, dict]:
         with self._state_lock:
@@ -1142,6 +1240,18 @@ class PantherEefGraspPlugin:
 
     def dispatch(self, action: str, args: dict | None = None) -> dict:
         args = args or {}
+        if action in ("prepare_grasp", "grasp", "hold", "release"):
+            task = getattr(self.device, "_grasp_task", None)
+            if (task is not None and task.is_active()
+                    and args.get("_grasp_task_owner") is not task):
+                return {
+                    "state": "error",
+                    "code": "grasp_task_active",
+                    "error": (
+                        "the local grasp task currently owns gripper control; finish or stop it "
+                        "before calling eef_grasp directly"
+                    ),
+                }
         try:
             if action == "plan_grasp":
                 return self._action_plan(args)
@@ -1217,40 +1327,59 @@ class PantherEefGraspPlugin:
             open_margin_mm=args.get("open_margin_mm"),
         )
         side = plan["side"]
-        if self.is_holding(side):
-            return {
-                "state": "error",
-                "code": "grasp_holding",
-                "error": (
-                    f"eef_grasp currently holds on {self.held_sides()}; prepare_grasp would open the "
-                    "gripper. Call release first."
-                ),
-            }
-        plan_id = f"plan_{uuid.uuid4().hex[:12]}"
-        committed = {
-            **plan,
-            "plan_id": plan_id,
-            "requested_force_level": str(args.get("force_level") or "auto").strip().lower(),
-            "rationale": rationale,
-            "handoff_binding": _handoff_binding(handoff),
-            "dry_run": self._dry_run,
-        }
         with self._io_lock:
+            if self.is_holding(side):
+                return {
+                    "state": "error",
+                    "code": "grasp_holding",
+                    "error": (
+                        f"eef_grasp currently holds on {self.held_sides()}; prepare_grasp would open the "
+                        "gripper. Call release first."
+                    ),
+                }
+            plan_id = f"plan_{uuid.uuid4().hex[:12]}"
+            committed = {
+                **plan,
+                "plan_id": plan_id,
+                "requested_force_level": str(args.get("force_level") or "auto").strip().lower(),
+                "rationale": rationale,
+                "handoff_binding": _handoff_binding(handoff),
+                "dry_run": self._dry_run,
+            }
             if self._dry_run:
                 send_result = {"state": "dry_run", "side": side, "position": plan["preshape_position"]}
                 steady = True
                 feedback = None
             else:
-                command_time = time.monotonic()
-                send_result = self._send_gripper(side, plan["preshape_position"])
-                stopped, steady, feedback = self._wait_settled(
-                    side, command_time, self._preshape_timeout_s, args.get("_cancel_event")
-                )
+                cancel_event = args.get("_cancel_event")
+                if cancel_event is not None and cancel_event.is_set():
+                    return {
+                        "state": "error",
+                        "code": "stopped_by_user",
+                        "error": "stop requested before the pre-open gripper command",
+                    }
+                self._mark_inflight(side)
+                try:
+                    command_time = time.monotonic()
+                    send_result = self._send_gripper(side, plan["preshape_position"])
+                    stopped, steady, feedback = self._wait_settled(
+                        side,
+                        command_time,
+                        self._preshape_timeout_s,
+                        args.get("_cancel_event"),
+                        target_position=plan["preshape_position"],
+                        require_target=True,
+                    )
+                finally:
+                    self._clear_inflight(side)
                 if not steady:
                     return {
                         "state": "error",
                         "code": "preshape_not_settled",
-                        "error": "gripper did not settle at the pre-open width; refusing to commit the grasp plan",
+                        "error": (
+                            "gripper did not reach and settle at the pre-open width; "
+                            "refusing to commit the grasp plan"
+                        ),
                         "feedback": feedback,
                     }
             with self._state_lock:
@@ -1287,88 +1416,133 @@ class PantherEefGraspPlugin:
         if side == "both":
             return {"state": "error", "error": "grasp supports one side: left or right"}
         try:
-            plan = self._resolve_grasp_plan(side, handoff, args)
-        except GraspPlanMismatch as exc:
-            return {"state": "error", "code": "grasp_plan_mismatch", "error": str(exc)}
-        except ValueError as exc:
-            return {"state": "error", "error": str(exc)}
-        try:
             wait_s = self._validate_wait(args)
         except ValueError as exc:
             return {"state": "error", "error": str(exc)}
-        if self._dry_run:
+        with self._io_lock:
+            try:
+                plan = self._resolve_grasp_plan(side, handoff, args)
+            except GraspPlanMismatch as exc:
+                return {"state": "error", "code": "grasp_plan_mismatch", "error": str(exc)}
+            except ValueError as exc:
+                return {"state": "error", "error": str(exc)}
+            if self._dry_run:
+                return {
+                    **plan,
+                    "state": "dry_run",
+                    "mode": action,
+                    "dry_run": True,
+                    "plan_id": plan.get("plan_id"),
+                    "prepared": plan.get("plan_id") is not None,
+                    "held": None,
+                    "confirmed_held": False,
+                    "hand_locked": self.is_holding(side),
+                    "held_sides": self.held_sides(),
+                    "object_detected": None,
+                    "grasp_status": "dry_run",
+                    "outcome": "dry_run",
+                    "feedback": None,
+                    "warnings": plan["warnings"],
+                }
+            curve = self._curve(side)
+            with self._state_lock:
+                stored_record = (
+                    dict(self._last_grasp_feedback[side])
+                    if side in self._last_grasp_feedback
+                    else None
+                )
+                already_holding = side in self._holding_sides
+            if already_holding and stored_record and stored_record.get("baseline_position") is not None:
+                # "hold"/repeated closure keeps the original pre-grasp baseline
+                # so a stationary already-contacted finger position is still
+                # recognised as the same grasp instead of waiting for new
+                # movement that cannot happen.
+                baseline = stored_record["baseline_position"]
+            else:
+                before = self._fresh_feedback(side)
+                baseline = before.get("position") if before is not None else None
+                if baseline is None and plan.get("plan_id") is not None:
+                    baseline = plan.get("preshape_position")
+            if baseline is None:
+                return {
+                    "state": "error",
+                    "code": "feedback_unavailable",
+                    "error": (
+                        "fresh gripper position feedback is required before closing; "
+                        "no command was sent"
+                    ),
+                }
+            cancel_event = args.get("_cancel_event")
+            if cancel_event is not None and cancel_event.is_set():
+                return {
+                    "state": "error",
+                    "code": "stopped_by_user",
+                    "error": "stop requested before the grasp closure command",
+                }
+            self._mark_inflight(side)
+            try:
+                command_time = time.monotonic()
+                send_result = self._send_gripper(side, plan["grasp_position"])
+                stopped, steady, feedback = self._wait_settled(
+                    side,
+                    command_time,
+                    wait_s,
+                    args.get("_cancel_event"),
+                    target_position=plan["grasp_position"],
+                    baseline_position=baseline,
+                    require_progress=True,
+                )
+                effort = feedback.get("effort") if feedback else None
+                evaluation = evaluate_grasp_feedback(
+                    plan["grasp_position"],
+                    stopped,
+                    effort,
+                    curve=curve,
+                    steady=steady,
+                    threshold=self._holding_threshold,
+                    contact_effort=self._contact_effort,
+                    effort_position_limit=self._effort_position_limit,
+                )
+                agg_held = evaluation["held"]
+                gripper_locked, held_sides = self._set_holding_latch(side, agg_held)
+                with self._state_lock:
+                    self._last_grasp_feedback[side] = {
+                        "plan_id": plan.get("plan_id"),
+                        "force_level": plan["force_level"],
+                        "grasp_type": "parallel",
+                        "commanded_position": plan["grasp_position"],
+                        "baseline_position": baseline,
+                        "grasp_width_mm": plan["grasp_width_mm"],
+                        "grasped_at_mono": time.monotonic(),
+                    }
+            finally:
+                self._clear_inflight(side)
             return {
-                **plan,
-                "state": "dry_run",
+                **send_result,
                 "mode": action,
-                "dry_run": True,
                 "plan_id": plan.get("plan_id"),
                 "prepared": plan.get("plan_id") is not None,
-                "held": None,
-                "confirmed_held": False,
-                "hand_locked": self.is_holding(side),
-                "held_sides": self.held_sides(),
-                "object_detected": None,
-                "grasp_status": "dry_run",
-                "outcome": "dry_run",
-                "feedback": None,
-                "warnings": plan["warnings"],
-            }
-        curve = self._curve(side)
-        with self._io_lock:
-            command_time = time.monotonic()
-            send_result = self._send_gripper(side, plan["grasp_position"])
-            stopped, steady, feedback = self._wait_settled(
-                side, command_time, wait_s, args.get("_cancel_event")
-            )
-            effort = feedback.get("effort") if feedback else None
-            evaluation = evaluate_grasp_feedback(
-                plan["grasp_position"],
-                stopped,
-                effort,
-                curve=curve,
-                steady=steady,
-                threshold=self._holding_threshold,
-                contact_effort=self._contact_effort,
-                effort_position_limit=self._effort_position_limit,
-            )
-        agg_held = evaluation["held"]
-        gripper_locked, held_sides = self._set_holding_latch(side, agg_held)
-        with self._state_lock:
-            self._last_grasp_feedback[side] = {
-                "plan_id": plan.get("plan_id"),
                 "force_level": plan["force_level"],
                 "grasp_type": "parallel",
-                "commanded_position": plan["grasp_position"],
+                "squeeze_mm": plan["squeeze_mm"],
+                "object_width_m": plan["object_width_m"],
+                "object_width_mm": plan["object_width_mm"],
+                "preshape_width_mm": plan["preshape_width_mm"],
                 "grasp_width_mm": plan["grasp_width_mm"],
-                "grasped_at_mono": time.monotonic(),
+                "grasp_position": plan["grasp_position"],
+                "held": agg_held,
+                "confirmed_held": agg_held is True,
+                "hand_locked": gripper_locked,
+                "gripper_locked": gripper_locked,
+                "held_sides": held_sides,
+                "object_detected": evaluation["object_detected"],
+                "grasp_status": evaluation["status"],
+                "outcome": _outcome(evaluation["status"]),
+                "feedback": evaluation,
+                "align_and_insert": plan["align_and_insert"],
+                "warnings": plan["warnings"],
+                "dry_run": False,
             }
-        return {
-            **send_result,
-            "mode": action,
-            "plan_id": plan.get("plan_id"),
-            "prepared": plan.get("plan_id") is not None,
-            "force_level": plan["force_level"],
-            "grasp_type": "parallel",
-            "squeeze_mm": plan["squeeze_mm"],
-            "object_width_m": plan["object_width_m"],
-            "object_width_mm": plan["object_width_mm"],
-            "preshape_width_mm": plan["preshape_width_mm"],
-            "grasp_width_mm": plan["grasp_width_mm"],
-            "grasp_position": plan["grasp_position"],
-            "held": agg_held,
-            "confirmed_held": agg_held is True,
-            "hand_locked": gripper_locked,
-            "gripper_locked": gripper_locked,
-            "held_sides": held_sides,
-            "object_detected": evaluation["object_detected"],
-            "grasp_status": evaluation["status"],
-            "outcome": _outcome(evaluation["status"]),
-            "feedback": evaluation,
-            "align_and_insert": plan["align_and_insert"],
-            "warnings": plan["warnings"],
-            "dry_run": False,
-        }
 
     def _action_check(self, args: dict) -> dict:
         handoff = self._parse_handoff(args.get("handoff"))
@@ -1378,108 +1552,133 @@ class PantherEefGraspPlugin:
             return {"state": "error", "error": str(exc)}
         if side == "both":
             return {"state": "error", "error": "check_grasp supports one side: left or right"}
-        with self._state_lock:
-            record = dict(self._last_grasp_feedback[side]) if side in self._last_grasp_feedback else None
-        if record is None:
+        with self._io_lock:
+            with self._state_lock:
+                record = dict(self._last_grasp_feedback[side]) if side in self._last_grasp_feedback else None
+            if record is None:
+                return {
+                    "state": "error",
+                    "code": "no_grasp_plan",
+                    "error": f"no executed grasp to check for {side}; run prepare_grasp -> grasp first",
+                }
+            curve = self._curve(side)
+            if self._dry_run:
+                return {
+                    "state": "dry_run",
+                    "mode": "check_grasp",
+                    "side": side,
+                    "plan_id": record.get("plan_id"),
+                    "held": None,
+                    "confirmed_held": False,
+                    "object_detected": None,
+                    "grasp_status": "dry_run",
+                    "outcome": "dry_run",
+                    "feedback": None,
+                    "dry_run": True,
+                }
+            position, steady, fb = self._observe_settled(
+                side,
+                self._check_settle_s,
+                args.get("_cancel_event"),
+                target_position=record["commanded_position"],
+                baseline_position=record.get("baseline_position"),
+                require_progress=True,
+            )
+            evaluation = evaluate_grasp_feedback(
+                record["commanded_position"],
+                position,
+                fb.get("effort") if fb else None,
+                curve=curve,
+                steady=steady,
+                threshold=self._holding_threshold,
+            )
+            agg_held = evaluation["held"]
+            gripper_locked, held_sides = self._set_holding_latch(side, agg_held)
             return {
-                "state": "error",
-                "code": "no_grasp_plan",
-                "error": f"no executed grasp to check for {side}; run prepare_grasp -> grasp first",
-            }
-        curve = self._curve(side)
-        if self._dry_run:
-            return {
-                "state": "dry_run",
+                "state": "ok",
                 "mode": "check_grasp",
                 "side": side,
                 "plan_id": record.get("plan_id"),
-                "held": None,
-                "confirmed_held": False,
-                "object_detected": None,
-                "grasp_status": "dry_run",
-                "outcome": "dry_run",
-                "feedback": None,
-                "dry_run": True,
+                "force_level": record.get("force_level"),
+                "grasp_type": "parallel",
+                "held": agg_held,
+                "confirmed_held": agg_held is True,
+                "hand_locked": gripper_locked,
+                "gripper_locked": gripper_locked,
+                "held_sides": held_sides,
+                "object_detected": evaluation["object_detected"],
+                "grasp_status": evaluation["status"],
+                "outcome": _outcome(evaluation["status"]),
+                "feedback": evaluation,
             }
-        position, steady, fb = self._observe_settled(
-            side, self._check_settle_s, args.get("_cancel_event")
-        )
-        evaluation = evaluate_grasp_feedback(
-            record["commanded_position"],
-            position,
-            fb.get("effort") if fb else None,
-            curve=curve,
-            steady=steady,
-            threshold=self._holding_threshold,
-        )
-        agg_held = evaluation["held"]
-        gripper_locked, held_sides = self._set_holding_latch(side, agg_held)
-        return {
-            "state": "ok",
-            "mode": "check_grasp",
-            "side": side,
-            "plan_id": record.get("plan_id"),
-            "force_level": record.get("force_level"),
-            "grasp_type": "parallel",
-            "held": agg_held,
-            "confirmed_held": agg_held is True,
-            "hand_locked": gripper_locked,
-            "gripper_locked": gripper_locked,
-            "held_sides": held_sides,
-            "object_detected": evaluation["object_detected"],
-            "grasp_status": evaluation["status"],
-            "outcome": _outcome(evaluation["status"]),
-            "feedback": evaluation,
-        }
 
     def _action_release(self, args: dict) -> dict:
         handoff = self._parse_handoff(args.get("handoff"))
         raw_side = args.get("side")
-        if (not raw_side or str(raw_side).strip().lower() == "auto") and handoff is None:
-            held = self.held_sides()
-            if len(held) == 1:
-                raw_side = held[0]
-            elif len(held) > 1:
-                return {
-                    "state": "error",
-                    "error": "both grippers hold objects; release one side explicitly (left or right)",
-                }
-        try:
-            side = normalize_side(raw_side, handoff=handoff)
-        except ValueError as exc:
-            return {"state": "error", "error": str(exc)}
-        if side == "both":
-            return {"state": "error", "error": "release supports one side: left or right"}
-        if self._dry_run:
-            send_result = {"state": "dry_run", "side": side, "position": self._open_position}
-        else:
-            with self._io_lock:
-                command_time = time.monotonic()
-                send_result = self._send_gripper(side, self._open_position)
-                _stopped, steady, feedback = self._wait_settled(
-                    side, command_time, self._preshape_timeout_s, args.get("_cancel_event")
-                )
+        with self._io_lock:
+            if (not raw_side or str(raw_side).strip().lower() == "auto") and handoff is None:
+                held = self.held_sides()
+                if len(held) == 1:
+                    raw_side = held[0]
+                elif len(held) > 1:
+                    return {
+                        "state": "error",
+                        "error": "both grippers hold objects; release one side explicitly (left or right)",
+                    }
+            try:
+                side = normalize_side(raw_side, handoff=handoff)
+            except ValueError as exc:
+                return {"state": "error", "error": str(exc)}
+            if side == "both":
+                return {"state": "error", "error": "release supports one side: left or right"}
+            if self._dry_run:
+                send_result = {"state": "dry_run", "side": side, "position": self._open_position}
+            else:
+                cancel_event = args.get("_cancel_event")
+                if cancel_event is not None and cancel_event.is_set():
+                    return {
+                        "state": "error",
+                        "code": "stopped_by_user",
+                        "error": "stop requested before the release command",
+                    }
+                self._mark_inflight(side)
+                try:
+                    command_time = time.monotonic()
+                    send_result = self._send_gripper(side, self._open_position)
+                    _stopped, steady, feedback = self._wait_settled(
+                        side,
+                        command_time,
+                        self._preshape_timeout_s,
+                        args.get("_cancel_event"),
+                        target_position=self._open_position,
+                        require_target=True,
+                    )
+                finally:
+                    self._clear_inflight(side)
                 if not steady:
                     return {
                         "state": "error",
                         "code": "release_not_settled",
-                        "error": "gripper did not settle at the open position; holding latch retained",
+                        "error": (
+                            "gripper did not reach and settle at the open position; "
+                            "holding latch retained"
+                        ),
                         "feedback": feedback,
                     }
-        with self._state_lock:
-            self._holding_sides.discard(side)
-            self._committed_grasps.pop(side, None)
-            self._last_grasp_feedback.pop(side, None)
-        return {
-            **send_result,
-            "mode": "release",
-            "released": True,
-            "held": False,
-            "confirmed_held": False,
-            "hand_locked": self.is_holding(side),
-            "held_sides": self.held_sides(),
-            "dry_run": self._dry_run,
-        }
+            with self._state_lock:
+                self._holding_sides.discard(side)
+                self._committed_grasps.pop(side, None)
+                self._last_grasp_feedback.pop(side, None)
+            return {
+                **send_result,
+                "mode": "release",
+                "released": True,
+                "held": False,
+                "confirmed_held": False,
+                "hand_locked": self.is_holding(side),
+                "held_sides": self.held_sides(),
+                "dry_run": self._dry_run,
+            }
 
     def _action_start(self, args: dict) -> dict:
         in_topic = str(args.get("input_topic") or "").strip()

@@ -100,6 +100,14 @@ grasp 任务 → PantherEefGraspPlugin.prepare_grasp/grasp/check_grasp/release
   `COMPLETED / PARTIAL / STALLED / FAULT / STOPPED` 是结果分类。
   默认完成容差见 `grasp_config.yaml` 的 `stage_tolerances`（预抓取 20 mm、
   接近 12 mm、抬升 15 mm；必须现场校准，不是已测量值）。
+- 正常稳态误差不会在保持段被判成停滞：停滞判定只在**规划 setpoint 本身已开始
+  有效运动**（相对轨迹起点超过 `stall_progress_rad`）且仍在要求运动时才启用。
+  命令到达终点后的持续偏差属于稳态误差，按 `COMPLETED/PARTIAL` 分类。
+- `pick` 的中间阶段允许有限度的 `PARTIAL`：预抓取/接近结果必须同时落在
+  `partial_handoff` 配置的残差边界内（默认预抓取 50 mm / 0.20 rad，接近
+  30 mm / 0.15 rad），超出边界仍中止；接近后的最终夹持是否成功始终由真实
+  夹爪位置反馈决定。抬升只有在 `lift_partial_min_progress_ratio`（默认 0.75）
+  以上的实测上升量且抬升后持物仍被确认时，才接受 `PARTIAL` 抬升结果。
 
 ## 5. OmniPicker 夹爪与持物判断
 
@@ -114,6 +122,10 @@ grasp 任务 → PantherEefGraspPlugin.prepare_grasp/grasp/check_grasp/release
   未稳定为 `uncertain`，无新鲜反馈为 `no_feedback`，都不算持物成功，也不会进入抬升。
   `effort` 只作为诊断信息返回；**不参与持物判断**。PR #715 已实测记录：夹空与夹住时
   effort 都可能达到同一固定限值，不能当力传感器用。
+- `settled` 本身不被当成“已执行结果”：预张开/释放必须真正到达目标位置容差
+  `settle_position_tolerance`（默认 0.02 归一化位置）；闭合夹持必须在命令后测得
+  从命令前开度向闭合方向的实际移动，静止的旧位置不会被当成持物证据。
+  `check_grasp` 复用握持时的基线，同样要求闭合证据；夹爪卡死时 `release` 不会清除持物锁。
 - 夹爪反馈新鲜度、稳定等待和超时可在 `config.yaml` 的 `plugins.eef_grasp` 中调。
   `check_grasp` 只读复查，不会自动张开夹爪。
 - 持物锁：`held == true` 或 `held == null`（不确定）都会保持保护锁；
@@ -129,13 +141,24 @@ grasp 任务 → PantherEefGraspPlugin.prepare_grasp/grasp/check_grasp/release
 - 动作被 stop/异常中断时，只保留已经实际发送的部分；未到达的路点不写入历史。
 - `undo` 只撤销最近一条记录，要求当前实测末端与记录终点在
   `history_rebind_tol_rad` 内；不满足时拒绝重放并提示检查/恢复，不强行归位。
+- 部分撤销/归位后，会按**实测当前关节位置**截断剩余历史，不会保留超过当前位置的
+  未来路点；反向执行中若反馈丢失，先标记 `needs_resync` 并拒绝下一次回放，
+  `recover` 读到新鲜反馈后再重新同步历史终点。
 - `home` 在动作前校验整条逆向历史链：逐条检查当前姿态、夹爪持物情况、
   路径限位与工作空间；然后逐条逆序执行，每完成一条才从历史弹出。
+- 没有任何历史时，`home` 返回 `NO_HISTORY`，不会声称已经在初始位；历史曾因
+  `max_history_records` 被淘汰时返回 `home_history_unavailable`，要求重新规划或
+  显式控制，不会返回虚假的 `COMPLETED`。
 - `place` 只接受最近一条为 `lift` 的记录，沿其运动路径下降且不发送夹爪命令。
+  下降完成后仍会复查持物；若下降过程中失持，返回 `grasp_lost` 且不把 `placed` 置为 true。
 - 整个历史回放不发送任何夹爪开合指令；持物时保持夹爪闭合。普通可恢复异常后
   用 `recover` 重新读取反馈和控制器就绪状态，保留持物锁与历史，不要求重启。
 - `stop` 在另一 HTTP/MCP 线程处理，设置独立停止事件；控制环每个 tick 检查它。
   这能停止继续下发目标并让 `arm_servo` 停流/恢复控制器；它**不替代硬件急停**。
+- 夹爪等待使用停止事件的可中断等待；`stop` 检查先于每个夹爪命令发送。
+- 抓取任务活动期间，外部 `arm_servo.start`、`eef_grasp` 的写动作以及
+  `arm_control/teleop_control`/普通 `gripper` 都会被拒绝；任务自身通过内部
+  入口使用同一底层控制器，避免并发抢占。
 
 ## 7. 真实安全保护与物理依据
 
@@ -296,6 +319,8 @@ python -m pytest \
    历史路径归位 → 多次重复抓取与成功率记录。
 8. 记录任何过载/碰撞/夹爪异常样本及恢复步骤；不要把本 README 的容差和默认值当作
    已通过硬件认证的阈值。
+9. `partial_handoff`、`lift_partial_min_progress_ratio`、`settle_position_tolerance`
+   是本次审查后为正常稳态误差设定的**可调起点**，尚未在真机上标定，不能当作已验收阈值。
 
 ## 13. 参考实现与审查来源
 

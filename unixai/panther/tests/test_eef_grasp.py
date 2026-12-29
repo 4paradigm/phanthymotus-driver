@@ -74,7 +74,10 @@ class FakeGripperDevice:
         self.responses = {"right": "held", "left": "held"}
         self.positions = {"right": 0.927, "left": 0.927}
         self.efforts = {"right": 0.0, "left": 0.0}
-        self.received = {"right": None, "left": None}
+        # A live gripper publishes joint feedback continuously, including
+        # before the first command.  Seed a fresh sample so pre-command
+        # position can be used as the closure baseline.
+        self.received = {"right": time.monotonic(), "left": time.monotonic()}
         self.commands = []
         self._poll_seq = 0
 
@@ -375,6 +378,70 @@ class PluginWorkflowTest(unittest.TestCase):
         self.assertFalse(self.plugin.is_holding("right"))
         self.assertEqual(len(self.device.commands), commands)
 
+    def test_prepare_refuses_when_gripper_never_reaches_preshape(self):
+        def stuck(side, position):
+            self.device.commands.append((side, float(position)))
+            self.device.received[side] = time.monotonic()
+
+        self.device.eef_grasp_command = stuck
+        res = self.plugin.dispatch("prepare_grasp", {"handoff": handoff()})
+        self.assertEqual(res["state"], "error")
+        self.assertEqual(res["code"], "preshape_not_settled")
+        self.assertEqual(self.plugin.committed_grasps(), {})
+        self.assertAlmostEqual(self.device.positions["right"], 0.927)
+
+    def test_grasp_does_not_confirm_stationary_old_position(self):
+        prepared = self.plugin.dispatch("prepare_grasp", {"handoff": handoff()})
+        self.assertTrue(prepared["prepared"])
+
+        def stuck_at_preshape(side, position):
+            # Command accepted, but the actuator has not moved from the
+            # pre-command pose yet.  A settled old pose must not be reported
+            # as a confirmed grasp.
+            self.device.commands.append((side, float(position)))
+            self.device.received[side] = time.monotonic()
+
+        self.device.eef_grasp_command = stuck_at_preshape
+        res = self.plugin.dispatch("grasp", {"handoff": handoff(), "wait_s": 0.05})
+        self.assertFalse(res["confirmed_held"])
+        self.assertIsNone(res["held"])
+        self.assertEqual(res["outcome"], "uncertain")
+        self.assertEqual(res["grasp_status"], "uncertain")
+        self.assertTrue(self.plugin.is_holding("right"))
+
+    def test_check_grasp_does_not_confirm_without_closure_evidence(self):
+        prepared = self.plugin.dispatch("prepare_grasp", {"handoff": handoff()})
+        self.plugin.dispatch("grasp", {"handoff": handoff(), "wait_s": 0.2})
+        self.assertTrue(self.plugin.is_holding("right"))
+        self.plugin._check_settle_s = 0.05
+        # Fingers are back at the pre-grasp open pose; being stationary there
+        # is not evidence that an object is held.
+        self.device.positions["right"] = prepared["preshape_position"]
+        self.device.received["right"] = time.monotonic()
+        check = self.plugin.dispatch("check_grasp", {"side": "right"})
+        self.assertFalse(check["confirmed_held"])
+        self.assertIsNone(check["held"])
+        self.assertEqual(check["outcome"], "uncertain")
+        self.assertTrue(self.plugin.is_holding("right"))
+
+    def test_release_keeps_holding_latch_if_gripper_never_opens(self):
+        self.plugin.dispatch("prepare_grasp", {"handoff": handoff()})
+        self.plugin.dispatch("grasp", {"handoff": handoff(), "wait_s": 0.2})
+        self.assertTrue(self.plugin.is_holding("right"))
+        held_position = self.device.positions["right"]
+
+        def stuck_closed(side, position):
+            self.device.commands.append((side, float(position)))
+            self.device.received[side] = time.monotonic()
+
+        self.device.eef_grasp_command = stuck_closed
+        res = self.plugin.dispatch("release", {"side": "right"})
+        self.assertEqual(res["state"], "error")
+        self.assertEqual(res["code"], "release_not_settled")
+        self.assertTrue(self.plugin.is_holding("right"))
+        self.assertIn("right", self.plugin.committed_grasps())
+        self.assertAlmostEqual(self.device.positions["right"], held_position)
+
     def test_check_grasp_before_any_grasp_errors(self):
         res = self.plugin.dispatch("check_grasp", {"side": "right"})
         self.assertEqual(res["state"], "error")
@@ -491,6 +558,33 @@ class PluginWorkflowTest(unittest.TestCase):
         timer.cancel()
         self.assertFalse(steady)
         self.assertLess(elapsed, 1.0)
+
+    def test_inflight_gripper_command_is_protected_from_other_owners(self):
+        self.plugin._mark_inflight("right")
+        self.assertTrue(self.plugin.is_holding("right"))
+        self.assertEqual(self.plugin.held_sides(), ["right"])
+        self.plugin._clear_inflight("right")
+        self.assertFalse(self.plugin.is_holding("right"))
+
+    def test_stop_bridge_signals_cancel_before_waiting_for_io_lock(self):
+        worker_stop = threading.Event()
+        closing = threading.Event()
+        self.plugin._bridge_stop = worker_stop
+        self.plugin._bridge_closing = closing
+        self.plugin._bridge_worker = None
+        self.plugin._bridge_process = None
+        self.plugin._bridge_inbox = None
+        self.plugin._io_lock.acquire()
+        thread = threading.Thread(target=self.plugin._stop_bridge)
+        try:
+            thread.start()
+            self.assertTrue(worker_stop.wait(0.3))
+            self.assertTrue(closing.is_set())
+        finally:
+            self.plugin._io_lock.release()
+            thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(self.plugin._bridge_stop)
 
 
 if __name__ == "__main__":

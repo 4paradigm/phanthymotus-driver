@@ -57,6 +57,10 @@ approach:
   standoff_m: 0.06
   lift_default_m: 0.10
   lift_max_m: 0.25
+  # A lift motion classified PARTIAL is accepted only when the post-lift
+  # gripper feedback still confirms holding AND measured upward progress
+  # reaches this fraction of the requested lift.  Tune on the real robot.
+  lift_partial_min_progress_ratio: 0.75
   # The approach axis is the TCP +Z axis (wrist -> fingertips).  This makes a
   # straight insertion/pull-back direction for both top-down and side grasps.
   approach_axis: tcp_z_plus
@@ -82,6 +86,19 @@ stage_tolerances:
     rot_rad: 0.15
   undo:
     pos_m: 0.025
+    rot_rad: 0.15
+
+# Bounded hand-off acceptance for intermediate pick stages that finish with a
+# normal steady-state servo offset (classified PARTIAL by the completion
+# tolerance above).  These are still starting points for on-site tuning; a
+# PARTIAL result outside these bounds aborts the pick.  The final grasp result
+# is always gated by fresh gripper position feedback, not by motion success.
+partial_handoff:
+  pregrasp:
+    pos_m: 0.050
+    rot_rad: 0.20
+  approach:
+    pos_m: 0.030
     rot_rad: 0.15
 
 # Basic pre-motion geometric screen.  The vendor repo has no collision mesh
