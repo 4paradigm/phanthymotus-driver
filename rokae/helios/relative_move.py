@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 import urllib.request
-from concurrent.futures import Future
+from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
@@ -75,14 +75,23 @@ def _arg(args, key):
     return value
 
 
+@dataclass
+class ServoStop:
+    action_id: ActionId = field(default_factory=lambda: ActionId(f"helios_stop_{uuid4().hex[:12]}"))
+    sent: threading.Event = field(default_factory=threading.Event)
+    result: dict | None = None
+
+
 class BaseControl:
     """One admission lock and servo reservation per physical base, shared before startup."""
 
     def __init__(self, owner):
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
         self.cards = (owner,)
         self.owner = self.cancel = self.resting = None
-        self.servo_stop = None
+        self.servo_running = False
+        self.draining = False
+        self.waiters = {}  # One request per tool/action in each servo session.
 
     def interrupt_servo(self):
         # Called with lock held. Never join the owner or queue the user's move.
@@ -90,6 +99,64 @@ class BaseControl:
             return False
         self.cancel.set()
         return True
+
+    def request_stop(self, session, tool, action, notify):
+        """Called under the base lock after signalling cancellation."""
+        key = (tool, action, session)
+        if self.draining or key in self.waiters:
+            return {"state": "error", "stopped": False, "error": "driver shutting down or stop already pending"}
+        request = ServoStop()
+        self.waiters[key] = request
+        try:
+            threading.Thread(target=self._report_stop, args=(key, request, notify), daemon=True).start()
+        except (RuntimeError, OSError):
+            del self.waiters[key]
+            return {"state": "error", "stopped": False, "error": "could not start stop waiter"}
+        return {"state": "stopping", "stopped": False, "action_id": request.action_id}
+
+    def response_sent(self, action_id):
+        with self.lock:
+            for request in self.waiters.values():
+                if request.action_id == action_id:
+                    request.sent.set()
+                    return True
+        return False
+
+    def settle(self, session, result):
+        # Under the base lock. An old session can never settle a newer request.
+        if self.draining:  # Shutdown has already ended the wait for physical evidence.
+            return
+        for (_, _, token), request in self.waiters.items():
+            if token is session and request.result is None:
+                request.result = result
+        self.lock.notify_all()
+
+    def _report_stop(self, key, request, notify):
+        try:
+            with self.lock:
+                self.lock.wait_for(lambda: request.result is not None or self.draining, SERVO_STOP_WAIT_S)
+                result = request.result
+            if result is None:
+                result = {"state": "error", "stopped": False, "error": "stop unconfirmed at timeout or shutdown"}
+            elif key[1] == "stop_move" and result["stopped"]:
+                result = {"state": "idle", "stopped": True, "stop_confirmed": True}
+            if not request.sent.wait(RESPONSE_WAIT_S):
+                print(f"[helios-move] {request.action_id} response_sent not seen before completion", flush=True)
+            status = "error" if result["state"] == "error" else "completed"
+            notify(request.action_id, status, result)
+        except Exception as exc:  # noqa: BLE001 - report transport failures with the matching ACP id
+            print(f"[helios-move] ACP callback failed for {request.action_id}: {type(exc).__name__}", flush=True)
+        finally:
+            with self.lock:
+                del self.waiters[key]
+                self.lock.notify_all()
+
+    def drain_stops(self, timeout):
+        # Wake every outstanding request together. Callbacks run outside the lock.
+        with self.lock:
+            self.draining = True
+            self.lock.notify_all()
+            return self.lock.wait_for(lambda: not self.waiters, timeout)
 
 
 class HeliosRelativeMove:
@@ -142,22 +209,26 @@ class HeliosRelativeMove:
                     or self._stop_fault is not None or self._base_taken()):
                 raise ValueError("base busy or stop unconfirmed")
             # A restored interlock has no live owner that can produce a stop receipt.
-            self.base.servo_stop = None if interlocked else Future()
+            self.base.servo_running = not interlocked
             self.base.owner, self.base.cancel = self, cancel
             resting, self.base.resting = self.base.resting, None
             return resting
 
-    def finish_servo(self, cancel, resting=None, *, confirmed=None):
+    def finish_servo(self, cancel, resting=None, *, confirmed=None, state="idle", fault=None):
         """Publish this session's outcome once. A failed stop keeps the reservation."""
         with self.base.lock:
             if self.base.owner is not self or self.base.cancel is not cancel:
                 return
-            result, self.base.servo_stop = self.base.servo_stop, None
+            self.base.servo_running = False
             if confirmed is not False:
                 self.base.resting = resting
                 self.base.owner = self.base.cancel = None
-            if result is not None:
-                result.set_result(confirmed)
+            if confirmed is True:
+                result = {"state": state, "stopped": True, "stop_confirmed": True, "error": fault}
+            else:
+                result = {"state": "error", "stopped": False, "stop_confirmed": confirmed,
+                          "error": fault or "no confirmed stop; check base_servo.info"}
+            self.base.settle(cancel, result)
 
     def motion_conflict(self):
         """Report this move worker's admission veto without exposing its lock or stop state."""
@@ -216,6 +287,8 @@ class HeliosRelativeMove:
 
     def response_sent(self, action_id):
         """MCP response hook: the caller now knows action_id, so its completion may be posted."""
+        if self.base.response_sent(action_id):
+            return
         with self._lock:
             event = self._responses.get(action_id)
         if event is not None:
@@ -356,29 +429,20 @@ class HeliosRelativeMove:
 
     def _stop_move_async(self):
         """The active worker owns braking. Wait for that exact session outside the locks."""
-        stop_id = f"helios_stop_{uuid4().hex[:12]}"
         with self.base.lock, self._lock:
-            servo_stop = self.base.servo_stop
             if self.base.interrupt_servo():
-                if servo_stop is None:
+                if not self.base.servo_running:
                     return {"state": "error", "stopped": False, "error": "stop unconfirmed; check base_servo.info"}
-                if self._stops_pending:
-                    return {"state": "error", "stopped": False, "error": "servo stop already pending on this card"}
-            elif self._proc is None and self._stop_fault is None and not self._stops_pending:
+                return self.base.request_stop(self.base.cancel, self.PREFIX, "stop_move", self._notify)
+            if self._proc is None and self._stop_fault is None and not self._stops_pending:
                 return {"state": "idle", "stopped": False}
+            stop_id = f"helios_stop_{uuid4().hex[:12]}"
             self._stops_pending += 1
             self._responses[stop_id] = threading.Event()
 
         def run():
             try:
-                if servo_stop is None:
-                    reply = self._stop_move()
-                elif servo_stop.result(timeout=SERVO_STOP_WAIT_S) is True:
-                    reply = {"state": "idle", "stopped": True, "stop_confirmed": True}
-                else:
-                    reply = {"state": "error", "stopped": False, "error": "no confirmed stop; check base_servo.info"}
-            except TimeoutError:
-                reply = {"state": "error", "stopped": False, "error": "stop confirmation timed out"}
+                reply = self._stop_move()
             except Exception as exc:  # noqa: BLE001 - accepted stops must post a terminal ACP result
                 reply = {"state": "error", "stopped": False, "error": f"stop failed: {exc}"}
             finally:
@@ -389,16 +453,13 @@ class HeliosRelativeMove:
             self._complete(stop_id, status, reply)
 
         try:
-            threading.Thread(target=run, daemon=servo_stop is None).start()
+            threading.Thread(target=run, daemon=True).start()
         except (RuntimeError, OSError):
             with self._lock:
                 self._stops_pending -= 1
                 self._responses.pop(stop_id, None)
             return {"state": "error", "stopped": False, "error": "could not start stop waiter"}
-        reply = {"state": "stopping", "action_id": ActionId(stop_id)}
-        if servo_stop is not None:
-            reply["stopped"] = False
-        return reply
+        return {"state": "stopping", "action_id": ActionId(stop_id)}
 
     def _stop_move(self):
         """Serialize stops; only a positive worker result clears an unconfirmed-stop fault."""

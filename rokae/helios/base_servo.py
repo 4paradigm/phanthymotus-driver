@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,7 +21,7 @@ from common.vendor_runtime import action_schema, tool
 
 from .chassis_move import MAX_ANGULAR_DEG_S, MAX_LINEAR_M_S
 from .feedback import positive_number
-from .relative_move import DRIVER_ROOT
+from .relative_move import DRIVER_ROOT, SERVO_STOP_WAIT_S, acp_notify
 from .relative_move_worker import (
     ANGULAR_ACCEL,
     AT_REST_M,
@@ -201,6 +202,8 @@ class HeliosBaseServo:
             self.enabled = False
         self.namespace, self.ros2 = namespace, ros2
         self.relative, self.read = relative, odometry.payload
+        self.base = relative.base
+        self._notify = partial(acp_notify, tool=self.PREFIX)
         self.lock = threading.Condition()
         self.node = self.sub = self.thread = None
         self.cancel = threading.Event()
@@ -234,6 +237,7 @@ class HeliosBaseServo:
             self.config_error = "cannot exclusively open persistent Navi interlock"
             self.stop_basis = "storage_error"
         # Restore the same reservation even if the new deployment is disarmed.
+        print(f"[base_servo] Navi interlock ({self.stop_basis}) blocks base_drive and loco_relative_move", flush=True)
         self.relative.reserve_servo(self.cancel, interlocked=True)
         self.cancel.set()
         self.state, self.fault = "error", "stop_unconfirmed"
@@ -263,7 +267,7 @@ class HeliosBaseServo:
         # Agent Core splits this list into model tools. The canvas dispatches
         # directly. Never ask a model to attest to site conditions.
         actions = {
-            "pause": ([], "请求暂停，stopping 期间须查询 info 核对停车与交权，保留故障"),
+            "pause": ([], "暂停伺服，按动作编号等待完成。空跑仅结束会话，实控核对停车与交权"),
             "info": ([], "只读会话状态与帧统计。error 表示会话故障，另查 stop_confirmed、zero_accepted 和 released 判断停车与交权"),
         }
         schema = action_schema(actions, {
@@ -284,6 +288,7 @@ class HeliosBaseServo:
         schema["x-action-params"]["info"]["readOnly"] = True
         schema.update({
             "x-resource": "base", "x-is-dangerous": True,
+            "x-completion": {"actions": ["pause", "stop"], "timeout": SERVO_STOP_WAIT_S + 15},
             "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                         "on_interrupt_all": {"action": "pause"}}})
         card = tool(self.PREFIX, "actuator", "执行官方 Navi 连续速度，前进 m/s、偏航 rad/s，默认空跑。",
@@ -294,6 +299,9 @@ class HeliosBaseServo:
     def start(self):
         # Bundle bootstrap must never arm, subscribe or open a vendor client.
         pass
+
+    def response_sent(self, action_id):
+        self.base.response_sent(action_id)
 
     def begin_shutdown(self):
         # Block admission and signal the worker before the bundle drains the arm.
@@ -309,20 +317,29 @@ class HeliosBaseServo:
             # Budget 25 s for stop_only, 2.5 s for feedback and the remaining
             # 2.5 s for launch and cleanup. A timeout never counts as success.
             timeout = RETRY_TIMEOUT_S + 5 if self.retry_id else ADMIT_WAIT_S + CLEANUP_WAIT_S + 4
-        deadline = time.monotonic() + timeout
-        if thread:
-            thread.join(timeout=timeout)
-        with self.lock:
-            # Read-only recover runs on the request thread. Share the join budget
-            # and keep the interlock open until it publishes its final state.
-            remaining = max(0., deadline - time.monotonic())
-            if (thread and thread.is_alive()) or not self.lock.wait_for(
-                    lambda: self.state != "stopping", timeout=remaining):
-                raise RuntimeError("base_servo stop unconfirmed; operation still in progress")
-            if self.marker:
-                self.marker.close()
-            if self.confirmed is False:
-                raise RuntimeError("base_servo stop unconfirmed; verify physical stop and control ownership on site")
+        started = time.monotonic()
+        try:
+            if thread:
+                thread.join(timeout=timeout)
+            with self.lock:
+                # Read-only recover runs on the request thread and shares the join budget.
+                remaining = max(0., started + timeout - time.monotonic())
+                if (thread and thread.is_alive()) or not self.lock.wait_for(
+                        lambda: self.state != "stopping", timeout=remaining):
+                    raise RuntimeError("base_servo stop unconfirmed; operation still in progress")
+                if self.marker:
+                    self.marker.close()
+                if self.confirmed is False:
+                    raise RuntimeError("base_servo stop unconfirmed; verify physical stop and control ownership on site")
+        finally:
+            # All callbacks run concurrently. Bound the entire servo shutdown to
+            # its service allocation, including a missing response hook or stalled POST.
+            left = started + SERVO_STOP_WAIT_S - time.monotonic()
+            drained = self.base.drain_stops(max(0., min(10., left)))
+            if not drained:
+                print("[base_servo] ACP shutdown deadline expired", flush=True)
+        if not drained:
+            raise RuntimeError("base_servo ACP stop callbacks still in progress")
         # DriverBundle logs stop exceptions and continues cleaning up other plugins.
         # Only a completed stop may report success to this driver's entry point.
         self.shutdown_ok = True
@@ -600,12 +617,18 @@ class HeliosBaseServo:
                 if action == "stop" and self.state == "error" and self.confirmed is not False:
                     self.fault = None
                     self.state = "idle"
-                if self.state in ("ready", "loading", "stopping"):
-                    self.state = "stopping"
-                elif self.state == "paused" and action == "stop":
+                if self.state == "paused" and action == "stop":
                     self.state = "idle"
                 self.want_idle = action == "stop" or self.want_idle
-                return self._info()
+                if self.state not in ("ready", "loading", "stopping"):
+                    return self._info()
+                self.state = "stopping"
+                with self.base.lock:
+                    if self.closing or (not self.dry and not self.base.servo_running):
+                        return {"state": "error", "error": "shutdown or recovery in progress; check base_servo.info",
+                                "retry_id": self.retry_id}
+                    reply = self.base.request_stop(self.cancel, self.PREFIX, action, self._notify)
+                return {**self._info(), **reply}
             if action not in ("start", "resume"):
                 return None
             if self.closing:
@@ -685,14 +708,19 @@ class HeliosBaseServo:
             with ExitStack() as cleanup, self.lock:
                 self.cancel.set()
                 self._hold()
-                if not self.dry:
-                    if self.confirmed is not False:
-                        self._set_pending(False)  # Storage failure sets confirmed=False and keeps the interlock.
-                    self.relative.finish_servo(self.cancel, resting, confirmed=self.confirmed)
+                if not self.dry and self.confirmed is not False:
+                    self._set_pending(False)  # Storage failure marks the stop unconfirmed.
                 if self.confirmed is False or self.fault:
                     self.state = "error"
                 else:
                     self.state = "idle" if self.want_idle else "paused"
+                if self.dry:
+                    with self.base.lock:
+                        self.base.settle(self.cancel, {"state": self.state, "error": self.fault, "dry_run": True,
+                                                      "stop_confirmed": None, "stopped": False})
+                else:
+                    self.relative.finish_servo(self.cancel, resting, confirmed=self.confirmed,
+                                               state=self.state, fault=self.fault)
                 self._detach(cleanup)
             if self.fault:
                 print(f"[base_servo] {self.fault} zero={self.zeroed} released={self.released} "

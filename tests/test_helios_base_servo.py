@@ -45,6 +45,7 @@ def make(config=None, *, state_dir=None):
     if card.marker:
         weakref.finalize(card, card.marker.close)
     card._subscribe = lambda session: None
+    card._notify = lambda *_: None
     return card
 
 
@@ -94,7 +95,7 @@ def test_cold_descriptor_and_image():
     tool, = bundle.get_all_tools()
     assert tool["type"] == "actuator" and tool["topic_in"][0]["format"] == "control/velocity"
     assert tool["inputSchema"]["x-hooks"]["on_interrupt_motion"]["action"] == "pause"
-    assert "x-completion" not in tool["inputSchema"]  # operator polls info, no Core pending action
+    assert tool["inputSchema"]["x-completion"]["actions"] == ["pause", "stop"]
     assert {"name": card.PREFIX, "type": "actuator"} in yaml.safe_load((DRIVER / "driver.yaml").read_text())["cards"]
     docker = (DRIVER / "Dockerfile").read_text()
     assert all(file in docker for file in ("common/control/", "base_servo.py", "base_servo_worker.py"))
@@ -115,7 +116,8 @@ def test_model_actions_cannot_arm_resume_or_attest_for_operator():
     assert bundle.dispatch("base_servo", {"action": "start"})["dry_run"]
     try:
         assert bundle.dispatch("base_servo", {"action": "info"})["state"] == "ready"
-        bundle.dispatch("base_servo", {"action": "stop"})
+        reply = bundle.dispatch("base_servo", {"action": "stop"})
+        bundle.action_response_sent(reply["action_id"])
         card.thread.join(1)
         assert card.state == "idle"
     finally:
@@ -273,7 +275,7 @@ def test_dry_run_lifecycle_no_sdk_and_no_old_frames(monkeypatch):
     assert card.dispatch("start", {"input_topic": servo.TOPIC})["state"] == "ready"
     old = card.cancel
     assert not card.relative.busy()
-    card.dispatch("pause", {})
+    card.response_sent(card.dispatch("pause", {})["action_id"])
     card.thread.join(1)
     msg = frame()
     assert card.dispatch("resume", {})["state"] == "ready"
@@ -340,7 +342,7 @@ def test_refused_move_does_not_signal_servo(attr, peer):
     if "action_id" in reply:
         drive.response_sent(reply["action_id"])
     card.relative.finish_servo(card.cancel)
-    wait_for(lambda: not drive._responses)
+    wait_for(lambda: not drive.base.waiters)
 
 
 def test_explicit_motion_interrupts_servo_and_unconfirmed_stop_blocks():
@@ -696,7 +698,7 @@ def close_third_speed_ctrl():
         if failure.endswith("_grant"):
             wait_for(lambda: log.exists() and "acquire" in log.read_text())
             if failure == "cancel_grant":
-                card.dispatch("stop", {})
+                card.response_sent(card.dispatch("stop", {})["action_id"])
             elif failure == "drift_grant":
                 card.read = lambda: dict(sample(), position=[.02, 0, None])
             else:
@@ -711,7 +713,7 @@ def close_third_speed_ctrl():
             wait_for(lambda: log.exists() and "acquire" in log.read_text())
             card._receive(frame(100), card.cancel)
             if failure == "cancel_wake":
-                card.dispatch("stop", {})
+                card.response_sent(card.dispatch("stop", {})["action_id"])
             if failure == "drift_wake":
                 card.read = lambda: dict(sample(), position=[.02, 0, None])
             if failure == "stale_wake":
@@ -788,7 +790,9 @@ def close_third_speed_ctrl():
             card.read = blocked
             assert entered.wait(1)
             try:
-                assert card.dispatch("pause", {})["state"] == "stopping"
+                reply = card.dispatch("pause", {})
+                assert reply["state"] == "stopping"
+                card.response_sent(reply["action_id"])
                 assert card.cancel.is_set()
             finally:
                 resume.set()
@@ -952,7 +956,9 @@ def test_report_visible_as_one_snapshot_before_rest_check(monkeypatch):
             return True
         assert card.cancel.is_set() and kwargs.get("cancel") is None
         assert card.relative.busy() and card.confirmed is False
-        assert card.dispatch("stop", {})["state"] == "stopping"
+        reply = card.dispatch("stop", {})
+        assert reply["state"] == "stopping"
+        card.response_sent(reply["action_id"])
         return True
 
     monkeypatch.setattr(servo, "stationary", stationary)
@@ -1007,7 +1013,9 @@ def test_stop_during_start_never_acquires(monkeypatch):
     card = make(LIVE)
     card.dispatch("start", LIVE_START)
     assert entered.wait(1)
-    assert card.dispatch("stop", {})["state"] == "stopping"
+    reply = card.dispatch("stop", {})
+    assert reply["state"] == "stopping"
+    card.response_sent(reply["action_id"])
     finish.set()
     card.thread.join(1)
     assert card.state == "idle" and not card.relative.busy()
@@ -1133,17 +1141,17 @@ def test_timed_request_interrupts_servo_without_queuing_or_false_stop(action):
     card.relative.finish_servo(threading.Event())
     assert card.relative.busy()
     card.relative.finish_servo(token)
-    wait_for(lambda: not drive._responses)
+    wait_for(lambda: not drive.base.waiters)
     assert not card.relative.busy() and not drive.busy()
 
 
 @pytest.mark.parametrize("confirmed", [True, False, None])
-def test_servo_stop_acp_tracks_one_session_and_waits_for_response(confirmed):
+def test_all_stop_entries_wait_for_same_session_and_response(confirmed):
     card = make(LIVE)
     drive = timed_peer(card)
     bundle = DriverBundle([card.relative, drive, card])
-    replies, notices = {}, {}
     entered, finish = threading.Event(), threading.Event()
+    results = {}
 
     def live():
         entered.set()
@@ -1153,32 +1161,115 @@ def test_servo_stop_acp_tracks_one_session_and_waits_for_response(confirmed):
     card._live = live
     assert card.dispatch("start", LIVE_START)["state"] == "loading"
     assert entered.wait(2)
+    requests = {}
     try:
-        for move in (card.relative, drive):
-            notices[move] = []
-            move._notify = lambda *event, target=move: notices[target].append(event)
-            reply = bundle.dispatch(move.PREFIX, {"action": "stop_move"})
-            assert reply["state"] == "stopping" and reply["stopped"] is False
-            assert reply["action_id"].response_mark and card.cancel.is_set()
-            replies[move] = reply["action_id"]
-            assert "error" in move.dispatch("stop_move", {})  # no duplicate waiter
-            assert not notices[move]
-        assert replies[card.relative] != replies[drive]
+        for source, action in ((card, "pause"), (drive, "stop_move"), (card.relative, "stop_move"), (card, "stop")):
+            source._notify = lambda aid, status, result, name=source.PREFIX: results.setdefault(
+                aid, []).append((name, status, result))
+            reply = bundle.dispatch(source.PREFIX, {"action": action})
+            assert reply["state"] == "stopping" and reply["action_id"].response_mark
+            requests[reply["action_id"]] = source.PREFIX
+        assert len(requests) == 4 and card.cancel.is_set()
+        for source, action in ((card, "pause"), (drive, "stop_move"), (card.relative, "stop_move")):
+            assert "error" in source.dispatch(action, {})
     finally:
         finish.set()
         card.thread.join(2)
-    assert not card.thread.is_alive() and not any(notices.values())
-    for move, action_id in replies.items():
-        bundle.action_response_sent(action_id)
-        wait_for(lambda target=move: notices[target])
-        (received_id, status, result), = notices[move]
-        assert received_id == action_id and not move._responses
-        assert result["stopped"] is (confirmed is True)
+    assert not results and not card.thread.is_alive()
+    for aid in reversed(requests):
+        bundle.action_response_sent(aid)
+    wait_for(lambda: len(results) == 4)
+    for aid, tool in requests.items():
+        (source, status, result), = results[aid]
+        assert source == tool and result["stopped"] is (confirmed is True)
         assert status == ("completed" if confirmed else "error")
     assert card.relative.busy() is (confirmed is False)
     if confirmed is False:
         reply = drive.dispatch("stop_move", {})
         assert "error" in reply and "action_id" not in reply and card.relative.busy()
+    wait_for(lambda: not card.base.waiters)
+
+
+def test_shutdown_resolves_all_outstanding_stops_on_worker_timeout():
+    card = make(LIVE)
+    card.relative.reserve_servo(card.cancel)
+    card.dry = card.confirmed = False
+    card.state = "ready"
+    card.thread = SimpleNamespace(join=lambda timeout: None, is_alive=lambda: True)
+    results = []
+    card._notify = card.relative._notify = lambda *args: results.append(args)
+    bundle = DriverBundle([card.relative, card])
+    ids = []
+    for tool, action in (("loco_relative_move", "stop_move"), ("base_servo", "pause")):
+        aid = bundle.dispatch(tool, {"action": action})["action_id"]
+        bundle.action_response_sent(aid)
+        ids.append(aid)
+    with pytest.raises(RuntimeError, match="in progress"):
+        card.stop()
+    assert {r[0] for r in results} == set(ids)
+    assert all(status == "error" and not reply["stopped"] for _, status, reply in results)
+    assert card.relative.busy() and not card.shutdown_ok
+    assert "error" in card.relative.dispatch("stop_move", {})
+    card.relative.finish_servo(card.cancel, confirmed=True)
+    assert len(results) == 2
+
+
+def test_callback_stall_cannot_hold_process_exit(monkeypatch):
+    card = make()
+    entered, release = threading.Event(), threading.Event()
+    daemon = []
+
+    def blocked_notify(*args):
+        daemon.append(threading.current_thread().daemon)
+        entered.set()
+        release.wait(3)
+
+    card._notify = blocked_notify
+    card.dispatch("start", {})
+    card.response_sent(card.dispatch("pause", {})["action_id"])
+    try:
+        assert entered.wait(1) and daemon == [True]
+        card.thread.join(1)
+        monkeypatch.setattr(servo, "SERVO_STOP_WAIT_S", 0)
+        with pytest.raises(RuntimeError, match="callbacks still in progress"):
+            card.stop()
+        assert not card.shutdown_ok
+    finally:
+        release.set()
+    wait_for(lambda: not card.base.waiters)
+
+
+def test_shutdown_without_response_hook_still_posts_once(monkeypatch):
+    from rokae.helios import relative_move
+    monkeypatch.setattr(relative_move, "RESPONSE_WAIT_S", 0)
+    notices = []
+    monkeypatch.setattr(servo, "acp_notify", lambda aid, status, result, tool: notices.append(
+        (aid, status, result["state"], tool)))
+    # Exercise the actual notification binding with a local transport.
+    with tempfile.TemporaryDirectory() as folder:
+        card = servo.HeliosBaseServo({}, "test", None, HeliosRelativeMove({}), SimpleNamespace(payload=sample),
+                                     state_dir=Path(folder))
+        card._subscribe = lambda session: None
+        card.dispatch("start", {})
+        aid = card.dispatch("stop", {})["action_id"]
+        card.stop()
+        card.response_sent(aid)
+        assert notices == [(aid, "completed", "idle", "base_servo")]
+        assert not card.base.waiters and card.shutdown_ok
+
+
+def test_dry_pause_completion_has_no_physical_stop_evidence():
+    card = make()
+    results = []
+    card._notify = lambda *args: results.append(args)
+    card.dispatch("start", {})
+    reply = card.dispatch("pause", {})
+    card.response_sent(reply["action_id"])
+    wait_for(lambda: results)
+    (aid, status, result), = results
+    assert aid == reply["action_id"] and status == "completed"
+    assert result["state"] == "paused" and result["stop_confirmed"] is None and not result["stopped"]
+    card.stop()
 
 
 def test_servo_stop_wait_timeout_does_not_release_or_complete_twice(monkeypatch):
@@ -1194,6 +1285,7 @@ def test_servo_stop_wait_timeout_does_not_release_or_complete_twice(monkeypatch)
     wait_for(lambda: notices)
     assert notices[0][1] == "error" and not notices[0][2]["stopped"] and move.busy()
     move.finish_servo(card.cancel, confirmed=True)
+    wait_for(lambda: not move.base.waiters)
     assert not move.busy() and len(notices) == 1 and not move._responses
 
 
@@ -1208,7 +1300,7 @@ def test_servo_stop_waiter_start_failure_still_cancels(monkeypatch):
     monkeypatch.setattr(threading.Thread, "start", fail)
     reply = move.dispatch("stop_move", {})
     assert "error" in reply and "action_id" not in reply and card.cancel.is_set()
-    assert move.busy() and not move._responses and not move._stops_pending
+    assert move.busy() and not move._responses and not move._stops_pending and not move.base.waiters
 
 
 def test_reservations_are_scoped_to_base_owner_and_session():
@@ -1637,7 +1729,7 @@ def test_watchdog_preserves_prior_fault(clock, values):
 
 def locked_servo():
     card = make(LIVE)
-    card.relative.reserve_servo(card.cancel)
+    card.relative.reserve_servo(card.cancel, interlocked=True)
     card.dry = card.confirmed = False
     card.state, card.fault = "error", "stop_unconfirmed"
     card.cancel.set()
@@ -1750,7 +1842,7 @@ def test_shutdown_timeout_keeps_recovery_interlock_open(monkeypatch):
     card.state = "stopping"
     budget = servo.ADMIT_WAIT_S + servo.CLEANUP_WAIT_S + 4
     card.thread = SimpleNamespace(join=lambda timeout: None, is_alive=lambda: False)
-    times = iter((0, budget))
+    times = iter((0, budget, budget))
     monkeypatch.setattr(servo, "time", SimpleNamespace(monotonic=lambda: next(times)))
     with pytest.raises(RuntimeError, match="operation still in progress"):
         card.stop()
@@ -1876,7 +1968,9 @@ def test_retry_serializes_motion_and_checks_feedback_again(monkeypatch):
     reply = card.dispatch("retry_stop", args)
     assert start.wait(2)
     try:
-        assert card.dispatch("stop", {})["state"] == "stopping"
+        stopping = card.dispatch("stop", {})
+        assert stopping["state"] == "error" and stopping["retry_id"] == reply["retry_id"]
+        assert "action_id" not in stopping
         for action in ("start", "resume", "retry_stop", "recover"):
             assert card.dispatch(action, args)["state"] == "error"
         assert "error" in drive.dispatch("move", {"vx": .1, "duration_s": 1})
