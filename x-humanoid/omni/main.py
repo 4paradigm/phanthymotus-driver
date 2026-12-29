@@ -53,7 +53,11 @@ def build_plugins(cfg: dict, namespace: str, ros2, *, hub=None, motion_backend=N
         from camera import CameraPlugin
         plugins.append(CameraPlugin(camera_cfg, namespace, ros2))
     preview_cfg = plugins_cfg.get("loco_servo", {})
-    if isinstance(preview_cfg, dict) and preview_cfg.get("enabled", True) is True:
+    if not isinstance(preview_cfg, dict):
+        print("[omni] plugins.loco_servo 需要配置映射，预览已禁用", flush=True)
+    elif type(preview_cfg.get("enabled", True)) is not bool:
+        print("[omni] plugins.loco_servo.enabled 仅接受布尔值 true 或 false，预览已禁用", flush=True)
+    elif preview_cfg.get("enabled", True) is True:
         from omni_preview import build_preview
         plugins.append(build_preview(ros2, hub, preview_cfg, loco_state_cfg))
     plugins.append(HostServiceSupervisor(cfg.get("host_services"), hub))

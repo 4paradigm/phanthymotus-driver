@@ -17,14 +17,32 @@ def _number(value):
         return False
 
 
+def _timeout_seconds(value):
+    # Match LocoStatePlugin's float conversion for quoted YAML numbers only
+    # at this config boundary. Telemetry and waist limits remain strictly typed.
+    if type(value) not in (int, float, str):
+        return None
+    try:
+        seconds = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
 def _limits(config):
     # MotionStatus.velocity is in the waist frame. Neither loco.move nor the
     # preview's base_link command envelope is a measured waist-speed limit.
-    limits, invalid = {}, []
+    limits, invalid, unknown = {}, [], []
     if not isinstance(config, dict):
-        return limits, ["waist_limits"]
+        return limits, ["waist_limits"], unknown
     known = {key for key, _ in _AXES.values()}
-    if any(key not in known for key in config):
+    # Point to entries in file order without copying arbitrary config keys.
+    for position, key in enumerate(config, 1):
+        if key not in known:
+            unknown.append(position)
+            if len(unknown) == 3:
+                break
+    if unknown:
         invalid.append("unknown_axis")
     for axis, (key, _) in _AXES.items():
         if key not in config:
@@ -35,7 +53,7 @@ def _limits(config):
             invalid.append(key)
             continue
         limits[axis] = list(pair)
-    return limits, invalid
+    return limits, invalid, unknown
 
 
 def _sample_state(sample, age, timeout, now_ms):
@@ -57,7 +75,7 @@ def _sample_state(sample, age, timeout, now_ms):
     return "valid"
 
 
-def _feedback(hub, timeout, limits, invalid):
+def _feedback(hub, timeout, limits, invalid, unknown):
     topic, sample, age = hub.motion_preview_snapshot()
     now_ms = time.time_ns() // 1_000_000
     state = _sample_state(sample, age, timeout, now_ms)
@@ -93,16 +111,17 @@ def _feedback(hub, timeout, limits, invalid):
         "age_s": age if _number(age) and age >= 0 else None,
         "max_age_s": timeout if _number(timeout) else None,
         "error_code": error if type(error) is int else None, "axes": axes, "invalid_limits": list(invalid),
+        "unknown_axis_positions": list(unknown),
     }
 
 
 def build_preview(ros2, hub, config, loco_state):
     """Connect only to the Core executor. No motion client or hardware callback."""
-    limits, invalid = _limits(config.get("waist_limits", {}))
+    limits, invalid, unknown = _limits(config.get("waist_limits", {}))
     from omni_state import LocoStatePlugin
-    timeout = loco_state.get("stale_timeout_s", LocoStatePlugin.DEFAULT_STALE_TIMEOUT_S)
+    timeout = _timeout_seconds(loco_state.get("stale_timeout_s", LocoStatePlugin.DEFAULT_STALE_TIMEOUT_S))
     return NaviPreview(
         "天骄 Omni", lateral=True,
         subscribe=ros_subscription(getattr(ros2, "executor_core", None), getattr(ros2, "ctx_core", None)),
-        feedback=lambda: _feedback(hub, timeout, limits, invalid),
+        feedback=lambda: _feedback(hub, timeout, limits, invalid, unknown),
     )

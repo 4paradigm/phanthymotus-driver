@@ -1873,7 +1873,7 @@ def _preview_bundle(cfg, hub, backend):
         cfg, "omni_test", None, hub=hub, motion_backend=backend))
 
 
-def test_navi_preview_legacy_mount_and_explicit_disable():
+def test_navi_preview_legacy_mount_and_explicit_disable(capsys):
     hub, backend = OmniTelemetryHub(), FakeMotionBackend()
     plugins = {"loco": {"enabled": False}, "loco_state": {"enabled": False}}
     for value in ({}, {"dry_run": False}, {"enabled": True, "dry_run": False}):
@@ -1888,10 +1888,20 @@ def test_navi_preview_legacy_mount_and_explicit_disable():
     legacy = _preview_bundle({}, hub, backend)
     before = [t for t in legacy.get_all_tools() if t["name"] != "loco_servo"]
     assert len(before) == 12
-    for value in ({"enabled": False}, {"enabled": "false"}, {"enabled": 1}, False, None):
+    assert "plugins.loco_servo" not in capsys.readouterr().out
+    for value in ({"enabled": False}, {"enabled": "false"}, {"enabled": "true"}, {"enabled": 1}, {"enabled": 0},
+                  {"enabled": None}, {"enabled": "private-setting\nsecond-line"}, False, None):
         disabled = _preview_bundle({"plugins": {"loco_servo": value}}, hub, backend)
         assert disabled.get_all_tools() == before
         assert disabled.dispatch("loco_servo", {"action": "info"}) is None
+        captured = capsys.readouterr()
+        if isinstance(value, dict) and value["enabled"] is False:
+            assert "plugins.loco_servo" not in captured.out
+        else:
+            key = "plugins.loco_servo.enabled" if isinstance(value, dict) else "plugins.loco_servo"
+            assert key in captured.out and "已禁用" in captured.out
+            assert "private-setting" not in captured.out + captured.err
+            assert "second-line" not in captured.out + captured.err
     assert not backend.started
 
 
@@ -1899,11 +1909,31 @@ def test_navi_preview_uses_loco_state_default_and_respects_override(monkeypatch)
     from omni_state import LocoStatePlugin
     monkeypatch.setattr(LocoStatePlugin, "DEFAULT_STALE_TIMEOUT_S", .25, raising=False)
     hub, backend = OmniTelemetryHub(), FakeMotionBackend()
-    for settings, expected in (({}, .25), ({"stale_timeout_s": .4}, .4)):
+    for settings, expected in (({}, .25), ({"stale_timeout_s": .4}, .4),
+                               ({"stale_timeout_s": "0.4"}, .4), ({"stale_timeout_s": "4e-1"}, .4)):
         bundle = _preview_bundle({"plugins": {"loco_state": settings}}, hub, backend)
         info = bundle.dispatch("loco_servo", {"action": "info"})
         assert info["feedback"]["max_age_s"] == expected
         assert LocoStatePlugin(settings, "test", None, hub)._stale_timeout_s == expected
+    assert not backend.started
+
+
+def test_navi_preview_invalid_timeout_never_falls_back(monkeypatch):
+    hub, backend = OmniTelemetryHub(), FakeMotionBackend()
+    monkeypatch.setattr(time, "monotonic", lambda: 42.0)
+    monkeypatch.setattr(time, "time_ns", lambda: 100_000_000_000)
+    hub.ingest_motion_dict({"vendor_stamp_ms": 99_990, "received_ms": 99_995,
+                            "error_code": 0, "vx": .3, "vy": .1, "wz": .1}, now_mono=41.99)
+    # The preview also reads this setting when the separate state card is off.
+    for bad in (True, False, 0, -1, "0", "-0.1", math.nan, math.inf, "NaN", "-inf",
+                "1e999", 10**400, None, [], {}, "", "0.4 seconds"):
+        cfg = {"plugins": {"loco_state": {"enabled": False, "stale_timeout_s": bad},
+                           "loco_servo": {"waist_limits": {"vx_m_s": [-.1, .1]}}}}
+        bundle = _preview_bundle(cfg, hub, backend)
+        data = bundle.dispatch("loco_servo", {"action": "info"})["feedback"]
+        assert data["state"] == "invalid_timeout" and data["available"] is False
+        assert data["max_age_s"] is None and data["axes"]["vx"]["over_limit"] is None
+        json.dumps(data, allow_nan=False)
     assert not backend.started
 
 
@@ -1992,6 +2022,10 @@ def test_navi_preview_waist_velocity_is_not_a_base_link_command(monkeypatch):
     stale = inspect(sample, age=.401)
     assert stale["state"] == "stale" and stale["available"] is False
     assert stale["axes"]["vx"]["over_limit"] is None
+    cfg["plugins"]["loco_state"]["stale_timeout_s"] = "0.4"
+    bundle = _preview_bundle(cfg, hub, backend)
+    assert inspect(sample) == good
+    assert inspect(sample, age=.401) == stale
     assert inspect({**sample, "error_code": 400})["state"] == "motion_error"
     # MotionStatus.velocity has a declared waist frame. The firmware's header
     # naming convention is unknown, even when its text happens to say "waist".
@@ -2034,7 +2068,24 @@ def test_navi_preview_waist_velocity_is_not_a_base_link_command(monkeypatch):
     bundle = _preview_bundle(cfg, hub, backend)
     feedback = inspect(sample)
     assert set(feedback["invalid_limits"]) == {"unknown_axis", "vx_m_s", "vy_m_s"}
+    assert feedback["unknown_axis_positions"] == [3]
     assert all(a["over_limit"] is None for a in feedback["axes"].values())
+
+    cfg["plugins"]["loco_servo"]["waist_limits"] = {
+        "private-key\nsecond-line": "private-value", **bounds, "vy": [], 1: [], "wz_deg_s": []}
+    bundle = _preview_bundle(cfg, hub, backend)
+    feedback = inspect(sample)
+    assert feedback["invalid_limits"] == ["unknown_axis"]
+    assert feedback["unknown_axis_positions"] == [1, 5, 6]
+    payload = json.dumps(feedback)
+    assert "private-" not in payload and "second-line" not in payload
+    assert feedback["axes"] == good["axes"]
+    for malformed in (None, [], "private-value"):
+        cfg["plugins"]["loco_servo"]["waist_limits"] = malformed
+        bundle = _preview_bundle(cfg, hub, backend)
+        feedback = inspect(sample)
+        assert feedback["invalid_limits"] == ["waist_limits"]
+        assert all(a["over_limit"] is None for a in feedback["axes"].values())
 
 
 def test_navi_preview_preserves_vendor_header_from_motion_callback(monkeypatch):

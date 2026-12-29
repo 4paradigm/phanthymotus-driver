@@ -53,15 +53,15 @@ host (Ubuntu 24.04, ROS 2 Jazzy, domain 0)          this container (ros-base Hum
 预览默认可搜索，注册时不创建订阅。只有画布接线并启动预览后才订阅速度话题。
 本卡没有运动发布器或制动通路。不要将预览描述中的限值用于实动。
 
-1. 驱动启动时读取 `config.yaml`。随包配置和缺少 `plugins.loco_servo` 的旧挂载都默认注册。将 `plugins.loco_servo.enabled` 设为布尔值 `false`，下次启动后隐藏。预览不需要开启 `loco`，也不切换模式、申请控制权或启动宿主服务。整个驱动原有的宿主服务管理和实动卡各自独立，见下文。
+1. 驱动启动时读取 `config.yaml`。随包配置和缺少 `plugins.loco_servo` 的旧挂载都默认注册。`plugins.loco_servo.enabled` 只接受布尔值 `true` 或 `false`。设为 `false` 后下次启动隐藏，误填字符串 `"true"`、数字 `1` 等类型时也会隐藏，启动日志会提示配置路径和原因。预览不需要开启 `loco`，也不切换模式、申请控制权或启动宿主服务。整个驱动原有的宿主服务管理和实动卡各自独立，见下文。
 2. 在画布搜索天骄 Omni 的 `loco_servo`，只把 Navi 的第 0 路 `cmd`（`control/velocity`）接到本卡。不要接 `head_cmd` 或并接实动卡。要给 Navi 提供里程计，另将 `loco_state` 的 `state/odom` 连接到其里程计输入。先启动所需传感器，再启动接好线的预览和 Navi。
 3. 在 `info` 核对 `state=ready`、话题、`dry_run=true` 与 `physical_output=false`。预览只在 Core 域订阅，检查来源、序号、有效期、观测时间与指令范围。收到有效帧后 `accepted` 增加，`preview` 按 `base_link` 的 `[vx, vy, vz, wx, wy, wz]` 顺序显示限步结果。预览策略见 `control_interface.limits`，不代表机体额定值。过期或重复的帧计入 `dropped`，不会覆盖仍有效的预览。拒绝帧时核对 `rejected` 和 `reason`。当前指令过期后再查应为全零。
 4. `feedback` 来自现有的 `plugins.loco_state.status_topic` 缓存，默认 `/hric/motion/status`。读最新一帧 `MotionStatus.velocity` 的 `linear.x`、`linear.y` 和 `angular.z`，分别为腰部坐标系的前后与横向速度（m/s）和偏航速度（rad/s）。这与 `loco_state` 的窗口均值不同。腰部和 `base_link` 之间没有经验证的变换，不计算跟踪误差或推断停稳。
-5. `feedback.age_s` 是单调时钟计量的接收时长，`sample_age_s` 按原厂时间戳和本机墙钟计算，要求两端时钟同步。两者均不得超过 `plugins.loco_state.stale_timeout_s`（默认 0.5 秒）。`state` 会区分未收到、过期、时间戳异常及运控错误。缺轴或无效值返回 `null`。有效单轴仍可单独核对，过期数值只供追溯。
+5. `feedback.age_s` 是单调时钟计量的接收时长，`sample_age_s` 按原厂时间戳和本机墙钟计算，要求两端时钟同步。两者均不得超过 `plugins.loco_state.stale_timeout_s`。只在缺项时使用默认的 0.5 秒，有限正数 `0.4` 和数字字符串 `"0.4"` 都表示 0.4 秒。预览收到样本但时限配置无效时报告 `state=invalid_timeout` 和 `max_age_s=null`，不作超限判断。`state` 还会区分未收到、过期、时间戳异常及运控错误。缺轴或无效值返回 `null`。有效单轴仍可单独核对，过期数值只供追溯。
 
    `frame=waist` 的依据是 [MotionStatus.msg](msgs/hric_msgs/msg/MotionStatus.msg) 对 `velocity` 的定义。`vendor_frame_id` 原样显示原厂消息头。未填时 `vendor_frame_status=unspecified`，按消息定义读取。非空标签均标为 `unverified`，即使字面是 `waist`，也要等真机样本核实其含义。此时仍显示三轴读数和时效，所有轴的 `over_limit` 均为 `null`。`available=true` 只表示三轴数据有效且新鲜，不能用作坐标系核实或停稳证明。
 
-6. 仅在有腰部实测依据时，按轴在 `plugins.loco_servo.waist_limits` 下填写 `vx_m_s`、`vy_m_s`、`wz_rad_s` 的 `[下限, 上限]`（有限数值，范围含零），下次启动生效。核对 `feedback.axes` 的值、单位、限值及 `over_limit`。无阈值、阈值无效或该轴反馈不可信时，超限结论为 `null`。无效配置见 `invalid_limits`。不要直接套用 `loco.move` 的底盘限值或角度制 `vyaw`。
+6. 仅在有腰部实测依据时，按轴在 `plugins.loco_servo.waist_limits` 下填写 `vx_m_s`、`vy_m_s`、`wz_rad_s` 的 `[下限, 上限]`（有限数值，范围含零），下次启动生效。核对 `feedback.axes` 的值、单位、限值及 `over_limit`。无阈值、阈值无效或该轴反馈不可信时，超限结论为 `null`。无效配置见 `invalid_limits`。其中 `waist_limits` 表示整项格式有误，`unknown_axis` 表示有未知轴名。按配置读取顺序从 1 数起，`feedback.unknown_axis_positions` 列出前 3 个未知轴名的位置，不回显未知键或值。不要直接套用 `loco.move` 的底盘限值或角度制 `vyaw`。
 7. 在预览卡上用 `pause` 暂停、`resume` 等待新帧、`stop` 退订。换线前先停止预览。上述操作不会制动机器人。运动中断和全部中断时，预览卡的钩子只暂停预览，原有 `loco` 工具仍单独声明 `stop_move`。设置 `dry_run=false` 也不能启用实动。
 
 ## Motion model
