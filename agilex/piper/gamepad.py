@@ -14,6 +14,9 @@ from common.vendor_runtime import action_schema, tool
 
 NAME = 'piper_gamepad'
 TOPIC = '/piper/gamepad'
+# Device-side wired DualSense USB report liveness timeout, tuned independently
+# from common.teleop_contract.MAX_GAMEPAD_AGE_NS (consumer message-age budget).
+USB_REPORT_TIMEOUT_NS = 150_000_000
 OUTPUT = [{'port_id': 'gamepad', 'topic': TOPIC,
            'format': wire.GAMEPAD_FORMAT, 'schema': wire.COMMAND_SCHEMA}]
 # Linux hid-generic sequential BTN_GAMEPAD mapping (NOT joydev indices or hid-playstation):
@@ -186,14 +189,14 @@ class PiperGamepad:
                 return
             try:
                 now = monotonic_ns()
-                if now - self.last_report > wire.MAX_GAMEPAD_AGE_NS:
+                if now - self.last_report > USB_REPORT_TIMEOUT_NS:
                     raise RuntimeError('Gamepad USB report timeout; stop and restart.')
                 sequence = _report_sequence(self.report_fd, self.report_seq)
                 if sequence == self.report_seq:
                     return  # No new report: never refresh a cached motion command.
                 self.report_seq = sequence
                 axes, buttons, changed = _sample(self.fd)
-                if monotonic_ns() - now > wire.MAX_GAMEPAD_AGE_NS:
+                if monotonic_ns() - now > USB_REPORT_TIMEOUT_NS:
                     raise RuntimeError('Gamepad read timed out; stop and restart.')
                 self.last_report = now
                 if changed:

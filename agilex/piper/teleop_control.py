@@ -417,11 +417,16 @@ class TeleopControl:
                 'Exit stopped teaching and hold the measured pose. Wait for confirmed completion. '
                 'Requires a stationary, enabled arm and fresh released input. Does not arm teleop.'),
             'arm': (['workspace_clear', 'take_control', 'enable_gripper', 'invert_x', 'invert_y'],
-                    'Enable guarded real-arm CAN teleoperation on shared PiperRuntime'),
-            'disarm': ([], 'Stop hardware teleoperation and submit measured-pose hold'),
+                    'Enable guarded real-arm CAN teleoperation on shared PiperRuntime. '
+                    'Returns immediately with hardware_state="arming"; check info for '
+                    'armed/streaming or takeover failure in hardware_reason.'),
+            'disarm': ([], 'Stop hardware teleoperation and submit measured-pose hold. '
+                           'May return state="running" during teardown; wait for ACP completion or check info.'),
             'info': ([], 'Read input health, requested twist, hardware state, and last real feedback'),
             'trace': ([], 'Read the last 40 hardware feedback samples and preceding targets'),
-            'stop': ([], 'Disarm, unbind gamepad, and clear stop_unconfirmed after inspection'),
+            'stop': ([], 'Disarm, unbind gamepad, and clear stop_unconfirmed after inspection. '
+                         'May return state="running" during teardown; wait for ACP completion or '
+                         'check info for final idle/stop_unconfirmed state.'),
         }, {
             'input_topic': {'type': 'string', 'description': 'Connected gamepad topic'},
             'workspace_clear': {'type': 'boolean', 'enum': [False, True], 'default': False,
@@ -606,6 +611,7 @@ class TeleopControl:
             raise
 
         switching = False
+        switch_completed = False
         failure = None
 
         def check_exit():
@@ -618,7 +624,7 @@ class TeleopControl:
             switching = True
 
         def execute():
-            nonlocal failure
+            nonlocal failure, switch_completed
             with self.lock:
                 self._teaching_exit_thread = threading.current_thread()
             self.runtime.worker_context.reserved = (NAME, 'exit_teaching_and_hold')
@@ -627,6 +633,7 @@ class TeleopControl:
                     check_exit()
                     driver = self.runtime.connected(cancel_event=self.runtime.cancel)
                     result = exit_teaching_and_hold(driver, on_switch=on_switch, require_permission=check_exit)
+                    switch_completed = True
                     check_exit()
                 self.record_event(
                     'teaching_exit',
@@ -638,6 +645,9 @@ class TeleopControl:
                     result = {**result, 'side': self.deadman_side}
                 return {**result, 'state': 'completed', 'hardware_state': 'disarmed'}
             except BaseException as exc:
+                if switch_completed:
+                    failure = f'Mode switch and hold completed, but post-exit check failed: {exc}'
+                    raise RuntimeError(failure) from exc
                 failure = str(exc)
                 raise
             finally:
@@ -1208,6 +1218,10 @@ class TeleopControl:
                     return self._block('disconnected')
             elif frame['sequence'] <= self.seq or (self.stamp is not None and stamp <= self.stamp):
                 return self._block('out_of_order')
+            # Fall through after _block('stale') instead of returning: _block clears
+            # self.released (so a held late frame hits release_required, never active)
+            # and latches _input_fault='stale' while armed/streaming. Updating self.stamp
+            # lets a later fresh released frame recover a disarmed card to ready.
             if self.stamp is not None and now - self.stamp > MAX_AGE:
                 self._block('stale')
             self.source, self.seq, self.stamp = source, frame['sequence'], stamp

@@ -2859,3 +2859,59 @@ def test_record_event_and_receive_print_outside_lock(monkeypatch):
     card._receive(card.node, '{not-json')
     assert len(lock_free) == 2
     assert all(result == [True] for _, result in lock_free)
+
+
+def test_stale_gap_rejects_held_late_frame_and_recovers_on_release(input_env, monkeypatch):
+    _, feed, clock = input_env
+    assert feed(False)['input_state'] == 'ready'
+    active = feed(True, {'ly': 1.0})
+    assert active['input_state'] == 'active' and active['twist'][0] > 0
+
+    clock.return_value += pad.MAX_AGE + 10_000_000
+    late = feed(True, {'ly': 1.0})
+    assert late['input_state'] == 'release_required'
+    assert late['twist'] == [0.0] * 6
+    assert any(e['event'] == 'input_stale' for e in late['recent_events'])
+
+    recovered = feed(False)
+    assert recovered['input_state'] == 'ready'
+
+    env = _make_hw_env(monkeypatch)
+    try:
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        env.feed(True, {'ly': 1.0})
+        _wait_info(env, lambda s: s['hardware_state'] == 'streaming' and s['applied_frames'] >= 1)
+        env.clock.return_value += pad.MAX_AGE + 10_000_000
+        env.feed(True, {'ly': 1.0})
+        ended = _wait_info(env, lambda s: s['hardware_state'] == 'disarmed')
+        assert ended['hardware_reason'] == 'stale'
+        assert ended['hold_submitted'] is True
+    finally:
+        env.cleanup()
+
+
+def test_exit_teaching_post_switch_check_failure_reports_distinct_reason(monkeypatch):
+    from agilex.piper import intent_teaching
+
+    env = _make_hw_env(monkeypatch, async_actions=False)
+    try:
+        env.feed(False)
+
+        def switch_then_go_stale(driver, *, on_switch, require_permission):
+            on_switch()
+            env.clock.return_value += pad.MAX_AGE + 10_000_000
+            return {'executed': True, 'control_mode': 'CAN_CTRL(0x1)'}
+
+        monkeypatch.setattr(intent_teaching, 'exit_teaching_and_hold', switch_then_go_stale)
+        with pytest.raises(RuntimeError, match='Mode switch and hold completed, but post-exit check failed:'):
+            env.bundle.dispatch(pad.NAME, {
+                'action': 'exit_teaching_and_hold', 'workspace_clear': True, 'take_control': True,
+            })
+        info = env.bundle.dispatch(pad.NAME, {'action': 'info'})
+        assert info['hardware_state'] == 'stop_unconfirmed'
+        assert 'Mode switch and hold completed, but post-exit check failed:' in info['hardware_reason']
+        assert info['hold_error'] == info['hardware_reason']
+    finally:
+        env.cleanup()

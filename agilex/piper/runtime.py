@@ -199,9 +199,11 @@ class PiperRuntime:
                 self.stopped_cards.discard(name)
 
     def register_cancel_hook(self, card_name, hook):
+        # Called once per card during build_plugins() for the runtime's process lifetime.
         with self.lifecycle:
             self._external_motion_cards.add(card_name)
-            self._cancel_hooks.append((card_name, hook))
+            if (card_name, hook) not in self._cancel_hooks:
+                self._cancel_hooks.append((card_name, hook))
 
     def _cancel_hooks_locked(self, *, card_name=None, gripper_only=False):
         # Caller holds self.lifecycle.

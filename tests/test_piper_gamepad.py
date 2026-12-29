@@ -6,7 +6,6 @@ from unittest.mock import Mock
 import pytest
 
 from agilex.piper import gamepad
-from common.teleop_contract import MAX_GAMEPAD_AGE_NS
 
 NOW = 1_000_000_000
 
@@ -198,7 +197,7 @@ def test_no_stale_restart_and_short_ps_press(usb):
     os.read.return_value = gamepad.EVENT.pack(0, 0, 1, 0x13c, 1)
     old_tick()
     assert card.publisher.publish.call_args.args[1]['controls']['buttons']['ps']['pressed']
-    clock.return_value += MAX_GAMEPAD_AGE_NS + 1
+    clock.return_value += gamepad.USB_REPORT_TIMEOUT_NS + 1
     old_tick()
     assert not card.publisher.publish.call_args.args[1]['connected']
     card.stop()
@@ -246,3 +245,18 @@ def test_stop_closes_publisher_outside_lock_and_restart_advances_epoch(usb):
     card.publisher.close.side_effect = check_close
     card.stop()
     assert close_lock_free == [[True], [True]]
+
+
+def test_usb_report_timeout_is_independent_of_contract_max_age(usb, monkeypatch):
+    from common import teleop_contract
+
+    card, _, _, clock = usb
+    assert gamepad.USB_REPORT_TIMEOUT_NS == 150_000_000
+    monkeypatch.setattr(teleop_contract, 'MAX_GAMEPAD_AGE_NS', 1_000_000_000)
+    card.dispatch('start', {})
+    tick = gamepad.RosPublisher.call_args.args[-1]
+    clock.return_value += gamepad.USB_REPORT_TIMEOUT_NS + 1
+    tick()
+    assert 'USB report timeout' in card.error
+    assert card.dispatch('info', {})['state'] == 'error'
+    card.stop()

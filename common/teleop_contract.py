@@ -24,6 +24,9 @@ STATE_TOPIC = "/teleop/state"
 GAMEPAD_KIND = "gamepad"
 GAMEPAD_FORMAT = "data/teleop-gamepad"
 MAX_GAMEPAD_AGE_NS = 150_000_000  # Engineering budget at 50 Hz, not a braking-distance measurement.
+# dpad_y and top-level boost belong to the declared shared gamepad contract across
+# producers/consumers (piper_gamepad sets boost=False; teleop_control reserves dpad_y
+# and derives boost from its Triangle toggle).
 GAMEPAD_AXES = ("lx", "ly", "rx", "ry", "l2", "r2", "dpad_x", "dpad_y")
 GAMEPAD_BUTTONS = (
     "cross",

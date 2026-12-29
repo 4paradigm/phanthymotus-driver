@@ -38,7 +38,8 @@ devices:
 Set `piper_gamepad: {enabled: true, device: /dev/input/event8}` in the site config.
 No extra permissions are enabled by default.
 `deploy/service.yml`'s default `device_cgroup_rules` allow only V4L2 (`c 81:*`)
-and USB (`c 189:*`), not `/dev/input/*` (`c 13:*`) or `/dev/hidraw*`. Enabling
+and USB (`c 189:*`), not `/dev/input/*` (`c 13:*`) or `/dev/hidraw*`
+(dynamic kernel major, e.g. `c 241:*`; verify with `stat -c '%t' /dev/hidraw0`). Enabling
 `piper_gamepad` without the `devices:` compose override (which installs
 per-device cgroup allow rules) therefore fails loudly with `EPERM` on `start`,
 even though `/dev:/dev:ro` is mounted.

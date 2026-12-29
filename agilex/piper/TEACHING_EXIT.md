@@ -1,8 +1,9 @@
 # Exit teaching and hold
 
-The unified `arm_control` prepares supported motions by exiting stationary
-teaching when needed. Its standalone **Exit teaching and hold** counterpart
-is on `teleop_control`, not the unified motion card.
+`arm_control` now exposes `exit_teaching_and_hold` with the English label
+**Exit teaching and hold**. It takes no parameters and participates in the same
+asynchronous task, completion, Stop and feedback lifecycle as Move. Move itself
+continues to reject teaching mode.
 
 The action requires fresh, finite, in-limit joint feedback, no fault, all six
 arm motors already enabled, and teaching recording/playback stopped. It queries
@@ -31,7 +32,10 @@ phase/results; accepting a task is not completion.
 
 ## Teleop card (`teleop_control.exit_teaching_and_hold`)
 
-On the PiPER gamepad card, start input monitoring first, then explicitly select
+Production unified `arm_control` (`unified_control.py`) exits stationary
+teaching automatically during motion preparation without exposing a standalone
+action (while legacy `intent_control.py` retains `exit_teaching_and_hold`). On
+the PiPER gamepad card, start input monitoring first, then explicitly select
 `teleop_control.exit_teaching_and_hold` with `workspace_clear=true` and
 `take_control=true`. This operation shares the arm mutex, requires
 the existing deployment motion permission (it cannot grant permission), and
