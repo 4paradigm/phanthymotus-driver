@@ -558,7 +558,7 @@ The Orin driver publishes JPEG to its local DDS bus. To override the frame rate,
 
 Onboard capture defaults to 15 fps and JPEG quality 80. The capture helper rate-limits
 before GStreamer scales and converts the 960×696 NV12 source to a 640×464 JPEG.
-The capture worker reads complete JPEGs and publishes them directly to DDS. Capture retries
+The capture worker reads complete JPEGs and applies the optional correction below before DDS publication. Capture retries
 after one second if the stream fails. Set `camera_rgb.max_width` to limit output width.
 Onboard deployments can override `camera_rgb.isp_fps` and `camera_rgb.isp_jpeg_quality` via
 `Q1_CAMERA_ISP_FPS` and `Q1_CAMERA_ISP_JPEG_QUALITY`. DDS uses `BEST_EFFORT` with publisher depth one.
@@ -587,17 +587,34 @@ The driver strips this marker before publishing the JPEG. No RGB topic or Core c
   corresponding input header through inference. Match that frame's nonzero stamp and
   optical frame, and check freshness separately. Never use inference completion time.
 
+### Lens correction
+
+With `camera_rgb.rectify: true` (default), a valid calibration matching the incoming JPEG
+size and nonzero distortion enable correction. The driver caches an OpenCV map for the stream,
+preserves the pixel aspect ratio and trims some peripheral content to avoid black borders.
+It re-encodes the result at JPEG quality 95 with unchanged dimensions, capture stamp and optical
+frame. Check `info.rectified` on a live frame. When true, use the published K
+(`source=derived-from-K`) and zero D directly. Do not undistort the image again.
+
+Set `camera_rgb.rectify: false` and reload the driver configuration for the original ISP
+JPEG and measured K/D. Missing or invalid calibration still permits an uncalibrated preview.
+If resolution changes during correction, the driver stops publishing incompatible frames
+until the calibrated size returns or the card is restarted. Refresh consumers that cache
+camera information after any change of geometry.
+
 ### Calibrate the head RGB output
 
 Use [calibrate_rgb.py](calibrate_rgb.py) and [camera_calibration.py](camera_calibration.py)
-together on the host with Python 3, OpenCV 4.10, NumPy and PyYAML. The driver only reads YAML.
+together on the host with Python 3, OpenCV 4.10, NumPy and PyYAML.
 Keep the camera, focus, ISP settings, crop, orientation and resolution fixed. Use the exact
 `camera_rgb` output from this robot. Canvas screenshots and the separate RTSP stream may have
 different geometry. Keep each robot's calibration local and repeat after any optical or pipeline change.
 
 1. Print a flat 10 × 7 checkerboard with a white margin. Measure a square in mm. The default
    pattern has 9 × 6 **inner corners** and 25 mm squares.
-2. Start `camera_rgb` and check `info.available`. On the Orin host, from the directory containing
+2. For recalibration, temporarily move the old calibration out of the configured path and
+   restart the card. Confirm `info.available` is true and `info.rectified` is false before
+   collecting any images. On the Orin host, from the directory containing
    both scripts, use the same ROS domain and DDS profile as the driver:
 
    ```bash
@@ -624,13 +641,13 @@ different geometry. Keep each robot's calibration local and repeat after any opt
    Restart downstream consumers that cache camera declarations. A custom driver config may specify
    `camera_rgb.calibration_file` as a path inside the container.
 
-The fitted K and five distortion coefficients describe the final JPEG pixels, including the ISP
-resize. The card declares `source=measured`, `distortion_model=pinhole` and
+The fitted K and five distortion coefficients describe the uncorrected ISP JPEG after
+resize. In raw mode the card declares `source=measured`, `distortion_model=pinhole` and
 `vendor.ros_distortion_model=plumb_bob` with the optical `vendor.frame_id`. Missing or invalid
 files, absent frames and resolution mismatches leave K/D null and report
 `intrinsics_error=camera_intrinsics_missing`. The driver cannot detect a different lens or a
-same-size crop. Remove the file and restart the card to revert. Calibration does not change the
-receive-time timestamp or establish RGB/depth frame correspondence.
+same-size crop. Remove the file and restart the card to revert. Checkerboard calibration describes
+the lens. It neither changes the V4L2 capture stamp nor calibrates the monocular model's distance scale.
 
 ## Onboard microphone
 

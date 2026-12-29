@@ -1,5 +1,6 @@
 """Check camera lifecycle, metadata and framing without opening a device."""
 
+import importlib.util
 import os
 import sys
 import tempfile
@@ -76,7 +77,7 @@ class CameraLifecycleTest(unittest.TestCase):
             worker.return_value.is_alive.return_value = False
             path = Path(tmp) / "camera_rgb.yaml"
             card = CameraRgbCard("test", SimpleNamespace(ctx_core=None, executor_core=Mock()),
-                                 {"calibration_file": str(path)})
+                                 {"calibration_file": str(path), "rectify": False})
             card.start()
             card._publish_frame(JPEG_640X464)
             self.assertEqual(card.info()["calibration_status"], "missing")
@@ -95,6 +96,8 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(info["timestamp_error"], "rgb_depth_frame_unverified")
             decl = parse(info["camera_info"][0])
             self.assertEqual(decl.source, "measured")
+            self.assertFalse(info["rectified"])
+            self.assertEqual(bytes(card.publisher.publish.call_args.args[0].data), JPEG_640X464)
             self.assertEqual(decl.K, tuple(doc["camera_matrix"]["data"]))
             self.assertEqual(decl.D, tuple(doc["distortion_coefficients"]["data"]))
             self.assertEqual(decl.distortion_model, "pinhole")
@@ -113,6 +116,73 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertTrue(card.info()["available"])
             self.assertEqual(card.info()["calibration_status"], "invalid")
             self.assertIsNone(card.info()["camera_info"][0]["D"])
+            card.stop()
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2"), "needs OpenCV")
+    def test_rectification_matches_published_pixels_and_keeps_capture_time(self):
+        import cv2
+        import numpy as np
+
+        modules = {
+            "rclpy.node": SimpleNamespace(Node=Mock()),
+            "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=Mock()),
+            "sensor_msgs.msg": SimpleNamespace(CompressedImage=Mock()),
+        }
+        doc = example_calibration()
+        doc["distortion_coefficients"]["data"] = [-0.32, 0.10, 0.001, -0.003, 0]
+        k = np.array(doc["camera_matrix"]["data"], float).reshape(3, 3)
+        d = np.array(doc["distortion_coefficients"]["data"])
+        marker = np.zeros((464, 640), np.uint8)
+        cv2.circle(marker, (98, 95), 5, 255, -1)
+        jpeg = cv2.imencode(".jpg", marker)[1].tobytes()
+        tagged = stamped(123_456_789_000).replace(JPEG_640X464[2:], jpeg[2:])
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, modules), patch.dict(
+                os.environ, {"Q1_CAMERA_ISP_DEVICE": "", "Q1_CAMERA_ISP_TCP": "10.1.1.100:15749"}), \
+                patch.object(camera_rgb, "Thread") as worker:
+            worker.return_value.is_alive.return_value = False
+            path = Path(tmp) / "camera_rgb.yaml"
+            cfg = {"calibration_file": str(path), "rectify": True}
+            card = CameraRgbCard("test", SimpleNamespace(ctx_core=None, executor_core=Mock()), cfg)
+            card.start()
+            card._publish_frame(jpeg)
+            self.assertEqual(bytes(card.publisher.publish.call_args.args[0].data), jpeg)
+            self.assertEqual(card.info()["calibration_status"], "missing")
+            self.assertFalse(card.info()["rectified"])
+            card.dispatch("stop", {})
+            path.write_text(yaml.safe_dump(doc))
+            card.dispatch("start", {})
+            card._publish_frame(tagged)
+            msg, = card.publisher.publish.call_args.args
+            info = card.info()
+            decl = parse(info["camera_info"][0])
+            self.assertIn("undistort", decl.pipeline)
+            self.assertTrue(info["rectified"])
+            self.assertEqual(decl.source, "derived-from-K")
+            self.assertEqual(decl.D, (0.,) * 5)
+            self.assertEqual(decl.vendor["frame_id"], msg.header.frame_id)
+            self.assertEqual((msg.header.stamp.sec, msg.header.stamp.nanosec), (123, 456789000))
+            self.assertEqual(info["capture_sequence"], 42)
+            self.assertEqual(info["stamp_source"], "v4l2")
+            new_k = np.array(decl.K).reshape(3, 3)
+            self.assertAlmostEqual(new_k[0, 0] / k[0, 0], new_k[1, 1] / k[1, 1])
+            expected = cv2.undistortPoints(np.array([[[98., 95.]]]), k, d, P=new_k).reshape(2)
+            img = cv2.imdecode(np.frombuffer(msg.data, np.uint8), cv2.IMREAD_GRAYSCALE)
+            self.assertEqual(img.shape, (464, 640))
+            y, x = np.where(img > 128)
+            np.testing.assert_allclose([x.mean(), y.mean()], expected, atol=0.7)
+            with self.assertRaises(ValueError):
+                card._publish_frame(JPEG_640X464)
+            with self.assertRaisesRegex(ValueError, "resolution changed"):
+                card._publish_frame(cv2.imencode(".jpg", marker[:320])[1].tobytes())
+            self.assertEqual(card.publisher.publish.call_count, 2)
+            card._publish_frame(jpeg)
+            self.assertEqual(card.info()["timestamp_error"], "rgb_depth_frame_unverified")
+            card.dispatch("stop", {})
+            self.assertFalse(card.info()["rectified"])
+            path.write_text(yaml.safe_dump(example_calibration()))
+            card.dispatch("start", {})
+            card._publish_frame(jpeg)
+            self.assertNotEqual(parse(card.info()["camera_info"][0]).K, decl.K)
             card.stop()
 
     def test_dispatch_reports_camera_metadata_and_state(self):

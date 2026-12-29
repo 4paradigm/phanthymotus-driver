@@ -23,8 +23,8 @@ COPY recording_interfaces/srv/*.srv src/aimdk_msgs/srv/
 COPY tts_interfaces/msg/*.msg src/aimdk_msgs/msg/
 COPY tts_interfaces/srv/*.srv src/aimdk_msgs/srv/
 RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && rm -rf build log
-RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good >/dev/null 2>&1; then \
-      apt-get update && apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good && rm -rf /var/lib/apt/lists/*; \
+RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s python3-opencv gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends python3-opencv ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good && rm -rf /var/lib/apt/lists/*; \
     fi
 WORKDIR /work
 COPY --from=isp-build /q1-isp /usr/local/bin/q1-isp
@@ -72,7 +72,7 @@ ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
 RUN gst-inspect-1.0 appsrc >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 appsink >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
-    && /usr/bin/python3 -c "from primebot.q1 import camera_rgb, camera_relay"
+    && /usr/bin/python3 -c "import cv2, numpy; from primebot.q1 import camera_rgb, camera_relay"
 EXPOSE 15748
 ENTRYPOINT []
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/main.py"]

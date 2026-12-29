@@ -1,4 +1,4 @@
-"""Calibration for the final Q1 ISP JPEG. No image processing in the driver."""
+"""Validate the Q1 ISP calibration and rectify frames in its pixel coordinates."""
 
 import math
 from datetime import date
@@ -75,7 +75,51 @@ def load_calibration(path):
         return None, "invalid"
 
 
-def optics(calibration, dimensions):
+class Rectifier:
+    """One immutable mapping per stream, built only for a matching ISP frame."""
+
+    def __init__(self, doc):
+        try:
+            import cv2
+            import numpy as np
+        except ImportError as exc:
+            raise RuntimeError("Q1 rectification requires OpenCV and NumPy") from exc
+
+        self.size = size = (doc["image_width"], doc["image_height"])
+        k = np.asarray(doc["camera_matrix"]["data"], dtype=float).reshape(3, 3)
+        d = np.asarray(doc["distortion_coefficients"]["data"], dtype=float)
+        try:
+            out, _ = cv2.getOptimalNewCameraMatrix(k, d, size, 0, size)
+            # alpha=0 fits each axis separately. Use a common zoom to preserve
+            # pixel aspect ratio while keeping the output inside the source.
+            zoom = max(out[0, 0] / k[0, 0], out[1, 1] / k[1, 1])
+            out[0, 0], out[1, 1] = zoom * k[0, 0], zoom * k[1, 1]
+            if (not np.isfinite(out).all() or zoom <= 0 or not 0 <= out[0, 2] < size[0]
+                    or not 0 <= out[1, 2] < size[1]):
+                raise ValueError("Invalid rectified Q1 camera matrix")
+            self.maps = cv2.initUndistortRectifyMap(k, d, None, out, size, cv2.CV_16SC2)
+            self.K = out.ravel().tolist()
+        except cv2.error as exc:
+            raise ValueError("Cannot build the Q1 rectification map") from exc
+
+    def apply(self, jpeg):
+        import cv2
+        import numpy as np
+
+        try:
+            image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+            if image is None or image.shape[1::-1] != self.size:
+                raise ValueError("Cannot decode Q1 JPEG at the calibrated size")
+            corrected = cv2.remap(image, *self.maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            ok, encoded = cv2.imencode(".jpg", corrected, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            if not ok:
+                raise ValueError("Cannot encode rectified Q1 JPEG")
+            return encoded.tobytes()
+        except cv2.error as exc:
+            raise ValueError("Cannot rectify Q1 JPEG") from exc
+
+
+def optics(calibration, dimensions, rectifier=None):
     doc, status = calibration
     vendor = {"frame_id": FRAME_ID}
     unknown = {"source": "unknown", "vendor": vendor}
@@ -88,6 +132,8 @@ def optics(calibration, dimensions):
     check = doc["checkerboard"]
     vendor.update(ros_distortion_model=doc["distortion_model"],
                   calibration_method="checkerboard", worst_test_rms_px=check["worst_test_rms_px"])
-    return dict(K=doc["camera_matrix"]["data"], D=doc["distortion_coefficients"]["data"],
-                distortion_model="pinhole", source="measured", measured_on=check["measured_on"],
+    return dict(K=rectifier.K.copy() if rectifier else doc["camera_matrix"]["data"],
+                D=[0.0] * 5 if rectifier else doc["distortion_coefficients"]["data"],
+                distortion_model="pinhole", source="derived-from-K" if rectifier else "measured",
+                measured_on=check["measured_on"],
                 vendor=vendor), "valid"

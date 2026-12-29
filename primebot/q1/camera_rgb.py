@@ -11,7 +11,7 @@ from threading import Event, Lock, Thread
 
 from common.camera_info import build as camera_info
 from common.vendor_runtime import action_schema, tool
-from primebot.q1.camera_calibration import DEFAULT_FILE, FRAME_ID, load_calibration, optics
+from primebot.q1.camera_calibration import DEFAULT_FILE, FRAME_ID, Rectifier, load_calibration, optics
 from primebot.q1.camera_isp import check_isp_device, isp_command, isp_settings, isp_tcp_address, stop_capture
 
 
@@ -162,6 +162,10 @@ class CameraRgbCard:
         self.autostart = config.get("autostart", True)
         self.calibration_path = config.get("calibration_file", DEFAULT_FILE)
         self.calibration = (None, "awaiting_frame")
+        self.rectify = config.get("rectify", True)
+        if type(self.rectify) is not bool:
+            raise ValueError("camera_rgb.rectify 必须为 true 或 false")
+        self.rectifier = None
         if self.isp_device and not re.fullmatch(r"/dev/(?:q1-camera|video[0-9]+)", self.isp_device):
             raise ValueError("Q1_CAMERA_ISP_DEVICE 必须指定 /dev/q1-camera 或 /dev/videoN")
         if type(self.autostart) is not bool:
@@ -221,6 +225,7 @@ class CameraRgbCard:
             self._clear_frame()
             self.last_capture_ns = 0
             self.calibration = load_calibration(self.calibration_path)
+            self.rectifier = None
             self.stopping.clear()
             self.thread = Thread(target=self._stream, name="q1-camera-rgb", daemon=True)
             self.thread.start()
@@ -232,6 +237,7 @@ class CameraRgbCard:
             if self.thread.is_alive():
                 raise RuntimeError("相机线程仍在停止")
             self.thread = None
+        self.rectifier = None
         self._clear_frame()
 
     def _clear_frame(self, error=None):
@@ -248,6 +254,15 @@ class CameraRgbCard:
         msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 1_000_000_000)
         msg.header.frame_id = FRAME_ID
         dimensions = jpeg_size(frame)
+        doc, _ = self.calibration
+        if self.rectify and doc and any(doc["distortion_coefficients"]["data"]):
+            if dimensions == (doc["image_width"], doc["image_height"]):
+                if self.rectifier is None:
+                    self.rectifier = Rectifier(doc)
+                frame = self.rectifier.apply(frame)
+            elif self.rectifier is not None:
+                # Never switch back to raw pixels under cached rectified intrinsics.
+                raise ValueError("Q1 RGB resolution changed during rectification")
         msg.format = "jpeg"
         # Use the typed array required by ROS 2's uint8 message field.
         msg.data = array("B", frame)
@@ -301,7 +316,11 @@ class CameraRgbCard:
             if self.thread is not None:
                 state = "running" if available else "reconnecting" if self.error or age is not None else "starting"
             width, height = self.dimensions if available else (None, None)
-            fields, calibration_status = optics(self.calibration, (width, height))
+            fields, calibration_status = optics(self.calibration, (width, height), self.rectifier)
+            rectified = self.rectifier is not None and calibration_status == "valid"
+            pipeline = ["v4l2", "scale", "jpeg"]
+            if rectified:
+                pipeline.extend(["undistort", "jpeg"])
             stamp = self.capture_ns if available else None
             timing = {"stamp_source": "v4l2" if stamp else "unknown",
                       "clock_id": ISP_CLOCK if stamp else None,
@@ -316,13 +335,13 @@ class CameraRgbCard:
                 "capture_stamp_ns": stamp,
                 "capture_sequence": self.capture_sequence if stamp else None,
                 "timestamp_error": None if stamp else "rgb_depth_frame_unverified",
-                "calibration_status": calibration_status,
+                "calibration_status": calibration_status, "rectified": rectified,
                 "intrinsics_error": None if calibration_status == "valid" else "camera_intrinsics_missing",
                 "error": self.error if self.has_source else DEVICE_REQUIRED,
                 "topic_out": self.outputs,
                 "camera_info": [camera_info(topic=self.topic, id="primebot/q1/camera_rgb-isp", format=JPEG,
                                             width=width, height=height, **fields,
-                                            pipeline=["v4l2", "scale", "jpeg"])],
+                                            pipeline=pipeline)],
             }
 
     def dispatch(self, action, _args):

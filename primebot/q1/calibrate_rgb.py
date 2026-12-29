@@ -1,4 +1,4 @@
-"""Fit Q1 camera_rgb JPEGs on the host. The driver never imports OpenCV."""
+"""Fit original Q1 ISP JPEGs on the host with camera_rgb.rectify disabled."""
 
 import argparse
 import time

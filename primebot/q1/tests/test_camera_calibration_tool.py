@@ -19,7 +19,7 @@ else:
     from camera_calibration import load_calibration, optics
 
 
-@unittest.skipIf(cv2 is None, "OpenCV and NumPy are host-only dependencies")
+@unittest.skipIf(cv2 is None, "needs OpenCV and NumPy")
 class CheckerboardTest(unittest.TestCase):
     def test_fit_and_reject_bad_held_out_pose(self):
         k = np.array([[460., 0, 320], [0, 465., 232], [0, 0, 1]])
