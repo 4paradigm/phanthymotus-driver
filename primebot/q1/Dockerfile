@@ -1,7 +1,9 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
 FROM ${ROS_BASE_IMAGE} AS isp-build
 ARG DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev pkg-config libgstreamer-plugins-base1.0-dev
+# Avoid upgrading the base toolchain and mixing libc versions under ARM64 QEMU.
+RUN apt-get update && apt-get install -y --no-install-recommends --no-upgrade \
+    gcc libc6-dev pkg-config libgstreamer-plugins-base1.0-dev
 COPY camera_isp.c /src/camera_isp.c
 RUN gcc -O2 -Wall -Wextra -Werror /src/camera_isp.c -o /q1-isp $(pkg-config --cflags --libs gstreamer-app-1.0)
 
@@ -23,9 +25,11 @@ COPY recording_interfaces/srv/*.srv src/aimdk_msgs/srv/
 COPY tts_interfaces/msg/*.msg src/aimdk_msgs/msg/
 COPY tts_interfaces/srv/*.srv src/aimdk_msgs/srv/
 RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && rm -rf build log
-RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s python3-opencv gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good >/dev/null 2>&1; then \
-      apt-get update && apt-get install -y --no-install-recommends python3-opencv ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good && rm -rf /var/lib/apt/lists/*; \
+RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good && rm -rf /var/lib/apt/lists/*; \
     fi
+# Keep the existing multimedia layer separate from OpenCV on the emulated builder.
+RUN apt-get update && apt-get install -y --no-install-recommends python3-opencv && rm -rf /var/lib/apt/lists/*
 WORKDIR /work
 COPY --from=isp-build /q1-isp /usr/local/bin/q1-isp
 COPY deploy/service.yml deploy/camera-relay.yml deploy/motus-q1-pulse-tcp.service deploy/motus-q1-pulse-tcp.sh /deploy/
