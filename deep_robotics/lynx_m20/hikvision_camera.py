@@ -106,7 +106,10 @@ class Camera:
         from sensor_msgs.msg import CompressedImage
 
         if self.pub is None:
-            self.pub = self.nodes.core.create_publisher(CompressedImage, self.topic, 2)
+            # Keep one pending frame in the bridge. Depth 2 applies to ROS publisher QoS.
+            self.pub = self.nodes.core.create_publisher(
+                CompressedImage, self.topic, 2, latest_only=True
+            )
 
     def start(self) -> None:
         pass
@@ -125,18 +128,17 @@ class Camera:
 
     def info(self) -> dict:
         with self.lock:
-            running = (
-                self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
-            )
+            alive = self.worker is not None and self.worker.is_alive()
+            cancelled = self.cancel.is_set()
+            running = alive and not cancelled
             age = time.monotonic() - self.last if self.last is not None else None
             duration = self.last - self.metrics_start if age is not None else 0
             channel = self.cfg.get("rtsp_channel_id")
             if running:
                 state = "running"
-            elif self.error or self.video is not None or (self.worker and self.worker.is_alive()):
-                state = "error"
-            elif self.worker is not None and not self.cancel.is_set():
-                # The worker exited unexpectedly without an explicit stop.
+            elif self.error or self.video is not None or (
+                self.worker is not None and (alive or not cancelled)
+            ):
                 state = "error"
             else:
                 state = "idle"
@@ -282,17 +284,25 @@ class Camera:
             if self.cancel.wait(min(2 ** min(failures - 1, 3), 8)):
                 break
 
+    def _start_error(self, reason: str) -> ValueError:
+        # Called under lifecycle_lock for the current attempt only. A rejected
+        # live config must not replace a running or unreaped worker's diagnosis.
+        with self.lock:
+            if self.worker is None and self.video is None:
+                self.error = reason
+        return ValueError(reason)
+
     def _validate_start(self, cfg: dict) -> None:
         if cfg.get("enabled") is not True:
-            raise ValueError("disabled")
+            raise self._start_error("disabled")
         if self.pub is None:
-            raise ValueError("preview publisher not registered")
+            raise self._start_error("preview publisher not registered")
         if cfg.get("allow_insecure_rtsp") is not True:
-            raise ValueError("RTSP not authorized")
+            raise self._start_error("RTSP not authorized")
         try:
             video_settings(cfg)
         except (ValueError, KeyError, TypeError) as exc:
-            raise ValueError("invalid preview settings") from exc
+            raise self._start_error("invalid preview settings") from exc
 
     def _launch(self, cfg: dict, credentials) -> dict:
         # Only replace an active stream after the candidate passed preflight.
@@ -389,9 +399,10 @@ class Camera:
             credentials = self._credentials()
         except VideoError as exc:
             with self.lifecycle_lock:
-                if self.opening is ticket:
-                    self.opening = None
-            raise ValueError(str(exc)) from None
+                if self.opening is not ticket:
+                    raise ValueError("preview start cancelled") from None
+                self.opening = None
+                raise self._start_error(str(exc)) from None
         with self.lifecycle_lock:
             if self.opening is not ticket:
                 raise ValueError("preview start cancelled")

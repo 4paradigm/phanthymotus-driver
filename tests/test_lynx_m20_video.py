@@ -235,16 +235,34 @@ class VideoTests(unittest.TestCase):
 
     def test_start_diagnostics_are_bounded(self):
         for changes, reason in [
+            ({"enabled": False}, "disabled"),
             ({"allow_insecure_rtsp": False}, "RTSP not authorized"),
             ({"rtsp_channel_id": 201}, "invalid preview settings"),
         ]:
-            card = self.card()
-            card.cfg.update(changes)
-            self.assertEqual(reason, card.dispatch("start", {})["error"])
-            card.client.credentials.assert_not_called()
+            with self.subTest(reason=reason):
+                card = self.card()
+                card.cfg.update(changes)
+                self.assertEqual(reason, card.dispatch("start", {})["error"])
+                info = card.dispatch("info", {})
+                self.assertEqual((info["state"], info["error"]), ("error", reason))
+                self.assertFalse(info["ready"])
+                card.client.credentials.assert_not_called()
+                self.assertEqual("idle", card.stop()["state"])
+                self.assertIsNone(card.info()["error"])
+
+    def test_failed_credentials_remain_visible_until_successful_start(self):
         card = self.card()
         card.client.credentials.side_effect = FileNotFoundError("private detail")
         self.assertEqual("camera credentials unavailable", card.dispatch("start", {})["error"])
+        self.assertEqual("camera credentials unavailable", card.info()["error"])
+        self.assertNotIn("private detail", str(card.info()))
+        card.client.credentials.side_effect = None
+        with patch("deep_robotics.lynx_m20.hikvision_camera.Video", Stream):
+            try:
+                self.assertEqual("running", card.dispatch("start", {})["state"])
+                self.assertIsNone(card.info()["error"])
+            finally:
+                card.stop()
 
     def test_stop_waits_only_for_worker_while_it_owns_decoder(self):
         card = self.card()
@@ -581,6 +599,7 @@ class VideoTests(unittest.TestCase):
                     card.dispatch("config", {"target_fps": 12})
                 self.assertEqual(before, card.cfg)
                 self.assertEqual("running", card.info()["state"])
+                self.assertIsNone(card.info()["error"])
             finally:
                 card.stop()
 
@@ -652,6 +671,21 @@ class VideoTests(unittest.TestCase):
                 self.assertIsNot(worker, card.worker)
             finally:
                 card.stop()
+
+    def test_stopped_credential_read_cannot_replace_a_newer_error(self):
+        card = self.card()
+        newer = {}
+
+        def stale_read():
+            card.stop()
+            card.cfg["allow_insecure_rtsp"] = False
+            newer.update(card.dispatch("start", {}))
+            raise OSError("private detail")
+
+        card.client.credentials.side_effect = stale_read
+        self.assertEqual("preview start cancelled", card.dispatch("start", {})["error"])
+        self.assertEqual("RTSP not authorized", newer["error"])
+        self.assertEqual("RTSP not authorized", card.info()["error"])
 
     def test_decoder_close_failure_is_reported_and_stop_recovers(self):
         card = self.card()
@@ -778,6 +812,10 @@ class VideoTests(unittest.TestCase):
                     plugins = device.build_plugins(cfg, "test", Mock())
                 ports = {call.args[1] for call in core.create_publisher.call_args_list}
                 self.assertEqual({"/test/lynx_m20/inspection_camera"} if enabled else set(), ports)
+                if enabled:
+                    core.create_publisher.assert_called_once_with(
+                        image.CompressedImage, "/test/lynx_m20/inspection_camera", 2, latest_only=True
+                    )
                 self.assertEqual(
                     {"inspection_camera"} if enabled else set(),
                     {p.name for p in plugins if isinstance(p, Camera)},

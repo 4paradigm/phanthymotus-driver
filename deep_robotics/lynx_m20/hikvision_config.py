@@ -15,6 +15,8 @@ def camera_config(config: dict) -> dict:
     if section is not None and not isinstance(section, dict):
         raise ValueError("invalid inspection_camera section")
     cfg = dict(section or {})
+    # Keep plaintext approval independent of other optional payload imports.
+    # An absent override preserves the image setting. Any typo must deny access.
     for key, name in ENV_FLAGS.items():
         if (value := os.environ.get(name)) is not None:
             cfg[key] = value.strip().lower() == "true"

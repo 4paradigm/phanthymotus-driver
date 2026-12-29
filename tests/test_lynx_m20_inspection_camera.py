@@ -43,6 +43,15 @@ class CardTest(unittest.TestCase):
                 False,
                 False,
             ),
+            (
+                {
+                    "M20_INSPECTION_CAMERA_ENABLED": " TrUe ",
+                    "M20_HIKVISION_ALLOW_INSECURE_RTSP": " 1 ",
+                },
+                True,
+                False,
+            ),
+            ({"M20_HIKVISION_ALLOW_INSECURE_RTSP": "  TrUe  "}, False, True),
             ({"M20_INSPECTION_CAMERA_ENABLED": "false"}, False, False),
         ]:
             with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
@@ -55,6 +64,9 @@ class CardTest(unittest.TestCase):
             )
         with patch.dict(os.environ, {"M20_INSPECTION_CAMERA_ENABLED": "false"}, clear=True):
             self.assertIs(False, camera_config({"inspection_camera": {"enabled": True}})["enabled"])
+        with patch.dict(os.environ, {"M20_HIKVISION_ALLOW_INSECURE_RTSP": ""}, clear=True):
+            cfg = camera_config({"inspection_camera": {"allow_insecure_rtsp": True}})
+            self.assertIs(False, cfg["allow_insecure_rtsp"])
         self.assertEqual({}, camera_config({}))
         self.assertIs(False, image["inspection_camera"]["enabled"])
 

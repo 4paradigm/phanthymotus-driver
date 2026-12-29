@@ -53,7 +53,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 
 ## 型号边界
 
-Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与其它 Driver 共用，任何 Compose 版本均可）。在 Pro 主机的该文件中追加 `M20_MODEL_VARIANT_DEFAULT=pro`，以后即可原样使用 Bot 的部署命令。显式设置的 `M20_MODEL_VARIANT` 优先于主机默认值，两者均未设置时使用驱动配置中的 `standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
+Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与其它 Driver 共用）。在 Pro 主机的该文件中追加 `M20_MODEL_VARIANT_DEFAULT=pro`，以后即可原样使用 Bot 的部署命令。显式设置的 `M20_MODEL_VARIANT` 优先于主机默认值，两者均未设置时使用驱动配置中的 `standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
 
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
 
@@ -111,7 +111,7 @@ M20 Pro 可选的 `inspection_camera` 从 HIKMICRO 可见光 RTSP 102 取流，�
 
 ### 部署与授权
 
-标准部署使用 `deploy/service.yml`。仅在已获明文传输授权的隔离机器人网络上启用。通过 `env_file` 读取宿主机的 `/opt/phanthy-motus/.env`，设置以下变量。
+标准部署使用 `deploy/service.yml`。请使用支持 `bind.create_host_path` 的 Docker Compose v2。仅在已获明文传输授权的隔离机器人网络上启用。通过 `env_file` 读取宿主机的 `/opt/phanthy-motus/.env`，设置以下变量。
 
 ```
 M20_MODEL_VARIANT=pro
@@ -127,7 +127,7 @@ Compose 可能已创建空目录供其他卡片正常启动。放入凭据前确
 
 ### 使用与排障
 
-- `start` 启动预览，`info` 查询状态。首次启动前和正常停止后均为 `idle`。运行中最近 3 秒收到有效帧才算就绪。首次启动或重连提示 `camera credentials unavailable` 时，检查凭据挂载、文件权限和内容。恢复挂载后，重连会重新读取凭据。
+- `start` 启动预览，`info` 查询状态。首次启动前和正常停止后均为 `idle`。启动被拒绝时，`info` 保留脱敏原因，直到停止或再次成功启动。运行中最近 3 秒收到有效帧才算就绪。首次启动或重连提示 `camera credentials unavailable` 时，检查凭据挂载、文件权限和内容。恢复挂载后，重连会重新读取凭据。
 - 满 8 秒无帧时重连，包括打开 4 秒、读取 3 秒和 1 秒余量。解码进程或读取线程退出也会触发重连。重试间隔为 1、2、4、8 秒，此后保持 8 秒，成功发布后重置。连续失败时，容器日志在第 1 次和每 100 次重试时记录固定原因。`frames` 累计本次会话的帧数，重连后 `output_fps` 从新连接的第二帧开始计算。
 - `config` 仅调整 `preview_width`、`preview_height` 和 `target_fps`。默认上限 704×576、25 fps。画面按比例缩小，不裁剪或放大。编码时宽高分别向下取偶数，最小为 2 像素。实际尺寸见 `info` 的 `preview_dimensions`。按单调时钟记录的到达时间限帧，流时间戳缺失时仍有效。运行中先校验参数和凭据，失败时保留现有流。工作线程重启失败时恢复原配置，排查后重新启动。
 - `stop` 取消尚未完成的启动，等待工作线程最多 2.5 秒。取帧轮询最多 0.2 秒，终止、强制退出、回收读取线程各 0.5 秒，余下 0.8 秒供调度和清理。关闭失败时停止重连并保留原始诊断。即使在启动中途遇到此类故障，也应查看 `info` 并再次停止，确认资源释放后再启动。
