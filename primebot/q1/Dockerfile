@@ -25,8 +25,8 @@ FROM q1-runtime AS isp-build
 # Use the runtime's compiler and actual shared libraries. Extract headers in
 # isolation to avoid running libc-bin installation triggers under ARM64 QEMU.
 WORKDIR /tmp
-# Pin headers from Jammy's release pocket so mirror updates cannot introduce
-# APIs newer than the runtime. Only the executable leaves this stage.
+# Pin Jammy release headers to avoid newer APIs. APT checks the signed index
+# and package hashes. A mirror missing a pinned revision must fail the build.
 RUN set -eu; apt-get update; \
     apt-get download libglib2.0-dev=2.72.1-1 libgstreamer1.0-dev=1.20.1-1 libgstreamer-plugins-base1.0-dev=1.20.1-1; \
     rm -rf /var/lib/apt/lists/*; \

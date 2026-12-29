@@ -40,7 +40,8 @@ class DeployContract(unittest.TestCase):
         self.assertIn("requirements-camera.txt", optional)
         self.assertIn("import cv2", optional)
         self.assertIn("COPY calibrate_rgb.py /work/primebot/q1/", optional)
-        self.assertIn("primebot.q1.tests.test_camera_calibration_tool", optional)
+        self.assertNotIn("unittest", optional)
+        self.assertNotIn("source=tests", optional)
 
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())

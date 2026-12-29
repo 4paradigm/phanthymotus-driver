@@ -15,11 +15,11 @@ import yaml
 from common import logsafe
 
 from .camera_isp import (
-    CLOCK_PROBE, check_isp_device, isp_command, isp_settings, isp_tcp_address, stop_capture,
+    CLOCK_PROBE, MAX_HANDSHAKE_NS, check_isp_device, isp_command, isp_settings, isp_tcp_address, stop_capture,
 )
 
 # Allow a stale client to disconnect even after the driver's clock deadline.
-PROBE_TIMEOUT = 0.05
+DISCONNECT_GRACE_S = 0.05
 
 
 def clock_sample():
@@ -40,7 +40,8 @@ def answer_clock_probe(listener, peer_ip, hello):
             listener.setblocking(True)
         with probe:
             if peer[0] == peer_ip:
-                probe.settimeout(PROBE_TIMEOUT)
+                # A newly accepted connection may not have its marker yet.
+                probe.settimeout(MAX_HANDSHAKE_NS / 1e9)
                 if probe.recv(1) == CLOCK_PROBE:
                     probe.sendall(hello + clock_sample())
     except OSError as exc:
@@ -66,7 +67,7 @@ def serve(address, peer_ip, command):
                     stream.sendall(hello)
                     # A late probe for the previous capture closes on seeing a new hello.
                     # Let it disconnect before acquiring the ISP for a new stream.
-                    readable, _, _ = select.select([stream], [], [], PROBE_TIMEOUT)
+                    readable, _, _ = select.select([stream], [], [], DISCONNECT_GRACE_S)
                     if readable:
                         continue
                     capture = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream)

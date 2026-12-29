@@ -642,7 +642,7 @@ error and skips the frame. The next good frame keeps the same clock session.
 
 For correction, build the optional Orin image from the same release used on the relay.
 From the repository root, set `Q1_CAMERA_RELAY_IMAGE` to the full standard image reference
-and run with Docker BuildKit:
+and build the derivative.
 
 ```bash
 docker buildx build --platform linux/arm64 --load \
@@ -651,9 +651,18 @@ docker buildx build --platform linux/arm64 --load \
 ```
 
 Only the derivative includes the hash-checked headless OpenCV wheel and
-`/work/primebot/q1/calibrate_rgb.py`. Its build runs the checkerboard solver tests
-and checks rectified pixels, intrinsics and timestamps using the driver's interpreter. Use
-`local/q1:rectify` only on the Orin, keeping the relay on the original tag. Mount a
+`/work/primebot/q1/calibrate_rgb.py`. The build checks that OpenCV imports. To
+verify the solver, rectified pixels, intrinsics and timestamps, run the tests
+from the matching checkout after the build. This requires no camera or network.
+
+```bash
+docker run --rm --network none -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
+  local/q1:rectify /usr/bin/python3 -B -m unittest \
+  primebot.q1.tests.test_camera_calibration_tool \
+  primebot.q1.tests.test_camera_rgb.CameraLifecycleTest.test_rectification_matches_published_pixels_and_keeps_capture_time
+```
+
+Use `local/q1:rectify` only on the Orin, keeping the relay on the original tag. Mount a
 copy of the full driver config, set `CONFIG_PATH` to its container path and enable
 correction there. Check image quality, throughput and latency before navigation.
 With `camera_rgb.rectify: true`, a valid calibration matching the incoming JPEG
@@ -700,6 +709,15 @@ different geometry. Keep each robot's calibration local and repeat after any opt
    distinct poses to a new directory. Hold each pose steady until accepted. Show the whole board near all four edges,
    at different distances and tilted both vertically and horizontally. To fit existing original
    JPEGs or PNGs offline, omit `--capture`. Use `--output` to choose a new YAML file.
+   Alternatively, from a directory with a `q1-views` subdirectory of saved images,
+   run the solver packaged in the optional image. It writes `camera_rgb.yaml` to
+   the current directory.
+
+   ```bash
+   docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/cal" -w /cal \
+     local/q1:rectify /usr/bin/python3 -B /work/primebot/q1/calibrate_rgb.py q1-views --board 9 6 --square-mm 25
+   ```
+
 3. The tool requires at least 15 training views and reserves five others for testing. Training
    RMS and every held-out view's reprojection RMS must each be at most 1 px. These are local
    quality checks for this workflow. Verify the recorded camera and image size before installing.

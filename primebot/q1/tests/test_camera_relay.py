@@ -61,7 +61,8 @@ class CameraRelayTest(unittest.TestCase):
         stream.sendall.assert_called_once_with(hello)
         stranger.sendall.assert_not_called()
         reader.sendall.assert_not_called()
-        probe.settimeout.assert_called_once_with(0.05)
+        reader.settimeout.assert_called_once_with(0.01)
+        probe.settimeout.assert_called_once_with(0.01)
         probe.sendall.assert_called_once_with(hello + b"Q1CLK1:0000000000000003\n")
         capture.wait.assert_called_once()
 
