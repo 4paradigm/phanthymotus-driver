@@ -10,6 +10,9 @@ def bridge_worker(messages, stop, profile, domain, topic, msg_type, qos, *, moni
     assert monitored and qos == 1
     if topic == "/bad_init":
         return
+    if topic == "/unsupported":
+        messages.send_bytes(b"unsupported_type")
+        return
     if topic == "/timeout":
         time.sleep(20)
         return

@@ -183,6 +183,10 @@ class BridgePublisher:
         self.bridge.publish(self.topic, msg, self.msg_type)
 
 
+class UnsupportedSubscriptionType(ValueError):
+    """The subscription worker cannot resolve the requested ROS type."""
+
+
 class _BridgeSubscription:
     START_TIMEOUT_S = 3.0
 
@@ -223,7 +227,10 @@ class _BridgeSubscription:
                           f"{self.START_TIMEOUT_S:g}s (worker alive={self._process.is_alive()})",
                           flush=True)
                     raise TimeoutError("Core subscription did not initialize")
-                if self._reader.recv_bytes() != b"ready" or not self._process.is_alive():
+                status = self._reader.recv_bytes()
+                if status == b"unsupported_type":
+                    raise UnsupportedSubscriptionType(_type_name(self._msg_type))
+                if status != b"ready" or not self._process.is_alive():
                     raise RuntimeError("Core subscription failed during initialization")
             self._thread.start()
         except Exception:
@@ -245,7 +252,14 @@ class _BridgeSubscription:
                 payload = self._reader.recv_bytes()
                 if self._stop.is_set() or not self._process.is_alive():
                     return
-                self._callback(deserialize_message(payload, self._msg_type))
+                try:
+                    self._callback(deserialize_message(payload, self._msg_type))
+                except Exception as exc:
+                    # Don't mistake callback OSError for a closed pipe. Loss
+                    # still clears the preview and requires an explicit restart.
+                    print(f"[dds-bridge] subscription callback failed topic={self._topic}: "
+                          f"{type(exc).__name__}: {exc}", flush=True)
+                    return
         except (EOFError, OSError):
             pass
         finally:
@@ -317,6 +331,8 @@ def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_dep
     if msg_type is None:
         print(f"[dds-bridge] unsupported subscription type={type_name} topic={topic}",
               flush=True)
+        if monitored:
+            messages.send_bytes(b"unsupported_type")
         return
     rclpy.init()
     node = Node("agibot_a3_core_bridge_subscription")

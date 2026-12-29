@@ -77,7 +77,7 @@ def monitored(monkeypatch):
         assert not nodes.locomotion_pub.published and transport.calls == []
 
 
-@pytest.mark.parametrize("topic", ["/bad_init", "/timeout"])
+@pytest.mark.parametrize("topic", ["/bad_init", "/timeout", "/unsupported"])
 def test_bridge_start_requires_worker_confirmation(monitored, topic, monkeypatch):
     card, bridge = monitored
     if topic == "/timeout":
@@ -86,10 +86,49 @@ def test_bridge_start_requires_worker_confirmation(monitored, topic, monkeypatch
     assert result["state"] == "error"
     if topic == "/timeout":
         assert "初始化超时" in result["message"]
+    if topic == "/unsupported":
+        assert "UnsupportedSubscriptionType" in result["message"]
     assert not bridge._subscriptions
     info = card.dispatch("info", {})
     assert info["state"] == "idle" and info["topic_in"] == []
     assert info["preview"] == [0.] * 6
+
+
+def test_unsupported_type_sends_failure_before_ros_start(monkeypatch):
+    import os
+    messages = Mock()
+    ros = Mock()
+    with patch.dict(os.environ), patch.dict(sys.modules, {
+        "rclpy": ros, "rclpy.node": Mock(), "rclpy.qos": Mock(),
+        "rclpy.serialization": Mock(), "sensor_msgs.msg": Mock(),
+        "std_msgs.msg": Mock(), "audio_msgs.msg": Mock(),
+    }), patch("common.logsafe.install"):
+        domain_bridge._run_subscription(messages, Mock(), "", 42, TOPIC,
+                                        "unknown/msg/Unsupported", 1, monitored=True)
+    ros.init.assert_not_called()
+    messages.send_bytes.assert_called_once_with(b"unsupported_type")
+
+
+@pytest.mark.parametrize("error", [RuntimeError, OSError])
+def test_monitored_callback_fault_is_logged_and_closes_subscription(monkeypatch, capsys, error):
+    msg = object()
+    monkeypatch.setitem(sys.modules, "rclpy.serialization",
+                        SimpleNamespace(deserialize_message=lambda data, cls: msg))
+    sub = domain_bridge._BridgeSubscription.__new__(domain_bridge._BridgeSubscription)
+    sub._reader, sub._process, sub._stop = Mock(), Mock(), Mock()
+    sub._reader.recv_bytes.side_effect = [b"sample", EOFError()]
+    sub._stop.is_set.return_value = False
+    sub._process.is_alive.return_value = True
+    sub._topic, sub._msg_type = TOPIC, object
+    sub._callback = Mock(side_effect=error("receiver failed"))
+    sub._on_lost = Mock()
+    sub._dispatch_monitored()
+    sub._callback.assert_called_once_with(msg)
+    sub._reader.recv_bytes.assert_called_once()
+    sub._reader.close.assert_called_once()
+    sub._on_lost.assert_called_once()
+    log = capsys.readouterr().out
+    assert TOPIC in log and error.__name__ in log and "receiver failed" in log
 
 
 def test_bridge_exit_clears_preview_and_requires_fresh_subscription(monitored):
