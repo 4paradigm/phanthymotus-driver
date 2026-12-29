@@ -121,11 +121,11 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
 仅支持经批准的 HM-TD5767T-7/W 双向音频通道 1。镜像默认不注册音频卡，注册也不会开始采集或播放。单机只部署一个 Driver。
 
-1. 使用受管部署在宿主机预置 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，限制为服务账户可读。容器只读挂载到 `/run/secrets/hikvision`，与可见光共用目录。未配置设备时 Compose 可创建空目录，不会伪造文件。不要把凭据写入镜像、YAML 或日志。
+1. 使用受管部署在宿主机预置 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，限制为服务账户可读。容器只读挂载到 `/run/secrets/hikvision`，与可见光共用目录。未配置设备时 Compose 可创建 root 所有的空目录。正式启用前由部署方预置目录与文件并核实服务账户读取权限。不要把凭据写入镜像、YAML 或日志。
 2. 在该目录提供 `m20_hikvision.json`（username 和 password）和设备信任证书 `m20_hikvision_device_cert.pem`。凭据和证书内容不得填入环境变量。不要在共用 `/opt/phanthy-motus/.env` 中写入 `CONFIG_PATH`，它会影响其他 Driver。
-3. 确认解析为 Pro 后，通过正式部署使用已有的 `/opt/phanthy-motus/.env`。指定非敏感的 `M20_AUDIO_HOST`（设备 IPv4）和 `M20_AUDIO_TLS_SERVER_NAME`（已核实的证书名称）。通过 `M20_MICROPHONE_ENABLED=true` 控制注册。取得独占授权后才可设 `M20_AUDIO_EXCLUSIVE=true`。重部署后核对 MCP 工具清单和原有 Pro 卡片。开关只接受去掉首尾空白、不区分大小写的 true，拼写错误视为关闭，缺省沿用镜像内 `config.yaml`。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
+3. 确认解析为 Pro 后，通过正式部署使用已有的 `/opt/phanthy-motus/.env`。指定非敏感的 `M20_AUDIO_HOST`（设备 IPv4）和 `M20_AUDIO_TLS_SERVER_NAME`（已核实的证书名称）。通过 `M20_MICROPHONE_ENABLED=true` 控制注册。取得独占授权后才可设 `M20_AUDIO_EXCLUSIVE=true`。可通过 `M20_AUDIO_SPEAKER_VOLUME` 指定临时硬件音量，填 0 至 70 的十进制整数。未设置时采用镜像默认值 50，格式错误或越界时拒绝开流。重部署后核对 MCP 工具清单和原有 Pro 卡片。开关只接受去掉首尾空白、不区分大小写的 true，拼写错误视为关闭，缺省沿用镜像内 `config.yaml`。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
 
-- `microphone.enabled: true` 开启注册。显式 start 后按序输出 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，每 40 ms 1280 字节）。时间戳是首个设备帧到达 Driver 的时间，`capture_timestamp_trusted=false`，不能用于 `sound_direction` 唤醒方向对齐。桥接队列丢弃等待超过 200 毫秒的包。停止时撤销发布代次，清空半包，不保存录音。
+- `microphone.enabled: true` 开启注册。显式 start 后，首个完整 PCM 包进入桥接队列才报告 running。10 秒内未入队时停止本方向并报错。按序输出 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，每 40 ms 1280 字节）。时间戳是首个设备帧到达 Driver 的时间，`capture_timestamp_trusted=false`，不能用于 `sound_direction` 唤醒方向对齐。桥接队列丢弃等待超过 200 毫秒的包。停止时撤销发布代次，清空半包，不保存录音。
 
 默认同机 Core 使用公共 ACP 的回环地址 `https://localhost:15678`。本镜像不要求主机预装 Core 证书才能启动其他 Card。若正式部署使用非回环 `AGENT_CORE_URL`，需 HTTPS、匹配的证书名称及 `AGENT_CORE_CA_CERT`。由部署系统单独只读映射安装器管理的公开证书 `/opt/phanthy-motus/data/certs/cert.pem`，并设置容器内路径。不要复制证书或挂载含私钥的目录。轮换后重新部署并复核。当前标准服务片段不提供该额外挂载，未配置时禁止启动远端回调的音频。停止及恢复操作始终可用。
 

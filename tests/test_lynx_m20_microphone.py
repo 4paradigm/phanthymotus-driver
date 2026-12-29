@@ -55,7 +55,13 @@ class Tests(unittest.TestCase):
             marks = marked_strings(result)
             self.assertEqual([result["action_id"]], marks)
             self.assertEqual(str(marks[0]), jsonable(result)["action_id"])
-            DriverBundle([card]).action_response_sent(marks[0])
+            from common.snapshot_archive import AdmittedAction
+            bundle = DriverBundle([card])
+            with patch.object(card._gate, "release") as released:
+                bundle.action_response_sent(AdmittedAction(marks[0]))
+                bundle.action_response_sent(str(marks[0]))
+                released.assert_not_called()
+            bundle.action_response_sent(marks[0])
             self.assertTrue(notified.wait(1))
             notify.assert_called_once()
             self.assertEqual("m20_audio_admitted", marks[0].response_mark)
@@ -64,12 +70,36 @@ class Tests(unittest.TestCase):
             completion = card.dispatch("info", {})["last_completion"]
             self.assertEqual(("completed", False), (completion["status"], completion["delivered"]))
 
+    def test_start_waits_for_accepted_chunk_or_closes_on_timeout(self):
+        card = self.card()
+        def receive(stop, emit):
+            for _ in range(3):
+                emit(bytes(160))
+            stop.wait(2)
+
+        card.audio.transport.receive = receive
+        with patch.dict(sys.modules, modules()), patch(
+                "deep_robotics.lynx_m20.microphone.FIRST_CHUNK_TIMEOUT", 0.08):
+            card.prepare_core()
+            self.addCleanup(card.stop)
+            def dropped(msg):
+                self.assertEqual("starting", card.dispatch("info", {})["state"])
+                return False
+            card.publisher.publish.side_effect = dropped
+            result = card.dispatch("start", {})
+            self.assertEqual("error", result["state"])
+            self.assertIn("first audio chunk", result["last_error"])
+            self.assertFalse(result["session_open"])
+            self.assertEqual(0, card.capture_chunks)
+            card.audio.transport.close.assert_called_once()
+
     def test_stream_failure_invalidates_publisher_and_partial_chunk(self):
         card = self.card()
         failed = threading.Event()
 
         def receive(stop, emit):
-            emit(bytes(160))
+            for _ in range(3):
+                emit(bytes(160))
             if failed.wait(2):
                 raise OSError("stream failed")
 
@@ -82,13 +112,15 @@ class Tests(unittest.TestCase):
             self.assertTrue(wait_for(lambda: card.partial_frames_dropped == 1))
             self.assertEqual("error", card.dispatch("info", {})["state"])
             card.publisher.set_active.assert_called_with(False)
-            card.publisher.publish.assert_not_called()
+            card.publisher.publish.assert_called_once()
 
     def test_failure_callback_waiting_for_card_lock_cannot_block_stop(self):
         card = self.card()
         fail = threading.Event()
 
         def receive(stop, emit):
+            emit(bytes(160))
+            emit(bytes(160))
             fail.wait(2)
             raise OSError("test failure")
 
@@ -138,6 +170,8 @@ class AudioFlowTests(unittest.TestCase):
                 return {"state": self.state, "last_error": None}
             def start(self, emit, **kwargs):
                 self.emit = emit
+                emit(bytes(640))
+                emit(bytes(640))
                 self.state = "running"
                 return self.info()
             def stop(self):
@@ -151,12 +185,14 @@ class AudioFlowTests(unittest.TestCase):
                                         {"enabled": True}, audio)
         with patch.dict(sys.modules, modules()):
             card.prepare_core()
-            card.dispatch("start", {})
+            self.assertEqual("running", card.dispatch("start", {})["state"])
+            published.clear()
             audio.emit(b"\x01\x00" * 320)
             self.assertEqual([], published)
             card.dispatch("stop", {})
             self.assertEqual(1, card.partial_frames_dropped)
-            card.dispatch("start", {})
+            self.assertEqual("running", card.dispatch("start", {})["state"])
+            published.clear()
             with patch("deep_robotics.lynx_m20.microphone.time.monotonic", side_effect=[1, 2, 2.02]):
                 audio.emit(b"\x02\x00" * 320)
                 audio.emit(b"\x03\x00" * 320)  # old partial frame expired across reconnect
@@ -168,7 +204,7 @@ class AudioFlowTests(unittest.TestCase):
             self.assertEqual(b"\x03\x00" * 320 + b"\x04\x00" * 320, message.data)
             self.assertEqual(FORMAT, message.format)
             self.assertEqual(1, card.partial_frames_dropped)
-            self.assertEqual(1, card.capture_chunks)
+            self.assertEqual(2, card.capture_chunks)
             self.assertGreater(message.header.stamp.sec, 1_000_000_000)
             card.stop()
 
@@ -198,9 +234,9 @@ class AudioFlowTests(unittest.TestCase):
             publisher.set_active(True)
             publisher.publish(b"old")
             publisher.set_active(False)
-            publisher.publish(b"while-stopped")
+            self.assertFalse(publisher.publish(b"while-stopped"))
             publisher.set_active(True)
-            publisher.publish(b"new-1")
+            self.assertTrue(publisher.publish(b"new-1"))
             publisher.publish(b"new-2")
             queued_while_busy = []
 
@@ -225,8 +261,9 @@ class AudioFlowTests(unittest.TestCase):
                              [call.args[0] for call in node.create_publisher.return_value.publish.call_args_list])
             self.assertEqual([True], queued_while_busy)
             self.assertEqual(0, publisher.dropped())  # The discarded frame was from the previous capture.
-            for _ in range(5):
+            for _ in range(4):
                 publisher.publish(b"fill")
+            self.assertFalse(publisher.publish(b"full"))
             self.assertGreater(publisher.dropped(), 0)
             publisher.set_active(False)
             publisher.set_active(True)

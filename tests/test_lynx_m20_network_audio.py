@@ -194,7 +194,8 @@ class FailureTests(unittest.TestCase):
         a.stop()
         self.assertEqual("error",a.info()["state"])
         self.assertEqual("OSError",a.info()["session_error"])
-        with self.assertRaises(RuntimeError): a.start(lambda _: None)
+        with self.assertRaisesRegex(OSError, "cleanup unresolved"):
+            a.start(lambda _: None)
         t.close.side_effect=None
         a.stop()
         self.assertIsNone(a.info()["session_error"])
@@ -204,23 +205,30 @@ class FailureTests(unittest.TestCase):
         self.assertTrue(a.info()["session_open"])
         a.stop()
 
-    def test_cleanup_does_not_block_status_during_device_restore(self):
+    def test_stop_waits_for_failed_worker_restore_and_start_rejects_while_closing(self):
         import threading
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError
         entered, release = threading.Event(), threading.Event()
         transport = FakeTransport()
+        transport.receive = Mock(side_effect=OSError("stream failed"))
         transport.close = lambda: (entered.set(), release.wait(3))
         audio = AudioSession(transport)
         audio.start(lambda _: None)
-        stop = threading.Thread(target=audio.stop)
-        stop.start()
-        try:
-            self.assertTrue(entered.wait(1))
-            self.assertTrue(audio.info()["closing"])
-            self.assertEqual(1, transport.opens)
-        finally:
-            release.set()
-            stop.join(2)
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                self.assertTrue(entered.wait(1))
+                self.assertTrue(audio.info()["closing"])
+                stopped = pool.submit(audio.stop)
+                with self.assertRaises(TimeoutError):
+                    stopped.result(.05)
+                self.assertEqual("stopping", audio.info()["state"])
+                with self.assertRaisesRegex(OSError, "closing"):
+                    audio.start(lambda _: None)
+            finally:
+                release.set()
+            self.assertEqual("idle", stopped.result(1)["state"])
         self.assertFalse(audio.info()["session_open"])
+        self.assertEqual(1, transport.opens)
 
     def test_repeat_start_stop(self):
         t=FakeTransport()
@@ -321,9 +329,10 @@ class TransportTests(unittest.TestCase):
         transport._request = Mock(return_value=response)
         with self.assertRaisesRegex(ValueError, "unsupported ISAPI XML"):
             transport._xml("GET", "/ISAPI/test")
-        response.raw.read.return_value = b"<ResponseStatus/>"
-        with self.assertRaises(OSError):
-            transport._xml("PUT", "/ISAPI/test", b"")
+        for code in ("", "0", "4"):
+            response.raw.read.return_value = f"<ResponseStatus><statusCode>{code}</statusCode></ResponseStatus>".encode()
+            with self.subTest(status=code), self.assertRaises(OSError):
+                transport._xml("PUT", "/ISAPI/test", b"")
 
     def test_https_session_uses_mounted_ca_and_device_cn(self):
         import io, requests

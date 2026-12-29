@@ -74,23 +74,25 @@ class CoreBridge:
             if self._stop.is_set() or (self._worker is not None and not self._worker.is_alive()):
                 # The watchdog initiates safe shutdown; telemetry failures must
                 # not prevent the existing motion-stop and resource cleanup.
-                return
+                return False if generation is not None else None
             encoded = serialize_message(message)
             with lock:
                 try:
                     if generation is not None:
                         if generation.epoch.value % 2 == 0:
-                            return
+                            return False
                         encoded = (generation.epoch.value, time.monotonic(), encoded)
                     accepted = enqueue_sample(pending, encoded, latest_only=latest_only)
                 except ValueError:
                     if self._stop.is_set():
-                        return
+                        return False if generation is not None else None
                     raise
                 if not accepted:
                     dropped += 1
                     if dropped == 1 or dropped % 100 == 0:
                         print(f"[dds-bridge] dropped samples topic={topic!r} count={dropped}", flush=True)
+                if generation is not None:
+                    return accepted
 
         if generation is None:
             return SimpleNamespace(publish=publish)

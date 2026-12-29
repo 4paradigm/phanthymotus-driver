@@ -5,6 +5,7 @@ import time
 from common.vendor_runtime import action_schema, tool
 from deep_robotics.lynx_m20.audio_common import AudioActions, public_error, FORMAT, FRAME_BYTES, MESSAGE_TYPE
 
+FIRST_CHUNK_TIMEOUT = 10  # One Digest exchange, two (2 s connect + 3 s read) budgets.
 CAPTURE_BYTES = 2 * FRAME_BYTES  # 640 samples, above the Core ASR minimum of 512.
 
 
@@ -46,6 +47,8 @@ class HikvisionMicrophonePlugin(AudioActions):
 
     def _info(self):
         result = self.audio.info()
+        if result["state"] == "running" and not self.capture_chunks:
+            result["state"] = "starting"
         return {**result, "capture_timestamp_trusted": False,
                 "chunk_bytes": CAPTURE_BYTES, "chunk_ms": 40,
                 "capture_chunks": self.capture_chunks,
@@ -55,13 +58,15 @@ class HikvisionMicrophonePlugin(AudioActions):
                 "last_error": self.error or result["last_error"],
                 "topic_out": self.get_tool()["topic_out"]}
 
-    def _open(self, cancelled=None):
+    def _open(self, cancelled):
         # Direct use outside the driver factory must also opt in to capture.
         if self.cfg.get("enabled") is not True:
             return {"state": "error", "error": "microphone disabled; explicit authorization required"}
         current = self._info()
         if current["state"] in ("starting", "running", "reconnecting"):
-            return {**current, "capture_state": current["state"], "state": "running"}
+            return current
+        if current.get("closing") or current["state"] == "stopping":
+            return {**current, "state": "error", "error": "audio channel closing"}
         self.error = None
         try:
             from audio_msgs.msg import AudioChunk
@@ -91,8 +96,8 @@ class HikvisionMicrophonePlugin(AudioActions):
                 msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(first_at, 1_000_000_000)
                 msg.format, msg.data = FORMAT, bytes(pending)
                 pending.clear()
-                self.publisher.publish(msg)
-                self.capture_chunks += 1
+                if self.publisher.publish(msg) is not False:
+                    self.capture_chunks += 1
 
             def failed():
                 with self.lock:
@@ -104,11 +109,23 @@ class HikvisionMicrophonePlugin(AudioActions):
             if not self._set_publishing(True):
                 return {**self._info(), "state": "error"}
             state = self.audio.start(publish, cancelled=cancelled, on_failure=failed)["state"]
-            if state not in ("starting", "running", "reconnecting"):
-                self._set_publishing(False)
-                return self._info()
-            return {"state": "running", "capture_state": state,
-                    "topic_out": self.get_tool()["topic_out"]}
+            deadline = time.monotonic() + FIRST_CHUNK_TIMEOUT
+            while state in ("starting", "running", "reconnecting"):
+                if state == "running" and self.capture_chunks:
+                    return {"state": "running", "topic_out": self.get_tool()["topic_out"]}
+                # A wire frame is 20 ms. Stop must interrupt even a silent input.
+                if cancelled.wait(.02):
+                    return self.stop(cancel_pending=False)
+                if time.monotonic() >= deadline:
+                    stopped = self.stop(cancel_pending=False)
+                    self.error = stopped.get("last_error") or "first audio chunk timed out"
+                    return {**stopped, "state": "error", "last_error": self.error}
+                state = self.audio.info()["state"]
+            self._set_publishing(False)
+            result = self._info()
+            if result["state"] == "stopping" or result.get("session_error"):
+                result["state"] = "error"
+            return result
         except Exception as exc:
             self._set_publishing(False)
             self.error = public_error(exc)
@@ -117,6 +134,7 @@ class HikvisionMicrophonePlugin(AudioActions):
     def stop(self, *, cancel_pending=True):
         if cancel_pending:
             with self._start_intent_lock:
+                self._driver_stopped = True
                 self._start_cancel.set()
         if self.config_error:
             return {"state": "idle"}
