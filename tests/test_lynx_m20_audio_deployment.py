@@ -37,7 +37,7 @@ class DeploymentTests(unittest.TestCase):
                       microphone={"enabled": True}, audio={"backend": "hikvision"})
         nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
         from common.vendor_runtime import DriverBundle
-        with patch.dict("os.environ", {}, clear=True), patch.dict(sys.modules, modules()), \
+        with patch.dict("os.environ", {}, clear=True), patch.dict(sys.modules, {**modules(), "std_msgs.msg": SimpleNamespace(String=str)}), \
              patch.object(device, "M20Nodes", return_value=nodes), \
              patch("hikvision_audio.HikvisionTransport") as transport:
             disabled = DriverBundle(device.build_plugins(config, "test", Mock()))
@@ -50,7 +50,8 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(100, enabled.dispatch("speaker", {"action": "get_volume"})["volume"])
             transport.assert_called_once()
             transport.return_value.open.assert_not_called()
-        nodes.core.create_publisher.assert_not_called()
+        self.assertEqual(nodes.core.create_publisher.call_args_list,
+                         [call(str, "/test/lynx_m20/gas_sensor", 10)] * 2)
 
     def test_enabled_alsa_requires_explicit_device_passthrough(self):
         svc=yaml.safe_load((DRIVER/"deploy/alsa.override.yml").read_text())["services"]["deep-robotics-lynx-m20"]
