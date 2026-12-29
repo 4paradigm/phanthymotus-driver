@@ -4,7 +4,9 @@ The IDL reader remains authoritative. Verify each field and array position
 against it once before selecting this path. Never cache a measurement.
 """
 from functools import lru_cache
+import logging
 from struct import Struct
+from threading import Lock
 
 from ._IMUState_ import IMUState_
 from ._MotorState_ import MotorState_
@@ -21,6 +23,8 @@ _TAIL = Struct('<40s4II')
 _REST = _FRONT.size + _FIRST.size
 _END = _REST + 34 * _MOTOR.size
 _SIZE = _END + _TAIL.size
+_warning_lock = Lock()
+_warned_layout = False
 
 
 def _motor(row):
@@ -57,7 +61,16 @@ def _compatible(cls):
 
 
 def decode_if_compatible(cls, data):
-    if (type(data) is bytes and len(data) == _SIZE and data[:4] == _HEADER
-            and _compatible(cls)):
+    global _warned_layout
+    if type(data) is not bytes or len(data) != _SIZE or data[:4] != _HEADER:
+        return None
+    if _compatible(cls):
         return _decode(cls, data)
+    if not _warned_layout:
+        with _warning_lock:
+            if _warned_layout:
+                return None
+            _warned_layout = True
+        logging.getLogger(__name__).warning(
+            "low_state_cdr_layout_mismatch: G1 LowState 批量解码自检未通过，已切回 SDK 的 IDL 解码器，请复核反馈时延")
     return None

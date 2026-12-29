@@ -38,6 +38,21 @@ def test_lowstate_full_wire_equivalence():
         assert cls.deserialize(packet) == reference
 
 
+def test_layout_mismatch_warns_once_without_discarding_feedback(monkeypatch, caplog):
+    cls, wire = _types()
+    packet = wire._HEADER + bytes(wire._SIZE - 4)
+    reference = cls.__idl__.deserialize(packet)
+    monkeypatch.setattr(wire, '_warned_layout', False, raising=False)
+    monkeypatch.setattr(wire, '_compatible', lambda _: False)
+    other = reference.serialize(use_version_2=True)
+    assert cls.deserialize(other) == reference
+    assert wire.decode_if_compatible(cls, packet[:-1]) is None
+    assert 'low_state_cdr_layout_mismatch' not in caplog.text
+    for _ in range(5):
+        assert cls.deserialize(packet) == reference
+    assert caplog.text.count('low_state_cdr_layout_mismatch') == 1
+
+
 def test_other_formats_and_errors_use_the_generated_decoder(monkeypatch):
     cls, wire = _types()
     packet = wire._HEADER + bytes(wire._SIZE - 4)
