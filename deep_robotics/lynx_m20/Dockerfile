@@ -6,7 +6,7 @@ ARG PYPI_MIRROR=https://pypi.org/simple/
 # NumPy validates and samples dense PointCloud2 frames without a Python loop over points.
 RUN apt-get update && apt-get install -y --no-install-recommends python3-pip python3-numpy python3-colcon-common-extensions ros-humble-rmw-fastrtps-cpp alsa-utils && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /tmp/lynx-m20-requirements.txt
-RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/lynx-m20-requirements.txt
+RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/lynx-m20-requirements.txt && rm /tmp/lynx-m20-requirements.txt
 COPY deep-robotics-msg-${DEEP_ROBOTICS_MSG_REV}.zip /tmp/deep-robotics-msg.zip
 RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -c - && \
     mkdir -p /lynx_m20_ws/src && \
@@ -21,4 +21,5 @@ COPY resource/ /work/deep_robotics/lynx_m20/resource/
 COPY deploy/ /deploy/
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 RCUTILS_COLORIZED_OUTPUT=0 PYTHONUNBUFFERED=1 PYTHONPATH=/work
 EXPOSE 15716
+# Source the shared AudioChunk workspace even when a launcher overrides the ROS entrypoint.
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /lynx_m20_ws/install/setup.bash && python3 /work/deep_robotics/lynx_m20/main.py"]

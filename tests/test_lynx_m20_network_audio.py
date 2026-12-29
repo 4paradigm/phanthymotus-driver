@@ -197,6 +197,28 @@ class FailureTests(unittest.TestCase):
         self.assertIsNone(a.info("tx")["session_error"])
         self.assertFalse(a.info("tx")["session_open"])
 
+        a.start("tx")
+        self.assertTrue(a.info("tx")["session_open"])
+        a.stop("tx")
+
+    def test_cleanup_does_not_block_status_during_device_restore(self):
+        import threading
+        entered, release = threading.Event(), threading.Event()
+        transport = FakeTransport()
+        transport.close = lambda: (entered.set(), release.wait(3))
+        audio = AudioSession(transport)
+        audio.start("tx")
+        stop = threading.Thread(target=audio.stop, args=("tx",))
+        stop.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertTrue(audio.info("tx")["closing"])
+            self.assertEqual(1, transport.opens)
+        finally:
+            release.set()
+            stop.join(2)
+        self.assertFalse(audio.info("tx")["session_open"])
+
     def test_repeat_start_stop(self):
         t=FakeTransport()
         a=AudioSession(t)
@@ -210,7 +232,7 @@ class FailureTests(unittest.TestCase):
 
     def test_config_rejected_before_network(self):
         from hikvision_audio import HikvisionTransport
-        for cfg in ({},{"exclusive":True,"scheme":"http"},{"exclusive":True,"speaker_volume":100}):
+        for cfg in ({},{"host":"127.0.0.1","exclusive":True,"scheme":"http"},{"host":"127.0.0.1","exclusive":True,"speaker_volume":100}):
             t=HikvisionTransport(cfg)
             t._session=Mock()
             with self.assertRaises(ValueError):
@@ -223,7 +245,7 @@ class FailureTests(unittest.TestCase):
         original=b"<TwoWayAudioChannel><enabled>false</enabled><audioCompressionType>G.711ulaw</audioCompressionType><audioInputType>LineIn</audioInputType><audioOutputType>LineOut</audioOutputType><speakerVolume>50</speakerVolume></TwoWayAudioChannel>"
         caps=b'<TwoWayAudioChannel><audioInputType opt="MicIn,LineIn"/><audioOutputType opt="Speaker,LineOut"/></TwoWayAudioChannel>'
         state={"raw":original,"opens":0,"closes":0}
-        t=HikvisionTransport({"exclusive":True,"scheme":"http","allow_http":True})
+        t=HikvisionTransport({"host":"127.0.0.1","exclusive":True,"scheme":"http","allow_http":True})
         t._session=Mock()
         def xml(method,path,data=None):
             if path.endswith("deviceInfo"):
@@ -307,15 +329,15 @@ class TransportTests(unittest.TestCase):
         import io, requests
         from unittest.mock import patch
         from hikvision_audio import HikvisionTransport, DeviceTLSAdapter
-        cfg={"host":"10.21.31.64","scheme":"https","credential_file":"/run/secrets/hikvision/m20_hikvision.json",
+        cfg={"host":"127.0.0.1","scheme":"https","credential_file":"/run/secrets/hikvision/m20_hikvision.json",
              "tls_ca_file":"/run/secrets/hikvision/m20_hikvision_device_cert.pem",
-             "tls_server_name":"f74c63dd8978f53f1d0e7766cc6c7a5d"}
+             "tls_server_name":"audio.test"}
         with patch("hikvision_client.Path.open",return_value=io.BytesIO(b'{"username":"u","password":"p"}')):
             session=HikvisionTransport(cfg)._session()
         self.assertEqual(cfg["tls_ca_file"],session.verify)
-        adapter=session.get_adapter("https://10.21.31.64/ISAPI/System/deviceInfo")
+        adapter=session.get_adapter("https://127.0.0.1/ISAPI/System/deviceInfo")
         self.assertIsInstance(adapter,DeviceTLSAdapter)
-        request=requests.Request("GET","https://10.21.31.64/ISAPI/System/deviceInfo").prepare()
+        request=requests.Request("GET","https://127.0.0.1/ISAPI/System/deviceInfo").prepare()
         _,options=adapter.build_connection_pool_key_attributes(request,session.verify)
         self.assertEqual(cfg["tls_server_name"],options["server_hostname"])
         self.assertEqual(cfg["tls_server_name"],options["assert_hostname"])

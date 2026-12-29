@@ -8,6 +8,37 @@ from audio_common import FORMAT, MESSAGE_TYPE, command, FRAME_BYTES
 class Tests(unittest.TestCase):
     def card(self,cfg):
         return SpeakerPlugin(None,cfg)
+
+    def test_slow_audio_actions_report_once_after_mcp_response(self):
+        import threading
+        import audio_common
+        from unittest.mock import patch
+        card = self.card({"enabled": True})
+        release = threading.Event()
+        notified = threading.Event()
+        with patch.object(card, "_open", side_effect=lambda *a, **k: (
+                release.wait(2), {"state": "running"})[1]), \
+                patch.object(audio_common, "SYNC_WAIT", 0.02), \
+                patch.object(audio_common, "acp_notify", side_effect=lambda *a, **k: notified.set()) as notify:
+            self.assertIn("start", card.get_tool()["inputSchema"]["x-completion"]["actions"])
+            result = card.dispatch("start", {"input_topic": "/pcm"})
+            self.assertEqual("starting", result["state"])
+            self.assertEqual("starting", card.dispatch("info", {})["state"])
+            release.set()
+            self.assertFalse(notified.wait(.05))
+            card.response_sent(result["action_id"])
+            self.assertTrue(notified.wait(1))
+            notify.assert_called_once()
+            self.assertEqual((result["action_id"], "completed"), notify.call_args.args[:2])
+
+
+
+    def test_stuck_playback_returns_structured_stop_error(self):
+        from unittest.mock import Mock
+        card = self.card({"enabled": True})
+        card.worker = Mock()
+        self.assertEqual("worker_stop_timeout", card.dispatch("stop", {})["last_error"])
+
     def test_contract(self):
         card=self.card({})
         definition=card.get_tool()

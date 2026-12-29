@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import queue
 import ipaddress
+from contextlib import contextmanager
+from pathlib import PurePosixPath
 import ssl
 import struct
 import threading
@@ -18,12 +20,11 @@ from requests.adapters import HTTPAdapter
 
 from audio_common import FRAME_BYTES
 from hikvision_client import credentials_from_config
-from pathlib import PurePosixPath
 
 
 def tls_settings(cfg):
     """Require a per-device TLS name and a mounted trust certificate."""
-    ipaddress.IPv4Address(cfg.get("host", "10.21.31.64"))
+    ipaddress.IPv4Address(cfg.get("host"))
     name = cfg.get("tls_server_name")
     if (not isinstance(name, str) or not name or len(name) > 253
             or any(c in name for c in "/\\:@?#\r\n")):
@@ -113,7 +114,7 @@ class HikvisionTransport:
         if self.config.get("scheme", "https") == "https":
             name, ca_file = tls_settings(self.config)
             session.verify = str(ca_file)
-            host = str(ipaddress.IPv4Address(self.config.get("host", "10.21.31.64")))
+            host = str(ipaddress.IPv4Address(self.config.get("host")))
             session.mount(f"https://{host}/", DeviceTLSAdapter(name))
         return session
 
@@ -139,7 +140,7 @@ class HikvisionTransport:
     def open(self):
         if self.config.get("exclusive") is not True:
             raise ValueError("exclusive device audio access must be explicitly configured")
-        host = ipaddress.IPv4Address(self.config.get("host", "10.21.31.64"))
+        host = ipaddress.IPv4Address(self.config.get("host"))
         scheme = self.config.get("scheme", "https")
         if scheme not in ("http", "https") or (scheme == "http" and self.config.get("allow_http") is not True):
             raise ValueError("HTTP requires explicit allow_http")
@@ -203,9 +204,10 @@ class HikvisionTransport:
             except Exception:
                 failures.append("restore")
         self.cleanup_failures = failures
+        # Release sockets even on a failed readback. Retain the snapshot for retry.
+        self.control.close()
         if failures:
             raise OSError("audio cleanup unconfirmed: " + ", ".join(failures))
-        self.control.close()
         self.control = None
 
     def transmit(self, stop, frame):
@@ -259,6 +261,8 @@ class AudioSession:
         self._stats = {"tx": self._initial()}
         self._tx_volume = 100
         self._open = False
+        self._closing = False
+        self._cleanup_done = threading.Condition(self._lock)
         self._cleanup_error = None
 
     @staticmethod
@@ -274,7 +278,7 @@ class AudioSession:
             raise ValueError("speaker playback only")
         with self._lock:
             return {**self._stats[direction], "backend": "hikvision",
-                    "session_open": self._open, "session_error": self._cleanup_error,
+                    "closing": self._closing, "session_open": self._open, "session_error": self._cleanup_error,
                     "cleanup_failures": list(getattr(self.transport, "cleanup_failures", []))}
 
     def get_volume(self):
@@ -283,20 +287,35 @@ class AudioSession:
 
     def set_volume(self, volume):
         if type(volume) is not int or not 0 <= volume <= 100:
-            raise ValueError("音量必须是 0 到 100 的整数")
+            raise ValueError("volume must be an integer from 0 to 100")
         with self._lock:
             self._tx_volume = volume
             return self._tx_volume
 
-    def _close_if_idle(self):
-        if self._workers or not self._open:
-            return
+    @contextmanager
+    def _device_io(self):
+        # Each caller owns the state lock once. The API lock serializes commands,
+        # while a worker performing last-lease cleanup reserves the channel.
+        self._lock.release()
         try:
-            self.transport.close()
+            yield
+        finally:
+            self._lock.acquire()
+
+    def _close_if_idle(self):
+        if self._workers or not self._open or self._closing:
+            return
+        self._closing = True
+        try:
+            with self._device_io():
+                self.transport.close()
             self._open = False
             self._cleanup_error = None
         except Exception as exc:
             self._cleanup_error = type(exc).__name__
+        finally:
+            self._closing = False
+            self._cleanup_done.notify_all()
 
     def start(self, direction, *, cancelled=None):
         if direction != "tx":
@@ -304,6 +323,8 @@ class AudioSession:
         with self._api, self._lock:
             if cancelled is not None and cancelled.is_set():
                 return self.info(direction)
+            if self._closing:
+                raise RuntimeError("audio cleanup in progress")
             if direction in self._workers:
                 return self.info(direction)
             if self._cleanup_error:
@@ -312,7 +333,8 @@ class AudioSession:
                     raise RuntimeError("previous audio cleanup unresolved")
             if not self._open:
                 try:
-                    self.transport.open()
+                    with self._device_io():
+                        self.transport.open()
                     self._open = True
                 except Exception:
                     # Transport.open is responsible for rolling back partial setup.
@@ -448,6 +470,8 @@ class AudioSession:
                         self._stats[direction]["last_error"] = "worker_stop_timeout"
                     return self.info(direction)
             with self._lock:
+                if self._closing and not self._cleanup_done.wait_for(lambda: not self._closing, 6):
+                    return {**self.info(direction), "state": "error", "last_error": "cleanup_timeout"}
                 if self._cleanup_error and item is None:
                     self._close_if_idle()
                 if self._cleanup_error:

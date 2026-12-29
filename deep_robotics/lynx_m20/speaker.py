@@ -4,29 +4,28 @@ import re
 import subprocess
 import threading
 from common.vendor_runtime import tool, action_schema
-from audio_common import FORMAT, MESSAGE_TYPE, EOF, command, close_process
+from audio_common import AudioActions, FORMAT, MESSAGE_TYPE, EOF, command, close_process
 
 # Older Core file playback labels the same mono 16 kHz signed LE PCM differently.
 _PCM_FORMATS = frozenset((FORMAT, "pcm_16k_16bit_mono"))
 
 
-class SpeakerPlugin:
+class SpeakerPlugin(AudioActions):
     PREFIX = "speaker"
 
     def __init__(self, nodes, cfg):
         self.nodes, self.cfg = nodes, cfg
-        self.lock = threading.RLock()
+        super().__init__("speaker")
         self.cancel = threading.Event()
         self.process = self.worker = self.subscription = self.topic = None
         self.frames = self.dropped = 0
         self.error = None
         self.config_error = cfg.get("_config_error")
-        self._start_intent_lock = threading.Lock()
-        self._start_cancel = threading.Event()
 
     def get_tool(self):
         result = tool("speaker","actuator","Optional configured ALSA speaker; plays mono 16 kHz PCM from a connected audio card.", action_schema({"start":(["input_topic"],"Start playback"),"stop":([],"Stop playback"),"info":([],"Playback status")},{"input_topic":{"type":"string"}}), topic_in=[{"format":FORMAT,"message_type":MESSAGE_TYPE}])
         result["inputSchema"]["x-resource"] = "mouth"
+        result["inputSchema"]["x-completion"] = {"actions": ["start", "stop"], "timeout": 90}
         return result
 
     def start(self):
@@ -76,7 +75,9 @@ class SpeakerPlugin:
             if not isinstance(topic,str) or not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+",topic) or "//" in topic or topic.endswith("/"):
                 return {"state":"error","error":"valid absolute input_topic required"}
             if self._info()["state"] == "running" and self.topic == topic: return self._info()
-            self.stop(cancel_pending=False)
+            stopped = self.stop(cancel_pending=False)
+            if stopped["state"] == "error":
+                return stopped
             if cancelled is not None and cancelled.is_set():
                 return self._info()
             try:
@@ -108,7 +109,12 @@ class SpeakerPlugin:
                 self.error = "core_audio_subscription_failed"
                 return {**self._info(), "state":"error"}
             self.worker = threading.Thread(target=self._play,args=(process,pending),daemon=True)
-            self.worker.start()
+            try:
+                self.worker.start()
+            except RuntimeError:
+                self.worker = None
+                self.stop(cancel_pending=False)
+                raise
             return self._info()
 
     def stop(self, *, cancel_pending=True):
@@ -129,33 +135,20 @@ class SpeakerPlugin:
             close_process(self.process)
             if self.worker:
                 self.worker.join(2)
-                if self.worker.is_alive(): raise RuntimeError("playback worker has not stopped")
+                if self.worker.is_alive():
+                    self.error = "worker_stop_timeout"
+                    return {**self._info(), "state": "error"}
             self.worker = self.process = self.topic = None
             if subscription_error:
                 self.error = subscription_error
                 return {**self._info(), "state": "error"}
             return self._info()
 
-    def dispatch(self, action, args):
-        cancelled = None
-        with self._start_intent_lock:
-            if action == "stop":
-                self._start_cancel.set()
-            elif action == "start":
-                self._start_cancel.set()
-                self._start_cancel = cancelled = threading.Event()
-        with self.lock:
-            if cancelled is not None and cancelled.is_set():
-                return self._info()
-
-            if action == "start":
-                result = self._open(args.get("input_topic"), cancelled)
-                if result.get("state") in ("starting", "running", "reconnecting"):
-                    return {**result, "playback_state": result["state"], "state": "ready"}
-                return result
-            if action == "stop": return self.stop()
-            if action == "info": return self._info()
-        return None
+    def _start_action(self, args, cancelled):
+        result = self._open(args.get("input_topic"), cancelled)
+        if result.get("state") in ("starting", "running", "reconnecting"):
+            return {**result, "playback_state": result["state"], "state": "ready"}
+        return result
 
 
 class HikvisionSpeakerPlugin(SpeakerPlugin):
