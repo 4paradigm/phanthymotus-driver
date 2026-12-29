@@ -494,6 +494,12 @@ class LocoServoPlugin:
         }
 
     def dispatch(self, action: str, args: dict):
+        gate = getattr(self._loco, "emergency_stop", None)
+        if gate is not None and action in ("start", "resume"):
+            return gate.guard(self._dispatch, action, args)
+        return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         if action == "config":
             return self._config(args)
         if action == "start":
@@ -606,8 +612,14 @@ class LocoServoPlugin:
 
         sink = ControlSink(self._descriptor, self._apply,
                            on_watchdog=self._hold, on_abort=self._hold)
-        # Register before starting, so a concurrent stop can find and cancel it.
+        # Admission may predate an engage that already stopped an idle servo.
+        # Check under the same lock as _stop: either we see the latch or
+        # teardown sees our reservation. Release waits for guard() to drain.
+        gate = getattr(self._loco, "emergency_stop", None)
         with self._lock:
+            if gate is not None and gate.latched:
+                return {"state": "error", "command_sent": False,
+                        "error": "emergency_stop latched"}
             if self._running:
                 return {"state": "error",
                         "message": f"已经在运行（{self._input_topic}）"}
@@ -633,6 +645,12 @@ class LocoServoPlugin:
 
         with self._lock:
             cancelled = not self._running or self._lifecycle_token != token
+            # Opening a ROS subscription drops the lifecycle lock. Never
+            # publish from this reservation if engage latched in that gap.
+            if not cancelled and gate is not None and gate.latched:
+                self._running = False
+                self._sink = None
+                cancelled = True
             if not cancelled:
                 self._sub_node = node
                 # Publish-thread registration is part of startup. Holding the
@@ -849,7 +867,7 @@ class LocoServoPlugin:
         from std_msgs.msg import String
 
         node = Node(f"bumi_loco_servo_{abs(hash(topic)) % 100000}")
-        node.create_subscription(String, topic, self._on_message, 1)
+        node.create_subscription(String, topic, lambda msg: self._on_message(msg, node), 1)
         self._executor.add_node(node)
         return node
 
@@ -862,13 +880,16 @@ class LocoServoPlugin:
         except Exception:                                     # noqa: BLE001
             pass
 
-    def _on_message(self, message):
+    def _on_message(self, message, source=None):
         try:
             command = json.loads(message.data)
         except Exception:  # noqa: BLE001
             return
 
         with self._lock:
+            # A callback queued before stop must not feed a new subscription.
+            if source is not None and source is not self._sub_node:
+                return
             sink = self._sink
             if sink is None or self._paused:
                 return

@@ -573,3 +573,22 @@ media cards and motion cards keep running.
 
 The output contract, quality states, assumed body-axis calibration, validation
 status and the ROS probe live in [VISUAL_ODOMETRY.md](VISUAL_ODOMETRY.md).
+
+### 底盘软件急停 emergency_stop
+
+随 `plugins.loco.enabled` 和 `plugins.emergency_stop.enabled` 同时开启而加载。
+仅限制本进程经 loco 共用发送入口提交的指令。进程重启会清除锁定，
+其他 SDK 客户端、已由固件接管的动作和硬件急停均不在控制范围内。
+
+1. 在仿真环境调用 `{"action":"engage"}`，记录返回的 `stop_id`。
+   卡片锁定发送入口、请求取消移动和转向、发送零速度并停止伺服订阅。
+   重复触发会更新标识。若发送失败，保持锁定，排查后重新触发。
+2. 用 `{"action":"info"}` 检查 `latched` 和 `zero_sent`。后者仅表示 SDK
+   调用正常返回。卡片没有独立测速输入，`physical_stop` 始终为 `unknown`。
+   用独立反馈检查停车结果，验证运动请求和伺服重启被拒绝。
+3. 人工确认停稳、清空上游指令并确认允许解除后，通过 MCP 调用
+   `{"action":"release","stop_id":"本次返回值","confirm":true}`。
+   旧任务未退出时解除会失败。解除不会启动运动或重建订阅。
+   需要重新启动伺服并提供新指令。生命周期 start/stop 不解除锁定。
+
+软件请求可能受网络、调度或 SDK 故障影响，不能替代硬件急停。

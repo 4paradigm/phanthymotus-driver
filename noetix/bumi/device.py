@@ -398,6 +398,137 @@ class StatePlugin:
 
 # ── LocoPlugin (actuator, multi-tool) ────────────────────────────────────────
 
+class EmergencyStopPlugin:
+    """Process-local latch for Bumi commands sharing the loco SDK writer."""
+
+    PREFIX = "emergency_stop"
+
+    def __init__(self, plugin_config: dict, namespace: str, executor, loco):
+        self.loco = loco
+        self.latched = False
+        self._requests = threading.Lock()
+        self._active = 0
+        self._token = None
+        self._sent = False
+        loco.emergency_stop = self
+
+    def start(self):
+        return True
+
+    def stop(self):
+        # Lifecycle changes must never release the latch.
+        pass
+
+    def get_tool(self):
+        return {
+            "name": self.PREFIX, "type": "actuator", "multiInstance": False,
+            "description": "Bumi 底盘软件急停。锁定驱动指令，实际停车需独立确认。不能替代硬件急停。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": [
+                        "start", "stop", "engage", "info", "release"]},
+                    "stop_id": {"type": "string", "description": "本次急停标识"},
+                    "confirm": {"type": "boolean", "description": "已人工确认可以解除"},
+                },
+                "required": ["action"],
+                "x-action-params": {
+                    "start": {"params": [], "description": "将卡片置为就绪，保留当前急停状态"},
+                    "stop": {"params": [], "description": "将卡片置为空闲，不触发或解除急停。底盘急停请调用 engage"},
+                    "engage": {"params": [], "description": "锁定底盘并请求零速度"},
+                    "info": {"params": [], "description": "查询锁定与请求状态"},
+                    "release": {
+                        "params": ["stop_id", "confirm"],
+                        "description": "仅在人工确认停稳且允许解除后，使用当前急停标识解除锁定。不会自动恢复运动。",
+                    },
+                },
+                "x-is-dangerous": True,
+            },
+        }
+
+    def guard(self, handler, action, args):
+        # Never hold the SDK lock across blocking motion or servo operations.
+        with self.loco._lock:
+            if self.latched:
+                return {"state": "error", "command_sent": False,
+                        "error": "emergency_stop latched"}
+            self._active += 1
+        try:
+            return handler(action, args)
+        finally:
+            with self.loco._lock:
+                self._active -= 1
+                if self.latched:
+                    self._cancel()
+
+    def _cancel(self):
+        self.loco._move_stop_event.set()
+        self.loco._rotate_stop_event.set()
+
+    def _status(self, error=None):
+        result = {"state": "error" if error else "ready", "latched": self.latched,
+                  "stop_id": self._token, "zero_sent": self._sent,
+                  "physical_stop": "unknown"}
+        if error:
+            result["error"] = error
+        return result
+
+    def dispatch(self, action, args):
+        with self._requests:
+            if action in ("start", "info", "stop"):
+                result = self._status()
+                if action == "stop":
+                    result["state"] = "idle"
+                return result
+            if action == "engage":
+                return self._engage()
+            if action != "release":
+                return self._status("unknown action")
+            if not self.latched or args.get("confirm") is not True or args.get("stop_id") != self._token:
+                return self._status("current stop_id and confirm=true required")
+            # A racing servo start may have completed after engage's teardown.
+            with self.loco._lock:
+                if self._active:
+                    return self._status("motion still draining")
+            if not self._stop_stream():
+                return self._status("servo teardown failed")
+            with self.loco._lock:
+                worker = self.loco._rotate_worker
+                if not self._sent or self._active or self.loco.is_moving() or (
+                        worker is not None and worker.is_alive()):
+                    return self._status("stop incomplete or motion still draining")
+                self.latched = False
+                self._token = None
+                self._sent = False
+            return self._status()
+
+    def _stop_stream(self):
+        servo = self.loco._servo
+        if servo is None:
+            return True
+        try:
+            servo.stop()
+            return True
+        except Exception:
+            return False
+
+    def _engage(self):
+        with self.loco._lock:
+            self.latched = True
+            self._token = uuid.uuid4().hex
+            self._sent = False
+            self._cancel()
+        try:
+            self.loco._publish_cmd(0, 0, 0, _get_default_cmd())
+            self._sent = True
+        except Exception:
+            self._stop_stream()
+            return self._status("zero publish failed; retry engage")
+        if not self._stop_stream():
+            return self._status("servo teardown failed; retry engage")
+        return self._status()
+
+
 class LocoPlugin:
     PREFIX = "loco"
 
@@ -434,6 +565,7 @@ class LocoPlugin:
         # Set by LocoServoPlugin at construction. `loco` is built first, so the
         # link cannot be a constructor argument in this direction.
         self._servo = None
+        self.emergency_stop = None
 
     def attach_servo(self, servo) -> None:
         """Let the streaming chassis card be paused before we drive it ourselves."""
@@ -721,6 +853,11 @@ class LocoPlugin:
         return False
 
     def dispatch(self, action: str, args: dict) -> dict | None:
+        if self.emergency_stop is not None:
+            return self.emergency_stop.guard(self._dispatch, action, args)
+        return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         if action == "config" and args.get('_tool_name') == 'loco_relative_move':
             return self._apply_distance_config(args)
         if action == "start":
@@ -809,6 +946,9 @@ class LocoPlugin:
             # rate-limit wait: a cancelled rotation must not restart motion.
             if cancel_event is not None and cancel_event.is_set():
                 return
+            if self.emergency_stop is not None and self.emergency_stop.latched:
+                if x or y or z or index or action_cmd != _get_default_cmd():
+                    return
             self._high_ctrl.publish_cmd(x, y, z, action_cmd, index)
             self._last_cmd_time = time.monotonic()
 
