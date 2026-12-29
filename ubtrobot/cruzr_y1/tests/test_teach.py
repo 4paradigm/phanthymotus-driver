@@ -1341,12 +1341,21 @@ class HandGuidingTests(unittest.TestCase):
         self.assertEqual({}, self.card.dispatch('info', {})['held'])
         self.assertEqual([], self.worker.tasks_asked_for())
 
-    def test_position_control_mode_takes_one_arm_at_a_time(self):
+    def test_position_control_mode_can_follow_both_arms(self):
         latest = self.start(side='both')
-        self.assertEqual('error', latest['status'])
-        self.assertIn('hand_guiding_is_one_arm_at_a_time', latest['result']['error'])
+        self.assertEqual('completed', latest['status'], latest)
+        self.assertEqual('position_following', latest['result']['basis'])
+        self.assertEqual(['left', 'right'], latest['result']['arms'])
+        self.assertEqual('both', self.follow.side)
+        self.assertEqual({'left': 'following', 'right': 'following'}, self.card.dispatch('info', {})['held'])
+        self.assertEqual([], self.worker.tasks_asked_for())
+        stopped = self.card.dispatch('stop_trajectory', {})
+        self.assertEqual('idle', stopped['state'], stopped)
+        self.assertTrue(self.follow.stopped)
+        record = self.store.load('drag')
+        self.assertEqual(['left', 'right'], record['arms'])
+        self.assertEqual('stopped_by_user', record['end_reason'])
         self.assertEqual({}, self.card.dispatch('info', {})['held'])
-        self.assertIsNone(self.gate.owner)
 
     def test_hand_guiding_also_runs_for_the_right_arm(self):
         latest = self.start(name='drag-right', side='right')

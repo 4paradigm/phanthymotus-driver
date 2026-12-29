@@ -1,8 +1,8 @@
 """One hand-guiding session on the motion board, started by the teach card.
 
-Runs inside the factory motion container. It reads the arm's joint states
+Runs inside the factory motion container. It reads one or both arms' joint states
 and the factory torque observer through the board's own bridge, and writes
-position targets for the arm's seven joints into the factory command
+position targets for each arm's seven joints into its factory command
 buffer. The card ends the session with a line on stdin; the end of stdin or a
 signal does the same. Ending never releases the arm: the last targets stay in
 place under position control. After the session is ready, a line other than
@@ -105,10 +105,185 @@ def read_commands(stream, stop, last):
     stop.set()
 
 
+def main_both(folder, seconds):
+    """Guide both arms at once, with one observer and one combined path check per step."""
+    sides = ('left', 'right')
+    arm_joints = {'left': LEFT_ARM_JOINTS, 'right': RIGHT_ARM_JOINTS}
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda *_: stop.set())
+    last_card = [time.monotonic()]
+    threading.Thread(target=read_commands, args=(sys.stdin, stop, last_card), daemon=True).start()
+    reason = 'start_failed'
+    try:
+        limits, _, model = parse_arm_urdf(open(os.path.join(folder, 'cruzr_y1.urdf'), encoding='utf-8').read())
+        starts, commands = {}, {}
+        for side in sides:
+            s0, c0 = a.ready(side)
+            if tuple(s0['names']) != tuple(arm_joints[side]):
+                raise RuntimeError('joint_order_not_as_expected')
+            starts[side] = list(map(math.degrees, c0['q']))
+            commands[side] = list(c0['q'])
+
+        def lift():
+            b = a.raw(ARMLINK_CYLINDER)
+            if b[348] != 1 or not 0 <= time.time() - a.stamp(b) < .1:
+                raise RuntimeError('lift_state_unusable')
+            return struct.unpack_from('<d', b, 15776)[0]
+
+        height = lift()
+        spent = []
+        blocked = {side: '' for side in sides}
+        current = {side: list(starts[side]) for side in sides}
+
+        def allowed_for(side):
+            def allowed(now, then):
+                t = time.perf_counter()
+                try:
+                    if not wrist_coupling_ok(side, now, then):
+                        blocked[side] = 'wrist_coupling_limit'
+                        return False
+                    return True
+                finally:
+                    spent.append(time.perf_counter() - t)
+            return allowed
+
+        def both_clear(goals):
+            t = time.perf_counter()
+            try:
+                model.check_path({side: list(map(math.radians, current[side])) for side in sides},
+                                 {side: list(map(math.radians, goals[side])) for side in sides}, height)
+                return True
+            except ValueError as exc:
+                blocked['both'] = str(exc)[:110]
+                return False
+            finally:
+                spent.append(time.perf_counter() - t)
+
+        names = list(LEFT_ARM_JOINTS) + list(RIGHT_ARM_JOINTS)
+        observer = Observer(names)
+        observer.start()
+        waited = time.monotonic()
+        while observer.latest is None and time.monotonic() - waited < 4 and not observer.error:
+            time.sleep(.02)
+        if observer.latest is None:
+            raise RuntimeError('observer_not_available:' + (observer.error or 'timeout'))
+
+        only = lambda v, other: tuple(x if i in FREE else other for i, x in enumerate(v))
+        settings = replace(Settings(), push_nm=only(PUSH_NM, math.inf), gain_up=only(GAIN_UP, 0.),
+                           gain_down=only(GAIN_DOWN, 0.), max_speed=only(MAX_SPEED, 0.), limit_margin=0.)
+        followers, writers = {}, {}
+        for side in sides:
+            edge = [tuple(map(math.degrees, limits[n])) for n in arm_joints[side]]
+            followers[side] = ArmFollower(
+                [(max(x - RANGE_DEG, min(x, edge[i][0] + 3)), min(x + RANGE_DEG, max(x, edge[i][1] - 3)))
+                 if i in FREE else (x, x) for i, x in enumerate(starts[side])],
+                allowed_for(side), settings)
+            writers[side] = a.Writer(os.path.join(folder, 'arm_link.so'), a.SHM % (side, 'command'))
+
+        end = time.monotonic() + seconds
+        due = time.monotonic()
+        cycles = skipped = late = 0
+        ages = []
+        last_status = 0.0
+        ready_sent = False
+        previous = {}
+        while time.monotonic() < end:
+            if stop.is_set():
+                reason = 'stopped'
+                break
+            if ready_sent and time.monotonic() - last_card[0] > HEARTBEAT_TIMEOUT_S:
+                reason = 'card_silent'
+                break
+            if observer.error:
+                reason = 'observer_' + observer.error
+                break
+            live = {}
+            for side in sides:
+                state = a.state(a.SHM % (side, 'states'))
+                if state['names'] != list(arm_joints[side]):
+                    raise RuntimeError('joint_order_not_as_expected')
+                if time.time() - state['stamp'] > .05:
+                    reason = 'state_stale'
+                    break
+                q = list(map(math.degrees, state['q']))
+                if max(abs(q[i] - starts[side][i]) for i in FREE) > RANGE_DEG + 1:
+                    reason = 'out_of_range'
+                    break
+                live[side] = (state, q)
+            if reason != 'start_failed':
+                break
+            current.update({side: q for side, (_, q) in live.items()})
+            p = observer.latest
+            for index, side in enumerate(sides):
+                state, q = live[side]
+                predicted = p[1][index * 7:(index + 1) * 7]
+                followers[side].step(state['stamp'], q, state['effort'], predicted, p[0])
+                if followers[side].fault:
+                    reason = followers[side].fault
+                    break
+            if reason != 'start_failed':
+                break
+            if not ready_sent:
+                if any(followers[side].target is None for side in sides):
+                    due += CYCLE_S
+                    late += time.monotonic() > due
+                    due = max(due, time.monotonic() - CYCLE_S)
+                    time.sleep(max(0, due - time.monotonic()))
+                    continue
+                ready_sent = True
+                last_card[0] = time.monotonic()
+                emit('ready', arm='both', arms=list(sides), range_deg=RANGE_DEG)
+            goals = {side: followers[side].target for side in sides}
+            if previous != goals:
+                if not both_clear(goals):
+                    reason = 'move_not_made:' + blocked['both']
+                    break
+                previous = {side: list(value) for side, value in goals.items()}
+            for side in sides:
+                send = [math.radians(goals[side][i]) if i in FREE else commands[side][i] for i in range(7)]
+                rc = writers[side].write(send)
+                if rc < 0:
+                    reason = 'write_refused_%d' % rc
+                    break
+                skipped += rc
+            if reason.startswith('write_refused_'):
+                break
+            cycles += 1
+            ages.append(live['left'][0]['stamp'] - p[0])
+            if time.monotonic() - last_status >= STATUS_S:
+                last_status = time.monotonic()
+                for side in sides:
+                    follower = followers[side]
+                    emit('follow', arm=side, push=[round(follower.push[i], 1) for i in FREE],
+                         target=[round(goals[side][i] - starts[side][i], 2) for i in FREE],
+                         blocked=blocked[side] if follower.blocked else '', waiting=follower.waiting,
+                         hard=follower.overpushed)
+            due += CYCLE_S
+            late += time.monotonic() > due
+            due = max(due, time.monotonic() - CYCLE_S)
+            time.sleep(max(0, due - time.monotonic()))
+        if ready_sent and reason == 'start_failed':
+            reason = 'time_up'
+        time.sleep(.2)
+        final = {side: list(map(math.degrees, a.state(a.SHM % (side, 'states'))['q'])) for side in sides}
+        ages.sort()
+        emit('ended', reason=reason, arms=list(sides), cycles=cycles, skipped=skipped,
+             moved={side: [round(x - y, 2) for x, y in zip(final[side], starts[side])] for side in sides},
+             prediction_age_s=[round(ages[len(ages) // 2], 2), round(ages[-1], 2)] if ages else None,
+             late_cycles=late, blocked=blocked['both'],
+             body_check_ms=round(max(spent) * 1000, 1) if spent else None)
+        return 0
+    except Exception as exc:
+        emit('ended', reason=reason + ':' + type(exc).__name__ + ':' + str(exc)[:120])
+        return 1
+
+
 def main():
     folder = sys.argv[1]
     seconds = float(sys.argv[2])
     side = sys.argv[3]
+    if side == 'both':
+        return main_both(folder, seconds)
     if side not in ('left', 'right'):
         raise SystemExit('unknown side: ' + side)
     other_side = 'right' if side == 'left' else 'left'

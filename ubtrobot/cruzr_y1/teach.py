@@ -1,8 +1,8 @@
 """Teach card for the Cruzr Y1 arms: lead-through recording, and playing a recording back.
 
-An operator leads an arm by hand while the arm gives way, and the card writes
-down the angles of its joints as they go; afterwards the card moves the arm
-through the same angles again, in the same time.
+An operator leads one arm or both arms by hand while they give way, and the
+card writes down the angles of their joints as they go; afterwards the card
+moves the arms through the same angles again, in the same time.
 
 The arm gives way when the robot's motion system runs its lead-through task
 for that arm, and it stops giving way when the motion system runs the task
@@ -538,7 +538,7 @@ class TeachCard:
         self.held = {}
         self.recorder = None
         self.following = None
-        self.following_arm = None
+        self.following_arms = ()
         self.follow_status = None
         self.playing = None
         self.joints_started = False
@@ -557,7 +557,7 @@ class TeachCard:
             'inspect_trajectory': (['name', 'speed'], '只读检查轨迹文件和模型限位，估算速度与加速度；不代表可以运动。'),
             'list_trajectories': ([], '列出已录制的轨迹：名称、录制时间、时长、点数和是否完整。'),
             'start_trajectory': (['name', 'side', 'mode'],
-                                 '让手臂进入牵引状态并开始录制关节角度。由操作者牵引手臂完成动作，再执行 stop_trajectory。mode=follow 时手臂留在位置控制下、目标随手推动，每次一条手臂。会改变手臂的状态。'),
+                                 '让手臂进入牵引状态并开始录制关节角度。由操作者牵引手臂完成动作，再执行 stop_trajectory。mode=follow 时手臂留在位置控制下、目标随手推动，可跟随单臂或双臂。会改变手臂的状态。'),
             'stop_trajectory': ([], '请求结束录制；使用 info 确认退出结果。'),
             'play': (['name', 'speed'], '检查轨迹，并在板端位置控制下按倍率回放；需要安全检查和确认。'),
             'home': ([], '把双臂移到原厂 Arms down（avatar/avatar_downward）复位预置；不是硬件归零。会改变手臂状态。'),
@@ -571,9 +571,9 @@ class TeachCard:
              'name': {'type': 'string', 'maxLength': 40,
                       'description': '轨迹的名称，1 到 40 个字母、数字、- 或 _，以字母或数字开头。录制时不能与已有轨迹重名。'},
              'side': {'type': 'string', 'enum': ['left', 'right', 'both'], 'default': 'left',
-                      'description': '哪条手臂进入牵引：left 左臂，right 右臂，both 双臂（follow 模式只支持单臂）。'},
+                      'description': '哪条手臂进入牵引：left 左臂，right 右臂，both 双臂。'},
              'mode': {'type': 'string', 'enum': ['lead_through', 'follow'], 'default': 'follow',
-                      'description': 'follow（默认）: 位置控制下随手推动，每次一条手臂；lead_through: 原厂牵引任务。'},
+                      'description': 'follow（默认）: 位置控制下随手推动，支持单臂或双臂；lead_through: 原厂牵引任务。'},
              'speed': {'type': 'string', 'enum': list(SPEEDS), 'default': '1x',
                        'description': '采样点之间的等待倍率，不限制机械臂速度。'}})
         _motion_schema(schema, self.MOTION_ACTIONS)
@@ -742,12 +742,10 @@ class TeachCard:
             raise TeachError('arm_model_unavailable:' + str(self.arm_model_error))
         if mode not in ('lead_through', 'follow'):
             raise TeachError('mode must be lead_through or follow')
-        if mode == 'follow' and arms == ('left', 'right'):
-            raise TeachError('hand_guiding_is_one_arm_at_a_time')
         self._subscribe_joints()
         self.robot.arm_angles(arms)
         if mode == 'follow':
-            return self._begin_following(name, arms[0])
+            return self._begin_following(name, arms)
         for arm in arms:
             # For each arm anew: starting the one before may have taken half a minute.
             self.robot.check_safety()
@@ -781,26 +779,27 @@ class TeachCard:
             raise
         return {'result': 'recording', 'name': name, 'arms': list(arms), 'basis': 'workflow_succeeded'}
 
-    def _begin_following(self, name, arm):
-        """Let a hand lead one arm under position control, and record its angles.
+    def _begin_following(self, name, arms):
+        """Let a hand lead one or both arms under position control, and record their angles.
 
         The session runs on the motion board, which alone holds the arm's
-        command buffer. The arm is kept before the session is asked to start,
+        command buffers. The arms are kept before the session is asked to start,
         and is not let go until the session has reported that it ended and the
         arm has been seen at rest.
         """
-        arms = (arm,)
         self.robot.check_safety()
         self._check_cancel()
+        side = 'both' if len(arms) == 2 else arms[0]
         with self.lock:
             # Reserve even an uncertain start: a lost answer is not a rejection.
-            self.held[arm] = 'following'
-            self.following_arm = arm
+            for arm in arms:
+                self.held[arm] = 'following'
+            self.following_arms = arms
         try:
             follower = self.follower_factory(self.urdf)
             with self.lock:
                 self.following = follower
-            follower.start(self.max_recording_s, arm)
+            follower.start(self.max_recording_s, side)
             deadline = time.monotonic() + FOLLOW_READY_S
             ready = None
             while time.monotonic() < deadline:
@@ -880,16 +879,17 @@ class TeachCard:
             self._end_following()
 
     def _end_following(self):
-        """End the board session, and only then let go of the arm, once it is seen at rest."""
-        arm = self.following_arm
+        """End the board session, and only then let go of the arms, once they are seen at rest."""
+        arms = tuple(self.following_arms)
         with self.lock:
             follower = self.following
-            if arm is None:
-                arm = next((arm for arm, why in self.held.items() if why == 'following'), None)
+            if not arms:
+                arms = tuple(arm for arm, why in self.held.items() if why == 'following')
         if follower is None:
             with self.lock:
-                self.held.pop(arm, None)
-                self.following_arm = None
+                for arm in arms:
+                    self.held.pop(arm, None)
+                self.following_arms = ()
             return
         try:
             follower.stop()
@@ -898,17 +898,18 @@ class TeachCard:
         except Exception as exc:
             raise TeachError('hand_guiding_stop_unconfirmed:'
                              + type(exc).__name__ + ':' + str(exc)[:120]) from None
-        first, stamp = self.robot.sample((arm,))
+        first, stamp = self.robot.sample(arms)
         for _ in range(3):
             time.sleep(SAMPLE_MS / 1000)
-            now, latest = self.robot.sample((arm,))
-            if latest <= stamp or not self._are_there((arm,), first, now):
-                raise TeachError('arm_rest_unconfirmed:' + arm)
+            now, latest = self.robot.sample(arms)
+            if latest <= stamp or not self._are_there(arms, first, now):
+                raise TeachError('arm_rest_unconfirmed:' + ','.join(arms))
             stamp = latest
         with self.lock:
             self.following = None
-            self.following_arm = None
-            self.held.pop(arm, None)
+            self.following_arms = ()
+            for arm in arms:
+                self.held.pop(arm, None)
 
     def _end_lead_through(self, arms):
         """Ask for lead-through to end on these arms, and wait for the motion system to answer.

@@ -1,7 +1,8 @@
 """Runs a hand-guiding session on the motion board, through the teach card's board login.
 
 The arm's command buffer exists only on the motion board, so the session runs
-there, inside the factory motion container, through one SSH connection. The
+there, inside the factory motion container, through one SSH connection. One
+or both arms can be guided in a session. The
 card sends ``stop`` on that connection's stdin to end it; closing the
 connection or the driver going away ends it the same way. Nothing is written to
 the robot until a session has been started, and ending a session leaves the arm
@@ -111,7 +112,7 @@ class BoardFollow:
     def start(self, seconds=120.0, side='left'):
         if not 0 < seconds <= MAX_SECONDS:
             raise BoardFollowError('invalid_seconds')
-        if side not in ('left', 'right'):
+        if side not in ('left', 'right', 'both'):
             raise BoardFollowError('invalid_side')
         payload = _payload(self.urdf)
         try:

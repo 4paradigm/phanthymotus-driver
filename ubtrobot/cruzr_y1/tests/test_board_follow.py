@@ -93,7 +93,7 @@ class PayloadTests(unittest.TestCase):
         self.assertNotIn('base64 -d | sh', script)
 
     def test_the_remote_script_names_the_arm_to_follow(self):
-        for side in ('left', 'right'):
+        for side in ('left', 'right', 'both'):
             with self.subTest(side=side):
                 command = board_follow._remote(board_follow._payload(URDF), 30, side)
                 script = base64.b64decode(command[len('sh -c "$(echo '):-len(' | base64 -d)"')]).decode()
@@ -101,13 +101,21 @@ class PayloadTests(unittest.TestCase):
 
 
 class SessionTests(unittest.TestCase):
-    def start(self, events, **kw):
+    def start(self, events, side='left', **kw):
         process = FakeProcess(events, **kw)
         follow = board_follow.BoardFollow(URDF, popen=lambda *args, **kwargs: process)
         with patch.object(board_login, 'ssh_command', return_value=['ssh', 'board', 'cmd']) as ssh:
-            follow.start(60)
+            follow.start(60, side)
         self.command = ssh.call_args.args[0]
         return follow, process
+
+    def test_both_arms_can_be_guided_in_one_session(self):
+        follow, process = self.start([{'event': 'ready', 'arm': 'both'},
+                                      {'event': 'ended', 'reason': 'stopped'}], side='both')
+        self.assertEqual('ready', follow.next_event(1)['event'])
+        self.assertEqual('stopped', follow.stop(0.5)['reason'])
+        script = base64.b64decode(self.command[len('sh -c "$(echo '):-len(' | base64 -d)"')]).decode()
+        self.assertIn('follow_runner.py "$T" 60 both', script)
 
     def test_events_are_read_and_an_asked_end_is_confirmed(self):
         follow, process = self.start([{'event': 'ready', 'arm': 'left'},
