@@ -48,22 +48,25 @@ def plan_circle(model, right, waist, cancelled):
     waypoints.append(start)
 
     points = np.asarray(waypoints)
-    max_step = float(np.max(np.abs(np.diff(points, axis=0))))
+    segment_travel = np.max(np.abs(np.diff(points, axis=0)), axis=1)
+    max_step = float(np.max(segment_travel))
     if not np.isfinite(points).all() or np.max(np.abs(points - start)) > MAX_JOINT_TRAVEL_RAD or max_step > 0.04:
         raise ValueError("右腕圆轨迹超过关节位移限制")
-    duration = max(4.0, 1.875 * SEGMENTS * max_step / PLAN_SPEED_RAD_S)
+    travel = np.concatenate(([0.0], np.cumsum(segment_travel)))
+    duration = max(4.0, 1.875 * travel[-1] / PLAN_SPEED_RAD_S)
     if duration > MAX_DURATION_S:
         raise ValueError("当前姿态不适合右腕画圆")
     frames = []
     steps = math.ceil(duration * RATE_HZ)
     for index in range(steps + 1):
         t = index / steps
-        phase = t**3 * (10 + t * (-15 + 6 * t))
-        segment = min(int(phase * SEGMENTS), SEGMENTS - 1)
-        fraction = phase * SEGMENTS - segment
+        distance = travel[-1] * t**3 * (10 + t * (-15 + 6 * t))
+        position = np.interp(distance, travel, np.arange(SEGMENTS + 1))
+        segment = min(int(position), SEGMENTS - 1)
+        fraction = position - segment
         q = points[segment] + fraction * (points[segment + 1] - points[segment])
         current = model.fk_arm("right", q, waist=waist)
-        angle = math.tau * phase
+        angle = math.tau * position / SEGMENTS
         expected = (x + RADIUS_M * math.sin(angle), y - RADIUS_M * (1 - math.cos(angle)), z)
         if (math.dist(current["position"], expected) > POSITION_TOLERANCE_M
                 or any(p[1] > shoulder_y - 0.03 for p in current["chain_points"][3:])):
