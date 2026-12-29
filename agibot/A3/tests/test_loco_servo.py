@@ -24,10 +24,10 @@ def build(*, ros2=None, **plugins):
     return td.build_bundle_plugins(config, ros2=ros2)
 
 
-def direct():
+def direct(**plugins):
     ros2 = td.FakeROS2()
     ros2.executor_core.context = ros2.ctx_core = SimpleNamespace(on_shutdown=Mock())
-    return build(ros2=ros2)
+    return build(ros2=ros2, **plugins)
 
 
 def test_shipped_and_legacy_config_with_core_bridge():
@@ -128,11 +128,31 @@ def test_bridge_exit_clears_preview_and_requires_fresh_subscription(monitored):
 ])
 def test_preview_respects_disablement(settings):
     assert "loco_servo" not in build(**settings)[0]
-
-
-def test_preview_respects_missing_wrapper():
     with td.missing_ros_module("ros2_plugin_proto.msg"):
-        assert "loco_servo" not in build()[0]
+        plugins, _ = build(joints={"enabled": True}, **settings)
+        assert "loco_servo" not in plugins
+        assert plugins["joints"].nodes.leg_velocity is None
+
+
+@pytest.mark.parametrize("settings", [{}, {"loco_servo": {"enabled": True}}])
+def test_preview_needs_no_command_wrapper_but_motion_cards_still_do(settings):
+    with td.missing_ros_module("ros2_plugin_proto.msg"):
+        plugins, transport = direct(joints={"enabled": True}, waist_control={"enabled": True}, **settings)
+        nodes = plugins["joints"].nodes
+        assert "loco" not in plugins and "waist_control" not in plugins
+        assert nodes.locomotion_pub is nodes.waist_pub is None
+        assert nodes.leg_velocity is not None
+        assert [name for name, _ in nodes.robot.subscriptions].count(ODOMETRY_TOPIC) == 1
+        assert "loco_servo" in plugins
+        card = plugins["loco_servo"]
+        assert card.dispatch("start", {"input_topic": TOPIC, "dry_run": False})["state"] == "error"
+        assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "ready"
+        assert TOPIC in dict(nodes.core.subscriptions)
+        info = card.dispatch("info", {})
+        assert info["dry_run"] and not info["physical_output"]
+        assert info["feedback"]["status"] == "missing"
+        assert card.dispatch("stop", {})["state"] == "idle"
+        assert not transport.calls
 
 
 @pytest.mark.parametrize("loss", ["context", "node"])

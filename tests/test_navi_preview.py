@@ -276,6 +276,21 @@ class PreviewTests(unittest.TestCase):
         self.receive(self.frame(1, control_interface=desc))
         self.assertEqual(1, self.info()["accepted"])
 
+    def test_velocity_units_without_optional_time_and_explicit_conflicts(self):
+        self.start()
+        units = {"linear": "m/s", "angular": "rad/s"}
+        for bad in (None, {}, "m/s", {"linear": "m/s"}, {**units, "time": "ms"},
+                    {**units, "angular": "deg/s"}, {**units, "angle": "deg"}):
+            self.receive(self.frame(units=bad))
+        self.assertEqual(7, self.info()["rejected"])
+        self.receive(self.frame(1, units=units))
+        self.receive(self.frame(2, control_interface={"units": units}))
+        self.receive(self.frame(3, groups=[{"resource": "base", "units": units}]))
+        self.assertEqual(3, self.info()["accepted"])
+        self.receive(self.frame(4, control_interface={"units": {**units, "time": "ms"}}))
+        self.assertFalse(any(self.info()["preview"]))
+        self.assertEqual(8, self.info()["rejected"])
+
     def test_primary_head_yaw_cannot_replace_a_base_preview(self):
         self.start()
         yaw = [0, 0, 0, 0, 0, .25]

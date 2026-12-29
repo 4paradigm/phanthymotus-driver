@@ -24,6 +24,9 @@ SDK 诊断的 `preview_write_drops` 统计当前进程中缓存正被读取而�
 
 接收判据见 [UDPState 定义](unitree_legged_sdk/include/unitree_legged_sdk/comm.h)
 和 [Python 绑定](unitree_legged_sdk/python_wrapper/python_interface.cpp)。
+驱动初始化时，若导入的旧版 `robot_interface` 缺少 `udpState.RecvCount`，会在日志中提示一次。
+此时 `Recv()=0` 无法确认收到新包，状态卡和速度预览都不会据此更新时间。先核对镜像与随包 SDK 绑定，
+不要把没有更新的读数当作静止。模式和步态按 `HighState` 的无符号单字节整数显示，缺失或非法时为 `null`。
 随包 amd64 SDK 的隔离回环中，无包时 `Recv()=-1`，三次校验失败时均为 `-3`，
 `RecvCRCError` 依次为 1、2、3，`RecvCount` 全程为 0。
 这些结果只覆盖无包和错误包。未用设备验证有效高层包及其断流后的计数，也未验证

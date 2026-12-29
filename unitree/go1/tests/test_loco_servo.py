@@ -1,8 +1,10 @@
 """Go1 Navi preview contract. No SDK sockets, ROS graph or motion worker."""
 import importlib
 import json
+import math
 import multiprocessing
 from pathlib import Path
+import sys
 import time
 from types import SimpleNamespace
 
@@ -100,6 +102,7 @@ def test_preview_never_touches_motion_or_snapshot_rpc(modules, monkeypatch, clie
     assert data["status"] == "received" and data["sample_age_ms"] is None
     assert data["vx_m_s"] == .0123456 and data["vy_m_s"] == -.035
     assert data["wz_rad_s"] == -.092 and data["mode"] == 2 and data["gait_type"] == 1
+    assert type(data["mode"]) is type(data["gait_type"]) is int
     assert data["estop"] is None and data["control_owner"] is None
     listeners[TOPIC](json.dumps(msg))
     assert call("info")["dropped"] == 1
@@ -145,6 +148,39 @@ def test_loop_receives_only_new_high_state(modules, client, result, count, flag,
     assert client.diagnostics()["accessible"] is valid
     assert client.diagnostics()["recv_count"] == int(valid)
     assert client.velocity_feedback()["vx_m_s"] == (.12 if valid else None)
+
+
+@pytest.mark.parametrize("counter, expected", [(None, 1), (SimpleNamespace(), 1),
+                                                (SimpleNamespace(RecvCount=0), 0)])
+def test_sdk_startup_reports_missing_receive_counter_once(modules, monkeypatch, capsys, counter, expected):
+    # The SDK receives no packets. Its cached HighState must never appear fresh.
+    udp = SimpleNamespace(InitCmdData=lambda cmd: None, Recv=lambda: 0,
+                          GetRecv=lambda _: pytest.fail("read an unconfirmed cached packet"))
+    if counter is not None:
+        udp.udpState = counter
+    fake = SimpleNamespace(UDP=lambda *args: udp, HighCmd=dict, HighState=dict)
+    monkeypatch.setitem(sys.modules, "robot_interface", fake)
+    sdk = modules.sdk.Go1HighSdkClient()
+    assert sdk.available
+    assert capsys.readouterr().out.count("udpState.RecvCount") == expected
+    for _ in range(3):
+        assert sdk._receive_state() is None
+        sdk._read_udp_state()
+    assert capsys.readouterr().out == ""
+    assert not sdk.snapshot()["fresh"] and sdk.velocity_feedback()["status"] == "no_packet"
+    assert sdk.diagnostics()["recv_count"] == 0
+
+
+@pytest.mark.parametrize("raw, expected", [
+    (0, 0), (2.0, 2), (255, 255), (None, None), (False, None), ("2", None),
+    (-1, None), (256, None), (2.5, None), (math.nan, None), (math.inf, None),
+])
+def test_high_state_byte_enums_and_shared_cache(modules, client, raw, expected):
+    client._parse_state({"mode": raw, "gaitType": raw}, time.monotonic())
+    for data in (modules.sensors._build_loco_state(client.snapshot()), client.velocity_feedback()):
+        for name in ("mode", "gait_type"):
+            assert data[name] == expected and type(data[name]) is type(expected)
+        json.dumps(data, allow_nan=False)
 
 
 def test_busy_preview_cache_never_blocks_or_renews_the_previous_sample(client):
@@ -195,5 +231,6 @@ def test_proxy_reads_shared_cache_without_rpc(modules):
     assert proxy.velocity_feedback()["vx_m_s"] is None
     proxy._velocity_cache.update((time.monotonic(), .2, .1, .01, 2, 1))
     assert proxy.velocity_feedback()["vx_m_s"] == .2
+    assert type(proxy.velocity_feedback()["mode"]) is type(proxy.velocity_feedback()["gait_type"]) is int
     proxy._stopped = True
     assert proxy.velocity_feedback()["status"] == "worker_stopped"

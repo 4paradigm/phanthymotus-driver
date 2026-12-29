@@ -96,6 +96,13 @@ def _finite(value):
     return value if math.isfinite(value) else None
 
 
+def _byte_enum(value):
+    """HighState mode/gaitType are uint8_t; the shared cache stores doubles."""
+    if type(value) in (int, float) and 0 <= value <= 255 and value == int(value):
+        return int(value)
+    return None
+
+
 def velocity_report(sample=None, *, status="unavailable"):
     """HighState 的接收年龄和原始机身速度。没有设备时戳，不能证明采样年龄。"""
     report = {
@@ -119,7 +126,7 @@ def velocity_report(sample=None, *, status="unavailable"):
     report.update(
         status="stale" if not recent else "incomplete" if issues else "received",
         received_recently=recent, receive_age_ms=round(age * 1000, 3) if age >= 0 else None,
-        mode=_finite(mode), gait_type=_finite(gait), issues=issues,
+        mode=_byte_enum(mode), gait_type=_byte_enum(gait), issues=issues,
     )
     return report
 
@@ -278,6 +285,10 @@ class Go1HighSdkClient:
             self._cmd = sdk.HighCmd()
             self._state = sdk.HighState()
             self._udp.InitCmdData(self._cmd)   # 空闲心跳命令（mode=0），只为维持会话
+            if _g(_g(self._udp, "udpState"), "RecvCount") is None:
+                print("[Go1HighSdk] 警告：robot_interface 缺少 udpState.RecvCount，"
+                      "Recv() 返回 0 时无法确认新包，状态和速度反馈不会刷新。请核对随镜像构建的 SDK 绑定。",
+                      flush=True)
             self.available = True
             print(f"[Go1HighSdk] robot_interface ready → {self._target_ip}:{self._target_port}", flush=True)
         except Exception as e:
@@ -383,9 +394,9 @@ class Go1HighSdkClient:
         """
         try:
             out = {"control_level": "HIGHLEVEL"}
-            out["mode"] = _g(s, "mode")
+            out["mode"] = _byte_enum(_g(s, "mode"))
             out["mode_name"] = MODE_NAMES.get(out["mode"], "unknown")
-            gt = _g(s, "gaitType")
+            gt = _byte_enum(_g(s, "gaitType"))
             out["gait_type"] = gt
             out["gait_name"] = GAIT_NAMES.get(gt, "unknown")
             out["progress"] = _r(_g(s, "progress", 0.0))

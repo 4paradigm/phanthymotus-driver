@@ -157,11 +157,18 @@ def _matches_base(metadata, interface):
                 return False
         declarations.append(group)
     for item in declarations:
+        if "units" in item:
+            # Twist descriptors may omit the standalone time unit. Both
+            # velocity units must still be explicit and agree on every echo.
+            units = item["units"]
+            expected = interface["units"]
+            if units != expected and units != {k: expected[k] for k in ("linear", "angular")}:
+                return False
         if (item.get("format", "control/velocity") != "control/velocity"
                 or item.get("resource", "base") != "base"
                 or item.get("frame_id", "base_link") != "base_link"
                 or any(item[key] != interface[key]
-                       for key in ("mode", "dof", "joint_names", "frame", "units")
+                       for key in ("mode", "dof", "joint_names", "frame")
                        if key in item)):
             return False
     return True

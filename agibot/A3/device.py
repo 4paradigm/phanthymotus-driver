@@ -7511,12 +7511,14 @@ def build_plugins(config, namespace, ros2):
             # 不要让每次 capture_photo 在运行期空转 CAMERA_UNAVAILABLE。
             print(f"[vision_capture] disabled: camera stream {stream} not selected",
                   flush=True)
-    # loco/waist_control/face_play publish RosMsgWrapper commands and are withheld
+    # loco/waist_control publish RosMsgWrapper commands and are withheld
     # (not just broken at dispatch) when ros2_plugin_proto is absent — degraded
     # startup must expose no half-working command tools (5th PR review).
     wrapper_cmds = nodes.wrapper_available
-    if enabled("loco") and wrapper_cmds:
-        plugins["loco"] = LocoPlugin(nodes)
+    if enabled("loco"):
+        if wrapper_cmds:
+            plugins["loco"] = LocoPlugin(nodes)
+        # The preview reads Core text and leg odometry, never command wrappers.
         if nodes.leg_velocity is not None:
             plugins["loco_servo"] = build_preview(nodes)
     if enabled("mc_mode"):
