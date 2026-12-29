@@ -85,6 +85,27 @@ relies on before/after direct CAN reads and operator confirmation
 (`intent_teaching.py` is unchanged by this PR); `teaching_exit` /
 `teaching_exit_failed` event logging is now emitted for future runs.
 
+On 2026-12-29, supervised `teleop_control.exit_teaching_and_hold` runs on
+Shanghai PiPER #018 exercised both real mode transitions and ACP completion
+callbacks:
+
+- On `75240cec` (image `release.261229.5c7809d`): at `05:38:07Z`, `side=left`
+  exited `TEACHING_MODE(0x2)` to `CAN_CTRL(0x1)` with event
+  `teaching_exit side=left executed=True mode=CAN_CTRL(0x1) firmware=S-V1.9-1 max_drift=0.507°`
+  and Core ACP acknowledgment (`teleop_control_67200dbf43884ca3a3e2c14420f98c62`,
+  `POST /api/acp/complete 200 OK`). At `05:38:20Z`, `side=right` was rejected
+  because J5 was out of limit (`70.498° > 69.901°`), emitting
+  `teaching_exit_failed` and ACP `status="error"`
+  (`teleop_control_0de634aed64e4adbb6ece6e5a6447b8a`). After manual adjustment
+  (`J5=69.371°`), `side=right` completed exit at `05:43:32Z`
+  (`teleop_control_397495c8e9234a9faa6b583d00ccc72f`, Core `200 OK`; passive
+  100-frame CAN read confirmed `CAN_CTRL`).
+- On `bfa5369b` (image `release.261229.28f0b35`, with `intent_teaching.py` and
+  `teleop_control.py` unchanged from `75240cec`): at `06:01:48Z` and `06:01:53Z`,
+  left/right CAN no-ops (`executed=False`) logged `teaching_exit` and ACP
+  acknowledgment (`teleop_control_f43ee52b15404e1c8c382d878bdf3915`,
+  `delivery="acknowledged"`, `attempt=1`, `core_receipt="received"`).
+
 Tests: `tests/test_piper_exit_teaching.py` uses a recording SDK to cover the
 contract, firmware gate, command ordering, fixed measured target, actual
 completion, timeout, mode/fault/feedback/enable changes, unexpected drift,
