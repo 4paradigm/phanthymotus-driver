@@ -24,6 +24,7 @@ WAIT_FOR_TRAJECTORY_S = 8
 # The operator can allow extra time for a language-model tool call.
 MAX_WAIT_FOR_TRAJECTORY_S = 25
 OWNER = "joint_servo"
+JOINT_STREAM_SOURCE = "primebot:q1_ik"
 
 
 class JointServoVendorBackend(UpperBodyTeleopBackend):
@@ -366,7 +367,7 @@ class JointServoCard:
             if raw is not None:
                 try:
                     packet = json.loads(raw, object_pairs_hook=unique_json_pairs)
-                    if isinstance(packet, dict) and packet.get("source") == "actucore:ik":
+                    if isinstance(packet, dict) and packet.get("source") == JOINT_STREAM_SOURCE:
                         outcome = sink.submit(packet)
                         if outcome.verdict in (Verdict.APPLIED, Verdict.CLAMPED):
                             expires = outcome.expires_at_ms / 1000.0

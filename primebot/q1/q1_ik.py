@@ -1,0 +1,187 @@
+"""Q1 wrist-circle planner and producer for the joint_servo card."""
+
+import json
+import math
+from threading import Event, RLock, Thread
+import time
+
+import numpy as np
+
+from common.vendor_runtime import action_schema, tool
+from joint_servo import JOINT_STREAM_SOURCE, MAX_OBS_AGE_MS, RATE_HZ
+from teleop_kinematics import DUAL_ARM_INDICES, Q1ArmKinematics, WAIST_INDICES
+
+RADIUS_M = 0.006
+SEGMENTS = 48
+POSITION_TOLERANCE_M = 0.001
+# Conservative demonstration limits for a lowered, outward-facing right arm.
+MAX_JOINT_TRAVEL_RAD = 0.20
+PLAN_SPEED_RAD_S = 0.06
+MAX_DURATION_S = 20
+START_DRIFT_RAD = 0.02
+COMMANDS = {"右臂画园", "右臂画圆", "右手画园", "右手画圆"}
+
+
+def plan_circle(model, right, waist, cancelled):
+    """Solve the complete trajectory before publishing the first frame."""
+    start = np.asarray(right)
+    pose = model.fk_arm("right", start, waist=waist)
+    x, y, z = pose["position"]
+    shoulder_y = pose["chain_points"][0][1]
+    if y > shoulder_y - 0.06 or not -0.02 <= z <= 0.18:
+        raise ValueError("请先让右臂处于自然下垂、手腕位于身体右侧的姿态")
+
+    waypoints = [start]
+    for index in range(1, SEGMENTS):
+        phase = math.tau * index / SEGMENTS
+        target = (x + RADIUS_M * math.sin(phase), y - RADIUS_M * (1 - math.cos(phase)), z)
+        result = model.solve_arm_ik(
+            "right", target, pose["orientation_xyzw"], waypoints[-1], waist=waist,
+            orientation_weight=0.0, damping=0.008, max_iterations=40,
+            position_tolerance_m=POSITION_TOLERANCE_M / 2, max_iter_step_rad=0.03,
+        )
+        if cancelled.is_set():
+            raise ValueError("画圆已取消")
+        if not result.converged:
+            raise ValueError(f"右腕圆轨迹第 {index} 点无法求解")
+        waypoints.append(np.asarray(result.q_arm))
+    waypoints.append(start)
+
+    points = np.asarray(waypoints)
+    max_step = float(np.max(np.abs(np.diff(points, axis=0))))
+    if not np.isfinite(points).all() or np.max(np.abs(points - start)) > MAX_JOINT_TRAVEL_RAD or max_step > 0.04:
+        raise ValueError("右腕圆轨迹超过关节位移限制")
+    duration = max(4.0, 1.875 * SEGMENTS * max_step / PLAN_SPEED_RAD_S)
+    if duration > MAX_DURATION_S:
+        raise ValueError("当前姿态不适合右腕画圆")
+    frames = []
+    steps = math.ceil(duration * RATE_HZ)
+    for index in range(steps + 1):
+        t = index / steps
+        phase = t**3 * (10 + t * (-15 + 6 * t))
+        segment = min(int(phase * SEGMENTS), SEGMENTS - 1)
+        fraction = phase * SEGMENTS - segment
+        q = points[segment] + fraction * (points[segment + 1] - points[segment])
+        current = model.fk_arm("right", q, waist=waist)
+        angle = math.tau * phase
+        expected = (x + RADIUS_M * math.sin(angle), y - RADIUS_M * (1 - math.cos(angle)), z)
+        if (math.dist(current["position"], expected) > POSITION_TOLERANCE_M
+                or any(p[1] > shoulder_y - 0.03 for p in current["chain_points"][3:])):
+            raise ValueError("右腕圆轨迹超出精度或外侧工作区限制")
+        frames.append(q.tolist())
+    return frames
+
+
+class Q1IKCard:
+    PREFIX = "q1_ik"
+
+    def __init__(self, namespace, ros, read_joints, urdf_path):
+        self._ros = ros
+        self._read_joints = read_joints
+        self._model = Q1ArmKinematics(urdf_path)
+        self._topic = f"/{namespace}/control/ik"
+        self._output = [{"topic": self._topic, "format": "control/joint"}]
+        self._lock = RLock()
+        self._cancel = Event()
+        self._worker = self._node = self._publisher = None
+        self._running = False
+        self._seq = self._published = 0
+        self._error = None
+
+    def get_tool(self):
+        schema = action_schema({
+            "start": ([], "启动 Q1 IK 轨迹输出"),
+            "stop": ([], "停止轨迹输出"),
+            "info": ([], "查询状态和发布帧数"),
+            "draw_circle": (["text"], "收到右臂画园或右臂画圆时调用一次，text 填原话"),
+            "interrupt": ([], "取消画圆"),
+        }, {"text": {"type": "string", "description": "右臂画园"}})
+        schema["x-is-dangerous"] = True
+        schema["x-resource"] = ["arm_r"]
+        schema["x-hooks"] = {name: {"action": "interrupt"} for name in
+                             ("on_interrupt_motion", "on_interrupt_all")}
+        return tool(self.PREFIX, "processor", "Q1 专用 IK。右臂画园时调用 draw_circle。", schema,
+                    topic_out=self._output)
+
+    def start(self):
+        from rclpy.node import Node
+        from std_msgs.msg import String
+
+        self._node = Node("primebot_q1_ik", context=self._ros.ctx_core)
+        self._publisher = self._node.create_publisher(String, self._topic, 1)
+        self._message_type = String
+
+    def stop(self):
+        with self._lock:
+            self._running = False
+            self._cancel.set()
+            if self._node is not None:
+                self._node.destroy_node()
+                self._node = self._publisher = None
+
+    def dispatch(self, action, args):
+        with self._lock:
+            if action == "start":
+                self._running = self._publisher is not None and self._model.from_urdf
+                if not self._running:
+                    return {"state": "error", "error": "Q1 URDF 或轨迹发布器不可用"}
+            if action in ("stop", "interrupt"):
+                self._cancel.set()
+                if action == "stop":
+                    self._running = False
+            if action == "draw_circle":
+                if str(args.get("text", "")).strip().rstrip("。！!") not in COMMANDS:
+                    return {"ok": False, "error": "请输入右臂画园"}
+                if not self._running or not self._publisher.get_subscription_count():
+                    return {"ok": False, "error": "请启动画布并连接 joint_servo"}
+                if self._worker is not None and self._worker.is_alive():
+                    return {"ok": False, "error": "右臂画圆正在执行"}
+                self._cancel.clear()
+                self._error = None
+                self._published = 0
+                self._worker = Thread(target=self._draw, name="q1-ik-circle", daemon=True)
+                self._worker.start()
+                return {"ok": True, "accepted": True, "arm": "right", "radius_m": RADIUS_M}
+            return {"state": "running" if self._running else "idle", "topic_out": self._output,
+                    "published": self._published, "last_error": self._error,
+                    "busy": self._worker is not None and self._worker.is_alive()}
+
+    def _feedback(self):
+        q, error, age = self._read_joints()
+        if q is None or error or age is None or not 0 <= age * 1000 < MAX_OBS_AGE_MS:
+            raise ValueError(error or "Q1 关节反馈已过期")
+        return np.asarray([q[i] for i in WAIST_INDICES + DUAL_ARM_INDICES]), age
+
+    def _draw(self):
+        try:
+            start, _ = self._feedback()
+            waist, left, right = start[:2], start[2:6], start[6:]
+            frames = plan_circle(self._model, right, waist, self._cancel)
+            measured, _ = self._feedback()
+            if np.max(np.abs(measured - start)) > START_DRIFT_RAD:
+                raise ValueError("规划期间关节起点已变化")
+            previous = right
+            for frame in frames + [frames[-1]] * (RATE_HZ // 2):
+                if self._cancel.is_set():
+                    return
+                tick = time.monotonic()
+                measured, age = self._feedback()
+                if (np.max(np.abs(measured[:6] - start[:6])) > 0.06
+                        or np.max(np.abs(measured[6:] - previous)) > 0.08):
+                    raise ValueError("关节未跟随或非活动关节偏移")
+                stamp = time.time_ns() // 1_000_000
+                with self._lock:
+                    if self._cancel.is_set():
+                        return
+                    self._seq += 1
+                    packet = {"schema": "motus.control/1", "mode": "joint_position", "dof": 8,
+                              "source": JOINT_STREAM_SOURCE, "seq": self._seq, "stamp_ms": stamp,
+                              "obs_stamp_ms": stamp - math.ceil(age * 1000), "ttl_ms": 90,
+                              "values": left.tolist() + frame}
+                    self._publisher.publish(self._message_type(data=json.dumps(packet, allow_nan=False)))
+                    self._published += 1
+                previous = frame
+                self._cancel.wait(max(0, 1 / RATE_HZ - (time.monotonic() - tick)))
+        except Exception as exc:
+            with self._lock:
+                self._error = str(exc)

@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock
 
 from common.control.descriptor import parse_descriptor
-from joint_servo import JointServoCard, joint_descriptor
+from joint_servo import JOINT_STREAM_SOURCE, JointServoCard, joint_descriptor
 from teleop_kinematics import Q1_JOINT_LIMITS
 from teleop_vendor_link import TeleopLinkSession
 
@@ -44,7 +44,7 @@ class JointServoContract(unittest.TestCase):
                 stamp = time.time_ns() // 1_000_000
                 card._receive(Mock(data=json.dumps({
                     "schema": "motus.control/1", "mode": "joint_position", "dof": 8,
-                    "source": "actucore:ik", "seq": 1, "stamp_ms": stamp,
+                    "source": JOINT_STREAM_SOURCE, "seq": 1, "stamp_ms": stamp,
                     "obs_stamp_ms": stamp, "ttl_ms": 150,
                     "values": [0.0, 0.0, 0.0, 0.02, 0.0, 0.0, 0.0, 0.0],
                 })))

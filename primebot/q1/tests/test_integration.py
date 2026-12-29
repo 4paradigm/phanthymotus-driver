@@ -16,7 +16,7 @@ class IntegratedEntryContract(unittest.TestCase):
         names = ("BatteryCard", "JointsCard", "JointCommandCard", "ExpressionCard", "LedCard", "MicCard", "SpeakerCard",
                  "PresetPosturesCard", "TeleopVendorLink", "LocoCard", "WaistCard", "LocoStateCard",
                  "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard",
-                 "Q1TeleopLinkClient", "Q1TeleopControlCard", "JointServoCard",
+                 "Q1TeleopLinkClient", "Q1TeleopControlCard", "JointServoCard", "Q1IKCard",
                  "make_joints_reader", "make_motion_reader")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         # Cards whose attributes are read need named objects instead of strings.
@@ -48,7 +48,7 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
                           "ActionRecordingCard", "SpeakerCard", "NativeTtsCard", "MicCard", "LocoCard", "WaistCard",
-                          "JointsCard", "JointCommandCard", "JointServoCard", "Q1TeleopControlCard", "ExpressionCard",
+                          "JointsCard", "JointCommandCard", "Q1IKCard", "JointServoCard", "Q1TeleopControlCard", "ExpressionCard",
                           "CameraRgbCard", "VisionCaptureCard"])
         link = constructors["TeleopVendorLink"].return_value
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)

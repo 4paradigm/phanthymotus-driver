@@ -23,6 +23,7 @@ cards:
   - { name: joint_angles, type: sensor }
   - { name: joint_command, type: actuator }
   - { name: joint_servo, type: actuator }
+  - { name: q1_ik, type: processor }
   - { name: expression, type: actuator }
   - { name: loco_state, type: sensor }
   - { name: loco, type: actuator }

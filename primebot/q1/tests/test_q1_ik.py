@@ -1,0 +1,38 @@
+from threading import Event
+import unittest
+from unittest.mock import Mock
+
+import numpy as np
+
+from q1_ik import PLAN_SPEED_RAD_S, Q1IKCard, RATE_HZ, plan_circle
+from teleop_kinematics import Q1ArmKinematics
+
+
+class Q1IKTest(unittest.TestCase):
+    def test_circle_closes_at_the_measured_start_under_the_speed_limit(self):
+        model = Q1ArmKinematics(None)
+        start = [0.005, -0.203, 0.02, 1.047]
+        frames = plan_circle(model, start, (0.0, 0.0), Event())
+        self.assertEqual(frames[0], start)
+        self.assertEqual(frames[-1], start)
+        self.assertGreater(len(frames), 2 * RATE_HZ)
+        self.assertLessEqual(np.max(np.abs(np.diff(frames, axis=0))) * RATE_HZ,
+                             PLAN_SPEED_RAD_S)
+
+    def test_bad_posture_and_cancelled_planning_are_refused(self):
+        model = Q1ArmKinematics(None)
+        with self.assertRaises(ValueError):
+            plan_circle(model, [0.0] * 4, (0.0, 0.0), Event())
+        cancel = Event()
+        cancel.set()
+        with self.assertRaisesRegex(ValueError, "已取消"):
+            plan_circle(model, [0.005, -0.203, 0.02, 1.047], (0.0, 0.0), cancel)
+
+    def test_draw_cannot_start_without_an_output_subscription(self):
+        card = Q1IKCard("test", None, Mock(), "/missing/q1.urdf")
+        self.assertFalse(card.dispatch("draw_circle", {"text": "右臂画园"})["ok"])
+        card._publisher = Mock()
+        card._publisher.get_subscription_count.return_value = 0
+        card._running = True
+        self.assertFalse(card.dispatch("draw_circle", {"text": "右臂画园"})["ok"])
+        card._publisher.publish.assert_not_called()

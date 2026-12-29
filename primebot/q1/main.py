@@ -10,6 +10,7 @@ from imu import ImuCard
 from joints import JointsCard
 from joint_command import JointCommandCard
 from joint_servo import JointServoCard
+from q1_ik import Q1IKCard
 from led import LedCard
 from mic import MicCard
 from speaker import SpeakerCard
@@ -62,6 +63,7 @@ def build_plugins(config, namespace, ros):
         WaistCard(link),
         joints,
         JointCommandCard(link),
+        Q1IKCard(namespace, ros, read_joints, joints.model_path),
         JointServoCard(namespace, ros, Q1TeleopLinkClient(link, owner="joint_servo"),
                        read_joints, joints.model_path),
         Q1TeleopControlCard(
