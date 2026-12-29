@@ -205,8 +205,9 @@ class FakeNodes:
             return {"error_code": 0}
         raise AssertionError(f"unexpected service: {name}")
 
-    def string_call(self, name, params):
+    def string_call(self, name, params, *, timeout=None):
         self.string_calls.append((name, params))
+        self.last_string_timeout = timeout
         if name in {"play_action", "play_text"}:
             return {"ok": True, "code": "OK", "data": {
                 "accepted": True, "uuid": f"adapter-{len(self.string_calls)}"}}
@@ -217,8 +218,9 @@ class FakeNodes:
         self.string_calls.append(("play_action", {"action": legacy_action}))
         return {"ok": True, "code": "OK", "data": {}}
 
-    def trigger_call(self, name):
+    def trigger_call(self, name, *, timeout=None):
         self.interrupts += name == "interrupt"
+        self.last_trigger_timeout = timeout
         return {"success": True}
 
     def add_playback_listener(self, listener):
@@ -1859,7 +1861,7 @@ class U1CardContractTests(unittest.TestCase):
 
         # Simulate ROS 2 single `MutuallyExclusiveCallbackGroup`: the service client
         # response for `interrupt` cannot finish until `_on_playback_state` returns.
-        def interrupt_waiting_on_ros_callback(_name):
+        def interrupt_waiting_on_ros_callback(_name, **_kwargs):
             cb_done = threading.Event()
 
             def ros_executor_delivery():
@@ -2534,6 +2536,32 @@ class U1CardContractTests(unittest.TestCase):
             )
         notify.assert_called_once()
         self.assertEqual(notify.call_args.args[:2], ("combo-preempted", "error"))
+
+    def test_hook_rpcs_use_bounded_timeout_and_queue_action_fails_fast_when_rpc_busy(self):
+        import device
+
+        nodes = FakeNodes()
+        audio = device.AudioPlugin(nodes)
+
+        # Automatic hook play + cancel pass HOOK_RPC_TIMEOUT_S to vendor RPCs.
+        played = audio.play_auto("happy", "A014", "on_speaking")
+        self.assertTrue(played["accepted"])
+        self.assertEqual(nodes.last_string_timeout, device.HOOK_RPC_TIMEOUT_S)
+        cancelled = audio.cancel_auto()
+        self.assertTrue(cancelled["interrupted"])
+        self.assertEqual(nodes.last_trigger_timeout, device.HOOK_RPC_TIMEOUT_S)
+
+        # Manual queue_action fails fast with rpc_busy instead of blocking indefinitely
+        # when _rpc_lock is held by a slow RPC.
+        with mock.patch.object(device, "STOP_RPC_LOCK_TIMEOUT_S", 0.05):
+            audio._rpc_lock.acquire()
+            try:
+                res = audio.queue_action("play_action", {"action": "A014"}, "busy-1", "face_play")
+            finally:
+                audio._rpc_lock.release()
+        self.assertEqual(res["state"], "error")
+        self.assertIn("rpc_busy", res["message"])
+        self.assertEqual(res["action_id"], "busy-1")
 
 
 if __name__ == "__main__":

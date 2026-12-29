@@ -573,8 +573,10 @@ class U1FaceArbiter:
       on the Canvas (`set_canvas_active(..., True)`).
     - Explicit manual calls (`face_play.play`, `expression.play`, `head.play`,
       or native `tts.speak`) always take priority: active manual actions are never
-      interrupted, and automatic hooks yield for `manual_hold_sec` after manual
-      expression or head motions.
+      interrupted, and routine automatic hooks yield for `manual_hold_sec` after
+      manual expression or head motions (`on_error` still outranks `manual_hold_sec`
+      so failure feedback is not suppressed once no manual action is actively
+      executing).
     - Synchronous vendor RPCs (`play_auto`, `cancel_auto`) are never invoked while
       holding `self._lock`, preventing ROS callback-group deadlocks when playback
       completion events arrive concurrently with stage preemption.

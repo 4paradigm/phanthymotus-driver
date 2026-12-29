@@ -60,12 +60,13 @@ VENDOR_ACTION_RESOURCE = "u1_action"
 # `DriverBundle.action_response_sent()` (for example a disconnected HTTP client
 # or an older `common.vendor_runtime` without the hook).
 EARLY_SETTLE_FALLBACK_S = 1.0
-# Keep `x-hooks` lock acquisition well inside Agent Core's 5 s hook timeout
-# (`call_tool_direct` in `agent-core/src/mcp_client.py`) so a slow sibling RPC
-# never stalls a hook call.
+# Keep `x-hooks` lock acquisition and vendor RPCs well inside Agent Core's 5 s
+# hook timeout (`call_tool_direct` in `agent-core/src/mcp_client.py`) so a slow
+# sibling RPC or unresponsive vendor service never stalls a hook call.
 HOOK_RPC_LOCK_TIMEOUT_S = 0.25
-# Bound manual `stop`/`cancel` and `stop_all()` lock waits so container shutdown
-# or user cancel cannot stall for ~20 s behind a stuck vendor RPC.
+HOOK_RPC_TIMEOUT_S = 1.5
+# Bound manual `stop`/`cancel`, `queue_action`, and `stop_all()` lock waits so
+# container shutdown or user calls cannot stall indefinitely behind a stuck RPC.
 STOP_RPC_LOCK_TIMEOUT_S = 2.0
 # Background retry cadence when the vendor motion catalog is not yet available at boot.
 CATALOG_RETRY_SEC = 5.0
@@ -536,6 +537,8 @@ class U1Nodes:
         self._speaker_enable_request_type = EnableAudioOut.Request
         self._speaker_subscription = None
         self._speaker_forwarding = False
+        self._speaker_last_frame_at = float("-inf")
+        self._speaker_playing_until = float("-inf")
         self._speaker_uuid = ""
         self._speaker_frames = 0
         self._speaker_enabled = False
@@ -724,12 +727,12 @@ class U1Nodes:
         with self._video_metadata_lock:
             return dict(self._video_metadata)
 
-    def call(self, name: str, request) -> Any:
+    def call(self, name: str, request, *, timeout: float = SERVICE_TIMEOUT) -> Any:
         client = self._clients[name]
-        if not client.wait_for_service(timeout_sec=SERVICE_TIMEOUT):
+        deadline = time.monotonic() + timeout
+        if not client.wait_for_service(timeout_sec=timeout):
             raise RuntimeError(f"service unavailable: {client.srv_name}")
         future = client.call_async(request)
-        deadline = time.monotonic() + SERVICE_TIMEOUT
         while not future.done() and time.monotonic() < deadline:
             time.sleep(0.01)
         if not future.done():
@@ -928,11 +931,11 @@ class U1Nodes:
     def add_playback_listener(self, listener) -> None:
         self._playback_listeners.append(listener)
 
-    def string_call(self, name: str, params: dict) -> dict:
+    def string_call(self, name: str, params: dict, *, timeout: float = SERVICE_TIMEOUT) -> dict:
         from robo_sdk.srv import StringCall
         request = StringCall.Request()
         request.params = json.dumps(params, ensure_ascii=False, separators=(",", ":"))
-        return _decode_vendor_result(self.call(name, request))
+        return _decode_vendor_result(self.call(name, request, timeout=timeout))
 
     def play_motion(self, motion_type: int, motion_name: str, legacy_action: str | None = None) -> dict:
         """Play a declared motion through the deployed SDK StringCall API."""
@@ -960,9 +963,9 @@ class U1Nodes:
                 print(f"[U1 init] motion catalog unavailable: {str(exc)[:160]}", flush=True)
             return {}
 
-    def trigger_call(self, name: str) -> dict:
+    def trigger_call(self, name: str, *, timeout: float = SERVICE_TIMEOUT) -> dict:
         from std_srvs.srv import Trigger
-        response = self.call(name, Trigger.Request())
+        response = self.call(name, Trigger.Request(), timeout=timeout)
         message = getattr(response, "message", "")
         if isinstance(message, str) and message:
             try:
@@ -1579,9 +1582,12 @@ class AudioPlugin:
             result["reason"] = stopped["reason"]
         return result
 
-    def _interrupt_active(self, active: dict) -> tuple[dict, bool]:
+    def _interrupt_active(self, active: dict, *, rpc_timeout: float | None = None) -> tuple[dict, bool]:
         """Interrupt under the RPC lock and leave the action tracked on failure."""
-        response = self.nodes.trigger_call("interrupt")
+        if rpc_timeout is not None:
+            response = self.nodes.trigger_call("interrupt", timeout=rpc_timeout)
+        else:
+            response = self.nodes.trigger_call("interrupt")
         if _vendor_request_failed(response):
             raise RuntimeError(str(response.get("message") or "U1 Pro rejected interrupt"))
         with self._lock:
@@ -1617,7 +1623,10 @@ class AudioPlugin:
                     response, cancelled = None, None
             if cancelled is None:
                 try:
-                    response, cancelled = self._interrupt_active(active)
+                    response, cancelled = self._interrupt_active(
+                        active,
+                        rpc_timeout=HOOK_RPC_TIMEOUT_S if auto_only else None,
+                    )
                 except Exception as exc:
                     return {"state": "error", "interrupted": False, "interrupt_error": str(exc)}
         finally:
@@ -1666,7 +1675,7 @@ class AudioPlugin:
                         return {"accepted": False, "reason": "auto_action_active"}
             if active is not None:
                 try:
-                    _, interrupted = self._interrupt_active(active)
+                    _, interrupted = self._interrupt_active(active, rpc_timeout=HOOK_RPC_TIMEOUT_S)
                 except Exception as exc:
                     return {"accepted": False, "reason": f"interrupt_failed: {str(exc)[:160]}"}
                 if interrupted:
@@ -1686,7 +1695,7 @@ class AudioPlugin:
                     "started_at": self._clock(),
                 }
             try:
-                result = self.nodes.string_call("play_action", vendor_payload)
+                result = self.nodes.string_call("play_action", vendor_payload, timeout=HOOK_RPC_TIMEOUT_S)
             except Exception as exc:
                 with self._lock:
                     if self._active and self._active["action_id"] == action_id:
@@ -1739,7 +1748,13 @@ class AudioPlugin:
         vendor_failed_msg: str | None = None
         result = None
         queued_follow_up = [(str(k), dict(p)) for k, p in (follow_up or ())]
-        with self._rpc_lock:
+        if not self._rpc_lock.acquire(timeout=STOP_RPC_LOCK_TIMEOUT_S):
+            return {
+                "state": "error",
+                "message": "U1 Pro action queue is busy (rpc_busy)",
+                "action_id": action_id,
+            }
+        try:
             with self._lock:
                 active = self._active
                 if active is not None and not active.get("auto"):
@@ -1805,6 +1820,8 @@ class AudioPlugin:
                                 self._active = None
                             else:
                                 active_record["dispatching"] = False
+        finally:
+            self._rpc_lock.release()
         if discarded_deferred is not None and discarded_deferred[1] is not None:
             discarded_deferred[1].cancel()
         if preempted_auto is not None:
@@ -2592,7 +2609,7 @@ class FacePlayPlugin:
                 "manual_hold_sec": {
                     "type": "number",
                     "title": "手动神态优先保持（秒）",
-                    "description": "手动调用神态组合、表情或头部动作后，自动状态神态让路的时长（原生 TTS 播报期间自动让路，播完即恢复）。",
+                    "description": "手动调用神态组合、表情或头部动作后，常规自动状态神态让路的时长（on_error 错误提示在无手动动作执行时仍可优先反馈；原生 TTS 播报期间自动让路，播完即恢复）。",
                     "minimum": 0.0,
                     "maximum": 120.0,
                     "default": defaults["manual_hold_sec"],
