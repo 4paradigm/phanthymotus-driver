@@ -97,6 +97,85 @@ class CanvasTests(unittest.TestCase):
         self.assertEqual('ready',result['state'],result)
         return self.node.create_subscription.call_args.args[2]
 
+    def _stop_during_admission(self, shutdown):
+        from main import canvas_plugins
+        with patch('main.build_plugins', return_value=[self.card]):
+            bundle = DriverBundle(canvas_plugins({}, 'test', self.ros))
+        entering, release = threading.Event(), threading.Event()
+
+        def delayed(method, **args):
+            if method == 'chassis.servo_admit':
+                entering.set()
+                if not release.wait(4):
+                    raise RuntimeError('admission test timed out')
+            return accepted_motion(method, **args)
+
+        self.worker.call.side_effect = delayed
+        self.addCleanup(self.card.stop)
+        with ThreadPoolExecutor(2) as pool:
+            launch = pool.submit(bundle.dispatch, 'base_servo',
+                                 dict(action='start', dry_run=False, confirm_motion=True))
+            try:
+                self.assertTrue(entering.wait(2))
+                stop = (pool.submit(bundle.stop_all) if shutdown else
+                        pool.submit(bundle.dispatch, 'base_servo', dict(action='stop')))
+                deadline = time.monotonic() + 2
+                while not self.card.stopping and not stop.done() and time.monotonic() < deadline:
+                    time.sleep(.001)
+            finally:
+                release.set()
+            result = launch.result(timeout=2)
+            receipt = stop.result(timeout=2)
+        self.assertEqual('base_servo_activation_cancelled', result.get('error'), result)
+        if not shutdown:
+            self.assertEqual('idle', receipt['state'])
+        self.node.create_subscription.assert_not_called()
+        self.assertIsNone(self.card.subscription)
+        self.assertFalse(self.card.running)
+        self.assertFalse(self.card.gate.owner)
+        self.assertFalse(any(c.args[0] == 'chassis.drive' for c in self.worker.call.call_args_list))
+
+    def test_canvas_stop_cancels_pending_admission(self):
+        self._stop_during_admission(False)
+
+    def test_bundle_shutdown_cancels_pending_admission(self):
+        self._stop_during_admission(True)
+
+    def test_shutdown_releases_base_before_camera_teardown(self):
+        from main import canvas_plugins
+        cfg = {'plugins': {name: {'enabled': True} for name in
+                           ('camera', 'vision_capture', 'base_drive', 'base_servo')}}
+        bundle = DriverBundle(canvas_plugins(cfg, 'test', self.ros))
+        events = []
+        servo = next(p for p in bundle.plugins if p.get_tool()['name'] == 'base_servo')
+        bundle.start_all()
+        self.node.create_subscription.assert_not_called()
+        self.assertEqual('error', bundle.dispatch('base_servo', dict(action='resume'))['state'])
+        result = bundle.dispatch('base_servo', dict(action='start', dry_run=True))
+        self.assertEqual('ready', result['state'], result)
+        callback = self.node.create_subscription.call_args.args[2]
+        closed = []
+        stop_servo = servo.stop
+
+        def observe(plugin):
+            name = plugin.get_tool()['name']
+            events.append(name)
+            if name == 'base_servo':
+                return stop_servo()
+            if name == 'vision_capture':
+                info = bundle.dispatch('base_servo', dict(action='info'))
+                closed.append((info['running'], self.node.destroy_subscription.call_count, info['owner']))
+                callback(command(1))
+
+        for plugin in bundle.plugins:
+            plugin.stop = Mock(side_effect=lambda p=plugin: observe(p))
+        bundle.stop_all()
+        self.assertEqual(['base_servo', 'base_drive'], events[:2])
+        self.assertLess(events.index('vision_capture'), events.index('camera'))
+        self.assertEqual([(False, 1, None)], closed)
+        self.node.destroy_subscription.assert_called_once()
+        self.assertEqual(0, bundle.dispatch('base_servo', dict(action='info'))['received'])
+
     def test_config_replay_cannot_confirm_or_start_motion(self):
         from canvas_lifecycle import CanvasCard
         bundle = DriverBundle([CanvasCard(self.card)])

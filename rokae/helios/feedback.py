@@ -67,16 +67,18 @@ def parse_state(message):
 
 
 class StreamFeedbackClient:
-    """One cancellable subscriber with a monotonic freshness deadline."""
+    """One cancellable WebSocket reader with a monotonic freshness deadline."""
 
     def __init__(self, url, *, parser, data_key, binary=False, subscription=None,
                  max_msg_size=65536, stale_timeout_s=1.0, reconnect_delay_s=1.0,
-                 connect_timeout_s=3.0):
+                 connect_timeout_s=3.0, periodic_request=None, request_interval_s=10):
         self.url = validate_url(url)
         self._parser = parser
         self._data_key = data_key
         self._binary = binary
         self._subscription = subscription
+        self._periodic_request = periodic_request
+        self._request_interval = positive_number(request_interval_s, "request_interval_s")
         self._max_msg_size = max_msg_size
         self.stale_timeout = positive_number(stale_timeout_s, "stale_timeout_s")
         self.reconnect_delay = positive_number(reconnect_delay_s, "reconnect_delay_s")
@@ -186,9 +188,14 @@ class StreamFeedbackClient:
                         if self._subscription is not None:
                             await ws.send_json(self._subscription)
                         last_good = time.monotonic()
+                        next_request = last_good
                         while not self._stop.is_set():
-                            if time.monotonic() - last_good > self.stale_timeout:
+                            now = time.monotonic()
+                            if now - last_good > self.stale_timeout:
                                 raise TimeoutError(f"{self._data_key} state expired")
+                            if self._periodic_request is not None and now >= next_request:
+                                await ws.send_json(self._periodic_request)
+                                next_request = now + self._request_interval
                             try:
                                 frame = await ws.receive(timeout=min(0.25, self.stale_timeout))
                             except asyncio.TimeoutError:
@@ -196,16 +203,16 @@ class StreamFeedbackClient:
                             expected = aiohttp.WSMsgType.BINARY if self._binary else aiohttp.WSMsgType.TEXT
                             if frame.type == expected:
                                 try:
-                                    joints = self._parser(frame.data if self._binary else json.loads(frame.data))
+                                    value = self._parser(frame.data if self._binary else json.loads(frame.data))
                                 except (ValueError, TypeError) as exc:
                                     with self._lock:
                                         self._data = None
                                         self._error = str(exc)
                                     continue
-                                if joints is not None:
+                                if value is not None:
                                     last_good = time.monotonic()
                                     with self._lock:
-                                        self._data = joints
+                                        self._data = value
                                         self._received = last_good
                                         self._received_wall = int(time.time() * 1000)
                                         self._frames += 1
@@ -214,6 +221,9 @@ class StreamFeedbackClient:
                                                 aiohttp.WSMsgType.ERROR):
                                 raise ConnectionError("iNex closed the state stream")
                     finally:
+                        with self._lock:
+                            self._connected = False
+                            self._data = None
                         # Closing the socket also removes the subscription on iNex.
                         await asyncio.wait_for(ws.close(), timeout=1)
                 except asyncio.CancelledError:

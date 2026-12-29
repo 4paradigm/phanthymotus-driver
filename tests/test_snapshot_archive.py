@@ -129,6 +129,15 @@ def test_failed_publish_leaves_no_file(tmp_path, monkeypatch):
     assert photos(tmp_path) == []  # 包括隐藏的临时文件
 
 
+def test_before_publish_can_cancel_the_publication(tmp_path):
+    def cancel():
+        raise RuntimeError("Capture cancelled")
+
+    result = sa.save_photo(Source(), tmp_path, "cancelled", before_publish=cancel)
+    assert result["code"] == "CAPTURE_FAILED" and "Capture cancelled" in result["message"]
+    assert photos(tmp_path) == []
+
+
 def test_a_concurrent_writers_temp_file_is_not_deleted(tmp_path):
     """Publish must not leave its temporary file behind.
 
@@ -445,6 +454,81 @@ def test_tls_is_relaxed_only_for_exact_local_hosts(monkeypatch, url, relaxed):
     monkeypatch.setattr(sa.urllib.request, "urlopen", capture)
     sa.acp_notify("aid", "error", {}, "vision_capture")
     assert (contexts[0].verify_mode == sa.ssl.CERT_NONE) is relaxed
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), object()])
+def test_acp_strict_json_rejects_before_transport(monkeypatch, invalid):
+    monkeypatch.setenv("AGENT_CORE_URL", "http://127.0.0.1:15678")
+    called = []
+    monkeypatch.setattr(sa.urllib.request, "urlopen", lambda *a, **kw: called.append(a))
+    assert sa.acp_notify("aid", "completed", {"x": invalid}, "vision_capture",
+                         allow_nan=False) is False
+    assert called == []
+
+
+def test_acp_verify_hostname_rejects_named_host_without_ca(monkeypatch, capsys):
+    monkeypatch.setenv("AGENT_CORE_URL", "https://phanthy-motus:15678")
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    called = []
+    monkeypatch.setattr(sa.urllib.request, "urlopen", lambda *a, **kw: called.append(a))
+    assert sa.acp_notify("aid", "completed", {}, "vision_capture",
+                         verify_hostname=True) is False
+    assert called == []
+    assert "AGENT_CORE_CA_CERT" in capsys.readouterr().out
+
+
+def test_acp_verify_hostname_rejects_cleartext_named_host(monkeypatch):
+    monkeypatch.setenv("AGENT_CORE_URL", "http://core.example:15678")
+    called = []
+    monkeypatch.setattr(sa.urllib.request, "urlopen", lambda *a, **kw: called.append(a))
+    assert sa.acp_notify("aid", "completed", {}, "vision_capture",
+                         verify_hostname=True) is False
+    assert called == []
+
+
+def test_acp_verify_hostname_contexts(monkeypatch, tmp_path):
+    cert = tmp_path / "ca.pem"
+    cert.write_text("dummy", encoding="utf-8")
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", str(cert))
+    seen_cafile, contexts = [], []
+
+    def fake_context(*, cafile=None):
+        seen_cafile.append(cafile)
+        return sa.ssl.SSLContext(sa.ssl.PROTOCOL_TLS_CLIENT)
+
+    def capture(request, timeout=3, context=None):
+        contexts.append(context)
+        raise OSError("not sending")
+
+    monkeypatch.setattr(sa.ssl, "create_default_context", fake_context)
+    monkeypatch.setattr(sa.urllib.request, "urlopen", capture)
+
+    monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:15678")
+    sa.acp_notify("aid", "completed", {}, "vision_capture", verify_hostname=True)
+    local = contexts.pop()
+    assert local.check_hostname is False and local.verify_mode == sa.ssl.CERT_REQUIRED
+
+    monkeypatch.setenv("AGENT_CORE_URL", "https://phanthy-motus:15678")
+    sa.acp_notify("aid", "completed", {}, "vision_capture", verify_hostname=True)
+    named = contexts.pop()
+    assert named.check_hostname is True and named.verify_mode == sa.ssl.CERT_REQUIRED
+    assert seen_cafile == [str(cert), str(cert)]
+
+
+def test_acp_verify_hostname_loopback_without_ca_keeps_legacy_transport(monkeypatch):
+    monkeypatch.setenv("AGENT_CORE_URL", "https://127.0.0.1:15678")
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    contexts = []
+
+    def capture(request, timeout=3, context=None):
+        contexts.append(context)
+        raise OSError("not sending")
+
+    monkeypatch.setattr(sa.urllib.request, "urlopen", capture)
+    assert sa.acp_notify("aid", "completed", {}, "vision_capture",
+                         verify_hostname=True) is False
+    assert contexts[0].verify_mode == sa.ssl.CERT_NONE
+    assert contexts[0].check_hostname is False
 
 
 def test_acp_require_ca_cert_fails_closed_when_missing_or_nonexistent(monkeypatch, tmp_path):
