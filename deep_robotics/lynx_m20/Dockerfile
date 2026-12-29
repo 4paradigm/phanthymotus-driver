@@ -5,8 +5,10 @@ ARG DEEP_ROBOTICS_MSG_SHA256=1d268a76e80af8ea5aa3dc28de0c236de87bce55a5d397fdad1
 ARG PYPI_MIRROR=https://pypi.org/simple/
 # NumPy validates and samples dense PointCloud2 frames without a Python loop over points.
 RUN apt-get update && apt-get install -y --no-install-recommends python3-pip python3-numpy python3-colcon-common-extensions ros-humble-rmw-fastrtps-cpp && rm -rf /var/lib/apt/lists/*
-# Strip only PyAV extension debug sections in the install layer. The base
-# already supplies strip. Leave the bundled libav libraries untouched.
+# build.sh targets linux/arm64. The lock pins CPython 3.10 aarch64 wheels.
+# Standard and Pro share this image. See README.md for the PyAV size trade-off.
+# Strip only extension debug sections, leave av.libs intact, then fail the
+# build if the stripped extensions cannot load the three required codecs.
 COPY requirements.txt requirements.arm64.lock /tmp/lynx-m20/
 RUN (command -v strip >/dev/null || { echo 'PyAV requires strip from binutils' >&2; exit 1; }) && \
     pip3 install --no-cache-dir --only-binary=:all: --require-hashes -i ${PYPI_MIRROR} \

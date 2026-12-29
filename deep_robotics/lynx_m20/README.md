@@ -134,11 +134,15 @@ Compose 可能已创建空目录供其他卡片正常启动。放入凭据前确
 
 `camera_info.id` 固定为 `deeprobotics/lynx-m20/inspection_camera`，供下游按相机身份查表。宽高取自最近发布的 JPEG，首帧前未知。`header.stamp` 采用发布时驱动主机的 Unix 时间，时区显示由 Dashboard 处理。画面内的 OSD 时间来自相机，驱动不修改相机时区。
 
-### 镜像依赖
+### Standard 和 Pro 共用镜像的取舍
 
-PyAV 15.1.0 在解码子进程内拼接认证地址。直接用 FFmpeg 的 `-i` 传入地址会让凭据出现在进程参数中，因此这里通过私有标准输入传递凭据，并丢弃子进程的标准错误输出。M20 共用镜像在构建时安装解码库，停用预览也会占用磁盘。仅启用且通过授权检查后才会启动解码进程。
+M20 Standard 和 Pro 继续共用一个 `linux/arm64` 镜像。机型和选配载荷在部署时确定。共用镜像可以沿用同一个发布、升级和回滚流程，现场启用相机时也无需联网安装依赖。开发侧已[确认接受这项磁盘开销](https://github.com/4paradigm/phanthymotus-driver/pull/763#issuecomment-8183724738)。Standard 不注册相机，未启用预览的 Pro 也不启动解码进程，但两者都会携带 PyAV。
 
-本地开发使用 `requirements.txt`。ROS Humble 镜像使用 `requirements.arm64.lock` 校验 CPython 3.10 ARM64 安装包的 SHA-256。PyAV 原始 wheel 压缩后为 35.83 MiB，解压后为 104.46 MiB，其中约 24.18 MiB 为扩展模块的调试信息。安装层使用已有的 `strip` 去除调试信息，保留配套的 libav 库，并检查 H.264、HEVC 解码器和 MJPEG 编码器。升级依赖或更换 Python 版本时同步核对版本与安装包哈希。
+以 [`release.261229.f93fa60`](https://github.com/4paradigm/phanthymotus-driver/pull/763#issuecomment-8185648866) 为例，去除调试信息后 PyAV 15.1.0 安装文件合计 81.53 MiB。镜像压缩层合计 282.95 MiB，比同日未集成相机的 [`release.261229.0ff2cfb`](https://github.com/4paradigm/phanthymotus-driver/pull/1093#issuecomment-8178001736) 多 31.20 MiB。两组数字分别用于估算磁盘和传输成本，不能相加。更换安装包下载源不减少安装后的文件。拆分镜像则需要分别维护两套发布与回滚路径。
+
+PyAV 在子进程内拼接认证地址，避免凭据出现在 FFmpeg 命令行中。标准输入传入启动参数，标准输出只传长度前缀和 JPEG，禁止写入日志。标准错误输出丢弃，防止泄露认证地址。
+
+本地开发使用 `requirements.txt`。ROS Humble 镜像使用 `requirements.arm64.lock` 校验 CPython 3.10 ARM64 安装包的 SHA-256。安装层仅去除 PyAV 扩展的调试信息，保留配套的 libav 库，随后检查 H.264、HEVC 解码器和 MJPEG 编码器。升级依赖或更换 Python 版本时同步核对安装包哈希和镜像体积。
 
 ## Lights
 
