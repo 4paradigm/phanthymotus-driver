@@ -17,8 +17,7 @@ from aimdk_msgs.msg import (CommonState, JointCommand, JointStateArray, McAction
 from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource
 
 SOURCE = "phanthymotus_q1"
-WALK = "BIPED_WALK_RUN"
-WALK_ACTION = 1002
+WALK, WALK_ACTION = waist.WALK
 # Returning 60° at the 0.6 rad/s cosine peak takes up to 2.74 s. Settling and all
 # WALK request/confirmation calls share the same 6 s, leaving 1 s for executor
 # shutdown before the parent terminates the child at 7 s.
@@ -26,9 +25,7 @@ SHUTDOWN_BUDGET_S = 6
 # On the robot the MC reports BIPED_CUSTOM_UPPER 12–14 ms after the request.
 # Until then the MC ignores hold frames and stop_move cannot interrupt the wait.
 ENTRY_WAIT_S = 2
-# Stationary biped modes with a direct SDK transition to WALK.
-STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_UPPER",
-                  "BIPED_WALK_RUN_DEFAULT", "BIPED_BLIND_TERRAIN", "BIPED_RUN"}
+STANDING_MODES = waist.STANDING_MODES
 ZERO = (0.0, 0.0, 0.0)
 HELD_MESSAGE = "腰部保持中，请先用 waist 的 center 回正"
 
@@ -80,7 +77,14 @@ class MotionController:
     def observe(self, msg):
         self.sample = (time.monotonic(), msg)
 
-    def standing_mode(self, *, transitioning=False):
+    def standing_mode(self, *, transitioning=False, target=WALK):
+        return self._standing_mode(transitioning=transitioning, target=target)
+
+    def teleop_stream_mode(self):
+        """Validate telemetry for a caller already holding teleop authority."""
+        return self._standing_mode(target=waist.CUSTOM_UPPER[0], teleop_stream=True)
+
+    def _standing_mode(self, *, transitioning=False, target, teleop_stream=False):
         sample = self.sample
         fault = body_fault(sample)
         if fault == "stale":
@@ -97,10 +101,12 @@ class MotionController:
         roll, pitch = msg.posture.roll, msg.posture.pitch
         if not (math.isfinite(roll) and math.isfinite(pitch) and math.cos(roll) * math.cos(pitch) > .85):
             raise ValueError("机身尚未直立，请先站稳再移动")
-        if msg.is_moving or msg.motion_status.player_state.value != 0:
+        if teleop_stream and mode != target:
+            raise ValueError("Q1 已退出上肢遥操模式")
+        if (msg.is_moving and not teleop_stream) or msg.motion_status.player_state.value != 0:
             raise ValueError("机器人正在移动或执行姿态动作，请等动作结束并站稳后再试")
         if not transitioning and (info.status.value != McActionStatus.RUNNING or
-                                  (mode != WALK and not info.switch_ready)):
+                                  (mode != target and not info.switch_ready)):
             raise ValueError("运控尚未就绪，请等机器人站稳且模式可切换后再试")
         return info
 
@@ -228,21 +234,28 @@ class MotionController:
             raise RuntimeError("驱动正在关闭，已超出关闭时限")
         return min(seconds, remaining)
 
-    def call(self, client, request, keep=None):
-        """One service call; *keep* runs at 100 Hz while it is pending (the waist's hold frames)."""
+    def call(self, client, request, keep=None, *, cancel=None, request_pending=None):
+        """One service call; *keep* runs at 100 Hz while it is pending (the waist's hold frames).
+
+        *cancel* is the caller's stop event. It defaults to this worker's own, which a
+        finished loco or waist command leaves set; teleop passes its takeover event.
+        """
+        cancel = self.cancel if cancel is None else cancel
         available = client.wait_for_service(timeout_sec=self.budget(1))
         self.budget(0)
         setting_mode = isinstance(request, SetMcAction.Request)
         entering_upper = setting_mode and request.command.action_desc == waist.CUSTOM_UPPER[0]
         # A stop can arrive during service discovery. Serialize only entry dispatch with stop_move.
         with self.lock if entering_upper else nullcontext():
-            if entering_upper and self.cancel.is_set():
+            if entering_upper and cancel.is_set():
                 raise MotionCancelled()
             if not available:
                 raise RuntimeError(f"服务不可用：{client.srv_name}")
             header = request.header if setting_mode else request.request.header
             header.stamp = self.node.get_clock().now().to_msg()
             future = client.call_async(request)
+            if request_pending is not None:
+                request_pending.set()
         try:
             if keep is None:
                 self.executor.spin_until_future_complete(future, timeout_sec=self.budget(2))
@@ -280,23 +293,32 @@ class MotionController:
         rpc = self.read_mode(keep)
         return rpc.action_desc == desc and rpc.status.value == McActionStatus.RUNNING
 
-    def prepare_walking(self):
+    def confirmed_mode(self, target):
         rpc = self.read_mode()
-        native = self.standing_mode()
+        native = self.standing_mode(target=target)
         if (rpc.action_desc, rpc.status.value) != (native.action_desc, native.status.value):
             raise RuntimeError("运控模式正在变化，请等 Q1 站稳后重试")
+        return native
+
+    def request_mode(self, source, mode, code, keep=None, *, cancel=None, request_pending=None):
+        req = SetMcAction.Request()
+        req.source = source
+        req.command.action_desc = mode
+        req.command.action.value = code
+        response = self.call(self.set_mode, req, keep, cancel=cancel, request_pending=request_pending).response
+        if response.header.code or response.state.value != CommonState.SUCCESS:
+            if request_pending is not None:
+                request_pending.clear()
+            raise RuntimeError(f"切换到 {mode} 被拒绝（code={response.header.code}, "
+                               f"state={response.state.value}, reason={response.state.reason}）")
+
+    def prepare_walking(self):
+        native = self.confirmed_mode(WALK)
         if native.action_desc == WALK:
             return
         if self.cancel.is_set():
             raise MotionCancelled()
-        req = SetMcAction.Request()
-        req.source = SOURCE
-        req.command.action_desc = WALK
-        req.command.action.value = WALK_ACTION
-        response = self.call(self.set_mode, req).response
-        if response.header.code or response.state.value != CommonState.SUCCESS:
-            raise RuntimeError(f"切换行走模式被拒绝，请确认 Q1 已站稳（code={response.header.code}, "
-                               f"state={response.state.value}, reason={response.state.reason}）")
+        self.request_mode(SOURCE, WALK, WALK_ACTION)
         deadline = time.monotonic() + 30
         while not self.cancel.is_set():
             live = self.standing_mode(transitioning=True)
@@ -309,13 +331,13 @@ class MotionController:
             self.cancel.wait(.1)
         raise MotionCancelled()
 
-    def input_source(self, action, missing_ok=False):
+    def input_source(self, action, missing_ok=False, *, source=SOURCE, timeout_ms=1000):
         req = SetMcInputSource.Request()
         req.action.value = action
-        req.input_source.name = SOURCE
+        req.input_source.name = source
         if action == McInputAction.INPUTACTION_ADD:
             req.input_source.priority = 60
-            req.input_source.timeout = 1000
+            req.input_source.timeout = timeout_ms
         response = self.call(self.source, req).response
         if not missing_ok and (response.header.code or response.state.value not in (CommonState.UNKNOWN, CommonState.SUCCESS)):
             raise RuntimeError(f"SetMcInputSource({action}) 返回 code={response.header.code}, state={response.state.value}")
@@ -607,7 +629,8 @@ class MotionController:
                                      "message": "腰部已开始回正，本次相对转动未执行"}, waist.ACTION)
         return held["target"], held["center"] is not None
 
-    def switch_mode(self, desc, value, origins, *, keep=None, timeout=15):
+    def switch_mode(self, desc, value, origins, *, keep=None, timeout=15, source=SOURCE, cancel=None,
+                    wait_for_state=time.sleep, request_pending=None):
         """Request one SDK transition and wait until both telemetry and GetMcAction confirm it.
 
         A stop still leaves through this path. Confirmation normally allows 2 s for
@@ -617,14 +640,7 @@ class MotionController:
         self.budget(0)
         native = self.custom_state(origins + (desc,))
         if native.action_desc != desc:
-            req = SetMcAction.Request()
-            req.source = SOURCE
-            req.command.action_desc = desc
-            req.command.action.value = value
-            response = self.call(self.set_mode, req, keep).response
-            if response.header.code or response.state.value != CommonState.SUCCESS:
-                raise RuntimeError(f"切换到 {desc} 被拒绝（code={response.header.code}, "
-                                   f"state={response.state.value}, reason={response.state.reason}）")
+            self.request_mode(source, desc, value, keep, cancel=cancel, request_pending=request_pending)
         started = time.monotonic()
         while True:
             self.budget(0)
@@ -637,7 +653,7 @@ class MotionController:
             delay = self.budget(1 / waist.RATE_HZ)
             if time.monotonic() - started >= timeout:
                 raise RuntimeError(f"等待 {desc} 就绪超时，请确认机器人状态")
-            time.sleep(delay)
+            wait_for_state(delay)
 
     def wait_for_subscriber(self, publisher):
         """Like move()'s check, but bounded: discovery of a new publisher can take a moment."""
@@ -650,16 +666,16 @@ class MotionController:
             self.executor.spin_once(timeout_sec=.02)
 
     def custom_state(self, allowed, fresh_s=.5):
-        """Fresh, upright and in one of *allowed*; the waist never runs on a fallen or lifted robot."""
+        """Fresh, upright and in one of *allowed*; neither the waist nor teleop runs on a fallen or lifted robot."""
         sample = self.sample
         fault = body_fault(sample, fresh_s)
         if fault == "stale":
-            raise RuntimeError("Q1 运控状态过期，已停止腰部控制")
+            raise RuntimeError("Q1 运控状态过期，已停止腰部和手臂控制")
         if fault == "down":
-            raise RuntimeError("Q1 报告跌倒、被提起或非双足形态，已停止腰部控制")
+            raise RuntimeError("Q1 报告跌倒、被提起或非双足形态，已停止腰部和手臂控制")
         msg = sample[1]
         if msg.action_info.action_desc not in allowed:
-            raise RuntimeError(f"机器人已切换到 {msg.action_info.action_desc or '未知模式'}，已停止腰部控制")
+            raise RuntimeError(f"机器人已切换到 {msg.action_info.action_desc or '未知模式'}，已停止腰部和手臂控制")
         return msg.action_info
 
     def fresh_upper_pose(self, joints):
