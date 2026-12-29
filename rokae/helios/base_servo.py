@@ -44,7 +44,8 @@ COMMAND_CAP_MS = 2 * PERIOD_MS
 NAVI_FIELDS = {"schema", "source", "seq", "stamp_ms", "obs_stamp_ms", "ttl_ms",
                "priority", "mode", "dof", "values", "control_interface"}
 TOPIC = "/actucore/navi/cmd"
-MIN_STOP_GRACE_S = 65  # Original 30 s arm budget + 30 s stop_only drain + 5 s spare.
+ARM_STOP_GRACE_S = 30
+MIN_STOP_GRACE_S = 65  # Arm shutdown plus 30 s stop_only drain and 5 s spare.
 # Parent supervision only, never a command lease. Allow one slow bind plus
 # wake backoff, then two calls (zero, close) and terminal pipe delivery.
 ADMIT_WAIT_S = 4
@@ -58,7 +59,14 @@ def stop_grace(config):
     try:
         seconds = int(value) if value else config.get("servo_stop_grace_s")
     except ValueError:
+        seconds = None
+    if seconds is None and not value:
         return None
+    # Compose applies the declared budget to the entire driver even when Navi is off.
+    if type(seconds) is not int or seconds < ARM_STOP_GRACE_S:
+        declared = f"{seconds}s" if type(seconds) is int else "invalid"
+        print(f"[base_servo] WARNING: shutdown budget {declared} (HELIOS_SERVO_STOP_GRACE_S). "
+              f"Check Compose stop_grace_period. Arm shutdown requires at least {ARM_STOP_GRACE_S}s.", flush=True)
     return seconds if type(seconds) is int and seconds > 0 else None
 
 

@@ -1476,6 +1476,30 @@ def test_misdirected_or_preview_frames_never_drive(clock, bad):
     assert card.output == servo.ZERO and card.rejected == 1
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("grace", [5, 29, 30, 64, 65])
+def test_arm_shutdown_warning_is_independent_of_servo_enable(monkeypatch, capsys, enabled, grace):
+    monkeypatch.setenv("HELIOS_SERVO_STOP_GRACE_S", str(grace))
+    card = make(dict(LIVE, servo_motion_enabled=enabled))
+    info = card.dispatch("info", {})
+    assert info["servo_stop_grace_s"] == grace
+    assert info["motion_enabled"] is (enabled and grace >= 65)
+    output = capsys.readouterr().out
+    if grace < 30:
+        assert output.count("WARNING") == 1
+        assert f"budget {grace}s" in output and "HELIOS_SERVO_STOP_GRACE_S" in output
+        assert "Arm shutdown" in output and "30s" in output
+    else:
+        assert "WARNING" not in output
+
+
+@pytest.mark.parametrize("grace", [0, -1, "invalid", True])
+def test_invalid_arm_shutdown_budget_warns_and_stays_unknown(capsys, grace):
+    card = make({"servo_stop_grace_s": grace})
+    assert card.dispatch("info", {})["servo_stop_grace_s"] is None
+    assert "WARNING" in capsys.readouterr().out
+
+
 def test_disarmed_limits_and_shutdown_budget_are_independent(monkeypatch):
     config = dict(LIVE, servo_motion_enabled=False, servo_max_obs_age_ms=375)
     info = make(config).dispatch("info", {})
