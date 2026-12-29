@@ -92,6 +92,7 @@ class MotionSafety:
 
     def __init__(self, speed: float, yaw_speed: float, config: dict | None = None):
         self.config = {**self.DEFAULTS, **(config or {})}
+        self.config.pop("feedback_skew_s", None)  # Legacy G1 dual-stream setting; now one stream.
         for key, value in self.config.items():
             if (
                 key not in self.DEFAULTS

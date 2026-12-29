@@ -521,8 +521,9 @@ class Plugin:
 
     def stop(self):
         self._driver.stop()
-        self._finish_active("cancelled", {"reason": "plugin_stopped"})
-        self._router.release(CARD)
+        active = self._finish_active("cancelled", {"reason": "plugin_stopped"})
+        if active is None:
+            self._router.release(CARD)
         return {"state": "idle"}
 
     def _finish_active(
@@ -614,7 +615,8 @@ class Plugin:
             cancelled_peer = self._router.cancel_other(CARD)
             self._driver.stop()
             active = self._finish_active("cancelled", {"reason": "cancelled_by_request"})
-            self._router.release(CARD)
+            if active is None:
+                self._router.release(CARD)
             return {"ok": True, "state": "idle", "reason": "command",
                     "action_id": active["action_id"] if active else None,
                     "cancelled_peer": cancelled_peer}

@@ -217,6 +217,7 @@ class Plugin:
         self.active: dict | None = None
         self._last_worker: threading.Thread | None = None
         self.faulted = False
+        self._fault_reason: str | None = None
         self.closed = False
         self._last_result: dict | None = None
 
@@ -248,7 +249,7 @@ class Plugin:
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": {"type": "string", "enum": ["move", "stop_move"]},
+                    "action": {"type": "string", "enum": ["move", "stop_move", "info"]},
                     "x": {
                         "type": "number",
                         "title": "X (m, +forward / -backward)",
@@ -297,6 +298,13 @@ class Plugin:
                         "description": (
                             "Cancel the active relative move and confirm physical stop; also "
                             "clears a latched stop fault once zero speed is confirmed."
+                        ),
+                    },
+                    "info": {
+                        "params": [],
+                        "description": (
+                            "Return current readiness, odometry health, calibration_status, "
+                            "safety thresholds, and last_result."
                         ),
                     },
                 },
@@ -446,7 +454,18 @@ class Plugin:
             if self.closed:
                 return {"error": "loco_relative_move is shut down"}
             if self.faulted:
-                return {"error": "Previous stop was not confirmed; call stop_move first"}
+                if self._fault_reason == "stop_unconfirmed":
+                    return {
+                        "error": "Previous stop was not confirmed; call stop_move first",
+                        "fault_reason": self._fault_reason,
+                    }
+                return {
+                    "error": (
+                        f"Motion safety fault is latched ({self._fault_reason}); "
+                        "call stop_move first to confirm safe idle state"
+                    ),
+                    "fault_reason": self._fault_reason,
+                }
             if self.busy:
                 return {"error": "loco_relative_move is already running"}
             if plan["noop"]:
@@ -575,6 +594,7 @@ class Plugin:
             stopped = sent and self._confirm_stop()
             with self._command_lock:
                 self.faulted = not stopped
+                self._fault_reason = None if stopped else "stop_unconfirmed"
                 if stopped:
                     self._router.release(CARD)
             return {
@@ -590,7 +610,10 @@ class Plugin:
             stopped = bool(finished and job["stop_confirmed"] and not self.faulted)
             if not stopped:
                 self.faulted = True
+                if not (finished and job["stop_confirmed"]):
+                    self._fault_reason = "stop_unconfirmed"
             else:
+                self._fault_reason = None
                 self._router.release(CARD)
             return {
                 "ret": 0 if stopped else None,
@@ -605,10 +628,6 @@ class Plugin:
         temporary = None
         try:
             cleaned_result = _clean_json_value(result)
-            if status != "error" and not cleaned_result.get("error"):
-                cleaned_result = {
-                    k: v for k, v in cleaned_result.items() if k != "motion_trace"
-                }
             payload = json.dumps(
                 {"action_id": action_id, "status": status, "result": cleaned_result},
                 ensure_ascii=True,
@@ -637,8 +656,6 @@ class Plugin:
             summary["diagnostics_file"] = str(destination)
             if len(json.dumps(summary, ensure_ascii=True)) > 560:
                 summary = {"diagnostics_file": str(destination)}
-            if len(json.dumps(summary, ensure_ascii=True)) > 560:
-                summary = {"diagnostics": "See container log", "action_id": action_id}
         except Exception as exc:
             if temporary is not None:
                 try:
@@ -761,6 +778,12 @@ class Plugin:
                 # base_drive is not permanently deadlocked, while self.faulted
                 # still requires explicit stop_move on this card after safety trips.
                 self.faulted = not stopped or "safety_reason" in result
+                if not stopped:
+                    self._fault_reason = "stop_unconfirmed"
+                elif "safety_reason" in result:
+                    self._fault_reason = str(result["safety_reason"])
+                else:
+                    self._fault_reason = None
                 if stopped:
                     self._router.release(CARD)
                 job["stop_confirmed"] = stopped

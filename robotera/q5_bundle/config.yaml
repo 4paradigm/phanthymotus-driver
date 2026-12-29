@@ -46,11 +46,11 @@ plugins:
       tilt_stop_deg: 30.0        # estimated immediate anti-tip cutoff
       tilt_hold_s: 0.15          # estimated persistence window for tilt_threshold_deg
       speed_factor: 1.5          # estimated multiplier above commanded speed
-      speed_margin_m_s: 0.12     # estimated additive linear overspeed margin
-      yaw_margin_rad_s: 0.25     # estimated additive angular overspeed margin
+      speed_margin_m_s: 0.1      # matches common.motion.relative.MotionSafety.DEFAULTS
+      yaw_margin_rad_s: 0.2      # matches common.motion.relative.MotionSafety.DEFAULTS
       overspeed_hold_s: 0.2      # estimated persistence window for overspeed trip
-      position_jump_slack_m: 0.08  # estimated per-sample position jump slack
-      angle_jump_slack_deg: 12.0   # estimated per-sample heading/attitude jump slack
+      position_jump_slack_m: 0.08  # stricter than canonical 0.1 m per-sample jump slack
+      angle_jump_slack_deg: 10.0   # matches common.motion.relative.MotionSafety.DEFAULTS
   joints:
     enabled: true
   joints_state:

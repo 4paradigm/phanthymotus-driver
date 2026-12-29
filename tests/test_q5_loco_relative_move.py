@@ -143,6 +143,9 @@ class TestQ5PackagingAndDockerfileParity(unittest.TestCase):
         self.assertNotIn("frame_id", rel_cfg)
         self.assertIsInstance(rel_cfg.get("safety"), dict)
         self.assertIn("position_jump_slack_m", rel_cfg["safety"])
+        self.assertLessEqual(rel_cfg["safety"]["speed_margin_m_s"], 0.1)
+        self.assertLessEqual(rel_cfg["safety"]["yaw_margin_rad_s"], 0.2)
+        self.assertLessEqual(rel_cfg["safety"]["angle_jump_slack_deg"], 10.0)
         cards = {c["name"]: c["type"] for c in driver_yaml["cards"]}
         self.assertEqual(cards.get("loco_relative_move"), "actuator")
 
@@ -152,9 +155,10 @@ class TestQ5PackagingAndDockerfileParity(unittest.TestCase):
         self.assertEqual(tool["name"], "loco_relative_move")
         self.assertEqual(tool["type"], "actuator")
         schema = tool["inputSchema"]
-        self.assertEqual(schema["properties"]["action"]["enum"], ["move", "stop_move"])
+        self.assertEqual(schema["properties"]["action"]["enum"], ["move", "stop_move", "info"])
         self.assertEqual(schema["x-action-params"]["move"]["params"], ["x", "y", "angle"])
         self.assertEqual(schema["x-action-params"]["stop_move"]["params"], [])
+        self.assertEqual(schema["x-action-params"]["info"]["params"], [])
         self.assertEqual(schema["x-resource"], "base")
         self.assertEqual(schema["x-completion"], {"actions": ["move"], "timeout": 300})
 
@@ -278,9 +282,13 @@ class TestQ5OdomTrackerAndMath(unittest.TestCase):
             base.update(overrides)
             return base
 
-        # Sustained tilt (>= tilt_threshold_deg=25 for tilt_hold_s)
+        # Both Q5 and G1 share the exact same SafetyViolation / MotionSafety implementation.
+        from unitree.g1 import relative_feedback as g1_rf
+
         self.assertIs(qm.MotionSafety, common_rel.MotionSafety)
         self.assertIs(qm.SafetyViolation, common_rel.SafetyViolation)
+        self.assertIs(g1_rf.MotionSafety, common_rel.MotionSafety)
+        self.assertIs(g1_rf.SafetyViolation, common_rel.SafetyViolation)
         s_tilt = qm.MotionSafety(0.25, math.radians(25.0))
         s_tilt.check(make_pose(0.0, roll=math.radians(27.0)), 0.0)
         s_tilt.check(make_pose(0.10, roll=math.radians(27.0)), 0.10)
@@ -468,6 +476,11 @@ class TestQ5EndToEndClosedLoopAndBaseArbitration(unittest.TestCase):
             self.assertTrue(notified.wait(3.0))
             self.assertEqual(events, ["http_flushed", "acp:error:q5_fsm_not_ready"])
             self.assertTrue(card.faulted)
+            # While faulted with stop already confirmed, move must report the safety fault reason.
+            blocked = card.dispatch("move", {"x": 0.3, "y": 0.0, "angle": 0})
+            self.assertIn("safety fault", blocked["error"].lower())
+            self.assertIn("q5_fsm_not_ready", blocked["error"])
+            self.assertNotIn("Previous stop was not confirmed", blocked["error"])
 
             # Clear E-Stop and call stop_move to clear fault latch
             client.fsm_state = 4
