@@ -255,6 +255,16 @@ class Go1Bundle(DriverBundle):
         # `test_vision_capture.py`) that inspect `bundle._plugins`.
         return self.plugins
 
+    def stop_all(self):
+        # Overrides DriverBundle.stop_all() only for Go1 because Go1's VisionCapturePlugin
+        # exposes a distinct `shutdown()` that drains accepted recording workers beyond `stop()`.
+        for p in reversed(self.plugins):
+            try:
+                (getattr(p, "shutdown", None) or p.stop)()
+            except Exception:
+                pass
+        print("[bundle] All plugins stopped")
+
     def dispatch(self, tool_name, args):
         args = dict(args or {})
         for p in self.plugins:

@@ -42,11 +42,13 @@ from common.snapshot_archive import CompletionGate, acp_notify as _common_acp_no
 CARD_LOCO_RELATIVE_MOVE = "loco_relative_move"
 
 # Go1 HighState.mode values permitted to start / continue closed-loop motion:
+#   0 = idle (Go1's default planted stand after stop_move() / watchdog expiry,
+#       verified on unitree5990; LocoPlugin._POSTURE_SETTLED_MODES_LOCO still
+#       excludes 0 while an explicit stand_up/recovery transition is pending),
 #   1 = force_stand, 2 = walk, 6 = stand_up.
-# Mode 0 (idle) is excluded to stay consistent with LocoPlugin._POSTURE_SETTLED_MODES_LOCO
-# (fail-closed until standing is confirmed); modes 5 (stand_down), 7 (damp),
-# 8 (recovery), 10 (jump_yaw), 11 (straight_hand) are also rejected.
-ADMITTED_MODES = frozenset({1, 2, 6})
+# Modes 5 (stand_down), 7 (damp), 8 (recovery), 10 (jump_yaw), 11 (straight_hand)
+# are rejected.
+ADMITTED_MODES = frozenset({0, 1, 2, 6})
 
 _TROT_GAIT = 1
 _DEFAULT_MAX_CORRECTIONS = 3
@@ -821,11 +823,10 @@ class LocoRelativeMovePlugin:
             "error": None,
         }
 
-    def _check_admission(self, snap: dict, *, allow_idle: bool = False) -> dict:
+    def _check_admission(self, snap: dict) -> dict:
         mode = snap.get("mode")
         mode_name = snap.get("mode_name", "unknown")
-        allowed = (ADMITTED_MODES | {0}) if allow_idle else ADMITTED_MODES
-        admitted = isinstance(mode, int) and not isinstance(mode, bool) and mode in allowed
+        admitted = isinstance(mode, int) and not isinstance(mode, bool) and mode in ADMITTED_MODES
         state = {"admitted": admitted, "mode": mode, "mode_name": mode_name}
         if not admitted:
             raise SafetyViolation(
@@ -1120,11 +1121,7 @@ class LocoRelativeMovePlugin:
                         raise snap_exc
 
                     pose, snap = self._tracker.read_pose(snap=tick_snap)
-                    # While settling, _send_command(0,0,0) calls stop_move() -> mode=0 (idle);
-                    # admit mode 0 only when the previous command was a standstill command.
-                    tick["locomotion_admission"] = self._check_admission(
-                        snap, allow_idle=(last_velocity == (0.0, 0.0, 0.0)),
-                    )
+                    tick["locomotion_admission"] = self._check_admission(snap)
                     observed = self._clock()
                     tick.update(
                         pose=dict(pose),

@@ -105,7 +105,7 @@ plugins:
     enabled: true
   loco_relative_move:           # 闭环相对位移/转向(HIGHLEVEL + HighState 闭环; 已在 unitree5990 真机验证直行/横移/转向/急停)
     # Default disabled in shipped config per motion-card safety policy; enable on verified Go1 robots.
-    # Fails closed on non-standing HighState.mode admission ({1, 2, 6} only; idle/sit/crouch/damp are
+    # Fails closed on non-standing HighState.mode admission ({0, 1, 2, 6} only; sit/crouch/damp are
     # rejected) and inherits shared MotionSafety.DEFAULTS from common/relative_motion.py:
     # tilt_threshold_deg=25 / tilt_stop_deg=35, speed_factor=1.5, and overspeed/stall timeouts are
     # estimated conservative flat-ground quadruped trot limits (not false-tripped across the 4
