@@ -179,6 +179,8 @@ class HeadServoSchemaTest(unittest.TestCase):
         self.assertEqual(iface["limits"]["upper"][:4], [0.0, 0.0, 0.0, 0.0])
         self.assertGreater(iface["limits"]["upper"][4], 0.0)
         self.assertGreater(iface["limits"]["upper"][5], 0.0)
+        self.assertEqual(iface["rate"]["max_hz"], 20.0)
+        self.assertEqual(iface["rate"]["expected_hz"], 10.0)
         self.assertEqual(iface["rate"]["max_obs_age_ms"], head_servo_module.MAX_OBS_AGE_MS)
         self.assertEqual(iface["rate"]["max_obs_age_ms"], 500)
 
@@ -238,14 +240,14 @@ class HeadServoStreamTest(unittest.TestCase):
         self.servo._step()
 
     def test_integrates_wy_wz_with_lead_and_joint_limit_clamping(self):
-        # Per motus.control/1 contract: max_delta_per_step = 1.0 / expected_hz (10 Hz) = 0.1 rad/s.
+        # max_delta_per_step = 1.0 / MAX_HZ (20 Hz) = 0.05 rad/s.
         self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.3, 0.3]))
         self.assertEqual(len(self.device.published), 1)
         yaw1, pitch1, moving1 = self.device.published[-1]
         self.assertTrue(moving1)
-        # First step applies ramp-limited wy=0.1, wz=0.1 over dt=0.1s -> 0.01 rad each.
-        self.assertAlmostEqual(yaw1, 0.01, places=5)
-        self.assertAlmostEqual(pitch1, 0.01, places=5)
+        # First step applies ramp-limited wy=0.05, wz=0.05 over dt=0.1s -> 0.005 rad each.
+        self.assertAlmostEqual(yaw1, 0.005, places=5)
+        self.assertAlmostEqual(pitch1, 0.005, places=5)
 
         # Repeatedly drive yaw while measured feedback stays at 0 -> velocity-proportional
         # directional lead caps at 0.30 * LEAD_HORIZON_S (strictly <= max_lead_rad).
@@ -343,38 +345,84 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertAlmostEqual(self.device.published[-1][1], 0.005, places=6)
 
     def test_expected_hz_ramp_and_high_rate_admission_cap(self):
-        # At expected_hz (10 Hz, every 100 ms), velocity ramps at exact 1.0 rad/s^2 (0.1 rad/s/step).
+        # Per-step ramp is acceleration / MAX_HZ (1.0 / 20.0 = 0.05 rad/s/step).
         prev_wy = 0.0
         prev_wz = 0.0
-        for seq in range(1, 4):
+        for seq in range(1, 7):
             if seq > 1:
                 self.clock.advance(0.1)
             self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.30, 0.30]))
             wy, wz = self.servo._values[4], self.servo._values[5]
-            self.assertAlmostEqual(wy - prev_wy, 0.1, places=6)
-            self.assertAlmostEqual(wz - prev_wz, 0.1, places=6)
+            self.assertAlmostEqual(wy - prev_wy, 0.05, places=6)
+            self.assertAlmostEqual(wz - prev_wz, 0.05, places=6)
             prev_wy, prev_wz = wy, wz
         self.assertAlmostEqual(self.servo._values[4], 0.3, places=6)
         self.assertAlmostEqual(self.servo._values[5], 0.3, places=6)
 
-        # Reset via explicit zero (which must bypass the expected_hz admission cap immediately).
+        # Reset via explicit zero (which must bypass the admission cap immediately).
         self.clock.advance(0.02)
-        self.send(make_cmd(self.clock, seq=4, values=list(ZERO)))
+        self.send(make_cmd(self.clock, seq=7, values=list(ZERO)))
         self.assertEqual(self.servo._values, ZERO)
         self.assertFalse(self.device.published[-1][2])
 
-        # Flooding at 20 Hz (every 50 ms) is throttled to expected_hz (10 Hz) so acceleration
-        # still never exceeds the configured 1.0 rad/s^2 ceiling.
+        # Flooding at 40 Hz (every 25 ms) is throttled to MAX_HZ (20 Hz, 50 ms) so
+        # acceleration still never exceeds the configured 1.0 rad/s^2 ceiling.
         self.clock.advance(0.1)
         start_t = self.clock.mono()
-        for seq in range(5, 11):
-            if seq > 5:
-                self.clock.advance(0.05)
+        for seq in range(8, 20):
+            if seq > 8:
+                self.clock.advance(0.025)
             self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.30, 0.30]))
-        elapsed_s = self.clock.mono() - start_t  # 0.25 s -> 3 admitted steps (0.0, 0.1, 0.2 s)
-        self.assertAlmostEqual(elapsed_s, 0.25, places=6)
+        elapsed_s = self.clock.mono() - start_t  # 0.275 s -> 6 admitted steps (0.0..0.25 s)
+        self.assertAlmostEqual(elapsed_s, 0.275, places=6)
         self.assertAlmostEqual(self.servo._values[4], 0.3, places=6)
         self.assertAlmostEqual(self.servo._values[5], 0.3, places=6)
+
+    def test_jittered_10hz_navi_stream_produces_zero_command_expiry_holds(self):
+        # Exact inter-arrival jitter pattern and obs ages observed from live ActuCore
+        # Navi (10 Hz, ttl_ms=200) on t-desktop; 20 Hz admission must never ratchet
+        # into false command-expiry holds.
+        dts = [
+            0.092, 0.106, 0.101, 0.094, 0.114, 0.094, 0.102, 0.091, 0.129,
+            0.071, 0.107, 0.093, 0.109, 0.104, 0.097, 0.089, 0.115, 0.093,
+        ]
+        obs_ages_ms = [
+            48, 140, 247, 48, 142, 256, 56, 158, 24,
+            153, 224, 105, 199, 100, 204, 66, 155, 312, 77,
+        ]
+        self.clock.advance(0.4)  # Ensure oldest obs_stamp_ms >= arm min_stamp_ms.
+        seq = 1
+        first_wall = int(self.clock.wall() * 1000)
+        first_cmd = make_cmd(
+            self.clock,
+            seq=seq,
+            values=[0.0, 0.0, 0.0, 0.0, 0.0, -0.30],
+            ttl_ms=200,
+        )
+        first_cmd["obs_stamp_ms"] = first_wall - obs_ages_ms[0]
+        self.servo._inbox.put((first_cmd, self.clock.mono()))
+        self.servo._step()
+        for dt, obs_age in zip(dts, obs_ages_ms[1:]):
+            remaining = dt
+            while remaining > 0.01:
+                self.clock.advance(0.01)
+                remaining -= 0.01
+                self.servo._step()
+            self.clock.advance(remaining)
+            seq += 1
+            wall = int(self.clock.wall() * 1000)
+            cmd = make_cmd(
+                self.clock,
+                seq=seq,
+                values=[0.0, 0.0, 0.0, 0.0, 0.0, -0.30],
+                ttl_ms=200,
+            )
+            cmd["obs_stamp_ms"] = wall - obs_age
+            self.servo._inbox.put((cmd, self.clock.mono()))
+            self.servo._step()
+        self.assertEqual(self.servo._holds, 0)
+        self.assertEqual(self.servo._rejected, 0)
+        self.assertEqual(self.servo.info()["state"], "running")
 
     def test_rejects_unsupported_axes_and_invalid_commands(self):
         bad = [

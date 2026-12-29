@@ -62,13 +62,13 @@ def descriptor(config: dict, head_config: dict) -> dict:
     max_wz = positive_finite(config, "max_wz_rad_s", head_speed_rad_s, "head_servo")
     if hz > MAX_HZ or max_wy > head_speed_rad_s + 1e-9 or max_wz > head_speed_rad_s + 1e-9:
         raise ValueError("head_servo rate/speed exceeds Panther head limits")
-    # Per README_dev.md motus.control/1 twist contract, per-step ramp is
-    # acceleration / expected_hz; max_hz == expected_hz caps nonzero admission
-    # in ControlStreamPlugin._step() so higher-rate bursts cannot exceed the
-    # configured acceleration ceiling.
+    # Admit at MAX_HZ (20 Hz, matching base_servo and the 20 Hz republish loop)
+    # so jittered 10 Hz Navi streams with 200 ms TTL do not ratchet into false
+    # command-expiry holds; divide acceleration by MAX_HZ so bursts at 20 Hz
+    # stay strictly within angular_acceleration_rad_s2.
     angular_step = positive_finite(
         config, "angular_acceleration_rad_s2", 1.0, "head_servo"
-    ) / hz
+    ) / MAX_HZ
     result = {
         "control_interface": "motus.control/1",
         "mode": "twist",
@@ -85,7 +85,7 @@ def descriptor(config: dict, head_config: dict) -> dict:
         },
         "groups": [{"name": "head", "offset": 0, "count": 6, "unit": "rad/s", "resource": "head"}],
         "rate": {
-            "max_hz": hz,
+            "max_hz": MAX_HZ,
             "expected_hz": hz,
             "watchdog_ms": WATCHDOG_MS,
             "max_obs_age_ms": MAX_OBS_AGE_MS,

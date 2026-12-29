@@ -99,9 +99,8 @@ class ControlStreamPlugin:
         self._lifecycle_lock = threading.RLock()
         self._raw = raw_descriptor
         self._descriptor = parse_descriptor(self._raw)
-        # Preserve each card's declared max_hz as the admission ceiling: base_servo
-        # keeps its shipped 20 Hz cadence unchanged, while head_servo sets
-        # max_hz == expected_hz (10 Hz) so its acceleration ramp stays bounded.
+        # Preserve each card's declared max_hz (20 Hz) as the admission ceiling
+        # so jittered 10 Hz streams with 200 ms TTL are admitted immediately.
         self._admission_hz = float(self._raw["rate"]["max_hz"])
         self._dry_run = False
         self._ctx = mp.get_context("spawn")
