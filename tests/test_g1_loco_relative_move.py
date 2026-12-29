@@ -379,8 +379,16 @@ class _RecordingServo:
     def __init__(self, refuse=False):
         self.calls = []
         self.refuse = refuse
+        self.handoffs = 0
+
+    def pause_for_handoff(self):
+        self.handoffs += 1
+        return self._record('pause')
 
     def dispatch(self, action, args):
+        return self._record(action)
+
+    def _record(self, action):
         self.calls.append(action)
         if self.refuse:
             raise RuntimeError("servo refused")
@@ -411,6 +419,7 @@ class TestLocoServoArbitration(unittest.TestCase):
         self.addCleanup(card.cancel_and_stop)
         self.assertEqual(result.get('state'), 'moving', msg=result)
         self.assertEqual(servo.calls, ['pause'])
+        self.assertEqual(servo.handoffs, 1)
 
     def test_a_noop_or_refused_move_does_not_brake_the_stream(self):
         servo = _RecordingServo()
@@ -427,6 +436,7 @@ class TestLocoServoArbitration(unittest.TestCase):
         result = card.dispatch('move', {'x': .5})
         self.assertIn('servo refused', result.get('error', ''), msg=result)
         self.assertEqual(servo.calls, ['pause'])
+        self.assertEqual(servo.handoffs, 1)
         self.assertIsNone(card.active)
         self.assertEqual(backend.calls, [])
 
