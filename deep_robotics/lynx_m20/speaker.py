@@ -50,19 +50,16 @@ class HikvisionSpeakerPlugin(AudioActions):
         return result
 
     def dispatch(self, action, args):
-        if self.config_error:
-            return {"state": "error", "error": self.config_error}
-        # Also enforce opt-in for direct callers outside the driver factory.
-        if action in ("get_volume", "set_volume") and self.cfg.get("enabled") is not True:
+        if self.config_error or action not in ("get_volume", "set_volume"):
+            return super().dispatch(action, args)
+        if self.cfg.get("enabled") is not True:
             return {"state": "error", "error": "speaker is disabled"}
         if action == "get_volume":
-            return {"volume": self.audio.get_volume()}
-        if action == "set_volume":
-            try:
-                return {"state": "set", "volume": self.audio.set_volume(args.get("volume"))}
-            except ValueError as exc:
-                return {"state": "error", "error": str(exc)}
-        return super().dispatch(action, args)
+            return {"state": "ready", "volume": self.audio.get_volume()}
+        try:
+            return {"state": "ready", "volume": self.audio.set_volume(args.get("volume"))}
+        except ValueError as exc:
+            return {"state": "error", "error": str(exc)}
 
     def _bridge_drops(self):
         count = getattr(self.nodes.core, "audio_in_dropped", None)

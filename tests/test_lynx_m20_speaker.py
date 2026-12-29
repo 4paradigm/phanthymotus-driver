@@ -214,8 +214,8 @@ class AudioFlowTests(unittest.TestCase):
             return encoded
 
         try:
-            self.assertEqual({"volume": 100}, card.dispatch("get_volume", {}))
-            self.assertEqual({"state": "set", "volume": 20}, card.dispatch("set_volume", {"volume": 20}))
+            self.assertEqual({"state": "ready", "volume": 100}, card.dispatch("get_volume", {}))
+            self.assertEqual({"state": "ready", "volume": 20}, card.dispatch("set_volume", {"volume": 20}))
             self.assertEqual(0, transport.opens)
             for invalid in (None, True, "50", -1, 101, 50.5):
                 self.assertEqual("error", card.dispatch("set_volume", {"volume": invalid})["state"])
@@ -243,7 +243,7 @@ class AudioFlowTests(unittest.TestCase):
             self.assertEqual(0, transport.closes)
         finally:
             card.stop()
-        self.assertEqual({"volume": 0}, card.dispatch("get_volume", {}))
+        self.assertEqual({"state": "ready", "volume": 0}, card.dispatch("get_volume", {}))
 
     def test_first_tts_burst_arriving_inside_subscription_setup_is_preserved(self):
         import threading

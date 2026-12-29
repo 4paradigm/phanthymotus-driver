@@ -151,7 +151,8 @@ class AudioActions:
 
     def dispatch(self, action, args):
         if self.config_error:
-            return {"state": "error", "error": self.config_error}
+            # This card cannot have acquired a stream. Keep info diagnostic.
+            return {"state": "idle"} if action == "stop" else {"state": "error", "error": self.config_error}
         with self._start_intent_lock:
             if action in ("info", self.PREFIX) or (action == "stop" and "stop" in self._pending):
                 result = self._info()

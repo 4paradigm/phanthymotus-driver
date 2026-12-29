@@ -124,6 +124,7 @@ class AudioConfigurationTests(unittest.TestCase):
                 with patch("deep_robotics.lynx_m20.hikvision_audio.HikvisionTransport",
                            side_effect=ImportError("private")):
                     unavailable, = register()
+                    self.assertEqual({"state": "idle"}, unavailable.dispatch("stop", {}))
                     result = unavailable.dispatch("info", {})
                     self.assertEqual("error", result["state"])
                     self.assertNotIn("private", str(result))

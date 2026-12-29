@@ -153,6 +153,8 @@ class DeploymentTests(unittest.TestCase):
             with patch.object(bridge._stop, "is_set", side_effect=[False]*3 + [True]), \
                     patch("deep_robotics.lynx_m20.domain_bridge.time.monotonic", return_value=10):
                 bridge._receive_audio()
+            with patch.object(bridge._audio_in, "get", side_effect=EOFError):
+                bridge._receive_audio()
         self.assertEqual([b"current"], accepted)
         self.assertEqual(2, bridge.audio_in_dropped())
         self.assertTrue(bridge.destroy_subscription(lane))

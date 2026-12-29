@@ -1,9 +1,7 @@
 """Opt-in HIKMICRO speaker transport and playback lifecycle.
 
-The Driver owns one instance per configured device/channel. No network access
-occurs at construction. PCM is the existing Core mono 16 kHz S16_LE contract.
+One session per device/channel. Construction does no I/O.
 """
-from __future__ import annotations
 
 import queue
 import ipaddress
@@ -14,8 +12,10 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
+import requests
 from requests import exceptions as http_errors
 from requests.adapters import HTTPAdapter
+from urllib3.util import Timeout
 
 from deep_robotics.lynx_m20.audio_common import AudioConfigError, AudioDeviceError, public_error, FRAME_BYTES, WIRE_BYTES, pcm_to_ulaw
 from deep_robotics.lynx_m20.hikvision_client import credentials_from_config
@@ -69,6 +69,8 @@ class DeviceTLSAdapter(HTTPAdapter):
 MAX_QUEUE_FRAMES = 40
 MAX_QUEUE_AGE = MAX_QUEUE_FRAMES * 0.02  # One queue of 20 ms frames.
 CHANNEL = "/ISAPI/System/TwoWayAudio/channels/1"
+CONTROL_TIMEOUT = Timeout(total=2, connect=1, read=1.5)
+STREAM_TIMEOUT = (1, 2)  # Do not count stream duration against the final response.
 
 
 class AudioStreamEnded(AudioDeviceError):
@@ -94,8 +96,6 @@ class HikvisionTransport:
         self.cleanup_failures = []
 
     def _session(self):
-        import requests
-        from requests.auth import HTTPDigestAuth
         if not isinstance(self.config.get("credential_file", ""), str):
             raise AudioConfigError("invalid HIKMICRO credential file path")
         try:
@@ -106,20 +106,19 @@ class HikvisionTransport:
         host = self.config["host"]  # validated by tls_settings above
         session = requests.Session()
         session.trust_env = False
-        session.auth = HTTPDigestAuth(*values)
+        session.auth = requests.auth.HTTPDigestAuth(*values)
         session.verify = ca_file
         session.mount(f"https://{host}/", DeviceTLSAdapter(name))
         return session
 
-    def _request(self, session, method, path, *, timeout=(2, 3), **kwargs):
+    def _request(self, session, method, path, *, timeout=STREAM_TIMEOUT, **kwargs):
         return session.request(method, self.base + path, timeout=timeout,
                                allow_redirects=False, **kwargs)
 
     def _xml(self, method, path, data=None):
         headers = {"Content-Type": "application/xml"} if data is not None else {}
-        # Shorter local control budget leaves time to restore and read back.
         with self._request(self.control, method, path, data=data, headers=headers,
-                           timeout=(1, 1.5), stream=True) as response:
+                           timeout=CONTROL_TIMEOUT, stream=True) as response:
             if response.status_code != 200:
                 raise AudioDeviceError("ISAPI HTTP " + str(response.status_code))
             raw = response.raw.read(65537, decode_content=True)
@@ -238,12 +237,14 @@ class HikvisionTransport:
             print("[m20-audio] channel 1 released, original profile verified", flush=True)
 
     def transmit(self, stop, frame):
-        import requests
         with self._session() as session:
             # Obtain a Digest challenge before streaming the non-replayable body.
-            with self._request(session, "GET", CHANNEL) as response:
+            with self._request(session, "GET", CHANNEL, timeout=CONTROL_TIMEOUT) as response:
                 if response.status_code != 200:
                     raise AudioDeviceError("audio output authentication rejected")
+            if stop.is_set():
+                return "cancelled_before_upload"
+
             def frames():
                 deadline = time.monotonic()
                 while not stop.is_set():
@@ -260,7 +261,7 @@ class HikvisionTransport:
             # become audible. Recheck the wire before upgrading Requests/urllib3.
             prepared.headers.pop("Transfer-Encoding", None)
             try:
-                with session.send(prepared, timeout=(2, 3), allow_redirects=False, stream=True) as response:
+                with session.send(prepared, timeout=STREAM_TIMEOUT, allow_redirects=False, stream=True) as response:
                     if response.status_code != 200:
                         raise AudioDeviceError("audio output HTTP " + str(response.status_code))
                     if not stop.is_set():
@@ -489,9 +490,8 @@ class AudioSession:
                 with self._lock:
                     self._stats["state"] = "error" if self._cleanup_error else "idle"
                 return self.info()
-        # Join includes close, restore and readback inside the worker. Estimate
-        # 3 s stream I/O + 3 * 2 (Digest) * (1 + 1.5 s) = 18 s of the 30 s
-        # grace period. Socket inactivity timeouts are not wall-clock bounds.
+        # Stream exit, close, restore and readback with Digest: 2 * (3 + 3 * 2) = 18 s.
+        # This only estimates socket inactivity, not a wall-clock bound.
         item[0].join(20)
         with self._lock:
             if item[0].is_alive():

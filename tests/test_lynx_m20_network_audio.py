@@ -317,9 +317,12 @@ class TransportTests(unittest.TestCase):
         transport.control.request.side_effect = TimeoutError
         with self.assertRaises(TimeoutError):
             transport._xml("PUT", CHANNEL + "/close", b"")
-        connect, read = transport.control.request.call_args.kwargs["timeout"]
-        # One Digest challenge per control call and a pending stream read.
-        self.assertLess(3 * 2 * (connect + read) + 3, 20)
+        control = transport.control.request.call_args.kwargs["timeout"]
+        with self.assertRaises(TimeoutError):
+            transport._request(transport.control, "GET", CHANNEL + "/audioData", stream=True)
+        stream = transport.control.request.call_args.kwargs["timeout"]
+        # Include connection setup, a Digest retry and all three cleanup requests.
+        self.assertLess(2 * (sum(stream) + 3 * control.total), 20)
 
     def test_secret_and_xml_errors_reject_without_disclosing_content(self):
         import io
@@ -376,7 +379,9 @@ class TransportTests(unittest.TestCase):
                 sent+=1
                 if sent>=3:stop.set()
                 return bytes([sent])*160
-            self.assertEqual("http_200",t.transmit(stop,frame))
+            # urllib3 checks the read timeout after the complete upload.
+            with unittest.mock.patch("urllib3.util.Timeout.get_connect_duration", return_value=60):
+                self.assertEqual("http_200",t.transmit(stop,frame))
             self.assertEqual((None,"0"),received[0])
             self.assertEqual(bytes([1])*160+bytes([2])*160+bytes([3])*160,received[1])
         finally:
@@ -436,6 +441,12 @@ class TransportTests(unittest.TestCase):
             self.assertEqual([],list(it))
             raise requests.ConnectionError()
         session.send=Mock(side_effect=send)
+        # Cancellation during Digest setup must not start a second request.
+        prime.__exit__.side_effect = lambda *args: stop.set()
+        t.transmit(stop, Mock())
+        prime.__exit__.side_effect = None
+        session.send.assert_not_called()
+        stop.clear()
         self.assertEqual("no_final_response_on_requested_stop",t.transmit(stop,lambda:bytes([255])*160))
         stop.clear()
         session.send.side_effect=requests.ConnectionError()

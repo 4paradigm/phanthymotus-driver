@@ -162,7 +162,7 @@ class CoreBridge:
                 token, queued_at, encoded = self._audio_in.get(timeout=.1)
             except Empty:
                 continue
-            except (OSError, ValueError):
+            except (EOFError, OSError, ValueError):
                 return
             with self._sub_lock:
                 item = self._subscription
