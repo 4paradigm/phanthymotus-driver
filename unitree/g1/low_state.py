@@ -36,6 +36,11 @@ class LowStateSource:
             from cyclonedds.internal import InvalidSample
             from sdk_adapter import FeedbackSubscriber
             from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_
+            # Run schema checks before DDS can deliver a real measurement.
+            # Older SDKs have only their normal generated decoder.
+            prepare = getattr(LowState_, 'prepare_decoder', None)
+            if callable(prepare):
+                prepare()
             sub = FeedbackSubscriber('rt/lowstate', LowState_)
             with self._lock:
                 self._active = True

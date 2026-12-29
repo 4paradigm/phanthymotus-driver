@@ -223,3 +223,45 @@ def test_arm_feedback_epoch_includes_shared_source_gaps():
     epoch = arm.feedback_epoch
     source.gaps += 1
     assert arm.feedback_epoch == epoch + 1
+
+
+def test_decoder_preparation_precedes_subscription_and_never_seeds_feedback(channels, monkeypatch):
+    opened, _ = channels
+    prepared = []
+    class State:
+        @staticmethod
+        def prepare_decoder():
+            prepared.append(len(opened))
+    monkeypatch.setattr(sys.modules['unitree_sdk2py.idl.unitree_hg.msg.dds_'], 'LowState_', State)
+    source = LowStateSource()
+    for n in range(2):
+        try:
+            source.start()
+            source.start()
+            assert prepared == list(range(n+1))
+            assert source.snapshot() is None
+            opened[n].messages.put(message(1234+n))
+            deadline = time.monotonic()+1
+            while source.snapshot() is None and time.monotonic() < deadline:
+                time.sleep(.001)
+            assert source.snapshot().source_tick == 1234+n
+        finally:
+            source.stop()
+        assert source.snapshot() is None
+        assert opened[n].closed == 1
+
+
+def test_decoder_start_failure_never_opens_a_reader(channels, monkeypatch):
+    opened, _ = channels
+    class State:
+        @staticmethod
+        def prepare_decoder():
+            raise ImportError('decoder dependency')
+    monkeypatch.setattr(sys.modules['unitree_sdk2py.idl.unitree_hg.msg.dds_'], 'LowState_', State)
+    source = LowStateSource()
+    try:
+        with pytest.raises(ImportError, match='decoder dependency'):
+            source.start()
+        assert not opened and not source._active and source.snapshot() is None
+    finally:
+        source.stop()

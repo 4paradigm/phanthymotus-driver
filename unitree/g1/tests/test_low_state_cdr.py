@@ -80,3 +80,15 @@ def test_header_and_explicit_version_conflict_is_preserved():
     packet = wire._HEADER + bytes(wire._SIZE - 4)
     with pytest.raises(Exception, match="header"):
         cls.deserialize(packet, use_version_2=True)
+
+
+def test_decoder_probes_finish_before_first_measurement():
+    cls, wire = _types()
+    wire._compatible.cache_clear()
+    cls.prepare_decoder()
+    prepared = wire._compatible.cache_info()
+    assert prepared.misses == 1 and prepared.currsize == 1
+    packet = wire._HEADER + bytes(wire._SIZE - 4)
+    assert cls.deserialize(packet) == cls.__idl__.deserialize(packet)
+    after = wire._compatible.cache_info()
+    assert after.misses == 1 and after.hits == prepared.hits + 1
