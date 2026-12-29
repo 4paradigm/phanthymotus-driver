@@ -78,7 +78,7 @@ class ArmGestureTests(unittest.TestCase):
         for value, target in zip(actual, expected):
             self.assertAlmostEqual(value, target)
 
-    def follow(self, action, start, **params):
+    def follow(self, action, start, *, timeout=12, **params):
         """Echo degree commands as fresh v63 joint samples through the ROS subscriber."""
         self.measured(start)
         aid = self.start(action, speed=.8, **params)
@@ -101,7 +101,7 @@ class ArmGestureTests(unittest.TestCase):
             self.measured(target)
             return False
 
-        self.assertTrue(fixtures.wait_until(echo, timeout=12), self.call('info'))
+        self.assertTrue(fixtures.wait_until(echo, timeout=timeout), self.call('info'))
         result = self.assert_terminal(aid, 'completed')
         self.assertEqual(result['completion_basis'], 'measured_arm_waypoints')
         self.assertEqual(result['holding_target'], action == 'arms_out')
@@ -209,6 +209,26 @@ class ArmGestureTests(unittest.TestCase):
         self.assertTrue(all(max(abs(a-b) for a, b in zip(q[:7], start[:7])) < 1e-9 for q in targets))
         self.assertLess(min(q[10] for q in targets), -1.5)
         self.assert_pose(targets[-1], start)
+
+    def test_welcome_stream_moves_the_forearm_and_keeps_wrist_fixed(self):
+        targets = self.follow('welcome', START, side='right', cycles=1, timeout=20)
+        waving = [q for q in targets if abs(q[7]+math.pi/2) < 1e-9
+                  and abs(q[8]+math.pi/2) < 1e-9]
+        self.assertGreater(len(waving), 3)
+        self.assertLess(min(q[10] for q in waving), math.radians(-107.9))
+        self.assertGreater(max(q[10] for q in waving), math.radians(-78.1))
+        for q in waving:
+            self.assertTrue(all(abs(a-b) < 1e-9 for a, b in zip(q[:7], START[:7])))
+            self.assertEqual(q[9], 0.)
+            self.assertEqual(q[11:14], [0., 0., 0.])
+        self.assert_pose(targets[-1], START)
+
+    def test_salute_stream_reaches_level_upper_arm_pose_and_returns(self):
+        targets = self.follow('salute', START, salute_side='left', timeout=20)
+        self.assertTrue(any(abs(q[0]+math.pi/2) < 1e-9 and abs(q[1]-math.pi/2) < 1e-9
+                            and abs(q[3]-math.radians(-138)) < 1e-9 for q in targets))
+        self.assertTrue(all(max(abs(a-b) for a, b in zip(q[7:], START[7:])) < 1e-9 for q in targets))
+        self.assert_pose(targets[-1], START)
 
     def test_arms_out_holds_selected_arm_instead_of_returning(self):
         start = [0., .14, 0., -.78, 0., 0., 0.] + START[7:]

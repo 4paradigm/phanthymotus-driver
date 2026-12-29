@@ -74,18 +74,18 @@ class HeadGestureTests(unittest.TestCase):
             send(target)
 
         with patch.object(self.bundle, 'head_position', side_effect=observe):
-            self.follow_motion('scan', cycles=1, scan_amplitude_deg=5, scan_hold_s=.2,
+            self.follow_motion('scan', cycles=1, scan_amplitude_deg=20, scan_hold_s=.2,
                                instance_id='card', _trace_id='trace', _tool_name='head_gesture')
         yaws = [yaw for _, yaw in sent]
-        self.assertLess(yaws.index(5.), yaws.index(-5.))
-        for peak in (5., -5.):
+        self.assertLess(yaws.index(20.), yaws.index(-20.))
+        for peak in (20., -20.):
             i = yaws.index(peak)
             self.assertGreaterEqual(sent[i+1][0] - sent[i][0], .2)
 
     def test_nod_uses_downward_raw_pitch_and_returns_to_center(self):
-        positions = self.follow_motion('nod', cycles=1, speed='high', nod_amplitude_deg=5)
-        self.assertTrue(all(yaw == 0 and 0 <= pitch <= 5 for yaw, pitch in positions))
-        self.assertAlmostEqual(max(pitch for _, pitch in positions), 5.)
+        positions = self.follow_motion('nod', cycles=1, speed='high', nod_amplitude_deg=25)
+        self.assertTrue(all(yaw == 0 and 0 <= pitch <= 25 for yaw, pitch in positions))
+        self.assertAlmostEqual(max(pitch for _, pitch in positions), 25.)
 
     def test_reset_interpolates_both_axes_from_feedback(self):
         positions = self.follow_motion('reset', start=(2., -1.))
@@ -242,6 +242,9 @@ class HeadGestureTests(unittest.TestCase):
         self.assertEqual(schema['x-hooks']['on_interrupt_all']['action'], 'stop_move')
         self.assertEqual(schema['x-completion']['actions'], ['nod', 'shake', 'scan', 'reset'])
         self.assertEqual(fields['speed']['enum'], ['low', 'medium', 'high'])
+        for action, maximum in [('nod', 25), ('shake', 20), ('scan', 20)]:
+            field = fields[action + '_amplitude_deg']
+            self.assertEqual((field['minimum'], field['default'], field['maximum']), (5, 20, maximum))
         self.assertEqual([option['const'] for option in fields['action']['oneOf']], fields['action']['enum'])
         for name, spec in schema['x-action-params'].items():
             expected = {'nod': ['cycles', 'nod_amplitude_deg', 'speed'],
@@ -270,7 +273,8 @@ class HeadGestureTests(unittest.TestCase):
     def test_bad_parameters_and_unsafe_start_rejected_before_resume(self):
         self.ros.emit('/enable_control_state', False)
         for action, args in [('nod', {'cycles': True}), ('nod', {'cycles': 0}), ('shake', {'cycles': 4}),
-                             ('nod', {'nod_amplitude_deg': 21}), ('shake', {'shake_amplitude_deg': 4}),
+                             ('nod', {'nod_amplitude_deg': 26}), ('shake', {'shake_amplitude_deg': 4}),
+                             ('shake', {'shake_amplitude_deg': 21}), ('scan', {'scan_amplitude_deg': 21}),
                              ('scan', {'scan_amplitude_deg': float('nan')}), ('nod', {'speed': 'fast'}),
                              ('scan', {'scan_hold_s': 1.1}), ('nod', {'yaw': 30})]:
             with self.subTest(action=action, args=args):
@@ -371,16 +375,26 @@ class HeadGestureTests(unittest.TestCase):
 class PlannerTests(unittest.TestCase):
     def test_default_cycles_amplitudes_speed_and_scan_holds(self):
         home = ((0., 0.), 0.)
-        self.assertEqual(gestures.plan('nod', {}), ('high', [((0., 12), 0.), home] * 2))
-        self.assertEqual(gestures.plan('shake', {}), ('high', [((15, 0.), 0.), ((-15, 0.), 0.)] * 2 + [home]))
-        self.assertEqual(gestures.plan('scan', {}), ('high', [((15, 0.), .8), ((-15, 0.), .8)] * 2 + [home]))
+        self.assertEqual(gestures.plan('nod', {}), ('high', [((0., 20), 0.), home] * 2))
+        self.assertEqual(gestures.plan('shake', {}), ('high', [((20, 0.), 0.), ((-20, 0.), 0.)] * 2 + [home]))
+        self.assertEqual(gestures.plan('scan', {}), ('high', [((20, 0.), .8), ((-20, 0.), .8)] * 2 + [home]))
         self.assertEqual(gestures.plan('reset', {'speed': 'high'}), ('low', [home]))
+
+    def test_planner_never_clamps_out_of_range_amplitudes(self):
+        for action, maximum in [('nod', 25), ('shake', 20), ('scan', 20)]:
+            field = action + '_amplitude_deg'
+            with self.subTest(action=action):
+                _, points = gestures.plan(action, {field: maximum})
+                self.assertEqual(gestures.distance(points[0][0], gestures.HOME), maximum)
+                for invalid in (4.99, maximum + .01):
+                    with self.assertRaisesRegex(ValueError, field):
+                        gestures.plan(action, {field: invalid})
 
     def test_extreme_poses_obey_speed_limits_and_fit_acp_budget(self):
         for tier, speed in gestures.SPEEDS.items():
             for action in gestures.MOTIONS:
-                selected, path = gestures.plan(action, dict(speed=tier, cycles=3,
-                                                            nod_amplitude_deg=20, scan_hold_s=1.))
+                selected, path = gestures.plan(action, dict(speed=tier, cycles=3, nod_amplitude_deg=25,
+                    shake_amplitude_deg=20, scan_amplitude_deg=20, scan_hold_s=1.))
                 previous = (-30., 25.)
                 elapsed = 0.
                 for target, hold in [(gestures.HOME, 0.)] + path:

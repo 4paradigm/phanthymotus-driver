@@ -21,12 +21,15 @@ JOINT_NAMES = tuple(ARM_NAMES['left']) + tuple(ARM_NAMES['right'])
 # Left-arm angles in the checked-in v63 geometry. Positive shoulder roll
 # abducts the left arm, negative shoulder pitch raises it forward, and negative
 # elbow pitch flexes it. Right-arm rotations follow the reflected axis vectors.
-# The salute target was solved against this URDF at base-frame [0.35, 0.30,
-# 1.45] m with the zero-body reference pose, then checked with forward().
+# At the zero-body reference pose these shoulder angles put the upper arm
+# nearly horizontal. Folding the salute elbow brings the end link beside the
+# head; this is an FK design, not a hand/head collision clearance guarantee.
+# The welcome elbow sweeps the forearm laterally in the torso frame. Only it moves
+# during waving, keeping all shoulder and wrist angles fixed.
 _LEFT_DEG = {
     'prepare': (0., 8., 0., -45., 0., 0., 0.),
-    'salute': (-45.129, 32.654, 10.812, -134.336, 23.748, -3.468, 9.117),
-    'welcome': (-15., 65., 0., -90., 0., 0., 0.),
+    'salute': (-90., 90., 0., -138., 0., 0., 0.),
+    'welcome': (-90., 90., 0., -93., 0., 0., 0.),
     'raise': (-120., 10., 0., -20., 0., 0., 0.),
     'shake_hands': (-35., 10., 0., -55., 0., 0., 0.),
     'high_five': (-45., 15., 0., -90., 0., 0., 0.),
@@ -140,10 +143,8 @@ def _effective_bounds(bounds, model, reference):
     return result
 
 
-def _left_pose(name, *, wrist=None, elbow=None):
+def _left_pose(name, *, elbow=None):
     q = list(_LEFT_DEG[name])
-    if wrist is not None:
-        q[5] = wrist
     if elbow is not None:
         q[3] = elbow
     return [math.radians(value) for value in q]
@@ -183,8 +184,8 @@ def plan(action, args, *, snapshot, bounds):
         waypoint(action, _left_pose(action), hold=.5)
         if action == 'welcome':
             for cycle in range(cycles):
-                for index, wrist in enumerate((-15., 15.)):
-                    waypoint(f'wave_{cycle+1}_{index+1}', _left_pose(action, wrist=wrist))
+                for index, elbow in enumerate((-78., -108.)):
+                    waypoint(f'wave_{cycle+1}_{index+1}', _left_pose(action, elbow=elbow))
             waypoint('wave_center', _left_pose(action))
         elif action == 'shake_hands':
             for cycle in range(cycles):

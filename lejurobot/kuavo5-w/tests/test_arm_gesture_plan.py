@@ -90,14 +90,55 @@ class ArmGesturePlanTests(unittest.TestCase):
             target[action] = waypoint['eef_base']['left']
         self.assertGreater(target['raise'][2] - shoulder[2], .45)
         self.assertGreater(target['salute'][2] - shoulder[2], .24)
-        self.assertLess(abs(target['salute'][0] - .35), .003)
-        self.assertLess(abs(target['salute'][1] - .30), .003)
+        self.assertLess(abs(target['salute'][0] - shoulder[0]), .01)
+        self.assertLess(target['salute'][1], shoulder[1])
         self.assertGreater(target['high_five'][0] - shoulder[0], .5)
         self.assertGreater(target['high_five'][2] - shoulder[2], .1)
         self.assertGreater(target['shake_hands'][0] - shoulder[0], .5)
         self.assertLess(target['shake_hands'][2], shoulder[2])
         self.assertGreater(target['arms_out'][1] - shoulder[1], .65)
         self.assertLess(abs(target['arms_out'][2] - shoulder[2]), .01)
+
+    def test_welcome_moves_forearm_laterally_with_shoulders_and_wrists_fixed(self):
+        for side, offset in (('left', 0), ('right', 7)):
+            result = self.run_plan('welcome', side=side, cycles=3)
+            waving = [p for p in result['waypoints'] if p['label'].startswith('wave_')]
+            self.assertEqual(len(waving), 7)  # Two endpoints per cycle, then centre.
+            fixed = result['waypoints'][1]['positions_rad'][offset:offset+7]
+            for point in waving:
+                q = point['positions_rad'][offset:offset+7]
+                for index in (0, 1, 2, 4, 5, 6):
+                    self.assertEqual(q[index], fixed[index])
+            # Sample the whole elbow arc, rather than just its endpoint chord.
+            a = waving[0]['positions_rad'][offset:offset+7]
+            b = waving[1]['positions_rad'][offset:offset+7]
+            positions = []
+            for step in range(101):
+                q = [x+(y-x)*step/100 for x, y in zip(a, b)]
+                positions.append(self.model.forward(side, q)[0][:3])
+            spans = [max(p[i] for p in positions)-min(p[i] for p in positions) for i in range(3)]
+            self.assertLess(spans[0], .005)
+            self.assertGreater(spans[1], .20)
+            self.assertLess(spans[2], .02)
+
+    def test_salute_has_level_upper_arm_and_returns_hand_toward_head_side(self):
+        for side, offset, sign in (('left', 0, 1), ('right', 7, -1)):
+            result = self.run_plan('salute', salute_side=side)
+            target = next(p for p in result['waypoints'] if p['label'] == 'salute')
+            pose, points = self.model.forward(side, target['positions_rad'][offset:offset+7])
+            shoulder, elbow = points[0], points[3]
+            upper = [x-y for x, y in zip(elbow, shoulder)]
+            self.assertLess(abs(upper[2]), .025)
+            self.assertGreater(sign*upper[1], .28)
+            self.assertLess(abs(upper[0]), .01)
+            self.assertLess(sign*pose[1], .25)
+            self.assertGreater(sign*pose[1], .20)
+            self.assertLess(abs(pose[0]-shoulder[0]), .01)
+            self.assertGreater(pose[2]-shoulder[2], .30)
+            # End-link distance to the neutral head yaw pivot still remains
+            # positive. This checks the silhouette, not complete collisions.
+            head_pivot = (.11075, 0., 1.40836)
+            self.assertGreater(math.dist(pose[:3], head_pivot), .23)
 
     def test_unselected_arm_holds_measured_angles_and_normal_gestures_return_to_start(self):
         self.snapshot['q'][4:18] = [.1, .15, -.1, -.4, .1, .05, 0.,

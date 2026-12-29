@@ -36,8 +36,8 @@ plugins:
 
 | 动作 | 手臂选择 | 动作效果 |
 | --- | --- | --- |
-| `salute` 敬礼 | `salute_side` 选左臂或右臂 | 单臂敬礼后回到起始姿态 |
-| `welcome` 挥手迎宾 | `side` | 挥手 `cycles` 次后回到起始姿态 |
+| `salute` 敬礼 | `salute_side` 选左臂或右臂 | 大臂接近水平，屈肘把手收向头侧，然后回到起始姿态 |
+| `welcome` 挥手迎宾 | `side` | 肩和腕保持固定，由肘部带动小臂左右摆动 `cycles` 次，然后回到起始姿态 |
 | `raise` 举手 | `side` | 举手后回到起始姿态 |
 | `shake_hands` 握手 | `side` | 向前伸臂，在空中模拟握手 `cycles` 次后回到起始姿态 |
 | `high_five` 击掌 | `side` | 在空中做击掌姿势后回到起始姿态 |
@@ -65,10 +65,12 @@ Dockerfile 复制新增的 `arm_gesture.py`，替换原先基于资产目录的 
 
 | 动作 | 参数与效果 |
 | --- | --- |
-| 点头 `nod` | `nod_amplitude_deg` 向下 5–20°，默认 12°，每次点头后回正 |
-| 摇头 `shake` | `shake_amplitude_deg` 单侧 5–15°，默认 15°，左右交替后回正 |
-| 左右扫视 `scan` | `scan_amplitude_deg` 单侧 5–15°，默认 15°。每侧到位后停留 `scan_hold_s` 秒，范围 0.2–1，默认 0.8 |
+| 点头 `nod` | `nod_amplitude_deg` 向下 5–25°，默认 20°，每次点头后回正 |
+| 摇头 `shake` | `shake_amplitude_deg` 单侧 5–20°，默认 20°，左右交替后回正 |
+| 左右扫视 `scan` | `scan_amplitude_deg` 单侧 5–20°，默认 20°。每侧到位后停留 `scan_hold_s` 秒，范围 0.2–1，默认 0.8 |
 | 低速归中 `reset` | 固定低速回到偏航、俯仰均为 0° 的位置 |
+
+默认幅度仅用于未传对应参数的请求。已有画布若保存了旧的 12° 或 15°，升级后仍按保存值执行，需在卡面改为 20° 或重置参数。
 
 `speed` 选 `low`、`medium`、`high`（默认），分别限制目标角速度峰值为 6、12、20°/s。按 20 Hz 余弦插值，偏航限制 ±30°、俯仰 ±25°。卡面俯仰正值向上，控制器正值向下。首验可用 `{"action":"nod","cycles":1,"nod_amplitude_deg":5,"speed":"low"}`。
 

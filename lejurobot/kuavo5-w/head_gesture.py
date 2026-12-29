@@ -19,8 +19,9 @@ RESIDUAL_LIMIT_DEG = 5.
 # acceptance regions disjoint. 0.4 is a software choice, not a measured ratio.
 RELATIVE_ERROR_FRACTION = .4
 MAX_TRACKING_DEG = 8.
-# Longest path: centre from 30 deg, then three 15 deg scans at 6 deg/s.
-# Cosine easing takes <=56 s, plus 6 s of holds and 8 x 2.5 s of settling.
+# Longest path: centre from 30 deg, then three +/-20 deg scans (270 deg total).
+# At 6 deg/s, cosine easing takes 270*pi/12 = 70.7 s, or 70.9 s after
+# rounding each segment to 20 Hz. Holds (6 s) and 8 x 2.5 s settling make 96.9 s.
 # Leave room inside the driver's 125 s ACP timeout for scheduling and delivery.
 RUN_TIMEOUT = 105.
 ACTIONS = {
@@ -43,9 +44,9 @@ def _range(title, minimum, maximum, default, kind='number'):
 
 FIELDS = {
     'cycles': _range('次数', 1, 3, 2, 'integer'),
-    'nod_amplitude_deg': _range('向下点头幅度（°）', 5, 20, 12),
-    'shake_amplitude_deg': _range('单侧摇头幅度（°）', 5, 15, 15),
-    'scan_amplitude_deg': _range('单侧扫视幅度（°）', 5, 15, 15),
+    'nod_amplitude_deg': _range('向下点头幅度（°）', 5, 25, 20),
+    'shake_amplitude_deg': _range('单侧摇头幅度（°）', 5, 20, 20),
+    'scan_amplitude_deg': _range('单侧扫视幅度（°）', 5, 20, 20),
     'scan_hold_s': _range('每侧停留时间（秒）', .2, 1., .8),
     'speed': {'type': 'string', 'title': '速度', 'enum': list(SPEEDS), 'default': 'high',
               'oneOf': [{'const': name, 'title': f'{label}（{speed:g}°/s）'}
