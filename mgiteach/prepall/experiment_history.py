@@ -1,27 +1,27 @@
 """Named local history records. The sole ISW request is a history lookup."""
 from __future__ import annotations
 
+import hashlib
+import http.client
 import json
 import os
 import sqlite3
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request
 from uuid import uuid4
 
 from common.vendor_runtime import tool
 
-FIELDS = ["started", "ended", "result", "note"]
+NO_ERROR = "未报告异常"
 # Agent Core submits hidden fields too. Only consume the selected action's parameters.
 ACTIONS = {
-    "list": (["q", "page"], [], "List local records, newest first"),
-    "create": (["name", *FIELDS], ["name"], "Create a uniquely named local record"),
-    "update": (["name", "new_name", *FIELDS], ["name", "new_name"], "Save a new copy, retaining the original"),
+    "list": (["search", "from", "to"], [], "Sync automatically and list newest records first"),
     "delete": (["name", "confirm"], ["name", "confirm"], "Delete a local record by repeating its exact name"),
-    "check": (["name"], ["name"], "Review historical metadata only. Never run an experiment"),
-    "sync": (["from", "to"], ["from", "to"], "Import instrument history summaries for a date range"),
+    "reproduce": (["name"], ["name"], "Check metadata automatically. Replay blocked without a verified snapshot."),
 }
 
 
@@ -72,16 +72,40 @@ def fetch_records(client, start, end):
     query = urlencode(dict(id=0, year=start.year, StartTime=start.isoformat(), EndTime=end.isoformat()))
     req = Request(client.base_url + "/v1/ExperimentalDataApi/GetAllExperimentMain?" + query,
                   method="POST", data=b"")
-    with client.opener.open(req, timeout=client.timeout) as res:
-        raw = res.read(4194305)
+    try:
+        with client.opener.open(req, timeout=client.timeout) as res:
+            raw = res.read(4194305)
+    except HTTPError as exc:
+        raise ValueError(f"仪器查询失败（HTTP {exc.code}）") from None
+    except (OSError, http.client.HTTPException):
+        raise ValueError("无法连接仪器或读取超时，请检查 ISW 地址和网络") from None
     if len(raw) > 4194304:
         raise ValueError("响应超过 4 MiB，请缩短日期范围")
-    data = json.loads(raw)
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ValueError("仪器返回的历史数据格式无效") from None
     if not isinstance(data, dict) or not isinstance(data.get("ExperimentMainList"), list):
         raise ValueError("仪器未返回历史列表")
     if str(data.get("IsSuccess", data.get("isSuccess", True))).lower() not in ("true","1"):
         raise ValueError("仪器报告查询失败")
     return data["ExperimentMainList"]
+
+
+def source_id(url):
+    return hashlib.sha256(url.encode()).hexdigest()[:12] if url else "local"
+
+
+def error_summary(raw):
+    # Never persist free text, which can contain sample identifiers and stack traces.
+    error = raw.get("Errorinfo")
+    if not isinstance(error, str):
+        return ""
+    if not error.strip():
+        return NO_ERROR
+    if "do not support 96 channel operation" in error:
+        return "耗材不支持 96 通道操作"
+    return "仪器报告异常，原文已隐藏"
 
 
 class HistoryCard:
@@ -102,24 +126,17 @@ class HistoryCard:
     def get_tool(self):
         properties = {
             "action": {"type": "string", "enum": list(ACTIONS)},
-            "q": {"type": "string", "description": "Optional name or note filter"},
-            "page": {"type": "integer", "minimum": 1, "description": "10 records per page, default 1"},
+            "search": {"type": "string", "description": "Optional name, alias or note filter"},
             "name": {"type": "string", "description": "Exact unique record name"},
-            "new_name": {"type": "string", "description": "Required new name. The original is retained."},
-            "started": {"type": "string", "description": "YYYY-MM-DD HH:MM:SS"},
-            "ended": {"type": "string", "description": "YYYY-MM-DD HH:MM:SS"},
-            "result": {"type": "string", "enum": ["default", "unknown", "ok", "fail"],
-                       "description": "Default keeps the original result on update"},
-            "note": {"type": "string", "description": "Optional note"},
             "confirm": {"type": "string", "description": "Retype the exact name to delete locally"},
-            "from": {"type": "string", "description": "YYYY-MM-DD"},
-            "to": {"type": "string", "description": "YYYY-MM-DD"},
+            "from": {"type": "string", "description": "Optional YYYY-MM-DD"},
+            "to": {"type": "string", "description": "Optional YYYY-MM-DD"},
         }
         return tool(self.name, "processor", "Named experiment history (no hardware execution)", {
             "type": "object", "required": ["action"], "properties": properties,
             "x-action-params": {
                 action: {"params": params, "required": required, "description": desc,
-                         "readOnly": action in ("list", "check")}
+                         "readOnly": action in ("list", "reproduce")}
                 for action, (params, required, desc) in ACTIONS.items()
             },
         })
@@ -136,6 +153,8 @@ class HistoryCard:
         try:
             with db:
                 db.execute("BEGIN IMMEDIATE")
+                if "error_summary" not in {r["name"] for r in db.execute("PRAGMA table_info(history)")}:
+                    db.execute("ALTER TABLE history ADD COLUMN error_summary TEXT NOT NULL DEFAULT ''")
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='history_names'").fetchone():
                     # Old databases allowed duplicates and unnamed imports. Preserve every row.
                     seen = set()
@@ -160,76 +179,86 @@ class HistoryCard:
             return {"state": "idle" if self.stopped else "ready", "busy": False}
         if self.stopped or action not in ACTIONS:
             raise ValueError("历史卡已停止或操作不支持")
-        if action == "sync":
-            return self.sync(args)
+        if action == "list":
+            return self.list_rows(args)
         with closing(self.connect()) as db, db:
-            db.execute("BEGIN" if action in ("list", "check") else "BEGIN IMMEDIATE")
-            if action == "list":
-                return self.list_rows(db, args)
+            db.execute("BEGIN" if action in ("list", "reproduce") else "BEGIN IMMEDIATE")
             name = record_name(args.get("name"))
-            if action == "create":
-                return self.save(db, name, args, {})
             row = db.execute("SELECT * FROM history WHERE name=?", (name,)).fetchone()
             if not row:
                 raise ValueError("记录不存在，请用 list 核对名称")
-            if action == "update":
-                return self.save(db, record_name(args.get("new_name")), args, dict(row))
             if action == "delete":
                 if record_name(args.get("confirm", "")) != name:
                     raise ValueError("请在 confirm 再次输入完整名称以确认删除")
                 db.execute("DELETE FROM history WHERE name=?", (name,))
                 return {"deleted": name}
-            if action == "check":
+            if action == "reproduce":
                 missing = [label for k, label in (("started", "开始时间"), ("ended", "结束时间")) if not row[k]]
                 if row["result"] == "unknown":
                     missing.append("运行结果")
                 if row["ended"] and row["started"] > row["ended"]:
                     missing.append("起止时间顺序异常")
-                return {"name": name, "missing": missing, "executed": False, "snapshot_verified": False}
+                reason = "缺少可验证的原工程快照、耗材布局和运行参数，未启动仪器"
+                return {"name": name, "missing": missing, "executed": False, "snapshot_verified": False,
+                        "state": "blocked", "message": ("请核对" + "、".join(missing) + "。" if missing else "") + reason}
             raise ValueError("操作不支持")
 
-    @staticmethod
-    def save(db, name, args, previous):
-        if db.execute("SELECT 1 FROM history WHERE name=?", (name,)).fetchone():
-            raise ValueError("名称已存在，请使用新名称")
-        start, end = (stamp(clean(args.get(k, previous.get(k, "")), 32)) for k in ("started", "ended"))
-        result = args.get("result", "default")
-        if result == "default":
-            result = previous.get("result", "unknown")
-        if result not in ("ok", "fail", "unknown"):
-            raise ValueError("运行结果无效")
-        if start and end and end < start:
-            raise ValueError("结束时间不能早于开始时间")
-        note = clean(args.get("note", previous.get("note", "")), 2000)
-        db.execute("""INSERT INTO history(id,name,alias,started,ended,result,note)
-                      VALUES(?,?,?,?,?,?,?)""",
-                   (uuid4().hex, name, previous.get("alias", ""), start, end, result, note))
-        return {"saved": name}
+    def list_rows(self, args):
+        search = clean(args.get("search", ""), 200)
+        cursor = clean(args.get("cursor", ""), 32)
+        start = day(args["from"]) if args.get("from") else None
+        end = day(args["to"]) if args.get("to") else None
+        if start and end and start > end:
+            raise ValueError("开始日期不能晚于结束日期")
+        filters = ["instr(lower(name||' '||alias||' '||note),lower(?))>0"]
+        params = [search]
+        if start:
+            filters.append("started >= ?")
+            params.append(start.isoformat())
+        if end:
+            filters.append("started != '' AND substr(started,1,10) <= ?")
+            params.append(end.isoformat())
+        status = {}
+        if not cursor:
+            today = date.today()
+            last = end or max(today, start or today)
+            first = start or last - timedelta(days=min(6, last.toordinal() - 1))
+            try:
+                status = self.sync(first, last)
+            except ValueError as exc:
+                status = {"warning": f"{exc}。仅显示本地记录"}
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN")
+            where = " WHERE " + " AND ".join(filters)
+            total = db.execute("SELECT count(*) FROM history" + where, params).fetchone()[0]
+            if cursor:
+                anchor = db.execute("SELECT started,rowid FROM history WHERE id=?", (cursor,)).fetchone()
+                if not anchor:
+                    raise ValueError("记录已变更，请重新查询")
+                where += " AND (started,rowid) < (?,?)"
+                params.extend(anchor)
+            rows = db.execute("SELECT id,source,name,started,ended,result,alias,note,error_summary FROM history"
+                              + where + " ORDER BY started DESC,rowid DESC LIMIT 11", params).fetchall()
+            items = []
+            for row in rows[:10]:
+                item = {k: row[k] for k in row.keys() if k not in ("id", "source") and row[k]}
+                item["origin"] = source_id(row["source"])
+                items.append(item)
+            return {"total": total, "rows": items, "next_cursor": rows[9]["id"] if len(rows)>10 else "",
+                    **status}
 
-    @staticmethod
-    def list_rows(db, args):
-        q = clean(args.get("q", ""), 200)
-        where = " WHERE instr(lower(name||' '||alias||' '||note),lower(?))>0"
-        count = db.execute("SELECT count(*) FROM history"+where, (q,)).fetchone()[0]
-        page = max(1, min(int(args.get("page", 1)), (count+9)//10))
-        rows = db.execute("SELECT name,started,ended,result,alias,note FROM history"+where+
-                          " ORDER BY started DESC,rowid DESC LIMIT 10 OFFSET ?", (q, (page-1)*10))
-        return {"total": count, "page": page, "rows": [
-            {k: v for k, v in dict(row).items() if v} for row in rows]}
-
-    def sync(self,args):
-        if not args.get("from") or not args.get("to"):
-            raise ValueError("请指定同步日期范围")
-        start, end = day(args.get("from")), day(args.get("to"))
-        if start > end or start.year != end.year:
-            raise ValueError("请按同一自然年选择有效日期范围")
+    def sync(self, start, end):
+        if end.year - start.year > 1:
+            raise ValueError("同步范围过大，请分年查询")
         client = self.backend._snapshot_client()
-        rows = fetch_records(client,start,end)
+        rows = []
+        for year in range(start.year, end.year + 1):
+            rows.extend(fetch_records(client, max(start, date(year, 1, 1)), min(end, date(year, 12, 31))))
         skipped = 0
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             for raw in rows:
-                if not isinstance(raw,dict) or not isinstance(raw.get("id"), (str,int)) or not str(raw["id"]).strip():
+                if not isinstance(raw,dict) or type(raw.get("id")) not in (str, int) or not str(raw["id"]).strip():
                     skipped += 1
                     continue
                 def time_field(key):
@@ -238,15 +267,18 @@ class HistoryCard:
                     except ValueError:
                         return ""
                 value = raw.get("RunResult")
+                started, ended = time_field("StartTime"), time_field("EndTime")
+                if not started or not ended or ended < started:
+                    value = None
                 result = "ok" if value is True else "fail" if value is False else "unknown"
                 original = str(raw["id"]).strip()
                 existing = db.execute("SELECT name FROM history WHERE source=? AND original=?",
                                       (client.base_url, original)).fetchone()
                 name = existing["name"] if existing else available_name(db, raw.get("ExperimentName"))
-                db.execute("""INSERT INTO history(id,source,original,name,started,ended,result)
-                    VALUES(?,?,?,?,?,?,?) ON CONFLICT(source,original) DO UPDATE SET
+                db.execute("""INSERT INTO history(id,source,original,name,started,ended,result,error_summary)
+                    VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source,original) DO UPDATE SET
                     started=excluded.started,ended=excluded.ended,
-                    result=excluded.result,revision=history.revision+1""",
+                    result=excluded.result,error_summary=excluded.error_summary,revision=history.revision+1""",
                     (uuid4().hex, client.base_url, original, name,
-                     time_field("StartTime"),time_field("EndTime"),result))
-        return {"synced":len(rows)-skipped,"skipped":skipped}
+                     started, ended, result, error_summary(raw)))
+        return {"sync_from":start.isoformat(),"sync_to":end.isoformat(),"origin":source_id(client.base_url),"synced":len(rows)-skipped,"skipped":skipped}
