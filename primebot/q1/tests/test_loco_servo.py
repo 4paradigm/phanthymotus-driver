@@ -256,7 +256,7 @@ def test_core_callbacks_and_tick_do_not_wait_for_blocked_vendor(clock):
             push(1, .5)
             assert entered.wait(1)
             info = executor.submit(card.dispatch, "info", {}).result(timeout=.5)
-            assert info["state"] == "busy" and info["live_session_reserved"]
+            assert info["state"] == "busy" and info["live_session_reserved"] and info["dry_run"] is False
             assert "vendor" not in info and "未确认" in info["message"]
             assert [c.args[1][1] for c in card.link.request.call_args_list] == ["open", "frame"]
             clock[0] += .201
@@ -364,7 +364,8 @@ def test_forwarder_thread_start_failure_rolls_back(clock, monkeypatch, close_fau
         result = start_live(card)
     except RuntimeError:
         pytest.fail(f"thread startup leaked {card.dispatch('info', {})} {card.link.request.call_args_list}")
-    assert result["state"] == "error" and "cannot start thread" in result["message"] and result["dry_run"]
+    assert result["state"] == "error" and "cannot start thread" in result["message"]
+    assert result["dry_run"] is not close_fault
     assert result["live_session_reserved"] is close_fault
     assert card.gate is card.node is None
     card.ros.executor_core.remove_node.assert_called_once_with(node)
@@ -825,7 +826,7 @@ def test_driver_to_session_restart_and_old_callbacks(clock):
     session[0], _, _ = sample()
     card._receive(old_gate, json.dumps(command(1)))
     result = card.dispatch("info", {})
-    assert result["state"] == "error" and result["dry_run"] and result["live_session_reserved"]
+    assert result["state"] == "error" and result["dry_run"] is False and result["live_session_reserved"]
     card._receive(old_gate, json.dumps(command(2)))
     session[0].io.publish.assert_not_called()
     session[0].io.register.assert_not_called()
@@ -1427,7 +1428,7 @@ def test_open_budget_expired_success_never_arms_card(clock, late, confirmed):
         return {"ok": confirmed, "state": "idle" if confirmed else "unknown"}
     card.link.request.side_effect = request
     result = start_live(card)
-    assert result["state"] == "error" and result["dry_run"] and "超时" in result["message"]
+    assert result["state"] == "error" and result["dry_run"] is confirmed and "超时" in result["message"]
     assert result["live_session_reserved"] is not confirmed
     assert "厂家会话可能已打开" in result["message"] and "关闭" in result["message"]
     assert result["vendor"]["state"] == "unknown" and not result["vendor"]["ok"]
@@ -1624,6 +1625,39 @@ def test_axis_software_limits_in_details():
     card.link.request.assert_not_called()
 
 
+@pytest.mark.parametrize("fault", [False, True])
+def test_stop_reports_live_until_release_and_rejects_further_frames(clock, fault):
+    card = LocoServoCard(Mock(), Mock(), True)
+    card._subscribe = Mock()
+    stopping = {"ok": True, "state": "stopping", "standstill_confirmed": False}
+    final = ({"ok": False, "state": "error", "stop_fault": "未确认停车"} if fault
+             else {"ok": True, "state": "idle", "standstill_confirmed": True})
+    card.link.request.side_effect = [{"ok": True, "state": "running"}, stopping, stopping, final, final]
+    assert start_live(card)["state"] == "ready"
+    gate, token = card.gate, card.token
+    for action in ("stop", "info"):
+        reply = card.dispatch(action, {})
+        assert reply["state"] == "stopping" and reply["dry_run"] is False
+        assert reply["live_session_reserved"] is True and card.token == token
+        assert reply["vendor"]["standstill_confirmed"] is False
+        assert gate.cancelled.is_set() and card.gate is None
+        assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "error"
+        clock[0] += .01
+        card._receive(gate, json.dumps(command(1)))
+    result = card.dispatch("info", {})
+    if fault:
+        assert result["vendor"]["stop_fault"] == "未确认停车"
+        result = card.dispatch("stop", {})
+        assert result["state"] == "error" and result["vendor"]["stop_fault"] == "未确认停车"
+        assert card.token == token and card.dispatch("start", {"input_topic": TOPIC})["state"] == "error"
+    else:
+        assert result["state"] == "idle" and result["vendor"]["standstill_confirmed"] is True
+        assert card.token is None
+    assert result["live_session_reserved"] is fault and result["dry_run"] is not fault
+    expected = ["open", "close", "info", "info"] + (["close"] if fault else [])
+    assert [call.args[1][1] for call in card.link.request.call_args_list] == expected
+
+
 @pytest.mark.parametrize("blocked", ["frame", "close"])
 def test_pause_bypasses_slow_vendor_without_pretending_standstill(clock, blocked):
     entered, release, closed = threading.Event(), threading.Event(), threading.Event()
@@ -1657,10 +1691,12 @@ def test_pause_bypasses_slow_vendor_without_pretending_standstill(clock, blocked
         reply = card.dispatch("pause", {})
         elapsed = time.perf_counter() - before
         assert elapsed < .05, elapsed
-        assert reply["state"] == "stopping" and reply["dry_run"] and reply["live_session_reserved"]
+        assert reply["state"] == "stopping" and reply["dry_run"] is False and reply["live_session_reserved"]
         assert gate.cancelled.is_set()
-        assert card.dispatch("info", {})["state"] == "stopping"
-        assert card.dispatch("pause", {})["state"] == "stopping"
+        for action in ("info", "pause"):
+            pending = card.dispatch(action, {})
+            assert pending["state"] == "stopping" and pending["dry_run"] is False
+            assert pending["live_session_reserved"] is True
         assert card.dispatch("resume", {})["state"] == "error"
         assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "error"
         card._receive(gate, json.dumps(command(2)))
@@ -1700,7 +1736,7 @@ def test_forwarder_exception_reports_error_and_closes(clock, close_error):
     assert entered.wait(1)
     assert closed.wait(.5), card.dispatch("info", {})
     result = wait_status(card, "error")
-    assert "submit crashed" in result["message"] and result["dry_run"]
+    assert "submit crashed" in result["message"] and result["dry_run"] is not close_error
     assert result["live_session_reserved"] is close_error and card.gate is None
     node.destroy_node.assert_called_once()
     assert "frame" not in [c.args[1][1] for c in card.link.request.call_args_list]

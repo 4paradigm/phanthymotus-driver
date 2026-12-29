@@ -253,8 +253,14 @@ class LocoServoCard:
             self.shutdown = True
             self._close("idle")
 
+    def _session_flags(self):
+        # Disabling input does not release a live session. Read the token once
+        # so a concurrent close cannot produce contradictory status flags.
+        reserved = self.token is not None
+        return {"dry_run": not reserved, "live_session_reserved": reserved}
+
     def _stopping(self):
-        return {"state": "stopping", "dry_run": True, "live_session_reserved": self.token is not None,
+        return {"state": "stopping", **self._session_flags(),
                 "input_topic": self.topic, "control_interface": deepcopy(INTERFACE),
                 "message": "已停用速度输入，正在请求停车，尚未确认停稳",
                 "description": f"正在请求停车，尚未确认停稳。{LIMIT_NOTE}"}
@@ -299,7 +305,6 @@ class LocoServoCard:
             return self._snapshot(instance)
 
     def _snapshot(self, instance):
-        live = self.token is not None and self.state == "running"
         description = "启元 Q1 探索版底盘速度伺服，默认空跑。"
         description += (f" 驱动非零指令下限为前后、横移各 {MIN_LINEAR_M_S:g} m/s，"
                         f"偏航 {MIN_YAW_RAD_S:g} rad/s。{LIMIT_NOTE}")
@@ -325,7 +330,7 @@ class LocoServoCard:
         return {"state": "ready" if self.state == "running" else self.state,
                 "input_topic": self.topic, "control_interface": deepcopy(INTERFACE),
                 "description": description, "confirmation_id": code, "allow_live": self.allow_live,
-                "dry_run": not live, "live_session_reserved": self.token is not None,
+                **self._session_flags(),
                 "last_command": last, "target": target, "sink": stats, "vendor": self.vendor,
                 "message": self.worker_error or self.vendor.get("message")}
 
@@ -496,7 +501,7 @@ class LocoServoCard:
     def _busy_info(self):
         message = "伺服请求处理中，当前厂家状态未确认，请稍后查询"
         return {"state": "busy", "message": message, "description": f"{message}。{LIMIT_NOTE}",
-                "live_session_reserved": self.token is not None,
+                **self._session_flags(),
                 "input_topic": self.topic, "control_interface": deepcopy(INTERFACE)}
 
     def _refresh_info(self, token, epoch, instance, result, done):

@@ -17,6 +17,11 @@ PERIOD = 1 / VENDOR_HZ
 MAX_INTERVAL_NS = 1_000_000_000 // 50  # SDK publisher floor. Diagnostic only.
 # Bundled motion_msgs/McHandHeldState.msg and McFsmState.msg.
 BOTH_NOT_HELD, STABLE, MOVING = 1, 2, 3
+# Required McAction value, descriptor and McActionStatus, plus the biped form.
+WALK_RUN_MODE = (1002, "BIPED_WALK_RUN", 100)
+BIPED_FORM = 2
+# Only a zero handshake can wait for the owner echo. Nonzero output needs OWNED.
+OWNED, RELEASED, AWAITING_OWNER = True, False, None
 # Constant velocities at these limits would accumulate 5 mm per axis / 1°
 # during the quiet window. This is a software tolerance, not a sensor floor.
 QUIET_S = .6
@@ -127,7 +132,7 @@ class NativeIO:
 def check_mode(info):
     # McAction.msg: PASSIVE=1 and DAMPING=2 are both emergency modes.
     # Require a positive, matching action number, string and RUNNING status.
-    require((info.current_action.value, info.action_desc, info.status.value) == (1002, "BIPED_WALK_RUN", 100),
+    require((info.current_action.value, info.action_desc, info.status.value) == WALK_RUN_MODE,
             f"未确认走跑模式，急停、保护或切换状态禁止驱动，当前 {info.action_desc}/{info.current_action.value}")
 
 
@@ -230,7 +235,7 @@ class ServoMotion:
         require(not issues, "，".join(issues))
         state, _ = age(self.motion.sample, "运控状态", .5, self.feedback)
         check_mode(state.action_info)
-        require(state.form_state.current_form == 2 and not state.is_fallen and not state.lift_state.is_lifted,
+        require(state.form_state.current_form == BIPED_FORM and not state.is_fallen and not state.lift_state.is_lifted,
                 "非双足、跌倒或被提起")
         roll, pitch = state.posture.roll, state.posture.pitch
         require(math.isfinite(roll) and math.isfinite(pitch) and math.cos(roll) * math.cos(pitch) > .85,
@@ -239,7 +244,7 @@ class ServoMotion:
                 and not state.held_state.is_held, "姿态动作、牵手或牵手状态未知")
         require(state.fsm_state.current_state in ((STABLE,) if stationary else (STABLE, MOVING)), "运控状态机未就绪")
         require(not stationary or not state.is_moving, "机器人仍在移动")
-        if owner is not None:
+        if owner is not AWAITING_OWNER:
             check_owner(state.input_source, owner)
         battery, _ = age(self.battery, "电池", BATTERY_MAX_AGE_S, self.feedback)
         pct, bits = battery.remaining_capacity_percentage, battery.status
@@ -328,7 +333,7 @@ class ServoMotion:
         if self.registered:
             try:
                 self.guard()
-                self.check(False, None if self.priming else True)
+                self.check(False, AWAITING_OWNER if self.priming else OWNED)
                 self.guard()
                 if (allow_publish and not self.priming and self.next_publish is not None
                         and time.monotonic() >= self.next_publish):
@@ -337,7 +342,7 @@ class ServoMotion:
                 self.stop(str(exc))
         elif self.braking is not None and not self.stop_fault:
             try:
-                self.check(True, False)
+                self.check(True, RELEASED)
                 self.brake_error = None
                 if self._confirmed_still() and time.monotonic() - self.braking <= STANDSTILL_TIMEOUT_S:
                     self.braking = None
@@ -368,7 +373,7 @@ class ServoMotion:
                 return
             # No velocity command, including a nonzero retained target, is
             # queued while the firmware is assigning ownership.
-            self.check(True, False, deadline)
+            self.check(True, RELEASED, deadline)
             require(time.monotonic() < deadline, "申请输入源前速度帧已过期")
             require(self.cancelled is None or not self.cancelled.is_set(), "申请信源前已取消")
             try:
@@ -386,9 +391,9 @@ class ServoMotion:
             self.guard()
             return
         if self.priming:
-            self.check(True, True, min(self.expires, deadline))
+            self.check(True, OWNED, min(self.expires, deadline))
         else:
-            self.check(False, True)
+            self.check(False, OWNED)
         require(time.monotonic() < min(self.expires, deadline), "发送前速度帧或前一租期已过期")
         self.guard()
         # A new target replaces the pending one, never adds a catch-up send.
@@ -441,7 +446,7 @@ class ServoMotion:
             self.transport_error = None
             self.velocity = self.published_command = self.standstill = self.brake_error = None
             try:
-                self.check(True, False, deadline)
+                self.check(True, RELEASED, deadline)
                 self._reset_timing()
             except Exception as exc:
                 self.fault = str(exc) or type(exc).__name__

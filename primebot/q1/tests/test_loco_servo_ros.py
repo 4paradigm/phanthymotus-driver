@@ -1,9 +1,11 @@
 """Run in an isolated ROS network with the container's compiled Q1 messages."""
 import json
+import os
 from pathlib import Path
 import sys
 import time
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import rclpy
 import rclpy.executors
@@ -28,16 +30,29 @@ def wait_until(predicate):
         time.sleep(.005)
 
 
+def _test_domains():
+    # Adjacent robot/Core pairs outside the other Q1 tests' domains (51–94).
+    pairs = ("95", "97", "99")
+    first = os.environ.get("Q1_SERVO_TEST_DOMAIN", pairs[os.getpid() % len(pairs)])
+    if first not in pairs:
+        raise ValueError("Q1_SERVO_TEST_DOMAIN must be 95, 97 or 99")
+    return int(first), int(first) + 1
+
+
+@patch.dict(os.environ, ROS_LOCALHOST_ONLY="1", Q1_ROBOT_IP="")
 def test_core_subscriber_and_vendor_commands():
-    # All vendor endpoints are remapped to test names, even on the private domain.
-    topic = "/q1_test/servo"
-    remaps = {"/aima/mc/locomotion/velocity": topic}
+    robot_domain, core_domain = _test_domains()
+    # Even if two PIDs select the same pair, their services and topics differ.
+    root = f"/q1_test_{uuid4().hex}"
+    topic = f"{root}/servo"
+    remaps = {"/aima/mc/locomotion/velocity": topic,
+              "/aimdk_5Fmsgs/srv/SetMcAction": f"{root}/SetMcAction"}
     services = (GetMcAction, GetCurrentInputSource, SetMcInputSource)
     for service in services:
-        remaps[f"/aimdk_5Fmsgs/srv/{service.__name__}"] = f"/q1_test/{service.__name__}"
-    rclpy.init(domain_id=117, args=["--ros-args", *[x for pair in remaps.items()
-                                                   for x in ("-r", ":=".join(pair))]])
-    ros = DualDomainROS2(117, 118)
+        remaps[f"/aimdk_5Fmsgs/srv/{service.__name__}"] = f"{root}/{service.__name__}"
+    args = ["--ros-args", *[x for pair in remaps.items() for x in ("-r", ":=".join(pair))]]
+    rclpy.init(domain_id=robot_domain, args=args)
+    ros = DualDomainROS2(robot_domain, core_domain)
     robot = rclpy.create_node("mock_q1", context=ros.ctx_robot)
     navi = rclpy.create_node("mock_navi", context=ros.ctx_core)
     ros.executor_robot.add_node(robot)
@@ -82,11 +97,11 @@ def test_core_subscriber_and_vendor_commands():
         return response
 
     for service in services:
-        robot.create_service(service, f"/q1_test/{service.__name__}", on_call)
+        robot.create_service(service, f"{root}/{service.__name__}", on_call)
     robot.create_subscription(McLocomotionVelocity, topic, lambda msg: records.append(
         (msg.source, msg.forward_velocity, msg.lateral_velocity, msg.angular_velocity)), 10)
-    pub = navi.create_publisher(String, "/q1_test/cmd", 10)
-    navi.create_publisher(Odometry, "/camera_rgb/depth", 10)
+    pub = navi.create_publisher(String, f"{root}/cmd", 10)
+    navi.create_publisher(Odometry, f"{root}/depth", 10)
 
     def request(kind, packet, timeout, cancelled=None):
         assert kind == "servo"
@@ -105,11 +120,11 @@ def test_core_subscriber_and_vendor_commands():
         wait_until(lambda: all(s.service_is_ready() for s in (controller.mode, controller.source, engine.io.current))
                    and controller.publisher.get_subscription_count())
         call = lambda action, **args: bundle.dispatch("loco_servo", dict(action=action, instance_id="q1", **args))
-        bad = call("start", input_topic="/camera_rgb/depth")
+        bad = call("start", input_topic=f"{root}/depth")
         assert bad["state"] == "error" and "String" in bad["message"]
         code = call("info")["confirmation_id"]
         assert call("config", dry_run=False, confirm=True, confirmation_id=code)["confirmation_valid"]
-        result = call("start", input_topic="/q1_test/cmd")
+        result = call("start", input_topic=f"{root}/cmd")
         assert result["state"] == "ready", (result.get("message"), result.get("vendor"))
         wait_until(pub.get_subscription_count)
         for seq, (vx, wz) in enumerate(((.2, .2), (.2, -.2), (0., -.2), (0., 0.)), 1):
@@ -139,7 +154,7 @@ def test_core_subscriber_and_vendor_commands():
         wait_until(lambda: len(records) >= 9)
         assert records[4:] == [(SOURCE, .2, 0., 0.)] * 5 and expiry == engine.expires
         result = call("stop")
-        assert result["state"] == "stopping" and result["dry_run"] and result["live_session_reserved"]
+        assert result["state"] == "stopping" and result["dry_run"] is False and result["live_session_reserved"]
         assert not result["vendor"]["stop_fault"] and state.input_source.name == ""
         wait_until(lambda: len(records) >= 10)
         assert records[-1] == (SOURCE, 0., 0., 0.) and writes == ["ADD", "DELETE"]
