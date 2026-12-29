@@ -566,7 +566,12 @@ class TianyiHandImitatePlugin:
                     "action": {"type": "string", "enum": [
                         "config", "start", "execute", "pause", "resume", "stop", "info"]},
                     "instance_id": {"type": "string"}, "input_topic": {"type": "string"},
-                    "confirm_motion": {"type": "boolean", "title": "确认运动"}, **binding,
+                    "confirm_motion": {"type": "boolean", "title": "确认运动"},
+                    # Omit "default" on action inputSchema so canvas action forms
+                    # (execute/resume) do not inject the global default ("right")
+                    # over an instance configured as "left" or "both".
+                    **{k: {fk: fv for fk, fv in v.items() if fk != "default"}
+                       for k, v in binding.items()},
                 },
                 "x-action-params": {
                     "execute": {"params": ["confirm_motion"], "description": "确认后开始跟手"},
@@ -627,7 +632,26 @@ class TianyiHandImitatePlugin:
                 if action in ("config", "start"):
                     binding = self._binding(args, binding)
                     if stream and binding != (stream.side, stream.mirror):
-                        raise ValueError("stop before rebinding")
+                        if stream.state == "running":
+                            raise ValueError("stop before rebinding")
+                        # Idle/armed/paused stream can rebind safely by recreating
+                        # its domain-0 publishers/subscriptions while staying disarmed.
+                        new_sides = set(OFFSETS) if binding[0] == "both" else {binding[0]}
+                        if any(new_sides.intersection(s.sides)
+                               for k, s in self._streams.items() if k != iid):
+                            raise ValueError("hand already bound to a live stream")
+                        topic = stream.topic
+                        stream.close(self._ros)
+                        del self._streams[iid]
+                        rebound = _Stream(topic, *binding, self._cfg)
+                        try:
+                            rebound.open(self._ros, lambda msg: self._message(iid, rebound, msg),
+                                         lambda: self._tick(iid, rebound),
+                                         lambda side, msg: self._hand_state(iid, rebound, side, msg))
+                        except Exception as exc:
+                            rebound.close(self._ros)
+                            raise ValueError(f"subscribe failed: {exc}") from exc
+                        self._streams[iid] = stream = rebound
                     if action == "config":
                         self._bindings[iid] = binding
                         return {"state": "configured", "instance_id": iid,
@@ -659,7 +683,10 @@ class TianyiHandImitatePlugin:
                 elif action in ("execute", "resume"):
                     if not stream:
                         raise ValueError("start first")
-                    if self._binding(args, (stream.side, stream.mirror)) != (stream.side, stream.mirror):
+                    if (
+                        (args.get("bound_side") is not None and args.get("bound_side") != stream.side)
+                        or (args.get("mirror") is not None and args.get("mirror") != stream.mirror)
+                    ):
                         raise ValueError("stop before rebinding")
                     if args.get("confirm_motion") is not True:
                         raise ValueError("confirm_motion: true required")

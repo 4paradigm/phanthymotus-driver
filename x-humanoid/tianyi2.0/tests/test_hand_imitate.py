@@ -184,6 +184,9 @@ def test_domains_lifecycle_and_hooks(rig):
     assert tool["name"] == "hand_imitate" and tool["type"] == "actuator"
     assert schema["x-is-dangerous"] and schema["x-resource"] == ["hand_l", "hand_r"]
     assert "stop" not in schema["x-action-params"]
+    assert "default" not in schema["properties"]["bound_side"]
+    assert "default" not in schema["properties"]["mirror"]
+    assert tool["configSchema"]["properties"]["bound_side"]["default"] == "right"
     for hook in ("on_interrupt_motion", "on_interrupt_all"):
         assert schema["x-hooks"][hook]["action"] == "pause"
     rig.call("start", input_topic="/camera/pose")
@@ -488,6 +491,12 @@ def test_replay_and_deadband_do_not_move_or_starve(rig):
     assert "error" in rig.call("config", mirror=False)
     assert "error" in rig.call("start", input_topic="/camera/pose")
     assert len(rig.active) == 1
+    # Rebinding while paused cleanly reopens the stream disarmed; running still refuses.
+    assert rig.call("pause")["state"] == "paused"
+    rebound = rig.call("config", bound_side="both", mirror=False)
+    assert rebound["state"] == "configured" and rebound["bound_side"] == "both"
+    assert rig.call("info")["state"] == "armed"
+    assert len(rig.active) == 1 and len(rig.active_tianyi) == 1
 
 
 def test_hand_preempts_hand_imitate_and_blocks_while_in_flight(rig):
