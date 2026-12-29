@@ -36,6 +36,13 @@ class FaceCardTests(unittest.TestCase):
         self.assertEqual('face', tool['inputSchema']['x-resource'])
         self.assertFalse(tool['inputSchema']['x-is-dangerous'])
 
+    def test_the_card_only_offers_lifecycle_and_show(self):
+        tool = FacePlugin({}, worker()).get_tool()
+        self.assertEqual(['start', 'info', 'show', 'stop'],
+                         tool['inputSchema']['properties']['action']['enum'])
+        self.assertEqual({'action', 'expression'}, set(tool['inputSchema']['properties']))
+        self.assertNotIn('configSchema', tool)
+
     def test_show_accepts_every_expression_name(self):
         card = FacePlugin({}, worker())
         for expression in EXPRESSIONS:
