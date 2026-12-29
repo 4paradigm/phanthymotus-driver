@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import math
 import sys
+import threading
 import time
 import types
 import unittest
+from unittest.mock import Mock, patch
 
 sys.modules.setdefault("numpy", types.ModuleType("numpy"))
 
@@ -22,6 +24,7 @@ class _FakePublisher:
 
     def Write(self, command, **kwargs):
         self.commands.append(command)
+        return True
 
 
 def _fake_lowcmd(dof):
@@ -36,7 +39,6 @@ def _fake_lowcmd(dof):
 def _prime_arm_plugin(publisher):
     plugin = ArmControlPlugin({}, "", None, dds_lowcmd_pub=publisher)
     plugin._hold_q = [index / 100.0 for index in range(31)]
-    plugin._current_q = plugin._hold_q.copy()
     plugin._seg_current = plugin._hold_q.copy()
     plugin._seg_start = {}
     plugin._seg_span = plugin._DEFAULT_TRANSITION_SECONDS
@@ -131,7 +133,6 @@ class ArmControlTests(unittest.TestCase):
         publisher = _FakePublisher()
         plugin = _prime_arm_plugin(publisher)
         plugin._hold_q = [0.0] * 31
-        plugin._current_q = [0.0] * 31
         plugin._seg_current = [0.0] * 31
         original_factory = getattr(device, "pnd_adam_msg_dds__LowCmd_", None)
         device.pnd_adam_msg_dds__LowCmd_ = _fake_lowcmd
@@ -195,7 +196,6 @@ class ArmControlTests(unittest.TestCase):
         publisher = _FakePublisher()
         plugin = _prime_arm_plugin(publisher)
         plugin._hold_q = [0.0] * 31
-        plugin._current_q = [0.0] * 31
         plugin._seg_current = [0.0] * 31
         plugin._active = True
         elbow = ADAM_PRO_JOINTS.index("elbow_Left")
@@ -219,7 +219,6 @@ class ArmControlTests(unittest.TestCase):
         publisher = _FakePublisher()
         plugin = _prime_arm_plugin(publisher)
         plugin._hold_q = [0.0] * 31
-        plugin._current_q = [0.0] * 31
         plugin._seg_current = [0.0] * 31
         plugin._active = True
         plugin._streaming = True
@@ -245,7 +244,7 @@ class ArmControlTests(unittest.TestCase):
         plugin = _prime_arm_plugin(publisher)
         shoulder = ADAM_PRO_JOINTS.index("shoulderPitch_Left")
         hold = plugin._hold_q[shoulder]
-        plugin._set_targets({"shoulderPitch_Left": -1.0})
+        plugin._stage_targets({"shoulderPitch_Left": -1.0})
         self.assertEqual(plugin._seg_current[shoulder], hold)
         self.assertEqual(plugin._seg_start[shoulder], hold)
         self.assertEqual(plugin._target_q[shoulder], -1.0)
@@ -266,7 +265,7 @@ class ArmControlTests(unittest.TestCase):
 
         # Retarget to a new pose: the new segment starts from current output,
         # not from the original hold or previous target.
-        plugin._set_targets({"shoulderPitch_Left": 0.5})
+        plugin._stage_targets({"shoulderPitch_Left": 0.5})
         self.assertAlmostEqual(plugin._seg_start[shoulder], mid)
         self.assertEqual(plugin._target_q[shoulder], 0.5)
 
@@ -300,7 +299,7 @@ class ArmControlTests(unittest.TestCase):
         hold = plugin._hold_q[shoulder]
         samples = 400
         for distance in (0.2, 0.5, 1.0, 2.0):
-            plugin._set_targets({"shoulderPitch_Left": hold - distance})
+            plugin._stage_targets({"shoulderPitch_Left": hold - distance})
             span = plugin._seg_span
             peak = 0.0
             previous = ease(0.0)
@@ -322,11 +321,235 @@ class ArmControlTests(unittest.TestCase):
         publisher = _FakePublisher()
         plugin = _prime_arm_plugin(publisher)
         shoulder = ADAM_PRO_JOINTS.index("shoulderPitch_Left")
-        plugin._set_targets({"shoulderPitch_Left": plugin._hold_q[shoulder] - 0.05})
+        plugin._stage_targets({"shoulderPitch_Left": plugin._hold_q[shoulder] - 0.05})
         # The velocity budget only ever lengthens a segment, so a nudge is
         # smoothed over the configured transition rather than made quicker.
         self.assertAlmostEqual(plugin._DEFAULT_TRANSITION_SECONDS,
                                plugin._seg_span)
+
+
+class ArmWriteResultTests(unittest.TestCase):
+    def setUp(self):
+        factory = patch.object(device, "pnd_adam_msg_dds__LowCmd_", _fake_lowcmd, create=True)
+        factory.start()
+        self.addCleanup(factory.stop)
+
+    def test_only_explicit_true_can_accept_a_command(self):
+        for result in (False, None, 1, OSError("writer failed")):
+            with self.subTest(result=result):
+                publisher = Mock()
+                publisher.Write.side_effect = [result, True]
+                arm = _prime_arm_plugin(publisher)
+                arm.start()
+                try:
+                    reply = arm.dispatch("set_elbow", {"side": "right", "bend_deg": -25})
+                    self.assertFalse(reply["success"])
+                    self.assertEqual(reply["code"], "DDS_WRITE_FAILED")
+                    self.assertEqual(arm._seg_current, arm._hold_q)
+                    arm._write_command(0.02)
+                    self.assertEqual(arm.dispatch("info", {})["writes"], 0)
+                    self.assertEqual(arm.dispatch("info", {})["state"], "error")
+                    self.assertFalse(arm.dispatch("get_state", {})["settled"])
+                finally:
+                    arm.stop()
+                publisher.Write.assert_called_once()
+
+    def test_continuous_reader_and_writer_use_distinct_threads(self):
+        from test_arm_jog import lowstate
+
+        publisher, reader = _FakePublisher(), Mock()
+        arm = ArmControlPlugin({}, "", None, dds_lowcmd_pub=publisher, dds_arm_lowstate_sub=reader)
+        arm._RELEASE_SECONDS = 0.05
+        tick = 0
+        follow = threading.Event()
+
+        def read(timeout):
+            nonlocal tick
+            tick += 1
+            message = lowstate(tick)
+            for motor in message.motor_state:
+                motor.q = motor.dq = 0.0
+            message.motor_state[27].q = math.radians(-11 if follow.is_set() else -10)
+            return message
+
+        reader.Read.side_effect = read
+        arm.start()
+        self.addCleanup(arm.stop)
+        self.assertTrue(arm._state_ready.wait(1))
+        self.assertIsNot(arm._thread, arm._reader_thread)
+        self.assertEqual(publisher.commands, [])
+        reply = arm.dispatch("set_elbow", {"bend_deg": -11, "duration_s": 0.1})
+        self.assertTrue(reply["success"], reply)
+        self.assertTrue(reply["write_confirmed"])
+        self.assertFalse(reply["settled"])
+        deadline = time.monotonic() + 1
+        while arm._final_written_at is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNotNone(arm._final_written_at)
+        self.assertFalse(arm.dispatch("get_state", {})["settled"])
+        follow.set()
+        deadline = time.monotonic() + 1
+        while not arm.dispatch("get_state", {})["settled"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        state = arm.dispatch("get_state", {})
+        self.assertTrue(state["settled"])
+        self.assertEqual(state["joints"]["right_elbow"]["measured_deg"], -11.0)
+        self.assertTrue(arm.dispatch("stop", {})["success"])
+        self.assertIsNone(arm._reader_thread)
+        self.assertFalse(arm.dispatch("get_state", {})["settled"])
+
+    def test_mid_segment_failure_cannot_resume_or_acknowledge_the_failed_goal(self):
+        publisher = Mock()
+        publisher.Write.side_effect = [True, False, True]
+        arm = _prime_arm_plugin(publisher)
+        arm._stage_targets({"elbow_Right": -0.3})
+        arm._seg_started_at -= arm._seg_span / 2
+        arm._write_command(0.02)
+        last = arm._seg_current.copy()
+        arm._seg_started_at -= arm._seg_span
+        arm._write_command(0.02)
+        self.assertEqual(arm._writes, 1)
+        self.assertEqual(arm._seg_current, last)
+        arm._write_command(0.02)
+        self.assertEqual(publisher.Write.call_args.args[0].motor_cmd[27].q, last[27])
+        self.assertIsNotNone(arm.dispatch("info", {})["last_error"])
+        self.assertFalse(arm.dispatch("get_state", {})["settled"])
+        self.assertEqual(arm.dispatch("set_elbow", {"bend_deg": -5})["code"], "DDS_WRITE_FAILED")
+
+    def test_superseded_request_cannot_be_acknowledged_by_another_segment(self):
+        arm = _prime_arm_plugin(_FakePublisher())
+        results = {}
+        def submit(target):
+            results[target] = arm.dispatch("set_elbow", {"bend_deg": target})
+
+        threads = []
+        for expected, target in enumerate((-10, -20), 1):
+            thread = threading.Thread(target=submit, args=(target,))
+            thread.start()
+            threads.append(thread)
+            with arm._write_result:
+                self.assertTrue(arm._write_result.wait_for(lambda: arm._segment_id == expected, timeout=1))
+        arm._write_command(0.02)
+        for thread in threads:
+            thread.join(1)
+        self.assertEqual(results[-10]["code"], "ARM_INTERRUPTED")
+        self.assertTrue(results[-20]["success"])
+        self.assertEqual(arm._writes, 1)
+
+    def test_timeout_does_not_queue_a_move_for_a_later_worker(self):
+        arm = _prime_arm_plugin(_FakePublisher())
+        reply = arm.dispatch("set_elbow", {"bend_deg": -5})
+        self.assertEqual(reply["code"], "DDS_WRITE_FAILED")
+        arm._write_command(0.02)
+        self.assertEqual(arm._publisher.commands, [])
+
+    def test_rejected_final_release_is_not_reported_as_idle(self):
+        publisher = Mock()
+        publisher.Write.side_effect = [True, False]
+        arm = _prime_arm_plugin(publisher)
+        arm._stage_targets({"elbow_Right": -0.3})
+        arm._write_command(0.02)
+        arm._RELEASE_SECONDS = 0.01
+        arm._release_started_at = time.monotonic() - 1
+        arm._write_command(0.02)
+        self.assertEqual(arm._writes, 1)
+        self.assertIsNotNone(arm._release_started_at)
+        self.assertFalse(arm.dispatch("stop", {})["success"])
+        self.assertFalse(arm.dispatch("start", {})["success"])
+        self.assertEqual(arm.dispatch("info", {})["state"], "error")
+
+
+class ArmMeasuredArrivalTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 10.0
+        self.reader = Mock()
+        self.arm = ArmControlPlugin({}, "", None, dds_lowcmd_pub=_FakePublisher(),
+                                    dds_arm_lowstate_sub=self.reader)
+        self.arm._reader._clock = lambda: self.now
+        clock = patch.object(device, "time", monotonic=lambda: self.now)
+        factory = patch.object(device, "pnd_adam_msg_dds__LowCmd_", _fake_lowcmd, create=True)
+        for patcher in (clock, factory):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.feed(1, -10)
+
+    def feed(self, tick, degrees, *, speed=0.0, neck=0.0):
+        self.now += 0.03
+        motors = [types.SimpleNamespace(q=0.0, dq=0.0, ddq=0.0, tau_est=0.0, mode=1, state=0)
+                  for _ in range(31)]
+        motors[27].q = math.radians(degrees)
+        motors[27].dq = speed
+        motors[15].q = math.radians(neck)
+        self.reader.Read.return_value = types.SimpleNamespace(tick=tick, mode_pr=0, motor_state=motors)
+        self.arm._read_feedback()
+
+    def state(self):
+        return self.arm.dispatch("get_state", {})
+
+    def finish_segment(self, **targets):
+        self.arm._stage_targets({name: math.radians(q) for name, q in targets.items()})
+        self.now += self.arm._seg_span + 0.1
+        self.arm._write_command(0.02)
+
+    def test_measurement_must_follow_final_write_and_be_stable(self):
+        self.arm._stage_targets({"elbow_Right": math.radians(-9)})
+        self.now += self.arm._seg_span
+        self.feed(2, -9)
+        self.arm._write_command(0.02)
+        self.assertFalse(self.state()["settled"])
+        self.feed(3, -10)
+        elbow = self.state()["joints"]["right_elbow"]
+        self.assertEqual((elbow["commanded_deg"], elbow["target_deg"]), (-9, -9))
+        self.assertEqual((elbow["measured_deg"], elbow["error_deg"]), (-10, 1))
+        self.assertFalse(self.state()["settled"])
+        self.feed(4, -9, speed=0.3)
+        self.feed(5, -9.1)
+        self.feed(5, -9.1)
+        self.feed(3, -9.1)
+        self.assertFalse(self.state()["settled"])
+        self.feed(6, -9.05)
+        self.assertTrue(self.state()["settled"])
+        self.assertTrue(self.arm.dispatch("info", {})["settled"])
+        self.assertEqual(self.state()["joints"]["right_elbow"]["measured_deg"], -9.05)
+        self.assertAlmostEqual(self.arm._hold_q[27], math.radians(-10))
+        self.arm._stage_targets({"elbow_Right": math.radians(-10)})
+        self.assertFalse(self.state()["settled"])
+
+    def test_all_targets_must_settle_and_remain_in_range(self):
+        self.finish_segment(elbow_Right=-9, neckYaw=10)
+        self.feed(2, -9)
+        self.feed(3, -9)
+        self.assertFalse(self.state()["settled"])
+        self.feed(4, -9, neck=10)
+        self.feed(5, -9, neck=10)
+        self.assertTrue(self.state()["settled"])
+        self.feed(6, -9, neck=11)
+        self.assertFalse(self.state()["settled"])
+
+    def test_stale_invalid_and_failed_reads_clear_arrival_and_measured_error(self):
+        self.finish_segment(elbow_Right=-9)
+        self.feed(2, -9)
+        self.feed(3, -9)
+        self.assertTrue(self.state()["settled"])
+        self.now += 1.0
+        self.feed(3, -9)
+        self.assertEqual(self.state()["feedback_error"], "feedback_stale")
+        self.assertFalse(self.state()["settled"])
+        self.assertEqual(self.arm.dispatch("set_elbow", {"bend_deg": -11})["code"], "LOWSTATE_UNAVAILABLE")
+        self.feed(4, -9)
+        self.assertFalse(self.state()["settled"])
+        self.feed(5, float("nan"))
+        self.assertEqual(self.state()["feedback_error"], "feedback_invalid")
+        self.feed(6, -9)
+        self.feed(7, -9)
+        self.assertTrue(self.state()["settled"])
+        self.reader.Read.side_effect = OSError("read failed")
+        self.arm._read_feedback()
+        state = self.state()
+        self.assertFalse(state["settled"])
+        self.assertEqual(state["feedback_error"], "feedback_read_failed")
+        self.assertIsNone(state["joints"]["right_elbow"]["measured_deg"])
+        self.assertIsNone(state["joints"]["right_elbow"]["error_deg"])
 
 
 class GestureLifecycleTests(unittest.TestCase):
@@ -382,8 +605,11 @@ class GestureLifecycleTests(unittest.TestCase):
         self.assertTrue(first_thread.is_alive())
         # A real gesture leaves the controller active, which is what makes a
         # subsequent stop actually tear the writer down.
-        control._active = True
-        control.dispatch("stop", {})
+        with patch.object(device, "pnd_adam_msg_dds__LowCmd_", _fake_lowcmd, create=True):
+            result = control.dispatch("set_elbow", {"bend_deg": -5})
+            self.assertTrue(result["success"], result)
+            self.assertTrue(control.dispatch("stop", {})["success"])
+            self.assertEqual(publisher.commands[-1].motor_cmd[27].kp, 0.0)
         self.assertIsNone(control._thread)
         # Second start must spawn a fresh, live thread.
         self.assertEqual({"state": "ready"}, control.dispatch("start", {}))

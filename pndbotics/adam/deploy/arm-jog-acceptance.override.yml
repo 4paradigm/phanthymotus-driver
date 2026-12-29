@@ -1,0 +1,13 @@
+# Apply to the original Compose project and its existing pndbotics-adam service.
+services:
+  pndbotics-adam:
+    image: "${ADAM_JOG_IMAGE:?Set ADAM_JOG_IMAGE to the preloaded stage-two image}"
+    environment:
+      CONFIG_PATH: /work/arm-jog-acceptance.yaml
+    volumes:
+      - type: bind
+        source: "${ADAM_JOG_CONFIG:?Set ADAM_JOG_CONFIG to the absolute host profile path}"
+        target: /work/arm-jog-acceptance.yaml
+        read_only: true
+        bind:
+          create_host_path: false
