@@ -85,7 +85,7 @@ class WristScale:
         force = _vector(data.get("force_data") if isinstance(data, dict) else None, 6, "force_data")
         compensated = data.get("zero_force_data")
         external_z = (float(compensated[2]) if isinstance(compensated, (list, tuple)) and len(compensated) == 6
-                      and all(is_finite_number(v) for v in compensated) and any(compensated) else None)
+                      and all(is_finite_number(v) for v in compensated) else None)
         return force[:3], q, external_z
 
     def check_sensor(self):

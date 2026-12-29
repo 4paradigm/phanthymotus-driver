@@ -54,6 +54,17 @@ class ScaleTests(unittest.TestCase):
     def test_resolution(self):
         self.assertEqual(self.scale.measure(window(2), window(2))["code"], "below_resolution")
 
+    def test_zero_compensated_force_is_valid(self):
+        client = Mock()
+        client.call.side_effect = {
+            "rm_get_robot_info": {"arm_dof": 7, "force_type": "6F"},
+            "rm_get_joint_degree": [0.0] * 7,
+            "rm_get_force_data": {"force_data": [0, 0, 2, 0, 0, 0], "zero_force_data": [0.0] * 6},
+        }.__getitem__
+        reading = WristScale(client, {}).sample(threading.Event(), interval_s=0)
+        self.assertEqual(reading.compensated_z_n, 0.0)
+        self.assertEqual(reading.compensated_z_span_n, 0.0)
+
     def test_compensation(self):
         def sample(z, external):
             return replace(window(z), z_span_n=.1, compensated_z_n=external, compensated_z_span_n=.01)

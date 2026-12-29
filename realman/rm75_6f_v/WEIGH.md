@@ -34,7 +34,7 @@
 
 ### 自动化测试（`df4071cd8`）
 
-PR #1040 的 RM75 驱动镜像测试通过 448 项。中断测试覆盖运动中慢停、空闲时保留视觉订阅及停用卡片时关闭订阅。
+PR #1040 的 RM75 驱动镜像测试通过 449 项。中断测试覆盖运动中慢停、空闲时保留视觉订阅及停用卡片时关闭订阅。
 
 下表为提交 `df4071cd8` 中 `realman/rm75_6f_v/` 目录下源文件的 Git 原始内容 SHA-256。
 
@@ -55,11 +55,11 @@ PR #1040 的 RM75 驱动镜像测试通过 448 项。中断测试覆盖运动中
 
 13:10:50 按任务编号读取结果，`status=cancelled`、`valid=false`、`recovery_required=false`。缓停后间隔 0.55 秒读取两次关节角，最大变化为 0.008°。称重卡空闲（`busy=false`），视觉订阅保持有效（`vision.inputs.fresh=true`）。
 
-### Jetson 实机称重（现场人员记录）
+### Jetson 实机称重（`df4071cd8`）
 
-2026-12-27，在 Jetson 和睿尔曼 RM75-6F-V 上使用 `rm75-weigh-teach:review-v5` 基础镜像测试提交 `fd983b908` 的称重流程。工位按 VOP 标签选择目标，参考视觉抓取卡 `vision_pick_and_drop` 的默认设置。
+2026-12-29，现场人员确认在 Jetson 和睿尔曼 RM75-6F-V 上完成了提交 `df4071cd8` 的称重测试。该提交对应的 PR 镜像为 `release.261228.df4071c`。工位按 VOP 标签选择目标，参考视觉抓取卡 `vision_pick_and_drop` 的默认设置。
 
-17:04:34 在 PhanthyMotus 画布执行 `weigh`（`target=orange`），17:05:22 完成，耗时 48 秒。17:06:06 调用 `read`，返回 **68.2 克**。机械臂已回程，夹爪已合上。
+14:04:34 在 PhanthyMotus 画布执行 `weigh`（`target=orange`），14:05:22 完成，耗时 48 秒。14:06:06 调用 `read`，返回 **68.2 克**。机械臂已回程，夹爪已合上。
 
 ### PhanthyMotus 活动日志节选（`read` 返回字段）
 
