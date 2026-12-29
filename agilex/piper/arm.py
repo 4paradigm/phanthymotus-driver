@@ -12,6 +12,11 @@ import math
 import time
 import threading
 
+FEEDBACK_MAX_AGE_S = 0.5
+GRIPPER_TRAVEL_S = 5.0
+GRIPPER_SETTLE_S = 0.5
+HIGH_SPD_CAN_IDS = tuple(range(0x251, 0x257))
+
 
 @dataclass(frozen=True)
 class ArmState:
@@ -110,9 +115,9 @@ class PiperDriver:
         if hasattr(self.arm, "frame_times"):
             with self.arm.frame_lock:
                 frame_times = [self.arm.frame_times.get(i, 0.) for i in required]
-            if any(abs(now-stamp) > .5 for stamp in frame_times):
+            if any(abs(now-stamp) > FEEDBACK_MAX_AGE_S for stamp in frame_times):
                 raise RuntimeError("某个关节或电机 CAN 帧超过 0.5 秒未更新")
-        if any(abs(now - stamp) > 0.5 for stamp in (joints.time_stamp, status.time_stamp, motors.time_stamp)):
+        if any(abs(now - stamp) > FEEDBACK_MAX_AGE_S for stamp in (joints.time_stamp, status.time_stamp, motors.time_stamp)):
             raise RuntimeError("CAN 关节、状态或电机反馈超过 0.5 秒未更新")
         msg = status.arm_status
         raw = tuple(getattr(joints.joint_state, f"joint_{i}") for i in range(1, 7))
@@ -135,6 +140,98 @@ class PiperDriver:
         """Return fresh feedback, without sending a movement command."""
         return self._raw_state()[1]
 
+    def get_effort(self, *, now=None) -> dict:
+        """Read one fresh joint/gripper effort and motor-health snapshot from the SDK cache.
+
+        Pure passive read of SDK caches — never connects, clears faults, or sends
+        CAN control frames. Raises RuntimeError if required feedback is missing,
+        stale (> FEEDBACK_MAX_AGE_S), or non-finite.
+        """
+        if self.arm is None:
+            raise RuntimeError("PiPER CAN receiver is not connected")
+        arm = self.arm
+
+        # Reuse driver's existing joint/status/low-speed freshness validation first.
+        arm_state = self.get_state()
+        high_spd = arm.GetArmHighSpdInfoMsgs()
+        low_spd = arm.GetArmLowSpdInfoMsgs()
+
+        if hasattr(arm, "frame_times"):
+            with arm.frame_lock:
+                high_times = [arm.frame_times.get(cid, 0.0) for cid in HIGH_SPD_CAN_IDS]
+        else:
+            high_times = [float(getattr(high_spd, "time_stamp", 0.0))]
+        ts_now = time.time() if now is None else float(now)
+        if any(not 0 <= ts_now - t <= FEEDBACK_MAX_AGE_S for t in high_times):
+            raise RuntimeError("High-speed motor effort CAN frames are stale or future-dated")
+        high_stamp = min(high_times)
+
+        joint_effort_nm = []
+        motor_current_a = []
+        motor_speed_rad_s = []
+        motor_temp_c = []
+        foc_temp_c = []
+        bus_voltage_v = []
+        collision_joints = []
+        stall_joints = []
+
+        for i in range(1, 7):
+            hi_m = getattr(high_spd, f"motor_{i}")
+            lo_m = getattr(low_spd, f"motor_{i}")
+            if not getattr(hi_m, "can_id", 0):
+                raise RuntimeError(f"Motor {i} telemetry has not been received yet")
+            effort = float(hi_m.effort) / 1000.0
+            current = float(hi_m.current) / 1000.0
+            speed = float(hi_m.motor_speed) / 1000.0
+            m_temp = float(getattr(lo_m, "motor_temp", math.nan))
+            f_temp = float(getattr(lo_m, "foc_temp", math.nan))
+            vol = float(getattr(lo_m, "vol", math.nan)) / 10.0
+            if not all(math.isfinite(v) for v in (effort, current, speed, m_temp, f_temp, vol)):
+                raise RuntimeError(f"Missing or non-finite motor {i} effort/status telemetry")
+            joint_effort_nm.append(round(effort, 4))
+            motor_current_a.append(round(current, 4))
+            motor_speed_rad_s.append(round(speed, 4))
+            motor_temp_c.append(round(m_temp, 2))
+            foc_temp_c.append(round(f_temp, 2))
+            bus_voltage_v.append(round(vol, 2))
+            if f"J{i}:collision_status" in arm_state.motor_faults:
+                collision_joints.append(i)
+            if f"J{i}:stall_status" in arm_state.motor_faults:
+                stall_joints.append(i)
+
+        grip = self.get_gripper()
+        if not all(math.isfinite(v) for v in (grip.width_mm, grip.effort_nm, grip.feedback_time)):
+            raise RuntimeError("Non-finite gripper feedback")
+
+        feedback_time = min(float(arm_state.feedback_time), high_stamp, float(grip.feedback_time))
+        data_age_ms = max(0, int(round((ts_now - feedback_time) * 1000)))
+        return {
+            "joint_effort_nm": joint_effort_nm,
+            "motor_current_a": motor_current_a,
+            "motor_speed_rad_s": motor_speed_rad_s,
+            "motor_temp_c": motor_temp_c,
+            "foc_temp_c": foc_temp_c,
+            "bus_voltage_v": bus_voltage_v,
+            "gripper_width_mm": round(float(grip.width_mm), 3),
+            "gripper_effort_nm": round(float(grip.effort_nm), 4),
+            "gripper_enabled": bool(grip.enabled),
+            "gripper_error_code": int(grip.error_code),
+            "collision_joints": collision_joints,
+            "stall_joints": stall_joints,
+            "motor_faults": list(arm_state.motor_faults),
+            "arm_status": arm_state.arm_status,
+            "control_mode": arm_state.control_mode,
+            "error_code": int(arm_state.error_code),
+            "enabled": list(arm_state.enabled),
+            # An aggregate SDK stamp is enough for display only. Handover
+            # needs independent samples from all six axes and the gripper.
+            "effort_timestamps": [*high_times, grip.feedback_time] if len(high_times) == 6 else None,
+            "feedback_time": feedback_time,
+            "data_age_ms": data_age_ms,
+            "timestamp_ms": int(round(feedback_time * 1000)),
+            "effort_unit": "N·m",
+        }
+
     def firmware(self, query=False):
         """Only explicit query sends an information request, never a control frame."""
         if query:
@@ -152,7 +249,7 @@ class PiperDriver:
 
     def get_gripper(self):
         msg = self.arm.GetArmGripperMsgs()
-        if abs(time.time() - msg.time_stamp) > .5:
+        if abs(time.time() - msg.time_stamp) > FEEDBACK_MAX_AGE_S:
             raise RuntimeError("夹爪反馈超过 0.5 秒未更新")
         state = msg.gripper_state
         return GripperState(state.grippers_angle / 1000, state.grippers_effort / 1000,
@@ -569,7 +666,7 @@ class PiperDriver:
         return self._wait_confirmation(lambda s: s.control_mode == state.control_mode and teaching_stopped(s),
                                        sent_at, "已停止示教活动；未接管电脑控制。")
 
-    def _gripper_command(self, width, torque, enabled=True):
+    def _gripper_command(self, width, torque, enabled=True, *, require_permission=None):
         from agilex.piper.control import ready_to_move
         with self._send_lock:
             self._check_cancelled()
@@ -582,6 +679,10 @@ class PiperDriver:
                     or not math.isfinite(torque) or not 0 < torque <= 1):
                 raise ValueError("夹爪开度或力矩超过限位")
             self._check_cancelled()
+            if require_permission is not None:
+                if not grip.enabled:
+                    raise RuntimeError("Gripper disabled during handover")
+                require_permission()
             self.arm.GripperCtrl(round(width*1000), round(torque*1000), 1 if enabled else 0, 0)
 
     def hold_gripper(self, torque=.5):
@@ -590,19 +691,33 @@ class PiperDriver:
             self._gripper_command(grip.width_mm, torque)
         return self.get_gripper()
 
-    def move_gripper(self, width, torque=.5):
-        self._gripper_command(width, torque)
-        deadline = time.monotonic() + 5
+    def move_gripper(self, width, torque=.5, *, require_permission=None, stall_timeout_s=None):
+        self._gripper_command(width, torque, require_permission=require_permission)
+        last_stamp = time.time()
+        best_error = None
+        progress_at = time.monotonic()
+        deadline = progress_at + GRIPPER_TRAVEL_S
         near_since = None
         try:
             while time.monotonic() < deadline:
                 self._check_cancelled()
                 grip = self.get_gripper()
-                self._gripper_command(width, torque)
-                if grip.enabled and abs(grip.width_mm-width) <= .5:
+                error = abs(grip.width_mm - width)
+                if stall_timeout_s is not None and grip.feedback_time > last_stamp:
+                    last_stamp = grip.feedback_time
+                    # Ignore echoed effort. Include startup latency in the
+                    # calibrated no-progress window, regardless of CAN rate.
+                    if best_error is None or error < best_error:
+                        best_error = error
+                        progress_at = time.monotonic()
+                if (stall_timeout_s is not None and error > .5
+                        and time.monotonic() - progress_at >= stall_timeout_s):
+                    raise RuntimeError("Gripper stopped short of target; contact unverified")
+                self._gripper_command(width, torque, require_permission=require_permission)
+                if grip.enabled and error <= .5:
                     if near_since is None:
                         near_since = time.monotonic()
-                    elif time.monotonic()-near_since >= .5:
+                    elif time.monotonic()-near_since >= GRIPPER_SETTLE_S:
                         return grip
                 else:
                     near_since = None
@@ -611,8 +726,10 @@ class PiperDriver:
         except BaseException:
             try:
                 with self._send_lock:
-                    # One measured-width hold may follow cancellation.
-                    permission = getattr(self, 'require_control_permission', None)
+                    # Cancellation may hold once only while permission remains.
+                    permission = require_permission
+                    if permission is None:
+                        permission = getattr(self, 'require_control_permission', None)
                     if permission is not None:
                         permission()
                     from agilex.piper.control import ready_to_move

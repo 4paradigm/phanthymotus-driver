@@ -44,6 +44,67 @@ limit. Reset is a trajectory, not firmware reset, zero calibration or error
 clearing; its target and source appear in Get status. Physical return paths and
 stopping latency require separate supervised acceptance.
 
+## Optional Force interact card
+
+Enable `force_interact.enabled` only for supervised acceptance until hardware
+validation is recorded. The card defaults to disabled. `read_effort` uses the
+existing CAN connection. Joint and gripper effort are estimates from motor
+feedback, not wrist force measurements. Verify SDK units, idle noise, a
+deliberate pull and stop behavior on the installed firmware before deployment.
+
+Enabling the card alone permits telemetry only. Under force_interact,
+configure each direction separately (handover_give and handover_receive).
+Each mapping requires a measured threshold_nm floor, confirm_samples
+minimum (2–20), confirm_duration_s and torque_nm cap. The same dominant
+source must exceed the threshold for both the sample count and duration.
+Measure the duration against transient bumps and intentional pulls.
+Set open_width_mm for give and close_width_mm for receive in the respective
+profile. Use a reachable opening calibrated for the intended object under
+load. Requests can reduce travel only. A blockage before this target remains
+an error because contact alone cannot distinguish a grasp from an obstruction.
+Passive read_effort remains available after stop on an existing connection.
+Record machine, firmware, payload, pose, idle noise, trigger traces and
+stop latency for both stop actions before deployment. Recalibrate when
+the setup changes. Polling and baseline sizes remain estimates.
+
+Start the card with the arm pre-positioned. Each `handover_give` (open) or
+`handover_receive` (close) requires manual motion permission and explicit
+`workspace_clear=true`. Confirm that fingers are clear of the gripper.
+Each baseline and trigger sample requires new timestamps from all six
+high-speed motor frames and the gripper. An SDK with only an aggregate
+timestamp supports passive telemetry but cannot trigger a handover.
+Both directions require a deployment-only `stall_timeout_s` in each profile.
+Measure the longest normal startup and travel pause separately for opening
+and closing under supervision. Select a
+no-progress window above that pause within 0.05–4.5 s. These software
+bounds span one polling interval up to the 5 s travel budget minus 0.5 s
+for settling. They do not replace measurements on the deployed gripper.
+Without fresh progress outside the 0.5 mm arrival tolerance, the driver
+attempts a hold and reports an error. Echoed torque cannot confirm contact.
+Only reaching the target returns `target_width`,
+which does not verify object retention.
+The driver checks travel direction before waiting and again before motion.
+Stale feedback or a motor fault (including `collision_status` or
+`stall_status`) aborts the wait even during a sustained pull. These flags
+never count as contact. Verify on the installed firmware that normal
+handover does not trip protection. Do not bypass a fault to complete it.
+The shared PiPER completion path reports
+fast outcomes directly and delivers longer tasks via ACP with a 120 s timeout
+to cover up to 90 s waiting plus gripper travel and delivery.
+`stopmotion` interrupts the active handover. Arm control's Stop also
+interrupts a handover during the wait or gripper travel. The force card's
+`stop` also closes the card
+and revokes manual permission. A cancellation may send one measured-width
+hold only while motion permission remains. Revocation blocks the hold too.
+Check actual standstill after cancellation. A stop request cannot guarantee
+that the controller has abandoned its last target.
+
+Verify all six high-speed IDs (0x251–0x256) update within 500 ms on the
+installed firmware. This requirement applies to effort reads and handover
+only. The manual trigger arms a wait for a future event with a fixed
+target width. Review that width before confirming workspace clearance.
+There is no separate preview token for this action.
+
 ## Three-view live video on ALOHA
 
 Set `enabled` to `true` under `three_view` in the PiPER driver configuration

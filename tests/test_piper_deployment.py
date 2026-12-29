@@ -119,6 +119,15 @@ class PiperDiagnosticTests(unittest.TestCase):
                 self.assertEqual(result['control_commands_requested'], 0)
                 self.assertEqual(self.sdk.calls, [])
 
+    def test_optional_force_card_preserves_passive_diagnostics(self):
+        tools = self.bundle.get_all_tools()
+        with patch.object(self.bundle, 'get_all_tools', return_value=tools + [{'name': 'force_interact'}]):
+            result = diagnose.diagnose('http://fake/mcp')
+        self.assertTrue(result['passed'], result['errors'])
+        self.assertIn('force_interact', result['cards'])
+        self.assertEqual(self.read_count, 2)
+        self.assertEqual(self.sdk.calls, [])
+
     def test_removed_interface_fails_before_any_tool_call(self):
         with patch.object(diagnose, 'rpc', side_effect=lambda endpoint, method, params=None:
                 {'tools': [{'name': 'piper_status'}]} if method == 'tools/list' else

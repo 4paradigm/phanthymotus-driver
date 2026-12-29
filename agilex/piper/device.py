@@ -5,7 +5,7 @@ import time
 
 from agilex.piper.cards import TITLES, build_tools
 from agilex.piper.control import healthy, mode_name, ready_to_move, teaching_stopped
-from agilex.piper.runtime import PiperRuntime, confirm, number
+from agilex.piper.runtime import GRIPPER_CARDS, PiperRuntime, confirm, number
 
 
 class PiperPlugin(PiperRuntime):
@@ -207,9 +207,9 @@ class PiperPlugin(PiperRuntime):
     def halt(self, target):
         affected_cards = {'piper_joint', 'piper_enable', 'piper_disable', 'piper_standby', 'piper_can'}
         if target == 'gripper':
-            affected_cards = {'piper_gripper'}
+            affected_cards = GRIPPER_CARDS
         elif target == 'all':
-            affected_cards |= {'piper_gripper', 'piper_photo'}
+            affected_cards |= GRIPPER_CARDS | {'piper_photo'}
         with self.lifecycle:
             self.previews.invalidate()
             active = self.active_card
@@ -218,9 +218,7 @@ class PiperPlugin(PiperRuntime):
                 in_scope = self.active_object == ('arm' if target == 'arm' else 'gripper')
             affected = self.gate.locked() and in_scope
             if affected:
-                self.cancel.set()
-                if self.driver is not None and active != 'piper_photo':
-                    self.driver.cancel_motion()
+                self._cancel_active_locked()
         return {'state': 'stopping' if affected else 'idle', 'operation_stopping': affected,
                 'active_card': active, 'motor_torque_released': False,
                 'message': '已请求取消并尽力保持；请读取反馈和完成结果' if affected else '本驱动当前没有所选范围内的动作',
@@ -236,6 +234,11 @@ def build_plugins(config, namespace, ros2):
     runtime = UnifiedControlPlugin(config, namespace, ros2)
     plugins = add_intent_monitor([runtime], config, ros2, joints_card=True)
     plugins = [*add_camera_live(plugins, config, ros2, sensor_card=True), PiperCameraDepth(runtime, ros2)]
+    force_cfg = config.get('force_interact') or {}
+    if force_cfg.get('enabled') is True:
+        from agilex.piper.force_interact import PiperForceInteractPlugin
+
+        plugins.append(PiperForceInteractPlugin(runtime, config))
     three_view = config.get('three_view') or {}
     if three_view.get('enabled', False):
         from agilex.piper.three_view_card import ThreeViewLive
