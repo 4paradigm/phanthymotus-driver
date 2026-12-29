@@ -459,7 +459,7 @@ class CardTests(Mp4Fixture):
                 spec = self.card.get_tool()["inputSchema"]["x-completion"]
                 self.assertEqual(pending["expected_duration_s"] + spec["grace"], 30)
                 token, = marked_strings(pending)
-            result = token.future.result(timeout=2)
+            result = self.card._marks[str(token)].result(timeout=2)
             self.assertEqual((result["state"], result["requested_action"]), (outcome, "draw"))
             self.assertIsNone(result["playback_completed"])
             notify.assert_not_called()
@@ -563,7 +563,7 @@ class CardTests(Mp4Fixture):
             with patch.object(media, "MAX_IMAGE_BYTES", 50 if path == "/large" else len(picture)):
                 reply = self.send("show_image", {"path": origin + path})
                 if reply["state"] == "pending":
-                    reply = reply["action_id"].future.result(timeout=media.SUBMISSION_SECONDS)
+                    reply = self.card._marks[reply["action_id"]].result(timeout=media.SUBMISSION_SECONDS)
                 self.assertEqual(reply["request_sent"], path.startswith("/ok"))
             os.environ["Q1_SCREEN_IMAGE_ORIGINS"] = origin
         self.assertEqual(seen, ["/redirect", "/large", "/ok?rev=1"])

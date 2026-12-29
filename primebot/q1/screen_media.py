@@ -249,14 +249,15 @@ def render_image_bytes(data, args):
 
 
 class ScreenAction(str):
-    """Only the first MCP reply carries this mark. Status queries use plain strings."""
+    """Only the first MCP reply carries this mark. Status queries use plain strings.
 
+    No instance state: ``jsonable`` tests ``str`` before ``__dict__`` today, and
+    a future kept here would leak into the reply if that order ever changed.
+    The card holds the submission in ``_marks`` keyed by the token instead.
+    """
+
+    __slots__ = ()
     response_mark = "q1_screen_submission"
-
-    def __new__(cls, value, future):
-        token = super().__new__(cls, value)
-        token.future = future
-        return token
 
 
 class ScreenMediaCard:
@@ -280,6 +281,7 @@ class ScreenMediaCard:
         self.transfer = ScreenTransfer()
         self._history = {}
         self._completed = deque()
+        self._marks = {}
         self._state = threading.Condition()
         self._closing = threading.Event()
         self._inflight = set()
@@ -451,7 +453,9 @@ class ScreenMediaCard:
             with self._state:
                 self._completed.append(key)
                 if len(self._completed) > HISTORY_SIZE:
-                    del self._history[self._completed.popleft()]
+                    expelled = self._completed.popleft()
+                    self._history.pop(expelled, None)
+                    self._marks.pop(expelled[1], None)
 
         with self._state:
             self._history[key] = (action, future)
@@ -472,7 +476,7 @@ class ScreenMediaCard:
         if not isinstance(token, ScreenAction):
             return
         with self._state:
-            future, token.future = token.future, None
+            future = self._marks.pop(str(token), None)
             if future is None:
                 return
             # Hand off the shutdown wait to the actual notification. The
@@ -526,7 +530,9 @@ class ScreenMediaCard:
             # A direct caller may never hand an ACP token back to response_sent.
             future.add_done_callback(self._finished)
             if not poll:
-                token = ScreenAction(token, future)
+                token = ScreenAction(token)
+                with self._state:
+                    self._marks[str(token)] = future
             return self._pending(field, token, action)
         self._finished(future)
         return result
