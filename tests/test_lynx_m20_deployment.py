@@ -184,7 +184,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
-                        extra = {"odometry", "navigation", "gas_sensor"} if variant == "pro" else set()
+                        extra = {"odometry", "navigation", "gas_sensor", "auto_charge"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         for plugin in plugins:
                             if isinstance(plugin, (device.M20HibernatePlugin, device.M20MotionPlugin,
@@ -222,6 +222,12 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                             self.assertFalse(info["fresh"])
                                             self.assertEqual("idle", bundle.dispatch(name, {"action":"stop"})["state"])
                                             sock.assert_not_called()
+                                        continue
+                                    if name == "auto_charge":
+                                        for action in ("info", "start", "status", "stop"):
+                                            result = bundle.dispatch(name, {"action": action})
+                                            self.assertEqual(result["state"], "disabled")
+                                            self.assertFalse(result["ready"])
                                         continue
                                     if name == "model":
                                         self.assertIn("urdf", bundle.dispatch(name, {}))

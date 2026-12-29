@@ -74,10 +74,16 @@ class AutoCharge:
     def busy(self):
         return self._activity() is not None
 
-    def get_tools(self):
-        return [self.get_tool()] if self.enabled else []
+    def _disabled_message(self):
+        if not self.native.enabled:
+            return "M20 Pro 自主充电已停用，请检查 basic_server.enabled 和 auto_charge.enabled。"
+        return ("M20 Pro 自主充电仅供查看。请先按本机充电电流方向设置 auto_charge.current_sign "
+                "为 1 或 -1，再设置 auto_charge.enabled=true 并重启驱动。")
 
     def get_tool(self):
+        if not self.enabled:
+            return tool("auto_charge", "actuator", self._disabled_message(),
+                        action_schema({"status": ([], "查看停用原因和启用方法")}, {}))
         schema = action_schema({
             "dock": (["confirm_at_dock"], "现场确认桩前安全后进桩"),
             "cancel": ([], "取消进桩或退出充电桩，包括遥控器发起的充电"),
@@ -364,11 +370,13 @@ class AutoCharge:
 
     def dispatch(self, action, args):
         # Canvas lifecycle calls never move the robot or wait on TCP.
+        if not self.enabled:
+            if action in ("info", "start", "stop", "status"):
+                return {"state": "disabled", "ready": False, "message": self._disabled_message()}
+            raise RuntimeError("auto_charge disabled")
         if action in ("info", "start", "stop"):
             state = "idle" if action == "stop" or self.done.is_set() else "ready"
-            if not self.enabled:
-                state = "disabled"
-            elif state == "ready" and (self._start_error or not self.ready):
+            if state == "ready" and (self._start_error or not self.ready):
                 state = "error"
             return {"state": state, **self.status(cached=True)}
         if action == "status":

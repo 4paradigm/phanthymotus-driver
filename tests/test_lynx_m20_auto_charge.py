@@ -235,10 +235,16 @@ class TestDirectDock:
         assert not self.update(0)["busy"]
 
     @pytest.mark.parametrize("native_enabled", [False, True])
-    def test_disabled_tool_hidden(self, native_enabled):
+    def test_disabled_tool_visible_read_only(self, native_enabled):
         self.nodes.native.enabled = native_enabled
         card = AutoCharge(self.nodes, {"enabled": not native_enabled}, "test")
-        assert not DriverBundle([card]).get_all_tools()
+        bundle = DriverBundle([card])
+        definition, = bundle.get_all_tools()
+        assert definition["inputSchema"]["properties"]["action"]["enum"] == ["status"]
+        assert "topic_out" not in definition
+        status = bundle.dispatch("auto_charge", {"action": "status"})
+        assert not status["ready"] and status["state"] == "disabled"
+        assert ("auto_charge.enabled" if native_enabled else "basic_server.enabled") in status["message"]
         assert card.dispatch("start", {})["state"] == "disabled"
         self.request.assert_not_called()
 
@@ -286,13 +292,8 @@ class TestDirectDock:
     def test_chassis_guards(self, action, target, key, value):
         self.basic["Charge"] = 2 if action == "cancel" else 0
         setattr(self if target == "self" else getattr(self, target), key, value)
-        if not self.card.enabled:
-            assert self.run(action) is None
-            with pytest.raises(RuntimeError, match="disabled"):
-                self.card.dispatch(action, {"confirm_at_dock": True})
-        else:
-            with pytest.raises(RuntimeError):
-                self.run(action)
+        with pytest.raises(RuntimeError):
+            self.run(action)
         assert self.card.busy == (action == "cancel" and self.card.enabled)
         self.request.assert_not_called()
 

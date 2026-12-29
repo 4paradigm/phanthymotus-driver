@@ -161,7 +161,7 @@ M20 Pro 真机测试由作者报告已通过休眠卡流程。后续共享运动
 
 设置 `M20_MODEL_VARIANT=pro` 后，默认关闭自动进桩，`auto_charge.current_sign: 0` 表示尚未标定。请在每台机器人上核对充电电流极性，正向填 `1`，负向填 `-1`，再配置 `auto_charge.enabled: true`。Pro 的 `charging.start_charging`（TCP 和 ROS 2）与 `auto_charge.dock` 共用确认和底盘检查，均须显式传 `confirm_at_dock=true`。该卡与电池卡共用一个 BMS 订阅，隐藏电池卡仍可确认充电。订阅失败时，自动充电卡会提示故障，禁止进桩，退桩和恢复操作仍需通过反馈检查。
 
-关闭 `auto_charge.enabled` 或 `basic_server.enabled` 时，工具列表隐藏 `auto_charge`，Pro 旧卡进桩与复位也会拒绝执行。此时旧卡退桩仍走原有驱动路径。启用时，旧卡 `charging.reset` 也必须传入 `confirm=true`，并经过相同的反馈检查。
+关闭 `auto_charge.enabled` 或 `basic_server.enabled` 时，Pro 的工具列表仍显示 `auto_charge`，仅提供 `status` 查看停用原因和启用方法，不发布状态话题。Standard 不注册此卡。此时Pro 旧卡进桩与复位也会拒绝执行。此时旧卡退桩仍走原有驱动路径。启用时，旧卡 `charging.reset` 也必须传入 `confirm=true`，并经过相同的反馈检查。
 
 - `dock` 必须显式传入 `confirm_at_dock=true` 请求进桩。请先确认机器人已在反光柱桩前站立、通道清空、现场独占控制且急停可用。机器人须已唤醒，处于手动或导航模式，导航空闲且无其他运动。启动卡片不会触发进桩，驱动不规划路线、不自动重试，也不设进桩时限。
 - 软急停后，现场确认已经解除急停并检查周围环境，再调用 `rearm` 并传 `confirm=true`。要求急停后的新反馈显示 HES=0、导航空闲且无本地运动。此操作只清除本卡的急停锁存，不会解除硬件急停、发运动指令或清除未确认的命令。仍在桩上时按需调用 `cancel`。
