@@ -22,6 +22,6 @@ COPY main.py device.py basic_server.py domain_bridge.py m20_model.py battery.py 
 COPY resource/ /work/deep_robotics/lynx_m20/resource/
 COPY deploy/ /deploy/
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 RCUTILS_COLORIZED_OUTPUT=0 PYTHONUNBUFFERED=1 PYTHONPATH=/work
-RUN /bin/bash -c 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && python3 -B -c "from audio_msgs.msg import AudioChunk; AudioChunk(); from deep_robotics.lynx_m20 import audio_common, hikvision_audio, microphone"'
+RUN /bin/bash -c 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && python3 -B -c "from requests.adapters import HTTPAdapter; assert callable(HTTPAdapter.build_connection_pool_key_attributes); from audio_msgs.msg import AudioChunk; AudioChunk(); from deep_robotics.lynx_m20 import audio_common, hikvision_audio, microphone"'
 EXPOSE 15716
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /lynx_m20_ws/install/setup.bash && python3 /work/deep_robotics/lynx_m20/main.py"]

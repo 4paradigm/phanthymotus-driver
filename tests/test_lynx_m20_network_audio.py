@@ -307,9 +307,12 @@ class TransportTests(unittest.TestCase):
         transport.control.request.side_effect = TimeoutError
         with self.assertRaises(TimeoutError):
             transport._xml("PUT", CHANNEL + "/close", b"")
-        connect, read = transport.control.request.call_args.kwargs["timeout"]
-        # One Digest challenge per control call and a pending stream read.
-        self.assertLess(3 * 2 * (connect + read) + 3, 20)
+        control = transport.control.request.call_args.kwargs["timeout"]
+        with self.assertRaises(TimeoutError):
+            transport._request(transport.control, "GET", CHANNEL + "/audioData", stream=True)
+        stream = transport.control.request.call_args.kwargs["timeout"]
+        # Include connection setup, a Digest retry and all three cleanup requests.
+        self.assertLess(2 * (sum(stream) + 3 * control.total), 20)
 
     def test_secret_and_xml_errors_reject_without_disclosing_content(self):
         import io

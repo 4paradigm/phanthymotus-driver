@@ -207,7 +207,7 @@ class StreamingTests(unittest.TestCase):
                     return result
 
                 with patch.object(audio.transport, "_xml", pause):
-                    start = threading.Thread(target=card.dispatch, args=("start", {"input_topic": "/pcm"}))
+                    start = threading.Thread(target=card.dispatch, args=("start", {}))
                     start.start()
                     self.assertTrue(applied.wait(2))
                     bundle.stop_all()
@@ -219,18 +219,18 @@ class StreamingTests(unittest.TestCase):
                 # An MCP handler may have obtained the bundle before shutdown.
                 with patch.object(audio.transport, "open", side_effect=AssertionError) as opened:
                     for plugin in plugins:
-                        late = bundle.dispatch(plugin.PREFIX, {"action": "start", "input_topic": "/pcm"})
+                        late = bundle.dispatch(plugin.PREFIX, {"action": "start"})
                         self.assertEqual("error", late["state"])
                     opened.assert_not_called()
                 bundle.start_all()
 
             state.config = ORIGINAL.replace(b"LineIn", b"MicIn")
             for card in plugins:
-                result = card.dispatch("start", {"input_topic": "/pcm"})
+                result = card.dispatch("start", {})
                 self.assertIn("baseline", result["last_error"])
                 self.assertEqual(0, state.opens)
                 with patch.object(audio.transport, "_session", side_effect=OSError("private")):
-                    result = card.dispatch("start", {"input_topic": "/pcm"})
+                    result = card.dispatch("start", {})
                     self.assertEqual("OSError", result["last_error"])
 
     def test_http_microphone_digest_reconnect_and_restore(self):

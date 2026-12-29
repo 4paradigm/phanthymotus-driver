@@ -5,7 +5,7 @@ import time
 from common.vendor_runtime import action_schema, tool
 from deep_robotics.lynx_m20.audio_common import AudioActions, public_error, FORMAT, FRAME_BYTES, MESSAGE_TYPE
 
-FIRST_CHUNK_TIMEOUT = 10  # One Digest exchange, two (2 s connect + 3 s read) budgets.
+FIRST_CHUNK_TIMEOUT = 10  # Estimate: one Digest exchange plus a short reconnect allowance.
 CAPTURE_BYTES = 2 * FRAME_BYTES  # 640 samples, above the Core ASR minimum of 512.
 
 

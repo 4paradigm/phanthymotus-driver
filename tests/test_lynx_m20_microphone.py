@@ -45,7 +45,7 @@ class Tests(unittest.TestCase):
                 patch.object(audio_common, "SYNC_WAIT", 0.02), \
                 patch.object(audio_common, "acp_notify", side_effect=lambda *a, **k: notified.set() or False) as notify:
             self.assertIn("start", card.get_tool()["inputSchema"]["x-completion"]["actions"])
-            result = card.dispatch("start", {"input_topic": "/pcm"})
+            result = card.dispatch("start", {})
             self.assertEqual("starting", result["state"])
             info = card.dispatch("info", {})
             self.assertEqual("starting", info["state"])
