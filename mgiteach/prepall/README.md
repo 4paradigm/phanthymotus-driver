@@ -22,7 +22,11 @@ Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/ser
 
 ### 实验脚本执行卡 experiment_script
 
-将一个非空脚本拖到卡片，或点击“选择文件”，立即通过 Agent Core 上传至驱动。单文件上限 64 MiB，不限制扩展名。按存储文件名跨日期查重，不区分大小写。同名时拒绝覆盖，可改名另存或取消。点击“检查上传”（check_upload）仅检查已上传文件，返回文件名、大小和驱动内路径，不解析、运行或下发脚本。默认目录为容器内 /work/uploads，按日期分组，不按时间自动清理，容器重建后可能需要重新上传。需配套支持 x-drop-file 的画布。
+将一个非空脚本拖到卡片，或点击“选择文件”，立即通过 Agent Core 上传至驱动。单文件上限 64 MiB，不限制扩展名。按存储文件名跨日期查重，不区分大小写。同名时拒绝覆盖，可改名另存或取消。点击“检查上传”（check_upload）仅检查已上传文件，返回文件名、大小和驱动内路径，不解析、运行或下发脚本。需配套支持 x-drop-file 的画布。
+
+按 `deploy/service.yml` 部署时，开发板目录 `/opt/phanthy-motus/data/prepall-scripts` 挂载到容器的 `/work/uploads`。脚本按日期分组，不自动清理。保留该目录并在同一开发板上重新挂载后，重建容器仍能读取原文件，重名检查继续生效。请留意磁盘空间。
+
+首次从未挂载目录的旧版本升级时，若已有脚本，先暂停上传，在删除旧容器前将 `embodied-mgiteach-prepall:/work/uploads/.` 的内容复制到开发板上的空目录 `/opt/phanthy-motus/data/prepall-scripts`，保留日期和子目录结构。核对文件后再重建容器。若目标目录已有文件，请先单独备份并检查重名，避免覆盖。
 
 ### 实验历史 experiment_history
 

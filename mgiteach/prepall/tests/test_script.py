@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import yaml
+
 here = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(here), str(here.parents[1])]
 from common import file_intake
@@ -31,6 +33,21 @@ class ScriptTests(unittest.TestCase):
                            "Content-Length": str(len(body)), "X-Access-Token": "test"}
         self.assertTrue(serve_script_upload(handler))
         return handler.send_response.call_args.args[0], json.loads(handler.wfile.getvalue())
+
+    def test_script_mount_matches_upload_directory(self):
+        service = yaml.safe_load((here / "deploy/service.yml").read_text())["mgiteach-prepall"]
+        self.assertIn("FILE_INTAKE_DIR=/work/uploads", service["environment"])
+        self.assertIn("/opt/phanthy-motus/data/prepall-scripts:/work/uploads", service["volumes"])
+        self.assertIn("/opt/phanthy-motus/data/prepall-history:/var/lib/prepall", service["volumes"])
+
+    def test_existing_upload_available_to_fresh_card(self):
+        status, saved = self.upload("script-1", "original")
+        self.assertEqual(status, 200)
+        self.card.stop()
+        fresh = ScriptCard()
+        receipt = fresh.dispatch("check_upload", {"script_file": saved["path"]})
+        self.assertEqual(Path(receipt["path"]).read_bytes(), b"original")
+        self.assertEqual(self.upload("script-2", "replacement")[0], 409)
 
     def test_receipt_and_same_name(self):
         self.assertEqual(self.card.get_tool()["type"], "actuator")
