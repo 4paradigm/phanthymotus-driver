@@ -1,9 +1,11 @@
 """Exercise both charging cards through the SDK with a simulated robot."""
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import pytest
+import yaml
 
 from common.vendor_runtime import DriverBundle
 from deep_robotics.lynx_m20 import basic_server, device
@@ -43,7 +45,8 @@ class TestDirectDock:
 
         tcp.recv.side_effect = reply
         self.bms = Mock(subscribed=True, stale_after_s=3)
-        self.card = AutoCharge(self.nodes, {"enabled": True, "current_sign": 1}, "test", clock=lambda: self.now, battery=self.bms)
+        settings = yaml.safe_load(Path(device.__file__).with_name("config.yaml").read_text(encoding="utf8"))
+        self.card = AutoCharge(self.nodes, settings["auto_charge"], "test", clock=lambda: self.now, battery=self.bms)
         self.nodes.auto_charge = self.card
         self.card.ready = True
         self.nodes.publish_motion_event, self.nodes.stop_velocity = Mock(), Mock()

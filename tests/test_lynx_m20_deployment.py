@@ -157,7 +157,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         from common.vendor_runtime import DriverBundle
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
-        self.assertEqual({"enabled": False, "current_sign": 0}, config["auto_charge"])
+        self.assertEqual({"enabled": True, "current_sign": 1}, config["auto_charge"])
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
         removed = {"motion_info", "errors", "capabilities", "ros_graph", "device"}
@@ -224,10 +224,11 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                             sock.assert_not_called()
                                         continue
                                     if name == "auto_charge":
-                                        for action in ("info", "start", "status", "stop"):
-                                            result = bundle.dispatch(name, {"action": action})
-                                            self.assertEqual(result["state"], "disabled")
-                                            self.assertFalse(result["ready"])
+                                        self.assertTrue(nodes.auto_charge.enabled)
+                                        self.assertEqual(nodes.auto_charge.sign, 1)
+                                        params = card["inputSchema"]["x-action-params"]
+                                        self.assertIn("confirm_at_dock", params["dock"]["params"])
+                                        self.assertIn("confirm", params["reset"]["params"])
                                         continue
                                     if name == "model":
                                         self.assertIn("urdf", bundle.dispatch(name, {}))
