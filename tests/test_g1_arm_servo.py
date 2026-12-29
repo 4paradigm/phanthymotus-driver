@@ -94,6 +94,7 @@ def test_live_writer_and_watchdog(monkeypatch):
     monkeypatch.setattr(servo, "RAMP_HZ", 1)
     monkeypatch.setattr(servo.time, "sleep", lambda _: None)
     assert start(card)["state"] == "running"
+    assert card.occupies_arms()
     assert factory.call_args.kwargs["grippers"] is False
     assert sdk.publish_servo_position.call_args.args[0][0] == .2
     sdk.weight = 1.
@@ -103,11 +104,15 @@ def test_live_writer_and_watchdog(monkeypatch):
     card.sink._clock = lambda: card.sink._last_apply_ms + 300
     card.tick()
     assert card.sink.stats()["holding"] and sdk.publish_servo_position.call_count == writes
+    assert card.dispatch("pause", {})["state"] == "paused"
+    assert card.occupies_arms()
     sdk.publish_servo_position.return_value = False
     assert card.dispatch("stop", {})["state"] == "error"
+    assert card.occupies_arms()
     assert start(card)["state"] == "error"
     sdk.publish_servo_position.return_value = True
     assert card.dispatch("stop", {})["state"] == "idle"
+    assert not card.occupies_arms()
     assert sdk.publish_servo_position.call_args.kwargs["weight"] == 0.
     sdk.close.assert_called_once()
 
@@ -209,3 +214,18 @@ def test_model_publisher_and_cleanup(monkeypatch):
     assert node.create_publisher.return_value.publish.call_args.args[0].data == card.xml
     card.stop()
     node.destroy_node.assert_called_once()
+
+
+def test_waist_and_arm_servo_exclude_each_other():
+    from unitree.g1.waist import WaistPlugin
+
+    card, _ = setup_card(dry_run=False)
+    waist = WaistPlugin(None, None, lambda: {"available": True}, None, servos=[card])
+    for action in ("start", "resume"):
+        assert waist.conflicts(card.get_tool(), action, {})
+    for action in ("pause", "stop", "info"):
+        assert not waist.conflicts(card.get_tool(), action, {})
+    waist.check_owners()
+    card.channel = Mock()
+    with pytest.raises(ValueError, match="arm_servo"):
+        waist.check_owners()

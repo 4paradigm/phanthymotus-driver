@@ -358,18 +358,32 @@ class RobotReferenceBus:
             self.transmitted = False
 
 
-class JointRepeatChannel:
-    """Replace legacy per-call arm repeat threads with one cancellable owner.
+class _NoLease:
+    def acquire(self):
+        pass
 
-    This is for the existing arm_control compatibility entry, not PICO IK.
+    def release(self):
+        pass
+
+
+class JointRepeatChannel:
+    """Replace legacy per-call joint repeat threads with one cancellable owner.
+
+    Used by the arm_control compatibility entry (not PICO IK) and head_control.
     A new command joins the previous repeater before sending; stop returning
-    confirms software write completion, not physical stopping.
+    confirms software write completion, not physical stopping. Only arm
+    writers take the cross-process arm lease; pass lock_path=None otherwise.
+    ``kind`` names the writer in its thread and errors, independent of the lease.
     """
-    def __init__(self, lock_path):
+    def __init__(self, lock_path, kind="arm"):
         self.lock = threading.RLock()
         self.cancel = threading.Event()
         self.thread = None
-        self.lease = ArmLease(lock_path)
+        self.kind = kind
+        self.lease = ArmLease(lock_path) if lock_path is not None else _NoLease()
+        # Arm and head writers stay distinguishable in errors and thread dumps.
+        self.stop_unconfirmed = f"{kind}_write_thread_stop_unconfirmed"
+        self.thread_name = f"a3-{kind}-repeat"
         self.last_error = None
 
     def _stop(self):
@@ -377,7 +391,7 @@ class JointRepeatChannel:
         if self.thread:
             self.thread.join(1.)
             if self.thread.is_alive():
-                raise RuntimeError("arm_write_thread_stop_unconfirmed")
+                raise RuntimeError(self.stop_unconfirmed)
             self.thread = None
         self.lease.release()
 
@@ -387,7 +401,7 @@ class JointRepeatChannel:
 
     def send(self, publish, duration_ms):
         if not callable(publish) or type(duration_ms) is not int or duration_ms < 0:
-            raise ValueError("invalid_arm_repeat_request")
+            raise ValueError(f"invalid_{self.kind}_repeat_request")
         with self.lock:
             self._stop()
             self.lease.acquire()
@@ -418,7 +432,7 @@ class JointRepeatChannel:
                     self.last_error = str(exc)
                 finally:
                     self.lease.release()
-            self.thread = threading.Thread(target=repeat, name="a3-arm-repeat", daemon=True)
+            self.thread = threading.Thread(target=repeat, name=self.thread_name, daemon=True)
             try:
                 self.thread.start()
             except BaseException:

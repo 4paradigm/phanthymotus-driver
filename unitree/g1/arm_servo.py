@@ -79,6 +79,11 @@ class G1ArmServo:
         self.paused = self.releasing = False
         self.last = None
 
+    def occupies_arms(self):
+        # Pause keeps the SDK channel. Only successful handback releases it.
+        with self.lock:
+            return self.channel is not None
+
     def get_tool(self):
         return {
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
