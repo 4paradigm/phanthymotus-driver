@@ -62,7 +62,10 @@ class ScreenMediaTests(unittest.TestCase):
                 self.assertIn("mp4", error)
                 self.assertIn(error, str(log.call_args_list))
                 self.assertIn(error, card.dispatch("ui", {})["html"])
-                self.assertIn(error, card.get_tool()["inputSchema"]["properties"]["path"]["description"])
+                schema = card.get_tool()["inputSchema"]
+                self.assertIn(error, schema["x-action-params"]["show_image"]["description"])
+                self.assertNotIn(error, schema["x-action-params"]["play_video"]["description"])
+                self.assertIn(error, schema["properties"]["action"]["description"])
                 self.request.reset_mock()
                 for action in ("draw", "show_image"):
                     response = card.dispatch(action, {"drawing": "[]", "path": "/demo.png"})
@@ -116,6 +119,16 @@ class ScreenMediaTests(unittest.TestCase):
         for frame in (image, drawing):
             self.assertEqual(frame.getpixel((400, 240)), (128, 0, 0))
             self.assertEqual(frame.getpixel((0, 0)), (0, 0, 0))
+
+    def test_oversized_image_rejected_before_encoding(self):
+        data = BytesIO()
+        Image.new("RGB", (2, 2)).save(data, format="PNG")
+        with patch.object(Image, "MAX_IMAGE_PIXELS", 1):
+            result = self.media.dispatch("show_drawing", {"image_base64": base64.b64encode(data.getvalue()).decode()})
+        self.assertEqual((result["state"], result["request_sent"]), ("error", False))
+        self.assertIn("无法读取图片", result["message"])
+        self.encode.assert_not_called()
+        self.request.assert_not_called()
 
     def test_shapes_and_text_survive_a_screen_switch(self):
         items = [

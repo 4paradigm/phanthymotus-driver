@@ -262,7 +262,15 @@ class ScreenTransferTests(Mp4Fixture):
         for name in completion["actions"]:
             self.assertIn("duration_sec", actions[name]["params"])
         self.assertIn("animate", actions["draw"]["params"])
-        self.assertIn(transfer.PLAYER_DIR, schema["properties"]["path"]["description"])
+        shared = schema["properties"]["path"]["description"]
+        image = actions["show_image"]["description"]
+        video = actions["play_video"]["description"]
+        self.assertIn(transfer.PLAYER_DIR, image)
+        self.assertIn("HTTP(S)", image)
+        self.assertNotIn("MP4", image + shared)
+        self.assertIn("MP4", video)
+        self.assertNotIn(transfer.PLAYER_DIR, video + shared)
+        self.assertNotIn("HTTP", video + shared)
         self.assertIn('id="video-label">MP4', self.send("ui", {})["html"])
 
     @patch("screen_media.encode_mp4", return_value=CLIP)

@@ -287,10 +287,14 @@ class ScreenMediaCard:
     def get_tool(self):
         from common.vendor_runtime import action_schema, tool
 
+        image_desc = self.mode_error or (
+            f"显示图片。请填写 Q1 本机 {PLAYER_DIR}/ 下的普通图片文件绝对路径（不含子目录），"
+            "或允许来源的 HTTP(S) 图片 URL。")
+        video_desc = "播放视频。请填写 Q1 本机任意目录下可读的 MP4 文件绝对路径。"
         actions = {
             "info": (["action_id", "submission_id"], "查询屏幕和联动状态，或按返回的编号查询一次提交"),
-            "show_image": (["path", "duration_sec"], "显示 Q1 本机图片或允许来源的 HTTP(S) 图片"),
-            "play_video": (["path", "loop_count"], "播放 Q1 本机 MP4"),
+            "show_image": (["path", "duration_sec"], image_desc),
+            "play_video": (["path", "loop_count"], video_desc),
             "show_text": (["text", "font_size", "color", "background", "duration_sec"], "渲染并显示文字"),
             "draw": (["drawing", "background", "duration_sec", "animate"], "渲染并显示 JSON 图元"),
             "show_drawing": (["image_base64", "background", "duration_sec"], "接收已绘制的 PNG/JPEG/WEBP/BMP 图片 Base64"),
@@ -299,14 +303,12 @@ class ScreenMediaCard:
             "start": ([], "画布启动时启用已配置的状态联动"),
             "stop": ([], "画布停止时关闭状态联动，保留手动显示内容"),
         }
-        image_path = self.mode_error or (
-            f"图片使用 {PLAYER_DIR}/ 下的普通文件（不含子目录），也可使用允许来源的 HTTP(S) 图片 URL")
         schema = action_schema(actions, {
             "action_id": {"type": "string", "description": "ACP 动作编号，与 submission_id 二选一"},
             "submission_id": {"type": "string", "description": "画板轮询编号，与 action_id 二选一"},
             "_screen_poll": {"type": "boolean", "default": False,
                              "description": "工作台轮询专用。设为 true 时慢请求返回 submission_id，不发送 ACP 完成通知。"},
-            "path": {"type": "string", "description": f"视频使用 Q1 本机任意目录下可读的 MP4 绝对路径。{image_path}。"},
+            "path": {"type": "string", "description": "本机文件请填写 Q1 本体上的绝对路径。"},
             "loop_count": {"type": "integer", "minimum": 0, "maximum": 2147483647, "default": 1,
                            "description": "循环次数，0 为无限循环"},
             "duration_sec": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5,
@@ -327,6 +329,8 @@ class ScreenMediaCard:
                 '最多 200 个图元，[] 表示清空为背景色。')},
             "image_base64": {"type": "string", "description": "图片原始 Base64（不含 data: 前缀，解码后不超过 2 MiB）"},
         })
+        # The canvas shows field tooltips, while Core splits the actions into separate tools.
+        schema["properties"]["action"]["description"] = f"show_image  {image_desc}\nplay_video  {video_desc}"
         # ACP finishes when PlayEmotion answers, never on an assumed playback timer.
         schema["x-completion"] = {"actions": list(PREPARED_ACTIONS), "timeout": SUBMISSION_SECONDS + ACP_GRACE,
                                   "grace": ACP_GRACE}
@@ -501,9 +505,6 @@ class ScreenMediaCard:
             try:
                 result = self.screen.submit("play_video", {}, self.PREFIX,
                                             requested_action=action, prepare=lambda: self._prepare(action, args))
-            except Image.DecompressionBombError as exc:
-                result = {"state": "error", "accepted": False, "request_sent": False,
-                          "playback_completed": None, "message": str(exc)}
             except Exception as exc:
                 print(f"[screen_media] submission failed: {type(exc).__name__}", flush=True)
                 result = {"state": "unknown", "accepted": None, "request_sent": None,
@@ -556,6 +557,6 @@ class ScreenMediaCard:
             if action in PREPARED_ACTIONS:
                 return self._submit_media(action, args)
             return None
-        except (ValueError, OSError, RuntimeError, Image.DecompressionBombError) as exc:
+        except (ValueError, OSError, RuntimeError) as exc:
             return {"state": "error", "accepted": False, "request_sent": False,
                     "playback_completed": None, "message": str(exc)}
