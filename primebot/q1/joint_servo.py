@@ -21,6 +21,8 @@ WATCHDOG_MS = 300
 MAX_OBS_AGE_MS = 300
 TRACKING_LIMIT_RAD = 0.12
 WAIT_FOR_TRAJECTORY_S = 8
+# The operator can allow extra time for a language-model tool call.
+MAX_WAIT_FOR_TRAJECTORY_S = 25
 OWNER = "joint_servo"
 
 
@@ -142,15 +144,21 @@ class JointServoCard:
         self._last_target = None
         self._last_error = None
         self._run_status = None
+        self._wait_for_trajectory_s = WAIT_FOR_TRAJECTORY_S
 
     def get_tool(self):
         schema = action_schema({
             "start": (["input_topic"], "订阅连接的 IK 输出，保持执行停用"),
-            "enable": (["confirm"], "现场确认后启用双臂执行"),
+            "enable": (["confirm", "wait_for_ik_s"], "现场确认后启用双臂执行"),
             "pause": ([], "停止执行并释放上肢控制权"),
             "stop": ([], "释放控制权并停止订阅"),
             "info": ([], "查看控制接口和执行状态"),
-        }, {"input_topic": {"type": "string"}, "confirm": {"type": "boolean"}})
+        }, {
+            "input_topic": {"type": "string"}, "confirm": {"type": "boolean"},
+            "wait_for_ik_s": {"type": "number", "minimum": WAIT_FOR_TRAJECTORY_S,
+                              "maximum": MAX_WAIT_FOR_TRAJECTORY_S,
+                              "description": "等待首个有效 IK 帧的秒数，默认 8 秒"},
+        })
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "pause"},
                              "on_interrupt_all": {"action": "pause"}}
         schema["x-is-dangerous"] = True
@@ -255,6 +263,9 @@ class JointServoCard:
             return {"state": "error", "message": "请在现场确认机器人站稳且两臂周围无障碍后传入 confirm=true"}
         if not self._topic or not self._model.from_urdf:
             return {"state": "error", "message": "启用前需要已连接的指令话题和本机 Q1 URDF"}
+        wait_s = args.get("wait_for_ik_s", WAIT_FOR_TRAJECTORY_S)
+        if type(wait_s) not in (int, float) or not WAIT_FOR_TRAJECTORY_S <= wait_s <= MAX_WAIT_FOR_TRAJECTORY_S:
+            return {"state": "error", "message": "wait_for_ik_s 必须在 8 至 25 秒之间"}
         if self._worker is not None and self._worker.is_alive():
             return {"state": "error", "message": "执行已经启用或正在释放控制权"}
         with self._lock:
@@ -262,6 +273,7 @@ class JointServoCard:
             self._enabled = True
             self._last_error = None
             self._run_status = {"phase": "acquiring"}
+            self._wait_for_trajectory_s = wait_s
             self._cancel = Event()
         self._worker = Thread(target=self._run, args=(self._cancel,), name="q1-joint-servo", daemon=True)
         self._worker.start()
@@ -343,7 +355,7 @@ class JointServoCard:
         sink = ControlSink(self._descriptor, accept, require_observation=True,
                            future_tolerance_ms=50, require_live_lease=True,
                            min_stamp_ms=time.time_ns() // 1_000_000)
-        waits_until = time.monotonic() + WAIT_FOR_TRAJECTORY_S
+        waits_until = time.monotonic() + self._wait_for_trajectory_s
         vendor_period = 1 / VENDOR_RATE_HZ
         previous_send = time.monotonic() - vendor_period
         expires = None
