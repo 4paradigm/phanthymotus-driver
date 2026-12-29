@@ -409,6 +409,24 @@ class CanvasTests(unittest.TestCase):
             self.assertEqual(ZERO,self.card.output)
         self.worker.call.assert_not_called()
 
+    def test_replayed_sequence_does_not_mask_a_contract_error(self):
+        callback = self.activate()
+        callback(command(17))
+        self.card._tick()
+        previous = self.card.output, self.card.deadline
+        invalid = [{'priority': True}, {'frame_id': 'map'}, {'units': {'linear': 'mm/s'}},
+                   {'schema': 'wrong'}, {'values': [0]*5}, {'values': [0,0,1,0,0,0]},
+                   {'x': .7, 'y': .7}, {'source': 'mcp__actucore__navi_head'}]
+        for edit in invalid:
+            callback(command(16, **edit))
+            self.assertEqual('rejected', self.card.last['verdict'], edit)
+        callback(command(17))
+        self.assertEqual('non_increasing_seq', self.card.last['reason'])
+        self.assertEqual((len(invalid),1,1,17), (self.card.rejected,self.card.dropped,
+                                                  self.card.applied,self.card.last_seq))
+        self.assertEqual(previous, (self.card.output, self.card.deadline))
+        self.worker.call.assert_not_called()
+
     def test_expired_and_stale_are_dropped_but_malformed_frames_are_rejected(self):
         callback=self.activate(dry_run=False,confirm_motion=True)
         self.worker.reset_mock()

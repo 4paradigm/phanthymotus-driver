@@ -295,8 +295,6 @@ class BaseServoPlugin:
             raise ValueError('unexpected_navi_source')
         if type(raw.get('seq')) is not int or raw['seq'] < 0:
             raise ValueError('invalid_navi_seq')
-        if self.last_seq is not None and raw['seq'] <= self.last_seq:
-            return None
         finite_number(raw.get('priority',0),'priority')
         echo = raw.get('control_interface', {})
         if not isinstance(echo, dict) or echo.get('control_interface','motus.control/1') != 'motus.control/1':
@@ -322,11 +320,20 @@ class BaseServoPlugin:
         # Screen pending candidates without advancing sequence, slew or lease.
         # submit() rechecks the command at consumption time.
         outcome = self.sink.validate(raw)
+        if outcome is not None and outcome.verdict != Verdict.DROPPED:
+            return outcome
+        # A replay or expired frame can reach the sink's freshness rejection
+        # before its bounds check. Report bad wiring and limits first.
+        limits = self.raw['limits']
+        if outcome is not None and any(not lo <= v <= hi for v,lo,hi in
+                                       zip(values, limits['lower'], limits['upper'])):
+            raise ValueError('navi_axis_outside_limits')
+        if math.hypot(*values[:2]) > limits['upper'][0]:
+            raise ValueError('linear_speed_outside_limits')
+        if self.last_seq is not None and raw['seq'] <= self.last_seq:
+            return None
         if outcome is not None:
             return outcome
-        # Y1 also constrains the norm, not only the per-axis bounds.
-        if math.hypot(*values[:2]) > self.raw['limits']['upper'][0]:
-            raise ValueError('linear_speed_outside_limits')
         return values
 
     def _screen(self, raw):
