@@ -23,6 +23,16 @@ class Tests(unittest.TestCase):
         from deep_robotics.lynx_m20.hikvision_audio import AudioSession
         return HikvisionMicrophonePlugin(Mock(), "test", {"enabled": True}, AudioSession(Mock(cleanup_failures=[])))
 
+    def test_invalid_callback_refuses_start_without_blocking_stop(self):
+        card = self.card()
+        with patch.object(card, "_start_action") as start:
+            for url in ("https://named.test", "https://localhost.example", "http://named.test", "https://["):
+                with self.subTest(url=url), patch.dict("os.environ", {"AGENT_CORE_URL": url}, clear=True):
+                    self.assertIn("Core", card.dispatch("start", {})["error"])
+                    self.assertEqual("idle", card.dispatch("stop", {})["state"])
+            start.assert_not_called()
+        self.assertEqual("error", card.dispatch("unsupported", {})["state"])
+
     def test_slow_audio_actions_report_once_after_mcp_response(self):
         card = self.card()
         with patch.dict("os.environ", AGENT_CORE_CA_CERT="/missing/core-ca.pem"):
@@ -87,9 +97,9 @@ class Tests(unittest.TestCase):
             self.addCleanup(card.stop)
             self.assertEqual("running", card.dispatch("start", {})["state"])
             with card.lock:
-                worker = card.audio._workers["rx"][0]
+                worker = card.audio._worker[0]
                 fail.set()
-                self.assertTrue(wait_for(lambda: card.audio.info("rx")["state"] == "error"))
+                self.assertTrue(wait_for(lambda: card.audio.info()["state"] == "error"))
                 self.assertTrue(worker.is_alive())
                 with patch.object(worker, "join", side_effect=AssertionError("callback must not be joined")):
                     self.assertEqual("idle", card.stop()["state"])
@@ -123,15 +133,15 @@ class AudioFlowTests(unittest.TestCase):
     def test_hikvision_chunks_meet_core_asr_minimum_and_clear_partial_on_restart(self):
         class Audio:
             state = "idle"
-            def info(self, direction):
+            def info(self):
                 return {"state": self.state, "last_error": None}
-            def start(self, direction, emit=None, **kwargs):
+            def start(self, emit, **kwargs):
                 self.emit = emit
                 self.state = "running"
-                return self.info(direction)
-            def stop(self, direction):
+                return self.info()
+            def stop(self):
                 self.state = "idle"
-                return self.info(direction)
+                return self.info()
         audio = Audio()
         published = []
         core = Mock()
@@ -248,7 +258,7 @@ class AudioFlowTests(unittest.TestCase):
             stopper.join(2)
             self.assertFalse(stopper.is_alive())
             self.assertEqual("error", results[0]["state"])
-            card.audio.stop.assert_called_once_with("rx")
+            card.audio.stop.assert_called_once_with()
         finally:
             lane.publishing.release()
             stopper.join(1)

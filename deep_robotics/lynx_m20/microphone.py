@@ -45,7 +45,7 @@ class HikvisionMicrophonePlugin(AudioActions):
         return self._open(cancelled)
 
     def _info(self):
-        result = self.audio.info("rx")
+        result = self.audio.info()
         return {**result, "capture_timestamp_trusted": False,
                 "chunk_bytes": CAPTURE_BYTES, "chunk_ms": 40,
                 "capture_chunks": self.capture_chunks,
@@ -103,7 +103,7 @@ class HikvisionMicrophonePlugin(AudioActions):
 
             if not self._set_publishing(True):
                 return {**self._info(), "state": "error"}
-            state = self.audio.start("rx", publish, cancelled=cancelled, on_failure=failed)["state"]
+            state = self.audio.start(publish, cancelled=cancelled, on_failure=failed)["state"]
             if state not in ("starting", "running", "reconnecting"):
                 self._set_publishing(False)
                 return self._info()
@@ -124,7 +124,7 @@ class HikvisionMicrophonePlugin(AudioActions):
             try:
                 confirmed = self._set_publishing(False)
             finally:
-                result = self.audio.stop("rx")
+                result = self.audio.stop()
             self.partial_frames_dropped += len(self._partial) // FRAME_BYTES
             self._partial.clear()
             if not confirmed:

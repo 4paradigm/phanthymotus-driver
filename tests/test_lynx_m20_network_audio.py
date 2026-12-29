@@ -24,8 +24,8 @@ class NetworkAudioTests(unittest.TestCase):
         worker.is_alive.return_value = True
         transport = FakeTransport()
         audio = AudioSession(transport)
-        audio._workers["rx"] = (worker, threading.Event())
-        result = audio.stop("rx")
+        audio._worker = (worker, threading.Event())
+        result = audio.stop()
         self.assertEqual(("error", "worker_stop_timeout"), (result["state"], result["last_error"]))
         worker.join.assert_called_once_with(20)
         self.assertEqual(0, transport.closes)
@@ -36,15 +36,15 @@ class NetworkAudioTests(unittest.TestCase):
         transport.receive = Mock(side_effect=requests.Timeout("test-only timeout"))
         audio = AudioSession(transport)
         try:
-            audio.start("rx", lambda data: None)
-            self.assertTrue(wait(lambda: audio.info("rx")["state"] == "error"))
+            audio.start(lambda data: None)
+            self.assertTrue(wait(lambda: audio.info()["state"] == "error"))
             self.assertEqual(3, transport.receive.call_count)
-            self.assertEqual(2, audio.info("rx")["reconnect_attempts"])
-            self.assertEqual("Timeout", audio.info("rx")["last_error"])
-            self.assertFalse(audio.info("rx")["session_open"])
+            self.assertEqual(2, audio.info()["reconnect_attempts"])
+            self.assertEqual("Timeout", audio.info()["last_error"])
+            self.assertFalse(audio.info()["session_open"])
             self.assertEqual(1, transport.closes)
         finally:
-            audio.stop("rx")
+            audio.stop()
 
     def test_tls_failure_is_not_retried(self):
         import requests
@@ -52,14 +52,14 @@ class NetworkAudioTests(unittest.TestCase):
         transport.receive = Mock(side_effect=requests.exceptions.SSLError("test-only trust failure"))
         audio = AudioSession(transport)
         try:
-            audio.start("rx", lambda data: None)
-            self.assertTrue(wait(lambda: audio.info("rx")["state"] == "error"))
+            audio.start(lambda data: None)
+            self.assertTrue(wait(lambda: audio.info()["state"] == "error"))
             self.assertEqual(1, transport.receive.call_count)
-            self.assertEqual(0, audio.info("rx")["reconnect_attempts"])
-            self.assertEqual("SSLError", audio.info("rx")["last_error"])
+            self.assertEqual(0, audio.info()["reconnect_attempts"])
+            self.assertEqual("SSLError", audio.info()["last_error"])
             self.assertEqual(1, transport.closes)
         finally:
-            audio.stop("rx")
+            audio.stop()
 
     def test_receive_reconnects_and_closes_after_stop(self):
         import requests
@@ -77,14 +77,14 @@ class NetworkAudioTests(unittest.TestCase):
         transport.receive = receive
         audio = AudioSession(transport)
         try:
-            audio.start("rx", lambda data: None)
-            self.assertTrue(wait(lambda: audio.info("rx")["frames"] == 1))
-            self.assertEqual(1, audio.info("rx")["reconnect_attempts"])
+            audio.start(lambda data: None)
+            self.assertTrue(wait(lambda: audio.info()["frames"] == 1))
+            self.assertEqual(1, audio.info()["reconnect_attempts"])
             self.assertEqual(1, transport.opens)
             self.assertEqual(0, transport.closes)
-            audio.stop("rx")
+            audio.stop()
         finally:
-            audio.stop("rx")
+            audio.stop()
         self.assertEqual(1, transport.closes)
 
     def test_stop_cancels_an_inflight_device_open_without_starting_audio(self):
@@ -132,14 +132,14 @@ class NetworkAudioTests(unittest.TestCase):
         def fail(*args): raise OSError("test fault")
         t.receive=fail
         a=AudioSession(t)
-        a.start("rx",lambda _:None)
-        self.assertTrue(wait(lambda:a.info("rx")["state"]=="error" and t.closes==1))
-        self.assertNotIn("test fault",a.info("rx")["last_error"])
+        a.start(lambda _:None)
+        self.assertTrue(wait(lambda:a.info()["state"]=="error" and t.closes==1))
+        self.assertNotIn("test fault",a.info()["last_error"])
 
     def test_open_failure_does_not_spawn(self):
         t=FakeTransport(); t.open=Mock(side_effect=OSError("private"))
         a=AudioSession(t)
-        with self.assertRaises(OSError): a.start("rx", lambda _: None)
+        with self.assertRaises(OSError): a.start(lambda _: None)
         self.assertEqual(0,t.closes)
 
 
@@ -190,19 +190,19 @@ class FailureTests(unittest.TestCase):
         t=FakeTransport()
         t.close=Mock(side_effect=OSError("restore failed"))
         a=AudioSession(t)
-        a.start("rx",lambda _:None)
-        a.stop("rx")
-        self.assertEqual("error",a.info("rx")["state"])
-        self.assertEqual("OSError",a.info("rx")["session_error"])
-        with self.assertRaises(RuntimeError): a.start("rx", lambda _: None)
+        a.start(lambda _:None)
+        a.stop()
+        self.assertEqual("error",a.info()["state"])
+        self.assertEqual("OSError",a.info()["session_error"])
+        with self.assertRaises(RuntimeError): a.start(lambda _: None)
         t.close.side_effect=None
-        a.stop("rx")
-        self.assertIsNone(a.info("rx")["session_error"])
-        self.assertFalse(a.info("rx")["session_open"])
+        a.stop()
+        self.assertIsNone(a.info()["session_error"])
+        self.assertFalse(a.info()["session_open"])
 
-        a.start("rx", lambda _: None)
-        self.assertTrue(a.info("rx")["session_open"])
-        a.stop("rx")
+        a.start(lambda _: None)
+        self.assertTrue(a.info()["session_open"])
+        a.stop()
 
     def test_cleanup_does_not_block_status_during_device_restore(self):
         import threading
@@ -210,27 +210,37 @@ class FailureTests(unittest.TestCase):
         transport = FakeTransport()
         transport.close = lambda: (entered.set(), release.wait(3))
         audio = AudioSession(transport)
-        audio.start("rx", lambda _: None)
-        stop = threading.Thread(target=audio.stop, args=("rx",))
+        audio.start(lambda _: None)
+        stop = threading.Thread(target=audio.stop)
         stop.start()
         try:
             self.assertTrue(entered.wait(1))
-            self.assertTrue(audio.info("rx")["closing"])
+            self.assertTrue(audio.info()["closing"])
             self.assertEqual(1, transport.opens)
         finally:
             release.set()
             stop.join(2)
-        self.assertFalse(audio.info("rx")["session_open"])
+        self.assertFalse(audio.info()["session_open"])
 
     def test_repeat_start_stop(self):
         t=FakeTransport()
         a=AudioSession(t)
         for _ in range(20):
-            a.start("rx",lambda _:None)
-            a.stop("rx")
+            a.start(lambda _:None)
+            a.stop()
         self.assertEqual(20,t.opens)
         self.assertEqual(20,t.closes)
-        self.assertFalse(a.info("rx")["session_open"])
+        self.assertFalse(a.info()["session_open"])
+
+    def test_bad_host_has_safe_diagnostic_before_network(self):
+        from deep_robotics.lynx_m20.hikvision_audio import AudioConfigError, HikvisionTransport, tls_settings
+        for value in (None, True, 1, "", "invalid.example", "127.0.0.1/path", "::1"):
+            t = HikvisionTransport({"exclusive": True, "host": value})
+            t._session = Mock()
+            for validate in (t.open, lambda: tls_settings(t.config)):
+                with self.subTest(host=value), self.assertRaisesRegex(AudioConfigError, "M20_AUDIO_HOST"):
+                    validate()
+            t._session.assert_not_called()
 
     def test_config_rejected_before_network(self):
         from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
@@ -364,6 +374,6 @@ class LaunchTests(unittest.TestCase):
         audio = AudioSession(transport)
         with patch("threading.Thread.start", side_effect=RuntimeError("no worker")):
             with self.assertRaisesRegex(RuntimeError, "no worker"):
-                audio.start("rx", lambda data: None)
+                audio.start(lambda data: None)
         transport.close.assert_called_once()
-        assert not audio.info("rx")["session_open"]
+        assert not audio.info()["session_open"]

@@ -1,4 +1,4 @@
-"""Real loopback HTTP/Digest streaming; no device, ALSA or persisted audio."""
+"""Loopback TLS identity, HTTP Digest streaming and rollback without a device."""
 from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -136,6 +136,50 @@ def device_server():
 
 
 class StreamingTests(unittest.TestCase):
+    def test_cn_only_tls_handshake_accepts_only_expected_identity(self):
+        import os
+        import shutil
+        import ssl
+        import subprocess
+        from deep_robotics.lynx_m20.hikvision_audio import DeviceTLSAdapter
+
+        if not hasattr(os, "memfd_create") or not shutil.which("openssl"):
+            self.skipTest("Linux image with OpenSSL required for anonymous certificate files")
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(204)
+                self.end_headers()
+
+        # Keep the synthetic key in anonymous memory, never in the checkout.
+        with os.fdopen(os.memfd_create("key"), "rb") as key, os.fdopen(os.memfd_create("ca"), "rb") as ca:
+            key_path, ca_path = (f"/proc/self/fd/{f.fileno()}" for f in (key, ca))
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-subj", "/CN=audio.test", "-keyout", key_path, "-out", ca_path],
+                           pass_fds=(key.fileno(), ca.fileno()), check=True, capture_output=True, timeout=15)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(ca_path, key_path)
+            with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, requests.Session() as client:
+                client.trust_env = False
+                client.verify = ca_path
+                server.socket = context.wrap_socket(server.socket, server_side=True)
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                url = f"https://127.0.0.1:{server.server_port}/"
+                try:
+                    client.mount(url, DeviceTLSAdapter("audio.test"))
+                    self.assertEqual(204, client.get(url, timeout=2).status_code)
+                    client.get_adapter(url).close()
+                    client.mount(url, DeviceTLSAdapter("wrong.test"))
+                    with self.assertRaises(requests.exceptions.SSLError):
+                        client.get(url, timeout=2)
+                finally:
+                    server.shutdown()
+                    thread.join(2)
+
     def test_bundle_shutdown_after_profile_put_skips_channel_open_and_restores(self):
         from unittest.mock import Mock, patch
         from common.vendor_runtime import DriverBundle
@@ -186,20 +230,20 @@ class StreamingTests(unittest.TestCase):
         with device_server() as (state, audio):
             captured = []
             try:
-                audio.start("rx", captured.append)
+                audio.start(captured.append)
                 until(lambda: state.rx >= 2 and len(captured) >= 4)
                 assert captured[0] == ulaw_to_pcm(bytes([160]) * 160)
                 assert struct.unpack("<h", captured[0][:2])[0] != 0
-                assert audio.info("rx")["reconnect_attempts"] == 1
-                audio.stop("rx")
-                assert audio.info("rx")["state"] == "idle"
-                assert not audio.info("rx")["session_open"]
+                assert audio.info()["reconnect_attempts"] == 1
+                audio.stop()
+                assert audio.info()["state"] == "idle"
+                assert not audio.info()["session_open"]
                 assert state.config == ORIGINAL and state.opens == state.closes == 1
-                audio.start("rx", captured.append)
+                audio.start(captured.append)
                 previous = len(captured)
                 until(lambda: len(captured) > previous)
-                audio.stop("rx")
+                audio.stop()
                 assert state.config == ORIGINAL and state.opens == state.closes == 2
                 assert state.challenges >= 4
             finally:
-                audio.stop("rx")
+                audio.stop()

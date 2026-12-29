@@ -21,9 +21,17 @@ from deep_robotics.lynx_m20.audio_common import AudioConfigError, AudioDeviceErr
 from deep_robotics.lynx_m20.hikvision_client import credentials_from_config
 
 
+def _device_host(cfg):
+    host = cfg.get("host")
+    try:
+        return str(ipaddress.IPv4Address(host if isinstance(host, str) else ""))
+    except ValueError:
+        raise AudioConfigError("M20_AUDIO_HOST must be a valid device IPv4 address") from None
+
+
 def tls_settings(cfg):
     """Require a per-device TLS name and a mounted trust certificate."""
-    ipaddress.IPv4Address(cfg.get("host"))
+    _device_host(cfg)
     name = cfg.get("tls_server_name")
     if (not isinstance(name, str) or not name or len(name) > 253
             or any(c in name for c in "/\\:@?#\r\n")):
@@ -110,7 +118,7 @@ class HikvisionTransport:
         except (ValueError, OSError):
             raise AudioConfigError("invalid credential file") from None
         name, ca_file = tls_settings(self.config)
-        host = str(ipaddress.IPv4Address(self.config.get("host")))
+        host = self.config["host"]  # validated by tls_settings above
         session = requests.Session()
         session.trust_env = False
         session.auth = HTTPDigestAuth(*values)
@@ -146,7 +154,7 @@ class HikvisionTransport:
         check_cancelled()
         if self.config.get("exclusive") is not True:
             raise AudioConfigError("exclusive device audio access must be explicitly configured")
-        host = ipaddress.IPv4Address(self.config.get("host"))
+        host = _device_host(self.config)
         if self.config.get("scheme", "https") != "https":
             raise AudioConfigError("HIKMICRO audio requires HTTPS")
         volume = self.config.get("speaker_volume", 50)
@@ -197,6 +205,7 @@ class HikvisionTransport:
             # The device may apply the open even if its response is lost.
             self.opened = True
             self._xml("PUT", CHANNEL + "/open", b"")
+            print("[m20-audio] channel 1 opened", flush=True)
         except Exception as setup_error:
             try:
                 self.close()
@@ -213,6 +222,7 @@ class HikvisionTransport:
                 return
             self.control = self._session()
         failures = []
+        changed = self.opened or self.original is not None
         if self.opened:
             try:
                 self._xml("PUT", CHANNEL + "/close", b"")
@@ -235,7 +245,10 @@ class HikvisionTransport:
         control, self.control = self.control, None
         control.close()
         if failures:
+            print("[m20-audio] unconfirmed operations: " + ", ".join(failures), flush=True)
             raise AudioDeviceError("audio cleanup unconfirmed: " + ", ".join(failures))
+        if changed:
+            print("[m20-audio] channel 1 released, original profile verified", flush=True)
 
     def receive(self, stop, emit):
         with self._session() as session:
@@ -261,8 +274,8 @@ class AudioSession:
         # Serialize ownership changes separately from frame delivery and status.
         self._lifecycle = threading.Lock()
         self._lock = threading.RLock()
-        self._workers = {}
-        self._stats = {"rx": self._initial()}
+        self._worker = None
+        self._stats = self._initial()
         self._open = False
         self._closing = False
         self._cleanup_error = None
@@ -273,18 +286,16 @@ class AudioSession:
                 "last_frame_at": None, "last_error": None,
                 "reconnect_attempts": 0}
 
-    def info(self, direction):
-        if direction != "rx":
-            raise ValueError("microphone capture only")
+    def info(self):
         with self._lock:
-            return {**self._stats[direction], "backend": "hikvision",
+            return {**self._stats, "backend": "hikvision",
                     "closing": self._closing, "session_open": self._open, "session_error": self._cleanup_error,
                     "cleanup_failures": list(getattr(self.transport, "cleanup_failures", []))}
 
     def _close_if_idle(self):
         # The lifecycle lock protects the snapshot until readback succeeds.
         with self._lock:
-            if self._workers or not self._open:
+            if self._worker or not self._open:
                 return
             self._closing = True
         failure = None
@@ -297,14 +308,14 @@ class AudioSession:
             self._open = failure is not None
             self._closing = False
 
-    def start(self, direction, emit=None, *, cancelled=None, on_failure=None):
-        if direction != "rx" or not callable(emit):
-            raise ValueError("microphone capture only")
+    def start(self, emit, *, cancelled=None, on_failure=None):
+        if not callable(emit):
+            raise ValueError("capture callback required")
         with self._lifecycle:
             if cancelled is not None and cancelled.is_set():
-                return self.info(direction)
-            if direction in self._workers:
-                return self.info(direction)
+                return self.info()
+            if self._worker:
+                return self.info()
             if self._cleanup_error:
                 self._close_if_idle()
                 if self._cleanup_error:
@@ -312,41 +323,40 @@ class AudioSession:
             cancel = threading.Event()
             # Keep final close and readback alive if the bounded stop returns
             # early during shutdown. The container still has a 30 s grace period.
-            thread = threading.Thread(target=self._run, args=(direction, cancel, emit, on_failure),
+            thread = threading.Thread(target=self._run, args=(cancel, emit, on_failure),
                                       name="m20-audio-rx", daemon=False)
-            if not self._open:
-                try:
-                    self.transport.open(cancelled)
-                except CancelledError:
-                    # open() has already rolled back any temporary profile.
-                    return self.info(direction)
-                except Exception:
-                    if getattr(self.transport, "original", None) is not None or getattr(self.transport, "opened", False):
-                        with self._lock:
-                            self._open = True
-                            self._cleanup_error = "open_rollback_unconfirmed"
-                    raise
-                with self._lock:
-                    self._open = True
+            try:
+                self.transport.open(cancelled)
+            except CancelledError:
+                # open() has already rolled back any temporary profile.
+                return self.info()
+            except Exception:
+                if getattr(self.transport, "original", None) is not None or getattr(self.transport, "opened", False):
+                    with self._lock:
+                        self._open = True
+                        self._cleanup_error = "open_rollback_unconfirmed"
+                raise
+            with self._lock:
+                self._open = True
             if cancelled is not None and cancelled.is_set():
                 self._close_if_idle()
-                return self.info(direction)
+                return self.info()
             try:
                 with self._lock:
-                    self._stats[direction] = self._initial()
-                    self._stats[direction]["state"] = "starting"
-                    self._workers[direction] = (thread, cancel)
+                    self._stats = self._initial()
+                    self._stats["state"] = "starting"
+                    self._worker = (thread, cancel)
                     thread.start()
             except BaseException:
                 with self._lock:
-                    self._workers.pop(direction, None)
-                    self._stats[direction]["state"] = "error"
+                    self._worker = None
+                    self._stats["state"] = "error"
                 self._close_if_idle()
                 raise
-            return self.info(direction)
+            return self.info()
 
-    def _run(self, direction, cancel, emit, on_failure):
-        state = self._stats[direction]
+    def _run(self, cancel, emit, on_failure):
+        state = self._stats
 
         def receive(data):
             if not cancel.is_set():
@@ -383,7 +393,7 @@ class AudioSession:
         finally:
             with self._lifecycle:
                 with self._lock:
-                    self._workers.pop(direction)
+                    self._worker = None
                     # The same lifecycle lock guards stop's lookup and cancel.
                     # A worker selected for join can never enter the card hook.
                     notify = on_failure if not cancel.is_set() else None
@@ -394,25 +404,23 @@ class AudioSession:
             if notify:
                 notify()
 
-    def stop(self, direction):
-        if direction != "rx":
-            raise ValueError("microphone capture only")
+    def stop(self):
         with self._lifecycle:
             with self._lock:
-                item = self._workers.get(direction)
+                item = self._worker
                 if item:
                     item[1].set()
-                    self._stats[direction]["state"] = "stopping"
+                    self._stats["state"] = "stopping"
             if not item:
                 if self._cleanup_error:
                     self._close_if_idle()
                 with self._lock:
-                    self._stats[direction]["state"] = "error" if self._cleanup_error else "idle"
-                return self.info(direction)
-        # Allow stream shutdown plus close, restore and readback (three
-        # 2 s connect + 3 s read budgets) within the 30 s service grace period.
+                    self._stats["state"] = "error" if self._cleanup_error else "idle"
+                return self.info()
+        # Estimate ~3 s of stream I/O plus three (2 s connect, 3 s read)
+        # cleanup requests. Socket inactivity timeouts are not wall-clock bounds.
         item[0].join(20)
         with self._lock:
             if item[0].is_alive():
-                return {**self.info(direction), "state": "error", "last_error": "worker_stop_timeout"}
-            return self.info(direction)
+                return {**self.info(), "state": "error", "last_error": "worker_stop_timeout"}
+            return self.info()

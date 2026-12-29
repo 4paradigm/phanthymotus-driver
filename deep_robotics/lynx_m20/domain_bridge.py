@@ -102,6 +102,7 @@ class CoreBridge:
                 # publish. A dead DDS child may never release this semaphore.
                 if not active and generation.epoch.value % 2:
                     generation.epoch.value += 1
+                # Estimated fail-safe allowance, not a measured DDS deadline.
                 if not generation.publishing.acquire(timeout=0.5):
                     return False
                 try:

@@ -21,10 +21,9 @@ class AudioConfigurationTests(unittest.TestCase):
         self.assertEqual(1, len(mounts))
         self.assertIs(mounts[0]["read_only"], True)
         self.assertEqual(f"/opt/phanthy-motus/drivers/{SERVICE}/hikvision", mounts[0]["source"])
-        ca = "/opt/phanthy-motus/data/certs/cert.pem"
-        self.assertIn(f"AGENT_CORE_CA_CERT={ca}", service["environment"])
-        self.assertIn({"type": "bind", "source": ca, "target": ca, "read_only": True,
-                       "bind": {"create_host_path": False}}, service["volumes"])
+        # Missing Core trust on a non-audio host must not block Compose.
+        self.assertNotIn("/data/certs", str(service["volumes"]))
+        self.assertFalse(any(item.startswith("AGENT_CORE_CA_CERT=") for item in service["environment"]))
 
     @patch.dict(os.environ, {}, clear=True)
     def test_service_env_only_overrides_audio_and_fails_closed(self):
