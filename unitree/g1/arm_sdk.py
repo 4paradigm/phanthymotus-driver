@@ -211,6 +211,36 @@ def detect_dex1(motor_state, timeout_s: float = DEX1_STATE_TIMEOUT_S) -> str:
     return "external" if seen else ""
 
 
+class JointStream:
+    """Shared SDK lifetime for joint cards. Callers serialize lifecycle changes."""
+
+    @staticmethod
+    def sink(descriptor, apply, hold, *, abort=None, baseline=None, **options):
+        from common.control import ControlSink
+        sink = ControlSink(descriptor, apply, on_watchdog=hold,
+                           on_abort=abort or hold, **options)
+        if baseline is not None:
+            sink.rebase(baseline)
+        return sink
+
+    @staticmethod
+    def takeover(channel, ramp):
+        channel.open()
+        ramp(0., 1., TAKEOVER_S)
+
+    @staticmethod
+    def handback(channel, ramp, *, retryable, active=True):
+        try:
+            if active or channel.weight:
+                ramp(channel.weight, 0., HANDBACK_S)
+        except Exception:
+            # Explicit IK stop keeps the publisher alive for a retry.
+            if not retryable:
+                channel.close()
+            raise
+        channel.close()
+
+
 def ramp_weights(start, end, seconds):
     """Shared takeover and handback curve. Callers perform each write and sleep."""
     steps = max(1, int(seconds * RAMP_HZ))

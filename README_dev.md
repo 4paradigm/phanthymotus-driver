@@ -1617,6 +1617,15 @@ curl https://localhost:15678/api/hooks
 
 ## Continuous Control (`motus.control/1`)
 
+Optional descriptor field `urdf_topic` is an absolute ROS topic name for
+the model used by a joint-position provider. G1 publishes URDF XML as
+`std_msgs/msg/String` with reliable, transient-local QoS and depth 1 at
+`/<namespace>/arm_servo/urdf`. The [IK consumer](https://github.com/4paradigm/phanthymotus/pull/544)
+uses the model with the descriptor frame and joint names. Existing consumers
+can ignore the field. G1 skeleton entries retain their original order and
+names. Missing names are filled by motor index 0–28. Reserved slots 29–34
+have no model mapping and may omit `name`.
+
 MCP `tools/call` is the control plane: low frequency, request/response, authorised.
 It is the wrong shape for an execution model — a VLA policy or a navigation stack
 produces tens of commands per second, and each one is not a question.
@@ -1986,6 +1995,7 @@ The chain, in order:
 | 1 | schema / mode / dof against the descriptor | **REJECTED** |
 | 2 | ttl expiry, stale observation, seq regression | **DROPPED** |
 | 3 | priority arbitration between sources | **DROPPED** |
+| 3a | requested physical bounds before step clamping | **REJECTED** |
 | 4 | `max_delta_per_step` | **CLAMPED** (applied) |
 | 5 | position bounds, `max_velocity` | **REJECTED** |
 | 6 | collision re-validation | *not implemented — see below* |
@@ -1993,6 +2003,13 @@ The chain, in order:
 | 8 | continuity / committed window | *your controller's job — see below* |
 | 9 | `watchdog_ms` with no valid command | hold |
 | 10 | N consecutive watchdog periods | **stand down** (recoverable) |
+
+Freshness and priority checks precede raw bounds so expired and outranked
+commands remain dropped. Winning arbitration records the holder and sequence
+even if a later limit rejects the request. Step 3a prevents a slew limit from
+masking an illegal destination. Step 5 checks the intermediate output again
+because a rebased position can start outside the limits. An actuator raising
+`ApplyRejected` records a rejection without advancing the applied baseline.
 
 **DROPPED vs REJECTED matters.** Dropped is the network being a network — stale,
 out of order, outranked — and is counted, not reported. Rejected means somebody

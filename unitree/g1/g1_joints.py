@@ -13,6 +13,9 @@ NAMES = paired(LEGS) + ("waist_yaw_joint", "waist_roll_joint", "waist_pitch_join
 
 
 def skeleton(joints, quaternion, stamp_ms):
-    for joint, name in zip(joints, NAMES):
-        joint["name"] = name
+    joints = [dict(joint) for joint in joints]
+    for joint in joints:
+        idx = joint.get("idx")
+        if type(idx) is int and 0 <= idx < len(NAMES):
+            joint.setdefault("name", NAMES[idx])
     return {"joints": joints, "imu_quat": list(quaternion), "stamp_ms": stamp_ms}

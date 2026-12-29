@@ -6,8 +6,9 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
-from common.control import ControlSink, parse_descriptor
-from arm_sdk import ArmSdkChannel, HANDBACK_S, RAMP_HZ, TAKEOVER_S, ramp_weights
+from common.control import parse_descriptor
+from common.control.sink import ApplyRejected
+from arm_sdk import ArmSdkChannel, JointStream, RAMP_HZ, ramp_weights
 from g1_joints import NAMES
 
 log = logging.getLogger(__name__)
@@ -117,6 +118,7 @@ class G1ArmServo:
         self.node = self.sub = self.channel = self.sink = None
         self.topic = self.error = ""
         self.frames = self.generation = 0
+        self.observation_floor = 0
         self.watchdog_state = None
         self.paused = self.releasing = False
         self.last = None
@@ -188,9 +190,9 @@ class G1ArmServo:
         if not self.channel.publish_servo_position(q, weight=weight):
             raise RuntimeError("rt/arm_sdk write failed")
 
-    def _ramp(self, up):
-        duration = TAKEOVER_S if up else HANDBACK_S
-        for weight in ramp_weights(0. if up else self.channel.weight, 1. if up else 0., duration):
+    def _ramp(self, start, end, duration):
+        up = end > start
+        for weight in ramp_weights(start, end, duration):
             if up:
                 if self.interrupt.is_set():
                     raise RuntimeError("arm takeover interrupted")
@@ -199,6 +201,14 @@ class G1ArmServo:
             time.sleep(1 / RAMP_HZ)
 
     def _apply(self, values, gripper):
+        try:
+            self._apply_step(values)
+        except RuntimeError as exc:
+            self.paused = True
+            log.error("arm_servo fault pause: %s", exc)
+            raise ApplyRejected(str(exc)) from exc
+
+    def _apply_step(self, values):
         if self.interrupt.is_set():
             raise RuntimeError("arm stream interrupted")
         measured = self._feedback()
@@ -229,13 +239,12 @@ class G1ArmServo:
     def _listen(self, topic):
         self._feedback()
         self.generation += 1
-        self.sink = ControlSink(
-            self.desc, self._apply, on_watchdog=self._hold, on_abort=self._stand_down,
+        self.sink = JointStream.sink(
+            self.desc, self._apply, self._hold, abort=self._stand_down, baseline=self.last,
             require_observation=True, require_live_lease=True, max_ttl_ms=WATCHDOG_MS,
             future_tolerance_ms=50, min_stamp_ms=int(time.time()*1000))
         # Seed the first step at takeover and resume. Pause retains the last
         # commanded position even if the measured joints have drifted.
-        self.sink.rebase(self.last)
         self.sub = self._subscribe(topic, self.generation)
         self.watchdog_state = None
         self.topic, self.paused, self.error = topic, False, ""
@@ -252,9 +261,7 @@ class G1ArmServo:
         self.releasing = True
         self._detach()
         if self.channel is not None:
-            if self.channel.weight or self.topic:
-                self._ramp(False)
-            self.channel.close()
+            JointStream.handback(self.channel, self._ramp, retryable=True, active=bool(self.topic))
             self.channel = None
         self.topic, self.paused, self.last = "", False, None
         self.releasing = False
@@ -288,8 +295,7 @@ class G1ArmServo:
                         if not self.dry:
                             self.channel = ArmSdkChannel(grippers=False, driven_arm_ids=self.ids,
                                                          low_state=self.low_state)
-                            self.channel.open()
-                            self._ramp(True)
+                            JointStream.takeover(self.channel, self._ramp)
                         self._listen(topic)
                         log.warning("arm_servo started dry_run=%s", self.dry)
                     except Exception:

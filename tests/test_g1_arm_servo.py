@@ -268,6 +268,7 @@ def test_live_first_step_still_checks_tracking(monkeypatch):
     writes = sdk.publish_servo_position.call_count
     card.receive(command(card, values=[.2] + [0.]*9), card.generation)
     assert card.paused and card.error == "arm tracking error"
+    assert card.sink.stats()["counters"]["rejected"] == 1
     assert sdk.publish_servo_position.call_count == writes
 
 
@@ -390,8 +391,10 @@ def test_no_teleop_gesture_stays_owned_until_confirmed_release():
     ns = {"_ARM_ID_MAP": {}}
     exec(compile(ast.Module(body=[cls], type_ignores=[]), "device.py", "exec"), ns)
     client = Mock()
-    client.ExecuteAction.side_effect = [0, 1, 0]
+    client.ExecuteAction.side_effect = [1, 0, 1, 0]
     arm = ns["ArmActionPlugin"]({}, "test", None, client)
+    assert not arm.occupies_arms()
+    arm.dispatch("execute", {"action_id": 26})
     assert not arm.occupies_arms()
     arm.dispatch("execute", {"action_id": 26})
     assert arm.occupies_arms()
@@ -399,3 +402,12 @@ def test_no_teleop_gesture_stays_owned_until_confirmed_release():
     assert arm.occupies_arms()
     arm.dispatch("release", {})
     assert not arm.occupies_arms()
+
+
+def test_skeleton_preserves_names_order_and_unmapped_slots():
+    rows = [{"idx": 22}, {"idx": 0, "name": "vendor"}, {"idx": 34}]
+    result = skeleton(rows, [1, 0, 0, 0], 42)
+    assert result["stamp_ms"] == 42
+    assert result["joints"] == [{"idx": 22, "name": "right_shoulder_pitch_joint"},
+                                {"idx": 0, "name": "vendor"}, {"idx": 34}]
+    assert "name" not in rows[0]

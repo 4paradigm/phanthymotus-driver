@@ -437,7 +437,9 @@ class G1DeviceBundle:
                                    or tool_name in ("loco", "switch_mode", "switch_mode_expert", "spatial"))
                     interrupts_motion = tool_name == "smart_motion" and action == "interrupt_motion"
                     if interrupts_motion and hasattr(self, "_arm_servo"):
-                        paused = self._arm_servo.dispatch("pause", {})
+                        owner = getattr(self, "_arm_ownership", None)
+                        paused = (owner.dispatch(self._arm_servo, "pause", {}) if owner
+                                  else self._arm_servo.dispatch("pause", {}))
                         if paused and paused.get("state") == "error":
                             print(f"[bundle] arm_servo interrupt failed: {paused}", flush=True)
                     waist_card = getattr(self, "_waist", None)

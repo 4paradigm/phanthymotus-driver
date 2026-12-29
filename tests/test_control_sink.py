@@ -1350,3 +1350,24 @@ def test_a_non_boolean_advisory_is_refused():
     raw["groups"][1]["advisory"] = "false"
     with pytest.raises(DescriptorError, match="advisory"):
         parse_descriptor(raw)
+
+
+def test_raw_bounds_respect_freshness_and_arbitration_order():
+    clock = FakeClock()
+    applied = []
+    sink = make_sink(clock, lambda values, _: applied.append(values))
+    assert sink.submit(message(clock, [0, 0])).applied
+    stale = message(clock, [5, 0], seq=2, stamp_ms=clock.now - 500)
+    assert sink.submit(stale).verdict == Verdict.DROPPED
+    low = message(clock, [5, 0], source="low", priority=1)
+    assert sink.submit(low).verdict == Verdict.DROPPED
+    assert sink.submit(message(clock, [5, 0], seq=2)).verdict == Verdict.REJECTED
+    assert sink.submit(message(clock, [.1, 0], seq=2)).verdict == Verdict.DROPPED
+    assert applied == [(0., 0.)]
+
+
+def test_rebased_step_still_must_be_inside_bounds():
+    clock = FakeClock()
+    sink = make_sink(clock, lambda *_: pytest.fail("illegal intermediate step"))
+    sink.rebase((1.3, 0.))
+    assert sink.submit(message(clock, [0., 0.])).verdict == Verdict.REJECTED

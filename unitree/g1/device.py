@@ -2279,10 +2279,10 @@ class ArmActionPlugin:
                 with self._stream.legacy():
                     ret = self._client.ExecuteAction(action_id)
             else:
-                self._gesture_owned = True
+                previous = self._gesture_owned
+                self._gesture_owned = True  # Unknown RPC outcome retains ownership.
                 ret = self._client.ExecuteAction(action_id)
-                if action_id == 99 and ret == 0:
-                    self._gesture_owned = False
+                self._gesture_owned = (action_id != 99) if ret == 0 else previous
             return {"ret": ret, "action_id": action_id, "gesture": _ARM_ID_MAP.get(action_id, "unknown")}
         elif action == "release":
             ret = self._client.ExecuteAction(99)
