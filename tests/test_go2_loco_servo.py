@@ -10,10 +10,13 @@ Run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_go2_loco_serv
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 import sys
 import threading
 import time
+from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import Mock
 
 import pytest
@@ -1487,3 +1490,256 @@ def test_loco_counts_as_moving_while_a_motion_command_runs():
     proxy.StandUp = lambda: seen.append(plugin.is_moving()) or 0
     plugin.dispatch("stand_up", {})
     assert seen == [True] and plugin.is_moving() is False
+
+
+# ── obstacles_avoid / spatial / controlled_spatial arbitration ───────────────
+
+def _device_obstacles_avoid():
+    return device_classes("ObstaclesAvoidPlugin")["ObstaclesAvoidPlugin"]
+
+
+def _oa_proxy(ret=0):
+    return SimpleNamespace(
+        OA_SwitchSet=lambda on: ret,
+        OA_SwitchGet=lambda: (ret, True),
+        OA_UseRemoteCommandFromApi=lambda flag: ret,
+        OA_Move=lambda vx, vy, vyaw: ret,
+        OA_MoveToIncrementPosition=lambda x, y, yaw: ret,
+        OA_MoveToAbsolutePosition=lambda x, y, yaw: ret,
+    )
+
+
+def test_obstacles_avoid_motion_pauses_servo_and_blocks_start_resume():
+    oa_proxy = _oa_proxy()
+    oa = _device_obstacles_avoid()({}, "go2", None, oa_proxy)
+    c = started()
+    c.add_chassis_owner("obstacles_avoid", oa)
+
+    # Non-motion queries do not pause loco_servo.
+    assert oa.dispatch("get_status", {}) == {"ret": 0, "enabled": True}
+    assert oa.dispatch("enable", {}) == {"ret": 0, "enabled": True}
+    assert c.dispatch("info", {})["state"] == "running"
+
+    # Motion pauses loco_servo and latches ownership until stopped or disabled.
+    assert oa.dispatch("move", {"vx": 0.4})["ret"] == 0
+    assert c.dispatch("info", {})["state"] == "paused"
+    assert oa.is_moving() is True
+    assert "obstacles_avoid" in c.dispatch("resume", {})["message"]
+
+    # Zero-velocity stop releases ownership so loco_servo can resume.
+    assert oa.dispatch("move", {"vx": 0, "vy": 0, "vyaw": 0})["ret"] == 0
+    assert oa.is_moving() is False
+    assert c.dispatch("resume", {})["state"] == "running"
+
+    # Incremental/absolute moves also pause and latch until disable clears them.
+    assert oa.dispatch("move_to_increment", {"vx": 0.5})["ret"] == 0
+    assert c.dispatch("info", {})["state"] == "paused"
+    assert oa.is_moving() is True
+    assert c.dispatch("stop", {})["state"] == "idle"
+    assert c.dispatch("start", {"input_topic": "/t"})["state"] == "error"
+    assert oa.dispatch("disable", {})["ret"] == 0
+    assert oa.is_moving() is False
+    assert c.dispatch("start", {"input_topic": "/t"})["state"] == "ready"
+
+
+def test_obstacles_avoid_refuses_motion_when_servo_stop_unconfirmed_but_allows_zero_stop():
+    oa_moves = []
+    oa_proxy = _oa_proxy()
+    oa_proxy.OA_Move = lambda vx, vy, vyaw: oa_moves.append((vx, vy, vyaw)) or 0
+    oa = _device_obstacles_avoid()({}, "go2", None, oa_proxy)
+    oa.attach_servo(FakeServo(error={"state": "error", "code": "STOP_UNCONFIRMED"}))
+
+    assert oa.dispatch("move", {"vx": 0.3})["code"] == "STOP_UNCONFIRMED"
+    assert oa.dispatch("take_control", {})["code"] == "STOP_UNCONFIRMED"
+    assert oa_moves == []
+
+    assert oa.dispatch("move", {"vx": 0, "vy": 0, "vyaw": 0})["ret"] == 0
+    assert oa_moves == [(0.0, 0.0, 0.0)]
+
+
+def _import_go2_module(name):
+    import importlib
+    go2_dir = str(Path(__file__).resolve().parents[1] / "unitree" / "go2")
+    if go2_dir not in sys.path:
+        sys.path.insert(0, go2_dir)
+    if name in sys.modules:
+        return sys.modules[name]
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError:
+        fake_qos = SimpleNamespace(
+            QoSProfile=lambda **kw: kw,
+            ReliabilityPolicy=SimpleNamespace(BEST_EFFORT="best_effort"),
+            HistoryPolicy=SimpleNamespace(KEEP_LAST="keep_last"),
+        )
+        fake_node = SimpleNamespace(Node=object)
+        fake_std = SimpleNamespace(String=object, UInt8MultiArray=object)
+        stubs = {
+            "rclpy": SimpleNamespace(node=fake_node, qos=fake_qos),
+            "rclpy.node": fake_node,
+            "rclpy.qos": fake_qos,
+            "std_msgs": SimpleNamespace(msg=fake_std),
+            "std_msgs.msg": fake_std,
+        }
+        with mock.patch.dict(sys.modules, {k: v for k, v in stubs.items() if k not in sys.modules}):
+            return importlib.import_module(name)
+
+
+def test_spatial_navigation_pauses_servo_and_blocks_start_until_stopped():
+    spatial_mod = _import_go2_module("spatial")
+    SpatialPlugin = spatial_mod.SpatialPlugin
+
+    sp = object.__new__(SpatialPlugin)
+    sp._nav_executing = False
+    sp._nav_active_count = 0
+    sp._nav_state_lock = threading.Lock()
+    sp._servo = None
+    sp._nav_waypoints = []
+    sp._nav_target_yaw = 0.0
+
+    started_evt = threading.Event()
+    release_evt = threading.Event()
+    oa_calls = []
+    sp._rpc_proxy = SimpleNamespace(
+        OA_SwitchSet=lambda on: oa_calls.append(("switch", on)) or 0,
+        OA_UseRemoteCommandFromApi=lambda flag: oa_calls.append(("api", flag)) or 0,
+        OA_Move=lambda x, y, z: oa_calls.append(("move", x, y, z)) or 0,
+        Move=lambda x, y, z: 0,
+    )
+    sp._node = SimpleNamespace(
+        is_slam_alive=lambda: True,
+        get_pose_nav=lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        _nav_arrived=threading.Event(),
+        _nav_error=None,
+        _nav_path_overlay=None,
+        _last_map_publish_time=0,
+        _maybe_publish_full_map=lambda: None,
+        set_nav_target=lambda name: None,
+    )
+    sp._ensure_planner_loaded = lambda: True
+    sp._planner = SimpleNamespace(
+        get_grid_as_points=lambda: None,
+        is_reachable=lambda x, y: True,
+        plan=lambda start, target: [(0.0, 0.0), (1.0, 0.0)],
+    )
+    sp._build_path_overlay_with_bias = lambda wps: None
+
+    def fake_execute():
+        started_evt.set()
+        try:
+            release_evt.wait(2)
+        finally:
+            sp._rpc_proxy.OA_Move(0, 0, 0)
+            sp._rpc_proxy.OA_UseRemoteCommandFromApi(False)
+            with sp._nav_state_lock:
+                sp._nav_active_count = max(0, sp._nav_active_count - 1)
+                if sp._nav_active_count == 0:
+                    sp._nav_executing = False
+
+    sp._execute_waypoints = fake_execute
+
+    c = started()
+    c.add_chassis_owner("spatial", sp)
+
+    res = sp._navigate_with_planner(1.0, 0.0, 0.0, tag_name="desk")
+    assert res["status"] == "navigating"
+    assert started_evt.wait(2)
+    assert c.dispatch("info", {})["state"] == "paused"
+    assert sp.is_moving() is True
+    assert "spatial" in c.dispatch("resume", {})["message"]
+
+    release_evt.set()
+    deadline = time.monotonic() + 2.0
+    while sp.is_moving() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert sp.is_moving() is False
+    assert c.dispatch("resume", {})["state"] == "running"
+
+    # Real _execute_waypoints clears is_moving() as soon as OA_Move(0,0,0) and
+    # OA_UseRemoteCommandFromApi(False) finish, before the 5s overlay sleep.
+    sp._execute_waypoints = SpatialPlugin._execute_waypoints.__get__(sp, SpatialPlugin)
+    sp._servo = None
+    sp._nav_waypoints = [(0.0, 0.0)]
+    sp._nav_target_yaw = 0.0
+    sp._nav_executing = True
+    sp._nav_active_count = 1
+    sp._node._nav_arrived.clear()
+    sp._node.get_pose_nav = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    sleep_seen_moving = []
+
+    def fake_sleep(sec):
+        if sec >= 5:
+            sleep_seen_moving.append(sp.is_moving())
+
+    with mock.patch.object(spatial_mod.time, "sleep", side_effect=fake_sleep):
+        sp._execute_waypoints()
+    assert sp.is_moving() is False
+    assert sleep_seen_moving == [False]
+
+    # If servo cannot confirm its stop, spatial navigation must not start.
+    sp.attach_servo(FakeServo(error={"state": "error", "code": "STOP_UNCONFIRMED"}))
+    err = sp._navigate_with_planner(1.0, 0.0, 0.0)
+    assert err["code"] == "STOP_UNCONFIRMED"
+    assert sp.is_moving() is False
+
+
+def test_controlled_spatial_pauses_servo_and_tracks_navigation_lifecycle():
+    cs_mod = _import_go2_module("controlled_spatial")
+    ControlledSpatialPlugin = cs_mod.ControlledSpatialPlugin
+
+    cs = object.__new__(ControlledSpatialPlugin)
+    cs._servo = None
+    cs._nav_active = False
+    cs._claims = 0
+    cs._claims_lock = threading.Lock()
+    cs._nav_arrived = threading.Event()
+    cs._nav_error = None
+    cs._lock = threading.Lock()
+    cs._current_pose = None
+    cs._map_status = "idle"
+    cs._client = SimpleNamespace(
+        NavigateTo=lambda *a, **kw: (0, None),
+        PauseNav=lambda: (0, None),
+        ResumeNav=lambda: (0, None),
+    )
+
+    c = started()
+    c.add_chassis_owner("controlled_spatial", cs)
+
+    assert cs.dispatch("navigate_to_pose", {"x": 1.0, "y": 0.0, "yaw": 0.0})["status"] == "navigating"
+    assert c.dispatch("info", {})["state"] == "paused"
+    assert cs.is_moving() is True
+    assert "controlled_spatial" in c.dispatch("resume", {})["message"]
+
+    # SLAM arrival clears movement ownership.
+    cs._on_slam_info(SimpleNamespace(data=json.dumps({"type": "ctrl_info", "data": {"is_arrived": True}})))
+    assert cs.is_moving() is False
+    assert c.dispatch("resume", {})["state"] == "running"
+
+    # resume_nav pauses servo again; stop_nav releases it.
+    assert cs.dispatch("resume_nav", {})["status"] == "resumed"
+    assert c.dispatch("info", {})["state"] == "paused"
+    assert cs.is_moving() is True
+    assert cs.dispatch("stop_nav", {})["status"] == "stopped"
+    assert cs.is_moving() is False
+    assert c.dispatch("resume", {})["state"] == "running"
+
+
+def test_every_obstacles_avoid_dispatch_action_is_classified():
+    cls = _device_obstacles_avoid()
+    schema_actions = set(cls({}, "go2", None, _oa_proxy()).get_tool()["inputSchema"]["properties"]["action"]["enum"])
+    non_motion = {"enable", "disable", "get_status"}
+    assert schema_actions == cls._MOTION_ACTIONS | non_motion
+    assert cls._MOTION_ACTIONS.isdisjoint(non_motion)
+
+
+def test_go2_bundle_registers_all_chassis_owners_with_loco_servo():
+    source = (Path(__file__).resolve().parents[1] / "unitree" / "go2" / "main.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    registered = set()
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "add_chassis_owner" and node.args
+                and isinstance(node.args[0], ast.Constant)):
+            registered.add(node.args[0].value)
+    assert {"obstacles_avoid", "controlled_spatial", "spatial"} <= registered

@@ -117,7 +117,10 @@ class Go2DeviceBundle:
 
         if plugins_cfg.get("obstacles_avoid", {}).get("enabled", False):
             from device import ObstaclesAvoidPlugin
-            self._plugins.append(ObstaclesAvoidPlugin(plugins_cfg["obstacles_avoid"], namespace, executor, rpc_proxy))
+            obstacles_avoid = ObstaclesAvoidPlugin(plugins_cfg["obstacles_avoid"], namespace, executor, rpc_proxy)
+            if self.loco_servo is not None:
+                self.loco_servo.add_chassis_owner("obstacles_avoid", obstacles_avoid)
+            self._plugins.append(obstacles_avoid)
             print("[bundle] ObstaclesAvoidPlugin loaded")
 
         if plugins_cfg.get("camera", {}).get("enabled", False):
@@ -144,14 +147,20 @@ class Go2DeviceBundle:
             from controlled_spatial import ControlledSpatialPlugin
             controlled_cfg = dict(plugins_cfg["controlled_spatial"])
             controlled_cfg["network_iface"] = network_iface
-            self._plugins.append(ControlledSpatialPlugin(controlled_cfg, namespace, executor))
+            controlled_spatial = ControlledSpatialPlugin(controlled_cfg, namespace, executor)
+            if self.loco_servo is not None:
+                self.loco_servo.add_chassis_owner("controlled_spatial", controlled_spatial)
+            self._plugins.append(controlled_spatial)
             print("[bundle] ControlledSpatialPlugin loaded")
 
         if plugins_cfg.get("spatial", {}).get("enabled", False):
             from spatial import SpatialPlugin
             spatial_cfg = dict(plugins_cfg["spatial"])
             spatial_cfg["network_iface"] = network_iface
-            self._plugins.append(SpatialPlugin(spatial_cfg, namespace, executor, rpc_proxy))
+            spatial = SpatialPlugin(spatial_cfg, namespace, executor, rpc_proxy)
+            if self.loco_servo is not None:
+                self.loco_servo.add_chassis_owner("spatial", spatial)
+            self._plugins.append(spatial)
             print("[bundle] SpatialPlugin loaded")
 
         if plugins_cfg.get("asr", {}).get("enabled", False):

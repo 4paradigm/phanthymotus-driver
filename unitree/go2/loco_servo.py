@@ -166,8 +166,18 @@ class LocoServoPlugin:
         self._stop_pending = False
         self._stop_deferred = False  # A stop was due while the legs were locked.
         self._stop_error = None
+        self._chassis_owners = []
         if loco_plugin is not None:
-            loco_plugin.attach_servo(self)
+            self.add_chassis_owner("loco", loco_plugin)
+
+    def add_chassis_owner(self, name, owner):
+        """Register a chassis-commanding card that arbitrates with loco_servo."""
+        if owner is None:
+            return
+        if not any(existing is owner for _, existing in self._chassis_owners):
+            self._chassis_owners.append((name, owner))
+        if hasattr(owner, "attach_servo"):
+            owner.attach_servo(self)
 
     def get_tool(self):
         properties = {
@@ -291,8 +301,12 @@ class LocoServoPlugin:
             return {"ok": False, "code": "INVALID_ARGUMENT", "message": str(exc)}
 
     def _other_chassis_owner(self):
-        if self.motion is not None and self.motion.is_moving():
-            return "loco 正在控制底盘，请先停止"
+        owners = list(self._chassis_owners)
+        if self.motion is not None and not any(owner is self.motion for _, owner in owners):
+            owners.insert(0, ("loco", self.motion))
+        for name, owner in owners:
+            if owner.is_moving():
+                return f"{name} 正在控制底盘，请先停止"
         return None
 
     def _new_sink(self):
@@ -412,8 +426,9 @@ class LocoServoPlugin:
             return result
 
     def pause_for_explicit_command(self, _reason=""):
-        """Called by ``loco`` under ``chassis_lifecycle`` before it drives the
-        chassis. An unconfirmed stop blocks handover even after the stream ends."""
+        """Called by another chassis owner under ``chassis_lifecycle`` before it
+        drives the chassis. An unconfirmed stop blocks handover even after the
+        stream ends."""
         with self._lock:
             if self._stop_pending or (self._running and not self._paused):
                 self._paused = True
@@ -421,7 +436,7 @@ class LocoServoPlugin:
                 if not self._hold():
                     return {"state": "error", "code": "STOP_UNCONFIRMED",
                             "message": "loco_servo 的 StopMove 未被确认，底盘仍归 loco_servo"}
-                print(f"[loco_servo] paused by explicit loco command: {_reason}", flush=True)
+                print(f"[loco_servo] paused by explicit command: {_reason}", flush=True)
         return None
 
     # ── wiring ───────────────────────────────────────────────────────────────

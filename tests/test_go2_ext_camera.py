@@ -4,6 +4,7 @@ import sys
 import tempfile
 from contextlib import nullcontext
 import threading
+import time
 import types
 import unittest
 import numpy as np  # Load before patching sys.modules so NumPy is not reimported.
@@ -463,6 +464,7 @@ class CameraInfoTests(unittest.TestCase):
 
     def test_concurrent_probes_run_once_and_reuse_the_result(self):
         gate, entered = threading.Event(), threading.Event()
+        results = {}
 
         def slow_probe(usb_path):
             entered.set()
@@ -470,25 +472,90 @@ class CameraInfoTests(unittest.TestCase):
             return INTRINSICS
 
         self.probe.side_effect = slow_probe
-        first = threading.Thread(target=self.plugin.dispatch,
-                                 args=('config', {'instance_id': 'card-a', 'channel': 'depth'}))
+        first = threading.Thread(
+            target=lambda: results.__setitem__(
+                'a', self.plugin.dispatch('config', {'instance_id': 'card-a', 'channel': 'depth'})))
+        second = threading.Thread(
+            target=lambda: results.__setitem__(
+                'b', self.plugin.dispatch('config', {'instance_id': 'card-b', 'channel': 'infrared'})))
         first.start()
         self.assertTrue(entered.wait(2))
-        # A second instance on the same RealSense while the probe is in flight.
-        pending = self.plugin.dispatch('config', {'instance_id': 'card-b', 'channel': 'infrared'})
+        # A second instance on the same RealSense while the probe is in flight
+        # waits for the first probe instead of returning K: null.
+        second.start()
+        time.sleep(0.05)
+        self.assertTrue(second.is_alive(), 'second config should wait for in-flight probe')
         gate.set()
         first.join(2)
-        self.assertIn('in progress', pending['camera_info_error'])
-        self.assertIsNone(pending['camera_info'][0]['K'])
-        ready, info = self.declaration('card-b')
-        self.assertEqual(ready['source'], 'derived-from-K')
-        self.assertNotIn('camera_info_error', info)
+        second.join(2)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        for key in ('a', 'b'):
+            self.assertNotIn('camera_info_error', results[key])
+            self.assertEqual(results[key]['camera_info'][0]['source'], 'derived-from-K')
+            self.assertEqual(results[key]['camera_info'][0]['K'], FACTORY['K'])
         self.assertEqual(self.probe.call_count, 1)
         self.plugin.dispatch('config', {'instance_id': 'card-a'})
         self.assertEqual(self.probe.call_count, 1)
         decl, result = self.declaration()
         self.assertEqual(decl['source'], 'derived-from-K')
         self.assertNotIn('camera_info_error', result)
+
+    def test_info_waits_for_in_flight_probe_on_same_realsense(self):
+        # First configure fails so card-a is configured but intrinsics are expired/retryable.
+        self.probe.side_effect = RuntimeError('busy')
+        self.plugin.dispatch('config', {'instance_id': 'card-a', 'channel': 'depth'})
+        self.plugin._intrinsics.clear()
+
+        gate, entered = threading.Event(), threading.Event()
+        seen = []
+
+        def slow_probe(usb_path):
+            entered.set()
+            self.assertTrue(gate.wait(2))
+            return INTRINSICS
+
+        self.probe.side_effect = slow_probe
+        prober = threading.Thread(
+            target=self.plugin.dispatch,
+            args=('start', {'instance_id': 'card-b', 'channel': 'infrared'}))
+        reader = threading.Thread(
+            target=lambda: seen.append(self.plugin.dispatch('info', {'instance_id': 'card-a'})))
+        prober.start()
+        self.assertTrue(entered.wait(2))
+        reader.start()
+        time.sleep(0.05)
+        self.assertTrue(reader.is_alive(), 'info on same RealSense should wait for probe')
+        gate.set()
+        prober.join(2)
+        reader.join(2)
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn('camera_info_error', seen[0])
+        self.assertEqual(seen[0]['camera_info'][0]['source'], 'derived-from-K')
+        self.assertEqual(seen[0]['camera_info'][0]['K'], FACTORY['K'])
+
+    def test_probe_wait_is_bounded_and_falls_back_to_in_progress(self):
+        gate, entered = threading.Event(), threading.Event()
+
+        def slow_probe(usb_path):
+            entered.set()
+            gate.wait(2)
+            return INTRINSICS
+
+        self.probe.side_effect = slow_probe
+        with mock.patch.object(self.plugin, '_PROBE_WAIT_S', 0.05):
+            first = threading.Thread(
+                target=self.plugin.dispatch,
+                args=('config', {'instance_id': 'card-a', 'channel': 'depth'}))
+            first.start()
+            self.assertTrue(entered.wait(2))
+            try:
+                pending = self.plugin.dispatch('config', {'instance_id': 'card-b', 'channel': 'infrared'})
+            finally:
+                gate.set()
+                first.join(2)
+        self.assertIn('in progress', pending['camera_info_error'])
+        self.assertIsNone(pending['camera_info'][0]['K'])
 
     def test_camera_plugged_in_after_start_is_probed_on_its_first_start(self):
         # Nothing at driver start; the RealSense appears before the first start.

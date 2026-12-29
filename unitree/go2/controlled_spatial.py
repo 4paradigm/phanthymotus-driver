@@ -338,6 +338,10 @@ class ControlledSpatialPlugin:
         self._nav_arrived = threading.Event()
         self._nav_error: str | None = None
         self._lock = threading.Lock()
+        self._servo = None
+        self._nav_active = False
+        self._claims = 0
+        self._claims_lock = threading.Lock()
 
         # Subscribe DDS for pose updates
         self._dds_subs = []
@@ -449,17 +453,42 @@ class ControlledSpatialPlugin:
         elif msg_type == "ctrl_info":
             ctrl_data = data.get("data", {})
             if ctrl_data.get("is_arrived"):
+                self._nav_active = False
                 self._nav_arrived.set()
             obs = ctrl_data.get("obsInfo", {})
             if obs.get("state") and obs.get("time", 0) > 10:
                 self._nav_error = "blocked by obstacle for >10s"
+                self._nav_active = False
                 self._nav_arrived.set()
+
+    def attach_servo(self, servo) -> None:
+        self._servo = servo
+
+    def is_moving(self) -> bool:
+        with self._claims_lock:
+            claimed = self._claims > 0
+        return self._nav_active or claimed
 
     def _get_pose(self) -> dict | None:
         with self._lock:
             return dict(self._current_pose) if self._current_pose else None
 
     # ── Dispatch ─────────────────────────────────────────────────────────────
+
+    def _run_with_servo_pause(self, action: str, fn):
+        if self._servo is None:
+            return fn()
+        with self._servo.chassis_lifecycle:
+            error = self._servo.pause_for_explicit_command(f"controlled_spatial.{action}")
+            if error:
+                return error
+            with self._claims_lock:
+                self._claims += 1
+        try:
+            return fn()
+        finally:
+            with self._claims_lock:
+                self._claims -= 1
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
@@ -590,12 +619,16 @@ class ControlledSpatialPlugin:
             q_w = math.cos(yaw / 2)
             speed = max(0.2, min(0.8, float(args.get("speed", 0.5))))
             mode = int(args.get("mode", 0))
-            self._nav_arrived.clear()
-            self._nav_error = None
-            code, resp = self._client.NavigateTo(poi["x"], poi["y"], 0, 0, 0, q_z, q_w, speed=speed, mode=mode)
-            if code == 0:
-                return {"status": "navigating", "target": tag_name, "pose": {"x": poi["x"], "y": poi["y"], "yaw": yaw}}
-            return _rpc_error("NavigateTo", code, resp)
+            def _go():
+                self._nav_arrived.clear()
+                self._nav_error = None
+                code, resp = self._client.NavigateTo(poi["x"], poi["y"], 0, 0, 0, q_z, q_w, speed=speed, mode=mode)
+                if code == 0:
+                    if not self._nav_arrived.is_set():
+                        self._nav_active = True
+                    return {"status": "navigating", "target": tag_name, "pose": {"x": poi["x"], "y": poi["y"], "yaw": yaw}}
+                return _rpc_error("NavigateTo", code, resp)
+            return self._run_with_servo_pause(action, _go)
 
         elif action == "navigate_to_pose":
             x = float(args.get("x", 0))
@@ -605,12 +638,16 @@ class ControlledSpatialPlugin:
             q_w = math.cos(yaw / 2)
             speed = max(0.2, min(0.8, float(args.get("speed", 0.5))))
             mode = int(args.get("mode", 0))
-            self._nav_arrived.clear()
-            self._nav_error = None
-            code, resp = self._client.NavigateTo(x, y, 0, 0, 0, q_z, q_w, speed=speed, mode=mode)
-            if code == 0:
-                return {"status": "navigating", "target_pose": {"x": x, "y": y, "yaw": yaw}}
-            return _rpc_error("NavigateTo", code, resp)
+            def _go():
+                self._nav_arrived.clear()
+                self._nav_error = None
+                code, resp = self._client.NavigateTo(x, y, 0, 0, 0, q_z, q_w, speed=speed, mode=mode)
+                if code == 0:
+                    if not self._nav_arrived.is_set():
+                        self._nav_active = True
+                    return {"status": "navigating", "target_pose": {"x": x, "y": y, "yaw": yaw}}
+                return _rpc_error("NavigateTo", code, resp)
+            return self._run_with_servo_pause(action, _go)
 
         elif action == "wait_navigation_done":
             stall_timeout = float(args.get("stall_timeout", 60))
@@ -620,6 +657,7 @@ class ControlledSpatialPlugin:
 
             while True:
                 if self._nav_arrived.is_set():
+                    self._nav_active = False
                     if self._nav_error:
                         error = self._nav_error
                         self._nav_error = None
@@ -638,19 +676,32 @@ class ControlledSpatialPlugin:
                         last_pose = current_pose
 
                 if time.time() - stall_start > stall_timeout:
-                    self._client.PauseNav()
+                    code, _ = self._client.PauseNav()
+                    if code == 0:
+                        self._nav_active = False
                     return {"status": "timeout", "error": f"No movement for {stall_timeout}s, navigation cancelled"}
 
         elif action == "pause_nav":
             code, resp = self._client.PauseNav()
+            if code == 0:
+                self._nav_active = False
             return {"status": "paused"} if code == 0 else _rpc_error("PauseNav", code)
 
         elif action == "resume_nav":
-            code, resp = self._client.ResumeNav()
-            return {"status": "resumed"} if code == 0 else _rpc_error("ResumeNav", code)
+            def _go():
+                self._nav_arrived.clear()
+                code, resp = self._client.ResumeNav()
+                if code == 0:
+                    if not self._nav_arrived.is_set():
+                        self._nav_active = True
+                    return {"status": "resumed"}
+                return _rpc_error("ResumeNav", code)
+            return self._run_with_servo_pause(action, _go)
 
         elif action == "stop_nav":
-            self._client.PauseNav()
+            code, _ = self._client.PauseNav()
+            if code == 0:
+                self._nav_active = False
             return {"status": "stopped"}
 
         return None

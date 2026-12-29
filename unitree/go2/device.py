@@ -1043,9 +1043,22 @@ class LocoPlugin:
 class ObstaclesAvoidPlugin:
     """Go2 dedicated obstacle avoidance — velocity/incremental/absolute position control with auto-avoidance."""
     PREFIX = "obstacles_avoid"
+    _MOTION_ACTIONS = {"take_control", "move", "move_to_increment", "move_to_absolute"}
 
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy
+        self._servo = None
+        self._claims = 0
+        self._claims_lock = threading.Lock()
+        self._latched_moving = False
+
+    def attach_servo(self, servo) -> None:
+        self._servo = servo
+
+    def is_moving(self) -> bool:
+        with self._claims_lock:
+            claimed = self._claims > 0
+        return self._latched_moving or claimed
 
     def get_tool(self) -> dict:
         return {
@@ -1090,11 +1103,37 @@ class ObstaclesAvoidPlugin:
             return {"state": "ready"}
         if action == "stop":
             return {"state": "idle"}
+        if self._servo is None or action not in self._MOTION_ACTIONS:
+            return self._dispatch(action, args)
+        try:
+            is_zero_stop = (
+                action == "move"
+                and float(args.get("vx", 0)) == 0.0
+                and float(args.get("vy", 0)) == 0.0
+                and float(args.get("vyaw", 0)) == 0.0
+            )
+        except (TypeError, ValueError):
+            is_zero_stop = False
+        with self._servo.chassis_lifecycle:
+            error = self._servo.pause_for_explicit_command(f"obstacles_avoid.{action}")
+            if error and not is_zero_stop:
+                return error
+            with self._claims_lock:
+                self._claims += 1
+        try:
+            return self._dispatch(action, args)
+        finally:
+            with self._claims_lock:
+                self._claims -= 1
+
+    def _dispatch(self, action: str, args: dict) -> dict | None:
         if action == "enable":
             ret = self._proxy.OA_SwitchSet(True)
             return {"ret": ret, "enabled": True}
         elif action == "disable":
             ret = self._proxy.OA_SwitchSet(False)
+            if ret == 0:
+                self._latched_moving = False
             return {"ret": ret, "enabled": False}
         elif action == "get_status":
             code, enabled = self._proxy.OA_SwitchGet()
@@ -1107,18 +1146,24 @@ class ObstaclesAvoidPlugin:
             vy   = max(-1.0,  min(1.0,  float(args.get("vy",   0))))
             vyaw = max(-1.57, min(1.57, float(args.get("vyaw", 0))))
             ret = self._proxy.OA_Move(vx, vy, vyaw)
+            if ret == 0:
+                self._latched_moving = any((vx, vy, vyaw))
             return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw, "mode": "velocity"}
         elif action == "move_to_increment":
             x    = max(-2.0,  min(2.0,  float(args.get("vx",   0))))
             y    = max(-2.0,  min(2.0,  float(args.get("vy",   0))))
             yaw  = max(-1.57, min(1.57, float(args.get("vyaw", 0))))
             ret = self._proxy.OA_MoveToIncrementPosition(x, y, yaw)
+            if ret == 0 and any((x, y, yaw)):
+                self._latched_moving = True
             return {"ret": ret, "x": x, "y": y, "yaw": yaw, "mode": "increment"}
         elif action == "move_to_absolute":
             x   = float(args.get("vx",   0))
             y   = float(args.get("vy",   0))
             yaw = float(args.get("vyaw", 0))
             ret = self._proxy.OA_MoveToAbsolutePosition(x, y, yaw)
+            if ret == 0:
+                self._latched_moving = True
             return {"ret": ret, "x": x, "y": y, "yaw": yaw, "mode": "absolute"}
         return None
 

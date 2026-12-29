@@ -730,7 +730,7 @@ class ExtCameraPlugin:
         self._instance_configs = {}
         self._sessions = {}
         self._intrinsics = {}  # (usb_path, serial) -> (factory dict or error, retry deadline)
-        self._probing = set()  # camera keys with a probe in flight
+        self._probing = {}     # (usb_path, serial) -> Event signaled when the probe finishes
         self._seen_realsense = set()
         self._available_devices = _enumerate_ext_cameras()
         # A measured RealSense mount enables the dynamic depth body_mount;
@@ -846,6 +846,22 @@ class ExtCameraPlugin:
         except ValueError as exc:
             return [], str(exc)
 
+    _PROBE_WAIT_S = 6.0  # slightly above realsense.read_intrinsics's ~5.5 s cap
+
+    def _wait_for_probe(self, instance_id):
+        """Wait (outside the lock) if this instance's RealSense probe is in flight."""
+        with self._lock:
+            usb_path = self._instance_configs.get(instance_id, {}).get('realsense_usb_path')
+        if not usb_path:
+            return
+        serial = _usb_serial(usb_path)
+        if not serial:
+            return
+        with self._lock:
+            waiter = self._probing.get((usb_path, serial))
+        if waiter is not None:
+            waiter.wait(timeout=self._PROBE_WAIT_S)
+
     def _read_intrinsics(self, instance_id, args, devices):
         """Probe the selected RealSense before `dispatch` takes the lock.
 
@@ -853,7 +869,12 @@ class ExtCameraPlugin:
         for every other instance.
         Agent Core reads `camera_info` from `info` once just before starting
         consumers, so returning early would start navi without intrinsics.
+        If another instance on the same RealSense is already probing, wait
+        boundedly on its completion event so the second card does not report
+        `K: null` while the first probe is still running.
         """
+        waiter = None
+        done = None
         with self._lock:
             path = args.get('device_path') or self._instance_configs.get(instance_id, {}).get('device_path')
             self._available_devices = devices
@@ -864,25 +885,36 @@ class ExtCameraPlugin:
                 return
             serial = _usb_serial(usb_path)
             key = (usb_path, serial)
-            if not serial or key in self._probing:
+            if not serial:
                 return
-            if key in self._intrinsics:
-                _, retry_at = self._intrinsics[key]
-                if retry_at is None or time.monotonic() < retry_at:
-                    return
-            self._probing.add(key)
+            if key in self._probing:
+                waiter = self._probing[key]
+            else:
+                if key in self._intrinsics:
+                    _, retry_at = self._intrinsics[key]
+                    if retry_at is None or time.monotonic() < retry_at:
+                        return
+                done = threading.Event()
+                self._probing[key] = done
+        if waiter is not None:
+            waiter.wait(timeout=self._PROBE_WAIT_S)
+            return
         from realsense import read_intrinsics
         try:
-            result = read_intrinsics(usb_path)
-        except Exception as exc:  # Declared as unknown; never blocks streaming.
-            result = f'RealSense intrinsics unavailable: {exc}'
-            log.warning(f'[ext_camera] {result}')
-        with self._lock:
-            self._probing.discard(key)
-            # Unplug/replug can race the out-of-process probe.
-            if _usb_serial(usb_path) == serial:
-                retry_at = time.monotonic() + INTRINSICS_RETRY_SECONDS if isinstance(result, str) else None
-                self._intrinsics[key] = (result, retry_at)
+            try:
+                result = read_intrinsics(usb_path)
+            except Exception as exc:  # Declared as unknown; never blocks streaming.
+                result = f'RealSense intrinsics unavailable: {exc}'
+                log.warning(f'[ext_camera] {result}')
+            with self._lock:
+                # Unplug/replug can race the out-of-process probe.
+                if _usb_serial(usb_path) == serial:
+                    retry_at = time.monotonic() + INTRINSICS_RETRY_SECONDS if isinstance(result, str) else None
+                    self._intrinsics[key] = (result, retry_at)
+        finally:
+            with self._lock:
+                self._probing.pop(key, None)
+            done.set()
 
     def _info(self, instance_id):
         cfg = self._instance_configs.get(instance_id, {})
@@ -965,6 +997,8 @@ class ExtCameraPlugin:
                 sessions_to_drop = self._remember_realsense(devices)
             for session in sessions_to_drop:
                 session.drop_mount()
+        if action == 'info' and instance_id:
+            self._wait_for_probe(instance_id)
         with self._lock:
             if action == 'info':
                 return self._info(instance_id)
