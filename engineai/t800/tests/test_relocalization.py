@@ -60,6 +60,36 @@ class RegistrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ambiguous"):
             self.solve(np.vstack([scan, scan + [18, 0, 0]]), scan, scan)
 
+    def test_vertical_support_disambiguates_same_footprint_in_both_paths(self):
+        from relocalization import register_isolated
+
+        # Same XY outline, but only one room has full-height walls. Repeating
+        # returns from the other outline must not count as additional heights.
+        outline = room()
+        walls = np.vstack([outline * [1, 1, 0] + [0, 0, z]
+                           for z in np.linspace(-1.3, 1.3, 27)])
+        clutter = np.repeat(outline + [16, 0, 0], 27, axis=0)
+        target = np.vstack([walls, clutter])
+        angle = .73
+        c, s = math.cos(angle), math.sin(angle)
+        local = walls.copy()
+        local[:, :2] = (local[:, :2] - [4, -3]) @ np.array([[c, -s], [s, c]])
+        verify = local + np.random.default_rng(8).normal(0, .005, local.shape)
+        for solve in (register, register_isolated):
+            transform, _, _ = solve(target, local, verify, threading.Event(), time.monotonic() + 10)
+            np.testing.assert_allclose(transform, [4, -3, angle], atol=.06)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            self.solve(np.vstack([walls, walls + [16, 0, 0]]), local, verify)
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            self.solve(target, local, verify + [5, 0, 0])
+
+    def test_sparse_verification_uses_common_planar_features(self):
+        outline = room()
+        walls = np.vstack([outline * [1, 1, 0] + [0, 0, z]
+                           for z in np.linspace(-1.3, 1.3, 27)])
+        transform, _, _ = self.solve(walls, walls, outline)
+        np.testing.assert_allclose(transform, [0, 0, 0], atol=.04)
+
     def test_no_support_or_disagreeing_second_frame(self):
         scan = room()
         for points in (scan[:10], scan[:100], scan * np.nan):

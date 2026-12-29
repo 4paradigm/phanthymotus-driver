@@ -8,15 +8,9 @@ import time
 import numpy as np
 
 
-# A hall scan can have several coarse candidates with good overlap because the
-# entrance contains repeated wall runs.  Keep rejecting ties between equally
-# strong candidates, while accepting a clearly stronger high-quality winner.
-# These are registration scores, not calibrated probabilities.
-_AMBIGUITY_MARGIN = .06
-# The live hall entrance capture is ~0.79 with the current Odin2 stream.
-_STRONG_MATCH_SCORE = .78
-_STRONG_MATCH_OVERLAP = .95
-_STRONG_WINNER_MARGIN = .015
+# Count occupied height bins, not returns: a densely sampled floor and
+# ceiling still only support two thin layers in the same XY column.
+_MIN_HEIGHT_BINS = 18
 
 
 def read_pcd(path, *, cancelled=None, deadline=math.inf, max_points=None):
@@ -76,6 +70,59 @@ def map_pose(pose, transform):
                 qz=a * pose["qz"] + b * pose["qw"], qw=a * pose["qw"] - b * pose["qz"])
 
 
+def _has_structure(xy):
+    return len(xy) >= 50 and np.linalg.eigvalsh(np.cov(xy.T))[0] >= .04
+
+
+def _wall_features(points):
+    """Project columns with sustained vertical support, weighting each height once."""
+    if len(points) < 50 or not np.isfinite(points).all():
+        raise ValueError("insufficient valid points")
+    if np.ptp(points[:, :2], axis=0).max() > 150:
+        raise ValueError("map extent exceeds 150 m")
+    if len(points) < 50 * _MIN_HEIGHT_BINS:
+        return None
+
+    # Pack one axis at a time to avoid two full XYZ copies on the robot.
+    key = np.zeros(len(points), dtype=np.int64)
+    for axis, step in enumerate((.08, .08, .10)):
+        bins = np.floor(points[:, axis].astype(float) / step)
+        bins -= bins.min()
+        if bins.max() > 2000:
+            return None
+        levels = int(bins.max()) + 1
+        key *= levels
+        key += bins.astype(np.int64)
+    del bins
+    voxels, indices = np.unique(key, return_index=True)
+    _, starts, counts = np.unique(voxels // levels, return_index=True, return_counts=True)
+    keep = counts >= _MIN_HEIGHT_BINS
+    if keep.sum() < 50:
+        return None
+    sums = np.add.reduceat(points[indices, :2], starts, axis=0, dtype=float)
+    xy = sums[keep] / counts[keep, None]
+    return xy if _has_structure(xy) else None
+
+
+def _registration_inputs(points, scan, verification, cancelled, deadline):
+    # Select one representation for all three clouds BEFORE the global search.
+    # Never retry an ambiguous fit with weaker acceptance criteria.
+    _check_budget(cancelled, deadline)
+    clouds = (points, scan, verification)
+    walls = []
+    for cloud in reversed(clouds):
+        xy = _wall_features(cloud)
+        _check_budget(cancelled, deadline)
+        if xy is None:
+            features = []
+            for p in clouds:
+                features.append(_features(p))
+                _check_budget(cancelled, deadline)
+            return features
+        walls.append(xy)
+    return walls[::-1]
+
+
 def _features(points):
     # Suppress dominant horizontal surfaces before projecting walls into XY.
     if len(points) < 50 or not np.isfinite(points).all():
@@ -104,7 +151,7 @@ def _features(points):
     keys = cells[:, 0] * (cells[:, 1].max() + 1) + cells[:, 1]
     _, indices = np.unique(keys, return_index=True)
     xy = xy[indices].astype(float)
-    if len(xy) < 50 or np.linalg.eigvalsh(np.cov(xy.T))[0] < .04:
+    if not _has_structure(xy):
         raise ValueError("insufficient non-collinear geometry")
     return xy
 
@@ -170,8 +217,7 @@ def _refine(tree, scan, angle, centre):
 
 def register(points, scan, verification, cancelled, deadline):
     """Return map <- odom (metres, radians) only for one distinct, repeatable match."""
-    _check_budget(cancelled, deadline)
-    features = tuple(_features(p) for p in (points, scan, verification))
+    features = _registration_inputs(points, scan, verification, cancelled, deadline)
     return _register_features(*features, cancelled, deadline)
 
 
@@ -214,21 +260,8 @@ def _register_features(target, first, second, cancelled, deadline):
     if overlap < .70 or score < .55:
         raise ValueError("insufficient map overlap or inconsistent scans")
     for other, _, yaw, xy in results:
-        distant = (np.linalg.norm(xy - centre) > .30 or
-                   abs(math.remainder(yaw - angle, math.tau)) > .15)
-        if not distant or score - other >= _AMBIGUITY_MARGIN:
-            continue
-        # At the hall entrance, the best candidate is repeatably above the
-        # strong-match floor while the next distant candidate is below it.
-        # Treat that measurable separation as a usable winner.  Equal-quality
-        # repeated-room matches still fail closed below.
-        strong_winner = (
-            score >= _STRONG_MATCH_SCORE and
-            overlap >= _STRONG_MATCH_OVERLAP and
-            other < _STRONG_MATCH_SCORE and
-            score - other >= _STRONG_WINNER_MARGIN
-        )
-        if not strong_winner:
+        if score - other < .06 and (np.linalg.norm(xy - centre) > .30 or
+                                    abs(math.remainder(yaw - angle, math.tau)) > .15):
             raise ValueError("ambiguous map match")
     x, y = centre - pivot @ _rotation(angle)
     return (float(x), float(y), math.remainder(angle, math.tau)), score, overlap
@@ -262,9 +295,8 @@ _WORKER_ERRORS = {
 }
 
 
-def _compact_worker_cloud(points, max_points):
+def _compact_worker_cloud(xy, max_points):
     """Keep the deterministic feature grid while bounding spawn IPC memory."""
-    xy = _features(points)
     step = max(1, math.ceil(len(xy) / max_points))
     return np.ascontiguousarray(xy[::step])
 
@@ -277,7 +309,9 @@ def register_isolated(
         return register(points, scan, verification, cancelled, deadline)
 
     # Bound IPC without re-running height filtering or grid selection in the child.
-    _check_budget(cancelled, deadline)
+    points, scan, verification = _registration_inputs(
+        points, scan, verification, cancelled, deadline
+    )
     worker_points = _compact_worker_cloud(points, 100_000)
     _check_budget(cancelled, deadline)
     worker_scan = _compact_worker_cloud(scan, 3_000)
