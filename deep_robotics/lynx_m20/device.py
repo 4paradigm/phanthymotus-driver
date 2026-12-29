@@ -312,7 +312,7 @@ class M20Nodes:
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
                 if self.odom is not None:
-                    self.odom.observe(data, received_at, received_ms, stamp)
+                    self.odom.observe(data, received_at, received_ms)
                 motion_state = data.get("motion_state", {}).get("state")
                 gait = data.get("gait_state", {}).get("gait")
                 if motion_state is not None and motion_state != self._last_motion_state:

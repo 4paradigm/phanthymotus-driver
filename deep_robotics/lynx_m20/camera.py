@@ -8,31 +8,11 @@ from contextlib import ExitStack
 from subprocess import PIPE, Popen
 
 from common.camera_info import build as camera_info
-from common.ffmpeg import ffmpeg_executable
+from common.rtsp_jpeg import latest_jpeg_frames, rtsp_jpeg_command
 from common.snapshot_archive import terminate_process
 from common.vendor_runtime import tool
 
 WIDTH, HEIGHT = 480, 360
-
-
-def _ffmpeg_command(url: str) -> list[str]:
-    executable = ffmpeg_executable()
-    if not executable:
-        raise FileNotFoundError("FFmpeg not found")
-    # Wait for a keyframe, then keep at most one frame per 30 Hz tick.
-    video_filter = (
-        r"select=if(key\,st(0\,1)\,ld(0)),"
-        r"select=isnan(prev_selected_t)+gt(floor(t*30+1e-6)\,floor(prev_selected_t*30+1e-6)),"
-        f"scale='min({WIDTH},iw)':'min({HEIGHT},ih)':force_original_aspect_ratio=decrease:"
-        f"force_divisible_by=2:flags=fast_bilinear,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
-    )
-    return [
-        executable, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
-        "-rtsp_transport", "tcp", "-timeout", "5000000", "-threads", "2",
-        "-fflags", "+discardcorrupt", "-flags", "low_delay", "-err_detect", "explode",
-        "-filter_threads", "1", "-i", url, "-map", "0:v:0", "-an", "-vf", video_filter, "-fps_mode", "vfr",
-        "-threads", "1", "-q:v", "5", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
-    ]
 
 
 class M20CameraPlugin:
@@ -101,7 +81,8 @@ class M20CameraPlugin:
         while not self._stop.is_set():
             try:
                 with ExitStack() as stack:
-                    proc = stack.enter_context(Popen(_ffmpeg_command(self.url), stdout=PIPE, stderr=PIPE, bufsize=0))
+                    command = rtsp_jpeg_command(self.url, width=WIDTH, height=HEIGHT, fps=30)
+                    proc = stack.enter_context(Popen(command, stdout=PIPE, stderr=PIPE, bufsize=0))
                     stack.callback(terminate_process, proc)
                     with self._lock:
                         self._process, self._last_frame_at = proc, None
@@ -144,23 +125,10 @@ class M20CameraPlugin:
             raise ValueError(log.decode(errors="replace").strip().splitlines()[-1])
 
     def _publish_frames(self, chunks):
-        buffer = bytearray()
         stable_since = None
-        for chunk in chunks:
+        for frame in latest_jpeg_frames(chunks):
             if self._stop.is_set():
                 return
-            buffer.extend(chunk)
-            # Publish only the newest complete JPEG and keep the next frame's partial tail.
-            end = buffer.rfind(b"\xff\xd9")
-            if end < 0:
-                if len(buffer) > 8 * 1024 * 1024:
-                    buffer.clear()
-                continue
-            start = buffer.rfind(b"\xff\xd8", 0, end)
-            frame = buffer[start:end + 2] if start >= 0 else None
-            del buffer[:end + 2]
-            if not frame:
-                continue
             image = self._image_type(format="jpeg", data=array("B", frame))
             image.header.stamp = self.clock.now().to_msg()
             failure = None

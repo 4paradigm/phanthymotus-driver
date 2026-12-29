@@ -341,7 +341,7 @@ class LynxM20ContractTests(unittest.TestCase):
         with patch.dict(sys.modules, {"sensor_msgs.msg": messages}):
             card = camera.M20CameraPlugin(nodes, "host", "camera_front", "rtsp://camera")
         old, latest = b"\xff\xd8old\xff\xd9", b"\xff\xd8new\xff\xd9"
-        with (patch.object(camera, "ffmpeg_executable", return_value="/media/ffmpeg"),
+        with (patch("common.rtsp_jpeg.ffmpeg_executable", return_value="/media/ffmpeg"),
               patch.object(camera, "Popen") as spawn, patch.object(camera.select, "select") as ready,
               patch.object(card._stop, "wait", side_effect=[False] * 5 + [True]), patch("builtins.print") as log):
             process = spawn.return_value
@@ -673,8 +673,11 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             self.nodes.odom = m20.M20OdomPlugin(self.nodes, "host")
         self.nodes._last_motion_state = self.nodes._last_gait = None
         receive = self.nodes._callback("motion_info", None)
+        received_ms = 1_700_000_000_100
         for load in (0.0, 6.25):
-            receive({"data": {"payload": load, "vel_x": float("nan"), "vel_y": load, "vel_yaw": 0}})
+            with patch.object(time, "time_ns", return_value=received_ms * 1_000_000):
+                receive({"header": {"stamp": {"sec": 1_700_000_000}},
+                         "data": {"payload": load, "vel_x": float("nan"), "vel_y": load, "vel_yaw": 0}})
             cached = self.nodes.snapshot()["motion_info"]["data"]
             self.assertIsNone(cached["vel_x"])
             self.assertEqual(load or None, cached.get("payload"))
@@ -683,7 +686,18 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         flush()
         flush()
         self.nodes.odom.publisher.publish.assert_called_once()
-        self.assertEqual([None, 3.125, None, None, None, 0], self.nodes.values["odom"]["twist"])
+        sample = self.nodes.values["odom"]
+        self.assertEqual([None, 3.125, None, None, None, 0], sample["twist"])
+        self.assertEqual(received_ms, sample["stamp_ms"])
+        self.assertEqual(self.nodes.odom.interface["timing"]["stamp_source"], sample["vendor"]["stamp_source"])
+
+        # Bypass the state cache so the odom plugin must sanitize each axis itself.
+        self.nodes.odom.observe({"vel_x": math.nan, "vel_y": 1, "vel_yaw": math.inf}, time.monotonic(), received_ms)
+        self.nodes.odom.observe({"vel_x": -math.inf}, time.monotonic(), received_ms + 1)
+        flush()
+        sample = json.loads(self.nodes.odom.publisher.publish.call_args.args[0].data)
+        self.assertEqual([None, 1, None, None, None, None], sample["twist"])
+        self.assertEqual(1, sample["vendor"]["samples"])
 
     def test_compose_model_selection(self):
         import yaml
