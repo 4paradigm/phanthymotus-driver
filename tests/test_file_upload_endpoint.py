@@ -228,7 +228,12 @@ def test_every_http_bundle_is_wired():
                  and node.func.attr == 'serve_upload']
         assert len(calls) == 1, path
         assert [ast.unparse(arg) for arg in calls[0].args] == ['self'], path
-        assert all(kw.arg == 'max_bytes' for kw in calls[0].keywords), path
+        # Only the shared runtime forwards per-driver storage and retention policies.
+        keywords = {kw.arg for kw in calls[0].keywords}
+        if path == RUNTIME:
+            assert keywords == {'max_bytes', 'retention_days', 'store'}, path
+        else:
+            assert keywords <= {'max_bytes'}, path
 
 
 @pytest.mark.parametrize('bundle', BUNDLES, ids=lambda p: str(p.parent.relative_to(ROOT)))

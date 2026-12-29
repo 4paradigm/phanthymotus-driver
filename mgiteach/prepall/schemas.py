@@ -602,10 +602,9 @@ def build_shared_config_schema(*, live_allowed=False) -> dict:
                 "scope": "shared",
                 "enum": [value for value, _ in modes],
                 "oneOf": [{"const": value, "title": title} for value, title in modes],
-                "default": "live_readonly",
                 "description": (
                     "Read-only deployments cannot switch to live. On-site verification is required; "
-                    "leave unset to keep PREPALL_MODE."
+                    "leave unset to keep the current mode."
                 ),
             },
         },

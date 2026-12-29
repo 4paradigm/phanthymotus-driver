@@ -972,6 +972,20 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
         self.assertIs(backend.client, orig_client)
         self.assertEqual(len(orig_opener.calls), 4)
 
+    def test_url_only_config_preserves_current_mode(self):
+        for readonly in (True, False):
+            with self.subTest(readonly=readonly):
+                backend = device.ISWDevice(None, readonly=readonly)
+                card = device.PrepALLCard("device", device.CARD_SPECS["device"], backend)
+                mode = card.get_tool()["configSchema"]["properties"]["mode"]
+                self.assertNotIn("default", mode)
+                expected = "live_readonly" if readonly else "live"
+                self.assertEqual(card.dispatch("config", {"isw_url": "http://example.invalid"})["mode"], expected)
+                self.assertEqual(card.dispatch("config", {"mode": ""})["mode"], expected)
+                card.dispatch("config", {"mode": "live_readonly"})
+                updated = card.dispatch("config", {"isw_url": "http://other.invalid"})
+                self.assertEqual(updated["mode"], "live_readonly")
+
     def test_interrupt_schema_requires_writable_configured_device(self):
         backend = device.ISWDevice(None, readonly=False)
         card = device.PrepALLCard("device", device.CARD_SPECS["device"], backend)

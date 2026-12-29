@@ -193,7 +193,7 @@ class ISWClient:
             raise ISWInvalidResponse(f"ISW {action} 返回了非对象响应")
         fields = {name.lower(): value for name, value in data.items()}
         code = fields.get("code")
-        # Some V16 read endpoints (e.g. GetAllWorkstationNames, GetTipsInfos) omit isSuccess;
+        # Some V16 read endpoints (e.g. GetAllWorkstationNames) omit isSuccess;
         # when present, require a truthy boolean.
         if ("issuccess" in fields and as_bool(fields["issuccess"]) is not True) or (
             code is not None and code not in (0, "0")
@@ -358,12 +358,6 @@ class ISWDevice:
             return active_client.request("DeckApi/GetCurrentUsedWorkstationName")
         if action == "list_labware":
             return active_client.request("DeckApi/GetAllExperimentLabware")
-        if action == "all_labware_definitions":
-            return active_client.request("LabwareApi/GetAllLabware", cultureName="")
-        if action == "tip_infos":
-            return active_client.request("LhsInstrument/GetTipsInfos")
-        if action == "liquid_classes":
-            return active_client.request("LhsInstrument/GetAllLiquidClass")
         if action == "compatible_locations":
             alias = _require_str(args.get("alias"), "alias")
             return active_client.request("DeckApi/GetAllCompatibleLocation", alias=alias)
