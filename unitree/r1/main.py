@@ -71,6 +71,12 @@ def _resolve_namespace(cfg: dict) -> str:
 # ── Bundle ────────────────────────────────────────────────────────────────────
 
 class R1DeviceBundle:
+    @staticmethod
+    def servo_enabled(plugins):
+        """Use one decision for both card registration and RPC isolation."""
+        return (plugins.get("loco", {}).get("enabled", False)
+                and plugins.get("loco_servo", {}).get("enabled", True) is True)
+
     def __init__(self, cfg: dict, namespace: str, executor,
                  audio_client,
                  loco_client):
@@ -109,10 +115,13 @@ class R1DeviceBundle:
             # chassis — and it must exist before SmartMotionPlugin below, which
             # looks it up by PREFIX and would otherwise interrupt only half the
             # ways this robot can be moving.
-            if plugins_cfg.get("loco_servo", {}).get("enabled", False):
+            servo_cfg = plugins_cfg.get("loco_servo", {})
+            if self.servo_enabled(plugins_cfg):
+                if "enabled" not in servo_cfg or "dry_run" not in servo_cfg:
+                    servo_cfg = {**servo_cfg, "dry_run": True}
                 from loco_servo import LocoServoPlugin
                 self._plugins.append(LocoServoPlugin(
-                    plugins_cfg["loco_servo"], namespace, executor, loco_client,
+                    servo_cfg, namespace, executor, loco_client,
                     loco_plugin=loco,
                 ))
                 print("[bundle] LocoServoPlugin loaded")
@@ -349,8 +358,6 @@ def _start_registration(mcp_port: int, name: str, category: str):
 
 
 def main():
-    global _bundle
-
     network_iface = sys.argv[1] if len(sys.argv) >= 2 else ""
     cfg           = _load_config()
     namespace     = _resolve_namespace(cfg)
@@ -392,9 +399,31 @@ def main():
     # reports which one that was, which is not necessarily the configured name
     # (the fallback scan may have found another, or auto-detect may have won).
     rpc_iface = _link.interface if _link.ready else network_iface
-    rpc_proxy = RpcProxy(network_iface=rpc_iface)
-    print("[bundle] RpcProxy subprocess started")
+    plugins = cfg.get("plugins", {})
+    isolate = R1DeviceBundle.servo_enabled(plugins)
+    rpc_proxy = RpcProxy(network_iface=rpc_iface, isolate_chassis=isolate)
+    try:
+        _run_bundle(cfg, namespace, mcp_port, rpc_proxy)
+    finally:
+        rpc_proxy.stop()
 
+
+def _run_bundle(cfg, namespace, mcp_port, rpc_proxy):
+    # A failed bind must not register another driver's localhost URL or
+    # start plugins. The caller still shuts down the proxy on any failure.
+    try:
+        server = ThreadingHTTPServer(("", mcp_port), make_handler())
+    except OSError as exc:
+        print(f"[bundle] 无法绑定 MCP 0.0.0.0:{mcp_port}，请检查 mcp_port 和端口占用。{exc}",
+              flush=True)
+        raise
+    with server:
+        _serve_bundle(cfg, namespace, mcp_port, rpc_proxy, server)
+
+
+def _serve_bundle(cfg, namespace, mcp_port, rpc_proxy, server):
+    global _bundle
+    print("[bundle] RpcProxy subprocess started")
     # Aliases for plugin compatibility
     audio_client = rpc_proxy
     loco_client = rpc_proxy
@@ -415,7 +444,6 @@ def main():
 
     _start_registration(mcp_port, cfg.get("name", "Unitree R1"), "driver")
 
-    server = ThreadingHTTPServer(("", mcp_port), make_handler())
     print(f"[bundle] MCP server → http://localhost:{mcp_port}")
 
     def _shutdown(signum, frame):
@@ -429,9 +457,11 @@ def main():
     try:
         server.serve_forever()
     finally:
-        _bundle.stop_all()
-        executor.shutdown()
-        rclpy.shutdown()
+        try:
+            _bundle.stop_all()
+        finally:
+            executor.shutdown()
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

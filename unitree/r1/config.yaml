@@ -18,12 +18,13 @@ plugins:
   # 把这张卡片暂停，人和 LLM 的显式指令优先于正在跑的策略。
   loco_servo:
     enabled: true
-    # **默认只打日志，不驱动底盘。** 新接一张会让机器人走起来的卡片，第一次
-    # 一定是连上去看它想发什么，而不是让它直接发。真机验过符号和量级之后再关。
-    dry_run: false
+    # 随包首次接线默认空跑。现场明确启用并关闭空跑时保留实控。
+    # 旧挂载缺 enabled 或 dry_run 时，驱动按空跑注册。
+    dry_run: true
+    # 只接受本部署指定的底盘速度来源。更换上游后须核实输出用途并重启驱动。
+    velocity_source: mcp__actucore__navi
     expected_hz: 10
-    # 启动前要求 FSM=811（loco_mode）。只有在没接底盘的台架上才需要关 ——
-    # 躺着开始收速度流是最糟的一种启动。
+    # 实控非零速度始终要求 FSM=811。仅台架空跑可关闭检查。
     require_standing: true
     # Turn in place only: vx/vy are zeroed before they reach the SDK, so the
     # robot cannot travel. Useful for a first real run — it can only spin where

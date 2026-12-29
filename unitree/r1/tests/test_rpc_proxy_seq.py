@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -43,11 +44,9 @@ class FakeProxy(RP.RpcProxy):
     """RpcProxy without the spawned subprocess -- plain queues stand in for it."""
 
     def __init__(self):
-        self._cmd_q = queue.Queue()
-        self._result_q = queue.Queue()
-        self._proc = None
-        self._lock = threading.Lock()
-        self._seq = 0
+        with patch.object(RP.multiprocessing, "get_context") as context:
+            context.return_value.Queue.side_effect = queue.Queue
+            super().__init__("offline")
 
     def take_cmd(self, timeout=1.0):
         return self._cmd_q.get(timeout=timeout)
@@ -116,9 +115,12 @@ def test_timeout_is_logged_loudly(capsys):
 
 def test_several_stale_replies_are_all_skipped():
     p = FakeProxy()
+    stale = []
     for _ in range(3):
         assert p._call("audio", "TtsMaker", timeout=0.05) is None
-    stale = [p.take_cmd() for _ in range(3)]
+        # Consume each command like the worker, withholding only its reply.
+        stale.append(p.take_cmd())
+    assert [c["seq"] for c in stale] == [1, 2, 3]
     for c in stale:
         p.reply(c["seq"], "stale")
 

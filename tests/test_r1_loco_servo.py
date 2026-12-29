@@ -23,9 +23,11 @@ Run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_r1_loco_servo
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -159,9 +161,27 @@ def test_force_torque_is_declared_null_rather_than_omitted():
 # ── what the sink does with this descriptor ──────────────────────────────────
 
 def _sink(card):
+    """Exercise the same command context as the subscription, with no ROS."""
     from common.control import ControlSink
-    return ControlSink(card._descriptor, card._apply,
-                       on_watchdog=card._hold, on_abort=card._hold)
+
+    class RecordingSink(ControlSink):
+        def submit(self, command):
+            self.outcome = super().submit(command)
+            return self.outcome
+
+    card._sink = sink = RecordingSink(
+        card._descriptor, card._apply, on_watchdog=card._hold, on_abort=card._hold,
+        require_observation=True, require_live_lease=True, hold_on_command_expiry=True,
+        reject_raw_bounds=True)
+    card._running = True
+    card._expected_source = "test"
+
+    def send(command):
+        sink.outcome = None
+        card._on_message(SimpleNamespace(data=json.dumps(command)))
+        return sink.outcome
+
+    return SimpleNamespace(submit=send)
 
 
 def test_a_command_on_a_pinned_axis_is_rejected_not_ignored():
@@ -218,10 +238,36 @@ def test_every_velocity_carries_a_bounded_duration():
     client = FakeClient()
     card = _card(client)
     _sink(card).submit(_command([0.2, 0.0, 0.0, 0.0, 0.0, 0.0]))
-    assert client.durations == [loco_servo.COMMAND_LEASE_S]
-    # Past the watchdog, or a live stream would stutter between commands; and
-    # short — seconds, not the SDK's "continuous".
+    assert len(client.durations) == 1
+    assert loco_servo.MIN_SERVO_LEASE_S <= client.durations[0] <= .2
+    # The SDK ceiling still applies even if a future producer has a longer TTL.
     assert loco_servo.WATCHDOG_MS / 1000 < loco_servo.COMMAND_LEASE_S <= 2.0
+
+
+def test_direct_apply_and_bare_sink_cannot_fall_back_to_one_second():
+    from common.control import ControlSink
+    client = FakeClient()
+    card = _card(client)
+    values = [0.2, 0.0, 0.0, 0.0, 0.0, 0.0]
+    card._apply(values)
+    ControlSink(card._descriptor, card._apply).submit(_command(values))
+    assert card._info()["refused"] == 2
+    assert client.moves == [] and client.durations == []
+    assert client.fsm_reads == client.stops == 0
+
+
+def test_live_command_context_expires_after_submit_and_zero_cancels_motion():
+    client = FakeClient()
+    card = _card(client)
+    sink = _sink(card)
+    sink.submit(_command([.2, 0., 0., 0., 0., 0.]))
+    sink.submit(_command([1., 0., 0., 0., 0., 0.], seq=2))
+    assert client.moves[1][0] == pytest.approx(.2 + loco_servo.build_descriptor()["limits"]["max_delta_per_step"][0])
+    assert len(client.durations) == 2 and all(.15 <= d <= .2 for d in client.durations)
+    sink.submit(_command([0.] * 6, seq=3))
+    assert client.stops == 1 and card._command is None
+    card._apply([.2, 0., 0., 0., 0., 0.])
+    assert len(client.moves) == 2 and client.stops == 1
 
 
 @pytest.mark.parametrize("stop_ret", [3104, None, RuntimeError("rpc gone")])
@@ -258,19 +304,14 @@ def test_dry_run_reaches_neither_move_nor_stop():
     assert card._applied == 1          # it still counted, so info() is truthful
 
 
-def test_dry_run_is_not_the_default():
-    """This test used to assert the opposite, on the argument that a newly
-    wired card must not drive a chassis the first time it is connected.
-
-    The argument does not hold for this card. `start()` is inert; it acts only
-    on a command stream somebody wired up, started a policy on, and gave a
-    target to — three deliberate acts, each with its own gate. What the old
-    default bought instead was a silently dead chassis on every freshly
-    deployed robot, reporting `applied: 33, refused: 0, sdk_errors: 0` while
-    standing still. That is indistinguishable from broken, and it cost an
-    afternoon on r1_sz immediately after a deploy."""
-    card = loco_servo.LocoServoPlugin({}, "r1", None, FakeClient())
-    assert card._dry_run is False
+def test_unconfigured_card_defaults_to_visible_dry_run():
+    client = FakeClient()
+    card = loco_servo.LocoServoPlugin({}, "r1", None, client)
+    assert card._dry_run is True
+    assert card.get_tool()["configSchema"]["properties"]["dry_run"]["default"] is True
+    assert card._info()["control_interface"]["dry_run"] is True
+    _sink(card).submit(_command([0.2, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    assert not client.moves
 
 
 # ── the operator's switches, settable at runtime ─────────────────────────────
@@ -286,14 +327,9 @@ def test_the_three_toggles_are_declared_in_the_config_schema():
     assert all(field["type"] == "boolean" for field in schema.values())
 
 
-def test_the_declared_defaults_leave_the_robot_movable():
-    """A default that cannot move is the failure `dry_run` already caused once.
-
-    The schema's defaults are also what a form sends for a field nobody touched,
-    so a `dry_run: true` default here would silently kill every freshly wired
-    chassis — exactly what the old constructor default did.
-    """
-    schema = _card().get_tool()["configSchema"]["properties"]
+def test_schema_honours_explicit_live_setting():
+    """An intentional live mount must not be silently changed by the canvas."""
+    schema = _card(dry_run=False).get_tool()["configSchema"]["properties"]
     assert schema["dry_run"]["default"] is False
     assert schema["rotate_only"]["default"] is False
     assert schema["require_standing"]["default"] is True
@@ -452,11 +488,24 @@ def test_the_fsm_is_not_read_once_per_command():
     assert len(client.moves) == 5
 
 
-def test_require_standing_off_skips_the_check_entirely():
+def test_require_standing_off_cannot_drive_a_lying_chassis():
     client = FakeClient(fsm=1)
     card = _card(client, require_standing=False)
     _sink(card).submit(_command([0.3, 0.0, 0.0, 0.0, 0.0, 0.0]))
-    assert client.moves == [(0.3, 0.0, 0.0)]
+    assert client.moves == []
+    assert client.fsm_reads == 1
+    assert card._info()["standing_check_active"] is True
+    assert "FSM=1" in card._info()["posture_problem"]
+
+
+def test_bench_preview_can_skip_posture_but_cannot_report_it_as_verified():
+    client = FakeClient(fsm=1)
+    card = _card(client, require_standing=False, dry_run=True)
+    _sink(card).submit(_command([0.3, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    assert card._info()["applied"] == 1
+    assert card._info()["standing_check_active"] is False
+    assert "未核实" in card._info()["posture_problem"]
+    assert client.moves == []
     assert client.fsm_reads == 0
 
 
@@ -633,17 +682,9 @@ def test_the_moving_floors_are_an_addition_the_sink_still_accepts():
     parse_descriptor(loco_servo.build_descriptor())
 
 
-def test_a_deployed_chassis_can_move():
-    """`dry_run` used to default on, so every freshly deployed robot had a
-    silently dead chassis: commands arrive, pass every check, report APPLIED,
-    and nothing moves — `applied: 33, refused: 0, sdk_errors: 0` while the robot
-    stands there. Indistinguishable from broken, and it cost an afternoon on
-    r1_sz right after a deploy.
-
-    The argument for the old default does not hold for this card: `start()` is
-    inert, and it acts only on a command stream somebody wired up, started a
-    policy on, and gave a target to."""
-    card = _card()
+def test_an_explicitly_live_chassis_can_move():
+    """Keep the original live fixture distinct from the shipped dry run."""
+    card = _card(dry_run=False)
     assert card._dry_run is False
     assert card._rotate_only is False
 

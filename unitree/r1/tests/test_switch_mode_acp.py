@@ -498,12 +498,26 @@ def test_a_step_failure_is_not_relabelled_by_the_transit_check(notified):
 
 
 def test_stop_move_return_code_reaches_the_acp_result(notified):
-    """StopMove clears residual motion before the lie-down. It returns non-zero on
-    healthy runs too, so it is reported rather than acted on -- but it must not be
-    silently dropped, since "lie down while still moving" is the leading theory for
-    a controlled descent degrading into a collapse."""
+    """No confirmed stop means no posture motion, even with a healthy next step."""
     plugin, client = make_plugin(fsm_id=811, seq_result=_healthy('standup2lie'))
     client.StopMove = lambda: 127
-    plugin.dispatch('switch_mode', {'mode': 'standup2lie'})
+    launch = plugin.dispatch('switch_mode', {'mode': 'standup2lie'})
     assert wait_for(lambda: notified)
     assert notified[0]['result']['stop_move_ret'] == 127
+    assert notified[0]['action_id'] == launch['action_id']
+    assert notified[0]['status'] == 'error'
+    assert 'StopMove' in notified[0]['result']['error']
+    assert 'RunFsmSequence' not in client.calls
+    assert 'error' in plugin.dispatch('move', {'vx': .4})
+    assert 'error' in plugin.dispatch('switch_mode', {'mode': 'standup2lie'})
+
+
+@pytest.mark.parametrize("unconfirmed", [{"fsm_measured": False}, {"fsm_id": 1}])
+def test_missing_or_conflicting_final_fsm_is_not_completed(notified, unconfirmed):
+    result = {**_healthy('lie2standup'), **unconfirmed}
+    plugin, _ = make_plugin(fsm_id=1, seq_result=result)
+    launch = plugin.dispatch('switch_mode', {'mode': 'lie2standup'})
+    assert wait_for(lambda: notified)
+    assert notified[0]['action_id'] == launch['action_id']
+    assert notified[0]['status'] == 'error'
+    assert 'error' in notified[0]['result']
