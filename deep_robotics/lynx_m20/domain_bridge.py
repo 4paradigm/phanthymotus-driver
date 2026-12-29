@@ -45,6 +45,8 @@ class CoreBridge:
         self._commands = self._context.Queue(maxsize=4)
         self._replies = self._context.Queue(maxsize=4)
         self._audio_in = self._context.Queue(maxsize=32)
+        # Serialize subscription changes with delivery, including the bounded
+        # child handshake. Recheck generation and age after acquiring the lock.
         self._sub_lock = threading.RLock()
         self._subscription = None
         self._serial = 0
@@ -157,7 +159,7 @@ class CoreBridge:
                 if item is None or item[0] != token:
                     continue
                 # Linux CLOCK_MONOTONIC is shared by both processes.
-                # Discard a backlog older than two 100 ms Core TTS chunks.
+                # Estimated age budget: two 100 ms Core TTS chunks.
                 if time.monotonic() - queued_at > 0.2:
                     self._input_rejected += 1
                     continue

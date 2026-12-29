@@ -78,7 +78,7 @@ class HikvisionSpeakerPlugin(AudioActions):
                 "volume": self.audio.get_volume(),
                 "chunks_rejected": self.dropped + result.get("chunks_rejected", 0),
                 "bridge_queue_dropped": max(0, self._bridge_drops() - self._bridge_drop_start),
-                "playback_confirmed": False, "last_error": self.error or result["last_error"],
+                "last_error": self.error or result["last_error"],
                 "bridge_subscription_fault": bridge_fault,
                 "restart_required": bridge_fault,
                 "topic_in": [{"topic": self.topic, "format": FORMAT, "message_type": MESSAGE_TYPE}]

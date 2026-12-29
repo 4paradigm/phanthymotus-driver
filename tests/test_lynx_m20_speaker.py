@@ -50,10 +50,55 @@ class Tests(unittest.TestCase):
             DriverBundle([card]).action_response_sent(marks[0])
             self.assertTrue(notified.wait(1))
             notify.assert_called_once()
+            self.assertEqual("m20_audio_admitted", marks[0].response_mark)
             self.assertEqual((result["action_id"], "completed"), notify.call_args.args[:2])
             self.assertTrue(wait_for(lambda: card.dispatch("info", {}).get("last_completion")))
             completion = card.dispatch("info", {})["last_completion"]
             self.assertEqual(("completed", False), (completion["status"], completion["delivered"]))
+
+    def test_info_responds_while_stop_waits_for_worker_cleanup(self):
+        card = self.card()
+        cleaning, release = threading.Event(), threading.Event()
+        card.audio.transport.transmit = lambda stop, frame: stop.wait(3)
+        card.audio.transport.close = lambda: (cleaning.set(), release.wait(3))
+        with patch.dict(sys.modules, modules()):
+            self.addCleanup(card.stop)
+            self.assertEqual("ready", card.dispatch("start", {"input_topic": "/test"})["state"])
+            thread = threading.Thread(target=card.dispatch, args=("stop", {}))
+            thread.start()
+            try:
+                self.assertTrue(cleaning.wait(1))
+                status = card.dispatch("info", {})
+                self.assertEqual("stopping", status["state"])
+                self.assertTrue(status["closing"])
+                self.assertNotIn("playback_confirmed", status)
+            finally:
+                release.set()
+                thread.join(1)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual("idle", card.dispatch("info", {})["state"])
+
+    def test_failed_worker_waiting_for_card_lock_is_not_joined(self):
+        card = self.card()
+        fail = threading.Event()
+
+        def transmit(stop, frame):
+            fail.wait(2)
+            raise OSError("test failure")
+
+        card.audio.transport.transmit = transmit
+        with patch.dict(sys.modules, modules()):
+            self.addCleanup(card.stop)
+            self.assertEqual("ready", card.dispatch("start", {"input_topic": "/test"})["state"])
+            with card.lock:
+                worker = card.audio._worker[0]
+                fail.set()
+                self.assertTrue(wait_for(lambda: card.audio.info()["state"] == "error"))
+                self.assertTrue(worker.is_alive())
+                with patch.object(worker, "join", side_effect=AssertionError("must not join callback")):
+                    self.assertEqual("idle", card.stop()["state"])
+            worker.join(1)
+            self.assertFalse(worker.is_alive())
 
     def test_stream_failure_releases_subscription_before_restart(self):
         card = self.card()

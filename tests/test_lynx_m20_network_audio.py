@@ -254,7 +254,7 @@ class FailureTests(unittest.TestCase):
 
     def test_config_rejected_before_network(self):
         from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
-        for cfg in ({}, {"host": "127.0.0.1", "exclusive": True, "scheme": "http", "allow_http": True},
+        for cfg in ({}, {"host": "127.0.0.1", "exclusive": True, "scheme": "http"},
                     {"host": "127.0.0.1", "exclusive": True, "speaker_volume": 100}):
             t=HikvisionTransport(cfg)
             t._session=Mock()
@@ -301,6 +301,18 @@ class FailureTests(unittest.TestCase):
 
 
 class TransportTests(unittest.TestCase):
+    def test_control_timeouts_leave_room_for_cleanup_during_join(self):
+        from deep_robotics.lynx_m20.hikvision_audio import CHANNEL, HikvisionTransport
+        transport = HikvisionTransport({})
+        transport.control = Mock()
+        transport.base = "https://127.0.0.1"
+        transport.control.request.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            transport._xml("PUT", CHANNEL + "/close", b"")
+        connect, read = transport.control.request.call_args.kwargs["timeout"]
+        # One Digest challenge per control call and a pending stream read.
+        self.assertLess(3 * 2 * (connect + read) + 3, 20)
+
     def test_secret_and_xml_errors_reject_without_disclosing_content(self):
         import io
         from unittest.mock import patch

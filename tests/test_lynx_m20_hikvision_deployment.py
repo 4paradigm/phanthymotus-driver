@@ -1,5 +1,6 @@
 """The optional Pro configuration requires an explicit per-service selection."""
 import os
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -24,6 +25,25 @@ class AudioConfigurationTests(unittest.TestCase):
         # Missing Core trust on a non-audio host must not block Compose.
         self.assertNotIn("/data/certs", str(service["volumes"]))
         self.assertFalse(any(item.startswith("AGENT_CORE_CA_CERT=") for item in service["environment"]))
+
+    def test_audio_config_does_not_import_gas_card(self):
+        import runpy
+        with patch.dict(sys.modules, {"deep_robotics.lynx_m20.gas_sensor": None}), \
+             patch.dict(os.environ, {"M20_AUDIO_EXCLUSIVE": " TRUE "}, clear=True):
+            module = runpy.run_path(str(DRIVER / "audio_common.py"))
+            settings = module["device_config"]({"audio": {"backend": "hikvision", "hikvision": {}}})
+            self.assertIs(settings["exclusive"], True)
+
+    def test_core_preflight_matches_runtime_loopback_and_named_policy(self):
+        from deep_robotics.lynx_m20 import audio_common
+        for url, allowed in (("https://127.0.0.2", True), ("https://[::1]", True),
+                             ("https://core.test", False), ("http://core.test", False)):
+            with self.subTest(url=url), patch.dict(os.environ, AGENT_CORE_URL=url, AGENT_CORE_CA_CERT=""), \
+                    patch("urllib.request.urlopen") as send:
+                self.assertEqual(allowed, audio_common._callback_error() is None)
+                delivered = audio_common.acp_notify("test", "completed", {}, "audio", verify_hostname=True)
+                self.assertEqual(allowed, delivered)
+                self.assertEqual(allowed, send.called)
 
     @patch.dict(os.environ, {}, clear=True)
     def test_service_env_only_overrides_audio_and_fails_closed(self):
