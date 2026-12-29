@@ -48,7 +48,7 @@ def _real_jpeg(index, width=64, height=36):
     """A decodable JPEG from ffmpeg, so the encoder sees real frames."""
     colour = "0x%02x%02x%02x" % ((index * 40) % 256, 80, 160)
     out = subprocess.run(
-        ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+        [ffmpeg_executable(), "-loglevel", "error", "-f", "lavfi", "-i",
          f"color=c={colour}:s={width}x{height}:d=0.04", "-frames:v", "1",
          "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
         check=True, capture_output=True)
@@ -624,7 +624,8 @@ def _short(monkeypatch, seconds=2):
 
 
 def _probe_streams(path):
-    out = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(path)], capture_output=True, text=True).stderr
+    out = subprocess.run([ffmpeg_executable(), "-hide_banner", "-i", str(path)],
+                         capture_output=True, text=True).stderr
     return "Video: h264" in out, "Audio: aac" in out
 
 
@@ -913,6 +914,28 @@ def test_bridge_tap_failure_counts_are_per_tap_and_reset_on_recovery(capsys):
     lines = [line for line in capsys.readouterr().out.splitlines() if "tap failed" in line]
     counts = [line.split("count=")[1].split(":", 1)[0] for line in lines]
     assert counts == ["1", "1", "1"]
+
+
+def test_remove_tap_drops_the_tap_s_failure_entry():
+    """A removed tap's count does not outlive the tap.
+
+    The key holds the callback, and through it whatever the callback
+    closes over, so leaving the entry behind would pin a failed take's
+    buffer until close().
+    """
+    bridge = CoreBridge.__new__(CoreBridge)
+    bridge._taps = {}
+    bridge._taps_lock = threading.Lock()
+    bridge._tap_failures = {}
+
+    def broken(_message):
+        raise RuntimeError("boom")
+
+    bridge.add_tap("camera_front", broken)
+    bridge._run_taps("camera_front", object())
+    assert bridge._tap_failures
+    bridge.remove_tap("camera_front", broken)
+    assert bridge._tap_failures == {}
 
 
 def test_input_buffer_rejects_stale_stamps():

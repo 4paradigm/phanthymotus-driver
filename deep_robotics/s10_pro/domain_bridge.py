@@ -93,6 +93,9 @@ class CoreBridge:
                 self._taps[lane] = remaining
             else:
                 self._taps.pop(lane, None)
+            # The key holds the callback, and through it whatever the callback
+            # closes over, so the count of a removed tap must not outlive it.
+            self._tap_failures.pop((lane, callback), None)
 
     def _run_taps(self, lane, message):
         for tap in self._taps.get(lane, ()):

@@ -421,10 +421,14 @@ def _analyze_pcm(pcm):
 
 
 def import_av_recording():
-    """Lazy import keeps the card importable without ffmpeg installed."""
-    for name in ("deep_robotics.s10_pro.av_recording", "av_recording"):
-        try:
-            return importlib.import_module(name)
-        except ImportError:
-            continue
-    return None
+    """Lazy import keeps the card importable without ffmpeg installed.
+
+    One import path only: ``av_recording`` itself imports
+    ``media_collect`` through the package, so when the package path is
+    broken the module raises ``ImportError`` regardless of the name used
+    to reach it.
+    """
+    try:
+        return importlib.import_module("deep_robotics.s10_pro.av_recording")
+    except ImportError:
+        return None
