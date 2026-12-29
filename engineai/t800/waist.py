@@ -19,6 +19,8 @@ STILL_RAD_S = 0.03
 TOLERANCE_DEG = 1.0
 SETTLE_S = 0.25
 STOP_TIMEOUT_S = 3.0
+NO_PROGRESS_S = 1.5
+PROGRESS_DEG = 0.1
 
 
 @dataclass
@@ -27,6 +29,8 @@ class Move:
     target: float
     duration: float
     started: float
+    remaining: float
+    progress_at: float
     request_id: int = 0
     replied: bool | None = None
     cancelling: float | None = None
@@ -34,16 +38,28 @@ class Move:
     reported: bool = False
     stable_since: float | None = None
     last_sample: float = 0.0
-    cancel_sent: bool = False
+    cancel_sent_at: float | None = None
+
+    def stalled(self, angle, now):
+        # Native feedback has no commanded trajectory. Track measured gains
+        # toward the target, ignoring small oscillations and in-tolerance holds.
+        distance = abs(angle - self.target)
+        if distance <= TOLERANCE_DEG or self.remaining - distance >= PROGRESS_DEG:
+            self.remaining = distance
+            self.progress_at = now
+        return now - self.progress_at >= NO_PROGRESS_S
 
 
 class WaistPlugin:
+    pauses_streams_after_admission = True
+
     def __init__(self, state, planner, group, config, pause_streams):
         self.state = state
         self.planner = planner
         self.group = group
         self.pause_streams = pause_streams
         self.enabled = config.get("motion_enabled") is True
+        self.armed = False
         self.admission_lock = threading.RLock()
         self.active: Move | None = None
         self.last = {}
@@ -55,24 +71,24 @@ class WaistPlugin:
 
     def get_tool(self):
         schema = action_schema(_with_lifecycle({
+            "start": ([], "启动本次会话，配置允许时启用腰部控制"),
             "set_angle": (["angle_deg", "duration_s", "confirm"], "按标定中位指定绝对腰角"),
             "center": (["duration_s", "confirm"], "仅将腰部偏航回到零位"),
             "status": ([], "查询实测角度、模式、当前动作和最近结果"),
-            "stop": ([], "停止本卡动作，等待规划器与腰部停稳反馈"),
+            "stop": ([], "停用并取消本卡动作，等待规划器与腰部停稳反馈"),
         }), {
             "angle_deg": {"type": "number", "minimum": -LIMIT_DEG, "maximum": LIMIT_DEG,
                           "description": "绝对偏航角（度），按 J12 正方向"},
             "duration_s": {"type": "number", "minimum": 0.5, "maximum": 10, "default": 1.5,
                            "description": "期望时长（秒），按实际行程限制平均速度并自动延长"},
             "confirm": {"type": "boolean", "description": "确认站稳且周围有足够空间，明确传 true"},
-        }, "T800 腰部转动", completion=(["set_angle", "center"], 25))
+        }, "T800 腰部转动", completion=(["set_angle", "center"], 30))
         schema["allOf"] = [
             {"if": {"properties": {"action": {"const": "set_angle"}}}, "then": {"required": ["angle_deg"]}},
             {"if": {"properties": {"action": {"enum": ["set_angle", "center"]}}},
              "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}}},
         ]
         schema["x-is-dangerous"] = True
-        schema["x-resource"] = ["waist", "base"]
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"},
                              "on_interrupt_all": {"action": "stop"}}
         return {"name": "waist", "type": "actuator", "multiInstance": False, "inputSchema": schema,
@@ -80,6 +96,7 @@ class WaistPlugin:
 
     def start(self):
         with self.admission_lock:
+            self.armed = False
             self.closed = False
 
     def stop(self):
@@ -130,6 +147,8 @@ class WaistPlugin:
         error = self._guard(sample, motion)
         if error:
             return error
+        if not self.armed:
+            return "call waist.start before moving"
         if abs(sample[1]) > STILL_RAD_S:
             return "waist is moving"
         if any(not abs(j["dq"]) <= 0.2 for j in frame["joints"][:INDEX]):
@@ -148,12 +167,17 @@ class WaistPlugin:
             return self.halt()
         if action in ("start", "info", "status"):
             with self.admission_lock:
+                if action == "start":
+                    if self.active:
+                        return {"error": "waist is busy or still stopping"}
+                    # Canvas starts every card, including read-only installations.
+                    self.armed = self.enabled and not self.closed
                 sample, _, frame = self._read()
                 motion = self.state.dispatch("motion_state", {})
                 move = self.active
                 result = {"state": "ready", "angle_deg": math.degrees(sample[0]) if sample else None,
                           "age_s": frame.get("age_sec"), "motion_enabled": self.enabled, "last_result": dict(self.last),
-                          "motion": motion.get("current_motion_task")}
+                          "motion": motion.get("current_motion_task"), "armed": self.armed}
                 if action == "status" and not move:
                     blockers = self.group.blocking_outputs()
                     result["blocking_outputs"] = blockers
@@ -194,12 +218,15 @@ class WaistPlugin:
                 if blockers:
                     return {"error": "motion output active", "blocking_outputs": blockers}
                 initial, error = self._ready()
-                if error:
-                    return {"error": error}
                 if ticket is None or ticket is not self.group.motion_ticket("waist"):
                     return {"error": "waist request cancelled before publication"}
-                duration = max(duration, abs(target - initial) / MAX_MEAN_DEG_S)
-                move = Move(f"t800_waist_{uuid4().hex}", target, duration, time.monotonic())
+                if error:
+                    return {"error": error}
+                distance = abs(target - initial)
+                duration = max(duration, distance / MAX_MEAN_DEG_S)
+                now = time.monotonic()
+                move = Move(f"t800_waist_{uuid4().hex}", target, duration, started=now,
+                            remaining=distance, progress_at=now)
                 # Start the observer before publication. It cannot enter until admission finishes.
                 worker = threading.Thread(target=self._monitor, args=(move,), daemon=True, name="waist")
                 worker.start()
@@ -227,6 +254,7 @@ class WaistPlugin:
     def halt(self):
         self.group.cancel_pending("waist")
         with self.admission_lock:
+            self.armed = False
             if not self.active:
                 return {"state": "idle"}
             move = self.active
@@ -237,28 +265,40 @@ class WaistPlugin:
             return result
 
     def _cancel(self, move, error=""):
+        self.armed = False
         move.error = move.error or error
         if move.cancelling is None:
             move.cancelling = time.monotonic()
             move.stable_since = None
-        if move.cancel_sent and not move.reported:
+        if move.cancel_sent_at is not None and not move.reported:
             return
         try:
             result = self.planner._dispatch_owned("waist", "cancel", {"request_id": move.request_id})
             if "error" in result:
                 move.error = result["error"]
-            else:
-                move.cancel_sent = True
-        except Exception as exc:
+            elif move.cancel_sent_at is None:
+                move.cancel_sent_at = time.monotonic()
+        except Exception as exc:  # noqa: BLE001 - 保留控制权并允许重试底层发布。
             move.error = f"cancel failed: {exc}"
 
     def _observe(self, move):
         now = time.monotonic()
-        idle, plan_error = self.planner.waist_progress(move.request_id)
+        timeout_at = move.cancelling + STOP_TIMEOUT_S if move.reported else None
+        idle, plan_error = self.planner.waist_progress(
+            move.request_id, cancelled_at=move.cancel_sent_at, timeout_at=timeout_at,
+        )
         sample, received, _ = self._read()
         angle = math.degrees(sample[0]) if sample else None
-        if move.cancelling is None:
-            error = plan_error or self._guard(sample, self.state.dispatch("motion_state", {}))
+        if plan_error:
+            self.armed = False
+            move.error = move.error or plan_error
+            if move.cancelling is None:
+                move.cancelling = now
+                move.stable_since = None
+        elif move.cancelling is None:
+            error = self._guard(sample, self.state.dispatch("motion_state", {}))
+            if not error and move.stalled(angle, now):
+                error = "no measured progress toward waist target"
             if move.replied is None and now - move.started > 2:
                 error = "MCP reply timeout"
             if now - move.started > move.duration + 3:
@@ -271,9 +311,9 @@ class WaistPlugin:
         if not idle or not sample or abs(sample[1]) > STILL_RAD_S or (
                 not stopping and abs(angle - move.target) > TOLERANCE_DEG):
             move.stable_since = None
-        elif received > move.last_sample:
-            if move.stable_since is None or received - move.last_sample > MAX_AGE_S:
-                move.stable_since = now
+        elif received > move.last_sample and (
+                move.stable_since is None or received - move.last_sample > MAX_AGE_S):
+            move.stable_since = now
         if sample:
             move.last_sample = received
         settled = move.stable_since is not None and move.last_sample - move.stable_since >= SETTLE_S
@@ -287,7 +327,7 @@ class WaistPlugin:
                     return
                 try:
                     settled, angle = self._observe(move)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - 反馈异常也必须尝试取消并回报 ACP。
                     if move.cancelling is None:
                         self._cancel(move, f"feedback failed: {exc}")
                     settled, angle = False, None
@@ -315,4 +355,4 @@ class WaistPlugin:
                         self.last["acp_sent"] = sent
             if settled or (self.closed and expired):
                 return
-            time.sleep(0.02)
+            time.sleep(0.1 if move.reported else 0.02)

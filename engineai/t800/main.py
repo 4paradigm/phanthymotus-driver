@@ -397,6 +397,15 @@ class T800DeviceBundle:
         native_config = plugins.get("native_sdk", {})
         if native_config.get("enabled", False):
             self._plugins.append(NativeSdkPlugin(native_config, namespace, ros2))
+        self._response_hooks = {
+            name: plugin.response_sent for name, plugin in instances.items()
+            if hasattr(plugin, "response_sent")
+        }
+
+    def response_sent(self, name: str, result: dict, written: bool) -> None:
+        hook = self._response_hooks.get(name)
+        if hook and result.get("action_id"):
+            hook(result["action_id"], written)
 
     def start_all(self) -> None:
         if self._started:
@@ -404,8 +413,9 @@ class T800DeviceBundle:
         self._active_plugins = []
         self._startup_errors = {}
         for plugin in self._plugins:
-            if plugin is getattr(self, "waist", None) and not plugin.dependencies_ready(self._active_plugins):
-                self._startup_errors["WaistPlugin"] = "state or joint_plan failed to start"
+            ready = getattr(plugin, "dependencies_ready", None)
+            if ready and not ready(self._active_plugins):
+                self._startup_errors[type(plugin).__name__] = "required plugin failed to start"
                 continue
             try:
                 plugin.start()
@@ -544,9 +554,7 @@ class T800DeviceBundle:
                         if gate and (ticket is None or ticket is not interrupt_group.motion_ticket(tool_name)):
                             return {"state": "error", "code": "motion_cancelled",
                                     "error": "motion request cancelled", "tool": tool_name, "action": action}
-                        # 取得准入资格后先释放跟随覆盖，再检查其他输出是否仍占用。
-                        # Waist validates the request and reserves the planner before pausing a stream.
-                        if exclusive and tool_name != "waist":
+                        if exclusive and not getattr(plugin, "pauses_streams_after_admission", False):
                             self._pause_streams_for(tool_name, action)
                         # Plugins with an admission policy check their own blockers under the gate.
                         if exclusive and not policy:
@@ -779,8 +787,8 @@ def make_handler():
                         try:
                             written = ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]})
                         finally:
-                            if name == "waist" and result.get("state") == "accepted":
-                                _bundle.waist.response_sent(result["action_id"], written)
+                            if isinstance(result, dict) and result.get("state") == "accepted":
+                                _bundle.response_sent(name, result, written)
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

@@ -7,7 +7,8 @@ import unittest
 from contextlib import ExitStack
 from unittest.mock import patch
 
-from test_device_contract import CONFIG, FakeRos, JointMotionPlanState as Feedback, load_device
+from test_device_contract import CONFIG, FakeRos, load_device
+from test_device_contract import JointMotionPlanState as Feedback
 
 
 class WaistTests(unittest.TestCase):
@@ -49,6 +50,7 @@ class WaistTests(unittest.TestCase):
         self.state._set("imu", {"rpy_rad": [0.0] * 3, "angular_velocity_rad_s": [0.0] * 3})
         self.state._set("motor_health", {"enabled": [1] * 25, "offline": [0] * 25, "error_code": [0] * 25})
         self.sample(0)
+        self.call("start")
 
     def sample(self, angle, speed=0):
         positions, velocities = [0.0] * 25, [0.0] * 25
@@ -77,6 +79,8 @@ class WaistTests(unittest.TestCase):
 
     def test_schema_status_and_rejected_commands_never_publish(self):
         schema = self.card.get_tool()["inputSchema"]
+        self.assertNotIn("x-resource", schema)
+        self.assertGreaterEqual(schema["x-completion"]["timeout"], 30)
         self.assertEqual(set(schema["x-action-params"]), {"start", "info", "stop", "set_angle", "center", "status"})
         self.assertEqual(schema["x-completion"]["actions"], ["set_angle", "center"])
         self.sample(-10)
@@ -94,6 +98,25 @@ class WaistTests(unittest.TestCase):
         self.state._set("joints", {"joints": []})
         self.assertIsNone(self.call("status")["angle_deg"])
         self.assertEqual(self.plan._publisher.messages, [])
+
+    def test_session_must_be_started_again_after_stop_or_restart(self):
+        self.call("stop")
+        self.assertIn("error", self.call("center", confirm=True))
+        self.assertTrue(self.call("start")["armed"])
+        self.card.stop()
+        self.card.start()
+        self.assertFalse(self.call("status")["armed"])
+        self.assertIn("error", self.call("center", confirm=True))
+        self.assertFalse(self.plan._publisher.messages)
+
+    def test_read_only_canvas_start_preserves_angle_query_without_arming(self):
+        self.card.enabled = False
+        result = self.call("start")
+        self.assertNotIn("error", result)
+        self.assertFalse(result["armed"])
+        self.assertEqual(self.call("status")["angle_deg"], 0)
+        self.assertIn("error", self.call("center", confirm=True))
+        self.assertFalse(self.plan._publisher.messages)
 
     def test_only_j12_and_fresh_stable_actual_angle_complete(self):
         self.sample(-20)
@@ -152,6 +175,104 @@ class WaistTests(unittest.TestCase):
         self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.2))
         self.settle(2)
         self.assertEqual(len(self.reports), 1)
+
+    def test_cancel_before_executing_requires_new_idle_and_measured_stop(self):
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0))
+        self.call("stop")
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0))
+        self.assertTrue(self.done.wait(1))
+        self.assertEqual(self.reports[0][1], "error")
+        for _ in range(10):
+            self.sample(0)
+            time.sleep(0.01)
+        self.assertEqual(self.plan.head_status()["owner"], "waist")
+        self.call("stop")  # retry the targeted cancel after timeout
+        for _ in range(10):
+            self.plan._on_state(Feedback(rid, Feedback.IDLE, 0))
+            self.sample(0, speed=0.1)
+            time.sleep(0.01)
+        self.assertTrue(self.card.motion_active())
+        self.settle(0)
+        self.assertIsNone(self.plan.acquire_head("gesture"))
+        self.plan.release_head("gesture")
+        self.assertEqual(self.plan.waist_blocker(), "")
+        self.assertEqual(len(self.reports), 1)
+
+    def test_failed_cancel_and_zero_idle_never_prove_release(self):
+        rid = self.begin()["request_id"]
+        with patch.object(self.plan._publisher, "publish", side_effect=RuntimeError("offline")):
+            self.call("stop")
+        self.assertTrue(self.done.wait(1))
+        for _ in range(30):
+            self.plan._on_state(Feedback(rid, Feedback.IDLE, 0))
+            self.sample(0)
+            time.sleep(0.01)
+        self.assertEqual(self.plan.head_status()["owner"], "waist")
+        self.assertIn("error", self.call("start"))
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
+        self.settle(0)
+        self.assertEqual(len(self.reports), 1)
+
+    def test_exiting_before_execution_gives_back_planner_only_after_stillness(self):
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.EXITING, 0))
+        for _ in range(10):
+            self.sample(0, speed=0.1)
+            time.sleep(0.01)
+        self.assertTrue(self.card.motion_active())
+        self.settle(1)
+        self.assertEqual(self.reports[0][1], "error")
+        self.assertTrue(self.plan.waist_blocker())
+        self.assertIsNone(self.plan.acquire_head("head"))
+
+    def test_disabled_during_stop_cannot_be_reported_as_success(self):
+        rid = self.begin()["request_id"]
+        self.call("stop")
+        self.plan._on_state(Feedback(rid, Feedback.STATUS_DISABLED, 0))
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0))
+        self.settle(0)
+        self.assertEqual(self.reports[0][1], "error")
+        self.assertFalse(self.plan.waist_blocker())
+
+    def test_stalled_measurement_cancels_despite_planner_progress(self):
+        rid = self.begin()["request_id"]
+        with self.card.admission_lock:
+            self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.7))
+            self.card.active.progress_at -= 2
+        self.assertFalse(self.done.wait(0.08))
+        cancel = self.plan._publisher.messages[-1]
+        self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, rid))
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.7))
+        self.settle(0)
+        self.assertIn("progress", self.reports[0][2]["error"])
+
+    def test_measured_progress_and_in_tolerance_hold_do_not_trip_watchdog(self):
+        rid = self.begin()["request_id"]
+        with self.card.admission_lock:
+            move = self.card.active
+            for angle in (2, 5, 9.5, 9.5):
+                move.progress_at -= 2
+                self.sample(angle)
+                self.card._observe(move)
+                self.assertIsNone(move.cancelling)
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
+        self.settle(10)
+        self.assertEqual(self.reports[0][1], "completed")
+
+    def test_stream_pause_only_after_admission_and_reply_routed_by_bundle(self):
+        pauses = []
+        self.card.pause_streams = lambda *args: pauses.append(args)
+        self.assertIn("error", self.call("center"))
+        self.assertFalse(pauses)
+        result = self.begin(reply=False)
+        self.assertEqual(pauses, [("waist", "set_angle")])
+        self.bundle.response_sent("joint_plan", result, False)
+        self.assertIsNone(self.card.active.replied)
+        self.bundle.response_sent("waist", result, True)
+        self.plan._on_state(Feedback(result["request_id"], Feedback.IDLE, 1))
+        self.settle(10)
+        self.assertEqual(self.reports[0][1], "completed")
 
     def test_failed_response_stops_plan_and_prevents_false_completion(self):
         result = self.begin(reply=False)
@@ -235,9 +356,11 @@ class WaistTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
 
     def test_publication_failure_releases_reservation(self):
-        with patch.object(self.plan._publisher, "publish", side_effect=RuntimeError("offline")):
-            with self.assertRaisesRegex(RuntimeError, "offline"):
-                self.call("center", confirm=True)
+        with (
+            patch.object(self.plan._publisher, "publish", side_effect=RuntimeError("offline")),
+            self.assertRaisesRegex(RuntimeError, "offline"),
+        ):
+            self.call("center", confirm=True)
         self.assertIsNone(self.plan.head_status()["owner"])
         self.assertFalse(self.card.motion_active())
         self.assertFalse(self.reports)

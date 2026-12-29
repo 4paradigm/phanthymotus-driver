@@ -3625,6 +3625,9 @@ class JointPlanPlugin:
         self._state_type = None
         self._publish_lock = threading.Lock()
         self._latest_plan_id = 0
+        self._failed_plan_id = None
+        self._released_waist_id = None
+        self._zero_idle_times: deque[float] = deque(maxlen=2)
         self._head_lock = threading.Lock()
         self._head_owner: str | None = None
         self._head_request_id: int | None = None
@@ -3872,25 +3875,39 @@ class JointPlanPlugin:
             )
         )
 
-    def waist_progress(self, request_id: int) -> tuple[bool, str]:
+    def waist_progress(self, request_id: int, *, cancelled_at=None, timeout_at=None) -> tuple[bool, str]:
+        """Whether the planner is clear, and any failure that rules out success."""
         with self._state_lock:
             feedback = self._last_state
-            if self._latest_plan_id > request_id:
-                # A replacement can only prove that the planner is clear.
-                # It can never complete the superseded waist action.
-                return self.request_is_quiescent(self._latest_plan_id, feedback), "plan superseded"
-            if feedback.get("request_id") != request_id:
-                return False, ""
-            if feedback["status"] in (self._state_type.STATUS_DISABLED, self._state_type.EXITING):
-                return False, "planner disabled or exiting"
-            return self.request_is_quiescent(request_id, feedback), ""
+            latest = self._latest_plan_id
+            error = "plan superseded" if latest > request_id else ""
+            if feedback.get("request_id") != latest:
+                return False, error
+            if self._failed_plan_id == latest:
+                # Preserve a refusal even if IDLE follows before the observer runs.
+                terminal = feedback["status"] in (
+                    self._state_type.STATUS_DISABLED, self._state_type.EXITING, self._state_type.IDLE,
+                )
+                return terminal, error or "planner disabled or exiting"
+            if (not error and cancelled_at is not None and timeout_at is not None
+                    and len(self._zero_idle_times) == 2
+                    and self._zero_idle_times[0] > cancelled_at and self._zero_idle_times[1] > timeout_at):
+                # A cancel before EXECUTING may leave progress at zero. Require
+                # two same-id IDLEs after cancel, one after timeout. Recovery only.
+                return True, "stop unconfirmed"
+            return self.request_is_quiescent(latest, feedback), error
 
     def waist_blocker(self) -> str:
         # A direct arm or torso plan has no head lease and may still await
         # its first echo. Ignore late IDLE frames for older requests.
         with self._state_lock:
             if self._latest_plan_id:
-                if not self.request_is_quiescent(self._latest_plan_id, self._last_state):
+                recovered = (
+                    self._latest_plan_id in (self._failed_plan_id, self._released_waist_id)
+                    and self._last_state.get("request_id") == self._latest_plan_id
+                    and self._last_state.get("status") == self._state_type.IDLE
+                )
+                if not recovered and not self.request_is_quiescent(self._latest_plan_id, self._last_state):
                     return "joint planner has not confirmed idle"
             elif self._last_state.get("status", self._state_type.IDLE) != self._state_type.IDLE:
                 return "joint planner is not idle"
@@ -3921,6 +3938,8 @@ class JointPlanPlugin:
                 if owner == "waist":
                     with self._state_lock:
                         self._executing_requests.discard(self._head_request_id)
+                        if self._head_request_id is not None:
+                            self._released_waist_id = self._head_request_id
                 self._head_owner = None
                 self._head_request_id = None
 
@@ -4068,6 +4087,15 @@ class JointPlanPlugin:
         with self._state_changed:
             self._request_id = max(self._request_id, int(msg.request_id))
             self._latest_plan_id = max(self._latest_plan_id, payload["request_id"])
+            if self._state_type is not None:
+                if (payload["request_id"] == self._latest_plan_id
+                        and payload["status"] in (self._state_type.STATUS_DISABLED, self._state_type.EXITING)):
+                    self._failed_plan_id = payload["request_id"]
+                zero_idle = payload["status"] == self._state_type.IDLE and payload["progress"] == 0
+                if not zero_idle or self._last_state.get("request_id") != payload["request_id"]:
+                    self._zero_idle_times.clear()
+                if zero_idle:
+                    self._zero_idle_times.append(time.monotonic())
             self._last_state = payload
             if self._state_type is not None and int(msg.status) == int(self._state_type.EXECUTING):
                 self._executing_requests.add(int(msg.request_id))
