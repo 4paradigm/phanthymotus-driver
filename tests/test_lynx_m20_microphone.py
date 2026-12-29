@@ -70,6 +70,27 @@ class Tests(unittest.TestCase):
             completion = card.dispatch("info", {})["last_completion"]
             self.assertEqual(("completed", False), (completion["status"], completion["delivered"]))
 
+    def test_repeat_stop_reports_in_progress_without_another_completion(self):
+        card = self.card()
+        entered, release = threading.Event(), threading.Event()
+        card.audio.transport.receive = lambda stop, emit: (emit(bytes(160)), emit(bytes(160)), stop.wait(3))
+        card.audio.transport.close = Mock(side_effect=lambda: (entered.set(), release.wait(3)))
+        with patch.dict(sys.modules, modules()):
+            card.prepare_core()
+            self.addCleanup(card.stop)
+            self.assertEqual("running", card.dispatch("start", {})["state"])
+            thread = threading.Thread(target=card.dispatch, args=("stop", {}))
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                self.assertEqual("error", card.dispatch("start", {})["state"])
+                self.assertEqual(card.dispatch("info", {}), card.dispatch("stop", {}))
+            finally:
+                release.set()
+                thread.join(1)
+            card.audio.transport.close.assert_called_once()
+            self.assertEqual("idle", card.dispatch("stop", {})["state"])
+
     def test_start_waits_for_accepted_chunk_or_closes_on_timeout(self):
         card = self.card()
         def receive(stop, emit):

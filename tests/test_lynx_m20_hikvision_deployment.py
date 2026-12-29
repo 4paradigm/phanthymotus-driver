@@ -51,6 +51,38 @@ class AudioConfigurationTests(unittest.TestCase):
                         connect.assert_not_called()
         self.assertEqual(50, cfg["audio"]["hikvision"]["speaker_volume"])
 
+    @patch.dict(os.environ, {}, clear=True)
+    def test_status_and_stop_during_slow_core_preflight(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from deep_robotics.lynx_m20 import audio_common
+        cfg = load_config(DRIVER / "main.py")
+        for name in ['microphone']:
+            cfg[name]["enabled"] = True
+        plugins = []
+        with patch.dict(sys.modules, {"audio_msgs.msg": Mock()}):
+            device._register_audio(plugins, Mock(is_pro=True), "test", cfg)
+        self.assertEqual(1, len(plugins))
+        for card in plugins:
+            entered, release = threading.Event(), threading.Event()
+            def slow():
+                entered.set()
+                release.wait(3)
+            with self.subTest(name=card.PREFIX), ThreadPoolExecutor(2) as pool, \
+                    patch.object(audio_common, "_callback_error", side_effect=slow), \
+                    patch.object(card, "_start_action") as start:
+                result = pool.submit(card.dispatch, "start", {})
+                try:
+                    self.assertTrue(entered.wait(1))
+                    info = pool.submit(card.dispatch, "info", {}).result(.8)
+                    self.assertEqual("starting", info["state"])
+                    stop = pool.submit(card.dispatch, "stop", {}).result(.8)
+                    self.assertEqual("idle", stop["state"])
+                finally:
+                    release.set()
+                self.assertEqual("idle", result.result(1)["state"])
+                start.assert_not_called()
+
     def test_core_preflight_matches_runtime_loopback_and_named_policy(self):
         from deep_robotics.lynx_m20 import audio_common
         for url, allowed in (("https://127.0.0.2", True), ("https://[::1]", True),
