@@ -44,8 +44,10 @@ class JointServoVendorBackend(UpperBodyTeleopBackend):
                 if not self._pub.get_subscription_count():
                     raise RuntimeError("厂家关节指令话题没有订阅者")
                 now = time.monotonic()
-                if now >= min(self._lease_deadline, payload["deadline_monotonic"]):
-                    raise RuntimeError("上肢控制租约或 IK 帧已过期")
+                if now >= self._lease_deadline:
+                    raise RuntimeError("上肢控制租约已过期")
+                if now >= payload["deadline_monotonic"]:
+                    return {"ok": False, "code": "ik_frame_expired"}
                 self._stream["pose"] = pose
                 self._motion.publish_upper(self._pub, self._stream)
                 self._lease_deadline = now + self._lease_seconds
@@ -139,6 +141,7 @@ class JointServoCard:
         self._last_measured = None
         self._last_target = None
         self._last_error = None
+        self._run_status = None
 
     def get_tool(self):
         schema = action_schema({
@@ -215,6 +218,7 @@ class JointServoCard:
                 "last_measured_rad": self._last_measured,
                 "last_target_rad": self._last_target,
                 "last_error": self._last_error,
+                "last_run": self._run_status,
             }
 
     def _subscribe(self, args):
@@ -257,6 +261,7 @@ class JointServoCard:
             self._packet = None
             self._enabled = True
             self._last_error = None
+            self._run_status = {"phase": "acquiring"}
             self._cancel = Event()
         self._worker = Thread(target=self._run, args=(self._cancel,), name="q1-joint-servo", daemon=True)
         self._worker.start()
@@ -294,6 +299,7 @@ class JointServoCard:
 
     def _run(self, cancel):
         acquired = False
+        reason = "failed"
         try:
             self._positions()
             acquired = True  # A timed-out acquire may still need owner-scoped cleanup.
@@ -302,7 +308,7 @@ class JointServoCard:
                 raise RuntimeError(reply.get("error") or "上肢接管失败")
             with self._lock:
                 self._authority = True
-            self._stream(cancel)
+            reason = self._stream(cancel)
         except Exception as exc:
             if not cancel.is_set():
                 with self._lock:
@@ -319,10 +325,16 @@ class JointServoCard:
                     self._authority = False
                     self._enabled = False
                     self._packet = None
+                    self._run_status = {**(self._run_status or {}), "phase": "ended",
+                                        "reason": reason}
 
     def _stream(self, cancel):
         waist, last = self._positions()
         desired = last
+        start = None
+        peak_delta = (0.0,) * len(last)
+        with self._lock:
+            self._run_status = {"phase": "waiting_for_ik"}
 
         def accept(values, _gripper):
             nonlocal desired
@@ -356,8 +368,10 @@ class JointServoCard:
                 except (ValueError, TypeError, OverflowError) as exc:
                     with self._lock:
                         self._last_error = str(exc)
-            if tick >= (expires if expires is not None else waits_until):
-                return
+            deadline = expires if expires is not None else waits_until
+            expiry_reason = "ik_stream_expired" if expires is not None else "no_valid_ik_frame"
+            if tick >= deadline:
+                return expiry_reason
             measured_waist, measured = self._positions()
             if (any(abs(a - b) > TRACKING_LIMIT_RAD for a, b in zip(desired, measured))
                     or any(abs(a - b) > TRACKING_LIMIT_RAD for a, b in zip(last, measured))
@@ -366,24 +380,42 @@ class JointServoCard:
             dt = min(0.05, max(0.001, tick - previous_send))
             step = MAX_SPEED * dt
             target = tuple(a + max(-step, min(step, b - a)) for a, b in zip(last, desired))
-            deadline = expires if expires is not None else waits_until
             reply = self._send(cancel, deadline, waist, target)
             if not reply.get("ok"):
+                if cancel.is_set():
+                    return "paused"
+                if reply.get("code") == "ik_frame_expired":
+                    return expiry_reason
                 raise RuntimeError(reply.get("error") or "Q1 关节指令未发送")
             last, previous_send = target, tick
             if expires is not None:
+                if start is None:
+                    start = measured
+                delta = tuple(value - initial for value, initial in zip(measured, start))
+                peak_delta = tuple(max((previous, current), key=abs)
+                                   for previous, current in zip(peak_delta, delta))
                 with self._lock:
                     self._applied += 1
                     self._last_target = list(target)
                     self._last_measured = list(measured)
+                    self._run_status = {"phase": "tracking", "start_rad": list(start),
+                                        "peak_delta_rad": list(peak_delta),
+                                        "last_delta_rad": list(delta),
+                                        "target_error_rad": [goal - actual
+                                                             for goal, actual in zip(target, measured)]}
             cancel.wait(max(0.0, vendor_period - (time.monotonic() - tick)))
+        return "paused"
 
     def _send(self, cancel, deadline, waist, target):
         @contextmanager
         def guard():
             with self._lock:
-                yield ({"ok": False, "error": "执行已停止或指令已过期"}
-                       if cancel.is_set() or time.monotonic() >= deadline else None)
+                if cancel.is_set():
+                    yield {"ok": False, "code": "paused"}
+                elif time.monotonic() >= deadline:
+                    yield {"ok": False, "code": "ik_frame_expired"}
+                else:
+                    yield None
 
         return self._link.send_command({
             "waist_position": waist, "arm_position": target,
