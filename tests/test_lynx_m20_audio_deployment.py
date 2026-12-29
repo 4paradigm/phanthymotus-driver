@@ -56,7 +56,7 @@ class DeploymentTests(unittest.TestCase):
         svc=yaml.safe_load((DRIVER/"deploy/alsa.override.yml").read_text())["services"]["deep-robotics-lynx-m20"]
         self.assertEqual(["/dev/snd:/dev/snd"],svc["devices"])
         self.assertEqual("true",svc["environment"]["M20_ALSA_PASSTHROUGH"])
-        with patch.dict("os.environ",{},clear=True),patch.object(device,"M20Nodes", return_value=SimpleNamespace(is_pro=False, core=Mock(), robot=Mock(), close=Mock())) as nodes:
+        with patch.dict("os.environ",{},clear=True),patch.object(device,"M20Nodes", return_value=SimpleNamespace(streams={}, rtsp_streams={}, state_output=[], is_pro=False, core=Mock(), robot=Mock(), close=Mock())) as nodes:
             plugins = device.build_plugins({"speaker":{"enabled":True},"audio":{"backend":"alsa"},"battery":{"enabled":False}},"test",SimpleNamespace(executor_robot=Mock()))
             speaker = next(plugin for plugin in plugins if isinstance(plugin, SpeakerPlugin))
             self.assertEqual("error", speaker.dispatch("info", {})["state"])

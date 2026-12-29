@@ -46,15 +46,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       python3-numpy python3-opencv && \
     rm -rf /var/lib/apt/lists/*
 
-# FFmpeg is only here for vision_capture.record_video (silent H.264 MP4);
+# FFmpeg is only here for vision_capture.record_video (H.264 MP4 with optional AAC);
 # python3-opencv cannot write H.264 on this base. It is Panther-only and
 # installed without recommends, with apt lists removed in the same layer.
 # Keep the known-good OpenCV transaction unchanged: adding FFmpeg to it
 # crashed the libc-bin trigger under ARM64 emulation. Check the encoder in
-# the final runtime environment so a build without H.264 support fails here.
+# the final runtime environment so a build without H.264 or AAC support fails here.
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && \
-    ffmpeg -nostdin -v error -f lavfi -i color=size=16x16 -frames:v 1 \
-      -an -c:v libx264 -threads 1 -f mp4 -y /tmp/panther-encoder.mp4 && \
+    ffmpeg -nostdin -v error -f lavfi -i color=size=16x16 \
+      -f lavfi -i anullsrc=r=16000:cl=mono -t 0.2 -c:a aac -c:v libx264 -threads 1 -f mp4 -y /tmp/panther-encoder.mp4 && \
     test -s /tmp/panther-encoder.mp4 && rm /tmp/panther-encoder.mp4 && \
     rm -rf /var/lib/apt/lists/*
 
@@ -68,7 +68,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && \
 COPY --from=interface-builder /panther_ws/install /panther_ws/install
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py device.py plugins.py contracts.py core_bridge.py camera.py stereo_camera.py audio.py controlled_spatial.py spatial_map.py spatial_inputs.py base_servo.py joint_display.py panther_media.py config.yaml driver.yaml /work/
+COPY main.py device.py plugins.py contracts.py core_bridge.py camera.py stereo_camera.py audio.py controlled_spatial.py spatial_map.py spatial_inputs.py base_servo.py loco_relative_move.py joint_display.py panther_media.py teleop_kinematics.py teleop_control.py teleop_trajectory.py panther_teaching.py config.yaml driver.yaml /work/
 COPY resource/panther.urdf /work/resource/panther.urdf
 COPY resource/cyclonedds-muzzle.xml /work/resource/cyclonedds-muzzle.xml
 COPY entrypoint.sh /work/entrypoint.sh

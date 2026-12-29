@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 from common.vendor_runtime import load_config, run_driver
-from device import build_plugins, resolve_model_variant
+from deep_robotics.lynx_m20.device import build_plugins, resolve_model_variant
 
 ROBOT_NETWORKS = (ipaddress.IPv4Network("10.21.31.0/24"),
                   ipaddress.IPv4Network("10.21.33.0/24"))
@@ -46,7 +46,7 @@ def select_hikvision_config():
     if override:
         return
     os.environ.pop("CONFIG_PATH", None)
-    mounted = Path("/run/secrets/m20_hikvision_driver.yaml")
+    mounted = Path("/run/secrets/hikvision/m20_hikvision_driver.yaml")
     if mounted.is_file():
         os.environ["CONFIG_PATH"] = str(mounted)
 

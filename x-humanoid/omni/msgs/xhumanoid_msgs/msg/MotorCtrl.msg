@@ -1,0 +1,9 @@
+uint16 name
+float32 kp
+float32 kd
+float32 pos
+float32 spd
+float32 tor
+float32 cur
+float32 distance
+float32 cur_tor

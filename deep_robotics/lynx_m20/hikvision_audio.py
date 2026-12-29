@@ -5,40 +5,20 @@ occurs at construction. PCM is the existing Core mono 16 kHz S16_LE contract.
 """
 from __future__ import annotations
 
-import ipaddress
-import json
 import queue
+import ipaddress
 import ssl
 import struct
 import threading
 import time
 import xml.etree.ElementTree as ET
-from pathlib import Path, PurePosixPath
 
 from requests import exceptions as http_errors
 from requests.adapters import HTTPAdapter
 
 from audio_common import FRAME_BYTES
-
-
-def credentials_from_config(cfg):
-    """Read the bounded mounted Speaker credential secret."""
-    secret = PurePosixPath(cfg.get("credential_file") or "/run/secrets/m20_hikvision.json")
-    if not secret.is_absolute() or secret.parent != PurePosixPath("/run/secrets"):
-        raise ValueError("mount credential file under /run/secrets")
-    with Path(str(secret)).open("rb") as stream:
-        raw = stream.read(8193)
-    if len(raw) > 8192:
-        raise ValueError("invalid credential file")
-    try:
-        auth = json.loads(raw)
-    except (ValueError, UnicodeError):
-        raise ValueError("invalid credential file") from None
-    if not isinstance(auth, dict) or any(
-            not isinstance(auth.get(key), str) or not auth[key]
-            for key in ("username", "password")):
-        raise ValueError("invalid credential file")
-    return auth["username"], auth["password"]
+from hikvision_client import credentials_from_config
+from pathlib import PurePosixPath
 
 
 def tls_settings(cfg):
@@ -52,8 +32,8 @@ def tls_settings(cfg):
     if not ca_file:
         raise ValueError("custom TLS identity requires mounted trust certificate")
     ca = PurePosixPath(ca_file)
-    if not ca.is_absolute() or ca.parent != PurePosixPath("/run/secrets"):
-        raise ValueError("mount TLS trust certificate under /run/secrets")
+    if not ca.is_absolute() or ca.parent != PurePosixPath("/run/secrets/hikvision"):
+        raise ValueError("mount TLS trust certificate under /run/secrets/hikvision")
     return name, str(ca_file)
 
 
@@ -276,7 +256,7 @@ class AudioSession:
         self._api = threading.RLock()
         self._lock = threading.RLock()
         self._workers = {}
-        self._stats = self._initial()
+        self._stats = {"tx": self._initial()}
         self._tx_volume = 100
         self._open = False
         self._cleanup_error = None
@@ -293,7 +273,7 @@ class AudioSession:
         if direction != "tx":
             raise ValueError("speaker playback only")
         with self._lock:
-            return {**self._stats, "backend": "hikvision",
+            return {**self._stats[direction], "backend": "hikvision",
                     "session_open": self._open, "session_error": self._cleanup_error,
                     "cleanup_failures": list(getattr(self.transport, "cleanup_failures", []))}
 
@@ -344,19 +324,25 @@ class AudioSession:
             if cancelled is not None and cancelled.is_set():
                 self._close_if_idle()
                 return self.info(direction)
-            self._stats = self._initial()
-            self._stats["state"] = "starting"
+            self._stats[direction] = self._initial()
+            self._stats[direction]["state"] = "starting"
             cancel = threading.Event()
             pending = queue.Queue(maxsize=MAX_QUEUE_FRAMES)
             thread = threading.Thread(target=self._run,
                                       args=(direction, cancel, pending),
                                       name="m20-audio-"+direction, daemon=True)
             self._workers[direction] = (thread, cancel, pending)
-            thread.start()
+            try:
+                thread.start()
+            except BaseException:
+                self._workers.pop(direction)
+                self._stats[direction]["state"] = "error"
+                self._close_if_idle()
+                raise
             return self.info(direction)
 
     def _run(self, direction, cancel, pending):
-        state = self._stats
+        state = self._stats["tx"]
         def counted():
             state["state"] = "running"
             state["frames"] += 1
@@ -390,7 +376,9 @@ class AudioSession:
                     state["transport_end"] = end
                     break
                 except (AudioStreamEnded, http_errors.ConnectionError, http_errors.Timeout,
-                        http_errors.ChunkedEncodingError):
+                        http_errors.ChunkedEncodingError) as exc:
+                    if isinstance(exc, http_errors.SSLError) and "CERTIFICATE_VERIFY_FAILED" in str(exc):
+                        raise
                     # The device may close an established TX stream without a reply.
                     if cancel.is_set():
                         break
@@ -422,7 +410,7 @@ class AudioSession:
             item = self._workers.get("tx")
             if not item or item[1].is_set():
                 return False
-            state = self._stats
+            state = self._stats["tx"]
             if not pcm or len(pcm) % 2 or len(pcm) > 6400:
                 state["chunks_rejected"] += 1
                 return False
@@ -450,17 +438,20 @@ class AudioSession:
                 item = self._workers.get(direction)
                 if item:
                     item[1].set()
-                    self._stats["state"] = "stopping"
+                    self._stats[direction]["state"] = "stopping"
             if item:
-                item[0].join(25)
+                # Allow a connect/read timeout plus scheduling slack before reporting a stuck stream.
+                item[0].join(6)
                 if item[0].is_alive():
                     with self._lock:
-                        self._stats["state"] = "error"
-                        self._stats["last_error"] = "worker_stop_timeout"
+                        self._stats[direction]["state"] = "error"
+                        self._stats[direction]["last_error"] = "worker_stop_timeout"
                     return self.info(direction)
             with self._lock:
                 if self._cleanup_error and item is None:
                     self._close_if_idle()
-                if not self._cleanup_error and direction not in self._workers:
-                    self._stats["state"] = "idle"
+                if self._cleanup_error:
+                    self._stats[direction]["state"] = "error"
+                elif direction not in self._workers:
+                    self._stats[direction]["state"] = "idle"
                 return self.info(direction)

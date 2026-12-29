@@ -13,13 +13,13 @@ from hikvision_audio import credentials_from_config, tls_settings
 
 class HikvisionAudioAuthTests(unittest.TestCase):
     def test_shared_secret_loader_is_bounded_and_rejects_invalid_pairs(self):
-        cfg = {"credential_file": "/run/secrets/m20_hikvision.json"}
+        cfg = {"credential_file": "/run/secrets/hikvision/m20_hikvision.json"}
         for body in (b"x"*8193, b"[]", b'{"username":"demo","password":""}', b'{"invalid":'):
-            with self.subTest(size=len(body)), patch("hikvision_audio.Path.open", return_value=io.BytesIO(body)):
+            with self.subTest(size=len(body)), patch("hikvision_client.Path.open", return_value=io.BytesIO(body)):
                 with self.assertRaises(ValueError):
                     credentials_from_config(cfg)
         body=json.dumps({"username":"synthetic","password":"synthetic"}).encode()
-        with patch("hikvision_audio.Path.open", return_value=io.BytesIO(body)):
+        with patch("hikvision_client.Path.open", return_value=io.BytesIO(body)):
             self.assertEqual(("synthetic","synthetic"),credentials_from_config(cfg))
         with self.assertRaises(ValueError):
             credentials_from_config({"credential_file":"/tmp/secret"})
@@ -34,7 +34,7 @@ class HikvisionAudioAuthTests(unittest.TestCase):
         defaults = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         self.assertIsNone(defaults["audio"]["hikvision"]["tls_server_name"])
         with self.assertRaises(ValueError):
-            tls_settings({"host": "10.21.31.64", "tls_ca_file": "/run/secrets/cert.pem"})
+            tls_settings({"host": "10.21.31.64", "tls_ca_file": "/run/secrets/hikvision/cert.pem"})
 
 
 if __name__ == "__main__":

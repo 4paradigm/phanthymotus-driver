@@ -252,7 +252,7 @@ class TransportTests(unittest.TestCase):
         from unittest.mock import patch
         from hikvision_audio import HikvisionTransport
         for raw in (b'[]', b'null', b'{"username":"test"}'):
-            with patch("hikvision_audio.Path.open", return_value=io.BytesIO(raw)):
+            with patch("hikvision_client.Path.open", return_value=io.BytesIO(raw)):
                 with self.assertRaisesRegex(ValueError, "invalid credential file"):
                     HikvisionTransport({})._session()
         transport = HikvisionTransport({})
@@ -307,10 +307,10 @@ class TransportTests(unittest.TestCase):
         import io, requests
         from unittest.mock import patch
         from hikvision_audio import HikvisionTransport, DeviceTLSAdapter
-        cfg={"host":"10.21.31.64","scheme":"https","credential_file":"/run/secrets/m20_hikvision.json",
-             "tls_ca_file":"/run/secrets/m20_hikvision_device_cert.pem",
+        cfg={"host":"10.21.31.64","scheme":"https","credential_file":"/run/secrets/hikvision/m20_hikvision.json",
+             "tls_ca_file":"/run/secrets/hikvision/m20_hikvision_device_cert.pem",
              "tls_server_name":"f74c63dd8978f53f1d0e7766cc6c7a5d"}
-        with patch("hikvision_audio.Path.open",return_value=io.BytesIO(b'{"username":"u","password":"p"}')):
+        with patch("hikvision_client.Path.open",return_value=io.BytesIO(b'{"username":"u","password":"p"}')):
             session=HikvisionTransport(cfg)._session()
         self.assertEqual(cfg["tls_ca_file"],session.verify)
         adapter=session.get_adapter("https://10.21.31.64/ISAPI/System/deviceInfo")
@@ -354,3 +354,18 @@ class TransportTests(unittest.TestCase):
 
 
 if __name__=="__main__": unittest.main()
+
+
+def test_worker_launch_failure_releases_channel():
+    from unittest.mock import Mock, patch
+
+    transport = Mock()
+    transport.cleanup_failures = []
+    audio = AudioSession(transport)
+    with patch("threading.Thread.start", side_effect=RuntimeError("no worker")):
+        try:
+            audio.start("tx")
+        except RuntimeError:
+            pass
+    transport.close.assert_called_once()
+    assert not audio.info("tx")["session_open"]

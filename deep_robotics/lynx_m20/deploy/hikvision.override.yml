@@ -1,7 +1,7 @@
 # Optional manual Compose override for an approved M20 Pro deployment.
-# The standard service fragment owns the three read-only bind mounts.
+# The standard service fragment owns the read-only directory.
 services:
   deep-robotics-lynx-m20:
     environment:
-      CONFIG_PATH: /run/secrets/m20_hikvision_driver.yaml
+      CONFIG_PATH: /run/secrets/hikvision/m20_hikvision_driver.yaml
       M20_MODEL_VARIANT: pro

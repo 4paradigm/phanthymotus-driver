@@ -56,7 +56,10 @@ COPY sensor_contract.py /work/sensor_contract.py
 COPY control_contract.py /work/control_contract.py
 COPY q5_sdk_client.py /work/q5_sdk_client.py
 COPY q5_acp.py /work/q5_acp.py
+COPY base_command.py /work/base_command.py
 COPY base_drive.py /work/base_drive.py
+COPY q5_relative_math.py /work/q5_relative_math.py
+COPY loco_relative_move.py /work/loco_relative_move.py
 COPY joints_state.py /work/joints_state.py
 COPY joints.py /work/joints.py
 COPY robot_ready.py /work/robot_ready.py
@@ -74,6 +77,7 @@ COPY hand_control.py /work/hand_control.py
 COPY hand_gesture.py /work/hand_gesture.py
 COPY arm_gesture.py /work/arm_gesture.py
 COPY head_control.py /work/head_control.py
+COPY head_gesture.py /work/head_gesture.py
 COPY leg_control.py /work/leg_control.py
 COPY waist_control.py /work/waist_control.py
 COPY mic.py /work/mic.py
@@ -89,6 +93,8 @@ COPY legacy_direct_control.py /work/legacy_direct_control.py
 COPY q5_media_bridge.py /work/q5_media_bridge.py
 COPY q5_camera_worker.py /work/q5_camera_worker.py
 COPY odom.py /work/odom.py
+COPY q5_ssh.py /work/q5_ssh.py
+COPY imu.py /work/imu.py
 COPY teleop_state.py /work/teleop_state.py
 COPY robot_status.py /work/robot_status.py
 COPY config.yaml /work/config.yaml
