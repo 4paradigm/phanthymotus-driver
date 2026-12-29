@@ -350,13 +350,11 @@ class LocoPlugin:
                         "error": "Preempted by concurrent stop or emergency posture"}
 
         # Never call client.snapshot() under _dispatch_lock: reuse pre_snap (fetched
-        # outside the lock) or a non-fresh sentinel. Also exclude the 0.5 s velocity
-        # watchdog when action == "move" so streamed loco.move updates flow directly
-        # without interleaving stop_move() / idle frames between velocity packets.
-        if action in ("stop", "damp"):
+        # outside the lock) or a non-fresh sentinel. Both `damp` and `stand_down` are
+        # emergency posture drops whose set_posture() atomically clears _move_cmd on
+        # the SDK, so they skip _stop_velocity() and are never refused on a 0.2 s join.
+        if action in ("stop", "damp", "stand_down"):
             was_busy = False
-        elif action == "stand_down":
-            was_busy = self._check_busy(snapshot={"fresh": False}, include_move_watchdog=True)
         elif action == "move":
             snap_arg = pre_snap if pre_snap is not None else {"fresh": False}
             was_busy = self._check_busy(snapshot=snap_arg, include_move_watchdog=False)
@@ -375,10 +373,10 @@ class LocoPlugin:
         stop_acknowledged = True
         if action == "stop" or was_busy:
             stop_acknowledged = self._stop_velocity()
-        if not worker_stopped and action != "damp":
+        if not worker_stopped and action not in ("damp", "stand_down"):
             return {"ok": False, "card": CARD_LOCO, "action": action,
                     "code": "BASE_BUSY", "error": "Timed motion worker has not exited"}
-        if not stop_acknowledged and action != "damp":
+        if not stop_acknowledged and action not in ("damp", "stand_down"):
             return {"ok": False, "card": CARD_LOCO, "action": action,
                     "code": "STOP_UNCONFIRMED", "error": "SDK did not acknowledge stop"}
         if action == "stop":

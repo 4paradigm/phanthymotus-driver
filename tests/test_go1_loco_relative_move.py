@@ -1368,6 +1368,39 @@ class TestBasePeerArbitration(unittest.TestCase):
             release_lock.set()
             holder.join(timeout=2.0)
 
+        # Even when LocoPlugin has a live timed-move worker blocked in client.move()
+        # for >0.2 s, BOTH damp and stand_down must still issue set_posture(7|5)
+        # instead of returning BASE_BUSY.
+        for em_action, em_mode in (("damp", 7), ("stand_down", 5)):
+            with self.subTest(timed_worker_preempt=em_action):
+                client_tw = SimulatedGo1Client()
+                loco_tw = controllers.make_loco({}, "unitree5990", None, client_tw)
+                move_in_worker = threading.Event()
+                release_worker_move = threading.Event()
+                orig_tw_move = client_tw.move
+                tw_calls = [0]
+
+                def blocking_tw_move(*a, **k):
+                    tw_calls[0] += 1
+                    if tw_calls[0] == 2:
+                        move_in_worker.set()
+                        release_worker_move.wait(1.0)
+                    return orig_tw_move(*a, **k)
+
+                client_tw.move = blocking_tw_move
+                self.assertTrue(loco_tw.dispatch("move", {"vx": 0.1, "duration": 5.0})["ok"])
+                self.assertTrue(move_in_worker.wait(1.0))
+                try:
+                    t0 = time.monotonic()
+                    res_em = loco_tw.dispatch(em_action, {})
+                    elapsed_em = time.monotonic() - t0
+                    self.assertTrue(res_em["ok"], msg=res_em)
+                    self.assertLess(elapsed_em, 0.5)
+                    self.assertEqual(client_tw.mode, em_mode)
+                finally:
+                    release_worker_move.set()
+                    loco_tw.stop()
+
         # In-flight move() that lands AFTER emergency damp/stand_down must NOT overwrite
         # the protected posture on Go1HighSdkClient.
         created_udps = []
