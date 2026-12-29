@@ -169,6 +169,7 @@ class BaseServoPlugin:
         self._running = self._paused = self._reserved = False
         self._sink = None
         self._input = ""
+        self._instance_id = None
         self._values = ZERO
         self._lease_until = 0.
         self._arm_time = 0.
@@ -182,7 +183,7 @@ class BaseServoPlugin:
         self._resume_reason = None
         self._last_resume_log = float("-inf")
         self._applied = self._holds = self._rejected = 0
-        self._adapter_rejected = 0
+        self._adapter_rejected = self._sink_submit_errors = 0
 
     @property
     def owns_chassis(self) -> bool:
@@ -206,6 +207,7 @@ class BaseServoPlugin:
         return {"name": self.name, "type": "actuator", "multiInstance": False,
                 "description": ("Panther base servo for one Navi control/velocity input. "
                                 "Live output requires per-call operator confirmation. "
+                                "A plain repeat start only reports the current session. "
                                 "The confirm flag is a caller assertion and does not verify identity. "
                                 "Legacy mounts without explicit enablement allow dry run only."),
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": False,
@@ -292,7 +294,7 @@ class BaseServoPlugin:
             # when switching from dry run to actual output before resuming.
             self._sink.rearm(min_stamp_ms=min_stamp)
         else:
-            self._adapter_rejected = 0
+            self._adapter_rejected = self._sink_submit_errors = 0
             self._sink = ControlSink(
                 self._descriptor, self._apply,
                 on_watchdog=lambda: self._hold("watchdog hold"),
@@ -330,22 +332,41 @@ class BaseServoPlugin:
                 raise ValueError(f"{key} must be a boolean")
             if key in args and args[key] is not value:
                 raise ValueError(f"{key} conflicts with the current setting. Pause or stop before config.")
-        # A plain new start never requests live output. An explicit request,
-        # a live repeat or a live resume always needs fresh confirmation.
+        # A plain new start never requests live output. A live request or
+        # resume always needs fresh confirmation. A read-only replay exits earlier.
         if new_session and "confirm" not in args and "dry_run" not in args:
             return True
         if not dry_run:
             _require_live_confirmation(args)
         return dry_run
 
+    def _live_replay_info(self, args):
+        # Core replays start when starting a project. This path can only
+        # read an existing session, never reserve the chassis, arm or resume.
+        instance = args.get("instance_id")
+        if "instance_id" in args and (not isinstance(instance, str) or not instance.strip()):
+            raise ValueError("instance_id must be a nonempty string")
+        if self._instance_id is not None and instance != self._instance_id:
+            raise RuntimeError("stop before changing the base_servo instance")
+        if args.get("rotate_only", self._rotate_only) is not self._rotate_only:
+            raise ValueError("rotate_only conflicts with the current setting")
+        if (self._error or not self._reserved or self._sink is None or self._sink.stats()["aborted"]
+                or self._process is None or not self._process.is_alive()
+                or self._thread is None or not self._thread.is_alive()):
+            raise RuntimeError(self._error or "base_servo session is not healthy; check info")
+        return self.info()
+
     def _start(self, args):
         topic = _input_topic(args)
         with self._lock:
             if self._running:
-                if topic != self._input:
+                replay = not self._effective_dry_run and "confirm" not in args and "dry_run" not in args
+                if topic != self._input and (not replay or "input_topic" in args or "input_topics" in args):
                     raise RuntimeError("stop before changing the input topic")
                 if self._paused:
                     raise RuntimeError("base_servo is paused; use resume")
+                if replay:
+                    return self._live_replay_info(args)
             elif self._reserved:
                 raise RuntimeError("previous stop is unconfirmed")
             dry_run = self._check_run_settings(args, new_session=not self._running)
@@ -364,6 +385,7 @@ class BaseServoPlugin:
             self._arm()
             self._running = True
             self._input = topic
+            self._instance_id = args.get("instance_id")
             self._inbox = self._ctx.Queue(maxsize=1)
             self._closing = self._ctx.Event()
             ready = self._ctx.Event()
@@ -397,9 +419,10 @@ class BaseServoPlugin:
 
     def _halt(self, stop=False):
         with self._lock:
+            new_hold = self._running and not self._paused
             self._paused = True
             self._pending = None
-            self._hold()
+            self._hold(count=new_hold)
             if stop:
                 self._running = False
                 if self._closing is not None:
@@ -545,19 +568,27 @@ class BaseServoPlugin:
                 raise ValueError("command arrived before the current start/resume")
             if isinstance(command, dict):
                 self._check_velocity_stream(command)
-            outcome = self._sink.submit(command)
-            self._last_command = {"verdict": outcome.verdict.value, "reason": outcome.reason}
-            if outcome.applied:
-                self._lease_until = outcome.expires_at_ms / 1000
-            else:
-                self._rejected += 1
-        except _OutputFailed as exc:
-            self._stop_failed(str(exc))
-            self._last_command = {"verdict": Verdict.ABORTED.value, "reason": str(exc)}
         except (ValueError, TypeError) as exc:
             self._rejected += 1
             self._adapter_rejected += 1
             self._last_command = {"verdict": Verdict.REJECTED.value, "reason": str(exc)}
+            return
+        try:
+            outcome = self._sink.submit(command)
+        except _OutputFailed as exc:
+            self._stop_failed(str(exc))
+            self._last_command = {"verdict": Verdict.ABORTED.value, "reason": str(exc)}
+            return
+        except (ValueError, TypeError) as exc:
+            self._rejected += 1
+            self._sink_submit_errors += 1
+            self._last_command = {"verdict": Verdict.REJECTED.value, "reason": str(exc)}
+            return
+        self._last_command = {"verdict": outcome.verdict.value, "reason": outcome.reason}
+        if outcome.applied:
+            self._lease_until = outcome.expires_at_ms / 1000
+        else:
+            self._rejected += 1
 
     def _step(self):
         with self._lock:
@@ -626,9 +657,11 @@ class BaseServoPlugin:
             dry_run = self._effective_dry_run
             return {"state": state, "input_topic": self._input, "dry_run": dry_run,
                     "configured_dry_run": self._dry_run, "dry_run_only": self._dry_run_only,
+                    "session_dry_run_override": dry_run and not self._dry_run,
                     "warning": DRY_SESSION_WARNING if dry_run and not self._dry_run else "",
                     "rotate_only": self._rotate_only, "reserved": self._reserved,
                     "stop_confirmed": self._stop_confirmed, "error": self._error,
                     "applied": self._applied, "holds": self._holds, "rejected": self._rejected,
-                    "last_command": self._last_command, "adapter_rejected": self._adapter_rejected, "sink": sink,
+                    "last_command": self._last_command, "adapter_rejected": self._adapter_rejected,
+                    "sink_submit_errors": self._sink_submit_errors, "sink": sink,
                     "control_interface": copy.deepcopy(self._raw)}

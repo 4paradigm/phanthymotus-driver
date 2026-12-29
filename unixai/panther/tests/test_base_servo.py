@@ -188,6 +188,20 @@ class StreamTest(unittest.TestCase):
         self.assertEqual(counters["dropped"], 1)
         self.assertEqual(self.servo.info()["applied"], 1)
 
+    def test_submit_exception_is_not_an_adapter_rejection_or_a_write(self):
+        for count, failure in enumerate((ValueError("bad value"), TypeError("bad type")), start=1):
+            with patch.object(self.servo._sink, "submit", side_effect=failure):
+                self.servo._accept(command(self.clock), self.clock.mono())
+            info = self.servo.info()
+            self.assertEqual(info["rejected"], count)
+            self.assertEqual(info["adapter_rejected"], 0)
+            self.assertEqual(info["sink_submit_errors"], count)
+            self.assertEqual(info["sink"], self.servo._sink.stats())
+            self.assertEqual(info["last_command"], {"verdict": "rejected", "reason": str(failure)})
+            self.assertFalse(self.device.output)
+        self.send(command(self.clock))
+        self.assertEqual(self.servo.info()["applied"], 1)
+
     def test_head_yaw_on_custom_topic_and_conflicting_echo_do_not_claim_the_base(self):
         interface = self.servo.get_tool()["control_interface"]
         yaw = [0, 0, 0, 0, 0, .3]
@@ -997,16 +1011,80 @@ class LifecycleTest(unittest.TestCase):
             device.servo_prepare.assert_not_called()
             ctx.Process.assert_not_called()
             self.assertFalse(bundle.dispatch("base_servo", {**wire, "confirm": True})["dry_run"])
-            self.assertEqual(bundle.dispatch("base_servo", wire)["state"], "error")
+            explicit = {**wire, "dry_run": False}
+            self.assertEqual(bundle.dispatch("base_servo", explicit)["state"], "error")
+            self.assertEqual(bundle.dispatch("base_servo", wire), card.info())
             card._apply([0., 0., 0., 0., 0., .1])
             before = card.info()
             self.assertEqual(before["state"], "running")
-            self.assertIn("confirm", bundle.dispatch("base_servo", wire)["error"])
+            self.assertIn("confirm", bundle.dispatch("base_servo", explicit)["error"])
+            self.assertEqual(bundle.dispatch("base_servo", wire), before)
             self.assertEqual(bundle.dispatch("base_servo", {**wire, "confirm": True}), before)
             self.assertEqual(len(device.output), 1)
             self.assertFalse(card.info()["dry_run"])
             device.servo_prepare.assert_called_once_with(False)
             ctx.Process.assert_called_once()
+
+    def test_core_repeat_live_start_only_reads_the_same_healthy_session(self):
+        device = Device()
+        card = BaseServoPlugin(device, {"dry_run": False})
+        bundle = DriverBundle([card])
+        core = {"action": "start", "instance_id": "servo"}
+        wire = {**core, "input_topic": "/lab/nav"}
+        with patch.object(card, "_ctx") as ctx, mock_output_thread():
+            live = bundle.dispatch("base_servo", {**wire, "confirm": True})
+            self.assertEqual(live["state"], "ready")
+            self.assertFalse(live["dry_run"])
+            self.assertEqual(bundle.dispatch("base_servo", core), live)
+            card._apply([.01, 0., 0., 0., 0., .1])
+            card._pending = ({"seq": 5}, card._arm_time)
+            card._lease_until = card._arm_time + .2
+            before = card.info()
+            def internal():
+                return (card._sink, card._process, card._thread, card._pending, card._lease_until,
+                        card._arm_time, card._values, card._zero_count)
+            initial = internal()
+            for replay in (core, wire, {**wire, "rotate_only": False},
+                           {**wire, "input_topics": ["/lab/nav"]}):
+                self.assertEqual(bundle.dispatch("base_servo", replay), before)
+            for change in ({"instance_id": "another"}, {"instance_id": None},
+                           {"dry_run": False}, {"dry_run": True}, {"rotate_only": True},
+                           {"rotate_only": 0}, {"confirm": False}, {"confirm": None},
+                           {"input_topic": "/other"}, {"input_topics": ["/lab/nav", "/other"]}):
+                self.assertEqual(bundle.dispatch("base_servo", {**wire, **change})["state"], "error")
+            for target in (card._process, card._thread):
+                with patch.object(target, "is_alive", return_value=False):
+                    self.assertEqual(bundle.dispatch("base_servo", wire)["state"], "error")
+            self.assertEqual(card.info(), before)
+            self.assertEqual(internal(), initial)
+            device.servo_prepare.assert_called_once_with(False)
+            ctx.Process.assert_called_once()
+            self.assertEqual(len(device.output), 1)
+            card._stop_failed("test lost subscriber")
+            fault = card.info()
+            self.assertEqual(fault["state"], "stop_unconfirmed")
+            self.assertEqual(bundle.dispatch("base_servo", core)["state"], "error")
+            self.assertEqual(card.info(), fault)
+            for _ in range(3):
+                card._zero()
+            paused = card.info()
+            self.assertEqual(paused["state"], "paused")
+            self.assertEqual(bundle.dispatch("base_servo", wire)["state"], "error")
+            self.assertEqual(card.info(), paused)
+            self.assertEqual(len(device.output), 4)
+            device.servo_prepare.assert_called_once_with(False)
+
+    def test_idle_pause_and_stop_do_not_count_as_new_holds(self):
+        card = BaseServoPlugin(Device(), {"dry_run": False})
+        for action in ("pause", "stop", "stop"):
+            self.assertEqual(card.dispatch(action, {})["holds"], 0)
+        with patch.object(card, "_ctx"), mock_output_thread():
+            status = card.dispatch("start", {})
+            self.assertTrue(status["dry_run"] and status["session_dry_run_override"])
+            with patch.object(card._stopped, "wait", side_effect=lambda _: [card._zero() for _ in range(3)]):
+                for action in ("pause", "pause", "stop"):
+                    self.assertEqual(card.dispatch(action, {})["holds"], 1)
+            self.assertFalse(card.info()["session_dry_run_override"])
 
     def test_confirmation_is_not_a_setting_or_model_action_parameter(self):
         tool = BaseServoPlugin(Device(), {"dry_run": False}).get_tool()
