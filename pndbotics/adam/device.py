@@ -35,12 +35,14 @@ from leg_odometry import AdamLegOdometry, odom_interface as leg_odom_interface
 from battery_status import BatteryStatusReceiver
 try:
     from common import lifecycle as _lifecycle
+    from common.camera_info import build as _build_camera_info
 except ImportError:  # a checkout rather than the container image, where
     # common/ is copied in beside this file. Load-bearing, so it resolves the
     # repo root rather than degrading to a no-op the way logsafe does.
     import sys as _sys, pathlib as _pathlib
     _sys.path.insert(0, str(_pathlib.Path(__file__).resolve().parents[2]))
     from common import lifecycle as _lifecycle
+    from common.camera_info import build as _build_camera_info
 
 try:
     import rclpy
@@ -3813,6 +3815,166 @@ class _LatestFrameQueue:
         return self._queue.get(timeout=timeout)
 
 
+def _is_finite_number(value):
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+    )
+
+
+def _depth_crop_box(width: int, height: int) -> tuple[int, int, int, int]:
+    """Return `(left, top, crop_width, crop_height)` for central 4:3 depth crop."""
+    if width * 3 > height * 4:
+        crop_width = max(1, (height * 4) // 3)
+        left = max(0, (width - crop_width) // 2)
+        return left, 0, crop_width, height
+    if width * 3 < height * 4:
+        crop_height = max(1, (width * 3) // 4)
+        top = max(0, (height - crop_height) // 2)
+        return 0, top, width, crop_height
+    return 0, 0, width, height
+
+
+def _pinhole_half_fov(fx: float, fy: float, cx: float, cy: float,
+                      width: int, height: int) -> tuple[float, float]:
+    """Compute `(half_fov_rad, half_fov_v_rad)` from pinhole intrinsics."""
+    if 0.0 < cx < width:
+        hfov = 0.5 * (math.atan(cx / fx) + math.atan((width - cx) / fx))
+    else:
+        hfov = math.atan((width / 2.0) / fx)
+    if 0.0 < cy < height:
+        vfov = 0.5 * (math.atan(cy / fy) + math.atan((height - cy) / fy))
+    else:
+        vfov = math.atan((height / 2.0) / fy)
+    return hfov, vfov
+
+
+def _parse_zed_calibration(state):
+    """Extract validated `(src_w, src_h, fx, fy, cx, cy, disto, baseline)` or None."""
+    if not isinstance(state, dict):
+        return None
+    res = state.get("resolution")
+    intr = state.get("left_intrinsics")
+    if not isinstance(res, dict) or not isinstance(intr, dict):
+        return None
+    raw_w, raw_h = res.get("width"), res.get("height")
+    if (isinstance(raw_w, bool) or isinstance(raw_h, bool)
+            or not isinstance(raw_w, int) or not isinstance(raw_h, int)
+            or raw_w <= 0 or raw_h <= 0):
+        return None
+    src_w, src_h = raw_w, raw_h
+    vals = [intr.get(k) for k in ("fx", "fy", "cx", "cy")]
+    if not all(_is_finite_number(v) for v in vals):
+        return None
+    fx, fy, cx, cy = (float(v) for v in vals)
+    if fx <= 0.0 or fy <= 0.0 or not (0.0 < cx < src_w) or not (0.0 < cy < src_h):
+        return None
+    disto_raw = intr.get("distortion")
+    disto = None
+    if (isinstance(disto_raw, (list, tuple)) and len(disto_raw) > 0
+            and all(_is_finite_number(v) for v in disto_raw)):
+        disto = [float(v) for v in disto_raw]
+    baseline_raw = state.get("stereo_baseline_m")
+    baseline = (
+        float(baseline_raw)
+        if _is_finite_number(baseline_raw) and float(baseline_raw) > 0.0
+        else None
+    )
+    return src_w, src_h, fx, fy, cx, cy, disto, baseline
+
+
+def _build_zed_camera_info(tool_name, topic, fmt, state, *,
+                           resolution_name="", camera_flip=True) -> list:
+    """Build a `motus.camera/1` declaration list for Adam ZED RGB/depth cards."""
+    if tool_name not in ("camera_head", "camera_depth"):
+        return []
+    state_dict = state if isinstance(state, dict) else {}
+    vendor = {
+        "source": state_dict.get("source") or "zed-sdk-local",
+        "camera_flip": bool(camera_flip),
+        "resolution_config": str(resolution_name or ""),
+    }
+    parsed = _parse_zed_calibration(state_dict)
+    if parsed is None:
+        ident = f"pndbotics/adam/{tool_name}"
+        if tool_name == "camera_depth":
+            out_w, out_h = 640, 480
+            pipeline = [
+                "pndbotics/adam/camera_head",
+                "pndbotics/adam/depth_crop_4x3",
+                "pndbotics/adam/depth_resize_640x480",
+            ]
+            vendor.update({
+                "aligned_to": "pndbotics/adam/camera_head",
+                "unit": "mm",
+            })
+        else:
+            out_w, out_h = None, None
+            pipeline = ["pndbotics/adam/camera_head"]
+        vendor["note"] = "waiting for ZED SDK calibration"
+        return [_build_camera_info(
+            topic=topic, id=ident, format=fmt,
+            width=out_w, height=out_h, distortion_model="unknown",
+            D=None, K=None, half_fov_rad=None, half_fov_v_rad=None,
+            source="unknown", pipeline=pipeline, vendor=vendor,
+        )]
+
+    src_w, src_h, fx, fy, cx, cy, disto, baseline = parsed
+    if baseline is not None:
+        vendor["stereo_baseline_m"] = baseline
+    has_nonzero_disto = bool(disto and any(abs(v) > 0.0 for v in disto))
+    distortion_model = "unknown" if has_nonzero_disto else "pinhole"
+    if has_nonzero_disto:
+        vendor["zed_distortion_nonzero"] = True
+
+    if tool_name == "camera_head":
+        ident = "pndbotics/adam/camera_head"
+        out_w, out_h = src_w, src_h
+        out_fx, out_fy, out_cx, out_cy = fx, fy, cx, cy
+        pipeline = ["pndbotics/adam/camera_head"]
+    else:
+        ident = "pndbotics/adam/camera_depth"
+        out_w, out_h = 640, 480
+        left, top, crop_w, crop_h = _depth_crop_box(src_w, src_h)
+        sx = out_w / float(crop_w)
+        sy = out_h / float(crop_h)
+        out_fx = fx * sx
+        out_fy = fy * sy
+        out_cx = (cx - left) * sx
+        out_cy = (cy - top) * sy
+        pipeline = ["pndbotics/adam/camera_head"]
+        if (crop_w, crop_h) != (src_w, src_h):
+            pipeline.append("pndbotics/adam/depth_crop_4x3")
+        if (crop_w, crop_h) != (out_w, out_h):
+            pipeline.append("pndbotics/adam/depth_resize_640x480")
+        vendor.update({
+            "aligned_to": "pndbotics/adam/camera_head",
+            "source_resolution": [src_w, src_h],
+            "crop_box": [left, top, crop_w, crop_h],
+            "unit": "mm",
+        })
+
+    K = [out_fx, 0.0, out_cx, 0.0, out_fy, out_cy, 0.0, 0.0, 1.0]
+    hfov, vfov = _pinhole_half_fov(out_fx, out_fy, out_cx, out_cy, out_w, out_h)
+    return [_build_camera_info(
+        topic=topic,
+        id=ident,
+        format=fmt,
+        width=out_w,
+        height=out_h,
+        distortion_model=distortion_model,
+        D=disto,
+        K=K,
+        half_fov_rad=hfov,
+        half_fov_v_rad=vfov,
+        source="derived-from-K",
+        measured_on="ZED Mini, 运行时 ZED SDK calibration_parameters.left_cam",
+        pipeline=pipeline,
+        vendor=vendor,
+    )]
+
+
 class ZedCameraPlugin:
     """Publish the Adam ZED Mini through the local ZED Python SDK.
 
@@ -4562,14 +4724,9 @@ class ZedCameraPlugin:
         # matrix.  Crop the ZED 16:9 image centrally, then nearest-neighbour
         # resample without introducing an OpenCV dependency.
         height, width = millimetres.shape
-        if width * 3 > height * 4:
-            crop_width = max(1, (height * 4) // 3)
-            left = max(0, (width - crop_width) // 2)
-            millimetres = millimetres[:, left:left + crop_width]
-        elif width * 3 < height * 4:
-            crop_height = max(1, (width * 3) // 4)
-            top = max(0, (height - crop_height) // 2)
-            millimetres = millimetres[top:top + crop_height, :]
+        left, top, crop_width, crop_height = _depth_crop_box(width, height)
+        if (crop_width, crop_height) != (width, height):
+            millimetres = millimetres[top:top + crop_height, left:left + crop_width]
         source_height, source_width = millimetres.shape
         rows = (np.arange(480) * source_height / 480).astype(np.int64)
         cols = (np.arange(640) * source_width / 640).astype(np.int64)
@@ -4649,6 +4806,18 @@ class ZedCameraPlugin:
             return "running"
         return state
 
+    def _camera_info(self, tool_name):
+        with self._lock:
+            state = dict(self._state)
+        return _build_zed_camera_info(
+            tool_name,
+            self._topics[tool_name],
+            self._FORMATS[tool_name],
+            state,
+            resolution_name=self._resolution_name,
+            camera_flip=self._camera_flip,
+        )
+
     def _card_response(self, tool_name):
         response = {
             "state": self._card_state(tool_name),
@@ -4657,6 +4826,8 @@ class ZedCameraPlugin:
                 "format": self._FORMATS[tool_name],
             }],
         }
+        if tool_name in ("camera_head", "camera_depth"):
+            response["camera_info"] = self._camera_info(tool_name)
         if tool_name == "camera_pointcloud":
             response["pointcloud_enabled"] = self._pointcloud_enabled
         return response
