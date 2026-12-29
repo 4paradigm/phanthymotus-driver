@@ -385,6 +385,33 @@ class MotionServoOwnershipTest(unittest.TestCase):
         self.assertIn("切换到已就绪的 WALK", result["reason"])
         start.assert_called_once_with()
 
+    def test_non_walk_readiness_uses_cached_telemetry_without_mode_rpc(self):
+        module = load_motion_module()
+        module.McFormState.BIPEDAL = 1
+        module.McActionStatus.RUNNING = 1
+        for age, transitions in ((.1, 1), (1.0, 0)):
+            with self.subTest(telemetry_age=age):
+                controller = self.controller(module)
+                controller.servo_external_motion = False
+                message = Mock(is_fallen=False, is_moving=False)
+                message.lift_state.is_lifted = False
+                message.form_state.current_form = module.McFormState.BIPEDAL
+                message.posture.roll = message.posture.pitch = 0.0
+                message.action_info.action_desc = "BIPED_CUSTOM_UPPER"
+                message.action_info.status.value = module.McActionStatus.RUNNING
+                message.action_info.switch_ready = True
+                message.motion_status.player_state.value = 0
+                controller.sample = (10.0 - age, message)
+                controller.call = Mock(side_effect=AssertionError("readiness issued a mode RPC"))
+                frame = {"seq": 11, "values": [0.2, 0.0, 0.0]}
+                with patch.object(module.time, "monotonic", return_value=10.0), \
+                        patch.object(module, "validate_frame", return_value=None), \
+                        patch.object(controller, "_start_servo_transition_locked") as start:
+                    result = controller.set_servo_velocity(frame, deadline=10.2)
+                self.assertFalse(result["accepted"])
+                controller.call.assert_not_called()
+                self.assertEqual(start.call_count, transitions)
+
     def test_zero_velocity_cancels_pending_walk_transition(self):
         motion_module = load_motion_module()
         controller = self.controller(motion_module)

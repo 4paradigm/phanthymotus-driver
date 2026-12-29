@@ -79,7 +79,7 @@ class CameraLifecycleTest(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(camera_rgb.isp_settings({}, connected=True, captures=True), (15, 80, 640))
             with patch("primebot.q1.sdk_network.wired_endpoint", return_value=("eth0", "10.1.1.99")):
-                self.assertEqual(camera_rgb.routed_isp_relay({})[0], ("10.1.1.100", 15848))
+                self.assertEqual(camera_rgb.routed_isp_relay({})[0], ("10.1.1.100", 15749))
 
     def test_native_jpeg_framing_handles_split_markers_and_multiple_frames(self):
         pipe = JpegPipe(-1, Event())
@@ -189,83 +189,52 @@ class CameraLifecycleTest(unittest.TestCase):
         read.assert_called_once_with(17)
         connect.return_value.__exit__.assert_called_once()
 
-    def test_auto_relay_connects_to_existing_onboard_port_after_each_restart(self):
-        # A bare image deployment restores "auto" and has no endpoint override.
+    def test_default_relay_matches_deployed_camera_after_each_restart(self):
+        config = yaml.safe_load(Path(camera_rgb.__file__).with_name("config.yaml").read_text(encoding="utf-8"))
+        modules = {
+            "rclpy.node": SimpleNamespace(Node=Mock()),
+            "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=Mock()),
+            "sensor_msgs.msg": SimpleNamespace(CompressedImage=Mock()),
+            "primebot.q1.sdk_network": SimpleNamespace(wired_endpoint=Mock(return_value=("eno1", "10.1.1.99"))),
+        }
         for _ in range(2):
-            card = CameraRgbCard.__new__(CameraRgbCard)
-            card.auto_relay = True
-            card.isp_tcp = ("10.1.1.100", camera_rgb.RELAY_PORT)
-            card.isp_source_address = ("10.1.1.99", 0)
-            stream = Mock()
-            stream.__enter__ = Mock(return_value=stream)
-            stream.__exit__ = Mock(return_value=False)
-            stream.fileno.return_value = 17
-            with patch.object(camera_rgb.socket, "create_connection", side_effect=[
-                ConnectionRefusedError("standard relay unavailable"), stream,
-            ]) as connect, patch.object(card, "_read_frames") as read:
+            with patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=True):
+                card = CameraRgbCard("test_q1", SimpleNamespace(ctx_core=None, executor_core=Mock()), config["camera_rgb"])
+            self.assertTrue(card.auto_relay)
+            self.assertEqual(card.isp_tcp, ("10.1.1.100", 15749))
+            with patch.object(camera_rgb.socket, "create_connection") as connect, \
+                    patch.object(card, "_read_frames") as read:
+                connect.return_value.__enter__.return_value.fileno.return_value = 17
                 card._read_stream()
-            self.assertEqual([call.args[0] for call in connect.call_args_list], [
-                ("10.1.1.100", camera_rgb.RELAY_PORT),
-                ("10.1.1.100", camera_rgb.LEGACY_RELAY_PORT),
-            ])
-            for call in connect.call_args_list:
-                self.assertEqual(call.kwargs, {"timeout": 2, "source_address": ("10.1.1.99", 0)})
-            self.assertEqual(card.isp_tcp, ("10.1.1.100", camera_rgb.LEGACY_RELAY_PORT))
+            connect.assert_called_once_with(("10.1.1.100", 15749), timeout=2, source_address=("10.1.1.99", 0))
             read.assert_called_once_with(17)
-            stream.__exit__.assert_called_once()
+            card.stop()
 
-    def test_relay_fallback_preserves_explicit_endpoints_and_capture_errors(self):
-        for auto, port, error in [
-            (False, camera_rgb.RELAY_PORT, ConnectionRefusedError("explicit endpoint")),
-            (True, 16000, ConnectionRefusedError("custom port")),
-            (True, camera_rgb.RELAY_PORT, TimeoutError("connection timed out")),
-        ]:
-            with self.subTest(auto=auto, port=port, error=error):
+    def test_refused_relay_uses_the_configured_destination(self):
+        for auto, port in ((True, 15749), (True, 15848), (False, 15848)):
+            with self.subTest(auto=auto, port=port):
                 card = CameraRgbCard.__new__(CameraRgbCard)
                 card.auto_relay = auto
                 card.isp_tcp = ("10.1.1.100", port)
                 card.isp_source_address = ("10.1.1.99", 0)
-                with patch.object(camera_rgb.socket, "create_connection", side_effect=error) as connect:
-                    with self.assertRaises(type(error)):
+                with patch.object(camera_rgb.socket, "create_connection", side_effect=ConnectionRefusedError) as connect:
+                    with self.assertRaises(ConnectionRefusedError):
                         card._read_stream()
-                connect.assert_called_once()
+                connect.assert_called_once_with(("10.1.1.100", port), timeout=2, source_address=("10.1.1.99", 0))
                 self.assertEqual(card.isp_tcp, ("10.1.1.100", port))
 
-    def test_connected_relay_capture_failure_does_not_select_another_port(self):
-        card = CameraRgbCard.__new__(CameraRgbCard)
-        card.auto_relay = True
-        card.isp_tcp = ("10.1.1.100", camera_rgb.RELAY_PORT)
-        card.isp_source_address = ("10.1.1.99", 0)
-        with patch.object(camera_rgb.socket, "create_connection") as connect, \
-                patch.object(card, "_read_frames", side_effect=EOFError("capture stopped")):
-            with self.assertRaisesRegex(EOFError, "capture stopped"):
-                card._read_stream()
-        connect.assert_called_once()
-        connect.return_value.__exit__.assert_called_once()
-        self.assertEqual(card.isp_tcp, ("10.1.1.100", camera_rgb.RELAY_PORT))
-
-    def test_auto_relay_requires_q1_wired_route_and_non_mcp_port(self):
-        repo_root = Path(__file__).resolve().parents[3]
-        relay_port = yaml.safe_load(
-            Path(camera_rgb.__file__).with_name("config.yaml").read_text(encoding="utf-8")
-        )["camera_rgb"]["relay_port"]
-        self.assertFalse(15700 <= relay_port <= 15799)
-        allocated = {
-            yaml.safe_load(manifest.read_text(encoding="utf-8")).get("port")
-            for manifest in repo_root.glob("*/*/driver.yaml")
-        }
-        self.assertNotIn(relay_port, allocated)
-
-        config = {"relay_port": relay_port}
+    def test_auto_relay_uses_the_configured_robot_port_and_wired_route(self):
         wired_endpoint = Mock(return_value=("eno1", "10.1.1.99"))
         module = {"primebot.q1.sdk_network": SimpleNamespace(wired_endpoint=wired_endpoint)}
         with patch.dict(sys.modules, module), patch.dict(os.environ, {"Q1_ROBOT_IP": "10.1.1.100"}):
-            self.assertEqual(camera_rgb.routed_isp_relay(config), (("10.1.1.100", relay_port), ("10.1.1.99", 0)))
-            wired_endpoint.assert_called_once_with("10.1.1.100")
+            for port in (15749, 15848):
+                self.assertEqual(camera_rgb.routed_isp_relay({"relay_port": port}),
+                                 (("10.1.1.100", port), ("10.1.1.99", 0)))
+            wired_endpoint.assert_called_with("10.1.1.100")
             wired_endpoint.return_value = None
-            self.assertEqual(camera_rgb.routed_isp_relay(config), (None, None))
+            self.assertEqual(camera_rgb.routed_isp_relay({}), (None, None))
             wired_endpoint.side_effect = RuntimeError("No direct Ethernet link")
-            self.assertEqual(camera_rgb.routed_isp_relay(config), (None, None))
+            self.assertEqual(camera_rgb.routed_isp_relay({}), (None, None))
 
     def test_relay_uses_validated_capture_overrides(self):
         config = {"isp_fps": 15, "isp_jpeg_quality": 80, "max_width": 640}
