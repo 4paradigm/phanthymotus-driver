@@ -23,6 +23,11 @@ MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4,
 STREAM_STALE_AFTER_S = 3.0
 MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
+NATIVE_REPORTS = {
+    "native_motion_status": (4, "运控与 16 关节状态"),
+    "native_device_status": (5, "双电池、温度和相机状态，不含可用的灯光回读"),
+    "native_basic_status": (6, "运动、步态、模式、充电和休眠状态"),
+}
 
 
 def _state_json_value(value):
@@ -162,6 +167,7 @@ class M20Nodes:
         ]
         if self.is_pro:
             from nav_msgs.msg import Odometry
+            from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 
             streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
         for key, msg_type, default, fmt, depth in streams:
@@ -175,7 +181,7 @@ class M20Nodes:
                 qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
                 self.robot.create_subscription(msg_type, robot_topic, callback, qos)
                 continue
-            as_json = fmt in ("data/json", "sensor/skeleton")
+            as_json = fmt in ("data/json", "data/odometry", "sensor/skeleton")
             core_msg_type = String if as_json else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth)
             self.robot.create_subscription(
@@ -183,18 +189,29 @@ class M20Nodes:
                 robot_topic,
                 self._callback(key, pub, as_json=as_json, string_type=String),
                 depth,
+                # Keep pose callbacks independent of high-rate IMU and point cloud processing.
+                callback_group=MutuallyExclusiveCallbackGroup() if key == "odometry" else None,
             )
 
         self.odom = None
-        self._start_state_stream(String, f"/{namespace}/lynx_m20/state")
+        self._start_state_stream(String, f"/{namespace}/lynx_m20")
         self._motion_thread.start()
 
-    def _start_state_stream(self, string_type, topic):
-        self.state_output = [{"topic": topic, "format": "data/json"}]
-        publisher = self.core.create_publisher(string_type, topic, 1)
+    def _start_state_stream(self, string_type, base):
+        self.status_topics = {key: f"{base}/{key}" for key in ("state", *NATIVE_REPORTS)}
+        publishers = {key: self.core.create_publisher(string_type, path, 1) for key, path in self.status_topics.items()}
+        sent = {}
+
         def publish():
-            payload = json.dumps(self.snapshot(), ensure_ascii=False, allow_nan=False)
-            publisher.publish(string_type(data=payload))
+            for key, (command, _) in NATIVE_REPORTS.items():
+                report = self.native.report(command)
+                if "PatrolDevice" not in report or report is sent.get(key):
+                    continue
+                items = _state_json_value(report["PatrolDevice"]["Items"])
+                if self._publish_json(key, publishers[key], string_type, items):
+                    sent[key] = report
+            self._publish_json("state", publishers["state"], string_type, self.snapshot())
+
         self.robot.create_timer(1.0, publish)
 
     def _record_stream(self, key, value, received_at):
@@ -577,35 +594,29 @@ class M20StatePlugin:
         self.streams = nodes.streams.copy()  # Snapshot the ROS cards before derived plugins register their outputs.
 
     def _topic_out(self, name):
-        if name == "state":
-            return self.nodes.state_output
+        if name in self.nodes.status_topics:
+            return [{"topic": self.nodes.status_topics[name], "format": "data/json"}]
         stream = self.streams[name]
         return [{"topic": stream["topic"], "format": stream["format"]}]
 
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态", topic_out=self._topic_out("state"))]
         result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=self._topic_out(key)) for key in self.streams)
-        result.extend([
-            tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
-            tool("native_device_status", "sensor", "查询双电池、温度和相机状态（Type=1002 Cmd=5）；不含可用的灯光回读"),
-            tool("native_basic_status", "sensor", "查询运动、步态、模式、充电和休眠状态（Type=1002 Cmd=6）"),
-            tool("model", "resource", "云深处山猫 M20 关节骨架模型"),
-        ])
+        result.extend(tool(key, "sensor", f"{desc}（Type=1002 Cmd={cmd}）", topic_out=self._topic_out(key))
+                      for key, (cmd, desc) in NATIVE_REPORTS.items())
+        result.append(tool("model", "resource", "云深处山猫 M20 关节骨架模型"))
         return result
     def start(self): self.nodes.native.start()
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
         if name == "model": return {"urdf": kinematic_urdf()}
-        native_queries = {"native_motion_status": 4, "native_device_status": 5, "native_basic_status": 6}
-        if name in native_queries:
-            if action in ("info", "start"): return {"state": "ready"}
-            if action == "stop": return {"state": "idle"}
-            return _state_json_value(self.nodes.native.report(native_queries[name]))
-        if name != "state" and name not in self.streams:
+        if name not in self.streams and name not in self.nodes.status_topics:
             return None
         if state := self.LIFECYCLE_STATES.get(action):
             return {"state": state, "topic_out": self._topic_out(name)}
+        if name in NATIVE_REPORTS:
+            return _state_json_value(self.nodes.native.report(NATIVE_REPORTS[name][0]))
         if name == "state": return self.nodes.snapshot()
         if name in LIDAR_CARDS: return {**self.streams[name], **self.nodes.lidar_status(name)}
         return {"state": "running", **self.streams[name]}

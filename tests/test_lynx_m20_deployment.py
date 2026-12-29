@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import queue
 import sys
@@ -131,7 +132,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
             "nav_msgs.msg": SimpleNamespace(Odometry=type("Odometry", (), {})),
             "sensor_msgs.msg": Mock(),
-            "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
+            "std_msgs.msg": SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=type("UInt8MultiArray", (), {})),
+            "rclpy.callback_groups": Mock(),
             "rclpy.qos": Mock(),
         }
         for variant in ("standard", "pro"):
@@ -152,6 +154,11 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
                         base = "/lynx_m20/lynx_m20"
+                        if variant == "pro":
+                            core.create_publisher.assert_any_call(SimpleNamespace, f"{base}/odometry", 10)
+                            pose = {"pose": {"pose": {"position": {"x": 2.5}}}}
+                            next(c.args[2] for c in robot.create_subscription.call_args_list if c.args[1] == "/ODOM")(pose)
+                            self.assertEqual(pose, json.loads(core.create_publisher.return_value.publish.call_args.args[0].data))
                         topics = [call.args[1] for call in core.create_publisher.call_args_list]
                         for name in ("lidar", "lidar_rear", "state", "imu"):
                             self.assertEqual(1, topics.count(f"{base}/{name}"), name)
@@ -182,7 +189,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                             self.assertEqual([{"topic": spec["topic"], "format": "image/jpeg"}], card["topic_out"])
                                         if name == "odom" and action == "info":
                                             self.assertEqual([{"topic": f"{base}/state/odom", "format": "state/odom"}], reply["topic_out"])
-                                        if name in ("joints", "imu", "camera_front", "camera_rear"):
+                                        if name in ("joints", "imu", "odometry", "camera_front", "camera_rear", *device.NATIVE_REPORTS):
                                             self.assertEqual(card["topic_out"], reply["topic_out"])
                             safe_stop.assert_called_once_with(reason="command")
                         native.request.assert_not_called()

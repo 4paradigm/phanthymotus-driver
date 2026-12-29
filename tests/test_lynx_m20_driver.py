@@ -165,7 +165,7 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_continuous_state_stream_info_returns_authoritative_topic_out(self):
         class FakeStateNodes:
-            state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
+            status_topics = {key: f"/host/lynx_m20/{key}" for key in ("state", *m20.NATIVE_REPORTS)}
             streams = {
                 "joints": {"robot_topic": "/JOINTS_DATA", "topic": "/host/lynx_m20/state/joints", "format": "sensor/skeleton"},
                 "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
@@ -184,7 +184,7 @@ class LynxM20ContractTests(unittest.TestCase):
             for output in topic_out:
                 self.assertIn(output["format"], canvas_formats)
 
-        for name in FakeStateNodes.streams:
+        for name in (*FakeStateNodes.streams, *FakeStateNodes.status_topics):
             info = plugin.dispatch("info", {"_tool_name": name})
             self.assertEqual("ready", info["state"])
             self.assertEqual(static_topics[name], info["topic_out"])
@@ -415,7 +415,7 @@ class LynxM20ContractTests(unittest.TestCase):
         from common.vendor_runtime import DriverBundle
 
         nodes = Mock()
-        nodes.state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
+        nodes.status_topics = {key: f"/host/lynx_m20/{key}" for key in ("state", *m20.NATIVE_REPORTS)}
         nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
                          "odometry": {"topic": "/host/lynx_m20/odometry", "format": "data/odometry"}}
         nodes.motion_event_topic = "/host/lynx_m20/motion_events"
@@ -533,6 +533,26 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         self.nodes.native = protocol.BasicServerClient({})
         self.nodes.internal_streams = {"motion_info": {"robot_topic": "/MOTION_INFO"}}
         self.nodes.streams = {"lidar": {"topic": "/core/lidar", "robot_topic": "/LIDAR/POINTS"}}
+
+    def test_native_monitors_publish_new_reports_once_and_keep_raw_queries(self):
+        outputs = {}
+        self.nodes.core.create_publisher = lambda cls, topic, depth: outputs.setdefault(topic, Mock())
+        self.nodes._start_state_stream(SimpleNamespace, "/host/lynx_m20")
+        plugin = m20.M20StatePlugin(self.nodes)
+        publish = self.nodes.robot.create_timer.call_args.args[1]
+        reports = {"native_motion_status": (4, {"MotionStatus": {"Roll": 0}}),
+                   "native_device_status": (5, {"BatteryStatus": {"Voltage": 72}}),
+                   "native_basic_status": (6, {"BasicStatus": {"Gait": 0}})}
+        for cmd, items in reports.values():
+            self.nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": cmd, "Items": items}})
+        publish()
+        publish()
+        for name, (_, items) in reports.items():
+            args = {"_tool_name": name}
+            topic = plugin.dispatch("info", args)["topic_out"][0]["topic"]
+            outputs[topic].publish.assert_called_once()
+            self.assertEqual(items, plugin.dispatch("read", args)["PatrolDevice"]["Items"])
+            self.assertEqual(items, json.loads(outputs[topic].publish.call_args.args[0].data))
 
     def test_replayed_cloud_goes_stale_and_reset_needs_progress(self):
         publisher = Mock()
