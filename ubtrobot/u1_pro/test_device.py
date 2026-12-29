@@ -2498,6 +2498,42 @@ class U1CardContractTests(unittest.TestCase):
             "face_play",
         )
 
+    def test_combo_preempted_before_step2_reports_error_and_auto_busy_reports_reason(self):
+        import device
+
+        nodes = FakeNodes()
+        audio = device.AudioPlugin(nodes)
+        face = _make_face_play(device, audio, schedule=lambda d, cb: None)
+
+        # Manual action active: `cancel_auto` (`stop_owned(auto_only=True)`) reports `vendor_action_busy`.
+        face.dispatch("play", {"name": "blink", "action_id": "manual-active"})
+        busy = audio.cancel_auto()
+        self.assertEqual(
+            busy,
+            {"state": "busy", "interrupted": False, "reason": "vendor_action_busy"},
+        )
+
+        # If another action already occupies `_active` when step 1 tries to advance a combo,
+        # `_settle_or_advance_action` must report ACP `error` rather than bogus `completed`.
+        stale_combo = {
+            "action_id": "combo-preempted",
+            "vendor_uuid": "uuid-step1",
+            "kind": "play_action",
+            "tool_name": "face_play",
+            "auto": False,
+            "started_at": 100.0,
+            "dispatching": False,
+            "pending_step": False,
+            "follow_up": [("play_action", {"action": "A014"})],
+        }
+        with mock.patch.object(device, "_acp_notify") as notify:
+            audio._settle_or_advance_action(
+                stale_combo,
+                {"phase": "result", "uuid": "uuid-step1", "success": True, "state_name": "COMPLETED"},
+            )
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[:2], ("combo-preempted", "error"))
+
 
 if __name__ == "__main__":
     unittest.main()

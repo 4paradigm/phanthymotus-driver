@@ -1532,10 +1532,7 @@ class AudioPlugin:
         with self._lock:
             if self._active and self._active.get("kind") == "play_text":
                 return True
-        checker = getattr(self.nodes, "speaker_is_active", None)
-        if callable(checker):
-            return bool(checker(current))
-        return U1Nodes.speaker_is_active(self.nodes, current)
+        return bool(U1Nodes.speaker_is_active(self.nodes, current))
 
     def active_auto(self, now: float | None = None) -> dict | None:
         current = self._clock() if now is None else now
@@ -1608,7 +1605,7 @@ class AudioPlugin:
                 if not active or active.get("tool_name") != tool_name:
                     return {"state": "idle", "interrupted": False}
                 if auto_only and not active.get("auto"):
-                    return {"state": "busy", "interrupted": False}
+                    return {"state": "busy", "interrupted": False, "reason": "vendor_action_busy"}
                 if expected_vendor_uuid is not None and active.get("vendor_uuid") != expected_vendor_uuid:
                     return {"state": "idle", "interrupted": False}
                 if active.get("pending_step"):
@@ -1898,6 +1895,15 @@ class AudioPlugin:
                 )
                 thread.start()
                 return
+            self._finish_active_action(
+                active,
+                {
+                    "success": False,
+                    "state_name": "FAILED",
+                    "message": "combo follow-up step preempted before dispatch",
+                },
+            )
+            return
         self._finish_active_action(active, data)
 
     def _defer_acp_notify(self, action_id: str, notify_args: tuple[Any, ...]) -> None:
@@ -1908,16 +1914,19 @@ class AudioPlugin:
             args=(action_id,),
         )
         timer.daemon = True
-        evicted = None
+        evicted_list: list[tuple[tuple[Any, ...], threading.Timer | None]] = []
         with self._lock:
             old = self._deferred_acp.pop(action_id, None)
             self._deferred_acp[action_id] = (notify_args, timer)
             while len(self._deferred_acp) > 32:
                 _, evicted = self._deferred_acp.popitem(last=False)
+                evicted_list.append(evicted)
         if old is not None and old[1] is not None:
             old[1].cancel()
-        if evicted is not None and evicted[1] is not None:
-            evicted[1].cancel()
+        for ev_args, ev_timer in evicted_list:
+            if ev_timer is not None:
+                ev_timer.cancel()
+            _acp_notify(*ev_args)
         timer.start()
 
     def response_sent(self, action_id: str) -> None:
