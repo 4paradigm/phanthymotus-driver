@@ -5,7 +5,7 @@ import unittest
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, patch, call
 import yaml
 
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
@@ -29,12 +29,15 @@ class DeploymentTests(unittest.TestCase):
         chunk = type("AudioChunk", (), {})
         with patch.dict("os.environ", {"M20_MODEL_VARIANT": "pro"}, clear=True), \
              patch.object(device, "M20Nodes", return_value=nodes), \
-             patch.dict(sys.modules, {"audio_msgs.msg": SimpleNamespace(AudioChunk=chunk)}):
+             patch.dict(sys.modules, {"audio_msgs.msg": SimpleNamespace(AudioChunk=chunk),
+                                      "std_msgs.msg": SimpleNamespace(String=str)}):
             plugins = device.build_plugins(config, "lynx_m20", SimpleNamespace(executor_robot=Mock()))
         microphone = next(plugin for plugin in plugins if isinstance(plugin, HikvisionMicrophonePlugin))
         self.assertEqual("microphone", microphone.get_tool()["name"])
-        nodes.core.create_publisher.assert_called_once_with(
-            chunk, "/lynx_m20/lynx_m20/microphone", 32)
+        self.assertCountEqual(nodes.core.create_publisher.call_args_list, [
+            call(str, "/lynx_m20/lynx_m20/gas_sensor", 10),
+            call(chunk, "/lynx_m20/lynx_m20/microphone", 32),
+        ])
         nodes.core.start.assert_called_once()
         self.assertEqual("start", nodes.core.method_calls[-1][0])
 
