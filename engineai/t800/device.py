@@ -3905,10 +3905,11 @@ class JointPlanPlugin:
         return self.request_is_quiescent(latest, feedback)
 
     def waist_blocker(self) -> str:
-        with self._state_lock:
+        # Read ownership and feedback together, in the same order as release_head.
+        with self._head_lock, self._state_lock:
             if not self._idle_for_waist():
                 return "joint planner has not confirmed idle"
-        return "joint planner is occupied" if self.head_status()["owner"] else ""
+            return "joint planner is occupied" if self._head_owner else ""
 
     def acquire_waist(self) -> dict | None:
         if not self._publish_lock.acquire(blocking=False):

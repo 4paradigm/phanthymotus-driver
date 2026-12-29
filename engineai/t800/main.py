@@ -399,14 +399,17 @@ class T800DeviceBundle:
             self._plugins.append(NativeSdkPlugin(native_config, namespace, ros2))
 
     def action_response_sent(self, action_id) -> None:
-        from common.vendor_runtime import DriverBundle
-
-        DriverBundle(self._active_plugins).action_response_sent(action_id)
+        if self._started:
+            self._runtime.action_response_sent(action_id)
 
     def start_all(self) -> None:
+        from common.vendor_runtime import DriverBundle
+
         if self._started:
             return
-        self._active_plugins = []
+        # Share the live plugin list with the common response dispatcher.
+        self._runtime = DriverBundle([])
+        self._active_plugins = self._runtime.plugins
         self._startup_errors = {}
         for plugin in self._plugins:
             ready = getattr(plugin, "dependencies_ready", None)
@@ -448,7 +451,7 @@ class T800DeviceBundle:
                 plugin.stop()
             except Exception as exc:
                 print(f"[bundle] {type(plugin).__name__} stop failed: {exc}", flush=True)
-        self._active_plugins = []
+        self._active_plugins.clear()
         self._started = False
 
     def get_all_tools(self, *, refresh_devices: bool = True) -> list[dict]:
@@ -780,6 +783,8 @@ def make_handler():
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
+                        # Follow common.vendor_runtime.make_handler for both
+                        # transports. T800 also observes the SSE write outcome.
                         marked = marked_strings(result)
                         written = False
                         try:

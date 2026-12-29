@@ -111,6 +111,8 @@ Gesture/Head 的 planner cancel 无论发布
 **腰部偏航（waist）**
 
 用于原地转向侧面观众，完成讲解后显式回正。依赖 `state` 和 `joint_plan`。
+T800DeviceBundle 启动时用 `dependencies_ready(active_plugins)` 检查两者是否已启动。
+若有依赖启动失败，跳过腰卡并在健康检查中记录原因。
 默认 `plugins.waist.motion_enabled: false`，可查角度。运动启用前先在现场只读核实
 站立中位是否对应 J12 的 0 rad，核对正方向、限位、控制权和中止手段，记录机型、镜像与观测值。
 确认后由现场操作者在 Driver 配置中启用运动并重启，画布参数无法开启此开关。
@@ -141,12 +143,17 @@ Gesture/Head 的 planner cancel 无论发布
 为限制调用方可能未知的运动，MCP 回复写入失败或从规划开始 2 秒仍未确认写入时，
 按本卡请求号取消。写入成功只说明本地发送完成。收到同号 IDLE 及执行或充分进度证据后，
 需连续 0.25 秒获得新鲜腰角（年龄 ≤0.2 秒、误差 ≤1°、速度绝对值 ≤0.03 rad/s）
-才通过 ACP 报 completed。取消可在中间角度停稳。EXITING 和 STATUS_DISABLED 按异常处理，
+才通过 ACP 报 completed。相邻有效帧间隔超过 0.2 秒会重新计时。持续低于 5 Hz
+时无法确认停稳，请检查有效帧频率、抖动和时间戳。规划时长结束后再过 3 秒仍
+无法确认到位会请求取消。取消可在中间角度停稳。EXITING 和 STATUS_DISABLED 按异常处理，
 实测停稳后交还规划器。停止 3 秒仍未确认时上报一次 error，继续阻止冲突动作。
 执行前取消若只收到零进度 IDLE，需取消发布成功后连续收到两帧同号零进度 IDLE，
 其中至少一帧在超时后，再确认实测停稳才能解除占用。可重试 `stop` 请求确认。
 反馈丢失时按现场预案中止并核实实际状态。ACP 等待上限 30 秒。
-动作结果和回调发送情况见 `last_result`，实时监看使用 `joints`、`joint_plan_state`。
+动作结果和回调发送情况见 `last_result`。回执中的 `error` 保留最初故障，
+`cancel_error` 记录上报时最近一次取消发送的错误。停止期间可查 `status`，
+重试 `stop` 成功发出取消后，实时 `cancel_error` 清空，仍需等待停稳。
+实时监看使用 `joints`、`joint_plan_state`。
 本卡只发单次规划。上述阈值均为待实测的工程估计，需验证实际方向、速度、慢速进展、
 停稳误差、到位后保持、足位、取消与控制权交还。
 

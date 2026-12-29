@@ -46,6 +46,7 @@ class Move:
     replied: bool | None = None
     cancelling: float | None = None
     error: str = ""
+    cancel_error: str = ""
     reported: bool = False
     stable_since: float | None = None
     last_sample: float = 0.0
@@ -210,7 +211,8 @@ class WaistPlugin:
                 if move:
                     result.update(state="stopping" if move.cancelling is not None else "running",
                                   action_id=move.action_id, request_id=move.request_id,
-                                  target_deg=move.target, blocked=move.error or "waist busy")
+                                  target_deg=move.target, blocked=move.error or "waist busy",
+                                  cancel_error=move.cancel_error)
                 return result
         if action not in ("set_angle", "center"):
             return {"error": f"unknown waist action: {action}"}
@@ -292,6 +294,8 @@ class WaistPlugin:
             result = {"state": "stopping", "request_id": move.request_id}
             if move.error:
                 result["error"] = move.error
+            if move.cancel_error:
+                result["cancel_error"] = move.cancel_error
             return result
 
     def _cancel(self, move, error=""):
@@ -304,12 +308,14 @@ class WaistPlugin:
             return
         try:
             result = self.planner._dispatch_owned("waist", "cancel", {"request_id": move.request_id})
-            if "error" in result:
-                move.error = result["error"]
-            elif move.cancel_sent_at is None:
-                move.cancel_sent_at = time.monotonic()
+            move.cancel_error = result.get("error", "")
         except Exception as exc:  # noqa: BLE001 - 保留控制权并允许重试底层发布。
-            move.error = f"cancel failed: {exc}"
+            move.cancel_error = f"cancel failed: {exc}"
+        # A retry updates transport status, never the original stop reason.
+        if move.cancel_error:
+            move.error = move.error or move.cancel_error
+        elif move.cancel_sent_at is None:
+            move.cancel_sent_at = time.monotonic()
 
     def _observe(self, move):
         now = time.monotonic()
@@ -373,7 +379,8 @@ class WaistPlugin:
                     self.last = {"state": status, "action_id": move.action_id, "request_id": move.request_id,
                                  "target_deg": move.target, "angle_deg": angle, "settled": settled,
                                  "error_deg": angle - move.target if angle is not None else None,
-                                 "elapsed_s": now - move.started, "error": move.error}
+                                 "elapsed_s": now - move.started, "error": move.error,
+                                 "cancel_error": move.cancel_error}
                     report = dict(self.last)
                 if settled:
                     self.active = None

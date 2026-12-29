@@ -323,8 +323,6 @@ def get_tool(self) -> dict:
 
 ## Plugin Lifecycle
 
-The T800 bundle checks the optional `dependencies_ready(active_plugins)` hook before calling `start()`. Return false to skip a dependent plugin if a prerequisite failed to start.
-
 Each device capability is encapsulated as a Plugin class that must implement:
 
 ```python

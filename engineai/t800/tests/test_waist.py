@@ -27,9 +27,6 @@ class WaistTests(unittest.TestCase):
         self.card = self.bundle.waist
         self.state = self.card.state
         self.plan = self.card.planner
-        self.plan.start()
-        self.card.start()
-        self.bundle._active_plugins = [self.plan, self.card]
         self.done = threading.Event()
         self.reports = []
 
@@ -45,7 +42,9 @@ class WaistTests(unittest.TestCase):
         self.timing = patches.enter_context(ExitStack())
         self.timing.enter_context(patch.object(waist, "SETTLE_S", 0.04))
         self.timing.enter_context(patch.object(waist, "STOP_TIMEOUT_S", 0.25))
-        self.addCleanup(self.card.stop)
+        self.bundle.start_all()
+        self.addCleanup(self.bundle.stop_all)
+        self.assertFalse(self.bundle._startup_errors)
         self.refresh_state()
         self.call("start")
 
@@ -116,6 +115,24 @@ class WaistTests(unittest.TestCase):
         self.assertFalse(self.call("status")["armed"])
         self.assertIn("error", self.call("center", confirm=True))
         self.assertFalse(self.plan._publisher.messages)
+
+    def test_restart_routes_receipts_only_to_started_plugins(self):
+        self.bundle.stop_all()
+        with patch.object(self.plan, "start", side_effect=RuntimeError("planner offline")):
+            self.bundle.start_all()
+        self.assertIn("WaistPlugin", self.bundle._startup_errors)
+        self.assertIsNone(self.call("status"))
+        with patch.object(self.card, "response_sent") as hook:
+            self.bundle.action_response_sent("late")
+            hook.assert_not_called()
+        self.bundle.stop_all()
+        self.bundle.start_all()
+        self.refresh_state()
+        self.assertTrue(self.call("start")["armed"])
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
+        self.settle(10)
+        self.assertEqual([r[1] for r in self.reports], ["completed"])
 
     def test_read_only_canvas_start_preserves_angle_query_without_arming(self):
         self.card.enabled = False
@@ -482,6 +499,44 @@ class WaistTests(unittest.TestCase):
         self.settle(10, stamp=101)
         self.assertNotEqual(self.reports[0][1], "completed")
 
+    def test_stall_and_rejected_cancel_keep_both_causes_through_timeout(self):
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.7))
+        with patch.object(self.plan, "_dispatch_owned", return_value={"error": "planner busy"}):
+            with self.card.admission_lock:
+                self.card.active.progress_at -= 2
+            self.assertTrue(self.done.wait(1))
+        report = self.reports[0][2]
+        self.assertIn("no measured progress", report["error"])
+        self.assertEqual(report["cancel_error"], "planner busy")
+        status = self.call("status")
+        self.assertEqual(status["last_result"]["error"], report["error"])
+        self.assertEqual(status["cancel_error"], "planner busy")
+        self.assertEqual(self.plan.head_status()["owner"], "waist")
+        self.call("stop")
+        self.assertFalse(self.call("status")["cancel_error"])
+        self.assertEqual(len(self.plan._publisher.messages), 2)
+        self.assertEqual(self.plan._publisher.messages[-1].request_id, rid)
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.7))
+        self.settle(0)
+        self.assertEqual(len(self.reports), 1)
+
+    def test_mcp_error_survives_cancel_exception_and_successful_retry(self):
+        result = self.begin(reply=False)
+        result["action_id"].write_failed = True
+        with patch.object(self.plan._publisher, "publish", side_effect=RuntimeError("offline")):
+            self.bundle.action_response_sent(result["action_id"])
+            retry = self.call("stop")
+        self.assertEqual(retry["error"], "MCP reply failed")
+        self.assertIn("offline", retry["cancel_error"])
+        self.call("stop")
+        self.assertEqual(len(self.plan._publisher.messages), 2)
+        self.plan._on_state(Feedback(result["request_id"], Feedback.IDLE, 1))
+        self.settle(10)
+        self.assertEqual(self.reports[0][1], "error")
+        self.assertEqual(self.reports[0][2]["error"], "MCP reply failed")
+        self.assertFalse(self.reports[0][2].get("cancel_error"))
+
     def test_cancel_transport_failure_is_retryable_without_replaying_target(self):
         rid = self.begin()["request_id"]
         self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.1))
@@ -496,7 +551,6 @@ class WaistTests(unittest.TestCase):
 
     def test_safety_idle_cancels_owned_request(self):
         safety = next(p for p in self.bundle._plugins if isinstance(p, self.device.SafetyControlPlugin))
-        safety.start()
         rid = self.begin()["request_id"]
         self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.1))
         safety.dispatch("idle", {})
