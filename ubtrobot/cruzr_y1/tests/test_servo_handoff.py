@@ -164,6 +164,20 @@ class ReaderRestartTests(_ReaderFixture):
         self.assert_stream_locked(self.servo.dispatch('info',{}))
         self.assertFalse(self.writes)
 
+    def test_concurrent_stop_cannot_reuse_a_lost_reader_session(self):
+        def restart_during_drive(method, **params):
+            if method == 'chassis.drive':
+                self.servo.event.set()
+                self.restart_reader()
+            return self.call(method, **params)
+        self.worker.call.side_effect = restart_during_drive
+        self.callback(command(1))
+        with patch.object(self.servo.event, 'wait', side_effect=[False, True]):
+            self.servo._run()
+        self.assert_stream_locked(self.servo.dispatch('info', {}))
+        self.assertNotIn('chassis.stop', [method for method, _ in self.calls])
+        self.assertFalse(self.writes)
+
     def test_plain_stationary_status_cannot_confirm_a_specific_stop(self):
         self.callback(command(1))
         self.servo._tick()
@@ -262,9 +276,31 @@ class StopFeedbackTests(_ReaderFixture):
         self.assertEqual((out['action_id'],'error'),(ident,status))
         self.assertIn('base_stop_unconfirmed',payload['error'])
         self.assertEqual(ident,self.gate.owner)
-        self.assertTrue(self.drive.dispatch('stop_move',{})['terminal_confirmed'])
+        session, seq = self.drive._session, self.drive._write_seq
+        receipt = self.drive.dispatch('stop_move',{})
+        self.assertTrue(receipt['terminal_confirmed'])
+        self.assertEqual((ident, session, seq, 'confirmed_stop', False),
+                         tuple(receipt.get(key) for key in
+                               ('action_id', 'servo_id', 'write_seq', 'stop_basis', 'not_driver_owned')))
         self.assertEqual(1,self.writes.count('Stop'))
         self.assertIsNone(self.gate.owner)
+
+    def test_repeated_stop_preserves_no_write_receipt_and_checks_status_again(self):
+        with patch('cards.threading.Thread'):
+            move = self.drive.dispatch('move', self.args)
+        self.assertEqual('moving', move['state'], move)
+        first = self.drive.dispatch('stop_move', {})
+        self.assertTrue(first['terminal_confirmed'])
+        self.assertEqual('no_write', first['stop_basis'])
+        first['measured']['vx'] = 1.  # A caller cannot mutate the recorded receipt.
+        self.calls.clear()
+        again = self.drive.dispatch('stop_move', {})
+        self.assertEqual(['chassis.status'], [method for method, _ in self.calls])
+        for key in ('action_id', 'stop_basis', 'servo_id', 'write_seq', 'not_driver_owned'):
+            self.assertEqual(first[key], again.get(key), key)
+        self.assertEqual(0., again['measured']['vx'])
+        self.assertTrue(again['terminal_confirmed'])
+        self.assertFalse(self.writes)
 
 
 class FactoryIdleTests(_ReaderFixture):

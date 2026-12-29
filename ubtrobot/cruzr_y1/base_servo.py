@@ -87,6 +87,10 @@ def descriptor(config, drive):
 
 
 class BaseServoPlugin:
+    # Already boots idle and guards resume. A stop must reach the servo
+    # while admission is pending, before start has returned "ready".
+    owns_canvas_lifecycle = True
+
     def __init__(self, config, drive_config, namespace, ros2, worker, gate, *, live_enabled=True):
         self.worker,self.gate,self.ros2,self.namespace=worker,gate,ros2,namespace
         # Control paths must not inherit the general 50-second camera/skill
@@ -449,6 +453,7 @@ class BaseServoPlugin:
             except Exception as exc:
                 raise _BrakeFailed(str(exc)) from exc
         elif command and self.io_lock.acquire(blocking=False):
+            drive_error = None
             try:
                 with self.lock:
                     values, deadline, sink = command
@@ -503,16 +508,28 @@ class BaseServoPlugin:
                     self.accepted += 1
                     self._session_wrote = True
                     self.measured = reply.get('measured')
+            except Exception as exc:
+                drive_error = exc
+                if isinstance(exc, ReaderSessionLost):
+                    # Latch the lost session before a waiting stop gets the I/O lane.
+                    with self.lock:
+                        self._lost_reader(exc)
+                raise
             finally:
                 try:
                     with self.lock:
-                        brake = self.zero_during_drive or self.event.is_set()
+                        brake = (self.zero_during_drive or self.event.is_set()) and not self._reader_error
                         self.zero_during_drive = False
                         self.inflight = None
                     # Zero can arrive while a drive is already in the firmware.
                     # Finish the first brake here, before releasing the lane.
                     if brake:
-                        self._brake_while_owned()
+                        try:
+                            self._brake_while_owned()
+                        except _BrakeFailed as exc:
+                            if drive_error is not None:
+                                raise _BrakeFailed(f'{drive_error}; brake: {exc}') from exc
+                            raise
                 finally:
                     self.io_lock.release()
 

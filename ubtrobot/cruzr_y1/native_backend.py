@@ -7,7 +7,7 @@ import os
 import threading
 import time
 from factory_ros import CAMERAS, FactorySensors
-from firmware_rpc import FirmwareRpc, rpc_options
+from firmware_rpc import DriveAborted, FirmwareRpc, rpc_options
 from native_skills import NativeSkills
 from joint_contract import LIFT_NATIVE_ID, lift_limits, lift_identity
 from spatial_backend import SpatialBackend,MapTags
@@ -15,10 +15,6 @@ from telemetry import ReaderSessionLost, header_stamp_ns, odom_motion, source_ti
 
 CHASSIS = 'rosa.hardware.grpc.Chassis'
 CAMERA = 'rosa.hardware.grpc.CameraService'
-
-
-class _DriveAborted(RuntimeError):
-    """A servo frame lost its lease or was cancelled before transmission."""
 
 
 class _DriveTimeout(TimeoutError):
@@ -196,7 +192,7 @@ class NativeBackend:
                 timing = _DriveTiming() if method=='chassis.drive' and 'servo_id' in params else None
                 try:
                     result = self._chassis_write(method, params, timing)
-                except _DriveAborted as exc:
+                except DriveAborted as exc:
                     result = {'accepted':False, str(exc):True}
                 except Exception as exc:
                     if timing and timing.deadline is not None:
@@ -422,10 +418,10 @@ class NativeBackend:
             def budget():
                 with self._cancel_lock:
                     if seq <= self._cancel_through:
-                        raise _DriveAborted('cancelled')
+                        raise DriveAborted('cancelled')
                 left = min(expiry-time.time()*1000, deadline-time.monotonic()*1000)
                 if left < 20:
-                    raise _DriveAborted('expired')
+                    raise DriveAborted('expired')
                 return left/1000
 
             budget()
@@ -459,7 +455,7 @@ class NativeBackend:
         try:
             self.rpc.call('navigation', CHASSIS, 'Drive', {'velocity': dict(zip(
                 ('linear_x', 'linear_y', 'angular_z'), values)), 'watchdog_timeout': watchdog*1_000_000}, **options)
-        except _DriveAborted:
+        except DriveAborted:
             # Only the pre-send deadline check can prove nothing was sent.
             self._drive_active = active_before
             self._servo_stop_basis = basis_before

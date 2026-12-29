@@ -13,14 +13,11 @@ logsafe.install()
 from common.vendor_runtime import run_driver, load_config
 from reader_process import ReaderProcess
 from device import build_plugins
-from base_servo import BaseServoPlugin
 from canvas_lifecycle import CanvasCard
 
 
 def canvas_plugins(config, namespace, ros2):
-    # The servo already boots idle and guards resume itself. Its stop must
-    # reach an in-progress admission, before start has returned "ready".
-    return [card if isinstance(card, BaseServoPlugin) else CanvasCard(card)
+    return [card if getattr(card, 'owns_canvas_lifecycle', False) is True else CanvasCard(card)
             for card in build_plugins(config, namespace, ros2)]
 
 

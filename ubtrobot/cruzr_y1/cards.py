@@ -1,4 +1,5 @@
 """Cross-driver card contracts and documented ROSA behavior adapters."""
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -199,7 +200,8 @@ class BaseDrivePlugin:
         self._reader_error = None
         self._pending = self._session = self._inflight = None
         self._write_seq = 0
-        self._brake_failed = self._braked = self._session_wrote = False
+        self._stop_receipt = None
+        self._brake_failed = self._session_wrote = False
         self._io_lock = threading.Lock()
         self._max_linear = float(config.get("max_linear_speed_mps", 0.8))
         self._max_angular = float(config.get("max_angular_speed_rad_s", 1.0))
@@ -250,6 +252,7 @@ class BaseDrivePlugin:
         with self._io_lock:
             if self.gate.owner == ident:
                 self._session = None
+                self._stop_receipt = None
             self.gate.release(ident)
 
     def _verify_servo_stop(self):
@@ -291,10 +294,10 @@ class BaseDrivePlugin:
                 return result, self._worker.call('chassis.status').get('moving') is False
             if self._brake_failed:
                 raise WorkerError('base_stop_requires_explicit_retry')
-            if self._braked:
+            if self._stop_receipt is not None:
                 # The receipt avoids duplicate brake writes only. It cannot
                 # establish that the base is stationary at this later instant.
-                return {'accepted':True},self._verify_servo_stop()
+                return deepcopy(self._stop_receipt), self._verify_servo_stop()
             self._write_seq += 1
             try:
                 result = self._worker.call('chassis.stop',if_driver_owned=True,
@@ -304,7 +307,7 @@ class BaseDrivePlugin:
             except Exception:
                 self._brake_failed = True
                 raise
-            self._braked = True
+            self._stop_receipt = deepcopy(result)
             return result,self._verify_servo_stop()
         except ReaderSessionLost as exc:
             self._reader_error = str(exc)
@@ -322,7 +325,7 @@ class BaseDrivePlugin:
                 params = dict(watchdog_ms=self._watchdog_ms,
                               expires_wall_ms=int(time.time()*1000)+self._watchdog_ms)
                 if self._session is not None:
-                    if self._braked or self._brake_failed:
+                    if self._stop_receipt is not None or self._brake_failed:
                         raise WorkerError('base_drive_after_stop')
                     self._write_seq += 1
                     self._inflight = (self._session,self._write_seq)
@@ -452,7 +455,8 @@ class BaseDrivePlugin:
                 if cancelled.is_set() or self.gate.owner != ident:
                     raise RuntimeError('base_move_cancelled_or_ownership_lost')
                 self._session,self._write_seq = session,0
-                self._brake_failed = self._braked = self._session_wrote = False
+                self._stop_receipt = None
+                self._brake_failed = self._session_wrote = False
                 self._active = self._pending
                 self._pending = None
                 threading.Thread(target=self._relative if relative else self._move,

@@ -10,6 +10,10 @@ from pathlib import Path
 import threading
 
 
+class DriveAborted(RuntimeError):
+    """A servo frame lost its lease or was cancelled before transmission."""
+
+
 class FirmwareError(RuntimeError):
     """The native firmware answered with an error field.
 
@@ -88,6 +92,10 @@ class FirmwareRpc:
             timeout = min(timeout,budget())
             if method == 'Drive':
                 request.watchdog_timeout = min(request.watchdog_timeout,int(timeout*1000)*1_000_000)
+                # The final RPC timeout may be shorter than the shared lease.
+                # Never round up a short lease or send a subminimum watchdog.
+                if request.watchdog_timeout < 20_000_000:
+                    raise DriveAborted('expired')
         value = invoke(request, timeout=timeout)
         if descriptor.server_streaming:
             stream = value

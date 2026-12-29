@@ -141,6 +141,16 @@ class CanvasTests(unittest.TestCase):
     def test_bundle_shutdown_cancels_pending_admission(self):
         self._stop_during_admission(True)
 
+    def test_canvas_lifecycle_requires_explicit_opt_in(self):
+        from canvas_lifecycle import CanvasCard
+        from main import canvas_plugins
+        managed = SimpleNamespace(owns_canvas_lifecycle=True)
+        other = SimpleNamespace(owns_canvas_lifecycle='true')
+        with patch('main.build_plugins', return_value=[managed, other]):
+            direct, wrapped = canvas_plugins({}, 'test', self.ros)
+        self.assertIs(managed, direct)
+        self.assertIsInstance(wrapped, CanvasCard)
+
     def test_shutdown_releases_base_before_camera_teardown(self):
         from main import canvas_plugins
         cfg = {'plugins': {name: {'enabled': True} for name in
@@ -515,6 +525,25 @@ class CanvasTests(unittest.TestCase):
     def test_zero_during_drive_does_not_retry_failed_first_brake(self):
         self._zero_during_drive(accepted=True,brake_failed=True)
 
+    def test_stop_during_failed_drive_preserves_both_failures(self):
+        callback = self.activate(dry_run=False, confirm_motion=True)
+        def fail(method, **params):
+            if method == 'chassis.drive':
+                self.card.event.set()
+                raise TimeoutError('drive_outcome_unknown')
+            raise TimeoutError('brake_unconfirmed')
+        self.worker.call.side_effect = fail
+        callback(command(1))
+        with patch.object(self.card.event, 'wait', side_effect=[False, True]):
+            self.card._run()
+        info = self.card.dispatch('info', {})
+        self.assertIn('drive_outcome_unknown', info['error'])
+        self.assertIn('brake_unconfirmed', info['error'])
+        self.assertFalse(info['stop_confirmed'])
+        self.assertEqual('cruzr_servo', info['owner'])
+        self.assertEqual(['chassis.servo_admit', 'chassis.drive', 'chassis.stop'],
+                         [call.args[0] for call in self.worker.call.call_args_list])
+
     def test_axis_cancellation_does_not_add_steps_or_replay_translation(self):
         callback = self.activate()
         for seq in range(3):
@@ -800,6 +829,27 @@ class ReaderTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'budget_exhausted'):
                 rpc.discover('example',budget=out_of_time)
             invoke.assert_not_called()
+
+    def test_wire_watchdog_refuses_subminimum_instead_of_extending_lease(self):
+        from firmware_rpc import FirmwareRpc
+        from native_backend import CHASSIS
+        with patch('grpc.insecure_channel') as open_channel:
+            rpc = FirmwareRpc()
+            self.addCleanup(rpc.close)
+            invoke = open_channel.return_value.unary_unary.return_value
+            drive = rpc.pool.FindServiceByName(CHASSIS).methods_by_name['Drive']
+            invoke.return_value = rpc.factory.GetMessageClass(drive.output_type)()
+            request = {'velocity': {'linear_x': .05}, 'watchdog_timeout': 100_000_000}
+            for timeout, remaining in ((.020, .1), (.1, .020), (.1, .020999)):
+                rpc.call('navigation', CHASSIS, 'Drive', request, timeout=timeout, budget=lambda: remaining)
+                self.assertEqual(20_000_000, invoke.call_args.args[0].watchdog_timeout)
+                self.assertEqual(min(timeout, remaining), invoke.call_args.kwargs['timeout'])
+            invoke.reset_mock()
+            for timeout, remaining in ((.019999, .1), (.1, .019999)):
+                with self.subTest(timeout=timeout, remaining=remaining):
+                    with self.assertRaisesRegex(RuntimeError, 'expired'):
+                        rpc.call('navigation', CHASSIS, 'Drive', request, timeout=timeout, budget=lambda: remaining)
+                    invoke.assert_not_called()
 
     def test_spatial_checks_use_the_same_remaining_lease(self):
         from spatial_backend import SpatialBackend

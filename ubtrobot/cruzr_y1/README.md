@@ -23,10 +23,10 @@
 - `move(vx,vy,vyaw,duration)`：本体 X/Y 速度 m/s，逆时针角速度 **deg/s**；未填写速度为0。duration 为0.1–10秒，或-1持续至stop_move。无避障。
 - `move_relative(x,y,yaw,speed)`：相对机身位移，米；yaw为度，范围[-180,180]，合位移≤5m。speed为low/medium/high，对应限速30%/60%/100%。按有效odom闭环，到位阈值2cm/1°、稳定0.5秒，停车反馈后ACP完成；停滞8秒或总计120秒报错并请求停车。
 - `stop_move()`取消本卡运动，不制动其他卡片导航。生命周期stop也走本卡取消。info读取状态与限速。
-- **接管正在实控的 Navi 伺服**　操作员先检查场地和急停，核对本次动作目标和单位。通过已授权的工具调用入口提交 `base_drive.move` 或 `move_relative`，在同一请求的 `arguments` 中显式传布尔值 `confirm_motion=true` 和 `takeover_servo=true`。后者不写入配置、不从上次操作继承、不加入模型动作参数。缺确认或参数不合法时不会接管。未占用时沿用原来的运动确认要求。
+- **接管正在实控的 Navi 伺服**　操作员先检查场地和急停，核对本次动作目标和单位。画布动作面板不提供接管开关。经授权后，通过 Core 的 `POST /api/mcp/{mcp_id}/call` 调用 `base_drive`，在同一请求的 `arguments` 中指定 `action=move` 或 `action=move_relative`，并显式传布尔值 `confirm_motion=true` 和 `takeover_servo=true`。后者不写入配置、不从上次操作继承、不加入模型动作参数。缺确认或参数不合法时不会接管。未占用时沿用原来的运动确认要求。
 - 交接先暂停伺服并退订，核对会话、写入序号和停车依据。若 reader 确认本次会话从未向原厂发送 Drive，包括首帧在发出前撤销，即使写序已前进也标记 `no_write`，不制动其他控制方。若 Drive 已发出或结果不明，须取得原厂 Stop 回执、停车后新的三轴静止采样和静止状态，才能标记 `confirmed_stop`。在 `base_servo.info` 中查看 `stop_basis`，单独的 `not_driver_owned` 不能证明已停车。
 - 两种情况都要复查原厂空闲、底盘模式、急停、电量和本次交接开始后新收到的三轴零速反馈，核实新会话后再转移控制权。相对移动在交接后读取起始位姿。确认 `moving` 回执和同一 `action_id` 的完成通知，检查伺服仍为 `paused`。结束后不会自动恢复，实控恢复须重新确认。
-- 交接中用 `stop_move` 取消待执行动作。返回 `terminal_confirmed=false` 时需核实状态。只有原 reader 会话仍在时，才可在现场确认后由操作员显式调用 `base_servo.stop` 核实或重试，已经交权的移动卡用 `base_drive.stop_move`。此前的停车回执只能避免重复制动，重新确认时还会核对同一会话、停车序号、当前状态和有效的三轴静止反馈。
+- 交接中用 `stop_move` 取消待执行动作。返回 `terminal_confirmed=false` 时需核实状态。只有原 reader 会话仍在时，才可在现场确认后由操作员显式调用 `base_servo.stop` 核实或重试，已经交权的移动卡用 `base_drive.stop_move`。已有有效停车回执时，移动卡复核同一会话、停车序号、当前状态和有效的三轴静止反馈，成功后返回原回执的 `servo_id`、`write_seq` 和 `stop_basis`。这次复核不重复发出制动指令。
 - **出现 `base_servo_reader_session_lost` 时立即按现场安全流程停车，核实底盘停稳和实际控制方。** 原 reader 已失去会话记录，即使新 reader 返回健康、零速，也不能证明原动作已停止。旧会话保留占用，重复点击停车无法恢复。禁止续动或用重启代替停车。请保留 `servo_id`、`reader_started_ns` 和动作编号，待现场确认安全、明确授权后由维护人员恢复驱动，重新核对反馈、控制权和本次动作授权。没有自动解锁、无条件制动或自动续动。
 - 普通移动沿用原有停车等待，原厂状态尚未确认静止时每 50 毫秒复查，等待窗口为 5 秒。接管会话的 Stop 回执本身须有新鲜三轴静止反馈，此后的复核一旦出现重新运动、缺轴或回执不匹配，立即报错并保留控制权，不能依靠后续一次零速自动放行。交接失败后若报 `base_servo_paused_with_owner`，须先核对现场并按提示调用 `base_servo.stop`。
 - 默认平移**合速度≤0.8m/s**、旋转≤1rad/s（约57.2958°/s）。硬件RPC、配置项 `max_angular_speed_rad_s`、base_servo及odom仍为SI弧度制，MCP角速度只转换一次。
@@ -56,7 +56,7 @@
 
 控制线程按指令剩余有效期和 100 毫秒上限取较小值，传入单调时钟截止时间。reader 独立检查墙钟截止时间。相比原先命中空闲缓存的一帧，正常发送多出工作流服务发现、工作流状态、导航状态三次原厂请求。它们与当帧底盘状态、急停、电量读取及 Drive 共用剩余预算。每次请求前重算余量，低于 20 毫秒不再发起后续请求。不缓存急停、电量和底盘状态。硬件看门狗保留现场更短配置，并受实际发出时的指令余量约束。查询与发出命令之间仍可能发生原厂状态变化，已发送的请求仍按停车流程核实。
 
-**部署风险与排查**　100 毫秒是软件预算上限，包含传到 reader 时已经消耗的时间。即使初始有完整的 100 毫秒，前置检查若超过 80 毫秒也不足以发起 Drive。真实原厂延时尚未测量，不能确认可维持默认 10 Hz。若原厂检查持续过慢，首帧就可能被拒，伺服进入暂停并记录错误。不得为了恢复刷新率放宽时限、跳过检查或重复下发移动。
+**部署风险与排查**　100 毫秒是软件预算上限，包含传到 reader 时已经消耗的时间。即使初始有完整的 100 毫秒，前置检查若超过 80 毫秒也不足以发起 Drive。真实原厂延时尚未测量，不能确认可维持默认 10 Hz。任一帧出现 `drive_expired` 都会让伺服进入暂停并记录错误。按第 6 步核实停车、排除超时原因后，操作员须先 `stop`，再经当次授权重新 `start`。不得为了恢复刷新率放宽时限、跳过检查或重复下发移动。
 
 1. 先查看 `base_servo.info` 的 `error`、`paused`、`stop_confirmed` 和 `last_drive`。按 `seq` 对照输入帧，`write_seq` 区分同帧的写入尝试。若 `last_drive.timing.stage=driver`，说明驱动侧余量已不足，该次没有请求 reader。接管后的 `move` 或 `move_relative` 查看同一 `action_id` 终态的 `drive_timing`。只返回本次最近一次调用的诊断，不保留历史帧。
 2. reader 用毫秒报告开始检查时的 `initial_ms`、检查至返回或失败的 `elapsed_ms`、此刻剩余的 `remaining_ms` 以及各阶段 `stages_ms`。阶段顺序为 `entry`（初始余量）、`workflow`（服务发现和原厂工作流）、`navigation`（原厂导航）、`chassis`（底盘状态）、`estop`（急停）、`battery`（电量）、`odometry`（里程计）、`drive`（发送前检查与调用）。耗时含本地处理。reader 开始前的排队和传输会减少 `initial_ms`，不计入 `elapsed_ms`。
