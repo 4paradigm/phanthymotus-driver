@@ -186,6 +186,9 @@ class FakeRos:
         self.executor_robot = FakeExecutor()
         self.executor_core = FakeExecutor()
 
+    def run_on_executor(self, label, fn, timeout=2.0):
+        return fn()
+
 
 def install_ros_stubs():
     rclpy_node = types.ModuleType("rclpy.node")
@@ -2590,6 +2593,16 @@ class DevicePluginContractTests(unittest.TestCase):
         motor._client = types.SimpleNamespace(service_is_ready=lambda: False)
         unavailable = motor.dispatch("start", {})
         self.assertEqual("error", unavailable["state"])
+
+    def test_tts_and_speaker_declare_the_same_mouth_resource(self):
+        # A driver that declares only one of its audio outputs leaves the other
+        # "undeclared", which conflicts with everything, base included.
+        for plugin in (
+            self.device.TtsPlugin(CONFIG, "robot", self.ros),
+            self.device.SpeakerPlugin(CONFIG, "robot", self.ros),
+        ):
+            schema = plugin.get_tool()["inputSchema"]
+            self.assertEqual("mouth", schema["x-resource"], plugin.get_tool()["name"])
 
     def test_mic_uses_pulseaudio_capture_and_publishes_pcm_chunks(self):
         plugin = self.device.MicPlugin(CONFIG, "robot", self.ros)

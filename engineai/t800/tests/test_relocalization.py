@@ -179,8 +179,8 @@ class SpatialTests(unittest.TestCase):
 
         stream = threading.Thread(target=stationary_odometry)
 
-        def emit(*args):
-            sub = subscribe(*args)
+        def emit(*args, **kwargs):
+            sub = subscribe(*args, **kwargs)
             self.odom(10.1)
             for stamp, frame in [(9., "odom"), (10.03, "other"), (10.05, "odom"),
                                  (10.05, "odom"), (10.1, "odom")]:
@@ -247,8 +247,8 @@ class SpatialTests(unittest.TestCase):
     def test_cancel_during_capture_prevents_late_install(self):
         subscribed = threading.Event()
         subscribe = self.s._node.create_subscription
-        def capture(*args):
-            sub = subscribe(*args)
+        def capture(*args, **kwargs):
+            sub = subscribe(*args, **kwargs)
             subscribed.set()
             return sub
         notify = NotifyRecorder()
@@ -329,7 +329,7 @@ class SpatialTests(unittest.TestCase):
         expected = device.ControlledSpatialPlugin._dedupe_frame_voxels(
             self.scan, self.s._voxel_size
         )[0]
-        np.testing.assert_allclose(self.s._global_points, expected, atol=1e-6)
+        np.testing.assert_allclose(np.concatenate(self.s._point_chunks), expected, atol=1e-6)
         self.action("cancel_mapping", {})
         self.assertIn("error", self.action("relocalize", {}))
 
@@ -340,7 +340,7 @@ class SpatialTests(unittest.TestCase):
         view = make_plugin(cfg, "robot", self.ros, client=self.s)
         self.addCleanup(view.stop)
         events = []
-        def route(label, fn, timeout):
+        def route(label, fn, timeout=2.0):
             events.append(label)
             return fn()
         self.ros.run_on_executor = route

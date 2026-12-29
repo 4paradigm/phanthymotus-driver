@@ -320,12 +320,11 @@ PulseAudio——这是官方「aplay 播放 + pactl 音量」模型成立的前�
 压低读前缓冲；部署侧设置 `PULSE_LATENCY_MSEC=40` 控制 PulseAudio
 tsched 延迟上限（见 `deploy/service.yml`）。
 
-### Nav2 规划的范围
+### 导航不使用 Nav2
 
-当前 PR 保留 T800 自身的里程计闭环导航。Nav2 planner、global costmap、地图转换
-和 `NavigateToPose` 传输没有在 T800 driver 中启动或接线，因此不作为本 PR 的运行时
-能力。需要 Nav2 全局规划和避障时，应单独提供部署、坐标变换、唯一速度控制器和联合
-验收，再另建集成 PR。
+T800 driver 的导航是自身的里程计闭环航点跟踪，没有启动或接入 Nav2 planner、
+global costmap 和 `NavigateToPose`，因此**没有全局规划，也没有避障**。需要这两项时，
+Nav2 的部署、坐标变换和唯一速度控制器要作为单独的集成来做并单独验收。
 
 ### controlled_spatial 建图、全局重定位与导航
 
@@ -409,8 +408,9 @@ XYZ PCD，最多 500 万点，单轴平面跨度不超过 150 m。
 
 #### 任务调度与权限
 
-`controlled_spatial` 和 `loco` 都占用 `base`，`speaker` 声明 `mouth`，让 Core
-能独立调度扬声器。此声明不涵盖单独的 `tts` 卡。重定位和两种导航共用
+`controlled_spatial` 和 `loco` 都占用 `base`，`speaker` 和 `tts` 都声明 `mouth`，
+让 Core 在底盘动作执行期间仍能独立调度播报。两张卡必须一起声明：只声明一张时，
+未声明的那张按「与一切冲突」处理，仍会被长导航阻塞。重定位和两种导航共用
 `x-completion` 超时（两个预算中较长者加 15 s，默认 195 s）。
 `get_pose`、`list_tags`、`mapping_status`、`list_maps` 保留 actuator 权限，
 在 Core 等待底盘动作完成时这些查询也可能排队。请使用 ACP 结果驱动下游，

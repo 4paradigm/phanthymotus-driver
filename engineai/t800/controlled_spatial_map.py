@@ -23,7 +23,7 @@ from std_msgs.msg import UInt8MultiArray
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import PointCloud2
 
-from device import _MappingDB, _BEST_EFFORT, _run_on_ros_executor
+from device import _MappingDB, _BEST_EFFORT
 from relocalization import read_pcd
 
 
@@ -164,7 +164,7 @@ class ControlledSpatialMapNode:
 
         for domain, destroy in (("core", destroy_publisher), ("robot", destroy_subscriber)):
             try:
-                _run_on_ros_executor(self._ros2, domain, destroy)
+                self._ros2.run_on_executor(domain, destroy)
             except Exception as exc:
                 print(f"[ControlledSpatialMapNode] {domain} teardown failed: {exc}", flush=True)
 

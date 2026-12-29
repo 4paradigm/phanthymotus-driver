@@ -121,18 +121,9 @@ class DualDomainROS2:
 
     @staticmethod
     def _is_invalid_handle(exc: BaseException) -> bool:
-        try:
-            from rclpy._rclpy_pybind11 import InvalidHandle
-        except ImportError:
-            pass  # Older rclpy builds and offline tests may lack the binding.
-        else:
-            return isinstance(exc, InvalidHandle)
-        message = str(exc)
-        return (
-            type(exc).__name__ == "InvalidHandle"
-            or "Destroyable" in message
-            or "destruction was requested" in message
-        )
+        from rclpy._rclpy_pybind11 import InvalidHandle
+
+        return isinstance(exc, InvalidHandle)
 
     def _drain_tasks(self, label: str) -> None:
         while True:
@@ -186,23 +177,17 @@ class DualDomainROS2:
             except Exception:
                 pass
         if not task["done"].wait(timeout=timeout):
-            should_run = False
+            # Never fall back to running fn here: destroying an entity off the
+            # spin thread is exactly the race this hand-off exists to prevent.
+            # The task stays queued; the spin loop (or its exit path) runs it.
             with self._task_lock:
-                if not task["claimed"]:
-                    task["claimed"] = True
-                    should_run = True
-            if not should_run:
-                print(
-                    f"[ros2] {label} executor already claimed task, "
-                    f"completion unconfirmed after {timeout}s",
-                    flush=True,
-                )
-                return None
+                claimed = task["claimed"]
+            state = "still running" if claimed else "left queued"
             print(
-                f"[ros2] {label} executor task timed out after {timeout}s; running inline",
+                f"[ros2] {label} executor task {state} after {timeout}s",
                 flush=True,
             )
-            return fn()
+            return None
         if task["error"] is not None:
             raise task["error"]
         return task["result"]

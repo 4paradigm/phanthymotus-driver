@@ -82,13 +82,17 @@ def _make_rclpy_module():
 
 
 class DualDomainROS2RecoveryTests(unittest.TestCase):
-    def test_native_invalid_handle_type_takes_priority_over_message(self):
+    def setUp(self):
         binding = types.ModuleType("rclpy._rclpy_pybind11")
         binding.InvalidHandle = InvalidHandle
-        with patch.dict(sys.modules, {binding.__name__: binding}):
-            check = t800_main.DualDomainROS2._is_invalid_handle
-            self.assertTrue(check(InvalidHandle("message changed")))
-            self.assertFalse(check(RuntimeError("unexpected Destroyable error")))
+        modules = patch.dict(sys.modules, {binding.__name__: binding})
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    def test_invalid_handle_is_recognised_by_type_not_message(self):
+        check = t800_main.DualDomainROS2._is_invalid_handle
+        self.assertTrue(check(InvalidHandle("message changed")))
+        self.assertFalse(check(RuntimeError("unexpected Destroyable error")))
 
     def test_robot_executor_recovers_from_invalid_handle_and_keeps_spinning(self):
         raised = False
@@ -196,14 +200,14 @@ class DualDomainROS2RecoveryTests(unittest.TestCase):
         try:
             with patch("builtins.print") as log:
                 ros2.run_on_executor("robot", slow_task, timeout=.25)
-                self.assertIn("completion unconfirmed", str(log.call_args_list))
+                self.assertIn("still running", str(log.call_args_list))
             self.assertEqual(calls, [ros2._threads_by_label["robot"]])
         finally:
             release.set()
             with patch.dict(sys.modules, {"rclpy": _make_rclpy_module()}):
                 ros2.shutdown()
 
-    def test_run_on_executor_timeout_executes_fn_at_most_once(self):
+    def test_run_on_executor_timeout_leaves_fn_to_the_spin_thread(self):
         entered = threading.Event()
         release = threading.Event()
 
@@ -217,17 +221,22 @@ class DualDomainROS2RecoveryTests(unittest.TestCase):
         try:
             self.assertTrue(entered.wait(timeout=2.0))
             calls = []
-            # Not yet claimed by spin thread -> runs inline once on timeout.
-            result = ros2.run_on_executor(
-                "robot",
-                lambda: calls.append(threading.current_thread()) or "inline",
-                timeout=0.05,
-            )
-            self.assertEqual(result, "inline")
-            self.assertEqual(len(calls), 1)
+            # Not yet claimed: the caller gives up waiting but must not run
+            # the teardown itself. The spin thread runs it exactly once.
+            with patch("builtins.print") as log:
+                result = ros2.run_on_executor(
+                    "robot",
+                    lambda: calls.append(threading.current_thread()),
+                    timeout=0.05,
+                )
+            self.assertIsNone(result)
+            self.assertIn("left queued", str(log.call_args_list))
+            self.assertEqual(calls, [])
             release.set()
-            time.sleep(0.1)
-            self.assertEqual(len(calls), 1)
+            deadline = time.monotonic() + 2.0
+            while not calls and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(calls, [ros2._threads_by_label["robot"]])
         finally:
             release.set()
             with patch.dict(sys.modules, {"rclpy": _make_rclpy_module()}):

@@ -598,11 +598,9 @@ class StatePlugin:
             MotorDebug,
             PowerInfo,
         )
-        from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 
         # Like G1's independent feedback readers, serialize each stream only
-        # with itself. Shared default callback groups let high-rate streams
-        # starve lower-rate topics on MultiThreadedExecutor.
+        # with itself (see _create_isolated_subscription).
         self._running = True
         for msg_type, topic_key, callback in (
             (JointState, "joint_state", self._on_joints),
@@ -615,12 +613,8 @@ class StatePlugin:
             (PowerInfo, "power", self._on_power),
             (MotionState, "motion_state", self._on_motion),
         ):
-            self._sub_node.create_subscription(
-                msg_type,
-                self._topics[topic_key],
-                callback,
-                _BEST_EFFORT,
-                callback_group=MutuallyExclusiveCallbackGroup(),
+            _create_isolated_subscription(
+                self._sub_node, msg_type, self._topics[topic_key], callback, _BEST_EFFORT
             )
         self._timer = self._pub_node.create_timer(0.05, self._publish_tick)
 
@@ -5555,7 +5549,10 @@ class TtsPlugin:
                 "text": {"type": "string"}, "language": {"type": "string"},
                 "speaker": {"type": "string"}, "rate": {"type": "integer", "minimum": 50, "maximum": 300}},
                 "required": ["text"],
-                "x-hooks": {"on_notify": {}}},
+                "x-hooks": {"on_notify": {}},
+                # Same output as speaker. Declaring only one of the two leaves
+                # tts "undeclared", which conflicts with every resource.
+                "x-resource": "mouth"},
         }
 
     def start(self) -> None:
@@ -6031,28 +6028,19 @@ class MicPlugin:
         return {"error": f"unknown mic action: {action}"}
 
 
-def _run_on_ros_executor(ros2, label: str, fn, timeout: float = 2.0):
-    """Run ROS entity teardown on the owning executor spin thread when available."""
-    runner = getattr(ros2, "run_on_executor", None)
-    if callable(runner):
-        return runner(label, fn, timeout=timeout)
-    return fn()
-
-
 def _create_isolated_subscription(node, msg_type, topic, callback, qos):
-    """Subscribe with an independent MutuallyExclusiveCallbackGroup when supported."""
-    try:
-        from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+    """Subscribe in a callback group of its own.
 
-        return node.create_subscription(
-            msg_type,
-            topic,
-            callback,
-            qos,
-            callback_group=MutuallyExclusiveCallbackGroup(),
-        )
-    except TypeError:
-        return node.create_subscription(msg_type, topic, callback, qos)
+    The executors are MultiThreadedExecutor; subscriptions sharing the node's
+    default group are serialized against each other, so a high-rate stream
+    starves the low-rate ones.
+    """
+    from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+
+    return node.create_subscription(
+        msg_type, topic, callback, qos,
+        callback_group=MutuallyExclusiveCallbackGroup(),
+    )
 
 
 class SpeakerPlugin:
@@ -6178,8 +6166,8 @@ class SpeakerPlugin:
         self._session += 1  # 使旧播放线程失效，防止其状态更新覆盖新会话
         sub, self._subscription = self._subscription, None
         if sub is not None:
-            _run_on_ros_executor(
-                self._ros2, "core", lambda: self._node.destroy_subscription(sub)
+            self._ros2.run_on_executor(
+                "core", lambda: self._node.destroy_subscription(sub)
             )
         while not self._queue.empty():
             try:
@@ -7271,7 +7259,7 @@ class ControlledSpatialPlugin:
                 self._ros2.executor_robot.remove_node(self._node)
                 self._node.destroy_node()
 
-            _run_on_ros_executor(self._ros2, "robot", _remove_and_destroy_node)
+            self._ros2.run_on_executor("robot", _remove_and_destroy_node)
         except Exception:
             pass
         # Shutdown may wait for persistence, motion interrupts above must not.
@@ -7535,12 +7523,6 @@ class ControlledSpatialPlugin:
             return {"error": f"failed to delete map: {exc}"}
 
     # ── Tag / map-load handlers ──────────────────────────────────────
-
-    @property
-    def _global_points(self) -> np.ndarray | None:
-        with self._lock:
-            chunks = list(self._point_chunks)
-        return np.concatenate(chunks, axis=0) if chunks else None
 
     def _reset_mapping_cloud_locked(self) -> None:
         self._point_chunks = []
@@ -7830,8 +7812,8 @@ class ControlledSpatialPlugin:
                 scans.append(points)
             return scans
         finally:
-            _run_on_ros_executor(
-                self._ros2, "robot", lambda: self._node.destroy_subscription(sub)
+            self._ros2.run_on_executor(
+                "robot", lambda: self._node.destroy_subscription(sub)
             )
 
     # ── Navigation（里程计闭环，g1 契约）─────────────────────────────
@@ -8284,8 +8266,8 @@ class ControlledSpatialPlugin:
         sub, self._cloud_sub = self._cloud_sub, None
         if sub is not None:
             try:
-                _run_on_ros_executor(
-                    self._ros2, "robot", lambda: self._node.destroy_subscription(sub)
+                self._ros2.run_on_executor(
+                    "robot", lambda: self._node.destroy_subscription(sub)
                 )
             except Exception:
                 pass
@@ -8294,8 +8276,8 @@ class ControlledSpatialPlugin:
         sub, self._odom_sub = self._odom_sub, None
         if sub is not None:
             try:
-                _run_on_ros_executor(
-                    self._ros2, "robot", lambda: self._node.destroy_subscription(sub)
+                self._ros2.run_on_executor(
+                    "robot", lambda: self._node.destroy_subscription(sub)
                 )
             except Exception:
                 pass
