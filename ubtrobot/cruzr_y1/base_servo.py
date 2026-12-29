@@ -105,6 +105,7 @@ class BaseServoPlugin:
         self.hold_pending = False
         self.brake_error = None
         self._reader_error = None
+        self._admitting = False
         self.transferring = False
         self.stop_receipt = None
         self._session_wrote = False
@@ -160,7 +161,9 @@ class BaseServoPlugin:
     def start(self):
         return {'state':'idle'}
     def stop(self):
-        return self.dispatch('stop',{})
+        # DriverBundle.stop_all must finish teardown before it stops the
+        # cameras and the shared reader. A canvas stop can report pending.
+        return self.dispatch('stop', {}, wait_for_admission=True)
 
     def _new_sink(self, resume=False):
         self.output=ZERO
@@ -688,11 +691,19 @@ class BaseServoPlugin:
             dry = self._dry_setting(args.get('dry_run', self.dry_run))
         self.measured = None
         if not dry:
-            self.gate.claim('cruzr_servo')
-            self.owner = 'cruzr_servo'
+            with self.lock:
+                if self.stopping or generation != self.generation:
+                    raise RuntimeError('base_servo_activation_cancelled')
+                self.gate.claim('cruzr_servo')
+                self.owner = 'cruzr_servo'
+                self._admitting = True
         try:
             if self.owner:
                 self._admit(args)
+                with self.lock:
+                    if self.stopping or generation != self.generation:
+                        raise RuntimeError('base_servo_activation_cancelled')
+                    self._admitting = False
             from rclpy.node import Node
             from rclpy.qos import qos_profile_sensor_data
             from std_msgs.msg import String
@@ -714,7 +725,11 @@ class BaseServoPlugin:
                 thread.start()
                 self.thread = thread
         except Exception:
-            self._halt(not resume)
+            try:
+                self._halt(not resume)
+            finally:
+                with self.lock:
+                    self._admitting = False
             raise
         return {'state':'ready','input_topic':self.topic,'dry_run':self.dry_run,
                 'control_interface':copy.deepcopy(self.raw)}
@@ -729,8 +744,8 @@ class BaseServoPlugin:
                 'accepted_drive_calls':self.accepted,'last_measured':self.measured,
                 'last_drive':self.last_drive,
                 'output':self.output,'owner':self.gate.owner,'hardware_active':self.hardware_active,
-                'last':self.last,'control_interface':self.raw,'stop_confirmed':self.stop_confirmed,
-                'stop_basis':(self.stop_receipt or {}).get('stop_basis')})
+                'last':self.last,'control_interface':self.raw,'stop_confirmed':self.stop_confirmed and not self._admitting,
+                'stop_basis':None if self._admitting else (self.stop_receipt or {}).get('stop_basis')})
 
     def cancel_write(self, servo_id, write_seq):
         """Invalidate a pending servo or explicit-move write. Still verify the brake separately."""
@@ -749,7 +764,7 @@ class BaseServoPlugin:
                 if self.inflight == (servo_id,write_seq) and self.last_drive is not None:
                     self.last_drive['cancel_error'] = 'cancel_unconfirmed: '+str(exc)
 
-    def dispatch(self, action, args):
+    def dispatch(self, action, args, *, wait_for_admission=False):
         if action in ('info', 'read'):
             return self._info()
         halt = action in ('stop','pause')
@@ -764,14 +779,24 @@ class BaseServoPlugin:
                     self.generation += 1
                 return {'state':'error','error':'base_servo_handoff_pending',
                         'terminal_confirmed':False}
+            if self._admitting and action in ('start', 'resume'):
+                return {'state':'error','error':'base_servo_admission_pending',
+                        'terminal_confirmed':False}
             if halt:
                 if action == 'stop':
                     # Only an explicit stop after a failed attempt permits retry.
                     self.brake_error = None
                 self.paused = True
                 self.event.set()
-                self.stopping += 1
                 self.generation += 1
+                if action == 'stop' and self._admitting:
+                    # No Drive or subscription exists yet. The activation
+                    # still owns the gate until its outstanding RPC unwinds.
+                    self.running = False
+                    self.error = 'base_servo_admission_cancelling'
+                    if not wait_for_admission:
+                        return {'state':'error','error':self.error,'terminal_confirmed':False}
+                self.stopping += 1
             generation = self.generation
             pending = self.inflight if halt else None
         if pending:

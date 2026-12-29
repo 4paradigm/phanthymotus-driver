@@ -97,46 +97,90 @@ class CanvasTests(unittest.TestCase):
         self.assertEqual('ready',result['state'],result)
         return self.node.create_subscription.call_args.args[2]
 
-    def _stop_during_admission(self, shutdown):
+    def _stop_during_admission(self, shutdown, *, resume=False, fail=False):
         from main import canvas_plugins
-        with patch('main.build_plugins', return_value=[self.card]):
+        closed = []
+        camera = SimpleNamespace(owns_canvas_lifecycle=True, get_tool=lambda: {'name': 'camera'},
+                                 stop=lambda: closed.append(self.card.gate.owner))
+        with patch('main.build_plugins', return_value=[camera, self.card]):
             bundle = DriverBundle(canvas_plugins({}, 'test', self.ros))
         entering, release = threading.Event(), threading.Event()
+        request = dict(action='start', dry_run=False, confirm_motion=True)
+        if resume:
+            old_callback = self.activate(dry_run=False, confirm_motion=True)
+            self.assertEqual('paused', self.card.dispatch('pause', {})['state'])
+            self.node.create_subscription.reset_mock()
+            self.worker.call.reset_mock()
+            request = dict(action='resume', confirm_motion=True)
 
         def delayed(method, **args):
             if method == 'chassis.servo_admit':
                 entering.set()
                 if not release.wait(4):
                     raise RuntimeError('admission test timed out')
+                if fail:
+                    raise TimeoutError('admission_failed')
             return accepted_motion(method, **args)
 
         self.worker.call.side_effect = delayed
         self.addCleanup(self.card.stop)
         with ThreadPoolExecutor(2) as pool:
-            launch = pool.submit(bundle.dispatch, 'base_servo',
-                                 dict(action='start', dry_run=False, confirm_motion=True))
+            launch = pool.submit(bundle.dispatch, 'base_servo', request)
             try:
                 self.assertTrue(entering.wait(2))
-                stop = (pool.submit(bundle.stop_all) if shutdown else
-                        pool.submit(bundle.dispatch, 'base_servo', dict(action='stop')))
-                deadline = time.monotonic() + 2
-                while not self.card.stopping and not stop.done() and time.monotonic() < deadline:
-                    time.sleep(.001)
+                if shutdown:
+                    stop = pool.submit(bundle.stop_all)
+                    self.assertTrue(self.card.event.wait(1))
+                    self.assertFalse(stop.done())
+                    self.assertFalse(closed)
+                else:
+                    for _ in range(2):
+                        stop = pool.submit(bundle.dispatch, 'base_servo', dict(action='stop'))
+                        receipt = stop.result(timeout=.5)  # Cannot wait for release below.
+                        self.assertEqual('error', receipt['state'])
+                        self.assertFalse(receipt['terminal_confirmed'])
+                        self.assertEqual('base_servo_admission_cancelling', receipt['error'])
+                    if resume:
+                        old_callback(command(1))
+                    retry = pool.submit(bundle.dispatch, 'base_servo', request).result(timeout=.5)
+                    self.assertEqual('error', retry['state'])
+                    info = self.card.dispatch('info', {})
+                    self.assertFalse(info['stop_confirmed'])
+                    self.assertFalse(info['running'])
+                self.assertFalse(launch.done())
+                self.assertEqual('cruzr_servo', self.card.gate.owner)
+                self.assertIsNone(self.card.subscription)
             finally:
                 release.set()
             result = launch.result(timeout=2)
-            receipt = stop.result(timeout=2)
-        self.assertEqual('base_servo_activation_cancelled', result.get('error'), result)
-        if not shutdown:
-            self.assertEqual('idle', receipt['state'])
+            stop.result(timeout=2)
+        expected = 'admission_failed' if fail else 'base_servo_activation_cancelled'
+        self.assertEqual(expected, result.get('error'), result)
+        self.assertFalse(result['terminal_confirmed'])
+        self.assertEqual([None] if shutdown else [], closed)
         self.node.create_subscription.assert_not_called()
         self.assertIsNone(self.card.subscription)
         self.assertFalse(self.card.running)
         self.assertFalse(self.card.gate.owner)
-        self.assertFalse(any(c.args[0] == 'chassis.drive' for c in self.worker.call.call_args_list))
+        self.assertEqual(['chassis.servo_admit'], [c.args[0] for c in self.worker.call.call_args_list])
+        if not shutdown:
+            self.assertTrue(bundle.dispatch('base_servo', {'action': 'stop'})['terminal_confirmed'])
+            self.assertEqual('error', bundle.dispatch('base_servo', dict(action='resume', confirm_motion=True))['state'])
+            self.worker.call.side_effect = accepted_motion
+            self.activate(dry_run=False, confirm_motion=True)
+            self.node.create_subscription.assert_called_once()
 
     def test_canvas_stop_cancels_pending_admission(self):
         self._stop_during_admission(False)
+
+    def test_canvas_stop_cancels_pending_resume(self):
+        self._stop_during_admission(False, resume=True)
+
+    def test_canvas_stop_preserves_late_admission_failure(self):
+        self._stop_during_admission(False, fail=True)
+
+    def test_canvas_stop_preserves_late_resume_failure(self):
+        self._stop_during_admission(False, resume=True, fail=True)
 
     def test_bundle_shutdown_cancels_pending_admission(self):
         self._stop_during_admission(True)
