@@ -113,7 +113,7 @@ class _SubprocDriver:
         self._proc = None
         self._lock = threading.Lock()
 
-    def start(self):
+    def start(self, timeout_s: float = 5.0):
         """Spawn the publisher and wait until its ROS endpoint exists."""
         if not self._enabled or not _HAS_RCLPY:
             return False
@@ -128,7 +128,7 @@ class _SubprocDriver:
             )
             self._proc.start()
             print(f"[base_drive] subproc started → pid={self._proc.pid}", flush=True)
-        if self._ready.wait(timeout=5.0):
+        if self._ready.wait(timeout=timeout_s):
             return True
         with self._lock:
             if self._proc is not None and self._proc.is_alive():
@@ -148,8 +148,13 @@ class _SubprocDriver:
         return True
 
     def stop(self):
-        if not self.start():
-            return False
+        with self._lock:
+            alive = self._proc is not None and self._proc.is_alive()
+            ready = self._ready.is_set()
+        if not (alive and ready):
+            # Bound respawn wait so stop_move / on_interrupt_motion stays responsive.
+            if not self.start(timeout_s=1.0):
+                return False
         try:
             self._cmd_q.put_nowait({"kind": "stop"})
         except Exception:

@@ -34,8 +34,8 @@ plugins:
     loop_hz: 10.0                # matches plugins.base_drive.publish_rate_hz (verified 10 Hz direct stream)
     stop_confirm_timeout_s: 2.5  # estimated stop-confirmation wait budget
     handoff_timeout_s: 4.0       # estimated worker shutdown handoff budget
-    stop_speed_m_s: 0.03         # estimated stillness threshold (m/s), matches G1
-    stop_yaw_rate_rad_s: 0.05    # estimated stillness threshold (rad/s), matches G1
+    stop_speed_m_s: 0.03         # stricter than G1/Bunker 0.05; verified on Q5 #010 (odom 0.000 m/s at rest across 6 moves)
+    stop_yaw_rate_rad_s: 0.05    # matches G1/Bunker 0.05 rad/s; verified 0.000 rad/s at rest on Q5 #010
     settle_s: 0.5                # verified on Q5 #010 (6 real moves settled cleanly)
     stall_s: 10.0                # estimated per-phase non-progress abort window
     max_motion_s: 120.0

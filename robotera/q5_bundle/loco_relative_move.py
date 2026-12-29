@@ -121,7 +121,6 @@ class MotionTrace:
 
 class Plugin:
     PREFIX = CARD
-    STOP_PRIORITY = 10
 
     def __init__(
         self,
@@ -208,16 +207,7 @@ class Plugin:
         self._driver = self._router.driver
 
         self._odom_node = None
-        if _HAS_ROS2 and executor is not None:
-            try:
-                self._odom_node = Node(NODE_NAME)
-                self._odom_node.create_subscription(
-                    Odometry, ODOM_TOPIC, self.tracker.update_ros_msg, _ODOM_QOS
-                )
-                executor.add_node(self._odom_node)
-            except Exception as exc:
-                print(f"[{CARD}] ROS2 odom subscription unavailable: {exc}", flush=True)
-                self._odom_node = None
+        self._ensure_odom_subscription()
 
         self._command_lock = threading.RLock()
         self._handoff_lock = threading.RLock()
@@ -343,9 +333,31 @@ class Plugin:
             )
         return {"lifecycle_state": lifecycle_state, "q5_fsm": fsm}
 
+    def _ensure_odom_subscription(self) -> None:
+        if self._odom_node is not None or not (_HAS_ROS2 and self._executor is not None):
+            return
+        try:
+            self._odom_node = Node(NODE_NAME)
+            self._odom_node.create_subscription(
+                Odometry, ODOM_TOPIC, self.tracker.update_ros_msg, _ODOM_QOS
+            )
+            self._executor.add_node(self._odom_node)
+        except Exception as exc:
+            print(f"[{CARD}] ROS2 odom subscription unavailable: {exc}", flush=True)
+            self._odom_node = None
+
     def start(self) -> dict:
-        self._driver.start()
-        return {"state": "ready"}
+        with self._handoff_lock:
+            if not self._driver.start():
+                return {
+                    "state": "error",
+                    "safety_reason": "ros_unavailable",
+                    "error": "Q5 CycloneDDS base publisher did not become ready within 5 s",
+                }
+            with self._command_lock:
+                self.closed = False
+            self._ensure_odom_subscription()
+            return {"state": "ready"}
 
     def stop(self) -> dict:
         with self._handoff_lock:
@@ -531,9 +543,8 @@ class Plugin:
         deadline = time.monotonic() + self._stop_confirm_timeout_s
         stable_since: float | None = None
         while time.monotonic() < deadline:
-            with self._command_lock:
-                if not self._send_zero():
-                    return False
+            if not self._send_zero():
+                return False
             try:
                 pose = self.tracker.snapshot()
             except Exception:
@@ -557,19 +568,22 @@ class Plugin:
             job = self.active
             if job is not None:
                 job["cancel"].set()
-            sent = self._send_zero()
-            if job is None:
-                stopped = sent and self._confirm_stop()
+        # Send zero outside _command_lock so stop_move stays responsive even if
+        # the control worker is waiting inside _driver.move().
+        sent = self._send_zero()
+        if job is None:
+            stopped = sent and self._confirm_stop()
+            with self._command_lock:
                 self.faulted = not stopped
                 if stopped:
                     self._router.release(CARD)
-                return {
-                    "ret": 0 if stopped else None,
-                    "state": "idle" if stopped else "stop_failed",
-                    "stop_confirmed_by_feedback": stopped,
-                    "cancelled_peer": cancelled_peer,
-                    "error": None if stopped else "Stop could not be confirmed from fresh Q5 odometry",
-                }
+            return {
+                "ret": 0 if stopped else None,
+                "state": "idle" if stopped else "stop_failed",
+                "stop_confirmed_by_feedback": stopped,
+                "cancelled_peer": cancelled_peer,
+                "error": None if stopped else "Stop could not be confirmed from fresh Q5 odometry",
+            }
 
         finished = job["motion_done"].wait(self._handoff_timeout_s)
         with self._command_lock:
@@ -697,18 +711,22 @@ class Plugin:
                         error=dict(controller.error),
                         done=done,
                     )
-                    if done:
-                        self._send_zero()
-                        status = "completed"
-                        break
-                    if vx == 0.0 and wz == 0.0:
-                        ok = self._send_zero()
-                    else:
-                        ok = bool(self._driver.move(vx, wz, self._lease_s))
-                    if not ok:
-                        raise SafetyViolation(
-                            "ros_unavailable", "Failed to publish velocity to Q5 base subprocess"
-                        )
+                # Publish outside _command_lock so stop_move / on_interrupt_motion
+                # never stalls behind a slow or respawning CycloneDDS subprocess.
+                if job["cancel"].is_set():
+                    break
+                if done:
+                    self._send_zero()
+                    status = "completed"
+                    break
+                if vx == 0.0 and wz == 0.0:
+                    ok = self._send_zero()
+                else:
+                    ok = bool(self._driver.move(vx, wz, self._lease_s))
+                if not ok:
+                    raise SafetyViolation(
+                        "ros_unavailable", "Failed to publish velocity to Q5 base subprocess"
+                    )
                 job["cancel"].wait(period_s)
             if job["cancel"].is_set() and status != "completed":
                 status = "cancelled"

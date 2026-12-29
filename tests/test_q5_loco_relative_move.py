@@ -21,6 +21,7 @@ for p in (str(Q5_DIR), str(ROOT)):
         sys.path.insert(0, p)
 
 import base_drive as q5_base_drive  # noqa: E402
+from common.motion import relative as common_rel  # noqa: E402
 import loco_relative_move as q5_rel  # noqa: E402
 import q5_relative_math as qm  # noqa: E402
 
@@ -277,18 +278,20 @@ class TestQ5OdomTrackerAndMath(unittest.TestCase):
             base.update(overrides)
             return base
 
-        # Sustained tilt (>= tilt_threshold_deg for tilt_hold_s)
+        # Sustained tilt (>= tilt_threshold_deg=25 for tilt_hold_s)
+        self.assertIs(qm.MotionSafety, common_rel.MotionSafety)
+        self.assertIs(qm.SafetyViolation, common_rel.SafetyViolation)
         s_tilt = qm.MotionSafety(0.25, math.radians(25.0))
-        s_tilt.check(make_pose(0.0, roll=math.radians(22.0)), 0.0)
-        s_tilt.check(make_pose(0.10, roll=math.radians(22.0)), 0.10)
+        s_tilt.check(make_pose(0.0, roll=math.radians(27.0)), 0.0)
+        s_tilt.check(make_pose(0.10, roll=math.radians(27.0)), 0.10)
         with self.assertRaises(qm.SafetyViolation) as err:
-            s_tilt.check(make_pose(0.16, roll=math.radians(22.0)), 0.16)
+            s_tilt.check(make_pose(0.16, roll=math.radians(27.0)), 0.16)
         self.assertEqual(err.exception.reason, "tilt")
 
-        # Instantaneous severe tilt (>= tilt_stop_deg)
+        # Instantaneous severe tilt (>= tilt_stop_deg=35)
         s_severe = qm.MotionSafety(0.25, math.radians(25.0))
         with self.assertRaises(qm.SafetyViolation) as err:
-            s_severe.check(make_pose(0.0, pitch=math.radians(31.0)), 0.0)
+            s_severe.check(make_pose(0.0, pitch=math.radians(36.0)), 0.0)
         self.assertEqual(err.exception.reason, "tilt")
 
         # Position jump beyond speed_limit * dt + position_jump_slack_m
@@ -298,12 +301,16 @@ class TestQ5OdomTrackerAndMath(unittest.TestCase):
             s_pos.check(make_pose(0.05, x=0.25), 0.05)
         self.assertEqual(err.exception.reason, "position_jump")
 
-        # Yaw jump beyond angular_limit * dt + angle_jump_slack_deg
+        # Yaw jump beyond angular_limit * dt + angle_jump_slack_deg emits odom_heading_jump details
         s_yaw = qm.MotionSafety(0.25, math.radians(25.0))
-        s_yaw.check(make_pose(0.0, yaw=0.0), 0.0)
+        s_yaw.check(make_pose(0.0, yaw=0.0, raw_yaw=0.0), 0.0)
         with self.assertRaises(qm.SafetyViolation) as err:
-            s_yaw.check(make_pose(0.05, yaw=math.radians(25.0)), 0.05)
+            s_yaw.check(make_pose(0.05, yaw=math.radians(25.0), raw_yaw=math.radians(25.0)), 0.05)
         self.assertEqual(err.exception.reason, "attitude_jump")
+        self.assertIn("odom_heading_jump", err.exception.details)
+        jump_info = err.exception.details["odom_heading_jump"]
+        self.assertEqual(jump_info["time_basis"], "local_callback_receive")
+        self.assertGreater(jump_info["actual_change_deg"], jump_info["allowed_change_deg"])
 
         # Roll/pitch jump beyond angular_limit * dt + angle_jump_slack_deg
         s_rp = qm.MotionSafety(0.25, math.radians(25.0))
@@ -623,6 +630,107 @@ class TestQ5EndToEndClosedLoopAndBaseArbitration(unittest.TestCase):
 
             sim.stop_ok = True
             card.stop()
+
+    def test_plan_coerces_numeric_strings_uniformly(self):
+        parsed = qm.plan_relative_move({"x": "0.5", "y": "-0.25", "angle": "90"})
+        self.assertAlmostEqual(parsed["x"], 0.5)
+        self.assertAlmostEqual(parsed["y"], -0.25)
+        self.assertAlmostEqual(parsed["angle_deg"], 90.0)
+        for bad in ({"x": True}, {"y": "abc"}, {"angle": "nan"}):
+            with self.assertRaises(ValueError):
+                qm.plan_relative_move(bad)
+
+    def test_start_reports_ros_unavailable_and_stop_start_reopens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done_evt = threading.Event()
+            client = FakeQ5Client()
+            card = q5_rel.Plugin(
+                {"diagnostics_dir": tmp},
+                "q5",
+                None,
+                client,
+                notify=lambda *a: done_evt.set(),
+            )
+            sim = SimulatedQ5Driver(card.tracker)
+            card._router.driver = sim
+            card._driver = sim
+            self.addCleanup(sim.close)
+            self.addCleanup(card.stop)
+
+            sim.start_ok = False
+            failed = card.dispatch("start", {})
+            self.assertEqual(failed["state"], "error")
+            self.assertEqual(failed["safety_reason"], "ros_unavailable")
+
+            sim.start_ok = True
+            self.assertEqual(card.stop()["state"], "idle")
+            self.assertTrue(card.closed)
+            reopened = card.dispatch("start", {})
+            self.assertEqual(reopened["state"], "ready")
+            self.assertFalse(card.closed)
+
+            res = card.dispatch("move", {"x": 0.25, "y": 0.0, "angle": 0})
+            self.assertEqual(res["state"], "moving", msg=res)
+            self.assertTrue(done_evt.wait(10.0))
+
+    def test_stop_move_is_not_blocked_behind_slow_driver_move(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            move_entered = threading.Event()
+            release_move = threading.Event()
+            stop_called = threading.Event()
+
+            class SlowMoveDriver(SimulatedQ5Driver):
+                def move(self, linear_x: float, angular_z: float, duration_s: float) -> bool:
+                    move_entered.set()
+                    release_move.wait(1.5)
+                    return super().move(linear_x, angular_z, duration_s)
+
+                def stop(self) -> bool:
+                    stop_called.set()
+                    return super().stop()
+
+            client = FakeQ5Client()
+            card = q5_rel.Plugin(
+                {"diagnostics_dir": tmp, "handoff_timeout_s": 0.5, "settle_s": 0.1},
+                "q5",
+                None,
+                client,
+                notify=lambda *a: None,
+            )
+            sim = SlowMoveDriver(card.tracker)
+            card._router.driver = sim
+            card._driver = sim
+            self.addCleanup(sim.close)
+            self.addCleanup(release_move.set)
+
+            res = card.dispatch("move", {"x": 0.5, "y": 0.0, "angle": 0})
+            self.assertEqual(res["state"], "moving")
+            self.assertTrue(move_entered.wait(1.0))
+
+            t0 = time.monotonic()
+            # Trigger stop while worker thread is still blocked inside driver.move().
+            stop_thread = threading.Thread(target=lambda: card.dispatch("stop_move", {}))
+            stop_thread.start()
+            self.assertTrue(stop_called.wait(0.3), "stop_move blocked behind slow driver.move()")
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.3)
+            release_move.set()
+            stop_thread.join(timeout=3.0)
+            card.stop()
+
+    def test_q5_bundle_delegates_action_response_sent_to_driver_bundle(self):
+        import main as q5_main
+
+        called = []
+
+        class StubPlugin:
+            def response_sent(self, action_id: str) -> None:
+                called.append(action_id)
+
+        bundle = q5_main.Q5Bundle.__new__(q5_main.Q5Bundle)
+        bundle._plugins = [StubPlugin()]
+        bundle.action_response_sent("act_123")
+        self.assertEqual(called, ["act_123"])
 
 
 if __name__ == "__main__":

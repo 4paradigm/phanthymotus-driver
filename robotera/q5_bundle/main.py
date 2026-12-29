@@ -109,10 +109,13 @@ class Q5Bundle:
                 print(f"[bundle] Plugin {i} ({type(p).__module__}) start() FAILED: {e}", flush=True)
         print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
 
+    @property
+    def plugins(self):
+        return self._plugins
+
     def stop_all(self):
-        # Stop plugins in STOP_PRIORITY order (lower runs first; default 100) so
-        # closed-loop motion stops while odom feedback stays live.
-        for p in sorted(self._plugins, key=lambda plugin: getattr(plugin, "STOP_PRIORITY", 100)):
+        # Stop plugins in reverse load order, matching common.vendor_runtime.DriverBundle.
+        for p in reversed(self._plugins):
             stop = getattr(p, "stop", None)
             if not callable(stop):
                 continue
@@ -123,16 +126,9 @@ class Q5Bundle:
         print("[bundle] All plugins stopped")
 
     def action_response_sent(self, action_id: str) -> None:
-        # Q5Bundle predates common.vendor_runtime.DriverBundle (`self._plugins`
-        # and custom HTTP handler); keep this hook local to avoid refactoring
-        # the other 25 Q5 cards inside this feature PR.
-        for p in self._plugins:
-            fn = getattr(p, "response_sent", None)
-            if callable(fn):
-                try:
-                    fn(action_id)
-                except Exception as e:
-                    print(f"[bundle] {type(p).__module__} response_sent failed: {e}", flush=True)
+        from common.vendor_runtime import DriverBundle
+
+        DriverBundle.action_response_sent(self, action_id)
 
     def get_all_tools(self):
         tools = []
