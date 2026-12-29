@@ -276,23 +276,26 @@ class Go1HighSdkClient:
         period = 1.0 / LOOP_HZ
         consecutive_send_errors = 0
         last_reconnect_at = 0.0
+        reconnect_attempts = 0
         loop_error_logged = False
         last_loop_error_msg = ""
         last_loop_error_at = 0.0
         udp_state_ticks = 0
 
         def maybe_reconnect(reason: str, now_ts: float) -> None:
-            nonlocal consecutive_send_errors, last_reconnect_at
+            nonlocal consecutive_send_errors, last_reconnect_at, reconnect_attempts
             if (self._sdk is not None
                     and consecutive_send_errors >= RECONNECT_SEND_ERRORS
                     and now_ts - last_reconnect_at >= RECONNECT_COOLDOWN_S):
                 consecutive_send_errors = 0
                 last_reconnect_at = now_ts
-                print(
-                    f"[Go1HighSdk] {reason}; reconnecting → "
-                    f"{self._target_ip}:{self._target_port}",
-                    flush=True,
-                )
+                reconnect_attempts += 1
+                if reconnect_attempts == 1 or reconnect_attempts % 100 == 0:
+                    print(
+                        f"[Go1HighSdk] {reason}; reconnecting (attempt #{reconnect_attempts}) → "
+                        f"{self._target_ip}:{self._target_port}",
+                        flush=True,
+                    )
                 self._reconnect_udp()
 
         while self._running:
@@ -326,6 +329,7 @@ class Go1HighSdkClient:
                     self._last_send_ok_at = time.monotonic()
                     self._bump("send_count")
                     consecutive_send_errors = 0
+                    reconnect_attempts = 0
                 self._set_diag(
                     "accessible",
                     self._snapshot_received_at > 0.0

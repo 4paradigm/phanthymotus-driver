@@ -569,9 +569,10 @@ class LocoRelativeMovePlugin:
                         if not callable(stop_peer):
                             with self.command_lock:
                                 self.faulted = True
-                            if action == "stop":
-                                return {"state": "idle"}
                             msg = f"Busy base peer '{peer_name}' does not implement stop_for_handoff()"
+                            if action == "stop":
+                                return {"state": "idle", "stop_confirmed_by_feedback": False,
+                                        "error": msg}
                             return {"ok": False, "code": "STOP_UNCONFIRMED", "error": msg,
                                     "message": msg, "card": self.PREFIX, "owner": peer_name,
                                     "ret": None, "state": "stop_failed",
@@ -580,9 +581,10 @@ class LocoRelativeMovePlugin:
                         if not isinstance(reply, dict) or reply.get("ok") is not True:
                             with self.command_lock:
                                 self.faulted = True
-                            if action == "stop":
-                                return {"state": "idle"}
                             err_payload = dict(reply) if isinstance(reply, dict) else {"error": str(reply)}
+                            if action == "stop":
+                                return {"state": "idle", "stop_confirmed_by_feedback": False,
+                                        "error": err_payload.get("error") or str(reply)}
                             err_payload.setdefault("ok", False)
                             return {**err_payload,
                                     "card": self.PREFIX, "owner": peer_name,
@@ -772,17 +774,15 @@ class LocoRelativeMovePlugin:
                    f"call stop_move before '{tool_name}.{action}'")
             return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
 
-        def _is_busy_or_faulted():
-            if stopping:
-                self._bump_stop_epoch()
-            return self.busy or self.faulted
+        if stopping:
+            self._bump_stop_epoch()
 
         return self._arbitrator.guard(
             tool_name,
             stopping=stopping,
             immediate=emergency_immediate,
             passthrough=action in ("start", "info"),
-            is_busy_or_faulted=_is_busy_or_faulted,
+            is_busy_or_faulted=lambda: self.busy or self.faulted,
             cancel_and_stop=(
                 self._cancel_immediate_for_emergency
                 if emergency_immediate
