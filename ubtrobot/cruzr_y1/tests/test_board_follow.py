@@ -76,7 +76,7 @@ class PayloadTests(unittest.TestCase):
         ssh.assert_not_called()
 
     def test_the_remote_script_runs_the_runner_in_the_motion_container(self):
-        command = board_follow._remote(board_follow._payload(URDF), 30)
+        command = board_follow._remote(board_follow._payload(URDF), 30, 'left')
         script = base64.b64decode(command[len('sh -c "$(echo '):-len(' | base64 -d)"')]).decode()
         self.assertIn('walker-motion', script)
         self.assertIn('manipulation_robot_app-', script)
@@ -86,6 +86,13 @@ class PayloadTests(unittest.TestCase):
         self.assertIn('timeout --signal=TERM', script)
         # The runner's stdin is still the SSH connection, for the stop line.
         self.assertNotIn('base64 -d | sh', script)
+
+    def test_the_remote_script_names_the_arm_to_follow(self):
+        for side in ('left', 'right'):
+            with self.subTest(side=side):
+                command = board_follow._remote(board_follow._payload(URDF), 30, side)
+                script = base64.b64decode(command[len('sh -c "$(echo '):-len(' | base64 -d)"')]).decode()
+                self.assertIn('follow_runner.py "$T" 30 ' + side, script)
 
 
 class SessionTests(unittest.TestCase):

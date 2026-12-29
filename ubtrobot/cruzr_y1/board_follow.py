@@ -59,7 +59,7 @@ def _payload(urdf_text):
     return base64.b64encode(buffer.getvalue()).decode('ascii')
 
 
-def _remote(payload_b64, seconds):
+def _remote(payload_b64, seconds, side):
     """The command to hand to ssh: decode the script, run it, keep stdin for stop."""
     inner = (
         'set -eu; '
@@ -68,8 +68,8 @@ def _remote(payload_b64, seconds):
         'cd "$T"; '
         'echo %s | base64 -d | tar xzmf -; '
         'gcc -O2 -Wall -Wextra -shared -fPIC -o arm_link.so arm_link.c -lpthread; '
-        'PYTHONDONTWRITEBYTECODE=1 timeout --signal=TERM --kill-after=5 %d python3 -u follow_runner.py "$T" %g'
-    ) % (payload_b64, int(seconds) + 10, seconds)
+        'PYTHONDONTWRITEBYTECODE=1 timeout --signal=TERM --kill-after=5 %d python3 -u follow_runner.py "$T" %g %s'
+    ) % (payload_b64, int(seconds) + 10, seconds, side)
     outer = (
         'set -eu\n'
         'D=docker\n'
@@ -94,12 +94,14 @@ class BoardFollow:
         self.lock = threading.Lock()
         self.out_thread = None
 
-    def start(self, seconds=120.0):
+    def start(self, seconds=120.0, side='left'):
         if not 0 < seconds <= MAX_SECONDS:
             raise BoardFollowError('invalid_seconds')
+        if side not in ('left', 'right'):
+            raise BoardFollowError('invalid_side')
         payload = _payload(self.urdf)
         try:
-            command = board_login.ssh_command(_remote(payload, seconds))
+            command = board_login.ssh_command(_remote(payload, seconds, side))
         except board_login.BoardError as exc:
             raise BoardFollowError(exc.reason) from None
         if len(command[-1].encode()) > MAX_COMMAND_BYTES:

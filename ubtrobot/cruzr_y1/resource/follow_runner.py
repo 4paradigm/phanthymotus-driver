@@ -1,8 +1,8 @@
 """One hand-guiding session on the motion board, started by the teach card.
 
-Runs inside the factory motion container. It reads the left arm's joint states
+Runs inside the factory motion container. It reads the arm's joint states
 and the factory torque observer through the board's own bridge, and writes
-position targets for the left arm's seven joints into the factory command
+position targets for the arm's seven joints into the factory command
 buffer. The card ends the session with a line on stdin; the end of stdin or a
 signal does the same. Ending never releases the arm: the last targets stay in
 place under position control.
@@ -23,10 +23,9 @@ from dataclasses import replace
 
 import armlink as a
 from arm_follow import ArmFollower, Settings, PUSH_NM, GAIN_UP, GAIN_DOWN, MAX_SPEED
-from arm_model import LEFT_ARM_JOINTS, parse_arm_urdf
+from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 from wrist_coupling import wrist_coupling_ok
 
-SIDE = 'left'
 # The joints that follow the hand; the wrist joints were tried on 2026-12-29.
 FREE = (0, 1, 2, 3, 4, 5, 6)
 # The range around the start pose the measured trials allowed. Kept until the
@@ -94,6 +93,11 @@ stop = threading.Event()
 def main():
     folder = sys.argv[1]
     seconds = float(sys.argv[2])
+    side = sys.argv[3]
+    if side not in ('left', 'right'):
+        raise SystemExit('unknown side: ' + side)
+    other_side = 'right' if side == 'left' else 'left'
+    arm_joints = LEFT_ARM_JOINTS if side == 'left' else RIGHT_ARM_JOINTS
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: stop.set())
 
@@ -109,9 +113,9 @@ def main():
     reason = 'start_failed'
     try:
         limits, _, model = parse_arm_urdf(open(os.path.join(folder, 'cruzr_y1.urdf'), encoding='utf-8').read())
-        s0, c0 = a.ready(SIDE)
+        s0, c0 = a.ready(side)
         names = s0['names']
-        if tuple(names) != LEFT_ARM_JOINTS:
+        if tuple(names) != arm_joints:
             raise RuntimeError('joint_order_not_as_expected')
         start = list(map(math.degrees, c0['q']))
 
@@ -121,7 +125,7 @@ def main():
                 raise RuntimeError('lift_state_unusable')
             return struct.unpack_from('<d', b, 15776)[0]
 
-        right, height = a.state(a.SHM % ('right', 'states'))['q'], lift()
+        other, height = a.state(a.SHM % (other_side, 'states'))['q'], lift()
         spent = []
         blocked = ['']
 
@@ -129,11 +133,11 @@ def main():
             t = time.perf_counter()
             rad = lambda v: list(map(math.radians, v))
             try:
-                if not wrist_coupling_ok('left', now, then):
+                if not wrist_coupling_ok(side, now, then):
                     blocked[0] = 'wrist_coupling_limit'
                     return False
-                model.check_path({'left': rad(now), 'right': right},
-                                 {'left': rad(then), 'right': right}, height)
+                model.check_path({side: rad(now), other_side: other},
+                                 {side: rad(then), other_side: other}, height)
                 return True
             except ValueError as e:
                 blocked[0] = str(e)[:110]
@@ -156,7 +160,7 @@ def main():
         follower = ArmFollower(
             [(max(x - RANGE_DEG, min(x, edge[i][0] + 3)), min(x + RANGE_DEG, max(x, edge[i][1] - 3)))
              if i in FREE else (x, x) for i, x in enumerate(start)], allowed, settings)
-        writer = a.Writer(os.path.join(folder, 'arm_link.so'), a.SHM % (SIDE, 'command'))
+        writer = a.Writer(os.path.join(folder, 'arm_link.so'), a.SHM % (side, 'command'))
 
         end = time.monotonic() + seconds
         due = time.monotonic()
@@ -173,7 +177,7 @@ def main():
             if o.error:
                 reason = 'observer_' + o.error
                 break
-            s = a.state(a.SHM % (SIDE, 'states'))
+            s = a.state(a.SHM % (side, 'states'))
             q = list(map(math.degrees, s['q']))
             if time.time() - s['stamp'] > .05:
                 reason = 'state_stale'
@@ -185,7 +189,7 @@ def main():
                 if abs(lift() - height) > .005:
                     reason = 'lift_moved'
                     break
-                if max(abs(x - y) for x, y in zip(a.state(a.SHM % ('right', 'states'))['q'], right)) > .01:
+                if max(abs(x - y) for x, y in zip(a.state(a.SHM % (other_side, 'states'))['q'], other)) > .01:
                     reason = 'right_arm_moved'
                     break
             p = o.latest
@@ -204,7 +208,7 @@ def main():
                 n += 1
                 if not ready_sent:
                     ready_sent = True
-                    emit('ready', arm=SIDE, range_deg=RANGE_DEG)
+                    emit('ready', arm=side, range_deg=RANGE_DEG)
                 if time.monotonic() - last_status >= STATUS_S:
                     last_status = time.monotonic()
                     emit('follow', push=[round(follower.push[i], 1) for i in FREE],
@@ -216,7 +220,7 @@ def main():
             due = max(due, time.monotonic() - CYCLE_S)
             time.sleep(max(0, due - time.monotonic()))
         time.sleep(.2)
-        q = list(map(math.degrees, a.state(a.SHM % (SIDE, 'states'))['q']))
+        q = list(map(math.degrees, a.state(a.SHM % (side, 'states'))['q']))
         ages.sort()
         emit('ended', reason=reason, cycles=n, skipped=skipped,
              prediction_age_s=[round(ages[len(ages) // 2], 2), round(ages[-1], 2)] if ages else None,

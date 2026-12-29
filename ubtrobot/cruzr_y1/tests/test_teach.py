@@ -1141,13 +1141,15 @@ class FakeFollow:
         self.stop_error = stop_error
         self.ready = ready
         self.ended = None
+        self.side = None
 
-    def start(self, seconds):
+    def start(self, seconds, side='left'):
         self.started = seconds
+        self.side = side
         if self.start_error is not None:
             raise self.start_error
         if self.ready:
-            self.events.put({'event': 'ready', 'arm': 'left'})
+            self.events.put({'event': 'ready', 'arm': side})
 
     def next_event(self, timeout=None):
         try:
@@ -1232,14 +1234,25 @@ class HandGuidingTests(unittest.TestCase):
         self.assertEqual({}, self.card.dispatch('info', {})['held'])
         self.assertEqual([], self.worker.tasks_asked_for())
 
-    def test_position_control_mode_is_only_for_the_left_arm(self):
-        for side in ('right', 'both'):
-            with self.subTest(side=side):
-                latest = self.start(side=side)
-                self.assertEqual('error', latest['status'])
-                self.assertIn('hand_guiding_is_only_available_for_the_left_arm', latest['result']['error'])
-                self.assertEqual({}, self.card.dispatch('info', {})['held'])
-                self.assertIsNone(self.gate.owner)
+    def test_position_control_mode_takes_one_arm_at_a_time(self):
+        latest = self.start(side='both')
+        self.assertEqual('error', latest['status'])
+        self.assertIn('hand_guiding_is_one_arm_at_a_time', latest['result']['error'])
+        self.assertEqual({}, self.card.dispatch('info', {})['held'])
+        self.assertIsNone(self.gate.owner)
+
+    def test_hand_guiding_also_runs_for_the_right_arm(self):
+        latest = self.start(name='drag-right', side='right')
+        self.assertEqual('completed', latest['status'], latest)
+        self.assertEqual('position_following', latest['result']['basis'])
+        self.assertEqual({'right': 'following'}, self.card.dispatch('info', {})['held'])
+        self.assertEqual('right', self.follow.side)
+        self.assertEqual([], self.worker.tasks_asked_for())
+        stopped = self.card.dispatch('stop_trajectory', {})
+        self.assertEqual('idle', stopped['state'], stopped)
+        self.assertEqual('stopped_by_user', stopped['result']['recording']['end_reason'])
+        self.assertEqual(['right'], self.store.load('drag-right')['arms'])
+        self.assertEqual({}, self.card.dispatch('info', {})['held'])
 
     def test_an_unknown_mode_is_refused_before_the_board_is_asked(self):
         latest = self.start(mode='drag')

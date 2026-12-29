@@ -12,7 +12,8 @@ towards positive angles takes load off the motor, so the push is
 about 0.1 Nm left after letting go. The five joints from shoulder to elbow
 followed a hand on the robot on 2026-12-28. The wrist roll and pitch followed on
 2026-12-29; at a gain of 2 deg/s per Nm the wrist felt heavy, so its gain is 4
-now. These are estimated settings, not factory limits.
+now. These settings were measured on the left arm; the right arm uses the same
+numbers until it has been tried. They are estimated settings, not factory limits.
 
 This file only does the arithmetic. It talks to nothing, and whoever sends its
 targets must stop sending when `fault` is set.
