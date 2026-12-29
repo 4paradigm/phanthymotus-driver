@@ -460,3 +460,35 @@ def test_releasing_on_silence_is_available_but_opt_in():
     plugin._hold()
     assert plugin._left_hand_pub.published[0].position == [1.0] * 6   # open
     assert plugin._right_hand_pub.published[0].position == [1.0] * 6
+
+
+def test_hand_state_roundtrip_and_malformed_messages_dropped():
+    """`_on_hand_state` uses `device._inspire_hand_state_to_closure` to invert
+    `_publish_hand` and drops partial or non-finite messages without corrupting
+    valid feedback."""
+    plugin = wired_plugin()
+    for base in (11, 21):
+        for offset in range(7):
+            plugin._arm_pos[base + offset] = 0.0
+
+    for closure in (0.0, 0.25, 0.5, 1.0):
+        plugin._publish_hand(plugin._left_hand_pub, [closure] * 6)
+        plugin._publish_hand(plugin._right_hand_pub, [closure] * 6)
+        plugin._on_hand_state("left", plugin._left_hand_pub.published[-1])
+        plugin._on_hand_state("right", plugin._right_hand_pub.published[-1])
+        vec = plugin.state_vector()
+        assert vec[servo_mod.LEFT_HAND] == pytest.approx([closure] * 6)
+        assert vec[servo_mod.RIGHT_HAND] == pytest.approx([closure] * 6)
+
+    # Partial (<6 fingers) and non-finite JointState messages must be dropped,
+    # leaving the last valid state intact.
+    partial = types.SimpleNamespace(name=["1", "2", "3"], position=[0.0, 0.0, 0.0])
+    non_finite = types.SimpleNamespace(
+        name=["1", "2", "3", "4", "5", "6"],
+        position=[0.0, float("nan"), 0.0, 0.0, 0.0, 0.0],
+    )
+    plugin._on_hand_state("left", partial)
+    plugin._on_hand_state("right", non_finite)
+    vec = plugin.state_vector()
+    assert vec[servo_mod.LEFT_HAND] == pytest.approx([1.0] * 6)
+    assert vec[servo_mod.RIGHT_HAND] == pytest.approx([1.0] * 6)

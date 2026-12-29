@@ -337,22 +337,15 @@ class TianyiServoPlugin:
             return {"state": "error",
                     "message": "hand 正在执行显式动作，请等待完成后再启动 servo"}
 
-        with self._lock:
-            if self._running:
-                return {"state": "error",
-                        "message": f"已经在运行（{self._input_topic}）"}
-            preempts = list(self._stream_preempts)
-        for cb in preempts:
-            cb("both", "servo.start")
-
         sink = ControlSink(
             self._descriptor,
             self._apply,
             on_watchdog=self._hold,
             on_abort=self._hold,
         )
-        # Registered before started, so a concurrent stop can find and cancel
-        # it — same rule as every other plugin holding per-instance state.
+        # Registered before started (paused until subscriptions open and
+        # competing hand streams are pre-empted), so a concurrent stop can find
+        # it while a failed _open never disturbs a running hand_imitate stream.
         with self._lock:
             if self._running:
                 return {"state": "error",
@@ -360,15 +353,24 @@ class TianyiServoPlugin:
             self._sink = sink
             self._input_topic = topic
             self._running = True
-            self._paused = False
+            self._paused = True
+            preempts = list(self._stream_preempts)
 
         try:
             self._open(topic)
         except Exception as exc:
             with self._lock:
                 self._running = False
+                self._paused = False
                 self._sink = None
+                self._input_topic = ""
             return {"state": "error", "message": f"启动失败: {exc}"}
+
+        for cb in preempts:
+            cb("both", "servo.start")
+        with self._lock:
+            if self._running:
+                self._paused = False
 
         print(f"[servo] streaming from {topic}", flush=True)
         return {"state": "running", "input": topic,

@@ -189,7 +189,6 @@ class _Hand:
         self.last_sample = -math.inf
         self.last_sink_ms = None
         self.last_command_ms = None
-        self.reason = ""
         self.counters = {"throttled": 0, "deadband": 0, "hand_missing": 0}
         self.capture_to_command_ms = deque(maxlen=256)
         # Hardware JointState feedback on domain 0 (/inspire_hand/state/{side}_hand).
@@ -223,7 +222,6 @@ class _Hand:
         self.needs_rebase = False
 
     def _hold(self):
-        self.reason = "watchdog"
         self.ema = None
         self.needs_rebase = True
 
@@ -238,13 +236,11 @@ class _Hand:
     def submit(self, target, cmd_stamp_ms, obs_stamp_ms, now):
         if now - self.last_sample < 1 / self.cfg.max_hz - 1e-6:
             self.counters["throttled"] += 1
-            self.reason = ""
             return ""
         if self.needs_rebase:
             measured = self.measured_baseline(now)
             if measured is None:
-                self.reason = "missing or stale hand feedback"
-                return self.reason
+                return "missing or stale hand feedback"
             self.rebase(measured)
         alpha = self.cfg.ema_alpha
         ema = target if self.ema is None else [
@@ -252,24 +248,23 @@ class _Hand:
         ]
         # Scale per-frame slew by actual elapsed dt (matching ControlSink's
         # integer-ms clock) so lower pose FPS keeps full smooth velocity up to
-        # max_step while higher FPS stays 10% below HAND_MAX_VELOCITY.
+        # max_step while higher FPS stays 10% below HAND_MAX_VELOCITY. On the
+        # first command before ControlSink has a prior timestamp, cap to one
+        # min-period step so the declared velocity ceiling holds from step one.
         now_ms = int(now * 1000)
-        if self.last is None:
-            values = ema
+        if self.last_sink_ms is None:
+            max_delta = self.cfg.min_period_step
         else:
-            if self.last_sink_ms is None:
-                max_delta = self.cfg.step_limit
-            else:
-                eff_dt = max(0.0, (now_ms - self.last_sink_ms) / 1000.0)
-                max_delta = min(self.cfg.step_limit, VELOCITY_MARGIN * HAND_MAX_VELOCITY * eff_dt)
-            slewed = [
-                old + max(-max_delta, min(max_delta, new - old))
-                for old, new in zip(self.last, ema)
-            ]
-            values = [
-                old if abs(new - old) < self.cfg.deadband else new
-                for old, new in zip(self.last, slewed)
-            ]
+            eff_dt = max(0.0, (now_ms - self.last_sink_ms) / 1000.0)
+            max_delta = min(self.cfg.step_limit, VELOCITY_MARGIN * HAND_MAX_VELOCITY * eff_dt)
+        slewed = [
+            old + max(-max_delta, min(max_delta, new - old))
+            for old, new in zip(self.last, ema)
+        ]
+        values = [
+            old if abs(new - old) < self.cfg.deadband else new
+            for old, new in zip(self.last, slewed)
+        ]
         self.seq += 1
         before = self.commands
         was_holding = bool(self.sink.stats().get("holding"))
@@ -283,13 +278,10 @@ class _Hand:
             self.ema, self.last_sample, self.last_sink_ms = ema, now, int(self._clock() * 1000)
             if before == self.commands:
                 self.counters["deadband"] += 1
-                self.reason = ""
             else:
                 self.capture_to_command_ms.append(
                     round(self._wall_clock() * 1000 - obs_stamp_ms, 2))
-                self.reason = ""
             return "resumed after watchdog" if was_holding else ""
-        self.reason = outcome.reason
         return outcome.reason
 
 
@@ -306,8 +298,6 @@ class _Stream:
         self.hands = {}
         self.person_id = None
         self.confirmed_person_id = None
-        self.seen = 0
-        self.stamp = None
         self.stream_stamp = None
         self.input_error = "waiting for pose2d"
         self.hand_error = ""
@@ -366,7 +356,7 @@ class _Stream:
         age = (self._wall_clock() - self.stream_stamp) * 1000
         return -self.cfg.future_tolerance_ms <= age <= self.cfg.max_obs_age_ms
 
-    def select(self, persons, now, frame_stamp, wall):
+    def select(self, persons, frame_stamp, wall):
         candidates = []
         body_only = False
         held_hand = False
@@ -429,7 +419,7 @@ class _Stream:
         if pid != self.person_id:
             for hand in self.hands.values():
                 hand.ema = None
-        self.person_id, self.seen = pid, now
+        self.person_id = pid
         if self.state == "running" and self.confirmed_person_id is None and pid is not None:
             self.confirmed_person_id = pid
         return targets, stamps
@@ -461,7 +451,7 @@ class _Stream:
             self.ages.append(round(age, 2))
             return False
         try:
-            targets, stamps = self.select(persons, now, stamp, wall)
+            targets, stamps = self.select(persons, stamp, wall)
         except ValueError as exc:
             reason = str(exc)
             if reason.startswith("pose hands not enabled") or reason == "missing hand_image_stamp":
@@ -474,7 +464,7 @@ class _Stream:
                 self.rejects.append(reason)
             self.ages.append(round(age, 2))
             return False
-        self.stream_stamp = self.stamp = stamp
+        self.stream_stamp = stamp
         self.input_error = self.hand_error = ""
         self.ages.append(round(age, 2))
         if self.state != "running":

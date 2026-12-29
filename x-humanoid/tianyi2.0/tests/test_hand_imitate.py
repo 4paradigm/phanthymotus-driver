@@ -233,7 +233,7 @@ def test_gate_and_pause(rig):
     assert rig.call("execute", confirm_motion=True)["state"] == "running"
     assert not rig.messages()
     assert rig.send(person(True))
-    assert rig.messages()[-1].position[0] == pytest.approx(1.0 - rig.mod.Settings().step_limit)
+    assert rig.messages()[-1].position[0] == pytest.approx(1.0 - rig.mod.Settings().min_period_step)
     rig.call("pause")
     assert not rig.send(person(True))
     assert "error" in rig.call("resume")
@@ -394,13 +394,14 @@ def test_yuqiang_stress_flip_shake_and_multi_hand(rig):
 
 def test_ema_step_and_deadband(rig):
     rig.run()
+    first = rig.mod.Settings().min_period_step
     step = rig.mod.Settings().step_limit
-    # Rebased to 0.0 (open); first fist write is clamped to step_limit, never jumps straight to 1.0!
-    steps = math.ceil(1.0 / step) + 1
+    # Rebased to 0.0 (open); step 1 is capped to min_period_step, subsequent 100 ms steps to step_limit.
+    steps = math.ceil(1.0 / step) + 2
     for _ in range(steps):
         rig.send(person(True))
     pos = [m.position[0] for m in rig.messages()]
-    assert pos[:2] == pytest.approx([1.0 - step, 1.0 - 2 * step])
+    assert pos[:2] == pytest.approx([1.0 - first, 1.0 - first - step])
     assert pos[-1] <= rig.mod.Settings().deadband
     # Once converged to full fist, repeated identical frames hit deadband counter without flooding rejects.
     for _ in range(5):
@@ -594,6 +595,18 @@ def test_servo_hand_and_hand_imitate_arbitration(rig, monkeypatch):
         rig.feed_state("right", 0.0)
         assert not imitate.accept(rig.frame(person()))
         assert imitate.dispatch("execute", {"confirm_motion": True})["state"] == "running"
+
+        # A failed servo.start must NOT preempt a running hand_imitate stream.
+        orig_open = servo._open
+        servo._open = lambda topic: (_ for _ in ()).throw(RuntimeError("boom"))
+        try:
+            err = servo.dispatch("start", {"input_topic": "/vla/action"})
+            assert err["state"] == "error"
+            assert not servo.is_streaming()
+            assert imitate.dispatch("info", {})["state"] == "running"
+            assert imitate.dispatch("info", {})["confirmed_person_id"] == 1
+        finally:
+            servo._open = orig_open
 
         # Starting servo preempts hand_imitate and blocks resume while streaming.
         assert servo.dispatch("start", {"input_topic": "/vla/action"})["state"] == "running"
