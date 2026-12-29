@@ -66,6 +66,11 @@ class WaistTests(unittest.TestCase):
     def call(self, action, **args):
         return self.bundle.dispatch("waist", {"action": action, **args})
 
+    def stale_sample(self):
+        # Age the local receipt time. The ROS stamp only controls frame ordering.
+        with patch.object(time, "monotonic", return_value=time.monotonic() - 1):
+            self.sample(0)
+
     def begin(self, target=10, reply=True):
         result = self.call("set_angle", angle_deg=target, confirm=True)
         self.assertEqual(result.get("state"), "accepted", result)
@@ -154,7 +159,7 @@ class WaistTests(unittest.TestCase):
         self.state._set("motion_state", {"current_motion_task": "walk"})
         self.assertEqual(self.call("status")["state"], "ready")
         self.assertIn("balance", self.call("status")["blocked"])
-        self.state._joint_received -= 1
+        self.stale_sample()
         self.assertEqual(self.call("status")["state"], "unavailable")
 
     def test_unknown_verb_is_an_action_error(self):
@@ -171,7 +176,7 @@ class WaistTests(unittest.TestCase):
 
         self.card.enabled = False
         check("ready")
-        self.state._joint_received -= 1
+        self.stale_sample()
         check("unavailable")
         self.state._on_joints(types.SimpleNamespace(position=[], velocity=[], torque=[]))
         check("unavailable")
@@ -222,6 +227,75 @@ class WaistTests(unittest.TestCase):
         self.assertNotEqual(centered["action_id"], ident)
         self.plan._on_state(Feedback(centered["request_id"], Feedback.IDLE, 1.0))
         self.settle(0)
+
+    def test_only_explicit_center_can_recover_from_outside_normal_range(self):
+        for initial in (31.1, -31.1, 40, -40, 60, -60):
+            with self.subTest(initial=initial):
+                self.refresh_state()
+                self.sample(initial)
+                self.done.clear()
+                before = len(self.plan._publisher.messages)
+                self.assertIn("center", self.call("status")["blocked"])
+                for target in (0, 20, -20):
+                    self.assertIn("error", self.call("set_angle", angle_deg=target, confirm=True))
+                self.assertIn("error", self.call("center"))
+                self.assertEqual(len(self.plan._publisher.messages), before)
+                result = self.call("center", confirm=True, duration_s=0.5)
+                self.assertEqual(result.get("state"), "accepted", result)
+                self.bundle.action_response_sent(result["action_id"])
+                plan = self.plan._publisher.messages[-1]
+                self.assertEqual(plan.joint_indices, [12])
+                self.assertEqual(plan.target_positions, [0.0])
+                self.assertAlmostEqual(plan.execution_time, abs(initial) / 10)
+                with self.card.admission_lock:
+                    move = self.card.active
+                    for fraction in (1, 0.9, 0.5, 0.1, 0):
+                        self.sample(initial * fraction)
+                        self.card._observe(move)
+                        self.assertIsNone(move.cancelling)
+                self.plan._on_state(Feedback(result["request_id"], Feedback.IDLE, 1))
+                self.settle(0)
+                self.assertEqual(self.reports[-1][1], "completed")
+
+    def test_recovery_rechecks_range_and_requires_valid_feedback(self):
+        for angle in (61, -61, 72, -252, math.nan, math.inf):
+            self.sample(angle)
+            self.assertIn("error", self.call("center", confirm=True))
+        self.sample(40, speed=0.1)
+        self.assertIn("moving", self.call("center", confirm=True)["error"])
+        for changed in (65, -40, 44):
+            self.sample(40)
+            self.card.pause_streams = lambda *_, angle=changed: self.sample(angle)
+            self.assertIn("error", self.call("center", confirm=True))
+        self.assertIsNone(self.plan.head_status()["owner"])
+        self.assertFalse(self.plan._publisher.messages)
+
+    def test_recovery_reversal_or_overshoot_cancels_once_and_requires_stop(self):
+        for initial, bad in ((40, 42), (-40, -37), (40, -2), (-40, 2)):
+            with self.subTest(initial=initial, bad=bad):
+                self.refresh_state()
+                self.call("start")
+                self.done.clear()
+                self.sample(initial)
+                with self.card.admission_lock:
+                    result = self.call("center", confirm=True)
+                    self.bundle.action_response_sent(result["action_id"])
+                    move = self.card.active
+                    self.sample(initial * 0.85)
+                    self.card._observe(move)
+                    self.assertIsNone(move.cancelling)
+                    self.sample(bad)
+                    self.card._observe(move)
+                    self.assertIsNotNone(move.cancelling)
+                cancel = self.plan._publisher.messages[-1]
+                self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, move.request_id))
+                self.assertEqual(self.plan.head_status()["owner"], "waist")
+                self.plan._on_state(Feedback(move.request_id, Feedback.IDLE, 1))
+                self.settle(bad)
+                self.assertEqual(self.reports[-1][1], "error")
+                self.assertFalse(self.call("status")["armed"])
+        self.assertEqual(len(self.reports), 4)
+        self.assertEqual(len(self.plan._publisher.messages), 8)
 
     def test_planner_requires_waist_ownership_and_matching_cancel(self):
         self.assertIn("error", self.plan.plan_waist(0.1, 1.5))
@@ -289,8 +363,22 @@ class WaistTests(unittest.TestCase):
         idle_at = time.monotonic()
         self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
         self.settle(0)
-        self.assertGreaterEqual(time.monotonic() - idle_at, 0.25)
+        self.assertGreaterEqual(time.monotonic() - idle_at, 0.3)
         self.assertEqual([r[1] for r in self.reports], ["error"])
+
+    def test_zero_reported_speed_cannot_prove_stop_while_angle_drifts(self):
+        self.timing.close()
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.5))
+        self.call("stop")
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.5))
+        start = time.monotonic()
+        while time.monotonic() - start < 0.45:
+            self.sample(3 + 5 * (time.monotonic() - start), speed=0)
+            self.assertFalse(self.done.wait(0.01))
+        self.assertEqual(self.plan.head_status()["owner"], "waist")
+        self.settle(6)
+        self.assertEqual([r[1] for r in self.reports], ["cancelled"])
 
     def test_unconfirmed_stop_keeps_lease_and_late_idle_does_not_report_twice(self):
         rid = self.begin()["request_id"]
@@ -451,6 +539,20 @@ class WaistTests(unittest.TestCase):
         self.plan._on_state(Feedback(result["request_id"], Feedback.IDLE, 1))
         self.settle(10)
         self.assertEqual(self.reports[0][1], "error")
+
+    def test_recovery_write_failure_and_late_success_cannot_complete(self):
+        self.sample(-40)
+        result = self.call("center", confirm=True)
+        self.bundle.action_response_failed(self.call("info")["action_id"])
+        self.assertEqual(len(self.plan._publisher.messages), 1)
+        self.bundle.action_response_failed(result["action_id"])
+        self.bundle.action_response_sent(result["action_id"])
+        self.assertEqual(self.call("status")["state"], "stopping")
+        self.assertEqual(len(self.plan._publisher.messages), 2)
+        self.plan._on_state(Feedback(result["request_id"], Feedback.IDLE, 1))
+        self.settle(-35)
+        self.assertEqual([r[1] for r in self.reports], ["error"])
+        self.assertEqual(self.reports[0][2]["error"], "MCP reply failed")
 
     def test_stop_during_stream_release_invalidates_admission(self):
         self.card.pause_streams = lambda *_: self.card.halt()
@@ -633,7 +735,11 @@ class WaistTests(unittest.TestCase):
         self.assertFalse(self.plan._publisher.messages)
 
     def test_angle_stays_unknown_when_joint_stream_stalls(self):
-        self.state._joint_received -= 1
+        self.stale_sample()
         self.assertIsNone(self.call("status")["angle_deg"])
-        self.assertIn("error", self.call("center", confirm=True))
+        self.assertIn("stale", self.call("center", confirm=True)["error"])
+        self.state._on_joints(types.SimpleNamespace(position=[], velocity=[], torque=[]))
+        self.assertIn("missing", self.call("center", confirm=True)["error"])
+        self.sample(80)
+        self.assertIn("invalid", self.call("center", confirm=True)["error"])
         self.assertFalse(self.plan._publisher.messages)

@@ -37,7 +37,7 @@ except ImportError:  # a checkout rather than the container image, where
     _sys.path.insert(0, str(_pathlib.Path(__file__).resolve().parents[2]))
     from common import lifecycle as _lifecycle
 
-from common.vendor_runtime import notify_action_response
+from common.vendor_runtime import DriverBundle
 
 _REGISTRATION_STATUS_LOCK = threading.Lock()
 _REGISTRATION_STATUS = {
@@ -400,10 +400,20 @@ class T800DeviceBundle:
             self._plugins.append(NativeSdkPlugin(native_config, namespace, ros2))
 
     def action_response_sent(self, action_id) -> None:
-        notify_action_response(self._active_plugins, action_id, sent=True)
+        if self._started:
+            self._receipts.action_response_sent(action_id)
 
     def action_response_failed(self, action_id) -> None:
-        notify_action_response(self._active_plugins, action_id, sent=False)
+        # An SSE POST can return 202 before the event write fails. Keep this
+        # outcome local to T800 while preserving single-argument legacy hooks.
+        if not self._started:
+            return
+        for plugin in self._receipts.plugins:
+            hook = getattr(plugin, "response_failed", plugin.response_sent)
+            try:
+                hook(action_id)
+            except Exception as exc:  # noqa: BLE001 - isolate plugins as in DriverBundle.action_response_sent
+                print(f"[bundle] {type(plugin).__name__} response hook failed: {exc}", flush=True)
 
     def start_all(self) -> None:
         if self._started:
@@ -428,6 +438,7 @@ class T800DeviceBundle:
                     print(f"[bundle] {plugin_name} cleanup failed: {stop_exc}", flush=True)
             else:
                 self._active_plugins.append(plugin)
+        self._receipts = DriverBundle(p for p in self._active_plugins if hasattr(p, "response_sent"))
         self._started = True
 
     def stop_all(self) -> None:
@@ -778,22 +789,22 @@ def make_handler():
                     from common.vendor_runtime import marked_strings
 
                     name = params.get("name", "")
-                    result = _bundle.dispatch(name, params.get("arguments") or {})
+                    bundle = _bundle
+                    result = bundle.dispatch(name, params.get("arguments") or {})
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
-                        # Follow common.vendor_runtime.make_handler for both
-                        # transports. T800 also observes the SSE write outcome.
-                        marked = marked_strings(result)
+                        # Cache the marked values before writing. A plugin may
+                        # update its result while an SSE client is blocked.
+                        receipts = marked_strings(result)
                         written = False
                         try:
                             written = ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]})
                         finally:
-                            for action_id in marked:
-                                if written:
-                                    _bundle.action_response_sent(action_id)
-                                else:
-                                    _bundle.action_response_failed(action_id)
+                            # HTTP raises on failure, while SSE can return False after HTTP 202.
+                            for action_id in receipts:
+                                notify = bundle.action_response_sent if written else bundle.action_response_failed
+                                notify(action_id)
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

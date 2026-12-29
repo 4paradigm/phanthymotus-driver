@@ -143,6 +143,24 @@ class McpHttpContractTests(unittest.TestCase):
             self.assertEqual(replies.get(timeout=1), ("move-2", False))
         self.assertTrue(replies.empty())
 
+    def test_failed_reply_reaches_only_started_plugins_and_preserves_legacy_hook(self):
+        from unittest.mock import Mock
+
+        bundle = self.module.T800DeviceBundle.__new__(self.module.T800DeviceBundle)
+        legacy = Mock(spec=["start", "stop", "response_sent"])
+        aware = Mock(spec=["start", "stop", "response_sent", "response_failed"])
+        broken = Mock(spec=["start", "stop", "response_sent", "response_failed"])
+        broken.response_failed.side_effect = RuntimeError("test hook failed")
+        bundle._plugins = [broken, legacy, aware]
+        bundle._started = False
+        bundle.start_all()
+        bundle.action_response_failed("one")
+        bundle.stop_all()
+        bundle.action_response_failed("late")
+        aware.response_failed.assert_called_once_with("one")
+        aware.response_sent.assert_not_called()
+        legacy.response_sent.assert_called_once_with("one")
+
     def test_gait_stable_key_survives_actual_mcp_tools_call_envelope(self):
         response = self.rpc("tools/call", {
             "name": "gait",

@@ -10,15 +10,22 @@ from control import T800_JOINT_INDEX, action_schema, waist_feedback
 from device import _t800_acp_notify, _t800_acp_status, _with_lifecycle
 
 INDEX = T800_JOINT_INDEX["J12_TORSO_YAW"]
-# Engineering estimates for initial qualification, not hardware limits.
+# Provisional commissioning limits and timing budgets. See README for the
+# derivation, offline evidence and measurements still required on T800.
 LIMIT_DEG = 30
+# A recovery must not travel farther than a normal turn from -30 to +30.
+MAX_CENTER_TRAVEL_DEG = 2 * LIMIT_DEG
 MAX_MEAN_DEG_S = 10
 MAX_AGE_S = 0.2
 MAX_TILT_RAD = math.radians(8)
 STILL_RAD_S = 0.03
 TOLERANCE_DEG = 1.0
-SETTLE_S = 0.25
+NORMAL_RANGE_DEG = LIMIT_DEG + TOLERANCE_DEG
+# Use the G1/Q1 observation window pending T800 qualification. Check both
+# the reported speed and its implied maximum displacement over that window.
+SETTLE_S = 0.3
 STOP_TIMEOUT_S = 3.0
+ARRIVAL_GRACE_S = 3.0
 MCP_REPLY_TIMEOUT_S = 2.0
 NO_PROGRESS_S = 1.5
 MAX_PROGRESS_STEP_DEG = 0.1
@@ -40,6 +47,7 @@ class Move:
     remaining: float
     progress_at: float
     progress_step: float
+    recovery_side: float = 0
     request_id: int = 0
     replied: bool | None = None
     cancelling: float | None = None
@@ -47,17 +55,45 @@ class Move:
     cancel_error: str = ""
     reported: bool = False
     stable_since: float | None = None
+    stable_min: float = 0.0
+    stable_max: float = 0.0
     last_sample: float = 0.0
     cancel_sent_at: float | None = None
+
+    def travel_error(self, angle, now):
+        if self.recovery_side:
+            # Keep the remaining corridor on the original side of zero. A
+            # reversal beyond the arrival tolerance or an overshoot must stop.
+            offset = self.recovery_side * angle
+            if not -TOLERANCE_DEG <= offset <= min(MAX_CENTER_TRAVEL_DEG, self.remaining + TOLERANCE_DEG):
+                return "waist moved away from center or overshot zero"
+        elif abs(angle) > NORMAL_RANGE_DEG:
+            return "waist left normal operating range"
+        if self.stalled(angle, now):
+            return "no measured progress toward waist target"
+        return ""
 
     def stalled(self, angle, now):
         # Native feedback has no commanded trajectory. Track measured gains
         # toward the target, ignoring small oscillations and in-tolerance holds.
         distance = abs(angle - self.target)
         if distance <= TOLERANCE_DEG or self.remaining - distance >= self.progress_step:
-            self.remaining = distance
+            self.remaining = min(self.remaining, distance)
             self.progress_at = now
         return now - self.progress_at >= NO_PROGRESS_S
+
+    def settled(self, angle, received, now):
+        # Both clocks are monotonic. Begin when stillness is first observed.
+        # Only distinct frame receipts advance the window.
+        if received > self.last_sample:
+            self.stable_min = min(self.stable_min, angle)
+            self.stable_max = max(self.stable_max, angle)
+            if (self.stable_since is None or received - self.last_sample > MAX_AGE_S
+                    or self.stable_max - self.stable_min > math.degrees(STILL_RAD_S * SETTLE_S)):
+                self.stable_since = now
+                self.stable_min = self.stable_max = angle
+            self.last_sample = received
+        return self.stable_since is not None and self.last_sample - self.stable_since >= SETTLE_S
 
 
 class WaistPlugin:
@@ -84,7 +120,7 @@ class WaistPlugin:
         schema = action_schema(_with_lifecycle({
             "start": ([], "启动本次会话，配置允许时启用腰部控制"),
             "set_angle": (["angle_deg", "duration_s", "confirm"], "按标定中位指定绝对腰角"),
-            "center": (["duration_s", "confirm"], "仅将腰部偏航回到零位"),
+            "center": (["duration_s", "confirm"], f"仅将腰部偏航回到零位，最大回正行程 {MAX_CENTER_TRAVEL_DEG}°"),
             "status": ([], "查询实测角度、模式、当前动作和最近结果"),
             "stop": ([], "停用并取消本卡动作，等待规划器与腰部停稳反馈"),
         }), {
@@ -125,6 +161,7 @@ class WaistPlugin:
             self.halt()
             worker = self.worker
         if worker:
+            # _t800_acp_notify uses a 5 s HTTP timeout. Allow 0.5 s for teardown.
             worker.join(timeout=STOP_TIMEOUT_S + 5.5)
 
     def motion_active(self):
@@ -136,13 +173,17 @@ class WaistPlugin:
         sample = waist_feedback(frame) if age is not None and age <= MAX_AGE_S else None
         return sample, received, frame
 
-    def _guard(self, sample, motion):
+    def _guard(self, sample, frame, motion):
         if self.closed or not self.enabled:
             return "waist motion disabled"
         if motion.get("stale", True) or motion.get("current_motion_task") != "lower_body_balance":
             return "fresh lower_body_balance required"
-        if sample is None or abs(math.degrees(sample[0])) > LIMIT_DEG + TOLERANCE_DEG:
-            return "missing, stale or out-of-range waist feedback"
+        if sample is None:
+            if frame.get("age_sec") is None or len(frame.get("joints", ())) <= INDEX:
+                return "missing J12 waist feedback"
+            if frame.get("stale") or frame["age_sec"] > MAX_AGE_S:
+                return "stale J12 waist feedback"
+            return "invalid J12 angle or velocity"
         stability = self.state.dispatch("stability", {})
         if (stability.get("source_stale", True) or stability.get("state") != "stable"
                 or stability["tilt_rad"] > MAX_TILT_RAD
@@ -163,8 +204,8 @@ class WaistPlugin:
             return "motor or power fault"
         return ""
 
-    def _start_error(self, sample, frame, motion):
-        error = self._guard(sample, motion)
+    def _start_error(self, sample, frame, motion, action):
+        error = self._guard(sample, frame, motion)
         if error:
             return error
         if not self.armed:
@@ -175,11 +216,16 @@ class WaistPlugin:
             return "leg feedback unavailable or robot moving"
         if not _t800_acp_status()["configured"]:
             return "ACP transport unavailable"
+        offset = abs(math.degrees(sample[0]))
+        if offset > MAX_CENTER_TRAVEL_DEG:
+            return "waist exceeds maximum center travel"
+        if offset > NORMAL_RANGE_DEG and action != "center":
+            return "outside normal range, only center is available"
         return ""
 
-    def _ready(self):
+    def _ready(self, action):
         sample, _, frame = self._read()
-        error = self._start_error(sample, frame, self.state.dispatch("motion_state", {}))
+        error = self._start_error(sample, frame, self.state.dispatch("motion_state", {}), action)
         return math.degrees(sample[0]) if sample else None, error
 
     def dispatch(self, action, args):
@@ -204,7 +250,7 @@ class WaistPlugin:
                     if blockers:
                         result["blocked"] = "motion output active"
                     else:
-                        result["blocked"] = self._start_error(sample, frame, motion) or self.planner.waist_blocker()
+                        result["blocked"] = self.planner.waist_blocker() or self._start_error(sample, frame, motion, action)
                     if sample is None or self.closed:
                         result["state"] = "unavailable"
                 if move:
@@ -227,7 +273,7 @@ class WaistPlugin:
             if self.active:
                 return {"error": "waist is busy or still stopping"}
             ticket = self.group.motion_ticket(self.PREFIX)
-            _, error = self._ready()
+            before_pause, error = self._ready(action)
             if error:
                 return {"error": error}
             busy = self.planner.acquire_waist()
@@ -240,11 +286,13 @@ class WaistPlugin:
                 blockers = self.group.blocking_outputs(exclude=(self.PREFIX,))
                 if blockers:
                     return {"error": "motion output active", "blocking_outputs": blockers}
-                initial, error = self._ready()
+                initial, error = self._ready(action)
                 if ticket is None or ticket is not self.group.motion_ticket(self.PREFIX):
                     return {"error": "waist request cancelled before publication"}
                 if error:
                     return {"error": error}
+                if abs(initial - before_pause) > TOLERANCE_DEG:
+                    return {"error": "waist position changed during admission"}
                 distance = abs(target - initial)
                 duration = max(duration, distance / MAX_MEAN_DEG_S)
                 now = time.monotonic()
@@ -253,6 +301,8 @@ class WaistPlugin:
                 move = Move(f"t800_waist_{uuid4().hex}", target, duration, started=now,
                             remaining=distance, progress_at=now,
                             progress_step=min(MAX_PROGRESS_STEP_DEG, distance * PROGRESS_FRACTION))
+                if abs(initial) > NORMAL_RANGE_DEG:
+                    move.recovery_side = math.copysign(1, initial)
                 # Start the observer before publication. It cannot enter until admission finishes.
                 self._start_monitor(move)
                 plan = self.planner.plan_waist(math.radians(target), duration)
@@ -326,7 +376,7 @@ class WaistPlugin:
         idle, plan_error = self.planner.waist_progress(
             move.request_id, cancelled_at=move.cancel_sent_at, timeout_at=timeout_at,
         )
-        sample, received, _ = self._read()
+        sample, received, frame = self._read()
         angle = math.degrees(sample[0]) if sample else None
         if plan_error:
             self.armed = False
@@ -335,28 +385,22 @@ class WaistPlugin:
                 move.cancelling = now
                 move.stable_since = None
         elif move.cancelling is None:
-            error = self._guard(sample, self.state.dispatch("motion_state", {}))
-            if not error and move.stalled(angle, now):
-                error = "no measured progress toward waist target"
-            if move.replied is None and now - move.started > MCP_REPLY_TIMEOUT_S:
+            error = self._guard(sample, frame, self.state.dispatch("motion_state", {}))
+            if not error:
+                error = move.travel_error(angle, now)
+            if not error and move.replied is None and now - move.started > MCP_REPLY_TIMEOUT_S:
                 error = "MCP reply timeout"
-            if now - move.started > move.duration + 3:
+            if not error and now - move.started > move.duration + ARRIVAL_GRACE_S:
                 error = "waist target not confirmed"
             if error:
                 self._cancel(move, error)
 
         stopping = move.cancelling is not None
-        # Stable means multiple distinct samples after the planner's terminal frame.
         if not idle or not sample or abs(sample[1]) > STILL_RAD_S or (
                 not stopping and abs(angle - move.target) > TOLERANCE_DEG):
             move.stable_since = None
-        elif received > move.last_sample and (
-                move.stable_since is None or received - move.last_sample > MAX_AGE_S):
-            move.stable_since = now
-        if sample:
-            move.last_sample = received
-        settled = move.stable_since is not None and move.last_sample - move.stable_since >= SETTLE_S
-        return settled and (move.replied is not None or move.reported), angle
+            return False, angle
+        return move.settled(angle, received, now) and (move.replied is not None or move.reported), angle
 
     def _monitor(self, move):
         while True:
@@ -395,4 +439,5 @@ class WaistPlugin:
                         self.last["acp_sent"] = sent
             if settled or (self.closed and expired):
                 return
-            time.sleep(0.1 if move.reported else 0.02)
+            # After a timeout still sample twice per freshness window to allow recovery.
+            time.sleep(MAX_AGE_S / 2 if move.reported else 0.02)

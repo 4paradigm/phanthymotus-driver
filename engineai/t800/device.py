@@ -3935,7 +3935,11 @@ class JointPlanPlugin:
         return self._publish_request("cancel", {"request_id": request_id}, owner="waist")
 
     def _busy_locked(self) -> dict:
-        message = "joint planner is busy" if self._head_owner == "waist" else "head is busy"
+        # A direct joint_plan takes this lease only for a head plan or reset.
+        message = {
+            "joint_plan": "head is busy (joint_plan)",
+            "waist": "joint planner is busy",
+        }.get(self._head_owner, f"{self._head_owner} is busy")
         return {"error": message, "owner": self._head_owner, "request_id": self._head_request_id}
 
     def acquire_head(self, owner: str) -> dict | None:
