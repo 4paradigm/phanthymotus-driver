@@ -17,9 +17,8 @@ import time
 from urllib.parse import quote, unquote, urlsplit
 import uuid
 
-from common.snapshot_archive import StrictAcpEndpoint, acp_notify
 from common.vendor_runtime import tool
-from .controlled_spatial import ControlledSpatial, definition
+from .controlled_spatial import ControlledSpatial, NavigationCompletion, definition
 from .odometry import chassis_feedback
 from .relative_move import BaseMotion
 from .spatial_map_worker import Navigation, RPC_TIMEOUT_S
@@ -72,6 +71,10 @@ class HeliosSpatialMap(BaseMotion):
         self._operations = threading.RLock()
         self._stop_count = 0
         self._maintenance = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-map")
+        self._reaper = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-vmr-exit")
+        self._closing = None
+        self._startup_errors = {}
+        self._stopped = False
         self._last_tick = None
         self._tick_failed = False
         self._python = Path("/opt/sdk-python/bin/python3.12")
@@ -155,13 +158,13 @@ class HeliosSpatialMap(BaseMotion):
             raise
         self._stop_writer = stop_writer
         self._process = proc
+        self._startup_errors.clear()
         self._last_map_read = time.monotonic()
         threading.Thread(target=self._receive, args=(proc, reader), daemon=True).start()
 
     def _receive(self, proc, reader):
         # A full pipe blocks the worker's event loop, including stdin EOF and
-        # handle.cancel(). Drain independently even when this thread initiates
-        # shutdown under _lock. Discard snapshots once the worker is detached.
+        # handle.cancel(). Keep draining after detaching a retiring worker.
         lines = Queue(maxsize=8)
 
         def enqueue(line):
@@ -260,9 +263,7 @@ class HeliosSpatialMap(BaseMotion):
         action_id.terminal.add_done_callback(self._notify_navigation)
 
     def _notify_navigation(self, done):
-        result = done.result()
-        self._callbacks.submit(acp_notify, result["action_id"], result["state"], result, "controlled_spatial",
-                               retries=2, allow_nan=False, strict_endpoint=self._completion)
+        self._callbacks.submit(self._completion.notify, done.result())
 
     def _end_process(self):
         proc, self._process = self._process, None
@@ -276,18 +277,32 @@ class HeliosSpatialMap(BaseMotion):
             future.set_exception(ConnectionError("VMR connection closed; check chassis state before retrying"))
         self._pending.clear()
         if proc is not None:
+            # EOF on the interrupt pipe vetoes pending launches immediately.
+            # Reserve the base until the worker exits, without holding either lock.
             os.close(self._stop_writer)
-            try:
-                proc.stdin.close()
-            except BrokenPipeError:
-                pass  # The worker already closed its end.
-            try:
-                # EOF asks the worker to cancel before closing RPC. Allow an in-flight
-                # call, cancel and close to settle. Exit alone never confirms a stop.
-                proc.wait(timeout=3 * RPC_TIMEOUT_S + 2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+            self._closing = self._reaper.submit(self._reap, proc)
+
+    @staticmethod
+    def _reap(proc):
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass  # The worker already closed its end.
+        # EOF requests cancellation. Allow an in-flight call, cancel and RPC close.
+        # Process exit alone never confirms a stop.
+        try:
+            proc.wait(timeout=3 * RPC_TIMEOUT_S + 2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    def _reaping(self):
+        closing = self._closing
+        return closing is not None and (not closing.done() or closing.exception() is not None)
+
+    def _wait_for_exit(self):
+        if self._closing is not None:
+            self._closing.result()
 
     def _restart_worker(self, now):
         self._end_process()
@@ -297,7 +312,7 @@ class HeliosSpatialMap(BaseMotion):
         self._next_attempt = now + 2
 
     def _schedule_tick(self):
-        if self._last_tick is None or self._last_tick.done():
+        if not self._stopped and (self._last_tick is None or self._last_tick.done()):
             error = self._last_tick.exception() if self._last_tick else None
             if error and not self._tick_failed:
                 print(f"[helios] spatial map update failed: {error}", file=sys.stderr)
@@ -306,7 +321,8 @@ class HeliosSpatialMap(BaseMotion):
 
     def _tick(self):
         with self._lock:
-            if self._release_if_unused():
+            # A queued tick must not resume a persisted mapping session on shutdown.
+            if self._stopped or self._reaping() or self._release_if_unused():
                 return
             now = time.monotonic()
             if self._process and self._process.poll() is not None:
@@ -345,6 +361,8 @@ class HeliosSpatialMap(BaseMotion):
             if self._navigation_uncertain:
                 return {"state": "error", "error": "Navigation outcome unknown; verify task end and chassis stop "
                         "in VMR before using controlled_spatial.stop_nav(confirm_inactive=true)"}
+            if self._reaping():
+                return {"error": "another card is closing the VMR worker; wait before moving"}
             if any(a in LOCALIZATION_CHANGES for a, _ in self._pending.values()):
                 return {"error": "another card is changing the map or relocalizing; wait before moving"}
             if self._navigation or any(a in ("navigate", "resume_nav", "stop_nav") for a, _ in self._pending.values()):
@@ -397,7 +415,7 @@ class HeliosSpatialMap(BaseMotion):
                 if action == "navigate" and self._completion is None:
                     # Pin the validated destination across all pending callbacks.
                     # Recreate the driver after changing the Core address or CA.
-                    self._completion = StrictAcpEndpoint(loopback_hostname="phanthy-motus")
+                    self._completion = NavigationCompletion()
                 self._pending[ident] = (action, future)
                 try:
                     proc.stdin.write(json.dumps({"id": ident, "action": action, **args}) + "\n")
@@ -405,7 +423,9 @@ class HeliosSpatialMap(BaseMotion):
                 except OSError:
                     self._end_process()
                     raise
-            reply = future.result(timeout=25)
+            # The workbench allows 20 s. Leave time after the 10 s pose poll for
+            # the SDK calls and return the failure before the HTTP deadline.
+            reply = future.result(timeout=17 if action == "relocalize" else 25)
             if "error" in reply:
                 raise ValueError(reply["error"])
             return reply["result"]
@@ -579,11 +599,11 @@ class HeliosSpatialMap(BaseMotion):
 
     def _info(self, state):
         with self._lock:
-            busy = self._navigation_uncertain or bool(self._navigation) or any(
+            busy = self._reaping() or self._navigation_uncertain or bool(self._navigation) or any(
                 action == "navigate" or action in LOCALIZATION_CHANGES for action, _ in self._pending.values())
             return {"state": state, "busy": busy, "topic_out": self.get_tool()["topic_out"],
                     **self._catalog_info(len(self._catalog_names())), "slam_info_count": self._sample_count,
-                    "startup_error": self._data.get("message")}
+                    "startup_error": self._startup_errors.get(self.PREFIX, self._data.get("message"))}
 
     def _catalog_info(self, count):
         return {"active_map": self.display_name(), "cloud_dir": str(self.control.path.parent),
@@ -641,10 +661,21 @@ class HeliosSpatialMap(BaseMotion):
 
     def _enable(self, key):
         with self._lock:
+            if self._stopped:
+                raise RuntimeError("Spatial driver has stopped")
+            if self._reaping():
+                raise RuntimeError("VMR worker is still shutting down")
             self.control.open()
             if self._process is None:
+                try:
+                    self._launch()
+                except OSError as exc:
+                    # Failed starts do not acquire a subscription. Retain the error
+                    # across idle cleanup until this card is stopped or retried.
+                    self._startup_errors[key] = str(exc)
+                    self._data = {"state": "unavailable", "message": str(exc)}
+                    raise
                 self._data = {"state": "waiting"}
-                self._launch()
                 self.chassis.start()
             self._users.add(key)
 
@@ -668,7 +699,9 @@ class HeliosSpatialMap(BaseMotion):
 
     def stop(self):
         with self._operations, self._lock:
+            self._stopped = True
             self._users.clear()
+            self._startup_errors.clear()
             self._disconnect()
             self.cloud.pool.shutdown(wait=False, cancel_futures=True)
             if self._node is not None:
@@ -676,6 +709,7 @@ class HeliosSpatialMap(BaseMotion):
                 self._node.destroy_node()
                 self._node = self._map_publisher = None
         self._maintenance.shutdown(wait=True)
+        self._reaper.shutdown(wait=True)
         self._callbacks.shutdown(wait=True)
 
     def _inspect(self):
@@ -693,7 +727,9 @@ class HeliosSpatialMap(BaseMotion):
 
     def _card_info(self, key):
         with self._lock:
-            if key not in self._users:
+            if key in self._startup_errors:
+                state = "unavailable"
+            elif key not in self._users:
                 state = "idle"
             elif self._data["state"] == "unavailable" or self._process is None or self._process.poll() is not None:
                 state = "unavailable"
@@ -702,6 +738,8 @@ class HeliosSpatialMap(BaseMotion):
             if key == self.PREFIX:
                 return self._info(state)
             info = {"state": state, "navigation_enabled": self._navigation_enabled}
+            if key in self._startup_errors:
+                info["startup_error"] = self._startup_errors[key]
             if self._navigation_uncertain:
                 info.update(outcome_unknown=True,
                             warning="Navigation outcome unknown. Verify the chassis has stopped and the task ended in VMR.")
@@ -718,7 +756,9 @@ class HeliosSpatialMap(BaseMotion):
             if key == "controlled_spatial" and action == "stop_nav":
                 if args.get("confirm_inactive") is True:
                     with self._operations:
-                        return self.command("stop_nav", confirm_inactive=True)
+                        result = self.command("stop_nav", confirm_inactive=True)
+                        self._wait_for_exit()
+                        return result
                 return self.command("stop_nav")
             if key == "controlled_spatial" and action == "stop":
                 # Interrupt before waiting for map I/O. Card lifecycle and motion outcome are independent.
@@ -740,9 +780,11 @@ class HeliosSpatialMap(BaseMotion):
                     finally:
                         with self._lock:
                             self._users.discard(key)
+                            self._startup_errors.pop(key, None)
                             if key == self.PREFIX:
                                 self.preview_map = self._last_preview = None
                             self._release_if_unused()
+                        self._wait_for_exit()
                     return self._card_info(key)
                 if key == self.PREFIX and self._unsaved_cloud and action in ("stop_record_cloud", "save_cloud"):
                     return self._preview(action, args)

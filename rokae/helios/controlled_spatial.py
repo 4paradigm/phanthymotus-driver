@@ -1,8 +1,17 @@
 """Map-scoped named poses and Helios canvas actions."""
 
+import asyncio
+import ipaddress
+import json
 import math
+import os
 from pathlib import Path
 import sqlite3
+import ssl
+import time
+from urllib.parse import urlsplit
+
+import aiohttp
 
 from common.vendor_runtime import action_schema, tool
 from .feedback import positive_number
@@ -57,6 +66,54 @@ def definition():
     return tool("controlled_spatial", "actuator",
                 "Controlled mapping & navigation — user manually drives the robot during mapping. "
                 "Supports: start/stop mapping, tag places, list/delete maps, load map, navigate between tags.", schema)
+
+
+class NavigationCompletion:
+    """Pin the verified Core endpoint before accepting any navigation."""
+
+    def __init__(self):
+        url = os.getenv("AGENT_CORE_URL", "https://127.0.0.1:15678").rstrip("/")
+        core = urlsplit(url)
+        if (core.scheme != "https" or not core.hostname or core.port == 0 or core.username is not None
+                or "?" in url or "#" in url):
+            raise ValueError("Navigation requires an HTTPS AGENT_CORE_URL without credentials, query or fragment")
+        cert = os.getenv("AGENT_CORE_CA_CERT")
+        if not cert:
+            raise ValueError("AGENT_CORE_CA_CERT is required for navigation")
+        self.context = ssl.create_default_context(cafile=cert)
+        self.url = url + "/api/acp/complete"
+        # common.acp_notify skips loopback hostname validation and permits redirects.
+        # The local Core certificate identifies phanthy-motus, even over a loopback IP.
+        try:
+            local = ipaddress.ip_address(core.hostname).is_loopback
+        except ValueError:
+            local = core.hostname == "localhost"
+        self.server_hostname = "phanthy-motus" if local else core.hostname
+
+    def notify(self, result):
+        ident = result["action_id"]
+        try:
+            body = json.dumps({"action_id": ident, "status": result["state"], "result": result,
+                               "tool": "controlled_spatial", "ts": time.time()}, allow_nan=False).encode()
+            asyncio.run(self._send(body))
+        except Exception as exc:
+            print(f"[controlled_spatial] ACP callback failed for action {ident}: {str(exc)[:256]!r}", flush=True)
+
+    async def _send(self, body):
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as client:
+            for attempt in range(3):
+                if attempt:
+                    await asyncio.sleep(.5 * attempt)
+                try:
+                    async with client.post(self.url, data=body, headers={"Content-Type": "application/json"},
+                                           ssl=self.context, server_hostname=self.server_hostname,
+                                           allow_redirects=False) as response:
+                        if 200 <= response.status < 300:
+                            return
+                        raise RuntimeError(f"HTTP {response.status}")
+                except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError):
+                    if attempt == 2:
+                        raise
 
 
 def _pose_coordinates(values):
