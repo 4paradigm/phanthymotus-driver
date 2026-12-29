@@ -68,11 +68,71 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(receipt["bytes"], 3)
         self.assertEqual(receipt["name"], "实验.py")
 
+    def test_list_and_select_by_name(self):
+        backend = Mock()
+        card = ScriptCard(backend)
+        self.assertEqual(card.dispatch("list", {}), {"total": 0, "scripts": []})
+        _, first = self.upload("a", "abc", "A.py")
+        _, second = self.upload("b", "test", "实验.py")
+        path = Path(second["path"])
+        path.with_name("link").symlink_to(path)
+        items = card.dispatch("list", {})["scripts"]
+        self.assertEqual([row["name"] for row in items], ["A.py", "实验.py"])
+        self.assertEqual(items[1], {"name": "实验.py", "bytes": 4, "date": path.parent.parent.name,
+                                    "upload_id": path.parent.relative_to(self.root).as_posix()})
+        for name in ("", " ", None, "不存在", "../A.py", "/A.py"):
+            with self.assertRaises(ValueError):
+                card.dispatch("run_script", {"name": name, "script_file": first["path"]})
+        backend.run_script.assert_not_called()
+        card.dispatch("run_script", {"name": " 实验.PY ", "script_file": first["path"]})
+        backend.run_script.assert_called_once_with(path)
+        old = self.root / "2001-01-01" / "script-old" / "A.py"
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"old")
+        with self.assertRaisesRegex(ValueError, "同名"):
+            card.dispatch("run_script", {"name": "A.py"})
+
+    def test_rename_preserves_content_and_rejects_stale_or_conflicting_names(self):
+        _, saved = self.upload("a", "original", "old.py")
+        item = self.card.dispatch("list", {})["scripts"][0]
+        old = Path(saved["path"])
+        _, other = self.upload("b", "other", "Other.py")
+        for name in ("", None, "../x", "a/b", "a.", "OTHER.py", "测" * 70):
+            with self.assertRaises(ValueError):
+                self.card.dispatch("rename", {**item, "new_name": name})
+        self.assertEqual(Path(other["path"]).read_bytes(), b"other")
+        renamed = self.card.dispatch("rename", {**item, "new_name": "新脚本.py"})
+        self.assertEqual(renamed, {"name": "新脚本.py", "upload_id": item["upload_id"]})
+        self.assertFalse(old.exists())
+        self.assertEqual(old.with_name("新脚本.py").read_bytes(), b"original")
+        with self.assertRaises(ValueError):
+            self.card.dispatch("rename", {**item, "new_name": "stale.py"})
+        self.assertEqual(self.card.dispatch("delete", {**renamed, "confirm": True})["deleted"], "新脚本.py")
+
+    def test_delete_requires_confirmation_and_original_upload(self):
+        _, saved = self.upload("a", "test")
+        item = self.card.dispatch("list", {})["scripts"][0]
+        args = {"name": item["name"], "upload_id": item["upload_id"]}
+        path = Path(saved["path"])
+        for changes in ({}, {"confirm": False}, {"confirm": "true"}, {"confirm": 1},
+                        {"confirm": True, "name": "../实验.py"}, {"confirm": True, "upload_id": "bad"}):
+            with self.assertRaises(ValueError):
+                self.card.dispatch("delete", {**args, **changes})
+            self.assertEqual(path.read_bytes(), b"test")
+        args["confirm"] = True
+        self.assertEqual(self.card.dispatch("delete", args)["deleted"], item["name"])
+        self.assertFalse(path.exists())
+        self.assertEqual(self.card.dispatch("list", {})["scripts"], [])
+        _, new = self.upload("b", "new")
+        with self.assertRaises(ValueError):
+            self.card.dispatch("delete", args)
+        self.assertEqual(Path(new["path"]).read_bytes(), b"new")
+
     def test_run_script(self):
         schema = self.card.get_tool()["inputSchema"]
         action = schema["properties"]["action"]
         self.assertEqual(action["default"], "check_upload")
-        self.assertEqual(action["enum"], ["check_upload", "run_script"])
+        self.assertEqual(action["enum"], ["check_upload", "list", "run_script", "rename", "delete"])
         self.assertEqual(schema["x-completion"]["actions"], ["run_script"])
         content = "# 示例 & + %\nraise AssertionError"
         _, saved = self.upload("script-1", content)
