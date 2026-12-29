@@ -91,7 +91,6 @@ def test_live_writer_and_watchdog(monkeypatch):
     sdk.publish_servo_position.return_value = True
     factory = Mock(return_value=sdk)
     monkeypatch.setattr(servo, "ArmSdkChannel", factory)
-    monkeypatch.setattr(servo, "RAMP_HZ", 1)
     monkeypatch.setattr(servo.time, "sleep", lambda _: None)
     assert start(card)["state"] == "running"
     assert card.occupies_arms()
@@ -118,18 +117,18 @@ def test_live_writer_and_watchdog(monkeypatch):
 
 
 @pytest.mark.parametrize("conflict", ["arm", "servo", "servo_eef", "teleop_control"])
-def test_exclusive_live_config(conflict):
+def test_peer_registration_is_allowed(conflict):
     plugins = dict(state=dict(enabled=True), loco=dict(enabled=True), arm_servo=dict(dry_run=False))
     cfg = dict(plugins=plugins)
     servo.validate_config(cfg)
     (cfg if conflict == "teleop_control" else plugins)[conflict] = dict(enabled=True)
-    with pytest.raises(ValueError, match="exclusive"):
-        servo.validate_config(cfg)
+    servo.validate_config(cfg)
 
 
 @pytest.mark.parametrize("model", ["g1_23", "g1_29"])
 def test_actucore_ik(model):
-    ik_module = pytest.importorskip("actucore.plugins.ik.plugin")
+    ik_module = pytest.importorskip(
+        "actucore.plugins.ik.plugin", reason="add ActuCore PR #544 checkout to PYTHONPATH")
     card, motors = setup_card(model)
     n = len(card.ids)//2
     motors[16].q, motors[23].q = .35, -.35
@@ -279,3 +278,124 @@ def test_large_in_range_target_only_advances_one_step_per_frame():
     assert card.last == (servo.STEP,) * 10
     card.tick()
     assert card.frames == 1 and not card.paused
+
+
+@pytest.mark.parametrize("mode", [0, 3, 7])
+def test_reject_801_before_open_and_during_motion(mode, monkeypatch):
+    card, _ = setup_card(dry_run=False)
+    sdk = Mock(weight=0.)
+    factory = Mock(return_value=sdk)
+    monkeypatch.setattr(servo, "ArmSdkChannel", factory)
+    monkeypatch.setattr(servo.time, "sleep", lambda _: None)
+    ok = card.get_fsm
+
+    def invalid():
+        return dict(fsm_id=801, fsm_mode=mode, ts=time.time())
+
+    card.get_fsm = invalid
+    assert start(card)["state"] == "error"
+    factory.assert_not_called()
+    card.get_fsm = ok
+    assert start(card)["state"] == "running"
+    card.get_fsm = invalid
+    card.receive(command(card), card.generation)
+    assert card.paused and not card.frames
+
+
+def test_shutdown_always_cleans_resources(monkeypatch, caplog):
+    card, _ = setup_card(dry_run=False)
+    node = card.node
+    sdk = Mock(weight=0.)
+    monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
+    monkeypatch.setattr(servo.time, "sleep", lambda _: None)
+    assert start(card)["state"] == "running"
+    sdk.weight = 1.
+    sdk.publish_servo_position.return_value = False
+    card.stop()
+    assert "shutdown handback failed" in caplog.text
+    sdk.close.assert_called_once()
+    card.executor.remove_node.assert_called_once_with(node)
+    node.destroy_node.assert_called_once()
+
+
+def test_watchdog_waits_for_new_observation_and_logs_once(caplog):
+    card, _ = setup_card()
+    start(card)
+    card.receive(command(card), card.generation)
+    now = card.sink._last_apply_ms
+    card.sink._clock = lambda: now
+    for _ in range(7):
+        now += servo.WATCHDOG_MS
+        card.tick()
+    assert card.dispatch("info", {})["state"] == "stood_down"
+    assert caplog.text.count("holding last target") == 1
+    assert caplog.text.count("watchdog escalated") == 1
+    card.receive(command(card, seq=2, obs_stamp_ms=card.observation_floor), card.generation)
+    assert card.frames == 1
+    stamp = card.observation_floor + 1
+    card.receive(command(card, seq=3, stamp_ms=stamp, obs_stamp_ms=stamp), card.generation)
+    assert card.frames == 2 and card.dispatch("info", {})["state"] == "running"
+    assert caplog.text.count("resumed from stood_down") == 1
+
+
+@pytest.mark.parametrize("peer_name", ["arm", "servo", "servo_eef"])
+def test_live_ownership_both_directions(peer_name, monkeypatch):
+    card, _ = setup_card(dry_run=False)
+    peer = Mock(PREFIX=peer_name)
+    guard = servo.ArmOwnership(card, peer, [card])
+    sdk = Mock(weight=0.)
+    monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
+    monkeypatch.setattr(servo.time, "sleep", lambda _: None)
+    args = {"input_topic": "/ik"}
+    peer.occupies_arms.return_value = True
+    assert "error" in guard.dispatch(card, "start", args)
+    assert not guard.busy()
+    peer.occupies_arms.side_effect = lambda: not guard.busy()
+    assert guard.dispatch(card, "start", args)["state"] == "running"
+    guard.dispatch(card, "pause", {})
+    assert guard.busy()
+    action = "execute" if peer_name == "arm" else "start"
+    assert "error" in guard.dispatch(peer, action, {})
+    peer.dispatch.assert_not_called()
+    guard.dispatch(card, "stop", {})
+    assert not guard.busy()
+    guard.dispatch(peer, action, {})
+    peer.dispatch.assert_called_once()
+
+
+def test_single_topic_only():
+    card, _ = setup_card()
+    assert card.dispatch("start", {"input_topics": ["/a", "/b"]})["state"] == "error"
+    assert card.dispatch("start", {"input_topics": {"in": "/ik"}})["input"] == "/ik"
+
+
+def test_short_watchdog_hold_recovers_without_new_session(caplog):
+    card, _ = setup_card()
+    start(card)
+    card.receive(command(card), card.generation)
+    sink = card.sink
+    sink._clock = lambda: sink._last_apply_ms + servo.WATCHDOG_MS
+    card.tick()
+    assert card.dispatch("info", {})["state"] == "holding"
+    card.receive(command(card, seq=2), card.generation)
+    assert card.frames == 2 and card.sink is sink
+    assert card.dispatch("info", {})["state"] == "running"
+    assert "resumed from holding" in caplog.text
+
+
+def test_no_teleop_gesture_stays_owned_until_confirmed_release():
+    import ast
+    tree = ast.parse((G1 / "device.py").read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ArmActionPlugin")
+    ns = {"_ARM_ID_MAP": {}}
+    exec(compile(ast.Module(body=[cls], type_ignores=[]), "device.py", "exec"), ns)
+    client = Mock()
+    client.ExecuteAction.side_effect = [0, 1, 0]
+    arm = ns["ArmActionPlugin"]({}, "test", None, client)
+    assert not arm.occupies_arms()
+    arm.dispatch("execute", {"action_id": 26})
+    assert arm.occupies_arms()
+    arm.dispatch("release", {})
+    assert arm.occupies_arms()
+    arm.dispatch("release", {})
+    assert not arm.occupies_arms()

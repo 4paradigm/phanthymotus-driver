@@ -24,17 +24,16 @@ def sample(now=1_000_000_000):
 def test_default_registration_and_packaged_geometry_are_complete():
     config = yaml.safe_load((DRIVER/'config.yaml').read_text())
     assert 'motion_control' not in config
-    from arm_servo import validate_config
-    validate_config(config)
-    servo = config['plugins']['arm_servo']
-    assert servo['enabled'] is True and servo['dry_run'] is False
-    assert servo['model'] == 'g1_23'
-    assert config['teleop_control']['enabled'] is False
+    assert config['teleop_control']['enabled'] is True
     assert config['teleop_control']['calibration_path'] == '/work/motion/body23_fixed_hand.json'
     market = yaml.safe_load((DRIVER/'driver.yaml').read_text())
-    assert {'name': 'arm_servo', 'type': 'actuator'} in market['cards']
-    disabled = {'arm', 'servo', 'servo_eef', 'teleop_control', 'g1_teaching', 'motion_speed_control'}
-    assert disabled.isdisjoint(card['name'] for card in market['cards'])
+    assert {'name': 'teleop_control', 'type': 'actuator'} in market['cards']
+    assert {'name': 'motion_speed_control', 'type': 'actuator'} in market['cards']
+    servo = config['plugins']['arm_servo']
+    assert servo == dict(enabled=False, model='g1_23', dry_run=True)
+    assert config['plugins']['arm']['enabled'] is True
+    for name in ('arm', 'arm_servo', 'g1_teaching'):
+        assert {'name': name, 'type': 'actuator'} in market['cards']
     profile = json.loads(PROFILE.read_text())
     assert 'acceptance' not in profile and 'locked_joints' not in profile
     assert profile['runtime_baseline'] == 'fresh_low_state'

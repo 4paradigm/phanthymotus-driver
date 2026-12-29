@@ -45,6 +45,7 @@ from audio_msgs.msg import AudioChunk
 
 from unitree_sdk2py.g1.audio.g1_audio_client import AudioClient
 from pointcloud_utils import gravity_align_inplace
+from g1_joints import skeleton
 import sport_mode_state as _SMS
 
 # ── 常量 ──────────────────────────────────────────────────────────────────────
@@ -2190,6 +2191,7 @@ class ArmActionPlugin:
         self._client = arm_client
         self._stream = None
         self._teleop_control = None
+        self._gesture_owned = False
 
     def get_tool(self) -> dict:
         tool = {
@@ -2237,7 +2239,7 @@ class ArmActionPlugin:
 
     def occupies_arms(self) -> bool:
         stream = self._stream
-        return bool(stream.status()["ownership_held"]) if stream is not None else False
+        return bool(stream.status()["ownership_held"]) if stream is not None else self._gesture_owned
 
     def observes_arm_sdk(self) -> bool:
         stream = self._stream
@@ -2277,10 +2279,15 @@ class ArmActionPlugin:
                 with self._stream.legacy():
                     ret = self._client.ExecuteAction(action_id)
             else:
+                self._gesture_owned = True
                 ret = self._client.ExecuteAction(action_id)
+                if action_id == 99 and ret == 0:
+                    self._gesture_owned = False
             return {"ret": ret, "action_id": action_id, "gesture": _ARM_ID_MAP.get(action_id, "unknown")}
         elif action == "release":
             ret = self._client.ExecuteAction(99)
+            if ret == 0:
+                self._gesture_owned = False
             return {"ret": ret, "action_id": 99, "gesture": "release arm"}
         return None
 
@@ -2368,7 +2375,6 @@ class _LowStateNode(Node):
                     "temp": list(m.temperature),
                 })
             joints_out = String()
-            from g1_joints import skeleton
             joints_out.data = json.dumps(skeleton(joints, msg.imu_state.quaternion, stamp_ms))
             self._joints_pub.publish(joints_out)
 

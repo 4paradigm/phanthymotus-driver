@@ -648,6 +648,19 @@ def test_step_within_limit_is_untouched():
 
 # ── 5. hard limits ───────────────────────────────────────────────────────────
 
+@pytest.mark.parametrize("target", [-1.01, 1.01])
+def test_step_clamp_cannot_hide_illegal_target(target):
+    clock = FakeClock()
+    applied = []
+    sink = make_sink(clock, lambda values, _: applied.append(values))
+    sink.rebase((0., 0.))
+    result = sink.submit(message(clock, [target, .02]))
+    assert result.verdict == Verdict.REJECTED and "outside" in result.reason
+    assert not applied
+    assert sink.submit(message(clock, [.5, .02], seq=2)).verdict == Verdict.CLAMPED
+    assert applied == [(.1, .02)]
+
+
 def test_out_of_bounds_command_is_rejected_whole_not_clamped_to_the_bound():
     """Clamping to a joint limit invents a trajectory nobody validated."""
     clock, apply = FakeClock(), Recorder()

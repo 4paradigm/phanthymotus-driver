@@ -1,18 +1,21 @@
 """ActuCore IK joint stream for G1. Bundle startup only publishes the model."""
 import json
-import math
+import logging
 from pathlib import Path
 import threading
 import time
 import xml.etree.ElementTree as ET
 
 from common.control import ControlSink, parse_descriptor
-from arm_sdk import ArmSdkChannel, HANDBACK_S, RAMP_HZ, TAKEOVER_S
+from arm_sdk import ArmSdkChannel, HANDBACK_S, RAMP_HZ, TAKEOVER_S, ramp_weights
 from g1_joints import NAMES
+
+log = logging.getLogger(__name__)
 
 MODELS = {"g1_23": ("g1_23dof.urdf", 5), "g1_29": ("g1_model.urdf", 7)}
 HZ = 30
-STEP = 0.3 / HZ
+NOMINAL_SPEED = 0.3
+STEP = NOMINAL_SPEED / HZ
 WATCHDOG_MS = 250
 
 
@@ -23,9 +26,47 @@ def validate_config(cfg):
     if plugins["arm_servo"].get("dry_run", True) is False:
         if not plugins.get("loco", {}).get("enabled"):
             raise ValueError("live arm_servo requires loco FSM feedback")
-        if (cfg.get("teleop_control", {}).get("enabled") or
-                any(plugins.get(k, {}).get("enabled") for k in ("servo", "servo_eef", "arm"))):
-            raise ValueError("live arm_servo requires exclusive arms: disable teleop_control, arm, servo and servo_eef")
+
+
+class ArmOwnership:
+    """Serialize SDK claims. Teleop may claim from a worker outside bundle dispatch."""
+
+    def __init__(self, card, arm, servos):
+        self.card = card
+        self.peers = [p for p in [arm, *servos] if p is not None and p is not card]
+        self.claim = threading.Lock()
+        self.reserved = threading.Event()
+
+    def busy(self):
+        # Never take the card lock under the teleop stream lock.
+        return self.reserved.is_set() or self.card.channel is not None
+
+    def dispatch(self, plugin, action, args):
+        if plugin is self.card:
+            claiming = action in ("start", "resume")
+        elif any(plugin is peer for peer in self.peers):
+            claiming = action in ("start", "resume", "execute", "release", "finish")
+        else:
+            claiming = False
+        if not claiming:
+            return plugin.dispatch(action, args)
+        if not self.claim.acquire(blocking=False):
+            return {"error": "arm takeover in progress"}
+        try:
+            if plugin is self.card:
+                # Reserve before inspecting the stream under its own lock. Its
+                # claim path only reads the event, avoiding a lock inversion.
+                self.reserved.set()
+                for peer in self.peers:
+                    if peer.occupies_arms():
+                        return {"error": f"{peer.PREFIX} owns arms, release it first"}
+            elif self.busy():
+                return {"error": "arm_servo owns arms, stop it first"}
+            return plugin.dispatch(action, args)
+        finally:
+            if plugin is self.card:
+                self.reserved.clear()
+            self.claim.release()
 
 
 def model_descriptor(model, topic):
@@ -52,9 +93,9 @@ def model_descriptor(model, topic):
                    for i, k in enumerate(("arm_l", "arm_r"))],
         "limits": {"lower": [float(j.attrib["lower"]) for j in limits],
                    "upper": [float(j.attrib["upper"]) for j in limits],
-                   "max_velocity": [0.6] * len(ids), "max_delta_per_step": [STEP] * len(ids)},
+                   "max_velocity": [2 * NOMINAL_SPEED] * len(ids), "max_delta_per_step": [STEP] * len(ids)},
         "rate": dict(expected_hz=HZ, max_hz=HZ, watchdog_ms=WATCHDOG_MS,
-                     max_obs_age_ms=250, max_command_ttl_ms=WATCHDOG_MS),
+                     max_obs_age_ms=WATCHDOG_MS, max_command_ttl_ms=WATCHDOG_MS),
         "force_torque": None,
     }
     return ids, xml, descriptor
@@ -76,6 +117,7 @@ class G1ArmServo:
         self.node = self.sub = self.channel = self.sink = None
         self.topic = self.error = ""
         self.frames = self.generation = 0
+        self.watchdog_state = None
         self.paused = self.releasing = False
         self.last = None
 
@@ -138,7 +180,7 @@ class G1ArmServo:
             raise RuntimeError("invalid measured angles")
         if not self.dry:
             fsm = self.get_fsm()
-            if fsm.get("fsm_id") not in (500, 801) or not 0 <= time.time() - fsm.get("ts", 0) <= .5:
+            if fsm.get("fsm_id") != 500 or not 0 <= time.time() - fsm.get("ts", 0) <= .5:
                 raise RuntimeError("missing or incompatible G1 FSM")
         return q
 
@@ -147,15 +189,13 @@ class G1ArmServo:
             raise RuntimeError("rt/arm_sdk write failed")
 
     def _ramp(self, up):
-        steps = int(RAMP_HZ * (TAKEOVER_S if up else HANDBACK_S))
-        initial = self.channel.weight
-        for i in range(1, steps + 1):
-            t = i / steps
+        duration = TAKEOVER_S if up else HANDBACK_S
+        for weight in ramp_weights(0. if up else self.channel.weight, 1. if up else 0., duration):
             if up:
                 if self.interrupt.is_set():
                     raise RuntimeError("arm takeover interrupted")
                 self.last = self._feedback()
-            self._write(self.last, t*t if up else initial*(1-t))
+            self._write(self.last, weight)
             time.sleep(1 / RAMP_HZ)
 
     def _apply(self, values, gripper):
@@ -168,28 +208,42 @@ class G1ArmServo:
             self._write(values, 1.)
         self.last = values
         self.frames += 1
+        if self.watchdog_state:
+            log.warning("arm_servo resumed from %s on valid command", self.watchdog_state)
+            self.watchdog_state = None
 
     def _hold(self):
-        # IK emits no commands between finite moves. Keep the last position
-        # and the sink's sequence history until a fresh frame passes all checks.
-        self.error = "command watchdog: holding last target"
+        if not self.watchdog_state:
+            self.watchdog_state = "holding"
+            self.error = "command watchdog: holding last target"
+            log.warning("arm_servo holding last target, valid input will resume motion")
+
+    def _stand_down(self):
+        # Finite IK moves have idle gaps. Do not drop a load or reset sequence
+        # history. Require a new observation after escalation before resuming.
+        self.watchdog_state = "stood_down"
+        self.observation_floor = time.time_ns() // 1_000_000
+        self.error = "watchdog escalated: waiting for fresh observation and command"
+        log.warning("arm_servo %s, retaining arms until stop", self.error)
 
     def _listen(self, topic):
         self._feedback()
         self.generation += 1
         self.sink = ControlSink(
-            self.desc, self._apply, on_watchdog=self._hold, on_abort=self._hold,
+            self.desc, self._apply, on_watchdog=self._hold, on_abort=self._stand_down,
             require_observation=True, require_live_lease=True, max_ttl_ms=WATCHDOG_MS,
             future_tolerance_ms=50, min_stamp_ms=int(time.time()*1000))
         # Seed the first step at takeover and resume. Pause retains the last
         # commanded position even if the measured joints have drifted.
         self.sink.rebase(self.last)
         self.sub = self._subscribe(topic, self.generation)
+        self.watchdog_state = None
         self.topic, self.paused, self.error = topic, False, ""
 
     def _detach(self):
         self.generation += 1
         self.sink = None
+        self.watchdog_state = None
         if self.sub is not None:
             self.node.destroy_subscription(self.sub)
             self.sub = None
@@ -219,7 +273,12 @@ class G1ArmServo:
                     topics = args.get("input_topics") or []
                     if isinstance(topics, dict):
                         topics = list(topics.values())
-                    topic = args.get("input_topic") or (topics[0] if len(topics) == 1 else "")
+                    # A single writer is required for this dual-arm stream.
+                    if not isinstance(topics, (list, tuple)) or len(topics) > 1:
+                        raise ValueError("connect one control/joint topic")
+                    topic = args.get("input_topic") or (topics[0] if topics else "")
+                    if topics and topic != topics[0]:
+                        raise ValueError("conflicting input topics")
                     if not isinstance(topic, str) or not topic.startswith("/") or self.node is None:
                         raise ValueError("connect one absolute control/joint topic and start ROS first")
                     self.interrupt.clear()
@@ -232,10 +291,12 @@ class G1ArmServo:
                             self.channel.open()
                             self._ramp(True)
                         self._listen(topic)
+                        log.warning("arm_servo started dry_run=%s", self.dry)
                     except Exception:
                         self._release()
                         raise
-                elif action == "pause" and self.topic:
+                elif action == "pause" and self.topic and not self.paused:
+                    log.warning("arm_servo paused")
                     self.paused = True
                     self._detach()
                 elif action == "resume":
@@ -244,14 +305,20 @@ class G1ArmServo:
                     self._detach()
                     self.interrupt.clear()
                     self._listen(self.topic)
+                    log.warning("arm_servo resumed by operator")
                 elif action == "stop":
+                    active = bool(self.topic or self.channel)
                     self._release()
+                    if active:
+                        log.warning("arm_servo stopped, arms released")
                 elif action not in ("pause", "info"):
                     return None
             except Exception as exc:
                 self.error = str(exc)
+                log.error("arm_servo %s failed: %s", action, exc)
                 return dict(state="error", message=self.error)
-            return dict(state="paused" if self.paused else "running" if self.topic else "idle",
+            state = "paused" if self.paused else self.watchdog_state or ("running" if self.topic else "idle")
+            return dict(state=state,
                         input=self.topic, dry_run=self.dry, model=self.model, accepted_frames=self.frames,
                         control_interface=self.raw, last_error=self.error,
                         sink=self.sink.stats() if self.sink else None)
@@ -264,18 +331,16 @@ class G1ArmServo:
                 self.sink.tick()
                 if not self.paused:
                     command = json.loads(data)
-                    # ControlSink checks physical bounds after step clamping.
-                    # Do not let clamping hide an out-of-range absolute target.
-                    raw = command.get("values") if isinstance(command, dict) else None
-                    if isinstance(raw, list) and len(raw) == self.desc.dof:
-                        for v, lo, hi in zip(raw, self.desc.lower, self.desc.upper):
-                            if type(v) in (int, float) and not lo <= v <= hi:
-                                self.error = "target outside joint limits"
-                                return
+                    if self.watchdog_state == "stood_down" and isinstance(command, dict):
+                        stamp = command.get("obs_stamp_ms")
+                        if type(stamp) not in (int, float) or stamp <= self.observation_floor:
+                            self.error = "waiting for post-watchdog observation"
+                            return
                     outcome = self.sink.submit(command)
                     self.error = outcome.reason
             except Exception as exc:
                 self.paused, self.error = True, str(exc)
+                log.error("arm_servo fault pause: %s", exc)
 
     def tick(self):
         with self.lock:
@@ -285,12 +350,29 @@ class G1ArmServo:
                     self.sink.tick()
                 except Exception as exc:
                     self.paused, self.error = True, str(exc)
+                    log.error("arm_servo fault pause: %s", exc)
 
     def stop(self):
+        # Bundle shutdown cannot retry like an explicit dispatch("stop").
         self.interrupt.set()
         with self.lock:
-            self._release()
+            try:
+                self._release()
+            except Exception:
+                log.exception("arm_servo shutdown handback failed, verify robot before reuse")
+                if self.channel is not None:
+                    try:
+                        self.channel.close()
+                    except Exception:
+                        log.exception("arm_servo channel close failed")
+                    self.channel = None
             if self.node is not None:
-                self.executor.remove_node(self.node)
-                self.node.destroy_node()
+                try:
+                    self.executor.remove_node(self.node)
+                except Exception:
+                    log.exception("arm_servo executor cleanup failed")
+                try:
+                    self.node.destroy_node()
+                except Exception:
+                    log.exception("arm_servo node cleanup failed")
                 self.node = None

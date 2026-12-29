@@ -771,8 +771,15 @@ def _joints_tool(self) -> dict:
 
 **3. Joint data format (published on the topic)**
 
+For time-sensitive consumers such as IK, include the observation time in
+`stamp_ms` (Unix milliseconds). G1 subtracts the monotonic age of the
+LowState sample from the host wall clock. This preserves sample age through
+downsampling. Never substitute the time of JSON publication, a raw device
+tick or a monotonic counter. Consumers propagate this value as `obs_stamp_ms`.
+
 ```json
 {
+  "stamp_ms": 1798516101380,
   "joints": [
     {"idx": 0, "name": "FL_hip_joint", "q": 0.123, "dq": 0.45, "tau": 1.2},
     {"idx": 1, "name": "FL_thigh_joint", "q": -0.5, "dq": 0.0, "tau": 0.8}

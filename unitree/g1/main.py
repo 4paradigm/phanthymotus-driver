@@ -88,6 +88,7 @@ class G1DeviceBundle:
         self._smart_motion = smart_motion
         plugins_cfg = cfg.get("plugins", {})
         self._waist = None
+        self._arm_ownership = None
         load_waist = plugins_cfg.get("waist", {}).get("enabled", False)
         self._low_state = None
         if (load_waist or plugins_cfg.get('state', {}).get('enabled', False)
@@ -239,7 +240,9 @@ class G1DeviceBundle:
             effective = dict(control_cfg)
             effective['servo_position'] = True
             stream = ArmStreamExecutor(effective, namespace, arm_client, low_state=self._low_state,
-                                       legacy_busy=lambda: self._waist is not None and self._waist.busy)
+                                       legacy_busy=lambda: ((self._waist is not None and self._waist.busy)
+                                                            or (self._arm_ownership is not None
+                                                                and self._arm_ownership.busy())))
             motion = MotionControl(dict(effective), stream)
             stream.motion_control = motion
             arm._stream = stream
@@ -271,6 +274,10 @@ class G1DeviceBundle:
             servos.append(servo_eef)
             self._plugins.append(servo_eef)
             print("[bundle] G1ServoEefPlugin loaded")
+
+        if hasattr(self, "_arm_servo") and not self._arm_servo.dry:
+            from arm_servo import ArmOwnership
+            self._arm_ownership = ArmOwnership(self._arm_servo, arm_plugin, servos)
 
         if load_waist:
             if not plugins_cfg.get("loco", {}).get("enabled", False):
@@ -430,7 +437,9 @@ class G1DeviceBundle:
                                    or tool_name in ("loco", "switch_mode", "switch_mode_expert", "spatial"))
                     interrupts_motion = tool_name == "smart_motion" and action == "interrupt_motion"
                     if interrupts_motion and hasattr(self, "_arm_servo"):
-                        self._arm_servo.dispatch("pause", {})
+                        paused = self._arm_servo.dispatch("pause", {})
+                        if paused and paused.get("state") == "error":
+                            print(f"[bundle] arm_servo interrupt failed: {paused}", flush=True)
                     waist_card = getattr(self, "_waist", None)
                     if waist_card and (interrupts_motion or
                                        tool_name in ("loco", "loco_relative_move") and action == "stop_move"):
@@ -443,6 +452,8 @@ class G1DeviceBundle:
                     try:
                         if point and tool_name != "loco_relative_move" and (is_base or interrupts_motion) and tool_def["type"] == "actuator":
                             result = point.dispatch_base(p, action, args)
+                        elif getattr(self, "_arm_ownership", None) is not None:
+                            result = self._arm_ownership.dispatch(p, action, args)
                         else:
                             result = p.dispatch(action, args)
                     finally:

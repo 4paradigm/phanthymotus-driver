@@ -46,14 +46,14 @@ plugins:
       position_jump_slack_m: 0.1
       angle_jump_slack_deg: 10
   arm_servo:
-    enabled: true
-    model: g1_23  # g1_23 (5+5) or g1_29 (7+7)
-    dry_run: false  # Live: starting the arm_servo card takes control of both arms.
-  arm:
     enabled: false
+    model: g1_23  # g1_23 (5+5) or g1_29 (7+7)
+    dry_run: true  # Live start takes control of both arms.
+  arm:
+    enabled: true
   # 转腰控制（与 servo 不同）：servo 收模型的连续关节流，start 之后每一帧都能动关节，
   # 所以默认关闭；waist 每次 turn 是一个有界动作，每次都要 confirm=true，限速 0.6 rad/s，
-  # 自动交还（keep=true 除外），与 arm_servo 共用 rt/arm_sdk，不能同时接管；
+  # 自动交还（keep=true 除外），和同样默认开启、同样动双臂的 arm 手势卡同级；
   # 加载后停用，要由人发 start（在画布开启智能控制时发出）。
   waist:
     enabled: true
@@ -166,9 +166,10 @@ safety_harness:
   motor_temp_decel: 75
   motor_temp_stop: 85
 
-# Keep teleoperation disabled while live arm_servo owns the arms.
+# Register the dual-arm card by default; registration does not acquire or move arms.
+# Canvas start plus fresh tracked input and both grips are required for motion.
 teleop_control:
-  enabled: false
+  enabled: true
   data_dir: /opt/phanthy-motus/data/g1
   # Internal deployment setting; Canvas users do not select an execution mode.
   mode: live

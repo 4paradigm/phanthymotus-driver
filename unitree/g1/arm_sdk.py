@@ -211,6 +211,14 @@ def detect_dex1(motor_state, timeout_s: float = DEX1_STATE_TIMEOUT_S) -> str:
     return "external" if seen else ""
 
 
+def ramp_weights(start, end, seconds):
+    """Shared takeover and handback curve. Callers perform each write and sleep."""
+    steps = max(1, int(seconds * RAMP_HZ))
+    for i in range(1, steps + 1):
+        weight = start + (end - start) * (i / steps)
+        yield weight * weight if end > start else weight
+
+
 class ArmSdkChannel:
     """一条 arm_sdk 发布链路，外加两只 Dex1。
 
@@ -613,13 +621,8 @@ class ArmSdkChannel:
         publisher, message = self._arm_pub, self._message
         if publisher is None or message is None:
             return
-        steps = max(1, int(seconds * RAMP_HZ))
         period = 1.0 / RAMP_HZ
-        for i in range(1, steps + 1):
-            fraction = i / steps
-            weight = start + (end - start) * fraction
-            # 接管走平方曲线（前段更慢），交还走线性 —— 和官方例程一致。
-            blended = weight * weight if end > start else weight
+        for blended in ramp_weights(start, end, seconds):
             self._weight = max(0.0, min(1.0, blended))
             target = self._last_target
             if target is not None:

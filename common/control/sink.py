@@ -271,6 +271,11 @@ class ControlSink:
         if outcome is not None:
             return self._count(outcome)
 
+        # Check the requested target before step clamping can mask a violation.
+        outcome = self._check_bounds(message["values"])
+        if outcome is not None:
+            return self._count(outcome)
+
         hold_on_expiry = self._hold_on_command_expiry and any(message["values"])
         freshness = self._check_freshness(message, self._wall_clock(), hold_on_expiry=hold_on_expiry)
         if isinstance(freshness, Outcome):
@@ -683,7 +688,7 @@ class ControlSink:
                 clamped.append(self.descriptor.joint_names[offset])
         return tuple(out), clamped
 
-    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
+    def _check_bounds(self, values) -> Outcome | None:
         """5. Physical limits. Reject the whole command; never clamp to the bound.
 
         The opposite of step clamping, and deliberately so. Clamping to a joint
@@ -712,6 +717,13 @@ class ControlSink:
                     f"[{lo}, {hi}]",
                 )
 
+        return None
+
+    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
+        # The applied step must also be legal (e.g. after a rebase).
+        outcome = self._check_bounds(values)
+        if outcome is not None:
+            return outcome
         max_velocity = self.descriptor.max_velocity
         if max_velocity is None or self._last_values is None or self._last_apply_ms is None:
             return None
