@@ -2,10 +2,10 @@
 
 Runs inside the factory motion container. It reads the left arm's joint states
 and the factory torque observer through the board's own bridge, and writes
-position targets for the five joints that have been measured into the factory
-command buffer. The wrist joints stay where they are. The card ends the session
-with a line on stdin; the end of stdin or a signal does the same. Ending never
-releases the arm: the last targets stay in place under position control.
+position targets for the left arm's seven joints into the factory command
+buffer. The card ends the session with a line on stdin; the end of stdin or a
+signal does the same. Ending never releases the arm: the last targets stay in
+place under position control.
 
 One JSON event per line on stdout: ready, follow, ended.
 """
@@ -24,10 +24,11 @@ from dataclasses import replace
 import armlink as a
 from arm_follow import ArmFollower, Settings, PUSH_NM, GAIN_UP, GAIN_DOWN, MAX_SPEED
 from arm_model import LEFT_ARM_JOINTS, parse_arm_urdf
+from wrist_coupling import wrist_coupling_ok
 
 SIDE = 'left'
-# The joints that have been measured following a hand; the wrist is held.
-FREE = (0, 1, 2, 3, 4)
+# The joints that follow the hand; the wrist joints were tried on 2026-12-29.
+FREE = (0, 1, 2, 3, 4, 5, 6)
 # The range around the start pose the measured trials allowed. Kept until the
 # follower has been tried further on this robot.
 RANGE_DEG = 15.0
@@ -128,6 +129,9 @@ def main():
             t = time.perf_counter()
             rad = lambda v: list(map(math.radians, v))
             try:
+                if not wrist_coupling_ok('left', now, then):
+                    blocked[0] = 'wrist_coupling_limit'
+                    return False
                 model.check_path({'left': rad(now), 'right': right},
                                  {'left': rad(then), 'right': right}, height)
                 return True
@@ -174,9 +178,6 @@ def main():
             if time.time() - s['stamp'] > .05:
                 reason = 'state_stale'
                 break
-            if max(abs(q[i] - start[i]) for i in others) > .5:
-                reason = 'another_joint_moved'
-                break
             if max(abs(q[i] - start[i]) for i in FREE) > RANGE_DEG + 1:
                 reason = 'out_of_range'
                 break
@@ -220,7 +221,7 @@ def main():
         emit('ended', reason=reason, cycles=n, skipped=skipped,
              prediction_age_s=[round(ages[len(ages) // 2], 2), round(ages[-1], 2)] if ages else None,
              moved=[round(x - y, 2) for x, y in zip(q, start)], late_cycles=slow,
-             held_joints_moved=round(max(abs(q[i] - start[i]) for i in others), 4),
+             held_joints_moved=round(max((abs(q[i] - start[i]) for i in others), default=0.0), 4),
              blocked=blocked[0], body_check_ms=round(max(spent) * 1000, 1) if spent else None)
         return 0
     except Exception as exc:

@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 RESOURCE = HERE / 'resource'
 # Files copied into the motion container's temporary folder for one session.
 FILES = ('follow_runner.py', 'arm_follow.py', 'arm_model.py', 'arm_collision.py', 'joint_contract.py',
-         'armlink.py')
+         'armlink.py', 'wrist_coupling.py')
 CONTAINER_PATTERN = '^walker-motion\\.manipulation_robot_app-'
 STOP_TIMEOUT_S = 5.0
 MAX_SECONDS = 600.0

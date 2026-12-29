@@ -100,12 +100,21 @@ class FollowTests(unittest.TestCase):
                         self.assertLess(max(track[-150:]) - min(track[-150:]), .1)
                         self.assertGreater(min(track), place - 1.4)
 
-    def test_wrist_is_held_until_it_has_been_measured(self):
-        arm = self.arm()
+    def test_wrist_joints_follow_a_push_both_ways_and_hold_when_let_go(self):
         for joint in (5, 6):
-            for _ in range(50):
-                arm.step(hand(joint, 10.))
-        self.assertEqual(START[5:], arm.f.target[5:])
+            with self.subTest(joint=joint):
+                arm = self.arm()
+                before = arm.f.target[joint]
+                for _ in range(100):
+                    arm.step(hand(joint, 5.))
+                moved = arm.f.target[joint]
+                self.assertGreater(moved, before)
+                for _ in range(100):
+                    arm.step(hand(joint, -5.))
+                self.assertLess(arm.f.target[joint], moved)
+                held = arm.f.target[joint]
+                arm.rest(50)
+                self.assertAlmostEqual(held, arm.f.target[joint], delta=.5)
 
     def test_stops_short_of_a_joint_limit_and_comes_back(self):
         arm = self.arm(Settings(limit_margin=3.))

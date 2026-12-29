@@ -40,6 +40,7 @@ import board_login
 from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 from device import _motion_schema, _require_confirmation, _acp_notify
 from common.vendor_runtime import action_schema, tool
+from wrist_coupling import WRIST_COUPLING, wrist_coupling_ok
 
 NAME = 'teach'
 # The tasks of the motion system that begin and end lead-through, one pair
@@ -80,16 +81,6 @@ SHUTDOWN_WAIT_S = 6.0
 # independently of the 20 Hz sampler; neither may silently stall the other.
 SAFETY_POLL_S = 0.25
 SAFETY_MAX_AGE_S = 1.0
-# Wrist roll (J6) against the wrist pitch (J7) range it leaves, in degrees, left
-# arm: left_j67_coupling in /etc/robot/motion-dc/joint_limits.toml of this Y1,
-# read 2026-12-24. The right arm's table is the same with the pitch negated.
-# The factory planner enforces such a coupling; that it uses these very rows is
-# not proved, so this check adds to the factory's and does not replace it.
-WRIST_COUPLING = (
-    (-57, -36, 26), (-55, -37, 27), (-50, -40, 29), (-45, -45, 31), (-40, -49, 34), (-35, -55, 36),
-    (-30, -61, 40), (-25, -68, 44), (-20, -77, 49), (-15, -86, 84), (-10, -84, 84), (-5, -84, 84),
-    (5, -84, 84), (10, -84, 84), (15, -84, 84), (20, -77, 84), (25, -69, 83), (30, -62, 73),
-    (35, -55, 65), (40, -50, 57), (45, -45, 51), (50, -41, 46), (55, -37, 41), (57, -35, 39))
 # Playback speeds, as a share of the speed of the recording.
 SPEEDS = ('0.25x', '0.5x', '1x', '2x')
 # A trajectory is kept under a name made of these.
@@ -349,22 +340,6 @@ def step_towards(current, target, limit_deg=MAX_STEP_DEG):
         step[arm] = [c + max(-limit_deg, min(limit_deg, t - c)) for c, t in zip(current[arm], target[arm])]
     return step
 
-def wrist_coupling_ok(arm, before, after):
-    """Whether the wrist keeps to WRIST_COUPLING all the way between two sets of seven angles.
-
-    Takes the tightest rows around the whole way, so nothing between two rows
-    or two samples is let through that a row next to it forbids.
-    """
-    low, high = sorted((before[5], after[5]))
-    if low < WRIST_COUPLING[0][0] or high > WRIST_COUPLING[-1][0]:
-        return False
-    first = max(i for i, row in enumerate(WRIST_COUPLING) if row[0] <= low)
-    last = min(i for i, row in enumerate(WRIST_COUPLING) if row[0] >= high)
-    rows = WRIST_COUPLING[min(first, last):max(first, last) + 1]
-    sign = 1 if arm == 'left' else -1
-    return all(max(row[1] for row in rows) <= sign * angles[6] <= min(row[2] for row in rows)
-               for angles in (before, after))
-
 class Recorder:
     """Writes down the angles of the arms while they are led, every SAMPLE_MS.
 
@@ -562,7 +537,7 @@ class TeachCard:
             'inspect_trajectory': (['name', 'speed'], '只读检查轨迹文件和模型限位，估算速度与加速度；不代表可以运动。'),
             'list_trajectories': ([], '列出已录制的轨迹：名称、录制时间、时长、点数和是否完整。'),
             'start_trajectory': (['name', 'side', 'mode'],
-                                 '让手臂进入牵引状态并开始录制关节角度。由操作者牵引手臂完成动作，再执行 stop_trajectory。mode=follow 时手臂留在位置控制下、目标随手推动，目前仅左臂，腕部不跟随。会改变手臂的状态。'),
+                                 '让手臂进入牵引状态并开始录制关节角度。由操作者牵引手臂完成动作，再执行 stop_trajectory。mode=follow 时手臂留在位置控制下、目标随手推动，目前仅左臂。会改变手臂的状态。'),
             'stop_trajectory': ([], '请求结束录制；使用 info 确认退出结果。'),
             'play': (['name', 'speed'], '检查轨迹；原厂保护和限速尚未验证，真机回放禁用。'),
             'stop_motion': ([], '请求停止回放或录制，不是急停；使用 info 确认退出结果。'),
@@ -577,7 +552,7 @@ class TeachCard:
              'side': {'type': 'string', 'enum': ['left', 'right', 'both'], 'default': 'left',
                       'description': '哪条手臂进入牵引：left 左臂，right 右臂，both 双臂。'},
              'mode': {'type': 'string', 'enum': ['lead_through', 'follow'], 'default': 'lead_through',
-                      'description': 'lead_through: 原厂牵引任务；follow: 位置控制下随手推动，仅左臂，腕部不跟随。'},
+                      'description': 'lead_through: 原厂牵引任务；follow: 位置控制下随手推动，仅左臂。'},
              'speed': {'type': 'string', 'enum': list(SPEEDS), 'default': '1x',
                        'description': '采样点之间的等待倍率，不限制机械臂速度。'}})
         _motion_schema(schema, self.MOTION_ACTIONS)
@@ -787,7 +762,7 @@ class TeachCard:
         The session runs on the motion board, which alone holds the arm's
         command buffer. The arm is kept before the session is asked to start,
         and is not let go until the session has reported that it ended and the
-        arm has been seen at rest. The wrist joints are not followed.
+        arm has been seen at rest.
         """
         arms = ('left',)
         self.robot.check_safety()

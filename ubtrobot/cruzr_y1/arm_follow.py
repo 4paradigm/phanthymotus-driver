@@ -9,9 +9,10 @@ the motion system says what each joint should need to hold the arm
 towards positive angles takes load off the motor, so the push is
 -(effort - predicted), less what that is at rest. Measured on the left arm on
 2026-12-28 with the arm held: rest noise below 0.01 Nm, pushes 1 to 10 Nm, and
-about 0.1 Nm left after letting go. The left shoulder pitch followed a hand this
-way on the robot the same day, 3 degrees either way at 3 deg/s, lagging its
-target by about 0.08 s; the other joints have not been tried moving.
+about 0.1 Nm left after letting go. The five joints from shoulder to elbow
+followed a hand on the robot on 2026-12-28. The wrist roll and pitch followed on
+2026-12-29; at a gain of 2 deg/s per Nm the wrist felt heavy, so its gain is 4
+now. These are estimated settings, not factory limits.
 
 This file only does the arithmetic. It talks to nothing, and whoever sends its
 targets must stop sending when `fault` is set.
@@ -22,17 +23,20 @@ import math
 from dataclasses import dataclass
 
 # Estimated, to be tuned on the robot. Order: shoulder pitch, roll, yaw, elbow
-# roll, yaw, wrist roll, pitch. The wrist did not respond in the measurement, as
-# it was not pushed; an infinite threshold holds a joint where it is.
-PUSH_NM = (1.2, 1.2, 0.5, 0.8, 0.4, math.inf, math.inf)
+# roll, yaw, wrist roll, pitch. The wrist joints were tried on 2026-12-29: both
+# followed the hand, and with the wrist rolled 0.5 deg a static residual of up
+# to 0.4 Nm was seen, so their threshold stays at 0.5.
+PUSH_NM = (1.2, 1.2, 0.5, 0.8, 0.4, 0.5, 0.5)
 # deg/s for each Nm beyond the threshold, towards positive and negative angles. Tuned after
 # an operator tried each joint alone at 6 deg/s on 2026-12-28: raising the arm outwards
 # (shoulder roll, negative) took twice the push of lowering it, and the two twisting joints,
 # where the hand has little leverage, felt heavy at 6 Nm and sat at top speed 9 tenths of the time.
-GAIN_UP = (2.5, 2.5, 4.0, 3.0, 4.0, 0.0, 0.0)
-GAIN_DOWN = (2.5, 3.5, 4.0, 3.0, 4.0, 0.0, 0.0)
+# The wrist joints also felt heavy at gain 2 on 2026-12-29.
+GAIN_UP = (2.5, 2.5, 4.0, 3.0, 4.0, 4.0, 4.0)
+GAIN_DOWN = (2.5, 3.5, 4.0, 3.0, 4.0, 4.0, 4.0)
 # deg/s. In simulation the twisting joints swing by 1 to 4 deg in a firm grip at gain 6, or at 4 with 15 deg/s.
-MAX_SPEED = (10.0, 10.0, 10.0, 10.0, 10.0, 0.0, 0.0)
+# The wrist joints were tried at 6 deg/s on 2026-12-29.
+MAX_SPEED = (10.0, 10.0, 10.0, 10.0, 10.0, 6.0, 6.0)
 
 
 @dataclass(frozen=True)
