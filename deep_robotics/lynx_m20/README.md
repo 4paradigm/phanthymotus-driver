@@ -125,7 +125,7 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 2. 在该目录提供 `m20_hikvision.json`（username 和 password）和设备信任证书 `m20_hikvision_device_cert.pem`。凭据和证书内容不得填入环境变量。不要在共用 `/opt/phanthy-motus/.env` 中写入 `CONFIG_PATH`，它会影响其他 Driver。
 3. 确认解析为 Pro 后，通过正式部署使用已有的 `/opt/phanthy-motus/.env`。指定非敏感的 `M20_AUDIO_HOST`（设备 IPv4）和 `M20_AUDIO_TLS_SERVER_NAME`（已核实的证书名称）。通过 `M20_MICROPHONE_ENABLED=true` 控制注册。取得独占授权后才可设 `M20_AUDIO_EXCLUSIVE=true`。重部署后核对 MCP 工具清单和原有 Pro 卡片。开关只接受去掉首尾空白、不区分大小写的 true，拼写错误视为关闭，缺省沿用镜像内 `config.yaml`。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
 
-- `microphone.enabled: true` 开启注册。显式 start 后按序输出 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，每 40 ms 1280 字节）。停止时撤销发布代次，清空半包，不保存录音。
+- `microphone.enabled: true` 开启注册。显式 start 后按序输出 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，每 40 ms 1280 字节）。时间戳是首个设备帧到达 Driver 的时间，`capture_timestamp_trusted=false`，不能用于 `sound_direction` 唤醒方向对齐。桥接队列丢弃等待超过 200 毫秒的包。停止时撤销发布代次，清空半包，不保存录音。
 
 默认同机 Core 使用公共 ACP 的回环地址 `https://localhost:15678`。本镜像不要求主机预装 Core 证书才能启动其他 Card。若正式部署使用非回环 `AGENT_CORE_URL`，需 HTTPS、匹配的证书名称及 `AGENT_CORE_CA_CERT`。由部署系统单独只读映射安装器管理的公开证书 `/opt/phanthy-motus/data/certs/cert.pem`，并设置容器内路径。不要复制证书或挂载含私钥的目录。轮换后重新部署并复核。当前标准服务片段不提供该额外挂载，未配置时禁止启动远端回调的音频。停止及恢复操作始终可用。
 
@@ -133,7 +133,7 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
 现场验收前保持关闭。会话打开前检查设备型号、通道空闲、G.711 μ-law 和本机核准的 LineIn/LineOut 基线。临时切换为 MicIn/Speaker，同时写入 `audio.hikvision.speaker_volume`（默认 50，范围 0 至 70，70 为历史设备探测用过的保守上限，并非厂商最大值）。启动期间收到停止请求时，在当前请求结束后中止后续步骤，回滚已写入的临时配置。结束后关闭通道，写回原始 XML 并回读核对。恢复未确认时禁止重开，排障后再次 stop 重试。
 
-**停止与恢复**  正常升级前先 stop，确认 `session_open=false` 且 `cleanup_failures` 为空。工作线程最多等待 20 秒，服务退出宽限期为 30 秒。网络的连接和读超时按单次操作计，不能保证整体在宽限期内完成。超时或回读失败时保持停用，确认现场设备状态。
+**停止与恢复**  正常升级前先 stop，确认 `session_open=false` 且 `cleanup_failures` 为空。服务退出宽限期为 30 秒。20 秒的线程等待已包含关闭通道、恢复、回读，服务退出不经过 MCP 的 1.5 秒异步判断。每次控制操作的连接及读取超时分别为 1 和 1.5 秒。流中断后最多重试两次，间隔为 0.5 和 1 秒。队列和超时均为工程估算，待现场实测。套接字超时不能保证完整操作耗时上限。超时或回读失败时保持停用，确认现场设备状态。
 
 **异常退出处理**  操作前在受控现场保留获准的通道原配置。强杀、断电或超出容器停止宽限期会丢失内存快照。遇到通道仍忙或 MicIn/Speaker 残留时，禁止自动接管、反复开关或猜测原值。经管理员确认独占并批准后，用厂商工具核对设备和通道 1，关闭已确认属于本 Driver 的遗留会话，恢复事前留存的原配置并逐项回读。无法确认归属或基线时保持音频关闭。核对完成后再恢复已批准的镜像与配置。
 

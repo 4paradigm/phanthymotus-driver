@@ -58,6 +58,7 @@ class Tests(unittest.TestCase):
             DriverBundle([card]).action_response_sent(marks[0])
             self.assertTrue(notified.wait(1))
             notify.assert_called_once()
+            self.assertEqual("m20_audio_admitted", marks[0].response_mark)
             self.assertEqual((result["action_id"], "completed"), notify.call_args.args[:2])
             self.assertTrue(wait_for(lambda: card.dispatch("info", {}).get("last_completion")))
             completion = card.dispatch("info", {})["last_completion"]

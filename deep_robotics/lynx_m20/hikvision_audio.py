@@ -46,7 +46,7 @@ def tls_settings(cfg):
 
 
 class DeviceTLSAdapter(HTTPAdapter):
-    """Verify the mounted device certificate against its certificate CN."""
+    """Verify the device SAN, allowing CN fallback on the current firmware."""
 
     def __init__(self, server_name):
         self.server_name = server_name
@@ -126,13 +126,15 @@ class HikvisionTransport:
         session.mount(f"https://{host}/", DeviceTLSAdapter(name))
         return session
 
-    def _request(self, session, method, path, **kwargs):
-        return session.request(method, self.base + path, timeout=(2, 3),
+    def _request(self, session, method, path, *, timeout=(2, 3), **kwargs):
+        return session.request(method, self.base + path, timeout=timeout,
                                allow_redirects=False, **kwargs)
 
     def _xml(self, method, path, data=None):
         headers = {"Content-Type": "application/xml"} if data is not None else {}
-        with self._request(self.control, method, path, data=data, headers=headers, stream=True) as response:
+        # Shorter local control budget leaves time to restore and read back.
+        with self._request(self.control, method, path, data=data, headers=headers,
+                           timeout=(1, 1.5), stream=True) as response:
             if response.status_code != 200:
                 raise AudioDeviceError("ISAPI HTTP " + str(response.status_code))
             raw = response.raw.read(65537, decode_content=True)
@@ -368,6 +370,7 @@ class AudioSession:
                         state["last_frame_at"] = time.time()
 
         try:
+            # Estimated short dropout budget: two retries after 0.5 s and 1 s.
             for attempt in range(3):
                 if cancel.is_set():
                     break
@@ -417,8 +420,9 @@ class AudioSession:
                 with self._lock:
                     self._stats["state"] = "error" if self._cleanup_error else "idle"
                 return self.info()
-        # Estimate ~3 s of stream I/O plus three (2 s connect, 3 s read)
-        # cleanup requests. Socket inactivity timeouts are not wall-clock bounds.
+        # Join includes close, restore and readback inside the worker. Estimate
+        # 3 s stream I/O + 3 * 2 (Digest) * (1 + 1.5 s) = 18 s of the 30 s
+        # grace period. Socket inactivity timeouts are not wall-clock bounds.
         item[0].join(20)
         with self._lock:
             if item[0].is_alive():

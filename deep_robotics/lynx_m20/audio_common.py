@@ -6,8 +6,7 @@ import threading
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from common.snapshot_archive import AdmittedAction, CompletionGate, acp_notify
-from deep_robotics.lynx_m20.gas_sensor import env_flag
+from common.snapshot_archive import CompletionGate, _is_loopback_host, acp_notify
 
 FORMAT = "audio/pcm-16k"
 MESSAGE_TYPE = "audio_msgs/msg/AudioChunk"
@@ -28,38 +27,43 @@ def public_error(exc):
     return str(exc) if isinstance(exc, (AudioConfigError, AudioDeviceError)) else type(exc).__name__
 
 
+def _audio_options(section, prefix, *keys):
+    # Keep opt-in independent of other optional payloads. Only override the
+    # allowed fields, never a credential path, TLS policy or volume limit.
+    if not isinstance(section, dict):
+        return None
+    options = dict(section)
+    for key in keys:
+        value = os.environ.get(f"M20_{prefix.upper()}_{key.upper()}")
+        if value is not None:
+            value = value.strip()
+            options[key] = value.lower() == "true" if key in ("exclusive", "enabled") else value
+    return options
+
+
 def card_config(config, name):
-    section = config.get(name, {})
-    if isinstance(section, dict) and env_flag(f"M20_{name.upper()}_ENABLED", section.get("enabled") is True):
-        return {**section, "enabled": True}
-    return None
+    cfg = _audio_options(config.get(name, {}), name, "enabled")
+    return cfg if cfg and cfg.get("enabled") is True else None
 
 
 def device_config(config):
     audio = config.get("audio")
     if not isinstance(audio, dict) or audio.get("backend") != "hikvision":
         return None
-    settings = audio.get("hikvision")
-    if not isinstance(settings, dict):
-        return None
-    result = dict(settings)
-    result["exclusive"] = env_flag("M20_AUDIO_EXCLUSIVE", settings.get("exclusive") is True)
-    for key in ("host", "tls_server_name"):
-        value = os.environ.get(f"M20_AUDIO_{key.upper()}")
-        if value is not None:
-            result[key] = value.strip()
-    return result
+    return _audio_options(audio.get("hikvision"), "audio", "exclusive", "host", "tls_server_name")
 
 
 def _callback_error():
-    # Same trust policy as acp_notify(verify_hostname=True). Fail before
-    # changing the camera. Never gate a stop or the rest of the Driver on ACP.
+    # Use ACP's own loopback classification. Validate deployment inputs
+    # before touching the camera. The actual TLS check remains in acp_notify.
     try:
         core = urlsplit(os.environ.get("AGENT_CORE_URL", "https://localhost:15678"))
         if not core.hostname or core.port == 0 or core.username is not None or core.query or core.fragment:
             return "invalid Agent Core URL"
-        local = core.hostname in ("localhost", "127.0.0.1", "::1")
-        if core.scheme != "https" and not (local and core.scheme == "http"):
+        local = _is_loopback_host(core.hostname)
+        if local and core.scheme == "http":
+            return None
+        if core.scheme != "https":
             return "Core callback requires HTTPS"
         ca = os.environ.get("AGENT_CORE_CA_CERT", "").strip()
         if not local and not ca:
@@ -71,6 +75,12 @@ def _callback_error():
     except OSError:
         return "Core callback CA unavailable"
     return None
+
+
+class AudioActionId(str):
+    """Mark audio replies for vendor_runtime without admitting a recording."""
+    __slots__ = ()
+    response_mark = "m20_audio_admitted"
 
 
 class AudioActions:
@@ -93,7 +103,7 @@ class AudioActions:
         pass
 
     def response_sent(self, action_id):
-        if isinstance(action_id, AdmittedAction):
+        if isinstance(action_id, AudioActionId) and action_id.startswith(self.PREFIX + "_"):
             self._gate.release(action_id)
 
     def dispatch(self, action, args):
@@ -120,8 +130,7 @@ class AudioActions:
             self._pending.add(action)
 
         done = threading.Event()
-        # The runtime's response mark releases this gate after the MCP reply.
-        action_id = AdmittedAction(f"{self.PREFIX}_{action}_{uuid4().hex}")
+        action_id = AudioActionId(f"{self.PREFIX}_{action}_{uuid4().hex}")
         result = {}
         deferred = False
 
