@@ -730,23 +730,14 @@ class ControlledSpatialPlugin:
                     reason = "a map operation ran during the check"
         print(f"[ControlledSpatial] restore active_map={name!r}: {reason or 'restored'}")
 
-    def _chassis_mapping_block(self) -> str | None:
-        """Reason load_map must not touch the chassis, or None when no mapping session is active.
-
-        A chassis that is still mapping (e.g. after a driver restart, where _is_mapping is False)
-        or whose mapping status cannot be read must not be cleared and re-uploaded.
-        """
+    def _chassis_is_mapping(self) -> bool | None:
+        """Whether the chassis is in mapping mode (its power-on default), or None if unreadable."""
         try:
             mapping = self._slamtec.get_mapping_status()
-        except Exception as exc:  # noqa: BLE001 — report the failure instead of raising into dispatch
-            return f"chassis mapping status check failed: {exc}"
-        if not isinstance(mapping, dict):
-            return f"chassis mapping status unreadable: {mapping!r}"
-        if mapping.get("error"):
-            return f"chassis mapping status unavailable: {mapping}"
-        if mapping.get("raw") is not False:
-            return f"chassis mapping status: {mapping}"
-        return None
+        except Exception:  # noqa: BLE001 — an unreadable status is reported by the caller
+            return None
+        raw = mapping.get("raw") if isinstance(mapping, dict) else None
+        return raw if isinstance(raw, bool) else None
 
     def _chassis_map_mismatch(self, name: str | None, info: dict | None) -> str | None:
         """Why the chassis does not hold map `name`, or None when it does.
@@ -763,9 +754,9 @@ class ControlledSpatialPlugin:
                 return "map file missing"
         except OSError as exc:
             return f"map file unreadable: {exc}"
-        block = self._chassis_mapping_block()
-        if block is not None:
-            return block
+        mapping = self._chassis_is_mapping()
+        if mapping is not False:
+            return "chassis is mapping" if mapping else "chassis mapping status unavailable"
         try:
             data, err = self._slamtec.get_current_map()
         except Exception as exc:  # noqa: BLE001
@@ -1042,10 +1033,9 @@ class ControlledSpatialPlugin:
             except OSError as e:
                 return {"error": f"Failed to read map file: {e}"}
 
-            # Never clear a chassis that is still mapping: the mapping session would be lost.
-            block = self._chassis_mapping_block()
-            if block is not None:
-                return {"error": f"Cannot load map: {block}"}
+            # Mapping mode itself is no reason to refuse: the chassis powers on with it enabled.
+            if self._chassis_is_mapping() is None:
+                return {"error": "Chassis mapping status unavailable; map not loaded"}
 
             # Re-uploading a map the chassis already holds would reset its pose to the origin.
             q = self._get_localization_quality()

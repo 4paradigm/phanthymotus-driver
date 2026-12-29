@@ -630,6 +630,8 @@ def test_load_map_same_map_localized_keeps_chassis_untouched(tmp_path):
     [
         (cs._MIN_LOCALIZATION_QUALITY - 1, (_VALID_STCM, None), {"raw": False}),
         (60, (b"garbage", None), {"raw": False}),
+        (60, (_VALID_STCM, None), {"raw": True}),
+        (0, (None, "HTTP 404"), {"raw": True}),  # chassis just powered on
     ],
 )
 def test_load_map_same_map_reloads_when_not_reusable(
@@ -654,14 +656,14 @@ def test_load_map_same_map_reloads_when_not_reusable(
 @pytest.mark.parametrize(
     "mapping_status",
     [
-        {"raw": True},
         {"error": "HTTP 500 mapping status"},
+        {},
         "not-a-dict",
         None,
     ],
 )
-def test_load_map_refuses_when_chassis_mapping_or_status_unreadable(tmp_path, mapping_status):
-    """A chassis still mapping (e.g. after a driver restart) must not be cleared and re-uploaded."""
+def test_load_map_refuses_when_mapping_status_unreadable(tmp_path, mapping_status):
+    """The chassis must not be cleared when its mapping status cannot be read."""
     slamtec = FakeSlamtecClient()
     slamtec.mapping_status = mapping_status
     slamtec.current_map = (_VALID_STCM, None)
