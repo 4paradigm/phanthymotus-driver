@@ -114,7 +114,8 @@ def _notify_acp_async(action_id, status, result, tool_name):
     """Deliver completion without blocking the motion/navigation worker."""
     def worker():
         if tool_name == relative_move.NAME and isinstance(result, dict):
-            fields = ('action', 'reason', 'angle_deg', 'actual_angle_deg', 'error_deg', 'motion_guard')
+            fields = ('action', 'reason', 'stage', 'speed', 'angle_deg', 'actual_angle_deg', 'error_deg',
+                      'actual_x_m', 'actual_y_m', 'error_m', 'peak_turn_drift_m', 'motion_guard')
             summary = {key: result[key] for key in fields if key in result}
             print(f'[relative] {action_id} {status} {json.dumps(summary, default=str)}', flush=True)
         try:
@@ -1511,7 +1512,7 @@ class S10MotionPlugin:
                 else:
                     command['next_send'] = time.monotonic() + .1
                 return
-            sample = relative_move.feedback(self, not controller.angle, controller.trial_bias)
+            sample = relative_move.feedback(self, controller.trial_bias)
             now = time.monotonic()
             velocity = controller.step(sample, now)
             if velocity is not None:
@@ -1691,6 +1692,7 @@ class S10RelativeMovePlugin:
         self.trial_bias = config.get('rotation_test_bias_m_s') if self.rotation_test_only else None
         self.lio_enable = relative_move.LioEnable(config.get('lio_enable_command'), servo)
         self.lio_on_start = config.get('lio_enable_on_start') is True
+        self.allow_trim = config.get('allow_translation_trim') is True
 
     def get_tool(self):
         return relative_move.definition()
@@ -1703,11 +1705,11 @@ class S10RelativeMovePlugin:
     def stop(self):
         self.dispatch('stop_move', {})
 
-    def _new_controller(self, goal):
-        sample = relative_move.feedback(self.motion, not goal[2], self.trial_bias)
+    def _new_controller(self, goal, speed='normal'):
+        sample = relative_move.feedback(self.motion, self.trial_bias if goal[2] else None)
         return relative_move.RelativeController(goal, sample, time.monotonic(),
                                                 rotation_test_only=self.rotation_test_only,
-                                                trial_bias=self.trial_bias)
+                                                trial_bias=self.trial_bias, speed=speed, allow_trim=self.allow_trim)
 
     def _check_rotation(self):
         # Check the same admission path without allocating an action or sending a command.
@@ -1806,7 +1808,7 @@ class S10RelativeMovePlugin:
                     return {'ok': False, 'code': 'WORKER_UNAVAILABLE'}
                 try:
                     controller = (relative_move.Preparation(motion, self.trial_bias) if preparing
-                                  else self._new_controller(goal))
+                                  else self._new_controller(goal, args.get('speed', 'normal')))
                 except (ValueError, RuntimeError) as exc:
                     return {'ok': False, 'code': 'NOT_READY', 'error': str(exc)}
                 action_id = f's10_relative_{uuid4().hex}'

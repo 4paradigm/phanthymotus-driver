@@ -16,13 +16,36 @@ ANGLE_TOLERANCE = math.radians(3)
 TEST_ANGLE_DEG = 15
 TEST_YAW_RATE = .20
 ZERO = (0., 0., 0.)
+# Linear (m/s), angular (rad/s). Never exceed the previous S10 command limits.
+SPEEDS = {'slow': (.10, .18), 'normal': (.15, .30), 'fast': (.20, .40)}
+LINEAR_ACCEL = .20     # m/s², command ramp only, not measured braking capability
+ANGULAR_ACCEL = .50   # rad/s²
+LINEAR_BRAKE = .06    # m/s², conservative planning envelope, not a stop guarantee
+ANGULAR_BRAKE = .15   # rad/s²
+POSITION_AIM = .035
+ANGLE_AIM = math.radians(2)
+SETTLE_TIMEOUT = 2.
+MAX_TURN_DRIFT = .05
+
+
+def _profile(error, previous, dt, cap, gain, accel, brake):
+    """Limit speed by remaining distance, a braking envelope and ramp-up.
+
+    A zero or smaller request takes effect immediately, including emergency stops.
+    """
+    if error * previous < 0:
+        return 0.
+    distance = abs(error)
+    speed = min(cap, gain * distance, math.sqrt(2 * brake * distance),
+                abs(previous) + accel * min(dt, .1))
+    return math.copysign(speed, error)
 
 
 def definition():
     schema = action_schema({
         'prepare': (['confirm'], '一键准备：必要时起身，切换导航模式、导航平地步态。逐项等反馈，不平移、不旋转。'),
-        'move': (['x_m', 'y_m', 'confirm'], '按启动机身系平移 0.1–3 米，需连续 LIO 位姿。'),
-        'rotate': (['angle_deg', 'confirm'], '按机身 IMU 原地旋转，绝对角度 5–360 度。'),
+        'move': (['x_m', 'y_m', 'speed', 'confirm'], '按启动机身系平移 0.1–3 米，保持航向，需连续 LIO 位姿。'),
+        'rotate': (['angle_deg', 'speed', 'confirm'], '按 IMU 旋转 5–360 度，需连续 LIO 监测位置漂移。试验模式限 5–15 度。'),
         'status': ([], '查询当前动作进度或上次结果。'),
         'check_rotation': ([], '只读检查实发权限、底盘占用和旋转反馈；不切换模式或发送运动指令。'),
         'check_lio': ([], '只读检查两路 LIO 收帧、位姿有效性和使能服务可见性；不启动 LIO 或运动。'),
@@ -32,6 +55,7 @@ def definition():
         'x_m': {'type': 'number', 'minimum': -3, 'maximum': 3, 'description': '前正后负（米）'},
         'y_m': {'type': 'number', 'minimum': -3, 'maximum': 3, 'description': '左正右负（米）'},
         'angle_deg': {'type': 'number', 'minimum': -360, 'maximum': 360, 'description': '左正右负（度）'},
+        'speed': {'type': 'string', 'enum': list(SPEEDS), 'default': 'normal', 'description': '速度档位，仍受试验限速。'},
         'confirm': {'type': 'boolean', 'description': '确认本次操作。运动前须清空现场；enable_lio 仅请求启动定位。'},
     })
     schema.update({'x-resource': 'base', 'x-is-dangerous': True,
@@ -48,6 +72,9 @@ def target(action, args):
             raise ValueError(f'invalid {key}')
         return float(value)
 
+    speed = args.get('speed', 'normal')
+    if not isinstance(speed, str) or speed not in SPEEDS:
+        raise ValueError('speed must be slow, normal or fast')
     if action == 'rotate':
         angle = number('angle_deg', 360)
         if abs(angle) < 5 or 'x_m' in args or 'y_m' in args:
@@ -259,7 +286,7 @@ class LioEnable:
         self._finish('request_sent')
 
 
-def feedback(motion, translate, trial_bias=None):
+def feedback(motion, trial_bias=None):
     """Use only native observations. No integration of commands or display mileage."""
     nodes = motion.nodes
     if nodes is None:
@@ -272,13 +299,13 @@ def feedback(motion, translate, trial_bias=None):
         value, stamp = motion.settings.reported(key)
         if value != expected or stamp is None or not 0 <= time.monotonic()-stamp <= 1.0:
             raise ValueError('INVALID_' + key.upper())
-    return _observations(nodes, translate, trial_bias)
+    return _observations(nodes, True, trial_bias)
 
 
-def _observations(nodes, translate, trial_bias):
+def _observations(nodes, require_pose, trial_bias):
     with nodes._motion_lock:
         imu, speed = nodes.relative_imu, nodes.relative_speed
-        history = tuple(nodes.relative_history) if trial_bias is not None and not translate else ()
+        history = tuple(nodes.relative_history) if trial_bias is not None else ()
     if not imu or not speed:
         raise ValueError('NO_FEEDBACK')
     imu_stamp, imu_at, payload = imu
@@ -294,13 +321,13 @@ def _observations(nodes, translate, trial_bias):
         raise ValueError('EXCESS_TILT')
     clocks = ((speed_stamp / 1000, speed_at), (imu_stamp / 1e9, imu_at))
     position = segment = ()
-    if translate:
+    if require_pose:
         key, sample, first = nodes._display_pose.control_sample()
         position = (*sample.xyz[:2], sample.rpy[2])
         segment = (key, sample.frame, sample.child, first.stamp_ns)
         clocks += ((sample.stamp_ns / 1e9, sample.arrival),)
     trial_still = None
-    if not translate and trial_bias is not None:
+    if trial_bias is not None:
         trial_still = _trial_stationary(history, trial_bias)
     return Feedback(yaw, velocity, clocks, position, segment, trial_still)
 
@@ -417,12 +444,21 @@ class Preparation:
 
 class RelativeController:
     """One bounded move. Angles are accumulated, not reduced to the shortest arc."""
-    def __init__(self, goal, sample, now, *, rotation_test_only=False, trial_bias=None):
-        self.trial_bias = trial_bias if rotation_test_only else None
+    def __init__(self, goal, sample, now, *, rotation_test_only=False, trial_bias=None,
+                 speed='normal', allow_trim=False):
         self.x, self.y, self.angle = goal
-        self.max_yaw_rate = TEST_YAW_RATE if rotation_test_only else .4
+        self.trial_bias = trial_bias if rotation_test_only and self.angle else None
+        self.speed = speed
+        self.max_linear, self.max_yaw_rate = SPEEDS[speed]
+        if rotation_test_only:
+            self.max_yaw_rate = min(self.max_yaw_rate, TEST_YAW_RATE)
+        self.allow_trim = allow_trim and not rotation_test_only and not self.angle
+        self.corrections = 0
+        self.command = ZERO
         self.start = self.previous = sample
-        self.dx = self.dy = self.turn = 0.
+        self.dx = self.dy = self.turn = self.heading = self.peak_drift = 0.
+        self.zero_since = None
+        self.settled = False
         self.motion_guard = None
         self.remaining = self.best = abs(self.angle) or math.hypot(self.x, self.y)
         self.last_progress = self.last_tick = now
@@ -434,6 +470,8 @@ class RelativeController:
             raise ValueError('NOT_STATIONARY')
 
     def _validate(self, sample, now):
+        if not sample.segment or len(sample.position) != 3 or len(sample.clocks) != 3:
+            raise ValueError('NO_CONTINUOUS_LIO')
         if sample.segment != self.start.segment:
             raise ValueError('LIO_SEGMENT_CHANGED')
         if not all(math.isfinite(v) for v in (sample.yaw, *sample.position, *sample.velocity)):
@@ -461,11 +499,83 @@ class RelativeController:
 
     def result(self):
         diagnostics = {'motion_guard': self.motion_guard.copy()} if self.motion_guard else {}
+        source = self.start.segment[0]
+        stage = 'settled' if self.settled else 'settling' if self.zero_since is not None else 'tracking'
+        return {**diagnostics, 'action': 'rotate' if self.angle else 'move',
+                'stage': stage, 'settled': self.settled, 'corrections': self.corrections, 'speed': self.speed,
+                'feedback': 'imu' if self.angle else source, 'pose_source': source,
+                'x_m': self.x, 'y_m': self.y, 'actual_x_m': self.dx, 'actual_y_m': self.dy,
+                'error_m': math.hypot(self.x-self.dx, self.y-self.dy),
+                'angle_deg': math.degrees(self.angle), 'actual_angle_deg': math.degrees(self.turn),
+                'error_deg': math.degrees(self.angle-self.turn), 'lio_yaw_deg': math.degrees(self.heading),
+                'peak_turn_drift_m': self.peak_drift if self.angle else None}
+
+    def _observe_pose(self, sample, dt):
+        delta = _wrap(sample.yaw-self.previous.yaw)
+        if abs(delta) > .08 + 1.2*dt:
+            raise ValueError('IMU_JUMP')
+        x, y, yaw = sample.position
+        x0, y0, yaw0 = self.start.position
+        px, py, prev_yaw = self.previous.position
+        if math.hypot(x-px, y-py) > .06 + .6*dt:
+            raise ValueError('LIO_JUMP')
+        self.turn += delta
+        self.heading += _wrap(yaw-prev_yaw)
+        self.dx, self.dy = _local(x-x0, y-y0, yaw0)
         if self.angle:
-            return {**diagnostics, 'action': 'rotate', 'feedback': 'imu', 'angle_deg': math.degrees(self.angle),
-                    'actual_angle_deg': math.degrees(self.turn), 'error_deg': math.degrees(self.angle-self.turn)}
-        return {**diagnostics, 'action': 'move', 'feedback': self.start.segment[0], 'x_m': self.x, 'y_m': self.y,
-                'actual_x_m': self.dx, 'actual_y_m': self.dy, 'error_m': self.remaining}
+            self.peak_drift = max(self.peak_drift, math.hypot(self.dx, self.dy))
+            if self.peak_drift > MAX_TURN_DRIFT:
+                raise ValueError('ROTATION_DRIFT')
+        if abs(self.heading-self.turn) > .15 or (not self.angle and abs(self.heading) > .25):
+            raise ValueError('HEADING_DRIFT')
+
+    def _settle(self, sample, now):
+        # Latch zero: a single noisy report must not restart a stopped chassis.
+        if self.zero_since is None:
+            self.zero_since = now
+            return ZERO
+        if now-self.zero_since >= SETTLE_TIMEOUT:
+            raise ValueError('SETTLE_TIMEOUT')
+        if not sample.stationary() or any(at <= self.zero_since for _, at in sample.clocks):
+            self.settling = None
+            return ZERO
+        if self.settling is not None:
+            anchor, turn = self.settling
+            if (math.dist(sample.position[:2], anchor.position[:2]) > .01
+                    or abs(self.turn-turn) > math.radians(.5)
+                    or abs(_wrap(sample.position[2]-anchor.position[2])) > math.radians(.5)):
+                self.settling = None
+        if self.settling is None:
+            self.settling = (sample, self.turn)
+            return ZERO
+        if any(min(t-t0, at-at0) < .4 for (t, at), (t0, at0) in zip(sample.clocks, anchor.clocks)):
+            return ZERO
+        if max(abs(self.angle-self.turn), abs(self.angle-self.heading)) > ANGLE_TOLERANCE:
+            raise ValueError('FINAL_HEADING_ERROR')
+        if math.hypot(self.x-self.dx, self.y-self.dy) > POSITION_TOLERANCE:
+            # Opt-in short translation trims only. Never translate to compensate a turn.
+            if not self.allow_trim or self.corrections >= 2 or self.remaining > .07:
+                raise ValueError('FINAL_POSITION_ERROR')
+            self.corrections += 1
+            self.started = False
+            self.zero_since = self.settling = None
+            self.last_progress, self.best = now, self.remaining
+            return ZERO
+        self.settled = True
+        return None
+
+    def _track(self, dt):
+        if self.angle:
+            rate = _profile(self.angle-self.turn, self.command[2], dt, self.max_yaw_rate,
+                            1.4, ANGULAR_ACCEL, ANGULAR_BRAKE)
+            return 0., 0., rate
+        vx, vy = _local(self.x-self.dx, self.y-self.dy, self.heading)
+        cap = .05 if self.corrections else self.max_linear
+        speed = _profile(self.remaining, math.hypot(*self.command[:2]), dt, cap, .9, LINEAR_ACCEL, LINEAR_BRAKE)
+        # Small heading hold only when both sensors agree on the direction of drift.
+        yaw_error = -self.heading if self.heading*self.turn > 0 and abs(self.heading) > math.radians(.5) else 0.
+        rate = _profile(yaw_error, self.command[2], dt, .08, .8, ANGULAR_ACCEL, ANGULAR_BRAKE)
+        return vx*speed/self.remaining, vy*speed/self.remaining, rate
 
     def step(self, sample, now):
         """Return (vx, vy, wz), None after a confirmed stop, or fail closed."""
@@ -478,52 +588,33 @@ class RelativeController:
         if not self.started:
             if not sample.stationary():
                 raise ValueError('NOT_STATIONARY')
-            if any(current[0] == initial[0] for current, initial in zip(sample.clocks, self.start.clocks)):
+            if any(current[0] == initial[0] for current, initial in zip(sample.clocks, self.previous.clocks)):
                 return ZERO
             self.started = True
-        delta = _wrap(sample.yaw-self.previous.yaw)
-        if abs(delta) > .08 + 1.2*dt:
-            raise ValueError('IMU_JUMP')
-        self.turn += delta
+        self._observe_pose(sample, dt)
+        self.previous, self.last_tick = sample, now
         if self.angle:
             error = self.angle-self.turn
             self.remaining = abs(error)
-            tolerance = ANGLE_TOLERANCE
-            if error*self.angle < 0 and self.remaining > tolerance:
-                raise ValueError('OVERSHOOT')
-            command = (0., 0., max(-self.max_yaw_rate, min(self.max_yaw_rate, 1.4*error)))
+            aim, tolerance = ANGLE_AIM, ANGLE_TOLERANCE
+            passed = error*self.angle <= 0
         else:
-            x, y, yaw = sample.position
-            x0, y0, yaw0 = self.start.position
-            px, py, _ = self.previous.position
-            if math.hypot(x-px, y-py) > .06 + .6*dt:
-                raise ValueError('LIO_JUMP')
-            heading = _wrap(yaw-yaw0)
-            if abs(heading) > .25 or abs(_wrap(heading-self.turn)) > .15:
-                raise ValueError('HEADING_DRIFT')
-            self.dx, self.dy = _local(x-x0, y-y0, yaw0)
             ex, ey = self.x-self.dx, self.y-self.dy
             self.remaining = math.hypot(ex, ey)
-            tolerance = POSITION_TOLERANCE
-            if ex*self.x + ey*self.y < 0 and self.remaining > tolerance:
-                raise ValueError('OVERSHOOT')
-            vx, vy = _local(ex, ey, heading)
-            scale = min(.9, .2/max(self.remaining, .001))
-            command = (vx*scale, vy*scale, 0.)
-        self.previous, self.last_tick = sample, now
+            aim, tolerance = POSITION_AIM, POSITION_TOLERANCE
+            passed = ex*self.x + ey*self.y <= 0
+        if self.corrections and self.remaining > .07:
+            raise ValueError('FINAL_POSITION_ERROR')
+        if passed and self.remaining > tolerance:
+            raise ValueError('OVERSHOOT')
         if self.remaining > self.best + (.12 if self.angle else .08):
             raise ValueError('DIVERGING')
-        if self.remaining <= tolerance:
-            if not sample.stationary():
-                self.settling = None
-            elif self.settling is None:
-                self.settling = now
-            elif now-self.settling >= .4:
-                return None
-            return ZERO
-        self.settling = None
+        if self.zero_since is not None or passed or self.remaining <= aim:
+            self.command = ZERO
+            return self._settle(sample, now)
         if self.remaining < self.best - .01:
             self.best, self.last_progress = self.remaining, now
         if now-self.last_progress > 2.0:
             raise ValueError('NO_PROGRESS')
-        return command
+        self.command = self._track(dt)
+        return self.command

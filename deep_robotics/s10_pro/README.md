@@ -176,7 +176,9 @@ before taking the base, and the servo refuses to start while a navigation task o
 
 ## S10 Pro relative motion (`loco_relative_move`)
 
-**Experimental, offline-tested only.** `loco_relative_move.allow_live` is false
+**Experimental; this revision has not passed hardware acceptance.** Earlier
+IMU-only trials showed unintended translation. Do not repeat them without
+investigating the cause. `loco_relative_move.allow_live` is false
 in `config.yaml`. By default movement requests return `LIVE_DISABLED`; this is
 not a simulated success. Even with live motion enabled, `rotation_test_only`
 restricts this card to 5–15° per `rotate` request in either direction, caps the
@@ -205,8 +207,8 @@ velocity worker, not a second TCP connection. No canvas input wires are needed.
 | --- | --- |
 | `prepare` | With `confirm=true`, stand if necessary, select navigation mode and navigation-flat gait, then verify stationary feedback. No translation, rotation or LIO command. |
 | `move` | `x_m` forward, `y_m` left, missing component zero. Initial body frame, Euclidean distance 0.1–3 m. S10 translates laterally rather than turning to face the target. |
-| `rotate` | `angle_deg` positive left, negative right, magnitude 5–360°. Successive body IMU yaw differences are unwrapped, including full turns. |
-| `status` | Current or last action, ID, feedback source, estimated displacement and remaining Euclidean error or measured angle and signed angular error. `stop_pending` means the final zero could not be sent. |
+| `rotate` | `angle_deg` positive left, negative right, magnitude 5–360°. Unwrapped body IMU yaw controls the turn. Continuous LIO is mandatory to monitor drift, including in restricted trials. No translation commands. |
+| `status` | Current or last action, ID, `speed`, `stage`, `corrections`, `settled`, `pose_source`, measured displacement and IMU angle, `error_m`, `error_deg`, `lio_yaw_deg` and `peak_turn_drift_m`. `stop_pending` means the final zero could not be sent. |
 | `check_rotation` | Read-only snapshot of permissions, base ownership, worker and first feedback blocker. `ready` is not an authorization or a substitute for field safety checks. The actual request rechecks all gates. |
 | `check_lio` | Read-only, including with live motion disabled. Reports `/LIO_ENABLE` discovery (not activation), selected publisher and last raw receipt age for each LIO topic. `no_frames` means no callback since discovery. `lio_ready` requires a continuous, fresh control pose, not just DDS discovery. It does not indicate chassis readiness. |
 | `enable_lio` | Explicit `confirm=true` schedules a bounded readiness check. Requires a verified `lio_enable_command` in deployment configuration (default `null`, independent of `allow_live`). Never accepts a command from the caller. |
@@ -250,18 +252,39 @@ if necessary. `prepare` does not establish LIO availability.
 standing feedback, freshly reported navigation mode and navigation-flat gait,
 clear `HES` and `Charge`, and exclusive control of the base. Stop any other
 controller first. Both actions require valid stamped `/MOTION_INFO` velocity
-and `/IMU` attitude. Translation also requires a continuous LIO pose pair
-from the reader below. It uses relative position in the initial LIO heading,
+and `/IMU` attitude, plus a continuous LIO pose pair from the reader below.
+The controller measures displacement relative to the initial LIO heading,
 not cumulative mileage, commanded velocity or double-integrated acceleration.
-The result is an estimate, not a guarantee of physical accuracy.
+`NO_CONTINUOUS_LIO` blocks both actions; `prepare` remains independent of LIO.
+
+Both accept an optional `speed` tier. Linear/angular caps are `slow` 0.10 m/s
+and 0.18 rad/s, `normal` (default) 0.15 and 0.30, `fast` 0.20 and 0.40.
+The trial cap applies even to `fast`. The worker ramps up command magnitudes,
+then reduces speed with proportional and braking-distance limits. These are
+command bounds, not calibrated stopping distances. Translation includes a
+small heading correction (≤0.08 rad/s) only when IMU and LIO agree on drift
+direction. Rotation always commands X=Y=0. Measured radial displacement over
+5 cm aborts a turn (`ROTATION_DRIFT`), even during settling. This guard is
+not a physical travel limit; it cannot eliminate sensor delay or coasting.
 
 Acceptance returns an `action_id`. Wait for the ACP terminal `completed`,
-`cancelled` or `error`. The controller requests zero in tolerance (5 cm or
-3°) and requires measured low speed for 0.4 s before completion. Initial
-limits are 0.20 m/s and 0.40 rad/s. Feedback older than 250 ms, a changed
-LIO segment, excessive tilt/heading drift, a control gap, no progress for
-2 s outside tolerance, or a 50 s timeout abort the action. On a terminal
-path it attempts zero velocity. A TCP send is **not physical stop confirmation**;
+`cancelled` or `error`. The worker aims for 3.5 cm or 2°, then holds zero
+and requires at least 0.4 s of new, stationary feedback with stable poses
+(within 1 cm and 0.5° of the window start), within a 2 s settling deadline.
+Success requires both position error ≤5 cm and IMU and LIO heading errors
+≤3°. Error/cancel results may contain only the last validated pre-stop pose;
+check `settled` before interpreting them. These are feedback estimates, not
+external accuracy measurements.
+
+By default a missed final tolerance fails without restarting. Only after
+commissioning, `allow_translation_trim: true` permits at most two additional
+slow approaches (≤0.05 m/s) for a settled `move` shortfall over 5 cm and at
+most 7 cm. No trim for turns, overshoot, heading failure or lost feedback.
+The original deadline and all guards remain active across these adjustments.
+Feedback older than 250 ms, a changed LIO segment, excessive tilt/heading
+drift, a control gap, no progress for 2 s during tracking, or a 50 s timeout
+abort the action. On a terminal path it attempts zero velocity.
+A TCP send is **not physical stop confirmation**;
 if the link fails use the hardware emergency stop. Do not retry blindly.
 
 Before hardware commissioning, verify mode/gait and safety feedback fields,

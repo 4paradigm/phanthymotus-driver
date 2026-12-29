@@ -1,5 +1,6 @@
 """No ROS, network or hardware: exercise the controller and the real S10 velocity worker."""
 from concurrent.futures import Future
+from dataclasses import replace
 import importlib.util
 import sys
 import math
@@ -40,6 +41,7 @@ def sample(rm, t, x=0., y=0., yaw=0., velocity=(0., 0., 0.), segment=('LIO',), a
     ('rotate', {'angle_deg': float('nan')}), ('rotate', {'angle_deg': 90, 'x_m': 1}),
     ('move', {'x_m': .01}), ('move', {'x_m': float('inf')}), ('move', {'x_m': '1'}),
     ('move', {'x_m': 3, 'y_m': .1}), ('move', {'angle_deg': 42, 'x_m': 1}),
+    ('move', {'x_m': 1, 'speed': 'turbo'}), ('rotate', {'angle_deg': 45, 'speed': []}),
 ])
 def test_reject_invalid(rm, action, args):
     with pytest.raises(ValueError):
@@ -49,23 +51,29 @@ def test_reject_invalid(rm, action, args):
 @pytest.mark.parametrize('action,args', [
     ('rotate', {'angle_deg': a}) for a in [5, 90, -90, 180, -270, 360, -360]
 ] + [('move', {'x_m': x, 'y_m': y}) for x, y in [(1, 0), (-1, 0), (0, -.5), (.4, .6), (3, 0)]])
-def test_closed_loop_nonzero_heading_and_angle_wrap(rm, action, args):
+@pytest.mark.parametrize('speed', ['slow', 'normal', 'fast'])
+def test_closed_loop_nonzero_heading_and_angle_wrap(rm, action, args, speed):
     goal = rm.target(action, args)
     x, y, yaw = 4., -2., math.radians(178)
     velocity = rm.ZERO
-    ctrl = rm.RelativeController(goal, sample(rm, 0, x, y, yaw), 0)
+    ctrl = rm.RelativeController(goal, sample(rm, 0, x, y, yaw), 0, speed=speed)
+    max_v, max_w = rm.SPEEDS[speed]
     for i in range(1, 500):
         t = i/10
         velocity = ctrl.step(sample(rm, t, x, y, math.remainder(yaw, math.tau), velocity), t)
         if velocity is None:
             break
         a, b, w = velocity
-        assert math.hypot(a, b) <= .20001 and abs(w) <= .4
+        assert math.hypot(a, b) <= max_v + 1e-8 and abs(w) <= max_w
+        if action == 'rotate':
+            assert a == b == 0.
         x += .1 * (a*math.cos(yaw) - b*math.sin(yaw))
         y += .1 * (a*math.sin(yaw) + b*math.cos(yaw))
         yaw += .1 * w
     assert velocity is None
     result = ctrl.result()
+    assert result['settled'] and not result['corrections'] and result['speed'] == speed
+    assert result['error_m'] <= .05 and abs(result['error_deg']) <= 3
     if action == 'rotate':
         assert result['actual_angle_deg'] == pytest.approx(args['angle_deg'], abs=3)
         assert abs(result['error_deg']) <= 3
@@ -100,6 +108,90 @@ def test_rotation_guard_reports_rejected_velocity_not_unverified_yaw(rm, velocit
     assert guard['speed_exceeded'] is linear and guard['yaw_rate_exceeded'] is angular
     assert guard['velocity_age_ms'] == 20 and guard['wz_rad_s'] == velocity[2]
     assert guard['max_speed_m_s'] == .10 and guard['max_abs_wz_rad_s'] == .7
+
+
+def test_ramp_braking_and_heading_hold(rm):
+    c = rm.RelativeController((1., 0., 0.), sample(rm, 0), 0, speed='fast')
+    speeds = []
+    for i in range(1, 13):
+        x = max(0., (i-2)*.08)
+        vx, vy, wz = c.step(sample(rm, i/10, x=x, yaw=.03), i/10)
+        assert -.08 <= wz < 0 and vy < 0 < vx
+        speeds.append(math.hypot(vx, vy))
+    assert speeds[:3] == pytest.approx([.02, .04, .06])
+    assert max(speeds) == pytest.approx(.20)
+    assert speeds[-1] == pytest.approx(math.sqrt(2 * rm.LINEAR_BRAKE * .2))
+    assert speeds[-1] < .9 * .2
+    # Conflicting sensor signs must not generate a turn command.
+    obs = replace(sample(rm, 1.3, x=.85, yaw=.03), yaw=-.03)
+    assert c.step(obs, 1.3)[2] == 0.
+
+
+@pytest.mark.parametrize('on_stop', [False, True])
+def test_turn_stops_for_position_drift_even_below_speed_guard(rm, on_stop):
+    c = rm.RelativeController((0., 0., .15), sample(rm, 0), 0, allow_trim=True)
+    assert c.step(sample(rm, .1), .1) == pytest.approx((0., 0., .05))
+    yaw = .14 if on_stop else .05
+    cmd = c.step(sample(rm, .2, x=.028, yaw=yaw), .2)
+    assert (cmd == rm.ZERO) is on_stop
+    with pytest.raises(ValueError, match='ROTATION_DRIFT'):
+        c.step(sample(rm, .3, x=.051, yaw=yaw), .3)
+    result = c.result()
+    assert result['error_m'] == result['peak_turn_drift_m'] == .051
+    assert not result['settled'] and not result['corrections']
+
+
+def test_stop_reports_post_coast_pose_in_initial_frame(rm):
+    start = math.pi/2
+    c = rm.RelativeController((0., 0., .16), sample(rm, 0, yaw=start), 0)
+    c.step(sample(rm, .1, yaw=start), .1)
+    assert c.step(sample(rm, .2, yaw=start+.14), .2) == rm.ZERO
+    for i in range(3, 12):
+        cmd = c.step(sample(rm, i/10, y=.012, yaw=start+.17), i/10)
+        if cmd is None:
+            break
+        assert cmd == rm.ZERO
+    result = c.result()
+    assert cmd is None and result['stage'] == 'settled'
+    assert result['actual_angle_deg'] == pytest.approx(math.degrees(.17))
+    assert result['actual_x_m'] == pytest.approx(.012)
+    assert result['actual_y_m'] == pytest.approx(0)
+    assert result['error_deg'] == pytest.approx(math.degrees(-.01))
+
+
+def test_imu_at_target_but_lio_not_aligned_fails_stopped(rm):
+    c = rm.RelativeController((0., 0., .16), sample(rm, 0), 0)
+    with pytest.raises(ValueError, match='FINAL_HEADING_ERROR'):
+        for i in range(1, 12):
+            obs = replace(sample(rm, i/10, yaw=.09), yaw=.16)
+            assert c.step(obs, i/10) == rm.ZERO
+    assert not c.result()['settled']
+
+
+def test_moving_pose_with_zero_speed_cannot_settle(rm):
+    c = rm.RelativeController((.1, 0., 0.), sample(rm, 0), 0)
+    with pytest.raises(ValueError, match='SETTLE_TIMEOUT'):
+        for i in range(1, 25):
+            assert c.step(sample(rm, i/10, x=.07 if i%2 else .09), i/10) == rm.ZERO
+
+
+@pytest.mark.parametrize('allow,limit', [(False, 0), (True, 2)])
+def test_only_opted_in_short_translation_can_restart_after_stopping(rm, allow, limit):
+    c = rm.RelativeController((.1, 0., 0.), sample(rm, 0), 0, allow_trim=allow)
+    tick = 0
+    with pytest.raises(ValueError, match='FINAL_POSITION_ERROR'):
+        for attempt in range(limit+1):
+            tick += 1
+            assert c.step(sample(rm, tick/10, x=.07), tick/10) == rm.ZERO
+            for _ in range(9):
+                tick += 1
+                cmd = c.step(sample(rm, tick/10, x=.04), tick/10)
+                if cmd != rm.ZERO:
+                    assert attempt < limit and 0 < cmd[0] <= .05
+                    break
+            else:
+                pytest.fail('expected a bounded trim or terminal error')
+    assert c.result()['corrections'] == limit
 
 
 def test_no_progress_and_timeout(rm):
@@ -227,7 +319,7 @@ def test_rotation_trial_reaches_motor_transport_with_bounded_yaw(rig, device, an
     refresh(rig.nodes)
     assert rig.native.written.wait(1)
     sent = rig.native.writes[0]
-    assert sent['Yaw'] == math.copysign(.2, angle) and sent['X'] == sent['Y'] == 0
+    assert sent['Yaw'] == pytest.approx(math.copysign(.05, angle)) and sent['X'] == sent['Y'] == 0
     card.dispatch('stop_move', {})
     assert not any(rig.native.writes[-1].values())
 
@@ -416,17 +508,32 @@ def test_ownership_and_cancel(rig, device):
     assert not rig.motion.is_moving()
 
 
-def test_feedback_loss_stops_even_when_lio_unavailable(rig, device):
-    lio = rig.nodes._display_pose = device.DisplayOdometry()
+def test_no_blind_turn_without_lio_even_in_trial_mode(rig, device):
+    rig.nodes._display_pose = device.DisplayOdometry()
     assert rig.card.dispatch('move', {'x_m': 1, 'confirm': True})['error'] == 'NO_CONTINUOUS_LIO'
-    rig.card.dispatch('rotate', {'angle_deg': -90, 'confirm': True})
+    trial = device.S10RelativeMovePlugin(rig.motion, rig.servo, {'allow_live': True})
+    for card in (rig.card, trial):
+        assert card.dispatch('check_rotation', {})['blockers'] == ['NO_CONTINUOUS_LIO']
+        assert card.dispatch('rotate', {'angle_deg': -10, 'confirm': True})['error'] == 'NO_CONTINUOUS_LIO'
+    assert not rig.native.writes
+
+
+@pytest.mark.parametrize('loss', [True, False])
+def test_turn_worker_stops_on_lio_loss_or_drift(rig, device, loss):
+    args = {'angle_deg': -90, 'speed': 'slow', 'confirm': True}
+    assert rig.card.dispatch('rotate', args)['state'] == 'accepted'
     time.sleep(.02)
-    rig.nodes._display_pose = SimpleNamespace()
     refresh(rig.nodes)
-    rig.nodes._display_pose = lio
     assert rig.native.written.wait(1) and rig.native.writes[-1]['Yaw'] < 0
+    refresh(rig.nodes, x=.06)
+    if loss:
+        rig.nodes._display_pose = device.DisplayOdometry()
     assert rig.done.wait(1)
-    assert rig.events[0][1] == 'error'
+    assert len(rig.events) == 1 and rig.events[0][1] == 'error'
+    result = rig.events[0][2]
+    assert result['speed'] == 'slow' and not result['settled']
+    assert result['reason'] == ('NO_CONTINUOUS_LIO' if loss else 'ROTATION_DRIFT')
+    assert all(not item['X'] and not item['Y'] for item in rig.native.writes)
     assert not any(rig.native.writes[-1].values())
 
 
