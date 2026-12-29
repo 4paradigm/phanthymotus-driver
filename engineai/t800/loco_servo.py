@@ -52,12 +52,12 @@ FOOTPRINT_HALF_WIDTH_M = 0.35
 FOOTPRINT_HALF_LENGTH_M = 0.15
 FOOTPRINT_HEIGHT_M = 1.74
 
-# Conservative autonomous navigation velocity bounds for indoor humanoid walking
+# Autonomous navigation velocity bounds aligned with merged Unitree G1
 # (always capped by config.yaml control.max_vx / max_vy / max_vyaw).
-DEFAULT_MAX_VX_FORWARD = 0.55
-DEFAULT_MAX_VX_BACKWARD = 0.45
+DEFAULT_MAX_VX_FORWARD = 0.60
+DEFAULT_MAX_VX_BACKWARD = 0.50
 DEFAULT_MAX_VY = 0.30
-DEFAULT_MAX_WZ = 0.70
+DEFAULT_MAX_WZ = 1.00
 
 # SI acceleration limits (m/s^2 and rad/s^2); divided by expected_hz in
 # build_descriptor() to obtain per-step deltas (floored at standstill deadband).

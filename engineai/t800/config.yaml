@@ -89,10 +89,10 @@ plugins:
     expected_hz: 10.0
     publish_rate_hz: 100.0
     cmd_duration_s: 0.5
-    max_vx_forward: 0.55       # 室内自主行走保守上限（高于实测 0.40 起步阈值，留足刹停余量）
-    max_vx_backward: 0.45      # 倒退无后视，保守限速
+    max_vx_forward: 0.60       # 对齐已合并 Unitree G1 导航速度上限
+    max_vx_backward: 0.50      # 对齐已合并 Unitree G1 倒退速度上限
     max_vy: 0.30
-    max_wz: 0.70               # 覆盖实测 0.50 起转阈值且避免猛甩
+    max_wz: 1.00               # 对齐已合并 Unitree G1 旋转上限（覆盖实测 0.50 起转死区）
     min_vx: 0.40               # 实机实测：0.35 m/s 不起步，0.40 m/s 稳定迈步
     min_wz: 0.50               # 实机实测：0.3/0.4 rad/s 原地不转，0.50 rad/s 稳定起转
     footprint_half_width: 0.35 # 实测总宽 0.65m + 5cm 摆臂安全裕度 = 0.70m -> 半宽 0.35m（含裕度）
