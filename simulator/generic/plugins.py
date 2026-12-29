@@ -34,6 +34,7 @@ from simulator.generic.cards_sensors import (
     OdomCard,
 )
 from simulator.generic.clock import RealClock
+from simulator.generic.loco_servo import LocoServoCard
 from simulator.generic.world import VirtualWorld
 
 BUNDLE_DIR = Path(__file__).resolve().parent
@@ -41,7 +42,7 @@ BUNDLE_DIR = Path(__file__).resolve().parent
 CARD_TYPES = {
     "odom": OdomCard, "imu": ImuCard, "laser_scan": LaserScanCard, "battery": BatteryCard,
     "spatial_map": SpatialMapCard, "model": ModelCard,
-    "loco": LocoCard, "controlled_spatial": ControlledSpatialCard,
+    "loco": LocoCard, "loco_servo": LocoServoCard, "controlled_spatial": ControlledSpatialCard,
     "switch_mode": SwitchModeCard, "arm": ArmCard, "led": LedCard,
     "tts": TtsCard,
     "sim_scenario": SimScenarioCard, "sim_report": SimReportCard,
@@ -91,6 +92,7 @@ def build_plugins(config: dict, namespace: str, ros2=None) -> list:
     """`vendor_runtime.run_driver` calls this once at boot."""
     world = build_world(config)
     enabled = config.get("plugins") or {}
+    bare_arm = (config.get("embodiment") or {}).get("kind") == "arm"
     cards: list = []
 
     scenario_card = None
@@ -101,6 +103,8 @@ def build_plugins(config: dict, namespace: str, ros2=None) -> list:
     for name, card_cls in CARD_TYPES.items():
         if not (enabled.get(name) or {}).get("enabled", True):
             continue
+        if bare_arm and "base" in card_cls.RESOURCES:
+            continue  # No mobile base or base posture on a bare arm.
         if card_cls is SimScenarioCard:
             scenario_card = SimScenarioCard(world, config, namespace, ros2,
                                             scenario_dirs=scenario_dirs(config),

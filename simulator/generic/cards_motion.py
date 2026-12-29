@@ -326,7 +326,6 @@ class SwitchModeCard(Card):
 
     def __init__(self, world, config, namespace, ros2=None):
         super().__init__(world, config, namespace, ros2)
-        self._mode = "normal"
         self._owned: set[str] = set()
         world.add_nav_listener(self._on_terminal)
 
@@ -338,7 +337,13 @@ class SwitchModeCard(Card):
         acp.notify(action_id, payload["status"], payload, tool=self.NAME)
 
     def _posture(self, mode: str):
-        self._mode = mode
+        if not self.world.set_mode(mode):
+            # Repeating a mode must not preempt a velocity stream or replace
+            # the action whose completion the caller is already awaiting.
+            job = self.world.snapshot()["job"]
+            if job and job["action_id"] in self._owned and job["status"] == "running":
+                return {"state": "running", "action_id": job["action_id"], "mode": mode}
+            return {"state": "idle", "mode": mode}
         # Modelled as a rotate-free job so it takes real simulated time and shows
         # up in the barrier exactly like the real one does.
         job = self.world.submit_job("rotate_to", Pose(0.0, 0.0, self.world.snapshot()["pose"]["yaw"]),
@@ -354,16 +359,16 @@ class SwitchModeCard(Card):
         return self._posture("sit")
 
     def do_damp(self, **_):
-        self._mode = "damp"
+        self.world.set_mode("damp")
         self.world.set_velocity(0.0, 0.0)
         return {"state": "idle", "mode": "damp"}
 
     def do_normal(self, **_):
-        self._mode = "normal"
+        self.world.set_mode("normal")
         return {"state": "idle", "mode": "normal"}
 
     def do_read(self, **_):
-        return {"state": "running" if self._running else "idle", "mode": self._mode}
+        return {"state": "running" if self._running else "idle", "mode": self.world.mode}
 
 
 class LedCard(Card):

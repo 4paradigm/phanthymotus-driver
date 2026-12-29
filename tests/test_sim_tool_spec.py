@@ -20,6 +20,8 @@ sys.path.insert(0, str(ROOT))
 
 from simulator.generic.backend import LocalBackend  # noqa: E402
 from simulator.generic.card_base import BUS_RENDERABLE_FORMATS  # noqa: E402
+from simulator.generic.cards_audio import TtsCard  # noqa: E402
+from simulator.generic.cards_scenario import SimReportCard, SimScenarioCard  # noqa: E402
 from simulator.generic.cards_motion import (  # noqa: E402
     ArmCard,
     LedCard,
@@ -37,10 +39,14 @@ from simulator.generic.cards_sensors import (  # noqa: E402
 )
 from simulator.generic.clock import FakeClock  # noqa: E402
 from simulator.generic.geometry import OccupancyGrid, Pose  # noqa: E402
+from simulator.generic.loco_servo import LocoServoCard  # noqa: E402
+from simulator.generic.plugins import CARD_TYPES  # noqa: E402
 from simulator.generic.world import VirtualWorld  # noqa: E402
 
+# Every newly registered card must also pass the tool contract.
 ALL_CARDS = (OdomCard, ImuCard, LaserScanCard, BatteryCard, SpatialMapCard, ModelCard,
-             LocoCard, ControlledSpatialCard, SwitchModeCard, LedCard, ArmCard)
+             LocoCard, LocoServoCard, ControlledSpatialCard, SwitchModeCard, LedCard, ArmCard,
+             TtsCard, SimScenarioCard, SimReportCard)
 
 VALID_KINDS = {"sensor", "actuator", "processor", "resource"}
 CONFIG = {"embodiment": {"kind": "wheeled", "dof": 2, "joint_names": ["a", "b"]}}
@@ -83,9 +89,15 @@ def test_action_params_cover_every_action_in_the_enum(definition):
     if not enum:
         return
     documented = set(schema.get("x-action-params", {}))
-    assert set(enum) == documented, (
-        f"{definition['name']}: enum {sorted(set(enum) - documented)} undocumented, "
-        f"{sorted(documented - set(enum))} documented but unreachable")
+    cls = CARD_TYPES[definition["name"]]
+    # Lifecycle actions withheld from Core's model tools must be accounted
+    # for explicitly. All other actions require parameter documentation.
+    operator = set(getattr(cls, "OPERATOR_ACTIONS", ()))
+    assert documented == set(getattr(cls, "MODEL_ACTIONS", enum))
+    assert documented.isdisjoint(operator)
+    assert set(enum) == documented | operator, (
+        f"{definition['name']}: enum {sorted(set(enum) - documented - operator)} undocumented, "
+        f"{sorted((documented | operator) - set(enum))} declared but unreachable")
 
 
 @pytest.mark.parametrize("definition", tools(), ids=[cls.NAME for cls in ALL_CARDS])
@@ -132,6 +144,7 @@ def test_extension_keys_live_inside_input_schema(definition):
 def test_tool_names_are_unique():
     names = [definition["name"] for definition in tools()]
     assert len(names) == len(set(names))
+    assert {cls.NAME: cls for cls in ALL_CARDS} == CARD_TYPES
 
 
 # ── dispatch contract ────────────────────────────────────────────────────────
@@ -143,6 +156,8 @@ def test_dispatch_returns_a_flat_dict_never_a_wrapped_array(cls):
     frontend — the single most common driver bug in README_dev."""
     instance, _, _ = card(cls)
     action = instance.NAME if instance.KIND == "resource" else "read"
+    if cls is LocoServoCard:
+        action = "info"
 
     result = instance.dispatch(action, {})
 
@@ -152,14 +167,26 @@ def test_dispatch_returns_a_flat_dict_never_a_wrapped_array(cls):
 
 
 @pytest.mark.parametrize("cls", ALL_CARDS, ids=[cls.NAME for cls in ALL_CARDS])
-def test_lifecycle_verbs_are_answered_by_every_non_resource_card(cls):
+def test_lifecycle_verbs_are_answered_by_every_non_resource_card(cls, monkeypatch):
     """start-project is strict: one card that fails `start` rolls the entire
     project back and the robot comes up with nothing running."""
     instance, _, _ = card(cls)
     if instance.KIND == "resource":
         return
 
-    assert instance.dispatch("start", {}).get("state") == "running"
+    args = {}
+    if cls is LocoServoCard:
+        # A stream consumer cannot start without the canvas wire. Stub only
+        # ROS node creation here, leaving the card's start/stop logic intact.
+        assert instance.dispatch("start", {})["state"] == "error"
+        assert instance.dispatch("info", {})["state"] == "idle"
+        args = {"input_topic": "/actucore/navi/cmd"}
+        subscriptions = []
+        monkeypatch.setattr(instance, "_ros2", object())
+        monkeypatch.setattr(instance, "_subscribe", subscriptions.append)
+    assert instance.dispatch("start", args).get("state") == "running"
+    if cls is LocoServoCard:
+        assert subscriptions == [args["input_topic"]]
     assert instance.dispatch("info", {}).get("state") == "running"
     assert instance.dispatch("stop", {}).get("state") == "idle"
 
@@ -313,6 +340,7 @@ def test_cards_sharing_a_physical_resource_declare_it():
     by_name = {cls.NAME: cls(world, CONFIG, "sim").get_tool() for cls in ALL_CARDS}
 
     assert by_name["loco"]["inputSchema"]["x-resource"] == ["base"]
+    assert by_name["loco_servo"]["inputSchema"]["x-resource"] == ["base"]
     assert by_name["controlled_spatial"]["inputSchema"]["x-resource"] == ["base"]
     assert by_name["arm"]["inputSchema"]["x-resource"] == ["arm"]
 

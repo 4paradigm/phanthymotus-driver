@@ -32,7 +32,7 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 
-from simulator.generic.backend import WorldBackend
+from simulator.generic.backend import LocalBackend, WorldBackend
 from simulator.generic.clock import Clock, RealClock
 from simulator.generic.geometry import Pose, normalize_angle
 
@@ -53,6 +53,7 @@ _STATUS_BY_RESULT = {RESULT_OK: "completed", RESULT_CANCELLED: "cancelled", RESU
 POS_TOL = 0.12          # m
 YAW_TOL = 0.06          # rad, final heading
 STEER_TOL = 0.30        # rad, above this turn in place instead of driving
+SERVO_EVENT_LIMIT = 32  # recent motion transitions only, independent of scenario history
 
 
 @dataclass
@@ -127,6 +128,19 @@ class Utterance:
                           "cancelled" if self.outcome == "interrupted" else "running"}
 
 
+class ServoLeaseExpired(TimeoutError):
+    """The world discarded a command that expired before it got the lock."""
+
+
+@dataclass
+class ServoSession:
+    """Owned by one subscription. Only VirtualWorld mutates this under its lock."""
+    lin: float = 0.0
+    ang: float = 0.0
+    expires_ms: float = 0.0
+    revoked: str = ""
+
+
 class VirtualWorld:
     """Owns the mutable world. Cards read `snapshot()`; only `step()` advances it."""
 
@@ -144,7 +158,10 @@ class VirtualWorld:
         self._speech: Utterance | None = None
         self._speech_queue: list[Utterance] = []
         self._events: list[dict] = []
+        self._servo_events: list[dict] = []
         self._manual = (0.0, 0.0)
+        self._mode = "normal"
+        self._servo: ServoSession | None = None
         # Tags (Slamtec's word for a named place) live here rather than on the
         # navigator: the map card draws them and the navigator drives to them,
         # and a scenario `tag_place`s new ones at runtime. One owner, two readers.
@@ -210,6 +227,8 @@ class VirtualWorld:
 
     def stop(self) -> None:
         self._stopping.set()
+        with self._lock:
+            self._release_servo_locked("仿真停止")
         thread, self._thread = self._thread, None
         if thread is not None:
             thread.join(timeout=2.0)
@@ -237,8 +256,14 @@ class VirtualWorld:
             if job is not None and job.cancel_event.is_set() and job.state != STATE_DONE:
                 nav_done = self._finish_job_locked(job, RESULT_CANCELLED, job.reason or "cancelled")
             else:
-                self._backend.apply(self._drive_command_locked())
-                self._backend.step(dt)
+                try:
+                    self._backend.apply(self._drive_command_locked())
+                    self._backend.step(dt)
+                    if self._servo and self._backend.state().get("contact"):
+                        self._release_servo_locked("仿真底盘碰撞")
+                except Exception:
+                    self._release_servo_locked("仿真步进失败")
+                    raise
                 self._record_trail_locked()
                 nav_done = self._update_job_locked()
             speech_done = self._update_speech_locked()
@@ -257,6 +282,14 @@ class VirtualWorld:
     # ---- navigation ---------------------------------------------------
 
     def _drive_command_locked(self) -> dict:
+        if self._servo is not None:
+            # Check before every integration step, even if the DDS executor stalls.
+            session = self._servo
+            if not self._backend.health():
+                self._release_servo_locked("仿真后端不可用")
+            elif session.expires_ms and self.servo_time_ms() >= session.expires_ms:
+                self._zero_servo_locked("速度或观测已过期")
+            return {"lin": session.lin, "ang": session.ang}
         job = self._job
         if job is None or job.state != STATE_RUNNING:
             lin, ang = self._manual
@@ -287,7 +320,6 @@ class VirtualWorld:
         approach = math.sqrt(max(0.0, 2.0 * accel * max(0.0, remaining - POS_TOL * 0.5)))
         return {"lin": min(max_lin, approach),
                 "ang": _sign(err) * min(max_ang, abs(err) * 2.0)}
-        return {"lin": min(max_lin, approach), "ang": _sign(err) * min(max_ang, abs(err) * 2.0)}
 
     def _update_job_locked(self) -> dict | None:
         job = self._job
@@ -350,6 +382,7 @@ class VirtualWorld:
             previous.cancel_event.set()          # rule 4: signal before the lock
         superseded = None
         with self._lock:
+            self._release_servo_locked("导航或姿态任务接管")
             if previous is not None and not previous.terminal_posted:
                 superseded = self._finish_job_locked(previous, RESULT_CANCELLED, "superseded by a new command")
             pose: Pose = self._backend.state()["pose"]
@@ -397,8 +430,100 @@ class VirtualWorld:
         if self._job is not None and not self._job.terminal_posted:
             self.cancel_job("preempted by direct velocity command")
         with self._lock:
+            self._release_servo_locked("手动控制接管")
             self._manual = (float(lin), float(ang))
             self._log_locked("velocity", lin=float(lin), ang=float(ang))
+
+    # ---- streamed velocity (local simulator only) ----------------------
+
+    @property
+    def mode(self) -> str:
+        with self._lock:
+            return self._mode
+
+    def set_mode(self, mode: str) -> bool:
+        with self._lock:
+            if self._mode == mode:
+                return False
+            self._release_servo_locked("姿态切换")
+            self._mode = mode
+            return True
+
+    def servo_time_ms(self) -> float:
+        return self._clock.now() * 1000
+
+    def servo_limits(self) -> dict:
+        with self._lock:
+            return self._servo_limits_locked()
+
+    def _servo_limits_locked(self) -> dict:
+        if not isinstance(self._backend, LocalBackend):
+            raise ValueError("仅支持 LocalBackend 本地仿真")
+        return dict(self._backend.motion_limits(), tick_hz=self._tick_hz)
+
+    def acquire_servo(self, limits: dict) -> ServoSession:
+        with self._lock:
+            if self._servo_limits_locked() != limits:
+                raise ValueError("场景已改变，请重新启动项目协商限值")
+            if self._stopping.is_set() or not self._backend.health():
+                raise ValueError("仿真后端不可用")
+            if self._mode not in ("normal", "stand"):
+                raise ValueError(f"仿真姿态不允许伺服: {self._mode}")
+            if self._servo or any(self._manual) or (self._job and not self._job.terminal_posted):
+                raise ValueError("仿真底盘已被占用")
+            state = self._backend.state()
+            if state["lin"] != 0 or state["ang"] != 0 or state.get("contact"):
+                raise ValueError("仿真底盘未停稳或碰撞")
+            # Docking exemptions belong only to the previous planned route.
+            self._backend.set_clearance_exempt([])
+            self._servo = ServoSession()
+            return self._servo
+
+    def drive_servo(self, session: ServoSession, lin: float, ang: float, expires_ms: float) -> None:
+        with self._lock:
+            if session is not self._servo:
+                raise ValueError(session.revoked or "伺服控制权已释放")
+            if self.servo_time_ms() >= expires_ms:
+                self._zero_servo_locked("速度或观测已过期")
+                raise ServoLeaseExpired("等待仿真锁时指令或观测过期")
+            if not (lin or ang):
+                self._zero_servo_locked("收到零速指令")
+                return
+            if not session.expires_ms:
+                self._servo_event_locked("servo_velocity", lin=lin, ang=ang)
+            session.lin, session.ang, session.expires_ms = lin, ang, expires_ms
+
+    def _servo_event_locked(self, event: str, **payload) -> None:
+        # Even a stream alternating zero and nonzero every tick must not grow
+        # the report indefinitely or evict arrivals used by scenario injections.
+        if len(self._servo_events) == SERVO_EVENT_LIMIT:
+            oldest = self._servo_events.pop(0)
+            # A scenario may have logged an equal dict at the same tick.
+            for index, record in enumerate(self._events):
+                if record is oldest:
+                    del self._events[index]
+                    break
+        self._servo_events.append(self._log_locked(event, **payload))
+
+    def stop_servo(self, session: ServoSession, reason: str, *, release: bool) -> None:
+        with self._lock:
+            if session is not self._servo:
+                return  # A late pause/stop must not brake the new owner.
+            if release:
+                self._release_servo_locked(reason)
+            else:
+                self._zero_servo_locked(reason)
+
+    def _zero_servo_locked(self, reason: str) -> None:
+        if self._servo and self._servo.expires_ms:
+            self._servo.lin = self._servo.ang = self._servo.expires_ms = 0.0
+            self._servo_event_locked("servo_stop", reason=reason)
+
+    def _release_servo_locked(self, reason: str) -> None:
+        if self._servo is not None:
+            self._zero_servo_locked(reason)
+            self._servo.revoked = reason
+            self._servo = None
 
     # ---- speech -------------------------------------------------------
 
@@ -548,11 +673,13 @@ class VirtualWorld:
 
     def reset(self, scene: dict) -> None:
         with self._lock:
+            self._release_servo_locked("场景重置，请重新启动项目")
             self._backend.reset(scene)
             self._job = None
             self._speech = None
             self._speech_queue = []
             self._events = []
+            self._servo_events.clear()
             self._manual = (0.0, 0.0)
             self._trail = []
             self._tags = {}

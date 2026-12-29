@@ -22,7 +22,7 @@ agent + VLA 回路。
 ## 卡片
 
 **Sensor**：`odom` `imu` `laser_scan` `battery` `spatial_map`
-**Actuator**：`loco` `controlled_spatial` `switch_mode` `arm` `led` `tts` `sim_scenario`
+**Actuator**：`loco` `loco_servo` `controlled_spatial` `switch_mode` `arm` `led` `tts` `sim_scenario`
 **Resource**：`model`（URDF）`sim_report`（事件、播报记录、ACP 上报 —— 事实，不含判定）
 
 所有传感器都从**同一份世界状态**派生（`sensors.py` 是纯函数），不是各自造随机数 ——
@@ -62,6 +62,60 @@ z —— 那些不是测量值，是把断言打扮成传感器数据，正是�
   每张卡的生命周期动词，会被基类先拦截，而且 agent-core 启动项目时就会自动开跑一趟导览。
 - **`x-completion` / `x-resource` / `x-hooks` 写在 `inputSchema` 里面**。agent-core
   只从那里读；放在工具字典顶层会静默失效，任何日志都不报错。
+
+## 用 Navi 驱动虚拟底盘
+
+`loco_servo` 接收 Navi 连续速度流，适合用仿真地图检查跟随、转向和断流停车。
+只写本地 `LocalBackend`。保留 `loco` 的手动速度控制和 `controlled_spatial` 的航点导航。
+
+1. 先用 `sim_scenario.load` 加载目标场景。默认是北京展厅，也可选 `exhibition_tour`。
+   在画布搜索 Generic Simulator 的 `loco_servo`。随包配置与缺少此项的旧挂载默认注册，
+   `config.yaml` 中的 `plugins.loco_servo.enabled: false` 会隐藏该卡。
+   纯机械臂 `embodiment.kind: arm` 不注册依赖底盘的 `loco`、`loco_servo`、
+   `controlled_spatial` 和 `switch_mode`。修改文件后重启仿真驱动。
+2. 把目标检测结果和深度图或深度摘要接入 Navi。把 Navi 第一个输出
+   `control/velocity` 单独接到本卡，默认话题为 `/actucore/navi/cmd`。
+   不接头部控制口。仿真包本身不生成视觉检测或深度。使用模拟观测时，让距离随仿真位姿更新。
+   现有 `odom` 是 `data/json` 供读数核对，不能直接接 Navi 的 `state/odom`。
+   仿真半径来自场景配置，按 `footprint.source=estimate` 声明，Navi 会提示该尺寸是估计值。
+3. 先保留本卡配置中的「空跑模式」并启动项目。Core 先查询底盘限值，再启动 Navi 和本卡。
+   调用 Navi 的 `rotate_to`，观察 `loco_servo.info` 的 `topic_in`、`dry_run` 和 `last`。
+   收到有效帧会出现 `applied` 或 `clamped`，空跑时 `submitted_to_world` 为假，虚拟底盘静止。
+   若场景缺少有效的底盘半径、限速或加速度，`info` 仍返回当前状态和原因，启动时拒绝订阅。
+   同一实例在同一话题重复启动会沿用现有订阅和状态，不会恢复暂停、重置序号或延长指令有效期。
+   实例、接线或空跑模式冲突时，重复启动报错，旧订阅保持不变。需要变更时先停止再配置。
+   `config.dry_run` 只接受布尔值。无效配置报错，运行中的订阅、空跑或暂停状态和指令有效期保持不变。
+   启动前遇到无效配置会撤销之前关闭空跑的许可。要让底盘停车，请使用暂停、停止或明确开启空跑。
+4. 停止项目，确认手动速度已归零、航点或姿态任务已结束、底盘停稳。关闭本卡的「空跑模式」，
+   保存并启动项目。Core 会在启动前回放同一实例的 `config`。仅修改配置不会自动开始运动。
+   若配置后、启动前收到暂停，中断回执会提示本次关闭空跑的配置已作废。再次启动前须重新配置。
+   用 Navi 的 `navigate_to` 指定模拟检测到的目标。按顺序核对 `action_id`、
+   `submitted_to_world`、`odom.read` 的位姿与速度、同编号完成回调和最终停稳。
+   卡片接收单路 `motus.control/1` 底盘速度流，只执行前后速度
+   `vx`（m/s）和偏航角速度 `wz`（rad/s）。其余四轴必须为零。
+   同一话题上，Navi 与其他合规策略由公共 `ControlSink` 按来源、优先级和各自的序号仲裁。
+   合规的低优先级帧只丢弃，不打断或延长当前指令。原始速度硬限先于优先级仲裁，
+   即使是低优先级来源，超限也会撤销当前目标。可在 `info` 核对 `last.source` 和 `sink.holder`。
+   头部话题、头部来源和非底盘控制分组均拒绝。帧和回显声明的坐标系、单位、模式或轴序
+   必须与本卡的 `base_link` 速度声明一致。
+   `units` 可只声明速度单位。已声明的各项须匹配，空声明、未知单位键或单位冲突都会被拒绝。
+5. 暂停 Navi 以检查断流。每次仿真积分前检查命令有效期、观测年龄上限 500 ms 和
+   300 ms 看门狗，先到期者生效。迟到或重复帧只丢弃，既不打断也不延长已有的有效指令。
+   `control_interface.rate.source=simulation_defaults` 表示这些时限采用仿真默认值，未实测硬件时延。
+   已通过仲裁的帧若在等待仿真锁时过期，底盘撤销目标并减速停车，`last` 显示 `dropped`。
+   后续新鲜帧从零目标重新限步，原序号不能重放。控制权丢失或后端故障仍须先停止并排除原因。
+   超限、格式错误或来源不符会撤销当前目标。显式零速按轴立即撤掉对应目标，底盘实际速度按场景加速度
+   减到零。用 `odom.read.twist` 确认停稳。直接暂停本卡也会停车，恢复后只接收新指令。
+   重新开启空跑会立即撤销伺服。重复设置当前正常或站立模式不会打断伺服。
+   手动移动、`stop_move`、航点或实际姿态切换、场景重置、
+   碰撞和仿真步进故障都会使原伺服失去控制权，旧帧不能抢回。排除原因并停稳后重新启动项目。
+   若 ROS 节点拆除失败，卡片先撤销运动目标并报错。重试停止只会处理尚未完成的清理步骤，
+   确认空闲后方可重新配置和启动。
+   `sim_report` 只保留最近 32 条伺服启停事件，不逐帧记录，也不挤掉场景到达和注入事件。
+
+独立运行接收、拒绝与抢占测试用
+`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_sim_loco_servo.py -q`。
+纯仿真结果不代表硬件反馈、制动或避障性能。
 
 ## 跑一趟导览
 
@@ -124,6 +178,7 @@ geometry.py     Pose、OccupancyGrid
 sensors.py      从世界状态派生传感器读数的纯函数
 card_base.py    卡片基类：生命周期、发布器、权威 info；以及格式→渲染器对照表
 cards_*.py      各卡片
+loco_servo.py   Navi 速度流订阅、校验和仿真控制
 scenario.py     场景定义与发现
 tools/          STCM 地图导入、事实流录制
 acp.py          /api/acp/complete 回调

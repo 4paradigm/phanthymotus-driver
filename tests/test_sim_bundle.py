@@ -150,8 +150,8 @@ def test_build_plugins_works_without_ros(bundle):
     dispatch surface can be exercised on a laptop."""
     tools = bundle.get_all_tools()
 
-    assert len(tools) == 14
-    assert {"controlled_spatial", "tts", "loco", "spatial_map",
+    assert len(tools) == 15
+    assert {"controlled_spatial", "tts", "loco", "loco_servo", "spatial_map",
             "sim_scenario", "sim_report"} <= {t["name"] for t in tools}
 
 

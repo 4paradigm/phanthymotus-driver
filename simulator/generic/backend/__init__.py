@@ -149,6 +149,11 @@ class LocalBackend(WorldBackend):
     def health(self) -> bool:
         return not self._closed
 
+    def motion_limits(self) -> dict:
+        """The loaded scenario may override the bundle's configured defaults."""
+        return {"max_lin": self._max_lin, "max_ang": self._max_ang,
+                "accel": self._accel, "ang_accel": self._ang_accel, "radius": self._radius}
+
     def close(self) -> None:
         self._closed = True
 

@@ -65,6 +65,7 @@ plugins:
   spatial_map:  {enabled: true}
   model:        {enabled: true}
   loco:         {enabled: true}
+  loco_servo:   {enabled: true}  # 默认空跑，画布关闭空跑并启动项目后仅驱动仿真
   controlled_spatial: {enabled: true}
   switch_mode:  {enabled: true}
   arm:          {enabled: true}

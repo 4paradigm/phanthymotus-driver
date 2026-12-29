@@ -19,6 +19,7 @@ cards:
   - { name: spatial_map,  type: sensor }
   - { name: model,        type: resource }
   - { name: loco,         type: actuator }
+  - { name: loco_servo,   type: actuator }
   - { name: controlled_spatial, type: actuator }
   - { name: switch_mode,  type: actuator }
   - { name: arm,          type: actuator }
