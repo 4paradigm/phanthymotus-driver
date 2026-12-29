@@ -102,6 +102,9 @@ def test_stall_does_not_claim_cancellation(spatial, monkeypatch, code):
     plugin = spatial.ControlledSpatialPlugin.__new__(spatial.ControlledSpatialPlugin)
     plugin._nav_arrived = threading.Event()
     plugin._smart_motion = plugin._nav_target_pose = None
+    plugin._nav_error = None
+    plugin._lock = threading.Lock()
+    plugin._fallback_nav_lock = threading.Lock()
     plugin._get_pose = Mock(return_value=None)
     plugin._arrived_at = Mock(return_value=None)
     plugin._client = Mock()
@@ -118,6 +121,7 @@ def test_stall_does_not_claim_cancellation(spatial, monkeypatch, code):
 def active_nav(spatial, monkeypatch):
     plugin = spatial.ControlledSpatialPlugin.__new__(spatial.ControlledSpatialPlugin)
     plugin._lock = threading.Lock()
+    plugin._fallback_nav_lock = threading.Lock()
     plugin._nav_action_id = "active"
     plugin._nav_target_pose = {"x": 4., "y": 2.}
     plugin._nav_watch = ("active", "A", 5., plugin._nav_target_pose)
@@ -182,6 +186,126 @@ def test_paused_target_has_one_final_notification(spatial, active_nav, action):
     assert plugin._nav_action_id is None
     spatial._acp_notify.assert_called_once()
     assert spatial._acp_notify.call_args.args[:2] == (action_id, expected)
+
+
+@pytest.mark.parametrize("route", ["arrival", "error", "pose", "stall", "timeout"])
+def test_fallback_retires_watcher_and_id_together(spatial, active_nav, monkeypatch, route):
+    plugin = active_nav
+    plugin._smart_motion = None
+    plugin._client.PauseNav.return_value = (3102, "lost")
+    plugin._nav_error = "blocked" if route == "error" else None
+    plugin._get_pose = Mock(return_value=None)
+    plugin._arrived_at = Mock(return_value=0.1 if route == "pose" else None)
+    plugin._nav_arrived = Mock()
+    plugin._nav_arrived.wait.return_value = route in ("arrival", "error")
+    clock = iter([0., 0.])
+    monkeypatch.setattr(spatial, "time", SimpleNamespace(time=lambda: next(clock, 181.)))
+    watch = plugin._nav_watch
+    plugin._acp_wait_nav("active", "A", 200 if route == "timeout" else 5, watch=watch)
+    assert plugin._nav_action_id is None and plugin._nav_watch is None
+    spatial._acp_notify.assert_called_once()
+    action_id, status, report = spatial._acp_notify.call_args.args
+    assert action_id == "active"
+    assert status == ("completed" if route in ("arrival", "pose") else "error")
+    if route == "stall":
+        plugin._client.PauseNav.assert_called_once()
+        assert "PauseNav failed" in report["error"]
+    else:
+        plugin._client.PauseNav.assert_not_called()
+
+
+@pytest.mark.parametrize("first", ["acp", "sync"])
+def test_obstacle_during_pose_check_remains_visible_to_both_waiters(spatial, active_nav, first):
+    plugin = active_nav
+    plugin._nav_error = plugin._smart_motion = None
+    plugin._get_pose = Mock(return_value=None)
+    plugin._nav_arrived = Mock(wraps=threading.Event())
+    plugin._nav_arrived.wait.return_value = False
+    watch = plugin._nav_watch
+
+    def arrive(_):
+        plugin._on_slam_info(SimpleNamespace(
+            data='{"type":"ctrl_info","data":{"obsInfo":{"state":true,"time":11}}}'))
+        return .05
+
+    plugin._arrived_at = arrive
+    if first == "sync":
+        assert plugin.dispatch("wait_navigation_done", {})["status"] == "error"
+    plugin._acp_wait_nav("active", "A", 5., watch=watch)
+    latest = plugin.dispatch("wait_navigation_done", {})
+    assert latest == {"status": "error", "error": "blocked by obstacle for >10s"}
+    spatial._acp_notify.assert_called_once()
+    action_id, status, report = spatial._acp_notify.call_args.args
+    assert (action_id, status, report["error"]) == ("active", "error", latest["error"])
+    plugin._client.NavigateTo.return_value = (0, "")
+    plugin.dispatch("navigate_to_pose", {"x": 2})
+    assert plugin._nav_error is None and not plugin._nav_arrived.is_set()
+
+
+def test_old_sync_waiter_cannot_pause_new_target(spatial, active_nav, monkeypatch):
+    plugin = active_nav
+    plugin._smart_motion = plugin._nav_error = None
+    plugin._nav_arrived.clear()
+    plugin._client.NavigateTo.return_value = (0, "")
+    plugin._client.PauseNav.return_value = (0, "")
+    plugin._arrived_at = plugin._get_pose = Mock(return_value=None)
+    times = iter([0., 10.])
+    clock = SimpleNamespace(time=lambda: next(times, 10.),
+                            sleep=lambda _: plugin.dispatch("navigate_to_pose", {"x": 3}))
+    monkeypatch.setattr(spatial, "time", clock)
+    result = plugin.dispatch("wait_navigation_done", {"stall_timeout": 2})
+    plugin._client.PauseNav.assert_not_called()
+    assert result["status"] == "error" and "superseded" in result["error"]
+
+
+def test_old_fallback_stall_cannot_pause_replacement(spatial, active_nav, monkeypatch):
+    plugin = active_nav
+    plugin._smart_motion = None
+    plugin._client.NavigateTo.return_value = (0, "")
+    plugin._client.PauseNav.return_value = (0, "")
+    plugin._get_pose = Mock(return_value=None)
+    plugin._arrived_at = Mock(return_value=None)
+    plugin._nav_arrived = Mock()
+    new = {}
+
+    def replace(**kwargs):
+        new.update(plugin.dispatch("navigate_to_pose", {"x": 5, "y": 3}))
+        return False
+
+    plugin._nav_arrived.wait.side_effect = replace
+    clock = iter([0., 0.])
+    monkeypatch.setattr(spatial, "time", SimpleNamespace(time=lambda: next(clock, 10.)))
+    plugin._acp_wait_nav("active", "A", 5., watch=plugin._nav_watch)
+    assert plugin._nav_action_id == new["action_id"] == plugin._nav_watch.action_id
+    plugin._client.PauseNav.assert_not_called()
+    spatial._acp_notify.assert_called_once()
+    assert spatial._acp_notify.call_args.args[:2] == ("active", "cancelled")
+
+
+def test_fallback_stall_reports_failed_pause_without_holding_pose_lock(spatial, active_nav, monkeypatch):
+    plugin = active_nav
+    plugin._smart_motion = None
+    plugin._get_pose = Mock(return_value=None)
+    plugin._arrived_at = Mock(return_value=None)
+    plugin._nav_arrived = Mock()
+    plugin._nav_arrived.wait.return_value = False
+    clock = iter([0., 0.])
+    monkeypatch.setattr(spatial, "time", SimpleNamespace(time=lambda: next(clock, 10.)))
+    observed = []
+
+    def pause():
+        observed.append((plugin._fallback_nav_lock.locked(), plugin._lock.locked()))
+        raise TimeoutError()
+
+    plugin._client.PauseNav.side_effect = pause
+    plugin._acp_wait_nav("active", "A", 5., watch=plugin._nav_watch)
+    assert observed == [(True, False)]
+    assert not plugin._fallback_nav_lock.locked()
+    assert plugin._nav_action_id is None and plugin._nav_watch is None
+    spatial._acp_notify.assert_called_once()
+    action_id, status, report = spatial._acp_notify.call_args.args
+    assert (action_id, status) == ("active", "error")
+    assert "PauseNav failed (TimeoutError)" in report["error"]
 
 
 def test_new_arrival_cannot_overtake_previous_cancellation(spatial, active_nav):

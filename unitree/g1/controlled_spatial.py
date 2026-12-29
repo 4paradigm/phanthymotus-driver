@@ -392,6 +392,9 @@ class ControlledSpatialPlugin:
         self._nav_watch = None
         self._last_db_map_status: str | None = None
         self._lock = threading.Lock()
+        # Serialize fallback goal replacement against a stale waiter's PauseNav.
+        # Do not hold the pose lock across either RPC.
+        self._fallback_nav_lock = threading.Lock()
 
         # Subscribe DDS for pose updates
         self._dds_subs = []
@@ -514,12 +517,13 @@ class ControlledSpatialPlugin:
 
         elif msg_type == "ctrl_info":
             ctrl_data = data.get("data", {})
-            if ctrl_data.get("is_arrived"):
-                self._nav_arrived.set()
             obs = ctrl_data.get("obsInfo", {})
-            if obs.get("state") and obs.get("time", 0) > 10:
-                self._nav_error = "blocked by obstacle for >10s"
-                self._nav_arrived.set()
+            with self._lock:
+                if obs.get("state") and obs.get("time", 0) > 10:
+                    self._nav_error = "blocked by obstacle for >10s"
+                    self._nav_arrived.set()
+                elif ctrl_data.get("is_arrived"):
+                    self._nav_arrived.set()
 
     def _get_pose(self) -> dict | None:
         with self._lock:
@@ -573,31 +577,38 @@ class ControlledSpatialPlugin:
         stall_timeout = float(args.get("stall_timeout", 90))
         target = {"x": x, "y": y}
         action_id = f"g1_nav_{uuid4().hex[:8]}"
-        # Force stop-on-obstacle mode. A busy or failed handoff must not
-        # cancel the current action, clear its arrival, or overwrite its pose.
+        watch = _NavWatch(action_id, tag_name or f"pose({x},{y})", stall_timeout, target)
+
+        def accept_target():
+            with self._lock:
+                previous = self._nav_action_id
+                self._nav_error = None
+                self._nav_arrived.clear()
+                self._nav_target_pose = target
+                self._nav_action_id = action_id
+                self._nav_watch = watch
+                return previous
+
+        # Force stop-on-obstacle mode. A rejected handoff leaves the prior
+        # target, arrival event and completion owner intact.
         if self._smart_motion:
             result = self._smart_motion.navigate_to(x, y, yaw, tag_name, speed=speed, mode=1,
                                                     action_id=action_id)
             if result.get("status") != "navigating":
                 return result
+            previous = accept_target()
         else:
-            code, resp = self._client.NavigateTo(x, y, 0, 0, 0, math.sin(yaw / 2),
-                                                 math.cos(yaw / 2), speed=speed, mode=1)
-            if type(code) is not int or code != 0:
-                return _rpc_error("NavigateTo", code, resp)
+            with self._fallback_nav_lock:
+                code, resp = self._client.NavigateTo(x, y, 0, 0, 0, math.sin(yaw / 2),
+                                                     math.cos(yaw / 2), speed=speed, mode=1)
+                if type(code) is not int or code != 0:
+                    return _rpc_error("NavigateTo", code, resp)
+                previous = accept_target()
             pose = {**target, "yaw": yaw}
             result = {"status": "navigating", "target_pose": pose}
             if tag_name:
                 result = {"status": "navigating", "target": tag_name, "pose": pose}
 
-        watch = _NavWatch(action_id, tag_name or f"pose({x},{y})", stall_timeout, target)
-        with self._lock:
-            previous = self._nav_action_id
-            self._nav_error = None
-            self._nav_arrived.clear()
-            self._nav_target_pose = target
-            self._nav_action_id = action_id
-            self._nav_watch = watch
         try:
             if previous:
                 _acp_notify(previous, "cancelled", {"reason": "superseded by new navigate"})
@@ -691,25 +702,28 @@ class ControlledSpatialPlugin:
         last_pose = self._get_pose()
         last_move_time = time.time()
 
-        def _superseded() -> bool:
-            if self._nav_action_id == action_id:
-                return False
-            print(f'[ControlledSpatial] _acp_wait_nav {action_id} superseded, skipping notify',
-                  flush=True)
-            return True
+        def retire():
+            # Claim just this result before notifying. A newer goal and its
+            # callback may already have replaced us during the wait.
+            with self._lock:
+                if self._nav_action_id != action_id or (watch is not None and self._nav_watch is not watch):
+                    return False, None
+                # Both ACP and wait_navigation_done must see the same error
+                # until another navigation request is actually accepted.
+                self._nav_watch = self._nav_action_id = None
+                return True, self._nav_error
 
         while True:
-            if _superseded():
-                return
+            with self._lock:
+                if self._nav_action_id != action_id:
+                    return
 
             if self._nav_arrived.wait(timeout=1.0):
                 elapsed = round(time.time() - t0, 1)
-                if _superseded():
+                owned, error = retire()
+                if not owned:
                     return
-                self._nav_action_id = None
-                if self._nav_error:
-                    error = self._nav_error
-                    self._nav_error = None
+                if error:
                     _acp_notify(action_id, "error", {
                         "target": target, "error": error, "elapsed": elapsed,
                     })
@@ -725,9 +739,14 @@ class ControlledSpatialPlugin:
             dist = self._arrived_at(target_pose)
             if dist is not None:
                 elapsed = round(time.time() - t0, 1)
-                if _superseded():
+                owned, error = retire()
+                if not owned:
                     return
-                self._nav_action_id = None
+                if error:
+                    _acp_notify(action_id, "error", {
+                        "target": target, "error": error, "elapsed": elapsed,
+                    })
+                    return
                 pose = self._get_pose()
                 print(f"[ControlledSpatial] nav arrived via pose after {elapsed}s, "
                       f"dist={dist:.3f}m, pose={pose}", flush=True)
@@ -750,22 +769,27 @@ class ControlledSpatialPlugin:
                 last_move_time = time.time()
 
             if time.time() - last_move_time > stall_timeout:
-                if self._client:
-                    self._client.PauseNav()
-                if _superseded():
-                    return
-                self._nav_action_id = None
+                reason = f"stall_timeout ({stall_timeout}s)"
+                with self._fallback_nav_lock:
+                    if not retire()[0]:
+                        return
+                    if self._client:
+                        try:
+                            code, resp = self._client.PauseNav()
+                            if type(code) is not int or code != 0:
+                                reason += "; " + _rpc_error("PauseNav", code, resp)["error"]
+                        except Exception as exc:
+                            reason += f"; PauseNav failed ({type(exc).__name__})"
                 _acp_notify(action_id, "error", {
                     "target": target,
-                    "error": f"stall_timeout ({stall_timeout}s)",
+                    "error": reason,
                     "elapsed": round(time.time() - t0, 1),
                 })
                 return
 
             if time.time() - t0 > 180:
-                if _superseded():
+                if not retire()[0]:
                     return
-                self._nav_action_id = None
                 _acp_notify(action_id, "error", {
                     "target": target, "error": "timeout_180s",
                     "elapsed": 180,
@@ -954,20 +978,29 @@ class ControlledSpatialPlugin:
             poll_interval = 1.0
             last_pose = self._get_pose()
             stall_start = time.time()
-            target_pose = self._nav_target_pose
+            with self._lock:
+                target_pose = self._nav_target_pose
+
+            def progress():
+                # A new request gets a distinct target even for identical x/y.
+                with self._lock:
+                    if self._nav_target_pose is not target_pose:
+                        return {"status": "error", "error": "superseded by new navigate"}
+                    if self._nav_error:
+                        return {"status": "error", "error": self._nav_error}
+                    arrived = self._nav_arrived.is_set()
+                if arrived:
+                    return {"status": "arrived", "pose": self._get_pose(), "via": "ctrl_info"}
+                return None
 
             while True:
-                if self._nav_arrived.is_set():
-                    if self._nav_error:
-                        error = self._nav_error
-                        self._nav_error = None
-                        return {"status": "error", "error": error}
-                    return {"status": "arrived", "pose": self._get_pose(), "via": "ctrl_info"}
-
+                result = progress()
+                if result:
+                    return result
                 dist = self._arrived_at(target_pose)
                 if dist is not None:
-                    return {"status": "arrived", "pose": self._get_pose(),
-                            "distance": round(dist, 3), "via": "pose"}
+                    return progress() or {"status": "arrived", "pose": self._get_pose(),
+                                          "distance": round(dist, 3), "via": "pose"}
 
                 time.sleep(poll_interval)
                 current_pose = self._get_pose()
@@ -981,7 +1014,11 @@ class ControlledSpatialPlugin:
                         last_pose = current_pose
 
                 if time.time() - stall_start > stall_timeout:
-                    code, resp = self._client.PauseNav()
+                    with self._fallback_nav_lock:
+                        result = progress()
+                        if result:
+                            return result
+                        code, resp = self._client.PauseNav()
                     if type(code) is not int or code != 0:
                         return {"status": "timeout", **_rpc_error("PauseNav", code, resp)}
                     return {"status": "timeout", "error": f"No movement for {stall_timeout}s, pause confirmed"}

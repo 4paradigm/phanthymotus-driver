@@ -155,9 +155,10 @@ def test_bundle_owns_one_source_independent_of_display_and_arm(monkeypatch, stat
 
 
 @pytest.mark.parametrize('enabled', [False, None, 0, 1, 'true', 'false'])
-def test_disabled_or_mistyped_servo_never_attaches_or_initializes_sdk(monkeypatch, enabled):
+def test_disabled_or_mistyped_servo_never_attaches_or_initializes_sdk(monkeypatch, enabled, capsys):
     _check_bundle(monkeypatch, state=False, teleop=False, loco=True, expect_servo=False,
                   servo_cfg={'enabled': enabled, 'dry_run': False})
+    assert ("loco_servo.enabled" in capsys.readouterr().out) == (type(enabled) is not bool)
 
 
 def _check_bundle(monkeypatch, state, teleop, loco, *, expect_servo, servo_cfg=None):

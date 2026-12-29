@@ -147,6 +147,8 @@ class G1DeviceBundle:
         if not isinstance(servo_cfg, dict):
             print("[loco_servo] 配置不是对象，已停用该卡", flush=True)
             servo_cfg = {"enabled": False}
+        if "enabled" in servo_cfg and type(servo_cfg["enabled"]) is not bool:
+            print("[loco_servo] loco_servo.enabled 必须是布尔值，已停用该卡", flush=True)
         # Legacy mounts with loco enabled also expose the card, initially dry.
         if servo_cfg.get("enabled", loco_enabled) is True:
             if not loco_enabled:
