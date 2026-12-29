@@ -96,20 +96,22 @@ class CoreBridge:
 
     def _run_taps(self, lane, message):
         for tap in self._taps.get(lane, ()):
+            key = (lane, tap)
             try:
                 tap(message)
             except Exception as exc:
                 with self._taps_lock:
-                    count = self._tap_failures.get(lane, 0) + 1
-                    self._tap_failures[lane] = count
+                    count = self._tap_failures.get(key, 0) + 1
+                    self._tap_failures[key] = count
                 if _should_log_failure(count):
                     print(f"[dds-bridge] tap failed lane={lane} count={count}: {exc!r}", flush=True)
             else:
-                # As in _run_publisher: a delivery that works again starts the
-                # count over, so the next failure is logged.
-                if lane in self._tap_failures:
+                # A recovery resets the failing tap's own count, so a healthy
+                # sibling on the same lane neither erases it (which would log
+                # every failure again) nor inherits it.
+                if self._tap_failures.get(key):
                     with self._taps_lock:
-                        self._tap_failures.pop(lane, None)
+                        self._tap_failures.pop(key, None)
 
     def publish(self, lane, topic, msg_type, serialize_message, message) -> bool:
         """Report local queue acceptance. DDS delivery happens in a separate process."""

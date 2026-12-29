@@ -8,8 +8,7 @@ instead of opening a second RTSP connection:
 * photos read ``S10Nodes.front_camera_frame()`` — the newest published front
   frame, stamped with ``time.monotonic()`` and the undistortion generation;
 * videos tap the bridge lanes ``camera_front`` and ``mic_audio`` in-process
-  (``bridge_recording.py``), keeping the publisher's header stamps; the
-  recorder is ``common/av_recording.py``.
+  (``av_recording.py``), keeping the publisher's header stamps.
 
 Both hold the front lane through ``acquire_camera`` while they run, so a
 capture works with no canvas preview open and never stops one that is. Each
@@ -39,7 +38,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from common import snapshot_archive as sa
-from common.jpeg import jpeg_dimensions
+from deep_robotics.s10_pro.media_collect import jpeg_dimensions
 
 NAME = "vision_capture"
 LANE = "camera_front"
@@ -313,10 +312,9 @@ class S10VisionCapturePlugin:
         return bridge
 
     def _record_av(self, session):
-        modules = import_av_recording()
-        if modules is None:
-            raise RuntimeError("recording modules unavailable")
-        recorder, bridge_input = modules
+        module = import_av_recording()
+        if module is None:
+            raise RuntimeError("av_recording module unavailable")
         bridge = self._bridge()
         collect_audio = False
         if session.include_audio:
@@ -341,19 +339,18 @@ class S10VisionCapturePlugin:
                           "audio_state": "disabled"}
         nodes = self._nodes
         owner = _owner_token()
-        source = bridge_input.BridgeInput(
+        source = module.BridgeInput(
             bridge, LANE, AUDIO_LANE, collect_audio=collect_audio,
             acquire_camera=(lambda: nodes.acquire_camera(LANE, owner))
             if hasattr(nodes, "acquire_camera") else None,
             release_camera=(lambda: nodes.release_camera(LANE, owner))
             if hasattr(nodes, "release_camera") else None,
             unconfigured_message=unconfigured_lane_message("录像"))
-        host = recorder.RecordingHost(
+        host = module.RecordingHost(
             output_dir=self._output_dir, source=source,
             timestamp_source="bridge_publish_header", camera=LANE,
-            start_timeout_s=self._frame_wait_s,
-            place_audio=bridge_input.SampleClockAssembler)
-        result = recorder.record_av(host, session, collect_audio=collect_audio, audio_meta=audio_meta)
+            start_timeout_s=self._frame_wait_s)
+        result = module.record_av(host, session, collect_audio=collect_audio, audio_meta=audio_meta)
         if result.get("ok") and result.get("file_path"):
             path = Path(result["file_path"])
             result["filename"] = path.name
@@ -372,6 +369,11 @@ class S10VisionCapturePlugin:
         chunks_lock = threading.Lock()
 
         def listen(message):
+            # Same filter the recorder applies at its input: a second
+            # publisher's non-PCM payload must not be read as s16le here, or
+            # the probe reports ok for bytes the take will discard.
+            if getattr(message, "format", None) != "audio/pcm-16k":
+                return
             data = bytes(getattr(message, "data", b"") or b"")
             # listen() runs on the mic publisher's thread. It can still be
             # mid-call just after remove_tap returns, so the list is only
@@ -419,12 +421,10 @@ def _analyze_pcm(pcm):
 
 
 def import_av_recording():
-    """Return ``(recorder, bridge_input)``, or None when either cannot load.
-
-    Imported lazily, so the card stays importable without the recorder.
-    """
-    try:
-        return (importlib.import_module("common.av_recording"),
-                importlib.import_module("deep_robotics.s10_pro.bridge_recording"))
-    except ImportError:
-        return None
+    """Lazy import keeps the card importable without ffmpeg installed."""
+    for name in ("deep_robotics.s10_pro.av_recording", "av_recording"):
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            continue
+    return None

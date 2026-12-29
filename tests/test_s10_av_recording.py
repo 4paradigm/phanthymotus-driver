@@ -1,4 +1,4 @@
-"""Offline tests for the recorder S10 Pro uses: ``common/av_recording.py``.
+"""Offline tests for the S10 Pro recorder: ``deep_robotics/s10_pro/av_recording.py``.
 
 They cover the input buffer, the encode command and the start/stop sequencing
 of the input source, with no ROS. Most encode tests stub the encoder process;
@@ -22,8 +22,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from common import av_recording as av
-from common import media_collect as mc
+from deep_robotics.s10_pro import av_recording as av
+from deep_robotics.s10_pro import media_collect as mc
 from common.ffmpeg import ffmpeg_executable
 
 
