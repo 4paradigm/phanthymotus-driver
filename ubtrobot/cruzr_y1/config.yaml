@@ -26,14 +26,10 @@ plugins:
   arm_gesture:
     enabled: true
   teach:
-    # Off: the lead-through tasks it runs have not been tried on the robot, and
-    # neither has the hand-guiding session that runs on the motion board.
-    # The safety gate reads the robot-level EStopControl, chassis/lift status
-    # and the arm actuator feedback (see arm_safety). It still refuses when
-    # any source is missing or reports an e-stop/fault.
-    # To enable, also add { name: teach, type: actuator } to driver.yaml cards,
-    # right after arm_gesture.
-    enabled: false
+    # Enabled for staged robot testing. The safety gate still reads the
+    # robot-level EStopControl, chassis/lift status and arm actuator feedback,
+    # and refuses when any source is missing or reports an e-stop/fault.
+    enabled: true
   joints:
     enabled: true
     hz: 30
