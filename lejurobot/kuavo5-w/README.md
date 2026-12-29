@@ -28,27 +28,34 @@ plugins:
 录制回放 `teleop_control.play` 会接管双臂并先移向录制起点，每次须确认移动路径、回放空间和双臂接管，并显式传 `confirm: true`。卡面默认不勾选确认。
 无机器人时可使用独立预览入口；配对、录制及验收步骤见 [遥操与示教说明](kuavo_teleop/README.md)。
 
+`teleop_control.play` 和 `kuavo5w_teaching` 共用回放器逻辑。显式取消或控制权被撤销时停止发送轨迹，等待录制中的长间隔时也会检查控制权。普通取消由 ACP 回报 `cancelled`，发布失败或反馈异常回报 `error`。若全局暂停已回报终态，回放线程不会重复回报。
+
 ## 双臂预设动作 arm_gesture
 
-`arm_gesture` 将本机 `kuavo5w_teaching` 中已试运行完成、经用户确认效果并保存的技能显示为动作下拉菜单。可以将录制命名为“挥手”“迎宾”等。动作来源是本机示教资产，首次没有录制时目录为空，`list` 会给出录制提示。卡片不附带通用关节轨迹，也不使用其他机型的预设编号。
+`arm_gesture` 提供七个内置动作，直接使用 Kuavo 的双臂关节接口，无需 PICO、遥操卡、示教卡或录制文件。启用 `arm` 时本卡默认开启，可用 `plugins.arm_gesture.enabled: false` 关闭。构造、`start`、`info` 和 `preview` 均不发送运动指令。
 
-| 动作 | 使用方法 |
-| --- | --- |
-| `list` / `info` | 查看动作名称、资产 ID、使用条件、本卡回放状态和依赖状态。`list` 刷新动作目录，`info` 读取缓存 |
-| `preview` | 在“手臂动作”下拉中选本机动作及 `speed_scale`，读取预览编号、时长、使用条件与设备绑定，预览不发送运动指令 |
-| `play` | 使用同一动作、同一倍率和 60 秒内的预览编号。确认移动到录制起点及整段动作路径后，显式勾选 `confirm`、`workspace_clear` 和 `take_control` |
-| `cancel` / `stop` | 停止本卡回放并使本卡预览失效，运动及全局中断钩子也走此路径，与 teaching 回放保持一致。空闲时不会取消其他卡的录制或回放 |
-| `stop_move` | 操作者显式请求全身软件暂停 |
+| 动作 | 手臂选择 | 动作效果 |
+| --- | --- | --- |
+| `salute` 敬礼 | `salute_side` 选左臂或右臂 | 单臂敬礼后回到起始姿态 |
+| `welcome` 挥手迎宾 | `side` | 挥手 `cycles` 次后回到起始姿态 |
+| `raise` 举手 | `side` | 举手后回到起始姿态 |
+| `shake_hands` 握手 | `side` | 向前伸臂，在空中模拟握手 `cycles` 次后回到起始姿态 |
+| `high_five` 击掌 | `side` | 在空中做击掌姿势后回到起始姿态 |
+| `arms_out` 侧平举保持 | `side` | 保持侧平举，放下双臂需另行确认并执行 `reset` |
+| `reset` 双臂复位 | 固定双臂 | 双臂 14 个关节均以零角为目标，与 `arm.zero` 一致 |
 
-回放倍速范围 0.5–2，默认 1，实际速度受原回放器的限速约束。修改动作或倍率、停止本卡、断连或预览过期后，需要重新预览。每次预览及执行都会重新核验录制哈希、模型绑定和本机试运行回执，原文件发生变化会拒绝执行。动作目录只读取保存的标签，最终能否回放以预览和执行检查为准。回放使用独立动作 ID，通过 ACP 回报终态，`info.playback` 提供结果。
+起始姿态取本次动作开始时的实测关节角。`side` 可选 `left`、`right` 或 `both`，`salute_side` 只接受 `left` 或 `right`。`speed` 为关节插值速度，范围 0.2–0.8 rad/s，默认 0.3。`cycles` 仅用于挥手和握手，取 1–5 的整数，默认 2。
 
-卡片复用已配置为 `mode: live` 的 `teleop_control` 执行器、共享录制器和 `kuavo5w_teaching` 命名空间下的资产目录。这些依赖由机器人 bundle 显式注入，卡片不读取 teaching 插件内部结构。播放已有动作无需佩戴 PICO，仍需有效本体反馈和控制状态。新安装和未写本卡项的持久配置均默认开启 `arm_gesture`，显式设置 `plugins.arm_gesture.enabled: false` 仍会关闭本卡。注册仍需启用 `arm`、`kuavo5w_teaching` 及具有可用执行器的 live 遥操卡，缺少依赖时不向工具列表发布空壳卡片。构造和 `start` 不发送运动指令，也不自动启用电机或恢复控制。
+1. 先用 `info` 查看状态。选择 `preview`，在 `gesture` 中指定动作并填写对应参数，例如 `{"action":"preview","gesture":"welcome","side":"right","cycles":2,"speed":0.3}`。核对目标关节角、正运动学结果与模型哈希。预览不生成令牌，也不授权运动。
+2. 确认机器人稳定、控制权可用、双臂往返路径和周围空间畅通后，直接选择表中动作。每次执行都须显式勾选 `confirm`，接口只接受布尔值 `true`，复位也需要确认。**本卡只控制手臂关节，无手指动作和接触力控制。握手、击掌仅作隔空演示，请勿与人或物接触。**
+3. 用受理返回的 `action_id` 核对 ACP 终态和实测动作。驱动按运行时 URDF 校验关节限位，通过 `/kuavo_arm_traj` 下发并检查关节反馈。单臂动作也独占双臂通道，不能同时执行 `arm` 动作、遥操或示教回放。
+4. `cancel` 用于取消本卡动作，`stop_move` 请求全身软件暂停。停止发送命令不代表机器人已物理静止。
 
-双臂动作仍占用原回放器的运动资源。停止表示停止本卡命令流，不表示已确认机器人物理静止。显式 `stop_move` 会请求全身暂停，不能代替硬件急停。动作目录在卡片构造、`start` 或 `list` 时刷新，最多扫描 256 个目录项并保留 128 条动作。工具发现和 `info` 只读取内存快照，预览及执行仍重新校验文件。保存新动作后先执行本卡 `list`，再刷新工具列表更新下拉选项。真机验收需使用已知录制，核对动作选择、倍率、取消、异常反馈及其他动作卡互斥。
+预设角度由本驱动 `resource/kuavo5w_model.urdf` 的轴向和正运动学推导，数值见 `arm_gesture.py`。执行前要求实时手臂链几何与参考模型一致，并取实时控制器、实时 URDF 和参考 URDF 的限位交集；不匹配时拒绝执行。单臂动作保留另一臂的起始实测角，首帧前起点变化超过 0.035 rad 会拒绝继续。插值使用 20 Hz 余弦曲线，`speed` 限制目标角速度峰值。
 
-共用回放器的取消行为同时适用于 `teleop_control.play`、`kuavo5w_teaching` 和 `arm_gesture`。显式取消或租约被撤销时停止命令流，普通暂停/取消的终态为 `cancelled`；发布失败或反馈异常仍为 `error`。等待录制中的长时间间隔时也会检查租约，避免已取消的回放继续显示运行。若全局暂停已由动作跟踪器回报终态，回放线程不会再发送第二次 ACP。录制/准备过程的取消代际和预览令牌由独立锁保护，取消可在准备服务等待期间失效旧请求，随后不会恢复发送轨迹。
+每个姿态要求新鲜实测误差不超过 0.035 rad 并持续至少 0.2 秒，沿用现有 `arm.set/zero` 的软件到位策略。跟踪中断阈值为 1 rad，沿用录制回放器的软件策略，尚未由手势真机数据标定。单姿态等待预算为 5 秒加停留时间，整次动作上限 105 秒，均为软件超时预算。七个动作尚未完成真机验证。关节限位和预览不能证明整条路径无碰撞，现场验证项目见[手势真机验收记录](GESTURE_ACCEPTANCE.md)。
 
-Dockerfile 只增加 `kuavo_teleop/gestures.py` 的复制项，没有新增运行依赖或基础镜像。新增源码会产生相应的小幅镜像体积增量，实际压缩增量待构建确认。
+Dockerfile 复制新增的 `arm_gesture.py`，替换原先基于资产目录的 `kuavo_teleop/gestures.py`。没有新增 apt/pip 依赖或基础镜像，源码体积变化和实际压缩镜像增量以构建结果为准。
 
 ## 头部动作 head_gesture
 
@@ -337,7 +344,7 @@ ACP 登记的超时预算另加 45 秒，覆盖首帧等待、编码封装和完
 需要取消时，明确调用 `cancel`，或用 `stop` 停用本卡。
 本卡将 `cancel` 绑定到自定义钩子 `on_interrupt_vision_capture`，使取消可绕过等待，
 并与关节录制的 `on_interrupt_recording` 分开。后台录像的终态由驱动通过 ACP 回报。
-`arm`、`leg`、`head`、`head_gesture`、`base_drive` 和 `controlled_spatial` 声明各自的运动资源，
+`arm`、`arm_gesture`、`leg`、`head`、`head_gesture`、`base_drive` 和 `controlled_spatial` 声明各自的运动资源，
 与 `vision_capture` 分离，取消录像时保留这些运动卡在 Agent Core 中的在途动作。
 验收时可让主代理开始长录像，期间查询 `info`，再明确要求取消录像。
 核对同一 `action_id` 收到 `cancelled`，`info.active_recording` 清空，`list` 没有新增半成品。
@@ -442,7 +449,7 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | `base_servo` | `pause`、`resume`、`config`（`speed_preset` / `dry_run`）；生命周期 `start/stop/info` | ActuCore navi 的 `control/velocity` → `/cmd_vel` |
 | `head_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore navi 的 `control/head_velocity` → `/cmd_head_vel`（默认开启供 `navi` 头部跟随，未连线 `start` 前不订阅也不发控） |
 | `arm` | `set`、`zero`、`stop_move` | `/kuavo_arm_traj` |
-| `arm_gesture` | `list`、`preview`、`play`、`cancel`、`stop_move`、`start/stop/info` | 本机已验证示教资产，复用 `/kuavo_arm_traj` 回放 |
+| `arm_gesture` | `salute`、`welcome`、`raise`、`shake_hands`、`high_five`、`arms_out`、`reset`、`preview`、`cancel`、`stop_move`、`start/stop/info` | 复用 `/kuavo_arm_traj` 和双臂实测关节反馈 |
 | `leg` | `set`、`zero`、`move_joints`、`stop_move` | `/lb_leg_traj` |
 | `head` | `move_pos`、`zero`、`stop_move` | `/robot_head_motion_data`；停止残余速度用`/cmd_head_vel` |
 | `head_gesture` | `nod`、`shake`、`scan`、`reset`、`cancel`、`stop_move`、`start/stop/info` | 复用 `head` 的绝对角度话题及实测关节反馈 |
@@ -731,7 +738,7 @@ python3 -c "import hashlib,rospy; print(hashlib.sha256(rospy.get_param('/humanoi
 | `controlled_spatial.navigate_*` | 厂商MoveToTarget → 原生路径规划/跟踪 → `nav_mpc_path_track` | BaseArm、底盘AUTO；上位机速度输出关闭 | 独占base；目标已确认且任务正常时可并行arm/head/leg；不与遥控器/其它底盘动作同时控制 |
 | `controlled_spatial.start_mapping` | 厂商Cartographer；遥控采图走G12 → 上位机MPC | 全身保持BaseArm；建图切换后确认底盘AUTO及上位机速度输出开启 | 建图转换期间占用base；采图时只选一个底盘输入，遥控器与自动速度流不要同时发令 |
 | `controlled_spatial.stop_mapping/load_map` | 厂商地图服务 | 只在底盘停稳后切换底盘MANUAL，结束恢复AUTO；不改全身BaseArm | 地图转换独占base；未确认的转换不能被新底盘运动覆盖 |
-| `arm` | `/kuavo_arm_traj` → 厂商全身控制器 | BaseArm；不修改底盘速度开关 | 独占arms，与base/head/leg独立 |
+| `arm`、`arm_gesture` | `/kuavo_arm_traj` → 厂商全身控制器 | BaseArm；不修改底盘速度开关 | 独占arms，与base/head/leg独立 |
 | `head`、`head_gesture` | `/robot_head_motion_data` → 厂商头部控制 | BaseArm；不修改底盘速度开关 | 独占head，与base/arms/leg独立 |
 | `leg` | 下肢关节轨迹/躯干位姿 → 厂商MPC/WBC | BaseArm；不修改底盘速度开关 | 独占lower_body，包含腰；与base/arms/head独立 |
 | `speaker` | PCM流 → 底盘播放服务 → 扬声器 | 不参与运动模式 | 可与执行/传感器卡并行 |

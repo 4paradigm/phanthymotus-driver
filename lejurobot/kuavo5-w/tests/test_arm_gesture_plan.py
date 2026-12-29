@@ -1,0 +1,197 @@
+"""Pure Kuavo gesture geometry checks. No ROS or robot connection is used."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import math
+from pathlib import Path
+import sys
+import unittest
+import xml.etree.ElementTree as ET
+
+
+DRIVER = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(DRIVER))
+
+import arm_gesture as gestures
+from kuavo_teleop.model import BODY_NAMES, HEAD_NAMES, PreviewModel, quaternion_matrix
+
+
+class ArmGesturePlanTests(unittest.TestCase):
+    def setUp(self):
+        self.urdf = (DRIVER / 'resource/kuavo5w_model.urdf').read_text()
+        self.model = PreviewModel(urdf=self.urdf)
+        self.snapshot = {
+            'urdf': self.urdf, 'model_sha256': self.model.sha256, 'q': [0.] * 20,
+            'joint_names': list(BODY_NAMES) + list(gestures.JOINT_NAMES) + list(HEAD_NAMES)}
+        self.bounds = [self.model.limits[name] for name in gestures.JOINT_NAMES]
+
+    def run_plan(self, action, **args):
+        return gestures.plan(action, args, snapshot=self.snapshot, bounds=self.bounds)
+
+    def replace_urdf(self, change):
+        root = ET.fromstring(self.urdf)
+        change(root)
+        self.snapshot['urdf'] = ET.tostring(root, encoding='unicode')
+        self.snapshot['model_sha256'] = hashlib.sha256(self.snapshot['urdf'].encode()).hexdigest()
+
+    def test_all_actions_produce_finite_bounded_targets_and_explicit_validation_limits(self):
+        before = copy.deepcopy(self.snapshot)
+        for action in gestures.ACTIONS:
+            with self.subTest(action=action):
+                result = self.run_plan(action)
+                self.assertEqual(result['action'], action)
+                self.assertEqual(result['speed'], .3)
+                self.assertEqual(result['runtime_urdf_sha256'], self.model.sha256)
+                self.assertEqual(result['eef_frame'], 'base_link')
+                self.assertFalse(result['collision_checked'])
+                self.assertFalse(result['hardware_validated'])
+                self.assertEqual(result['joint_names'], list(gestures.JOINT_NAMES))
+                for waypoint in result['waypoints']:
+                    self.assertEqual(len(waypoint['positions_rad']), 14)
+                    self.assertGreaterEqual(waypoint['hold_s'], 0.)
+                    self.assertLessEqual(waypoint['hold_s'], .5)
+                    for value, (lower, upper) in zip(waypoint['positions_rad'], self.bounds):
+                        self.assertTrue(math.isfinite(value))
+                        self.assertLessEqual(lower, value)
+                        self.assertLessEqual(value, upper)
+                    for side in ('left', 'right'):
+                        pose = waypoint['eef_base'][side]
+                        self.assertEqual(len(pose), 7)
+                        self.assertTrue(all(math.isfinite(value) for value in pose))
+                        self.assertAlmostEqual(sum(value * value for value in pose[3:]), 1.)
+        self.assertEqual(self.snapshot, before)
+
+    def test_left_and_right_targets_have_mirrored_fk_positions_and_orientations(self):
+        signs = (1., -1., 1.)
+        for action in gestures.ACTIONS:
+            if action == 'reset':
+                continue
+            left = self.run_plan(action, side='left', salute_side='left')
+            right = self.run_plan(action, side='right', salute_side='right')
+            for a, b in zip(left['waypoints'], right['waypoints']):
+                with self.subTest(action=action, phase=a['label']):
+                    self.assertEqual(a['label'], b['label'])
+                    p, q = a['eef_base']['left'], b['eef_base']['right']
+                    for x, y, sign in zip(p[:3], q[:3], signs):
+                        self.assertAlmostEqual(y, sign * x, places=8)
+                    rm, rn = quaternion_matrix(p[3:]), quaternion_matrix(q[3:])
+                    for i in range(3):
+                        for j in range(3):
+                            self.assertAlmostEqual(rn[i][j], signs[i] * rm[i][j] * signs[j], places=8)
+
+    def test_named_poses_match_the_intended_directions_in_kuavo_fk(self):
+        _, points = self.model.forward('left', [0.] * 7)
+        shoulder = points[0]
+        target = {}
+        for action in ('salute', 'raise', 'high_five', 'shake_hands', 'arms_out'):
+            result = self.run_plan(action, side='left', salute_side='left')
+            waypoint = next(p for p in result['waypoints'] if p['label'] == action)
+            target[action] = waypoint['eef_base']['left']
+        self.assertGreater(target['raise'][2] - shoulder[2], .45)
+        self.assertGreater(target['salute'][2] - shoulder[2], .24)
+        self.assertLess(abs(target['salute'][0] - .35), .003)
+        self.assertLess(abs(target['salute'][1] - .30), .003)
+        self.assertGreater(target['high_five'][0] - shoulder[0], .5)
+        self.assertGreater(target['high_five'][2] - shoulder[2], .1)
+        self.assertGreater(target['shake_hands'][0] - shoulder[0], .5)
+        self.assertLess(target['shake_hands'][2], shoulder[2])
+        self.assertGreater(target['arms_out'][1] - shoulder[1], .65)
+        self.assertLess(abs(target['arms_out'][2] - shoulder[2]), .01)
+
+    def test_unselected_arm_holds_measured_angles_and_normal_gestures_return_to_start(self):
+        self.snapshot['q'][4:18] = [.1, .15, -.1, -.4, .1, .05, 0.,
+                                    .1, -.15, .1, -.4, -.1, -.05, 0.]
+        initial = self.snapshot['q'][4:18]
+        for side, unselected in (('left', slice(7, 14)), ('right', slice(0, 7))):
+            for action in ('salute', 'welcome', 'raise', 'shake_hands', 'high_five'):
+                result = self.run_plan(action, side=side, salute_side=side)
+                self.assertEqual(result['selected_sides'], [side])
+                self.assertTrue(result['returns_to_start'])
+                self.assertEqual(result['waypoints'][0]['label'], 'prepare')
+                self.assertEqual(result['waypoints'][-1]['label'], 'return')
+                self.assertEqual(result['waypoints'][-1]['positions_rad'], initial)
+                for point in result['waypoints']:
+                    self.assertEqual(point['positions_rad'][unselected], initial[unselected])
+
+    def test_arms_out_holds_and_reset_returns_both_arms_to_kuavo_zero(self):
+        out = self.run_plan('arms_out', side='both')
+        self.assertTrue(out['holds_pose'])
+        self.assertFalse(out['returns_to_start'])
+        self.assertEqual(out['waypoints'][-1]['label'], 'arms_out')
+        self.assertNotEqual(out['waypoints'][-1]['positions_rad'], [0.] * 14)
+        reset = self.run_plan('reset', side='left')
+        self.assertEqual(reset['selected_sides'], ['left', 'right'])
+        self.assertEqual(reset['waypoints'][0]['positions_rad'], [0.] * 14)
+        self.assertFalse(reset['holds_pose'])
+
+    def test_runtime_joint_bounds_and_narrower_urdf_limits_are_enforced_without_clipping(self):
+        self.bounds[0] = (-.5, .5)
+        with self.assertRaisesRegex(ValueError, 'target_outside_runtime_limits:zarm_l1_joint'):
+            self.run_plan('raise', side='left')
+        self.bounds = [self.model.limits[name] for name in gestures.JOINT_NAMES]
+        self.replace_urdf(lambda root: root.find("joint[@name='zarm_l2_joint']/limit").set('upper', '.2'))
+        with self.assertRaisesRegex(ValueError, 'target_outside_runtime_limits:zarm_l2_joint'):
+            self.run_plan('welcome', side='left')
+
+    def test_arm_geometry_mismatch_is_rejected(self):
+        for change in (
+                lambda root: root.find("joint[@name='zarm_l2_joint']/axis").set('xyz', '0 1 0'),
+                lambda root: root.find("joint[@name='zarm_l1_joint']/origin").set('xyz', '.01 .253 .227'),
+                lambda root: root.find("joint[@name='zarm_r7_end_effector_joint']/origin").set('xyz', '0 0 -.19')):
+            with self.subTest(change=change):
+                self.replace_urdf(change)
+                with self.assertRaisesRegex(ValueError, 'geometry_mismatch'):
+                    self.run_plan('raise')
+
+    def test_fk_uses_runtime_body_geometry_and_measured_body_posture(self):
+        baseline = self.run_plan('welcome', side='left')
+        self.snapshot['q'][:4] = [.1, -.1, .05, .3]
+        self.replace_urdf(lambda root: root.find("joint[@name='waist_yaw_joint']/origin").set('xyz', '0 0 .1'))
+        result = self.run_plan('welcome', side='left')
+        runtime = PreviewModel(urdf=self.snapshot['urdf'])
+        runtime.background_q = dict(zip(BODY_NAMES, self.snapshot['q'][:4]))
+        self.assertNotEqual(result['waypoints'][1]['eef_base']['left'],
+                            baseline['waypoints'][1]['eef_base']['left'])
+        for waypoint in result['waypoints']:
+            expected = runtime.forward('left', waypoint['positions_rad'][:7])[0]
+            self.assertEqual(waypoint['eef_base']['left'], expected)
+
+    def test_invalid_inputs_do_not_produce_a_plan(self):
+        for args in ({'speed': True}, {'speed': .19}, {'speed': .81}, {'speed': float('nan')},
+                     {'cycles': True}, {'cycles': 0}, {'cycles': 6}, {'cycles': '2'},
+                     {'side': 'middle'}, {'side': []}, {'yaw': 20}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.run_plan('welcome', **args)
+        with self.assertRaisesRegex(ValueError, 'salute_requires_one_arm'):
+            self.run_plan('salute', salute_side='both')
+        with self.assertRaisesRegex(ValueError, 'unknown_arm_gesture'):
+            self.run_plan('undefined')
+        for snapshot in (None, {}, dict(self.snapshot, q=[0.] * 19),
+                         dict(self.snapshot, q=[float('nan')] * 20),
+                         dict(self.snapshot, joint_names=list(reversed(self.snapshot['joint_names']))),
+                         dict(self.snapshot, model_sha256='wrong'), dict(self.snapshot, urdf='<invalid')):
+            with self.subTest(snapshot=snapshot), self.assertRaises(ValueError):
+                gestures.plan('raise', {}, snapshot=snapshot, bounds=self.bounds)
+        for bounds in (None, self.bounds[:13], [(True, 1.)] * 14, [(0., 0.)] * 14,
+                       [(float('nan'), 1.)] * 14):
+            with self.subTest(bounds=bounds), self.assertRaises(ValueError):
+                gestures.plan('raise', {}, snapshot=self.snapshot, bounds=bounds)
+
+    def test_metadata_and_maximum_cycle_count_keep_a_bounded_waypoint_list(self):
+        result = self.run_plan('welcome', side='both', cycles=5, speed=.2,
+                               instance_id='card', _trace_id='trace', _tool_name='arm_gesture')
+        self.assertEqual(result['speed'], .2)
+        self.assertEqual(result['cycles'], 5)
+        self.assertEqual(len(result['waypoints']), 15)
+        previous, duration = self.snapshot['q'][4:18], 0.
+        for waypoint in result['waypoints']:
+            target = waypoint['positions_rad']
+            duration += math.pi / 2 * max(abs(a-b) for a, b in zip(previous, target)) / result['speed']
+            duration += waypoint['hold_s']
+            previous = target
+        self.assertLess(duration, 105.)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,439 +1,425 @@
-"""Saved Kuavo gestures retain recording validation, consent and ownership."""
-from __future__ import annotations
-
-import json
+"""Exercise Kuavo presets on the real bundle with simulated ROS and ACP endpoints."""
+import importlib.util
+import math
 from pathlib import Path
-import tempfile
+import sys
 import threading
 import time
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import test_kuavo_teleop as fixtures
-from common.vendor_runtime import marked_strings
-from kuavo_teleop.gestures import ArmGesturePlugin
+
+DRIVER = Path(__file__).resolve().parents[1] / 'lejurobot/kuavo5-w'
+# Load this driver's ROS doubles without aliasing another vendor's test_driver.
+spec = importlib.util.spec_from_file_location('kuavo_gesture_fixtures', DRIVER / 'tests/test_driver.py')
+fixtures = importlib.util.module_from_spec(spec)
+with patch.object(sys, 'path', sys.path.copy()):
+    spec.loader.exec_module(fixtures)
+    from common.vendor_runtime import marked_strings
+
+ARM_TOPIC = '/kuavo_arm_traj'
+MOTIONS = ['salute', 'welcome', 'raise', 'shake_hands', 'high_five', 'arms_out', 'reset']
+START = [-.04, .03, 0., -.04, 0., 0., 0., -.08, -.03, 0., -.05, 0., 0., 0.]
 
 
 class ArmGestureTests(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.folder = Path(folder.name)
-        self.fixture = fixtures.TeachingCardTest()
-        self.teaching, self.bundle = self.fixture.make(str(self.folder))
-        # Keep saved assets isolated from the shared parent of temporary dirs.
-        self.teaching.workbench.directory = self.folder / 'skills'
-        self.gesture = ArmGesturePlugin(
-            self.bundle, control=self.teaching.adapter.control, recorder=self.teaching.recorder,
-            skills_directory=self.teaching.workbench.directory, asset_tool=self.teaching.PREFIX)
-        self.bundle.plugins.append(self.gesture)
-        self.addCleanup(self.teaching.stop)
-        self.addCleanup(self.gesture.stop)
+        paths = patch.object(sys, 'path', [str(DRIVER), str(DRIVER.parents[1]), *sys.path])
+        paths.start()
+        self.addCleanup(paths.stop)
+        fixtures.DriverContractTests.setUp(self)
+        self.addCleanup(self.callback_patch.stop)
+        self.addCleanup(self.bundle.close)
 
-    def save(self, name='挥手'):
-        recording = self.fixture.record(self.teaching)
-        draft = self.fixture.trial(self.teaching, recording)
-        saved = self.teaching.dispatch('save', {
-            'draft_id': draft['id'], 'name': name, 'description': '已录制的双臂动作',
-            'conditions': '路径畅通', 'effect_confirmed': True})
-        self.assertIn('asset_id', saved, saved)
-        return saved['asset_id']
+        # The generic fake robot has no kinematic chain and synthetic +/-90 deg
+        # limits. Use the checked-in v63 model for both simulated sources.
+        model = fixtures.driver.arm_gestures.PreviewModel()
+        self.ros.params.update(robot_version=63, humanoid_description=model.path.read_text())
+        limits = fixtures.fixture_joint_limits(self.ros)
+        for index, field in enumerate(('lower_deg', 'upper_deg')):
+            limits['arm'][field] = [math.degrees(model.limits[name][index])
+                                    for name in limits['arm']['joint_names']]
+        self.bundle.sensors._joint_limit_config = limits
+        self.bundle.sensors.discover()
+        self.measured(START)
 
-    def call(self, action, **args):
-        return self.gesture.dispatch(action, args)
+    def measured(self, arms):
+        now = time.time_ns()
+        stamp = {'secs': now // 1_000_000_000, 'nsecs': now % 1_000_000_000}
+        self.ros.raw(q=[0.] * 4 + arms + [0., 0.], sensor_time=stamp, header={'stamp': stamp})
 
-    def preview(self, gesture, speed_scale=1.):
-        result = self.call('preview', gesture=gesture, speed_scale=speed_scale)
-        self.assertFalse(result.get('executed'), result)
-        self.assertIn('preview_id', result, result)
-        return result
+    def call(self, action, **kwargs):
+        return self.bundle.dispatch('arm_gesture', {'action': action, **kwargs})
 
-    def play(self, selected, preview, **changes):
-        args = dict(gesture=selected, speed_scale=1., preview_id=preview['preview_id'],
-                    confirm=True, workspace_clear=True, take_control=True)
-        args.update(changes)
-        return self.call('play', **args)
+    def start(self, action, *, acknowledge=True, **kwargs):
+        reply = self.call(action, confirm=True, **kwargs)
+        self.assertEqual(reply['state'], 'executing', reply)
+        aid = reply['action_id']
+        self.assertEqual(marked_strings(reply), [aid])
+        if acknowledge:
+            self.bundle.action_response_sent(aid)
+        else:
+            self.addCleanup(self.bundle.action_response_sent, aid)
+        return aid
 
-    def asset_path(self, gesture):
-        return self.teaching.workbench.directory / (gesture + '.json')
+    def assert_terminal(self, aid, status):
+        self.assertTrue(fixtures.wait_until(lambda: self.callbacks and self.bundle._transition is None))
+        self.bundle.tracker._callbacks.join()
+        self.assertEqual([event[:3] for event in self.callbacks], [(aid, 'arm_gesture', status)])
+        self.assertNotIn('arms', self.bundle.tracker._active)
+        return self.callbacks[0][3]
 
-    def rewrite_asset(self, gesture, **changes):
-        path = self.asset_path(gesture)
-        asset = json.loads(path.read_text())
-        asset.update(changes)
-        path.write_text(json.dumps(asset, ensure_ascii=False))
+    def positions(self):
+        return [[math.radians(v) for v in msg['position']]
+                for topic, _, msg in self.ros.published if topic == ARM_TOPIC]
 
-    def test_saved_asset_names_form_the_menu_and_read_actions_do_not_move(self):
-        ident = self.save()
-        self.bundle.ros1.published.clear()
-        self.assertEqual(self.call('start')['state'], 'ready')
-        for action in ('info', 'list'):
-            result = self.call(action)
-            self.assertEqual(result['gestures'][0]['gesture'], ident)
-            self.assertEqual(result['gestures'][0]['name'], '挥手')
-        schema = self.gesture.get_tool()['inputSchema']
-        field = schema['properties']['gesture']
-        self.assertEqual(field['enum'], [ident])
-        self.assertEqual(field['oneOf'], [{'const': ident, 'title': '挥手'}])
-        self.assertEqual(schema['x-completion']['actions'], ['play'])
+    def assert_pose(self, actual, expected):
+        self.assertEqual(len(actual), 14)
+        for value, target in zip(actual, expected):
+            self.assertAlmostEqual(value, target)
+
+    def follow(self, action, start, **params):
+        """Echo degree commands as fresh v63 joint samples through the ROS subscriber."""
+        self.measured(start)
+        aid = self.start(action, speed=.8, **params)
+        refresh = time.monotonic() + 1.
+
+        def echo():
+            nonlocal refresh
+            if self.callbacks:
+                return True
+            if time.monotonic() >= refresh:
+                self.bundle.sensors.discover()
+                self.bundle.state.verify_enable()
+                refresh = time.monotonic() + 1.
+            self.ros.emit('/mobile_manipulator/lb_mpc_control_mode', 3)
+            target = start
+            if self.ros.published:
+                topic, _, command = self.ros.published[-1]
+                if topic == ARM_TOPIC:
+                    target = [math.radians(v) for v in command['position']]
+            self.measured(target)
+            return False
+
+        self.assertTrue(fixtures.wait_until(echo, timeout=12), self.call('info'))
+        result = self.assert_terminal(aid, 'completed')
+        self.assertEqual(result['completion_basis'], 'measured_arm_waypoints')
+        self.assertEqual(result['holding_target'], action == 'arms_out')
+        self.assertEqual({topic for topic, _, _ in self.ros.published}, {ARM_TOPIC})
+        self.assertFalse(self.ros.sent_services)
+        targets = self.positions()
+        previous = start
+        for target in targets:
+            step = max(abs(a-b) for a, b in zip(previous, target))
+            self.assertLessEqual(step, .8 * fixtures.driver.ArmGesturePlugin.PERIOD + 1e-9)
+            previous = target
+        return targets
+
+    def test_schema_exposes_presets_and_only_their_own_controls(self):
+        tools = {tool['name']: tool for tool in self.bundle.get_all_tools()}
+        self.assertNotIn('teleop_control', tools)
+        self.assertNotIn('kuavo5w_teaching', tools)
+        schema = tools['arm_gesture']['inputSchema']
+        fields = schema['properties']
+        self.assertEqual(fields['gesture']['enum'], MOTIONS)
+        self.assertEqual([item['const'] for item in fields['action']['oneOf']], fields['action']['enum'])
+        self.assertEqual(schema['x-completion']['actions'], MOTIONS)
         self.assertEqual(schema['x-resource'], ['arm_l', 'arm_r'])
-        self.assertEqual(schema['x-hooks']['on_interrupt_motion']['action'], 'stop')
-        self.assertEqual(schema['x-hooks']['on_interrupt_all']['action'], 'stop')
-        self.assertIn('confirm', schema['x-action-params']['play']['required'])
-        self.assertFalse(schema['properties']['confirm']['default'])
-        self.assertEqual(self.bundle.ros1.published, [])
+        self.assertIs(schema['x-is-dangerous'], True)
+        self.assertIs(fields['confirm']['default'], False)
+        self.assertEqual(fields['side']['enum'], ['left', 'right', 'both'])
+        self.assertEqual(fields['salute_side']['enum'], ['left', 'right'])
+        for action in MOTIONS:
+            controls = schema['x-action-params'][action]
+            expected = {'speed', 'confirm'}
+            if action != 'reset':
+                expected.add('salute_side' if action == 'salute' else 'side')
+            if action in ('welcome', 'shake_hands'):
+                expected.add('cycles')
+            self.assertEqual(set(controls['params']), expected, action)
+            self.assertEqual(controls['required'], ['confirm'])
 
-    def test_tool_discovery_uses_cached_labels_and_list_refreshes_new_assets(self):
-        first = self.save('挥手')
-        self.call('list')
-        second = self.save('迎宾')
-        with patch('kuavo_teleop.gestures.os.scandir', side_effect=AssertionError('unexpected directory read')), \
-                patch('kuavo_teleop.gestures.os.open', side_effect=AssertionError('unexpected file read')):
-            for _ in range(3):
-                schema = self.gesture.get_tool()['inputSchema']
-                self.assertEqual(schema['properties']['gesture']['enum'], [first])
-                self.assertEqual([entry['gesture'] for entry in self.call('info')['gestures']], [first])
-        result = self.call('list')
-        self.assertEqual({entry['gesture'] for entry in result['gestures']}, {first, second})
-        self.assertEqual(set(self.gesture.get_tool()['inputSchema']['properties']['gesture']['enum']),
-                         {first, second})
+    def test_all_previews_use_live_model_without_enabling_or_moving(self):
+        self.ros.emit('/enable_control_state', False)
+        self.assertEqual(self.call('start')['state'], 'ready')
+        self.assertEqual(self.call('info')['gestures'], MOTIONS)
+        for action in MOTIONS:
+            with self.subTest(action=action):
+                self.measured(START)
+                preview = self.call('preview', gesture=action)
+                self.assertEqual(preview['state'], 'previewed', preview)
+                self.assertIs(preview['executed'], False)
+                self.assertEqual(preview['runtime_urdf_sha256'], self.bundle.sensors.teleop_snapshot()['model_sha256'])
+                for point in preview['waypoints']:
+                    self.assertEqual(set(point['eef_base']), {'left', 'right'})
+                    if action != 'reset':
+                        self.assertEqual(point['positions_rad'][:7], START[:7])
+                final = preview['waypoints'][-1]['positions_rad']
+                if action == 'reset':
+                    self.assertEqual(final, [0.] * 14)
+                elif action == 'arms_out':
+                    self.assertNotEqual(final, START)
+                else:
+                    self.assertEqual(final, START)
+        self.assertFalse(self.ros.sent_services)
+        self.assertFalse(self.ros.published)
+        self.assertFalse(self.bundle.tracker._active)
 
-    def test_catalogue_refresh_caps_entries_and_returns_independent_snapshots(self):
-        original = self.save()
-        asset = json.loads(self.asset_path(original).read_text())
-        for value in range(140):
-            ident = f'{value:032x}'
-            asset['id'] = ident
-            self.asset_path(ident).write_text(json.dumps(asset))
-        result = self.call('list')
-        self.assertEqual(len(result['gestures']), 128)
-        self.assertTrue(result['catalogue_truncated'])
-        result['gestures'][0]['name'] = 'changed by caller'
-        self.assertNotEqual(self.call('info')['gestures'][0]['name'], 'changed by caller')
+    def test_every_motion_requires_boolean_true_before_preparation(self):
+        self.ros.emit('/enable_control_state', False)
+        for action in MOTIONS:
+            for kwargs in ({}, {'confirm': False}, {'confirm': 1}, {'confirm': 'true'}):
+                with self.subTest(action=action, args=kwargs):
+                    self.assertIn('confirmation_required', self.call(action, **kwargs)['error'])
+        self.assertFalse(self.ros.sent_services)
+        self.assertFalse(self.ros.published)
+        self.assertFalse(self.callbacks)
 
-    def test_catalogue_refresh_stops_after_256_directory_entries(self):
-        entries = iter([SimpleNamespace(name='unrelated')] * 300)
-        with patch('kuavo_teleop.gestures.os.scandir') as scan:
-            scan.return_value.__enter__.return_value = entries
-            result = self.call('list')
-        self.assertEqual(result['gestures'], [])
-        self.assertTrue(result['catalogue_truncated'])
-        self.assertEqual(sum(1 for _ in entries), 44)
+    def test_invalid_parameters_and_narrower_runtime_limits_block_before_resume(self):
+        self.ros.emit('/enable_control_state', False)
+        for action, args in [('salute', {'salute_side': 'both'}), ('raise', {'side': 'front'}),
+                             ('welcome', {'cycles': True}), ('shake_hands', {'cycles': 6}),
+                             ('reset', {'speed': .1}), ('arms_out', {'speed': float('nan')}),
+                             ('high_five', {'speed': .81})]:
+            with self.subTest(action=action, args=args):
+                self.assertEqual(self.call(action, confirm=True, **args)['state'], 'error')
+        self.bundle.sensors._joint_limit_config['arm']['lower_deg'][7] = -90.
+        for action, args in [('preview', {'gesture': 'raise'}), ('raise', {'confirm': True})]:
+            self.assertIn('outside_runtime_limits', self.call(action, **args)['error'])
+        self.assertFalse(self.ros.sent_services)
+        self.assertFalse(self.ros.published)
 
-    def test_unavailable_dependency_is_visible_and_cannot_execute(self):
-        card = ArmGesturePlugin(self.bundle)
-        self.assertEqual(card.dispatch('start', {})['state'], 'ready')
-        info = card.dispatch('info', {})
-        self.assertFalse(info['motion_available'])
-        self.assertTrue(info['dependency_error'])
-        self.assertEqual(info['gestures'], [])
-        for action in ('preview', 'play'):
-            result = card.dispatch(action, dict(gesture='a' * 32, preview_id='missing',
-                confirm=True, workspace_clear=True, take_control=True))
-            self.assertEqual(result['state'], 'error')
-        self.assertEqual(self.bundle.ros1.published, [])
+    def test_inapplicable_controls_are_rejected_on_motion_but_not_preview(self):
+        self.ros.emit('/enable_control_state', False)
+        for action, args in [('raise', {'salute_side': 'left'}), ('reset', {'side': 'left'}),
+                             ('salute', {'side': 'left', 'salute_side': 'right'})]:
+            with self.subTest(action=action):
+                result = self.call(action, confirm=True, **args)
+                self.assertIn('parameter_not_applicable_to_arm_gesture', result['error'])
+                preview = self.call('preview', gesture=action, side='right', salute_side='right',
+                                    cycles=2, speed=.3)
+                self.assertEqual(preview['state'], 'previewed', preview)
+                self.assertFalse(preview['executed'])
+        self.assertFalse(self.ros.sent_services)
+        self.assertFalse(self.ros.published)
 
-    def test_catalogue_path_that_is_a_file_keeps_discovery_and_list_usable(self):
-        invalid = self.folder / 'not_a_directory'
-        invalid.write_text('not an asset directory')
-        self.gesture.workbench.directory = invalid
-        tool = self.gesture.get_tool()
-        self.assertEqual(tool['inputSchema']['properties']['gesture'].get('enum', []), [])
-        for action in ('list', 'info'):
-            result = self.call(action)
-            self.assertEqual(result['state'], 'ready', result)
-            self.assertEqual(result['gestures'], [])
-            self.assertGreater(result['rejected_assets'], 0)
-        self.assertEqual(self.bundle.ros1.published, [])
+    def test_high_five_preserves_the_other_arm_and_returns_to_measured_start(self):
+        start = START[:7] + [-.04, -.13, 0., -.78, 0., 0., 0.]
+        targets = self.follow('high_five', start, side='right')
+        self.assertTrue(all(max(abs(a-b) for a, b in zip(q[:7], start[:7])) < 1e-9 for q in targets))
+        self.assertLess(min(q[10] for q in targets), -1.5)
+        self.assert_pose(targets[-1], start)
 
-    def test_preview_and_all_confirmation_rejections_send_no_motion(self):
-        ident = self.save()
-        self.bundle.ros1.published.clear()
-        preview = self.preview(ident)
-        self.assertEqual(preview['gesture'], ident)
-        self.assertTrue(preview['confirmation_required'])
-        self.assertFalse(preview['execution_policy']['binding_changed'])
-        self.assertEqual(preview['execution_arguments']['gesture'], ident)
-        self.assertFalse(preview['execution_arguments']['confirm'])
-        for key in ('confirm', 'workspace_clear', 'take_control'):
-            for value in (None, False, 1, 'true'):
-                with self.subTest(key=key, value=value):
-                    result = self.play(ident, preview, **{key: value})
-                    self.assertEqual(result['state'], 'error', result)
-        self.assertEqual(self.bundle.ros1.published, [])
-        self.assertFalse(self.bundle.tracker.active)
+    def test_arms_out_holds_selected_arm_instead_of_returning(self):
+        start = [0., .14, 0., -.78, 0., 0., 0.] + START[7:]
+        self.measured(start)
+        target = self.call('preview', gesture='arms_out', side='left')['waypoints'][-1]['positions_rad']
+        targets = self.follow('arms_out', start, side='left')
+        self.assert_pose(targets[-1], target)
+        self.assertGreater(targets[-1][1], 1.5)
 
-    def test_preview_token_is_exact_bound_to_asset_speed_and_expiration(self):
-        first, second = self.save('挥手'), self.save('迎宾')
-        preview = self.preview(first)
-        self.bundle.ros1.published.clear()
-        for changes in ({'gesture': second}, {'speed_scale': 2.}, {'preview_id': 'wrong'}):
-            result = self.play(first, preview, **changes)
-            self.assertEqual(result['state'], 'error', result)
-        with patch('kuavo_teleop.teaching.time.monotonic', return_value=time.monotonic() + 61.):
-            result = self.play(first, preview)
-        self.assertEqual(result['state'], 'error', result)
-        self.assertEqual(self.bundle.ros1.published, [])
+    def test_reset_reaches_zero_on_both_arms(self):
+        targets = self.follow('reset', START)
+        self.assertGreater(len(targets), 1)
+        self.assert_pose(targets[-1], [0.] * 14)
 
-    def test_trial_preview_from_teaching_cannot_authorize_arm_gesture(self):
-        ident = self.save()
-        asset = json.loads(self.asset_path(ident).read_text())
-        draft = self.teaching.dispatch('new', {'filename': asset['recording']['filename']})
-        trial_preview = self.teaching.dispatch('trial', {'draft_id': draft['id']})
-        self.bundle.ros1.published.clear()
-        result = self.play(ident, trial_preview)
-        self.assertEqual(result['state'], 'error', result)
-        self.assertEqual(self.bundle.ros1.published, [])
+    def test_unconfirmed_reset_cannot_cancel_or_replace_an_active_action(self):
+        aid = self.start('salute')
+        with self.bundle.tracker.lock:
+            before = list(self.ros.published)
+            self.assertEqual(self.call('reset')['state'], 'error')
+            self.assertEqual(self.call('reset', confirm=False)['state'], 'error')
+            self.assertEqual(self.call('reset', confirm=True)['state'], 'error')
+            self.assertTrue(self.bundle.tracker.current('arms', aid))
+            self.assertEqual(self.ros.published, before)
+        self.call('cancel')
+        self.assert_terminal(aid, 'cancelled')
 
-    def test_unverified_assets_are_not_offered_and_cannot_be_previewed(self):
-        ident = self.save()
-        path = self.asset_path(ident)
-        original = path.read_text()
-        for changes in ({'effect_confirmed': False}, {'effect_confirmed': 1},
-                        {'trial': {'status': 'error'}}, {'trial': {}}):
-            with self.subTest(changes=changes):
-                path.write_text(original)
-                self.rewrite_asset(ident, **changes)
-                self.assertEqual(self.call('list')['gestures'], [])
-                self.assertEqual(self.call('preview', gesture=ident)['state'], 'error')
-        self.assertFalse(self.gesture.playing())
+    def test_cancel_holds_measured_pose_without_cancelling_other_owners(self):
+        tracker = self.bundle.tracker
+        head, _ = tracker.begin('head', 'head', notify=False)
+        self.addCleanup(tracker.cancel, 'head', 'cleanup')
+        aid = self.start('high_five')
+        self.assertTrue(fixtures.wait_until(self.positions))
+        with tracker.lock:
+            hold = START[:7] + [-.11, -.05, 0., -.12, 0., 0., 0.]
+            self.measured(hold)
+            result = self.call('cancel')
+            self.assertIs(result['hold_sent'], True)
+            self.assertIs(result['physical_stop_confirmed'], False)
+            count = len(self.ros.published)
+        self.assert_terminal(aid, 'cancelled')
+        self.assertTrue(tracker.current('head', head))
+        self.assert_pose(self.positions()[-1], hold)
+        self.assertEqual(self.call('stop')['state'], 'idle')
+        self.assertEqual(len(self.ros.published), count)
+        self.assertFalse(self.ros.sent_services)
+        self.assertEqual({topic for topic, _, _ in self.ros.published}, {ARM_TOPIC})
 
-    def test_recording_modification_after_preview_is_rejected(self):
-        ident = self.save()
-        preview = self.preview(ident)
-        asset = json.loads(self.asset_path(ident).read_text())
-        recording = self.folder / asset['recording']['filename']
-        recording.write_text(recording.read_text().replace('0.01', '0.02'))
-        self.bundle.ros1.published.clear()
-        result = self.play(ident, preview)
-        self.assertEqual(result['state'], 'error', result)
-        self.assertIn('changed', result['error'])
-        self.assertEqual(self.bundle.ros1.published, [])
+    def test_cancel_callback_waits_for_the_matching_mcp_response(self):
+        aid = self.start('welcome', acknowledge=False)
+        self.assertEqual(self.call('cancel')['state'], 'idle')
+        self.bundle.action_response_sent('other_action')
+        self.assertFalse(fixtures.wait_until(lambda: self.callbacks, timeout=.1))
+        self.bundle.action_response_sent(aid)
+        self.assert_terminal(aid, 'cancelled')
 
-    def test_conditions_changed_after_preview_require_a_new_preview(self):
-        ident = self.save()
-        preview = self.preview(ident)
-        path = self.asset_path(ident)
-        asset = json.loads(path.read_text())
-        asset['metadata']['conditions'] = '仅在工作台前，手臂活动范围清空时运行'
-        path.write_text(json.dumps(asset, ensure_ascii=False))
-        self.bundle.ros1.published.clear()
-        with patch.object(self.gesture.adapter.control._executor, 'prepare') as prepare:
-            result = self.play(ident, preview)
-            prepare.assert_not_called()
-        self.assertEqual(result['state'], 'error', result)
-        self.assertIn('teaching_preview_mismatch_or_expired', result['error'])
-        self.assertEqual(self.bundle.ros1.published, [])
-        self.assertFalse(self.gesture.playing())
+    def test_failed_cancel_hold_latches_before_pause_and_feedback_recovery(self):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'arm_gesture')
+        run, pause = plugin._run, self.bundle.pause
+        sample = self.bundle.sensors.teleop_snapshot
+        worker_exited = threading.Event()
+        pausing, release = threading.Event(), threading.Event()
+        failures, replies = [], []
 
-    def test_symlinked_assets_and_paths_are_rejected(self):
-        ident = self.save()
-        path = self.asset_path(ident)
-        outside = self.folder / 'outside.json'
-        outside.write_bytes(path.read_bytes())
-        path.unlink()
-        path.symlink_to(outside)
-        self.bundle.ros1.published.clear()
-        self.assertEqual(self.call('list')['gestures'], [])
-        for value in (ident, '../outside.json', str(outside), ident + '.json/other'):
-            result = self.call('preview', gesture=value)
-            self.assertEqual(result['state'], 'error', result)
-        self.assertEqual(self.bundle.ros1.published, [])
+        def observe_run(*args):
+            try:
+                run(*args)
+            finally:
+                worker_exited.set()
 
-    def test_real_player_completes_under_the_gesture_owner_and_response_gate(self):
-        ident = self.save()
-        self.bundle.tracker.finished.clear()
-        preview = self.preview(ident, 2.)
-        result = self.play(ident, preview, speed_scale=2.)
-        self.assertEqual(result['state'], 'running', result)
-        aid = result['action_id']
-        self.assertEqual(marked_strings(result), [aid])
-        self.gesture.adapter.player._thread.join(.15)
-        self.assertTrue(self.gesture.playing())
-        self.assertFalse([event for event in self.bundle.tracker.finished if event[2] == 'arm_gesture'])
-        self.gesture.response_sent(aid)
-        self.gesture.adapter.player._thread.join(2.)
-        status = self.call('info')['playback']
-        self.assertEqual(status['status'], 'completed', status)
-        self.assertEqual(status['speed_scale'], 2.)
-        self.assertFalse(self.bundle.tracker.active)
-        arms = [event for event in self.bundle.tracker.finished
-                if event[0] == 'arms' and event[2] == 'arm_gesture']
-        self.assertEqual(len(arms), 1)
-        self.assertEqual(str(arms[0][1]), str(aid))
-        self.assertEqual(arms[0][2:4], ('arm_gesture', 'completed'))
+        def fail_hold_once():
+            if threading.current_thread() is cancelling and not failures:
+                failures.append(len(self.positions()))
+                raise RuntimeError('hold sample unavailable')
+            return sample()
 
-    def test_active_gesture_is_busy_for_teaching_and_teleop_and_can_be_cancelled(self):
-        ident = self.save()
-        player = self.gesture.adapter.player
-        entered = threading.Event()
-        wait = player._stop.wait
+        def block_pause(*args, **kwargs):
+            pausing.set()
+            release.wait(2)
+            return pause(*args, **kwargs)
 
-        def hold_step(timeout):
-            if timeout == 1 / 60:
-                entered.set()
-                return wait(2.)
-            return wait(timeout)
+        cancelling = threading.Thread(target=lambda: replies.append(self.call('cancel')))
+        with patch.object(plugin, '_run', observe_run), \
+                patch.object(self.bundle.sensors, 'teleop_snapshot', fail_hold_once), \
+                patch.object(self.bundle, 'pause', block_pause):
+            aid = self.start('high_five')
+            self.assertTrue(fixtures.wait_until(self.positions))
+            cancelling.start()
+            try:
+                self.assertTrue(pausing.wait(1))
+                self.measured(START)
+                self.assertTrue(self.bundle.state.motion_blocked)
+                self.assertTrue(self.bundle.tracker.current('arms', aid))
+                self.assertTrue(worker_exited.wait(1))
+                self.assertEqual(self.call('info')['last_result']['status'], 'error')
+                self.assertEqual(failures, [len(self.positions())])
+            finally:
+                release.set()
+                cancelling.join(2)
+        self.assertFalse(cancelling.is_alive())
+        self.assertEqual(replies[0]['state'], 'error')
+        self.assertEqual(self.assert_terminal(aid, 'error')['reason'], 'hold sample unavailable')
+        self.assertEqual(failures, [len(self.positions())])
 
-        with patch.object(player._stop, 'wait', side_effect=hold_step):
-            result = self.play(ident, self.preview(ident))
-            self.assertEqual(result['state'], 'running', result)
-            self.assertTrue(entered.wait(1.))
-            self.assertTrue(self.teaching.adapter.info()['busy'])
-            before = len(self.bundle.ros1.published)
-            refused = self.teaching.adapter.control.dispatch('record_start', {})
-            self.assertEqual(refused['state'], 'error', refused)
-            self.assertEqual(len(self.bundle.ros1.published), before)
-            hook_action = self.gesture.get_tool()['inputSchema']['x-hooks']['on_interrupt_motion']['action']
-            reply = self.call(hook_action)
-            self.assertEqual(reply['state'], 'idle', reply)
-        player._thread.join(2.)
-        self.assertFalse(self.gesture.playing())
-        arms = [event for event in self.bundle.tracker.finished if event[0] == 'arms'][-1]
-        self.assertEqual(arms[2:4], ('arm_gesture', 'cancelled'))
+    def test_unselected_arm_changed_after_admission_aborts_before_worker_starts(self):
+        with self.bundle.tracker.lock:
+            aid = self.start('raise', side='right')
+            self.measured([START[0] - .1] + START[1:])
+        result = self.assert_terminal(aid, 'error')
+        self.assertIn('starting posture changed', result['reason'])
+        self.assertFalse(self.positions())
 
-    def test_worker_start_failure_releases_reservations_without_an_action_reply(self):
-        ident = self.save()
-        preview = self.preview(ident)
-        self.bundle.ros1.published.clear()
+    def test_unselected_arm_changed_after_worker_sample_aborts_before_first_publish(self):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'arm_gesture')
+        checked = plugin._checked
+
+        def change_after_sample(*args):
+            sample = checked(*args)
+            self.measured([START[0] - .1] + START[1:])
+            return sample
+
+        with patch.object(plugin, '_checked', change_after_sample):
+            aid = self.start('raise', side='right')
+            result = self.assert_terminal(aid, 'error')
+        self.assertIn('starting posture changed', result['reason'])
+        self.assertFalse(self.positions())
+
+    def test_idle_cancel_cannot_take_over_an_unrelated_arm_command(self):
+        tracker = self.bundle.tracker
+        aid, _ = tracker.begin('arms', 'arm', notify=False)
+        self.addCleanup(tracker.cancel, 'arms', 'cleanup')
+        self.assertEqual(self.call('raise', confirm=True)['state'], 'error')
+        for action in ('stop', 'cancel'):
+            self.assertEqual(self.call(action)['state'], 'idle')
+            self.assertTrue(tracker.current('arms', aid))
+        self.assertFalse(self.ros.published)
+        self.assertFalse(self.ros.sent_services)
+
+    def test_worker_start_failure_releases_private_lease_without_sending_acp(self):
         with patch.object(threading.Thread, 'start', side_effect=RuntimeError('worker unavailable')):
-            reply = self.play(ident, preview)
-        self.assertEqual(reply['state'], 'error', reply)
+            reply = self.call('raise', confirm=True)
+        self.assertIn('worker unavailable', reply['error'])
         self.assertNotIn('action_id', reply)
-        self.assertFalse(self.gesture.playing())
-        self.assertFalse(self.bundle.tracker.active)
-        for topic, _, payload in self.bundle.ros1.published:
-            if topic == '/kuavo_arm_traj':
-                self.assertTrue(all(value == 0 for value in payload['position']))
+        self.assertFalse(self.bundle.tracker._active)
+        self.assertFalse(self.bundle.tracker._no_completion)
+        self.bundle.tracker._callbacks.join()
+        self.assertFalse(self.callbacks)
+        self.assertFalse(self.ros.published)
 
-    def test_cancel_during_preparation_prevents_playback(self):
-        ident = self.save()
-        preview = self.preview(ident)
-        self.bundle.ros1.published.clear()
-        with patch.object(self.gesture.adapter.control._executor, 'prepare',
-                          side_effect=lambda: self.call('cancel')):
-            reply = self.play(ident, preview)
-        self.assertEqual(reply['state'], 'error', reply)
-        self.assertNotIn('action_id', reply)
-        self.assertFalse(self.gesture.playing())
-        self.assertFalse(self.bundle.tracker.active)
-        self.assertEqual(self.bundle.ros1.published, [])
-
-    def test_concurrent_cancels_invalidate_an_inflight_preview_without_losing_a_generation(self):
-        ident = self.save()
-        adapter = self.gesture.adapter
-        initial_epoch = adapter.execution_context()[0]
+    def test_stop_during_enable_preparation_prevents_admission_and_late_motion(self):
+        self.ros.emit('/enable_control_state', False)
         entered, release = threading.Event(), threading.Event()
-        simultaneous = threading.Barrier(3)
-        snapshots, preview_results, cancel_results = [0], [], []
-        snapshot = adapter._recording_snapshot
+        confirm = self.bundle.confirm_control
+        replies = []
 
-        def blocked_validation(filename):
-            snapshots[0] += 1
-            # The first read belongs to the asset check. The second belongs to
-            # adapter.play, after it has captured its cancellation generation.
-            if snapshots[0] == 2:
+        def paused_before_send(token, service, kind, args, *rest):
+            if service == '/enable_control' and args['data']:
                 entered.set()
-                if not release.wait(2.):
-                    raise TimeoutError('test did not release recording validation')
-            return snapshot(filename)
+                release.wait(2)
+            return confirm(token, service, kind, args, *rest)
 
-        def cancel():
-            simultaneous.wait(1.)
-            cancel_results.append(self.call('cancel'))
-
-        self.bundle.ros1.published.clear()
-        preview_thread = threading.Thread(target=lambda: preview_results.append(
-            self.call('preview', gesture=ident)))
-        cancellations = [threading.Thread(target=cancel) for _ in range(2)]
-        with patch.object(adapter, '_recording_snapshot', side_effect=blocked_validation):
-            preview_thread.start()
+        with patch.object(self.bundle, 'confirm_control', side_effect=paused_before_send):
+            worker = threading.Thread(target=lambda: replies.append(self.call('raise', confirm=True)))
+            worker.start()
             try:
-                self.assertTrue(entered.wait(1.))
-                for thread in cancellations:
-                    thread.start()
-                simultaneous.wait(1.)
-                for thread in cancellations:
-                    thread.join(.5)
-                self.assertFalse(any(thread.is_alive() for thread in cancellations))
-                self.assertEqual([reply['state'] for reply in cancel_results], ['idle', 'idle'])
-                self.assertEqual(adapter.execution_context()[0], initial_epoch + 2)
-                self.assertTrue(adapter.player._stop.is_set())
+                self.assertTrue(entered.wait(1))
+                self.assertEqual(self.call('stop')['state'], 'idle')
             finally:
                 release.set()
-                preview_thread.join(2.)
-                for thread in cancellations:
-                    if thread.ident is not None:
-                        thread.join(2.)
-        self.assertFalse(preview_thread.is_alive())
-        self.assertEqual(preview_results[0]['state'], 'error', preview_results)
-        self.assertIn('playback_cancelled_before_start', preview_results[0]['error'])
-        self.assertNotIn('preview_id', preview_results[0])
-        self.assertEqual(self.bundle.ros1.published, [])
+                worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(replies[0]['state'], 'error', replies)
+        self.assertFalse(self.positions())
+        self.assertNotIn(('/enable_control', 'std_srvs/SetBool', {'data': True}), self.ros.sent_services)
+        self.assertFalse(self.bundle.tracker._active)
+        self.bundle.tracker._callbacks.join()
+        self.assertFalse(self.callbacks)
 
-    def test_cross_thread_cancel_marks_blocked_prepare_before_it_can_send_motion(self):
-        ident = self.save()
-        preview = self.preview(ident)
-        adapter = self.gesture.adapter
-        initial_epoch = adapter.execution_context()[0]
-        entered, release = threading.Event(), threading.Event()
-        play_results, cancel_results = [], []
+    def test_stale_measurements_abort_and_block_motion(self):
+        aid = self.start('salute')
+        self.assertTrue(fixtures.wait_until(self.positions))
+        result = self.assert_terminal(aid, 'error')
+        self.assertIn('stale', result['reason'])
+        self.assertTrue(self.bundle.state.motion_blocked)
+        self.assertFalse(self.bundle.state.motion_send_uncertain)
 
-        def blocked_prepare():
-            entered.set()
-            if not release.wait(2.):
-                raise TimeoutError('test did not release BaseArm preparation')
+    def test_changed_runtime_model_aborts_before_another_arm_publish(self):
+        aid = self.start('welcome')
+        self.assertTrue(fixtures.wait_until(self.positions))
+        with self.bundle.tracker.lock:
+            count = len(self.positions())
+            self.ros.params['humanoid_description'] += '\n'
+            self.bundle.sensors.discover()
+            self.measured(START)
+        result = self.assert_terminal(aid, 'error')
+        self.assertIn('model changed', result['reason'])
+        self.assertEqual(len(self.positions()), count)
+        self.assertTrue(self.bundle.state.motion_blocked)
 
-        play_thread = threading.Thread(target=lambda: play_results.append(self.play(ident, preview)))
-        cancel_thread = threading.Thread(target=lambda: cancel_results.append(self.call('cancel')))
-        self.bundle.ros1.published.clear()
-        with patch.object(adapter.control._executor, 'prepare', side_effect=blocked_prepare):
-            play_thread.start()
-            try:
-                self.assertTrue(entered.wait(1.))
-                cancel_thread.start()
-                self.assertTrue(adapter.player._stop.wait(.5), 'cancel waited for the prepare lock')
-                self.assertEqual(adapter.execution_context()[0], initial_epoch + 1)
-                self.assertTrue(play_thread.is_alive())
-                self.assertEqual(self.bundle.ros1.published, [])
-            finally:
-                release.set()
-                play_thread.join(2.)
-                if cancel_thread.ident is not None:
-                    cancel_thread.join(2.)
-        self.assertFalse(play_thread.is_alive())
-        self.assertFalse(cancel_thread.is_alive())
-        self.assertEqual(play_results[0]['state'], 'error', play_results)
-        self.assertIn('playback_cancelled_before_start', play_results[0]['error'])
-        self.assertEqual(cancel_results[0]['state'], 'idle', cancel_results)
-        self.assertFalse(self.bundle.tracker.active)
-        self.assertEqual(self.bundle.ros1.published, [])
+    def test_failed_publish_latches_delivery_uncertainty_and_blocks_restart(self):
+        publish = self.ros.publish
 
-    def test_idle_cancel_does_not_stop_an_unrelated_teleop_recording(self):
-        self.teaching.recorder.start({})
-        control = self.teaching.adapter.control
-        with patch.object(control, 'stop', wraps=control.stop) as stop:
-            for action in ('cancel', 'stop'):
-                self.assertEqual(self.call(action)['state'], 'idle')
-            stop.assert_not_called()
-            self.assertTrue(self.teaching.recorder.status()['recording'])
-        self.teaching.recorder.stop()
+        def fail_arm(topic, kind, msg):
+            if topic == ARM_TOPIC:
+                raise ConnectionError('unknown write outcome')
+            publish(topic, kind, msg)
 
-    def test_preview_mode_and_invalid_speed_cannot_prepare_motion(self):
-        ident = self.save()
-        control = self.gesture.adapter.control
-        self.bundle.ros1.published.clear()
-        with patch.object(control._executor, 'prepare') as prepare:
-            for value in (True, None, '2', .49, 2.01, float('nan')):
-                result = self.call('preview', gesture=ident, speed_scale=value)
-                self.assertEqual(result['state'], 'error', result)
-            control.mode = 'preview'
-            result = self.call('preview', gesture=ident)
-            self.assertEqual(result['state'], 'error', result)
-            prepare.assert_not_called()
-        self.assertEqual(self.bundle.ros1.published, [])
-
-
-if __name__ == '__main__':
-    unittest.main()
+        with patch.object(self.ros, 'publish', side_effect=fail_arm):
+            aid = self.start('raise')
+            result = self.assert_terminal(aid, 'error')
+        self.assertIn('unknown write outcome', result['reason'])
+        self.assertTrue(self.bundle.state.motion_blocked)
+        self.assertTrue(self.bundle.state.motion_send_uncertain)
+        self.assertIn('uncertain', self.call('reset', confirm=True)['error'])
+        self.assertFalse(self.positions())

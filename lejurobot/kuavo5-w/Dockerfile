@@ -46,8 +46,8 @@ RUN /bin/bash -c 'source /opt/ros/humble/setup.bash && source /ros_ws/install/se
 WORKDIR /work
 COPY common/ /work/common/
 # Only runtime modules. The offline demo and standalone ROS preview live in the test image.
-COPY kuavo_teleop/__init__.py kuavo_teleop/live.py kuavo_teleop/model.py kuavo_teleop/session.py kuavo_teleop/teach.py kuavo_teleop/teaching.py kuavo_teleop/gestures.py kuavo_teleop/transport.py /work/kuavo_teleop/
-COPY main.py device.py chassis_coordinator.py base_servo.py head_servo.py head_gesture.py base_limits.py rosbridge_client.py kuavo_sensors.py peripherals.py camera_specs.py vision_capture.py spatial_telemetry.py speaker.py microphone.py startup.py bootstrap.py connection_defaults.py controlled_spatial.py spatial_client.py upper_velocity_bridge.py boot_remote.py map_storage.py spatial_map.py config.yaml driver.yaml /work/
+COPY kuavo_teleop/__init__.py kuavo_teleop/live.py kuavo_teleop/model.py kuavo_teleop/session.py kuavo_teleop/teach.py kuavo_teleop/teaching.py kuavo_teleop/transport.py /work/kuavo_teleop/
+COPY main.py device.py chassis_coordinator.py base_servo.py head_servo.py head_gesture.py arm_gesture.py base_limits.py rosbridge_client.py kuavo_sensors.py peripherals.py camera_specs.py vision_capture.py spatial_telemetry.py speaker.py microphone.py startup.py bootstrap.py connection_defaults.py controlled_spatial.py spatial_client.py upper_velocity_bridge.py boot_remote.py map_storage.py spatial_map.py config.yaml driver.yaml /work/
 COPY host/ /work/host/
 COPY resource/ /work/resource/
 COPY deploy/ /deploy/

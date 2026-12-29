@@ -1,0 +1,201 @@
+"""Pure Kuavo v63 arm gesture planning in raw joint radians.
+
+Targets were derived from this component's arm axes and forward kinematics.
+Runtime arm geometry and controller limits must agree before a plan is returned.
+This module does not publish, check collisions, or validate hardware motion.
+"""
+from __future__ import annotations
+
+import math
+from xml.etree.ElementTree import ParseError
+
+from kuavo_teleop.model import ARM_NAMES, BODY_NAMES, HEAD_NAMES, SIDES, PreviewModel
+
+
+ACTIONS = ('salute', 'welcome', 'raise', 'shake_hands', 'high_five', 'arms_out', 'reset')
+SPEED_MIN, SPEED_MAX, DEFAULT_SPEED = .2, .8, .3
+DEFAULT_CYCLES = 2
+MIRROR_SIGNS = (1., -1., -1., 1., -1., -1., 1.)
+JOINT_NAMES = tuple(ARM_NAMES['left']) + tuple(ARM_NAMES['right'])
+
+# Left-arm angles in the checked-in v63 geometry. Positive shoulder roll
+# abducts the left arm, negative shoulder pitch raises it forward, and negative
+# elbow pitch flexes it. Right-arm rotations follow the reflected axis vectors.
+# The salute target was solved against this URDF at base-frame [0.35, 0.30,
+# 1.45] m with the zero-body reference pose, then checked with forward().
+_LEFT_DEG = {
+    'prepare': (0., 8., 0., -45., 0., 0., 0.),
+    'salute': (-45.129, 32.654, 10.812, -134.336, 23.748, -3.468, 9.117),
+    'welcome': (-15., 65., 0., -90., 0., 0., 0.),
+    'raise': (-120., 10., 0., -20., 0., 0., 0.),
+    'shake_hands': (-35., 10., 0., -55., 0., 0., 0.),
+    'high_five': (-45., 15., 0., -90., 0., 0., 0.),
+    'arms_out': (0., 90., 0., -10., 0., 0., 0.),
+    'reset': (0., 0., 0., 0., 0., 0., 0.),
+}
+
+
+def _number(value, field):
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError('invalid_' + field)
+    return float(value)
+
+
+def _parameters(action, args):
+    if action not in ACTIONS:
+        raise ValueError('unknown_arm_gesture')
+    if not isinstance(args, dict) or args.keys() - {
+            'side', 'salute_side', 'speed', 'cycles', 'instance_id', '_trace_id', '_tool_name'}:
+        raise ValueError('unknown_arm_gesture_parameter')
+    speed = _number(args.get('speed', DEFAULT_SPEED), 'speed')
+    if not SPEED_MIN <= speed <= SPEED_MAX:
+        raise ValueError('speed_outside_0.2_to_0.8_rad_s')
+    cycles = args.get('cycles', DEFAULT_CYCLES)
+    if type(cycles) is not int or not 1 <= cycles <= 5:
+        raise ValueError('cycles_must_be_an_integer_between_1_and_5')
+    side = args.get('salute_side', args.get('side', 'right')) if action == 'salute' else args.get('side', 'right')
+    if not isinstance(side, str) or side not in ('left', 'right', 'both'):
+        raise ValueError('invalid_arm_gesture_side')
+    if action == 'salute' and side == 'both':
+        raise ValueError('salute_requires_one_arm')
+    sides = list(SIDES) if side == 'both' or action == 'reset' else [side]
+    return speed, cycles if action in ('welcome', 'shake_hands') else 1, sides
+
+
+def _arm_geometry(model, side):
+    chain = model.geometry[side]
+    first = next(i for i, joint in enumerate(chain) if joint[0] == ARM_NAMES[side][0])
+    return chain[first:]
+
+
+def _runtime_model(snapshot):
+    if not isinstance(snapshot, dict):
+        raise ValueError('runtime_arm_snapshot_required')
+    names = list(BODY_NAMES) + list(JOINT_NAMES) + list(HEAD_NAMES)
+    if snapshot.get('joint_names') != names:
+        raise ValueError('runtime_joint_order_mismatch')
+    values = snapshot.get('q')
+    if not isinstance(values, (list, tuple)) or len(values) != 20:
+        raise ValueError('measured_20_joint_positions_required')
+    q = [_number(value, 'measured_joint') for value in values]
+    urdf = snapshot.get('urdf')
+    if not isinstance(urdf, str) or not urdf.strip() or len(urdf) > 2 * 1024**2:
+        raise ValueError('runtime_urdf_required')
+    try:
+        model = PreviewModel(urdf=urdf)
+        reference = PreviewModel()
+        for side in SIDES:
+            for _, kind, xyz, rotation, axis in model.geometry[side]:
+                values = xyz + sum(rotation, []) + (axis or [])
+                if kind not in ('fixed', 'revolute', 'continuous') or any(not math.isfinite(v) for v in values):
+                    raise ValueError('invalid_runtime_arm_chain')
+            current, expected = _arm_geometry(model, side), _arm_geometry(reference, side)
+            if len(current) != len(expected):
+                raise ValueError('runtime_arm_geometry_mismatch')
+            for actual, original in zip(current, expected):
+                name, kind, xyz, rotation, axis = actual
+                expected_name, expected_kind, expected_xyz, expected_rotation, expected_axis = original
+                if name != expected_name or kind != expected_kind:
+                    raise ValueError('runtime_arm_geometry_mismatch')
+                joint, reference_joint = model.joints[name], reference.joints[name]
+                if any(joint.find(tag).attrib['link'] != reference_joint.find(tag).attrib['link']
+                       for tag in ('parent', 'child')):
+                    raise ValueError('runtime_arm_geometry_mismatch')
+                vectors = [(xyz, expected_xyz),
+                           (sum(rotation, []), sum(expected_rotation, []))]
+                if axis is not None or expected_axis is not None:
+                    if axis is None or expected_axis is None:
+                        raise ValueError('runtime_arm_geometry_mismatch')
+                    vectors.append((axis, expected_axis))
+                if any(len(a) != len(b) or any(abs(x-y) > 1e-6 for x, y in zip(a, b))
+                       for a, b in vectors):
+                    raise ValueError('runtime_arm_geometry_mismatch')
+        model.background_q = dict(zip(BODY_NAMES, q[:4]))
+    except (KeyError, IndexError, StopIteration, AttributeError, TypeError, ParseError) as exc:
+        raise ValueError('invalid_runtime_arm_geometry') from exc
+    expected_hash = snapshot.get('model_sha256')
+    if expected_hash is not None and expected_hash != model.sha256:
+        raise ValueError('runtime_urdf_hash_mismatch')
+    return model, reference, q[4:18]
+
+
+def _effective_bounds(bounds, model, reference):
+    if not isinstance(bounds, (tuple, list)) or len(bounds) != 14:
+        raise ValueError('runtime_14_arm_joint_bounds_required')
+    result = []
+    for name, pair in zip(JOINT_NAMES, bounds):
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            raise ValueError('invalid_runtime_arm_joint_bounds')
+        low, high = [_number(value, 'runtime_arm_bound') for value in pair]
+        if low >= high:
+            raise ValueError('invalid_runtime_arm_joint_bounds')
+        runtime_low, runtime_high = [_number(value, 'urdf_joint_bound') for value in model.limits[name]]
+        if runtime_low >= runtime_high:
+            raise ValueError('invalid_runtime_urdf_joint_bounds')
+        low = max(low, runtime_low, reference.limits[name][0])
+        high = min(high, runtime_high, reference.limits[name][1])
+        if low >= high:
+            raise ValueError('incompatible_runtime_arm_joint_bounds')
+        result.append((low, high))
+    return result
+
+
+def _left_pose(name, *, wrist=None, elbow=None):
+    q = list(_LEFT_DEG[name])
+    if wrist is not None:
+        q[5] = wrist
+    if elbow is not None:
+        q[3] = elbow
+    return [math.radians(value) for value in q]
+
+
+def plan(action, args, *, snapshot, bounds):
+    """Build bounded waypoints while preserving every unselected arm joint."""
+    speed, cycles, sides = _parameters(action, args)
+    model, reference, start = _runtime_model(snapshot)
+    limits = _effective_bounds(bounds, model, reference)
+    waypoints = []
+
+    def waypoint(label, left=None, *, hold=.3, measured=False):
+        target = list(start)
+        if not measured:
+            for side in sides:
+                values = left if side == 'left' else [value * sign for value, sign in zip(left, MIRROR_SIGNS)]
+                offset = 0 if side == 'left' else 7
+                target[offset:offset+7] = values
+        for name, value, (low, high) in zip(JOINT_NAMES, target, limits):
+            if not low <= value <= high:
+                raise ValueError('arm_gesture_target_outside_runtime_limits:' + name)
+        eef = {side: model.forward(side, target[offset:offset+7])[0]
+               for side, offset in (('left', 0), ('right', 7))}
+        if any(not math.isfinite(value) for pose in eef.values() for value in pose):
+            raise ValueError('invalid_runtime_arm_forward_kinematics')
+        waypoints.append({'label': label, 'positions_rad': target, 'hold_s': hold, 'eef_base': eef})
+
+    # A checked start is also required when only one arm is selected.
+    for name, value, (low, high) in zip(JOINT_NAMES, start, limits):
+        if not low <= value <= high:
+            raise ValueError('measured_arm_outside_runtime_limits:' + name)
+    if action == 'reset':
+        waypoint('reset', _left_pose('reset'), hold=.5)
+    else:
+        waypoint('prepare', _left_pose('prepare'))
+        waypoint(action, _left_pose(action), hold=.5)
+        if action == 'welcome':
+            for cycle in range(cycles):
+                for index, wrist in enumerate((-15., 15.)):
+                    waypoint(f'wave_{cycle+1}_{index+1}', _left_pose(action, wrist=wrist))
+            waypoint('wave_center', _left_pose(action))
+        elif action == 'shake_hands':
+            for cycle in range(cycles):
+                for index, elbow in enumerate((-48., -62.)):
+                    waypoint(f'shake_{cycle+1}_{index+1}', _left_pose(action, elbow=elbow))
+            waypoint('handshake_center', _left_pose(action))
+        if action != 'arms_out':
+            waypoint('recover', _left_pose('prepare'))
+            waypoint('return', measured=True)
+    return {'action': action, 'speed': speed, 'cycles': cycles, 'selected_sides': sides,
+            'joint_names': list(JOINT_NAMES), 'waypoints': waypoints,
+            'runtime_urdf_sha256': model.sha256, 'eef_frame': 'base_link',
+            'holds_pose': action == 'arms_out', 'returns_to_start': action not in ('arms_out', 'reset'),
+            'collision_checked': False, 'hardware_validated': False}

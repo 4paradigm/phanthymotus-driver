@@ -21,8 +21,17 @@ class GestureRegistrationTests(unittest.TestCase):
                         self.assertIsNone(bundle.dispatch(card, {'action': 'start'}))
                     else:
                         self.assertEqual(bundle.dispatch(card, {'action': 'start'})['state'], 'ready')
+                if 'arm_gesture' in names:
+                    # No model discovery or fresh joint sample yet. Preview cannot
+                    # invent a starting pose or enable the controller to get one.
+                    info = bundle.dispatch('arm_gesture', {'action': 'info'})
+                    self.assertIn('state', info)
+                    preview = bundle.dispatch('arm_gesture', {'action': 'preview', 'gesture': 'salute'})
+                    self.assertEqual(preview['state'], 'error', preview)
+                    self.assertFalse(bundle.tracker._active)
                 self.assertEqual(ros.published, [])
                 self.assertEqual(ros.sent_services, [])
+                self.assertEqual(ros.services, [])
                 return names
             finally:
                 bundle.close()
@@ -35,25 +44,20 @@ class GestureRegistrationTests(unittest.TestCase):
             with self.subTest(config=config):
                 names = self.names(config)
                 self.assertIn('head_gesture', names)
-                self.assertNotIn('arm_gesture', names)  # No live teleop dependency in these configurations.
+                self.assertIn('arm_gesture', names)
 
-    def test_arm_gesture_requires_all_configured_dependencies(self):
-        for teleop, teaching, expected in [
-                (None, None, False),
-                ({'enabled': False, 'mode': 'live'}, {'enabled': True}, False),
-                ({'enabled': True, 'mode': 'preview'}, {'enabled': True}, False),
-                ({'enabled': True, 'mode': 'live'}, {'enabled': False}, False),
-                ({'enabled': True, 'mode': 'live'}, {'enabled': True}, True)]:
-            plugins = {'arm': {'enabled': True}}
-            if teleop is not None:
-                plugins['teleop_control'] = teleop
-            if teaching is not None:
-                plugins['kuavo5w_teaching'] = teaching
-            with self.subTest(teleop=teleop, teaching=teaching):
-                self.assertEqual('arm_gesture' in self.names({'plugins': plugins}), expected)
+    def test_arm_alone_enables_presets_without_teleop_or_teaching(self):
+        for plugins in ({'arm': {'enabled': True}},
+                        {'arm': {'enabled': True}, 'teleop_control': {'enabled': False},
+                         'kuavo5w_teaching': {'enabled': False}}):
+            with self.subTest(plugins=plugins):
+                self.assertEqual(self.names({'plugins': plugins}), {'arm', 'arm_gesture'})
 
-    def test_explicit_arm_gesture_disable_wins_with_dependencies_loaded(self):
-        plugins = {'arm': {'enabled': True}, 'arm_gesture': {'enabled': False},
-                   'teleop_control': {'enabled': True, 'mode': 'live'},
-                   'kuavo5w_teaching': {'enabled': True}}
-        self.assertNotIn('arm_gesture', self.names({'plugins': plugins}))
+    def test_arm_gesture_respects_arm_allowlist_and_explicit_disable(self):
+        for plugins in ({'arm_gesture': {'enabled': True}},
+                        {'arm': {'enabled': False}, 'arm_gesture': {'enabled': True}},
+                        {'arm': {'enabled': True}, 'arm_gesture': {'enabled': False},
+                         'teleop_control': {'enabled': True, 'mode': 'live'},
+                         'kuavo5w_teaching': {'enabled': True}}):
+            with self.subTest(plugins=plugins):
+                self.assertNotIn('arm_gesture', self.names({'plugins': plugins}))
