@@ -114,6 +114,7 @@ class G1ArmServo:
         if self.model not in MODELS or type(self.dry) is not bool:
             raise ValueError("Expected g1_23 or g1_29 and boolean dry_run")
         self.default_dry = self.dry
+        self.pending_dry = False
         self.ids, self.xml, self.raw = model_descriptor(self.model, f"/{namespace}/arm_servo/urdf")
         self.desc = parse_descriptor(self.raw)
         self.executor, self.low_state, self.get_fsm = executor, low_state, get_fsm
@@ -141,9 +142,9 @@ class G1ArmServo:
             # Persistent gear settings are never accepted as start parameters.
             # Keep config out of the functions expanded for decision_core.
             "configSchema": {"type": "object", "properties": {
-                "enable_motion": {"type": "boolean", "default": False,
+                "enable_motion": {"type": "boolean", "default": not self.default_dry,
                                   "title": "真机运动使能",
-                                  "description": "真机运动使能。Yes 保存后立即接管双臂，请先确认现场安全、急停可用且 IK 已停止。No 交权并空跑。"},
+                                  "description": "真机运动使能。默认 Yes，项目启动或运行中保存 Yes 会接管双臂。先确认现场安全、急停可用且 IK 已停止。No 空跑。"},
             }},
             "description": f"G1 {self.model} 双臂关节位置，先左后右，弧度。dry_run={self.dry}",
             "topic_in": [{"format": "control/joint", "desc": f"{len(self.ids)} joints, rad"}],
@@ -289,12 +290,15 @@ class G1ArmServo:
         live = args.get("enable_motion")
         if type(live) is not bool:
             raise ValueError("set enable_motion to a boolean in the canvas gear")
-        if live == (not self.dry):
-            return
         if not self.topic:
-            if live:
+            if live and self.default_dry:
                 raise ValueError("start the project in dry run before enabling motion")
-            self.dry = True
+            self.pending_dry = not live
+            self.dry = not live
+            return
+        if not live:
+            self.pending_dry = True
+        if live == (not self.dry):
             return
         if live:
             if self.get_fsm is None:
@@ -326,6 +330,7 @@ class G1ArmServo:
             self._listen(topic)
         except Exception:
             self._release()
+            self.pending_dry = True
             self.topic, self.paused, self.dry = topic, True, True
             self.live_floor = None
             if live and not self.interrupt.is_set():
@@ -335,6 +340,7 @@ class G1ArmServo:
                 except Exception:
                     log.exception("arm_servo could not restore dry run, remaining paused")
             raise
+        self.pending_dry = not live
         log.warning("arm_servo mode switched enable_motion=%s", live)
 
     def _takeover(self):
@@ -355,6 +361,13 @@ class G1ArmServo:
                 elif action == "start":
                     if self.topic or self.channel is not None:
                         raise RuntimeError("stop existing session first")
+                    # A saved No must take precedence over the shipped live default.
+                    # Never promote dry to live from a start parameter.
+                    if "enable_motion" in args:
+                        if type(args["enable_motion"]) is not bool:
+                            raise ValueError("enable_motion must be boolean")
+                        if not args["enable_motion"]:
+                            self.pending_dry = self.dry = True
                     topics = args.get("input_topics") or []
                     if isinstance(topics, dict):
                         topics = list(topics.values())
@@ -394,7 +407,7 @@ class G1ArmServo:
                 elif action == "stop":
                     active = bool(self.topic or self.channel)
                     self._release()
-                    self.dry = self.default_dry
+                    self.dry = self.default_dry or self.pending_dry
                     if active:
                         log.warning("arm_servo stopped, arms released")
                 elif action not in ("pause", "info"):

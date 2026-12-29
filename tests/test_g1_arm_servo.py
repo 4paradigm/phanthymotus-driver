@@ -510,3 +510,24 @@ def test_enable_motion_never_clears_pause_or_fault():
         assert card.dispatch("config", {"enable_motion": True})["state"] == "error"
         assert card.paused and card.dry
         sdk.assert_not_called()
+
+
+def test_live_profile_default_and_saved_no(monkeypatch):
+    card, _ = setup_card(dry_run=False)
+    assert card.get_tool()["configSchema"]["properties"]["enable_motion"]["default"] is True
+    sdk = Mock(weight=0.)
+    factory = Mock(return_value=sdk)
+    monkeypatch.setattr(servo, "ArmSdkChannel", factory)
+    monkeypatch.setattr(servo.time, "sleep", lambda _: None)
+    assert card.dispatch("config", {"enable_motion": False})["dry_run"]
+    assert start(card)["dry_run"]
+    card.dispatch("stop", {})
+    assert start(card)["dry_run"]
+    card.dispatch("stop", {})
+    assert not card.dispatch("config", {"enable_motion": True})["dry_run"]
+    assert card.dispatch("start", {"input_topic": "/ik", "enable_motion": False})["dry_run"]
+    factory.assert_not_called()
+    card.dispatch("stop", {})
+    card.dispatch("config", {"enable_motion": True})
+    assert start(card)["owns_arms"]
+    factory.assert_called_once()
