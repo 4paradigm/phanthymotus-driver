@@ -1888,10 +1888,22 @@ def test_navi_preview_legacy_mount_and_explicit_disable():
     legacy = _preview_bundle({}, hub, backend)
     before = [t for t in legacy.get_all_tools() if t["name"] != "loco_servo"]
     assert len(before) == 12
-    for value in ({"enabled": False}, {"enabled": "false"}, False, None):
+    for value in ({"enabled": False}, {"enabled": "false"}, {"enabled": 1}, False, None):
         disabled = _preview_bundle({"plugins": {"loco_servo": value}}, hub, backend)
         assert disabled.get_all_tools() == before
         assert disabled.dispatch("loco_servo", {"action": "info"}) is None
+    assert not backend.started
+
+
+def test_navi_preview_uses_loco_state_default_and_respects_override(monkeypatch):
+    from omni_state import LocoStatePlugin
+    monkeypatch.setattr(LocoStatePlugin, "DEFAULT_STALE_TIMEOUT_S", .25, raising=False)
+    hub, backend = OmniTelemetryHub(), FakeMotionBackend()
+    for settings, expected in (({}, .25), ({"stale_timeout_s": .4}, .4)):
+        bundle = _preview_bundle({"plugins": {"loco_state": settings}}, hub, backend)
+        info = bundle.dispatch("loco_servo", {"action": "info"})
+        assert info["feedback"]["max_age_s"] == expected
+        assert LocoStatePlugin(settings, "test", None, hub)._stale_timeout_s == expected
     assert not backend.started
 
 

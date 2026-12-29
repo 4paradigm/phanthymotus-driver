@@ -1390,6 +1390,7 @@ class StatePlugin:
 
 class LocoStatePlugin:
     PREFIX = "loco_state"
+    DEFAULT_STALE_TIMEOUT_S = 0.5
 
     def __init__(self, plugin_config: dict, namespace: str, ros2: Any, hub: OmniTelemetryHub):
         self._cfg = dict(plugin_config or {})
@@ -1398,7 +1399,7 @@ class LocoStatePlugin:
         self._hub = hub
         self._hz = max(1.0, min(50.0, float(self._cfg.get("hz", 10.0))))
         self._interval = 1.0 / self._hz
-        self._stale_timeout_s = float(self._cfg.get("stale_timeout_s", 0.5))
+        self._stale_timeout_s = float(self._cfg.get("stale_timeout_s", self.DEFAULT_STALE_TIMEOUT_S))
         self._leg_telemetry_stale_s = float(self._cfg.get("leg_telemetry_stale_s", 0.2))
 
         self._state_topic = f"/{namespace}/loco/state"

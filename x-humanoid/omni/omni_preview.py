@@ -99,7 +99,8 @@ def _feedback(hub, timeout, limits, invalid):
 def build_preview(ros2, hub, config, loco_state):
     """Connect only to the Core executor. No motion client or hardware callback."""
     limits, invalid = _limits(config.get("waist_limits", {}))
-    timeout = loco_state.get("stale_timeout_s", 0.5)
+    from omni_state import LocoStatePlugin
+    timeout = loco_state.get("stale_timeout_s", LocoStatePlugin.DEFAULT_STALE_TIMEOUT_S)
     return NaviPreview(
         "天骄 Omni", lateral=True,
         subscribe=ros_subscription(getattr(ros2, "executor_core", None), getattr(ros2, "ctx_core", None)),
