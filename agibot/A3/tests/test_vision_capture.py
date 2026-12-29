@@ -608,6 +608,17 @@ def test_probe_keeps_a_live_source(snapshot, latest_frames, tmp_path):
     assert nodes.rpc.set_calls == []
 
 
+def test_probe_never_switches_away_from_an_active_card(snapshot, latest_frames, tmp_path):
+    nodes = mic_nodes(latest_frames, 1, [[SILENCE], [SIGNAL]])
+    nodes._mic_key = "ext_mic"
+    card = snapshot.VisionCapturePlugin(nodes, {"output_dir": str(tmp_path), **FAST_MIC})
+    probe = card._probe_mic()
+    assert probe["audio_state"] == "no_signal"
+    assert probe["audio_source"] == "external"
+    assert probe["audio_switched"] is False
+    assert nodes.rpc.set_calls == []
+
+
 def test_probe_switches_when_the_current_source_is_silent(snapshot, latest_frames, tmp_path):
     nodes = mic_nodes(latest_frames, 0, [[SILENCE], [SIGNAL]])
     card = snapshot.VisionCapturePlugin(nodes, {"output_dir": str(tmp_path), **FAST_MIC})

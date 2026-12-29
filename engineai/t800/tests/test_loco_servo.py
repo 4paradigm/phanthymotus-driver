@@ -373,20 +373,29 @@ class TestT800LocoServoPlugin(unittest.TestCase):
                 else:
                     sys.modules[k] = orig
 
-        # Build a real T800DeviceBundle shell with a strict (no-exclude) interrupt group.
+        # Build a real T800DeviceBundle shell matching upstream/main's MotionInterruptGroup.
         bundle = main_mod.T800DeviceBundle.__new__(main_mod.T800DeviceBundle)
         bundle._motion_events = None
+        bundle._motion_gate = threading.Lock()
+        bundle._streaming_servos = {}
         loco_active = {"value": True}
 
         class RealSigInterruptGroup:
             def __init__(self):
                 self._callbacks = {}
+                self._tickets = {}
 
             def register(self, name, cb, is_active):
                 self._callbacks[name] = (cb, is_active)
 
-            def blocking_outputs(self) -> list[str]:
-                return [n for n, (_cb, fn) in self._callbacks.items() if fn()]
+            def motion_ticket(self, tool: str):
+                return self._tickets.setdefault(tool, object())
+
+            def cancel_pending(self, tool: str):
+                self._tickets.pop(tool, None)
+
+            def blocking_outputs(self, *, exclude=()) -> list[str]:
+                return [n for n, (_cb, fn) in self._callbacks.items() if n not in exclude and fn()]
 
         group = RealSigInterruptGroup()
         group.register("locomotion", lambda: {"state": "stopped"}, lambda: loco_active["value"])

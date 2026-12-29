@@ -6,6 +6,28 @@
 2026-11-16 真机上位机的双机 ROS 拓扑、控制接口状态及 DDS 配置检查见 [ROBOT_INSPECTION.md](ROBOT_INSPECTION.md)。
 SDK 底层同样是 `roslibpy → rosbridge → ROS1`。本驱动保留同协议的薄适配层，不要求在 ROS2 容器里安装完整机器人 SDK。
 
+## PICO 双臂遥操与示教
+
+`teleop_control` 接收 `teleop_device` 的标准输入，只控制双臂各 7 个关节，不控制头部。
+首次部署默认为 `mode: preview`，画布启动不会准备 BaseArm 或发布手臂指令。显式改为 `mode: live` 后才允许运动；默认须松握并长按 X+A 一秒建立实测基准，松开按钮后再双握跟随，松开任一握把暂停下发。
+已有 `/config/config.yaml` 保持原样。旧配置若没有 `plugins.teleop_control`，升级后不会自动启用遥操；需要现场确认后显式加入：
+
+```yaml
+plugins:
+  teleop_control:
+    enabled: true
+    mode: live
+    live: {require_chord: true}
+  kuavo5w_teaching: {enabled: true}
+```
+
+只写 `enabled: true` 而不写 `mode: live` 时保持 `preview`，不发布运动指令，也不能回放。
+未配置 `require_chord` 时也要求 X+A 确认；只有持久配置显式设置布尔值 `false` 才保留旧版直接双握的操作方式，升级不会自行关闭确认。
+实时控制前需确认机器人稳定站立、双臂反馈和运行时模型有效、官方 VR 控制已退出、移动空间畅通；停止仅确认驱动停止发送命令，不等于机器人已物理静止。
+遥操故障会锁定下发，故障恢复后仍需松开双手握把再重新双握；持续双握不会自动恢复中断动作，PICO 会显示恢复提示。
+录制回放 `teleop_control.play` 会接管双臂并先移向录制起点，每次须确认移动路径、回放空间和双臂接管，并显式传 `confirm: true`。卡面默认不勾选确认。
+无机器人时可使用独立预览入口；配对、录制及验收步骤见 [遥操与示教说明](kuavo_teleop/README.md)。
+
 ## 接入架构
 
 机器人侧已确认只有 `/opt/ros/noetic`。本驱动采用两个独立运行环境：
@@ -22,6 +44,7 @@ Agent Core（同一主机，https://localhost:15678）
 
 ROS1 没有 DDS domain。本驱动负责 ROS1 → ROS2 消息转换，Agent Core 侧固定为 domain **42**。
 `deploy/service.yml` 使用 host 网络，并挂载、选择 `/opt/phanthy-motus/dds-local.xml`，与本机 Agent Core 的隔离传输保持一致。
+独立预览入口同样读取舰队配置 `/opt/phanthy-motus/dds-local.xml`，也可用 `FASTRTPS_DEFAULT_PROFILES_FILE` 或 `--dds-profile` 指定外部文件；缺失时在导入 ROS 前拒绝启动。镜像不再携带第二份 DDS profile。
 驱动数据面通过 WebSocket/DDS 访问机器人；安装面通过SSH分发镜像自带程序。容器不申请 `privileged`，
 不挂载Docker socket或宿主机根目录；仅挂只读DDS profile和独立可写配置目录，用于配置、SSH信任及私有凭据。
 启动前检查该 profile 是文件；缺失、误挂成目录或 RMW 配置冲突时拒绝创建 ROS2 participant。
@@ -157,12 +180,18 @@ controller/host/chassis分别报告checking/ready/blocked及错误，不传输�
 开机状态超过3秒未更新会阻止运动。新运动动作在参数/限位通过后自动恢复，不恢复旧目标；
 相机、音频或基础遥测的start/info不会触发enable=true。
 
+默认开启的 `host_runtime.remote_ready_on_first_boot: true` 仅在上述开机初始化并确认暂停完成后，
+等待底盘 WebSocket 反馈与已核验的回中 G12 摇杆就绪（180 秒窗口内），通过持久化的一次性主机/控制器开机许可
+执行**单次** H12 遥控交还（启用 BaseArm 并接通底盘速度桥，不发送运动目标）。容器重启、软件停止或人工接管后
+均不重放；如需开机后保持暂停由人工手动使能，可将该项设为 `false`。
+
 ### 数据桥接、相机和人工排障
 
 上下位机kuavo_msgs可能同名但MD5不同；自动部署会从实际控制器导出生成的Python msg/srv，
 仅供bridge/rosapi进程优先加载，不覆盖厂商工作区。消息映射变化时重载bridge，不重启控制器。
 本地固定助手每5秒检查基础bridge/电池服务；头部RGB/深度卡缺帧时分别请求固定的head/depth操作，
 不接受任意unit或命令。wrapper将旧版rosbridge绑定到loopback，设置TCP_NODELAY/2MB缓冲；不改系统ROS包。
+底盘遥测子进程（`battery_relay.py`）仅在自身进程内将厂商局域网主机名（默认 `m485-73`，可通过环境变量 `KUAVO_BATTERY_CHASSIS_HOSTNAME` 覆盖）解析到底盘 IP，不修改宿主机 DNS。
 
 默认自动输出joints/imu/loco_state/battery/laser_scan及四路图像；运行中的相机卡缺帧约每5秒重试，
 未运行的头部卡不启动相机。speaker.start同时唤醒底盘服务检查。首次安装尚未完成时卡可能返回starting/error，
@@ -189,7 +218,7 @@ FastDDS/std_msgs/sensor_msgs以及新增openssh-client/sshpass仅在基础镜像
 | 卡片 | 数据与启动行为 |
 | --- | --- |
 | `battery` | `/battery` 主电池的 SOC(%)、电流(A)、温度(°C)；保留另两路厂商来源及不同 status，不把主电池0V当成有效电压 |
-| `laser_scan` | 首路 `sensor/pointcloud` 原生二进制点云，次路原始 `/scan` JSON；保留全部有效点，laser 坐标、z=0，不推测底盘 TF |
+| `laser_scan` | 首路 `sensor/pointcloud` 原生二进制点云，次路原始 `/scan` JSON，并声明 `motus.scan/1`（含底盘 `base_link -> laser` 平面外参 `/motus/kuavo5w/laser_mount`） |
 | `camera_left` | 左路 `/camera_1/color/image_raw/compressed`，原生 ROS2 `CompressedImage` / `image/jpeg` |
 | `camera_right` | 右路 `/camera_2/color/image_raw/compressed`，同上；保留源时间戳，空 frame_id 保持为空 |
 | `camera_head` | 头部 Orbbec Gemini335L，640×480 RGB JPEG；宿主机已有 Orbbec ROS1 驱动和 OpenCV/numpy 时安装转发 |
@@ -222,6 +251,79 @@ WebSocket 使用 CPython 严格 UTF-8 解码和 JSON 校验，避免纯 Python �
 `joints.info.skeleton_model` 明示 `reference_only` / `hardware_geometry_verified`；缺少全身 `/humanoid_description`
 或实测关节流时不伪造姿态。现场 `/robot_description` 是底盘模型，不能替代全身 URDF。
 必须取得匹配的全身模型、关节顺序及现场核验限位后才能验证关节控制。
+
+### `vision_capture` 拍照与录像
+
+将 `vision_capture` 拖到画布，开启智能控制。卡片直接读取已有 RGB 流，无需连线。
+默认配置会启动头部 `camera_head`、底盘左侧 `camera_left` 和右侧 `camera_right`。
+旧配置只要启用了其中一路，就会显示此卡。可在 `plugins` 下设置 `vision_capture: {enabled: false}` 关闭。
+`enabled` 只接受 YAML 布尔值 `true/false`，不接受带引号的字符串或数字。
+卡片不会自行打开相机、移动头部、采集麦克风或在启动时写入影像。
+
+| ACTION | 操作与验收 |
+|---|---|
+| `capture_photo` | 选择 `camera`，默认优先头部。`image_name` 留空自动命名，或填 `desk_01` 等不带后缀的名字。最多等 5 秒，收到请求后的新帧才保存，成功返回 `captured`、实际宽高和文件路径。同名照片不覆盖。 |
+| `record_video` | 选择机位和整数秒数 `duration_s`，默认 5 秒，范围 1–300 秒（最长 5 分钟）。`queued` 表示已受理。收到对应的 `completed` 后，核对 `info.last_recording.action_id`，从 `result` 获取 MP4 路径，也可查看 `list`。 |
+| `info` | 在 `cameras` 中确认目标机位 `running` 和 `valid` 都为 `true`。若已停用自动启动，先启动对应的 RGB 相机卡。查看 `active_recording`、`last_capture` 和 `last_recording`，完成后的文件路径在 `last_recording.result`。停止超时的原因在 `stop_error`，不影响本次状态查询成功返回。 |
+| `cancel` | 取消本次录像并清理未完成文件。正常取消不改变卡片启用状态；收尾超时则返回 `RECORD_STOP_TIMEOUT` 并停用卡片，需 `start` 确认收尾后恢复。 |
+| `list` / `delete` | 按时间倒序列出照片和录像。删除时将 `filename` 原样填入 `name`，例如 `desk_01.jpg`。停止拍摄后仍可管理已保存的文件。 |
+| `stop` / `start` | 停止或重新启用本卡。停止时取消未完成的拍摄，其他卡仍可继续使用相机。 |
+
+`record_video` 声明 `x-completion.background: true`。主代理可以继续调用其他卡、结束本轮对话，
+也可以在录像时拍照、查询进度或管理已保存文件。录像及其完成回调收尾期间，
+再次录像会返回 `RECORD_IN_PROGRESS`。此时请等待上一次回调结束后重试。
+完成结果已出现在 `last_recording`、但回调仍在收尾时，`active_recording` 保留本次录像，
+并以 `phase: notifying` 标明通知收尾，直到录制槽释放后才清空；看到空值后可再次开录。
+显式调用 `sync` 仍会等待。录像受理结果的 `expected_duration_s` 等于请求秒数，
+ACP 登记的超时预算另加 45 秒，覆盖首帧等待、编码封装和完成回调。
+
+普通语音打断、`on_interrupt_speak` 和 `on_interrupt_all` 都不会自动停止录像。
+需要取消时，明确调用 `cancel`，或用 `stop` 停用本卡。
+本卡将 `cancel` 绑定到自定义钩子 `on_interrupt_vision_capture`，使取消可绕过等待，
+并与关节录制的 `on_interrupt_recording` 分开。后台录像的终态由驱动通过 ACP 回报。
+`arm`、`leg`、`head`、`base_drive` 和 `controlled_spatial` 声明各自的运动资源，
+与 `vision_capture` 分离，取消录像时保留这些运动卡在 Agent Core 中的在途动作。
+验收时可让主代理开始长录像，期间查询 `info`，再明确要求取消录像。
+核对同一 `action_id` 收到 `cancelled`，`info.active_recording` 清空，`list` 没有新增半成品。
+
+`stop` 返回 `idle` 表示拍摄输出已停止，正在进行的同步拍照也已完成收尾。
+若录像输出已结束、仅剩 ACP 通知，`stop/cancel` 返回 `idle` 并附带
+`completion_pending: true`；`last_recording.status` 已为 `completed` 的视频保留，结果不会被改写为录制失败。
+此时 `active_recording.phase` 为 `notifying`，通知收尾前仍不接受新录像。
+只有编码或文件清理超出等待窗口时，才返回 `error` 与 `RECORD_STOP_TIMEOUT`，并保持卡片停止。
+该保护同样适用于显式 `cancel`，避免未完成的收尾与新的拍摄重叠。
+后续 `start` 会重新确认输出收尾，成功后恢复 `ready`；也可重试 `stop`。
+停用期间，`info` 仍返回 `ok: true`、`state: idle` 及已有诊断数据，
+停止错误单列为 `stop_error: {code, message}`。恢复成功后该字段清除。
+
+机器人上的文件默认保存在 `/opt/phanthy-motus/data/vision_capture/kuavo5w/` 下的
+`photos/` 和 `videos/`。拍摄结果的 `file_path` 是机器人路径，`channel_reply_path`
+是 Agent Core 可读取的路径，例如 `/work/resource/vision_capture/kuavo5w/photos/desk_01.jpg`。
+在同一台 Agent Core 上使用 `channel_reply` 发送媒体时选后者。
+编码期间的临时 MP4 使用 `0600` 权限，编码完成后在发布前设为 `0644`，供其他用户身份的渠道进程读取。
+保留 `kuavo5w` 子目录是为了继续读取此前部署已经保存的照片和录像，避免升级后旧文件从列表中消失。
+库瓦索适配器使用共用模块原有的 `build_channel_path(path, output_dir)`，
+以 `vision_capture/` 为挂载根映射文件，相对路径中保留 `kuavo5w/`。
+路径随 `PHANTHY_CHANNEL_OUTPUT_DIR` 设置更新，不为此机型新增共享路径参数。
+共享录制槽提供只读 `active_action_id`，供状态查询与开录使用同一占用判定；
+编码、取消、回调和槽释放的时机保持原有行为。
+
+拍照、列表和删除的状态变化会写入 MCP 日志，重复查询仍按 5 秒窗口汇总。
+异步录像完成通过 ACP 回调返回，同时单独记录包含 `action_id`、`status` 和 `state` 的终态日志。
+
+`dc6d178` 和 `c0ea613` 的真机记录涵盖三路拍照、20–30 秒录像及文件列表。
+5 分钟录像、后台执行、取消钩子和渠道挂载映射的验证使用模拟相机，仍需在目标部署验收。
+
+录像使用 FFmpeg 编码无声 H.264 MP4，按 10 帧/秒采样。单次只允许一路录像，开录前需至少
+64 MiB 的保留空间加本次视频预算。短视频预算至少 24 MiB，随时长增加，5 分钟预算最高 128 MiB，开录最多需要 192 MiB 可用空间。拍照前需至少 66 MiB。存档不会自动轮换，请定期用 `list` 和 `delete` 管理。断流超过 0.5 秒、分辨率变化或编码跟不上时，录像失败并清理临时文件。0.5 秒按 10 帧/秒下五个采样周期选取，用于容忍短时抖动并拒绝冻结画面，属于工程阈值，尚未测量相机延迟分布。
+检查失败时先看 `info` 中的 `cameras`、`encoder_available` 和 `last_recording.result`。
+
+在仓库根目录运行 `python3 -m unittest discover -s lejurobot/kuavo5-w/tests -p 'test_vision*.py' -v`
+可离线验证卡片。安装带 libx264 的 FFmpeg 后还会执行实际编码、解码和断流测试。
+
+离线长录像验证使用模拟的 1280×1024 RGB 画面，以 10 帧/秒连续采样 300 秒。
+本次 MP4 经 `+faststart` 封装后为 112,655,659 字节，完整解码得到 3000 帧，
+低于 134,217,728 字节的单片上限。此结果不代表机器人已完成 5 分钟真机验收。
 
 ### 手动安装与排查
 
@@ -281,10 +383,12 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | 卡片 | 动作 | 官方 ROS1 接口 |
 | --- | --- | --- |
 | `base_drive` | `move`、`move_relative`、`stop_move` | `/cmd_vel`；相对位姿动作使用新鲜 `/odom` 闭环 |
-| `base_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore navi 的 `control/velocity` → `/cmd_vel` |
+| `base_servo` | `pause`、`resume`、`config`（`speed_preset` / `dry_run`）；生命周期 `start/stop/info` | ActuCore navi 的 `control/velocity` → `/cmd_vel` |
+| `head_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore navi 的 `control/head_velocity` → `/cmd_head_vel`（默认开启供 `navi` 头部跟随，未连线 `start` 前不订阅也不发控） |
 | `arm` | `set`、`zero`、`stop_move` | `/kuavo_arm_traj` |
 | `leg` | `set`、`zero`、`move_joints`、`stop_move` | `/lb_leg_traj` |
 | `head` | `move_pos`、`zero`、`stop_move` | `/robot_head_motion_data`；停止残余速度用`/cmd_head_vel` |
+| `vision_capture` | `capture_photo`、`record_video`、`cancel`、`list`、`delete`、`info`、`start`、`stop` | 读取 `camera_head`、`camera_left`、`camera_right` 已接收的 JPEG |
 | `controlled_spatial` | 建图、保存、打点、载图、按坐标/语义点导航、`stop_nav` | 原生 Leju 导航服务 + JaTen 地图 API |
 | `speaker` | `start`、`stop`、`info`、`set_volume`、`get_volume` | ROS2 `AudioChunk` → 独立rosbridge → 自有底盘PCM播放服务 |
 | `joints` | 系统 `start`、`stop`、`info` | 两路：`sensor/skeleton` 骨架姿态 + `data/json` 原始 joint_state |
@@ -294,7 +398,7 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 
 `base_servo` 是轮式底盘连续伺服卡。在画布将 ActuCore navi 的 `control/velocity` 输出连接到它；Agent Core 在 start 传入 `input_topic`，并从返回值读取 `control_interface` 描述符。相机/深度连接对应传感器，里程计连接 `loco_state` 的 odom 流。
 
-视觉导航接线：`camera_head → vop → navi`（检测结果）、`camera_depth → navi`（米制深度）、`loco_state` 的 `state/odom → navi`，最后 `navi → base_servo`。需要预览叠加时，也可将 `camera_head` 的图像直接连入 navi。**不要把底盘 camera_left/right 的检测框与头部 camera_depth 混用**；它们来自不同镜头，像素位置不对应。底盘RGB如需视觉深度，应从同一路RGB生成 visual_depth。头部相机可转动，当前 navi 不补偿头部姿态，因此导航前须让头部朝正前，导航期间保持不动。
+视觉导航接线：`camera_head → vop → navi`（检测结果）、`camera_depth → navi`（米制深度）、`loco_state` 的 `state/odom → navi`、`laser_scan → navi`（2D 雷达避障，声明 `motus.scan/1`），输出分别连到 `navi → base_servo`（底盘）和 `navi → head_servo`（头部跟随）。需要预览叠加时，也可将 `camera_head` 的图像直接连入 navi。**不要把底盘 camera_left/right 的检测框与头部 camera_depth 混用**；它们来自不同镜头，像素位置不对应。底盘RGB如需视觉深度，应从同一路RGB生成 visual_depth。`camera_head` 与 `camera_depth` 不再重复暴露独立的 `state/extrinsic` 输出端口（旧画布若连接该端口需删除）；动态外参（`motus.camera_mount/1`，`origin: ground_projected`）统一随 `camera_info` 携带。
 
 四路相机在 `info/start` 返回 `motus.camera/1` 声明；分辨率取实际JPEG或深度图，内参K/D来自各自ROS CameraInfo，不复制其他型号的FOV。缺少标定时保持 unknown。头部深度只有在 `depth_registration=true`、RGB/深度都使用color optical frame、分辨率和K一致时，才与RGB共享镜头ID并输出有效帧；等待校验时为 loading。VOP沿输入传递镜头ID和分辨率，navi按声明的 `image/depth-zlib` 绑定深度，而非依赖话题名后缀。更新后须重新启动上游和navi，以刷新启动时冻结的声明。
 
@@ -305,13 +409,14 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 `base_servo.info.control_interface.footprint` 优先读取真机 `/humanoid_description` 中 `base_link` 的直立圆柱碰撞体，标注 `source: vendor-spec`、`scope: chassis`，附运行时URDF哈希；当前v63模型半径0.37m，因此前/后/半宽均为0.37m，不另加规划器padding。此为厂家底盘模型，非全身实测包络，机器人高度仍为null。模型缺失/不支持时退回厂商costmap多边形加padding并标记estimate；若costmap包络更大则保留更大的估计值。当前现场costmap为±0.34m加0.01m padding。伸臂、头部姿态和实际避障效果须另行验证。
 
 
-速度协议与 R1 一致：ROS2 `std_msgs/String` JSON，`motus.control/1`、`mode=twist`、`dof=6`，机身系 `[vx,vy,vz,wx,wy,wz]`，单位 m/s、rad/s，vz/wx/wy 必须为零。复用主节点 domain 42 的隔离 DDS，工作线程经 rosbridge 转发 ROS1 `/cmd_vel`。期望10Hz、最大20Hz；校验序号、TTL和观测时间，300ms断流发零速、拒绝500ms以上旧观测；慢速使能完成后再次检查首帧是否过期，不执行积压旧目标。ROS2回调仅保留最新消息，不等待SSH或控制服务。
+速度协议与 R1 一致：ROS2 `std_msgs/String` JSON，`motus.control/1`、`mode=twist`、`dof=6`，机身系 `[vx,vy,vz,wx,wy,wz]`，单位 m/s、rad/s，vz/wx/wy 必须为零。复用主节点 domain 42 的隔离 DDS，工作线程经 rosbridge 转发 ROS1 `/cmd_vel`。期望10Hz、最大20Hz；校验序号、TTL和观测时间，300ms断流发零速、拒绝1000ms以上旧观测（适配头部 Orbbec Gemini 335L 软件 D2C ~500ms 硬件对齐滞后，实测全链路 670–788ms）；支持通过 `config` 动作设置 `speed_preset`（`low`/`medium`/`high`）与 `dry_run`；慢速使能完成后再次检查首帧是否过期，不执行积压旧目标。ROS2回调仅保留最新消息，不等待SSH或控制服务。
 
 `pause`及全局中断锁存暂停，需`resume`才接收后续帧；普通`base_drive.move/move_relative`优先暂停伺服。与厂商导航/建图共用内部base通道互斥。速度流不创建ACP pending，视觉导航到达由ActuCore navi负责ACP。容器启动不会自动订阅速度流。`info`返回输入话题、描述符、底盘准备状态、最近校验结果和执行次数。厂商控制器的速度超时机制保留。
 
 `base_servo.start` 成功接受输入订阅统一返回执行器生命周期 `state: ready`；
 `stream_state` 与 `startup` 单独报告 paused/loading/running 和底盘准备结果。
 ready 仅表示卡片生命周期已接受，不表示底盘已完成准备或已使能；未完成准备时不执行速度输入。
+当 `base_servo` 处于 `running` 且底盘空闲无原生导航任务时，后台会自动预热上位机速度桥并将底盘 mux 切至 `nav_mpc_move_base`（`prewarm_upper_route`），以便首帧速度直通并保持 H12 遥控就绪。
 `info` 保留实际流状态，重复 start 同样返回 ready，且不重新接管其他底盘动作。
 
 速度依据为2026-11-19真机只读核对：正在使用的 `humanoid_wheel_interface/config/kuavo_s63/task.info` 中 `wheel_move.max_vel=[0.8,0.8,1.6]`；底盘 `leju_node.launch` 及运行时 `/leju_node/max_linear_vel`、`max_angular_vel` 均为1.0。驱动取交集：平移合速度0.8m/s、旋转1rad/s。这是厂商软件命令包络，不宣称硬件极限；其他固件仍可能进一步限幅。官方《轮臂控制API》给出了单位和停止语义，没有统一的硬件最高速度数字。`controlled_spatial`仍遵守厂商路径规划器自己的速度限制。
@@ -739,10 +844,44 @@ SDK 对 effort 单位同时允许 N·m 或 A，因此默认 tau=null、单位未
 仓库 `build.sh` 会将驱动目录内容作为构建上下文，并将 `driver.yaml` 的 `../../common` 复制为 `common/`。
 Dockerfile 已按此布局配置，并将部署片段放入镜像 `/deploy/service.yml`。
 基础镜像已提供 `python3-pip`；Dockerfile 仅在缺失时安装 ROS2 FastDDS RMW、`std_msgs` 和 `sensor_msgs`，
-并条件补充openssh-client/sshpass，分别用于DDS participant、遥测/图像及跨机自动部署。不安装本地 ROS2 `geometry_msgs`：
+并条件补充openssh-client/sshpass，分别用于DDS participant、遥测/图像及跨机自动部署。
+`vision_capture` 在容器内用 FFmpeg 编码 H.264。
+对照构建解析到的 ARM64 基础镜像为
+`bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f`。
+在同一 digest 的无编码器基线中，`command -v ffmpeg` 无结果，`dpkg-query` 未发现
+FFmpeg/libx264 包，Python 也没有 `imageio_ffmpeg`。该基线不能直接编码 H.264 MP4。
+构建从 `PYPI_MIRROR` 按 `common/requirements.media.lock` 安装锁定版本和 SHA-256 的
+Linux ARM64 独立编码器包，与 A3 使用同一锁文件，避免两款驱动的版本和编译选项分化。
+安装后用包内编码器执行一帧测试图检查 libx264。基础镜像标签可能更新，更换 digest 后需重新核实其依赖。
+两款驱动均通过 `common.ffmpeg.ffmpeg_executable()` 定位编码器，优先使用 wheel 的可执行文件。
+开发环境缺少可用 wheel 时，再查找 PATH；两者都缺失则报告 `ENCODER_UNAVAILABLE`。
+卡片直接执行解析后的路径，使用 wheel 时无需创建 `/usr/local/bin/ffmpeg` 链接。
+库瓦索卡片在初始化时定位一次并缓存编码器，状态查询和录制受理使用该缓存。
+安装或更换编码器后需重启驱动使其生效。
+容器内 `du -sk /usr/local/lib/python3.10/dist-packages/imageio_ffmpeg*` 测得包目录为
+127,944 KiB（约 124.95 MiB），其中编码器可执行文件为 130,865,896 字节。
+该值表示解包后的编码器目录占用，完整镜像的压缩层增量另行测量。
+以 `e3440851` 为对照，用相同 ARM64 基础镜像和构建参数构建原版及本卡的 `69957bbf` 版本，
+通过 `docker image save` 导出并逐一累加 `manifest.json` 所引用的 gzip 层大小，
+测得原版为 263,797,334 字节，本卡版本为 328,098,060 字节，增加 64,300,726 字节（约 61.32 MiB）。
+统计不包含镜像配置与签名，也不代表注册表请求的协议开销。
+FFmpeg 的版本和 ARM64 wheel 哈希统一保存在 `common/requirements.media.lock`。
+Kuavo 与 A3 从各自已有的 `common/` 构建上下文读取同一文件，原来两个驱动内的重复锁文件已删除。
+A3 只调整锁文件来源，保留安装参数和编码器检查，编码器版本与哈希均不变。
+这是本次涉及 A3 Dockerfile 的原因，不增加它原有的编码器依赖。
+
+编码器是 MP4 输出所需依赖。当前基础镜像缺少它，因此此版本会增加镜像体积；
+选择仓库已采用的独立 wheel，保留哈希校验并避免安装 Ubuntu 图形依赖。
+不安装本地 ROS2 `geometry_msgs`：
 厂商 ROS1 `Twist` 是 rosbridge JSON 消息，由机器人侧解析。
-Python 依赖仅为配置解析用 PyYAML 和连接 rosbridge 用 websocket-client，不安装完整厂商 SDK。
+常规 Python 运行依赖为配置解析用 PyYAML 和连接 rosbridge 用 websocket-client；
+视频编码器另由上述媒体锁文件安装，不安装完整厂商 SDK。
+遥操包和共用示教工作台属于新增运行源码；共用包位于 `common/skill_workbench`，随两款驱动已有的 `COPY common/` 入镜像。库瓦索不引用 G1 目录，也不重复复制工作台或 DDS profile。源码文件体积与压缩镜像层大小不同，最终镜像增量须构建后测量。
 这些是运行所需的依赖；实际基础镜像是否已提供及最终镜像增量仍需容器构建核实，不能用离线测试替代。
+Kuavo 与 A3 共用的媒体锁只固定了 Linux ARM64 wheel 的哈希，两款生产镜像的目标平台均为
+`linux/arm64`。在 x86_64 开发机上也应指定 `--platform linux/arm64`，并使用支持 ARM64 的
+构建节点或仿真环境；仓库 `build.sh` 已指定此平台。源码运行时查找 PATH 的兜底
+不代表此锁文件支持原生 x86_64 镜像构建。
 本地仅构建、不推送的示例（从仓库根目录运行）：
 
 ```sh

@@ -33,6 +33,9 @@ plugins:
       # Live PAC messages arrive about once per second; tolerate brief gaps.
       stale_after_sec: 10
       reconnect_sec: 2
+  leg_odometry:
+    enabled: true
+    publish_rate_hz: 10
   estop:
     enabled: true
     poll_rate_hz: 2

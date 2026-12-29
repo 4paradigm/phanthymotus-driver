@@ -84,6 +84,13 @@ class VisitorBadgePlugin:
         schema["properties"]["action"]["oneOf"] = [{"const": a, "title": t} for a, t in _ACTION_TITLES.items()]
         # A first print may also install the front desk (a few minutes).
         schema["x-completion"] = {"actions": ["print"], "timeout": int(self._print_timeout_s) + 300}
+        # The physical resource is the front-desk PC (its Edge and its printer),
+        # not the robot's mouth: undeclared, every call waited for the robot to
+        # finish speaking. Jobs on that PC are serialised by the Windows worker
+        # itself (one task instance, requests taken oldest first), so a print
+        # queued behind a running list waits there; the resource only orders
+        # calls against a pending print on the agent-core side.
+        schema["x-resource"] = "frontdesk_pc"
         definition = tool(self.PREFIX, "actuator",
                           "前台访客查询与访客贴打印：查询今天的访客（默认未入场，也可按状态查已入场或全部），并在前台打印机上打印访客贴。", schema)
         definition["configSchema"] = {

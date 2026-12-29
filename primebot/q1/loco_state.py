@@ -8,6 +8,7 @@ from threading import Lock
 
 from common.odom import AXES, build_interface, build_sample, is_fresh, mean_twist
 from common.vendor_runtime import action_schema, tool
+from imu_source import roll_pitch_yaw
 
 SOURCE_TOPIC = "/odom"
 RATE_HZ = 10
@@ -20,11 +21,8 @@ def wall_time_ms():
 
 def rpy_degrees(quaternion):
     norm = math.hypot(*quaternion)
-    x, y, z, w = (value / norm for value in quaternion)
-    roll = math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
-    pitch = math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x))))
-    yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
-    return {"roll": math.degrees(roll), "pitch": math.degrees(pitch), "yaw": math.degrees(yaw)}
+    roll, pitch, yaw = map(math.degrees, roll_pitch_yaw(value / norm for value in quaternion))
+    return {"roll": roll, "pitch": pitch, "yaw": yaw}
 
 
 def source_state(sample, now_ms):

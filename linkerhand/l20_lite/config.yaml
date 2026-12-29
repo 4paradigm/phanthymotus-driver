@@ -70,7 +70,64 @@ plugins:
     # Recalibrate before deploying to different hardware.
     # Joint order: thumb root/sway, four finger roots, index/ring/pinky sway,
     # thumb roll. Values are 0..255 protocol position units, not degrees.
-    open_pose: [254, 254, 254, 254, 254, 254, 127, 126, 127, 254]
-    fist_pose: [93, 255, 0, 0, 0, 0, 128, 128, 128, 255]
-    left_open_pose: [254, 254, 254, 254, 254, 254, 127, 126, 127, 254]
-    left_fist_pose: [93, 255, 0, 0, 0, 0, 128, 128, 128, 255]
+    open_pose: &right_open_pose [254, 254, 254, 254, 254, 254, 127, 126, 127, 254]
+    fist_pose: &right_fist_pose [93, 255, 0, 0, 0, 0, 128, 128, 128, 255]
+    left_open_pose: &left_open_pose [254, 254, 254, 254, 254, 254, 127, 126, 127, 254]
+    left_fist_pose: &left_fist_pose [93, 255, 0, 0, 0, 0, 128, 128, 128, 255]
+  # 连续跟随：订阅 pose 卡 sensor/pose2d（pose 需开 hands）；复用最高分的人。
+  # execute/resume 确认一次后按帧驱动；watchdog 释放力矩、新数据自动恢复；
+  # stop/pause 是急停不自动恢复。位置值为 0..255 原始协议值。
+  hand_imitate:
+    enabled: true
+    # 110 为基础速度档上限，不是最终速度上限；操作者要求保留当前工作速度。
+    # 拇指按真实减速比自动降速，与 gesture_device 一致。
+    speed: 110
+    # 当前110×3.0封顶255；四指255，拇指root/sway/roll=118/117/146。
+    # 这是当前本机工作设定，不是协议255可普遍视为机械安全速度的声明。
+    speed_ratio: 3.0
+    torque: 100
+    max_hz: 20
+    # 每帧每关节最大位移原始单位：128=本机实测（20Hz 约 2 帧到位）；
+    # 255 会一帧到底失去保护，调小则跟随变慢。
+    max_step: 128
+    # 拇指 root(joint0)握拳终点，独立于 fist_pose；0=验证过的 OK 手势值。
+    thumb_root_fist: 0
+    # 拇指行程：越小弯得越少、越往外立；1.0 会撞机。撞食指就调小，弯不够调大。
+    thumb_travel: 0.4
+    # 横扫/翻滚：比 root 小=指尖停在食指旁而不是压上去；重叠调小、够不到调大。
+    thumb_sway_travel: 0.35
+    thumb_roll_travel: 0.25
+    # OK 捏合顺序：roll/sway 先到位；0=同步，0.5=sqrt 提前量，1=最大。端点不变。
+    thumb_roll_lead: 0.5
+    # 拇指对掌：用掌宽归一化的距离比（张开≈2.06/握拳≈0.57）。
+    thumb_from_landmarks: true
+    # 自适应：首次张开/握拳学到实际权重范围并铺满行程；info 里看 thumb_observed_range。
+    thumb_adaptive: true
+    # 仅 thumb_adaptive:false 时用固定 w'=clamp(w*gain+bias)。
+    thumb_gain: 1.8
+    thumb_bias: 0.0
+    # 四指 root 关节弯曲量同样偏小，单独放大；1.0=不放大。
+    flexion_gain: 1.0
+    # 权重曲线 gamma<1 让第一关节弯得更狠（端点 0/1 不变）。
+    flexion_gamma: 1.0
+    fist_reference: 0.6  # 视觉侧人手全弯时的 flexion，映射到 fist_pose
+    # 转角变化小于此值忽略；太大（>10）会连正常弯曲都滤掉。范围 0..45。
+    angle_deadband_deg: 4
+    # 丢流 1000ms 即松力矩。推导：pose 12fps(~83ms/帧) + 手部推理 0.25s，
+    # 正常端到端约 0.35s，留约 3x 余量；上限仍可配到 5000，但需自行论证。
+    # 旧帧另由 max_obs_age_ms(500) 拦截；此窗口只决定何时松力矩。
+    # stop/pause 不自动恢复；连续 5 个周期仅释放力矩并保留订阅，新帧恢复。
+    # info 的 obs_age_ms 记录实测帧龄(max/p99)，供真机复核后收紧。
+    watchdog_ms: 1000
+    max_obs_age_ms: 500
+    # 未来时间戳容忍：同主机同钟，正常应>=0；仅容纳调度抖动。超前超过此值即拒。
+    future_tolerance_ms: 50
+    # 手部关键点平均可见度门槛；相机远/背光时可降到 0.3 左右。
+    # 绑定手暂不可见不阻止确认上电；但只有可见手帧才发位置。无首帧时
+    # watchdog_ms 后自动松手（力矩最多保持约 1~1.5s）。
+    min_hand_visibility: 0.5
+    # 同一只手的标定只有一份：引用上面 hand 卡的锚点，recalibrate 时改一处。
+    right_open_pose: *right_open_pose
+    right_fist_pose: *right_fist_pose
+    left_open_pose: *left_open_pose
+    left_fist_pose: *left_fist_pose

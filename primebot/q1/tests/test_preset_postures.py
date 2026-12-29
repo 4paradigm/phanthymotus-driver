@@ -5,13 +5,21 @@ import time
 import unittest
 from glob import has_magic
 from pathlib import Path
+from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from preset_postures import (BASIC_POSTURES, BODY, MOTIONS, PRESETS, MotionAction,
                              PresetController, PresetPosturesCard)
-from preset_robot import (RobotTransport, upright_quaternion, select_posture, reconcile_action,
+from preset_robot import (RobotTransport, select_posture, reconcile_action,
                           FULL_IMU, TORSO_ORIENTATION, MC_STATE)
+
+
+def imu(w=1, x=0, y=0, z=0, covariance=0):
+    return NS(orientation=NS(w=w, x=x, y=y, z=z), orientation_covariance=[covariance])
+
+
+UPRIGHT_TORSO = NS(pose=NS(pose=NS(orientation=imu().orientation)))
 
 
 class FakeLink:
@@ -279,12 +287,12 @@ class PresetTests(unittest.TestCase):
         self.assertIn("数据缺失", result["message"])
 
     def test_high_level_pose_fallback_and_freshness(self):
-        self.assertEqual(select_posture({TORSO_ORIENTATION: (10, True)}, 10.1)["upright"], True)
-        self.assertIsNone(select_posture({TORSO_ORIENTATION: (9, True)}, 10)["upright"])
-        self.assertIsNone(select_posture({TORSO_ORIENTATION: (11, True)}, 10)["upright"])
-        samples = {FULL_IMU: (10, None), TORSO_ORIENTATION: (10, True)}
+        self.assertTrue(select_posture({TORSO_ORIENTATION: (10, UPRIGHT_TORSO)}, 10.1)["upright"])
+        self.assertIsNone(select_posture({TORSO_ORIENTATION: (9, UPRIGHT_TORSO)}, 10)["upright"])
+        self.assertIsNone(select_posture({TORSO_ORIENTATION: (11, UPRIGHT_TORSO)}, 10)["upright"])
+        samples = {FULL_IMU: (10, imu(covariance=-1)), TORSO_ORIENTATION: (10, UPRIGHT_TORSO)}
         self.assertEqual(select_posture(samples, 10)["source"], TORSO_ORIENTATION)
-        samples[FULL_IMU] = (10, False)
+        samples[FULL_IMU] = (10, imu(w=0, x=1))
         self.assertFalse(select_posture(samples, 10)["upright"])
 
     def test_rpc_default_flag_requires_fresh_matching_native_state(self):
@@ -451,7 +459,7 @@ class PresetTests(unittest.TestCase):
             result = PresetController(robot).execute("wave")
         self.assertEqual(result["state"], "rejected")
         self.assertEqual(robot.calls, [])
-        self.assertAlmostEqual(select_posture({TORSO_ORIENTATION: (9.5006, True)}, 10)["age_s"], .4994)
+        self.assertAlmostEqual(select_posture({TORSO_ORIENTATION: (9.5006, UPRIGHT_TORSO)}, 10)["age_s"], .4994)
 
     def test_only_readonly_rpc_timeout_is_retried(self):
         from types import SimpleNamespace as NS
@@ -589,13 +597,10 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(robot.calls, [])
 
     def test_quaternion_validation(self):
-        from types import SimpleNamespace as NS
-        def imu(w, x, y, z, covariance=0):
-            return NS(orientation=NS(w=w, x=x, y=y, z=z), orientation_covariance=[covariance])
-        self.assertTrue(upright_quaternion(imu(2, 0, 0, 0)))
-        for sample in (imu(0, 0, 0, 0), imu(1, 0, 0, 0, -1),
-                       imu(1, 1, 0, 0), imu(float("nan"), 0, 0, 0)):
-            self.assertFalse(upright_quaternion(sample))
+        self.assertIs(select_posture({FULL_IMU: (10, imu(w=2))}, 10)["upright"], True)
+        self.assertIs(select_posture({FULL_IMU: (10, imu(x=1))}, 10)["upright"], False)
+        for sample in (imu(w=0), imu(covariance=-1), imu(w=float("nan"))):
+            self.assertIsNone(select_posture({FULL_IMU: (10, sample)}, 10)["upright"])
 
 
 if __name__ == "__main__":

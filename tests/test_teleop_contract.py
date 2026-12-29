@@ -197,3 +197,51 @@ def test_extension_keeps_finite_json_object_contract(extension):
     frame['extensions'] = extension
     with pytest.raises(ValueError):
         validate_input(frame, **OPTIONS)
+
+
+def _controls_frame(*, left_grip=0.0, right_grip=0.0, pressed=()):
+    def side(name, grip, keys):
+        return {"grip": grip, "controls": {"buttons": {
+            key: {"available": True, "pressed": (name, key) in pressed} for key in keys}}}
+    return {"left": side("left", left_grip, ("x", "y")), "right": side("right", right_grip, ("a", "b"))}
+
+
+def test_operator_controls_counts_a_combo_only_with_both_grips_released():
+    from common.teleop_contract import operator_controls
+
+    assert operator_controls(_controls_frame(left_grip=1, right_grip=1)) == (True, None)
+    assert operator_controls(_controls_frame(pressed={("left", "x"), ("right", "a")})) == (False, "confirm")
+    assert operator_controls(_controls_frame(pressed={("left", "y"), ("right", "b")})) == (False, "reset")
+    assert operator_controls(_controls_frame(left_grip=1, pressed={("left", "x"), ("right", "a")})) == (False, "conflict")
+    both = {("left", "x"), ("right", "a"), ("left", "y"), ("right", "b")}
+    assert operator_controls(_controls_frame(pressed=both)) == (False, "conflict")
+
+
+def test_button_pressed_needs_an_available_button():
+    from common.teleop_contract import button_pressed
+
+    frame = _controls_frame(pressed={("left", "x")})
+    frame["left"]["controls"]["buttons"]["x"]["available"] = False
+    assert not button_pressed(frame, "left", "x")
+    assert not button_pressed({"left": {}}, "left", "x")
+
+
+def test_positive_finite_bounds_and_overflow():
+    import pytest
+    from common.teleop_contract import positive_finite
+
+    assert positive_finite(0.5, "scale") == 0.5
+    assert positive_finite(0.0, "scale", inclusive_lower=True) == 0.0
+    for bad in (0.0, -1, 2e6, float("nan"), True, "1", 10 ** 400):
+        with pytest.raises(ValueError, match="invalid_scale"):
+            positive_finite(bad, "scale")
+
+
+def test_unique_json_pairs_rejects_duplicate_keys():
+    import json
+    import pytest
+    from common.teleop_contract import unique_json_pairs
+
+    assert json.loads('{"a": 1}', object_pairs_hook=unique_json_pairs) == {"a": 1}
+    with pytest.raises(ValueError, match="duplicate_field"):
+        json.loads('{"a": 1, "a": 2}', object_pairs_hook=unique_json_pairs)

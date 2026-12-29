@@ -4,6 +4,37 @@ ros_namespace: primebot_q1
 ros:
   robot_domain_id: 0
   core_domain_id: 42
+light:
+  # The firmware uses the chest strip for its own low-battery indication at 25%
+  # and 15%. Writes are refused at or below this percentage so the card cannot
+  # paint over that warning; lower it to 15 to only respect the second stage.
+  low_battery_percent: 25
 mic:
   pulse_server: ""
   source: alsa_input.platform-aw89403_sound.pro-input-0
+speaker:
+  live_topics: [/remote_control/mic]  # External live inputs. The onboard mic is included automatically.
+  pulse_server: ""
+  pulse_sink: ""
+  host: ""
+  port: 6001
+  timeout_s: 2
+vision_capture:
+  rtsp_url: "rtsp://127.0.0.1:2554/live_head_monocular_centra"
+camera_rgb:
+  relay_port: 15848
+  isp_fps: 15
+  isp_jpeg_quality: 80
+  max_width: 640
+  autostart: true
+teleop_control:
+  mode: shadow
+  position_scale: 0.5
+  # Estimated commissioning limits. Verify speed and blend on the target firmware.
+  max_joint_speed_rad_s: 1.0
+  entry_blend_sec: 0.4
+  # Scheduler targets, measured throughput depends on IK and vendor IPC.
+  rate_hz: 50.0
+  feedback_hz: 30.0
+  # Estimated SDK input-source lease, independent of the 300 ms PICO frame limit.
+  source_timeout_ms: 500
