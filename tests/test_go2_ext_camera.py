@@ -576,6 +576,14 @@ class CameraInfoTests(unittest.TestCase):
         self.assertIn('in progress', pending['camera_info_error'])
         self.assertIsNone(pending['camera_info'][0]['K'])
 
+    def test_probe_import_failure_does_not_wedge_probing_latch(self):
+        with mock.patch.dict(sys.modules, {'realsense': None}):
+            result = self.plugin.dispatch('config', {'instance_id': 'card-a', 'device_path': '/dev/video4',
+                                                     'channel': 'rgb'})
+        self.assertEqual(self.plugin._probing, {})
+        self.assertIsNone(result['camera_info'][0]['K'])
+        self.assertIn('intrinsics unavailable', result['camera_info_error'])
+
     def test_camera_plugged_in_after_start_is_probed_on_its_first_start(self):
         # Nothing at driver start; the RealSense appears before the first start.
         ext._enumerate_ext_cameras.side_effect = itertools.chain([[]], itertools.repeat(self.devices))

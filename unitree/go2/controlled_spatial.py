@@ -494,6 +494,12 @@ class ControlledSpatialPlugin:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            if self._nav_active:
+                code, _ = self._client.PauseNav()
+                if code != 0:
+                    return {"state": "error", "ret": code,
+                            "message": f"PauseNav returned {code}; chassis still claimed by controlled_spatial"}
+                self._nav_active = False
             return {"state": "idle"}
         if action == "info":
             return {"state": "running"}

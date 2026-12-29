@@ -1745,6 +1745,42 @@ def test_every_obstacles_avoid_dispatch_action_is_classified():
     assert cls._MOTION_ACTIONS.isdisjoint(non_motion)
 
 
+def test_card_stop_releases_ownership_only_when_chassis_stop_succeeds():
+    # Idle stop sends no stop RPC (preserves locked standing).
+    proxy = FakeProxy()
+    loco = _device_loco()({}, "go2", None, proxy)
+    assert loco.dispatch("stop", {}) == {"state": "idle"}
+    assert proxy.stops == 0
+
+    # Active raw loco.move: failed stop stays latched (fail-closed), confirmed stop releases.
+    loco.dispatch("move", {"vx": 0.2})
+    assert loco.is_moving() is True
+    proxy.stop_ret = 3104
+    assert loco.dispatch("stop", {})["state"] == "error"
+    assert loco.is_moving() is True
+    proxy.stop_ret = 0
+    assert loco.dispatch("stop", {}) == {"state": "idle"}
+    assert loco.is_moving() is False
+
+    # Same for obstacles_avoid: idle stop sends no OA_Move; latched move stops & releases on ret=0.
+    oa_calls = []
+    oa_ret = [0]
+    oa_proxy = _oa_proxy()
+    oa_proxy.OA_Move = lambda vx, vy, vyaw: oa_calls.append((vx, vy, vyaw)) or oa_ret[0]
+    oa = _device_obstacles_avoid()({}, "go2", None, oa_proxy)
+    assert oa.dispatch("stop", {}) == {"state": "idle"}
+    assert oa_calls == []
+    oa.dispatch("move_to_absolute", {"vx": 1.0, "vy": 0.0, "vyaw": 0.0})
+    assert oa.is_moving() is True
+    oa_ret[0] = 3104
+    assert oa.dispatch("stop", {})["state"] == "error"
+    assert oa.is_moving() is True
+    oa_ret[0] = 0
+    assert oa.dispatch("stop", {}) == {"state": "idle"}
+    assert oa.is_moving() is False
+    assert oa_calls[-1] == (0.0, 0.0, 0.0)
+
+
 def test_go2_bundle_registers_all_chassis_owners_with_loco_servo():
     source = (Path(__file__).resolve().parents[1] / "unitree" / "go2" / "main.py").read_text(encoding="utf-8")
     tree = ast.parse(source)

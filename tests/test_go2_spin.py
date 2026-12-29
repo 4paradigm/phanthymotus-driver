@@ -172,13 +172,21 @@ def test_spin_logs_type_changes_and_every_hundredth_error():
     errors[5] = InvalidHandle("gone again")
     with patch("builtins.print") as log:
         run_spins(errors[:50] + [None] + errors[50:], Mock())
-    expected = (1, 2, 6, 7, 100, 200)
+    # Success resets the error counter and type latch, so the second burst restarts at #1.
+    expected = (
+        (1, errors[0]),
+        (2, errors[1]),
+        (6, errors[5]),
+        (7, errors[6]),
+        (1, errors[50]),
+        (100, errors[149]),
+        (200, errors[249]),
+    )
     assert log.call_count == len(expected)
-    for entry, count in zip(log.call_args_list, expected):
+    for entry, (count, exc) in zip(log.call_args_list, expected):
         message = entry.args[0]
         assert message.startswith(f"[bundle] spin_once error #{count}:")
         assert "Traceback (most recent call last)" in message
-        exc = errors[count - 1]
         assert message.rstrip().endswith(f"{type(exc).__name__}: {exc}")
         assert entry.kwargs["flush"] is True
 

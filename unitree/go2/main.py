@@ -413,7 +413,9 @@ def _spin_forever(executor, ok, recoverable, on_fault, sleep=time.sleep, monoton
                     print(f"[bundle] on_fault failed:\n{traceback.format_exc()}", end="", flush=True)
             sleep(0.05)
         else:
+            errors = 0
             first_error_at = None
+            last_logged_type = None
 
 
 def main():

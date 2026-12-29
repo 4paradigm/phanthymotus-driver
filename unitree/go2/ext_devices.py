@@ -899,9 +899,9 @@ class ExtCameraPlugin:
         if waiter is not None:
             waiter.wait(timeout=self._PROBE_WAIT_S)
             return
-        from realsense import read_intrinsics
         try:
             try:
+                from realsense import read_intrinsics
                 result = read_intrinsics(usb_path)
             except Exception as exc:  # Declared as unknown; never blocks streaming.
                 result = f'RealSense intrinsics unavailable: {exc}'

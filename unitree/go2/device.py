@@ -835,6 +835,13 @@ class LocoPlugin:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            with self._continuous_move_lock:
+                active = self._continuous_move_stop is not None or self._latched_moving
+            if active:
+                ret = self._stop_move()
+                if ret != 0:
+                    return {"state": "error", "ret": ret,
+                            "message": f"StopMove returned {ret}; chassis still claimed by loco"}
             return {"state": "idle"}
         if self._servo is None or action not in self._MOTION_ACTIONS:
             return self._dispatch(action, args)
@@ -1096,12 +1103,19 @@ class ObstaclesAvoidPlugin:
         pass
 
     def stop(self) -> None:
-        pass
+        if self._latched_moving and self._proxy.OA_Move(0.0, 0.0, 0.0) == 0:
+            self._latched_moving = False
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            if self._latched_moving:
+                ret = self._proxy.OA_Move(0.0, 0.0, 0.0)
+                if ret != 0:
+                    return {"state": "error", "ret": ret,
+                            "message": f"OA_Move(0, 0, 0) returned {ret}; chassis still claimed by obstacles_avoid"}
+                self._latched_moving = False
             return {"state": "idle"}
         if self._servo is None or action not in self._MOTION_ACTIONS:
             return self._dispatch(action, args)

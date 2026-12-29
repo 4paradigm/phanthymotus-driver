@@ -301,10 +301,7 @@ class LocoServoPlugin:
             return {"ok": False, "code": "INVALID_ARGUMENT", "message": str(exc)}
 
     def _other_chassis_owner(self):
-        owners = list(self._chassis_owners)
-        if self.motion is not None and not any(owner is self.motion for _, owner in owners):
-            owners.insert(0, ("loco", self.motion))
-        for name, owner in owners:
+        for name, owner in self._chassis_owners:
             if owner.is_moving():
                 return f"{name} 正在控制底盘，请先停止"
         return None
