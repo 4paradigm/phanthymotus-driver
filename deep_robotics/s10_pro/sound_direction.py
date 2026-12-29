@@ -1,8 +1,8 @@
 """Calibrated S10 array DOA. Adapted from noetix/bumi/sound_direction.py.
 
-No geometry assumptions. A signature contains delays relative to the first
-selected microphone, in samples. Both calibration and live capture use the
-same channel selection and GCC-PHAT implementation.
+A signature contains delays relative to the first selected microphone, in
+samples. The optional sector mode tests measured directions independently
+when a two-axis fit does not describe the device.
 """
 
 import math
@@ -17,6 +17,7 @@ WINDOW = 2 * FRAME
 MAX_LAG = 24  # +/- 1.5 ms, as on Bumi
 MAX_CLOSURE_ERROR = 0.5  # samples, across the three edges of a microphone triangle
 CONVENTION = "robot_front_0_left_positive_ccw"
+SECTOR_ANGLES = {"front": 0, "left": 90, "back": 180, "right": -90}
 _HANN = np.hanning(WINDOW)[:, None]
 _FREQ = np.fft.rfftfreq(2 * WINDOW, 1 / RATE)
 _BAND = (_FREQ >= 300) & (_FREQ <= 5500)
@@ -33,12 +34,29 @@ def channel_indices(mapping, channels):
     return [ch - 1 for ch in mapping]
 
 
-def validate_calibration(data, device, channels):
+def _validate_capture(data, device, channels):
     if not (isinstance(data, dict) and data.get("device") == device
             and isinstance(device, str) and device.startswith("hw:")
             and data.get("channels") == channels and data.get("sample_rate") == RATE):
         raise ValueError("Calibration does not match capture device, channels or rate")
-    indices = channel_indices(data.get("mic_channels"), channels)
+    return channel_indices(data.get("mic_channels"), channels)
+
+
+def validate_sector_calibration(data, device, channels):
+    indices = _validate_capture(data, device, channels)
+    if data.get("mode") != "four_sectors" or len(indices) != 3:
+        raise ValueError("Four-sector mode requires three calibrated inputs")
+    if __package__:
+        from .sound_direction_sectors import SectorDetector
+    else:
+        from sound_direction_sectors import SectorDetector
+    return indices, SectorDetector(data.get("templates"))
+
+
+def validate_calibration(data, device, channels):
+    indices = _validate_capture(data, device, channels)
+    if data.get("mode", "continuous") != "continuous":
+        raise ValueError("Expected a continuous calibration")
     for axis in ("front", "right"):
         values = data.get(axis)
         if not (isinstance(values, list) and len(values) == len(indices) - 1
@@ -204,12 +222,18 @@ class Estimator:
     """Consume consecutive mono-sized *interleaved* frames without reusing a gap."""
 
     def __init__(self, calibration, device, channels, noisy=False):
-        self.indices, self.basis = validate_calibration(calibration, device, channels)
+        self.sectors = None
+        if isinstance(calibration, dict) and calibration.get("mode") == "four_sectors":
+            self.indices, self.sectors = validate_sector_calibration(calibration, device, channels)
+        else:
+            self.indices, self.basis = validate_calibration(calibration, device, channels)
         self.channels = channels
         self.noisy = noisy
         self.reset()
 
     def reset(self):
+        if self.sectors is not None:
+            self.sectors.reset()
         self.gate = ActivityGate(self.noisy)
         self.first = None
         self.next_us = None
@@ -232,6 +256,17 @@ class Estimator:
             return {"state": "stale"} if gap else None
         samples = np.vstack((self.first, head))
         self.first = None
+        if self.sectors is not None:
+            decision = self.sectors.push(samples)
+            if decision is None:
+                return {"state": "no_event"}
+            label, blocks = decision
+            return {"state": "fresh", "trigger": "sound_activity",
+                    "angle_deg": SECTOR_ANGLES[label], "angle_convention": CONVENTION,
+                    "direction_mode": "four_sectors", "sector": label,
+                    "timestamp_ms": now_us // 1000,
+                    "audio_window_start_us": self.next_us - blocks * 2 * FRAME_US,
+                    "audio_window_end_us": self.next_us}
         angle = None
         active = self.gate.accepts(samples)
         if len(self.indices) == 3:

@@ -153,6 +153,11 @@ class S10SoundDirectionPlugin:
             state = "running" if running else "idle"
             if observation["state"] in ("unavailable", "stale"):
                 state = "unavailable"
+            axes = []
+            if self._estimator is not None:
+                axes = ["front", "right"]
+                if self._estimator.sectors is not None:
+                    axes.extend(["back", "left"])
             return {"state": state, "sound_direction": observation,
-                    "calibrated_directions": ["front", "right"] if self._estimator else [],
+                    "calibrated_directions": axes,
                     "topic_out": self.get_tool()["topic_out"]}

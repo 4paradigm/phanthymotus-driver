@@ -1,6 +1,6 @@
 """Offline S10 calibration from four labelled native PCM16 recordings.
 
-Record at least 0.5 s of background, then a single source speaking for
+Record one second of background, then a single source speaking for
 several seconds. Keep the unit still. No device access or deployment.
 """
 
@@ -23,6 +23,7 @@ if __name__ == "__main__":
         estimate_signature,
         pool_signatures,
         validate_calibration,
+        validate_sector_calibration,
     )
 else:
     from ..sound_direction import (
@@ -34,6 +35,7 @@ else:
         estimate_signature,
         pool_signatures,
         validate_calibration,
+        validate_sector_calibration,
     )
 
 AXES = {"front": 0, "right": -90, "back": 180, "left": 90}
@@ -79,7 +81,9 @@ def signatures(path, mapping):
     return channels, np.array(accepted)
 
 
-def calibrate(paths, device, mapping):
+def calibrate(paths, device, mapping, *, four_sectors=False):
+    if four_sectors and len(mapping) != 3:
+        raise ValueError("Four-sector calibration requires three selected microphones")
     measurements = {}
     channels = None
     for name in AXES:
@@ -89,6 +93,33 @@ def calibrate(paths, device, mapping):
         channels = count
         measurements[name] = delays
     data = {"device": device, "channels": channels, "sample_rate": RATE, "mic_channels": mapping}
+    if four_sectors:
+        data.update(mode="four_sectors", templates={})
+        for name, delays in measurements.items():
+            center = np.median(delays, axis=0)
+            # Check repeatability on all pairs, including the derived edge.
+            errors = delays - center
+            edges = np.column_stack((errors, errors[:, 1] - errors[:, 0]))
+            if np.mean(np.abs(edges).max(axis=1) <= .5) < .75:
+                raise ValueError(f"{name}: inconsistent sector measurements")
+            data["templates"][name] = center.tolist()
+        indices, detector = validate_sector_calibration(data, device, channels)
+        # GCC also finds inverted peaks. Replay the actual classifier so a
+        # polarity mismatch or an unusable floor cannot silently calibrate.
+        for name in AXES:
+            detector.reset()
+            with wave.open(str(paths[name]), "rb") as wav:
+                if (wav.getsampwidth(), wav.getnchannels(), wav.getframerate()) != (2, channels, RATE):
+                    raise ValueError(f"{name}: recording format changed")
+                labels = set()
+                for _ in range(wav.getnframes() // WINDOW):
+                    block = np.frombuffer(wav.readframes(WINDOW), dtype="<i2").reshape(WINDOW, channels)
+                    decision = detector.push(block[:, indices])
+                    if decision is not None:
+                        labels.add(decision[0])
+            if labels != {name}:
+                raise ValueError(f"{name}: sector classifier did not confirm the expected direction")
+        return data
     for name in ("front", "right"):
         data[name] = np.median(measurements[name], axis=0).tolist()
     _, basis = validate_calibration(data, device, channels)
@@ -110,9 +141,11 @@ def main():
     parser.add_argument("--mic-channels", type=int, nargs="+", required=True,
                         help="Three or four verified microphone numbers, one-based, in fixed order")
     parser.add_argument("--output", type=Path, required=True, help="New local JSON path")
+    parser.add_argument("--four-sectors", action="store_true",
+                        help="Fit four measured sector centers for three selected microphones")
     args = parser.parse_args()
     try:
-        result = calibrate(vars(args), args.device, args.mic_channels)
+        result = calibrate(vars(args), args.device, args.mic_channels, four_sectors=args.four_sectors)
         with args.output.open("x", encoding="utf-8") as out:
             print(json.dumps(result, indent=2, allow_nan=False), file=out)
     except (ValueError, EOFError, OSError, wave.Error) as exc:

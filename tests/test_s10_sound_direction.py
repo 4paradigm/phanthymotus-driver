@@ -424,7 +424,9 @@ def test_queue_full_does_not_block_mono_or_merge_partial_frames(audio):
 def test_marketplace_and_image_contain_card():
     manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
     assert {"name": "sound_direction", "type": "sensor"} in manifest["cards"]
-    assert "sound_direction.py direction_card.py" in (DRIVER / "Dockerfile").read_text()
+    image = (DRIVER / "Dockerfile").read_text()
+    assert all(name in image for name in ("sound_direction.py", "direction_card.py",
+                                          "sound_direction_sectors.py"))
     settings = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
     assert settings["audio"]["capture_channels"] == 2
     assert settings["sound_direction"]["calibration_path"].endswith("sound_direction_calibration.json")

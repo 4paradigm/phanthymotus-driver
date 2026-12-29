@@ -73,7 +73,7 @@ python3 tools/probe_sound_direction.py --record front.wav --device hw:CARD=Speak
 python3 tools/probe_sound_direction.py --analyze front.wav
 ```
 
-Use an initial 0.5–1 s of background, followed by one speaker at a fixed
+Use an initial 1 s of background, followed by one speaker at a fixed
 distance. Repeat at right, back and left with separate WAV files. Compare
 levels, copies and delay changes across directions. Rule out reference and
 processed channels. Select three or four distinct synchronous microphones
@@ -96,8 +96,29 @@ three peak polarities must be consistent. A negative peak alone does not
 identify a microphone or a direction. The offline analyzer reports the
 number of such peaks in `negative_peak_windows`.
 
+For a three-mic array with repeatable but asymmetric delays, append
+`--four-sectors` to the calibration command with three verified channel
+numbers. This opt-in mode fits four independent delay templates and replays
+the classifier on each recording. It rejects indistinguishable templates,
+inconsistent measurements and missing or conflicting replay events. Test
+the result on independent speech and silence before enabling it on the unit.
+For both calibration and verification, use a full phrase and leave about a
+second of quiet at the end. A very short sound may produce no decision.
+
+With `mode: four_sectors` in the calibration JSON, each fresh packet adds
+`direction_mode: four_sectors` and a `sector` of `front`, `left`, `back` or
+`right`. The numeric `angle_deg` is the sector center (0, 90, 180 or -90).
+Oblique sources can be rejected or mapped to a center. This mode learns
+768 ms of background at startup and after gaps. It weights phase evidence
+in rising frequency bands and checks all three pairs against the measured
+templates and the common-mode alternative. Confirmation requires two
+non-overlapping 384 ms votes for the same sector. The reported audio
+window covers both votes and any intervening gap, up to 1536 ms.
+The continuous estimator and its sensitivity setting remain the default
+for two-axis calibration files.
+
 The offline tools require NumPy for analysis and calibration. The calibration
-tool fits front/right delay signatures, then checks all four labels including
+tool by default fits front/right delay signatures, then checks all four labels including
 the opposite directions. Use independent takes for acceptance. After approval,
 place the resulting JSON at the configured `sound_direction.calibration_path`
 (default `/opt/phanthy-motus/data/s10_pro/sound_direction_calibration.json`).
@@ -115,7 +136,7 @@ the original setup before accepting a change. Playback is unchanged.
 
 The mic owns one 16 kHz S16_LE stream. It forwards 512-sample mono frames
 and offers interleaved frames to a bounded queue without waiting for analysis.
-The direction worker adapts Bumi's activity gate, GCC-PHAT and calibrated
+In continuous mode the worker adapts Bumi's activity gate, GCC-PHAT and calibrated
 least-squares projection to selected channels. Two agreeing 64 ms blocks
 are circularly averaged. In normal mode with three mics, the gate also
 checks for a rise in at least four of nine frequency bands on two or more
