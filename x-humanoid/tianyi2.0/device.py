@@ -56,6 +56,7 @@ x-humanoid/tianyi2.0/device.py — 天轶2.0 Pro 设备插件。
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import math
@@ -5123,6 +5124,37 @@ class HandPlugin:
         self._left_calibrate = None
         self._right_calibrate = None
         self._srv_timeout = plugin_config.get("call_timeout", 3.0)
+        self._motion_lock = threading.Lock()
+        self._active_sides = {"left": 0, "right": 0}
+        self._stream_preempts = []
+
+    def register_stream_preempt(self, callback) -> None:
+        with self._motion_lock:
+            if callback not in self._stream_preempts:
+                self._stream_preempts.append(callback)
+
+    def motion_in_flight(self, side: str = "both") -> bool:
+        if side not in ("left", "right", "both"):
+            raise ValueError(f"invalid side: {side}")
+        sides = ("left", "right") if side == "both" else (side,)
+        with self._motion_lock:
+            return any(self._active_sides[s] > 0 for s in sides)
+
+    @contextlib.contextmanager
+    def _claim_motion(self, side: str, reason: str):
+        sides = ("left", "right") if side == "both" else (side,)
+        with self._motion_lock:
+            for s in sides:
+                self._active_sides[s] += 1
+            callbacks = list(self._stream_preempts)
+        try:
+            for cb in callbacks:
+                cb(side, reason)
+            yield
+        finally:
+            with self._motion_lock:
+                for s in sides:
+                    self._active_sides[s] = max(0, self._active_sides[s] - 1)
 
     def get_tool(self) -> dict:
         _GESTURE_ACTIONS = list(self._GESTURE_PRESETS.keys())
@@ -5210,7 +5242,8 @@ class HandPlugin:
             side = args.get("side", "both")
             if side not in ("left", "right", "both"):
                 return {"error": "side must be left, right, or both"}
-            result = self._send_angles(side, self._GESTURE_PRESETS[action])
+            with self._claim_motion(side, f"hand.{action}"):
+                result = self._send_angles(side, self._GESTURE_PRESETS[action])
             if "error" not in result:
                 result["mode"] = "gesture"
                 result["gesture"] = action
@@ -5230,7 +5263,8 @@ class HandPlugin:
                     angles.append(0)
                 else:
                     angles.append(max(0, min(100, int(v))))
-            result = self._send_angles(side, angles)
+            with self._claim_motion(side, "hand.set_fingers_raw"):
+                result = self._send_angles(side, angles)
             if "error" not in result:
                 result["mode"] = "set_fingers_raw"
                 result["angles"] = {k: a for k, a in zip(keys, angles)}
@@ -5241,8 +5275,9 @@ class HandPlugin:
             side = args.get("side", "both")
             if side not in ("left", "right", "both"):
                 return {"error": "side must be left, right, or both"}
-            clear_result = self._clear_error(side)
-            calib_result = self._calibrate(side)
+            with self._claim_motion(side, "hand.reset"):
+                clear_result = self._clear_error(side)
+                calib_result = self._calibrate(side)
             ok = clear_result.get("ok", False) and calib_result.get("ok", False)
             return {"ok": ok, "card": "hand", "action": "reset",
                     "clear_error": clear_result, "calibrate": calib_result}

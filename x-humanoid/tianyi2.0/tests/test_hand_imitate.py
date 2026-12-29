@@ -371,3 +371,131 @@ def test_replay_and_deadband_do_not_move_or_starve(rig):
     assert "error" in rig.call("config", mirror=False)
     assert "error" in rig.call("start", input_topic="/camera/pose")
     assert len(rig.active) == 1
+
+
+def test_hand_preempts_hand_imitate_and_blocks_while_in_flight(rig):
+    ros = SimpleNamespace(
+        ctx_core=rig.ros.ctx_core,
+        ctx_tianyi=rig.ros.ctx_tianyi,
+        executor_core=rig.ros.executor_core,
+        executor_tianyi=SimpleNamespace(add_node=lambda n: None, remove_node=lambda n: None),
+    )
+    hand = rig.device.HandPlugin({}, "test", ros)
+    hand.start()
+    imitate = rig.mod.TianyiHandImitatePlugin({}, "test", ros, hand_plugin=hand)
+    try:
+        assert imitate.dispatch("start", {"input_topic": "/camera/pose", "bound_side": "right"})["state"] == "armed"
+        assert not imitate.accept(rig.frame(person()))
+        assert imitate.dispatch("execute", {"confirm_motion": True})["state"] == "running"
+        assert imitate.accept(rig.frame(person(True)))
+
+        # Opposite hand must not disturb a right-only stream.
+        assert "error" not in hand.dispatch("open_palm", {"side": "left"})
+        assert imitate.dispatch("info", {})["state"] == "running"
+
+        # Explicit right-hand gesture pauses the right stream before publishing.
+        assert "error" not in hand.dispatch("open_palm", {"side": "right"})
+        info = imitate.dispatch("info", {})
+        assert info["state"] == "paused"
+        assert "preempted by hand.open_palm" in info["rejects"][-1]
+        assert not imitate.accept(rig.frame(person()))
+
+        # Resume, then verify set_fingers_raw preempts it too.
+        assert imitate.dispatch("resume", {"confirm_motion": True})["state"] == "running"
+        assert "error" not in hand.dispatch("set_fingers_raw", {"side": "both", "index": 50})
+        info = imitate.dispatch("info", {})
+        assert info["state"] == "paused"
+        assert "preempted by hand.set_fingers_raw" in info["rejects"][-1]
+
+        # During hand.reset, stream is paused first and resume fails closed until reset completes.
+        assert imitate.dispatch("resume", {"confirm_motion": True})["state"] == "running"
+        observed = {}
+
+        def fake_clear(side):
+            observed["state_during_reset"] = imitate.dispatch("info", {})["state"]
+            observed["in_flight"] = hand.motion_in_flight(side)
+            observed["resume_during_reset"] = imitate.dispatch("resume", {"confirm_motion": True})
+            return {"ok": True}
+
+        hand._clear_error = fake_clear
+        hand._calibrate = lambda side: {"ok": True}
+        reset_res = hand.dispatch("reset", {"side": "right"})
+        assert reset_res["ok"] is True
+        assert observed["state_during_reset"] == "paused"
+        assert observed["in_flight"] is True
+        assert observed["resume_during_reset"]["state"] == "error"
+        assert "hand motion in flight" in observed["resume_during_reset"]["error"]
+        assert not hand.motion_in_flight("right")
+        assert imitate.dispatch("resume", {"confirm_motion": True})["state"] == "running"
+    finally:
+        imitate.stop()
+        hand._pub_node.destroy_node()
+
+
+def test_servo_hand_and_hand_imitate_arbitration(rig, monkeypatch):
+    # Stub bodyctrl_msgs needed by servo._open without leaking outside rig.
+    rig.stub("bodyctrl_msgs", msg=rig.stub(
+        "bodyctrl_msgs.msg",
+        CmdSetMotorPosition=SimpleNamespace,
+        SetMotorPosition=SimpleNamespace,
+        MotorStatusMsg=SimpleNamespace,
+    ))
+    servo_mod = rig.load("_tianyi_imitate_servo", "servo.py")
+    tianyi_nodes = []
+    ros = SimpleNamespace(
+        ctx_core=rig.ros.ctx_core,
+        ctx_tianyi=rig.ros.ctx_tianyi,
+        executor_core=rig.ros.executor_core,
+        executor_tianyi=SimpleNamespace(add_node=tianyi_nodes.append, remove_node=tianyi_nodes.remove),
+    )
+
+    # servo._open creates both domain-0 and domain-42 publishers (JointState, CmdSetMotorPosition, String).
+    def any_publisher(self, cls, topic, qos):
+        rig.sent.setdefault(topic, [])
+        return SimpleNamespace(publish=rig.sent[topic].append)
+
+    monkeypatch.setattr(rig.Node, "create_publisher", any_publisher)
+
+    hand = rig.device.HandPlugin({}, "test", ros)
+    hand.start()
+    servo = servo_mod.TianyiServoPlugin({}, "test", ros, hand_plugin=hand)
+    imitate = rig.mod.TianyiHandImitatePlugin({}, "test", ros, hand_plugin=hand, servo_plugin=servo)
+    try:
+        assert imitate.dispatch("start", {"input_topic": "/camera/pose", "bound_side": "right"})["state"] == "armed"
+        assert not imitate.accept(rig.frame(person()))
+        assert imitate.dispatch("execute", {"confirm_motion": True})["state"] == "running"
+
+        # Starting servo preempts hand_imitate and blocks resume while streaming.
+        assert servo.dispatch("start", {"input_topic": "/vla/action"})["state"] == "running"
+        assert servo.is_streaming()
+        info = imitate.dispatch("info", {})
+        assert info["state"] == "paused"
+        assert "preempted by servo.start" in info["rejects"][-1]
+        blocked = imitate.dispatch("resume", {"confirm_motion": True})
+        assert blocked["state"] == "error" and "servo stream is active" in blocked["error"]
+
+        # Pausing servo lets hand_imitate resume; resuming servo preempts hand_imitate again.
+        assert servo.dispatch("pause", {})["state"] == "paused"
+        assert not servo.is_streaming()
+        assert imitate.dispatch("resume", {"confirm_motion": True})["state"] == "running"
+        assert servo.dispatch("resume", {})["state"] == "running"
+        info = imitate.dispatch("info", {})
+        assert info["state"] == "paused"
+        assert "preempted by servo.resume" in info["rejects"][-1]
+
+        # Explicit hand gesture preempts live servo stream too.
+        assert "error" not in hand.dispatch("open_palm", {"side": "right"})
+        assert not servo.is_streaming()
+        assert servo.dispatch("info", {})["state"] == "paused"
+        assert any("preempted by hand.open_palm" in r for r in servo.dispatch("info", {})["recent_rejects"])
+
+        # While hand motion is in flight, servo refuses resume.
+        with hand._claim_motion("right", "hand.reset"):
+            err = servo.dispatch("resume", {})
+            assert err["state"] == "error"
+    finally:
+        imitate.stop()
+        servo.stop()
+        tianyi_nodes.remove(hand._pub_node)
+        hand._pub_node.destroy_node()
+

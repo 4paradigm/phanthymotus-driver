@@ -162,9 +162,11 @@ class TianyiServoPlugin:
 
     PREFIX = "servo"
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, hand_plugin=None):
         self._ns = namespace
         self._ros2 = ros2
+        self._hand = hand_plugin
+        self._stream_preempts: list = []
         config = plugin_config or {}
         self._expected_hz = float(config.get("expected_hz", DEFAULT_EXPECTED_HZ))
         if not math.isfinite(self._expected_hz) or not 0 < self._expected_hz <= MAX_HZ:
@@ -200,6 +202,28 @@ class TianyiServoPlugin:
         self._running = False
         self._last_outcome = None
         self._rejects: list = []
+        if self._hand is not None:
+            self._hand.register_stream_preempt(self.preempt_from_hand)
+
+    def is_streaming(self) -> bool:
+        with self._lock:
+            return self._running and not self._paused
+
+    def register_stream_preempt(self, callback) -> None:
+        with self._lock:
+            if callback not in self._stream_preempts:
+                self._stream_preempts.append(callback)
+
+    def preempt_from_hand(self, side: str, reason: str) -> bool:
+        should_hold = False
+        with self._lock:
+            if self._running and not self._paused:
+                self._paused = True
+                should_hold = True
+        if should_hold:
+            self._hold()
+            self._record(Verdict.ABORTED.value, f"preempted by {reason} ({side})")
+        return should_hold
 
     # ── tool ─────────────────────────────────────────────────────────────────
 
@@ -310,6 +334,18 @@ class TianyiServoPlugin:
         if self._ros2 is None:
             return {"state": "error", "message": "没有 ROS 上下文，无法订阅"}
 
+        if self._hand is not None and self._hand.motion_in_flight("both"):
+            return {"state": "error",
+                    "message": "hand 正在执行显式动作，请等待完成后再启动 servo"}
+
+        with self._lock:
+            if self._running:
+                return {"state": "error",
+                        "message": f"已经在运行（{self._input_topic}）"}
+            preempts = list(self._stream_preempts)
+        for cb in preempts:
+            cb("both", "servo.start")
+
         sink = ControlSink(
             self._descriptor,
             self._apply,
@@ -348,6 +384,16 @@ class TianyiServoPlugin:
         would put it on whatever is underneath, which is a worse answer to
         "wait" than stillness.
         """
+        if not halted:
+            if self._hand is not None and self._hand.motion_in_flight("both"):
+                return {"state": "error",
+                        "message": "hand 正在执行显式动作，请等待完成后再恢复 servo"}
+            with self._lock:
+                if not self._running:
+                    return {"state": "idle", "message": "卡片未在运行"}
+                preempts = list(self._stream_preempts)
+            for cb in preempts:
+                cb("both", "servo.resume")
         with self._lock:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}

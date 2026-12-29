@@ -381,14 +381,33 @@ class _Stream:
 class TianyiHandImitatePlugin:
     PREFIX = "hand_imitate"
 
-    def __init__(self, plugin_config, namespace, ros2):
+    def __init__(self, plugin_config, namespace, ros2, hand_plugin=None, servo_plugin=None):
         config = plugin_config or {}
         self._cfg = Settings(**{f.name: config[f.name] for f in fields(Settings) if f.name in config})
         self._default = self._binding(config, ("right", True))
         self._ros = ros2
+        self._hand = hand_plugin
+        self._servo = servo_plugin
         self._lock = threading.RLock()
         self._bindings = {}
         self._streams = {}
+        if self._hand is not None:
+            self._hand.register_stream_preempt(self.preempt)
+        if self._servo is not None:
+            self._servo.register_stream_preempt(self.preempt)
+
+    def preempt(self, side, reason):
+        affected = tuple(OFFSETS) if side == "both" else (side,)
+        paused = 0
+        with self._lock:
+            for stream in self._streams.values():
+                if stream.state == "running" and any(s in affected for s in stream.sides):
+                    stream.state = "paused"
+                    for hand in stream.hands.values():
+                        hand.ema = None
+                    stream.rejects.append(f"preempted by {reason}")
+                    paused += 1
+        return paused
 
     @staticmethod
     def _binding(args, default):
@@ -512,6 +531,10 @@ class TianyiHandImitatePlugin:
                         raise ValueError("confirm_motion: true required")
                     if not stream.ready():
                         raise ValueError(stream.input_error or "stale observation")
+                    if self._hand is not None and self._hand.motion_in_flight(stream.side):
+                        raise ValueError("hand motion in flight")
+                    if self._servo is not None and self._servo.is_streaming():
+                        raise ValueError("servo stream is active")
                     stream.state = "running"
                 elif action != "info":
                     return None
