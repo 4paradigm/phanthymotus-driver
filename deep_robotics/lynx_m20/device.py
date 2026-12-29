@@ -1126,7 +1126,7 @@ class M20ProNavigationPlugin:
         return self.nodes.run_motion(self.nodes.native.request, 1003, 1, items)
 
 
-def _register_audio(plugins, nodes, namespace, config):
+def _register_audio(plugins, nodes, config):
     if not nodes.is_pro:
         return
     speaker = config.get("speaker")
@@ -1134,6 +1134,7 @@ def _register_audio(plugins, nodes, namespace, config):
     if not speaker:
         return
     from deep_robotics.lynx_m20.hikvision_audio import AudioSession, HikvisionTransport
+    from deep_robotics.lynx_m20.speaker import HikvisionSpeakerPlugin
 
     section = config.get("audio")
     audio = None
@@ -1141,10 +1142,8 @@ def _register_audio(plugins, nodes, namespace, config):
         settings = section.get("hikvision")
         if isinstance(settings, dict):
             audio = AudioSession(HikvisionTransport(settings))
-    if speaker:
-        from deep_robotics.lynx_m20.speaker import HikvisionSpeakerPlugin
 
-        plugins.append(HikvisionSpeakerPlugin(nodes, speaker, audio))
+    plugins.append(HikvisionSpeakerPlugin(nodes, speaker, audio))
 
 
 def build_plugins(config, namespace, ros2):
@@ -1179,10 +1178,13 @@ def build_plugins(config, namespace, ros2):
             battery.prepare_publisher()
             plugins.append(battery)
         try:
-            _register_audio(plugins, nodes, namespace, config)
-        except ImportError as exc:
+            _register_audio(plugins, nodes, config)
+        except Exception as exc:
+            # Malformed settings register an error card above. Isolate unexpected
+            # plugin failures here so they cannot prevent the shared DDS startup.
+            module = exc.name if isinstance(exc, ImportError) else "audio"
             logging.getLogger(__name__).warning(
-                "Skipping optional audio during registration (%s)", type(exc).__name__
+                "Skipping optional audio during registration (%s in %s)", type(exc).__name__, module
             )
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)

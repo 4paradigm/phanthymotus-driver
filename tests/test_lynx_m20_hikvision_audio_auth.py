@@ -1,4 +1,3 @@
-import sys
 import io
 import json
 import unittest
@@ -6,7 +5,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics" / "lynx_m20"
-sys.path.insert(0, str(DRIVER))
 
 from deep_robotics.lynx_m20.hikvision_audio import credentials_from_config, tls_settings
 

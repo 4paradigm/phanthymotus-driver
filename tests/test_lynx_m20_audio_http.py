@@ -2,9 +2,7 @@
 from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 import struct
-import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -13,7 +11,6 @@ from urllib.request import parse_http_list, parse_keqv_list
 import requests
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"))
 from deep_robotics.lynx_m20.hikvision_audio import AudioSession, HikvisionTransport, CHANNEL, pcm_to_ulaw
 
 ORIGINAL = (b"<TwoWayAudioChannel><enabled>false</enabled>"
@@ -126,8 +123,7 @@ def device_server():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
-    transport = Transport({"exclusive": True, "scheme": "http", "allow_http": True,
-                           "host": "127.0.0.1"})
+    transport = Transport({"exclusive": True, "host": "127.0.0.1"})
     try:
         yield state, AudioSession(transport)
     finally:

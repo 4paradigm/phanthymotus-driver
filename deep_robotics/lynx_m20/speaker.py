@@ -11,8 +11,10 @@ EOF = bytes.fromhex("0100ffff0100ffff")
 
 
 class HikvisionSpeakerPlugin(AudioActions):
+    PREFIX = "speaker"
+
     def __init__(self, nodes, cfg, audio):
-        super().__init__("speaker", cfg, audio)
+        super().__init__(cfg, audio)
         self.nodes = nodes
         self.subscription = self.topic = None
         self.dropped = self._generation = self._bridge_drop_start = 0
@@ -35,7 +37,7 @@ class HikvisionSpeakerPlugin(AudioActions):
             {"const": name, "title": "Status" if name == "info" else name.replace("_", " ").title()}
             for name in schema["properties"]["action"]["enum"]
         ]
-        return tool("speaker", "actuator", "Plays connected audio with software volume control.",
+        return tool(self.PREFIX, "actuator", "Plays connected audio with software volume control.",
                     schema, topic_in=[{"format": FORMAT, "message_type": MESSAGE_TYPE}])
 
     def _bridge_fault(self):
@@ -52,11 +54,11 @@ class HikvisionSpeakerPlugin(AudioActions):
     def dispatch(self, action, args):
         if self.config_error:
             return {"state": "error", "error": self.config_error}
+        if action in ("get_volume", "set_volume") and self.cfg.get("enabled") is not True:
+            return {"state": "error", "error": "speaker is disabled"}
         if action == "get_volume":
             return {"volume": self.audio.get_volume()}
         if action == "set_volume":
-            if self.cfg.get("enabled") is not True:
-                return {"state": "error", "error": "speaker is disabled"}
             try:
                 return {"state": "set", "volume": self.audio.set_volume(args.get("volume"))}
             except ValueError as exc:
@@ -110,11 +112,17 @@ class HikvisionSpeakerPlugin(AudioActions):
             if data == EOF:
                 return
             self.audio.offer(data)
+
+        def failed():
+            with self.lock:
+                if generation == self._generation:
+                    self._unsubscribe()
+
         try:
             from audio_msgs.msg import AudioChunk
             # Make the bounded playback queue available before DDS can deliver
             # the upstream's initial TTS burst inside subscription setup.
-            state = self.audio.start("tx", cancelled=cancelled)["state"]
+            state = self.audio.start("tx", cancelled=cancelled, on_failure=failed)["state"]
             if state not in ("starting", "running", "reconnecting") or (cancelled and cancelled.is_set()):
                 return self.stop(cancel_pending=False)
             self.subscription = self.nodes.core.create_subscription(AudioChunk, topic, receive, 10)
@@ -134,17 +142,20 @@ class HikvisionSpeakerPlugin(AudioActions):
         with self.lock:
             self._generation += 1
             result = self.audio.stop("tx")
-            subscription_error = None
-            if self.subscription is not None:
-                try:
-                    if self.nodes.core.destroy_subscription(self.subscription) is False:
-                        raise RuntimeError("subscription release not confirmed")
-                except Exception:
-                    subscription_error = "core_subscription_cleanup_unconfirmed"
-                finally:
-                    self.subscription = None
-            self.topic = None
-            if subscription_error:
-                self.error = subscription_error
+            if not self._unsubscribe():
                 return {**self._info(), "state": "error"}
             return {**self._info(), "state": result["state"], "last_error": result.get("last_error") or self.error}
+
+    def _unsubscribe(self):
+        self.topic = None
+        if self.subscription is None:
+            return True
+        try:
+            if self.nodes.core.destroy_subscription(self.subscription) is False:
+                raise RuntimeError("subscription release not confirmed")
+            return True
+        except Exception:
+            self.error = "core_subscription_cleanup_unconfirmed"
+            return False
+        finally:
+            self.subscription = None

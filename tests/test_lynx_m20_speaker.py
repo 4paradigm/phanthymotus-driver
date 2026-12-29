@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from common.vendor_runtime import DriverBundle, jsonable, marked_strings
 from deep_robotics.lynx_m20 import audio_common
-from deep_robotics.lynx_m20.audio_common import FORMAT, FRAME_BYTES, MESSAGE_TYPE
+from deep_robotics.lynx_m20.audio_common import FORMAT, MESSAGE_TYPE
 from deep_robotics.lynx_m20.speaker import HikvisionSpeakerPlugin
 
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
@@ -41,7 +41,30 @@ class Tests(unittest.TestCase):
             notify.assert_called_once()
             self.assertEqual((result["action_id"], "completed"), notify.call_args.args[:2])
 
+    def test_stream_failure_releases_subscription_before_restart(self):
+        card = self.card()
+        core = card.nodes.core
+        core.create_subscription.side_effect = [1, 2]
+        failed = threading.Event()
 
+        def transmit(stop, frame):
+            if failed.wait(2):
+                raise OSError("stream failed")
+
+        card.audio.transport.transmit = transmit
+        with patch.dict(sys.modules, modules()):
+            self.addCleanup(card.stop)
+            args = {"input_topic": "/test"}
+            self.assertEqual("ready", card.dispatch("start", args)["state"])
+            failed.set()
+            self.assertTrue(wait_for(lambda: card.subscription is None))
+            core.destroy_subscription.assert_called_once_with(1)
+            self.assertEqual("error", card.dispatch("info", {})["state"])
+            self.assertIsNone(card.topic)
+            card.audio.transport.transmit = lambda stop, frame: stop.wait(2)
+            self.assertEqual("ready", card.dispatch("start", args)["state"])
+            self.assertEqual("idle", card.stop()["state"])
+            self.assertEqual(2, core.destroy_subscription.call_count)
 
     def test_contract(self):
         card=self.card()
@@ -64,6 +87,13 @@ class Tests(unittest.TestCase):
         self.assertEqual("Volume (%)", schema["properties"]["volume"]["title"])
         self.assertEqual(["volume"], schema["x-action-params"]["set_volume"]["params"])
         self.assertNotRegex(repr(definition), r"[\u4e00-\u9fff]")
+
+    def test_disabled_volume_actions_do_not_touch_device(self):
+        card = self.card()
+        card.cfg["enabled"] = False
+        for action in ("get_volume", "set_volume"):
+            self.assertEqual("error", card.dispatch(action, {"volume": 0})["state"])
+        card.audio.transport.open.assert_not_called()
 
     def test_invalid_topic(self):
         card = self.card()

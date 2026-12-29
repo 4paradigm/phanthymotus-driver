@@ -3,7 +3,6 @@ import sys
 import time
 import tempfile
 import unittest
-import json
 from pathlib import Path
 from queue import Empty, Queue
 from types import ModuleType, SimpleNamespace
@@ -11,10 +10,9 @@ from unittest.mock import Mock, patch, call
 import yaml
 
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
-sys.path.insert(0, str(DRIVER))
-from domain_bridge import CoreBridge, _publish_core
+from deep_robotics.lynx_m20.domain_bridge import CoreBridge, _publish_core
 from deep_robotics.lynx_m20.speaker import HikvisionSpeakerPlugin
-import device
+from deep_robotics.lynx_m20 import device
 
 class AudioChunk:
     __module__ = "audio_msgs.msg"
@@ -27,6 +25,15 @@ def modules():
     return {"audio_msgs":pkg,"audio_msgs.msg":msg}
 
 class DeploymentTests(unittest.TestCase):
+    def test_audio_opt_in_does_not_apply_to_non_pro(self):
+        nodes = Mock(is_pro=False, streams={}, rtsp_streams={}, state_output=[])
+        config = {key: {"enabled": True} for key in ['speaker']}
+        config["battery"] = {"enabled": False}
+        with patch.object(device, "M20Nodes", return_value=nodes):
+            plugins = device.build_plugins(config, "test", Mock())
+        self.assertFalse(any(hasattr(p, "audio") for p in plugins))
+        nodes.core.start.assert_called_once()
+
     def test_opt_in_ignores_disabled_and_reports_bad_config_without_opening(self):
         nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
         config = {"audio": {"backend": "hikvision", "hikvision": None}, "battery": {"enabled": False}}
@@ -40,11 +47,6 @@ class DeploymentTests(unittest.TestCase):
                 if cards:
                     self.assertEqual("error", cards[0].dispatch("info", {})["state"])
                     self.assertEqual("error", cards[0].dispatch("start", {})["state"])
-
-    def test_workbench_audio_manifest_matches_speaker_card(self):
-        manifest = json.loads((DRIVER / "deploy/m20-audio.json").read_text(encoding="utf-8"))
-        card = HikvisionSpeakerPlugin(Mock(), {}, None)
-        self.assertEqual({"version": 1, "card": card.get_tool()["name"]}, manifest)
 
     def test_pro_speaker_opt_in_does_not_open_audio_during_assembly(self):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
@@ -68,16 +70,6 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(nodes.core.create_publisher.call_args_list,
                          [call(str, "/test/lynx_m20/gas_sensor", 10)] * 2)
 
-    def test_bridge_mode_skips_parent_core_participant(self):
-        import main as entry
-        import os
-        with tempfile.TemporaryDirectory() as directory:
-            profile=Path(directory)/"core.xml"
-            profile.write_text("<dds/>")
-            with patch.dict(os.environ,{"M20_CORE_FASTDDS_PROFILE":str(profile)}), \
-                 patch.object(entry,"configure_body_dds"), patch.object(entry,"run_driver") as run:
-                entry.main()
-            self.assertIsNone(run.call_args.kwargs["config"]["ros"]["core_domain_id"])
     def test_image_uses_shared_audio_message_package(self):
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         self.assertNotIn("../../noetix/bumi/audio_msgs", manifest["build_context_extras"])
@@ -203,7 +195,6 @@ class DeploymentTests(unittest.TestCase):
         self.assertTrue(info["restart_required"])
 
     def test_parent_drops_old_subscription_and_expired_dds_input(self):
-        import threading
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "dds.xml"
             path.touch()

@@ -1,6 +1,0 @@
-# Optional per-service selection of the commissioned Pro configuration.
-services:
-  deep-robotics-lynx-m20:
-    environment:
-      CONFIG_PATH: /run/secrets/hikvision/m20_hikvision_driver.yaml
-      M20_MODEL_VARIANT: pro

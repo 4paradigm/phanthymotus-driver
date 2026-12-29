@@ -19,12 +19,11 @@ class AudioActionId(str):
 class AudioActions:
     """Keep fast transitions synchronous. Hand slow device operations to Core ACP."""
 
-    def __init__(self, name, cfg, audio):
+    def __init__(self, cfg, audio):
         self.audio = audio
         self.cfg = cfg
         self.error = None
         self.config_error = None if audio is not None else "invalid audio.hikvision configuration"
-        self._name = name
         self.lock = threading.RLock()
         self._start_intent_lock = threading.Lock()
         self._start_cancel = threading.Event()
@@ -43,7 +42,7 @@ class AudioActions:
         if self.config_error:
             return {"state": "error", "error": self.config_error}
         with self._start_intent_lock:
-            if action in ("info", self._name):
+            if action in ("info", self.PREFIX):
                 if self._pending:
                     return {"state": "stopping" if "stop" in self._pending else "starting"}
                 return self._info()
@@ -58,7 +57,7 @@ class AudioActions:
             self._pending.add(action)
 
         done = threading.Event()
-        action_id = AudioActionId(f"{self._name}_{action}_{uuid4().hex}")
+        action_id = AudioActionId(f"{self.PREFIX}_{action}_{uuid4().hex}")
         result = {}
         deferred = False
 
@@ -82,7 +81,7 @@ class AudioActions:
                 status = "error" if result.get("state") == "error" else "completed"
                 if cancelled and status == "completed":
                     status = "cancelled"
-                acp_notify(action_id, status, result, self._name, retries=2, verify_hostname=True)
+                acp_notify(action_id, status, result, self.PREFIX, retries=2, verify_hostname=True)
 
         try:
             threading.Thread(target=run, name=action_id, daemon=True).start()
