@@ -129,16 +129,17 @@ class SubscriptionTests(unittest.TestCase):
 
 
 class PreviewTests(unittest.TestCase):
-    def test_core_action_split_retains_all_actions_and_only_start_needs_a_topic(self):
+    def test_canvas_owns_wiring_and_agent_uses_a_separate_preview_resource(self):
         schema = self.card.get_tool()["inputSchema"]
         self.assertEqual(1, schema["properties"]["input_topics"]["maxItems"])
+        self.assertEqual(schema["x-resource"], ["base_preview"])
+        self.assertEqual(set(schema["properties"]["action"]["enum"]),
+                         {"start", "stop", "pause", "resume", "info"})
         actions = schema["x-action-params"]
-        self.assertEqual(set(actions), {"start", "stop", "pause", "resume", "info"})
-        self.assertEqual(set(actions), set(schema["properties"]["action"]["enum"]))
-        for name, action in actions.items():
-            expected = ["input_topic"] if name == "start" else []
-            self.assertEqual(action["params"], expected)
-            self.assertEqual(action.get("required", []), expected)
+        self.assertEqual(set(actions), {"pause", "resume", "info"})
+        for action in actions.values():
+            self.assertEqual(action["params"], [])
+            self.assertEqual(action.get("required", []), [])
 
     def test_subscription_timeout_diagnoses_initialization_without_exposing_payload(self):
         self.listen.side_effect = TimeoutError("private detail")
@@ -354,7 +355,7 @@ class PreviewTests(unittest.TestCase):
         self.card.stop()
         self.assertEqual("error", self.card.dispatch("start", {"input_topic": TOPIC})["state"])
 
-    def test_pause_does_not_let_the_same_millisecond_replay(self):
+    def test_resume_preserves_sequence_guard_at_the_inclusive_boundary(self):
         self.start()
         self.receive(self.frame())
         self.card.dispatch("pause", {})
@@ -362,6 +363,21 @@ class PreviewTests(unittest.TestCase):
         self.receive(self.frame())
         self.assertFalse(any(self.info()["preview"]))
         self.assertEqual(1, self.info()["accepted"])
+        self.receive(self.frame(2))
+        self.assertEqual(2, self.info()["accepted"])
+
+    def test_resume_rejects_older_stamp_even_with_new_seq_but_accepts_boundary(self):
+        self.start()
+        self.receive(self.frame())
+        delayed = self.frame(2)
+        self.card.dispatch("pause", {})
+        self.now += 1
+        self.card.dispatch("resume", {})
+        self.receive(delayed)
+        state = self.info()
+        self.assertIn("predates", state["reason"])
+        self.assertFalse(any(state["preview"]))
+        self.assertEqual((1, 1, 0), (state["accepted"], state["rejected"], state["dropped"]))
         self.receive(self.frame(2))
         self.assertEqual(2, self.info()["accepted"])
 

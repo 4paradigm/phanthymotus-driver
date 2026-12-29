@@ -2001,6 +2001,9 @@ wired something up wrong, and has to be visible. Do not collapse the two.
 不清空上一帧，也不会延长原有效期。协议错误会立即清空预览，原因见 `reason`。
 预览归零不表示设备已制动。
 
+画布管理接线，负责 `start` 和 `stop`。Agent 只提供 `pause`、`resume` 和
+`info`，使用独立的 `base_preview` 资源。未声明资源的其他工具仍按全局互斥处理。
+恢复时拒绝早于恢复时间的帧，同一毫秒仍须通过原有序号检查。
 预览只接 Navi 的单路 `cmd`，来源须为 `mcp__actucore__navi`。启动时画布注入
 `input_topic`，兼容字段 `input_topics` 最多一项，若两者同时给出，话题须相同。
 每帧核对六轴 twist、底盘资源、坐标系及分组，`control_interface` 回显也须一致。

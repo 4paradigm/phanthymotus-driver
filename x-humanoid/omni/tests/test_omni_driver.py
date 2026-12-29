@@ -1790,7 +1790,7 @@ def test_driver_yaml_cards_match_bundle_tools_and_lifecycle():
     # Existing motion tools retain their resources. A preview holds no physical channel.
     for t in tools:
         if t["name"] == "loco_servo":
-            assert "x-resource" not in t["inputSchema"]
+            assert t["inputSchema"]["x-resource"] == ["base_preview"]
             assert t["topic_in"][0]["format"] == "control/velocity"
         elif t["type"] == "actuator" and t["name"] != "switch_mode":
             assert t["inputSchema"]["x-resource"] == "base"
