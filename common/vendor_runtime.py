@@ -255,9 +255,24 @@ class DriverBundle:
 
 
 def make_handler(
-    bundle_getter: Callable[[], DriverBundle], server_name: str, driver_id: str, *,
-    local_only_tools: tuple[str, ...] = (), upload_max_bytes: int | None = None,
+    bundle_getter: Callable[[], DriverBundle],
+    server_name: str,
+    driver_id: str,
+    *,
+    local_only_tools: tuple[str, ...] = (),
+    upload_max_bytes: int | None = None,
+    block_browser: bool = False,
 ):
+    """MCP handler. `block_browser=True` answers any request carrying an `Origin`
+    header with 403 and never sends CORS headers: Agent Core calls drivers
+    server-to-server, so only a web page would send one, and a loopback driver
+    that moves a robot must not be reachable from a page (simple-request CSRF).
+    """
+    cors = {} if block_browser else {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Accept",
+    }
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             msg = fmt % args
@@ -273,26 +288,37 @@ def make_handler(
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
+            for key, value in cors.items():
+                self.send_header(key, value)
             self.end_headers()
             self.wfile.write(body)
 
+        def refuse_browser(self) -> bool:
+            if block_browser and self.headers.get("Origin"):
+                self.send_json(403, {"error": "cross-origin browser requests are forbidden"})
+                return True
+            return False
+
         def do_GET(self):
+            if self.refuse_browser():
+                return
             if self.path == "/health":
                 self.send_json(200, {"state": "running", "driver": driver_id})
             else:
                 self.send_json(404, {"error": "not found"})
 
         def do_OPTIONS(self):
+            if block_browser:
+                self.send_json(405, {"error": "method not allowed"})
+                return
             self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
+            for key, value in cors.items():
+                self.send_header(key, value)
             self.end_headers()
 
         def do_POST(self):
+            if self.refuse_browser():
+                return
             if upload_max_bytes is not None:
                 from common import file_intake
 
@@ -443,6 +469,7 @@ def run_driver(
     listen_host: str = "",
     config: dict | None = None,
     registration_refresh: threading.Event | None = None,
+    block_browser: bool = False,
 ) -> None:
     # Every driver routed through this helper gets the atomic line writer, so a
     # noisy plugin cannot tear a Docker log record. Idempotent if main.py already
@@ -473,7 +500,7 @@ def run_driver(
             raise DriverStopping("Driver is stopping")
         return bundle
 
-    server = ThreadingHTTPServer((listen_host, port), make_handler(active_bundle, server_name, driver_id))
+    server = ThreadingHTTPServer((listen_host, port), make_handler(active_bundle, server_name, driver_id, block_browser=block_browser))
 
     def shutdown(signum=None, _frame=None):
         # One-shot gate. A second signal can interrupt the first handler on the main thread.

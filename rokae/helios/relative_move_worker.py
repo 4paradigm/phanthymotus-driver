@@ -73,9 +73,12 @@ AT_REST_M = 0.005
 AT_REST_RAD = math.radians(0.5)
 
 
+LOG_NAME = "loco_relative_move"  # base_drive_worker.py sets its own card name
+
+
 def log(message):
     """One line per phase to the container log (stdout, line-atomic via common.logsafe)."""
-    print(f"[loco_relative_move pid={os.getpid()}] {message}", flush=True)
+    print(f"[{LOG_NAME} pid={os.getpid()}] {message}", flush=True)
 
 
 class Stopped(Exception):
@@ -97,6 +100,7 @@ class Feedback:
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
+        self.jump_m, self.jump_rad = JUMP_M, JUMP_RAD  # base_drive widens these for fast moves
         self.lock = threading.Lock()
         self.poses = {}      # source -> current usable pose
         self.last = {}       # source -> last accepted pose, the jump reference
@@ -122,7 +126,7 @@ class Feedback:
                 return
             if old:
                 step = math.remainder(theta - old[2], math.tau)
-                if math.hypot(x - old[0], y - old[1]) > JUMP_M or abs(step) > JUMP_RAD:
+                if math.hypot(x - old[0], y - old[1]) > self.jump_m or abs(step) > self.jump_rad:
                     self.jumped.add(source)
                     self.poses.pop(source, None)
                     return
@@ -462,6 +466,19 @@ def wait_for_feedback(feedback, exceptions, stop, prefer_localization,
 
 
 def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, result_fd, mode="move"):
+    def motion(feedback, exceptions, send, stop, deadline):
+        controller = Controller(feedback, send, exceptions.blocked, stop, float(max_linear),
+                                math.radians(float(max_angular_deg)))
+        log(f"start x={x} y={y} yaw={yaw_deg} budget={deadline - time.monotonic():.1f}s")
+        return controller.run(float(x), float(y), float(yaw_deg),
+                              max(0.0, deadline - time.monotonic() - RELEASE_RESERVE_S))
+    return serve(host, port, timeout_s, result_fd, mode, motion)
+
+
+def serve(host, port, timeout_s, result_fd, mode, motion):
+    """Connect, wait for feedback and a startable base, acquire speed control, run
+    motion(feedback, exceptions, send, stop, deadline) -> (status, result), then zero the speed
+    and release control. Writes the one result line; shared with base_drive_worker.py."""
     if mode not in ("move", "stop_only"):
         raise ValueError("invalid worker mode")
     # A separate interpreter does not inherit the driver's stdout wrapper: install it before the
@@ -612,12 +629,8 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
         return finish("cancelled", {"stop_reason": "cancelled", "stop_confirmed": True})
     status, result = "error", {"stop_reason": "worker_exception"}
     try:
-        controller = Controller(feedback, lambda *v: nav.send_third_expected_speed(twist(*v)),
-                                exceptions.blocked, stop, float(max_linear),
-                                math.radians(float(max_angular_deg)))
-        log(f"start x={x} y={y} yaw={yaw_deg} budget={deadline - time.monotonic():.1f}s")
-        status, result = controller.run(float(x), float(y), float(yaw_deg),
-                                        max(0.0, deadline - time.monotonic() - RELEASE_RESERVE_S))
+        status, result = motion(feedback, exceptions, lambda *v: nav.send_third_expected_speed(twist(*v)),
+                                stop, deadline)
     finally:
         confirmed = release()
     if not confirmed:
