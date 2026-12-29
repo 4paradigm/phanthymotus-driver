@@ -355,6 +355,14 @@ class LocoPlugin:
         elif action == "move":
             snap_arg = pre_snap if pre_snap is not None else {"fresh": False}
             was_busy = self._check_busy(snapshot=snap_arg, include_move_watchdog=False)
+            with self._tlock:
+                pending_mode = self._pending_posture_mode
+                stop_unconfirmed = self._stop_unconfirmed
+                has_worker = self._thread is not None and self._thread.is_alive()
+            if pending_mode is not None and not stop_unconfirmed and not has_worker:
+                return {"ok": False, "card": CARD_LOCO, "action": action,
+                        "code": "PRECONDITION_FAILED",
+                        "error": f"posture mode={pending_mode} awaiting HighState confirmation"}
         else:
             snap_arg = pre_snap if pre_snap is not None else {"fresh": False}
             was_busy = self._check_busy(snapshot=snap_arg, include_move_watchdog=True)
