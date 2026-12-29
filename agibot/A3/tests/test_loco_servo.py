@@ -10,6 +10,7 @@ import pytest
 
 import test_device as td
 import domain_bridge
+from a3_bridge_worker import bridge_worker
 from agibot.A3.loco_servo import ODOMETRY_TOPIC
 from common.vendor_runtime import DriverBundle
 
@@ -46,28 +47,16 @@ def test_shipped_and_legacy_config_with_core_bridge():
     assert "loco_servo" in build(loco_servo={})[0]
 
 
-def _bridge_worker(messages, stop, profile, domain, topic, msg_type, qos, *, monitored):
-    """Actual spawn/pipe lifecycle without a DDS participant."""
-    assert monitored and qos == 1
-    if topic == "/bad_init":
-        return
-    if topic == "/timeout":
-        time.sleep(20)
-        return
-    messages.send_bytes(b"ready")
-    while not stop.is_set():
-        time.sleep(.01)
-
-
 @pytest.fixture
 def monitored(monkeypatch):
     config = json.loads(json.dumps(td.BASE_CONFIG))
     config["ros"]["core_bridge"] = True
     config["plugins"] = {"loco": {"enabled": True}}
     monkeypatch.setitem(sys.modules, "rclpy.serialization",
-                        SimpleNamespace(deserialize_message=lambda payload, cls: cls()))
+                        SimpleNamespace(deserialize_message=lambda payload, cls: cls(),
+                                        serialize_message=lambda msg: b""))
     with (patch.object(td.device.CoreBridge, "start"),
-          patch.object(domain_bridge, "_run_subscription", _bridge_worker)):
+          patch.object(domain_bridge, "_run_subscription", bridge_worker)):
         # The disabled publisher workers need no queues or OS semaphores.
         # Restore the real context before starting the monitored subscriber.
         with patch.object(domain_bridge.mp.get_context("spawn"), "Queue"):
@@ -96,7 +85,9 @@ def test_bridge_start_requires_worker_confirmation(monitored, topic, monkeypatch
 
 def test_bridge_exit_clears_preview_and_requires_fresh_subscription(monitored):
     card, bridge = monitored
-    assert card.dispatch("start", {"input_topic": TOPIC})["topic_in"] == [
+    started = card.dispatch("start", {"input_topic": TOPIC})
+    assert started["state"] == "ready", started
+    assert started["topic_in"] == [
         {"topic": TOPIC, "format": "control/velocity"}]
     handle, = bridge._subscriptions
     time.sleep(.01)
