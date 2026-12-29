@@ -8,9 +8,12 @@ Subscribes to a `motus.control/1` twist stream on the Agent Core ROS2 domain
 messages on the T800 robot ROS2 domain (Domain 69, `/motion/body_vel_cmd`).
 
 Safety properties:
-  * **300ms software watchdog + bounded command hold**: if the upstream Navi
-    policy stops publishing or a command expires, the repeat loop immediately
-    publishes zero velocity and stops forwarding non-zero commands.
+  * **300ms software watchdog + client-side repeat lease**: if the upstream
+    Navi policy stops publishing or a command expires, the repeat loop
+    immediately publishes zero velocity and stops forwarding non-zero commands.
+    (Unlike SDKs with a per-command duration field, `BodyVelCmd` carries only
+    header and twist; `cmd_duration_s` bounds this process's repeat loop,
+    while process-crash stop relies on the onboard T800 motion controller.)
   * **Serialized publish lock + epoch fencing**: pause, stop, watchdog, abort,
     and posture-loss transitions advance `_epoch` before acquiring `_pub_lock`
     so no stale in-flight velocity command can land after a zero brake.
@@ -40,10 +43,10 @@ WATCHDOG_MS = 300
 MAX_OBS_AGE_MS = 500
 DEFAULT_CMD_DURATION_S = 0.5
 DEFAULT_PUBLISH_RATE_HZ = 100.0
-# Default matches config.yaml ros.source_timeout_sec (1.0 s). On real T800,
-# /motion/motion_state publishes at ~5 Hz (10 s measured max age 0.203 s),
-# so 1.0 s provides a ~5x cadence margin consistent with StatePlugin.stale.
-MOTION_STATE_MAX_AGE_S = 1.0
+# On real T800, /motion/motion_state publishes at ~5 Hz (10 s measured max
+# age 0.203 s). Default to 0.5 s (~2.5x cadence) rather than 1.0 s so a
+# frozen motion_state stops live commands within ~2-3 missed messages.
+MOTION_STATE_MAX_AGE_S = 0.5
 
 # Bare static envelope measured on physical standing T800 (2026-12-29);
 # consumers such as actucore/navi add their own clearance margin on top.
@@ -62,11 +65,8 @@ DEFAULT_MAX_VY = 0.30
 DEFAULT_MAX_WZ = 1.00
 
 # SI acceleration limits (m/s^2 and rad/s^2); divided by expected_hz in
-# build_descriptor() to obtain per-step deltas, then floored at each axis's
-# standstill deadband (min_vx=0.40, min_wz=0.50). Because T800's deadband
-# exceeds 1.5/10 = 0.15 m/s and 2.5/10 = 0.25 rad/s, the deadband floor
-# intentionally supersedes the acceleration cap on standstill launch so
-# ControlSink does not clamp Navi's first step back below the gait deadband.
+# build_descriptor() to obtain per-step deltas directly (never inflated to
+# the standstill deadband, so slew protection remains bound by these caps).
 VX_ACCEL_MPS2 = 1.5
 VY_ACCEL_MPS2 = 1.0
 WZ_ACCEL_RADPS2 = 2.5
@@ -88,10 +88,9 @@ DEFAULT_MIN_WZ_MOVING = 0.15
 _ZERO_TWIST = (0.0, 0.0, 0.0)
 
 
-def _step_limit(accel_per_s2: float, expected_hz: float, floor: float) -> float:
-    """Convert SI acceleration to per-step delta at expected_hz, floored at deadband."""
-    per_step = float(accel_per_s2) / float(expected_hz)
-    return max(per_step, float(floor))
+def _step_limit(accel_per_s2: float, expected_hz: float) -> float:
+    """Convert SI acceleration to per-step delta at expected_hz."""
+    return float(accel_per_s2) / float(expected_hz)
 
 
 def _is_zero_twist(vx: float, vy: float, wz: float) -> bool:
@@ -125,12 +124,12 @@ def build_descriptor(
             "lower": [-float(max_vx_backward), -float(max_vy), 0.0, 0.0, 0.0, -float(max_wz)],
             "upper": [float(max_vx_forward), float(max_vy), 0.0, 0.0, 0.0, float(max_wz)],
             "max_delta_per_step": [
-                _step_limit(VX_ACCEL_MPS2, expected_hz, min_vx),
-                _step_limit(VY_ACCEL_MPS2, expected_hz, DEFAULT_MIN_VY),
+                _step_limit(VX_ACCEL_MPS2, expected_hz),
+                _step_limit(VY_ACCEL_MPS2, expected_hz),
                 PINNED_ACCEL,
                 PINNED_ACCEL,
                 PINNED_ACCEL,
-                _step_limit(WZ_ACCEL_RADPS2, expected_hz, min_wz),
+                _step_limit(WZ_ACCEL_RADPS2, expected_hz),
             ],
             "min_magnitude": [float(min_vx), DEFAULT_MIN_VY, 0.0, 0.0, 0.0, float(min_wz)],
             "min_magnitude_moving": [
@@ -236,11 +235,9 @@ class T800LocoServoPlugin:
         if not math.isfinite(self._publish_rate_hz) or not (10.0 <= self._publish_rate_hz <= 200.0):
             raise ValueError("loco_servo.publish_rate_hz must be in [10, 200]")
 
+        ros_timeout = float(self._root_config.get("ros", {}).get("source_timeout_sec", MOTION_STATE_MAX_AGE_S))
         self._motion_max_age_s = float(
-            cfg.get(
-                "motion_state_max_age_s",
-                self._root_config.get("ros", {}).get("source_timeout_sec", MOTION_STATE_MAX_AGE_S),
-            )
+            cfg.get("motion_state_max_age_s", min(ros_timeout, MOTION_STATE_MAX_AGE_S))
         )
         if not math.isfinite(self._motion_max_age_s) or self._motion_max_age_s <= 0.0:
             raise ValueError("loco_servo.motion_state_max_age_s must be positive")

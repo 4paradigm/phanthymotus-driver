@@ -767,13 +767,17 @@ class DevicePluginContractTests(unittest.TestCase):
         now_ms = int(time.time() * 1000)
         self.assertFalse(is_fresh(second, now_ms=now_ms, max_age_ms=250))
 
-    def test_odometer_motus_odom_rejects_position_jump_and_keeps_pose_continuous(self):
+    def test_odometer_motus_odom_rejects_position_jump_and_omits_world_pose(self):
         plugin = self.device.OdometerPlugin(CONFIG, "robot", self.ros)
+        iface = plugin.dispatch("info", {})["odom_interface"]
+        self.assertEqual("none", iface["pose_drift"])
+        self.assertEqual(["vx", "vy", "wz"], iface["provides"])
+
         plugin._on_odometry(odometry_message(x=0.0, linear=(0.1, 0.0, 0.0), stamp=1.0))
         plugin._publish()
         self.assertEqual(1, len(plugin._motus_odom_publisher.messages))
         first = json.loads(plugin._motus_odom_publisher.messages[-1].data)
-        self.assertAlmostEqual(0.0, first["pose"]["position"]["x"], places=5)
+        self.assertIsNone(first["pose"])
         self.assertIsNone(first["twist"][2])
         self.assertIsNone(first["twist"][3])
         self.assertIsNone(first["twist"][4])
@@ -784,13 +788,13 @@ class DevicePluginContractTests(unittest.TestCase):
         plugin._publish()
         self.assertEqual(1, len(plugin._motus_odom_publisher.messages))
 
-        # Subsequent motion from the reset baseline continues smoothly without teleporting.
-        plugin._on_odometry(odometry_message(x=20.05, linear=(0.1, 0.0, 0.0), stamp=1.2))
+        # Subsequent valid motion resumes cleanly with body-frame twist only.
+        plugin._on_odometry(odometry_message(x=20.05, linear=(0.12, 0.0, 0.0), stamp=1.2))
         plugin._publish()
         self.assertEqual(2, len(plugin._motus_odom_publisher.messages))
         resumed = json.loads(plugin._motus_odom_publisher.messages[-1].data)
-        self.assertAlmostEqual(0.05, resumed["pose"]["position"]["x"], places=5)
-        self.assertEqual(1, resumed["vendor"]["pose_reset_count"])
+        self.assertIsNone(resumed["pose"])
+        self.assertAlmostEqual(0.12, resumed["twist"][0], places=5)
 
     def test_motion_events_is_one_shot_status_actuator_without_topic_stream(self):
         plugin = self.device.MotionEventsPlugin(CONFIG, "robot", self.ros)
@@ -3304,6 +3308,18 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertEqual("image/jpeg", tools["camera"]["topic_out"][0]["format"])
         self.assertEqual(2, len(tools["camera"]["topic_out"]))
         self.assertEqual("image/depth-zlib", tools["depth"]["topic_out"][0]["format"])
+
+        # Resolution mismatch between received depth image (4x3) and calibrated
+        # intrinsics (640x544) must degrade camera_info to source="unknown".
+        import camera_specs
+        plugin._left_intrinsics = camera_specs.Intrinsics(
+            width=640, height=544, fx=231.65, fy=231.64, cx=311.67, cy=263.52,
+        )
+        mismatched = plugin._camera_info_for("depth")[0]
+        self.assertEqual("unknown", mismatched["source"])
+        plugin._depth_source_dims = (640, 544)
+        matched = plugin._camera_info_for("depth")[0]
+        self.assertEqual("derived-from-K", matched["source"])
 
     def test_vision_fast_executor_teardown_and_non_mutating_restamp(self):
         created_executors = []

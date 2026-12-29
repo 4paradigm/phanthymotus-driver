@@ -952,7 +952,7 @@ class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
         iface = build_interface(
             provides=("vx", "vy", "wz"),
             rate_hz=5.0,
-            pose_drift="bounded",
+            pose_drift="none",
             timing={"stamp_source": "received", "max_measurement_delay_ms": 250.0},
         )
         iface["topic"] = "/t800/state/odom"
@@ -964,15 +964,13 @@ class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
         sample = build_sample(
             stamp_ms=1_700_000_000_000,
             twist=[0.2, 0.0, None, None, None, 0.1],
-            pose={
-                "position": {"x": 1.0, "y": 2.0, "z": 0.0},
-                "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
-            },
+            pose=None,
             vendor={"source": "engineai_t800/odin2_odometry"},
         )
         self.assertEqual(sample["schema"], "motus.odom/1")
         self.assertEqual(sample["twist"][0], 0.2)
         self.assertIsNone(sample["twist"][2])
+        self.assertIsNone(sample["pose"])
 
 
 if __name__ == "__main__":

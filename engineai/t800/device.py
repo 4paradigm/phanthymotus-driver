@@ -1667,19 +1667,18 @@ class OdometerPlugin:
         self._motus_max_delay_ms = max(150.0, 1000.0 / self._publish_rate_hz + 50.0)
         self._motus_latest: dict | None = None
         self._motus_latest_rejected = False
-        self._motus_pose_offset = (0.0, 0.0, 0.0)
-        self._motus_last_pose: tuple[float, float, float] | None = None
-        self._motus_pose_reset_count = 0
 
     _MOTUS_ODOM_AXES = ("vx", "vy", "wz")
 
     def _odom_interface(self) -> dict:
         from common.odom import build_interface
 
+        # Report body-frame twist only (pose=None, pose_drift="none") so a
+        # world-frame odometry pose is never mixed into a frame="body" sample.
         iface = build_interface(
             provides=self._MOTUS_ODOM_AXES,
             rate_hz=self._publish_rate_hz,
-            pose_drift="bounded",
+            pose_drift="none",
             timing={
                 "stamp_source": "received",
                 "max_measurement_delay_ms": self._motus_max_delay_ms,
@@ -1919,21 +1918,9 @@ class OdometerPlugin:
                 "jump_rejected": jump_rejected,
                 "baseline_reset": baseline_reset,
             }
-            # Re-anchor position on a jump or frame change. A rejected jump
-            # itself must never reach the navigation stream.
-            if baseline_reset and self._motus_last_pose is not None:
-                self._motus_pose_offset = tuple(
-                    x - last for x, last in zip(position, self._motus_last_pose)
-                )
-                self._motus_pose_reset_count += 1
+            # A rejected jump must never reach the navigation stream.
             self._motus_latest_rejected = jump_rejected
             if not jump_rejected:
-                cont_pos = (
-                    position[0] - self._motus_pose_offset[0],
-                    position[1] - self._motus_pose_offset[1],
-                    position[2] - self._motus_pose_offset[2],
-                )
-                self._motus_last_pose = cont_pos
                 self._motus_latest = {
                     "stamp_ms": motus_stamp_ms,
                     "stamp_provenance": dict(motus_stamp_provenance),
@@ -1941,18 +1928,7 @@ class OdometerPlugin:
                         linear[0], linear[1], None,
                         None, None, angular[2],
                     ],
-                    "pose": {
-                        "frame_id": frame_id,
-                        "position": {"x": cont_pos[0], "y": cont_pos[1], "z": cont_pos[2]},
-                        "orientation": {
-                            "x": quaternion[0],
-                            "y": quaternion[1],
-                            "z": quaternion[2],
-                            "w": quaternion[3],
-                        },
-                    },
                     "stationary": bool(self._stationary),
-                    "pose_reset_count": self._motus_pose_reset_count,
                 }
             self._updated = received_at
             self._valid_count += 1
@@ -2039,12 +2015,10 @@ class OdometerPlugin:
             "stationary": bool(latest["stationary"]),
             **latest["stamp_provenance"],
         }
-        if latest["pose_reset_count"]:
-            vendor["pose_reset_count"] = int(latest["pose_reset_count"])
         sample = build_sample(
             stamp_ms=latest["stamp_ms"],
             twist=latest["twist"],
-            pose=latest["pose"],
+            pose=None,
             vendor=vendor,
         )
         self._motus_odom_publisher.publish(_json_message(sample))
@@ -6543,6 +6517,7 @@ class VisionPlugin:
         self._mount_cfg = dict(vision_config.get("body_mount", {}) or {})
         self._left_intrinsics = None
         self._right_intrinsics = None
+        self._depth_source_dims: tuple[int, int] | None = None
         self._load_camera_specs()
         self._sub_node = Node("t800_vision_sub", context=ros2.ctx_robot)
         self._pub_node = Node("t800_vision_pub", context=ros2.ctx_core)
@@ -6597,10 +6572,19 @@ class VisionPlugin:
                 right_intrinsics=self._right_intrinsics,
             )
         if tool_name == "depth":
+            intr = self._left_intrinsics
+            if (
+                intr is not None
+                and self._depth_source_dims is not None
+                and self._depth_source_dims != (intr.width, intr.height)
+            ):
+                # Received depth dimensions disagree with calib.yaml; degrade to
+                # source="unknown" instead of scaling K from an assumed resolution.
+                intr = None
             return camera_specs.declare_depth(
                 self._depth_topic,
                 body_mount_topic=self._body_mount_topic,
-                intrinsics=self._left_intrinsics,
+                intrinsics=intr,
                 mount_cfg=self._mount_cfg,
             )
         return []
@@ -6875,6 +6859,7 @@ class VisionPlugin:
         row_step = int(msg.step)
         if width <= 0 or height <= 0 or row_step < width * item_size:
             return
+        self._depth_source_dims = (width, height)
         data = memoryview(msg.data)
         required = (height - 1) * row_step + width * item_size
         if len(data) < required:
