@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +21,7 @@ for p in (str(Q5_DIR), str(ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import base_command as q5_base_command  # noqa: E402
 import base_drive as q5_base_drive  # noqa: E402
 from common.motion import relative as common_rel  # noqa: E402
 import loco_relative_move as q5_rel  # noqa: E402
@@ -170,21 +172,30 @@ class TestQ5PackagingAndDockerfileParity(unittest.TestCase):
         ast.parse((Q5_DIR / "main.py").read_text(encoding="utf-8"))
 
     def test_shared_router_keeps_owner_settings_on_mismatch(self):
-        client = FakeQ5Client()
-        owner_router = q5_base_drive.get_base_router(
-            client, None, publish_rate=10.0, stop_repetitions=3, frame_id=""
+        router = q5_base_command.create_base_router(
+            None, publish_rate=10.0, stop_repetitions=3, frame_id=""
         )
-        self.assertIs(q5_base_drive.get_base_router(client, None, publish_rate=20.0), owner_router)
-        self.assertIs(q5_base_drive.get_base_router(client, None, stop_repetitions=5), owner_router)
-        self.assertIs(
-            q5_base_drive.get_base_router(client, None, frame_id="base_link"), owner_router
+        card = q5_rel.Plugin(
+            {"publish_rate_hz": 20.0, "stop_repetitions": 5, "frame_id": "base_link"},
+            "q5", None, FakeQ5Client(), router=router,
         )
-        self.assertEqual(owner_router.publish_rate, 10.0)
-        self.assertEqual(owner_router.stop_repetitions, 3)
-        self.assertEqual(owner_router.frame_id, "")
+        self.addCleanup(card.stop)
+        self.assertIs(card._router, router)
+        self.assertEqual(router.publish_rate, 10.0)
+        self.assertEqual(router.stop_repetitions, 3)
+        self.assertEqual(router.frame_id, "")
+
+    def test_cards_do_not_import_each_other_and_bundle_injects_router(self):
+        for name in ("base_drive.py", "loco_relative_move.py"):
+            source = (Q5_DIR / name).read_text(encoding="utf-8")
+            self.assertNotIn("from base_drive", source)
+            self.assertNotIn("_q5_base_command_router", source)
+        import main as q5_main
+
+        self.assertEqual(set(q5_main.BASE_CARDS), {"base_drive", "loco_relative_move"})
 
     def test_command_scheduler_honors_publish_rate_on_move_renewals(self):
-        sched = q5_base_drive._CommandScheduler(publish_rate=10.0, stop_repetitions=3)
+        sched = q5_base_command._CommandScheduler(publish_rate=10.0, stop_repetitions=3)
         sched.accept({"kind": "move", "linear_x": 0.2, "angular_z": 0.0, "duration_s": 0.35}, 0.0)
         self.assertEqual(sched.next_output(0.0), (0.2, 0.0))
         # A 20 Hz renewal arriving at t=0.05 must NOT bypass the 0.1 s cadence
@@ -411,9 +422,12 @@ class TestQ5EndToEndClosedLoopAndBaseArbitration(unittest.TestCase):
     def test_shared_router_arbitrates_between_base_drive_and_loco_relative_move(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = FakeQ5Client()
-            base_card = q5_base_drive.Plugin({}, "q5", None, client)
-            rel_card = q5_rel.Plugin({"diagnostics_dir": tmp}, "q5", None, client, notify=lambda *a: None)
-            # Both cards share the exact same BaseCommandRouter instance on client!
+            router = q5_base_command.create_base_router(None)
+            base_card = q5_base_drive.Plugin({}, "q5", None, client, router=router)
+            rel_card = q5_rel.Plugin(
+                {"diagnostics_dir": tmp}, "q5", None, client, notify=lambda *a: None, router=router
+            )
+            # Both cards share the router the bundle passed in at construction.
             self.assertIs(base_card._router, rel_card._router)
 
             sim = SimulatedQ5Driver(rel_card.tracker)
@@ -488,6 +502,82 @@ class TestQ5EndToEndClosedLoopAndBaseArbitration(unittest.TestCase):
             self.assertEqual(cleared["state"], "idle")
             self.assertFalse(card.faulted)
 
+    def test_rejects_out_of_range_timing_config_at_boot(self):
+        for bad in (
+            {"stop_lead_s": 1.5},
+            {"stop_lead_s": -0.1},
+            {"max_motion_s": 0},
+            {"stop_confirm_timeout_s": 0},
+            {"handoff_timeout_s": float("nan")},
+        ):
+            with self.subTest(cfg=bad), self.assertRaises(ValueError):
+                q5_rel.Plugin(bad, "q5", None, FakeQ5Client())
+
+    def test_worker_setup_failure_still_finishes_job_and_releases_lease(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = threading.Event()
+            outcomes = []
+
+            def on_notify(action_id, status, summary, tool):
+                outcomes.append((status, summary))
+                done.set()
+
+            class Boom:
+                def __init__(self, *args, **kwargs):
+                    raise ValueError("controller setup failed")
+
+            client = FakeQ5Client()
+            card = q5_rel.Plugin({"diagnostics_dir": tmp}, "q5", None, client, notify=on_notify)
+            sim = SimulatedQ5Driver(card.tracker)
+            card._router.driver = sim
+            card._driver = sim
+            self.addCleanup(sim.close)
+            self.addCleanup(card.stop)
+
+            with mock.patch.object(q5_rel, "Q5RelativeController", Boom):
+                res = card.dispatch("move", {"x": 0.5, "y": 0.0, "angle": 0})
+                self.assertEqual(res["state"], "moving", msg=res)
+                self.assertTrue(done.wait(5.0), "worker never finished after setup failure")
+            status, summary = outcomes[0]
+            self.assertEqual(status, "error", msg=summary)
+            self.assertIsNone(card.active)
+            self.assertIsNone(card._router.active_owner())
+            again = card.dispatch("move", {"x": 0.5, "y": 0.0, "angle": 0})
+            self.assertNotIn("already running", str(again.get("error")))
+            card.dispatch("stop_move", {})
+
+    def test_stop_move_during_safety_fault_reports_confirmed_stop_as_idle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeQ5Client(fsm_state=4)
+            card = q5_rel.Plugin(
+                {"diagnostics_dir": tmp}, "q5", None, client, notify=lambda *a: None
+            )
+            sim = SimulatedQ5Driver(card.tracker)
+            card._router.driver = sim
+            card._driver = sim
+            self.addCleanup(sim.close)
+            self.addCleanup(card.stop)
+
+            res = card.dispatch("move", {"x": 1.5, "y": 0.0, "angle": 0})
+            self.assertEqual(res["state"], "moving", msg=res)
+            job = card.active
+            time.sleep(0.3)
+            client.fsm_state = 7  # E-stop mid-move: the worker latches q5_fsm_not_ready
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not any(
+                r["event"] == "exception" for r in list(job["trace"].all_records)
+            ):
+                time.sleep(0.01)
+            # The worker is still confirming zero speed, so stop_move races the latch.
+            self.assertIs(card.active, job)
+            reply = card.dispatch("stop_move", {})
+            self.assertEqual(reply["state"], "idle", msg=reply)
+            self.assertTrue(reply["stop_confirmed_by_feedback"])
+            self.assertEqual(reply.get("fault_reason"), "q5_fsm_not_ready")
+            self.assertIsNone(reply["error"])
+            self.assertFalse(card.faulted)
+            self.assertIsNone(card._router.active_owner())
+
     def test_shortest_legal_move_0_20_m_completes_within_5_percent(self):
         with tempfile.TemporaryDirectory() as tmp:
             done_evt = threading.Event()
@@ -516,8 +606,11 @@ class TestQ5EndToEndClosedLoopAndBaseArbitration(unittest.TestCase):
     def test_stop_move_cancels_active_base_drive_and_releases_lease(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = FakeQ5Client()
-            base_card = q5_base_drive.Plugin({}, "q5", None, client)
-            rel_card = q5_rel.Plugin({"diagnostics_dir": tmp}, "q5", None, client, notify=lambda *a: None)
+            router = q5_base_command.create_base_router(None)
+            base_card = q5_base_drive.Plugin({}, "q5", None, client, router=router)
+            rel_card = q5_rel.Plugin(
+                {"diagnostics_dir": tmp}, "q5", None, client, notify=lambda *a: None, router=router
+            )
             sim = SimulatedQ5Driver(rel_card.tracker)
             base_card._router.driver = sim
             base_card._driver = sim
@@ -540,8 +633,11 @@ class TestQ5EndToEndClosedLoopAndBaseArbitration(unittest.TestCase):
     def test_move_while_base_drive_owns_lease_does_not_steal_or_release(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = FakeQ5Client()
-            base_card = q5_base_drive.Plugin({}, "q5", None, client)
-            rel_card = q5_rel.Plugin({"diagnostics_dir": tmp}, "q5", None, client, notify=lambda *a: None)
+            router = q5_base_command.create_base_router(None)
+            base_card = q5_base_drive.Plugin({}, "q5", None, client, router=router)
+            rel_card = q5_rel.Plugin(
+                {"diagnostics_dir": tmp}, "q5", None, client, notify=lambda *a: None, router=router
+            )
             sim = SimulatedQ5Driver(rel_card.tracker)
             base_card._router.driver = sim
             base_card._driver = sim

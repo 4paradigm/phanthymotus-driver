@@ -34,7 +34,7 @@ import threading
 import time
 from uuid import uuid4
 
-from base_drive import get_base_router
+from base_command import BaseCommandRouter, create_base_router, warn_on_mismatch
 from control_contract import q5_active_status, q5_is_control_ready
 from q5_acp import notify as _acp_notify
 from q5_relative_math import (
@@ -131,6 +131,7 @@ class Plugin:
         *,
         notify=None,
         gate_http_responses: bool = False,
+        router: BaseCommandRouter | None = None,
     ):
         del namespace
         cfg = plugin_config or {}
@@ -178,6 +179,17 @@ class Plugin:
             raise ValueError("loco_relative_move requires stop_speed_m_s > 0 and stop_yaw_rate_rad_s > 0")
         if self._settle_s <= 0 or self._stall_s <= 0:
             raise ValueError("loco_relative_move requires settle_s > 0 and stall_s > 0")
+        if not 0 <= self._stop_lead_s <= 1.0:
+            raise ValueError("loco_relative_move requires 0 <= stop_lead_s <= 1")
+        if not (
+            self._max_motion_s > 0
+            and self._stop_confirm_timeout_s > 0
+            and self._handoff_timeout_s > 0
+        ):
+            raise ValueError(
+                "loco_relative_move requires max_motion_s, stop_confirm_timeout_s "
+                "and handoff_timeout_s > 0"
+            )
 
         self._safety_cfg = dict(cfg.get("safety") or {})
         safety_probe = MotionSafety(self._speed, math.radians(self._yaw_speed_deg), self._safety_cfg)
@@ -191,18 +203,26 @@ class Plugin:
         )
 
         # Shared /wr1_base_drive_controller/cmd_vel publisher settings are owned by
-        # plugins.base_drive; only forward explicit overrides so get_base_router()
+        # plugins.base_drive; only forward explicit overrides so warn_on_mismatch()
         # validates parity loudly instead of carrying dead config keys.
         publish_rate = float(cfg["publish_rate_hz"]) if "publish_rate_hz" in cfg else None
         stop_repetitions = int(cfg["stop_repetitions"]) if "stop_repetitions" in cfg else None
         frame_id = str(cfg["frame_id"]) if "frame_id" in cfg else None
-        self._router = get_base_router(
-            client,
-            executor,
-            publish_rate=publish_rate,
-            stop_repetitions=stop_repetitions,
-            frame_id=frame_id,
-        )
+        if router is None:
+            router = create_base_router(
+                executor,
+                publish_rate=publish_rate,
+                stop_repetitions=stop_repetitions,
+                frame_id=frame_id,
+            )
+        else:
+            warn_on_mismatch(
+                router,
+                publish_rate=publish_rate,
+                stop_repetitions=stop_repetitions,
+                frame_id=frame_id,
+            )
+        self._router = router
         self._router.register_cancel(CARD, self.cancel_and_stop)
         self._driver = self._router.driver
 
@@ -607,21 +627,28 @@ class Plugin:
 
         finished = job["motion_done"].wait(self._handoff_timeout_s)
         with self._command_lock:
-            stopped = bool(finished and job["stop_confirmed"] and not self.faulted)
-            if not stopped:
-                self.faulted = True
-                if not (finished and job["stop_confirmed"]):
-                    self._fault_reason = "stop_unconfirmed"
-            else:
+            # A confirmed stop is a stop even when the worker also latched a
+            # safety fault (e.g. E-stop mid-move); this stop_move is the explicit
+            # acknowledgement that clears it, exactly as on the job-is-None path.
+            stopped = bool(finished and job["stop_confirmed"])
+            latched = self._fault_reason if self.faulted else None
+            if stopped:
+                self.faulted = False
                 self._fault_reason = None
                 self._router.release(CARD)
-            return {
+            else:
+                self.faulted = True
+                self._fault_reason = "stop_unconfirmed"
+            reply = {
                 "ret": 0 if stopped else None,
                 "state": "idle" if stopped else "stop_failed",
-                "stop_confirmed_by_feedback": bool(finished and job["stop_confirmed"]),
+                "stop_confirmed_by_feedback": stopped,
                 "cancelled_peer": cancelled_peer,
                 "error": None if stopped else "Cancelled Q5 motion did not confirm zero speed",
             }
+            if stopped and latched:
+                reply["fault_reason"] = latched
+            return reply
 
     def _save_diagnostics(self, action_id: str, status: str, result: dict) -> dict:
         summary: dict = {}
@@ -672,43 +699,44 @@ class Plugin:
     def _run(self, job: dict, plan: dict) -> None:
         status = "error"
         result: dict = {}
-        now0 = float(self.tracker.clock())
-        controller = Q5RelativeController(
-            job["initial"],
-            plan,
-            now0,
-            speed=self._speed,
-            min_speed=self._min_speed,
-            reverse_speed=self._reverse_speed,
-            reverse_correction_speed=self._reverse_correction_speed,
-            yaw_speed=math.radians(self._yaw_speed_deg),
-            min_yaw_speed=math.radians(self._min_yaw_speed_deg),
-            stop_lead_s=self._stop_lead_s,
-            stop_speed_m_s=self._stop_speed,
-            stop_yaw_rate_rad_s=self._stop_yaw_rate,
-            settle_s=self._settle_s,
-            stall_s=self._stall_s,
-        )
-        trace = MotionTrace(
-            job["initial"],
-            plan,
-            {
-                "speed_m_s": self._speed,
-                "min_speed_m_s": self._min_speed,
-                "yaw_speed_deg_s": self._yaw_speed_deg,
-                "min_yaw_speed_deg_s": self._min_yaw_speed_deg,
-                "distance_scale": self._distance_scale,
-                "yaw_scale": self._yaw_scale,
-                "stop_lead_s": self._stop_lead_s,
-                "lease_s": self._lease_s,
-                "loop_hz": self._loop_hz,
-            },
-        )
-        job["trace"] = trace
-        trace.add("start", target=controller.target, admission=job["admission"])
-        period_s = 1.0 / self._loop_hz
-
+        controller = None
+        trace = None
         try:
+            now0 = float(self.tracker.clock())
+            controller = Q5RelativeController(
+                job["initial"],
+                plan,
+                now0,
+                speed=self._speed,
+                min_speed=self._min_speed,
+                reverse_speed=self._reverse_speed,
+                reverse_correction_speed=self._reverse_correction_speed,
+                yaw_speed=math.radians(self._yaw_speed_deg),
+                min_yaw_speed=math.radians(self._min_yaw_speed_deg),
+                stop_lead_s=self._stop_lead_s,
+                stop_speed_m_s=self._stop_speed,
+                stop_yaw_rate_rad_s=self._stop_yaw_rate,
+                settle_s=self._settle_s,
+                stall_s=self._stall_s,
+            )
+            trace = MotionTrace(
+                job["initial"],
+                plan,
+                {
+                    "speed_m_s": self._speed,
+                    "min_speed_m_s": self._min_speed,
+                    "yaw_speed_deg_s": self._yaw_speed_deg,
+                    "min_yaw_speed_deg_s": self._min_yaw_speed_deg,
+                    "distance_scale": self._distance_scale,
+                    "yaw_scale": self._yaw_scale,
+                    "stop_lead_s": self._stop_lead_s,
+                    "lease_s": self._lease_s,
+                    "loop_hz": self._loop_hz,
+                },
+            )
+            job["trace"] = trace
+            trace.add("start", target=controller.target, admission=job["admission"])
+            period_s = 1.0 / self._loop_hz
             while True:
                 with self._command_lock:
                     if job["cancel"].is_set():
@@ -748,7 +776,8 @@ class Plugin:
             if job["cancel"].is_set() and status != "completed":
                 status = "cancelled"
         except Exception as exc:
-            trace.add("exception", error=str(exc), type=type(exc).__name__)
+            if trace is not None:
+                trace.add("exception", error=str(exc), type=type(exc).__name__)
             result["error"] = str(exc)
             job["cancel"].set()
             if isinstance(exc, SafetyViolation):
@@ -763,12 +792,13 @@ class Plugin:
             else:
                 stopped = True  # Controller already verified 0.5 s zero-speed settle.
 
-            result.update(controller.error)
-            result["corrections"] = controller.corrections
-            result["target"] = controller.target
+            if controller is not None:
+                result.update(controller.error)
+                result["corrections"] = controller.corrections
+                result["target"] = controller.target
             result["stop_confirmed_by_feedback"] = stopped
             result["odom_source"] = ODOM_TOPIC
-            if status == "error" or result.get("error"):
+            if trace is not None and (status == "error" or result.get("error")):
                 result["motion_trace"] = trace.export(full=True)
 
             summary = self._save_diagnostics(job["id"], status, result)
@@ -800,5 +830,13 @@ class Plugin:
             self._notify(job["id"], status, summary, CARD)
 
 
-def make_plugin(plugin_config: dict, namespace: str, executor, client) -> Plugin:
-    return Plugin(plugin_config, namespace, executor, client, gate_http_responses=True)
+def make_plugin(
+    plugin_config: dict,
+    namespace: str,
+    executor,
+    client,
+    router: BaseCommandRouter | None = None,
+) -> Plugin:
+    return Plugin(
+        plugin_config, namespace, executor, client, gate_http_responses=True, router=router
+    )

@@ -10,8 +10,6 @@ from common.motion.relative import (
     DifferentialRelativeController,
     MotionSafety,
     SafetyViolation,
-    clamp,
-    coerce_number,
     finite_number as _finite,
     plan_relative_move as _plan_relative_move,
     quat_to_rpy,
@@ -216,9 +214,5 @@ __all__ = [
     "Q5OdomTracker",
     "Q5RelativeController",
     "SafetyViolation",
-    "clamp",
-    "coerce_number",
     "plan_relative_move",
-    "quat_to_rpy",
-    "wrap",
 ]
