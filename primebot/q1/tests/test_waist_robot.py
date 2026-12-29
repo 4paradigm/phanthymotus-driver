@@ -768,7 +768,9 @@ class WaistDomainTest(unittest.TestCase):
             for case in loader.loadTestsFromTestCase(cls):
                 robot, canvas = case.domains()
                 with patch.object(unittest.defaultTestLoader, "testNamePatterns", [case.id()]):
-                    self.assertEqual(case.domains(), (robot, canvas))
+                    selected, = unittest.defaultTestLoader.loadTestsFromTestCase(cls)
+                    self.assertEqual(selected.id(), case.id())
+                    self.assertEqual(selected.domains(), (robot, canvas))
                 self.assertNotEqual(robot, canvas)
                 self.assertTrue(used.isdisjoint((robot, canvas)), case.id())
                 used.update((robot, canvas))
