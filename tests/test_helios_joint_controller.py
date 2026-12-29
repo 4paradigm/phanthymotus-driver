@@ -207,9 +207,90 @@ def test_lease_loss_never_sends_motion_or_reacquires():
         ws.lease_lost = True
         with pytest.raises(RuntimeError, match="lease was lost"):
             await adapter.move((20,) * 7, 10)
-        with pytest.raises(RuntimeError, match="lease is not held"):
-            await adapter.stop()
+        # Nothing was submitted, so there is nothing to halt or cancel.
+        await adapter.stop()
         assert ws.sent == []
+
+    asyncio.run(check())
+
+
+def test_stop_halts_and_cancels_after_the_lease_is_lost_mid_motion():
+    async def check():
+        adapter, ws = session("left")
+        task = await adapter.move((10,) * 7, 10)
+        assert task
+        # Another HMI client takes control while the arm is moving.
+        adapter.owned = False
+        adapter.lease_error = "iNex control lease was lost"
+        ws.sent.clear()
+        await adapter.stop()
+        assert [name for name, _ in ws.sent] == ["robot/halt", "plan/cancel"]
+        assert adapter.task is None and adapter.phase is None
+
+    asyncio.run(check())
+
+
+def test_lease_loss_notification_during_stop_does_not_abort_the_stop():
+    async def check():
+        adapter, ws = session("left")
+        await adapter.move((10,) * 7, 10)
+        ws.sent.clear()
+        ws.lease_lost = True
+        await adapter.stop()
+        assert [name for name, _ in ws.sent] == ["robot/halt", "plan/cancel"]
+        assert adapter.owned is False and adapter.task is None
+        with pytest.raises(RuntimeError, match="lease was lost"):
+            await adapter.feedback()
+
+    asyncio.run(check())
+
+
+def test_close_reports_an_unacknowledged_release_after_closing_every_resource(monkeypatch):
+    monkeypatch.setattr(joint_controller, "LEASE_RELEASE_TIMEOUT_S", 0.2)
+
+    async def check():
+        adapter, ws = session("left")
+        send = ws.send_json
+
+        async def ignore_release(request):
+            await send(request)
+            if request["method"] == "session/release":
+                ws.reply = None  # the vendor server never answers
+
+        ws.send_json = ignore_release
+        ws.close = AsyncMock()
+        adapter.client = Mock(close=AsyncMock())
+        with pytest.raises(joint_controller.LeaseReleaseUnconfirmed, match="within 0.2 s"):
+            await adapter.close()
+        ws.close.assert_awaited_once()
+        adapter.client.close.assert_awaited_once()
+        assert adapter.owned is False
+
+    asyncio.run(check())
+
+
+def test_close_waits_beyond_the_normal_rpc_deadline_for_session_release(monkeypatch):
+    monkeypatch.setattr(joint_controller, "RPC_REPLY_TIMEOUT_S", 0.1)
+
+    async def check():
+        adapter, ws = session("left")
+        send = ws.send_json
+        delayed = {}
+
+        async def slow_release(request):
+            await send(request)
+            if request["method"] == "session/release":
+                delayed["reply"], ws.reply = ws.reply, None
+                asyncio.get_running_loop().call_later(0.3, lambda: setattr(ws, "reply", delayed["reply"]))
+            elif request["method"] == "session/status":
+                ws.reply["result"] = {"mine": False}
+
+        ws.send_json = slow_release
+        ws.frame_interval = 0.01  # let the delayed reply be scheduled
+        ws.close = AsyncMock()
+        adapter.client = Mock(close=AsyncMock())
+        await adapter.close()
+        assert [name for name, _ in ws.sent] == ["session/release", "session/status"]
 
     asyncio.run(check())
 
@@ -250,14 +331,15 @@ def test_native_stop_does_not_release_a_nonempty_queue_or_replay_over_websocket(
         adapter.phase = "running"
         commands = []
 
-        async def native(action, args):
-            commands.append(action)
+        async def native(action, args, **options):
+            commands.append((action, options.get("lease", True)))
             return {"queue_is_cleared": False}
 
         adapter._native_command = native
         with pytest.raises(RuntimeError, match="queue was not confirmed empty"):
             await adapter.stop()
-        assert commands == ["halt", "cancel", "query"]
+        # Stop never needs the lease: halt, cancel and query skip renewal.
+        assert commands == [("halt", False), ("cancel", False), ("query", False)]
         assert ws.sent == []
         assert adapter.task == "held-task"
 

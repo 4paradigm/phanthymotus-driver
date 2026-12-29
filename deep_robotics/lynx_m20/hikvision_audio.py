@@ -16,7 +16,24 @@ from requests import exceptions as http_errors
 from requests.adapters import HTTPAdapter
 
 from audio_common import FRAME_BYTES
-from hikvision_client import credentials_from_config, tls_settings
+from hikvision_client import credentials_from_config
+from pathlib import PurePosixPath
+
+
+def tls_settings(cfg):
+    """Require a per-device TLS name and a mounted trust certificate."""
+    ipaddress.IPv4Address(cfg.get("host", "10.21.31.64"))
+    name = cfg.get("tls_server_name")
+    if (not isinstance(name, str) or not name or len(name) > 253
+            or any(c in name for c in "/\\:@?#\r\n")):
+        raise ValueError("invalid TLS server name")
+    ca_file = cfg.get("tls_ca_file")
+    if not ca_file:
+        raise ValueError("custom TLS identity requires mounted trust certificate")
+    ca = PurePosixPath(ca_file)
+    if not ca.is_absolute() or ca.parent != PurePosixPath("/run/secrets/hikvision"):
+        raise ValueError("mount TLS trust certificate under /run/secrets/hikvision")
+    return name, str(ca_file)
 
 
 class DeviceTLSAdapter(HTTPAdapter):
@@ -89,7 +106,7 @@ class HikvisionTransport:
         session.trust_env = False
         session.auth = HTTPDigestAuth(*values)
         if self.config.get("scheme", "https") == "https":
-            name, ca_file = tls_settings(self.config, require_ca=True)
+            name, ca_file = tls_settings(self.config)
             session.verify = str(ca_file)
             host = str(ipaddress.IPv4Address(self.config.get("host", "10.21.31.64")))
             session.mount(f"https://{host}/", DeviceTLSAdapter(name))
@@ -209,8 +226,8 @@ class AudioSession:
         self.transport = transport
         self._api = threading.RLock()
         self._lock = threading.RLock()
-        self._worker = None
-        self._stats = self._initial()
+        self._workers = {}
+        self._stats = {"rx": self._initial()}
         self._open = False
         self._cleanup_error = None
 
@@ -224,12 +241,12 @@ class AudioSession:
         if direction != "rx":
             raise ValueError("microphone capture only")
         with self._lock:
-            return {**self._stats, "backend": "hikvision",
+            return {**self._stats[direction], "backend": "hikvision",
                     "session_open": self._open, "session_error": self._cleanup_error,
                     "cleanup_failures": list(getattr(self.transport, "cleanup_failures", []))}
 
     def _close_if_idle(self):
-        if self._worker is not None or not self._open:
+        if self._workers or not self._open:
             return
         try:
             self.transport.close()
@@ -244,7 +261,7 @@ class AudioSession:
         with self._api, self._lock:
             if cancelled is not None and cancelled.is_set():
                 return self.info(direction)
-            if self._worker is not None:
+            if direction in self._workers:
                 return self.info(direction)
             if self._cleanup_error:
                 self._close_if_idle()
@@ -262,17 +279,23 @@ class AudioSession:
             if cancelled is not None and cancelled.is_set():
                 self._close_if_idle()
                 return self.info(direction)
-            self._stats = self._initial()
-            self._stats["state"] = "starting"
+            self._stats[direction] = self._initial()
+            self._stats[direction]["state"] = "starting"
             cancel = threading.Event()
             thread = threading.Thread(target=self._run, args=(cancel, emit),
                                       name="m20-audio-rx", daemon=True)
-            self._worker = (thread, cancel)
-            thread.start()
+            self._workers[direction] = (thread, cancel)
+            try:
+                thread.start()
+            except BaseException:
+                self._workers.pop(direction)
+                self._stats[direction]["state"] = "error"
+                self._close_if_idle()
+                raise
             return self.info(direction)
 
     def _run(self, cancel, emit):
-        state = self._stats
+        state = self._stats["rx"]
 
         def receive(data):
             if not cancel.is_set():
@@ -310,7 +333,7 @@ class AudioSession:
         finally:
             with self._lock:
                 state["state"] = "error" if state["last_error"] else "idle"
-                self._worker = None
+                self._workers.pop("rx", None)
                 self._close_if_idle()
                 if self._cleanup_error:
                     state["state"] = "error"
@@ -320,20 +343,23 @@ class AudioSession:
             raise ValueError("microphone capture only")
         with self._api:
             with self._lock:
-                item = self._worker
+                item = self._workers.get(direction)
                 if item:
                     item[1].set()
-                    self._stats["state"] = "stopping"
+                    self._stats[direction]["state"] = "stopping"
             if item:
-                item[0].join(25)
+                # Allow a connect/read timeout plus scheduling slack before reporting a stuck stream.
+                item[0].join(6)
                 if item[0].is_alive():
                     with self._lock:
-                        self._stats["state"] = "error"
-                        self._stats["last_error"] = "worker_stop_timeout"
+                        self._stats[direction]["state"] = "error"
+                        self._stats[direction]["last_error"] = "worker_stop_timeout"
                     return self.info(direction)
             with self._lock:
                 if self._cleanup_error and item is None:
                     self._close_if_idle()
-                if not self._cleanup_error and self._worker is None:
-                    self._stats["state"] = "idle"
+                if self._cleanup_error:
+                    self._stats[direction]["state"] = "error"
+                elif direction not in self._workers:
+                    self._stats[direction]["state"] = "idle"
                 return self.info(direction)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+import threading
 import unittest
 from collections import OrderedDict
 from pathlib import Path
@@ -29,6 +30,116 @@ class DriverBundleCollectionTests(unittest.TestCase):
         plugin = object()
         bundle = DriverBundle([plugin])
         self.assertEqual(bundle.plugins, [plugin])
+
+
+class RegistrationTests(unittest.TestCase):
+    def test_refresh_event_wakes_registration_before_heartbeat_timeout(self):
+        refresh = threading.Event()
+        waiting = threading.Event()
+        posted_again = threading.Event()
+        workers = []
+        requests = []
+        wait = refresh.wait
+
+        def tracked_wait(timeout):
+            self.assertEqual(timeout, 30)
+            waiting.set()
+            return wait(timeout)
+
+        def post(request, **_kwargs):
+            requests.append(request)
+            if len(requests) == 2:
+                posted_again.set()
+                raise SystemExit
+            return io.BytesIO()
+
+        def start_worker(*args, **kwargs):
+            target = kwargs.pop("target")
+
+            def run():
+                try:
+                    target()
+                except SystemExit:
+                    pass
+
+            worker = threading.Thread(*args, target=run, **kwargs)
+            workers.append(worker)
+            return worker
+
+        with (patch.object(refresh, "wait", side_effect=tracked_wait),
+              patch.object(vendor_runtime, "threading", SimpleNamespace(Thread=start_worker)),
+              patch("urllib.request.urlopen", side_effect=post)):
+            vendor_runtime.start_registration(
+                9000, {}, "armcafe", refresh_event=refresh, min_refresh_interval_s=0,
+            )
+            try:
+                self.assertTrue(waiting.wait(2))
+                self.assertEqual(len(requests), 1)
+                refresh.set()
+                self.assertTrue(posted_again.wait(2))
+            finally:
+                refresh.set()
+                workers[0].join(timeout=2)
+        self.assertFalse(workers[0].is_alive())
+        self.assertEqual([request.get_method() for request in requests], ["POST", "POST"])
+
+    def test_refresh_event_coalesces_bursts_and_retains_trailing_update(self):
+        import time
+
+        refresh = threading.Event()
+        first_waiting = threading.Event()
+        done = threading.Event()
+        workers = []
+        timestamps = []
+        wait = refresh.wait
+
+        def tracked_wait(timeout):
+            if len(timestamps) == 1:
+                first_waiting.set()
+            return wait(timeout)
+
+        def post(request, **_kwargs):
+            timestamps.append(time.monotonic())
+            if len(timestamps) == 2:
+                # Trigger another update while POST #2 is in flight; it must not be lost.
+                refresh.set()
+            elif len(timestamps) == 3:
+                done.set()
+                raise SystemExit
+            return io.BytesIO()
+
+        def start_worker(*args, **kwargs):
+            target = kwargs.pop("target")
+
+            def run():
+                try:
+                    target()
+                except SystemExit:
+                    pass
+
+            worker = threading.Thread(*args, target=run, **kwargs)
+            workers.append(worker)
+            return worker
+
+        with (patch.object(refresh, "wait", side_effect=tracked_wait),
+              patch.object(vendor_runtime, "threading", SimpleNamespace(Thread=start_worker)),
+              patch("urllib.request.urlopen", side_effect=post)):
+            vendor_runtime.start_registration(
+                9000, {}, "armcafe", refresh_event=refresh, min_refresh_interval_s=0.12,
+            )
+            try:
+                self.assertTrue(first_waiting.wait(2))
+                # Burst of rapid menu updates within the cooldown window coalesces into POST #2.
+                for _ in range(5):
+                    refresh.set()
+                self.assertTrue(done.wait(2))
+            finally:
+                refresh.set()
+                workers[0].join(timeout=2)
+        self.assertFalse(workers[0].is_alive())
+        self.assertEqual(len(timestamps), 3)
+        self.assertGreaterEqual(timestamps[1] - timestamps[0], 0.1)
+        self.assertGreaterEqual(timestamps[2] - timestamps[1], 0.1)
 
 
 class DriverLifecycleTests(unittest.TestCase):
@@ -195,6 +306,97 @@ class ResponseGateMarkerTests(unittest.TestCase):
                                         "action_id": "aid"})
         self.assertEqual(bundle.released, [])
         self.assertEqual(result["action_id"], "aid")
+
+
+class BrowserOriginBlockingTests(unittest.TestCase):
+    """Contract tests for `vendor_runtime.make_handler(..., block_browser=...)`."""
+
+    def _start_server(self, *, block_browser: bool, upload_max_bytes: int | None = None):
+        from http.server import ThreadingHTTPServer
+
+        class _StubBundle:
+            def get_all_tools(self):
+                return []
+
+            def dispatch(self, name, args):
+                return {"ok": True}
+
+        bundle = _StubBundle()
+        handler_cls = vendor_runtime.make_handler(
+            lambda: bundle,
+            "test-server",
+            "test-driver",
+            upload_max_bytes=upload_max_bytes,
+            block_browser=block_browser,
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_port
+
+    def _request(self, port: int, method: str, path: str, *, body: bytes = b"", headers: dict | None = None):
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            raw = resp.read()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, hdrs, raw
+        finally:
+            conn.close()
+
+    def test_block_browser_rejects_origin_and_options_without_cors(self):
+        port = self._start_server(block_browser=True, upload_max_bytes=1024)
+        rpc_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
+
+        # Non-browser loopback calls succeed and emit no wildcard CORS headers
+        st, hdrs, _ = self._request(port, "GET", "/health")
+        self.assertEqual(st, 200)
+        self.assertNotIn("access-control-allow-origin", hdrs)
+
+        st, hdrs, _ = self._request(
+            port, "POST", "/mcp", body=rpc_body, headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st, 200)
+        self.assertNotIn("access-control-allow-origin", hdrs)
+
+        # Any browser Origin header is rejected with 403 on GET, /mcp, and /file/upload
+        for method, path, body in (
+            ("GET", "/health", b""),
+            ("POST", "/mcp", rpc_body),
+            ("POST", "/file/upload", b"x"),
+        ):
+            st, hdrs, _ = self._request(
+                port,
+                method,
+                path,
+                body=body,
+                headers={"Origin": "https://evil.example", "Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 403, f"{method} {path} with Origin must be 403")
+            self.assertNotIn("access-control-allow-origin", hdrs)
+
+        # Preflight OPTIONS is refused with 405 and no CORS headers
+        st, hdrs, _ = self._request(
+            port, "OPTIONS", "/mcp", headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(st, 405)
+        self.assertNotIn("access-control-allow-origin", hdrs)
+
+    def test_default_block_browser_false_preserves_wildcard_cors(self):
+        port = self._start_server(block_browser=False)
+
+        st, hdrs, _ = self._request(port, "OPTIONS", "/mcp", headers={"Origin": "https://ui.example"})
+        self.assertEqual(st, 204)
+        self.assertEqual(hdrs.get("access-control-allow-origin"), "*")
+
+        st, hdrs, _ = self._request(port, "GET", "/health", headers={"Origin": "https://ui.example"})
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("access-control-allow-origin"), "*")
 
 
 if __name__ == "__main__":

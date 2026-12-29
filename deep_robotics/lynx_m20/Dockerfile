@@ -6,7 +6,7 @@ ARG PYPI_MIRROR=https://pypi.org/simple/
 # NumPy validates and samples dense PointCloud2 frames without a Python loop over points.
 RUN apt-get update && apt-get install -y --no-install-recommends python3-pip python3-numpy python3-colcon-common-extensions ros-humble-rmw-fastrtps-cpp alsa-utils && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /tmp/lynx-m20-requirements.txt
-RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/lynx-m20-requirements.txt && rm /tmp/lynx-m20-requirements.txt
+RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/lynx-m20-requirements.txt
 COPY deep-robotics-msg-${DEEP_ROBOTICS_MSG_REV}.zip /tmp/deep-robotics-msg.zip
 RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -c - && \
     mkdir -p /lynx_m20_ws/src && \
@@ -16,7 +16,8 @@ RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -
     rm -rf /tmp/deep-robotics-msg.zip /tmp/deep-robotics-msg-unpacked
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py device.py basic_server.py domain_bridge.py battery.py battery_plugin.py config.yaml driver.yaml fastdds-robot.xml.in audio_common.py hikvision_audio.py hikvision_client.py microphone.py /work/deep_robotics/lynx_m20/
+COPY main.py device.py basic_server.py domain_bridge.py m20_model.py battery.py battery_plugin.py gas_sensor.py config.yaml driver.yaml fastdds-robot.xml.in audio_common.py hikvision_audio.py hikvision_client.py microphone.py /work/deep_robotics/lynx_m20/
+COPY resource/ /work/deep_robotics/lynx_m20/resource/
 COPY deploy/ /deploy/
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 RCUTILS_COLORIZED_OUTPUT=0 PYTHONUNBUFFERED=1 PYTHONPATH=/work
 EXPOSE 15716

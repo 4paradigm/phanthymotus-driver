@@ -25,7 +25,7 @@ class DeploymentTests(unittest.TestCase):
         config["audio"]["hikvision"]["exclusive"] = True
         config["microphone"]["enabled"] = True
         config["battery"]["enabled"] = False
-        nodes = SimpleNamespace(is_pro=True, core=Mock(), robot=Mock(), close=Mock())
+        nodes = SimpleNamespace(streams={}, rtsp_streams={}, state_output=[], is_pro=True, core=Mock(), robot=Mock(), close=Mock())
         chunk = type("AudioChunk", (), {})
         with patch.dict("os.environ", {"M20_MODEL_VARIANT": "pro"}, clear=True), \
              patch.object(device, "M20Nodes", return_value=nodes), \
@@ -42,7 +42,7 @@ class DeploymentTests(unittest.TestCase):
         svc=yaml.safe_load((DRIVER/"deploy/alsa.override.yml").read_text())["services"]["deep-robotics-lynx-m20"]
         self.assertEqual(["/dev/snd:/dev/snd"],svc["devices"])
         self.assertEqual("true",svc["environment"]["M20_ALSA_PASSTHROUGH"])
-        with patch.dict("os.environ",{},clear=True),patch.object(device,"M20Nodes", return_value=SimpleNamespace(is_pro=False, core=Mock(), robot=Mock(), close=Mock())) as nodes:
+        with patch.dict("os.environ",{},clear=True),patch.object(device,"M20Nodes", return_value=SimpleNamespace(streams={}, rtsp_streams={}, state_output=[], is_pro=False, core=Mock(), robot=Mock(), close=Mock())) as nodes:
             plugins = device.build_plugins({"microphone":{"enabled":True},"audio":{"backend":"alsa"},"battery":{"enabled":False}},"test",SimpleNamespace(executor_robot=Mock()))
             microphone = next(plugin for plugin in plugins if isinstance(plugin, MicrophonePlugin))
             self.assertEqual("error", microphone.dispatch("info", {} )["state"])
@@ -51,7 +51,7 @@ class DeploymentTests(unittest.TestCase):
 
     def test_disabled_microphone_ignores_unrelated_audio_backend(self):
         config = {"microphone": {"enabled": False}, "audio": {"backend": "invalid"}, "battery": {"enabled": False}}
-        nodes = SimpleNamespace(is_pro=False, core=Mock(), robot=Mock(), close=Mock())
+        nodes = SimpleNamespace(streams={}, rtsp_streams={}, state_output=[], is_pro=False, core=Mock(), robot=Mock(), close=Mock())
         with patch.object(device, "M20Nodes", return_value=nodes):
             plugins = device.build_plugins(config, "test", SimpleNamespace(executor_robot=Mock()))
         self.assertFalse(any(isinstance(plugin, MicrophonePlugin) for plugin in plugins))

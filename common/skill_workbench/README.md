@@ -1,6 +1,8 @@
 # 共用录制技能工作台
 
-共用实现位于 `common/skill_workbench`。G1 的 `g1_teaching` 和库瓦索的 `kuavo5w_teaching` 各自提供设备适配器；两款驱动都随已有的 `common/` 构建上下文加载该包，不引用另一款驱动。以下操作以 G1 为例，库瓦索步骤见[库瓦索说明](../../lejurobot/kuavo5-w/kuavo_teleop/README.md)。
+G1、库瓦索 5-W 和智元 A3 Ultra 通过各自的设备适配器使用同一套示教服务和页面。以下操作以 G1 为例，其他机型见[库瓦索说明](../../lejurobot/kuavo5-w/kuavo_teleop/README.md)和 [A3 画布操作](../../agibot/A3/README.md#画布操作)。
+
+工作台从 `info.presentation` 读取可选能力。`manage_recordings=true` 开启命名、覆盖、删除和连续录制。`trial_speed=true` 开启试运行倍速选择，并在预览和执行时传入同一 `speed_scale`。未声明的功能默认关闭。自动执行选项由 `info.execution_policy.supported` 单独控制，权限检查仍由各自的服务执行。
 
 用 PICO 遥操示范一段双臂动作，试运行确认效果后保存成普通 Skill。Agent 通过既有的 `activate_skill` 调用它，回放由 G1 原有的 `teleop_control` 录制 / 回放 / 停止接口完成，不另建运动控制器。
 

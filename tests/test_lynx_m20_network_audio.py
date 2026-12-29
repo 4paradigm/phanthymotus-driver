@@ -257,8 +257,8 @@ class TransportTests(unittest.TestCase):
         import io, requests
         from unittest.mock import patch
         from hikvision_audio import HikvisionTransport, DeviceTLSAdapter
-        cfg={"host":"10.21.31.64","scheme":"https","credential_file":"/run/secrets/m20_hikvision.json",
-             "tls_ca_file":"/run/secrets/m20_hikvision_device_cert.pem",
+        cfg={"host":"10.21.31.64","scheme":"https","credential_file":"/run/secrets/hikvision/m20_hikvision.json",
+             "tls_ca_file":"/run/secrets/hikvision/m20_hikvision_device_cert.pem",
              "tls_server_name":"f74c63dd8978f53f1d0e7766cc6c7a5d"}
         with patch("hikvision_client.Path.open",return_value=io.BytesIO(b'{"username":"u","password":"p"}')):
             session=HikvisionTransport(cfg)._session()
@@ -296,3 +296,18 @@ class TransportTests(unittest.TestCase):
         self.assertEqual([bytes([255])*160],received)
 
 if __name__=="__main__": unittest.main()
+
+
+def test_worker_launch_failure_releases_channel():
+    from unittest.mock import Mock, patch
+
+    transport = Mock()
+    transport.cleanup_failures = []
+    audio = AudioSession(transport)
+    with patch("threading.Thread.start", side_effect=RuntimeError("no worker")):
+        try:
+            audio.start("rx", lambda data: None)
+        except RuntimeError:
+            pass
+    transport.close.assert_called_once()
+    assert not audio.info("rx")["session_open"]

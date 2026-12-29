@@ -163,6 +163,9 @@ class CoreBridge:
 
 
 def _publish_core(profile, domain, lanes, stop, ready):
+    from common import logsafe
+    logsafe.install(check_fd=False)
+
     # A spawned child selects its own profile before any ROS participant.
     for key in ("FASTDDS_DEFAULT_PROFILES_FILE", "FASTDDS_BUILTIN_TRANSPORTS",
                 "ROS_DISCOVERY_SERVER", "ROS_SUPER_CLIENT"):
@@ -171,8 +174,6 @@ def _publish_core(profile, domain, lanes, stop, ready):
     os.environ["ROS_DOMAIN_ID"] = str(domain)
     os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
     os.environ["ROS_LOCALHOST_ONLY"] = "0"
-    from common import logsafe
-    logsafe.install(check_fd=False)
 
     import rclpy
     from rclpy.node import Node
@@ -203,6 +204,7 @@ def _publish_core(profile, domain, lanes, stop, ready):
                         token, queued_at, encoded = data
                         with generation.epoch.get_lock():
                             age_ms = round((time.monotonic() - queued_at) * 1000)
+                            # Drop capture older than five 40 ms ASR packets.
                             if generation.epoch.value == token and age_ms <= 200:
                                 generation.max_wait_ms.value = max(generation.max_wait_ms.value, age_ms)
                                 publisher.publish(deserialize_message(encoded, msg_type))

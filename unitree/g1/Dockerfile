@@ -51,6 +51,8 @@ COPY resource/       /work/resource/
 COPY common/ /work/common/
 COPY main.py   /work/main.py
 COPY device.py /work/device.py
+COPY camera_specs.py /work/camera_specs.py
+COPY loco_servo.py /work/loco_servo.py
 COPY led_control.py /work/led_control.py
 COPY rpc_proxy.py /work/rpc_proxy.py
 COPY ext_devices.py /work/ext_devices.py
@@ -65,7 +67,7 @@ COPY controlled_spatial_map.py /work/controlled_spatial_map.py
 COPY pointcloud_utils.py /work/pointcloud_utils.py
 COPY av_recording.py /work/av_recording.py
 COPY servo.py /work/servo.py
-COPY arm_sdk.py /work/arm_sdk.py
+COPY arm_sdk.py waist.py /work/
 COPY trajectory.py trajectory_control.py playback_speed.py /work/
 COPY teaching.py /work/teaching.py
 COPY arm_stream.py low_state.py sdk_adapter.py motion_control.py teleop_control.py teleop_bus.py ros_spin.py /work/
