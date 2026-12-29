@@ -17,6 +17,7 @@ import re
 import signal
 import socket
 import threading
+import time
 from collections.abc import Mapping
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -81,10 +82,23 @@ class DualDomainROS2:
         self._threads: list[threading.Thread] = []
 
     def start_spin(self) -> None:
+        from rclpy.exceptions import InvalidHandle
+
         def spin(executor, context, label):
+            recoveries = 0
             try:
                 while self.rclpy.ok(context=context):
-                    executor.spin_once(timeout_sec=0.1)
+                    try:
+                        executor.spin_once(timeout_sec=0.1)
+                    except InvalidHandle:
+                        if not self.rclpy.ok(context=context):
+                            break
+                        # Another card can remove and destroy a node while the
+                        # executor is waiting on its previous set of entities.
+                        recoveries += 1
+                        if recoveries == 1 or recoveries % 100 == 0:
+                            print(f"[ros2] {label} recovering destroyed entity handle (count={recoveries})", flush=True)
+                        time.sleep(.01)
             except Exception as exc:
                 print(f"[ros2] {label} executor stopped: {exc}", flush=True)
 
