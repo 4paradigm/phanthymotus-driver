@@ -40,7 +40,7 @@ DESCRIPTOR = {
 class VelocityStream:
     """One subscription's vendor output and command admission state."""
 
-    def __init__(self, *, clock=None, wall_clock=None, output=None, dry_run=False):
+    def __init__(self, *, clock=None, wall_clock=None, output=None, dry_run=True):
         self.clock = clock or time.monotonic
         self.wall_clock = wall_clock or time.time
         self.velocity = ZERO
@@ -169,7 +169,7 @@ class LocoServoCard:
         definition = tool(
             self.PREFIX,
             "actuator",
-            "Q1 base velocity servo for continuous control. The input is a motus.control/1 twist stream; dry-run is the default. Set Q1_ENABLE_LIVE_SERVO=1 explicitly for live motion.",
+            "Q1 base velocity servo for continuous control. The input is a motus.control/1 twist stream; dry-run is the default. Set Q1_ENABLE_LIVE_SERVO=1 explicitly for live motion because the vendor child process owns the final hardware publisher.",
             schema,
             topic_in=[{
                 "format": "control/velocity",

@@ -416,6 +416,75 @@ class MotionServoOwnershipTest(unittest.TestCase):
         self.assertIsNone(controller.servo_transition_thread)
         self.assertIsNone(controller.servo_transition_error)
 
+    def test_close_joins_active_and_previously_cancelled_transitions_before_destroying_ros(self):
+        module = load_motion_module()
+        for already_cancelled in (False, True):
+            with self.subTest(already_cancelled=already_cancelled):
+                controller = self.controller(module)
+                controller.closing = threading.Event()
+                controller.worker = None
+                controller.executor = Mock()
+                controller.node = Mock()
+                controller.servo_transitioning = True
+                transition = Mock()
+                transition.is_alive.return_value = False
+                controller.servo_transition_thread = transition
+                if already_cancelled:
+                    controller._cancel_servo_transition_locked()
+
+                def join(*, timeout):
+                    self.assertEqual(timeout, 3)
+                    self.assertTrue(controller.servo_transition_cancel.is_set())
+                    controller.executor.shutdown.assert_not_called()
+                    controller.node.destroy_node.assert_not_called()
+
+                transition.join.side_effect = join
+                controller.close()
+
+                transition.join.assert_called_once_with(timeout=3)
+                controller.executor.shutdown.assert_called_once_with()
+                controller.node.destroy_node.assert_called_once_with()
+
+    def test_close_preserves_ros_while_cancelled_transition_still_runs(self):
+        module = load_motion_module()
+        controller = self.controller(module)
+        controller.closing = threading.Event()
+        controller.worker = None
+        controller.executor = Mock()
+        controller.node = Mock()
+        controller.servo_transitioning = True
+        transition = Mock()
+        transition.is_alive.return_value = True
+        controller.servo_transition_thread = transition
+
+        controller.close()
+
+        transition.join.assert_called_once_with(timeout=3)
+        self.assertTrue(controller.servo_transition_cancel.is_set())
+        controller.executor.shutdown.assert_not_called()
+        controller.node.destroy_node.assert_not_called()
+
+    def test_cancelled_transition_exits_before_its_thread_handle_is_replaced(self):
+        module = load_motion_module()
+        controller = self.controller(module)
+        transition = Mock()
+        transition.is_alive.return_value = True
+        controller.servo_transitioning = True
+        controller.servo_transition_thread = transition
+        controller._cancel_servo_transition_locked()
+
+        with patch.object(module, "Thread") as thread:
+            controller._start_servo_transition_locked()
+            thread.assert_not_called()
+            self.assertIs(controller.servo_transition_thread, transition)
+            self.assertFalse(controller.servo_transitioning)
+
+            transition.is_alive.return_value = False
+            controller._start_servo_transition_locked()
+            thread.return_value.start.assert_called_once_with()
+            self.assertIs(controller.servo_transition_thread, thread.return_value)
+            self.assertTrue(controller.servo_transitioning)
+
     def test_servo_source_lease_uses_an_int32_timeout(self):
         motion_module = load_motion_module()
         controller = self.controller(motion_module)

@@ -159,9 +159,9 @@ class AdmissionTest(unittest.TestCase):
         card.executor.remove_node.assert_called_once_with(node)
         node.destroy_node.assert_called_once_with()
 
-    def test_new_stream_is_live_capable_and_idle_until_the_first_command(self):
+    def test_new_stream_defaults_to_dry_run_and_waits_for_the_first_command(self):
         stream = VelocityStream()
-        self.assertFalse(stream.dry_run)
+        self.assertTrue(stream.dry_run)
         self.assertEqual(stream.info()["state"], "idle")
 
     def test_link_rejection_does_not_record_a_submitted_sequence(self):

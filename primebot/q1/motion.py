@@ -404,7 +404,7 @@ class MotionController:
 
     def _start_servo_transition_locked(self):
         """Start one bounded WALK transition without blocking the DDS link."""
-        if getattr(self, "servo_transitioning", False):
+        if self.servo_transition_thread is not None and self.servo_transition_thread.is_alive():
             return
         self.servo_transition_generation += 1
         generation = self.servo_transition_generation
@@ -426,7 +426,7 @@ class MotionController:
         self.servo_transition_generation += 1
         self.servo_transition_cancel.set()
         self.servo_transitioning = False
-        self.servo_transition_thread = None
+        # Keep the handle until the cancelled worker has left the ROS executor.
         self.servo_transition_error = None
         self.servo_transition_retry_after = 0.0
 
@@ -1032,11 +1032,15 @@ class MotionController:
         self.closing.set()
         self.cancel.set()
         with self.lock:
+            transition = self.servo_transition_thread
             if getattr(self, "servo_transitioning", False):
                 self._cancel_servo_transition_locked()
-            transition = self.servo_transition_thread
         if transition and transition is not current_thread():
             transition.join(timeout=3)
+        if transition and transition.is_alive():
+            print("[loco-servo] shutdown left the WALK transition running; confirm Q1 is stopped", flush=True)
+            # The transition can still be spinning this executor after cancellation.
+            return
         if self.worker:
             # 6 s for return, settle and WALK + 0.5 s to unwind leaves at least
             # 0.5 s of the parent's 7 s for executor shutdown.
