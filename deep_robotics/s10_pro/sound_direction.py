@@ -57,8 +57,8 @@ def validate_calibration(data, device, channels):
     return indices, basis
 
 
-def estimate_signature(samples):
-    """Estimate sub-sample delays on one 64 ms block of selected microphones."""
+def _cross_spectrum(samples):
+    """Return masked pair spectra, before phase normalization."""
     if samples.shape not in ((WINDOW, 3), (WINDOW, 4)) or not np.isfinite(samples).all():
         return None
     count = samples.shape[1]
@@ -81,8 +81,11 @@ def estimate_signature(samples):
     # third edge so a bad peak cannot pass on a zero projection residual.
     ref, other = ([0, 0, 1], [1, 2, 2]) if count == 3 else ([0, 0, 0], [1, 2, 3])
     cross = spectrum[:, other] * spectrum[:, ref].conj()
+    return cross * (useful[:, other] & useful[:, ref])
+
+
+def _delays(cross, count):
     phat = cross / np.maximum(np.abs(cross), 1e-12)
-    phat *= useful[:, other] & useful[:, ref]
     gcc = np.fft.irfft(phat, axis=0)
     nearby = gcc[np.arange(-MAX_LAG, MAX_LAG + 1)]
     delays = []
@@ -106,6 +109,41 @@ def estimate_signature(samples):
     if count == 3 and (polarity < 0 or abs(delays[0] + delays[2] - delays[1]) > MAX_CLOSURE_ERROR):
         return None
     return np.array(delays[:count - 1])
+
+
+def estimate_signature(samples):
+    """Estimate sub-sample delays on one 64 ms block of selected microphones."""
+    cross = _cross_spectrum(samples)
+    return None if cross is None else _delays(cross, samples.shape[1])
+
+
+def pool_signatures(samples):
+    """Average three consecutive cross spectra before PHAT for a weak third mic."""
+    if samples.shape != (3 * WINDOW, 3):
+        return None
+    spectra = []
+    for block in samples.reshape(3, WINDOW, 3):
+        cross = _cross_spectrum(block)
+        if cross is None:
+            return None
+        spectra.append(cross)
+    combined = _delays(sum(spectra), 3)
+    if combined is None:
+        return None
+    # Reject a moving/conflicting source. Each contributing pair must
+    # support the combined delay in at least two of the three blocks.
+    expected = np.r_[combined, combined[1] - combined[0]]
+    support = np.zeros(3, dtype=int)
+    lags = np.arange(-MAX_LAG, MAX_LAG + 1)
+    for cross in spectra:
+        gcc = np.fft.irfft(cross / np.maximum(abs(cross), 1e-12), axis=0)[lags]
+        indices = abs(gcc).argmax(axis=0)
+        peaks = abs(gcc[indices, np.arange(3)])
+        same = abs(lags[indices] - expected) <= 1
+        if np.any(~same & (peaks >= .12)):
+            return None
+        support += same & (peaks >= .045)
+    return combined if np.all(support >= 2) else None
 
 
 def estimate_angle(signature, basis):
@@ -176,6 +214,7 @@ class Estimator:
         self.first = None
         self.next_us = None
         self.previous = None
+        self.recent = deque(maxlen=6)
 
     def push(self, raw, start_us, now_us):
         if (not isinstance(raw, bytes) or len(raw) != FRAME * self.channels * 2
@@ -194,11 +233,26 @@ class Estimator:
         samples = np.vstack((self.first, head))
         self.first = None
         angle = None
-        if self.gate.accepts(samples):
+        active = self.gate.accepts(samples)
+        if len(self.indices) == 3:
+            self.recent.append((active, samples))
+        if active:
             angle = estimate_angle(estimate_signature(samples), self.basis)
         previous, self.previous = self.previous, angle
+        span = 4
         if angle is None or previous is None:
-            return {"state": "no_event"}
+            # For a weak third mic, require two independently observed
+            # 192 ms groups. Never carry a direction into an inactive block.
+            if not active or len(self.recent) < 6:
+                return {"state": "no_event"}
+            flags, blocks = zip(*self.recent)
+            if sum(flags[:3]) < 2 or sum(flags[3:]) < 2:
+                return {"state": "no_event"}
+            previous = estimate_angle(pool_signatures(np.vstack(blocks[:3])), self.basis)
+            angle = estimate_angle(pool_signatures(np.vstack(blocks[3:])), self.basis)
+            if previous is None or angle is None:
+                return {"state": "no_event"}
+            span = 12
         # Require two consecutive agreeing blocks. Circular mean keeps rear
         # observations near +180 instead of averaging +179 and -179 to zero.
         delta = (angle - previous + 180) % 360 - 180
@@ -208,5 +262,5 @@ class Estimator:
         return {"state": "fresh", "trigger": "sound_activity",
                 "angle_deg": 180 if smoothed == -180 else smoothed,
                 "angle_convention": CONVENTION, "timestamp_ms": now_us // 1000,
-                "audio_window_start_us": start_us - 3 * FRAME_US,
+                "audio_window_start_us": self.next_us - span * FRAME_US,
                 "audio_window_end_us": self.next_us}

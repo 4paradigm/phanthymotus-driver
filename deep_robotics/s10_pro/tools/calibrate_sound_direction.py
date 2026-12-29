@@ -21,6 +21,7 @@ if __name__ == "__main__":
         channel_indices,
         estimate_angle,
         estimate_signature,
+        pool_signatures,
         validate_calibration,
     )
 else:
@@ -31,6 +32,7 @@ else:
         channel_indices,
         estimate_angle,
         estimate_signature,
+        pool_signatures,
         validate_calibration,
     )
 
@@ -50,13 +52,28 @@ def signatures(path, mapping):
     gate = ActivityGate()
     accepted = []
     active = 0
+    flags = []
     for start in range(0, frames - WINDOW + 1, WINDOW):
         block = audio[start:start + WINDOW]
-        if gate.accepts(block):
+        flags.append(gate.accepts(block))
+        if flags[-1]:
             active += 1
             signature = estimate_signature(block)
             if signature is not None:
                 accepted.append(signature)
+    if len(indices) == 3 and len(accepted) < max(6, 0.5 * active):
+        # Keep groups independent. Require the same activation and
+        # three-edge consistency as the live estimator's longer window.
+        groups = []
+        eligible = 0
+        for i in range(0, len(flags) - 2, 3):
+            if sum(flags[i:i+3]) >= 2:
+                eligible += 1
+                sig = pool_signatures(audio[i*WINDOW:(i+3)*WINDOW])
+                if sig is not None:
+                    groups.append(sig)
+        if len(groups) >= max(3, .5 * eligible):
+            return channels, np.array(groups)
     if len(accepted) < max(6, 0.5 * active):
         raise ValueError(f"{path}: insufficient consistent signal ({len(accepted)}/{active} active blocks)")
     return channels, np.array(accepted)

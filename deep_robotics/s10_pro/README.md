@@ -120,7 +120,12 @@ least-squares projection to selected channels. Two agreeing 64 ms blocks
 are circularly averaged. In normal mode with three mics, the gate also
 checks for a rise in at least four of nine frequency bands on two or more
 mics per band. This allows broadband sound to pass when a loud fan masks
-the change in total level. The same three-pair delay checks still apply.
+the change in total level. If a three-mic pair of 64 ms estimates is
+incomplete, the estimator can average cross spectra before PHAT in two
+independent 192 ms groups. Both must agree, each pair must have support
+in at least two constituent blocks, and the latest block must be active.
+The reported window covers the actual 128 ms or 384 ms used. The same
+three-pair delay checks still apply.
 Use `sound_direction.sensitivity: noisy` to disable the extra gate and
 require a stronger overall rise. A sudden directional noise can trigger
 the card before the rolling background estimate catches up. Test quiet

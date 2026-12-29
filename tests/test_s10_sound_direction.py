@@ -214,6 +214,31 @@ def test_triangle_requires_two_resolvable_axes_and_matching_delays():
             doa.Estimator({**cfg, **change}, DEVICE, 6)
 
 
+def test_weak_third_channel_uses_two_independent_groups(tmp_path):
+    rng = np.random.default_rng(261)
+    n = 42 * doa.WINDOW
+    wavelet = rng.normal(size=n)
+    x = np.column_stack([wavelet * 1700, np.roll(wavelet, 2) * 1450, wavelet * 360])
+    x += rng.normal(0, 1500, x.shape)
+    samples = np.zeros((n + 14 * doa.WINDOW, 6), dtype="<i2")
+    samples[12 * doa.WINDOW:-2 * doa.WINDOW, :3] = x
+    cfg = {**CAL, "mic_channels": [1, 2, 3], "front": [-2, 0], "right": [-1, -2]}
+    events = stream(doa.Estimator(cfg, DEVICE, 6), samples)
+    long = [e for e in events if e["state"] == "fresh" and
+            e["audio_window_end_us"] - e["audio_window_start_us"] == 384000]
+    assert len(long) >= 3
+    assert all(abs(e["angle_deg"]) > 155 for e in long)
+    assert events[-1] == {"state": "no_event"}
+    assert doa.pool_signatures(samples[:3 * doa.WINDOW, :3]) is None
+    from deep_robotics.s10_pro.tools.calibrate_sound_direction import signatures
+    path = tmp_path / "weak.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((6, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(samples.tobytes())
+    _, delays = signatures(path, [1, 2, 3])
+    np.testing.assert_allclose(np.median(delays, axis=0), [2., 0.], atol=.35)
+
+
 @pytest.mark.parametrize("peaks", [((2, 1), (4, 1), (-1, 1)), ((2, -1), (4, 1), (2, 1))])
 def test_triangle_rejects_inconsistent_delay_or_sign(monkeypatch, peaks):
     curves = np.zeros((2 * doa.WINDOW, 3))
