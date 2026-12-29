@@ -1,0 +1,258 @@
+"""Bounded standalone actions on the existing G1 arm_servo SDK owner."""
+import json
+import logging
+import math
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from time import sleep
+
+import numpy as np
+
+from common.snapshot_archive import acp_notify
+from g1_joints import NAMES
+from .paths import MARGIN, PARTS, SHAPES, Planner, request
+
+log = logging.getLogger(__name__)
+
+
+def add_tools(tool):
+    tool["description"] += (
+        "。G1-23 独立 IK，双臂同时画图用一次 draw，其他连续动作一次 follow_path，禁止拆成单臂调用。"
+        "失败时报告原始原因，不自动恢复、重试或切换模式。")
+    tool["topic_in"].append({"format": "sensor/skeleton", "desc": "可选，本机 joints。与外部 control/joint 二选一"})
+    schema = tool["inputSchema"]
+    schema["properties"].update({
+        "left": {"type": "string", "enum": list(SHAPES), "default": "circle", "description": "左手图形"},
+        "right": {"type": "string", "enum": list(SHAPES), "default": "square", "description": "右手图形"},
+        "size_cm": {"type": "number", "minimum": 2, "maximum": 10, "default": 8,
+                    "description": "直径或宽度，厘米"},
+        "laps": {"type": "integer", "minimum": 1, "maximum": 5,
+                 "description": "圈数，draw 默认 3，follow_path 默认 1，开放路径仅 1"},
+        "points_cm": {"anyOf": [
+                          {"type": "array", "minItems": 2, "maxItems": 25,
+                           "items": {"type": "array", "minItems": 6, "maxItems": 6,
+                                     "items": {"type": "number", "minimum": -15, "maximum": 15}}},
+                          {"type": "string", "maxLength": 4096, "description": "仅兼容画布文本框粘贴的 JSON 数组"}],
+                      "description": "同步路径 [[左x,左y,左z,右x,右y,右z],...]。首行六个0，相对各自起点，厘米，非逐步累加"},
+        "origin": {"type": "string", "enum": ["current", "ready"], "default": "current",
+                   "description": "current 从实测位姿开始，ready 会先同步抬起双臂到准备位"},
+        "preview": {"type": "boolean", "default": False, "description": "只规划检查，不发送关节指令"},
+    })
+    schema["properties"]["action"]["enum"][:0] = ["get_pose", "draw", "follow_path"]
+    schema["properties"]["action"]["enum"].append("interrupt")
+    schema["x-action-params"].update({
+        "get_pose": {"params": [], "readOnly": True, "description": "查看实测位置、关节角、接管状态和当前动作"},
+        "draw": {"params": ["left", "right", "size_cm", "laps", "preview"], "readOnly": False,
+                 "description": "帮我让机器人左臂画圆，右臂画方，两者同时进行。默认无参数即可，8cm 连续3圈。"
+                                "可分别选 circle 圆、square 方、triangle 三角、heart 爱心、figure8 八字。"
+                                "一次调用包含双臂准备、小圆角过弯和所有圈数。仅用于明确要求双手画图的指令。"},
+        "follow_path": {"params": ["points_cm", "origin", "laps", "preview"], "required": ["points_cm"],
+                        "description": "智能体按要求规划双手连续轨迹。一次传完整二维数组，不要字符串。"
+                                       "控制点为固定假手质心。躯干系 +x前 +y左 +z上，每行一对同步控制点，平滑近似通过。"
+                                       "未移动的手填三个0。闭合路径末行回零。示例 [[0,0,0,0,0,0],[0,0,2,0,0,2]]。"
+                                       "自然垂臂可能没有足够间隙，用户要求先抬起双臂时可指定 origin=ready。"},
+    })
+    schema["x-completion"] = {"actions": ["draw", "follow_path"], "timeout": 120}
+    # Explicit pause always latches. An interrupt of a finished local job
+    # should not pause the next unrelated turn merely due to a stale ACP entry.
+    schema["x-hooks"]["on_interrupt_all"] = {"action": "interrupt"}
+
+
+@dataclass
+class Job:
+    ident: str = field(default_factory=lambda: "g1_arms_" + uuid.uuid4().hex[:12])
+    cancel: threading.Event = field(default_factory=threading.Event)
+    replied: threading.Event = field(default_factory=threading.Event)
+    sent: int = 0
+
+
+class LocalMotion:
+    """All session and job transitions use the owning card's lock."""
+
+    def __init__(self, card):
+        self.card = card
+        self.planner = Planner(card.xml, card.raw)
+        self.job = None
+        self.skeleton = None
+        self.last_result = None
+
+    def observe(self, raw, generation):
+        card = self.card
+        try:
+            data = json.loads(raw)
+            by_name = {}
+            for j in data["joints"]:
+                name = j.get("name")
+                if name in card.desc.joint_names:
+                    if name in by_name or type(j["q"]) not in (int, float):
+                        return
+                    by_name[name] = float(j["q"])
+            stamp = data["stamp_ms"]
+            angles = np.array([by_name[n] for n in card.desc.joint_names])
+            if type(stamp) is not int or not np.isfinite(angles).all():
+                return
+        except (AttributeError, KeyError, ValueError, TypeError, OverflowError):
+            return
+        with card.lock:
+            if (generation == card.generation and card.local and not card.paused
+                    and (self.skeleton is None or stamp > self.skeleton[0])
+                    and 0 <= time.time_ns() // 1_000_000 - stamp <= 250):
+                self.skeleton = (stamp, angles)
+
+    def _read(self, sample=None):
+        card = self.card
+        if sample is None:
+            sample = card.low_state.snapshot()
+        q = np.asarray(card._checked_feedback(sample))
+        obs = {name: float(sample.message.motor_state[i].q) for i, name in enumerate(NAMES[:15])}
+        if not all(map(math.isfinite, obs.values())):
+            raise ValueError("invalid body feedback")
+        if card.local and card.topic and not card.paused:
+            if self.skeleton is None or not 0 <= time.time_ns() // 1_000_000 - self.skeleton[0] <= 250:
+                raise ValueError("stale joints input")
+            if np.max(abs(self.skeleton[1] - q)) > .1:
+                raise ValueError("joints and low state disagree")
+        return q, obs
+
+    def _ready(self):
+        card = self.card
+        if not card.local or card.releasing or card.paused or card.interrupt.is_set():
+            raise ValueError("start standalone arm_servo and check pause/ownership")
+        if not card.dry and (card.channel is None or card.channel.weight != 1):
+            raise ValueError("G1 arms are not under control")
+
+    def dispatch(self, action, args):
+        card = self.card
+        job = Job()
+        try:
+            with card.lock:
+                if action == "get_pose":
+                    q, obs = self._read()
+                    tips = self.planner.pose(q, obs)
+                    wrists = self.planner.pose(q, obs, wrists=True)
+                    return dict(ok=True, standalone=card.local, dry_run=card.dry,
+                                owns_arms=card.channel is not None, paused=card.paused, last_error=card.error,
+                                frame="torso_link", tracking_point="rubber_hand_center_of_mass",
+                                position_m=dict(zip(PARTS, tips.tolist())),
+                                wrist_position_m=dict(zip(PARTS, wrists.tolist())),
+                                joints_rad=dict(zip(card.desc.joint_names, q.tolist())),
+                                active_action_id=self.job.ident if self.job else None,
+                                last_result=self.last_result)
+                self._ready()
+                if self.job:
+                    raise ValueError("arms busy, wait for completion")
+                spec = request(action, args)
+                q, obs = self._read()
+                if card.topic:
+                    q = self.skeleton[1].copy()
+                baseline = q if card.dry else np.asarray(card.last)
+                if np.max(abs(baseline - q)) > .1:
+                    raise ValueError("held target and measured arms disagree")
+                self.job = job
+            # Planning is cancellable. Never block pause/stop behind IK.
+            plan = self.planner.plan(q, baseline, obs, spec, job.cancel)
+            with card.lock:
+                self._ready()
+                actual, _ = self._read()
+                if job.cancel.is_set() or np.max(abs(q - actual)) > .01:
+                    raise ValueError("planning interrupted or starting pose changed")
+                result = dict(ok=True, dry_run=card.dry, laps=plan.laps, frames=len(plan.samples),
+                              duration_s=round(len(plan.samples)/self.planner.hz, 3),
+                              clearance_m=round(plan.clearance, 5))
+                if plan.cycle_ticks:
+                    result["lap_duration_s"] = round(plan.cycle_ticks / self.planner.hz, 3)
+                if args.get("preview"):
+                    self.job = None
+                    return dict(result, status="preview")
+                threading.Thread(target=self._run, args=(job, plan, card.dry), name="g1-arm-ik", daemon=True).start()
+                return dict(result, status="accepted", action_id=job.ident,
+                            expected_duration_s=result["duration_s"])
+        except Exception as exc:
+            with card.lock:
+                if self.job is job:
+                    self.job = None
+            log.warning("arm_servo %s rejected: %s", action, exc)
+            return {"ok": False, "error": str(exc), "hint": "停止本次请求，勿拆成单臂或自动重试"}
+
+    def cancel(self):
+        if self.job:
+            self.job.cancel.set()
+            self.job.replied.set()
+
+    def response_sent(self, ident):
+        # Only the HTTP handler arms playback, after writing the acceptance.
+        with self.card.lock:
+            if self.job and self.job.ident == ident:
+                self.job.replied.set()
+
+    def _run(self, job, plan, dry):
+        card = self.card
+        status, error = "cancelled", ""
+        final_error = None
+        try:
+            if not job.replied.wait(5):
+                raise ValueError("acceptance response was not sent")
+            interval = 1 / self.planner.hz
+            due = time.monotonic()
+            for i, sample in enumerate(plan.samples):
+                # Sleep to an absolute deadline. Some platforms round event
+                # waits to the system tick, which accumulates across laps.
+                delay = due - time.monotonic()
+                if delay > 0:
+                    sleep(delay)
+                with card.lock:
+                    if job.cancel.is_set() or card.interrupt.is_set():
+                        break
+                    self._ready()
+                    now = time.monotonic()
+                    if now - due > .1:
+                        raise RuntimeError("arm playback deadline missed")
+                    actual, obs = self._read()
+                    if i >= plan.approach and not dry and self.planner.clearance(actual, obs) < MARGIN:
+                        raise RuntimeError("measured self_collision margin")
+                    if not dry and np.any(abs(sample - card.last) > self.planner.step):
+                        raise RuntimeError("unexpected joint discontinuity")
+                    card._apply_step(tuple(map(float, sample)))
+                    job.sent += 1
+                    due = max(due + interval, now + .95 * interval)
+            else:
+                # A sent frame is not evidence of physical arrival. Require
+                # feedback newer than the last write, without issuing extra targets.
+                if dry:
+                    status = "completed"
+                else:
+                    written_ns = time.monotonic_ns()
+                    while not job.cancel.wait(interval):
+                        with card.lock:
+                            if job.cancel.is_set() or card.interrupt.is_set():
+                                break
+                            self._ready()
+                            feedback = card.low_state.snapshot()
+                            if feedback is None:
+                                raise RuntimeError("stale arm feedback")
+                            actual, obs = self._read(feedback)
+                            if self.planner.clearance(actual, obs) < MARGIN:
+                                raise RuntimeError("measured self_collision margin")
+                            final_error = float(np.max(abs(plan.samples[-1] - actual)))
+                            if feedback.sampled_ns > written_ns and final_error <= .03:
+                                status = "completed"
+                                break
+                            if time.monotonic_ns() - written_ns > 750_000_000:
+                                raise RuntimeError("arm endpoint not confirmed")
+        except Exception as exc:
+            with card.lock:
+                if not job.cancel.is_set():
+                    status, error = "error", str(exc)
+                    card.paused, card.error = True, error
+                    card.interrupt.set()
+        finally:
+            result = dict(sent_frames=job.sent, planned_frames=len(plan.samples), dry_run=dry,
+                          final_error_rad=final_error, error=error)
+            with card.lock:
+                if self.job is job:
+                    self.job = None
+                    self.last_result = dict(result, action_id=job.ident, status=status)
+            log.warning("arm_servo %s %s %s", job.ident, status, result)
+            acp_notify(job.ident, status, result, tool=card.PREFIX, retries=2, verify_ack=True)

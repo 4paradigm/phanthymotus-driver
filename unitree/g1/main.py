@@ -566,10 +566,12 @@ def make_handler():
                 elif method == "tools/call":
                     name   = params.get("name", "")
                     args   = params.get("arguments") or {}
-                    if name in ('motion_control', 'teleop_control', 'g1_teaching', 'motion_speed_control'):
+                    arm_motion = name == 'arm_servo' and args.get('action') in (
+                        'start', 'config', 'resume', 'draw', 'follow_path')
+                    if arm_motion or name in ('motion_control', 'teleop_control', 'g1_teaching', 'motion_speed_control'):
                         import ipaddress
                         if self.headers.get('Origin') or not ipaddress.ip_address(self.client_address[0]).is_loopback:
-                            err(-32600, 'teleop control requires loopback')
+                            err(-32600, 'arm_servo requires loopback' if arm_motion else 'teleop control requires loopback')
                             return
                     result = _bundle.dispatch(name, args)
                     if result is None:
@@ -577,6 +579,9 @@ def make_handler():
                     else:
                         try:
                             ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                            # Never arm playback if writing the acceptance failed.
+                            if name == "arm_servo" and isinstance(result, dict) and result.get("action_id"):
+                                _bundle._arm_servo.motion.response_sent(result["action_id"])
                         finally:
                             waist_card = getattr(_bundle, "_waist", None)
                             hook = getattr(waist_card, "response_sent", None)

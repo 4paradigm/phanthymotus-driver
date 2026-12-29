@@ -18,7 +18,7 @@
 | 双臂遥操 | `teleop_control` | 启用；接收设备输入，控制原厂 G1_23 固定假手双臂，提供对齐反馈及轨迹录制/回放；见[遥操使用说明](motion/README.md#使用) |
 | 网页录制技能 | `g1_teaching` | 复用双臂遥操的录制和回放；在原执行卡完成检查、录制、试运行并保存普通 Skill；见[录制技能说明](../../common/skill_workbench/README.md) |
 | 实时动作调速 | `motion_speed_control` | 调整正在执行的连续双臂示教轨迹，支持 0.5～2 倍速，实际范围受轨迹及关节限速约束 |
-| 通用 IK | `arm_servo` | 默认注册、默认真机输出，适配 G1_23 和 G1_29 |
+| 双臂 IK | `arm_servo` | 默认注册、默认真机输出。G1_23 可直接规划，G1_23 和 G1_29 均支持外部关节流 |
 | 连续控制 | `servo`、`servo_eef` | 关闭；分别接收关节目标和末端位姿目标，按需启用 |
 | 音频与灯光 | `mic`、`tts`、`speaker`、`led` | 启用；麦克风输入、文本播报、音频播放和 LED 控制 |
 | 视觉 | `camera_rgb`、`camera_depth`、`camera_distance`、`vision_capture` | 启用；RealSense 图像、距离、拍照和录像 |
@@ -30,7 +30,37 @@
 
 ## 通用 IK 与 arm_servo
 
-配套插件见 [ActuCore IK #544](https://github.com/4paradigm/phanthymotus/pull/544)。部署含 #544 的 ActuCore 后，连接 `joints`（sensor/skeleton）→ `ik` → `arm_servo`（control/joint）。只连接一个控制话题，避免多个指令源。
+### G1_23 独立双臂控制
+
+在画布上用 `remote_message` 的消息输出连接 `decision_core`，将它的绿色执行工具线接到 **`arm_servo`**。可以把同一台 G1 的 `joints` 连到 `arm_servo` 的 `sensor/skeleton` 输入口。省略该线时直接使用本机 LowState。独立模式无需安装 ActuCore IK。旧画布如果只显示一个输入口，先刷新驱动信息，重新添加卡片再接线。
+
+| 输入 | 处理方式 |
+|---|---|
+| 无数据输入 | 读取本机 LowState，独立规划 |
+| 本机 `/<namespace>/state/joints` | 使用具名关节反馈规划，检查时间戳并与 LowState 交叉校验 |
+| 一个外部 `control/joint` | 保持原有流式执行，拒绝独立动作。支持 G1_23 和 G1_29 |
+
+一个项目只选一行。直接控制时不再接外部 IK 输出。启动前核对下文的真机使能和现场条件。默认真机模式会在 **项目启动时** 接管双臂。仅验证规划可在启动前把齿轮中的「真机运动使能」保存为 No。动作的 `preview=true` 只禁止本次轨迹下发，不改变项目接管状态。
+
+1. 启动后在卡片选 `get_pose`。独立真机模式应看到 `standalone=true`、`dry_run=false`、`owns_arms=true`、`paused=false`。返回的 `position_m` 为固定假手的 URDF 质心，`wrist_position_m` 为原有手腕坐标，均使用躯干坐标系和米。图形依据假手质心规划，不控制手指和朝向。
+2. 在 `remote_message` 发送「让机器人左臂画圆，右臂画方，两者同时连续画三圈」。智能体应只调用一次 `draw`，自动同步抬臂准备，再连续执行。可选 `circle`、`square`、`triangle`、`heart`、`figure8`，默认左圆右方，大小 8 cm（2–10），共 3 圈（1–5）。单臂移动请使用 `follow_path`，未移动的一侧保持零偏移。
+3. 其他动作由智能体给出成对的控制点，整条路径调用一次 `follow_path`。例如「先抬双臂到准备位，左手往左上方移动，右手向上移动，然后同时回到起点，只预览」。可直接用下列参数离线核对。
+
+```json
+{"action":"follow_path","origin":"ready","points_cm":[[0,0,0,0,0,0],[0,1,2,0,0,2],[0,0,0,0,0,0]],"preview":true}
+```
+
+每行按左 x、y、z 和右 x、y、z 排列。单位为厘米，相对各自起点，前、左、上为正。首行六个零，2–25 行，单手偏移半径至多 15 cm，分段细分后最多 60 段。画布文本框可直接粘贴二维 JSON 数组。默认从当前姿态开始。仅在允许先抬起双臂时指定 `origin=ready`，自然垂臂可能不满足起始间隙。回到零偏移的路径可指定 `laps`，开放路径只允许一次。样条会圆滑经过拐角，不能用于要求精确经过每个控制点的任务。
+
+独立规划复用 [ActuCore #558](https://github.com/4paradigm/phanthymotus/pull/558) 的运动学、碰撞检查和双臂 QP 求解器，来源与许可见 [arm_ik](arm_ik/__init__.py)。整组求解通过后使用同一个 30 Hz 时钟。五次 B 样条在圈间连续，首尾平滑加减速。单圈以 3.3 秒为目标，按两臂速度、加速度和加加速度约束自动延长，整条轨迹上限 100 秒。任一侧不可达时拒绝整组，不自动拆成两个动作。模型间隙检查不包含外部障碍物，网格几何用近似碰撞体表示。
+
+`accepted` 表示规划通过，返回 `action_id`、帧数、总时长和闭合路径的单圈时长。用 `get_pose.last_result` 或 ACP 终态查看发出的帧数和结束原因。真机要求最后一次写入之后的新反馈在 750 ms 内达到最大关节误差 0.03 rad 以内。空跑的 `completed` 仅表示模拟执行结束。暂停、故障或停止会取消当前路径，恢复后需要新指令。完成后的普通新消息不会令空闲的独立卡片暂停。动作中断时保留暂停保护。动作启动与使能配置通过同机 Agent Core 调用。
+
+### 外部 IK 兼容模式
+
+使用 [ActuCore IK #544](https://github.com/4paradigm/phanthymotus/pull/544) 或 [#558](https://github.com/4paradigm/phanthymotus/pull/558) 时，保持 `joints → ik / spatial_action_sequence → arm_servo`，将工具线接到外部规划卡，控制流设为 30 Hz。不要再给 `arm_servo` 接第二路数据。
+
+### 接管和交权
 
 在 `config.yaml` 中核对 `plugins.arm_servo.model`，保留 `state` 和 `loco`，默认 `enabled: true`、`dry_run: false`。**启动含此卡的项目会立即渐入接管双臂，无须等待 IK 指令。** 驱动注册本身不接管。启动前请确认 FSM 500、急停可用、人员远离、双臂空载、其他控制源已交权。需要空跑时先将真机运动使能设为 No，或部署时配置 `dry_run: true`。
 
@@ -40,7 +70,7 @@
 | `g1_29` | 15–21 / 22–28 | 左右 hand_palm_link |
 
 - `info.control_interface` 提供分组 `arm_l` 和 `arm_r`，角度单位为 rad。模型从 `/<namespace>/arm_servo/urdf` 获取，基座为 `torso_link`。不控制腰、腿或手指。29 自由度模型将没有反馈的手指固定在 URDF 零位，保留连杆。实际手型、工具和负载可能超出模型，碰撞检测不能覆盖这些差异。
-- 确认只读模式生效后再启动测试项目，用 IK 的 `get_pose` 核对两臂。只读测试可用 `{"action":"move_by","arm":"arm_l","dz":0.005}`，检查下游 `info` 中的 `accepted_frames`、`sink.counters` 和 `last_error`。5 轴手臂不保证能同时满足任意位置和姿态。只读测试后先停止项目。
+- 使用 #544 时，确认空跑模式生效后再启动测试项目，用 IK 的 `get_pose` 核对两臂。空跑测试可用 `{"action":"move_by","arm":"arm_l","dz":0.005}`，检查下游 `info` 中的 `accepted_frames`、`sink.counters` 和 `last_error`。5 轴手臂不保证能同时满足任意位置和姿态。空跑测试后先停止项目。
 - 真机联调前确认机型、周围空间、外部控制源和急停措施。停止其他双臂控制并确认交权后，确认 IK 已结束且没有排队动作。项目运行且空跑时，在齿轮中将「真机运动使能」(`enable_motion`) 从 No 切到 Yes 并保存。**保存即渐入接管双臂并开始监听新指令**，无需手动暂停或恢复。用 `info` 核对 `owns_arms=true`、`dry_run=false`、`state=running` 后再发送新动作。近 250 ms 有输入或仍在暂停时拒绝接管。不要在规划或执行动作期间切换。
 - 选 No 并保存会渐出交权并恢复空跑。已有暂停不会自动解除。显式设置的 No 优先，旧画布可能保存了 No。下次启动前核对设置，运行状态以 `info` 为准。配置入口不向普通智能体动作列表开放，直接 MCP 访问仍需由部署侧限制。
 - 仅允许新鲜的 FSM 500，拒绝所有 801 子状态。手势、遥操、示教、其他手臂伺服及转腰卡可以保留注册，运行时互斥。手势后先用 `arm release`。
@@ -62,6 +92,8 @@
 2026-12-29 上海 009 号 G1_23 使用 `release.261229.e11f1b8` 和 #544 真机联调。现场确认机械臂运动，左臂 3 次、右臂 6 次 `move_by` 和右臂 7 点往返 `execute_sequence` 均收到完成回执。Agent 会话发布和接收各 2,878 帧，其中 8 帧限幅。另有 21 次规划未收敛（含整圆）和 6 次参数错误。未测量跟踪精度。该记录仅覆盖上述版本，新版互斥、断流升级及异常交权仍需实机复测。
 
 ### 离线复测
+
+独立模式运行 `python -m pytest -q tests/test_g1_arm_ik.py`，使用真实 URDF 与求解器、模拟 SDK 和反馈，覆盖两种独立接线、画布参数、双臂同时运动、跨圈速度、不可达拒绝、暂停取消、末帧反馈及 MCP 回执。离线结果无法验证真机跟随、智能体选工具或现场避障。
 
 在驱动仓库根目录运行 `python -m pytest -q tests/test_g1_arm_servo.py`。将 [ActuCore #544](https://github.com/4paradigm/phanthymotus/pull/544) 的仓库根目录加入 `PYTHONPATH` 并安装 NumPy 后，两个集成用例会加载真实 IK 插件。验证版本为 `9f5de5346e3ec022b271b97ed634d439f28f5ecc`。测试替代 ROS 传输与 ACP 回调，按理想跟随回填合成反馈，覆盖左右臂独立位移、另一臂保持和双臂同步。未连接 DDS 或实机。
 

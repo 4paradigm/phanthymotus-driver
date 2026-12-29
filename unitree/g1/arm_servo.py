@@ -1,4 +1,4 @@
-"""ActuCore IK joint stream for G1. Bundle startup only publishes the model."""
+"""G1 standalone arm IK or an external joint stream, with a single SDK owner."""
 import json
 import logging
 from pathlib import Path
@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from common.control import parse_descriptor
 from common.control.sink import ApplyRejected
 from arm_sdk import ArmSdkChannel, JointStream, RAMP_HZ, ramp_weights
+from arm_ik.control import LocalMotion, add_tools
 from g1_joints import NAMES
 
 log = logging.getLogger(__name__)
@@ -129,6 +130,13 @@ class G1ArmServo:
         self.watchdog_state = None
         self.paused = self.releasing = False
         self.last = None
+        self.joints_topic = f"/{namespace}/state/joints"
+        self.local = False
+        self.motion = LocalMotion(self) if self.model == "g1_23" else None
+
+    @property
+    def active(self):
+        return self.local or bool(self.topic)
 
     def occupies_arms(self):
         # Pause keeps the SDK channel. Only successful handback releases it.
@@ -147,7 +155,7 @@ class G1ArmServo:
                                   "description": "真机运动使能。默认 Yes，项目启动或运行中保存 Yes 会接管双臂。先确认现场安全、急停可用且 IK 已停止。No 空跑。"},
             }},
             "description": f"G1 {self.model} 双臂关节位置，先左后右，弧度。dry_run={self.dry}",
-            "topic_in": [{"format": "control/joint", "desc": f"{len(self.ids)} joints, rad"}],
+            "topic_in": [{"format": "control/joint", "desc": f"外部关节流 {len(self.ids)} joints, rad"}],
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {"action": {"type": "string", "enum": ["info", "start", "pause", "resume", "stop", "config"]},
@@ -160,6 +168,8 @@ class G1ArmServo:
             },
         }
 
+        if self.motion:
+            add_tools(tool)
         for name, field in tool["configSchema"]["properties"].items():
             tool["inputSchema"]["properties"][name] = {
                 k: v for k, v in field.items() if k != "default"}
@@ -186,12 +196,15 @@ class G1ArmServo:
     def _subscribe(self, topic, generation):
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
+        receive = self.motion.observe if self.local else self.receive
         return self.node.create_subscription(
-            String, topic, lambda msg: self.receive(msg.data, generation),
+            String, topic, lambda msg: receive(msg.data, generation),
             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
 
     def _feedback(self):
-        sample = self.low_state.snapshot()
+        return self._checked_feedback(self.low_state.snapshot())
+
+    def _checked_feedback(self, sample):
         if sample is None or not 0 <= time.monotonic_ns() - sample.sampled_ns <= 200_000_000:
             raise RuntimeError("stale arm feedback")
         motors = sample.message.motor_state
@@ -259,6 +272,13 @@ class G1ArmServo:
     def _listen(self, topic):
         self._feedback()
         self.generation += 1
+        self.local = not topic or topic == self.joints_topic
+        if self.local:
+            self.motion.skeleton = None
+            self.sub = self._subscribe(topic, self.generation) if topic else None
+            self.topic, self.paused, self.error = topic, False, ""
+            self.watchdog_state = None
+            return
         self.sink = JointStream.sink(
             self.desc, self._apply, self._hold, abort=self._stand_down, baseline=self.last,
             require_observation=True, require_live_lease=True, max_ttl_ms=WATCHDOG_MS,
@@ -271,6 +291,9 @@ class G1ArmServo:
 
     def _detach(self):
         self.generation += 1
+        if self.motion:
+            self.motion.cancel()
+            self.motion.skeleton = None
         self.sink = None
         self.watchdog_state = None
         if self.sub is not None:
@@ -281,16 +304,17 @@ class G1ArmServo:
         self.releasing = True
         self._detach()
         if self.channel is not None:
-            JointStream.handback(self.channel, self._ramp, retryable=True, active=bool(self.topic))
+            JointStream.handback(self.channel, self._ramp, retryable=True, active=self.active)
             self.channel = None
         self.topic, self.paused, self.last = "", False, None
+        self.local = False
         self.releasing = False
 
     def _configure(self, args):
         live = args.get("enable_motion")
         if type(live) is not bool:
             raise ValueError("set enable_motion to a boolean in the canvas gear")
-        if not self.topic:
+        if not self.active:
             if live and self.default_dry:
                 raise ValueError("start the project in dry run before enabling motion")
             self.pending_dry = not live
@@ -300,6 +324,8 @@ class G1ArmServo:
             self.pending_dry = True
         if live == (not self.dry):
             return
+        if live and self.motion and self.motion.job:
+            raise ValueError("wait for the standalone job to finish")
         if live:
             if self.get_fsm is None:
                 raise ValueError("live arm_servo requires loco FSM feedback")
@@ -311,7 +337,7 @@ class G1ArmServo:
 
         # Fence callbacks from the old subscription and never reuse a simulated
         # target as the physical ramp baseline. A failed release remains retryable.
-        topic = self.topic
+        topic, local = self.topic, self.local
         self._release()
         self.paused, self.dry = True, not live
         self.frames = 0
@@ -325,13 +351,14 @@ class G1ArmServo:
             if self.interrupt.is_set():
                 if live:
                     raise RuntimeError("arm takeover interrupted")
-                self.topic = topic
+                self.topic, self.local = topic, local
                 return
             self._listen(topic)
         except Exception:
             self._release()
             self.pending_dry = True
             self.topic, self.paused, self.dry = topic, True, True
+            self.local = local
             self.live_floor = None
             if live and not self.interrupt.is_set():
                 try:
@@ -349,6 +376,19 @@ class G1ArmServo:
         JointStream.takeover(self.channel, self._ramp)
 
     def dispatch(self, action, args):
+        if action in ("get_pose", "draw", "follow_path"):
+            if not self.motion:
+                return {"ok": False, "error": "standalone IK requires g1_23"}
+            return self.motion.dispatch(action, args)
+        if action == "interrupt":
+            # A new user turn may interrupt an already completed ACP action.
+            # No local writer exists in that case. Active work still latches pause.
+            if self.local:
+                with self.lock:
+                    if self.local and not self.motion.job and not self.paused and not self.releasing:
+                        return {"ok": True, "stopped": False}
+                    self.interrupt.set()
+            action = "pause"
         # The takeover ramp holds the session lock. Signal cancellation first.
         if action in ("pause", "stop"):
             self.interrupt.set()
@@ -359,7 +399,7 @@ class G1ArmServo:
                 if action == "config":
                     self._configure(args)
                 elif action == "start":
-                    if self.topic or self.channel is not None:
+                    if self.active or self.channel is not None:
                         raise RuntimeError("stop existing session first")
                     # A saved No must take precedence over the shipped live default.
                     # Never promote dry to live from a start parameter.
@@ -368,17 +408,19 @@ class G1ArmServo:
                             raise ValueError("enable_motion must be boolean")
                         if not args["enable_motion"]:
                             self.pending_dry = self.dry = True
-                    topics = args.get("input_topics") or []
+                    topics = args.get("input_topics", [])
                     if isinstance(topics, dict):
                         topics = list(topics.values())
                     # A single writer is required for this dual-arm stream.
                     if not isinstance(topics, (list, tuple)) or len(topics) > 1:
                         raise ValueError("connect one control/joint topic")
-                    topic = args.get("input_topic") or (topics[0] if topics else "")
+                    topic = args.get("input_topic", topics[0] if topics else "")
                     if topics and topic != topics[0]:
                         raise ValueError("conflicting input topics")
-                    if not isinstance(topic, str) or not topic.startswith("/") or self.node is None:
-                        raise ValueError("connect one absolute control/joint topic and start ROS first")
+                    if (not isinstance(topic, str) or (topic and not topic.startswith("/"))
+                            or (not topic and (topics or "input_topic" in args))
+                            or self.node is None or (not self.motion and topic in ("", self.joints_topic))):
+                        raise ValueError("start ROS and connect a single valid input or use standalone G1-23")
                     self.interrupt.clear()
                     self.last = self._feedback()
                     self.frames = 0
@@ -387,16 +429,16 @@ class G1ArmServo:
                         if not self.dry:
                             self._takeover()
                         self._listen(topic)
-                        log.warning("arm_servo started dry_run=%s", self.dry)
+                        log.warning("arm_servo started dry_run=%s standalone=%s", self.dry, self.local)
                     except Exception:
                         self._release()
                         raise
-                elif action == "pause" and self.topic and (not self.paused or self.sink is not None):
+                elif action == "pause" and self.active and (not self.paused or self.sink is not None):
                     log.warning("arm_servo paused")
                     self.paused = True
                     self._detach()
                 elif action == "resume":
-                    if not self.topic or not self.paused or (self.channel and self.channel.weight != 1):
+                    if not self.active or not self.paused or (self.channel and self.channel.weight != 1):
                         raise RuntimeError("no paused session to resume")
                     self._detach()
                     self.interrupt.clear()
@@ -405,7 +447,7 @@ class G1ArmServo:
                     self._listen(self.topic)
                     log.warning("arm_servo resumed by operator")
                 elif action == "stop":
-                    active = bool(self.topic or self.channel)
+                    active = self.active or self.channel is not None
                     self._release()
                     self.dry = self.default_dry or self.pending_dry
                     if active:
@@ -416,8 +458,11 @@ class G1ArmServo:
                 self.error = str(exc)
                 log.error("arm_servo %s failed: %s", action, exc)
                 return dict(state="error", message=self.error)
-            state = "paused" if self.paused else self.watchdog_state or ("running" if self.topic else "idle")
+            state = "paused" if self.paused else self.watchdog_state or ("running" if self.active else "idle")
+            job = self.motion.job if self.motion else None
             return dict(state=state, enable_motion=not self.dry,
+                        standalone=self.local, active_action_id=job.ident if job else None,
+                        sent_frames=job.sent if job else None,
                         input=self.topic, owns_arms=self.channel is not None, dry_run=self.dry, model=self.model, accepted_frames=self.frames,
                         control_interface=self.raw, last_error=self.error,
                         sink=self.sink.stats() if self.sink else None)
@@ -449,7 +494,15 @@ class G1ArmServo:
 
     def tick(self):
         with self.lock:
-            if self.sink is not None and not self.paused:
+            if self.local and not self.paused and not self.releasing and not self.motion.job:
+                try:
+                    self._feedback()
+                except Exception as exc:
+                    self.paused, self.error = True, str(exc)
+                    self.interrupt.set()
+                    self._detach()
+                    log.error("arm_servo idle feedback fault: %s", exc)
+            elif self.sink is not None and not self.paused:
                 try:
                     self._feedback()
                     self.sink.tick()

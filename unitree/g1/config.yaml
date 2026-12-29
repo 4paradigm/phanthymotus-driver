@@ -47,7 +47,7 @@ plugins:
       angle_jump_slack_deg: 10
   arm_servo:
     enabled: true
-    model: g1_23  # g1_23 (5+5) or g1_29 (7+7)
+    model: g1_23  # g1_23 (5+5) standalone IK or joint stream. g1_29 (7+7) stream only.
     dry_run: false  # Live by default: project start takes both arms. Set true for dry run.
   arm:
     enabled: true

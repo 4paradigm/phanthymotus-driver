@@ -1,0 +1,367 @@
+"""Standalone G1-23 tests. Actual URDF, QP, controller and MCP, no ROS or DDS."""
+from __future__ import annotations
+
+import ast
+from http.server import BaseHTTPRequestHandler
+import io
+import json
+import threading
+import time
+from unittest.mock import Mock, patch
+
+import numpy as np
+import pytest
+
+from test_g1_arm_servo import G1, servo, setup_card, skeleton
+from arm_ik import control
+from arm_ik.paths import MARGIN, READY, Plan, request
+from common import lifecycle
+
+
+HOME = np.array([.2925, .2308, -.0153, .9727, .0656, .2917, -.2236, .0201, .9752, -.1115])
+PATH = [[0]*6, [0, 0, 2, 0, 0, 2]]
+
+
+def card_at(q=READY, live=False):
+    card, motors = setup_card(dry_run=not live)
+    for idx, value in zip(card.ids, q):
+        motors[idx].q = float(value)
+    return card, motors
+
+
+def test_tool_binding_and_one_writer():
+    card, _ = card_at()
+    tool = card.get_tool()
+    assert [p["format"] for p in tool["topic_in"]] == ["control/joint", "sensor/skeleton"]
+    schema = tool["inputSchema"]
+    assert schema["x-resource"] == ["arm_l", "arm_r"]
+    actions = schema["x-action-params"]
+    assert "enable_motion" not in {p for a in actions.values() for p in a["params"]}
+    assert actions["follow_path"]["required"] == ["points_cm"]
+    assert set(schema["x-completion"]["actions"]) == {"draw", "follow_path"}
+    assert schema["properties"]["action"]["enum"][0] == "get_pose"
+    for args in ({"input_topic": ""}, {"input_topics": [""]}, {"input_topics": False},
+                 {"input_topic": "/ik", "input_topics": [card.joints_topic]},
+                 {"input_topics": [card.joints_topic, "/ik"]}):
+        assert card.dispatch("start", args)["state"] == "error"
+    assert not card.dispatch("start", {"input_topic": "/ik"})["standalone"]
+    assert not card.dispatch("draw", {})["ok"]
+    assert card.dispatch("interrupt", {})["state"] == "paused"
+    other, _ = setup_card(model="g1_29")
+    assert "draw" not in other.get_tool()["inputSchema"]["x-action-params"]
+    assert other.dispatch("start", {})["state"] == "error"
+
+
+def test_connected_joints_require_fresh_agreeing_observation():
+    card, motors = card_at()
+    topic = "/g1/state/joints"
+    assert card.dispatch("start", dict(input_topic=topic, instance_id="abc"))["standalone"]
+    gen = card.generation
+    card._subscribe.assert_called_once_with(topic, gen)
+    assert not card.dispatch("get_pose", {})["ok"]
+
+    def observe(age, offset=0):
+        joints = [dict(idx=i, q=m.q) for i, m in enumerate(motors)]
+        joints[15]["q"] += offset
+        data = skeleton(joints, [1, 0, 0, 0], time.time_ns() // 1_000_000 - age)
+        card.motion.observe(json.dumps(data), gen)
+
+    observe(300)
+    assert not card.dispatch("get_pose", {})["ok"]
+    observe(100, .2)
+    assert "disagree" in card.dispatch("get_pose", {})["error"]
+    observe(0)
+    pose = card.dispatch("get_pose", {})
+    assert set(pose["position_m"]) == {"arm_l", "arm_r"}
+    assert pose["standalone"] and pose["dry_run"] and not pose["owns_arms"]
+    result = card.dispatch("follow_path", dict(points_cm=json.dumps(PATH), preview=True))
+    assert result["status"] == "preview" and not card.frames and not card.motion.job
+    card.dispatch("pause", {})
+    card.dispatch("resume", {})
+    observe(0)
+    assert not card.dispatch("get_pose", {})["ok"]  # previous generation
+
+
+def test_canvas_submits_hidden_fields_but_cannot_change_binding_or_mode():
+    card, _ = card_at()
+    card.dispatch("start", {})
+    fields = dict(instance_id="arm-card", _tool_name="arm_servo", left="circle", right="square",
+                  size_cm=8, origin="current", points_cm=json.dumps(PATH), input_topic="/ik", preview=True)
+    for action in ("draw", "follow_path"):
+        assert card.dispatch(action, fields)["status"] == "preview"
+        assert not card.dispatch(action, dict(fields, enable_motion=True))["ok"]
+    assert card.dry and not card.topic and not card.frames
+
+
+def test_idle_feedback_failure_requires_operator_resume():
+    card, motors = card_at()
+    card.dispatch("start", {})
+    motors[15].q = float("nan")
+    card.tick()
+    motors[15].q = READY[0]
+    assert card.dispatch("get_pose", {})["paused"]
+    assert not card.dispatch("draw", {})["ok"]
+    assert card.dispatch("resume", {})["state"] == "running"
+
+
+def test_default_circle_and_square_have_one_clock_and_no_lap_pause():
+    card, _ = card_at(HOME)
+    planner = card.motion.planner
+    plan = planner.plan(HOME, HOME, {}, request("draw", {}), threading.Event())
+    q = plan.samples[plan.approach:]
+    ticks = plan.cycle_ticks
+    assert 99 <= ticks <= 165  # 3.3 s target, retimed by the more constrained hand
+    assert len(q) == 3 * ticks + 31 and plan.laps == 3 and planner.hz == 30
+    assert plan.clearance >= MARGIN
+    np.testing.assert_allclose(plan.samples[0], HOME)
+    np.testing.assert_allclose(q[0], q[-1], atol=1e-10)
+    delta = np.diff(plan.samples, axis=0)
+    assert np.all(abs(delta) <= planner.step)
+    assert np.max(abs(np.diff(delta, axis=0))) * 30**2 <= .53
+    assert np.max(abs(np.diff(delta, n=2, axis=0))) * 30**3 <= 2.12
+    for lap in [1, 2]:
+        seam = lap * ticks + 15
+        for arm in (slice(0, 5), slice(5, 10)):
+            assert np.linalg.norm(q[seam + 1, arm] - q[seam - 1, arm]) > .001
+        np.testing.assert_allclose(q[seam], q[0], atol=1e-9)
+    # Evaluate both hands on the same frames, in the actual G1 model.
+    tips = np.array([planner.pose(s, {}) for s in q[ticks+15:2*ticks+16]])
+    speed = np.linalg.norm(np.diff(tips, axis=0), axis=2) * 30
+    assert speed.min() > .04  # corners and seam included
+    assert np.ptp(speed[:, 0]) < .002
+    np.testing.assert_allclose(np.ptp(tips, axis=0), [[0, .08, .08]]*2, atol=.001)
+    circle = tips[:-1, 0, 1:]
+    radii = np.linalg.norm(circle - circle.mean(axis=0), axis=1)
+    np.testing.assert_allclose(radii, .04, atol=.001)
+    corners = [[0, 0], [.08, 0], [.08, .08], [0, .08]]
+    square = tips[:, 1, 1:] - planner.pose(READY, {})[1, 1:]
+    np.testing.assert_allclose(square[np.rint(np.arange(4)*ticks/4).astype(int)], corners, atol=.007)
+
+
+def test_wrist_frames_remain_compatible_with_actucore():
+    # Previously observed G1-23 joint samples and corresponding #544 FK.
+    q = [.2349, .2575, -.0786, .8103, -.0133, .22, -.129, .0825, .9059, .0084]
+    card, _ = card_at(q)
+    pose = card.dispatch("get_pose", {})
+    np.testing.assert_allclose(pose["wrist_position_m"]["arm_l"], [.01477238, .21240640, -.02890468], atol=1e-7)
+    np.testing.assert_allclose(pose["wrist_position_m"]["arm_r"], [.01076097, -.17980626, -.03918828], atol=1e-7)
+    assert card.dispatch("start", {})["standalone"]
+    result = card.dispatch("draw", {"preview": True, "size_cm": 4})
+    assert result["ok"] and result["lap_duration_s"] <= 3.6
+
+
+@pytest.mark.parametrize("left,right", [("square", "circle"), ("heart", "triangle"), ("triangle", "figure8")])
+def test_agent_can_choose_two_contours(left, right):
+    card, _ = card_at(HOME)
+    assert card.dispatch("start", {})["standalone"]
+    result = card.dispatch("draw", dict(left=left, right=right, laps=1, preview=True))
+    assert result["ok"] and result["laps"] == 1 and result["status"] == "preview"
+    assert card.frames == 0 and card.motion.job is None
+
+
+@pytest.mark.parametrize("bad", [
+    dict(points_cm="x"), dict(points_cm=json.dumps(json.dumps(PATH))), dict(points_cm=[0]*6),
+    dict(points_cm=[[0]*6, [0]*5]), dict(points_cm=[[0]*6, [True]*6]),
+    dict(points_cm=[[0]*6, [float("nan")]*6]), dict(points_cm=[[0]*6, [11]*6]),
+    dict(points_cm=[[0]*6]*2), dict(points_cm=[[1]*6, [0]*6]),
+    dict(points_cm=PATH, laps=2), dict(points_cm=PATH, preview="false"),
+    dict(points_cm=PATH, enable_motion=True), dict(points_cm=PATH, laps=True),
+    dict(points_cm=PATH, origin="invalid"), dict(points_cm=PATH, poses=PATH),
+])
+def test_malformed_request_rejected_before_planning(bad):
+    with pytest.raises(ValueError):
+        request("follow_path", bad)
+
+
+def test_different_paths_hold_unused_arm_and_honor_offsets():
+    card, _ = card_at()
+    p = card.motion.planner
+    pts = [[0]*6, [0, -2, 1, 0, 0, 0], [0, -1, 3, 0, 0, 0]]
+    spec = request("follow_path", dict(points_cm=pts))
+    plan = p.plan(READY, READY, {}, spec, threading.Event())
+    assert np.max(abs(plan.samples[:, 5:] - READY[5:])) < 1e-8
+    end = p.pose(plan.samples[-1], {}) - p.pose(READY, {})
+    np.testing.assert_allclose(end[0], [0, -.01, .03], atol=.00031)
+    both = pts + [[0, 0, 0, 0, 1, 2], [0]*6]
+    closed = request("follow_path", dict(points_cm=both, laps=2))
+    repeated = p.plan(READY, READY, {}, closed, threading.Event())
+    q = repeated.samples[repeated.approach:]
+    assert np.max(abs(q[:, 5:] - READY[5:])) > .01
+    np.testing.assert_allclose(q[-1], q[0], atol=1e-9)
+    assert np.max(abs(np.diff(q, axis=0))) <= .01
+
+
+def test_right_arm_failure_rejects_whole_command():
+    card, _ = card_at()
+    card.dispatch("start", {})
+    pts = [[0]*6, [0, 0, 2, 15, 0, 0]]
+    result = card.dispatch("follow_path", dict(points_cm=pts))
+    assert not result["ok"] and "arm_r" in result["error"]
+    assert not card.frames and not card.motion.job
+    assert not card.dispatch("draw", dict(laps=0))["ok"]
+    assert not card.dispatch("draw", dict(size_cm=11))["ok"]
+    assert not card.dispatch("draw", dict(left="bogus"))["ok"]
+
+
+def test_parked_start_requires_preparation_for_custom_paths():
+    card, _ = card_at(HOME)
+    card.dispatch("start", {})
+    args = dict(points_cm=PATH, preview=True)
+    assert "self_collision" in card.dispatch("follow_path", args)["error"]
+    assert card.dispatch("follow_path", dict(args, origin="ready"))["ok"]
+
+
+def test_cancel_during_planning_does_not_move_or_rearm():
+    card, _ = card_at()
+    card.dispatch("start", {})
+    entered, release = threading.Event(), threading.Event()
+    result = {}
+    original = card.motion.planner.plan
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(3)
+        return original(*args)
+
+    with patch.object(card.motion.planner, "plan", blocked):
+        worker = threading.Thread(target=lambda: result.update(card.dispatch("draw", {})))
+        worker.start()
+        assert entered.wait(2)
+        assert "busy" in card.dispatch("draw", {})["error"]
+        assert card.dispatch("interrupt", {})["state"] == "paused"
+        assert card.dispatch("resume", {})["state"] == "running"
+        release.set()
+        worker.join(3)
+    assert not result["ok"] and not card.motion.job and not card.frames
+
+
+@pytest.fixture
+def live(monkeypatch):
+    card, motors = card_at(live=True)
+    sdk = Mock(weight=0.)
+    writes = []
+
+    def write(q, weight):
+        assert all(type(x) is float for x in q)
+        sdk.weight = weight
+        writes.append(q)
+        for i, x in zip(card.ids, q):
+            motors[i].q = x
+        return True
+
+    sdk.publish_servo_position.side_effect = write
+    monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
+    monkeypatch.setattr(servo.time, "sleep", lambda _: None)
+    assert card.dispatch("start", {})["owns_arms"]
+    assert sdk.weight == 1
+    writes.clear()
+    notified = threading.Event()
+    notify = Mock(side_effect=lambda *a, **kw: notified.set())
+    monkeypatch.setattr(control, "acp_notify", notify)
+    yield card, writes, notify, notified
+    card.dispatch("stop", {})
+    assert sdk.weight == 0
+
+
+def test_playback_waits_for_reply_and_reports_real_feedback(live):
+    card, writes, notify, done = live
+    args = dict(points_cm=PATH)
+    result = card.dispatch("follow_path", args)
+    assert result["status"] == "accepted"
+    ident = result["action_id"]
+    card.motion.response_sent("old-job")
+    assert not done.wait(.05) and not writes
+    assert "busy" in card.dispatch("draw", {})["error"]
+    card.motion.response_sent(ident)
+    assert done.wait(6)
+    assert len(writes) == result["frames"]
+    assert len(notify.call_args_list) == 1
+    aid, status, payload = notify.call_args.args
+    assert aid == ident and status == "completed" and payload["final_error_rad"] == 0
+    assert not payload["dry_run"]
+    assert card.dispatch("get_pose", {})["last_result"]["status"] == "completed"
+    assert not card.dispatch("interrupt", {})["stopped"]
+    assert card.dispatch("follow_path", dict(args, preview=True))["ok"]
+    assert card.dispatch("pause", {})["state"] == "paused"
+    assert not card.dispatch("follow_path", args)["ok"]
+
+
+@pytest.mark.parametrize("action", ["interrupt", "stop", "pause"])
+def test_cancel_blocks_delayed_acceptance(live, action):
+    card, writes, notify, done = live
+    result = card.dispatch("follow_path", dict(points_cm=PATH))
+    card.dispatch(action, {})
+    count = len(writes)
+    card.motion.response_sent(result["action_id"])
+    assert done.wait(2)
+    assert len(writes) == count and card.frames == 0
+    assert notify.call_args.args[1] == "cancelled"
+
+
+@pytest.mark.parametrize("fault", ["fsm", "jump", "missed_target", "collision"])
+def test_fault_latches_pause_and_never_reports_success(live, fault):
+    card, writes, notify, done = live
+    plan = Plan(np.tile(READY, (6, 1)), 0, 1, .03)
+    card.motion.planner.plan = Mock(return_value=plan)
+    response = card.dispatch("follow_path", dict(points_cm=PATH))
+    if fault == "fsm":
+        card.get_fsm = lambda: dict(fsm_id=801, ts=time.time())
+    elif fault == "jump":
+        plan.samples[0, 0] += .02
+    elif fault == "collision":
+        card.motion.planner.clearance = Mock(return_value=0.)
+    else:
+        plan.samples[:, 0] += np.arange(1, 7) * .009
+        card.channel.publish_servo_position.side_effect = lambda *a, **k: True
+    card.motion.response_sent(response["action_id"])
+    assert done.wait(3)
+    assert card.paused and notify.call_args.args[1] == "error" and not writes
+    assert "error" in card.dispatch("draw", {})
+    if fault == "missed_target":
+        assert "endpoint" in card.error
+        card.channel.publish_servo_position.side_effect = lambda q, weight: setattr(card.channel, "weight", weight) or True
+
+
+def test_bundle_http_gates_and_dry_run(monkeypatch):
+    # Exercise the actual bundle dispatch and JSON-RPC code without importing DDS.
+    tree = ast.parse((G1 / "main.py").read_text(encoding="utf-8"))
+    nodes = [n for n in tree.body if getattr(n, "name", "") in ("G1DeviceBundle", "make_handler")]
+    env = dict(BaseHTTPRequestHandler=BaseHTTPRequestHandler, json=json, _lifecycle=lifecycle)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "main.py", "exec"), env)
+    bundle = object.__new__(env["G1DeviceBundle"])
+    card, _ = card_at()
+    bundle._plugins = [card]
+    bundle._arm_servo = card
+    bundle._arm_ownership = servo.ArmOwnership(card, None, [])
+    env["_bundle"] = bundle
+    handler_cls = env["make_handler"]()
+    done = threading.Event()
+    notify = Mock(side_effect=lambda *a, **kw: done.set())
+    monkeypatch.setattr(control, "acp_notify", notify)
+
+    def post(args, host="127.0.0.1", origin=False):
+        handler = object.__new__(handler_cls)
+        raw = json.dumps(dict(id=1, method="tools/call", params=dict(name="arm_servo", arguments=args))).encode()
+        handler.headers = {"Content-Length": str(len(raw))}
+        if origin:
+            handler.headers["Origin"] = "https://example.org"
+        handler.path = "/mcp"
+        handler.client_address = (host, 10000)
+        handler.rfile = io.BytesIO(raw)
+        handler._send = Mock()
+        handler.do_POST()
+        rpc = json.loads(handler._send.call_args.args[1])
+        return rpc["error"] if "error" in rpc else json.loads(rpc["result"]["content"][0]["text"])
+
+    with patch.object(servo, "ArmSdkChannel") as hardware:
+        assert post({"action": "start", "instance_id": "abc"})["standalone"]
+        args = dict(action="follow_path", points_cm=PATH)
+        assert post(args, origin=True)["code"] == -32600
+        assert post(args, "192.0.2.1")["code"] == -32600
+        assert post(dict(args, preview=True))["status"] == "preview" and not card.frames
+        result = post(args)
+        assert result["status"] == "accepted" and result["dry_run"]
+        assert done.wait(6)
+        assert notify.call_args.args[1] == "completed" and notify.call_args.args[2]["dry_run"]
+        assert result["frames"] == card.frames
+        hardware.assert_not_called()
