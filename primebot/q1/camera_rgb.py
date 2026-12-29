@@ -301,8 +301,7 @@ class CameraRgbCard:
 
     def _clear_frame(self, error=None, *, size_mismatch=False):
         with self.data_lock:
-            if size_mismatch:
-                self.size_mismatch = True
+            self.size_mismatch = size_mismatch
             self.header_ns = None
             self.capture_ns = self.capture_sequence = self.capture_event = None
             self.last_frame = None
@@ -327,17 +326,22 @@ class CameraRgbCard:
         header_ns = self._host_stamp(stamp)
         msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(header_ns, 1_000_000_000)
         msg.header.frame_id = FRAME_ID
-        dimensions = jpeg_size(frame)
-        if self.calibration[0] and dimensions != self.output_size:
-            # A consumer may already be using K. Never send incompatible pixels.
-            self._clear_frame(
-                f"Q1 RGB resolution mismatch: expected {self.output_size[0]}x{self.output_size[1]}, "
-                f"received {dimensions[0]}x{dimensions[1]}. Check camera_rgb.max_width on the driver and relay.",
-                size_mismatch=True,
-            )
+        try:
+            dimensions = jpeg_size(frame)
+            if self.calibration[0] and dimensions != self.output_size:
+                # A consumer may already be using K. Never send incompatible pixels.
+                self._clear_frame(
+                    f"Q1 RGB resolution mismatch: expected {self.output_size[0]}x{self.output_size[1]}, "
+                    f"received {dimensions[0]}x{dimensions[1]}. Check camera_rgb.max_width on the driver and relay.",
+                    size_mismatch=True,
+                )
+                return
+            if self.rectifier:
+                frame = self.rectifier.apply(frame)
+        except ValueError as exc:
+            # The JPEG boundary is intact. Keep the stream and its clock sample.
+            self._clear_frame(str(exc))
             return
-        if self.rectifier:
-            frame = self.rectifier.apply(frame)
         msg.format = "jpeg"
         # Use the typed array required by ROS 2's uint8 message field.
         msg.data = array("B", frame)

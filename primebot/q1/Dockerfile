@@ -25,8 +25,11 @@ FROM q1-runtime AS isp-build
 # Use the runtime's compiler and actual shared libraries. Extract headers in
 # isolation to avoid running libc-bin installation triggers under ARM64 QEMU.
 WORKDIR /tmp
+# Pin headers from Jammy's release pocket so mirror updates cannot introduce
+# APIs newer than the runtime. Only the executable leaves this stage.
 RUN set -eu; apt-get update; \
-    apt-get download libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev; \
+    apt-get download libglib2.0-dev=2.72.1-1 libgstreamer1.0-dev=1.20.1-1 libgstreamer-plugins-base1.0-dev=1.20.1-1; \
+    rm -rf /var/lib/apt/lists/*; \
     for deb in ./*.deb; do dpkg-deb -x "$deb" /isp; done
 COPY camera_isp.c /src/camera_isp.c
 RUN gcc -O2 -Wall -Wextra -Werror /src/camera_isp.c -o /q1-isp \

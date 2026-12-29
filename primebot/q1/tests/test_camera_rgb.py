@@ -133,6 +133,13 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertIn("camera_rgb.max_width", info["error"])
             self.assertIsNone(info["camera_info"][0]["K"])
             self.assertEqual(info["camera_info"][0]["source"], "unknown")
+            card._clear_frame("relay disconnected")
+            disconnected = card.info()
+            self.assertFalse(disconnected["available"])
+            self.assertEqual(disconnected["error"], "relay disconnected")
+            self.assertEqual(disconnected["calibration_status"], "valid")
+            self.assertIsNone(disconnected["intrinsics_error"])
+            self.assertEqual(disconnected["camera_info"], initial["camera_info"])
             # A relay running max_width=800 sends 800x580 even if Orin expects 640x464.
             card._publish_frame(JPEG_640X464.replace(bytes.fromhex("01d0 0280"), bytes.fromhex("0244 0320")))
             self.assertIn("received 800x580", card.info()["error"])
@@ -279,13 +286,16 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(img.shape, (464, 640))
             y, x = np.where(img > 128)
             np.testing.assert_allclose([x.mean(), y.mean()], expected, atol=0.7)
-            with self.assertRaises(ValueError):
-                card._publish_frame(JPEG_640X464)
+            card._publish_frame(JPEG_640X464)
+            self.assertIn("Cannot decode", card.info()["error"])
+            self.assertFalse(card.info()["available"])
+            self.assertEqual(card.publisher.publish.call_count, 2)
             card._publish_frame(cv2.imencode(".jpg", marker[:320])[1].tobytes())
             self.assertEqual(card.info()["calibration_status"], "resolution_mismatch")
             self.assertEqual(card.publisher.publish.call_count, 2)
             card._publish_frame(jpeg)
             self.assertEqual(card.info()["timestamp_error"], "rgb_depth_frame_unverified")
+            self.assertIsNone(card.info()["error"])
             card.dispatch("stop", {})
             self.assertEqual(card.info()["camera_info"][0], before)
             path.write_text(yaml.safe_dump(example_calibration()))
@@ -384,6 +394,24 @@ class CameraLifecycleTest(unittest.TestCase):
         card.thread.is_alive.return_value = False
         self.addCleanup(card.stop)
         return card
+
+    def test_corrupt_frames_do_not_restart_a_healthy_clock_session(self):
+        card = self.relay_card()
+        card.rectifier = Mock()
+        card.rectifier.apply.side_effect = [JPEG_640X464, ValueError("bad JPEG"), JPEG_640X464]
+        frames = [stamped(1_010_000_000), b"\xff\xd8\xff\xd9", stamped(1_020_000_000),
+                  stamped(1_030_000_000), EOFError]
+        with patch.object(JpegPipe, "relay_clock", return_value=(9_000_000_000, 1_000_000_000, 1_000_000)) as hello, \
+                patch.object(JpegPipe, "next_frame", side_effect=frames), \
+                patch.object(time, "monotonic_ns", return_value=10_050_000_000), \
+                patch.object(time, "time_ns", return_value=1_800_000_000_050_000_000), self.assertRaises(EOFError):
+            card._read_frames(-1, connected_ns=10_000_000_000)
+        hello.assert_called_once()
+        stamps = [call.args[0].header.stamp for call in card.publisher.publish.call_args_list]
+        self.assertEqual([(s.sec, s.nanosec) for s in stamps],
+                         [(1_800_000_000, 10_000_000), (1_800_000_000, 30_000_000)])
+        self.assertIsNone(card.info()["error"])
+        self.assertEqual(card.info()["frame_count"], 2)
 
     def test_relay_reboot_reanchors_time_and_legacy_stream_remains_unverified(self):
         card = self.relay_card()

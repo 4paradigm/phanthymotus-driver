@@ -637,6 +637,8 @@ delivers a different size, the card withholds those frames and clears K/D.
 on the relay and driver to the calibrated output and restart the changed service.
 The next matching JPEG clears the error and restores the calibration. Without a
 calibration, the preview reports the received size and has no intrinsics to invalidate.
+If the card cannot read a JPEG's dimensions or rectify that frame, it reports the
+error and skips the frame. The next good frame keeps the same clock session.
 
 For correction, build the optional Orin image from the same release used on the relay.
 From the repository root, set `Q1_CAMERA_RELAY_IMAGE` to the full standard image reference
