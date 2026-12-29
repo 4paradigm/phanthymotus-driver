@@ -30,6 +30,6 @@ cards:
   - { name: motion,                type: actuator }
   - { name: loco_servo,            type: actuator } # Navi read-only diagnostics
   - { name: charging,              type: actuator }
-  - { name: device,                type: actuator }
+  - { name: hibernation,           type: actuator }
   - { name: lights,                type: actuator }
   - { name: battery,               type: sensor }
