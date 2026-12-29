@@ -48,6 +48,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - **Standard 和 Pro** 的 `joints` 在 `/<ns>/lynx_m20/state/joints` 输出 `sensor/skeleton`，画布通过 `model` 加载骨架。原始关节 JSON 请从聚合状态 `state.joints` 读取。
 - 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 的 `age_s` 是原始关节数据接收时长，转换失败标记 `invalid`，发布失败标记 `publish_error`。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
+- 可见光预览卡 `inspection_camera` 仅用于 M20 Pro 的选配 HIKMICRO，按需启用并向 Core 发布 JPEG。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
 ## 型号边界
@@ -102,41 +103,15 @@ temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
-## inspection_camera (HIKMICRO visible video)
+## inspection_camera 可见光预览
 
-M20 Pro only. The optional `inspection_camera` sensor card previews the
-visible-light RTSP channel 102 as one `image/jpeg` output on
-`/<ns>/lynx_m20/inspection_camera`. Actions are `start`, `info`, `stop` and
-`config`; no snapshot action or output is exposed. `preview_width` /
-`preview_height` bound the output without cropping or upscaling, `target_fps`
-caps the rate using monotonic arrival time even when stream timestamps are missing.
-A frame remains ready for 3 seconds. After 8 seconds without a frame the
-worker reconnects (4 seconds to open, 3 seconds to read, 1 second of margin).
-A decoder or reader exit also triggers reconnect. The retry delay doubles
-from 1 to 8 seconds and resets on a good frame. Only RTSP is used.
-`frames` counts the full session. After reconnect, `output_fps` uses only
-new frames and is unknown until the second frame.
+M20 Pro 可选的 `inspection_camera` 从 HIKMICRO 可见光 RTSP 102 取流，向 Core 域的 `/<ns>/lynx_m20/inspection_camera` 发布一路 `image/jpeg`。仅提供实时预览，无抓拍动作或降级输出。原厂 `video1` 和 `video2` 地址查询保持不变。
 
-Stop cancels a pending start and waits up to 2.5 seconds for the worker.
-Polling takes up to 0.2 seconds. Terminate, kill and reader join each have
-0.5 seconds, leaving 0.8 seconds for scheduling and cleanup. If cleanup is
-unconfirmed, inspect `info` and retry stop before restarting.
-A live config change validates settings and reads credentials before stopping
-preview. A failed preflight keeps the stream. A failed worker restart restores
-the old settings and reports an error; explicitly start again after recovery. Defaults are 704 × 576 at up to 25 fps. Core can update these
-and `jpeg_quality` (MJPEG quantizer 1–31, default 5, lower is higher quality)
-through `config`. Camera metadata uses the
-last published JPEG dimensions, unknown until the first frame.
+卡片在 `config.yaml` 中默认关闭，未列入 `driver.yaml` 静态清单。启用后通过 MCP 工具列表发现。可选卡配置、模块导入或发布器注册失败时只记录异常类型，其他 Pro 工具仍可用。
 
-The card is disabled in `config.yaml` and is not listed in `driver.yaml`'s
-static catalogue; when enabled it appears through the live MCP tool list.
-Invalid card configuration, missing camera modules and publisher setup errors
-are logged at registration and leave the other Pro tools available.
+### 部署与授权
 
-### Standard deployment
-
-Agent Core consumes only `deploy/service.yml`. To enable the card on a Pro
-robot, add to `/opt/phanthy-motus/.env` (read through `env_file`):
+标准部署使用 `deploy/service.yml`。仅在已获明文传输授权的隔离机器人网络上启用。通过 `env_file` 读取宿主机的 `/opt/phanthy-motus/.env`，设置以下变量。
 
 ```
 M20_MODEL_VARIANT=pro
@@ -144,37 +119,24 @@ M20_INSPECTION_CAMERA_ENABLED=true
 M20_HIKVISION_ALLOW_INSECURE_RTSP=true
 ```
 
-Provision the root-owned directory
-`/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision` (mode 0700)
-with `m20_hikvision.json` (username and password, mode 0600).
-The directory is bound read-only to `/run/secrets/hikvision`.
-If the directory is missing, Compose creates it so other cards can start.
-It may already exist as a root-owned directory with wider permissions.
-Have an administrator verify ownership and set mode 0700 before adding the file.
-Never put credentials in YAML, `.env` or Git.
+两个开关只覆盖镜像中 `inspection_camera` 的对应设置。去除首尾空白并忽略大小写后，只有 `true` 表示开启。无需挂载整份 Driver 配置。实测 RTSP 102 使用明文 TCP，Digest 认证交换和视频没有传输加密。画布不能授予传输权限。
 
-These variables overlay only the `inspection_camera` section of the image
-`config.yaml`; every other default still comes from the image, so no full
-driver YAML is mounted. The two flags accept only `true`; any other value
-fails closed. The verified RTSP 102 feed uses plaintext TCP,
-so Digest credentials and video cross the robot LAN without transport
-encryption. Enable it only on the isolated robot network. No Canvas action can
-enable it. The decoder child reads credentials through its private stdin, never
-process arguments, and its stderr is discarded.
+由管理员准备宿主机目录 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`。Compose 可能已创建空目录供其他卡片正常启动。放入凭据前确认目录归 root 所有、权限为 0700。目录内的 `m20_hikvision.json` 包含 `username` 和 `password`，文件权限为 0600。目录只读挂载到 `/run/secrets/hikvision`。凭据不得写入 YAML、环境变量或 Git。
 
-### Time
+### 使用与排障
 
-`header.stamp` is the driver host's Unix time (UTC) when the frame is
-published; the driver does not apply a time zone. Beijing-time display is the
-Dashboard's job. The clock burned into the picture (OSD) is the camera's own
-time and time-zone setting and is not changed by this driver.
+- `start` 启动预览，`info` 查询状态。最近 3 秒收到有效帧才算就绪。首次启动或重连提示 `camera credentials unavailable` 时，检查凭据挂载、文件权限和内容。恢复挂载后，重连会重新读取凭据。
+- 满 8 秒无帧时重连，包括打开 4 秒、读取 3 秒和 1 秒余量。解码进程或读取线程退出也会触发重连。重试间隔为 1、2、4、8 秒，此后保持 8 秒，成功发布后重置。`frames` 累计本次会话的帧数，重连后 `output_fps` 从新连接的第二帧开始计算。
+- `config` 调整 `preview_width`、`preview_height`、`target_fps` 和 `jpeg_quality`。默认上限 704×576、25 fps，按比例缩小，不裁剪或放大。按单调时钟记录的到达时间限帧，流时间戳缺失时仍有效。MJPEG 量化参数取 1–31，默认 5，数值越小质量越高。运行中先校验参数和凭据，失败时保留现有流。工作线程重启失败时恢复原配置，排查后重新启动。
+- `stop` 取消尚未完成的启动，等待工作线程最多 2.5 秒。取帧轮询最多 0.2 秒，终止、强制退出、回收读取线程各 0.5 秒，余下 0.8 秒供调度和清理。关闭失败时查看 `info` 并再次停止，确认资源释放后再启动。
 
-PyAV 15.1.0 is pinned in `requirements.txt` because the RTSP decoder needs
-libav. The existing FFmpeg command passes the input URL in argv. PyAV builds
-the authenticated URL only inside the child after reading stdin. The CPython 3.10 Linux ARM64 wheel is 35.83 MiB compressed and
-104.46 MiB unpacked. These are wheel sizes, not the final image delta. Dependencies are installed
-before source copies with the pip cache disabled; no second decoder, model or
-archive is included.
+`camera_info.id` 固定为 `deeprobotics/lynx-m20/inspection_camera`，供下游按相机身份查表。宽高取自最近发布的 JPEG，首帧前未知。`header.stamp` 采用发布时驱动主机的 Unix 时间，时区显示由 Dashboard 处理。画面内的 OSD 时间来自相机，驱动不修改相机时区。
+
+### 镜像依赖
+
+PyAV 15.1.0 在解码子进程内拼接认证地址。凭据通过私有标准输入传递，不出现在进程参数中，子进程的标准错误输出丢弃。M20 共用镜像在构建时安装解码库，停用预览也会占用磁盘。仅启用且通过授权检查后才会启动解码进程。
+
+本地开发使用 `requirements.txt`。ROS Humble 镜像使用 `requirements.arm64.lock` 校验 CPython 3.10 ARM64 安装包的 SHA-256。PyAV 原始 wheel 压缩后为 35.83 MiB，解压后为 104.46 MiB，其中约 24.18 MiB 为扩展模块的调试信息。安装层使用已有的 `strip` 去除调试信息，保留配套的 libav 库，并检查 H.264、HEVC 解码器和 MJPEG 编码器。升级依赖或更换 Python 版本时同步核对版本与安装包哈希。
 
 ## Lights
 

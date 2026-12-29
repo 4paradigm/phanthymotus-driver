@@ -4,6 +4,7 @@ import io
 import json
 import os
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -149,8 +150,6 @@ class VideoTests(unittest.TestCase):
                 video.close()
 
     def test_stop_has_slack_after_full_decoder_cleanup(self):
-        import subprocess
-
         process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO())
         process.poll.return_value = None
         process.wait.side_effect = [subprocess.TimeoutExpired("decoder", 1), 0]
@@ -277,6 +276,20 @@ class VideoTests(unittest.TestCase):
                 self.assertEqual(payload, video.next_frame()[0])
                 video.close()
 
+    def test_reconnect_reports_missing_or_invalid_credentials_without_opening_rtsp(self):
+        for error in (OSError, ValueError):
+            card = self.card()
+            card.client.credentials.side_effect = error("private detail")
+            with (
+                self.subTest(error=error),
+                patch("deep_robotics.lynx_m20.hikvision_camera.Video") as spawn,
+                patch.object(card.cancel, "wait", return_value=True) as wait,
+            ):
+                card._loop()
+                spawn.assert_not_called()
+                wait.assert_called_once_with(1)
+                self.assertEqual("camera credentials unavailable; reconnecting", card.info()["error"])
+
     def test_cancel_during_reconnect_credentials_does_not_create_decoder(self):
         card = self.card()
         card.client.credentials.side_effect = lambda: card.cancel.set()
@@ -370,6 +383,9 @@ class VideoTests(unittest.TestCase):
             clock.monotonic_ns.side_effect = [0, 0, 1_000_000, 2_000_000, 40_000_000]
             connect.return_value.__enter__.return_value = source
             decode()
+        self.assertEqual((4, 3), connect.call_args.kwargs["timeout"])
+        self.assertTrue(connect.call_args.args[0].endswith("@127.0.0.1:554/Streaming/Channels/102"))
+        self.assertNotIn("气", connect.call_args.args[0])
         output.seek(0)
         for _ in range(2):
             (size,) = struct.unpack("!I", output.read(4))
@@ -428,13 +444,18 @@ class VideoTests(unittest.TestCase):
         with (
             patch(
                 "deep_robotics.lynx_m20.hikvision_camera.Video",
-                side_effect=[VideoError("RTSP frame timeout")] + [OSError("private detail")] * 4,
+                side_effect=[
+                    VideoError("RTSP frame timeout"),
+                    subprocess.SubprocessError("private detail"),
+                    *[OSError("private detail") for _ in range(3)],
+                ],
             ),
             patch.object(card.cancel, "wait", side_effect=wait),
         ):
             card._loop()
         self.assertEqual([1, 2, 4, 8, 8], waits)
         self.assertEqual("RTSP frame timeout; reconnecting", errors[0])
+        self.assertEqual("RTSP source unavailable or invalid; reconnecting", errors[1])
         self.assertNotIn("private detail", str(errors))
         self.assertFalse(card.info()["ready"])
 
@@ -586,7 +607,11 @@ class VideoTests(unittest.TestCase):
         video = Mock(frames=1, overwritten=0)
         video.next_frame.side_effect = [(JPEG, time.monotonic())]
         card.pub.publish.side_effect = AttributeError("private detail")
-        video.close.side_effect = [RuntimeError("private detail"), None]
+        video.close.side_effect = [
+            subprocess.SubprocessError("private detail"),
+            subprocess.SubprocessError("private detail"),
+            None,
+        ]
         with (
             patch("deep_robotics.lynx_m20.hikvision_camera.Video", side_effect=[video]),
             patch.object(card.cancel, "wait", return_value=True) as wait,
@@ -597,8 +622,10 @@ class VideoTests(unittest.TestCase):
         self.assertEqual("error", info["state"])
         self.assertEqual("preview publish failed; RTSP decoder did not stop", info["error"])
         self.assertIs(card.video, video)
+        self.assertEqual("RTSP decoder did not stop", card.stop()["error"])
+        self.assertIs(card.video, video)
         self.assertEqual("idle", card.stop()["state"])
-        self.assertEqual(2, video.close.call_count)
+        self.assertEqual(3, video.close.call_count)
         self.assertIsNone(card.video)
 
     def test_failed_decoder_close_does_not_suppress_worker_interruption(self):

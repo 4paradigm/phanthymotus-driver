@@ -197,6 +197,29 @@ class Camera:
             if self.first_frame_s is None:
                 self.first_frame_s = now - self.started_at
 
+    def _credentials(self):
+        try:
+            return self.client.credentials()
+        except Exception:
+            raise VideoError("camera credentials unavailable") from None
+
+    def _close_video(self, video, reason=None) -> bool:
+        try:
+            video.close()
+        except Exception:
+            # Keep the decoder for a later stop. Never expose subprocess details.
+            with self.lock:
+                self.error = "RTSP decoder did not stop"
+                if reason:
+                    self.error = f"{reason}; {self.error}"
+            return False
+        with self.lock:
+            if self.video is video:
+                self.decoded += video.frames
+                self.dropped += video.overwritten
+                self.video = None
+        return True
+
     def _loop(self, credentials=None) -> None:
         failures = 0
         while not self.cancel.is_set():
@@ -211,7 +234,7 @@ class Camera:
                 # Credential file I/O and child-process creation must not hold
                 # the state lock. stop() can therefore cancel a slow open.
                 if credentials is None:
-                    credentials = self.client.credentials()
+                    credentials = self._credentials()
                 if self.cancel.is_set():
                     break
                 try:
@@ -227,7 +250,7 @@ class Camera:
                     if sample is not None:
                         self._publish(*sample)
                         failures = 0
-            except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError) as exc:
+            except Exception as exc:
                 # Only VideoError contains a fixed, operator-safe diagnostic.
                 reason = str(exc) if isinstance(exc, VideoError) else None
                 if not self.cancel.is_set():
@@ -239,20 +262,7 @@ class Camera:
                         self.error = f"{diagnostic}; reconnecting"
             finally:
                 if video is not None:
-                    try:
-                        video.close()
-                    except (OSError, RuntimeError):
-                        close_failed = True
-                        with self.lock:
-                            self.error = "RTSP decoder did not stop"
-                            if reason:
-                                self.error = f"{reason}; {self.error}"
-                    else:
-                        with self.lock:
-                            self.decoded += video.frames
-                            self.dropped += video.overwritten
-                            if self.video is video:
-                                self.video = None
+                    close_failed = not self._close_video(video, reason)
             if close_failed or self.cancel.is_set():
                 break
             if self.cancel.wait(min(2 ** min(failures - 1, 3), 8)):
@@ -314,10 +324,8 @@ class Camera:
                         return self._stop_error("RTSP decoder did not stop")
             elif video is not None:
                 # A prior close failed. Retry only after the worker exited.
-                try:
-                    video.close()
-                except (OSError, RuntimeError):
-                    return self._stop_error("RTSP decoder did not stop")
+                if not self._close_video(video):
+                    return self.info()
             with self.lock:
                 self.worker = self.video = None
                 self.last = None
@@ -366,12 +374,12 @@ class Camera:
         # No lock across disk I/O. Stop invalidates this specific attempt even
         # if another start has already cleared the worker cancellation event.
         try:
-            credentials = self.client.credentials()
-        except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError) as exc:
+            credentials = self._credentials()
+        except VideoError as exc:
             with self.lifecycle_lock:
                 if self.opening is ticket:
                     self.opening = None
-            raise ValueError("camera credentials unavailable") from exc
+            raise ValueError(str(exc)) from None
         with self.lifecycle_lock:
             if self.opening is not ticket:
                 raise ValueError("preview start cancelled")

@@ -5,8 +5,13 @@ ARG DEEP_ROBOTICS_MSG_SHA256=1d268a76e80af8ea5aa3dc28de0c236de87bce55a5d397fdad1
 ARG PYPI_MIRROR=https://pypi.org/simple/
 # NumPy validates and samples dense PointCloud2 frames without a Python loop over points.
 RUN apt-get update && apt-get install -y --no-install-recommends python3-pip python3-numpy python3-colcon-common-extensions ros-humble-rmw-fastrtps-cpp && rm -rf /var/lib/apt/lists/*
-COPY requirements.txt /tmp/lynx-m20-requirements.txt
-RUN pip3 install --no-cache-dir --only-binary=av -i ${PYPI_MIRROR} -r /tmp/lynx-m20-requirements.txt && rm /tmp/lynx-m20-requirements.txt
+# Strip only PyAV extension debug sections in the install layer. The base
+# already supplies strip. Leave the bundled libav libraries untouched.
+COPY requirements.txt requirements.arm64.lock /tmp/lynx-m20/
+RUN pip3 install --no-cache-dir --only-binary=:all: --require-hashes -i ${PYPI_MIRROR} \
+        -c /tmp/lynx-m20/requirements.txt -r /tmp/lynx-m20/requirements.arm64.lock && \
+    find "$(python3 -c 'import av; print(av.__path__[0])')" -type f -name '*.so' -exec strip --strip-debug {} + && \
+    python3 -c "import av; av.Codec('h264', 'r'); av.Codec('hevc', 'r'); av.Codec('mjpeg', 'w')"
 COPY deep-robotics-msg-${DEEP_ROBOTICS_MSG_REV}.zip /tmp/deep-robotics-msg.zip
 RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -c - && \
     mkdir -p /lynx_m20_ws/src && \

@@ -1,10 +1,24 @@
 """The optional Hikvision inputs are mounted read-only; no full driver YAML is consumed."""
 
+import re
 from pathlib import Path
 
 import yaml
 
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
+
+
+def test_arm64_wheel_lock_matches_local_dependencies():
+    def entries(name):
+        lines = (DRIVER / name).read_text(encoding="utf-8").splitlines()
+        return [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+
+    locked = entries("requirements.arm64.lock")
+    assert sorted(line.split()[0] for line in locked) == sorted(entries("requirements.txt"))
+    assert all(re.fullmatch(r"\S+==\S+ --hash=sha256:[a-f0-9]{64}", line) for line in locked)
+    dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
+    assert "--require-hashes" in dockerfile and "--only-binary=:all:" in dockerfile
+    assert "requirements.arm64.lock" in dockerfile
 
 
 def test_service_has_explicit_hikvision_secrets():
