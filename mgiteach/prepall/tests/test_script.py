@@ -23,8 +23,12 @@ class ScriptTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
-        self.enterContext(patch.object(file_intake, "DEFAULT_BASE_DIR", str(self.root)))
-        self.enterContext(patch.object(file_intake, "access_token", return_value="test"))
+        for patcher in (
+            patch.object(file_intake, "DEFAULT_BASE_DIR", str(self.root)),
+            patch.object(file_intake, "access_token", return_value="test"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.card = ScriptCard()
 
     def upload(self, folder, content, name="实验.py"):
