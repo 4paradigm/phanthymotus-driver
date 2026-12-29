@@ -127,6 +127,40 @@ def test_fan_below_passband_does_not_mask_a_louder_voice_band():
     assert sum(abs(event.get("angle_deg", 0) - 90) < 5 for event in events) >= 8
 
 
+def test_triangle_detects_broadband_rise_under_loud_in_band_tone():
+    cfg = {**CAL, "mic_channels": [1, 2, 3], "front": [-2, 1], "right": [1, 3]}
+    rng = np.random.default_rng(123)
+    n = 60 * doa.WINDOW
+    pcm = rng.normal(0, 180, (n, 6))
+    tone = 2200 * np.sin(2 * np.pi * 425 * np.arange(n) / doa.RATE)
+    pcm[:, :3] += tone[:, None] * [1, -1, .9]
+    sound = rng.normal(0, 950, n)
+    sound[:20 * doa.WINDOW] = sound[36 * doa.WINDOW:] = 0
+    pcm[:, :3] += np.column_stack([sound, np.roll(sound, -2), np.roll(sound, 1)])
+    pcm = pcm.astype("<i2")
+    events = stream(doa.Estimator(cfg, DEVICE, 6), pcm)
+    assert all(e["state"] == "no_event" for e in events[:20] + events[36:])
+    angles = [e["angle_deg"] for e in events if e["state"] == "fresh"]
+    assert len(angles) >= 10 and max(map(abs, angles)) < 5
+    strict = stream(doa.Estimator(cfg, DEVICE, 6, noisy=True), pcm)
+    assert all(e["state"] == "no_event" for e in strict)
+
+
+def test_triangle_rejects_single_band_rise_and_relearns_continuous_background():
+    n = 80 * doa.WINDOW
+    rng = np.random.default_rng(259)
+    background = rng.normal(0, 300, (n, 3))
+    ramp = np.sin(2 * np.pi * 1600 * np.arange(n) / doa.RATE)
+    ramp[:20 * doa.WINDOW] = 0
+    gate = doa.ActivityGate()
+    for b in np.split(background + 300 * ramp[:, None], 80):
+        assert not gate.accepts(b)
+    gate = doa.ActivityGate()
+    background[20 * doa.WINDOW:] *= 4
+    active = [gate.accepts(b) for b in np.split(background, 80)]
+    assert any(active[20:30]) and not any(active[-10:])
+
+
 def test_calibrate_with_polarity_check_and_remapped_channels(tmp_path):
     paths = {}
     for axis, angle in AXES.items():

@@ -117,10 +117,15 @@ The mic owns one 16 kHz S16_LE stream. It forwards 512-sample mono frames
 and offers interleaved frames to a bounded queue without waiting for analysis.
 The direction worker adapts Bumi's activity gate, GCC-PHAT and calibrated
 least-squares projection to selected channels. Two agreeing 64 ms blocks
-are circularly averaged. Use `sound_direction.sensitivity: noisy` for a
-higher activity threshold. Source separation and speaker identification
-are outside this card. Reject ambiguous measurements and test reflections,
-fan noise and playback locally.
+are circularly averaged. In normal mode with three mics, the gate also
+checks for a rise in at least four of nine frequency bands on two or more
+mics per band. This allows broadband sound to pass when a loud fan masks
+the change in total level. The same three-pair delay checks still apply.
+Use `sound_direction.sensitivity: noisy` to disable the extra gate and
+require a stronger overall rise. A sudden directional noise can trigger
+the card before the rolling background estimate catches up. Test quiet
+intervals, fan speed changes, reflections and playback locally. The card
+does not separate sources or identify speakers.
 
 Connect mic to ASR's audio input and sound_direction to ASR's dedicated
 direction input. Keep the topic segment `sound_direction`. Use ASR keyword

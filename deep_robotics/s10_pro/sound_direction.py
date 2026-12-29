@@ -123,10 +123,11 @@ def estimate_angle(signature, basis):
 
 
 class ActivityGate:
-    """Bumi's rising/burst gate with a rolling non-speech noise floor."""
+    """Bumi's rising/burst gate plus a broadband rise check for three mics."""
 
     def __init__(self, noisy=False):
         self.levels = deque(maxlen=50)
+        self.bands = deque(maxlen=50)
         self.rising = 0
         self.ratio = 3 if noisy else 2
 
@@ -134,15 +135,28 @@ class ActivityGate:
         # Measure energy in the same passband as GCC. A loud fan below
         # 300 Hz must not raise the gate above the useful speech signal.
         spectrum = np.fft.rfft((samples - samples.mean(axis=0)) * _HANN, axis=0)
-        power = np.sum(np.abs(spectrum[_GATE_BAND]) ** 2, axis=0)
-        level = float(np.median(np.sqrt(2 * power / (WINDOW * np.sum(_HANN ** 2)))))
+        power = np.abs(spectrum[_GATE_BAND]) ** 2 * (2 / (WINDOW * np.sum(_HANN ** 2)))
+        level = float(np.median(np.sqrt(power.sum(axis=0))))
+        # A loud fan can dominate total RMS while speech still stands out
+        # in several quieter bands. Group the 333 bins into 9 equal bands.
+        broadband = False
+        if samples.shape[1] == 3 and self.ratio == 2:
+            bands = np.sqrt(power.reshape(9, -1, 3).sum(axis=1))
+            if len(self.bands) >= 12:
+                floor = np.maximum(10, np.percentile(self.bands, 20, axis=0))
+                # Each rising band must be heard on at least two channels.
+                rising = (bands >= 1.25 * floor).sum(axis=1) >= 2
+                broadband = np.count_nonzero(rising) >= 4
+            self.bands.append(bands)
         if len(self.levels) < 6:
             self.levels.append(level)
             return False
         threshold = max(10, np.percentile(self.levels, 20)) * self.ratio
-        if level < threshold:
+        # Include sustained rises so a new continuous background eventually
+        # becomes part of the baseline instead of triggering indefinitely.
+        self.levels.append(level)
+        if level < threshold and not broadband:
             self.rising = 0
-            self.levels.append(level)
             return False
         self.rising += 1
         return self.rising >= 2 or level >= 2 * threshold
