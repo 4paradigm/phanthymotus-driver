@@ -76,7 +76,7 @@ def test_dry_run_lifecycle_and_feedback():
 
 
 @pytest.mark.parametrize("changes", [dict(obs_stamp_ms=0), dict(ttl_ms=300), dict(dof=14),
-                                     dict(values=[1.] * 10), dict(values=[float("nan")] * 10)])
+                                     dict(values=[10.] * 10), dict(values=[float("nan")] * 10)])
 def test_reject_invalid_frame(changes):
     card, _ = setup_card()
     start(card)
@@ -229,3 +229,53 @@ def test_waist_and_arm_servo_exclude_each_other():
     card.channel = Mock()
     with pytest.raises(ValueError, match="arm_servo"):
         waist.check_owners()
+
+
+@pytest.mark.parametrize("model", ["g1_23", "g1_29"])
+def test_start_and_resume_slew_from_hold(model):
+    card, motors = setup_card(model)
+    motors[15].q = .2
+    assert start(card)["state"] == "running"
+    target = [.235] + [0.] * (len(card.ids) - 1)
+    card.receive(command(card, values=target), card.generation)
+    assert card.last[0] == pytest.approx(.21)
+    assert card.frames == 1 and not card.paused
+    assert card.sink.stats()["counters"] == {"clamped": 1}
+    assert card.dispatch("pause", {})["state"] == "paused"
+    assert card.dispatch("resume", {})["state"] == "running"
+    card.receive(command(card, values=target), card.generation)
+    assert card.last[0] == pytest.approx(.22)
+    assert card.frames == 2 and not card.paused
+    card.sink._clock = lambda: card.sink._last_apply_ms + 34
+    for seq in (2, 3):
+        card.receive(command(card, seq=seq, values=target), card.generation)
+    assert card.last == tuple(target)
+    assert card.frames == 4 and not card.paused
+
+
+def test_live_first_step_still_checks_tracking(monkeypatch):
+    card, motors = setup_card(dry_run=False)
+    sdk = Mock(weight=0.)
+    sdk.publish_servo_position.return_value = True
+    monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
+    monkeypatch.setattr(servo.time, "sleep", lambda _: None)
+    assert start(card)["state"] == "running"
+    sdk.weight = 1.
+    card.receive(command(card, values=[.03] + [0.]*9), card.generation)
+    assert sdk.publish_servo_position.call_args.args[0][0] == pytest.approx(.01)
+    assert card.dispatch("pause", {})["state"] == "paused"
+    motors[15].q = .2
+    assert card.dispatch("resume", {})["state"] == "running"
+    writes = sdk.publish_servo_position.call_count
+    card.receive(command(card, values=[.2] + [0.]*9), card.generation)
+    assert card.paused and card.error == "arm tracking error"
+    assert sdk.publish_servo_position.call_count == writes
+
+
+def test_large_in_range_target_only_advances_one_step_per_frame():
+    card, _ = setup_card()
+    assert start(card)["state"] == "running"
+    card.receive(command(card, values=[1.] * 10), card.generation)
+    assert card.last == (servo.STEP,) * 10
+    card.tick()
+    assert card.frames == 1 and not card.paused

@@ -162,9 +162,6 @@ class G1ArmServo:
         if self.interrupt.is_set():
             raise RuntimeError("arm stream interrupted")
         measured = self._feedback()
-        baseline = measured if self.last is None else self.last
-        if any(abs(a-b) > STEP + 1e-6 for a, b in zip(values, baseline)):
-            raise RuntimeError("target jump from hold position")
         if not self.dry:
             if any(abs(a-b) > .1 for a, b in zip(values, measured)):
                 raise RuntimeError("arm tracking error")
@@ -184,6 +181,9 @@ class G1ArmServo:
             self.desc, self._apply, on_watchdog=self._hold, on_abort=self._hold,
             require_observation=True, require_live_lease=True, max_ttl_ms=WATCHDOG_MS,
             future_tolerance_ms=50, min_stamp_ms=int(time.time()*1000))
+        # Seed the first step at takeover and resume. Pause retains the last
+        # commanded position even if the measured joints have drifted.
+        self.sink.rebase(self.last)
         self.sub = self._subscribe(topic, self.generation)
         self.topic, self.paused, self.error = topic, False, ""
 
@@ -264,6 +264,14 @@ class G1ArmServo:
                 self.sink.tick()
                 if not self.paused:
                     command = json.loads(data)
+                    # ControlSink checks physical bounds after step clamping.
+                    # Do not let clamping hide an out-of-range absolute target.
+                    raw = command.get("values") if isinstance(command, dict) else None
+                    if isinstance(raw, list) and len(raw) == self.desc.dof:
+                        for v, lo, hi in zip(raw, self.desc.lower, self.desc.upper):
+                            if type(v) in (int, float) and not lo <= v <= hi:
+                                self.error = "target outside joint limits"
+                                return
                     outcome = self.sink.submit(command)
                     self.error = outcome.reason
             except Exception as exc:
