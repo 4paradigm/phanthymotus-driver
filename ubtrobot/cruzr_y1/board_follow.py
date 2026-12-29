@@ -62,7 +62,11 @@ def _payload(urdf_text):
         for name in FILES:
             folder = RESOURCE if name in ('follow_runner.py', 'play_runner.py', 'home_runner.py') else HERE
             add(name, (folder / name).read_bytes())
-        add('arm_link.c', (RESOURCE / 'arm_link.c').read_bytes())
+        arm_link_so = RESOURCE / 'arm_link.so'
+        if arm_link_so.is_file():
+            add('arm_link.so', arm_link_so.read_bytes())
+        else:
+            add('arm_link.c', (RESOURCE / 'arm_link.c').read_bytes())
         add('cruzr_y1.urdf', urdf_text.encode())
     return base64.b64encode(buffer.getvalue()).decode('ascii')
 
@@ -75,8 +79,8 @@ def _remote_command(payload_b64, timeout_s, runner, arguments):
         'trap "rm -rf $T" EXIT; '
         'cd "$T"; '
         'echo %s | base64 -d | tar xzmf -; '
-        'gcc -O2 -Wall -Wextra -shared -fPIC -o arm_link.so arm_link.c -lpthread; '
-        'PYTHONDONTWRITEBYTECODE=1 timeout --signal=TERM --kill-after=5 %d python3 -u %s "$T" %s'
+        'if [ ! -f arm_link.so ]; then gcc -O2 -Wall -Wextra -shared -fPIC -o arm_link.so arm_link.c -lpthread; fi; '
+        'PYTHONDONTWRITEBYTECODE=1 timeout --signal=TERM %d python3 -u %s "$T" %s'
     ) % (payload_b64, int(timeout_s), runner, arguments)
     outer = (
         'set -eu\n'
@@ -230,11 +234,11 @@ class BoardFollow:
             try:
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                process.kill()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass
+                # Do not SIGKILL the SSH client: the remote arm_link holds the
+                # vendor motor mutex, and a non-robust mutex left locked would
+                # stop the 500 Hz motor loop. SIGTERM/EOF already reaches the
+                # runner through the session.
+                pass
         if self.out_thread is not None:
             self.out_thread.join(timeout=2)
         if self.ended is None:
@@ -247,7 +251,7 @@ class BoardFollow:
             self.heartbeat_thread.join(timeout=1.0)
         process = self.process
         if process is not None and process.poll() is None:
-            process.kill()
+            process.terminate()
             try:
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:

@@ -5,7 +5,7 @@
 ## 部署
 
 - Jetson `eno1` 使用未占用的 `192.168.1.x/24`，不在该口设置默认网关；现场使用 `.77`。互联网走另一接口。
-- 导航板 `.4`、运控板 `.112`、Android 交互板 `.111`；正常驱动无需 SSH 私钥。SSH 仅供操作员维护，私钥留在 Jetson 用户 `~/.ssh/`，权限0600，不放镜像。
+- 导航板 `.4`、运控板 `.112`、Android 交互板 `.111`；普通驱动无需 SSH 私钥，SSH 仅供操作员维护。`teach` 卡片例外：它用卡片设置里填写的私钥登录运控板，见下文 `teach` 节。
 - 使用 `deploy/service.yml`；MCP `http://localhost:15751/mcp`，**只监听127.0.0.1:15751**，不在eno1/Wi-Fi等LAN地址上接受直接MCP连接；同机host-network Core继续走localhost注册。父进程只加入 loopback DDS domain42；独立 reader 从 eno1/domain23 接收 `/odom`、`/imu`、`/scan`、可选 `/slam/pose`。
 - reader RPC `127.0.0.1:18748` 只允许本机；原生 gRPC 动态端口从 Registry 发现，rosbridge 位于 `.112:9090`。不向外网转发这些端口。
 - `CRUZR_Y1_ROBOT_INTERFACE/IP/DOMAIN`、`CRUZR_Y1_WORKER_URL` 可覆盖部署设置；源模型用 `plugins.model.urdf_path` 或 `CRUZR_Y1_URDF_PATH`，主进程与 reader 使用同一模型路径。
@@ -42,6 +42,16 @@
 153项中42项在下拉标注具体限制原因，执行前明确拒绝：维护/伺服/控制器操作、缺少参数接口的JSON动作、待确认兼容性的电动末端、规划示例及仿真命名项。另111项可映射原厂流程，不代表逐项实机验收或不依赖工位/视觉。x-preset-availability给出可执行状态与限制原因，驱动在占用MotionGate/创建线程之前校验。
 
 [完整预设用途目录](PRESET_CATALOG.md)。原industrial_action仍合并在本卡，长短边准备目标确实不同。home显示为“双臂平举”，底层avatar_home双臂零角目标不变，非标定。新增resource/motion_presets.json为约20KB文本，Docker仅复制该运行目录，无新增依赖；切勿只更新cards.py而漏掉该文件。
+
+### teach — 拖动示教与回放
+
+默认关闭，且当前不在 `driver.yaml` 的卡片清单中；阶段测试需要显式同时开启 `config.yaml` 的 `teach.enabled` 和 manifest，不能把默认镜像当作可直接示教的版本。所有会动臂的动作都必须传 `confirm_motion=true`。
+
+动作：`start_trajectory`（`side=left/right/both`，`mode=follow/lead_through`，`joint=all/单关节`）、`stop_trajectory`、`play`、`home`、`inspect_trajectory`、`list_trajectories`、`delete_trajectory`、`stop_motion`、`info`、`motor_diagnostics`。`follow` 在位置控制下随手推动并录制；`play` 和 `home` 在板端运行，直接写 `/dev/shm/shm_buffer_mc_*_arm_joint_command`，不经过原厂规划器。`arm_link.so` 在驱动镜像构建时预编译，会话不再依赖 `walker-motion` 容器里的 `gcc`。
+
+板端链路：卡片经 SSH 以 `3rbadm@192.168.1.112` 登录，在 `walker-motion.manipulation_robot_app-*` 里用 `sudo -n docker exec` 运行 runner。`board_key` 是卡片设置项，只写不读，私钥保存为 `/opt/phanthy-motus/data/cruzr_y1/board-login/ssh_key`（0600），不回显、不写日志、不进镜像。首次连接通过 `ssh-keyscan` 记录板端主机公钥到同目录 `known_hosts`，之后校验；这是已知的 TOFU 决策，尚未与机器人侧指纹做带外核对。
+
+安全边界：这条路径会直接写厂家的命令缓冲区，绕过原厂规划器；急停/故障源检查、路径碰撞、腕部耦合、跟随误差、负载和心跳都会运行，但**尚未完成物理急停、故障注入和卡片级 home/play 真机验收**。在完成这些验证前保持默认关闭。`mode=lead_through` 仍保留在接口中，但原厂牵引闭环本身也未被标定，不应视为已验收路径。
 
 ### lifting — 与 Panther 参数一致
 

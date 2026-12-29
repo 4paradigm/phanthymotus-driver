@@ -68,11 +68,12 @@ class PayloadTests(unittest.TestCase):
     def test_the_payload_carries_the_runner_the_arm_model_and_the_urdf(self):
         raw = base64.b64decode(board_follow._payload(URDF))
         with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as archive:
+            names = set(archive.getnames())
             self.assertEqual({'follow_runner.py', 'play_runner.py', 'home_runner.py', 'arm_home.py',
                               'arm_follow.py', 'arm_model.py', 'arm_collision.py', 'joint_contract.py',
                               'armlink.py', 'wrist_coupling.py',
-                              'arm_link.c', 'cruzr_y1.urdf'},
-                             set(archive.getnames()))
+                              'cruzr_y1.urdf'}, names - {'arm_link.c', 'arm_link.so'})
+            self.assertEqual(1, len(names & {'arm_link.c', 'arm_link.so'}))
             self.assertEqual(b'<robot', archive.extractfile('cruzr_y1.urdf').read()[:6])
 
     def test_a_session_without_a_model_never_asks_the_board(self):
@@ -91,6 +92,7 @@ class PayloadTests(unittest.TestCase):
         self.assertIn('gcc', script)
         self.assertIn('follow_runner.py', script)
         self.assertIn('timeout --signal=TERM', script)
+        self.assertNotIn('--kill-after', script)
         # The runner's stdin is still the SSH connection, for the stop line.
         self.assertNotIn('base64 -d | sh', script)
 

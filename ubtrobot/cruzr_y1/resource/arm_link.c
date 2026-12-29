@@ -4,6 +4,8 @@
  * a process-shared mutex at 0, a "has data" byte at 72, the message at 80. The motor
  * loop takes the same mutex 500 times a second, so it is held for a few hundred bytes
  * only, with signals blocked, and never waited for: a busy buffer skips one write.
+ * Only the target vector, mode, stamp and ready byte whose positions were read
+ * from the vendor controller are written; other fields are left untouched.
  * The mutex is not robust: SIGKILL inside the lock would stall the motor loop. */
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -31,7 +33,6 @@ void *arm_open(const char *path) {
 /* 0 written; 1 busy, nothing written; negative refused. */
 int arm_write(void *buffer, const double *position) {
     char *b = buffer;
-    double zero[JOINTS] = {0};
     int8_t mode[JOINTS];
     for (int i = 0; i < JOINTS; i++) { if (!isfinite(position[i])) return -1; mode[i] = POSITION; }
     if ((uint8_t)b[COUNT] != JOINTS) return -2;
@@ -45,8 +46,7 @@ int arm_write(void *buffer, const double *position) {
         int32_t s = (int32_t)now.tv_sec; uint32_t ns = (uint32_t)now.tv_nsec;
         memcpy(b + STAMP, &s, 4); memcpy(b + STAMP + 4, &ns, 4);
         memcpy(b + MODE, mode, sizeof mode);
-        memcpy(b + FIRST, position, sizeof zero);
-        for (int k = 1; k < 7; k++) memcpy(b + FIRST + k * FIELD, zero, sizeof zero);
+        memcpy(b + FIRST, position, JOINTS * sizeof(double));
         b[READY] = 1;
         pthread_mutex_unlock((pthread_mutex_t *)b);
     }
