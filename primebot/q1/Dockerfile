@@ -24,7 +24,7 @@ WORKDIR /work
 COPY deploy/service.yml deploy/camera-relay.yml deploy/motus-q1-pulse-tcp.service deploy/motus-q1-pulse-tcp.sh /deploy/
 COPY common/ common/
 COPY camera_rgb.py camera_isp.py camera_relay.py primebot/q1/
-COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py waist.py acp.py action_recording.py recording_robot.py \
+COPY main.py battery.py led.py led_robot.py loco_state.py loco.py loco_servo.py servo_limits.py servo_motion.py motion.py relative_motion.py waist.py acp.py action_recording.py recording_robot.py \
      vendor_link.py sdk_network.py imu.py imu_source.py preset_postures.py preset_robot.py mic.py tts.py \
      joints.py joints_reader.py skeleton_model.py expression.py vision_capture.py config.yaml primebot/q1/
 COPY teleop_input.py teleop_vendor_link.py teleop_geometry.py teleop_arm_ik.py teleop_control.py teleop_kinematics.py teleop_robot.py primebot/q1/
@@ -53,9 +53,13 @@ RUN PYTHONPATH=/work /usr/bin/python3 - <<'PY'
 from pathlib import Path
 from ament_index_python.packages import get_package_share_directory
 from aimdk_msgs.msg import Bms
+from aimdk_msgs.srv import GetCurrentInputSource, GetMcAction, SetMcInputSource
+from aimdk_msgs.msg import McCommonState, McLocomotionVelocity
 from rclpy.type_support import check_for_type_support
 
 check_for_type_support(Bms)
+for endpoint in (GetCurrentInputSource, GetMcAction, SetMcInputSource, McCommonState, McLocomotionVelocity):
+    check_for_type_support(endpoint)
 if Path("/ros_ws/install").is_dir():
     from audio_msgs.msg import AudioChunk
     check_for_type_support(AudioChunk)

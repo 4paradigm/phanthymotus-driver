@@ -13,6 +13,7 @@ from mic import MicCard
 from speaker import SpeakerCard
 from preset_postures import PresetPosturesCard
 from loco import LocoCard, WaistCard
+from loco_servo import LocoServoCard
 from loco_state import LocoStateCard
 from teleop_control import (
     Q1TeleopControlCard,
@@ -30,10 +31,15 @@ def build_plugins(config, namespace, ros):
     # The microphone publishes straight to the core domain.
     state = LocoStateCard(namespace, ros)
     imu = ImuCard(namespace, ros)
+    servo = config.get("loco_servo", {})
+    enabled = isinstance(servo, dict) and servo.get("enabled", True) is True
+    # Legacy configs can discover the dry-run card. Never infer live permission
+    # from a registration default: both deployment switches must be explicit.
+    allow_live = enabled and "enabled" in servo and servo.get("allow_live") is True
     link = TeleopVendorLink(
         config["ros"]["robot_domain_id"],
         target=partial(run_teleop_link, loco_state_output=state.samples,
-                       imu_output=imu.samples, locomotion=True),
+                       imu_output=imu.samples, locomotion=True, servo_live=allow_live),
     )
     joints = JointsCard(namespace, ros, config["ros"]["robot_domain_id"])
     teleop_cfg = config.get("teleop_control", {})
@@ -56,6 +62,7 @@ def build_plugins(config, namespace, ros):
         NativeTtsCard(link, speaker=speaker, volume=speaker.volume),
         mic,
         LocoCard(link),
+        *([LocoServoCard(ros, link, allow_live)] if enabled else []),
         WaistCard(link),
         joints,
         Q1TeleopControlCard(

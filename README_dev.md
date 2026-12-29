@@ -1952,6 +1952,10 @@ There are fourteen bundles here. A safety chain copied fourteen times diverges
 fourteen ways, and the copy that drifts is the one on the robot nobody is
 watching.
 
+Q1 的[速度接收器](primebot/q1/loco_servo.py)先调用 `validate` 核对帧与时限。
+预检不取得控制权。若当场丢弃错误帧，用 `record_rejection=True` 记录一次，
+不要重复提交。通过预检的帧仍须调用 `submit` 重新核对有效期并仲裁。
+
 ```python
 from common.control import ControlSink
 
@@ -1978,6 +1982,7 @@ The chain, in order:
 |---|-------|---------|
 | 1 | schema / mode / dof against the descriptor | **REJECTED** |
 | 2 | ttl expiry, stale observation, seq regression | **DROPPED** |
+| 2a | raw value bounds, only with `reject_raw_bounds=True` | **REJECTED** before arbitration |
 | 3 | priority arbitration between sources | **DROPPED** |
 | 4 | `max_delta_per_step` | **CLAMPED** (applied) |
 | 5 | position bounds, `max_velocity` | **REJECTED** |

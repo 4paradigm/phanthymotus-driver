@@ -1,6 +1,9 @@
 name: PrimeBot Q1 Explorer Bundle
 mcp_port: 15748
 ros_namespace: primebot_q1
+loco_servo:
+  enabled: true
+  allow_live: false  # 仅允许空跑，实机还要求画布明确确认
 ros:
   robot_domain_id: 0
   core_domain_id: 42

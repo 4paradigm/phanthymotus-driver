@@ -8,9 +8,16 @@ from uuid import uuid4
 from vendor_link import LinkSession, VendorLink, run_link
 
 
+def _servo_busy(action, reason=None):
+    reason = reason or "伺服占用底盘或停车未确认"
+    if action == "availability":
+        return {"available": False, "reason": reason}
+    return {"ok": False, "error": reason}
+
+
 class TeleopLinkSession(LinkSession):
-    def __init__(self, transport, send, motion=None, light=None, teleop=None, *, acquire_cancel=None):
-        super().__init__(transport, send, motion, light)
+    def __init__(self, transport, send, motion=None, light=None, teleop=None, *, acquire_cancel=None, servo=None):
+        super().__init__(transport, send, motion, light, servo=servo)
         self.teleop = teleop
         self._acquire_cancel = acquire_cancel
         self._next_cleanup = 0.0
@@ -21,7 +28,9 @@ class TeleopLinkSession(LinkSession):
             if self.teleop is None:
                 self.send(("reply", rid, {"ok": False, "error": "上肢遥操后端未启用"}))
                 return
-            if action == "availability":
+            if action != "release" and self.servo is not None and self.servo.busy:
+                result = _servo_busy(action, self.servo.stop_fault)
+            elif action == "availability":
                 if self.teleop.cleanup_pending:
                     cleanup = self.teleop.release()
                     if not cleanup.get("ok"):
@@ -64,6 +73,15 @@ class TeleopLinkSession(LinkSession):
             return
         if self.teleop is None or not self.teleop.active:
             return super().handle(kind, rid, payload, deadline)
+        if kind == "servo":
+            token, action, _ = payload
+            if action in ("info", "close"):
+                # Preserve the exact refused-open proof even if its reply was lost.
+                return super().handle(kind, rid, payload, deadline)
+            if action == "open" and self.servo is not None:
+                self.servo.record_refused_open(token)
+            self.send(("reply", rid, {"ok": False, "message": "双臂遥操尚未释放控制权"}))
+            return
         if kind == "reserve_teaching":
             self.send(("reply", rid, {"body_idle": False}))
             return
@@ -93,8 +111,8 @@ class TeleopLinkSession(LinkSession):
                                   "message": "双臂遥操正在运行，请先释放遥操控制权"}))
 
 
-    def tick(self):
-        super().tick()
+    def tick(self, *, allow_publish=True):
+        super().tick(allow_publish=allow_publish)
         now = time.monotonic()
         if now >= self._next_cleanup and self.teleop is not None and self.teleop.cleanup_pending:
             self._next_cleanup = now + 0.5
@@ -109,7 +127,7 @@ class TeleopLinkSession(LinkSession):
             self.teleop.release(restore_walk=True)
 
 
-def _teleop_session(transport, send, motion, light, *, acquire_cancel):
+def _teleop_session(transport, send, motion, light, *, acquire_cancel, servo=None):
     from teleop_robot import UpperBodyTeleopBackend
 
     # The shared node owns MC telemetry. MotionController's executor only
@@ -118,7 +136,7 @@ def _teleop_session(transport, send, motion, light, *, acquire_cancel):
         transport.rclpy.spin_once(transport.node, timeout_sec=delay)
 
     backend = UpperBodyTeleopBackend(motion, wait_for_state) if motion is not None else None
-    return TeleopLinkSession(transport, send, motion, light, backend, acquire_cancel=acquire_cancel)
+    return TeleopLinkSession(transport, send, motion, light, backend, acquire_cancel=acquire_cancel, servo=servo)
 
 
 def run_teleop_link(domain, conn, cancelled, *, acquire_cancel, **kwargs):
@@ -141,6 +159,10 @@ class TeleopVendorLink(VendorLink):
         while True:
             if cancelled is not None and cancelled.is_set():
                 return {"ok": False, "cancelled": True}
+            # Do not queue a new takeover behind a servo stop. This early
+            # snapshot can only refuse; admission is rechecked under both locks.
+            if payload[0] in ("availability", "acquire") and self._servo_session is not None:
+                return _servo_busy(payload[0], self._servo_fault)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return {"ok": False, "error": "厂家连接正忙"}
@@ -151,6 +173,10 @@ class TeleopVendorLink(VendorLink):
             with self._lock:
                 if payload[0] != "release" and self._teaching_id is not None:
                     return {"ok": False, "error": "示教正在占用运控"}
+                # A replacement worker cannot prove the previous servo stopped.
+                # Release must remain available for a lost teleop acquire reply.
+                if payload[0] != "release" and self._servo_session is not None:
+                    return _servo_busy(payload[0], self._servo_fault)
                 if not self._ready or self._closing.is_set():
                     return {"ok": False, "error": "厂家连接未就绪"}
                 rid = uuid4().hex

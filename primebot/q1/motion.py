@@ -339,10 +339,10 @@ class MotionController:
         if not missing_ok and (response.header.code or response.state.value not in (CommonState.UNKNOWN, CommonState.SUCCESS)):
             raise RuntimeError(f"SetMcInputSource({action}) 返回 code={response.header.code}, state={response.state.value}")
 
-    def publish(self, velocity):
+    def publish(self, velocity, *, source=SOURCE):
         msg = McLocomotionVelocity()
         msg.header.stamp = self.node.get_clock().now().to_msg()
-        msg.source = SOURCE
+        msg.source = source
         msg.forward_velocity, msg.lateral_velocity, msg.angular_velocity = velocity
         self.publisher.publish(msg)
 

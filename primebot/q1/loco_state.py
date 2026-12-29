@@ -32,11 +32,12 @@ def source_state(sample, now_ms):
 
 
 class LocoStateReader:
-    def __init__(self, node, output, observe_pose=None):
+    def __init__(self, node, output, observe_pose=None, observe_raw=None):
         from nav_msgs.msg import Odometry
         from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 
         self.observe_pose = observe_pose
+        self.observe_raw = observe_raw
         self.output = output
         self.readings = []
         self.motion = None
@@ -46,6 +47,8 @@ class LocoStateReader:
         node.create_timer(1 / RATE_HZ, self.flush)
 
     def observe(self, msg):
+        if self.observe_raw is not None:
+            self.observe_raw(msg)
         if (msg.header.frame_id, msg.child_frame_id) != ("odom", "base_link"):
             return
 
