@@ -54,6 +54,7 @@ class HikvisionSpeakerPlugin(AudioActions):
     def dispatch(self, action, args):
         if self.config_error:
             return {"state": "error", "error": self.config_error}
+        # Also enforce opt-in for direct callers outside the driver factory.
         if action in ("get_volume", "set_volume") and self.cfg.get("enabled") is not True:
             return {"state": "error", "error": "speaker is disabled"}
         if action == "get_volume":

@@ -51,7 +51,9 @@ class CoreBridge:
         self._serial = 0
         self._rx_thread = None
         self._sub_fault = False
-        self._audio_in_dropped = self._context.Value("L", 0)
+        # One counter per writer keeps status independent of child locks.
+        self._audio_in_dropped = self._context.RawValue("L", 0)
+        self._input_rejected = 0
 
     def create_publisher(self, msg_type, topic, depth, *, latest_only=None):
         from rclpy.serialization import serialize_message
@@ -156,18 +158,17 @@ class CoreBridge:
                 item = self._subscription
                 if item is None or item[0] != token:
                     continue
+                # Discard a backlog older than two 100 ms Core TTS chunks.
                 if time.monotonic() - queued_at > 0.2:
-                    with self._audio_in_dropped.get_lock():
-                        self._audio_in_dropped.value += 1
+                    self._input_rejected += 1
                     continue
                 try:
                     item[2](deserialize_message(encoded, item[1]))
                 except Exception:
-                    with self._audio_in_dropped.get_lock():
-                        self._audio_in_dropped.value += 1
+                    self._input_rejected += 1
 
     def audio_in_dropped(self):
-        return self._audio_in_dropped.value
+        return self._audio_in_dropped.value + self._input_rejected
 
     def start(self):
         if self._worker is not None or self._stop.is_set():
@@ -284,8 +285,7 @@ def _publish_core(profile, domain, lanes, stop, ready,
                                     except Full:
                                         pass
                                 if audio_in_dropped is not None:
-                                    with audio_in_dropped.get_lock():
-                                        audio_in_dropped.value += 1
+                                    audio_in_dropped.value += 1
 
                             qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
                             subscription = node.create_subscription(AudioChunk, topic, forward, qos)

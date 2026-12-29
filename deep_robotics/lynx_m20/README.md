@@ -122,8 +122,8 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 仅支持经批准的 HM-TD5767T-7/W 双向音频通道 1。镜像默认不注册音频卡，注册也不会开始采集或播放。单机只部署一个 Driver。
 
 1. 使用受管部署在宿主机预置 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，限制为服务账户可读。容器只读挂载到 `/run/secrets/hikvision`，与可见光共用目录。未配置设备时 Compose 可创建空目录，不会伪造文件。不要把凭据写入镜像、YAML 或日志。
-2. 在该目录提供 `m20_hikvision.json`（username 和 password）、设备信任证书 `m20_hikvision_device_cert.pem` 和基于本镜像完整配置的 `m20_hikvision_driver.yaml`。旧单文件挂载须迁移，并更新 YAML 内的路径。只为本服务显式选择 `CONFIG_PATH=/run/secrets/hikvision/m20_hikvision_driver.yaml` 和 `M20_MODEL_VARIANT=pro`，不要修改全局环境。仅放入文件不会覆盖 Driver 配置。缺少或损坏指定文件会使整个 Driver 无法启动，切换前必须验证可读性、完整性和原有 Card。标准部署只提取 `service.yml`，不要手改生成的 Compose。
-3. 保留端口、topics、本体、六气体、电池和 DDS 配置（robot_domain_id 为 0，core_domain_id 为 null）。填写 `audio.hikvision.host` 与核验的 `tls_server_name`，使用 HTTPS 和只读证书。仅经设备独占授权后设置 `audio.hikvision.exclusive: true` 和相应卡的 enabled 字段。通过 MCP tools/list 检查卡片，默认工具清单不包含音频卡。
+2. 在该目录提供 `m20_hikvision.json`（username 和 password）和设备信任证书 `m20_hikvision_device_cert.pem`。使用 HTTPS。凭据、证书和私钥不得填入环境变量。不要在共用 `/opt/phanthy-motus/.env` 中写入 `CONFIG_PATH`，它会影响其他 Driver。
+3. 确认解析为 Pro 后，通过正式部署使用已有的 `/opt/phanthy-motus/.env`。指定非敏感的 `M20_AUDIO_HOST`（设备 IPv4）和 `M20_AUDIO_TLS_SERVER_NAME`（已核实的证书名称）。通过 `M20_SPEAKER_ENABLED=true` 控制注册。取得独占授权后才可设 `M20_AUDIO_EXCLUSIVE=true`。重部署后核对 MCP 工具清单和原有 Pro 卡片。开关只接受去掉首尾空白、不区分大小写的 true，拼写错误视为关闭，缺省沿用镜像内 `config.yaml`。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
 
 - `speaker.enabled: true` 开启注册。start 需要绝对 input_topic，接收 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，兼容 pcm_16k_16bit_mono）。set_volume / get_volume 设置和读取软件增益，范围 0 至 100%，0 静音，默认 100%。这两个增益操作不会改写硬件音量。订阅确认失败时检查 restart_required，确认设备恢复后经批准重启 Driver。
 

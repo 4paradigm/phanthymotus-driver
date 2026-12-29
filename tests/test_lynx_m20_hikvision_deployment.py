@@ -1,13 +1,13 @@
 """The optional Pro configuration requires an explicit per-service selection."""
 import os
-import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
 from common.vendor_runtime import load_config
+from deep_robotics.lynx_m20 import device
 
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
 SERVICE = "deep-robotics-lynx-m20"
@@ -23,17 +23,35 @@ class AudioConfigurationTests(unittest.TestCase):
         self.assertEqual(f"/opt/phanthy-motus/drivers/{SERVICE}/hikvision", mounts[0]["source"])
 
     @patch.dict(os.environ, {}, clear=True)
-    def test_only_explicit_driver_config_selects_audio_settings(self):
-        entry = DRIVER / "main.py"
-        image = load_config(entry)
-        self.assertIs(image["audio"]["hikvision"]["exclusive"], False)
-        with tempfile.TemporaryDirectory() as folder:
-            approved = Path(folder) / "m20_hikvision_driver.yaml"
-            os.environ["CONFIG_PATH"] = str(approved)
-            with self.assertRaises(FileNotFoundError):
-                load_config(entry)
-            card = "speaker"
-            self.assertIs(image[card]["enabled"], False)
-            image[card]["enabled"] = True
-            approved.write_text(yaml.safe_dump(image), encoding="utf-8")
-            self.assertIs(load_config(entry)[card]["enabled"], True)
+    def test_service_env_only_overrides_audio_and_fails_closed(self):
+        image = load_config(DRIVER / "main.py")
+        nodes = Mock(is_pro=True)
+        with patch("deep_robotics.lynx_m20.hikvision_audio.HikvisionTransport") as factory:
+            def register():
+                plugins = []
+                device._register_audio(plugins, nodes, image)
+                return plugins
+
+            self.assertFalse(register())
+            os.environ.update(M20_AUDIO_HOST="192.0.2.8", M20_AUDIO_TLS_SERVER_NAME="device.test",
+                              M20_AUDIO_EXCLUSIVE="yes")
+            for name in ['speaker']:
+                flag = f"M20_{name.upper()}_ENABLED"
+                os.environ[flag] = "1"
+                self.assertFalse(register())
+                os.environ[flag] = " TRUE "
+                card, = register()
+                self.assertEqual(name, card.get_tool()["name"])
+                settings = factory.call_args.args[0]
+                self.assertFalse(settings["exclusive"])
+                self.assertEqual(("192.0.2.8", "device.test"),
+                                 (settings["host"], settings["tls_server_name"]))
+                with patch.dict(os.environ, M20_AUDIO_EXCLUSIVE="true"):
+                    register()
+                    self.assertTrue(factory.call_args.args[0]["exclusive"])
+                os.environ[flag] = "false"
+                self.assertFalse(register())
+                self.assertIs(image[name]["enabled"], False)
+            factory.return_value.open.assert_not_called()
+            self.assertIsNone(image["audio"]["hikvision"]["host"])
+            self.assertFalse(image["audio"]["hikvision"]["exclusive"])

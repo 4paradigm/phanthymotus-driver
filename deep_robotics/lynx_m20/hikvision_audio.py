@@ -59,7 +59,7 @@ class DeviceTLSAdapter(HTTPAdapter):
 WIRE_BYTES = FRAME_BYTES // 4
 # Core TTS begins with five 100 ms frames; retain that bounded prebuffer.
 MAX_QUEUE_FRAMES = 40
-MAX_QUEUE_AGE = 0.8
+MAX_QUEUE_AGE = MAX_QUEUE_FRAMES * 0.02  # One queue of 20 ms frames.
 CHANNEL = "/ISAPI/System/TwoWayAudio/channels/1"
 
 
@@ -478,8 +478,9 @@ class AudioSession:
                 with self._lock:
                     self._stats[direction]["state"] = "error" if self._cleanup_error else "idle"
                 return self.info(direction)
-        # The worker needs the lifecycle lock to drop its lease and restore.
-        item[0].join(6)
+        # Allow stream shutdown plus close, restore and readback (three
+        # 2 s connect + 3 s read budgets) within the 30 s service grace period.
+        item[0].join(20)
         with self._lock:
             if item[0].is_alive():
                 return {**self.info(direction), "state": "error", "last_error": "worker_stop_timeout"}

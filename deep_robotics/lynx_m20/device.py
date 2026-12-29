@@ -1129,19 +1129,17 @@ class M20ProNavigationPlugin:
 def _register_audio(plugins, nodes, config):
     if not nodes.is_pro:
         return
-    speaker = config.get("speaker")
-    speaker = speaker if isinstance(speaker, dict) and speaker.get("enabled") is True else None
+    from deep_robotics.lynx_m20.audio_common import card_config, device_config
+
+    speaker = card_config(config, "speaker")
     if not speaker:
         return
     from deep_robotics.lynx_m20.hikvision_audio import AudioSession, HikvisionTransport
     from deep_robotics.lynx_m20.speaker import HikvisionSpeakerPlugin
 
-    section = config.get("audio")
-    audio = None
-    if isinstance(section, dict) and section.get("backend") == "hikvision":
-        settings = section.get("hikvision")
-        if isinstance(settings, dict):
-            audio = AudioSession(HikvisionTransport(settings))
+    settings = device_config(config)
+    audio = AudioSession(HikvisionTransport(settings)) if settings is not None else None
+
 
     plugins.append(HikvisionSpeakerPlugin(nodes, speaker, audio))
 
