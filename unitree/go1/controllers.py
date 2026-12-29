@@ -40,9 +40,11 @@ DURATION_MAX_LOCO = 300.0
 M_IDLE_LOCO = 0
 M_FORCE_STAND_LOCO, M_STAND_DOWN_LOCO, M_STAND_UP_LOCO, M_DAMP_LOCO, M_RECOVERY_LOCO = 1, 5, 6, 7, 8
 _POSTURE_SETTLED_MODES_LOCO = {
-    M_STAND_UP_LOCO: frozenset({M_IDLE_LOCO, M_FORCE_STAND_LOCO, M_STAND_UP_LOCO}),
-    M_FORCE_STAND_LOCO: frozenset({M_IDLE_LOCO, M_FORCE_STAND_LOCO}),
-    M_RECOVERY_LOCO: frozenset({M_IDLE_LOCO, M_FORCE_STAND_LOCO}),
+    # Exclude M_IDLE_LOCO (0): an idle HighState packet received milliseconds after
+    # set_posture() can reflect the pre-command state before the robot finishes standing.
+    M_STAND_UP_LOCO: frozenset({M_FORCE_STAND_LOCO, M_STAND_UP_LOCO}),
+    M_FORCE_STAND_LOCO: frozenset({M_FORCE_STAND_LOCO}),
+    M_RECOVERY_LOCO: frozenset({M_FORCE_STAND_LOCO, M_STAND_UP_LOCO}),
     M_STAND_DOWN_LOCO: frozenset({M_STAND_DOWN_LOCO}),
     M_DAMP_LOCO: frozenset({M_DAMP_LOCO}),
 }

@@ -497,9 +497,12 @@ def save_motion_diagnostics(
         env_dump = os.environ.get("RELATIVE_MOTION_LOG_DIAGNOSTICS_FALLBACK", "").strip().lower() in (
             "1", "true", "yes",
         )
-        should_dump = env_dump or (dump_chunks_on_failure and payload_bytes <= max_fallback_log_bytes)
+        should_dump = bool(payload) and (
+            env_dump or (dump_chunks_on_failure and payload_bytes <= max_fallback_log_bytes)
+        )
+        failure_kind = "diagnostics_serialize_failed" if not payload else "diagnostics_write_failed"
         print(
-            f"{log_prefix} action_id={action_id} diagnostics_write_failed={str(exc)[:160]} "
+            f"{log_prefix} action_id={action_id} {failure_kind}={str(exc)[:160]} "
             f"bytes={payload_bytes} chunks={chunk_count}",
             flush=True,
         )

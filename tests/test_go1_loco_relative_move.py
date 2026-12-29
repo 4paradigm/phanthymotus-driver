@@ -619,7 +619,9 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
         card.STOP_CONFIRM_TIMEOUT_S = 0.08
         client.fresh = False
         lifecycle = card.dispatch("stop", {})
-        self.assertEqual(lifecycle, {"state": "idle"})
+        self.assertEqual(lifecycle["state"], "idle")
+        self.assertFalse(lifecycle["stop_confirmed_by_feedback"])
+        self.assertIn("error", lifecycle)
         self.assertTrue(card.faulted)
         self.assertEqual(card.dispatch("move", {"x": 0.5})["code"], "FAULT_LATCHED")
 
@@ -806,10 +808,11 @@ class TestBasePeerArbitration(unittest.TestCase):
         client.set_posture = lambda mode, **kw: {"mode": int(mode)}
         self.assertTrue(loco.dispatch("stand_up", {})["ok"])
         self.assertTrue(loco.is_busy())
-        # Pending posture must NOT expire by wall clock without fresh settled HighState.mode.
+        # Pending posture must NOT expire by wall clock or clear on pre-command idle (mode=0).
         future_now = time.monotonic() + 60.0
         with patch.object(controllers.time, "monotonic", return_value=future_now):
             self.assertTrue(loco.is_busy(snapshot={"fresh": True, "mode": 5}))
+            self.assertTrue(loco.is_busy(snapshot={"fresh": True, "mode": 0}))
             self.assertTrue(loco.is_busy(snapshot={"fresh": False}))
         self.assertEqual(card.dispatch("move", {"x": 0.3})["code"], "BASE_BUSY")
         # Once HighState reports force_stand (mode=1), loco is no longer busy.

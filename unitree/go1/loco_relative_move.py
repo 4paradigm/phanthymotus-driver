@@ -591,9 +591,17 @@ class LocoRelativeMovePlugin:
                 peer_stop_acknowledged_at=peer_stop_acknowledged_at
             )
             if action == "stop":
-                # Lifecycle state is separate from physical stop acknowledgement;
-                # any unconfirmed stop stays latched internally in self.faulted.
-                return {"state": "idle"}
+                # Lifecycle state stays "idle", while surfacing physical stop confirmation
+                # so callers can see an unconfirmed stop without a follow-up `info` poll.
+                out = {
+                    "state": "idle",
+                    "stop_confirmed_by_feedback": bool(
+                        stop_result.get("stop_confirmed_by_feedback")
+                    ),
+                }
+                if stop_result.get("error"):
+                    out["error"] = stop_result["error"]
+                return out
             return stop_result
         return None
 
