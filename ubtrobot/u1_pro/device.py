@@ -64,6 +64,9 @@ EARLY_SETTLE_FALLBACK_S = 1.0
 # (`call_tool_direct` in `agent-core/src/mcp_client.py`) so a slow sibling RPC
 # never stalls a hook call.
 HOOK_RPC_LOCK_TIMEOUT_S = 0.25
+# Bound manual `stop`/`cancel` and `stop_all()` lock waits so container shutdown
+# or user cancel cannot stall for ~20 s behind a stuck vendor RPC.
+STOP_RPC_LOCK_TIMEOUT_S = 2.0
 # Background retry cadence when the vendor motion catalog is not yet available at boot.
 CATALOG_RETRY_SEC = 5.0
 
@@ -1596,11 +1599,9 @@ class AudioPlugin:
         expected_vendor_uuid: str | None = None,
     ) -> dict:
         """Interrupt active playback only if owned by *tool_name* (sibling-safe)."""
-        if auto_only:
-            if not self._rpc_lock.acquire(timeout=HOOK_RPC_LOCK_TIMEOUT_S):
-                return {"state": "busy", "interrupted": False, "reason": "rpc_busy"}
-        else:
-            self._rpc_lock.acquire()
+        timeout_s = HOOK_RPC_LOCK_TIMEOUT_S if auto_only else STOP_RPC_LOCK_TIMEOUT_S
+        if not self._rpc_lock.acquire(timeout=timeout_s):
+            return {"state": "busy", "interrupted": False, "reason": "rpc_busy"}
         try:
             with self._lock:
                 active = self._active
@@ -1878,6 +1879,7 @@ class AudioPlugin:
             placeholder = {
                 **active,
                 "vendor_uuid": None,
+                "dispatching": False,
                 "pending_step": True,
                 "follow_up": follow_up[1:],
                 "started_at": self._clock(),
@@ -2416,40 +2418,24 @@ class FacePlayPlugin:
     def __init__(
         self,
         audio: AudioPlugin,
+        expression_plugin: ExpressionPlugin,
+        head_plugin: HeadPlugin,
         plugin_config: dict[str, Any] | None = None,
-        motion_catalog: dict[str, dict[str, Any]] | None = None,
-        catalog_available: bool = False,
         *,
-        expression_plugin: ExpressionPlugin | None = None,
-        head_plugin: HeadPlugin | None = None,
         clock=time.monotonic,
         schedule=None,
         catalog_loader=None,
     ):
         self.audio = audio
-        if expression_plugin is not None and head_plugin is not None:
-            if motion_catalog is not None or catalog_available:
-                raise ValueError(
-                    "pass motion_catalog/catalog_available only when constructing standalone fallback plugins"
-                )
-            self._expression = expression_plugin
-            self._head = head_plugin
-        else:
-            self._expression = expression_plugin or ExpressionPlugin(
-                audio, motion_catalog, catalog_available
-            )
-            self._head = head_plugin or HeadPlugin(
-                audio, motion_catalog, catalog_available
-            )
+        self._expression = expression_plugin
+        self._head = head_plugin
         self._raw_plugin_config = dict(plugin_config) if isinstance(plugin_config, dict) else None
         self._catalog_lock = threading.Lock()
         self._catalog_stop = threading.Event()
         self._catalog_thread: threading.Thread | None = None
         self._catalog_loader = catalog_loader
         self._catalog_fail_count = 0
-        self._catalog_loaded = bool(self.expressions) or (
-            not catalog_available and catalog_loader is None
-        )
+        self._catalog_loaded = bool(self.expressions) or catalog_loader is None
         self._catalog_version = 0
         self._cached_tool: dict | None = None
         self._cached_tool_version: tuple[int, int] | None = None
@@ -3095,9 +3081,9 @@ def build_plugins(config: dict, namespace: str, ros) -> list:
                expression_plugin,
                FacePlayPlugin(
                    audio,
+                   expression_plugin,
+                   head_plugin,
                    face_play_cfg,
-                   expression_plugin=expression_plugin,
-                   head_plugin=head_plugin,
                    catalog_loader=(
                        (lambda: nodes.motion_catalog(quiet=True))
                        if catalog_available

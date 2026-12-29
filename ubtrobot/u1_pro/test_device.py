@@ -162,6 +162,21 @@ class FakeAudioEnableClient:
         return types.SimpleNamespace(done=lambda: True, result=lambda: response)
 
 
+
+def _make_face_play(
+    device_mod,
+    audio,
+    *,
+    plugin_config=None,
+    motion_catalog=None,
+    catalog_available=False,
+    **kwargs,
+):
+    expr = device_mod.ExpressionPlugin(audio, motion_catalog, catalog_available)
+    head = device_mod.HeadPlugin(audio, motion_catalog, catalog_available)
+    return device_mod.FacePlayPlugin(audio, expr, head, plugin_config, **kwargs)
+
+
 class FakeNodes:
     def __init__(self):
         self.namespace = "test"
@@ -1658,7 +1673,7 @@ class U1CardContractTests(unittest.TestCase):
         import face_play as u1_face_play
 
         audio = device.AudioPlugin(FakeNodes())
-        plugin = device.FacePlayPlugin(audio)
+        plugin = _make_face_play(device, audio)
         definition = plugin.get_tool()
         schema = definition["inputSchema"]
 
@@ -1682,7 +1697,7 @@ class U1CardContractTests(unittest.TestCase):
             self.assertIn("smile", config_props[hook]["enum"])
 
         # When the firmware motion catalog is empty, `name` omits empty `enum` arrays.
-        empty_plugin = device.FacePlayPlugin(audio, motion_catalog={}, catalog_available=True)
+        empty_plugin = _make_face_play(device, audio, motion_catalog={}, catalog_available=True)
         empty_name_prop = empty_plugin.get_tool()["inputSchema"]["properties"]["name"]
         self.assertNotIn("enum", empty_name_prop)
 
@@ -1692,7 +1707,7 @@ class U1CardContractTests(unittest.TestCase):
         clock = [100.0]
         nodes = FakeNodes()
         audio = device.AudioPlugin(nodes, clock=lambda: clock[0])
-        face_play = device.FacePlayPlugin(audio, clock=lambda: clock[0], schedule=lambda d, cb: None)
+        face_play = _make_face_play(device, audio, clock=lambda: clock[0], schedule=lambda d, cb: None)
         head = device.HeadPlugin(audio)
         tts = audio
 
@@ -1836,7 +1851,7 @@ class U1CardContractTests(unittest.TestCase):
         clock = [100.0]
         nodes = FakeNodes()
         audio = device.AudioPlugin(nodes, clock=lambda: clock[0])
-        face_play = device.FacePlayPlugin(audio, clock=lambda: clock[0], schedule=lambda d, cb: None)
+        face_play = _make_face_play(device, audio, clock=lambda: clock[0], schedule=lambda d, cb: None)
         face_play.dispatch("start", {"instance_id": "canvas-1"})
         self.assertEqual(face_play.dispatch("effect", {"hook_id": "on_thinking"})["state"], "playing")
         old_uuid = audio._active["vendor_uuid"]
@@ -1879,7 +1894,8 @@ class U1CardContractTests(unittest.TestCase):
         nodes._speaker_audio_queue = device.queue.Queue()
         nodes._speaker_last_frame_at = 100.0
         audio = device.AudioPlugin(nodes, clock=lambda: clock[0])
-        face_play = device.FacePlayPlugin(
+        face_play = _make_face_play(
+            device,
             audio,
             clock=lambda: clock[0],
             schedule=lambda delay, cb: timers.append((clock[0] + delay, cb)),
@@ -1936,7 +1952,7 @@ class U1CardContractTests(unittest.TestCase):
             with self.subTest(echo_request_uuid=echo_uuid):
                 nodes = FastCompleteNodes(echo_request_uuid=echo_uuid)
                 audio = device.AudioPlugin(nodes)
-                face_play = device.FacePlayPlugin(audio, schedule=lambda d, cb: None)
+                face_play = _make_face_play(device, audio, schedule=lambda d, cb: None)
                 bundle = DriverBundle([audio, face_play])
 
                 with mock.patch.object(device, "_acp_notify") as notify:
@@ -1998,7 +2014,7 @@ class U1CardContractTests(unittest.TestCase):
 
         nodes = FakeNodes()
         audio = device.AudioPlugin(nodes)
-        face = device.FacePlayPlugin(audio)
+        face = _make_face_play(device, audio)
         face.dispatch("play", {"name": "thinking", "action_id": "cancel-retry"})
         with mock.patch.object(device, "_acp_notify") as notify:
             with mock.patch.object(nodes, "trigger_call", return_value={"success": False, "message": "busy"}):
@@ -2020,7 +2036,7 @@ class U1CardContractTests(unittest.TestCase):
         now = [100.0]
         nodes = FakeNodes()
         audio = device.AudioPlugin(nodes, clock=lambda: now[0])
-        face = device.FacePlayPlugin(audio, clock=lambda: now[0])
+        face = _make_face_play(device, audio, clock=lambda: now[0])
         self.assertTrue(audio.play_auto("thinking", "A029", "on_thinking")["accepted"])
         now[0] += 21.0
         face.dispatch("info", {})
@@ -2065,7 +2081,7 @@ class U1CardContractTests(unittest.TestCase):
                 nodes = FakeNodes()
                 audio = device.AudioPlugin(nodes)
                 card = card_type(audio)
-                face = device.FacePlayPlugin(audio)
+                face = _make_face_play(device, audio)
                 face.dispatch("play", {"name": "thinking", "action_id": "face"})
                 with mock.patch.object(device, "_acp_notify") as notify:
                     self.assertFalse(card.dispatch("stop", {})["interrupted"])
@@ -2083,7 +2099,7 @@ class U1CardContractTests(unittest.TestCase):
         clock = [100.0]
         nodes = FakeNodes()
         audio = device.AudioPlugin(nodes, clock=lambda: clock[0])
-        face_play = device.FacePlayPlugin(audio, clock=lambda: clock[0], schedule=lambda d, cb: None)
+        face_play = _make_face_play(device, audio, clock=lambda: clock[0], schedule=lambda d, cb: None)
 
         tool_def = face_play.get_tool()
         self.assertIn("tts.speak", tool_def["description"])
@@ -2155,7 +2171,7 @@ class U1CardContractTests(unittest.TestCase):
         clock = [100.0]
         nodes = FakeNodes()
         audio = device.AudioPlugin(nodes, clock=lambda: clock[0])
-        face_play = device.FacePlayPlugin(audio, clock=lambda: clock[0], schedule=lambda d, cb: None)
+        face_play = _make_face_play(device, audio, clock=lambda: clock[0], schedule=lambda d, cb: None)
         face_play.dispatch("start", {"instance_id": "canvas-1"})
 
         # Turn 1: thinking starts, then native `tts.speak` preempts it safely.
@@ -2193,7 +2209,7 @@ class U1CardContractTests(unittest.TestCase):
 
         nodes = FakeNodes()
         audio = device.AudioPlugin(nodes)
-        face_play = device.FacePlayPlugin(audio, schedule=lambda d, cb: None)
+        face_play = _make_face_play(device, audio, schedule=lambda d, cb: None)
         face_play.dispatch("start", {"instance_id": "canvas-1"})
 
         # Active auto face expression must not be interrupted by `tts.stop` / `tts.interrupt`.
@@ -2231,7 +2247,7 @@ class U1CardContractTests(unittest.TestCase):
         clock = [100.0]
         nodes = FakeNodes()
         audio = device.AudioPlugin(nodes, clock=lambda: clock[0])
-        face_play = device.FacePlayPlugin(audio, clock=lambda: clock[0], schedule=lambda d, cb: None)
+        face_play = _make_face_play(device, audio, clock=lambda: clock[0], schedule=lambda d, cb: None)
         face_play.dispatch("start", {"instance_id": "canvas-1"})
         self.assertEqual(face_play.dispatch("effect", {"hook_id": "on_thinking"})["state"], "playing")
 
@@ -2270,7 +2286,8 @@ class U1CardContractTests(unittest.TestCase):
 
         nodes = FakeNodes()
         audio = device.AudioPlugin(nodes)
-        face_play = device.FacePlayPlugin(
+        face_play = _make_face_play(
+            device,
             audio,
             motion_catalog={},
             catalog_available=True,
@@ -2306,7 +2323,8 @@ class U1CardContractTests(unittest.TestCase):
             sync_calls[0] += 1
             return ready_catalog
 
-        nonblocking_plugin = device.FacePlayPlugin(
+        nonblocking_plugin = _make_face_play(
+            device,
             audio,
             motion_catalog={},
             catalog_available=True,
@@ -2321,7 +2339,7 @@ class U1CardContractTests(unittest.TestCase):
 
         nodes = FakeNodes()
         audio = device.AudioPlugin(nodes)
-        face = device.FacePlayPlugin(audio, schedule=lambda d, cb: None)
+        face = _make_face_play(device, audio, schedule=lambda d, cb: None)
         face.dispatch("play", {"name": "thinking", "action_id": "race-done"})
         vendor_uuid = audio.active_snapshot()["vendor_uuid"]
 
@@ -2351,8 +2369,8 @@ class U1CardContractTests(unittest.TestCase):
         head = device.HeadPlugin(audio)
         face = device.FacePlayPlugin(
             audio,
-            expression_plugin=expr,
-            head_plugin=head,
+            expr,
+            head,
             schedule=lambda d, cb: None,
         )
 
@@ -2396,17 +2414,19 @@ class U1CardContractTests(unittest.TestCase):
 
         nodes = FakeNodes()
         audio = device.AudioPlugin(nodes)
-        with mock.patch.object(device, "HOOK_RPC_LOCK_TIMEOUT_S", 0.02):
+        with mock.patch.object(device, "HOOK_RPC_LOCK_TIMEOUT_S", 0.02),                 mock.patch.object(device, "STOP_RPC_LOCK_TIMEOUT_S", 0.02):
             audio._rpc_lock.acquire()
             try:
                 t0 = device.time.monotonic()
                 play_res = audio.play_auto("happy", "A023", "on_speaking")
                 cancel_res = audio.cancel_auto()
+                manual_stop_res = audio.stop_owned("face_play")
                 elapsed = device.time.monotonic() - t0
             finally:
                 audio._rpc_lock.release()
         self.assertEqual(play_res, {"accepted": False, "reason": "rpc_busy"})
         self.assertEqual(cancel_res, {"state": "busy", "interrupted": False, "reason": "rpc_busy"})
+        self.assertEqual(manual_stop_res, {"state": "busy", "interrupted": False, "reason": "rpc_busy"})
         self.assertLess(elapsed, 0.5)
 
     def test_catalog_retry_sampling_suppresses_spam_and_validates_shared_plugin_args(self):
@@ -2425,19 +2445,10 @@ class U1CardContractTests(unittest.TestCase):
         audio = device.AudioPlugin(nodes)
         expr = device.ExpressionPlugin(audio, motion_catalog={}, catalog_available=True)
         head = device.HeadPlugin(audio, motion_catalog={}, catalog_available=True)
-        with self.assertRaises(ValueError):
-            device.FacePlayPlugin(
-                audio,
-                motion_catalog={},
-                catalog_available=True,
-                expression_plugin=expr,
-                head_plugin=head,
-            )
-
         face = device.FacePlayPlugin(
             audio,
-            expression_plugin=expr,
-            head_plugin=head,
+            expr,
+            head,
             catalog_loader=lambda: failing_nodes.motion_catalog(quiet=True),
             schedule=lambda d, cb: None,
         )
@@ -2455,7 +2466,7 @@ class U1CardContractTests(unittest.TestCase):
 
         nodes = FakeNodes()
         audio = device.AudioPlugin(nodes)
-        face = device.FacePlayPlugin(audio, schedule=lambda d, cb: None)
+        face = _make_face_play(device, audio, schedule=lambda d, cb: None)
         placeholder = {
             "action_id": "combo-gap-1",
             "vendor_uuid": None,
