@@ -1,0 +1,1537 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Motus Remote Screen</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    :root {
+      --bg: #070a11;
+      --bg-2: #0f172a;
+      --surface: rgba(15, 23, 42, 0.78);
+      --surface-solid: #111827;
+      --border: rgba(255, 255, 255, 0.10);
+      --border-strong: rgba(255, 255, 255, 0.20);
+      --text: #f8fafc;
+      --text-soft: #cbd5e1;
+      --text-muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --danger: #f87171;
+      --glow-a: rgba(56, 189, 248, 0.15);
+      --glow-b: rgba(129, 140, 248, 0.12);
+      --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI",
+                   "Microsoft YaHei", "Segoe UI", "Noto Sans CJK SC", sans-serif;
+      --font-mono: "Cascadia Code", "JetBrains Mono", "SF Mono", Consolas, monospace;
+      --radius-xl: 26px;
+      --radius-lg: 18px;
+      --radius-md: 12px;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      min-height: 100dvh;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    /* ── Ambient Stage Background ──────────────────────────────────────── */
+    .stage-bg {
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      background: radial-gradient(ellipse at 50% 0%, var(--bg-2) 0%, var(--bg) 72%);
+      pointer-events: none;
+    }
+
+    .stage-bg-glow {
+      position: absolute;
+      border-radius: 50%;
+      filter: blur(96px);
+      opacity: 0.9;
+    }
+
+    .stage-bg-glow-a {
+      width: 54vmax;
+      height: 54vmax;
+      top: -22vmax;
+      left: -10vmax;
+      background: radial-gradient(circle, var(--glow-a) 0%, transparent 70%);
+    }
+
+    .stage-bg-glow-b {
+      width: 50vmax;
+      height: 50vmax;
+      bottom: -24vmax;
+      right: -10vmax;
+      background: radial-gradient(circle, var(--glow-b) 0%, transparent 70%);
+    }
+
+    /* ── Subtle Chrome Topbar ──────────────────────────────────────────── */
+    .stage-topbar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 30;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 14px 22px;
+      pointer-events: none;
+      opacity: 0.22;
+      transition: opacity 0.28s ease;
+    }
+
+    .stage-topbar:hover,
+    .stage-topbar:focus-within {
+      opacity: 1;
+    }
+
+    .topbar-left,
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      pointer-events: auto;
+    }
+
+    .conn-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--warn);
+      box-shadow: 0 0 10px var(--warn);
+      flex-shrink: 0;
+    }
+
+    .conn-dot.is-online {
+      background: var(--ok);
+      box-shadow: 0 0 10px var(--ok);
+    }
+
+    .conn-dot.is-offline {
+      background: var(--danger);
+      box-shadow: 0 0 10px var(--danger);
+    }
+
+    .topbar-name {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .topbar-id {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-muted);
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--border);
+    }
+
+    .topbar-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.68);
+      backdrop-filter: blur(12px);
+      color: var(--text-soft);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 6px 13px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease;
+    }
+
+    .topbar-btn:hover {
+      background: rgba(30, 41, 59, 0.9);
+      border-color: var(--border-strong);
+      color: #fff;
+    }
+
+    /* ── Stage Root ────────────────────────────────────────────────────── */
+    .stage-root {
+      position: relative;
+      z-index: 10;
+      width: 100%;
+      height: 100%;
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: clamp(24px, 3.6vh, 48px) clamp(20px, 3.6vw, 56px);
+    }
+
+    .stage-root.is-fullbleed {
+      padding: 0;
+    }
+
+    .stage-content {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      animation: stage-in 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    @keyframes stage-in {
+      from { opacity: 0; transform: translateY(10px) scale(0.99); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    /* ── Scene: READY ──────────────────────────────────────────────────── */
+    .scene-ready {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 22px;
+    }
+
+    .ready-orb {
+      position: relative;
+      width: clamp(92px, 11vw, 136px);
+      height: clamp(92px, 11vw, 136px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .ready-orb-ring {
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      border: 2px solid rgba(52, 211, 153, 0.45);
+      animation: ready-pulse 3.2s ease-out infinite;
+    }
+
+    .ready-orb-ring:nth-child(2) {
+      animation-delay: 1.6s;
+    }
+
+    .ready-orb-core {
+      width: 42%;
+      height: 42%;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 35%, #a7f3d0 0%, #10b981 60%, #065f46 100%);
+      box-shadow: 0 0 38px rgba(52, 211, 153, 0.62);
+    }
+
+    @keyframes ready-pulse {
+      0% { transform: scale(0.55); opacity: 0.9; }
+      100% { transform: scale(1.75); opacity: 0; }
+    }
+
+    .ready-name {
+      font-size: clamp(2rem, 4.8vw, 4rem);
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: #fff;
+    }
+
+    .ready-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 18px;
+      border-radius: 999px;
+      background: rgba(52, 211, 153, 0.12);
+      border: 1px solid rgba(52, 211, 153, 0.30);
+      color: #6ee7b7;
+      font-size: clamp(14px, 1.5vw, 18px);
+      font-weight: 600;
+      letter-spacing: 0.04em;
+    }
+
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: currentColor;
+      box-shadow: 0 0 10px currentColor;
+      animation: pulse-opacity 2s ease-in-out infinite;
+    }
+
+    @keyframes pulse-opacity {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+
+    /* ── Scene: TEXT ───────────────────────────────────────────────────── */
+    .scene-text {
+      width: min(100%, 1240px);
+      padding: clamp(32px, 5vmin, 72px);
+      border-radius: var(--radius-xl);
+      background: rgba(12, 18, 32, 0.72);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(18px);
+      box-shadow: 0 30px 90px rgba(0, 0, 0, 0.45);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: clamp(18px, 3vh, 34px);
+    }
+
+    .text-title {
+      font-size: clamp(2.4rem, 6vw, 5.4rem);
+      font-weight: 850;
+      line-height: 1.15;
+      letter-spacing: -0.02em;
+      color: #fff;
+      word-break: break-word;
+    }
+
+    .text-title.is-long {
+      font-size: clamp(1.8rem, 3.8vw, 3.4rem);
+    }
+
+    .text-subtitle {
+      font-size: clamp(1.15rem, 2.2vw, 2rem);
+      font-weight: 500;
+      line-height: 1.6;
+      color: var(--text-soft);
+      max-width: 960px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .countdown-box {
+      width: min(100%, 560px);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 16px;
+      margin-top: 4px;
+    }
+
+    .countdown-clock {
+      font-family: var(--font-mono);
+      font-size: clamp(3.4rem, 9.2vw, 7.4rem);
+      font-weight: 800;
+      line-height: 1;
+      letter-spacing: 0.04em;
+      color: var(--accent);
+      font-variant-numeric: tabular-nums;
+      text-shadow: 0 0 40px var(--glow-a);
+    }
+
+    .countdown-track {
+      width: 100%;
+      height: 10px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.10);
+      overflow: hidden;
+    }
+
+    .countdown-bar {
+      height: 100%;
+      width: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--accent) 0%, var(--accent-2) 100%);
+      transition: width 0.2s linear;
+    }
+
+    .countdown-done {
+      padding: 8px 22px;
+      border-radius: 999px;
+      background: rgba(251, 191, 36, 0.18);
+      border: 1px solid rgba(251, 191, 36, 0.50);
+      color: #fde68a;
+      font-size: clamp(1rem, 1.8vw, 1.4rem);
+      font-weight: 700;
+      letter-spacing: 0.06em;
+    }
+
+    /* ── Scene: IMAGE & VIDEO ──────────────────────────────────────────── */
+    .scene-media {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+    }
+
+    .scene-title-bar {
+      font-size: clamp(1.25rem, 2.4vw, 2.2rem);
+      font-weight: 700;
+      color: #fff;
+      text-align: center;
+      max-width: 90vw;
+      word-break: break-word;
+    }
+
+    .media-frame {
+      max-width: 94vw;
+      max-height: 84dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      background: rgba(10, 15, 28, 0.72);
+      border: 1px solid var(--border);
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55);
+    }
+
+    .media-img {
+      display: block;
+      max-width: 94vw;
+      max-height: 84dvh;
+      object-fit: contain;
+    }
+
+    .media-video {
+      display: block;
+      max-width: 94vw;
+      max-height: 84dvh;
+      width: auto;
+      height: auto;
+      background: #000;
+      outline: none;
+    }
+
+    .media-fallback {
+      padding: 40px 52px;
+      color: var(--text-muted);
+      font-size: 16px;
+      text-align: center;
+    }
+
+    /* ── Scene: STREAM (MJPEG Video & Live JSON Telemetry) ─────────────── */
+    .scene-stream-mjpeg {
+      position: relative;
+      width: 100vw;
+      height: 100dvh;
+      background: #000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+
+    .stream-mjpeg-img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+
+    .stream-hud {
+      position: fixed;
+      top: 18px;
+      left: 22px;
+      z-index: 25;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: rgba(7, 10, 17, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(12px);
+      pointer-events: none;
+    }
+
+    .live-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      color: #fecaca;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(239, 68, 68, 0.25);
+      border: 1px solid rgba(248, 113, 113, 0.55);
+    }
+
+    .live-badge-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #ef4444;
+      box-shadow: 0 0 8px #ef4444;
+      animation: pulse-opacity 1.3s ease-in-out infinite;
+    }
+
+    .stream-hud-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: #fff;
+    }
+
+    .stream-hud-topic {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .stream-status-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(7, 10, 17, 0.72);
+      color: var(--text-soft);
+      font-size: 18px;
+    }
+
+    /* Live JSON Data Stream Panel */
+    .scene-stream-json {
+      width: min(100%, 1320px);
+      height: min(100%, 86dvh);
+      padding: clamp(22px, 3vmin, 38px);
+      border-radius: var(--radius-xl);
+      background: rgba(12, 18, 32, 0.80);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(18px);
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.45);
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .json-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .json-header-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .json-title {
+      font-size: clamp(1.3rem, 2.5vw, 2rem);
+      font-weight: 800;
+      color: #fff;
+    }
+
+    .json-meta {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    .json-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+    }
+
+    .json-waiting {
+      text-align: center;
+      color: var(--text-muted);
+      font-size: clamp(1rem, 1.8vw, 1.35rem);
+      padding: 40px 16px;
+    }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 16px;
+      align-content: start;
+    }
+
+    .kv-card {
+      padding: 18px 20px;
+      border-radius: var(--radius-md);
+      background: rgba(8, 12, 22, 0.72);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .kv-key {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      word-break: break-word;
+    }
+
+    .kv-val {
+      font-family: var(--font-mono);
+      font-size: clamp(1.3rem, 2.6vw, 2.2rem);
+      font-weight: 700;
+      color: #fff;
+      line-height: 1.25;
+      word-break: break-word;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .kv-val.is-complex {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: #e2e8f0;
+      white-space: pre-wrap;
+      line-height: 1.5;
+    }
+
+    .json-raw-pre {
+      width: 100%;
+      padding: 20px 24px;
+      border-radius: var(--radius-md);
+      background: rgba(8, 12, 22, 0.76);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: clamp(13px, 1.4vw, 17px);
+      line-height: 1.6;
+      color: #e2e8f0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      user-select: text;
+    }
+
+    /* ── Scene: URL (Sandboxed Full-Viewport Iframe) ───────────────────── */
+    .scene-url {
+      width: 100vw;
+      height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      background: #0b0f19;
+    }
+
+    .url-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 18px;
+      background: rgba(10, 14, 24, 0.92);
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+      flex-shrink: 0;
+    }
+
+    .url-bar-title {
+      font-weight: 600;
+      color: #fff;
+    }
+
+    .url-bar-href {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 60vw;
+    }
+
+    .url-iframe {
+      flex: 1;
+      width: 100%;
+      border: 0;
+      background: #fff;
+    }
+
+    /* ── Disconnected View & Auth Banner ───────────────────────────────── */
+    .status-card {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 14px;
+      padding: 40px 52px;
+      border-radius: var(--radius-xl);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(18px);
+      box-shadow: 0 26px 74px rgba(0, 0, 0, 0.48);
+      max-width: 540px;
+    }
+
+    .status-card-title {
+      font-size: clamp(1.4rem, 2.8vw, 2.2rem);
+      font-weight: 800;
+      color: #fff;
+    }
+
+    .status-card-sub {
+      font-size: 15px;
+      color: var(--text-muted);
+      line-height: 1.6;
+    }
+
+    .banner-toast {
+      position: fixed;
+      bottom: 22px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 40;
+      padding: 10px 20px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.90);
+      border: 1px solid var(--border-strong);
+      color: var(--text-soft);
+      font-size: 13px;
+      backdrop-filter: blur(12px);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+    }
+
+    .banner-toast.is-error {
+      background: rgba(69, 10, 10, 0.90);
+      border-color: rgba(248, 113, 113, 0.55);
+      color: #fecaca;
+    }
+  </style>
+</head>
+<body>
+  <div class="stage-bg" aria-hidden="true">
+    <div class="stage-bg-glow stage-bg-glow-a"></div>
+    <div class="stage-bg-glow stage-bg-glow-b"></div>
+  </div>
+
+  <header class="stage-topbar">
+    <div class="topbar-left">
+      <span id="conn-dot" class="conn-dot" title="连接状态"></span>
+      <span id="topbar-name" class="topbar-name">正在连接…</span>
+      <span id="topbar-id" class="topbar-id hidden"></span>
+    </div>
+    <div class="topbar-right">
+      <button id="btn-fullscreen" class="topbar-btn" type="button" title="切换全屏">全屏</button>
+    </div>
+  </header>
+
+  <main id="stage-root" class="stage-root" aria-live="polite">
+    <div id="stage-content" class="stage-content"></div>
+  </main>
+
+  <div id="banner-toast" class="banner-toast hidden" role="status" aria-live="polite"></div>
+
+  <script type="module">
+    const dom = {
+      connDot: document.getElementById('conn-dot'),
+      topbarName: document.getElementById('topbar-name'),
+      topbarId: document.getElementById('topbar-id'),
+      btnFullscreen: document.getElementById('btn-fullscreen'),
+      stageRoot: document.getElementById('stage-root'),
+      stageContent: document.getElementById('stage-content'),
+      bannerToast: document.getElementById('banner-toast'),
+    };
+
+    const params = new URLSearchParams(window.location.search);
+    const initialScreenId = (params.get('screen_id') || '').trim();
+    const initialToken = (params.get('token') || '').trim();
+    const isAutoclose = ['1', 'true', 'yes'].includes((params.get('autoclose') || '').toLowerCase());
+
+    const state = {
+      screenId: initialScreenId,
+      token: initialToken,
+      name: initialScreenId || 'Remote Screen',
+      disconnected: false,
+      hasReceivedHello: false,
+      consecutiveErrors: 0,
+      es: null,
+      reconnectTimer: null,
+      reconnectDelayMs: 1000,
+      wakeLock: null,
+
+      sceneRunId: 0,
+      sceneCleanups: [],
+      jsonStreamView: null,
+    };
+
+    // ── Safe DOM & URL Validation Helpers (Zero innerHTML) ────────────────────
+
+    function el(tag, className = '', text = null) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== null && text !== undefined) node.textContent = String(text);
+      return node;
+    }
+
+    function isSafeHttpUrl(url) {
+      if (typeof url !== 'string') return false;
+      const trimmed = url.trim();
+      return trimmed.startsWith('http://') || trimmed.startsWith('https://');
+    }
+
+    function isSafeMediaUrl(url) {
+      if (typeof url !== 'string') return false;
+      const trimmed = url.trim();
+      return (
+        trimmed.startsWith('/screen/media/') ||
+        trimmed.startsWith('http://') ||
+        trimmed.startsWith('https://')
+      );
+    }
+
+    function isSafeStreamUrl(url) {
+      if (typeof url !== 'string') return false;
+      const trimmed = url.trim();
+      return (
+        trimmed.startsWith('/screen/stream.mjpeg') ||
+        trimmed.startsWith('/screen/media/') ||
+        trimmed.startsWith('http://') ||
+        trimmed.startsWith('https://')
+      );
+    }
+
+    function setConnDot(status) {
+      dom.connDot.classList.remove('is-online', 'is-offline');
+      if (status === 'online') dom.connDot.classList.add('is-online');
+      if (status === 'offline') dom.connDot.classList.add('is-offline');
+    }
+
+    function showBanner(message, isError = false) {
+      if (!message) {
+        dom.bannerToast.classList.add('hidden');
+        dom.bannerToast.classList.remove('is-error');
+        return;
+      }
+      dom.bannerToast.textContent = message;
+      dom.bannerToast.classList.toggle('is-error', Boolean(isError));
+      dom.bannerToast.classList.remove('hidden');
+    }
+
+    function updateHeader() {
+      dom.topbarName.textContent = state.name || state.screenId || 'Remote Screen';
+      if (state.screenId) {
+        dom.topbarId.textContent = state.screenId;
+        dom.topbarId.classList.remove('hidden');
+      } else {
+        dom.topbarId.classList.add('hidden');
+      }
+    }
+
+    // ── Scene Lifecycle & Mandatory Resource Cleanup ──────────────────────────
+
+    function registerSceneCleanup(fn) {
+      state.sceneCleanups.push(fn);
+    }
+
+    function cleanupActiveScene() {
+      state.sceneRunId += 1;
+      state.jsonStreamView = null;
+      while (state.sceneCleanups.length > 0) {
+        const fn = state.sceneCleanups.pop();
+        try {
+          fn();
+        } catch {
+          // Best-effort resource cleanup.
+        }
+      }
+      dom.stageRoot.classList.remove('is-fullbleed');
+    }
+
+    // ── Scene Renderers ───────────────────────────────────────────────────────
+
+    function renderScene(scene) {
+      cleanupActiveScene();
+      const data = scene && typeof scene === 'object' ? scene : { kind: 'ready' };
+      const kind = String(data.kind || 'ready');
+      const runId = state.sceneRunId;
+
+      switch (kind) {
+        case 'text':
+          renderTextScene(data, runId);
+          break;
+        case 'image':
+          renderImageScene(data);
+          break;
+        case 'video':
+          renderVideoScene(data);
+          break;
+        case 'stream':
+          renderStreamScene(data, runId);
+          break;
+        case 'url':
+          renderUrlScene(data);
+          break;
+        case 'ready':
+        default:
+          renderReadyScene(data);
+          break;
+      }
+    }
+
+    function renderReadyScene(scene) {
+      const wrap = el('section', 'scene-ready');
+
+      const orb = el('div', 'ready-orb');
+      orb.setAttribute('aria-hidden', 'true');
+      orb.append(
+        el('span', 'ready-orb-ring'),
+        el('span', 'ready-orb-ring'),
+        el('span', 'ready-orb-core'),
+      );
+
+      const displayName = scene.title || state.name || state.screenId || 'Remote Screen';
+      const titleEl = el('h1', 'ready-name', displayName);
+
+      const statusEl = el('div', 'ready-status');
+      statusEl.append(el('span', 'pulse-dot'), el('span', '', '已连接 · 等待投放内容'));
+
+      wrap.append(orb, titleEl, statusEl);
+      dom.stageContent.replaceChildren(wrap);
+    }
+
+    function formatClock(totalSeconds) {
+      const clamped = Math.max(0, Math.ceil(totalSeconds));
+      const hrs = Math.floor(clamped / 3600);
+      const mins = Math.floor((clamped % 3600) / 60);
+      const secs = clamped % 60;
+      const pad = (n) => String(n).padStart(2, '0');
+      return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+    }
+
+    function renderTextScene(scene, runId) {
+      const title = scene.title ? String(scene.title) : '';
+      const subtitle = scene.subtitle ? String(scene.subtitle) : '';
+      const countdownS = Math.max(0, Number(scene.countdown_s) || 0);
+      const countdownEndMs = Number(scene.countdown_end_ms) || 0;
+
+      const card = el('section', 'scene-text');
+      if (title) {
+        card.append(el('h1', title.length > 26 ? 'text-title is-long' : 'text-title', title));
+      }
+      if (subtitle) {
+        card.append(el('p', 'text-subtitle', subtitle));
+      }
+
+      let clockEl = null;
+      let barEl = null;
+      let doneEl = null;
+
+      if (countdownEndMs > 0) {
+        const box = el('div', 'countdown-box');
+        clockEl = el('div', 'countdown-clock', formatClock(countdownS));
+        const track = el('div', 'countdown-track');
+        barEl = el('div', 'countdown-bar');
+        track.append(barEl);
+        doneEl = el('div', 'countdown-done hidden', '倒计时结束');
+        box.append(clockEl, track, doneEl);
+        card.append(box);
+      }
+
+      dom.stageContent.replaceChildren(card);
+
+      if (countdownEndMs > 0 && clockEl && barEl) {
+        const totalMs = Math.max(1000, countdownS * 1000);
+        const serverTsMs = Number(scene.ts) ? Number(scene.ts) * 1000 : Date.now();
+        const skewMs = Math.abs(Date.now() - serverTsMs) > 5000 ? (Date.now() - serverTsMs) : 0;
+        const adjustedEndMs = countdownEndMs + skewMs;
+
+        const tick = () => {
+          if (state.sceneRunId !== runId) return;
+          const remMs = Math.max(0, adjustedEndMs - Date.now());
+          clockEl.textContent = formatClock(remMs / 1000);
+          const frac = Math.max(0, Math.min(1, remMs / totalMs));
+          barEl.style.width = `${(frac * 100).toFixed(2)}%`;
+          if (remMs <= 0) {
+            doneEl.classList.remove('hidden');
+            clearInterval(timerId);
+          }
+        };
+
+        const timerId = setInterval(tick, 200);
+        registerSceneCleanup(() => clearInterval(timerId));
+        tick();
+      }
+    }
+
+    function renderImageScene(scene) {
+      const title = scene.title ? String(scene.title) : '';
+      const rawUrl = scene.image_url || scene.media_url || '';
+      const imageUrl = isSafeMediaUrl(rawUrl) ? rawUrl.trim() : '';
+
+      const wrap = el('section', 'scene-media');
+      if (title) {
+        wrap.append(el('h1', 'scene-title-bar', title));
+      }
+
+      const frame = el('div', 'media-frame');
+      if (imageUrl) {
+        const img = el('img', 'media-img');
+        img.alt = title || 'Image';
+        img.decoding = 'async';
+        img.src = imageUrl;
+        img.addEventListener('error', () => {
+          frame.replaceChildren(el('div', 'media-fallback', '图片加载失败，请检查网络或图片地址'));
+        });
+        frame.append(img);
+      } else {
+        frame.append(el('div', 'media-fallback', '无效的图片地址'));
+      }
+
+      wrap.append(frame);
+      dom.stageContent.replaceChildren(wrap);
+    }
+
+    function renderVideoScene(scene) {
+      const title = scene.title ? String(scene.title) : '';
+      const rawUrl = scene.video_url || scene.media_url || '';
+      const videoUrl = isSafeMediaUrl(rawUrl) ? rawUrl.trim() : '';
+
+      const wrap = el('section', 'scene-media');
+      if (title) {
+        wrap.append(el('h1', 'scene-title-bar', title));
+      }
+
+      const frame = el('div', 'media-frame');
+      if (videoUrl) {
+        const video = el('video', 'media-video');
+        video.src = videoUrl;
+        video.autoplay = true;
+        video.loop = true;
+        video.playsInline = true;
+        video.controls = true;
+        video.preload = 'metadata';
+
+        video.addEventListener('error', () => {
+          frame.replaceChildren(el('div', 'media-fallback', '视频加载失败，请检查网络或视频格式'));
+        });
+
+        registerSceneCleanup(() => {
+          try {
+            video.pause();
+            video.removeAttribute('src');
+            video.load();
+          } catch {
+            // Best-effort video teardown.
+          }
+        });
+
+        frame.append(video);
+        wrap.append(frame);
+        dom.stageContent.replaceChildren(wrap);
+
+        const playPromise = video.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(() => {
+            video.muted = true;
+            const retry = video.play();
+            if (retry && typeof retry.catch === 'function') {
+              retry.catch(() => {});
+            }
+          });
+        }
+        return;
+      }
+
+      frame.append(el('div', 'media-fallback', '无效的视频地址'));
+      wrap.append(frame);
+      dom.stageContent.replaceChildren(wrap);
+    }
+
+    function renderStreamScene(scene, runId) {
+      const streamFormat = String(scene.stream_format || 'image/jpeg').trim().toLowerCase();
+      if (streamFormat === 'data/json') {
+        renderJsonStreamScene(scene);
+      } else {
+        renderMjpegStreamScene(scene, runId);
+      }
+    }
+
+    function renderMjpegStreamScene(scene, runId) {
+      dom.stageRoot.classList.add('is-fullbleed');
+      const title = scene.title ? String(scene.title) : '';
+      const topic = scene.topic ? String(scene.topic) : '';
+      const fallbackUrl = state.screenId
+        ? `/screen/stream.mjpeg?screen_id=${encodeURIComponent(state.screenId)}&token=${encodeURIComponent(state.token)}`
+        : '';
+      const rawUrl = scene.stream_url || fallbackUrl;
+      const baseStreamUrl = isSafeStreamUrl(rawUrl) ? rawUrl.trim() : '';
+
+      const wrap = el('section', 'scene-stream-mjpeg');
+
+      const hud = el('div', 'stream-hud');
+      const liveBadge = el('span', 'live-badge');
+      liveBadge.append(el('span', 'live-badge-dot'), el('span', '', 'LIVE'));
+      hud.append(liveBadge);
+      if (title) hud.append(el('span', 'stream-hud-title', title));
+      if (topic) hud.append(el('span', 'stream-hud-topic', topic));
+
+      const statusOverlay = el('div', 'stream-status-overlay', '正在接收实时画面…');
+
+      if (!baseStreamUrl) {
+        statusOverlay.textContent = '无效的实时视频流地址';
+        wrap.append(hud, statusOverlay);
+        dom.stageContent.replaceChildren(wrap);
+        return;
+      }
+
+      const img = el('img', 'stream-mjpeg-img');
+      img.alt = title || topic || 'Live Stream';
+
+      let retryTimer = null;
+      let active = true;
+
+      const withCacheBust = (url) => {
+        const sep = url.includes('?') ? '&' : '?';
+        return `${url}${sep}_ts=${Date.now()}`;
+      };
+
+      img.addEventListener('load', () => {
+        if (!active || state.sceneRunId !== runId) return;
+        statusOverlay.classList.add('hidden');
+      });
+
+      img.addEventListener('error', () => {
+        if (!active || state.sceneRunId !== runId) return;
+        statusOverlay.textContent = '等待画面帧，正在自动重连…';
+        statusOverlay.classList.remove('hidden');
+        if (retryTimer) clearTimeout(retryTimer);
+        retryTimer = setTimeout(() => {
+          if (!active || state.sceneRunId !== runId) return;
+          img.src = withCacheBust(baseStreamUrl);
+        }, 1500);
+      });
+
+      registerSceneCleanup(() => {
+        active = false;
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        try {
+          img.src = '';
+          img.removeAttribute('src');
+        } catch {
+          // Ensure MJPEG connection closes immediately.
+        }
+      });
+
+      img.src = withCacheBust(baseStreamUrl);
+      wrap.append(img, hud, statusOverlay);
+      dom.stageContent.replaceChildren(wrap);
+    }
+
+    function formatTimeMs(tsSeconds) {
+      const d = tsSeconds ? new Date(Number(tsSeconds) * 1000) : new Date();
+      const pad = (n, len = 2) => String(n).padStart(len, '0');
+      return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+    }
+
+    function renderJsonStreamScene(scene) {
+      const title = scene.title ? String(scene.title) : '实时数据流';
+      const topic = scene.topic ? String(scene.topic) : '';
+
+      const wrap = el('section', 'scene-stream-json');
+
+      const header = el('div', 'json-header');
+      const left = el('div', 'json-header-left');
+      const liveBadge = el('span', 'live-badge');
+      liveBadge.append(el('span', 'live-badge-dot'), el('span', '', 'LIVE'));
+      left.append(liveBadge, el('h1', 'json-title', title));
+      if (topic) left.append(el('span', 'stream-hud-topic', topic));
+
+      const meta = el('div', 'json-meta');
+      const countEl = el('span', '', '0 条');
+      const tsEl = el('span', '', '--:--:--.---');
+      meta.append(countEl, tsEl);
+
+      header.append(left, meta);
+
+      const body = el('div', 'json-body');
+      body.append(el('div', 'json-waiting', '等待实时数据流入…'));
+
+      wrap.append(header, body);
+      dom.stageContent.replaceChildren(wrap);
+
+      state.jsonStreamView = {
+        body,
+        countEl,
+        tsEl,
+        count: 0,
+        kvMap: null,
+      };
+    }
+
+    function normalizeJsonPayload(raw) {
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (
+          (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+          (trimmed.startsWith('[') && trimmed.endsWith(']'))
+        ) {
+          try {
+            return JSON.parse(trimmed);
+          } catch {
+            return raw;
+          }
+        }
+      }
+      return raw;
+    }
+
+    function updateJsonStreamData(msg) {
+      if (!state.jsonStreamView) {
+        renderScene({
+          kind: 'stream',
+          stream_format: 'data/json',
+          topic: msg.topic || '',
+          title: msg.topic || '实时数据流',
+        });
+      }
+      const view = state.jsonStreamView;
+      if (!view) return;
+
+      view.count += 1;
+      view.countEl.textContent = `${view.count} 条`;
+      view.tsEl.textContent = formatTimeMs(msg.ts);
+
+      const data = normalizeJsonPayload(msg.payload);
+      const isPlainObject = data !== null && typeof data === 'object' && !Array.isArray(data);
+
+      if (isPlainObject) {
+        const entries = Object.entries(data);
+        if (entries.length > 0 && entries.length <= 24) {
+          const keySig = entries.map(([k]) => k).join('\0');
+          // Reuse existing DOM cards when keys match to eliminate flicker.
+          if (view.kvMap && view.kvMap.keySig === keySig) {
+            for (const [k, v] of entries) {
+              const valNode = view.kvMap.nodes.get(k);
+              if (!valNode) continue;
+              const isComplex = v !== null && typeof v === 'object';
+              valNode.className = isComplex ? 'kv-val is-complex' : 'kv-val';
+              valNode.textContent = isComplex ? JSON.stringify(v, null, 2) : String(v);
+            }
+            return;
+          }
+
+          const grid = el('div', 'kv-grid');
+          const nodes = new Map();
+          for (const [k, v] of entries) {
+            const card = el('div', 'kv-card');
+            card.append(el('div', 'kv-key', k));
+            const isComplex = v !== null && typeof v === 'object';
+            const valNode = el(
+              'div',
+              isComplex ? 'kv-val is-complex' : 'kv-val',
+              isComplex ? JSON.stringify(v, null, 2) : String(v),
+            );
+            card.append(valNode);
+            grid.append(card);
+            nodes.set(k, valNode);
+          }
+          view.body.replaceChildren(grid);
+          view.kvMap = { keySig, nodes };
+          return;
+        }
+      }
+
+      view.kvMap = null;
+      const formatted = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+      view.body.replaceChildren(el('pre', 'json-raw-pre', formatted));
+    }
+
+    function renderUrlScene(scene) {
+      dom.stageRoot.classList.add('is-fullbleed');
+      const title = scene.title ? String(scene.title) : '';
+      const rawUrl = scene.url || '';
+      const targetUrl = isSafeHttpUrl(rawUrl) ? rawUrl.trim() : '';
+
+      if (!targetUrl) {
+        dom.stageRoot.classList.remove('is-fullbleed');
+        const card = el('section', 'status-card');
+        card.append(
+          el('h1', 'status-card-title', '无法展示该链接'),
+          el('p', 'status-card-sub', '仅支持 http:// 或 https:// 协议的网页地址。'),
+        );
+        dom.stageContent.replaceChildren(card);
+        return;
+      }
+
+      const wrap = el('section', 'scene-url');
+      if (title) {
+        const bar = el('div', 'url-bar');
+        bar.append(
+          el('span', 'url-bar-title', title),
+          el('span', 'url-bar-href', targetUrl),
+        );
+        wrap.append(bar);
+      }
+
+      const iframe = el('iframe', 'url-iframe');
+      iframe.setAttribute('sandbox', 'allow-scripts allow-forms allow-same-origin');
+      iframe.setAttribute('referrerpolicy', 'no-referrer');
+      iframe.title = title || targetUrl;
+      iframe.src = targetUrl;
+
+      registerSceneCleanup(() => {
+        try {
+          iframe.src = 'about:blank';
+        } catch {
+          // Best-effort iframe teardown.
+        }
+      });
+
+      wrap.append(iframe);
+      dom.stageContent.replaceChildren(wrap);
+    }
+
+    function renderDisconnectedScreen(autoclose) {
+      cleanupActiveScene();
+      state.disconnected = true;
+      closeEventSource();
+      setConnDot('offline');
+      showBanner('');
+
+      const card = el('section', 'status-card');
+      card.append(
+        el('h1', 'status-card-title', '已断开连接'),
+        el(
+          'p',
+          'status-card-sub',
+          autoclose ? '窗口正在关闭，若未自动关闭可手动关闭此页面。' : '投屏会话已结束。',
+        ),
+      );
+      dom.stageContent.replaceChildren(card);
+
+      if (autoclose) {
+        try {
+          window.close();
+        } catch {
+          // Ignore browser close restriction.
+        }
+        setTimeout(() => {
+          try {
+            window.close();
+          } catch {
+            // Ignore.
+          }
+        }, 300);
+      }
+    }
+
+    function renderAuthErrorScreen(message) {
+      cleanupActiveScene();
+      setConnDot('offline');
+      const card = el('section', 'status-card');
+      card.append(
+        el('h1', 'status-card-title', '无法连接到投屏服务'),
+        el('p', 'status-card-sub', message),
+      );
+      dom.stageContent.replaceChildren(card);
+    }
+
+    // ── SSE Connection & Reconnect ────────────────────────────────────────────
+
+    function closeEventSource() {
+      if (state.reconnectTimer) {
+        clearTimeout(state.reconnectTimer);
+        state.reconnectTimer = null;
+      }
+      if (state.es) {
+        try {
+          state.es.close();
+        } catch {
+          // Ignore.
+        }
+        state.es = null;
+      }
+    }
+
+    function handleServerEvent(raw, fallbackType = '') {
+      let msg;
+      try {
+        msg = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== 'object') return;
+      const evtType = msg.type || fallbackType;
+
+      switch (evtType) {
+        case 'hello': {
+          state.hasReceivedHello = true;
+          state.consecutiveErrors = 0;
+          state.reconnectDelayMs = 1000;
+          if (msg.screen_id) state.screenId = String(msg.screen_id);
+          if (msg.name) state.name = String(msg.name);
+          setConnDot('online');
+          showBanner('');
+          updateHeader();
+          renderScene(msg.scene || { kind: 'ready', title: state.name });
+          return;
+        }
+
+        case 'scene': {
+          setConnDot('online');
+          showBanner('');
+          renderScene(msg.scene);
+          return;
+        }
+
+        case 'stream_data': {
+          setConnDot('online');
+          updateJsonStreamData(msg);
+          return;
+        }
+
+        case 'disconnected': {
+          const shouldClose = Boolean(msg.autoclose) || isAutoclose;
+          renderDisconnectedScreen(shouldClose);
+          return;
+        }
+
+        default:
+          return;
+      }
+    }
+
+    function connectEvents() {
+      if (state.disconnected) return;
+      closeEventSource();
+
+      if (!state.screenId || !state.token) {
+        renderAuthErrorScreen('缺少屏幕身份参数（screen_id / token），请由电脑待机脚本自动启动此页面。');
+        showBanner('认证参数缺失', true);
+        return;
+      }
+
+      const url =
+        '/screen/events?screen_id=' +
+        encodeURIComponent(state.screenId) +
+        '&token=' +
+        encodeURIComponent(state.token);
+
+      const es = new EventSource(url);
+      state.es = es;
+
+      es.onopen = () => {
+        state.consecutiveErrors = 0;
+        state.reconnectDelayMs = 1000;
+        setConnDot('online');
+        showBanner('');
+      };
+
+      es.onmessage = (event) => {
+        handleServerEvent(event.data);
+      };
+
+      for (const evtType of ['hello', 'scene', 'stream_data', 'disconnected']) {
+        es.addEventListener(evtType, (event) => {
+          handleServerEvent(event.data, evtType);
+        });
+      }
+
+      es.onerror = () => {
+        if (state.disconnected) return;
+        setConnDot('offline');
+        state.consecutiveErrors += 1;
+
+        // If the server immediately rejected the connection (e.g. HTTP 401/403 -> CLOSED),
+        // close and either show auth failure or retry with exponential backoff.
+        if (es.readyState === EventSource.CLOSED) {
+          closeEventSource();
+          if (!state.hasReceivedHello && state.consecutiveErrors >= 2) {
+            renderAuthErrorScreen('认证失败或会话已过期（token 无效），请重新由机器人发起连接。');
+            showBanner('连接被拒绝（认证无效或已断开）', true);
+            return;
+          }
+          const delay = state.reconnectDelayMs;
+          state.reconnectDelayMs = Math.min(15000, Math.round(state.reconnectDelayMs * 1.8));
+          showBanner(`连接已中断，${(delay / 1000).toFixed(1)} 秒后自动重连…`, false);
+          state.reconnectTimer = setTimeout(() => {
+            state.reconnectTimer = null;
+            connectEvents();
+          }, delay);
+        } else {
+          showBanner('连接波动，正在尝试恢复…', false);
+        }
+      };
+    }
+
+    // ── Screen Wake Lock & Fullscreen ─────────────────────────────────────────
+
+    async function requestWakeLock() {
+      if (!('wakeLock' in navigator) || document.visibilityState !== 'visible') return;
+      try {
+        state.wakeLock = await navigator.wakeLock.request('screen');
+        state.wakeLock.addEventListener('release', () => {
+          state.wakeLock = null;
+        });
+      } catch {
+        // Ignore browser policy rejections.
+      }
+    }
+
+    function updateFullscreenButton() {
+      dom.btnFullscreen.textContent = document.fullscreenElement ? '退出全屏' : '全屏';
+    }
+
+    async function toggleFullscreen() {
+      try {
+        if (!document.fullscreenElement) {
+          await document.documentElement.requestFullscreen();
+        } else {
+          await document.exitFullscreen();
+        }
+      } catch {
+        // Ignore if unsupported.
+      }
+    }
+
+    // ── Boot ──────────────────────────────────────────────────────────────────
+
+    dom.btnFullscreen.addEventListener('click', toggleFullscreen);
+    document.addEventListener('fullscreenchange', updateFullscreenButton);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') requestWakeLock();
+    });
+    window.addEventListener('pointerdown', () => {
+      if (!state.wakeLock) requestWakeLock();
+    }, { passive: true });
+    window.addEventListener('beforeunload', () => {
+      cleanupActiveScene();
+      closeEventSource();
+    });
+
+    updateHeader();
+    updateFullscreenButton();
+    requestWakeLock();
+    renderReadyScene({ title: state.name });
+    connectEvents();
+  </script>
+</body>
+</html>
