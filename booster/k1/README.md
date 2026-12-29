@@ -8,7 +8,7 @@
 
 1. 在驱动的 `config.yaml`（如指定了 `CONFIG_PATH` 则用该文件）检查 `plugins.loco_servo.enabled`。驱动启动时读取，默认开启，旧挂载缺这一项或缺少整个 `plugins.loco` 时也会注册。只读预览不依赖运动插件，缺少运动配置时不会自动开启运动插件。显式将它或 `plugins.loco.enabled` 设为 `false` 会隐藏联调卡。关闭 `plugins.state.enabled` 会停用测速和跌倒订阅，速度预览仍可单独运行。
 2. 给 Navi 连入 VOP 的检测结果和深度图或深度摘要。只把 Navi 的第一个输出 `cmd`（`control/velocity`）接到 K1 的“底盘速度联调（只读）”卡，搜索名为 `loco_servo`。此卡只允许一个输入。检查同一话题没有接入能实动的执行器。
-3. 如需让 Navi 读取速度，将 K1 的 `odom` **第二个输出** `state/odom` 接到 Navi 同名输入。话题是 `/<命名空间>/navi/state/odom`。第一个 `data/json` 输出仍是 `/<命名空间>/state/odom`，保留原厂位置、朝向、速度和时间戳，供已有接线使用。两路不要同时接到 Navi。
+3. 如需让 Navi 读取速度，只将 K1 的 `odom` **第二个输出** `state/odom` 接到 Navi 同名输入。核对完整话题 `/<命名空间>/navi/state/odom` 和消息格式 `motus.odom/1`。**第一个旧口 `data/json` 禁止接入 Navi**，即使只接这一条也不行。它的 `/<命名空间>/state/odom` 与新口后缀相同，自动选线时可能被先选中，须在启动前核对。旧口保留原厂位置、朝向、速度和时间戳，供已有接线使用。
 4. 启动画布，查看 `loco_servo.info` 的 `topic_in`、`accepted`、`rejected` 和 `reason`。`ready` 只表示已建立订阅。收到符合协议的帧后，`accepted` 才会增加。暂停、停止或断流会使预览值归零，均不向机器人发送停车请求。
 
 ## 如何核对读数

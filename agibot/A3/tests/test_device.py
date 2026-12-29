@@ -27,7 +27,7 @@ import unittest
 import xml.etree.ElementTree as ET
 import zlib
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import call, patch
@@ -4386,8 +4386,21 @@ class RpcDispatchTests(unittest.TestCase):
                 self.assertEqual(self.nodes.wait_for_localization(),
                                  {"position": {"x": 2, "y": 3}, "angle": 0})
 
+    def _settle_test_navigation(self, spatial):
+        # The polling worker outlives dispatch. Cancel before it can post a
+        # timeout to Agent Core or to a later test's urllib stub.
+        action_id = spatial._nav_action_id
+        if action_id is None:
+            return
+        with patch.object(device, "_acp_notify") as notify:
+            spatial.dispatch("stop", {})
+        self.assertIsNone(spatial._nav_action_id)
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[:2], (action_id, "cancelled"))
+
     def test_controlled_spatial_navi_to_pose_payload(self):
         spatial = self._localized_spatial(3)
+        self.addCleanup(self._settle_test_navigation, spatial)
         self.transport.responses["PncService"] = {"task_id": 7}
         spatial.dispatch("navigate_to_pose", {"map_id": 3, "x": 1.5, "y": -2.0, "yaw": 0.3})
         (url, body), = self.transport.calls_to("PncService", "PlanningNaviToPose2D")
@@ -4410,9 +4423,14 @@ class RpcDispatchTests(unittest.TestCase):
 
     def test_controlled_spatial_control_reuses_last_task_id(self):
         spatial = self._localized_spatial(1)
+        self.addCleanup(self._settle_test_navigation, spatial)
         self.transport.responses["PncService"] = {"task_id": 9}
-        spatial.dispatch("navigate_to_pose", {"map_id": 1, "x": 1, "y": 0, "yaw": 0})
-        spatial.dispatch("stop_nav", {})
+        with patch.object(device, "_acp_notify") as notify:
+            result = spatial.dispatch("navigate_to_pose", {"map_id": 1, "x": 1, "y": 0, "yaw": 0})
+            spatial.dispatch("stop_nav", {})
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[:2], (result["action_id"], "cancelled"))
+        self.assertIsNone(spatial._nav_action_id)
         (_, body), = self.transport.calls_to("PncService", "ActionCancel")
         self.assertEqual(body["task_id"], 9)
 
@@ -4615,6 +4633,7 @@ class RpcDispatchTests(unittest.TestCase):
             (action_id, status, result, tool))
         try:
             spatial = self._localized_spatial(1)
+            self.addCleanup(self._settle_test_navigation, spatial)
             spatial._NAV_POLL_INTERVAL_S = 5.0  # keep both workers polling
             responses = iter([{"task_id": 11, "data": {"state": "running"}},
                               {"task_id": 12, "data": {"state": "running"}}])
@@ -4916,7 +4935,7 @@ class RpcDispatchTests(unittest.TestCase):
         spatial = self._localized_spatial(3)
         with tempfile.TemporaryDirectory() as folder:
             spatial.waypoint_db = Path(folder) / "waypoints.sqlite3"
-            with sqlite3.connect(spatial.waypoint_db) as db:
+            with closing(sqlite3.connect(spatial.waypoint_db)) as db, db:
                 db.execute("CREATE TABLE waypoints (map_id TEXT, name TEXT, pose TEXT, PRIMARY KEY(map_id, name))")
                 db.execute("INSERT INTO waypoints VALUES ('3', '旧入口', '{}')")
             original, = waypoints(spatial, {})["waypoints"]
