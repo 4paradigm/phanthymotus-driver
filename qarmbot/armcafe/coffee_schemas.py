@@ -263,6 +263,18 @@ def build_coffee_tools(
         "timeout": int(order_timeout_s) + 30,
     }
     maker_schema["x-resource"] = ["coffee_machine"]
+    maker_schema["x-payable"] = {
+        "protocol": "motus.payable/1",
+        "actions": ["make", "make_latte_art", "make_batch"],
+        "catalog_action": "catalog",
+        "quote_action": "quote",
+        "fulfill_status_action": "fulfill_status",
+        "cancel_item_action": None,
+        "currency": "CNY",
+        "cancellable_after_fulfill_start": False,
+        "supports_partial_fulfill": True,
+        "require_grant": True,
+    }
     coffee_maker_tool = tool(
         "coffee_maker",
         "actuator",

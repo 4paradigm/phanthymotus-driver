@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Any, Callable, Collection, Iterator
 
+from common.payment_grant import PaymentGrantError, PaymentGrantVerifier, compute_quote_hash
 from common.snapshot_archive import AdmittedAction, CompletionGate, acp_notify
 
 if __package__:
@@ -177,10 +178,23 @@ class CoffeePlugin:
         client: CoffeeApiClient | None = None,
         tools_changed: Callable[[], None] | None = None,
         notify: Callable[[str, str, dict[str, Any]], None] | None = None,
+        payment_required: bool | None = None,
+        grant_verifier: PaymentGrantVerifier | None = None,
     ):
         self.config = config or {}
         cfg = self.config.get("coffee", {})
         self.client = client if client is not None else CoffeeApiClient(self.config)
+
+        if payment_required is not None:
+            self._payment_required = bool(payment_required)
+        else:
+            env_req = os.environ.get("ARMCAFE_PAYMENT_REQUIRED", "").strip().lower()
+            self._payment_required = (
+                env_req in ("1", "true", "yes")
+                if env_req
+                else bool(cfg.get("payment_required", False))
+            )
+        self._grant_verifier = grant_verifier or PaymentGrantVerifier("qarmbot-armcafe")
 
         self._menu_poll_interval_s = max(0.5, float(cfg.get("menu_poll_interval_s", 1.0) or 1.0))
         self._menu_poll_max_interval_s = max(
@@ -926,6 +940,10 @@ class CoffeePlugin:
         with self._lock:
             return bool(self._ops_password)
 
+    @property
+    def payment_required(self) -> bool:
+        return self._payment_required
+
     def verify_ops_password(self, provided: Any) -> None:
         with self._lock:
             expected = self._ops_password
@@ -983,6 +1001,8 @@ class CoffeePlugin:
         machine_status: int,
         corp_uuid: str | None = None,
         equipment_id: int | None = None,
+        allow_missing_price: bool = False,
+        locked_prices_fen: dict[str, int] | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         action = args.get("action", "make")
         raw_items = args.get("items")
@@ -1091,12 +1111,25 @@ class CoffeePlugin:
                 or ""
             )
             # Ignore any caller-supplied price on coffee_maker.make; pricing is controlled
-            # strictly by coffee_ops config overrides or the live menu.
-            price = self._resolve_effective_price(
-                int(matched_id),
-                str(matched_name),
-                matched.get("price"),
-            )
+            # strictly by Agent Core's locked grant (when paid), coffee_ops overrides, or live menu.
+            entry_item_key = str(entry.get("item_key") or "").strip()
+            if locked_prices_fen is not None and entry_item_key in locked_prices_fen:
+                price = round(int(locked_prices_fen[entry_item_key]) / 100.0, 2)
+            elif allow_missing_price:
+                try:
+                    price = self._resolve_effective_price(
+                        int(matched_id),
+                        str(matched_name),
+                        matched.get("price"),
+                    )
+                except ValueError:
+                    price = 0.0
+            else:
+                price = self._resolve_effective_price(
+                    int(matched_id),
+                    str(matched_name),
+                    matched.get("price"),
+                )
             resolved_item: dict[str, Any] = {
                 "makeConfigId": int(matched_id),
                 "mcUUID": str(matched.get("mcUUID", "")),
@@ -1105,6 +1138,8 @@ class CoffeePlugin:
                 "price": price,
                 "sum": round(price * cnt, 2),
             }
+            if entry_item_key:
+                resolved_item["_item_key"] = entry_item_key
             resolved.append(resolved_item)
         if any(printable_items):
             default_flower: str | None = None
@@ -1121,6 +1156,294 @@ class CoffeePlugin:
                 item["flower"] = flower_url
         return resolved, total_cups
 
+    def _machine_ref(self, equipment_id: int | None = None) -> str:
+        eq = equipment_id
+        if eq is None:
+            try:
+                eq = self.client.resolve_equipment_id(None)
+            except Exception:
+                eq = 0
+        return f"armcafe:eq:{eq}"
+
+    def _catalog(self, args: dict[str, Any]) -> dict[str, Any]:
+        """motus.payable/1 `catalog`: report all on-sale and off-sale SKUs for Agent Core pricebook sync."""
+        corp_uuid = args.get("corp_uuid")
+        eq_id = parse_equipment_id(args.get("equipment_id"))
+        target = {"corp_uuid": corp_uuid, "equipment_id": eq_id}
+        on_sale = self._check_menu_availability(self.client.query_menu(**target, state=1), **target)
+        try:
+            off_sale = self.client.query_menu(**target, state=0)
+        except Exception:
+            off_sale = []
+
+        merged = self._merge_full_menu(on_sale, off_sale)
+        catalog_items: list[dict[str, Any]] = []
+        for item in merged:
+            mid, name, cloud_price = self._extract_menu_item_meta(item)
+            if mid is None or not name:
+                continue
+            ref_fen: int | None = None
+            if cloud_price is not None and str(cloud_price).strip() != "":
+                try:
+                    parsed = self._parse_override_price(cloud_price)
+                    if parsed > 0:
+                        ref_fen = int(round(parsed * 100))
+                except ValueError:
+                    ref_fen = None
+            is_on_sale = str(item.get("_menu_state", 1)).strip() != "0"
+            available = is_on_sale and item.get("availability") == "available"
+            catalog_items.append({
+                "sku_id": str(mid),
+                "name": name,
+                "available": available,
+                "availability": item.get("availability", "unavailable" if not is_on_sale else "unknown"),
+                "availability_reasons": list(item.get("availability_reasons") or []),
+                "ref_price_fen": ref_fen,
+                "printable": _is_printable(item),
+                "thumbnail_url": str(item.get("goodsImg") or item.get("imgUrl") or ""),
+            })
+        return {
+            "ok": True,
+            "currency": "CNY",
+            "machine_ref": self._machine_ref(eq_id),
+            "items": catalog_items,
+        }
+
+    def _quote_order(self, args: dict[str, Any]) -> dict[str, Any]:
+        """motus.payable/1 `quote`: side-effect-free validation and canonicalization (no cloud order created)."""
+        target_action = str(args.get("target_action") or "make").strip().lower()
+        if target_action not in ("make", "make_latte_art", "make_batch"):
+            raise ValueError(f"unsupported payable target_action: {target_action!r}")
+        raw_params = args.get("params")
+        if not isinstance(raw_params, dict):
+            raise ValueError("quote requires params object")
+
+        corp_uuid = raw_params.get("corp_uuid") or args.get("corp_uuid")
+        eq_id = parse_equipment_id(raw_params.get("equipment_id") or args.get("equipment_id"))
+
+        busy_info = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=eq_id)
+        with self._lock:
+            self._last_busy = busy_info
+        # Allow both 200 (idle) and 423 (currently making previous cup) at quote time so
+        # subsequent customers can pay and join the Core FIFO queue without blocking.
+        if busy_info["status"] not in (200, 423):
+            raise CoffeeApiError(
+                f"coffee machine not ready: status={busy_info['status']} ({busy_info['status_label']})",
+                code=busy_info["status"],
+                payload=busy_info,
+            )
+
+        resolved_items, total_cups = self._resolve_order_items(
+            {**raw_params, "action": target_action},
+            machine_status=busy_info["status"],
+            corp_uuid=corp_uuid,
+            equipment_id=eq_id,
+            allow_missing_price=True,
+        )
+
+        # Expand into 1-cup item lines so each cup maps 1-to-1 with an otdUUID for exact partial refunds.
+        quoted_items: list[dict[str, Any]] = []
+        canonical_items: list[dict[str, Any]] = []
+        cup_idx = 0
+        for item in resolved_items:
+            cnt = int(item.get("count", 1) or 1)
+            ref_fen = int(round(float(item.get("price", 0.0)) * 100)) if float(item.get("price", 0.0)) > 0 else None
+            for _ in range(cnt):
+                item_key = f"item_{cup_idx}"
+                cup_idx += 1
+                quoted_items.append({
+                    "item_key": item_key,
+                    "sku_id": str(item["makeConfigId"]),
+                    "name": str(item["goodsName"]),
+                    "qty": 1,
+                    "ref_price_fen": ref_fen,
+                    "spec": {
+                        "makeConfigId": int(item["makeConfigId"]),
+                        "mcUUID": str(item.get("mcUUID", "")),
+                        **({"flower": item["flower"]} if item.get("flower") else {}),
+                    },
+                })
+                c_item: dict[str, Any] = {
+                    "item_key": item_key,
+                    "makeConfigId": int(item["makeConfigId"]),
+                    "mcUUID": str(item.get("mcUUID", "")),
+                    "goodsName": str(item["goodsName"]),
+                    "count": 1,
+                }
+                if item.get("flower"):
+                    c_item["flower"] = item["flower"]
+                canonical_items.append(c_item)
+
+        canonical_request: dict[str, Any] = {
+            "action": "make_batch",
+            "items": canonical_items,
+        }
+        if raw_params.get("order_timeout_s") is not None:
+            canonical_request["order_timeout_s"] = raw_params["order_timeout_s"]
+
+        return {
+            "ok": True,
+            "machine_ref": self._machine_ref(eq_id),
+            "currency": "CNY",
+            "expires_in_s": 180,
+            "total_cups": total_cups,
+            "items": quoted_items,
+            "canonical_request": canonical_request,
+        }
+
+    @staticmethod
+    def _build_item_outcomes(
+        item_keys: list[str],
+        otd_uuids: list[str],
+        otd_states: dict[str, str],
+        error_msg: str = "",
+    ) -> list[dict[str, Any]]:
+        outcomes: list[dict[str, Any]] = []
+        for idx, uid in enumerate(otd_uuids):
+            ik = item_keys[idx] if idx < len(item_keys) else f"item_{idx}"
+            st = str(otd_states.get(uid) or "WAIT_MAKE").upper()
+            if st == "SUCCESS":
+                outcomes.append({"item_key": ik, "vendor_ref": uid, "status": "succeeded", "state": st})
+            elif st in TERMINAL_FAILURE_STATES:
+                outcomes.append({
+                    "item_key": ik,
+                    "vendor_ref": uid,
+                    "status": "failed",
+                    "state": st,
+                    "reason": f"cup {uid} entered terminal state {st}",
+                })
+            else:
+                outcomes.append({
+                    "item_key": ik,
+                    "vendor_ref": uid,
+                    "status": "pending",
+                    "state": st,
+                    **({"reason": error_msg} if error_msg else {}),
+                })
+        return outcomes
+
+    @staticmethod
+    def _classify_outcomes_status(outcomes: list[dict[str, Any]]) -> str:
+        if not outcomes:
+            return "running"
+        statuses = [o.get("status") for o in outcomes]
+        if any(s not in ("succeeded", "failed") for s in statuses):
+            return "running"
+        if all(s == "succeeded" for s in statuses):
+            return "completed"
+        if all(s == "failed" for s in statuses):
+            return "failed"
+        return "partial_failed"
+
+    def _fulfill_status(self, args: dict[str, Any]) -> dict[str, Any]:
+        """motus.payable/1 `fulfill_status`: read-only authoritative fulfillment check for reconciliation & refund verification."""
+        order_id = str(args.get("order_id") or "").strip()
+        if not order_id:
+            raise ValueError("order_id is required for fulfill_status")
+
+        with self._lock:
+            candidates = [self._active_order, self._last_order]
+            mem_rec = next(
+                (dict(c) for c in candidates if isinstance(c, dict) and c.get("commerce_order_id") == order_id),
+                None,
+            )
+        disk_rec = self._grant_verifier.get_order_record(order_id)
+        rec = mem_rec or disk_rec
+        if rec is None or rec.get("status") == "not_found":
+            return {"ok": True, "order_id": order_id, "status": "not_found", "item_outcomes": []}
+
+        otd_uuids = list(rec.get("otd_uuids") or [])
+        otd_states = dict(rec.get("otd_states") or {})
+        item_keys = list(rec.get("item_keys") or [])
+
+        # Refresh any non-terminal cup status read-only against cloud if available.
+        if otd_uuids and self.client.configured:
+            refreshed = False
+            for uid in otd_uuids:
+                cur_st = str(otd_states.get(uid) or "WAIT_MAKE").upper()
+                if cur_st == "SUCCESS" or cur_st in TERMINAL_FAILURE_STATES:
+                    continue
+                try:
+                    res = self.client.query_otd_status(uid)
+                    otd_states[uid] = str(res.get("makeState") or res.get("state") or cur_st).upper()
+                    refreshed = True
+                except Exception:
+                    pass
+            if refreshed and disk_rec is not None:
+                outcomes = self._build_item_outcomes(item_keys, otd_uuids, otd_states)
+                cls_status = self._classify_outcomes_status(outcomes)
+                self._grant_verifier.update_order_record(
+                    order_id, otd_states=otd_states, item_outcomes=outcomes, status=cls_status,
+                )
+
+        outcomes = self._build_item_outcomes(item_keys, otd_uuids, otd_states) if otd_uuids else list(rec.get("item_outcomes") or [])
+        status = self._classify_outcomes_status(outcomes) if otd_uuids else str(rec.get("status") or "running")
+        if status == "reserved":
+            status = "running"
+        return {
+            "ok": True,
+            "order_id": order_id,
+            "status": status,
+            "action_id": rec.get("action_id") or "",
+            "order_code": rec.get("order_code"),
+            "order_uuid": rec.get("order_uuid"),
+            "item_outcomes": outcomes,
+        }
+
+    def _verify_payment_grant_for_make(
+        self, args: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, dict[str, int] | None, dict[str, Any] | None]:
+        """Verify `_payment_grant` when payment is required or grant is supplied.
+
+        Returns `(grant_info, locked_prices_fen, duplicate_record)`.
+        """
+        payment_grant = args.get("_payment_grant")
+        if not payment_grant:
+            if self._payment_required:
+                raise PaymentGrantError(
+                    "Payment required: coffee_maker execution refused without a valid _payment_grant from payment_cashier",
+                    code="missing_grant",
+                )
+            return None, None, None
+
+        if not isinstance(payment_grant, dict):
+            raise PaymentGrantError("_payment_grant must be an object", code="invalid_format")
+
+        priced_items = args.get("_priced_items")
+        if not isinstance(priced_items, list) or not priced_items:
+            raise PaymentGrantError("Paid execution requires _priced_items matching quote_hash", code="invalid_format")
+
+        total_fen = int(args.get("_total_fen") or 0)
+        currency = str(args.get("_currency") or payment_grant.get("currency") or "CNY")
+        machine_ref = str(args.get("_machine_ref") or self._machine_ref(parse_equipment_id(args.get("equipment_id"))))
+        canonical_req = {k: v for k, v in args.items() if not str(k).startswith("_")}
+
+        if total_fen <= 0 or total_fen != int(payment_grant.get("paid_fen") or 0):
+            raise PaymentGrantError(
+                f"Paid total_fen ({total_fen}) does not match grant paid_fen ({payment_grant.get('paid_fen')})",
+                code="quote_hash_mismatch",
+            )
+        if sum(int(it.get("subtotal_fen", int(it["unit_price_fen"]) * int(it["qty"]))) for it in priced_items) != total_fen:
+            raise PaymentGrantError("Sum of _priced_items subtotals does not equal _total_fen", code="quote_hash_mismatch")
+
+        expected_hash = compute_quote_hash(
+            currency=currency,
+            machine_ref=machine_ref,
+            items_priced=priced_items,
+            total_fen=total_fen,
+            canonical_request=canonical_req,
+        )
+        is_duplicate, record = self._grant_verifier.verify_and_reserve(
+            payment_grant,
+            tool_name="coffee_maker",
+            expected_quote_hash=expected_hash,
+        )
+        if is_duplicate:
+            return payment_grant, None, record
+
+        locked_prices = {str(it["item_key"]): int(it["unit_price_fen"]) for it in priced_items}
+        return payment_grant, locked_prices, None
+
     def _start_make(self, args: dict[str, Any]) -> dict[str, Any]:
         corp_uuid = args.get("corp_uuid")
         equipment_id = parse_equipment_id(args.get("equipment_id"))
@@ -1132,14 +1455,37 @@ class CoffeePlugin:
         if self._notify is None:
             validate_acp_config()
 
+        # Verify payment grant BEFORE touching cloud or acquiring busy lock.
+        grant_info, locked_prices_fen, dup_record = self._verify_payment_grant_for_make(args)
+        if dup_record is not None:
+            return {
+                "state": "running" if dup_record.get("status") in ("reserved", "running") else dup_record.get("status", "completed"),
+                "idempotent_replay": True,
+                "order_id": dup_record.get("order_id"),
+                "action_id": dup_record.get("action_id") or "",
+                "order_code": dup_record.get("order_code"),
+                "order_uuid": dup_record.get("order_uuid"),
+                "otd_uuids": list(dup_record.get("otd_uuids") or []),
+                "item_outcomes": list(dup_record.get("item_outcomes") or []),
+            }
+
+        commerce_order_id = str(grant_info["order_id"]) if grant_info else None
+        commerce_grant_jti = str(grant_info["jti"]) if grant_info else None
+        fulfill_nonce = str(grant_info["fulfill_nonce"]) if grant_info else None
+
         with self._lock:
             if self._order_shutdown_event.is_set():
+                if commerce_order_id and commerce_grant_jti:
+                    self._grant_verifier.release_unused_reservation(commerce_order_id, commerce_grant_jti)
                 raise RuntimeError("coffee driver is shutting down")
             if self._order_in_progress or self._active_order is not None:
+                if commerce_order_id and commerce_grant_jti:
+                    self._grant_verifier.release_unused_reservation(commerce_order_id, commerce_grant_jti)
                 raise CoffeeBusyError("coffee_maker already has an active order")
             self._order_in_progress = True
 
         action_id: str | None = None
+        cloud_order_created = False
         try:
             busy_info = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=equipment_id)
             with self._lock:
@@ -1156,13 +1502,24 @@ class CoffeePlugin:
                 machine_status=busy_info["status"],
                 corp_uuid=corp_uuid,
                 equipment_id=equipment_id,
+                locked_prices_fen=locked_prices_fen,
             )
+            item_keys: list[str] = []
+            cloud_items: list[dict[str, Any]] = []
+            for idx, it in enumerate(resolved_items):
+                ik = str(it.get("_item_key") or f"item_{idx}")
+                cnt = int(it.get("count", 1) or 1)
+                for _ in range(cnt):
+                    item_keys.append(ik)
+                cloud_items.append({k: v for k, v in it.items() if not str(k).startswith("_")})
+
             order = self.client.create_order(
-                resolved_items,
+                cloud_items,
                 corp_uuid=corp_uuid,
                 equipment_id=equipment_id,
                 lang=lang,
             )
+            cloud_order_created = True
             otd_uuids = [
                 str(it["otdUUID"])
                 for it in (order.get("items") or [])
@@ -1173,15 +1530,29 @@ class CoffeePlugin:
             admitted = AdmittedAction(action_id)
             order_record = {
                 "action_id": action_id,
+                "commerce_order_id": commerce_order_id,
+                "fulfill_nonce": fulfill_nonce,
                 "order_code": order.get("orderCode"),
                 "order_uuid": order.get("orderUUID"),
                 "otd_uuids": otd_uuids,
                 "otd_states": {u: "WAIT_MAKE" for u in otd_uuids},
-                "items": resolved_items,
+                "item_keys": item_keys,
+                "items": cloud_items,
                 "total_cups": total_cups,
                 "started_at": time.time(),
                 "status": "running",
             }
+            if commerce_order_id:
+                self._grant_verifier.update_order_record(
+                    commerce_order_id,
+                    status="running",
+                    action_id=action_id,
+                    order_code=order.get("orderCode"),
+                    order_uuid=order.get("orderUUID"),
+                    otd_uuids=otd_uuids,
+                    otd_states=dict(order_record["otd_states"]),
+                    item_keys=item_keys,
+                )
             with self._lock:
                 self._active_order = order_record
 
@@ -1197,12 +1568,17 @@ class CoffeePlugin:
                     else:
                         last_poll_error = ""
                         while not self._order_shutdown_event.is_set():
-                            all_done = True
-                            failed_uid = None
+                            all_terminal = True
+                            first_failed: tuple[str, str] | None = None
                             transient_error = ""
                             permanent_error = ""
                             for uid in otd_uuids:
-                                if otd_states[uid] == "SUCCESS":
+                                cur_st = otd_states[uid]
+                                if cur_st == "SUCCESS":
+                                    continue
+                                if cur_st in TERMINAL_FAILURE_STATES:
+                                    if first_failed is None:
+                                        first_failed = (uid, cur_st)
                                     continue
                                 try:
                                     res = self.client.query_otd_status(
@@ -1216,15 +1592,15 @@ class CoffeePlugin:
                                         permanent_error = formatted
                                     else:
                                         transient_error = formatted
-                                    all_done = False
+                                    all_terminal = False
                                     break
                                 st = str(res.get("makeState") or res.get("state") or "WAIT_MAKE").upper()
                                 otd_states[uid] = st
                                 if st in TERMINAL_FAILURE_STATES:
-                                    failed_uid = (uid, st)
-                                    break
-                                if st != "SUCCESS":
-                                    all_done = False
+                                    if first_failed is None:
+                                        first_failed = (uid, st)
+                                elif st != "SUCCESS":
+                                    all_terminal = False
                             if permanent_error:
                                 final_status = "error"
                                 error_msg = f"order polling failed with non-retryable error: {permanent_error}"
@@ -1236,12 +1612,14 @@ class CoffeePlugin:
                             with self._lock:
                                 if self._active_order is not None:
                                     self._active_order["otd_states"] = dict(otd_states)
-                            if failed_uid is not None:
-                                final_status = "error"
-                                error_msg = f"cup {failed_uid[0]} entered terminal state {failed_uid[1]}"
-                                break
-                            if all_done:
-                                final_status = "completed"
+                            # Poll ALL cups to terminal state before emitting completion so multi-cup
+                            # orders report accurate per-cup item_outcomes for exact partial refunds.
+                            if all_terminal:
+                                if first_failed is not None:
+                                    final_status = "error"
+                                    error_msg = f"cup {first_failed[0]} entered terminal state {first_failed[1]}"
+                                else:
+                                    final_status = "completed"
                                 break
                             if time.time() >= deadline:
                                 final_status = "error"
@@ -1261,19 +1639,34 @@ class CoffeePlugin:
                     final_status = "error"
                     error_msg = self._format_cloud_error(exc)
                 finally:
-                    result_payload = {
+                    item_outcomes = self._build_item_outcomes(item_keys, otd_uuids, otd_states, error_msg)
+                    result_payload: dict[str, Any] = {
                         "order_code": order.get("orderCode"),
                         "order_uuid": order.get("orderUUID"),
                         "otd_uuids": list(otd_uuids),
                         "otd_states": dict(otd_states),
+                        "item_outcomes": item_outcomes,
                         "total_cups": total_cups,
                         "status": final_status,
                     }
+                    if commerce_order_id:
+                        result_payload["order_id"] = commerce_order_id
+                    if fulfill_nonce:
+                        result_payload["fulfill_nonce"] = fulfill_nonce
                     if error_msg:
                         result_payload["error"] = error_msg
+                    if commerce_order_id:
+                        cls_status = self._classify_outcomes_status(item_outcomes) if otd_uuids else "failed"
+                        self._grant_verifier.update_order_record(
+                            commerce_order_id,
+                            otd_states=dict(otd_states),
+                            item_outcomes=item_outcomes,
+                            status=cls_status,
+                        )
                     with self._lock:
                         finished = dict(order_record)
                         finished["otd_states"] = dict(otd_states)
+                        finished["item_outcomes"] = item_outcomes
                         finished["status"] = final_status
                         finished["finished_at"] = time.time()
                         if error_msg:
@@ -1313,11 +1706,14 @@ class CoffeePlugin:
                 "order_code": order.get("orderCode"),
                 "order_uuid": order.get("orderUUID"),
                 "otd_uuids": otd_uuids,
-                "item_count": len(resolved_items),
+                "item_count": len(cloud_items),
                 "total_cups": total_cups,
                 "order": order,
+                **({"order_id": commerce_order_id} if commerce_order_id else {}),
             }
         except Exception:
+            if commerce_order_id and commerce_grant_jti and not cloud_order_created:
+                self._grant_verifier.release_unused_reservation(commerce_order_id, commerce_grant_jti)
             if action_id is not None:
                 self._completion_gate.close(action_id)
             with self._lock:
@@ -1616,6 +2012,12 @@ class CoffeePlugin:
                     )
                     return {"state": "ok", "otd_uuid": str(otd_uuid), "otd": otd}
                 return {"state": "ok", **self._refresh_state()}
+            if action == "catalog":
+                return self._catalog(args)
+            if action == "quote":
+                return self._quote_order(args)
+            if action == "fulfill_status":
+                return self._fulfill_status(args)
             if action in ("make", "make_latte_art", "make_batch"):
                 return self._start_make({**args, "action": action})
             raise ValueError(f"unsupported coffee_maker action: {action}")

@@ -8,6 +8,7 @@
 //   createCharacter(canvas) -> { update(timeS, dtS, state, {open, wide}, {eyes, wave}) }
 // state: 'idle' | 'listening' | 'thinking' | 'speaking'; open 0..1; wide -1 (round) .. 1 (spread).
 import { createCharacter } from './character.js';
+import { qrSvg } from './qrcode.js';
 
 const RATE = 16000;
 const LEAD_S = 0.12; // schedule speech this far ahead so 100 ms chunks never leave a gap
@@ -267,6 +268,162 @@ function showItem(item) {
   showImage($('itemImage'), item.image_url);
 }
 
+// ── Payment & Order Overlay (driven solely by Agent Core on_order_* hooks) ─────────────────
+
+let activeOrder = null;
+let orderTickTimer = 0;
+
+function formatYuan(fen) {
+  return `¥${(Number(fen || 0) / 100).toFixed(2)}`;
+}
+
+function formatCountdown(sec) {
+  const s = Math.max(0, Math.ceil(sec));
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function makeOrderRow(it, showFulfill) {
+  const row = document.createElement('div');
+  row.className = 'ord-row';
+  const left = document.createElement('div');
+  left.textContent = `${it.name || ''} ×${Number(it.qty || 1)}`;
+  if (showFulfill) {
+    const tag = document.createElement('small');
+    const fs = it.fulfill_status || 'PENDING';
+    if (fs === 'SUCCEEDED') { tag.className = 'ord-tag-ok'; tag.textContent = '已出餐'; }
+    else if (fs === 'MAKING') { tag.className = 'ord-tag-warn'; tag.textContent = '制作中'; }
+    else if (fs === 'FAILED') { tag.className = 'ord-tag-err'; tag.textContent = '失败将退款'; }
+    else { tag.className = 'ord-tag-muted'; tag.textContent = '排队中'; }
+    left.append(tag);
+  }
+  const price = document.createElement('span');
+  price.textContent = formatYuan(it.subtotal_fen);
+  row.append(left, price);
+  return row;
+}
+
+function renderOrder(order) {
+  const host = $('orderCard');
+  if (!host) return;
+  document.body.classList.toggle('has-order', Boolean(order));
+  if (!order) {
+    host.replaceChildren();
+    return;
+  }
+
+  const nowSec = Date.now() / 1000;
+  const st = order.status || 'AWAITING_PAYMENT';
+  const awaiting = st === 'AWAITING_PAYMENT' || st === 'PENDING_CHANGE_CONFIRM';
+  const hasQr = awaiting && Boolean(order.payment?.qr_code_url);
+  const frag = document.createDocumentFragment();
+
+  if (order.is_mock) {
+    const mock = document.createElement('div');
+    mock.className = 'ord-mock';
+    mock.textContent = '测试联调模式（MOCK）— 非真实扣款';
+    frag.append(mock);
+  }
+
+  const head = document.createElement('div');
+  head.className = 'ord-head';
+  const merchant = document.createElement('div');
+  merchant.className = 'ord-merchant';
+  merchant.textContent = `收款商户：${order.merchant_name || 'PhanthyMotus 商户'}`;
+  const code = document.createElement('div');
+  code.className = 'ord-code';
+  code.textContent = `取餐号 ${order.display_code || ''}`;
+  head.append(merchant, code);
+  frag.append(head);
+
+  if (!hasQr) {
+    const banner = document.createElement('div');
+    let cls = 'ok';
+    let text = '已收到付款 · 正在安排制作';
+    if (st === 'FULFILLING' || st === 'DISPATCHING') { cls = 'warn'; text = '付款成功 · 正在为您制作中'; }
+    else if (st === 'FULFILLED') { cls = 'ok'; text = '制作完成 · 请凭取餐号取餐'; }
+    else if (st === 'PARTIAL_REFUNDED' || st === 'PARTIAL_REFUNDING') {
+      cls = 'warn';
+      text = `部分制作异常 · 已原路退回 ${formatYuan(order.refunded_fen || 0)}`;
+    } else if (st === 'REFUNDED' || st === 'REFUNDING') {
+      cls = 'warn';
+      text = `已全额原路退款 ${formatYuan(order.refunded_fen || order.paid_fen)}`;
+    } else if (st === 'REFUND_MANUAL' || st === 'MANUAL_REVIEW') {
+      cls = 'err'; text = '订单异常已转店员处理，请稍候';
+    } else if (st === 'CANCELLED' || st === 'EXPIRED' || st === 'CLOSING') {
+      cls = 'muted'; text = st === 'EXPIRED' ? '付款已超时，订单已关闭' : '订单已取消';
+    }
+    banner.className = `ord-banner ${cls}`;
+    banner.textContent = text;
+    frag.append(banner);
+  }
+
+  const body = document.createElement('div');
+  body.className = hasQr ? 'ord-body' : 'ord-body single';
+
+  const leftCol = document.createElement('div');
+  const itemsEl = document.createElement('div');
+  itemsEl.className = 'ord-items';
+  for (const it of (order.items || [])) itemsEl.append(makeOrderRow(it, !awaiting));
+  const totalBar = document.createElement('div');
+  totalBar.className = 'ord-total';
+  const tLbl = document.createElement('span');
+  tLbl.className = 'ord-total-lbl';
+  tLbl.textContent = awaiting ? '应付金额' : '实付金额';
+  const tVal = document.createElement('span');
+  tVal.className = 'ord-total-val';
+  tVal.textContent = formatYuan(awaiting ? order.total_fen : (order.paid_fen || order.total_fen));
+  totalBar.append(tLbl, tVal);
+  leftCol.append(itemsEl, totalBar);
+  body.append(leftCol);
+
+  if (hasQr) {
+    const qrCol = document.createElement('div');
+    qrCol.className = 'ord-qr-col';
+    const isConfirm = st === 'PENDING_CHANGE_CONFIRM' && Boolean(order.pending_change);
+    const qrBox = document.createElement('div');
+    qrBox.className = isConfirm ? 'ord-qr-box masked' : 'ord-qr-box';
+    try {
+      qrBox.innerHTML = qrSvg(order.payment.qr_code_url, { margin: 2, color: '#3a1a0c', background: '#ffffff' });
+    } catch {
+      qrBox.textContent = '二维码生成失败';
+    }
+    if (isConfirm) {
+      const mask = document.createElement('div');
+      mask.className = 'ord-qr-mask';
+      const title = document.createElement('b');
+      title.textContent = '请先语音确认，暂勿扫码';
+      const desc = document.createElement('span');
+      desc.textContent = order.pending_change.summary_text || '正在等待您的改单或取消确认';
+      const cRemain = Math.max(0, (order.pending_change.expires_at || nowSec) - nowSec);
+      const timerEl = document.createElement('em');
+      timerEl.textContent = `请说「确认」或「取消」 · ${Math.ceil(cRemain)}s`;
+      mask.append(title, desc, timerEl);
+      qrBox.append(mask);
+    }
+    const cap = document.createElement('div');
+    cap.className = 'ord-qr-cap';
+    cap.textContent = `${order.payment.provider_label || '请扫码付款'} · 付完自动制作`;
+    const payRemain = Math.max(0, (order.payment.expires_at || order.expires_at || nowSec) - nowSec);
+    const timerBadge = document.createElement('div');
+    timerBadge.className = 'ord-timer';
+    timerBadge.textContent = `剩余 ${formatCountdown(payRemain)}`;
+    qrCol.append(qrBox, cap, timerBadge);
+    body.append(qrCol);
+  }
+
+  frag.append(body);
+  host.replaceChildren(frag);
+}
+
+function showOrder(order) {
+  activeOrder = order || null;
+  clearInterval(orderTickTimer);
+  renderOrder(activeOrder);
+  if (activeOrder && (activeOrder.status === 'AWAITING_PAYMENT' || activeOrder.status === 'PENDING_CHANGE_CONFIRM')) {
+    orderTickTimer = setInterval(() => { if (activeOrder) renderOrder(activeOrder); }, 1000);
+  }
+}
+
 // Items named in the text -> [{ item, at }], `at` = characters spoken once the name is complete.
 // Besides full names, the end of a title counts: it says what kind of thing it is, so "latte" finds
 // every latte, while "rose" alone is only a flavour. If one of that kind is named, only that is meant.
@@ -361,6 +518,7 @@ function configure(scene) {
     box.replaceChildren(...items.map(makeItemCell));
   }
   showItem(scene.item);
+  showOrder(scene.order);
   audio?.close();
   audio = scene.play_sound ? new AudioContext({ sampleRate: RATE }) : null;
   utterances = [];
@@ -390,6 +548,7 @@ const handlers = {
     after(NO_REPLY_S, () => { answered = true; rest(); });
   },
   item: (m) => showItem(m.item),
+  order: (m) => showOrder(m.order),
 };
 
 window.avatar = (message) => handlers[message.event]?.(message);
@@ -422,7 +581,7 @@ function frame(nowMs) {
     eyes: greeting !== false && greeting < 1.5 ? 'wink' : 'bar',
     wave: greeting !== false && greeting < 1.9,
   });
-  window.avatarState = { state, talking, mouth: { ...mouth }, speaking: Boolean(shown) }; // for tests
+  window.avatarState = { state, talking, mouth: { ...mouth }, speaking: Boolean(shown), orderStatus: activeOrder?.status || null }; // for tests
   requestAnimationFrame(frame);
 }
 

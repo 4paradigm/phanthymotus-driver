@@ -285,10 +285,90 @@ class AvatarScreenTest(unittest.TestCase):
             {"event": "item", "item": None},
         ])
 
+    # ── Payment & Order Overlay (PR #1100 x-hooks) ────────────────────────────
+
+    def test_order_overlay_hooks_stream_qr_mask_and_auto_clear(self) -> None:
+        # 1. Declared via x-hooks ONLY — never exposed as an LLM action
+        schema = self.card.get_tool()["inputSchema"]
+        self.assertNotIn("order_overlay", schema["properties"]["action"]["enum"])
+        self.assertEqual(
+            schema["x-hooks"]["on_order_updated"],
+            {"action": "order_overlay", "params": {"hook_id": "on_order_updated"}},
+        )
+        self.assertEqual(
+            schema["x-hooks"]["on_order_closed"],
+            {"action": "order_overlay", "params": {"hook_id": "on_order_closed"}},
+        )
+
+        # 2. Safe no-op when stopped; bad hook rejected
+        self.assertEqual(
+            self.card.dispatch("order_overlay", {"hook_id": "on_order_updated", "order_id": "ord_1"}),
+            {"state": "idle"},
+        )
+        self.assertEqual(self.card.dispatch("order_overlay", {"hook_id": "bad"})["code"], "bad_hook")
+
+        # 3. Active screen receives AWAITING_PAYMENT QR -> PENDING_CHANGE_CONFIRM mask -> FULFILLED auto-clear
+        self.addCleanup(setattr, avatar_screen, "_TERMINAL_ORDER_HOLD_S", dict(avatar_screen._TERMINAL_ORDER_HOLD_S))
+        avatar_screen._TERMINAL_ORDER_HOLD_S = {**avatar_screen._TERMINAL_ORDER_HOLD_S, "FULFILLED": 0.12}
+        self.start_on_screen()
+
+        res1 = self.card.dispatch("order_overlay", {
+            "hook_id": "on_order_updated",
+            "order_id": "ord_tv_01",
+            "display_code": "A01",
+            "merchant_name": "Phanthy 智能咖啡吧",
+            "status": "AWAITING_PAYMENT",
+            "is_mock": False,
+            "total_fen": 1800,
+            "paid_fen": 0,
+            "refunded_fen": 0,
+            "expires_at": time.time() + 180,
+            "items": [{"item_key": "item_0", "name": "冰美式", "qty": 1, "subtotal_fen": 1800, "fulfill_status": "PENDING"}],
+            "payment": {"out_trade_no": "pm_1", "qr_code_url": "weixin://wxpay/bizpayurl?pr=test1", "provider_label": "微信支付", "expires_at": time.time() + 180},
+        })
+        self.assertEqual(res1["status"], "AWAITING_PAYMENT")
+        self.assertTrue(res1["on_screen"])
+        # Persisted into home scene so TV browser reload/reconnect restores QR card
+        self.assertEqual(self.entry.current_scene["order"]["payment"]["qr_code_url"], "weixin://wxpay/bizpayurl?pr=test1")
+
+        # Voice modify / cancel mask
+        self.card.dispatch("order_overlay", {
+            "hook_id": "on_order_updated",
+            "order_id": "ord_tv_01",
+            "display_code": "A01",
+            "merchant_name": "Phanthy 智能咖啡吧",
+            "status": "PENDING_CHANGE_CONFIRM",
+            "total_fen": 1800,
+            "items": [{"item_key": "item_0", "name": "冰美式", "qty": 1, "subtotal_fen": 1800}],
+            "payment": {"out_trade_no": "pm_1", "qr_code_url": "weixin://wxpay/bizpayurl?pr=test1", "expires_at": time.time() + 180},
+            "pending_change": {"change_type": "CANCEL", "summary_text": "取消订单 A01（冰美式×1，¥18.00）", "expires_at": time.time() + 30},
+        })
+
+        # Terminal FULFILLED triggers auto-clear back to None
+        self.card.dispatch("order_overlay", {
+            "hook_id": "on_order_updated",
+            "order_id": "ord_tv_01",
+            "display_code": "A01",
+            "merchant_name": "Phanthy 智能咖啡吧",
+            "status": "FULFILLED",
+            "total_fen": 1800,
+            "paid_fen": 1800,
+            "items": [{"item_key": "item_0", "name": "冰美式", "qty": 1, "subtotal_fen": 1800, "fulfill_status": "SUCCEEDED"}],
+        })
+        evts = self.relayed(4)
+        self.assertEqual(evts[0]["event"], "order")
+        self.assertEqual(evts[0]["order"]["status"], "AWAITING_PAYMENT")
+        self.assertEqual(evts[1]["order"]["status"], "PENDING_CHANGE_CONFIRM")
+        self.assertIn("取消订单 A01", evts[1]["order"]["pending_change"]["summary_text"])
+        self.assertEqual(evts[2]["order"]["status"], "FULFILLED")
+        self.assertIsNone(evts[3]["order"])
+        self.assertIsNone(self.entry.current_scene["order"])
+
     # ── HTTP ──────────────────────────────────────────────────────────────────
 
     def test_page_files_are_served_and_nothing_else(self) -> None:
         for name, kind in (("index.html", "text/html"), ("main.js", "text/javascript"),
+                           ("qrcode.js", "text/javascript"),
                            ("vendor/three.min.js", "text/javascript"), ("img/motus.svg", "image/svg+xml")):
             status, headers, body = _http_request(self.server.port, "GET", f"/screen/avatar/{name}")
             self.assertEqual((status, bool(body)), (200, True), name)

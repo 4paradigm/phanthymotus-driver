@@ -33,13 +33,19 @@ body.talk #items .item { height: 25vh; padding-bottom: 1.6vh; font-size: 2.5vh; 
 body.talk #items.scroll .item { flex-basis: calc(94vw / 8); width: calc(94vw / 8); }
 body.talk #items img { height: 15vh; margin-bottom: .8vh; }
 body.talk #items small { height: 0; opacity: 0; }
-body.has-picks #items, body.has-item #items, body.has-item #picks { transform: translateY(46vh); opacity: 0; }
+body.has-picks #items, body.has-item #items, body.has-item #picks,
+body.has-order #items, body.has-order #picks, body.has-order #item { transform: translateY(46vh); opacity: 0; }
 body.has-picks #items { transition-duration: .3s; }
-body.has-picks #items .track, body.has-item #items .track { animation-play-state: paused; }
+body.has-picks #items .track, body.has-item #items .track, body.has-order #items .track { animation-play-state: paused; }
 @keyframes items-scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
 
 /* Conversation */
-#say { position: fixed; left: 4.6vw; top: 15vh; width: 45.6vw; height: 64vh; display: flex; flex-direction: column; gap: 4.4vh; }
+#say { position: fixed; left: 4.6vw; top: 15vh; width: 45.6vw; height: 64vh; display: flex; flex-direction: column; gap: 4.4vh; transition: top .35s, height .35s, gap .35s; }
+body.has-order #say { top: 12vh; height: 22vh; gap: 1.4vh; }
+body.has-order #user { font-size: 3vh; padding: 1vh 2.2vh; }
+body.has-order #bot { font-size: 4.6vh; line-height: 1.25; }
+body.has-order #bot.hello { font-size: 5.2vh; }
+body.has-order #bot p { font-size: 2.6vh; margin-top: .8vh; }
 #user { align-self: flex-start; max-width: 100%; background: var(--cream); color: var(--ink); font-size: 4.4vh; line-height: 1.35; font-weight: 500; padding: 1.9vh 3.4vh; border-radius: 3.4vh 3.4vh 3.4vh .9vh; transform-origin: 0 100%; animation: pop .35s cubic-bezier(.2, 1.2, .4, 1); }
 #user:empty { display: none; }
 @keyframes pop { from { transform: scale(.7); opacity: 0; } }
@@ -67,6 +73,76 @@ body.has-item #item { transform: none; }
 #item img[hidden] { display: none; }
 #item b { display: block; font-size: 4.4vh; font-weight: 600; line-height: 1.2; }
 #item span { font-size: 3.1vh; color: #8a6350; }
+
+/* Payment & Order overlay card synced via Agent Core on_order_updated / on_order_closed hooks. */
+#orderCard {
+  position: fixed; left: 4.6vw; bottom: 3.4vh; width: 48.5vw;
+  background: rgba(255, 251, 245, .97); color: var(--ink);
+  border-radius: 2.8vh; padding: 2.6vh 3vh;
+  box-shadow: 0 2vh 5vh rgba(58, 26, 12, .28), 0 0 0 .25vh rgba(255, 246, 234, .75);
+  transform: translateY(68vh); opacity: 0; pointer-events: none;
+  transition: transform .48s cubic-bezier(.2, 1.1, .35, 1), opacity .3s;
+  z-index: 20;
+}
+body.has-order #orderCard { transform: none; opacity: 1; }
+.ord-mock {
+  background: #c62828; color: #fff; text-align: center; font-size: 2.1vh; font-weight: 700;
+  padding: .8vh 1.4vh; border-radius: 1.2vh; margin-bottom: 1.6vh; letter-spacing: .04em;
+}
+.ord-head { display: flex; align-items: center; justify-content: space-between; gap: 1.6vh; margin-bottom: 1.8vh; }
+.ord-merchant {
+  font-size: 2.1vh; font-weight: 600; color: #7c3f1d;
+  background: #fcebd9; padding: .7vh 1.5vh; border-radius: 1.2vh;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ord-code {
+  font-size: 3.6vh; font-weight: 800; color: #b9582d; letter-spacing: .05em; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.ord-body { display: grid; grid-template-columns: 1fr auto; gap: 2.6vh; align-items: center; }
+.ord-body.single { grid-template-columns: 1fr; }
+.ord-items { display: flex; flex-direction: column; gap: 1vh; max-height: 22vh; overflow: hidden; margin-bottom: 1.6vh; }
+.ord-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 1.2vh;
+  font-size: 2.6vh; font-weight: 600; padding: .9vh 1.4vh; border-radius: 1.2vh; background: #f6ebe0;
+}
+.ord-row small { font-size: 2vh; font-weight: 600; margin-left: .8vh; padding: .2vh .9vh; border-radius: 99vh; }
+.ord-tag-ok { background: #dcfce7; color: #166534; }
+.ord-tag-warn { background: #fef3c7; color: #92400e; }
+.ord-tag-err { background: #fee2e2; color: #991b1b; }
+.ord-tag-muted { background: #e7ddd3; color: #6d4c3d; }
+.ord-total { display: flex; align-items: baseline; justify-content: space-between; border-top: .2vh solid #ebd9c7; padding-top: 1.3vh; }
+.ord-total-lbl { font-size: 2.3vh; color: #8a6350; font-weight: 600; }
+.ord-total-val { font-size: 4.8vh; font-weight: 800; color: var(--ink); font-variant-numeric: tabular-nums; }
+.ord-qr-col { display: flex; flex-direction: column; align-items: center; gap: 1vh; }
+.ord-qr-box {
+  position: relative; width: 25vh; height: 25vh; padding: 1.2vh; border-radius: 2vh;
+  background: #fff; box-shadow: 0 .6vh 2vh rgba(58, 26, 12, .14);
+  display: flex; align-items: center; justify-content: center; overflow: hidden;
+}
+.ord-qr-box svg { width: 100%; height: 100%; display: block; }
+.ord-qr-box.masked svg { filter: blur(10px) opacity(.22); }
+.ord-qr-mask {
+  position: absolute; inset: 0; background: rgba(58, 26, 12, .9); color: #fff6ea;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  text-align: center; padding: 1.6vh; gap: .9vh;
+}
+.ord-qr-mask b { font-size: 2.3vh; color: #fcd34d; }
+.ord-qr-mask span { font-size: 1.85vh; line-height: 1.35; color: #fff6ea; }
+.ord-qr-mask em { font-style: normal; font-size: 2vh; font-weight: 700; color: #7dd3fc; }
+.ord-qr-cap { font-size: 2vh; font-weight: 600; color: #6d4c3d; text-align: center; }
+.ord-timer {
+  font-size: 2vh; font-weight: 700; color: #b45309; background: #fef3c7;
+  padding: .4vh 1.3vh; border-radius: 99vh; font-variant-numeric: tabular-nums;
+}
+.ord-banner {
+  font-size: 2.8vh; font-weight: 800; padding: 1.4vh 2vh; border-radius: 1.6vh;
+  margin-bottom: 1.6vh; text-align: center;
+}
+.ord-banner.ok { background: #dcfce7; color: #166534; }
+.ord-banner.warn { background: #fef3c7; color: #92400e; }
+.ord-banner.err { background: #fee2e2; color: #991b1b; }
+.ord-banner.muted { background: #e7ddd3; color: #5c4033; }
 </style>
 </head>
 <body>
@@ -78,6 +154,7 @@ body.has-item #item { transform: none; }
 <section id="items"></section>
 <section id="picks"></section>
 <section id="item"><img id="itemImage" alt="" hidden><div><b id="itemTitle"></b><span id="itemNote"></span></div></section>
+<section id="orderCard" aria-live="polite"></section>
 <script type="module" src="main.js"></script>
 </body>
 </html>

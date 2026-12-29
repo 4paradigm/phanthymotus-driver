@@ -43,6 +43,21 @@ _HOOK_EVENTS = {
     "on_idle": "idle",
     "on_error": "idle",
 }
+_ORDER_HOOKS = ("on_order_updated", "on_order_closed")
+_TERMINAL_ORDER_STATUSES = frozenset({
+    "FULFILLED", "CANCELLED", "EXPIRED", "REFUNDED", "PARTIAL_REFUNDED",
+    "REFUND_MANUAL", "MANUAL_REVIEW",
+})
+_TERMINAL_ORDER_HOLD_S: dict[str, float] = {
+    "FULFILLED": 8.0,
+    "REFUNDED": 10.0,
+    "PARTIAL_REFUNDED": 10.0,
+    "REFUND_MANUAL": 10.0,
+    "MANUAL_REVIEW": 10.0,
+    "CANCELLED": 5.0,
+    "EXPIRED": 5.0,
+}
+MAX_ORDER_ITEMS = 20
 _DEFAULTS: dict[str, Any] = {
     "brand": "Phanthy Motus",
     "title": "你好",
@@ -51,6 +66,75 @@ _DEFAULTS: dict[str, Any] = {
     "mouth_delay_ms": 0,
     "play_sound": False,
 }
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def sanitize_order_view(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate and trim an Agent Core OrderView payload for safe TV rendering."""
+    order_id = _clean_text(raw.get("order_id"), 80)
+    if not order_id:
+        return None
+    status = _clean_text(raw.get("status"), 40).upper() or "AWAITING_PAYMENT"
+    items_out: list[dict[str, Any]] = []
+    for it in (raw.get("items") or [])[:MAX_ORDER_ITEMS]:
+        if not isinstance(it, dict):
+            continue
+        items_out.append({
+            "item_key": _clean_text(it.get("item_key"), 40),
+            "name": _clean_text(it.get("name"), 60),
+            "qty": max(1, _safe_int(it.get("qty"), 1)),
+            "subtotal_fen": max(0, _safe_int(it.get("subtotal_fen"), 0)),
+            "fulfill_status": _clean_text(it.get("fulfill_status"), 24).upper() or "PENDING",
+            "refund_status": _clean_text(it.get("refund_status"), 24).upper() or "NONE",
+        })
+    raw_pay = raw.get("payment")
+    payment_out: dict[str, Any] | None = None
+    if isinstance(raw_pay, dict) and raw_pay.get("qr_code_url"):
+        payment_out = {
+            "out_trade_no": _clean_text(raw_pay.get("out_trade_no"), 80),
+            "qr_code_url": str(raw_pay.get("qr_code_url") or "").strip()[:1024],
+            "provider_label": _clean_text(raw_pay.get("provider_label"), 60),
+            "attempt_status": _clean_text(raw_pay.get("attempt_status"), 24).upper(),
+            "expires_at": _safe_float(raw_pay.get("expires_at"), 0.0),
+        }
+    raw_pc = raw.get("pending_change")
+    pending_out: dict[str, Any] | None = None
+    if isinstance(raw_pc, dict) and (raw_pc.get("summary_text") or raw_pc.get("change_type")):
+        pending_out = {
+            "change_type": _clean_text(raw_pc.get("change_type"), 24).upper(),
+            "summary_text": _clean_text(raw_pc.get("summary_text"), 240),
+            "new_total_fen": _safe_int(raw_pc["new_total_fen"], 0) if raw_pc.get("new_total_fen") is not None else None,
+            "expires_at": _safe_float(raw_pc.get("expires_at"), 0.0),
+        }
+    return {
+        "order_id": order_id,
+        "display_code": _clean_text(raw.get("display_code"), 24) or order_id[-4:].upper(),
+        "merchant_name": _clean_text(raw.get("merchant_name"), 80) or "PhanthyMotus 商户",
+        "status": status,
+        "is_mock": bool(raw.get("is_mock", False)),
+        "currency": _clean_text(raw.get("currency"), 8).upper() or "CNY",
+        "total_fen": max(0, _safe_int(raw.get("total_fen"), 0)),
+        "paid_fen": max(0, _safe_int(raw.get("paid_fen"), 0)),
+        "refunded_fen": max(0, _safe_int(raw.get("refunded_fen"), 0)),
+        "expires_at": _safe_float(raw.get("expires_at"), 0.0),
+        "updated_at": _safe_float(raw.get("updated_at"), time.time()),
+        "items": items_out,
+        "payment": payment_out,
+        "pending_change": pending_out,
+    }
 
 
 def parse_items(raw: Any) -> tuple[list[dict[str, str]], list[str]]:
@@ -180,6 +264,8 @@ class AvatarScreenPlugin:
         self._lock = threading.Lock()
         self._cfg = {**_DEFAULTS, **{k: v for k, v in (cfg or {}).items() if k in _DEFAULTS}}
         self._item: dict[str, str] | None = None
+        self._order: dict[str, Any] | None = None
+        self._order_clear_timer: threading.Timer | None = None
         self._topics: list[str] = []
         self._tap: ConversationTap | None = None
         self._stop = threading.Event()
@@ -203,10 +289,11 @@ class AvatarScreenPlugin:
         schema["x-action-params"]["show_item"]["required"] = ["title"]
         # Undeclared, an item would wait for the robot to finish the sentence it belongs to.
         schema["x-resource"] = "avatar_screen"
-        # `agent_state` is for the framework only, so it is not declared to the LLM
-        # (README_dev § System Hooks; same as agibot/A3 face_play).
+        # `agent_state` and `order_overlay` are for the framework only, so neither is declared to
+        # the LLM (README_dev § System Hooks; LLM can never forge payment QRs or paid states).
         schema["x-hooks"] = {
-            hook: {"action": "agent_state", "params": {"hook_id": hook}} for hook in _HOOK_EVENTS
+            **{hook: {"action": "agent_state", "params": {"hook_id": hook}} for hook in _HOOK_EVENTS},
+            **{hook: {"action": "order_overlay", "params": {"hook_id": hook}} for hook in _ORDER_HOOKS},
         }
         definition = tool(
             self.PREFIX,
@@ -272,6 +359,10 @@ class AvatarScreenPlugin:
             was_running = not self._stop.is_set()
             self._stop.set()
             self._item = None
+            self._order = None
+            timer, self._order_clear_timer = self._order_clear_timer, None
+        if timer is not None:
+            timer.cancel()
         if tap is not None:
             tap.stop()
         return was_running
@@ -354,14 +445,74 @@ class AvatarScreenPlugin:
             self._send(event)
         return {"state": "running", "event": event}
 
+    def _schedule_order_clear(self, order_id: str, delay_s: float) -> None:
+        def _clear() -> None:
+            with self._lock:
+                if self._stop.is_set() or not self._order or self._order.get("order_id") != order_id:
+                    return
+                self._order = None
+                self._order_clear_timer = None
+            self.hub.set_home_scene(self._scene(), redraw=False)
+            self._send("order", order=None)
+
+        timer = threading.Timer(max(0.05, float(delay_s)), _clear)
+        timer.daemon = True
+        with self._lock:
+            old, self._order_clear_timer = self._order_clear_timer, timer
+        if old is not None:
+            old.cancel()
+        timer.start()
+
+    def _order_overlay(self, args: dict[str, Any]) -> dict[str, Any]:
+        hook_id = str(args.get("hook_id") or "")
+        if hook_id not in _ORDER_HOOKS:
+            return {"status": "error", "code": "bad_hook", "error": f"Unknown order hook: {hook_id}"}
+        if not self._running():
+            return {"state": "idle"}
+
+        if hook_id == "on_order_closed":
+            order_id = _clean_text(args.get("order_id"), 80)
+            status = _clean_text(args.get("status"), 40).upper()
+            with self._lock:
+                cur = dict(self._order) if self._order else None
+                if not cur or (order_id and cur.get("order_id") != order_id):
+                    return {"state": "running", "ignored": True}
+                if status:
+                    cur["status"] = status
+                self._order = cur
+            self.hub.set_home_scene(self._scene(), redraw=False)
+            self._send("order", order=cur)
+            self._schedule_order_clear(cur["order_id"], _TERMINAL_ORDER_HOLD_S.get(cur["status"], 5.0))
+            return {"state": "running", "order_id": cur["order_id"], "status": cur["status"], "on_screen": self._on_screen()}
+
+        view = sanitize_order_view(args)
+        if view is None:
+            return {"status": "error", "code": "bad_order", "error": "order_id is required"}
+        with self._lock:
+            old_timer, self._order_clear_timer = self._order_clear_timer, None
+            self._order = view
+        if old_timer is not None:
+            old_timer.cancel()
+        self.hub.set_home_scene(self._scene(), redraw=False)
+        self._send("order", order=view)
+        if view["status"] in _TERMINAL_ORDER_STATUSES:
+            self._schedule_order_clear(view["order_id"], _TERMINAL_ORDER_HOLD_S.get(view["status"], 6.0))
+        return {
+            "state": "running",
+            "order_id": view["order_id"],
+            "status": view["status"],
+            "on_screen": self._on_screen(),
+        }
+
     # ── Actions ───────────────────────────────────────────────────────────────
 
     def _scene(self) -> dict[str, Any]:
         with self._lock:
             cfg = dict(self._cfg)
             item = self._item
+            order = dict(self._order) if self._order else None
         items, _ = parse_items(cfg["items"])
-        return {**cfg, "kind": "avatar", "items": items, "item": item, "ts": time.time()}
+        return {**cfg, "kind": "avatar", "items": items, "item": item, "order": order, "ts": time.time()}
 
     def _set_item(self, item: dict[str, str] | None) -> dict[str, Any]:
         if not self._running():
@@ -428,6 +579,8 @@ class AvatarScreenPlugin:
             return self._config(args)
         if act == "agent_state":
             return self._agent_state(args)
+        if act == "order_overlay":
+            return self._order_overlay(args)
         if act == "show_item":
             title = _clean_text(args.get("title"), 40)
             url = _clean_text(args.get("image_url"), 2000)
