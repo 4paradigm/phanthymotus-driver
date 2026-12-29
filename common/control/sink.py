@@ -474,6 +474,9 @@ class ControlSink:
     def reset(self) -> None:
         """Clear state for a new session. The only way out of `aborted`.
 
+        The minimum timestamp set by rearm() survives reset. A new session
+        still rejects frames from before that boundary.
+
         Deliberately explicit: an abort that cleared itself on the next command
         would turn a fault into a stutter, and the next command after a
         force-torque abort is exactly the one that should not run.

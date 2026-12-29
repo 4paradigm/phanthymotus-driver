@@ -54,6 +54,48 @@ def factory(monkeypatch):
     return opened, Channel, InvalidSample
 
 
+def test_lowstate_reuses_wait_on_its_own_thread_and_closes_before_channel(factory, monkeypatch):
+    from low_state import LowStateSource
+
+    opened, channel_type, invalid = factory
+    monkeypatch.setitem(sys.modules, 'unitree_sdk2py.idl.unitree_hg.msg.dds_',
+                        SimpleNamespace(LowState_=object))
+    delivered = threading.Event()
+    batches = []
+    released = []
+    source = LowStateSource()
+
+    def stream(channel, timeout):
+        assert timeout == .1
+        batches.append(threading.current_thread())
+        try:
+            if len(batches) == 1:
+                return  # Idle wait expires, then reopen.
+            yield invalid()
+            yield SimpleNamespace(tick=123)
+            yield SimpleNamespace(tick=124)
+            delivered.set()
+            # A pending sample must not be handled after stop.
+            source._closed.wait(2)
+            yield SimpleNamespace(tick=125)
+        finally:
+            released.append(channel.closed)
+
+    channel_type.IterRead = stream
+    source.start()
+    worker = source._thread
+    try:
+        assert delivered.wait(1)
+        assert source.snapshot().source_tick == 124
+        assert batches == [worker, worker]
+    finally:
+        source.stop()
+    assert not worker.is_alive() and source.snapshot() is None
+    assert released == [0, 0] and opened[0].closed == 1
+    assert not opened[0].timeouts
+
+
+
 def test_public_channel_qos_empty_invalid_and_restart(factory):
     opened, _, invalid = factory
     sub = FeedbackSubscriber('rt/lowstate', object)

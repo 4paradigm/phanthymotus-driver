@@ -90,9 +90,7 @@ class FeedbackSubscriber:
 
     def _read_loop(self, handler):
         try:
-            iterate = getattr(self._channel, "IterRead", None)
-            if callable(iterate):
-                self._stream_feedback(iterate, handler)
+            if self.consume_stream(handler, self._closed):
                 return
             # Older SDKs only support one bounded read at a time.
             logging.getLogger(__name__).warning(
@@ -109,7 +107,11 @@ class FeedbackSubscriber:
             # No fresh callback on failure; consumers retain their stale guards.
             logging.getLogger(__name__).exception('Feedback reader failed: %s', self._topic)
 
-    def _stream_feedback(self, iterate, handler):
+    def consume_stream(self, handler, stopped):
+        """Consume on the caller's reader thread. False requests legacy Read."""
+        iterate = getattr(self._channel, "IterRead", None)
+        if not callable(iterate):
+            return False
         from cyclonedds.internal import InvalidSample
         from cyclonedds.core import DDSException
 
@@ -128,20 +130,21 @@ class FeedbackSubscriber:
                 if last_warning is None or now - last_warning >= 5.:
                     logging.getLogger(__name__).warning("Feedback DDS error on %s: %s", self._topic, exc)
                     last_warning = now
-                self._closed.wait(.01)
+                stopped.wait(.01)
 
         # CycloneDDS 0.10.5 take_one creates a new WaitSet/ReadCondition per
         # sample. Reuse them until idle, without adding a listener or queue.
-        while not self._closed.is_set():
+        while not stopped.is_set():
             with closing(read_batch()) as stream:
                 for sample in stream:
-                    if self._closed.is_set():
-                        return
+                    if stopped.is_set():
+                        return True
                     if sample is not None and not isinstance(sample, InvalidSample):
                         handler(sample)
-                    if self._closed.is_set():
-                        return
-            self._closed.wait(.001)
+                    if stopped.is_set():
+                        return True
+            stopped.wait(.001)
+        return True
 
     def Close(self):
         with self._lifecycle_lock:

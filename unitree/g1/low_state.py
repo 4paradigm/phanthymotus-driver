@@ -60,6 +60,11 @@ class LowStateSource:
     def _read(self, sub, invalid_sample):
         # Decode LowState outside the shared DDS callback thread used by RPC replies.
         try:
+            # Keep a single wait set on this thread across consecutive frames.
+            # Older subscribers expose only the bounded Read operation.
+            stream = getattr(sub, 'consume_stream', None)
+            if callable(stream) and stream(self._on_state, self._closed):
+                return
             while not self._closed.is_set():
                 msg = sub.Read(timeout=.1)
                 if msg is None:

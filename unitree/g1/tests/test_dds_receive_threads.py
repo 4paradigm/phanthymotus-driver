@@ -116,6 +116,9 @@ def _check_readers(producer, output, errors):
     from arm_stream import ArmStreamExecutor
     from low_state import LowStateSource
     sdk = initialize()
+    # The shipped SDK must keep streaming reads across vendor upgrades.
+    # Legacy installations are covered separately by the bounded-read tests.
+    assert callable(getattr(sdk.Channel, 'IterRead', None))
     original_init, original_take = DataReader.__init__, DataReader.take
     readers = []
     def track_reader(self, *args, **kwargs):
