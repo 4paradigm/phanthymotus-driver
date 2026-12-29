@@ -13,11 +13,11 @@
 | 能力 | 卡片 | 默认状态与用途 |
 |---|---|---|
 | 运动与模式 | `loco`、`switch_mode`、`switch_mode_expert`、`motion_switcher`、`smart_motion` | 启用；运动指令、模式切换和打断控制 |
-| 手臂动作 | `arm` | 启用；厂商预设手势和收臂 |
-| 双臂遥操 | `teleop_control` | 启用；接收设备输入，控制原厂 G1_23 固定假手双臂，提供对齐反馈及轨迹录制/回放；见[遥操使用说明](motion/README.md#使用) |
-| 网页录制技能 | `g1_teaching` | 复用双臂遥操的录制和回放；在原执行卡完成检查、录制、试运行并保存普通 Skill；见[录制技能说明](../../common/skill_workbench/README.md) |
-| 实时动作调速 | `motion_speed_control` | 调整正在执行的连续双臂示教轨迹，支持 0.5～2 倍速，实际范围受轨迹及关节限速约束 |
-| 通用 IK | `arm_servo` | 默认启用，只校验指令，默认机型 G1_23 |
+| 手臂动作 | `arm` | 关闭，避免与实机伺服争用双臂 |
+| 双臂遥操 | `teleop_control` | 关闭。启用后接收设备输入，控制原厂 G1_23 固定假手双臂，提供对齐反馈及轨迹录制/回放；见[遥操使用说明](motion/README.md#使用) |
+| 网页录制技能 | `g1_teaching` | 随遥操关闭。复用双臂遥操的录制和回放；在原执行卡完成检查、录制、试运行并保存普通 Skill；见[录制技能说明](../../common/skill_workbench/README.md) |
+| 实时动作调速 | `motion_speed_control` | 随遥操关闭。调整正在执行的连续双臂示教轨迹，支持 0.5～2 倍速，实际范围受轨迹及关节限速约束 |
+| 通用 IK | `arm_servo` | 默认启用 G1_23 真机模式，启动卡片会接管双臂 |
 | 连续控制 | `servo`、`servo_eef` | 关闭；分别接收关节目标和末端位姿目标，按需启用 |
 | 音频与灯光 | `mic`、`tts`、`speaker`、`led` | 启用；麦克风输入、文本播报、音频播放和 LED 控制 |
 | 视觉 | `camera_rgb`、`camera_depth`、`camera_distance`、`vision_capture` | 启用；RealSense 图像、距离、拍照和录像 |
@@ -29,7 +29,7 @@
 
 ## 通用 IK 与 arm_servo
 
-画布连接 `joints`（sensor/skeleton）→ `ik` → `arm_servo`（control/joint）。先核对 `plugins.arm_servo.model` 与实机一致。默认 `dry_run: true` 仍需真实关节反馈，只检查指令，不打开 SDK 写通道，也不模拟机械臂跟随。
+画布连接 `joints`（sensor/skeleton）→ `ik` → `arm_servo`（control/joint）。先核对 `plugins.arm_servo.model` 与实机一致。**本分支默认 `dry_run: false`。启动含此卡片的项目会接管双臂。** 若要只读联调，先把 `plugins.arm_servo.dry_run` 改为 `true` 并重启驱动。只读模式仍需真实关节反馈，只检查指令，不打开 SDK 写通道，也不模拟机械臂跟随。
 
 | model | 左臂 / 右臂电机编号 | IK 自动选择的末端 |
 |---|---|---|
@@ -37,9 +37,9 @@
 | `g1_29` | 15–21 / 22–28 | 左右 hand_palm_link |
 
 - `info.control_interface` 提供分组 `arm_l` 和 `arm_r`，角度单位为 rad。模型从 `/<namespace>/arm_servo/urdf` 获取，基座为 `torso_link`。不控制腰、腿或手指。29 自由度模型将没有反馈的手指固定在 URDF 零位，保留连杆。实际手型、工具和负载可能超出模型，碰撞检测不能覆盖这些差异。
-- 启动项目后，用 IK 的 `get_pose` 核对两臂。只读测试可用 `{"action":"move_by","arm":"arm_l","dz":0.005}`，检查下游 `info` 中的 `accepted_frames`、`sink.counters` 和 `last_error`。5 轴手臂不保证能同时满足任意位置和姿态。只读测试后先停止项目。
+- 确认只读模式生效后再启动测试项目，用 IK 的 `get_pose` 核对两臂。只读测试可用 `{"action":"move_by","arm":"arm_l","dz":0.005}`，检查下游 `info` 中的 `accepted_frames`、`sink.counters` 和 `last_error`。5 轴手臂不保证能同时满足任意位置和姿态。只读测试后先停止项目。
 - 控制频率 30 Hz，每步最多 0.01 rad，速度上限 0.6 rad/s。250 ms 无有效指令后停止写新目标，下一条通过检查的指令可继续。反馈超过 200 ms、机型不匹配或写入异常时拒绝启动或暂停。暂停保留控制权，`resume` 重建订阅，`stop` 渐出交权。写入回执不代表手臂到位。
-- 实机路径尚未验收。现场确认机型、空间、外部控制源和急停措施后，才可在部署配置中关闭顶层 `teleop_control.enabled` 和插件 `arm`、`servo`、`servo_eef`，保留 `state`、`loco`，将 `plugins.arm_servo.dry_run` 改为 `false` 并重启。启动项目会立即经 `rt/arm_sdk` 渐入接管。仅接收新鲜 FSM 500 或 801。交权失败时检查机器人并重试 `stop`，不要切换控制源。
+- 真机运动尚未验收。启动项目前，现场确认机型、空间、外部控制源和急停措施。本分支已关闭顶层 `teleop_control.enabled` 和插件 `arm`、`servo`、`servo_eef`，保留 `state`、`loco`。启动项目会立即经 `rt/arm_sdk` 渐入接管。仅接收新鲜 FSM 500 或 801。交权失败时检查机器人并重试 `stop`，不要切换控制源。
 
 ### 离线复测
 
