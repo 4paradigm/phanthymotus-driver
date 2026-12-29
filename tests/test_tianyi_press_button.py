@@ -1,4 +1,5 @@
 """No ROS runtime, network, or hardware needed."""
+from dataclasses import replace
 from pathlib import Path
 import sys
 import threading
@@ -69,7 +70,7 @@ def test_cannot_override_motion_config(change, code):
 
 
 @pytest.mark.parametrize("scenario,code", [
-    ("contact", None), ("miss", "no_contact"), ("overload", "unexpected_force"),
+    ("contact", None), ("miss", None), ("overload", "unexpected_force"),
     ("stale", "stale_force")])
 def test_panel(scenario, code):
     panel = Panel(scenario)
@@ -78,6 +79,12 @@ def test_panel(scenario, code):
     result = run(card)
     assert result.get("code") == code
     assert result["simulated"]
+    assert [w["code"] for w in result["warnings"]] == (["no_contact"] if scenario == "miss" else [])
+    if scenario == "miss":
+        assert result["state"] == "completed" and not result["manual_check_required"]
+        assert not any(kind == "hold" for kind, _ in panel.events)
+    assert result["outcome"] == {"contact": "contact_retracted", "miss": "miss_retracted"}.get(
+        scenario, "manual_check")
     assert result["contact_detected"] == (scenario == "contact")
     assert len(notifications) == 1
     assert notifications[0][1] == ("error" if code else "completed")
@@ -96,18 +103,23 @@ def test_prepared_path(action):
     panel = Panel()
     card = demo_card(panel, lambda *args: None)
     assert card.dispatch("reset", ARGS)["code"] == "not_prepared"
-    assert run(card, "prepare")["stage"] == "ready"
+    assert run(card, "prepare")["outcome"] == "ready"
+    before = list(panel.events)
+    assert card.dispatch("cancel", {})["prepared"] == "demo_panel"
+    assert panel.events == before
     assert panel.shape == POINT
     assert card.dispatch("prepare", ARGS)["code"] == "already_prepared"
     assert run(card, action)["retracted"] and card.prepared is None
     assert panel.events.count(("hand", "point")) == 1
     assert (("arm", -6.3) in panel.events) == (action == "press")
+    assert card.last["outcome"] == ("reset_home" if action == "reset" else "contact_retracted")
 
 
 def test_wrong_initial_pose():
     panel = Panel()
     panel.pose = (10,) * 7
-    assert run(demo_card(panel, lambda *a: None))["code"] == "wrong_start"
+    result = run(demo_card(panel, lambda *a: None))
+    assert result["code"] == "wrong_start" and result["outcome"] == "not_started"
     assert not panel.events
 
 
@@ -215,7 +227,137 @@ def test_right_motor_ids_only(ros, monkeypatch):
     module.CmdSetMotorPosition = lambda: NS(cmds=[])
     module.SetMotorPosition = NS
     monkeypatch.setitem(sys.modules, "bodyctrl_msgs.msg", module)
-    io.arm_pub = NS(publish=messages.append)
+    io.arm_pub = NS(publish=messages.append, get_subscription_count=lambda: 1)
     io.arm(DEMO["approach_deg"][-1])
     assert [m.name for m in messages[0].cmds] == list(range(21, 28))
     assert messages[0].cmds[0].pos == pytest.approx(-0.104719755)
+
+
+def test_delayed_contact_at_settled_point_stops_before_next_step():
+    panel = Panel("miss")
+    original = panel.read
+    reads = 0
+
+    def read():
+        nonlocal reads
+        f = original()
+        if f.arm[0] == -6.3:
+            reads += 1
+            if reads >= 5:
+                return replace(f, force=(1.2, 0, 0))
+        return f
+
+    panel.read = read
+    assert run(demo_card(panel, lambda *a: None))["outcome"] == "contact_retracted"
+    assert ("arm", -6.6) not in panel.events
+    assert ("hold", -6.3) in panel.events
+
+
+@pytest.mark.parametrize("fault,code", [
+    ("frozen_force", "force_timeout"), ("drift", "not_stationary"),
+    ("frozen_arm_on_contact", "contact_timeout"), ("bounced", "unstable_contact"),
+    ("hold_failed", "hold_failed"), ("cancel_on_read", "cancelled"),
+])
+def test_stop_during_advance(fault, code):
+    panel = Panel("miss")
+    card = demo_card(panel, lambda *a: None)
+    original = panel.read
+    reads = 0
+
+    def read():
+        nonlocal reads
+        f = original()
+        if f.arm[0] != -6.3:
+            return f
+        reads += 1
+        if fault == "frozen_force":
+            return replace(f, force_seq=1)
+        if fault == "drift":
+            return replace(f, speed=0.1) if reads >= 4 else f
+        if fault == "cancel_on_read":
+            if reads == 7:  # Final read before publishing the next target.
+                card.dispatch("cancel", {})
+            return f
+        if fault == "bounced" and reads > 1:
+            return f
+        return replace(f, force=(1.2, 0, 0), arm_seq=1 if fault == "frozen_arm_on_contact" else f.arm_seq)
+
+    panel.read = read
+    if fault == "hold_failed":
+        def fail_hold():
+            panel.events.append(("hold", panel.pose[0]))
+            return False
+        panel.hold = fail_hold
+    result = run(card)
+    assert result["code"] == code and result["outcome"] == "manual_check"
+    assert result["hold_sent"] == (fault != "hold_failed")
+    assert not result["retracted"]
+    assert panel.events.count(("hold", -6.3)) == 1
+    assert panel.events[-2:] == [("arm", -6.3), ("hold", -6.3)]
+    for action in ("reset", "press", "prepare"):
+        assert card.dispatch(action, ARGS)["code"] == "manual_check"
+
+
+@pytest.mark.parametrize("fault,code", [
+    ("jam", "not_released"), ("after_release", "new_contact"), ("miss_collision", "new_contact"),
+])
+def test_stop_during_withdrawal(fault, code):
+    panel = Panel("miss" if fault == "miss_collision" else "contact")
+    original = panel.read
+
+    def read():
+        f = original()
+        returning = ("hold", -6.6) in panel.events
+        if ((fault == "jam" and returning) or
+                (fault == "after_release" and returning and f.arm[0] == -6) or
+                (fault == "miss_collision" and ("arm", -6.9) in panel.events and f.arm[0] == -6.6)):
+            return replace(f, force=(1.2, 0, 0))
+        return f
+
+    panel.read = read
+    result = run(demo_card(panel, lambda *a: None))
+    assert result["code"] == code and result["manual_check_required"]
+    if fault == "miss_collision":
+        assert result["warnings"][0]["code"] == "no_contact"
+        assert result["state"] == "error" and result["outcome"] == "manual_check"
+    assert not result["retracted"] and panel.shape == POINT
+    assert panel.events.count(("arm", -3)) == 1
+    assert panel.events[-1][0] == "hold"
+
+
+def test_estop_after_overload_blocks_hold_and_publication(ros):
+    io, _ = ros
+    io._receive("force", NS(wrench=NS(force=NS(x=6, y=0, z=0), torque=NS(x=0, y=0, z=0))))
+    for stop in (True, False):
+        io._receive("power", NS(is_estop=NS(data=stop), is_remote_estop=NS(data=False),
+                                is_power_on=NS(data=True)))
+    assert io.fault.code == "overload"
+    assert not io.hold()
+    with pytest.raises(Refused, match="超限"):
+        io._publish(io.arm_pub, object())
+
+
+@pytest.mark.parametrize("point,stage", [(-6, "tare"), (-6.3, "advance")])
+def test_brief_speed_fluctuation_records_once_and_resumes(point, stage):
+    panel = Panel()
+    original = panel.read
+    reads = 0
+
+    def read():
+        nonlocal reads
+        f = original()
+        if f.arm[0] == point and ("arm", -6.6) not in panel.events:
+            reads += 1
+            if reads in (5, 6):
+                return replace(f, speed=0.025)
+        return f
+
+    panel.read = read
+    card = demo_card(panel, lambda *a: None)
+    result = run(card)
+    assert result["state"] == "completed" and result["outcome"] == "contact_retracted"
+    assert not result["manual_check_required"]
+    assert [(w["stage"], w["code"]) for w in result["warnings"]] == [(stage, "speed_fluctuation")]
+    assert card.dispatch("info", {})["last_result"]["warnings"] == result["warnings"]
+    assert reads >= (18 if stage == "tare" else 12)
+    assert [event for event in panel.events if event[0] == "hold"] == [("hold", -6.6)]

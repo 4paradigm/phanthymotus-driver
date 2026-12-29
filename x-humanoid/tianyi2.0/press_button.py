@@ -109,6 +109,24 @@ class Cycle:
         self.peak = 0.0
         self.contact = self.retracted = self.sent = False
         self.pointed = False
+        self.released = False
+        self.hold_sent = None
+        self.warnings = []
+
+    def warn(self, code, message):
+        # Keep the result bounded even when a noisy signal persists.
+        if not any(w["stage"] == self.stage and w["code"] == code for w in self.warnings):
+            self.warnings.append({"stage": self.stage, "code": code, "message": message})
+
+    def hold_once(self):
+        # A published target is not proof that the controller stopped.
+        if self.hold_sent is None:
+            self.hold_sent = False
+            try:
+                self.hold_sent = bool(self.io.hold())
+            except Exception:
+                pass
+        return self.hold_sent
 
     def check(self):
         require(not self.cancel.is_set(), "cancelled", "动作已取消")
@@ -117,6 +135,7 @@ class Cycle:
     def read(self):
         self.check()
         f = self.io.read()
+        self.check()
         require(math.hypot(*f.force) < self.p.absolute_n and
                 math.hypot(*f.torque) < self.p.torque_nm, "overload", "腕部受力或力矩超限")
         if self.pointed:
@@ -128,14 +147,25 @@ class Cycle:
             lateral = math.hypot(*(v - axial * n for v, n in zip(diff, self.p.normal)))
             require(math.hypot(*diff) < self.p.limit_n and lateral < self.p.contact_n
                     and axial > -self.p.contact_n, "unexpected_force", "接触力超限或方向异常")
+            if self.stage == "withdraw":
+                if axial < self.p.contact_n:
+                    self.released = True
+                else:
+                    require(self.contact and not self.released, "new_contact", "回撤时出现新接触，请现场接管")
             return f, axial
         return f, 0.0
 
     def send(self, kind, pose):
+        f, force = self.read()
         with self.lock:
-            f, force = self.read()
+            self.check()
             if self.stage == "advance":
                 require(force < self.p.contact_n, "early_contact", "推进前已有接触，请复查标定")
+            if self.stage == "return" and self.baseline is not None:
+                require(force < self.p.contact_n, "not_released", "离开预备位前仍有接触，请现场接管")
+                # The reference load is only valid near the taught panel pose.
+                self.baseline = None
+            self.hold_sent = None
             self.sent = True
             getattr(self.io, kind)(pose)
             return f
@@ -153,6 +183,24 @@ class Cycle:
             self.sleep(0.01)
         raise Refused("hand_timeout", "手指未到位")
 
+    def confirm_contact(self, first):
+        self.stage = "contact"
+        with self.lock:
+            self.check()
+            require(self.hold_once(), "hold_failed", "无法保持当前位置，请现场接管")
+        seq, samples = first.force_seq, 1
+        until = self.clock() + 0.25
+        while self.clock() < until:
+            self.sleep(0.005)
+            f, force = self.read()
+            if f.force_seq > seq:
+                require(force >= self.p.contact_n, "unstable_contact", "接触信号不稳定")
+                seq, samples = f.force_seq, samples + 1
+                if samples >= 3 and f.arm_seq > first.arm_seq and f.speed < 0.02:
+                    self.contact = True
+                    return
+        raise Refused("contact_timeout", "未确认稳定接触和机械臂静止")
+
     def move(self, pose, stage):
         self.stage = stage
         first = self.send("arm", pose)
@@ -162,34 +210,49 @@ class Cycle:
         while self.clock() < end:
             f, axial = self.read()
             if stage == "advance" and axial >= self.p.contact_n:
-                # Do not command another forward step. Arrest the current target
-                # before checking whether this was a sustained contact.
-                with self.lock:
-                    self.check()
-                    require(self.io.hold(), "hold_failed", "无法保持当前位置，请现场接管")
-                self.stage = "contact"
-                seq = f.force_seq
-                samples = 1
-                until = self.clock() + 0.25
-                while self.clock() < until:
-                    self.sleep(0.005)
-                    nxt, force = self.read()
-                    if nxt.force_seq > seq:
-                        require(force >= self.p.contact_n, "unstable_contact", "接触信号不稳定")
-                        seq = nxt.force_seq
-                        samples += 1
-                        if samples >= 3 and nxt.speed < 0.02:
-                            self.contact = True
-                            return
-                raise Refused("contact_timeout", "未确认稳定接触")
+                return self.confirm_contact(f)
             if f.arm_seq > last:
                 last = f.arm_seq
                 arrived = distance(f.arm, pose) <= self.p.settle_deg and f.speed < 0.02
                 steady = steady + 1 if arrived else 0
                 if steady >= 3:
+                    if stage in ("advance", "withdraw"):
+                        self.check_settled_force(pose, f.force_seq)
                     return
             self.sleep(0.005)
         raise Refused("arm_timeout", "关节未在规定时间内到位")
+
+    def check_settled_force(self, pose, seq):
+        # Joint and wrist feedback are asynchronous. A cached zero is not clearance.
+        end = self.clock() + 0.25
+        samples = 0
+        steady = 3  # move() already confirmed three stationary joint frames.
+        last_arm = None
+        at_ready = self.stage == "withdraw" and pose == self.p.approach[-1]
+        while self.clock() < end:
+            self.sleep(0.005)
+            f, axial = self.read()
+            if self.stage == "advance" and axial >= self.p.contact_n:
+                return self.confirm_contact(f)
+            require(distance(f.arm, pose) <= self.p.settle_deg,
+                    "not_stationary", "等待腕力时手臂偏离标定点")
+            if f.speed >= 0.02:
+                self.warn("speed_fluctuation", "到位后速度波动，重新确认静止")
+                steady, last_arm = 0, f.arm_seq
+            if steady < 3:
+                if f.arm_seq > last_arm:
+                    steady, last_arm = steady + 1, f.arm_seq
+                seq, samples = f.force_seq, 0
+                continue
+            if f.force_seq > seq:
+                seq = f.force_seq
+                samples = 0 if at_ready and not self.released else samples + 1
+                if samples >= 3:
+                    return
+        require(steady >= 3, "not_stationary", "未能在时限内重新确认静止")
+        if at_ready and not self.released:
+            raise Refused("not_released", "回到预备位仍未脱离，请现场接管")
+        raise Refused("force_timeout", "到位后腕力样本不足，停止运动")
 
     def tare(self):
         self.stage = "tare"
@@ -199,9 +262,13 @@ class Cycle:
         while len(readings) < 12:
             require(self.clock() < end, "force_timeout", "腕力样本不足")
             f, _ = self.read()
-            require(distance(f.arm, self.p.approach[-1]) <= self.p.settle_deg and
-                    f.speed < 0.02, "not_stationary", "预备姿态不稳定")
-            if f.force_seq > seq:
+            require(distance(f.arm, self.p.approach[-1]) <= self.p.settle_deg,
+                    "not_stationary", "手臂偏离预备位")
+            if f.speed >= 0.02:
+                self.warn("speed_fluctuation", "预备位速度波动，重新采集静止样本")
+                readings.clear()
+                seq = f.force_seq
+            elif f.force_seq > seq:
                 readings.append(f.force)
                 seq = f.force_seq
             self.sleep(0.005)
@@ -238,21 +305,18 @@ class Cycle:
                     break
                 visited.append(q)
             if not self.contact:
+                self.warn("no_contact", "已到标定终点，未检测到接触，请检查站位和标定")
                 visited.pop()
             for q in reversed(visited):
                 self.move(q, "withdraw")
-            _, force = self.read()
-            require(abs(force) < p.contact_n, "not_released", "回撤后仍有接触，请现场接管")
-        self.baseline = None
         for q in reversed(p.approach[:-1]):
             self.move(q, "return")
         self.hand(OPEN)
         self.retracted = True
         self.stage = "home"
-        require(action != "press" or self.contact, "no_contact", "达到标定行程仍未接触，已回撤")
 
     def result(self):
-        return {"stage": self.stage, "contact_detected": self.contact,
+        return {"stage": self.stage, "contact_detected": self.contact, "warnings": self.warnings,
                 "peak_normal_n": round(self.peak, 3), "retracted": self.retracted,
                 "trigger_verified": False}
 
@@ -276,7 +340,7 @@ class PressButtonPlugin:
     def get_tool(self):
         description = ("天轶右手按固定站位的竖直实体按钮。先核对点位，确认周围无人且底盘静止。"
                        "press 自动伸指、靠近、按压并收回。接触不表示按钮已触发，请检查指示灯。"
-                       "无需视觉，禁止自动重试。")
+                       "按空收回也会完成，须检查 contact_detected 和 warnings。无需视觉，禁止自动重试。")
         if self.simulated:
             description = "【离线模拟，不连接真机】" + description
         args = ["target", "confirm_motion"]
@@ -321,7 +385,8 @@ class PressButtonPlugin:
                         "manual_check_required": self.fault, "last_result": self.last}
             if action == "cancel":
                 self.cancel.set()
-                return {"state": "cancelling" if self.active else "idle", "action_id": self.active}
+                return {"state": "cancelling" if self.active else "idle", "action_id": self.active,
+                        "prepared": self.prepared, "manual_check_required": self.fault}
             if action not in MOTIONS:
                 return error("unknown_action", "不支持该动作")
             if self.active:
@@ -373,10 +438,7 @@ class PressButtonPlugin:
         if cycle is not None:
             result.update(cycle.result())
             if result["state"] == "error" and cycle.sent and not cycle.retracted:
-                try:
-                    result["hold_sent"] = bool(io.hold())
-                except Exception:
-                    result["hold_sent"] = False
+                result["hold_sent"] = cycle.hold_once()
                 result["manual_check_required"] = True
         if io is not None:
             try:
@@ -387,10 +449,20 @@ class PressButtonPlugin:
         result.update(action_id=uid, target=target, action=action, simulated=self.simulated)
         with self.lock:
             self.fault = result.get("manual_check_required", False)
-            if result.get("retracted"):
+            if self.fault or result.get("retracted"):
                 self.prepared = None
             elif result["state"] == "completed" and action == "prepare":
                 self.prepared = target
+            result["manual_check_required"] = self.fault
+            if self.fault:
+                result["outcome"] = "manual_check"
+            elif result["state"] == "error":
+                result["outcome"] = "not_started"
+            elif action == "press" and not result["contact_detected"]:
+                result["outcome"] = "miss_retracted"
+            else:
+                result["outcome"] = {"prepare": "ready", "press": "contact_retracted",
+                                     "reset": "reset_home"}[action]
             self.last = result
             self.active = None
         status = "cancelled" if result.get("code") == "cancelled" else result["state"]

@@ -31,6 +31,7 @@ class RosIO:
         self.lock = threading.RLock()
         self.data = {}
         self.fault = None
+        self.hold_inhibited = False
         self.node = self.executor = self.thread = None
         self.quit = threading.Event()
 
@@ -65,6 +66,9 @@ class RosIO:
                 self.data[key] = (time.monotonic(), seq, value)
             except Exception as exc:
                 self.data.pop(key, None)
+                if key in ("power", "joints"):
+                    # Keep a later emergency stop even when another fault was recorded first.
+                    self.hold_inhibited = True
                 if self.fault is None:
                     self.fault = exc if isinstance(exc, Refused) else Refused("bad_frame", key)
 
@@ -94,6 +98,7 @@ class RosIO:
                     self.executor.spin_once(timeout_sec=0.02)
             finally:
                 with self.lock:
+                    self.hold_inhibited = True
                     self.fault = Refused("executor_stopped", "本体通信线程已停止")
 
         self.thread = threading.Thread(target=spin, daemon=True)
@@ -132,11 +137,25 @@ class RosIO:
             return Frame(angles, speed, self._fresh("hand"), force, torque,
                          *(self.data[k][1] for k in ("force", "joints", "hand")))
 
+    def _publish(self, publisher, msg):
+        # Recheck under the same lock as the callbacks, just before publishing.
+        with self.lock:
+            if self.fault:
+                raise self.fault
+            for key in self.MAX_AGE:
+                self._fresh(key)
+            require(self._connected(), "controller_missing", "手臂或手指控制器离线")
+            publisher.publish(msg)
+
     def hand(self, shape):
         from device import _inspire_hand_command
-        self.hand_pub.publish(_inspire_hand_command(shape))
+        self._publish(self.hand_pub, _inspire_hand_command(shape))
 
     def arm(self, pose):
+        self._publish(self.arm_pub, self._arm_message(pose))
+
+    @staticmethod
+    def _arm_message(pose):
         from bodyctrl_msgs.msg import CmdSetMotorPosition, SetMotorPosition
         msg = CmdSetMotorPosition()
         for mid, deg in zip(ARM_JOINT_IDS["right"], pose):
@@ -144,18 +163,16 @@ class RosIO:
             item.name, item.pos = mid, math.radians(deg)
             item.spd, item.cur = 0.2, RATED_CURRENT_A[mid]
             msg.cmds.append(item)
-        self.arm_pub.publish(msg)
+        return msg
 
     def hold(self):
         # Best effort only. Never override a hardware stop or replay stale joints.
         with self.lock:
+            if self.hold_inhibited or not self.arm_pub.get_subscription_count():
+                return False
             self._fresh("power")
             angles, _ = self._fresh("joints")
-            if self.fault and self.fault.code in ("power_fault", "motor_fault", "joint_range"):
-                return False
-            if not self.arm_pub.get_subscription_count():
-                return False
-            self.arm(angles)
+            self.arm_pub.publish(self._arm_message(angles))
             return True
 
     def close(self):
