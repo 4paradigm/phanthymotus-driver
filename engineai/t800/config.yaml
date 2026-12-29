@@ -87,6 +87,9 @@ plugins:
     enabled: true
   joint_plan:
     enabled: true
+  waist:
+    enabled: true
+    motion_enabled: false  # Verify J12 zero, sign and limits on site before enabling motion.
   gesture:
     enabled: true
   head:

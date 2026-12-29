@@ -534,6 +534,8 @@ class StatePlugin:
         self._lock = threading.RLock()
         self._cache: dict[str, dict] = {}
         self._updated: dict[str, float] = {}
+        self._joint_stamp = 0
+        self._joint_received = 0.0
         self._last_joint_positions = [0.0] * len(T800_JOINT_NAMES)
         self._current_motion = ""
         self._available_motions: list[str] = []
@@ -655,6 +657,16 @@ class StatePlugin:
     def joint_positions(self) -> list[float]:
         with self._lock:
             return list(self._last_joint_positions)
+
+    def joint_sample(self) -> tuple[dict, float]:
+        """Keep the frame and its monotonic receipt time together for settling checks."""
+        with self._lock:
+            frame = self._snapshot("joints")
+            if self._joint_received:
+                frame["age_sec"] = time.monotonic() - self._joint_received
+            else:
+                frame["stale"] = True
+            return frame, self._joint_received
 
     def register_health_provider(self, name: str, callback) -> None:
         """Add non-StatePlugin streams to the driver_health aggregation."""
@@ -1091,9 +1103,18 @@ class StatePlugin:
 
     def _on_joints(self, msg) -> None:
         payload = joint_payload(msg.position, msg.velocity, msg.torque)
+        stamp = getattr(getattr(msg, "header", None), "stamp", None)
+        source_ns = stamp.sec * 1_000_000_000 + stamp.nanosec if stamp else 0
         with self._lock:
             self._last_joint_positions[: len(msg.position)] = list(msg.position)
-        self._set("joints", payload)
+            self._set("joints", payload)
+            # Zero-stamped firmware only provides local arrival time. Replayed
+            # nonzero stamps must not produce new evidence of settling.
+            if not source_ns or source_ns > self._joint_stamp:
+                self._joint_received = self._updated["joints"]
+            elif source_ns < self._joint_stamp:
+                self._joint_received = 0.0
+            self._joint_stamp = source_ns
 
     def _on_imu(self, msg) -> None:
         self._set(
@@ -3602,6 +3623,8 @@ class JointPlanPlugin:
         self._quiescent_requests: deque[int] = deque(maxlen=128)
         self._request_id = 0
         self._state_type = None
+        self._publish_lock = threading.Lock()
+        self._last_plan_id = 0
         self._head_lock = threading.Lock()
         self._head_owner: str | None = None
         self._head_request_id: int | None = None
@@ -3849,6 +3872,34 @@ class JointPlanPlugin:
             )
         )
 
+    def waist_progress(self, request_id: int) -> tuple[bool, str]:
+        with self._state_lock:
+            if self._request_id > request_id:
+                return False, "plan superseded"
+            feedback = self._last_state
+            if feedback.get("request_id") != request_id:
+                return False, ""
+            if feedback["status"] in (self._state_type.STATUS_DISABLED, self._state_type.EXITING):
+                return False, "planner disabled or exiting"
+            return self.request_is_quiescent(request_id, feedback), ""
+
+    def acquire_waist(self) -> dict | None:
+        # The head lease already excludes every planner writer. A direct arm
+        # or torso plan, however, has no lease and may still await its first echo.
+        if not self._publish_lock.acquire(blocking=False):
+            return {"error": "joint planner is publishing"}
+        try:
+            with self._state_lock:
+                current = self._last_state.get("request_id")
+                if self._last_plan_id or current is not None:
+                    if (current is None or current < self._last_plan_id
+                            or self._last_state["status"] != self._state_type.IDLE
+                            or (current and current not in self._quiescent_requests)):
+                        return {"error": "joint planner has not confirmed idle"}
+            return self.acquire_head("waist")
+        finally:
+            self._publish_lock.release()
+
     def acquire_head(self, owner: str) -> dict | None:
         with self._head_lock:
             if self._head_owner not in (None, owner):
@@ -3860,6 +3911,9 @@ class JointPlanPlugin:
     def release_head(self, owner: str) -> None:
         with self._head_lock:
             if self._head_owner == owner:
+                if owner == "waist":
+                    with self._state_lock:
+                        self._executing_requests.discard(self._head_request_id)
                 self._head_owner = None
                 self._head_request_id = None
 
@@ -3876,6 +3930,10 @@ class JointPlanPlugin:
             return self._request_id
 
     def _publish_request(self, action: str, args: dict, *, owner: str | None = None) -> dict:
+        with self._publish_lock:
+            return self._publish_locked(action, args, owner)
+
+    def _publish_locked(self, action: str, args: dict, owner: str | None) -> dict:
         # 先完成所有验证，再获取 head 所有权，避免验证失败导致所有权泄漏
         plan_payload: dict | None = None
         if action == "plan":
@@ -3958,7 +4016,7 @@ class JointPlanPlugin:
             msg.execution_time = 0.0
             msg.stiffness = []
             msg.damping = []
-        if controls_head:
+        if controls_head or owner == "waist":
             with self._head_lock:
                 self._head_request_id = msg.request_id
         try:
@@ -3988,6 +4046,8 @@ class JointPlanPlugin:
         }
         with self._state_lock:
             self._last_request = request
+            if action != "cancel":
+                self._last_plan_id = request["request_id"]
         return {**request, "state": "requested", "published": True}
 
     def _on_state(self, msg) -> None:

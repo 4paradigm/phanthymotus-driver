@@ -1,0 +1,240 @@
+import math
+import sys
+import threading
+import time
+import types
+import unittest
+from unittest.mock import patch
+
+from test_device_contract import CONFIG, FakeRos, JointMotionPlanState as Feedback, load_device
+
+
+class WaistTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.device = load_device()
+
+    def setUp(self):
+        from main import T800DeviceBundle
+
+        plugins = {k: {"enabled": True} for k in ("state", "joint_plan", "safety", "waist")}
+        plugins["waist"]["motion_enabled"] = True
+        with patch.dict(sys.modules, {"device": self.device}):
+            self.bundle = T800DeviceBundle(dict(CONFIG, plugins=plugins), "robot", FakeRos())
+            import waist
+        self.card = self.bundle.waist
+        self.state = self.card.state
+        self.plan = self.card.planner
+        self.plan.start()
+        self.card.start()
+        self.bundle._active_plugins = [self.plan, self.card]
+        self.done = threading.Event()
+        self.reports = []
+
+        def report(ident, status, result, tool):
+            self.reports.append((ident, status, result, tool))
+            self.done.set()
+            return True
+
+        self.enterContext(patch.object(waist, "_t800_acp_notify", report))
+        self.enterContext(patch.object(waist, "_t800_acp_status", return_value={"configured": True}))
+        self.enterContext(patch.object(waist, "SETTLE_S", 0.04))
+        self.enterContext(patch.object(waist, "STOP_TIMEOUT_S", 0.25))
+        self.addCleanup(self.card.stop)
+        self.state._set("motion_state", {"current_motion_task": "lower_body_balance"})
+        self.state._set("battery", {"enabled": True, "error_code": 0})
+        self.state._set("imu", {"rpy_rad": [0.0] * 3, "angular_velocity_rad_s": [0.0] * 3})
+        self.state._set("motor_health", {"enabled": [1] * 25, "offline": [0] * 25, "error_code": [0] * 25})
+        self.sample(0)
+
+    def sample(self, angle, speed=0):
+        positions, velocities = [0.0] * 25, [0.0] * 25
+        positions[12] = math.radians(angle)
+        velocities[12] = speed
+        self.state._on_joints(types.SimpleNamespace(position=positions, velocity=velocities, torque=[0.0] * 25))
+
+    def call(self, action, **args):
+        return self.bundle.dispatch("waist", {"action": action, **args})
+
+    def begin(self, target=10, reply=True):
+        result = self.call("set_angle", angle_deg=target, confirm=True)
+        self.assertEqual(result.get("state"), "accepted", result)
+        if reply:
+            self.card.response_sent(result["action_id"], True)
+        return result
+
+    def settle(self, angle):
+        deadline = time.monotonic() + 1
+        while self.card.motion_active() and time.monotonic() < deadline:
+            self.sample(angle)
+            time.sleep(0.01)
+        self.assertFalse(self.card.motion_active())
+        self.assertTrue(self.done.wait(1))
+        self.assertIsNone(self.plan.head_status()["owner"])
+
+    def test_schema_status_and_rejected_commands_never_publish(self):
+        schema = self.card.get_tool()["inputSchema"]
+        self.assertEqual(set(schema["x-action-params"]), {"start", "info", "stop", "set_angle", "center", "status"})
+        self.assertEqual(schema["x-completion"]["actions"], ["set_angle", "center"])
+        self.sample(-10)
+        self.assertAlmostEqual(self.call("status")["angle_deg"], -10)
+        self.assertIn("error", self.call("center"))
+        for value in (True, None, "2", math.inf, math.nan, -31, 31):
+            self.assertIn("error", self.call("set_angle", angle_deg=value, confirm=True))
+        for value in (False, 0, math.nan, 11):
+            self.assertIn("error", self.call("center", duration_s=value, confirm=True))
+        self.card.enabled = False
+        self.assertIn("error", self.call("center", confirm=True))
+        self.card.enabled = True
+        self.state._set("motion_state", {"current_motion_task": "walk"})
+        self.assertIn("error", self.call("center", confirm=True))
+        self.state._set("joints", {"joints": []})
+        self.assertIsNone(self.call("status")["angle_deg"])
+        self.assertEqual(self.plan._publisher.messages, [])
+
+    def test_only_j12_and_fresh_stable_actual_angle_complete(self):
+        self.sample(-20)
+        result = self.begin(20)
+        sent, = self.plan._publisher.messages
+        self.assertEqual(sent.joint_indices, [12])
+        self.assertAlmostEqual(sent.target_positions[0], math.radians(20))
+        self.assertEqual(sent.execution_time, 4)
+        rid = result["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.0))
+        self.sample(20)
+        self.assertFalse(self.done.wait(0.07))
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.9998))
+        self.sample(15)
+        self.assertFalse(self.done.wait(0.07))
+        self.sample(20)
+        self.assertFalse(self.done.wait(0.07))  # one sample read repeatedly
+        self.settle(20)
+        ident, status, report, tool = self.reports[0]
+        self.assertEqual((ident, status, tool), (result["action_id"], "completed", "waist"))
+        self.assertAlmostEqual(report["angle_deg"], 20)
+        self.done.clear()
+        centered = self.call("center", confirm=True)
+        self.card.response_sent(centered["action_id"], True)
+        self.assertEqual(self.plan._publisher.messages[-1].target_positions, [0.0])
+        self.assertNotEqual(centered["action_id"], ident)
+        self.plan._on_state(Feedback(centered["request_id"], Feedback.IDLE, 1.0))
+        self.settle(0)
+
+    def test_direct_plan_pending_and_reverse_exclusion(self):
+        direct = self.plan.dispatch("plan", {"joint_indices": [12], "target_positions": [0.1]})
+        self.assertIn("error", self.call("center", confirm=True))
+        self.plan._on_state(Feedback(direct["request_id"], Feedback.IDLE, 1))
+        move = self.begin()
+        self.assertIn("error", self.plan.dispatch("arm_pose", {"side": "left", "target_positions": [0.] * 5}))
+        self.assertIn("error", self.plan.acquire_head("gesture"))
+        self.assertIn("error", self.call("center", confirm=True))
+        self.plan._on_state(Feedback(move["request_id"], Feedback.EXECUTING, 0.25))
+        self.assertEqual(self.call("stop")["state"], "stopping")
+        cancel = self.plan._publisher.messages[-1]
+        self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, move["request_id"]))
+        self.assertEqual(self.plan.head_status()["owner"], "waist")
+        self.assertFalse(self.done.is_set())
+        self.plan._on_state(Feedback(move["request_id"], Feedback.IDLE, 0.3))
+        self.settle(3)
+        self.assertEqual(self.reports[0][1], "cancelled")
+
+    def test_unconfirmed_stop_keeps_lease_and_late_idle_does_not_report_twice(self):
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.1))
+        self.card.group.interrupt()
+        self.assertTrue(self.done.wait(1))
+        self.assertEqual(self.reports[0][1], "error")
+        self.assertIn("waist", self.card.group.blocking_outputs())
+        self.assertIn("error", self.call("center", confirm=True))
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.2))
+        self.settle(2)
+        self.assertEqual(len(self.reports), 1)
+
+    def test_failed_response_stops_plan_and_prevents_false_completion(self):
+        result = self.begin(reply=False)
+        self.card.response_sent(result["action_id"], False)
+        self.plan._on_state(Feedback(result["request_id"], Feedback.IDLE, 1))
+        self.settle(10)
+        self.assertEqual(self.reports[0][1], "error")
+
+    def test_stop_during_stream_release_invalidates_admission(self):
+        self.card.pause_streams = lambda *_: self.card.halt()
+        self.assertIn("cancelled", self.call("center", confirm=True)["error"])
+        self.assertIsNone(self.plan.head_status()["owner"])
+        self.assertEqual(self.plan._publisher.messages, [])
+
+    def test_repeated_source_stamp_cannot_prove_settling(self):
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
+        msg = types.SimpleNamespace(
+            position=[0.] * 25, velocity=[0.] * 25, torque=[0.] * 25,
+            header=types.SimpleNamespace(stamp=types.SimpleNamespace(sec=1, nanosec=1)))
+        msg.position[12] = math.radians(10)
+        for _ in range(10):
+            self.state._on_joints(msg)
+            self.assertFalse(self.done.wait(0.01))
+        self.settle(10)
+
+    def test_cancel_transport_failure_is_retryable_without_replaying_target(self):
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.1))
+        with patch.object(self.plan._publisher, "publish", side_effect=RuntimeError("offline")):
+            self.assertIn("offline", self.call("stop")["error"])
+        self.call("stop")
+        self.call("stop")
+        self.assertEqual(len(self.plan._publisher.messages), 2)
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.1))
+        self.settle(1)
+        self.assertEqual(self.reports[0][1], "error")
+
+    def test_safety_idle_cancels_owned_request(self):
+        safety = next(p for p in self.bundle._plugins if isinstance(p, self.device.SafetyControlPlugin))
+        safety.start()
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.1))
+        safety.dispatch("idle", {})
+        cancel = self.plan._publisher.messages[-1]
+        self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, rid))
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.1))
+        self.settle(1)
+
+    def test_lost_mode_cancels_and_waits_for_reply_before_acp(self):
+        result = self.begin(reply=False)
+        rid = result["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.2))
+        self.state._set("motion_state", {"current_motion_task": "passive"})
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.2))
+        for _ in range(10):
+            self.sample(1)
+            self.assertFalse(self.done.wait(0.01))
+        self.assertEqual(self.call("status")["state"], "stopping")
+        self.card.response_sent(result["action_id"], True)
+        self.settle(1)
+        self.assertEqual(self.reports[0][1], "error")
+
+    def test_publication_in_progress_cannot_be_overtaken(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def publish(_message):
+            entered.set()
+            release.wait(2)
+
+        with patch.object(self.plan._publisher, "publish", publish):
+            thread = threading.Thread(target=self.plan.dispatch, args=(
+                "plan", {"joint_indices": [12], "target_positions": [0.1]}))
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                self.assertIn("publishing", self.call("center", confirm=True)["error"])
+            finally:
+                release.set()
+                thread.join(1)
+        self.assertFalse(thread.is_alive())
+
+    def test_publication_failure_releases_reservation(self):
+        with patch.object(self.plan._publisher, "publish", side_effect=RuntimeError("offline")):
+            with self.assertRaisesRegex(RuntimeError, "offline"):
+                self.call("center", confirm=True)
+        self.assertIsNone(self.plan.head_status()["owner"])
+        self.assertFalse(self.card.motion_active())
+        self.assertFalse(self.reports)

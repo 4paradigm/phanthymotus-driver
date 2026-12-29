@@ -38,6 +38,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `safe_motion_mode` | actuator | 仅提供 stand/sit/lie 三种安全姿态；非站立姿态互切时自动经过 stand，返回完整语义转换路径 |
 | `gait` | actuator | 基于 Native SDK motion state 的步态选择；自动适配 `rl_basic`/`walk` 版本差异 |
 | `dance` | actuator | 舞蹈列表、播放、停止和状态；官方基线为 `dance.mnn` + `dance.npz` |
+| `waist` | actuator | J12 实测腰角、绝对偏航、回正、停止及 ACP 到位反馈，默认只读 |
 | `joint_plan` | actuator | 索引/名称关节轨迹、头部/单臂姿态、当前位置保持、取消、复位和预置动作 |
 | `motion_recorder` | actuator | 按指定采样率录制关节轨迹，手动/定时停止均自动落盘，并支持管理与回放 |
 | `teleop_control` | actuator | 接收 PICO 双手输入，预览双臂姿态或在满足条件时控制 J13–J22 |
@@ -106,6 +107,32 @@ Gesture/Head 的 planner cancel 无论发布
 成功还是重试，都会保留 request-id 门禁直到 planner 反馈 `IDLE`；发布失败
 可再次调用 `stop_gesture` 重试。interrupt/stop 路径不会因
 `reset_after=true` 启动一个未纳入 ACP 的新复位动作。
+
+**腰部偏航（waist）**
+
+用于原地转向侧面观众，完成讲解后显式回正。依赖 `state` 和 `joint_plan`。
+默认 `plugins.waist.motion_enabled: false`，可查角度。由现场操作者核对机型、零位、
+正方向、限位、控制权和中止手段后，在 Driver 配置中启用运动并重启。画布参数无法开启此开关。
+
+| action | 输入与结果 |
+|---|---|
+| `status` | `angle_deg` 为最新 J12 角度，缺失或过期返回 null。另见 `age_s`、`motion`、`blocked` 和 `last_result` |
+| `set_angle` | `angle_deg` 以直立零位为基准，正向沿 J12 正轴。目标 ±30° 以内，需布尔值 `confirm=true` |
+| `center` | 同样需 `confirm=true`，仅将 J12 转到 0° |
+| `stop` | 按本卡 request_id 取消，无自动回正。stopping 表示仍在等待停稳，失败可重试 |
+
+两个动作均可给 `duration_s`（0.5–10 秒，默认 1.5）。按当前角度到目标的全程将
+平均速度限制在 10°/s 以内，实际规划时长随受理结果返回。峰值取决于原生规划器。
+启动要求 `lower_body_balance`、腿部各关节速度绝对值 ≤0.2 rad/s、腰部静止，
+执行中检查姿态（倾角 ≤8°）、电源、电机和反馈时效。先结束遥操、步行、回放和其他规划，
+有效指令会暂停头部跟随。现场还须排除独立于本 Driver 的控制源。
+
+受理返回 `action_id` 和 `request_id`。收到同号 IDLE 及执行或充分进度证据后，
+需连续 0.25 秒获得新鲜腰角（年龄 ≤0.2 秒、误差 ≤1°、速度绝对值 ≤0.03 rad/s）
+才通过 ACP 报 completed。取消可在中间角度停稳。停止 3 秒仍未确认时上报 error，
+继续阻止冲突动作，确认后解除占用。反馈丢失时按现场预案中止并核实实际状态。
+动作结果和回调发送情况见 `last_result`，实时监看使用 `joints`、`joint_plan_state`。
+本卡只发单次规划。上述阈值均为待实测的工程估计，需验证实际方向、速度、停稳误差和到位后姿态保持。
 
 `head_servo` 接收 `motus.control/1` `twist`（`control/head_velocity`，6-DOF）头部角速度流。
 `start` 默认订阅 `/actucore/navi/head_cmd`，即 ActuCore `navi` 的 port 2（头部端口，

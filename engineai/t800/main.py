@@ -140,7 +140,7 @@ class DualDomainROS2:
 
 class T800DeviceBundle:
     _MOTION_OUTPUT_TOOLS = frozenset({
-        "loco", "safe_motion_mode", "dance", "joint_plan", "gesture",
+        "loco", "safe_motion_mode", "dance", "joint_plan", "gesture", "waist",
         "joint_override", "joint_bridge", "virtual_gamepad", "gait",
         "motion_recorder", "head", "head_servo", "speaker", "teleop_control",
     })
@@ -267,6 +267,16 @@ class T800DeviceBundle:
             instances["dance"] = instance
             self._plugins.append(instance)
 
+        waist_config = plugins.get("waist", {})
+        if waist_config.get("enabled") and state in self._plugins and "joint_plan" in instances:
+            from waist import WaistPlugin
+
+            self.waist = WaistPlugin(state, instances["joint_plan"], motion_interrupt_group,
+                                     waist_config, self._pause_streams_for)
+            instances["waist"] = self.waist
+            motion_interrupt_group.register("waist", self.waist.halt, self.waist.motion_active)
+            self._plugins.append(self.waist)
+
         if plugins.get("gesture", {}).get("enabled", True) and "joint_plan" in instances:
             instance = GesturePlugin(instances["joint_plan"])
             instance.set_interrupt_group(motion_interrupt_group)
@@ -377,7 +387,7 @@ class T800DeviceBundle:
                     instances[key]
                     for key in (
                         "locomotion", "joint_override", "joint_bridge",
-                        "virtual_gamepad", "gesture", "motion_recorder", "head",
+                        "virtual_gamepad", "gesture", "motion_recorder", "head", "waist",
                         "head_servo", "speaker", "teleop_control",
                     )
                     if key in instances
@@ -394,6 +404,9 @@ class T800DeviceBundle:
         self._active_plugins = []
         self._startup_errors = {}
         for plugin in self._plugins:
+            if plugin is getattr(self, "waist", None) and not plugin.dependencies_ready(self._active_plugins):
+                self._startup_errors["WaistPlugin"] = "state or joint_plan failed to start"
+                continue
             try:
                 plugin.start()
                 print(f"[bundle] {type(plugin).__name__} started", flush=True)
@@ -532,7 +545,8 @@ class T800DeviceBundle:
                             return {"state": "error", "code": "motion_cancelled",
                                     "error": "motion request cancelled", "tool": tool_name, "action": action}
                         # 取得准入资格后先释放跟随覆盖，再检查其他输出是否仍占用。
-                        if exclusive:
+                        # Waist validates the request and reserves the planner before pausing a stream.
+                        if exclusive and tool_name != "waist":
                             self._pause_streams_for(tool_name, action)
                         # Plugins with an admission policy check their own blockers under the gate.
                         if exclusive and not policy:
@@ -727,19 +741,21 @@ def make_handler():
             with sse_sessions_lock:
                 sse_client = sse_sessions.get(session_id)
 
-            def response(payload: dict) -> None:
+            def response(payload: dict) -> bool:
                 if sse_client is None:
                     self._send_json(200, payload)
-                    return
+                    return True
                 self.send_response(202)
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 if not sse_client._send_sse("message", json.dumps(payload, ensure_ascii=False)):
                     with sse_sessions_lock:
                         sse_sessions.pop(session_id, None)
+                    return False
+                return True
 
             def ok(result):
-                response({"jsonrpc": "2.0", "id": request_id, "result": result})
+                return response({"jsonrpc": "2.0", "id": request_id, "result": result})
 
             def error(code, message):
                 response({"jsonrpc": "2.0", "id": request_id,
@@ -759,7 +775,12 @@ def make_handler():
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
-                        ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]})
+                        written = False
+                        try:
+                            written = ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]})
+                        finally:
+                            if name == "waist" and result.get("state") == "accepted":
+                                _bundle.waist.response_sent(result["action_id"], written)
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:
