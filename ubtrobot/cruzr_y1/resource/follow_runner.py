@@ -24,19 +24,25 @@ import time
 from dataclasses import replace
 
 import armlink as a
-from arm_follow import ArmFollower, Settings, PUSH_NM, GAIN_UP, GAIN_DOWN, MAX_SPEED
+from arm_follow import ArmFollower, Settings, PUSH_NM, GAIN_UP, GAIN_DOWN, MAX_SPEED, FOLLOW_JOINTS
 from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 from wrist_coupling import wrist_coupling_ok
 
 # The joints that follow the hand; the wrist joints were tried on 2026-12-29.
 FREE = (0, 1, 2, 3, 4, 5, 6)
-# The range around the start pose the measured trials allowed. Kept until the
-# follower has been tried further on this robot.
-RANGE_DEG = 15.0
 CYCLE_S = 0.02
 STATUS_S = 0.5
 HEARTBEAT_TIMEOUT_S = 1.5
 ARMLINK_CYLINDER = '/dev/shm/shm_buffer_mc_lifter_joint_states'
+
+
+def free_joints(joint):
+    """The joint indices this session follows: all seven, or one by name."""
+    if joint == 'all':
+        return tuple(range(7))
+    if joint not in FOLLOW_JOINTS:
+        raise ValueError('unknown joint: ' + str(joint))
+    return (FOLLOW_JOINTS.index(joint),)
 
 
 class Observer(threading.Thread):
@@ -172,10 +178,12 @@ def main_both(folder, seconds):
         settings = replace(Settings(), push_nm=only(PUSH_NM, math.inf), gain_up=only(GAIN_UP, 0.),
                            gain_down=only(GAIN_DOWN, 0.), max_speed=only(MAX_SPEED, 0.), limit_margin=0.)
         followers, writers = {}, {}
+        edges = {}
         for side in sides:
             edge = [tuple(map(math.degrees, limits[n])) for n in arm_joints[side]]
+            edges[side] = edge
             followers[side] = ArmFollower(
-                [(max(x - RANGE_DEG, min(x, edge[i][0] + 3)), min(x + RANGE_DEG, max(x, edge[i][1] - 3)))
+                [(min(x, edge[i][0] + 3), max(x, edge[i][1] - 3))
                  if i in FREE else (x, x) for i, x in enumerate(starts[side])],
                 allowed_for(side), settings)
             writers[side] = a.Writer(os.path.join(folder, 'arm_link.so'), a.SHM % (side, 'command'))
@@ -206,7 +214,7 @@ def main_both(folder, seconds):
                     reason = 'state_stale'
                     break
                 q = list(map(math.degrees, state['q']))
-                if max(abs(q[i] - starts[side][i]) for i in FREE) > RANGE_DEG + 1:
+                if any(q[i] < edges[side][i][0] - 1 or q[i] > edges[side][i][1] + 1 for i in FREE):
                     reason = 'out_of_range'
                     break
                 live[side] = (state, q)
@@ -232,7 +240,7 @@ def main_both(folder, seconds):
                     continue
                 ready_sent = True
                 last_card[0] = time.monotonic()
-                emit('ready', arm='both', arms=list(sides), range_deg=RANGE_DEG)
+                emit('ready', arm='both', arms=list(sides), range_deg='joint_limits')
             goals = {side: followers[side].target for side in sides}
             if previous != goals:
                 if not both_clear(goals):
@@ -282,10 +290,16 @@ def main():
     folder = sys.argv[1]
     seconds = float(sys.argv[2])
     side = sys.argv[3]
+    joint = sys.argv[4] if len(sys.argv) > 4 else 'all'
+    if joint != 'all' and joint not in FOLLOW_JOINTS:
+        raise SystemExit('unknown joint: ' + joint)
     if side == 'both':
+        if joint != 'all':
+            raise SystemExit('joint_selection_requires_one_arm')
         return main_both(folder, seconds)
     if side not in ('left', 'right'):
         raise SystemExit('unknown side: ' + side)
+    free = free_joints(joint)
     other_side = 'right' if side == 'left' else 'left'
     arm_joints = LEFT_ARM_JOINTS if side == 'left' else RIGHT_ARM_JOINTS
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -336,20 +350,20 @@ def main():
         if o.latest is None:
             raise RuntimeError('observer_not_available:' + (o.error or 'timeout'))
 
-        only = lambda v, other: tuple(x if i in FREE else other for i, x in enumerate(v))
+        only = lambda v, other: tuple(x if i in free else other for i, x in enumerate(v))
         settings = replace(Settings(), push_nm=only(PUSH_NM, math.inf), gain_up=only(GAIN_UP, 0.),
                            gain_down=only(GAIN_DOWN, 0.), max_speed=only(MAX_SPEED, 0.), limit_margin=0.)
         edge = [tuple(map(math.degrees, limits[n])) for n in names]
         follower = ArmFollower(
-            [(max(x - RANGE_DEG, min(x, edge[i][0] + 3)), min(x + RANGE_DEG, max(x, edge[i][1] - 3)))
-             if i in FREE else (x, x) for i, x in enumerate(start)], allowed, settings)
+            [(min(x, edge[i][0] + 3), max(x, edge[i][1] - 3))
+             if i in free else (x, x) for i, x in enumerate(start)], allowed, settings)
         writer = a.Writer(os.path.join(folder, 'arm_link.so'), a.SHM % (side, 'command'))
 
         end = time.monotonic() + seconds
         due = time.monotonic()
         n = skipped = slow = 0
         ages = []
-        others = [i for i in range(7) if i not in FREE]
+        others = [i for i in range(7) if i not in free]
         last_status = 0.0
         ready_sent = False
         reason = 'time_up'
@@ -368,7 +382,7 @@ def main():
             if time.time() - s['stamp'] > .05:
                 reason = 'state_stale'
                 break
-            if max(abs(q[i] - start[i]) for i in FREE) > RANGE_DEG + 1:
+            if any(q[i] < edge[i][0] - 1 or q[i] > edge[i][1] + 1 for i in free):
                 reason = 'out_of_range'
                 break
             if n % 10 == 0:
@@ -385,7 +399,7 @@ def main():
                 reason = follower.fault
                 break
             if out:
-                send = [math.radians(out[i]) if i in FREE else c0['q'][i] for i in range(7)]
+                send = [math.radians(out[i]) if i in free else c0['q'][i] for i in range(7)]
                 rc = writer.write(send)
                 if rc < 0:
                     reason = 'write_refused_%d' % rc
@@ -395,11 +409,12 @@ def main():
                 if not ready_sent:
                     ready_sent = True
                     last_card[0] = time.monotonic()
-                    emit('ready', arm=side, range_deg=RANGE_DEG)
+                    emit('ready', arm=side, joint=joint, range_deg='joint_limits')
                 if time.monotonic() - last_status >= STATUS_S:
                     last_status = time.monotonic()
-                    emit('follow', push=[round(follower.push[i], 1) for i in FREE],
-                         target=[round(out[i] - start[i], 2) for i in FREE],
+                    emit('follow', joint=joint,
+                         push=[round(follower.push[i], 1) for i in range(7)],
+                         target=[round(out[i] - start[i], 2) for i in range(7)],
                          blocked=blocked[0] if follower.blocked else '', waiting=follower.waiting,
                          hard=follower.overpushed)
             due += CYCLE_S
@@ -409,7 +424,7 @@ def main():
         time.sleep(.2)
         q = list(map(math.degrees, a.state(a.SHM % (side, 'states'))['q']))
         ages.sort()
-        emit('ended', reason=reason, cycles=n, skipped=skipped,
+        emit('ended', reason=reason, joint=joint, cycles=n, skipped=skipped,
              prediction_age_s=[round(ages[len(ages) // 2], 2), round(ages[-1], 2)] if ages else None,
              moved=[round(x - y, 2) for x, y in zip(q, start)], late_cycles=slow,
              held_joints_moved=round(max((abs(q[i] - start[i]) for i in others), default=0.0), 4),

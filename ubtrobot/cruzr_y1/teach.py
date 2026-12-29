@@ -44,6 +44,7 @@ import board_home
 import board_login
 import board_play
 from arm_home import HOME_DEGREES
+from arm_follow import FOLLOW_JOINTS
 from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 from device import _motion_schema, _require_confirmation, _acp_notify
 from common.vendor_runtime import action_schema, tool
@@ -558,8 +559,8 @@ class TeachCard:
             'motor_diagnostics': ([], '只读查看双臂14个电机的原始状态，不能据此判断急停或牵引状态。'),
             'inspect_trajectory': (['name', 'speed'], '只读检查轨迹文件和模型限位，估算速度与加速度；不代表可以运动。'),
             'list_trajectories': ([], '列出已录制的轨迹：名称、录制时间、时长、点数和是否完整。'),
-            'start_trajectory': (['name', 'side', 'mode'],
-                                 '让手臂进入牵引状态并开始录制关节角度。由操作者牵引手臂完成动作，再执行 stop_trajectory。mode=follow 时手臂留在位置控制下、目标随手推动，可跟随单臂或双臂。会改变手臂的状态。'),
+            'start_trajectory': (['name', 'side', 'mode', 'joint'],
+                                 '让手臂进入牵引状态并开始录制关节角度。由操作者牵引手臂完成动作，再执行 stop_trajectory。mode=follow 时手臂留在位置控制下；joint 可只放开一个关节用于定位抖动，默认 all。会改变手臂的状态。'),
             'stop_trajectory': ([], '请求结束录制；使用 info 确认退出结果。'),
             'play': (['name', 'speed'], '检查轨迹，并在板端位置控制下按倍率回放；需要安全检查和确认。'),
             'home': ([], '通过板端位置控制把双臂移回 Arms down 姿态；已在位的手臂跳过，未在位置控制的远处手臂会被拒绝。不是硬件归零。会改变手臂状态。'),
@@ -576,6 +577,8 @@ class TeachCard:
                       'description': '哪条手臂进入牵引：left 左臂，right 右臂，both 双臂。'},
              'mode': {'type': 'string', 'enum': ['lead_through', 'follow'], 'default': 'follow',
                       'description': 'follow（默认）: 位置控制下随手推动，支持单臂或双臂；lead_through: 原厂牵引任务。'},
+             'joint': {'type': 'string', 'enum': ['all'] + list(FOLLOW_JOINTS), 'default': 'all',
+                       'description': 'follow 模式下可只放开这一个关节（肩 pitch/roll/yaw、肘 roll/yaw、腕 roll/pitch）；all 为整条手臂。仅单臂、follow 可用。'},
              'speed': {'type': 'string', 'enum': list(SPEEDS), 'default': '1x',
                        'description': '采样点之间的等待倍率，不限制机械臂速度。'}})
         _motion_schema(schema, self.MOTION_ACTIONS)
@@ -739,15 +742,22 @@ class TeachCard:
         name = self.store.check_name(args.get('name'))
         self.store.check_new(name)
         mode = args.get('mode', 'follow')
+        joint = args.get('joint', 'all')
+        if joint not in ('all',) + FOLLOW_JOINTS:
+            raise TeachError('joint must be all or one of: ' + ', '.join(FOLLOW_JOINTS))
         arms = _arms_of(args.get('side', 'left'))
         if self.collision_model is None:
             raise TeachError('arm_model_unavailable:' + str(self.arm_model_error))
         if mode not in ('lead_through', 'follow'):
             raise TeachError('mode must be lead_through or follow')
+        if joint != 'all' and mode != 'follow':
+            raise TeachError('joint_selection_requires_follow_mode')
+        if joint != 'all' and len(arms) != 1:
+            raise TeachError('joint_selection_requires_one_arm')
         self._subscribe_joints()
         self.robot.arm_angles(arms)
         if mode == 'follow':
-            return self._begin_following(name, arms)
+            return self._begin_following(name, arms, joint)
         for arm in arms:
             # For each arm anew: starting the one before may have taken half a minute.
             self.robot.check_safety()
@@ -781,7 +791,7 @@ class TeachCard:
             raise
         return {'result': 'recording', 'name': name, 'arms': list(arms), 'basis': 'workflow_succeeded'}
 
-    def _begin_following(self, name, arms):
+    def _begin_following(self, name, arms, joint='all'):
         """Let a hand lead one or both arms under position control, and record their angles.
 
         The session runs on the motion board, which alone holds the arm's
@@ -801,7 +811,7 @@ class TeachCard:
             follower = self.follower_factory(self.urdf)
             with self.lock:
                 self.following = follower
-            follower.start(self.max_recording_s, side)
+            follower.start(self.max_recording_s, side, joint)
             deadline = time.monotonic() + FOLLOW_READY_S
             ready = None
             while time.monotonic() < deadline:
@@ -847,7 +857,7 @@ class TeachCard:
             recorder.request_stop('monitor_failed_to_start')
             raise
         return {'result': 'recording', 'name': name, 'arms': list(arms), 'basis': 'position_following',
-                'mode': 'follow'}
+                'mode': 'follow', 'joint': joint}
 
     def _watch_follow(self, follower, abort):
         """Watch the board session; an end the card did not ask for aborts the recording."""

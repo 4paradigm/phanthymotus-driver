@@ -31,16 +31,20 @@ from dataclasses import dataclass
 # followed the hand, and with the wrist rolled 0.5 deg a static residual of up
 # to 0.4 Nm was seen, so their threshold stays at 0.5.
 PUSH_NM = (1.2, 1.2, 0.5, 0.8, 0.4, 0.5, 0.5)
+# Joint names in the order used by the follower's per-joint settings, so a
+# single-joint follow can name the one it opens.
+FOLLOW_JOINTS = ('shoulder_pitch', 'shoulder_roll', 'shoulder_yaw',
+                 'elbow_roll', 'elbow_yaw', 'wrist_roll', 'wrist_pitch')
 # deg/s for each Nm beyond the threshold, towards positive and negative angles. Tuned after
 # an operator tried each joint alone at 6 deg/s on 2026-12-28: raising the arm outwards
 # (shoulder roll, negative) took twice the push of lowering it, and the two twisting joints,
 # where the hand has little leverage, felt heavy at 6 Nm and sat at top speed 9 tenths of the time.
 # The wrist joints also felt heavy at gain 2 on 2026-12-29.
-GAIN_UP = (2.5, 2.5, 4.0, 3.0, 4.0, 4.0, 4.0)
-GAIN_DOWN = (2.5, 3.5, 4.0, 3.0, 4.0, 4.0, 4.0)
+GAIN_UP = (2.5, 2.5, 4.0, 3.0, 4.0, 8.0, 8.0)
+GAIN_DOWN = (2.5, 3.5, 4.0, 3.0, 4.0, 8.0, 8.0)
 # deg/s. In simulation the twisting joints swing by 1 to 4 deg in a firm grip at gain 6, or at 4 with 15 deg/s.
 # The wrist joints were tried at 6 deg/s on 2026-12-29.
-MAX_SPEED = (10.0, 10.0, 10.0, 10.0, 10.0, 6.0, 6.0)
+MAX_SPEED = (10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 8.0)
 
 
 @dataclass(frozen=True)
@@ -62,7 +66,10 @@ class Settings:
     max_gap_s: float = 0.1        # between joint readings
     # The observer answers every 0.1 s but now and then stalls for over a second. Its last answer
     # still serves while the arm has hardly moved since.
-    max_moved_since_prediction: float = 3.0   # deg
+    # The shoulder pitch needs a little more slack before a late torque
+    # prediction holds it: a hard push there can cover 3 deg before the next
+    # observer answer and was felt as a stall. The other joints keep 3 deg.
+    max_moved_since_prediction: tuple = (5.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0)
     max_prediction_age_s: float = 2.0
     # A firm grip turns the loop into a swing: on the robot the shoulder and elbow shook at 4 Hz
     # while the forearm was being twisted. Each time a push reverses soon after it last did, that
@@ -126,7 +133,8 @@ class ArmFollower:
         self.overpushed = hardest > (s.resume_push_nm if self.overpushed else s.hold_push_nm)
         if predicted_stamp != self.predicted_at:
             self.predicted_at, self.angles_then = predicted_stamp, list(angles)
-        self.waiting = max(abs(a - b) for a, b in zip(angles, self.angles_then)) > s.max_moved_since_prediction
+        self.waiting = any(abs(a - b) > limit for a, b, limit in zip(
+            angles, self.angles_then, s.max_moved_since_prediction))
         if self.waiting or self.overpushed:
             self.speed = [0.0] * self.count
             return list(self.target)

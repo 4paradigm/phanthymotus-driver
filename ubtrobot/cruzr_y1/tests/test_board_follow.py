@@ -101,6 +101,11 @@ class PayloadTests(unittest.TestCase):
                 script = base64.b64decode(command[len('sh -c "$(echo '):-len(' | base64 -d)"')]).decode()
                 self.assertIn('follow_runner.py "$T" 30 ' + side, script)
 
+    def test_the_remote_script_can_name_one_joint(self):
+        command = board_follow._remote(board_follow._payload(URDF), 30, 'left', 'elbow_yaw')
+        script = base64.b64decode(command[len('sh -c "$(echo '):-len(' | base64 -d)"')]).decode()
+        self.assertIn('follow_runner.py "$T" 30 left elbow_yaw', script)
+
 
 class SessionTests(unittest.TestCase):
     def start(self, events, side='left', **kw):
@@ -180,6 +185,14 @@ class SessionTests(unittest.TestCase):
         self.assertEqual('payload_too_large', caught.exception.reason)
         self.assertIsNone(follow.process)
 
+    def test_an_unknown_joint_is_refused_before_the_board_is_asked(self):
+        follow = board_follow.BoardFollow(URDF)
+        with patch.object(board_login, 'ssh_command') as ssh:
+            with self.assertRaises(board_follow.BoardFollowError) as caught:
+                follow.start(60, 'left', 'not_a_joint')
+        self.assertEqual('invalid_joint', caught.exception.reason)
+        ssh.assert_not_called()
+
 
 class CommandReaderTests(unittest.TestCase):
     @classmethod
@@ -212,6 +225,12 @@ class CommandReaderTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertTrue(stop.is_set())
         self.assertEqual(0.0, last[0])
+
+    def test_one_joint_can_be_selected_by_name(self):
+        self.assertEqual((4,), self.runner.free_joints('elbow_yaw'))
+        self.assertEqual((0, 1, 2, 3, 4, 5, 6), self.runner.free_joints('all'))
+        with self.assertRaisesRegex(ValueError, 'unknown joint'):
+            self.runner.free_joints('elbow_sideways')
 
 
 class PlaybackBoardTests(unittest.TestCase):

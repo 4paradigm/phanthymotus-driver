@@ -1278,10 +1278,12 @@ class FakeFollow:
         self.ready = ready
         self.ended = None
         self.side = None
+        self.joint = None
 
-    def start(self, seconds, side='left'):
+    def start(self, seconds, side='left', joint='all'):
         self.started = seconds
         self.side = side
+        self.joint = joint
         if self.start_error is not None:
             raise self.start_error
         if self.ready:
@@ -1426,7 +1428,53 @@ class HandGuidingTests(unittest.TestCase):
         schema = CanvasCard(self.card).get_tool()['inputSchema']
         self.assertEqual(['lead_through', 'follow'], schema['properties']['mode']['enum'])
         self.assertEqual('follow', schema['properties']['mode']['default'])
+        self.assertEqual('all', schema['properties']['joint']['default'])
+        self.assertIn('elbow_yaw', schema['properties']['joint']['enum'])
+        self.assertIn('joint', schema['x-action-params']['start_trajectory']['params'])
         self.assertIn('mode', schema['x-action-params']['start_trajectory']['params'])
+
+    def test_one_joint_can_be_opened_for_following(self):
+        latest = self.start(joint='elbow_yaw')
+        self.assertEqual('completed', latest['status'], latest)
+        self.assertEqual('elbow_yaw', latest['result']['joint'])
+        self.assertEqual('elbow_yaw', self.follow.joint)
+        self.assertEqual({'left': 'following'}, self.card.dispatch('info', {})['held'])
+        stopped = self.card.dispatch('stop_trajectory', {})
+        self.assertEqual('idle', stopped['state'], stopped)
+        self.assertTrue(self.follow.stopped)
+
+    def test_joint_selection_requires_a_single_arm(self):
+        reply = self.card.dispatch('start_trajectory', {
+            'name': 'drag', 'side': 'both', 'mode': 'follow', 'joint': 'elbow_yaw',
+            'confirm_motion': True})
+        deadline = time.time() + 5
+        while self.card.active is not None and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual('error', self.card.latest['status'])
+        self.assertEqual('joint_selection_requires_one_arm', self.card.latest['result']['error'])
+        self.assertIsNone(self.follow)
+
+    def test_joint_selection_requires_follow_mode(self):
+        reply = self.card.dispatch('start_trajectory', {
+            'name': 'drag', 'side': 'left', 'mode': 'lead_through', 'joint': 'elbow_yaw',
+            'confirm_motion': True})
+        deadline = time.time() + 5
+        while self.card.active is not None and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual('error', self.card.latest['status'])
+        self.assertEqual('joint_selection_requires_follow_mode', self.card.latest['result']['error'])
+        self.assertIsNone(self.follow)
+
+    def test_an_unknown_joint_is_refused(self):
+        reply = self.card.dispatch('start_trajectory', {
+            'name': 'drag', 'side': 'left', 'mode': 'follow', 'joint': 'elbow_sideways',
+            'confirm_motion': True})
+        deadline = time.time() + 5
+        while self.card.active is not None and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual('error', self.card.latest['status'])
+        self.assertTrue(self.card.latest['result']['error'].startswith('joint must be all'))
+        self.assertIsNone(self.follow)
 
     def test_hand_guiding_runs_on_the_board_and_keeps_the_arm_until_it_ends(self):
         latest = self.start()
