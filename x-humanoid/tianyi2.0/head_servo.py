@@ -24,6 +24,7 @@ import time
 
 from common.control import ControlSink, parse_descriptor
 from device import _RATED_MOTOR_CURRENT_A
+from servo_ipc import next_stamp_ms, validated_input_topic, velocity_stream_problem
 
 HEAD_CMD_TOPIC = "/head/cmd_pos"
 HEAD_STATUS_TOPIC = "/head/status"
@@ -139,6 +140,14 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
+def _validated_input_topic(args: dict) -> str:
+    return validated_input_topic(args, resource="head")
+
+
+def _head_stream_problem(payload, descriptor) -> str | None:
+    return velocity_stream_problem(payload, descriptor, resource="head")
+
+
 class HeadServoPlugin:
     """Continuous head pitch/yaw angular-velocity servo for Tianyi 2.0."""
 
@@ -184,6 +193,7 @@ class HeadServoPlugin:
         self._paused = False
         self._holding_state = ""
         self._watchdog_hold_published = False
+        self._waiting_for_command = False
         self._events: list[dict] = []
         self._input_topic = ""
         self._sink = None
@@ -419,14 +429,21 @@ class HeadServoPlugin:
             if self._running and not self._paused and not was_dry_run and new_dry_run:
                 self._hold(source="config")
             self._commit_config(validated)
-            if was_dry_run and not self._dry_run:
+            if was_dry_run != self._dry_run:
                 self._target_rad = None
                 self._last_apply_at = None
-                self._moving_cmd = False
+                self._last_command = [0.0] * 6
                 self._watchdog_hold_published = False
-                if self._sink is not None:
-                    self._sink = self._new_sink()
+                self._rearm()
         return self._info()
+
+    def _rearm(self):
+        if self._sink is not None:
+            self._sink.rearm(min_stamp_ms=next_stamp_ms(time.time()))
+            self._sink.rebase([0.0] * 6)
+            # Keep arbitration and sequence history. A dry or already braked
+            # command must not generate a new watchdog hold after resume.
+            self._waiting_for_command = not self._moving_cmd
 
     def _new_sink(self) -> ControlSink:
         sink = ControlSink(
@@ -438,28 +455,16 @@ class HeadServoPlugin:
             require_observation=True,
             max_ttl_ms=WATCHDOG_MS,
             future_tolerance_ms=50,
-            min_stamp_ms=int(time.time() * 1000),
+            min_stamp_ms=next_stamp_ms(time.time()),
         )
         sink.rebase([0.0] * 6)
         return sink
 
     def _start(self, args: dict) -> dict:
-        raw_topic = args.get("input_topic")
-        topic = raw_topic.strip() if isinstance(raw_topic, str) else ""
-        if not topic:
-            topics = args.get("input_topics")
-            if isinstance(topics, list) and topics and isinstance(topics[0], str):
-                topic = topics[0].strip()
-        if not topic:
-            return {
-                "state": "error",
-                "error": "input_topic is required; connect a control/head_velocity source",
-            }
-        if not topic.startswith("/"):
-            return {
-                "state": "error",
-                "error": "input_topic must be an absolute ROS topic",
-            }
+        try:
+            topic = _validated_input_topic(args)
+        except ValueError as exc:
+            return {"state": "error", "error": str(exc)}
 
         with self._lock:
             if self._running:
@@ -480,6 +485,7 @@ class HeadServoPlugin:
                 return {"state": "error", "error": f"head_servo ROS init failed: {exc}"}
             self._commit_config(validated)
             self._sink = self._new_sink()
+            self._waiting_for_command = False
             self._input_topic = topic
             self._running = True
             self._paused = False
@@ -551,6 +557,7 @@ class HeadServoPlugin:
             self._watchdog_hold_published = False
             if not was_paused:
                 self._hold(source="pause")
+                self._rearm()
                 self._announce("paused", "explicit pause")
         return self._info()
 
@@ -561,17 +568,15 @@ class HeadServoPlugin:
             conflict = self._conflict()
             if conflict:
                 return {"state": "error", "error": conflict}
-            was_paused = self._paused
+            if not self._paused:
+                return self._info()
             self._paused = False
             self._holding_state = ""
             self._watchdog_hold_published = False
             self._target_rad = None
-            self._moving_cmd = False
             self._last_apply_at = None
-            if was_paused and self._sink is not None:
-                self._sink = self._new_sink()
-            if was_paused:
-                self._announce("resumed_from_pause", "explicit resume")
+            self._rearm()
+            self._announce("resumed_from_pause", "explicit resume")
         return self._info()
 
     def _info(self) -> dict:
@@ -795,6 +800,12 @@ class HeadServoPlugin:
             if err:
                 self._handle_safety_block(err, sink=sink)
                 return
+            problem = _head_stream_problem(payload, self._descriptor)
+            if problem:
+                self._counts["rejected"] += 1
+                self._last_error = problem
+                self._last = {"verdict": "REJECTED", "reason": problem}
+                return
             outcome = sink.submit(payload)
             if outcome.applied:
                 if self._last is not None and self._last.get("verdict") in ("BLOCKED", "ERROR"):
@@ -816,7 +827,7 @@ class HeadServoPlugin:
     def _tick(self):
         with self._lock:
             sink = self._sink
-            if sink is None or not self._running or self._paused:
+            if sink is None or not self._running or self._paused or self._waiting_for_command:
                 return
             sink.tick()
 
@@ -857,6 +868,7 @@ class HeadServoPlugin:
             self._handle_safety_block(err)
             return
 
+        self._waiting_for_command = False
         self._last_command = [0.0, 0.0, 0.0, 0.0, wy, wz]
         target = self._integrate_target(wy, wz, now)
         self._watchdog_hold_published = False

@@ -81,7 +81,8 @@ def _twist_msg(wy, wz, seq=1, now_ms=None, vx=0.0):
         "obs_stamp_ms": ts,
         "ttl_ms": 200,
         "priority": 50,
-        "source": "mcp__actucore__navi",
+        # Navi._step_head (port 2). Remapped port 0 is tested separately.
+        "source": "mcp__actucore__navi_head",
         "mode": "twist",
         "dof": 6,
         "values": [vx, 0.0, 0.0, 0.0, wy, wz],
@@ -93,6 +94,12 @@ TEST_INPUT_TOPIC = "/actucore/navi/head_cmd"
 
 def _make_plugin(**cfg):
     return HS.HeadServoPlugin(cfg, "nvidia_desktop", ros2=types.SimpleNamespace())
+
+
+def _advance_wall(monkeypatch):
+    """Generate the next command strictly after a session transition."""
+    now = HS.time.time() + .01
+    monkeypatch.setattr(HS.time, "time", lambda: now)
 
 
 def test_descriptor_and_tool_contract():
@@ -152,6 +159,84 @@ def test_start_requires_input_topic_and_accepts_input_topics(monkeypatch):
     assert started["topic_in"] == [{"topic": TEST_INPUT_TOPIC, "format": "control/head_velocity"}]
     assert plugin.dispatch("stop", {})["state"] == "idle"
     assert plugin._info()["topic_in"] == [{"format": "control/head_velocity"}]
+
+
+@pytest.mark.parametrize("args", [
+    {"input_topic": "/actucore/navi/cmd"},
+    {"input_topics": ["/robot/navi/cmd"]},
+    {"input_topics": ["/actucore/navi/cmd", TEST_INPUT_TOPIC]},
+    {"input_topics": [TEST_INPUT_TOPIC, "/actucore/navi/cmd"]},
+    {"input_topic": TEST_INPUT_TOPIC, "input_topics": ["/actucore/navi/cmd"]},
+    {"input_topic": "/actucore/navi/cmd", "input_topics": [TEST_INPUT_TOPIC]},
+    {"input_topic": TEST_INPUT_TOPIC, "input_topics": []},
+    {"input_topic": None, "input_topics": [TEST_INPUT_TOPIC]},
+    {"input_topic": TEST_INPUT_TOPIC, "input_topics": TEST_INPUT_TOPIC},
+])
+def test_head_rejects_miswiring_before_subscription_or_worker_spawn(monkeypatch, args):
+    plugin = _make_plugin()
+    _, facade, spawned = _make_fake_process_facade(monkeypatch)
+    opened = []
+    monkeypatch.setattr(plugin, "_open_ros", opened.append)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    for card in (plugin, facade):
+        result = card.dispatch("start", dict(args, dry_run=False))
+        assert result["state"] == "error" and "input_topic" in result["error"]
+        assert card.dispatch("info", {})["dry_run"] and not card.reserves_head()
+    assert opened == spawned == []
+
+
+@pytest.mark.parametrize("extra", [
+    {"source": "mcp__actucore__navi"},
+    {"source": "mcp__actucore__navi", "format": "control/head_velocity"},
+    {"source": "mcp__actucore__navi", "resource": "head"},
+    {"source": "mcp__actucore__navi", "control_interface": {
+        "format": "control/head_velocity", "resource": "head"}},
+    {"source": "mcp__actucore__navi", "format": "control/head_velocity", "resource": "head",
+     "control_interface": {"groups": [{"resource": "head"}, {"resource": "base"}]}},
+    {"format": "control/velocity"},
+    {"format": "control/head_velocity", "control_interface": {"format": "control/velocity"}},
+    {"control_interface": {"groups": [{"format": "control/velocity"}]}},
+    {"control_interface": {"dof": 2}},
+    {"control_interface": {"mode": "joint_position"}},
+    {"control_interface": {"joint_names": ["wz", "wy"]}},
+    {"units": {"angular": "deg/s"}},
+    {"control_interface": {"units": {"time": "ms"}}},
+    {"groups": [{"frame": "base_link"}]},
+    {"groups": [{"frame": "head_link", "frame_id": "base_link"}]},
+    {"source": "mcp__actucore__navi", "control_interface": {"frame": "base_link"}},
+    {"source": "custom", "control_interface": {"groups": [{"resource": "base"}]}},
+    {"control_interface": {"groups": [{"resource": "head"}, {"resource": "base"}]}},
+    {"control_interface": {"frame": "base_link"}},
+    {"control_interface": {"frame": "head_link", "frame_id": "base_link"}},
+    {"frame": "head_link", "frame_id": "base_link"},
+    {"frame": "base_link", "control_interface": {"frame": "head_link"}},
+    {"resource": "base"},
+    {"control_interface": None},
+    {"control_interface": {"groups": [None]}},
+])
+def test_head_blocks_chassis_yaw_before_arbitration_or_motor_publish(monkeypatch, extra):
+    plugin = _make_plugin(dry_run=False)
+    plugin._cmd_pub, writes = _install_fake_bodyctrl(monkeypatch)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    topic = "/custom/velocity"
+    assert plugin.dispatch("start", {"input_topic": topic, "input_topics": [topic]})["state"] == "running"
+    _advance_wall(monkeypatch)
+    plugin._on_head_status(_status_msg())
+    plugin._on_power_status(_power_msg())
+    msg = _twist_msg(0.0, 0.2)
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(dict(msg, **extra))))
+    assert plugin._last["verdict"] == "REJECTED" and plugin._last["reason"]
+    assert plugin._counts["rejected"] == 1 and plugin._counts["accepted"] == 0
+    assert not writes and plugin._sink.stats()["holder"] is None
+
+    for seq, source in enumerate(("mcp__actucore__navi_head", "custom"), 1):
+        good = dict(msg, seq=seq, source=source)
+        if seq == 1:
+            good["control_interface"] = HS.build_descriptor()
+        plugin._on_message(types.SimpleNamespace(data=json.dumps(good)))
+        assert len(writes) == seq and writes[-1].cmds[2].pos > 0
+    plugin.stop()
 
 
 def test_control_sink_rejects_linear_vx_and_accepts_wy_wz():
@@ -430,9 +515,8 @@ def test_open_ros_registers_persistent_nodes_on_both_executors(monkeypatch):
     assert plugin._cmd_sub.topic == "/actucore/navi/head_cmd"
 
 
-def test_bidirectional_head_arbitration_blocks_start_resume_and_gestures(monkeypatch):
+def _load_bundle_module(monkeypatch):
     import importlib
-    import threading
 
     # Stub rclpy and logsafe so main.py can be imported without a ROS 2 runtime.
     rclpy_mod = types.ModuleType("rclpy")
@@ -452,8 +536,50 @@ def test_bidirectional_head_arbitration_blocks_start_resume_and_gestures(monkeyp
     fake_ext.DEFAULT_SENDER_PORT = 0
     fake_ext.probe_remote_host = lambda *_a, **_kw: {}
     monkeypatch.setitem(sys.modules, "ext_devices", fake_ext)
-    sys.modules.pop("main", None)
-    MAIN = importlib.import_module("main")
+    monkeypatch.delitem(sys.modules, "main", raising=False)
+    return importlib.import_module("main")
+
+
+@pytest.mark.parametrize("section,registered,warn", [
+    (None, False, True), ([], False, True),
+    ({"enabled": "false"}, False, True),
+    ({"enabled": 1}, False, True),
+    ({"enabled": True, "dry_run": "false"}, False, True),
+    ({"enabled": True, "max_wz": 0}, False, True),
+    ({"enabled": False}, False, False),
+    ({}, False, False),
+    ({"enabled": True}, True, False),
+])
+def test_bundle_isolates_bad_head_mount(monkeypatch, capsys, section, registered, warn):
+    main = _load_bundle_module(monkeypatch)
+    cfg = {"plugins": {"head_servo": section, "loco_servo": {"enabled": False}}}
+    bundle = main.TianyiDeviceBundle(cfg, "lab", types.SimpleNamespace(), None)
+    try:
+        assert (bundle._head_servo is not None) is registered
+        assert ("plugins.head_servo" in capsys.readouterr().out) is warn
+    finally:
+        bundle.stop_all()
+
+
+@pytest.mark.parametrize("section,warn", [({"enabled": True}, True), ({"enabled": False}, False), ({}, False)])
+def test_bundle_missing_ros_skips_head_and_respects_explicit_disable(monkeypatch, capsys, section, warn):
+    main = _load_bundle_module(monkeypatch)
+    cfg = {"plugins": {"head_servo": section, "loco_servo": {"enabled": False}}}
+    bundle = main.TianyiDeviceBundle(cfg, "lab", None, None)
+    try:
+        assert bundle._head_servo is None
+        assert all(t["name"] != "head_servo" for t in bundle.get_all_tools())
+        log = capsys.readouterr().out
+        assert ("plugins.head_servo" in log) is warn
+        if warn:
+            assert "ROS" in log and "跳过" in log
+    finally:
+        bundle.stop_all()
+
+
+def test_bidirectional_head_arbitration_blocks_start_resume_and_gestures(monkeypatch):
+    import threading
+    MAIN = _load_bundle_module(monkeypatch)
 
     # 1) Conflict callback blocks head_servo start and resume.
     conflict_reason = ["head_gesture sequence is active"]
@@ -637,6 +763,7 @@ def test_live_config_reconfigures_sink_preserving_seq_and_step_clamp(monkeypatch
     sink_before = plugin._sink
 
     # 1) Submit seq=5 with wz=0.15 (within single step 0.2 from 0).
+    _advance_wall(monkeypatch)
     res1 = plugin._sink.submit(_twist_msg(0.0, 0.15, seq=5))
     assert res1.applied
     assert plugin._last_command[5] == pytest.approx(0.15)
@@ -807,6 +934,7 @@ def test_start_seeds_zero_velocity_baseline_and_dry_run_toggle_reanchors(monkeyp
     assert plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})["state"] == "running"
 
     # First command after start jumping to wz=1.0 must be clamped from 0.0 to 0.2 rad/s.
+    _advance_wall(monkeypatch)
     res1 = plugin._sink.submit(_twist_msg(0.0, 1.0, seq=1))
     assert res1.applied
     assert plugin._last_command[5] == pytest.approx(0.2, abs=1e-4)
@@ -819,6 +947,7 @@ def test_start_seeds_zero_velocity_baseline_and_dry_run_toggle_reanchors(monkeyp
     assert plugin._last_apply_at is None
 
     # Next command starts cleanly from current feedback (yaw=0.10) with velocity clamped from 0 to 0.2.
+    _advance_wall(monkeypatch)
     now[0] += 0.1
     plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.10))
     plugin._on_power_status(_power_msg())
@@ -896,6 +1025,7 @@ def test_head_servo_rejects_command_missing_obs_stamp_ms(monkeypatch):
     plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.0))
     plugin._on_power_status(_power_msg())
 
+    _advance_wall(monkeypatch)
     msg = _twist_msg(0.0, 0.2, seq=1)
     msg.pop("obs_stamp_ms", None)
     plugin._on_message(types.SimpleNamespace(data=json.dumps(msg)))
@@ -933,10 +1063,10 @@ def test_idempotent_start_updates_config_on_same_topic_and_rejects_topic_change(
     sink_before = plugin._sink
 
     # Same input_topic with dry_run=False arms without reopening ROS and
-    # rebuilds ControlSink with a fresh session barrier.
+    # advances the session barrier without losing arbitration or sequence history.
     armed = plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC, "dry_run": False})
     assert armed["state"] == "running" and armed["dry_run"] is False
-    assert plugin._sink is not sink_before
+    assert plugin._sink is sink_before
     assert opened == [TEST_INPUT_TOPIC]
 
     # Different input_topic while running is rejected.
@@ -1176,6 +1306,7 @@ def test_safety_block_preflights_before_sink_and_preserves_zero_ramp_baseline(mo
 
     # 1) Command arriving before /head/status must block before ControlSink:
     #    must not increment accepted, activate sink, or report non-zero last_command.
+    _advance_wall(monkeypatch)
     plugin._on_message(types.SimpleNamespace(data=json.dumps(_twist_msg(0.0, 0.6, seq=1))))
     assert len(published) == 0
     assert plugin._counts["accepted"] == 0
@@ -1304,6 +1435,9 @@ def test_session_stamp_barrier_rejects_commands_predating_start_resume_and_arm(m
     plugin._on_message(types.SimpleNamespace(data=json.dumps(pre_resume)))
     assert len(published) == 1  # only the pause hold
     assert plugin._counts["rejected"] == 3
+    assert plugin._sink.counters["rejected"] == 3
+    assert plugin._counts["dropped"] == 0
+    assert plugin._last["verdict"] == "REJECTED"
     assert "predates" in plugin._last["reason"]
 
     # Fresh command after resume is accepted and published.
@@ -1314,7 +1448,7 @@ def test_session_stamp_barrier_rejects_commands_predating_start_resume_and_arm(m
     plugin.stop()
 
 
-def test_resume_rebuilds_sink_without_spurious_watchdog_hold(monkeypatch):
+def test_resume_rearms_sink_without_spurious_watchdog_hold(monkeypatch):
     pub, published = _install_fake_bodyctrl(monkeypatch)
     now_mono = [1450.0]
     now_wall = [1_700_000_000.0]
@@ -1331,6 +1465,7 @@ def test_resume_rebuilds_sink_without_spurious_watchdog_hold(monkeypatch):
     plugin._on_power_status(_power_msg())
 
     # Apply one live motion command so the sink holds an active lease/deadline.
+    now_wall[0] += .01
     msg = _twist_msg(0.0, 0.3, seq=1, now_ms=int(now_wall[0] * 1000))
     plugin._on_message(types.SimpleNamespace(data=json.dumps(msg)))
     assert len(published) == 1
@@ -1349,6 +1484,89 @@ def test_resume_rebuilds_sink_without_spurious_watchdog_hold(monkeypatch):
     assert plugin._counts["holds"] == holds_before_tick
     assert plugin._holding_state == ""
     assert len(published) == 2
+    plugin.stop()
+
+
+@pytest.mark.parametrize("boundary", ["resume", "config", "start"])
+def test_head_transition_keeps_sequence_arbitration_and_clock_floor(monkeypatch, boundary):
+    wall_ms = [1_700_000_000_000]
+    mono = [100.0]
+    monkeypatch.setattr(HS.time, "time", lambda: wall_ms[0] / 1000)
+    monkeypatch.setattr(HS.time, "monotonic", lambda: mono[0])
+    plugin = _make_plugin(dry_run=boundary != "resume")
+    plugin._cmd_pub, writes = _install_fake_bodyctrl(monkeypatch)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    args = {"input_topic": TEST_INPUT_TOPIC}
+    assert plugin.dispatch("start", args)["state"] == "running"
+    sink = plugin._sink
+    plugin._on_head_status(_status_msg())
+    plugin._on_power_status(_power_msg())
+
+    def send(seq, **fields):
+        msg = dict(_twist_msg(0.0, 0.6, seq=seq), **fields)
+        plugin._on_message(types.SimpleNamespace(data=json.dumps(msg)))
+        return plugin._last
+
+    assert "predates" in send(7)["reason"] and not writes
+    assert plugin._last["verdict"] == "REJECTED" and plugin._counts["dropped"] == 0
+    assert sink.stats()["holder"] is None
+    wall_ms[0] += 10
+    send(7)
+    assert plugin._counts["accepted"] == 1
+    wall_ms[0] += 90
+    if boundary == "resume":
+        assert plugin.dispatch("pause", {})["state"] == "paused"
+        assert len(writes) == 2  # initial command and pause brake
+        wall_ms[0] -= 60
+        assert plugin.dispatch("resume", {})["state"] == "running"
+    else:
+        assert plugin.dispatch(boundary, dict(args, dry_run=False))["dry_run"] is False
+        assert not writes
+    assert plugin._sink is sink
+    before = len(writes)
+    assert "predates" in send(8)["reason"]
+    wall_ms[0] += 10
+    if boundary == "resume":
+        assert "predates" in send(8)["reason"]  # still behind the pause barrier
+        wall_ms[0] += 60
+    assert "seq 7" in send(7)["reason"]
+    assert "outranked" in send(8, source="other", priority=1)["reason"]
+    assert plugin._counts["accepted"] == 1 and len(writes) == before
+    assert send(8)["verdict"] == "APPLIED"
+    assert len(writes) == before + 1 and plugin._last_command[5] == pytest.approx(.2)
+    # A redundant resume must not disable the current command's brake.
+    assert plugin.dispatch("resume", {})["state"] == "running"
+    mono[0] += .21
+    wall_ms[0] += 210
+    plugin._tick()
+    plugin._tick()
+    assert len(writes) == before + 2 and plugin._last["verdict"] == "HOLD"
+    plugin.stop()
+
+
+def test_remapped_navi_port_zero_needs_consistent_head_tags_every_frame(monkeypatch):
+    plugin = _make_plugin(dry_run=False)
+    plugin._cmd_pub, writes = _install_fake_bodyctrl(monkeypatch)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    assert plugin.dispatch("start", {"input_topic": "/lab/port_zero"})["state"] == "running"
+    _advance_wall(monkeypatch)
+    plugin._on_head_status(_status_msg())
+    plugin._on_power_status(_power_msg())
+    for seq in (1, 2):
+        msg = dict(_twist_msg(0, .2, seq=seq), source="mcp__actucore__navi",
+                   format="control/head_velocity", resource="head")
+        if seq == 1:
+            msg["control_interface"] = HS.build_descriptor()
+        else:
+            for key in ("format", "resource"):
+                missing = msg.copy()
+                del missing[key]
+                plugin._on_message(types.SimpleNamespace(data=json.dumps(missing)))
+                assert plugin._last["verdict"] == "REJECTED" and len(writes) == 1
+        plugin._on_message(types.SimpleNamespace(data=json.dumps(msg)))
+        assert plugin._last["verdict"] == "APPLIED" and len(writes) == seq
     plugin.stop()
 
 

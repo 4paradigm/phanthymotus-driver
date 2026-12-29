@@ -158,6 +158,7 @@ class Executor:
 
 @pytest.fixture
 def setup(monkeypatch):
+    monkeypatch.syspath_prepend(str(DRIVER))
     modules = {name: types.ModuleType(name) for name in
                ("rclpy", "rclpy.node", "rclpy.qos", "std_msgs", "std_msgs.msg",
                 "geometry_msgs", "geometry_msgs.msg")}
@@ -235,6 +236,7 @@ def send_received_earlier(setup, plugin, cmd, seconds):
 
 def test_startup_is_inert_and_domain_routing_is_correct(setup):
     plugin = setup.create()
+    assert plugin._session_floor_ms == 0
     plugin.start()
     assert not setup.ros.executor_core.nodes
     assert not setup.ros.executor_tianyi.nodes
@@ -261,6 +263,524 @@ def test_start_requires_explicit_input_topic(setup):
         assert "input_topic" in res["error"]
     assert not setup.ros.executor_core.nodes
     assert plugin._backend is None
+
+
+@pytest.mark.parametrize("args", [
+    {"input_topic": "/a", "input_topics": ["/a", "/b"]},
+    {"input_topic": "/a", "input_topics": ["/b"]},
+    {"input_topics": ["/a", "/a"]},
+    {"input_topic": "/a", "input_topics": []},
+    {"input_topic": 1, "input_topics": ["/b"]},
+    {"input_topic": "/a//b"}, {"input_topic": "/a/2bad"},
+    {"input_topic": "/a/"}, {"input_topic": "/"},
+])
+def test_navi_single_source_validated_before_applying_start_settings(setup, args):
+    plugin = setup.create(dry_run=True)
+    result = plugin.dispatch("start", {**args, "dry_run": False})
+    assert result["state"] == "error" and "input_topic" in result["error"]
+    assert not plugin._running and not plugin._nodes and plugin._backend is None
+    assert plugin._settings["dry_run"] and plugin._generation == 0
+
+
+def test_navi_matching_aliases_subscribe_once(setup):
+    plugin = setup.create(dry_run=True)
+    result = plugin.dispatch("start", {"input_topic": "/navi/cmd", "input_topics": ["/navi/cmd"]})
+    assert result["state"] == "running" and result["input"] == "/navi/cmd"
+    assert len(setup.ros.executor_core.nodes) == 1
+    assert len(setup.ros.executor_core.nodes[0].subscriptions) == 1
+
+
+def test_navi_legacy_mount_requires_ros_receiver(capsys):
+    bundle = load_bundle()({"plugins": {}}, "lab", None, None)
+    assert bundle._loco_servo is None
+    assert all(t["name"] != "loco_servo" for t in bundle.get_all_tools())
+    log = capsys.readouterr().out
+    assert "plugins.loco_servo" in log and "ROS" in log and "跳过" in log
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_navi_missing_ros_warning_respects_explicit_toggle(capsys, enabled):
+    cfg = {"plugins": {"loco_servo": {"enabled": enabled}}}
+    bundle = load_bundle()(cfg, "lab", None, None)
+    assert bundle._loco_servo is None
+    log = capsys.readouterr().out
+    assert ("plugins.loco_servo" in log and "ROS" in log and "跳过" in log) is enabled
+
+
+@pytest.mark.parametrize("section,visible", [
+    (None, True), ({}, True), ({"dry_run": False}, True),
+    ({"enabled": False}, False), ({"enabled": "false"}, False),
+])
+def test_navi_legacy_mount_defaults_to_inert_dry_run(setup, monkeypatch, section, visible):
+    monkeypatch.setitem(sys.modules, "loco_servo_process", setup.module)
+    plugins = {} if section is None else {"loco_servo": section}
+    bundle = load_bundle()({"plugins": plugins}, "lab", setup.ros, None)
+    bundle.start_all()
+    try:
+        tools = [tool for tool in bundle.get_all_tools() if tool["name"] == "loco_servo"]
+        assert len(tools) == int(visible)
+        if visible:
+            info = bundle.dispatch("loco_servo", {"action": "info"})
+            assert info["dry_run"] and info["state"] == "idle" and not info["chassis_reserved"]
+            assert not info["backend"]["connected"] and not setup.ros.executor_core.nodes
+    finally:
+        bundle.stop_all()
+
+
+@pytest.mark.parametrize("section", [None, {}, {"dry_run": False, "rotate_only": True}])
+def test_navi_mount_without_enabled_cannot_opt_into_motion_at_runtime(
+        setup, monkeypatch, capsys, section):
+    monkeypatch.setitem(sys.modules, "loco_servo_process", setup.module)
+    plugins = {} if section is None else {"loco_servo": section}
+    bundle = load_bundle()({"plugins": plugins}, "lab", setup.ros, None)
+    try:
+        servo = bundle._loco_servo
+        topic = {"input_topic": "/actucore/navi/cmd"}
+        for action in ("config", "start"):
+            result = servo.dispatch(action, {**topic, "enabled": True, "dry_run": False})
+            assert result["state"] == "error" and "enabled" in result["error"]
+            assert not servo._nodes and servo._backend is None
+        info = servo.dispatch("start", topic)
+        assert info["state"] == "running" and info["dry_run"] and info["dry_run_only"]
+        tool = servo.get_tool()
+        for key in ("configSchema", "inputSchema"):
+            option = tool[key]["properties"]["dry_run"]
+            assert option["const"] is True
+            assert option["enum"] == [True] and option["enum"][0] is True
+        assert tool["configSchema"]["properties"]["dry_run"]["default"] is True
+        assert "default" not in tool["inputSchema"]["properties"]["dry_run"]
+        assert info["rotate_only"] is bool(section)
+        if section:
+            assert section["dry_run"] is False
+            log = capsys.readouterr().out
+            assert "dry_run: false" in log and "enabled: true" in log
+        assert servo.dispatch("config", {"dry_run": False})["state"] == "error"
+        setup.clock.advance()
+        send(servo, command(setup))
+        assert servo._counts["dry_run_commands"] == 1
+        assert not servo._backend.connected and not servo._backend.messages
+        setup.clock.advance()
+        send(servo, command(setup, [0, 0, 0, 0, 0, .2], seq=2,
+                            format="control/velocity", resource="base"))
+        assert servo._counts["dry_run_commands"] == 2
+        assert not servo._backend.connected and not servo._backend.messages
+    finally:
+        bundle.stop_all()
+
+
+@pytest.mark.parametrize("setting", ["true", "false", 1, None])
+def test_navi_non_boolean_enable_is_reported_and_hidden(setup, monkeypatch, capsys, setting):
+    monkeypatch.setitem(sys.modules, "loco_servo_process", setup.module)
+    bundle = load_bundle()({"plugins": {"loco_servo": {"enabled": setting}}}, "lab", setup.ros, None)
+    assert bundle._loco_servo is None
+    assert "loco_servo.enabled" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("topic", ["/actucore/navi/head_cmd", "/custom/navi/head_cmd"])
+def test_navi_head_topic_is_rejected_before_subscription(setup, topic):
+    servo = setup.create()
+    result = servo.dispatch("start", {"input_topics": [topic]})
+    assert result["state"] == "error" and "head_cmd" in result["error"]
+    assert not servo._nodes and servo._backend is None
+
+
+@pytest.mark.parametrize("extra", [
+    {"source": "mcp__actucore__navi_head"},
+    {"frame": "body", "frame_id": "map"},
+    {"frame": "map", "frame_id": "base_link"},
+    {"frame_id": None}, {"control_interface": "head_link"},
+    {"frame": "base_link", "control_interface": {"frame": "head_link"}},
+    {"control_interface": {"frame": "base_link", "frame_id": "odom"}},
+    {"control_interface": {"control_interface": "motus.control/2"}},
+    {"control_interface": {"mode": "joint_position"}},
+    {"control_interface": {"dof": 2}},
+    {"control_interface": {"joint_names": ["wz", "vy", "vz", "wx", "wy", "vx"]}},
+    {"control_interface": {"units": {"linear": "cm/s"}}},
+    {"units": {"angular": "rad/s"}, "control_interface": {"units": {"angular": "deg/s"}}},
+    {"units": {"time": "ms"}, "control_interface": {"units": {"time": "s"}}},
+    {"control_interface": {"units": {"time": "ms"}}},
+    {"units": "deg/s"},
+])
+def test_navi_pure_yaw_from_wrong_source_or_frame_never_drives_chassis(setup, extra):
+    servo = start(setup)
+    yaw = [0, 0, 0, 0, 0, .2]
+    send(servo, command(setup, yaw, priority=99, **extra))
+    assert not servo._backend.messages and servo._counts["accepted"] == 0
+    assert servo._last["verdict"] == "REJECTED"
+    assert servo._sink.stats()["holder"] is None
+    send(servo, command(setup, yaw, frame="body", frame_id="base_link",
+                        control_interface=servo._descriptor))
+    assert servo._backend.messages == [yaw]
+
+
+@pytest.mark.parametrize("issue,verdict", [
+    ("missing_obs", "REJECTED"), ("long_ttl", "REJECTED"),
+    ("exact_ttl", "DROPPED"), ("exact_obs", "DROPPED"),
+    ("raw_yaw", "REJECTED"), ("raw_vx", "REJECTED"), ("strafe", "REJECTED"),
+])
+def test_navi_raw_admission_before_turn_cap_and_rotation_only(setup, issue, verdict):
+    servo = start(setup, rotate_only=True, wz_limit=.1)
+    setup.clock.advance(1)
+    payload = command(setup, priority=100)
+    if issue == "missing_obs":
+        del payload["obs_stamp_ms"]
+    elif issue == "long_ttl":
+        payload["ttl_ms"] = 1001
+    elif issue == "exact_ttl":
+        payload["stamp_ms"] -= payload["ttl_ms"]
+    elif issue == "exact_obs":
+        payload["obs_stamp_ms"] -= 600
+    else:
+        axis, value = {"raw_yaw": (5, 1.01), "raw_vx": (0, .31), "strafe": (1, .01)}[issue]
+        payload["values"][axis] = value
+    send(servo, payload)
+    assert servo._last["verdict"] == verdict
+    assert not servo._backend.messages and servo._counts["accepted"] == 0
+    assert servo._sink.stats()["holder"] is None
+    assert servo._sink.counters[verdict.lower()] == 1
+    send(servo, command(setup))
+    assert servo._backend.messages == [[0, 0, 0, 0, 0, .1]]
+
+
+def test_navi_resume_preserves_seq_and_drops_older_timestamps(setup):
+    servo = start(setup)
+    send(servo, command(setup, seq=8))
+    assert servo.dispatch("pause", {})["state"] == "paused"
+    setup.clock.advance(.01)
+    paused = command(setup, seq=9)
+    setup.clock.advance(.01)
+    assert servo.dispatch("resume", {})["state"] == "running"
+    writes = list(servo._backend.messages)
+    setup.clock.advance(.01)
+    for old in (paused, command(setup, seq=7), command(setup, seq=8)):
+        send(servo, old)
+        assert servo._last["verdict"] == "DROPPED" and servo._backend.messages == writes
+    send(servo, command(setup, seq=9))
+    assert servo._counts["accepted"] == 2
+    assert servo._backend.messages[-1] == pytest.approx([.03, 0, 0, 0, 0, .2])
+
+
+@pytest.mark.parametrize("invalid", [
+    {"schema": "wrong"}, {"mode": "joint_position"}, {"dof": 3}, {"source": ""},
+    {"values": "invalid"}, {"values": [0] * 5}, {"values": [0] * 5 + [float("nan")]},
+    {"values": [0] * 5 + [True]}, {"values": [0] * 5 + [10 ** 400]},
+    {"ttl_ms": False}, {"ttl_ms": 0}, {"ttl_ms": 1001}, {"ttl_ms": float("inf")},
+    {"stamp_ms": -(10 ** 400)}, None,
+])
+def test_navi_old_frame_keeps_contract_error_and_rejection_count(setup, invalid):
+    servo = setup.create()
+    assert servo.dispatch("start", {"input_topic": "/navi/cmd"})["state"] == "running"
+    msg = command(setup, seq=7)
+    if invalid is None:
+        del msg["ttl_ms"]
+    else:
+        msg.update(invalid)
+    original = servo._sink.validate(msg)
+    assert original.verdict.name == "REJECTED"
+    send(servo, msg)
+    assert servo._last == {"verdict": "REJECTED", "reason": original.reason}
+    assert servo._counts["rejected"] == servo._sink.counters["rejected"] == 1
+    assert servo._counts["dropped"] == servo._counts["accepted"] == 0
+    assert not servo._backend.messages and servo._sink.stats()["holder"] is None
+    setup.clock.advance()
+    send(servo, command(setup, seq=7))
+    assert servo._counts["accepted"] == 1 and any(servo._backend.messages[-1])
+
+
+@pytest.mark.parametrize("obs", ["missing", None, False, "not a number", float("nan"), float("inf"), "future"])
+def test_navi_old_frame_invalid_observation_rejected_once_without_submit(setup, monkeypatch, obs):
+    servo = setup.create()
+    assert servo.dispatch("start", {"input_topic": "/navi/cmd"})["state"] == "running"
+    msg = command(setup, seq=7, priority=99)
+    if obs == "missing":
+        del msg["obs_stamp_ms"]
+    elif obs == "future":
+        setup.clock.advance(.5)
+        msg["obs_stamp_ms"] = int(setup.clock.time() * 1000) + 101
+    else:
+        msg["obs_stamp_ms"] = obs
+    submitted = []
+    submit = servo._sink.submit
+
+    def record(command):
+        submitted.append(command)
+        return submit(command)
+
+    monkeypatch.setattr(servo._sink, "submit", record)
+    send(servo, msg)
+    assert servo._last["verdict"] == "REJECTED"
+    expected = "future" if obs == "future" else "obs_stamp_ms"
+    assert expected in servo._last["reason"] and "predates" in servo._last["reason"]
+    assert servo._counts["rejected"] == servo._sink.counters["rejected"] == 1
+    assert servo._counts["accepted"] == servo._counts["dropped"] == 0
+    assert servo._sink.stats()["holder"] is None and not submitted and not servo._backend.messages
+    setup.clock.advance()
+    fresh = command(setup, seq=7)
+    send(servo, fresh)
+    assert submitted == [fresh] and servo._counts["accepted"] == 1
+    assert len(servo._backend.messages) == 1 and any(servo._backend.messages[0])
+
+
+@pytest.mark.parametrize("age,obs_age,reason", [
+    (200, 200, "expired: 200 ms old, ttl 200 ms"),
+    (201, 601, "expired: 201 ms old, ttl 200 ms"),
+    (0, 600, "observation 600 ms old, limit 600 ms"),
+])
+def test_navi_old_frame_expiry_precedes_raw_bounds(setup, age, obs_age, reason):
+    servo = setup.create()
+    assert servo.dispatch("start", {"input_topic": "/navi/cmd"})["state"] == "running"
+    msg = command(setup, [0, 0, 0, 0, 0, 5.0], seq=7, priority=99)
+    msg["stamp_ms"] -= age
+    msg["obs_stamp_ms"] -= obs_age
+    send(servo, msg)
+    assert servo._last == {"verdict": "DROPPED", "reason": f"{reason}, command predates start/resume/config"}
+    assert servo._counts["dropped"] == 1
+    assert servo._counts["rejected"] == servo._counts["accepted"] == 0
+    assert not servo._sink.counters and servo._sink.stats()["holder"] is None
+    assert not servo._backend.messages
+    setup.clock.advance()
+    send(servo, command(setup, seq=7))
+    assert servo._counts["accepted"] == 1 and len(servo._backend.messages) == 1
+
+
+def test_navi_old_frame_reuses_read_only_probe_until_limits_change(setup, monkeypatch):
+    servo = setup.create()
+    assert servo.dispatch("start", {"input_topic": "/navi/cmd"})["state"] == "running"
+    probes = []
+    factory = servo._velocity_sink
+
+    def capture(**options):
+        probe = factory(**options)
+        probes.append(probe)
+        return probe
+
+    monkeypatch.setattr(servo, "_velocity_sink", capture)
+    msg = command(setup, seq=7)
+    for _ in range(2):
+        send(servo, msg)
+        assert servo._last["verdict"] == "DROPPED"
+    assert len(probes) == 1
+    assert not servo._backend.messages
+    assert servo.dispatch("config", {"speed_preset": "slow"})["ok"]
+    assert servo._backend.messages == [[0] * 6]  # Required stop on limit change.
+    send(servo, msg)
+    assert servo._last["verdict"] == "REJECTED" and "axis 0: vx" in servo._last["reason"]
+    assert len(probes) == 2
+    assert all(not probe.counters and probe.stats()["holder"] is None for probe in probes)
+    assert servo._counts["dropped"] == 2 and servo._counts["rejected"] == 1
+    assert servo._backend.messages == [[0] * 6]
+
+
+@pytest.mark.parametrize("boundary,axis,value", [
+    ("start", 5, 5.0), ("resume", 5, -5.0), ("start", 1, .01),
+    ("config", 0, .2), ("config", 0, -.2),
+])
+def test_navi_old_frame_reports_raw_bounds_without_claiming_sequence(setup, boundary, axis, value):
+    servo = setup.create(wz_limit=.1)
+    assert servo.dispatch("start", {"input_topic": "/navi/cmd"})["state"] == "running"
+    if boundary == "resume":
+        assert servo.dispatch("pause", {})["state"] == "paused"
+        setup.clock.advance()
+        assert servo.dispatch("resume", {})["state"] == "running"
+    elif boundary == "config":
+        setup.clock.advance()
+        assert servo.dispatch("config", {"speed_preset": "slow"})["ok"]
+    before = list(servo._backend.messages)
+    values = [0.] * 6
+    values[axis] = value
+    send(servo, command(setup, values, seq=7, priority=99))
+    assert servo._last["verdict"] == "REJECTED"
+    desc = servo._parsed_descriptor
+    reason = servo._last["reason"]
+    assert f"axis {axis}: {desc.joint_names[axis]} at {value}" in reason
+    assert f"outside [{desc.lower[axis]}, {desc.upper[axis]}]" in reason
+    assert "predates start/resume/config" in reason
+    assert servo._counts["rejected"] == servo._sink.counters["rejected"] == 1
+    assert servo._counts["dropped"] == servo._counts["accepted"] == 0
+
+    # An inclusive endpoint is legal even if the local turn cap is smaller.
+    values[axis] = desc.upper[axis] if value > 0 else desc.lower[axis]
+    send(servo, command(setup, values, seq=7, priority=99))
+    assert servo._last == {"verdict": "DROPPED", "reason": "command predates start/resume/config"}
+    assert servo._counts["dropped"] == 1 and servo._counts["accepted"] == 0
+    assert servo._counts["rejected"] == servo._sink.counters["rejected"] == 1
+    assert servo._backend.messages == before and servo._sink.stats()["holder"] is None
+    setup.clock.advance()
+    send(servo, command(setup, [0, 0, 0, 0, 0, .2], seq=7))
+    assert servo._counts["accepted"] == 1
+    assert servo._backend.messages[len(before):] == [[0, 0, 0, 0, 0, .1]]
+
+
+@pytest.mark.parametrize("boundary", ["start", "resume", "config"])
+def test_navi_old_frame_verdict_does_not_depend_on_sink_prose(setup, monkeypatch, boundary):
+    servo = setup.create()
+    assert servo.dispatch("start", {"input_topic": "/navi/cmd"})["state"] == "running"
+    if boundary != "start":
+        setup.clock.advance()
+        if boundary == "resume":
+            assert servo.dispatch("pause", {})["state"] == "paused"
+            assert servo.dispatch("resume", {})["state"] == "running"
+        else:
+            assert servo.dispatch("config", {"rotate_only": True})["ok"]
+    before = list(servo._backend.messages)
+    checked = []
+    validate = servo._sink.validate
+
+    def reword(message, **kwargs):
+        checked.append(message)
+        outcome = validate(message, **kwargs)
+        if outcome is not None:
+            outcome.reason = "upstream changed its diagnostic"
+        return outcome
+
+    monkeypatch.setattr(servo._sink, "validate", reword)
+    old = command(setup, seq=7)
+    send(servo, old)
+    assert checked == [old]
+    assert servo._last == {"verdict": "DROPPED", "reason": "command predates start/resume/config"}
+    assert servo._counts["dropped"] == 1 and servo._counts["rejected"] == 0
+    assert servo._sink.counters.get("rejected", 0) == 0
+    setup.clock.advance()
+    for invalid in ({"stamp_ms": False}, {"ttl_ms": 1001}, {"dof": 2}):
+        send(servo, command(setup, seq=7, **invalid))
+        assert servo._last == {"verdict": "REJECTED", "reason": "upstream changed its diagnostic"}
+    assert servo._counts["rejected"] == servo._sink.counters["rejected"] == 3
+    assert servo._backend.messages == before and servo._sink.stats()["holder"] is None
+    send(servo, command(setup, seq=7))
+    assert servo._counts["accepted"] == 1 and any(servo._backend.messages[-1])
+
+
+@pytest.mark.parametrize("boundary", ["start", "resume", "config"])
+def test_navi_same_ms_drops_and_next_ms_accepts_without_consuming_seq(setup, boundary):
+    servo = setup.create()
+    topic = {"input_topic": "/navi/cmd"}
+    assert servo.dispatch("start", topic)["state"] == "running"
+    if boundary != "start":
+        setup.clock.advance()
+        if boundary == "resume":
+            assert servo.dispatch("pause", {})["state"] == "paused"
+            assert servo.dispatch("resume", {})["state"] == "running"
+        else:
+            assert servo.dispatch("config", {"rotate_only": True})["ok"]
+    messages = list(servo._backend.messages)
+    old = command(setup, seq=7, priority=99)
+    send(servo, old)
+    assert servo._last == {"verdict": "DROPPED", "reason": "command predates start/resume/config"}
+    assert servo._counts["dropped"] == 1 and servo._counts["rejected"] == 0
+    assert servo._backend.messages == messages and servo._sink.stats()["holder"] is None
+    fresh = command(setup, seq=7, stamp_ms=old["stamp_ms"] + 1)
+    setup.clock.advance(.002)
+    send(servo, fresh)
+    assert servo._counts["accepted"] == 1 and any(servo._backend.messages[-1])
+    setup.clock.advance()
+    send(servo, command(setup, seq=8, ttl_ms=1001))
+    assert servo._last["verdict"] == "REJECTED"
+    assert servo._counts["rejected"] == 1 and servo._counts["dropped"] == 1
+
+
+@pytest.mark.parametrize("boundary", ["resume", "config"])
+def test_navi_wall_clock_rollback_cannot_lower_a_session_barrier(setup, monkeypatch, boundary):
+    servo = start(setup)
+    send(servo, command(setup, seq=10))
+    setup.clock.advance()
+    if boundary == "resume":
+        assert servo.dispatch("pause", {})["state"] == "paused"
+    else:
+        assert servo.dispatch("config", {"rotate_only": True})["ok"]
+    wall = setup.clock.time
+    monkeypatch.setattr(setup.clock, "time", lambda: wall() - .09)
+    if boundary == "resume":
+        assert servo.dispatch("resume", {})["state"] == "running"
+    else:
+        assert servo.dispatch("config", {"rotate_only": False})["ok"]
+    writes = list(servo._backend.messages)
+    setup.clock.advance(.01)
+    send(servo, command(setup, seq=11))
+    assert servo._last["verdict"] == "DROPPED" and "predates" in servo._last["reason"]
+    assert servo._backend.messages == writes
+    setup.clock.advance(.1)
+    send(servo, command(setup, seq=10))
+    assert servo._last["verdict"] == "DROPPED" and "seq" in servo._last["reason"]
+    assert servo._backend.messages == writes
+    send(servo, command(setup, seq=11))
+    assert servo._counts["accepted"] == 2
+    assert servo._backend.messages[-1] == pytest.approx([.03, 0, 0, 0, 0, .2])
+
+
+def test_navi_head_resource_cannot_masquerade_as_base_with_a_different_source(setup):
+    servo = start(setup)
+    yaw = [0, 0, 0, 0, 0, .2]
+    head = {"groups": [{"name": "head", "offset": 0, "count": 6,
+                        "unit": "rad/s", "resource": "head"}]}
+    send(servo, command(setup, yaw, source="renamed_stream", control_interface=head))
+    assert servo._last["verdict"] == "REJECTED" and not servo._backend.messages
+    assert servo._sink.stats()["holder"] is None
+    send(servo, command(setup, yaw, source="mcp__actucore__navi", control_interface=servo._descriptor))
+    assert servo._backend.messages == [yaw]
+
+
+@pytest.mark.parametrize("target", [
+    {"format": "control/head_velocity", "resource": "head"},
+    {"format": "control/head_velocity"},
+    {"resource": "head"},
+    {"format": "control/velocity", "resource": "head"},
+    {"format": "control/head_velocity", "resource": "base"},
+    {"format": None}, {"resource": None},
+    {"format": "control/velocity", "control_interface": {"format": "control/head_velocity"}},
+    {"resource": "base", "control_interface": {"resource": "head"}},
+    {"resource": "head", "control_interface": {"resource": "base"}},
+    {"format": "control/head_velocity", "control_interface": {"format": "control/velocity"}},
+    {"groups": [{"resource": "base"}, {"resource": "head"}]},
+    {"groups": [{"format": "control/head_velocity"}]},
+    {"groups": [{"frame": "head_link"}]},
+    {"control_interface": {"groups": [{"frame": "base_link", "frame_id": "head_link"}]}},
+    {"resource": "base", "control_interface": {"groups": [{"resource": "head"}]}},
+    {"source": "mcp__actucore__navi_head", "format": "control/velocity", "resource": "base"},
+])
+def test_navi_port_zero_yaw_rejects_conflicts_before_claiming_sequence(setup, target):
+    servo = start(setup)
+    yaw = [0, 0, 0, 0, 0, .2]
+    msg = command(setup, yaw, source="mcp__actucore__navi", seq=2)
+    send(servo, dict(msg, **target, priority=99))
+    assert servo._last["verdict"] == "REJECTED" and servo._counts["rejected"] == 1
+    assert servo._counts["accepted"] == 0 and not servo._backend.messages
+    assert servo._sink.stats()["holder"] is None
+    base = {"format": "control/velocity", "resource": "base"}
+    send(servo, dict(msg, **base, control_interface={**servo._descriptor, **base}))
+    assert servo._backend.messages == [yaw]
+    setup.clock.advance()
+    send(servo, dict(command(setup, yaw, seq=3), source=msg["source"]))
+    assert servo._backend.messages == [yaw, yaw]
+
+
+def test_navi_enabled_mount_separates_config_start_and_drops_same_ms_motion(setup, monkeypatch):
+    monkeypatch.setitem(sys.modules, "loco_servo_process", setup.module)
+    section = {"enabled": True, "dry_run": False, "wz_limit": .1}
+    bundle = load_bundle()({"plugins": {"loco_servo": section}}, "lab", setup.ros, None)
+    servo = bundle._loco_servo
+    bundle.start_all()
+    try:
+        info = bundle.dispatch("loco_servo", {"action": "info"})
+        assert not info["dry_run"] and not info["backend"]["connected"]
+        assert bundle.dispatch("loco_servo", {"action": "config", "dry_run": True})["ok"]
+        info = bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/navi/cmd"})
+        assert info["dry_run"] and info["wz_limit"] == .1
+        setup.clock.advance()
+        send(servo, command(setup))
+        assert servo._counts["dry_run_commands"] == 1 and not servo._backend.connected
+        same_ms = command(setup, seq=2)
+        assert bundle.dispatch("loco_servo", {"action": "config", "dry_run": False})["ok"]
+        assert servo._backend.connected and not servo._backend.messages
+        setup.clock.advance()
+        send(servo, same_ms)
+        assert "predates" in servo._last["reason"] and not servo._backend.messages
+        send(servo, command(setup, seq=1))
+        assert "seq" in servo._last["reason"] and not servo._backend.messages
+        send(servo, command(setup, seq=2))
+        assert servo._backend.messages == [[.03, 0, 0, 0, 0, .1]]
+        assert not info["dry_run_only"]
+    finally:
+        bundle.stop_all()
 
 
 def test_declared_footprint_is_reported_and_survives_live_reconfiguration(setup):
@@ -1557,6 +2077,11 @@ def test_min_vx_change_keeps_previous_configuration_when_readonly_connect_fails(
 def test_new_card_defaults_to_dry_run_without_connecting_to_sdk(setup):
     plugin = setup.module.LocoServoPlugin({}, "ubuntu", setup.ros)
     try:
+        tool = plugin.get_tool()
+        for key in ("configSchema", "inputSchema"):
+            option = tool[key]["properties"]["dry_run"]
+            assert option["type"] == "boolean"
+            assert "const" not in option and "enum" not in option
         assert plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["dry_run"] is True
         assert not plugin._backend.connected
         setup.clock.advance()

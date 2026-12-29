@@ -45,7 +45,7 @@ import subprocess
 import threading
 import uuid
 
-from head_servo import HeadServoPlugin as _Core
+from head_servo import HeadServoPlugin as _Core, _validated_input_topic
 
 _RPC_TIMEOUT_S = 5.0
 _INIT_TIMEOUT_S = 10.0
@@ -247,19 +247,6 @@ class HeadServoPlugin:
             "max_lead_deg": self._model._max_lead_deg,
         })
 
-    def _validate_start_topic(self, args: dict) -> str | None:
-        raw_topic = args.get("input_topic")
-        topic = raw_topic.strip() if isinstance(raw_topic, str) else ""
-        if not topic:
-            topics = args.get("input_topics")
-            if isinstance(topics, list) and topics and isinstance(topics[0], str):
-                topic = topics[0].strip()
-        if not topic:
-            return "input_topic is required; connect a control/head_velocity source"
-        if not topic.startswith("/"):
-            return "input_topic must be an absolute ROS topic"
-        return None
-
     def _spawn(self) -> None:
         parent_control, child_control = socket.socketpair()
         parent_control.settimeout(_INIT_TIMEOUT_S)
@@ -361,13 +348,11 @@ class HeadServoPlugin:
         with self._rpc_lock:
             try:
                 json.dumps(args, allow_nan=False)
+                if action == "start":
+                    _validated_input_topic(args)
             except (ValueError, TypeError) as exc:
                 return {"state": "error", "error": str(exc)}
 
-            if action == "start":
-                topic_err = self._validate_start_topic(args)
-                if topic_err:
-                    return {"state": "error", "error": topic_err}
             if action in ("start", "config"):
                 _, cfg_err = self._model._validate_config(args)
                 if cfg_err:

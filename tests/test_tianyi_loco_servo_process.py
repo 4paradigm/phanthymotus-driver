@@ -289,6 +289,153 @@ def test_process_preserves_schema_ttl_and_observation_checks(process_setup, extr
     assert stats(info).get("set_attempts", 0) == 0
 
 
+@pytest.mark.parametrize("issue", ["no_obs", "long_ttl"])
+def test_navi_missing_observation_and_excessive_ttl_never_move(process_setup, issue):
+    card = process_setup.create()
+    payload = command()
+    if issue == "no_obs":
+        del payload["obs_stamp_ms"]
+    else:
+        payload["ttl_ms"] = 5000
+    send(card, payload)
+    info = wait_info(card, lambda item: item["counts"]["received"] == 1)
+    assert info["last"]["verdict"] == "REJECTED"
+    assert info["counts"]["accepted"] == 0 and not any(info["output"])
+    assert stats(info).get("set_attempts", 0) == 0
+    send(card, command(2))
+    wait_info(card, lambda item: item["counts"]["accepted"] == 1)
+
+
+def test_navi_bad_wiring_never_spawns_or_revokes_an_existing_worker(process_setup):
+    card = process_setup.create(start=False, dry_run=True)
+    topic = "/navi/a"
+    bad = {"input_topic": topic, "input_topics": [topic, "/navi/b"], "dry_run": False}
+    result = card.dispatch("start", bad)
+    assert result["state"] == "error" and card._process is None and not card._nodes
+    assert card._epoch == 0 and card._config["dry_run"]
+    result = card.dispatch("start", {"input_topics": [topic]})
+    assert result["state"] == "running" and result["dry_run"]
+    original = (card._epoch, card._subscription_generation, card._process)
+    for args in (bad, {"input_topic": "/navi/b"}, {"input_topic": topic, "min_wz": -1}):
+        assert card.dispatch("start", args)["state"] == "error"
+        assert original == (card._epoch, card._subscription_generation, card._process)
+        assert card._outbox.info()["active"] and card._config["dry_run"]
+    time.sleep(.01)
+    send(card, command())
+    info = wait_info(card, lambda item: item["counts"]["accepted"] == 1)
+    assert info["counts"]["dry_run_commands"] == 1 and not info["backend"]["connected"]
+
+
+@pytest.mark.parametrize("section,problem", [
+    (None, "映射"),
+    ([], "映射"),
+    ("true", "映射"),
+    ({"enabled": 1}, "loco_servo.enabled"),
+    ({"speed_preset": "slow", "min_vx": .2}, "min_vx"),
+    ({"max_wz": 1.0, "wz_limit": 2.0}, "wz_limit"),
+    ({"speed_preset": "typo", "dry_run": False}, "speed_preset"),
+    ({"dry_run": "false"}, "dry_run"),
+    ({"rotate_only": 0}, "rotate_only"),
+    ({"require_standing": None}, "require_standing"),
+    ({"enabled": True, "dry_run": False, "expected_hz": 0}, "expected_hz"),
+    ({"enabled": True, "dry_run": 0}, "dry_run"),
+    ({"response": []}, "response"),
+    ({"response": {"vx": {"gain": 1, "delay_s": 0, "settling_s": 0,
+                          "source": "configured", 7: 1}}}, "TypeError"),
+    ({"enabled": False, "dry_run": "false"}, None),
+])
+def test_navi_invalid_mount_skips_only_the_servo(process_setup, monkeypatch, capsys, section, problem):
+    from test_tianyi_loco_servo import load_bundle
+
+    monkeypatch.setitem(sys.modules, "loco_servo_process", process_setup.module)
+    # Another enabled tool must still be discoverable and callable over MCP.
+    light = types.SimpleNamespace(
+        get_tool=lambda: {"name": "light", "type": "actuator"},
+        dispatch=lambda action, args: {"state": "idle"}, stop=lambda: None)
+    monkeypatch.setitem(sys.modules, "light", types.SimpleNamespace(LightPlugin=lambda *_: light))
+    plugins = {"light": {"enabled": True}, "loco_servo": section}
+    bundle = load_bundle()({"plugins": plugins}, "lab", process_setup.ros, None)
+    bundle.start_all()
+    try:
+        log = capsys.readouterr().out
+        assert bundle._loco_servo is None
+        assert [tool["name"] for tool in bundle.get_all_tools()] == ["light"]
+        assert bundle.dispatch("light", {"action": "info"}) == {"state": "idle"}
+        assert bundle.dispatch("loco_servo", {"action": "start", "dry_run": False}) is None
+        assert not process_setup.ros.executor_core.nodes and not process_setup.ros.executor_tianyi.nodes
+        assert "LocoServoPlugin loaded" not in log
+        if problem is None:
+            assert "loco_servo" not in log
+        else:
+            assert "plugins.loco_servo" in log and problem in log and "跳过" in log
+            assert "仅允许空跑" not in log
+            if not isinstance(section, dict):
+                assert "loco_servo.enabled" not in log
+    finally:
+        bundle.stop_all()
+
+
+@pytest.mark.parametrize("section,restricted", [({}, True), ({"enabled": True}, False)])
+def test_navi_missing_dry_run_defaults_to_no_output(process_setup, monkeypatch, section, restricted):
+    from test_tianyi_loco_servo import load_bundle
+
+    monkeypatch.setitem(sys.modules, "loco_servo_process", process_setup.module)
+    bundle = load_bundle()({"plugins": {"loco_servo": section}}, "lab", process_setup.ros, None)
+    bundle.start_all()
+    try:
+        info = bundle.dispatch("loco_servo", {"action": "info"})
+        assert info["dry_run"] and info["dry_run_only"] is restricted
+        assert info["state"] == "idle" and not info["backend"]["connected"]
+        assert bundle._loco_servo._process is None and not bundle._loco_servo._nodes
+    finally:
+        bundle.stop_all()
+
+
+def test_navi_legacy_mount_stays_dry_across_worker_start_and_config(process_setup, monkeypatch):
+    from test_tianyi_loco_servo import load_bundle
+
+    monkeypatch.setitem(sys.modules, "loco_servo_process", process_setup.module)
+    bundle = load_bundle()({"plugins": {"loco_servo": {"dry_run": False}}},
+                           "lab", process_setup.ros, None)
+    card = bundle._loco_servo
+    topic = {"input_topic": "/actucore/navi/cmd"}
+    try:
+        # Reject before spawning or attempting SDK access.
+        for action in ("config", "start"):
+            assert card.dispatch(action, {**topic, "dry_run": False})["state"] == "error"
+            assert card._process is None and not card._nodes
+        info = card.dispatch("start", topic)
+        assert info["dry_run_only"] and info["dry_run"] and not info["backend"]["connected"]
+        epoch = card._epoch
+        for action in ("config", "start"):
+            result = card.dispatch(action, {**topic, "enabled": True, "dry_run": False})
+            assert result["state"] == "error" and "enabled" in result["error"]
+            assert card._epoch == epoch and card._outbox.info()["active"]
+        time.sleep(.01)
+        send(card, command())
+        info = wait_info(card, lambda item: item["counts"]["accepted"] == 1)
+        assert not info["backend"]["connected"] and info["counts"]["published"] == 0
+    finally:
+        bundle.stop_all()
+
+
+def test_navi_bad_min_wz_config_or_head_topic_does_not_revoke_session(process_setup):
+    card = process_setup.create(start=False)
+    for started in (False, True):
+        if started:
+            assert card.dispatch("start", {"input_topic": "/navi/cmd"})["state"] == "running"
+        original = (card._process, card._epoch, card._subscription_generation)
+        for action, args in (("config", {"min_wz": -1}), ("config", {"min_wz": True}),
+                             ("start", {"input_topic": "/navi/head_cmd"})):
+            assert card.dispatch(action, args)["state"] == "error"
+            assert original == (card._process, card._epoch, card._subscription_generation)
+    assert card._outbox.info()["active"]
+    time.sleep(.01)
+    send(card, command())
+    info = wait_info(card, lambda item: item["counts"]["accepted"] == 1)
+    assert stats(info)["set_attempts"] == 1
+
+
 def test_process_preserves_sequence_arbitration(process_setup):
     card = process_setup.create()
     original = command()

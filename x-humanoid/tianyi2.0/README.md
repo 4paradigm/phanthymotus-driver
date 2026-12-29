@@ -187,6 +187,49 @@ can be used as a precision target. This follows the upstream
 
 ## Locomotion servo card
 
+### 升级前核对 Navi 及转发端
+
+**先核对速度消息，再切换驱动版本。** 旧版生产端若省略 `obs_stamp_ms` 或使用
+超过 1000 毫秒的 `ttl_ms`，升级后底盘会拒绝这些消息。请先升级或修正上游，
+保证每帧保留实际观测时间 `obs_stamp_ms`（Unix 毫秒），并使用正数且不超过
+1000 毫秒的有效期。转发时不要用接收时间覆盖观测时间。
+
+保持空跑并查看 `info`。若 `counts.received` 增加但 `counts.accepted` 不增长，
+查看 `last.reason`。缺观测时间或有效期过长会被拒绝，观测达到 600 毫秒会被丢弃。
+核实传入消息的两个时间字段、时钟同步和传输延迟。确认新帧可连续接收，
+且首次空跑的 `counts.published` 保持 0。实动验证另需授权。
+
+以上门限沿用底盘驱动的设置。`CANCEL_AFTER_MS` 为 1000 毫秒，同时限制输入有效期和断流后取消动作的等待时间。`MAX_OBS_AGE_MS` 为 600 毫秒，用于观测准入。`WATCHDOG_MS` 为 500 毫秒，用于断流后请求零速。三者都不能用来推算真机停稳时间。
+
+### 在画布连接天轶 2.0 与 Navi
+
+1. 搜索 `loco_servo`，只把 Navi 的 `cmd`（端口 0，`control/velocity`）接到它。必须给出绝对话题名，`input_topics` 只能含一个话题，同时传 `input_topic` 时两者必须一致。多路、话题冲突和头部 `/head_cmd` 接线会在创建控制进程或更改原会话前被拒绝。更换话题前先停止。
+2. 部署参数在 `plugins.loco_servo`，有 ROS 接收端才注册。若未关闭卡片却缺少接收端，启动日志会显示 `plugins.loco_servo 缺少 ROS 接收端`。容器启动不订阅速度、不连接底盘 SDK。**随包已经设置 `enabled: true`，默认 `dry_run: true`。** 随包配置及明确启用的挂载允许通过画布 `config` 或显式 `start` 参数关闭空跑，无需重启容器。已保存的参数在 `config` 时生效，`start` 只更新显式传入的参数。启动前核实实际挂载中的 `dry_run` 设置。更改速度档后重启 Navi 以重新读取上限。
+3. 查看 `info` 的 `input`、`control_interface`、`dry_run` 和 `dry_run_only`。收到底盘速度后，核对 `counts.accepted`、`last`、`output`。只允许前后速度 `vx`（米/秒）和偏航角速度 `wz`（弧度/秒）。默认前进首步上限为 0.03 米/秒，转向为 0.2 弧度/秒。首次纯空跑时 `counts.published` 保持 0，SDK 不连接。确认分轴归零和全零立即生效，再检查断流、暂停、恢复和停止。切换空跑、恢复或启动后只接受更晚的新帧，同一毫秒的帧也会丢弃。暂停恢复保留来源序号，系统时钟回拨不会降低当前会话的最早可接受时间。
+4. 实机控制须另获授权并核实现场安全。有效速度流期间底盘由伺服卡保留，普通导航和回充等按原有互斥处理。收到最后一条有效帧后，500 毫秒未续帧先请求零速，1000 毫秒未续帧再取消已持有的 SDK 动作。空跑状态和写入结果不能证明机器人已经停稳。本版真机效果仍待实测。
+
+**缺少开关的旧挂载只允许空跑。** 为让卡片默认可在画布搜索，有 ROS 接收端且其他参数有效时，缺整个配置段或缺 `enabled` 的旧挂载升级后，`tools/list` 和画布中会新增 `loco_servo`，`dry_run_only: true`。驱动强制 `dry_run: true`。已有 `dry_run: false` 会在启动日志中告警，其他参数保留。画布或 MCP 的 `config`、`start` 不能解锁实动。只有这类挂载需要在获授权后补写 `enabled: true`、核对 `dry_run` 并重启容器，才能切换实动。显式 `enabled: false` 隐藏卡片。
+
+若 `plugins.loco_servo` 明确写成 `null` 或列表，开关值不是布尔值，或速度参数校验失败，启动日志会指出配置问题并只跳过这张卡。其他工具仍可注册。检查日志中的 `plugins.loco_servo`，修正挂载并重启。例如 `speed_preset: slow` 的前向上限为 0.15 米/秒，`min_vx: 0.2` 会与之冲突。系统不会擅自调整限值。
+
+端口 0 的 `cmd` 也可能承载头部纯偏航。命令顶层、`control_interface` 回显及各自的 `groups` 中，显式 `format` 须为 `control/velocity`，`resource` 须为 `base`。分组若声明坐标系，须为 `base_link`。任一声明冲突都会在仲裁前拒绝，原因见 `last.reason`。无这些字段的旧底盘帧仍可接收。
+
+**旧接线兼容**。纯偏航可能同时符合头部和底盘的速度范围。底盘拒绝以 `/head_cmd` 结尾的话题和 `mcp__actucore__navi_head` 来源。头部拒绝以 `/navi/cmd` 结尾的话题，优先接端口 2。自定义话题也受此限制。名称只能排除已知错接，不能认证来源，重命名也可能导致误判。
+
+配套改动由 [Core #562](https://github.com/4paradigm/phanthymotus/pull/562) 逐帧声明 `format` 和 `resource`，[驱动 #1082](https://github.com/4paradigm/phanthymotus-driver/pull/1082) 在公共接收端核对声明。只有在全部受支持的生产端和转发端都提供或保留每帧目标、接收端能拒绝目标冲突、画布能阻止头部与底盘错接，并完成双向错接回归后，才可移除临时来源和话题保护。
+
+普通 `twist` 命令无需携带顶层坐标系或描述回显。若显式声明，顶层和周期回显中的 `frame`、`frame_id` 需符合 `base_link`，仅顶层 `frame` 兼容旧值 `body`。单位应为米/秒、弧度/秒、秒。与底盘协议、模式、轴数、轴序或单位冲突的回显会被拒绝。
+
+共享库沿用 [AS2-W #1062 的 8cd503a2](https://github.com/4paradigm/phanthymotus-driver/pull/1062/commits/8cd503a2122c62a2f77a9bf337e60dc55fbb343e) 中的 `common/control/sink.py` 和 `tests/test_control_sink.py`，两文件内容一致，默认行为未变。天轶显式启用 `reject_raw_bounds=True`，用 `validate` 先核对原始速度，再应用本机型 `wz_limit` 和仅转向设置。暂停、恢复及需要停车的配置变更通过 `rearm` 更新命令时间下限。
+
+启动、恢复或需要停车的配置变更都会更新会话时间下限。底盘用原始时间戳和当前时钟只读复核早于下限的旧帧。可从 `last.reason` 判断丢弃或拒绝原因。
+
+- 协议结构、数值类型或有效期参数错误保留原始原因，记一次 `REJECTED`。观测时间缺失、非法或晚于当前时间 100 毫秒以上（不含 100 毫秒）时，记一次 `REJECTED`，同时报告观测错误和会话时间下限。
+- 命令或观测过期时记一次 `DROPPED`，报告实际时长、相应门限和会话时间下限。先检查命令有效期，再检查观测年龄。遇到过期即停止检查，即使速度也超限，仍只报告最先发现的过期原因和会话时间下限。
+- 通过时效等前置检查后才检查原始速度。越界时记一次 `REJECTED`，报告首个越界轴、请求值、允许范围和会话时间下限。单纯早于会话下限记一次 `DROPPED`。
+
+旧帧不会触发动作、占用序号或续期。以卡片 `info.counts` 统计收到的消息，内部控制器的计数只覆盖部分检查，两者不能相加。
+
 `loco_servo` is a separate actuator for an incoming `control/velocity` stream.
 Its `start` action requires an explicit `input_topic` (or `input_topics`) wired
 from a `control/velocity` producer on agent-core's domain 42 (for example
@@ -210,9 +253,21 @@ milliseconds and increasing sequence numbers. The six values are body-frame
 and `wz` only; lateral, vertical and roll/pitch commands must be zero. This
 restriction does not claim lateral motion has been validated on the chassis.
 Configured operating caps default to 0.3 m/s and 1.0 rad/s, not vendor maximum
-ratings. Non-finite values, unsupported axes and out-of-range commands are
-rejected. `ControlSink` checks the schema, TTL, observation age, sequence and
-source priority. Rejected/stale messages never feed the watchdog.
+ratings. Non-finite values fail the contract check. When a command reaches
+the raw bounds check, unsupported axes and out-of-range values are rejected.
+`ControlSink` checks the schema, TTL, observation age, sequence and
+source priority. The chassis rechecks pre-session frames read-only with
+the current clock and original timestamps. Invalid contract or TTL parameters
+count once as `REJECTED`. The same applies if the observation timestamp is
+missing, invalid or more than 100 ms in the future. Command expiry takes
+precedence over observation expiry, and both precede raw bounds. Expiry
+counts once as `DROPPED`. `last.reason` reports the first expiry, its age
+and limit, and the session boundary. No axis is checked after expiry.
+If the frame reaches raw bounds, a violation counts once as `REJECTED` and
+reports the first offending axis, value, limits and session boundary.
+A frame refused solely for predating the transition counts as `DROPPED`.
+Old frames never actuate, consume a sequence number or renew the watchdog.
+Use the card's `info.counts` alone for message totals.
 
 The control descriptor declares the measured navigation-posture footprint as
 `half_width: 0.275` m (`0.55` m overall width, source `measured`). Navi owns the
@@ -246,16 +301,49 @@ the size tradeoff is required because Tianyi exposes no usable ROS velocity
 subscriber, while discrete REST actions cannot provide continuous combined
 linear/angular servo control.
 
-Bundle startup is inert. MCP/canvas `start` subscribes to the default input,
-or an explicitly provided `input_topic` / first `input_topics` entry. `start`
-also accepts the settings advertised by `config`, including `dry_run: false`;
-they are checked and applied before the SDK connection opens. Omitted settings
+Bundle startup is inert. MCP/canvas `start` requires exactly one explicit
+velocity topic. If supplied together, `input_topic` and the sole entry in
+`input_topics` must agree. There is no fallback topic. Connect only Navi's
+chassis `cmd` port. The head port can send a pure yaw with the same six axes.
+Check that port 0 actually targets the chassis. When supplied at the top
+level, in `control_interface` or in their groups, `format` must be
+`control/velocity` and `resource` must be `base`. Group frames must match
+`base_link` when declared. Legacy base frames may omit these fields.
+[Core #562](https://github.com/4paradigm/phanthymotus/pull/562) declares the
+target and [driver #1082](https://github.com/4paradigm/phanthymotus-driver/pull/1082)
+checks it in the shared receiver. Retire the temporary source and topic
+vetoes only once all supported producers and relays preserve per-frame
+targets, receivers reject conflicts, the canvas blocks mismatches and
+cross-wiring tests pass in both directions. Until then the chassis rejects
+`/head_cmd` suffixes and `mcp__actucore__navi_head`, and the head rejects
+`/navi/cmd` suffixes even on custom topics. Without a declared target,
+pure yaw on the same port can be indistinguishable. Wire the head to port 2.
+
+**The shipped configuration already sets `enabled: true` and `dry_run: true`.**
+Once authorized for hardware testing, an enabled installation can switch to
+`dry_run: false` with `config` or explicit `start` settings without restarting
+the container. Settings are checked before opening the SDK. Omitted settings
 retain deployment or previously configured values. Form defaults reflect those
 current settings, and a successful start preserves them for a later stop/start.
 An SDK connection failure is returned as an error, without silently succeeding
 in dry-run. Starting an already paused/yielded session does not resume it.
 
-**New cards default to dry-run.** Dry-run does not launch/connect the SDK worker or
+**Legacy mounts missing `plugins.loco_servo` or its `enabled` key are dry-run
+only.** With a ROS receiver and valid settings, upgrading adds the card
+to `tools/list` and the canvas by default, and `info.dry_run_only`
+is true. The driver forces `dry_run: true` on this path. A mounted
+`dry_run: false` triggers a warning and has no effect.
+Both `config` and `start` reject requests to disable dry-run. To change this
+deployment setting, first obtain authorization, set `enabled: true`, review
+the saved `dry_run` value and restart the container. Explicit `enabled: false`
+hides the card. Otherwise, a missing ROS receiver causes a startup warning
+and skips registration. A non-boolean enable flag also warns and skips the card.
+An explicit null or list differs from an omitted section. If the section is
+malformed or a toggle or speed setting fails validation, the bundle logs the
+problem and skips this card only. Check the startup log for `plugins.loco_servo`,
+correct the mounted settings and restart. No fallback limits are applied.
+
+Starting in dry-run does not launch or connect the SDK worker or
 create a chassis action. Turning dry-run off while running first requires a
 successful read-only SDK connection. Connection alone creates no motion action.
 An incompatible SDK/firmware, a disconnected SDK endpoint, or a failed SDK action
@@ -287,7 +375,9 @@ properties for a planner to consume, not operator tuning knobs. Tianyi leaves
 the block absent until the response has been measured or obtained from a
 traceable vendor specification; it does not publish guessed timing values.
 
-Input TTL and observation age (600ms) are admission checks: an already-stale
+The input TTL must be positive and at most 1000ms, the cancellation window.
+Every command requires `obs_stamp_ms`. TTL and observation age (600ms) are
+admission checks. An already-stale
 command is dropped and cannot resume motion or renew the watchdog. Once
 admitted, a command no longer stops motion at its producer's per-frame TTL
 (commonly 200ms). Its execution deadline ends 500ms after the original
@@ -554,10 +644,19 @@ not establish that another controller took over; inspect the recorded details.
 
 ### First deployment checks
 
+Before upgrading, check Navi and any relay. The chassis now refuses messages
+with missing `obs_stamp_ms` or `ttl_ms` above 1000. Upgrade or correct the
+producer first. Preserve the actual observation time in Unix milliseconds
+and use a positive TTL no greater than 1000 ms. An observation aged 600 ms
+or more is stale. If `counts.received` increases while `counts.accepted`
+stays flat, inspect `last.reason`, the timestamps, clock sync and transport
+delay in dry-run before any separately authorized hardware test.
+
 1. Keep **空跑 = Yes**, start the canvas and issue a navi goal. `received`,
    `accepted` and `dry_run_commands` should increase; `published` stays zero.
    Navi's blocked detector can fire because dry-run intentionally causes no motion.
-2. In a controlled hardware test, turning dry-run off must report
+2. For an authorized hardware test, verify `dry_run_only: false` first.
+   After starting with dry-run off, check for
    `backend.type = slamware_sdk`, `connected = true`, and no backend error.
    Check odometry against small vx-only, wz-only and combined commands.
 3. Test zero, pause, stop, input loss, worker loss, and transfer to/from nav/home
@@ -571,6 +670,29 @@ Official references: [platform and heartbeat API](https://developer.slamtec.com/
 
 ## Head servo card
 
+**头部接线与排错**。天轶 `head_servo` 优先接 Navi 端口 2 的
+`head_cmd`（`control/head_velocity`）。先保持空跑，启动后用 `info`
+核对话题和 `counts.accepted`。
+传入 `input_topics` 时只能有一路，同时传 `input_topic` 时必须一致。多路、
+冲突或以 `/navi/cmd` 结尾的接线会在启动工作进程前报错。
+
+若在自定义话题使用 Navi 端口 0 控头，来源 `mcp__actucore__navi`
+每帧顶层都须同时带 `format: control/head_velocity` 和 `resource: head`。
+只有提供逐帧标记的 Core 或兼容生产端才支持这种接法，旧版缺任一项请改接端口 2。其余合法头部流仍可省略这两项。
+命令、描述回显及分组中的显式声明须一致，`frame` 和 `frame_id` 须指向
+`head_link`。检查失败时查看 `last.reason`。来源和话题检查只用于兼容旧版，
+不授予实动权限。若转发端同时更换话题、改写来源并省略目标信息，
+单凭纯偏航数值无法判断它要控制哪个部位。
+
+随包 `plugins.head_servo` 默认启用且空跑。旧挂载缺少 `enabled` 或明确关闭时
+保留关闭。启用后若缺少 ROS 接收端，启动日志会提示 `plugins.head_servo 缺少 ROS 接收端`。
+缺接收端、配置段类型错误、开关非布尔值或限值错误时，工具包会跳过
+头部卡。启动、暂停恢复和切换空跑状态后，须等待时间戳严格晚于切换毫秒的新帧。
+恢复或切换空跑状态保留各来源已接受的序号，系统时钟回拨也不会降低会话时间下限。
+头部沿用原有计数规则。早于会话下限的帧由共享控制器拒绝，`last.reason` 含
+`predates`，计入 `counts.rejected`。底盘对仅因早于会话下限被丢弃的帧计入 `counts.dropped`。
+两者都不会执行旧帧。
+
 `head_servo` is a continuous angular-velocity actuator for Tianyi 2.0's head
 (`head_link`, domain-42 `control/head_velocity` input -> domain-0 `/head/cmd_pos`
 position increments). It accepts `motus.control/1` `twist` messages using `wy`
@@ -582,9 +704,16 @@ position increments). It accepts `motus.control/1` `twist` messages using `wy`
   head motion occurs until `dry_run: false` is explicitly set in `start` or
   `config`.
 - **Lifecycle & arbitration**: bundle startup is inert; only MCP/canvas `start`
-  with an explicit `input_topic` (wired from a `control/head_velocity` producer
-  such as `navi` port 2) subscribes to the stream—unwired `start` fails closed
-  without falling back to a hardcoded topic. `head_servo` and
+  with one explicit `control/head_velocity` stream subscribes. A single
+  `input_topics` entry and `input_topic` must agree if both are supplied.
+  Prefer Navi port 2 (`head_cmd`). The card rejects `/navi/cmd` suffixes at
+  start. On a custom topic, the port 0 source `mcp__actucore__navi` needs
+  both `format: control/head_velocity` and `resource: head` at the top of
+  every frame. This requires Core #562 or an equivalent producer. With
+  older Core versions, use port 2. Explicit targets in
+  messages, echoes and groups must agree and frames must match `head_link`.
+  These compatibility checks cannot distinguish unlabeled yaw
+  commands if a relay changes both topic and source. `head_servo` and
   `head` / `head_gesture` share atomic bidirectional arbitration: active head
   gestures block `head_servo` start/resume, and a running `head_servo` blocks
   discrete head/gesture motions until paused or stopped.
@@ -598,8 +727,18 @@ position increments). It accepts `motus.control/1` `twist` messages using `wy`
   watchdog, `pause`, and `stop` each publish a single feedback-anchored hold
   command so the motor controller stops immediately without coasting to the
   `max_lead_deg` lookahead, and live `config` updates call
-  `ControlSink.reconfigure()` in place so sequence arbitration and
-  `max_delta_per_step` baselines survive.
+  `ControlSink.reconfigure()` in place. Limit-only updates keep the slew
+  baseline. Start, resume and dry-run changes require a command stamped
+  strictly after the transition millisecond. Resume and mode changes keep
+  sequence and priority history and restart the velocity ramp from zero.
+  Clock rollback cannot lower the session's minimum timestamp. For compatibility
+  the head keeps the sink's `REJECTED` verdict and `counts.rejected` for
+  pre-session frames (`predates`). The chassis counts a session-only drop in
+  `counts.dropped`. Neither card executes the frame.
+- The bundled head card is enabled in dry-run. An omitted or false
+  `plugins.head_servo.enabled` keeps the head card off. If enabled without a
+  ROS receiver, the head card is skipped with a startup warning. A malformed
+  section, toggle or limit also generates a warning and skips only this card.
 
 ## Head camera snapshot card
 

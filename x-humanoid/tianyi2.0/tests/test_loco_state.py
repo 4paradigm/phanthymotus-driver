@@ -351,7 +351,7 @@ class PluginTests(unittest.TestCase):
         namespace = {"DualDomainROS2": object, "_lifecycle": lifecycle, "os": os}
         exec(compile(ast.Module(body=[node], type_ignores=[]), "main.py", "exec"), namespace)
         ros = types.SimpleNamespace(ctx_core=object(), executor_core=types.SimpleNamespace(add_node=lambda _: None))
-        with patch.dict(sys.modules, {"loco_state": STATE}), patch.dict(
+        with patch.object(sys, "path", [str(ROOT), *sys.path]), patch.dict(sys.modules, {"loco_state": STATE}), patch.dict(
                 os.environ, {"SLAMTEC_URL": "http://chassis-override"}):
             bundle = namespace["TianyiDeviceBundle"](
                 {"slamtec": {"base_url": "http://configured-chassis"},
@@ -359,8 +359,11 @@ class PluginTests(unittest.TestCase):
         try:
             self.assertEqual("http://chassis-override", bundle._plugins[0]._client._base)
             bundle._plugins[0]._client = Client()
-            self.assertEqual(["loco_state"], [tool["name"] for tool in bundle.get_all_tools()])
+            self.assertEqual(["loco_state", "loco_servo"], [tool["name"] for tool in bundle.get_all_tools()])
             bundle.start_all()
+            self.assertTrue(bundle._loco_servo.dispatch("info", {})["dry_run"])
+            self.assertIsNone(bundle._loco_servo._process)
+            self.assertFalse(bundle._loco_servo.reserves_chassis())
             wait_for(lambda: bundle._plugins[0]._odom_pub.messages)
             self.assertEqual(2, len(bundle.dispatch("loco_state", {"action": "info"})["topic_out"]))
             self.assertEqual({"state": "idle"}, bundle.dispatch("loco_state", {"action": "stop"}))

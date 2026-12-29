@@ -42,7 +42,7 @@ import time
 from types import SimpleNamespace
 import uuid
 
-from loco_servo import (CONFIG_KEYS, LocoServoPlugin as _Core, TOGGLES,
+from loco_servo import (CONFIG_KEYS, LocoServoPlugin as _Core,
                         _validated_min_vx, _validated_speed_preset)
 
 from slamtec_velocity import SlamtecVelocityBackend
@@ -135,8 +135,8 @@ class _ControlOutbox:
 
 
 class _HeadlessController(_Core):
-    def __init__(self, config, namespace):
-        super().__init__(config, namespace, None)
+    def __init__(self, config, namespace, *, dry_run_only=False):
+        super().__init__(config, namespace, None, dry_run_only=dry_run_only)
         self._standing_lock = threading.Lock()
         self._pending_standing = None
 
@@ -212,7 +212,8 @@ def _child(control_fd, data_fd):
             if core is None:
                 if request.get("op") != "init":
                     raise ValueError("controller must be initialized first")
-                core = _HeadlessController(request["config"], request["namespace"])
+                core = _HeadlessController(request["config"], request["namespace"],
+                                           dry_run_only=request["dry_run_only"])
                 gate["session"] = request["session"]
                 receiver = threading.Thread(target=receive, name="velocity-ipc", daemon=True)
                 receiver.start()
@@ -276,10 +277,10 @@ def _child(control_fd, data_fd):
 
 
 class LocoServoPlugin:
-    def __init__(self, config, namespace, ros2, conflict=None):
+    def __init__(self, config, namespace, ros2, conflict=None, *, dry_run_only=False):
         self._config, self._namespace, self._ros2 = dict(config), namespace, ros2
         self._conflict = conflict or (lambda: "")
-        self._model = _Core(config, namespace, ros2)
+        self._model = _Core(config, namespace, ros2, dry_run_only=dry_run_only)
         self._rpc_lock = threading.RLock()
         self._state_lock = threading.RLock()
         self._process = self._control_socket = self._data_socket = None
@@ -327,7 +328,8 @@ class LocoServoPlugin:
             child_data.close()
         self._control_socket, self._data_socket = parent_control, parent_data
         self._sender_stop, self._sender_wake = threading.Event(), threading.Event()
-        self._rpc("init", config=self._config, namespace=self._namespace)
+        self._rpc("init", config=self._config, namespace=self._namespace,
+                  dry_run_only=self._model._dry_run_only)
         self._sender = threading.Thread(target=self._send_loop, name="tianyi-loco-ipc", daemon=True)
         self._sender.start()
 
@@ -465,9 +467,14 @@ class LocoServoPlugin:
             # its admission epoch. They are not transport/SDK failures.
             try:
                 json.dumps(args, allow_nan=False)
+                if action == "start":
+                    from loco_servo import _validated_input_topic
+                    topic = _validated_input_topic(args)
+                    if (self._process is not None and self._last_info.get("input")
+                            and topic != self._last_info["input"]):
+                        raise ValueError("stop before changing input_topic")
                 if action in ("start", "config"):
-                    if any(key in args and type(args[key]) is not bool for key in TOGGLES):
-                        raise ValueError("configuration toggles must be boolean")
+                    self._model._validated_toggles(args)
                     _, vx_limit = _validated_speed_preset(
                         args.get("speed_preset", self._model._speed_preset),
                         self._model._max_vx)
@@ -476,7 +483,8 @@ class LocoServoPlugin:
                     for key, current in zip(("linear_acceleration", "angular_acceleration"),
                                             self._model._accel):
                         self._model._positive(args, key, current)
-                    from loco_servo import _validated_wz_limit
+                    from loco_servo import _validated_min_wz, _validated_wz_limit
+                    _validated_min_wz(args.get("min_wz", self._model._min_wz), self._model._max_wz)
                     _validated_wz_limit(args.get("wz_limit", self._model._wz_limit), self._model._max_wz)
             except (ValueError, TypeError) as exc:
                 return {"state": "error", "error": str(exc)}

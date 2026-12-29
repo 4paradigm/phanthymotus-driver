@@ -514,25 +514,57 @@ class TianyiDeviceBundle:
         self._base_command_lock = _threading.RLock()
         self._base_owner = ""
         self._loco_servo = None
-        if plugins_cfg.get("loco_servo", {}).get("enabled", False):
+        servo_cfg = plugins_cfg.get("loco_servo", {})
+        if not isinstance(servo_cfg, dict):
+            print("[bundle] plugins.loco_servo 必须为配置映射，跳过底盘伺服卡", flush=True)
+        elif not isinstance(servo_cfg.get("enabled", True), bool):
+            print("[bundle] plugins.loco_servo.enabled 必须为布尔值，跳过底盘伺服卡", flush=True)
+        elif ros2 is None and servo_cfg.get("enabled", True):
+            print("[bundle] plugins.loco_servo 缺少 ROS 接收端，跳过底盘伺服卡", flush=True)
+        elif servo_cfg.get("enabled", True):
             from loco_servo_process import LocoServoPlugin
-            self._loco_servo = LocoServoPlugin(
-                plugins_cfg["loco_servo"], namespace, ros2,
-                conflict=self._base_motion_problem)
-            self._plugins.append(self._loco_servo)
-            print("[bundle] LocoServoPlugin loaded")
+            # Missing deployment opt-in permits inspection and dry runs only.
+            dry_run_only = "enabled" not in servo_cfg
+            try:
+                servo = LocoServoPlugin(
+                    servo_cfg, namespace, ros2,
+                    conflict=self._base_motion_problem, dry_run_only=dry_run_only)
+            except (ValueError, TypeError, OverflowError) as exc:
+                # A bad mount must neither disable the MCP bundle nor silently
+                # replace the operator's limits with a default configuration.
+                print(f"[bundle] plugins.loco_servo 配置无效，跳过底盘伺服卡。"
+                      f"{type(exc).__name__} {str(exc)[:240]!r}", flush=True)
+            else:
+                if dry_run_only and servo_cfg.get("dry_run") is False:
+                    print("[bundle] loco_servo 缺少 enabled，dry_run: false 不生效。"
+                          "仅允许空跑，实动需在部署配置中明确 enabled: true 并重启", flush=True)
+                self._loco_servo = servo
+                self._plugins.append(servo)
+                print("[bundle] LocoServoPlugin loaded")
 
         self._head_command_lock = _threading.RLock()
         self._head_servo = None
-        if plugins_cfg.get("head_servo", {}).get("enabled", False):
+        head_cfg = plugins_cfg.get("head_servo", {})
+        if not isinstance(head_cfg, dict):
+            print("[bundle] plugins.head_servo 必须是配置对象，跳过头部伺服卡", flush=True)
+        elif not isinstance(head_cfg.get("enabled", False), bool):
+            print("[bundle] plugins.head_servo.enabled 必须为布尔值，跳过头部伺服卡", flush=True)
+        elif ros2 is None and head_cfg.get("enabled", False):
+            print("[bundle] plugins.head_servo 缺少 ROS 接收端，跳过头部伺服卡", flush=True)
+        elif head_cfg.get("enabled", False):
             from head_servo_process import HeadServoPlugin
-            self._head_servo = HeadServoPlugin(
-                plugins_cfg["head_servo"], namespace, ros2,
-                conflict=self._head_motion_problem)
-            if self._head_gesture is not None:
-                self._head_gesture.set_head_owner(self._head_servo.reserves_head)
-            self._plugins.append(self._head_servo)
-            print("[bundle] HeadServoPlugin loaded")
+            try:
+                head = HeadServoPlugin(
+                    head_cfg, namespace, ros2, conflict=self._head_motion_problem)
+            except (ValueError, TypeError, OverflowError) as exc:
+                print(f"[bundle] plugins.head_servo 配置无效，跳过头部伺服卡。"
+                      f"{type(exc).__name__} {str(exc)[:240]!r}", flush=True)
+            else:
+                self._head_servo = head
+                if self._head_gesture is not None:
+                    self._head_gesture.set_head_owner(head.reserves_head)
+                self._plugins.append(head)
+                print("[bundle] HeadServoPlugin loaded")
 
         self._head_motions_for = self._plugins
         self._head_motions = self._build_head_motions()
