@@ -193,6 +193,7 @@ class CardTests(unittest.TestCase):
         self.assertEqual(schema["x-completion"]["actions"], ["weigh"])
         self.assertEqual(self.card.dispatch("weigh", {})["code"], "confirmation_required")
         self.assertEqual(self.card.dispatch("cancel", {})["code"], "unsupported_action")
+        self.assertEqual(self.card.dispatch("config", {})["code"], "unsupported_action")
 
     def test_calibration_status_matches_scale_validation(self):
         self.card.motion_config.return_value = {"speed_percent": 10}
@@ -272,6 +273,59 @@ class CardTests(unittest.TestCase):
         self.assertFalse(reply["moved"])
         self.card.arm.command.assert_not_called()
         self.card.arm.motion_lock.release.assert_called_once()
+
+    def test_prepare_does_not_block_read_or_interrupt(self):
+        self.configure_station()
+        lock = self.card.arm.motion_lock = threading.Lock()
+        sampling = threading.Event()
+        result = {}
+
+        def sample(cancel):
+            sampling.set()
+            if cancel.wait(3):
+                raise weigh.MeasurementError("cancelled", "已取消采样")
+            return window(2)
+
+        def prepare():
+            result.update(self.card.dispatch("prepare", {"confirm": True}))
+
+        with patch.object(WristScale, "sample", side_effect=sample):
+            for action, fresh in (("stopmotion", True), ("stop", False)):
+                with self.subTest(action=action):
+                    self.card.inputs.info.return_value = {"fresh": fresh}
+                    sampling.clear()
+                    result.clear()
+                    worker = threading.Thread(target=prepare)
+                    worker.start()
+                    try:
+                        self.assertTrue(sampling.wait(2))
+                        self.assertTrue(self.card.dispatch("read", {})["busy"])
+                        for name, args in (("start", {}), ("prepare", {"confirm": True}),
+                                           ("reset", {"confirm": True}),
+                                           ("weigh", {"target": "pear", "confirm_motion": True})):
+                            self.assertEqual(self.card.dispatch(name, args)["code"], "busy")
+                        self.assertTrue(lock.locked())
+                        reply = self.card.dispatch(action, {})
+                    finally:
+                        worker.join(3)
+                    self.assertFalse(worker.is_alive())
+                    self.assertEqual(result["code"], "cancelled")
+                    self.assertFalse(lock.locked())
+                    self.assertFalse(self.card.dispatch("read", {})["busy"])
+                    self.assertEqual(reply["state"], "ready" if fresh else "idle")
+                    if action == "stopmotion":
+                        self.card.inputs.stop.assert_not_called()
+        self.card.inputs.stop.assert_called_once()
+        self.card.arm.command.assert_not_called()
+
+    def test_prepare_releases_arm_after_sensor_failure(self):
+        self.configure_station()
+        lock = self.card.arm.motion_lock = threading.Lock()
+        with patch.object(WristScale, "sample", side_effect=[OSError("offline"), window(2), window(2)]):
+            self.assertEqual(self.card.dispatch("prepare", {"confirm": True})["code"], "preflight_failed")
+            self.assertFalse(lock.locked())
+            self.assertEqual(self.card.dispatch("prepare", {"confirm": True})["state"], "ready")
+        self.assertFalse(lock.locked())
 
     def test_label_conflict(self):
         pear = dict(name="pear", position=[0, 0], confidence=.9)

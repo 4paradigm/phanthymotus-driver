@@ -69,11 +69,12 @@ class Gripper:
                 matches = 0
             self.motion.cancel.wait(0.15)
 
-    def move(self, position):
+    def move(self, position) -> None:
         self.state()
         self.send("rm_set_hand_follow_pos", [position, 0, 0, 0, 0, 0], True)
         if position != 0:
-            return self.wait_for_position(position)
+            self.wait_for_position(position)
+            return
         # An object may prevent zero opening; do not gate lifting on it.
         closed_after = time.monotonic() + 1.0
         while True:

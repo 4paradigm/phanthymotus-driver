@@ -122,9 +122,15 @@ class TransferTests(unittest.TestCase):
     def test_close_waits_one_second(self):
         transfer = self.weigh_transfer()
         started = self.now
-        transfer.gripper.move(0)
+        self.assertIsNone(transfer.gripper.move(0))
         self.assertGreaterEqual(self.now - started, 1.0)
         self.assertLess(self.now - started, 1.15)
+
+    def test_open_waits_for_position(self):
+        gripper = self.weigh_transfer().gripper
+        with mock.patch.object(gripper, "wait_for_position", wraps=gripper.wait_for_position) as wait:
+            self.assertIsNone(gripper.move(1000))
+        wait.assert_called_once_with(1000)
 
     def test_replay_uses_measured_grasp_and_leaves_gripper_open(self):
         transfer = self.weigh_transfer()
