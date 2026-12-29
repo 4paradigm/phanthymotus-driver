@@ -1027,7 +1027,7 @@ def build_plugins(config: dict, namespace: str, ros2):
     from cards import ModelPlugin, MotionGate, BaseDrivePlugin, LocoStatePlugin, FactoryMotionPlugin
     from lift import LiftPlugin
     from chest_panel import ChestPanelPlugin
-    from base_servo import BaseServoPlugin
+    from base_servo import BaseServoPlugin, FootprintError
     from controlled_spatial import ControlledSpatial
     from spatial_map import SpatialMapPlugin
     from camera import CameraCard, StereoCameraCard
@@ -1047,8 +1047,12 @@ def build_plugins(config: dict, namespace: str, ros2):
         # cannot inherit an opt-in to physical control from a missing switch.
         if 'enabled' not in servo:
             servo = dict(servo, dry_run=True)
-        stream = BaseServoPlugin(servo,plugins.get('base_drive',{}),namespace,ros2,worker,gate,
-                                 live_enabled='enabled' in servo)
+        try:
+            stream = BaseServoPlugin(servo,plugins.get('base_drive',{}),namespace,ros2,worker,gate,
+                                     live_enabled='enabled' in servo)
+        except FootprintError as error:
+            logging.getLogger(__name__).warning(
+                'plugins.base_servo.footprint 配置错误，伺服卡未注册。请核对尺寸与来源，estimate 仅可空跑。%s', error)
     elif not isinstance(servo,dict) or servo.get('enabled') is not False:
         logging.getLogger(__name__).warning('plugins.base_servo.enabled must be a boolean; card disabled')
     if enabled('arm_gesture'):

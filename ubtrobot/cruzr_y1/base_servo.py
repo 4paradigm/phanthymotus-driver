@@ -57,6 +57,10 @@ def _input_topic(args, default):
     return topic
 
 
+class FootprintError(ValueError):
+    """A body declaration that cannot be used for this servo mode."""
+
+
 def descriptor(config, drive):
     hz = finite_number(config.get('expected_hz',10), 'expected_hz')
     vx = finite_number(drive.get('max_linear_speed_mps',.1), 'max_linear_speed_mps')
@@ -74,13 +78,16 @@ def descriptor(config, drive):
               'description':f'前后与横移合速度不得超过 {vx:g} m/s，转向上限 {wz:g} rad/s，超限整帧拒绝。'}
     footprint = config.get('footprint')
     if footprint is not None:
-        if not isinstance(footprint, dict) or footprint.get('source') not in ('vendor-spec','measured'):
-            raise ValueError('base_servo_footprint_source_required')
-        dimensions = {k: finite_number(footprint.get(k), k)
-                      for k in ('half_width', 'half_length', 'turn_radius_m')}
+        if not isinstance(footprint, dict) or footprint.get('source') not in ('vendor-spec','measured','estimate'):
+            raise FootprintError('base_servo_footprint_source_required')
+        try:
+            dimensions = {k: finite_number(footprint.get(k), k)
+                          for k in ('half_width', 'half_length', 'turn_radius_m')}
+        except (ValueError, OverflowError) as error:
+            raise FootprintError(f'invalid_base_servo_footprint: {error}') from error
         if min(dimensions.values()) <= 0 or dimensions['turn_radius_m'] < max(
                 dimensions['half_width'], dimensions['half_length']):
-            raise ValueError('invalid_base_servo_footprint')
+            raise FootprintError('invalid_base_servo_footprint')
         result['footprint'] = dict(dimensions, source=footprint['source'])
     parse_descriptor(result)
     return result
@@ -126,9 +133,7 @@ class BaseServoPlugin:
         self.owner=None
         self.topic=''
         self.live_enabled = live_enabled is True
-        self.dry_run=config.get('dry_run',True)
-        if type(self.dry_run) is not bool:
-            raise ValueError('dry_run_must_be_boolean')
+        self.dry_run=self._dry_setting(config.get('dry_run',True))
         self.output=ZERO
         self.deadline=0
         self.last_apply=0
@@ -675,6 +680,8 @@ class BaseServoPlugin:
             raise ValueError('dry_run_must_be_boolean')
         if not dry and not self.live_enabled:
             raise ValueError('base_servo_explicit_enabled_true_required')
+        if not dry and self.raw.get('footprint', {}).get('source') == 'estimate':
+            raise FootprintError('base_servo_estimated_footprint_requires_dry_run')
         return dry
 
     def _activate(self, action, args, generation):
@@ -685,6 +692,7 @@ class BaseServoPlugin:
         if resume:
             if not self.running or not self.paused:
                 raise RuntimeError('pause_active_servo_before_resume')
+            self._dry_setting(dry)
             if _input_topic(args, self.topic) != self.topic or 'dry_run' in args:
                 raise ValueError('resume_requires_unchanged_topic_and_settings')
         else:

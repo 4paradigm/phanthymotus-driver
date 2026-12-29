@@ -66,6 +66,37 @@ class CanvasTests(unittest.TestCase):
                     self.assertIn('enabled',result['error'])
                 self.assertTrue(bundle.dispatch('base_servo',{'action':'info'})['dry_run'])
 
+    def test_estimated_footprint_roundtrips_in_dry_run_only(self):
+        body = dict(half_width=.41, half_length=.52, turn_radius_m=.7, source='estimate')
+        self.card = BaseServoPlugin({'footprint':body}, {}, 'test', self.ros, self.worker, MotionGate())
+        self.assertEqual(body, self.card.get_tool()['control_interface']['footprint'])
+        for action, args in (('config',dict(dry_run=False)),
+                             ('start',dict(dry_run=False,confirm_motion=True))):
+            result = self.card.dispatch(action, args)
+            self.assertIn('estimated_footprint',result['error'])
+            self.assertTrue(self.card.dry_run)
+        self.node.create_subscription.assert_not_called()
+        self.activate()
+        self.assertTrue(self.card.dry_run)
+        self.card.dispatch('stop', {})
+        self.worker.call.assert_not_called()
+
+    def test_bad_footprint_only_disables_servo(self):
+        from main import canvas_plugins
+        body = dict(half_width=.41, half_length=.52, turn_radius_m=.7, source='measured')
+        for bad in (dict(body,source='unknown'), dict(body,half_length=True),
+                    dict(body,turn_radius_m=.1),dict(body,source='estimate')):
+            cfg = {'plugins':{'base_servo':{'enabled':True,'footprint':bad,'dry_run':False},
+                              'base_drive':{'enabled':True},'camera':{'enabled':True}}}
+            with self.assertLogs('device',level='WARNING') as log:
+                bundle = DriverBundle(canvas_plugins(cfg,'test',self.ros))
+            names = [tool['name'] for tool in bundle.get_all_tools()]
+            self.assertIn('camera',names)
+            self.assertIn('base_drive',names)
+            self.assertNotIn('base_servo',names)
+            self.assertIn('plugins.base_servo',str(log.output))
+            self.assertIn('footprint',str(log.output))
+
     def test_synthetic_footprint_requires_source_and_consistent_geometry(self):
         self.assertNotIn('footprint', descriptor({},{}))
         body = dict(half_width=.41, half_length=.52, turn_radius_m=.7, source='measured')
