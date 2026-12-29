@@ -119,7 +119,9 @@ M20_INSPECTION_CAMERA_ENABLED=true
 M20_HIKVISION_ALLOW_INSECURE_RTSP=true
 ```
 
-两个开关只覆盖镜像中 `inspection_camera` 的对应设置。去除首尾空白并忽略大小写后，只有 `true` 表示开启。使用镜像默认地址、端口与通道时无需另行挂载配置。其他取流地址需在完整的 Driver 配置中设置 `host`、`rtsp_port` 和 `rtsp_channel_id`，通过现有 `CONFIG_PATH` 指向容器可读的配置文件。实测 RTSP 102 使用明文 TCP，Digest 认证交换和视频没有传输加密。画布不能授予传输权限。
+两个开关只覆盖镜像中 `inspection_camera` 的对应设置。去除首尾空白并忽略大小写后，只有 `true` 表示开启。实测 RTSP 102 使用明文 TCP，Digest 认证交换和视频没有传输加密。画布不能授予传输权限。
+
+标准部署从镜像内的 `config.yaml` 读取相机地址 `host`、端口 `rtsp_port` 和通道 `rtsp_channel_id`。需要变更时，维护者应修改 `inspection_camera` 下的对应字段，重新构建 M20 镜像，并通过正式部署流程发布。部署片段只为相机挂载只读凭据目录。手工修改生成的 Compose 文件会在重新部署时被覆盖。
 
 相机凭据沿用宿主机专属目录 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，与[仓库中其他驱动的私有配置](../../lejurobot/kuavo5-w/deploy/service.yml)一样，独立于共享数据目录。升级时无需迁移凭据。仅在启用相机前由管理员准备该目录和文件。
 
