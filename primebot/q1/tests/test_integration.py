@@ -67,6 +67,10 @@ class IntegratedEntryContract(unittest.TestCase):
             ({"enabled": False, "allow_live": True}, False, False),
             ({"enabled": "false"}, False, False), (None, False, False),
             ({}, True, False), ({"allow_live": "true"}, True, False),
+            ({"allow_live": True}, True, False), ({"enabled": True}, True, False),
+            ({"enabled": True, "allow_live": "true"}, True, False),
+            ({"enabled": True, "allow_live": 1}, True, False),
+            ({"enabled": 1, "allow_live": True}, False, False),
             ({"enabled": True, "allow_live": True}, True, True),
         ):
             with self.subTest(config=config):

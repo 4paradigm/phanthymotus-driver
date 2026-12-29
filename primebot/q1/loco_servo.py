@@ -27,8 +27,10 @@ INTERFACE = {
     "limits": {"lower": list(LOWER), "upper": list(UPPER),
                # Driver rejection floors for Navi, not measured gait thresholds.
                "min_magnitude": list(MIN_BY_AXIS),
-               # One minimum per step in the axis unit. The parser requires
-               # positive steps even for vz/wx/wy, whose bounds stay zero.
+               # One input floor is the smallest step that can leave zero
+               # without falling back into the deadband. This limits changes
+               # per accepted command, not physical acceleration. The parser
+               # needs positive steps even for vz/wx/wy, whose bounds stay zero.
                "max_delta_per_step": [MIN_LINEAR_M_S] * 3 + [MIN_YAW_RAD_S] * 3,
                "zero_immediate": True},
     "rate": {"max_hz": 20, "expected_hz": 10, "watchdog_ms": WATCHDOG_MS,
@@ -112,7 +114,11 @@ class TwistGate:
                     or any(fields.get(k, INTERFACE[k]) != INTERFACE[k] for k in
                            ("mode", "dof", "joint_names", "frame", "units"))):
                 raise ValueError("仅接收 base_link 机身系、m/s 和 rad/s 的底盘速度")
-        source = message["source"].strip()
+        source = message["source"]
+        # The sink uses the exact wire string for ownership and sequence checks.
+        if source != source.strip():
+            self._count_rejected()
+            raise ValueError("source 首尾不能有空白字符")
         priority = message.get("priority", 0)
         if type(priority) not in (float, int) or not math.isfinite(priority):
             raise ValueError("优先级无效")

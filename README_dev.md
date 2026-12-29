@@ -1952,6 +1952,11 @@ There are fourteen bundles here. A safety chain copied fourteen times diverges
 fourteen ways, and the copy that drifts is the one on the robot nobody is
 watching.
 
+For Q1, see [the velocity receiver](primebot/q1/loco_servo.py). The AS2-W
+example and its configuration restrictions below refer to
+[PR #1062](https://github.com/4paradigm/phanthymotus-driver/pull/1062).
+Check the installed AS2-W version before relying on those settings.
+
 ```python
 from common.control import ControlSink
 

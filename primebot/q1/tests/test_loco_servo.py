@@ -1460,6 +1460,47 @@ def test_open_budget_preserves_teaching_reservation():
     link._conn.send.assert_not_called()
 
 
+@pytest.mark.parametrize("source", [" navi", "navi ", "\tnavi", "navi\u3000"])
+@pytest.mark.parametrize("queued", [False, True])
+def test_padded_source_cannot_claim_renew_or_replace_brake(clock, source, queued):
+    card = LocoServoCard(Mock(), Mock(), queued)
+    card.state = "running"
+    card.token = "live" if queued else None
+    card.gate = gate = TwistGate()
+    assert gate.submit(command(7, source="navi", ttl_ms=90)) is not None
+    clock[0] += .06
+    if queued:
+        with gate.condition:
+            gate.enqueue(command(8, 0., source="navi"))
+    pending = gate.pending
+    # A competing high-priority frame, even a zero, must fail before arbitration.
+    bad = command(8, 0. if queued else .5, source=source, priority=99, ttl_ms=300)
+    card._receive(gate, json.dumps(bad))
+    assert gate.last["verdict"] == "rejected" and "source" in gate.last["reason"]
+    assert gate.sink.stats()["counters"]["rejected"] == 1
+    assert gate.sink.stats()["holder"] == "navi" and gate.sink._seq_by_source == {"navi": 7}
+    assert gate.pending is pending and gate.values[0] == .2
+    card.link.request.assert_not_called()
+    clock[0] += .031
+    gate.tick()
+    assert gate.values == ZERO and gate.sink.holding  # original 90 ms deadline
+    assert gate.submit(command(8, source="navi")) is not None
+
+
+def test_command_steps_require_fresh_frames_and_stop_without_ramp(clock):
+    gate = TwistGate()
+    assert gate.submit(command(1, .5)) and gate.values[0] == .2
+    clock[0] += .049
+    assert gate.submit(command(2, .5)) is None and gate.values[0] == .2
+    clock[0] += .002
+    assert gate.submit(command(2, .5)) and gate.values[0] == .4
+    clock[0] += .051
+    gate.tick()
+    assert gate.values[0] == .4
+    assert gate.submit(command(3, .5)) and gate.values[0] == .5
+    assert gate.submit(command(4, 0.)) and gate.values == ZERO
+
+
 def test_deadband_counts_as_rejection_without_reserving_source(clock):
     gate = TwistGate()
     with pytest.raises(ValueError):

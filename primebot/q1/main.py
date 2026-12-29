@@ -33,7 +33,9 @@ def build_plugins(config, namespace, ros):
     imu = ImuCard(namespace, ros)
     servo = config.get("loco_servo", {})
     enabled = isinstance(servo, dict) and servo.get("enabled", True) is True
-    allow_live = enabled and servo.get("allow_live") is True
+    # Legacy configs can discover the dry-run card. Never infer live permission
+    # from a registration default: both deployment switches must be explicit.
+    allow_live = enabled and "enabled" in servo and servo.get("allow_live") is True
     link = TeleopVendorLink(
         config["ros"]["robot_domain_id"],
         target=partial(run_teleop_link, loco_state_output=state.samples,
