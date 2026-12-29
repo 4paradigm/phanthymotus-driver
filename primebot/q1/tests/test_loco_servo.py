@@ -191,11 +191,11 @@ class AdmissionTest(unittest.TestCase):
 
 
 class CardTest(unittest.TestCase):
-    def test_schema_and_live_start_require_hardware_enablement(self):
-        with patch.dict(os.environ, {}, clear=True):
+    def test_schema_defaults_to_live_with_explicit_dry_run(self):
+        with patch.dict(os.environ, {"Q1_ENABLE_LIVE_SERVO": "0"}, clear=True):
             dry_card = LocoServoCard(Mock(), Mock())
         self.assertFalse(dry_card.hardware_enabled)
-        with patch.dict(os.environ, {"Q1_ENABLE_LIVE_SERVO": "1"}, clear=True):
+        with patch.dict(os.environ, {}, clear=True):
             card = LocoServoCard(Mock(), Mock())
         definition = card.get_tools()[0]
         schema = definition["inputSchema"]
@@ -203,7 +203,7 @@ class CardTest(unittest.TestCase):
         self.assertEqual(definition["name"], LocoServoCard.PREFIX)
         self.assertEqual(definition["topic_in"][0]["format"], "control/velocity")
         self.assertIn("Q1 base velocity servo", definition["description"])
-        self.assertIn("Q1_ENABLE_LIVE_SERVO=1", definition["description"])
+        self.assertIn("Q1_ENABLE_LIVE_SERVO=0", definition["description"])
         self.assertTrue(card.hardware_enabled)
         self.assertIn("motus.control/1 twist [vx, vy, vz, wx, wy, wz]", definition["topic_in"][0]["desc"])
         self.assertNotIn("dry_run", schema["properties"])
@@ -215,7 +215,7 @@ class CardTest(unittest.TestCase):
         self.assertEqual(set(schema["properties"]["action"]["enum"]),
                          {"start", "stop", "pause", "resume", "info"})
         self.assertTrue(schema["x-is-dangerous"])
-        self.assertEqual(set(schema["x-action-params"]), {"info"})
+        self.assertEqual(set(schema["x-action-params"]), {"info", "pause"})
         self.assertEqual(schema["x-hooks"]["on_interrupt_motion"], {"action": "pause"})
         self.assertEqual(schema["x-hooks"]["on_interrupt_all"], {"action": "pause"})
         self.assertNotIn("start", schema["x-action-params"])

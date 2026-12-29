@@ -1663,10 +1663,11 @@ from it.
 ```
 
 `radial` declares a Euclidean norm budget shared by the named axes. The
-shared `ControlSink` proportionally scales an admitted command into that
-radial envelope before applying `max_delta_per_step`. Dimensions declared as
-`advisory` are ignored by the radial calculation because the driver does not
-execute them.
+shared `ControlSink` applies `max_delta_per_step`, then scales the result into
+the radial envelope while projecting it into the per-axis step bounds. If the
+step bounds leave no feasible point within the radial envelope, hard-limit
+validation rejects the command. Dimensions declared as `advisory` are ignored
+by the radial calculation because the driver does not execute them.
 
 `force_torque` must be present **even as `null`**. `parse_descriptor` rejects a
 descriptor that omits it, because omitting it is how a robot ends up assumed to

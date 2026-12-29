@@ -335,7 +335,7 @@ class CameraRgbCard:
                 "capture": "isp", "publish_fps": self.fps,
                 "frame_age_ms": round(age * 1000) if age is not None else None,
                 "frame_id": FRAME_ID, "stamp_source": "received",
-                "error": error or DEVICE_REQUIRED,
+                "error": error,
                 "topic_out": self.outputs,
                 "camera_info": [camera_info(topic=self.topic, id="primebot/q1/camera_rgb-isp", format=JPEG,
                                             width=declared_width, height=declared_height, source="unknown",

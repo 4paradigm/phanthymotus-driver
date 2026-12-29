@@ -144,7 +144,7 @@ class LocoServoCard:
         self.context = ros.ctx_core
         self.stream = self.topic = self.node = None
         self.paused = False
-        self.hardware_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
+        self.hardware_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "1").strip() == "1"
         self._dropped_frames = 0
         self._dropped_frame_reasons = {}
 
@@ -153,15 +153,15 @@ class LocoServoCard:
 
     def get_tools(self):
         schema = action_schema({
-            "start": ([], "Subscribe to the connected velocity stream. Dry-run is the default; set Q1_ENABLE_LIVE_SERVO=1 to enable live vendor output."),
+            "start": ([], "Subscribe to the connected velocity stream. Live vendor output is enabled by default; set Q1_ENABLE_LIVE_SERVO=0 for dry-run."),
             "stop": ([], "Stop the stream and command zero velocity."),
             "info": ([], "Read stream state, active source, last command and output."),
             "pause": ([], "Pause the stream and send a live zero velocity while keeping the subscription."),
             "resume": ([], "Resume the paused velocity stream."),
         }, {})
-        # Keep lifecycle operations in the canvas so a model cannot choose a
-        # topic, stop a live stream, or re-arm hardware control unexpectedly.
-        for lifecycle_action in ("start", "stop", "pause", "resume"):
+        # Keep topic selection and re-arming in the canvas. The model can pause
+        # a live stream through the same zero-velocity path as interrupt hooks.
+        for lifecycle_action in ("start", "stop", "resume"):
             schema["x-action-params"].pop(lifecycle_action)
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "pause"},
@@ -169,7 +169,7 @@ class LocoServoCard:
         definition = tool(
             self.PREFIX,
             "actuator",
-            "Q1 base velocity servo for continuous control. The input is a motus.control/1 twist stream; dry-run is the default. Set Q1_ENABLE_LIVE_SERVO=1 to enable live motion.",
+            "Q1 base velocity servo for continuous control. The input is a motus.control/1 twist stream; live motion is enabled by default. Set Q1_ENABLE_LIVE_SERVO=0 for dry-run.",
             schema,
             topic_in=[{
                 "format": "control/velocity",

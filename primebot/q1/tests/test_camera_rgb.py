@@ -67,6 +67,7 @@ class CameraLifecycleTest(unittest.TestCase):
 
             info = card.dispatch("info", {})
             self.assertEqual(info["state"], "running")
+            self.assertIsNone(info["error"])
             declaration = parse(info["camera_info"][0])
             self.assertEqual((declaration.topic, declaration.format), ("/test_q1/camera_rgb", "image/jpeg"))
             self.assertEqual((declaration.width, declaration.height), (640, 464))

@@ -2,7 +2,7 @@
 import math
 import os
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from threading import Event, Lock, Thread, current_thread
 
 from relative_motion import RelativeMotion, brake_sample, displacement, settled_sample
@@ -87,7 +87,7 @@ class MotionController:
         self.servo_last_publish = 0.0
         self.servo_last_seq = -1
         self.servo_rearm_required = False
-        self.servo_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
+        self.servo_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "1").strip() == "1"
         self.servo_external_motion = False
         # A continuous command may arrive while Q1 is safely standing in a
         # non-WALK biped mode. Mode switching is asynchronous so the vendor
@@ -142,8 +142,6 @@ class MotionController:
                 return {"state": "ready"}
             if action == "stop":
                 self.disabled_tools.add(tool_name)
-                if getattr(self, "servo_transitioning", False):
-                    self._cancel_servo_transition_locked()
                 if self.active_tool == tool_name and self.state["busy"]:
                     self.cancel.set()
                     self.state = {**self.state, "state": "stopping"}
@@ -281,36 +279,41 @@ class MotionController:
         return min(seconds, remaining)
 
     def call(self, client, request, keep=None, *, timeout_sec=None):
-        """Call one service while serializing the non-reentrant ROS executor.
+        """Serialize executor spins within the caller's RPC deadline.
 
-        ``timeout_sec`` is used by the loco-servo source lease path. Keep the
-        upper-body handoff check in the same dispatch critical section so a
-        concurrent stop cannot enter WALK after cancellation.
+        Upper-body entry takes the motion lock before the RPC lock and releases
+        the motion lock after dispatch. Never acquire it while holding only the
+        RPC lock, because the servo path already owns the motion lock.
         """
-        with self.rpc_lock:
-            if timeout_sec is None:
-                available = client.wait_for_service(timeout_sec=self.budget(1))
-            else:
-                # The servo lease has a strict RPC deadline; do not add an
-                # unbounded service-discovery wait before that deadline.
-                available = client.service_is_ready()
-            if timeout_sec is None:
-                self.budget(0)
-            setting_mode = isinstance(request, SetMcAction.Request)
-            entering_upper = setting_mode and request.command.action_desc == waist.CUSTOM_UPPER[0]
-            # A stop can arrive during service discovery. Serialize only entry
-            # dispatch with stop_move while still serializing executor spins.
+        deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
+        if deadline is None:
+            available = client.wait_for_service(timeout_sec=self.budget(1))
+            self.budget(0)
+        else:
+            available = client.service_is_ready()
+        if not available:
+            raise RuntimeError(f"服务不可用：{client.srv_name}")
+        setting_mode = isinstance(request, SetMcAction.Request)
+        entering_upper = setting_mode and request.command.action_desc == waist.CUSTOM_UPPER[0]
+        with ExitStack() as cleanup:
+            # Serialize only entry dispatch with stop_move. All executor users
+            # take the RPC lock after any motion lock they need for dispatch.
             with self.lock if entering_upper else nullcontext():
                 if entering_upper and self.cancel.is_set():
                     raise MotionCancelled()
-                if not available:
-                    raise RuntimeError(f"服务不可用：{client.srv_name}")
+                remaining = self.budget(2) if deadline is None else max(0., deadline - time.monotonic())
+                if not self.rpc_lock.acquire(timeout=remaining):
+                    raise RuntimeError(f"服务超时：{client.srv_name}")
+                cleanup.callback(self.rpc_lock.release)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise RuntimeError(f"服务超时：{client.srv_name}")
                 header = request.header if setting_mode else request.request.header
                 header.stamp = self.node.get_clock().now().to_msg()
                 future = client.call_async(request)
             try:
-                if timeout_sec is not None:
-                    self.executor.spin_until_future_complete(future, timeout_sec=timeout_sec)
+                if deadline is not None:
+                    remaining = max(0., deadline - time.monotonic())
+                    self.executor.spin_until_future_complete(future, timeout_sec=remaining)
                 elif keep is None:
                     self.executor.spin_until_future_complete(future, timeout_sec=self.budget(2))
                 else:
@@ -334,6 +337,7 @@ class MotionController:
             finally:
                 if not future.done():
                     client.remove_pending_request(future)
+
     def read_mode(self, keep=None):
         response = self.call(self.mode, GetMcAction.Request(), keep)
         if response.header.code:

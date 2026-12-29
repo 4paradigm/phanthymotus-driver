@@ -28,7 +28,9 @@ class DeployContract(unittest.TestCase):
             self.assertTrue(device.endswith(":/dev/q1-camera:rw"))
 
     def test_dashboard_fragment(self):
-        self.check((HERE / 'deploy' / 'service.yml').read_text())
+        fragment = (HERE / 'deploy' / 'service.yml').read_text()
+        self.check(fragment)
+        self.assertIn('Q1_ENABLE_LIVE_SERVO: ${Q1_ENABLE_LIVE_SERVO:-1}', fragment)
 
     def test_reader_and_deployment_are_ros2_only(self):
         dockerfile = (HERE / 'Dockerfile').read_text()

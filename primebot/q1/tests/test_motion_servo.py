@@ -1,11 +1,12 @@
 """Q1 servo ownership guards without ROS nodes or robot hardware."""
 import importlib.util
+import os
 from pathlib import Path
 import sys
 import threading
 from types import ModuleType
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 Q1 = Path(__file__).resolve().parents[1]
 ROOT = Q1.parents[1]
@@ -39,6 +40,7 @@ def load_motion_module():
                        qos_profile_sensor_data=Stub())
     rclpy = stub_module("rclpy", create_node=lambda *_args, **_kwargs: None, qos=qos)
     executors = stub_module("rclpy.executors", SingleThreadedExecutor=Stub)
+    srv.SetMcAction.Request = type("Request", (), {})
     aimdk = stub_module("aimdk_msgs", msg=msg, srv=srv)
     spec = importlib.util.spec_from_file_location("_q1_motion_servo_test", Q1 / "motion.py")
     module = importlib.util.module_from_spec(spec)
@@ -76,6 +78,128 @@ class MotionServoOwnershipTest(unittest.TestCase):
         controller.servo_deadline = 0.0
         controller.servo_last_publish = 0.0
         return controller
+
+    def test_live_servo_defaults_match_the_card_and_explicit_disable(self):
+        from loco_servo import LocoServoCard
+
+        module = load_motion_module()
+        for environment, expected in (({}, True), ({"Q1_ENABLE_LIVE_SERVO": "1"}, True),
+                                      ({"Q1_ENABLE_LIVE_SERVO": "0"}, False)):
+            with self.subTest(environment=environment), patch.dict(os.environ, environment, clear=True), \
+                 patch.object(module.rclpy, "create_node", return_value=Mock()), \
+                 patch.object(module, "SingleThreadedExecutor"):
+                controller = module.MotionController()
+                card = LocoServoCard(Mock(), Mock())
+            self.assertEqual(controller.servo_enabled, expected)
+            self.assertEqual(card.hardware_enabled, expected)
+
+    def test_servo_rpc_does_not_dispatch_when_the_executor_lock_times_out(self):
+        module = load_motion_module()
+        controller = self.controller(module)
+        controller.rpc_lock = MagicMock()
+        controller.rpc_lock.acquire.return_value = False
+        client = Mock()
+
+        with patch.object(module.time, "monotonic", return_value=10.):
+            with self.assertRaises(RuntimeError):
+                controller.call(client, Mock(), timeout_sec=.1)
+
+        self.assertAlmostEqual(controller.rpc_lock.acquire.call_args.kwargs["timeout"], .1)
+        client.call_async.assert_not_called()
+        controller.rpc_lock.release.assert_not_called()
+
+    def test_servo_rpc_lock_wait_consumes_the_spin_budget(self):
+        module = load_motion_module()
+        controller = self.controller(module)
+        controller.rpc_lock = MagicMock()
+        controller.node = Mock()
+        controller.executor = Mock()
+        client = Mock()
+        now = [10.]
+
+        def acquire(**_kwargs):
+            now[0] += .075
+            return True
+
+        controller.rpc_lock.acquire.side_effect = acquire
+        with patch.object(module.time, "monotonic", side_effect=lambda: now[0]):
+            controller.call(client, Mock(), timeout_sec=.1)
+
+        self.assertAlmostEqual(
+            controller.executor.spin_until_future_complete.call_args.kwargs["timeout_sec"], .025)
+        controller.rpc_lock.release.assert_called_once_with()
+
+    def test_upper_body_dispatch_takes_motion_lock_before_rpc_and_releases_before_spin(self):
+        module = load_motion_module()
+        controller = self.controller(module)
+        controller.rpc_lock = MagicMock()
+        controller.close_deadline = None
+        controller.cancel = threading.Event()
+        controller.node = Mock()
+        controller.executor = Mock()
+        client = Mock()
+        request = module.SetMcAction.Request()
+        request.command = Mock(action_desc=module.waist.CUSTOM_UPPER[0])
+        request.header = Mock()
+
+        def acquire(**_kwargs):
+            self.assertTrue(controller.lock.locked())
+            return True
+
+        def spin(*_args, **_kwargs):
+            self.assertFalse(controller.lock.locked())
+
+        controller.rpc_lock.acquire.side_effect = acquire
+        controller.executor.spin_until_future_complete.side_effect = spin
+        controller.call(client, request)
+        controller.rpc_lock.release.assert_called_once_with()
+
+    def test_disabling_loco_leaves_the_servo_walk_handoff_running(self):
+        module = load_motion_module()
+        controller = self.controller(module)
+        controller.disabled_tools = set()
+        controller.active_tool = None
+        controller.cancel = threading.Event()
+        controller.servo_transitioning = True
+
+        reply = controller.handle("stop", {"_tool_name": "loco"})
+
+        self.assertEqual(reply["state"], "idle")
+        self.assertIn("loco", controller.disabled_tools)
+        self.assertTrue(controller.servo_transitioning)
+        self.assertFalse(controller.servo_transition_cancel.is_set())
+        self.assertFalse(controller.cancel.is_set())
+
+    def test_stop_move_still_cancels_the_servo_walk_handoff(self):
+        module = load_motion_module()
+        controller = self.controller(module)
+        controller.disabled_tools = set()
+        controller.active_tool = None
+        controller.cancel = threading.Event()
+        controller.servo_transitioning = True
+
+        reply = controller.handle("stop_move", {"_tool_name": "loco"})
+
+        self.assertFalse(reply["busy"])
+        self.assertFalse(controller.servo_transitioning)
+        self.assertTrue(controller.servo_transition_cancel.is_set())
+
+    def test_loco_motion_blocks_servo_commands_and_servo_stop_frames(self):
+        module = load_motion_module()
+        for velocity in ((0.2, 0., 0.), (0., 0., 0.)):
+            with self.subTest(velocity=velocity):
+                controller = self.controller(module)
+                controller.state = {"state": "publishing", "busy": True}
+                controller.servo_external_motion = False
+                controller.publish = Mock()
+                controller.input_source = Mock()
+                frame = {"seq": 11, "values": list(velocity)}
+                with patch.object(module, "validate_frame", return_value=None):
+                    reply = controller.set_servo_velocity(frame)
+                self.assertFalse(reply["accepted"])
+                self.assertIn("loco", reply["reason"])
+                controller.publish.assert_not_called()
+                controller.input_source.assert_not_called()
 
     def test_posture_guard_rejects_velocity_and_consumes_sequence(self):
         motion_module = load_motion_module()

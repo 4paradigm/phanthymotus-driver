@@ -118,7 +118,7 @@ The descriptor leaves `min_magnitude` at zero because Q1 deadband has not been
 measured; gait deadband handling remains with the controller. The `0.20` step
 value is an estimated `MAX_ACCEL_STEP`, not a measured deadband.
 
-`start` defaults to dry-run. Set `Q1_ENABLE_LIVE_SERVO=1` to enable live vendor output.
+`start` defaults to live vendor output. Set `Q1_ENABLE_LIVE_SERVO=0` for dry-run.
 Only use live mode during attended commissioning with a clear movement area and
 an operator at the emergency stop.
 Agent Core starts connected cards with their input topic and does not forward
