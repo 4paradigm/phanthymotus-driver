@@ -1091,6 +1091,18 @@ def test_rejection_and_pause_preserve_sequence_until_explicit_restart(wall):
     assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
 
 
+@pytest.mark.parametrize("dry", [False, True])
+def test_repeated_pause_preserves_stop_receipt_without_reissuing(dry):
+    card, client = open_card(dry=dry)
+    card._on_message(frame())
+    first = card.dispatch("pause", {})
+    again = card.dispatch("pause", {})
+    assert first["state"] == again["state"] == "paused"
+    assert first.keys() == again.keys()
+    assert first["last_stop_ret"] == again["last_stop_ret"] == (None if dry else 0)
+    assert client.StopMove.call_count == (0 if dry else 1)
+
+
 def test_repeated_pause_invalidates_a_pending_resume():
     card, client = open_card()
     card._on_message(frame())

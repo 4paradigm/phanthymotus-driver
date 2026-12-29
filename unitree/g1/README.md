@@ -8,6 +8,8 @@
 
 驱动以 `python3 main.py` 独立启动时，将本进程 Python 线程切换间隔限制在 0.5 毫秒以内，减少解码占用解释器时对 1 kHz 反馈读取的影响。导入模块不会改动宿主进程。该设置可能增加线程切换开销，不保证实时性，也不改变反馈有效期、队列深度或动作保护阈值。
 
+需要比较解释器原有调度时，在容器启动环境明确指定 `G1_FEEDBACK_SCHEDULING=system`，启动后核对日志中的切换间隔。该值仅保留原设置，不提高其他线程的优先级。移除变量并重新启动后恢复随包策略。先在隔离环境比较相同负载下的回调数和最大反馈时延，不能把云端结果视为 G1 本体测量。
+
 随包 SDK 给有队列的事件订阅保留同等深度的 DDS 历史。低层状态、里程计和点云等调用显式选择只读最新帧。G1 的 `LowState_` 仅对 2092 字节、带标准小端 CDR1 头的固定格式使用批量解码。首次使用会先与随包 IDL 逐字段核对两组样本。结构不符、头部或长度不符、其他编码均走原解码器。更新 SDK 后应重新运行 `tests/test_low_state_cdr.py` 和 `tests/test_dds_receive_threads.py`。
 
 看到 `low_state_cdr_layout_mismatch` 表示固定格式的批量解码自检未通过。每个进程只告警一次，后续沿用 SDK 的原始 IDL 解码器。请核对 SDK 版本并复查反馈时延和回调数量。其他编码正常使用原解码器，不触发这条告警。
@@ -37,6 +39,10 @@
 旧 `slam` 插件默认关闭。独立 `motion_control` 卡片入口已移除；双臂遥操使用 `teleop_control`。旧配置显式启用 `motion_control` 时，驱动会报迁移错误。
 
 ## 连接 Navi 底盘速度流
+
+本驱动启用 `reject_raw_bounds`，先用 `validate` 检查原始帧。只读预检不占用优先级。实际仲裁成功后，即使设备回调拒绝执行，也不回滚序号或优先级。恢复时用 `rearm` 丢弃旧指令，下发前再用 `remaining_ms` 核对剩余时效。配套公共接口和文档见[驱动 #1062](https://github.com/4paradigm/phanthymotus-driver/pull/1062)。
+
+对已经暂停的伺服卡再次请求暂停时，`last_stop_ret` 沿用上一次停车调用的返回值，不重复发出制动。空跑没有原厂回执时为 `null`。它不表示测得了停稳速度，也不替代导航的暂停回执。
 
 1. 驱动启动时读取 `config.yaml`。启用 `plugins.loco` 后，在画布搜索 `loco_servo`。随包配置和缺少 `plugins.loco_servo.enabled` 的旧挂载默认空跑。缺少此开关却写了 `dry_run: false` 时会提示已忽略该设置。明确配置 `enabled: false` 时不注册。
 2. 将 Navi 的 `cmd`（端口 0，`control/velocity`）单独接到底盘卡。不要接 `head_cmd`（端口 2，`control/head_velocity`）。在画布保持空跑，保存配置后立即生效。启动后检查 `info` 中的话题、`dry_run`、来源、序号与 `last_twist`。前后和横向速度用 m/s，偏航用 rad/s。空跑只验证和计数，不向 SDK 发运动或停车指令。

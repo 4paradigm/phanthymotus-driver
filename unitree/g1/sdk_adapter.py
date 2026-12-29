@@ -7,6 +7,7 @@ own reader thread. Scheduling is configured only at dedicated process startup.
 from contextlib import closing
 import json
 import logging
+import os
 import sys
 import threading
 import time
@@ -23,6 +24,10 @@ def configure_feedback_scheduling():
     scheduling hint, not a deadline or a change to DDS history or timeouts.
     Never change the host on import or lengthen an already shorter interval.
     """
+    if os.environ.get('G1_FEEDBACK_SCHEDULING') == 'system':
+        logging.getLogger(__name__).info("G1 feedback keeps interpreter switch interval %.6g s",
+                                        sys.getswitchinterval())
+        return
     half_period = .0005
     if sys.getswitchinterval() > half_period:
         sys.setswitchinterval(half_period)

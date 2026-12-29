@@ -671,7 +671,7 @@ class G1LocoServoPlugin:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
             if halted and self._paused:
-                return self._status_summary()
+                return {**self._status_summary(), "last_stop_ret": self._last_stop_ret}
             if not halted and self._paused:
                 resumed = True
             self._paused = bool(halted)

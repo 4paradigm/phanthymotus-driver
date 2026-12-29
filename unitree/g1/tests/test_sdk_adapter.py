@@ -14,11 +14,22 @@ from sdk_adapter import FeedbackSubscriber
 @pytest.mark.parametrize('initial, expected', [(.005, [.0005]), (.0005, []), (.0002, [])])
 def test_g1_scheduling_caps_long_intervals_at_half_a_sample(monkeypatch, initial, expected):
     from sdk_adapter import configure_feedback_scheduling
+    monkeypatch.delenv('G1_FEEDBACK_SCHEDULING', raising=False)
     writes = []
     monkeypatch.setattr(sys, 'getswitchinterval', lambda: initial)
     monkeypatch.setattr(sys, 'setswitchinterval', writes.append)
     configure_feedback_scheduling()
     assert writes == expected
+
+
+def test_feedback_scheduling_can_keep_interpreter_defaults(monkeypatch):
+    from sdk_adapter import configure_feedback_scheduling
+    monkeypatch.setenv('G1_FEEDBACK_SCHEDULING', 'system')
+    writes = []
+    monkeypatch.setattr(sys, 'getswitchinterval', lambda: .005)
+    monkeypatch.setattr(sys, 'setswitchinterval', writes.append)
+    configure_feedback_scheduling()
+    assert writes == []
 
 
 @pytest.fixture
