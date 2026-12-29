@@ -1453,6 +1453,77 @@ class TestBasePeerArbitration(unittest.TestCase):
         newer_snap = make_snapshot(mode=1, received_monotonic_s=time.monotonic() + 0.1)
         self.assertFalse(loco.is_busy(snapshot=newer_snap))
 
+    def test_streamed_loco_move_does_not_interleave_stop_and_damp_bypasses_snapshot_lock(self):
+        client = SimulatedGo1Client()
+        loco = controllers.make_loco({}, "unitree5990", None, client)
+        card = lrm.LocoRelativeMovePlugin(
+            {"settle_seconds": 0.05}, "unitree5990", None, client,
+            notify=lambda *a, **k: None, peer_plugins=[loco],
+        )
+
+        # Back-to-back untimed loco.move updates within the 0.5 s watchdog must NOT
+        # interleave stop_move() / idle frames, yet loco.is_busy() stays True for peers.
+        for vx in (0.15, 0.20, 0.25):
+            res = loco.dispatch("move", {"vx": vx})
+            self.assertTrue(res["ok"], msg=res)
+        self.assertEqual(client.stop_calls, 0)
+        self.assertEqual(len(client.move_calls), 3)
+        self.assertTrue(loco.is_busy())
+        self.assertEqual(card.dispatch("move", {"x": 0.3})["code"], "BASE_BUSY")
+
+        # Even when stop_move() would report unconfirmed (e.g. STUB image where UDP is not
+        # running), streamed untimed loco.move continues without hitting STOP_UNCONFIRMED.
+        client.stop_reply_override = {"stopped": False, "error": "UDP transport is not sending"}
+        res_stub = loco.dispatch("move", {"vx": 0.30})
+        self.assertTrue(res_stub["ok"], msg=res_stub)
+        self.assertEqual(client.stop_calls, 0)
+        client.stop_reply_override = None
+
+        # Switching from a timed move worker to untimed move DOES cancel & stop cleanly.
+        self.assertTrue(loco.dispatch("move", {"vx": 0.1, "duration": 5.0})["ok"])
+        self.assertTrue(loco.dispatch("move", {"vx": 0.2})["ok"])
+        self.assertEqual(client.stop_calls, 1)
+        self.assertTrue(loco.dispatch("stop", {})["ok"])
+
+        # While LocoPlugin.dispatch("stand_up") is stalled in client.snapshot() outside
+        # _dispatch_lock, emergency loco.damp must proceed immediately and preempt it.
+        orig_set_posture = client.set_posture
+        client.set_posture = lambda mode, **kw: {"mode": int(mode)}
+        self.assertTrue(loco.dispatch("stand_up", {})["ok"])
+        client.set_posture = orig_set_posture
+
+        snap_entered = threading.Event()
+        release_snap = threading.Event()
+        orig_snapshot = client.snapshot
+
+        def slow_loco_snapshot():
+            snap_entered.set()
+            release_snap.wait(2.0)
+            return orig_snapshot()
+
+        client.snapshot = slow_loco_snapshot
+        stand_result = []
+        t_stand = threading.Thread(
+            target=lambda: stand_result.append(loco.dispatch("stand_up", {})),
+            daemon=True,
+        )
+        t_stand.start()
+        self.assertTrue(snap_entered.wait(1.0))
+
+        t0 = time.monotonic()
+        damp_res = loco.dispatch("damp", {})
+        elapsed = time.monotonic() - t0
+        self.assertTrue(damp_res["ok"], msg=damp_res)
+        self.assertLess(elapsed, 0.3)
+        self.assertEqual(client.mode, 7)
+
+        release_snap.set()
+        t_stand.join(timeout=2.0)
+        self.assertFalse(t_stand.is_alive())
+        self.assertFalse(stand_result[0]["ok"])
+        self.assertEqual(stand_result[0]["code"], "BASE_BUSY")
+        self.assertEqual(client.mode, 7)
+
     def test_gesture_stop_for_handoff_is_transport_honest(self):
         client = SimulatedGo1Client()
         gesture = controllers.make_gesture({}, "unitree5990", None, client)
@@ -1757,6 +1828,20 @@ class TestGo1SdkClientAndPackaging(unittest.TestCase):
             stopped = res_q.get(timeout=2.0)
             self.assertEqual(stopped["request_id"], 8)
             self.assertEqual(stopped["result"], {"stopped": True})
+
+            # Late set_posture (carries emergency damp/stand_down) must NOT be discarded
+            # even if its queue deadline elapsed.
+            cmd_q.put({
+                "request_id": 9,
+                "cmd": "set_posture",
+                "deadline": time.monotonic() - 1.0,
+                "args": [7],
+                "kwargs": {},
+            })
+            posture = res_q.get(timeout=2.0)
+            self.assertEqual(posture["request_id"], 9)
+            self.assertEqual(posture["result"], {"mode": 7})
+            self.assertEqual(fake_client.mode, 7)
 
             cmd_q.put(None)
             worker.join(timeout=2.0)

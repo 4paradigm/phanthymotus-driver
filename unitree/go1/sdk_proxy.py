@@ -53,7 +53,9 @@ def _sdk_worker(cmd_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
             result_q.put({"request_id": cmd["request_id"], **payload})
 
         try:
-            if name in ("move", "set_posture") and time.monotonic() >= cmd["deadline"]:
+            # Only discard expired velocity commands (`move`); never drop a late
+            # `set_posture` (which carries emergency `damp`/`stand_down`) or `stop_move`.
+            if name == "move" and time.monotonic() >= cmd["deadline"]:
                 respond({"error": "Motion request expired before execution"})
                 continue
             if name == "snapshot":

@@ -83,13 +83,17 @@ class LocoPlugin:
         self._stop_unconfirmed = False
         self._pending_posture_mode = None
         self._pending_posture_since = 0.0
+        self._emergency_epoch = 0
 
     def is_busy(self, snapshot=None):
+        return self._check_busy(snapshot=snapshot, include_move_watchdog=True)
+
+    def _check_busy(self, snapshot=None, *, include_move_watchdog=True):
         with self._tlock:
             pending_mode = self._pending_posture_mode
             pending_since = self._pending_posture_since
             base_busy = (self._stop_unconfirmed
-                         or time.monotonic() < self._move_busy_until
+                         or (include_move_watchdog and time.monotonic() < self._move_busy_until)
                          or (self._thread is not None and self._thread.is_alive()))
         if base_busy:
             return True
@@ -226,10 +230,27 @@ class LocoPlugin:
         }
 
     def dispatch(self, action, args):
+        pre_snap = None
+        start_epoch = None
+        # Fetch any posture-settlement snapshot OUTSIDE _dispatch_lock so an
+        # emergency damp/stop/stand_down never queues behind a 2 s snapshot RPC.
+        if action in ("move", "stand_up", "balance_stand", "recovery_stand"):
+            with self._tlock:
+                needs_snap = self._pending_posture_mode is not None
+                start_epoch = self._emergency_epoch
+            if needs_snap:
+                snap_fn = getattr(self._client, "snapshot", None)
+                if callable(snap_fn):
+                    try:
+                        pre_snap = snap_fn()
+                    except Exception:
+                        pre_snap = None
+                if not isinstance(pre_snap, dict):
+                    pre_snap = {"fresh": False}
         with self._dispatch_lock:
-            return self._dispatch(action, args)
+            return self._dispatch(action, args, pre_snap=pre_snap, start_epoch=start_epoch)
 
-    def _dispatch(self, action, args):
+    def _dispatch(self, action, args, *, pre_snap=None, start_epoch=None):
         if action == "start":
             return {"state": "ready"}
         if action == "info":
@@ -260,16 +281,31 @@ class LocoPlugin:
                             "recovery_stand", "damp"):
             return None
 
-        # `stop` always invokes _stop_velocity() and `damp` immediately commands
-        # protective damp (which clears _move_cmd on the SDK); neither nor
-        # `stand_down` may block on a 2 s client.snapshot() RPC while a posture
-        # transition is pending.
+        if action in ("stop", "damp", "stand_down"):
+            with self._tlock:
+                self._emergency_epoch += 1
+        elif start_epoch is not None:
+            with self._tlock:
+                preempted = self._emergency_epoch != start_epoch
+            if preempted:
+                return {"ok": False, "card": CARD_LOCO, "action": action,
+                        "code": "BASE_BUSY",
+                        "error": "Preempted by concurrent stop or emergency posture"}
+
+        # Never call client.snapshot() under _dispatch_lock: reuse pre_snap (fetched
+        # outside the lock) or a non-fresh sentinel. Also exclude the 0.5 s velocity
+        # watchdog when action == "move" so streamed loco.move updates flow directly
+        # without interleaving stop_move() / idle frames between velocity packets.
         if action in ("stop", "damp"):
             was_busy = False
         elif action == "stand_down":
-            was_busy = self.is_busy(snapshot={"fresh": False})
+            was_busy = self._check_busy(snapshot={"fresh": False}, include_move_watchdog=True)
+        elif action == "move":
+            snap_arg = pre_snap if pre_snap is not None else {"fresh": False}
+            was_busy = self._check_busy(snapshot=snap_arg, include_move_watchdog=False)
         else:
-            was_busy = self.is_busy()
+            snap_arg = pre_snap if pre_snap is not None else {"fresh": False}
+            was_busy = self._check_busy(snapshot=snap_arg, include_move_watchdog=True)
         worker_stopped = self._cancel_timed()
         stop_acknowledged = True
         if action == "stop" or was_busy:
