@@ -376,9 +376,11 @@ class CameraRgbCard:
         pipe = JpegPipe(fd, self.stopping, stderr_fd)
         sampled = attempted = connected_ns
         if connected_ns is not None:
-            # Clear the previous session before waiting. A timeout leaves this reset in effect.
-            self.clock_offset_ns, self.last_capture_ns, self.handshake_ns = None, 0, None
-            self.clock_offset_ns, self.last_capture_ns, self.handshake_ns = pipe.relay_clock(connected_ns)
+            try:
+                self.clock_offset_ns, self.last_capture_ns, self.handshake_ns = pipe.relay_clock(connected_ns)
+            except (OSError, EOFError):
+                self.clock_offset_ns, self.last_capture_ns, self.handshake_ns = None, 0, None
+                raise
         timeout = FIRST_FRAME_TIMEOUT
         while not self.stopping.is_set():
             frame = pipe.next_frame(timeout)

@@ -59,8 +59,19 @@ static void emit(const struct v4l2_buffer *b, uint64_t now, const guint8 *jpeg, 
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--selftest")) {
+        /* Exercise the real wire encoder without opening a camera. */
+        const guint8 jpeg[] = {0xff, 0xd8, 0xff, 0xd9};
+        const struct v4l2_buffer frame = {
+            .flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE,
+            .timestamp = {.tv_sec = 1, .tv_usec = 234567},
+            .sequence = 42,
+        };
+        emit(&frame, GST_SECOND + 250 * GST_MSECOND, jpeg, sizeof(jpeg));
+        return 0;
+    }
     if (argc != 6)
-        errx(1, "usage: q1-isp DEVICE FPS QUALITY WIDTH HEIGHT");
+        errx(1, "usage: q1-isp DEVICE FPS QUALITY WIDTH HEIGHT | --selftest");
     int fps = atoi(argv[2]), quality = atoi(argv[3]), w = atoi(argv[4]), h = atoi(argv[5]);
     if (fps < 1 || fps > 30 || quality < 1 || quality > 100 || w < 320 || w > WIDTH ||
         w % 2 || h != HEIGHT * w / (2 * WIDTH) * 2)

@@ -51,8 +51,9 @@ class CheckerboardTest(unittest.TestCase):
                        constant_values=255).astype(np.uint8)
         jpeg = cv2.imencode(".jpg", board)[1].tobytes()
         other = cv2.imencode(".jpg", board[:-2])[1].tobytes()
-        with TemporaryDirectory() as tmp, patch.object(calibrate_rgb, "capture", return_value=[jpeg, jpeg, other]):
+        with TemporaryDirectory() as tmp, patch.object(calibrate_rgb, "capture", return_value=[jpeg, jpeg, other]) as source:
             folder = Path(tmp) / "views"
             with self.assertRaisesRegex(ValueError, "Mixed resolutions"):
-                calibrate_rgb.collect(folder, (9, 6), True)
+                calibrate_rgb.collect(folder, (9, 6), True, topic="/other_q1/camera_rgb")
+            source.assert_called_once_with("/other_q1/camera_rgb")
             self.assertEqual([p.read_bytes() for p in folder.iterdir()], [jpeg])

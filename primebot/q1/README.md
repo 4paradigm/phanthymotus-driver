@@ -692,8 +692,9 @@ different geometry. Keep each robot's calibration local and repeat after any opt
    python3 calibrate_rgb.py q1-views --capture --board 9 6 --square-mm 25
    ```
 
-   The tool subscribes to `/primebot_q1/camera_rgb` and saves 25 distinct poses to a new
-   directory. Hold each pose steady until accepted. Show the whole board near all four edges,
+   The tool subscribes to `/primebot_q1/camera_rgb` by default. For a different ROS
+   namespace pass `--topic /other_q1/camera_rgb` with `--capture`. It saves 25
+   distinct poses to a new directory. Hold each pose steady until accepted. Show the whole board near all four edges,
    at different distances and tilted both vertically and horizontally. To fit existing original
    JPEGs or PNGs offline, omit `--capture`. Use `--output` to choose a new YAML file.
 3. The tool requires at least 15 training views and reserves five others for testing. Training

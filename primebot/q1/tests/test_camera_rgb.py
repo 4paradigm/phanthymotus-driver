@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -517,6 +518,12 @@ class CameraLifecycleTest(unittest.TestCase):
                                      setup_ns=50_000_001)
         self.assertEqual(readings[0], (0, "rgb_depth_frame_unverified", 1_900_000_000))
         self.assertEqual(readings[1], (1_800_000_009_900_000_000, None, 10_900_000_000))
+
+    @unittest.skipUnless(Path("/usr/local/bin/q1-isp").is_file(), "requires the installed Q1 capture helper")
+    def test_capture_helper_and_driver_agree_on_the_app15_marker(self):
+        frame = subprocess.check_output(["/usr/local/bin/q1-isp", "--selftest"], timeout=5)
+        self.assertEqual(camera_rgb.capture_metadata(frame, 0),
+                         (bytes.fromhex("ffd8 ffd9"), 1_234_567_000, 42, "start_of_exposure"))
 
     def test_invalid_timestamps_do_not_block_preview(self):
         for jpeg in (stamped(0), stamped(1), stamped(2**31 * 10**9), stamped(1000, event="X"),

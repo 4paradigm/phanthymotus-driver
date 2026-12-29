@@ -1,4 +1,8 @@
-"""Fit original Q1 ISP JPEGs on the host with camera_rgb.rectify disabled."""
+"""Fit original Q1 ISP JPEGs on the host with camera_rgb.rectify disabled.
+
+See also deep_robotics/s10_pro/tools/calibrate_chessboard.py for its fixed lanes.
+Q1 fits the published image size and checks held-out views before writing YAML.
+"""
 
 import argparse
 import time
@@ -12,7 +16,10 @@ import yaml
 from camera_calibration import FRAME_ID, HOLDOUT, MIN_TRAIN, validate
 
 
-def capture():
+DEFAULT_TOPIC = "/primebot_q1/camera_rgb"
+
+
+def capture(topic):
     """Subscribe to the existing card, without opening the ISP or its relay."""
     import rclpy
     from rclpy.qos import QoSProfile, ReliabilityPolicy
@@ -23,12 +30,12 @@ def capture():
     latest = []
     try:
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-        node.create_subscription(CompressedImage, "/primebot_q1/camera_rgb", latest.append, qos)
+        node.create_subscription(CompressedImage, topic, latest.append, qos)
         while True:
             deadline = time.monotonic() + 8
             while not latest:
                 if time.monotonic() >= deadline:
-                    raise ValueError("No RGB frame. Check camera_rgb is running and DDS settings match.")
+                    raise ValueError(f"No RGB frame on {topic}. Check camera_rgb, --topic and DDS settings.")
                 rclpy.spin_once(node, timeout_sec=0.5)
             msg = latest.pop()
             if msg.header.frame_id != FRAME_ID or msg.format != "jpeg":
@@ -41,10 +48,10 @@ def capture():
             rclpy.shutdown()
 
 
-def collect(folder, board, live):
+def collect(folder, board, live, topic=DEFAULT_TOPIC):
     if live:
         folder.mkdir(parents=True, exist_ok=False)
-        images = capture()
+        images = capture(topic)
     else:
         paths = sorted(p for p in folder.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png"))
         images = (p.read_bytes() for p in paths)
@@ -118,6 +125,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, help="Original camera_rgb JPEGs or lossless PNGs")
     parser.add_argument("--capture", action="store_true", help="Collect 25 poses via ROS 2 into a new folder")
+    parser.add_argument("--topic", default=DEFAULT_TOPIC, help="RGB topic for --capture (default: %(default)s)")
     parser.add_argument("--board", type=int, nargs=2, default=(9, 6), metavar=("COLS", "ROWS"))
     parser.add_argument("--square-mm", type=float, default=25.0)
     parser.add_argument("--output", type=Path, default=Path("camera_rgb.yaml"))
@@ -127,7 +135,7 @@ def main():
     if args.output.exists():
         parser.error("Output exists. Choose a new --output path.")
     try:
-        views, size = collect(args.folder, tuple(args.board), args.capture)
+        views, size = collect(args.folder, tuple(args.board), args.capture, args.topic)
         doc = fit(views, size, tuple(args.board), args.square_mm)
         with args.output.open("x", encoding="utf-8") as f:
             yaml.safe_dump(doc, f, sort_keys=False)
