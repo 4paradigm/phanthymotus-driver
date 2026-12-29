@@ -10,6 +10,7 @@ Run: python3 -m pytest tests/test_s10_vision_capture.py -q
 """
 from __future__ import annotations
 
+import importlib
 import struct
 import subprocess
 import sys
@@ -274,6 +275,28 @@ def test_dockerfile_installs_the_encoders():
     gate = [line for line in lines if line.startswith("RUN") and "-encoders" in line]
     assert len(gate) == 1
     assert "ffmpeg_executable" in gate[0] and "' libx264 '" in gate[0] and "' aac '" in gate[0]
+    # The gate must name a missing ffmpeg instead of a TypeError on None.
+    assert "assert exe" in gate[0]
+
+
+def test_a_broken_recorder_import_reports_the_reason(tmp_path, monkeypatch):
+    """A real ImportError reaches the skill with its text.
+
+    The recorder module imports media_collect through the package, so a
+    broken install raises inside the import; discarding the reason would
+    surface as a bare "module unavailable" after admission.
+    """
+    plugin, _ = _plugin(tmp_path, FakeNodes())
+    real_import = importlib.import_module
+
+    def broken(name, *args, **kwargs):
+        if name == "deep_robotics.s10_pro.av_recording":
+            raise ImportError("No module named 'deep_robotics.s10_pro.media_collect'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("deep_robotics.s10_pro.vision_capture.importlib.import_module", broken)
+    with pytest.raises(RuntimeError, match="media_collect"):
+        plugin._record_av(SimpleNamespace())
 
 
 # -- bridge taps -------------------------------------------------------------------

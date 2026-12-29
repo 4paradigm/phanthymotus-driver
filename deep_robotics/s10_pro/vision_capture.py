@@ -313,8 +313,6 @@ class S10VisionCapturePlugin:
 
     def _record_av(self, session):
         module = import_av_recording()
-        if module is None:
-            raise RuntimeError("av_recording module unavailable")
         bridge = self._bridge()
         collect_audio = False
         if session.include_audio:
@@ -426,9 +424,10 @@ def import_av_recording():
     One import path only: ``av_recording`` itself imports
     ``media_collect`` through the package, so when the package path is
     broken the module raises ``ImportError`` regardless of the name used
-    to reach it.
+    to reach it. The reason is kept in the raised error, so a broken
+    install does not surface as a bare "module unavailable".
     """
     try:
         return importlib.import_module("deep_robotics.s10_pro.av_recording")
-    except ImportError:
-        return None
+    except ImportError as exc:
+        raise RuntimeError(f"av_recording import failed: {exc}") from exc

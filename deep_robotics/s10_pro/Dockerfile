@@ -59,7 +59,7 @@ ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 RCUTILS_COLORIZED_O
 RUN python3 -c 'from deep_robotics.s10_pro.cpu_kernels import AVAILABLE; assert AVAILABLE, "native depth kernels failed to load"'
 # vision_capture encodes H.264/AAC with the binary common.ffmpeg resolves,
 # which on this image is the apt ffmpeg installed above.
-RUN python3 -c "from common.ffmpeg import ffmpeg_executable; import subprocess; out = subprocess.run([ffmpeg_executable(), '-hide_banner', '-encoders'], check=True, capture_output=True, text=True).stdout; missing = [name for name in (' libx264 ', ' aac ') if name not in out]; assert not missing, f'ffmpeg lacks encoders {missing}'"
+RUN python3 -c "from common.ffmpeg import ffmpeg_executable; import subprocess; exe = ffmpeg_executable(); assert exe, 'no ffmpeg found (imageio-ffmpeg wheel or PATH)'; out = subprocess.run([exe, '-hide_banner', '-encoders'], check=True, capture_output=True, text=True).stdout; missing = [name for name in (' libx264 ', ' aac ') if name not in out]; assert not missing, f'ffmpeg lacks encoders {missing}'"
 COPY resource/S10_kinematic.urdf /work/deep_robotics/s10_pro/resource/S10_kinematic.urdf
 COPY resource/ssh_known_hosts /work/deep_robotics/s10_pro/resource/ssh_known_hosts
 COPY resource/calibration/ /work/deep_robotics/s10_pro/resource/calibration/

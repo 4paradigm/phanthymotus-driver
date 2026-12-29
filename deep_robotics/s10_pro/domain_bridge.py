@@ -112,8 +112,8 @@ class CoreBridge:
                 # A recovery resets the failing tap's own count, so a healthy
                 # sibling on the same lane neither erases it (which would log
                 # every failure again) nor inherits it.
-                if self._tap_failures.get(key):
-                    with self._taps_lock:
+                with self._taps_lock:
+                    if self._tap_failures.get(key):
                         self._tap_failures.pop(key, None)
 
     def publish(self, lane, topic, msg_type, serialize_message, message) -> bool:
