@@ -474,7 +474,7 @@ class M20Nodes:
             if event:
                 self.publish_motion_event(event[0], **event[1])
 
-    def cancel_pending_task(self):
+    def cancel_pending_task(self) -> None:
         self.stop_generation += 1
 
     def stop_velocity(self, reason="command"):
@@ -513,7 +513,9 @@ class M20Nodes:
         with self._motion_condition:
             return self._motion_command is not None
 
-    def run_motion(self, command, *args, allow_while_asleep=False, task=None):
+    def run_motion(
+        self, command, *args, allow_while_asleep=False, task: str | None = None,
+    ):
         # A stop during a blocking status query supersedes the pending task.
         generation = self.stop_generation
         if not self.chassis_command_lock.acquire(blocking=False):
@@ -527,7 +529,8 @@ class M20Nodes:
                 return {"state": "precondition_failed", "reason": "sleep_not_cleared",
                         "message": "Wake the robot and wait for confirmation first."}
             if task and self.is_pro:
-                if failure := _prepare_task(self, task, generation):
+                failure = _prepare_task(self, task, generation)
+                if failure:
                     return failure
             if not allow_while_asleep and generation != self.stop_generation:
                 return _task_failure("task_cancelled", "The task was stopped before execution.")
@@ -663,7 +666,10 @@ class M20MotionPlugin:
         "soft_estop": (["transport"], "触发最高优先级软急停"),
         "gait": (["transport", "gait"], "切换四种官方步态"),
         "axis": (["x", "y", "yaw", "duration"], "原生 Cmd=21 归一化轴控制；duration>0 时到期自动停止，0 表示持续到显式 stopmotion"),
-        "velocity": (["transport", "x", "y", "yaw", "duration"], "速度控制；duration>0 时到期自动停止，0 表示持续到显式 stopmotion"),
+        "velocity": (
+            ["transport", "x", "y", "yaw", "duration"],
+            "速度控制，duration>0 时到期自动停止，0 表示持续到显式 stopmotion",
+        ),
         "stopmotion": (["transport"], "立即发送零速度，停止当前移动或转向"),
     }
     def __init__(self, nodes):
@@ -705,8 +711,11 @@ class M20MotionPlugin:
                 raise ValueError("Unsupported gait")
             generation = self.nodes.stop_generation
             result = self.nodes.run_motion(self._dispatch, action, args, task=action)
-            if action == "stand" and args.get("transport", "native") != "native" and "transition" in result:
-                threading.Thread(target=lambda: self._enter_rl(generation), daemon=True).start()
+            if action == "stand" and args.get("transport") == "ros2" and "transition" in result:
+                transition = threading.Thread(
+                    target=lambda: self._enter_rl(generation), daemon=True,
+                )
+                transition.start()
             return result
         except Exception as exc:
             self.nodes.publish_motion_event(
@@ -715,7 +724,7 @@ class M20MotionPlugin:
             )
             raise
 
-    def _enter_rl(self, generation):
+    def _enter_rl(self, generation: int) -> None:
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if self.nodes.stop_generation != generation:
@@ -729,7 +738,7 @@ class M20MotionPlugin:
                 return
             time.sleep(0.1)
 
-    def _velocity(self, action, args):
+    def _velocity(self, action: str, args: dict) -> dict:
         duration = float(args.get("duration", 1))
         if not 0 <= duration <= 60:
             raise ValueError("duration 必须在 [0, 60] 秒")
@@ -739,7 +748,8 @@ class M20MotionPlugin:
         limit = 1 if action == "axis" else math.inf
         if not all(math.isfinite(value) and abs(value) <= limit for value in (x, y, yaw)):
             raise ValueError("Invalid velocity")
-        return self.nodes.run_motion(self._dispatch, action, args, (x, y, yaw, duration), task=action)
+        velocity = (x, y, yaw, duration)
+        return self.nodes.run_motion(self._dispatch, action, args, velocity, task=action)
 
     def _dispatch(self, action, args, velocity=None):
         if action in ("start", "info"): return {"state": "ready"}
@@ -771,7 +781,8 @@ class M20MotionPlugin:
             if transport != "native":
                 return self.nodes.set_ros_velocity(x, y, yaw, duration)
             values = {"X": x, "Y": y, "Z": 0.0, "Roll": 0.0, "Pitch": 0.0, "Yaw": yaw}
-            return self.nodes.set_native_velocity(21 if action == "axis" else 25, values, duration)
+            command = 21 if action == "axis" else 25
+            return self.nodes.set_native_velocity(command, values, duration)
 
 
 class M20MotionEventsPlugin:
@@ -924,8 +935,9 @@ class M20LightsPlugin:
 STATIONARY_SPEED_LIMIT = 0.05  # Conservative engineering threshold in m/s, not a hardware measurement.
 STATIONARY_YAW_LIMIT = 0.05  # Conservative engineering threshold in rad/s, not a hardware measurement.
 MODE_NAMES = {0: "normal", 1: "navigation", 2: "assist"}
-# Usage mode is independent of gait, localization and direct charging.
-TASK_MODES = {"goal": 1, "velocity": 1, "axis": 2, "stand": 0, "lie": 0}
+TASK_MODES = {"goal": 1, "velocity": 1, "axis": 2}
+STAND_STATES = (MOTION_STATES["idle"], MOTION_STATES["damping"], MOTION_STATES["lie"])
+RL_ACTIONS = ("lie", "gait", "axis", "velocity")
 MODE_SWITCH_TIMEOUT_S = 3.0
 MODE_SWITCH_POLL_S = 0.25
 HIBERNATION_ACTIONS = {
@@ -944,13 +956,16 @@ def _status_items(reply: dict) -> dict:
     return {}
 
 
-def _reported_mode(report: dict) -> int | None:
+def _basic_status_int(report: dict, field: str) -> int | None:
+    """Accept flat and nested status reports, rejecting conflicting fields."""
     items = _status_items(report)
     basic = items.get("BasicStatus", items)
-    mode = basic.get("ControlUsageMode") if isinstance(basic, dict) else None
-    outer_mode = items.get("ControlUsageMode", mode)
-    if type(mode) is int and type(outer_mode) is int and mode == outer_mode and mode in MODE_NAMES:
-        return mode
+    if not isinstance(basic, dict):
+        return None
+    value = basic.get(field)
+    outer = items.get(field, value)
+    if type(value) is int and type(outer) is int and value == outer:
+        return value
     return None
 
 
@@ -979,13 +994,26 @@ def _motion_feedback(motion):
     return fresh, valid, moving
 
 
-def _task_failure(reason, message, **details):
+def _task_failure(reason: str, message: str, **details) -> dict:
     return {"state": "precondition_failed", "reason": reason, "message": message, **details}
 
 
-def _stationary_blocker(nodes, generation):
-    if nodes.stop_generation != generation:
-        return _task_failure("task_cancelled", "The task was stopped before execution.")
+def _task_blocker(task: str, report: dict) -> dict | None:
+    charge = _basic_status_int(report, "Charge")
+    if charge not in range(6):
+        return _task_failure("charge_unconfirmed", "Wait for current charging status.")
+    if charge:
+        return _task_failure("charging_active", "Check the charging station before retrying.")
+
+    state = _basic_status_int(report, "MotionState")
+    if task == "stand" and state not in STAND_STATES:
+        return _task_failure("stand_not_ready", "Standing requires idle, damping or lying state.")
+    if task in RL_ACTIONS and state != MOTION_STATES["rl_control"]:
+        return _task_failure("rl_control_required", "Wait for the robot to enter RL control.")
+    return None
+
+
+def _stationary_blocker(nodes: M20Nodes) -> dict | None:
     fresh, valid, moving = _motion_feedback(nodes.motion_summary())
     if not fresh:
         return _task_failure("stale_motion_feedback", "Wait for current motion feedback.")
@@ -996,44 +1024,39 @@ def _stationary_blocker(nodes, generation):
     return None
 
 
-def _charging_blocker(report):
-    items = _status_items(report)
-    charge = items.get("BasicStatus", items).get("Charge", items.get("Charge"))
-    if type(charge) is not int or charge not in range(6) or items.get("Charge", charge) != charge:
-        return _task_failure("charge_unconfirmed", "Wait for current charging status.")
-    if charge != 0:
-        return _task_failure("charging_active", "Check the charging station before retrying.")
-    return None
-
-
-def _prepare_task(nodes, task, generation):
+def _prepare_task(nodes: M20Nodes, task: str, generation: int) -> dict | None:
     """Check task prerequisites and confirm any change under the shared chassis lock."""
     if not nodes.sleep_state_known:
         return _task_failure("sleep_unconfirmed", "Wait for the robot to report its wake state.")
     native = nodes.native
     target = TASK_MODES.get(task)
     status = _send_native_command(native, 1002, 6)
-    current = _reported_mode(status)
-    if current is None:
+    current = _basic_status_int(status, "ControlUsageMode")
+    if current not in MODE_NAMES:
         return _task_failure("mode_unconfirmed", "Robot status is unavailable. Retry the task.")
-    if failure := _charging_blocker(status):
-        return failure
     switching = target is not None and current != target
     if nodes.motion_active() and (switching or task not in ("axis", "velocity")):
         return _task_failure("chassis_motion_active", "Stop the current movement first.")
-    if (current == 1 or target == 1 or task == "start_charging") and not _navigation_idle(native):
+    if failure := _task_blocker(task, status):
+        return failure
+    needs_nav_check = current == 1 or target == 1 or task == "start_charging"
+    if needs_nav_check and not _navigation_idle(native):
         return _task_failure("navigation_not_idle", "Wait for navigation to finish or cancel it.")
-    if not switching and task not in ("lie", "gait", "start_charging"):
+    if not switching and task not in ("stand", "lie", "gait", "start_charging"):
         return None
-    failure = _stationary_blocker(nodes, generation)
+    failure = _stationary_blocker(nodes)
     if failure or not switching:
         return failure
+    if nodes.stop_generation != generation:
+        return _task_failure("task_cancelled", "The task was stopped before execution.")
 
     result = _send_native_command(native, 1101, 5, {"Mode": target})
     if result["state"] != "acknowledged":
-        return _task_failure("mode_switch_failed", "The robot could not prepare for this task.",
-                             write_state=result["state"], vendor_error_code=result.get("vendor_error_code"),
-                             detail=result.get("reason"))
+        return _task_failure(
+            "mode_switch_failed", "The robot could not prepare for this task.",
+            write_state=result["state"], vendor_error_code=result.get("vendor_error_code"),
+            detail=result.get("reason"),
+        )
     deadline = time.monotonic() + MODE_SWITCH_TIMEOUT_S
     while time.monotonic() < deadline:
         if nodes.stop_generation != generation:
@@ -1042,10 +1065,10 @@ def _prepare_task(nodes, task, generation):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        if _reported_mode(report) == target:
-            return _charging_blocker(report) or _stationary_blocker(nodes, generation)
+        if _basic_status_int(report, "ControlUsageMode") == target:
+            return _task_blocker(task, report) or _stationary_blocker(nodes)
         time.sleep(min(remaining, MODE_SWITCH_POLL_S))
-    return _task_failure("mode_switch_unconfirmed", "The robot did not confirm readiness for this task.")
+    return _task_failure("mode_switch_unconfirmed", "Task readiness was not confirmed.")
 
 
 class M20HibernatePlugin:
@@ -1080,7 +1103,7 @@ class M20HibernatePlugin:
             report = _send_native_command(self.nodes.native, 1002, 6)
         else:
             report = _native_reply(report)
-        mode = MODE_NAMES.get(_reported_mode(report))
+        mode = MODE_NAMES.get(_basic_status_int(report, "ControlUsageMode"))
         # Sample posture after the potentially blocking mode query.
         motion = self.nodes.motion_summary()
         age = motion.get("age_s")
@@ -1231,13 +1254,16 @@ class M20ProNavigationPlugin:
             raise ValueError(f"Unsupported navigation action: {action}")
         position = {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0)}
         yaw = args["yaw"]
-        if not all(type(value) in (int, float) and math.isfinite(value) for value in (*position.values(), yaw)):
+        coordinates = (*position.values(), yaw)
+        if not all(type(v) in (int, float) and math.isfinite(v) for v in coordinates):
             raise ValueError("Navigation coordinates must be finite numbers")
         if action == "localize":
-            return self.nodes.run_motion(self.nodes.native.request, 2101, 1, {**position, "Yaw": yaw}, task=action)
+            items = {**position, "Yaw": yaw}
+            return self.nodes.run_motion(self.nodes.native.request, 2101, 1, items, task=action)
         items = {
             **position, "Value": 0, "MapID": 0, "AngleYaw": yaw,
-            "PointInfo": args.get("point_type", 1), "Gait": GAITS[args.get("gait", "agile_flat")],
+            "PointInfo": args.get("point_type", 1),
+            "Gait": GAITS[args.get("gait", "agile_flat")],
             "Speed": args.get("speed", 0), "Manner": int(bool(args.get("reverse", False))),
             "ObsMode": 0 if args.get("avoid_obstacles", True) else 1,
             "NavMode": int(bool(args.get("autonomous", True))),

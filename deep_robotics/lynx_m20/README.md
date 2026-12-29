@@ -146,8 +146,10 @@ the standalone `lights` card with `"off"`/`"on"` switch values. See
 | --- | --- |
 | `navigation.goal`、`motion.velocity` | 导航（1） |
 | `motion.axis` | 辅助（2），使用机器人避障辅助 |
-| `motion.stand`、`motion.lie` | 常规（0），作为手动姿态控制的默认策略 |
-| `navigation.localize`、`motion.gait`、`charging.start_charging` | 保持当前模式 |
+| `motion.stand`、`motion.lie`、`motion.gait` | 保持当前模式 |
+| `navigation.localize`、`charging.start_charging` | 保持当前模式 |
+
+起立要求空闲、阻尼或趴下状态（`MotionState` 为 0、3 或 4）。趴下、切换步态及速度控制要求 RL 控制状态（17）。起立、趴下和步态切换还需确认底盘静止。
 
 需要切换时，驱动先检查静止反馈和充电状态，涉及导航时核对任务是否空闲。驱动发送一次 `1101/5`，在 3 秒重试窗口内通过新的 `1002/6` 回读确认。模式切换会将步态重置为基础步态。准备失败时返回 `precondition_failed` 及 `reason`、`message`。
 

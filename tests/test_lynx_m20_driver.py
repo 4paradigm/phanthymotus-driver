@@ -99,20 +99,21 @@ class TaskModeTests(unittest.TestCase):
         self.accepted = {"PatrolDevice": {"Items": {"ErrorCode": 0}}}
 
     @staticmethod
-    def status(mode, charge=0):
-        return {"PatrolDevice": {"Items": {"BasicStatus": {"ControlUsageMode": mode, "Charge": charge}}}}
+    def status(mode, charge=0, state=17):
+        basic = {"ControlUsageMode": mode, "Charge": charge, "MotionState": state}
+        return {"PatrolDevice": {"Items": {"BasicStatus": basic}}}
 
     def prepare(self, source, target, *replies):
         self.request.reset_mock()
-        self.request.side_effect = [self.status(source), self.idle, self.accepted, self.status(target), *replies]
+        self.request.side_effect = [
+            self.status(source), self.idle, self.accepted, self.status(target), *replies,
+        ]
 
     def test_task_selects_mode_before_original_command(self):
         for card, args, source, target, command in (
             ("navigation", self.goal, 0, 1, (1003, 1)),
             ("motion", {"action": "velocity", "x": 0.1}, 2, 1, (2, 25)),
             ("motion", {"action": "axis", "x": 0.1}, 1, 2, (2, 21)),
-            ("motion", {"action": "stand"}, 1, 0, (2, 22)),
-            ("motion", {"action": "lie"}, 1, 0, (2, 22)),
         ):
             with self.subTest(action=args["action"]):
                 self.prepare(source, target, self.accepted)
@@ -133,17 +134,39 @@ class TaskModeTests(unittest.TestCase):
             for card, args, command in (
                 ("navigation", {**self.goal, "action": "localize"}, (2101, 1)),
                 ("motion", {"action": "gait", "gait": "agile_flat"}, (2, 23)),
+                ("motion", {"action": "stand"}, (2, 22)),
+                ("motion", {"action": "lie"}, (2, 22)),
                 ("charging", {"action": "start_charging"}, (2, 24)),
             ):
                 with self.subTest(mode=mode, action=args["action"]):
                     self.request.reset_mock()
-                    self.request.side_effect = [self.status(mode), self.idle, self.accepted]
+                    state = 4 if args["action"] == "stand" else 17
+                    self.request.side_effect = [
+                        self.status(mode, state=state), self.idle, self.accepted,
+                    ]
                     self.bundle.dispatch(card, args)
                     self.assertEqual(command, self.request.call_args.args[:2])
                     self.assertNotIn(1101, [c.args[0] for c in self.request.call_args_list])
 
+    def test_motion_state_gates_actions_before_any_write(self):
+        for action, state, reason in (
+            ("stand", 17, "stand_not_ready"),
+            ("lie", 4, "rl_control_required"),
+            ("gait", 1, "rl_control_required"),
+            ("axis", 1, "rl_control_required"),
+            ("velocity", None, "rl_control_required"),
+        ):
+            with self.subTest(action=action):
+                self.request.reset_mock()
+                self.request.return_value = self.status(0, state=state)
+                result = self.bundle.dispatch("motion", {"action": action, "gait": "basic"})
+                self.assertEqual(reason, result["reason"])
+                self.request.assert_called_once_with(1002, 6, None)
+                self.assertIsNone(self.nodes.last_velocity)
+
     def test_active_navigation_blocks_even_in_matching_mode(self):
-        self.request.side_effect = [self.status(1), {"PatrolDevice": {"Items": {"ErrorCode": 0, "Status": 3}}}]
+        active = {"PatrolDevice": {"Items": {"ErrorCode": 0, "Status": 3}}}
+        self.request.side_effect = [self.status(1), active]
         result = self.bundle.dispatch("navigation", self.goal)
         self.assertEqual("navigation_not_idle", result["reason"])
         self.assertEqual(2, self.request.call_count)
@@ -163,15 +186,20 @@ class TaskModeTests(unittest.TestCase):
                          self.request.call_args_list)
 
     def test_blockers_prevent_mode_write_and_task(self):
-        for report, reason in ((self.status(0, 2), "charging_active"), ({}, "mode_unconfirmed"),
-                               (self.status(0, None), "charge_unconfirmed"), (TimeoutError(), "mode_unconfirmed")):
+        for report, reason in (
+            (self.status(0, 2), "charging_active"),
+            ({}, "mode_unconfirmed"),
+            (self.status(0, None), "charge_unconfirmed"),
+            (TimeoutError(), "mode_unconfirmed"),
+        ):
             with self.subTest(reason=reason):
                 self.request.reset_mock()
                 self.request.side_effect = [report]
                 result = self.bundle.dispatch("navigation", self.goal)
                 self.assertEqual(reason, result["reason"])
                 self.request.assert_called_once_with(1002, 6, None)
-        self.request.side_effect = [self.status(1), {"PatrolDevice": {"Items": {"ErrorCode": 0, "Status": 1}}}]
+        docking = {"PatrolDevice": {"Items": {"ErrorCode": 0, "Status": 1}}}
+        self.request.side_effect = [self.status(1), docking]
         result = self.bundle.dispatch("motion", {"action": "axis"})
         self.assertEqual("navigation_not_idle", result["reason"])
         self.assertIsNone(self.nodes.last_velocity)
@@ -180,10 +208,12 @@ class TaskModeTests(unittest.TestCase):
         self.request.side_effect = [self.status(0), self.idle,
                                     {"PatrolDevice": {"Items": {"ErrorCode": 9}}}]
         result = self.bundle.dispatch("navigation", self.goal)
-        self.assertEqual(("mode_switch_failed", 9), (result["reason"], result["vendor_error_code"]))
+        self.assertEqual("mode_switch_failed", result["reason"])
+        self.assertEqual(9, result["vendor_error_code"])
         self.assertEqual(3, self.request.call_count)
         self.prepare(0, 0)
-        with patch.object(m20.time, "monotonic", side_effect=[0, 0, 1, 3]), patch.object(m20.time, "sleep"):
+        clock = patch.object(m20.time, "monotonic", side_effect=[0, 0, 1, 3])
+        with clock, patch.object(m20.time, "sleep"):
             result = self.bundle.dispatch("navigation", self.goal)
         self.assertEqual("mode_switch_unconfirmed", result["reason"])
         self.assertEqual(4, self.request.call_count)
@@ -218,7 +248,10 @@ class TaskModeTests(unittest.TestCase):
                          [request.args[0] for request in self.request.call_args_list])
 
     def test_active_stream_and_stale_feedback_prevent_switch(self):
-        for reason, active, age in (("chassis_motion_active", True, 0.1), ("stale_motion_feedback", False, 4)):
+        for reason, active, age in (
+            ("chassis_motion_active", True, 0.1),
+            ("stale_motion_feedback", False, 4),
+        ):
             with self.subTest(reason=reason):
                 self.prepare(1, 2)
                 self.nodes.motion_active.return_value = active
