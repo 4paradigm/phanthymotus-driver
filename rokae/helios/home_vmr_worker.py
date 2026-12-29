@@ -797,8 +797,7 @@ class Worker:
         stop_confirmed = False
         release_confirmed = False
         align_trace = []
-        runlog = _RunLog(getattr(self, "trace_dir", None)
-                         or os.environ.get("HELIOS_DOCK_TRACE_DIR"))
+        runlog = _RunLog(os.environ.get("HELIOS_DOCK_TRACE_DIR"))
         self._runlog = runlog
         runlog.write(ev="start", max_distance=max_distance, align=align,
                      seat_apex_x=seat_apex_x, y_ref=y_ref, angle_ref=angle_ref,
@@ -1067,7 +1066,9 @@ class Worker:
             # The blind cap counts from the last FRESH detection: a fused
             # track held through an occlusion (up to hold_s) is not "seen".
             age = feats.get("age_s")
-            if age is None or age <= fresh_det_s:
+            if age is None or age <= fresh_det_s or track["s_fix"] is None:
+                # A held (stale) estimate as the very first reading still
+                # anchors the blind cap here, so travel_limit() never sees None.
                 track["s_fix"] = track["s"]
 
         def travel_limit():

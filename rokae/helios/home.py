@@ -978,12 +978,19 @@ class HomeCard:
                 self._redock_disarm_locked()
                 print("[home] auto re-dock disarmed: hourly limit reached", flush=True)
                 return "rate_limited"
-            r["history"].append(now)
             r["lost_since"] = None
             dock_name = dock.get("name")
         print(f"[home] base off dock {offset:.2f} m and still; auto re-docking", flush=True)
-        self._go_home({"name": dock_name, "confirm_move": True,
-                       "timeout": int(self.charge_timeout)}, internal=True)
+        try:
+            self._go_home({"name": dock_name, "confirm_move": True,
+                           "timeout": int(self.charge_timeout)}, internal=True)
+        except Exception as exc:
+            # Refused before any motion (base held, localization dropout, a
+            # job in between): retry after the grace period, no hourly slot.
+            print(f"[home] auto re-dock not started: {exc}", flush=True)
+            return "not_started"
+        with self._lock:
+            r["history"].append(now)
         return "redocking"
 
     def _deliver(self, action_id, status, result):

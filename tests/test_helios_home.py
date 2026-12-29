@@ -506,14 +506,15 @@ def test_dock_defaults_equal_calibrated_config():
     assert cfg["nav_standoff_m"] == 0.45 and cfg["charging_current_negative"] is True
 
 
-def test_unconfirmed_stop_keeps_the_trace(tmp_path):
+def test_unconfirmed_stop_keeps_the_trace(tmp_path, monkeypatch):
     sim = SimBase()
 
     async def fail_close():
         return False
     sim.async_close_third_speed_ctrl = fail_close
     w = _sim_worker(sim)
-    w.trace_dir = str(tmp_path)
+    # The worker learns its trace dir only from the env set by home_vmr_client.
+    monkeypatch.setenv("HELIOS_DOCK_TRACE_DIR", str(tmp_path))
     w.vision_state_path = str(tmp_path / "v.json")
     job = {"cancel": threading.Event()}
     with pytest.raises(RuntimeError, match="stop not confirmed"):
@@ -538,6 +539,23 @@ def test_held_fused_track_does_not_refresh_the_blind_cap():
                   vision_max_distance=1.5, seat_overtravel_m=0.02)
     assert r["docked"] is False
     assert start - sim.min_x <= 0.15 + 0.35 + 0.03
+
+
+def test_stale_first_fused_reading_still_bounds_the_blind_cap():
+    """First reading is a held fused estimate (age > 0.4 s): no TypeError,
+    and the blind cap counts from where that goal was first adopted."""
+    class StaleFromStart(SimBase):
+        def features(self):
+            f = super().features()
+            if f is not None:
+                f["age_s"] = 2.5
+            return f
+    sim = StaleFromStart(x=2.2, seat_x=0.75)
+    start = sim.x
+    r = _run_dock(sim, max_attempts=1, blind_max_m=0.35, seat_apex_x=-0.75,
+                  vision_max_distance=1.5, seat_overtravel_m=0.02)
+    assert "NoneType" not in str(r.get("reason", ""))
+    assert start - sim.min_x <= 0.35 + 0.03
 
 
 def test_dock_here_checks_the_dock_even_without_navigate_approach():
@@ -1674,6 +1692,25 @@ def test_auto_redock_ignores_missing_charger_telemetry(home):
     assert fake.charged is None
 
 
+def test_auto_redock_refused_start_does_not_use_an_hourly_slot(home, monkeypatch):
+    plugin, fake, _, _ = home
+    _armed(plugin)
+    plugin.charger.state = {"available": True, "on_dock": False}
+
+    def refuse(*_a, **_k):
+        raise RuntimeError("another card is moving the base")
+    monkeypatch.setattr(plugin, "_go_home", refuse)
+    now = 0.0
+    for _ in range(plugin.redock_max_per_hour + 1):
+        assert plugin._redock_tick(now=now) == "lost"
+        now += 6.0
+        assert plugin._redock_tick(now=now) == "not_started"
+        now += 1.0
+    assert plugin._redock["history"] == []
+    assert plugin._redock["armed"] is True
+    assert fake.charged is None
+
+
 def test_auto_redock_restarts_grace_while_moving(home, monkeypatch):
     plugin, fake, _, _ = home
     dock = _armed(plugin)
@@ -1969,10 +2006,10 @@ def test_lagging_chassis_settles_before_align_and_docks(y, yaw_deg):
     assert r["docked"] is True, (r["reason"], r["history"])
 
 
-def test_run_log_records_commands_poses_and_outcome(tmp_path):
+def test_run_log_records_commands_poses_and_outcome(tmp_path, monkeypatch):
     sim = SimBase(x=1.2, y=0.05)
     w = _sim_worker(sim)
-    w.trace_dir = str(tmp_path)
+    monkeypatch.setenv("HELIOS_DOCK_TRACE_DIR", str(tmp_path))
     opts = dict(_FAST)
     opts.update(_SEAT)
     r = asyncio.run(w._vslot_dock({"cancel": threading.Event()}, 20.0, **opts))
