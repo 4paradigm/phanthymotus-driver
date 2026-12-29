@@ -521,10 +521,11 @@ def test_failed_handoff_blocks_both_owners_but_not_stop_or_emergency(monkeypatch
 ])
 def test_unconfirmed_pause_reply_cannot_handoff_to_either_owner(monkeypatch, reply):
     card = Mock()
-    card.dispatch.return_value = reply
+    card.pause_for_handoff.return_value = reply
     check_blocked_handoff(monkeypatch, card, Mock())
-    assert card.dispatch.call_count >= 3
-    assert all(call.args == ("pause", {}) for call in card.dispatch.call_args_list)
+    assert card.pause_for_handoff.call_count >= 3
+    assert all(not call.args and not call.kwargs for call in card.pause_for_handoff.call_args_list)
+    card.dispatch.assert_not_called()
 
 
 def attached_loco(monkeypatch, card, client):
@@ -727,11 +728,12 @@ def test_emergency_reports_both_unconfirmed_pause_and_damp(monkeypatch, action, 
 @pytest.mark.parametrize("pause", [{"state": "paused"}, TimeoutError("pause timeout")])
 def test_emergency_damp_even_if_pause_raises(monkeypatch, pause):
     card, client = Mock(), Mock()
-    card.dispatch.side_effect = [pause]
+    card.pause_for_handoff.side_effect = [pause]
     client.Damp.return_value = 0
     loco = attached_loco(monkeypatch, card, client)
     result = loco.dispatch("emergency_stop", {})
-    card.dispatch.assert_called_once_with("pause", {})
+    card.pause_for_handoff.assert_called_once_with()
+    card.dispatch.assert_not_called()
     client.Damp.assert_called_once_with()
     assert result["ret"] == 0 and result["mode"] == "emergency_stop"
     if isinstance(pause, Exception):
@@ -1321,3 +1323,31 @@ def test_velocity_and_brake_timeouts_remain_latched_until_confirmed_stop():
     client.StopMove.assert_called_once()
     assert card.dispatch("stop", {})["state"] == "idle"
     assert not card._info()["stop_fault"]
+
+
+def test_handoff_cannot_use_generic_dispatch_as_pause_confirmation(monkeypatch):
+    # An incompatible peer must not let either owner proceed, even if
+    # dispatch would report success. Emergency braking must still run.
+    card = SimpleNamespace(dispatch=Mock(return_value={"state": "paused"}))
+    check_blocked_handoff(monkeypatch, card, Mock())
+    card.dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("requested, capped", [(0.15, False), (0.3, False), (0.5, True), (1., True)])
+def test_legacy_duration_warning_does_not_change_effective_lease(requested, capped):
+    client = Mock()
+    card = servo.G1LocoServoPlugin({"dry_run": True, "cmd_duration_s": requested},
+                                  "g1", Mock(), client, lambda: {})
+    card._open = Mock()
+    start = card.dispatch("start", {"input_topic": TOPIC})
+    assert start["state"] == "ready"
+    for reply in (start, card.dispatch("info", {})):
+        assert reply["cmd_duration_s"] == requested
+        assert reply["cmd_duration_cap_s"] == min(requested, .3)
+        warning = reply.get("cmd_duration_warning")
+        if capped:
+            assert warning and "cmd_duration_s" in warning and "0.3" in warning
+            assert f"{requested:g}" in warning
+        else:
+            assert not warning
+    client.SetVelocity.assert_not_called()

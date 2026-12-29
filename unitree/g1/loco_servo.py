@@ -151,12 +151,9 @@ def pause_loco_servo(servo) -> dict | None:
     if servo is None:
         return None
     try:
-        # A motion handoff is not an operator interrupt. Keep the original
-        # dispatch contract for peers that do not declare a handoff method.
-        if callable(getattr(type(servo), "pause_for_handoff", None)):
-            reply = servo.pause_for_handoff()
-        else:
-            reply = servo.dispatch("pause", {})
+        # Only the handoff hook guarantees that a latched brake failure
+        # cannot trigger another physical stop on each ownership probe.
+        reply = servo.pause_for_handoff()
     except Exception as exc:
         return {"error": f"loco_servo 暂停失败：{exc}"}
     if (not isinstance(reply, dict) or reply.get("state") not in ("paused", "idle")
@@ -251,6 +248,12 @@ class G1LocoServoPlugin:
         # Preserve legacy mounts, including the old 0.5 s setting. The
         # watchdog and each frame's remaining lease can only shorten it.
         self._cmd_duration_cap_s = min(self._cmd_duration_s, WATCHDOG_MS / 1000)
+        self._cmd_duration_warning = ""
+        if self._cmd_duration_s > self._cmd_duration_cap_s:
+            self._cmd_duration_warning = (
+                f"cmd_duration_s 配置为 {self._cmd_duration_s:g} 秒，"
+                f"受看门狗限制，单帧实际最多 {self._cmd_duration_cap_s:g} 秒"
+            )
 
         self._min_vx = float(cfg.get("min_vx", DEFAULT_MIN_VX))
         self._min_wz = float(cfg.get("min_wz", DEFAULT_MIN_WZ))
@@ -530,6 +533,7 @@ class G1LocoServoPlugin:
                 "state": state,
                 "input": self._input_topic,
                 "cmd_duration_cap_s": self._cmd_duration_cap_s,
+                "cmd_duration_warning": self._cmd_duration_warning,
                 "dry_run": self._dry_run,
                 "rotate_only": self._rotate_only,
                 "require_standing": self._require_standing,
