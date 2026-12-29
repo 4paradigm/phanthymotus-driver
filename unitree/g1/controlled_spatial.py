@@ -598,9 +598,13 @@ class ControlledSpatialPlugin:
             self._nav_target_pose = target
             self._nav_action_id = action_id
             self._nav_watch = watch
-        self._start_watch(watch)
-        if previous:
-            _acp_notify(previous, "cancelled", {"reason": "superseded by new navigate"})
+        try:
+            if previous:
+                _acp_notify(previous, "cancelled", {"reason": "superseded by new navigate"})
+        finally:
+            # A fast arrival must not overtake the prior cancellation. The
+            # waiter rechecks watch identity if interrupted during notification.
+            self._start_watch(watch)
         return {**result, "action_id": action_id}
 
     def _start_watch(self, watch):

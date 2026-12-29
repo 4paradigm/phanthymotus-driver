@@ -184,6 +184,19 @@ def test_paused_target_has_one_final_notification(spatial, active_nav, action):
     assert spatial._acp_notify.call_args.args[:2] == (action_id, expected)
 
 
+def test_new_arrival_cannot_overtake_previous_cancellation(spatial, active_nav):
+    smart = active_nav._smart_motion
+    smart.navigate_to.return_value = {"status": "navigating"}
+    smart.wait_nav_done.return_value = {"status": "arrived"}
+    # A replacement can finish immediately, even before Thread.start returns.
+    thread = spatial.threading.Thread
+    thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+    reply = active_nav.dispatch("navigate_to_pose", {"x": 7})
+    assert [c.args[:2] for c in spatial._acp_notify.call_args_list] == [
+        ("active", "cancelled"), (reply["action_id"], "completed"),
+    ]
+
+
 def test_late_paused_waiter_cannot_clear_resumed_action(spatial, active_nav):
     plugin, smart = active_nav, active_nav._smart_motion
     plugin._nav_action_id = None

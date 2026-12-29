@@ -37,7 +37,9 @@ WATCHDOG_MS = 300  # Card deadline and duration cap. Physical brake latency is u
 LEASE_POLL_SECONDS = 0.020
 MAX_OBS_AGE_MS = 500
 DEFAULT_CMD_DURATION_S = WATCHDOG_MS / 1000
-MIN_CMD_DURATION_MS = 150  # G1 card policy, not a measured firmware limit.
+# Preserve the existing 0.15 s G1 configuration floor (0ae1e8d6).
+# This is a card policy, not a measured SDK latency or firmware limit.
+MIN_CMD_DURATION_MS = 150
 VELOCITY_FORMAT = "control/velocity"
 # G1 echoes seq in JSON status. Conservatively cap its magnitude at the
 # largest whole bit width guaranteed finite for binary64 consumers. Keep
@@ -171,10 +173,7 @@ def _single_topic(args):
     if any(not isinstance(name, str) or not name.strip() for name in names):
         return ""
     unique = {name.strip() for name in names}
-    topic = unique.pop() if len(unique) == 1 else ""
-    # Compatibility fallback for Core starts without input_format. Navi's
-    # second velocity stream defaults to <prefix>/head_cmd.
-    return "" if topic.rsplit("/", 1)[-1] == "head_cmd" else topic
+    return unique.pop() if len(unique) == 1 else ""
 
 
 def _wire_problem(command, source, descriptor):
@@ -453,9 +452,15 @@ class G1LocoServoPlugin:
                 if not (enabling_live and self._running and not self._paused):
                     return self._config(args)
             if action == "start":
-                if args.get("input_format", VELOCITY_FORMAT) != VELOCITY_FORMAT:
-                    return {"state": "error", "message": "输入格式 input_format 不匹配，底盘只接受 control/velocity"}
                 topic = _single_topic(args)
+                fmt = args.get("input_format", VELOCITY_FORMAT)
+                # Older Core starts can omit input_format. Check the original
+                # port name as well, before querying or acquiring the base.
+                if fmt == "control/head_velocity" or topic.rsplit("/", 1)[-1] == "head_cmd":
+                    return {"state": "error", "message": "接到了头部端口 head_cmd（input_format 为 "
+                            "control/head_velocity），请改接底盘 cmd（control/velocity）"}
+                if fmt != VELOCITY_FORMAT:
+                    return {"state": "error", "message": "输入格式 input_format 不匹配，底盘只接受 control/velocity"}
                 if not topic:
                     return {"state": "error", "message": "请在画布上仅接一路 control/velocity 到 loco_servo"}
             epoch = self._epoch
@@ -594,12 +599,19 @@ class G1LocoServoPlugin:
                 self._input_topic = ""
                 return {"state": "error", "message": f"订阅 {topic} 失败：{exc}"}
             changes = self._apply_toggles(args)
-            self._source = ""
-            self._last_command = self._last_twist = None
-            if not changes:  # A changed toggle has already fenced this transition.
-                self._rearm(first_start=True)
-            self._running = True
-            return self._start_reply()
+            if not self._stop_fault:
+                self._source = ""
+                self._last_command = self._last_twist = None
+                if not changes:  # A changed toggle has already fenced this transition.
+                    self._rearm(first_start=True)
+                self._running = True
+                return self._start_reply()
+            # A newly opened subscription must not survive a failed transition.
+            node, ticker = self._sub_node, self._ticker
+            self._sub_node = self._ticker = self._sink = None
+            self._input_topic = ""
+        self._close_node(node, ticker)
+        return self._fault_reply()
 
     def _start_reply(self) -> dict:
         summary = self._status_summary()

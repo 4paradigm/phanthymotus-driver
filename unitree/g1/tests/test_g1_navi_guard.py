@@ -818,6 +818,7 @@ def test_wrong_port_or_descriptor_cannot_bind_first_sender(fields):
 
 @pytest.mark.parametrize("args", [
     {"input_topic": "/actucore/renamed/head_cmd"},
+    {"input_topics": ["/actucore/navi/head_cmd"]},
     {"input_topic": TOPIC, "input_format": "control/head_velocity"},
 ])
 def test_miswired_start_preserves_dry_subscription(args):
@@ -826,8 +827,28 @@ def test_miswired_start_preserves_dry_subscription(args):
     assert result["state"] == "error"
     if "input_format" in args:
         assert "input_format" in result["message"] and "control/velocity" in result["message"]
+    assert "head_cmd" in result["message"] and "control/head_velocity" in result["message"]
+    assert "control/velocity" in result["message"]
+    card._open.assert_called_once()
     card._on_message(frame())
     assert card._info()["dry_run"]
+    client.SetVelocity.assert_not_called()
+
+
+def test_fresh_start_cannot_claim_ready_if_toggle_faults():
+    card, client = open_card(True)
+    card.dispatch("stop", {})
+    card._close_node = Mock()
+
+    def fail(_):
+        card._stop_fault = True
+        return card._fault_reply()
+
+    card._apply_toggles = fail
+    reply = card.dispatch("start", {"input_topic": TOPIC, "dry_run": False})
+    assert reply["code"] == "STOP_UNCONFIRMED" and reply["state"] == "error"
+    assert card._stop_fault and not card._running and card._sink is None
+    card._close_node.assert_called_once()
     client.SetVelocity.assert_not_called()
 
 
@@ -944,9 +965,11 @@ def test_rejection_and_pause_preserve_sequence_until_explicit_restart(wall):
     card, client = open_card()
     owner = card._sink
     card._on_message(frame(10))
+    holder = owner.stats()["holder"]
     card._on_message(frame(999, vx=4.))
     assert card._info()["last"]["verdict"] == "REJECTED"
     assert owner.stats()["counters"]["rejected"] == 1
+    assert holder and owner.stats()["holder"] == holder
     card._on_message(frame(11))
     assert client.SetVelocity.call_count == 2
     assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
