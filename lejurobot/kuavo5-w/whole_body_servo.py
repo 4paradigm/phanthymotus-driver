@@ -717,7 +717,10 @@ class WholeBodyServo:
                 return self._pause()
             if action == "resume":
                 return self._resume()
-            return None
+            return {
+                "state": "error",
+                "error": f"unknown action: {action!r}; allowed: start, stop, info, pause, resume",
+            }
         except Exception as exc:
             return {"state": "error", "error": _safe_err(exc)}
 

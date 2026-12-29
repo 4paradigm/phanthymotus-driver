@@ -990,5 +990,8 @@ def test_leg_traj_streaming_cadence_throttled_but_hold_flushes_immediately():
         # Hold frame (count_as_applied=False) flushes /lb_leg_traj immediately regardless of interval
         servo._publish_atomic(q2, count_as_applied=False)
         assert sum(1 for t, _, _ in bundle.ros1.published if t == "/lb_leg_traj") == 2
+        # Unknown action returns structured error dict instead of None
+        bad = servo.dispatch("typo_action")
+        assert isinstance(bad, dict) and bad["state"] == "error" and "unknown action" in bad["error"]
     finally:
         servo.close()
