@@ -129,8 +129,6 @@ def optics(calibration, dimensions, rectifier=None):
     if dimensions != (doc["image_width"], doc["image_height"]):
         return unknown, "resolution_mismatch"
     check = doc["checkerboard"]
-    vendor.update(ros_distortion_model=doc["distortion_model"],
-                  calibration_method="checkerboard", worst_test_rms_px=check["worst_test_rms_px"])
     vendor["undistortion"] = {
         "state": "rectified" if rectifier else "raw",
         "calibration_source": "checkerboard",

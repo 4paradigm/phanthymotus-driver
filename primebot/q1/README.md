@@ -592,18 +592,25 @@ The driver strips this marker before publishing the JPEG. No RGB topic or Core c
   stream closes. Local capture uses the driver's monotonic clock.
   Reconnecting samples the new board clock and resets its sequence of capture times.
   Within one card run, published nonzero header stamps must still advance.
-- `info()` reports `capture_stamp_ns`, `capture_sequence`, `stamp_source`, `clock_id` and
-  `timestamp_semantics` for the latest available image. The event is either
+- `info()` reports the original V4L2 `capture_stamp_ns` (capture host monotonic time),
+  `capture_sequence` and `capture_event` for the latest available image. The event is either
   `start_of_exposure` (S) or `end_of_frame` (E), as reported by V4L2. The sequence may skip
   or wrap. `header_stamp_ms` is the mapped time in integer milliseconds for display.
   Compare the original ROS headers at nanosecond precision for frame matching.
-  `header_clock_id` describes that clock. `handshake_ms` measures the most recent
+  `handshake_ms` measures the most recent
   accepted clock exchange or the initial handshake before the first accepted sample.
   The 50 ms cutoff is an estimated budget. Record this interval and drift on the
   wired link during commissioning.
   `frame_age_ms` measures local receive age only.
+- `camera_info[0].vendor` declares the clock of **nonzero** ROS stamps even before
+  the first frame. `timestamp_semantics=source_capture_mapped` means the capture
+  event is mapped onto the driver's Unix clock. Both `clock_id` and the
+  `clock_reference` fields `clock_id` and `timestamp_basis` use `host_realtime`.
+  The clock domain is the robot's ROS namespace. Perception inherits this
+  declaration and navigation reads the basis when interpreting depth age.
+  The optical `frame_id` identifies the camera. Q1 supplies no body transform here.
 - Legacy JPEGs and invalid, missing, repeated or regressing timestamps give a zero ROS
-  stamp, `stamp_source=unknown` and `timestamp_error=rgb_depth_frame_unverified`.
+  stamp and `timestamp_error=rgb_depth_frame_unverified`.
   The capture helper also rejects unknown clock flags, future stamps and stamps at least
   one second old at dequeue. A missing or slow clock handshake keeps the original
   capture metadata when available but gives a zero header and the same unverified

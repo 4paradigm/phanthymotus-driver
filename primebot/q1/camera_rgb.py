@@ -23,7 +23,7 @@ FIRST_FRAME_TIMEOUT = 10
 FRAME_TIMEOUT = 4
 STOP_TIMEOUT = 4
 STAMP_TAG = re.compile(rb"\xff\xef\x00\x23Q1TS1:([0-9a-f]{16}):([0-9a-f]{8}):([SE])")
-ISP_CLOCK = "primebot/q1/isp/CLOCK_MONOTONIC"
+HEADER_CLOCK = "host_realtime"
 CLOCK_SAMPLE = re.compile(rb"Q1CLK1:([0-9a-f]{16})\n")
 CLOCK_REFRESH_NS = 10_000_000_000  # 100 ppm changes the offset by 1 ms per interval.
 CLOCK_EXPIRY_NS = 3 * CLOCK_REFRESH_NS
@@ -206,6 +206,7 @@ class CameraRgbCard:
         if type(self.autostart) is not bool:
             raise ValueError("camera_rgb.autostart 必须为 true 或 false")
         self.topic = f"/{namespace}/{self.PREFIX}"
+        self.clock_domain = namespace.strip("/")
         self.outputs = [{"topic": self.topic, "format": JPEG}]
         self.node = Node("primebot_q1_camera_rgb", context=ros.ctx_core)
         self.message_type = CompressedImage
@@ -433,18 +434,22 @@ class CameraRgbCard:
                 pipeline.extend(["jpegdec", "primebot/q1/undistort", "jpegenc"])
             stamp = self.capture_ns if available else None
             header_ns = self.header_ns if available else None
-            timing = {"stamp_source": "v4l2" if stamp else "unknown",
-                      "clock_id": ISP_CLOCK if stamp else None,
-                      "header_clock_id": "CLOCK_REALTIME" if header_ns else None,
-                      "timestamp_semantics": self.capture_event if stamp else None}
-            fields["vendor"].update(header_clock_id="CLOCK_REALTIME", zero_stamp="unverified")
+            # Navigation caches the clock of nonzero ROS headers at startup.
+            # The raw V4L2 event below stays relative to the capture board's boot.
+            fields["vendor"].update(
+                clock_id=HEADER_CLOCK,
+                timestamp_semantics="source_capture_mapped",
+                clock_reference={"domain_id": self.clock_domain, "clock_id": HEADER_CLOCK,
+                                 "timestamp_basis": HEADER_CLOCK},
+            )
             return {
                 "state": state, "available": available, "autostart": self.autostart,
                 "frame_count": self.frame_count, "width": width, "height": height,
                 "capture": "isp", "publish_fps": self.fps,
                 "frame_age_ms": round(age * 1000) if age is not None else None,
-                "frame_id": FRAME_ID, **timing,
+                "frame_id": FRAME_ID,
                 "capture_stamp_ns": stamp,
+                "capture_event": self.capture_event if stamp else None,
                 "header_stamp_ms": header_ns // 1_000_000 if header_ns else None,
                 "handshake_ms": self.handshake_ns / 1e6 if available and self.handshake_ns is not None else None,
                 "capture_sequence": self.capture_sequence if stamp else None,
