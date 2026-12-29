@@ -12,6 +12,13 @@ deep-robotics-lynx-m20:
       read_only: true
       bind:
         create_host_path: true
+    # Only camera-equipped Pro units provision this directory. Never import from secrets.
+    - type: bind
+      source: /opt/phanthy-motus/drivers/deep-robotics-lynx-m20/pyav-15.1.0-cp310
+      target: /opt/lynx-m20/pyav
+      read_only: true
+      bind:
+        create_host_path: true
   env_file:
     - /opt/phanthy-motus/.env
   environment:

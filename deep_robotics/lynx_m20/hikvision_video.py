@@ -8,6 +8,9 @@ import subprocess
 import sys
 import threading
 import time
+from importlib import util
+from importlib.machinery import EXTENSION_SUFFIXES
+from pathlib import Path
 from urllib.parse import quote
 
 from deep_robotics.lynx_m20.hikvision_client import positive_id
@@ -16,6 +19,8 @@ MAX_FRAME = 8 * 1024 * 1024
 CLOSE_STEP_S = 0.5
 FRAME_TIMEOUT_S = 8
 MJPEG_QSCALE = 5
+PYAV_ROOT = Path("/opt/lynx-m20/pyav")
+PYAV_VERSION = "15.1.0"
 # HIKMICRO 1xx selects physical input 1 (101 main, 102 preview).
 # Keep the family check independent of the selected stream profile.
 CAMERA_INPUTS = {"inspection_camera": 1}
@@ -51,6 +56,13 @@ class VideoError(RuntimeError):
     """Fixed diagnostic safe to expose to the preview operator."""
 
 
+class DecoderUnavailable(VideoError):
+    """An incomplete decoder installation cannot be fixed by reconnecting RTSP."""
+
+    EXIT_CODE = 78
+    MESSAGE = "offline PyAV decoder unavailable"
+
+
 class DecoderCleanupError(VideoError):
     """Hand an incompletely started decoder back to its owner for stop()."""
 
@@ -61,6 +73,21 @@ class DecoderCleanupError(VideoError):
 
 class Video:
     """One camera owns one decoder, one reader and one replaceable frame slot."""
+
+    @staticmethod
+    def decoder_available() -> bool:
+        # Compose always mounts a directory, empty on robots without the optional wheel.
+        try:
+            if not PYAV_ROOT.is_dir():
+                return util.find_spec("av") is not None  # Local development outside Compose.
+            return (
+                (PYAV_ROOT / "av" / "__init__.py").is_file()
+                and (PYAV_ROOT / "av" / ("_core" + EXTENSION_SUFFIXES[0])).is_file()
+                and (PYAV_ROOT / f"av-{PYAV_VERSION}.dist-info" / "RECORD").is_file()
+                and any((PYAV_ROOT / "av.libs").glob("*avcodec*"))
+            )
+        except OSError:
+            return False
 
     def __init__(self, cfg, credentials):
         settings, host, port, channel = video_settings(cfg)
@@ -151,7 +178,10 @@ class Video:
         try:
             return self.pending.get(timeout=timeout)
         except queue.Empty:
-            if self.process.poll() is not None:
+            status = self.process.poll()
+            if status == DecoderUnavailable.EXIT_CODE:
+                raise DecoderUnavailable(DecoderUnavailable.MESSAGE)
+            if status is not None:
                 raise VideoError("RTSP decoder exited")
             if not self.reader.is_alive():
                 raise VideoError("RTSP reader exited")
@@ -196,11 +226,29 @@ class Video:
                 self.process.stdin.close()
 
 
+def _load_av():
+    """Load only the av package in the decoder child. Never put the mount on sys.path."""
+    if not PYAV_ROOT.is_dir():
+        import av
+
+        return av
+    spec = util.spec_from_file_location("av", PYAV_ROOT / "av" / "__init__.py")
+    av = util.module_from_spec(spec)
+    sys.modules["av"] = av  # PyAV imports its own submodules by absolute name.
+    spec.loader.exec_module(av)
+    if av.__version__ != PYAV_VERSION:
+        raise ImportError
+    return av
+
+
 def decode() -> None:
     """The only process importing libav; no impact on other Cards' logging."""
     from fractions import Fraction
 
-    import av
+    try:
+        av = _load_av()
+    except Exception:
+        sys.exit(DecoderUnavailable.EXIT_CODE)
 
     av.logging.set_level(av.logging.PANIC)
     data = json.loads(sys.stdin.buffer.read())
@@ -210,7 +258,7 @@ def decode() -> None:
     with av.open(
         url,
         format="rtsp",
-        timeout=(4, 3),
+        timeout=(4, 3),  # PyAV open/read seconds. Either timeout enters bounded reconnect.
         options={
             "rtsp_transport": "tcp",
             "allowed_media_types": "video",

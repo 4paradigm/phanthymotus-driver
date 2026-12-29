@@ -12,6 +12,7 @@ from deep_robotics.lynx_m20.hikvision_video import (
     MAX_FRAME,
     PREVIEW_SCHEMA,
     DecoderCleanupError,
+    DecoderUnavailable,
     Video,
     VideoError,
     video_settings,
@@ -247,14 +248,15 @@ class Camera:
                     if sample is not None:
                         self._publish(*sample)
                         failures = 0
-            except DecoderCleanupError as exc:
-                # Construction failed before assignment. Do not open a second decoder.
-                diagnostic = str(exc)
+            except (DecoderCleanupError, DecoderUnavailable) as exc:
+                # A missing runtime or an unreaped child requires intervention.
+                reason = str(exc)
                 with self.lock:
-                    self.video = exc.video
+                    if isinstance(exc, DecoderCleanupError):
+                        self.video = exc.video
                     self.last = None
-                    self.error = diagnostic
-                LOG.warning("inspection_camera: %s", diagnostic)
+                    self.error = reason
+                LOG.warning("inspection_camera: %s", reason)
                 break
             except Exception as exc:
                 # Only VideoError contains a fixed, operator-safe diagnostic.
@@ -299,6 +301,8 @@ class Camera:
             video_settings(cfg)
         except (ValueError, KeyError, TypeError) as exc:
             raise self._start_error("invalid preview settings") from exc
+        if not Video.decoder_available():
+            raise self._start_error(DecoderUnavailable.MESSAGE)
 
     def _launch(self, cfg: dict, credentials) -> dict:
         # Only replace an active stream after the candidate passed preflight.

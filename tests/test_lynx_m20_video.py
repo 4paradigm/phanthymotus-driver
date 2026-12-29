@@ -56,6 +56,13 @@ def test_invalid_start_never_reads_credentials_or_opens_stream(card, key, value)
     card.client.credentials.assert_not_called()
 
 
+def test_missing_decoder_rejects_start_before_credentials(card, tmp_path):
+    with patch.object(camera, "Video", video.Video), patch.object(video, "PYAV_ROOT", tmp_path):
+        assert card.dispatch("start", {})["error"] == "offline PyAV decoder unavailable"
+    assert card.info()["state"] == "error" and card.worker is None
+    card.client.credentials.assert_not_called()
+
+
 def test_stop_during_credentials_cancels_pending_start(card):
     card.client.credentials.side_effect = card.stop
     assert card.dispatch("start", {})["error"] == "preview start cancelled"
@@ -123,7 +130,8 @@ def test_failed_close_prevents_restart_until_reclaimed(card):
     assert card.video is None
 
 
-def test_decoder_owns_stdout_until_reader_exits(card):
+@pytest.mark.parametrize("status,error", [(0, "decoder exited"), (78, "offline PyAV decoder unavailable")])
+def test_decoder_owns_stdout_until_reader_exits(card, status, error):
     reading, release = Event(), Event()
     size = struct.pack("!I", 3)
     frames = io.BytesIO(size + b"old" + size + b"new")
@@ -138,14 +146,14 @@ def test_decoder_owns_stdout_until_reader_exits(card):
     process = Mock()
     process.stdout.read.side_effect = read
     process.stdin.write.side_effect = len
-    process.poll.return_value = 0
+    process.poll.return_value = status
     with patch.object(subprocess, "Popen", return_value=process) as spawn:
         stream = video.Video(card.cfg, card.client.credentials())
     try:
         assert reading.wait(1)
         assert stream.next_frame(0)[0] == b"new"
         assert (stream.frames, stream.overwritten) == (2, 1)
-        with pytest.raises(video.VideoError, match="decoder exited"):
+        with pytest.raises(video.VideoError, match=error):
             stream.next_frame(0)
         with pytest.raises(RuntimeError, match="reader did not stop"):
             stream.close()
@@ -167,16 +175,16 @@ def test_decode_scales_and_limits_real_jpegs(card):
     settings["preview_width"] = 32
     args = dict(settings=settings, host=host, port=port, channel=channel, credentials=["u", "p"])
     output = io.BytesIO()
-    source = Mock(streams=Mock(video=[Mock()]))
-    source.decode.return_value = [av.VideoFrame(64, 48, "yuv420p") for _ in range(3)]
     with (
+        patch.object(video, "_load_av", return_value=av),
         patch.object(av, "open") as connect,
         patch.object(av.logging, "set_level"),
         patch.object(video, "time") as clock,
         patch.object(sys, "stdin", Mock(buffer=io.BytesIO(json.dumps(args).encode()))),
         patch.object(sys, "stdout", Mock(buffer=output)),
     ):
-        connect.return_value.__enter__.return_value = source
+        source = connect.return_value.__enter__.return_value
+        source.decode.return_value = [av.VideoFrame(64, 48, "yuv420p") for _ in range(3)]
         clock.monotonic_ns.side_effect = [0, 0, 1_000_000, 40_000_000]
         video.decode()
     output.seek(0)

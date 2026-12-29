@@ -107,7 +107,39 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
 M20 Pro 可选的 `inspection_camera` 从 HIKMICRO 可见光 RTSP 102 取流，向 Core 域的 `/<ns>/lynx_m20/inspection_camera` 发布一路 `image/jpeg`。仅提供实时预览，无抓拍动作或降级输出。原厂 `video1` 和 `video2` 地址查询保持不变。
 
-卡片在 `config.yaml` 中默认关闭，未列入 `driver.yaml` 静态清单。启用后通过 MCP 工具列表发现。可选卡配置、模块导入或发布器注册失败时只记录异常类型，其他 Pro 工具仍可用。
+卡片在 `config.yaml` 中默认关闭，未列入 `driver.yaml` 静态清单。启用后通过 MCP 工具列表发现。可选卡注册失败时只记录阶段和异常类型，其他 Pro 工具仍可用。
+
+### 仅预览设备需要离线解码包
+
+Standard 和 Pro 共用原有 ARM64 镜像依赖。仅在要预览的 Pro 上，管理员需在部署前一次性准备 PyAV。**从内置 PyAV 的预览版升级也需要这一步。** 不启用预览的设备无需准备任何相机文件。Driver 启动和重连都不会下载或安装依赖。
+
+在联网管理机上，从本目录用锁文件下载 CPython 3.10、Linux ARM64 的 PyAV 15.1.0 wheel。保留原包中的动态库和许可证。
+
+```sh
+python3 -m pip download --only-binary=:all: --no-deps --require-hashes \
+  --implementation cp --python-version 3.10 --abi cp310 --platform manylinux_2_28_aarch64 \
+  -r requirements.arm64.lock -d wheels
+```
+
+离线交付 wheel。目标机管理员使用对应发布版本中可信的 `requirements.arm64.lock`，在含该文件和 wheel 的目录执行以下步骤。此版本的 wheel 可直接用 Python 3 标准库解压，无需给宿主机安装 Python 包。先在 root 控制的目录校验并解压，禁止其他账户写入。不要覆盖已有非空目录或修改运行中的挂载。
+
+```sh
+(
+  set -eu
+  umask 022
+  wheel=av-15.1.0-cp310-cp310-manylinux_2_28_aarch64.whl
+  hash=$(sed -n 's/^av==15\.1\.0 --hash=sha256://p' requirements.arm64.lock)
+  printf '%s  %s\n' "$hash" "$wheel" | sha256sum -c -
+  base=/opt/phanthy-motus/drivers/deep-robotics-lynx-m20
+  mkdir -p "$base"
+  stage=$(mktemp -d "$base/.pyav.XXXXXXXX")
+  python3 -I -m zipfile -e "$wheel" "$stage"
+  chmod 0755 "$stage"
+  mv -T "$stage" "$base/pyav-15.1.0-cp310"
+)
+```
+
+通过正式流程部署，使 `pyav-15.1.0-cp310` 只读挂载到 `/opt/lynx-m20/pyav`。目录下应直接包含 `av/`、`av.libs/` 和 `av-15.1.0.dist-info/`，共约 104.46 MiB。只有解码子进程从该目录加载代码。升级版本或 Python ABI 时同步核对锁文件、版本目录和模块兼容性。回滚时恢复原镜像及其部署片段，保留原凭据及此前版本的依赖目录。
 
 ### 部署与授权
 
@@ -121,7 +153,7 @@ M20_HIKVISION_ALLOW_INSECURE_RTSP=true
 
 两个开关只覆盖镜像中 `inspection_camera` 的对应设置。去除首尾空白并忽略大小写后，只有 `true` 表示开启。实测 RTSP 102 使用明文 TCP，Digest 认证交换和视频没有传输加密。画布不能授予传输权限。
 
-标准部署从镜像内的 `config.yaml` 读取相机地址 `host`、端口 `rtsp_port` 和通道 `rtsp_channel_id`。需要变更时，维护者应修改 `inspection_camera` 下的对应字段，重新构建 M20 镜像，并通过正式部署流程发布。部署片段只为相机挂载只读凭据目录。手工修改生成的 Compose 文件会在重新部署时被覆盖。
+标准部署从镜像内的 `config.yaml` 读取相机地址 `host`、端口 `rtsp_port` 和通道 `rtsp_channel_id`。需要变更时，维护者应修改 `inspection_camera` 下的对应字段，重新构建 M20 镜像，并通过正式部署流程发布。解码包与凭据使用独立只读目录。手工修改生成的 Compose 文件会在重新部署时被覆盖。
 
 相机凭据沿用宿主机专属目录 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，与[仓库中其他驱动的私有配置](../../lejurobot/kuavo5-w/deploy/service.yml)一样，独立于共享数据目录。升级时无需迁移凭据。仅在启用相机前由管理员准备该目录和文件。
 
@@ -129,6 +161,7 @@ Compose 可能已创建空目录供其他卡片正常启动。放入凭据前确
 
 ### 使用与排障
 
+- 提示 `offline PyAV decoder unavailable` 时，检查上述只读挂载和离线包。缺包时 `start` 在读取凭据前返回错误。动态库损坏导致解码子进程无法导入时，停止该次预览，不循环重试。按原锁文件重新准备完整目录，在维护窗口重新部署后再启动。
 - `start` 启动预览，`info` 查询状态。首次启动前和正常停止后均为 `idle`。启动被拒绝时，`info` 保留脱敏原因，直到停止或再次成功启动。`running` 表示预览任务仍在运行，重连时可同时查看 `error`。`ready` 表示最近 3 秒收到有效帧，这个窗口相当于最低帧率 1 fps 下的三个出帧周期，用于提示画面过期。首次启动或重连提示 `camera credentials unavailable` 时，检查凭据挂载、文件权限和内容。恢复挂载后，重连会重新读取凭据。
 - 满 8 秒无帧时重连，包括打开 4 秒、读取 3 秒和 1 秒余量。解码进程或读取线程退出也会触发重连。重试间隔为 1、2、4、8 秒，此后保持 8 秒，成功发布后重置。连续失败时，容器日志在第 1 次和每 100 次重试时记录固定原因。`frames` 累计本次会话的帧数，重连后 `output_fps` 从新连接的第二帧开始计算。
 - `config` 仅调整 `preview_width`、`preview_height` 和 `target_fps`。默认上限 704×576、25 fps。画面按比例缩小，不裁剪或放大。编码时宽高分别向下取偶数，最小为 2 像素。实际尺寸见 `info` 的 `preview_dimensions`。按单调时钟记录的到达时间限帧，流时间戳缺失时仍有效。运行中先校验参数和凭据，失败时保留现有流。工作线程重启失败时恢复原配置，排查后重新启动。
@@ -136,17 +169,7 @@ Compose 可能已创建空目录供其他卡片正常启动。放入凭据前确
 
 `camera_info.id` 固定为 `deeprobotics/lynx-m20/inspection_camera`，供下游按相机身份查表。宽高取自最近发布的 JPEG，首帧前未知。修改预览尺寸后，下游应在收到新帧后重新查询 `info`，以免沿用旧尺寸。`header.stamp` 采用发布时驱动主机的 Unix 时间，时区显示由 Dashboard 处理。画面内的 OSD 时间来自相机，驱动不修改相机时区。
 
-### Standard 和 Pro 共用镜像的取舍
-
-M20 Standard 和 Pro 继续共用一个 `linux/arm64` 镜像。机型和选配载荷在部署时确定。共用镜像可以沿用同一个发布、升级和回滚流程，现场启用相机时也无需联网安装依赖。开发侧已[确认接受这项磁盘开销](https://github.com/4paradigm/phanthymotus-driver/pull/763#issuecomment-8183724738)。Standard 不注册相机，未启用预览的 Pro 也不启动解码进程，但两者都会携带 PyAV。
-
-以 [`release.261229.f93fa60`](https://github.com/4paradigm/phanthymotus-driver/pull/763#issuecomment-8185648866) 为例，去除调试信息后 PyAV 15.1.0 安装文件合计 81.53 MiB。镜像压缩层合计 282.95 MiB，比同日未集成相机的 [`release.261229.0ff2cfb`](https://github.com/4paradigm/phanthymotus-driver/pull/1093#issuecomment-8178001736) 多 31.20 MiB。两组数字分别用于估算磁盘和传输成本，不能相加。更换安装包下载源不减少安装后的文件。拆分镜像则需要分别维护两套发布与回滚路径。
-
-主线的 `common/ffmpeg.py` 负责定位编码器。若通过 FFmpeg 命令行的 `-i` 参数传入带认证信息的 RTSP 地址，凭据会出现在进程参数中。M20 通过标准输入传入启动参数，由子进程使用 PyAV 在进程内拼接地址。标准输出只传长度前缀和 JPEG，标准错误输出丢弃，防止泄露认证地址。
-
-本地开发使用 `requirements.txt`。ROS Humble 镜像按 `requirements.arm64.lock` 校验 CPython 3.10 ARM64 安装包的 SHA-256。构建阶段用 `strip --strip-unneeded` 去除 PyAV 和 PyYAML 扩展的调试信息与非必需符号，保留配套的 libav 库。仅在构建阶段缺少 `strip` 时安装 `binutils`。运行镜像单独复制依赖层，再检查 PyYAML 解析、H.264 和 HEVC 解码器以及 MJPEG 编码器。升级依赖或更换 Python 版本时同步核对安装包哈希和镜像体积。
-
-压缩增量对应首次拉取或缓存失效的成本。依赖层放在驱动源码之前，升级时只要该层摘要不变且本地仍有缓存，[Docker 就能复用已有层](https://docs.docker.com/reference/cli/docker/image/pull/)。缓存不会消除已安装文件的磁盘占用。
+M20 通过标准输入传入启动参数，由 PyAV 子进程在进程内拼接 RTSP 地址，避免把凭据放在命令行。标准输出只传长度前缀和 JPEG，标准错误输出丢弃。本地开发环境不挂载上述目录时，可单独安装本机平台的 `av==15.1.0` 运行编码测试。
 
 ### Pro 交付前复核
 
