@@ -13,6 +13,8 @@ import time
 import threading
 
 FEEDBACK_MAX_AGE_S = 0.5
+GRIPPER_TRAVEL_S = 5.0
+GRIPPER_SETTLE_S = 0.5
 HIGH_SPD_CAN_IDS = tuple(range(0x251, 0x257))
 
 
@@ -694,7 +696,7 @@ class PiperDriver:
         last_stamp = time.time()
         best_width = None
         progress_at = time.monotonic()
-        deadline = progress_at + 5
+        deadline = progress_at + GRIPPER_TRAVEL_S
         near_since = None
         try:
             while time.monotonic() < deadline:
@@ -714,7 +716,7 @@ class PiperDriver:
                 if grip.enabled and abs(grip.width_mm-width) <= .5:
                     if near_since is None:
                         near_since = time.monotonic()
-                    elif time.monotonic()-near_since >= .5:
+                    elif time.monotonic()-near_since >= GRIPPER_SETTLE_S:
                         return grip
                 else:
                     near_since = None

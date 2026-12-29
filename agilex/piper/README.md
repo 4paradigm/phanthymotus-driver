@@ -75,12 +75,19 @@ high-speed motor frames and the gripper. An SDK with only an aggregate
 timestamp supports passive telemetry but cannot trigger a handover.
 Receive also requires a deployment-only stall_timeout_s. Measure the
 longest normal startup and closing pause under supervision. Select a
-no-progress window above that pause and below the 5 s travel deadline.
+no-progress window above that pause within 0.05–4.5 s. These software
+bounds span one polling interval up to the 5 s travel budget minus 0.5 s
+for settling. They do not replace measurements on the deployed gripper.
 Without fresh progress outside the 0.5 mm arrival tolerance, the driver
 attempts a hold and reports an error. Echoed torque cannot confirm contact.
 Only reaching the target returns `target_width`,
 which does not verify object retention.
-Stale feedback aborts the attempt. The shared PiPER completion path reports
+The driver checks travel direction before waiting and again before motion.
+Stale feedback or a motor fault (including `collision_status` or
+`stall_status`) aborts the wait even during a sustained pull. These flags
+never count as contact. Verify on the installed firmware that normal
+handover does not trip protection. Do not bypass a fault to complete it.
+The shared PiPER completion path reports
 fast outcomes directly and delivers longer tasks via ACP with a 120 s timeout
 to cover up to 90 s waiting plus gripper travel and delivery.
 `stopmotion` interrupts the active handover. `stop` also closes the card

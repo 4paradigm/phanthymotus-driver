@@ -23,6 +23,7 @@ import time
 from contextlib import ExitStack
 
 from common.vendor_runtime import action_schema, tool
+from agilex.piper.arm import GRIPPER_SETTLE_S, GRIPPER_TRAVEL_S
 from agilex.piper.control import ready_to_move
 from agilex.piper.runtime import confirm, number
 from agilex.piper.intent_control import public_error
@@ -182,7 +183,7 @@ class PiperForceInteractPlugin:
         return self._cancel_active(stop_card=True)
 
     def _validate_handover_args(self, action: str, args: dict) -> dict:
-        profile = self.config.get("force_interact", {}).get(action)
+        profile = (self.config.get("force_interact") or {}).get(action)
         if not isinstance(profile, dict):
             raise ValueError(f"Missing deployment calibration for {action}")
         floor = number(profile, "threshold_nm", None, 0.05, 5.0)
@@ -204,8 +205,10 @@ class PiperForceInteractPlugin:
         if duration >= timeout_s:
             raise ValueError("confirm_duration_s must be shorter than timeout_s")
         # Installed firmware and payload determine the longest normal pause.
-        stall_timeout = (number(profile, "stall_timeout_s", None, .05, 5.)
-                         if action == "handover_receive" else None)
+        stall_timeout = None
+        if not giving:
+            stall_timeout = number(profile, "stall_timeout_s", None, .05,
+                                   GRIPPER_TRAVEL_S - GRIPPER_SETTLE_S)
         return {
             "confirm_duration_s": duration,
             "stall_timeout_s": stall_timeout,
@@ -225,11 +228,21 @@ class PiperForceInteractPlugin:
         # The caller has reserved the shared operation gate for this handover.
         self._check_motion()
         driver = self.runtime.connected()
-        ready_to_move(driver.get_state())
         target = params["target_width_mm"]
         low, high = driver.gripper_range()
         if not low <= target <= high:
             raise ValueError("Target outside deployed gripper limits")
+
+        def check_direction():
+            ready_to_move(driver.get_state())
+            current = driver.get_gripper()
+            if not current.enabled or current.error_code:
+                raise RuntimeError("Gripper disabled or faulted")
+            if (target <= current.width_mm if action == "handover_give" else target >= current.width_mm):
+                raise ValueError("Target width conflicts with the handover direction")
+            return current
+
+        check_direction()
 
         def sample():
             self._check_motion()
@@ -282,12 +295,7 @@ class PiperForceInteractPlugin:
             raise TimeoutError("Timed out waiting for sustained contact")
 
         self._check_motion()
-        ready_to_move(driver.get_state())
-        current = driver.get_gripper()
-        if not current.enabled or current.error_code:
-            raise RuntimeError("Gripper disabled or faulted")
-        if (target <= current.width_mm if action == "handover_give" else target >= current.width_mm):
-            raise ValueError("Target width conflicts with the handover direction")
+        current = check_direction()
         self._check_motion()
         if self._clock() >= deadline:
             raise TimeoutError("Handover deadline expired before gripper motion")

@@ -294,10 +294,54 @@ class PiperForceInteractTests(unittest.TestCase):
             card.dispatch("handover_give", dict(workspace_clear=True, timeout_s=1.))
         self.assertFalse(driver.gripper_moves)
 
+    def test_invalid_stall_window_and_empty_calibration(self):
+        runtime = _FakeRuntime(_FakeDriver())
+        card = PiperForceInteractPlugin(runtime)
+        profile = runtime.config["force_interact"]["handover_receive"]
+        profile["stall_timeout_s"] = 4.5
+        self.assertEqual(card._validate_handover_args("handover_receive", {})["stall_timeout_s"], 4.5)
+        for invalid in (4.51, 5.):
+            profile["stall_timeout_s"] = invalid
+            with self.assertRaisesRegex(ValueError, "stall_timeout_s"):
+                card.dispatch("handover_receive", dict(workspace_clear=True))
+        runtime.config["force_interact"] = None
+        with self.assertRaisesRegex(ValueError, "Missing deployment calibration"):
+            card.dispatch("handover_give", dict(workspace_clear=True))
+
+    def test_wrong_direction_rejected_before_wait(self):
+        for action, width in (("handover_give", 65.), ("handover_receive", 7.)):
+            driver = _FakeDriver()
+            driver.gripper_width_mm = width
+            card = PiperForceInteractPlugin(_FakeRuntime(driver), sleeper=self.fail)
+            card.dispatch("start", {})
+            with self.assertRaisesRegex(ValueError, "direction"):
+                card.dispatch(action, dict(workspace_clear=True))
+            self.assertFalse(driver.gripper_moves)
+
+    def test_fault_during_sustained_pull_aborts_before_command(self):
+        for action in ("handover_give", "handover_receive"):
+            for flag in ("collision_status", "stall_status"):
+                driver = _FakeDriver()
+                now = [0.]
+
+                def tug(dt):
+                    now[0] += dt
+                    driver.refresh_timestamps()
+                    if now[0] >= .1:
+                        driver.arm.efforts_milli[2] += 500
+                    if now[0] >= .18:
+                        driver.motor_faults = ("J3:" + flag,)
+
+                card = PiperForceInteractPlugin(_FakeRuntime(driver), clock=lambda: now[0], sleeper=tug)
+                card.dispatch("start", {})
+                with self.assertRaisesRegex(RuntimeError, flag):
+                    card.dispatch(action, dict(workspace_clear=True))
+                self.assertFalse(driver.gripper_moves)
+
     def test_wrong_direction_after_trigger(self):
         driver = _FakeDriver()
-        driver.gripper_width_mm = 66.
         def tug(dt):
+            driver.gripper_width_mm = 66.
             driver.refresh_timestamps()
             driver.arm.efforts_milli[2] += 500
         card = PiperForceInteractPlugin(_FakeRuntime(driver), sleeper=tug)
