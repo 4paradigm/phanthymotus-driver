@@ -84,7 +84,17 @@ class DualDomainROS2:
         def spin(executor, context, label):
             try:
                 while self.rclpy.ok(context=context):
-                    executor.spin_once(timeout_sec=0.1)
+                    try:
+                        executor.spin_once(timeout_sec=0.1)
+                    except self.rclpy.exceptions.InvalidHandle as exc:
+                        # Core cards can remove/destroy nodes while the executor
+                        # still holds the previous wait set. Retry once with a new
+                        # wait set; persistent faults must not spin indefinitely.
+                        if (label != "core" or "destruction was requested" not in str(exc)
+                                or not self.rclpy.ok(context=context)):
+                            raise
+                        print(f"[ros2] core rebuilding wait set after InvalidHandle: {exc}", flush=True)
+                        executor.spin_once(timeout_sec=0.1)
             except Exception as exc:
                 print(f"[ros2] {label} executor stopped: {exc}", flush=True)
 

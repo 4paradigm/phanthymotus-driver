@@ -20,6 +20,32 @@ from common import vendor_runtime  # noqa: E402
 from common.vendor_runtime import DriverBundle  # noqa: E402
 
 
+class CoreSpinTests(unittest.TestCase):
+    def test_destroyed_wait_set_recovers_once_only(self):
+        class InvalidHandle(Exception):
+            pass
+
+        destroyed = "cannot use Destroyable because destruction was requested"
+        for errors, expected in (([InvalidHandle(destroyed), None], 2),
+                                 ([InvalidHandle(destroyed), InvalidHandle(destroyed)], 2),
+                                 ([InvalidHandle("other failure")], 1),
+                                 ([RuntimeError()], 1)):
+            ros = object.__new__(vendor_runtime.DualDomainROS2)
+            ros.executor_robot = Mock()
+            ros.executor_core = Mock()
+            ros.ctx_core, ros.ctx_robot = object(), None
+            ros._threads = []
+            checks = iter([True, True, False])
+            ros.rclpy = SimpleNamespace(exceptions=SimpleNamespace(InvalidHandle=InvalidHandle),
+                                         ok=lambda context: context is ros.ctx_core and next(checks))
+            ros.executor_core.spin_once.side_effect = errors
+            ros.start_spin()
+            for thread in ros._threads:
+                thread.join(1)
+                self.assertFalse(thread.is_alive())
+            self.assertEqual(ros.executor_core.spin_once.call_count, expected)
+
+
 class DriverBundleCollectionTests(unittest.TestCase):
     def test_mapping_registers_plugin_values_not_string_keys(self):
         first, second = object(), object()
