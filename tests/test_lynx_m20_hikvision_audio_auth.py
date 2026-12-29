@@ -32,7 +32,7 @@ class HikvisionAudioAuthTests(unittest.TestCase):
         defaults = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         self.assertIsNone(defaults["audio"]["hikvision"]["tls_server_name"])
         with self.assertRaises(ValueError):
-            tls_settings({"host": "10.21.31.64", "tls_ca_file": "/run/secrets/hikvision/cert.pem"})
+            tls_settings({"host": "192.0.2.8", "tls_ca_file": "/run/secrets/hikvision/cert.pem"})
 
 if __name__ == "__main__":
     unittest.main()

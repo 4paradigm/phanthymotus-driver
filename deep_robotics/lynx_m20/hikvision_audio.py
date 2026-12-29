@@ -4,9 +4,7 @@ One session per device/channel. Construction does no I/O.
 """
 
 import queue
-import ipaddress
 from concurrent.futures import CancelledError
-from pathlib import PurePosixPath
 import ssl
 import threading
 import time
@@ -17,32 +15,11 @@ from requests import exceptions as http_errors
 from requests.adapters import HTTPAdapter
 from urllib3.util import Timeout
 
-from deep_robotics.lynx_m20.audio_common import AudioConfigError, AudioDeviceError, public_error, FRAME_BYTES, WIRE_BYTES, pcm_to_ulaw
+from deep_robotics.lynx_m20.audio_common import (
+    AudioConfigError, AudioDeviceError, device_host, public_error, tls_settings,
+    FRAME_BYTES, WIRE_BYTES, pcm_to_ulaw,
+)
 from deep_robotics.lynx_m20.hikvision_client import credentials_from_config
-
-
-def _device_host(cfg):
-    host = cfg.get("host")
-    try:
-        return str(ipaddress.IPv4Address(host if isinstance(host, str) else ""))
-    except ValueError:
-        raise AudioConfigError("M20_AUDIO_HOST must be a valid device IPv4 address") from None
-
-
-def tls_settings(cfg):
-    """Require a per-device TLS name and a mounted trust certificate."""
-    _device_host(cfg)
-    name = cfg.get("tls_server_name")
-    if (not isinstance(name, str) or not name or len(name) > 253
-            or any(c in name for c in "/\\:@?#\r\n")):
-        raise AudioConfigError("invalid TLS server name")
-    ca_file = cfg.get("tls_ca_file")
-    if not isinstance(ca_file, str) or not ca_file:
-        raise AudioConfigError("custom TLS identity requires mounted trust certificate")
-    ca = PurePosixPath(ca_file)
-    if not ca.is_absolute() or ca.parent != PurePosixPath("/run/secrets/hikvision"):
-        raise AudioConfigError("mount TLS trust certificate under /run/secrets/hikvision")
-    return name, str(ca_file)
 
 
 class DeviceTLSAdapter(HTTPAdapter):
@@ -92,6 +69,7 @@ class HikvisionTransport:
     def __init__(self, config):
         self.config = dict(config)
         self.original = None
+        self._restore_written = False
         self.control = None
         self.opened = False
         self.cleanup_failures = []
@@ -141,7 +119,7 @@ class HikvisionTransport:
         check_cancelled()
         if self.config.get("exclusive") is not True:
             raise AudioConfigError("exclusive device audio access must be explicitly configured")
-        host = _device_host(self.config)
+        host = device_host(self.config)
         if self.config.get("scheme", "https") != "https":
             raise AudioConfigError("HIKMICRO audio requires HTTPS")
         volume = self.config.get("speaker_volume", 50)
@@ -220,8 +198,12 @@ class HikvisionTransport:
                 failures.append("close")
         if self.original is not None:
             try:
-                self._xml("PUT", CHANNEL, self.original)
+                # A lost readback must not replay an acknowledged profile write.
+                if not self._restore_written:
+                    self._xml("PUT", CHANNEL, self.original)
+                    self._restore_written = True
                 _, current = self._xml("GET", CHANNEL)
+                self._restore_written = False
                 restored = _fields(current)
                 if _name(current) != "TwoWayAudioChannel" or any(
                         restored.get(k) != v for k, v in _fields(ET.fromstring(self.original)).items()):
@@ -292,6 +274,7 @@ class AudioSession:
         self._open = False
         self._closing = False
         self._cleanup_error = None
+        self._cleanup_retried = False
 
     @staticmethod
     def _initial():
@@ -318,10 +301,19 @@ class AudioSession:
             self._tx_volume = volume
             return self._tx_volume
 
-    def _close_if_idle(self):
+    def request_cleanup_retry(self):
+        # A new MCP stop can retry a failed restore. Queued stop handlers and
+        # Driver shutdown share one retry, even when several cards stop.
+        with self._lock:
+            if self._cleanup_error and not self._closing:
+                self._cleanup_retried = False
+
+    def _close_if_idle(self, *, retry=False):
         # The lifecycle lock protects the snapshot until readback succeeds.
         with self._lock:
             if self._worker or not self._open:
+                return
+            if retry and self._cleanup_retried:
                 return
             self._closing = True
         failure = None
@@ -330,6 +322,7 @@ class AudioSession:
         except Exception as exc:
             failure = public_error(exc)
         with self._lock:
+            self._cleanup_retried = retry and failure is not None
             self._cleanup_error = failure
             self._open = failure is not None
             self._closing = False
@@ -489,7 +482,7 @@ class AudioSession:
                     self._stats["state"] = "stopping"
             if not item:
                 if self._cleanup_error:
-                    self._close_if_idle()
+                    self._close_if_idle(retry=True)
                 with self._lock:
                     self._stats["state"] = "error" if self._cleanup_error else "idle"
                 return self.info()

@@ -329,7 +329,10 @@ class TransportTests(unittest.TestCase):
         # current control exchange remains before rollback or worker shutdown.
         service = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20/deploy/service.yml"
         grace = yaml.safe_load(service.read_text())["deep-robotics-lynx-m20"]["stop_grace_period"]
-        self.assertLess(2 * control.total + WORKER_JOIN_TIMEOUT, int(grace.removesuffix("s")))
+        # Allow two full cleanup passes even if the first readback mismatches.
+        rollback = 2 * (3 + 3) * control.total
+        self.assertLess(2 * control.total + max(WORKER_JOIN_TIMEOUT, rollback),
+                        int(grace.removesuffix("s")))
 
     def test_secret_and_xml_errors_reject_without_disclosing_content(self):
         import io

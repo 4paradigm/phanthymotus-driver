@@ -226,6 +226,8 @@ class DeploymentTests(unittest.TestCase):
         info = speaker.dispatch("info", {})
         self.assertNotIn("bridge_subscription_fault", info)
         self.assertTrue(info["restart_required"])
+        card = HikvisionSpeakerPlugin(object(), {"enabled": True}, audio)
+        self.assertEqual(0, card.dispatch("info", {})["bridge_queue_dropped"])
 
 if __name__=="__main__":
     unittest.main()

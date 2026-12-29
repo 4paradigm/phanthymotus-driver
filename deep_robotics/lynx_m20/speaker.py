@@ -62,7 +62,7 @@ class HikvisionSpeakerPlugin(AudioActions):
             return {"state": "error", "error": str(exc)}
 
     def _bridge_drops(self):
-        count = getattr(self.nodes.core, "audio_in_dropped", None)
+        count = getattr(getattr(self.nodes, "core", None), "audio_in_dropped", None)
         if not callable(count):
             return 0
         value = count()

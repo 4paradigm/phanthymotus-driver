@@ -10,6 +10,9 @@ from pathlib import Path
 from queue import Empty, Full
 from types import SimpleNamespace
 
+# Estimate: two 100 ms TTS chunks. Verify queue age on the deployed Core.
+AUDIO_IPC_MAX_AGE_MS = 200
+
 
 def enqueue_sample(pending, sample, *, latest_only):
     """Keep newest continuous samples; never evict an accepted ordered event."""
@@ -170,8 +173,7 @@ class CoreBridge:
                     self._input_rejected += 1
                     continue
                 # Linux CLOCK_MONOTONIC is shared by both processes.
-                # Estimated age budget: two 100 ms Core TTS chunks.
-                if time.monotonic() - queued_at > 0.2:
+                if (time.monotonic() - queued_at) * 1000 > AUDIO_IPC_MAX_AGE_MS:
                     self._input_rejected += 1
                     continue
                 try:
