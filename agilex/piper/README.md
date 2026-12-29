@@ -4,11 +4,10 @@
 
 `teleop_control` is disabled by default. Set `teleop_control.enabled: true`
 in the site configuration to register the card. Connect one same-host
-#937 `data/teleop-gamepad` source to **Teleop Control** (merge order: #937
-provides the `sony/dualsense` producer and public `common/teleop_contract.py`
-gamepad validator; `topic_in: data/teleop-gamepad` has no producer on `main`
-alone, so the card is not canvas-wireable until #937 lands, and the temporary
-fallback pins `MAX_AGE = 150 ms` and should be deleted when rebasing onto #937).
+`data/teleop-gamepad` source to **Teleop Control**. Install a compatible publisher
+separately. The shared [gamepad contract](../../common/teleop_contract.py)
+defines the builder and validator for `motus.teleop.command/1` (kind `gamepad`):
+eight scalar axes, eleven buttons, matching host clock and a 150 ms watchdog.
 `start` binds the topic for **input monitoring only** without opening CAN,
 running virtual simulation, or sending motion commands. Release L1/R1
 once, then hold L1 or R1 to verify live `input_state` and requested

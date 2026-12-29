@@ -5,10 +5,39 @@ import pytest
 from common.teleop_contract import (
     COMMAND_SCHEMA, FEEDBACK_SCHEMA, COMMAND_TOPIC, STATE_TOPIC, TRACKING_FRAME, command_from_input,
     topics, binding_from_topic, validate_input, validate_operation, validate_feedback,
+    GAMEPAD_AXES, GAMEPAD_BUTTONS, MAX_GAMEPAD_AGE_NS, build_gamepad_input, validate_gamepad_input,
 )
 
 NOW = 1_000_000_000
 OPTIONS = dict(instance_id="pico_1", clock_id="boot-test", now_ns=NOW)
+
+
+def test_gamepad_wire_contract():
+    frame = build_gamepad_input(
+        instance_id="pico_1", device_id="controller", clock_id="boot-test",
+        sequence=1, connection_epoch=1, received_monotonic_ns=NOW, last_event_monotonic_ns=NOW,
+        active=False, connected=True, deadman_left=False, deadman_right=False, boost=False,
+        axes=dict.fromkeys(GAMEPAD_AXES, 0), buttons=dict.fromkeys(GAMEPAD_BUTTONS, False))
+    wire = json.loads(json.dumps(frame))
+    snapshot = validate_gamepad_input(wire, **OPTIONS)
+    assert snapshot == frame
+    assert MAX_GAMEPAD_AGE_NS == 150_000_000
+    for key, value in (("clock_id", "other"), ("instance_id", "other"), ("connected", 1),
+                       ("received_monotonic_ns", NOW + 1),
+                       ("received_monotonic_ns", NOW - MAX_GAMEPAD_AGE_NS - 1)):
+        with pytest.raises(ValueError):
+            validate_gamepad_input({**frame, key: value}, **OPTIONS)
+    for group, name, bad in (("axes", "dpad_y", [0.5]), ("axes", "l2", [-0.1]),
+                             ("axes", "lx", [0, 0]), ("buttons", "ps", 1)):
+        broken = copy.deepcopy(frame)
+        broken["controls"][group][name]["value" if group == "axes" else "pressed"] = bad
+        with pytest.raises(ValueError):
+            validate_gamepad_input(broken, **OPTIONS)
+        del broken["controls"][group][name]
+        with pytest.raises(ValueError):
+            validate_gamepad_input(broken, **OPTIONS)
+    wire["controls"]["axes"]["ly"]["value"][0] = 1
+    assert snapshot == frame
 
 
 def input_frame():

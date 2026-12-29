@@ -1,4 +1,4 @@
-"""Input monitoring and guarded-CAN PR #937 Cartesian gamepad contract, guards, and lifecycle tests (no real ROS/CAN)."""
+"""Input monitoring and guarded-CAN Cartesian gamepad contract, guards, and lifecycle tests (no real ROS/CAN)."""
 import json
 from pathlib import Path
 import sys
@@ -50,10 +50,10 @@ def _gamepad_feed(monkeypatch, bundle, node, clock_id):
     def feed(active=True, axes_override=None, buttons_override=None, **changes):
         clock.return_value += 20_000_000
         t = clock.return_value
-        axes = dict.fromkeys((*pad.AXES, 'l2', 'r2', 'dpad_y'), 0.0)
+        axes = dict.fromkeys(pad.contract.GAMEPAD_AXES, 0.0)
         if axes_override:
             axes.update(axes_override)
-        buttons = dict.fromkeys((*pad.BUTTONS, 'l3', 'r3', 'options', 'create'), False)
+        buttons = dict.fromkeys(pad.contract.GAMEPAD_BUTTONS, False)
         buttons['l1'] = bool(active)
         if buttons_override:
             buttons.update(buttons_override)
@@ -1885,28 +1885,6 @@ def test_all_actions_return_plain_dicts_and_opt_in_and_public_contract_only(monk
         finally:
             tmp.cleanup()
 
-        # Once #937 is available the fallback helpers must not be needed.
-        stub = SimpleNamespace(
-            validate_gamepad_input=Mock(side_effect=lambda frame, **kwargs: frame),
-            COMMAND_SCHEMA=pad.contract.COMMAND_SCHEMA,
-            MAX_WIRE_BYTES=pad.contract.MAX_WIRE_BYTES,
-            validate_controls=pad.contract.validate_controls,
-            host_clock_id=pad.contract.host_clock_id,
-        )
-        monkeypatch.setattr(pad, 'contract', stub)
-        now = 1_000_000_000
-        frame = {
-            'schema': stub.COMMAND_SCHEMA, 'kind': 'gamepad', 'instance_id': 'dev', 'device_id': 'ds',
-            'clock_id': 'clk', 'sequence': 1, 'connection_epoch': 1, 'space_epoch': 1,
-            'received_monotonic_ns': now, 'last_event_monotonic_ns': now,
-            'active': False, 'connected': True, 'deadman_left': False, 'deadman_right': False, 'boost': False,
-            'controls': {
-                'axes': {k: {'available': True, 'value': [0.0]} for k in (*pad.AXES, 'l2', 'r2')},
-                'buttons': {k: {'available': True, 'pressed': False} for k in pad.BUTTONS},
-            },
-        }
-        assert pad._validate(frame, 'clk', now) is frame
-        stub.validate_gamepad_input.assert_called_once_with(frame, clock_id='clk', now_ns=now, max_age_ns=pad.MAX_AGE)
     finally:
         env.cleanup()
 
@@ -2182,9 +2160,9 @@ def test_wire_fault_injection_nan_deep_nesting_control_chars_and_log_flood(monke
         feed(False)
         capsys.readouterr()
         card._last_input_print.clear()
-        orig_validate = pad._validate
+        orig_validate = pad.contract.validate_gamepad_input
         monkeypatch.setattr(
-            pad, '_validate',
+            pad.contract, 'validate_gamepad_input',
             lambda *a, **kw: (_ for _ in ()).throw(ValueError('bad\r\nSPOOF\x1b[31m\x00\tend')),
         )
         callback(SimpleNamespace(data='{}'))
@@ -2197,7 +2175,7 @@ def test_wire_fault_injection_nan_deep_nesting_control_chars_and_log_flood(monke
         assert '\n' not in info['input_error'] and '\n' not in detail
 
         # Rapid alternating valid/invalid frames flood recent_events but throttle stdout to <=1/s per kind.
-        monkeypatch.setattr(pad, '_validate', orig_validate)
+        monkeypatch.setattr(pad.contract, 'validate_gamepad_input', orig_validate)
         capsys.readouterr()
         card._last_input_print.clear()
         for _ in range(10):
@@ -2485,76 +2463,6 @@ def test_dual_primary_stop_paths_cancel_right_arm(monkeypatch):
             env.cleanup()
 
 
-def test_fallback_validator_and_consume_allow_optional_extra_controls(monkeypatch):
-    stub = pad.contract
-    monkeypatch.delattr(stub, 'validate_gamepad_input', raising=False)
-    now = 1_000_000_000
-    base_axes = {k: {'available': True, 'value': [0.0]} for k in (*pad.AXES, 'l2', 'r2')}
-    base_buttons = {k: {'available': True, 'pressed': False} for k in pad.BUTTONS}
-    frame = {
-        'schema': stub.COMMAND_SCHEMA, 'kind': 'gamepad', 'instance_id': 'dev', 'device_id': 'ds',
-        'clock_id': 'clk', 'sequence': 1, 'connection_epoch': 1, 'space_epoch': 1,
-        'received_monotonic_ns': now, 'last_event_monotonic_ns': now,
-        'active': False, 'connected': True, 'deadman_left': False, 'deadman_right': False, 'boost': False,
-        'controls': {
-            'axes': {
-                **base_axes,
-                'touchpad': {'available': True, 'value': [0.2, -0.3]},
-                'opt_unavail': {'available': False},
-            },
-            'buttons': {
-                **base_buttons,
-                'mute': {'available': True, 'value': 0.5},
-                'opt_btn': {'available': False},
-            },
-        },
-    }
-    assert pad._validate(frame, 'clk', now) is frame
-
-    card = pad.TeleopControl(None, {'teleop_control': {'enabled': True}})
-    card._consume(frame, now)
-    assert card.snapshot_info()['input_state'] == 'ready'
-
-    t2 = now + 20_000_000
-    active_frame = {
-        **frame,
-        'sequence': 2,
-        'received_monotonic_ns': t2,
-        'last_event_monotonic_ns': t2,
-        'active': True,
-        'deadman_left': True,
-        'controls': {
-            'axes': {**frame['controls']['axes'], 'ly': {'available': True, 'value': [1.0]}},
-            'buttons': {**frame['controls']['buttons'], 'l1': {'available': True, 'pressed': True}},
-        },
-    }
-    assert pad._validate(active_frame, 'clk', t2) is active_frame
-    card._consume(active_frame, t2)
-    active_info = card.snapshot_info()
-    assert active_info['input_state'] == 'active'
-    assert active_info['twist'][0] > 0.0
-
-    missing_axis = {
-        **frame,
-        'controls': {
-            'axes': {k: v for k, v in base_axes.items() if k != 'lx'},
-            'buttons': base_buttons,
-        },
-    }
-    with pytest.raises(ValueError, match='invalid_gamepad_axes'):
-        pad._validate(missing_axis, 'clk', now)
-
-    missing_button = {
-        **frame,
-        'controls': {
-            'axes': base_axes,
-            'buttons': {k: v for k, v in base_buttons.items() if k != 'ps'},
-        },
-    }
-    with pytest.raises(ValueError, match='invalid_gamepad_buttons'):
-        pad._validate(missing_button, 'clk', now)
-
-
 def test_canvas_hidden_default_fields_accepted_on_single_and_dual_actions(monkeypatch):
     # Single-arm mode: Agent Core forwards schema defaults/retained fields on every action.
     env = _make_hw_env(monkeypatch)
@@ -2642,53 +2550,11 @@ def test_dual_right_arm_mirrors_primary_allow_motion_when_env_disabled(monkeypat
         env.cleanup()
 
 
-def test_canned_pr937_dualsense_frame_and_missing_controls(monkeypatch):
-    import copy
-
-    clock = pad.contract.host_clock_id()
-    now = 1_000_000_000
-    minimal = {
-        'schema': pad.contract.COMMAND_SCHEMA,
-        'kind': 'gamepad',
-        'instance_id': 'dualsense-0',
-        'device_id': 'sony-dualsense-0',
-        'clock_id': clock,
-        'sequence': 1,
-        'connection_epoch': 1,
-        'space_epoch': 1,
-        'received_monotonic_ns': now - 10_000_000,
-        'last_event_monotonic_ns': now - 10_000_000,
-        'active': False,
-        'connected': True,
-        'deadman_left': False,
-        'deadman_right': False,
-        'boost': False,
-        'controls': {
-            'axes': {k: {'available': True, 'value': [0.0]} for k in (*pad.AXES, 'l2', 'r2')},
-            'buttons': {k: {'available': True, 'pressed': False} for k in pad.BUTTONS},
-        },
-    }
-    full = copy.deepcopy(minimal)
-    full['controls']['axes']['dpad_y'] = {'available': True, 'value': [0.0]}
-    for btn in ('l3', 'r3', 'options', 'create'):
-        full['controls']['buttons'][btn] = {'available': True, 'pressed': False}
-
-    missing_axis = copy.deepcopy(full)
-    del missing_axis['controls']['axes']['dpad_x']
-    missing_button = copy.deepcopy(full)
-    del missing_button['controls']['buttons']['ps']
-
-    assert pad._validate(full, clock, now) == full
-    for bad, match in ((missing_axis, 'invalid_gamepad_axes'), (missing_button, 'invalid_gamepad_buttons')):
-        with pytest.raises(ValueError, match=match):
-            pad._validate(bad, clock, now)
-
-    monkeypatch.delattr(pad.contract, 'validate_gamepad_input', raising=False)
-    for frame in (full, minimal):
-        assert pad._validate(frame, clock, now) is frame
-    for bad, match in ((missing_axis, 'invalid_gamepad_axes'), (missing_button, 'invalid_gamepad_buttons')):
-        with pytest.raises(ValueError, match=match):
-            pad._validate(bad, clock, now)
+def test_gamepad_card_rejects_extended_frames(input_env):
+    _, feed, _ = input_env
+    assert feed(False)['input_state'] == 'ready'
+    assert feed(False, {'touchpad': 0.0})['input_state'] == 'invalid_input'
+    assert feed(False, buttons_override={'extra': False})['input_state'] == 'invalid_input'
 
 
 def test_dual_start_attaches_right_before_executor_add_node(monkeypatch):

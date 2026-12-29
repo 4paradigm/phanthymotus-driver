@@ -1,4 +1,4 @@
-"""PiPER Cartesian gamepad teleoperation (PR #937 aligned, guarded CAN runtime).
+"""PiPER Cartesian gamepad teleoperation (guarded CAN runtime).
 
 `start` binds the gamepad topic for input monitoring only (never opens CAN or
 runs virtual simulation). Explicit `arm` shares the single PiperRuntime CAN
@@ -27,9 +27,9 @@ from common.vendor_runtime import action_schema, tool
 NAME = 'teleop_control'
 AXES = ('lx', 'ly', 'rx', 'ry', 'dpad_x')
 BUTTONS = ('cross', 'circle', 'triangle', 'square', 'l1', 'r1', 'ps')
-MAX_AGE = 150_000_000  # 150 ms watchdog; bind to contract.MAX_GAMEPAD_AGE_NS when deleting the #937 fallback
+MAX_AGE = contract.MAX_GAMEPAD_AGE_NS
 
-# Speed and slew defaults aligned with PR #937 desktop fine-positioning rates
+# Speed and slew defaults for desktop fine-positioning rates
 # (150 ms watchdog = 7.5 missed frames at 50 Hz DualSense publish rate; real-PiPER
 # dynamic response and physical workspace still require supervised site calibration).
 DEFAULT_LIN_SPEED = 0.08     # m/s
@@ -105,69 +105,8 @@ def _validate_pair(value, name, *, low_min=None, high_max=None):
     return [low, high]
 
 
-def _req_text(value, name, *, maximum=256):
-    if not isinstance(value, str) or not value or len(value) > maximum:
-        raise ValueError('invalid_' + name)
-    return value
-
-
-def _req_int(value, name, *, minimum=0):
-    if type(value) is not int or not minimum <= value <= (1 << 63) - 1:
-        raise ValueError('invalid_' + name)
-    return value
-
-
-def _validate_required_controls(controls):
-    validated = contract.validate_controls(controls)
-    axes, buttons = validated.get('axes', {}), validated.get('buttons', {})
-    req_axes = (*AXES, 'l2', 'r2')
-    if not set(req_axes).issubset(axes) or any(
-            not axes[k]['available'] or len(axes[k]['value']) != 1 for k in req_axes):
-        raise ValueError('invalid_gamepad_axes')
-    if any(axes[k]['value'][0] < 0 for k in ('l2', 'r2')) or axes['dpad_x']['value'][0] not in (-1, 0, 1):
-        raise ValueError('invalid_gamepad_range')
-    if not set(BUTTONS).issubset(buttons) or any(
-            not buttons[k]['available'] or type(buttons[k].get('pressed')) is not bool for k in BUTTONS):
-        raise ValueError('invalid_gamepad_buttons')
-    return validated
-
-
-def _validate(frame, clock, now):
-    if hasattr(contract, 'validate_gamepad_input'):
-        validated = contract.validate_gamepad_input(frame, clock_id=clock, now_ns=now, max_age_ns=MAX_AGE)
-        _validate_required_controls(validated.get('controls'))
-        return validated
-    # Temporary envelope fallback using only public common.teleop_contract APIs;
-    # delete once PR #937 lands on main and contract.validate_gamepad_input is available.
-    if not isinstance(frame, dict):
-        raise ValueError('invalid_message')
-    try:
-        encoded = json.dumps(frame, allow_nan=False, separators=(',', ':'))
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError('invalid_json') from exc
-    if len(encoded.encode('utf-8')) > contract.MAX_WIRE_BYTES:
-        raise ValueError('message_too_large')
-    if frame.get('schema') != contract.COMMAND_SCHEMA or frame.get('kind') != 'gamepad':
-        raise ValueError('invalid_gamepad_schema')
-    _req_text(frame.get('instance_id'), 'instance_id')
-    _req_text(frame.get('device_id'), 'device_id')
-    if frame.get('clock_id') != clock:
-        raise ValueError('input_clock_mismatch')
-    _req_text(clock, 'clock_id')
-    for key in ('sequence', 'connection_epoch', 'space_epoch', 'received_monotonic_ns', 'last_event_monotonic_ns'):
-        _req_int(frame.get(key), key)
-    _req_int(now, 'now_ns')
-    if not 0 <= now - frame['received_monotonic_ns'] <= MAX_AGE:
-        raise ValueError('input_stale')
-    for flag in ('active', 'connected', 'deadman_left', 'deadman_right', 'boost'):
-        if type(frame.get(flag)) is not bool:
-            raise ValueError('invalid_gamepad_flag')
-    _validate_required_controls(frame.get('controls'))
-    return frame
-
-
 def _slew_twist(current, target, dt, max_lin_accel, max_ang_accel):
-    """Rate-limit Cartesian velocity changes smoothly (like PR #937's slew limiter)."""
+    """Rate-limit Cartesian velocity changes smoothly."""
     if dt <= 0.0:
         return tuple(current)
     max_dl = max_lin_accel * dt
@@ -232,7 +171,7 @@ def _clamp(value, limit):
 def compute_twist(axes, *, boost_active, linear_speed=DEFAULT_LIN_SPEED,
                   angular_speed=DEFAULT_ANG_SPEED, boost_linear=DEFAULT_BOOST_LIN,
                   boost_angular=DEFAULT_BOOST_ANG, invert_x=False, invert_y=False):
-    """Map PR #937 gamepad axes into a clamped base-frame 6-DoF Cartesian velocity."""
+    """Map gamepad axes into a clamped base-frame 6-DoF Cartesian velocity."""
     lin_ceiling = min(boost_linear, MAX_LIN_SPEED)
     ang_ceiling = min(boost_angular, MAX_ANG_SPEED)
     lin_scale = min(boost_linear if boost_active else linear_speed, lin_ceiling)
@@ -415,7 +354,7 @@ class TeleopControl:
         # convention not yet enforced by agent-core.
         schema = action_schema({
             'start': (['input_topic'],
-                      'Bind PR #937 gamepad for input monitoring only (never opens CAN)'),
+                      'Bind gamepad for input monitoring only (never opens CAN)'),
             'exit_teaching_and_hold': (['workspace_clear', 'take_control'],
                 'Exit stopped teaching and hold the measured pose. Wait for the synchronous result. '
                 'Requires a stationary, enabled arm and fresh released input. Does not arm teleop.'),
@@ -446,8 +385,8 @@ class TeleopControl:
             'x-hooks': {h: {'action': 'disarm'} for h in ('on_interrupt_motion', 'on_interrupt_all')},
         })
         result = tool(NAME, 'actuator',
-                      'PR #937 Cartesian gamepad teleoperation (input-only on start; explicit arm for guarded CAN control).',
-                      schema, topic_in=[{'format': 'data/teleop-gamepad'}])
+                      'Cartesian gamepad teleoperation (input-only on start; explicit arm for guarded CAN control).',
+                      schema, topic_in=[{'format': contract.GAMEPAD_FORMAT}])
         result['title'] = 'Teleop Control'
         return result
 
@@ -1128,7 +1067,9 @@ class TeleopControl:
             try:
                 if not isinstance(raw, str) or len(raw.encode('utf-8')) > contract.MAX_WIRE_BYTES:
                     raise ValueError('oversize')
-                frame = _validate(json.loads(raw, parse_constant=_reject_json_constant), self.clock, now)
+                frame = contract.validate_gamepad_input(
+                    json.loads(raw, parse_constant=_reject_json_constant),
+                    clock_id=self.clock, now_ns=now, max_age_ns=MAX_AGE)
             except (ValueError, TypeError, OverflowError, RecursionError) as exc:
                 if self.peer is not None:
                     self.peer.deliver_input_error(exc)
@@ -1139,7 +1080,7 @@ class TeleopControl:
 
     def _consume(self, frame, now):
         with self.lock:
-            # #937 emits disconnected heartbeats before the first device epoch.
+            # Publishers may emit disconnected heartbeats before the first device epoch.
             # Never bind these placeholders or change a live session's owner.
             curr_buttons = {k: frame['controls']['buttons'][k]['pressed'] for k in BUTTONS}
             if (frame['deadman_left'], frame['deadman_right']) != (curr_buttons['l1'], curr_buttons['r1']):
