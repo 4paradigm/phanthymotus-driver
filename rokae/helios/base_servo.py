@@ -194,7 +194,7 @@ class HeliosBaseServo:
             self.enabled = False
         self.namespace, self.ros2 = namespace, ros2
         self.relative, self.read = relative, odometry.payload
-        self.lock = threading.RLock()
+        self.lock = threading.Condition()
         self.node = self.sub = self.thread = None
         self.cancel = threading.Event()
         self.resting = None
@@ -299,10 +299,15 @@ class HeliosBaseServo:
             # Budget 25 s for stop_only, 2.5 s for feedback and the remaining
             # 2.5 s for launch and cleanup. A timeout never counts as success.
             timeout = RETRY_TIMEOUT_S + 5 if self.retry_id else ADMIT_WAIT_S + CLEANUP_WAIT_S + 4
+        deadline = time.monotonic() + timeout
         if thread:
             thread.join(timeout=timeout)
         with self.lock:
-            if (thread and thread.is_alive()) or self.state == "stopping":
+            # Read-only recover runs on the request thread. Share the join budget
+            # and keep the interlock open until it publishes its final state.
+            remaining = max(0., deadline - time.monotonic())
+            if (thread and thread.is_alive()) or not self.lock.wait_for(
+                    lambda: self.state != "stopping", timeout=remaining):
                 raise RuntimeError("base_servo stop unconfirmed; operation still in progress")
             if self.marker:
                 self.marker.close()
@@ -497,6 +502,9 @@ class HeliosBaseServo:
                     self.thread = None
                     return {"state": "error", "error": type(exc).__name__}
                 # _finish_recovery takes this same lock before publishing a result.
+                if self.stop_basis == "at_rest":
+                    # A previous rest sample cannot authorize recovery after a new stop attempt.
+                    self.stop_basis = None
                 self.retry_id = retry_id
                 self.recovery_error = None
                 self.state = "stopping"
@@ -532,7 +540,7 @@ class HeliosBaseServo:
                 # The SDK did not acknowledge both operations. Rest alone cannot prove ownership.
                 self.zeroed = self.released = None
                 error = error or "verify_control_free"
-            if basis not in ("refused", "verified_free"):
+            if basis in ("released", "at_rest"):
                 self.stop_basis = basis
             if error or not basis:
                 self.state = "error"
@@ -545,6 +553,7 @@ class HeliosBaseServo:
                 self.stop_basis = basis
                 self.state = "idle"
                 self.fault = self.recovery_error = None
+            self.lock.notify_all()
             return self._info()
 
     def _stop_only(self):

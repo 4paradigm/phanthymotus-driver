@@ -197,8 +197,8 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 - `stop_basis=refused` 表示申请明确返回拒绝。若唤醒重试因反馈过期或位姿漂移终止，`error` 保留 `stale_feedback` 或 `stationary_feedback_required`，没有其他故障时才显示 `control_refused`。禁止向可能属于其他控制方的底盘补发零速。排除反馈故障、核实无速度写入、无控制权遗留且底盘静止后可调用 `recover(confirm_control_free=true)`。此操作只读，成功后回执及 `stop_confirmed` 仍为空。
 - 已调用控速申请但发生超时、异常或回执类型错误时，底盘可能已交权。原工作进程不再重试申请，不进入运动循环，立即尝试零速与交权。两项回执和新鲜停稳反馈齐备后上报 `acquire_error`，需要显式停止并重新启动。任何一项无法确认时保持 `stop_unconfirmed` 锁定。
 - 同一进程出现 `stop_unconfirmed` 且存储正常时先保障现场安全。确认原进程已退出、排除其他控制方、允许本次停车和交权后，显式调用 `retry_stop(confirm_exclusive=true)`。受理后返回 `stopping` 与 `retry_id`，按下文查询终态。两项回执齐全时仅复查反馈，否则复用相对移动的 `stop_only`，只发零速并尝试释放，不申请控速、不接收速度流。普通停止、中断和退出均不会自动重试。
-- `stop_basis=released` 表示零速和交权均获确认，仍须通过停稳复查。`at_rest` 只说明工作进程观察到静止，底盘仍锁定。此时须另行独立核实控速已释放且底盘静止，再用上述只读 `recover` 复查。成功时标记 `verified_free`，`zero_accepted`、`released` 和 `stop_confirmed` 均为 `null`。丢失终报、超时或失败不能直接走只读恢复，查看 `recovery_error`。
-- 恢复与正常停车均限时 2.5 秒复查，要求至少 1 秒连续的新鲜零速度和稳定位姿。失败保留底盘互斥，排除问题后可显式重试。成功只回到 `idle`，旧目标不会恢复。禁止自动解锁或通过重启绕过检查。
+- `stop_basis=released` 表示零速和交权均获确认，仍须通过停稳复查。`at_rest` 只说明工作进程观察到静止，底盘仍锁定。此时须另行独立核实控速已释放且底盘静止，再用上述只读 `recover` 复查。成功时标记 `verified_free`，`zero_accepted`、`released` 和 `stop_confirmed` 均为 `null`。新一次 `retry_stop` 受理后，先前的 `at_rest` 失效。重试未取得终报时不能沿用旧静止证据解锁，查看 `recovery_error`。
+- 停服时在原关闭预算内等待已受理的只读恢复完成，超时按未确认处理。恢复与正常停车均限时 2.5 秒复查，要求至少 1 秒连续的新鲜零速度和稳定位姿。失败保留底盘互斥，排除问题后可显式重试。成功只回到 `idle`，旧目标不会恢复。禁止自动解锁或通过重启绕过检查。
 - 里程计的可用状态只表示可读。实控沿用相对移动的 300 ms 时效上限，分别检查位姿、速度，任一路超时即拒绝或停车。先在静止和空跑时记录两路更新间隔及最大年龄，确认静止速度能回到零。若不达标，保持实控关闭并检查数据源。
 
 #### 人工恢复与关闭服务
@@ -225,7 +225,9 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 **实控限制**　发布配置 `servo_motion_enabled: false`。当 `info.limits_profile=dry_run` 时描述仅供空跑协商，默认值为 0.1 m/s、0.25 rad/s、500 ms。`configured` 表示已显式配置并通过准入参数检查，现场标定仍需独立留证。只有在独立验证 VMR 排他、底盘自身断流停车、健康和急停、可用空间、反馈时效和制动距离后，才可在经批准的部署配置中启用并明确设置 `servo_max_linear_m_s`、`servo_max_angular_rad_s`、`servo_max_obs_age_ms` 和 `servo_call_timeout_ms`。两项速度限值还受定时移动和相对移动速度上限约束。若显式配置的任一速度上限被调低，`info.limits_clamped=true`。实际前进和偏航上限见 `info.control_interface.limits.upper` 的第 1、6 项。伺服、定时移动各有独立开关，开启其中一张卡不会启用另一张。没有通过画布永久开启实控的选项。实控启动要求本次指定 `dry_run=false` 且 `confirm_motion=true`，恢复亦需重新确认。直接调用的并发保护仅覆盖同一进程的定时移动、相对移动和本卡。外部导航、回充、跟随或其他 Driver 仍须独立排除。SDK 调用挂起或整机断电时，软件看门狗无法保证物理制动。
 
-标准部署在 Compose 解析时读取 `HELIOS_SERVO_MOTION_ENABLED`，默认 `0`，仅 `1` 可申请启用。关闭宽限不足 65 秒时即使开关打开也禁止实控。以下四项可在空跑时预先核对，包括 `HELIOS_SERVO_MAX_LINEAR_M_S`（m/s）、 `HELIOS_SERVO_MAX_ANGULAR_RAD_S`（rad/s）、`HELIOS_SERVO_MAX_OBS_AGE_MS`（ms）和 `HELIOS_SERVO_CALL_TIMEOUT_MS`（ms）。四项限值为空时沿用文件配置。未明确配置两项速度限值、观测年龄上限及 SDK 调用超时，或数值非法时保持空跑，检查 `info.config_error`。启用后仍须核对 `info.motion_enabled`、实际限值和本次实控确认。切勿用定时移动开关或空跑示例值替代现场确认。
+**升级前核对开关**　标准部署中，`HELIOS_SERVO_MOTION_ENABLED` 未设置或为空时沿用 `config.yaml` 的 `servo_motion_enabled`，发布值为 `false`。非空环境变量覆盖文件，仅 `1` 申请启用，`0` 或其他非空值均禁用。旧部署若曾将文件开关改为 `true`，升级后该设置可能生效。现场条件未核实前显式设为 `0` 并检查 `info.motion_enabled=false`。
+
+关闭宽限不足 65 秒时即使开关打开也禁止实控。以下四项可在空跑时预先核对，包括 `HELIOS_SERVO_MAX_LINEAR_M_S`（m/s）、 `HELIOS_SERVO_MAX_ANGULAR_RAD_S`（rad/s）、`HELIOS_SERVO_MAX_OBS_AGE_MS`（ms）和 `HELIOS_SERVO_CALL_TIMEOUT_MS`（ms）。四项限值为空时沿用文件配置。未明确配置两项速度限值、观测年龄上限及 SDK 调用超时，或数值非法时保持空跑，检查 `info.config_error`。启用后仍须核对 `info.motion_enabled`、实际限值和本次实控确认。切勿用定时移动开关或空跑示例值替代现场确认。
 
 ### 定时移动 `base_drive`
 

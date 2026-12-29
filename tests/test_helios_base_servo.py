@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1563,6 +1564,50 @@ def test_driver_shutdown_reserves_arm_and_servo_time_and_rejects_new_work(monkey
     assert idle.dispatch("start", {})["state"] == "error" and idle.thread is None
 
 
+@pytest.mark.parametrize("quiet", [True, False])
+def test_shutdown_drains_read_only_recovery(monkeypatch, quiet):
+    card = locked_servo()
+    card.stop_basis = "at_rest"
+    entered, finish = threading.Event(), threading.Event()
+
+    def feedback(read):
+        entered.set()
+        assert finish.wait(5)
+        return quiet
+
+    monkeypatch.setattr(servo, "stationary", feedback)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        recovery = pool.submit(card.dispatch, "recover", {"confirm_control_free": True})
+        assert entered.wait(2)
+        shutdown = pool.submit(card.stop)
+        try:
+            wait_for(lambda: card.closing)
+            assert not shutdown.done() and not card.marker.closed and card.relative.busy()
+        finally:
+            finish.set()
+        if quiet:
+            shutdown.result(timeout=2)
+            assert recovery.result()["state"] == "idle" and card.confirmed is None
+        else:
+            with pytest.raises(RuntimeError, match="verify physical stop"):
+                shutdown.result(timeout=2)
+            assert recovery.result()["recovery_error"] == "stationary_feedback_required"
+        assert card.shutdown_ok is quiet and card.relative.busy() is not quiet
+        assert card.marker.closed
+
+
+def test_shutdown_timeout_keeps_recovery_interlock_open(monkeypatch):
+    card = locked_servo()
+    card.state = "stopping"
+    budget = servo.ADMIT_WAIT_S + servo.CLEANUP_WAIT_S + 4
+    card.thread = SimpleNamespace(join=lambda timeout: None, is_alive=lambda: False)
+    times = iter((0, budget))
+    monkeypatch.setattr(servo, "time", SimpleNamespace(monotonic=lambda: next(times)))
+    with pytest.raises(RuntimeError, match="operation still in progress"):
+        card.stop()
+    assert not card.shutdown_ok and not card.marker.closed and card.relative.busy()
+
+
 def test_shutdown_drains_inflight_retry_and_preserves_operator_result(monkeypatch):
     card = locked_servo()
     events = []
@@ -1652,6 +1697,18 @@ def test_failed_retry_keeps_lock_and_allows_another_attempt(monkeypatch, failure
     assert retry_stop(card)["state"] == "idle" and not card.relative.busy()
 
 
+def test_failed_retry_cannot_reuse_previous_rest_observation(monkeypatch):
+    card = locked_servo()
+    monkeypatch.setattr(servo, "stationary", lambda read: True)
+    monkeypatch.setattr(card, "_stop_only", lambda: "at_rest")
+    assert retry_stop(card)["stop_basis"] == "at_rest"
+    monkeypatch.setattr(card, "_stop_only", lambda: None)
+    result = retry_stop(card)
+    assert result["stop_basis"] is None and result["recovery_error"] == "stop_only_failed"
+    assert card.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
+    assert card.relative.busy() and card.confirmed is False
+
+
 def test_retry_serializes_motion_and_checks_feedback_again(monkeypatch):
     card = locked_servo()
     drive = timed_peer(card)
@@ -1681,7 +1738,7 @@ def test_retry_serializes_motion_and_checks_feedback_again(monkeypatch):
     card.thread.join(2)
     assert card.relative.busy() and card.confirmed is False
     assert card.dispatch("info", {})["retry_id"] == reply["retry_id"]
-    assert card.recovery_error == "ZeroDivisionError"
+    assert card.recovery_error == "ZeroDivisionError" and card.stop_basis == "released"
     monkeypatch.setattr(card, "_stop_only", lambda: pytest.fail("duplicate release"))
     monkeypatch.setattr(servo, "stationary", lambda *a, **kw: False)
     assert retry_stop(card)["state"] == "error" and card.relative.busy()
@@ -1783,10 +1840,21 @@ def test_configured_navi_input_matches_advertisement_and_checks_sender(monkeypat
         card.stop()
 
 
+@pytest.mark.parametrize("flag", [None, "", "0", "1", "true"])
+def test_motion_flag_precedence(monkeypatch, flag):
+    if flag is not None:
+        monkeypatch.setenv("HELIOS_SERVO_MOTION_ENABLED", flag)
+    for configured in (False, True):
+        card = make(dict(LIVE, servo_motion_enabled=configured))
+        assert card.enabled is (configured if not flag else flag == "1")
+        assert card.dispatch("start", {"dry_run": False})["state"] == "error"
+        assert card.dry and card.thread is None and not card.relative.busy()
+
+
 def test_service_opt_in_requires_independent_session_confirmation(monkeypatch):
     service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["rokae-helios"]
     config = yaml.safe_load((DRIVER / "config.yaml").read_text())
-    assert "HELIOS_SERVO_MOTION_ENABLED=${HELIOS_SERVO_MOTION_ENABLED:-0}" in service["environment"]
+    assert "HELIOS_SERVO_MOTION_ENABLED=${HELIOS_SERVO_MOTION_ENABLED:-}" in service["environment"]
     monkeypatch.setenv("HELIOS_SERVO_STOP_GRACE_S", "65")
     monkeypatch.setenv("HELIOS_SERVO_MOTION_ENABLED", "1")
     for key, value in (("MAX_LINEAR_M_S", ".04"), ("MAX_ANGULAR_RAD_S", ".12"),
