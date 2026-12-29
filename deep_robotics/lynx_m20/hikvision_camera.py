@@ -182,8 +182,12 @@ class Camera:
         try:
             self.pub.publish(self._message(frame))
         except Exception:
-            # Publisher errors can include private transport details.
-            raise VideoError("preview publish failed") from None
+            # The next frame can still be delivered over this same RTSP connection.
+            with self.lock:
+                self.last = None
+                self.error = "preview publish failed"
+                self.dropped += 1
+            return
         now = time.monotonic()
         with self.lock:
             self.count += 1
@@ -218,7 +222,7 @@ class Camera:
                 self.video = None
         return True
 
-    def _loop(self, credentials=None) -> None:
+    def _loop(self, credentials=None, decoder=None) -> None:
         failures = 0
         while not self.cancel.is_set():
             video = None
@@ -236,7 +240,7 @@ class Camera:
                 if self.cancel.is_set():
                     break
                 try:
-                    video = Video(cfg, credentials)
+                    video = Video(cfg, credentials, decoder)
                 finally:
                     credentials = None
                 with self.lock:
@@ -301,10 +305,8 @@ class Camera:
             video_settings(cfg)
         except (ValueError, KeyError, TypeError) as exc:
             raise self._start_error("invalid preview settings") from exc
-        if not Video.decoder_available():
-            raise self._start_error(DecoderUnavailable.MESSAGE)
 
-    def _launch(self, cfg: dict, credentials) -> dict:
+    def _launch(self, cfg: dict, credentials, decoder) -> dict:
         # Only replace an active stream after the candidate passed preflight.
         stopped = self.stop()
         if stopped["state"] == "error":
@@ -320,7 +322,7 @@ class Camera:
             self.output_bytes = self.decoded = self.dropped = 0
             try:
                 self.worker = threading.Thread(
-                    target=self._loop, args=(credentials,), daemon=True, name=self.name + "-video"
+                    target=self._loop, args=(credentials, decoder), daemon=True, name=self.name + "-video"
                 )
                 self.worker.start()
             except (OSError, RuntimeError) as exc:
@@ -396,6 +398,10 @@ class Camera:
         # No lock across disk I/O. Stop invalidates this specific attempt even
         # if another start has already cleared the worker cancellation event.
         try:
+            decoder = Video.prepare_decoder()
+            with self.lifecycle_lock:
+                if self.opening is not ticket:
+                    raise ValueError("preview start cancelled")
             credentials = self._credentials()
         except VideoError as exc:
             with self.lifecycle_lock:
@@ -407,7 +413,7 @@ class Camera:
             if self.opening is not ticket:
                 raise ValueError("preview start cancelled")
             self.opening = None
-            result = self._launch(candidate, credentials)
+            result = self._launch(candidate, credentials, decoder)
             return result if args is None else configured
 
     def dispatch(self, action: str, args: dict) -> dict:

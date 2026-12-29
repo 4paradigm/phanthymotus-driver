@@ -1,6 +1,5 @@
 import io
 import os
-import re
 import sys
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -8,7 +7,7 @@ from unittest.mock import Mock, patch
 import pytest
 import yaml
 
-from deep_robotics.lynx_m20 import device, hikvision_video
+from deep_robotics.lynx_m20 import device, hikvision_video as video
 from deep_robotics.lynx_m20.hikvision_camera import Camera
 from deep_robotics.lynx_m20.hikvision_client import credentials_from_config
 from deep_robotics.lynx_m20.hikvision_config import camera_config
@@ -86,11 +85,8 @@ def test_only_read_the_mounted_secret():
 
 
 def test_optional_mounts_and_switches():
-    lock = (DRIVER / "requirements.arm64.lock").read_text().strip()
-    version = hikvision_video.PYAV_VERSION
-    assert re.fullmatch(rf"av=={re.escape(version)} --hash=sha256:[a-f0-9]{{64}}", lock)
     service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
-    expected = {"/run/secrets/hikvision": "hikvision", hikvision_video.PYAV_ROOT.as_posix(): f"pyav-{version}-cp310"}
+    expected = {"/run/secrets/hikvision": "hikvision", video.PYAV_ROOT.as_posix(): f"pyav-{video.PYAV_VERSION}-cp310"}
     for target, directory in expected.items():
         (mount,) = [m for m in service["volumes"] if isinstance(m, dict) and m["target"] == target]
         assert mount["source"] == "/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/" + directory

@@ -1,13 +1,18 @@
 """Continuous libav decode in a child process with credentials supplied on stdin."""
 
+import hashlib
+import io
 import ipaddress
 import json
 import queue
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import zipfile
+from functools import lru_cache
 from importlib import util
 from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
@@ -21,6 +26,7 @@ FRAME_TIMEOUT_S = 8
 MJPEG_QSCALE = 5
 PYAV_ROOT = Path("/opt/lynx-m20/pyav")
 PYAV_VERSION = "15.1.0"
+PYAV_WHEEL = f"av-{PYAV_VERSION}-cp310-cp310-manylinux_2_28_aarch64.whl"
 # HIKMICRO 1xx selects physical input 1 (101 main, 102 preview).
 # Keep the family check independent of the selected stream profile.
 CAMERA_INPUTS = {"inspection_camera": 1}
@@ -71,28 +77,48 @@ class DecoderCleanupError(VideoError):
         self.video = video
 
 
+@lru_cache(maxsize=1)
+def _unpack_decoder(package: Path) -> tempfile.TemporaryDirectory:
+    """Only the pinned wheel bytes may supply executable code, never a host directory."""
+    if not package.is_file():
+        raise FileNotFoundError
+    with package.open("rb") as stream:
+        data = stream.read(40 * 1024 * 1024)  # The pinned aarch64 wheel is 35.83 MiB.
+    lock = Path(__file__).with_name("requirements.arm64.lock").read_text("ascii").strip()
+    if lock != f"av=={PYAV_VERSION} --hash=sha256:{hashlib.sha256(data).hexdigest()}":
+        raise ValueError("offline wheel checksum mismatch")
+    # Extract the same bytes we checked, even if the host replaces the file meanwhile.
+    with zipfile.ZipFile(io.BytesIO(data)) as wheel:
+        wheel.getinfo("av/_core" + EXTENSION_SUFFIXES[0])
+        private = tempfile.TemporaryDirectory(prefix="m20-pyav-")
+        try:
+            wheel.extractall(private.name)
+        except BaseException:
+            private.cleanup()
+            raise
+        return private
+
+
 class Video:
     """One camera owns one decoder, one reader and one replaceable frame slot."""
 
     @staticmethod
-    def decoder_available() -> bool:
+    def prepare_decoder():
         # Compose always mounts a directory, empty on robots without the optional wheel.
         try:
-            if not PYAV_ROOT.is_dir():
-                return util.find_spec("av") is not None  # Local development outside Compose.
-            return (
-                (PYAV_ROOT / "av" / "__init__.py").is_file()
-                and (PYAV_ROOT / "av" / ("_core" + EXTENSION_SUFFIXES[0])).is_file()
-                and (PYAV_ROOT / f"av-{PYAV_VERSION}.dist-info" / "RECORD").is_file()
-                and any((PYAV_ROOT / "av.libs").glob("*avcodec*"))
-            )
-        except OSError:
-            return False
+            if PYAV_ROOT.is_dir():
+                return _unpack_decoder(PYAV_ROOT / PYAV_WHEEL)
+            if util.find_spec("av") is not None:
+                return None  # Local development outside Compose.
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+            pass
+        raise DecoderUnavailable(DecoderUnavailable.MESSAGE)
 
-    def __init__(self, cfg, credentials):
+    def __init__(self, cfg, credentials, decoder=None):
         settings, host, port, channel = video_settings(cfg)
         # libav opens the URL inside the child. Neither ps nor a subprocess
         # error can expose authentication. The child has no inherited stderr.
+        # The image sets PYTHONPATH=/work for this module and the driver entry point.
         command = [sys.executable, "-m", "deep_robotics.lynx_m20.hikvision_video"]
         manifest = json.dumps(
             {
@@ -100,6 +126,7 @@ class Video:
                 "host": host,
                 "port": port,
                 "channel": channel,
+                "decoder_dir": decoder.name if decoder is not None else None,
                 "credentials": credentials,
             }
         )
@@ -226,13 +253,13 @@ class Video:
                 self.process.stdin.close()
 
 
-def _load_av():
-    """Load only the av package in the decoder child. Never put the mount on sys.path."""
-    if not PYAV_ROOT.is_dir():
+def _load_av(decoder_dir):
+    """Import the verified private copy in this child without changing sys.path."""
+    if decoder_dir is None:
         import av
 
         return av
-    spec = util.spec_from_file_location("av", PYAV_ROOT / "av" / "__init__.py")
+    spec = util.spec_from_file_location("av", Path(decoder_dir) / "av" / "__init__.py")
     av = util.module_from_spec(spec)
     sys.modules["av"] = av  # PyAV imports its own submodules by absolute name.
     spec.loader.exec_module(av)
@@ -245,13 +272,13 @@ def decode() -> None:
     """The only process importing libav; no impact on other Cards' logging."""
     from fractions import Fraction
 
+    data = json.loads(sys.stdin.buffer.read())
     try:
-        av = _load_av()
+        av = _load_av(data.get("decoder_dir"))
     except Exception:
         sys.exit(DecoderUnavailable.EXIT_CODE)
 
     av.logging.set_level(av.logging.PANIC)
-    data = json.loads(sys.stdin.buffer.read())
     settings = data["settings"]
     user, password = (quote(value, safe="") for value in data["credentials"])
     url = f"rtsp://{user}:{password}@{data['host']}:{data['port']}/Streaming/Channels/{data['channel']}"

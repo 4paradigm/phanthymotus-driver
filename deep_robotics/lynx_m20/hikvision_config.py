@@ -1,4 +1,8 @@
-"""Lightweight deployment configuration for the optional HIKMICRO card."""
+"""Lightweight deployment configuration for the optional HIKMICRO card.
+
+The literal-true rule deliberately matches gas_sensor.env_flag locally.
+Either optional payload must still work if the other module is absent or broken.
+"""
 
 import os
 

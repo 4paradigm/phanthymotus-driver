@@ -56,8 +56,10 @@ def test_invalid_start_never_reads_credentials_or_opens_stream(card, key, value)
     card.client.credentials.assert_not_called()
 
 
-def test_missing_decoder_rejects_start_before_credentials(card, tmp_path):
+def test_missing_or_invalid_decoder_rejects_start_before_credentials(card, tmp_path):
     with patch.object(camera, "Video", video.Video), patch.object(video, "PYAV_ROOT", tmp_path):
+        assert card.dispatch("start", {})["error"] == "offline PyAV decoder unavailable"
+        (tmp_path / video.PYAV_WHEEL).write_bytes(b"invalid wheel")
         assert card.dispatch("start", {})["error"] == "offline PyAV decoder unavailable"
     assert card.info()["state"] == "error" and card.worker is None
     card.client.credentials.assert_not_called()
@@ -73,6 +75,7 @@ def test_stop_during_credentials_cancels_pending_start(card):
 def test_preview_and_live_reconfiguration(card):
     sent = Event()
     stream = camera.Video.return_value
+    card.pub.publish.side_effect = [OSError("private detail"), None, None]
 
     def read():
         if not card.count:
@@ -85,7 +88,8 @@ def test_preview_and_live_reconfiguration(card):
     assert sent.wait(2)
     assert card.dispatch("start", {})["state"] == "running"
     camera.Video.assert_called_once()
-    card.pub.publish.assert_called_once_with(JPEG)
+    assert card.pub.publish.call_count == 2 and card.info()["retries"] == 0
+    card.pub.publish.assert_called_with(JPEG)
     assert card.info()["preview_dimensions"] == [3, 2]
     card.client.credentials.side_effect = OSError("private detail")
     with pytest.raises(ValueError, match="credentials unavailable"):

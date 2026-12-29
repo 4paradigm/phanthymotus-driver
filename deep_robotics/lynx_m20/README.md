@@ -121,7 +121,7 @@ python3 -m pip download --only-binary=:all: --no-deps --require-hashes \
   -r requirements.arm64.lock -d wheels
 ```
 
-离线交付 wheel。目标机管理员使用对应发布版本中可信的 `requirements.arm64.lock`，在含该文件和 wheel 的目录执行以下步骤。此版本的 wheel 可直接用 Python 3 标准库解压，无需给宿主机安装 Python 包。先在 root 控制的目录校验并解压，禁止其他账户写入。不要覆盖已有非空目录或修改运行中的挂载。
+离线交付原始 wheel，无需在宿主机上安装或解压。目标机管理员使用对应发布版本中可信的 `requirements.arm64.lock`，在含该文件和 wheel 的目录执行以下步骤。目标目录应归 root 所有，其他账户不可写。不要修改运行中的挂载。
 
 ```sh
 (
@@ -130,16 +130,15 @@ python3 -m pip download --only-binary=:all: --no-deps --require-hashes \
   wheel=av-15.1.0-cp310-cp310-manylinux_2_28_aarch64.whl
   hash=$(sed -n 's/^av==15\.1\.0 --hash=sha256://p' requirements.arm64.lock)
   printf '%s  %s\n' "$hash" "$wheel" | sha256sum -c -
-  base=/opt/phanthy-motus/drivers/deep-robotics-lynx-m20
-  mkdir -p "$base"
-  stage=$(mktemp -d "$base/.pyav.XXXXXXXX")
-  python3 -I -m zipfile -e "$wheel" "$stage"
-  chmod 0755 "$stage"
-  mv -T "$stage" "$base/pyav-15.1.0-cp310"
+  dest=/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/pyav-15.1.0-cp310
+  install -d -m 0755 "$dest"
+  install -m 0644 "$wheel" "$dest/$wheel"
 )
 ```
 
-通过正式流程部署，使 `pyav-15.1.0-cp310` 只读挂载到 `/opt/lynx-m20/pyav`。目录下应直接包含 `av/`、`av.libs/` 和 `av-15.1.0.dist-info/`，共约 104.46 MiB。只有解码子进程从该目录加载代码。升级版本或 Python ABI 时同步核对锁文件、版本目录和模块兼容性。回滚时恢复原镜像及其部署片段，保留原凭据及此前版本的依赖目录。
+通过正式流程部署，使 `pyav-15.1.0-cp310` 只读挂载到 `/opt/lynx-m20/pyav`。设备上需要约 35.83 MiB 存放原始 wheel，容器内另需约 104.46 MiB 的可执行临时空间。首次显式启动时，Driver 读取 wheel，按镜像内的锁文件校验 SHA-256，再将同一份已验证的字节解压到进程私有目录。整个过程在读取凭据前完成。仅解码子进程加载该副本，宿主机目录不加入 Python 搜索路径。
+
+同一 Driver 进程内重连、停止后再启动均复用私有副本，进程正常退出时清理。换包须重新部署。升级版本或 Python ABI 时同步核对锁文件、版本目录和模块兼容性。回滚时恢复原镜像及其部署片段，保留原凭据及此前版本的依赖目录。
 
 ### 部署与授权
 
@@ -163,7 +162,8 @@ Compose 可能已创建空目录供其他卡片正常启动。放入凭据前确
 
 - 提示 `offline PyAV decoder unavailable` 时，检查上述只读挂载和离线包。缺包时 `start` 在读取凭据前返回错误。动态库损坏导致解码子进程无法导入时，停止该次预览，不循环重试。按原锁文件重新准备完整目录，在维护窗口重新部署后再启动。
 - `start` 启动预览，`info` 查询状态。首次启动前和正常停止后均为 `idle`。启动被拒绝时，`info` 保留脱敏原因，直到停止或再次成功启动。`running` 表示预览任务仍在运行，重连时可同时查看 `error`。`ready` 表示最近 3 秒收到有效帧，这个窗口相当于最低帧率 1 fps 下的三个出帧周期，用于提示画面过期。首次启动或重连提示 `camera credentials unavailable` 时，检查凭据挂载、文件权限和内容。恢复挂载后，重连会重新读取凭据。
-- 满 8 秒无帧时重连，包括打开 4 秒、读取 3 秒和 1 秒余量。解码进程或读取线程退出也会触发重连。重试间隔为 1、2、4、8 秒，此后保持 8 秒，成功发布后重置。连续失败时，容器日志在第 1 次和每 100 次重试时记录固定原因。`frames` 累计本次会话的帧数，重连后 `output_fps` 从新连接的第二帧开始计算。
+- 满 8 秒无帧时重连，包括打开 4 秒、读取 3 秒和 1 秒余量。正常加载解码器后，流中断或读取线程退出也会触发重连。重试间隔为 1、2、4、8 秒，此后保持 8 秒，收到有效帧后重置。连续失败时，容器日志在第 1 次和每 100 次重试时记录固定原因。`frames` 累计本次会话的帧数，重连后 `output_fps` 从新连接的第二帧开始计算。
+- `preview publish failed` 表示消息组装或向 Core 桥提交失败。丢弃该帧，`ready` 变为 false，保留 RTSP 连接，下一帧发布成功后清除错误。`max_queue_age_s` 统计读取线程收到完整 JPEG 到工作线程开始发布之间的最长等待时间，不包含 Core 桥内部排队。
 - `config` 仅调整 `preview_width`、`preview_height` 和 `target_fps`。默认上限 704×576、25 fps。画面按比例缩小，不裁剪或放大。编码时宽高分别向下取偶数，最小为 2 像素。实际尺寸见 `info` 的 `preview_dimensions`。按单调时钟记录的到达时间限帧，流时间戳缺失时仍有效。运行中先校验参数和凭据，失败时保留现有流。工作线程重启失败时恢复原配置，排查后重新启动。
 - `stop` 取消尚未完成的启动，等待工作线程最多 2.5 秒。取帧轮询最多 0.2 秒，终止、强制退出、回收读取线程各 0.5 秒，余下 0.8 秒供调度和清理。关闭失败时停止重连并保留原始诊断。即使在启动中途遇到此类故障，也应查看 `info` 并再次停止，确认资源释放后再启动。
 
