@@ -17,6 +17,7 @@ class CameraRelayTest(unittest.TestCase):
                 patch.object(camera_relay, "select") as events, \
                 patch.object(camera_relay.subprocess, "Popen", side_effect=start_capture) as spawn:
             listener = sockets.create_server.return_value.__enter__.return_value
+            self.listener = listener
             listener.accept.side_effect = [*connections, StopIteration("end of clients")]
             probe_events = iter([listener] * probes)
 
@@ -45,20 +46,33 @@ class CameraRelayTest(unittest.TestCase):
         probe.__exit__.assert_called_once()
 
     def test_clock_probes_share_the_session_without_writing_into_jpegs_or_restarting_capture(self):
-        stream, stranger, closed, probe = (MagicMock() for _ in range(4))
+        stream, stranger, closed, reader, probe = (MagicMock() for _ in range(5))
+        closed.recv.return_value = probe.recv.return_value = b"?"
         closed.sendall.side_effect = BrokenPipeError
+        reader.recv.side_effect = TimeoutError
         capture = Mock(stdout=None, stderr=None)
         capture.poll.return_value = None
         with patch.object(camera_relay.time, "monotonic_ns", side_effect=[1, 2, 3]):
             spawn = self.serve([(stream, (PEER, 1)), (stranger, ("192.0.2.3", 2)),
-                                (closed, (PEER, 3)), (probe, (PEER, 4))], lambda *a, **kw: capture, probes=3)
+                                (closed, (PEER, 3)), (reader, (PEER, 4)), (probe, (PEER, 5))],
+                               lambda *a, **kw: capture, probes=4)
         spawn.assert_called_once_with(COMMAND, stdin=subprocess.DEVNULL, stdout=stream)
         hello = b"Q1CLK1:0000000000000001\n"
         stream.sendall.assert_called_once_with(hello)
         stranger.sendall.assert_not_called()
+        reader.sendall.assert_not_called()
         probe.settimeout.assert_called_once_with(0.05)
         probe.sendall.assert_called_once_with(hello + b"Q1CLK1:0000000000000003\n")
         capture.wait.assert_called_once()
+
+    def test_reset_between_select_and_accept_never_blocks_or_restarts_video(self):
+        stream = MagicMock()
+        capture = Mock(stdout=None, stderr=None)
+        capture.poll.return_value = None
+        spawn = self.serve([(stream, (PEER, 1)), BlockingIOError()], lambda *a, **kw: capture, probes=1)
+        spawn.assert_called_once()
+        capture.wait.assert_called_once()
+        self.assertEqual(self.listener.setblocking.call_args_list, [call(False), call(True)])
 
     def test_eof_reaps_capture_before_peer_reconnects(self):
         first, second = MagicMock(), MagicMock()

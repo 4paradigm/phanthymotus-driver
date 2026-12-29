@@ -36,9 +36,11 @@ class CheckerboardTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "calibration.yaml"
             path.write_text(yaml.safe_dump(doc))
-            fields, status = optics(load_calibration(path), (640, 464))
-            self.assertEqual(status, "valid")
-            np.testing.assert_allclose(fields["K"], k.ravel(), atol=0.1)
+            calibrated, status = load_calibration(path)
+            self.assertEqual(status, "loaded")
+            fields, _ = optics((calibrated, status), (640, 464))
+            fit = fields["vendor"]["undistortion"]["input_calibration"]
+            np.testing.assert_allclose(fit["K"], k.ravel(), atol=0.1)
         views[0][0] += 20
         with self.assertRaisesRegex(ValueError, "worst_test_rms_px"):
             calibrate_rgb.fit(views, (640, 464), (9, 6), 25.)

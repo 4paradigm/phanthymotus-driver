@@ -14,7 +14,9 @@ import yaml
 
 from common import logsafe
 
-from .camera_isp import MAX_HANDSHAKE_NS, check_isp_device, isp_command, isp_settings, isp_tcp_address, stop_capture
+from .camera_isp import (
+    CLOCK_PROBE, MAX_HANDSHAKE_NS, check_isp_device, isp_command, isp_settings, isp_tcp_address, stop_capture,
+)
 
 
 def clock_sample():
@@ -25,11 +27,19 @@ def answer_clock_probe(listener, peer_ip, hello):
     # The ISP owns the JPEG socket. Echo its session prefix on a short
     # connection so a new capture cannot provide the old stream's clock.
     try:
-        probe, peer = listener.accept()
+        # select() readiness can disappear if the queued peer resets.
+        listener.setblocking(False)
+        try:
+            probe, peer = listener.accept()
+        except BlockingIOError:
+            return
+        finally:
+            listener.setblocking(True)
         with probe:
             if peer[0] == peer_ip:
                 probe.settimeout(MAX_HANDSHAKE_NS / 1e9)
-                probe.sendall(hello + clock_sample())
+                if probe.recv(1) == CLOCK_PROBE:
+                    probe.sendall(hello + clock_sample())
     except OSError as exc:
         print(f"Camera relay clock probe failed: {exc}", file=sys.stderr)
 

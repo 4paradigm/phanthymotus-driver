@@ -581,13 +581,15 @@ The driver strips this marker before publishing the JPEG. No RGB topic or Core c
   prefix the relay allows 50 ms for probes from the old session to disconnect
   before it opens the ISP. This wait applies once per new stream.
   Every 10 seconds while streaming, the driver opens a short connection to the same
-  wired endpoint. The relay echoes the active stream's original prefix followed by
+  wired endpoint and sends one ASCII `?` byte. Only probes send that byte. The
+  relay echoes the active stream's original prefix followed by
   a fresh clock sample, without reopening the ISP or inserting bytes into the JPEGs.
   A matching reply within 50 ms updates the offset without resetting the capture
   guard. At 100 ppm relative drift, 10 seconds adds 1 ms of clock error.
   After 30 seconds without a valid sample, preview continues with zero headers until
   a valid probe succeeds. Upgrade the relay and driver together. Relays without a
-  clock prefix cannot be probed. Local capture uses the driver's monotonic clock.
+  clock prefix cannot be probed. A second video client must retry after the current
+  stream closes. Local capture uses the driver's monotonic clock.
   Reconnecting samples the new board clock and resets its sequence of capture times.
   Within one card run, published nonzero header stamps must still advance.
 - `info()` reports `capture_stamp_ns`, `capture_sequence`, `stamp_source`, `clock_id` and
@@ -597,8 +599,8 @@ The driver strips this marker before publishing the JPEG. No RGB topic or Core c
   Compare the original ROS headers at nanosecond precision for frame matching.
   `header_clock_id` describes that clock. `handshake_ms` measures the most recent
   accepted clock exchange or the initial handshake before the first accepted sample.
-  The 50 ms cutoff is a rejection threshold, not a hardware
-  accuracy claim. Record this interval and drift on the wired link during commissioning.
+  The 50 ms cutoff is an estimated budget. Record this interval and drift on the
+  wired link during commissioning.
   `frame_age_ms` measures local receive age only.
 - Legacy JPEGs and invalid, missing, repeated or regressing timestamps give a zero ROS
   stamp, `stamp_source=unknown` and `timestamp_error=rgb_depth_frame_unverified`.
@@ -614,7 +616,13 @@ The driver strips this marker before publishing the JPEG. No RGB topic or Core c
 ### Lens correction
 
 The standard Q1 image needs no OpenCV. Use it for the relay and for an Orin with
-`camera_rgb.rectify: false` (default). This keeps the original ISP JPEG and measured K/D.
+`camera_rgb.rectify: false` (default). This keeps the original ISP JPEG. The measured
+K/D, `plumb_bob` model and source resolution are in
+`camera_info[0].vendor.undistortion.input_calibration` for distortion-aware readers.
+With nonzero distortion, the standard geometry stays unknown until correction.
+On one 640×464 Q1 fit, K alone implied a 42.5° horizontal half-angle. Inverting
+the fitted distortion at the left and right edges gave 51.5° and 51.9°. A reader
+using K alone would underestimate both angles by about 9°.
 The card declares the configured ISP size and matching optics even before capture
 starts. Keep the relay and driver width settings identical. When a calibrated stream
 delivers a different size, the card withholds those frames and clears K/D.
@@ -690,16 +698,19 @@ different geometry. Keep each robot's calibration local and repeat after any opt
    sudo install -D -m 0644 -b camera_rgb.yaml /opt/phanthy-motus/models/q1/camera_rgb.yaml
    ```
 
-4. Stop and start the RGB card, then check `info.calibration_status == "valid"` with a live frame.
+4. Stop and start the RGB card and check `info.available` on a live frame. For nonzero D,
+   expect `calibration_status=rectification_required` in raw mode. Enable correction on the
+   optional image and check `calibration_status=valid` and `rectified=true` before using the
+   standard pinhole intrinsics. A fit with exactly zero D is valid directly in raw mode.
    Restart downstream consumers that cache camera declarations. A custom driver config may specify
    `camera_rgb.calibration_file` as a path inside the container.
 
 The fitted K and five distortion coefficients describe the uncorrected ISP JPEG after
-resize. In raw mode the card declares `source=measured`, `distortion_model=pinhole` and
-`vendor.ros_distortion_model=plumb_bob` with the optical `vendor.frame_id`. Valid calibration
-clears `intrinsics_error`. Otherwise K/D are null and `intrinsics_error` gives the cause as
+resize. A zero-D fit uses `source=measured`. For nonzero D the raw declaration has
+`source=unknown`, null K/D and no pinhole FOV. The optical frame is `vendor.frame_id`.
+Usable pinhole intrinsics clear `intrinsics_error`. Otherwise `intrinsics_error` gives the cause as
 `camera_intrinsics_` followed by `calibration_status` (`missing`, `invalid`,
-`resolution_mismatch` or `rectification_failed`). The driver cannot detect a different lens or a
+`resolution_mismatch`, `rectification_required` or `rectification_failed`). The driver cannot detect a different lens or a
 same-size crop. Remove the file and restart the card to revert. Checkerboard calibration describes
 the lens. It neither changes the V4L2 capture stamp nor calibrates the monocular model's distance scale.
 

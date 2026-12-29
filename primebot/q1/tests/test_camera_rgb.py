@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 import yaml
 
-from common.camera_info import parse
+from common.camera_info import parse, resolve_half_fov
 from common.vendor_runtime import DriverBundle, make_handler
 from primebot.q1.camera_calibration import load_calibration
 
@@ -87,6 +87,7 @@ class CameraLifecycleTest(unittest.TestCase):
             card.dispatch("stop", {})
 
             doc = example_calibration()
+            doc["distortion_coefficients"]["data"] = [0.] * 5
             path.write_text(yaml.safe_dump(doc))
             idle = CameraRgbCard("test", SimpleNamespace(ctx_core=None, executor_core=Mock()),
                                  {"calibration_file": str(path), "max_width": 960})
@@ -114,6 +115,7 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(decl.K, tuple(doc["camera_matrix"]["data"]))
             self.assertEqual(decl.D, tuple(doc["distortion_coefficients"]["data"]))
             self.assertEqual(decl.distortion_model, "pinhole")
+            self.assertEqual(resolve_half_fov(decl)[1], "derived-from-K")
             self.assertEqual(decl.vendor["ros_distortion_model"], "plumb_bob")
             self.assertEqual(decl.vendor["frame_id"], camera_rgb.FRAME_ID)
             self.assertEqual(info["camera_info"], initial["camera_info"])
@@ -165,11 +167,24 @@ class CameraLifecycleTest(unittest.TestCase):
             path.write_text(yaml.safe_dump(example_calibration()))
             cfg = {"calibration_file": str(path)}
             raw = CameraRgbCard("test", ros, cfg)
+            initial = raw.info()["camera_info"][0]
+            self.assertEqual(resolve_half_fov(parse(initial)), (None, "unknown"))
             raw.start()
             raw._publish_frame(JPEG_640X464)
             self.assertEqual(bytes(raw.publisher.publish.call_args.args[0].data), JPEG_640X464)
-            self.assertEqual(raw.info()["camera_info"][0]["D"],
-                             example_calibration()["distortion_coefficients"]["data"])
+            info = raw.info()
+            self.assertEqual(info["camera_info"][0], initial)
+            self.assertEqual(info["calibration_status"], "rectification_required")
+            self.assertEqual(info["intrinsics_error"], "camera_intrinsics_rectification_required")
+            decl = parse(initial)
+            self.assertIsNone(decl.K)
+            self.assertIsNone(decl.D)
+            self.assertEqual((decl.source, decl.distortion_model), ("unknown", "unknown"))
+            fit = decl.vendor["undistortion"]["input_calibration"]
+            self.assertEqual(fit["K"], example_calibration()["camera_matrix"]["data"])
+            self.assertEqual(fit["D"], example_calibration()["distortion_coefficients"]["data"])
+            self.assertEqual(fit["distortion_model"], "plumb_bob")
+            self.assertEqual(fit["source_resolution"], [640, 464])
             raw.stop()
             worker.reset_mock()
             requested = CameraRgbCard("test", ros, dict(cfg, rectify=True))
@@ -249,6 +264,8 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(decl.pipeline[-3:], ("jpegdec", "primebot/q1/undistort", "jpegenc"))
             self.assertTrue(info["rectified"])
             self.assertEqual(decl.source, "derived-from-K")
+            self.assertEqual(resolve_half_fov(decl)[1], "derived-from-K")
+            self.assertIsNone(info["intrinsics_error"])
             self.assertEqual(decl.D, (0.,) * 5)
             self.assertEqual(decl.vendor["frame_id"], msg.header.frame_id)
             self.assertEqual((msg.header.stamp.sec, msg.header.stamp.nanosec), (1_799_999_999, 456789000))
@@ -446,6 +463,9 @@ class CameraLifecycleTest(unittest.TestCase):
             with self.assertRaises(EOFError):
                 card._read_frames(1, connected_ns=host)
         self.assertEqual(dial.call_count, dial.return_value.__exit__.call_count)
+        probe = dial.return_value.__enter__.return_value
+        self.assertEqual(probe.sendall.call_count, dial.call_count)
+        probe.sendall.assert_called_with(b"?")
         return readings
 
     def test_long_lived_relay_tracks_both_clock_directions_without_hiding_frame_age(self):

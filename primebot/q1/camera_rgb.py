@@ -13,7 +13,7 @@ from common.camera_info import build as camera_info
 from common.vendor_runtime import action_schema, tool
 from primebot.q1.camera_calibration import DEFAULT_FILE, FRAME_ID, Rectifier, load_calibration, optics
 from primebot.q1.camera_isp import (
-    MAX_HANDSHAKE_NS, check_isp_device, isp_command, isp_settings, isp_size, isp_tcp_address, stop_capture,
+    CLOCK_PROBE, MAX_HANDSHAKE_NS, check_isp_device, isp_command, isp_settings, isp_size, isp_tcp_address, stop_capture,
 )
 
 
@@ -361,6 +361,7 @@ class CameraRgbCard:
         try:
             with socket.create_connection(self.isp_tcp, timeout=MAX_HANDSHAKE_NS / 1e9,
                                           source_address=self.isp_source_address) as probe:
+                probe.sendall(CLOCK_PROBE)
                 pipe = JpegPipe(probe.fileno(), self.stopping)
                 offset, board_ns, span = pipe.relay_clock(now, hello)
         except (OSError, EOFError):

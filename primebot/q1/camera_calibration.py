@@ -140,8 +140,12 @@ def optics(calibration, dimensions, rectifier=None):
                               "distortion_model": doc["distortion_model"],
                               "source_resolution": list(dimensions)},
     }
-    return dict(K=rectifier.K.copy() if rectifier else doc["camera_matrix"]["data"],
-                D=[0.0] * 5 if rectifier else doc["distortion_coefficients"]["data"],
+    # resolve_half_fov derives a pinhole angle from K alone. Keep the measured
+    # plumb_bob fit in vendor until the published pixels are rectified.
+    if rectifier is None and any(doc["distortion_coefficients"]["data"]):
+        return unknown, "rectification_required"
+    return dict(K=rectifier.K.copy() if rectifier else doc["camera_matrix"]["data"].copy(),
+                D=[0.0] * 5,
                 distortion_model="pinhole", source="derived-from-K" if rectifier else "measured",
                 measured_on=check["measured_on"],
                 vendor=vendor), "valid"
