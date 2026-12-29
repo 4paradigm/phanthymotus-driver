@@ -16,19 +16,26 @@ header { position: fixed; left: 4.6vw; top: 5vh; display: flex; align-items: cen
 header img { height: 5.6vh; border-radius: 1.6vh; box-shadow: 0 0 0 .3vh rgba(255, 246, 234, .55); }
 #counter { position: fixed; left: 0; right: 0; bottom: 0; height: 17vh; background: linear-gradient(180deg, #fffdf9 0, #fffdf9 2.2vh, #efe5d8 2.3vh, #f8f1e7 5vh, #efe6da 100%); box-shadow: 0 -1.4vh 3vh rgba(74, 26, 8, .16); }
 
-/* Items lined up on the counter while nobody is talking. */
+/* Items lined up on the counter, shrunk while talking, and picked items mentioned in conversation. */
 #items { position: fixed; left: 3vw; right: 3vw; bottom: 0; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); transition: transform .7s cubic-bezier(.3, .8, .2, 1), opacity .4s; }
 #items.scroll { left: 0; right: 0; display: block; overflow: hidden; }
 #items .track { display: flex; width: max-content; animation: items-scroll var(--scroll-s, 28s) linear infinite; will-change: transform; }
 #items .group { display: flex; flex-shrink: 0; }
-#items .item { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 39vh; padding: 0 .6vw 2.4vh; min-width: 0; color: var(--ink); font-size: 3.2vh; font-weight: 600; line-height: 1.25; text-align: center; }
-#items.scroll .item { flex: 0 0 calc(94vw / 6); width: calc(94vw / 6); }
-#items img { height: 23.5vh; max-width: 100%; object-fit: contain; margin-bottom: 1.5vh; filter: drop-shadow(0 1vh .9vh rgba(74, 26, 8, .28)); }
-#items img[hidden] { display: none; }
-#items .item span, #items .item small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#items small { min-height: 1.25em; font-size: 2.7vh; font-weight: 400; color: #8a6350; }
-body.talk #items, body.has-item #items { transform: translateY(46vh); opacity: 0; }
-body.talk #items .track, body.has-item #items .track { animation-play-state: paused; }
+#picks { position: fixed; left: 3vw; right: 3vw; bottom: 0; display: flex; transition: transform .7s cubic-bezier(.3, .8, .2, 1), opacity .4s; }
+.item { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 39vh; padding: 0 .6vw 2.4vh; min-width: 0; color: var(--ink); font-size: 3.2vh; font-weight: 600; line-height: 1.25; text-align: center; transition: height .45s cubic-bezier(.3, .8, .2, 1), padding-bottom .45s cubic-bezier(.3, .8, .2, 1), font-size .45s cubic-bezier(.3, .8, .2, 1), width .45s cubic-bezier(.3, .8, .2, 1), flex-basis .45s cubic-bezier(.3, .8, .2, 1); }
+#items.scroll .item, #picks .item { flex: 0 0 calc(94vw / 6); width: calc(94vw / 6); }
+#picks .item { transform-origin: 50% 100%; animation: pop .35s cubic-bezier(.2, 1.2, .4, 1) .2s backwards; }
+.item img { height: 23.5vh; max-width: 100%; object-fit: contain; margin-bottom: 1.5vh; filter: drop-shadow(0 1vh .9vh rgba(74, 26, 8, .28)); transition: height .45s cubic-bezier(.3, .8, .2, 1), margin-bottom .45s cubic-bezier(.3, .8, .2, 1); }
+.item img[hidden] { display: none; }
+.item span, .item small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item small { height: 1.25em; font-size: 2.7vh; font-weight: 400; color: #8a6350; transition: height .45s cubic-bezier(.3, .8, .2, 1), opacity .3s; }
+body.talk #items .item { height: 25vh; padding-bottom: 1.6vh; font-size: 2.5vh; }
+body.talk #items.scroll .item { flex-basis: calc(94vw / 8); width: calc(94vw / 8); }
+body.talk #items img { height: 15vh; margin-bottom: .8vh; }
+body.talk #items small { height: 0; opacity: 0; }
+body.has-picks #items, body.has-item #items, body.has-item #picks { transform: translateY(46vh); opacity: 0; }
+body.has-picks #items { transition-duration: .3s; }
+body.has-picks #items .track, body.has-item #items .track { animation-play-state: paused; }
 @keyframes items-scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
 
 /* Conversation */
@@ -69,6 +76,7 @@ body.has-item #item { transform: none; }
 <header><img src="img/motus.svg" alt=""><span id="brand"></span></header>
 <section id="say"><div id="user"></div><div id="bot"></div></section>
 <section id="items"></section>
+<section id="picks"></section>
 <section id="item"><img id="itemImage" alt="" hidden><div><b id="itemTitle"></b><span id="itemNote"></span></div></section>
 <script type="module" src="main.js"></script>
 </body>

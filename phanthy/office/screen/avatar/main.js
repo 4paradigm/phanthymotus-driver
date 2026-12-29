@@ -20,6 +20,7 @@ const NO_REPLY_S = 1.5; // the turn ended; speech may still be on its way
 const CHAR_S = 0.21; // guess of the speaking pace, only until the whole utterance has arrived
 const VISIBLE_ITEMS = 6; // more than this scrolls horizontally across the counter
 const ITEM_SCROLL_S = 4; // seconds to advance by one item slot
+const HAN_PART_RE = /^\p{Script=Han}{2,}$/u; // partial matches require at least two consecutive Han chars
 
 const $ = (id) => document.getElementById(id);
 const clamp = (v, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
@@ -169,6 +170,7 @@ function greet() {
   talking = false;
   answered = true;
   document.body.classList.remove('talk');
+  clearPicks();
   showUser('');
   const title = document.createElement('div');
   title.textContent = config.title || '';
@@ -219,6 +221,8 @@ function showReply(u) {
     box.append(span);
   }
   u.lit = 0;
+  u.picks = mentions(u.text, config.items);
+  u.picked = 0;
   setBot('reply', box);
 }
 
@@ -229,6 +233,11 @@ function followText(u, now) {
   const total = u.ended ? duration(u) : Math.max(duration(u), spans.length * CHAR_S);
   u.lit = Math.max(u.lit, (Math.max(0, now - u.start) / total) * spans.length + 0.6);
   spans.forEach((span, i) => span.classList.toggle('on', i < u.lit));
+  while (u.picks && u.picked < u.picks.length && u.lit >= u.picks[u.picked].at) {
+    if (u.picked === 0) showPicks([u.picks[0].item]);
+    else appendPick(u.picks[u.picked].item);
+    u.picked += 1;
+  }
   const box = $('bot').firstChild;
   const line = parseFloat(getComputedStyle(box).lineHeight);
   const current = spans[clamp(Math.floor(u.lit - 1), 0, spans.length - 1)];
@@ -250,6 +259,51 @@ function showItem(item) {
   $('itemTitle').textContent = item.title || '';
   $('itemNote').textContent = item.note || '';
   showImage($('itemImage'), item.image_url);
+}
+
+// Items named in the text -> [{ item, at }], `at` = characters spoken once the name is complete.
+// The longest part of a title counts, so "Latte" in Chinese finds every latte, a full name only itself.
+function mentions(text, items = []) {
+  const chars = [...(text || '')].map((c) => c.toLowerCase());
+  const titled = items.map((item) => ({ item, title: item.title.toLowerCase() }));
+  const longest = Math.max(0, ...titled.map(({ title }) => title.length));
+  const found = new Map(); // part of a title -> { at, hits }
+  for (let i = 0; i < chars.length;) {
+    let part = '';
+    let hits = [];
+    let n = Math.min(longest, chars.length - i);
+    for (; n > 0 && !hits.length; n--) {
+      part = chars.slice(i, i + n).join('');
+      hits = titled.filter(({ title }) => title === part);
+      if (!hits.length && HAN_PART_RE.test(part)) hits = titled.filter(({ title }) => title.includes(part));
+    }
+    i += hits.length ? n + 1 : 1; // the loop has already stepped past the match
+    if (hits.length && !found.has(part)) found.set(part, { at: i, hits });
+  }
+  const quota = Math.max(1, Math.floor(VISIBLE_ITEMS / found.size));
+  const picks = [];
+  for (const { at, hits } of found.values()) {
+    const noted = hits.filter(({ item }) => item.note && text.includes(item.note)); // "hot", "iced"
+    const fresh = (noted.length ? noted : hits).filter(({ item }) => !picks.some((p) => p.item === item));
+    fresh.sort((a, b) => a.title.length - b.title.length);
+    picks.push(...fresh.slice(0, quota).map(({ item }) => ({ item, at })));
+  }
+  return picks.slice(0, VISIBLE_ITEMS);
+}
+
+function clearPicks() {
+  $('picks').replaceChildren();
+  document.body.classList.remove('has-picks');
+}
+
+function showPicks(items) {
+  $('picks').replaceChildren(...items.map(makeItemCell));
+  document.body.classList.toggle('has-picks', items.length > 0);
+}
+
+function appendPick(item) {
+  $('picks').append(makeItemCell(item));
+  document.body.classList.add('has-picks');
 }
 
 function makeItemCell(item) {
@@ -305,6 +359,8 @@ const handlers = {
   user: (m) => {
     answered = false;
     showUser(m.text);
+    const picked = mentions(m.text, config.items);
+    if (picked.length) showPicks(picked.map((p) => p.item));
     if (!shown) think();
   },
   // Turns also start on sensor data; only one that follows a person is worth showing.
