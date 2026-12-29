@@ -8,8 +8,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3-pip pyt
 # Strip only PyAV extension debug sections in the install layer. The base
 # already supplies strip. Leave the bundled libav libraries untouched.
 COPY requirements.txt requirements.arm64.lock /tmp/lynx-m20/
-RUN pip3 install --no-cache-dir --only-binary=:all: --require-hashes -i ${PYPI_MIRROR} \
+RUN (command -v strip >/dev/null || { echo 'PyAV requires strip from binutils' >&2; exit 1; }) && \
+    pip3 install --no-cache-dir --only-binary=:all: --require-hashes -i ${PYPI_MIRROR} \
         -c /tmp/lynx-m20/requirements.txt -r /tmp/lynx-m20/requirements.arm64.lock && \
+    rm /tmp/lynx-m20/requirements.txt /tmp/lynx-m20/requirements.arm64.lock && \
+    rmdir /tmp/lynx-m20 && \
     find "$(python3 -c 'import av; print(av.__path__[0])')" -type f -name '*.so' -exec strip --strip-debug {} + && \
     python3 -c "import av; av.Codec('h264', 'r'); av.Codec('hevc', 'r'); av.Codec('mjpeg', 'w')"
 COPY deep-robotics-msg-${DEEP_ROBOTICS_MSG_REV}.zip /tmp/deep-robotics-msg.zip

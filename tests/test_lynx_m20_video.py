@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
 from deep_robotics.lynx_m20.hikvision_camera import Camera, jpeg_dimensions
-from deep_robotics.lynx_m20.hikvision_video import Video, video_settings
+from deep_robotics.lynx_m20.hikvision_video import Video, VideoError, video_settings
 
 JPEG = bytes.fromhex("ffd8ffc0000b080002000301011100ffd9")
 
@@ -120,6 +120,45 @@ class VideoTests(unittest.TestCase):
         self.assertEqual("p@ss'word", json.loads(manifest[0])["credentials"][1])
         self.assertIsNotNone(spawn.call_args.kwargs["stderr"])
         self.assertEqual(["-m", "deep_robotics.lynx_m20.hikvision_video"], command[-2:])
+
+    def test_decoder_start_failure_survives_cleanup_failure(self):
+        process = Mock()
+        process.stdin.write.side_effect = BrokenPipeError("decoder input closed")
+        process.poll.return_value = None
+        process.terminate.side_effect = OSError("cleanup failed")
+        with (
+            patch("deep_robotics.lynx_m20.hikvision_video.subprocess.Popen", return_value=process),
+            self.assertRaises(VideoError) as failed,
+        ):
+            Video(config(), ("synthetic-user", "synthetic-password"))
+        self.assertIsInstance(failed.exception.__cause__, BrokenPipeError)
+        process.stdout.close.assert_called_once()
+
+    def test_incomplete_decoder_start_blocks_reconnect_until_stop_reclaims_child(self):
+        card = self.card()
+        process = Mock()
+        process.stdin.write.side_effect = BrokenPipeError("private detail")
+        process.poll.return_value = None
+        process.terminate.side_effect = [OSError("private detail"), None]
+        with (
+            patch(
+                "deep_robotics.lynx_m20.hikvision_video.subprocess.Popen", return_value=process
+            ) as spawn,
+            patch.object(card.cancel, "wait", return_value=True) as wait,
+            self.assertLogs(Camera.__module__, level="WARNING") as logs,
+        ):
+            card._loop()
+        spawn.assert_called_once()
+        wait.assert_not_called()
+        self.assertIs(card.video.process, process)
+        reason = "RTSP decoder startup failed; RTSP decoder did not stop"
+        self.assertEqual(reason, card.info()["error"])
+        self.assertEqual([f"inspection_camera: {reason}"], [r.getMessage() for r in logs.records])
+        self.assertNotIn("private detail", str(logs.output))
+        self.assertEqual("idle", card.stop()["state"])
+        self.assertEqual(2, process.terminate.call_count)
+        process.wait.assert_called_once()
+        self.assertIsNone(card.video)
 
     def test_stall_limit_and_decoder_exit_are_distinct(self):
         process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO())
@@ -430,8 +469,6 @@ class VideoTests(unittest.TestCase):
                 visible.stop()
 
     def test_rtsp_retries_are_capped_and_errors_are_sanitized(self):
-        from deep_robotics.lynx_m20.hikvision_video import VideoError
-
         card = self.card()
         waits = []
         errors = []
@@ -458,6 +495,27 @@ class VideoTests(unittest.TestCase):
         self.assertEqual("RTSP source unavailable or invalid; reconnecting", errors[1])
         self.assertNotIn("private detail", str(errors))
         self.assertFalse(card.info()["ready"])
+
+    def test_reconnect_logs_only_first_and_every_hundredth_sanitized_failure(self):
+        card = self.card()
+        with (
+            patch(
+                "deep_robotics.lynx_m20.hikvision_camera.Video",
+                side_effect=OSError("private transport detail"),
+            ),
+            patch.object(card.cancel, "wait", side_effect=[False] * 200 + [True]),
+            self.assertLogs(Camera.__module__, level="WARNING") as logs,
+        ):
+            card._loop()
+        self.assertEqual(201, card.info()["retries"])
+        self.assertEqual(
+            [
+                f"inspection_camera: RTSP source unavailable or invalid (retry {n})"
+                for n in (1, 100, 200)
+            ],
+            [record.getMessage() for record in logs.records],
+        )
+        self.assertNotIn("private transport detail", str(logs.output))
 
     def test_preview_dimensions_and_no_snapshot_configuration_required(self):
         self.assertEqual((3, 2), jpeg_dimensions(JPEG))
@@ -622,11 +680,28 @@ class VideoTests(unittest.TestCase):
         self.assertEqual("error", info["state"])
         self.assertEqual("preview publish failed; RTSP decoder did not stop", info["error"])
         self.assertIs(card.video, video)
-        self.assertEqual("RTSP decoder did not stop", card.stop()["error"])
+        self.assertEqual(info["error"], card.stop()["error"])
+        self.assertEqual(info["error"], card.info()["error"])
         self.assertIs(card.video, video)
         self.assertEqual("idle", card.stop()["state"])
         self.assertEqual(3, video.close.call_count)
         self.assertIsNone(card.video)
+
+    def test_stop_preserves_diagnostics_when_worker_cleanup_fails_during_join(self):
+        card = self.card()
+        worker = card.worker = Mock()
+        worker.is_alive.return_value = True
+        reason = "RTSP frame timeout; RTSP decoder did not stop"
+
+        def finish_worker(timeout):
+            worker.is_alive.return_value = False
+            card.video = Mock(frames=0, overwritten=0)
+            card.error = reason
+
+        worker.join.side_effect = finish_worker
+        self.assertEqual(reason, card.stop()["error"])
+        card.video.close.assert_not_called()
+        self.assertEqual("idle", card.stop()["state"])
 
     def test_failed_decoder_close_does_not_suppress_worker_interruption(self):
         card = self.card()

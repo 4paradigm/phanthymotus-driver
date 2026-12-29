@@ -19,6 +19,8 @@ def test_arm64_wheel_lock_matches_local_dependencies():
     dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
     assert "--require-hashes" in dockerfile and "--only-binary=:all:" in dockerfile
     assert "requirements.arm64.lock" in dockerfile
+    assert dockerfile.index("command -v strip") < dockerfile.index("pip3 install")
+    assert dockerfile.index("pip3 install") < dockerfile.index("strip --strip-debug")
 
 
 def test_service_has_explicit_hikvision_secrets():

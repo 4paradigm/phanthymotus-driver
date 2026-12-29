@@ -1,5 +1,6 @@
 """Continuous preview for the visible-light camera."""
 
+import logging
 import threading
 import time
 from array import array
@@ -9,11 +10,13 @@ from deep_robotics.lynx_m20.hikvision_client import Client
 from deep_robotics.lynx_m20.hikvision_video import (
     MAX_FRAME,
     PREVIEW_SCHEMA,
+    DecoderCleanupError,
     Video,
     VideoError,
     video_settings,
 )
 
+LOG = logging.getLogger(__name__)
 SOF = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
 
 
@@ -203,15 +206,11 @@ class Camera:
         except Exception:
             raise VideoError("camera credentials unavailable") from None
 
-    def _close_video(self, video, reason=None) -> bool:
+    def _close_video(self, video) -> bool:
         try:
             video.close()
         except Exception:
-            # Keep the decoder for a later stop. Never expose subprocess details.
-            with self.lock:
-                self.error = "RTSP decoder did not stop"
-                if reason:
-                    self.error = f"{reason}; {self.error}"
+            # Keep ownership for a later stop without overwriting the first failure.
             return False
         with self.lock:
             if self.video is video:
@@ -250,6 +249,15 @@ class Camera:
                     if sample is not None:
                         self._publish(*sample)
                         failures = 0
+            except DecoderCleanupError as exc:
+                # Construction failed before assignment. Do not open a second decoder.
+                diagnostic = str(exc)
+                with self.lock:
+                    self.video = exc.video
+                    self.last = None
+                    self.error = diagnostic
+                LOG.warning("inspection_camera: %s", diagnostic)
+                break
             except Exception as exc:
                 # Only VideoError contains a fixed, operator-safe diagnostic.
                 reason = str(exc) if isinstance(exc, VideoError) else None
@@ -260,9 +268,15 @@ class Camera:
                         self.retries += 1
                         self.last = None
                         self.error = f"{diagnostic}; reconnecting"
+                    if failures == 1 or failures % 100 == 0:
+                        LOG.warning("inspection_camera: %s (retry %d)", diagnostic, failures)
             finally:
-                if video is not None:
-                    close_failed = not self._close_video(video, reason)
+                if video is not None and not self._close_video(video):
+                    close_failed = True
+                    with self.lock:
+                        self.error = "RTSP decoder did not stop"
+                        if reason:
+                            self.error = f"{reason}; {self.error}"
             if close_failed or self.cancel.is_set():
                 break
             if self.cancel.wait(min(2 ** min(failures - 1, 3), 8)):
@@ -319,15 +333,13 @@ class Camera:
                 worker.join(self.STOP_TIMEOUT_S)
                 if worker.is_alive():
                     return self._stop_error("preview worker did not stop")
-                with self.lock:
-                    if self.video is not None:
-                        return self._stop_error("RTSP decoder did not stop")
             elif video is not None:
                 # A prior close failed. Retry only after the worker exited.
-                if not self._close_video(video):
-                    return self.info()
+                self._close_video(video)
             with self.lock:
-                self.worker = self.video = None
+                if self.video is not None:
+                    return self._stop_error(self.error or "RTSP decoder did not stop")
+                self.worker = None
                 self.last = None
                 self.error = None
                 self.source = self.dimensions = None

@@ -15,7 +15,8 @@ from deep_robotics.lynx_m20.hikvision_client import positive_id
 MAX_FRAME = 8 * 1024 * 1024
 CLOSE_STEP_S = 0.5
 FRAME_TIMEOUT_S = 8
-# Physical input behind each card's channel family.
+# HIKMICRO 1xx selects physical input 1 (101 main, 102 preview).
+# Keep the family check independent of the selected stream profile.
 CAMERA_INPUTS = {"inspection_camera": 1}
 
 
@@ -48,6 +49,14 @@ def video_settings(cfg: dict, *, require_transport: bool = True) -> tuple[dict, 
 
 class VideoError(RuntimeError):
     """Fixed diagnostic safe to expose to the preview operator."""
+
+
+class DecoderCleanupError(VideoError):
+    """Hand an incompletely started decoder back to its owner for stop()."""
+
+    def __init__(self, video):
+        super().__init__("RTSP decoder startup failed; RTSP decoder did not stop")
+        self.video = video
 
 
 class Video:
@@ -92,8 +101,13 @@ class Video:
                 target=self._read, daemon=True, name=f"hikvision-video-{channel}"
             )
             self.reader.start()
-        except BaseException:
-            self.close()
+        except BaseException as startup:
+            try:
+                self.close()
+            except Exception as cleanup:
+                if not isinstance(startup, Exception):
+                    raise startup from cleanup
+                raise DecoderCleanupError(self) from startup
             raise
 
     def _read_exact(self, size: int) -> bytes:
