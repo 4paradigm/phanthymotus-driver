@@ -1,7 +1,9 @@
 """Q1 velocity frame transport contract at the vendor process boundary.
 
 Command freshness, arbitration, per-axis limits, slew and radial limits belong
-to the shared Core-domain ControlSink. This module only rejects malformed data
+to the shared Core-domain ControlSink. The vendor controller also bounds slew
+from its last published velocity because queue admission can precede a refusal.
+This module only rejects malformed data
 that could not safely be interpreted by the vendor process, plus the constants
 used to configure the shared descriptor and the vendor lease.
 """

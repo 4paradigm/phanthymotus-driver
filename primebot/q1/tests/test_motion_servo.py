@@ -485,6 +485,58 @@ class MotionServoOwnershipTest(unittest.TestCase):
             self.assertIs(controller.servo_transition_thread, thread.return_value)
             self.assertTrue(controller.servo_transitioning)
 
+    def test_vendor_slew_starts_from_actual_output_after_refused_frames(self):
+        module = load_motion_module()
+        controller = self.controller(module)
+        controller.servo_external_motion = True
+        controller.servo_velocity = module.ZERO
+        controller.publish = Mock()
+        frame = {"seq": 11, "values": [0.3, 0.0, 0.0]}
+        with (
+            patch.object(module, "validate_frame", return_value=None),
+            patch.object(controller, "_servo_ready"),
+            patch.object(controller, "input_source"),
+        ):
+            for seq in (11, 12):
+                frame["seq"] = seq
+                self.assertFalse(controller.set_servo_velocity(frame, deadline=time.monotonic() + 1)["accepted"])
+            controller.publish.assert_not_called()
+            self.assertEqual(controller.servo_velocity, module.ZERO)
+
+            controller.servo_external_motion = False
+            frame["seq"] = 13
+            self.assertTrue(controller.set_servo_velocity(frame, deadline=time.monotonic() + 1)["accepted"])
+            controller.publish.assert_called_once_with((0.2, 0.0, 0.0))
+            frame["seq"] = 14
+            self.assertTrue(controller.set_servo_velocity(frame, deadline=time.monotonic() + 1)["accepted"])
+            self.assertEqual(controller.servo_velocity, (0.3, 0.0, 0.0))
+
+    def test_vendor_slew_preserves_the_radial_envelope_and_immediate_zero(self):
+        import math
+
+        module = load_motion_module()
+        controller = self.controller(module)
+        controller.servo_external_motion = False
+        controller.servo_velocity = module.ZERO
+        controller.publish = Mock()
+        targets = ((.3, 0., .3), (.3, 0., .3), (-.21, .21, -.3), (0., -.3, .3))
+        with (
+            patch.object(module, "validate_frame", return_value=None),
+            patch.object(controller, "_servo_ready"),
+            patch.object(controller, "input_source"),
+        ):
+            for seq, target in enumerate(targets, 11):
+                previous = controller.servo_velocity
+                frame = {"seq": seq, "values": list(target)}
+                self.assertTrue(controller.set_servo_velocity(frame, deadline=time.monotonic() + 1)["accepted"])
+                self.assertLessEqual(max(abs(value - old) for value, old in zip(controller.servo_velocity, previous)),
+                                     module.MAX_ACCEL_STEP + 1e-12)
+                self.assertLessEqual(math.hypot(*controller.servo_velocity[:2]), .3 + 1e-12)
+            frame = {"seq": 15, "values": [0., 0., 0.]}
+            self.assertTrue(controller.set_servo_velocity(frame, deadline=time.monotonic() + 1)["accepted"])
+            self.assertEqual(controller.servo_velocity, module.ZERO)
+            controller.publish.assert_called_with(module.ZERO)
+
     def test_servo_source_lease_uses_an_int32_timeout(self):
         motion_module = load_motion_module()
         controller = self.controller(motion_module)

@@ -150,15 +150,14 @@ on a Q1 or confirmed against a Q1 vendor safety specification.
 | Command lease | `300 ms` | Starting value copied from the R1 watchdog, not Q1-validated |
 | Observation age | `500 ms` | Provisional commissioning budget; Q1 detection cadence and image age remain unmeasured |
 
-At the linear cap, the 300 ms command lease permits 9 cm of constant-speed travel before braking. Observation freshness uses a separate provisional 500 ms budget. Q1 detection cadence and transport jitter remain to be measured.
+At the linear cap, the 300 ms command lease permits 9 cm of constant-speed travel before the driver sends a zero-velocity command. The controller's subsequent deceleration and the total stopping distance remain unmeasured. Observation freshness uses a separate provisional 500 ms budget. Q1 detection cadence and transport jitter remain to be measured.
 The software envelope and deadband remain unvalidated on Q1. `info` reports
 `envelope_validated_on_q1=false` and `deadband_validated_on_q1=false` until an
 attended commissioning run records live start and motion, stream-loss/watchdog
 stop, explicit stop, handoff to `loco` and preset motion, command/observation
 timing, and measured stopping distance. Only use live mode with an operator at
 the emergency stop and a clear movement area.
-`info.output` reports the velocity accepted by the sink; gait deadband remains
-controller-owned and unvalidated on Q1. A newly started stream reports `idle` until its first command.
+`info.output` reports the velocity accepted by the sink. The vendor controller also limits each actual publication from its previously published velocity using the same step bound, preserving the limit across queue drops, refused frames and ownership transitions. Gait deadband remains controller-owned and unvalidated on Q1. A newly started stream reports `idle` until its first command.
 While the watchdog holds or stands down, `info.state` reports
 `holding` or `stood_down` instead of `running`.
 

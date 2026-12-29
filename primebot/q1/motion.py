@@ -6,7 +6,7 @@ from contextlib import ExitStack, nullcontext
 from threading import Event, Lock, Thread, current_thread
 
 from relative_motion import RelativeMotion, brake_sample, displacement, settled_sample
-from servo_protocol import MAX_AGE_MS, validate_frame
+from servo_protocol import MAX_ACCEL_STEP, MAX_AGE_MS, validate_frame
 import joints
 import waist
 
@@ -536,7 +536,14 @@ class MotionController:
                 now = time.monotonic()
                 if now >= deadline:
                     raise TimeoutError("速度帧在申请底盘控制权期间已过期")
-                self.servo_velocity = (vx, vy, wz)
+                # Queue admission can advance while frames are dropped or refused.
+                # Limit the next actual publication from the last published velocity.
+                target = (vx, vy, wz)
+                delta = tuple(value - previous for value, previous in zip(target, self.servo_velocity))
+                largest_step = max(abs(value) for value in delta)
+                scale = MAX_ACCEL_STEP / max(MAX_ACCEL_STEP, largest_step)
+                self.servo_velocity = tuple(previous + scale * step
+                                            for previous, step in zip(self.servo_velocity, delta))
                 self.servo_deadline = min(deadline, now + SERVO_LEASE_S)
                 self._publish_servo_locked()
                 return {"accepted": True}
