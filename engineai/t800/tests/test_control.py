@@ -23,6 +23,7 @@ from control import (  # noqa: E402
     clamp,
     float_list,
     joint_payload,
+    waist_feedback,
     resample_joint_trajectory,
     sensor_tool,
     validate_joint_indices,
@@ -40,6 +41,20 @@ SAFE_T800_POSITIONS = [
 
 
 class ValidationTests(unittest.TestCase):
+    def test_waist_feedback_requires_fresh_measured_yaw_and_speed(self):
+        positions = [0.0] * 25
+        positions[12] = -0.2
+        frame = joint_payload(positions, [0.1] * 25, [0.0] * 25)
+        frame["stale"] = False
+        self.assertEqual(waist_feedback(frame), (-0.2, 0.1))
+        self.assertIsNone(waist_feedback({}))
+        self.assertIsNone(waist_feedback(dict(frame, stale=True)))
+        self.assertIsNone(waist_feedback(dict(frame, joints=frame["joints"][:12])))
+        for field, value in (("q", math.nan), ("q", 2.0), ("dq", math.inf), ("idx", 13)):
+            joints = list(frame["joints"])
+            joints[12] = {**joints[12], field: value}
+            self.assertIsNone(waist_feedback(dict(frame, joints=joints)))
+
     def test_joint_layout_is_complete_and_unique(self):
         self.assertEqual(25, len(T800_JOINT_NAMES))
         self.assertEqual(25, len(set(T800_JOINT_NAMES)))
