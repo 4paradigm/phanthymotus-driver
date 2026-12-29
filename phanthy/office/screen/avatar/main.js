@@ -17,7 +17,8 @@ const LISTEN_S = 8; // heard somebody but no words followed
 const REST_S = 12; // keep the last exchange on screen this long
 const THINK_S = 60; // no sign of the turn's end: give up waiting
 const NO_REPLY_S = 1.5; // the turn ended; speech may still be on its way
-const CHAR_S = 0.21; // guess of the speaking pace, only until the whole utterance has arrived
+const BEAT_S = 0.166; // speaking pace per character, until the whole utterance has arrived; measured on real replies
+const PAUSE_RE = /[，、：；,:;—…]/; // a pause inside a sentence takes two beats
 const VISIBLE_ITEMS = 6; // more than this scrolls horizontally across the counter
 const ITEM_SCROLL_S = 4; // seconds to advance by one item slot
 const HAN_PART_RE = /^\p{Script=Han}{2,}$/u; // the end of a title counts from two Han characters on
@@ -215,7 +216,11 @@ function showReply(u) {
     return;
   }
   const box = document.createElement('div');
+  u.beats = 0;
+  u.starts = []; // beat at which each character is spoken
   for (const char of u.text) {
+    u.starts.push(u.beats);
+    u.beats += PAUSE_RE.test(char) ? 2 : 1;
     const span = document.createElement('span');
     span.textContent = char;
     box.append(span);
@@ -230,8 +235,9 @@ function showReply(u) {
 function followText(u, now) {
   const spans = $('bot').querySelectorAll('span');
   if (!spans.length) return;
-  const total = u.ended ? duration(u) : Math.max(duration(u), spans.length * CHAR_S);
-  u.lit = Math.max(u.lit, (Math.max(0, now - u.start) / total) * spans.length + 0.6);
+  const total = u.ended ? duration(u) : Math.max(duration(u), u.beats * BEAT_S);
+  const heard = ((now - u.start) / total) * u.beats;
+  while (u.lit < spans.length && u.starts[u.lit] <= heard) u.lit += 1;
   spans.forEach((span, i) => span.classList.toggle('on', i < u.lit));
   while (u.picks && u.picked < u.picks.length && u.lit >= u.picks[u.picked].at) {
     if (u.picked % VISIBLE_ITEMS === 0) showPicks([u.picks[u.picked].item]); // the row is full: start over
@@ -240,7 +246,7 @@ function followText(u, now) {
   }
   const box = $('bot').firstChild;
   const line = parseFloat(getComputedStyle(box).lineHeight);
-  const current = spans[clamp(Math.floor(u.lit - 1), 0, spans.length - 1)];
+  const current = spans[clamp(u.lit - 1, 0, spans.length - 1)];
   const row = Math.floor((current.getBoundingClientRect().top - box.getBoundingClientRect().top) / line + 0.3);
   const rows = Math.round(box.offsetHeight / line);
   box.style.transform = `translateY(${-clamp(row - 1, 0, Math.max(0, rows - 3)) * line}px)`;
@@ -263,30 +269,37 @@ function showItem(item) {
 
 // Items named in the text -> [{ item, at }], `at` = characters spoken once the name is complete.
 // Besides full names, the end of a title counts: it says what kind of thing it is, so "latte" finds
-// every latte, while "rose" alone is only a flavour. If one of that kind is fully named, it is meant.
+// every latte, while "rose" alone is only a flavour. If one of that kind is named, only that is meant.
+// In a list that shares its ending ("tulip, heart and leaf latte") the start of one title is a name too.
 function mentions(text, items = []) {
   const chars = [...(text || '')].map((c) => c.toLowerCase());
   const titled = items.map((item) => ({ item, title: item.title.toLowerCase() }));
   const longest = Math.max(0, ...titled.map(({ title }) => title.length));
-  const found = new Map(); // full name or end of it -> { at, hits }
-  const named = new Set(); // items whose full title is in the text
+  const found = new Map(); // words of the text -> { at, hits, name }
+  const named = new Set(); // items the text names one by one
   for (let i = 0; i < chars.length;) {
     let part = '';
     let hits = [];
+    let name = false;
     let n = Math.min(longest, chars.length - i);
     for (; n > 0 && !hits.length; n--) {
       part = chars.slice(i, i + n).join('');
       hits = titled.filter(({ title }) => title === part);
-      hits.forEach(({ item }) => named.add(item));
-      if (!hits.length && HAN_PART_RE.test(part)) hits = titled.filter(({ title }) => title.endsWith(part));
+      if (!hits.length && HAN_PART_RE.test(part) && /[、和或]/.test(chars[i + n])) {
+        hits = titled.filter(({ title }) => title.startsWith(part));
+        if (hits.length > 1) hits = [];
+      }
+      name = hits.length > 0;
+      if (!name && HAN_PART_RE.test(part)) hits = titled.filter(({ title }) => title.endsWith(part));
     }
     i += hits.length ? n + 1 : 1; // the loop has already stepped past the match
-    if (hits.length && !found.has(part)) found.set(part, { at: i, hits });
+    if (name) hits.forEach(({ item }) => named.add(item));
+    if (hits.length && !found.has(part)) found.set(part, { at: i, hits, name });
   }
-  const groups = [...found].filter(([part, { hits }]) => hits[0].title === part || !hits.some(({ item }) => named.has(item)));
+  const groups = [...found.values()].filter(({ hits, name }) => name || !hits.some(({ item }) => named.has(item)));
   const quota = Math.max(1, Math.floor(VISIBLE_ITEMS / groups.length));
   const picks = [];
-  for (const [, { at, hits }] of groups) {
+  for (const { at, hits } of groups) {
     const noted = hits.filter(({ item }) => item.note && text.includes(item.note)); // "hot", "iced"
     const fresh = (noted.length ? noted : hits).filter(({ item }) => !picks.some((p) => p.item === item));
     fresh.sort((a, b) => a.title.length - b.title.length);
