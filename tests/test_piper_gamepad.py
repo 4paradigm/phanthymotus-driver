@@ -78,8 +78,11 @@ def usb(monkeypatch):
     monkeypatch.setattr(gamepad, '_read_ioctl', lambda fd, nr, size: data[nr])
     os = Mock(O_RDONLY=0, O_NONBLOCK=1, O_NOFOLLOW=2)
     os.fstat.return_value.st_mode = 0o020000
+    os.open.return_value = 10
     os.read.side_effect = BlockingIOError
     monkeypatch.setattr(gamepad, 'os', os)
+    monkeypatch.setattr(gamepad, '_open_reports', lambda event_fd: 11)
+    monkeypatch.setattr(gamepad, '_report_sequence', lambda fd, prev: (prev + 1) % 256 if prev is not None else 0)
     monkeypatch.setattr(gamepad, 'RosPublisher', Mock())
     clock = Mock(return_value=NOW)
     monkeypatch.setattr(gamepad, 'monotonic_ns', clock)
@@ -124,7 +127,7 @@ def test_sensor_to_consumer_and_disconnect(usb, monkeypatch):
     assert card.dispatch('info', {})['state'] == 'error'
     tick()
     assert published.call_count == 3
-    os.close.assert_called_once()
+    assert [call.args[0] for call in os.close.call_args_list] == [10, 11]
     assert card.dispatch('stop', {})['state'] == 'idle'
 
 
@@ -161,16 +164,58 @@ def test_right_trigger_and_direction_mapping(usb):
     assert not disconnected['connected'] and not disconnected['active']
 
 
-def test_frozen_motion_and_lost_events_fail_closed(usb):
+def test_report_drain_wrap_and_bad_packets(monkeypatch):
+    def report(seq):
+        return bytes([1]) + bytes(6) + bytes([seq]) + bytes(56)
+
+    read = Mock(side_effect=[report(255), report(0), BlockingIOError, BlockingIOError,
+                             report(0), BlockingIOError, b'', bytes(64)])
+    monkeypatch.setattr(gamepad, 'os', Mock(read=read))
+    assert gamepad._report_sequence(11, 254) == 0
+    assert gamepad._report_sequence(11, 0) == 0
+    assert gamepad._report_sequence(11, 0) == 0
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match='USB report'):
+            gamepad._report_sequence(11, 0)
+
+
+@pytest.mark.parametrize('button,axis,value', [(0x134, 1, 0), (0x135, 4, 255)])
+def test_steady_motion_needs_reports_not_evdev_changes(usb, button, axis, value):
+    card, data, _, clock = usb
+    card.dispatch('start', {})
+    tick = gamepad.RosPublisher.call_args.args[-1]
+    data[0x18] = (1 << button).to_bytes(96, 'little')
+    data[0x40 + axis] = struct.pack('=6i', value, 0, 255, 0, 0, 0)
+    for i in range(300):
+        clock.return_value += 20_000_000
+        tick()
+        frame = card.publisher.publish.call_args.args[1]
+        assert frame['active'] and frame['sequence'] == i + 1
+        assert frame['last_event_monotonic_ns'] == NOW
+        assert frame['received_monotonic_ns'] == clock.return_value
+    data[0x18] = bytes(96)
+    clock.return_value += 20_000_000
+    tick()
+    assert not card.publisher.publish.call_args.args[1]['active']
+    card.stop()
+
+
+def test_frozen_motion_and_lost_events_fail_closed(usb, monkeypatch):
     card, data, os, clock = usb
     card.dispatch('start', {})
     tick = gamepad.RosPublisher.call_args.args[-1]
     data[0x18] = (1 << 0x135).to_bytes(96, 'little')
     data[0x44] = struct.pack('=6i', 255, 0, 255, 0, 0, 0)
-    for _ in range(8):
+    tick()
+    assert card.publisher.publish.call_args.args[1]['active']
+    monkeypatch.setattr(gamepad, '_report_sequence', lambda fd, prev: prev)
+    for _ in range(7):
         clock.return_value += 20_000_000
         tick()
-    assert 'No fresh' in card.error
+    assert card.publisher.publish.call_count == 1
+    clock.return_value += 20_000_000
+    tick()
+    assert 'USB report timeout' in card.error
     assert not card.publisher.publish.call_args.args[1]['connected']
     os.read.side_effect = None
     os.read.return_value = gamepad.EVENT.pack(0, 0, 0, 3, 0)

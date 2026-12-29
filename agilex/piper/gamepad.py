@@ -1,6 +1,7 @@
 """Opt-in wired DualSense sensor for the Linux hid-generic layout on PiPER #018."""
 import math
 import os
+from pathlib import Path
 import re
 import stat
 import struct
@@ -47,6 +48,42 @@ def _open(path):
         raise
 
 
+def _open_reports(event_fd):
+    # Resolve the sibling from the actual open device, not a guessed hidraw index.
+    dev = os.fstat(event_fd).st_rdev
+    parent = Path(f'/sys/dev/char/{os.major(dev)}:{os.minor(dev)}/device/device/hidraw')
+    nodes = list(parent.glob('hidraw[0-9]*'))
+    if len(nodes) != 1:
+        raise RuntimeError('Expected one hidraw interface for this DualSense.')
+    node = nodes[0]
+    expected = node.joinpath('dev').read_text().strip()
+    fd = os.open('/dev/' + node.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        actual = f'{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}'
+        if not stat.S_ISCHR(info.st_mode) or actual != expected:
+            raise RuntimeError('DualSense hidraw device mismatch.')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _report_sequence(fd, previous):
+    # Wired DualSense report 0x01: byte 7 advances even for a steady stick.
+    # Drain queued reports, never replay them as individual control frames.
+    sequence = previous
+    for _ in range(64):
+        try:
+            report = os.read(fd, 65)
+        except BlockingIOError:
+            return sequence
+        if len(report) != 64 or report[0] != 1:
+            raise RuntimeError('Lost or invalid DualSense USB report.')
+        sequence = report[7]
+    raise RuntimeError('DualSense report backlog; stop and restart.')
+
+
 def _axis(fd, code):
     value, low, high, *_ = struct.unpack('=6i', _read_ioctl(fd, 0x40 + code, 24))
     hat = code in (16, 17)
@@ -90,7 +127,7 @@ class PiperGamepad:
             raise ValueError('Set piper_gamepad.device to one /dev/input/eventN node.')
         self.ros, self.device = ros, device
         self.lock = threading.RLock()
-        self.publisher = self.fd = self.error = None
+        self.publisher = self.fd = self.report_fd = self.error = None
         self.clock = wire.host_clock_id()
         self.epoch = self.sequence = 0
 
@@ -117,8 +154,13 @@ class PiperGamepad:
 
     def _disconnect(self):
         fd, self.fd = self.fd, None
+        report_fd, self.report_fd = self.report_fd, None
         if fd is not None:
-            os.close(fd)
+            try:
+                os.close(fd)
+            finally:
+                if report_fd is not None:
+                    os.close(report_fd)
             if self.publisher is not None:
                 self._publish(monotonic_ns(), dict.fromkeys(AXES.values(), 0.0),
                               dict.fromkeys(KEYS.values(), False), False)
@@ -129,19 +171,18 @@ class PiperGamepad:
                 return
             try:
                 now = monotonic_ns()
-                if now - self.last_tick > wire.MAX_GAMEPAD_AGE_NS:
-                    raise RuntimeError('Gamepad sampling overdue; stop and restart.')
+                if now - self.last_report > wire.MAX_GAMEPAD_AGE_NS:
+                    raise RuntimeError('Gamepad USB report timeout; stop and restart.')
+                sequence = _report_sequence(self.report_fd, self.report_seq)
+                if sequence == self.report_seq:
+                    return  # No new report: never refresh a cached motion command.
+                self.report_seq = sequence
                 axes, buttons, changed = _sample(self.fd)
                 if monotonic_ns() - now > wire.MAX_GAMEPAD_AGE_NS:
                     raise RuntimeError('Gamepad read timed out; stop and restart.')
-                self.last_tick = now
+                self.last_report = now
                 if changed:
                     self.last_event = now
-                # ponytail: change-only evdev cannot distinguish a frozen device
-                # from steady deflection. Use report-level liveness for sustained holds.
-                if ((buttons['l1'] or buttons['r1']) and any(axes.values())
-                        and now - self.last_event > wire.MAX_GAMEPAD_AGE_NS):
-                    raise RuntimeError('No fresh gamepad events during motion; stop and restart.')
                 self._publish(now, axes, buttons, True)
             except Exception as exc:
                 self.error = str(exc)
@@ -174,7 +215,9 @@ class PiperGamepad:
                         axes, buttons, _ = _sample(self.fd)
                         if any(buttons.values()) or any(axes.values()):
                             raise RuntimeError('Release buttons and center the controls before start.')
-                        epoch = self.epoch = self.last_event = self.last_tick = monotonic_ns()
+                        self.report_fd = _open_reports(self.fd)
+                        self.report_seq = None
+                        epoch = self.epoch = self.last_event = self.last_report = monotonic_ns()
                         self.sequence = 0
                         self.publisher = RosPublisher(self.ros, NAME, OUTPUT, 0.02, lambda: self._tick(epoch))
                     except BaseException:

@@ -25,18 +25,27 @@ set `tip_offset_z_m` for the installed fingers/tool, or `0.0` for the Joint 6 fl
 ### Optional standalone USB DualSense input
 
 Only USB 054c:0ce6 with Linux hid-generic mapping is supported. Verify the
-event node first (numbers may change). Grant only that node in a site compose
-override, e.g. `devices: ["/dev/input/event8:/dev/input/event8:r"]`, and set
-`piper_gamepad: {enabled: true, device: /dev/input/event8}` in the site config.
+event node first (numbers may change). Find the corresponding USB report node
+with `ls /sys/class/input/event8/device/device/hidraw/`. Grant only this pair
+read-only in the site compose override, for example on #018:
+
+```yaml
+devices:
+  - /dev/input/event8:/dev/input/event8:r
+  - /dev/hidraw0:/dev/hidraw0:r
+```
+
+Set `piper_gamepad: {enabled: true, device: /dev/input/event8}` in the site config.
 No extra permissions are enabled by default.
 
 Connect **piper_gamepad** → **teleop_control**. Start with controls released.
 The sensor polls evdev at 50 Hz on `/piper/gamepad` and never opens CAN.
 Check axis signs, triggers, PS and L1/R1 disarmed with motion permission off
-before use. A disconnect, event loss, sampling timeout or >150 ms without
-evdev events while commanding nonzero motion requires inspection, Stop and
-a new Start. A perfectly steady deflection can cause this conservative stop
-on change-only devices. No Bluetooth or automatic reconnect. Disable the sensor
+before use. A held control need not generate evdev changes. Each published
+sample requires a new USB report sequence from that same controller. Missing
+or repeated reports never refresh a command. A disconnect, event loss, read
+failure or >150 ms without new reports requires inspection, Stop and a new
+Start. No Bluetooth or automatic reconnect. Disable the sensor
 and remove its device mapping when switching to an external publisher.
 
 ### Input lifecycle
