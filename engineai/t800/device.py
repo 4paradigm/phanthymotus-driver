@@ -7064,9 +7064,9 @@ class ControlledSpatialPlugin:
     _NAV_SPEED_MAX_M_S = 0.8              # 保守初估：用户可调速度上限（<= 默认 max_vx=2.0 的 40%）
     _NAV_K_LINEAR = 0.5                   # 保守初估 P 增益 (s^-1)：1m 误差给 0.5 m/s，待真机调优
     _NAV_K_YAW = 1.0                      # 保守初估 P 增益 (s^-1)：待真机原地转向阻尼标定
-    # Tag-only terminal commands. Provisional floors above the commands
-    # reconstructed from stalled poses. Always respect the original caps.
+    # Provisional tag-only stride and turn requests, subject to both speed caps.
     _TAG_APPROACH_MIN_M_S = 0.20
+    _TAG_STRIDE_M_S = 0.30
     _TAG_ALIGN_MIN_RAD_S = 0.35
     _NAV_TURN_THRESHOLD_RAD = 0.5         # 保守初估 (~28.6°)：偏航过大时先原地转向对准
     _NAV_ARRIVAL_HYSTERESIS_STEPS = 2     # 设计约束：至少 2 帧递增时间戳观测均达标，防单帧抖动误判
@@ -7976,6 +7976,9 @@ class ControlledSpatialPlugin:
             "controlled_spatial", nav["action_id"], status, payload,
             self._nav_timeout_s + 15,
         )
+        # Keep diagnostic I/O outside the velocity loop and after release.
+        for sample in nav.get("terminal_trace", ()):
+            print(f"[controlled_spatial] {nav['action_id']} {sample}", flush=True)
         print(
             f"[controlled_spatial] navigation '{nav.get('label', '')}' "
             f"finished: {status} {result}",
@@ -7989,7 +7992,14 @@ class ControlledSpatialPlugin:
         yaw_tolerance = self._nav_yaw_tolerance_rad
         min_forward = self._nav_min_speed_m_s
         if is_tag:
-            min_forward = max(min_forward, self._TAG_APPROACH_MIN_M_S)
+            # Keep the approach stride through the position gate instead of
+            # tapering to 0.20 m/s just outside it. Bound the extra request
+            # to half a radius per watchdog lease. Never boost on a stall.
+            stride = min(self._TAG_STRIDE_M_S, .5 * radius / self._nav_step_duration_s)
+            min_forward = max(min_forward, self._TAG_APPROACH_MIN_M_S, stride)
+            nav["terminal_trace"] = deque(maxlen=24)
+        last_logged_phase = None
+        next_log = 0.
         deadline = time.monotonic() + self._nav_timeout_s
         last_stamp = None
         was_in_position = False
@@ -8039,8 +8049,10 @@ class ControlledSpatialPlugin:
                     "distance": round(dist, 3),
                 }
             if arrived or hold:
+                phase = "hold"
                 vx = vy = vyaw = 0.0
             elif in_position:
+                phase = "align_tag"
                 turn = self._NAV_K_YAW * abs(yaw_error)
                 if is_tag:
                     turn = max(turn, self._TAG_ALIGN_MIN_RAD_S)
@@ -8051,10 +8063,12 @@ class ControlledSpatialPlugin:
                     math.atan2(target["y"] - pose["y"], target["x"] - pose["x"]) - pose["yaw"]
                 )
                 if abs(heading_error) > self._NAV_TURN_THRESHOLD_RAD:
+                    phase = "face_path"
                     # 先原地转向，避免走弧线绕远
                     vyaw = clamp(self._NAV_K_YAW * heading_error, -max_turn, max_turn)
                     vx = vy = 0.0
                 else:
+                    phase = "approach"
                     vx = min(max(self._NAV_K_LINEAR * dist, min_forward), nav["speed"])
                     vyaw = clamp(self._NAV_K_YAW * heading_error, -max_turn, max_turn)
                     # Close enough to cross the inner half of the arrival
@@ -8080,6 +8094,12 @@ class ControlledSpatialPlugin:
                         stall_pose = pose
                         stall_since = now
                     elif now - stall_since > self._nav_stall_timeout_s:
+                        if is_tag:
+                            nav["terminal_trace"].append(
+                                f"stalled phase={phase} "
+                                f"distance_m={dist:.3f} yaw_error_rad={yaw_error:.3f} "
+                                f"displacement_m={distance_m:.3f} yaw_change_rad={yaw_delta_rad:.3f}"
+                            )
                         return {
                             "status": "error",
                             "error": (
@@ -8111,6 +8131,14 @@ class ControlledSpatialPlugin:
                 return {"status": "cancelled", "reason": "locomotion interrupted"}
             if result.get("state") != "running":
                 raise RuntimeError("unexpected locomotion step status")
+            if is_tag and dist <= 2 * radius and (now >= next_log or phase != last_logged_phase):
+                nav["terminal_trace"].append(
+                    f"phase={phase} "
+                    f"distance_m={dist:.3f} yaw_error_rad={yaw_error:.3f} "
+                    f"vx={vx:.3f} vyaw={vyaw:.3f}"
+                )
+                last_logged_phase = phase
+                next_log = now + .5
             self._nav_cancel.wait(self._nav_loop_interval_s)
 
     def _map_pose_locked(self):

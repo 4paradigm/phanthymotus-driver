@@ -266,13 +266,13 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         self.assertTrue(self.wait_for_navigation_end())
         self.assertEqual(["completed"], self.notifier.statuses(result["action_id"]))
 
-    def _start_tag(self, loco, x, yaw, **config):
+    def _start_tag(self, loco, x, yaw, *, speed=.2, **config):
         spatial = self.make_spatial(locomotion=loco, **config)
         spatial._active_map = "map"
         spatial._db.add_poi(name="goal", map_name="map", description="",
                             x=x, y=0., z=0., yaw=yaw)
         loco.publish_pose(0., 0., 0.)
-        result = spatial.dispatch("navigate_to_tag", {"tag_name": "goal", "speed": .2})
+        result = spatial.dispatch("navigate_to_tag", {"tag_name": "goal", "speed": speed})
         self.assertEqual("navigating", result["status"])
         return result["action_id"]
 
@@ -297,6 +297,75 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         pose = self.spatial._last_navigation["pose"]
         self.assertLessEqual(math.hypot(.331 - pose["x"], pose["y"]), .30)
         self.assertLessEqual(abs(-2.4 - pose["yaw"]), .15)
+        self.assertEqual(1, loco.halt_count)
+
+    def test_hall_tag_2_crosses_position_gate_then_turns_to_saved_yaw(self):
+        # Start at the measured stall pose. No response at <= 0.20 m/s
+        # is a regression scenario, not a calibrated hardware threshold.
+        class SlowStride(SimulatedLocomotion):
+            def _advance(self, args):
+                if args["vx"] <= .20:
+                    args = dict(args, vx=0.)
+                # Integrate one controller tick, not the whole watchdog lease.
+                super()._advance(dict(args, duration=.05))
+
+        loco = SlowStride(None)
+        spatial = self.make_spatial(loco, nav_stall_timeout_s=.4, nav_step_duration_s=.5)
+        spatial._active_map = "hall"
+        goal = dict(x=-9.142829, y=-10.601282, yaw=-.7784)
+        spatial._db.add_poi(name="2", map_name="hall", description="", z=0., **goal)
+        loco.publish_pose(-8.995002, -10.900914, 1.860684)
+        result = spatial.dispatch("navigate_to_tag", {"tag_name": "2"})
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["completed"], self.notifier.statuses(result["action_id"]))
+        self.assertGreater(loco.moves[0]["vx"], .20)
+        self.assertEqual(0., loco.moves[0]["vyaw"])
+        first_turn = next(i for i, cmd in enumerate(loco.moves) if cmd["vyaw"])
+        self.assertTrue(all(0. < cmd["vx"] <= .30 for cmd in loco.moves[:first_turn]))
+        self.assertTrue(all(cmd["vx"] == cmd["vy"] == 0. and -.6 <= cmd["vyaw"] <= 0.
+                            for cmd in loco.moves[first_turn:]))
+        end = spatial._last_navigation["pose"]
+        self.assertLessEqual(math.hypot(goal["x"] - end["x"], goal["y"] - end["y"]), .30)
+        self.assertLessEqual(abs(goal["yaw"] - end["yaw"]), .15)
+        self.assertEqual(1, loco.halt_count)
+
+    def test_tag_approach_preserves_stride_without_accelerating_on_stall(self):
+        loco = SimulatedLocomotion(None)
+
+        def advance(args):
+            pose = loco._spatial._fresh_pose()
+            loco.publish_pose(min(.33, pose["x"] + .05), 0., 0.)
+
+        loco._advance = advance
+        action = self._start_tag(loco, .67, -2.64, speed=.50, nav_stall_timeout_s=.15)
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["error"], self.notifier.statuses(action))
+        self.assertIn("stalled", self.spatial._last_navigation["error"])
+        speeds = [m["vx"] for m in loco.moves]
+        self.assertEqual(sorted(speeds, reverse=True), speeds)
+        self.assertAlmostEqual(.30, speeds[-1])
+        self.assertTrue(all(m["vyaw"] == m["vy"] == 0. for m in loco.moves))
+        self.assertEqual(1, loco.halt_count)
+
+    def test_tag_stride_is_bounded_by_watchdog_lease(self):
+        loco = SimulatedLocomotion(None, advance_pose=False)
+        action = self._start_tag(loco, .334, -2.64, speed=.5,
+                                 nav_step_duration_s=.6, nav_stall_timeout_s=.1)
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["error"], self.notifier.statuses(action))
+        self.assertTrue(loco.moves)
+        self.assertTrue(all(m["vx"] == .25 and m["vyaw"] == 0. for m in loco.moves))
+        self.assertEqual(1, loco.halt_count)
+
+    def test_tag_frozen_yaw_inside_position_gate_is_not_success(self):
+        loco = SimulatedLocomotion(None, advance_pose=False)
+        action = self._start_tag(loco, .28, -2.64, speed=.5, nav_stall_timeout_s=.1)
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["error"], self.notifier.statuses(action))
+        self.assertIn("stalled", self.spatial._last_navigation["error"])
+        self.assertTrue(loco.moves)
+        self.assertTrue(all(m["vx"] == m["vy"] == 0. and m["vyaw"] == -.6
+                            for m in loco.moves))
         self.assertEqual(1, loco.halt_count)
 
     def test_tag_single_outliers_and_duplicate_stamps_do_not_trigger_correction(self):
