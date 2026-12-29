@@ -111,14 +111,15 @@ Gesture/Head 的 planner cancel 无论发布
 **腰部偏航（waist）**
 
 用于原地转向侧面观众，完成讲解后显式回正。依赖 `state` 和 `joint_plan`。
-默认 `plugins.waist.motion_enabled: false`，可查角度。由现场操作者核对机型、零位、
-正方向、限位、控制权和中止手段后，在 Driver 配置中启用运动并重启。画布参数无法开启此开关。
-先只读核实站立中位对应 J12 的 0 rad，再试转和回正。重启后需启动会话，动作仍需逐次确认。
+默认 `plugins.waist.motion_enabled: false`，可查角度。运动启用前先在现场只读核实
+站立中位是否对应 J12 的 0 rad，核对正方向、限位、控制权和中止手段，记录机型、镜像与观测值。
+确认后由现场操作者在 Driver 配置中启用运动并重启，画布参数无法开启此开关。
+重启后需启动会话，动作仍需逐次确认。合并前须补充真机测试记录。
 
 | action | 输入与结果 |
 |---|---|
 | `start` | 启动画布时可调用。仅在配置允许时置 `armed=true`，本身不发运动指令 |
-| `status` | `angle_deg` 为最新 J12 角度，缺失或过期返回 null。另见 `age_s`、`armed`、`motion`、`blocked` 和 `last_result` |
+| `status` | 空闲时有有效实测则为 ready，缺失或过期返回 unavailable 和 `angle_deg=null`。运动限制见 `blocked`，另见 `age_s`、`armed`、`motion` 和 `last_result` |
 | `set_angle` | `angle_deg` 以直立零位为基准，正向沿 J12 正轴。目标 ±30° 以内，需布尔值 `confirm=true` |
 | `center` | 同样需 `confirm=true`，仅将 J12 转到 0° |
 | `stop` | 解除使能，按本卡 request_id 取消，无自动回正。stopping 表示仍在等待停稳，失败可重试 |
@@ -128,8 +129,12 @@ Gesture/Head 的 planner cancel 无论发布
 启动要求 `lower_body_balance`、腿部各关节速度绝对值 ≤0.2 rad/s、腰部静止，
 执行中检查姿态（倾角 ≤8°）、电源、电机和反馈时效。先结束遥操、步行、回放和其他规划，
 有效指令会暂停头部跟随。现场还须排除独立于本 Driver 的控制源。
-目标误差超过 1° 时，若连续 1.5 秒实测距离未缩短至少 0.1°，请求取消并报错。
-该保护依据实测进展，慢速小角度动作需现场核验。停止、中断或执行故障后需重新 `start`。
+目标误差超过 1° 时，实测距离每缩短初始行程的 1%（最多 0.1°）重置进展计时。
+连续 1.5 秒无此进展则请求取消并报错。停止、中断或执行故障后需重新 `start`。
+
+腰卡只接受递增的非零关节时间戳。持续零时间戳的固件按本地接收时间判断。
+首次收到非零时间戳后，重复、回退或归零的帧均无法刷新腰角。来源时钟重置时，
+需先核实实际停稳和控制权，再恢复时钟或按现场安排重启 Driver。
 
 受理返回 `action_id` 和 `request_id`。收到同号 IDLE 及执行或充分进度证据后，
 需连续 0.25 秒获得新鲜腰角（年龄 ≤0.2 秒、误差 ≤1°、速度绝对值 ≤0.03 rad/s）
@@ -139,7 +144,8 @@ Gesture/Head 的 planner cancel 无论发布
 其中至少一帧在超时后，再确认实测停稳才能解除占用。可重试 `stop` 请求确认。
 反馈丢失时按现场预案中止并核实实际状态。ACP 等待上限 30 秒。
 动作结果和回调发送情况见 `last_result`，实时监看使用 `joints`、`joint_plan_state`。
-本卡只发单次规划。上述阈值均为待实测的工程估计，需验证实际方向、速度、停稳误差和到位后姿态保持。
+本卡只发单次规划。上述阈值均为待实测的工程估计，需验证实际方向、速度、慢速进展、
+停稳误差、到位后保持、足位、取消与控制权交还。
 
 `head_servo` 接收 `motus.control/1` `twist`（`control/head_velocity`，6-DOF）头部角速度流。
 `start` 默认订阅 `/actucore/navi/head_cmd`，即 ActuCore `navi` 的 port 2（头部端口，

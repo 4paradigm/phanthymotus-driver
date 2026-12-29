@@ -536,6 +536,7 @@ class StatePlugin:
         self._updated: dict[str, float] = {}
         self._joint_stamp = 0
         self._joint_received = 0.0
+        self._joint_frame = {}
         self._last_joint_positions = [0.0] * len(T800_JOINT_NAMES)
         self._current_motion = ""
         self._available_motions: list[str] = []
@@ -661,12 +662,9 @@ class StatePlugin:
     def joint_sample(self) -> tuple[dict, float]:
         """Keep the frame and its monotonic receipt time together for settling checks."""
         with self._lock:
-            frame = self._snapshot("joints")
-            if self._joint_received:
-                frame["age_sec"] = time.monotonic() - self._joint_received
-            else:
-                frame["stale"] = True
-            return frame, self._joint_received
+            received = self._joint_received
+            age = time.monotonic() - received if received else None
+            return {**self._joint_frame, "age_sec": age, "stale": age is None or age > self._timeout}, received
 
     def register_health_provider(self, name: str, callback) -> None:
         """Add non-StatePlugin streams to the driver_health aggregation."""
@@ -1108,13 +1106,12 @@ class StatePlugin:
         with self._lock:
             self._last_joint_positions[: len(msg.position)] = list(msg.position)
             self._set("joints", payload)
-            # Zero-stamped firmware only provides local arrival time. Replayed
-            # nonzero stamps must not produce new evidence of settling.
-            if not source_ns or source_ns > self._joint_stamp:
+            # Keep the last accepted sample separate from the raw ROS cache.
+            # Once stamped, neither a replay nor a zero can reset the clock.
+            if source_ns > self._joint_stamp or source_ns == self._joint_stamp == 0:
+                self._joint_stamp = source_ns
+                self._joint_frame = payload
                 self._joint_received = self._updated["joints"]
-            elif source_ns < self._joint_stamp:
-                self._joint_received = 0.0
-            self._joint_stamp = source_ns
 
     def _on_imu(self, msg) -> None:
         self._set(
@@ -3897,20 +3894,20 @@ class JointPlanPlugin:
                 return True, "stop unconfirmed"
             return self.request_is_quiescent(latest, feedback), error
 
+    def _idle_for_waist(self) -> bool:
+        # Caller holds _state_lock. Direct plans may still await their first echo.
+        latest = self._latest_plan_id
+        feedback = self._last_state
+        if not latest:
+            return feedback.get("status", self._state_type.IDLE) == self._state_type.IDLE
+        if latest in (self._failed_plan_id, self._released_waist_id):
+            return feedback.get("request_id") == latest and feedback["status"] == self._state_type.IDLE
+        return self.request_is_quiescent(latest, feedback)
+
     def waist_blocker(self) -> str:
-        # A direct arm or torso plan has no head lease and may still await
-        # its first echo. Ignore late IDLE frames for older requests.
         with self._state_lock:
-            if self._latest_plan_id:
-                recovered = (
-                    self._latest_plan_id in (self._failed_plan_id, self._released_waist_id)
-                    and self._last_state.get("request_id") == self._latest_plan_id
-                    and self._last_state.get("status") == self._state_type.IDLE
-                )
-                if not recovered and not self.request_is_quiescent(self._latest_plan_id, self._last_state):
-                    return "joint planner has not confirmed idle"
-            elif self._last_state.get("status", self._state_type.IDLE) != self._state_type.IDLE:
-                return "joint planner is not idle"
+            if not self._idle_for_waist():
+                return "joint planner has not confirmed idle"
         return "joint planner is occupied" if self.head_status()["owner"] else ""
 
     def acquire_waist(self) -> dict | None:
@@ -3949,11 +3946,6 @@ class JointPlanPlugin:
 
     def _dispatch_plan(self, args: dict, owner: str) -> dict:
         return self._publish_request("plan", args, owner=owner)
-
-    def _next_request_id(self) -> int:
-        with self._state_lock:
-            self._request_id += 1
-            return self._request_id
 
     def _publish_request(self, action: str, args: dict, *, owner: str | None = None) -> dict:
         with self._publish_lock:
@@ -4022,7 +4014,12 @@ class JointPlanPlugin:
             msg.request_id = target_request_id
             msg.request_type = self._request_type.REQUEST_CANCEL
         else:
-            msg.request_id = self._next_request_id()
+            with self._state_lock:
+                # A DDS writer can start a plan while a local servo is pausing.
+                if owner == "waist" and not self._idle_for_waist():
+                    return {"error": "joint planner has not confirmed idle"}
+                self._request_id += 1
+                msg.request_id = self._request_id
             msg.request_type = (
                 self._request_type.REQUEST_RESET if action == "reset" else self._request_type.REQUEST_PLAN_EXECUTE
             )
@@ -4042,7 +4039,7 @@ class JointPlanPlugin:
             msg.execution_time = 0.0
             msg.stiffness = []
             msg.damping = []
-        if controls_head or owner == "waist":
+        if controls_head:
             with self._head_lock:
                 self._head_request_id = msg.request_id
         try:
@@ -4054,6 +4051,11 @@ class JointPlanPlugin:
                         self._head_request_id = None
                         self._head_owner = None
             raise
+        # Waist already holds the planner lease. Only a published plan can
+        # replace the request remembered for zero-progress recovery.
+        if owner == "waist" and action == "plan":
+            with self._head_lock:
+                self._head_request_id = msg.request_id
         # cancel 外部直接 head 请求后立即释放锁，无需等待 EXECUTING→终态
         if cancels_direct_head_lease:
             with self._head_lock:

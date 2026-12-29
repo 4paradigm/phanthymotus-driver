@@ -12,6 +12,8 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from queue import Queue
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,6 +111,29 @@ class McpHttpContractTests(unittest.TestCase):
         response = self.rpc("tools/call", {"name": "echo", "arguments": {"value": 7}})
         content = response["result"]["content"]
         self.assertEqual({"echo": {"value": 7}}, json.loads(content[0]["text"]))
+
+    def test_tools_call_reports_response_write_outcome_for_action_ids(self):
+        replies = Queue()
+        result = {"state": "running", "action_id": "move-1"}
+        bundle = types.SimpleNamespace(
+            dispatch=lambda name, args: result,
+            response_sent=lambda name, reply, written: replies.put((name, reply, written)),
+        )
+        handler = self.server.RequestHandlerClass
+        send_json = handler._send_json
+
+        def fail_result_write(request, status, payload):
+            if "result" in payload:
+                raise BrokenPipeError("simulated write failure")
+            send_json(request, status, payload)
+
+        with patch.object(self.module, "_bundle", bundle):
+            self.rpc("tools/call", {"name": "move"})
+            self.assertEqual(replies.get(timeout=1), ("move", result, True))
+            with patch.object(handler, "_send_json", fail_result_write):
+                self.rpc("tools/call", {"name": "move"})
+            self.assertEqual(replies.get(timeout=1), ("move", result, False))
+        self.assertTrue(replies.empty())
 
     def test_gait_stable_key_survives_actual_mcp_tools_call_envelope(self):
         response = self.rpc("tools/call", {

@@ -45,18 +45,23 @@ class WaistTests(unittest.TestCase):
         patches.enter_context(patch.object(waist, "SETTLE_S", 0.04))
         patches.enter_context(patch.object(waist, "STOP_TIMEOUT_S", 0.25))
         self.addCleanup(self.card.stop)
+        self.refresh_state()
+        self.call("start")
+
+    def refresh_state(self):
         self.state._set("motion_state", {"current_motion_task": "lower_body_balance"})
         self.state._set("battery", {"enabled": True, "error_code": 0})
         self.state._set("imu", {"rpy_rad": [0.0] * 3, "angular_velocity_rad_s": [0.0] * 3})
         self.state._set("motor_health", {"enabled": [1] * 25, "offline": [0] * 25, "error_code": [0] * 25})
         self.sample(0)
-        self.call("start")
 
-    def sample(self, angle, speed=0):
+    def sample(self, angle, speed=0, stamp=0):
         positions, velocities = [0.0] * 25, [0.0] * 25
         positions[12] = math.radians(angle)
         velocities[12] = speed
-        self.state._on_joints(types.SimpleNamespace(position=positions, velocity=velocities, torque=[0.0] * 25))
+        header = types.SimpleNamespace(stamp=types.SimpleNamespace(sec=0, nanosec=stamp))
+        self.state._on_joints(types.SimpleNamespace(
+            position=positions, velocity=velocities, torque=[0.0] * 25, header=header))
 
     def call(self, action, **args):
         return self.bundle.dispatch("waist", {"action": action, **args})
@@ -65,13 +70,15 @@ class WaistTests(unittest.TestCase):
         result = self.call("set_angle", angle_deg=target, confirm=True)
         self.assertEqual(result.get("state"), "accepted", result)
         if reply:
-            self.card.response_sent(result["action_id"], True)
+            self.bundle.response_sent("waist", result, True)
         return result
 
-    def settle(self, angle):
+    def settle(self, angle, stamp=0):
         deadline = time.monotonic() + 1
         while self.card.motion_active() and time.monotonic() < deadline:
-            self.sample(angle)
+            self.sample(angle, stamp=stamp)
+            if stamp:
+                stamp += 1
             time.sleep(0.01)
         self.assertFalse(self.card.motion_active())
         self.assertTrue(self.done.wait(1))
@@ -95,7 +102,7 @@ class WaistTests(unittest.TestCase):
         self.card.enabled = True
         self.state._set("motion_state", {"current_motion_task": "walk"})
         self.assertIn("error", self.call("center", confirm=True))
-        self.state._set("joints", {"joints": []})
+        self.state._on_joints(types.SimpleNamespace(position=[], velocity=[], torque=[]))
         self.assertIsNone(self.call("status")["angle_deg"])
         self.assertEqual(self.plan._publisher.messages, [])
 
@@ -114,8 +121,26 @@ class WaistTests(unittest.TestCase):
         result = self.call("start")
         self.assertNotIn("error", result)
         self.assertFalse(result["armed"])
-        self.assertEqual(self.call("status")["angle_deg"], 0)
+        status = self.call("status")
+        self.assertEqual(status["angle_deg"], 0)
+        self.assertEqual(status["state"], "ready")
+        self.assertIn("disabled", status["blocked"])
         self.assertIn("error", self.call("center", confirm=True))
+        self.assertFalse(self.plan._publisher.messages)
+
+    def test_readiness_is_independent_of_motion_admission(self):
+        self.call("stop")
+        self.assertEqual(self.call("status")["state"], "ready")
+        self.assertIn("start", self.call("status")["blocked"])
+        self.call("start")
+        self.state._set("motion_state", {"current_motion_task": "walk"})
+        self.assertEqual(self.call("status")["state"], "ready")
+        self.assertIn("balance", self.call("status")["blocked"])
+        self.state._joint_received -= 1
+        self.assertEqual(self.call("status")["state"], "unavailable")
+
+    def test_unknown_verb_is_an_action_error(self):
+        self.assertIn("unsupported", self.call("unsupported")["error"])
         self.assertFalse(self.plan._publisher.messages)
 
     def test_only_j12_and_fresh_stable_actual_angle_complete(self):
@@ -140,7 +165,7 @@ class WaistTests(unittest.TestCase):
         self.assertAlmostEqual(report["angle_deg"], 20)
         self.done.clear()
         centered = self.call("center", confirm=True)
-        self.card.response_sent(centered["action_id"], True)
+        self.bundle.response_sent("waist", centered, True)
         self.assertEqual(self.plan._publisher.messages[-1].target_positions, [0.0])
         self.assertNotEqual(centered["action_id"], ident)
         self.plan._on_state(Feedback(centered["request_id"], Feedback.IDLE, 1.0))
@@ -214,6 +239,30 @@ class WaistTests(unittest.TestCase):
         self.settle(0)
         self.assertEqual(len(self.reports), 1)
 
+    def test_zero_idle_recovery_survives_next_publish_failure_and_retry(self):
+        rid = self.begin()["request_id"]
+        self.call("stop")
+        self.assertTrue(self.done.wait(1))
+        for _ in range(2):
+            self.plan._on_state(Feedback(rid, Feedback.IDLE, 0))
+        self.settle(0)
+        self.refresh_state()
+        self.call("start")
+        with (
+            patch.object(self.plan._publisher, "publish", side_effect=RuntimeError("transport")),
+            self.assertRaisesRegex(RuntimeError, "transport"),
+        ):
+            self.call("center", confirm=True)
+        self.assertIsNone(self.plan.head_status()["owner"])
+        self.assertEqual(self.plan.waist_blocker(), "")
+        self.done.clear()
+        retry = self.begin()
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0))
+        self.assertFalse(self.done.wait(0.06))
+        self.plan._on_state(Feedback(retry["request_id"], Feedback.IDLE, 1))
+        self.settle(10)
+        self.assertEqual([r[1] for r in self.reports], ["error", "completed"])
+
     def test_exiting_before_execution_gives_back_planner_only_after_stillness(self):
         rid = self.begin()["request_id"]
         self.plan._on_state(Feedback(rid, Feedback.EXITING, 0))
@@ -247,6 +296,23 @@ class WaistTests(unittest.TestCase):
         self.settle(0)
         self.assertIn("progress", self.reports[0][2]["error"])
 
+    def test_slow_eased_turn_keeps_stall_detection_in_both_directions(self):
+        for target in (2, -2):
+            self.refresh_state()
+            self.call("start")
+            self.done.clear()
+            result = self.call("set_angle", angle_deg=target, duration_s=10, confirm=True)
+            self.bundle.response_sent("waist", result, True)
+            with self.card.admission_lock:
+                move = self.card.active
+                for step in range(101):
+                    s = step / 100
+                    angle = target * (10*s**3 - 15*s**4 + 6*s**5)
+                    self.assertFalse(move.stalled(angle, move.started + 10*s))
+                self.plan._on_state(Feedback(move.request_id, Feedback.IDLE, 1))
+                self.sample(target)
+            self.settle(target)
+
     def test_measured_progress_and_in_tolerance_hold_do_not_trip_watchdog(self):
         rid = self.begin()["request_id"]
         with self.card.admission_lock:
@@ -268,6 +334,7 @@ class WaistTests(unittest.TestCase):
         result = self.begin(reply=False)
         self.assertEqual(pauses, [("waist", "set_angle")])
         self.bundle.response_sent("joint_plan", result, False)
+        self.bundle.response_sent("waist", self.call("status"), False)
         self.assertIsNone(self.card.active.replied)
         self.bundle.response_sent("waist", result, True)
         self.plan._on_state(Feedback(result["request_id"], Feedback.IDLE, 1))
@@ -276,7 +343,7 @@ class WaistTests(unittest.TestCase):
 
     def test_failed_response_stops_plan_and_prevents_false_completion(self):
         result = self.begin(reply=False)
-        self.card.response_sent(result["action_id"], False)
+        self.bundle.response_sent("waist", result, False)
         self.plan._on_state(Feedback(result["request_id"], Feedback.IDLE, 1))
         self.settle(10)
         self.assertEqual(self.reports[0][1], "error")
@@ -287,17 +354,60 @@ class WaistTests(unittest.TestCase):
         self.assertIsNone(self.plan.head_status()["owner"])
         self.assertEqual(self.plan._publisher.messages, [])
 
+    def test_external_plan_arriving_during_stream_release_blocks_publication(self):
+        self.card.pause_streams = lambda *_: self.plan._on_state(Feedback(87, Feedback.EXECUTING, 0.1))
+        self.assertIn("error", self.call("center", confirm=True))
+        self.assertFalse(self.plan._publisher.messages)
+        self.assertFalse(self.card.motion_active())
+        self.assertIsNone(self.plan.head_status()["owner"])
+        self.plan._on_state(Feedback(87, Feedback.IDLE, 1))
+        self.assertFalse(self.plan.waist_blocker())
+
+    def test_restart_after_stop_timeout_observes_only_without_replaying(self):
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.1))
+        self.card.stop()
+        self.assertFalse(self.card.worker.is_alive())
+        self.assertEqual(self.reports[0][1], "error")
+        self.assertEqual(self.plan.head_status()["owner"], "waist")
+        published = len(self.plan._publisher.messages)
+        self.card.start()
+        self.assertIn("error", self.call("start"))
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.3))
+        self.settle(3)
+        self.assertEqual(len(self.plan._publisher.messages), published)
+        self.assertEqual(len(self.reports), 1)
+        self.assertFalse(self.call("status")["armed"])
+
     def test_repeated_source_stamp_cannot_prove_settling(self):
         rid = self.begin()["request_id"]
         self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
-        msg = types.SimpleNamespace(
-            position=[0.] * 25, velocity=[0.] * 25, torque=[0.] * 25,
-            header=types.SimpleNamespace(stamp=types.SimpleNamespace(sec=1, nanosec=1)))
-        msg.position[12] = math.radians(10)
+        self.sample(10, stamp=100)
+        self.sample(12, stamp=100)
+        self.assertAlmostEqual(self.call("status")["angle_deg"], 10)
         for _ in range(10):
-            self.state._on_joints(msg)
+            self.sample(10, stamp=100)
             self.assertFalse(self.done.wait(0.01))
-        self.settle(10)
+        self.settle(10, stamp=101)
+
+    def test_reordered_stamps_cannot_refresh_stale_feedback_or_confirm_stop(self):
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
+        self.sample(10, stamp=100)
+        first = self.state.joint_sample()[1]
+        for _ in range(12):
+            with self.state._lock:
+                self.sample(9, stamp=99)
+                self.sample(10, stamp=100)
+            self.assertFalse(self.done.wait(0.01))
+        self.assertLessEqual(self.state.joint_sample()[1], first)
+        self.call("stop")
+        for _ in range(10):
+            self.sample(10, stamp=0)
+            self.assertFalse(self.done.wait(0.01))
+        self.assertIsNone(self.call("status")["angle_deg"])
+        self.settle(10, stamp=101)
+        self.assertNotEqual(self.reports[0][1], "completed")
 
     def test_cancel_transport_failure_is_retryable_without_replaying_target(self):
         rid = self.begin()["request_id"]
@@ -332,7 +442,7 @@ class WaistTests(unittest.TestCase):
             self.sample(1)
             self.assertFalse(self.done.wait(0.01))
         self.assertEqual(self.call("status")["state"], "stopping")
-        self.card.response_sent(result["action_id"], True)
+        self.bundle.response_sent("waist", result, True)
         self.settle(1)
         self.assertEqual(self.reports[0][1], "error")
 

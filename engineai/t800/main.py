@@ -404,8 +404,8 @@ class T800DeviceBundle:
 
     def response_sent(self, name: str, result: dict, written: bool) -> None:
         hook = self._response_hooks.get(name)
-        if hook and result.get("action_id"):
-            hook(result["action_id"], written)
+        if hook:
+            hook(result, written)
 
     def start_all(self) -> None:
         if self._started:
@@ -787,7 +787,7 @@ def make_handler():
                         try:
                             written = ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]})
                         finally:
-                            if isinstance(result, dict) and result.get("state") == "accepted":
+                            if isinstance(result, dict) and result.get("action_id"):
                                 _bundle.response_sent(name, result, written)
                 else:
                     error(-32601, f"Method not found: {method}")

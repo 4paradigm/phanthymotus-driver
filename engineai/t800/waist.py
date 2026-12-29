@@ -15,12 +15,14 @@ INDEX = T800_JOINT_INDEX[JOINT]
 LIMIT_DEG = 30
 MAX_MEAN_DEG_S = 10
 MAX_AGE_S = 0.2
+MAX_TILT_RAD = math.radians(8)
 STILL_RAD_S = 0.03
 TOLERANCE_DEG = 1.0
 SETTLE_S = 0.25
 STOP_TIMEOUT_S = 3.0
 NO_PROGRESS_S = 1.5
-PROGRESS_DEG = 0.1
+MAX_PROGRESS_STEP_DEG = 0.1
+PROGRESS_FRACTION = 0.01
 
 
 @dataclass
@@ -31,6 +33,7 @@ class Move:
     started: float
     remaining: float
     progress_at: float
+    progress_step: float
     request_id: int = 0
     replied: bool | None = None
     cancelling: float | None = None
@@ -44,7 +47,7 @@ class Move:
         # Native feedback has no commanded trajectory. Track measured gains
         # toward the target, ignoring small oscillations and in-tolerance holds.
         distance = abs(angle - self.target)
-        if distance <= TOLERANCE_DEG or self.remaining - distance >= PROGRESS_DEG:
+        if distance <= TOLERANCE_DEG or self.remaining - distance >= self.progress_step:
             self.remaining = distance
             self.progress_at = now
         return now - self.progress_at >= NO_PROGRESS_S
@@ -98,6 +101,15 @@ class WaistPlugin:
         with self.admission_lock:
             self.armed = False
             self.closed = False
+            # Teardown can time out before the last stop is confirmed.
+            # Resume observation only, keeping the lease until feedback arrives.
+            if self.active and not self.worker.is_alive():
+                self._start_monitor(self.active)
+
+    def _start_monitor(self, move):
+        worker = threading.Thread(target=self._monitor, args=(move,), daemon=True, name="waist")
+        worker.start()
+        self.worker = worker
 
     def stop(self):
         with self.admission_lock:
@@ -125,7 +137,7 @@ class WaistPlugin:
             return "missing, stale or out-of-range waist feedback"
         stability = self.state.dispatch("stability", {})
         if (stability.get("source_stale", True) or stability.get("state") != "stable"
-                or stability["tilt_rad"] > math.radians(8)
+                or stability["tilt_rad"] > MAX_TILT_RAD
                 or not all(math.isfinite(stability[k]) for k in ("roll_rad", "pitch_rad", "angular_speed_rad_s"))):
             return "unstable or missing IMU feedback"
         power = self.state.dispatch("battery", {})
@@ -185,7 +197,7 @@ class WaistPlugin:
                         result["blocked"] = "motion output active"
                     else:
                         result["blocked"] = self._start_error(sample, frame, motion) or self.planner.waist_blocker()
-                    if result["blocked"]:
+                    if sample is None or self.closed:
                         result["state"] = "unavailable"
                 if move:
                     result.update(state="stopping" if move.cancelling is not None else "running",
@@ -193,7 +205,7 @@ class WaistPlugin:
                                   target_deg=move.target, blocked=move.error or "waist busy")
                 return result
         if action not in ("set_angle", "center"):
-            return None
+            return {"error": f"unknown waist action: {action}"}
         target = 0 if action == "center" else args.get("angle_deg")
         duration = args.get("duration_s", 1.5)
         if args.get("confirm") is not True:
@@ -213,6 +225,8 @@ class WaistPlugin:
             if busy:
                 return busy
             try:
+                # The bundle checks for conflicting writers before admission.
+                # Only pause a stream for a valid move, then check its release.
                 self.pause_streams("waist", action)
                 blockers = self.group.blocking_outputs(exclude=("waist",))
                 if blockers:
@@ -225,12 +239,13 @@ class WaistPlugin:
                 distance = abs(target - initial)
                 duration = max(duration, distance / MAX_MEAN_DEG_S)
                 now = time.monotonic()
+                # Short, eased turns can travel less than 0.1° in the first
+                # observation window. Keep a fixed step for the entire move.
                 move = Move(f"t800_waist_{uuid4().hex}", target, duration, started=now,
-                            remaining=distance, progress_at=now)
+                            remaining=distance, progress_at=now,
+                            progress_step=min(MAX_PROGRESS_STEP_DEG, distance * PROGRESS_FRACTION))
                 # Start the observer before publication. It cannot enter until admission finishes.
-                worker = threading.Thread(target=self._monitor, args=(move,), daemon=True, name="waist")
-                worker.start()
-                self.worker = worker
+                self._start_monitor(move)
                 plan = self.planner._dispatch_owned("waist", "plan_named", {
                     "joint_names": [JOINT], "target_positions": [math.radians(target)], "duration": duration,
                 })
@@ -244,9 +259,12 @@ class WaistPlugin:
                 if not self.active:
                     self.planner.release_head("waist")
 
-    def response_sent(self, action_id, written):
+    def response_sent(self, result, written):
+        # A status response can carry the same action_id as the initial reply.
+        if result.get("state") != "accepted":
+            return
         with self.admission_lock:
-            if self.active and self.active.action_id == action_id:
+            if self.active and self.active.action_id == result["action_id"]:
                 self.active.replied = written
                 if not written:
                     self._cancel(self.active, "MCP reply failed")
