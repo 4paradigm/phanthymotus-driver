@@ -16,7 +16,7 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, `head`, and `head_gesture`.
+- Actuators: `base_drive`, `base_servo`, `loco_relative_move`, `arm_control`, `gripper`, `lifting`, `head`, and `head_gesture`.
 - Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
@@ -177,7 +177,7 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 - 实动启动每次都需 `action: start`、实际接线的 `input_topic` 和新的 `confirm: true`。实动恢复每次都需 `action: resume` 和新的 `confirm: true`。建议两种调用同时传预期的 `dry_run`、`rotate_only`，防止 Core 在调用前恢复旧设置引起不一致。若保存的 `dry_run: true` 被恢复，显式要求实动的请求会因冲突被拒绝。核对已保存设置及 `info`，勿反复启动。检查卡片自身的 `state`、`error` 和 `dry_run`，HTTP 成功或 `ready` 均不能证明已开启实动。
 - `pause`、`stop`、`info` 和切回空跑无需确认。试验结束后停止并核对 `stop_confirmed`，再用 `config` 恢复 `dry_run: true`。
 
-两张底盘卡都依赖挂载中 `plugins.base_drive` 的速度上限 `max_linear_mps` 和 `max_angular_deg_s`。限值缺失、非正或无效时，启动日志会指出缺项并跳过依赖它的卡，其他工具仍可注册。只有定时移动卡还要求 `max_duration_s`。请核实现场限值并修正挂载，驱动不会代填运动上限。
+伺服、定时移动和相对移动都依赖挂载中 `plugins.base_drive` 的速度上限 `max_linear_mps` 和 `max_angular_deg_s`。限值缺失、非正或无效时，启动日志会指出缺项并跳过依赖它的卡，其他工具仍可注册。只有定时移动卡还要求 `max_duration_s`。请核实现场限值并修正挂载，驱动不会代填运动上限。
 
 旧挂载已启用 `base_drive`、速度上限有效但缺 `base_servo.enabled` 时，伺服卡可见且 `info.dry_run_only` 为真。已有 `dry_run: false` 会打印告警并保持空跑，`config` 和 `start` 都不能解锁实动。获得实动授权后，须在部署配置显式设定 `base_servo.enabled: true`，同时核实原有 `dry_run` 设置，再重启生效。
 
@@ -196,7 +196,27 @@ Core 的标准 `twist` 命令不带顶层 `frame` 或 `frame_id`。Navi 周期�
 - 接收器使用独立的 FastDDS 进程，默认域 42。输入为 `motus.control/1` 的 `[vx, vy, vz, wx, wy, wz]`。仅支持 `vx`、`vy` 和 `wz`，其余三轴必须为零。实动输出沿用机器人域 0 已匹配的 `/cmd_vel` 或配置的备用通道。
 - 随包线速度单轴上限为 0.50 米/秒，偏航上限为 45 度/秒（约 0.785 弧度/秒）。伺服可降低上限。每步限幅为配置加速度除以预期输入频率，默认 10 Hz，最高 20 Hz。首帧和看门狗停车后从零限步，明确归零的轴直接归零。原厂 `base_link` 主体模型横向约 0.454 米，半宽声明含余量，转弯半径取自原厂 Nav2。
 - 指令必须有有效的生成时间、观测时间、来源、序号和模式，`ttl_ms` 大于 0 且不超过 500。只缓存最新一帧。命令有效期、观测有效期或 300 毫秒断流期限中任一先到，独立输出线程就会归零，接收进程退出也会触发停车。实动前检查控制器的 `cmd_vel_timeout` 大于 0 且不超过 0.5 秒，卡片不修改该参数。
-- 本驱动的 `base_drive`、`controlled_spatial` 和 `base_servo` 共用底盘互斥锁。定时移动、停车或 Nav2 任务未结束时，伺服不可启动或恢复。发起定时移动或导航目标会先暂停伺服，确认零速后才交接。取消 Nav2 目标须等到终态才释放。暂停保留订阅，停止才关闭接收器。外部原厂程序和遥控器不受此锁约束。
+- 本驱动的 `base_drive`、`loco_relative_move`、`controlled_spatial` 和 `base_servo` 共用底盘互斥锁。定时移动、相对移动、停车或 Nav2 任务未结束时，伺服不可启动或恢复。发起定时移动、相对移动或导航目标会先暂停伺服，确认零速后才交接。取消 Nav2 目标须等到终态才释放。暂停保留订阅，停止才关闭接收器。外部原厂程序和遥控器不受此锁约束。
+- 相对移动查询控制器和订阅者时，正在使用的输出话题保持不变。原话题失去订阅者时，即使另一话题有读者，也不能用它确认原话题的零速写入。在相对移动预检或伺服归零期间调用 `loco_relative_move.stop_move` 或 `base_drive.stop` 会取消待交接的请求。执行中请按 `active_action_id` 核对动作，`stop_confirmed` 在动作结束前为假。
+
+## Closed-loop relative displacement: loco_relative_move
+
+`loco_relative_move` executes bounded omnidirectional relative translation
+(`x`, `y` in the starting body frame, combined planar distance `<= 5 m`) and
+relative heading alignment (`yaw_deg` in `[-180, 180]` deg) with speed tiers
+`slow`, `normal`, and `fast` capped at Panther's existing `base_drive` ceilings
+(`0.50 m/s` linear, `45 deg/s` angular).
+
+It reuses Panther's domain-0 `/odom` stream with unwrapped yaw, freshness checks,
+`_odom_segment` continuity, and pose-jump guards, running a 20 Hz proportional
+deceleration loop on `/cmd_vel` with settle verification, stall/timeout
+watchdogs, confirmed zero-velocity stop, interrupt hooks, and ACP completion
+callbacks. **Scope boundary & residual risks:** pure odometry local closed-loop
+control only; it does not perform LiDAR obstacle avoidance and does not enforce
+a sustained-overspeed latch on measured `/odom` twist (if an external vendor or
+remote-control authority drives the base simultaneously on `/cmd_vel`, the card
+relies on its jump/stall/timeout guards and operator stop rather than an
+overspeed abort).
 
 ## Controlled mapping and navigation
 

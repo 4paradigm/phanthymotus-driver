@@ -299,8 +299,8 @@ def _action_schema(actions, properties, required_by_action=None, resource=None,
 
 
 def _base_caps_available(config, card):
-    # Both cards require the deployed speed caps, even if the servo further
-    # narrows them. Only finite-duration moves use the duration cap.
+    # All three cards require deployed speed caps. Only timed moves use
+    # the duration cap.
     keys = ("max_linear_mps", "max_angular_deg_s")
     if card == "base_drive":
         keys += ("max_duration_s",)
@@ -419,6 +419,21 @@ def build_plugins(config, namespace, device):
                       "Dry run only until explicitly enabled in the deployment and restarted.", flush=True)
             device._base_servo = servo
             plugins.append(servo)
+
+    relative_cfg = enabled.get("loco_relative_move", {})
+    if not isinstance(relative_cfg, dict):
+        print("[bundle] Skipping loco_relative_move: config must be a mapping", flush=True)
+    elif "enabled" in relative_cfg and type(relative_cfg["enabled"]) is not bool:
+        print("[bundle] Skipping loco_relative_move: enabled must be boolean", flush=True)
+    elif relative_cfg.get("enabled") and _base_caps_available(drive_cfg, "loco_relative_move"):
+        from loco_relative_move import LocoRelativeMovePlugin
+        try:
+            relative_move = LocoRelativeMovePlugin(device, relative_cfg)
+        except (KeyError, ValueError, TypeError, OverflowError) as exc:
+            print(f"[bundle] Skipping loco_relative_move: {type(exc).__name__} {str(exc)[:240]!r}", flush=True)
+        else:
+            device._loco_relative_move = relative_move
+            plugins.append(relative_move)
 
     if drive_enabled and _base_caps_available(drive_cfg, "base_drive"):
         cfg = drive_cfg
