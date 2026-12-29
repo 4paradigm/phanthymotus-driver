@@ -5,7 +5,8 @@ ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends --no-upgrade \
     gcc libc6-dev pkg-config libgstreamer-plugins-base1.0-dev python3-pip
 # Use the runtime's ROS-compatible NumPy. Keep pip and GUI packages out of the driver.
-RUN python3 -m pip install --no-cache-dir --no-deps --only-binary=:all: --no-compile \
+ARG PYPI_MIRROR=https://pypi.org/simple/
+RUN python3 -m pip install -i "${PYPI_MIRROR}" --no-cache-dir --no-deps --only-binary=:all: --no-compile \
     --target /camera-python opencv-python-headless==4.10.0.84
 COPY camera_isp.c /src/camera_isp.c
 RUN gcc -O2 -Wall -Wextra -Werror /src/camera_isp.c -o /q1-isp $(pkg-config --cflags --libs gstreamer-app-1.0)
