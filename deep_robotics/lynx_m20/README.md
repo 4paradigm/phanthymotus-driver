@@ -122,14 +122,14 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 仅支持经批准的 HM-TD5767T-7/W 双向音频通道 1。镜像默认不注册音频卡，注册也不会开始采集或播放。单机只部署一个 Driver。
 
 1. 使用受管部署在宿主机预置 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，限制为服务账户可读。容器只读挂载到 `/run/secrets/hikvision`，与可见光共用目录。未配置设备时 Compose 可创建空目录，不会伪造文件。不要把凭据写入镜像、YAML 或日志。
-2. 在该目录提供 `m20_hikvision.json`（username 和 password）和设备信任证书 `m20_hikvision_device_cert.pem`。使用 HTTPS。凭据、证书和私钥不得填入环境变量。不要在共用 `/opt/phanthy-motus/.env` 中写入 `CONFIG_PATH`，它会影响其他 Driver。
+2. 在该目录提供 `m20_hikvision.json`（username 和 password）和设备信任证书 `m20_hikvision_device_cert.pem`。启用音频前，将当前 Agent Core 的公开 CA（本机默认为 `/opt/phanthy-motus/data/certs/cert.pem`）以 `agent_core_ca.pem` 放在同一只读目录，更新 Core 证书时同步更新。它只用于慢操作的 HTTPS 完成通知，使用域名时须与 Core 证书匹配。不要复制私钥。凭据和证书内容不得填入环境变量。不要在共用 `/opt/phanthy-motus/.env` 中写入 `CONFIG_PATH`，它会影响其他 Driver。
 3. 确认解析为 Pro 后，通过正式部署使用已有的 `/opt/phanthy-motus/.env`。指定非敏感的 `M20_AUDIO_HOST`（设备 IPv4）和 `M20_AUDIO_TLS_SERVER_NAME`（已核实的证书名称）。通过 `M20_MICROPHONE_ENABLED=true` 控制注册。取得独占授权后才可设 `M20_AUDIO_EXCLUSIVE=true`。重部署后核对 MCP 工具清单和原有 Pro 卡片。开关只接受去掉首尾空白、不区分大小写的 true，拼写错误视为关闭，缺省沿用镜像内 `config.yaml`。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
 
 - `microphone.enabled: true` 开启注册。显式 start 后按序输出 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，每 40 ms 1280 字节）。停止时撤销发布代次，清空半包，不保存录音。
 
 耗时超过 1.5 秒的启停返回 action_id 和 starting 或 stopping。MCP 响应写出后，Driver 通过 ACP 报告终态。用 info 核验错误和实际帧计数，网络送达不等于声学验收。
 
-现场验收前保持关闭。会话打开前检查设备型号、通道空闲、G.711 μ-law 和本机核准的 LineIn/LineOut 基线。临时切换为 MicIn/Speaker，同时写入 `audio.hikvision.speaker_volume`（默认 50，范围 0 至 70，70 为历史设备探测用过的保守上限，并非厂商最大值）。结束后关闭通道，写回原始 XML 并回读核对。恢复未确认时禁止重开，排障后再次 stop 重试。
+现场验收前保持关闭。会话打开前检查设备型号、通道空闲、G.711 μ-law 和本机核准的 LineIn/LineOut 基线。临时切换为 MicIn/Speaker，同时写入 `audio.hikvision.speaker_volume`（默认 50，范围 0 至 70，70 为历史设备探测用过的保守上限，并非厂商最大值）。启动期间收到停止请求时，在当前请求结束后中止后续步骤，回滚已写入的临时配置。结束后关闭通道，写回原始 XML 并回读核对。恢复未确认时禁止重开，排障后再次 stop 重试。
 
 **异常退出处理**  操作前在受控现场保留获准的通道原配置。强杀、断电或超出容器停止宽限期会丢失内存快照。遇到通道仍忙或 MicIn/Speaker 残留时，禁止自动接管、反复开关或猜测原值。经管理员确认独占并批准后，用厂商工具核对设备和通道 1，关闭已确认属于本 Driver 的遗留会话，恢复事前留存的原配置并逐项回读。无法确认归属或基线时保持音频关闭。核对完成后再恢复已批准的镜像与配置。
 

@@ -5,7 +5,7 @@ from deep_robotics.lynx_m20.hikvision_audio import AudioSession, ulaw_to_pcm
 class FakeTransport:
     def __init__(self):
         self.opens=self.closes=0
-    def open(self): self.opens+=1
+    def open(self, cancelled=None): self.opens+=1
     def close(self): self.closes+=1
     def receive(self, stop, emit):
         while not stop.wait(.005): emit(bytes([255])*160)
@@ -18,6 +18,18 @@ def wait(predicate):
     return False
 
 class NetworkAudioTests(unittest.TestCase):
+    def test_worker_timeout_does_not_claim_channel_release(self):
+        import threading
+        worker = Mock()
+        worker.is_alive.return_value = True
+        transport = FakeTransport()
+        audio = AudioSession(transport)
+        audio._workers["rx"] = (worker, threading.Event())
+        result = audio.stop("rx")
+        self.assertEqual(("error", "worker_stop_timeout"), (result["state"], result["last_error"]))
+        worker.join.assert_called_once_with(20)
+        self.assertEqual(0, transport.closes)
+
     def test_receive_timeout_exhausts_retry_budget_and_releases_session(self):
         import requests
         transport = FakeTransport()
@@ -85,7 +97,7 @@ class NetworkAudioTests(unittest.TestCase):
         opening, release = threading.Event(), threading.Event()
         transport = FakeTransport()
 
-        def open_device():
+        def open_device(cancelled=None):
             transport.opens += 1
             opening.set()
             release.wait(2)

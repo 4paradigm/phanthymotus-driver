@@ -1,10 +1,12 @@
 """M20 Pro audio format and Card action completion."""
 
 import os
+import ssl
 import threading
 from uuid import uuid4
 
-from common.snapshot_archive import CompletionGate, acp_notify
+from common.snapshot_archive import AdmittedAction, CompletionGate, acp_notify
+from deep_robotics.lynx_m20.gas_sensor import env_flag
 
 FORMAT = "audio/pcm-16k"
 MESSAGE_TYPE = "audio_msgs/msg/AudioChunk"
@@ -12,15 +14,9 @@ FRAME_BYTES = 640  # 20 ms, mono, signed 16-bit little endian, 16 kHz
 SYNC_WAIT = 1.5
 
 
-def _flag(name, configured):
-    # Match the other optional Pro payloads. Only literal true grants access.
-    value = os.environ.get(name)
-    return configured is True if value is None else value.strip().lower() == "true"
-
-
 def card_config(config, name):
     section = config.get(name, {})
-    if isinstance(section, dict) and _flag(f"M20_{name.upper()}_ENABLED", section.get("enabled")):
+    if isinstance(section, dict) and env_flag(f"M20_{name.upper()}_ENABLED", section.get("enabled") is True):
         return {**section, "enabled": True}
     return None
 
@@ -33,17 +29,12 @@ def device_config(config):
     if not isinstance(settings, dict):
         return None
     result = dict(settings)
-    result["exclusive"] = _flag("M20_AUDIO_EXCLUSIVE", settings.get("exclusive"))
+    result["exclusive"] = env_flag("M20_AUDIO_EXCLUSIVE", settings.get("exclusive") is True)
     for key in ("host", "tls_server_name"):
         value = os.environ.get(f"M20_AUDIO_{key.upper()}")
         if value is not None:
             result[key] = value.strip()
     return result
-
-
-class AudioActionId(str):
-    __slots__ = ()
-    response_mark = "m20_audio_action"
 
 
 class AudioActions:
@@ -53,7 +44,7 @@ class AudioActions:
         self.audio = audio
         self.cfg = cfg
         self.error = None
-        self.config_error = None if audio is not None else "invalid audio.hikvision configuration"
+        self.config_error = None if audio is not None else "audio backend unavailable; check audio.hikvision settings and dependencies"
         self.lock = threading.RLock()
         self._start_intent_lock = threading.Lock()
         self._start_cancel = threading.Event()
@@ -65,7 +56,7 @@ class AudioActions:
         pass
 
     def response_sent(self, action_id):
-        if isinstance(action_id, AudioActionId):
+        if isinstance(action_id, AdmittedAction):
             self._gate.release(action_id)
 
     def dispatch(self, action, args):
@@ -73,13 +64,20 @@ class AudioActions:
             return {"state": "error", "error": self.config_error}
         with self._start_intent_lock:
             if action in ("info", self.PREFIX):
+                result = self._info()
                 if self._pending:
-                    return {"state": "stopping" if "stop" in self._pending else "starting"}
-                return self._info()
+                    result["state"] = "stopping" if "stop" in self._pending else "starting"
+                return result
             if action not in ("start", "stop"):
                 return None
             if "stop" in self._pending or action in self._pending:
                 return {"state": "error", "error": "audio transition in progress"}
+            if action == "start" and (ca := os.environ.get("AGENT_CORE_CA_CERT")):
+                # A missing or corrupt Core CA must not strand a deferred action.
+                try:
+                    ssl.create_default_context(cafile=ca)
+                except OSError:
+                    return {"state": "error", "error": "Core callback CA unavailable"}
             self._start_cancel.set()
             if action == "start":
                 self._start_cancel = threading.Event()
@@ -87,7 +85,7 @@ class AudioActions:
             self._pending.add(action)
 
         done = threading.Event()
-        action_id = AudioActionId(f"{self.PREFIX}_{action}_{uuid4().hex}")
+        action_id = AdmittedAction(f"{self.PREFIX}_{action}_{uuid4().hex}")
         result = {}
         deferred = False
 

@@ -1134,12 +1134,18 @@ def _register_audio(plugins, nodes, namespace, config):
     microphone = card_config(config, "microphone")
     if not microphone:
         return
-    from deep_robotics.lynx_m20.hikvision_audio import AudioSession, HikvisionTransport
     from deep_robotics.lynx_m20.microphone import HikvisionMicrophonePlugin
 
-    settings = device_config(config)
-    audio = AudioSession(HikvisionTransport(settings)) if settings is not None else None
+    audio = None
+    try:
+        from deep_robotics.lynx_m20.hikvision_audio import AudioSession, HikvisionTransport
 
+        settings = device_config(config)
+        if settings is not None:
+            audio = AudioSession(HikvisionTransport(settings))
+    except Exception as exc:
+        # Keep enabled cards discoverable even if their transport cannot load.
+        logging.getLogger(__name__).warning("Audio backend unavailable (%s)", type(exc).__name__)
 
     capture = HikvisionMicrophonePlugin(nodes, namespace, microphone, audio)
     try:
@@ -1183,8 +1189,7 @@ def build_plugins(config, namespace, ros2):
         try:
             _register_audio(plugins, nodes, namespace, config)
         except Exception as exc:
-            # Malformed settings register an error card above. Isolate unexpected
-            # plugin failures here so they cannot prevent the shared DDS startup.
+            # A missing card module must not prevent shared DDS startup.
             module = exc.name if isinstance(exc, ImportError) else "audio"
             logging.getLogger(__name__).warning(
                 "Skipping optional audio during registration (%s in %s)", type(exc).__name__, module

@@ -6,6 +6,7 @@ occurs at construction. PCM is the existing Core mono 16 kHz S16_LE contract.
 from __future__ import annotations
 
 import ipaddress
+from concurrent.futures import CancelledError
 from pathlib import PurePosixPath
 import ssl
 import struct
@@ -134,7 +135,12 @@ class HikvisionTransport:
             raise OSError("ISAPI operation rejected")
         return raw, root
 
-    def open(self):
+    def open(self, cancelled=None):
+        def check_cancelled():
+            if cancelled is not None and cancelled.is_set():
+                raise CancelledError
+
+        check_cancelled()
         if self.config.get("exclusive") is not True:
             raise ValueError("exclusive device audio access must be explicitly configured")
         host = ipaddress.IPv4Address(self.config.get("host"))
@@ -151,6 +157,7 @@ class HikvisionTransport:
             _, device = self._xml("GET", "/ISAPI/System/deviceInfo")
             if _fields(device).get("model") != "HM-TD5767T-7/W":
                 raise ValueError("unexpected HIKMICRO model")
+            check_cancelled()
             raw, root = self._xml("GET", CHANNEL)
             original = _fields(root)
             if (_name(root) != "TwoWayAudioChannel" or original.get("enabled") != "false"
@@ -160,12 +167,14 @@ class HikvisionTransport:
             # A matching target is not proof of ownership. Never adopt or reset it.
             if (original.get("audioInputType"), original.get("audioOutputType")) != ("LineIn", "LineOut"):
                 raise ValueError("unconfirmed channel baseline; check previous session")
+            check_cancelled()
             _, caps = self._xml("GET", CHANNEL + "/capabilities")
             target = {"audioInputType": "MicIn", "audioOutputType": "Speaker", "speakerVolume": str(volume)}
             for key, value in list(target.items())[:2]:
                 node = next((n for n in caps.iter() if _name(n) == key), None)
                 if node is None or value not in node.attrib.get("opt", "").split(","):
                     raise ValueError("device does not advertise required audio mode")
+            check_cancelled()
             self.original = raw
             if root.tag.startswith("{"):
                 ET.register_namespace("", root.tag.split("}")[0][1:])
@@ -173,9 +182,11 @@ class HikvisionTransport:
                 if _name(node) in target:
                     node.text = target[_name(node)]
             self._xml("PUT", CHANNEL, ET.tostring(root, encoding="utf-8", xml_declaration=True))
+            check_cancelled()
             _, check = self._xml("GET", CHANNEL)
             if any(_fields(check).get(k) != v for k, v in target.items()):
                 raise OSError("temporary audio configuration readback mismatch")
+            check_cancelled()
             # The device may apply the open even if its response is lost.
             self.opened = True
             self._xml("PUT", CHANNEL + "/open", b"")
@@ -250,7 +261,7 @@ class AudioSession:
 
     @staticmethod
     def _initial():
-        return {"state": "idle", "frames": 0, "frames_dropped": 0,
+        return {"state": "idle", "frames": 0,
                 "last_frame_at": None, "last_error": None,
                 "reconnect_attempts": 0}
 
@@ -297,7 +308,10 @@ class AudioSession:
                                       name="m20-audio-rx", daemon=False)
             if not self._open:
                 try:
-                    self.transport.open()
+                    self.transport.open(cancelled)
+                except CancelledError:
+                    # open() has already rolled back any temporary profile.
+                    return self.info(direction)
                 except Exception:
                     if getattr(self.transport, "original", None) is not None or getattr(self.transport, "opened", False):
                         with self._lock:
