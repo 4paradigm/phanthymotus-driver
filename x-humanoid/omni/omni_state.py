@@ -672,6 +672,7 @@ class OmniTelemetryHub:
         is_console = bool(msg.is_console_control)
         self.ingest_motion_dict({
             "vendor_stamp_ms": _ros_stamp_ms(msg.header),
+            "vendor_frame_id": getattr(msg.header, "frame_id", ""),
             "received_ms": int(time.time() * 1000),
             "walk_mode": int(msg.walk_mode),
             "walk_mode_name": walk_mode_name(int(msg.walk_mode)),
@@ -714,6 +715,12 @@ class OmniTelemetryHub:
             if self._motion is None:
                 return None, None
             return self._motion, max(0.0, time.monotonic() - self._motion_mono)
+
+    def motion_preview_snapshot(self) -> tuple[str, dict | None, float | None]:
+        """Expose the original receive age, including clock errors, without refreshing it."""
+        with self._lock:
+            age = time.monotonic() - self._motion_mono if self._motion is not None else None
+            return self._status_topic, self._motion, age
 
     def get_sbus(self) -> tuple[dict | None, float | None]:
         with self._lock:
@@ -1383,6 +1390,7 @@ class StatePlugin:
 
 class LocoStatePlugin:
     PREFIX = "loco_state"
+    DEFAULT_STALE_TIMEOUT_S = 0.5
 
     def __init__(self, plugin_config: dict, namespace: str, ros2: Any, hub: OmniTelemetryHub):
         self._cfg = dict(plugin_config or {})
@@ -1391,7 +1399,7 @@ class LocoStatePlugin:
         self._hub = hub
         self._hz = max(1.0, min(50.0, float(self._cfg.get("hz", 10.0))))
         self._interval = 1.0 / self._hz
-        self._stale_timeout_s = float(self._cfg.get("stale_timeout_s", 0.5))
+        self._stale_timeout_s = float(self._cfg.get("stale_timeout_s", self.DEFAULT_STALE_TIMEOUT_S))
         self._leg_telemetry_stale_s = float(self._cfg.get("leg_telemetry_stale_s", 0.2))
 
         self._state_topic = f"/{namespace}/loco/state"

@@ -60,6 +60,11 @@ plugins:
     stale_timeout_s: 0.5
     leg_telemetry_stale_s: 0.2
 
+  # 只读 Navi 速度预览，不向机器人发指令。未配置腰部反馈阈值时不判断超限。
+  loco_servo:
+    enabled: true
+    waist_limits: {}  # 可按轴填 [下限, 上限]，键为 vx_m_s、vy_m_s、wz_rad_s
+
   loco:
     enabled: true
     cmd_vel_topic: "/hric/robot/cmd_vel"
