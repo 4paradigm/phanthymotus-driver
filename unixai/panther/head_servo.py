@@ -37,10 +37,14 @@ INPUT_FORMAT = "control/head_velocity"
 # - FEEDBACK_MAX_AGE_S = 0.15 s: dedicated /joint_states freshness bound. At
 #   max_wy/wz = 0.30 rad/s (~17.2 deg/s), 0.15 s limits pose lag to ~2.6 deg,
 #   strictly inside DEFAULT_MAX_LEAD_DEG = 5.0 deg.
-# - MAX_OBS_AGE_MS = 500 ms (shared with base_servo): matches ActuCore Navi's
-#   500 ms observation gate in actucore/config.yaml because adopt_head_limits
-#   only adopts velocity limits and does not override max_obs_age_ms from the
-#   head descriptor. Tighten only after measuring head_cmd obs_stamp_ms age.
+# - MAX_OBS_AGE_MS = 500 ms (shared with base_servo): sized from the live
+#   ActuCore Navi capture on t-desktop (2026-12-29, VALIDATION.md), where 3-4 Hz
+#   VOP detection cadence produced obs_age = 4-312 ms and 10 Hz arrival dt up to
+#   128.6 ms (0-19 ms was only observed once settled/locked). Because ControlSink
+#   caps the active lease to max_obs_age_ms - obs_age, surviving a 312 ms frame
+#   plus a 128.6 ms gap needs >= 440.6 ms; 500 ms keeps ~59 ms (~13%) margin,
+#   avoids dropping healthy 204-312 ms frames, and matches base_servo and
+#   ActuCore Navi's 500 ms gate.
 # - LEAD_HORIZON_S = 0.20 s: scales allowed forward lead proportionally to the
 #   commanded angular velocity (|w| * LEAD_HORIZON_S, capped at max_lead_deg).
 MAX_INTEGRATION_S = 0.15
@@ -62,13 +66,14 @@ def descriptor(config: dict, head_config: dict) -> dict:
     max_wz = positive_finite(config, "max_wz_rad_s", head_speed_rad_s, "head_servo")
     if hz > MAX_HZ or max_wy > head_speed_rad_s + 1e-9 or max_wz > head_speed_rad_s + 1e-9:
         raise ValueError("head_servo rate/speed exceeds Panther head limits")
-    # Admit at MAX_HZ (20 Hz, matching base_servo and the 20 Hz republish loop)
+    # Divide acceleration by expected_hz per the motus.control/1 twist contract
+    # (README_dev.md, base_servo.py, x-humanoid/tianyi2.0/head_servo.py). Keep
+    # max_hz at MAX_HZ (20 Hz, matching base_servo and the 20 Hz republish loop)
     # so jittered 10 Hz Navi streams with 200 ms TTL do not ratchet into false
-    # command-expiry holds; divide acceleration by MAX_HZ so bursts at 20 Hz
-    # stay strictly within angular_acceleration_rad_s2.
+    # command-expiry holds.
     angular_step = positive_finite(
         config, "angular_acceleration_rad_s2", 1.0, "head_servo"
-    ) / MAX_HZ
+    ) / hz
     result = {
         "control_interface": "motus.control/1",
         "mode": "twist",
@@ -189,6 +194,25 @@ class HeadServoPlugin(ControlStreamPlugin):
     def _prepare(self):
         self.device.head_servo_prepare(self._dry_run, max_age_s=FEEDBACK_MAX_AGE_S)
 
+    def _release_dry_run_reservation(self) -> bool:
+        """Release ownership on stale-/joint_states dry-run bailouts.
+
+        Dry-run never publishes to hardware, so clearing _reserved and the
+        unconfirmed-stop latch lets handover/stop recover while preserving
+        _measured_stale and _error. Must be called with self._lock held.
+        """
+        if self._dry_run and self._reserved:
+            self._reserved = False
+            # Synthesized (not hardware-observed) because dry-run never publishes.
+            self._stop_confirmed = True
+            self._confirm_count = STOP_CONFIRM_REPETITIONS
+            self._stopped.set()
+            return True
+        return False
+
+    def _after_stop_hold(self) -> None:
+        self._release_dry_run_reservation()
+
     def pause_for_explicit_command(self, *, require_confirmed: bool = True) -> dict:
         result = super().pause_for_explicit_command(
             require_confirmed=require_confirmed and not self._dry_run
@@ -196,15 +220,7 @@ class HeadServoPlugin(ControlStreamPlugin):
         with self._lock:
             # Covers the stale-/joint_states bailout in _emit_stop (non-stale
             # dry-run already releases _reserved inside _record_stop_confirm).
-            if self._dry_run and self._reserved:
-                # Dry-run never published to hardware, so release ownership and
-                # clear the unconfirmed-stop latch so resume/pause/stop recover
-                # without stop+start while preserving measured_stale and error.
-                self._reserved = False
-                # Synthesized (not hardware-observed) because dry-run never publishes.
-                self._stop_confirmed = True
-                self._confirm_count = STOP_CONFIRM_REPETITIONS
-                self._stopped.set()
+            if self._release_dry_run_reservation():
                 result["reserved"] = False
                 result["stop_confirmed"] = True
         return result

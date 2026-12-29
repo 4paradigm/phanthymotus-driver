@@ -179,6 +179,8 @@ class HeadServoSchemaTest(unittest.TestCase):
         self.assertEqual(iface["limits"]["upper"][:4], [0.0, 0.0, 0.0, 0.0])
         self.assertGreater(iface["limits"]["upper"][4], 0.0)
         self.assertGreater(iface["limits"]["upper"][5], 0.0)
+        self.assertAlmostEqual(iface["limits"]["max_delta_per_step"][4], 0.10, places=6)
+        self.assertAlmostEqual(iface["limits"]["max_delta_per_step"][5], 0.10, places=6)
         self.assertEqual(iface["rate"]["max_hz"], 20.0)
         self.assertEqual(iface["rate"]["expected_hz"], 10.0)
         self.assertEqual(iface["rate"]["max_obs_age_ms"], head_servo_module.MAX_OBS_AGE_MS)
@@ -240,14 +242,14 @@ class HeadServoStreamTest(unittest.TestCase):
         self.servo._step()
 
     def test_integrates_wy_wz_with_lead_and_joint_limit_clamping(self):
-        # max_delta_per_step = 1.0 / MAX_HZ (20 Hz) = 0.05 rad/s.
+        # max_delta_per_step = 1.0 / expected_hz (10 Hz) = 0.10 rad/s.
         self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.3, 0.3]))
         self.assertEqual(len(self.device.published), 1)
         yaw1, pitch1, moving1 = self.device.published[-1]
         self.assertTrue(moving1)
-        # First step applies ramp-limited wy=0.05, wz=0.05 over dt=0.1s -> 0.005 rad each.
-        self.assertAlmostEqual(yaw1, 0.005, places=5)
-        self.assertAlmostEqual(pitch1, 0.005, places=5)
+        # First step applies ramp-limited wy=0.10, wz=0.10 over dt=0.1s -> 0.01 rad each.
+        self.assertAlmostEqual(yaw1, 0.01, places=5)
+        self.assertAlmostEqual(pitch1, 0.01, places=5)
 
         # Repeatedly drive yaw while measured feedback stays at 0 -> velocity-proportional
         # directional lead caps at 0.30 * LEAD_HORIZON_S (strictly <= max_lead_rad).
@@ -345,16 +347,16 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertAlmostEqual(self.device.published[-1][1], 0.005, places=6)
 
     def test_expected_hz_ramp_and_high_rate_admission_cap(self):
-        # Per-step ramp is acceleration / MAX_HZ (1.0 / 20.0 = 0.05 rad/s/step).
+        # Per-step ramp is acceleration / expected_hz (1.0 / 10.0 = 0.10 rad/s/step).
         prev_wy = 0.0
         prev_wz = 0.0
-        for seq in range(1, 7):
+        for seq in range(1, 4):
             if seq > 1:
                 self.clock.advance(0.1)
             self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.30, 0.30]))
             wy, wz = self.servo._values[4], self.servo._values[5]
-            self.assertAlmostEqual(wy - prev_wy, 0.05, places=6)
-            self.assertAlmostEqual(wz - prev_wz, 0.05, places=6)
+            self.assertAlmostEqual(wy - prev_wy, 0.10, places=6)
+            self.assertAlmostEqual(wz - prev_wz, 0.10, places=6)
             prev_wy, prev_wz = wy, wz
         self.assertAlmostEqual(self.servo._values[4], 0.3, places=6)
         self.assertAlmostEqual(self.servo._values[5], 0.3, places=6)
@@ -365,18 +367,21 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertEqual(self.servo._values, ZERO)
         self.assertFalse(self.device.published[-1][2])
 
-        # Flooding at 40 Hz (every 25 ms) is throttled to MAX_HZ (20 Hz, 50 ms) so
-        # acceleration still never exceeds the configured 1.0 rad/s^2 ceiling.
+        # Flooding at 40 Hz (every 25 ms) is throttled to MAX_HZ (20 Hz, 50 ms).
         self.clock.advance(0.1)
-        start_t = self.clock.mono()
-        for seq in range(8, 20):
+        applied_before = self.servo._applied
+        for seq in range(8, 11):
             if seq > 8:
                 self.clock.advance(0.025)
             self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.30, 0.30]))
-        elapsed_s = self.clock.mono() - start_t  # 0.275 s -> 6 admitted steps (0.0..0.25 s)
-        self.assertAlmostEqual(elapsed_s, 0.275, places=6)
-        self.assertAlmostEqual(self.servo._values[4], 0.3, places=6)
-        self.assertAlmostEqual(self.servo._values[5], 0.3, places=6)
+        self.assertAlmostEqual(self.servo._values[4], 0.20, places=6)
+        self.assertAlmostEqual(self.servo._values[5], 0.20, places=6)
+        for seq in range(11, 13):
+            self.clock.advance(0.025)
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.30, 0.30]))
+        self.assertAlmostEqual(self.servo._values[4], 0.30, places=6)
+        self.assertAlmostEqual(self.servo._values[5], 0.30, places=6)
+        self.assertEqual(self.servo._applied - applied_before, 3)
 
     def test_jittered_10hz_navi_stream_produces_zero_command_expiry_holds(self):
         # Exact inter-arrival jitter pattern and obs ages observed from live ActuCore
@@ -829,6 +834,47 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertEqual(resumed["state"], "ready")
         self.assertTrue(resumed["reserved"])
         self.assertEqual(resumed["error"], "")
+
+    def test_dry_run_stop_with_stale_feedback_releases_ownership_and_preserves_error(self):
+        dry_servo = HeadServoPlugin(self.device, {"dry_run": True})
+        self.device._head_servo = dry_servo
+        dry_servo._running = True
+        dry_servo._arm()
+        dry_servo._thread_end.clear()
+        worker = threading.Thread(target=dry_servo._loop, daemon=True)
+        dry_servo._thread = worker
+        worker.start()
+
+        self.device.fail_state = True
+        stopped = dry_servo.dispatch("stop", {})
+        self.assertEqual(stopped["state"], "idle")
+        self.assertFalse(stopped["reserved"])
+        self.assertTrue(stopped["stop_confirmed"])
+        self.assertTrue(stopped["measured_stale"])
+        self.assertIn("/joint_states", stopped["error"])
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(dry_servo._thread)
+
+        # Head ownership is released so sibling head cards do not blame head_servo.
+        self.device.head_check_available("head")
+        toggled = dry_servo.dispatch("config", {"dry_run": False})
+        self.assertEqual(toggled["state"], "idle")
+        self.assertIs(toggled["dry_run"], False)
+
+        # A dry-run card already stuck in stop_unconfirmed after pause also releases on stop.
+        dry_servo._dry_run = True
+        dry_servo._running = True
+        dry_servo._arm()
+        with patch.object(dry_servo._stopped, "wait", return_value=False):
+            paused = dry_servo.dispatch("pause", {})
+        self.assertEqual(paused["state"], "stop_unconfirmed")
+        self.assertTrue(paused["reserved"])
+        recovered = dry_servo.dispatch("stop", {})
+        self.assertEqual(recovered["state"], "idle")
+        self.assertFalse(recovered["reserved"])
+        self.assertTrue(recovered["stop_confirmed"])
+        self.assertTrue(recovered["measured_stale"])
+        self.assertIn("/joint_states", recovered["error"])
 
 
 class PantherDeviceHeadServoBridgeTest(unittest.TestCase):

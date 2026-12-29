@@ -383,9 +383,10 @@ pose `yaw=-0.01 deg, pitch=-0.01 deg`). Verified physical polarities:
     settled on target (`target_deg=[15.79, 8.84]`, `distance=1.31 m`,
     `bearing=0.055`, `pitch=0.015`, `"已对准目标，保持跟随"`). Over the 6 s
     capture: `applied_delta=65` (`751` total applied), **`holds_delta=0`**,
-    **`rejected_delta=0`**, `dt=80.8–119.2 ms`, `obs_age=0–19 ms`, and **zero
-    `command expiry` lines** in `docker logs` (only the single `explicit resume`
-    log line after handover).
+    **`rejected_delta=0`**, `dt=80.8–119.2 ms`, `obs_age=0–19 ms` (observed
+    once locked/settled; active VOP search/tracking in the pre-fix capture above
+    reached `4–312 ms`), and **zero `command expiry` lines** in `docker logs`
+    (only the single `explicit resume` log line after handover).
   - **Built PR-image 8-case regression (`release.261229.177f4cb`)**: start
     pose `yaw=+0.00 deg, pitch=-0.00 deg` — **8 / 8 PASSED**:
     1. `Case1_SchemaAndIdle`: `max_hz=20.0, expected_hz=10.0,
@@ -417,17 +418,24 @@ pose `yaw=-0.01 deg, pitch=-0.01 deg`). Verified physical polarities:
 - Shipped `config.yaml` enables `head_servo` in live mode (`enabled: true`,
   `dry_run: false`) capped at the hardware-validated `0.30 rad/s` ceiling on
   both axes.
-- `max_hz = 20.0 Hz` (`expected_hz = 10.0 Hz`,
-  `max_delta_per_step = angular_acceleration_rad_s2 / 20.0`) matches
-  `base_servo` and the 20 Hz output republish loop, preventing jittered 10 Hz
-  Navi arrivals from ratcheting into false `command expiry` holds.
-- `MAX_OBS_AGE_MS = 500 ms` is shared with `base_servo` and matches ActuCore
-  Navi's `500 ms` observation gate (`actucore/config.yaml`), because
-  `adopt_head_limits` (`4paradigm/phanthymotus#476`) only adopts velocity
-  limits and does not override `max_obs_age_ms` from the head descriptor.
+- `max_hz = 20.0 Hz` (`expected_hz = 10.0 Hz`) remains the internal admission
+  ceiling matching `base_servo` and the 20 Hz output republish loop, preventing
+  jittered 10 Hz Navi arrivals from ratcheting into false `command expiry` holds.
+  `max_delta_per_step = angular_acceleration_rad_s2 / expected_hz = 0.10 rad/s`
+  (restored post-review to match `README_dev.md`, `base_servo`, and
+  `x-humanoid/tianyi2.0/head_servo.py`; previously hardware-verified in the
+  `release.261228.8248cf8` 8/8 run).
+- `MAX_OBS_AGE_MS = 500 ms` is shared with `base_servo` and sized from the live
+  ActuCore Navi capture above: 3–4 Hz VOP detection cadence produced
+  `obs_age = 4–312 ms` with 10 Hz arrival `dt` up to `128.6 ms` (`0–19 ms` was
+  only observed once locked/settled). Surviving a `312 ms` frame across a
+  `128.6 ms` gap requires a `441 ms` lease floor, so `500 ms` keeps ~59 ms
+  (~13%) headroom and matches ActuCore Navi's `500 ms` gate.
 - `head_servo_publish(..., moving=False)` checks that
   `head_forward_position_controller` is fresh and `active` before reporting
-  `stop_confirmed=True`.
+  `stop_confirmed=True`; in `dry_run`, explicit `stop` (and explicit head
+  handover) releases ownership on stale `/joint_states` because nothing was
+  published to hardware, while preserving `measured_stale` and `error`.
 - **Out-of-scope follow-up (`camera.py`)**: During `navi` `navigate_to`,
   Panther's existing `camera.py` does not yet declare
   `origin: "ground_projected"` on `body_mount`, so `navi` falls back to 2D

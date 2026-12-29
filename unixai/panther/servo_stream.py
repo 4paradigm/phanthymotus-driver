@@ -99,8 +99,10 @@ class ControlStreamPlugin:
         self._lifecycle_lock = threading.RLock()
         self._raw = raw_descriptor
         self._descriptor = parse_descriptor(self._raw)
-        # Preserve each card's declared max_hz (20 Hz) as the admission ceiling
-        # so jittered 10 Hz streams with 200 ms TTL are admitted immediately.
+        # rate.max_hz doubles as the internal admission ceiling in _step():
+        # setting it equal to a jittered producer's expected_hz defers fresh
+        # frames by up to 1/admission_hz while their ttl_ms lease is already
+        # running, ratcheting into false command-expiry holds. Keep max_hz=20 Hz.
         self._admission_hz = float(self._raw["rate"]["max_hz"])
         self._dry_run = False
         self._ctx = mp.get_context("spawn")
@@ -266,6 +268,7 @@ class ControlStreamPlugin:
                 self._running = False
                 if self._closing is not None:
                     self._closing.set()
+                self._after_stop_hold()
             process = self._process if stop else None
             thread = self._thread if stop else None
             # If a previous stop already terminated the worker thread while the
@@ -468,6 +471,9 @@ class ControlStreamPlugin:
         pass
 
     def _on_hold(self):
+        pass
+
+    def _after_stop_hold(self):
         pass
 
     def _apply(self, values, _gripper=None):

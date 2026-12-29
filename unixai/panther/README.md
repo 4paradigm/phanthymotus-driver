@@ -239,7 +239,9 @@ bounded `[joint_head0, joint_head1]` position targets on
 `min(max_lead_deg, |w| * LEAD_HORIZON_S)` (`LEAD_HORIZON_S = 0.20 s`,
 `max_lead_deg = 5.0°` hard cap, with zero-velocity axis latching during
 single-axis motion) around live `/joint_states` feedback (`FEEDBACK_MAX_AGE_S =
-0.15 s`, `MAX_OBS_AGE_MS = 500 ms`, matching `base_servo` and ActuCore Navi's 500 ms gate) and to the intersection of configured
+0.15 s`, `MAX_OBS_AGE_MS = 500 ms` — sized from the measured `4–312 ms` live
+Navi/VOP observation age plus `128.6 ms` arrival jitter, a `441 ms` lease floor,
+matching `base_servo` and ActuCore Navi's `500 ms` gate) and to the intersection of configured
 head bounds, bundled URDF, and live `/robot_description` limits.
 
 `head_servo` is enabled by default (`enabled: true`, `dry_run: false`, capped
