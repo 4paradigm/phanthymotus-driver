@@ -81,6 +81,7 @@ class _Ros2:
         self.ctx_tianyi = object()
         self.ctx_core = object()
         self.executor_tianyi = _Executor()
+        self.executor_rgb = _Executor()
         self.executor_core = _Executor()
 
 

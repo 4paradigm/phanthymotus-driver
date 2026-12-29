@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import math
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -73,9 +74,9 @@ def rig(monkeypatch):
         executor_tianyi=SimpleNamespace(add_node=active_tianyi.append, remove_node=active_tianyi.remove),
     )
     clock = SimpleNamespace(now=1_700_000_000.0)
-    monkeypatch.setattr(mod.time, "time", lambda: clock.now)
-    monkeypatch.setattr(mod.time, "monotonic", lambda: clock.now - 1_699_999_000)
-    plugin = mod.TianyiHandImitatePlugin({}, "test", ros)
+    mono_clock = lambda: clock.now - 1_699_999_000
+    wall_clock = lambda: clock.now
+    plugin = mod.TianyiHandImitatePlugin({}, "test", ros, clock=mono_clock, wall_clock=wall_clock)
 
     def call(action, **args):
         return plugin.dispatch(action, args)
@@ -112,7 +113,8 @@ def rig(monkeypatch):
 
     def run(**args):
         args.setdefault("input_topic", "/camera/pose")
-        assert call("start", **args)["state"] == "armed"
+        started = call("start", **args)
+        assert started["state"] == "ready" and started["armed"] is True
         feed_state("both", 0.0)
         assert not send(person())
         assert call("execute", confirm_motion=True)["state"] == "running"
@@ -162,8 +164,9 @@ def test_geometry(rig):
 ])
 def test_mapping_and_polarity(rig, side, mirror, closed):
     rig.run(bound_side=side, mirror=mirror)
-    # First write from open baseline is step-clamped; 3 frames converge to full closure.
-    for _ in range(3):
+    # First write from open baseline is step-clamped; converge over ceil(1/step_limit)+1 frames.
+    steps = math.ceil(1.0 / rig.mod.Settings().step_limit) + 1
+    for _ in range(steps):
         rig.send(person(left=True))
     for robot in (("left", "right") if side == "both" else (side,)):
         if robot in closed:
@@ -393,12 +396,12 @@ def test_ema_step_and_deadband(rig):
     rig.run()
     step = rig.mod.Settings().step_limit
     # Rebased to 0.0 (open); first fist write is clamped to step_limit, never jumps straight to 1.0!
-    assert rig.send(person(True))
-    assert rig.send(person(True))
-    assert rig.send(person(True))
+    steps = math.ceil(1.0 / step) + 1
+    for _ in range(steps):
+        rig.send(person(True))
     pos = [m.position[0] for m in rig.messages()]
     assert pos[:2] == pytest.approx([1.0 - step, 1.0 - 2 * step])
-    assert pos[2] <= rig.mod.Settings().deadband
+    assert pos[-1] <= rig.mod.Settings().deadband
     # Once converged to full fist, repeated identical frames hit deadband counter without flooding rejects.
     for _ in range(5):
         rig.send(person(True))
@@ -410,9 +413,12 @@ def test_ema_step_and_deadband(rig):
 
 @pytest.mark.parametrize("max_hz", [15.0, 20.0])
 def test_velocity_margin_no_sink_rejections_at_max_hz(rig, max_hz):
-    plugin = rig.mod.TianyiHandImitatePlugin({"max_hz": max_hz}, "test", rig.ros)
+    plugin = rig.mod.TianyiHandImitatePlugin(
+        {"max_hz": max_hz}, "test", rig.ros, clock=rig.mono_clock, wall_clock=rig.wall_clock)
     try:
-        assert plugin.dispatch("start", {"input_topic": "/camera/pose"})["state"] == "armed"
+        started = plugin.dispatch("start", {"input_topic": "/camera/pose"})
+        assert started["state"] == "ready" and started["armed"] is True
+        assert started["control_interface"]["limits"]["max_velocity"] == [rig.device.HAND_MAX_VELOCITY] * 6
         rig.feed_state("right", 0.0)
         assert not plugin.accept(rig.frame(person(), age=0.15))
         assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "running"
@@ -478,8 +484,8 @@ def test_replay_and_deadband_do_not_move_or_starve(rig):
     first = rig.frame(person(True))
     assert rig.plugin.accept(first)
     assert not rig.plugin.accept(dict(first, persons=[person(False)]))
-    # Feed open hand matching current closed pose? Drive to saturation first then hold still.
-    for _ in range(4):
+    # Drive to saturation first then hold still.
+    for _ in range(math.ceil(1.0 / rig.mod.Settings().step_limit) + 1):
         rig.send(person(True))
     cmds_after_converge = rig.call("info")["commands"]
     for _ in range(10):
@@ -495,16 +501,18 @@ def test_replay_and_deadband_do_not_move_or_starve(rig):
     assert rig.call("pause")["state"] == "paused"
     rebound = rig.call("config", bound_side="both", mirror=False)
     assert rebound["state"] == "configured" and rebound["bound_side"] == "both"
-    assert rig.call("info")["state"] == "armed"
+    info = rig.call("info")
+    assert info["state"] == "ready" and info["armed"] is True
     assert len(rig.active) == 1 and len(rig.active_tianyi) == 1
 
 
 def test_hand_preempts_hand_imitate_and_blocks_while_in_flight(rig):
     hand = rig.device.HandPlugin({}, "test", rig.ros)
     hand.start()
-    imitate = rig.mod.TianyiHandImitatePlugin({}, "test", rig.ros, hand_plugin=hand)
+    imitate = rig.mod.TianyiHandImitatePlugin(
+        {}, "test", rig.ros, hand_plugin=hand, clock=rig.mono_clock, wall_clock=rig.wall_clock)
     try:
-        assert imitate.dispatch("start", {"input_topic": "/camera/pose", "bound_side": "right"})["state"] == "armed"
+        assert imitate.dispatch("start", {"input_topic": "/camera/pose", "bound_side": "right"})["state"] == "ready"
         rig.feed_state("right", 0.0)
         assert not imitate.accept(rig.frame(person()))
         assert imitate.dispatch("execute", {"confirm_motion": True})["state"] == "running"
@@ -577,9 +585,11 @@ def test_servo_hand_and_hand_imitate_arbitration(rig, monkeypatch):
     hand = rig.device.HandPlugin({}, "test", rig.ros)
     hand.start()
     servo = servo_mod.TianyiServoPlugin({}, "test", rig.ros, hand_plugin=hand)
-    imitate = rig.mod.TianyiHandImitatePlugin({}, "test", rig.ros, hand_plugin=hand, servo_plugin=servo)
+    imitate = rig.mod.TianyiHandImitatePlugin(
+        {}, "test", rig.ros, hand_plugin=hand, servo_plugin=servo,
+        clock=rig.mono_clock, wall_clock=rig.wall_clock)
     try:
-        assert imitate.dispatch("start", {"input_topic": "/camera/pose", "bound_side": "right"})["state"] == "armed"
+        assert imitate.dispatch("start", {"input_topic": "/camera/pose", "bound_side": "right"})["state"] == "ready"
         rig.feed_state("right", 0.0)
         assert not imitate.accept(rig.frame(person()))
         assert imitate.dispatch("execute", {"confirm_motion": True})["state"] == "running"
@@ -635,4 +645,27 @@ def test_back_of_hand_visibility_threshold_and_feedback_roundtrip(rig):
         msg = rig.device._inspire_hand_command(pct)
         closure = rig.device._inspire_hand_state_to_closure(msg)
         assert closure == pytest.approx([p / 100.0 for p in pct])
+
+
+def test_stop_releases_lock_before_destroying_ros_nodes(rig):
+    import threading
+
+    lock_free_during_remove = []
+    orig_remove = rig.ros.executor_core.remove_node
+
+    def probe_lock(node):
+        def worker():
+            got = rig.plugin._lock.acquire(blocking=False)
+            lock_free_during_remove.append(got)
+            if got:
+                rig.plugin._lock.release()
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        orig_remove(node)
+
+    rig.ros.executor_core.remove_node = probe_lock
+    rig.call("start", input_topic="/camera/pose")
+    assert rig.call("stop")["state"] == "idle"
+    assert lock_free_during_remove == [True]
 

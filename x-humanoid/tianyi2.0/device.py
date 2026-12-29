@@ -56,7 +56,6 @@ x-humanoid/tianyi2.0/device.py — 天轶2.0 Pro 设备插件。
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import json
 import math
@@ -993,7 +992,7 @@ class CameraPlugin:
         self._watchdog_gave_up = False   # 已经报过「放弃」，别刷屏
 
         self._sub_node = Node("tianyi2_camera_sub", context=ros2.ctx_tianyi)
-        (ros2.executor_rgb if hasattr(ros2, "executor_rgb") else ros2.executor_tianyi).add_node(self._sub_node)
+        ros2.executor_rgb.add_node(self._sub_node)
 
         self._pub_node = Node("tianyi2_camera_pub", context=ros2.ctx_core)
         ros2.executor_core.add_node(self._pub_node)
@@ -5077,9 +5076,11 @@ class WaistPlugin:
 # HandPlugin (actuator)
 # ══════════════════════════════════════════════════════════════════════════════
 
-# Fingers: full travel in half a second (normalised closure / s). Shared by
-# both streaming cards (`servo` and `hand_imitate`) so they enforce the same
-# hardware speed ceiling on `/inspire_hand/ctrl/{left,right}_hand`.
+# Fingers: full travel in half a second (normalised closure / s). There is no
+# vendor figure for this, so it is deliberately conservative rather than
+# invented precision. Shared by both streaming cards (`servo` and
+# `hand_imitate`) so they enforce the same ceiling on
+# `/inspire_hand/ctrl/{left,right}_hand`.
 HAND_MAX_VELOCITY = 2.0
 
 
@@ -5182,21 +5183,38 @@ class HandPlugin:
         with self._motion_lock:
             return any(self._active_sides[s] > 0 for s in sides)
 
-    @contextlib.contextmanager
+    class _MotionClaim:
+        def __init__(self, plugin, side: str, reason: str):
+            self._plugin = plugin
+            self._side = side
+            self._sides = ("left", "right") if side == "both" else (side,)
+            self._reason = reason
+            self._claimed = False
+
+        def __enter__(self):
+            with self._plugin._motion_lock:
+                for s in self._sides:
+                    self._plugin._active_sides[s] += 1
+                self._claimed = True
+                callbacks = list(self._plugin._stream_preempts)
+            try:
+                for cb in callbacks:
+                    cb(self._side, self._reason)
+            except Exception:
+                self.__exit__(None, None, None)
+                raise
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            if self._claimed:
+                with self._plugin._motion_lock:
+                    for s in self._sides:
+                        self._plugin._active_sides[s] = max(0, self._plugin._active_sides[s] - 1)
+                    self._claimed = False
+            return False
+
     def _claim_motion(self, side: str, reason: str):
-        sides = ("left", "right") if side == "both" else (side,)
-        with self._motion_lock:
-            for s in sides:
-                self._active_sides[s] += 1
-            callbacks = list(self._stream_preempts)
-        try:
-            for cb in callbacks:
-                cb(side, reason)
-            yield
-        finally:
-            with self._motion_lock:
-                for s in sides:
-                    self._active_sides[s] = max(0, self._active_sides[s] - 1)
+        return self._MotionClaim(self, side, reason)
 
     def get_tool(self) -> dict:
         _GESTURE_ACTIONS = list(self._GESTURE_PRESETS.keys())

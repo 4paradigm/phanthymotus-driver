@@ -56,6 +56,7 @@ from device import (
     HAND_MAX_VELOCITY,
     _RATED_MOTOR_CURRENT_A,
     _RELIABLE_QOS,
+    _inspire_hand_state_to_closure,
     ArmPlugin,
     HandPlugin,
 )
@@ -601,24 +602,17 @@ class TianyiServoPlugin:
         """域 0 的 JointState。
 
         `position` 是**张开比例**（1.0 张开、0.0 闭合），而 descriptor 用的是
-        闭合度（0 张开、1 闭合）—— 所以这里取 1-x，正好是 `_publish_hand` 发出
-        去时做的那次取反的逆运算。两处必须互为逆运算，所以放在同一个文件里，
-        并且有一条测试把这个往返钉住。
+        闭合度（0 张开、1 闭合）—— 通过 `device._inspire_hand_state_to_closure`
+        统一反演，与 `_inspire_hand_command` / `_publish_hand` 共享同一套极性
+        约定，避免 servo 与 hand_imitate 各自实现后漂移。
 
         这个极性今天刚在别处咬过人：device.py 的 hand_state 卡把同一个数字读反
         了，于是 LLM 问"手张开了吗"得到的是相反的答案。
         """
-        names = list(getattr(message, "name", []) or [])
-        positions = list(getattr(message, "position", []) or [])
-        values = {}
-        for index, raw_name in enumerate(names):
-            if index >= len(positions):
-                break
-            try:
-                finger_id = int(raw_name)
-            except (TypeError, ValueError):
-                finger_id = index + 1
-            values[finger_id] = 1.0 - float(positions[index])
+        closure = _inspire_hand_state_to_closure(message)
+        if closure is None:
+            return
+        values = {index + 1: value for index, value in enumerate(closure)}
         with self._state_lock:
             self._hand_closure[side] = values
             self._hand_seen_ms[side] = int(time.time() * 1000)

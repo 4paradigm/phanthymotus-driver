@@ -12,17 +12,12 @@ from uuid import uuid4
 
 from common.control import ControlSink
 from device import (
+    HAND_MAX_VELOCITY,
     HandPlugin,
     _RELIABLE_QOS,
     _inspire_hand_command,
     _inspire_hand_state_to_closure,
 )
-
-# Real-robot measurement on Tianyi 2.0 (192.168.11.9):
-# - 2.0 /s (0.12/step at 15 Hz) clamped 106/110 commands (travel stuck ~0.24).
-# - 5.0 /s (0.30/step at 15 Hz) still clamped 234/336 commands and throttled 78 frames at 16 Hz.
-# - 9.0 /s yields 0.40/step at 20 Hz (with 10% margin), completing full stroke in 3 frames (~150-180 ms).
-IMITATE_MAX_VELOCITY = 9.0
 
 POSE_INPUT_CONTRACT = {
     "id": "motus.pose2d.timestamped/1",
@@ -51,13 +46,13 @@ class Settings:
     max_hz: float = 20.0
     ema_alpha: float = 0.90
     deadband: float = 0.025
-    max_step: float = 0.40
+    max_step: float = 0.09
     open_ref: float = 0.12
     fist_ref: float = 0.65
     thumb_bend_max: float = 0.95
     thumb_rotation_max: float = 0.75
-    # Measured on Tianyi 2.0 (192.168.11.9, release.261229.2c2819e):
-    # - obs_age_ms p99 = 184.2 ms, capture_to_command_ms p99 = 192.5 ms -> max_obs_age_ms = 300 (matches servo.py).
+    # Measured on Tianyi 2.0 (192.168.11.9):
+    # - obs_age_ms p99 = 184-203 ms, capture_to_command_ms p99 = 192-236 ms -> max_obs_age_ms = 300 (matches servo.py).
     # - watchdog_ms = 600 avoids false holds during brief hand misses at ~16 Hz.
     watchdog_ms: int = 600
     max_obs_age_ms: int = 300
@@ -67,9 +62,9 @@ class Settings:
 
     @property
     def step_limit(self):
-        # Reserve 10% below IMITATE_MAX_VELOCITY so integer-ms dt truncation in
+        # Reserve 10% below HAND_MAX_VELOCITY so integer-ms dt truncation in
         # ControlSink never causes spurious velocity rejections at max_hz.
-        return min(self.max_step, round(VELOCITY_MARGIN * IMITATE_MAX_VELOCITY / self.max_hz, 6))
+        return min(self.max_step, round(VELOCITY_MARGIN * HAND_MAX_VELOCITY / self.max_hz, 6))
 
     def __post_init__(self):
         if not all(_finite(v) for v in vars(self).values()):
@@ -90,9 +85,10 @@ class Settings:
             "units": {"angle": "normalized"},
             "limits": {"lower": [0.0] * 6,
                        "upper": [1.0] * 4 + [self.thumb_bend_max, self.thumb_rotation_max],
-                       "max_velocity": [IMITATE_MAX_VELOCITY] * 6,
+                       "max_velocity": [HAND_MAX_VELOCITY] * 6,
                        "max_delta_per_step": [self.step_limit] * 6},
-            "rate": {"max_hz": self.max_hz, "expected_hz": min(10, self.max_hz),
+            # Measured ~16 Hz pose stream on Tianyi 2.0 (head RGB RELIABLE depth=1).
+            "rate": {"max_hz": self.max_hz, "expected_hz": min(16.0, self.max_hz),
                      "watchdog_ms": self.watchdog_ms, "max_obs_age_ms": self.max_obs_age_ms},
             "force_torque": None,
         }
@@ -171,12 +167,18 @@ def hand_target(hand, cfg):
 class _Hand:
     """每侧独立准入，静止手的有效观测也喂看门狗，死区内不写硬件。"""
 
-    def __init__(self, publisher, cfg):
+    def __init__(self, publisher, cfg, clock=time.monotonic, wall_clock=time.time):
         self.publisher = publisher
         self.cfg = cfg
-        self.sink = ControlSink(cfg.descriptor(), self._apply, on_watchdog=self._hold,
-                                require_observation=True,
-                                future_tolerance_ms=int(cfg.future_tolerance_ms))
+        self._clock = clock
+        self._wall_clock = wall_clock
+        self.sink = ControlSink(
+            cfg.descriptor(), self._apply, on_watchdog=self._hold,
+            clock=lambda: int(self._clock() * 1000),
+            wall_clock=lambda: int(self._wall_clock() * 1000),
+            require_observation=True,
+            future_tolerance_ms=int(cfg.future_tolerance_ms),
+        )
         self.last = None
         self.ema = None
         self.commands = self.seq = 0
@@ -198,13 +200,13 @@ class _Hand:
         if closure is None:
             return False
         self.feedback = closure
-        self.feedback_seen = time.monotonic() if now is None else now
+        self.feedback_seen = self._clock() if now is None else now
         return True
 
     def measured_baseline(self, now=None):
         if self.feedback is None:
             return None
-        current = time.monotonic() if now is None else now
+        current = self._clock() if now is None else now
         if (current - self.feedback_seen) * 1000 > self.cfg.feedback_max_age_ms:
             return None
         return list(self.feedback)
@@ -226,7 +228,7 @@ class _Hand:
         self.publisher.publish(_inspire_hand_command([100 * x for x in values]))
         self.last = values
         self.commands += 1
-        self.last_command_ms = int(time.time() * 1000)
+        self.last_command_ms = int(self._wall_clock() * 1000)
 
     def submit(self, target, cmd_stamp_ms, obs_stamp_ms, now):
         if now - self.last_sample < 1 / self.cfg.max_hz - 1e-6:
@@ -263,7 +265,7 @@ class _Hand:
                 self.reason = ""
             else:
                 self.capture_to_command_ms.append(
-                    round(time.time() * 1000 - obs_stamp_ms, 2))
+                    round(self._wall_clock() * 1000 - obs_stamp_ms, 2))
                 self.reason = ""
             return "resumed after watchdog" if was_holding else ""
         self.reason = outcome.reason
@@ -271,10 +273,12 @@ class _Hand:
 
 
 class _Stream:
-    def __init__(self, topic, side, mirror, cfg):
+    def __init__(self, topic, side, mirror, cfg, clock=time.monotonic, wall_clock=time.time):
         self.topic, self.side, self.mirror, self.cfg = topic, side, mirror, cfg
+        self._clock = clock
+        self._wall_clock = wall_clock
         self.sides = tuple(OFFSETS) if side == "both" else (side,)
-        self.state = "armed"
+        self.state = "ready"
         self.sub = self.pub = None
         self.attached_core = False
         self.attached_tianyi = False
@@ -305,7 +309,7 @@ class _Stream:
         for side in self.sides:
             publisher = self.pub.create_publisher(
                 JointState, f"/inspire_hand/ctrl/{side}_hand", _RELIABLE_QOS)
-            self.hands[side] = _Hand(publisher, self.cfg)
+            self.hands[side] = _Hand(publisher, self.cfg, self._clock, self._wall_clock)
             self.pub.create_subscription(
                 JointState, f"/inspire_hand/state/{side}_hand",
                 lambda msg, s=side: on_state(s, msg), state_qos)
@@ -338,7 +342,7 @@ class _Stream:
     def ready(self):
         if self.input_error or self.stream_stamp is None:
             return False
-        age = (time.time() - self.stream_stamp) * 1000
+        age = (self._wall_clock() - self.stream_stamp) * 1000
         return -self.cfg.future_tolerance_ms <= age <= self.cfg.max_obs_age_ms
 
     def select(self, persons, now, frame_stamp, wall):
@@ -418,7 +422,7 @@ class _Stream:
         stamp = payload.get("image_stamp") if isinstance(payload, dict) else None
         if not _finite(stamp) or stamp <= 0:
             return self.reject("missing or invalid image_stamp")
-        wall = time.time()
+        wall = self._wall_clock()
         age = (wall - stamp) * 1000
         if age < -self.cfg.future_tolerance_ms:
             return self.reject("future image_stamp")
@@ -429,7 +433,7 @@ class _Stream:
         persons = payload.get("persons")
         if not isinstance(persons, list):
             return self.reject("missing persons")
-        now = time.monotonic()
+        now = self._clock()
         if not persons:
             self.stream_stamp, self.input_error = stamp, ""
             self.hand_error = "waiting for person"
@@ -486,7 +490,7 @@ class _Stream:
     def info(self):
         c2c = [v for h in self.hands.values() for v in h.capture_to_command_ms]
         return {
-            "state": self.state, "paused": self.state != "running", "armed": self.state == "armed",
+            "state": self.state, "paused": self.state != "running", "armed": self.state == "ready",
             "topic": self.topic, "topic_in": [{"topic": self.topic, "format": "sensor/pose2d"}],
             "input_ready": self.ready(), "input_error": self.input_error,
             "hand_error": self.hand_error,
@@ -508,13 +512,16 @@ class _Stream:
 class TianyiHandImitatePlugin:
     PREFIX = "hand_imitate"
 
-    def __init__(self, plugin_config, namespace, ros2, hand_plugin=None, servo_plugin=None):
+    def __init__(self, plugin_config, namespace, ros2, hand_plugin=None, servo_plugin=None,
+                 clock=time.monotonic, wall_clock=time.time):
         config = plugin_config or {}
         self._cfg = Settings(**{f.name: config[f.name] for f in fields(Settings) if f.name in config})
         self._default = self._binding(config, ("right", True))
         self._ros = ros2
         self._hand = hand_plugin
         self._servo = servo_plugin
+        self._clock = clock
+        self._wall_clock = wall_clock
         self._lock = threading.RLock()
         self._bindings = {}
         self._streams = {}
@@ -599,13 +606,33 @@ class TianyiHandImitatePlugin:
             raise ValueError("multiple streams require instance_id")
         return ""
 
+    def _response(self, iid, binding, stream):
+        return {
+            "instance_id": iid, "bound_side": binding[0], "mirror": binding[1],
+            "input_contract": deepcopy(POSE_INPUT_CONTRACT),
+            "control_interface": self._cfg.descriptor(), "settings": vars(self._cfg).copy(),
+            **(stream.info() if stream else {"state": "idle", "input_ready": False}),
+        }
+
+    def _open_stream(self, iid, stream):
+        try:
+            stream.open(
+                self._ros,
+                lambda msg: self._message(iid, stream, msg),
+                lambda: self._tick(iid, stream),
+                lambda side, msg: self._hand_state(iid, stream, side, msg),
+            )
+        except Exception as exc:
+            stream.close(self._ros)
+            raise ValueError(f"subscribe failed: {exc}") from exc
+
     def dispatch(self, action, args):
         args = args or {}
-        with self._lock:
-            iid = str(args.get("instance_id") or "")
-            if action in ("pause", "stop"):
-                # 中断钩子可能没有实例 ID，此时必须停止所有输出。
-                errors = []
+        iid = str(args.get("instance_id") or "")
+        if action in ("pause", "stop"):
+            # 中断钩子可能没有实例 ID，此时必须停止所有输出。
+            to_close = []
+            with self._lock:
                 for key, stream in list(self._streams.items()):
                     if iid and iid != key:
                         continue
@@ -616,15 +643,28 @@ class TianyiHandImitatePlugin:
                             hand.ema = None
                             hand.needs_rebase = True
                     else:
+                        stream.state = "idle"
                         del self._streams[key]
-                        try:
-                            stream.close(self._ros)
-                        except Exception as exc:
-                            errors.append(f"{key}: {exc}")
-                if errors:
-                    return {"state": "error", "error": ", ".join(errors)}
-                return {"state": "paused" if action == "pause" else "idle"}
-            try:
+                        to_close.append((key, stream))
+            if action == "pause":
+                return {"state": "paused"}
+            # Release self._lock before remove_node/destroy_node (matching servo._stop)
+            # so any executor callback blocked on self._lock wakes up, sees the stream
+            # is gone, and exits without touching a destroyed node.
+            errors = []
+            for key, stream in to_close:
+                try:
+                    stream.close(self._ros)
+                except Exception as exc:
+                    errors.append(f"{key}: {exc}")
+            if errors:
+                return {"state": "error", "error": ", ".join(errors)}
+            return {"state": "idle"}
+
+        try:
+            old_stream = None
+            new_stream = None
+            with self._lock:
                 iid = self._resolve(iid)
                 stream = self._streams.get(iid)
                 binding = self._bindings.get(iid, self._default)
@@ -633,31 +673,25 @@ class TianyiHandImitatePlugin:
                     if stream and binding != (stream.side, stream.mirror):
                         if stream.state == "running":
                             raise ValueError("stop before rebinding")
-                        # Idle/armed/paused stream can rebind safely by recreating
+                        # Ready/paused stream can rebind safely by recreating
                         # its domain-0 publishers/subscriptions while staying disarmed.
                         new_sides = set(OFFSETS) if binding[0] == "both" else {binding[0]}
                         if any(new_sides.intersection(s.sides)
                                for k, s in self._streams.items() if k != iid):
                             raise ValueError("hand already bound to a live stream")
                         topic = stream.topic
-                        stream.close(self._ros)
-                        del self._streams[iid]
-                        rebound = _Stream(topic, *binding, self._cfg)
-                        try:
-                            rebound.open(self._ros, lambda msg: self._message(iid, rebound, msg),
-                                         lambda: self._tick(iid, rebound),
-                                         lambda side, msg: self._hand_state(iid, rebound, side, msg))
-                        except Exception as exc:
-                            rebound.close(self._ros)
-                            raise ValueError(f"subscribe failed: {exc}") from exc
-                        self._streams[iid] = stream = rebound
-                    if action == "config":
+                        stream.state = "idle"
+                        old_stream = self._streams.pop(iid)
+                        new_stream = _Stream(topic, *binding, self._cfg, self._clock, self._wall_clock)
+                    elif action == "config":
                         self._bindings[iid] = binding
                         return {"state": "configured", "instance_id": iid,
                                 "bound_side": binding[0], "mirror": binding[1]}
-                    if stream and stream.state == "running":
-                        raise ValueError("already running")
-                    if not stream:
+                    elif stream:
+                        if stream.state == "running":
+                            raise ValueError("already running")
+                        return self._response(iid, binding, stream)
+                    else:
                         topic = args.get("input_topic")
                         if not topic:
                             topics = args.get("input_topics")
@@ -667,18 +701,10 @@ class TianyiHandImitatePlugin:
                                 topic = topics[0] if topics else ""
                         if not isinstance(topic, str) or not topic.strip():
                             raise ValueError("input_topic is required; wire a sensor/pose2d source")
-                        stream = _Stream(topic.strip(), *binding, self._cfg)
-                        if any(set(stream.sides).intersection(s.sides) for s in self._streams.values()):
+                        candidate = _Stream(topic.strip(), *binding, self._cfg, self._clock, self._wall_clock)
+                        if any(set(candidate.sides).intersection(s.sides) for s in self._streams.values()):
                             raise ValueError("hand already bound to a live stream")
-                        try:
-                            stream.open(self._ros, lambda msg: self._message(iid, stream, msg),
-                                        lambda: self._tick(iid, stream),
-                                        lambda side, msg: self._hand_state(iid, stream, side, msg))
-                        except Exception as exc:
-                            stream.close(self._ros)
-                            raise ValueError(f"subscribe failed: {exc}") from exc
-                        self._streams[iid] = stream
-                        self._bindings[iid] = binding
+                        new_stream = candidate
                 elif action in ("execute", "resume"):
                     if not stream:
                         raise ValueError("start first")
@@ -695,7 +721,7 @@ class TianyiHandImitatePlugin:
                         raise ValueError("hand motion in flight")
                     if self._servo is not None and self._servo.is_streaming():
                         raise ValueError("servo stream is active")
-                    now_mono = time.monotonic()
+                    now_mono = self._clock()
                     baselines = {}
                     for side, hand in stream.hands.items():
                         measured = hand.measured_baseline(now_mono)
@@ -708,16 +734,33 @@ class TianyiHandImitatePlugin:
                     # to the first operator who appears if confirming before walking in).
                     stream.confirmed_person_id = stream.person_id if not stream.hand_error else None
                     stream.state = "running"
-                elif action != "info":
+                    return self._response(iid, binding, stream)
+                elif action == "info":
+                    return self._response(iid, binding, stream)
+                else:
                     return None
-                return {
-                    "instance_id": iid, "bound_side": binding[0], "mirror": binding[1],
-                    "input_contract": deepcopy(POSE_INPUT_CONTRACT),
-                    "control_interface": self._cfg.descriptor(), "settings": vars(self._cfg).copy(),
-                    **(stream.info() if stream else {"state": "idle", "input_ready": False}),
-                }
-            except ValueError as exc:
-                return {"state": "error", "error": str(exc)}
+
+            # Perform ROS node teardown/creation outside self._lock.
+            if old_stream is not None:
+                old_stream.close(self._ros)
+            self._open_stream(iid, new_stream)
+            conflict = None
+            with self._lock:
+                if iid in self._streams or any(
+                    set(new_stream.sides).intersection(s.sides) for s in self._streams.values()
+                ):
+                    conflict = "hand already bound to a live stream"
+                else:
+                    self._streams[iid] = new_stream
+                    self._bindings[iid] = binding
+                    if action == "config":
+                        return {"state": "configured", "instance_id": iid,
+                                "bound_side": binding[0], "mirror": binding[1]}
+                    return self._response(iid, binding, new_stream)
+            new_stream.close(self._ros)
+            raise ValueError(conflict)
+        except ValueError as exc:
+            return {"state": "error", "error": str(exc)}
 
     def accept(self, payload, instance_id=None):
         with self._lock:

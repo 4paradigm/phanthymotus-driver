@@ -1004,16 +1004,20 @@ Inspire hands (`/inspire_hand/ctrl/{left,right}_hand`, domain 0) through
   `confirmed_person_id` (the currently visible operator, or the first operator to
   enter if confirmed before stepping into frame). Bystanders cannot take over
   control; call `pause` then `resume(confirm_motion=True)` to switch operators.
-- **Arbitration & lifecycle**: `start` subscribes only; `stop` is canvas-only
-  (omitted from `x-action-params`); `pause` is the model halt and interrupt hook
-  target. Explicit `hand` calls (gestures, `set_fingers_raw`, `reset`) and `servo`
+- **Arbitration & lifecycle**: `start` subscribes only and returns
+  `{"state": "ready", "armed": true}`; `stop` is canvas-only (omitted from
+  `x-action-params`); `pause` is the model halt and interrupt hook target.
+  Explicit `hand` calls (gestures, `set_fingers_raw`, `reset`) and `servo`
   `start`/`resume` preempt active `hand_imitate` streams, and `hand_imitate`
   refuses `execute`/`resume` while `hand` motion is in flight or `servo` is
   streaming.
-- **Measured thresholds (`192.168.11.9`)**: with head RGB on `RELIABLE depth=1`,
-  `array('B')` JPEG buffer, and dedicated `executor_rgb`, `capture_to_command_ms`
-  measured ~126 ms typical / 192.5 ms p99 at ~16 Hz (`max_obs_age_ms: 300`,
-  `watchdog_ms: 600`, `max_hz: 20`, `max_step: 0.40` with 10% margin below
-  `9.0 /s`, `ema_alpha: 0.90`, `deadband: 0.025`). Inspect `info.capture_to_command_ms`,
-  `info.counters`, `info.control_stream`, and `info.rejects` on commissioning.
+- **Shared speed ceiling & measured thresholds (`192.168.11.9`)**: enforces the
+  same `HAND_MAX_VELOCITY = 2.0` (normalised closure / s) declared in
+  `device.py` and shared with `servo.py` (`max_step: 0.09` at `max_hz: 20` with
+  a 10% margin against integer-ms `dt` truncation). With head RGB on
+  `RELIABLE depth=1`, `array('B')` JPEG buffer, and dedicated `executor_rgb`,
+  `capture_to_command_ms` measured ~126 ms typical / 192–236 ms p99 at ~16 Hz
+  (`max_obs_age_ms: 300`, `watchdog_ms: 600`, `ema_alpha: 0.90`,
+  `deadband: 0.025`). Inspect `info.capture_to_command_ms`, `info.counters`,
+  `info.control_stream`, and `info.rejects` on commissioning.
 
