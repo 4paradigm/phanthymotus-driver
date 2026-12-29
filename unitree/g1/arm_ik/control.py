@@ -66,6 +66,7 @@ class Job:
     cancel: threading.Event = field(default_factory=threading.Event)
     replied: threading.Event = field(default_factory=threading.Event)
     sent: int = 0
+    local_only_frames: int = 0
 
 
 class LocalMotion:
@@ -101,7 +102,7 @@ class LocalMotion:
                     and 0 <= time.time_ns() // 1_000_000 - stamp <= 250):
                 self.skeleton = (stamp, angles)
 
-    def _read(self, sample=None):
+    def _read(self, sample=None, *, playback=False):
         card = self.card
         if sample is None:
             sample = card.low_state.snapshot()
@@ -109,12 +110,20 @@ class LocalMotion:
         obs = {name: float(sample.message.motor_state[i].q) for i, name in enumerate(NAMES[:15])}
         if not all(map(math.isfinite, obs.values())):
             raise ValueError("invalid body feedback")
+        local_only = False
         if card.local and card.topic and not card.paused:
-            if self.skeleton is None or not 0 <= time.time_ns() // 1_000_000 - self.skeleton[0] <= 250:
+            # The wired 10 Hz topic is a best-effort copy of this same
+            # LowState. Require it for planning. Once accepted, a late copy
+            # must not veto fresh native feedback or be used as a target.
+            if self.skeleton is None:
                 raise ValueError("stale joints input")
-            if np.max(abs(self.skeleton[1] - q)) > .1:
+            age_ms = time.time_ns() // 1_000_000 - self.skeleton[0]
+            if age_ms < 0 or (age_ms > 250 and not playback):
+                raise ValueError("stale joints input")
+            local_only = age_ms > 250
+            if not local_only and np.max(abs(self.skeleton[1] - q)) > .1:
                 raise ValueError("joints and low state disagree")
-        return q, obs
+        return q, obs, local_only
 
     def _ready(self):
         card = self.card
@@ -129,7 +138,7 @@ class LocalMotion:
         try:
             with card.lock:
                 if action == "get_pose":
-                    q, obs = self._read()
+                    q, obs, _ = self._read()
                     tips = self.planner.pose(q, obs)
                     wrists = self.planner.pose(q, obs, wrists=True)
                     return dict(ok=True, standalone=card.local, dry_run=card.dry,
@@ -144,7 +153,7 @@ class LocalMotion:
                 if self.job:
                     raise ValueError("arms busy, wait for completion")
                 spec = request(action, args)
-                q, obs = self._read()
+                q, obs, _ = self._read()
                 if card.topic:
                     q = self.skeleton[1].copy()
                 baseline = q if card.dry else np.asarray(card.last)
@@ -155,7 +164,7 @@ class LocalMotion:
             plan = self.planner.plan(q, baseline, obs, spec, job.cancel)
             with card.lock:
                 self._ready()
-                actual, _ = self._read()
+                actual, _, _ = self._read()
                 if job.cancel.is_set() or np.max(abs(q - actual)) > .01:
                     raise ValueError("planning interrupted or starting pose changed")
                 result = dict(ok=True, dry_run=card.dry, laps=plan.laps, frames=len(plan.samples),
@@ -209,13 +218,25 @@ class LocalMotion:
                     now = time.monotonic()
                     if now - due > .1:
                         raise RuntimeError("arm playback deadline missed")
-                    actual, obs = self._read()
-                    if i >= plan.approach and not dry and self.planner.clearance(actual, obs) < MARGIN:
+                    actual, obs, local_only = self._read(playback=True)
+                # FK / collision evaluation can take most of a tick on Jetson.
+                # Keep ROS callbacks and cancellation responsive during it.
+                gap = self.planner.clearance(actual, obs) if i >= plan.approach and not dry else None
+                with card.lock:
+                    if job.cancel.is_set() or card.interrupt.is_set():
+                        break
+                    self._ready()
+                    if gap is not None and gap < MARGIN:
                         raise RuntimeError("measured self_collision margin")
+                    if time.monotonic() - due > .1:
+                        raise RuntimeError("arm playback deadline missed")
                     if not dry and np.any(abs(sample - card.last) > self.planner.step):
                         raise RuntimeError("unexpected joint discontinuity")
+                    # _apply_step obtains another checked LowState immediately
+                    # before writing, including FSM, model and tracking guards.
                     card._apply_step(tuple(map(float, sample)))
                     job.sent += 1
+                    job.local_only_frames += int(local_only)
                     due = max(due + interval, now + .95 * interval)
             else:
                 # A sent frame is not evidence of physical arrival. Require
@@ -232,7 +253,7 @@ class LocalMotion:
                             feedback = card.low_state.snapshot()
                             if feedback is None:
                                 raise RuntimeError("stale arm feedback")
-                            actual, obs = self._read(feedback)
+                            actual, obs, _ = self._read(feedback, playback=True)
                             if self.planner.clearance(actual, obs) < MARGIN:
                                 raise RuntimeError("measured self_collision margin")
                             final_error = float(np.max(abs(plan.samples[-1] - actual)))
@@ -249,7 +270,7 @@ class LocalMotion:
                     card.interrupt.set()
         finally:
             result = dict(sent_frames=job.sent, planned_frames=len(plan.samples), dry_run=dry,
-                          final_error_rad=final_error, error=error)
+                          local_only_frames=job.local_only_frames, final_error_rad=final_error, error=error)
             with card.lock:
                 if self.job is job:
                     self.job = None

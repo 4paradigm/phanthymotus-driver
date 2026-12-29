@@ -263,6 +263,83 @@ def live(monkeypatch):
     assert sdk.weight == 0
 
 
+@pytest.mark.parametrize("lost_at,total", [(360, 807), (76, 555), (113, 1374)])
+def test_delayed_ros_copy_does_not_abort_native_playback(live, monkeypatch, lost_at, total):
+    card, writes, notify, done = live
+    card.dispatch("stop", {})
+    assert card.dispatch("start", {"input_topic": card.joints_topic})["owns_arms"]
+    writes.clear()
+    # Recreate the three observed interruption points. Use a stationary
+    # target so the test isolates feedback routing from trajectory geometry.
+    now = lambda: time.time_ns() // 1_000_000
+    card.motion.skeleton = (now(), READY.copy())
+    plan = Plan(np.tile(READY, (total, 1)), 0, 1, .03)
+    card.motion.planner.plan = Mock(return_value=plan)
+    card.motion.planner.clearance = lambda q, obs: .03
+
+    def advance(_delay):
+        # Recover after a brief delay in one run. Keep the copy stale
+        # through the arrival check in the other two.
+        late = len(writes) >= lost_at and (lost_at != 76 or len(writes) < 88)
+        card.motion.skeleton = (now() - (600 if late else 0), READY.copy())
+
+    monkeypatch.setattr(control, "sleep", advance)
+    result = card.dispatch("follow_path", dict(points_cm=PATH))
+    card.motion.response_sent(result["action_id"])
+    assert done.wait(5)
+    _, status, payload = notify.call_args.args
+    assert status == "completed" and len(writes) == total
+    assert payload["local_only_frames"] == (12 if lost_at == 76 else total - lost_at)
+    assert not card.paused
+    if lost_at != 76:
+        # A new wired request still requires a fresh ROS observation.
+        assert "stale joints" in card.dispatch("follow_path", dict(points_cm=PATH))["error"]
+
+
+@pytest.mark.parametrize("fault", ["lowstate", "disagreement"])
+def test_native_freshness_and_live_disagreement_still_pause(live, fault):
+    card, writes, notify, done = live
+    card.dispatch("stop", {})
+    card.dispatch("start", {"input_topic": card.joints_topic})
+    writes.clear()
+    now = time.time_ns() // 1_000_000
+    card.motion.skeleton = (now, READY.copy())
+    card.motion.planner.plan = Mock(return_value=Plan(np.tile(READY, (5, 1)), 0, 1, .03))
+    result = card.dispatch("follow_path", dict(points_cm=PATH))
+    original = card.low_state.snapshot.side_effect
+    if fault == "lowstate":
+        card.motion.skeleton = (now - 500, READY.copy())
+        stale = original()
+        stale.sampled_ns -= 300_000_000
+        card.low_state.snapshot.side_effect = lambda: stale
+    else:
+        card.motion.skeleton = (now, READY + .15)
+    card.motion.response_sent(result["action_id"])
+    assert done.wait(2)
+    assert card.paused and not writes and notify.call_args.args[1] == "error"
+    assert ("stale arm feedback" if fault == "lowstate" else "disagree") in card.error
+    card.low_state.snapshot.side_effect = original
+
+
+def test_pause_while_evaluating_collision_blocks_next_write(live):
+    card, writes, notify, done = live
+    entered, release = threading.Event(), threading.Event()
+
+    def delayed(q, obs):
+        entered.set()
+        assert release.wait(2)
+        return .03
+
+    card.motion.planner.plan = Mock(return_value=Plan(np.tile(READY, (5, 1)), 0, 1, .03))
+    card.motion.planner.clearance = delayed
+    result = card.dispatch("follow_path", dict(points_cm=PATH))
+    card.motion.response_sent(result["action_id"])
+    assert entered.wait(2)
+    assert card.dispatch("pause", {})["state"] == "paused"
+    release.set()
+    assert done.wait(2) and notify.call_args.args[1] == "cancelled" and not writes
+
+
 def test_playback_waits_for_reply_and_reports_real_feedback(live):
     card, writes, notify, done = live
     args = dict(points_cm=PATH)

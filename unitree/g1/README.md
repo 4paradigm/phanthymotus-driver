@@ -37,10 +37,12 @@
 | 输入 | 处理方式 |
 |---|---|
 | 无数据输入 | 读取本机 LowState，独立规划 |
-| 本机 `/<namespace>/state/joints` | 使用具名关节反馈规划，检查时间戳并与 LowState 交叉校验 |
+| 本机 `/<namespace>/state/joints` | 使用具名关节反馈规划。执行时直接使用本机 LowState，收到新鲜的 joints 时继续交叉校验 |
 | 一个外部 `control/joint` | 保持原有流式执行，拒绝独立动作。支持 G1_23 和 G1_29 |
 
 一个项目只选一行。直接控制时不再接外部 IK 输出。启动前核对下文的真机使能和现场条件。默认真机模式会在 **项目启动时** 接管双臂。仅验证规划可在启动前把齿轮中的「真机运动使能」保存为 No。动作的 `preview=true` 只禁止本次轨迹下发，不改变项目接管状态。
+
+接入本机 `joints` 时，规划前和受理前都要求这份 10 Hz 反馈在 250 ms 内。执行时若 ROS 副本迟到，驱动仍逐帧检查原始 LowState 的 200 ms 时效、电机模式、角度和真机 FSM。仅使用原始反馈的帧数记在 `last_result.local_only_frames`。原始反馈过期或两路有效角度相差超过 0.1 rad 会暂停，动作结束也必须用新的原始反馈确认到位。此规则仅适用于本机独立规划，外部关节流的看门狗保持不变。
 
 1. 启动后在卡片选 `get_pose`。独立真机模式应看到 `standalone=true`、`dry_run=false`、`owns_arms=true`、`paused=false`。返回的 `position_m` 为固定假手的 URDF 质心，`wrist_position_m` 为原有手腕坐标，均使用躯干坐标系和米。图形依据假手质心规划，不控制手指和朝向。
 2. 在 `remote_message` 发送「让机器人左臂画圆，右臂画方，两者同时连续画三圈」。智能体应只调用一次 `draw`，自动同步抬臂准备，再连续执行。可选 `circle`、`square`、`triangle`、`heart`、`figure8`，默认左圆右方，大小 8 cm（2–10），共 3 圈（1–5）。单臂移动请使用 `follow_path`，未移动的一侧保持零偏移。
