@@ -4,6 +4,7 @@ import ipaddress
 import os
 import ssl
 import threading
+from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -57,6 +58,30 @@ def device_config(config):
         return None
     return _audio_options(audio.get("hikvision"), "audio", "exclusive", "host",
                           "tls_server_name", "speaker_volume")
+
+
+def device_host(cfg):
+    host = cfg.get("host")
+    try:
+        return str(ipaddress.IPv4Address(host if isinstance(host, str) else ""))
+    except ValueError:
+        raise AudioConfigError("M20_AUDIO_HOST must be a valid device IPv4 address") from None
+
+
+def tls_settings(cfg):
+    """Require a per-device TLS name and a mounted trust certificate."""
+    device_host(cfg)
+    name = cfg.get("tls_server_name")
+    if (not isinstance(name, str) or not name or len(name) > 253
+            or any(c in name for c in "/\\:@?#\r\n")):
+        raise AudioConfigError("invalid TLS server name")
+    ca_file = cfg.get("tls_ca_file")
+    if not isinstance(ca_file, str) or not ca_file:
+        raise AudioConfigError("custom TLS identity requires mounted trust certificate")
+    ca = PurePosixPath(ca_file)
+    if not ca.is_absolute() or ca.parent != PurePosixPath("/run/secrets/hikvision"):
+        raise AudioConfigError("mount TLS trust certificate under /run/secrets/hikvision")
+    return name, str(ca_file)
 
 
 def _callback_error():
@@ -144,6 +169,8 @@ class AudioActions:
                 self._start_cancel.clear()
             else:
                 self._start_cancel.set()
+                if "start" not in self._pending:
+                    self.audio.request_cleanup_retry()
             cancel = self._start_cancel
             self._pending.add(action)
 

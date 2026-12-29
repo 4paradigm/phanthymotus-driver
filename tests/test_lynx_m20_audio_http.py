@@ -207,7 +207,8 @@ class StreamingTests(unittest.TestCase):
                     self.assertEqual(ORIGINAL, state.config)
                     self.assertIsNone(transport.control)
 
-    def test_bundle_shutdown_after_profile_put_skips_channel_open_and_restores(self):
+    @contextmanager
+    def _audio_bundle(self):
         from unittest.mock import Mock, patch
         from common.vendor_runtime import DriverBundle
         from deep_robotics.lynx_m20 import device
@@ -221,6 +222,54 @@ class StreamingTests(unittest.TestCase):
             bundle = DriverBundle(plugins)
             for card in plugins:
                 card.audio = audio
+            yield state, audio, bundle
+
+    def test_overlapping_stops_share_one_retry_after_open_rollback_fails(self):
+        from unittest.mock import patch
+
+        with self._audio_bundle() as (state, audio, bundle):
+            plugins = bundle.plugins
+            card = plugins[0]
+            opened, release = threading.Event(), threading.Event()
+            request = audio.transport._xml
+
+            writes = []
+
+            def lose_replies(method, path, data=None):
+                if method == "PUT" and path == CHANNEL and state.closes:
+                    writes.append(data)
+                response = request(method, path, data)
+                if path.endswith("/open"):
+                    opened.set()
+                    release.wait(2)
+                if path.endswith("/close") or (state.closes and method == "GET"):
+                    raise TimeoutError
+                return response
+
+            with patch.object(audio.transport, "_xml", lose_replies):
+                start = threading.Thread(target=card.dispatch, args=("start", {}))
+                stop = threading.Thread(target=card.dispatch, args=("stop", {}))
+                start.start()
+                self.assertTrue(opened.wait(2))
+                stop.start()
+                self.assertTrue(card._start_cancel.wait(2))
+                release.set()
+                bundle.stop_all()
+                start.join(2)
+                stop.join(2)
+                self.assertFalse(start.is_alive() or stop.is_alive())
+                self.assertEqual(["close", "restore"], card.dispatch("info", {})["cleanup_failures"])
+                self.assertEqual((1, 2), (state.opens, state.closes))
+                self.assertEqual([ORIGINAL], writes)
+            self.assertFalse(card.dispatch("stop", {})["session_open"])
+            self.assertIsNone(audio.transport.original)
+            self.assertEqual(ORIGINAL, state.config)
+
+    def test_bundle_shutdown_after_profile_put_skips_channel_open_and_restores(self):
+        from unittest.mock import patch
+
+        with self._audio_bundle() as (state, audio, bundle):
+            plugins = bundle.plugins
             request = audio.transport._xml
             for card in plugins:
                 applied = threading.Event()

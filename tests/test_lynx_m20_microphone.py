@@ -116,6 +116,15 @@ class Tests(unittest.TestCase):
             self.assertEqual(0, card.capture_chunks)
             card.audio.transport.close.assert_called_once()
 
+    def test_stop_timeout_detaches_partial_buffer_still_owned_by_worker(self):
+        card = self.card()
+        pending = card._partial
+        pending.extend(bytes(640))
+        with patch.object(card.audio, "stop", return_value={"state": "error", "last_error": "worker_stop_timeout"}):
+            self.assertEqual("error", card.stop()["state"])
+        self.assertEqual(640, len(pending))
+        self.assertFalse(card._partial)
+
     def test_stream_failure_invalidates_publisher_and_partial_chunk(self):
         card = self.card()
         failed = threading.Event()
@@ -202,6 +211,8 @@ class AudioFlowTests(unittest.TestCase):
                 emit(bytes(640))
                 self.state = "running"
                 return self.info()
+            def request_cleanup_retry(self):
+                pass
             def stop(self):
                 self.state = "idle"
                 return self.info()

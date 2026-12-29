@@ -144,8 +144,11 @@ class HikvisionMicrophonePlugin(AudioActions):
                 confirmed = self._set_publishing(False)
             finally:
                 result = self.audio.stop()
-            self.partial_frames_dropped += len(self._partial) // FRAME_BYTES
-            self._partial.clear()
+            # A timed-out worker can still hold its accumulator. Detach it
+            # without clearing a live buffer or counting an unconfirmed drop.
+            if result.get("last_error") != "worker_stop_timeout":
+                self.partial_frames_dropped += len(self._partial) // FRAME_BYTES
+            self._partial = bytearray()
             if not confirmed:
                 return {**self._info(), "state": "error"}
             if self.error == "core_publication_unconfirmed":

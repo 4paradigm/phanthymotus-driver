@@ -10,6 +10,9 @@ from pathlib import Path
 from queue import Empty, Full
 from types import SimpleNamespace
 
+# Estimate: five 40 ms capture chunks. Verify queue age on the deployed Core.
+AUDIO_IPC_MAX_AGE_MS = 200
+
 
 def enqueue_sample(pending, sample, *, latest_only):
     """Keep newest continuous samples; never evict an accepted ordered event."""
@@ -216,10 +219,9 @@ def _publish_core(profile, domain, lanes, stop, ready):
                         token, queued_at, encoded = data
                         with generation.publishing:
                             age_ms = round((time.monotonic() - queued_at) * 1000)
-                            # Drop capture older than five 40 ms ASR packets.
                             if generation.epoch.value != token:
                                 continue
-                            if age_ms > 200:
+                            if age_ms > AUDIO_IPC_MAX_AGE_MS:
                                 generation.expired.value += 1
                                 continue
                             generation.max_wait_ms.value = max(generation.max_wait_ms.value, age_ms)
