@@ -360,10 +360,67 @@ pose `yaw=-0.01 deg, pitch=-0.01 deg`). Verified physical polarities:
      throttled resume log lines (`explicit resume`, `watchdog hold`), and zero
      tracebacks or errors.
 
+### Live ActuCore Navi integration & 20 Hz admission verification (2026-12-29, commit `6d5dfccd`)
+- **Companion `#476` stack on `t-desktop` (`10.100.129.74`)**:
+  `core:release.261215.8f53806`,
+  `actucore:release.261215.8f53806-jetson-jp6.1`,
+  `perception:release.261208.7bab39b-jetson-jp6.1`.
+- **Root cause found before fix (`release.261228.8248cf8`, `max_hz=10.0`)**:
+  A 6 s read-only capture during live `navi` `rotate_to(target='person',
+  actuator='head')` (with `head_servo` `dry_run=True`) showed a healthy
+  `10.00 Hz` `navi` stream (`60/60` nonzero `-0.300 rad/s`,
+  `dt=71.1–128.6 ms`, `ttl_ms=200`, `obs_age=4–312 ms`, `0` gaps >200 ms),
+  yet `head_servo` fired **`9` false `command expiry` holds in 6 s**
+  (`198` total holds, `457` clamped frames, continuous `nonzero control resumed
+  after command expiry` lines in `docker logs`) because the 10 Hz admission gate
+  ratcheted behind jittered 10 Hz arrivals.
+- **After fix (`release.261229.177f4cb`,
+  `sha256:ab1b025e2a982d03dae3dffb42d2f1ab59bc9ab3b2e528fe8ebed94d46579c54`,
+  commit `6d5dfccd`, `max_hz=20.0`, `expected_hz=10.0`,
+  `max_delta_per_step=accel/20.0=0.05 rad/s`)**:
+  - **Live ActuCore `navi` pairing (`dry_run=False`)**: `navi`
+    `rotate_to(target='person', actuator='head')` drove `head_servo` live and
+    settled on target (`target_deg=[15.79, 8.84]`, `distance=1.31 m`,
+    `bearing=0.055`, `pitch=0.015`, `"已对准目标，保持跟随"`). Over the 6 s
+    capture: `applied_delta=65` (`751` total applied), **`holds_delta=0`**,
+    **`rejected_delta=0`**, `dt=80.8–119.2 ms`, `obs_age=0–19 ms`, and **zero
+    `command expiry` lines** in `docker logs` (only the single `explicit resume`
+    log line after handover).
+  - **Built PR-image 8-case regression (`release.261229.177f4cb`)**: start
+    pose `yaw=+0.00 deg, pitch=-0.00 deg` — **8 / 8 PASSED**:
+    1. `Case1_SchemaAndIdle`: `max_hz=20.0, expected_hz=10.0,
+       watchdog_ms=300, max_obs_age_ms=500`, `dry_run=False,
+       stop_confirmed=True`.
+    2. `Case2_LifecycleAndConfigGuard`: `subs=2`, `config` refused while armed
+       (`pause/stop and confirm hold before configuration`), `pause` confirmed,
+       `dry_run` toggled `True -> False`, `resume` confirmed.
+    3. `Case3_RejectAndYawLeftZeroHold`: `rejected_delta=2, applied_delta_pre=0`
+       (stale `663.86 ms > 500 ms`), `mid_state=running`, `yaw +0.00 -> +6.66
+       deg` (peak `+7.29 deg`), `pitch_drift=+0.00 deg`,
+       `hold_tail_span=0.00 deg`, `stop_confirmed=True`.
+    4. `Case4_YawRightWatchdogHold`: `holds 18 -> 21`, `yaw +6.66 -> -0.61 deg`,
+       `pitch_drift=-0.00 deg`, `post_wd_tail_span=0.02 deg`, `state=ready,
+       stop_confirmed=True`.
+    5. `Case5_PitchDownZeroHold`: `pitch -0.00 -> +4.58 deg`,
+       `yaw_drift=+0.00 deg`, `hold_tail_span=0.09 deg`, `stop_confirmed=True`.
+    6. `Case6_HandoverToHeadHome`: `head_servo` auto-paused (`reserved=False,
+       stop_confirmed=True`), homed `(-0.03, +0.01) deg`.
+    7. `Case7_HandoverHeadGesture`: `nod` auto-paused `head_servo`, mid-gesture
+       `resume` refused (`explicit head motion is still active; call stop
+       first`), post-gesture `resume` (`ready`) + `stop` (`idle,
+       stop_confirmed=True`).
+    8. `Case8_SiblingRegression`: `head=ready, head_gesture=ready,
+       base_servo={state: idle, stop_confirmed: True}`, final pose
+       `(+0.00, -0.02) deg`.
+
 ### Configuration & remaining scope
 - Shipped `config.yaml` enables `head_servo` in live mode (`enabled: true`,
   `dry_run: false`) capped at the hardware-validated `0.30 rad/s` ceiling on
   both axes.
+- `max_hz = 20.0 Hz` (`expected_hz = 10.0 Hz`,
+  `max_delta_per_step = angular_acceleration_rad_s2 / 20.0`) matches
+  `base_servo` and the 20 Hz output republish loop, preventing jittered 10 Hz
+  Navi arrivals from ratcheting into false `command expiry` holds.
 - `MAX_OBS_AGE_MS = 500 ms` is shared with `base_servo` and matches ActuCore
   Navi's `500 ms` observation gate (`actucore/config.yaml`), because
   `adopt_head_limits` (`4paradigm/phanthymotus#476`) only adopts velocity
@@ -371,6 +428,10 @@ pose `yaw=-0.01 deg, pitch=-0.01 deg`). Verified physical polarities:
 - `head_servo_publish(..., moving=False)` checks that
   `head_forward_position_controller` is fresh and `active` before reporting
   `stop_confirmed=True`.
-- End-to-end live ActuCore Navi port-2 pairing (replacing the domain-42
-  acceptance publisher) remains gated on upgrading the host's
-  `actucore`/`agent-core` stack past `4paradigm/phanthymotus#476`.
+- **Out-of-scope follow-up (`camera.py`)**: During `navi` `navigate_to`,
+  Panther's existing `camera.py` does not yet declare
+  `origin: "ground_projected"` on `body_mount`, so `navi` falls back to 2D
+  camera mode (`cam_yaw_rad=null`) and holds the head during `navigate_to` (and
+  may treat floor depth seen after an off-axis `rotate_to` as an obstacle).
+  Updating `camera.py` extrinsics requires separate ground-plane measurement and
+  is deliberately kept out of this `head_servo` PR.
