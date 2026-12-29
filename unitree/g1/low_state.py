@@ -36,6 +36,11 @@ class LowStateSource:
             from cyclonedds.internal import InvalidSample
             from sdk_adapter import FeedbackSubscriber
             from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_
+            # Run schema checks before DDS can deliver a real measurement.
+            # Older SDKs have only their normal generated decoder.
+            prepare = getattr(LowState_, 'prepare_decoder', None)
+            if callable(prepare):
+                prepare()
             sub = FeedbackSubscriber('rt/lowstate', LowState_)
             with self._lock:
                 self._active = True
@@ -60,6 +65,11 @@ class LowStateSource:
     def _read(self, sub, invalid_sample):
         # Decode LowState outside the shared DDS callback thread used by RPC replies.
         try:
+            # Keep a single wait set on this thread across consecutive frames.
+            # Older subscribers expose only the bounded Read operation.
+            stream = getattr(sub, 'consume_stream', None)
+            if callable(stream) and stream(self._on_state, self._closed):
+                return
             while not self._closed.is_set():
                 msg = sub.Read(timeout=.1)
                 if msg is None:

@@ -26,6 +26,9 @@ import threading
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import numpy  # noqa: F401  Load device.py's compiled dependency before patching sys.modules.
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER_ROOT = ROOT.parents[1]
@@ -123,6 +126,8 @@ def install_stubs():
                         "cyclonedds.idl.annotations": ann, "cyclonedds.idl.types": tps})
 
 
+# Limit the ROS, DDS and SDK stubs to this import. Other tests use real ROS.
+@patch.dict(sys.modules)
 def load_device(path, mod_name):
     install_stubs()
     spec = importlib.util.spec_from_file_location(mod_name, path)

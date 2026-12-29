@@ -86,7 +86,23 @@ class G1DeviceBundle:
                  network_iface: str = "eth0"):
         self._plugins: list = []
         self._smart_motion = smart_motion
+        self._isolated_spatial = None
+        from threading import Lock
+        self._navigation_handoff = Lock()
+        self._navigation_pending = False
+        self._navigation_pausing = False
+        self._base_dispatches = 0
         plugins_cfg = cfg.get("plugins", {})
+        loco_cfg = plugins_cfg.get("loco", {})
+        loco_enabled = loco_cfg.get("enabled", False) if isinstance(loco_cfg, dict) else None
+        if type(loco_enabled) is not bool:
+            # Block the entire chassis family on a malformed parent. Do not
+            # mutate the mount or suppress explicitly conflicting valid flags.
+            print("[bundle] loco.enabled 必须是布尔值，已停用底盘、转腰和导航卡", flush=True)
+            loco_enabled = False
+            blocked = ("loco", "loco_servo", "loco_relative_move", "waist",
+                       "smart_motion", "controlled_spatial", "controlled_spatial_map", "slam")
+            plugins_cfg = {**plugins_cfg, **{name: {"enabled": False} for name in blocked}}
         self._waist = None
         load_waist = plugins_cfg.get("waist", {}).get("enabled", False)
         self._low_state = None
@@ -122,7 +138,7 @@ class G1DeviceBundle:
             self._plugins.append(LedPlugin(plugins_cfg["led"], namespace, executor, audio_client))
             print("[bundle] LedPlugin loaded")
 
-        if plugins_cfg.get("loco", {}).get("enabled", False):
+        if loco_enabled:
             from device import LocoStatePlugin, LocoPlugin, StatePlugin
             loco_state = LocoStatePlugin(plugins_cfg["loco"], namespace, executor)
             self._plugins.append(loco_state)
@@ -140,15 +156,31 @@ class G1DeviceBundle:
             self._plugins.append(loco_plugin)
             print("[bundle] LocoStatePlugin + LocoPlugin loaded")
 
-        if plugins_cfg.get("loco_servo", {}).get("enabled", False):
-            if not plugins_cfg.get("loco", {}).get("enabled", False):
+        servo_cfg = plugins_cfg.get("loco_servo", {})
+        if not isinstance(servo_cfg, dict):
+            print("[loco_servo] 配置不是对象，已停用该卡", flush=True)
+            servo_cfg = {"enabled": False}
+        if "enabled" in servo_cfg and type(servo_cfg["enabled"]) is not bool:
+            print("[loco_servo] loco_servo.enabled 必须是布尔值，已停用该卡", flush=True)
+        # Legacy mounts with loco enabled also expose the card, initially dry.
+        if servo_cfg.get("enabled", loco_enabled) is True:
+            if not loco_enabled:
                 raise ValueError("loco_servo requires the loco_state publisher (enable loco)")
+            invalid = [name for name in ("dry_run", "rotate_only", "require_standing")
+                       if name in servo_cfg and type(servo_cfg[name]) is not bool]
+            if invalid:
+                print(f"[loco_servo] {', '.join(invalid)} 必须是布尔值，已恢复受保护的空跑", flush=True)
+                servo_cfg = {**servo_cfg, "dry_run": True, "rotate_only": True, "require_standing": True}
+            if "enabled" not in servo_cfg:
+                if servo_cfg.get("dry_run") is False:
+                    print("[loco_servo] 未配置 enabled，已忽略 dry_run=false，按空跑启动", flush=True)
+                servo_cfg = {**servo_cfg, "dry_run": True}
             from loco_servo import G1LocoServoPlugin, create_servo_client
             from unitree_sdk2py.g1.loco.g1_loco_client import LocoClient
             # Init() resets SDK timeout to 5s, so SetTimeout(0.05) must run after Init().
             servo_client = create_servo_client(LocoClient, 0.05)
             servo_plugin = G1LocoServoPlugin(
-                plugins_cfg["loco_servo"], namespace, executor,
+                servo_cfg, namespace, executor,
                 servo_client, loco_state.node.get_fsm,
                 can_start=loco_plugin.is_base_available)
             loco_plugin.set_loco_servo(servo_plugin)
@@ -313,19 +345,28 @@ class G1DeviceBundle:
 
         if plugins_cfg.get("slam", {}).get("enabled", False):
             from device import SpatialPlugin
-            self._plugins.append(SpatialPlugin(plugins_cfg["slam"], namespace, executor, slam_client, smart_motion=smart_motion))
+            legacy_spatial = SpatialPlugin(plugins_cfg["slam"], namespace, executor, slam_client, smart_motion=smart_motion)
+            self._plugins.append(legacy_spatial)
             print("[bundle] SpatialPlugin loaded")
+        else:
+            legacy_spatial = None
 
         if plugins_cfg.get("controlled_spatial", {}).get("enabled", False):
             controlled_cfg = dict(plugins_cfg["controlled_spatial"])
             controlled_cfg["network_iface"] = network_iface
             if controlled_cfg.get("isolated_process", False):
                 from controlled_spatial import ControlledSpatialIsolatedProxy
-                self._plugins.append(ControlledSpatialIsolatedProxy(controlled_cfg, namespace, executor, slam_client, smart_motion=smart_motion))
+                self._isolated_spatial = ControlledSpatialIsolatedProxy(
+                    controlled_cfg, namespace, executor, slam_client, smart_motion=smart_motion)
+                self._plugins.append(self._isolated_spatial)
                 print("[bundle] ControlledSpatialPlugin loaded (isolated process)")
             else:
                 from controlled_spatial import ControlledSpatialPlugin
-                self._plugins.append(ControlledSpatialPlugin(controlled_cfg, namespace, executor, slam_client, smart_motion=smart_motion))
+                controlled = ControlledSpatialPlugin(controlled_cfg, namespace, executor, slam_client, smart_motion=smart_motion)
+                if legacy_spatial is not None and smart_motion is not None:
+                    legacy_spatial.set_shared_navigation(controlled.navigate_from_peer,
+                                                         controlled.control_smart_nav)
+                self._plugins.append(controlled)
                 print("[bundle] ControlledSpatialPlugin loaded")
 
         if plugins_cfg.get("controlled_spatial_map", {}).get("enabled", False):
@@ -419,6 +460,17 @@ class G1DeviceBundle:
                         resource = tool_def.get("inputSchema", {}).get("x-resource")
                         is_base = (resource == "base" or isinstance(resource, list) and "base" in resource
                                    or tool_name in ("loco", "switch_mode", "switch_mode_expert", "spatial"))
+                    isolated = getattr(self, "_isolated_spatial", None)
+                    # A velocity subscription bypasses dispatch once running.
+                    # Serialize its start/resume with the pause and navigation RPC,
+                    # even on deployments without a relative-move card.
+                    base_request = is_base or tool_name in ("waist", "controlled_spatial")
+                    safe = (action in ("stop", "stop_move", "pause", "emergency_stop", "stop_nav",
+                                       "interrupt_motion", "info", "status", "list_tags", "list_maps",
+                                       "get_fsm_id", "get_fsm_mode", "get_balance_mode", "get_phase",
+                                       "get_swing_height", "get_stand_height", "get_current_mode")
+                            or (action == "switch_mode" and args.get("mode") == "emergency_stop"))
+                    handoff = getattr(self, "_navigation_handoff", None) if base_request and not safe else None
                     interrupts_motion = tool_name == "smart_motion" and action == "interrupt_motion"
                     waist_card = getattr(self, "_waist", None)
                     if waist_card and (interrupts_motion or
@@ -429,12 +481,53 @@ class G1DeviceBundle:
                         error = waist_card.enter_peer(tool_name)
                         if error:
                             return {"error": error}
+                    navigating = (tool_name in ("controlled_spatial", "spatial")
+                                  and action in ("navigate_to_tag", "navigate_to_pose", "resume_nav"))
+                    acquired = queued_pause = False
                     try:
+                        if handoff is not None:
+                            # Exclude navigation against peers in either order.
+                            # Peer-to-peer admission remains with the owning cards.
+                            with handoff:
+                                # The isolated proxy sets its latch under its IPC lock.
+                                # Only then can a pause join the same serialized path
+                                # without overtaking an unsent navigation request.
+                                queued_pause = (self._navigation_pending and self._base_dispatches == 1
+                                                and not getattr(self, "_navigation_pausing", False)
+                                                and tool_name == "controlled_spatial" and p is isolated
+                                                and action == "pause_nav" and isolated.navigation_blocked is True)
+                                if self._navigation_pending and not queued_pause:
+                                    return {"error": "底盘正在交接，请先核对导航或暂停请求的回执"}
+                                if navigating and self._base_dispatches:
+                                    return {"error": "底盘正在交接，请先核对当前底盘请求的回执"}
+                                if navigating:
+                                    self._navigation_pending = True
+                                if queued_pause:
+                                    self._navigation_pausing = True
+                                self._base_dispatches += 1
+                                acquired = True
+                        if (base_request and not safe and not queued_pause and isolated is not None
+                                and isolated.navigation_blocked is True):
+                            return {"status": "nav_unconfirmed", "base_available": False,
+                                    "error": "导航未确认，请先用 controlled_spatial.stop_nav 确认停止"}
+                        if navigating and getattr(self, "_loco_servo_plugin", None) is not None:
+                            from loco_servo import pause_loco_servo
+                            error = pause_loco_servo(self._loco_servo_plugin)
+                            if error:
+                                return error
                         if point and tool_name != "loco_relative_move" and (is_base or interrupts_motion) and tool_def["type"] == "actuator":
                             result = point.dispatch_base(p, action, args)
                         else:
                             result = p.dispatch(action, args)
                     finally:
+                        if acquired:
+                            with handoff:
+                                self._base_dispatches -= 1
+                                if queued_pause:
+                                    self._navigation_pausing = False
+                                # Keep peers out until both replies have arrived.
+                                if not self._base_dispatches:
+                                    self._navigation_pending = False
                         if guarded:
                             waist_card.leave_peer(tool_name)
                     # A plugin that only knows its own verbs declines these
@@ -719,4 +812,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # Only the dedicated driver process owns its interpreter scheduling.
+    from sdk_adapter import configure_feedback_scheduling
+    configure_feedback_scheduling()
     main()

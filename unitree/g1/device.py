@@ -1301,7 +1301,7 @@ class _LocoStateNode(Node):
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from unitree_sdk2py.idl.unitree_go.msg.dds_ import SportModeState_
             odom_sub = ChannelSubscriber("rt/odommodestate", SportModeState_)
-            odom_sub.Init(self._on_odom, 10)
+            odom_sub.Init(self._on_odom, 10, latest_only=True)
             self.get_logger().info(f"LocoStateNode subscribed rt/odommodestate → {odom_topic}")
         except Exception as e:
             self.get_logger().warn(f"LocoStateNode: failed to subscribe rt/odommodestate: {e}")
@@ -1310,7 +1310,7 @@ class _LocoStateNode(Node):
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from sport_mode_state import SportModeState_ as HgSportModeState_
             sport_sub = ChannelSubscriber("rt/sportmodestate", HgSportModeState_)
-            sport_sub.Init(self._on_motion, 10)
+            sport_sub.Init(self._on_motion, 10, latest_only=True)
             self.get_logger().info(f"LocoStateNode subscribed rt/sportmodestate → {motion_topic}")
         except Exception as e:
             self.get_logger().warn(f"LocoStateNode: failed to subscribe rt/sportmodestate: {e}")
@@ -1607,16 +1607,84 @@ class LocoPlugin:
     def set_loco_servo(self, servo) -> None:
         self._loco_servo = servo
 
-    def _pause_loco_servo(self) -> None:
+    def _pause_loco_servo(self) -> dict | None:
         servo = getattr(self, "_loco_servo", None)
-        if servo is not None:
-            try:
-                servo.dispatch("pause", {})
-            except Exception as exc:
-                print(f"[Loco] Failed to pause loco_servo before explicit command: {exc}", flush=True)
+        if servo is None:
+            return None
+        from loco_servo import pause_loco_servo
+        return pause_loco_servo(servo)
+
+    def _stop_move(self) -> dict:
+        """Keep servo, chassis and SLAM acknowledgements independent."""
+        try:
+            pause_error = self._pause_loco_servo()
+        except Exception as exc:
+            pause_error = {"error": f"loco_servo 暂停失败：{exc}"}
+
+        worker_pause = self._slam_client is not None and callable(
+            getattr(type(self._smart_motion), "stop_with_nav_pause", None))
+        try:
+            if self._smart_motion:
+                result = (self._smart_motion.stop_with_nav_pause() if worker_pause
+                          else self._smart_motion.stop())
+            elif self._fallback_motion:
+                result = self._fallback_motion.stop()
+            else:
+                ret = self._client.StopMove()
+                confirmed = type(ret) is int and ret == 0
+                result = {"ret": ret, "state": "idle" if confirmed else "stop_failed"}
+                if not confirmed:
+                    result["error"] = f"StopMove failed or unconfirmed: code={ret}"
+        except Exception as exc:
+            result = {"state": "stop_failed", "error": f"StopMove failed: {exc}"}
+        if not isinstance(result, dict):
+            result = {"state": "stop_failed", "error": "底盘停车回执缺失或无效"}
+        if self._slam_client is not None and "nav_pause" not in result:
+            # The worker owns navigation state. After submission it may already
+            # have paused it, even if its correlated reply never arrived.
+            if worker_pause and result.get("queued") is not False:
+                nav_pause = {"status": "unconfirmed", "error": "PauseNav result unknown"}
+            else:
+                try:
+                    code, _ = self._slam_client.PauseNav()
+                    if type(code) is int and code == 0:
+                        nav_pause = {"ret": code, "status": "paused"}
+                    else:
+                        nav_pause = {"ret": code, "status": "unconfirmed",
+                                     "error": f"PauseNav failed or unconfirmed: code={code}"}
+                except Exception as exc:
+                    nav_pause = {"status": "unconfirmed", "error": f"PauseNav failed: {exc}"}
+            result = {**result, "nav_pause": nav_pause}
+        if pause_error:
+            result = {**result, "servo_pause_error": pause_error}
+        return result
+
+    def _emergency_stop(self) -> dict:
+        # Damp is independent of both the current FSM and the servo handoff.
+        try:
+            pause_error = self._pause_loco_servo()
+        except Exception as exc:
+            pause_error = {"error": f"loco_servo 暂停失败：{exc}"}
+        result = {"mode": "emergency_stop", "ret": None}
+        try:
+            ret = self._client.Damp()
+        except Exception as exc:
+            result["error"] = f"Damp failed: {exc}"
+        else:
+            result["ret"] = ret
+            if type(ret) is int and ret == 0:
+                result["warning"] = "Emergency damp executed regardless of state"
+            else:
+                result["error"] = f"Damp failed or unconfirmed: code={ret}"
+        if pause_error:
+            result["servo_pause_error"] = pause_error
+        return result
 
     def pause_streaming(self) -> None:
-        self._pause_loco_servo()
+        # Waist preparation may proceed only after the stream yields the base.
+        failure = self._pause_loco_servo()
+        if failure is not None:
+            raise RuntimeError(failure["error"])
 
     def stop_base(self) -> dict | None:
         # 复用现有 stop_move 分支停止底盘。
@@ -1853,7 +1921,9 @@ class LocoPlugin:
                 return {"state": "running", "topic_out": [{"topic": topic, "format": "data/json"}]}
             return None
         if action == "move":
-            self._pause_loco_servo()
+            error = self._pause_loco_servo()
+            if error:
+                return error
             from uuid import uuid4
             vx = float(args.get("vx", 0))
             vy = float(args.get("vy", 0))
@@ -1880,37 +1950,20 @@ class LocoPlugin:
                 threading.Thread(target=self._acp_wait_move, args=(action_id,), daemon=True).start()
             return result
         elif action == "stop_move":
-            self._pause_loco_servo()
-            if self._smart_motion:
-                return self._smart_motion.stop()
-            # Send the movement stop before waiting for navigation RPCs.
-            if self._fallback_motion:
-                result = self._fallback_motion.stop()
-            else:
-                ret = self._client.StopMove()
-                result = {"ret": ret, "state": "idle" if ret == 0 else "stop_failed"}
-                if ret != 0:
-                    result["error"] = f"StopMove failed or unconfirmed: code={ret}"
-            if self._slam_client:
-                try:
-                    self._slam_client.PauseNav()
-                except Exception:
-                    pass
-            return result
+            return self._stop_move()
         elif action in ("switch_mode", "lie2standup", "standup2lie", "standup2squat",
                         "squat2standup", "emergency_stop", "get_current_mode"):
-            if action != "get_current_mode":
-                self._pause_loco_servo()
             # x-action-params split: action is the mode directly
             # Legacy: action == "switch_mode" with mode in args
             mode = action if action != "switch_mode" else args.get("mode", "")
 
-            # 阻尼 is the guaranteed fallback mode — the vendor doc states it can
-            # always be entered, so emergency_stop must not be gated on anything.
             if mode == "emergency_stop":
-                ret = self._client.Damp()
-                return {"ret": ret, "mode": "emergency_stop",
-                        "warning": "Emergency damp executed regardless of state"}
+                return self._emergency_stop()
+
+            if mode != "get_current_mode":
+                error = self._pause_loco_servo()
+                if error:
+                    return error
 
             current_fsm, fsm_mode, src = self._read_fsm()
             if current_fsm < 0:
@@ -2015,7 +2068,9 @@ class LocoPlugin:
                                  f"standup2squat, squat2standup, emergency_stop, "
                                  f"get_current_mode"}
         elif action == "switch_mode_expert":
-            self._pause_loco_servo()
+            error = self._pause_loco_servo()
+            if error:
+                return error
             fid = int(args.get("fsm_id", 0))
             ret = self._client.SetFsmId(fid)
             return {"ret": ret, "fsm_id": fid}
@@ -2316,7 +2371,7 @@ class _LowStateNode(Node):
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from unitree_sdk2py.idl.unitree_hg.msg.dds_ import BmsState_
             bms_sub = ChannelSubscriber("rt/lf/bmsstate", BmsState_)
-            bms_sub.Init(self._on_bms, 10)
+            bms_sub.Init(self._on_bms, 10, latest_only=True)
             self.get_logger().info(f"LowStateNode subscribed rt/lf/bmsstate → {battery_topic}")
         except Exception as e:
             self.get_logger().warn(f"LowStateNode: failed to subscribe rt/lf/bmsstate: {e}")
@@ -2325,7 +2380,7 @@ class _LowStateNode(Node):
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from unitree_sdk2py.idl.unitree_hg.msg.dds_ import MainBoardState_
             mb_sub = ChannelSubscriber("rt/lf/mainboardstate", MainBoardState_)
-            mb_sub.Init(self._on_mainboard, 10)
+            mb_sub.Init(self._on_mainboard, 10, latest_only=True)
             self.get_logger().info(f"LowStateNode subscribed rt/lf/mainboardstate → {mainboard_topic}")
         except Exception as e:
             self.get_logger().warn(f"LowStateNode: failed to subscribe rt/lf/mainboardstate: {e}")
@@ -2638,7 +2693,7 @@ class _LidarNode(Node):
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from unitree_sdk2py.idl.sensor_msgs.msg.dds_ import Imu_
             self._livox_imu_sub = ChannelSubscriber("rt/utlidar/imu_livox_mid360", Imu_)
-            self._livox_imu_sub.Init(self._on_livox_imu, 10)
+            self._livox_imu_sub.Init(self._on_livox_imu, 10, latest_only=True)
             self.get_logger().info("LidarNode subscribed rt/utlidar/imu_livox_mid360 for gravity alignment")
         except Exception as e:
             self.get_logger().warn(f"LidarNode: failed to subscribe Livox IMU: {e}")
@@ -3008,7 +3063,7 @@ class _SlamInfoNode(Node):
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from unitree_sdk2py.idl.sensor_msgs.msg.dds_ import PointCloud2_
             map_cloud_sub = ChannelSubscriber("rt/unitree/slam_mapping/points", PointCloud2_)
-            map_cloud_sub.Init(self._on_mapping_cloud, 10)
+            map_cloud_sub.Init(self._on_mapping_cloud, 10, latest_only=True)
             self._dds_subs.append(map_cloud_sub)
             self.get_logger().info("SpatialNode subscribed rt/unitree/slam_mapping/points")
         except Exception as e:
@@ -3018,7 +3073,7 @@ class _SlamInfoNode(Node):
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from unitree_sdk2py.idl.sensor_msgs.msg.dds_ import PointCloud2_
             reloc_cloud_sub = ChannelSubscriber("rt/unitree/slam_relocation/points", PointCloud2_)
-            reloc_cloud_sub.Init(self._on_mapping_cloud, 10)
+            reloc_cloud_sub.Init(self._on_mapping_cloud, 10, latest_only=True)
             self._dds_subs.append(reloc_cloud_sub)
             self.get_logger().info("SpatialNode subscribed rt/unitree/slam_relocation/points")
         except Exception as e:
@@ -3649,6 +3704,12 @@ class _SlamInfoNode(Node):
 
 class SpatialPlugin:
     PREFIX = "spatial"
+    _shared_navigate = _shared_control = None
+
+    def set_shared_navigation(self, navigate, control):
+        """Use the completion owner when both plugins share SmartMotion."""
+        self._shared_navigate = navigate
+        self._shared_control = control
 
     def __init__(self, plugin_config: dict, namespace: str, executor, slam_client, smart_motion=None):
         self._client = slam_client
@@ -3777,9 +3838,9 @@ class SpatialPlugin:
             from unitree_sdk2py.idl.sensor_msgs.msg.dds_ import PointCloud2_
             # Re-create subscriptions
             sub1 = ChannelSubscriber("rt/unitree/slam_mapping/points", PointCloud2_)
-            sub1.Init(self._node._on_mapping_cloud, 10)
+            sub1.Init(self._node._on_mapping_cloud, 10, latest_only=True)
             sub2 = ChannelSubscriber("rt/unitree/slam_relocation/points", PointCloud2_)
-            sub2.Init(self._node._on_mapping_cloud, 10)
+            sub2.Init(self._node._on_mapping_cloud, 10, latest_only=True)
             # Replace old refs
             self._node._dds_subs = [s for s in self._node._dds_subs
                                     if not hasattr(s, '_topic') or 'points' not in str(getattr(s, '_topic', ''))]
@@ -3970,7 +4031,8 @@ class SpatialPlugin:
 
             # Route through SmartMotion safety harness
             if self._smart_motion:
-                result = self._smart_motion.navigate_to(poi["x"], poi["y"], yaw, tag_name)
+                navigate = self._shared_navigate or self._smart_motion.navigate_to
+                result = navigate(poi["x"], poi["y"], yaw, tag_name)
                 if "error" not in result:
                     self._node.set_nav_target(tag_name)
                 return result
@@ -3991,7 +4053,8 @@ class SpatialPlugin:
 
             # Route through SmartMotion safety harness
             if self._smart_motion:
-                result = self._smart_motion.navigate_to(x, y, yaw)
+                navigate = self._shared_navigate or self._smart_motion.navigate_to
+                result = navigate(x, y, yaw)
                 if "error" not in result:
                     self._node.set_nav_target(f"({x:.1f}, {y:.1f})")
                 return result
@@ -4005,26 +4068,24 @@ class SpatialPlugin:
                 return {"status": "navigating", "target_pose": {"x": x, "y": y, "yaw": yaw}}
             return {"error": f"NavigateTo failed, code={code}", "response": resp}
 
-        elif action == "pause_nav":
-            if self._smart_motion:
-                return self._smart_motion.pause_nav()
-            code, resp = self._client.PauseNav()
-            return {"status": "paused"} if code == 0 else {"error": f"PauseNav failed, code={code}"}
-
-        elif action == "resume_nav":
-            if self._smart_motion:
-                return self._smart_motion.resume_nav()
-            code, resp = self._client.ResumeNav()
-            return {"status": "resumed"} if code == 0 else {"error": f"ResumeNav failed, code={code}"}
-
-        elif action == "stop_nav":
-            if self._smart_motion:
-                result = self._smart_motion.stop_nav()
+        elif action in ("pause_nav", "resume_nav", "stop_nav"):
+            if self._shared_control is not None and action in ("resume_nav", "stop_nav"):
+                result = self._shared_control(action)
+            elif self._smart_motion:
+                result = getattr(self._smart_motion, action)()
+            else:
+                method = "ResumeNav" if action == "resume_nav" else "PauseNav"
+                try:
+                    code, _ = getattr(self._client, method)()
+                except Exception as exc:
+                    return {"error": f"{method} failed: {exc}"}
+                if type(code) is not int or code != 0:
+                    return {"error": f"{method} failed or unconfirmed, code={code}"}
+                result = {"status": {"pause_nav": "paused", "resume_nav": "resumed",
+                                     "stop_nav": "stopped"}[action]}
+            if action == "stop_nav" and "error" not in result and result.get("status") == "stopped":
                 self._node.set_nav_target(None)
-                return result
-            self._client.PauseNav()
-            self._node.set_nav_target(None)
-            return {"status": "stopped"}
+            return result
 
         return None
 

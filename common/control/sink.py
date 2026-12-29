@@ -178,6 +178,9 @@ class ControlSink:
         max_ttl_ms: optional upper bound on the requested lifetime.
         future_tolerance_ms: optional maximum lead for command and observation stamps.
         require_observation: reject commands without an observation timestamp.
+        reject_raw_bounds: reject out-of-range inputs before step clamping
+            and arbitration. Rejected inputs neither advance seq nor acquire
+            the channel. Disabled by default to preserve the legacy order.
         min_stamp_ms: optional Unix timestamp of the current control session.
         require_live_lease: reject commands exactly at their expiry boundary.
     """
@@ -198,6 +201,7 @@ class ControlSink:
         require_observation: bool = False,
         min_stamp_ms: float | None = None,
         require_live_lease: bool = False,
+        reject_raw_bounds: bool = False,
     ):
         self.descriptor: Descriptor = (
             descriptor if isinstance(descriptor, Descriptor) else parse_descriptor(descriptor)
@@ -232,6 +236,7 @@ class ControlSink:
         self._max_ttl_ms = max_ttl_ms
         self._future_tolerance_ms = future_tolerance_ms
         self._require_observation = require_observation
+        self._reject_raw_bounds = reject_raw_bounds
         self._min_stamp_ms = min_stamp_ms
         self._require_live_lease = require_live_lease
 
@@ -240,6 +245,8 @@ class ControlSink:
         self._last_values: tuple[float, ...] | None = None
         self._last_apply_ms: int | None = None
         self._command_expires_ms: float | None = None
+        # The current callback's lease is provisional until apply returns.
+        self._applying: tuple[dict, float, bool] | None = None
         # Highest-priority source seen recently, and the last seq per source.
         self._holder: str | None = None
         self._holder_priority: int = 0
@@ -260,21 +267,44 @@ class ControlSink:
 
     # ── public API ───────────────────────────────────────────────────────────
 
-    def submit(self, message: dict) -> Outcome:
-        """Run one command through the chain. Calls `apply` only if it passes."""
+    def validate(self, message: dict, *, record_rejection: bool = False) -> Outcome | None:
+        """Screen a request without applying, consuming seq or reserving priority.
+
+        Returns a rejection or None. Read-only unless the caller explicitly
+        counts a discarded packet. Set record_rejection only if returning
+        immediately on rejection. Resubmitting it would count it twice.
+        A successful check is not an authorization:
+        submit rechecks the request, arbitrates and enforces output limits.
+        """
+        result = self._validate_request(message)
+        if isinstance(result, Outcome):
+            return self._count(result) if record_rejection else result
+        return None
+
+    def _validate_request(self, message: dict) -> Outcome | tuple[float, bool]:
         if self._latched:
-            return self._count(Outcome(Verdict.ABORTED, "sink is aborted; call reset()"))
-
-        now = self._clock()
-
+            return Outcome(Verdict.ABORTED, "sink is aborted; call reset()")
         outcome = self._check_contract(message)
         if outcome is not None:
-            return self._count(outcome)
+            return outcome
 
         hold_on_expiry = self._hold_on_command_expiry and any(message["values"])
         freshness = self._check_freshness(message, self._wall_clock(), hold_on_expiry=hold_on_expiry)
         if isinstance(freshness, Outcome):
-            return self._count(freshness)
+            return freshness
+        if self._reject_raw_bounds:
+            outcome = self._check_bounds(tuple(message["values"]))
+            if outcome is not None:
+                return outcome
+        return freshness, hold_on_expiry
+
+    def submit(self, message: dict) -> Outcome:
+        """Run one command through the chain. Calls `apply` only if it passes."""
+        now = self._clock()
+        result = self._validate_request(message)
+        if isinstance(result, Outcome):
+            return self._count(result)
+        freshness, hold_on_expiry = result
         expires_at_ms = now + freshness
 
         outcome = self._check_arbitration(message, now)
@@ -295,7 +325,12 @@ class ControlSink:
             return self._count(outcome)
 
         gripper = message.get("gripper")
-        self._apply(values, float(gripper) if gripper is not None else None)
+        previous = self._applying
+        self._applying = (message, expires_at_ms, hold_on_expiry)
+        try:
+            self._apply(values, float(gripper) if gripper is not None else None)
+        finally:
+            self._applying = previous
 
         self._last_values = values
         self._last_apply_ms = now
@@ -394,6 +429,17 @@ class ControlSink:
                 ))
         return None
 
+    def rearm(self, *, min_stamp_ms: float) -> None:
+        """Advance the inclusive start/resume timestamp without resetting the sink.
+
+        A wall-clock rollback must not admit earlier commands. Source, sequence,
+        slew baseline, watchdog, lease and abort state all stay intact.
+        """
+        if not _finite_number(min_stamp_ms) or min_stamp_ms < 0:
+            raise ValueError("min_stamp_ms must be a finite non-negative timestamp")
+        if self._min_stamp_ms is None or min_stamp_ms > self._min_stamp_ms:
+            self._min_stamp_ms = min_stamp_ms
+
     def rebase(self, actual_values) -> None:
         """Synchronise the slew baseline after a driver's confirmed output.
 
@@ -427,6 +473,9 @@ class ControlSink:
 
     def reset(self) -> None:
         """Clear state for a new session. The only way out of `aborted`.
+
+        The minimum timestamp set by rearm() survives reset. A new session
+        still rejects frames from before that boundary.
 
         Deliberately explicit: an abort that cleared itself on the next command
         would turn a fault into a stutter, and the next command after a
@@ -539,7 +588,30 @@ class ControlSink:
             return Outcome(Verdict.REJECTED, "source is required and must be a string")
         return None
 
-    def _check_freshness(self, message: dict, now: float, *, hold_on_expiry: bool) -> Outcome | float:
+    def remaining_ms(self, message: dict) -> float:
+        """Read the available command/observation budget without admitting a frame.
+
+        Before submit this is a preview, never authorization. During synchronous
+        apply only the exact submitted message can query its deadline. Recheck
+        wall freshness after blocking I/O without retrying the consumed seq.
+        Zero means invalid, mismatched or expired. Use validate/submit for reasons.
+        """
+        applying = self._applying
+        if applying is None:
+            result = self._validate_request(message)
+            return 0.0 if isinstance(result, Outcome) else result[0]
+
+        current, deadline, hold_on_expiry = applying
+        if current is not message or self._latched:
+            return 0.0
+        budget = self._check_freshness(message, self._wall_clock(),
+                                       hold_on_expiry=hold_on_expiry, check_sequence=False)
+        if isinstance(budget, Outcome):
+            return 0.0
+        return max(0.0, min(budget, deadline - self._clock()))
+
+    def _check_freshness(self, message: dict, now: float, *, hold_on_expiry: bool,
+                         check_sequence: bool = True) -> Outcome | float:
         """2. Age and ordering. Return the remaining output lease on success.
 
         A command can be freshly generated and still act on an 800 ms old
@@ -585,13 +657,14 @@ class ControlSink:
                                f"observation {obs_age} ms old, limit {max_obs_age} ms")
             remaining = min(remaining, obs_remaining)
 
-        seq = message.get("seq")
-        if not isinstance(seq, int) or isinstance(seq, bool):
-            return Outcome(Verdict.REJECTED, "seq is required and must be an integer")
-        source = message["source"]
-        last = self._seq_by_source.get(source)
-        if last is not None and seq <= last:
-            return Outcome(Verdict.DROPPED, f"seq {seq} not newer than {last}")
+        if check_sequence:
+            seq = message.get("seq")
+            if not isinstance(seq, int) or isinstance(seq, bool):
+                return Outcome(Verdict.REJECTED, "seq is required and must be an integer")
+            source = message["source"]
+            last = self._seq_by_source.get(source)
+            if last is not None and seq <= last:
+                return Outcome(Verdict.DROPPED, f"seq {seq} not newer than {last}")
         if hold_on_expiry:
             # Clock skew must not extend the lifetime of an applied command.
             remaining = min(remaining, ttl)
@@ -683,7 +756,7 @@ class ControlSink:
                 clamped.append(self.descriptor.joint_names[offset])
         return tuple(out), clamped
 
-    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
+    def _check_bounds(self, values: tuple[float, ...]) -> Outcome | None:
         """5. Physical limits. Reject the whole command; never clamp to the bound.
 
         The opposite of step clamping, and deliberately so. Clamping to a joint
@@ -712,6 +785,12 @@ class ControlSink:
                     f"[{lo}, {hi}]",
                 )
 
+        return None
+
+    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
+        outcome = self._check_bounds(values)
+        if outcome is not None:
+            return outcome
         max_velocity = self.descriptor.max_velocity
         if max_velocity is None or self._last_values is None or self._last_apply_ms is None:
             return None

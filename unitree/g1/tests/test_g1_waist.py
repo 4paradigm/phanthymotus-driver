@@ -19,6 +19,7 @@ sys.path.insert(0, str(G1.parents[1]))
 from common import lifecycle
 from unitree.g1 import arm_sdk, arm_stream, waist
 from unitree.g1.loco_relative_move import LocoRelativeMovePlugin
+from unitree.g1.loco_servo import G1LocoServoPlugin, pause_loco_servo
 
 
 def load_class(filename, name, *, methods=None, **env):
@@ -142,6 +143,7 @@ class World:
         self.notify_gate = None
         self.clients = {n: Peer(n) for n in (*waist.ALLOWED, "smart_motion", "loco_state")}
         loco = self.clients["loco"]
+        loco.set_loco_servo = lambda servo: test.assertIs(servo, self.clients["loco_servo"])
         loco.is_base_available = lambda: {"available": self.available}
         loco.pause_streaming = lambda: self.clients["loco_servo"].dispatch("pause", {})
         loco.stop_base = lambda: loco.dispatch("stop_move", {})
@@ -160,6 +162,11 @@ class World:
         device = NS(LocoPlugin=lambda *a, **k: loco, LocoStatePlugin=lambda *a: self.clients["loco_state"],
                     StatePlugin=object, ArmActionPlugin=lambda *a: arm, _loco_acp_notify=None)
         modules = {
+            # A legacy mount now also registers the dry chassis stream. Use
+            # this world's existing peer instead of opening a hardware client.
+            "loco_servo": NS(create_servo_client=lambda *a: None,
+                             G1LocoServoPlugin=lambda *a, **k: self.clients["loco_servo"]),
+            "unitree_sdk2py.g1.loco.g1_loco_client": NS(LocoClient=object),
             "device": device, "low_state": NS(LowStateSource=lambda: self.low),
             "waist": waist, "arm_stream": arm_stream, "arm_sdk": arm_sdk,
             "servo": NS(G1ServoPlugin=lambda *a, **k: self.clients["servo"]),
@@ -920,7 +927,7 @@ class WaistTest(unittest.TestCase):
             arm.get_tool(fake_arm), *w.point.get_tools(),
             load_class("device.py", "SpatialPlugin")._spatial_tool(None),
             load_class("controlled_spatial.py", "ControlledSpatialPlugin")._tool_def(None),
-            load_class("loco_servo.py", "G1LocoServoPlugin").get_tool(None),
+            G1LocoServoPlugin.get_tool(None),
             load_class("servo.py", "G1ServoPlugin").get_tool(fake_servo),
             load_class("servo_eef.py", "G1ServoEefPlugin").get_tool(fake_servo),
         ]
@@ -1239,7 +1246,7 @@ class WaistTest(unittest.TestCase):
         arm_cls = load_class("device.py", "ArmActionPlugin",
                              methods=("occupies_arms", "observes_arm_sdk"))
         loco_cls = load_class("device.py", "LocoPlugin",
-                              methods=("pause_streaming", "stop_base", "dispatch"))
+                              methods=("pause_streaming", "stop_base", "_stop_move", "dispatch"))
 
         for cls in (servo_cls, servo_eef_cls):
             with self.subTest(cls=cls.__name__):
@@ -1285,6 +1292,36 @@ class WaistTest(unittest.TestCase):
         self.assertEqual(stop_result, {"ret": 0, "state": "idle"})
         self.assertEqual(stop_paused, [True])
         self.assertEqual(stopped, [True])
+
+    def test_waist_requires_confirmed_chassis_stream_handoff(self):
+        loco_cls = load_class("device.py", "LocoPlugin", methods=("pause_streaming",))
+        w = self.world()
+        loco = loco_cls.__new__(loco_cls)
+        w.card.loco = loco
+        pauses = []
+
+        def pause():
+            pauses.append(True)
+            return reply
+
+        class Stream:
+            pause_for_handoff = staticmethod(pause)
+
+        loco._pause_loco_servo = lambda: pause_loco_servo(Stream())
+        for reply in (None, {"state": "paused", "stop_fault": True},
+                      {"state": "paused", "ok": False}, {"state": "running"}):
+            with self.subTest(reply=reply):
+                result = w.turn()
+                self.assertIs(result.get("accepted"), False)
+                self.assertIn("loco_servo", result["error"])
+                self.assertFalse(w.card.busy)
+                self.assertIsNone(w.card.job)
+                self.assertFalse(w.attempts)
+                self.assertFalse(w.frames)
+        reply = {"state": "paused"}
+        w.terminal(w.turn(), "completed")
+        self.assertEqual(len(pauses), 5)
+        self.assert_release(w)
 
     def test_missing_loco_stop_base_raises_on_stop_move(self):
         w = self.world()

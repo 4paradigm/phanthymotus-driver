@@ -17,6 +17,7 @@ import threading
 import time
 import types
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -317,7 +318,7 @@ class _TestableServo(loco_servo.G1LocoServoPlugin):
 class TestG1LocoServo(unittest.TestCase):
     def _make_cmd(self, seq: int, vx: float = 0.0, vy: float = 0.0, wz: float = 0.0,
                   age_ms: int = 10) -> types.SimpleNamespace:
-        now_ms = int(time.time() * 1000)
+        now_ms = int(loco_servo.time.time() * 1000)
         payload = {
             "schema": "motus.control/1",
             "mode": "twist",
@@ -356,9 +357,14 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertAlmostEqual(raw_5hz["limits"]["max_delta_per_step"][5], loco_servo.WZ_ACCEL_RADPS2 / 5.0)
         self.assertAlmostEqual(raw_10hz["limits"]["max_delta_per_step"][5], loco_servo.WZ_ACCEL_RADPS2 / 10.0)
 
-    def test_dry_run_default_and_live_safety_gates(self):
+    @patch("common.control.sink._wall_ms")
+    @patch.object(loco_servo, "time")
+    def test_dry_run_default_and_live_safety_gates(self, clock, wall_ms):
+        now = clock.time
+        now.return_value = 1000.
+        wall_ms.side_effect = lambda: int(now() * 1000)
         client = _FakeLocoClient()
-        fsm = {"fsm_id": 500, "ts": time.time()}
+        fsm = {"fsm_id": 500, "ts": now()}
         servo = _TestableServo(
             {"dry_run": True, "cmd_duration_s": 0.5},
             "ubuntu", _FakeExecutor(), client, lambda: fsm,
@@ -374,15 +380,19 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertEqual(len(client.vel_calls), 0)
         self.assertEqual(servo._info()["applied"], 1)
 
-        # Switch to live + standing FSM 500 -> bounded SetVelocity(duration=0.5)
+        # The legacy explicit 0.5 s setting stays visible, capped by the 300 ms watchdog.
         res_live = servo.dispatch("config", {"dry_run": False})
         self.assertTrue(res_live["ok"])
+        now.return_value = 1000.001
         servo._on_message(self._make_cmd(101, vx=0.15, wz=0.20))
         self.assertEqual(len(client.vel_calls), 1)
         vx, vy, wz, dur = client.vel_calls[-1]
         self.assertAlmostEqual(vx, 0.15)
         self.assertAlmostEqual(wz, 0.20)
-        self.assertAlmostEqual(dur, 0.5)
+        self.assertEqual(servo._info()["cmd_duration_s"], 0.5)
+        self.assertEqual(servo._info()["cmd_duration_cap_s"], 0.3)
+        self.assertGreater(dur, 0)
+        self.assertLessEqual(dur, 0.3)
 
         # Non-standing FSM (1 = Damp) refuses SDK dispatch AND actively brakes
         # the preceding live velocity lease once on the posture transition.
@@ -399,6 +409,7 @@ class TestG1LocoServo(unittest.TestCase):
         # Restore standing + rotate_only zeros translation
         fsm["fsm_id"] = 500
         servo.dispatch("config", {"rotate_only": True})
+        now.return_value = 1000.002
         servo._on_message(self._make_cmd(104, vx=0.15, wz=0.25))
         vx, vy, wz, _ = client.vel_calls[-1]
         self.assertEqual((vx, vy), (0.0, 0.0))
@@ -412,6 +423,11 @@ class TestG1LocoServo(unittest.TestCase):
     def test_watchdog_invalidates_queued_apply_before_sdk_lock(self):
         """Deterministic regression test: a pre-watchdog _apply() blocked on
         _sdk_lock must never issue SetVelocity() after watchdog StopMove()."""
+        for active in (False, True):
+            with self.subTest(active=active):
+                self._check_queued_apply(active)
+
+    def _check_queued_apply(self, active):
         events = []
 
         class _OrderClient:
@@ -434,6 +450,11 @@ class TestG1LocoServo(unittest.TestCase):
             "ready",
         )
 
+        if active:
+            servo._on_message(self._make_cmd(1, vx=.15))
+            self.assertEqual(events[0][0], "SetVelocity")
+            events.clear()
+
         # Wrap _sdk_lock acquire via a hook so we know deterministically when
         # _apply() has captured epoch and reached the _sdk_lock boundary.
         apply_reached_lock = threading.Event()
@@ -453,6 +474,7 @@ class TestG1LocoServo(unittest.TestCase):
 
         with real_lock:
             epoch_before = servo._epoch
+            servo._command = json.loads(self._make_cmd(2, vx=.20, wz=.25).data)
             t_apply = threading.Thread(
                 target=servo._apply,
                 args=([0.20, 0.0, 0.0, 0.0, 0.0, 0.25],),
@@ -461,8 +483,7 @@ class TestG1LocoServo(unittest.TestCase):
             t_apply.start()
             self.assertTrue(apply_reached_lock.wait(timeout=2.0))
 
-            # Fire watchdog while _sdk_lock is still held; _hold() must bump
-            # _epoch under _lock before blocking on _sdk_lock.
+            # Invalidate a queued apply even if no prior command is active.
             t_wd = threading.Thread(target=servo._on_watchdog, name="watchdog_worker")
             t_wd.start()
             deadline = time.monotonic() + 2.0
@@ -474,7 +495,8 @@ class TestG1LocoServo(unittest.TestCase):
         t_wd.join(timeout=2.0)
         self.assertFalse(t_apply.is_alive())
         self.assertFalse(t_wd.is_alive())
-        self.assertEqual(events, [("StopMove",)])
+        self.assertIn("状态改变", servo._apply_error)
+        self.assertEqual(events, [("StopMove",)] if active else [])
 
     def test_tool_schema_x_action_params_and_stop_lifecycle(self):
         client = _FakeLocoClient()

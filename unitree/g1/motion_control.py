@@ -184,11 +184,16 @@ class MotionControl:
             self.cancel_pending()
             old_directory, self._profile_directory = self._profile_directory, directory
             old, self.solver = self.solver, solver
+            self._snapshot = None  # Never report poses from the previous profile.
+            generation = self._generation
             self.cfg.update(cfg)
         if old: old.close()
         if old_directory: old_directory.cleanup()
-        self._refresh_snapshot()
-        return {'calibrated': True, 'effector_ids': ['left', 'right'], **self.versions, 'eef_snapshot': copy.deepcopy(self._snapshot)}
+        self._refresh_snapshot(calibration=(solver, generation))
+        with self._lock:
+            if solver is not self.solver or generation != self._generation:
+                raise ValueError('command_expired')
+            return {'calibrated': True, 'effector_ids': ['left', 'right'], **self.versions, 'eef_snapshot': copy.deepcopy(self._snapshot)}
 
     def config_snapshot(self):
         return {k: self.cfg[k] for k in ('calibration_path', 'joint_velocity_rad_s') if k in self.cfg}
@@ -307,13 +312,57 @@ class MotionControl:
         with self._lock:
             self._decision = {'state': 'rejected','route':route,'reason':reason,'monotonic_ns':self.gate.clock()}
 
-    def _refresh_snapshot(self):
-        with self._lock: solver, generation = self.solver, self._generation
-        if solver is None: return
-        state = self.gate.status()
-        rendered = solver.render(state, {'state':self._decision.get('state',state['state']),
-            'code':self._decision.get('reason')}, bool(self._live_session and self.gate.session_id), generation)
+    def _refresh_snapshot(self, *, calibration=None):
         with self._lock:
+            solver, generation = self.solver, self._generation
+            if calibration and (solver is not calibration[0] or generation != calibration[1]):
+                raise ValueError('command_expired')
+        if solver is None: return
+
+        def idle(sample, *, replacement):
+            return (solver is self.solver and generation == self._generation
+                    and not self._preview and not self.gate.session_id
+                    and not (replacement and (self._closed.is_set() or self._live_session))
+                    and sample['state'] == 'idle' and sample.get('session_id') is None
+                    and sample.get('ownership_held') is False and sample.get('output_active') is False)
+
+        def render(sample, hardware):
+            return solver.render(sample, {'state':self._decision.get('state',sample['state']),
+                'code':self._decision.get('reason')}, hardware, generation)
+
+        state = self.gate.status()
+        previous = state['feedback'].get('arm_ns') if calibration else None
+        refreshed = False
+        try:
+            rendered = render(state, bool(self._live_session and self.gate.session_id))
+        except ValueError as exc:
+            # Only the first idle display sample can be replaced. Discard a late
+            # reply; never resubmit a command or extend the worker's deadline.
+            if not calibration or str(exc) != 'command_expired':
+                raise
+            with self._lock:
+                if not idle(state, replacement=True): raise
+            state, _ = self._fresh()
+            stamp = state['feedback']['arm_ns']
+            if type(previous) is not int or type(stamp) is not int or stamp <= previous:
+                raise
+            with self._lock:
+                if not idle(state, replacement=True): raise
+            rendered = render(state, False)
+            refreshed = True
+        # A legacy arm operation or a claim can start without a session ID.
+        # Read the executor outside the coordinator lock. Keep the timestamp
+        # of the rendered sample, not that of the newer status observation.
+        if calibration:
+            current = self.gate.status()
+        with self._lock:
+            if calibration:
+                if not idle(state, replacement=refreshed) or not idle(current, replacement=refreshed):
+                    raise ValueError('command_expired')
+                stamp = state['feedback'].get('arm_ns')
+                if (rendered['poses'] is None or type(stamp) is not int
+                        or not 0 <= self.gate.clock() - stamp <= 200_000_000):
+                    raise ValueError('arm_feedback_stale')
             if solver is not self.solver or generation != self._generation: return
             if rendered['poses'] is not None:
                 stamp = state['feedback']['arm_ns']

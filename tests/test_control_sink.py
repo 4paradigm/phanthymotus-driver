@@ -118,6 +118,54 @@ def make_sink(clock, apply, descriptor=None, **kwargs):
     )
 
 
+def test_validate_is_read_only_and_submit_rechecks_without_consuming_seq():
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, reject_raw_bounds=True, require_observation=True)
+    initial = sink.stats()
+    valid = message(clock, [.1, .1])
+    invalid = message(clock, [1.01, .1])
+    assert sink.validate(valid) is None
+    assert sink.validate(invalid).verdict == Verdict.REJECTED
+    assert sink.stats() == initial
+    assert not apply.calls
+    clock.advance(101)
+    assert sink.submit(valid).verdict == Verdict.DROPPED
+    assert not apply.calls
+    assert sink.submit(message(clock, [.1, .1])).applied
+
+
+def test_validate_aborted_sink_is_read_only_unless_rejection_is_counted():
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, descriptor_dict(force_torque=[1, 1]))
+    sink.force_torque([2, 0])
+    assert sink.aborted
+    before = sink.stats()
+    frame = message(clock, [.1, .1])
+    assert sink.validate(frame).verdict is Verdict.ABORTED
+    assert sink.stats() == before
+    assert sink.validate(frame, record_rejection=True).verdict is Verdict.ABORTED
+    key = Verdict.ABORTED.value
+    assert sink.stats()["counters"][key] == before["counters"].get(key, 0) + 1
+    assert sink.aborted and not apply.calls
+
+
+def test_strict_raw_bounds_are_opt_in_and_rejections_count_once():
+    clock, apply = FakeClock(), Recorder()
+    legacy = make_sink(clock, apply)
+    strict = make_sink(clock, apply, reject_raw_bounds=True)
+    for sink in (legacy, strict):
+        assert sink.submit(message(clock, [0, 0])).applied
+    raw = message(clock, [1.1, 0], seq=2)
+    assert legacy.submit(raw).verdict == Verdict.CLAMPED
+    assert apply.last == (.1, 0.)
+    assert strict.validate(raw, record_rejection=True).verdict == Verdict.REJECTED
+    assert strict.stats()["counters"][Verdict.REJECTED.value] == 1
+    assert strict.submit(raw).verdict == Verdict.REJECTED
+    assert strict.stats()["counters"][Verdict.REJECTED.value] == 2
+    assert len(apply.calls) == 3
+    assert strict.submit(message(clock, [.5, 0], seq=2)).verdict == Verdict.CLAMPED
+
+
 def _twist_descriptor(*, zero_immediate=False):
     raw = descriptor_dict(mode="twist", joint_names=["vx", "wz"],
                           units={"linear": "m/s", "angular": "rad/s"})
@@ -271,6 +319,51 @@ def test_rebase_after_confirmed_stop_keeps_sequence_holder_and_original_watchdog
     fresh = sink.submit(message(clock, [.8, .8], mode="twist", seq=8, priority=100))
     assert fresh.verdict is Verdict.CLAMPED
     assert apply.last == (.1, .1), "resume must slew from the confirmed zero baseline"
+
+
+def test_rearm_rejects_pre_resume_frames_without_renewing_or_resetting_admission():
+    clock, apply, holds = FakeClock(), Recorder(), []
+    sink = make_sink(clock, apply, on_watchdog=lambda: holds.append(True))
+    assert sink.submit(message(clock, [.1, .1], seq=7)).applied
+    clock.advance(198)
+    old = message(clock, [.1, .1], seq=8)
+    clock.advance(1)
+    sink.rearm(min_stamp_ms=clock.now)
+    sink.rearm(min_stamp_ms=clock.now - 1)
+    assert sink.validate(old).verdict is Verdict.REJECTED
+    assert sink.submit(old).verdict is Verdict.REJECTED
+    assert sink.stats()["counters"]["rejected"] == 1
+    replay = sink.submit(message(clock, [.1, .1], seq=7))
+    assert replay.verdict is Verdict.DROPPED and "seq" in replay.reason
+    other = sink.submit(message(clock, [.1, .1], source="other", priority=0))
+    assert other.verdict is Verdict.DROPPED and "outranked" in other.reason
+    assert len(apply.calls) == 1
+    clock.advance(1)
+    sink.tick()
+    assert holds == [True]
+    assert sink.submit(message(clock, [.1, .1], seq=8)).applied
+
+
+def test_rearm_after_construction_survives_reset_even_when_sequences_restart():
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, min_stamp_ms=clock.now)
+    frame = message(clock, [.1, .1])
+    assert sink.submit(frame).applied
+    clock.advance(1)
+    sink.rearm(min_stamp_ms=clock.now)
+    sink.reset()
+    assert sink.submit(frame).verdict is Verdict.REJECTED
+    assert sink.submit(message(clock, [.1, .1])).applied
+
+
+def test_rearm_invalid_barrier_preserves_existing_minimum():
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, min_stamp_ms=clock.now)
+    for invalid in (None, True, math.nan, math.inf, -1):
+        with pytest.raises(ValueError, match="min_stamp_ms"):
+            sink.rearm(min_stamp_ms=invalid)
+    assert sink.submit(message(clock, [.1, .1], stamp_ms=clock.now - 1)).verdict is Verdict.REJECTED
+    assert sink.submit(message(clock, [.1, .1])).applied
 
 
 def test_rebase_does_not_clear_a_latched_abort():
@@ -546,6 +639,61 @@ def test_active_expiry_uses_reported_lease_without_extending_future_stamps(obser
     assert sink.tick() is None
     assert holds == [outcome.expires_at_ms]
     assert sink.stats()["watchdog_strikes"] == 0
+
+
+@pytest.mark.parametrize("elapsed, wall_change, remaining", [
+    (80, -10, 20), (20, 50, 50), (100, -10, 0), (10, -21, 0),
+])
+def test_remaining_ms_uses_same_frame_deadline_and_current_freshness(elapsed, wall_change, remaining):
+    wall, mono = FakeClock(1000), FakeClock(4000)
+    raw = _twist_descriptor()
+    raw["rate"].update(max_command_ttl_ms=120, max_obs_age_ms=500)
+    msg = message(wall, [0.1, 0.1], mode="twist", stamp_ms=980, obs_stamp_ms=980, ttl_ms=200)
+
+    def apply(values, gripper):
+        assert sink.remaining_ms(msg) == 100
+        assert sink.remaining_ms(dict(msg)) == 0  # Same fields, different object.
+        assert sink.remaining_ms(dict(msg, seq=2)) == 0
+        mono.advance(elapsed)
+        wall.advance(wall_change)
+        assert sink.remaining_ms(msg) == remaining
+
+    sink = ControlSink(raw, apply, clock=mono, wall_clock=wall, hold_on_command_expiry=True,
+                       future_tolerance_ms=0, require_live_lease=True)
+    initial = sink.stats()
+    assert sink.remaining_ms(msg) == 100
+    assert sink.remaining_ms(dict(msg, obs_stamp_ms=530)) == 30
+    assert sink.remaining_ms(dict(msg, ttl_ms=-1)) == 0
+    assert sink.stats() == initial
+    result = sink.submit(msg)
+    assert result.applied and result.expires_at_ms == 4100
+    assert sink.remaining_ms(msg) == 0  # Outside apply, consumed seq is stale again.
+    assert sink.stats()["counters"] == {"applied": 1}
+
+
+def test_remaining_ms_restores_callback_context_on_nested_failure():
+    clock = FakeClock()
+    outer = message(clock, [0.1, 0.1], seq=1, ttl_ms=100)
+    inner = message(clock, [0.2, 0.2], seq=2, ttl_ms=50)
+
+    def apply(values, gripper):
+        if values[0] == 0.2:
+            assert sink.remaining_ms(outer) == 0
+            assert sink.remaining_ms(inner) == 50
+            clock.advance(10)
+            raise RuntimeError("inner refused")
+        with pytest.raises(RuntimeError, match="inner refused"):
+            sink.submit(inner)
+        assert sink.remaining_ms(outer) == 90
+        assert sink.remaining_ms(inner) == 0
+        raise RuntimeError("outer refused")
+
+    sink = make_sink(clock, apply)
+    with pytest.raises(RuntimeError, match="outer refused"):
+        sink.submit(outer)
+    assert not sink.stats()["active"] and not sink.stats()["counters"]
+    assert sink.remaining_ms(outer) == sink.remaining_ms(inner) == 0
+    assert sink.remaining_ms(dict(inner, seq=3)) == 40
 
 
 def test_command_expiry_at_watchdog_boundary_holds_without_watchdog_strike():

@@ -189,10 +189,10 @@ class ControlledSpatialMapNode:
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from unitree_sdk2py.idl.sensor_msgs.msg.dds_ import PointCloud2_
             map_sub = ChannelSubscriber("rt/unitree/slam_mapping/points", PointCloud2_)
-            map_sub.Init(self._on_mapping_cloud, 10)
+            map_sub.Init(self._on_mapping_cloud, 10, latest_only=True)
             self._dds_subs.append(map_sub)
             reloc_sub = ChannelSubscriber("rt/unitree/slam_relocation/points", PointCloud2_)
-            reloc_sub.Init(self._on_relocation_cloud, 10)
+            reloc_sub.Init(self._on_relocation_cloud, 10, latest_only=True)
             self._dds_subs.append(reloc_sub)
             print("[ControlledSpatialMap] subscribed SLAM point clouds")
         except Exception as e:

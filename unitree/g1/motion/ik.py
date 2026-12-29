@@ -44,6 +44,26 @@ LOCKED_JOINT_NAMES = (
 )
 
 
+def _check_ipopt_backend(casadi):
+    """Load the numerical backend without submitting a robot pose.
+
+    The first factorization can include expensive cold initialization. Check a
+    bounded problem with a known solution during startup, before the real IK
+    self-test. No joint data, filter state or readiness come from this probe.
+    """
+    x = casadi.SX.sym("x", 2)
+    probe = casadi.nlpsol(
+        "g1_ipopt_check", "ipopt", {"x": x, "f": casadi.sumsqr(x - 1)},
+        {"print_time": False, "ipopt.sb": "yes", "ipopt.print_level": 0,
+         "ipopt.max_iter": 10},
+    )
+    result = probe(x0=0, lbx=-2, ubx=2)
+    if not probe.stats()["success"] or not np.allclose(
+        np.asarray(result["x"]).reshape(2), [1., 1.], rtol=0, atol=1e-6
+    ):
+        raise RuntimeError("G1_23 IPOPT backend check failed")
+
+
 class PinocchioIk:
     """Ten-joint dual-arm IK with adapted PR152 pose cost and torque model."""
 
@@ -199,6 +219,7 @@ class PinocchioIk:
         self._var_q_last = var_q_last
         self._param_left = param_left
         self._param_right = param_right
+        self._backend_checked = False
 
     def ready(self) -> bool:
         """Return true only after one real IPOPT solve has succeeded."""
@@ -231,6 +252,9 @@ class PinocchioIk:
         with self._lock:
             self._ready = False
             self._warmup_ms = None
+            if not self._backend_checked:
+                _check_ipopt_backend(self._casadi)
+                self._backend_checked = True
             left, right = self._current_targets_locked(current_q)
             self._history.clear()
             self._last_q = current_q.copy()

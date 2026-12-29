@@ -32,4 +32,22 @@ class LowState_(idl.IdlStruct, typename="unitree_hg.msg.dds_.LowState_"):
     reserve: types.array[types.uint32, 4]
     crc: types.uint32
 
+    @classmethod
+    def prepare_decoder(cls):
+        # Cache only the layout verdict. On mismatch deserialize still
+        # delegates to IDL and warns once on the first matching wire format.
+        from ._low_state_cdr import _compatible
+        _compatible(cls)
+
+    @classmethod
+    def deserialize(cls, data, has_header=True, use_version_2=None):
+        # G1 driver extension. Keep all other representations and the public
+        # error contract on CycloneDDS's generated implementation.
+        if has_header is True and use_version_2 is None:
+            from ._low_state_cdr import decode_if_compatible
+            result = decode_if_compatible(cls, data)
+            if result is not None:
+                return result
+        return super().deserialize(data, has_header=has_header, use_version_2=use_version_2)
+
 

@@ -200,7 +200,8 @@ def _stub_low_state(monkeypatch, deliver=True):
         def __init__(self, topic, kind):
             self.topic = topic
 
-        def Init(self, callback, depth):  # noqa: N802 —— SDK 的大小写
+        def Init(self, callback, depth, *, latest_only):  # noqa: N802 —— SDK 的大小写
+            assert latest_only is True
             if deliver:
                 callback(_FakeLowState())
 
@@ -282,7 +283,8 @@ def test_the_low_state_subscriber_is_closed_after_the_one_frame(monkeypatch):
         def __init__(self, topic, kind):
             pass
 
-        def Init(self, callback, depth):  # noqa: N802
+        def Init(self, callback, depth, *, latest_only):  # noqa: N802
+            assert latest_only is True
             callback(_FakeLowState())
 
         def Close(self):  # noqa: N802
@@ -309,7 +311,8 @@ def test_the_subscriber_is_closed_even_when_no_frame_arrives(monkeypatch):
         def __init__(self, topic, kind):
             pass
 
-        def Init(self, callback, depth):  # noqa: N802
+        def Init(self, callback, depth, *, latest_only):  # noqa: N802
+            assert latest_only is True
             pass                       # 什么都不送
 
         def Close(self):  # noqa: N802
@@ -345,7 +348,8 @@ def test_the_machine_type_is_echoed_back_or_the_robot_ignores_us(monkeypatch):
         def __init__(self, topic, kind):
             pass
 
-        def Init(self, callback, depth):  # noqa: N802
+        def Init(self, callback, depth, *, latest_only):  # noqa: N802
+            assert latest_only is True
             callback(_Frame())
 
         def Close(self):  # noqa: N802
@@ -384,7 +388,8 @@ def test_a_joint_the_robot_does_not_have_refuses_the_start(monkeypatch):
         def __init__(self, topic, kind):
             pass
 
-        def Init(self, callback, depth):  # noqa: N802
+        def Init(self, callback, depth, *, latest_only):  # noqa: N802
+            assert latest_only is True
             callback(_Arm5Frame())
 
         def Close(self):  # noqa: N802
@@ -421,7 +426,8 @@ def test_the_waist_check_follows_the_variant_too(monkeypatch):
         def __init__(self, topic, kind):
             pass
 
-        def Init(self, callback, depth):  # noqa: N802
+        def Init(self, callback, depth, *, latest_only):  # noqa: N802
+            assert latest_only is True
             callback(_Arm5Frame())
 
         def Close(self):  # noqa: N802
@@ -489,7 +495,8 @@ def _stub_dex1(monkeypatch, *, internal, external, seen=None):
             if seen is not None:
                 seen.append(topic)
 
-        def Init(self, callback, depth):  # noqa: N802
+        def Init(self, callback, depth, *, latest_only):  # noqa: N802
+            assert latest_only is True
             if self.topic == arm_sdk.LOW_STATE_TOPIC:
                 callback(_Frame())
             elif external:

@@ -9,8 +9,10 @@ import time
 from uuid import uuid4
 
 try:
+    from .loco_servo import pause_loco_servo
     from .relative_feedback import RelativeController, MotionSafety, SafetyViolation
 except ImportError:
+    from loco_servo import pause_loco_servo
     from relative_feedback import RelativeController, MotionSafety, SafetyViolation
 
 
@@ -65,6 +67,7 @@ class LocoRelativeMovePlugin:
         # Optional streaming velocity actuator (loco_servo); explicit motions
         # pause it first so two cards never fight over the same base controller.
         self._loco_servo = None
+        self._pause_servo = None
         self.diagnostics_dir = Path(config.get('diagnostics_dir', '/tmp/g1-relative-motion'))
         self.command_lock = threading.RLock()
         # Serialize callers across the entire handoff, including the feedback
@@ -92,24 +95,9 @@ class LocoRelativeMovePlugin:
         return self.active is not None
 
     def set_loco_servo(self, servo) -> None:
-        """Wire the streaming velocity card so this one can pause it (see `_pause_loco_servo`)."""
+        """Wire the stream directly. SmartMotion cannot see its ownership."""
         self._loco_servo = servo
-
-    def _pause_loco_servo(self) -> None:
-        """Hand the base over from a running policy stream to this explicit motion.
-
-        `LocoPlugin` already does this for `loco`'s own moves, but `can_start`
-        here only reports SmartMotion / explicit-loco ownership — it does not see
-        loco_servo at all. Without this, starting a point move while a velocity
-        stream is live leaves two writers on one chassis. An explicit instruction
-        outranks a running policy, never the other way round.
-        """
-        servo = getattr(self, "_loco_servo", None)
-        if servo is not None:
-            try:
-                servo.dispatch("pause", {})
-            except Exception as exc:
-                print(f"[loco_relative_move] Failed to pause loco_servo: {exc}", flush=True)
+        self._pause_servo = getattr(servo, "pause_for_interrupt", None)
 
     def get_tools(self):
         return [{
@@ -226,7 +214,9 @@ class LocoRelativeMovePlugin:
             # Take the base from a running velocity stream before, not after,
             # committing to this motion. A no-op or an already-busy refusal
             # above must not brake a policy that was running fine.
-            self._pause_loco_servo()
+            error = pause_loco_servo(self._loco_servo)
+            if error:
+                return error
             if self.can_start:
                 try:
                     ownership = self.can_start()
@@ -272,6 +262,10 @@ class LocoRelativeMovePlugin:
         return state
 
     def dispatch_base(self, plugin, action, args):
+        # This interrupt only brakes the peer. A concurrent start/resume
+        # holding handoff_lock may be waiting for SmartMotion IPC.
+        if plugin is self._loco_servo and action == "pause" and callable(self._pause_servo):
+            return self._pause_servo()
         with self.handoff_lock:
             return self._dispatch_base(plugin, action, args)
 

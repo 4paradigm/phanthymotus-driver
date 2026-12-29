@@ -34,7 +34,10 @@ ENV CYCLONEDDS_HOME=/opt/cyclonedds
 ENV LD_LIBRARY_PATH=/opt/cyclonedds/lib:${LD_LIBRARY_PATH}
 
 COPY requirements.txt /work/requirements.txt
-RUN python3 -m pip install --no-cache-dir -i ${PYPI_MIRROR} -r /work/requirements.txt
+# The cloud runner currently starts pytest in this image without installing
+# per-driver test requirements. Remove the second file and -r when it does.
+COPY tests/requirements.txt /work/tests/requirements.txt
+RUN python3 -m pip install --no-cache-dir -i ${PYPI_MIRROR} -r /work/requirements.txt -r /work/tests/requirements.txt
 
 # PyPI's pin wheel omits CasADi bindings; use the verified ARM64 build artifact.
 ARG PIN_WHEEL_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/pinocchio/pin-4.1.0-0-cp310-cp310-manylinux_2_35_aarch64.whl

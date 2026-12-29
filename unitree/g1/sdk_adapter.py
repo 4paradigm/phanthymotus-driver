@@ -1,15 +1,36 @@
 """G1-owned extensions composed from the bundled SDK's existing interfaces.
 
-No global SDK patches or new DDS participant. A subscriber owns its channel and,
+No global monkey patches or new DDS participant. A subscriber owns its channel and,
 only when a handler is supplied, a bounded-read thread. LowStateSource keeps its
-own reader thread. SDK RPC callbacks and other subscriptions remain unchanged.
+own reader thread. Scheduling is configured only at dedicated process startup.
 """
+from contextlib import closing
 import json
 import logging
+import os
+import sys
 import threading
+import time
 
 
 _read_context = threading.local()
+
+
+def configure_feedback_scheduling():
+    """Give peer readers a chance to run during CPU-bound Python IDL decoding.
+
+    The usual 5 ms GIL interval spans five samples at 1 kHz. A latest-only
+    reader cannot recover an overwritten sample. This is a process-wide
+    scheduling hint, not a deadline or a change to DDS history or timeouts.
+    Never change the host on import or lengthen an already shorter interval.
+    """
+    if os.environ.get('G1_FEEDBACK_SCHEDULING') == 'system':
+        logging.getLogger(__name__).info("G1 feedback keeps interpreter switch interval %.6g s",
+                                        sys.getswitchinterval())
+        return
+    half_period = .0005
+    if sys.getswitchinterval() > half_period:
+        sys.setswitchinterval(half_period)
 
 
 class _EmptyReadFilter(logging.Filter):
@@ -88,6 +109,11 @@ class FeedbackSubscriber:
 
     def _read_loop(self, handler):
         try:
+            if self.consume_stream(handler, self._closed):
+                return
+            # Older SDKs only support one bounded read at a time.
+            logging.getLogger(__name__).warning(
+                "IterRead unavailable for %s; falling back to bounded SDK Read", self._topic)
             while not self._closed.is_set():
                 sample = self.Read()
                 if self._closed.is_set():
@@ -99,6 +125,45 @@ class FeedbackSubscriber:
         except Exception:
             # No fresh callback on failure; consumers retain their stale guards.
             logging.getLogger(__name__).exception('Feedback reader failed: %s', self._topic)
+
+    def consume_stream(self, handler, stopped):
+        """Consume on the caller's reader thread. False requests legacy Read."""
+        iterate = getattr(self._channel, "IterRead", None)
+        if not callable(iterate):
+            return False
+        from cyclonedds.internal import InvalidSample
+        from cyclonedds.core import DDSException
+
+        last_warning = None
+
+        def read_batch():
+            nonlocal last_warning
+            # Only transport errors restart the wait. A failing application
+            # handler must not be interpreted as an idle reader or replayed.
+            try:
+                yield from iterate(.1)
+            except TimeoutError:
+                pass
+            except DDSException as exc:
+                now = time.monotonic()
+                if last_warning is None or now - last_warning >= 5.:
+                    logging.getLogger(__name__).warning("Feedback DDS error on %s: %s", self._topic, exc)
+                    last_warning = now
+                stopped.wait(.01)
+
+        # CycloneDDS 0.10.5 take_one creates a new WaitSet/ReadCondition per
+        # sample. Reuse them until idle, without adding a listener or queue.
+        while not stopped.is_set():
+            with closing(read_batch()) as stream:
+                for sample in stream:
+                    if stopped.is_set():
+                        return True
+                    if sample is not None and not isinstance(sample, InvalidSample):
+                        handler(sample)
+                    if stopped.is_set():
+                        return True
+            stopped.wait(.001)
+        return True
 
     def Close(self):
         with self._lifecycle_lock:

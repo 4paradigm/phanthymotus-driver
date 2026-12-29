@@ -5,6 +5,7 @@ Calibration is deliberately synthetic and cannot be used for physical acceptance
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import time
 
@@ -14,6 +15,8 @@ import pytest
 pytest.importorskip('casadi', reason='G1 requires CasADi 3.8.1')
 pytest.importorskip('pinocchio.casadi', reason='G1 requires CasADi-enabled Pinocchio 4.1.0')
 DRIVER=Path(__file__).resolve().parents[1]
+if __name__ == '__main__':
+    sys.path.insert(0, str(DRIVER.parent.parent))  # common.motion in a source checkout
 sys.path.insert(0,str(DRIVER))
 from motion.kinematics import IK
 from motion.worker import NumericalWorker
@@ -39,6 +42,31 @@ def test_real_solver_retains_five_dof_objective_and_complete_q(tmp_path):
     result=np.asarray(solver.solve(solver.palms(desired),q,q,deadline_monotonic=time.monotonic()+.3))
     assert result.shape==(10,) and np.max(np.abs(result))>.02
     assert len(solver.last_envelope['lower'])==10 and len(solver.residual)==2
+
+
+def test_backend_check_cannot_mark_ik_ready_or_hide_a_failed_solve(tmp_path, monkeypatch):
+    solver = IK(profile(tmp_path))
+    q = np.zeros(10)
+
+    def fail_load(*args):
+        raise RuntimeError('backend unavailable')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(solver.ik._casadi, 'nlpsol', fail_load)
+        with pytest.raises(RuntimeError, match='backend unavailable'):
+            solver.self_test(q)
+    assert not solver.ik.ready()
+    assert not solver.ik._backend_checked
+
+    def fail_actual_solve(*args):
+        raise ValueError('ik_not_converged')
+
+    monkeypatch.setattr(solver.ik, 'solve', fail_actual_solve)
+    with pytest.raises(ValueError, match='ik_not_converged'):
+        solver.self_test(q)
+    assert solver.ik._backend_checked
+    assert not solver.ik.ready()
+    assert solver.ik.snapshot()['history_depth'] == 0
 
 
 def test_real_g1_process_has_only_ten_joint_result_and_two_eef(tmp_path):
@@ -98,6 +126,8 @@ def test_card_configures_empty_arm_and_keeps_previous_on_invalid_candidate(tmp_p
 def test_rejected_joint_envelope_cannot_contaminate_next_valid_target(tmp_path, monkeypatch):
     solver=IK(profile(tmp_path))
     q=np.zeros(10)
+    assert solver.self_test(q)['ready']
+    assert solver.ik.snapshot()['history_depth']==0
     targets=solver.palms(q)
     envelope=solver.motion_envelope
     def reject(*args, **kwargs):
@@ -113,9 +143,22 @@ def test_rejected_joint_envelope_cannot_contaminate_next_valid_target(tmp_path, 
 
 
 def test_inward_targets_remain_valid_and_joint_limits_are_enforced(tmp_path):
+    # IPOPT accounts process CPU. Like NumericalWorker, keep unrelated pytest
+    # threads out of the solver process. No retry or change to the 65 ms cap.
+    result = subprocess.run([sys.executable, str(Path(__file__).resolve()), str(tmp_path)],
+                            capture_output=True, text=True, errors='replace', timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'inward and joint limit checks passed' in result.stdout.splitlines()
+
+
+def _check_inward_targets(tmp_path):
     solver=IK(profile(tmp_path))
     q=np.array([.2037558,.28927523,.05398893,1.03511345,-.07312774,
                 .22553113,-.3246167,.02247042,.80643052,.08557935])
+    # Mirror worker startup before the timed solve. The self-test performs
+    # a real zero-motion solve and resets history; no solve is retried.
+    assert solver.self_test(q)['ready']
+    assert solver.ik.snapshot()['history_depth']==0
     targets=[t.copy() for t in solver.palms(q)]
     targets[0][1,3]-=.3;targets[1][1,3]+=.3
     assert len(solver.solve(targets,q,q,deadline_monotonic=time.monotonic()+1))==10
@@ -197,3 +240,10 @@ def test_real_alignment_and_joint_replay_envelope_without_hardware(tmp_path):
             worker.joint_envelope(q, q, [100.]*10)
     finally:
         worker.close()
+
+
+if __name__ == '__main__':
+    if not __debug__:
+        raise RuntimeError('IK regression requires assertions')
+    _check_inward_targets(Path(sys.argv[1]))
+    print('inward and joint limit checks passed')

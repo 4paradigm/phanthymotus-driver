@@ -21,6 +21,9 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import numpy  # noqa: F401  Load device.py's compiled dependency before patching sys.modules.
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -103,6 +106,8 @@ def install_stubs():
                         "cyclonedds.idl.annotations": ann, "cyclonedds.idl.types": tps})
 
 
+# Limit the ROS, DDS and SDK stubs to this import. Other tests use real ROS.
+@patch.dict(sys.modules)
 def load_device():
     install_stubs()
     spec = importlib.util.spec_from_file_location("g1_device_under_test", ROOT / "device.py")
@@ -113,7 +118,7 @@ def load_device():
 
 
 DEV = load_device()
-import sport_mode_state as SMS  # noqa: E402  (needs the stubs installed first)
+SMS = DEV._SMS  # Same sport_mode_state instance loaded with the IDL stubs.
 
 
 # ── Fakes ───────────────────────────────────────────────────────────────────
