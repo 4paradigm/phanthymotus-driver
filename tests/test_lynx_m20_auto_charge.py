@@ -142,6 +142,36 @@ class TestDirectDock:
         assert self.card.busy
         assert not self.update(0)["busy"]
 
+    def test_external_stop_lying_never_commands_stand(self):
+        self.basic.update(MotionState=4, HES=0)
+        with pytest.raises(RuntimeError, match="MotionState=4"):
+            self.run("dock")
+        result = self.run("rearm", confirm=True)
+        assert not result["rearmed"] and not result["soft_estop_latched"]
+        assert "MotionState=4" in result["message"]
+        assert "17" in result["message"]
+        self.request.assert_not_called()
+
+    def test_no_latch_does_not_skip_hardware_stop(self):
+        self.basic["HES"] = 1
+        with pytest.raises(RuntimeError, match="HES=1"):
+            self.run("rearm", confirm=True)
+        self.request.assert_not_called()
+
+    def test_rearm_while_lying_still_requires_standing_feedback(self):
+        self.card.latch_estop()
+        assert self.run("status")["soft_estop_latched"]
+        self.now += 1
+        self.basic["MotionState"] = 4
+        result = self.run("rearm", confirm=True)
+        assert result["rearmed"] and not result["soft_estop_latched"]
+        with pytest.raises(RuntimeError, match="MotionState=4"):
+            self.run("dock")
+        self.request.assert_not_called()
+        self.basic["MotionState"] = 17
+        self.run("dock")
+        assert self.request.call_args_list == [DOCK]
+
     def test_rearm_before_exit(self):
         self.basic["Charge"] = 2
         self.bundle.dispatch("motion", {"action": "soft_estop"})

@@ -152,21 +152,46 @@ class AutoCharge:
             self._stopped_at = self.clock()
             self.estop.set()
 
+    @staticmethod
+    def _dock_blockers(basic, charge):
+        blockers = []
+        if basic.get("Version") != "PRO":
+            blockers.append(f"Version={basic.get('Version')}（需要 PRO）")
+        if charge:
+            blockers.append(f"Charge={charge}（需要 0）")
+        mode = basic.get("ControlUsageMode")
+        if type(mode) is not int or mode not in (0, 1):
+            blockers.append(f"ControlUsageMode={mode}（需要手动或导航模式 0/1）")
+        state = basic.get("MotionState")
+        if type(state) is not int or state != 17:
+            blockers.append(f"MotionState={state}（需现场确认安全并恢复站立，等待反馈 17）")
+        return blockers
+
     def _rearm(self):
         # A local acknowledgement only. Never discard an uncertain write.
         with self._stop_lock:
-            if not self.estop.is_set() or self._stopped_at is None:
-                raise RuntimeError("no soft E-stop to rearm")
+            latched = self.estop.is_set()
             nav = self._report(7, "NavStatus")["Status"]
             basic = self._report(6, "BasicStatus")
-            if (min(self.raw[key][0] for key in ("1002/6", "1002/7")) <= self._stopped_at
-                    or self.nodes.motion_active() or type(nav) is not int or nav != 0
-                    or type(basic.get("HES")) is not int or basic["HES"] != 0
+            hes = basic.get("HES")
+            if type(hes) is not int or hes != 0:
+                raise RuntimeError(f"E-stop: HES={hes}，未确认硬件急停解除，rearm 无法解除硬件急停")
+            stamp = min(self.raw[key][0] for key in ("1002/6", "1002/7"))
+            if latched and (self._stopped_at is None or stamp <= self._stopped_at):
+                raise RuntimeError("E-stop: 等待急停后的新底盘与导航反馈")
+            if (self.nodes.motion_active() or type(nav) is not int or nav != 0
                     or type(basic.get("Charge")) is not int or basic["Charge"] not in range(4)):
                 raise RuntimeError("verify E-stop release and fresh chassis feedback")
-            self.estop.clear()
-            self._stopped_at = None
-        return self._state(self._activity())
+            if latched:
+                self.estop.clear()
+                self._stopped_at = None
+        result = self._state(self._activity())
+        message = "已清除本驱动软急停标记" if latched else "本驱动没有软急停标记，无需重复 rearm"
+        message += "。rearm 不执行起立或进桩。"
+        blockers = self._dock_blockers(basic, basic["Charge"])
+        if blockers:
+            message += "进桩条件未满足：" + "，".join(blockers)
+        return dict(result, rearmed=latched, message=message)
 
     def _feedback(self):
         nav = self._report(7, "NavStatus")["Status"]
@@ -196,10 +221,9 @@ class AutoCharge:
         if action != "reset" and (type(basic.get("Sleep")) is not int or basic["Sleep"] != 0):
             raise RuntimeError("docking and exit require fresh awake feedback")
         if action == "dock":
-            if (charge or basic.get("Version") != "PRO" or basic.get("MotionState") != 17
-                    or basic.get("ControlUsageMode") not in (0, 1)
-                    or any(type(basic.get(k)) is not int for k in ("MotionState", "ControlUsageMode"))):
-                raise RuntimeError("direct docking requires awake, standing, idle Pro in manual/navigation mode")
+            blockers = self._dock_blockers(basic, charge)
+            if blockers:
+                raise RuntimeError("未发进桩指令：" + "，".join(blockers))
         elif action == "cancel" and charge not in (1, 2, 3):
             raise RuntimeError(f"当前状态不允许退桩 (Charge={charge})，未发送指令")
         elif action == "reset" and (charge or self.phase not in (*_IDLE, "unknown")):
@@ -352,7 +376,7 @@ class AutoCharge:
             charge = body["Items"]["BasicStatus"]["Charge"]
             result["message"] = ("退桩指令已受理，等待机器人上报新状态" if self._awaiting_feedback()
                                  else f"等待退桩完成，机器人仍上报 Charge={charge}")
-        return dict(result, phase=phase, mode="direct", busy=activity is not None,
+        return dict(result, phase=phase, soft_estop_latched=self.estop.is_set(), mode="direct", busy=activity is not None,
                     ready=self.ready, attempt=self.attempt, error=self.error or self._start_error or issue,
                     currents_a=currents, battery_age_s=None if stamp is None else now - stamp,
                     reports={k: dict(age_s=now-t, raw=v) for k, (t, v) in self.raw.items()})
