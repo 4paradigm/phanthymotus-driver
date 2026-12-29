@@ -41,18 +41,13 @@ def configure_body_dds(path, config):
 
 
 def apply_auto_charge_profile(config):
-    """Select an explicit, image-bundled bench profile; never enable implicitly."""
+    """The legacy positive-test profile now matches the shipped Pro defaults."""
     profile = os.environ.get("M20_AUTO_CHARGE_PROFILE", "").strip()
     if not profile:
         return
-    if profile != "positive-test":
-        raise ValueError("Unknown M20_AUTO_CHARGE_PROFILE")
-    if resolve_model_variant(config) != "pro":
-        raise ValueError("M20 auto charge profile requires Pro")
-    if "CONFIG_PATH" in os.environ:
-        raise ValueError("Select either CONFIG_PATH or M20_AUTO_CHARGE_PROFILE")
-    config["auto_charge"] = {**config.get("auto_charge", {}),
-                             "enabled": True, "current_sign": 1}
+    if profile != "positive-test" or resolve_model_variant(config) != "pro" or "CONFIG_PATH" in os.environ:
+        raise ValueError("M20_AUTO_CHARGE_PROFILE supports only positive-test on Pro with bundled config")
+    config.setdefault("auto_charge", {}).update(enabled=True, current_sign=1)
 
 
 def main():

@@ -11,8 +11,8 @@ import threading
 import time
 from array import array
 
-from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
+from deep_robotics.lynx_m20.basic_server import BasicServerClient, request_charge
 from m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf, ordered_joints
 
 
@@ -750,7 +750,7 @@ class M20ChargePlugin:
         if action not in values:
             raise ValueError(f"Unsupported charging action: {action}")
         value = values[action]
-        if args.get("transport", "native") == "native": return self.nodes.native.request(2, 24, {"Charge": value})
+        if args.get("transport", "native") == "native": return request_charge(self.nodes.native, value)
         from drdds.msg import StdMsgInt32
         msg = StdMsgInt32(); msg.value = value; self.nodes.charge_pub.publish(msg)
         return {"state": "published", "topic": self.nodes.config["topics"]["charge"], "value": value}
@@ -907,16 +907,19 @@ def build_plugins(config, namespace, ros2):
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
-        if config.get("battery", {}).get("enabled", True) is True:
+        charging = config.get("auto_charge", {})
+        expose_battery = config.get("battery", {}).get("enabled", True) is True
+        if expose_battery or (nodes.is_pro and charging.get("enabled") is True):
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 
-            battery = M20BatteryPlugin(nodes, config, namespace)
-            battery.prepare_publisher()
-            plugins.append(battery)
+            nodes.battery = M20BatteryPlugin(nodes, config, namespace)
+            if expose_battery:
+                nodes.battery.prepare_publisher()
+            plugins.append(nodes.battery)
         if nodes.is_pro:
             from deep_robotics.lynx_m20.auto_charge import AutoCharge
 
-            nodes.auto_charge = AutoCharge(nodes, config.get("auto_charge", {}), namespace)
+            nodes.auto_charge = AutoCharge(nodes, charging, namespace)
             nodes.auto_charge.prepare_publisher()
             plugins.append(nodes.auto_charge)
         nodes.core.start()

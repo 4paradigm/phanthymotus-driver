@@ -144,6 +144,36 @@ class DeploymentTests(unittest.TestCase):
 
 
 class RuntimeIntegrationTests(unittest.TestCase):
+    def test_pro_uses_one_bms_subscription_even_without_battery_card(self):
+        from common.vendor_runtime import DriverBundle
+
+        modules = {k: Mock() for k in ("drdds.msg", "std_msgs.msg", "rclpy.clock", "rclpy.qos")}
+        for expose in (True, False):
+            nodes = SimpleNamespace(is_pro=True, streams={}, rtsp_streams={}, state_output=[],
+                                    motion_event_topic="/events", core=Mock(), robot=Mock())
+            config = {"battery": {"enabled": expose}, "auto_charge": {"enabled": True, "current_sign": 1}}
+            with self.subTest(expose=expose), patch.dict(sys.modules, modules), \
+                    patch.object(device, "M20Nodes", return_value=nodes), patch("threading.Thread"):
+                bundle = DriverBundle(device.build_plugins(config, "test", Mock()))
+                self.assertEqual(expose, "battery" in {t["name"] for t in bundle.get_all_tools()})
+                with patch.object(nodes.robot, "create_subscription", side_effect=RuntimeError("no BMS")):
+                    with self.assertRaisesRegex(RuntimeError, "no BMS"):
+                        nodes.auto_charge.start()
+                    self.assertFalse(nodes.auto_charge.ready)
+                nodes.battery.start()
+                nodes.auto_charge.start()
+                nodes.robot.create_subscription.assert_called_once()
+                receive = nodes.robot.create_subscription.call_args.args[2]
+                slot = SimpleNamespace(current=125, battery_level=52, voltage=7500, remaining_capacity=200,
+                                       nominal_capacity=450, cycles=10)
+                for data, amps in (([slot], [1.25]), ([slot, slot], [1.25, 1.25]),
+                                   ([slot, None], []), ([slot] * 3, [])):
+                    receive(SimpleNamespace(data=data))
+                    self.assertEqual(amps, nodes.auto_charge.status()["currents_a"])
+                nodes.auto_charge.stop()
+                nodes.battery.stop()
+                nodes.robot.destroy_subscription.assert_called_once()
+
     def test_factory_retains_manifest_and_pro_capabilities(self):
         from common.vendor_runtime import DriverBundle
 

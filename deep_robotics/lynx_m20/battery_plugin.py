@@ -29,6 +29,11 @@ class M20BatteryPlugin:
         self._last_published = None
         self._published_count = 0
         self._last_publish_error = None
+        self.on_sample = None
+
+    def get_tools(self):
+        # The BMS can serve auto_charge without exposing the optional Battery card.
+        return [self.get_tool()] if self._publisher is not None else []
 
     def _topic_out(self):
         return [{"topic": self._output_topic, "format": "data/json"}]
@@ -60,6 +65,8 @@ class M20BatteryPlugin:
                                    durability=DurabilityPolicy.VOLATILE)
             self._subscription = self._robot.create_subscription(
                 BatteryData, self._input_topic, self._receive, input_qos)
+            if self._publisher is None:
+                return
             try:
                 self._timer = self._robot.create_timer(
                     0.25, self._publish_if_changed, clock=Clock(clock_type=ClockType.STEADY_TIME))
@@ -84,6 +91,8 @@ class M20BatteryPlugin:
         with self._lock:
             if self._state != "closed":
                 self._monitor.observe(msg, self._monotonic(), self._wall_time())
+                if self.on_sample is not None:
+                    self.on_sample(self._monitor)
 
     def _publish_if_changed(self):
         from std_msgs.msg import String

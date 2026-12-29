@@ -68,6 +68,11 @@ class StreamDecoder:
         return frames
 
 
+def request_charge(native, value):
+    """Native charging command shared by the charging and auto_charge cards."""
+    return native.request(2, 24, {"Charge": value})
+
+
 class BasicServerClient:
     """可靠指令走 TCP，高频速度指令走 UDP，并用 1Hz 心跳接收状态上报。"""
 

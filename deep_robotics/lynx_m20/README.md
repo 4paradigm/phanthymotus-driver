@@ -130,52 +130,28 @@ standalone `lights` card. See
 
 ### M20 Pro reflector-relative direct docking (auto_charge)
 
-On M20 Pro the bundled config enables telemetry and assumes positive net charging
-current (+1), as measured on the test robot. Set M20_MODEL_VARIANT=pro. No test
-profile or config mount is needed. The legacy positive-test profile remains
-compatible. For different BMS polarity, supply a calibrated CONFIG_PATH instead.
-Do not combine a custom configuration with the test profile.
+Set `M20_MODEL_VARIANT=pro`. The bundled configuration assumes positive charging
+current (+1). For reversed BMS polarity, set `auto_charge.current_sign: -1` in
+`CONFIG_PATH`. The legacy `positive-test` profile requires the bundled config.
 
-Canvas offers only `dock` and `cancel`, with no additional inputs. Startup never
-initiates docking. Executing the first option (`dock`) immediately requests
-motion. First position the stationary robot at the dock, clear the area, retain
-emergency stop and release other motion controllers. There is no docking time
-limit or timed exit. Transport timeouts and feedback freshness checks still apply.
-An explicit `confirm_at_dock=false` from older clients vetoes docking.
+Canvas startup never moves the robot. Both actions require fresh robot reports,
+idle navigation, no competing motion and no E-stop.
 
-Use dock only for supervised direct docking. This delegates
-reflector-relative docking to the vendor charging controller (2/24 Charge=1).
-It requires fresh native BasicStatus and idle NavStatus, an awake standing Pro,
-no E-stop, idle charge and manual/navigation usage mode. No map goal, coordinates,
-localization confidence, route planning, automatic retry or fallback is used.
+- `dock` immediately requests reflector-relative docking (2/24 Charge=1).
+  Supervise the awake, standing Pro at the dock in manual or navigation mode,
+  clear the path and keep the emergency stop available. There is no route
+  planning, automatic retry or docking deadline.
+- `cancel` requests exit (2/24 Charge=0) for Charge=1 or 2, including docking
+  started by the handheld controller. Charge=3 means exit is already underway.
+  The driver suppresses duplicate requests and waits for a new idle report
+  before releasing the chassis. Acknowledgement alone cannot confirm exit.
 
-The driver publishes phase, errors, receive ages and BMS net current on
-`/<namespace>/lynx_m20/auto_charge/state` every 0.5 seconds. Charging requires
-Charge=2 and fresh calibrated net charging current. A phase of `evidence_lost`
-means the driver cannot confirm ongoing charging.
+The driver publishes `/<namespace>/lynx_m20/auto_charge/state` every 0.5 seconds.
+It shares one BMS subscription with the Battery card even when that card is
+hidden. `charging` requires Charge=2 and fresh net charging current. When that
+evidence expires, the phase becomes `evidence_lost`. An initial idle report can
+precede motion. A return to idle after an unconfirmed docking attempt reports
+`ended` with an error. For `unknown`, inspect the robot onsite before recovery.
 
-Executing `cancel` checks fresh navigation and charging reports even when the
-handheld controller initiated docking. With idle navigation, no conflicting
-motion and no E-stop, Charge=1 or 2 permits a single exit request (2/24 Charge=0).
-Charge=3 means exit is already underway. The driver waits for a new Charge=0
-report and idle navigation before releasing the chassis. Acknowledgement alone
-does not confirm physical exit. The phase changes from `cancelled_request`
-to `exiting` when the robot reports Charge=3. The driver also tracks an exit
-initiated by the handheld controller during a card-initiated docking cycle.
-Repeated clicks during exit do not resend the command. Refused or unconfirmed
-requests return errors to Canvas. Inspect the robot onsite if the controller
-reports `unknown` and retains the chassis.
-
-An idle report before the first sign of docking does not prove that the
-robot will stay still. If docking or verification was observed and the robot
-returns directly to idle before charging is confirmed, the driver reports
-`ended` with an error explaining that charging was unconfirmed.
-
-`status` and `reset` remain available to existing callers outside the dropdown.
-Reset requests a forced controller reset when motion and navigation are idle.
-
-Prior combined image release.261226.064b5a7 (adea190d) verified direct docking
-and actual charging onsite; 41.9 s to Charge=2, dual charging flags, positive
-net current and SOC increase, with intermittent >3 s battery receive age.
-This split revision has not been deployed. Map navigation charging is outside
-this Card, as are low-battery policy and dock discovery.
+Existing callers can still query `status`, veto docking with `confirm_at_dock=false`,
+or request a forced controller `reset` when motion and navigation are idle.
