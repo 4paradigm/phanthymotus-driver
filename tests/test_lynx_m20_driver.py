@@ -48,6 +48,8 @@ class FakeNative:
 
 class FakeNodes:
     run_motion = m20.M20Nodes.run_motion
+    send_charge = m20.M20Nodes.send_charge
+    auto_charge = None
 
     def __init__(self):
         self.native = FakeNative()
@@ -84,6 +86,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes._motion_condition = threading.Condition(threading.Lock())
         nodes._motion_command = None
         nodes._motion_shutdown = False
+        nodes.auto_charge = None
         nodes.chassis_command_lock = threading.Lock()
         nodes.sleep_interlock = False
         nodes.sleep_state_known = True
@@ -417,15 +420,15 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_charging_actions_have_distinct_names_and_keep_protocol(self):
         from unittest.mock import Mock
-        nodes = Mock()
-        nodes.run_motion.side_effect = lambda command, *args, **kwargs: command(*args)
+        nodes = FakeNodes()
+        nodes.native = Mock()
         plugin = m20.M20ChargePlugin(nodes)
         actions = plugin.get_tool()["inputSchema"]["properties"]["action"]["enum"]
         self.assertEqual({"start_charging", "stop_charging", "reset"}, set(actions))
         for action, value in (("start_charging", 1), ("stop_charging", 0), ("reset", 2)):
             plugin.dispatch(action, {"transport": "native"})
-            nodes.native.request.assert_called_with(2, 24, {"Charge": value})
-        nodes.reset_mock()
+            nodes.native.request.assert_called_with(2, 24, {"Charge": value}, before_send=None)
+        nodes.native.reset_mock()
         with self.assertRaises(ValueError):
             plugin.dispatch("unknown", {})
         nodes.native.request.assert_not_called()

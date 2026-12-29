@@ -157,30 +157,12 @@ the standalone `lights` card with `"off"`/`"on"` switch values. See
 
 M20 Pro 真机测试由作者报告已通过休眠卡流程。后续共享运动互锁的代码变更仍应在 M20 Pro 上复测运动、导航与休眠之间的切换。仓库中的离线回归和协议回读测试也已通过。
 
-### M20 Pro reflector-relative direct docking (auto_charge)
+## M20 Pro 桩前自动充电
 
-Set `M20_MODEL_VARIANT=pro`. The bundled configuration assumes positive charging
-current (+1). For reversed BMS polarity, set `auto_charge.current_sign: -1` in
-`CONFIG_PATH`. The legacy `positive-test` profile requires the bundled config.
+设置 `M20_MODEL_VARIANT=pro` 后，内置配置启用 `auto_charge`，默认充电电流为正。若现场 BMS 充电电流为负，请在自定义配置中设置 `auto_charge.current_sign: -1`。该卡与电池卡共用一个 BMS 订阅，隐藏电池卡仍可确认充电。订阅失败时，自动充电卡会提示故障，仅允许在机器人反馈满足安全条件时退桩。
 
-Canvas startup never moves the robot. Both actions require fresh robot reports,
-idle navigation, no competing motion and no E-stop.
+- `dock` 直接请求进桩。请先确认机器人已在反光柱桩前站立、通道清空、现场独占控制且急停可用。机器人须已唤醒，处于手动或导航模式，导航空闲且无其他运动。启动卡片不会触发进桩，驱动不规划路线、不自动重试，也不设进桩时限。
+- `cancel` 与原 `charging.stop_charging` 共用退桩检查。进桩中或充电中（`Charge=1/2`）可以从任一入口退桩，包括遥控器发起的充电。旧卡保留原生 TCP 和 ROS 2 两种传输。收到回执或发布成功仅表示指令已提交，退桩中（`Charge=3`）不会重复下发。
+- 新的空闲反馈确认退桩前，底盘互锁会拒绝新的运动、导航目标、进桩和休眠。停止运动、软急停、取消导航和只读查询仍可用。指令结果不明确（`unknown`）时请现场检查机器人，勿盲目重试。
 
-- `dock` immediately requests reflector-relative docking (2/24 Charge=1).
-  Supervise the awake, standing Pro at the dock in manual or navigation mode,
-  clear the path and keep the emergency stop available. There is no route
-  planning, automatic retry or docking deadline.
-- `cancel` requests exit (2/24 Charge=0) for Charge=1 or 2, including docking
-  started by the handheld controller. Charge=3 means exit is already underway.
-  The driver suppresses duplicate requests and waits for a new idle report
-  before releasing the chassis. Acknowledgement alone cannot confirm exit.
-
-The driver publishes `/<namespace>/lynx_m20/auto_charge/state` every 0.5 seconds.
-It shares one BMS subscription with the Battery card even when that card is
-hidden. `charging` requires Charge=2 and fresh net charging current. When that
-evidence expires, the phase becomes `evidence_lost`. An initial idle report can
-precede motion. A return to idle after an unconfirmed docking attempt reports
-`ended` with an error. For `unknown`, inspect the robot onsite before recovery.
-
-Existing callers can still query `status`, veto docking with `confirm_at_dock=false`,
-or request a forced controller `reset` when motion and navigation are idle.
+每 0.5 秒发布 `/<namespace>/lynx_m20/auto_charge/state`，也可通过 `status` 读取。仅当 `Charge=2` 且新鲜的电池净电流方向正确时上报 `charging`。充电证据失效会显示 `evidence_lost`，进桩后未确认充电就回到空闲会显示 `ended` 和错误信息。

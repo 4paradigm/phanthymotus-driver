@@ -4,7 +4,6 @@ import threading
 import time
 
 from common.vendor_runtime import action_schema, tool
-from deep_robotics.lynx_m20.basic_server import BasicServerClient, request_charge
 
 # Wire value, phase after acknowledgement, operator-facing action.
 _COMMANDS = {"dock": (1, "docking", "进桩"), "cancel": (0, "cancelled_request", "退桩"),
@@ -23,47 +22,25 @@ def _ack_codes(body):
     return codes if all(type(code) is int for code in codes) else []
 
 
-class _CheckedWrite:
-    """Keep the SDK's TCP lock and codec, checking only this request at sendall."""
-    request = BasicServerClient.request
-
-    def __init__(self, client, check):
-        self.client, self.check, self.started = client, check, False
-
-    def __getattr__(self, name):
-        return self if name == "_tcp" else getattr(self.client, name)
-
-    def recv(self, size):
-        return self.client._tcp.recv(size)
-
-    def sendall(self, frame):
-        self.check()
-        self.started = True
-        self.client._tcp.sendall(frame)
-
-
 class AutoCharge:
     def __init__(self, nodes, config, namespace, clock=time.monotonic):
         self.nodes, self.clock = nodes, clock
-        self.enabled = config.get("enabled") is True
+        self.enabled = config.get("enabled") is True and nodes.native.enabled
         sign = config.get("current_sign")
         self.sign = sign if type(sign) is int and sign in (-1, 1) else 0
         self.topic = f"/{namespace}/lynx_m20/auto_charge/state"
-        self.native = getattr(nodes, "native", None)
-        self._has_cache = self.enabled and isinstance(self.native, BasicServerClient)
-        self.lock = getattr(nodes, "_charge_controller_lock", None) or threading.RLock()
+        self.native = nodes.native
+        self.lock = nodes.chassis_command_lock
         self._lifecycle = threading.Lock()
         self.done, self.estop = threading.Event(), threading.Event()
         self.ready = self.dock_observed = False
         self.phase, self.attempt, self.raw = "idle", 0, {}
         self.sample = None, []
-        self._timer = self._publish_error = None
+        self._timer = self._start_error = self._publish_error = None
         self.submitted_at = self.error = None
 
     def _pending(self, command, stamp):
         # A newer acknowledgement invalidates idle reports from before that command.
-        if not self._has_cache:
-            return False
         ack, reply = self.native.report(*command)
         return (ack is not None and (stamp is None or stamp <= ack)
                 and not any(_ack_codes(reply["PatrolDevice"])))
@@ -71,7 +48,7 @@ class AutoCharge:
     def _activity(self):
         if self.phase not in _IDLE:
             return self.phase
-        if not self._has_cache:
+        if not self.enabled:
             return None
         stamp, push = self.native.report(1002, 6)
         if self._pending((2, 24), stamp):
@@ -89,9 +66,10 @@ class AutoCharge:
         return self._activity() is not None
 
     def get_tool(self):
-        return tool("auto_charge", "actuator", "M20 Pro reflector-relative direct docking",
-                    action_schema({"dock": ([], "立即进桩，仅限桩前、通道清空且独占控制时使用"),
-                                   "cancel": ([], "取消进桩或退出充电桩，包括遥控器发起的充电")}, {}),
+        schema = action_schema({"dock": ([], "立即进桩，仅限桩前、通道清空且独占控制时使用"),
+                                "cancel": ([], "取消进桩或退出充电桩，包括遥控器发起的充电")}, {})
+        schema["x-resource"] = "base"
+        return tool("auto_charge", "actuator", "M20 Pro reflector-relative direct docking", schema,
                     topic_out=[{"topic": self.topic, "format": "data/json"}])
 
     def prepare_publisher(self):
@@ -102,18 +80,19 @@ class AutoCharge:
 
     def start(self):
         with self._lifecycle:
-            if not self.enabled or self._timer is not None or self.done.is_set():
+            if not self.enabled or self.done.is_set():
                 return
             try:
                 from rclpy.clock import Clock, ClockType
-                if self.nodes.battery._subscription is None:
-                    raise RuntimeError("no BMS subscription")
-                self._timer = self.nodes.robot.create_timer(
-                    0.5, self._publish, clock=Clock(clock_type=ClockType.STEADY_TIME))
+                if self._timer is None:
+                    self._timer = self.nodes.robot.create_timer(
+                        0.5, self._publish, clock=Clock(clock_type=ClockType.STEADY_TIME))
             except Exception as exc:
-                self.error = f"回充卡启动失败：{exc}"
+                self._start_error = f"回充卡启动失败：{exc}"
                 raise
-            self.ready, self.error = True, None
+            # Exit still needs status tracking if the battery subscription failed.
+            self.ready = self.nodes.battery.subscribed
+            self._start_error = None if self.ready else "无 BMS 订阅，仅允许退桩"
 
     def stop(self):
         with self._lifecycle:
@@ -162,20 +141,19 @@ class AutoCharge:
         return self.submitted_at is not None and self.raw["1002/6"][0] <= self.submitted_at
 
     def _check(self, action):
-        peer = getattr(self.nodes, "navigation_charge", None)
-        if peer is not None and peer.busy:
-            raise RuntimeError("navigation_charge owns chassis")
-        if self.nodes._motion_command or self.nodes._active_motion:
+        if self.nodes.motion_active():
             raise RuntimeError("底盘有其他运动指令，请先停止运动")
         nav, basic, charge = self._feedback()
         if nav or self._pending((1003, 1), self.raw["1002/7"][0]):
             raise RuntimeError("导航尚未确认空闲，未发送回充指令")
         if self._pending((2, 24), self.raw["1002/6"][0]) or self._awaiting_feedback():
             raise RuntimeError("尚未收到上一条指令之后的新状态，未发送回充指令")
+        if action != "reset" and (type(basic.get("Sleep")) is not int or basic["Sleep"] != 0):
+            raise RuntimeError("docking and exit require fresh awake feedback")
         if action == "dock":
             if (charge or basic.get("Version") != "PRO" or basic.get("MotionState") != 17
-                    or basic.get("Sleep") != 0 or basic.get("ControlUsageMode") not in (0, 1)
-                    or any(type(basic.get(k)) is not int for k in ("MotionState", "Sleep", "ControlUsageMode"))):
+                    or basic.get("ControlUsageMode") not in (0, 1)
+                    or any(type(basic.get(k)) is not int for k in ("MotionState", "ControlUsageMode"))):
                 raise RuntimeError("direct docking requires awake, standing, idle Pro in manual/navigation mode")
         elif action == "cancel" and charge not in (1, 2, 3):
             raise RuntimeError(f"当前状态不允许退桩 (Charge={charge})，未发送指令")
@@ -185,36 +163,38 @@ class AutoCharge:
             raise RuntimeError("stopped or E-stop active")
         return charge
 
-    def _execute(self, action):
+    def _execute(self, action, transport):
         value, pending, label = _COMMANDS[action]
         if self._check(action) == 3:
             self.phase, self.error, self.submitted_at = "exiting", None, None
             return
+        sent = False
 
         def begin():
+            nonlocal sent
             if self._check(action) == 3:
                 raise RuntimeError("机器人正在退桩，未重复发送指令")
             if action == "dock":
                 self.attempt, self.dock_observed, self.sample = 1, False, (None, [])
             self.phase, self.error, self.submitted_at = "unknown", None, self.clock()
+            sent = True
 
-        client = self.native
-        if getattr(client, "enabled", True) is False:
-            raise RuntimeError("basic_server disabled")
-        if getattr(client.request, "__func__", None) is BasicServerClient.request:
-            client = _CheckedWrite(client, begin)
-        else:
-            begin()
         try:
-            body = request_charge(client, value)["PatrolDevice"]
+            reply = self.nodes.send_charge(value, transport, before_send=begin)
+            if not sent:
+                raise RuntimeError("basic_server disabled")
+            if self.done.is_set() or self.estop.is_set():
+                raise RuntimeError("stopped or E-stop active")
+            if transport == "ros2":
+                self.phase = pending
+                return reply
+            body = reply["PatrolDevice"]
             self.raw["2/24"] = self.clock(), body
             codes = _ack_codes(body)
             if not codes or (body["Type"], body["Command"]) != (2, 24):
                 raise ValueError("invalid acknowledgement")
-            if self.done.is_set() or self.estop.is_set():
-                raise RuntimeError("stopped or E-stop active")
         except Exception as exc:
-            if isinstance(client, _CheckedWrite) and not client.started:
+            if not sent:
                 raise
             raise RuntimeError(f"{label}指令回执未确认，机器人可能已开始移动，请现场检查：{exc}") from exc
         if any(codes):
@@ -224,6 +204,7 @@ class AutoCharge:
         self.phase = pending
         if action != "dock":
             self.submitted_at = self.raw["2/24"][0]
+        return reply
 
     def _has_current(self, now):
         stamp, currents = self.sample
@@ -283,7 +264,8 @@ class AutoCharge:
             except Exception as exc:
                 sample, issue = (None, []), f"BMS: {exc}"
         if not self.lock.acquire(blocking=False):
-            return None if advance else dict(ready=self.ready, busy=True, phase=self.phase, error=self.error)
+            return None if advance else dict(ready=self.ready, busy=True, phase=self.phase,
+                                              error=self.error or self._start_error)
         try:
             if sample is not None:
                 self.sample = sample
@@ -319,12 +301,12 @@ class AutoCharge:
             result["message"] = ("退桩指令已受理，等待机器人上报新状态" if self._awaiting_feedback()
                                  else f"等待退桩完成，机器人仍上报 Charge={charge}")
         return dict(result, phase=phase, mode="direct", busy=activity is not None,
-                    ready=self.ready, attempt=self.attempt, error=self.error or issue,
+                    ready=self.ready, attempt=self.attempt, error=self.error or self._start_error or issue,
                     currents_a=currents, battery_age_s=None if stamp is None else now - stamp,
                     reports={k: dict(age_s=now-t, raw=v) for k, (t, v) in self.raw.items()})
 
     def _publish(self):
-        if not self.ready:
+        if self.done.is_set():
             return
         try:
             state = self.tick()
@@ -338,33 +320,45 @@ class AutoCharge:
         # Canvas lifecycle calls never move the robot or wait on TCP.
         if action in ("info", "start", "stop"):
             state = "idle" if action == "stop" or self.done.is_set() else "ready"
-            if state == "ready" and not self.ready and self.error:
+            if state == "ready" and self._start_error:
                 state = "error"
             return {"state": state, **self.status(cached=True)}
         if action == "status":
             return self.status()
-        with self.lock:
-            if action not in _COMMANDS:
-                raise ValueError(action)
-            if not self.ready or not self.enabled:
-                raise RuntimeError("auto_charge disabled or unavailable")
-            if self.phase in _EXIT or self.phase == "reset_request":
-                raise RuntimeError("正在退桩或复位，未重复发送指令")
-            if action == "dock":
-                if self.phase not in _IDLE:
-                    raise RuntimeError("chassis busy")
-                if not self.sign:
-                    raise ValueError("calibrate current_sign first")
-                if args.get("confirm_at_dock", True) is not True or args.keys() - {"_tool_name", "confirm_at_dock"}:
-                    raise ValueError("dock requires onsite confirmation and accepts no other parameters")
-                self.attempt, self.raw = 0, {}
-            if action == "reset" and args.get("confirm", True) is not True:
-                raise ValueError("confirm=true required")
-            try:
-                self._execute(action)
-            except Exception as exc:
-                if action == "dock" and self.phase in _IDLE:
-                    self.phase = "failed"
-                self.error = str(exc)
-                raise RuntimeError(self.error) from exc
-            return self._state(self._activity())
+        return self.nodes.run_motion(self._command, action, args, allow_while_charging=True)
+
+    def cancel(self, transport):
+        """Use the legacy card's transport and retain its response envelope."""
+        if transport not in ("native", "ros2"):
+            raise ValueError(f"Unsupported charging transport: {transport}")
+        return self.nodes.run_motion(self._command, "cancel", {}, transport, allow_while_charging=True)
+
+    def _command(self, action, args, legacy_transport=None):
+        if action not in _COMMANDS:
+            raise ValueError(action)
+        if not self.enabled or self.done.is_set():
+            raise RuntimeError("auto_charge disabled or unavailable")
+        if not self.ready and (action != "cancel" or self._timer is None):
+            raise RuntimeError(self._start_error or "auto_charge unavailable")
+        if self.phase in _EXIT or self.phase == "reset_request":
+            raise RuntimeError("正在退桩或复位，未重复发送指令")
+        if action == "dock":
+            if self.phase not in _IDLE:
+                raise RuntimeError("chassis busy")
+            if not self.sign:
+                raise ValueError("calibrate current_sign first")
+            if args.get("confirm_at_dock", True) is not True or args.keys() - {"_tool_name", "confirm_at_dock"}:
+                raise ValueError("dock requires onsite confirmation and accepts no other parameters")
+            self.attempt, self.raw = 0, {}
+        if action == "reset" and args.get("confirm", True) is not True:
+            raise ValueError("confirm=true required")
+        try:
+            reply = self._execute(action, legacy_transport or "native")
+        except Exception as exc:
+            if action == "dock" and self.phase in _IDLE:
+                self.phase = "failed"
+            self.error = str(exc)
+            raise RuntimeError(self.error) from exc
+        if legacy_transport is not None and reply is not None:
+            return reply
+        return self._state(self._activity())

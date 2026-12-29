@@ -6,6 +6,7 @@ import os
 import queue
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,6 +49,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("domain_bridge.py", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
+        self.assertIn("auto_charge.py", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
@@ -64,32 +66,6 @@ class DeploymentTests(unittest.TestCase):
             with patch.dict(os.environ, {"M20_MODEL_VARIANT": invalid}, clear=True):
                 with self.assertRaises(ValueError):
                     device.resolve_model_variant({"model_variant": "pro"})
-
-    def test_pro_auto_charge_enabled_with_or_without_legacy_profile(self):
-        shipped = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
-        with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True):
-            entry.apply_auto_charge_profile(shipped)
-            self.assertEqual({"enabled": True, "current_sign": 1}, shipped["auto_charge"])
-        with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro",
-                                     "M20_AUTO_CHARGE_PROFILE": "positive-test"}, clear=True), \
-                patch.object(entry, "load_config", return_value=shipped), \
-                patch.object(entry, "configure_body_dds"), patch.object(entry, "run_driver") as runtime:
-            entry.main()
-            self.assertEqual({"enabled": True, "current_sign": 1},
-                             runtime.call_args.kwargs["config"]["auto_charge"])
-
-    def test_auto_charge_test_profile_rejects_unknown_standard_or_custom_config(self):
-        for variant, profile, custom in (("pro", "typo", False),
-                                          ("standard", "positive-test", False),
-                                          ("pro", "positive-test", True)):
-            env = {"M20_MODEL_VARIANT": variant, "M20_AUTO_CHARGE_PROFILE": profile}
-            if custom:
-                env["CONFIG_PATH"] = "/site/config.yaml"
-            config = {"auto_charge": {"enabled": False, "current_sign": 0}}
-            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
-                with self.assertRaises(ValueError):
-                    entry.apply_auto_charge_profile(config)
-                self.assertEqual({"enabled": False, "current_sign": 0}, config["auto_charge"])
 
     def test_body_profile_uses_kernel_route_without_lan_fallback(self):
         sock = Mock()
@@ -149,6 +125,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         modules = {k: Mock() for k in ("drdds.msg", "std_msgs.msg", "rclpy.clock", "rclpy.qos")}
         for expose in (True, False):
             nodes = SimpleNamespace(is_pro=True, streams={}, rtsp_streams={}, state_output=[],
+                                    native=device.BasicServerClient({}), chassis_command_lock=threading.Lock(),
                                     motion_event_topic="/events", core=Mock(), robot=Mock())
             config = {"battery": {"enabled": expose}, "auto_charge": {"enabled": True, "current_sign": 1}}
             with self.subTest(expose=expose), patch.dict(sys.modules, modules), \
@@ -157,7 +134,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 self.assertEqual(expose, "battery" in {t["name"] for t in bundle.get_all_tools()})
                 with patch.object(nodes.robot, "create_subscription", side_effect=RuntimeError("no BMS")):
                     with self.assertRaisesRegex(RuntimeError, "no BMS"):
-                        nodes.auto_charge.start()
+                        nodes.battery.start()
+                    nodes.auto_charge.start()
                     self.assertFalse(nodes.auto_charge.ready)
                 nodes.battery.start()
                 nodes.auto_charge.start()
@@ -177,6 +155,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         from common.vendor_runtime import DriverBundle
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual({"enabled": True, "current_sign": 1}, config["auto_charge"])
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
         removed = {"motion_info", "errors", "capabilities", "ros_graph", "device"}
@@ -192,7 +171,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
         }
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
-                robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
+                robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103", enabled=True)
+                native.report.return_value = (None, None)
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "deep_robotics.lynx_m20.domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
@@ -249,7 +229,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                                          card["topic_out"])
                                     if name == "imu":
                                         self.assertEqual([{"topic": f"{base}/imu", "format": "data/json"}], card["topic_out"])
-                                    start = "running" if card.get("topic_out") and name not in ("auto_charge", "navigation_charge") else "ready"
+                                    start = "running" if card.get("topic_out") and name != "auto_charge" else "ready"
                                     for action, state in (("info", "ready"), ("start", start), ("stop", "idle")):
                                         reply = bundle.dispatch(name, {"action": action})
                                         self.assertEqual(state, reply["state"])

@@ -40,19 +40,8 @@ def configure_body_dds(path, config):
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(path)
 
 
-def apply_auto_charge_profile(config):
-    """The legacy positive-test profile now matches the shipped Pro defaults."""
-    profile = os.environ.get("M20_AUTO_CHARGE_PROFILE", "").strip()
-    if not profile:
-        return
-    if profile != "positive-test" or resolve_model_variant(config) != "pro" or "CONFIG_PATH" in os.environ:
-        raise ValueError("M20_AUTO_CHARGE_PROFILE supports only positive-test on Pro with bundled config")
-    config.setdefault("auto_charge", {}).update(enabled=True, current_sign=1)
-
-
 def main():
     config = load_config(__file__)
-    apply_auto_charge_profile(config)
     name = str(config.get("name", ""))
     if resolve_model_variant(config) == "pro" and name and not name.endswith(" Pro"):
         config["name"] = f"{name} Pro"

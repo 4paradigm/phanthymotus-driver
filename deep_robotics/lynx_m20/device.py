@@ -12,7 +12,7 @@ import threading
 import time
 from array import array
 
-from deep_robotics.lynx_m20.basic_server import BasicServerClient, request_charge
+from deep_robotics.lynx_m20.basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
 from deep_robotics.lynx_m20.m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf, ordered_joints
 
@@ -123,7 +123,7 @@ class M20Nodes:
         self.nav_cmd_pub = self.robot.create_publisher(NavCmd, topics.get("nav_cmd", "/NAV_CMD"), 10)
         self.charge_pub = self.robot.create_publisher(StdMsgInt32, topics.get("charge", "/CHARGE"), 10)
         self.lock = threading.Lock()
-        self._charge_controller_lock = threading.RLock()
+        self.auto_charge = None
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
         self.values = {}
@@ -505,11 +505,25 @@ class M20Nodes:
             "age_s": age_s,
         }
 
+    def send_charge(self, value, transport="native", *, before_send=None):
+        if transport == "native":
+            return self.native.request(2, 24, {"Charge": value}, before_send=before_send)
+        if transport != "ros2":
+            raise ValueError(f"Unsupported charging transport: {transport}")
+        from drdds.msg import StdMsgInt32
+
+        msg = StdMsgInt32()
+        msg.value = value
+        if before_send is not None:
+            before_send()
+        self.charge_pub.publish(msg)
+        return {"state": "published", "topic": self.config["topics"]["charge"], "value": value}
+
     def motion_active(self):
         with self._motion_condition:
-            return self._motion_command is not None
+            return self._motion_command is not None or self._active_motion is not None
 
-    def run_motion(self, command, *args, allow_while_asleep=False):
+    def run_motion(self, command, *args, allow_while_asleep=False, allow_while_charging=False):
         # Never queue a new movement behind a sleep or wake command.
         if not self.chassis_command_lock.acquire(blocking=False):
             return {"state": "precondition_failed", "reason": "chassis_busy", "message": "The chassis is busy."}
@@ -521,6 +535,9 @@ class M20Nodes:
                     self.publish_motion_event("motion_command_blocked", reason="sleep_not_cleared")
                 return {"state": "precondition_failed", "reason": "sleep_not_cleared",
                         "message": "Wake the robot and wait for confirmation first."}
+            if not allow_while_charging and self.auto_charge is not None and self.auto_charge.busy:
+                return {"state": "precondition_failed", "reason": "chassis_busy",
+                        "message": "Charging is active. Wait for exit before moving the chassis."}
             return command(*args)
         finally:
             self.chassis_command_lock.release()
@@ -646,23 +663,6 @@ class M20StatePlugin:
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
 
 
-def chassis_guard(dispatch):
-    """Serialize local writes across either charging Card."""
-    def guarded(self, action, args):
-        controllers = [c for key in ("auto_charge", "navigation_charge")
-                       if (c := vars(self.nodes).get(key)) is not None]
-        if action == "soft_estop":
-            for c in controllers:
-                c.estop.set()
-        if not controllers or action in ("info", "status", "stopmotion", "soft_estop", "stop"):
-            return dispatch(self, action, args)
-        with controllers[0].lock:
-            if any(c.busy for c in controllers):
-                raise RuntimeError("charging controller owns chassis")
-            return dispatch(self, action, args)
-    return guarded
-
-
 class M20MotionPlugin:
     ACTIONS = {
         "stand": (["transport"], "起立；原生协议自动推进状态机，ROS 2 按 1→17 推进"),
@@ -700,9 +700,10 @@ class M20MotionPlugin:
         return tool("motion", "actuator", "山猫 M20 官方运动状态、步态和速度控制", schema)
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
-    @chassis_guard
     def dispatch(self, action, args):
         try:
+            if action == "soft_estop" and self.nodes.auto_charge is not None:
+                self.nodes.auto_charge.estop.set()
             if action in ("stand", "lie", "gait", "axis", "velocity"):
                 result = self.nodes.run_motion(self._dispatch, action, args)
             else:
@@ -797,28 +798,19 @@ class M20ChargePlugin:
         return tool("charging", "actuator", "山猫 M20 选配自主充电（机器人需已位于充电桩前）", schema)
     def start(self): pass
     def stop(self): pass
-    @chassis_guard
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
         values = {"stop_charging": 0, "start_charging": 1, "reset": 2}
         if action not in values:
             raise ValueError(f"Unsupported charging action: {action}")
-        # Reset clears the charging state. Only docking and undocking require motion.
+        transport = args.get("transport", "native")
+        controller = self.nodes.auto_charge
+        if action == "stop_charging" and controller is not None and controller.enabled:
+            return controller.cancel(transport)
         return self.nodes.run_motion(
-            self._send_charge, values[action], args.get("transport", "native"),
-            allow_while_asleep=action == "reset",
+            self.nodes.send_charge, values[action], transport, allow_while_asleep=action == "reset",
         )
-
-    def _send_charge(self, value: int, transport: str) -> dict:
-        if transport == "native":
-            return request_charge(self.nodes.native, value)
-        from drdds.msg import StdMsgInt32
-
-        msg = StdMsgInt32()
-        msg.value = value
-        self.nodes.charge_pub.publish(msg)
-        return {"state": "published", "topic": self.nodes.config["topics"]["charge"], "value": value}
 
 
 LIGHT_SWITCHES = {"off": False, "on": True}
@@ -1034,14 +1026,11 @@ class M20HibernatePlugin:
             return {"state": "idle"}
         if action not in ("hibernate", "wake"):
             raise ValueError(f"Unsupported hibernation action: {action}")
-        if not self.nodes.chassis_command_lock.acquire(blocking=False):
-            return {"state": "precondition_failed", "reason": "chassis_busy",
-                    "sleep_ready": False, "physical_state_confirmed": False,
-                    "message": "The chassis is busy. Try again shortly."}
-        try:
-            return self._execute(action)
-        finally:
-            self.nodes.chassis_command_lock.release()
+        result = self.nodes.run_motion(self._execute, action, allow_while_asleep=True,
+                                       allow_while_charging=action == "wake")
+        if result.get("reason") == "chassis_busy":
+            result.update(sleep_ready=False, physical_state_confirmed=False)
+        return result
 
     def _execute(self, action: str) -> dict:
         if action == "hibernate":
@@ -1134,7 +1123,6 @@ class M20ProNavigationPlugin:
         return tool("navigation", "actuator", "仅 M20 Pro：原生单点导航、取消、状态与定位初始化", schema)
     def start(self): pass
     def stop(self): pass
-    @chassis_guard
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}

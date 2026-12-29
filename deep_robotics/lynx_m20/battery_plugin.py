@@ -29,7 +29,11 @@ class M20BatteryPlugin:
         self._last_published = None
         self._published_count = 0
         self._last_publish_error = None
-        self.on_sample = None
+
+    @property
+    def subscribed(self):
+        with self._lock:
+            return self._subscription is not None
 
     def get_tools(self):
         # The BMS can serve auto_charge without exposing the optional Battery card.
@@ -91,8 +95,6 @@ class M20BatteryPlugin:
         with self._lock:
             if self._state != "closed":
                 self._monitor.observe(msg, self._monotonic(), self._wall_time())
-                if self.on_sample is not None:
-                    self.on_sample(self._monitor)
 
     def _publish_if_changed(self):
         from std_msgs.msg import String

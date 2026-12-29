@@ -1,45 +1,109 @@
-"""Exercise the public card dispatch with a controllable native report clock."""
+"""Exercise both charging cards through the SDK with a simulated robot."""
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import pytest
 
 from common.vendor_runtime import DriverBundle
+from deep_robotics.lynx_m20 import basic_server, device
 from deep_robotics.lynx_m20.auto_charge import AutoCharge
-from deep_robotics.lynx_m20.basic_server import BasicServerClient
+from deep_robotics.lynx_m20.basic_server import BasicServerClient, decode_frame, encode_frame
 
 DOCK = call(2, 24, {"Charge": 1})
 EXIT = call(2, 24, {"Charge": 0})
 
 
 class TestDirectDock:
-    def setup_method(self):
-        self.now = self.report_time = 10.0
+    @pytest.fixture(autouse=True)
+    def robot(self, monkeypatch):
+        self.now = 10.0
         self.basic = dict(Version="PRO", MotionState=17, HES=0, Sleep=0, ControlUsageMode=0, Charge=0)
         self.nav = 0
-        self.nodes = SimpleNamespace(native=Mock(), _motion_command=None, _active_motion=None)
-        self.nodes.native.report.side_effect = self.report
-        self.request = self.nodes.native.request
-        self.request.return_value = {"PatrolDevice": {"Type": 2, "Command": 24, "Items": {"ErrorCode": 0}}}
-        self.card = AutoCharge(self.nodes, {"enabled": True, "current_sign": 1}, "test", clock=lambda: self.now)
-        self.card.ready = True
-        self.bundle = DriverBundle([self.card])
+        self.nodes = object.__new__(device.M20Nodes)
+        self.nodes.chassis_command_lock = threading.Lock()
+        self.nodes.sleep_state_known, self.nodes.sleep_interlock = True, False
+        self.nodes._motion_command = self.nodes._active_motion = None
+        self.nodes._motion_condition = threading.Condition()
+        self.nodes.native = BasicServerClient({})
+        self.request = Mock(return_value={"ErrorCode": 0})
+        tcp = Mock()
+        monkeypatch.setattr(basic_server, "time", SimpleNamespace(monotonic=lambda: self.now))
+        monkeypatch.setattr("socket.create_connection", lambda *a, **kw: tcp)
 
-    def report(self, typ, cmd):
-        items = {"BasicStatus": dict(self.basic)} if cmd == 6 else {"NavStatus": {"Status": self.nav}}
-        return self.report_time, {"PatrolDevice": {"Type": typ, "Command": cmd, "Items": items}}
+        def reply(size):
+            mid, payload = decode_frame(tcp.sendall.call_args.args[0])
+            body = payload["PatrolDevice"]
+            typ, cmd = body["Type"], body["Command"]
+            if typ == 100:
+                return (encode_frame(mid, 100, 100)
+                        + encode_frame(0, 1002, 6, {"BasicStatus": self.basic})
+                        + encode_frame(0, 1002, 7, {"NavStatus": {"Status": self.nav}}))
+            return encode_frame(mid, typ, cmd, self.request(typ, cmd, body["Items"]))
+
+        tcp.recv.side_effect = reply
+        self.card = AutoCharge(self.nodes, {"enabled": True, "current_sign": 1}, "test", clock=lambda: self.now)
+        self.nodes.auto_charge = self.card
+        self.card.ready = True
+        self.nodes.publish_motion_event, self.nodes.stop_velocity = Mock(), Mock()
+        self.bundle = DriverBundle([self.card, device.M20ChargePlugin(self.nodes), device.M20MotionPlugin(self.nodes),
+                                    device.M20ProNavigationPlugin(self.nodes), device.M20HibernatePlugin(self.nodes)])
+        self.nodes.native.request(100, 100)
+        yield
+        self.nodes.native.close()
 
     def run(self, action, **args):
+        if action in ("dock", "cancel", "reset"):
+            self.nodes.native.request(100, 100)
         return self.bundle.dispatch("auto_charge", {"action": action, **args})
 
     def update(self, charge):
         self.now += 1
-        self.report_time = self.now
         self.basic["Charge"] = charge
+        self.nodes.native.request(100, 100)
         return self.card.tick()
+
+    @pytest.mark.parametrize("charge", [1, 2, 3])
+    def test_external_charge_blocks_base_writes_but_never_stops_or_queries(self, charge):
+        self.basic["Charge"] = charge
+        self.nodes.native.request(100, 100)  # No timer tick yet.
+        for card, action in (("motion", "stand"), ("navigation", "goal"),
+                             ("charging", "start_charging"), ("hibernation", "hibernate")):
+            result = self.bundle.dispatch(card, dict(action=action, x=0, y=0, yaw=0))
+            assert result["reason"] == "chassis_busy"
+        self.request.assert_not_called()
+        assert self.bundle.dispatch("motion", {"action": "stopmotion"})["state"] == "stopped"
+        for card, action in (("navigation", "status"), ("navigation", "cancel"), ("motion", "soft_estop")):
+            self.bundle.dispatch(card, {"action": action})
+        assert self.request.call_args_list == [call(1007, 1, {}), call(1004, 1, {}), call(2, 22, {"MotionParam": 2})]
+
+    def test_legacy_ros_exit_does_not_send_a_native_command(self):
+        self.update(2)
+        self.nodes.config = {"topics": {"charge": "/CHARGE"}}
+        self.nodes.charge_pub = Mock()
+        with patch.dict("sys.modules", {"drdds.msg": SimpleNamespace(StdMsgInt32=SimpleNamespace)}):
+            result = self.bundle.dispatch("charging", {"action": "stop_charging", "transport": "ros2"})
+        assert result == {"state": "published", "topic": "/CHARGE", "value": 0}
+        assert self.nodes.charge_pub.publish.call_args.args[0].value == 0
+        assert self.update(3)["busy"] and not self.update(0)["busy"]
+        self.request.assert_not_called()
+
+    def test_legacy_exit_requires_robot_feedback_but_not_battery_current(self):
+        self.nodes.robot = Mock()
+        self.nodes.battery = SimpleNamespace(subscribed=False)
+        with patch.dict("sys.modules", {"rclpy.clock": Mock()}):
+            self.card.start()
+        assert not self.card.ready
+        self.update(2)
+        self.bundle.dispatch("charging", {"action": "stop_charging"})
+        idle = self.update(0)
+        assert not idle["busy"] and "BMS" in idle["error"]
+        self.request.assert_called_once_with(2, 24, {"Charge": 0})
+        self.card.stop()
 
     def test_canvas_actions_and_saved_start_parameters(self):
         schema = self.bundle.get_all_tools()[0]["inputSchema"]
+        assert schema["x-resource"] == "base"
         assert list(schema["properties"]) == ["action"]
         assert schema["properties"]["action"]["enum"] == ["dock", "cancel"]
         assert {k: v["params"] for k, v in schema["x-action-params"].items()} == {"dock": [], "cancel": []}
@@ -49,7 +113,14 @@ class TestDirectDock:
             assert not status["busy"] and status["attempt"] == 0
         assert self.run("status")["phase"] == self.run("stop")["state"] == "idle"
         self.request.assert_not_called()
-        self.nodes.native.report.assert_not_called()
+
+    def test_cache_preserves_receive_time_and_invalidates_disconnect(self):
+        native = self.nodes.native
+        self.now += 10
+        stamp, push = native.report(1002, 6)
+        assert stamp == 10 and push["PatrolDevice"]["Items"]["BasicStatus"] == self.basic
+        native.close()
+        assert native.report(1002, 6) == (None, push)
 
     def test_legacy_reset(self):
         with pytest.raises(ValueError):
@@ -76,16 +147,16 @@ class TestDirectDock:
 
     @pytest.mark.parametrize("action", ["dock", "cancel"])
     @pytest.mark.parametrize("target,key,value", [
-        ("card", "enabled", False), ("self", "report_time", 0), ("self", "nav", 1),
+        ("card", "enabled", False), ("self", "nav", 1),
         ("nodes", "_motion_command", "axis"), ("nodes", "_active_motion", True),
-        ("nodes", "navigation_charge", SimpleNamespace(busy=True)), ("card", "estop", Mock(is_set=lambda: True)),
+        ("card", "estop", Mock(is_set=lambda: True)),
     ])
     def test_chassis_guards(self, action, target, key, value):
         self.basic["Charge"] = 2 if action == "cancel" else 0
         setattr(self if target == "self" else getattr(self, target), key, value)
         with pytest.raises(RuntimeError):
             self.run(action)
-        assert not self.card.busy
+        assert self.card.busy == (action == "cancel" and self.card.enabled)
         self.request.assert_not_called()
 
     @pytest.mark.parametrize("sign", [1, -1])
@@ -109,12 +180,20 @@ class TestDirectDock:
         assert self.request.call_args_list == [DOCK]
 
     @pytest.mark.parametrize("charge", [1, 2])
-    @pytest.mark.parametrize("local", [False, True], ids=["handheld", "card"])
-    def test_cancel_waits_for_fresh_idle_and_never_repeats(self, local, charge):
-        if local:
+    @pytest.mark.parametrize("source", ["handheld", "auto_charge", "charging"])
+    @pytest.mark.parametrize("legacy_exit", [False, True])
+    def test_cancel_waits_for_fresh_idle_and_never_repeats(self, source, charge, legacy_exit):
+        if source == "auto_charge":
             self.run("dock")
+        elif source == "charging":
+            self.bundle.dispatch("charging", {"action": "start_charging"})
         self.update(charge)
-        result = self.run("cancel")
+        if legacy_exit:
+            reply = self.bundle.dispatch("charging", {"action": "stop_charging"})
+            assert reply["PatrolDevice"]["Items"]["ErrorCode"] == 0
+            result = self.run("status")
+        else:
+            result = self.run("cancel")
         assert result["phase"] == "cancelled_request" and result["busy"]
         assert "已受理" in result["message"]
         self.basic["Charge"] = 0
@@ -122,11 +201,14 @@ class TestDirectDock:
         assert self.card.busy and "等待机器人上报新状态" in self.run("status")["message"]
         assert f"Charge={charge}" in self.update(charge)["message"]
         with pytest.raises(RuntimeError, match="未重复"):
-            self.run("cancel")
+            if legacy_exit:
+                self.run("cancel")
+            else:
+                self.bundle.dispatch("charging", {"action": "stop_charging"})
         assert "正在退桩" in self.update(3)["message"]
         assert self.card.busy and self.update(0)["phase"] == "idle"
         assert not self.card.busy
-        assert self.request.call_args_list == ([DOCK, EXIT] if local else [EXIT])
+        assert self.request.call_args_list == ([EXIT] if source == "handheld" else [DOCK, EXIT])
 
     @pytest.mark.parametrize("charge", [1, 2])
     @pytest.mark.parametrize("exiting", [False, True])
@@ -155,12 +237,24 @@ class TestDirectDock:
         assert not self.update(0)["busy"]
         assert self.request.call_args_list == [EXIT]
 
+    @pytest.mark.parametrize("card,action", [("auto_charge", "cancel"), ("charging", "stop_charging")])
+    def test_exit_refuses_stale_or_sleeping_robot(self, card, action):
+        self.update(2)
+        self.now += 4
+        with pytest.raises(RuntimeError, match="stale"):
+            self.bundle.dispatch(card, {"action": action})
+        self.basic["Sleep"] = 1
+        self.update(2)
+        with pytest.raises(RuntimeError, match="awake"):
+            self.bundle.dispatch(card, {"action": action})
+        self.request.assert_not_called()
+
     @pytest.mark.parametrize("charge,hes", [(0, 0), (4, 0), (5, 0), (True, 0), (None, 0), (6, 0), (2, 1), (2, False)])
     def test_no_blind_exit(self, charge, hes):
         self.basic.update(Charge=charge, HES=hes)
         with pytest.raises(RuntimeError, match="Charge|E-stop"):
             self.run("cancel")
-        assert not self.card.busy and self.run("status")["error"]
+        assert self.run("status")["error"]
         self.request.assert_not_called()
 
     def test_wait_for_post_start_report(self):
@@ -177,7 +271,7 @@ class TestDirectDock:
         if fault == "timeout":
             self.request.side_effect = TimeoutError("no ack")
         else:
-            self.request.return_value["PatrolDevice"]["Items"] = {
+            self.request.return_value = {
                 "rejected": {"ErrorCode": 8}, "missing": {}, "invalid": {"ErrCode": False}}[fault]
         with pytest.raises(RuntimeError, match="2/24.*8" if fault == "rejected" else "可能已开始移动"):
             self.run(action)
@@ -213,13 +307,18 @@ class TestDirectDock:
         assert self.request.call_args_list == [EXIT]
 
 
-def test_cache_preserves_receive_time_and_invalidates_disconnect():
+def test_recheck_after_connect_can_veto_a_write_and_release_the_client():
     native = BasicServerClient({})
-    push = {"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"BasicStatus": {}}}}
-    assert native.report(1002, 6) == (None, None)
-    with patch("deep_robotics.lynx_m20.basic_server.time.monotonic", return_value=10.0):
-        native._remember(push)
-    with patch("deep_robotics.lynx_m20.basic_server.time.monotonic", return_value=100.0):
-        assert native.report(1002, 6) == (10.0, push)
-    native._close_tcp()
-    assert native.report(1002, 6) == (None, push)
+    with patch("socket.create_connection") as connect:
+        tcp = connect.return_value
+        tcp.recv.side_effect = lambda size: tcp.sendall.call_args.args[0]
+
+        def check():
+            if connect.called:
+                raise RuntimeError("E-stop")
+
+        with pytest.raises(RuntimeError, match="E-stop"):
+            native.request(2, 24, {"Charge": 1}, before_send=check)
+        tcp.sendall.assert_not_called()
+        native.request(100, 100)
+        native.close()

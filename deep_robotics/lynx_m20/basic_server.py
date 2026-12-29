@@ -7,6 +7,7 @@ import socket
 import struct
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
 
 
@@ -68,11 +69,6 @@ class StreamDecoder:
         return frames
 
 
-def request_charge(native, value):
-    """Native charging command shared by the charging and auto_charge cards."""
-    return native.request(2, 24, {"Charge": value})
-
-
 class BasicServerClient:
     """可靠指令走 TCP，高频速度指令走 UDP，并用 1Hz 心跳接收状态上报。"""
 
@@ -130,13 +126,18 @@ class BasicServerClient:
         with self._state_lock:
             return self._received_at.get(key), self.latest.get(key)
 
-    def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
+    def request(self, message_type: int, command: int, items: dict | None = None, *,
+                before_send: Callable[[], None] | None = None) -> dict:
+        """Run a final non-I/O check under the TCP lock. Raising cancels the write."""
         if not self.enabled:
             return {"state": "disabled"}
         with self._tcp_lock:
             self._connect_tcp()
             message_id = self._next_id()
-            self._tcp.sendall(encode_frame(message_id, message_type, command, items))
+            frame = encode_frame(message_id, message_type, command, items)
+            if before_send is not None:
+                before_send()
+            self._tcp.sendall(frame)
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
                 data = self._tcp.recv(65536)
