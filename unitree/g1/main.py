@@ -89,6 +89,8 @@ class G1DeviceBundle:
         self._isolated_spatial = None
         from threading import Lock
         self._navigation_handoff = Lock()
+        self._navigation_pending = False
+        self._base_dispatches = 0
         plugins_cfg = cfg.get("plugins", {})
         self._waist = None
         load_waist = plugins_cfg.get("waist", {}).get("enabled", False)
@@ -471,19 +473,24 @@ class G1DeviceBundle:
                         error = waist_card.enter_peer(tool_name)
                         if error:
                             return {"error": error}
+                    navigating = (tool_name in ("controlled_spatial", "spatial")
+                                  and action in ("navigate_to_tag", "navigate_to_pose", "resume_nav"))
                     acquired = False
                     try:
                         if handoff is not None:
-                            acquired = handoff.acquire(blocking=False)
-                            if not acquired:
-                                return {"error": "底盘正在交接，请先核对当前请求的结果"}
+                            # Exclude navigation against peers in either order.
+                            # Peer-to-peer admission remains with the owning cards.
+                            with handoff:
+                                if self._navigation_pending or (navigating and self._base_dispatches):
+                                    return {"error": "底盘正在交接，请先核对当前请求的结果"}
+                                self._navigation_pending = navigating
+                                self._base_dispatches += 1
+                                acquired = True
                         if (base_request and not safe and isolated is not None
                                 and isolated.navigation_blocked is True):
                             return {"status": "nav_unconfirmed", "base_available": False,
                                     "error": "导航未确认，请先用 controlled_spatial.stop_nav 确认停止"}
-                        if (tool_name in ("controlled_spatial", "spatial")
-                                and action in ("navigate_to_tag", "navigate_to_pose", "resume_nav")
-                                and getattr(self, "_loco_servo_plugin", None) is not None):
+                        if navigating and getattr(self, "_loco_servo_plugin", None) is not None:
                             from loco_servo import pause_loco_servo
                             error = pause_loco_servo(self._loco_servo_plugin)
                             if error:
@@ -494,7 +501,10 @@ class G1DeviceBundle:
                             result = p.dispatch(action, args)
                     finally:
                         if acquired:
-                            handoff.release()
+                            with handoff:
+                                self._base_dispatches -= 1
+                                if navigating:
+                                    self._navigation_pending = False
                         if guarded:
                             waist_card.leave_peer(tool_name)
                     # A plugin that only knows its own verbs declines these

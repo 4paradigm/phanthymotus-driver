@@ -1516,6 +1516,8 @@ def _isolated_bundle(Proxy):
     bundle._plugins = [proxy, peer]
     bundle._isolated_spatial = proxy
     bundle._navigation_handoff = threading.Lock()
+    bundle._navigation_pending = False
+    bundle._base_dispatches = 0
     return bundle, proxy, peer
 
 
@@ -1580,3 +1582,26 @@ def test_navigation_handoff_refused_if_servo_stop_not_confirmed(monkeypatch):
         assert "error" in reply
     proxy._command_queue.put.assert_not_called()
     sdk.StopMove.assert_called_once()
+
+
+def test_navigation_handoff_cannot_overtake_peer_or_suppress_peer_diagnostics(monkeypatch):
+    monkeypatch.syspath_prepend(str(BASE))
+    from controlled_spatial import ControlledSpatialIsolatedProxy
+    bundle, proxy, peer = _isolated_bundle(ControlledSpatialIsolatedProxy)
+
+    def move(action, args):
+        if action == "move":
+            reply = bundle.dispatch("controlled_spatial", {"action": "navigate_to_pose"})
+            assert "底盘正在交接" in reply["error"]
+            assert bundle.dispatch("waist", {"action": "turn"}) == {"error": "peer busy"}
+            assert bundle.dispatch("loco_servo", {"action": "pause"}) == {"state": "paused"}
+            raise RuntimeError("interrupted move")
+        return {"state": "paused"} if action == "pause" else {"error": "peer busy"}
+
+    peer.dispatch.side_effect = move
+    with pytest.raises(RuntimeError, match="interrupted move"):
+        bundle.dispatch("loco", {"action": "move"})
+    proxy._command_queue.put.assert_not_called()
+    proxy._result_queue.get.return_value = {"id": 1, "result": {"status": "navigating", "action_id": "ok"}}
+    reply = bundle.dispatch("controlled_spatial", {"action": "navigate_to_pose"})
+    assert reply["action_id"] == "ok" and bundle._base_dispatches == 0
