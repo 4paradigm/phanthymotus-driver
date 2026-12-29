@@ -2,16 +2,30 @@
 
 No global monkey patches or new DDS participant. A subscriber owns its channel and,
 only when a handler is supplied, a bounded-read thread. LowStateSource keeps its
-own reader thread. SDK RPC callbacks and other subscriptions remain unchanged.
+own reader thread. Scheduling is configured only at dedicated process startup.
 """
 from contextlib import closing
 import json
 import logging
+import sys
 import threading
 import time
 
 
 _read_context = threading.local()
+
+
+def configure_feedback_scheduling():
+    """Give peer readers a chance to run during CPU-bound Python IDL decoding.
+
+    The usual 5 ms GIL interval spans five samples at 1 kHz. A latest-only
+    reader cannot recover an overwritten sample. This is a process-wide
+    scheduling hint, not a deadline or a change to DDS history or timeouts.
+    Never change the host on import or lengthen an already shorter interval.
+    """
+    half_period = .0005
+    if sys.getswitchinterval() > half_period:
+        sys.setswitchinterval(half_period)
 
 
 class _EmptyReadFilter(logging.Filter):

@@ -6,6 +6,8 @@
 
 默认 MCP 地址为 `http://localhost:15701/mcp`。驱动启动后向 Agent Core 注册；默认 Core 地址为 `https://localhost:15678`，可通过 `AGENT_CORE_URL` 指定。
 
+驱动以 `python3 main.py` 独立启动时，将本进程 Python 线程切换间隔限制在 0.5 毫秒以内，减少解码占用解释器时对 1 kHz 反馈读取的影响。导入模块不会改动宿主进程。该设置可能增加线程切换开销，不保证实时性，也不改变反馈有效期、队列深度或动作保护阈值。
+
 ## 能力与卡片
 
 默认配置见 [config.yaml](config.yaml)，市场卡片清单见 [driver.yaml](driver.yaml)。默认启用表示驱动会加载对应功能，实际可用性取决于设备和本体服务。

@@ -71,14 +71,20 @@ def writer():
     start = time.monotonic()
     count = 0
     per_second = [0, 0, 0]
+    tight_pairs = 0
+    previous = None
     while (elapsed := time.monotonic()-start) < 3:
+        if previous is not None and elapsed-previous < .0005:
+            tight_pairs += 1
+        previous = elapsed
         msg.tick = (time.monotonic_ns()//1_000_000) & 0xffffffff
         assert publisher.Write(msg)
         assert callbacks.Write(String_(str(msg.tick)))
         count += 1
         per_second[int(elapsed)] += 1
         time.sleep(max(0., start+count*.001-time.monotonic()))
-    print(json.dumps({'count': count, 'per_second': per_second, 'last_tick': msg.tick}), flush=True)
+    print(json.dumps({'count': count, 'per_second': per_second, 'last_tick': msg.tick,
+                      'pairs_under_half_ms': tight_pairs}), flush=True)
     print("writer: draining", file=sys.stderr, flush=True)
     time.sleep(.5)
     publisher.Close()
@@ -87,6 +93,8 @@ def writer():
 
 
 def reader():
+    from sdk_adapter import configure_feedback_scheduling
+    configure_feedback_scheduling()  # Same dedicated reader process policy as main.py.
     # Overlap cold imports in the two interpreters. The independent writer
     # cannot send until every reader is installed. Files, unlike unread pipes,
     # cannot stall the writer behind SDK diagnostics during the sampling loop.
@@ -177,7 +185,8 @@ def _check_readers(producer, output, errors):
         assert producer.returncode == 0, errors.read()[-2048:]
         output.seek(0)
         sent = json.load(output)
-        print(json.dumps({'writer': sent, 'callbacks': len(callback_ages),
+        print(json.dumps({'writer': sent, 'switch_s': sys.getswitchinterval(),
+                          'callbacks': len(callback_ages),
                           'sdk_callbacks': len(sdk_callback_ages), 'samples': len(samples),
                           'max_callback_ms': max(callback_ages, default=None),
                           'max_sdk_ms': max(sdk_callback_ages, default=None),

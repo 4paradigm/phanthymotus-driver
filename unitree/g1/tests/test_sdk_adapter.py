@@ -11,6 +11,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sdk_adapter import FeedbackSubscriber
 
 
+@pytest.mark.parametrize('initial, expected', [(.005, [.0005]), (.0005, []), (.0002, [])])
+def test_g1_scheduling_caps_long_intervals_at_half_a_sample(monkeypatch, initial, expected):
+    from sdk_adapter import configure_feedback_scheduling
+    writes = []
+    monkeypatch.setattr(sys, 'getswitchinterval', lambda: initial)
+    monkeypatch.setattr(sys, 'setswitchinterval', writes.append)
+    configure_feedback_scheduling()
+    assert writes == expected
+
+
 @pytest.fixture
 def factory(monkeypatch):
     opened = []

@@ -789,4 +789,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # Only the dedicated driver process owns its interpreter scheduling.
+    from sdk_adapter import configure_feedback_scheduling
+    configure_feedback_scheduling()
     main()
