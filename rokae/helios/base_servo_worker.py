@@ -53,6 +53,12 @@ def measured(stats, key, call, *args):
         stats[key] = max(stats.get(key, 0), elapsed)
 
 
+def acknowledged(reply):
+    # The pinned VMR nav binding documents true for bind, write and unbind.
+    # A numeric status must not clear the interlock, including in stop_only.
+    return reply is True
+
+
 def drive(nav, channel, cancel, health, max_v, max_w, stats, timeout_ms):
     """Pull exactly one expiring command per write. A dead parent cannot feed the base."""
     period = 1 / motion.RATE_HZ
@@ -77,7 +83,7 @@ def drive(nav, channel, cancel, health, max_v, max_w, stats, timeout_ms):
             return "command_expired"
         if cancel.is_set():
             return "stopped"
-        if measured(stats, "write", nav.send_third_expected_speed, cmd) is not True:
+        if not acknowledged(measured(stats, "write", nav.send_third_expected_speed, cmd)):
             return "write_refused"
         stats["writes"] += 1
         # A late return must go straight to zero/release, never a catch-up write.
@@ -131,11 +137,11 @@ def run(nav, channel, cancel, health, max_v, max_w, *, stats=None, timeout_ms=10
     finally:
         try:
             zero = motion.twist(nav, 0., 0., 0.)
-            zeroed = measured(stats, "zero", nav.send_third_expected_speed, zero) is True
+            zeroed = acknowledged(measured(stats, "zero", nav.send_third_expected_speed, zero))
         except Exception:  # noqa: BLE001 - preserve the independent release receipt
             zeroed = None
         try:
-            released = measured(stats, "release", nav.close_third_speed_ctrl) is True
+            released = acknowledged(measured(stats, "release", nav.close_third_speed_ctrl))
         except Exception:  # noqa: BLE001 - unknown is distinct from an explicit refusal
             released = None
     return reason, zeroed, released
@@ -183,7 +189,7 @@ if __name__ == "__main__":
         if sys.argv[1] == "stop_only":
             _, _, host, port, result_fd = sys.argv
             motion.LOG_NAME = "base_servo"
-            os._exit(motion.serve(host, port, 15, result_fd, "stop_only", None))
+            os._exit(motion.serve(host, port, 15, result_fd, "stop_only", None, release_ack=acknowledged))
         outcome = main(*sys.argv[1:-1])
         data = json.dumps(outcome).encode()
         if len(data) > 512:  # Keep the stop evidence in a single small pipe write.

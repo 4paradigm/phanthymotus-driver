@@ -267,8 +267,7 @@ class HeliosChassisMove(HeliosRelativeMove):
     def _info(self):
         with self._info_lock:
             last = self._last_move
-        busy = self.busy()
-        return {"state": "moving" if busy else "ready",
+        return {"state": self.motion_state(),
                 "motion_enabled": self._enabled,
                 "limits": {"max_linear_m_s": self._max_linear, "max_angular_deg_s": self._max_angular_deg,
                            "min_duration_s": MOVE_MIN_DURATION_S, "max_duration_s": self._max_duration,

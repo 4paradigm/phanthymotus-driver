@@ -483,7 +483,7 @@ def twist(nav, vx, vy, wz):
     return command
 
 
-def serve(host, port, timeout_s, result_fd, mode, motion):
+def serve(host, port, timeout_s, result_fd, mode, motion, *, release_ack=bool):
     """Connect, wait for feedback and a startable base, acquire speed control, run
     motion(feedback, exceptions, send, stop, deadline) -> (status, result), then zero the speed
     and release control. Writes the one result line; shared with base_drive_worker.py."""
@@ -540,14 +540,14 @@ def serve(host, port, timeout_s, result_fd, mode, motion):
         zeroed, began = False, time.monotonic()
         for _ in range(5):
             try:
-                zeroed = bool(nav.send_third_expected_speed(twist(nav, 0.0, 0.0, 0.0))) or zeroed
+                zeroed = release_ack(nav.send_third_expected_speed(twist(nav, 0.0, 0.0, 0.0))) or zeroed
             except Exception as exc:
                 log(f"zero speed failed: {exc}")
             if time.monotonic() - began > RELEASE_ZERO_S:
                 break
             time.sleep(1.0 / RATE_HZ)
         try:
-            released = bool(nav.close_third_speed_ctrl())
+            released = release_ack(nav.close_third_speed_ctrl())
         except Exception as exc:
             log(f"close_third_speed_ctrl failed: {exc}")
             released = False

@@ -121,9 +121,14 @@ class HeliosRelativeMove:
         # Under this card's lock. A servo reservation is checked separately.
         return self._stopping or self._stops_pending or self._proc is not None
 
-    def busy(self):
+    def motion_state(self):
         with self.base.lock, self._lock:
-            return bool(self._moving_or_stopping() or self.base.owner is self)
+            if self.base.owner is not None:
+                return "reserved"
+            return "moving" if self._moving_or_stopping() else "ready"
+
+    def busy(self):
+        return self.motion_state() != "ready"
 
     def reserve_servo(self, cancel):
         """Use the same admission lock as both move cards. No SDK calls under the lock."""

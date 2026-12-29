@@ -1,11 +1,13 @@
 """Guard ActuCore Navi twist commands before handing a lease to the VMR worker."""
 
 import copy
+import fcntl
 import json
 import math
 import os
 import re
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -144,10 +146,32 @@ def stationary(read, timeout=2.5, *, cancel=None):
     return False
 
 
+def open_interlock(directory):
+    """Own the durable marker for this driver lifetime. Any nonempty file blocks motion."""
+    path = directory / "navi.pending"
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    marker = os.fdopen(os.open(path, flags, 0o600), "r+b", buffering=0)
+    try:
+        fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        info = os.fstat(marker.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("invalid interlock file")
+        # Persist the directory entry before the first possible acquisition.
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return marker
+    except BaseException:
+        marker.close()
+        raise
+
+
 class HeliosBaseServo:
     PREFIX = "base_servo"
 
-    def __init__(self, config, namespace, ros2, relative, odometry):
+    def __init__(self, config, namespace, ros2, relative, odometry, *, state_dir=Path("/var/lib/helios-teach")):
         self.config_error = None
         try:
             self.raw, self.enabled, self.call_timeout_ms = deployment(config)
@@ -178,10 +202,6 @@ class HeliosBaseServo:
                 or not re.fullmatch(r"(/[A-Za-z_][A-Za-z0-9_]*)+", self.topic)):
             self.config_error = "servo_navi_topic requires an absolute ROS topic"
             self.enabled, self.topic = False, TOPIC
-        # Core passes only the resolved topic to a consumer. Advertise the
-        # remaining restrictions to publishers and enforce them locally.
-        self.raw["x-navi"] = {"topic": self.topic, "source": "mcp__actucore__navi",
-                              "fields": sorted(NAVI_FIELDS)}
         self.writes = 0
         self.fault = self.last = self.zeroed = self.released = self.confirmed = None
         self.stop_basis = self.recovery_error = None
@@ -191,6 +211,35 @@ class HeliosBaseServo:
         self.deadline = 0.
         self.sink = None
         self.last_seq = -1
+        self.marker = None
+        try:
+            self.marker = open_interlock(state_dir)
+            if not os.fstat(self.marker.fileno()).st_size:
+                return
+            self.stop_basis = "restart"
+        except OSError:
+            self.enabled = False
+            self.config_error = "cannot exclusively open persistent Navi interlock"
+            self.stop_basis = "storage_error"
+        # Restore the same reservation even if the new deployment is disarmed.
+        self.relative.reserve_servo(self.cancel)
+        self.cancel.set()
+        self.state, self.fault = "error", "stop_unconfirmed"
+        self.dry = self.confirmed = False
+
+    def _set_pending(self, pending):
+        try:
+            if os.fstat(self.marker.fileno()).st_nlink != 1:
+                raise OSError("interlock file removed or linked")
+            self.marker.truncate(1 if pending else 0)
+            os.fsync(self.marker.fileno())
+        except OSError:
+            self.enabled = False
+            self.config_error = "cannot persist Navi interlock"
+            self.state, self.fault = "error", "stop_unconfirmed"
+            self.stop_basis, self.confirmed = "storage_error", False
+            return False
+        return True
 
     def _reset_stats(self):
         self.sdk_peak_ms = {}
@@ -247,8 +296,13 @@ class HeliosBaseServo:
             timeout = RETRY_TIMEOUT_S + 5 if self.retry_id else ADMIT_WAIT_S + CLEANUP_WAIT_S + 4
         if thread:
             thread.join(timeout=timeout)
-        if (thread and thread.is_alive()) or self.confirmed is False:
-            raise RuntimeError("base_servo stop unconfirmed; verify physical stop and control ownership on site")
+        with self.lock:
+            if (thread and thread.is_alive()) or self.state == "stopping":
+                raise RuntimeError("base_servo stop unconfirmed; operation still in progress")
+            if self.marker:
+                self.marker.close()
+            if self.confirmed is False:
+                raise RuntimeError("base_servo stop unconfirmed; verify physical stop and control ownership on site")
         # DriverBundle logs stop exceptions and continues cleaning up other plugins.
         # Only a completed stop may report success to this driver's entry point.
         self.shutdown_ok = True
@@ -259,6 +313,7 @@ class HeliosBaseServo:
                 "topic_in": [{"topic": self.topic, "format": "control/velocity"}] if self.sub is not None else [],
                 "config_error": self.config_error,
                 "motion_enabled": self.enabled, "control_interface": copy.deepcopy(self.raw),
+                "limits_profile": "configured" if self.enabled else "dry_run",
                 "last_seq": self.last_seq,
                 "received": self.received, "accepted": self.accepted,
                 "dropped": self.dropped, "rejected": self.rejected,
@@ -306,15 +361,14 @@ class HeliosBaseServo:
         self.next_frame = 0.
 
     def _check_target(self, frame):
-        profile = self.raw["x-navi"]
-        if frame.get("source") != profile["source"]:
+        if frame.get("source") != "mcp__actucore__navi":
             raise ValueError("unexpected source: only ActuCore Navi base commands are supported")
         for key in frame:
-            if key not in profile["fields"]:
+            if key not in NAVI_FIELDS:
                 label = key if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,47}", key) else "<invalid>"
                 raise ValueError(f"unsupported Navi field: {label}")
         # Core passes the descriptor through unchanged. Navi echoes it every 50 commands.
-        if frame.get("control_interface", self.raw) != self.raw:
+        if "control_interface" in frame and frame["control_interface"] != self.raw:
             raise ValueError("expected negotiated Navi base command")
         # The wire contract forbids requesting reverse, lateral motion or speeds
         # beyond the negotiated caps even when a step clamp could mask them.
@@ -420,10 +474,13 @@ class HeliosBaseServo:
 
     def _recover(self, action, args):
         with self.lock:
-            if (self.closing or self.state != "error" or self.confirmed is not False or self.dry or not self.enabled
-                    or (self.thread and self.thread.is_alive())):
+            restart = self.stop_basis == "restart"
+            if (self.closing or self.state != "error" or self.confirmed is not False or self.dry
+                    or (not self.enabled and not restart) or (self.thread and self.thread.is_alive())):
                 return {"state": "error", "error": "requires a finished, unconfirmed live session"}
             if action == "retry_stop":
+                if restart:
+                    return {"state": "error", "error": "verify stop and free ownership on site before recover"}
                 if self.fault != "stop_unconfirmed" or args.get("confirm_exclusive") is not True:
                     return {"state": "error", "error": "requires stop_unconfirmed and verified exclusive access"}
                 retry_id = uuid4().hex
@@ -439,8 +496,8 @@ class HeliosBaseServo:
                 self.state = "stopping"
                 return {"state": "stopping", "retry_id": retry_id}
             refused = self.stop_basis == "refused" and not self.writes
-            if args.get("confirm_control_free") is not True or not (refused or self.stop_basis == "at_rest"):
-                return {"state": "error", "error": "requires refusal or at_rest and verified free ownership"}
+            if args.get("confirm_control_free") is not True or not (restart or refused or self.stop_basis == "at_rest"):
+                return {"state": "error", "error": "requires restart, refusal or at_rest and verified free ownership"}
             self.retry_id = self.recovery_error = None
             self.state = "stopping"  # Serialize read-only checks with retries and new sessions.
         return self._finish_recovery("refused" if refused else "verified_free")
@@ -474,7 +531,7 @@ class HeliosBaseServo:
             if error or not basis:
                 self.state = "error"
                 self.recovery_error = error or "stop_only_failed"
-            else:
+            elif self._set_pending(False):
                 self.relative.release_servo(self.cancel)
                 self.cancel = threading.Event()
                 self.confirmed = None if basis == "refused" else True
@@ -596,7 +653,7 @@ class HeliosBaseServo:
             with ExitStack() as cleanup, self.lock:
                 self.cancel.set()
                 self._hold()
-                if not self.dry and self.confirmed is not False:
+                if not self.dry and self.confirmed is not False and self._set_pending(False):
                     self.relative.release_servo(self.cancel, resting)
                 if self.confirmed is False or self.fault:
                     self.state = "error"
@@ -613,8 +670,10 @@ class HeliosBaseServo:
                 if not self.cancel.is_set():
                     self.fault = "stationary_feedback_required"
             return
-        if self.cancel.is_set():
-            return
+        # A crash anywhere after this point must leave the next driver locked.
+        with self.lock:
+            if self.cancel.is_set() or not self._set_pending(True):
+                return
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         with parent, child:
             # Keep the terminal report independent of late sends on the command

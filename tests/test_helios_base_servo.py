@@ -2,8 +2,10 @@
 
 import json
 import math
+import tempfile
 import threading
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,10 +30,17 @@ def isolate_servo_config(monkeypatch):
         monkeypatch.delenv("HELIOS_" + key.upper(), raising=False)
 
 
-def make(config=None):
+def make(config=None, *, state_dir=None):
     relative = HeliosRelativeMove({})
     config = {"odometry_sdk_host": "simulated.invalid", **(config or {})}
-    card = servo.HeliosBaseServo(config, "test", None, relative, SimpleNamespace(payload=sample))
+    folder = tempfile.TemporaryDirectory() if state_dir is None else None
+    card = servo.HeliosBaseServo(config, "test", None, relative, SimpleNamespace(payload=sample),
+                                 state_dir=Path(folder.name) if folder else state_dir)
+    # Unit tests also construct idle cards outside DriverBundle.stop_all().
+    if folder:
+        weakref.finalize(card, folder.cleanup)
+    if card.marker:
+        weakref.finalize(card, card.marker.close)
     card._subscribe = lambda session: None
     return card
 
@@ -484,9 +493,10 @@ def test_timeout_before_acquire_never_touches_chassis(monkeypatch):
     assert not nav.calls
 
 
-def test_ambiguous_reply_attempts_release_even_if_zero_raises(monkeypatch):
+@pytest.mark.parametrize("reply", [None, 1, -1, "false"])
+def test_ambiguous_reply_attempts_release_even_if_zero_raises(monkeypatch, reply):
     nav = Nav()
-    nav.set_third_speed_ctrl = lambda: None
+    nav.set_third_speed_ctrl = lambda: reply
 
     def fail(cmd):
         assert cmd.linear.x == cmd.angular.z == 0.
@@ -554,7 +564,7 @@ def retry_stop(card):
     return result
 
 
-@pytest.mark.parametrize("failure", ["none", "release", "stream", "feedback", "no_ack",
+@pytest.mark.parametrize("failure", ["none", "release", "stream", "feedback", "no_ack", "int_ack",
                                      "arrived", "unsettled", "denied", "late_reply", "late_no_ack",
                                      "wake", "cancel_wake", "drift_wake", "stale_wake", "timed_wake", "relative_wake",
                                      "acquire_error", "acquire_timeout", "acquire_no_zero", "acquire_no_release",
@@ -627,6 +637,7 @@ def send_third_expected_speed(cmd):
     return {failure != 'acquire_no_zero'}
 def close_third_speed_ctrl():
     record("release")
+    if {failure == 'int_ack'}: return 1
     if {failure == 'slow_close'}: time.sleep(1.9)
     if not attempts and {failure == 'no_ack'}: return True
     if {failure in ('no_ack', 'late_no_ack')}: raise RuntimeError("lost reply")
@@ -779,7 +790,7 @@ def close_third_speed_ctrl():
         if failure in ("slow_close", "slow_grant"):
             assert info["stop_confirmed"] and not card.relative.busy()
             assert info["sdk_peak_ms"]["release" if failure == "slow_close" else "acquire"] >= 1800
-        if failure in ("release", "no_ack", "late_no_ack", "unsettled"):
+        if failure in ("release", "no_ack", "late_no_ack", "unsettled", "int_ack"):
             if failure == "late_no_ack":
                 assert info["zero_accepted"] is True and info["released"] is None
             if failure == "unsettled":
@@ -799,7 +810,7 @@ def close_third_speed_ctrl():
             else:
                 assert events[-1] == "release" and set(events[:-1]) == {"zero"}
                 assert len(processes) == 2
-            if failure == "late_no_ack":
+            if failure in ("late_no_ack", "int_ack"):
                 assert result["state"] == "error" and card.relative.busy()
                 assert card.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
                 return
@@ -964,7 +975,7 @@ def test_stop_during_start_never_acquires(monkeypatch):
     assert card.state == "idle" and not card.relative.busy()
 
 
-def test_mock_ros_wiring_and_silent_watchdog(monkeypatch):
+def test_mock_ros_wiring_and_silent_watchdog(monkeypatch, tmp_path):
     import sys
 
     calls = []
@@ -986,7 +997,8 @@ def test_mock_ros_wiring_and_silent_watchdog(monkeypatch):
     monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(String=str))
     executor = SimpleNamespace(add_node=lambda _: calls.append("add"), remove_node=lambda _: calls.append("remove"))
     ros = SimpleNamespace(executor_core=executor, ctx_core=None)
-    card = servo.HeliosBaseServo({}, "offline", ros, HeliosRelativeMove({}), SimpleNamespace(payload=sample))
+    card = servo.HeliosBaseServo({}, "offline", ros, HeliosRelativeMove({}), SimpleNamespace(payload=sample),
+                                 state_dir=tmp_path)
     assert card.dispatch("start", {"input_topic": servo.TOPIC})["state"] == "ready"
     try:
         time.sleep(.005)
@@ -1101,6 +1113,111 @@ def test_reservations_are_scoped_to_base_owner_and_session():
     other.relative.release_servo(next_token)
 
 
+def test_servo_occupancy_is_visible_to_timed_peer():
+    card = make(LIVE)
+    drive = timed_peer(card)
+    card.relative.reserve_servo(card.cancel)
+    assert drive.busy() and drive.dispatch("info", {})["state"] == "reserved"
+    card.relative.release_servo(card.cancel)
+    assert drive.dispatch("info", {})["state"] == "ready"
+
+
+def test_restart_blocks_all_moves_until_independent_verification(tmp_path, monkeypatch):
+    card = make(LIVE, state_dir=tmp_path)
+    monkeypatch.setattr(servo, "stationary", lambda *a, **kw: True)
+
+    def lost_worker(*args):
+        # The parent can die immediately after launching the SDK process.
+        assert (tmp_path / "navi.pending").stat().st_size
+        card.confirmed = False
+        raise OSError("lost worker")
+
+    card._spawn = lost_worker
+    assert card.dispatch("start", {"dry_run": False, "confirm_motion": True})["state"] == "loading"
+    card.thread.join(2)
+    assert card.fault == "stop_unconfirmed"
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        card.stop()
+    for config in (LIVE, {}):
+        restored = make(config, state_dir=tmp_path)
+        drive = timed_peer(restored)
+        restored.relative._launch = lambda *_: pytest.fail("unexpected relative move")
+        info = restored.dispatch("info", {})
+        assert info["stop_basis"] == "restart" and info["stop_confirmed"] is False
+        assert drive.dispatch("info", {})["state"] == "reserved"
+        assert restored.dispatch("start", {"dry_run": False, "confirm_motion": True})["state"] == "error"
+        assert "error" in drive.dispatch("move", {"vx": .1, "duration_s": 1})
+        assert "error" in restored.relative.dispatch("move", {"x_m": .1})
+        assert restored.dispatch("stop", {})["state"] == "error"
+        assert restored.dispatch("recover", {})["state"] == "error"
+        monkeypatch.setattr(servo, "stationary", lambda *_: False)
+        args = {"confirm_control_free": True}
+        assert restored.dispatch("recover", args)["state"] == "error"
+        assert restored.relative.busy()
+        if config:
+            with pytest.raises(RuntimeError, match="unconfirmed"):
+                restored.stop()
+    monkeypatch.setattr(servo, "stationary", lambda *_: True)
+    info = restored.dispatch("recover", args)
+    assert info["state"] == "idle" and info["stop_basis"] == "verified_free"
+    assert info["released"] is info["zero_accepted"] is None
+    assert not drive.busy()
+    restored.stop()
+    clean = make(LIVE, state_dir=tmp_path)
+    assert clean.dispatch("info", {})["state"] == "idle"
+    clean.stop()
+
+
+def test_interlock_does_not_truncate_other_data(tmp_path):
+    target = tmp_path / "other"
+    target.write_bytes(b"unrelated")
+    marker = tmp_path / "navi.pending"
+    marker.symlink_to(target)
+    card = make(LIVE, state_dir=tmp_path)
+    assert card.dispatch("info", {})["stop_basis"] == "storage_error"
+    assert card.relative.busy() and target.read_bytes() == b"unrelated"
+
+
+def test_interlock_storage_unavailable_or_already_owned(tmp_path):
+    first = make(LIVE, state_dir=tmp_path)
+    for directory in (tmp_path, tmp_path / "missing"):
+        blocked = make(LIVE, state_dir=directory)
+        assert blocked.dispatch("info", {})["stop_basis"] == "storage_error"
+        assert blocked.relative.busy()
+        assert blocked.dispatch("start", {"dry_run": False, "confirm_motion": True})["state"] == "error"
+        assert blocked.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
+    first.stop()
+
+
+@pytest.mark.parametrize("failure", ["arm", "clear"])
+def test_interlock_io_error_keeps_base_reserved(tmp_path, monkeypatch, failure):
+    card = make(LIVE, state_dir=tmp_path)
+    monkeypatch.setattr(servo, "stationary", lambda *a, **kw: True)
+    synced = []
+
+    def sync(fd):
+        synced.append(fd)
+        if failure == "arm" or len(synced) == 2:
+            raise OSError("storage unavailable")
+
+    monkeypatch.setattr(servo.os, "fsync", sync)
+    launches = []
+
+    def refused(*args):
+        launches.append(True)
+        raise OSError("simulated spawn failure")
+
+    card._spawn = refused
+    card.dispatch("start", {"dry_run": False, "confirm_motion": True})
+    card.thread.join(2)
+    assert len(launches) == (0 if failure == "arm" else 1)
+    assert card.dispatch("info", {})["stop_basis"] == "storage_error"
+    assert card.relative.busy() and not card.enabled
+    assert card.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        card.stop()
+
+
 def test_race_only_one_of_three_cards_can_acquire():
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1137,14 +1254,28 @@ def test_misdirected_or_preview_frames_never_drive(clock, bad):
     assert card.output == servo.ZERO and card.rejected == 1
 
 
+def test_standard_periodic_echo_and_dry_limits(clock):
+    card = active()
+    info = card.dispatch("info", {})
+    assert info["limits_profile"] == "dry_run"
+    assert make(LIVE).dispatch("info", {})["limits_profile"] == "configured"
+    echo = info["control_interface"]
+    assert "x-navi" not in echo
+    for seq in range(1, 53):
+        kwargs = {"control_interface": echo} if seq % 50 == 1 else {}
+        card._receive(frame(seq, **kwargs), card.cancel)
+        time.sleep(.1)
+    assert card.accepted == 52 and not card.rejected
+
+
 def test_periodic_echo_mismatch_cannot_extend_lease(clock):
     card = active()
-    card._receive(frame(49), card.cancel)
+    card._receive(frame(50), card.cancel)
     deadline = card.deadline
     changed = dict(card.raw, rate=dict(card.raw["rate"], watchdog_ms=300))
     time.sleep(.10)
-    card._receive(frame(50, control_interface=changed), card.cancel)
-    assert card.rejected == 1 and card.last_seq == 49 and card.deadline == deadline
+    card._receive(frame(51, control_interface=changed), card.cancel)
+    assert card.rejected == 1 and card.last_seq == 50 and card.deadline == deadline
     time.sleep(.11)
     card._tick()
     assert card.output == servo.ZERO
@@ -1395,6 +1526,7 @@ def test_driver_shutdown_reserves_arm_and_servo_time_and_rejects_new_work(monkey
     assert not card.shutdown_ok
     assert servo.RETRY_TIMEOUT_S + 2.5 < waits[0] <= 30
     assert waits[0] + 30 + 5 <= servo.MIN_STOP_GRACE_S
+    assert any(volume.endswith(":/var/lib/helios-teach") for volume in service["volumes"])
     assert service["stop_grace_period"] == "${HELIOS_SERVO_STOP_GRACE_S:-30}s"
     assert "HELIOS_SERVO_STOP_GRACE_S=${HELIOS_SERVO_STOP_GRACE_S:-30}" in service["environment"]
     assert card.relative.busy()
@@ -1616,9 +1748,7 @@ def test_configured_navi_input_matches_advertisement_and_checks_sender(monkeypat
     tool = card.get_tool()
     assert tool["topic_in"][0]["default_topic"] == topic
     assert tool["inputSchema"]["properties"]["input_topic"]["enum"] == [topic]
-    contract = tool["control_interface"]["x-navi"]
-    assert contract["source"] == "mcp__actucore__navi" and contract["topic"] == topic
-    assert "chunk" not in contract["fields"]
+    assert "x-navi" not in tool["control_interface"]
     assert card.dispatch("start", {"input_topics": [topic]})["state"] == "ready"
     try:
         card._receive(frame(source="mcp__actucore__vla", chunk={"index": 0, "size": 1}), card.cancel)
