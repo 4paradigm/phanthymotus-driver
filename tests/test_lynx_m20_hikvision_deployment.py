@@ -34,6 +34,23 @@ class AudioConfigurationTests(unittest.TestCase):
             settings = module["device_config"]({"audio": {"backend": "hikvision", "hikvision": {}}})
             self.assertIs(settings["exclusive"], True)
 
+    def test_temporary_hardware_volume_override_is_validated_before_io(self):
+        from deep_robotics.lynx_m20.audio_common import device_config
+        from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
+        cfg = load_config(DRIVER / "main.py")
+        for text in (" 0 ", "23", "70", "71", "-1", "1.5", "", "yes"):
+            with self.subTest(text=text), patch.dict(os.environ, M20_AUDIO_SPEAKER_VOLUME=text):
+                settings = device_config(cfg)
+                if text in (" 0 ", "23", "70"):
+                    self.assertEqual(int(text), settings["speaker_volume"])
+                else:
+                    device_audio = HikvisionTransport(dict(settings, host="127.0.0.1", exclusive=True))
+                    with patch.object(device_audio, "_session") as connect:
+                        with self.assertRaisesRegex(ValueError, "speaker_volume"):
+                            device_audio.open()
+                        connect.assert_not_called()
+        self.assertEqual(50, cfg["audio"]["hikvision"]["speaker_volume"])
+
     def test_core_preflight_matches_runtime_loopback_and_named_policy(self):
         from deep_robotics.lynx_m20 import audio_common
         for url, allowed in (("https://127.0.0.2", True), ("https://[::1]", True),

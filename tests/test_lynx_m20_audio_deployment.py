@@ -1,7 +1,5 @@
 """Offline checks for the isolated M20 audio bridge."""
 import sys
-import time
-import tempfile
 import unittest
 from pathlib import Path
 from queue import Empty, Queue
@@ -91,48 +89,49 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(profile,env["M20_CORE_FASTDDS_PROFILE"])
         self.assertEqual("42",env["ROS_DOMAIN_ID"])
 
-    def test_late_audio_subscription_reply_requires_restart(self):
-        with tempfile.TemporaryDirectory() as directory:
-            profile = Path(directory) / "dds.xml"
-            profile.touch()
-            bridge = CoreBridge(profile)
-            bridge._worker = Mock()
-            bridge._worker.is_alive.return_value = True
-            bridge._commands = Queue()
-            bridge._replies = Queue()
-            with patch.object(bridge._replies, "get", side_effect=Empty):
+    def test_core_bridge_latches_late_or_mismatched_subscription_reply(self):
+        for reply in (Empty, ("subscribe", 99, True), ("subscribe", 1, False)):
+            with self.subTest(reply=reply):
+                bridge = CoreBridge(__file__)
+                bridge._worker = Mock()
+                bridge._commands = Queue()
+                bridge._replies = Mock()
+                bridge._replies.get.side_effect = [reply, ("subscribe", 1, True)]
                 with self.assertRaisesRegex(RuntimeError, "restart Driver"):
                     bridge._command("subscribe", 1, "/tts")
-            bridge._replies.put(("subscribe", 1, True))
-            with self.assertRaisesRegex(RuntimeError, "restart Driver"):
-                bridge._command("subscribe", 2, "/new-tts")
-            self.assertEqual(("subscribe", 1, "/tts", 10), bridge._commands.get_nowait())
-            self.assertTrue(bridge._commands.empty())
-            self.assertTrue(bridge.audio_subscription_fault())
+                with self.assertRaisesRegex(RuntimeError, "restart Driver"):
+                    bridge._command("subscribe", 2, "/new_tts")
+                self.assertTrue(bridge.audio_subscription_fault())
+                self.assertEqual(("subscribe", 1, "/tts", 10), bridge._commands.get_nowait())
+                self.assertTrue(bridge._commands.empty())
+                bridge._replies.get.assert_called_once()
 
-    def test_parent_only_accepts_audio_subscription(self):
-        with tempfile.TemporaryDirectory() as directory:
-            profile=Path(directory)/"dds.xml"
-            profile.write_text("<dds/>")
-            bridge=CoreBridge(profile)
-            bridge._worker=Mock()
-            bridge._worker.is_alive.return_value=True
-            bridge._commands=Queue()
-            bridge._replies=Queue()
-            bridge._replies.put(("subscribe",1,True))
-            cb=Mock()
-            with self.assertRaises(ValueError):
-                bridge.create_subscription(str,"/cmd",cb,10)
-            serialization = SimpleNamespace(serialize_message=Mock(return_value=b""),
-                                            deserialize_message=Mock())
-            with patch.dict(sys.modules, {"rclpy.serialization": serialization}):
-                lane=bridge.create_subscription(AudioChunk,"/tts",cb,10)
-            self.assertEqual(1,lane)
-            self.assertEqual(("subscribe",1,"/tts",10),bridge._commands.get_nowait())
-            bridge._replies.put(("unsubscribe",1,True))
-            self.assertTrue(bridge.destroy_subscription(lane))
-            self.assertFalse(bridge.destroy_subscription(lane))
-            self.assertIsNone(bridge._subscription)
+    def test_core_bridge_audio_subscribe_age_generation_and_unsubscribe(self):
+        bridge = CoreBridge(__file__)
+        bridge._worker = Mock()
+        bridge._commands, bridge._replies = Queue(), Queue()
+        bridge._replies.put(("subscribe", 1, True))
+        bridge._replies.put(("unsubscribe", 1, True))
+        accepted = []
+        with self.assertRaises(ValueError):
+            bridge.create_subscription(str, "/cmd", accepted.append, 10)
+        serialization = SimpleNamespace(serialize_message=lambda msg: b"",
+                                        deserialize_message=lambda data, cls: data)
+        with patch.dict(sys.modules, {"rclpy.serialization": serialization}):
+            lane = bridge.create_subscription(AudioChunk, "/tts", accepted.append, 10)
+            self.assertEqual(("subscribe", 1, "/tts", 10), bridge._commands.get_nowait())
+            bridge._audio_in = Mock()
+            bridge._audio_in.get.side_effect = [
+                (0, 10, b"old-topic"), (lane, 9.799, b"expired"), (lane, 9.801, b"current")]
+            with patch.object(bridge._stop, "is_set", side_effect=[False]*3 + [True]), \
+                    patch("deep_robotics.lynx_m20.domain_bridge.time.monotonic", return_value=10):
+                bridge._receive_audio()
+        self.assertEqual([b"current"], accepted)
+        self.assertEqual(1, bridge.audio_in_dropped())
+        self.assertTrue(bridge.destroy_subscription(lane))
+        self.assertEqual(("unsubscribe", 1, "", 10), bridge._commands.get_nowait())
+        self.assertFalse(bridge.destroy_subscription(lane))
+        self.assertIsNone(bridge._subscription)
 
     def test_child_forwards_audio_from_loopback_domain(self):
         rclpy = ModuleType("rclpy")
@@ -194,27 +193,6 @@ class DeploymentTests(unittest.TestCase):
         info = speaker.dispatch("info", {})
         self.assertTrue(info["bridge_subscription_fault"])
         self.assertTrue(info["restart_required"])
-
-    def test_parent_drops_old_subscription_and_expired_dds_input(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "dds.xml"
-            path.touch()
-            bridge = CoreBridge(path)
-            accepted = []
-            bridge._audio_in = Queue()
-            bridge._subscription = (2, AudioChunk, accepted.append)
-            now = time.monotonic()
-            bridge._audio_in.put((1, now, b"old-topic"))
-            bridge._audio_in.put((2, now - 1, b"expired"))
-            bridge._audio_in.put((2, now, b"current"))
-            def decode(data, cls):
-                bridge._stop.set()
-                return data
-            with patch.dict(sys.modules, {"rclpy.serialization":
-                            SimpleNamespace(deserialize_message=decode)}):
-                bridge._receive_audio()
-            self.assertEqual([b"current"], accepted)
-            self.assertEqual(1, bridge.audio_in_dropped())
 
 if __name__=="__main__":
     unittest.main()

@@ -121,9 +121,9 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
 仅支持经批准的 HM-TD5767T-7/W 双向音频通道 1。镜像默认不注册音频卡，注册也不会开始采集或播放。单机只部署一个 Driver。
 
-1. 使用受管部署在宿主机预置 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，限制为服务账户可读。容器只读挂载到 `/run/secrets/hikvision`，与可见光共用目录。未配置设备时 Compose 可创建空目录，不会伪造文件。不要把凭据写入镜像、YAML 或日志。
+1. 使用受管部署在宿主机预置 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，限制为服务账户可读。容器只读挂载到 `/run/secrets/hikvision`，与可见光共用目录。未配置设备时 Compose 可创建 root 所有的空目录。正式启用前由部署方预置目录与文件并核实服务账户读取权限。不要把凭据写入镜像、YAML 或日志。
 2. 在该目录提供 `m20_hikvision.json`（username 和 password）和设备信任证书 `m20_hikvision_device_cert.pem`。凭据和证书内容不得填入环境变量。不要在共用 `/opt/phanthy-motus/.env` 中写入 `CONFIG_PATH`，它会影响其他 Driver。
-3. 确认解析为 Pro 后，通过正式部署使用已有的 `/opt/phanthy-motus/.env`。指定非敏感的 `M20_AUDIO_HOST`（设备 IPv4）和 `M20_AUDIO_TLS_SERVER_NAME`（已核实的证书名称）。通过 `M20_SPEAKER_ENABLED=true` 控制注册。取得独占授权后才可设 `M20_AUDIO_EXCLUSIVE=true`。重部署后核对 MCP 工具清单和原有 Pro 卡片。开关只接受去掉首尾空白、不区分大小写的 true，拼写错误视为关闭，缺省沿用镜像内 `config.yaml`。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
+3. 确认解析为 Pro 后，通过正式部署使用已有的 `/opt/phanthy-motus/.env`。指定非敏感的 `M20_AUDIO_HOST`（设备 IPv4）和 `M20_AUDIO_TLS_SERVER_NAME`（已核实的证书名称）。通过 `M20_SPEAKER_ENABLED=true` 控制注册。取得独占授权后才可设 `M20_AUDIO_EXCLUSIVE=true`。可通过 `M20_AUDIO_SPEAKER_VOLUME` 指定临时硬件音量，填 0 至 70 的十进制整数。未设置时采用镜像默认值 50，格式错误或越界时拒绝开流。重部署后核对 MCP 工具清单和原有 Pro 卡片。开关只接受去掉首尾空白、不区分大小写的 true，拼写错误视为关闭，缺省沿用镜像内 `config.yaml`。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
 
 - `speaker.enabled: true` 开启注册。start 需要绝对 input_topic，接收 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，兼容 pcm_16k_16bit_mono）。set_volume / get_volume 设置和读取软件增益，范围 0 至 100%，0 静音，默认 100%。这两个增益操作不会改写硬件音量。桥接输入丢弃超过 200 毫秒的旧块。播放队列最多 40 帧（800 毫秒），发送计数不能证明实际发声。订阅确认失败时检查 restart_required，确认设备恢复后经批准重启 Driver。
 

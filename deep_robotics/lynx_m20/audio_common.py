@@ -1,5 +1,6 @@
 """M20 Pro audio format and Card action completion."""
 
+import ipaddress
 import os
 import re
 import ssl
@@ -8,7 +9,7 @@ import threading
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from common.snapshot_archive import CompletionGate, _is_loopback_host, acp_notify
+from common.snapshot_archive import CompletionGate, acp_notify
 
 FORMAT = "audio/pcm-16k"
 MESSAGE_TYPE = "audio_msgs/msg/AudioChunk"
@@ -61,7 +62,11 @@ def _audio_options(section, prefix, *keys):
         value = os.environ.get(f"M20_{prefix.upper()}_{key.upper()}")
         if value is not None:
             value = value.strip()
-            options[key] = value.lower() == "true" if key in ("exclusive", "enabled") else value
+            if key == "speaker_volume":
+                # Reject malformed values at open, never fall back to a louder default.
+                options[key] = int(value) if value.isascii() and value.isdecimal() and len(value) <= 2 else None
+            else:
+                options[key] = value.lower() == "true" if key in ("exclusive", "enabled") else value
     return options
 
 
@@ -74,7 +79,8 @@ def device_config(config):
     audio = config.get("audio")
     if not isinstance(audio, dict) or audio.get("backend") != "hikvision":
         return None
-    return _audio_options(audio.get("hikvision"), "audio", "exclusive", "host", "tls_server_name")
+    return _audio_options(audio.get("hikvision"), "audio", "exclusive", "host",
+                          "tls_server_name", "speaker_volume")
 
 
 def valid_audio_topic(topic):
@@ -82,13 +88,16 @@ def valid_audio_topic(topic):
 
 
 def _callback_error():
-    # Use ACP's own loopback classification. Validate deployment inputs
-    # before touching the camera. The actual TLS check remains in acp_notify.
+    # Check local deployment inputs before touching the camera. The shared
+    # acp_notify enforces TLS. Contract tests compare loopback decisions.
     try:
         core = urlsplit(os.environ.get("AGENT_CORE_URL", "https://localhost:15678"))
         if not core.hostname or core.port == 0 or core.username is not None or core.query or core.fragment:
             return "invalid Agent Core URL"
-        local = _is_loopback_host(core.hostname)
+        try:
+            local = ipaddress.ip_address(core.hostname).is_loopback
+        except ValueError:
+            local = core.hostname == "localhost"
         if local and core.scheme == "http":
             return None
         if core.scheme != "https":
@@ -106,7 +115,7 @@ def _callback_error():
 
 
 class AudioActionId(str):
-    """Mark audio replies for vendor_runtime without admitting a recording."""
+    """Match vendor_runtime.marked_strings, separate from RecordingSlot admissions."""
     __slots__ = ()
     response_mark = "m20_audio_admitted"
 
@@ -114,7 +123,11 @@ class AudioActionId(str):
 class AudioActions:
     """Keep fast transitions synchronous. Hand slow device operations to Core ACP."""
 
+    PREFIX = ""
+
     def __init__(self, cfg, audio):
+        if not self.PREFIX:
+            raise TypeError("audio card requires a tool prefix")
         self.audio = audio
         self.cfg = cfg
         self.error = None
@@ -122,16 +135,18 @@ class AudioActions:
         self.lock = threading.RLock()
         self._start_intent_lock = threading.Lock()
         self._start_cancel = threading.Event()
+        self._driver_stopped = False
         self._pending = set()
         self._gate = CompletionGate()
         self._last_completion = None
 
     def start(self):
-        # Bundle startup must not open a microphone or playback session.
-        pass
+        # Re-enable admission only. No device operation until explicit start.
+        with self._start_intent_lock:
+            self._driver_stopped = False
 
     def response_sent(self, action_id):
-        if isinstance(action_id, AudioActionId) and action_id.startswith(self.PREFIX + "_"):
+        if isinstance(action_id, AudioActionId):
             self._gate.release(action_id)
 
     def dispatch(self, action, args):
@@ -149,11 +164,15 @@ class AudioActions:
                 return {"state": "error", "error": "unsupported audio action"}
             if "stop" in self._pending or action in self._pending:
                 return {"state": "error", "error": "audio transition in progress"}
-            if action == "start" and (error := _callback_error()):
-                return {"state": "error", "error": error}
-            self._start_cancel.set()
             if action == "start":
-                self._start_cancel = threading.Event()
+                # The handler may already hold the bundle when stop_all runs.
+                if self._driver_stopped:
+                    return {"state": "error", "error": "Driver is stopping"}
+                if error := _callback_error():
+                    return {"state": "error", "error": error}
+                self._start_cancel.clear()
+            else:
+                self._start_cancel.set()
             cancel = self._start_cancel
             self._pending.add(action)
 

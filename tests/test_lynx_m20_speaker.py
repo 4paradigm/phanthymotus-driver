@@ -47,7 +47,13 @@ class Tests(unittest.TestCase):
             marks = marked_strings(result)
             self.assertEqual([result["action_id"]], marks)
             self.assertEqual(str(marks[0]), jsonable(result)["action_id"])
-            DriverBundle([card]).action_response_sent(marks[0])
+            from common.snapshot_archive import AdmittedAction
+            bundle = DriverBundle([card])
+            with patch.object(card._gate, "release") as released:
+                bundle.action_response_sent(AdmittedAction(marks[0]))
+                bundle.action_response_sent(str(marks[0]))
+                released.assert_not_called()
+            bundle.action_response_sent(marks[0])
             self.assertTrue(notified.wait(1))
             notify.assert_called_once()
             self.assertEqual("m20_audio_admitted", marks[0].response_mark)

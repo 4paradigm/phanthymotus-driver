@@ -135,6 +135,7 @@ class HikvisionSpeakerPlugin(AudioActions):
     def stop(self, *, cancel_pending=True):
         if cancel_pending:
             with self._start_intent_lock:
+                self._driver_stopped = True
                 self._start_cancel.set()
         if self.config_error:
             return {"state": "idle"}

@@ -129,7 +129,7 @@ class HikvisionTransport:
             raise AudioConfigError("unsupported ISAPI XML declaration")
         root = ET.fromstring(raw)
         status = _fields(root).get("statusCode")
-        if (method == "PUT" or status is not None) and status not in ("0", "1"):
+        if (method == "PUT" or status is not None) and status != "1":
             raise AudioDeviceError("ISAPI operation rejected")
         return raw, root
 
@@ -149,7 +149,7 @@ class HikvisionTransport:
             raise AudioConfigError("speaker_volume must be an integer from 0 to 70")
         self.base = f"https://{host}"
         if self.opened or self.original is not None:
-            raise RuntimeError("previous audio configuration restoration unresolved")
+            raise AudioDeviceError("previous audio configuration restoration unresolved")
         self.control = self._session()
         try:
             _, device = self._xml("GET", "/ISAPI/System/deviceInfo")
@@ -331,6 +331,9 @@ class AudioSession:
             self._closing = False
 
     def start(self, *, cancelled=None, on_failure=None):
+        with self._lock:
+            if self._closing:
+                raise AudioDeviceError("audio channel closing")
         with self._lifecycle:
             if cancelled is not None and cancelled.is_set():
                 return self.info()
@@ -339,7 +342,7 @@ class AudioSession:
             if self._cleanup_error:
                 self._close_if_idle()
                 if self._cleanup_error:
-                    raise RuntimeError("previous audio cleanup unresolved")
+                    raise AudioDeviceError("previous audio cleanup unresolved")
             cancel = threading.Event()
             pending = queue.Queue(maxsize=MAX_QUEUE_FRAMES)
             # Keep final close and readback alive if the bounded stop returns

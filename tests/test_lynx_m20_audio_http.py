@@ -215,6 +215,13 @@ class StreamingTests(unittest.TestCase):
                 self.assertEqual([True], cancelled)
                 self.assertEqual((0, 0, ORIGINAL), (state.opens, state.closes, state.config))
                 self.assertIsNone(audio.transport.original)
+                # An MCP handler may have obtained the bundle before shutdown.
+                with patch.object(audio.transport, "open", side_effect=AssertionError) as opened:
+                    for plugin in plugins:
+                        late = bundle.dispatch(plugin.PREFIX, {"action": "start", "input_topic": "/pcm"})
+                        self.assertEqual("error", late["state"])
+                    opened.assert_not_called()
+                bundle.start_all()
 
             state.config = ORIGINAL.replace(b"LineIn", b"MicIn")
             for card in plugins:
