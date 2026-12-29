@@ -563,15 +563,14 @@ class TianyiHandImitatePlugin:
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
+                    # Keep bound_side / mirror exclusively in configSchema (matching
+                    # wrist_cameras.py): canvas.js scrapes all inputSchema <select>
+                    # elements even when hidden by x-action-params, which would
+                    # otherwise inject enum[0] ("left") into execute/resume calls.
                     "action": {"type": "string", "enum": [
                         "config", "start", "execute", "pause", "resume", "stop", "info"]},
                     "instance_id": {"type": "string"}, "input_topic": {"type": "string"},
                     "confirm_motion": {"type": "boolean", "title": "确认运动"},
-                    # Omit "default" on action inputSchema so canvas action forms
-                    # (execute/resume) do not inject the global default ("right")
-                    # over an instance configured as "left" or "both".
-                    **{k: {fk: fv for fk, fv in v.items() if fk != "default"}
-                       for k, v in binding.items()},
                 },
                 "x-action-params": {
                     "execute": {"params": ["confirm_motion"], "description": "确认后开始跟手"},

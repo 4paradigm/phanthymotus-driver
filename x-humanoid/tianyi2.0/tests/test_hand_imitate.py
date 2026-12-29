@@ -184,8 +184,8 @@ def test_domains_lifecycle_and_hooks(rig):
     assert tool["name"] == "hand_imitate" and tool["type"] == "actuator"
     assert schema["x-is-dangerous"] and schema["x-resource"] == ["hand_l", "hand_r"]
     assert "stop" not in schema["x-action-params"]
-    assert "default" not in schema["properties"]["bound_side"]
-    assert "default" not in schema["properties"]["mirror"]
+    assert "bound_side" not in schema["properties"]
+    assert "mirror" not in schema["properties"]
     assert tool["configSchema"]["properties"]["bound_side"]["default"] == "right"
     for hook in ("on_interrupt_motion", "on_interrupt_all"):
         assert schema["x-hooks"][hook]["action"] == "pause"
