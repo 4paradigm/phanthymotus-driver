@@ -100,11 +100,85 @@ class FrameAndDepthTests(unittest.TestCase):
 
 
 class DeclarationTests(unittest.TestCase):
-    def _one(self, key, observed=None, source_size=None, pipeline_extra=()):
+    def _one(self, key, observed=None, source_size=None, pipeline_extra=(), calibration=None):
         declarations = cameras.declare(key, f"/agibot_a3/camera_{key}", observed=observed,
-                                       source_size=source_size, pipeline_extra=pipeline_extra)
+                                       source_size=source_size, pipeline_extra=pipeline_extra,
+                                       calibration=calibration)
         self.assertEqual(len(declarations), 1)
         return parse(declarations[0])
+
+    def test_calibration_rescales_realsense_depth_and_rgb(self):
+        depth_cal = {
+            "width": 848,
+            "height": 480,
+            "distortion_model": "plumb_bob",
+            "K": [424.0, 0.0, 424.0, 0.0, 424.0, 240.0, 0.0, 0.0, 1.0],
+            "D": [0.0, 0.0, 0.0, 0.0, 0.0],
+            "measured_on": "a3-d457-hal",
+        }
+        depth_info = self._one("chest_front_d457_depth", source_size=(848, 480), calibration=depth_cal)
+        self.assertEqual((depth_info.width, depth_info.height), (640, 480))
+        self.assertEqual(depth_info.distortion_model, "pinhole")
+        self.assertEqual(depth_info.source, "derived-from-K")
+        self.assertEqual(depth_info.measured_on, "a3-d457-hal")
+        self.assertEqual(depth_info.vendor["native_distortion_model"], "plumb_bob")
+        sx, sy = 640.0 / 848.0, 1.0
+        self.assertAlmostEqual(depth_info.K[0], 424.0 * sx)
+        self.assertAlmostEqual(depth_info.K[2], 424.0 * sx)
+        self.assertAlmostEqual(depth_info.K[4], 424.0 * sy)
+        self.assertAlmostEqual(depth_info.K[5], 240.0 * sy)
+        self.assertAlmostEqual(depth_info.half_fov_rad, math.atan(320.0 / (424.0 * sx)))
+        self.assertAlmostEqual(depth_info.half_fov_v_rad, math.atan(240.0 / 424.0))
+
+        rgb_cal = {
+            "width": 1280,
+            "height": 800,
+            "distortion_model": "plumb_bob",
+            "K": [640.0, 0.0, 640.0, 0.0, 640.0, 400.0, 0.0, 0.0, 1.0],
+            "D": [0.0, 0.0, 0.0, 0.0, 0.0],
+        }
+        rgb_info = self._one("chest_front_d457_rgb", observed=(384, 240),
+                             source_size=(1280, 800), calibration=rgb_cal)
+        scale = 384.0 / 1280.0
+        self.assertEqual(rgb_info.source, "derived-from-K")
+        self.assertAlmostEqual(rgb_info.K[0], 640.0 * scale)
+        self.assertAlmostEqual(rgb_info.K[2], 640.0 * scale)
+
+    def test_calibration_preserves_fisheye_and_waits_for_observed_rgb_size(self):
+        fisheye_cal = {
+            "width": 1920,
+            "height": 1536,
+            "distortion_model": "equidistant",
+            "K": [500.0, 0.0, 960.0, 0.0, 500.0, 768.0, 0.0, 0.0, 1.0],
+            "D": [0.02, -0.005, 0.001, -0.0002],
+        }
+        info = self._one("head_left_fisheye", observed=(384, 307),
+                         source_size=(1920, 1536), calibration=fisheye_cal)
+        self.assertEqual(info.distortion_model, "equidistant")
+        self.assertEqual(info.source, "derived-from-K")
+        self.assertIsNone(info.half_fov_rad)
+        self.assertEqual(list(info.D), [0.02, -0.005, 0.001, -0.0002])
+        self.assertAlmostEqual(info.K[0], 500.0 * (384.0 / 1920.0))
+        self.assertAlmostEqual(info.K[4], 500.0 * (307.0 / 1536.0))
+
+        # Before an RGB frame is observed, output size is unknown -> never emit native K.
+        unobserved = self._one("head_left_fisheye", observed=None, calibration=fisheye_cal)
+        self.assertIsNone(unobserved.K)
+        self.assertIsNone(unobserved.D)
+        self.assertEqual((unobserved.width, unobserved.height, unobserved.source), (None, None, "unknown"))
+        self.assertTrue(unobserved.vendor["native_calibration_ready"])
+
+    def test_invalid_calibration_degrades_to_fallback(self):
+        bad_cases = (
+            {"width": 1280, "height": 800, "K": [math.nan, 0, 640, 0, 640, 400, 0, 0, 1]},
+            {"width": 1280, "height": 800, "K": [1, 2, 3]},
+            {"width": 1280, "height": 800, "K": [0.0, 0, 640, 0, 640, 400, 0, 0, 1]},
+        )
+        for bad in bad_cases:
+            info = self._one("chest_front_d457_rgb", observed=(384, 240),
+                             source_size=(1280, 800), calibration=bad)
+            self.assertIsNone(info.K)
+            self.assertEqual(info.source, "vendor-spec")
 
     def test_every_stream_parses_and_depth_declares_contract_size(self):
         for key, spec in cameras.STREAMS.items():
