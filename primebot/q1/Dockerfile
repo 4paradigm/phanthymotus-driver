@@ -7,8 +7,8 @@ RUN gcc -O2 -Wall -Wextra -Werror /src/camera_isp.c -o /q1-isp $(pkg-config --cf
 
 FROM ${ROS_BASE_IMAGE}
 ARG DEBIAN_FRONTEND=noninteractive
-RUN if ! command -v colcon >/dev/null || ! dpkg -s curl pulseaudio-utils python3-yaml ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp >/dev/null 2>&1; then \
-      apt-get update && apt-get install -y --no-install-recommends curl pulseaudio-utils python3-colcon-common-extensions python3-yaml ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp && rm -rf /var/lib/apt/lists/*; \
+RUN if ! command -v colcon >/dev/null || ! dpkg -s curl pulseaudio-utils python3-numpy python3-yaml ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends curl pulseaudio-utils python3-colcon-common-extensions python3-numpy python3-yaml ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp && rm -rf /var/lib/apt/lists/*; \
     fi
 WORKDIR /q1_ws
 ARG Q1_SDK_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/agibot/q1-sdk-v1.1.8.0.zip
@@ -28,12 +28,14 @@ RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s python3-opencv gstreamer1.0-t
     fi
 WORKDIR /work
 COPY --from=isp-build /q1-isp /usr/local/bin/q1-isp
-COPY deploy/service.yml deploy/camera-relay.yml /deploy/
+COPY deploy/service.yml deploy/camera-relay.yml deploy/motus-q1-pulse-tcp.service deploy/motus-q1-pulse-tcp.sh /deploy/
 COPY common/ common/
 COPY camera_rgb.py camera_calibration.py camera_isp.py camera_relay.py primebot/q1/
 COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py waist.py acp.py action_recording.py recording_robot.py \
      vendor_link.py sdk_network.py imu.py imu_source.py preset_postures.py preset_robot.py mic.py tts.py \
      joints.py joints_reader.py skeleton_model.py expression.py vision_capture.py config.yaml primebot/q1/
+COPY teleop_input.py teleop_vendor_link.py teleop_geometry.py teleop_arm_ik.py teleop_control.py teleop_kinematics.py teleop_robot.py primebot/q1/
+COPY speaker.py pulse_playback.py volume_rpc.py primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
 RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && python3 -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId; from aimdk_msgs.msg import TtsStatus; from rclpy.type_support import check_for_type_support; [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus)]"'
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
@@ -69,6 +71,7 @@ if not profile.is_file():
     raise FileNotFoundError(profile)
 PY
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
+RUN pactl --version >/dev/null && /usr/bin/python3 -c "import ctypes; ctypes.CDLL('libpulse.so.0')"
 RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
 RUN gst-inspect-1.0 appsrc >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 appsink >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
