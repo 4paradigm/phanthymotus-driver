@@ -25,6 +25,7 @@ class HistoryTests(unittest.TestCase):
 
     def test_open_is_local_and_check_is_explicit(self):
         schema = self.card.get_tool()['inputSchema']
+        self.assertEqual(schema['x-action-params']['open'].get('params'), [])
         self.assertEqual(self.call('open')['protocol'], schema['x-workbench']['protocol'])
         self.assertIn('一键复现', self.call('open')['html'])
         key = self.call('create',name='未完成',result='unknown')['id']

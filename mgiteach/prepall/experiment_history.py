@@ -81,7 +81,7 @@ class HistoryCard:
             "type": "object", "required": ["action"],
             "properties": {"action": {"type": "string", "enum": ["open"],
                                       "oneOf": [{"const": "open", "title": "Open history"}]}},
-            "x-action-params": {"open": []},
+            "x-action-params": {"open": {"params": [], "description": "Open experiment history"}},
             "x-workbench": {"protocol": PROTOCOL, "title": "PrepALL · Experiment history",
                             "entry": "open", "actions": ACTIONS},
         })
