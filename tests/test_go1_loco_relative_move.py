@@ -825,14 +825,15 @@ class TestBasePeerArbitration(unittest.TestCase):
         client.set_posture = orig_set_posture
 
         # Explicit SDK refusal (e.g. protected posture) surfaces the SDK reason with
-        # PRECONDITION_FAILED and must NOT arm the 0.5 s velocity watchdog.
+        # PRECONDITION_FAILED and must NOT arm the 0.5 s velocity watchdog or start a timed worker.
         orig_move = client.move
         client.move = lambda *a, **k: {"error": "Robot is in protected posture mode=7; stand up before moving"}
-        refused = loco.dispatch("move", {"vx": 0.2})
-        self.assertFalse(refused["ok"])
-        self.assertEqual(refused["code"], "PRECONDITION_FAILED")
-        self.assertIn("protected posture", refused["error"])
-        self.assertFalse(loco.is_busy())
+        for move_args in ({"vx": 0.2}, {"vx": 0.2, "duration": 2.0}):
+            refused = loco.dispatch("move", move_args)
+            self.assertFalse(refused["ok"])
+            self.assertEqual(refused["code"], "PRECONDITION_FAILED")
+            self.assertIn("protected posture", refused["error"])
+            self.assertFalse(loco.is_busy())
         client.move = orig_move
 
         # STUB mode (client.available = False) must NOT permanently latch _stop_unconfirmed.
@@ -1648,6 +1649,18 @@ class TestBasePeerArbitration(unittest.TestCase):
         finally:
             release_lock.set()
             holder.join(timeout=2.0)
+
+        # 4. While a stopping peer (e.g. gesture.stop) is inside peer_base_guard,
+        #    concurrent loco_relative_move.move must be rejected with BASE_BUSY.
+        client.mode = 1
+        client.roll = 0.0
+        self.assertTrue(card.dispatch("stop_move", {})["ok"])
+        with card.peer_base_guard("gesture", "stop", {}) as guard:
+            self.assertIsNone(guard.blocked)
+            blocked_during_stop = card.dispatch("move", {"x": 0.3})
+            self.assertFalse(blocked_during_stop["ok"])
+            self.assertEqual(blocked_during_stop["code"], "BASE_BUSY")
+            self.assertEqual(blocked_during_stop["owner"], "gesture")
 
     def test_gesture_stop_for_handoff_is_transport_honest(self):
         client = SimulatedGo1Client()

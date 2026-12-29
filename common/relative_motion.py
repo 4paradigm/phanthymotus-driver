@@ -553,10 +553,23 @@ class BasePeerArbitrator:
         self._handoff_lock = handoff_lock
         self._command_lock = command_lock
         self._peer_lock = threading.RLock()
+        self._in_flight_lock = threading.Lock()
         self._in_flight: dict[str, int] = {}
 
+    def _enter_in_flight(self, tool_name: str) -> None:
+        with self._in_flight_lock:
+            self._in_flight[tool_name] = self._in_flight.get(tool_name, 0) + 1
+
+    def _exit_in_flight(self, tool_name: str) -> None:
+        with self._in_flight_lock:
+            remaining = self._in_flight.get(tool_name, 0) - 1
+            if remaining > 0:
+                self._in_flight[tool_name] = remaining
+            else:
+                self._in_flight.pop(tool_name, None)
+
     def in_flight_owner(self) -> str:
-        with self._command_lock:
+        with self._in_flight_lock:
             return next(iter(self._in_flight), "")
 
     @contextlib.contextmanager
@@ -575,13 +588,21 @@ class BasePeerArbitrator:
             yield PeerBaseGuard()
             return
         if immediate:
-            cancelled = cancel_and_stop() if is_busy_or_faulted() else None
-            yield PeerBaseGuard(cancelled=cancelled)
+            self._enter_in_flight(tool_name)
+            try:
+                cancelled = cancel_and_stop() if is_busy_or_faulted() else None
+                yield PeerBaseGuard(cancelled=cancelled)
+            finally:
+                self._exit_in_flight(tool_name)
             return
         if stopping:
             with self._handoff_lock:
                 cancelled = cancel_and_stop() if is_busy_or_faulted() else None
-            yield PeerBaseGuard(cancelled=cancelled)
+                self._enter_in_flight(tool_name)
+            try:
+                yield PeerBaseGuard(cancelled=cancelled)
+            finally:
+                self._exit_in_flight(tool_name)
             return
         # Serialize non-stopping sibling base peers against each other with
         # `_peer_lock` while releasing `handoff_lock` / `command_lock` before
@@ -594,16 +615,11 @@ class BasePeerArbitrator:
                     if is_busy_or_faulted():
                         blocked = make_blocked_error()
                     else:
-                        self._in_flight[tool_name] = self._in_flight.get(tool_name, 0) + 1
+                        self._enter_in_flight(tool_name)
             if blocked is not None:
                 yield PeerBaseGuard(blocked=blocked)
                 return
             try:
                 yield PeerBaseGuard()
             finally:
-                with self._command_lock:
-                    remaining = self._in_flight.get(tool_name, 0) - 1
-                    if remaining > 0:
-                        self._in_flight[tool_name] = remaining
-                    else:
-                        self._in_flight.pop(tool_name, None)
+                self._exit_in_flight(tool_name)

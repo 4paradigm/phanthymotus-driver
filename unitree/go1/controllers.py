@@ -190,7 +190,11 @@ class LocoPlugin:
     def _timed_move(self, vx, vy, vyaw, duration, cancel):
         end = time.monotonic() + duration
         while not cancel.is_set() and time.monotonic() < end:
-            self._client.move(vx, vy, vyaw)
+            reply = self._client.move(vx, vy, vyaw)
+            if isinstance(reply, dict) and reply.get("error"):
+                # Stop immediately on explicit SDK refusal (e.g. protected posture)
+                # without issuing a trailing stop_move().
+                return
             if cancel.wait(0.1):
                 return
         if not cancel.is_set():
@@ -343,19 +347,13 @@ class LocoPlugin:
         if action == "stop":
             return ok({"stopped": True})
         if action == "move":
-            if duration > 0:
-                desired_gait = (
-                    c.desired_gait() if callable(getattr(c, "desired_gait", None)) else _TROT
-                )
-                self._start_timed(vx, vy, vyaw, duration)
-                return ok({"vx": vx, "vy": vy, "vyaw_deg": vyaw_deg,
-                           "gait": desired_gait, "duration": duration})
             try:
                 reply = c.move(vx, vy, vyaw)
             except Exception:
                 reply = None
             # Explicit SDK refusal (e.g. protected damp/stand_down posture) never moved
-            # the chassis: surface the actionable reason and do not arm the watchdog.
+            # the chassis: surface the actionable reason and do not arm the watchdog
+            # or start a timed worker.
             if isinstance(reply, dict) and reply.get("error"):
                 return {"ok": False, "card": CARD_LOCO, "action": action,
                         "code": "PRECONDITION_FAILED", "error": str(reply["error"])}
@@ -366,8 +364,12 @@ class LocoPlugin:
             if not isinstance(reply, dict):
                 return {"ok": False, "card": CARD_LOCO, "action": action,
                         "code": "MOVE_UNCONFIRMED", "error": "SDK did not acknowledge move"}
-            return ok({"vx": vx, "vy": vy, "vyaw_deg": vyaw_deg,
-                       "gait": reply.get("gait", _TROT)})
+            applied = {"vx": vx, "vy": vy, "vyaw_deg": vyaw_deg,
+                       "gait": reply.get("gait", _TROT)}
+            if duration > 0:
+                self._start_timed(vx, vy, vyaw, duration)
+                applied["duration"] = duration
+            return ok(applied)
         mode = {
             "stand_up": M_STAND_UP_LOCO,
             "stand_down": M_STAND_DOWN_LOCO,

@@ -1212,3 +1212,12 @@ class TestCancelledHandoff(unittest.TestCase):
         finally:
             release.set()
             job['worker'].join(2)
+
+    def test_stopping_peer_dispatch_excludes_concurrent_relative_move(self):
+        backend = FeedbackBackend()
+        card = LocoRelativeMovePlugin({}, backend, lambda *args, **kwargs: None, admission=lambda: {'admitted': True})
+        with card.peer_base_guard('navigation', 'stop', {}) as guard:
+            self.assertIsNone(guard.blocked)
+            rejected = card.dispatch('move', dict(x=0.5))
+            self.assertIn('error', rejected)
+            self.assertFalse(card.busy)
