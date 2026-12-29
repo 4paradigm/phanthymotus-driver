@@ -1,4 +1,5 @@
 """Exercise the production card bundle against Q1 SDK services on isolated domains."""
+import itertools
 import json
 import math
 import os
@@ -69,6 +70,10 @@ class TimingTest(unittest.TestCase):
 
 
 class LocoTest(unittest.TestCase):
+    # All simulated robots use identical absolute MC topic and service names.
+    # Keep successive fixtures off the previous pair, including during teardown.
+    _robot_domains = itertools.cycle(range(51, 87, 2))
+
     def setUp(self):
         self.callbacks = queue.Queue()
         callbacks = self.callbacks
@@ -85,10 +90,15 @@ class LocoTest(unittest.TestCase):
         threading.Thread(target=core.serve_forever, daemon=True).start()
         self.addCleanup(core.server_close)
         self.addCleanup(core.shutdown)
-        core_env = patch.dict(os.environ, AGENT_CORE_URL=f"http://127.0.0.1:{core.server_port}")
+        # Keep discovery local in the simulator AND its spawned vendor worker.
+        # A configured robot IP would force the SDK to select a physical adapter.
+        core_env = patch.dict(os.environ, AGENT_CORE_URL=f"http://127.0.0.1:{core.server_port}",
+                              ROS_LOCALHOST_ONLY="1", Q1_ROBOT_IP="")
         core_env.start()
         self.addCleanup(core_env.stop)
-        ros = DualDomainROS2(87, 88)
+        robot_domain = next(self._robot_domains)
+        domains = {"robot_domain_id": robot_domain, "core_domain_id": robot_domain + 1}
+        ros = DualDomainROS2(robot_domain, robot_domain + 1)
         # All simulated robot callbacks belong to one mutually exclusive group.
         ros.executor_robot.shutdown()
         ros.executor_robot = SingleThreadedExecutor(context=ros.ctx_robot)
@@ -158,7 +168,7 @@ class LocoTest(unittest.TestCase):
         self.robot.create_timer(.04, publish_mode)
         battery = self.robot.create_publisher(Bms, "/aima/hal/bms/state", qos_profile_sensor_data)
         self.robot.create_timer(0.1, lambda: battery.publish(Bms(remaining_capacity_percentage=73)))
-        self.bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": 87}}, "test_q1", ros))
+        self.bundle = DriverBundle(build_plugins({"ros": domains}, "test_q1", ros))
         ros.start_spin()
         self.bundle.start_all()
         self.addCleanup(ros.shutdown)
@@ -206,12 +216,27 @@ class LocoTest(unittest.TestCase):
         reply = self.call("move", vyaw=45, duration=2)
         self.assertAlmostEqual(reply["applied_duration_s"], 2.48)
         result = self.expect_status(reply, "completed")
+        self.assertEqual(self.mode_requests, ["BIPED_WALK_RUN"])
+        self.assertEqual(result["last_mode"], self.mode)
         self.assertEqual(result["requested_turn_deg"], 90)
         self.assertEqual(result["requested_duration_s"], 2)
         self.assertAlmostEqual(result["applied_duration_s"], 2.48)
         self.assertAlmostEqual(result["published_duration_s"], 2.48, delta=.1)
         self.wait(lambda: self.frames[-1][1:] == (0., 0., 0.))
         self.assertTrue(any(math.isclose(frame[3], math.radians(45)) for frame in self.frames))
+
+    def test_timed_turn_rejects_mode_loss_during_settling(self):
+        reply = self.call("move", vyaw=45, duration=.5)
+        self.wait(lambda: any(frame[3] > 0 for frame in self.frames))
+        self.moving = True
+        self.wait(lambda: self.call("status")["state"] == "settling")
+        self.mode = "BIPED_STAND_DEFAULT"
+        result = self.expect_status(reply, "failed")
+        self.assertEqual(result["message"], "收步期间姿态或行走模式已改变")
+        self.assertEqual(result["last_mode"], self.mode)
+        self.assertEqual(self.mode_requests, ["BIPED_WALK_RUN"])
+        self.wait(lambda: self.frames[-1][1:] == (0., 0., 0.))
+        self.assertEqual(self.sources[-1][0], McInputAction.INPUTACTION_DELETE)
 
     def test_completion_and_lifecycle(self):
         schema = next(tool["inputSchema"] for tool in self.bundle.get_all_tools() if tool["name"] == "loco")
