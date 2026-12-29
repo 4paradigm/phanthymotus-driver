@@ -1,13 +1,7 @@
-"""Validate the RTSP channel and read mounted camera credentials."""
+"""Read mounted camera credentials."""
 
 import json
 from pathlib import Path, PurePosixPath
-
-
-def positive_id(v: int) -> int:
-    if type(v) is not int or not 1 <= v <= 65535:
-        raise ValueError("explicit positive channel ID required")
-    return v
 
 
 def credentials_from_config(cfg: dict) -> tuple[str, str]:
@@ -30,11 +24,3 @@ def credentials_from_config(cfg: dict) -> tuple[str, str]:
     ):
         raise ValueError("invalid credential file")
     return auth["username"], auth["password"]
-
-
-class Client:
-    def __init__(self, cfg):
-        self.cfg = cfg
-
-    def credentials(self):
-        return credentials_from_config(self.cfg)

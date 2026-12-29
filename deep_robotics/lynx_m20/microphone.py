@@ -3,21 +3,19 @@ import subprocess
 import threading
 import time
 from common.vendor_runtime import tool, action_schema
-from audio_common import FORMAT, MESSAGE_TYPE, FRAME_BYTES, CAPTURE_BYTES, command, close_process
+from audio_common import AudioActions, FORMAT, MESSAGE_TYPE, FRAME_BYTES, CAPTURE_BYTES, command, close_process
 
-class MicrophonePlugin:
+class MicrophonePlugin(AudioActions):
     def __init__(self, nodes, namespace, cfg):
         self.nodes, self.cfg = nodes, cfg
         self.topic = f"/{namespace}/lynx_m20/microphone"
-        self.lock = threading.RLock()
+        super().__init__("microphone")
         self.cancel = threading.Event()
         self.process = self.worker = self.publisher = None
         self.frames = 0
         self.last_frame_at = None
         self.error = None
         self.config_error = cfg.get("_config_error")
-        self._start_intent_lock = threading.Lock()
-        self._start_cancel = threading.Event()
 
     def prepare_core(self):
         # Register a publisher lane before the isolated DDS bridge is started.
@@ -27,7 +25,10 @@ class MicrophonePlugin:
             self.publisher = self.nodes.core.create_publisher(AudioChunk, self.topic, 32)
 
     def get_tool(self):
-        return tool("microphone", "sensor", "Optional configured ALSA microphone; capture starts only on explicit start.", action_schema({"start":([], "Start capture"),"stop":([], "Stop capture"),"info":([], "Capture status")},{}), topic_out=[{"topic":self.topic,"format":FORMAT,"message_type":MESSAGE_TYPE}])
+        result = tool("microphone", "sensor", "Optional configured ALSA microphone; capture starts only on explicit start.", action_schema({"start":([], "Start capture"),"stop":([], "Stop capture"),"info":([], "Capture status")},{}), topic_out=[{"topic":self.topic,"format":FORMAT,"message_type":MESSAGE_TYPE}])
+
+        result["inputSchema"]["x-completion"] = {"actions": ["start", "stop"], "timeout": 90}
+        return result
 
     def _set_publishing(self, active):
         set_active = getattr(self.publisher, "set_active", None)
@@ -77,7 +78,9 @@ class MicrophonePlugin:
             if self._info()["state"] == "running": return self._info()
             if self.cfg.get("enabled") is not True:
                 return {"state":"error","error":"microphone disabled; verify hardware and configure local ALSA device"}
-            self.stop(cancel_pending=False)
+            stopped = self.stop(cancel_pending=False)
+            if stopped["state"] == "error":
+                return stopped
             try:
                 argv = command("arecord", self.cfg.get("device"))
                 from audio_msgs.msg import AudioChunk
@@ -91,7 +94,12 @@ class MicrophonePlugin:
             self.cancel.clear()
             self.frames, self.last_frame_at, self.error = 0, None, None
             self.worker = threading.Thread(target=self._capture,args=(process,),daemon=True)
-            self.worker.start()
+            try:
+                self.worker.start()
+            except RuntimeError:
+                self.worker = None
+                self.stop(cancel_pending=False)
+                raise
             return self._info()
 
     def stop(self, *, cancel_pending=True):
@@ -104,26 +112,14 @@ class MicrophonePlugin:
             close_process(self.process)
             if self.worker:
                 self.worker.join(2)
-                if self.worker.is_alive(): raise RuntimeError("capture worker has not stopped")
+                if self.worker.is_alive():
+                    self.error = "worker_stop_timeout"
+                    return {**self._info(), "state": "error"}
             self.worker = self.process = None
             return self._info()
 
-    def dispatch(self, action, args):
-        cancelled = None
-        with self._start_intent_lock:
-            if action == "stop":
-                self._start_cancel.set()
-            elif action == "start":
-                self._start_cancel.set()
-                self._start_cancel = cancelled = threading.Event()
-        with self.lock:
-            if cancelled is not None and cancelled.is_set():
-                return self._info()
-
-            if action == "start": return self._open(cancelled)
-            if action == "stop": return self.stop()
-            if action in ("info","microphone"): return self._info()
-        return None
+    def _start_action(self, args, cancelled):
+        return self._open(cancelled)
 
 
 class HikvisionMicrophonePlugin(MicrophonePlugin):

@@ -115,6 +115,15 @@ temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
+## Audio lifecycle
+
+Fast start and stop calls return their result directly. After 1.5 seconds a pending
+transition returns an action_id. Core receives the terminal result via ACP after
+the MCP reply. Stop cancels pending open. Check info for stream health and any
+unconfirmed cleanup before restarting. The manual Compose overrides are opt-in,
+not part of the standard service. The external remote-container-manager maintenance
+tool reads the v1 card identifier in remote_worker.py (read_m20_contract).
+
 ## HIKMICRO configuration
 
 The service mounts the driver-local directory
@@ -124,7 +133,8 @@ The service mounts the driver-local directory
 and credential JSON (`m20_hikvision.json`, username and password). Migrate legacy
 single-file binds and update paths in the YAML before commissioning.
 An explicit `CONFIG_PATH` wins. Without the YAML the image defaults apply.
-Set the verified per-device TLS server name in that YAML. Never commit secrets.
+Include the port, basic_server.host, topics, ros and audio sections. Set the
+approved audio.hikvision.host IPv4 address and verified TLS server name in that YAML. Never commit secrets.
 
 ## Microphone audio
 
@@ -136,7 +146,7 @@ The approved deployment must mount a complete Pro Driver configuration at
 certificate at the read-only paths above. That configuration must retain
 `ros.robot_domain_id: 0` and `ros.core_domain_id: null`, set
 `microphone.enabled: true`, and select `audio.backend: hikvision`.
-Before treating the image as usable, verify the three mounts are regular files,
+Before treating the image as usable, verify all three inputs are regular files,
 `CONFIG_PATH` selects the mounted configuration, and the live MCP tool list
 contains `microphone`. An empty directory means the optional configuration
 was not supplied, so the microphone will be absent even if the image built.

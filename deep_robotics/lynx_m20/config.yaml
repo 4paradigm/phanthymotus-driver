@@ -43,7 +43,7 @@ topics:
 audio:
   backend: "alsa"
   hikvision:
-    host: "10.21.31.64"
+    host: null
     scheme: "https"
     # Set the approved per-device certificate identity in the mounted YAML.
     tls_server_name: null
