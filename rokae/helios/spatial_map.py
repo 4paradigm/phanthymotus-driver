@@ -29,6 +29,8 @@ from . import spatial_cloud
 
 WORKBENCH_PROTOCOL = "motus.workbench/1"
 RELOCALIZATION_UI = "open_relocalization"
+# These operations replace or invalidate the pose used for closed-loop motion.
+LOCALIZATION_CHANGES = ("relocalize", "load_map", "start_mapping")
 
 
 class NavigationId(str):
@@ -343,8 +345,8 @@ class HeliosSpatialMap(BaseMotion):
             if self._navigation_uncertain:
                 return {"state": "error", "error": "Navigation outcome unknown; verify task end and chassis stop "
                         "in VMR before using controlled_spatial.stop_nav(confirm_inactive=true)"}
-            if any(a == "relocalize" for a, _ in self._pending.values()):
-                return {"error": "another card is relocalizing; wait for localization before moving"}
+            if any(a in LOCALIZATION_CHANGES for a, _ in self._pending.values()):
+                return {"error": "another card is changing the map or relocalizing; wait before moving"}
             if self._navigation or any(a in ("navigate", "resume_nav", "stop_nav") for a, _ in self._pending.values()):
                 return {"error": "another card is navigating, paused or stopping the base; use stop_nav first"}
         return None
@@ -352,7 +354,7 @@ class HeliosSpatialMap(BaseMotion):
     def command(self, action, *, stop_count=None, confirm_inactive=False, **args):
         ident, future = uuid.uuid4().hex, Future()
         motion = action in ("navigate", "resume_nav")
-        uses_base = motion or action == "relocalize"
+        uses_base = motion or action in LOCALIZATION_CHANGES
         try:
             # _receive replaces the pending reservation with the active goal under
             # _lock. Neither waiting for VMR nor interrupting it needs the base lock.
@@ -393,6 +395,8 @@ class HeliosSpatialMap(BaseMotion):
                     if blocker:
                         raise ValueError(blocker["error"])
                 if action == "navigate" and self._completion is None:
+                    # Pin the validated destination across all pending callbacks.
+                    # Recreate the driver after changing the Core address or CA.
                     self._completion = StrictAcpEndpoint(loopback_hostname="phanthy-motus")
                 self._pending[ident] = (action, future)
                 try:
@@ -406,7 +410,7 @@ class HeliosSpatialMap(BaseMotion):
                 raise ValueError(reply["error"])
             return reply["result"]
         except FutureTimeout as exc:
-            if action == "relocalize":
+            if action in LOCALIZATION_CHANGES:
                 # A delayed pose reset must not race the next move.
                 with self._lock:
                     if ident in self._pending:
@@ -576,7 +580,7 @@ class HeliosSpatialMap(BaseMotion):
     def _info(self, state):
         with self._lock:
             busy = self._navigation_uncertain or bool(self._navigation) or any(
-                action in ("navigate", "relocalize") for action, _ in self._pending.values())
+                action == "navigate" or action in LOCALIZATION_CHANGES for action, _ in self._pending.values())
             return {"state": state, "busy": busy, "topic_out": self.get_tool()["topic_out"],
                     **self._catalog_info(len(self._catalog_names())), "slam_info_count": self._sample_count,
                     "startup_error": self._data.get("message")}

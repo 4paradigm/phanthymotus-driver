@@ -28,7 +28,7 @@
 
 导航默认关闭。部署时显式设置 `HELIOS_SPATIAL_NAV_ENABLED=1` 才能按坐标或标签导航、恢复导航。环境变量未设置或为空时，使用 `config.yaml` 的布尔值 `spatial_navigation_enabled`。控制卡的 `info` 返回 `navigation_enabled`。关闭导航仍可使用地图、标签和停止操作。`HELIOS_CHASSIS_MOTION_ENABLED` 只控制 `base_drive`。
 
-同一 Driver 内，`controlled_spatial`、`base_drive` 和 `loco_relative_move` 互斥。导航提交中、运行、暂停、停止中或结果未知时，另外两张卡拒绝移动。定时或相对移动执行中、停止中或停车未确认时，导航和重定位也会被拒绝。重定位期间两张移动卡拒绝新运动。请用发起任务的卡停止运动，切换控制方式前确认底盘停稳。其他进程和原厂控制台不受此互斥保护。
+同一 Driver 内，`controlled_spatial`、`base_drive` 和 `loco_relative_move` 互斥。导航提交中、运行、暂停、停止中或结果未知时，另外两张卡拒绝移动。定时或相对移动执行中、停止中或停车未确认时，导航、切换地图、开始建图和重定位也会被拒绝。定位坐标系正在改变时，两张移动卡拒绝新运动。请用发起任务的卡停止运动，切换控制方式前确认底盘停稳。其他进程和原厂控制台不受此互斥保护。
 
 在画布绑定这两张卡。用 `start_mapping(map_name)` 开始手动建图，沿途用 `tag_place(name)` 记录位置，`stop_mapping` 保存地图。用 `list_maps` 查看机载目录，`load_map(map_name)` 加载并定位。控制卡只允许删除本卡创建且底盘当前未使用的地图。
 
@@ -44,13 +44,13 @@
 
 `record_cloud(map_name)` 开始录制本地预览点云，已有同名缓存时需要显式传入 `overwrite=true`。`stop_record_cloud` 结束录制并保存，`save_cloud` 可单独保存当前预览。若返回 `state=loading`、`saved=false`，待点云加载完成后再次保存。仅在本地录制的点云可以选择和显示；底盘定位使用通过建图流程创建的原厂地图。
 
-底盘停稳且导航空闲时，在运行中的画布选择地图卡的「重定位」并执行。工作台会打开底盘当前加载的原厂地图，均匀抽样至最多 16,000 点。从车身所在位置拖向车头方向，再点击确认。导航执行、暂停或重定位期间，地图卡的 `info` 返回 `busy=true`，工作台等待操作结束后再关闭。
+底盘停稳且导航空闲时，在运行中的画布选择地图卡的「重定位」并执行。工作台会打开底盘当前加载的原厂地图，均匀抽样至最多 16,000 点。从车身所在位置拖向车头方向，再点击确认。导航执行、暂停、切换地图、开始建图或重定位期间，地图卡的 `info` 返回 `busy=true`，工作台等待操作结束后再关闭。
 
 空间卡使用与车载控制器匹配的完整 VMR SDK。将主机的 `HELIOS_VMR_SDK_DIR` 指向厂商对应版本的目录（默认 `/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk`），部署清单将它只读挂载到 `/opt/helios-spatial-sdk`。其 `lib/` 下须有适用于 Linux arm64、CPython 3.12 的 `map_manager`、`point_cloud`、`nav`、`localization` 和 `py_client_common`。镜像内的里程计运行库不含前两个模块。空间卡与里程计共用 `odometry_sdk_host` 和 `odometry_sdk_port`，默认为 `192.168.0.100:9003`。缺少 SDK 时挂载目录可为空，空间卡报告缺失模块。安装后需重建容器。标签库由 `spatial_db` 指定，点云缓存在同一目录。
 
 地图下载接口 `/tool/rob/getRunMapZip` 沿用 AGVInfo 连接的主机和端口（`HELIOS_BATTERY_STATE_URL` 或 `battery_state_url`），`ws` 对应 HTTP，`wss` 对应 HTTPS。下载包、解压后的点记录和栅格各限 64 MiB，文件头和 YAML 各限 64 KiB。`location_stale_timeout_s` 控制 AGVInfo 定位反馈的过期时间，默认 3 秒。
 
-导航与手臂控制共用 Core 的只读证书挂载。部署前确认 `HELIOS_CORE_CA_FILE`（默认 `/opt/phanthy-motus/data/certs/cert.pem`）指向 Core 公共证书。导航通过回环地址回调时，按官方 Core 证书中的 `phanthy-motus` 校验服务器名称。使用非回环地址时，证书须匹配 URL 中的主机名。
+导航与手臂控制共用 Core 的只读证书挂载。部署前确认 `HELIOS_CORE_CA_FILE`（默认 `/opt/phanthy-motus/data/certs/cert.pem`）指向 Core 公共证书。导航通过回环地址回调时，按官方 Core 证书中的 `phanthy-motus` 校验服务器名称。使用非回环地址时，证书须匹配 URL 中的主机名。更换 Core 地址或证书后需重建驱动容器，避免在途回执改发其他目标。
 
 ## 手臂控制 `arm_control`
 

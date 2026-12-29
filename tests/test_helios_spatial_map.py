@@ -361,7 +361,8 @@ def test_worker_timeout_is_a_card_error(vmr_sensor, monkeypatch):
     assert not sensor._pending
 
 
-def test_relocalization_timeout_reaps_worker_before_releasing_base(vmr_sensor, monkeypatch):
+@pytest.mark.parametrize("action", ["relocalize", "load_map", "start_mapping"])
+def test_localization_change_timeout_reaps_worker_before_releasing_base(vmr_sensor, monkeypatch, action):
     reader, vmr_sensor._stop_writer = os.pipe()
     os.close(reader)
     proc = vmr_sensor._process = Mock()
@@ -370,7 +371,7 @@ def test_relocalization_timeout_reaps_worker_before_releasing_base(vmr_sensor, m
     future.result.side_effect = FutureTimeout()
     monkeypatch.setattr("rokae.helios.spatial_map.Future", lambda: future)
     with pytest.raises(RuntimeError, match="timed out"):
-        vmr_sensor.command("relocalize")
+        vmr_sensor.command(action)
     proc.wait.assert_called_once()
     assert vmr_sensor._process is None and not vmr_sensor.base_blocker()
 
@@ -1379,7 +1380,9 @@ def base_cards(vmr_sensor, monkeypatch):
     return [(drive, {"vx": .5, "duration_s": 2}), (relative, {"x_m": .5})]
 
 
-def test_navigation_and_drive_exclude_each_other_until_stopped(vmr_sensor, mcp_http, acp_posts, base_cards):
+def test_navigation_and_drive_exclude_each_other_until_stopped(vmr_sensor, mcp_http, acp_posts, base_cards, monkeypatch):
+    fetch = Mock(return_value=("pcd", XYZ.pack(1, 2, 3)))
+    monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", fetch)
     call, _ = mcp_http
     call("start")
     wait_for(lambda: vmr_sensor.payload()["state"] == "online")
@@ -1389,13 +1392,18 @@ def test_navigation_and_drive_exclude_each_other_until_stopped(vmr_sensor, mcp_h
         card.response_sent(reply["action_id"])
         assert "another card" in call("navigate_to_tag", tag_name="desk")["error"]
         assert "another card" in call("relocalize", map_name="lab", x=0, y=0, yaw=0)["error"]
+        assert "another card" in call("load_map", map_name="lab")["error"]
+        assert "another card" in call("start_mapping", map_name="survey")["error"]
         assert call("stop_nav") == {"status": "stopped"}
         assert card.busy()
         card._proc.reply = json.dumps(UNCONFIRMED)
         card._proc.done.set()
         wait_for(lambda: not card.busy())
         assert "unconfirmed" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
+        assert "unconfirmed" in call("load_map", map_name="lab")["error"]
+        assert "unconfirmed" in call("start_mapping", map_name="survey")["error"]
         assert card.dispatch("stop", {})["stopped"]
+    fetch.assert_not_called()
     goal = call("navigate_to_pose", x=2, y=0, yaw=0)
     for action in (None, "pause_nav", "resume_nav"):
         if action:
@@ -1405,6 +1413,53 @@ def test_navigation_and_drive_exclude_each_other_until_stopped(vmr_sensor, mcp_h
             assert card.dispatch("stop_move", {}) == {"state": "idle", "stopped": False}
     assert call("stop_nav") == {"status": "stopped"}
     assert acp_posts.get(timeout=4)[1]["action_id"] == goal["action_id"]
+    for card, move in base_cards:
+        reply = card.dispatch("move", move)
+        card.response_sent(reply["action_id"])
+        card._proc.done.set()
+        wait_for(lambda: not card.busy())
+
+
+@pytest.mark.parametrize("action, name, expected", [("load_map", "lab", "loaded"),
+                                                    ("start_mapping", "survey", "mapping")])
+def test_map_frame_change_reserves_base_until_worker_reply(vmr_sensor, mcp_http, base_cards, monkeypatch,
+                                                           action, name, expected):
+    sdk = vmr_sensor._sdk
+    with (sdk / "map_manager.py").open("a") as manager:
+        manager.write("""
+import time
+from pathlib import Path
+root = Path(__file__).parent
+def block(fn):
+    def wrapped(value):
+        (root / "changing").touch()
+        deadline = time.monotonic() + 6
+        while not (root / "continue").exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        return fn(value)
+    return wrapped
+start_mapping = block(start_mapping)
+async_change_map = block(async_change_map)
+""")
+    monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", lambda *_: ("pcd", XYZ.pack(1, 2, 3)))
+    call, _ = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(call, action, map_name=name)
+        try:
+            wait_for((sdk / "changing").exists)
+            assert call("info", tool_name=vmr_sensor.PREFIX)["busy"] is True
+            for card, move in base_cards:
+                assert "another card" in card.dispatch("move", move)["error"]
+                assert not card.busy()
+        finally:
+            (sdk / "continue").touch()
+        assert task.result(timeout=4)["status"] == expected
+    assert vmr_sensor.base_blocker() is None
+    assert call("info", tool_name=vmr_sensor.PREFIX)["busy"] is False
+    if action == "start_mapping":
+        assert call("stop_mapping")["status"] == "stopped"
     for card, move in base_cards:
         reply = card.dispatch("move", move)
         card.response_sent(reply["action_id"])
