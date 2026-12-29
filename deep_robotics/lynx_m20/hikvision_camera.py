@@ -135,9 +135,9 @@ class Camera:
                 state = "running"
             elif self.error or self.video is not None or (self.worker and self.worker.is_alive()):
                 state = "error"
-            elif not self.cancel.is_set():
-                # A worker that exited without stop left a decoder it could not close.
-                state = "ready" if self.worker is None else "error"
+            elif self.worker is not None and not self.cancel.is_set():
+                # The worker exited unexpectedly without an explicit stop.
+                state = "error"
             else:
                 state = "idle"
             return {

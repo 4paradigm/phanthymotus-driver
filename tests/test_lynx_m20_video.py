@@ -268,14 +268,24 @@ class VideoTests(unittest.TestCase):
 
     def test_preview_defaults_match_schema(self):
         card = self.card()
-        fields = card.get_tool()["configSchema"]["properties"]
+        tool = card.get_tool()
+        fields = tool["configSchema"]["properties"]
+        schema = tool["inputSchema"]
+        expected = {"target_fps": 25, "preview_width": 704, "preview_height": 576}
+        self.assertEqual(set(fields), set(expected))
+        self.assertEqual(set(schema["properties"]), {"action", *expected})
+        self.assertEqual(set(schema["x-action-params"]["config"]["params"]), set(expected))
         settings, *_ = video_settings(config())
-        self.assertEqual(fields["jpeg_quality"]["default"], settings["jpeg_quality"])
-        for key in settings:
-            self.assertEqual(fields[key]["default"], settings[key])
-        with self.assertRaises(ValueError):
-            card.dispatch("config", {"jpeg_quality": 32})
-        self.assertEqual(7, card.dispatch("config", {"jpeg_quality": 7})["config"]["jpeg_quality"])
+        self.assertEqual(settings, expected)
+        self.assertEqual({k: rule["default"] for k, rule in fields.items()}, expected)
+        self.assertEqual(card.dispatch("config", {})["config"], expected)
+
+    def test_preview_is_idle_until_started(self):
+        card = self.card()
+        info = card.dispatch("info", {})
+        self.assertEqual(info["state"], "idle")
+        self.assertFalse(info["ready"])
+        card.client.credentials.assert_not_called()
 
     def test_camera_info_tracks_published_size(self):
         from common.camera_info import parse
@@ -411,17 +421,22 @@ class VideoTests(unittest.TestCase):
         missing = av.VideoFrame(64, 48, "yuv420p")
         source.decode.return_value = [frame, missing, frame, frame]
         output = io.BytesIO()
+        encoder = av.CodecContext.create("mjpeg", "w")
         level = av.logging.get_level()
         self.addCleanup(av.logging.set_level, level)
         with (
             patch("av.open") as connect,
+            patch("av.CodecContext") as codecs,
             patch("deep_robotics.lynx_m20.hikvision_video.time") as clock,
             patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(manifest.encode()))),
             patch.object(sys, "stdout", SimpleNamespace(buffer=output)),
         ):
             clock.monotonic_ns.side_effect = [0, 0, 1_000_000, 2_000_000, 40_000_000]
             connect.return_value.__enter__.return_value = source
+            codecs.create.return_value = encoder
             decode()
+        codecs.create.assert_called_once_with("mjpeg", "w")
+        self.assertEqual((encoder.qmin, encoder.qmax), (5, 5))
         self.assertEqual((4, 3), connect.call_args.kwargs["timeout"])
         self.assertTrue(connect.call_args.args[0].endswith("@127.0.0.1:554/Streaming/Channels/102"))
         self.assertNotIn("气", connect.call_args.args[0])
@@ -622,6 +637,10 @@ class VideoTests(unittest.TestCase):
                 self.assertEqual("configured", card.dispatch("config", {"target_fps": 15})["state"])
                 card.dispatch("start", {})
                 worker = card.worker
+                # A stale canvas must not change the encoder or restart the stream.
+                result = card.dispatch("config", {"jpeg_quality": 31})
+                self.assertNotIn("jpeg_quality", result["config"])
+                self.assertIs(worker, card.worker)
                 with self.assertRaises(ValueError):
                     card.dispatch("config", {"target_fps": True})
                 self.assertIs(worker, card.worker)

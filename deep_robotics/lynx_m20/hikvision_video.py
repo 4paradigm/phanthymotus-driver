@@ -15,6 +15,7 @@ from deep_robotics.lynx_m20.hikvision_client import positive_id
 MAX_FRAME = 8 * 1024 * 1024
 CLOSE_STEP_S = 0.5
 FRAME_TIMEOUT_S = 8
+MJPEG_QSCALE = 5
 # HIKMICRO 1xx selects physical input 1 (101 main, 102 preview).
 # Keep the family check independent of the selected stream profile.
 CAMERA_INPUTS = {"inspection_camera": 1}
@@ -24,7 +25,6 @@ PREVIEW_SCHEMA = {
     "target_fps": {"type": "integer", "minimum": 1, "maximum": 30, "default": 25},
     "preview_width": {"type": "integer", "minimum": 2, "maximum": 2688, "default": 704},
     "preview_height": {"type": "integer", "minimum": 2, "maximum": 1520, "default": 576},
-    "jpeg_quality": {"type": "integer", "minimum": 1, "maximum": 31, "default": 5},
 }
 
 
@@ -239,7 +239,7 @@ def decode() -> None:
                 encoder.pix_fmt = "yuvj420p"
                 encoder.time_base = Fraction(1, settings["target_fps"])
                 encoder.thread_count = 1
-                encoder.qmin = encoder.qmax = settings["jpeg_quality"]
+                encoder.qmin = encoder.qmax = MJPEG_QSCALE
                 encoder.open()
             output = frame.reformat(width=width, height=height, format="yuvj420p")
             output.pts, output.time_base = count, encoder.time_base

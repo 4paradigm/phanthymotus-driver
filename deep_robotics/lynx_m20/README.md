@@ -121,13 +121,15 @@ M20_HIKVISION_ALLOW_INSECURE_RTSP=true
 
 两个开关只覆盖镜像中 `inspection_camera` 的对应设置。去除首尾空白并忽略大小写后，只有 `true` 表示开启。无需挂载整份 Driver 配置。实测 RTSP 102 使用明文 TCP，Digest 认证交换和视频没有传输加密。画布不能授予传输权限。
 
-由管理员准备宿主机目录 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`。Compose 可能已创建空目录供其他卡片正常启动。放入凭据前确认目录归 root 所有、权限为 0700。目录内的 `m20_hikvision.json` 包含 `username` 和 `password`，文件权限为 0600。目录只读挂载到 `/run/secrets/hikvision`。凭据不得写入 YAML、环境变量或 Git。
+相机凭据沿用宿主机专属目录 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，与[仓库中其他驱动的私有配置](../../lejurobot/kuavo5-w/deploy/service.yml)一样，独立于共享数据目录。升级时无需迁移凭据。仅在启用相机前由管理员准备该目录和文件。
+
+Compose 可能已创建空目录供其他卡片正常启动。放入凭据前确认目录归 root 所有、权限为 0700。目录内的 `m20_hikvision.json` 包含 `username` 和 `password`，文件权限为 0600。目录只读挂载到 `/run/secrets/hikvision`。凭据不得写入 YAML、环境变量或 Git。
 
 ### 使用与排障
 
-- `start` 启动预览，`info` 查询状态。最近 3 秒收到有效帧才算就绪。首次启动或重连提示 `camera credentials unavailable` 时，检查凭据挂载、文件权限和内容。恢复挂载后，重连会重新读取凭据。
+- `start` 启动预览，`info` 查询状态。首次启动前和正常停止后均为 `idle`。运行中最近 3 秒收到有效帧才算就绪。首次启动或重连提示 `camera credentials unavailable` 时，检查凭据挂载、文件权限和内容。恢复挂载后，重连会重新读取凭据。
 - 满 8 秒无帧时重连，包括打开 4 秒、读取 3 秒和 1 秒余量。解码进程或读取线程退出也会触发重连。重试间隔为 1、2、4、8 秒，此后保持 8 秒，成功发布后重置。连续失败时，容器日志在第 1 次和每 100 次重试时记录固定原因。`frames` 累计本次会话的帧数，重连后 `output_fps` 从新连接的第二帧开始计算。
-- `config` 调整 `preview_width`、`preview_height`、`target_fps` 和 `jpeg_quality`。默认上限 704×576、25 fps，按比例缩小，不裁剪或放大。按单调时钟记录的到达时间限帧，流时间戳缺失时仍有效。MJPEG 量化参数取 1–31，默认 5，数值越小质量越高。运行中先校验参数和凭据，失败时保留现有流。工作线程重启失败时恢复原配置，排查后重新启动。
+- `config` 仅调整 `preview_width`、`preview_height` 和 `target_fps`。默认上限 704×576、25 fps。画面按比例缩小，不裁剪或放大。编码时宽高分别向下取偶数，最小为 2 像素。实际尺寸见 `info` 的 `preview_dimensions`。按单调时钟记录的到达时间限帧，流时间戳缺失时仍有效。运行中先校验参数和凭据，失败时保留现有流。工作线程重启失败时恢复原配置，排查后重新启动。
 - `stop` 取消尚未完成的启动，等待工作线程最多 2.5 秒。取帧轮询最多 0.2 秒，终止、强制退出、回收读取线程各 0.5 秒，余下 0.8 秒供调度和清理。关闭失败时停止重连并保留原始诊断。即使在启动中途遇到此类故障，也应查看 `info` 并再次停止，确认资源释放后再启动。
 
 `camera_info.id` 固定为 `deeprobotics/lynx-m20/inspection_camera`，供下游按相机身份查表。宽高取自最近发布的 JPEG，首帧前未知。`header.stamp` 采用发布时驱动主机的 Unix 时间，时区显示由 Dashboard 处理。画面内的 OSD 时间来自相机，驱动不修改相机时区。
