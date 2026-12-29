@@ -3,7 +3,10 @@ FROM ${ROS_BASE_IMAGE} AS isp-build
 ARG DEBIAN_FRONTEND=noninteractive
 # Avoid upgrading the base toolchain and mixing libc versions under ARM64 QEMU.
 RUN apt-get update && apt-get install -y --no-install-recommends --no-upgrade \
-    gcc libc6-dev pkg-config libgstreamer-plugins-base1.0-dev
+    gcc libc6-dev pkg-config libgstreamer-plugins-base1.0-dev python3-pip
+# Use the runtime's ROS-compatible NumPy. Keep pip and GUI packages out of the driver.
+RUN python3 -m pip install --no-cache-dir --no-deps --only-binary=:all: --no-compile \
+    --target /camera-python opencv-python-headless==4.10.0.84
 COPY camera_isp.c /src/camera_isp.c
 RUN gcc -O2 -Wall -Wextra -Werror /src/camera_isp.c -o /q1-isp $(pkg-config --cflags --libs gstreamer-app-1.0)
 
@@ -28,9 +31,8 @@ RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select a
 RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good >/dev/null 2>&1; then \
       apt-get update && apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good && rm -rf /var/lib/apt/lists/*; \
     fi
-# Keep the existing multimedia layer separate from OpenCV on the emulated builder.
-RUN apt-get update && apt-get install -y --no-install-recommends python3-opencv && rm -rf /var/lib/apt/lists/*
 WORKDIR /work
+COPY --from=isp-build /camera-python/ /usr/local/lib/python3.10/dist-packages/
 COPY --from=isp-build /q1-isp /usr/local/bin/q1-isp
 COPY deploy/service.yml deploy/camera-relay.yml deploy/motus-q1-pulse-tcp.service deploy/motus-q1-pulse-tcp.sh /deploy/
 COPY common/ common/
@@ -79,7 +81,7 @@ RUN pactl --version >/dev/null && /usr/bin/python3 -c "import ctypes; ctypes.CDL
 RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
 RUN gst-inspect-1.0 appsrc >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 appsink >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
-    && /usr/bin/python3 -c "import cv2, numpy; from primebot.q1 import camera_rgb, camera_relay"
+    && /usr/bin/python3 -c "import cv2, numpy; from primebot.q1 import camera_rgb, camera_relay; assert cv2.imencode('.jpg', numpy.zeros((16, 16), numpy.uint8))[0]"
 EXPOSE 15748
 ENTRYPOINT []
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/main.py"]

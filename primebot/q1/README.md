@@ -571,33 +571,44 @@ from the same V4L2 dequeued buffer as the pixels. Each tagged JPEG starts with S
 by APP15 (length 35). The ASCII payload is `Q1TS1:<16 hex ns>:<8 hex sequence>:<S or E>`.
 The driver strips this marker before publishing the JPEG. No RGB topic or Core change is needed.
 
-- The ROS `header.stamp` preserves the capture board's **boot-relative CLOCK_MONOTONIC**
-  value at microsecond precision. This clock is not UTC, ROS system time or Orin uptime.
-  Only compare it within the same camera and board boot. Stop and start the RGB card after
-  a capture board reboot. A TCP reconnect alone preserves the previous timestamp guard.
+- ROS `header.stamp` is the capture event mapped to the driver's Unix clock
+  (`CLOCK_REALTIME`). The original boot-relative V4L2 value remains in `capture_stamp_ns`
+  at microsecond precision. Never compare that raw value with navigation host time.
+- Before starting capture, the TCP relay sends `Q1CLK1:<16 hex monotonic ns>\n` once.
+  Its sample falls between the driver's connect attempt and reception of the prefix.
+  The driver uses the earlier bound, so setup delay can make the frame look older by
+  up to the handshake interval (50 ms maximum). This estimate can drift over long
+  sessions. Local capture shares the driver's monotonic clock and needs no handshake.
+  Reconnecting samples the new board clock and resets its sequence of capture times.
+  Within one card run, published nonzero header stamps must still advance.
 - `info()` reports `capture_stamp_ns`, `capture_sequence`, `stamp_source`, `clock_id` and
   `timestamp_semantics` for the latest available image. The event is either
   `start_of_exposure` (S) or `end_of_frame` (E), as reported by V4L2. The sequence may skip
-  or wrap. `frame_age_ms` measures local receive age only.
+  or wrap. `header_stamp_ns` and `header_clock_id` describe the published stamp.
+  `frame_age_ms` measures local receive age only.
 - Legacy JPEGs and invalid, missing, repeated or regressing timestamps give a zero ROS
   stamp, `stamp_source=unknown` and `timestamp_error=rgb_depth_frame_unverified`.
   The capture helper also rejects unknown clock flags, future stamps and stamps at least
-  one second old at dequeue. Image preview and optical calibration remain independent.
+  one second old at dequeue. A missing or slow clock handshake keeps the original
+  capture metadata when available but gives a zero header and the same unverified
+  status. Image preview and optical calibration remain independent.
 - A valid RGB stamp alone cannot verify a depth result. Monocular depth must copy the
   corresponding input header through inference. Match that frame's nonzero stamp and
   optical frame, and check freshness separately. Never use inference completion time.
 
 ### Lens correction
 
-With `camera_rgb.rectify: true` (default), a valid calibration matching the incoming JPEG
+The default `camera_rgb.rectify: false` keeps the original ISP JPEG and measured K/D.
+Enable correction explicitly after checking image quality, throughput and latency on the target.
+With `camera_rgb.rectify: true`, a valid calibration matching the incoming JPEG
 size and nonzero distortion enable correction. The driver caches an OpenCV map for the stream,
 preserves the pixel aspect ratio and trims some peripheral content to avoid black borders.
 It re-encodes the result at JPEG quality 95 with unchanged dimensions, capture stamp and optical
 frame. Check `info.rectified` on a live frame. When true, use the published K
 (`source=derived-from-K`) and zero D directly. Do not undistort the image again.
 
-Set `camera_rgb.rectify: false` and reload the driver configuration for the original ISP
-JPEG and measured K/D. Missing or invalid calibration still permits an uncalibrated preview.
+Reload the driver configuration after changing the option.
+Missing or invalid calibration still permits an uncalibrated preview.
 If resolution changes during correction, the driver stops publishing incompatible frames
 until the calibrated size returns or the card is restarted. Refresh consumers that cache
 camera information after any change of geometry.

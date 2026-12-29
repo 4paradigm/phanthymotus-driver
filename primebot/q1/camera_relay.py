@@ -6,6 +6,7 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 from ipaddress import IPv4Address
 from pathlib import Path
 
@@ -30,6 +31,8 @@ def serve(address, peer_ip, command):
                     stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 1)
                     stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
                     stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 4000)
+                    # Sample before opening the ISP. Legacy JPEG readers skip this prefix.
+                    stream.sendall(f"Q1CLK1:{time.monotonic_ns():016x}\n".encode("ascii"))
                     capture = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream)
                     try:
                         while capture.poll() is None:

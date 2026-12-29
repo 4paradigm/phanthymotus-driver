@@ -22,6 +22,8 @@ FRAME_TIMEOUT = 4
 STOP_TIMEOUT = 4
 STAMP_TAG = re.compile(rb"\xff\xef\x00\x23Q1TS1:([0-9a-f]{16}):([0-9a-f]{8}):([SE])")
 ISP_CLOCK = "primebot/q1/isp/CLOCK_MONOTONIC"
+CLOCK_SAMPLE = re.compile(rb"Q1CLK1:([0-9a-f]{16})\n")
+MAX_HANDSHAKE_NS = 50_000_000
 DEVICE_REQUIRED = "Set Q1_CAMERA_ISP_DEVICE for local capture or Q1_CAMERA_ISP_TCP for the onboard relay."
 
 
@@ -118,6 +120,23 @@ class JpegPipe:
                 return
         raise InterruptedError
 
+    def relay_clock(self, connected_ns):
+        """Bound the relay's boot clock by the connect/send/receive interval."""
+        deadline = time.monotonic() + FIRST_FRAME_TIMEOUT
+        while len(self.buffer) < 24 and self.buffer.find(b"\n") == -1:
+            if self.buffer and not self.buffer.startswith(b"Q"):
+                break
+            self._fill(deadline)
+        sample = CLOCK_SAMPLE.match(self.buffer)
+        if not sample:
+            return None, 0  # Old relay. Leave its first JPEG intact for preview.
+        board_ns = int(sample[1], 16)
+        del self.buffer[:sample.end()]
+        if not board_ns or time.monotonic_ns() - connected_ns > MAX_HANDSHAKE_NS:
+            return None, 0
+        # The earliest possible sample time never hides TCP/encoding delay.
+        return connected_ns - board_ns, board_ns
+
     def next_frame(self, timeout):
         deadline = time.monotonic() + timeout
         while True:
@@ -162,7 +181,7 @@ class CameraRgbCard:
         self.autostart = config.get("autostart", True)
         self.calibration_path = config.get("calibration_file", DEFAULT_FILE)
         self.calibration = (None, "awaiting_frame")
-        self.rectify = config.get("rectify", True)
+        self.rectify = config.get("rectify", False)
         if type(self.rectify) is not bool:
             raise ValueError("camera_rgb.rectify 必须为 true 或 false")
         self.rectifier = None
@@ -185,6 +204,9 @@ class CameraRgbCard:
         self.thread = None
         self.closed = False
         self.frame_count = 0
+        self.clock_offset_ns = None if self.isp_tcp else 0
+        self.header_ns = None
+        self.last_header_ns = 0
         self.last_capture_ns = 0
         self.capture_ns = self.capture_sequence = self.capture_event = None
         self.last_frame = None
@@ -224,6 +246,7 @@ class CameraRgbCard:
                 return
             self._clear_frame()
             self.last_capture_ns = 0
+            self.last_header_ns = 0
             self.calibration = load_calibration(self.calibration_path)
             self.rectifier = None
             self.stopping.clear()
@@ -242,16 +265,29 @@ class CameraRgbCard:
 
     def _clear_frame(self, error=None):
         with self.data_lock:
+            self.header_ns = None
             self.capture_ns = self.capture_sequence = self.capture_event = None
             self.last_frame = None
             self.dimensions = (None, None)
             self.error = error
 
+    def _host_stamp(self, stamp):
+        if not stamp or self.clock_offset_ns is None:
+            return 0
+        capture = stamp + self.clock_offset_ns
+        age = time.monotonic_ns() - capture
+        if capture <= 0 or age < 0:
+            return 0
+        # Convert the actual V4L2 event to host Unix time, retaining its age.
+        ns = time.time_ns() - age
+        return ns if self.last_header_ns < ns < (1 << 31) * 1_000_000_000 else 0
+
     def _publish_frame(self, frame):
         received = time.monotonic()
         frame, stamp, sequence, event = capture_metadata(frame, self.last_capture_ns)
         msg = self.message_type()
-        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 1_000_000_000)
+        header_ns = self._host_stamp(stamp)
+        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(header_ns, 1_000_000_000)
         msg.header.frame_id = FRAME_ID
         dimensions = jpeg_size(frame)
         doc, _ = self.calibration
@@ -272,14 +308,19 @@ class CameraRgbCard:
         with self.data_lock:
             if stamp:
                 self.last_capture_ns = stamp
+            if header_ns:
+                self.last_header_ns = header_ns
+            self.header_ns = header_ns or None
             self.capture_ns, self.capture_sequence, self.capture_event = stamp or None, sequence, event
             self.frame_count += 1
             self.last_frame = received
             self.dimensions = dimensions
             self.error = None
 
-    def _read_frames(self, fd, stderr_fd=None):
+    def _read_frames(self, fd, stderr_fd=None, *, connected_ns=None):
         pipe = JpegPipe(fd, self.stopping, stderr_fd)
+        if connected_ns is not None:
+            self.clock_offset_ns, self.last_capture_ns = pipe.relay_clock(connected_ns)
         timeout = FIRST_FRAME_TIMEOUT
         while not self.stopping.is_set():
             self._publish_frame(pipe.next_frame(timeout))
@@ -287,8 +328,9 @@ class CameraRgbCard:
 
     def _read_stream(self):
         if self.isp_tcp:
+            connected_ns = time.monotonic_ns()
             with socket.create_connection(self.isp_tcp, timeout=2, source_address=self.isp_source_address) as source:
-                self._read_frames(source.fileno())
+                self._read_frames(source.fileno(), connected_ns=connected_ns)
             return
         check_isp_device(self.isp_device)
         command = isp_command(self.isp_device, self.fps, self.isp_jpeg_quality, self.max_width)
@@ -318,12 +360,14 @@ class CameraRgbCard:
             width, height = self.dimensions if available else (None, None)
             fields, calibration_status = optics(self.calibration, (width, height), self.rectifier)
             rectified = self.rectifier is not None and calibration_status == "valid"
-            pipeline = ["v4l2", "scale", "jpeg"]
+            pipeline = ["v4l2", "rate_limit", "scale", "jpeg"]
             if rectified:
                 pipeline.extend(["undistort", "jpeg"])
             stamp = self.capture_ns if available else None
+            header_ns = self.header_ns if available else None
             timing = {"stamp_source": "v4l2" if stamp else "unknown",
                       "clock_id": ISP_CLOCK if stamp else None,
+                      "header_clock_id": "CLOCK_REALTIME" if header_ns else None,
                       "timestamp_semantics": self.capture_event if stamp else None}
             fields["vendor"].update(timing)
             return {
@@ -333,8 +377,9 @@ class CameraRgbCard:
                 "frame_age_ms": round(age * 1000) if age is not None else None,
                 "frame_id": FRAME_ID, **timing,
                 "capture_stamp_ns": stamp,
+                "header_stamp_ns": header_ns,
                 "capture_sequence": self.capture_sequence if stamp else None,
-                "timestamp_error": None if stamp else "rgb_depth_frame_unverified",
+                "timestamp_error": None if header_ns else "rgb_depth_frame_unverified",
                 "calibration_status": calibration_status, "rectified": rectified,
                 "intrinsics_error": None if calibration_status == "valid" else "camera_intrinsics_missing",
                 "error": self.error if self.has_source else DEVICE_REQUIRED,

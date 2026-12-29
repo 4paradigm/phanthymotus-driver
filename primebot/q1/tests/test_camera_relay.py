@@ -49,3 +49,5 @@ class CameraRelayTest(unittest.TestCase):
         for capture in captures:
             capture.terminate.assert_called_once_with()
             capture.wait.assert_called_once()
+        for stream in (first, second):
+            self.assertRegex(stream.sendall.call_args.args[0], rb"^Q1CLK1:[0-9a-f]{16}\n$")

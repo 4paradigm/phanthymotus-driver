@@ -18,7 +18,8 @@ class DeployContract(unittest.TestCase):
         import yaml
         dockerfile = (HERE / "Dockerfile").read_text()
         self.assertIn("deploy/camera-relay.yml deploy/motus-q1-pulse-tcp.service deploy/motus-q1-pulse-tcp.sh /deploy/", dockerfile)
-        self.assertIn("python3-opencv", dockerfile)
+        self.assertIn("import cv2, numpy", dockerfile)
+        self.assertIn("cv2.imencode(", dockerfile)
         self.assertIn("COPY camera_isp.c", dockerfile)
         self.assertIn("COPY --from=isp-build /q1-isp /usr/local/bin/q1-isp", dockerfile)
         for module in ("camera_isp.py", "camera_rgb.py", "camera_calibration.py", "camera_relay.py"):

@@ -77,7 +77,7 @@ class CameraLifecycleTest(unittest.TestCase):
             worker.return_value.is_alive.return_value = False
             path = Path(tmp) / "camera_rgb.yaml"
             card = CameraRgbCard("test", SimpleNamespace(ctx_core=None, executor_core=Mock()),
-                                 {"calibration_file": str(path), "rectify": False})
+                                 {"calibration_file": str(path)})
             card.start()
             card._publish_frame(JPEG_640X464)
             self.assertEqual(card.info()["calibration_status"], "missing")
@@ -151,7 +151,10 @@ class CameraLifecycleTest(unittest.TestCase):
             card.dispatch("stop", {})
             path.write_text(yaml.safe_dump(doc))
             card.dispatch("start", {})
-            card._publish_frame(tagged)
+            card.clock_offset_ns = 10_000_000_000
+            with patch.object(time, "monotonic_ns", return_value=134_000_000_000), \
+                    patch.object(time, "time_ns", return_value=1_800_000_000_000_000_000):
+                card._publish_frame(tagged)
             msg, = card.publisher.publish.call_args.args
             info = card.info()
             decl = parse(info["camera_info"][0])
@@ -160,7 +163,10 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(decl.source, "derived-from-K")
             self.assertEqual(decl.D, (0.,) * 5)
             self.assertEqual(decl.vendor["frame_id"], msg.header.frame_id)
-            self.assertEqual((msg.header.stamp.sec, msg.header.stamp.nanosec), (123, 456789000))
+            self.assertEqual((msg.header.stamp.sec, msg.header.stamp.nanosec), (1_799_999_999, 456789000))
+            self.assertEqual(info["capture_stamp_ns"], 123_456_789_000)
+            self.assertEqual(info["header_stamp_ns"], 1_799_999_999_456_789_000)
+            self.assertEqual(decl.vendor["header_clock_id"], "CLOCK_REALTIME")
             self.assertEqual(info["capture_sequence"], 42)
             self.assertEqual(info["stamp_source"], "v4l2")
             new_k = np.array(decl.K).reshape(3, 3)
@@ -188,6 +194,7 @@ class CameraLifecycleTest(unittest.TestCase):
     def test_dispatch_reports_camera_metadata_and_state(self):
         config_path = Path(camera_rgb.__file__).with_name("config.yaml")
         config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        self.assertFalse(config["camera_rgb"]["rectify"])
         ros = SimpleNamespace(ctx_core=None, executor_core=Mock())
         modules = {
             "rclpy.node": SimpleNamespace(Node=Mock()),
@@ -214,12 +221,14 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(card.dispatch("info", {})["state"], "reconnecting")
 
             worker.assert_called_once()
-            card._publish_frame(stamped(123_456_789_000, 0xffffffff, "S"))
+            with patch.object(time, "monotonic_ns", return_value=123_500_000_000), \
+                    patch.object(time, "time_ns", return_value=1_800_000_000_000_000_000):
+                card._publish_frame(stamped(123_456_789_000, 0xffffffff, "S"))
             card.publisher.publish.assert_called_once()
             message, = card.publisher.publish.call_args.args
             self.assertEqual(message.format, "jpeg")
             self.assertEqual(message.header.frame_id, "primebot_q1_head_camera_optical")
-            self.assertEqual((message.header.stamp.sec, message.header.stamp.nanosec), (123, 456789000))
+            self.assertEqual((message.header.stamp.sec, message.header.stamp.nanosec), (1_799_999_999, 956789000))
             card.node.get_clock.assert_not_called()
             self.assertEqual(bytes(message.data), JPEG_640X464)
 
@@ -243,7 +252,9 @@ class CameraLifecycleTest(unittest.TestCase):
                 self.assertEqual(bytes(msg.data), JPEG_640X464)
                 self.assertEqual(card.info()["timestamp_error"], "rgb_depth_frame_unverified")
                 self.assertIsNone(card.info()["clock_id"])
-            card._publish_frame(stamped(124_000_000_000, 0))
+            with patch.object(time, "monotonic_ns", return_value=124_010_000_000), \
+                    patch.object(time, "time_ns", return_value=1_800_000_000_510_000_000):
+                card._publish_frame(stamped(124_000_000_000, 0))
             self.assertEqual(card.info()["capture_sequence"], 0)
             self.assertEqual(card.info()["timestamp_semantics"], "end_of_frame")
             stopped = bundle.dispatch("camera_rgb", {"action": "stop"})
@@ -251,12 +262,73 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(stopped["state"], "idle")
             self.assertIsNone(stopped["capture_stamp_ns"])
 
+    def test_relay_reboot_reanchors_time_and_legacy_stream_remains_unverified(self):
+        modules = {
+            "rclpy.node": SimpleNamespace(Node=Mock()),
+            "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=Mock()),
+            "sensor_msgs.msg": SimpleNamespace(CompressedImage=Mock),
+        }
+        with patch.dict(sys.modules, modules), patch.dict(
+                os.environ, {"Q1_CAMERA_ISP_DEVICE": "", "Q1_CAMERA_ISP_TCP": "10.1.1.100:15749"}):
+            card = CameraRgbCard("test", SimpleNamespace(ctx_core=None, executor_core=Mock()), {})
+        card.thread = Mock()
+        card.thread.is_alive.return_value = False
+        card.last_capture_ns = 999_000_000_000
+        hello = b"Q1CLK1:000000003b9aca00\n"  # ISP boot clock at 1 s
+        frame = stamped(1_015_000_000)
+        chunks = iter([hello[:6], hello[6:] + frame + frame, b"", frame, b""])
+        with patch.object(JpegPipe, "_fill", autospec=True) as fill, \
+                patch.object(time, "monotonic_ns", side_effect=[10_001_000_000, 10_025_000_000, 10_026_000_000]), \
+                patch.object(time, "time_ns", return_value=1_800_000_000_000_000_000):
+            def feed(pipe, deadline):
+                data = next(chunks)
+                if not data:
+                    raise EOFError
+                pipe.buffer.extend(data)
+            fill.side_effect = feed
+            with self.assertRaises(EOFError):
+                card._read_frames(-1, connected_ns=10_000_000_000)
+            first, duplicate = [call.args[0] for call in card.publisher.publish.call_args_list]
+            self.assertEqual((first.header.stamp.sec, first.header.stamp.nanosec), (1_799_999_999, 990000000))
+            self.assertEqual((duplicate.header.stamp.sec, duplicate.header.stamp.nanosec), (0, 0))
+            with self.assertRaises(EOFError):
+                card._read_frames(-1, connected_ns=10_020_000_000)
+            self.assertEqual(card.info()["capture_stamp_ns"], 1_015_000_000)
+            self.assertIsNone(card.info()["header_stamp_ns"])
+            self.assertIsNone(card.info()["header_clock_id"])
+            self.assertEqual(card.info()["timestamp_error"], "rgb_depth_frame_unverified")
+            self.assertEqual(bytes(card.publisher.publish.call_args.args[0].data), JPEG_640X464)
+        card.stop()
+
     def test_invalid_timestamps_do_not_block_preview(self):
         for jpeg in (stamped(0), stamped(1), stamped(2**31 * 10**9), stamped(1000, event="X"),
                      stamped(1000).replace(b"Q1TS1", b"Q1TS2"), JPEG_640X464):
             frame, ns, seq, event = camera_rgb.capture_metadata(jpeg, 0)
             self.assertEqual((ns, seq, event), (0, None, None))
             self.assertEqual(camera_rgb.jpeg_size(frame), (640, 464))
+
+    def test_unsuitable_clock_sample_never_relabels_preview_as_host_time(self):
+        for prefix in (b"Q1CLK1:000000003b9aca00\n", b"Q1CLK1:0000000000000000\n",
+                       b"Q1CLK1:bad\n", b""):
+            pipe = JpegPipe(-1, Event())
+            pipe.buffer.extend(prefix + JPEG_640X464)
+            with patch.object(time, "monotonic_ns", return_value=100_000_001):
+                self.assertEqual(pipe.relay_clock(50_000_000), (None, 0))
+            self.assertEqual(pipe.next_frame(1), JPEG_640X464)
+
+    def test_future_clock_and_host_rollback_are_unverified(self):
+        card = CameraRgbCard.__new__(CameraRgbCard)
+        card.clock_offset_ns = 0
+        card.last_header_ns = 1_800_000_000_000_000_000
+        with patch.object(time, "monotonic_ns", return_value=2000), \
+                patch.object(time, "time_ns", return_value=card.last_header_ns):
+            self.assertEqual(card._host_stamp(3000), 0)
+            self.assertEqual(card._host_stamp(1000), 0)
+
+    def test_capture_helper_writes_the_expected_app15_tag(self):
+        source = Path(camera_rgb.__file__).with_name("camera_isp.c").read_text(encoding="utf-8")
+        self.assertIn(r'\xff\xd8\xff\xef\x00\x23', source)
+        self.assertIn('"Q1TS1:%016" PRIx64 ":%08x:%c"', source)
 
     def test_jpeg_boundaries_keep_source_time_through_skips_and_partial_reads(self):
         first = stamped(1_000_000_000, 1)
@@ -343,11 +415,12 @@ class CameraLifecycleTest(unittest.TestCase):
         card.isp_source_address = ("10.1.1.99", 0)
         connection = Mock()
         connection.fileno.return_value = 17
-        with patch.object(camera_rgb.socket, "create_connection") as connect, patch.object(card, "_read_frames") as read:
+        with patch.object(camera_rgb.socket, "create_connection") as connect, patch.object(card, "_read_frames") as read, \
+                patch.object(time, "monotonic_ns", return_value=12345):
             connect.return_value.__enter__.return_value = connection
             card._read_stream()
         connect.assert_called_once_with(("10.1.1.100", 15848), timeout=2, source_address=("10.1.1.99", 0))
-        read.assert_called_once_with(17)
+        read.assert_called_once_with(17, connected_ns=12345)
         connect.return_value.__exit__.assert_called_once()
 
     def test_auto_relay_requires_q1_wired_route_and_non_mcp_port(self):
