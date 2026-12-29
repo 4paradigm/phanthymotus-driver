@@ -17,6 +17,23 @@ from common import logsafe
 from .camera_isp import check_isp_device, isp_command, isp_settings, isp_tcp_address, stop_capture
 
 
+def clock_sample():
+    return f"Q1CLK1:{time.monotonic_ns():016x}\n".encode("ascii")
+
+
+def answer_clock_probe(listener, peer_ip, hello):
+    # The ISP owns the JPEG socket. Echo its session prefix on a short
+    # connection so a new capture cannot provide the old stream's clock.
+    try:
+        probe, peer = listener.accept()
+        with probe:
+            if peer[0] == peer_ip:
+                probe.setblocking(False)
+                probe.sendall(hello + clock_sample())
+    except OSError:
+        pass  # Losing the probe must not tear down video.
+
+
 def serve(address, peer_ip, command):
     with socket.create_server(address, backlog=1) as listener:
         while True:
@@ -32,14 +49,17 @@ def serve(address, peer_ip, command):
                     stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
                     stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 4000)
                     # Sample before opening the ISP. Legacy JPEG readers skip this prefix.
-                    stream.sendall(f"Q1CLK1:{time.monotonic_ns():016x}\n".encode("ascii"))
+                    hello = clock_sample()
+                    stream.sendall(hello)
                     capture = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream)
                     try:
                         while capture.poll() is None:
-                            readable, _, _ = select.select([stream], [], [], 0.2)
-                            if readable:
+                            readable, _, _ = select.select([stream, listener], [], [], 0.2)
+                            if stream in readable:
                                 # The receiver only reads. An incoming event ends this capture.
                                 break
+                            if listener in readable:
+                                answer_clock_probe(listener, peer_ip, hello)
                     finally:
                         stop_capture(capture)
                 except (OSError, subprocess.TimeoutExpired) as exc:

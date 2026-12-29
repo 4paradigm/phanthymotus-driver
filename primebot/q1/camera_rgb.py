@@ -24,6 +24,8 @@ STAMP_TAG = re.compile(rb"\xff\xef\x00\x23Q1TS1:([0-9a-f]{16}):([0-9a-f]{8}):([S
 ISP_CLOCK = "primebot/q1/isp/CLOCK_MONOTONIC"
 CLOCK_SAMPLE = re.compile(rb"Q1CLK1:([0-9a-f]{16})\n")
 MAX_HANDSHAKE_NS = 50_000_000  # Admission limit, not a measured bound on long-term drift.
+CLOCK_REFRESH_NS = 10_000_000_000  # 100 ppm changes the offset by 1 ms per interval.
+CLOCK_EXPIRY_NS = 3 * CLOCK_REFRESH_NS
 DEVICE_REQUIRED = "Set Q1_CAMERA_ISP_DEVICE for local capture or Q1_CAMERA_ISP_TCP for the onboard relay."
 
 
@@ -85,6 +87,7 @@ class JpegPipe:
         self.stopping = stopping
         self.buffer = bytearray()
         self.stderr = bytearray()
+        self.clock_hello = None
 
     def _drain_stderr(self):
         # Limit work per wakeup so a noisy process cannot starve stop or frame deadlines.
@@ -120,9 +123,16 @@ class JpegPipe:
                 return
         raise InterruptedError
 
-    def relay_clock(self, connected_ns):
+    def relay_clock(self, connected_ns, hello=None):
         """Bound the relay's boot clock by the connect/send/receive interval."""
         deadline = time.monotonic() + FIRST_FRAME_TIMEOUT
+        if hello is not None:
+            deadline = (connected_ns + MAX_HANDSHAKE_NS) / 1e9
+            while len(self.buffer) < len(hello):
+                self._fill(deadline)
+            if not self.buffer.startswith(hello):
+                return None, 0, None
+            del self.buffer[:len(hello)]
         while len(self.buffer) < 24 and self.buffer.find(b"\n") == -1:
             if self.buffer and not self.buffer.startswith(b"Q"):
                 break
@@ -131,11 +141,14 @@ class JpegPipe:
         if not sample:
             return None, 0, None  # Old relay. Leave its first JPEG intact for preview.
         board_ns = int(sample[1], 16)
+        if board_ns and hello is None:
+            # A slow first exchange identifies the session but cannot set its offset.
+            self.clock_hello = sample[0]
         del self.buffer[:sample.end()]
         span = time.monotonic_ns() - connected_ns
         if not board_ns or span > MAX_HANDSHAKE_NS:
             return None, 0, span
-        # The earliest possible sample time never hides TCP/encoding delay.
+        # Anchor to the start of the exchange, never to JPEG receipt.
         return connected_ns - board_ns, board_ns, span
 
     def next_frame(self, timeout):
@@ -338,13 +351,37 @@ class CameraRgbCard:
             self.dimensions = dimensions
             self.error = None
 
+    def _refresh_clock(self, now, hello):
+        # Use a separate socket so the ISP keeps writing complete JPEGs.
+        try:
+            with socket.create_connection(self.isp_tcp, timeout=MAX_HANDSHAKE_NS / 1e9,
+                                          source_address=self.isp_source_address) as probe:
+                pipe = JpegPipe(probe.fileno(), self.stopping)
+                offset, board_ns, span = pipe.relay_clock(now, hello)
+        except (OSError, EOFError):
+            return False
+        if offset is None or board_ns <= self.last_capture_ns:
+            return False
+        self.clock_offset_ns, self.handshake_ns = offset, span
+        return True
+
     def _read_frames(self, fd, stderr_fd=None, *, connected_ns=None):
         pipe = JpegPipe(fd, self.stopping, stderr_fd)
+        sampled = attempted = connected_ns
         if connected_ns is not None:
             self.clock_offset_ns, self.last_capture_ns, self.handshake_ns = pipe.relay_clock(connected_ns)
         timeout = FIRST_FRAME_TIMEOUT
         while not self.stopping.is_set():
-            self._publish_frame(pipe.next_frame(timeout))
+            frame = pipe.next_frame(timeout)
+            if pipe.clock_hello:
+                now = time.monotonic_ns()
+                if now - attempted >= CLOCK_REFRESH_NS:
+                    attempted = now
+                    if self._refresh_clock(now, pipe.clock_hello):
+                        sampled = now
+                if now - sampled >= CLOCK_EXPIRY_NS:
+                    self.clock_offset_ns = None
+            self._publish_frame(frame)
             timeout = FRAME_TIMEOUT
 
     def _read_stream(self):

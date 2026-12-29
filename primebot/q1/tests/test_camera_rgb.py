@@ -316,7 +316,7 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(stopped["state"], "idle")
             self.assertIsNone(stopped["capture_stamp_ns"])
 
-    def test_relay_reboot_reanchors_time_and_legacy_stream_remains_unverified(self):
+    def relay_card(self):
         modules = {
             "rclpy.node": SimpleNamespace(Node=Mock()),
             "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=Mock()),
@@ -327,12 +327,18 @@ class CameraLifecycleTest(unittest.TestCase):
             card = CameraRgbCard("test", SimpleNamespace(ctx_core=None, executor_core=Mock()), {})
         card.thread = Mock()
         card.thread.is_alive.return_value = False
+        self.addCleanup(card.stop)
+        return card
+
+    def test_relay_reboot_reanchors_time_and_legacy_stream_remains_unverified(self):
+        card = self.relay_card()
         card.last_capture_ns = 999_000_000_000
         hello = b"Q1CLK1:000000003b9aca00\n"  # ISP boot clock at 1 s
         frame = stamped(1_015_000_000)
         chunks = iter([hello[:6], hello[6:] + frame + frame, b"", frame, b""])
         with patch.object(JpegPipe, "_fill", autospec=True) as fill, \
-                patch.object(time, "monotonic_ns", side_effect=[10_001_000_000, 10_025_000_000, 10_026_000_000]), \
+                patch.object(time, "monotonic_ns", side_effect=[
+                    10_001_000_000, 10_025_000_000, 10_025_000_000, 10_026_000_000]), \
                 patch.object(time, "time_ns", return_value=1_800_000_000_000_000_000):
             def feed(pipe, deadline):
                 data = next(chunks)
@@ -353,7 +359,98 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertIsNone(card.info()["header_clock_id"])
             self.assertEqual(card.info()["timestamp_error"], "rgb_depth_frame_unverified")
             self.assertEqual(bytes(card.publisher.publish.call_args.args[0].data), JPEG_640X464)
-        card.stop()
+
+    def replay_relay(self, frames, probe, setup_ns=0):
+        """Replay (elapsed seconds, V4L2 ns) on a single stream with a separate clock socket."""
+        card = self.relay_card()
+        card.message_type = lambda: SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace()))
+        host, unix = 10**12, 1_800_000_000 * 10**9
+        elapsed = setup_ns
+        hello = b"Q1CLK1:000000003b9aca00\n"  # Board starts at 1 second.
+        initial = True
+        samples = iter(frames)
+        readings = []
+
+        def feed(pipe, deadline):
+            nonlocal elapsed, initial
+            if pipe.fd == 2:
+                reply, delay = probe(hello, elapsed)
+                elapsed += delay
+                pipe.buffer.extend(reply)
+            elif initial:
+                initial = False
+                pipe.buffer.extend(hello)
+            else:
+                item = next(samples, None)
+                if item is None:
+                    raise EOFError
+                seconds, stamp = item
+                elapsed = seconds * 10**9
+                pipe.buffer.extend(stamped(stamp))
+
+        clock = SimpleNamespace(monotonic_ns=lambda: host + elapsed, monotonic=lambda: (host + elapsed) / 1e9,
+                                time_ns=lambda: unix + elapsed)
+        publish = card._publish_frame
+
+        def record(frame):
+            publish(frame)
+            info = card.info()
+            self.assertTrue(info["available"])
+            header = card.publisher.publish.call_args.args[0].header.stamp
+            readings.append((header.sec * 10**9 + header.nanosec, info["timestamp_error"], info["capture_stamp_ns"]))
+
+        with patch.object(camera_rgb, "time", clock), patch.object(camera_rgb.socket, "create_connection") as dial, \
+                patch.object(JpegPipe, "_fill", autospec=True, side_effect=feed), patch.object(card, "_publish_frame", record):
+            dial.return_value.__enter__.return_value.fileno.return_value = 2
+            with self.assertRaises(EOFError):
+                card._read_frames(1, connected_ns=host)
+        self.assertEqual(dial.call_count, dial.return_value.__exit__.call_count)
+        return readings
+
+    def test_long_lived_relay_tracks_both_clock_directions_without_hiding_frame_age(self):
+        for ppm in (100, -100):
+            with self.subTest(ppm=ppm):
+                def board(ns):
+                    return 10**9 + ns + ns * ppm // 10**6
+
+                def probe(hello, elapsed):
+                    return hello + f"Q1CLK1:{board(elapsed):016x}\n".encode(), 1_000_000
+
+                # Two hours of drift (720 ms) with a 60 ms encoding and transit delay.
+                frames = [(s, board(s * 10**9 - 60_000_000)) for s in range(2, 7201, 2)]
+                readings = self.replay_relay(frames, probe)
+                self.assertEqual(len(readings), len(frames))
+                previous = 0
+                for (s, raw), (header, error, stamp) in zip(frames, readings):
+                    self.assertEqual((error, stamp), (None, raw))
+                    self.assertGreater(header, previous)
+                    self.assertAlmostEqual(header, (1_800_000_000 + s) * 10**9 - 60_000_000, delta=1_000_000)
+                    previous = header
+
+    def test_clock_probe_failures_expire_then_recover_without_resetting_capture_guard(self):
+        def probe(hello, elapsed):
+            fresh = f"Q1CLK1:{elapsed + 10**9:016x}\n".encode()
+            if elapsed == 10 * 10**9:
+                raise TimeoutError
+            if elapsed == 20 * 10**9:
+                return fresh + fresh, 0  # Different capture session.
+            return hello + fresh, 50_000_001 if elapsed == 30 * 10**9 else 0
+
+        # A repeated JPEG at 40 s remains unverified even after a successful probe.
+        frames = [(s, (30 if s == 40 else s) * 10**9) for s in (10, 20, 30, 40, 41)]
+        readings = self.replay_relay(frames, probe)
+        self.assertEqual([error for _, error, _ in readings],
+                         [None, None, "rgb_depth_frame_unverified", "rgb_depth_frame_unverified", None])
+        self.assertEqual(readings[2], (0, "rgb_depth_frame_unverified", 30 * 10**9))
+        self.assertEqual(readings[3], (0, "rgb_depth_frame_unverified", None))
+        self.assertEqual(readings[4][0], 1_800_000_040 * 10**9)
+
+    def test_slow_initial_handshake_recovers_on_first_valid_probe(self):
+        frames = [(1, 1_900_000_000), (10, 10_900_000_000)]
+        readings = self.replay_relay(frames, lambda hello, _: (hello + b"Q1CLK1:000000028fa6ae00\n", 0),
+                                     setup_ns=50_000_001)
+        self.assertEqual(readings[0], (0, "rgb_depth_frame_unverified", 1_900_000_000))
+        self.assertEqual(readings[1], (1_800_000_009_900_000_000, None, 10_900_000_000))
 
     def test_invalid_timestamps_do_not_block_preview(self):
         for jpeg in (stamped(0), stamped(1), stamped(2**31 * 10**9), stamped(1000, event="X"),

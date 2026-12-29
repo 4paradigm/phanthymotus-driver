@@ -577,8 +577,15 @@ The driver strips this marker before publishing the JPEG. No RGB topic or Core c
 - Before starting capture, the TCP relay sends `Q1CLK1:<16 hex monotonic ns>\n` once.
   Its sample falls between the driver's connect attempt and reception of the prefix.
   The driver uses the earlier bound, so setup delay can make the frame look older by
-  up to the handshake interval (50 ms maximum). This estimate can drift over long
-  sessions. Local capture shares the driver's monotonic clock and needs no handshake.
+  up to the handshake interval (50 ms maximum at sampling).
+  Every 10 seconds while streaming, the driver opens a short connection to the same
+  wired endpoint. The relay echoes the active stream's original prefix followed by
+  a fresh clock sample, without reopening the ISP or inserting bytes into the JPEGs.
+  A matching reply within 50 ms updates the offset without resetting the capture
+  guard. At 100 ppm relative drift, 10 seconds adds 1 ms of clock error.
+  After 30 seconds without a valid sample, preview continues with zero headers until
+  a valid probe succeeds. Upgrade the relay and driver together. Relays without a
+  clock prefix cannot be probed. Local capture uses the driver's monotonic clock.
   Reconnecting samples the new board clock and resets its sequence of capture times.
   Within one card run, published nonzero header stamps must still advance.
 - `info()` reports `capture_stamp_ns`, `capture_sequence`, `stamp_source`, `clock_id` and
@@ -586,8 +593,9 @@ The driver strips this marker before publishing the JPEG. No RGB topic or Core c
   `start_of_exposure` (S) or `end_of_frame` (E), as reported by V4L2. The sequence may skip
   or wrap. `header_stamp_ms` is the mapped time in integer milliseconds for display.
   Compare the original ROS headers at nanosecond precision for frame matching.
-  `header_clock_id` describes that clock. `handshake_ms` measures the TCP setup
-  interval on the host. The 50 ms cutoff is a rejection threshold, not a hardware
+  `header_clock_id` describes that clock. `handshake_ms` measures the most recent
+  accepted clock exchange or the initial handshake before the first accepted sample.
+  The 50 ms cutoff is a rejection threshold, not a hardware
   accuracy claim. Record this interval and drift on the wired link during commissioning.
   `frame_age_ms` measures local receive age only.
 - Legacy JPEGs and invalid, missing, repeated or regressing timestamps give a zero ROS
