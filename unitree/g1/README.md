@@ -18,7 +18,7 @@
 | 双臂遥操 | `teleop_control` | 启用；接收设备输入，控制原厂 G1_23 固定假手双臂，提供对齐反馈及轨迹录制/回放；见[遥操使用说明](motion/README.md#使用) |
 | 网页录制技能 | `g1_teaching` | 复用双臂遥操的录制和回放；在原执行卡完成检查、录制、试运行并保存普通 Skill；见[录制技能说明](../../common/skill_workbench/README.md) |
 | 实时动作调速 | `motion_speed_control` | 调整正在执行的连续双臂示教轨迹，支持 0.5～2 倍速，实际范围受轨迹及关节限速约束 |
-| 通用 IK | `arm_servo` | 默认关闭，启用后默认只读，适配 G1_23 和 G1_29 |
+| 通用 IK | `arm_servo` | 默认注册、默认空跑，适配 G1_23 和 G1_29 |
 | 连续控制 | `servo`、`servo_eef` | 关闭；分别接收关节目标和末端位姿目标，按需启用 |
 | 音频与灯光 | `mic`、`tts`、`speaker`、`led` | 启用；麦克风输入、文本播报、音频播放和 LED 控制 |
 | 视觉 | `camera_rgb`、`camera_depth`、`camera_distance`、`vision_capture` | 启用；RealSense 图像、距离、拍照和录像 |
@@ -30,9 +30,9 @@
 
 ## 通用 IK 与 arm_servo
 
-配套插件见 [ActuCore IK #544](https://github.com/4paradigm/phanthymotus/pull/544)。驱动可先合入并保持卡片关闭。部署含 #544 的 ActuCore 后，再启用并连接 `joints`（sensor/skeleton）→ `ik` → `arm_servo`（control/joint）。只连接一个控制话题，避免多个指令源。
+配套插件见 [ActuCore IK #544](https://github.com/4paradigm/phanthymotus/pull/544)。驱动可先合入并保持空跑。部署含 #544 的 ActuCore 后，连接 `joints`（sensor/skeleton）→ `ik` → `arm_servo`（control/joint）。只连接一个控制话题，避免多个指令源。
 
-在 `config.yaml` 中核对 `plugins.arm_servo.model`，保留 `state` 和 `loco`，设置 `plugins.arm_servo.enabled: true` 并重启驱动。默认 `dry_run: true` 读取真实反馈并检查指令，不打开 SDK 写通道，也不模拟跟随。
+在 `config.yaml` 中核对 `plugins.arm_servo.model`，保留 `state` 和 `loco`，默认 `plugins.arm_servo.enabled: true`。默认 `dry_run: true` 读取真实反馈并检查指令，不打开 SDK 写通道，也不模拟跟随。
 
 | model | 左臂 / 右臂电机编号 | IK 自动选择的末端 |
 |---|---|---|
@@ -41,7 +41,9 @@
 
 - `info.control_interface` 提供分组 `arm_l` 和 `arm_r`，角度单位为 rad。模型从 `/<namespace>/arm_servo/urdf` 获取，基座为 `torso_link`。不控制腰、腿或手指。29 自由度模型将没有反馈的手指固定在 URDF 零位，保留连杆。实际手型、工具和负载可能超出模型，碰撞检测不能覆盖这些差异。
 - 确认只读模式生效后再启动测试项目，用 IK 的 `get_pose` 核对两臂。只读测试可用 `{"action":"move_by","arm":"arm_l","dz":0.005}`，检查下游 `info` 中的 `accepted_frames`、`sink.counters` 和 `last_error`。5 轴手臂不保证能同时满足任意位置和姿态。只读测试后先停止项目。
-- 真机联调前确认机型、周围空间、外部控制源和急停措施。停止其他双臂控制并确认交权后，显式设 `plugins.arm_servo.dry_run: false` 并重启驱动。**启动含此卡的项目会通过 `rt/arm_sdk` 渐入接管双臂。** 仅允许新鲜的 FSM 500，拒绝所有 801 子状态。手势、遥操、示教、其他手臂伺服及转腰卡可以保留注册，运行时互斥。手势后先用 `arm release`。
+- 真机联调前确认机型、周围空间、外部控制源和急停措施。停止其他双臂控制并确认交权后，确认 IK 已结束且没有排队动作。在项目运行时执行 `arm_servo.pause`。打开齿轮，取消 `dry_run`，勾选 `confirm` 并保存。**保存会渐入接管双臂**，保持暂停。用 `info` 核对 `owns_arms=true`、`dry_run=false`、`state=paused` 后执行 `resume`，再发送新的 IK 动作。
+- 切回空跑时勾选 `dry_run`、取消 `confirm` 并保存，渐出交权后保持暂停。默认配置下 `stop` 后恢复空跑。齿轮保存值不能通过 `start` 自动授权，状态以 `info` 为准。旧部署如手动改过 YAML，请恢复 `dry_run: true`。配置入口不向普通智能体动作列表开放，直接 MCP 访问仍需由部署侧限制。
+- 仅允许新鲜的 FSM 500，拒绝所有 801 子状态。手势、遥操、示教、其他手臂伺服及转腰卡可以保留注册，运行时互斥。手势后先用 `arm release`。
 - 启动和恢复从最后保持角限幅，超出单步范围的有效指令计入 `sink.counters.clamped`。仅随新帧前进，轨迹结束时可能尚未到位。跟踪误差超限、反馈失效、机型异常或写入失败会拒绝启动或暂停。`pause` 保留控制权，`resume` 重建订阅，`stop` 渐出交权。交权失败时检查机器人并重试 `stop`，不要切换控制源。
 - 有限轨迹之间允许空闲。收到过有效指令后，连续 250 ms 无有效帧进入 `holding`，停止发送新目标，下一条合法指令会自动恢复。连续 5 个超时周期进入 `stood_down`，保留控制权和序号历史，仅接受携带升级后新观测的合法指令恢复，避免空闲时突然交权。用 `info.state` 和容器日志查看保持、升级及恢复。结束使用请显式 `stop`。
 

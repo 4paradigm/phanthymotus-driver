@@ -275,7 +275,7 @@ class G1DeviceBundle:
             self._plugins.append(servo_eef)
             print("[bundle] G1ServoEefPlugin loaded")
 
-        if hasattr(self, "_arm_servo") and not self._arm_servo.dry:
+        if hasattr(self, "_arm_servo"):
             from arm_servo import ArmOwnership
             self._arm_ownership = ArmOwnership(self._arm_servo, arm_plugin, servos)
 

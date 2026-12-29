@@ -44,7 +44,8 @@ class ArmOwnership:
 
     def dispatch(self, plugin, action, args):
         if plugin is self.card:
-            claiming = action in ("start", "resume")
+            claiming = (action in ("start", "resume")
+                        or (action == "config" and args.get("dry_run") is False))
         elif any(plugin is peer for peer in self.peers):
             claiming = action in ("start", "resume", "execute", "release", "finish")
         else:
@@ -58,6 +59,8 @@ class ArmOwnership:
                 # Reserve before inspecting the stream under its own lock. Its
                 # claim path only reads the event, avoiding a lock inversion.
                 self.reserved.set()
+                if action != "config" and self.card.dry:
+                    return plugin.dispatch(action, args)
                 for peer in self.peers:
                     if peer.occupies_arms():
                         return {"error": f"{peer.PREFIX} owns arms, release it first"}
@@ -110,6 +113,7 @@ class G1ArmServo:
         self.dry = cfg.get("dry_run", True)
         if self.model not in MODELS or type(self.dry) is not bool:
             raise ValueError("Expected g1_23 or g1_29 and boolean dry_run")
+        self.default_dry = self.dry
         self.ids, self.xml, self.raw = model_descriptor(self.model, f"/{namespace}/arm_servo/urdf")
         self.desc = parse_descriptor(self.raw)
         self.executor, self.low_state, self.get_fsm = executor, low_state, get_fsm
@@ -129,21 +133,35 @@ class G1ArmServo:
             return self.channel is not None
 
     def get_tool(self):
-        return {
+        tool = {
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
-            "title": "G1 Arm Servo" + (" (dry run)" if self.dry else ""),
+            "title": "G1 Arm Servo",
+            # Persistent gear settings are never accepted as start parameters.
+            # Keep config out of the functions expanded for decision_core.
+            "configSchema": {"type": "object", "properties": {
+                "dry_run": {"type": "boolean", "default": True,
+                            "description": "空跑。先暂停，再取消勾选并确认接管双臂。"},
+                "confirm": {"type": "boolean", "default": False,
+                            "description": "已确认现场安全、双臂控制权和急停，允许本次真机接管。"},
+            }},
             "description": f"G1 {self.model} 双臂关节位置，先左后右，弧度。dry_run={self.dry}",
             "topic_in": [{"format": "control/joint", "desc": f"{len(self.ids)} joints, rad"}],
             "inputSchema": {
                 "type": "object", "required": ["action"],
-                "properties": {"action": {"type": "string", "enum": ["info", "start", "pause", "resume", "stop"]},
+                "properties": {"action": {"type": "string", "enum": ["info", "start", "pause", "resume", "stop", "config"]},
                                "input_topic": {"type": "string"}},
                 "x-is-dangerous": True, "x-resource": ["arm_l", "arm_r"],
-                "x-action-params": {"pause": {"params": [], "description": "暂停双臂"},
+                "x-action-params": {"info": {"params": [], "description": "查看运行模式和接管状态"},
+                                    "pause": {"params": [], "description": "暂停双臂"},
                                     "resume": {"params": [], "description": "恢复双臂"}},
                 "x-hooks": {k: {"action": "pause"} for k in ("on_interrupt_motion", "on_interrupt_all")},
             },
         }
+
+        for name, field in tool["configSchema"]["properties"].items():
+            tool["inputSchema"]["properties"][name] = {
+                k: v for k, v in field.items() if k != "default"}
+        return tool
 
     def start(self):
         from rclpy.node import Node
@@ -266,6 +284,49 @@ class G1ArmServo:
         self.topic, self.paused, self.last = "", False, None
         self.releasing = False
 
+    def _configure(self, args):
+        dry = args.get("dry_run", self.dry)
+        if type(dry) is not bool:
+            raise ValueError("dry_run must be boolean")
+        if dry == self.dry:
+            return
+        if not self.topic:
+            if not dry:
+                raise ValueError("start in dry run and pause before live takeover")
+            self.dry = True
+            return
+        if not dry:
+            if args.get("confirm") is not True or not self.paused or self.sink is not None:
+                raise ValueError("pause first and explicitly set confirm=true for live takeover")
+            if self.get_fsm is None:
+                raise ValueError("live arm_servo requires loco FSM feedback")
+
+        topic = self.topic
+        self._release()
+        self.paused, self.dry = True, dry
+        self.frames = 0
+        self.error = ""
+        if dry:
+            self.topic = topic
+            log.warning("arm_servo released to paused dry run")
+            return
+        try:
+            self.interrupt.clear()
+            self.last = self._feedback()
+            self._takeover()
+        except Exception:
+            # A failed handback must retain the channel for explicit stop retry.
+            self._release()
+            self.topic, self.paused, self.dry = topic, True, True
+            raise
+        self.topic = topic
+        log.warning("arm_servo live takeover confirmed, paused until resume")
+
+    def _takeover(self):
+        self.channel = ArmSdkChannel(grippers=False, driven_arm_ids=self.ids,
+                                     low_state=self.low_state)
+        JointStream.takeover(self.channel, self._ramp)
+
     def dispatch(self, action, args):
         # The takeover ramp holds the session lock. Signal cancellation first.
         if action in ("pause", "stop"):
@@ -274,7 +335,9 @@ class G1ArmServo:
             try:
                 if self.releasing and action != "stop":
                     raise RuntimeError("handback incomplete, retry stop")
-                if action == "start":
+                if action == "config":
+                    self._configure(args)
+                elif action == "start":
                     if self.topic or self.channel is not None:
                         raise RuntimeError("stop existing session first")
                     topics = args.get("input_topics") or []
@@ -293,15 +356,13 @@ class G1ArmServo:
                     self.frames = 0
                     try:
                         if not self.dry:
-                            self.channel = ArmSdkChannel(grippers=False, driven_arm_ids=self.ids,
-                                                         low_state=self.low_state)
-                            JointStream.takeover(self.channel, self._ramp)
+                            self._takeover()
                         self._listen(topic)
                         log.warning("arm_servo started dry_run=%s", self.dry)
                     except Exception:
                         self._release()
                         raise
-                elif action == "pause" and self.topic and not self.paused:
+                elif action == "pause" and self.topic and (not self.paused or self.sink is not None):
                     log.warning("arm_servo paused")
                     self.paused = True
                     self._detach()
@@ -310,11 +371,14 @@ class G1ArmServo:
                         raise RuntimeError("no paused session to resume")
                     self._detach()
                     self.interrupt.clear()
+                    if self.last is None:
+                        self.last = self._feedback()
                     self._listen(self.topic)
                     log.warning("arm_servo resumed by operator")
                 elif action == "stop":
                     active = bool(self.topic or self.channel)
                     self._release()
+                    self.dry = self.default_dry
                     if active:
                         log.warning("arm_servo stopped, arms released")
                 elif action not in ("pause", "info"):
@@ -325,7 +389,7 @@ class G1ArmServo:
                 return dict(state="error", message=self.error)
             state = "paused" if self.paused else self.watchdog_state or ("running" if self.topic else "idle")
             return dict(state=state,
-                        input=self.topic, dry_run=self.dry, model=self.model, accepted_frames=self.frames,
+                        input=self.topic, owns_arms=self.channel is not None, dry_run=self.dry, model=self.model, accepted_frames=self.frames,
                         control_interface=self.raw, last_error=self.error,
                         sink=self.sink.stats() if self.sink else None)
 

@@ -411,3 +411,90 @@ def test_skeleton_preserves_names_order_and_unmapped_slots():
     assert result["joints"] == [{"idx": 22, "name": "right_shoulder_pitch_joint"},
                                 {"idx": 0, "name": "vendor"}, {"idx": 34}]
     assert "name" not in rows[0]
+
+
+def test_gear_is_manual_and_start_ignores_saved_live_settings():
+    card, _ = setup_card()
+    tool = card.get_tool()
+    assert tool["configSchema"]["properties"]["dry_run"]["default"] is True
+    assert tool["configSchema"]["properties"]["confirm"]["default"] is False
+    assert "config" not in tool["inputSchema"]["x-action-params"]
+    assert "config" in tool["inputSchema"]["properties"]["action"]["enum"]
+    with patch.object(servo, "ArmSdkChannel") as sdk:
+        live = dict(dry_run=False, confirm=True)
+        assert card.dispatch("config", live)["state"] == "error"
+        assert card.dispatch("start", dict(input_topic="/ik", **live))["dry_run"]
+        assert card.dispatch("config", live)["state"] == "error"
+        card.dispatch("pause", {})
+        for args in ({"dry_run": False}, dict(dry_run=False, confirm=1),
+                     dict(dry_run="false", confirm=True)):
+            assert card.dispatch("config", args)["state"] == "error"
+        sdk.assert_not_called()
+
+
+def test_gear_switch_ownership_slew_and_revert(monkeypatch):
+    card, motors = setup_card()
+    peer = Mock(PREFIX="arm")
+    guard = servo.ArmOwnership(card, peer, [card])
+    sdk = Mock(weight=0.)
+    def write(q, weight):
+        sdk.weight = weight
+        return True
+    sdk.publish_servo_position.side_effect = write
+    monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
+    monkeypatch.setattr(servo.time, "sleep", lambda _: None)
+    live = dict(dry_run=False, confirm=True)
+    start(card)
+    old = card.generation
+    card.dispatch("pause", {})
+    peer.occupies_arms.return_value = True
+    assert "error" in guard.dispatch(card, "config", live)
+    sdk.open.assert_not_called()
+    peer.occupies_arms.return_value = False
+    motors[15].q = .2
+    result = guard.dispatch(card, "config", live)
+    assert result["state"] == "paused" and result["owns_arms"] and not result["dry_run"]
+    assert guard.busy() and sdk.weight == 1.
+    assert guard.dispatch(card, "resume", {})["state"] == "running"
+    card.receive(command(card), old)
+    assert card.frames == 0
+    card.receive(command(card), card.generation)
+    assert card.last[0] == pytest.approx(.19)
+    result = guard.dispatch(card, "config", {"dry_run": True})
+    assert result["dry_run"] and result["state"] == "paused" and not guard.busy()
+    assert sdk.weight == 0.
+    assert guard.dispatch(card, "resume", {})["state"] == "running"
+    card.dispatch("pause", {})
+    guard.dispatch(card, "config", live)
+    assert card.occupies_arms()
+    assert card.dispatch("stop", {})["dry_run"]
+    assert start(card)["dry_run"]
+
+
+def test_gear_rejects_801_and_recovers_paused_dry():
+    card, _ = setup_card()
+    start(card)
+    card.dispatch("pause", {})
+    card.get_fsm = lambda: dict(fsm_id=801, ts=time.time())
+    with patch.object(servo, "ArmSdkChannel") as sdk:
+        result = card.dispatch("config", dict(dry_run=False, confirm=True))
+        assert result["state"] == "error" and "FSM" in result["message"]
+        sdk.assert_not_called()
+    assert card.dry and card.paused and card.topic == "/ik"
+    assert card.dispatch("resume", {})["state"] == "running"
+
+
+def test_failed_switch_to_dry_retains_channel_until_stop_retry(monkeypatch):
+    card, _ = setup_card()
+    sdk = Mock(weight=1.)
+    monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
+    monkeypatch.setattr(servo.time, "sleep", lambda _: None)
+    start(card)
+    card.dispatch("pause", {})
+    assert card.dispatch("config", dict(dry_run=False, confirm=True))["owns_arms"]
+    sdk.publish_servo_position.return_value = False
+    assert card.dispatch("config", dict(dry_run=True))["state"] == "error"
+    assert card.occupies_arms() and not card.dry
+    assert card.dispatch("resume", {})["state"] == "error"
+    sdk.publish_servo_position.return_value = True
+    assert card.dispatch("stop", {})["dry_run"] and not card.occupies_arms()
