@@ -2004,6 +2004,12 @@ The chain, in order:
 | 9 | `watchdog_ms` with no valid command | hold |
 | 10 | N consecutive watchdog periods | **stand down** (recoverable) |
 
+**Compatibility change for ControlSink users** (including RM75, Bumi, R1
+and Tianyi 2.0). A fresh winning target outside a hard position bound now
+returns `REJECTED` even if clamping could have produced a legal step.
+Check the source target and rejection counter before resuming. Legal large
+steps still use the existing slew limit. Advisory limits are unchanged.
+
 Freshness and priority checks precede raw bounds so expired and outranked
 commands remain dropped. Winning arbitration records the holder and sequence
 even if a later limit rejects the request. Step 3a prevents a slew limit from

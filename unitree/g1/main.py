@@ -210,12 +210,16 @@ class G1DeviceBundle:
         servos = []
         if plugins_cfg.get("arm_servo", {}).get("enabled", False):
             from arm_servo import G1ArmServo, validate_config
-            validate_config(cfg)
-            fsm = loco_state.node.get_fsm if plugins_cfg.get("loco", {}).get("enabled") else None
-            self._arm_servo = G1ArmServo(plugins_cfg["arm_servo"], namespace, executor,
-                                         self._low_state, fsm)
-            self._plugins.append(self._arm_servo)
-            servos.append(self._arm_servo)
+            try:
+                validate_config(cfg)
+                fsm = loco_state.node.get_fsm if plugins_cfg.get("loco", {}).get("enabled") else None
+                self._arm_servo = G1ArmServo(plugins_cfg["arm_servo"], namespace, executor,
+                                             self._low_state, fsm)
+            except ValueError as exc:
+                print(f"[bundle] arm_servo disabled: {exc}", flush=True)
+            else:
+                self._plugins.append(self._arm_servo)
+                servos.append(self._arm_servo)
 
         arm_plugin = None
         if plugins_cfg.get("arm", {}).get("enabled", False):
@@ -450,6 +454,8 @@ class G1DeviceBundle:
                     if guarded:
                         error = waist_card.enter_peer(tool_name)
                         if error:
+                            if tool_name == "arm_servo" and action == "config":
+                                p.enable_armed.clear()
                             return {"error": error}
                     try:
                         if point and tool_name != "loco_relative_move" and (is_base or interrupts_motion) and tool_def["type"] == "actuator":
@@ -581,7 +587,9 @@ def make_handler():
                             ok({"content": [{"type": "text", "text": json.dumps(result)}]})
                             # Never arm playback if writing the acceptance failed.
                             if name == "arm_servo" and isinstance(result, dict) and result.get("action_id"):
-                                _bundle._arm_servo.motion.response_sent(result["action_id"])
+                                motion = getattr(getattr(_bundle, "_arm_servo", None), "motion", None)
+                                if motion is not None:
+                                    motion.response_sent(result["action_id"])
                         finally:
                             waist_card = getattr(_bundle, "_waist", None)
                             hook = getattr(waist_card, "response_sent", None)

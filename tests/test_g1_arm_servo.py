@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sys
+import threading
 import time
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -403,6 +404,13 @@ def test_no_teleop_gesture_stays_owned_until_confirmed_release():
     arm.dispatch("release", {})
     assert not arm.occupies_arms()
 
+    client.ExecuteAction.side_effect = [TimeoutError("unknown result"), 0]
+    with pytest.raises(TimeoutError):
+        arm.dispatch("execute", {"action_id": 26})
+    assert arm.occupies_arms()
+    arm.dispatch("release", {})
+    assert not arm.occupies_arms()
+
 
 def test_skeleton_preserves_names_order_and_unmapped_slots():
     rows = [{"idx": 22}, {"idx": 0, "name": "vendor"}, {"idx": 34}]
@@ -422,8 +430,9 @@ def test_gear_is_manual_and_start_ignores_saved_live_settings():
     assert "config" in tool["inputSchema"]["properties"]["action"]["enum"]
     with patch.object(servo, "ArmSdkChannel") as sdk:
         live = dict(enable_motion=True)
-        assert card.dispatch("config", live)["state"] == "error"
+        assert card.dispatch("config", live)["dry_run"]
         assert card.dispatch("start", dict(input_topic="/ik", **live))["dry_run"]
+        assert card.dispatch("config", live)["state"] == "error"
         for args in ({"dry_run": False}, dict(enable_motion=1),
                      dict(dry_run="false", confirm=True)):
             assert card.dispatch("config", args)["state"] == "error"
@@ -444,10 +453,14 @@ def test_gear_switch_ownership_slew_and_revert(monkeypatch):
     live = dict(enable_motion=True)
     start(card)
     old = card.generation
+    assert card.dispatch("config", {"enable_motion": False})["dry_run"]
     peer.occupies_arms.return_value = True
     assert "error" in guard.dispatch(card, "config", live)
     sdk.open.assert_not_called()
     peer.occupies_arms.return_value = False
+    assert guard.dispatch(card, "config", live)["state"] == "error"
+    sdk.open.assert_not_called()
+    card.dispatch("config", {"enable_motion": False})
     motors[15].q = .2
     result = guard.dispatch(card, "config", live)
     assert result["state"] == "running" and result["owns_arms"] and not result["dry_run"]
@@ -464,15 +477,20 @@ def test_gear_switch_ownership_slew_and_revert(monkeypatch):
     assert sdk.weight == 0.
     assert guard.dispatch(card, "config", live)["state"] == "error"
     card.last_input_ns -= 300_000_000
+    assert guard.dispatch(card, "config", live)["state"] == "error"
+    card.dispatch("config", {"enable_motion": False})
     guard.dispatch(card, "config", live)
     assert card.occupies_arms()
     assert card.dispatch("stop", {})["dry_run"]
     assert start(card)["dry_run"]
+    assert guard.dispatch(card, "config", live)["state"] == "error"
+    assert not guard.busy()
 
 
 def test_gear_rejects_801_and_restores_running_dry():
     card, _ = setup_card()
     start(card)
+    card.dispatch("config", {"enable_motion": False})
     card.get_fsm = lambda: dict(fsm_id=801, ts=time.time())
     with patch.object(servo, "ArmSdkChannel") as sdk:
         result = card.dispatch("config", dict(enable_motion=True))
@@ -482,12 +500,44 @@ def test_gear_rejects_801_and_restores_running_dry():
     assert card.dispatch("info", {})["state"] == "running"
 
 
+def test_teleop_cannot_claim_during_handback_or_after_failed_release(monkeypatch):
+    card, _ = setup_card()
+    guard = servo.ArmOwnership(card, None, [])
+    sdk = Mock(weight=1.)
+    monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
+    monkeypatch.setattr(servo.time, "sleep", lambda _: None)
+    start(card)
+    card.dispatch("config", {"enable_motion": False})
+    assert guard.dispatch(card, "config", {"enable_motion": True})["owns_arms"]
+    entered, proceed = threading.Event(), threading.Event()
+
+    def blocked_write(*args, **kwargs):
+        entered.set()
+        assert proceed.wait(2)
+        return False
+
+    sdk.publish_servo_position.side_effect = blocked_write
+    worker = threading.Thread(target=card.dispatch, args=("stop", {}))
+    worker.start()
+    try:
+        assert entered.wait(2) and not guard.reserved.is_set()
+        assert guard.busy()  # teleop callback must not wait for card.lock
+    finally:
+        proceed.set()
+        worker.join(2)
+    assert not worker.is_alive() and card.releasing and guard.busy()
+    sdk.publish_servo_position.side_effect = None
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert not guard.busy()
+
+
 def test_failed_switch_to_dry_retains_channel_until_stop_retry(monkeypatch):
     card, _ = setup_card()
     sdk = Mock(weight=1.)
     monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
     monkeypatch.setattr(servo.time, "sleep", lambda _: None)
     start(card)
+    card.dispatch("config", {"enable_motion": False})
     assert card.dispatch("config", dict(enable_motion=True))["owns_arms"]
     sdk.publish_servo_position.return_value = False
     assert card.dispatch("config", dict(enable_motion=False))["state"] == "error"

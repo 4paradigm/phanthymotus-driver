@@ -73,9 +73,9 @@ def _draw_start(names, sizes_cm):
     # the midline. At 30 cm, start ~40 cm out, lower for shapes that
     # start on their bottom edge. Mirror shoulder roll/yaw for the right.
     def outer(name):
-        if name == "custom":
+        if name in ("custom", "triangle"):
             return [-.12, .93, 0., .70, 0.]
-        if name in ("square", "triangle"):
+        if name == "square":
             return [-.12, .93, 0., .65, 0.]
         return [-.32, 1.16, .20, .58, 0.]
 
@@ -119,14 +119,17 @@ def _outline(raw, count):
     distance = np.r_[0., np.cumsum(lengths)]
     indices = np.arange(len(closed)) + np.rint((count - len(points)) * distance / distance[-1])
     knots = np.column_stack([np.interp(np.arange(count), indices, axis) for axis in closed.T])
-    # Rounding a diamond or star cuts off its extrema. Measure that loss
-    # with the same periodic spline and compensate before IK, never after
-    # the joint or collision checks. Bound compensation for sharp features.
-    smooth = _sample(knots, np.arange(0., count, .125))
     extent = np.ptp(points, axis=0)
+    return _fit_extent(knots, extent, extent / 2)
+
+
+def _fit_extent(knots, extent, centre=None):
+    # Measure the rounded contour before IK. Limit compensation for sharp
+    # vertices and run all joint/collision checks on the compensated path.
+    smooth = _sample(knots, np.arange(0., len(knots), .125))
     gain = np.minimum(extent / np.ptp(smooth, axis=0), 1.2)
-    centre = (smooth.max(axis=0) + smooth.min(axis=0)) / 2
-    return ((knots - centre) * gain + extent / 2).T
+    middle = (smooth.max(axis=0) + smooth.min(axis=0)) / 2
+    return ((knots - middle) * gain + (middle if centre is None else centre)).T
 
 
 def _shape(name, side, count, outline=None):
@@ -154,6 +157,8 @@ def _shape(name, side, count, outline=None):
         y, z = (np.interp(t, u, v) for v in zip(*vertices))
     else:
         raise ValueError(f"unknown shape {name!r}")
+    if name in ("triangle", "heart", "figure8"):
+        y, z = _fit_extent(np.column_stack((y, z)), 1.)
     return np.column_stack((np.zeros_like(y), side * y, z))
 
 
@@ -200,7 +205,7 @@ def request(action, args):
             if type(value) not in (int, float) or not SIZE_CM[0] <= value <= SIZE_CM[1]:
                 raise ValueError(f"{field} must be {SIZE_CM[0]}..{SIZE_CM[1]}")
         names = args.get("left", "circle"), args.get("right", "square")
-        count = 24 if any(n in ("heart", "figure8", "custom") for n in names) else 12
+        count = 12 if all(n in ("circle", "square") for n in names) else 24
         left = _shape(names[0], -1, count, args.get("left_outline"))
         right = _shape(names[1], 1, count, args.get("right_outline"))
         offsets = np.stack((left * (sizes[0] / 100), right * (sizes[1] / 100)), axis=1)

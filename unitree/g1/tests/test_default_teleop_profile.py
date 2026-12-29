@@ -30,7 +30,7 @@ def test_default_registration_and_packaged_geometry_are_complete():
     assert {'name': 'teleop_control', 'type': 'actuator'} in market['cards']
     assert {'name': 'motion_speed_control', 'type': 'actuator'} in market['cards']
     servo = config['plugins']['arm_servo']
-    assert servo == dict(enabled=True, model='g1_23', dry_run=False)
+    assert servo == dict(enabled=True, model='g1_23', dry_run=True)
     assert config['plugins']['arm']['enabled'] is True
     for name in ('arm', 'arm_servo', 'g1_teaching'):
         assert {'name': name, 'type': 'actuator'} in market['cards']

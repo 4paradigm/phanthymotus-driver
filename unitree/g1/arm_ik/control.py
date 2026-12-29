@@ -10,6 +10,7 @@ from time import sleep
 
 import numpy as np
 
+from common.control.sink import ApplyRejected
 from common.snapshot_archive import acp_notify
 from g1_joints import NAMES
 from .paths import MARGIN, PARTS, SHAPES, SIZE_CM, SPEED_SCALE, Planner, request
@@ -69,7 +70,8 @@ def add_tools(tool):
                                 "其他闭合图形选 custom，生成对应 left_outline 或 right_outline 二维数组，自动闭合，圆滑过角。"
                                 "每点为0到1的[向内,向上]，例如菱形 [[0,0.5],[0.5,1],[1,0.5],[0.5,0]]。"
                                 "例如直径和边长20厘米、1.5倍速画2圈，传 size_cm=20、speed_scale=1.5、laps=2。"
-                                "左右大小不同时分别传 left_size_cm 和 right_size_cm。"
+                                "左右大小不同时分别传 left_size_cm 和 right_size_cm。三角、八字、爱心以外框宽高计。"
+                                "整段含准备限100秒。超时可建议减少圈数，未经确认不要缩小、提速或分段。"
                                 "只预览时传 preview=true。若 speed_limited 为真，告知用户计划倍速和单圈时长。"
                                 "一次调用含准备和所有圈数。仅用于明确要求双手画图的指令。"},
         "follow_path": {"params": ["points_cm", "origin", "speed_scale", "laps", "preview"], "required": ["points_cm"],
@@ -90,9 +92,15 @@ class Job:
     cancel: threading.Event = field(default_factory=threading.Event)
     replied: threading.Event = field(default_factory=threading.Event)
     sent: int = 0
+    target: tuple = ()
+    valid_until: float = 0.
+    counters: dict = field(default_factory=dict)
     local_only_frames: int = 0
     resyncs: int = 0
     timing_ms: dict = field(default_factory=dict)
+    first_write: float | None = None
+    last_write: float | None = None
+    peak_tracking_rad: float | None = None
 
     def record(self, stage, elapsed):
         self.timing_ms[stage] = max(self.timing_ms.get(stage, 0.), elapsed * 1000)
@@ -202,6 +210,8 @@ class LocalMotion:
                               speed_limited=plan.speed_limited,
                               clearance_m=round(plan.clearance, 5))
                 if spec.sizes_cm:
+                    result["left"] = args.get("left", "circle")
+                    result["right"] = args.get("right", "square")
                     result["left_size_cm"], result["right_size_cm"] = spec.sizes_cm
                     if spec.sizes_cm[0] == spec.sizes_cm[1]:
                         result["size_cm"] = spec.sizes_cm[0]
@@ -232,7 +242,36 @@ class LocalMotion:
                 self.job.replied.set()
 
     def _play(self, job, plan, dry):
-        """One index per successful paired write. Never replay or skip a sample."""
+        """Each finite job owns a sink. Idle time between jobs is not a stall."""
+        card = self.card
+        with card.lock:
+            if job.cancel.is_set() or card.interrupt.is_set():
+                return False
+            self._ready()
+            # A simulated path did not move any motors. Rebase from observation
+            # on the next dry run. Live sessions keep the actual held setpoint.
+            baseline = card._feedback() if dry else card.last
+
+            def apply(values, gripper):
+                # A clamped frame would leave the preflighted coordinated path.
+                if values != job.target:
+                    raise ApplyRejected("unexpected joint discontinuity")
+                try:
+                    card._apply_step(values, valid_until=job.valid_until)
+                except RuntimeError as exc:
+                    raise ApplyRejected(str(exc)) from exc
+
+            sink = card.new_sink(apply, baseline)
+            card.sink = sink
+        try:
+            return self._stream(job, plan, dry, sink)
+        finally:
+            with card.lock:
+                job.counters = dict(sink.counters)
+                if card.sink is sink:
+                    card.sink = None
+
+    def _stream(self, job, plan, dry, sink):
         card = self.card
         interval = 1 / self.planner.hz
         watchdog = card.raw["rate"]["watchdog_ms"] / 1000
@@ -277,7 +316,8 @@ class LocalMotion:
                     job.record("late", now - due)
                     job.record("gap", now - last)
                     limit = min(last + watchdog, start + i * interval + MAX_STRETCH_S)
-                    if now >= limit:
+                    sink.tick()
+                    if card.watchdog_state or now >= limit:
                         raise RuntimeError("arm playback deadline missed: watchdog or total delay")
                     late = now - due >= CHECK_TTL_S
                     if late and previous_late:
@@ -290,11 +330,27 @@ class LocalMotion:
                         if not attempt:
                             continue
                         raise RuntimeError("arm playback deadline missed: no fresh validation")
-                    if not dry and np.any(abs(sample - card.last) > self.planner.step):
-                        raise RuntimeError("unexpected joint discontinuity")
-                    card._apply_step(tuple(map(float, sample)), valid_until=min(limit, began + CHECK_TTL_S))
+                    # Encode the real observation age, not the validation time.
+                    # The sink checks the original target and its step, velocity,
+                    # sequence and lease before the SDK callback can run.
+                    wall_ms = time.time_ns() // 1_000_000
+                    age_ms = (time.monotonic_ns() - feedback.sampled_ns) // 1_000_000
+                    job.record("observation_age", age_ms / 1000)
+                    if not dry:
+                        job.peak_tracking_rad = max(job.peak_tracking_rad or 0., float(np.max(abs(sample - actual))))
+                    job.target = tuple(map(float, sample))
+                    job.valid_until = min(limit, began + CHECK_TTL_S)
+                    outcome = sink.submit(dict(schema="motus.control/1", mode=card.desc.mode,
+                        dof=card.desc.dof, source=job.ident, seq=i, values=job.target,
+                        stamp_ms=wall_ms - int((now - began) * 1000),
+                        obs_stamp_ms=wall_ms - age_ms, ttl_ms=int(CHECK_TTL_S * 1000)))
+                    if not outcome.applied:
+                        raise RuntimeError(outcome.reason)
                     finished = time.monotonic()
                     job.record("apply", finished - now)
+                    if job.first_write is None:
+                        job.first_write = now
+                    job.last_write = now
                     job.sent += 1
                     job.local_only_frames += int(local_only)
                     job.resyncs += int(late)
@@ -302,9 +358,12 @@ class LocalMotion:
                         raise RuntimeError("arm playback deadline missed: SDK write stalled")
                     previous_late = late
                     last = now
-                    # Rebase on actual writes. A slow tick stretches the
-                    # path for both arms, without a burst to catch up.
-                    due = max(due + interval, finished + .95 * interval)
+                    # Count normal SDK time inside the frame budget. Charging it
+                    # again on every tick drifts by seconds on long drawings.
+                    # After a slow write, leave a full period before the next one.
+                    due = max(due + interval, now + .95 * interval)
+                    if finished - now >= interval / 3:
+                        due = finished + interval
                     break
         return True
 
@@ -312,6 +371,7 @@ class LocalMotion:
         card = self.card
         status, error = "cancelled", ""
         final_error = None
+        endpoint = {}
         try:
             if not job.replied.wait(5):
                 raise ValueError("acceptance response was not sent")
@@ -333,12 +393,22 @@ class LocalMotion:
                             actual, obs, _ = self._read(feedback, playback=True)
                             if self.planner.clearance(actual, obs, margin_only=True) < MARGIN:
                                 raise RuntimeError("measured self_collision margin")
-                            final_error = float(np.max(abs(plan.samples[-1] - actual)))
-                            if feedback.sampled_ns > written_ns and final_error <= .03:
+                            now_ns = time.monotonic_ns()
+                            if now_ns - written_ns > 750_000_000:
+                                raise RuntimeError("arm endpoint not confirmed")
+                            if feedback.sampled_ns <= written_ns:
+                                continue
+                            errors = plan.samples[-1] - actual
+                            worst = int(np.argmax(abs(errors)))
+                            final_error = abs(float(errors[worst]))
+                            endpoint = dict(joint=card.desc.joint_names[worst],
+                                            target_rad=float(plan.samples[-1, worst]),
+                                            measured_rad=float(actual[worst]),
+                                            settle_ms=round((now_ns - written_ns) / 1e6, 1),
+                                            feedback_age_ms=round((now_ns - feedback.sampled_ns) / 1e6, 1))
+                            if final_error <= .03:
                                 status = "completed"
                                 break
-                            if time.monotonic_ns() - written_ns > 750_000_000:
-                                raise RuntimeError("arm endpoint not confirmed")
         except Exception as exc:
             with card.lock:
                 if not job.cancel.is_set():
@@ -346,7 +416,11 @@ class LocalMotion:
                     card.paused, card.error = True, error
                     card.interrupt.set()
         finally:
+            elapsed = job.last_write - job.first_write if job.sent > 1 else 0.
             result = dict(sent_frames=job.sent, planned_frames=len(plan.samples), dry_run=dry,
+                          sink_counters=job.counters, endpoint=endpoint,
+                          playback_hz=round((job.sent - 1) / elapsed, 2) if elapsed else None,
+                          peak_tracking_rad=job.peak_tracking_rad,
                           local_only_frames=job.local_only_frames, final_error_rad=final_error, error=error,
                           resyncs=job.resyncs, max_ms={k: round(v, 2) for k, v in job.timing_ms.items()})
             with card.lock:

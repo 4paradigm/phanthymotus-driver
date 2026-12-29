@@ -287,6 +287,19 @@ def test_wrist_frames_remain_compatible_with_actucore():
     assert result["ok"] and result["lap_duration_s"] <= 3.6
 
 
+@pytest.mark.parametrize("left,right,size", [
+    ("triangle", "triangle", 8), ("heart", "figure8", 20), ("triangle", "heart", 30),
+])
+def test_rounded_presets_preserve_requested_extent(left, right, size):
+    card, _ = card_at(HOME)
+    planner = card.motion.planner
+    args = dict(left=left, right=right, size_cm=size, laps=2)
+    plan = planner.plan(HOME, HOME, {}, request("draw", args), threading.Event())
+    tips = np.array([planner.pose(q, {}) for q in plan.samples[plan.approach::3]])
+    np.testing.assert_allclose(np.ptp(tips[:, :, 1:], axis=0), size / 100, atol=.005)
+    assert plan.clearance >= MARGIN
+
+
 @pytest.mark.parametrize("left,right", [("square", "circle"), ("heart", "triangle"), ("triangle", "figure8")])
 def test_agent_can_choose_two_contours(left, right):
     card, _ = card_at(HOME)
@@ -482,7 +495,7 @@ def test_pause_while_evaluating_collision_blocks_next_write(live):
 
 
 @pytest.mark.parametrize("delay_at", ["wake", "clearance", "watchdog", "repeated",
-                                      "no_new_state", "tracking", "collision", "write"])
+                                      "no_new_state", "tracking", "collision", "write", "steady_sdk"])
 def test_frame_587_timing_and_validation(live, monkeypatch, delay_at):
     # Drive the real scheduling loop with a virtual monotonic clock, including
     # both revalidation and fault paths. No ROS or SDK I/O.
@@ -504,6 +517,8 @@ def test_frame_587_timing_and_validation(live, monkeypatch, delay_at):
         return current
     card.low_state.snapshot.side_effect = snapshot
     delays = {587, 588} if delay_at == "repeated" else {587}
+    if delay_at == "steady_sdk":
+        delays.clear()
     def wait(seconds):
         now[0] += seconds
         if delay_at != "clearance" and len(writes) in delays:
@@ -526,15 +541,23 @@ def test_frame_587_timing_and_validation(live, monkeypatch, delay_at):
     original_write = sdk.side_effect
     def record(q, weight):
         timestamps.append(now[0])
+        if delay_at == "steady_sdk":
+            now[0] += .005
         if delay_at == "write" and len(writes) == 587:
             now[0] += .26
         return original_write(q, weight)
     sdk.side_effect = record
-    samples = np.tile(READY, (807, 1))
-    samples[:, 0] += .01 * np.sin(np.arange(807) / 20)
+    count = 1898 if delay_at == "steady_sdk" else 807
+    samples = np.tile(READY, (count, 1))
+    samples[:, 0] += .01 * np.sin(np.arange(count) / 20)
     plan = Plan(samples, 311, 3, .03)
     job = control.Job()
-    if delay_at in ("wake", "clearance"):
+    if delay_at == "steady_sdk":
+        assert card.motion._play(job, plan, False)
+        assert job.counters == {"applied": count} and card.sink is None
+        np.testing.assert_allclose(np.diff(timestamps), 1/30, atol=1e-7)
+        np.testing.assert_array_equal(writes, samples)
+    elif delay_at in ("wake", "clearance"):
         assert card.motion._play(job, plan, False)
         assert job.sent == 807 and job.resyncs == 1
         np.testing.assert_array_equal(writes, samples)
@@ -564,6 +587,11 @@ def test_playback_waits_for_reply_and_reports_real_feedback(live):
     aid, status, payload = notify.call_args.args
     assert aid == ident and status == "completed" and payload["final_error_rad"] == 0
     assert not payload["dry_run"]
+    assert payload["sink_counters"] == {"applied": len(writes)}
+    assert payload["playback_hz"] > 0 and payload["endpoint"]["settle_ms"] <= 750
+    assert 0 < payload["peak_tracking_rad"] <= .01
+    assert 0 <= payload["max_ms"]["observation_age"] <= 250
+    assert card.sink is None
     assert card.dispatch("get_pose", {})["last_result"]["status"] == "completed"
     assert not card.dispatch("interrupt", {})["stopped"]
     assert card.dispatch("follow_path", dict(args, preview=True))["ok"]
@@ -602,9 +630,32 @@ def test_fault_latches_pause_and_never_reports_success(live, fault):
     assert done.wait(3)
     assert card.paused and notify.call_args.args[1] == "error" and not writes
     assert "error" in card.dispatch("draw", {})
+    if fault == "jump":
+        assert notify.call_args.args[2]["sink_counters"] == {"rejected": 1}
     if fault == "missed_target":
         assert "endpoint" in card.error
+        result = notify.call_args.args[2]
+        assert result["endpoint"]["joint"] == card.desc.joint_names[0]
+        assert result["final_error_rad"] == pytest.approx(.054)
         card.channel.publish_servo_position.side_effect = lambda q, weight: setattr(card.channel, "weight", weight) or True
+
+
+def test_bad_live_config_disables_only_arm_servo(monkeypatch, capsys):
+    import sys
+    tree = ast.parse((G1 / "main.py").read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if getattr(n, "name", "") == "G1DeviceBundle")
+    env = {}
+    exec(compile(ast.Module([cls], type_ignores=[]), "main.py", "exec"), env)
+    monkeypatch.setitem(sys.modules, "low_state", Mock())
+    device = Mock()
+    device.StatePlugin = type("StatePlugin", (), {"__init__": lambda *a, **k: None})
+    monkeypatch.setitem(sys.modules, "device", device)
+    cfg = dict(plugins=dict(state=dict(enabled=True), mic=dict(enabled=True),
+                            arm_servo=dict(enabled=True, dry_run=False), smart_motion=dict(enabled=False)))
+    bundle = env["G1DeviceBundle"](cfg, "g1", Mock(), None, None, None, None)
+    assert "arm_servo disabled: live arm_servo requires loco" in capsys.readouterr().out
+    assert not hasattr(bundle, "_arm_servo") and bundle._arm_ownership is None
+    assert device.MicPlugin.return_value in bundle._plugins
 
 
 def test_bundle_http_gates_and_dry_run(monkeypatch):
@@ -655,3 +706,7 @@ def test_bundle_http_gates_and_dry_run(monkeypatch):
         assert notify.call_args.args[1] == "completed" and notify.call_args.args[2]["dry_run"]
         assert result["frames"] == card.frames
         hardware.assert_not_called()
+        # Future external-only actions may also return a job ID.
+        card.motion = None
+        bundle.dispatch = Mock(return_value={"action_id": "external"})
+        assert post({"action": "info"})["action_id"] == "external"

@@ -2280,7 +2280,9 @@ class ArmActionPlugin:
                     ret = self._client.ExecuteAction(action_id)
             else:
                 previous = self._gesture_owned
-                self._gesture_owned = True  # Unknown RPC outcome retains ownership.
+                # An exception leaves ownership uncertain and blocks other writers.
+                # An explicit nonzero SDK reply preserves the prior state.
+                self._gesture_owned = True
                 ret = self._client.ExecuteAction(action_id)
                 self._gesture_owned = (action_id != 99) if ret == 0 else previous
             return {"ret": ret, "action_id": action_id, "gesture": _ARM_ID_MAP.get(action_id, "unknown")}
