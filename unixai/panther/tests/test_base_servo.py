@@ -617,6 +617,7 @@ class StreamTest(unittest.TestCase):
         resumed = self.servo.dispatch("resume", {"confirm": True})
         self.assertEqual(resumed["state"], "ready")
         self.assertFalse(resumed["fault"] or resumed["error"])
+        self.assertEqual(resumed["last_fault"], paused["error"])
 
     def test_unmatched_retry_restarts_zero_streak_without_counting_a_second_hold(self):
         for matched in (False, True, True, False, True, True):
@@ -1174,6 +1175,45 @@ class LifecycleTest(unittest.TestCase):
                     self.assertEqual(card.info(), paused)
                 device.servo_prepare.assert_called_once_with(dry_run)
                 ctx.Process.assert_called_once()
+
+    def test_last_fault_survives_resume_and_restart_until_a_new_fault(self):
+        card = BaseServoPlugin(Device(), {"dry_run": False})
+        with patch.object(card, "_ctx"), mock_output_thread():
+            ready = card.dispatch("start", {"confirm": True})
+            self.assertEqual(ready["last_fault"], "")
+            with patch.object(card.device, "servo_publish", side_effect=RuntimeError("writer failed")):
+                card._zero()
+            card.device.matched = False
+            card._zero()  # A failed retry must not obscure what triggered this stop.
+            pending = card.info()
+            self.assertEqual(pending["state"], "stop_unconfirmed")
+            self.assertTrue(pending["fault"])
+            self.assertEqual(pending["last_fault"], "writer failed")
+            card.device.matched = True
+            for _ in range(3):
+                card._zero()
+            self.assertEqual(card.dispatch("resume", {})["state"], "error")
+            self.assertEqual(card.info()["last_fault"], "writer failed")
+            resumed = card.dispatch("resume", {"confirm": True})
+            self.assertEqual(resumed["state"], "ready")
+            self.assertFalse(resumed["fault"] or resumed["error"])
+            self.assertEqual(resumed["last_fault"], "writer failed")
+            self.assertEqual(card.dispatch("start", {}), resumed)
+            with patch.object(card._stopped, "wait", side_effect=lambda _: [card._zero() for _ in range(3)]):
+                for action in ("pause", "stop"):
+                    status = card.dispatch(action, {})
+                    self.assertFalse(status["fault"])
+                    self.assertEqual(status["last_fault"], "writer failed")
+            card._thread.is_alive.return_value = False
+            started = card.dispatch("start", {})
+            self.assertEqual(started["state"], "ready")
+            self.assertTrue(started["dry_run"])
+            self.assertEqual(started["last_fault"], "writer failed")
+            card._process.is_alive.return_value = False
+            card._step()
+            self.assertTrue(card.info()["fault"])
+            self.assertEqual(card.info()["last_fault"], "control input receiver exited")
+            self.assertEqual(BaseServoPlugin(Device(), {}).info()["last_fault"], "")
 
     def test_idle_pause_and_stop_do_not_count_as_new_holds(self):
         card = BaseServoPlugin(Device(), {"dry_run": False})

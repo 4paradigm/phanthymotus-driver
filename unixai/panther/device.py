@@ -1072,6 +1072,7 @@ class PantherDevice:
         # Preflight can run concurrently with a servo or a pending stop.
         # A newly matched reader must not divert writes from the active route.
         # Only the route selection itself needs both locks here.
+        # Keep _base_gate -> _drive_lock -> loco_relative_move._state_lock (is_active).
         with self._base_gate, self._drive_lock:
             if self._drive_pub is not None and (
                 (self._base_servo is not None and self._base_servo.owns_chassis)

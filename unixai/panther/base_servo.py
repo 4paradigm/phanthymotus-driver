@@ -190,6 +190,7 @@ class BaseServoPlugin:
         self._zero_count = 0
         self._stop_confirmed = True
         self._error = ""
+        self._last_fault = ""  # Diagnostic only, retained for this plugin's lifetime.
         self._last_command = None
         self._resume_reason = None
         self._last_resume_log = float("-inf")
@@ -526,6 +527,7 @@ class BaseServoPlugin:
         self._stop_confirmed = False
         # Preserve the triggering write error across subsequent stop retries.
         self._error = self._error or reason or "base_servo output failed"
+        self._last_fault = self._error
         self._hold(count=new_hold)
 
     def _zero(self):
@@ -613,6 +615,7 @@ class BaseServoPlugin:
             if self._running and not self._paused:
                 if self._process is not None and not self._process.is_alive():
                     self._error = "control input receiver exited"
+                    self._last_fault = self._error
                     self._paused = True
                     self._hold()
                 else:
@@ -679,6 +682,7 @@ class BaseServoPlugin:
                     "rotate_only": self._rotate_only, "reserved": self._reserved,
                     "stop_confirmed": self._stop_confirmed, "error": self._error,
                     "fault": state in ("paused", "stop_unconfirmed") and bool(self._error),
+                    "last_fault": self._last_fault,
                     "applied": self._applied, "holds": self._holds, "rejected": self._rejected,
                     "last_command": self._last_command, "adapter_rejected": self._adapter_rejected,
                     "sink_submit_errors": self._sink_submit_errors, "sink": sink,

@@ -167,6 +167,10 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 4. 在空跑下验证分轴归零、全零、断流、暂停、停止和重启。读取当前状态用 `info`。实动会话正常运行时，Core 启动项目重发 `start`，若省略 `confirm` 和 `dry_run` 且未要求更改模式或接线，只读返回当前 `ready` 或 `running`。首次启动时可省略 `instance_id`，提供时须为包含非空白字符的字符串。若已绑定实例，只读重发时须带相同标识。只读重发可省略话题，不续租、不重建订阅、不恢复运动。暂停和故障仍需单独处理。
 5. 即使空闲时只发零速，实际输出通路短暂失去订阅者也会触发暂停。出现 `stop_unconfirmed` 时卡片仍保留底盘，连续三次零速写入有匹配订阅者后才释放。查看 `info.fault` 区分正常暂停和故障锁止。故障时该值为真，零速确认后即使已从 `stop_unconfirmed` 转成 `paused`，仍保留故障标识和 `error` 原因。先排除故障、确认现场安全。暂停中的会话需显式恢复，已停止的会话需重新启动，两者都只接收新帧。若接收进程已退出，先停止再重新启动。`stop_confirmed` 只描述空跑或零速写入结果，物理停稳、制动距离和本次版本真机效果待测。
 
+**查看最近一次故障。** `info.last_fault` 保存最近一次触发故障暂停或停车锁止的原因，初始为空字符串。同次停车中的重试不会覆盖最初原因。成功恢复后 `fault` 变为假、`error` 清空，`last_fault` 仍可查。正常暂停、停止和同一卡片重新启动会话也保留这条记录。新的故障会替换它。记录只存在于当前插件的内存中，重建插件或重启驱动后清空。历史记录不参与动作许可或恢复判断。
+
+**English quick guide.** Connect only Navi’s chassis `cmd` output to `base_servo`. Start in dry run, check the topic and mode with `info`, then test pause, stop and loss of input. Live output requires separate authorization and explicit deployment enablement. After a confirmed pause or stop, request `dry_run: false` with `confirm: true` and confirm each live start or resume separately. If `fault` is true, resolve the cause and verify physical safety before proceeding. `last_fault` retains the latest cause across sessions until the plugin is recreated. Three matched zero writes do not prove physical standstill.
+
 **实动必须另获授权。** 当前 Core 画布自动接线和项目启动支持空跑，不提供当次实动确认。保存设置、重连和模型的拆分工具均不提供 `confirm` 参数。需实测时，由已获授权的操作员使用 Agent Core 的 `POST /api/mcp/{mcp_id}/call`，请求体选择 `tool: base_servo`，下列参数逐次放在 `arguments` 中。也可使用受控的 MCP `tools/call`，指定 `name: base_servo`。确认值只接受布尔 `true`。它表达调用者本次确认，不能核验操作者身份，须限制调用端权限。
 
 **启动后读回 `info`。** `configured_dry_run` 表示当前配置，`dry_run` 表示实际生效模式。画布配置只提供 `dry_run: true`。若卡片已配置实动，新会话启动时显式传 `dry_run: true`（即使同时传入 `confirm: true`），或同时省略 `dry_run` 和 `confirm`，都只开启本次空跑。此时 `session_dry_run_override=true`，日志与 `warning` 会提示，原配置保持不变。暂停后直接恢复仍为空跑，停止并释放底盘后 `dry_run` 再次显示原配置。再次普通启动仍为空跑，显式请求 `dry_run: false` 又缺少确认则报错。
@@ -177,7 +181,7 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 - 实动启动每次都需 `action: start`、实际接线的 `input_topic` 和新的 `confirm: true`。实动恢复每次都需 `action: resume` 和新的 `confirm: true`。建议两种调用同时传预期的 `dry_run`、`rotate_only`，防止 Core 在调用前恢复旧设置引起不一致。若保存的 `dry_run: true` 被恢复，显式要求实动的请求会因冲突被拒绝。核对已保存设置及 `info`，勿反复启动。检查卡片自身的 `state`、`error` 和 `dry_run`，HTTP 成功或 `ready` 均不能证明已开启实动。
 - `pause`、`stop`、`info` 和切回空跑无需确认。试验结束后停止并核对 `stop_confirmed`，再用 `config` 恢复 `dry_run: true`。
 
-伺服、定时移动和相对移动都依赖挂载中 `plugins.base_drive` 的速度上限 `max_linear_mps` 和 `max_angular_deg_s`。限值缺失、非正或无效时，启动日志会指出缺项并跳过依赖它的卡，其他工具仍可注册。只有定时移动卡还要求 `max_duration_s`。请核实现场限值并修正挂载，驱动不会代填运动上限。
+伺服、定时移动和相对移动都依赖挂载中 `plugins.base_drive` 的速度上限 `max_linear_mps` 和 `max_angular_deg_s`。限值缺失、非正或无效时，启动日志会指出缺项并跳过依赖它的卡，其他工具仍可注册。即使相对移动卡单独配置了速度上限，也须核对底盘的两项总限值。若工具列表中找不到已启用的相对移动卡，检查启动日志中的 `Skipping loco_relative_move` 和对应配置项。只有定时移动卡还要求 `max_duration_s`。请核实现场限值并修正挂载，驱动不会代填运动上限。
 
 旧挂载已启用 `base_drive`、速度上限有效但缺 `base_servo.enabled` 时，伺服卡可见且 `info.dry_run_only` 为真。已有 `dry_run: false` 会打印告警并保持空跑，`config` 和 `start` 都不能解锁实动。获得实动授权后，须在部署配置显式设定 `base_servo.enabled: true`，同时核实原有 `dry_run` 设置，再重启生效。
 
