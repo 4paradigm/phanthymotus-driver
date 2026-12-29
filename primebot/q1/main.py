@@ -9,6 +9,7 @@ from expression import ExpressionCard
 from imu import ImuCard
 from joints import JointsCard
 from led import LedCard
+from look import LookCard
 from mic import MicCard
 from speaker import SpeakerCard
 from preset_postures import PresetPosturesCard
@@ -68,6 +69,7 @@ def build_plugins(config, namespace, ros):
         ),
         ExpressionCard(config["ros"]["robot_domain_id"]),
         CameraRgbCard(namespace, ros, config.get("camera_rgb", {})),
+        LookCard(namespace, ros, config.get("look", {}), make_motion_reader(state)),
         VisionCaptureCard(config.get("vision_capture", {}),
                           pulse_server=mic.pulse_server, pulse_source=mic.source),
     ]

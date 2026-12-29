@@ -27,6 +27,12 @@ camera_rgb:
   isp_jpeg_quality: 80
   max_width: 640
   autostart: true
+look:
+  near_height: 0.7  # Person height as a share of the image. Tune on site from the card's info.
+  settle_s: 1.0
+  leave_s: 3.0
+  quiet_s: 10.0
+  min_confidence: 0.5
 teleop_control:
   mode: shadow
   position_scale: 0.5

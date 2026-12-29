@@ -563,6 +563,48 @@ after one second if the stream fails. Set `camera_rgb.max_width` to limit output
 Onboard deployments can override `camera_rgb.isp_fps` and `camera_rgb.isp_jpeg_quality` via
 `Q1_CAMERA_ISP_FPS` and `Q1_CAMERA_ISP_JPEG_QUALITY`. DDS uses `BEST_EFFORT` with publisher depth one.
 
+## Somebody walking up with `look`
+
+`look` tells the agent once when a person walks up to the Q1 and stops. Wire
+`camera_rgb → vop → look → decision_core`, and connect the `decision_core` executor port to
+`look` as well so that the agent can pause it. Do not wire `vop` itself to `decision_core`:
+it reports every person in every frame.
+
+The event goes out on `/primebot_q1/look/events` as `data/json`:
+
+```json
+{"event": "person_approached", "priority": 1, "message": "有人走到 Q1 面前停下了",
+ "people": 1, "height": 0.86, "timestamp": 1798541595.2}
+```
+
+An event is sent when somebody's box is at least `near_height` tall and has stayed in place for
+`settle_s`. People crossing in front of the Q1 do not trigger it. The next event needs everybody
+to leave for `leave_s` first, so a group counts as one visit. The card does not identify people.
+
+It stays silent while the Q1 walks or plays a gesture and for `quiet_s` afterwards. A new event
+makes Core reconsider the current turn, which drops motion steps that are still queued. This uses
+the walking state from `loco_state`. When that state is unavailable, the Q1 counts as standing still.
+
+| Action | Use |
+|---|---|
+| `pause` | Send nothing until `watch` is called, for example while the Q1 is with a visitor |
+| `watch` | Resume. Somebody already standing there is announced |
+| `info` | State, `nearest_height` and the last event |
+| `start`, `stop`, `config` | Used by the canvas. Starting also resumes a paused card |
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `near_height` | 0.7 | Box height as a share of the image height. Larger means closer |
+| `settle_s` | 1 | Seconds somebody has to stand still |
+| `leave_s` | 3 | Seconds without anybody nearby before the next visit |
+| `quiet_s` | 10 | Seconds of silence after the Q1 moves |
+| `min_confidence` | 0.5 | Lowest VOP confidence for a person |
+
+The defaults are estimates. To set the distance on site, stand where the Q1 should notice you, read
+`nearest_height` from `info` and enter a slightly smaller `near_height`. Very close to the camera
+the box fills the image, so values near 1 no longer tell distances apart. Keep `publish_bbox`
+enabled on `vop`.
+
 ## Onboard microphone
 
 Set `Q1_MIC_PULSE_SERVER=tcp:<Q1 address>:4713` in the driver deployment environment,
