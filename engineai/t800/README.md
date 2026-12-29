@@ -34,7 +34,8 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `ros_graph` | sensor | 实时发现固件节点、topic、service 和尚未映射的新接口 |
 | `model` | resource | 官方 `serial_t800.urdf` |
 | `loco` | actuator | 100 Hz 速度控制；定时/持续、相对位移、转角和圆弧开环动作 |
-| `odometer` | sensor | Odin2 位置、航向、速度、累计/单次里程，以及运动轨迹和朝向鸟瞰画面 |
+| `loco_servo` | actuator | 对接 `actucore/navi` 的连续速度伺服（`motus.control/1` → 100 Hz `/motion/body_vel_cmd`），默认 `dry_run: true` |
+| `odometer` | sensor | Odin2 位置、航向、速度、累计/单次里程、轨迹鸟瞰画面，及 `motus.odom/1`（`state/odom`）流 |
 | `safe_motion_mode` | actuator | 仅提供 stand/sit/lie 三种安全姿态；非站立姿态互切时自动经过 stand，返回完整语义转换路径 |
 | `gait` | actuator | 基于 Native SDK motion state 的步态选择；自动适配 `rl_basic`/`walk` 版本差异 |
 | `dance` | actuator | 舞蹈列表、播放、停止和状态；官方基线为 `dance.mnn` + `dance.npz` |
@@ -50,8 +51,8 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `mic` | sensor | 内置麦克风 PCM-16 16kHz 采集，缓冲 1024 字节发布（满足 perception ASR 协议） |
 | `speaker` | actuator | 订阅画布连接的 `audio/pcm-16k` 流，经官方 ALSA `aplay` 接口播放到机器人喇叭；音量经官方 `pactl` 接口控制 |
 | `pointcloud` | sensor | Odin2 原始/SLAM 点云转发（`sensor/pointcloud` 二进制渲染流） |
-| `camera` | sensor | Odin2 双目 JPEG 图像转发（左/右目 `image/jpeg` 流） |
-| `depth` | sensor | Odin2 官方标定深度图转 640×480 毫米 16UC1、zlib 压缩（`image/depth-zlib`） |
+| `camera` | sensor | Odin2 双目 JPEG 图像转发（左/右目 `image/jpeg` 流，附带 `motus.camera/1` 标定内参） |
+| `depth` | sensor | Odin2 官方标定深度图转 640×480 毫米 16UC1、zlib 压缩（`image/depth-zlib`，附带 `motus.camera/1` 与 `motus.camera_mount/1`） |
 | `motor_power` | actuator | 电机 enable/disable 服务 |
 | `native_node_control` | actuator | Native SDK 已注册 LogicNode 的动态 start/stop |
 | `virtual_gamepad` | actuator | Native SDK LCM 虚拟手柄：12 按键、6 模拟量和 7 种官方组合键 |

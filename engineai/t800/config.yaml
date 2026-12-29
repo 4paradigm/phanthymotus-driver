@@ -89,16 +89,16 @@ plugins:
     expected_hz: 10.0
     publish_rate_hz: 100.0
     cmd_duration_s: 0.5
-    max_vx_forward: 0.8
-    max_vx_backward: 0.6
-    max_vy: 0.4
-    max_wz: 1.0
+    max_vx_forward: 0.55       # 室内自主行走保守上限（高于实测 0.40 起步阈值，留足刹停余量）
+    max_vx_backward: 0.45      # 倒退无后视，保守限速
+    max_vy: 0.30
+    max_wz: 0.70               # 覆盖实测 0.50 起转阈值且避免猛甩
     min_vx: 0.40               # 实机实测：0.35 m/s 不起步，0.40 m/s 稳定迈步
     min_wz: 0.50               # 实机实测：0.3/0.4 rad/s 原地不转，0.50 rad/s 稳定起转
-    footprint_half_width: 0.35
-    footprint_half_length: 0.26
-    footprint_height: 1.73
-    footprint_source: "estimated"
+    footprint_half_width: 0.35 # 实测总宽 0.65m + 5cm 摆臂安全裕度 = 0.70m -> 半宽 0.35m（含裕度）
+    footprint_half_length: 0.15 # 实测厚度 0.25m + 5cm 裕度 = 0.30m -> 半长 0.15m（含裕度）
+    footprint_height: 1.74     # 实测站立身高约 1.74m
+    footprint_source: "measured"
   safe_motion_mode:
     enabled: true
   dance:
@@ -167,16 +167,16 @@ plugins:
     source: "slam"           # raw | slam —— slam 为重力对齐的 odom 标准坐标系源
     calib_path: "/home/ubuntu/odin-depth-ws/calib.yaml"
     body_mount:
-      x: 0.10
-      y: 0.0
-      z: 1.35
-      pitch_deg: 15.0
-      roll_deg: 0.0
+      x: 0.10                  # 现场核对镜头相对机身基准中心前偏约 10 cm
+      y: 0.0                   # 现场核对镜头居中
+      z: 1.62                  # 站立真机卷尺实测：眼睛/Odin2 镜头中心离地 162 cm
+      pitch_deg: 12.7          # 站立真机 camera0 3D 地面拟合（7861 内点, RMS 10.7mm）= 12.74°
+      roll_deg: 1.3            # 站立真机 camera0 3D 地面拟合 = 1.34°
       yaw_deg: 0.0
       parent_frame: "base_link"
       origin: "ground_projected"
-      source: "estimated"
-      accuracy_validated: false
+      source: "measured_and_floor_fit"
+      accuracy_validated: false # 待真机已知距离障碍物交叉验证后再置 true
   gait:
     enabled: true
     # Native SDK releases use either rl_basic or walk for basic locomotion.

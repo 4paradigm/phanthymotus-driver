@@ -666,6 +666,45 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertGreater(metadata["trajectory_points"], 1)
         self.assertAlmostEqual(math.pi / 2.0, metadata["robot"]["yaw"])
 
+    def test_odometer_motus_odom_preserves_receipt_stamp_on_republish(self):
+        from common.odom import is_fresh
+
+        plugin = self.device.OdometerPlugin(CONFIG, "robot", self.ros)
+        plugin._on_odometry(odometry_message(x=0.1, linear=(0.2, 0.0, 0.0), stamp=10.0))
+        plugin._publish()
+        first = json.loads(plugin._motus_odom_publisher.messages[-1].data)
+
+        time.sleep(0.32)
+        plugin._publish()
+        second = json.loads(plugin._motus_odom_publisher.messages[-1].data)
+
+        self.assertEqual(first["stamp_ms"], second["stamp_ms"])
+        self.assertEqual(second["vendor"]["stamp_source"], "received")
+        now_ms = int(time.time() * 1000)
+        self.assertFalse(is_fresh(second, now_ms=now_ms, max_age_ms=250))
+
+    def test_odometer_motus_odom_rejects_position_jump_and_keeps_pose_continuous(self):
+        plugin = self.device.OdometerPlugin(CONFIG, "robot", self.ros)
+        plugin._on_odometry(odometry_message(x=0.0, linear=(0.1, 0.0, 0.0), stamp=1.0))
+        plugin._publish()
+        self.assertEqual(1, len(plugin._motus_odom_publisher.messages))
+        first = json.loads(plugin._motus_odom_publisher.messages[-1].data)
+        self.assertAlmostEqual(0.0, first["pose"][0], places=5)
+
+        # Impossible 20 m jump must be rejected from motus.odom/1 (never sent to Navi).
+        plugin._on_odometry(odometry_message(x=20.0, linear=(0.1, 0.0, 0.0), stamp=1.1))
+        self.assertTrue(plugin.dispatch("status", {})["jump_rejected"])
+        plugin._publish()
+        self.assertEqual(1, len(plugin._motus_odom_publisher.messages))
+
+        # Subsequent motion from the reset baseline continues smoothly without teleporting.
+        plugin._on_odometry(odometry_message(x=20.05, linear=(0.1, 0.0, 0.0), stamp=1.2))
+        plugin._publish()
+        self.assertEqual(2, len(plugin._motus_odom_publisher.messages))
+        resumed = json.loads(plugin._motus_odom_publisher.messages[-1].data)
+        self.assertAlmostEqual(0.05, resumed["pose"][0], places=5)
+        self.assertEqual(1, resumed["vendor"]["pose_reset_count"])
+
     def test_motion_events_is_one_shot_status_actuator_without_topic_stream(self):
         plugin = self.device.MotionEventsPlugin(CONFIG, "robot", self.ros)
         tool = plugin.get_tool()

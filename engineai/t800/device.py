@@ -1681,18 +1681,26 @@ class OdometerPlugin:
         self._visual_origin: tuple[float, float] | None = None
         self._visual_pose: tuple[float, float, float] | None = None
         self._trajectory = deque(maxlen=self._trajectory_capacity)
+        self._motus_max_delay_ms = max(150.0, 1000.0 / self._publish_rate_hz + 50.0)
+        self._motus_latest: dict | None = None
+        self._motus_latest_rejected = False
+        self._motus_pose_offset = (0.0, 0.0, 0.0)
+        self._motus_last_pose: tuple[float, float, float] | None = None
+        self._motus_pose_reset_count = 0
 
     _MOTUS_ODOM_AXES = ("vx", "vy", "vz", "wx", "wy", "wz")
 
     def _odom_interface(self) -> dict:
         from common.odom import build_interface
 
-        max_delay_ms = max(150.0, 1000.0 / self._publish_rate_hz + 50.0)
         iface = build_interface(
             provides=self._MOTUS_ODOM_AXES,
             rate_hz=self._publish_rate_hz,
             pose_drift="bounded",
-            timing={"stamp_source": "received", "max_measurement_delay_ms": max_delay_ms},
+            timing={
+                "stamp_source": "received",
+                "max_measurement_delay_ms": self._motus_max_delay_ms,
+            },
         )
         iface["topic"] = self._motus_odom_topic
         return iface
@@ -1787,6 +1795,7 @@ class OdometerPlugin:
 
     def _on_odometry(self, msg) -> None:
         received_at = time.monotonic()
+        received_wall_ms = _now_ms()
         try:
             pose = msg.pose.pose
             twist = msg.twist.twist
@@ -1835,6 +1844,11 @@ class OdometerPlugin:
         child_frame_id = str(getattr(msg, "child_frame_id", ""))
         source_stamp = _ros_stamp_seconds(header)
         source_timestamp_ms = None if source_stamp is None else int(source_stamp * 1000.0)
+        from common.odom import resolve_stamp_ms
+        motus_stamp_ms, motus_stamp_provenance = resolve_stamp_ms(
+            vendor_ms=source_timestamp_ms,
+            received_ms=received_wall_ms,
+        )
 
         with self._lock:
             self._received_count += 1
@@ -1920,6 +1934,50 @@ class OdometerPlugin:
                 "jump_rejected": jump_rejected,
                 "baseline_reset": baseline_reset,
             }
+            if jump_rejected:
+                # Reject anomalous jump from motus.odom/1 and anchor continuous
+                # pose offset so subsequent samples never teleport Navi.
+                self._motus_latest_rejected = True
+                if self._motus_last_pose is not None:
+                    self._motus_pose_offset = (
+                        position[0] - self._motus_last_pose[0],
+                        position[1] - self._motus_last_pose[1],
+                        position[2] - self._motus_last_pose[2],
+                    )
+                    self._motus_pose_reset_count += 1
+            else:
+                if (
+                    baseline is not None
+                    and frame_id != baseline["frame_id"]
+                    and self._motus_last_pose is not None
+                ):
+                    self._motus_pose_offset = (
+                        position[0] - self._motus_last_pose[0],
+                        position[1] - self._motus_last_pose[1],
+                        position[2] - self._motus_last_pose[2],
+                    )
+                    self._motus_pose_reset_count += 1
+                cont_pos = (
+                    position[0] - self._motus_pose_offset[0],
+                    position[1] - self._motus_pose_offset[1],
+                    position[2] - self._motus_pose_offset[2],
+                )
+                self._motus_last_pose = cont_pos
+                self._motus_latest_rejected = False
+                self._motus_latest = {
+                    "stamp_ms": motus_stamp_ms,
+                    "stamp_provenance": dict(motus_stamp_provenance),
+                    "twist": [
+                        linear[0], linear[1], linear[2],
+                        angular[0], angular[1], angular[2],
+                    ],
+                    "pose": [
+                        cont_pos[0], cont_pos[1], cont_pos[2],
+                        quaternion[0], quaternion[1], quaternion[2], quaternion[3],
+                    ],
+                    "stationary": bool(self._stationary),
+                    "pose_reset_count": self._motus_pose_reset_count,
+                }
             self._updated = received_at
             self._valid_count += 1
 
@@ -1991,33 +2049,27 @@ class OdometerPlugin:
     def _publish_motus_odom(self, snapshot: dict) -> None:
         if snapshot.get("state") != "running" or snapshot.get("stale", True):
             return
-        lin = snapshot.get("linear_velocity_m_s")
-        ang = snapshot.get("angular_velocity_rad_s")
-        if not isinstance(lin, dict) or not isinstance(ang, dict):
-            return
+        with self._lock:
+            if self._motus_latest_rejected or self._motus_latest is None:
+                return
+            latest = dict(self._motus_latest)
         from common.odom import build_sample
 
-        twist = [
-            float(lin["x"]), float(lin["y"]), float(lin["z"]),
-            float(ang["x"]), float(ang["y"]), float(ang["z"]),
-        ]
-        pos = snapshot.get("position_m")
-        ori = snapshot.get("orientation")
-        pose = None
-        if isinstance(pos, dict) and isinstance(ori, dict) and len(ori.get("quaternion_xyzw") or ()) == 4:
-            q = ori["quaternion_xyzw"]
-            pose = [
-                float(pos["x"]), float(pos["y"]), float(pos["z"]),
-                float(q[0]), float(q[1]), float(q[2]), float(q[3]),
-            ]
+        # Reuse the receipt/resolved observation timestamp captured in
+        # _on_odometry(): a republish timer tick must never make an old sample
+        # appear fresh to Navi.
+        vendor = {
+            "source": "engineai_t800/odin2_odometry",
+            "stationary": bool(latest["stationary"]),
+            **latest["stamp_provenance"],
+        }
+        if latest["pose_reset_count"]:
+            vendor["pose_reset_count"] = int(latest["pose_reset_count"])
         sample = build_sample(
-            stamp_ms=int(time.time() * 1000),
-            twist=twist,
-            pose=pose,
-            vendor={
-                "source": "engineai_t800/odin2_odometry",
-                "stationary": bool(snapshot.get("stationary", False)),
-            },
+            stamp_ms=latest["stamp_ms"],
+            twist=latest["twist"],
+            pose=latest["pose"],
+            vendor=vendor,
         )
         self._motus_odom_publisher.publish(_json_message(sample))
 

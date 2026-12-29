@@ -36,20 +36,25 @@ MOUNT_SCHEMA = "motus.camera_mount/1"
 MOUNT_EPOCH = "1"
 MOUNT_VERSION = "1"
 
-# Conservative initial static mount for T800's chest/head Odin2 LiDAR-camera in
-# ground-projected base_link (+X forward, +Y left, +Z up; positive pitch tilts
-# the optical axis downward). Keep `accuracy_validated: False` until verified on
-# the physical robot and override in config.yaml (`plugins.vision.body_mount`).
+# Static mount for T800's Odin2 LiDAR-camera in ground-projected base_link
+# (+X forward, +Y left, +Z up; positive pitch tilts the optical axis downward).
+# Measured on standing T800 (2026-12-29):
+#   - x = 0.10 m, y = 0.0 m: operator-checked lens offset from body centerline
+#   - z = 1.62 m: tape-measured eye/Odin2 lens center height above floor
+#   - pitch = 12.7 deg, roll = 1.3 deg: RANSAC floor-plane fit in camera0
+#     optical frame (7,861 floor inliers, RMS 10.7 mm, flat within +-1 cm
+#     across 0.8..5.5 m). Keep accuracy_validated=False until cross-validated
+#     against known-distance obstacles in live Navi view.
 DEFAULT_BODY_MOUNT = {
     "x": 0.10,
     "y": 0.0,
-    "z": 1.35,
-    "pitch_deg": 15.0,
-    "roll_deg": 0.0,
+    "z": 1.62,
+    "pitch_deg": 12.7,
+    "roll_deg": 1.3,
     "yaw_deg": 0.0,
     "parent_frame": "base_link",
     "origin": "ground_projected",
-    "source": "estimated",
+    "source": "measured_and_floor_fit",
     "accuracy_validated": False,
 }
 

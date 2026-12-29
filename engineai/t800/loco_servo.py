@@ -40,22 +40,24 @@ WATCHDOG_MS = 300
 MAX_OBS_AGE_MS = 500
 DEFAULT_CMD_DURATION_S = 0.5
 DEFAULT_PUBLISH_RATE_HZ = 100.0
-# T800's /motion/motion_state publishes at low cadence (~0.5-1 Hz); allow 5.0 s
-# before treating it as stale so transient heartbeat gaps do not stutter motion.
-MOTION_STATE_MAX_AGE_S = 5.0
+# Default matches config.yaml ros.source_timeout_sec (1.0 s); do not relax
+# without measuring /motion/motion_state cadence and drop behavior on robot.
+MOTION_STATE_MAX_AGE_S = 1.0
 
-# Conservative initial T800 footprint estimate (full-size ~1.73m humanoid with
-# arm-swing clearance). Override in config.yaml once measured on the target unit.
+# Measured on physical standing T800 (2026-12-29) with 5 cm clearance margin:
+#   - width: 0.65 m measured + 0.05 m arm-swing margin = 0.70 m -> half_width = 0.35 m
+#   - depth: 0.25 m measured + 0.05 m clearance margin = 0.30 m -> half_length = 0.15 m
+#   - height: 1.74 m measured standing height
 FOOTPRINT_HALF_WIDTH_M = 0.35
-FOOTPRINT_HALF_LENGTH_M = 0.26
-FOOTPRINT_HEIGHT_M = 1.73
+FOOTPRINT_HALF_LENGTH_M = 0.15
+FOOTPRINT_HEIGHT_M = 1.74
 
-# Conservative autonomous navigation velocity bounds (always capped by config.yaml
-# control.max_vx / max_vy / max_vyaw).
-DEFAULT_MAX_VX_FORWARD = 0.8
-DEFAULT_MAX_VX_BACKWARD = 0.6
-DEFAULT_MAX_VY = 0.4
-DEFAULT_MAX_WZ = 1.0
+# Conservative autonomous navigation velocity bounds for indoor humanoid walking
+# (always capped by config.yaml control.max_vx / max_vy / max_vyaw).
+DEFAULT_MAX_VX_FORWARD = 0.55
+DEFAULT_MAX_VX_BACKWARD = 0.45
+DEFAULT_MAX_VY = 0.30
+DEFAULT_MAX_WZ = 0.70
 
 # SI acceleration limits (m/s^2 and rad/s^2); divided by expected_hz in
 # build_descriptor() to obtain per-step deltas (floored at standstill deadband).
@@ -66,10 +68,13 @@ PINNED_ACCEL = 1e-6
 
 # Measured on T800 rl_basic: vx=0.35 m/s does not step; vx=0.40 m/s walks reliably.
 # wz=0.3/0.4 rad/s produces no standstill turn; wz=0.50 rad/s turns reliably.
+# Keep walking yaw floor gentle (0.15 rad/s) so forward walking never weaves
+# violently left/right; when rotate_only=True, _interface() lifts the moving
+# yaw floor to min_wz (0.50 rad/s) because the robot is turning in place.
 DEFAULT_MIN_VX = 0.40
 DEFAULT_MIN_VY = 0.30
 DEFAULT_MIN_WZ = 0.50
-DEFAULT_MIN_VX_MOVING = 0.20
+DEFAULT_MIN_VX_MOVING = 0.25
 DEFAULT_MIN_VY_MOVING = 0.15
 DEFAULT_MIN_WZ_MOVING = 0.15
 
@@ -98,7 +103,7 @@ def build_descriptor(
     footprint_half_width: float = FOOTPRINT_HALF_WIDTH_M,
     footprint_half_length: float = FOOTPRINT_HALF_LENGTH_M,
     footprint_height: float = FOOTPRINT_HEIGHT_M,
-    footprint_source: str = "estimated",
+    footprint_source: str = "measured",
 ) -> dict:
     """Authoritative motus.control/1 descriptor for EngineAI T800 base twist."""
     if not math.isfinite(expected_hz) or expected_hz <= 0.0:
@@ -227,7 +232,10 @@ class T800LocoServoPlugin:
             raise ValueError("loco_servo.publish_rate_hz must be in [10, 200]")
 
         self._motion_max_age_s = float(
-            cfg.get("motion_state_max_age_s", MOTION_STATE_MAX_AGE_S)
+            cfg.get(
+                "motion_state_max_age_s",
+                self._root_config.get("ros", {}).get("source_timeout_sec", MOTION_STATE_MAX_AGE_S),
+            )
         )
         if not math.isfinite(self._motion_max_age_s) or self._motion_max_age_s <= 0.0:
             raise ValueError("loco_servo.motion_state_max_age_s must be positive")
@@ -271,8 +279,13 @@ class T800LocoServoPlugin:
 
         self._lock = threading.RLock()
         self._session_lock = threading.RLock()
+        self._submit_lock = threading.RLock()
         self._pub_lock = threading.Lock()
         self._epoch = 0
+        self._lifecycle_token = 0
+        self._session_id = 0
+        self._submit_epoch: int | None = None
+        self._holding_count = 0
 
         self._interrupt_group = None
         self._robot_node = None
@@ -335,12 +348,13 @@ class T800LocoServoPlugin:
             return (
                 (self._running and not self._paused and not self._dry_run)
                 or self._active_motion
+                or self._holding_count > 0
                 or self._release_failed
             )
 
     def motion_active(self) -> bool:
         with self._lock:
-            return self._active_motion or self._release_failed
+            return self._active_motion or self._holding_count > 0 or self._release_failed
 
     def start(self) -> None:
         """Prepare robot-side BodyVelCmd publisher; never subscribe or move on boot."""
@@ -368,13 +382,15 @@ class T800LocoServoPlugin:
         with self._lock:
             was_running = self._running
             was_live = self._active_motion or self._release_failed or not self._dry_run
-            if not was_running and not self._active_motion and not self._release_failed:
+            if not was_running and not self._active_motion and not self._release_failed and self._holding_count == 0:
                 return {"state": "idle", "was_active": False}
             self._paused = True
             self._epoch += 1
+            if was_live:
+                self._holding_count += 1
         # In dry_run mode (with no active live motion or pending failed release),
         # never emit a zero BodyVelCmd onto the robot domain.
-        self._hold(force_live=was_live)
+        self._hold(force_live=was_live, _pre_reserved=was_live)
         self._rebase_zero()
         with self._lock:
             if self._release_failed:
@@ -389,6 +405,8 @@ class T800LocoServoPlugin:
         """Bundle shutdown: stop session, publish zero, join repeat loop, teardown ROS nodes."""
         with self._lock:
             self._shutdown = True
+            self._lifecycle_token += 1
+            self._session_id += 1
         self._stop()
         self._stop_repeat_thread()
         with self._pub_lock:
@@ -560,6 +578,12 @@ class T800LocoServoPlugin:
                     need_stop_force_live = True
                 if self._dry_run and not changed["dry_run"]:
                     enabled_live = True
+                    # Invalidate any in-flight command received during dry_run
+                    # and clear cached twist so live mode only executes fresh commands.
+                    self._epoch += 1
+                    self._live_twist = None
+                    self._live_deadline = 0.0
+                    self._last_twist = _ZERO_TWIST
                 self._dry_run = changed["dry_run"]
             if "rotate_only" in changed:
                 if not self._rotate_only and changed["rotate_only"] and owns_chassis:
@@ -569,16 +593,19 @@ class T800LocoServoPlugin:
                 if not self._require_standing and changed["require_standing"] and owns_chassis:
                     need_brake = True
                 self._require_standing = changed["require_standing"]
+            if need_stop_force_live or need_brake:
+                self._holding_count += 1
         if enabled_live:
+            self._rebase_zero()
             print("[loco_servo] live control enabled (dry_run=False)", flush=True)
         if need_stop_force_live:
             # Switching live -> dry_run while owning the chassis must actively brake first.
-            self._hold(force_live=True)
+            self._hold(force_live=True, _pre_reserved=True)
             self._rebase_zero()
         elif need_brake:
             # Tightening rotate_only or require_standing while owning the chassis must
             # immediately clear any cached velocity in the 100Hz repeat loop and reset ControlSink.
-            self._hold()
+            self._hold(force_live=True, _pre_reserved=True)
             self._rebase_zero()
         if need_stop_force_live or need_brake:
             with self._lock:
@@ -694,41 +721,64 @@ class T800LocoServoPlugin:
                     "release_failed": True,
                 }
 
-        self._apply_toggles(changed, check_arbitration=False)
+        applied = self._apply_toggles(changed, check_arbitration=False)
+        if isinstance(applied, dict) and "error" in applied:
+            return {
+                "state": "error",
+                "code": applied.get("code", "RELEASE_FAILED"),
+                "error": applied["error"],
+                "release_failed": bool(applied.get("release_failed", False)),
+            }
 
         with self._lock:
             if self._shutdown:
                 return {"state": "error", "message": "驱动正在关闭"}
+            if self._running and topic == self._input_topic:
+                if self._paused:
+                    self._paused = False
+                return self._start_reply()
+            self._lifecycle_token += 1
+            token = self._lifecycle_token
+            self._session_id += 1
+            session_id = self._session_id
             if self._running:
-                if topic == self._input_topic:
-                    if self._paused:
-                        self._paused = False
-                    return self._start_reply()
                 old_node, old_ticker = self._sub_node, self._ticker
+                rewire_owning = (
+                    (not self._paused and not self._dry_run)
+                    or self._active_motion
+                    or self._release_failed
+                )
                 self._sub_node = self._ticker = self._sink = None
                 self._running = self._paused = False
                 self._epoch += 1
+                if rewire_owning:
+                    self._holding_count += 1
             else:
                 old_node = old_ticker = None
+                rewire_owning = False
 
         if old_node is not None:
-            self._hold()
+            if rewire_owning:
+                self._hold(force_live=True, _pre_reserved=True)
             self._close_node(old_node, old_ticker)
-            with self._lock:
-                if self._release_failed:
-                    return {
-                        "state": "error",
-                        "error": f"zero velocity release failed while switching input_topic: {self._release_error}",
-                        "release_failed": True,
-                    }
-
-        self._ensure_repeat_thread()
 
         with self._lock:
-            self._epoch += 1
-            self._input_topic = topic
-            self._paused = False
-            self._watchdog_held = False
+            if self._shutdown or self._lifecycle_token != token:
+                return {"state": "idle", "message": "启动已被 stop 取消"}
+            if self._release_failed:
+                return {
+                    "state": "error",
+                    "error": f"zero velocity release failed while switching input_topic: {self._release_error}",
+                    "release_failed": True,
+                }
+            if not self._dry_run:
+                blockers = self._blocking_outputs()
+                if blockers:
+                    return {
+                        "state": "error",
+                        "error": "motion output is active or still settling",
+                        "blocking_outputs": blockers,
+                    }
             sink_kwargs: dict = {
                 "apply": self._apply,
                 "on_watchdog": self._on_watchdog,
@@ -739,15 +789,34 @@ class T800LocoServoPlugin:
                 clock_ms = lambda: int(self._custom_clock() * 1000)
                 sink_kwargs["clock"] = clock_ms
                 sink_kwargs["wall_clock"] = clock_ms
-            self._sink = ControlSink(self._descriptor, **sink_kwargs)
-            try:
-                self._open(topic)
-            except Exception as exc:
-                self._sink = None
-                self._input_topic = ""
-                return {"state": "error", "message": f"订阅 {topic} 失败：{exc}"}
-            self._running = True
-            return self._start_reply()
+            sink = ControlSink(self._descriptor, **sink_kwargs)
+
+        try:
+            opened = self._open(topic, session_id)
+            if isinstance(opened, tuple) and len(opened) == 2:
+                node, ticker = opened
+            else:
+                node, ticker = opened, None
+        except Exception as exc:
+            return {"state": "error", "message": f"订阅 {topic} 失败：{exc}"}
+
+        with self._lock:
+            cancelled = self._shutdown or self._lifecycle_token != token
+            if not cancelled:
+                self._epoch += 1
+                self._input_topic = topic
+                self._paused = False
+                self._watchdog_held = False
+                self._sink = sink
+                self._sub_node = node
+                self._ticker = ticker
+                self._running = True
+                self._ensure_repeat_thread()
+                reply = self._start_reply()
+        if cancelled:
+            self._close_node(node, ticker)
+            return {"state": "idle", "message": "启动已被 stop 取消"}
+        return reply
 
     def _start_reply(self) -> dict:
         summary = self._status_summary()
@@ -779,18 +848,35 @@ class T800LocoServoPlugin:
                         "release_failed": True,
                     }
         resumed = False
+        need_hold = False
+        hold_live = False
         with self._lock:
             if self._shutdown and not halted:
                 return {"state": "error", "message": "驱动正在关闭"}
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
-            if not halted and self._paused:
-                resumed = True
-            self._paused = bool(halted)
             if halted:
+                # Idempotent pause: if already paused with no active motion or failed
+                # release, never emit another zero velocity that could disturb another card.
+                was_owning = (
+                    (not self._paused and not self._dry_run)
+                    or self._active_motion
+                    or self._release_failed
+                )
+                if self._paused and not was_owning:
+                    return self._status_summary()
+                self._paused = True
                 self._epoch += 1
-        if halted:
-            self._hold()
+                need_hold = True
+                hold_live = was_owning
+                if hold_live:
+                    self._holding_count += 1
+            else:
+                if self._paused:
+                    resumed = True
+                self._paused = False
+        if need_hold:
+            self._hold(force_live=hold_live, _pre_reserved=hold_live)
             self._rebase_zero()
         elif resumed:
             print("[loco_servo] resumed: fresh valid commands may move the chassis", flush=True)
@@ -798,34 +884,37 @@ class T800LocoServoPlugin:
 
     def _stop(self) -> dict:
         with self._lock:
-            if not self._running:
-                if self._release_failed:
-                    # Retry zero release on explicit stop.
-                    pass
-                else:
-                    return {"state": "idle"}
+            # Always advance lifecycle/session tokens even if not yet running so
+            # any concurrent start() blocked in rewire teardown or _open() is cancelled.
+            self._lifecycle_token += 1
+            self._session_id += 1
             was_running = self._running
             was_owning = (
                 (self._running and not self._paused and not self._dry_run)
                 or self._active_motion
+                or self._holding_count > 0
                 or self._release_failed
             )
-            retry_release = self._release_failed
+            if not was_running and not was_owning:
+                return {"state": "idle"}
             self._running = False
             self._paused = False
             self._watchdog_held = False
             self._epoch += 1
             self._live_twist = None
             self._live_deadline = 0.0
-            self._active_motion = False
             self._sink = None
+            if was_owning:
+                self._holding_count += 1
+            else:
+                self._active_motion = False
             node, ticker = self._sub_node, self._ticker
             self._sub_node = self._ticker = None
         try:
             # Only publish zero velocity if this card still owned the chassis
             # or is retrying a previously failed zero-velocity release.
             if was_owning:
-                self._hold(force_live=retry_release or was_owning)
+                self._hold(force_live=True, _pre_reserved=True)
         finally:
             if was_running:
                 self._close_node(node, ticker)
@@ -844,6 +933,13 @@ class T800LocoServoPlugin:
             out["dry_run"] = True
         if self._rotate_only:
             out["rotate_only"] = True
+            # In rotate_only mode the robot never translates, so Navi must use
+            # the standstill yaw deadband (min_wz) instead of the walking floor.
+            limits = dict(out["limits"])
+            moving = list(limits["min_magnitude_moving"])
+            moving[5] = float(self._min_wz)
+            limits["min_magnitude_moving"] = moving
+            out["limits"] = limits
         return out
 
     def _info(self) -> dict:
@@ -858,9 +954,9 @@ class T800LocoServoPlugin:
 
     # ── ROS2 subscription (core domain) & watchdog ───────────────────────────
 
-    def _open(self, topic: str) -> None:
+    def _open(self, topic: str, session_id: int | None = None):
         if self._ros2 is None:
-            return
+            return None, None
         from rclpy.node import Node
         from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
@@ -871,11 +967,18 @@ class T800LocoServoPlugin:
             history=HistoryPolicy.KEEP_LAST,
             reliability=ReliabilityPolicy.BEST_EFFORT,
         )
-        node.create_subscription(String, topic, self._on_message, qos)
-        ticker = node.create_timer(WATCHDOG_MS / 2000.0, self._tick)
+        node.create_subscription(
+            String,
+            topic,
+            lambda msg, sid=session_id: self._on_message(msg, session_id=sid),
+            qos,
+        )
+        ticker = node.create_timer(
+            WATCHDOG_MS / 2000.0,
+            lambda sid=session_id: self._tick(session_id=sid),
+        )
         self._ros2.executor_core.add_node(node)
-        self._sub_node = node
-        self._ticker = ticker
+        return node, ticker
 
     def _close_node(self, node, ticker) -> None:
         if node is None:
@@ -895,7 +998,11 @@ class T800LocoServoPlugin:
         except Exception:
             pass
 
-    def _on_message(self, message) -> None:
+    def _on_message(self, message, *, session_id: int | None = None) -> None:
+        if session_id is not None:
+            with self._lock:
+                if self._session_id != session_id:
+                    return
         raw_data = message.data if hasattr(message, "data") else message
         if isinstance(raw_data, dict):
             command = raw_data
@@ -904,19 +1011,32 @@ class T800LocoServoPlugin:
                 command = json.loads(raw_data)
             except (ValueError, TypeError):
                 return
-        self.handle_command(command)
+        self.handle_command(command, session_id=session_id)
 
-    def handle_command(self, command: dict) -> None:
+    def handle_command(self, command: dict, *, session_id: int | None = None) -> None:
         """Process one decoded `motus.control/1` command dict (also used in offline tests)."""
         with self._lock:
             sink = self._sink
             dry_run = self._dry_run
-            if self._shutdown or not self._running or self._paused or sink is None:
+            epoch = self._epoch
+            if (
+                self._shutdown
+                or not self._running
+                or self._paused
+                or sink is None
+                or (session_id is not None and self._session_id != session_id)
+            ):
                 return
         if not dry_run:
             problem = self._posture_problem()
             if problem:
                 with self._lock:
+                    if (
+                        self._epoch != epoch
+                        or self._sink is not sink
+                        or (session_id is not None and self._session_id != session_id)
+                    ):
+                        return
                     self._refused += 1
                     self._last_command = {
                         "verdict": "REFUSED",
@@ -924,54 +1044,82 @@ class T800LocoServoPlugin:
                         "at": time.time(),
                     }
                     need_brake = self._active_motion
-                    self._active_motion = False
+                    if need_brake:
+                        self._holding_count += 1
                 if need_brake:
-                    self._hold()
+                    self._hold(force_live=True, _pre_reserved=True)
                 self._rebase_zero()
                 return
-        with self._lock:
-            self._apply_rejected_posture = False
-        outcome = sink.submit(command)
-        need_rebase = False
-        with self._lock:
-            if self._apply_rejected_posture:
+        with self._submit_lock:
+            with self._lock:
+                if (
+                    self._shutdown
+                    or not self._running
+                    or self._paused
+                    or self._epoch != epoch
+                    or self._sink is not sink
+                    or (session_id is not None and self._session_id != session_id)
+                ):
+                    return
                 self._apply_rejected_posture = False
-                need_rebase = True
-                self._last_command = {
-                    "verdict": "REFUSED",
-                    "reason": self._posture_reason or "posture rejected",
-                    "at": time.time(),
-                }
-            else:
-                self._last_command = {
-                    "verdict": str(getattr(outcome.verdict, "name", outcome.verdict)),
-                    "reason": outcome.reason,
-                    "at": time.time(),
-                }
-                if not outcome.applied:
-                    self._refused += 1
-        if need_rebase:
-            self._rebase_zero()
+                self._submit_epoch = epoch
+            try:
+                outcome = sink.submit(command)
+            finally:
+                with self._lock:
+                    self._submit_epoch = None
+            need_rebase = False
+            with self._lock:
+                if (
+                    (self._epoch != epoch and not self._apply_rejected_posture)
+                    or (session_id is not None and self._session_id != session_id)
+                ):
+                    return
+                if self._apply_rejected_posture:
+                    self._apply_rejected_posture = False
+                    need_rebase = True
+                    self._last_command = {
+                        "verdict": "REFUSED",
+                        "reason": self._posture_reason or "posture rejected",
+                        "at": time.time(),
+                    }
+                else:
+                    self._last_command = {
+                        "verdict": str(getattr(outcome.verdict, "name", outcome.verdict)),
+                        "reason": outcome.reason,
+                        "at": time.time(),
+                    }
+                    if not outcome.applied:
+                        self._refused += 1
+            if need_rebase:
+                self._rebase_zero()
 
-    def _tick(self) -> None:
+    def _tick(self, *, session_id: int | None = None) -> None:
         with self._lock:
-            sink = self._sink if (self._running and not self._paused) else None
+            if session_id is not None and self._session_id != session_id:
+                return
             active_live = self._active_motion and not self._dry_run
         if active_live and self._posture_problem():
             self._hold()
             self._rebase_zero()
             return
-        if sink is not None:
-            sink.tick()
+        with self._submit_lock:
+            with self._lock:
+                if session_id is not None and self._session_id != session_id:
+                    return
+                sink = self._sink if (self._running and not self._paused) else None
+            if sink is not None:
+                sink.tick()
 
     def _rebase_zero(self) -> None:
-        with self._lock:
-            sink = self._sink
-        if sink is not None:
-            try:
-                sink.rebase((0.0,) * 6)
-            except Exception:
-                pass
+        with self._submit_lock:
+            with self._lock:
+                sink = self._sink
+            if sink is not None:
+                try:
+                    sink.rebase((0.0,) * 6)
+                except Exception:
+                    pass
 
     def _on_watchdog(self) -> None:
         with self._lock:
@@ -995,13 +1143,14 @@ class T800LocoServoPlugin:
             snap = self._motion_reader() or {}
             motion = str(snap.get("motion") or "")
             age_sec = snap.get("age_sec")
+            stale = bool(snap.get("stale", False))
             age_ok = (
                 isinstance(age_sec, (int, float))
                 and not isinstance(age_sec, bool)
                 and math.isfinite(age_sec)
                 and 0.0 <= float(age_sec) <= self._motion_max_age_s
             )
-            if not motion or not age_ok:
+            if not motion or stale or not age_ok:
                 self._posture_reason = "motion_state 缺失或过期（等待 /motion/motion_state）"
             elif motion not in WALK_MOTION_STATES:
                 self._posture_reason = (
@@ -1111,9 +1260,15 @@ class T800LocoServoPlugin:
 
     def _apply(self, values, _gripper=None) -> None:
         with self._lock:
-            if self._shutdown or not self._running or self._paused or self._release_failed:
+            epoch = self._submit_epoch if self._submit_epoch is not None else self._epoch
+            if (
+                self._shutdown
+                or not self._running
+                or self._paused
+                or self._release_failed
+                or self._epoch != epoch
+            ):
                 return
-            epoch = self._epoch
             dry_run = self._dry_run
             rotate_only = self._rotate_only
             duration_s = self._cmd_duration_s
@@ -1152,6 +1307,7 @@ class T800LocoServoPlugin:
                     self._shutdown
                     or not self._running
                     or self._paused
+                    or self._release_failed
                     or self._epoch != epoch
                     or self._dry_run
                 ):
@@ -1185,36 +1341,46 @@ class T800LocoServoPlugin:
                 if streak == 1 or streak % 100 == 0:
                     print(f"[loco_servo] BodyVelCmd publish failed (n={streak}): {exc}", flush=True)
 
-    def _hold(self, *, force_live: bool = False) -> None:
+    def _hold(self, *, force_live: bool = False, _pre_reserved: bool = False) -> None:
         # Advance _epoch under _lock before waiting on _pub_lock so any
         # in-flight _apply() or repeat-loop publish is invalidated and cannot
-        # emit a non-zero command after zero brake.
+        # emit a non-zero command after zero brake. Keep chassis ownership
+        # reserved via _holding_count until the zero-velocity publish completes.
         with self._lock:
             self._epoch += 1
             self._live_twist = None
             self._live_deadline = 0.0
-            self._active_motion = False
             if self._dry_run and not force_live:
+                self._active_motion = False
                 self._holds += 1
                 self._last_twist = _ZERO_TWIST
+                if _pre_reserved:
+                    self._holding_count = max(0, self._holding_count - 1)
                 return
-        with self._pub_lock:
-            try:
-                self._publish_body_vel(0.0, 0.0, 0.0)
-                with self._lock:
-                    self._holds += 1
-                    self._published += 1
-                    self._last_twist = _ZERO_TWIST
-                    self._active_motion = False
-                    self._release_failed = False
-                    self._release_error = None
-                    self._stop_err_streak = 0
-            except Exception as exc:
-                with self._lock:
-                    self._publish_errors += 1
-                    self._stop_err_streak += 1
-                    self._release_failed = True
-                    self._release_error = str(exc)
-                    streak = self._stop_err_streak
-                if streak == 1 or streak % 100 == 0:
-                    print(f"[loco_servo] zero brake publish failed (n={streak}): {exc}", flush=True)
+            if not _pre_reserved:
+                self._holding_count += 1
+        try:
+            with self._pub_lock:
+                try:
+                    self._publish_body_vel(0.0, 0.0, 0.0)
+                    with self._lock:
+                        self._holds += 1
+                        self._published += 1
+                        self._last_twist = _ZERO_TWIST
+                        self._active_motion = False
+                        self._release_failed = False
+                        self._release_error = None
+                        self._stop_err_streak = 0
+                except Exception as exc:
+                    with self._lock:
+                        self._publish_errors += 1
+                        self._stop_err_streak += 1
+                        self._active_motion = False
+                        self._release_failed = True
+                        self._release_error = str(exc)
+                        streak = self._stop_err_streak
+                    if streak == 1 or streak % 100 == 0:
+                        print(f"[loco_servo] zero brake publish failed (n={streak}): {exc}", flush=True)
+        finally:
+            with self._lock:
+                self._holding_count = max(0, self._holding_count - 1)

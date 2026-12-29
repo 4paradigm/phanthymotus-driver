@@ -201,6 +201,14 @@ class TestT800LocoServoPlugin(unittest.TestCase):
         self.assertEqual(self.published[-1], (0.0, 0.0, 0.50))
         info = plugin.dispatch("info", {})
         self.assertEqual(info["suppressed_translations"], 1)
+        # In rotate_only mode, moving yaw floor lifts to standstill min_wz (0.50),
+        # while normal walking mode keeps a gentle 0.15 rad/s floor to avoid weaving.
+        self.assertAlmostEqual(info["control_interface"]["limits"]["min_magnitude_moving"][5], 0.50)
+        plugin.dispatch("config", {"rotate_only": False})
+        self.assertAlmostEqual(
+            plugin.dispatch("info", {})["control_interface"]["limits"]["min_magnitude_moving"][5],
+            0.15,
+        )
 
     def test_posture_gate_refuses_non_walk_and_brakes_mid_motion(self):
         plugin = self._make_plugin({"dry_run": False, "require_standing": True})
@@ -484,6 +492,257 @@ class TestT800LocoServoPlugin(unittest.TestCase):
         # _publish_live_once reads _live_twist inside _pub_lock and only emits 0.30.
         plugin._publish_live_once(epoch_before)
         self.assertEqual(self.published[-1], (0.30, 0.0, 0.0))
+
+    def test_stale_command_across_pause_resume_cannot_execute(self):
+        in_posture = threading.Event()
+        release_posture = threading.Event()
+        hook_active = {"enabled": False}
+
+        def gated_motion_reader():
+            if hook_active["enabled"]:
+                hook_active["enabled"] = False
+                in_posture.set()
+                release_posture.wait(timeout=2.0)
+            return dict(self.motion_state)
+
+        cfg = {
+            "control": {"velocity_rate_hz": 50.0, "max_vx": 2.0, "max_vy": 1.0, "max_vyaw": 2.0},
+            "topics": {"body_velocity": "/motion/body_vel_cmd"},
+            "plugins": {"loco_servo": {"dry_run": False}},
+        }
+        plugin = loco_servo.T800LocoServoPlugin(
+            cfg, "t800", None,
+            motion_reader=gated_motion_reader,
+            velocity_publisher=self._publish,
+            clock=self.clock,
+        )
+        self.addCleanup(plugin.stop)
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+
+        hook_active["enabled"] = True
+        cmd = make_cmd([0.40, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=desc)
+        t = threading.Thread(target=plugin.handle_command, args=(cmd,))
+        t.start()
+        self.assertTrue(in_posture.wait(timeout=2.0))
+
+        # Pause and resume while the old command is paused inside _posture_problem()
+        plugin.dispatch("pause", {})
+        plugin.dispatch("resume", {})
+        self.published.clear()
+        release_posture.set()
+        t.join(timeout=2.0)
+
+        # Stale pre-pause command must NOT publish 0.40 after resume!
+        self.assertEqual(self.published, [])
+
+    def test_output_reserved_stays_true_while_zero_brake_is_in_flight(self):
+        in_brake = threading.Event()
+        release_brake = threading.Event()
+
+        def blocking_pub(vx: float, vy: float, wz: float) -> None:
+            if vx == 0.0 and vy == 0.0 and wz == 0.0:
+                in_brake.set()
+                release_brake.wait(timeout=2.0)
+                if self.publish_error is not None:
+                    raise self.publish_error
+            self.published.append((vx, vy, wz))
+
+        cfg = {
+            "control": {"velocity_rate_hz": 50.0, "max_vx": 2.0, "max_vy": 1.0, "max_vyaw": 2.0},
+            "topics": {"body_velocity": "/motion/body_vel_cmd"},
+            "plugins": {"loco_servo": {"dry_run": False}},
+        }
+        plugin = loco_servo.T800LocoServoPlugin(
+            cfg, "t800", None,
+            motion_reader=lambda: dict(self.motion_state),
+            velocity_publisher=blocking_pub,
+            clock=self.clock,
+        )
+        self.addCleanup(plugin.stop)
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        plugin.handle_command(
+            make_cmd([0.40, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=started["control_interface"])
+        )
+
+        self.publish_error = RuntimeError("dds brake timeout")
+        t = threading.Thread(target=plugin.dispatch, args=("pause", {}))
+        t.start()
+        self.assertTrue(in_brake.wait(timeout=2.0))
+        # Mid-brake (before zero publish completes), chassis ownership MUST stay reserved!
+        self.assertTrue(plugin.output_reserved())
+        self.assertTrue(plugin.motion_active())
+        release_brake.set()
+        t.join(timeout=2.0)
+        # After brake fails, ownership MUST still stay reserved (fail-closed)
+        self.assertTrue(plugin.output_reserved())
+
+        # Retry stop with DDS recovered -> cleanly releases ownership
+        self.publish_error = None
+        release_brake.set()
+        stopped = plugin.dispatch("stop", {})
+        self.assertEqual(stopped["state"], "idle")
+        self.assertFalse(plugin.output_reserved())
+
+    def test_repeated_pause_is_idempotent_and_does_not_republish_zero(self):
+        plugin = self._make_plugin({"dry_run": False})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        plugin.handle_command(
+            make_cmd([0.40, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=started["control_interface"])
+        )
+        first = plugin.dispatch("pause", {})
+        self.assertEqual(first["state"], "paused")
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
+
+        self.published.clear()
+        second = plugin.dispatch("pause", {})
+        self.assertEqual(second["state"], "paused")
+        self.assertEqual(self.published, [])
+
+    def test_same_topic_start_propagates_brake_failure_from_toggle(self):
+        plugin = self._make_plugin({"dry_run": False})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        plugin.handle_command(
+            make_cmd([0.40, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=started["control_interface"])
+        )
+        self.publish_error = RuntimeError("dds down on toggle brake")
+        res = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd", "rotate_only": True})
+        self.assertEqual(res["state"], "error")
+        self.assertTrue(res["release_failed"])
+
+    def test_stop_cancels_start_blocked_during_topic_switch_teardown(self):
+        plugin = self._make_plugin({"dry_run": False})
+        plugin.dispatch("start", {"input_topic": "/actucore/navi/a"})
+        # Simulate an active ROS node so topic switch enters _close_node().
+        plugin._sub_node = object()
+
+        closing = threading.Event()
+        release = threading.Event()
+
+        def blocking_close(node, ticker):
+            closing.set()
+            assert release.wait(timeout=2.0)
+
+        plugin._close_node = blocking_close
+        results: list[dict] = []
+        worker = threading.Thread(
+            target=lambda: results.append(
+                plugin.dispatch("start", {"input_topic": "/actucore/navi/b"})
+            )
+        )
+        worker.start()
+        self.assertTrue(closing.wait(timeout=2.0))
+
+        stop_res = plugin.dispatch("stop", {})
+        self.assertEqual(stop_res["state"], "idle")
+
+        release.set()
+        worker.join(timeout=2.0)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(results[0]["state"], "idle")
+        self.assertFalse(plugin._running)
+        self.assertIsNone(plugin._sink)
+
+    def test_stop_cancels_start_blocked_while_opening(self):
+        plugin = self._make_plugin({"dry_run": False})
+        opened = threading.Event()
+        release = threading.Event()
+        closed_nodes: list = []
+
+        class FakeNode:
+            pass
+
+        fake_node = FakeNode()
+
+        def blocking_open(topic, session_id=None):
+            opened.set()
+            assert release.wait(timeout=2.0)
+            return fake_node, None
+
+        plugin._open = blocking_open
+        plugin._close_node = lambda node, ticker: closed_nodes.append(node)
+
+        results: list[dict] = []
+        worker = threading.Thread(
+            target=lambda: results.append(
+                plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+            )
+        )
+        worker.start()
+        self.assertTrue(opened.wait(timeout=2.0))
+
+        stop_res = plugin.dispatch("stop", {})
+        self.assertEqual(stop_res["state"], "idle")
+
+        release.set()
+        worker.join(timeout=2.0)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(results[0]["state"], "idle")
+        self.assertFalse(plugin._running)
+        self.assertEqual(closed_nodes, [fake_node])
+
+    def test_dry_run_in_flight_command_cannot_execute_after_enabling_live(self):
+        plugin = self._make_plugin({"dry_run": True})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        cmd = make_cmd(
+            [0.40, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ts=self.clock(),
+            seq=1,
+            descriptor=started["control_interface"],
+        )
+
+        # Hold _submit_lock so the dry_run command is caught in flight between
+        # entry (dry_run=True) and sink.submit().
+        plugin._submit_lock.acquire()
+        worker = threading.Thread(target=lambda: plugin.handle_command(cmd))
+        worker.start()
+        time.sleep(0.05)
+
+        cfg_res = plugin.dispatch("config", {"dry_run": False})
+        self.assertTrue(cfg_res["ok"])
+        self.assertFalse(cfg_res["dry_run"])
+
+        plugin._submit_lock.release()
+        worker.join(timeout=2.0)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(self.published, [])
+
+    def test_old_subscription_message_cannot_execute_across_topic_switch(self):
+        plugin = self._make_plugin({"dry_run": False})
+        started_a = plugin.dispatch("start", {"input_topic": "/actucore/navi/a"})
+        sid_a = plugin._session_id
+        cmd_a = make_cmd(
+            [0.40, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ts=self.clock(),
+            seq=1,
+            descriptor=started_a["control_interface"],
+        )
+
+        plugin.dispatch("start", {"input_topic": "/actucore/navi/b"})
+        self.assertNotEqual(plugin._session_id, sid_a)
+        self.published.clear()
+
+        # Simulate a late callback from topic /a bound to sid_a arriving after switch to /b.
+        import json as _json
+        plugin._on_message(_json.dumps(cmd_a), session_id=sid_a)
+        self.assertEqual(self.published, [])
+
+    def test_stale_motion_state_flag_and_timeout_block_live_motion(self):
+        plugin = self._make_plugin({"dry_run": False})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        # Default timeout matches ros.source_timeout_sec (1.0s), not 5.0s.
+        self.motion_state = {"motion": "rl_basic", "age_sec": 1.2, "stale": False}
+        plugin.handle_command(
+            make_cmd([0.40, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=started["control_interface"])
+        )
+        self.assertEqual(self.published, [])
+
+        # Even if age_sec <= 1.0s, explicit StatePlugin stale=True must block motion.
+        self.motion_state = {"motion": "rl_basic", "age_sec": 0.4, "stale": True}
+        plugin.handle_command(
+            make_cmd([0.40, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=2, descriptor=started["control_interface"])
+        )
+        self.assertEqual(self.published, [])
 
     def test_packaging_and_metadata_include_loco_servo(self):
         self.assertIn("loco_servo:", (T800_DIR / "config.yaml").read_text(encoding="utf-8"))
