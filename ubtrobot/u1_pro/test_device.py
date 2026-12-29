@@ -174,7 +174,8 @@ def _make_face_play(
 ):
     expr = device_mod.ExpressionPlugin(audio, motion_catalog, catalog_available)
     head = device_mod.HeadPlugin(audio, motion_catalog, catalog_available)
-    return device_mod.FacePlayPlugin(audio, expr, head, plugin_config, **kwargs)
+    cfg = {"auto_enabled": True} if plugin_config is None else plugin_config
+    return device_mod.FacePlayPlugin(audio, expr, head, cfg, **kwargs)
 
 
 class FakeNodes:

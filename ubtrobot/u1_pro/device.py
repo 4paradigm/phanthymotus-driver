@@ -2827,7 +2827,7 @@ class FacePlayPlugin:
             return queued
         if action == "effect":
             hook = str(args.get("hook_id") or "").strip()
-            return self.arbiter.on_hook(hook, after_speech=bool(args.get("after_speech")))
+            return self.arbiter.on_hook(hook)
         if action == "info":
             active = self.audio.active_snapshot()
             info = self.arbiter.info()

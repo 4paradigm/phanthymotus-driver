@@ -173,13 +173,22 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.arbiter = U1FaceArbiter(
             self.backend,
             CATALOG,
+            {"auto_enabled": True},
             clock=self.clock,
             schedule=self.timers.schedule,
         )
         self.arbiter.set_canvas_active(True, "inst-1")
 
     def test_inactive_canvas_ignores_all_hooks_and_multi_instance_stop_tracks_refs(self):
-        fresh = U1FaceArbiter(self.backend, CATALOG, clock=self.clock, schedule=self.timers.schedule)
+        # Default config fails closed (`auto_enabled=False`) even without config.yaml.
+        default_arbiter = U1FaceArbiter(self.backend, CATALOG, clock=self.clock, schedule=self.timers.schedule)
+        self.assertFalse(default_arbiter.config_snapshot()["auto_enabled"])
+        default_arbiter.set_canvas_active(True, "a")
+        self.assertEqual(default_arbiter.on_hook("on_thinking"), {"state": "skipped", "reason": "auto_disabled"})
+
+        fresh = U1FaceArbiter(
+            self.backend, CATALOG, {"auto_enabled": True}, clock=self.clock, schedule=self.timers.schedule
+        )
         for hook in HOOKS:
             self.assertEqual(fresh.on_hook(hook), {"state": "skipped", "reason": "card_not_started"})
         self.assertEqual(self.backend.calls, [])
@@ -501,7 +510,9 @@ class U1FaceArbiterTests(unittest.TestCase):
 
         arbiter_ref = []
         backend = PreemptedDuringReturnBackend(self.clock, arbiter_ref)
-        arbiter = U1FaceArbiter(backend, CATALOG, clock=self.clock, schedule=self.timers.schedule)
+        arbiter = U1FaceArbiter(
+            backend, CATALOG, {"auto_enabled": True}, clock=self.clock, schedule=self.timers.schedule
+        )
         arbiter_ref.append(arbiter)
         arbiter.set_canvas_active(True, "inst-1")
 
@@ -613,6 +624,7 @@ class U1FaceArbiterTests(unittest.TestCase):
         arbiter = U1FaceArbiter(
             self.backend,
             rich_catalog,
+            {"auto_enabled": True},
             clock=self.clock,
             schedule=self.timers.schedule,
         )
