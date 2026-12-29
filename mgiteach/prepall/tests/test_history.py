@@ -9,6 +9,7 @@ from unittest.mock import Mock
 here = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(here),str(here.parents[1])]
 from experiment_history import HistoryCard
+from device import ISWClient
 from common.vendor_runtime import DriverBundle
 
 
@@ -28,7 +29,7 @@ class HistoryTests(unittest.TestCase):
         schema = self.card.get_tool()['inputSchema']
         self.assertNotIn('x-workbench', schema)
         actions = schema['properties']['action']['enum']
-        self.assertEqual(actions, ['list','delete','reproduce'])
+        self.assertEqual(actions, ['list','delete','review_metadata'])
         self.assertFalse({'q','page','new_name','started','ended','result','note'} & set(schema['properties']))
         self.assertIn('cursor', schema['properties'])
         self.assertIn('cursor', schema['x-action-params']['list']['params'])
@@ -62,10 +63,10 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual([r['name'] for r in rows], ['C','B','A'])
         self.assertEqual([r['note'] for r in rows], ['副本','原文','原文'])
         self.assertNotIn('missing', str(rows))
-        self.assertEqual(self.call('reproduce', name='A')['missing'], ['开始时间','结束时间','运行结果'])
-        review = self.call('reproduce', name='C')
+        self.assertEqual(self.call('review_metadata', name='A')['missing'], ['开始时间','结束时间','运行结果'])
+        review = self.call('review_metadata', name='C')
         self.assertEqual(review['missing'], [])
-        self.assertEqual(review['state'], 'blocked')
+        self.assertEqual(review['state'], 'reviewed')
         self.assertFalse(review['executed'])
         self.assertIn('快照', review['message'])
         for args in [{}, {'confirm':'B'}, {'confirm':True}]:
@@ -73,7 +74,7 @@ class HistoryTests(unittest.TestCase):
                 self.call('delete', name='A', **args)
         self.call('delete', name='A', confirm='A')
         self.assertEqual(self.call('list')['total'],2)
-        for action in ('reproduce','delete','update','execute'):
+        for action in ('review_metadata','delete','update','execute'):
             with self.assertRaises(ValueError):
                 self.call(action, name='A', confirm='A', new_name='D')
 
@@ -101,10 +102,15 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(self.call('list',search='test 1',result='fail')['total'],3)
         self.assertEqual(self.call('list',search='none')['total'],0)
 
-    def test_sync_keeps_source_immutable_and_preserves_notes(self):
+    def mock_client(self):
+        client = ISWClient("http://example.invalid", 4)
+        client.opener = Mock()
         self.backend.snapshot_client.side_effect = None
-        c = self.backend.snapshot_client.return_value
-        c.base_url, c.timeout = 'http://example.invalid', 4
+        self.backend.snapshot_client.return_value = client
+        return client
+
+    def test_sync_keeps_source_immutable_and_preserves_notes(self):
+        c = self.mock_client()
         raw = {'ExperimentMainList':[{'id':'abc','ExperimentName':'record','RunResult':False,
                'ScriptPath':'omitted','Errorinfo':'omitted','StartTime':'2026-10-01 09:10:00 '},{}]}
         c.opener.open.side_effect = lambda *a,**kw: io.BytesIO(json.dumps(raw).encode())
@@ -135,10 +141,16 @@ class HistoryTests(unittest.TestCase):
         self.backend.snapshot_client.assert_not_called()
         self.assertEqual(self.backend.is_configured.call_count, 2)
 
+    def test_history_rejects_error_codes_without_disclosing_server_text(self):
+        client = self.mock_client()
+        client.opener.open.return_value = io.BytesIO(
+            b'{"code":3,"message":"private","ExperimentMainList":[]}')
+        result = self.call('list')
+        self.assertIn('查询失败', result['warning'])
+        self.assertNotIn('private', str(result))
+
     def test_cross_year_and_offline(self):
-        self.backend.snapshot_client.side_effect = None
-        client = self.backend.snapshot_client.return_value
-        client.base_url = 'http://example.invalid'
+        client = self.mock_client()
         client.opener.open.side_effect = [
             io.BytesIO(b'{"ExperimentMainList":[]}'), io.BytesIO(b'{"ExperimentMainList":[]}'),
             TimeoutError(), io.BytesIO(b'x' * 4194305), io.BytesIO(b'bad'),
@@ -152,16 +164,14 @@ class HistoryTests(unittest.TestCase):
         for msg in ['超时', '4 MiB', '格式无效', '查询失败']:
             data = self.call('list', **{'to':'2026-11-20'})
             self.assertIn(msg, data['warning'])
-            self.assertEqual(self.call('reproduce', name='keep')['state'], 'blocked')
+            self.assertEqual(self.call('review_metadata', name='keep')['state'], 'incomplete')
         self.assertEqual(client.opener.open.call_count, 6)
 
     def test_removed_actions_and_default_range(self):
-        for action in ('check','sync'):
+        for action in ('check','sync','reproduce'):
             with self.assertRaises(ValueError):
                 self.call(action)
-        self.backend.snapshot_client.side_effect = None
-        client = self.backend.snapshot_client.return_value
-        client.base_url = 'http://example.invalid'
+        client = self.mock_client()
         client.opener.open.side_effect = lambda *a, **kw: io.BytesIO(b'{"ExperimentMainList":[]}')
         data = self.call('list')
         from datetime import date

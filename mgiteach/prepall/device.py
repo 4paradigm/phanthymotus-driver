@@ -52,6 +52,14 @@ class ISWTimeoutError(ISWTransportError):
     """Raised when an ISW HTTP call times out after the request may have been sent."""
 
 
+class ISWResponseTooLarge(RuntimeError):
+    """Response exceeded the common ISW payload bound."""
+
+
+class ISWInvalidResponse(RuntimeError):
+    """ISW returned malformed JSON or a non-object response."""
+
+
 class _ActionId(str):
     """Marked action_id so common.vendor_runtime invokes response_sent() after HTTP write."""
 
@@ -117,6 +125,23 @@ class ISWClient:
         # Bypass container http_proxy/https_proxy env vars when talking to LAN ISW.
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
+    def history_records(self, start, end):
+        """Read history summaries without exposing server messages in offline warnings."""
+        try:
+            data = self.request("ExperimentalDataApi/GetAllExperimentMain", method="POST",
+                                year=start.year, StartTime=start.isoformat(), EndTime=end.isoformat())
+        except ISWTransportError:
+            raise ValueError("无法连接仪器或读取超时，请检查 ISW 地址和网络") from None
+        except ISWResponseTooLarge:
+            raise ValueError("响应超过 4 MiB，请缩短日期范围") from None
+        except ISWInvalidResponse:
+            raise ValueError("仪器返回的历史数据格式无效") from None
+        except RuntimeError:
+            raise ValueError("仪器报告查询失败") from None
+        if not isinstance(data.get("ExperimentMainList"), list):
+            raise ValueError("仪器未返回历史列表")
+        return data["ExperimentMainList"]
+
     def request(
         self,
         endpoint: str,
@@ -150,7 +175,7 @@ class ISWClient:
                 limit = 4 * 1024 * 1024
                 payload = response.read(limit + 1)
                 if len(payload) > limit:
-                    raise RuntimeError(f"ISW {action} 的响应超过大小限制")
+                    raise ISWResponseTooLarge(f"ISW {action} 的响应超过大小限制")
                 data = json.loads(payload)
         except HTTPError as exc:
             raise RuntimeError(f"ISW {action} 返回 HTTP {exc.code}") from exc
@@ -162,10 +187,10 @@ class ISWClient:
             raise ISWTransportError(f"无法完成 ISW {action} 请求") from exc
         except (OSError, http.client.HTTPException) as exc:
             raise ISWTransportError(f"无法完成 ISW {action} 请求") from exc
-        except (ValueError, UnicodeError) as exc:
-            raise RuntimeError(f"ISW {action} 返回了无效 JSON") from exc
+        except (ValueError, RecursionError) as exc:
+            raise ISWInvalidResponse(f"ISW {action} 返回了无效 JSON") from exc
         if not isinstance(data, dict):
-            raise RuntimeError(f"ISW {action} 返回了非对象响应")
+            raise ISWInvalidResponse(f"ISW {action} 返回了非对象响应")
         fields = {name.lower(): value for name, value in data.items()}
         code = fields.get("code")
         # Some V16 read endpoints (e.g. GetAllWorkstationNames, GetTipsInfos) omit isSuccess;
@@ -931,10 +956,8 @@ class PrepALLCard:
             schema["x-is-dangerous"] = True
             if self.async_actions:
                 schema["x-completion"] = {"actions": list(self.async_actions), "timeout": self.acp_timeout}
-            if self.hooks:
-                # Declared consistently across live_readonly and live because Agent Core's
-                # hooks.register() is additive-only across hot action="config" mode switches;
-                # live_readonly still refuses stop_all_device at dispatch with zero hardware effect.
+            # Never advertise an interrupt the current mode refuses.
+            if self.hooks and self.mode == "live" and self.backend.is_configured():
                 schema["x-hooks"] = dict(self.hooks)
         mode_label = {"live_readonly": "ISW read-only", "live": "ISW live"}[self.mode]
         definition = tool(self.name, self.kind, f"PrepALL {self.label} ({mode_label})", schema)

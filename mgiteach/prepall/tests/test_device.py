@@ -791,7 +791,7 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
             self.assertEqual(unconfigured_map["device"].dispatch("start", {})["state"], "ready")
             self.assertEqual(unconfigured_map["device_status"].dispatch("info", {})["state"], "running")
             self.assertEqual(unconfigured_map["pipette"].dispatch("info", {})["mode"], "live_readonly")
-            self.assertIn("x-hooks", unconfigured_map["device"].get_tool()["inputSchema"])
+            self.assertNotIn("x-hooks", unconfigured_map["device"].get_tool()["inputSchema"])
 
             # Refuses swapping ISW URL while a hardware action lock is actively held.
             self.assertTrue(unconfigured_map["device"].backend.lock.acquire(blocking=False))
@@ -802,13 +802,12 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
                 unconfigured_map["device"].backend.lock.release()
 
             # A mode-only change keeps the URL,
-            # keeps x-hooks schema consistent with Agent Core's additive hook registry,
             # and re-locks all writes (including stop_all_device) at dispatch.
             relocked = unconfigured_map["device"].dispatch("config", {"mode": "live_readonly"})
             self.assertTrue(relocked["adapter_ok"])
             self.assertEqual(relocked["isw_url"], "http://192.168.1.20:10090")
             self.assertEqual(relocked["mode"], "live_readonly")
-            self.assertIn("x-hooks", unconfigured_map["device"].get_tool()["inputSchema"])
+            self.assertNotIn("x-hooks", unconfigured_map["device"].get_tool()["inputSchema"])
             with self.assertRaises(ValueError):
                 unconfigured_map["device"].dispatch("initialize", {})
             with self.assertRaises(ValueError):
@@ -911,6 +910,9 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
                 # Only global e-stop (stop_all_device) binds non-barge-in on_interrupt_motion;
                 # resolve_dialog and scoped module stops omit x-hooks so they never cancel active pipetting.
                 self.assertNotIn("x-hooks", tools["modules"]["inputSchema"])
+                if cfg["mode"] == "live_readonly":
+                    self.assertNotIn("x-hooks", tools["device"]["inputSchema"])
+                    continue
                 dev_hooks = tools["device"]["inputSchema"]["x-hooks"]
                 self.assertEqual(dev_hooks, {"on_interrupt_motion": {"action": "stop_all_device", "params": {}}})
                 self.assertNotIn("on_interrupt_all", dev_hooks)
@@ -969,6 +971,17 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
         self.assertEqual(result["state"], "confirmed")
         self.assertIs(backend.client, orig_client)
         self.assertEqual(len(orig_opener.calls), 4)
+
+    def test_interrupt_schema_requires_writable_configured_device(self):
+        backend = device.ISWDevice(None, readonly=False)
+        card = device.PrepALLCard("device", device.CARD_SPECS["device"], backend)
+        self.assertNotIn("x-hooks", card.get_tool()["inputSchema"])
+        backend.reconfigure(isw_url="http://example.invalid")
+        self.assertIn("x-hooks", card.get_tool()["inputSchema"])
+        backend.reconfigure(mode="live_readonly")
+        self.assertNotIn("x-hooks", card.get_tool()["inputSchema"])
+        with self.assertRaises(ValueError):
+            card.dispatch("stop_all_device", {})
 
     def test_clear_url_and_local_status(self):
         with patch.dict(os.environ, {"PREPALL_MODE": "", "PREPALL_ISW_URL": ""}):

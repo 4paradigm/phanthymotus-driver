@@ -327,7 +327,7 @@ def make_handler(
                 # All stores share authentication, parsing and size enforcement.
                 if file_intake.serve_upload(
                     self, max_bytes=upload_max_bytes, retention_days=upload_retention_days,
-                    store=file_intake.store_stream if upload_store is None else upload_store,
+                    store=upload_store,
                 ):
                     return
             if self.path != "/mcp":

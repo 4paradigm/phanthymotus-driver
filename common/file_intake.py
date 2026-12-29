@@ -343,7 +343,7 @@ def handle_upload(
     provided_token: str | None = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
     retention_days: int = DEFAULT_RETENTION_DAYS,
-    store=store_stream,
+    store=None,
 ) -> tuple[int, dict]:
     """Whole endpoint: auth, parse, store, prune. Returns `(status, payload)`.
 
@@ -354,6 +354,8 @@ def handle_upload(
     try:
         check_token(provided_token, token)
         filename, stream, fields = parse_multipart(headers, body)
+        if store is None:
+            store = store_stream
         result = store(
             stream, filename, base_dir,
             max_bytes=max_bytes, subdir=fields.get("subdir", ""),
@@ -399,7 +401,7 @@ def serve_upload(
     base_dir: str | None = None,
     max_bytes: int | None = None,
     retention_days: int | None = None,
-    store=store_stream,
+    store=None,
 ) -> bool:
     """Answer `POST /file/upload` on a bare `ThreadingHTTPServer` handler.
 

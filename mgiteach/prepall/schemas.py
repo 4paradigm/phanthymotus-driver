@@ -1,4 +1,4 @@
-"""Validation helpers, dropdown builders, and 11-card MCP schema definitions for MGI PrepALL P8."""
+"""Validation helpers, dropdown builders, and MCP schema definitions for MGI PrepALL P8."""
 
 from __future__ import annotations
 

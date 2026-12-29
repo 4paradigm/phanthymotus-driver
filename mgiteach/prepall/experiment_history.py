@@ -2,16 +2,11 @@
 from __future__ import annotations
 
 import hashlib
-import http.client
-import json
 import os
 import sqlite3
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from urllib.error import HTTPError
-from urllib.parse import urlencode
-from urllib.request import Request
 from uuid import uuid4
 
 from common.vendor_runtime import tool
@@ -21,7 +16,7 @@ NO_ERROR = "未报告异常"
 ACTIONS = {
     "list": (["search", "from", "to", "cursor"], [], "Sync automatically and list newest records first"),
     "delete": (["name", "confirm"], ["name", "confirm"], "Delete a local record by repeating its exact name"),
-    "reproduce": (["name"], ["name"], "Check metadata automatically. Replay blocked without a verified snapshot."),
+    "review_metadata": (["name"], ["name"], "Review timestamps and result only. Does not run an experiment."),
 }
 
 
@@ -67,31 +62,6 @@ def stamp(value):
     return dt.isoformat(" ", timespec="seconds")
 
 
-def fetch_records(client, start, end):
-    # V16 p.72 specifies POST with query parameters, not a write to the device.
-    query = urlencode(dict(id=0, year=start.year, StartTime=start.isoformat(), EndTime=end.isoformat()))
-    req = Request(client.base_url + "/v1/ExperimentalDataApi/GetAllExperimentMain?" + query,
-                  method="POST", data=b"")
-    try:
-        with client.opener.open(req, timeout=client.timeout) as res:
-            raw = res.read(4194305)
-    except HTTPError as exc:
-        raise ValueError(f"仪器查询失败（HTTP {exc.code}）") from None
-    except (OSError, http.client.HTTPException):
-        raise ValueError("无法连接仪器或读取超时，请检查 ISW 地址和网络") from None
-    if len(raw) > 4194304:
-        raise ValueError("响应超过 4 MiB，请缩短日期范围")
-    try:
-        data = json.loads(raw)
-    except (ValueError, RecursionError):
-        raise ValueError("仪器返回的历史数据格式无效") from None
-    if not isinstance(data, dict) or not isinstance(data.get("ExperimentMainList"), list):
-        raise ValueError("仪器未返回历史列表")
-    if str(data.get("IsSuccess", data.get("isSuccess", True))).lower() not in ("true","1"):
-        raise ValueError("仪器报告查询失败")
-    return data["ExperimentMainList"]
-
-
 def source_id(url):
     return hashlib.sha256(url.encode()).hexdigest()[:12] if url else "local"
 
@@ -125,7 +95,9 @@ class HistoryCard:
 
     def get_tool(self):
         properties = {
-            "action": {"type": "string", "enum": list(ACTIONS)},
+            "action": {"type": "string", "enum": list(ACTIONS),
+                       "oneOf": [{"const": key, "title": "Review metadata" if key == "review_metadata" else key}
+                                 for key in ACTIONS]},
             "cursor": {"type": "string", "description": "Paste next_cursor with unchanged filters. Blank starts a new search."},
             "search": {"type": "string", "description": "Optional name, alias or note filter"},
             "name": {"type": "string", "description": "Exact unique record name"},
@@ -137,7 +109,7 @@ class HistoryCard:
             "type": "object", "required": ["action"], "properties": properties,
             "x-action-params": {
                 action: {"params": params, "required": required, "description": desc,
-                         "readOnly": action in ("list", "reproduce")}
+                         "readOnly": action in ("list", "review_metadata")}
                 for action, (params, required, desc) in ACTIONS.items()
             },
         })
@@ -187,7 +159,7 @@ class HistoryCard:
         if action == "list":
             return self.list_rows(args)
         with closing(self.connect()) as db, db:
-            db.execute("BEGIN" if action in ("list", "reproduce") else "BEGIN IMMEDIATE")
+            db.execute("BEGIN" if action in ("list", "review_metadata") else "BEGIN IMMEDIATE")
             name = record_name(args.get("name"))
             row = db.execute("SELECT * FROM history WHERE name=?", (name,)).fetchone()
             if not row:
@@ -197,15 +169,16 @@ class HistoryCard:
                     raise ValueError("请在 confirm 再次输入完整名称以确认删除")
                 db.execute("DELETE FROM history WHERE name=?", (name,))
                 return {"deleted": name}
-            if action == "reproduce":
+            if action == "review_metadata":
                 missing = [label for k, label in (("started", "开始时间"), ("ended", "结束时间")) if not row[k]]
                 if row["result"] == "unknown":
                     missing.append("运行结果")
                 if row["ended"] and row["started"] > row["ended"]:
                     missing.append("起止时间顺序异常")
-                reason = "缺少可验证的原工程快照、耗材布局和运行参数，未启动仪器"
+                summary = "请核对" + "、".join(missing) if missing else "历史摘要字段齐全"
                 return {"name": name, "missing": missing, "executed": False, "snapshot_verified": False,
-                        "state": "blocked", "message": ("请核对" + "、".join(missing) + "。" if missing else "") + reason}
+                        "state": "incomplete" if missing else "reviewed",
+                        "message": summary + "。仅核对历史摘要，未验证工程快照，未启动仪器。"}
             raise ValueError("操作不支持")
 
     def list_rows(self, args):
@@ -258,7 +231,7 @@ class HistoryCard:
         client = self.backend.snapshot_client()
         rows = []
         for year in range(start.year, end.year + 1):
-            rows.extend(fetch_records(client, max(start, date(year, 1, 1)), min(end, date(year, 12, 31))))
+            rows.extend(client.history_records(max(start, date(year, 1, 1)), min(end, date(year, 12, 31))))
         skipped = 0
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")

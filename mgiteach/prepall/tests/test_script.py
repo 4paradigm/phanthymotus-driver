@@ -228,7 +228,18 @@ class ScriptTests(unittest.TestCase):
             handler.send_json.assert_called_once_with(404, {"error": "not found"})
             make_handler(lambda: None, "test", "test", upload_max_bytes=123).do_POST(handler)
             serve.assert_called_once_with(handler, max_bytes=123, retention_days=None,
-                                          store=file_intake.store_stream)
+                                          store=None)
+
+    def test_default_store_is_resolved_per_request(self):
+        handler = Mock(path="/file/upload", rfile=io.BytesIO(b"x"), wfile=io.BytesIO())
+        handler.headers = {"Content-Length": "1", "X-Access-Token": "test"}
+        parsed = ("a.txt", io.BytesIO(b"x"), {})
+        with patch.object(file_intake, "parse_multipart", return_value=parsed), \
+             patch.object(file_intake, "store_stream", return_value={"ok": True}) as store:
+            self.assertTrue(file_intake.serve_upload(handler))
+            store.assert_called_once()
+            file_intake.handle_upload({}, b"x", str(self.root), token="test", provided_token="test")
+            self.assertEqual(store.call_count, 2)
 
     def test_invalid_uploads(self):
         self.assertEqual(self.upload("script-1", "")[0], 400)
