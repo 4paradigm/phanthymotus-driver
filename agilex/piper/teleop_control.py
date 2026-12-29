@@ -35,6 +35,9 @@ MAX_AGE = contract.MAX_GAMEPAD_AGE_NS
 # dynamic response and physical workspace still require supervised site calibration).
 DEFAULT_LIN_SPEED = 0.08     # m/s
 DEFAULT_ANG_SPEED = 0.35     # rad/s
+# Fine alignment only: 0.5 deg/tick at 20 Hz before slew/step/lead limits.
+# Engineering cap, not a payload rating; never scale wrist trim with boost.
+WRIST_SPEED = math.radians(10)
 DEFAULT_BOOST_LIN = 0.16     # m/s
 DEFAULT_BOOST_ANG = 0.65     # rad/s
 MAX_LIN_SPEED = 0.20         # m/s
@@ -399,6 +402,8 @@ class TeleopControl:
         self.boost_active = False
         self.twist = (0.0,) * 6
         self._hw_target_twist = (0.0,) * 6
+        self._wrist_dir = 0
+        self._cartesian_used = False
         self._hw_pending_gripper = None
         self.guards = []
         self.limited_joints = []
@@ -726,6 +731,8 @@ class TeleopControl:
                 self._hw_max_tracking_err_deg = 0.0
                 self._hw_pending_gripper = None
                 self._hw_target_twist = (0.0,) * 6
+                self._wrist_dir = 0
+                self._cartesian_used = False
                 self._queue_event_locked(
                     'arm_requested',
                     f'speed={self.speed_percent}% step={self.max_hw_step_deg}deg '
@@ -793,6 +800,8 @@ class TeleopControl:
             self.twist = (0.0,) * 6
             self._hw_target_twist = (0.0,) * 6
             self._hw_pending_gripper = None
+            self._wrist_dir = 0
+            self._cartesian_used = False
             self.hardware_gripper_enabled = self._default_hw_gripper
             self.invert_x = self._default_invert_x
             self.invert_y = self._default_invert_y
@@ -807,6 +816,25 @@ class TeleopControl:
             raise RuntimeError('Gripper feedback reports a fault or disabled motor.')
         low, high = driver.gripper_range()
         return grip.width_mm, grip.width_mm <= (low + high) * 0.5
+
+    def _wrist_step(self, previous, rotation, twist, direction, period, low, high):
+        # PiPER J6 and the configured axial TCP share local Z. No IK fallback:
+        # saturation must not recruit the other five joints to keep turning.
+        axis = rotation[:, 2]
+        speed = min(self.ang_speed, WRIST_SPEED,
+                    max(0., direction * float(axis @ twist[3:])) + self.ang_accel * period)
+        goal = np.radians(previous)
+        delta = direction * speed * period
+        # Start outside a soft margin only in the retreat direction. Round the
+        # soft edge inward to the SDK grid before the shared coordinated clamp.
+        low = math.ceil(low * 1000 - 1e-8) / 1000
+        high = math.floor(high * 1000 + 1e-8) / 1000
+        room = high - previous[5] if direction > 0 else previous[5] - low
+        step = min(abs(delta), math.radians(max(0., room)))
+        goal[5] += direction * step
+        applied = (0., 0., 0., *(axis * (direction * step / period)))
+        limited = step < abs(delta)
+        return goal, applied, ['joint_limit_guard'] if limited else [], ['J6'] if limited else []
 
     def _hw_stream(self, driver, initial, checked_state, send_target):
         bounds = driver.joint_bounds_deg()
@@ -830,6 +858,7 @@ class TeleopControl:
         attempted = False
         needs_release_hold = False
         submitted_epoch = None
+        last_grip_command = None
         last_target = None
         watches = [None] * 6
         stall_threshold = min(self.max_lead_deg * 0.7, 1.0)
@@ -883,6 +912,7 @@ class TeleopControl:
                     if not self._input_fault and needs_release_hold and epoch != submitted_epoch:
                         card_state = 'ready'  # even a short release between ticks requires a hold
                     target_twist = self._hw_target_twist
+                    wrist = self._wrist_dir
                     # Preserve the last movement through prolonged neutral input.
                     if (self._trace and card_state != 'active' and self._trace[-1]['input_state'] != 'active'
                             and self._trace[-1]['previous_target_deg'] is None):
@@ -890,7 +920,8 @@ class TeleopControl:
                     self._trace.append({
                         'monotonic_s': tick_start, 'measured_deg': tuple(measured.joints_deg),
                         'previous_target_deg': last_target, 'input_state': card_state,
-                        'requested_twist': target_twist, 'previous_guards': tuple(self.guards),
+                        'requested_twist': target_twist, 'wrist_direction': wrist,
+                        'previous_guards': tuple(self.guards),
                         'limited_joints': tuple(self.limited_joints),
                     })
                     pending_grip = self._hw_pending_gripper
@@ -947,18 +978,25 @@ class TeleopControl:
                         applied = (0.0,) * 6
                         guards, limited = ['lead_wait'], []
                     else:
-                        slewed = _slew_twist(cur_twist, target_twist, period, self.lin_accel, self.ang_accel)
-                        q_next, _, _, tgt_pos, tgt_rot, applied, guards, limited, _ = self._kin.step(
-                            np.radians(last_target), cur_tgt_pos, cur_tgt_rot, slewed, period,
-                            lo_rad, hi_rad,
-                            **self.workspace,
-                        )
+                        if wrist:
+                            q_next, applied, guards, limited = self._wrist_step(
+                                last_target, cur_tgt_rot, cur_twist, wrist, period, lo_deg[5], hi_deg[5])
+                        else:
+                            slewed = _slew_twist(cur_twist, target_twist, period, self.lin_accel, self.ang_accel)
+                            q_next, _, _, tgt_pos, tgt_rot, applied, guards, limited, _ = self._kin.step(
+                                np.radians(last_target), cur_tgt_pos, cur_tgt_rot, slewed, period,
+                                lo_rad, hi_rad,
+                                **self.workspace,
+                            )
                         clamped, scale = _coordinated_target(
                             np.degrees(q_next), last_target, measured.joints_deg, bounds,
                             self.max_hw_step_deg, self.max_lead_deg,
                         )
                         # Rounding and per-axis lead/step clamps can change the Cartesian direction.
                         pos, rot, _ = self._kin.fk_and_jacobian(np.radians(clamped))
+                        if wrist:
+                            # Keep the original pivot and synchronize the rounded orientation.
+                            tgt_pos, tgt_rot = cur_tgt_pos, rot
                         if last_target == feedback_q:
                             before, before_rot = measured_pos, measured_rot
                         else:
@@ -1030,7 +1068,7 @@ class TeleopControl:
                                     'stream',
                                     f'frames={self._hw_applied} joints={[round(v, 1) for v in measured.joints_deg]} '
                                     f'target_pose_mm={[round(float(v) * 1000, 1) for v in pos]} '
-                                    f'requested_twist={[round(v, 4) for v in target_twist]} '
+                                    f'wrist_direction={wrist} requested_twist={[round(v, 4) for v in target_twist]} '
                                     f'err={self._hw_tracking_err_deg:.2f}deg max_err={self._hw_max_tracking_err_deg:.2f}deg '
                                     f'guards={guards}',
                                 )
@@ -1040,10 +1078,16 @@ class TeleopControl:
                             self._hw_state = 'streaming'
 
                     if still_live and pending_grip is not None and self.hardware_gripper_enabled:
+                        # A wide grasp can remain above half stroke after a close.
+                        # Resolve toggle on the worker, after any in-flight command.
+                        if pending_grip == 'toggle':
+                            closed = grip[1] if last_grip_command is None else last_grip_command == self.grip[0]
+                            pending_grip = self.grip[1] if closed else self.grip[0]
                         driver.command_gripper(
                             pending_grip, self.gripper_torque_nm,
                             require_enabled=True, require_permission=require_live_input,
                         )
+                        last_grip_command = pending_grip
                         self.record_event('gripper_cmd', f'width_mm={pending_grip:.1f}')
                 else:
                     if needs_release_hold:
@@ -1144,6 +1188,8 @@ class TeleopControl:
         if prev_state == 'active':
             self._release_epoch += 1
         self._hw_pending_gripper = None
+        self._wrist_dir = 0
+        self._cartesian_used = False
         # A following neutral frame must not erase a fault between worker ticks.
         if self._hw_state in ('arming', 'armed', 'streaming') and (
                 reason in FATAL_INPUT_STATES or reason == 'stale'):
@@ -1245,7 +1291,12 @@ class TeleopControl:
                     return self._block('release_required')
             if self._hw_state == 'exiting_teaching' and (frame['active'] or held):
                 return self._block('release_required')
+            wrist = frame['controls']['axes']['dpad_y']['value'][0]
             if not held:
+                if wrist:
+                    return self._block('release_required', error='center_dpad_before_enable')
+                self._wrist_dir = 0
+                self._cartesian_used = False
                 if self.input_state == 'active':
                     self._release_epoch += 1
                 self._hw_pending_gripper = None
@@ -1266,11 +1317,27 @@ class TeleopControl:
                     return self._block('release_required', error='waiting_for_arm_settle')
                 self._settled_stamp = None
 
+            # One gesture per deadman press. A cancelled trim invalidates even
+            # an in-flight submission via _block's release epoch and hold path.
+            axes = {k: frame['controls']['axes'][k]['value'][0] for k in (*AXES, 'l2', 'r2')}
+            if self._wrist_dir and wrist != self._wrist_dir:
+                return self._block('release_required', error='release_after_wrist_trim')
+            if wrist:
+                if (self.input_state != 'active' or self._cartesian_used or any(axes.values())
+                        or curr_buttons['l1'] == curr_buttons['r1']
+                        or any(curr_buttons[b] != prev_buttons[b] for b in ('l1', 'r1'))
+                        or any(curr_buttons[b] for b in ('circle', 'square', 'cross', 'triangle'))):
+                    return self._block('release_required', error='wrist_requires_neutral_enable')
+                self._wrist_dir = int(wrist)
+                self.boost_active = self.boost_toggled = False
+                self._hw_target_twist = (0.0,) * 6
+                return
+            if any(axes.values()) or any(curr_buttons[b] for b in ('circle', 'square', 'cross')):
+                self._cartesian_used = True
             if curr_buttons['triangle'] and not prev_buttons.get('triangle', False):
                 self.boost_toggled = not self.boost_toggled
             self.boost_active = bool(frame['boost'] or self.boost_toggled)
 
-            axes = {k: frame['controls']['axes'][k]['value'][0] for k in (*AXES, 'l2', 'r2')}
             target_twist = compute_twist(
                 axes,
                 boost_active=self.boost_active,
@@ -1295,9 +1362,7 @@ class TeleopControl:
                     elif curr_buttons['square'] and not prev_buttons.get('square', False):
                         self._hw_pending_gripper = self.grip[0]
                     elif curr_buttons['cross'] and not prev_buttons.get('cross', False):
-                        closed = (self.gripper_closed if self._hw_pending_gripper is None
-                                  else self._hw_pending_gripper == self.grip[0])
-                        self._hw_pending_gripper = self.grip[1] if closed else self.grip[0]
+                        self._hw_pending_gripper = 'toggle'
                 self.input_state = 'active'
                 return
 
@@ -1355,6 +1420,7 @@ class TeleopControl:
                 'input_topic': self.topic,
                 'age_ms': None if age is None else age / 1e6,
                 'boost_active': self.boost_active and not stale,
+                'wrist_direction': self._wrist_dir if input_state == 'active' else 0,
                 'hardware_gripper_enabled': self.hardware_gripper_enabled,
                 'invert_x': self.invert_x,
                 'invert_y': self.invert_y,

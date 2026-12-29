@@ -111,7 +111,7 @@ def _axis(fd, code):
 
 def _sample(fd):
     # Poll current kernel state, not a replay of queued motion. Preserve short
-    # PS presses and reject release + re-press within the same tick.
+    # PS presses and flag deadman transitions hidden between polls.
     try:
         events = os.read(fd, 256 * EVENT.size)
     except BlockingIOError:
@@ -121,14 +121,15 @@ def _sample(fd):
             raise RuntimeError('Gamepad disconnected or input backlog.')
     axes = {name: _axis(fd, code) for code, name in AXES.items()}
     buttons = _keys(fd, 0x18)
+    repressed = False
     for _, _, kind, code, value in EVENT.iter_unpack(events):
         if kind == 0 and code == 3:  # SYN_DROPPED
             raise RuntimeError('Gamepad event loss; restart with controls released.')
         if kind == 1 and code == 0x13c and value:
             buttons['ps'] = True
-        if kind == 1 and code in (0x134, 0x135) and not value and buttons[KEYS[code]]:
-            raise RuntimeError('Deadman re-pressed between samples; restart with controls released.')
-    return axes, buttons, bool(events)
+        if kind == 1 and code in (0x134, 0x135) and not value and (buttons['l1'] or buttons['r1']):
+            repressed = True
+    return axes, buttons, bool(events), repressed
 
 
 class PiperGamepad:
@@ -140,6 +141,7 @@ class PiperGamepad:
         self.publisher = self.fd = self.report_fd = self.error = None
         self.clock = wire.host_clock_id()
         self.epoch = self.sequence = 0
+        self.release_required = False
 
     def get_tool(self):
         return tool(NAME, 'sensor', 'Wired DualSense (hid-generic); input only, no CAN.',
@@ -160,7 +162,7 @@ class PiperGamepad:
             instance_id=NAME, device_id='usb-054c-0ce6', clock_id=self.clock,
             sequence=self.sequence, connection_epoch=self.epoch, received_monotonic_ns=now,
             last_event_monotonic_ns=self.last_event, connected=connected,
-            active=connected and (left != right) and not buttons['ps'],
+            active=connected and (left != right) and not buttons['ps'] and not self.release_required,
             deadman_left=left, deadman_right=right, boost=False, axes=axes, buttons=buttons)
         self.publisher.publish(wire.GAMEPAD_FORMAT, frame)
 
@@ -180,6 +182,7 @@ class PiperGamepad:
     def _info(self):
         return {'state': 'error' if self.error else 'running' if self.fd is not None else 'idle',
                 'error': self.error, 'device': self.device, 'sequence': self.sequence,
+                'release_required': self.fd is not None and self.release_required,
                 'topic_out': OUTPUT}
 
     def _tick(self, epoch):
@@ -195,7 +198,13 @@ class PiperGamepad:
                 if sequence == self.report_seq:
                     return  # No new report: never refresh a cached motion command.
                 self.report_seq = sequence
-                axes, buttons, changed = _sample(self.fd)
+                axes, buttons, changed, repressed = _sample(self.fd)
+                # Publish held buttons truthfully, but suppress activation until
+                # both are physically released. Never synthesize a neutral frame.
+                if not (buttons['l1'] or buttons['r1']):
+                    self.release_required = False
+                elif repressed:
+                    self.release_required = True
                 if monotonic_ns() - now > USB_REPORT_TIMEOUT_NS:
                     raise RuntimeError('Gamepad read timed out; stop and restart.')
                 self.last_report = now
@@ -237,11 +246,12 @@ class PiperGamepad:
                 if self.publisher is None:
                     self.fd = _open(self.device)
                     try:
-                        axes, buttons, _ = _sample(self.fd)
+                        axes, buttons, _, _ = _sample(self.fd)
                         if any(buttons.values()) or any(axes.values()):
                             raise RuntimeError('Release buttons and center the controls before start.')
                         self.report_fd = _open_reports(self.fd)
                         self.report_seq = None
+                        self.release_required = False
                         now = monotonic_ns()
                         epoch = self.epoch = max(self.epoch + 1, now)
                         self.last_event = self.last_report = now

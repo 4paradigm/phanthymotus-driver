@@ -114,12 +114,14 @@ def test_right_trigger_and_direction_mapping(usb):
     data[0x44] = struct.pack('=6i', 255, 0, 255, 0, 0, 0)
     data[0x45] = struct.pack('=6i', 0, 0, 255, 0, 0, 0)
     data[0x50] = struct.pack('=6i', -1, -1, 1, 0, 0, 0)
+    data[0x51] = struct.pack('=6i', -1, -1, 1, 0, 0, 0)
     gamepad.RosPublisher.call_args.args[-1]()
     frame = card.publisher.publish.call_args.args[1]
     assert frame['active'] and frame['deadman_right'] and not frame['deadman_left']
     axes = frame['controls']['axes']
     assert axes['r2']['value'] == axes['ry']['value'] == [1.0]
     assert axes['dpad_x']['value'] == [-1]
+    assert axes['dpad_y']['value'] == [1]
     assert axes['l2']['value'] == [0.0]
     card.stop()
     disconnected = gamepad.RosPublisher.return_value.publish.call_args.args[1]
@@ -183,9 +185,33 @@ def test_frozen_motion_and_lost_events_fail_closed(usb, monkeypatch):
     os.read.return_value = gamepad.EVENT.pack(0, 0, 0, 3, 0)
     with pytest.raises(RuntimeError, match='event loss'):
         gamepad._sample(1)
-    os.read.return_value = gamepad.EVENT.pack(0, 0, 1, 0x135, 0)
-    with pytest.raises(RuntimeError, match='re-pressed'):
-        gamepad._sample(1)
+    card.stop()
+
+
+@pytest.mark.parametrize('code', [0x134, 0x135])
+def test_deadman_bounce_inhibits_until_both_released(usb, code):
+    card, data, os, clock = usb
+    card.dispatch('start', {})
+    tick = gamepad.RosPublisher.call_args.args[-1]
+
+    def sample(*keys):
+        data[0x18] = sum(1 << key for key in keys).to_bytes(96, 'little')
+        clock.return_value += 20_000_000
+        tick()
+        assert card.dispatch('info', {})['state'] == 'running'
+        return card.publisher.publish.call_args.args[1]
+
+    assert sample(code)['active']
+    os.read.side_effect = None
+    os.read.return_value = b''.join(gamepad.EVENT.pack(0, 0, 1, code, v) for v in (0, 1))
+    bounce = sample(code)
+    assert bounce['connected'] and not bounce['active']
+    assert bounce['deadman_left'] or bounce['deadman_right']
+    os.read.side_effect = BlockingIOError
+    assert not sample(code)['active']
+    assert not sample(0x135 if code == 0x134 else 0x134)['active']
+    assert not sample()['active']
+    assert sample(code)['active']
     card.stop()
 
 

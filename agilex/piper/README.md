@@ -18,9 +18,25 @@ least-squares CLIK over `resource/upstream/piper_description.urdf`,
 origin from `gripper_base` — not a site-calibrated fingertip TCP; measure and
 set `tip_offset_z_m` for the installed fingers/tool, or `0.0` for the Joint 6 flange):
 - `LY` / `-LX`: base-frame X / Y translation; `R2` / `L2`: +Z / -Z translation
-- `D-Pad X` / `RY` / `RX`: Roll / Pitch / Yaw angular velocity (D-Pad Y reserved)
+- `D-Pad X` / `RY` / `RX`: Roll / Pitch / Yaw angular velocity (base frame)
+- `D-Pad Y`: standalone J6 alignment trim (up positive, down negative)
 - `Circle` / `Square` / `Cross`: open / close / toggle gripper; `Triangle`: toggle boost
 - `PS`: request a software stop (`ps_stop`); not a physical emergency stop.
+
+For wrist trim, first hold **only** the selected deadman with all controls
+centered. Then press Up or Down. Do not combine with translation, other
+rotations, the other deadman, or gripper buttons. Release both deadmen and
+center the D-pad after each trim, direction change or conflict before starting
+a new gesture. Never use trim to bypass a stop or a joint limit.
+
+Trim uses the same guarded joint submission and measured hold path as Cartesian
+control. It changes only J6, up to the lower of normal angular speed and 10°/s
+(0.5° per 20 Hz tick before slew, step and lead limits; entering trim clears
+the Triangle boost toggle). This is an
+engineering estimate for alignment, **not** a verified speed under load.
+`wrist_direction` is the requested sign, not measured motion. The modeled
+axial TCP stays fixed; fingers and eccentric loads still sweep space. Verify
+clearance, signs, release and limits unloaded before grasping.
 
 ### Optional standalone USB DualSense input
 
@@ -51,7 +67,9 @@ before use. A held control need not generate evdev changes. Each published
 sample requires a new USB report sequence from that same controller. Missing
 or repeated reports never refresh a command. A disconnect, event loss, read
 failure or >150 ms without new reports requires inspection, Stop and a new
-Start. No Bluetooth or automatic reconnect. Disable the sensor
+Start. A deadman released and re-pressed between samples inhibits activation
+without shutting down the sensor: release both, then press again. No Bluetooth
+or automatic reconnect. Disable the sensor
 and remove its device mapping when switching to an external publisher.
 
 ### Input lifecycle
@@ -175,7 +193,11 @@ states), `input_error`, and the last accepted feedback, not the submitted
 targets. `joints_deg` comes from the encoders. `pose_mm_deg`, `manipulability`
 and `limits` are modeled from the same sample, not independent TCP
 measurements. `gripper_mm` is measured width when enabled; `gripper_closed`
-is the lower-half-of-range heuristic, not grasp confirmation. These fields
+is the lower-half-of-range heuristic, not grasp confirmation. Cross uses this
+heuristic only for the first command after Arm; thereafter it reverses the
+last successfully submitted direction, even for a wide grasp. Cross can open
+a loaded gripper: support the object and use explicit Circle/Square if unsure.
+These fields
 are null until sampled, retained for diagnosis after Disarm and cleared on
 Stop or a new Arm. Also inspect active guards, `limited_joints`,
 `hardware_state`, `tracking_error_deg`, `max_tracking_error_seen_deg`,
