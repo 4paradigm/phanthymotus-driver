@@ -12,13 +12,12 @@ from __future__ import annotations
 
 import math
 import threading
-import sys
 import time
-import types
 import unittest
 
-sys.modules.setdefault("numpy", types.ModuleType("numpy"))
-
+from lowcmd_fixtures import (FakePublisher as _FakePublisher,
+                             fake_lowcmd as _fake_lowcmd,
+                             prime_arm_plugin as _prime_arm_plugin)
 import device
 from device import (ADAM_PRO_JOINTS, ARM_JOINT_CONTROLS, ARM_POSES,
                     HAND_CHANNEL_NAMES, HAND_DEFAULT_CLOSED,
@@ -27,7 +26,6 @@ from device import (ADAM_PRO_JOINTS, ARM_JOINT_CONTROLS, ARM_POSES,
                     ArmControlPlugin, ArmGesturePlugin, HandGesturePlugin,
                     HandPlugin, HeadControlPlugin, WaistControlPlugin,
                     AdamDeviceBundle)
-from test_arm_controls import _FakePublisher, _fake_lowcmd, _prime_arm_plugin
 
 
 class RunningArmMixin:

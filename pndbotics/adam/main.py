@@ -49,7 +49,14 @@ import yaml
 def _load_config() -> dict:
     config_path = os.environ.get("CONFIG_PATH", str(Path(__file__).parent / "config.yaml"))
     with open(config_path) as f:
-        return yaml.safe_load(f)
+        cfg = yaml.safe_load(f)
+    # An explicitly selected process profile, never a runtime takeover switch.
+    backend = os.environ.get("ADAM_HEAD_BACKEND")
+    if backend is not None:
+        if backend not in ("developer_lowcmd", "standing_mpc"):
+            raise ValueError(f"Invalid ADAM_HEAD_BACKEND={backend!r}")
+        cfg["plugins"]["head_servo"].update(enabled=True, backend=backend)
+    return cfg
 
 
 def _resolve_namespace(cfg: dict) -> str:
@@ -255,7 +262,9 @@ def main():
     print(f"[adam] namespace={namespace} variant={variant} mcp_port={mcp_port}")
 
     # DDS init (pnd_sdk_python) — MUST be before rclpy.init() to avoid CycloneDDS/FastDDS conflict
-    dds_domain_id = int(cfg.get("dds_domain_id", 0))
+    from standing_mpc import standing_profile
+    standing = standing_profile(cfg)
+    dds_domain_id = 0 if standing else int(cfg.get("dds_domain_id", 0))
     try:
         from pndbotics_sdk_py.core.channel import ChannelFactoryInitialize
         if network_iface:
@@ -276,12 +285,9 @@ def main():
     dds_lowcmd_pub = None
     plugins_cfg = cfg.get("plugins", {})
     need_lowstate = plugins_cfg.get("state", {}).get("enabled", True)
-    need_arm = plugins_cfg.get("arm", {}).get("enabled", True)
-    need_handstate = (
-        plugins_cfg.get("hand", {}).get("enabled", True)
-        or plugins_cfg.get("hand_state", {}).get("enabled", True)
-    )
-    need_hand_pub = plugins_cfg.get("hand", {}).get("enabled", True)
+    need_arm = not standing and plugins_cfg.get("arm", {}).get("enabled", True)
+    need_hand_pub = not standing and plugins_cfg.get("hand", {}).get("enabled", True)
+    need_handstate = need_hand_pub or plugins_cfg.get("hand_state", {}).get("enabled", True)
     try:
         from pndbotics_sdk_py.core.channel import ChannelSubscriber, ChannelPublisher
         from pndbotics_sdk_py.idl.pnd_adam.msg.dds_ import LowState_, LowCmd_, HandState_, HandCmd_
@@ -333,16 +339,21 @@ def main():
 
     # gRPC client
     grpc_host = os.environ.get("GRPC_HOST", cfg.get("grpc_host", "localhost"))
-    loco_cfg = cfg.get("plugins", {}).get("loco", {})
-    grpc_api = os.environ.get("GRPC_API", loco_cfg.get("grpc_api", "rl")).lower()
-    if grpc_api != "rl":
-        raise ValueError(
-            "Adam bundle supports the RL gRPC API only; set GRPC_API=rl")
-    grpc_port = int(os.environ.get("GRPC_PORT", cfg.get("grpc_port", 50051)))
-    from grpc_client import AdamGrpcClient
-    grpc_client = AdamGrpcClient(grpc_host, grpc_port)
-    grpc_client.connect()
-    print(f"[adam] gRPC {grpc_api} client → {grpc_host}:{grpc_port}")
+    if standing:
+        from standing_mpc import StandingStatus
+        grpc_client = StandingStatus(grpc_host)
+        print(f"[adam] Standing profile: MPC status only at {grpc_host}:6666")
+    else:
+        loco_cfg = cfg.get("plugins", {}).get("loco", {})
+        grpc_api = os.environ.get("GRPC_API", loco_cfg.get("grpc_api", "rl")).lower()
+        if grpc_api != "rl":
+            raise ValueError(
+                "Adam bundle supports the RL gRPC API only; set GRPC_API=rl")
+        grpc_port = int(os.environ.get("GRPC_PORT", cfg.get("grpc_port", 50051)))
+        from grpc_client import AdamGrpcClient
+        grpc_client = AdamGrpcClient(grpc_host, grpc_port)
+        grpc_client.connect()
+        print(f"[adam] gRPC {grpc_api} client → {grpc_host}:{grpc_port}")
 
     # ROS2 — init after DDS to avoid CycloneDDS participant conflict.
     # The MCP server can still expose DDS-only cards when ROS2 is unavailable.
@@ -394,7 +405,7 @@ def main():
     _start_registration(mcp_port, driver_name, "driver")
 
     # MCP HTTP server
-    server = ThreadingHTTPServer(("", mcp_port), make_handler())
+    server = ThreadingHTTPServer(("127.0.0.1" if standing else "", mcp_port), make_handler())
     print(f"[adam] MCP server → http://localhost:{mcp_port}")
 
     def _shutdown(signum, frame):
