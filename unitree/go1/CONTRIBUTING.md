@@ -177,7 +177,7 @@ def move(self, vx, vy, vyaw, gait=1):
 
 - `config.yaml`：加该卡的 `enabled` 开关（及卡自己的参数）。
 - `driver.yaml`：`description` 补上新卡能力（评审/上架看这里）。
-- `Dockerfile`：**新增聚合文件时添加 `COPY <文件名> /work/<文件名>`**（目前 4 个聚合文件 `sensors.py`/`controllers.py`/`ext_devices.py`/`camera.py` 各一行）；用到新系统包（如音频 `alsa-utils`）在 `apt-get install` 里补上；新增 pip 依赖写进 `requirements.txt`（注意版本约束，如 `numpy>=1.20.0`）。
+- `Dockerfile`：**新增聚合文件或独立卡模块时添加 `COPY <文件名> /work/<文件名>`**（目前 4 个聚合文件 `sensors.py`/`controllers.py`/`ext_devices.py`/`camera.py` 外加独立闭环运动模块 `loco_relative_move.py` 各一行；`loco_relative_move.py` 因包含独立位姿追踪、闭环控制与 ACP 完成生命周期而单独成文件）；用到新系统包（如音频 `alsa-utils`）在 `apt-get install` 里补上；新增 pip 依赖写进 `requirements.txt`（注意版本约束，如 `numpy>=1.20.0`）。
 - `deploy/service.yml`：一般不用改，除非新卡需要额外挂载 / 端口 / 环境变量。
 - `main.py`：**需在 `Go1Bundle.__init__` 中添加对应导入和创建逻辑**。
 

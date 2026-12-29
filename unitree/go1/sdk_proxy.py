@@ -193,7 +193,7 @@ class SdkProxy:
 
     def stop_move(self):
         res = self._call("stop_move", timeout=1.0)
-        return res if res is not None else False
+        return res if res is not None else {"stopped": False, "error": "stop_move RPC failed"}
 
     def set_posture(self, mode, euler=(0.0, 0.0, 0.0), body_height=0.0,
                     foot_raise=0.0, speed_level=0):

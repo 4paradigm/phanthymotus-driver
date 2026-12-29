@@ -443,7 +443,7 @@ def save_motion_diagnostics(
     extra_summary: dict | None = None,
     log_prefix: str = "[RelativeMotion]",
     dump_chunks_on_failure: bool = False,
-    max_fallback_log_bytes: int = 16384,
+    max_fallback_log_bytes: int | None = 16384,
 ) -> dict:
     """Persist motion diagnostics locally and keep the ACP summary below 600 chars."""
     if status != "error" and not result.get("error"):
@@ -497,8 +497,9 @@ def save_motion_diagnostics(
         env_dump = os.environ.get("RELATIVE_MOTION_LOG_DIAGNOSTICS_FALLBACK", "").strip().lower() in (
             "1", "true", "yes",
         )
+        within_cap = max_fallback_log_bytes is None or payload_bytes <= max_fallback_log_bytes
         should_dump = bool(payload) and (
-            env_dump or (dump_chunks_on_failure and payload_bytes <= max_fallback_log_bytes)
+            env_dump or (dump_chunks_on_failure and within_cap)
         )
         failure_kind = "diagnostics_serialize_failed" if not payload else "diagnostics_write_failed"
         print(

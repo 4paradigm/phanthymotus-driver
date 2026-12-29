@@ -951,13 +951,13 @@ class TestBasePeerArbitration(unittest.TestCase):
         self.assertFalse(notified.wait(0.05))
         bundle.action_response_sent(started["action_id"])
         self.assertTrue(notified.wait(2.0))
-        # Go1Bundle.dispatch must not inject undeclared `_tool_name` into plugin args.
+        # Go1Bundle.dispatch follows DriverBundle's `_tool_name` contract.
         seen_args = []
 
-        class StrictArgsPlugin:
+        class SpyCardPlugin:
             def get_tool(self):
-                return {"name": "strict_card", "type": "actuator",
-                        "inputSchema": {"additionalProperties": False, "properties": {"action": {"type": "string"}}}}
+                return {"name": "spy_card", "type": "actuator",
+                        "inputSchema": {"properties": {"action": {"type": "string"}}}}
 
             def dispatch(self, action, args):
                 seen_args.append((action, dict(args)))
@@ -966,10 +966,9 @@ class TestBasePeerArbitration(unittest.TestCase):
             def stop(self):
                 pass
 
-        bundle.plugins.append(StrictArgsPlugin())
-        self.assertTrue(bundle.dispatch("strict_card", {"action": "ping", "value": 1})["ok"])
-        self.assertEqual(seen_args, [("ping", {"value": 1})])
-        self.assertNotIn("_tool_name", seen_args[0][1])
+        bundle.plugins.append(SpyCardPlugin())
+        self.assertTrue(bundle.dispatch("spy_card", {"action": "ping", "value": 1})["ok"])
+        self.assertEqual(seen_args, [("ping", {"value": 1, "_tool_name": "spy_card"})])
 
         orig_loco_dispatch = bundle._base_peers[0].dispatch
         loco_seen_args = []
@@ -980,7 +979,7 @@ class TestBasePeerArbitration(unittest.TestCase):
 
         bundle._base_peers[0].dispatch = spy_loco_dispatch
         self.assertTrue(bundle.dispatch("loco", {"action": "info"})["ok"])
-        self.assertEqual(loco_seen_args, [{}])
+        self.assertEqual(loco_seen_args, [{"_tool_name": "loco"}])
         bundle.stop_all()
 
         # Disabled config must not construct loco_relative_move.
