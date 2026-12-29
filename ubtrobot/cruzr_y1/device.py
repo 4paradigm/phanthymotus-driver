@@ -243,6 +243,9 @@ def camera_declarations(topic, fmt, camera_id, name, metadata):
 class CameraPlugin:
     """RGB acquisition/encoding worker owned by a multi-instance camera card."""
     FORMAT = "image/jpeg"
+    # Match the Y1 500 ms observation budget. This covers host receipt to
+    # publication only, not an estimate of sensor or network latency.
+    MAX_RECEIPT_AGE_S = .5
     FRAME_FIELDS = ("stream_id", "frame_id", "timestamp", "width", "height", "encoding", "step", "source")
     Y_LUT = tuple(min(255, max(0, round((v-16)*255/219))) for v in range(256))
     C_LUT = tuple(min(255, max(0, round((v-128)*255/224+128))) for v in range(256))
@@ -423,7 +426,7 @@ class CameraPlugin:
                     raise ValueError('camera_calibration_changed_restart_required')
             if self._stop_event.is_set():
                 return
-            check_receipt_age(timing, max_age_s=0.5)
+            check_receipt_age(timing, max_age_s=self.MAX_RECEIPT_AGE_S)
             self._publisher.publish(msg)
             self._pinned_optics = optics
             self._metadata = metadata
@@ -509,6 +512,7 @@ class CameraPlugin:
         metadata = self._metadata
         result = {"state": state, "age_s": age,
                   "topic_out": [{"topic": self._topic, "format": self.FORMAT}],
+                  "max_receipt_age_s": self.MAX_RECEIPT_AGE_S,
                   "frames_published": self._frames, "frames_replaced": self._frames_replaced,
                   "metadata": dict(metadata), "camera_info": self._camera_info(metadata)}
         if self._last_error:
@@ -875,9 +879,19 @@ class LidarSensorPlugin:
 
     def _scan_interface(self):
         # The physical mount is applied once before publication.
-        return {"schema": "motus.scan/1", "frame_id": "base_link",
-                "points_topic": self._points_topic, "rate_hz": self._hz,
-                "mount_to_base": {"x": 0., "y": 0., "yaw": 0., "source": "chassis_sdk"}}
+        interface = {"schema": "motus.scan/1", "frame_id": "base_link",
+                     "points_topic": self._points_topic, "rate_hz": self._hz,
+                     "mount_to_base": {"x": 0., "y": 0., "yaw": 0., "source": "chassis_sdk"}}
+        if self._self_filter_enabled:
+            # Navi applies a top-level self_filter_box to the float32 wire
+            # points. Describe the mask already applied before rounding without
+            # asking it to drop additional points on the boundary.
+            interface["vendor"] = {"self_filter_box": {
+                "front": LaserSelfFilter.HALF_LENGTH_M,
+                "rear": LaserSelfFilter.HALF_LENGTH_M,
+                "half_width": LaserSelfFilter.HALF_WIDTH_M,
+            }}
+        return interface
 
     def _topics(self):
         return [{"topic": self._points_topic, "format": "sensor/pointcloud",
@@ -1124,6 +1138,9 @@ class LidarSensorPlugin:
                   "native_topic": {"topic": self._topic, "type": "sensor_msgs/msg/LaserScan"},
                   "scans_published": self._scans, "clouds_published": self._clouds,
                   "latest": self._last}
+        # The hardware identifier is not a TF frame. Keep raw scans intact.
+        if result["latest"] and not result["latest"].get("frame_id"):
+            result["native_topic"]["frame_id_error"] = "lidar_scan_frame_missing"
         if self._last_error:
             result["message"] = self._last_error
         return result

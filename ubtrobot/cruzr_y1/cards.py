@@ -1,4 +1,5 @@
 """Cross-driver card contracts and documented ROSA behavior adapters."""
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -8,7 +9,7 @@ import time
 import xml.etree.ElementTree as ET
 from uuid import uuid4
 
-from common.odom import build_interface, build_sample, is_fresh, resolve_stamp_ms
+from common.odom import MAX_CLOCK_SKEW_MS, build_interface, build_sample, is_fresh, resolve_stamp_ms
 from telemetry import display_fields, planar_yaw, source_timing
 from joint_contract import model_path, lift_identity
 from common.vendor_runtime import action_schema, tool
@@ -80,6 +81,14 @@ class LocoStatePlugin(_JsonSensorPlugin):
         if self._ros_twist_frame not in ("body", "odom"):
             raise ValueError("loco_state.ros_twist_frame must be body or odom")
         self._topic = f"/{namespace}/state/odom"
+        # Discovery can precede the first observation. Keep the clock policy
+        # stable and identify the actual source on each sample and snapshot.
+        self._odom_contract = build_interface(
+            provides=["vx", "vy", "wz"], rate_hz=self._hz, pose_drift="unbounded",
+            timing={"stamp_source": "received"})
+        self._odom_contract["topic"] = self._topic
+        self._odom_contract["vendor"] = {"stamp_policy": {
+            "preferred": "robot", "fallback": "received", "max_skew_ms": MAX_CLOCK_SKEW_MS}}
         self._display_topic = f"/{namespace}/loco/state"
         self._display_publisher = None
         self._source_stamp = object()
@@ -100,13 +109,9 @@ class LocoStatePlugin(_JsonSensorPlugin):
         return out
 
     def _odom_interface(self, vendor):
-        # Make the contract available during discovery, before the first poll.
-        # A 500 ms expiry is not a measured bound on transport delay.
-        declaration = build_interface(
-            provides=["vx", "vy", "wz"], rate_hz=self._hz,
-            pose_drift="unbounded", timing={
-                "stamp_source": vendor.get("stamp_source", "received")})
-        declaration["topic"] = self._topic
+        declaration = deepcopy(self._odom_contract)
+        if "stamp_source" in vendor:
+            declaration["timing"]["stamp_source"] = vendor["stamp_source"]
         return declaration
 
     def _ensure_ros(self):

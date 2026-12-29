@@ -139,6 +139,25 @@ class FrontendContracts(unittest.TestCase):
         self.assertEqual((1.25, 0., 0., 0.), struct.unpack_from('<ffff', wire, 8))
         self.assertFalse(card.dispatch('info', {}).get('message'))
 
+    def test_missing_laser_frame_is_reported_without_guessing_tf_and_recovers(self):
+        card, scan = self.laser_card(self_filter_enabled=True)
+        card._publish(scan)
+        missing = dict(scan, mount_error='lidar_scan_frame_unknown')
+        del missing['frame_id'], missing['mount_to_base']
+        card._publish(missing)
+        info = card.dispatch('info', {})
+        self.assertEqual('lidar_scan_frame_missing', info['native_topic']['frame_id_error'])
+        self.assertEqual('lidar_scan_frame_unknown', info['message'])
+        self.assertEqual('', card._publisher.publish.call_args.args[0].header.frame_id)
+        self.assertEqual('', json.loads(card._json_publisher.publish.call_args.args[0].data)['frame_id'])
+        self.assertIsNone(info['latest']['points_frame_id'])
+        card._points_publisher.publish.assert_called_once()
+        card._publish(scan)
+        recovered = card.dispatch('info', {})
+        self.assertNotIn('frame_id_error', recovered['native_topic'])
+        self.assertEqual('base_link', recovered['latest']['points_frame_id'])
+        self.assertEqual(2, recovered['clouds_published'])
+
     def test_bad_scan_rejected_without_publishing_native_or_preview(self):
         card = LidarSensorPlugin({}, 'test', MappingWorker({}), None)
         for bad in ({}, {'ranges': [1], 'angle_increment': 0}):
@@ -184,6 +203,12 @@ class FrontendContracts(unittest.TestCase):
                 self.assertEqual(scan['ranges'][index], native.ranges[index])
             info = card.dispatch('info', {})
             self.assertNotIn('self_filter_box', info['scan_interface'])
+            self.assertEqual(card.get_tool()['scan_interface'], info['scan_interface'])
+            box = info['scan_interface'].get('vendor', {}).get('self_filter_box')
+            if card is enabled:
+                self.assertEqual({'front': .35, 'rear': .35, 'half_width': .35}, box)
+            else:
+                self.assertIsNone(box)
             self.assertEqual(.35, info['self_filter_half_length_m'])
             self.assertEqual(.35, info['self_filter_half_width_m'])
             self.assertEqual(0., info['self_filter_corner_cut_m'])
@@ -212,6 +237,20 @@ class FrontendContracts(unittest.TestCase):
                 for x, y in ((.35001, 0.), (0., .35001), (.35, .35001), (.35001, .35)):
                     self.assertFalse(mask.omit(x*sx, y*sy))
         self.assertEqual(16, mask.removed)
+
+    def test_wire_rounding_does_not_request_a_second_mask_on_the_35cm_edge(self):
+        from laser_self_filter import LaserSelfFilter
+        card, _ = self.laser_card(self_filter_enabled=True)
+        interface = card.get_tool()['scan_interface']
+        edge = interface['vendor']['self_filter_box']['front']
+        # A return outside the mask may round down when encoded as float32.
+        outside = math.nextafter(edge, math.inf)
+        payload = {'points': [{'x': edge, 'y': 0.}, {'x': outside, 'y': 0.}]}
+        mount = {'x': 0., 'y': 0., 'z': 0., 'yaw': 0.}
+        wire = card.pointcloud_bytes(payload, mount, LaserSelfFilter(True))
+        self.assertEqual((16, 1), struct.unpack_from('<II', wire))
+        self.assertLess(struct.unpack_from('<f', wire, 8)[0], edge)
+        self.assertNotIn('self_filter_box', interface)
 
     def test_box_filter_keeps_farther_returns_on_the_same_beams(self):
         card, scan = self.y1_laser({184: .425, 732: .475}, self_filter_enabled=True)

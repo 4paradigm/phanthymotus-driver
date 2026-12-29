@@ -2,7 +2,7 @@
 from copy import deepcopy
 import math
 
-from base_geometry import BASE_HALF_LENGTH, BASE_HALF_WIDTH
+from base_geometry import BASE_HALF_LENGTH, BASE_HALF_WIDTH, DEFAULT_FOOTPRINT_HALF_WIDTH
 from base_servo import descriptor as base_descriptor
 from common.control import parse_descriptor
 from common.vendor_runtime import action_schema, tool
@@ -67,7 +67,7 @@ def _fields(drive: dict) -> dict:
                            '旧配置填 0 时由 Navi 按半宽推算，半宽须至少为 0.35。'},
         'footprint_half_width': {
             'title': '导航姿态半宽 (footprint_half_width)', 'type': 'number',
-            'minimum': 0., 'default': 0.35,
+            'minimum': 0., 'default': DEFAULT_FOOTPRINT_HALF_WIDTH,
             'description': '单位 m。默认估计 0.35。裸底盘半宽 0.30，导航姿态需计入双臂、附件和载荷，'
                            '取中心线到左右最外缘的较大值。填 0 省略整个车身声明。'},
         'turn_radius_m': {
@@ -196,12 +196,17 @@ def definition(settings: dict, drive: dict, raw: dict) -> dict:
     for key in ('speed_preset', 'footprint_source'):
         field = props[key]
         field['oneOf'] = [{'const': item} for item in field.pop('enum')]
-    props['input_topic'] = {'type': 'string', 'description': f'绝对 ROS 话题，默认 {DEFAULT_TOPIC}。'}
+    # Canvas metadata stays out of the action form and the saved settings.
+    props['input_topic'] = {'type': 'string',
+                            'description': f'画布连线话题，默认 {DEFAULT_TOPIC}。resume 时须与 start 的话题一致。'}
+    props['instance_id'] = {'type': 'string',
+                            'description': '画布在 start 时提供的实例 ID。实控 resume 若随附此 ID，将核对当前实例。'}
     schema = action_schema({
         'start': (['input_topic', *fields], '按画布连线启动空跑或等待本次实控确认。'),
         'stop': ([], '停止订阅，实控停车确认后释放底盘。'),
         'pause': ([], '暂停速度流并确认停车，也可取消待确认状态。'),
-        'resume': ([], '关闭空跑时，执行即申请实控。若底盘处于驻车，将以一次零速请求切换到自主模式。'
+        'resume': ([], '仅由操作者确认后执行。画布自动附带 input_topic，实例和连线信息不能验证操作者身份。'
+                       '关闭空跑时，执行即申请实控。若底盘处于驻车，将以一次零速请求切换到自主模式。'
                        '确认已静止且处于自主模式后才接收新指令。'),
         'info': ([], '查看控制接口、速度、时效、底盘回执和里程计反馈。'),
         'config': (list(fields), '支持运行中调参，先清零再接受新帧。实控放宽限制须重新确认，Navi 重启后读取新能力。'),

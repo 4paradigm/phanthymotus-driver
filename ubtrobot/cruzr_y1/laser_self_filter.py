@@ -1,12 +1,14 @@
 """Y1 point-cloud mask and near-return diagnostics in the checked base_link frame."""
 import math
 
+from base_geometry import LASER_BOX_HALF_EXTENT
+
 
 class LaserSelfFilter:
     """Only geometry may omit a point. Raw scan ports are unaffected."""
 
     # The point-cloud mask is independent of the measured Loco footprint.
-    HALF_LENGTH_M = HALF_WIDTH_M = .35
+    HALF_LENGTH_M = HALF_WIDTH_M = LASER_BOX_HALF_EXTENT
     CORNER_CUT_M = 0.
     PROFILE = "y1-base-link-box-350mm"
 

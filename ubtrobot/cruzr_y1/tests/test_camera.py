@@ -189,6 +189,51 @@ class CameraTests(unittest.TestCase):
         card._publisher.publish.assert_not_called()
         self.assertFalse(card._metadata)
 
+    def test_factory_rgbd_recovers_after_late_frame_without_changing_canvas_calibration(self):
+        import sys
+        from types import SimpleNamespace as Obj
+        from device import CameraPlugin, DepthCameraPlugin
+        from telemetry import source_timing
+
+        frame_id = 'head_front_rgbd_color_frame'
+        raw = {'width':640, 'height':360, 'header':{'frame_id':frame_id},
+               'k':[346, 0, 322, 0, 346, 181, 0, 0, 1]}
+        modules = {'std_msgs.msg':Obj(Header=lambda:Obj(stamp=Obj())),
+                   'sensor_msgs.msg':Obj(CompressedImage=lambda:Obj())}
+        for plugin, encoding in ((CameraPlugin, 'YUY2'), (DepthCameraPlugin, '16UC1')):
+            with self.subTest(encoding=encoding), patch.dict(sys.modules, modules), \
+                    patch('telemetry.time.monotonic') as clock:
+                card = plugin({}, 'test', Mock(), None)
+                card._running = True
+                card._publisher = Mock()
+                frame = {'width':640, 'height':360, 'encoding':encoding, 'step':1280,
+                         'data_bytes':bytes(1280*360), 'source':'factory_rosbridge',
+                         'frame_id':frame_id, 'camera_info_raw':raw}
+
+                def send(stamp, received, now):
+                    clock.return_value = now
+                    sample = dict(frame, source_stamp_ns=stamp)
+                    sample['timing'] = source_timing(sample, receipt_monotonic_s=received)
+                    card._publish_frame(sample)
+                    return card._state()
+
+                first = send(1, 10., 10.5)
+                self.assertEqual('running', first['state'])
+                self.assertEqual(.5, first['max_receipt_age_s'])
+                late = send(2, 11., 11.501)
+                self.assertEqual('sensor_receipt_stale_or_future', late['message'])
+                card._publisher.publish.assert_called_once()
+                self.assertEqual(1, late['metadata']['timing']['source_stamp_ns'])
+                fresh = send(3, 12., 12.01)
+                self.assertEqual('running', fresh['state'])
+                self.assertNotIn('message', fresh)
+                self.assertEqual(2, card._publisher.publish.call_count)
+                self.assertEqual(3, fresh['metadata']['timing']['source_stamp_ns'])
+                self.assertEqual(first['camera_info'], fresh['camera_info'])
+                info, = fresh['camera_info']
+                self.assertEqual('ready', info['vendor']['calibration_status'])
+                self.assertEqual((640, 480, 241), (info['width'], info['height'], info['K'][5]))
+
     def test_unconfigured_info_preserves_canvas_output_port_without_fake_topic(self):
         for card in (CameraCard({},'test',Mock(),None),
                      StereoCameraCard({},'test',Mock(),None,'left'),

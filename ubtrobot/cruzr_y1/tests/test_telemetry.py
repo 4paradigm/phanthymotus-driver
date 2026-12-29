@@ -108,6 +108,36 @@ class TimingTests(unittest.TestCase):
                     self.assertEqual(source, card._state()['odom_interface']['timing']['stamp_source'])
                     self.assertFalse(sample['vendor']['timing']['clock_mapping']['verified'])
 
+    def test_odom_clock_fallback_keeps_policy_and_discovery_snapshots_intact(self):
+        from common.odom import parse_interface
+        worker = MappingWorker({})
+        card = LocoStatePlugin({}, 'test', worker, None)
+        initial = card.get_tool()['odom_interface']
+        self.assertEqual({'preferred': 'robot', 'fallback': 'received', 'max_skew_ms': 2000},
+                         initial['vendor']['stamp_policy'])
+        with patch('cards.time') as clock:
+            clock.monotonic.return_value = 10.
+            receipt = 1_798_192_800_000
+            for offset, source in ((30, 'robot'), (3000, 'received'), (50, 'robot')):
+                receipt += 100
+                clock.time_ns.return_value = receipt * 1_000_000
+                raw = {'source_stamp_ns': (receipt - offset) * 1_000_000}
+                raw['timing'] = source_timing(raw, clock.time_ns())
+                worker.replies['chassis.odometry'] = raw
+                card._last = sample = card._read()
+                info = card.dispatch('info', {})
+                iface = info['odom_interface']
+                self.assertEqual(source, parse_interface(iface).timing['stamp_source'])
+                self.assertEqual(source, info['odom_clock']['stamp_source'])
+                self.assertEqual(source, sample['vendor']['stamp_source'])
+                self.assertEqual(receipt - offset if source == 'robot' else receipt, sample['stamp_ms'])
+                self.assertEqual(dict(initial, timing={'stamp_source': source}), iface)
+                self.assertEqual(iface, card.get_tool()['odom_interface'])
+                iface['vendor']['stamp_policy'].clear()
+                iface['provides'].clear()
+        self.assertEqual({'stamp_source': 'received'}, initial['timing'])
+        self.assertEqual(initial['vendor'], card.get_tool()['odom_interface']['vendor'])
+
     def test_feedback_uses_latest_sample_after_preview_status_rpc(self):
         worker = Mock()
         card = LocoStatePlugin({}, 'test', worker, None)

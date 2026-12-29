@@ -157,6 +157,10 @@ class LocoSettingsTests(unittest.TestCase):
         self.assertNotIn('topic_out', card)
         for name in public:
             self.assertEqual([], actions[name]['params'])
+        for key in ('instance_id', 'input_topic'):
+            self.assertEqual('string', schema['properties'][key]['type'])
+            self.assertNotIn(key, card['configSchema']['properties'])
+            self.assertNotIn(key, schema['required'])
         self.assertNotIn('confirm_motion', schema['properties'])
         fields = card['configSchema']['properties']
         self.assertNotIn('confirm_motion', fields)
