@@ -224,7 +224,7 @@ class DeploymentTests(unittest.TestCase):
         nodes = SimpleNamespace(core=SimpleNamespace(audio_subscription_fault=lambda: True))
         speaker = HikvisionSpeakerPlugin(nodes, {"enabled": True}, audio)
         info = speaker.dispatch("info", {})
-        self.assertTrue(info["bridge_subscription_fault"])
+        self.assertNotIn("bridge_subscription_fault", info)
         self.assertTrue(info["restart_required"])
 
 if __name__=="__main__":

@@ -179,6 +179,33 @@ class StreamingTests(unittest.TestCase):
                     server.shutdown()
                     thread.join(2)
 
+    def test_cancel_between_control_requests_runs_only_remaining_rollback(self):
+        from concurrent.futures import CancelledError
+        from unittest.mock import patch
+        with device_server() as (state, audio):
+            transport = audio.transport
+            request = transport._xml
+            for step in range(1, 7):
+                cancel, calls = threading.Event(), []
+
+                def cancel_after_step(method, path, data=None):
+                    result = request(method, path, data)
+                    calls.append((method, path))
+                    if len(calls) == step:
+                        cancel.set()
+                    return result
+
+                with self.subTest(step=step), patch.object(transport, "_xml", cancel_after_step):
+                    with self.assertRaises(CancelledError):
+                        transport.open(cancel)
+                    cleanup = [("PUT", CHANNEL + "/close")] if step == 6 else []
+                    if step >= 4:
+                        cleanup += [("PUT", CHANNEL), ("GET", CHANNEL)]
+                    self.assertEqual(cleanup, calls[step:])
+                    self.assertEqual(state.opens, state.closes)
+                    self.assertEqual(ORIGINAL, state.config)
+                    self.assertIsNone(transport.control)
+
     def test_bundle_shutdown_after_profile_put_skips_channel_open_and_restores(self):
         from unittest.mock import Mock, patch
         from common.vendor_runtime import DriverBundle

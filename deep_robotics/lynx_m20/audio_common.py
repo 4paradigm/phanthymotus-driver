@@ -131,7 +131,7 @@ class AudioActions:
         self.audio = audio
         self.cfg = cfg
         self.error = None
-        self.config_error = None if audio is not None else "audio backend unavailable; check audio.hikvision settings and dependencies"
+        self.config_error = None if audio is not None else "audio transport unavailable; check Driver dependencies"
         self.lock = threading.RLock()
         self._start_intent_lock = threading.Lock()
         self._start_cancel = threading.Event()

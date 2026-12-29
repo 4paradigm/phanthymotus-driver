@@ -70,14 +70,12 @@ class HikvisionSpeakerPlugin(AudioActions):
 
     def _info(self):
         result = self.audio.info()
-        bridge_fault = self._bridge_fault()
         return {**result, "input_topic": self.topic, "frames_written": result["frames"],
                 "volume": self.audio.get_volume(),
                 "chunks_rejected": self.dropped + result.get("chunks_rejected", 0),
                 "bridge_queue_dropped": max(0, self._bridge_drops() - self._bridge_drop_start),
                 "last_error": self.error or result["last_error"],
-                "bridge_subscription_fault": bridge_fault,
-                "restart_required": bridge_fault,
+                "restart_required": self._bridge_fault(),
                 "topic_in": [{"topic": self.topic, "format": FORMAT, "message_type": MESSAGE_TYPE}]
                 if self.topic else []}
 
