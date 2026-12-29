@@ -2302,21 +2302,10 @@ class TestGo1SdkClientAndPackaging(unittest.TestCase):
             {"settle_seconds": 0.05}, "unitree5990", None, client,
             notify=lambda *a, **k: None,
         )
-        small_result = {"error": "boom", "motion_trace": exported, "pad": "x" * 500}
-        large_result = {"error": "boom", "motion_trace": exported, "pad": "x" * 20000}
+        large_result = {"error": "boom", "motion_trace": exported, "pad": "x" * 2000}
 
-        # Go1 bounded fallback dumps reconstructable chunks for small traces (<= 16 KiB),
-        # matching G1, and omits chunks for oversized traces (> 16 KiB) by default.
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("RELATIVE_MOTION_LOG_DIAGNOSTICS_FALLBACK", None)
-            with patch.object(Path, "mkdir", side_effect=OSError("read-only filesystem")), \
-                    patch("builtins.print") as output:
-                small_summary = card._save_diagnostics("go1_rel_small", "error", small_result)
-        self.assertIn("see container log", small_summary["diagnostics_error"])
-        small_chunks = [call.args[0].split(" ", 3)[3] for call in output.call_args_list
-                        if call.args[0].startswith("[RelativeMotionData]")]
-        self.assertEqual(json.loads("".join(small_chunks))["result"], small_result)
-
+        # Default Go1 diagnostics write failure logs a single compact line (bytes=/chunks=),
+        # with zero [RelativeMotionData] log dump lines unless the env flag is set.
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("RELATIVE_MOTION_LOG_DIAGNOSTICS_FALLBACK", None)
             with patch.object(Path, "mkdir", side_effect=OSError("read-only filesystem")), \

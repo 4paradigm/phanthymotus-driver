@@ -74,7 +74,7 @@ def make_plugin(plugin_config, namespace, executor, client):
 | `get_tool(self)` | 声明这张卡的 MCP 工具（`name`/`type`/`description`/`inputSchema`/可选 `topic_out`） | 一个 dict（多工具卡可改实现 `get_tools()` 返回 list） |
 | `start(self)` / `stop(self)` | 生命周期钩子 | — |
 | `dispatch(self, action, args)` | 处理一次调用 | plain dict 或 `None`（`None` = 未知 action） |
-| `is_busy(self, snapshot=None)` | **仅 `x-resource: "base"` 控制卡必选**：回报当前是否正在驱动底盘（含定时任务、0.5 s 无定时速度看门狗 `MOVE_WATCHDOG_S`、未确认停机及待稳定姿态；其中未确认停机与待稳定姿态不按墙钟过期，可复用调用方传入的 `snapshot` 避免阻塞 SDK IPC） | `bool` |
+| `is_busy(self, snapshot=None)` | **仅 `x-resource: "base"` 控制卡必选**：回报当前是否正在驱动底盘（含定时任务、0.5 s 无定时速度看门狗 `MOVE_WATCHDOG_S`、未确认停机及待稳定姿态；其中未确认停机与待稳定姿态不按墙钟过期，若姿态未收敛可调用 `loco.stop` 或 `loco_relative_move.stop_move` 解除，可复用调用方传入的 `snapshot` 避免阻塞 SDK IPC） | `bool` |
 | `stop_for_handoff(self)` | **仅含 `stop` 动作的 `x-resource: "base"` 控制卡必选**：响应 `loco_relative_move.stop_move` 交接并立即停机 | plain dict（`{"ok": True, ...}`） |
 | `busy_reason(self)` | **可选（`x-resource: "base"` 控制卡）**：返回当前忙碌原因的人类可读说明，供 `BASE_BUSY` 透出 `peer_reason` | `str` |
 

@@ -37,10 +37,9 @@ _TROT = 1
 VX_MAX_LOCO, VY_MAX_LOCO = 1.0, 0.8
 VYAW_MAX_DEG_LOCO = 90.0
 DURATION_MAX_LOCO = 300.0
-M_IDLE_LOCO = 0
 M_FORCE_STAND_LOCO, M_STAND_DOWN_LOCO, M_STAND_UP_LOCO, M_DAMP_LOCO, M_RECOVERY_LOCO = 1, 5, 6, 7, 8
 _POSTURE_SETTLED_MODES_LOCO = {
-    # Exclude M_IDLE_LOCO (0): an idle HighState packet received milliseconds after
+    # Exclude idle (mode 0): an idle HighState packet received milliseconds after
     # set_posture() can reflect the pre-command state before the robot finishes standing.
     M_STAND_UP_LOCO: frozenset({M_FORCE_STAND_LOCO, M_STAND_UP_LOCO}),
     M_FORCE_STAND_LOCO: frozenset({M_FORCE_STAND_LOCO}),
@@ -243,6 +242,32 @@ class LocoPlugin:
             },
         }
 
+    def _apply_posture(self, action, mode):
+        """Send a posture command and update fail-closed pending-posture bookkeeping."""
+        # Hold posture as busy (fail-closed) until fresh HighState.mode confirms a
+        # settled mode or an explicit stop clears it; never expire by wall clock.
+        with self._tlock:
+            self._pending_posture_mode = mode
+            self._pending_posture_since = time.monotonic()
+        try:
+            reply = self._client.set_posture(mode)
+        except Exception:
+            reply = None
+        if (not isinstance(reply, dict) or reply.get("error")
+                or type(reply.get("mode")) is not int or reply["mode"] != mode):
+            with self._tlock:
+                self._stop_unconfirmed = True
+            return {"ok": False, "card": CARD_LOCO, "action": action,
+                    "code": "POSTURE_UNCONFIRMED",
+                    "error": "SDK did not acknowledge the requested posture"}
+        if action == "damp":
+            with self._tlock:
+                self._move_busy_until = 0.0
+        return {"ok": True, "card": CARD_LOCO, "action": action,
+                "control_level": CONTROL_LEVEL_LOCO,
+                "applied": {"mode": mode}, "timestamp_ms": _ms_loco(),
+                "sdk_acknowledged": True, "posture_confirmed_by_feedback": False}
+
     def dispatch(self, action, args):
         if action in ("damp", "stand_down"):
             # Signal preemption immediately and bound _dispatch_lock wait (<= 0.2 s)
@@ -258,29 +283,9 @@ class LocoPlugin:
                 finally:
                     self._dispatch_lock.release()
             # Lock still held by a stalled RPC: issue ONLY the emergency posture
-            # command and posture bookkeeping without re-entering _dispatch() unlocked.
+            # via the shared helper without re-entering _dispatch() unlocked.
             mode = M_DAMP_LOCO if action == "damp" else M_STAND_DOWN_LOCO
-            with self._tlock:
-                self._pending_posture_mode = mode
-                self._pending_posture_since = time.monotonic()
-            try:
-                reply = self._client.set_posture(mode)
-            except Exception:
-                reply = None
-            if (not isinstance(reply, dict) or reply.get("error")
-                    or type(reply.get("mode")) is not int or reply["mode"] != mode):
-                with self._tlock:
-                    self._stop_unconfirmed = True
-                return {"ok": False, "card": CARD_LOCO, "action": action,
-                        "code": "POSTURE_UNCONFIRMED",
-                        "error": "SDK did not acknowledge the requested posture"}
-            if action == "damp":
-                with self._tlock:
-                    self._move_busy_until = 0.0
-            return {"ok": True, "card": CARD_LOCO, "action": action,
-                    "control_level": CONTROL_LEVEL_LOCO,
-                    "applied": {"mode": mode}, "timestamp_ms": _ms_loco(),
-                    "sdk_acknowledged": True, "posture_confirmed_by_feedback": False}
+            return self._apply_posture(action, mode)
         pre_snap = None
         start_epoch = None
         # Fetch any posture-settlement snapshot OUTSIDE _dispatch_lock so an
@@ -409,27 +414,7 @@ class LocoPlugin:
             "recovery_stand": M_RECOVERY_LOCO,
             "damp": M_DAMP_LOCO,
         }[action]
-        # Hold posture as busy (fail-closed) until fresh HighState.mode confirms a
-        # settled mode or an explicit stop clears it; never expire by wall clock.
-        with self._tlock:
-            self._pending_posture_mode = mode
-            self._pending_posture_since = time.monotonic()
-        try:
-            reply = c.set_posture(mode)
-        except Exception:
-            reply = None
-        if (not isinstance(reply, dict) or reply.get("error")
-                or type(reply.get("mode")) is not int or reply["mode"] != mode):
-            with self._tlock:
-                self._stop_unconfirmed = True
-            return {"ok": False, "card": CARD_LOCO, "action": action,
-                    "code": "POSTURE_UNCONFIRMED",
-                    "error": "SDK did not acknowledge the requested posture"}
-        if action == "damp":
-            with self._tlock:
-                self._move_busy_until = 0.0
-        return {**ok({"mode": mode}), "sdk_acknowledged": True,
-                "posture_confirmed_by_feedback": False}
+        return self._apply_posture(action, mode)
 
 
 def make_loco(plugin_config, namespace, executor, client):

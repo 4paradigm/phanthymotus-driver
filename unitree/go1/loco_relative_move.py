@@ -1040,7 +1040,6 @@ class LocoRelativeMovePlugin:
             result,
             extra_summary={"card": self.PREFIX},
             log_prefix="[loco_relative_move]",
-            dump_chunks_on_failure=True,
         )
 
     def _run(self, job: dict, target: dict) -> None:
