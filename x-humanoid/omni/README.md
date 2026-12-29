@@ -28,6 +28,7 @@ host (Ubuntu 24.04, ROS 2 Jazzy, domain 0)          this container (ros-base Hum
 | `main.py` | which plugins exist, in start order |
 | `omni_state.py` | `OmniTelemetryHub` (one subscriber per vendor topic, shared by every card), `StatePlugin`, `LocoStatePlugin`, `LidarPlugin` |
 | `loco.py` | `loco` (velocity) and `switch_mode` (FSM transitions), all motion gates |
+| `omni_preview.py` | Core 域的 Navi 速度预览和原厂腰部速度诊断 |
 | `joints_spec.py` | joint table, FSM names, `walk_mode` / SBUS enums |
 | `host_services.py` | starting and watching the host systemd units |
 | `camera.py` | optional chest RealSense D455 bridge — **disabled, not yet run on a robot** |
@@ -39,12 +40,23 @@ host (Ubuntu 24.04, ROS 2 Jazzy, domain 0)          this container (ros-base Hum
 | `model` | resource | URDF (`resource/omni_model.urdf`) |
 | `joints`, `imu`, `posture`, `battery`, `motors`, `power_board`, `remote_event` | sensor | from `/body/status`, `/power/status`, `/sbus_data/event` |
 | `loco_state` | sensor | `motus.odom/1` + FSM state |
+| `loco_servo` | actuator | 只读预览 Navi 指令与腰部反馈，不运动、不停车 |
 | `lidar_cloud` | sensor | Livox Mid-360, `sensor/pointcloud`, rotated upright, ≤3000 points/frame |
 | `loco` | actuator | `move` / `stop_move` / `get_motion_state`; `vyaw` in deg/s |
 | `switch_mode` | actuator | FSM transitions, see below |
 | `camera_rgb`, `camera_depth` | sensor | only when `plugins.camera.enabled: true` (build with `--build-arg INSTALL_CAMERA_DEPS=1`) |
 
 `driver.yaml`'s `cards:` must match the default tools; a test enforces it.
+
+## 用 Navi 检查底盘速度接线（只读）
+
+1. 驱动启动时读取 `config.yaml`。随包配置和缺少 `plugins.loco_servo` 的旧挂载都默认注册。将 `plugins.loco_servo.enabled` 设为布尔值 `false`，下次启动后隐藏。预览不需要开启 `loco`，也不切换模式、申请控制权或启动宿主服务。整个驱动原有的宿主服务管理和实动卡各自独立，见下文。
+2. 在画布搜索天骄 Omni 的 `loco_servo`，只把 Navi 的第 0 路 `cmd`（`control/velocity`）接到本卡。不要接 `head_cmd` 或并接实动卡。要给 Navi 提供里程计，另将 `loco_state` 的 `state/odom` 连接到其里程计输入。先启动所需传感器，再启动接好线的预览和 Navi。
+3. 在 `info` 核对 `state=ready`、话题、`dry_run=true` 与 `physical_output=false`。预览只在 Core 域订阅，检查来源、序号、有效期、观测时间与指令范围。收到有效帧后 `accepted` 增加，`preview` 按 `base_link` 的 `[vx, vy, vz, wx, wy, wz]` 顺序显示限步结果。预览策略见 `control_interface.limits`，不代表机体额定值。拒绝帧时核对 `rejected` 和 `reason`。指令过期后再查应为全零。
+4. `feedback` 来自现有的 `plugins.loco_state.status_topic` 缓存，默认 `/hric/motion/status`。读最新一帧 `MotionStatus.velocity` 的 `linear.x`、`linear.y` 和 `angular.z`，分别为腰部坐标系的前后与横向速度（m/s）和偏航速度（rad/s）。这与 `loco_state` 的窗口均值不同。腰部和 `base_link` 之间没有经验证的变换，不计算跟踪误差或推断停稳。
+5. `feedback.age_s` 是单调时钟计量的接收时长，`sample_age_s` 按原厂时间戳和本机墙钟计算，要求两端时钟同步。两者均不得超过 `plugins.loco_state.stale_timeout_s`（默认 0.5 秒）。`state` 会区分未收到、过期、时间戳异常、坐标系冲突及运控错误。缺轴或无效值返回 `null`。有效单轴仍可单独核对，过期数值只供追溯。
+6. 仅在有腰部实测依据时，按轴在 `plugins.loco_servo.waist_limits` 下填写 `vx_m_s`、`vy_m_s`、`wz_rad_s` 的 `[下限, 上限]`（有限数值，范围含零），下次启动生效。核对 `feedback.axes` 的值、单位、限值及 `over_limit`。无阈值、阈值无效或该轴反馈不可信时，超限结论为 `null`。无效配置见 `invalid_limits`。不要直接套用 `loco.move` 的底盘限值或角度制 `vyaw`。
+7. 在预览卡上用 `pause` 暂停、`resume` 等待新帧、`stop` 退订。换线前先停止预览。上述操作不会制动机器人。设置 `dry_run=false` 也不能启用实动。
 
 ## Motion model
 

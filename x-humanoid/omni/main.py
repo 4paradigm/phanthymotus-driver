@@ -52,6 +52,10 @@ def build_plugins(cfg: dict, namespace: str, ros2, *, hub=None, motion_backend=N
     if camera_cfg.get("enabled", False):
         from camera import CameraPlugin
         plugins.append(CameraPlugin(camera_cfg, namespace, ros2))
+    preview_cfg = plugins_cfg.get("loco_servo", {})
+    if isinstance(preview_cfg, dict) and preview_cfg.get("enabled", True) is True:
+        from omni_preview import build_preview
+        plugins.append(build_preview(ros2, hub, preview_cfg, loco_state_cfg))
     plugins.append(HostServiceSupervisor(cfg.get("host_services"), hub))
     if loco_cfg.get("enabled", True):
         backend = motion_backend or OmniMotionBackend(

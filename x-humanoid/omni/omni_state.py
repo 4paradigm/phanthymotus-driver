@@ -672,6 +672,7 @@ class OmniTelemetryHub:
         is_console = bool(msg.is_console_control)
         self.ingest_motion_dict({
             "vendor_stamp_ms": _ros_stamp_ms(msg.header),
+            "vendor_frame_id": getattr(msg.header, "frame_id", ""),
             "received_ms": int(time.time() * 1000),
             "walk_mode": int(msg.walk_mode),
             "walk_mode_name": walk_mode_name(int(msg.walk_mode)),
@@ -714,6 +715,12 @@ class OmniTelemetryHub:
             if self._motion is None:
                 return None, None
             return self._motion, max(0.0, time.monotonic() - self._motion_mono)
+
+    def motion_preview_snapshot(self) -> tuple[str, dict | None, float | None]:
+        """Expose the original receive age, including clock errors, without refreshing it."""
+        with self._lock:
+            age = time.monotonic() - self._motion_mono if self._motion is not None else None
+            return self._status_topic, self._motion, age
 
     def get_sbus(self) -> tuple[dict | None, float | None]:
         with self._lock:

@@ -23,6 +23,7 @@ cards:
   - { name: power_board,    type: sensor }
   - { name: remote_event,   type: sensor }
   - { name: loco_state,     type: sensor }
+  - { name: loco_servo,     type: actuator }
   - { name: loco,           type: actuator }
   - { name: switch_mode,    type: actuator }
   - { name: lidar_cloud,    type: sensor }
