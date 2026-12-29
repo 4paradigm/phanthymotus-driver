@@ -1011,18 +1011,23 @@ Inspire hands (`/inspire_hand/ctrl/{left,right}_hand`, domain 0) through
   `start`/`resume` preempt active `hand_imitate` streams, and `hand_imitate`
   refuses `execute`/`resume` while `hand` motion is in flight or `servo` is
   streaming.
-- **Shared speed ceiling & measured thresholds (`192.168.11.9`)**: enforces the
-  same `HAND_MAX_VELOCITY = 3.5` (normalised closure / s) declared in
-  `device.py` and shared with `servo.py`, grounded in `/inspire_hand/state`
-  measurements (24.8 Hz) during native firmware `hand.open_palm` ↔ `hand.fist`
-  full strokes (0→1 close in 0.48 s; sustained 100 ms mid-stroke speed
-  3.10–3.63 /s across the four fingers, 3.92 /s thumb bend). Per-frame slewing
-  scales with actual elapsed `dt` (`0.9 * HAND_MAX_VELOCITY * dt`, capped by
-  `max_step: 0.30`, `max_hz: 30`) so variable pose rates stay smooth without
-  exceeding the hard velocity limit in `ControlSink`. With head RGB on
-  `RELIABLE depth=1`, `array('B')` JPEG buffer, and dedicated `executor_rgb`,
-  head camera runs ~24 Hz and `capture_to_command_ms` measured ~126 ms typical /
-  192–276 ms p99 (`max_obs_age_ms: 300`, `watchdog_ms: 600`, `ema_alpha: 0.90`,
-  `deadband: 0.025`). Inspect `info.capture_to_command_ms`, `info.counters`,
-  `info.control_stream`, and `info.rejects` on commissioning.
+- **Measured per-finger speed ceiling & thresholds (`192.168.11.9`)**: enforces
+  per-finger `INSPIRE_HAND_MAX_VELOCITIES = [3.0, 3.0, 3.0, 2.8, 3.0, 2.3]`
+  (normalised closure / s in `FINGER_NAMES` order) declared in `device.py` —
+  each finger capped with >=10% margin below its measured native firmware
+  sustained 100 ms mid-stroke speed on `/inspire_hand/state` (24.8 Hz, 2,297
+  samples during `hand.open_palm` ↔ `hand.fist`: `little=3.49`, `ring=3.63`,
+  `middle=3.61`, `index=3.10`, `thumb_bend=3.92`, `thumb_rotation=2.58`; full
+  0→1 close in 0.48 s), while `servo.py` retains its original conservative
+  `2.0 /s` ceiling. `max_delta_per_step` is derived as
+  `min(max_step=0.20, velocity / expected_hz)` (`expected_hz: 16`, matching
+  `servo.py`'s `speed * period` convention); step 1 and the first step after
+  any watchdog hold/pause are capped to `0.9 * velocity / max_hz` (`max_hz: 30`)
+  so silence recovery never jumps. With head RGB on `RELIABLE depth=1`,
+  `array('B')` JPEG buffer, and dedicated `executor_rgb`, head camera runs
+  ~24 Hz and `capture_to_command_ms` measured ~126 ms typical / 192–236 ms p99
+  (`max_obs_age_ms: 300`, `watchdog_ms: 600` above observed ~384 ms jitter
+  gaps, `ema_alpha: 0.90`, `deadband: 0.025`). Inspect
+  `info.capture_to_command_ms`, `info.counters`, `info.control_stream`, and
+  `info.rejects` on commissioning.
 

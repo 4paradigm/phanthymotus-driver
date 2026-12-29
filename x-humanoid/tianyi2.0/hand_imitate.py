@@ -12,8 +12,8 @@ from uuid import uuid4
 
 from common.control import ControlSink
 from device import (
-    HAND_MAX_VELOCITY,
-    HandPlugin,
+    FINGER_NAMES,
+    INSPIRE_HAND_MAX_VELOCITIES,
     _RELIABLE_QOS,
     _inspire_hand_command,
     _inspire_hand_state_to_closure,
@@ -22,7 +22,7 @@ from device import (
 POSE_INPUT_CONTRACT = {
     "id": "motus.pose2d.timestamped/1",
     "format": "sensor/pose2d",
-    "required": ["persons", "timestamp", "image_stamp"],
+    "required": ["persons", "image_stamp"],
     "image_stamp": "finite positive Unix camera capture seconds; same host clock (no publish-time fallback)",
     "hand_image_stamp": "per-person {left, right} capture seconds matching image_stamp (cached/held hands are ignored)",
     "hands": "59 keypoints: body17, left21, right21",
@@ -44,16 +44,19 @@ def _finite(x):
 @dataclass(frozen=True)
 class Settings:
     max_hz: float = 30.0
+    expected_hz: float = 16.0
     ema_alpha: float = 0.90
     deadband: float = 0.025
-    max_step: float = 0.30
+    max_step: float = 0.20
     open_ref: float = 0.12
     fist_ref: float = 0.65
     thumb_bend_max: float = 0.95
     thumb_rotation_max: float = 0.75
     # Measured on Tianyi 2.0 (192.168.11.9):
-    # - obs_age_ms p99 = 184-216 ms, capture_to_command_ms p99 = 192-276 ms -> max_obs_age_ms = 300 (matches servo.py).
-    # - watchdog_ms = 600 avoids false holds during brief hand misses.
+    # - obs_age_ms p99 = 193 ms, capture_to_command_ms max = 253 ms -> max_obs_age_ms = 300 (matches servo.py).
+    # - Brief occlusion/jitter gaps measured up to ~384 ms; in joint_position mode a
+    #   missed frame already holds position, so watchdog_ms = 600 sets the hold-announce
+    #   and arbitration-holder window above normal jitter.
     watchdog_ms: int = 600
     max_obs_age_ms: int = 300
     future_tolerance_ms: int = 50
@@ -61,23 +64,33 @@ class Settings:
     feedback_max_age_ms: int = FEEDBACK_MAX_AGE_MS
 
     @property
-    def step_limit(self):
-        return self.max_step
+    def step_limits(self):
+        # Derived from per-finger INSPIRE_HAND_MAX_VELOCITIES / expected_hz
+        # (matching servo.py's speed * period convention), capped by max_step.
+        return [
+            min(self.max_step, round(v / self.expected_hz, 6))
+            for v in INSPIRE_HAND_MAX_VELOCITIES
+        ]
 
     @property
-    def min_period_step(self):
-        # Guaranteed step headroom at max_hz (10% below HAND_MAX_VELOCITY so
-        # integer-ms dt truncation in ControlSink never causes velocity rejects).
-        return min(self.max_step, round(VELOCITY_MARGIN * HAND_MAX_VELOCITY / self.max_hz, 6))
+    def min_period_steps(self):
+        # Single-period step at max_hz with 10% margin below INSPIRE_HAND_MAX_VELOCITIES
+        # (enforced on step 1 and on the first step after any hold/pause/preempt).
+        return [
+            min(self.max_step, round(VELOCITY_MARGIN * v / self.max_hz, 6))
+            for v in INSPIRE_HAND_MAX_VELOCITIES
+        ]
 
     def __post_init__(self):
         if not all(_finite(v) for v in vars(self).values()):
             raise ValueError("hand_imitate requires finite numeric settings")
-        if not (self.max_hz > 0 and self.watchdog_ms >= 1 and self.max_obs_age_ms >= 1
+        if not (self.max_hz > 0 and 0 < self.expected_hz <= self.max_hz
+                and self.watchdog_ms >= 1 and self.max_obs_age_ms >= 1
                 and self.feedback_max_age_ms >= 1
                 and 0 <= self.future_tolerance_ms <= 500
                 and 0 < self.ema_alpha <= 1 and 0 < self.max_step <= 1
-                and 0 <= self.deadband < self.min_period_step and 0 <= self.open_ref < self.fist_ref <= 1
+                and 0 <= self.deadband < min(self.min_period_steps)
+                and 0 <= self.open_ref < self.fist_ref <= 1
                 and 0 <= self.thumb_bend_max <= 1.0 and 0 <= self.thumb_rotation_max <= 0.85
                 and 0 <= self.min_hand_visibility <= 1):
             raise ValueError("invalid hand_imitate rate, filter or calibration")
@@ -85,14 +98,14 @@ class Settings:
     def descriptor(self):
         return {
             "control_interface": "motus.control/1", "mode": "joint_position",
-            "dof": 6, "joint_names": list(HandPlugin._FINGER_NAMES),
+            "dof": 6, "joint_names": list(FINGER_NAMES),
             "units": {"angle": "normalized"},
             "limits": {"lower": [0.0] * 6,
                        "upper": [1.0] * 4 + [self.thumb_bend_max, self.thumb_rotation_max],
-                       "max_velocity": [HAND_MAX_VELOCITY] * 6,
-                       "max_delta_per_step": [self.step_limit] * 6},
-            # Measured camera/head ~24 Hz, pose ~16-24 Hz on Tianyi 2.0.
-            "rate": {"max_hz": self.max_hz, "expected_hz": min(24.0, self.max_hz),
+                       "max_velocity": list(INSPIRE_HAND_MAX_VELOCITIES),
+                       "max_delta_per_step": list(self.step_limits)},
+            # Measured camera/head ~24 Hz, pose with hands ~16-24 Hz on Tianyi 2.0.
+            "rate": {"max_hz": self.max_hz, "expected_hz": self.expected_hz,
                      "watchdog_ms": self.watchdog_ms, "max_obs_age_ms": self.max_obs_age_ms},
             "force_torque": None,
         }
@@ -223,6 +236,7 @@ class _Hand:
 
     def _hold(self):
         self.ema = None
+        self.last_sink_ms = None
         self.needs_rebase = True
 
     def _apply(self, values, gripper):
@@ -246,20 +260,23 @@ class _Hand:
         ema = target if self.ema is None else [
             a + alpha * (b - a) for a, b in zip(self.ema, target)
         ]
-        # Scale per-frame slew by actual elapsed dt (matching ControlSink's
-        # integer-ms clock) so lower pose FPS keeps full smooth velocity up to
-        # max_step while higher FPS stays 10% below HAND_MAX_VELOCITY. On the
-        # first command before ControlSink has a prior timestamp, cap to one
-        # min-period step so the declared velocity ceiling holds from step one.
+        # Scale per-frame slew by elapsed dt capped to one expected_hz period so
+        # variable pose FPS stays smooth while never exceeding max_delta_per_step.
+        # On step 1 and on the first step after any hold/pause/preempt
+        # (last_sink_ms is None), cap to min_period_steps so there is no jump
+        # right after silence.
         now_ms = int(now * 1000)
         if self.last_sink_ms is None:
-            max_delta = self.cfg.min_period_step
+            deltas = self.cfg.min_period_steps
         else:
-            eff_dt = max(0.0, (now_ms - self.last_sink_ms) / 1000.0)
-            max_delta = min(self.cfg.step_limit, VELOCITY_MARGIN * HAND_MAX_VELOCITY * eff_dt)
+            eff_dt = min(1.0 / self.cfg.expected_hz, max(0.0, (now_ms - self.last_sink_ms) / 1000.0))
+            deltas = [
+                min(limit, VELOCITY_MARGIN * vel * eff_dt)
+                for limit, vel in zip(self.cfg.step_limits, INSPIRE_HAND_MAX_VELOCITIES)
+            ]
         slewed = [
-            old + max(-max_delta, min(max_delta, new - old))
-            for old, new in zip(self.last, ema)
+            old + max(-delta, min(delta, new - old))
+            for old, new, delta in zip(self.last, ema, deltas)
         ]
         values = [
             old if abs(new - old) < self.cfg.deadband else new
@@ -364,7 +381,10 @@ class _Stream:
         other_person_seen = False
         locked = self.confirmed_person_id if self.state == "running" else None
         for person in persons:
-            if not isinstance(person, dict) or not isinstance(person.get("keypoints"), list):
+            if not isinstance(person, dict):
+                continue
+            if not isinstance(person.get("keypoints"), list):
+                body_only = True
                 continue
             points = person["keypoints"]
             if len(points) < 59:
@@ -551,6 +571,7 @@ class TianyiHandImitatePlugin:
                     stream.confirmed_person_id = None
                     for hand in stream.hands.values():
                         hand.ema = None
+                        hand.last_sink_ms = None
                         hand.needs_rebase = True
                     stream.rejects.append(f"preempted by {reason}")
                     paused += 1
@@ -652,6 +673,7 @@ class TianyiHandImitatePlugin:
                         stream.confirmed_person_id = None
                         for hand in stream.hands.values():
                             hand.ema = None
+                            hand.last_sink_ms = None
                             hand.needs_rebase = True
                     else:
                         stream.state = "idle"

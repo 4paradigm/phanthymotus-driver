@@ -5076,14 +5076,13 @@ class WaistPlugin:
 # HandPlugin (actuator)
 # ══════════════════════════════════════════════════════════════════════════════
 
-# Fingers: normalised closure / s on `/inspire_hand/ctrl/{left,right}_hand`.
-# Measured on Tianyi 2.0 (192.168.11.9) via `/inspire_hand/state/{left,right}_hand`
-# (24.8 Hz) during native firmware `hand.open_palm` <-> `hand.fist` full strokes:
-# 0->1 close takes 0.48 s (0.15<->0.85 open 2.17 /s avg), with sustained 100 ms
-# mid-stroke speed 3.10-3.63 /s across the four fingers (3.92 /s thumb_bend).
-# Shared by both streaming cards (`servo` and `hand_imitate`) so they enforce
-# the same hardware-grounded ceiling on the Inspire fingers.
-HAND_MAX_VELOCITY = 3.5
+# Measured native firmware sustained 100 ms mid-stroke speed (normalised
+# closure / s) on Tianyi 2.0 (192.168.11.9, /inspire_hand/state, 24.8 Hz,
+# 2,297 samples) during hand.open_palm <-> hand.fist (full 0->1 close 0.48 s):
+#   little=3.49, ring=3.63, middle=3.61, index=3.10, thumb_bend=3.92, thumb_rotation=2.58
+# Capped with >=10% margin below every finger's measured firmware cruise speed
+# (in FINGER_NAMES order) for continuous hand imitation.
+INSPIRE_HAND_MAX_VELOCITIES = [3.0, 3.0, 3.0, 2.8, 3.0, 2.3]
 
 
 def _inspire_hand_command(angles: list):
@@ -5415,6 +5414,12 @@ class HandPlugin:
                 results[s] = {"ok": False, "message": str(e)}
                 ok = False
         return {"ok": ok, "card": "hand", "action": "calibrate", "results": results}
+
+
+# Public alias of the 6-finger joint-order contract shared by device.py,
+# servo.py, and hand_imitate.py (defined after HandPlugin so AST-only tests
+# extracting HandPlugin remain self-contained).
+FINGER_NAMES = HandPlugin._FINGER_NAMES
 
 
 # ══════════════════════════════════════════════════════════════════════════════

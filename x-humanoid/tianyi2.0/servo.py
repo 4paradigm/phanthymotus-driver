@@ -53,7 +53,7 @@ import time
 from common.control import ControlSink, Verdict, parse_descriptor
 
 from device import (
-    HAND_MAX_VELOCITY,
+    FINGER_NAMES,
     _RATED_MOTOR_CURRENT_A,
     _RELIABLE_QOS,
     _inspire_hand_state_to_closure,
@@ -66,13 +66,16 @@ from device import (
 # and sends a calmer value as the per-command speed.
 ARM_MAX_VELOCITY = 1.5
 ARM_COMMAND_SPEED = 0.5
+# Fingers: full travel in half a second. There is no vendor figure for this, so
+# it is deliberately conservative rather than invented precision (kept at 2.0
+# for the bimanual VLA servo path until servo itself is validated faster).
+HAND_MAX_VELOCITY = 2.0
 
 DEFAULT_EXPECTED_HZ = 30.0
 MAX_HZ = 50.0
 WATCHDOG_MS = 200
 MAX_OBS_AGE_MS = 300
 
-FINGER_NAMES = HandPlugin._FINGER_NAMES
 ARM_JOINTS = ArmPlugin._JOINT_NAMES
 
 LEFT_ARM = slice(0, 7)

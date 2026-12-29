@@ -164,8 +164,8 @@ def test_geometry(rig):
 ])
 def test_mapping_and_polarity(rig, side, mirror, closed):
     rig.run(bound_side=side, mirror=mirror)
-    # First write from open baseline is step-clamped; converge over ceil(1/step_limit)+1 frames.
-    steps = math.ceil(1.0 / rig.mod.Settings().step_limit) + 1
+    # First write from open baseline is step-clamped; converge over ceil(1/min_step)+2 frames.
+    steps = math.ceil(1.0 / min(rig.mod.Settings().step_limits)) + 2
     for _ in range(steps):
         rig.send(person(left=True))
     for robot in (("left", "right") if side == "both" else (side,)):
@@ -233,7 +233,8 @@ def test_gate_and_pause(rig):
     assert rig.call("execute", confirm_motion=True)["state"] == "running"
     assert not rig.messages()
     assert rig.send(person(True))
-    assert rig.messages()[-1].position[0] == pytest.approx(1.0 - rig.mod.Settings().min_period_step)
+    first_step = rig.mod.Settings().min_period_steps[0]
+    assert rig.messages()[-1].position[0] == pytest.approx(1.0 - first_step)
     rig.call("pause")
     assert not rig.send(person(True))
     assert "error" in rig.call("resume")
@@ -241,11 +242,12 @@ def test_gate_and_pause(rig):
     assert rig.call("resume", confirm_motion=True)["state"] == "running"
     assert len(rig.messages()) == 1
     assert rig.send(person(True))
-    assert rig.messages()[-1].position[0] == pytest.approx(1.0 - rig.mod.Settings().step_limit)
+    # First step after pause/resume is also capped to min_period_steps (no jump after silence).
+    assert rig.messages()[-1].position[0] == pytest.approx(1.0 - first_step)
 
 
 @pytest.mark.parametrize("bad", [
-    "future", "old", "body", "missing_image_stamp", "zero_image_stamp", "missing_hand_stamp",
+    "future", "old", "body", "missing_keypoints", "missing_image_stamp", "zero_image_stamp", "missing_hand_stamp",
 ])
 def test_invalid_observation_cannot_arm_or_drive(rig, bad):
     rig.call("start", input_topic="/camera/pose")
@@ -256,6 +258,8 @@ def test_invalid_observation_cannot_arm_or_drive(rig, bad):
     frame = rig.frame(p, age={"future": -1, "old": 2}.get(bad, 0))
     if bad == "body":
         frame["persons"][0]["keypoints"] = frame["persons"][0]["keypoints"][:17]
+    if bad == "missing_keypoints":
+        del frame["persons"][0]["keypoints"]
     if bad == "missing_image_stamp":
         # Even with a fresh post-inference timestamp, missing image_stamp must fail closed.
         del frame["image_stamp"]
@@ -264,11 +268,13 @@ def test_invalid_observation_cannot_arm_or_drive(rig, bad):
     assert not rig.plugin.accept(frame)
     assert "error" in rig.call("execute", confirm_motion=True)
     assert rig.call("info")["rejects"]
+    if bad == "missing_keypoints":
+        assert "pose hands not enabled" in rig.call("info")["input_error"]
     assert not rig.messages()
     rig.feed_state("right", 0.0)
     assert not rig.send(person())
     assert rig.call("execute", confirm_motion=True)["state"] == "running"
-    if bad in ("body", "missing_hand_stamp"):
+    if bad in ("body", "missing_keypoints", "missing_hand_stamp"):
         rig.clock.now += 0.1
         frame["timestamp"] = frame["image_stamp"] = rig.clock.now
     assert not rig.plugin.accept(frame)
@@ -339,7 +345,8 @@ def test_person_lock_rate_filter_and_watchdog(rig):
     assert not rig.send(b, dt=0.01)
     info = rig.call("info")
     assert info["confirmed_person_id"] == 2 and info["commands"] == 1
-    assert info["last_target"]["right"][0] == pytest.approx(rig.mod.Settings().step_limit)
+    first_step = rig.mod.Settings().min_period_steps[0]
+    assert info["last_target"]["right"][0] == pytest.approx(first_step)
     # Routine throttling is counted rather than drowning rejects.
     assert info["counters"]["right"]["throttled"] >= 1
     assert not any("throttled" in r for r in info["rejects"])
@@ -354,11 +361,12 @@ def test_person_lock_rate_filter_and_watchdog(rig):
     # After watchdog hold, stale feedback fails closed until fresh feedback arrives.
     assert not rig.send(person(False, pid=2))
     assert any("missing or stale hand feedback" in r for r in rig.call("info")["rejects"])
-    # Fresh feedback arrives (hand externally at 0.5) -> rebases from 0.5 and resumes cleanly.
+    # Fresh feedback arrives (hand externally at 0.5) -> rebases from 0.5 and resumes cleanly
+    # with first post-hold step capped to min_period_steps (no jump after silence).
     rig.feed_state("right", 0.5)
     assert rig.send(person(False, pid=2))
     assert len(rig.messages()) == 2
-    assert rig.messages()[-1].position[0] == pytest.approx(1.0 - (0.5 - rig.mod.Settings().step_limit))
+    assert rig.messages()[-1].position[0] == pytest.approx(1.0 - (0.5 - first_step))
     info = rig.call("info")
     assert not info["control_stream"]["right"]["holding"]
     assert any("resumed after watchdog" in r for r in info["rejects"])
@@ -394,15 +402,16 @@ def test_yuqiang_stress_flip_shake_and_multi_hand(rig):
 
 def test_ema_step_and_deadband(rig):
     rig.run()
-    first = rig.mod.Settings().min_period_step
-    step = rig.mod.Settings().step_limit
-    # Rebased to 0.0 (open); step 1 is capped to min_period_step, subsequent 100 ms steps to step_limit.
-    steps = math.ceil(1.0 / step) + 2
+    cfg = rig.mod.Settings()
+    first = cfg.min_period_steps[0]
+    # Next frame arrives 100 ms later, capped to 1/expected_hz * 0.9 * velocity.
+    second = min(cfg.step_limits[0], 0.9 * rig.device.INSPIRE_HAND_MAX_VELOCITIES[0] / cfg.expected_hz)
+    steps = math.ceil(1.0 / second) + 2
     for _ in range(steps):
         rig.send(person(True))
     pos = [m.position[0] for m in rig.messages()]
-    assert pos[:2] == pytest.approx([1.0 - first, 1.0 - first - step])
-    assert pos[-1] <= rig.mod.Settings().deadband
+    assert pos[:2] == pytest.approx([1.0 - first, 1.0 - first - second])
+    assert pos[-1] <= cfg.deadband
     # Once converged to full fist, repeated identical frames hit deadband counter without flooding rejects.
     for _ in range(5):
         rig.send(person(True))
@@ -415,17 +424,18 @@ def test_ema_step_and_deadband(rig):
 @pytest.mark.parametrize("max_hz,fps", [(30.0, 30.0), (30.0, 16.0), (30.0, 8.0), (15.0, 15.0)])
 def test_velocity_margin_no_sink_rejections_at_max_hz(rig, max_hz, fps):
     plugin = rig.mod.TianyiHandImitatePlugin(
-        {"max_hz": max_hz}, "test", rig.ros, clock=rig.mono_clock, wall_clock=rig.wall_clock)
+        {"max_hz": max_hz, "expected_hz": min(16.0, max_hz)}, "test", rig.ros,
+        clock=rig.mono_clock, wall_clock=rig.wall_clock)
     try:
         started = plugin.dispatch("start", {"input_topic": "/camera/pose"})
         assert started["state"] == "ready" and started["armed"] is True
-        assert started["control_interface"]["limits"]["max_velocity"] == [rig.device.HAND_MAX_VELOCITY] * 6
+        assert started["control_interface"]["limits"]["max_velocity"] == list(rig.device.INSPIRE_HAND_MAX_VELOCITIES)
         rig.feed_state("right", 0.0)
         assert not plugin.accept(rig.frame(person(), age=0.15))
         assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "running"
-        # Saturate from open -> fist across 8..30 Hz; dt-adaptive slew stays below HAND_MAX_VELOCITY
-        # with zero sink rejections and converges within ~0.4 s at every rate.
-        for _ in range(max(6, int(fps * 0.6))):
+        # Saturate from open -> fist across 8..30 Hz; dt-adaptive slew stays below per-finger
+        # INSPIRE_HAND_MAX_VELOCITIES with zero sink rejections.
+        for _ in range(max(10, int(fps * 0.8))):
             plugin.accept(rig.frame(person(True), dt=1.0 / fps, age=0.15))
         info = plugin.dispatch("info", {})
         sink_counters = info["control_stream"]["right"]["counters"]
@@ -487,7 +497,7 @@ def test_replay_and_deadband_do_not_move_or_starve(rig):
     assert rig.plugin.accept(first)
     assert not rig.plugin.accept(dict(first, persons=[person(False)]))
     # Drive to saturation first then hold still.
-    for _ in range(math.ceil(1.0 / rig.mod.Settings().step_limit) + 1):
+    for _ in range(math.ceil(1.0 / min(rig.mod.Settings().step_limits)) + 3):
         rig.send(person(True))
     cmds_after_converge = rig.call("info")["commands"]
     for _ in range(10):
