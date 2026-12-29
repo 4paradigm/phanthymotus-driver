@@ -22,6 +22,7 @@ speaker:
 vision_capture:
   rtsp_url: "rtsp://127.0.0.1:2554/live_head_monocular_centra"
 camera_rgb:
+  rectify: false
   relay_port: 15848
   isp_fps: 15
   isp_jpeg_quality: 80

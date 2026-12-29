@@ -1,5 +1,5 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
-FROM ${ROS_BASE_IMAGE}
+FROM ${ROS_BASE_IMAGE} AS q1-runtime
 ARG DEBIAN_FRONTEND=noninteractive
 RUN if ! command -v colcon >/dev/null || ! dpkg -s curl pulseaudio-utils python3-numpy python3-yaml ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp >/dev/null 2>&1; then \
       apt-get update && apt-get install -y --no-install-recommends curl pulseaudio-utils python3-colcon-common-extensions python3-numpy python3-yaml ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp && rm -rf /var/lib/apt/lists/*; \
@@ -20,10 +20,29 @@ RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select a
 RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good >/dev/null 2>&1; then \
       apt-get update && apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good && rm -rf /var/lib/apt/lists/*; \
     fi
+
+FROM q1-runtime AS isp-build
+# Use the runtime's compiler and actual shared libraries. Extract headers in
+# isolation to avoid running libc-bin installation triggers under ARM64 QEMU.
+WORKDIR /tmp
+# Pin Jammy release headers to avoid newer APIs. APT checks the signed index
+# and package hashes. A mirror missing a pinned revision must fail the build.
+RUN set -eu; apt-get update; \
+    apt-get download libglib2.0-dev=2.72.1-1 libgstreamer1.0-dev=1.20.1-1 libgstreamer-plugins-base1.0-dev=1.20.1-1; \
+    rm -rf /var/lib/apt/lists/*; \
+    for deb in ./*.deb; do dpkg-deb -x "$deb" /isp; done
+COPY camera_isp.c /src/camera_isp.c
+RUN gcc -O2 -Wall -Wextra -Werror /src/camera_isp.c -o /q1-isp \
+    -I/isp/usr/include/gstreamer-1.0 -I/isp/usr/include/glib-2.0 \
+    -I/isp/usr/lib/$(gcc -print-multiarch)/glib-2.0/include \
+    -l:libgstapp-1.0.so.0 -l:libgstreamer-1.0.so.0 -l:libgobject-2.0.so.0 -l:libglib-2.0.so.0
+
+FROM q1-runtime
 WORKDIR /work
+COPY --from=isp-build /q1-isp /usr/local/bin/q1-isp
 COPY deploy/service.yml deploy/camera-relay.yml deploy/motus-q1-pulse-tcp.service deploy/motus-q1-pulse-tcp.sh /deploy/
 COPY common/ common/
-COPY camera_rgb.py camera_isp.py camera_relay.py primebot/q1/
+COPY camera_rgb.py camera_calibration.py camera_isp.py camera_relay.py primebot/q1/
 COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py waist.py acp.py action_recording.py recording_robot.py \
      vendor_link.py sdk_network.py imu.py imu_source.py preset_postures.py preset_robot.py mic.py tts.py \
      joints.py joints_reader.py skeleton_model.py expression.py vision_capture.py config.yaml primebot/q1/
@@ -66,8 +85,11 @@ PY
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 RUN pactl --version >/dev/null && /usr/bin/python3 -c "import ctypes; ctypes.CDLL('libpulse.so.0')"
 RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
-RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
-    && gst-inspect-1.0 videorate >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
+RUN status=0; usage=$(LD_BIND_NOW=1 q1-isp 2>&1) || status=$?; \
+    test "$status" -eq 1 && echo "$usage" | grep -q 'usage: q1-isp' \
+    && gst-inspect-1.0 appsrc >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
+    && gst-inspect-1.0 appsink >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
+    && gst-inspect-1.0 videoconvert >/dev/null \
     && /usr/bin/python3 -c "from primebot.q1 import camera_rgb, camera_relay"
 EXPOSE 15748
 ENTRYPOINT []

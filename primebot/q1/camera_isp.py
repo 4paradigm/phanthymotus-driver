@@ -7,25 +7,20 @@ from pathlib import Path
 
 ISP_WIDTH = 960
 ISP_HEIGHT = 696
-ISP_CAPS = f"video/x-raw,format=NV12,width={ISP_WIDTH},height={ISP_HEIGHT}"
-CONVERT_THREADS = 4
+CLOCK_PROBE = b"?"
+# The Q1 clock audit admits at most 5 ms half-RTT. Bound the entire TCP
+# exchange here, including connection setup. This is a rejection threshold.
+MAX_HANDSHAKE_NS = 10_000_000
+
+
+def isp_size(max_width):
+    width = min(max_width, ISP_WIDTH)
+    return width, ISP_HEIGHT * width // (2 * ISP_WIDTH) * 2
 
 
 def isp_command(device, fps, quality, max_width):
-    width = min(max_width, ISP_WIDTH)
-    height = ISP_HEIGHT * width // (2 * ISP_WIDTH) * 2
-    return [
-        "gst-launch-1.0", "-q", "v4l2src", f"device={device}", "io-mode=mmap",
-        "!", f"{ISP_CAPS},framerate=30/1",
-        "!", "queue", "leaky=downstream", "max-size-buffers=1", "max-size-bytes=0", "max-size-time=0",
-        "!", "videorate", "drop-only=true", f"max-rate={fps}",
-        "!", f"video/x-raw,framerate={fps}/1",
-        "!", "videoscale", f"n-threads={CONVERT_THREADS}",
-        "!", f"video/x-raw,width={width},height={height}",
-        "!", "videoconvert", f"n-threads={CONVERT_THREADS}",
-        "!", "jpegenc", f"quality={quality}",
-        "!", "fdsink", "fd=1", "sync=false",
-    ]
+    width, height = isp_size(max_width)
+    return ["/usr/local/bin/q1-isp", device, str(fps), str(quality), str(width), str(height)]
 
 
 def check_isp_device(path):

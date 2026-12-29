@@ -2454,6 +2454,14 @@ may publish several ports and a consumer may have several inputs, so neither sid
 can join on list position — and joining on the upstream *card's name* would undo
 the reason cards dispatch inputs by what they carry.
 
+For [Q1 RGB](primebot/q1/README.md#lens-correction), `vendor.timestamp_semantics`
+is `source_capture_mapped`. A nonzero ROS header carries capture time mapped to
+`vendor.clock_id` (`host_realtime`). A zero stamp means timing is unverified.
+`vendor.clock_reference` records the namespace in `domain_id` and uses
+`host_realtime` for both `clock_id` and `timestamp_basis`. When calibrated,
+`vendor.undistortion.state` reports `raw` or `rectified`. Q1 leaves `K` and `D`
+unset for distorted pixels. The original fit stays in the calibration file.
+
 ### How it reaches a consumer
 
 Returned from the camera tool's `info()`. agent-core already calls `info()` on

@@ -532,8 +532,8 @@ and [interface reference](https://github.com/PrimebotTech/primebot-q1-sdk/blob/m
 
 `camera_rgb` publishes JPEG frames on `/primebot_q1/camera_rgb` as `image/jpeg`
 (`sensor_msgs/msg/CompressedImage`). Open the card's data stream to preview, or connect the output
-to another card. The optical frame is `primebot_q1_head_camera_optical`, and timestamps record
-when the driver receives each frame. This is a single-instance card. `start` schedules capture,
+to another card. The optical frame is `primebot_q1_head_camera_optical`.
+This is a single-instance card. `start` schedules capture,
 `stop` releases the capture device, and `info.available` indicates when frames are flowing.
 `info` also reports the dimensions, target frame rate and total published frames.
 Set `camera_rgb.autostart: false` to start manually.
@@ -556,12 +556,192 @@ while the driver is connected.
 The Orin driver publishes JPEG to its local DDS bus. To override the frame rate, set the same
 `Q1_CAMERA_ISP_FPS` on both boards. Set `Q1_CAMERA_ISP_JPEG_QUALITY` on the Q1 relay.
 
-Onboard capture defaults to 15 fps and JPEG quality 80. The GStreamer pipeline drops old raw
-frames before multithreaded scaling and conversion, then encodes the 960×696 source as 640×464 JPEG.
-The capture worker reads complete JPEGs and publishes them directly to DDS. Capture retries
+Onboard capture defaults to 15 fps and JPEG quality 80. The capture helper rate-limits
+before GStreamer scales and converts the 960×696 NV12 source to a 640×464 JPEG.
+The capture worker reads complete JPEGs and applies the optional correction below before DDS publication. Capture retries
 after one second if the stream fails. Set `camera_rgb.max_width` to limit output width.
 Onboard deployments can override `camera_rgb.isp_fps` and `camera_rgb.isp_jpeg_quality` via
 `Q1_CAMERA_ISP_FPS` and `Q1_CAMERA_ISP_JPEG_QUALITY`. DDS uses `BEST_EFFORT` with publisher depth one.
+
+### Capture timestamps
+
+Upgrade **both** the onboard relay and the Orin driver for timestamped TCP capture.
+Local capture uses the same `q1-isp` executable. It takes the timestamp, event and sequence
+from the same V4L2 dequeued buffer as the pixels. Each tagged JPEG starts with SOI followed
+by APP15 (length 35). The ASCII payload is `Q1TS1:<16 hex ns>:<8 hex sequence>:<S or E>`.
+The driver strips this marker before publishing the JPEG. No RGB topic or Core change is needed.
+
+- ROS `header.stamp` is the capture event mapped to the driver's Unix clock
+  (`CLOCK_REALTIME`). The original boot-relative V4L2 value remains in `capture_stamp_ns`
+  at microsecond precision. Never compare that raw value with navigation host time.
+- Before starting capture, the TCP relay sends `Q1CLK1:<16 hex monotonic ns>\n` once.
+  Its sample falls between the driver's connect attempt and reception of the prefix.
+  The driver uses the earlier bound, so setup delay can make the frame look older by
+  up to the handshake interval (10 ms maximum at sampling). After sending the
+  prefix the relay allows 50 ms for probes from the old session to disconnect
+  before it opens the ISP. This wait applies once per new stream.
+  Every 10 seconds while streaming, the driver opens a short connection to the same
+  wired endpoint and sends one ASCII `?` byte. Only probes send that byte. The
+  relay echoes the active stream's original prefix followed by
+  a fresh clock sample, without reopening the ISP or inserting bytes into the JPEGs.
+  A matching reply within 10 ms of starting the connection updates the offset
+  without resetting the capture guard. Clock drift adds error between samples.
+  After 30 seconds without a valid sample, preview continues with zero headers until
+  a valid probe succeeds. Upgrade the relay and driver together. Relays without a
+  clock prefix cannot be probed. A second video client must retry after the current
+  stream closes. Local capture uses the driver's monotonic clock.
+  Reconnecting samples the new board clock and resets its sequence of capture times.
+  Within one card run, published nonzero header stamps must still advance.
+- `info()` reports the original V4L2 `capture_stamp_ns` (capture host monotonic time),
+  `capture_sequence` and `capture_event` for the latest available image. The event is either
+  `start_of_exposure` (S) or `end_of_frame` (E), as reported by V4L2. The sequence may skip
+  or wrap. `header_stamp_ms` is the mapped time in integer milliseconds for display.
+  Compare the original ROS headers at nanosecond precision for frame matching.
+  `handshake_ms` measures the most recent
+  accepted clock exchange or the initial handshake before the first accepted sample.
+  The 10 ms cutoff uses the same budget as the Q1 wired clock audit (5 ms
+  half-RTT). It limits accepted exchanges. Actual timing error also depends on
+  drift and link asymmetry. Check the handshake and drift during commissioning.
+  `frame_age_ms` measures local receive age only.
+- `camera_info[0].vendor` declares the clock of **nonzero** ROS stamps even before
+  the first frame. `timestamp_semantics=source_capture_mapped` means the capture
+  event is mapped onto the driver's Unix clock. Both `clock_id` and the
+  `clock_reference` fields `clock_id` and `timestamp_basis` use `host_realtime`.
+  The clock domain is the robot's ROS namespace. Perception inherits this
+  declaration and navigation reads the basis when interpreting depth age.
+  The optical `frame_id` identifies the camera. Q1 supplies no body transform here.
+- Legacy JPEGs and invalid, missing, repeated or regressing timestamps give a zero ROS
+  stamp and `timestamp_error=rgb_depth_frame_unverified`.
+  The capture helper also rejects unknown clock flags, future stamps and stamps at least
+  one second old at dequeue. A missing or slow clock handshake keeps the original
+  capture metadata when available but gives a zero header and the same unverified
+  status. When no live frame is available, `timestamp_error` is null. Check
+  `available` before using any timing fields.
+- A valid RGB stamp alone cannot verify a depth result. Monocular depth must copy the
+  corresponding input header through inference. Match that frame's nonzero stamp and
+  optical frame, and check freshness separately. Never use inference completion time.
+
+### Lens correction
+
+The standard Q1 image needs no OpenCV. Use it for the relay and for an Orin with
+`camera_rgb.rectify: false` (default). This keeps the original ISP JPEG. The measured
+K/D, `plumb_bob` model and source resolution remain in the local calibration YAML.
+With nonzero distortion, the standard geometry stays unknown until correction.
+On one 640×464 Q1 fit, K alone implied a 42.5° horizontal half-angle. Inverting
+the fitted distortion at the left and right edges gave 51.5° and 51.9°. A reader
+using K alone would underestimate both angles by about 9°.
+The card declares the configured ISP size and matching optics even before capture
+starts. Keep the relay and driver width settings identical. When a calibrated stream
+delivers a different size, the card withholds those frames and clears K/D.
+`info.error` shows the expected and received dimensions. Match `camera_rgb.max_width`
+on the relay and driver to the calibrated output and restart the changed service.
+The next matching JPEG clears the error and restores the calibration. Without a
+calibration, the preview reports the received size and has no intrinsics to invalidate.
+If the card cannot read a JPEG's dimensions or rectify that frame, it reports the
+error and skips the frame. The next good frame keeps the same clock session.
+
+For correction, build the optional Orin image from the same release used on the relay.
+From the repository root, set `Q1_CAMERA_RELAY_IMAGE` to the full standard image reference
+and build the derivative.
+
+```bash
+docker buildx build --platform linux/arm64 --load \
+  --build-arg Q1_DRIVER_IMAGE="${Q1_CAMERA_RELAY_IMAGE:?Set the standard Q1 image}" \
+  -f primebot/q1/Dockerfile.rectify -t local/q1:rectify primebot/q1
+```
+
+Only the derivative includes the hash-checked headless OpenCV wheel and
+`/work/primebot/q1/calibrate_rgb.py`. The build checks that OpenCV imports. To
+verify the solver, rectified pixels, intrinsics and timestamps, run the tests
+from the matching checkout after the build. This requires no camera or network.
+
+```bash
+docker run --rm --network none -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
+  local/q1:rectify /usr/bin/python3 -B -m unittest \
+  primebot.q1.tests.test_camera_calibration_tool \
+  primebot.q1.tests.test_camera_rgb.CameraLifecycleTest.test_rectification_matches_published_pixels_and_keeps_capture_time
+```
+
+Use `local/q1:rectify` only on the Orin, keeping the relay on the original tag. Mount a
+copy of the full driver config, set `CONFIG_PATH` to its container path and enable
+correction there. Check image quality, throughput and latency before navigation.
+With `camera_rgb.rectify: true`, a valid calibration matching the incoming JPEG
+size and nonzero distortion enable correction. The driver caches an OpenCV map for the stream,
+preserves the pixel aspect ratio and trims some peripheral content to avoid black borders.
+It re-encodes the result at JPEG quality 95 with unchanged dimensions, capture stamp and optical
+frame. Check `info.rectified` on a live frame. When true, use the published K
+(`source=derived-from-K`) and zero D directly. Do not undistort the image again.
+
+Unlike a camera already decoded by FFmpeg, this stream arrives as final-size JPEGs
+paired with individual V4L2 timestamps. OpenCV performs synchronous bilinear remapping
+on that same frame without an extra asynchronous decoder or nearest-neighbour resampling
+at the final resolution. If the calibration requires correction but the image lacks
+OpenCV or the map fails to initialize, the RGB card stays idle with
+`calibration_status=rectification_failed`. Switch to the derivative or disable
+correction in the config, then restart the Q1 driver. Missing or invalid calibration still permits
+an uncalibrated preview.
+Refresh consumers that cache camera information after any change of geometry.
+
+### Calibrate the head RGB output
+
+Use [calibrate_rgb.py](calibrate_rgb.py) and [camera_calibration.py](camera_calibration.py)
+together on the host with Python 3, OpenCV 4.10, NumPy and PyYAML.
+Keep the camera, focus, ISP settings, crop, orientation and resolution fixed. Use the exact
+`camera_rgb` output from this robot. Canvas screenshots and the separate RTSP stream may have
+different geometry. Keep each robot's calibration local and repeat after any optical or pipeline change.
+
+1. Print a flat 10 × 7 checkerboard with a white margin. Measure a square in mm. The default
+   pattern has 9 × 6 **inner corners** and 25 mm squares.
+2. For recalibration, temporarily move the old calibration out of the configured path and
+   restart the card. Confirm `info.available` is true and `info.rectified` is false before
+   collecting any images. On the Orin host, from the directory containing
+   both scripts, use the same ROS domain and DDS profile as the driver:
+
+   ```bash
+   source /opt/ros/humble/setup.bash
+   export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+   export FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
+   python3 calibrate_rgb.py q1-views --capture --board 9 6 --square-mm 25
+   ```
+
+   The tool subscribes to `/primebot_q1/camera_rgb` by default. For a different ROS
+   namespace pass `--topic /other_q1/camera_rgb` with `--capture`. It saves 25
+   distinct poses to a new directory. Hold each pose steady until accepted. Show the whole board near all four edges,
+   at different distances and tilted both vertically and horizontally. To fit existing original
+   JPEGs or PNGs offline, omit `--capture`. Use `--output` to choose a new YAML file.
+   Alternatively, from a directory with a `q1-views` subdirectory of saved images,
+   run the solver packaged in the optional image. It writes `camera_rgb.yaml` to
+   the current directory.
+
+   ```bash
+   docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/cal" -w /cal \
+     local/q1:rectify /usr/bin/python3 -B /work/primebot/q1/calibrate_rgb.py q1-views --board 9 6 --square-mm 25
+   ```
+
+3. The tool requires at least 15 training views and reserves five others for testing. Training
+   RMS and every held-out view's reprojection RMS must each be at most 1 px. These are local
+   quality checks for this workflow. Verify the recorded camera and image size before installing.
+   On the Orin, preserve any previous file and place the result in the existing read-only model mount:
+
+   ```bash
+   sudo install -D -m 0644 -b camera_rgb.yaml /opt/phanthy-motus/models/q1/camera_rgb.yaml
+   ```
+
+4. Stop and start the RGB card and check `info.available` on a live frame. For nonzero D,
+   expect `calibration_status=rectification_required` in raw mode. Enable correction on the
+   optional image and check `calibration_status=valid` and `rectified=true` before using the
+   standard pinhole intrinsics. A fit with exactly zero D is valid directly in raw mode.
+   Restart downstream consumers that cache camera declarations. A custom driver config may specify
+   `camera_rgb.calibration_file` as a path inside the container.
+
+The fitted K and five distortion coefficients describe the uncorrected ISP JPEG after
+resize. A zero-D fit uses `source=measured`. For nonzero D the raw declaration has
+`source=unknown`, null K/D and no pinhole FOV. The optical frame is `vendor.frame_id`.
+Usable pinhole intrinsics clear `intrinsics_error`. Otherwise `intrinsics_error` gives the cause as
+`camera_intrinsics_` followed by `calibration_status` (`missing`, `invalid`,
+`resolution_mismatch`, `rectification_required` or `rectification_failed`). The driver cannot detect a different lens or a
+same-size crop. Remove the file and restart the card to revert. Checkerboard calibration describes
+the lens. It neither changes the V4L2 capture stamp nor calibrates the monocular model's distance scale.
 
 ## Onboard microphone
 

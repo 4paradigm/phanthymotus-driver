@@ -18,7 +18,9 @@ class DeployContract(unittest.TestCase):
         import yaml
         dockerfile = (HERE / "Dockerfile").read_text()
         self.assertIn("deploy/camera-relay.yml deploy/motus-q1-pulse-tcp.service deploy/motus-q1-pulse-tcp.sh /deploy/", dockerfile)
-        for module in ("camera_isp.py", "camera_rgb.py", "camera_relay.py"):
+        self.assertIn("COPY camera_isp.c", dockerfile)
+        self.assertIn("COPY --from=isp-build /q1-isp /usr/local/bin/q1-isp", dockerfile)
+        for module in ("camera_isp.py", "camera_rgb.py", "camera_calibration.py", "camera_relay.py"):
             self.assertIn(module, dockerfile)
         for fragment in ("service.yml", "camera-relay.yml"):
             doc = yaml.safe_load((HERE / "deploy" / fragment).read_text())
@@ -26,6 +28,20 @@ class DeployContract(unittest.TestCase):
             self.assertFalse(service["privileged"])
             device, = service["devices"]
             self.assertTrue(device.endswith(":/dev/q1-camera:rw"))
+
+    def test_only_optional_orin_image_packages_rectification(self):
+        standard = (HERE / "Dockerfile").read_text()
+        for dependency in ("requirements-camera.txt", "camera-python", "opencv", "import cv2", "calibrate_rgb.py"):
+            self.assertNotIn(dependency, standard.lower())
+        optional = (HERE / "Dockerfile.rectify").read_text()
+        self.assertIn("FROM ${Q1_DRIVER_IMAGE}", optional)
+        self.assertIn("--require-hashes", optional)
+        self.assertIn('pip install -i "${PYPI_MIRROR}"', optional)
+        self.assertIn("requirements-camera.txt", optional)
+        self.assertIn("import cv2", optional)
+        self.assertIn("COPY calibrate_rgb.py /work/primebot/q1/", optional)
+        self.assertNotIn("unittest", optional)
+        self.assertNotIn("source=tests", optional)
 
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())
