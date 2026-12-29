@@ -1,4 +1,4 @@
-"""Unit tests for MGI PrepALL P8 11-card driver (5 sensor + 5 actuator + history, ISW V16 HTTP, ACP async)."""
+"""Unit tests for MGI PrepALL P8 12-card driver (5 sensor + 5 actuator + history + script upload, ISW V16 HTTP, ACP async)."""
 
 from __future__ import annotations
 
@@ -729,8 +729,9 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
     def test_manifest_matches_all_modes_and_schemas_are_valid(self):
         manifest = yaml.safe_load((DRIVER_DIR / "driver.yaml").read_text(encoding="utf-8"))
         manifest_cards = [(c["name"], c["type"]) for c in manifest["cards"]]
-        self.assertEqual(len(manifest_cards), 11)
+        self.assertEqual(len(manifest_cards), 12)
         self.assertIn(('experiment_history', 'processor'), manifest_cards)
+        self.assertIn(("experiment_script", "processor"), manifest_cards)
         self.assertEqual([n for n, t in manifest_cards if t == "sensor"], list(SENSOR_CARDS))
         self.assertEqual([n for n, t in manifest_cards if t == "actuator"], list(ACTUATOR_CARDS))
 

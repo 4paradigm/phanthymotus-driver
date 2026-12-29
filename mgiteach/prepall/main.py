@@ -6,7 +6,7 @@ import sys
 from http.server import ThreadingHTTPServer
 from threading import Lock, Thread
 
-from common import logsafe
+from common import file_intake, logsafe
 from common.vendor_runtime import DriverBundle, DriverStopping, load_config, make_handler, start_registration
 from device import build_plugins
 
@@ -32,7 +32,8 @@ def main():
             raise DriverStopping("Driver is stopping")
         return bundle
 
-    handler = make_handler(active_bundle, "mgiteach-prepall", DRIVER_ID, block_browser=True)
+    handler = make_handler(active_bundle, "mgiteach-prepall", DRIVER_ID,
+                           upload_max_bytes=file_intake.DEFAULT_MAX_BYTES, block_browser=True)
     # Bind loopback only (matching qarmbot/armcafe): container uses network_mode: host and Agent Core is local.
     with ThreadingHTTPServer(("127.0.0.1", port), handler) as server:
         def _shutdown(*_):

@@ -1,4 +1,4 @@
-"""MGI PrepALL P8 MCP driver: 5 sensor cards + 5 actuator cards + history over ISW V16 HTTP API with ACP."""
+"""MGI PrepALL P8 MCP driver: 5 sensor cards + 5 actuator cards + history + script upload over ISW V16 HTTP API with ACP."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from common.snapshot_archive import acp_notify
 from common.vendor_runtime import tool
 from experiment_history import HistoryCard
+from experiment_script import ScriptCard
 from schemas import (
     CARD_SPECS,
     RESOURCE_DECK,
@@ -1010,4 +1011,4 @@ def build_plugins(config: dict) -> list[PrepALLCard]:
         control_timeout_s=control_timeout_s,
     )
     acp_timeout = int(control_timeout_s) + int(timeout_s) + 30
-    return [PrepALLCard(name, spec, backend, mode, acp_timeout=acp_timeout) for name, spec in CARD_SPECS.items()] + [HistoryCard(backend)]
+    return [PrepALLCard(name, spec, backend, mode, acp_timeout=acp_timeout) for name, spec in CARD_SPECS.items()] + [HistoryCard(backend), ScriptCard()]

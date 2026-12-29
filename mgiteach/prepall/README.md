@@ -8,7 +8,7 @@
 python3 -m pip install -r mgiteach/prepall/requirements.txt
 ```
 
-本地启动驱动（默认 `live_readonly`；未配置 `PREPALL_ISW_URL` 时上报 `state: error` / `configured: false` 并在画布注册全部 11 张卡片，历史卡可管理本地数据，仪器请求不可用）：
+本地启动驱动（默认 `live_readonly`；未配置 `PREPALL_ISW_URL` 时上报 `state: error` / `configured: false` 并在画布注册全部 12 张卡片，历史卡可管理本地数据，仪器请求不可用）：
 
 ```sh
 PYTHONPATH=. python3 mgiteach/prepall/main.py
@@ -16,9 +16,13 @@ PYTHONPATH=. python3 mgiteach/prepall/main.py
 
 Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/service.yml` 中经 `extra_hosts` 映射到 `127.0.0.1`），并需同步挂载 Agent Core 自签名证书 `AGENT_CORE_CA_CERT`（默认 `/opt/phanthy-motus/data/certs/cert.pem`，由 `${PREPALL_CA_DIR}` 只读挂载）。MCP 地址为 `http://localhost:15754/mcp`。
 
-## 卡片架构（5 张 Sensor 卡 + 5 张 Actuator 卡 + 1 张历史管理卡）
+## 卡片架构（5 张 Sensor 卡 + 5 张 Actuator 卡 + 1 张历史管理卡 + 1 张脚本上传卡）
 
-`live_readonly` 与 `live` 两种模式均注册与 `driver.yaml` 完全一致的 **11 张卡片**；卡片命名遵循仓库惯例不带驱动前缀（Agent Core 自动挂载 `mcp__mgiteach-prepall-driver__<card>__<action>` 命名空间）：
+`live_readonly` 与 `live` 两种模式均注册与 `driver.yaml` 完全一致的 **12 张卡片**；卡片命名遵循仓库惯例不带驱动前缀（Agent Core 自动挂载 `mcp__mgiteach-prepall-driver__<card>__<action>` 命名空间）：
+
+### 实验脚本 experiment_script
+
+将一个非空脚本拖到卡片，或点击“选择文件”，立即通过 Agent Core 上传至驱动。单文件上限 64 MiB，不限制扩展名。同名上传独立保存。点击“检查上传”（check_upload）仅检查暂存文件，返回文件名、大小和驱动内路径，不解析、运行或下发脚本。默认目录为容器内 /work/uploads，按日期分组，后续上传时清理超过 7 天的目录，容器重建后可能需要重新上传。需配套支持 x-drop-file 的画布。
 
 ### 实验历史 experiment_history
 
@@ -68,7 +72,7 @@ Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/ser
 1. **Web 控制台共享配置（推荐，免重启）**：在 Agent Core 侧边栏点击 `device` 卡片的设置图标，直接填写 **ISW Server URL**（`isw_url`，如 `http://<ISW_IP>:10090`）并选择 **Operating Mode**（`live_readonly` 或 `live`），保存后通过 `action="config"` 热生效于设备卡和历史同步。
 2. **宿主机环境变量兜底**：也可在宿主机 `/opt/phanthy-motus/.env`（或 Agent Core compose 环境）中配置 `PREPALL_ISW_URL=http://<ISW_IP>:10090` 与 `PREPALL_MODE=live_readonly` / `live`（协议默认端口为 `10090`）。
 
-- `live_readonly` 模式下，全部 11 张卡均按 `driver.yaml` 注册（保持画布布局与资源中心清单一致）：5 张 `sensor` 卡的聚合快照均直连 ISW 生效；此外，挂在 `worktable` / `pipette` / `modules` 执行卡上且在 `x-action-params` 中标记 `readOnly: true` 的 8 项带参数定向查询（`compatible_locations`、`tip_status`、`channel_temp`、`temp_query`、`heater_shaker_query`、`heater_shaker_running`、`pcr_methods`、`pcr_status`）同样在 `live_readonly` 模式下开放且不加写锁；所有写控制动作均 fail-closed 拒绝并返回当前模式提示，需显式切换到 `live` 后启用。
+- `live_readonly` 模式下，全部 12 张卡均按 `driver.yaml` 注册（保持画布布局与资源中心清单一致）：5 张 `sensor` 卡的聚合快照均直连 ISW 生效；此外，挂在 `worktable` / `pipette` / `modules` 执行卡上且在 `x-action-params` 中标记 `readOnly: true` 的 8 项带参数定向查询（`compatible_locations`、`tip_status`、`channel_temp`、`temp_query`、`heater_shaker_query`、`heater_shaker_running`、`pcr_methods`、`pcr_status`）同样在 `live_readonly` 模式下开放且不加写锁；所有写控制动作均 fail-closed 拒绝并返回当前模式提示，需显式切换到 `live` 后启用。
 
 ## 外挂板实机部署（`live` 模式）
 

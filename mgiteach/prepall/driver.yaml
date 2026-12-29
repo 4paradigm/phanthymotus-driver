@@ -6,7 +6,7 @@ hardware_model: prepall
 image_name: mgiteach-prepall
 port: 15754
 mcp_url: "http://localhost:15754/mcp"
-description: "MGI PrepALL P8 自动化移液工作站（基于 IController ISW V16 HTTP API）：5 张分域感知卡（安全联锁、整机状态、台面状态、移液传感、模块遥测）+ 5 张 ACP 执行卡（设备、工作台、8通道移液、夹爪搬运、扫码/温控/热振荡/PCR）+ 1 张实验历史管理卡，默认 fail-closed 的 live_readonly 模式"
+description: "MGI PrepALL P8 自动化移液工作站（基于 IController ISW V16 HTTP API）：5 张分域感知卡（安全联锁、整机状态、台面状态、移液传感、模块遥测）+ 5 张 ACP 执行卡（设备、工作台、8通道移液、夹爪搬运、扫码/温控/热振荡/PCR）+ 1 张实验历史管理卡 + 1 张实验脚本上传卡，默认 fail-closed 的 live_readonly 模式"
 build_context_extras:
   - ../../common
 cards:
@@ -21,3 +21,4 @@ cards:
   - { name: labware,          type: actuator }
   - { name: modules,          type: actuator }
   - { name: experiment_history, type: processor }
+  - { name: experiment_script, type: processor }
