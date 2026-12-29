@@ -11,8 +11,12 @@ that ends it. Both are tasks of the motion system, sent as the presets of
 asks for lead-through until it has confirmed that lead-through has ended,
 so that no other card can move an arm that is giving way.
 
-Hardware playback is blocked until a factory-protected, speed-bounded
-command is verified. Offline tests exercise the planner with a fake actuator.
+Playback now runs a recorded trajectory in the motion container under
+position control (the default `playback_backend=board`). The older factory
+playback command remains refused behind `require_protected_playback`,
+because a factory-protected, speed-bounded command has not been verified.
+Offline tests exercise the planner with a fake board session and a fake
+factory actuator.
 
 Before each move of a playback the arms are checked against the robot: on
 the way from where they are to where they are asked to go, no part of an
@@ -37,6 +41,7 @@ from uuid import uuid4
 
 import board_follow
 import board_login
+import board_play
 from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 from device import _motion_schema, _require_confirmation, _acp_notify
 from common.vendor_runtime import action_schema, tool
@@ -66,6 +71,10 @@ HOME_TIMEOUT_S = 280.0
 # say its rest measurement is done. Estimated: the torque observer answers at
 # 10 Hz, the rest is 25 samples, and the board has to unpack and compile first.
 FOLLOW_READY_S = 20.0
+# Playback validation can check every path segment on the board, so allow it
+# longer to announce itself than a hand-guiding session.
+PLAY_READY_S = 300.0
+PLAY_MARGIN_S = 120.0
 # How long to look for the outcome of a task after an answer was lost or it was
 # asked to stop. Estimated: the worker's own calls take up to 3 s each.
 SETTLE_S = 10
@@ -495,13 +504,17 @@ class TeachCard:
     MOTION_ACTIONS = ('start_trajectory', 'play', 'home')
 
     def __init__(self, config, worker, gate, store=None, clock=time.monotonic, urdf=None, notify=None,
-                 follower_factory=None):
+                 follower_factory=None, play_factory=None):
         self.gate, self.notify = gate, notify or _acp_notify
         self.robot = Robot(worker)
         # The arm model as it was given, for the board session, which reads it
         # again in the motion container. None until one is configured.
         self.urdf = urdf if isinstance(urdf, str) else (config or {}).get('urdf')
         self.follower_factory = follower_factory or board_follow.BoardFollow
+        self.play_factory = play_factory or board_play.BoardPlay
+        self.playback_backend = (config or {}).get('playback_backend', 'board')
+        if self.playback_backend not in ('board', 'factory'):
+            raise ValueError('invalid_playback_backend')
         # How the arms are built, for checking them against the robot before a
         # move. Until it is read no arm is moved: `arm_model_error` says why not.
         self.arm_model_error = None
@@ -546,7 +559,7 @@ class TeachCard:
             'start_trajectory': (['name', 'side', 'mode'],
                                  '让手臂进入牵引状态并开始录制关节角度。由操作者牵引手臂完成动作，再执行 stop_trajectory。mode=follow 时手臂留在位置控制下、目标随手推动，每次一条手臂。会改变手臂的状态。'),
             'stop_trajectory': ([], '请求结束录制；使用 info 确认退出结果。'),
-            'play': (['name', 'speed'], '检查轨迹；原厂保护和限速尚未验证，真机回放禁用。'),
+            'play': (['name', 'speed'], '检查轨迹，并在板端位置控制下按倍率回放；需要安全检查和确认。'),
             'home': ([], '把双臂移到原厂 Arms down（avatar/avatar_downward）复位预置；不是硬件归零。会改变手臂状态。'),
             'stop_motion': ([], '请求停止回放或录制，不是急停；使用 info 确认退出结果。'),
             'delete_trajectory': (['name'], '删除一条已录制的轨迹。'),
@@ -566,13 +579,13 @@ class TeachCard:
         _motion_schema(schema, self.MOTION_ACTIONS)
         schema['x-resource'] = ['arm_l', 'arm_r']
         schema['x-is-dangerous'] = True
-        schema['x-completion'] = {'actions': list(self.MOTION_ACTIONS), 'timeout': self.max_recording_s * 4 + 60}
+        schema['x-completion'] = {'actions': list(self.MOTION_ACTIONS),
+                                  'timeout': self.max_recording_s * 4 + 240}
         # Someone talking to the robot ends the action, not the card: `stop` would
         # close it. Ending lead-through is a request, not an emergency stop, and a
-        # factory move under way may still finish; look at this again before
-        # playback is ever enabled.
+        # factory move or playback under way may still finish.
         schema['x-hooks'] = {hook: {'action': 'stop_motion'} for hook in ('on_interrupt_motion', 'on_interrupt_all')}
-        definition = tool(NAME, 'actuator', 'Y1 牵引示教：查看电机状态、录制和检查轨迹。真机回放暂不可用。', schema)
+        definition = tool(NAME, 'actuator', 'Y1 牵引示教：查看电机状态、录制、检查和回放轨迹。', schema)
         # Behind the gear. A secret: masked, and never packed into a shared solution.
         definition['configSchema'] = {'type': 'object', 'properties': {'board_key': {
             'type': 'string', 'format': 'password', 'x-sensitive': True, 'scope': 'shared',
@@ -627,7 +640,8 @@ class TeachCard:
                             'playing': self.playing, 'following': self.following is not None,
                             'stopping': self.stopping is not None, 'hand_guiding': self.follow_status,
                             'last_stop': self.stop_result, 'latest': self.latest,
-                            'arm_model_error': self.arm_model_error, 'hardware_playback_enabled': False,
+                            'arm_model_error': self.arm_model_error, 'playback_backend': self.playback_backend,
+                            'hardware_playback_enabled': self.playback_backend == 'board',
                             'board_key_saved': board_login.key_present()}
                 return {**info, 'trajectories': self.store.list()}
             if action == 'list_trajectories':
@@ -1113,6 +1127,9 @@ class TeachCard:
         current = self.robot.arm_angles(('left','right'))
         if not self._are_there(arms, points[0], current):
             raise TeachError('start_pose_mismatch')
+        self._check_cancel()
+        if self.playback_backend == 'board':
+            return self._play_board(record, speed_name, share)
         lift = self.robot.torso_position()
         for point in points:
             self._check_cancel()
@@ -1128,6 +1145,63 @@ class TeachCard:
         self._check_cancel()
         return {'result': 'played', 'name': name, 'speed': speed_name, 'point_count': len(points),
                 'recorded_s': times_ms[-1] / 1000, 'took_s': round(self.clock() - began, 3)}
+
+    def _play_board(self, record, speed_name, share):
+        """Run the checked trajectory in the motion container under position control."""
+        name = record['name']
+        arms = tuple(record['arms'])
+        points, times_ms = record['points'], record['times_ms']
+        duration = times_ms[-1] / 1000
+        began = time.monotonic()
+        player = self.play_factory(self.urdf)
+        try:
+            player.start(record, share, duration / share + PLAY_MARGIN_S)
+        except board_play.BoardPlayError as exc:
+            raise TeachError('playback_start_failed:' + str(exc.reason)) from None
+        ready, ended, stopped = False, None, False
+        ready_by = began + PLAY_READY_S
+        finish_by = None
+        safety_due = began
+        try:
+            while True:
+                now = time.monotonic()
+                if self.cancel.is_set():
+                    raise TeachError('playback_cancelled')
+                if not ready and now > ready_by:
+                    raise TeachError('playback_not_ready')
+                if ready and now > finish_by:
+                    raise TeachError('playback_timeout')
+                if now >= safety_due:
+                    safety_due = now + 0.5
+                    self.robot.check_safety()
+                event = player.next_event(0.2)
+                if event is None:
+                    continue
+                kind = event.get('event')
+                if kind == 'ready' and not ready:
+                    ready = True
+                    finish_by = time.monotonic() + duration / share + PLAY_MARGIN_S
+                elif kind == 'ended':
+                    ended = event
+                    break
+                elif kind == 'eof':
+                    raise TeachError('playback_session_ended:' + str(player.reason()))
+            player.stop()
+            stopped = True
+            if ended.get('reason') != 'done':
+                raise TeachError('playback_failed:' + str(ended.get('reason')))
+            current = self.robot.arm_angles(arms)
+            if not self._are_there(arms, points[-1], current):
+                raise TeachError('arms_did_not_reach_the_recorded_angles')
+            return {'result': 'played', 'name': name, 'speed': speed_name, 'backend': 'board',
+                    'point_count': len(points), 'recorded_s': duration,
+                    'took_s': round(time.monotonic() - began, 3)}
+        finally:
+            if not stopped:
+                try:
+                    player.stop()
+                except board_play.BoardPlayError:
+                    pass
 
     def _home(self, args):
         """Put both arms down with the factory preset; the factory keeps its own collision and limit checks."""

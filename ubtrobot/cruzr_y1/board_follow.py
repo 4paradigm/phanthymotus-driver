@@ -26,8 +26,8 @@ import board_login
 HERE = Path(__file__).resolve().parent
 RESOURCE = HERE / 'resource'
 # Files copied into the motion container's temporary folder for one session.
-FILES = ('follow_runner.py', 'arm_follow.py', 'arm_model.py', 'arm_collision.py', 'joint_contract.py',
-         'armlink.py', 'wrist_coupling.py')
+FILES = ('follow_runner.py', 'play_runner.py', 'arm_follow.py', 'arm_model.py', 'arm_collision.py',
+         'joint_contract.py', 'armlink.py', 'wrist_coupling.py')
 CONTAINER_PATTERN = '^walker-motion\\.manipulation_robot_app-'
 STOP_TIMEOUT_S = 5.0
 HEARTBEAT_SEND_S = 0.2
@@ -58,15 +58,15 @@ def _payload(urdf_text):
             info.mtime = 0
             archive.addfile(info, io.BytesIO(data))
         for name in FILES:
-            folder = RESOURCE if name == 'follow_runner.py' else HERE
+            folder = RESOURCE if name in ('follow_runner.py', 'play_runner.py') else HERE
             add(name, (folder / name).read_bytes())
         add('arm_link.c', (RESOURCE / 'arm_link.c').read_bytes())
         add('cruzr_y1.urdf', urdf_text.encode())
     return base64.b64encode(buffer.getvalue()).decode('ascii')
 
 
-def _remote(payload_b64, seconds, side):
-    """The command to hand to ssh: decode the script, run it, keep stdin for stop."""
+def _remote_command(payload_b64, timeout_s, runner, arguments):
+    """The command to hand to ssh: decode the script, run one runner, keep stdin for stop."""
     inner = (
         'set -eu; '
         'T=$(mktemp -d /tmp/y1follow.XXXXXX); '
@@ -74,8 +74,8 @@ def _remote(payload_b64, seconds, side):
         'cd "$T"; '
         'echo %s | base64 -d | tar xzmf -; '
         'gcc -O2 -Wall -Wextra -shared -fPIC -o arm_link.so arm_link.c -lpthread; '
-        'PYTHONDONTWRITEBYTECODE=1 timeout --signal=TERM --kill-after=5 %d python3 -u follow_runner.py "$T" %g %s'
-    ) % (payload_b64, int(seconds) + 10, seconds, side)
+        'PYTHONDONTWRITEBYTECODE=1 timeout --signal=TERM --kill-after=5 %d python3 -u %s "$T" %s'
+    ) % (payload_b64, int(timeout_s), runner, arguments)
     outer = (
         'set -eu\n'
         'D=docker\n'
@@ -85,6 +85,11 @@ def _remote(payload_b64, seconds, side):
         '$D exec -i "$C" bash -c \'%s\'\n'
     ) % (CONTAINER_PATTERN, inner)
     return 'sh -c "$(echo %s | base64 -d)"' % base64.b64encode(outer.encode()).decode('ascii')
+
+
+def _remote(payload_b64, seconds, side):
+    """The command to hand to ssh: decode the script, run it, keep stdin for stop."""
+    return _remote_command(payload_b64, int(seconds) + 10, 'follow_runner.py', '%g %s' % (seconds, side))
 
 
 class BoardFollow:

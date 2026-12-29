@@ -14,6 +14,7 @@ from cards import MotionGate
 from canvas_lifecycle import CanvasCard
 from arm_collision import MARGIN_M
 import board_follow
+import board_play
 from factory_ros import ARM_STATE_TOPIC, FactorySensors, arm_motor_sample
 from native_backend import NativeBackend
 import teach
@@ -345,7 +346,8 @@ class TeachCardTests(unittest.TestCase):
         self.worker = FakeWorker({**hanging('left'), **hanging('right')})
         self.notify = Mock()
         self.gate = MotionGate()
-        self.card = TeachCard({'urdf': URDF}, self.worker, self.gate, store=self.store, notify=self.notify)
+        self.card = TeachCard({'urdf': URDF, 'playback_backend': 'factory'}, self.worker, self.gate,
+                              store=self.store, notify=self.notify)
         self.card.dispatch('start', {})
         self.addCleanup(self.card.dispatch, 'stop', {})
 
@@ -357,6 +359,17 @@ class TeachCardTests(unittest.TestCase):
                         'goals':[[math.radians(v) for a in step for v in step[a]]]}})
         self.card.robot.require_protected_playback = Mock()
         self.card.robot.run_move = move
+
+    def fake_board_play(self, auto_end='done', start_error=None):
+        holder = {}
+
+        def make(urdf):
+            holder['play'] = FakeBoardPlay(urdf, auto_end=auto_end, start_error=start_error)
+            return holder['play']
+
+        self.card.playback_backend = 'board'
+        self.card.play_factory = make
+        return holder
 
     def wait_for(self, ident, timeout=5):
         deadline = time.time() + timeout
@@ -400,6 +413,46 @@ class TeachCardTests(unittest.TestCase):
         self.assertEqual('avatar/avatar_downward', latest['result']['preset'])
         self.assertEqual(['avatar/avatar_downward'], self.worker.tasks_asked_for())
         self.assertIsNone(self.gate.owner)
+
+    def test_board_playback_runs_and_lets_go_afterwards(self):
+        holder = self.fake_board_play()
+        latest = self.play_to(list(HANGING), name='board')
+        self.assertEqual('completed', latest['status'], latest)
+        self.assertEqual('board', latest['result']['backend'])
+        player = holder['play']
+        self.assertIsNotNone(player.started)
+        self.assertTrue(player.stopped)
+        self.assertEqual([], self.worker.moves_asked_for())
+        self.assertIsNone(self.gate.owner)
+
+    def test_board_playback_reports_a_board_failure(self):
+        self.fake_board_play(auto_end='arm_does_not_follow')
+        latest = self.play_to(list(HANGING), name='board')
+        self.assertEqual('error', latest['status'], latest)
+        self.assertIn('playback_failed:arm_does_not_follow', latest['result']['error'])
+        self.assertIsNone(self.gate.owner)
+
+    def test_stopping_board_playback_stops_the_session(self):
+        holder = self.fake_board_play(auto_end=None)
+        self.store.save(self.take('board', [list(HANGING), list(HANGING), list(HANGING)]))
+        reply = self.card.dispatch('play', {'name': 'board', 'confirm_motion': True})
+        self.assertEqual('running', reply['state'], reply)
+        deadline = time.time() + 2
+        while 'play' not in holder and time.time() < deadline:
+            time.sleep(.02)
+        player = holder['play']
+        self.assertTrue(player.ready.wait(2))
+        self.card.dispatch('stop_motion', {})
+        latest = self.wait_for(reply['action_id'])
+        self.assertIn('playback_cancelled', latest['result']['error'])
+        self.assertTrue(player.stopped)
+        self.assertIsNone(self.gate.owner)
+
+    def test_board_playback_start_failure_is_reported(self):
+        self.fake_board_play(start_error=board_play.BoardPlayError('no_board'))
+        latest = self.play_to(list(HANGING), name='board')
+        self.assertEqual('error', latest['status'], latest)
+        self.assertIn('playback_start_failed:no_board', latest['result']['error'])
 
     def test_recording_begins_with_lead_through_and_the_arm_is_kept_until_it_is_asked_to_end(self):
         ended = self.start_recording('pick')
@@ -1185,6 +1238,46 @@ class FakeFollow:
         self.ended = {'event': 'ended', 'reason': reason}
         self.events.put(self.ended)
         self.events.put({'event': 'eof'})
+
+
+class FakeBoardPlay:
+    """Stands in for playback on the motion board."""
+
+    def __init__(self, urdf, auto_end='done', start_error=None):
+        self.urdf = urdf
+        self.events = queue.Queue()
+        self.started = None
+        self.stopped = False
+        self.ended = None
+        self.auto_end = auto_end
+        self.start_error = start_error
+        self.ready = threading.Event()
+
+    def start(self, record, share, seconds):
+        self.started = (record, share, seconds)
+        if self.start_error is not None:
+            raise self.start_error
+        self.events.put({'event': 'ready'})
+        self.ready.set()
+        if self.auto_end is not None:
+            self.ended = {'event': 'ended', 'reason': self.auto_end}
+            self.events.put(self.ended)
+            self.events.put({'event': 'eof'})
+
+    def next_event(self, timeout=None):
+        try:
+            return self.events.get(timeout=timeout if timeout is not None else 0)
+        except queue.Empty:
+            return None
+
+    def stop(self):
+        self.stopped = True
+        if self.ended is None:
+            self.ended = {'event': 'ended', 'reason': 'stopped'}
+        return self.ended
+
+    def reason(self):
+        return str((self.ended or {}).get('reason') or 'ended')
 
 
 class HandGuidingTests(unittest.TestCase):

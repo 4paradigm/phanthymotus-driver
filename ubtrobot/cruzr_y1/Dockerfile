@@ -20,7 +20,7 @@ COPY --from=audio-builder /opt/cruzr-y1-audio/ /opt/cruzr-y1-audio/
 
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py teach.py board_login.py board_follow.py arm_follow.py armlink.py wrist_coupling.py arm_collision.py arm_model.py joint_contract.py base_servo.py controlled_spatial.py spatial_map.py spatial_backend.py camera.py rpc.py device.py cards.py lift.py chest_panel.py interaction.py canvas_lifecycle.py firmware_rpc.py factory_ros.py native_backend.py native_skills.py telemetry.py external_ros.py reader_process.py smoke_external.py config.yaml driver.yaml requirements.txt /work/
+COPY main.py teach.py board_login.py board_follow.py board_play.py arm_follow.py armlink.py wrist_coupling.py arm_collision.py arm_model.py joint_contract.py base_servo.py controlled_spatial.py spatial_map.py spatial_backend.py camera.py rpc.py device.py cards.py lift.py chest_panel.py interaction.py canvas_lifecycle.py firmware_rpc.py factory_ros.py native_backend.py native_skills.py telemetry.py external_ros.py reader_process.py smoke_external.py config.yaml driver.yaml requirements.txt /work/
 
 RUN python3 -m pip install --no-cache-dir --index-url "${PYPI_MIRROR}" --timeout 120 --retries 5 -r /work/requirements.txt
 
@@ -36,7 +36,7 @@ COPY deploy/ /deploy/
 COPY protocol/ /work/protocol/
 COPY resource/cruzr_y1.urdf /work/resource/cruzr_y1.urdf
 COPY resource/motion_presets.json /work/resource/motion_presets.json
-COPY resource/follow_runner.py resource/arm_link.c /work/resource/
+COPY resource/follow_runner.py resource/play_runner.py resource/arm_link.c /work/resource/
 COPY common/logsafe.py /deploy/common/logsafe.py
 
 EXPOSE 15751

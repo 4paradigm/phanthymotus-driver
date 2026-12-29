@@ -9,9 +9,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import board_follow
+import board_play
 import board_login
 
 URDF = '<robot name="cruzr_y1"><link name="base_link"/></robot>'
@@ -66,9 +67,9 @@ class PayloadTests(unittest.TestCase):
     def test_the_payload_carries_the_runner_the_arm_model_and_the_urdf(self):
         raw = base64.b64decode(board_follow._payload(URDF))
         with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as archive:
-            self.assertEqual({'follow_runner.py', 'arm_follow.py', 'arm_model.py', 'arm_collision.py',
-                              'joint_contract.py', 'armlink.py', 'wrist_coupling.py', 'arm_link.c',
-                              'cruzr_y1.urdf'},
+            self.assertEqual({'follow_runner.py', 'play_runner.py', 'arm_follow.py', 'arm_model.py',
+                              'arm_collision.py', 'joint_contract.py', 'armlink.py', 'wrist_coupling.py',
+                              'arm_link.c', 'cruzr_y1.urdf'},
                              set(archive.getnames()))
             self.assertEqual(b'<robot', archive.extractfile('cruzr_y1.urdf').read()[:6])
 
@@ -201,6 +202,49 @@ class CommandReaderTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertTrue(stop.is_set())
         self.assertEqual(0.0, last[0])
+
+
+class PlaybackBoardTests(unittest.TestCase):
+    def record(self):
+        return {'arms': ['left'], 'angle_unit': 'deg', 'times_ms': [0, 50],
+                'points': [{'left': [0.0] * 7}, {'left': [0.0] * 7}]}
+
+    def test_a_playback_session_uploads_the_trajectory_and_starts_the_play_runner(self):
+        process = FakeProcess(events=[{'event': 'ready'},
+                                      {'event': 'ended', 'reason': 'done'}])
+        run = Mock(return_value=subprocess.CompletedProcess([], 0, b'', b''))
+        play = board_play.BoardPlay(URDF, popen=lambda *args, **kwargs: process, run=run)
+        with patch.object(board_login, 'ssh_command', return_value=['ssh', 'board', 'cmd']) as ssh:
+            play.start(self.record(), 0.5, 30)
+        self.assertEqual(1, run.call_count)
+        self.assertEqual(self.record(), json.loads(run.call_args.kwargs['input']))
+        self.assertEqual(2, ssh.call_count)
+        script = base64.b64decode(
+            ssh.call_args_list[1].args[0][len('sh -c "$(echo '):-len(' | base64 -d)"')]).decode()
+        self.assertIn('play_runner.py "$T" 0.5 /tmp/y1play-', script)
+        self.assertEqual('ready', play.next_event(1)['event'])
+        self.assertEqual('done', play.stop(0.5)['reason'])
+        self.assertIn('stop\n', process.stdin.written)
+
+    def test_a_failed_upload_starts_no_session(self):
+        run = Mock(return_value=subprocess.CompletedProcess([], 1, b'', b'no room'))
+        popen = Mock()
+        play = board_play.BoardPlay(URDF, popen=popen, run=run)
+        with patch.object(board_login, 'ssh_command', return_value=['ssh', 'board', 'cmd']):
+            with self.assertRaises(board_play.BoardPlayError) as caught:
+                play.start(self.record(), 0.5, 30)
+        self.assertTrue(caught.exception.reason.startswith('trajectory_upload_failed:'))
+        self.assertIsNone(play.process)
+        popen.assert_not_called()
+
+    def test_missing_board_login_is_reported_before_upload(self):
+        run = Mock()
+        play = board_play.BoardPlay(URDF, run=run)
+        with patch.object(board_login, 'ssh_command', side_effect=board_login.BoardError('board_key_missing')):
+            with self.assertRaises(board_play.BoardPlayError) as caught:
+                play.start(self.record(), 0.5, 30)
+        self.assertEqual('board_key_missing', caught.exception.reason)
+        run.assert_not_called()
 
 
 if __name__ == '__main__':
