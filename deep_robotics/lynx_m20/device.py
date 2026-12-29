@@ -1134,6 +1134,7 @@ def _register_audio(plugins, nodes, namespace, config):
     if not microphone:
         return
     from deep_robotics.lynx_m20.hikvision_audio import AudioSession, HikvisionTransport
+    from deep_robotics.lynx_m20.microphone import HikvisionMicrophonePlugin
 
     section = config.get("audio")
     audio = None
@@ -1141,15 +1142,13 @@ def _register_audio(plugins, nodes, namespace, config):
         settings = section.get("hikvision")
         if isinstance(settings, dict):
             audio = AudioSession(HikvisionTransport(settings))
-    if microphone:
-        from deep_robotics.lynx_m20.microphone import HikvisionMicrophonePlugin
 
-        capture = HikvisionMicrophonePlugin(nodes, namespace, microphone, audio)
-        try:
-            capture.prepare_core()
-        except Exception as exc:
-            capture.config_error = f"capture publisher unavailable ({type(exc).__name__})"
-        plugins.append(capture)
+    capture = HikvisionMicrophonePlugin(nodes, namespace, microphone, audio)
+    try:
+        capture.prepare_core()
+    except Exception as exc:
+        capture.config_error = f"capture publisher unavailable ({type(exc).__name__})"
+    plugins.append(capture)
 
 
 def build_plugins(config, namespace, ros2):
@@ -1185,9 +1184,12 @@ def build_plugins(config, namespace, ros2):
             plugins.append(battery)
         try:
             _register_audio(plugins, nodes, namespace, config)
-        except ImportError as exc:
+        except Exception as exc:
+            # Malformed settings register an error card above. Isolate unexpected
+            # plugin failures here so they cannot prevent the shared DDS startup.
+            module = exc.name if isinstance(exc, ImportError) else "audio"
             logging.getLogger(__name__).warning(
-                "Skipping optional audio during registration (%s)", type(exc).__name__
+                "Skipping optional audio during registration (%s in %s)", type(exc).__name__, module
             )
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)

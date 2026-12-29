@@ -28,7 +28,7 @@ def tls_settings(cfg):
             or any(c in name for c in "/\\:@?#\r\n")):
         raise ValueError("invalid TLS server name")
     ca_file = cfg.get("tls_ca_file")
-    if not ca_file:
+    if not isinstance(ca_file, str) or not ca_file:
         raise ValueError("custom TLS identity requires mounted trust certificate")
     ca = PurePosixPath(ca_file)
     if not ca.is_absolute() or ca.parent != PurePosixPath("/run/secrets/hikvision"):
@@ -41,7 +41,8 @@ class DeviceTLSAdapter(HTTPAdapter):
 
     def __init__(self, server_name):
         self.server_name = server_name
-        self.device_context = ssl.create_default_context()
+        # Requests loads the mounted CA into this context, without system roots.
+        self.device_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         # This verified device uses a CN-only certificate. urllib3 otherwise
         # refuses commonName fallback even when an explicit CN is supplied.
         self.device_context.hostname_checks_common_name = True
@@ -101,15 +102,16 @@ class HikvisionTransport:
     def _session(self):
         import requests
         from requests.auth import HTTPDigestAuth
+        if not isinstance(self.config.get("credential_file", ""), str):
+            raise ValueError("invalid HIKMICRO credential file path")
         values = credentials_from_config(self.config)
+        name, ca_file = tls_settings(self.config)
+        host = str(ipaddress.IPv4Address(self.config.get("host")))
         session = requests.Session()
         session.trust_env = False
         session.auth = HTTPDigestAuth(*values)
-        if self.config.get("scheme", "https") == "https":
-            name, ca_file = tls_settings(self.config)
-            session.verify = str(ca_file)
-            host = str(ipaddress.IPv4Address(self.config.get("host")))
-            session.mount(f"https://{host}/", DeviceTLSAdapter(name))
+        session.verify = ca_file
+        session.mount(f"https://{host}/", DeviceTLSAdapter(name))
         return session
 
     def _request(self, session, method, path, **kwargs):
@@ -136,13 +138,12 @@ class HikvisionTransport:
         if self.config.get("exclusive") is not True:
             raise ValueError("exclusive device audio access must be explicitly configured")
         host = ipaddress.IPv4Address(self.config.get("host"))
-        scheme = self.config.get("scheme", "https")
-        if scheme not in ("http", "https") or (scheme == "http" and self.config.get("allow_http") is not True):
-            raise ValueError("HTTP requires explicit allow_http")
+        if self.config.get("scheme", "https") != "https":
+            raise ValueError("HIKMICRO audio requires HTTPS")
         volume = self.config.get("speaker_volume", 50)
         if type(volume) is not int or not 0 <= volume <= 70:
             raise ValueError("speaker_volume must be an integer from 0 to 70")
-        self.base = f"{scheme}://{host}"
+        self.base = f"https://{host}"
         if self.opened or self.original is not None:
             raise RuntimeError("previous audio configuration restoration unresolved")
         self.control = self._session()
@@ -203,7 +204,9 @@ class HikvisionTransport:
             try:
                 self._xml("PUT", CHANNEL, self.original)
                 _, current = self._xml("GET", CHANNEL)
-                if _fields(current) != _fields(ET.fromstring(self.original)):
+                restored = _fields(current)
+                if _name(current) != "TwoWayAudioChannel" or any(
+                        restored.get(k) != v for k, v in _fields(ET.fromstring(self.original)).items()):
                     raise OSError("audio configuration restoration not verified")
                 self.original = None
             except Exception:
@@ -248,7 +251,7 @@ class AudioSession:
     @staticmethod
     def _initial():
         return {"state": "idle", "frames": 0, "frames_dropped": 0,
-                "last_frame_at": None, "last_error": None, "transport_end": None,
+                "last_frame_at": None, "last_error": None,
                 "reconnect_attempts": 0}
 
     def info(self, direction):
@@ -275,7 +278,7 @@ class AudioSession:
             self._open = failure is not None
             self._closing = False
 
-    def start(self, direction, emit=None, *, cancelled=None):
+    def start(self, direction, emit=None, *, cancelled=None, on_failure=None):
         if direction != "rx" or not callable(emit):
             raise ValueError("microphone capture only")
         with self._lifecycle:
@@ -288,8 +291,10 @@ class AudioSession:
                 if self._cleanup_error:
                     raise RuntimeError("previous audio cleanup unresolved")
             cancel = threading.Event()
-            thread = threading.Thread(target=self._run, args=(direction, cancel, emit),
-                                      name="m20-audio-rx", daemon=True)
+            # Keep final close and readback alive if the bounded stop returns
+            # early during shutdown. The container still has a 30 s grace period.
+            thread = threading.Thread(target=self._run, args=(direction, cancel, emit, on_failure),
+                                      name="m20-audio-rx", daemon=False)
             if not self._open:
                 try:
                     self.transport.open()
@@ -318,7 +323,7 @@ class AudioSession:
                 raise
             return self.info(direction)
 
-    def _run(self, direction, cancel, emit):
+    def _run(self, direction, cancel, emit, on_failure):
         state = self._stats[direction]
 
         def receive(data):
@@ -335,10 +340,9 @@ class AudioSession:
                 if cancel.is_set():
                     break
                 try:
-                    end = self.transport.receive(cancel, receive)
+                    self.transport.receive(cancel, receive)
                     if not cancel.is_set():
                         raise AudioStreamEnded("audio worker ended unexpectedly")
-                    state["transport_end"] = end
                     break
                 except (AudioStreamEnded, http_errors.ConnectionError, http_errors.Timeout,
                         http_errors.ChunkedEncodingError) as exc:
@@ -362,6 +366,10 @@ class AudioSession:
                 self._close_if_idle()
                 with self._lock:
                     state["state"] = "error" if state["last_error"] or self._cleanup_error else "idle"
+            # stop() joins only registered workers. Invoke card cleanup after
+            # removal and outside both locks so a simultaneous stop can finish.
+            if on_failure and not cancel.is_set():
+                on_failure()
 
     def stop(self, direction):
         if direction != "rx":

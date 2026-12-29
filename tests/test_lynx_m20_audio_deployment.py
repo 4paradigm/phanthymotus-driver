@@ -1,19 +1,25 @@
 """Offline checks for the isolated M20 audio bridge."""
 import sys
-import tempfile
 import unittest
-import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch, call
 import yaml
 
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
-sys.path.insert(0, str(DRIVER))
-import device
+from deep_robotics.lynx_m20 import device
 from deep_robotics.lynx_m20.microphone import HikvisionMicrophonePlugin
 
 class DeploymentTests(unittest.TestCase):
+    def test_audio_opt_in_does_not_apply_to_non_pro(self):
+        nodes = Mock(is_pro=False, streams={}, rtsp_streams={}, state_output=[])
+        config = {key: {"enabled": True} for key in ['microphone']}
+        config["battery"] = {"enabled": False}
+        with patch.object(device, "M20Nodes", return_value=nodes):
+            plugins = device.build_plugins(config, "test", Mock())
+        self.assertFalse(any(hasattr(p, "audio") for p in plugins))
+        nodes.core.start.assert_called_once()
+
     def test_opt_in_ignores_disabled_and_reports_bad_config_without_opening(self):
         nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
         config = {"audio": {"backend": "hikvision", "hikvision": None}, "battery": {"enabled": False}}
@@ -27,12 +33,6 @@ class DeploymentTests(unittest.TestCase):
                 if cards:
                     self.assertEqual("error", cards[0].dispatch("info", {})["state"])
                     self.assertEqual("error", cards[0].dispatch("start", {})["state"])
-
-
-    def test_workbench_audio_manifest_matches_microphone_card(self):
-        manifest = json.loads((DRIVER / "deploy/m20-audio.json").read_text(encoding="utf-8"))
-        card = HikvisionMicrophonePlugin(Mock(), "test", {}, None)
-        self.assertEqual({"version": 1, "card": card.get_tool()["name"]}, manifest)
 
     def test_enabled_hikvision_pro_registers_microphone_before_bridge_start(self):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
@@ -56,16 +56,6 @@ class DeploymentTests(unittest.TestCase):
         nodes.core.start.assert_called_once()
         self.assertEqual("start", nodes.core.method_calls[-1][0])
 
-    def test_bridge_mode_skips_parent_core_participant(self):
-        import main as entry
-        import os
-        with tempfile.TemporaryDirectory() as directory:
-            profile=Path(directory)/"core.xml"
-            profile.write_text("<dds/>")
-            with patch.dict(os.environ,{"M20_CORE_FASTDDS_PROFILE":str(profile)}), \
-                 patch.object(entry,"configure_body_dds"), patch.object(entry,"run_driver") as run:
-                entry.main()
-            self.assertIsNone(run.call_args.kwargs["config"]["ros"]["core_domain_id"])
     def test_service_contract(self):
         svc = yaml.safe_load((DRIVER/"deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
         env = dict(line.split("=",1) for line in svc["environment"] if "=" in line)

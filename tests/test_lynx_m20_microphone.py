@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from common.vendor_runtime import DriverBundle, jsonable, marked_strings
 from deep_robotics.lynx_m20 import audio_common
-from deep_robotics.lynx_m20.audio_common import FORMAT, FRAME_BYTES, MESSAGE_TYPE
+from deep_robotics.lynx_m20.audio_common import FORMAT, MESSAGE_TYPE
 from deep_robotics.lynx_m20.microphone import HikvisionMicrophonePlugin, CAPTURE_BYTES
 
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
@@ -41,6 +41,25 @@ class Tests(unittest.TestCase):
             notify.assert_called_once()
             self.assertEqual((result["action_id"], "completed"), notify.call_args.args[:2])
 
+    def test_stream_failure_invalidates_publisher_and_partial_chunk(self):
+        card = self.card()
+        failed = threading.Event()
+
+        def receive(stop, emit):
+            emit(bytes(160))
+            if failed.wait(2):
+                raise OSError("stream failed")
+
+        card.audio.transport.receive = receive
+        with patch.dict(sys.modules, modules()):
+            card.prepare_core()
+            self.addCleanup(card.stop)
+            self.assertEqual("running", card.dispatch("start", {})["state"])
+            failed.set()
+            self.assertTrue(wait_for(lambda: card.partial_frames_dropped == 1))
+            self.assertEqual("error", card.dispatch("info", {})["state"])
+            card.publisher.set_active.assert_called_with(False)
+            card.publisher.publish.assert_not_called()
 
     def test_contract(self):
         card=self.card()
@@ -116,7 +135,7 @@ class AudioFlowTests(unittest.TestCase):
         import multiprocessing
         import queue
         import tempfile
-        import domain_bridge
+        from deep_robotics.lynx_m20 import domain_bridge
         from common import logsafe
 
         class AudioChunk:
@@ -124,7 +143,7 @@ class AudioFlowTests(unittest.TestCase):
 
         context = multiprocessing.get_context("spawn")
         local = types.SimpleNamespace(Queue=lambda maxsize: queue.Queue(maxsize),
-                                      Event=threading.Event, Value=context.Value,
+                                      Event=threading.Event, Lock=threading.Lock, Value=context.Value,
                                       RawValue=context.RawValue)
         serialization = types.SimpleNamespace(serialize_message=lambda msg: msg,
                                               deserialize_message=lambda msg, _: msg)
@@ -143,6 +162,16 @@ class AudioFlowTests(unittest.TestCase):
             publisher.set_active(True)
             publisher.publish(b"new-1")
             publisher.publish(b"new-2")
+            queued_while_busy = []
+
+            def publish(data):
+                if data == b"new-1":
+                    producer = threading.Thread(target=publisher.publish, args=(b"new-3",))
+                    producer.start()
+                    producer.join(0.5)
+                    queued_while_busy.append(not producer.is_alive())
+
+            node.create_publisher.return_value.publish.side_effect = publish
             stop = Mock()
             stop.is_set.side_effect = [False, False, False, True]
             fake = {
@@ -154,4 +183,5 @@ class AudioFlowTests(unittest.TestCase):
                 domain_bridge._publish_core(str(profile), 42, bridge._lanes, stop, Mock())
             self.assertEqual([b"new-1", b"new-2"],
                              [call.args[0] for call in node.create_publisher.return_value.publish.call_args_list])
+            self.assertEqual([True], queued_while_busy)
             self.assertEqual(1, publisher.dropped())

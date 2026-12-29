@@ -122,18 +122,18 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 仅支持经批准的 HM-TD5767T-7/W 双向音频通道 1。镜像默认不注册音频卡，注册也不会开始采集或播放。单机只部署一个 Driver。
 
 1. 使用受管部署在宿主机预置 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，限制为服务账户可读。容器只读挂载到 `/run/secrets/hikvision`，与可见光共用目录。未配置设备时 Compose 可创建空目录，不会伪造文件。不要把凭据写入镜像、YAML 或日志。
-2. 在该目录提供 `m20_hikvision.json`（username 和 password）、设备信任证书 `m20_hikvision_device_cert.pem` 和基于本镜像完整配置的 `m20_hikvision_driver.yaml`。旧单文件挂载须迁移，并更新 YAML 内的路径。只为本服务显式选择 `CONFIG_PATH=/run/secrets/hikvision/m20_hikvision_driver.yaml` 和 `M20_MODEL_VARIANT=pro`，不要修改全局环境。仅放入文件不会覆盖 Driver 配置。示例见 `deploy/hikvision.override.yml`，标准部署只提取 `service.yml`。
+2. 在该目录提供 `m20_hikvision.json`（username 和 password）、设备信任证书 `m20_hikvision_device_cert.pem` 和基于本镜像完整配置的 `m20_hikvision_driver.yaml`。旧单文件挂载须迁移，并更新 YAML 内的路径。只为本服务显式选择 `CONFIG_PATH=/run/secrets/hikvision/m20_hikvision_driver.yaml` 和 `M20_MODEL_VARIANT=pro`，不要修改全局环境。仅放入文件不会覆盖 Driver 配置。缺少或损坏指定文件会使整个 Driver 无法启动，切换前必须验证可读性、完整性和原有 Card。标准部署只提取 `service.yml`，不要手改生成的 Compose。
 3. 保留端口、topics、本体、六气体、电池和 DDS 配置（robot_domain_id 为 0，core_domain_id 为 null）。填写 `audio.hikvision.host` 与核验的 `tls_server_name`，使用 HTTPS 和只读证书。仅经设备独占授权后设置 `audio.hikvision.exclusive: true` 和相应卡的 enabled 字段。通过 MCP tools/list 检查卡片，默认工具清单不包含音频卡。
 
 - `microphone.enabled: true` 开启注册。显式 start 后按序输出 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，每 40 ms 1280 字节）。停止时撤销发布代次，清空半包，不保存录音。
 
 耗时超过 1.5 秒的启停返回 action_id 和 starting 或 stopping。MCP 响应写出后，Driver 通过 ACP 报告终态。用 info 核验错误和实际帧计数，网络送达不等于声学验收。
 
-会话打开前检查设备型号、通道空闲、G.711 μ-law 和本机核准的 LineIn/LineOut 基线。临时切换为 MicIn/Speaker，同时写入 `audio.hikvision.speaker_volume`（默认 50，范围 0 至 70，70 为历史设备探测用过的保守上限，并非厂商最大值）。结束后关闭通道，写回原始 XML 并回读核对。恢复未确认时禁止重开，排障后再次 stop 重试。
+现场验收前保持关闭。会话打开前检查设备型号、通道空闲、G.711 μ-law 和本机核准的 LineIn/LineOut 基线。临时切换为 MicIn/Speaker，同时写入 `audio.hikvision.speaker_volume`（默认 50，范围 0 至 70，70 为历史设备探测用过的保守上限，并非厂商最大值）。结束后关闭通道，写回原始 XML 并回读核对。恢复未确认时禁止重开，排障后再次 stop 重试。
 
 **异常退出处理**  操作前在受控现场保留获准的通道原配置。强杀、断电或超出容器停止宽限期会丢失内存快照。遇到通道仍忙或 MicIn/Speaker 残留时，禁止自动接管、反复开关或猜测原值。经管理员确认独占并批准后，用厂商工具核对设备和通道 1，关闭已确认属于本 Driver 的遗留会话，恢复事前留存的原配置并逐项回读。无法确认归属或基线时保持音频关闭。核对完成后再恢复已批准的镜像与配置。
 
-`deploy/m20-audio.json` 是外部维护工作台的 v1 镜像标识（card 对应 MCP 工具名），不提供权限。部署与回滚均须通过获准入口。
+**协议依据与限制**  2026-12-12 在 M20 Pro 的 HM-TD5767T-7/W 通道 1 上做过独立协议验证。初值为 disabled、G.711ulaw、LineIn/LineOut、音量 50。临时切换 MicIn/Speaker 并保持音量 50，回读匹配。单次 open 后并行 GET 和 PUT 期间收到 40 块数据，close 与恢复 PUT 均返回 HTTP 200，GET 核对原有直接字段全部一致。上传端结束时没有成功的最终 HTTP 回执。该记录仅说明协议依据，未验证本镜像的 HTTPS、实机启停或声学效果。
 
 ## Lights
 

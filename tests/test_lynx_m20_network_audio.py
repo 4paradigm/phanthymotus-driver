@@ -1,7 +1,5 @@
 import sys, time, unittest
-from pathlib import Path
 from unittest.mock import Mock
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"))
 from deep_robotics.lynx_m20.hikvision_audio import AudioSession, ulaw_to_pcm
 
 class FakeTransport:
@@ -77,7 +75,6 @@ class NetworkAudioTests(unittest.TestCase):
             audio.stop("rx")
         self.assertEqual(1, transport.closes)
 
-
     def test_stop_cancels_an_inflight_device_open_without_starting_audio(self):
         import threading
         from unittest.mock import patch
@@ -118,7 +115,6 @@ class NetworkAudioTests(unittest.TestCase):
     def test_codec(self):
         self.assertEqual(bytes(640),ulaw_to_pcm(bytes([255])*160))
         with self.assertRaises(ValueError): ulaw_to_pcm(b"x")
-
 
     def test_fault_releases_last_lease(self):
         t=FakeTransport()
@@ -220,10 +216,10 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(20,t.closes)
         self.assertFalse(a.info("rx")["session_open"])
 
-
     def test_config_rejected_before_network(self):
         from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
-        for cfg in ({},{"host":"127.0.0.1","exclusive":True,"scheme":"http"},{"host":"127.0.0.1","exclusive":True,"speaker_volume":100}):
+        for cfg in ({}, {"host": "127.0.0.1", "exclusive": True, "scheme": "http", "allow_http": True},
+                    {"host": "127.0.0.1", "exclusive": True, "speaker_volume": 100}):
             t=HikvisionTransport(cfg)
             t._session=Mock()
             with self.assertRaises(ValueError):
@@ -236,7 +232,7 @@ class FailureTests(unittest.TestCase):
         original=b"<TwoWayAudioChannel><enabled>false</enabled><audioCompressionType>G.711ulaw</audioCompressionType><audioInputType>LineIn</audioInputType><audioOutputType>LineOut</audioOutputType><speakerVolume>50</speakerVolume></TwoWayAudioChannel>"
         caps=b'<TwoWayAudioChannel><audioInputType opt="MicIn,LineIn"/><audioOutputType opt="Speaker,LineOut"/></TwoWayAudioChannel>'
         state={"raw":original,"opens":0,"closes":0}
-        t=HikvisionTransport({"host":"127.0.0.1","exclusive":True,"scheme":"http","allow_http":True})
+        t = HikvisionTransport({"host": "127.0.0.1", "exclusive": True})
         t._session=Mock()
         def xml(method,path,data=None):
             if path.endswith("deviceInfo"):
@@ -245,6 +241,8 @@ class FailureTests(unittest.TestCase):
             elif path==CHANNEL:
                 if method=="PUT": state["raw"]=data
                 raw=state["raw"]
+                if method == "GET" and state["closes"]:
+                    raw = raw.replace(b"</TwoWayAudioChannel>", b"<statusCode>1</statusCode></TwoWayAudioChannel>")
             else:
                 state["opens" if path.endswith("open") else "closes"]+=1
                 raw=b"<ResponseStatus><statusCode>1</statusCode></ResponseStatus>"
@@ -270,6 +268,8 @@ class TransportTests(unittest.TestCase):
         import io
         from unittest.mock import patch
         from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
+        with self.assertRaisesRegex(ValueError, "credential"):
+            HikvisionTransport({"credential_file": 1})._session()
         for raw in (b'[]', b'null', b'{"username":"test"}'):
             with patch("deep_robotics.lynx_m20.hikvision_client.Path.open", return_value=io.BytesIO(raw)):
                 with self.assertRaisesRegex(ValueError, "invalid credential file"):
@@ -285,7 +285,6 @@ class TransportTests(unittest.TestCase):
         response.raw.read.return_value = b"<ResponseStatus/>"
         with self.assertRaises(OSError):
             transport._xml("PUT", "/ISAPI/test", b"")
-
 
     def test_https_session_uses_mounted_ca_and_device_cn(self):
         import io, requests
@@ -304,10 +303,19 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(cfg["tls_server_name"],options["server_hostname"])
         self.assertEqual(cfg["tls_server_name"],options["assert_hostname"])
         import ssl
-        self.assertTrue(options["ssl_context"].hostname_checks_common_name)
-        self.assertEqual(ssl.CERT_REQUIRED,options["ssl_context"].verify_mode)
+        from urllib3.util.ssl_ import ssl_wrap_socket
+        context = options["ssl_context"]
+        self.assertTrue(context.hostname_checks_common_name)
+        self.assertEqual(ssl.CERT_REQUIRED, context.verify_mode)
+        self.assertEqual(cfg["tls_ca_file"], options["ca_certs"])
+        self.assertEqual(0, context.cert_store_stats()["x509_ca"])
+        # Exercise urllib3's actual CA loading with a public test bundle.
+        # Only the final socket wrap is mocked, so this never connects.
+        with patch.object(ssl.SSLContext, "wrap_socket"):
+            ssl_wrap_socket(Mock(), ssl_context=context, ca_certs=requests.certs.where(),
+                            server_hostname=options["server_hostname"])
+        self.assertGreater(context.cert_store_stats()["x509_ca"], 0)
         session.close()
-
 
     def test_rx_fragmentation_is_not_published_as_partial_frame(self):
         import threading

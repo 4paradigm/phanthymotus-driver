@@ -52,6 +52,7 @@ class CoreBridge:
         if depth < 1 or any(lane[1] == str(topic) for lane in self._lanes):
             raise ValueError("Invalid queue depth or duplicate Core topic")
         generation = SimpleNamespace(epoch=self._context.Value("q", 0),
+                                     publishing=self._context.Lock(),
                                      dropped=self._context.Value("L", 0),
                                      max_wait_ms=self._context.Value("L", 0)) if ordered_audio else None
         if ordered_audio and latest_only is True:
@@ -97,7 +98,9 @@ class CoreBridge:
             return SimpleNamespace(publish=publish)
 
         def set_active(active):
-            with generation.epoch.get_lock():
+            # Stop waits for any in-flight DDS publish, but producers only
+            # read the epoch and never wait on a slow subscriber.
+            with generation.publishing, generation.epoch.get_lock():
                 if bool(generation.epoch.value % 2) != active:
                     generation.epoch.value += 1
 
@@ -201,7 +204,7 @@ def _publish_core(profile, domain, lanes, stop, ready):
                         failed.value = False
                     else:
                         token, queued_at, encoded = data
-                        with generation.epoch.get_lock():
+                        with generation.publishing:
                             age_ms = round((time.monotonic() - queued_at) * 1000)
                             # Drop capture older than five 40 ms ASR packets.
                             if generation.epoch.value == token and age_ms <= 200:

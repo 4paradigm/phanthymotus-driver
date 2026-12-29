@@ -9,8 +9,10 @@ CAPTURE_BYTES = 2 * FRAME_BYTES  # 640 samples, above the Core ASR minimum of 51
 
 
 class HikvisionMicrophonePlugin(AudioActions):
+    PREFIX = "microphone"
+
     def __init__(self, nodes, namespace, cfg, audio):
-        super().__init__("microphone", cfg, audio)
+        super().__init__(cfg, audio)
         self.nodes = nodes
         self.topic = f"/{namespace}/lynx_m20/microphone"
         self.publisher = None
@@ -30,7 +32,7 @@ class HikvisionMicrophonePlugin(AudioActions):
             "info": ([], "Capture status"),
         }, {})
         schema["x-completion"] = {"actions": ["start", "stop"], "timeout": 90}
-        return tool("microphone", "sensor", "Opt-in HIKMICRO microphone. Start to publish Core PCM.",
+        return tool(self.PREFIX, "sensor", "Opt-in HIKMICRO microphone. Start to publish Core PCM.",
                     schema, topic_out=[{"topic": self.topic, "format": FORMAT, "message_type": MESSAGE_TYPE}])
 
     def _set_publishing(self, active):
@@ -62,6 +64,8 @@ class HikvisionMicrophonePlugin(AudioActions):
             from audio_msgs.msg import AudioChunk
             if self.publisher is None:
                 return {"state": "error", "error": "capture publisher not initialized"}
+            if current["state"] == "error":
+                self._set_publishing(False)
             self._partial = pending = bytearray()
             self.partial_frames_dropped = self.capture_chunks = 0
             first_at = None
@@ -86,8 +90,16 @@ class HikvisionMicrophonePlugin(AudioActions):
                 pending.clear()
                 self.publisher.publish(msg)
                 self.capture_chunks += 1
+
+            def failed():
+                with self.lock:
+                    if self._partial is pending:
+                        self._set_publishing(False)
+                        self.partial_frames_dropped += len(pending) // FRAME_BYTES
+                        pending.clear()
+
             self._set_publishing(True)
-            state = self.audio.start("rx", publish, cancelled=cancelled)["state"]
+            state = self.audio.start("rx", publish, cancelled=cancelled, on_failure=failed)["state"]
             if state not in ("starting", "running", "reconnecting"):
                 self._set_publishing(False)
                 return self._info()

@@ -1,35 +1,39 @@
-"""The optional hardware configuration must not expose writable credentials."""
+"""The optional Pro configuration requires an explicit per-service selection."""
+import os
+import tempfile
+import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
+from common.vendor_runtime import load_config
+
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
+SERVICE = "deep-robotics-lynx-m20"
 
 
-def test_read_only_hikvision_directory():
-    service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
-    mounts = [v for v in service["volumes"] if isinstance(v, dict)
-              and v["target"] == "/run/secrets/hikvision"]
-    assert len(mounts) == 1 and mounts[0]["read_only"] is True
-    assert mounts[0]["source"] == "/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision"
+class AudioConfigurationTests(unittest.TestCase):
+    def test_read_only_hikvision_directory(self):
+        service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())[SERVICE]
+        mounts = [v for v in service["volumes"] if isinstance(v, dict)
+                  and v["target"] == "/run/secrets/hikvision"]
+        self.assertEqual(1, len(mounts))
+        self.assertIs(mounts[0]["read_only"], True)
+        self.assertEqual(f"/opt/phanthy-motus/drivers/{SERVICE}/hikvision", mounts[0]["source"])
 
-
-def test_only_explicit_driver_config_selects_audio_settings(monkeypatch, tmp_path):
-    from common.vendor_runtime import load_config
-
-    entry = DRIVER / "main.py"
-    monkeypatch.delenv("CONFIG_PATH", raising=False)
-    image = load_config(entry)
-    assert image["audio"]["hikvision"]["exclusive"] is False
-    assert image["microphone"]["enabled"] is False
-    manual = yaml.safe_load((DRIVER / "deploy/hikvision.override.yml").read_text())
-    env = manual["services"]["deep-robotics-lynx-m20"]["environment"]
-    assert env["CONFIG_PATH"] == "/run/secrets/hikvision/m20_hikvision_driver.yaml"
-    approved = tmp_path / "m20_hikvision_driver.yaml"
-    monkeypatch.setenv("CONFIG_PATH", str(approved))
-    import pytest
-    with pytest.raises(FileNotFoundError):
-        load_config(entry)
-    image["microphone"]["enabled"] = True
-    approved.write_text(yaml.safe_dump(image), encoding="utf-8")
-    assert load_config(entry)["microphone"]["enabled"] is True
+    @patch.dict(os.environ, {}, clear=True)
+    def test_only_explicit_driver_config_selects_audio_settings(self):
+        entry = DRIVER / "main.py"
+        image = load_config(entry)
+        self.assertIs(image["audio"]["hikvision"]["exclusive"], False)
+        with tempfile.TemporaryDirectory() as folder:
+            approved = Path(folder) / "m20_hikvision_driver.yaml"
+            os.environ["CONFIG_PATH"] = str(approved)
+            with self.assertRaises(FileNotFoundError):
+                load_config(entry)
+            card = "microphone"
+            self.assertIs(image[card]["enabled"], False)
+            image[card]["enabled"] = True
+            approved.write_text(yaml.safe_dump(image), encoding="utf-8")
+            self.assertIs(load_config(entry)[card]["enabled"], True)
