@@ -11,6 +11,12 @@ class CanvasCard:
     def get_tool(self):
         return self.card.get_tool()
 
+    def response_sent(self, action_id):
+        # Preserve the runtime's admission marker through this wrapper.
+        hook = getattr(self.card, 'response_sent', None)
+        if hook is not None:
+            hook(action_id)
+
     def start(self):
         # vendor_runtime.start_all is construction/boot, not canvas admission.
         return {'state': 'idle'}

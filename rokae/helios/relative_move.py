@@ -46,12 +46,12 @@ class ActionId(str):
     response_mark = "loco_relative_move_action"
 
 
-def acp_notify(action_id, status, result):
+def acp_notify(action_id, status, result, tool="loco_relative_move"):
     context = ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     body = json.dumps({"action_id": action_id, "status": status, "result": result,
-                       "tool": "loco_relative_move", "ts": time.time()}).encode()
+                       "tool": tool, "ts": time.time()}).encode()
     request = urllib.request.Request(
         os.environ.get("AGENT_CORE_URL", "https://localhost:15678") + "/api/acp/complete",
         data=body, headers={"Content-Type": "application/json"}, method="POST")
@@ -74,6 +74,9 @@ def _arg(args, key):
 class HeliosRelativeMove:
 
     PREFIX = "loco_relative_move"
+    # Cards that drive the same base (this one and base_drive, chassis_move.py) are linked with
+    # share_base(); a move starts only while no linked card has a worker running or stopping.
+    _base_lock = threading.Lock()
 
     def __init__(self, config, namespace=None, ros2=None, *, popen=subprocess.Popen, notify=acp_notify):
         self._host = config.get("odometry_sdk_host", "192.168.0.100")
@@ -93,6 +96,28 @@ class HeliosRelativeMove:
         self._stop_lock = threading.Lock()
         # action_id -> event set once the MCP response carrying it has been sent (response_sent).
         self._responses = {}
+        self._peers = ()
+
+    @staticmethod
+    def share_base(*cards):
+        for card in cards:
+            card._peers = tuple(other for other in cards if other is not card)
+
+    def busy(self):
+        with self._lock:
+            return bool(self._stopping or self._stops_pending or self._proc is not None)
+
+    def _base_taken(self):
+        """Called under _base_lock: why another base card keeps this one from moving, or None.
+
+        busy() first: a worker that ends in between leaves its stop fault behind."""
+        for card in self._peers:
+            if card.busy():
+                return {"error": "another card is moving or stopping the base; stop it first"}
+            if card._stop_fault is not None:
+                return {"state": "error", "error": f"the last stop of {card.PREFIX} is unconfirmed; send its "
+                        "stop_move to retry zero speed and release before moving", "result": card._stop_fault}
+        return None
 
     def get_tools(self):
         distance = {"type": "number", "minimum": -MAX_DISTANCE_M, "maximum": MAX_DISTANCE_M, "default": 0}
@@ -173,27 +198,38 @@ class HeliosRelativeMove:
         timeout = OVERHEAD_S + 2 * (math.hypot(x, y) / self._max_linear + abs(yaw) / self._max_angular)
         if timeout > COMPLETION_TIMEOUT_S - 2 * STOP_GRACE_S:
             raise ValueError("move would exceed the completion timeout at the configured speeds")
+        return self._start(lambda action_id: self._launch(x, y, yaw, timeout, action_id))
+
+    def _start(self, launch, reply=None):
         action_id = f"helios_move_{uuid4().hex[:12]}"
-        with self._lock:
+        with HeliosRelativeMove._base_lock, self._lock:
             if self._stopping or self._stops_pending or self._proc is not None:
                 return {"error": "the base is already moving or stopping; send stop_move first"}
             if self._stop_fault is not None:
                 return {"state": "error", "error": "previous stop is unconfirmed; send stop_move to retry "
                         "zero speed and release before moving", "result": self._stop_fault}
+            taken = self._base_taken()
+            if taken:
+                return taken
             self._responses[action_id] = threading.Event()
             try:
-                self._launch(x, y, yaw, timeout, action_id)
+                launch(action_id)
             except BaseException:
                 self._responses.pop(action_id, None)
                 raise
-        return {"state": "running", "action_id": ActionId(action_id)}
+        return {"state": "running", "action_id": ActionId(action_id), **(reply or {})}
 
     def _launch(self, x, y, yaw, timeout, action_id=None):
         """Called under _lock. No action id means a stop-only recovery worker."""
+        return self._spawn(Path(__file__).with_name("relative_move_worker.py"),
+                           [str(x), str(y), str(yaw), str(self._max_linear), str(self._max_angular)],
+                           timeout, action_id)
+
+    def _spawn(self, script, args, timeout, action_id):
+        """Start one worker: script host port *args timeout result_fd [stop_only]."""
         result_r, result_w = os.pipe()
-        argv = ["/opt/sdk-python/bin/python3.12", "-P", str(Path(__file__).with_name("relative_move_worker.py")),
-                self._host, str(self._port), str(x), str(y), str(yaw),
-                str(self._max_linear), str(self._max_angular), str(timeout), str(result_w)]
+        argv = ["/opt/sdk-python/bin/python3.12", "-P", str(script),
+                self._host, str(self._port), *args, str(timeout), str(result_w)]
         if action_id is None:
             argv.append("stop_only")
         try:
