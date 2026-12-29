@@ -1462,10 +1462,20 @@ class TestBasePeerArbitration(unittest.TestCase):
         )
 
         # Back-to-back untimed loco.move updates within the 0.5 s watchdog must NOT
-        # interleave stop_move() / idle frames, yet loco.is_busy() stays True for peers.
+        # interleave stop_move() / idle frames or extra desired_gait() IPC round-trips,
+        # yet loco.is_busy() stays True for peers.
+        desired_gait_calls = [0]
+        orig_desired_gait = client.desired_gait
+
+        def counting_desired_gait():
+            desired_gait_calls[0] += 1
+            return orig_desired_gait()
+
+        client.desired_gait = counting_desired_gait
         for vx in (0.15, 0.20, 0.25):
             res = loco.dispatch("move", {"vx": vx})
             self.assertTrue(res["ok"], msg=res)
+        self.assertEqual(desired_gait_calls[0], 0)
         self.assertEqual(client.stop_calls, 0)
         self.assertEqual(len(client.move_calls), 3)
         self.assertTrue(loco.is_busy())

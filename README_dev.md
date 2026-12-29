@@ -1396,6 +1396,7 @@ that genuinely move independently:
 | `leg`   | `leg_control`, `switch_mode` |
 | `waist` | `waist_control` |
 | `head`  | gimbal / head pan-tilt |
+| `camera` | `vision_capture` (photo / video capture) |
 
 **Rules.**
 

@@ -333,14 +333,13 @@ class LocoPlugin:
         if action == "stop":
             return ok({"stopped": True})
         if action == "move":
-            desired_gait = (
-                c.desired_gait() if callable(getattr(c, "desired_gait", None)) else _TROT
-            )
-            applied = {"vx": vx, "vy": vy, "vyaw_deg": vyaw_deg, "gait": desired_gait}
             if duration > 0:
+                desired_gait = (
+                    c.desired_gait() if callable(getattr(c, "desired_gait", None)) else _TROT
+                )
                 self._start_timed(vx, vy, vyaw, duration)
-                applied["duration"] = duration
-                return ok(applied)
+                return ok({"vx": vx, "vy": vy, "vyaw_deg": vyaw_deg,
+                           "gait": desired_gait, "duration": duration})
             try:
                 reply = c.move(vx, vy, vyaw)
             except Exception:
@@ -352,9 +351,8 @@ class LocoPlugin:
             if not isinstance(reply, dict) or reply.get("error"):
                 return {"ok": False, "card": CARD_LOCO, "action": action,
                         "code": "MOVE_UNCONFIRMED", "error": "SDK did not acknowledge move"}
-            if "gait" in reply:
-                applied["gait"] = reply["gait"]
-            return ok(applied)
+            return ok({"vx": vx, "vy": vy, "vyaw_deg": vyaw_deg,
+                       "gait": reply.get("gait", _TROT)})
         mode = {
             "stand_up": M_STAND_UP_LOCO,
             "stand_down": M_STAND_DOWN_LOCO,
