@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from common.vendor_runtime import tool
 
+DB_TIMEOUT_SECONDS = 4
 NO_ERROR = "未报告异常"
 # Agent Core submits hidden fields too. Only consume the selected action's parameters.
 ACTIONS = {
@@ -113,19 +114,25 @@ class HistoryCard:
 
     def connect(self):
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        db = sqlite3.connect(self.path, timeout=4)
+        db = sqlite3.connect(self.path, timeout=DB_TIMEOUT_SECONDS)
         db.row_factory = sqlite3.Row
-        db.execute("""CREATE TABLE IF NOT EXISTS history(
-          id TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT '', original TEXT,
-          name TEXT NOT NULL, alias TEXT NOT NULL DEFAULT '', started TEXT NOT NULL,
-          ended TEXT NOT NULL, result TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
-          revision INTEGER NOT NULL DEFAULT 1, UNIQUE(source,original))""")
+        index_sql = "SELECT 1 FROM sqlite_master WHERE type='index' AND name='history_names'"
         try:
+            # A migrated database can serve committed rows during a concurrent sync.
+            if (db.execute(index_sql).fetchone() and
+                    any(r["name"] == "error_summary" for r in db.execute("PRAGMA table_info(history)"))):
+                return db
             with db:
+                # Recheck after acquiring the lock: another request may have migrated first.
                 db.execute("BEGIN IMMEDIATE")
+                db.execute("""CREATE TABLE IF NOT EXISTS history(
+                  id TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT '', original TEXT,
+                  name TEXT NOT NULL, alias TEXT NOT NULL DEFAULT '', started TEXT NOT NULL,
+                  ended TEXT NOT NULL, result TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+                  revision INTEGER NOT NULL DEFAULT 1, UNIQUE(source,original))""")
                 if "error_summary" not in {r["name"] for r in db.execute("PRAGMA table_info(history)")}:
                     db.execute("ALTER TABLE history ADD COLUMN error_summary TEXT NOT NULL DEFAULT ''")
-                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='history_names'").fetchone():
+                if not db.execute(index_sql).fetchone():
                     # Old databases allowed duplicates and unnamed imports. Preserve every row.
                     seen = set()
                     for row in db.execute("SELECT id,name FROM history ORDER BY rowid").fetchall():
@@ -159,10 +166,13 @@ class HistoryCard:
             name = record_name(args.get("name"))
             if record_name(args.get("confirm", "")) != name:
                 raise ValueError("请在 confirm 再次输入完整名称以确认删除")
-            with closing(self.connect()) as db, db:
-                deleted = db.execute("DELETE FROM history WHERE name=?", (name,))
-                if not deleted.rowcount:
-                    raise ValueError("记录不存在，请用 list 核对名称")
+            try:
+                with closing(self.connect()) as db, db:
+                    deleted = db.execute("DELETE FROM history WHERE name=?", (name,))
+                    if not deleted.rowcount:
+                        raise ValueError("记录不存在，请用 list 核对名称")
+            except sqlite3.OperationalError:
+                raise ValueError("本地历史库暂不可用，请刷新核对后再删除") from None
             return {"deleted": name}
         raise ValueError("操作不支持")
 
@@ -190,6 +200,15 @@ class HistoryCard:
                 status = self.sync(first, last)
             except ValueError as exc:
                 status = {"warning": f"{exc}。仅显示本地记录"}
+            except sqlite3.OperationalError:
+                status = {"warning": "历史同步未完成，仅显示本地记录，请稍后刷新"}
+        try:
+            return self._read_page(filters, params, cursor, status)
+        except sqlite3.OperationalError:
+            # Do not report an empty history when we could not read the database.
+            raise ValueError("暂时无法读取本地历史记录，请稍后重试") from None
+
+    def _read_page(self, filters, params, cursor, status):
         with closing(self.connect()) as db, db:
             db.execute("BEGIN")
             where = " WHERE " + " AND ".join(filters)

@@ -53,6 +53,8 @@ Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/ser
 
 不填日期时按驱动本地日期同步最近 7 天，查询全部本地记录。只填 to 时同步截至该日的 7 天，只填 from 时从该日同步到今天。日期筛选按开始日期，跨相邻年份拆分查询。超过两个自然年或仪器不可用时提示仅查询本地。总数为本地匹配数，含不同来源的缓存，来源短码对应 ISW 地址。仅保存异常分类，不导入异常原文与路径。
 
+同步写入受阻时显示警告并返回已提交的本地记录。若本地库也无法读取，则提示稍后重试，不会把读取失败显示为空列表。
+
 每页最多 10 条。首次查询将 `cursor` 留空。翻页时保持筛选条件不变，将上次结果中的 `next_cursor` 复制到 `cursor` 后再次执行 `list`，不会重复同步。返回空值表示已到末页。改变筛选条件时清空 `cursor`。
 
 不支持手动新增、修改或另存记录。升级旧库和同步仪器时，重名记录自动追加 (2)、(3) 等后缀，空名称使用“未命名”。同一设备地址和记录 ID 重复同步保留本地名称，删除本地副本后再次同步会重新导入。同步接口尚待真机确认。
@@ -117,8 +119,11 @@ PREPALL_ISW_URL=http://<ISW_IP>:10090
 
 - **ACP 异步完成协议与 CA 校验**：除局部急停/阻塞解除外的全部状态变更写动作在完成参数校验与仪器状态预检后立即返回 `{"state": "running", "action_id": ...}`，由后台线程执行 ISW 请求并在 HTTP 响应写出后（通过 `common/vendor_runtime.py` 的 `response_sent` 钩子消除竞态）复用 `common.snapshot_archive.acp_notify(retries=2, verify_ack=True, require_ca_cert=True)` 向 `$AGENT_CORE_URL/api/acp/complete` 上报 `completed` / `error`。与 `qarmbot/armcafe`、`realman/rm75_6f_v` 一致，`require_ca_cert=True` 强制要求 `https://` 与有效的 `AGENT_CORE_CA_CERT` 文件（`CERT_REQUIRED`，同时关闭 `check_hostname` 以兼容 Agent Core 无 SAN 的自签名证书）；若部署时覆盖 `${PREPALL_CA_DIR}` 或 `AGENT_CORE_CA_CERT`，请确保证书文件存在且可读，否则完成回调会失败并等到 `x-completion` 超时。
 - **超时与不重试**：`timeout_s`（默认 5 秒）与 `control_timeout_s`（默认 120 秒，上限 300 秒）以及急停短超时 `stop_timeout = min(timeout_s, 5)` 均为待 P8 实机实测校准的未实测默认估算值（必须在开启 `live` 模式供 LLM 调度前完成实机测量，并确认真实 `aspirate` / `pcr_run` 耗时不超过 `control_timeout_s` 以避免触发 `x-completion` 超时）。代码中 `ISWClient` 强制校验 `5 * timeout_s < 30`（默认 5 路串行读取共留 5 秒总余量，确保 `device_status` 低于 Agent Core 30 秒传感器超时），全部非急停写动作走后台线程与 ACP `x-completion`（上限 `control_timeout_s + timeout_s + 30` 秒），绝不阻塞 MCP 调用。状态变更请求若发生超时、连接复位、未明确返回 `isSuccess=true` 或回读状态不一致，**绝不自动重试**，转为返回 `state: accepted` 并向 ACP 上报 `status="error"`（仅 `state == "confirmed"` 上报 `completed`）。
-- **急停与阻塞解除优先通道**：仅在已配置地址且处于 `live` 模式时，`device` 才声明 `on_interrupt_motion`。配置变化后，旧版 Agent Core 可能保留此前注册的 Hook，不能以界面存在该入口作为急停可用的依据。`live` 模式下可由 LLM 显式调用或手动 `POST /api/hooks/fire {"hook": "on_interrupt_motion"}` 绕过 155 s ACP 屏障直达硬件，`live_readonly` 模式下仍在 `dispatch` 层拒绝包含 `stop_all_device` 在内的所有写动作，不产生任何硬件副作用。`resolve_dialog` 与 `modules` 的局部停止动作（`stop_scan`、`temp_stop`、`heater_shaker_stop`、`pcr_stop`）刻意不绑定 `on_interrupt_*`，避免绕过屏障时触发 Agent Core 误取消在途移液。全部停止与解阻动作在驱动侧均免内部锁、使用短超时（`min(timeout_s, 5)` 秒）并在超时时直接返回 `accepted` 而不阻塞二次回读。
-  - **刻意不绑定自动语音打断**：Agent Core 仅在用户对话 barge-in 时自动触发 `on_interrupt_all` / `on_interrupt_speak`；本驱动刻意不绑定 `on_interrupt_all`，避免用户在移液或 PCR 运行期间正常提问时误停整机（急停须显式调用 `device.stop_all_device` 或触发 `on_interrupt_motion`）。
+- **急停 Hook 的注册与触发**
+  - 驱动只在已配置 ISW 地址且处于 `live` 模式时声明 `on_interrupt_motion`，绑定 `device.stop_all_device`。Agent Core 在心跳更新工具清单时注册新绑定。切回只读模式或清空地址后，旧绑定可能仍在注册表中，驱动会拒绝请求。
+  - 对话打断只自动触发 `on_interrupt_all` 和 `on_interrupt_speak`，不会自动触发 `on_interrupt_motion`。普通语音打断不能当作急停。
+  - 显式调用 `stop_all_device` 时，Agent Core 的 `_needs_barrier` 会检查中断绑定，匹配时跳过 ACP 等待。手动触发 `on_interrupt_motion` 也依赖已注册的绑定。跳过等待不能证明仪器已停止，端到端行为仍待真机验证。
+  - `resolve_dialog` 与模块局部停止动作没有绑定全局中断。驱动对停止与解阻请求使用短超时，超时返回 `accepted`，不代表动作已完成。
   - 由于 `_sync_control_no_lock` 不会等待在途异步写请求结束，显式触发急停/局部停止时可能与前一条运动 HTTP 请求并发抵达 IController（ISW 的 `StopAllDevice` / `SetDialogDealInfo` 设计即为阻塞态并发中断接口，仍需在 P8 实机联调时确认其并发行为）。
 - **共享资源屏障说明**：5 张设备 `actuator` 卡共享同一个 `x-resource: "prepall_deck"`（单台移液工作站台面与机械臂互斥），因此挂在 `worktable` / `pipette` / `modules` 上的 8 项带参只读查询在运动动作执行期间会按 ACP 屏障排队，而 5 张纯 `sensor` 卡完全不受屏障阻塞，可随时并发读取整机状态。
 - **网络与浏览器隔离**：MCP 回环服务启用 `block_browser=True` 拒绝跨源浏览器简单请求（防 CSRF）；`ISWClient` 显式使用 `ProxyHandler({})` 绕过容器代理环境变量，禁止 HTTP 重定向、限制响应体不超过 4 MiB、对远端错误信息做 `unicode_escape` 转义和 200 字符截断；ACP 回调复用 `common.snapshot_archive.acp_notify(retries=2, verify_ack=True, require_ca_cert=True)`。

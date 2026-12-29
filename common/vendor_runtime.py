@@ -262,6 +262,7 @@ def make_handler(
     local_only_tools: tuple[str, ...] = (),
     upload_max_bytes: int | None = None,
     upload_store: Callable | None = None,
+    # None uses file_intake's default (7 days). Zero disables age-based pruning.
     upload_retention_days: int | None = None,
     block_browser: bool = False,
 ):

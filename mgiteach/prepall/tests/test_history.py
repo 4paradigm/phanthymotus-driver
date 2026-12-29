@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 here = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(here),str(here.parents[1])]
@@ -74,6 +74,35 @@ class HistoryTests(unittest.TestCase):
         for action in ('delete','update','execute'):
             with self.assertRaises(ValueError):
                 self.call(action, name='A', confirm='A', new_name='D')
+
+    @patch("experiment_history.DB_TIMEOUT_SECONDS", 0.05)
+    def test_sync_contended_returns_only_committed_records(self):
+        self.seed_existing("saved")
+        client = self.mock_client()
+        client.opener.open.return_value = io.BytesIO(b'{"ExperimentMainList":[]}')
+        writer = self.card.connect()
+        self.addCleanup(writer.close)
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE history SET name='uncommitted'")
+        result = self.call("list")
+        self.assertIn("仅显示本地记录", result["warning"])
+        self.assertEqual([r["name"] for r in result["rows"]], ["saved"])
+        with self.assertRaisesRegex(ValueError, "暂不可用"):
+            self.call("delete", name="saved", confirm="saved")
+        writer.rollback()
+        client.opener.open.return_value = io.BytesIO(b'{"ExperimentMainList":[]}')
+        self.assertEqual(self.call("list")["total"], 1)
+
+    @patch("experiment_history.DB_TIMEOUT_SECONDS", 0.05)
+    def test_exclusive_lock_reports_retry_then_recovers(self):
+        self.seed_existing("saved")
+        writer = self.card.connect()
+        self.addCleanup(writer.close)
+        writer.execute("BEGIN EXCLUSIVE")
+        with self.assertRaisesRegex(ValueError, "稍后重试"):
+            self.call("list")
+        writer.rollback()
+        self.assertEqual(self.call("list")["rows"][0]["name"], "saved")
 
     def test_legacy_names(self):
         db = self.card.connect()
