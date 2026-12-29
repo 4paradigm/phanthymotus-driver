@@ -41,7 +41,7 @@ topics:
   odometry: "/ODOM"
 
 audio:
-  backend: "alsa"
+  backend: "hikvision"
   hikvision:
     host: null
     scheme: "https"
@@ -55,4 +55,3 @@ audio:
 
 speaker:
   enabled: false
-  device: null

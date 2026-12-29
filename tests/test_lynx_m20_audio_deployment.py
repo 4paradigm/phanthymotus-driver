@@ -13,7 +13,7 @@ import yaml
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
 sys.path.insert(0, str(DRIVER))
 from domain_bridge import CoreBridge, _publish_core
-from speaker import HikvisionSpeakerPlugin, SpeakerPlugin
+from deep_robotics.lynx_m20.speaker import HikvisionSpeakerPlugin
 import device
 
 class AudioChunk:
@@ -27,19 +27,34 @@ def modules():
     return {"audio_msgs":pkg,"audio_msgs.msg":msg}
 
 class DeploymentTests(unittest.TestCase):
+    def test_opt_in_ignores_disabled_and_reports_bad_config_without_opening(self):
+        nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
+        config = {"audio": {"backend": "hikvision", "hikvision": None}, "battery": {"enabled": False}}
+        with patch.object(device, "M20Nodes", return_value=nodes), patch.dict("os.environ", {}, clear=True):
+            for flag in (None, False, "true", True):
+                if flag is not None:
+                    config["speaker"] = {"enabled": flag}
+                plugins = device.build_plugins(config, "test", Mock())
+                cards = [plugin for plugin in plugins if isinstance(plugin, HikvisionSpeakerPlugin)]
+                self.assertEqual(int(flag is True), len(cards))
+                if cards:
+                    self.assertEqual("error", cards[0].dispatch("info", {})["state"])
+                    self.assertEqual("error", cards[0].dispatch("start", {})["state"])
+
     def test_workbench_audio_manifest_matches_speaker_card(self):
         manifest = json.loads((DRIVER / "deploy/m20-audio.json").read_text(encoding="utf-8"))
-        self.assertEqual({"version": 1, "card": "speaker"}, manifest)
+        card = HikvisionSpeakerPlugin(Mock(), {}, None)
+        self.assertEqual({"version": 1, "card": card.get_tool()["name"]}, manifest)
 
     def test_pro_speaker_opt_in_does_not_open_audio_during_assembly(self):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         config.update(model_variant="pro", battery={"enabled": False},
-                      microphone={"enabled": True}, audio={"backend": "hikvision"})
+                      audio={"backend": "hikvision", "hikvision": {}})
         nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
         from common.vendor_runtime import DriverBundle
         with patch.dict("os.environ", {}, clear=True), patch.dict(sys.modules, {**modules(), "std_msgs.msg": SimpleNamespace(String=str)}), \
              patch.object(device, "M20Nodes", return_value=nodes), \
-             patch("hikvision_audio.HikvisionTransport") as transport:
+             patch("deep_robotics.lynx_m20.hikvision_audio.HikvisionTransport") as transport:
             disabled = DriverBundle(device.build_plugins(config, "test", Mock()))
             baseline = {card["name"] for card in disabled.get_all_tools()}
             self.assertNotIn("speaker", baseline)
@@ -53,25 +68,6 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(nodes.core.create_publisher.call_args_list,
                          [call(str, "/test/lynx_m20/gas_sensor", 10)] * 2)
 
-    def test_enabled_alsa_requires_explicit_device_passthrough(self):
-        svc=yaml.safe_load((DRIVER/"deploy/alsa.override.yml").read_text())["services"]["deep-robotics-lynx-m20"]
-        self.assertEqual(["/dev/snd:/dev/snd"],svc["devices"])
-        self.assertEqual("true",svc["environment"]["M20_ALSA_PASSTHROUGH"])
-        with patch.dict("os.environ",{},clear=True),patch.object(device,"M20Nodes", return_value=SimpleNamespace(streams={}, rtsp_streams={}, state_output=[], is_pro=False, core=Mock(), robot=Mock(), close=Mock())) as nodes:
-            plugins = device.build_plugins({"speaker":{"enabled":True},"audio":{"backend":"alsa"},"battery":{"enabled":False}},"test",SimpleNamespace(executor_robot=Mock()))
-            speaker = next(plugin for plugin in plugins if isinstance(plugin, SpeakerPlugin))
-            self.assertEqual("error", speaker.dispatch("info", {})["state"])
-            self.assertIn("ALSA needs", speaker.dispatch("start", {"input_topic":"/test/audio"})["error"])
-        nodes.assert_called_once()
-
-    def test_cancelled_alsa_start_does_not_launch_playback(self):
-        from threading import Event
-        cancelled = Event()
-        cancelled.set()
-        plugin = SpeakerPlugin(Mock(), {"enabled": True})
-        with patch("speaker.subprocess.Popen") as launch:
-            self.assertEqual("idle", plugin._open("/test/audio", cancelled)["state"])
-        launch.assert_not_called()
     def test_bridge_mode_skips_parent_core_participant(self):
         import main as entry
         import os
@@ -101,16 +97,6 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(profile,env["FASTRTPS_DEFAULT_PROFILES_FILE"])
         self.assertEqual(profile,env["M20_CORE_FASTDDS_PROFILE"])
         self.assertEqual("42",env["ROS_DOMAIN_ID"])
-
-    def test_empty_fragment_config_path_loads_image_defaults(self):
-        import os
-        import main as entry
-        from common.vendor_runtime import load_config
-        with patch.dict(os.environ, {"CONFIG_PATH": ""}):
-            entry.select_hikvision_config()
-            self.assertNotIn("CONFIG_PATH", os.environ)
-            config = load_config(str(DRIVER / "main.py"))
-        self.assertFalse(config["speaker"]["enabled"])
 
     def test_late_audio_subscription_reply_requires_restart(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -215,8 +201,6 @@ class DeploymentTests(unittest.TestCase):
         info = speaker.dispatch("info", {})
         self.assertTrue(info["bridge_subscription_fault"])
         self.assertTrue(info["restart_required"])
-        alsa = SpeakerPlugin(nodes, {"enabled": True})
-        self.assertTrue(alsa.dispatch("info", {})["restart_required"])
 
     def test_parent_drops_old_subscription_and_expired_dds_input(self):
         import threading

@@ -1127,29 +1127,24 @@ class M20ProNavigationPlugin:
 
 
 def _register_audio(plugins, nodes, namespace, config):
-    audio_config = config.get("audio", {})
-    speaker_config = config.get("speaker", {})
-    audio_enabled = speaker_config.get("enabled") is True
-    backend = audio_config.get("backend", "alsa")
-    audio_error = None
-    if audio_enabled and backend not in ("alsa", "hikvision"):
-        audio_error = "unsupported audio backend"
-    elif audio_enabled and backend == "hikvision" and config["model_variant"] != "pro":
-        audio_error = "HIKMICRO audio requires model_variant: pro"
-    elif audio_enabled and backend == "alsa":
-        if os.environ.get("M20_ALSA_PASSTHROUGH") != "true" or not os.path.isdir("/dev/snd"):
-            audio_error = "ALSA needs approved /dev/snd mapping via deploy/alsa.override.yml"
+    if not nodes.is_pro:
+        return
+    speaker = config.get("speaker")
+    speaker = speaker if isinstance(speaker, dict) and speaker.get("enabled") is True else None
+    if not speaker:
+        return
+    from deep_robotics.lynx_m20.hikvision_audio import AudioSession, HikvisionTransport
 
-    if audio_enabled:
-        from speaker import HikvisionSpeakerPlugin, SpeakerPlugin
-        if audio_error:
-            plugins.append(SpeakerPlugin(nodes, {"enabled": False, "_config_error": audio_error}))
-        elif backend == "hikvision":
-            from hikvision_audio import AudioSession, HikvisionTransport
-            audio = AudioSession(HikvisionTransport(audio_config.get("hikvision", {})))
-            plugins.append(HikvisionSpeakerPlugin(nodes, speaker_config, audio))
-        else:
-            plugins.append(SpeakerPlugin(nodes, speaker_config))
+    section = config.get("audio")
+    audio = None
+    if isinstance(section, dict) and section.get("backend") == "hikvision":
+        settings = section.get("hikvision")
+        if isinstance(settings, dict):
+            audio = AudioSession(HikvisionTransport(settings))
+    if speaker:
+        from deep_robotics.lynx_m20.speaker import HikvisionSpeakerPlugin
+
+        plugins.append(HikvisionSpeakerPlugin(nodes, speaker, audio))
 
 
 def build_plugins(config, namespace, ros2):
@@ -1185,7 +1180,7 @@ def build_plugins(config, namespace, ros2):
             plugins.append(battery)
         try:
             _register_audio(plugins, nodes, namespace, config)
-        except Exception as exc:
+        except ImportError as exc:
             logging.getLogger(__name__).warning(
                 "Skipping optional audio during registration (%s)", type(exc).__name__
             )

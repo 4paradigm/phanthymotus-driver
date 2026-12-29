@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import queue
 import ipaddress
-from contextlib import contextmanager
 from pathlib import PurePosixPath
 import ssl
 import struct
@@ -18,8 +17,8 @@ import xml.etree.ElementTree as ET
 from requests import exceptions as http_errors
 from requests.adapters import HTTPAdapter
 
-from audio_common import FRAME_BYTES
-from hikvision_client import credentials_from_config
+from deep_robotics.lynx_m20.audio_common import FRAME_BYTES
+from deep_robotics.lynx_m20.hikvision_client import credentials_from_config
 
 
 def tls_settings(cfg):
@@ -68,6 +67,7 @@ class AudioStreamEnded(OSError):
 
 
 def _encode(sample):
+    # G.711 mu-law with 16-bit PCM input (bias 132 before segment selection).
     mask = 255 if sample >= 0 else 127
     x = min(32767, abs(sample) + 132)
     segment = min(7, max(0, x.bit_length() - 8))
@@ -133,7 +133,8 @@ class HikvisionTransport:
         if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
             raise ValueError("unsupported ISAPI XML declaration")
         root = ET.fromstring(raw)
-        if _fields(root).get("statusCode", "1") not in ("0", "1"):
+        status = _fields(root).get("statusCode")
+        if (method == "PUT" or status is not None) and status not in ("0", "1"):
             raise OSError("ISAPI operation rejected")
         return raw, root
 
@@ -148,7 +149,7 @@ class HikvisionTransport:
         if type(volume) is not int or not 0 <= volume <= 70:
             raise ValueError("speaker_volume must be an integer from 0 to 70")
         self.base = f"{scheme}://{host}"
-        if self.original is not None:
+        if self.opened or self.original is not None:
             raise RuntimeError("previous audio configuration restoration unresolved")
         self.control = self._session()
         try:
@@ -160,6 +161,10 @@ class HikvisionTransport:
             if (_name(root) != "TwoWayAudioChannel" or original.get("enabled") != "false"
                     or original.get("audioCompressionType") != "G.711ulaw"):
                 raise ValueError("unexpected audio configuration or busy channel")
+            # A crash can leave the temporary configuration on an idle device.
+            # A matching target is not proof of ownership. Never adopt or reset it.
+            if (original.get("audioInputType"), original.get("audioOutputType")) != ("LineIn", "LineOut"):
+                raise ValueError("unconfirmed channel baseline; check previous session")
             _, caps = self._xml("GET", CHANNEL + "/capabilities")
             target = {"audioInputType": "MicIn", "audioOutputType": "Speaker", "speakerVolume": str(volume)}
             for key, value in list(target.items())[:2]:
@@ -179,14 +184,20 @@ class HikvisionTransport:
             # The device may apply the open even if its response is lost.
             self.opened = True
             self._xml("PUT", CHANNEL + "/open", b"")
-        except Exception:
-            self.close()
+        except Exception as setup_error:
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                raise OSError(f"audio setup failed ({type(setup_error).__name__}); "
+                              "rollback unconfirmed") from cleanup_error
             raise
 
     def close(self):
         """Do not discard the original configuration unless readback confirms it."""
         if self.control is None:
-            return
+            if not self.opened and self.original is None:
+                return
+            self.control = self._session()
         failures = []
         if self.opened:
             try:
@@ -205,10 +216,10 @@ class HikvisionTransport:
                 failures.append("restore")
         self.cleanup_failures = failures
         # Release sockets even on a failed readback. Retain the snapshot for retry.
-        self.control.close()
+        control, self.control = self.control, None
+        control.close()
         if failures:
             raise OSError("audio cleanup unconfirmed: " + ", ".join(failures))
-        self.control = None
 
     def transmit(self, stop, frame):
         import requests
@@ -255,14 +266,14 @@ class AudioSession:
 
     def __init__(self, transport):
         self.transport = transport
-        self._api = threading.RLock()
+        # Serialize ownership changes separately from frame delivery and status.
+        self._lifecycle = threading.Lock()
         self._lock = threading.RLock()
         self._workers = {}
         self._stats = {"tx": self._initial()}
         self._tx_volume = 100
         self._open = False
         self._closing = False
-        self._cleanup_done = threading.Condition(self._lock)
         self._cleanup_error = None
 
     @staticmethod
@@ -292,73 +303,63 @@ class AudioSession:
             self._tx_volume = volume
             return self._tx_volume
 
-    @contextmanager
-    def _device_io(self):
-        # Each caller owns the state lock once. The API lock serializes commands,
-        # while a worker performing last-lease cleanup reserves the channel.
-        self._lock.release()
-        try:
-            yield
-        finally:
-            self._lock.acquire()
-
     def _close_if_idle(self):
-        if self._workers or not self._open or self._closing:
-            return
-        self._closing = True
+        # The lifecycle lock protects the snapshot until readback succeeds.
+        with self._lock:
+            if self._workers or not self._open:
+                return
+            self._closing = True
+        failure = None
         try:
-            with self._device_io():
-                self.transport.close()
-            self._open = False
-            self._cleanup_error = None
+            self.transport.close()
         except Exception as exc:
-            self._cleanup_error = type(exc).__name__
-        finally:
+            failure = type(exc).__name__
+        with self._lock:
+            self._cleanup_error = failure
+            self._open = failure is not None
             self._closing = False
-            self._cleanup_done.notify_all()
 
     def start(self, direction, *, cancelled=None):
         if direction != "tx":
             raise ValueError("speaker playback only")
-        with self._api, self._lock:
+        with self._lifecycle:
             if cancelled is not None and cancelled.is_set():
                 return self.info(direction)
-            if self._closing:
-                raise RuntimeError("audio cleanup in progress")
             if direction in self._workers:
                 return self.info(direction)
             if self._cleanup_error:
                 self._close_if_idle()
                 if self._cleanup_error:
                     raise RuntimeError("previous audio cleanup unresolved")
-            if not self._open:
-                try:
-                    with self._device_io():
-                        self.transport.open()
-                    self._open = True
-                except Exception:
-                    # Transport.open is responsible for rolling back partial setup.
-                    # A retained original snapshot indicates cleanup is unresolved.
-                    if getattr(self.transport, "original", None) is not None or getattr(self.transport, "opened", False):
-                        self._open = True
-                        self._cleanup_error = "open_rollback_unconfirmed"
-                    raise
-            if cancelled is not None and cancelled.is_set():
-                self._close_if_idle()
-                return self.info(direction)
-            self._stats[direction] = self._initial()
-            self._stats[direction]["state"] = "starting"
             cancel = threading.Event()
             pending = queue.Queue(maxsize=MAX_QUEUE_FRAMES)
             thread = threading.Thread(target=self._run,
                                       args=(direction, cancel, pending),
                                       name="m20-audio-"+direction, daemon=True)
-            self._workers[direction] = (thread, cancel, pending)
+            if not self._open:
+                try:
+                    self.transport.open()
+                except Exception:
+                    if getattr(self.transport, "original", None) is not None or getattr(self.transport, "opened", False):
+                        with self._lock:
+                            self._open = True
+                            self._cleanup_error = "open_rollback_unconfirmed"
+                    raise
+                with self._lock:
+                    self._open = True
+            if cancelled is not None and cancelled.is_set():
+                self._close_if_idle()
+                return self.info(direction)
             try:
-                thread.start()
+                with self._lock:
+                    self._stats[direction] = self._initial()
+                    self._stats[direction]["state"] = "starting"
+                    self._workers[direction] = (thread, cancel, pending)
+                    thread.start()
             except BaseException:
-                self._workers.pop(direction)
-                self._stats[direction]["state"] = "error"
+                with self._lock:
+                    self._workers.pop(direction, None)
+                    self._stats[direction]["state"] = "error"
                 self._close_if_idle()
                 raise
             return self.info(direction)
@@ -419,13 +420,14 @@ class AudioSession:
             # during cancellation. An arbitrary worker error is never success.
             state["last_error"] = type(exc).__name__
         finally:
-            with self._lock:
-                state["state"] = "error" if state["last_error"] else "idle"
-                state["buffer_frames"] = 0
-                self._workers.pop(direction, None)
+            with self._lifecycle:
+                with self._lock:
+                    self._workers.pop(direction)
+                    state["state"] = "stopping"
+                    state["buffer_frames"] = 0
                 self._close_if_idle()
-                if self._cleanup_error:
-                    state["state"] = "error"
+                with self._lock:
+                    state["state"] = "error" if state["last_error"] or self._cleanup_error else "idle"
 
     def offer(self, pcm):
         with self._lock:
@@ -455,27 +457,21 @@ class AudioSession:
     def stop(self, direction):
         if direction != "tx":
             raise ValueError("speaker playback only")
-        with self._api:
+        with self._lifecycle:
             with self._lock:
                 item = self._workers.get(direction)
                 if item:
                     item[1].set()
                     self._stats[direction]["state"] = "stopping"
-            if item:
-                # Allow a connect/read timeout plus scheduling slack before reporting a stuck stream.
-                item[0].join(6)
-                if item[0].is_alive():
-                    with self._lock:
-                        self._stats[direction]["state"] = "error"
-                        self._stats[direction]["last_error"] = "worker_stop_timeout"
-                    return self.info(direction)
-            with self._lock:
-                if self._closing and not self._cleanup_done.wait_for(lambda: not self._closing, 6):
-                    return {**self.info(direction), "state": "error", "last_error": "cleanup_timeout"}
-                if self._cleanup_error and item is None:
-                    self._close_if_idle()
+            if not item:
                 if self._cleanup_error:
-                    self._stats[direction]["state"] = "error"
-                elif direction not in self._workers:
-                    self._stats[direction]["state"] = "idle"
+                    self._close_if_idle()
+                with self._lock:
+                    self._stats[direction]["state"] = "error" if self._cleanup_error else "idle"
                 return self.info(direction)
+        # The worker needs the lifecycle lock to drop its lease and restore.
+        item[0].join(6)
+        with self._lock:
+            if item[0].is_alive():
+                return {**self.info(direction), "state": "error", "last_error": "worker_stop_timeout"}
+            return self.info(direction)

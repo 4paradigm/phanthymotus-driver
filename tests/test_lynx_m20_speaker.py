@@ -1,19 +1,26 @@
-import re, sys, unittest
+import sys
+import threading
+import time
+import types
+import unittest
 from pathlib import Path
-from unittest.mock import patch
-DRIVER=Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"
-sys.path.insert(0,str(DRIVER))
-from speaker import SpeakerPlugin
-from audio_common import FORMAT, MESSAGE_TYPE, command, FRAME_BYTES
+from unittest.mock import Mock, patch
+
+from common.vendor_runtime import DriverBundle, jsonable, marked_strings
+from deep_robotics.lynx_m20 import audio_common
+from deep_robotics.lynx_m20.audio_common import FORMAT, FRAME_BYTES, MESSAGE_TYPE
+from deep_robotics.lynx_m20.speaker import HikvisionSpeakerPlugin
+
+DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
+
+
 class Tests(unittest.TestCase):
-    def card(self,cfg):
-        return SpeakerPlugin(None,cfg)
+    def card(self):
+        from deep_robotics.lynx_m20.hikvision_audio import AudioSession
+        return HikvisionSpeakerPlugin(Mock(), {"enabled": True}, AudioSession(Mock(cleanup_failures=[])))
 
     def test_slow_audio_actions_report_once_after_mcp_response(self):
-        import threading
-        import audio_common
-        from unittest.mock import patch
-        card = self.card({"enabled": True})
+        card = self.card()
         release = threading.Event()
         notified = threading.Event()
         with patch.object(card, "_open", side_effect=lambda *a, **k: (
@@ -26,21 +33,18 @@ class Tests(unittest.TestCase):
             self.assertEqual("starting", card.dispatch("info", {})["state"])
             release.set()
             self.assertFalse(notified.wait(.05))
-            card.response_sent(result["action_id"])
+            marks = marked_strings(result)
+            self.assertEqual([result["action_id"]], marks)
+            self.assertEqual(str(marks[0]), jsonable(result)["action_id"])
+            DriverBundle([card]).action_response_sent(marks[0])
             self.assertTrue(notified.wait(1))
             notify.assert_called_once()
             self.assertEqual((result["action_id"], "completed"), notify.call_args.args[:2])
 
 
 
-    def test_stuck_playback_returns_structured_stop_error(self):
-        from unittest.mock import Mock
-        card = self.card({"enabled": True})
-        card.worker = Mock()
-        self.assertEqual("worker_stop_timeout", card.dispatch("stop", {})["last_error"])
-
     def test_contract(self):
-        card=self.card({})
+        card=self.card()
         definition=card.get_tool()
         self.assertEqual("speaker",definition["name"])
         self.assertEqual(FORMAT,definition["topic_in"][0]["format"])
@@ -48,7 +52,6 @@ class Tests(unittest.TestCase):
         self.assertEqual("idle",card.dispatch("info",{})["state"])
 
     def test_hikvision_schema_uses_english_labels(self):
-        from speaker import HikvisionSpeakerPlugin
 
         definition = HikvisionSpeakerPlugin(None, {"enabled": True}, None).get_tool()
         schema = definition["inputSchema"]
@@ -61,41 +64,20 @@ class Tests(unittest.TestCase):
         self.assertEqual("Volume (%)", schema["properties"]["volume"]["title"])
         self.assertEqual(["volume"], schema["x-action-params"]["set_volume"]["params"])
         self.assertNotRegex(repr(definition), r"[\u4e00-\u9fff]")
-    def test_disabled_and_boot_no_process(self):
-        card=self.card({})
-        with patch("speaker.subprocess.Popen") as spawn:
-            card.start()
-            self.assertEqual("error",card.dispatch("start",{"input_topic":"/test/pcm"})["state"])
-            spawn.assert_not_called()
-        self.assertEqual("idle",card.dispatch("stop",{})["state"])
-    def test_explicit_device(self):
-        self.assertEqual(["aplay","-q","-D","plughw:CARD=USB,DEV=0","-t","raw","-f","S16_LE","-r","16000","-c","1"],command("aplay","plughw:CARD=USB,DEV=0"))
-        for value in [None,"","bad; command","/tmp/device"]:
-            with self.assertRaises(ValueError): command("aplay",value)
-        self.assertEqual(640,FRAME_BYTES)
-    def test_missing_device(self):
-        card=self.card({"enabled":True})
-        with patch("speaker.subprocess.Popen") as spawn:
-            self.assertEqual("error",card.dispatch("start",{"input_topic":"/test/pcm"})["state"])
-            spawn.assert_not_called()
-    def test_invalid_topic(self):
-        card=self.card({"enabled":True,"device":"default"})
-        with patch("speaker.subprocess.Popen") as spawn:
-            for topic in ("not_absolute", "/tts/42", "/tts//pcm", "/tts/"):
-                self.assertEqual("error",card.dispatch("start",{"input_topic":topic})["state"])
-            spawn.assert_not_called()
 
+    def test_invalid_topic(self):
+        card = self.card()
+        for topic in ("not_absolute", "/tts/42", "/tts//pcm", "/tts/"):
+            self.assertEqual("error", card.dispatch("start", {"input_topic": topic})["state"])
+        card.audio.transport.open.assert_not_called()
 
 class IntegrationTests(unittest.TestCase):
     def test_registration_and_image(self):
-        self.assertIn("plugins.append(SpeakerPlugin(", (DRIVER/"device.py").read_text(encoding="utf-8"))
         self.assertNotIn("name: speaker,", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
         self.assertIn("speaker.py", (DRIVER/"Dockerfile").read_text(encoding="utf-8"))
         self.assertIn("speaker:", (DRIVER/"config.yaml").read_text(encoding="utf-8"))
 
 
-import io, threading, time, types
-from unittest.mock import Mock
 class Chunk:
     def __init__(self):
         self.header=types.SimpleNamespace(stamp=types.SimpleNamespace(sec=0,nanosec=0))
@@ -114,8 +96,7 @@ class AudioFlowTests(unittest.TestCase):
     def test_hikvision_volume_changes_queued_playback_without_reopening(self):
         from queue import Empty, Queue
         from test_lynx_m20_network_audio import FakeTransport
-        from hikvision_audio import AudioSession, pcm_to_ulaw
-        from speaker import HikvisionSpeakerPlugin
+        from deep_robotics.lynx_m20.hikvision_audio import AudioSession, pcm_to_ulaw
 
         transport = FakeTransport()
         request, sent = Queue(), Queue()
@@ -175,8 +156,7 @@ class AudioFlowTests(unittest.TestCase):
     def test_first_tts_burst_arriving_inside_subscription_setup_is_preserved(self):
         import threading
         from test_lynx_m20_network_audio import FakeTransport, wait
-        from hikvision_audio import AudioSession, pcm_to_ulaw
-        from speaker import HikvisionSpeakerPlugin
+        from deep_robotics.lynx_m20.hikvision_audio import AudioSession, pcm_to_ulaw
         transport = FakeTransport()
         consume = threading.Event()
         frames = []
@@ -211,8 +191,7 @@ class AudioFlowTests(unittest.TestCase):
 
     def test_http_playback_topic_switch_drops_late_dds_callbacks(self):
         from test_lynx_m20_audio_http import device_server, until
-        from speaker import HikvisionSpeakerPlugin
-        from hikvision_audio import pcm_to_ulaw
+        from deep_robotics.lynx_m20.hikvision_audio import pcm_to_ulaw
         callbacks = []
         core = Mock()
         core.create_subscription.side_effect = lambda _, topic, cb, depth: (
@@ -239,25 +218,3 @@ class AudioFlowTests(unittest.TestCase):
                 self.assertEqual(0, audio.info("tx")["buffer_frames"])
             finally:
                 card.stop()
-
-    def test_pcm_queue_and_stop(self):
-        nodes=Mock()
-        p=Mock()
-        p.stdin=io.BytesIO();p.stdout=None;p.poll.return_value=None
-        card=SpeakerPlugin(nodes,{"enabled":True,"device":"default"})
-        with patch.dict(sys.modules,modules()),patch("speaker.subprocess.Popen",return_value=p) as spawn:
-            self.assertEqual("ready",card.dispatch("start",{"input_topic":"/test/pcm"})["state"])
-            callback=nodes.core.create_subscription.call_args.args[2]
-            good=Chunk();good.data=b"\x02\x00"*320
-            bad=Chunk();bad.data=b"\x01"
-            callback(bad);callback(good)
-            self.assertTrue(wait_for(lambda:card.frames==1))
-            self.assertEqual(good.data,p.stdin.getvalue())
-            self.assertEqual(1,card.dropped)
-            self.assertEqual("ready",card.dispatch("start",{"input_topic":"/test/pcm"})["state"])
-            self.assertEqual("idle",card.dispatch("stop",{})["state"])
-            nodes.core.destroy_subscription.assert_called_once()
-            spawn.assert_called_once()
-            p.terminate.assert_called()
-
-if __name__=="__main__": unittest.main()

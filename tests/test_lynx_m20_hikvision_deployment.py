@@ -1,4 +1,4 @@
-"""The optional hardware configuration must not leak credentials or create paths."""
+"""The optional hardware configuration must not expose writable credentials."""
 from pathlib import Path
 
 import yaml
@@ -14,22 +14,22 @@ def test_read_only_hikvision_directory():
     assert mounts[0]["source"] == "/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision"
 
 
-def test_installed_hikvision_yaml_is_selected_unless_an_explicit_path_is_set(monkeypatch, tmp_path):
-    import os
-    from importlib import util
+def test_only_explicit_driver_config_selects_audio_settings(monkeypatch, tmp_path):
+    from common.vendor_runtime import load_config
 
-    monkeypatch.syspath_prepend(str(DRIVER))
-    spec = util.spec_from_file_location("m20_hikvision_entry", DRIVER / "main.py")
-    entry = util.module_from_spec(spec)
-    spec.loader.exec_module(entry)
-    mounted = tmp_path / "mounted.yaml"
-    monkeypatch.setattr(entry, "Path", lambda _: mounted)
-    monkeypatch.setenv("CONFIG_PATH", "")
-    entry.select_hikvision_config()
-    assert "CONFIG_PATH" not in os.environ
-    mounted.write_text("audio: {backend: hikvision}", encoding="utf-8")
-    entry.select_hikvision_config()
-    assert os.environ["CONFIG_PATH"] == str(mounted)
-    monkeypatch.setenv("CONFIG_PATH", "/custom/config.yaml")
-    entry.select_hikvision_config()
-    assert os.environ["CONFIG_PATH"] == "/custom/config.yaml"
+    entry = DRIVER / "main.py"
+    monkeypatch.delenv("CONFIG_PATH", raising=False)
+    image = load_config(entry)
+    assert image["audio"]["hikvision"]["exclusive"] is False
+    assert image["speaker"]["enabled"] is False
+    manual = yaml.safe_load((DRIVER / "deploy/hikvision.override.yml").read_text())
+    env = manual["services"]["deep-robotics-lynx-m20"]["environment"]
+    assert env["CONFIG_PATH"] == "/run/secrets/hikvision/m20_hikvision_driver.yaml"
+    approved = tmp_path / "m20_hikvision_driver.yaml"
+    monkeypatch.setenv("CONFIG_PATH", str(approved))
+    import pytest
+    with pytest.raises(FileNotFoundError):
+        load_config(entry)
+    image["speaker"]["enabled"] = True
+    approved.write_text(yaml.safe_dump(image), encoding="utf-8")
+    assert load_config(entry)["speaker"]["enabled"] is True

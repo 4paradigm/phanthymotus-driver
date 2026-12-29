@@ -2,7 +2,7 @@ import sys, time, unittest
 from pathlib import Path
 from unittest.mock import Mock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"))
-from hikvision_audio import AudioSession, pcm_to_ulaw
+from deep_robotics.lynx_m20.hikvision_audio import AudioSession, pcm_to_ulaw
 
 class FakeTransport:
     def __init__(self):
@@ -88,7 +88,7 @@ class NetworkAudioTests(unittest.TestCase):
 
     def test_tts_prebuffer_is_ordered_and_bounded_by_audio_duration(self):
         import threading
-        from hikvision_audio import MAX_QUEUE_FRAMES
+        from deep_robotics.lynx_m20.hikvision_audio import MAX_QUEUE_FRAMES
         transport = FakeTransport()
         consume = threading.Event()
         transmitted = []
@@ -150,7 +150,7 @@ class NetworkAudioTests(unittest.TestCase):
 class FailureTests(unittest.TestCase):
     def test_device_close_failure_still_restores_original_configuration(self):
         import xml.etree.ElementTree as ET
-        from hikvision_audio import HikvisionTransport, CHANNEL
+        from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport, CHANNEL
         raw=b"<TwoWayAudioChannel><audioInputType>LineIn</audioInputType></TwoWayAudioChannel>"
         transport=HikvisionTransport({})
         transport.control=Mock()
@@ -166,12 +166,14 @@ class FailureTests(unittest.TestCase):
         self.assertIsNone(transport.original)
         self.assertTrue(transport.opened)
         self.assertTrue(any(call.args[:2]==("PUT",CHANNEL) for call in transport._xml.call_args_list))
+        self.assertIsNone(transport.control)
+        transport._session = Mock()
         transport._xml.side_effect=lambda *args: (raw,ET.fromstring(raw))
         transport.close()
         self.assertIsNone(transport.control)
 
     def test_device_cleanup_retains_both_failures_without_private_details(self):
-        from hikvision_audio import HikvisionTransport
+        from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
         transport=HikvisionTransport({})
         transport.control=Mock()
         transport.opened=True
@@ -231,7 +233,7 @@ class FailureTests(unittest.TestCase):
 
 
     def test_config_rejected_before_network(self):
-        from hikvision_audio import HikvisionTransport
+        from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
         for cfg in ({},{"host":"127.0.0.1","exclusive":True,"scheme":"http"},{"host":"127.0.0.1","exclusive":True,"speaker_volume":100}):
             t=HikvisionTransport(cfg)
             t._session=Mock()
@@ -240,7 +242,7 @@ class FailureTests(unittest.TestCase):
             t._session.assert_not_called()
 
     def test_exact_config_restore(self):
-        from hikvision_audio import HikvisionTransport, CHANNEL
+        from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport, CHANNEL
         import xml.etree.ElementTree as ET
         original=b"<TwoWayAudioChannel><enabled>false</enabled><audioCompressionType>G.711ulaw</audioCompressionType><audioInputType>LineIn</audioInputType><audioOutputType>LineOut</audioOutputType><speakerVolume>50</speakerVolume></TwoWayAudioChannel>"
         caps=b'<TwoWayAudioChannel><audioInputType opt="MicIn,LineIn"/><audioOutputType opt="Speaker,LineOut"/></TwoWayAudioChannel>'
@@ -267,14 +269,20 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(original,state["raw"])
         self.assertEqual(1,state["closes"])
         self.assertIsNone(t.original)
+        # An abandoned temporary profile is not ownership evidence after a crash.
+        state["raw"] = original.replace(b"LineIn", b"MicIn").replace(b"LineOut", b"Speaker")
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            t.open()
+        self.assertEqual((1, 1), (state["opens"], state["closes"]))
+
 
 class TransportTests(unittest.TestCase):
     def test_secret_and_xml_errors_reject_without_disclosing_content(self):
         import io
         from unittest.mock import patch
-        from hikvision_audio import HikvisionTransport
+        from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
         for raw in (b'[]', b'null', b'{"username":"test"}'):
-            with patch("hikvision_client.Path.open", return_value=io.BytesIO(raw)):
+            with patch("deep_robotics.lynx_m20.hikvision_client.Path.open", return_value=io.BytesIO(raw)):
                 with self.assertRaisesRegex(ValueError, "invalid credential file"):
                     HikvisionTransport({})._session()
         transport = HikvisionTransport({})
@@ -285,10 +293,13 @@ class TransportTests(unittest.TestCase):
         transport._request = Mock(return_value=response)
         with self.assertRaisesRegex(ValueError, "unsupported ISAPI XML"):
             transport._xml("GET", "/ISAPI/test")
+        response.raw.read.return_value = b"<ResponseStatus/>"
+        with self.assertRaises(OSError):
+            transport._xml("PUT", "/ISAPI/test", b"")
 
     def test_device_put_delivers_raw_audio_bytes_without_chunk_delimiters(self):
         import http.server, threading, requests
-        from hikvision_audio import HikvisionTransport
+        from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
         received=[]
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_PUT(self):
@@ -328,11 +339,11 @@ class TransportTests(unittest.TestCase):
     def test_https_session_uses_mounted_ca_and_device_cn(self):
         import io, requests
         from unittest.mock import patch
-        from hikvision_audio import HikvisionTransport, DeviceTLSAdapter
+        from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport, DeviceTLSAdapter
         cfg={"host":"127.0.0.1","scheme":"https","credential_file":"/run/secrets/hikvision/m20_hikvision.json",
              "tls_ca_file":"/run/secrets/hikvision/m20_hikvision_device_cert.pem",
              "tls_server_name":"audio.test"}
-        with patch("hikvision_client.Path.open",return_value=io.BytesIO(b'{"username":"u","password":"p"}')):
+        with patch("deep_robotics.lynx_m20.hikvision_client.Path.open",return_value=io.BytesIO(b'{"username":"u","password":"p"}')):
             session=HikvisionTransport(cfg)._session()
         self.assertEqual(cfg["tls_ca_file"],session.verify)
         adapter=session.get_adapter("https://127.0.0.1/ISAPI/System/deviceInfo")
@@ -347,7 +358,7 @@ class TransportTests(unittest.TestCase):
         session.close()
     def test_streamed_put_contract_and_requested_stop(self):
         import threading, requests
-        from hikvision_audio import HikvisionTransport
+        from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
         t=HikvisionTransport({})
         t.base="http://127.0.0.1"
         session=requests.Session()
@@ -375,19 +386,15 @@ class TransportTests(unittest.TestCase):
             t.transmit(stop,lambda:bytes([255])*160)
 
 
-if __name__=="__main__": unittest.main()
+class LaunchTests(unittest.TestCase):
+    def test_worker_launch_failure_releases_channel(self):
+        from unittest.mock import Mock, patch
 
-
-def test_worker_launch_failure_releases_channel():
-    from unittest.mock import Mock, patch
-
-    transport = Mock()
-    transport.cleanup_failures = []
-    audio = AudioSession(transport)
-    with patch("threading.Thread.start", side_effect=RuntimeError("no worker")):
-        try:
-            audio.start("tx")
-        except RuntimeError:
-            pass
-    transport.close.assert_called_once()
-    assert not audio.info("tx")["session_open"]
+        transport = Mock()
+        transport.cleanup_failures = []
+        audio = AudioSession(transport)
+        with patch("threading.Thread.start", side_effect=RuntimeError("no worker")):
+            with self.assertRaisesRegex(RuntimeError, "no worker"):
+                audio.start("tx")
+        transport.close.assert_called_once()
+        assert not audio.info("tx")["session_open"]

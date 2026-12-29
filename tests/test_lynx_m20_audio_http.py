@@ -11,9 +11,10 @@ from types import SimpleNamespace
 from urllib.request import parse_http_list, parse_keqv_list
 
 import requests
+import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"))
-from hikvision_audio import AudioSession, HikvisionTransport, CHANNEL, pcm_to_ulaw
+from deep_robotics.lynx_m20.hikvision_audio import AudioSession, HikvisionTransport, CHANNEL, pcm_to_ulaw
 
 ORIGINAL = (b"<TwoWayAudioChannel><enabled>false</enabled>"
             b"<audioCompressionType>G.711ulaw</audioCompressionType>"
@@ -136,23 +137,24 @@ def device_server():
         worker.join(2)
 
 
-def test_speaker_sends_unframed_g711_and_restores_device_configuration():
-    with device_server() as (state, audio):
-        try:
-            audio.start("tx")
-            until(lambda: bool(state.tx))
-            first = struct.pack("<h", 1000) * 320
-            second = struct.pack("<h", -3000) * 320
-            assert audio.offer(first)
-            assert audio.offer(second)
-            until(lambda: pcm_to_ulaw(second) in state.tx[0])
-            played = [frame for frame in state.tx[0] if frame != b"\xff" * 160]
-            assert played == [pcm_to_ulaw(first), pcm_to_ulaw(second)]
-            assert all(len(frame) == 160 for frame in state.tx[0])
-            audio.stop("tx")
-            assert audio.info("tx")["state"] == "idle"
-            assert audio.info("tx")["last_error"] is None
-            assert state.opens == state.closes == 1
-            assert state.config == ORIGINAL
-        finally:
-            audio.stop("tx")
+class StreamingTests(unittest.TestCase):
+    def test_speaker_sends_unframed_g711_and_restores_device_configuration(self):
+        with device_server() as (state, audio):
+            try:
+                audio.start("tx")
+                until(lambda: bool(state.tx))
+                first = struct.pack("<h", 1000) * 320
+                second = struct.pack("<h", -3000) * 320
+                assert audio.offer(first)
+                assert audio.offer(second)
+                until(lambda: pcm_to_ulaw(second) in state.tx[0])
+                played = [frame for frame in state.tx[0] if frame != b"\xff" * 160]
+                assert played == [pcm_to_ulaw(first), pcm_to_ulaw(second)]
+                assert all(len(frame) == 160 for frame in state.tx[0])
+                audio.stop("tx")
+                assert audio.info("tx")["state"] == "idle"
+                assert audio.info("tx")["last_error"] is None
+                assert state.opens == state.closes == 1
+                assert state.config == ORIGINAL
+            finally:
+                audio.stop("tx")

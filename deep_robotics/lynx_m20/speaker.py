@@ -1,148 +1,47 @@
-"""Opt-in speaker playback using the existing Core PCM audio contract."""
-import queue
+"""Opt-in HIKMICRO playback from the isolated Core audio subscription."""
+
 import re
-import subprocess
-import threading
-from common.vendor_runtime import tool, action_schema
-from audio_common import AudioActions, FORMAT, MESSAGE_TYPE, EOF, command, close_process
 
-# Older Core file playback labels the same mono 16 kHz signed LE PCM differently.
+from common.vendor_runtime import action_schema, tool
+from deep_robotics.lynx_m20.audio_common import AudioActions, FORMAT, MESSAGE_TYPE
+
+# The older Core file player uses a different label for the same byte layout.
 _PCM_FORMATS = frozenset((FORMAT, "pcm_16k_16bit_mono"))
+EOF = bytes.fromhex("0100ffff0100ffff")
 
 
-class SpeakerPlugin(AudioActions):
-    PREFIX = "speaker"
-
-    def __init__(self, nodes, cfg):
-        self.nodes, self.cfg = nodes, cfg
-        super().__init__("speaker")
-        self.cancel = threading.Event()
-        self.process = self.worker = self.subscription = self.topic = None
-        self.frames = self.dropped = 0
-        self.error = None
-        self.config_error = cfg.get("_config_error")
+class HikvisionSpeakerPlugin(AudioActions):
+    def __init__(self, nodes, cfg, audio):
+        super().__init__("speaker", cfg, audio)
+        self.nodes = nodes
+        self.subscription = self.topic = None
+        self.dropped = self._generation = self._bridge_drop_start = 0
 
     def get_tool(self):
-        result = tool("speaker","actuator","Optional configured ALSA speaker; plays mono 16 kHz PCM from a connected audio card.", action_schema({"start":(["input_topic"],"Start playback"),"stop":([],"Stop playback"),"info":([],"Playback status")},{"input_topic":{"type":"string"}}), topic_in=[{"format":FORMAT,"message_type":MESSAGE_TYPE}])
-        result["inputSchema"]["x-resource"] = "mouth"
-        result["inputSchema"]["x-completion"] = {"actions": ["start", "stop"], "timeout": 90}
-        return result
-
-    def start(self):
-        pass
+        schema = action_schema({
+            "start": (["input_topic"], "Start playback"),
+            "stop": ([], "Stop playback"),
+            "info": ([], "Playback status"),
+            "set_volume": (["volume"], "Set the speaker card playback volume."),
+            "get_volume": ([], "View the current playback volume."),
+        }, {
+            "input_topic": {"type": "string"},
+            "volume": {"type": "integer", "title": "Volume (%)", "minimum": 0, "maximum": 100,
+                       "description": "Software gain. 0 mutes playback. 100 preserves the source level."},
+        })
+        schema["x-resource"] = "mouth"
+        schema["x-completion"] = {"actions": ["start", "stop"], "timeout": 90}
+        schema["properties"]["action"]["oneOf"] = [
+            {"const": name, "title": "Status" if name == "info" else name.replace("_", " ").title()}
+            for name in schema["properties"]["action"]["enum"]
+        ]
+        return tool("speaker", "actuator", "Plays connected audio with software volume control.",
+                    schema, topic_in=[{"format": FORMAT, "message_type": MESSAGE_TYPE}])
 
     def _bridge_fault(self):
         fault = getattr(getattr(self.nodes, "core", None), "audio_subscription_fault", None)
         status = fault() if callable(fault) else False
         return status if type(status) is bool else False
-
-    def _info(self):
-        running = self.worker is not None and self.worker.is_alive() and self.process is not None and self.process.poll() is None and not self.cancel.is_set()
-        bridge_fault = self._bridge_fault()
-        state = "error" if self.config_error else ("running" if running else "idle")
-        return {"state":state,"input_topic":self.topic,
-                "frames_written":self.frames,"frames_dropped":self.dropped,"last_error":self.error or self.config_error,
-                "bridge_subscription_fault":bridge_fault,
-                "restart_required":bridge_fault,
-                "topic_in":[{"topic":self.topic,"format":FORMAT,"message_type":MESSAGE_TYPE}]
-                if self.topic else []}
-
-    def _play(self, process, pending):
-        try:
-            while not self.cancel.is_set() and process.poll() is None:
-                try: data = pending.get(timeout=0.1)
-                except queue.Empty: continue
-                if self.cancel.is_set(): break
-                view = memoryview(data)
-                while view and not self.cancel.is_set():
-                    n = process.stdin.write(view)
-                    if not n: raise OSError("audio write failed")
-                    view = view[n:]
-                if not self.cancel.is_set(): self.frames += 1
-            if not self.cancel.is_set(): self.error = "playback ended"
-        except (OSError, ValueError):
-            if not self.cancel.is_set(): self.error = "playback failed"
-        finally:
-            if process.poll() is None and not self.cancel.is_set():
-                process.terminate()
-
-    def _open(self, topic, cancelled=None):
-        with self.lock:
-            if self.config_error:
-                return {"state":"error", "error":self.config_error}
-            if self.cfg.get("enabled") is not True:
-                return {"state":"error","error":"speaker disabled; verify hardware and configure local ALSA device"}
-            if not isinstance(topic,str) or not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+",topic) or "//" in topic or topic.endswith("/"):
-                return {"state":"error","error":"valid absolute input_topic required"}
-            if self._info()["state"] == "running" and self.topic == topic: return self._info()
-            stopped = self.stop(cancel_pending=False)
-            if stopped["state"] == "error":
-                return stopped
-            if cancelled is not None and cancelled.is_set():
-                return self._info()
-            try:
-                argv = command("aplay", self.cfg.get("device"))
-                from audio_msgs.msg import AudioChunk
-                process = subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,bufsize=0)
-            except (OSError, ValueError, ImportError) as exc:
-                return {"state":"error","error":str(exc)}
-            pending = queue.Queue(maxsize=32)
-            self.cancel.clear()
-            self.frames, self.dropped, self.error = 0, 0, None
-            def receive(msg):
-                if self.cancel.is_set() or self.process is not process: return
-                data = bytes(msg.data)
-                if msg.format not in _PCM_FORMATS or not data or len(data)%2 or len(data)>6400:
-                    self.dropped += 1
-                    return
-                if data == EOF:
-                    return
-                try: pending.put_nowait(data)
-                except queue.Full: self.dropped += 1
-            self.process, self.topic = process, topic
-            try:
-                self.subscription = self.nodes.core.create_subscription(AudioChunk,topic,receive,10)
-            except Exception:
-                close_process(process)
-                self.process = self.topic = None
-                self.cancel.set()
-                self.error = "core_audio_subscription_failed"
-                return {**self._info(), "state":"error"}
-            self.worker = threading.Thread(target=self._play,args=(process,pending),daemon=True)
-            try:
-                self.worker.start()
-            except RuntimeError:
-                self.worker = None
-                self.stop(cancel_pending=False)
-                raise
-            return self._info()
-
-    def stop(self, *, cancel_pending=True):
-        if cancel_pending:
-            with self._start_intent_lock:
-                self._start_cancel.set()
-        with self.lock:
-            self.cancel.set()
-            subscription_error = None
-            if self.subscription is not None:
-                try:
-                    if self.nodes.core.destroy_subscription(self.subscription) is False:
-                        raise RuntimeError("subscription release not confirmed")
-                except Exception:
-                    subscription_error = "core_subscription_cleanup_unconfirmed"
-                finally:
-                    self.subscription = None
-            close_process(self.process)
-            if self.worker:
-                self.worker.join(2)
-                if self.worker.is_alive():
-                    self.error = "worker_stop_timeout"
-                    return {**self._info(), "state": "error"}
-            self.worker = self.process = self.topic = None
-            if subscription_error:
-                self.error = subscription_error
-                return {**self._info(), "state": "error"}
-            return self._info()
 
     def _start_action(self, args, cancelled):
         result = self._open(args.get("input_topic"), cancelled)
@@ -150,40 +49,9 @@ class SpeakerPlugin(AudioActions):
             return {**result, "playback_state": result["state"], "state": "ready"}
         return result
 
-
-class HikvisionSpeakerPlugin(SpeakerPlugin):
-    """Existing speaker Card contract with the shared HIKMICRO backend."""
-
-    def __init__(self, nodes, cfg, audio):
-        super().__init__(nodes, cfg)
-        self.audio = audio
-        self._generation = 0
-        self._bridge_drop_start = 0
-
-    def get_tool(self):
-        result = super().get_tool()
-        result["description"] = "Plays connected audio and allows speaker card volume control."
-        schema = result["inputSchema"]
-        schema["description"] = "Set volume from 0 to 100%. 0% mutes playback, and 100% preserves the original playback volume."
-        action = schema["properties"]["action"]
-        action["enum"].extend(("set_volume", "get_volume"))
-        action["oneOf"] = [
-            {"const": name, "title": title} for name, title in (
-                ("start", "Start"), ("stop", "Stop"), ("info", "Status"),
-                ("set_volume", "Set Volume"), ("get_volume", "Get Volume"),
-            )
-        ]
-        schema["properties"]["volume"] = {
-            "type": "integer", "title": "Volume (%)", "minimum": 0, "maximum": 100,
-            "description": "Enter an integer from 0 to 100. Playback can be adjusted while running.",
-        }
-        schema["x-action-params"].update(
-            set_volume={"params": ["volume"], "description": "Set the speaker card playback volume."},
-            get_volume={"params": [], "description": "View the current playback volume."},
-        )
-        return result
-
     def dispatch(self, action, args):
+        if self.config_error:
+            return {"state": "error", "error": self.config_error}
         if action == "get_volume":
             return {"volume": self.audio.get_volume()}
         if action == "set_volume":
@@ -208,7 +76,7 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
         return {**result, "input_topic": self.topic, "frames_written": result["frames"],
                 "volume": self.audio.get_volume(),
                 "chunks_rejected": self.dropped + result.get("chunks_rejected", 0),
-                "bridge_queue_dropped": self._bridge_drops() - self._bridge_drop_start,
+                "bridge_queue_dropped": max(0, self._bridge_drops() - self._bridge_drop_start),
                 "playback_confirmed": False, "last_error": self.error or result["last_error"],
                 "bridge_subscription_fault": bridge_fault,
                 "restart_required": bridge_fault,
@@ -224,8 +92,10 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
         if current["state"] in ("starting", "running", "reconnecting") and self.topic == topic:
             return current
         stopped = self.stop(cancel_pending=False)
-        if stopped["state"] == "error" and (stopped.get("session_error") or stopped.get("last_error") == "worker_stop_timeout"):
+        if stopped["state"] == "error":
             return stopped
+        if self._bridge_fault():
+            return {**self._info(), "state": "error", "error": "restart required"}
         self.topic, self.dropped, self.error = topic, 0, None
         self._bridge_drop_start = self._bridge_drops()
         generation = self._generation
@@ -245,12 +115,12 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
             # Make the bounded playback queue available before DDS can deliver
             # the upstream's initial TTS burst inside subscription setup.
             state = self.audio.start("tx", cancelled=cancelled)["state"]
-            if state == "idle":
+            if state not in ("starting", "running", "reconnecting") or (cancelled and cancelled.is_set()):
                 return self.stop(cancel_pending=False)
             self.subscription = self.nodes.core.create_subscription(AudioChunk, topic, receive, 10)
             return self._info()
         except Exception as exc:
-            self.stop()
+            self.stop(cancel_pending=False)
             self.error = ("core_audio_subscription_unconfirmed_restart_required"
                           if self._bridge_fault() else type(exc).__name__)
             return {**self._info(), "state": "error"}
@@ -259,6 +129,8 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
         if cancel_pending:
             with self._start_intent_lock:
                 self._start_cancel.set()
+        if self.config_error:
+            return {"state": "idle"}
         with self.lock:
             self._generation += 1
             result = self.audio.stop("tx")
@@ -275,4 +147,4 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
             if subscription_error:
                 self.error = subscription_error
                 return {**self._info(), "state": "error"}
-            return {**self._info(), "state": result["state"]}
+            return {**self._info(), "state": result["state"], "last_error": result.get("last_error") or self.error}

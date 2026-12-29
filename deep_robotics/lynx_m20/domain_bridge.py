@@ -37,7 +37,7 @@ CORE_DOMAIN = 42
 class CoreBridge:
     def __init__(self, profile):
         if not Path(profile).is_file():
-            raise RuntimeError("Missing Agent Core FastDDS profile")
+            raise RuntimeError(f"Missing Agent Core FastDDS profile: {profile}")
         self._profile = str(profile)
         self._context = multiprocessing.get_context("spawn")
         self._stop = self._context.Event()
