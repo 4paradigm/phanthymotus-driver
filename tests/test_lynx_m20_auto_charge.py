@@ -47,7 +47,9 @@ class TestDirectDock:
         tcp.recv.side_effect = reply
         self.bms = Mock(subscribed=True, stale_after_s=3)
         settings = yaml.safe_load(Path(device.__file__).with_name("config.yaml").read_text(encoding="utf8"))
-        self.controller = ChargingController(self.nodes, settings["auto_charge"], clock=lambda: self.now, battery=self.bms)
+        # Motion scenarios deliberately opt in; shipped configuration is read-only.
+        configured = {**settings["auto_charge"], "enabled": True, "current_sign": 1}
+        self.controller = ChargingController(self.nodes, configured, clock=lambda: self.now, battery=self.bms)
         self.nodes.charging = self.controller
         self.plugin = AutoCharge(self.controller, "test")
         self.controller.ready = True

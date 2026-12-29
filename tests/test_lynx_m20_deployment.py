@@ -163,7 +163,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         from common.vendor_runtime import DriverBundle
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
-        self.assertEqual({"enabled": True, "current_sign": 1}, config["auto_charge"])
+        self.assertEqual({"enabled": False, "current_sign": 0}, config["auto_charge"])
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
         removed = {"motion_info", "errors", "capabilities", "ros_graph", "device"}
@@ -177,15 +177,16 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
         }
-        for variant in ("standard", "pro"):
-            with self.subTest(variant=variant):
+        for variant, opt_in in (("standard", False), ("pro", False), ("pro", True)):
+            cfg = {**config, "auto_charge": {"enabled": True, "current_sign": 1}} if opt_in else config
+            with self.subTest(variant=variant, opt_in=opt_in):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103", enabled=True)
                 native.report.return_value = (None, None)
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "deep_robotics.lynx_m20.domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
                 with patch.dict(sys.modules, modules), patch.dict(os.environ, {"M20_CORE_FASTDDS_PROFILE": "/test/dds.xml", "M20_MODEL_VARIANT": variant}, clear=True), patch.object(device, "BasicServerClient", return_value=native):
-                    plugins = device.build_plugins(config, "lynx_m20", ros2)
+                    plugins = device.build_plugins(cfg, "lynx_m20", ros2)
                     nodes = plugins[0].nodes
                     try:
                         bundle = DriverBundle(plugins)
@@ -230,11 +231,16 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                             sock.assert_not_called()
                                         continue
                                     if name == "auto_charge":
-                                        self.assertTrue(nodes.charging.enabled)
-                                        self.assertEqual(nodes.charging.sign, 1)
+                                        self.assertEqual(opt_in, nodes.charging.enabled)
+                                        self.assertEqual(nodes.charging.sign, int(opt_in))
                                         params = card["inputSchema"]["x-action-params"]
-                                        self.assertIn("confirm_at_dock", params["dock"]["params"])
-                                        self.assertIn("confirm", params["reset"]["params"])
+                                        if opt_in:
+                                            self.assertIn("confirm_at_dock", params["dock"]["params"])
+                                            self.assertIn("confirm", params["reset"]["params"])
+                                        else:
+                                            self.assertEqual({"status"}, set(params))
+                                            self.assertFalse(bundle.dispatch(name, {"action": "status"})["ready"])
+                                            self.assertNotIn(f"{base}/auto_charge/state", topics)
                                         continue
                                     if name == "model":
                                         self.assertIn("urdf", bundle.dispatch(name, {}))
