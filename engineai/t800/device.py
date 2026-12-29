@@ -1828,8 +1828,10 @@ class OdometerPlugin:
         source_stamp = _ros_stamp_seconds(header)
         source_timestamp_ms = None if source_stamp is None else int(source_stamp * 1000.0)
         from common.odom import resolve_stamp_ms
+        # Match odom_interface.timing.stamp_source = "received" unconditionally
+        # (Odin2 publishes boot-relative timestamps, not a synced wall clock).
         motus_stamp_ms, motus_stamp_provenance = resolve_stamp_ms(
-            vendor_ms=source_timestamp_ms,
+            vendor_ms=None,
             received_ms=received_wall_ms,
         )
 
@@ -1940,6 +1942,7 @@ class OdometerPlugin:
                         None, None, angular[2],
                     ],
                     "pose": {
+                        "frame_id": frame_id,
                         "position": {"x": cont_pos[0], "y": cont_pos[1], "z": cont_pos[2]},
                         "orientation": {
                             "x": quaternion[0],
@@ -6688,10 +6691,10 @@ class VisionPlugin:
         self._cam_right_pub = self._pub_node.create_publisher(CompressedImage, self._cam_right_topic, _BEST_EFFORT)
         self._depth_pub = self._pub_node.create_publisher(self._image_type, self._depth_topic, _BEST_EFFORT)
         self._sub_node.create_subscription(
-            PointCloud2, self._topics["vision_cloud_raw"], self._on_cloud_raw, _BEST_EFFORT_ONE
+            PointCloud2, self._topics["vision_cloud_raw"], self._on_cloud_raw, _BEST_EFFORT
         )
         self._sub_node.create_subscription(
-            PointCloud2, self._topics["vision_cloud_slam"], self._on_cloud_slam, _BEST_EFFORT_ONE
+            PointCloud2, self._topics["vision_cloud_slam"], self._on_cloud_slam, _BEST_EFFORT
         )
         self._initialized = True
 

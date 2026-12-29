@@ -45,12 +45,13 @@ DEFAULT_PUBLISH_RATE_HZ = 100.0
 # so 1.0 s provides a ~5x cadence margin consistent with StatePlugin.stale.
 MOTION_STATE_MAX_AGE_S = 1.0
 
-# Measured on physical standing T800 (2026-12-29) with 5 cm clearance margin:
-#   - width: 0.65 m measured + 0.05 m arm-swing margin = 0.70 m -> half_width = 0.35 m
-#   - depth: 0.25 m measured + 0.05 m clearance margin = 0.30 m -> half_length = 0.15 m
+# Bare static envelope measured on physical standing T800 (2026-12-29);
+# consumers such as actucore/navi add their own clearance margin on top.
+#   - width: 0.65 m -> half_width = 0.325 m
+#   - depth: 0.25 m -> half_length = 0.125 m
 #   - height: 1.74 m measured standing height
-FOOTPRINT_HALF_WIDTH_M = 0.35
-FOOTPRINT_HALF_LENGTH_M = 0.15
+FOOTPRINT_HALF_WIDTH_M = 0.325
+FOOTPRINT_HALF_LENGTH_M = 0.125
 FOOTPRINT_HEIGHT_M = 1.74
 
 # Autonomous navigation velocity bounds aligned with merged Unitree G1
@@ -73,14 +74,15 @@ PINNED_ACCEL = 1e-6
 
 # Measured on T800 rl_basic: vx=0.35 m/s does not step; vx=0.40 m/s walks reliably.
 # wz=0.3/0.4 rad/s produces no standstill turn; wz=0.50 rad/s turns reliably.
+# Lateral vy deadband is not yet measured, so declare 0.0 (avoid floor == cap).
 # Keep walking yaw floor gentle (0.15 rad/s) so forward walking never weaves
 # violently left/right; when rotate_only=True, _interface() lifts the moving
 # yaw floor to min_wz (0.50 rad/s) because the robot is turning in place.
 DEFAULT_MIN_VX = 0.40
-DEFAULT_MIN_VY = 0.30
+DEFAULT_MIN_VY = 0.0
 DEFAULT_MIN_WZ = 0.50
-DEFAULT_MIN_VX_MOVING = 0.25
-DEFAULT_MIN_VY_MOVING = 0.15
+DEFAULT_MIN_VX_MOVING = 0.0
+DEFAULT_MIN_VY_MOVING = 0.0
 DEFAULT_MIN_WZ_MOVING = 0.15
 
 _ZERO_TWIST = (0.0, 0.0, 0.0)
@@ -181,10 +183,7 @@ def _default_motion_reader(state) -> Callable[[], dict]:
                 "age_sec": snap.get("age_sec"),
                 "stale": bool(snap.get("stale", True)),
             }
-        current_fn = getattr(state, "current_motion", None)
-        if callable(current_fn):
-            motion, _ = current_fn()
-            return {"motion": str(motion or ""), "age_sec": 0.0 if motion else None, "stale": not bool(motion)}
+        # Fail closed if no timestamped motion-state provider is available.
         return {"motion": "", "age_sec": None, "stale": True}
     return _read
 

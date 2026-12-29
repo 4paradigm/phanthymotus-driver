@@ -95,8 +95,8 @@ plugins:
     max_wz: 1.00               # T800 实机转向验证通过（覆盖实测 0.50 起转死区），与 G1 一致
     min_vx: 0.40               # 实机实测：0.35 m/s 不起步，0.40 m/s 稳定迈步
     min_wz: 0.50               # 实机实测：0.3/0.4 rad/s 原地不转，0.50 rad/s 稳定起转
-    footprint_half_width: 0.35 # 实测总宽 0.65m + 5cm 摆臂安全裕度 = 0.70m -> 半宽 0.35m（含裕度）
-    footprint_half_length: 0.15 # 实测厚度 0.25m + 5cm 裕度 = 0.30m -> 半长 0.15m（含裕度）
+    footprint_half_width: 0.325 # 站立裸机实测总宽 0.65m -> 半宽 0.325m（Navi 侧另加避障裕度）
+    footprint_half_length: 0.125 # 站立裸机实测厚度 0.25m -> 半长 0.125m（Navi 侧另加避障裕度）
     footprint_height: 1.74     # 实测站立身高约 1.74m
     footprint_source: "measured"
   safe_motion_mode:
