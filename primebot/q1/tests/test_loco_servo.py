@@ -24,6 +24,7 @@ import servo_limits
 from loco_servo import INTERFACE, LocoServoCard, TwistGate, ZERO
 from preset_robot import RobotTransport
 from servo_motion import NativeIO, PRIORITY, SOURCE, ServoMotion
+from teleop_vendor_link import TeleopLinkSession, TeleopVendorLink, _teleop_session
 from vendor_link import LinkSession, VendorLink
 
 TOPIC = "/actucore/navi/cmd"
@@ -609,6 +610,97 @@ def test_body_reservation_and_manual_interrupt(clock):
     session.handle("locomotion", "r4", ("stop_move", {"_tool_name": "loco"}), 101.)
     assert not sent[-1][-1]["ok"]
     assert engine.io.publish.call_args.args[0] == (0., 0., 0.)
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+def test_teleop_refused_servo_open_can_be_closed_after_lost_reply(clock, cleanup):
+    engine, _, _ = sample()
+    backend = Mock(active=True, cleanup_pending=cleanup)
+    replies = []
+    session = TeleopLinkSession(Mock(), replies.append, engine.motion, teleop=backend, servo=engine)
+    token = ("navi", "attempt")
+    session.handle("servo", "attempt", (token, "open", {}), 101.)
+    assert replies[-1][2]["ok"] is False and "遥操" in replies[-1][2]["message"]
+    # A timeout on the refused open can only be cleared by that exact attempt.
+    session.handle("servo", "old", (("navi", "other"), "close", {}), 101.)
+    assert replies[-1][2]["ok"] is False
+    session.handle("servo", "close", (token, "close", {}), 101.)
+    proof = replies[-1][2]
+    assert proof["open_refused"] and proof["standstill_confirmed"] is None
+    assert not engine.busy and not engine.io.mock_calls and not backend.mock_calls
+    backend.active = backend.cleanup_pending = False
+    session.handle("servo", "next", (("navi", "next"), "open", {}), 101.)
+    assert replies[-1][2]["ok"] is True
+
+
+def test_teleop_child_refuses_until_servo_stop_feedback(clock):
+    engine, state, owner = run_live()
+    replies = []
+    backend = Mock(active=False, cleanup_pending=False)
+    with patch("teleop_robot.UpperBodyTeleopBackend", return_value=backend):
+        session = _teleop_session(Mock(), replies.append, engine.motion, None,
+                                  acquire_cancel=threading.Event(), servo=engine)
+
+    def check_refused():
+        session.handle("teleop", "probe", ("availability", {}), 101.)
+        assert replies[-1][2]["available"] is False
+        for action in ("acquire", "command"):
+            session.handle("teleop", action, (action, {}), 101.)
+            assert replies[-1][2]["ok"] is False
+        assert not backend.mock_calls
+
+    check_refused()
+    clock[0] += .02
+    session.tick(allow_publish=False)
+    assert engine.io.publish.call_count == 2
+    session.handle("locomotion", "interrupt", ("stop_move", {}), 101.)
+    assert engine.io.publish.call_args.args[0] == (0., 0., 0.)
+    session.handle("servo", "close", ("one", "close", {}), 101.)
+    assert replies[-1][2]["state"] == "stopping"
+    check_refused()
+    owner.name = ""
+    for delta in (.1, .3, .5, .72):
+        clock[0] = 100. + delta
+        state.header.stamp.nanosec = int(delta * 1e9) - 10
+        engine.motion.sample = clock[0], state
+        engine.observe_odom(engine.odom[1])
+        session.tick()
+    assert engine.standstill is True
+    session.handle("teleop", "probe", ("availability", {}), 101.)
+    assert replies[-1][2]["available"] is True
+    session.handle("teleop", "acquire", ("acquire", {}), 101.)
+    backend.acquire.assert_called_once()
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_teleop_parent_checks_servo_reservation_even_on_reconnect(lost):
+    link = TeleopVendorLink(93)
+    link._ready, link._conn = True, Mock()
+    if lost:
+        link._conn.send.side_effect = BrokenPipeError("lost")
+        assert link.request("servo", ("one", "open", {}), .2)["state"] == "unknown"
+        link._lost(Mock(is_alive=Mock(return_value=False)), link._conn)
+        link._ready, link._conn = True, Mock()
+    else:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            link._conn.send.side_effect = lambda p: worker.submit(link._route, ("reply", p[1], {"ok": True}))
+            assert link.request("servo", ("one", "open", {}), .2)["ok"]
+        link._conn.send.reset_mock(side_effect=True)
+    assert link.request("teleop", ("availability", {}), .1)["available"] is False
+    for action in ("acquire", "command"):
+        assert link.request("teleop", (action, {}), .1)["ok"] is False
+    link._conn.send.assert_not_called()
+    assert link._servo_session == "one" and not link._pending and not link.busy()
+
+
+def test_teleop_takeover_does_not_queue_behind_pending_servo_close():
+    link = TeleopVendorLink(93)
+    link._ready, link._conn = True, Mock()
+    link._servo_session, link._servo_closing = "one", True
+    with patch.object(link, "_call") as call:
+        assert link.request("teleop", ("acquire", {}), .1)["ok"] is False
+        call.acquire.assert_not_called()
+    link._conn.send.assert_not_called()
 
 
 def test_only_new_still_samples_confirm_a_stop(clock):

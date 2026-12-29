@@ -143,6 +143,13 @@ class LinkSession:
             t.deadline = float("inf")
         self.send(("reply", rid, result))
 
+    def close(self):
+        pass
+
+    @property
+    def streaming(self):
+        return False
+
     def tick(self, *, allow_publish=True):
         if self.servo is not None:
             self.servo.tick(allow_publish=allow_publish)
@@ -158,10 +165,11 @@ class LinkSession:
             self.tracker = self.tracker_id = self.outcome = None
 
 
-def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None, locomotion=False, servo_live=False):
+def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None, locomotion=False,
+             servo_live=False, session_factory=LinkSession):
     from common import logsafe
     logsafe.install(check_fd=False)
-    motion = speech = servo = None
+    motion = speech = servo = session = None
     from sdk_network import vendor_node
     try:
         try:
@@ -210,7 +218,7 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
                 node.create_subscription(McCommonState, "/aima/mc/common/state",
                                          observe_motion, qos_profile_sensor_data)
             transport = RobotTransport(node, cancelled, float("inf"))
-            session = LinkSession(transport, conn.send, motion, LedTransport(node, conn.send), servo)
+            session = session_factory(transport, conn.send, motion, LedTransport(node, conn.send), servo=servo)
             speech = TtsSession(node, conn.send)
             inbox, closing = deque(), False
 
@@ -252,9 +260,14 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
                 rclpy.spin_once(node, timeout_sec=.05)
             conn.send(("initialized",))
             while rclpy.ok() and not closing:
+                streaming = session.streaming
+                if streaming and conn.poll():
+                    receive()
+                    if closing:
+                        break
                 if inbox:
                     session.handle(*inbox.popleft())
-                timeout = .02 if locomotion else .05
+                timeout = .005 if streaming else (.02 if locomotion else .05)
                 if servo is not None:
                     timeout = 0. if inbox else servo.poll_timeout(timeout)
                 rclpy.spin_once(node, timeout_sec=timeout)
@@ -265,6 +278,8 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
                 servo.stop("厂家连接关闭")
             if speech is not None:
                 speech.close()
+            if session is not None:
+                session.close()
             if motion is not None:
                 # The MC state reaches the motion worker through this node: keep it spinning
                 # while a waist turn eases back, or the turn stops on a stale state.
