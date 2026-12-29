@@ -20,6 +20,7 @@ from common import lifecycle
 
 HOME = np.array([.2925, .2308, -.0153, .9727, .0656, .2917, -.2236, .0201, .9752, -.1115])
 PATH = [[0]*6, [0, 0, 2, 0, 0, 2]]
+DIAMOND = [[0, .5], [.5, 1], [1, .5], [.5, 0]]
 
 
 def card_at(q=READY, live=False):
@@ -38,6 +39,15 @@ def test_tool_binding_and_one_writer():
     actions = schema["x-action-params"]
     assert "enable_motion" not in {p for a in actions.values() for p in a["params"]}
     assert actions["follow_path"]["required"] == ["points_cm"]
+    for action in ("draw", "follow_path"):
+        assert {"speed_scale", "laps", "preview"} <= set(actions[action]["params"])
+    for hand in ("left", "right"):
+        assert "custom" in schema["properties"][hand]["enum"]
+        assert hand + "_outline" in actions["draw"]["params"]
+        assert hand + "_size_cm" in actions["draw"]["params"]
+    assert schema["properties"]["size_cm"]["maximum"] == 30
+    speed = schema["properties"]["speed_scale"]
+    assert (speed["minimum"], speed["default"], speed["maximum"]) == (.5, 1, 2)
     assert set(schema["x-completion"]["actions"]) == {"draw", "follow_path"}
     assert schema["properties"]["action"]["enum"][0] == "get_pose"
     for args in ({"input_topic": ""}, {"input_topics": [""]}, {"input_topics": False},
@@ -149,6 +159,122 @@ def test_default_circle_and_square_have_one_clock_and_no_lap_pause():
     np.testing.assert_allclose(square[np.rint(np.arange(4)*ticks/4).astype(int)], corners, atol=.007)
 
 
+@pytest.mark.parametrize("size,scale,laps", [(20, .75, 2), (30, 1.5, 3)])
+def test_large_dual_draw_preserves_size_continuity_and_limits(size, scale, laps):
+    card, _ = card_at(HOME)
+    planner = card.motion.planner
+    spec = request("draw", dict(size_cm=size, speed_scale=scale, laps=laps))
+    plan = planner.plan(HOME, HOME, {}, spec, threading.Event())
+    ticks = plan.cycle_ticks
+    body = plan.samples[plan.approach:]
+    assert len(body) == ticks * laps + 31 and plan.clearance >= MARGIN
+    assert 0 < plan.planned_speed_scale <= scale and plan.speed_limited == (scale > 1)
+    for order, limit in enumerate((.264, .528, 2.112), 1):
+        assert np.max(abs(np.diff(plan.samples, n=order, axis=0))) * planner.hz**order <= limit
+    seam = ticks + 15
+    np.testing.assert_allclose(body[seam], body[0], atol=1e-9)
+    np.testing.assert_allclose(body[-1], body[0], atol=1e-9)
+    # Sample one steady revolution across the seam, using the actual G1 URDF.
+    q = body[seam - ticks//2:seam + ticks//2 + 1]
+    hands = np.array([planner.pose(sample, {}) for sample in q])
+    assert np.min(hands[:, 0, 1]) > .08 and np.max(hands[:, 1, 1]) < -.08
+    assert np.min(np.linalg.norm(np.diff(hands, axis=0), axis=2)) * planner.hz > .01
+    np.testing.assert_allclose(np.ptp(hands, axis=0), [[0, size/100, size/100]] * 2, atol=.008)
+
+
+def test_speed_scales_the_feasible_lap_without_changing_geometry_or_approach():
+    card, _ = card_at(HOME)
+    planner = card.motion.planner
+    plans = [planner.plan(HOME, HOME, {}, request("draw", dict(speed_scale=s)), threading.Event())
+             for s in (1, .5, 2)]
+    normal, slow, fast = plans
+    assert slow.cycle_ticks == 2 * normal.cycle_ticks
+    assert slow.planned_speed_scale == .5 and not slow.speed_limited
+    assert fast.cycle_ticks <= normal.cycle_ticks and fast.speed_limited
+    for plan in plans:
+        assert plan.approach == normal.approach
+        np.testing.assert_allclose(plan.samples[:plan.approach], normal.samples[:normal.approach])
+    # Compare the same phases in the steady middle lap, half a ramp after tick zero.
+    phase = np.arange(normal.cycle_ticks, 2 * normal.cycle_ticks)
+    np.testing.assert_allclose(normal.samples[normal.approach + 15 + phase],
+                               slow.samples[slow.approach + 15 + 2 * phase], atol=1e-9)
+
+
+def test_preview_reports_speed_limit_and_rejects_excess_duration_without_output():
+    card, _ = card_at(HOME)
+    assert card.dispatch("start", {})["standalone"]
+    args = dict(size_cm=20, speed_scale=2, laps=2, preview=True)
+    fast = card.dispatch("draw", args)
+    base = card.dispatch("draw", dict(args, speed_scale=1))
+    assert fast["status"] == "preview" and fast["size_cm"] == 20 and fast["laps"] == 2
+    assert fast["speed_scale"] == 2 and fast["speed_limited"]
+    assert 1 < fast["planned_speed_scale"] < 2
+    assert base["lap_duration_s"] / fast["lap_duration_s"] == pytest.approx(fast["planned_speed_scale"], abs=.001)
+    result = card.dispatch("draw", dict(size_cm=30, speed_scale=.5, laps=5))
+    assert not result["ok"] and "100 s" in result["error"]
+    assert not card.frames and card.motion.job is None
+
+
+@pytest.mark.parametrize("bad", [True, "1.5", None, 0, .499, 2.01, float("nan"), float("inf")])
+def test_bad_speed_rejected_for_both_actions(bad):
+    with pytest.raises(ValueError, match="speed_scale"):
+        request("draw", dict(speed_scale=bad))
+    with pytest.raises(ValueError, match="speed_scale"):
+        request("follow_path", dict(points_cm=PATH, speed_scale=bad))
+
+
+def test_custom_outlines_share_phase_and_retain_their_size_after_rounding():
+    card, _ = card_at(HOME)
+    planner = card.motion.planner
+    star = [[.5, 1], [.61, .65], [1, .65], [.68, .4], [.81, 0],
+            [.5, .25], [.19, 0], [.32, .4], [0, .65], [.39, .65]]
+    spec = request("draw", dict(left="custom", left_outline=star, right="custom",
+                                right_outline=json.dumps(DIAMOND + DIAMOND[:1]),
+                                size_cm=20, speed_scale=.8, laps=2))
+    plan = planner.plan(HOME, HOME, {}, spec, threading.Event())
+    assert plan.clearance >= MARGIN and plan.planned_speed_scale == pytest.approx(.8, abs=.002)
+    body = plan.samples[plan.approach:]
+    seam = plan.cycle_ticks + 15
+    np.testing.assert_allclose(body[seam], body[0], atol=1e-9)
+    np.testing.assert_allclose(body[-1], body[0], atol=1e-9)
+    tips = np.array([planner.pose(q, {}) for q in body[30:-30:3]])
+    np.testing.assert_allclose(np.ptp(tips, axis=0), [[0, .2, .2]] * 2, atol=.005)
+    # The right hand visits the four tips of a diamond, not the corners of a box.
+    right = tips[:, 1, 1:]
+    centre = (right.min(axis=0) + right.max(axis=0)) / 2
+    assert np.max(abs(right - centre).sum(axis=1)) < .115
+
+
+@pytest.mark.parametrize("outline", [
+    None, [], "broken", [[0, 0], [1, 0], [0, 0]], [[0, 0], [.5, .5], [1, 1]],
+    DIAMOND * 5, DIAMOND + [[.5, 0]], DIAMOND + [[True, 0]], DIAMOND + [[-1, .5]],
+    DIAMOND + [[.1, float("nan")]], DIAMOND + [[1, 0, 0]],
+])
+def test_invalid_custom_hand_rejects_the_pair(outline):
+    with pytest.raises(ValueError):
+        request("draw", dict(right="custom", right_outline=outline))
+
+
+def test_outline_never_silently_uses_a_different_preset():
+    with pytest.raises(ValueError, match="custom"):
+        request("draw", dict(left="circle", left_outline=DIAMOND))
+
+
+def test_independent_hand_sizes_scale_each_shape_on_one_clock():
+    card, _ = card_at(HOME)
+    planner = card.motion.planner
+    spec = request("draw", dict(size_cm=20, right_size_cm=30, speed_scale=1.2, laps=2))
+    plan = planner.plan(HOME, HOME, {}, spec, threading.Event())
+    body = plan.samples[plan.approach:]
+    tips = np.array([planner.pose(q, {}) for q in body[30:-30:3]])
+    np.testing.assert_allclose(np.ptp(tips, axis=0), [[0, .2, .2], [0, .3, .3]], atol=.008)
+    np.testing.assert_allclose(body[plan.cycle_ticks + 15], body[0], atol=1e-9)
+    for key in ("size_cm", "left_size_cm", "right_size_cm"):
+        for bad in (True, 1.99, 30.01, float("nan"), "20"):
+            with pytest.raises(ValueError, match=key):
+                request("draw", {key: bad})
+
+
 def test_wrist_frames_remain_compatible_with_actucore():
     # Previously observed G1-23 joint samples and corresponding #544 FK.
     q = [.2349, .2575, -.0786, .8103, -.0133, .22, -.129, .0825, .9059, .0084]
@@ -193,6 +319,10 @@ def test_different_paths_hold_unused_arm_and_honor_offsets():
     assert np.max(abs(plan.samples[:, 5:] - READY[5:])) < 1e-8
     end = p.pose(plan.samples[-1], {}) - p.pose(READY, {})
     np.testing.assert_allclose(end[0], [0, -.01, .03], atol=.00031)
+    slow = request("follow_path", dict(points_cm=pts, speed_scale=.5))
+    slower = p.plan(READY, READY, {}, slow, threading.Event())
+    assert slower.planned_speed_scale == .5 and len(slower.samples) > len(plan.samples)
+    np.testing.assert_allclose(slower.samples[-1], plan.samples[-1], atol=1e-9)
     both = pts + [[0, 0, 0, 0, 1, 2], [0]*6]
     closed = request("follow_path", dict(points_cm=both, laps=2))
     repeated = p.plan(READY, READY, {}, closed, threading.Event())
@@ -210,7 +340,7 @@ def test_right_arm_failure_rejects_whole_command():
     assert not result["ok"] and "arm_r" in result["error"]
     assert not card.frames and not card.motion.job
     assert not card.dispatch("draw", dict(laps=0))["ok"]
-    assert not card.dispatch("draw", dict(size_cm=11))["ok"]
+    assert not card.dispatch("draw", dict(size_cm=30.01))["ok"]
     assert not card.dispatch("draw", dict(left="bogus"))["ok"]
 
 
@@ -510,6 +640,11 @@ def test_bundle_http_gates_and_dry_run(monkeypatch):
 
     with patch.object(servo, "ArmSdkChannel") as hardware:
         assert post({"action": "start", "instance_id": "abc"})["standalone"]
+        draw = post(dict(action="draw", left="circle", right="custom", right_outline=DIAMOND,
+                         left_size_cm=20, right_size_cm=30, speed_scale=1.2, laps=2, preview=True))
+        assert draw["status"] == "preview" and draw["laps"] == 2
+        assert (draw["left_size_cm"], draw["right_size_cm"]) == (20, 30) and "size_cm" not in draw
+        assert draw["speed_scale"] == 1.2 and not card.frames
         args = dict(action="follow_path", points_cm=PATH)
         assert post(args, origin=True)["code"] == -32600
         assert post(args, "192.0.2.1")["code"] == -32600

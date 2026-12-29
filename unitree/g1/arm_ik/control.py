@@ -12,7 +12,7 @@ import numpy as np
 
 from common.snapshot_archive import acp_notify
 from g1_joints import NAMES
-from .paths import MARGIN, PARTS, SHAPES, Planner, request
+from .paths import MARGIN, PARTS, SHAPES, SIZE_CM, SPEED_SCALE, Planner, request
 
 log = logging.getLogger(__name__)
 
@@ -22,25 +22,37 @@ CHECK_TTL_S = .100
 MAX_STRETCH_S = 5.
 
 
+def _point_schema(rows, cols, low, high, description):
+    return {"anyOf": [
+        {"type": "array", "minItems": rows[0], "maxItems": rows[1],
+         "items": {"type": "array", "minItems": cols, "maxItems": cols,
+                   "items": {"type": "number", "minimum": low, "maximum": high}}},
+        {"type": "string", "maxLength": 4096, "description": "仅兼容画布文本框粘贴的 JSON 数组"}],
+        "description": description}
+
+
 def add_tools(tool):
     tool["description"] += (
         "。G1-23 独立 IK，双臂同时画图用一次 draw，其他连续动作一次 follow_path，禁止拆成单臂调用。"
         "失败时报告原始原因，不自动恢复、重试或切换模式。")
     tool["topic_in"].append({"format": "sensor/skeleton", "desc": "可选，本机 joints。与外部 control/joint 二选一"})
     schema = tool["inputSchema"]
+    size = {"type": "number", "minimum": SIZE_CM[0], "maximum": SIZE_CM[1]}
     schema["properties"].update({
         "left": {"type": "string", "enum": list(SHAPES), "default": "circle", "description": "左手图形"},
         "right": {"type": "string", "enum": list(SHAPES), "default": "square", "description": "右手图形"},
-        "size_cm": {"type": "number", "minimum": 2, "maximum": 10, "default": 8,
-                    "description": "直径或宽度，厘米"},
+        "left_outline": _point_schema((3, 16), 2, 0, 1, "仅左手选 custom 时填，按顺序给出轮廓顶点 [向内,向上]"),
+        "right_outline": _point_schema((3, 16), 2, 0, 1, "仅右手选 custom 时填，按顺序给出轮廓顶点 [向内,向上]"),
+        "size_cm": {**size, "default": 8,
+                    "description": "双手共用尺寸，厘米。圆填直径（半径乘2），方形填边长，自定义填宽高中的较大值"},
+        "left_size_cm": {**size, "description": "仅当左右手尺寸不同时指定，覆盖左手的 size_cm"},
+        "right_size_cm": {**size, "description": "仅当左右手尺寸不同时指定，覆盖右手的 size_cm"},
+        "speed_scale": {"type": "number", "minimum": SPEED_SCALE[0], "maximum": SPEED_SCALE[1], "default": 1.,
+                        "description": "本次双手同步动作的倍速，半速填0.5，快25%填1.25。仅改变轨迹速度，准备阶段保持原速"},
         "laps": {"type": "integer", "minimum": 1, "maximum": 5,
                  "description": "圈数，draw 默认 3，follow_path 默认 1，开放路径仅 1"},
-        "points_cm": {"anyOf": [
-                          {"type": "array", "minItems": 2, "maxItems": 25,
-                           "items": {"type": "array", "minItems": 6, "maxItems": 6,
-                                     "items": {"type": "number", "minimum": -15, "maximum": 15}}},
-                          {"type": "string", "maxLength": 4096, "description": "仅兼容画布文本框粘贴的 JSON 数组"}],
-                      "description": "同步路径 [[左x,左y,左z,右x,右y,右z],...]。首行六个0，相对各自起点，厘米，非逐步累加"},
+        "points_cm": _point_schema((2, 25), 6, -15, 15,
+                                 "同步路径 [[左x,左y,左z,右x,右y,右z],...]。首行六个0，相对各自起点，厘米，非逐步累加"),
         "origin": {"type": "string", "enum": ["current", "ready"], "default": "current",
                    "description": "current 从实测位姿开始，ready 会先同步抬起双臂到准备位"},
         "preview": {"type": "boolean", "default": False, "description": "只规划检查，不发送关节指令"},
@@ -49,11 +61,18 @@ def add_tools(tool):
     schema["properties"]["action"]["enum"].append("interrupt")
     schema["x-action-params"].update({
         "get_pose": {"params": [], "readOnly": True, "description": "查看实测位置、关节角、接管状态和当前动作"},
-        "draw": {"params": ["left", "right", "size_cm", "laps", "preview"], "readOnly": False,
+        "draw": {"params": ["left", "right", "left_outline", "right_outline", "size_cm",
+                            "left_size_cm", "right_size_cm", "speed_scale", "laps", "preview"],
+                 "readOnly": False,
                  "description": "帮我让机器人左臂画圆，右臂画方，两者同时进行。默认无参数即可，8cm 连续3圈。"
                                 "可分别选 circle 圆、square 方、triangle 三角、heart 爱心、figure8 八字。"
-                                "一次调用包含双臂准备、小圆角过弯和所有圈数。仅用于明确要求双手画图的指令。"},
-        "follow_path": {"params": ["points_cm", "origin", "laps", "preview"], "required": ["points_cm"],
+                                "其他闭合图形选 custom，生成对应 left_outline 或 right_outline 二维数组，自动闭合，圆滑过角。"
+                                "每点为0到1的[向内,向上]，例如菱形 [[0,0.5],[0.5,1],[1,0.5],[0.5,0]]。"
+                                "例如直径和边长20厘米、1.5倍速画2圈，传 size_cm=20、speed_scale=1.5、laps=2。"
+                                "左右大小不同时分别传 left_size_cm 和 right_size_cm。"
+                                "只预览时传 preview=true。若 speed_limited 为真，告知用户计划倍速和单圈时长。"
+                                "一次调用含准备和所有圈数。仅用于明确要求双手画图的指令。"},
+        "follow_path": {"params": ["points_cm", "origin", "speed_scale", "laps", "preview"], "required": ["points_cm"],
                         "description": "智能体按要求规划双手连续轨迹。一次传完整二维数组，不要字符串。"
                                        "控制点为固定假手质心。躯干系 +x前 +y左 +z上，每行一对同步控制点，平滑近似通过。"
                                        "未移动的手填三个0。闭合路径末行回零。示例 [[0,0,0,0,0,0],[0,0,2,0,0,2]]。"
@@ -179,7 +198,13 @@ class LocalMotion:
                     raise ValueError("planning interrupted or starting pose changed")
                 result = dict(ok=True, dry_run=card.dry, laps=plan.laps, frames=len(plan.samples),
                               duration_s=round(len(plan.samples)/self.planner.hz, 3),
+                              speed_scale=spec.speed_scale, planned_speed_scale=round(plan.planned_speed_scale, 4),
+                              speed_limited=plan.speed_limited,
                               clearance_m=round(plan.clearance, 5))
+                if spec.sizes_cm:
+                    result["left_size_cm"], result["right_size_cm"] = spec.sizes_cm
+                    if spec.sizes_cm[0] == spec.sizes_cm[1]:
+                        result["size_cm"] = spec.sizes_cm[0]
                 if plan.cycle_ticks:
                     result["lap_duration_s"] = round(plan.cycle_ticks / self.planner.hz, 3)
                 if args.get("preview"):
