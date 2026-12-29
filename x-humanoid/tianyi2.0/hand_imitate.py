@@ -202,6 +202,7 @@ class _Hand:
         self.last_sample = -math.inf
         self.last_sink_ms = None
         self.last_command_ms = None
+        self.peak_velocity = [0.0] * 6
         self.counters = {"throttled": 0, "deadband": 0, "hand_missing": 0}
         self.capture_to_command_ms = deque(maxlen=256)
         # Hardware JointState feedback on domain 0 (/inspire_hand/state/{side}_hand).
@@ -284,6 +285,8 @@ class _Hand:
         ]
         self.seq += 1
         before = self.commands
+        prev_values = self.last
+        prev_sink_ms = self.last_sink_ms
         was_holding = bool(self.sink.stats().get("holding"))
         outcome = self.sink.submit({
             "schema": "motus.control/1", "mode": "joint_position", "dof": 6,
@@ -292,10 +295,17 @@ class _Hand:
             "ttl_ms": int(self.cfg.max_obs_age_ms),
         })
         if outcome.applied:
-            self.ema, self.last_sample, self.last_sink_ms = ema, now, int(self._clock() * 1000)
+            after_ms = int(self._clock() * 1000)
+            self.ema, self.last_sample, self.last_sink_ms = ema, now, after_ms
             if before == self.commands:
                 self.counters["deadband"] += 1
             else:
+                if prev_sink_ms is not None and after_ms > prev_sink_ms and self.last is not None:
+                    dt_s = (after_ms - prev_sink_ms) / 1000.0
+                    for idx, (old, new) in enumerate(zip(prev_values, self.last)):
+                        vel = abs(new - old) / dt_s
+                        if vel > self.peak_velocity[idx]:
+                            self.peak_velocity[idx] = vel
                 self.capture_to_command_ms.append(
                     round(self._wall_clock() * 1000 - obs_stamp_ms, 2))
             return "resumed after watchdog" if was_holding else ""
@@ -534,6 +544,8 @@ class _Stream:
             "last_command_ms": max((h.last_command_ms or 0 for h in self.hands.values()), default=0),
             "last_target": {s: [round(x, 4) for x in h.last] if h.last else None
                             for s, h in self.hands.items()},
+            "peak_velocity": {s: [round(v, 3) for v in h.peak_velocity]
+                              for s, h in self.hands.items()},
             "counters": {s: dict(h.counters) for s, h in self.hands.items()},
             "control_stream": {s: deepcopy(h.sink.stats()) for s, h in self.hands.items()},
             "rejects": list(self.rejects),
@@ -556,6 +568,10 @@ class TianyiHandImitatePlugin:
         self._lock = threading.RLock()
         self._bindings = {}
         self._streams = {}
+        self._stop_epoch = 0
+        self._stop_epochs = {}
+        self._pause_epoch = 0
+        self._pause_epochs = {}
         if self._hand is not None:
             self._hand.register_stream_preempt(self.preempt)
         if self._servo is not None:
@@ -665,6 +681,16 @@ class TianyiHandImitatePlugin:
             # 中断钩子可能没有实例 ID，此时必须停止所有输出。
             to_close = []
             with self._lock:
+                if action == "stop":
+                    if iid:
+                        self._stop_epochs[iid] = self._stop_epochs.get(iid, 0) + 1
+                    else:
+                        self._stop_epoch += 1
+                else:
+                    if iid:
+                        self._pause_epochs[iid] = self._pause_epochs.get(iid, 0) + 1
+                    else:
+                        self._pause_epoch += 1
                 for key, stream in list(self._streams.items()):
                     if iid and iid != key:
                         continue
@@ -772,6 +798,8 @@ class TianyiHandImitatePlugin:
                     return self._response(iid, binding, stream)
                 else:
                     return None
+                stop_snap = (self._stop_epoch, self._stop_epochs.get(iid, 0))
+                pause_snap = (self._pause_epoch, self._pause_epochs.get(iid, 0))
 
             # Perform ROS node teardown/creation outside self._lock.
             if old_stream is not None:
@@ -779,11 +807,15 @@ class TianyiHandImitatePlugin:
             self._open_stream(iid, new_stream)
             conflict = None
             with self._lock:
-                if iid in self._streams or any(
+                if (self._stop_epoch, self._stop_epochs.get(iid, 0)) != stop_snap:
+                    conflict = "stopped during start"
+                elif iid in self._streams or any(
                     set(new_stream.sides).intersection(s.sides) for s in self._streams.values()
                 ):
                     conflict = "hand already bound to a live stream"
                 else:
+                    if (self._pause_epoch, self._pause_epochs.get(iid, 0)) != pause_snap:
+                        new_stream.state = "paused"
                     self._streams[iid] = new_stream
                     self._bindings[iid] = binding
                     if action == "config":

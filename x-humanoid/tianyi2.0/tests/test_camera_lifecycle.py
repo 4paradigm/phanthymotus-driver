@@ -390,6 +390,8 @@ def test_start_reports_error_when_the_vision_stack_is_missing(camera):
 
 def test_camera_subscription_uses_reliable_depth_one_and_typed_jpeg_buffer(camera):
     from array import array
+    assert camera.plugin._sub_node in camera.plugin._ros2.executor_rgb.nodes
+    assert camera.plugin._sub_node not in camera.plugin._ros2.executor_tianyi.nodes
     camera.plugin.dispatch("start", {})
     sub, = camera.plugin._sub_node.subscriptions_created
     assert sub.topic == "/ob_camera_head/color/image_raw"

@@ -79,22 +79,21 @@ _LOW_LAT_QOS = QoSProfile(
     durability=DurabilityPolicy.VOLATILE,
 )
 
-_RELIABLE_QOS = QoSProfile(
-    reliability=ReliabilityPolicy.RELIABLE,
-    history=HistoryPolicy.KEEP_LAST,
-    depth=10,
-    durability=DurabilityPolicy.VOLATILE,
-)
+def _reliable_qos(depth: int) -> QoSProfile:
+    return QoSProfile(
+        reliability=ReliabilityPolicy.RELIABLE,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=depth,
+        durability=DurabilityPolicy.VOLATILE,
+    )
+
+
+_RELIABLE_QOS = _reliable_qos(10)
 
 # Latest-frame camera input: RELIABLE prevents 2.7 MB raw-frame UDP fragment
 # loss (which dropped BEST_EFFORT to 1-6 Hz under load on Tianyi 2.0), while
 # depth=1 prevents the 10-frame (~333 ms at 30 Hz) FIFO backlog.
-_CAMERA_LATEST_QOS = QoSProfile(
-    reliability=ReliabilityPolicy.RELIABLE,
-    history=HistoryPolicy.KEEP_LAST,
-    depth=1,
-    durability=DurabilityPolicy.VOLATILE,
-)
+_CAMERA_LATEST_QOS = _reliable_qos(1)
 
 # ── Motor ID → Joint Name 映射 ───────────────────────────────────────────────
 
@@ -4330,9 +4329,10 @@ class ArmGesturePlugin:
     }
     _CLARIFY_MAX_SPEED = 0.35
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, hand_plugin=None):
         self._pub_node = Node("tianyi2_arm_gesture_pub", context=ros2.ctx_tianyi)
         ros2.executor_tianyi.add_node(self._pub_node)
+        self._hand = hand_plugin
         self._publisher = None
         self._hand_publishers = {}
         self._sequence = _ActionSequence("ArmGesturePlugin")
@@ -4489,12 +4489,20 @@ class ArmGesturePlugin:
             if check is not None:
                 return check
             baseline_seq, baseline = self._feedback_snapshot(side)
-            palms = self._open_palms(side)
-            result = self._publish_pose(side, self._NEUTRAL, speed)
-            if "error" in result:
-                return result
-            return {**self._wait_for_arm_feedback(
-                side, self._NEUTRAL, baseline_seq, baseline), **palms}
+            hand = getattr(self, "_hand", None)
+            claim = hand._claim_motion(side, "arm_gesture.reset") if hand is not None else None
+            if claim is not None:
+                claim.__enter__()
+            try:
+                palms = self._open_palms(side)
+                result = self._publish_pose(side, self._NEUTRAL, speed)
+                if "error" in result:
+                    return result
+                return {**self._wait_for_arm_feedback(
+                    side, self._NEUTRAL, baseline_seq, baseline), **palms}
+            finally:
+                if claim is not None:
+                    claim.__exit__(None, None, None)
         if action not in self._GESTURES:
             return {"error": f"unknown action: {action}"}
         if not self._publisher:
@@ -4582,16 +4590,27 @@ class ArmGesturePlugin:
 
         baseline_seq, baseline = self._feedback_snapshot(side)
         action_id = f"arm_gesture_{action}_{uuid4().hex[:8]}"
+        hand = getattr(self, "_hand", None)
+        claim = hand._claim_motion(side, f"arm_gesture.{action}") if hand is not None else None
 
         def on_done(cancelled):
+            if claim is not None:
+                claim.__exit__(None, None, None)
             info = {"gesture": action, "side": side}
             if failure:
                 _acp_notify(action_id, "error", {**failure, **info}, "arm_gesture")
             else:
                 _acp_notify(action_id, "cancelled" if cancelled else "completed", info, "arm_gesture")
 
-        palms = self._open_palms(side)
-        self._sequence.start(_worker, on_done=on_done)
+        if claim is not None:
+            claim.__enter__()
+        try:
+            palms = self._open_palms(side)
+            self._sequence.start(_worker, on_done=on_done)
+        except Exception:
+            if claim is not None:
+                claim.__exit__(None, None, None)
+            raise
         feedback = self._wait_for_arm_feedback(
             side, frames[0][0], baseline_seq, baseline)
         if feedback.get("state") == "error":

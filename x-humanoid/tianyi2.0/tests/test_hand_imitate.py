@@ -444,6 +444,11 @@ def test_velocity_margin_no_sink_rejections_at_max_hz(rig, max_hz, fps):
         assert info["last_target"]["right"][0] >= 1.0 - plugin._cfg.deadband
         assert info["capture_to_command_ms"]["samples"] > 0
         assert info["capture_to_command_ms"]["last"] == pytest.approx(150.0, abs=2.0)
+        assert all(
+            obs <= ceil + 1e-6
+            for obs, ceil in zip(info["peak_velocity"]["right"], rig.device.INSPIRE_HAND_MAX_VELOCITIES)
+        )
+        assert info["peak_velocity"]["right"][0] > 0.0
     finally:
         plugin.stop()
 
@@ -692,4 +697,105 @@ def test_stop_releases_lock_before_destroying_ros_nodes(rig):
     rig.call("start", input_topic="/camera/pose")
     assert rig.call("stop")["state"] == "idle"
     assert lock_free_during_remove == [True]
+
+
+def test_concurrent_stop_during_unlocked_start_leaves_no_orphan_nodes(rig, monkeypatch):
+    orig_create_sub = rig.Node.create_subscription
+    fired = []
+
+    def stop_mid_open(self, cls, topic, callback, qos):
+        orig_create_sub(self, cls, topic, callback, qos)
+        if topic == "/camera/pose" and not fired:
+            fired.append(True)
+            assert rig.call("stop")["state"] == "idle"
+
+    monkeypatch.setattr(rig.Node, "create_subscription", stop_mid_open)
+    res = rig.call("start", input_topic="/camera/pose")
+    assert res["state"] == "error" and "stopped" in res["error"]
+    assert rig.call("info")["state"] == "idle"
+    assert not rig.active and not rig.active_tianyi and all(node.destroyed for node in rig.nodes)
+
+
+def test_arm_gesture_and_weigh_arbitrate_through_hand_claim(rig, monkeypatch, tmp_path):
+    hand = rig.device.HandPlugin({}, "test", rig.ros)
+    hand.start()
+    imitate = rig.mod.TianyiHandImitatePlugin(
+        {}, "test", rig.ros, hand_plugin=hand, clock=rig.mono_clock, wall_clock=rig.wall_clock)
+    try:
+        assert imitate.dispatch("start", {"input_topic": "/camera/pose", "bound_side": "right"})["state"] == "ready"
+        rig.feed_state("right", 0.0)
+        assert not imitate.accept(rig.frame(person()))
+        assert imitate.dispatch("execute", {"confirm_motion": True})["state"] == "running"
+
+        # ArmGesturePlugin wired to hand_plugin preempts hand_imitate and holds claim during gesture.
+        arm_g = rig.device.ArmGesturePlugin({}, "test", rig.ros, hand_plugin=hand)
+        arm_g._publisher = SimpleNamespace(publish=lambda msg: None)
+        arm_g._hand_publishers = {
+            s: SimpleNamespace(get_subscription_count=lambda: 1, publish=lambda msg: None)
+            for s in ("left", "right")
+        }
+        arm_g._preflight = lambda side: None
+        arm_g._feedback_snapshot = lambda side: (0, {})
+        arm_g._wait_for_arm_feedback = lambda *a: {"state": "moving"}
+        observed = {}
+
+        class _InlineSeq:
+            def start(self, worker, on_done=None):
+                observed["during_gesture_state"] = imitate.dispatch("info", {})["state"]
+                observed["during_gesture_in_flight"] = hand.motion_in_flight("right")
+                rig.feed_state("right", 0.0)
+                observed["during_gesture_resume"] = imitate.dispatch("resume", {"confirm_motion": True})
+                if on_done:
+                    on_done(False)
+
+            def cancel(self):
+                return True
+
+        arm_g._sequence = _InlineSeq()
+        res = arm_g.dispatch("welcome", {"side": "right", "cycles": 1})
+        assert res["state"] == "running"
+        assert observed["during_gesture_state"] == "paused"
+        assert observed["during_gesture_in_flight"] is True
+        assert observed["during_gesture_resume"]["state"] == "error"
+        assert "hand motion in flight" in observed["during_gesture_resume"]["error"]
+        assert not hand.motion_in_flight("right")
+
+        # WeighPlugin wired to hand_plugin also preempts hand_imitate and blocks resume while in flight.
+        rig.feed_state("right", 0.0)
+        assert imitate.dispatch("resume", {"confirm_motion": True})["state"] == "running"
+        weigh_mod = rig.load("_tianyi_imitate_weigh", "weigh.py")
+        weigh = weigh_mod.WeighPlugin(
+            {"state_file": str(tmp_path / "weigh.json"), "sides": ["right"]},
+            "test", rig.ros, acp_notify=lambda *a: None, hand_plugin=hand)
+        weigh._node = object()  # already started
+        weigh_obs = {}
+        started_ev = __import__("threading").Event()
+        release_ev = __import__("threading").Event()
+
+        def fake_prepare(args):
+            weigh_obs["state"] = imitate.dispatch("info", {})["state"]
+            weigh_obs["in_flight"] = hand.motion_in_flight("right")
+            rig.feed_state("right", 0.0)
+            weigh_obs["resume"] = imitate.dispatch("resume", {"confirm_motion": True})
+            started_ev.set()
+            release_ev.wait(timeout=2.0)
+            return {"state": "ready", "side": "right"}
+
+        weigh._engine.prepare = fake_prepare
+        wres = weigh.dispatch("prepare", {"side": "right", "confirm": True})
+        assert wres["state"] == "moving"
+        assert started_ev.wait(timeout=2.0)
+        assert weigh_obs["state"] == "paused"
+        assert weigh_obs["in_flight"] is True
+        assert weigh_obs["resume"]["state"] == "error"
+        assert "hand motion in flight" in weigh_obs["resume"]["error"]
+        release_ev.set()
+        weigh._worker.join(timeout=2.0)
+        assert not hand.motion_in_flight("right")
+    finally:
+        imitate.stop()
+        rig.active_tianyi.remove(arm_g._pub_node)
+        arm_g._pub_node.destroy_node()
+        rig.active_tianyi.remove(hand._pub_node)
+        hand._pub_node.destroy_node()
 

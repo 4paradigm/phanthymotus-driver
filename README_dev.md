@@ -694,13 +694,17 @@ robot is looking at**: COCO-17 image-space keypoints, drawn flat over the frame.
 A quadruped publishing its legs wants `sensor/skeleton`; a camera plugin
 detecting a person wants `sensor/pose2d`.
 
-The payload is one JSON object per frame. `persons` is the only required key —
-a message without it is dropped, and an empty list is the correct way to say
-"nobody in frame" (which clears the overlay):
+The payload is one JSON object per frame. `persons` is the only required key for
+rendering — a message without it is dropped, and an empty list is the correct
+way to say "nobody in frame" (which clears the overlay). Real-time control
+consumers such as `hand_imitate` additionally require `image_stamp` and
+per-person `hand_image_stamp` so capture-time freshness can be verified without
+a publish-time fallback:
 
 | Field | Required | Meaning |
 |-------|----------|---------|
 | `persons` | **yes** | one entry per detected person, see below |
+| `image_stamp` | no (required by `hand_imitate`) | frame-level Unix camera capture seconds on the host clock; omitted when the camera stamps zero |
 | `image_size` | no | `[width, height]` of the source frame. Without it the renderer infers an extent from the keypoints, which drifts as people move — send it |
 | `count` | no | defaults to `persons.length` |
 | `keypoint_names` | no | names in keypoint order; defaults to COCO-17 |
@@ -711,6 +715,7 @@ Each entry in `persons`:
 | Field | Required | Meaning |
 |-------|----------|---------|
 | `keypoints` | **yes** | `[[x, y, v], ...]` in **pixels**, in `keypoint_names` order. `v` is visibility/confidence; `[x, y]` is accepted and counts as fully visible |
+| `hand_image_stamp` | no | `{"left": <float>, "right": <float>}` Unix capture seconds for each hand actually decoded on this frame; omitted per side when a hand has no points, no stamp, or is held/cached from an earlier frame |
 | `id` | no | track id — keeps one person's colour stable across frames. Defaults to `0`, so omitting it on a multi-person stream makes everyone the same colour |
 | `posture` | no | the shape the body is in (`standing`, `sitting`, `lying`, ...). Everybody has one |
 | `activity` | no | what they are doing (`hand waving`, `falling down`, ...). Legitimately absent — not every frame supports a verdict |

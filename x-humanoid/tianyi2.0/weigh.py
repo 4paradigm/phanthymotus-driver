@@ -1236,10 +1236,11 @@ class WeighPlugin:
 
     PREFIX = "weigh"
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2, acp_notify=None):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, acp_notify=None, hand_plugin=None):
         self._acp_notify = acp_notify or _default_acp_notify
         self._ns = namespace
         self._ros2 = ros2
+        self._hand = hand_plugin
         self._engine = WeighEngine(plugin_config, publish_arm=None, publish_hand=None)
         self._sides = self._engine.cfg["sides"]
         self._node = None
@@ -1381,7 +1382,11 @@ class WeighPlugin:
             msg = JointState()
             msg.name = [str(i + 1) for i in range(6)]
             msg.position = [(100.0 - p) / 100.0 for p in percents]
-            hand_pubs[side].publish(msg)
+            if self._hand is not None:
+                with self._hand._claim_motion(side, "weigh.hand"):
+                    hand_pubs[side].publish(msg)
+            else:
+                hand_pubs[side].publish(msg)
 
         executor = SingleThreadedExecutor(context=ctx)
         executor.add_node(node)
@@ -1444,6 +1449,10 @@ class WeighPlugin:
 
     # ── 调用 ────────────────────────────────────────────────────────────────
 
+    def _claim_side(self, args: dict) -> str:
+        side = args.get("side") or ("right" if "right" in self._sides else self._sides[0])
+        return side if side in ("left", "right", "both") else "both"
+
     def dispatch(self, action: str, args: dict) -> dict | None:
         args = {k: v for k, v in (args or {}).items() if not k.startswith("_")}
         if action == "info":
@@ -1470,10 +1479,16 @@ class WeighPlugin:
                     "error": "上一个称重动作还没结束"}
         if action in ASYNC_ACTIONS:
             return self._start_async(action, args)
+        claim = (self._hand._claim_motion(self._claim_side(args), f"weigh.{action}")
+                 if self._hand is not None and action == "weigh" else None)
+        if claim is not None:
+            claim.__enter__()
         try:
             method = {"weigh": self._engine.weigh_placed, "calibrate": self._engine.calibrate}[action]
             return self._run(method, args)
         finally:
+            if claim is not None:
+                claim.__exit__(None, None, None)
             self._busy.release()
 
     def _run(self, method, args) -> dict:
@@ -1488,18 +1503,30 @@ class WeighPlugin:
     def _start_async(self, action: str, args: dict) -> dict:
         action_id = f"weigh-{action}-{uuid4().hex[:8]}"
         method = {"prepare": self._engine.prepare, "reset": self._engine.reset}[action]
+        claim = (self._hand._claim_motion(self._claim_side(args), f"weigh.{action}")
+                 if self._hand is not None else None)
+        if claim is not None:
+            claim.__enter__()
 
         def work():
             try:
                 res = self._run(method, args)
             finally:
+                if claim is not None:
+                    claim.__exit__(None, None, None)
                 self._busy.release()
             status = ("completed" if res.get("state") != "error"
                       else "cancelled" if res.get("code") == "cancelled" else "error")
             print(f"[weigh] {action} {res.get('side')}: {res.get('state')} {res.get('code') or ''}", flush=True)
             self._acp_notify(action_id, status, res, self.PREFIX)
 
-        self._worker = threading.Thread(target=work, name=action_id, daemon=True)
-        self._worker.start()
+        try:
+            self._worker = threading.Thread(target=work, name=action_id, daemon=True)
+            self._worker.start()
+        except Exception:
+            if claim is not None:
+                claim.__exit__(None, None, None)
+            self._busy.release()
+            raise
         return {"state": "moving", "action_id": action_id, "action": action,
                 "side": args.get("side") or "right", "experimental": True}

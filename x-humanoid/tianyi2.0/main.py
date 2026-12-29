@@ -411,6 +411,13 @@ class TianyiDeviceBundle:
             self._plugins.append(self._head_gesture)
             print("[bundle] HeadGesturePlugin loaded")
 
+        hand_plugin = None
+        if plugins_cfg.get("hand", {}).get("enabled", False):
+            from device import HandPlugin
+            hand_plugin = HandPlugin(plugins_cfg["hand"], namespace, ros2)
+            self._plugins.append(hand_plugin)
+            print("[bundle] HandPlugin loaded")
+
         if plugins_cfg.get("arm", {}).get("enabled", False):
             from device import ArmPlugin
             self._plugins.append(ArmPlugin(plugins_cfg["arm"], namespace, ros2))
@@ -419,20 +426,13 @@ class TianyiDeviceBundle:
         if plugins_cfg.get("arm_gesture", {}).get("enabled", False):
             from device import ArmGesturePlugin
             self._plugins.append(ArmGesturePlugin(
-                plugins_cfg["arm_gesture"], namespace, ros2))
+                plugins_cfg["arm_gesture"], namespace, ros2, hand_plugin=hand_plugin))
             print("[bundle] ArmGesturePlugin loaded")
 
         if plugins_cfg.get("waist", {}).get("enabled", False):
             from device import WaistPlugin
             self._plugins.append(WaistPlugin(plugins_cfg["waist"], namespace, ros2))
             print("[bundle] WaistPlugin loaded")
-
-        hand_plugin = None
-        if plugins_cfg.get("hand", {}).get("enabled", False):
-            from device import HandPlugin
-            hand_plugin = HandPlugin(plugins_cfg["hand"], namespace, ros2)
-            self._plugins.append(hand_plugin)
-            print("[bundle] HandPlugin loaded")
 
         servo_plugin = None
         if plugins_cfg.get("servo", {}).get("enabled", False):
@@ -498,7 +498,8 @@ class TianyiDeviceBundle:
             # It must never take the rest of the driver down with it.
             try:
                 from weigh import WeighPlugin
-                self._plugins.append(WeighPlugin(plugins_cfg["weigh"], namespace, ros2))
+                self._plugins.append(WeighPlugin(
+                    plugins_cfg["weigh"], namespace, ros2, hand_plugin=hand_plugin))
                 print("[bundle] WeighPlugin loaded (weigh)")
             except Exception as e:
                 print(f"[bundle] WeighPlugin NOT loaded: {e}", flush=True)
