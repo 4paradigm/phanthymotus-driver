@@ -225,11 +225,13 @@ class CameraRgbCard:
         if self.calibration == (doc, status):
             return
         self.rectifier = None
+        self.rectification_error = None
         if doc and self.rectify and any(doc["distortion_coefficients"]["data"]):
             try:
                 self.rectifier = Rectifier(doc)
-            except (RuntimeError, ValueError):
+            except (RuntimeError, ValueError) as exc:
                 doc, status = None, "rectification_failed"
+                self.rectification_error = str(exc)
         self.calibration = doc, status
 
     def get_tool(self):
@@ -267,6 +269,8 @@ class CameraRgbCard:
             self.last_capture_ns = 0
             self.last_header_ns = 0
             self._load_optics()
+            if self.rectification_error:
+                raise RuntimeError(self.rectification_error)
             self.stopping.clear()
             self.thread = Thread(target=self._stream, name="q1-camera-rgb", daemon=True)
             self.thread.start()
@@ -402,7 +406,7 @@ class CameraRgbCard:
                 "timestamp_error": None if header_ns else "rgb_depth_frame_unverified",
                 "calibration_status": calibration_status, "rectified": rectified,
                 "intrinsics_error": None if calibration_status == "valid" else "camera_intrinsics_missing",
-                "error": self.error if self.has_source else DEVICE_REQUIRED,
+                "error": (self.rectification_error or self.error) if self.has_source else DEVICE_REQUIRED,
                 "topic_out": self.outputs,
                 "camera_info": [camera_info(topic=self.topic, id="primebot/q1/camera_rgb-isp", format=JPEG,
                                             width=size[0], height=size[1], **fields,

@@ -83,7 +83,8 @@ class Rectifier:
             import cv2
             import numpy as np
         except ImportError as exc:
-            raise RuntimeError("Q1 rectification requires OpenCV and NumPy") from exc
+            raise RuntimeError("Use the Orin image built with Dockerfile.rectify "
+                               "or set camera_rgb.rectify: false") from exc
 
         self.size = size = (doc["image_width"], doc["image_height"])
         k = np.asarray(doc["camera_matrix"]["data"], dtype=float).reshape(3, 3)

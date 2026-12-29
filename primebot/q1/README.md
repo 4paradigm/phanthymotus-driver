@@ -602,11 +602,27 @@ The driver strips this marker before publishing the JPEG. No RGB topic or Core c
 
 ### Lens correction
 
-The default `camera_rgb.rectify: false` keeps the original ISP JPEG and measured K/D.
+The standard Q1 image needs no OpenCV. Use it for the relay and for an Orin with
+`camera_rgb.rectify: false` (default). This keeps the original ISP JPEG and measured K/D.
 The card declares the configured ISP size and matching optics even before capture
 starts. Keep the relay and driver width settings identical. When a calibrated stream
 delivers a different size, those frames are withheld until the expected size returns.
-Enable correction explicitly after checking image quality, throughput and latency on the target.
+
+For correction, build the optional Orin image from the same release used on the relay.
+From the repository root, set `Q1_CAMERA_RELAY_IMAGE` to the full standard image reference
+and run with Docker BuildKit:
+
+```bash
+docker buildx build --platform linux/arm64 --load \
+  --build-arg Q1_DRIVER_IMAGE="${Q1_CAMERA_RELAY_IMAGE:?Set the standard Q1 image}" \
+  -f primebot/q1/Dockerfile.rectify -t local/q1:rectify primebot/q1
+```
+
+Only the derivative includes the hash-checked headless OpenCV wheel. Its build runs
+the pixel, calibration and timestamp test using the driver's interpreter. Use
+`local/q1:rectify` only on the Orin, keeping the relay on the original tag. Mount a
+copy of the full driver config, set `CONFIG_PATH` to its container path and enable
+correction there. Check image quality, throughput and latency before navigation.
 With `camera_rgb.rectify: true`, a valid calibration matching the incoming JPEG
 size and nonzero distortion enable correction. The driver caches an OpenCV map for the stream,
 preserves the pixel aspect ratio and trims some peripheral content to avoid black borders.
@@ -617,10 +633,11 @@ frame. Check `info.rectified` on a live frame. When true, use the published K
 Unlike a camera already decoded by FFmpeg, this stream arrives as final-size JPEGs
 paired with individual V4L2 timestamps. OpenCV performs synchronous bilinear remapping
 on that same frame without an extra asynchronous decoder or nearest-neighbour resampling
-at the final resolution. Only the opt-in path loads OpenCV. The headless Linux wheel
-adds about 76 MB of unpacked files on ARM64 and reuses the installed NumPy.
-Reload the driver configuration after changing the option.
-Missing or invalid calibration still permits an uncalibrated preview.
+at the final resolution. If the calibration requires correction but the image lacks
+OpenCV or the map fails to initialize, the RGB card stays idle with
+`calibration_status=rectification_failed`. Switch to the derivative or disable
+correction and reload the driver config. Missing or invalid calibration still permits
+an uncalibrated preview with `intrinsics_error=camera_intrinsics_missing`.
 Refresh consumers that cache camera information after any change of geometry.
 
 ### Calibrate the head RGB output

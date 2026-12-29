@@ -132,6 +132,41 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertIsNone(card.info()["camera_info"][0]["D"])
             card.stop()
 
+    def test_standard_image_publishes_raw_but_never_fakes_correction(self):
+        modules = {
+            "rclpy.node": SimpleNamespace(Node=Mock()),
+            "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=Mock()),
+            "sensor_msgs.msg": SimpleNamespace(CompressedImage=Mock),
+            "cv2": None,
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, modules), patch.dict(
+                os.environ, {"Q1_CAMERA_ISP_DEVICE": "/dev/q1-camera", "Q1_CAMERA_ISP_TCP": ""}), \
+                patch.object(camera_rgb, "Thread") as worker:
+            worker.return_value.is_alive.return_value = False
+            ros = SimpleNamespace(ctx_core=None, executor_core=Mock())
+            path = Path(tmp) / "camera_rgb.yaml"
+            path.write_text(yaml.safe_dump(example_calibration()))
+            cfg = {"calibration_file": str(path)}
+            raw = CameraRgbCard("test", ros, cfg)
+            raw.start()
+            raw._publish_frame(JPEG_640X464)
+            self.assertEqual(bytes(raw.publisher.publish.call_args.args[0].data), JPEG_640X464)
+            self.assertEqual(raw.info()["camera_info"][0]["D"],
+                             example_calibration()["distortion_coefficients"]["data"])
+            raw.stop()
+            worker.reset_mock()
+            requested = CameraRgbCard("test", ros, dict(cfg, rectify=True))
+            with self.assertRaisesRegex(RuntimeError, "Dockerfile.rectify"):
+                requested.dispatch("start", {})
+            worker.assert_not_called()
+            info = requested.info()
+            self.assertFalse(info["available"])
+            self.assertFalse(info["rectified"])
+            self.assertEqual(info["calibration_status"], "rectification_failed")
+            self.assertIn("Dockerfile.rectify", info["error"])
+            self.assertIsNone(info["camera_info"][0]["K"])
+            requested.stop()
+
     @unittest.skipUnless(importlib.util.find_spec("cv2"), "needs OpenCV")
     def test_rectification_matches_published_pixels_and_keeps_capture_time(self):
         import cv2

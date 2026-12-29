@@ -1,0 +1,16 @@
+# Optional Orin derivative. Use the same released Q1 image as the capture board.
+ARG Q1_DRIVER_IMAGE
+FROM ${Q1_DRIVER_IMAGE} AS camera-deps
+ARG PYPI_MIRROR=https://pypi.org/simple/
+RUN if ! /usr/bin/python3 -m pip --version >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends python3-pip; \
+    fi
+COPY requirements-camera.txt /tmp/requirements-camera.txt
+RUN /usr/bin/python3 -m pip install -i "${PYPI_MIRROR}" --no-cache-dir --no-deps --only-binary=:all: --no-compile \
+    --require-hashes --target /camera-python -r /tmp/requirements-camera.txt
+
+FROM ${Q1_DRIVER_IMAGE}
+COPY --from=camera-deps /camera-python/ /usr/local/lib/python3.10/dist-packages/
+RUN --mount=type=bind,source=tests,target=/work/primebot/q1/tests \
+    /usr/bin/python3 -B -c "import cv2" && \
+    /usr/bin/python3 -B -m unittest primebot.q1.tests.test_camera_rgb.CameraLifecycleTest.test_rectification_matches_published_pixels_and_keeps_capture_time
