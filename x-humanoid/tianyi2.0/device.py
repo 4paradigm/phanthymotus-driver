@@ -87,10 +87,11 @@ _RELIABLE_QOS = QoSProfile(
     durability=DurabilityPolicy.VOLATILE,
 )
 
-# Latest-frame camera input: avoids a 10-frame (~333 ms at 30 Hz) FIFO backlog
-# when the shared domain-0 executor falls momentarily behind raw 720p RGB frames.
+# Latest-frame camera input: RELIABLE prevents 2.7 MB raw-frame UDP fragment
+# loss (which dropped BEST_EFFORT to 1-6 Hz under load on Tianyi 2.0), while
+# depth=1 prevents the 10-frame (~333 ms at 30 Hz) FIFO backlog.
 _CAMERA_LATEST_QOS = QoSProfile(
-    reliability=ReliabilityPolicy.BEST_EFFORT,
+    reliability=ReliabilityPolicy.RELIABLE,
     history=HistoryPolicy.KEEP_LAST,
     depth=1,
     durability=DurabilityPolicy.VOLATILE,
@@ -992,7 +993,7 @@ class CameraPlugin:
         self._watchdog_gave_up = False   # 已经报过「放弃」，别刷屏
 
         self._sub_node = Node("tianyi2_camera_sub", context=ros2.ctx_tianyi)
-        ros2.executor_tianyi.add_node(self._sub_node)
+        (ros2.executor_rgb if hasattr(ros2, "executor_rgb") else ros2.executor_tianyi).add_node(self._sub_node)
 
         self._pub_node = Node("tianyi2_camera_pub", context=ros2.ctx_core)
         ros2.executor_core.add_node(self._pub_node)
@@ -1245,6 +1246,7 @@ else:
 
     def _encode_loop(self):
         """Separate thread: encode and publish the latest frame. Always processes newest, skips stale."""
+        from array import array
         np = self._np
         cv2 = self._cv2
         from sensor_msgs.msg import CompressedImage
@@ -1270,7 +1272,8 @@ else:
                 if hasattr(msg, "header"):
                     out.header = msg.header
                 out.format = "jpeg"
-                out.data = bytes(jpeg)
+                # Typed byte buffer avoids rclpy's per-byte Python validation (~17.5 ms -> 0.02 ms).
+                out.data = array("B", bytes(jpeg))
                 # A publish already in progress cannot be recalled, and a bridge
                 # write may block. Lifecycle cancellation must never wait for it.
                 # Check this session on either side; only its own output may

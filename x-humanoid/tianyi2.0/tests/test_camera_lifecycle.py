@@ -387,10 +387,15 @@ def test_start_reports_error_when_the_vision_stack_is_missing(camera):
     assert not camera.plugin._running
 
 
-def test_camera_subscription_uses_best_effort_depth_one(camera):
+def test_camera_subscription_uses_reliable_depth_one_and_typed_jpeg_buffer(camera):
+    from array import array
     camera.plugin.dispatch("start", {})
     sub, = camera.plugin._sub_node.subscriptions_created
     assert sub.topic == "/ob_camera_head/color/image_raw"
     assert sub.qos.depth == 1
-    assert sub.qos.reliability == 1  # BEST_EFFORT
+    assert sub.qos.reliability == 2  # RELIABLE (no 2.7 MB UDP fragment loss)
     assert sub.qos.history == 3      # KEEP_LAST
+    camera.feed()
+    assert camera.wait_published(1)
+    assert isinstance(camera._pub.published[0].data, array)
+    assert camera._pub.published[0].data.typecode == "B"
