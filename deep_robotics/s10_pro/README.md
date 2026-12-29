@@ -117,6 +117,18 @@ window covers both votes and any intervening gap, up to 1536 ms.
 The continuous estimator and its sensitivity setting remain the default
 for two-axis calibration files.
 
+For noisy three-microphone captures, try `--four-sectors --spatial-whitening`
+on the calibration tool. This opt-in profile sets `spatial_whitening` to
+`true` and replays the same detector used by the driver. It learns per-bin
+background covariance from the initial 768 ms, then compares whitened
+spectra in eight bands from 500 to 4500 Hz. Each bearing is tested at
+100%, 75% and 50% of the calibrated delays to allow for an elevated source
+above a roughly horizontal array. These are hypotheses about the delays,
+not measurements of elevation. A zero-delay model competes with every
+bearing. Ambiguous and low-energy windows produce no vote. Confirmation
+still requires two disjoint windows. Validate speech at both microphone
+height and normal calling height, plus silence, before enabling a profile.
+
 The offline tools require NumPy for analysis and calibration. The calibration
 tool by default fits front/right delay signatures, then checks all four labels including
 the opposite directions. Use independent takes for acceptance. After approval,

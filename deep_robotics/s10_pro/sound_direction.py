@@ -50,7 +50,7 @@ def validate_sector_calibration(data, device, channels):
         from .sound_direction_sectors import SectorDetector
     else:
         from sound_direction_sectors import SectorDetector
-    return indices, SectorDetector(data.get("templates"))
+    return indices, SectorDetector(data.get("templates"), spatial=data.get("spatial_whitening", False))
 
 
 def validate_calibration(data, device, channels):

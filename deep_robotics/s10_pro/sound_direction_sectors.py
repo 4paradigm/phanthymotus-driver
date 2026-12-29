@@ -15,6 +15,9 @@ _WARM = 12  # 768 ms of background
 _SPAN = 6  # 384 ms per independent vote
 _MAX_GAP = 3 * _SPAN  # measured between the ends of the votes
 _MAX_LAG = 24
+_MIN_EXCESS = 96  # Mean excess of 1/16 over 12 frames x 128 bins.
+_SCALES = (1., .75, .5)
+_BEAMS = len(_LABELS) * len(_SCALES) + 1
 _I, _J = [0, 0, 1], [1, 2, 2]
 _HANN = np.hanning(_FRAME)
 _MIN_POWER = 100 * (_HANN @ _HANN)
@@ -46,7 +49,7 @@ def _centers(templates):
     return centers
 
 
-def _features(samples):
+def _features(samples, spatial=False):
     """Reject clipping, dead channels and digital copies before learning or voting."""
     x = samples.reshape(2, _FRAME, 3).astype(float)
     if (abs(x) >= 32767).mean(axis=1).max() > .01:
@@ -59,6 +62,8 @@ def _features(samples):
     if abs(np.triu(unit.transpose(0, 2, 1) @ unit, 1)).max() >= .999999:
         return None
     f = np.fft.rfft(x * _HANN[None, :, None], axis=1)[:, _BAND]
+    if spatial:
+        return f[:, :128]  # 500 to just below 4500 Hz
     pair = f[:, :, _J] * f[:, :, _I].conj()
     return abs(f) ** 2, pair / np.maximum(abs(pair), 1e-9)
 
@@ -66,12 +71,16 @@ def _features(samples):
 class SectorDetector:
     """Confirm two non-overlapping votes for the same calibrated sector."""
 
-    def __init__(self, templates):
+    def __init__(self, templates, *, spatial=False):
+        if type(spatial) is not bool:
+            raise ValueError("spatial_whitening must be a boolean")
         self._centers = _centers(templates)
+        self._spatial = spatial
         self._steering = np.exp(1j * self._centers[:, None, :] * _OMEGA[None, :, None])
         self.reset()
 
     def reset(self):
+        self._filter = None
         """Discard all evidence and require a new, contiguous background."""
         self._base = self._reliability = self._pending = None
         self._background = deque(maxlen=_WARM)
@@ -131,12 +140,17 @@ class SectorDetector:
             self.reset()
             raise ValueError("Expected a finite three-channel PCM block")
         self._ticks += 1
-        features = _features(samples)
+        features = _features(samples, self._spatial)
         if features is None:
+            if self._spatial:
+                self.reset()
+                return None
             self._pending = None
             self._recent.clear()
             self._background.clear()
             return None
+        if self._spatial:
+            return self._push_spatial(features)
         if self._base is None:
             self._background.append(features)
             if len(self._background) == _WARM:
@@ -166,6 +180,9 @@ class SectorDetector:
                 self._background.clear()
             return None
 
+        return self._confirm(label)
+
+    def _confirm(self, label):
         self._background.clear()
         self._recent.clear()  # The next vote cannot reuse this one's samples.
         if self._pending and self._pending[0] == label:
@@ -174,3 +191,91 @@ class SectorDetector:
             return label, span
         self._pending = (label, self._ticks)
         return None
+
+    def _push_spatial(self, spectrum):
+        if self._filter is None:
+            self._background.append(spectrum)
+            if len(self._background) == _WARM:
+                self._filter = _SpatialFilter(np.concatenate(self._background), self._centers)
+                self._background.clear()
+            return None
+        self._floor_age += 1
+        if self._pending and self._ticks - self._pending[1] > _MAX_GAP:
+            self._pending = None
+        mass, scores = self._filter.project(spectrum)
+        self._recent.append((mass, scores))
+        if len(self._recent) == _SPAN:
+            label = self._filter.vote(self._recent)
+            if label == "zero":
+                self._pending = None
+            elif label:
+                return self._confirm(label)
+        # Only refresh on a contiguous stretch of low excess energy.
+        if self._floor_age >= 125 and not self._pending and mass.sum() < _MIN_EXCESS / _SPAN:
+            self._background.append(spectrum)
+            if len(self._background) == _WARM:
+                self._filter = _SpatialFilter(np.concatenate(self._background), self._centers)
+                self._background.clear()
+                self._recent.clear()
+                self._floor_age = 0
+        else:
+            self._background.clear()
+        return None
+
+
+class _SpatialFilter:
+    """Compare whitened microphone spectra to four bearings and zero delay."""
+
+    def __init__(self, background, centers):
+        # Regularize noisy 3x3 covariance estimates. A shared component
+        # attenuates common-mode signals while retaining a zero-delay veto.
+        cov = np.einsum("tfi,tfj->fij", background, background.conj()) / len(background)
+        scale = np.maximum(1, np.trace(cov, axis1=1, axis2=2).real / 3)
+        cov += scale[:, None, None] * (.18 * np.eye(3) + .32)
+        values, basis = np.linalg.eigh(cov)
+        self.white = basis.conj().transpose(0, 2, 1) / np.sqrt(values[:, :, None])
+        # A source above the plane can produce shorter inter-mic delays.
+        # Scale all edges together. A near-vertical arrival has no useful
+        # azimuth and must still compete against a separate zero-delay model.
+        scaled = np.vstack([centers[:-1, :2] * s for s in _SCALES] + [centers[-1:, :2]])
+        delays = np.column_stack((np.zeros(len(scaled)), scaled))
+        vectors = np.exp(-1j * _OMEGA[None, :128, None] * delays[:, None, :])
+        a = np.einsum("fij,kfj->kfi", self.white, vectors)
+        self.steer = (a / np.linalg.norm(a, axis=2, keepdims=True)).conj()
+        power, proj = self._energy(background)
+        self.floor = np.maximum(power.mean(axis=0), .2)
+        self.bias = proj.mean(axis=0) / self.floor[:, None]
+
+    def _energy(self, spectrum):
+        y = np.einsum("fij,tfj->tfi", self.white, spectrum)
+        return (abs(y)**2).sum(axis=2), abs(np.einsum("kfi,tfi->tfk", self.steer, y))**2
+
+    def project(self, spectrum):
+        power, proj = self._energy(spectrum)
+        focus = proj / np.maximum(power[:, :, None], 1e-9) - self.bias
+        weight = np.clip(power / self.floor - 2.4, 0, 6)
+        # Reduce each block to 8 bands of 500 Hz. Keep no microphone samples.
+        mass = weight.reshape(-1, 8, 16).sum(axis=(0, 2))
+        scores = (focus * weight[:, :, None]).reshape(-1, 8, 16, _BEAMS).sum(axis=(0, 2))
+        return mass, scores
+
+    @staticmethod
+    def vote(recent):
+        masses, scores = zip(*recent)
+        mass = np.sum(masses, axis=0)
+        total = mass.sum()
+        strong = mass > .045 * total
+        if total < _MIN_EXCESS or strong.sum() < 3 or not strong[3:].any():
+            return None
+        bands = np.sum(scores, axis=0)
+        # Pick one delay scale per bearing for the entire window. Other
+        # scales of the same bearing do not count as competing directions.
+        strengths = bands[:, :-1].sum(axis=0).reshape(len(_SCALES), len(_LABELS))
+        chosen = strengths.argmax(axis=0)*len(_LABELS) + np.arange(len(_LABELS))
+        bands = bands[:, np.r_[chosen, -1]]
+        mean = bands.sum(axis=0) / total
+        k, runner = np.argsort(-mean)[:2]
+        agree = strong & (bands.argmax(axis=1) == k)
+        if mean[k] < .15 or mean[k] - mean[runner] < .07 or agree.sum() < 3:
+            return None
+        return "zero" if k == len(_LABELS) else _LABELS[k]

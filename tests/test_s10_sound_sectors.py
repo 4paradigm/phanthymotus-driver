@@ -4,7 +4,6 @@ import wave
 
 import numpy as np
 import pytest
-
 from deep_robotics.s10_pro import sound_direction as doa
 from deep_robotics.s10_pro.sound_direction_sectors import SectorDetector
 from deep_robotics.s10_pro.tools.calibrate_sound_direction import calibrate
@@ -40,9 +39,10 @@ def stream(estimator, pcm, epoch=EPOCH):
     return events
 
 
+@pytest.mark.parametrize("spatial", [False, True])
 @pytest.mark.parametrize("sector,angle", [("front", 0), ("left", 90), ("back", 180), ("right", -90)])
-def test_sector_centers_and_nonoverlapping_audio_windows(sector, angle):
-    estimator = doa.Estimator(PROFILE, DEVICE, 6)
+def test_sector_centers_and_nonoverlapping_audio_windows(sector, angle, spatial):
+    estimator = doa.Estimator({**PROFILE, "spatial_whitening": spatial}, DEVICE, 6)
     events = stream(estimator, recording(TEMPLATES[sector]))
     # Each result needs two independent six-block votes following the baseline.
     assert len(events) == 36
@@ -63,10 +63,12 @@ def test_sector_centers_and_nonoverlapping_audio_windows(sector, angle):
     assert stream(estimator, quiet, EPOCH + 36 * BLOCK_US) == [{"state": "no_event"}]
 
 
+@pytest.mark.parametrize("spatial", [False, True])
 @pytest.mark.parametrize("delays", [None, [0, 0], [2, 1]], ids=["silence", "common", "between_sectors"])
-def test_no_direction_for_ambiguous_or_silent_audio(delays):
+def test_no_direction_for_ambiguous_or_silent_audio(delays, spatial):
     pcm = np.zeros((36 * doa.WINDOW, 6), dtype="<i2") if delays is None else recording(delays)
-    assert stream(doa.Estimator(PROFILE, DEVICE, 6), pcm) == [{"state": "no_event"}] * 36
+    estimator = doa.Estimator({**PROFILE, "spatial_whitening": spatial}, DEVICE, 6)
+    assert stream(estimator, pcm) == [{"state": "no_event"}] * 36
 
 
 @pytest.mark.parametrize("fault", ["dead", "copy", "clipped"])
@@ -80,7 +82,7 @@ def test_bad_microphone_after_valid_background(fault):
 @pytest.mark.parametrize("change", [
     {"device": "hw:Other,0"}, {"channels": 4}, {"sample_rate": 48000},
     {"mic_channels": [1, 2, 2]}, {"mic_channels": [1, 2, 7]}, {"mic_channels": [1, 2, 3, 4]},
-    {"mode": "unknown"}, {"templates": None},
+    {"mode": "unknown"}, {"templates": None}, {"spatial_whitening": "false"}, {"spatial_whitening": 1},
     {"templates": {name: xy for name, xy in TEMPLATES.items() if name != "left"}},
     *[{"templates": {**TEMPLATES, "left": xy}} for xy in (
         [2], [True, 2], [float("nan"), 2], [-13, 12], [0, 0], [2, .1],
@@ -91,8 +93,9 @@ def test_reject_invalid_or_indistinguishable_sector_calibration(change):
         doa.Estimator({**PROFILE, **change}, DEVICE, 6)
 
 
-def test_gap_clears_pending_vote_and_restarts_background():
-    estimator = doa.Estimator(PROFILE, DEVICE, 6)
+@pytest.mark.parametrize("spatial", [False, True])
+def test_gap_clears_pending_vote_and_restarts_background(spatial):
+    estimator = doa.Estimator({**PROFILE, "spatial_whitening": spatial}, DEVICE, 6)
     one_vote = recording(TEMPLATES["front"], active=6)
     assert stream(estimator, one_vote) == [{"state": "no_event"}] * 18
     after_gap = EPOCH + 20 * BLOCK_US
@@ -131,14 +134,16 @@ def test_detector_resets_on_malformed_input():
         assert all(detector.push(block) is None for block in left[-6:])
 
 
-def test_four_recordings_calibrate_and_classify_independent_audio(tmp_path):
+@pytest.mark.parametrize("spatial", [False, True])
+def test_four_recordings_calibrate_and_classify_independent_audio(tmp_path, spatial):
     paths = {}
     for sector, delays in TEMPLATES.items():
         paths[sector] = tmp_path / (sector + ".wav")
         with wave.open(str(paths[sector]), "wb") as wav:
             wav.setparams((6, 2, doa.RATE, 0, "NONE", ""))
             wav.writeframes(recording(delays).tobytes())
-    profile = calibrate(paths, DEVICE, [1, 2, 3], four_sectors=True)
+    profile = calibrate(paths, DEVICE, [1, 2, 3], four_sectors=True, spatial_whitening=spatial)
+    assert profile.get("spatial_whitening", False) is spatial
     assert profile["mode"] == "four_sectors"
     for sector, delays in TEMPLATES.items():
         np.testing.assert_allclose(profile["templates"][sector], delays, atol=.1)
@@ -153,4 +158,23 @@ def test_four_recordings_calibrate_and_classify_independent_audio(tmp_path):
             wav.setparams((6, 2, doa.RATE, 0, "NONE", ""))
             wav.writeframes(pcm.tobytes())
     with pytest.raises(ValueError, match="sector classifier"):
-        calibrate(paths, DEVICE, [1, 2, 3], four_sectors=True)
+        calibrate(paths, DEVICE, [1, 2, 3], four_sectors=True, spatial_whitening=spatial)
+
+
+@pytest.mark.parametrize("label", list(TEMPLATES))
+def test_spatial_whitening_accepts_shorter_delays_but_rejects_overhead(label):
+    estimator = doa.Estimator({**PROFILE, "spatial_whitening": True}, DEVICE, 6)
+    for factor in (0, .5, 1):
+        estimator.reset()
+        pcm = recording([int(delay * factor) for delay in TEMPLATES[label]])
+        fresh = [e["sector"] for e in stream(estimator, pcm) if e["state"] == "fresh"]
+        assert set(fresh) == ({label} if factor else set())
+
+
+def test_whitening_requires_sectors_and_rejects_reversed_common_noise():
+    with pytest.raises(ValueError, match="requires --four-sectors"):
+        calibrate({}, DEVICE, [1, 2, 3], spatial_whitening=True)
+    estimator = doa.Estimator({**PROFILE, "spatial_whitening": True}, DEVICE, 6)
+    pcm = recording([0, 0])
+    pcm[:, 1] *= -1
+    assert stream(estimator, pcm) == [{"state": "no_event"}] * 36

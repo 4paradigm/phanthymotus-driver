@@ -6,21 +6,22 @@ import threading
 import time
 from types import SimpleNamespace
 
+import pytest
 import test_s10_sound_direction as shared
-from test_s10_sound_sectors import EPOCH, PROFILE, recording
-
 from common.vendor_runtime import DriverBundle
 from deep_robotics.s10_pro import direction_card
 from deep_robotics.s10_pro import sound_direction as doa
+from test_s10_sound_sectors import EPOCH, PROFILE, recording
 
 audio = shared.audio  # Reuse the offline ROS message fixture.
 
 
-def test_pro_sector_card_shares_the_mic_capture_and_clock(audio, tmp_path, monkeypatch):
+@pytest.mark.parametrize("spatial", [False, True])
+def test_pro_sector_card_shares_the_mic_capture_and_clock(audio, tmp_path, monkeypatch, spatial):
     from deep_robotics.s10_pro import device
 
     path = tmp_path / "sectors.json"
-    path.write_text(json.dumps(PROFILE), encoding="utf-8")
+    path.write_text(json.dumps({**PROFILE, "spatial_whitening": spatial}), encoding="utf-8")
     cfg = {"model_variant": "pro",
            "audio": {"capture_device": PROFILE["device"], "capture_channels": 6, "capture_channel": 1},
            "sound_direction": {"calibration_path": str(path)}}

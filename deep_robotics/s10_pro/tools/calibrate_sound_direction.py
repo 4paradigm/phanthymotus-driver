@@ -81,7 +81,9 @@ def signatures(path, mapping):
     return channels, np.array(accepted)
 
 
-def calibrate(paths, device, mapping, *, four_sectors=False):
+def calibrate(paths, device, mapping, *, four_sectors=False, spatial_whitening=False):
+    if spatial_whitening and not four_sectors:
+        raise ValueError("Spatial whitening requires --four-sectors")
     if four_sectors and len(mapping) != 3:
         raise ValueError("Four-sector calibration requires three selected microphones")
     measurements = {}
@@ -95,6 +97,8 @@ def calibrate(paths, device, mapping, *, four_sectors=False):
     data = {"device": device, "channels": channels, "sample_rate": RATE, "mic_channels": mapping}
     if four_sectors:
         data.update(mode="four_sectors", templates={})
+        if spatial_whitening:
+            data["spatial_whitening"] = True
         for name, delays in measurements.items():
             center = np.median(delays, axis=0)
             # Check repeatability on all pairs, including the derived edge.
@@ -143,9 +147,12 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="New local JSON path")
     parser.add_argument("--four-sectors", action="store_true",
                         help="Fit four measured sector centers for three selected microphones")
+    parser.add_argument("--spatial-whitening", action="store_true",
+                        help="Use spatial background suppression during four-sector replay and capture")
     args = parser.parse_args()
     try:
-        result = calibrate(vars(args), args.device, args.mic_channels, four_sectors=args.four_sectors)
+        result = calibrate(vars(args), args.device, args.mic_channels, four_sectors=args.four_sectors,
+                           spatial_whitening=args.spatial_whitening)
         with args.output.open("x", encoding="utf-8") as out:
             print(json.dumps(result, indent=2, allow_nan=False), file=out)
     except (ValueError, EOFError, OSError, wave.Error) as exc:
