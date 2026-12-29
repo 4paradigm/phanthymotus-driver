@@ -331,6 +331,24 @@ def test_stop_needs_new_speed_and_pose_samples(clock):
     assert not servo.stationary(lambda: dict(sample(), position=[time.monotonic(), 0, None]))
 
 
+@pytest.mark.parametrize("metres, degrees, expected", [
+    (.005, .5, True), (.0051, 0., False), (0., .51, False),
+])
+def test_stationary_window_requires_both_pose_bounds_and_elapsed_time(clock, metres, degrees, expected):
+    # Alternating fresh samples exercise the boundary, not sensor calibration.
+    from itertools import cycle
+
+    offsets = cycle((0, 1))
+
+    def feedback():
+        step = next(offsets)
+        return dict(sample(), position=[step * metres, 0, None], rpy=[None, None, step * math.radians(degrees)])
+
+    start = time.monotonic()
+    assert servo.stationary(feedback) is expected
+    assert time.monotonic() - start >= 1.
+
+
 class Nav:
     Twist = Vector3 = SimpleNamespace
 
@@ -800,14 +818,17 @@ def close_third_speed_ctrl():
             assert info["stop_confirmed"] and info["released"] and info["zero_accepted"], info
             assert card.relative._servo_cancel is None
             if failure == "stream":
-                assert info["error"] == "command_expired"
+                assert info["state"] == "error" and info["error"] == "command_expired"
+                assert info["stop_basis"] == "released" and info["stop_confirmed"] is True
+                assert card.dispatch("resume", {"confirm_motion": True})["state"] == "error"
+                assert card.dispatch("stop", {})["stop_confirmed"] is True
             elif failure in ("feedback", "read_error"):
                 assert info["error"] == "stale_feedback"
             elif failure == "late_reply":
                 assert info["error"] == "TimeoutError" and info["state"] == "error"
                 assert log.read_text().splitlines().count("acquire") == 1
             else:
-                assert info["state"] == "paused"
+                assert info["state"] == "paused" and info["error"] is None
                 assert card.dispatch("resume", {})["state"] == "error"
                 next_session = threading.Event()
                 assert card.relative.reserve_servo(next_session) == (None if waking else [])
@@ -1292,6 +1313,42 @@ def test_recovery_requires_actual_refusal_and_no_writes():
     assert card.dispatch("recover", args)["state"] == "error" and card.relative.busy()
 
 
+@pytest.mark.parametrize("fault", [None, "command_expired", "stop_unconfirmed"])
+def test_driver_exit_reflects_servo_shutdown_after_cleanup(monkeypatch, fault):
+    import sys
+    from unittest.mock import MagicMock
+
+    from common import logsafe
+
+    monkeypatch.setattr(logsafe, "install", lambda: None)
+    from rokae.helios import main as driver
+
+    # Run the entry point with the real bundle and servo but no sockets, ROS or hardware.
+    ros = MagicMock()
+    for name in ("rclpy", "rclpy.context", "rclpy.executors"):
+        monkeypatch.setitem(sys.modules, name, ros)
+    for name in ("ThreadingHTTPServer", "start_registration", "CameraSources", "chassis_feedback",
+                 "HeliosOdometry", "HeliosEstop", "HeliosJoints", "HeliosBattery", "HeliosCamera",
+                 "VisionCapture", "create_depth_card", "HeliosImu", "HeliosJointMove", "HeliosWaist",
+                 "ArmTeach", "TrajectoryTeach", "HeliosMic", "HeliosSpeaker"):
+        monkeypatch.setattr(driver, name, MagicMock())
+    monkeypatch.setattr(driver, "signal", MagicMock())
+    monkeypatch.setenv("HELIOS_JOINT_MOVE_ENABLED", "0")
+    card = locked_servo() if fault == "stop_unconfirmed" else make(LIVE)
+    if fault == "command_expired":
+        card.state, card.fault, card.confirmed = "error", fault, True
+        card.dry, card.zeroed, card.released = False, True, True
+    monkeypatch.setattr(driver, "HeliosBaseServo", lambda *args: card)
+    stopped = []
+    driver.HeliosJointMove.return_value.stop.side_effect = lambda: stopped.append(
+        card.closing and card.cancel.is_set())
+    assert driver.main() == (1 if fault == "stop_unconfirmed" else 0)
+    assert stopped == [True] and card.relative.busy() == (fault == "stop_unconfirmed")
+    driver.create_depth_card.return_value.join.assert_called_once()
+    driver.ThreadingHTTPServer.return_value.server_close.assert_called_once()
+    ros.shutdown.assert_called_once()
+
+
 def test_driver_shutdown_reserves_arm_and_servo_time_and_rejects_new_work(monkeypatch):
     service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["rokae-helios"]
     card = locked_servo()
@@ -1300,8 +1357,11 @@ def test_driver_shutdown_reserves_arm_and_servo_time_and_rejects_new_work(monkey
     card.retry_id = "in_flight"
     with pytest.raises(RuntimeError, match="unconfirmed"):
         card.stop()
-    assert servo.RETRY_TIMEOUT_S + 2.5 + 5 <= waits[0]
-    assert waits[0] + 30 < int(service["stop_grace_period"].removesuffix("s"))
+    assert not card.shutdown_ok
+    assert servo.RETRY_TIMEOUT_S + 2.5 < waits[0] <= 30
+    override = yaml.safe_load((DRIVER / "deploy/compose.servo.yml").read_text())["services"]["rokae-helios"]
+    assert service["stop_grace_period"] == "30s"
+    assert waits[0] + 30 + 5 <= int(override["stop_grace_period"].removesuffix("s"))
     assert card.relative.busy()
     card.thread = card.retry_id = None
     monkeypatch.setattr(card, "_stop_only", lambda: pytest.fail("new worker during shutdown"))
@@ -1333,6 +1393,7 @@ def test_shutdown_drains_inflight_retry_and_preserves_operator_result(monkeypatc
 
     monkeypatch.setattr(card.thread, "join", drain)
     card.stop()
+    assert card.shutdown_ok
     assert events == ["release"] and card.dispatch("info", {})["retry_id"] == reply["retry_id"]
     assert card.confirmed and card.released and card.zeroed and not card.relative.busy()
     assert not card.thread.is_alive()
@@ -1494,7 +1555,11 @@ def test_ros_teardown_never_waits_for_callback_under_session_lock(startup_failur
 def test_service_opt_in_requires_independent_session_confirmation(monkeypatch):
     service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["rokae-helios"]
     config = yaml.safe_load((DRIVER / "config.yaml").read_text())
-    for key, value in (("MOTION_ENABLED", "1"), ("MAX_LINEAR_M_S", ".04"), ("MAX_ANGULAR_RAD_S", ".12"),
+    assert "HELIOS_SERVO_MOTION_ENABLED=0" in service["environment"]
+    override = yaml.safe_load((DRIVER / "deploy/compose.servo.yml").read_text())["services"]["rokae-helios"]
+    assert override["environment"]["HELIOS_SERVO_MOTION_ENABLED"] == "${HELIOS_SERVO_MOTION_ENABLED:-0}"
+    monkeypatch.setenv("HELIOS_SERVO_MOTION_ENABLED", "1")
+    for key, value in (("MAX_LINEAR_M_S", ".04"), ("MAX_ANGULAR_RAD_S", ".12"),
                        ("MAX_OBS_AGE_MS", "420"), ("CALL_TIMEOUT_MS", "80")):
         name = "HELIOS_SERVO_" + key
         assert name + "=${" + name + ":-}" in service["environment"]

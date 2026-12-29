@@ -1,0 +1,9 @@
+# Optional overlay for a supervised Navi deployment. Still disarmed by default.
+# Core's 5 s driver stop and forced replacement bypass this grace period.
+# Stop actions and verify release first. See README before enabling motion.
+services:
+  rokae-helios:
+    # Arm 30 s + servo retry 30 s + 5 s scheduling margin.
+    stop_grace_period: 65s
+    environment:
+      HELIOS_SERVO_MOTION_ENABLED: "${HELIOS_SERVO_MOTION_ENABLED:-0}"

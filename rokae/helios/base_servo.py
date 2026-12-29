@@ -61,7 +61,7 @@ def deployment(config):
         if value:
             profile[key] = parse(value)
     enabled = profile.get("servo_motion_enabled") is True
-    if enabled and not limits.keys() <= profile.keys():
+    if enabled and not all(key in profile for key in limits):
         raise ValueError("real motion requires speed and timing limits")
     timeout_ms = profile.get("servo_call_timeout_ms")
     if timeout_ms is not None and (type(timeout_ms) is not int or not 0 < timeout_ms <= PERIOD_MS):
@@ -163,6 +163,7 @@ class HeliosBaseServo:
         self.cancel = threading.Event()
         self.resting = None
         self.closing = False
+        self.shutdown_ok = False
         self.want_idle = True
         self.state, self.topic, self.dry = "idle", TOPIC, True
         self.writes = 0
@@ -186,7 +187,7 @@ class HeliosBaseServo:
         # directly. Never ask a model to attest to site conditions.
         actions = {
             "pause": ([], "请求暂停，stopping 期间须查询 info 核对停车与交权，保留故障"),
-            "info": ([], "只读状态 idle/loading/ready/stopping/paused/error、帧统计及停车与交权证据"),
+            "info": ([], "只读会话状态与帧统计。error 表示会话故障，另查 stop_confirmed、zero_accepted 和 released 判断停车与交权"),
         }
         schema = action_schema(actions, {
             "input_topic": {"type": "string", "description": f"绝对 ROS 速度话题，缺省 {TOPIC}"},
@@ -208,18 +209,27 @@ class HeliosBaseServo:
         # Bundle bootstrap must never arm, subscribe or open a vendor client.
         pass
 
-    def stop(self):
-        # Process teardown only. Serialize with admission, then let the worker
-        # publish its stop evidence without holding the lock.
+    def begin_shutdown(self):
+        # Block admission and signal the worker before the bundle drains the arm.
         with self.lock:
             self.closing = True
-            self.dispatch("stop", {})
+            self.want_idle = True
+            self.cancel.set()
+
+    def stop(self):
+        self.begin_shutdown()
+        with self.lock:
             thread = self.thread
-            timeout = RETRY_TIMEOUT_S + 15 if self.retry_id else ADMIT_WAIT_S + CLEANUP_WAIT_S + 4
+            # Budget 25 s for stop_only, 2.5 s for feedback and the remaining
+            # 2.5 s for launch and cleanup. A timeout never counts as success.
+            timeout = RETRY_TIMEOUT_S + 5 if self.retry_id else ADMIT_WAIT_S + CLEANUP_WAIT_S + 4
         if thread:
             thread.join(timeout=timeout)
         if (thread and thread.is_alive()) or self.confirmed is False:
             raise RuntimeError("base_servo stop unconfirmed; verify physical stop and control ownership on site")
+        # DriverBundle logs stop exceptions and continues cleaning up other plugins.
+        # Only a completed stop may report success to this driver's entry point.
+        self.shutdown_ok = True
 
     def _info(self):
         stopping = self.cancel.is_set() and self.state in ("loading", "ready")
@@ -596,8 +606,8 @@ class HeliosBaseServo:
                 finally:
                     parent.close()  # Never supply another command while draining the report pipe.
                     try:
-                        # Even if the packet exchange failed, keep the independent
-                        # report pipe open for the original client's release.
+                        # Keep the report pipe open for release after a possible
+                        # acquire. The short wait only applies before admission.
                         code = proc.wait(timeout=CLEANUP_WAIT_S if self.confirmed is False else 0.5)
                     except subprocess.TimeoutExpired:
                         proc.kill()
@@ -654,6 +664,7 @@ class HeliosBaseServo:
                          str(self.call_timeout_ms), str(result_fd)])
             fds = (child.fileno(), result_fd)
         return subprocess.Popen(args, pass_fds=fds, env={
+            # stop_only must not inherit wake notices from a previous motion.
             **os.environ, RESTING_ENV: json.dumps(self.resting if child is not None else None),
             "PYTHONPATH": os.pathsep.join(("/opt/vmr-sdk/lib", str(DRIVER_ROOT))),
             "LD_LIBRARY_PATH": "/opt/vmr-sdk/lib"})

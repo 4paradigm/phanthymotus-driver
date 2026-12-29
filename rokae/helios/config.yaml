@@ -43,6 +43,8 @@ imu_cameras:
   chest: {uid: gmsl2-2, frame_id: helios_gemini_chest_imu_frame}
 # Navi dry-run profile. Real operation needs verified site limits, exclusive
 # VMR access, device-side timeout protection and per-session confirmation.
+# Standard Compose forces this off. See deploy/compose.servo.yml for the
+# opt-in and the corresponding shutdown budget.
 servo_motion_enabled: false
 # To arm, also set measured servo_max_linear_m_s, servo_max_angular_rad_s,
 # servo_max_obs_age_ms (integer, 101..500) and servo_call_timeout_ms (integer, 1..100).

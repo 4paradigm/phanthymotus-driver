@@ -10,25 +10,32 @@ import threading
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
-from common.vendor_runtime import DriverBundle, load_config, make_handler, resolve_namespace, start_registration
+from common.vendor_runtime import (
+    DriverBundle,
+    load_config,
+    make_handler,
+    resolve_namespace,
+    start_registration,
+)
+
 from .arm_teach import ArmTeach
-from .trajectory_teach import TrajectoryTeach
-from .device import HeliosJoints
+from .audio import HeliosMic, HeliosSpeaker
+from .base_servo import HeliosBaseServo
 from .battery import HeliosBattery
 from .camera import HeliosCamera
 from .camera_capture import CameraSources
-from .vision_capture import VisionCapture
+from .chassis_move import HeliosChassisMove
 from .depth import create_depth_card
+from .device import HeliosJoints
 from .estop import HeliosEstop
 from .imu import HeliosImu
-from .odometry import HeliosOdometry, chassis_feedback
-from .joint_move import HeliosJointMove, TOOL_NAME
 from .joint_controller import InexJointController
+from .joint_move import TOOL_NAME, HeliosJointMove
+from .odometry import HeliosOdometry, chassis_feedback
 from .relative_move import HeliosRelativeMove
-from .chassis_move import HeliosChassisMove
-from .base_servo import HeliosBaseServo
+from .trajectory_teach import TrajectoryTeach
+from .vision_capture import VisionCapture
 from .waist import HeliosWaist
-from .audio import HeliosMic, HeliosSpeaker
 
 
 def main():
@@ -53,6 +60,7 @@ def main():
     HeliosRelativeMove.share_base(relative_move, base_drive)  # one card drives the base at a time
     odometry = HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"])
     estop = HeliosEstop(config, namespace, ros2)
+    base_servo = HeliosBaseServo(config, namespace, ros2, relative_move, odometry)
     plugins = [HeliosJoints(config, namespace, ros2, on_state_url_change=estop.configure_state_url),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2, cameras=cameras),
@@ -63,7 +71,7 @@ def main():
                odometry,
                relative_move,
                base_drive,
-               HeliosBaseServo(config, namespace, ros2, relative_move, odometry),
+               base_servo,
                HeliosJointMove(config, controller=arm_control),
                # Shares arm_control's controller: one iNex lease holder per process.
                HeliosWaist(config, controller=arm_control),
@@ -100,12 +108,14 @@ def main():
               f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:
+        base_servo.begin_shutdown()
         bundle.stop_all()
         depth_card.join()
         executor.shutdown()
         server.server_close()
         rclpy.shutdown(context=context)
+    return 0 if base_servo.shutdown_ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
