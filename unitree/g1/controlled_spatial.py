@@ -1243,16 +1243,23 @@ class ControlledSpatialIsolatedProxy:
         return self._nav_blocked.is_set()
 
     def dispatch(self, action: str, args: dict) -> dict | None:
+        pausing = action == "pause_nav"
         if not self._proc or not self._proc.is_alive():
-            return {"error": self._startup_error or "controlled_spatial subprocess is not running"}
+            error = self._startup_error or "controlled_spatial subprocess is not running"
+            if pausing:
+                self._nav_blocked.set()
+                return self._unconfirmed({"error": error})
+            return {"error": error}
         import queue as _q
         with self._ipc_lock:
             motion = action in ("navigate_to_pose", "navigate_to_tag", "resume_nav")
-            if motion and self.navigation_blocked:
+            # A pause waiting behind the in-flight request must not
+            # acknowledge an unknown target or clear its stop requirement.
+            if (motion or pausing) and self.navigation_blocked:
                 return self._unconfirmed()
             self._request_id += 1
             request_id = self._request_id
-            if motion:
+            if motion or pausing:
                 # The child may have sent a command even if its reply never arrives.
                 self._nav_blocked.set()
             try:
@@ -1267,15 +1274,26 @@ class ControlledSpatialIsolatedProxy:
                             and result["id"] == request_id):
                         break
             except (_q.Empty, EOFError, OSError, ValueError) as exc:
-                if motion:
-                    return self._unconfirmed()
-                return {"error": f"controlled_spatial {action}: no IPC confirmation ({type(exc).__name__})"}
+                error = {"error": f"controlled_spatial {action}: no IPC confirmation ({type(exc).__name__})"}
+                if motion or pausing:
+                    return self._unconfirmed(error)
+                return error
 
             reply = result.get("result")
             if isinstance(reply, dict) and reply.get("status") == "nav_unconfirmed":
                 self._nav_blocked.set()
                 return self._unconfirmed(reply)
-            if motion:
+            if pausing:
+                # A missing or contradictory pause acknowledgement cannot
+                # establish whether the previously accepted goal is moving.
+                if not isinstance(reply, dict):
+                    return self._unconfirmed()
+                if (reply.get("status") != "paused" or "error" in reply
+                        or reply.get("dispatched") is False
+                        or ("ret" in reply and (type(reply["ret"]) is not int or reply["ret"] != 0))):
+                    return self._unconfirmed(reply)
+                self._nav_blocked.clear()
+            elif motion:
                 if not isinstance(reply, dict):
                     return self._unconfirmed()
                 # A resume refusal is safe only when the child explicitly

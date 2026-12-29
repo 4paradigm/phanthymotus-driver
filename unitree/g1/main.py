@@ -90,6 +90,7 @@ class G1DeviceBundle:
         from threading import Lock
         self._navigation_handoff = Lock()
         self._navigation_pending = False
+        self._navigation_pausing = False
         self._base_dispatches = 0
         plugins_cfg = cfg.get("plugins", {})
         loco_cfg = plugins_cfg.get("loco", {})
@@ -482,18 +483,30 @@ class G1DeviceBundle:
                             return {"error": error}
                     navigating = (tool_name in ("controlled_spatial", "spatial")
                                   and action in ("navigate_to_tag", "navigate_to_pose", "resume_nav"))
-                    acquired = False
+                    acquired = queued_pause = False
                     try:
                         if handoff is not None:
                             # Exclude navigation against peers in either order.
                             # Peer-to-peer admission remains with the owning cards.
                             with handoff:
-                                if self._navigation_pending or (navigating and self._base_dispatches):
-                                    return {"error": "底盘正在交接，请先核对当前请求的结果"}
-                                self._navigation_pending = navigating
+                                # The isolated proxy sets its latch under its IPC lock.
+                                # Only then can a pause join the same serialized path
+                                # without overtaking an unsent navigation request.
+                                queued_pause = (self._navigation_pending and self._base_dispatches == 1
+                                                and not getattr(self, "_navigation_pausing", False)
+                                                and tool_name == "controlled_spatial" and p is isolated
+                                                and action == "pause_nav" and isolated.navigation_blocked is True)
+                                if self._navigation_pending and not queued_pause:
+                                    return {"error": "底盘正在交接，请先核对导航或暂停请求的回执"}
+                                if navigating and self._base_dispatches:
+                                    return {"error": "底盘正在交接，请先核对当前底盘请求的回执"}
+                                if navigating:
+                                    self._navigation_pending = True
+                                if queued_pause:
+                                    self._navigation_pausing = True
                                 self._base_dispatches += 1
                                 acquired = True
-                        if (base_request and not safe and isolated is not None
+                        if (base_request and not safe and not queued_pause and isolated is not None
                                 and isolated.navigation_blocked is True):
                             return {"status": "nav_unconfirmed", "base_available": False,
                                     "error": "导航未确认，请先用 controlled_spatial.stop_nav 确认停止"}
@@ -510,7 +523,10 @@ class G1DeviceBundle:
                         if acquired:
                             with handoff:
                                 self._base_dispatches -= 1
-                                if navigating:
+                                if queued_pause:
+                                    self._navigation_pausing = False
+                                # Keep peers out until both replies have arrived.
+                                if not self._base_dispatches:
                                     self._navigation_pending = False
                         if guarded:
                             waist_card.leave_peer(tool_name)

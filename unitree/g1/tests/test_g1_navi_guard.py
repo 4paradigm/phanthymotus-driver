@@ -1569,6 +1569,8 @@ def test_navigation_handoff_quiesces_running_stream_before_ipc(monkeypatch, acti
                 # has not yet been enqueued. Re-enter before the proxy flag.
                 assert not proxy.navigation_blocked
                 assert "error" in bundle.dispatch("loco_servo", {"action": "resume"})
+                assert "error" in bundle.dispatch("controlled_spatial", {"action": "pause_nav"})
+                proxy._command_queue.put.assert_not_called()
             return plugin.dispatch(verb, args)
         bundle._point_card = SimpleNamespace(dispatch_base=enter_point)
     proxy._result_queue.get.side_effect = wait_for_reply
@@ -1628,3 +1630,83 @@ def test_navigation_handoff_cannot_overtake_peer_or_suppress_peer_diagnostics(mo
     proxy._result_queue.get.return_value = {"id": 1, "result": {"status": "navigating", "action_id": "ok"}}
     reply = bundle.dispatch("controlled_spatial", {"action": "navigate_to_pose"})
     assert reply["action_id"] == "ok" and bundle._base_dispatches == 0
+
+
+@pytest.mark.parametrize("motion", ["navigate_to_pose", "navigate_to_tag", "resume_nav"])
+@pytest.mark.parametrize("outcome", ["ok", "lost_motion", "lost_pause", "bad_pause", "pause_error", "conflict"])
+def test_inflight_isolated_pause_preserves_command_order(monkeypatch, motion, outcome):
+    lost = outcome == "lost_motion"
+    import queue
+    monkeypatch.syspath_prepend(str(BASE))
+    from controlled_spatial import ControlledSpatialIsolatedProxy
+    bundle, proxy, peer = _isolated_bundle(ControlledSpatialIsolatedProxy)
+    entered, finish = threading.Event(), threading.Event()
+    pausing, paused = threading.Event(), threading.Event()
+    pause_sent = threading.Event()
+    results = {}
+    request = proxy._command_queue.put
+    def recv(timeout):
+        cmd = request.call_args.args[0]
+        if cmd["action"] == motion:
+            entered.set()
+            assert finish.wait(3)
+            if lost:
+                raise queue.Empty
+            status = "resumed" if motion == "resume_nav" else "navigating"
+            value = {"status": status, "action_id": "A"}
+        elif cmd["action"] == "stop_nav":
+            value = {"status": "stopped"}
+        else:
+            assert cmd["action"] == "pause_nav"
+            pause_sent.set()
+            assert paused.wait(3)
+            if outcome == "lost_pause":
+                raise queue.Empty
+            value = {"bad_pause": None, "pause_error": {"error": "PauseNav failed"},
+                     "conflict": {"status": "paused", "error": "3104"}}.get(outcome, {"status": "paused"})
+        return {"id": cmd["id"], "result": value}
+    proxy._result_queue.get.side_effect = recv
+    dispatch = proxy.dispatch
+    def observed(action, args):
+        if action == "pause_nav":
+            pausing.set()
+        return dispatch(action, args)
+    proxy.dispatch = observed
+    def invoke(action):
+        results[action] = bundle.dispatch("controlled_spatial", {"action": action})
+    running = threading.Thread(target=invoke, args=(motion,))
+    interrupt = threading.Thread(target=invoke, args=("pause_nav",))
+    running.start()
+    try:
+        assert entered.wait(3)
+        interrupt.start()
+        assert pausing.wait(1) and request.call_count == 1
+        assert "error" in bundle.dispatch("waist", {"action": "turn"})
+        finish.set()
+        running.join(3)
+        assert not running.is_alive()
+        if not lost:
+            assert pause_sent.wait(3)
+            assert "error" in bundle.dispatch("controlled_spatial", {"action": "pause_nav"})
+            assert "error" in bundle.dispatch("loco", {"action": "move"})
+            assert "error" in bundle.dispatch("controlled_spatial", {"action": "resume_nav"})
+        peer.dispatch.assert_not_called()
+    finally:
+        finish.set()
+        paused.set()
+        running.join(3)
+        if interrupt.ident is not None:
+            interrupt.join(3)
+    assert not interrupt.is_alive()
+    uncertain = outcome != "ok"
+    assert results["pause_nav"]["status"] == ("nav_unconfirmed" if uncertain else "paused")
+    assert [c.args[0]["action"] for c in request.call_args_list] == ([motion] if lost else [motion, "pause_nav"])
+    assert proxy.navigation_blocked is uncertain
+    assert not bundle._navigation_pending and bundle._base_dispatches == 0
+    if uncertain:
+        assert bundle.dispatch("loco", {"action": "move"})["status"] == "nav_unconfirmed"
+        peer.dispatch.assert_not_called()
+        invoke("stop_nav")
+        assert results["stop_nav"]["status"] == "stopped"
+        assert not proxy.navigation_blocked
+        assert bundle.dispatch("loco", {"action": "move"}) == {"state": "ok"}
