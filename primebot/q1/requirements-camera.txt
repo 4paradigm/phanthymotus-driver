@@ -1,0 +1,4 @@
+# Linux aarch64 and x86_64 wheels. NumPy comes from the existing ROS image dependencies.
+opencv-python-headless==4.10.0.84 \
+    --hash=sha256:46071015ff9ab40fccd8a163da0ee14ce9846349f06c6c8c0f2870856ffa45db \
+    --hash=sha256:377d08a7e48a1405b5e84afcbe4798464ce7ee17081c1c23619c8b398ff18295

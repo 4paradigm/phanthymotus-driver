@@ -584,7 +584,11 @@ The driver strips this marker before publishing the JPEG. No RGB topic or Core c
 - `info()` reports `capture_stamp_ns`, `capture_sequence`, `stamp_source`, `clock_id` and
   `timestamp_semantics` for the latest available image. The event is either
   `start_of_exposure` (S) or `end_of_frame` (E), as reported by V4L2. The sequence may skip
-  or wrap. `header_stamp_ns` and `header_clock_id` describe the published stamp.
+  or wrap. `header_stamp_ms` is the mapped time in integer milliseconds for display.
+  Compare the original ROS headers at nanosecond precision for frame matching.
+  `header_clock_id` describes that clock. `handshake_ms` measures the TCP setup
+  interval on the host. The 50 ms cutoff is a rejection threshold, not a hardware
+  accuracy claim. Record this interval and drift on the wired link during commissioning.
   `frame_age_ms` measures local receive age only.
 - Legacy JPEGs and invalid, missing, repeated or regressing timestamps give a zero ROS
   stamp, `stamp_source=unknown` and `timestamp_error=rgb_depth_frame_unverified`.
@@ -599,6 +603,9 @@ The driver strips this marker before publishing the JPEG. No RGB topic or Core c
 ### Lens correction
 
 The default `camera_rgb.rectify: false` keeps the original ISP JPEG and measured K/D.
+The card declares the configured ISP size and matching optics even before capture
+starts. Keep the relay and driver width settings identical. When a calibrated stream
+delivers a different size, those frames are withheld until the expected size returns.
 Enable correction explicitly after checking image quality, throughput and latency on the target.
 With `camera_rgb.rectify: true`, a valid calibration matching the incoming JPEG
 size and nonzero distortion enable correction. The driver caches an OpenCV map for the stream,
@@ -607,11 +614,14 @@ It re-encodes the result at JPEG quality 95 with unchanged dimensions, capture s
 frame. Check `info.rectified` on a live frame. When true, use the published K
 (`source=derived-from-K`) and zero D directly. Do not undistort the image again.
 
+Unlike a camera already decoded by FFmpeg, this stream arrives as final-size JPEGs
+paired with individual V4L2 timestamps. OpenCV performs synchronous bilinear remapping
+on that same frame without an extra asynchronous decoder or nearest-neighbour resampling
+at the final resolution. Only the opt-in path loads OpenCV. The headless Linux wheel
+adds about 76 MB of unpacked files on ARM64 and reuses the installed NumPy.
 Reload the driver configuration after changing the option.
 Missing or invalid calibration still permits an uncalibrated preview.
-If resolution changes during correction, the driver stops publishing incompatible frames
-until the calibrated size returns or the card is restarted. Refresh consumers that cache
-camera information after any change of geometry.
+Refresh consumers that cache camera information after any change of geometry.
 
 ### Calibrate the head RGB output
 
@@ -655,7 +665,7 @@ different geometry. Keep each robot's calibration local and repeat after any opt
 The fitted K and five distortion coefficients describe the uncorrected ISP JPEG after
 resize. In raw mode the card declares `source=measured`, `distortion_model=pinhole` and
 `vendor.ros_distortion_model=plumb_bob` with the optical `vendor.frame_id`. Missing or invalid
-files, absent frames and resolution mismatches leave K/D null and report
+files and resolution mismatches leave K/D null and report
 `intrinsics_error=camera_intrinsics_missing`. The driver cannot detect a different lens or a
 same-size crop. Remove the file and restart the card to revert. Checkerboard calibration describes
 the lens. It neither changes the V4L2 capture stamp nor calibrates the monocular model's distance scale.

@@ -9,9 +9,13 @@ ISP_WIDTH = 960
 ISP_HEIGHT = 696
 
 
-def isp_command(device, fps, quality, max_width):
+def isp_size(max_width):
     width = min(max_width, ISP_WIDTH)
-    height = ISP_HEIGHT * width // (2 * ISP_WIDTH) * 2
+    return width, ISP_HEIGHT * width // (2 * ISP_WIDTH) * 2
+
+
+def isp_command(device, fps, quality, max_width):
+    width, height = isp_size(max_width)
     return ["/usr/local/bin/q1-isp", device, str(fps), str(quality), str(width), str(height)]
 
 

@@ -12,7 +12,7 @@ from threading import Event, Lock, Thread
 from common.camera_info import build as camera_info
 from common.vendor_runtime import action_schema, tool
 from primebot.q1.camera_calibration import DEFAULT_FILE, FRAME_ID, Rectifier, load_calibration, optics
-from primebot.q1.camera_isp import check_isp_device, isp_command, isp_settings, isp_tcp_address, stop_capture
+from primebot.q1.camera_isp import check_isp_device, isp_command, isp_settings, isp_size, isp_tcp_address, stop_capture
 
 
 JPEG = "image/jpeg"
@@ -23,7 +23,7 @@ STOP_TIMEOUT = 4
 STAMP_TAG = re.compile(rb"\xff\xef\x00\x23Q1TS1:([0-9a-f]{16}):([0-9a-f]{8}):([SE])")
 ISP_CLOCK = "primebot/q1/isp/CLOCK_MONOTONIC"
 CLOCK_SAMPLE = re.compile(rb"Q1CLK1:([0-9a-f]{16})\n")
-MAX_HANDSHAKE_NS = 50_000_000
+MAX_HANDSHAKE_NS = 50_000_000  # Admission limit, not a measured bound on long-term drift.
 DEVICE_REQUIRED = "Set Q1_CAMERA_ISP_DEVICE for local capture or Q1_CAMERA_ISP_TCP for the onboard relay."
 
 
@@ -129,13 +129,14 @@ class JpegPipe:
             self._fill(deadline)
         sample = CLOCK_SAMPLE.match(self.buffer)
         if not sample:
-            return None, 0  # Old relay. Leave its first JPEG intact for preview.
+            return None, 0, None  # Old relay. Leave its first JPEG intact for preview.
         board_ns = int(sample[1], 16)
         del self.buffer[:sample.end()]
-        if not board_ns or time.monotonic_ns() - connected_ns > MAX_HANDSHAKE_NS:
-            return None, 0
+        span = time.monotonic_ns() - connected_ns
+        if not board_ns or span > MAX_HANDSHAKE_NS:
+            return None, 0, span
         # The earliest possible sample time never hides TCP/encoding delay.
-        return connected_ns - board_ns, board_ns
+        return connected_ns - board_ns, board_ns, span
 
     def next_frame(self, timeout):
         deadline = time.monotonic() + timeout
@@ -180,11 +181,12 @@ class CameraRgbCard:
         )
         self.autostart = config.get("autostart", True)
         self.calibration_path = config.get("calibration_file", DEFAULT_FILE)
-        self.calibration = (None, "awaiting_frame")
+        self.output_size = isp_size(self.max_width)
         self.rectify = config.get("rectify", False)
         if type(self.rectify) is not bool:
             raise ValueError("camera_rgb.rectify 必须为 true 或 false")
-        self.rectifier = None
+        self.calibration = None
+        self._load_optics()
         if self.isp_device and not re.fullmatch(r"/dev/(?:q1-camera|video[0-9]+)", self.isp_device):
             raise ValueError("Q1_CAMERA_ISP_DEVICE 必须指定 /dev/q1-camera 或 /dev/videoN")
         if type(self.autostart) is not bool:
@@ -206,12 +208,29 @@ class CameraRgbCard:
         self.frame_count = 0
         self.clock_offset_ns = None if self.isp_tcp else 0
         self.header_ns = None
+        self.handshake_ns = None
         self.last_header_ns = 0
         self.last_capture_ns = 0
         self.capture_ns = self.capture_sequence = self.capture_event = None
         self.last_frame = None
         self.dimensions = (None, None)
         self.error = None
+
+    def _load_optics(self):
+        # Consumers may cache this declaration before the capture worker runs.
+        doc, status = load_calibration(self.calibration_path)
+        if doc and self.output_size != (doc["image_width"], doc["image_height"]):
+            doc, status = None, "resolution_mismatch"
+        self.size_mismatch = False
+        if self.calibration == (doc, status):
+            return
+        self.rectifier = None
+        if doc and self.rectify and any(doc["distortion_coefficients"]["data"]):
+            try:
+                self.rectifier = Rectifier(doc)
+            except (RuntimeError, ValueError):
+                doc, status = None, "rectification_failed"
+        self.calibration = doc, status
 
     def get_tool(self):
         return tool(
@@ -247,8 +266,7 @@ class CameraRgbCard:
             self._clear_frame()
             self.last_capture_ns = 0
             self.last_header_ns = 0
-            self.calibration = load_calibration(self.calibration_path)
-            self.rectifier = None
+            self._load_optics()
             self.stopping.clear()
             self.thread = Thread(target=self._stream, name="q1-camera-rgb", daemon=True)
             self.thread.start()
@@ -260,11 +278,12 @@ class CameraRgbCard:
             if self.thread.is_alive():
                 raise RuntimeError("相机线程仍在停止")
             self.thread = None
-        self.rectifier = None
         self._clear_frame()
 
-    def _clear_frame(self, error=None):
+    def _clear_frame(self, error=None, *, size_mismatch=False):
         with self.data_lock:
+            if size_mismatch:
+                self.size_mismatch = True
             self.header_ns = None
             self.capture_ns = self.capture_sequence = self.capture_event = None
             self.last_frame = None
@@ -290,15 +309,12 @@ class CameraRgbCard:
         msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(header_ns, 1_000_000_000)
         msg.header.frame_id = FRAME_ID
         dimensions = jpeg_size(frame)
-        doc, _ = self.calibration
-        if self.rectify and doc and any(doc["distortion_coefficients"]["data"]):
-            if dimensions == (doc["image_width"], doc["image_height"]):
-                if self.rectifier is None:
-                    self.rectifier = Rectifier(doc)
-                frame = self.rectifier.apply(frame)
-            elif self.rectifier is not None:
-                # Never switch back to raw pixels under cached rectified intrinsics.
-                raise ValueError("Q1 RGB resolution changed during rectification")
+        if self.calibration[0] and dimensions != self.output_size:
+            # A consumer may already be using K. Never send incompatible pixels.
+            self._clear_frame("Q1 RGB resolution mismatch", size_mismatch=True)
+            return
+        if self.rectifier:
+            frame = self.rectifier.apply(frame)
         msg.format = "jpeg"
         # Use the typed array required by ROS 2's uint8 message field.
         msg.data = array("B", frame)
@@ -306,6 +322,7 @@ class CameraRgbCard:
             return
         self.publisher.publish(msg)
         with self.data_lock:
+            self.size_mismatch = False
             if stamp:
                 self.last_capture_ns = stamp
             if header_ns:
@@ -320,7 +337,7 @@ class CameraRgbCard:
     def _read_frames(self, fd, stderr_fd=None, *, connected_ns=None):
         pipe = JpegPipe(fd, self.stopping, stderr_fd)
         if connected_ns is not None:
-            self.clock_offset_ns, self.last_capture_ns = pipe.relay_clock(connected_ns)
+            self.clock_offset_ns, self.last_capture_ns, self.handshake_ns = pipe.relay_clock(connected_ns)
         timeout = FIRST_FRAME_TIMEOUT
         while not self.stopping.is_set():
             self._publish_frame(pipe.next_frame(timeout))
@@ -358,18 +375,20 @@ class CameraRgbCard:
             if self.thread is not None:
                 state = "running" if available else "reconnecting" if self.error or age is not None else "starting"
             width, height = self.dimensions if available else (None, None)
-            fields, calibration_status = optics(self.calibration, (width, height), self.rectifier)
+            size = (width, height) if available else self.output_size
+            calibration = (None, "resolution_mismatch") if self.size_mismatch else self.calibration
+            fields, calibration_status = optics(calibration, size, self.rectifier)
             rectified = self.rectifier is not None and calibration_status == "valid"
-            pipeline = ["v4l2", "rate_limit", "scale", "jpeg"]
+            pipeline = ["v4l2", "primebot/q1/rate_limit", "videoscale", "videoconvert", "jpegenc"]
             if rectified:
-                pipeline.extend(["undistort", "jpeg"])
+                pipeline.extend(["jpegdec", "primebot/q1/undistort", "jpegenc"])
             stamp = self.capture_ns if available else None
             header_ns = self.header_ns if available else None
             timing = {"stamp_source": "v4l2" if stamp else "unknown",
                       "clock_id": ISP_CLOCK if stamp else None,
                       "header_clock_id": "CLOCK_REALTIME" if header_ns else None,
                       "timestamp_semantics": self.capture_event if stamp else None}
-            fields["vendor"].update(timing)
+            fields["vendor"].update(header_clock_id="CLOCK_REALTIME", zero_stamp="unverified")
             return {
                 "state": state, "available": available, "autostart": self.autostart,
                 "frame_count": self.frame_count, "width": width, "height": height,
@@ -377,7 +396,8 @@ class CameraRgbCard:
                 "frame_age_ms": round(age * 1000) if age is not None else None,
                 "frame_id": FRAME_ID, **timing,
                 "capture_stamp_ns": stamp,
-                "header_stamp_ns": header_ns,
+                "header_stamp_ms": header_ns // 1_000_000 if header_ns else None,
+                "handshake_ms": self.handshake_ns / 1e6 if available and self.handshake_ns is not None else None,
                 "capture_sequence": self.capture_sequence if stamp else None,
                 "timestamp_error": None if header_ns else "rgb_depth_frame_unverified",
                 "calibration_status": calibration_status, "rectified": rectified,
@@ -385,7 +405,7 @@ class CameraRgbCard:
                 "error": self.error if self.has_source else DEVICE_REQUIRED,
                 "topic_out": self.outputs,
                 "camera_info": [camera_info(topic=self.topic, id="primebot/q1/camera_rgb-isp", format=JPEG,
-                                            width=width, height=height, **fields,
+                                            width=size[0], height=size[1], **fields,
                                             pipeline=pipeline)],
             }
 

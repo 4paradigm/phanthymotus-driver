@@ -125,13 +125,20 @@ def optics(calibration, dimensions, rectifier=None):
     unknown = {"source": "unknown", "vendor": vendor}
     if doc is None:
         return unknown, status
-    if dimensions == (None, None):
-        return unknown, "awaiting_frame"
     if dimensions != (doc["image_width"], doc["image_height"]):
         return unknown, "resolution_mismatch"
     check = doc["checkerboard"]
     vendor.update(ros_distortion_model=doc["distortion_model"],
                   calibration_method="checkerboard", worst_test_rms_px=check["worst_test_rms_px"])
+    vendor["undistortion"] = {
+        "state": "rectified" if rectifier else "raw",
+        "calibration_source": "checkerboard",
+        "method": "opencv_remap_linear" if rectifier else None,
+        "input_calibration": {"K": doc["camera_matrix"]["data"].copy(),
+                              "D": doc["distortion_coefficients"]["data"].copy(),
+                              "distortion_model": doc["distortion_model"],
+                              "source_resolution": list(dimensions)},
+    }
     return dict(K=rectifier.K.copy() if rectifier else doc["camera_matrix"]["data"],
                 D=[0.0] * 5 if rectifier else doc["distortion_coefficients"]["data"],
                 distortion_model="pinhole", source="derived-from-K" if rectifier else "measured",

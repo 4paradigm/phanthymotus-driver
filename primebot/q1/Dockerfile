@@ -3,11 +3,12 @@ FROM ${ROS_BASE_IMAGE} AS isp-build
 ARG DEBIAN_FRONTEND=noninteractive
 # Avoid upgrading the base toolchain and mixing libc versions under ARM64 QEMU.
 RUN apt-get update && apt-get install -y --no-install-recommends --no-upgrade \
-    gcc libc6-dev pkg-config libgstreamer-plugins-base1.0-dev python3-pip
+    gcc libc6-dev pkg-config libgstreamer-plugins-base1.0-dev python3-pip && rm -rf /var/lib/apt/lists/*
 # Use the runtime's ROS-compatible NumPy. Keep pip and GUI packages out of the driver.
 ARG PYPI_MIRROR=https://pypi.org/simple/
+COPY requirements-camera.txt /tmp/requirements-camera.txt
 RUN python3 -m pip install -i "${PYPI_MIRROR}" --no-cache-dir --no-deps --only-binary=:all: --no-compile \
-    --target /camera-python opencv-python-headless==4.10.0.84
+    --require-hashes --target /camera-python -r /tmp/requirements-camera.txt
 COPY camera_isp.c /src/camera_isp.c
 RUN gcc -O2 -Wall -Wextra -Werror /src/camera_isp.c -o /q1-isp $(pkg-config --cflags --libs gstreamer-app-1.0)
 

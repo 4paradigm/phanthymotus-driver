@@ -65,7 +65,7 @@ class CameraLifecycleTest(unittest.TestCase):
                     path.write_text(yaml.safe_dump(doc))
                     self.assertEqual(load_calibration(path), (None, "invalid"))
 
-    def test_calibration_reloads_at_start_and_only_matches_live_jpeg(self):
+    def test_calibration_declared_before_stream_and_checked_at_each_frame(self):
         modules = {
             "rclpy.node": SimpleNamespace(Node=Mock()),
             "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=Mock()),
@@ -86,8 +86,17 @@ class CameraLifecycleTest(unittest.TestCase):
 
             doc = example_calibration()
             path.write_text(yaml.safe_dump(doc))
+            idle = CameraRgbCard("test", SimpleNamespace(ctx_core=None, executor_core=Mock()),
+                                 {"calibration_file": str(path), "max_width": 960})
+            self.assertEqual(idle.info()["calibration_status"], "resolution_mismatch")
+            self.assertIsNone(idle.info()["camera_info"][0]["K"])
+            idle.stop()
             card.dispatch("start", {})
-            self.assertEqual(card.info()["calibration_status"], "awaiting_frame")
+            initial = card.info()
+            self.assertFalse(initial["available"])
+            self.assertEqual(initial["calibration_status"], "valid")
+            self.assertEqual(initial["camera_info"][0]["K"], doc["camera_matrix"]["data"])
+            self.assertIsNone(initial["intrinsics_error"])
             card._publish_frame(JPEG_640X464)
             info = card.info()
             self.assertEqual(info["calibration_status"], "valid")
@@ -103,12 +112,17 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(decl.distortion_model, "pinhole")
             self.assertEqual(decl.vendor["ros_distortion_model"], "plumb_bob")
             self.assertEqual(decl.vendor["frame_id"], camera_rgb.FRAME_ID)
+            self.assertEqual(info["camera_info"], initial["camera_info"])
+            published = card.publisher.publish.call_count
             card._publish_frame(JPEG_640X464.replace(bytes.fromhex("01d0"), bytes.fromhex("01e0")))
             info = card.info()
-            self.assertTrue(info["available"])
+            self.assertEqual(card.publisher.publish.call_count, published)
+            self.assertFalse(info["available"])
             self.assertEqual(info["calibration_status"], "resolution_mismatch")
             self.assertIsNone(info["camera_info"][0]["K"])
             self.assertEqual(info["camera_info"][0]["source"], "unknown")
+            card._publish_frame(JPEG_640X464)
+            self.assertEqual(card.info()["camera_info"], initial["camera_info"])
             card.dispatch("stop", {})
             path.write_text("[bad yaml")
             card.dispatch("start", {})
@@ -151,6 +165,9 @@ class CameraLifecycleTest(unittest.TestCase):
             card.dispatch("stop", {})
             path.write_text(yaml.safe_dump(doc))
             card.dispatch("start", {})
+            before = card.info()["camera_info"][0]
+            self.assertEqual(before["D"], [0.] * 5)
+            self.assertEqual(before["vendor"]["undistortion"]["state"], "rectified")
             card.clock_offset_ns = 10_000_000_000
             with patch.object(time, "monotonic_ns", return_value=134_000_000_000), \
                     patch.object(time, "time_ns", return_value=1_800_000_000_000_000_000):
@@ -158,14 +175,15 @@ class CameraLifecycleTest(unittest.TestCase):
             msg, = card.publisher.publish.call_args.args
             info = card.info()
             decl = parse(info["camera_info"][0])
-            self.assertIn("undistort", decl.pipeline)
+            self.assertEqual(before, info["camera_info"][0])
+            self.assertEqual(decl.pipeline[-3:], ("jpegdec", "primebot/q1/undistort", "jpegenc"))
             self.assertTrue(info["rectified"])
             self.assertEqual(decl.source, "derived-from-K")
             self.assertEqual(decl.D, (0.,) * 5)
             self.assertEqual(decl.vendor["frame_id"], msg.header.frame_id)
             self.assertEqual((msg.header.stamp.sec, msg.header.stamp.nanosec), (1_799_999_999, 456789000))
             self.assertEqual(info["capture_stamp_ns"], 123_456_789_000)
-            self.assertEqual(info["header_stamp_ns"], 1_799_999_999_456_789_000)
+            self.assertEqual(info["header_stamp_ms"], 1_799_999_999_456)
             self.assertEqual(decl.vendor["header_clock_id"], "CLOCK_REALTIME")
             self.assertEqual(info["capture_sequence"], 42)
             self.assertEqual(info["stamp_source"], "v4l2")
@@ -178,13 +196,13 @@ class CameraLifecycleTest(unittest.TestCase):
             np.testing.assert_allclose([x.mean(), y.mean()], expected, atol=0.7)
             with self.assertRaises(ValueError):
                 card._publish_frame(JPEG_640X464)
-            with self.assertRaisesRegex(ValueError, "resolution changed"):
-                card._publish_frame(cv2.imencode(".jpg", marker[:320])[1].tobytes())
+            card._publish_frame(cv2.imencode(".jpg", marker[:320])[1].tobytes())
+            self.assertEqual(card.info()["calibration_status"], "resolution_mismatch")
             self.assertEqual(card.publisher.publish.call_count, 2)
             card._publish_frame(jpeg)
             self.assertEqual(card.info()["timestamp_error"], "rgb_depth_frame_unverified")
             card.dispatch("stop", {})
-            self.assertFalse(card.info()["rectified"])
+            self.assertEqual(card.info()["camera_info"][0], before)
             path.write_text(yaml.safe_dump(example_calibration()))
             card.dispatch("start", {})
             card._publish_frame(jpeg)
@@ -239,8 +257,9 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(info["timestamp_semantics"], "start_of_exposure")
             self.assertIsNone(info["timestamp_error"])
             declaration = parse(info["camera_info"][0])
-            self.assertEqual(declaration.vendor["clock_id"], "primebot/q1/isp/CLOCK_MONOTONIC")
-            self.assertEqual(declaration.vendor["stamp_source"], "v4l2")
+            self.assertEqual(info["clock_id"], "primebot/q1/isp/CLOCK_MONOTONIC")
+            self.assertEqual(info["stamp_source"], "v4l2")
+            self.assertEqual(declaration.vendor["zero_stamp"], "unverified")
             self.assertEqual((declaration.topic, declaration.format), ("/test_q1/camera_rgb", "image/jpeg"))
             self.assertEqual((declaration.width, declaration.height), (640, 464))
             card._clear_frame("reconnecting")
@@ -291,10 +310,11 @@ class CameraLifecycleTest(unittest.TestCase):
             first, duplicate = [call.args[0] for call in card.publisher.publish.call_args_list]
             self.assertEqual((first.header.stamp.sec, first.header.stamp.nanosec), (1_799_999_999, 990000000))
             self.assertEqual((duplicate.header.stamp.sec, duplicate.header.stamp.nanosec), (0, 0))
+            self.assertEqual(card.info()["handshake_ms"], 1.0)
             with self.assertRaises(EOFError):
                 card._read_frames(-1, connected_ns=10_020_000_000)
             self.assertEqual(card.info()["capture_stamp_ns"], 1_015_000_000)
-            self.assertIsNone(card.info()["header_stamp_ns"])
+            self.assertIsNone(card.info()["header_stamp_ms"])
             self.assertIsNone(card.info()["header_clock_id"])
             self.assertEqual(card.info()["timestamp_error"], "rgb_depth_frame_unverified")
             self.assertEqual(bytes(card.publisher.publish.call_args.args[0].data), JPEG_640X464)
@@ -313,7 +333,9 @@ class CameraLifecycleTest(unittest.TestCase):
             pipe = JpegPipe(-1, Event())
             pipe.buffer.extend(prefix + JPEG_640X464)
             with patch.object(time, "monotonic_ns", return_value=100_000_001):
-                self.assertEqual(pipe.relay_clock(50_000_000), (None, 0))
+                offset, guard, span = pipe.relay_clock(50_000_000)
+                self.assertEqual((offset, guard), (None, 0))
+                self.assertEqual(span, 50_000_001 if len(prefix) == 24 else None)
             self.assertEqual(pipe.next_frame(1), JPEG_640X464)
 
     def test_future_clock_and_host_rollback_are_unverified(self):
