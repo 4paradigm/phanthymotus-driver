@@ -130,6 +130,8 @@ standalone `lights` card. See
 
 ## Navi 底盘速度联调（只读）
 
+> **预览会限制 Navi 的输出。** 启动时 Navi 读取这张卡的预览限值（`limits_source=preview_policy`）。前后速度上限为 0.5 m/s，横向为 0.3 m/s，偏航角速度上限为 0.75 rad/s。这些数值只用于联调，不能作为实动参数。请把 `cmd` 单独接到预览卡，确认没有实动卡订阅同一话题。换卡前先停止项目并断开预览连线。
+
 标准版和 Pro 都能在画布搜索 `loco_servo`。运行时仍按原有 `CONFIG_PATH` 选配置，
 型号依次优先采用 `M20_MODEL_VARIANT`、`M20_MODEL_VARIANT_DEFAULT`、`model_variant`。
 随包与旧挂载缺项都注册。设置 `loco_servo.enabled: false` 后重启驱动可隐藏。

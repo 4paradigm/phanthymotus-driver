@@ -1,5 +1,7 @@
 # Booster K1 底盘速度联调
 
+> **预览会限制 Navi 的输出。** 启动时 Navi 读取这张卡的预览限值（`limits_source=preview_policy`）。前后速度上限为 0.5 m/s，横向为 0.3 m/s，偏航角速度上限为 0.75 rad/s。这些数值只用于联调，不能作为实动参数。请把 `cmd` 单独接到预览卡，确认没有实动卡订阅同一话题。换卡前先停止项目并断开预览连线。
+
 `loco_servo` 用于核对 Navi 的接线、速度帧和 K1 的测速反馈。它只读运行，始终显示 `dry_run=true` 和 `physical_output=false`。这张卡没有运动、制动、切模式、起身或解除保护的接口。普通 `loco`、`upper_body` 和 `action` 仍能独立操作机器人，联调时不要触发它们。
 
 ## 接线与配置

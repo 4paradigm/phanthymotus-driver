@@ -29,6 +29,8 @@
 
 ## TRON2 轮足 Navi 底盘速度联调（只读）
 
+> **预览会限制 Navi 的输出。** 启动时 Navi 读取这张卡的预览限值（`limits_source=preview_policy`）。前后速度上限为 0.5 m/s，横向为 0，不预览横移，偏航角速度上限为 0.75 rad/s。这些数值只用于联调，不能作为实动参数。请把 `cmd` 单独接到预览卡，确认没有实动卡订阅同一话题。换卡前先停止项目并断开预览连线。
+
 `loco_servo` 对照 Navi 规划速度和轮足反馈。固定 `dry_run=true`、`physical_output=false`。它不能行走、制动、起立、切换模式或解除保护。暂停、停止和预览归零均不代表物理停稳。
 
 1. 驱动启动时读 `CONFIG_PATH` 指向的 YAML，缺省用随包 `config.yaml`。已有 `loco_leg` 且未配置 `loco_servo` 时默认启用预览，显式关闭任一卡即隐藏。仅在当前连接实报 `WF_TRON2A_…` 后可搜索，等待 Core 刷新工具列表。固定底座 DACH、足式 SF、未知和断连均不可启动。

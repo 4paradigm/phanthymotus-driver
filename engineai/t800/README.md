@@ -322,6 +322,8 @@ tsched 延迟上限（见 `deploy/service.yml`）。
 
 ## Navi 底盘速度联调（`loco_servo`，只读）
 
+> **预览会限制 Navi 的输出。** 启动时 Navi 读取这张卡的预览限值（`limits_source=preview_policy`）。前后速度上限为 0.5 m/s，横向为 0.3 m/s，偏航角速度上限为 0.75 rad/s。这些数值只用于联调，不能作为实动参数。请把 `cmd` 单独接到预览卡，确认没有实动卡订阅同一话题。换卡前先停止项目并断开预览连线。
+
 先确认指令来源。T800 主进程的两个域共用 CycloneDDS 接口。随包部署启用主机网络，
 `ROS_LOCALHOST_ONLY=0`，默认接口为 `eth1`。PICO 子进程的 FastDDS 回环配置不限制此预览。
 局域网内其他机器人也可能在同一个 Core 域发布同名指令。单路接线、`source` 名称、
