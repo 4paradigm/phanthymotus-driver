@@ -265,6 +265,10 @@ python3 unitree/g1/main.py eth0
 
 ## 开发与验证入口
 
+G1 的运行依赖见 [requirements.txt](requirements.txt)。[测试依赖清单](tests/requirements.txt) 单独固定两个云测用包。仓库根目录的 `tests/test_g1_led_cycle.py` 用 `jsonschema` 核对灯效参数，`tests/test_pico_feedback_dds.py` 用 `aiohttp` 跑带 TLS 的 WebSocket 回环。当前云测在构建出的镜像中直接收集这两项测试，未自动安装机型的测试依赖，因此 Dockerfile 暂时同时安装两份清单。镜像仍包含这两个包及其依赖。云测入口支持单独安装后，可删除 Dockerfile 中测试清单的 COPY 和第二个 `-r`，用同一轮构建核对这两项测试仍执行。
+
+校准时只在当前模型上生成姿态。若首次只读显示结果超时，仅在空闲、没有控制权和输出、能够取得更新的有效反馈时再计算一次。结果返回后重查控制权，并按生成该姿态的关节反馈时间戳检查 200 毫秒上限。反馈过期、控制权改变或再次超时都返回错误。不会重放运动命令。
+
 - [仓库构建流程](../../CONTRIBUTING.md#building-docker-images)：业务镜像构建与发布入口。
 - [G1 专项说明](motion/README.md)：遥操使用、运行依赖、数值实现和隔离验证。
 - [关节连续控制](servo.py)与[末端连续控制](servo_eef.py)：输入契约、硬件配置和执行限制。

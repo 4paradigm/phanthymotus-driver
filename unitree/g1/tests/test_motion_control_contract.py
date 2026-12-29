@@ -53,6 +53,9 @@ def controller():
     ('opening', 'command_expired', 1), ('active_output', 'command_expired', 1),
     ('busy', 'ik_worker_busy', 1), ('twice', 'command_expired', 2),
     ('late_cancel', 'command_expired', 2), ('late_session', 'command_expired', 2),
+    ('late_opening', 'command_expired', 2), ('late_output', 'command_expired', 2),
+    ('ages_during_render', 'arm_feedback_stale', 2), ('at_limit', None, 2),
+    ('first_opening', 'command_expired', 1), ('first_stale', 'arm_feedback_stale', 1),
     ('no_poses', 'arm_feedback_stale', 2),
 ])
 def test_idle_calibration_discards_late_render_only(monkeypatch, case, expected, calls):
@@ -72,11 +75,15 @@ def test_idle_calibration_discards_late_render_only(monkeypatch, case, expected,
 
     def feedback():
         state = status()
-        stamp = 990_000_000
+        stamp = 900_000_000
         if samples:
             stamp = {'same_sample': stamp, 'older': stamp-1, 'stale': 1}.get(case, stamp+1)
             if case == 'opening': state['ownership_held'] = True
             if case == 'active_output': state['output_active'] = True
+        if len(samples) >= 2:
+            if case == 'late_opening': state['ownership_held'] = True
+            if case == 'late_output': state['output_active'] = True
+        if samples and case == 'first_opening': state['ownership_held'] = True
         state['feedback']['arm_ns'] = stamp
         return state
 
@@ -84,6 +91,10 @@ def test_idle_calibration_discards_late_render_only(monkeypatch, case, expected,
         assert not hardware
         samples.append(state['feedback']['arm_ns'])
         if len(samples) == 1:
+            if case == 'first_opening': return render(state)
+            if case == 'first_stale':
+                c.gate.clock = lambda: 1_120_000_000
+                return render(state)
             if case == 'busy': raise ValueError('ik_worker_busy')
             if case == 'cancel': c.cancel_pending()
             if case == 'session': c.gate.session_id = 'new'
@@ -93,6 +104,8 @@ def test_idle_calibration_discards_late_render_only(monkeypatch, case, expected,
         if case == 'twice': raise ValueError('command_expired')
         if case == 'late_cancel': c.cancel_pending()
         if case == 'late_session': c.gate.session_id = 'new'
+        if case == 'ages_during_render': c.gate.clock = lambda: 1_120_000_000
+        if case == 'at_limit': c.gate.clock = lambda: 1_100_000_001
         result = render(state)
         if case == 'no_poses': result['poses'] = None
         return result
@@ -104,7 +117,7 @@ def test_idle_calibration_discards_late_render_only(monkeypatch, case, expected,
         assert c._snapshot is None
     else:
         result = c.calibrate()
-        assert result['eef_snapshot']['monotonic_ns'] == 990_000_001
+        assert result['eef_snapshot']['monotonic_ns'] == 900_000_001
         assert result['eef_snapshot']['poses'] == render({})['poses']
     assert len(samples) == calls and operations == ['check', 'install']
     assert not worker.frames and not published and not proofs

@@ -319,10 +319,10 @@ class MotionControl:
                 raise ValueError('command_expired')
         if solver is None: return
 
-        def idle(sample):
+        def idle(sample, *, replacement):
             return (solver is self.solver and generation == self._generation
-                    and not self._closed.is_set() and not self._preview
-                    and not self._live_session and not self.gate.session_id
+                    and not self._preview and not self.gate.session_id
+                    and not (replacement and (self._closed.is_set() or self._live_session))
                     and sample['state'] == 'idle' and sample.get('session_id') is None
                     and sample.get('ownership_held') is False and sample.get('output_active') is False)
 
@@ -341,20 +341,28 @@ class MotionControl:
             if not calibration or str(exc) != 'command_expired':
                 raise
             with self._lock:
-                if not idle(state): raise
+                if not idle(state, replacement=True): raise
             state, _ = self._fresh()
             stamp = state['feedback']['arm_ns']
             if type(previous) is not int or type(stamp) is not int or stamp <= previous:
                 raise
             with self._lock:
-                if not idle(state): raise
+                if not idle(state, replacement=True): raise
             rendered = render(state, False)
             refreshed = True
+        # A legacy arm operation or a claim can start without a session ID.
+        # Read the executor outside the coordinator lock. Keep the timestamp
+        # of the rendered sample, not that of the newer status observation.
+        if calibration:
+            current = self.gate.status()
         with self._lock:
             if calibration:
-                if solver is not self.solver or generation != self._generation or (refreshed and not idle(state)):
+                if not idle(state, replacement=refreshed) or not idle(current, replacement=refreshed):
                     raise ValueError('command_expired')
-                if rendered['poses'] is None: raise ValueError('arm_feedback_stale')
+                stamp = state['feedback'].get('arm_ns')
+                if (rendered['poses'] is None or type(stamp) is not int
+                        or not 0 <= self.gate.clock() - stamp <= 200_000_000):
+                    raise ValueError('arm_feedback_stale')
             if solver is not self.solver or generation != self._generation: return
             if rendered['poses'] is not None:
                 stamp = state['feedback']['arm_ns']
