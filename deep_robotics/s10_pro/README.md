@@ -196,8 +196,9 @@ residual ≤0.008 m/s and |yaw rate| <0.02 rad/s. It applies before rotation and
 when settling, never changes published velocity or applies to translation.
 
 Only an explicit `prepare` can stand up or change mode or gait. `move` and
-`rotate` never invoke it. The card never automatically starts LIO, plans a
-path or avoids obstacles. It shares `loco`'s 10 Hz
+`rotate` never invoke it. Neither motion nor `prepare` starts LIO. The optional
+startup policy below is disabled by default. The card does not plan paths or
+avoid obstacles. It shares `loco`'s 10 Hz
 velocity worker, not a second TCP connection. No canvas input wires are needed.
 
 | Action | Contract |
@@ -208,17 +209,30 @@ velocity worker, not a second TCP connection. No canvas input wires are needed.
 | `status` | Current or last action, ID, feedback source, estimated displacement and remaining Euclidean error or measured angle and signed angular error. `stop_pending` means the final zero could not be sent. |
 | `check_rotation` | Read-only snapshot of permissions, base ownership, worker and first feedback blocker. `ready` is not an authorization or a substitute for field safety checks. The actual request rechecks all gates. |
 | `check_lio` | Read-only, including with live motion disabled. Reports `/LIO_ENABLE` discovery (not activation), selected publisher and last raw receipt age for each LIO topic. `no_frames` means no callback since discovery. `lio_ready` requires a continuous, fresh control pose, not just DDS discovery. It does not indicate chassis readiness. |
-| `enable_lio` | Commissioning only. Explicit `confirm=true` requests `/LIO_ENABLE` once per driver instance. Requires a verified `lio_enable_command` in deployment configuration (default `null`, independent of `allow_live`). Never accepts a command from the caller. |
+| `enable_lio` | Explicit `confirm=true` schedules a bounded readiness check. Requires a verified `lio_enable_command` in deployment configuration (default `null`, independent of `allow_live`). Never accepts a command from the caller. |
 | `stop_move` | Cancel only this card, or retry its failed zero. Both interrupt hooks call it. `loco.stop_move` also interrupts this worker. |
 
-Do not infer a command from the integer service type. Leave it unset until the
-vendor confirms the start command for the installed firmware. For commissioning,
-ensure no other consumer is using LIO. Both publishers must be selected with no
-frames received, with fresh stationary velocity and no other base task. A first
-`LIO_SERVICE_NOT_READY` means no request was sent; allow DDS discovery to finish.
-After `request_sent`, inspect `check_lio.request` for the raw response (unconfirmed
-after 5 s without a reply). Only `check_lio.lio_ready` verifies usable feedback.
-Never retry an ambiguous write. No automatic enable, disable or reset is sent.
+**Delayed LIO startup.** This driver does not change the vendor boot sequence.
+If AOS requested LIO before the service was available, an operator can use
+`enable_lio` after boot or explicitly set `loco_relative_move.lio_enable_on_start: true`
+to schedule the same check once at driver startup. Both paths require a separately
+verified `lio_enable_command` for the installed firmware. Do not infer it from
+the integer service type. With `null`, neither path sends anything. Do not opt in
+if another module manages LIO.
+
+The robot executor polls every 250 ms for up to 30 s without blocking startup.
+`check_lio.request` reports `waiting` and its reason. The driver requires a ready
+service client, both LIO publishers selected with no received frames, fresh clear
+`Charge`/`HES` reports, and advancing stationary velocity feedback for 1 s.
+An occupied base, detected movement, emergency stop, charging or incoming frames
+prevent the write. `stop_move` cancels an unsent request. Repeated calls do not
+extend the deadline. On `timeout` no request was sent; after resolving the cause,
+issue a new explicit request. There is no indefinite background retry.
+
+At most one service write is attempted per driver instance. `pending`, `replied`
+(raw `vendor_result`) or `unconfirmed` (exception or no reply in 5 s) describe
+transport only. Only `check_lio.lio_ready` verifies continuous, fresh poses.
+No disable, reset or retry after ambiguous delivery is sent.
 
 `prepare` requires live permission, exclusive control, clear `HES` and `Charge`,
 valid IMU and motion feedback, and a battery report no older than 5 s above
@@ -352,7 +366,8 @@ timestamps observed in those snapshots. With MotionInfo at 20 Hz and no LIO,
   or an absolute yaw rate of at least 0.02 rad/s. These thresholds apply
   only to the label. Missing speed yields unknown.
 - The driver listens for existing `/LIO_ODOM` and `/LIO_ODOM_HIGH_FREQUENCY`
-  streams. It never calls `/LIO_ENABLE` or subscribes to `/ODOM` for this card.
+  streams. The `odom` card never calls `/LIO_ENABLE` or subscribes to `/ODOM`.
+  See `loco_relative_move` above for the separate opt-in commissioning path.
   Both LIO streams accept native `map` with an empty child, or `odom` or `lio_odom` with
   child `base_link`. The driver checks the native clock against MotionInfo.
   Snapshot timestamps use receipt time on the driver host. Map localization

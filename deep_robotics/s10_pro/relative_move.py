@@ -26,7 +26,7 @@ def definition():
         'status': ([], '查询当前动作进度或上次结果。'),
         'check_rotation': ([], '只读检查实发权限、底盘占用和旋转反馈；不切换模式或发送运动指令。'),
         'check_lio': ([], '只读检查两路 LIO 收帧、位姿有效性和使能服务可见性；不启动 LIO 或运动。'),
-        'enable_lio': (['confirm'], '显式请求启动原厂 LIO，不运动；默认禁用。用 check_lio 核实是否出帧。'),
+        'enable_lio': (['confirm'], '等待原厂 LIO 服务就绪后请求一次，不运动。用 check_lio 核实进度和位姿。'),
         'stop_move': ([], '停止移动或旋转，或取消后续准备步骤。已发出的起身命令无法撤回。'),
     }, {
         'x_m': {'type': 'number', 'minimum': -3, 'maximum': 3, 'description': '前正后负（米）'},
@@ -119,57 +119,144 @@ class Feedback:
 
 
 class LioEnable:
-    """One explicit commissioning request per bundle. The robot node owns the client."""
-    def __init__(self, command):
+    """Bounded discovery on the robot executor; never retry a service write."""
+    WAIT_S = 30.
+    QUIET_S = 1.
+
+    def __init__(self, command, servo):
         self.command = command if type(command) is int and -(2**31) <= command < 2**31 else None
-        self.client = self.future = None
-        self.sent_at = None
+        self.servo = servo
+        self.client = self.future = self.timer = None
+        self.sent_at = self.quiet_since = self.last_stamp = None
+        self.wait_status = {'state': 'not_requested'}
+        self.generation = 0
 
     def status(self):
         if self.command is None:
             return {'state': 'disabled'}
         if self.sent_at is None:
-            return {'state': 'not_requested'}
+            return self.wait_status.copy()
         future = self.future
-        if future is not None and future.done():
+        if future is None:
+            return {'state': 'unconfirmed'}
+        if future.done():
             try:
                 return {'state': 'replied', 'vendor_result': future.result().result}
             except Exception:
                 return {'state': 'unconfirmed'}
         return {'state': 'pending' if time.monotonic() - self.sent_at < 5 else 'unconfirmed'}
 
+    def _finish(self, state, **details):
+        self.wait_status = {'state': state, **details}
+        timer, self.timer = self.timer, None
+        self.generation += 1
+        if timer is not None:
+            try:
+                timer.cancel()
+                self.nodes.robot.destroy_timer(timer)
+            except RuntimeError:
+                # A shutting-down ROS context must not prevent stop_move.
+                # The generation check already disarmed this callback.
+                pass
+
+    def cancel(self):
+        # Caller holds chassis_lifecycle. A sent request cannot be recalled.
+        if self.timer is not None:
+            self._finish('cancelled')
+
     def request(self, nodes):
-        # Serialized by chassis_lifecycle. Never retry an ambiguous service write.
+        # Serialized with cancellation and every timer tick by chassis_lifecycle.
         if self.command is None:
             return {'ok': False, 'code': 'LIO_ENABLE_NOT_CONFIGURED'}
         if self.sent_at is not None:
             return {'ok': False, 'code': 'LIO_ALREADY_REQUESTED', 'request': self.status()}
         if nodes is None:
             return {'ok': False, 'code': 'ROS_UNAVAILABLE'}
-        diag = nodes._display_pose.control_diagnostics()
-        if diag['lio_ready']:
-            return {'state': 'already_ready', 'lio_ready': True}
-        streams = diag['streams'].values()
-        if any(s['reason'] != 'no_frames' for s in streams):
-            return {'ok': False, 'code': 'CHECK_LIO_FIRST', **diag}
-        with nodes._motion_lock:
-            speed = nodes.relative_speed
-        if (not speed or not speed[0] or not 0 <= time.monotonic()-speed[1] <= MAX_AGE
-                or None in speed[2] or not _stationary(speed[2])):
-            return {'ok': False, 'code': 'STATIONARY_FEEDBACK_REQUIRED'}
+        if self.timer is not None:
+            return self.status()
+        self.nodes = nodes
+        self.last_poll = time.monotonic()
+        self.deadline = self.last_poll + self.WAIT_S
+        self.quiet_since = self.last_stamp = None
         try:
             from drdds.srv import StdSrvInt32
             if self.client is None:
                 self.client = nodes.robot.create_client(StdSrvInt32, '/LIO_ENABLE')
-            if not self.client.service_is_ready():
-                return {'ok': False, 'code': 'LIO_SERVICE_NOT_READY'}
-            message = StdSrvInt32.Request(command=self.command)
-            self.sent_at = time.monotonic()
-            self.future = self.client.call_async(message)
+            self.message = StdSrvInt32.Request(command=self.command)
+            self.wait_status = {'state': 'waiting', 'reason': 'discovery'}
+            # Discard callbacks queued before a cancellation or explicit retry.
+            generation = self.generation
+            self.timer = nodes.robot.create_timer(.25, lambda: self._poll(generation))
+            self._advance()
         except Exception:
-            code = 'LIO_REQUEST_UNCONFIRMED' if self.sent_at is not None else 'LIO_SERVICE_UNAVAILABLE'
-            return {'ok': False, 'code': code}
-        return {'state': 'request_sent', 'lio_ready': False}
+            self._finish('error', ok=False, code='LIO_SERVICE_UNAVAILABLE')
+        return self.status()
+
+    def _poll(self, generation):
+        # Never block the robot executor behind an actuator or a service reply.
+        lock = self.servo.chassis_lifecycle
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            if generation == self.generation and self.timer is not None:
+                self._advance()
+        except Exception:
+            # Marked sent BEFORE call_async: even an exception may mean delivery.
+            self._finish('error', ok=False, code='LIO_SERVICE_UNAVAILABLE')
+        finally:
+            lock.release()
+
+    def _wait(self, reason):
+        self.quiet_since = self.last_stamp = None
+        self.wait_status = {'state': 'waiting', 'reason': reason}
+
+    def _advance(self):
+        now = time.monotonic()
+        if now >= self.deadline:
+            return self._finish('timeout', reason=self.wait_status['reason'])
+        if now-self.last_poll > .5:
+            # A stalled executor is not evidence of quiet, stationary observations.
+            self.quiet_since = self.last_stamp = None
+        self.last_poll = now
+        if self.servo.base_in_use():
+            return self._finish('error', ok=False, code='BASE_BUSY')
+        diag = self.nodes._display_pose.control_diagnostics()
+        if diag['lio_ready']:
+            return self._finish('already_ready', lio_ready=True)
+        streams = diag['streams'].values()
+        if any(s['last_rx_ms_ago'] is not None for s in streams):
+            # A producer is already active, even if its first pose is not usable yet.
+            if any(s['reason'] == 'waiting_for_continuous_odometry' for s in streams):
+                return self._finish('frames_detected', lio_ready=False)
+            return self._finish('error', ok=False, code='CHECK_LIO_FIRST')
+        for field in ('Charge', 'HES'):
+            value, at = self.servo.motion.settings.reported(field)
+            if at is None or not 0 <= time.monotonic()-at <= 1.:
+                return self._wait('basic_status')
+            if value != 0:
+                return self._finish('error', ok=False, code='INVALID_' + field.upper())
+        with self.nodes._motion_lock:
+            speed = self.nodes.relative_speed
+        if (not speed or not speed[0] or not 0 <= time.monotonic()-speed[1] <= MAX_AGE
+                or None in speed[2]):
+            return self._wait('motion_feedback')
+        if not _stationary(speed[2]):
+            return self._finish('error', ok=False, code='STATIONARY_FEEDBACK_REQUIRED')
+        if not self.client.service_is_ready():
+            return self._wait('service_discovery')
+        if not streams or any(not s['publisher_selected'] or s['reason'] != 'no_frames' for s in streams):
+            return self._wait('odometry_discovery')
+        if self.last_stamp is not None and not 0 < speed[0]-self.last_stamp <= 500:
+            return self._wait('motion_feedback')
+        self.last_stamp = speed[0]
+        if self.quiet_since is None:
+            self.quiet_since = now
+        if now-self.quiet_since < self.QUIET_S:
+            self.wait_status = {'state': 'waiting', 'reason': 'observing_streams'}
+            return
+        self.sent_at = time.monotonic()
+        self.future = self.client.call_async(self.message)
+        self._finish('request_sent')
 
 
 def feedback(motion, translate, trial_bias=None):

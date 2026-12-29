@@ -290,11 +290,12 @@ class DisplayOdometry:
                 infos = node.get_publishers_info_by_topic(key) if key in candidates else []
                 gid = bytes(infos[0].endpoint_gid) if len(infos) == 1 else None
                 with self._lock:
-                    if gid != self._publishers.get(key):
-                        self._last_rx.pop(key, None)
-                        self._rejections.pop(key, None)
                     if key in self._publishers and gid != self._publishers[key]:
                         self._invalidate(key, "odometry_publisher_changed")
+                    if gid != self._publishers.get(key):
+                        self._last_rx.pop(key, None)
+                        if gid is not None:
+                            self._rejections.pop(key, None)
                     if gid is None:
                         self._publishers.pop(key, None)
                         if len(infos) > 1:

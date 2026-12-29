@@ -477,7 +477,7 @@ def test_check_lio_readonly_without_motion_authorization(rig, device):
 
 
 @pytest.fixture
-def commissioning(rig, device, monkeypatch):
+def commissioning(rig, device, rm, monkeypatch):
     # Synthetic sentinel, NOT a vendor command. No ROS network is involved.
     command = -1234567
     requests, future = [], Future()
@@ -488,18 +488,38 @@ def commissioning(rig, device, monkeypatch):
     def create_client(typ, name):
         assert typ is service and name == '/LIO_ENABLE'
         return client
-    rig.nodes.robot = SimpleNamespace(create_client=create_client)
+    now = [time.monotonic()]
+    monkeypatch.setattr(rm, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(rig.motion.settings, 'reported', lambda k: (rig.native.basic[k], now[0]))
+    timers = []
+    def create_timer(period, cb):
+        assert period == .25
+        timer = SimpleNamespace(tick=cb, cancel=lambda: None)
+        timers.append(timer)
+        return timer
+    def tick(count=1, *, fresh=True):
+        for _ in range(count):
+            now[0] += .25
+            if fresh:
+                rig.nodes.relative_speed = (int(now[0]*1000), now[0], (0., 0., 0.))
+            if timers:
+                timers[0].tick()
+    rig.nodes.robot = SimpleNamespace(create_client=create_client, create_timer=create_timer,
+                                      destroy_timer=timers.remove)
     reader = rig.nodes._display_pose = device.DisplayOdometry()
     reader._publishers.update({'/LIO_ODOM': b'A', '/LIO_ODOM_HIGH_FREQUENCY': b'B'})
     card = device.S10RelativeMovePlugin(rig.motion, rig.servo, {'lio_enable_command': command})
     return SimpleNamespace(card=card, client=client, command=command, requests=requests, future=future,
+                           timers=timers, tick=tick, now=now,
                            reader=reader, enable=lambda: card.dispatch('enable_lio', {'confirm': True}))
 
 
 def test_manual_lio_enable_separates_reply_from_ready(commissioning, rig):
     c = commissioning
     assert not c.card.allow_live
-    assert c.enable()['state'] == 'request_sent'
+    assert c.enable()['state'] == 'waiting'
+    c.tick(4)
+    assert not c.timers and c.requests == [c.command]
     assert c.enable()['code'] == 'LIO_ALREADY_REQUESTED'
     assert c.card.dispatch('check_lio', {})['request']['state'] == 'pending'
     c.card.lio_enable.sent_at -= 6
@@ -518,8 +538,9 @@ def test_enable_only_when_confirmed_idle_and_no_frames(commissioning, rig):
     assert c.enable()['code'] == 'BASE_BUSY'
     rig.servo._running = False
     c.client.service_is_ready = lambda: False
-    assert c.enable()['code'] == 'LIO_SERVICE_NOT_READY'
-    rig.nodes.relative_speed = (1, time.monotonic(), (.1, 0., 0.))
+    assert c.enable() == {'state': 'waiting', 'reason': 'service_discovery'}
+    c.card.dispatch('stop_move', {})
+    rig.nodes.relative_speed = (1, c.now[0], (.1, 0., 0.))
     assert c.enable()['code'] == 'STATIONARY_FEEDBACK_REQUIRED'
     c.reader.receive('/LIO_ODOM', SimpleNamespace())
     assert c.enable()['code'] == 'CHECK_LIO_FIRST'
@@ -532,14 +553,105 @@ def test_enable_does_not_repeat_on_unknown_delivery(commissioning):
         c.requests.append(req.command)
         raise RuntimeError('unknown delivery')
     c.client.call_async = fail
-    assert c.enable()['code'] == 'LIO_REQUEST_UNCONFIRMED'
+    assert c.enable()['state'] == 'waiting'
+    c.tick(5)
+    assert c.card.lio_enable.status()['state'] == 'unconfirmed'
+    assert not c.timers
     assert c.enable()['code'] == 'LIO_ALREADY_REQUESTED'
     assert c.requests == [c.command]
 
 
+def test_startup_waits_for_late_service_and_publishers(commissioning, rig, device):
+    c = commissioning
+    c.card.start()
+    assert not c.timers  # No implicit request on the default manual path.
+    config = {'lio_enable_on_start': True}
+    device.S10RelativeMovePlugin(rig.motion, rig.servo, config).start()
+    assert not c.timers  # No command configured.
+    config['lio_enable_command'] = c.command
+    card = device.S10RelativeMovePlugin(rig.motion, rig.servo, config)
+    c.client.service_is_ready = lambda: False
+    publishers = c.reader._publishers.copy()
+    c.reader._publishers.clear()
+    card.start()
+    c.tick(16)  # Vendor service appears four seconds late.
+    assert card.lio_enable.status()['reason'] == 'service_discovery'
+    c.client.service_is_ready = lambda: True
+    c.tick(4)
+    assert card.lio_enable.status()['reason'] == 'odometry_discovery'
+    c.reader._publishers.update(publishers)
+    c.tick(4)
+    assert not c.requests
+    c.tick(4)
+    assert c.requests == [c.command] and not c.timers and not rig.native.writes
+
+
+def test_lio_wait_restarts_quiet_window_after_lost_service_or_spin_gap(commissioning):
+    c = commissioning
+    c.enable()
+    c.tick(3)
+    c.client.service_is_ready = lambda: False
+    c.tick()
+    c.client.service_is_ready = lambda: True
+    c.tick(4)
+    assert not c.requests
+    c.now[0] += 2
+    c.tick(4)
+    assert not c.requests
+    c.tick()
+    assert c.requests == [c.command]
+
+
+def test_lio_wait_duplicate_deadline_and_stop(commissioning):
+    c = commissioning
+    c.client.service_is_ready = lambda: False
+    c.enable()
+    stale_tick = c.timers[0].tick
+    c.tick(119)
+    assert c.enable()['state'] == 'waiting' and len(c.timers) == 1
+    c.tick()
+    assert c.card.lio_enable.status()['state'] == 'timeout' and not c.timers
+    c.client.service_is_ready = lambda: True
+    c.enable()
+    stale_tick()
+    assert c.card.lio_enable.status()['reason'] == 'observing_streams'
+    c.card.stop()
+    c.tick(10)
+    assert c.card.lio_enable.status()['state'] == 'cancelled' and not c.timers and not c.requests
+
+
+@pytest.mark.parametrize('event', ['busy', 'charge', 'estop', 'frame', 'stale', 'motion', 'ready'])
+def test_lio_rechecks_before_deferred_write(commissioning, rig, event):
+    c = commissioning
+    c.enable()
+    c.tick(3)
+    if event == 'busy':
+        rig.servo._running = True
+    elif event == 'charge':
+        rig.native.basic['Charge'] = 1
+    elif event == 'estop':
+        rig.native.basic['HES'] = 1
+    elif event == 'frame':
+        c.reader.receive('/LIO_ODOM', SimpleNamespace())
+    elif event == 'motion':
+        rig.nodes.relative_speed = (100, c.now[0]+.25, (.2, 0., 0.))
+    elif event == 'ready':
+        c.reader.control_diagnostics = lambda: {'lio_ready': True}
+    c.tick(fresh=event not in ('stale', 'motion'))
+    assert not c.requests
+    if event == 'stale':
+        assert c.card.lio_enable.status()['reason'] == 'motion_feedback'
+        c.card.stop()
+    elif event == 'ready':
+        assert c.card.lio_enable.status()['state'] == 'already_ready'
+    else:
+        assert c.card.lio_enable.status()['state'] == 'error'
+    assert not c.timers
+
+
 @pytest.mark.parametrize('value', [None, True, '1', 1.2, 2**31, -2**31-1])
 def test_invalid_command_stays_disabled(rm, value):
-    assert rm.LioEnable(value).request(None)['code'] == 'LIO_ENABLE_NOT_CONFIGURED'
+    assert rm.LioEnable(value, None).request(None)['code'] == 'LIO_ENABLE_NOT_CONFIGURED'
 
 
 def test_actual_lio_cache_excludes_stale_and_single_samples(device):

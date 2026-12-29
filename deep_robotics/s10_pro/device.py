@@ -1689,13 +1689,16 @@ class S10RelativeMovePlugin:
         self.allow_live = config.get('allow_live') is True
         self.rotation_test_only = config.get('rotation_test_only') is not False
         self.trial_bias = config.get('rotation_test_bias_m_s') if self.rotation_test_only else None
-        self.lio_enable = relative_move.LioEnable(config.get('lio_enable_command'))
+        self.lio_enable = relative_move.LioEnable(config.get('lio_enable_command'), servo)
+        self.lio_on_start = config.get('lio_enable_on_start') is True
 
     def get_tool(self):
         return relative_move.definition()
 
     def start(self):
-        pass
+        if self.lio_on_start:
+            with self.servo.chassis_lifecycle:
+                self.lio_enable.request(self.motion.nodes)
 
     def stop(self):
         self.dispatch('stop_move', {})
@@ -1744,7 +1747,9 @@ class S10RelativeMovePlugin:
                 visible = 'drdds/srv/StdSrvInt32' in services.get('/LIO_ENABLE', ())
             except (AttributeError, RuntimeError):
                 visible = None
-            return {**result, 'enable_service_visible': visible, 'request': self.lio_enable.status()}
+            with self.servo.chassis_lifecycle:
+                request = self.lio_enable.status()
+            return {**result, 'enable_service_visible': visible, 'request': request}
         if action == 'enable_lio':
             error = _confirmation_error(action, args)
             if error:
@@ -1766,6 +1771,7 @@ class S10RelativeMovePlugin:
                         'stop_pending': motion.relative_stop_pending}
         if action in {'stop_move', 'stop'}:
             with self.servo.chassis_lifecycle, motion._condition:
+                self.lio_enable.cancel()
                 if motion.relative_busy():
                     try:
                         motion._stop_stream()
