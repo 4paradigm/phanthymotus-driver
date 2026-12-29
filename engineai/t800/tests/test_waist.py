@@ -4,6 +4,7 @@ import threading
 import time
 import types
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 from test_device_contract import CONFIG, FakeRos, JointMotionPlanState as Feedback, load_device
@@ -36,10 +37,12 @@ class WaistTests(unittest.TestCase):
             self.done.set()
             return True
 
-        self.enterContext(patch.object(waist, "_t800_acp_notify", report))
-        self.enterContext(patch.object(waist, "_t800_acp_status", return_value={"configured": True}))
-        self.enterContext(patch.object(waist, "SETTLE_S", 0.04))
-        self.enterContext(patch.object(waist, "STOP_TIMEOUT_S", 0.25))
+        patches = ExitStack()
+        self.addCleanup(patches.close)
+        patches.enter_context(patch.object(waist, "_t800_acp_notify", report))
+        patches.enter_context(patch.object(waist, "_t800_acp_status", return_value={"configured": True}))
+        patches.enter_context(patch.object(waist, "SETTLE_S", 0.04))
+        patches.enter_context(patch.object(waist, "STOP_TIMEOUT_S", 0.25))
         self.addCleanup(self.card.stop)
         self.state._set("motion_state", {"current_motion_task": "lower_body_balance"})
         self.state._set("battery", {"enabled": True, "error_code": 0})
@@ -238,3 +241,26 @@ class WaistTests(unittest.TestCase):
         self.assertIsNone(self.plan.head_status()["owner"])
         self.assertFalse(self.card.motion_active())
         self.assertFalse(self.reports)
+
+    def test_superseded_move_never_completes_or_cancels_the_new_owner(self):
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid + 1, Feedback.EXECUTING, 0.2))
+        self.assertTrue(self.done.wait(1))
+        self.assertEqual(self.reports[0][1], "error")
+        self.assertTrue(self.card.motion_active())
+        self.plan._on_state(Feedback(rid + 1, Feedback.IDLE, 1))
+        self.settle(10)
+        self.assertEqual(len(self.reports), 1)
+        self.assertTrue(all(m.request_id == rid for m in self.plan._publisher.messages))
+
+    def test_out_of_order_idle_cannot_unlock_newer_direct_plan(self):
+        self.plan._on_state(Feedback(7, Feedback.EXECUTING, 0.5))
+        self.plan._on_state(Feedback(6, Feedback.IDLE, 1))
+        self.assertIn("error", self.call("center", confirm=True))
+        self.assertFalse(self.plan._publisher.messages)
+
+    def test_angle_stays_unknown_when_joint_stream_stalls(self):
+        self.state._joint_received -= 1
+        self.assertIsNone(self.call("status")["angle_deg"])
+        self.assertIn("error", self.call("center", confirm=True))
+        self.assertFalse(self.plan._publisher.messages)

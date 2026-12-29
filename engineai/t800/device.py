@@ -3624,7 +3624,7 @@ class JointPlanPlugin:
         self._request_id = 0
         self._state_type = None
         self._publish_lock = threading.Lock()
-        self._last_plan_id = 0
+        self._latest_plan_id = 0
         self._head_lock = threading.Lock()
         self._head_owner: str | None = None
         self._head_request_id: int | None = None
@@ -3874,28 +3874,35 @@ class JointPlanPlugin:
 
     def waist_progress(self, request_id: int) -> tuple[bool, str]:
         with self._state_lock:
-            if self._request_id > request_id:
-                return False, "plan superseded"
             feedback = self._last_state
+            if self._latest_plan_id > request_id:
+                # A replacement can only prove that the planner is clear.
+                # It can never complete the superseded waist action.
+                return self.request_is_quiescent(self._latest_plan_id, feedback), "plan superseded"
             if feedback.get("request_id") != request_id:
                 return False, ""
             if feedback["status"] in (self._state_type.STATUS_DISABLED, self._state_type.EXITING):
                 return False, "planner disabled or exiting"
             return self.request_is_quiescent(request_id, feedback), ""
 
+    def waist_blocker(self) -> str:
+        # A direct arm or torso plan has no head lease and may still await
+        # its first echo. Ignore late IDLE frames for older requests.
+        with self._state_lock:
+            if self._latest_plan_id:
+                if not self.request_is_quiescent(self._latest_plan_id, self._last_state):
+                    return "joint planner has not confirmed idle"
+            elif self._last_state.get("status", self._state_type.IDLE) != self._state_type.IDLE:
+                return "joint planner is not idle"
+        return "joint planner is occupied" if self.head_status()["owner"] else ""
+
     def acquire_waist(self) -> dict | None:
-        # The head lease already excludes every planner writer. A direct arm
-        # or torso plan, however, has no lease and may still await its first echo.
         if not self._publish_lock.acquire(blocking=False):
             return {"error": "joint planner is publishing"}
         try:
-            with self._state_lock:
-                current = self._last_state.get("request_id")
-                if self._last_plan_id or current is not None:
-                    if (current is None or current < self._last_plan_id
-                            or self._last_state["status"] != self._state_type.IDLE
-                            or (current and current not in self._quiescent_requests)):
-                        return {"error": "joint planner has not confirmed idle"}
+            blocked = self.waist_blocker()
+            if blocked:
+                return {"error": blocked}
             return self.acquire_head("waist")
         finally:
             self._publish_lock.release()
@@ -4047,7 +4054,7 @@ class JointPlanPlugin:
         with self._state_lock:
             self._last_request = request
             if action != "cancel":
-                self._last_plan_id = request["request_id"]
+                self._latest_plan_id = max(self._latest_plan_id, request["request_id"])
         return {**request, "state": "requested", "published": True}
 
     def _on_state(self, msg) -> None:
@@ -4060,6 +4067,7 @@ class JointPlanPlugin:
         }
         with self._state_changed:
             self._request_id = max(self._request_id, int(msg.request_id))
+            self._latest_plan_id = max(self._latest_plan_id, payload["request_id"])
             self._last_state = payload
             if self._state_type is not None and int(msg.status) == int(self._state_type.EXECUTING):
                 self._executing_requests.add(int(msg.request_id))

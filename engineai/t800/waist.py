@@ -97,7 +97,7 @@ class WaistPlugin:
         frame, received = self.state.joint_sample()
         age = frame.get("age_sec")
         sample = waist_feedback(frame) if age is not None and age <= MAX_AGE_S else None
-        return sample, received, age
+        return sample, received, frame
 
     def _guard(self, sample, motion):
         if self.closed or not self.enabled:
@@ -126,34 +126,41 @@ class WaistPlugin:
             return "motor or power fault"
         return ""
 
-    def _ready(self):
-        sample, _, _ = self._read()
-        error = self._guard(sample, self.state.dispatch("motion_state", {}))
+    def _start_error(self, sample, frame, motion):
+        error = self._guard(sample, motion)
         if error:
-            return None, error
+            return error
         if abs(sample[1]) > STILL_RAD_S:
-            return None, "waist is moving"
-        legs = self.state.dispatch("joints", {})["joints"][:INDEX]
-        if len(legs) != INDEX or any(not abs(j["dq"]) <= 0.2 for j in legs):
-            return None, "leg feedback unavailable or robot moving"
-        return math.degrees(sample[0]), ""
+            return "waist is moving"
+        if any(not abs(j["dq"]) <= 0.2 for j in frame["joints"][:INDEX]):
+            return "leg feedback unavailable or robot moving"
+        if not _t800_acp_status()["configured"]:
+            return "ACP transport unavailable"
+        return ""
+
+    def _ready(self):
+        sample, _, frame = self._read()
+        error = self._start_error(sample, frame, self.state.dispatch("motion_state", {}))
+        return math.degrees(sample[0]) if sample else None, error
 
     def dispatch(self, action, args):
         if action == "stop":
             return self.halt()
         if action in ("start", "info", "status"):
             with self.admission_lock:
-                sample, _, age = self._read()
+                sample, _, frame = self._read()
                 motion = self.state.dispatch("motion_state", {})
                 move = self.active
                 result = {"state": "ready", "angle_deg": math.degrees(sample[0]) if sample else None,
-                          "age_s": age, "motion_enabled": self.enabled, "last_result": dict(self.last),
-                          "motion": motion.get("current_motion_task"), "blocked": self._guard(sample, motion)}
+                          "age_s": frame.get("age_sec"), "motion_enabled": self.enabled, "last_result": dict(self.last),
+                          "motion": motion.get("current_motion_task")}
                 if action == "status" and not move:
                     blockers = self.group.blocking_outputs()
                     result["blocking_outputs"] = blockers
                     if blockers:
                         result["blocked"] = "motion output active"
+                    else:
+                        result["blocked"] = self._start_error(sample, frame, motion) or self.planner.waist_blocker()
                     if result["blocked"]:
                         result["state"] = "unavailable"
                 if move:
@@ -178,8 +185,6 @@ class WaistPlugin:
             _, error = self._ready()
             if error:
                 return {"error": error}
-            if not _t800_acp_status()["configured"]:
-                return {"error": "ACP transport unavailable"}
             busy = self.planner.acquire_waist()
             if busy:
                 return busy
