@@ -37,16 +37,18 @@ def test_switches_are_independent_and_fail_closed(value, allowed):
     ("pro", None, None, False),
     ("pro", "typo", None, False),
     ("pro", "true", None, True),
-    ("pro", "true", RuntimeError("private detail"), False),
+    ("pro", "true", "configuration", False),
+    ("pro", "true", "publisher", False),
 ])
 def test_camera_registration_preserves_pro_tools(variant, switch, failure, registered, caplog):
-    image = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
-    image["battery"] = {"enabled": False}
+    image = dict(yaml.safe_load(CONFIG.read_text(encoding="utf-8")), battery={"enabled": False})
+    if failure == "configuration":
+        image["inspection_camera"] = "private detail"
     env = {"M20_MODEL_VARIANT": variant, "M20_GAS_SENSOR_ENABLED": "false"}
     if switch is not None:
         env[ENABLE] = switch
     nodes = Mock(is_pro=variant == "pro", streams={})
-    nodes.core.create_publisher.side_effect = failure
+    nodes.core.create_publisher.side_effect = RuntimeError("private detail") if failure == "publisher" else None
     with (
         patch.object(device, "M20Nodes", return_value=nodes),
         patch.dict(os.environ, env, clear=True),
@@ -58,7 +60,7 @@ def test_camera_registration_preserves_pro_tools(variant, switch, failure, regis
     nodes.core.start.assert_called_once()
     assert "private detail" not in caplog.text
     if failure:
-        assert "Skipping inspection_camera" in caplog.text
+        assert f"Skipping inspection_camera during {failure}" in caplog.text
     elif registered:
         assert nodes.core.create_publisher.call_args.args[1] == "/test/lynx_m20/inspection_camera"
         assert nodes.core.method_calls[-1][0] == "start"

@@ -893,19 +893,23 @@ def build_plugins(config, namespace, ros2):
             battery.prepare_publisher()
             plugins.append(battery)
         if nodes.is_pro:
+            stage = "configuration validation"
             try:
                 from deep_robotics.lynx_m20.hikvision_config import camera_config
 
                 camera_cfg = camera_config(config)
                 if camera_cfg.get("enabled") is True:
+                    stage = "camera initialization"
                     from deep_robotics.lynx_m20.hikvision_camera import Camera
 
                     camera = Camera(nodes, namespace, Camera.PREFIX, camera_cfg)
+                    stage = "publisher setup"
                     camera.prepare_core()
                     plugins.append(camera)
             except Exception as exc:
+                # Import and middleware exceptions may contain private deployment details.
                 logging.getLogger(__name__).warning(
-                    "Skipping inspection_camera during registration (%s)", type(exc).__name__
+                    "Skipping inspection_camera during %s (%s)", stage, type(exc).__name__
                 )
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)

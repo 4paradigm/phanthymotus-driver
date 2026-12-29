@@ -8,17 +8,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3-pip pyt
 FROM m20-base AS camera-wheels
 ARG PYPI_MIRROR=https://pypi.org/simple/
 # Install strip only in the build stage if the ROS base does not provide it.
-RUN command -v strip >/dev/null || (apt-get update && apt-get install -y --no-install-recommends binutils)
+RUN command -v strip >/dev/null || (apt-get update && \
+    apt-get install -y --no-install-recommends binutils && rm -rf /var/lib/apt/lists/*)
 COPY requirements.arm64.lock /tmp/
 RUN python3 -m pip install --root=/wheels --ignore-installed --no-cache-dir --no-compile \
         --only-binary=:all: --require-hashes -i ${PYPI_MIRROR} -r /tmp/requirements.arm64.lock && \
-    find /wheels -type f -path '*/av/*.so' -exec strip --strip-debug {} +
+    find /wheels -type f \( -path '*/av/*.so' -o -path '*/yaml/*.so' \) \
+        -exec strip --strip-unneeded {} +
 
 FROM m20-base AS driver
 ARG DEEP_ROBOTICS_MSG_REV=a0d1a29eec5c4db5a9107595bb51e3be8122b86c
 ARG DEEP_ROBOTICS_MSG_SHA256=1d268a76e80af8ea5aa3dc28de0c236de87bce55a5d397fdad1e23515f02a537
 COPY --from=camera-wheels /wheels/ /
-RUN python3 -B -c "import av, yaml; av.Codec('h264', 'r'); av.Codec('hevc', 'r'); av.Codec('mjpeg', 'w')"
+RUN python3 -B -c "import av, yaml; yaml.load('{}', Loader=yaml.CSafeLoader); av.Codec('h264', 'r'); av.Codec('hevc', 'r'); av.Codec('mjpeg', 'w')"
 COPY deep-robotics-msg-${DEEP_ROBOTICS_MSG_REV}.zip /tmp/deep-robotics-msg.zip
 RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -c - && \
     mkdir -p /lynx_m20_ws/src && \

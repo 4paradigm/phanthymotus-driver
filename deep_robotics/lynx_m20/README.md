@@ -134,7 +134,7 @@ Compose 可能已创建空目录供其他卡片正常启动。放入凭据前确
 - `config` 仅调整 `preview_width`、`preview_height` 和 `target_fps`。默认上限 704×576、25 fps。画面按比例缩小，不裁剪或放大。编码时宽高分别向下取偶数，最小为 2 像素。实际尺寸见 `info` 的 `preview_dimensions`。按单调时钟记录的到达时间限帧，流时间戳缺失时仍有效。运行中先校验参数和凭据，失败时保留现有流。工作线程重启失败时恢复原配置，排查后重新启动。
 - `stop` 取消尚未完成的启动，等待工作线程最多 2.5 秒。取帧轮询最多 0.2 秒，终止、强制退出、回收读取线程各 0.5 秒，余下 0.8 秒供调度和清理。关闭失败时停止重连并保留原始诊断。即使在启动中途遇到此类故障，也应查看 `info` 并再次停止，确认资源释放后再启动。
 
-`camera_info.id` 固定为 `deeprobotics/lynx-m20/inspection_camera`，供下游按相机身份查表。宽高取自最近发布的 JPEG，首帧前未知。`header.stamp` 采用发布时驱动主机的 Unix 时间，时区显示由 Dashboard 处理。画面内的 OSD 时间来自相机，驱动不修改相机时区。
+`camera_info.id` 固定为 `deeprobotics/lynx-m20/inspection_camera`，供下游按相机身份查表。宽高取自最近发布的 JPEG，首帧前未知。修改预览尺寸后，下游应在收到新帧后重新查询 `info`，以免沿用旧尺寸。`header.stamp` 采用发布时驱动主机的 Unix 时间，时区显示由 Dashboard 处理。画面内的 OSD 时间来自相机，驱动不修改相机时区。
 
 ### Standard 和 Pro 共用镜像的取舍
 
@@ -144,7 +144,9 @@ M20 Standard 和 Pro 继续共用一个 `linux/arm64` 镜像。机型和选配�
 
 主线的 `common/ffmpeg.py` 负责定位编码器。若通过 FFmpeg 命令行的 `-i` 参数传入带认证信息的 RTSP 地址，凭据会出现在进程参数中。M20 通过标准输入传入启动参数，由子进程使用 PyAV 在进程内拼接地址。标准输出只传长度前缀和 JPEG，标准错误输出丢弃，防止泄露认证地址。
 
-本地开发使用 `requirements.txt`。ROS Humble 镜像仅使用 `requirements.arm64.lock` 校验 CPython 3.10 ARM64 安装包的 SHA-256。构建阶段使用 `strip` 去除 PyAV 扩展的调试信息，保留配套的 libav 库。基础镜像缺少 `strip` 时才在构建阶段安装 `binutils`。运行阶段只从构建阶段复制安装好的 Python 依赖，再检查 H.264、HEVC 解码器和 MJPEG 编码器。升级依赖或更换 Python 版本时同步核对安装包哈希和镜像体积。
+本地开发使用 `requirements.txt`。ROS Humble 镜像按 `requirements.arm64.lock` 校验 CPython 3.10 ARM64 安装包的 SHA-256。构建阶段用 `strip --strip-unneeded` 去除 PyAV 和 PyYAML 扩展的调试信息与非必需符号，保留配套的 libav 库。仅在构建阶段缺少 `strip` 时安装 `binutils`。运行镜像单独复制依赖层，再检查 PyYAML 解析、H.264 和 HEVC 解码器以及 MJPEG 编码器。升级依赖或更换 Python 版本时同步核对安装包哈希和镜像体积。
+
+压缩增量对应首次拉取或缓存失效的成本。依赖层放在驱动源码之前，升级时只要该层摘要不变且本地仍有缓存，[Docker 就能复用已有层](https://docs.docker.com/reference/cli/docker/image/pull/)。缓存不会消除已安装文件的磁盘占用。
 
 ### Pro 交付前复核
 
