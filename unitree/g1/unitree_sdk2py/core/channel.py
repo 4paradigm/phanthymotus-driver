@@ -1,4 +1,5 @@
 import logging
+from contextlib import closing
 import time
 from typing import Any, Callable
 import threading
@@ -39,24 +40,37 @@ class Channel:
     """
     class __Reader:
         def __init__(self):
+            self.__closeLock = threading.Lock()
             self.__reader = None
             self.__handler = None
             self.__queue = None
-            self.__queueEnable = False
             self.__threadEvent = None
             self.__threadReader = None
+            self.__threadTake = None
         
         def Init(self, participant: DomainParticipant, topic: Topic, qos: Qos = None, handler: Callable = None, queueLen: int = 0):
             if handler is None:
                 self.__reader = DataReader(participant, topic, qos)
+            elif queueLen > 0:
+                # A queued SDK callback (including RPC replies) must not take
+                # and decode samples on CycloneDDS's shared receive thread.
+                # Keep the existing handler queue, capacity and overflow policy.
+                self.__reader = DataReader(participant, topic, qos)
+                self.__queue = BQueue(queueLen)
+                self.__threadEvent = Event()
+                args = (self.__queue, self.__threadEvent)
+                try:
+                    self.__threadReader = Thread(target=self.__ChannelReaderThreadFunc,
+                                                 args=(*args, handler), name="ch_reader", daemon=True)
+                    self.__threadTake = Thread(target=self.__TakeQueued, args=(*args, self.__reader),
+                                               name="ch_take", daemon=True)
+                    self.__threadReader.start()
+                    self.__threadTake.start()
+                except Exception:
+                    self.Close()
+                    raise
             else:
                 self.__handler = handler
-                if queueLen > 0:
-                    self.__queueEnable = True
-                    self.__queue = BQueue(queueLen)
-                    self.__threadEvent = Event()
-                    self.__threadReader = Thread(target=self.__ChannelReaderThreadFunc, name="ch_reader", daemon=True)
-                    self.__threadReader.start()
                 self.__reader = DataReader(participant, topic, qos, Listener(on_data_available=self.__OnDataAvailable))
 
         def Read(self, timeout: float = None):
@@ -80,14 +94,40 @@ class Channel:
             return self.__reader.take_iter(timeout=duration(seconds=timeout))
 
         def Close(self):
-            if self.__reader is not None:
-                del self.__reader
+            # An in-flight handler and its owner can both request close.
+            # Join outside the lock, using only this subscription's objects.
+            with self.__closeLock:
+                stopped, queue = self.__threadEvent, self.__queue
+                workers = self.__threadTake, self.__threadReader
+                reader = self.__reader
+            if stopped is not None:
+                stopped.set()
+                queue.Interrupt()
+                for thread in workers:
+                    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+                        thread.join()
+                queue.Clear()
+            with self.__closeLock:
+                if reader is self.__reader and stopped is self.__threadEvent:
+                    self.__threadEvent = self.__queue = None
+                    self.__threadTake = self.__threadReader = None
+                    self.__reader = None
 
-            if self.__queueEnable:
-                self.__threadEvent.set()
-                self.__queue.Interrupt()
-                self.__queue.Clear()
-                self.__threadReader.join()
+        @staticmethod
+        def __TakeQueued(queue, stopped, reader):
+            while not stopped.is_set():
+                try:
+                    with closing(reader.take_iter(timeout=duration(seconds=.1))) as samples:
+                        for sample in samples:
+                            if stopped.is_set():
+                                return
+                            if sample is not None and not isinstance(sample, InvalidSample):
+                                queue.Put(sample)
+                except TimeoutError:
+                    continue
+                except Exception:
+                    _log.warning("[Reader] queued take failed", exc_info=True)
+                    stopped.wait(.1)
 
         def __OnDataAvailable(self, reader: DataReader):
             samples = []
@@ -103,7 +143,7 @@ class Channel:
                 _log.warning("[Reader] take sample error", exc_info=True)
                 return
 
-            if samples is None:
+            if not samples:
                 return
 
             # check invalid sample        
@@ -111,17 +151,15 @@ class Channel:
             if isinstance(sample, InvalidSample):
                 return
 
-            # do sample
-            if self.__queueEnable:
-                self.__queue.Put(sample)
-            else:
-                self.__handler(sample)
+            self.__handler(sample)
 
-        def __ChannelReaderThreadFunc(self):
-            while not self.__threadEvent.is_set():
-                sample = self.__queue.Get()
-                if sample is not None:
-                    self.__handler(sample)
+        @staticmethod
+        def __ChannelReaderThreadFunc(queue, stopped, handler):
+            while not stopped.is_set():
+                # Bound the wait even if Close interrupts just before Get.
+                sample = queue.Get(timeout=.1)
+                if sample is not None and not stopped.is_set():
+                    handler(sample)
 
     """
     " internal class __Writer
@@ -199,6 +237,13 @@ class Channel:
         self.__writer.Init(self.__participant, self.__topic, qos, self.__name)
 
     def SetReader(self, qos: Qos = None, handler: Callable = None, queueLen: int = 0):
+        # Protect successive unkeyed replies until the decoder runs. Do not
+        # enlarge histories for latest-state sensors or large point clouds.
+        if (qos is None and handler is not None and queueLen > 0
+                and (self.__name.startswith('rt/api/')
+                     or self.__name in ('rt/slam_info', 'rt/slam_key_info', 'rt/audio_msg'))):
+            from cyclonedds.qos import Policy
+            qos = Qos(Policy.History.KeepLast(queueLen))
         self.__reader.Init(self.__participant, self.__topic, qos, handler, queueLen)
         
     def Write(self, sample: Any, timeout: float = None):

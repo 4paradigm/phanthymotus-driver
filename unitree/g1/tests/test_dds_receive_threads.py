@@ -155,6 +155,9 @@ def _check_readers(producer, output, errors):
     sdk_workers = [thread for thread in threading.enumerate()
                    if thread not in threads_before and thread.name == 'ch_reader']
     assert len(sdk_workers) == 1
+    receivers = [thread for thread in threading.enumerate()
+                 if thread not in threads_before and thread.name == 'ch_take']
+    assert len(receivers) == 1
     samples = []
     last_tick = None
     try:
@@ -199,6 +202,7 @@ def _check_readers(producer, output, errors):
         assert not other_worker.is_alive() and other._channel is None
         sdk_callback.Close()  # Restored SDK readers are closed exactly once.
         assert all(not thread.is_alive() for thread in sdk_workers)
+        assert not receivers[0].is_alive()
         DataReader.take = original_take
         DataReader.__init__ = original_init
 
