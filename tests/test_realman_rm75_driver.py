@@ -1398,7 +1398,7 @@ class RealManRM75CartesianPluginTests(unittest.TestCase):
 
     def _real_cartesian_plugin(self):
         # 真机配置：官方 MDH 几何（肩高 240.5、臂展 650）+ 夹爪 TCP 工具长度 222.5。
-        return self.device.CartesianPlugin(
+        plugin = self.device.CartesianPlugin(
             self.client, {
                 "safety": dict(self.FAST_SAFETY),
                 "cartesian": {"enabled": True, "max_radius_mm": 640, "shoulder_height_mm": 240.5,
@@ -1406,6 +1406,9 @@ class RealManRM75CartesianPluginTests(unittest.TestCase):
             },
             arm_plugin=self.arm, namespace="rm75",
         )
+        plugin._acp_callback = mock.Mock()
+        self.addCleanup(plugin.stop)
+        return plugin
 
     def test_vertical_reach_pose_is_allowed_within_shoulder_model(self):
         # 竖直朝上位姿：水平半径 0、肩部距离在臂展+工具长度包络内，
@@ -1455,6 +1458,8 @@ class RealManRM75CartesianPluginTests(unittest.TestCase):
                            "shoulder_height_mm": 240.5, "max_reach_mm": 650}},
             arm_plugin=arm, namespace="rm75",
         )
+        plugin._acp_callback = mock.Mock()
+        self.addCleanup(plugin.stop)
 
         result = plugin._start_cartesian("move_offset", {
             "dx_mm": 50, "dy_mm": 0, "dz_mm": 0,
