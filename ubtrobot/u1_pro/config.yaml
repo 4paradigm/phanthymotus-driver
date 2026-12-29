@@ -11,7 +11,9 @@ ros:
   cyclonedds_uri: "<CycloneDDS><Domain><General><Interfaces><NetworkInterface name='lo'/></Interfaces><AllowMulticast>false</AllowMulticast></General><Discovery><MaxAutoParticipantIndex>200</MaxAutoParticipantIndex></Discovery><Tracing><Verbosity>severe</Verbosity><OutputFile>/dev/null</OutputFile></Tracing></Domain></CycloneDDS>"
 plugins:
   face_play:
-    auto_enabled: true
+    # Fail closed by default: dragging the card onto a canvas does not move the
+    # 25-DOF face/head servos until the user opts in via Canvas card settings.
+    auto_enabled: false
     # Continue with subtle rhythmic face/head beats (`nod`, `smile`, `got_it`)
     # during long spoken replies so the robot stays visibly alive until speech ends.
     speaking_keepalive: true

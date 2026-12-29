@@ -1570,11 +1570,13 @@ class AudioPlugin:
         with self._lock:
             self.running = False
         stopped = self.stop_owned(self.PREFIX)
-        result = {"state": stopped["state"]}
+        result: dict[str, Any] = {"state": "idle"}
         if "interrupt" in stopped:
             result["interrupt"] = stopped["interrupt"]
         if "interrupt_error" in stopped:
             result["interrupt_error"] = stopped["interrupt_error"]
+        if "reason" in stopped:
+            result["reason"] = stopped["reason"]
         return result
 
     def _interrupt_active(self, active: dict) -> tuple[dict, bool]:
@@ -2386,7 +2388,8 @@ class ExpressionPlugin:
 
     def stop(self):
         self.running = False
-        return self.audio.stop_owned(self.PREFIX)
+        stopped = self.audio.stop_owned(self.PREFIX)
+        return {**stopped, "state": "idle"}
 
     def dispatch(self, action, args):
         if action == "start":
@@ -2824,7 +2827,7 @@ class FacePlayPlugin:
             return queued
         if action == "effect":
             hook = str(args.get("hook_id") or "").strip()
-            return self.arbiter.on_hook(hook)
+            return self.arbiter.on_hook(hook, after_speech=bool(args.get("after_speech")))
         if action == "info":
             active = self.audio.active_snapshot()
             info = self.arbiter.info()
@@ -3014,7 +3017,8 @@ class HeadPlugin:
 
     def stop(self):
         self.running = False
-        return self.audio.stop_owned(self.PREFIX)
+        stopped = self.audio.stop_owned(self.PREFIX)
+        return {**stopped, "state": "idle"}
 
     def dispatch(self, action, args):
         if action == "start":

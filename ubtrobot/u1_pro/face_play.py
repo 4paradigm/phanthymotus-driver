@@ -819,11 +819,11 @@ class U1FaceArbiter:
                 delay = self._settings["speaking_beat_pause_sec"]
                 self._schedule(delay, lambda seq=seq: self._continue_speaking_beat(seq))
 
-    def on_hook(self, hook: str) -> dict[str, Any]:
+    def on_hook(self, hook: str, *, after_speech: bool = False) -> dict[str, Any]:
         if hook not in self.HOOKS:
             raise ValueError(f"face_play: unknown hook {hook!r}")
         with self._lock:
-            plan = self._decide_on_hook_locked(hook)
+            plan = self._decide_on_hook_locked(hook, after_speech=after_speech)
         return self._execute_plan(plan)
 
     def release_after_speech(self, seq: int, _retries: int = 0) -> dict[str, Any]:
@@ -1085,7 +1085,7 @@ class U1FaceArbiter:
         sibling_until = sibling_last + hold_sec if math.isfinite(sibling_last) else float("-inf")
         return now < max(self._manual_until, sibling_until)
 
-    def _decide_on_hook_locked(self, hook: str) -> tuple:
+    def _decide_on_hook_locked(self, hook: str, *, after_speech: bool = False) -> tuple:
         if not self.canvas_active:
             return ("return", self._skip_locked("card_not_started"))
         if not self._settings["auto_enabled"]:
@@ -1119,6 +1119,11 @@ class U1FaceArbiter:
         if hook == "on_idle":
             self._turn_thinking_until = float("-inf")
             if self._speaking:
+                if after_speech:
+                    # Explicit speaker completion (`after_speech=True` per README_dev §System Hooks):
+                    # end speaking directly even if the LLM turn is still running tools.
+                    self._speech_open = False
+                    return self._schedule_or_finish_speech_locked(now)
                 if self._turn_open and (self._speech_open or self._is_backend_speaking(now)):
                     # Both an Agent Core turn and a TTS utterance were active; this
                     # first unmarked `on_idle` closes one producer while the other is
