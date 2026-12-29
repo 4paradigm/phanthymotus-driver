@@ -87,6 +87,15 @@ _RELIABLE_QOS = QoSProfile(
     durability=DurabilityPolicy.VOLATILE,
 )
 
+# Latest-frame camera input: avoids a 10-frame (~333 ms at 30 Hz) FIFO backlog
+# when the shared domain-0 executor falls momentarily behind raw 720p RGB frames.
+_CAMERA_LATEST_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.BEST_EFFORT,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    durability=DurabilityPolicy.VOLATILE,
+)
+
 # ── Motor ID → Joint Name 映射 ───────────────────────────────────────────────
 
 _HEAD_JOINTS = {
@@ -1057,10 +1066,10 @@ class CameraPlugin:
             if self._pub is None:
                 self._pub = self._pub_node.create_publisher(CompressedImage, self._topic, _LOW_LAT_QOS)
 
-            # Subscribe - callback just grabs the frame, doesn't encode
+            # Subscribe - callback just grabs the latest frame, doesn't encode
             if self._subscription is None:
                 self._subscription = self._sub_node.create_subscription(
-                    Image, "/ob_camera_head/color/image_raw", self._on_image_grab, _RELIABLE_QOS)
+                    Image, "/ob_camera_head/color/image_raw", self._on_image_grab, _CAMERA_LATEST_QOS)
 
             self._running = True
             self._armed_at = time.time()

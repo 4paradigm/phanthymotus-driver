@@ -40,9 +40,10 @@ class _Publisher:
 
 
 class _Subscription:
-    def __init__(self, topic, callback):
+    def __init__(self, topic, callback, qos=None):
         self.topic = topic
         self.callback = callback
+        self.qos = qos
         self.destroyed = False
 
 
@@ -59,7 +60,7 @@ class _Node:
         return pub
 
     def create_subscription(self, msg_type, topic, callback, qos):
-        sub = _Subscription(topic, callback)
+        sub = _Subscription(topic, callback, qos)
         self.subscriptions_created.append(sub)
         return sub
 
@@ -115,10 +116,13 @@ def _load_device_module():
 
     class QoSProfile:
         def __init__(self, **kwargs):
-            pass
+            self.__dict__.update(kwargs)
 
     class Enum:
-        BEST_EFFORT = RELIABLE = KEEP_LAST = VOLATILE = 0
+        BEST_EFFORT = 1
+        RELIABLE = 2
+        KEEP_LAST = 3
+        VOLATILE = 4
 
     rclpy.node.Node = _Node
     rclpy.qos.QoSProfile = QoSProfile
@@ -381,3 +385,12 @@ def test_start_reports_error_when_the_vision_stack_is_missing(camera):
     assert result["state"] == "error", \
         "a failed start must not report a healthy state"
     assert not camera.plugin._running
+
+
+def test_camera_subscription_uses_best_effort_depth_one(camera):
+    camera.plugin.dispatch("start", {})
+    sub, = camera.plugin._sub_node.subscriptions_created
+    assert sub.topic == "/ob_camera_head/color/image_raw"
+    assert sub.qos.depth == 1
+    assert sub.qos.reliability == 1  # BEST_EFFORT
+    assert sub.qos.history == 3      # KEEP_LAST
