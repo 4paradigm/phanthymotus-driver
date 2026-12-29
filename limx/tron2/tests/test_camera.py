@@ -84,6 +84,8 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
                 await response.write(b'--frame--\r\n')
             else:
                 for _ in range(100):
+                    if mode == 'disconnect_on_switch' and self.mode != mode:
+                        break
                     await response.write(PART)
                     await asyncio.sleep(.01)
         except (ConnectionError, RuntimeError): pass
@@ -137,9 +139,12 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.camera.info()['active'])
 
     async def test_stream_loss_clears_dimensions_and_reconnects(self):
-        await self.camera.call('start')
+        self.mode='disconnect_on_switch'
+        started=await self.camera.call('start')
+        self.assertTrue(started['available'])
+        self.assertEqual((started['width'],started['height']),(640,480))
+        # Close the live stream on demand, independent of timer resolution.
         self.mode='badframe'
-        # First finite valid connection closes after ~1s; next one is invalid.
         await self.wait_for(lambda:self.camera.error is not None,timeout=1.5)
         lost=self.camera.info()
         self.assertFalse(lost['available']); self.assertIsNone(lost['width'])

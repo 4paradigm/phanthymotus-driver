@@ -11,6 +11,7 @@
 | `vision_capture` | actuator，支持多实例 | 每张卡选一台相机，拍照保存 JPG，录像保存 MP4，返回文件与附件路径 |
 | `camera_depth` | sensor，支持多实例 | 每个实例选择头部或胸部，发布原生毫米深度，见 [深度部署与接口](DEPTH_INTERFACE.md) |
 | `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
+| `loco_servo` | actuator | 只读联调，接收 Navi 的 `cmd`，对照速度预览、底盘实测速度与 VMR 位姿，无硬件输出 |
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 | `base_drive` | actuator | 按 `vx`/`vy`/`vyaw` 和 `duration_s` 移动，在名义终点（速度×时长）停车，通过 ACP 完成；默认关闭 |
@@ -168,6 +169,24 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 缺失值保留 null，不补零。不推断 SOH、设计容量或充电状态。单体电压尺度依据实机原始值和总压一致性，仍需厂家明确单位确认。BMS 版本字符串仍会解析校验，但不再发布。协议、来源及限制见 [BATTERY_INTERFACE.md](BATTERY_INTERFACE.md)。
 
 关节默认 1 秒、电池默认 3 秒无有效报文即过期。断线、无效、过期或停止时清空相应数据；无关报文不刷新有效期。关节流的 `received_at_ms` 是 Driver 接收时间；`timestamp_ms` 是发布时刻。没有厂家采样时间，无法仅凭接收计数排除控制器内部数据冻结。
+
+### 只读联调 Navi 底盘速度 `loco_servo`
+
+**预览范围比 Helios 随包的实动配置更宽。** `common/control/navi_preview.py` 为跨机型比较接线、方向和限幅选用统一测试范围，未按底盘规格或实测制动距离标定。Helios 随包 `config.yaml` 中，定时移动路径的 `relative_max_linear_m_s` 为 0.3 m/s，`relative_max_angular_deg_s` 为 30°/s（约 0.524 rad/s）。例如 0.4 m/s 可在预览中出现，已超过随包实动配置的线速度上限。对照 `base_drive` 时须另查实际挂载和控制条件，预览不能证明该指令可实动。
+
+> **预览会限制 Navi 的输出。** 启动时 Navi 读取这张卡的预览限值（`limits_source=preview_policy`）。前后速度上限为 0.5 m/s，横向默认禁用时为 0，允许横移时为 0.3 m/s，偏航角速度上限为 0.75 rad/s。这些数值只用于联调，不能作为实动参数。请把 `cmd` 单独接到预览卡，确认没有实动卡订阅同一话题。换卡前先停止项目并断开预览连线。
+
+用于核对接线、速度单位和反馈时效。此卡只订阅 Core 的速度话题，读取 `loco_state` 已有缓存。它不申请控制权，不启动额外的 SDK 进程，不调用 `base_drive` 或 `loco_relative_move`。**暂停或停止预览不会刹车**，也不会打断其他卡片。
+
+1. 随包 `config.yaml` 的 `loco_servo.enabled` 默认为 `true`。旧挂载缺项时同样注册。要隐藏，在实际使用的配置文件中将这一项设为布尔值 `false`，下次启动驱动时生效。启用定时移动也不会改变本卡的只读属性，启动时要求 `dry_run=false` 会被拒绝。
+2. 在画布搜索 Helios 的 `loco_servo`，只接 Navi 的 `cmd`（第 0 个输出，`control/velocity`）。需要实际速度回传时，将 `loco_state` 的第二个输出 `state/odom` 接到 Navi 的里程计输入。Navi 的目标识别和深度来源按使用场景另接，先启动上游传感器，再启动接好线的预览和 Navi。
+3. 先看本卡 `info`。确认 `input_topic` 与 `cmd` 的话题一致、`dry_run=true`、`physical_output=false`。Navi 的 `motus.control/1` 机体系速度按 `[vx, vy, vz, wx, wy, wz]` 排列，前进、左移为正，单位 m/s，左转为正，单位 rad/s。定时移动使用的 `vyaw` 为度/秒，不能照抄。预览的横移输入沿用 `chassis_allow_lateral` 与部署变量 `HELIOS_CHASSIS_ALLOW_LATERAL` 的生效值，默认关闭。实际反馈始终保留横轴，便于发现横向偏移。
+4. 收到有效帧后 `accepted` 增加，`preview` 是限步后的速度。检查分轴归零、全零和断流过期，预览中对应轴应归零。多路输入在启动时拒绝。帧被拒时看 `rejected` 和 `reason`。通用预览限值仅用于联调，未声明 Helios 车身包络或实机速度能力。
+5. 将预览与 `feedback.vx/vy/wz` 分开看。后者只取底盘 WebSocket 的 `current_state.speed`。三轴有效时 `feedback.available=true`，不表示动作已执行。`age_ms` 自驱动收到样本起计，`source_stamp_ms` 保留底盘原始时间戳，重复帧不刷新年龄。默认 1 秒后过期，可在驱动启动前通过 `odometry_stale_timeout_s` 设置。缺速度、时间戳无效、单轴无效、解码失败或过期分别标记 `missing_speed`、`invalid_timestamp`、`invalid_axis`、`invalid`、`stale`。无效值显示为 `null`，`invalid_axes` 列出数值异常的轴。
+
+若同一连接内两帧底盘时间戳相同但速度不同，显示 `conflict`，`conflict_axes` 列出冲突轴。预览反馈与里程计的速度一并撤销，保留首次接收时间，过期后标记 `stale`。重复帧和旧帧均不能恢复速度，须收到时间戳更新的有效样本。重连时清空缓存，重新等待数据。
+
+`feedback.pose` 独立显示 VMR 里程计位置（米）、偏航角（弧度）与自身时间。SDK 缺失时显示 `sdk_unavailable`，没有可用位姿时显示 `missing_or_stale`。不以速度指令、地图坐标或零值代替缺失的反馈。仅完成离线回放与 ROS 2 隔离回环，真机反馈、急停覆盖和失联制动时限待验证。
 
 ### 定时移动 `base_drive`
 

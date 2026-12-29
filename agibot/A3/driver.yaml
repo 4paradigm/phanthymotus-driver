@@ -31,6 +31,7 @@ cards:
   - { name: vision_capture, type: actuator }
   - { name: mc_mode,         type: actuator }
   - { name: loco,           type: actuator }
+  - { name: loco_servo,     type: actuator }
   - { name: arm_control,     type: actuator }
   - { name: teleop_control,  type: actuator }
   - { name: a3_teaching,     type: actuator }

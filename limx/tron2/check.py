@@ -107,6 +107,13 @@ def run_check(timeout=20, camera=False):
             raise ValueError('Pose schema or shared physical resources differ')
     names = {tool['name'] for tool in tools}
     expected = {**dict.fromkeys(CARDS | {'battery'} | set(CAMERA_SOURCES), 'sensor'), 'loco_servo_arm':'actuator', 'loco_leg':'actuator', 'arm_control': 'actuator', 'pose': 'actuator', 'move_head': 'actuator', 'gripper': 'actuator', 'model': 'resource', 'head_visual_follow':'actuator'}
+    if 'loco_servo' in names:
+        expected['loco_servo'] = 'actuator'
+        result = rpc('tools/call', {'name':'loco_servo','arguments':{'action':'info'}})
+        preview = json.loads(result['content'][0]['text'])
+        if (result.get('isError') or health['configuration'].get('mode') != 'wheel_foot'
+                or preview.get('dry_run') is not True or preview.get('physical_output') is not False):
+            raise ValueError('Expected a wheel-foot-only read-only Navi preview')
     if not CARDS <= names or names - set(expected) or any(tool['type'] != expected[tool['name']] for tool in tools):
         raise ValueError('Expected skeleton sensor, optional camera/arm_control and model resource')
     camera_tools = {tool['name']: tool for tool in tools if tool['name'] in CAMERA_SOURCES}

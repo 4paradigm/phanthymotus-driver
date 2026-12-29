@@ -21,7 +21,7 @@ from .vision_capture import VisionCapture
 from .depth import create_depth_card
 from .estop import HeliosEstop
 from .imu import HeliosImu
-from .odometry import HeliosOdometry, chassis_feedback
+from .odometry import chassis_feedback, odometry_cards
 from .joint_move import HeliosJointMove, TOOL_NAME
 from .joint_controller import InexJointController
 from .relative_move import HeliosRelativeMove
@@ -58,7 +58,8 @@ def main():
                depth_card,
                HeliosImu(config, namespace, ros2),
                estop,
-               HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
+               *odometry_cards(config, namespace, ros2, client=chassis["speed_feedback"],
+                               lateral=base_drive.allow_lateral),
                relative_move,
                base_drive,
                HeliosJointMove(config, controller=arm_control),

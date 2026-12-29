@@ -2,7 +2,7 @@ mcp_port: 15715          # go1 用 15715
 ros_namespace: ""
 name: "Unitree Go1"
 
-# 本 bundle 只读 HighState，固定 HIGHLEVEL，不提供控制等级切换。
+# 固定 HIGHLEVEL，不提供控制等级切换。Navi 预览不向原有运动卡转发指令。
 
 plugins:
   # ── 状态卡（读同一 client 的 HighState）──
@@ -101,6 +101,8 @@ plugins:
     # forward_batch_ms 已废弃：v2 改用 Event 驱动推式转发，ROS2 回调即刻唤醒 writer 线程，无需攒批
 
 
+  loco_servo:                   # Navi 底盘速度预览与 HighState 反馈诊断，仅空跑
+    enabled: true
   loco:                         # 基础运动:三维速度 move + 站起/趴下/平衡/姿态/身高
     enabled: true
   body_pose:                    # 机身姿态/高度:set_attitude(roll/pitch/yaw)/set_body_height/set_foot_raise_height/reset(能力卡片§4.3)

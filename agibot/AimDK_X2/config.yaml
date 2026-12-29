@@ -39,6 +39,9 @@ plugins:
     enabled: true
     input_source_name: "phanthymotus"
     input_source_priority: 50
+  # 仅在 Core 域预览 Navi 速度流。关闭 locomotion 也会隐藏预览卡。
+  loco_servo:
+    enabled: true
   preset_motion:
     enabled: true
   joint_command:

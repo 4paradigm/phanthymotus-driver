@@ -542,16 +542,16 @@ def _build_loco_state(snap: dict) -> dict:
     d = {"timestamp_ms": int(time.time() * 1000),
          "control_level": snap.get("control_level", "HIGHLEVEL"),
          "fresh": bool(snap.get("fresh", False))}
-    vel = snap.get("velocity") or [0.0, 0.0, 0.0]
+    vel = snap.get("velocity") or []
     d.update({
-        "mode": snap.get("mode", 0), "mode_name": snap.get("mode_name", "unknown"),
-        "gait_type": snap.get("gait_type", 0), "gait_name": snap.get("gait_name", "unknown"),
+        "mode": snap.get("mode"), "mode_name": snap.get("mode_name", "unknown"),
+        "gait_type": snap.get("gait_type"), "gait_name": snap.get("gait_name", "unknown"),
         "foot_raise_height_m": snap.get("foot_raise_height", 0.0),
         "position_m": snap.get("position"), "body_height_m": snap.get("body_height", 0.0),
-        "velocity_body_mps": {"forward": vel[0] if len(vel) > 0 else 0.0,
-                              "lateral": vel[1] if len(vel) > 1 else 0.0},
-        "velocity_index_2_raw": vel[2] if len(vel) > 2 else 0.0,
-        "yaw_speed_rad_s": snap.get("yaw_speed", 0.0),
+        "velocity_body_mps": {"forward": vel[0] if len(vel) > 0 else None,
+                              "lateral": vel[1] if len(vel) > 1 else None},
+        "velocity_index_2_raw": vel[2] if len(vel) > 2 else None,
+        "yaw_speed_rad_s": snap.get("yaw_speed"),
     })
     return d
 
@@ -838,10 +838,10 @@ def _speed_mag(vel):
         return None
     try:
         if isinstance(vel, dict):
-            vx = float(vel.get("vx", vel.get("x", 0.0)) or 0.0)
-            vy = float(vel.get("vy", vel.get("y", 0.0)) or 0.0)
+            vx = float(vel.get("vx", vel.get("x")))
+            vy = float(vel.get("vy", vel.get("y")))
         elif isinstance(vel, (list, tuple)) and len(vel) >= 2:
-            vx, vy = float(vel[0] or 0.0), float(vel[1] or 0.0)
+            vx, vy = float(vel[0]), float(vel[1])
         else:
             return None
         return math.hypot(vx, vy)

@@ -111,9 +111,10 @@ class SdkOdometryClient:
                 stamp = reading.get("source_stamp_ns")
                 if type(stamp) is not int or stamp <= last_stamp:
                     continue
-                pose = {key: float(reading[key]) for key in ("x", "y", "yaw")}
-                if not all(math.isfinite(value) for value in pose.values()):
+                pose = {key: reading[key] for key in ("x", "y", "yaw")}
+                if not all(type(value) in (int, float) and math.isfinite(value) for value in pose.values()):
                     continue
+                pose = {key: float(value) for key, value in pose.items()}
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue
             received_s = time.monotonic()

@@ -137,10 +137,10 @@ class CoreBridge:
         except Exception as exc:
             print(f"[dds-bridge] enqueue failed topic={topic}: {exc}", flush=True)
 
-    def subscribe(self, topic, msg_type, callback, qos=5):
+    def subscribe(self, topic, msg_type, callback, qos=5, *, on_lost=None):
         """Receive a domain-42 topic in an isolated loopback-profiled process."""
         subscription = _BridgeSubscription(
-            self._ctx, self._profile, self._domain, topic, msg_type, callback, qos)
+            self._ctx, self._profile, self._domain, topic, msg_type, callback, qos, on_lost=on_lost)
         subscription.start()
         self._subscriptions.add(subscription)
         return subscription
@@ -183,8 +183,14 @@ class BridgePublisher:
         self.bridge.publish(self.topic, msg, self.msg_type)
 
 
+class UnsupportedSubscriptionType(ValueError):
+    """The subscription worker cannot resolve the requested ROS type."""
+
+
 class _BridgeSubscription:
-    def __init__(self, context, profile, domain, topic, msg_type, callback, qos):
+    START_TIMEOUT_S = 3.0
+
+    def __init__(self, context, profile, domain, topic, msg_type, callback, qos, *, on_lost=None):
         self._ctx = context
         self._profile = profile
         self._domain = domain
@@ -192,21 +198,74 @@ class _BridgeSubscription:
         self._msg_type = msg_type
         self._callback = callback
         self._qos = qos
-        self._messages = context.Queue(maxsize=8)
+        self._on_lost = on_lost
+        self._reader = None
+        if on_lost is None:
+            self._messages = context.Queue(maxsize=8)
+        else:
+            # One writer, owned only by the worker after spawn. EOF signals
+            # its death even if the last serialized sample was incomplete.
+            self._reader, self._messages = context.Pipe(duplex=False)
         self._stop = context.Event()
         self._process = context.Process(
             target=_run_subscription,
             args=(self._messages, self._stop, profile, domain, topic,
                   _type_name(msg_type), getattr(qos, "depth", qos)),
+            kwargs={"monitored": self._reader is not None},
             name="a3-core-domain-bridge-subscription", daemon=True)
-        self._thread = threading.Thread(target=self._dispatch, daemon=True,
+        dispatch = self._dispatch_monitored if self._reader is not None else self._dispatch
+        self._thread = threading.Thread(target=dispatch, daemon=True,
                                         name="a3-core-domain-bridge-dispatch")
 
     def start(self):
-        self._process.start()
-        self._thread.start()
+        try:
+            self._process.start()
+            if self._reader is not None:
+                self._messages.close()
+                if not self._reader.poll(self.START_TIMEOUT_S):
+                    print(f"[dds-bridge] no Core subscription readiness after "
+                          f"{self.START_TIMEOUT_S:g}s (worker alive={self._process.is_alive()})",
+                          flush=True)
+                    raise TimeoutError("Core subscription did not initialize")
+                status = self._reader.recv_bytes()
+                if status == b"unsupported_type":
+                    raise UnsupportedSubscriptionType(_type_name(self._msg_type))
+                if status != b"ready" or not self._process.is_alive():
+                    raise RuntimeError("Core subscription failed during initialization")
+            self._thread.start()
+        except Exception:
+            if self._reader is not None:
+                self._messages.close()
+                self._reader.close()
+            if self._process.pid is not None:
+                if self._process.is_alive():
+                    self._process.terminate()
+                self._process.join(timeout=1)
+            raise
         print(f"[dds-bridge] subscription started topic={self._topic} "
               f"pid={self._process.pid} domain={self._domain}", flush=True)
+
+    def _dispatch_monitored(self):
+        try:
+            from rclpy.serialization import deserialize_message
+            while not self._stop.is_set():
+                payload = self._reader.recv_bytes()
+                if self._stop.is_set() or not self._process.is_alive():
+                    return
+                try:
+                    self._callback(deserialize_message(payload, self._msg_type))
+                except Exception as exc:
+                    # Don't mistake callback OSError for a closed pipe. Loss
+                    # still clears the preview and requires an explicit restart.
+                    print(f"[dds-bridge] subscription callback failed topic={self._topic}: "
+                          f"{type(exc).__name__}: {exc}", flush=True)
+                    return
+        except (EOFError, OSError):
+            pass
+        finally:
+            self._reader.close()
+            if not self._stop.is_set():
+                self._on_lost()
 
     def _dispatch(self):
         from rclpy.serialization import deserialize_message
@@ -225,17 +284,19 @@ class _BridgeSubscription:
 
     def stop(self):
         self._stop.set()
-        try:
-            self._messages.put_nowait(None)
-        except queue.Full:
-            pass
+        if self._reader is None:
+            try:
+                self._messages.put_nowait(None)
+            except queue.Full:
+                pass
         self._process.join(timeout=2)
         if self._process.is_alive():
             self._process.terminate()
+            self._process.join(timeout=1)
         self._thread.join(timeout=1)
 
 
-def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_depth):
+def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_depth, *, monitored=False):
     try:
         from common import logsafe
         logsafe.install()
@@ -270,6 +331,8 @@ def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_dep
     if msg_type is None:
         print(f"[dds-bridge] unsupported subscription type={type_name} topic={topic}",
               flush=True)
+        if monitored:
+            messages.send_bytes(b"unsupported_type")
         return
     rclpy.init()
     node = Node("agibot_a3_core_bridge_subscription")
@@ -282,8 +345,10 @@ def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_dep
     reliability = (ReliabilityPolicy.BEST_EFFORT if type_name == "audio_msgs/msg/AudioChunk"
                    else ReliabilityPolicy.RELIABLE)
     qos = QoSProfile(depth=int(qos_depth), reliability=reliability)
-    node.create_subscription(msg_type, topic,
-                             lambda msg: messages.put(serialize_message(msg)), qos)
+    send = messages.send_bytes if monitored else messages.put
+    node.create_subscription(msg_type, topic, lambda msg: send(serialize_message(msg)), qos)
+    if monitored:
+        send(b"ready")
     print(f"[dds-bridge] subscriber created topic={topic} type={type_name}", flush=True)
     try:
         while rclpy.ok() and not stop.is_set():

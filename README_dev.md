@@ -1978,6 +1978,7 @@ The chain, in order:
 |---|-------|---------|
 | 1 | schema / mode / dof against the descriptor | **REJECTED** |
 | 2 | ttl expiry, stale observation, seq regression | **DROPPED** |
+| 2a | raw value bounds, only with `reject_raw_bounds=True` | **REJECTED** before arbitration |
 | 3 | priority arbitration between sources | **DROPPED** |
 | 4 | `max_delta_per_step` | **CLAMPED** (applied) |
 | 5 | position bounds, `max_velocity` | **REJECTED** |
@@ -1990,6 +1991,28 @@ The chain, in order:
 **DROPPED vs REJECTED matters.** Dropped is the network being a network — stale,
 out of order, outranked — and is counted, not reported. Rejected means somebody
 wired something up wrong, and has to be visible. Do not collapse the two.
+
+只读预览使用 `reject_raw_bounds=True`，限步前先拒绝原始越界输入。
+恢复时 `rearm` 更新最早允许的时间戳，原有序号和锁止仍有效。
+执行预检的机型可用 `validate` 先检查，再调用 `submit` 重新核对有效期并仲裁。
+
+只读 `NaviPreview` 的 `info` 按当前订阅分别记录 `accepted`、`dropped` 和
+`rejected`。迟到、重复和乱序帧只更新丢帧计数及 `last_drop_reason`，
+不清空上一帧，也不会延长原有效期。协议错误会立即清空预览，原因见 `reason`。
+预览归零不表示设备已制动。
+
+画布管理接线，负责 `start` 和 `stop`。Agent 只提供 `pause`、`resume` 和
+`info`，使用独立的 `base_preview` 资源。未声明资源的其他工具仍按全局互斥处理。
+恢复时拒绝早于恢复时间的帧，同一毫秒仍须通过原有序号检查。
+预览只接 Navi 的单路 `cmd`，来源须为 `mcp__actucore__navi`。启动时画布注入
+`input_topic`，兼容字段 `input_topics` 最多一项，若两者同时给出，话题须相同。
+画布负责项目的 `start` 和 `stop`。工具的 `x-action-params` 只列出供 Agent 使用的
+`pause`、`resume`、`info`。由 Core 限定调用入口，不能把参数列表当作驱动端授权。
+每帧核对六轴 twist、底盘资源、坐标系及分组，`control_interface` 回显也须一致。
+共用 `preview_policy` 便于在相同输入下跨机型比较方向和限步。该描述会参与
+Navi 的限值协商，不能据此给实动卡设置限值，也不能与实动卡并接。
+核对设备时应读 `feedback` 的来源、坐标系、时龄及对应轴上的实测值和已知阈值。
+反馈无有效阈值时保持未知，不用预览值代替。
 
 **Standing down is not aborting, and they need different things from you.**
 Step 7 latches: the arm hit something, so the next command is precisely the one

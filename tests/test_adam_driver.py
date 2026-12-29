@@ -66,6 +66,8 @@ class AdamStatePluginTests(unittest.TestCase):
             _topic_robot_state="/adam/state/robot",
             _topic_imu="/adam/state/imu",
             _topic_battery="/adam/state/battery",
+            _topic_leg_odom_json="/adam/state/leg_odometry",
+            _topic_leg_odom="/adam/state/odom",
             set_active=mock.Mock(),
         )
         with mock.patch.object(self.device, "_StatePublisherNode", return_value=node):
@@ -75,6 +77,11 @@ class AdamStatePluginTests(unittest.TestCase):
         plugin = self._plugin()
         tools = {tool["name"]: tool for tool in plugin.get_tools()}
 
+        self.assertEqual(
+            [{"topic": "/adam/state/leg_odometry", "format": "data/json"},
+             {"topic": "/adam/state/odom", "format": "state/odom"}],
+            tools["leg_odometry"]["topic_out"],
+        )
         self.assertEqual(
             [{"topic": "/adam/state/motors", "format": "data/json"}],
             tools["motor_state"]["topic_out"],

@@ -15,8 +15,6 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "deep_robotics/lynx_m20"
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(DRIVER))
 
 
 def load(name, path):
@@ -102,6 +100,24 @@ class DeploymentTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             bridge.CoreBridge("/nonexistent/dds-local.xml")
 
+    def test_spawned_preview_installs_logsafe_before_core_ros(self):
+        from deep_robotics.lynx_m20.loco_servo import _listen
+
+        calls = Mock()
+        ros = Mock(init=calls.init)
+        modules = {"domain_bridge": bridge, "rclpy": ros, "rclpy.qos": Mock(), "std_msgs.msg": Mock()}
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=True), \
+                patch("common.logsafe.install", calls.install):
+            _listen("/test/loopback.xml", "/navi/cmd", calls.writer, Mock(is_set=lambda: True))
+            self.assertEqual("42", os.environ["ROS_DOMAIN_ID"])
+            self.assertEqual("/test/loopback.xml", os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
+        calls.install.assert_called_once_with(check_fd=False)
+        calls.init.assert_called_once_with(domain_id=42)
+        self.assertEqual("install", calls.mock_calls[0][0])
+        calls.writer.send.assert_called_once_with(None)
+        calls.writer.close.assert_called_once_with()
+        ros.create_node.return_value.destroy_node.assert_called_once_with()
+
     def test_core_queue_does_not_replace_accepted_ordered_events(self):
         pending = queue.Queue(maxsize=2)
         self.assertTrue(bridge.enqueue_sample(pending, b"a", latest_only=False))
@@ -117,6 +133,165 @@ class DeploymentTests(unittest.TestCase):
 
 
 class RuntimeIntegrationTests(unittest.TestCase):
+    def test_preview_reader_callback_failure_invalidates_the_session(self):
+        for failure in (RuntimeError("sink failed"), OSError("callback failed")):
+            with self.subTest(failure=failure):
+                self._check_preview_reader_exit(failure)
+
+    def test_preview_reader_eof_invalidates_the_session(self):
+        self._check_preview_reader_exit("eof")
+
+    def test_preview_reader_stop_does_not_report_subscription_loss(self):
+        self._check_preview_reader_exit("stop")
+
+    def _check_preview_reader_exit(self, outcome):
+        import json
+        import threading
+        import time
+        from multiprocessing import Pipe
+        from deep_robotics.lynx_m20 import loco_servo
+
+        # Keep the actual pipe, forwarding thread and preview. Replace only
+        # the child process that would otherwise create a ROS participant.
+        reader, sender = Pipe(duplex=False)
+        self.addCleanup(reader.close)
+        self.addCleanup(sender.close)
+        ctx = Mock()
+        ctx.Pipe.return_value = (reader, Mock())
+        ctx.Event.side_effect = threading.Event
+        worker = ctx.Process.return_value
+        worker.start.side_effect = lambda: sender.send(None)
+        worker.is_alive.side_effect = lambda: not sender.closed
+        worker.join.side_effect = lambda timeout: sender.close()
+        errors, received = [], []
+        finished, first = threading.Event(), threading.Event()
+
+        class ObservedReader(threading.Thread):
+            def run(self):
+                try:
+                    super().run()
+                except Exception as exc:
+                    errors.append(exc)
+                finally:
+                    finished.set()
+
+        nodes = Mock(variant="pro", streams={"motion_info": {"robot_topic": "/MOTION_INFO"}})
+        nodes.motion_info_snapshot.return_value = (None, None, None)
+        nodes.robot.count_publishers.return_value = 0
+        card = loco_servo.build_preview(nodes)
+        self.addCleanup(card.stop)
+        receive = card._receive
+
+        def observed(session, raw):
+            received.append(raw)
+            receive(session, raw)
+            first.set()
+
+        card._receive = observed
+        with patch.object(loco_servo.multiprocessing, "get_context", return_value=ctx), \
+                patch.object(loco_servo, "threading", Mock(wraps=threading, Thread=ObservedReader)), \
+                patch.dict(os.environ, {"M20_CORE_FASTDDS_PROFILE": __file__}):
+            ready = card.dispatch("start", {"input_topic": "/navi/cmd"})
+        self.assertEqual(ready["state"], "ready")
+        now = time.time_ns() // 1_000_000
+        frame = json.dumps(dict(schema="motus.control/1", source="mcp__actucore__navi", seq=1,
+                                stamp_ms=now, obs_stamp_ms=now, ttl_ms=300, mode="twist", dof=6,
+                                values=[.2, 0, 0, 0, 0, 0]))
+        sender.send(frame)
+        self.assertTrue(first.wait(2))
+        info = card.dispatch("info", {})
+        self.assertFalse(info["feedback"]["motion_authorized"])
+        self.assertGreater(info["preview"][0], 0)
+        if outcome == "stop":
+            self.assertEqual(card.dispatch("stop", {})["state"], "idle")
+        elif outcome == "eof":
+            sender.close()
+        else:
+            card._sink.submit = Mock(side_effect=outcome)
+            sender.send(frame)
+        self.assertTrue(finished.wait(2))
+        if outcome != "stop":
+            status = card.dispatch("info", {})
+            self.assertEqual(status["state"], "error")
+            self.assertEqual(status["reason"], "subscription lost")
+            self.assertEqual(status["topic_in"], [])
+            self.assertEqual(status["preview"], [0.] * 6)
+        self.assertEqual(card.dispatch("stop", {})["state"], "idle")
+        self.assertEqual(received.count(None), 0 if outcome == "stop" else 1)
+        self.assertEqual(errors, [outcome] if isinstance(outcome, Exception) else [])
+        self.assertTrue(reader.closed)
+        worker.kill.assert_not_called()
+
+    def test_preview_registration_legacy_and_explicit_disables(self):
+        from common.vendor_runtime import DriverBundle
+        for options, expected in [({}, True), ({"loco_servo": {}}, True),
+                                  ({"loco_servo": {"enabled": False}}, False),
+                                  ({"loco_servo": {"enabled": "false"}}, False)]:
+            nodes = Mock(is_pro=False, streams={}, rtsp_streams={})
+            with patch.object(device, "M20Nodes", return_value=nodes):
+                plugins = device.build_plugins({"battery": {"enabled": False}, **options}, "m20", Mock())
+                tools = DriverBundle(plugins).get_all_tools()
+                self.assertEqual(expected, "loco_servo" in {tool["name"] for tool in tools})
+                nodes.native.send_velocity.assert_not_called()
+
+    def test_motion_feedback_reads_one_public_snapshot_and_preserves_unknown_receipt(self):
+        from deep_robotics.lynx_m20.loco_servo import feedback
+        sample = {"header": {"stamp": {"sec": 100, "nanosec": 0}},
+                  "data": {"vel_x": 0, "vel_y": 0, "vel_yaw": 0}}
+        nodes = SimpleNamespace(variant="pro", streams={"motion_info": {"robot_topic": "/MOTION_INFO"}},
+                                robot=Mock(), motion_info_snapshot=Mock(return_value=(sample, 10., None)))
+        nodes.robot.count_publishers.return_value = 1
+        with patch("time.monotonic", return_value=10.1), patch("time.time_ns", return_value=100100000000):
+            report = feedback(nodes)
+        nodes.motion_info_snapshot.assert_called_once_with()
+        self.assertEqual("unknown_receipt", report["status"])
+        self.assertFalse(report["motion_authorized"])
+
+    def test_motion_feedback_preserves_age_conflict_and_missing_axes(self):
+        import threading
+        from deep_robotics.lynx_m20.loco_servo import feedback
+        nodes = object.__new__(device.M20Nodes)
+        nodes.variant = "pro"
+        nodes.streams = {"motion_info": {"robot_topic": "/MOTION_INFO"}}
+        nodes.lock, nodes.robot = threading.Lock(), Mock()
+        nodes.values, nodes._received_at = {}, {}
+        nodes._motion_received_ns = None
+        nodes.robot.count_publishers.return_value = 1
+        self.assertEqual("missing", feedback(nodes)["status"])
+        data = {"vel_x": 0.02, "vel_y": 0, "vel_yaw": 0}
+        stamp = {"sec": 100, "nanosec": 0}
+        sample = {"header": {"stamp": stamp}, "data": data}
+        with patch("time.monotonic", return_value=10.1), patch("time.time_ns", return_value=100100000000):
+            nodes._record_stream("motion_info", sample, 10.)
+            snapshot, received_at, received_ns = nodes.motion_info_snapshot()
+            self.assertEqual((10., 100100000000), (received_at, received_ns))
+            snapshot["data"]["vel_x"] = 0
+            report = feedback(nodes)
+            self.assertEqual("fresh", report["status"])
+            self.assertEqual("above_still_limit", report["axes"]["vel_x"]["comparison"])
+            for axis in report["axes"].values():
+                self.assertEqual("preview_policy", axis["still_limit_source"])
+                self.assertEqual(0.01, axis["still_limit"])
+            self.assertFalse(report["motion_authorized"])
+            self.assertFalse(report["motion_authorized"])
+            nodes.robot.count_publishers.return_value = 2
+            self.assertEqual("conflict", feedback(nodes)["status"])
+            nodes.robot.count_publishers.return_value = 1
+            nodes._record_stream("motion_info", sample, 9.8)
+            self.assertEqual("stale", feedback(nodes)["status"])
+            sample["data"] = {"vel_y": float("nan"), "vel_x": True}
+            nodes._record_stream("motion_info", sample, 10.)
+            report = feedback(nodes)
+            self.assertEqual("incomplete_velocity", report["status"])
+            self.assertEqual("missing", report["axes"]["vel_yaw"]["comparison"])
+            self.assertEqual("invalid", report["axes"]["vel_y"]["comparison"])
+            self.assertIsNone(report["axes"]["vel_x"]["value"])
+            sample["data"] = data
+            stamp["nanosec"] = 150000000
+            nodes._record_stream("motion_info", sample, 10.1)
+        with patch("time.monotonic", return_value=10.2), patch("time.time_ns", return_value=100200000000):
+            self.assertEqual("future", feedback(nodes)["status"])
+
     def test_factory_retains_manifest_and_pro_capabilities(self):
         from common.vendor_runtime import DriverBundle
 
@@ -144,6 +319,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     plugins = device.build_plugins(config, "lynx_m20", ros2)
                     nodes = plugins[0].nodes
                     try:
+                        self.assertEqual((None, None, None), nodes.motion_info_snapshot())
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
                         extra = {"odometry", "navigation", "gas_sensor"} if variant == "pro" else set()
@@ -187,6 +363,18 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                         continue
                                     if name == "model":
                                         self.assertIn("urdf", bundle.dispatch(name, {}))
+                                        continue
+                                    if name == "loco_servo":
+                                        self.assertFalse(bundle.dispatch(name, {"action": "info"})["physical_output"])
+                                        self.assertEqual("error", bundle.dispatch(name, {"action": "start"})["state"])
+                                        card_plugin = next(p for p in plugins if hasattr(p, "_subscribe"))
+                                        with patch.object(card_plugin, "_subscribe", return_value=Mock()) as listen:
+                                            start = bundle.dispatch(name, {"action": "start", "input_topic": "/navi/cmd"})
+                                            self.assertEqual("ready", start["state"])
+                                            self.assertTrue(start["dry_run"])
+                                            listen.assert_called_once()
+                                            self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
+                                        nodes.nav_cmd_pub.publish.assert_not_called()
                                         continue
                                     if name == "joints":
                                         self.assertEqual([{"topic": f"{base}/state/joints", "format": "sensor/skeleton"}],
@@ -248,7 +436,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 bundle = DriverBundle(plugins)
                 names = {tool["name"] for tool in bundle.get_all_tools()}
                 self.assertNotIn("gas_sensor", names)
-                self.assertTrue({"state", "motion", "navigation"} <= names)
+                self.assertTrue({"state", "motion", "navigation", "loco_servo"} <= names)
+                nodes.native.send_velocity.assert_not_called()
                 self.assertIsNone(bundle.dispatch("gas_sensor", {"action": "start"}))
                 nodes.core.start.assert_called_once()
                 nodes.close.assert_not_called()

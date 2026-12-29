@@ -237,6 +237,7 @@ class AdamLegOdometry:
         self._stance = "unknown"
         self._contact = {"left": False, "right": False, "stance": "unknown"}
         self._twist_window: list[list[float | None]] = []
+        self._latest_planar = (None, None)
         self._latest_stamp_ms: int | None = None
         self._latest_update_s: float | None = None
         self._dirty = False
@@ -252,7 +253,13 @@ class AdamLegOdometry:
             self._prev_t_s = None
             self._prev_feet_world = None
             self._twist_window.clear()
+            self._latest_planar = (None, None)
             self._dirty = False
+
+    def latest_planar(self):
+        """Read the last instantaneous estimate without draining the ROS averaging window."""
+        with self._lock:
+            return self._latest_planar
 
     def update(self, motor_q: list[float], quat_wxyz: tuple[float, float, float, float],
                gyro_xyz: tuple[float, float, float] | None,
@@ -335,6 +342,7 @@ class AdamLegOdometry:
 
             self._prev_t_s = timestamp_s
             self._prev_feet_world = {"left": left_world, "right": right_world}
+            self._latest_planar = (vx, vy)
             self._twist_window.append([vx, vy, vz, wx, wy, wz])
             if len(self._twist_window) > 32:
                 self._twist_window = self._twist_window[-32:]

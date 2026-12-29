@@ -26,6 +26,7 @@ COPY resource/ /work/resource/
 COPY common/   /work/common/
 COPY main.py   /work/main.py
 COPY device.py /work/device.py
+COPY k1_feedback.py /work/k1_feedback.py
 COPY config.yaml /work/config.yaml
 COPY deploy/   /deploy/
 

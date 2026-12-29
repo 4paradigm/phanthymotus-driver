@@ -54,6 +54,7 @@ class TrajectoryTests(unittest.IsolatedAsyncioTestCase):
     def test_english_catalog_and_all_real_paths_are_prevalidated(self):
         self.assertEqual(pose.tool()['inputSchema']['properties']['pose']['enum'],['salute','wave','welcome'])
         for name in pose.LABELS:
+            self.accept_feedback()
             plan=self.adapter.pose.plan({'pose':name})
             trajectories=[f for f in plan['frames'] if f.get('kind')=='trajectory']
             self.assertEqual(len(trajectories),2 if name=='wave' else 1)
@@ -87,8 +88,10 @@ class TrajectoryTests(unittest.IsolatedAsyncioTestCase):
 
     def test_all_three_presets_are_twenty_percent_faster_than092_with_unchanged_holds_and_targets(self):
         for name in pose.LABELS:
+            self.accept_feedback()
             fast=self.adapter.pose.plan({'pose':name})
             with patch.dict(pose.MOTION_SCALES,salute=1.2,wave=1.2,welcome=1.):
+                self.accept_feedback()
                 baseline=self.adapter.pose.plan({'pose':name})
             scale=1.2 if name=='welcome' else 1.44
             for current,prior in zip(fast['frames'],baseline['frames']):
@@ -372,28 +375,93 @@ class TrajectoryTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(task,return_exceptions=True)
         await runner.cleanup()
 
-    async def test_complete_readonly_checker_accepts_current_version_and_english_catalog(self):
+    async def run_readonly_checker(self, adapter, refresh, middlewares=()):
         import check
-        from device import VERSION
-        self.assertEqual(check.VERSION,VERSION)
-        self.adapter.registered_id='offline-registered'
-        self.reader.send_moveh=AsyncMock()
-        self.reader.send_pose_servoj=AsyncMock()
-        app=web.Application();app.router.add_get('/health',self.adapter.health)
-        app.router.add_post('/mcp',self.adapter.rpc)
+        adapter.registered_id='offline-registered'
+        app=web.Application(middlewares=middlewares)
+        app.router.add_get('/health',adapter.health)
+        app.router.add_post('/mcp',adapter.rpc)
         runner=web.AppRunner(app,shutdown_timeout=.2);await runner.setup()
         site=web.TCPSite(runner,'127.0.0.1',0);await site.start()
         url='http://127.0.0.1:'+str(site._server.sockets[0].getsockname()[1])
         async def feedback():
             while True:
-                self.accept_feedback();await asyncio.sleep(.02)
+                refresh();await asyncio.sleep(.02)
         pump=asyncio.create_task(feedback())
         try:
             with patch.object(check,'BASE',url):
                 await asyncio.wait_for(asyncio.to_thread(check.run_check,3,False),6)
-            self.reader.send_movej.assert_not_awaited();self.reader.send_moveh.assert_not_awaited()
-            self.reader.send_pose_servoj.assert_not_awaited();self.reader.send_gripper.assert_not_awaited()
-            self.assertIsNone(self.adapter.motion.active);self.assertIsNone(self.adapter.head.active)
         finally:
             pump.cancel();await asyncio.gather(pump,return_exceptions=True)
             await runner.cleanup()
+
+    async def test_complete_readonly_checker_accepts_current_version_and_english_catalog(self):
+        import check
+        from device import VERSION
+        self.assertEqual(check.VERSION,VERSION)
+        self.reader.send_moveh=AsyncMock()
+        self.reader.send_pose_servoj=AsyncMock()
+        await self.run_readonly_checker(self.adapter,self.accept_feedback)
+        self.reader.send_movej.assert_not_awaited();self.reader.send_moveh.assert_not_awaited()
+        self.reader.send_pose_servoj.assert_not_awaited();self.reader.send_gripper.assert_not_awaited()
+        self.assertIsNone(self.adapter.motion.active);self.assertIsNone(self.adapter.head.active)
+
+    def wheel_foot_fixture(self):
+        from types import SimpleNamespace
+        from device import Adapter
+        from state import joint_state
+        from test_sensors import settings, info, joints
+
+        serial = 'WF_TRON2A_TEST'
+        adapter = Adapter(lambda *_: None, settings(
+            serial=serial, enabled_cards=['joints', 'loco_leg', 'loco_servo']))
+        reader = adapter.reader
+        reader.ws = SimpleNamespace(closed=False, send_json=AsyncMock())
+        self.addCleanup(reader.ws.send_json.assert_not_called)
+
+        def refresh():
+            reader.accept_info(info(serial))
+            reader.joints = joint_state(joints(q=[0.]*10, dq=[0.]*10, tau=[0.]*10,
+                                              timestamp=time.monotonic()))
+            reader.joints_at, reader.joints_received = time.monotonic(), time.time()
+        refresh()
+        return adapter, refresh
+
+    async def test_complete_readonly_checker_accepts_wheel_foot_preview_info(self):
+        adapter, refresh = self.wheel_foot_fixture()
+        with patch.object(adapter.loco_servo, 'call', wraps=adapter.loco_servo.call) as preview:
+            await self.run_readonly_checker(adapter, refresh)
+            preview.assert_awaited_once_with({'action': 'info'})
+
+    async def test_readonly_checker_rejects_inconsistent_wheel_foot_preview(self):
+        adapter, refresh = self.wheel_foot_fixture()
+
+        # Keep real tool discovery and info handling. Corrupt one response field
+        # at the HTTP boundary so a mismatched mode cannot hide the card.
+        @web.middleware
+        async def corrupt(request, handler):
+            response = await handler(request)
+            body = json.loads(response.body)
+            if request.path == '/health':
+                if key == 'mode':
+                    body['configuration']['mode'] = value
+            elif (await request.json())['params'].get('name') == 'loco_servo':
+                result = body['result']
+                if key == 'isError':
+                    result['isError'] = value
+                elif key != 'mode':
+                    content = result['content'][0]
+                    preview = json.loads(content['text'])
+                    if value is None:
+                        del preview[key]
+                    else:
+                        preview[key] = value
+                    content['text'] = json.dumps(preview)
+            return web.json_response(body, status=response.status)
+
+        for key, value in (('mode', 'sole_foot'), ('isError', True),
+                           ('dry_run', False), ('dry_run', 1), ('dry_run', None),
+                           ('physical_output', True), ('physical_output', 0), ('physical_output', None)):
+            with self.subTest(key=key, value=value):
+                with self.assertRaisesRegex(ValueError, 'wheel-foot-only read-only Navi preview'):
+                    await self.run_readonly_checker(adapter, refresh, [corrupt])

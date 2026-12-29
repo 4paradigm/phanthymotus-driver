@@ -27,7 +27,7 @@ import unittest
 import xml.etree.ElementTree as ET
 import zlib
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import call, patch
@@ -4386,8 +4386,21 @@ class RpcDispatchTests(unittest.TestCase):
                 self.assertEqual(self.nodes.wait_for_localization(),
                                  {"position": {"x": 2, "y": 3}, "angle": 0})
 
+    def _settle_test_navigation(self, spatial):
+        # The polling worker outlives dispatch. Cancel before it can post a
+        # timeout to Agent Core or to a later test's urllib stub.
+        action_id = spatial._nav_action_id
+        if action_id is None:
+            return
+        with patch.object(device, "_acp_notify") as notify:
+            spatial.dispatch("stop", {})
+        self.assertIsNone(spatial._nav_action_id)
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[:2], (action_id, "cancelled"))
+
     def test_controlled_spatial_navi_to_pose_payload(self):
         spatial = self._localized_spatial(3)
+        self.addCleanup(self._settle_test_navigation, spatial)
         self.transport.responses["PncService"] = {"task_id": 7}
         spatial.dispatch("navigate_to_pose", {"map_id": 3, "x": 1.5, "y": -2.0, "yaw": 0.3})
         (url, body), = self.transport.calls_to("PncService", "PlanningNaviToPose2D")
@@ -4410,9 +4423,14 @@ class RpcDispatchTests(unittest.TestCase):
 
     def test_controlled_spatial_control_reuses_last_task_id(self):
         spatial = self._localized_spatial(1)
+        self.addCleanup(self._settle_test_navigation, spatial)
         self.transport.responses["PncService"] = {"task_id": 9}
-        spatial.dispatch("navigate_to_pose", {"map_id": 1, "x": 1, "y": 0, "yaw": 0})
-        spatial.dispatch("stop_nav", {})
+        with patch.object(device, "_acp_notify") as notify:
+            result = spatial.dispatch("navigate_to_pose", {"map_id": 1, "x": 1, "y": 0, "yaw": 0})
+            spatial.dispatch("stop_nav", {})
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[:2], (result["action_id"], "cancelled"))
+        self.assertIsNone(spatial._nav_action_id)
         (_, body), = self.transport.calls_to("PncService", "ActionCancel")
         self.assertEqual(body["task_id"], 9)
 
@@ -4615,6 +4633,7 @@ class RpcDispatchTests(unittest.TestCase):
             (action_id, status, result, tool))
         try:
             spatial = self._localized_spatial(1)
+            self.addCleanup(self._settle_test_navigation, spatial)
             spatial._NAV_POLL_INTERVAL_S = 5.0  # keep both workers polling
             responses = iter([{"task_id": 11, "data": {"state": "running"}},
                               {"task_id": 12, "data": {"state": "running"}}])
@@ -4916,7 +4935,7 @@ class RpcDispatchTests(unittest.TestCase):
         spatial = self._localized_spatial(3)
         with tempfile.TemporaryDirectory() as folder:
             spatial.waypoint_db = Path(folder) / "waypoints.sqlite3"
-            with sqlite3.connect(spatial.waypoint_db) as db:
+            with closing(sqlite3.connect(spatial.waypoint_db)) as db, db:
                 db.execute("CREATE TABLE waypoints (map_id TEXT, name TEXT, pose TEXT, PRIMARY KEY(map_id, name))")
                 db.execute("INSERT INTO waypoints VALUES ('3', '旧入口', '{}')")
             original, = waypoints(spatial, {})["waypoints"]
@@ -7211,6 +7230,70 @@ class ExtCameraTests(unittest.TestCase):
         finally:
             nodes._jazzy_relay = previous_relay
             self.card._relay_error = None
+
+    def test_legacy_relay_preserves_counters_without_heartbeat_or_cached_freshness(self):
+        status = Path(self._temp.name) / "status.json"
+        stream = "chest_front_d457_rgb"
+        mtime_ns = 1_700_000_000_000_000_000
+        timestamp = time.time()
+        with patch.object(self.card.nodes, "_jazzy_relay", True), patch.dict(os.environ, {
+            "A3_RELAY_CONTROL_FILE": str(status.with_name("active_streams")),
+            "A3_RELAY_STATUS_FILE": str(status),
+        }):
+            self._configure("card-a", stream)
+            self.card.dispatch("start", {"instance_id": "card-a"})
+            for emitted, alive in ((1, True), (2, False), (3, False), (4, True), (5, True)):
+                payload = {"streams": {stream: {"emitted": emitted, "failures": 1}},
+                           "preview": {"max_fps": 9.0}}
+                if alive:
+                    payload["timestamp"] = timestamp
+                status.write_bytes(json.dumps(payload).encode().ljust(256))
+                os.utime(status, ns=(mtime_ns, mtime_ns))
+                self.assertEqual((status.stat().st_size, status.stat().st_mtime_ns), (256, mtime_ns))
+                info = self.card.dispatch("info", {"instance_id": "card-a"})
+                self.assertEqual(alive, info["relay_alive"])
+                self.assertEqual(emitted, info["relay_emitted"])
+                self.assertEqual(1, info["relay_failures"])
+                self.assertEqual(9.0, info["fps"])
+                if not alive:
+                    self.assertEqual("error", info["state"])
+                    self.assertIn("心跳超时", info["error"])
+            for invalid in (None, True, "unknown", float("inf"), float("nan")):
+                status.write_text(json.dumps({"timestamp": invalid}), encoding="utf-8")
+                self.assertIsNone(device._relay_status())
+
+    def test_relay_heartbeat_rewrites_with_identical_mtime_and_size(self):
+        status = Path(self._temp.name) / "status.json"
+        mtime_ns = 1_700_000_000_000_000_000
+
+        def rewrite(payload):
+            status.write_bytes(payload.encode("utf-8").ljust(64))
+            os.utime(status, ns=(mtime_ns, mtime_ns))
+            stat = status.stat()
+            self.assertEqual((stat.st_mtime_ns, stat.st_size), (mtime_ns, 64))
+            return self.card.dispatch("info", {"instance_id": "card-a"})
+
+        with patch.object(self.card.nodes, "_jazzy_relay", True), patch.dict(os.environ, {
+            "A3_RELAY_CONTROL_FILE": str(status.with_name("active_streams")),
+            "A3_RELAY_STATUS_FILE": str(status),
+        }):
+            self._configure("card-a", "chest_front_d457_rgb")
+            self.card.dispatch("start", {"instance_id": "card-a"})
+            fresh = json.dumps({"timestamp": time.time()})
+            stale = json.dumps({"timestamp": time.time() - device.RELAY_HEARTBEAT_TIMEOUT_SECONDS - 2})
+            for payload in (stale, '{"timestamp":', '{"timestamp":NaN}', '[]'):
+                with self.subTest(payload=payload):
+                    self.assertTrue(rewrite(fresh)["relay_alive"])
+                    invalid = rewrite(payload)
+                    self.assertEqual(invalid["state"], "error")
+                    self.assertFalse(invalid["relay_alive"])
+                    if payload == stale:
+                        self.assertIn("心跳超时", invalid["error"])
+                    else:
+                        self.assertIsNone(device._relay_status())
+                    restored = rewrite(fresh)
+                    self.assertEqual(restored["state"], "running")
+                    self.assertTrue(restored["relay_alive"])
 
     def test_preview_config_from_yaml_and_env_overrides(self):
         plugins, _ = self._build(extra_cfg={

@@ -2,16 +2,46 @@
 
 > 一张"卡片" = Driver 暴露的一个 MCP 工具 = 平台画布上一个可拖拽、可被大模型单独调用的能力。
 >
-> 本 bundle 当前发布 **24 张卡**：11 张传感卡（sensor）+ 9 张控制卡（actuator）+ 1 张资源卡（resource）+ 3 张独立视觉卡。
-> **4 个聚合文件**：`sensors.py`（11 张）/ `controllers.py`（5 张）/ `ext_devices.py`（4 张）/ `camera.py`（RGB/depth/pointcloud 三张卡），每张卡仍然是自包含的类 + 工厂函数，方便按组评审、多人并行不撞车。
+> 默认注册 **26 张卡**，含只读 Navi 底盘速度预览 `loco_servo`。运动卡 `loco` 与预览卡分开，调用前请核对卡名。
 > 目的有二：① 把这些卡干净地上架；② 作为后来者新增其它卡片的开发起点 —— 怎么加卡见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 实现基座
 
 - 官方原始 `unitree_legged_sdk`（Go1 分支 v3.8.6）的 pybind11 模块 `robot_interface`（`HighCmd`/`HighState`）。镜像内 `cmake -DPYTHON_BUILD=ON` 按容器 python 版本构建，**rclpy 可同进程共存** → 状态卡发 ROS2 topic 在画布渲染。
 - 所有卡共用**同一个** raw SDK client（`go1_sdk_client.py` → `sdk_proxy.py` 子进程）：唯一的 UDP 收发线程，把 `HighState` 解析成一份线程安全的 `snapshot()`；状态卡只读 `snapshot()` 的不同切片，控制卡（如 `loco`）经该 client 的下发原语（`move`/`stop_move`）发 `HighCmd`。
-- 无 `robot_interface` / 无真机时自动 **STUB**（不收发、`fresh=false`），MCP server 仍能起、注册、列 tool，方便无硬件时跑通链路。
+- 无 `robot_interface` 时自动 **STUB**（不收发、`fresh=false`）。有 SDK 时即使设备不在线，原客户端仍会发送心跳。仅收到新高层状态包才更新接收时间。
 - 固定 **HIGHLEVEL**（读 `HighState` / 下发 `HighCmd`）。控制卡须上真机验证量程+安全后才能上架（见 CONTRIBUTING.md §4）。
+
+## Navi 底盘速度联调（只读）
+
+> **预览会限制 Navi 的输出。** 启动时 Navi 读取这张卡的预览限值（`limits_source=preview_policy`）。前后速度上限为 0.5 m/s，横向为 0.3 m/s，偏航角速度上限为 0.75 rad/s。这些数值只用于联调，不能作为实动参数。请把 `cmd` 单独接到预览卡，确认没有实动卡订阅同一话题。换卡前先停止项目并断开预览连线。
+
+1. 在 Go1 驱动中搜索 `loco_servo`，把 Navi 的 `cmd` 输出接到它唯一的 `control/velocity` 输入。不要接 `head_cmd`，也不要为联调调用 `loco.move`。随包 `config.yaml` 和缺少该卡的旧 `CONFIG_PATH` 挂载默认启用。要隐藏卡片，把 `plugins.loco_servo.enabled` 设为 `false`，下次驱动启动时生效。
+2. 驱动启动时仅注册卡片。画布启动卡片后，驱动在 Core 所在 ROS 2 域订阅接入话题，默认域为 42。缺失接线、多路接线、订阅失败或尝试 `dry_run=false` 启动时返回错误。用 `info` 核对 `topic_in`、`dry_run=true` 和 `physical_output=false`。
+3. 检查 `accepted`、`rejected`、`reason` 和 `preview`。六轴顺序为 `vx, vy, vz, wx, wy, wz`，前后和横向用 m/s，偏航用 rad/s，其余三轴须为零。单帧按预览策略限步，零值立即归零。暂停、断流到期或停止后查询应见零预览。停止只关闭订阅，不能刹车、撤销其他卡的动作或解除保护。
+4. 对照 `info.feedback`。前后 `vx_m_s`、横向 `vy_m_s` 来自 `HighState.velocity[0:2]`，偏航 `wz_rad_s` 来自 `HighState.yawSpeed`。同一包还记录 `mode` 与 `gait_type`。读共享缓存不等待 SDK 请求队列。预览值不写入反馈。收包正常也不能证明机器人按指令运动。
+
+SDK 诊断的 `preview_write_drops` 统计当前进程中缓存正被读取而跳过写入的次数。
+这时保留原有样本和接收时间，不把旧数据当作新反馈。它与 Navi 接收端丢帧计数 `dropped` 分开。
+
+接收判据见 [UDPState 定义](unitree_legged_sdk/include/unitree_legged_sdk/comm.h)
+和 [Python 绑定](unitree_legged_sdk/python_wrapper/python_interface.cpp)。
+驱动初始化时，若导入的旧版 `robot_interface` 缺少 `udpState.RecvCount`，会在日志中提示一次。
+此时 `Recv()=0` 无法确认收到新包，状态卡和速度预览都不会据此更新时间。先核对镜像与随包 SDK 绑定，
+不要把没有更新的读数当作静止。模式和步态按 `HighState` 的无符号单字节整数显示，缺失或非法时为 `null`。
+随包 amd64 SDK 的隔离回环中，无包时 `Recv()=-1`，三次校验失败时均为 `-3`，
+`RecvCRCError` 依次为 1、2、3，`RecvCount` 全程为 0。
+这些结果只覆盖无包和错误包。未用设备验证有效高层包及其断流后的计数，也未验证
+ARM64 库对此的行为。时间按本地接收计算，不据此推断设备采样时刻或停稳。
+
+| `feedback.status` | 如何判断 |
+|---|---|
+| `received` | 三轴齐全，`receive_age_ms` 为自容器收到高层包起的单调时钟耗时。 |
+| `incomplete` | `issues` 按轴标注 `missing` 或 `invalid`，该轴显示 `null`。 |
+| `stale` | 已达 500 ms 的本地接收窗口或时序异常，显示的是历史反馈。该窗口仅用于诊断。 |
+| `no_packet`、`sdk_unavailable`、`worker_stopped`、`busy`、`unavailable` | 尚无有效包、SDK 不可用、子进程已停、缓存忙或接口缺失。三轴均未知。 |
+
+高层包未提供可核验的设备采样时戳、急停和控制权，`sample_age_ms`、`estop`、`control_owner` 均为 `null`。未声明未经核实的整机占地、硬件死区或响应模型。仅做过离线和隔离回环测试，未验证目标机固件、实机反馈或运动。
 
 ## 卡片总览
 
@@ -34,11 +64,18 @@
 | `camera_depth` | 彩色深度图（5 机位·multiInstance） | `start` 才连对应 Nano → CompressedImage；`stop` 断开释放相机 |
 | `camera_pointcloud` | XYZ 点云与 JPEG 俯视预览（5 机位·multiInstance） | `start` 才连对应 Nano → PointCloud2；`stop` 断开释放相机 |
 
+**升级时核对运动反馈。** `loco_state` 不再把缺失的模式、步态和速度补成零。
+`mode`、`gait_type`、`velocity_body_mps.forward`、`velocity_body_mps.lateral`、
+`velocity_index_2_raw` 和 `yaw_speed_rad_s` 可能返回 `null`。仪表盘应显示“未知”，
+仅在对应数值有效时计算速度和判断静止。缺少平面速度分量时，
+`activity_monitor` 不将该样本计入运动占比，不能用 `moving_ratio` 证明底盘停稳。
+
 ### 控制卡（actuator，下发 `HighCmd` / 外设动作；须真机验证量程+安全后上架）
 
 | 卡片（= 文件） | 能力 | 关键动作 |
 |---|---|---|
 | `loco` | 基础运动 | `move`（三维速度）/ `stop_move` / `balance_stand` / `stand_up` / `stand_down` / `damp` / `recovery_stand` |
+| `loco_servo` | Navi 底盘速度联调（只读） | 接入 `cmd`，用 `info` 查看限步预览和实际收包情况 |
 | `body_pose` | 机身姿态与高度 | `set_attitude`（roll/pitch/yaw）/ `set_body_height` / `set_foot_raise_height` / `reset` |
 | `switch_gait` | 步态切换 | `idle` / `trot` / `trot_run` / `climb_stair` / `trot_obstacle`（高风险步态须 `confirm=true`） |
 | `special_motion` | 特殊动作 | `jump_yaw_left` / `straight_hand`（同步阻塞执行，须 `confirm=true`） |
@@ -101,8 +138,8 @@ go1_bundle/
 ├── sensors.py              # 状态卡合集：battery/imu/feet/fall_alarm/obstacle_range/
 │                           #   remote_controller/udp_diagnostics/loco_state/odometry/joints/
 │                           #   activity_monitor/model
-│   ── 聚合卡文件（controllers.py = 5 张）──
-├── controllers.py          # 运动控制合集：loco/body_pose/switch_gait/gesture/special_motion
+│   ── 聚合卡文件（controllers.py = 6 张）──
+├── controllers.py          # 运动控制合集及只读 loco_servo
 │   ── 聚合卡文件（ext_devices.py = 4 张）──
 ├── ext_devices.py          # 外部设备合集：beep/speaker/face_light/system_health
 │   ── 视觉卡（三合一）──

@@ -12,11 +12,14 @@ robot_interface C 扩展的 50Hz UDP 收发循环持续争 GIL，导致其他线
 import multiprocessing
 import threading
 
+from go1_sdk_client import VelocityCache, velocity_report
+
 
 # ── 子进程入口 ─────────────────────────────────────────────────────────────────
 
 def _sdk_worker(cmd_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
-                network_iface: str, target_ip: str, target_port: int, local_port: int):
+                network_iface: str, target_ip: str, target_port: int, local_port: int,
+                velocity_cache):
     """子进程：持有 Go1HighSdkClient，处理来自主进程的命令队列。"""
     from common import logsafe
     logsafe.install(check_fd=False)
@@ -27,6 +30,7 @@ def _sdk_worker(cmd_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
         target_ip=target_ip,
         target_port=target_port,
         local_port=local_port,
+        velocity_cache=velocity_cache,
     )
     client.start()
 
@@ -109,10 +113,12 @@ class SdkProxy:
         self._result_q = ctx.Queue()
         self._lock = threading.Lock()  # 串行化所有 put+get，避免乱序
         self._stopped = False
+        self._velocity_cache = VelocityCache(ctx)
 
         self._proc = ctx.Process(
             target=_sdk_worker,
-            args=(self._cmd_q, self._result_q, network_iface, target_ip, target_port, local_port),
+            args=(self._cmd_q, self._result_q, network_iface, target_ip, target_port, local_port,
+                  self._velocity_cache),
             daemon=True,
             name="go1_sdk_worker",
         )
@@ -163,6 +169,14 @@ class SdkProxy:
     def snapshot(self) -> dict:
         result = self._call("snapshot", timeout=2.0)
         return result if result is not None else {"fresh": False}
+
+    def velocity_feedback(self):
+        # 读共享内存，不在运动请求队列中排队，也不消费迟到的 RPC 回执。
+        if self._stopped or not self._proc.is_alive():
+            return velocity_report(status="worker_stopped")
+        if not self.available:
+            return velocity_report(status="sdk_unavailable")
+        return self._velocity_cache.read()
 
     def diagnostics(self) -> dict:
         result = self._call("diagnostics", timeout=2.0)

@@ -135,7 +135,7 @@ class CoreBridge:
             pending.close()
 
 
-def _publish_core(profile, domain, lanes, stop, ready):
+def configure_core(profile, domain):
     from common import logsafe
     logsafe.install(check_fd=False)
 
@@ -148,6 +148,9 @@ def _publish_core(profile, domain, lanes, stop, ready):
     os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
     os.environ["ROS_LOCALHOST_ONLY"] = "0"
 
+
+def _publish_core(profile, domain, lanes, stop, ready):
+    configure_core(profile, domain)
     import rclpy
     from rclpy.node import Node
     from rclpy.serialization import deserialize_message

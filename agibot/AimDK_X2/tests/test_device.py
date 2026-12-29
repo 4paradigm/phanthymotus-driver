@@ -8,10 +8,14 @@ verification" note in CLAUDE.md.
 
 from __future__ import annotations
 
+import json
+import math
 import sys
+import time
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 DEVICE_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = DEVICE_DIR.parent.parent
@@ -97,6 +101,7 @@ class FakeNode:
     def __init__(self, name, context=None):
         self.name = name
         self.context = context
+        self.context = context
         self.publishers = {}
         self.subscriptions = []
         self.clients = {}
@@ -138,8 +143,14 @@ class FakeQoSDurabilityPolicy:
 
 
 class FakeExecutor:
+    def __init__(self):
+        self.nodes = []
+
     def add_node(self, node):
-        pass
+        self.nodes.append(node)
+
+    def remove_node(self, node):
+        self.nodes.remove(node)
 
 
 class FakeROS2:
@@ -167,6 +178,7 @@ def _install_ros_stubs():
         "rclpy.qos",
         QoSProfile=FakeQoSProfile,
         QoSReliabilityPolicy=FakeQoSReliabilityPolicy,
+        ReliabilityPolicy=FakeQoSReliabilityPolicy,
         QoSDurabilityPolicy=FakeQoSDurabilityPolicy,
     )
     rclpy.node = sys.modules["rclpy.node"]
@@ -206,6 +218,7 @@ _install_ros_stubs()
 import yaml  # noqa: E402
 
 import device  # noqa: E402
+from common.vendor_runtime import DriverBundle  # noqa: E402
 
 
 def load_driver_yaml_cards():
@@ -333,6 +346,175 @@ class DispatchSmokeTests(unittest.TestCase):
         self.assertTrue(locomotion._registered)
         self.assertEqual(len(locomotion.nodes.locomotion_pub.published), 1)
         self.assertEqual(locomotion.nodes.locomotion_pub.published[0].forward_velocity, 0.5)
+
+
+class NaviPreviewTests(unittest.TestCase):
+    def setUp(self):
+        self.ros = FakeROS2()
+        config = yaml.safe_load((DEVICE_DIR / "config.yaml").read_text(encoding="utf8"))
+        plugins = device.build_plugins(config, config["ros_namespace"], self.ros)
+        self.nodes = plugins[0].nodes
+        self.bundle = DriverBundle(plugins)
+        self.bundle.start_all()
+        self.addCleanup(self.bundle.stop_all)
+        self.callbacks = dict(self.nodes.robot.subscriptions)
+        clock = patch("x2_feedback.time")
+        self.time = clock.start()
+        self.addCleanup(clock.stop)
+        self.time.time_ns.return_value = 100_000_000_000
+        self.time.monotonic_ns.return_value = 1_000_000_000
+
+    def call(self, action="info", **args):
+        return self.bundle.dispatch("loco_servo", {"action": action, **args})
+
+    def feedback(self):
+        data = self.call()["feedback"]
+        json.dumps(data, allow_nan=False)
+        for axis in ("x", "y", "yaw"):
+            self.assertIsNone(data[axis])
+        return data
+
+    def check_no_output(self):
+        self.assertFalse(any(pub.published for pub in self.nodes.robot.publishers.values()))
+        self.assertFalse(any(c.last_request for c in self.nodes.robot.clients.values()))
+
+    def odom(self, ms, x=0., y=0., yaw=0., child="torso_link"):
+        self.callbacks["/slam/lidar_odom"]({
+            "header": {"frame_id": "map", "stamp": {"sec": ms // 1000, "nanosec": ms % 1000 * 1_000_000}},
+            "child_frame_id": child,
+            "pose": {"pose": {"position": {"x": x, "y": y},
+                              "orientation": {"x": 0., "y": 0., "z": math.sin(yaw / 2),
+                                              "w": math.cos(yaw / 2)}}},
+            "twist": {"twist": {"linear": {"x": 0., "y": 0.}, "angular": {"z": 0.}}},
+        })
+
+    def test_packaged_legacy_disabled_and_dependent_registration(self):
+        self.assertIsNotNone(self.call())
+        for settings, present in (({}, True), ({"loco_servo": {}}, True),
+                                  ({"loco_servo": {"enabled": False}}, False),
+                                  ({"loco_servo": {"enabled": "true"}}, False),
+                                  ({"locomotion": {"enabled": False}}, False),
+                                  ({"locomotion": {"enabled": False}, "loco_servo": {"enabled": True}}, False)):
+            with self.subTest(settings=settings):
+                tools = tool_definitions(build_bundle_plugins({"plugins": settings}))
+                self.assertEqual(sum(t["name"] == "loco_servo" for t in tools), int(present))
+        meta = self.call()["control_interface"]
+        self.assertEqual(meta["units"]["angular"], "rad/s")
+        self.assertGreater(meta["limits"]["upper"][1], 0.)
+        self.assertEqual(meta["footprint"]["half_width"], .230)
+        self.assertEqual(meta["footprint"]["half_length"], .105)
+        self.assertEqual(meta["footprint"]["source"], "estimate")
+        self.check_no_output()
+
+    def test_only_one_core_input_and_no_robot_output(self):
+        topic = "/actucore/navi/cmd"
+        for args in ({}, {"input_topic": topic, "dry_run": False},
+                     {"input_topics": [topic, "/other"]}):
+            self.assertEqual(self.call("start", **args)["state"], "error")
+        self.assertEqual(self.call("start", input_topic=topic)["state"], "ready")
+        self.assertEqual(self.ros.executor_robot.nodes, [self.nodes.robot])
+        core, preview = self.ros.executor_core.nodes
+        self.assertIs(core, self.nodes.core)
+        self.assertIs(preview.context, self.ros.ctx_core)
+        self.assertFalse(preview.publishers or preview.clients)
+        [(wired, receive)] = preview.subscriptions
+        self.assertEqual(wired, topic)
+        now = time.time_ns() // 1_000_000
+        cmd = dict(schema="motus.control/1", mode="twist", dof=6, source="mcp__actucore__navi",
+                   seq=1, values=[.2, -.1, 0., 0., 0., .3], stamp_ms=now, obs_stamp_ms=now, ttl_ms=200)
+        receive(types.SimpleNamespace(data=json.dumps(cmd)))
+        info = self.call()
+        self.assertEqual(info["preview"], [.1, -.1, 0., 0., 0., .15])
+        self.assertTrue(info["dry_run"])
+        self.assertFalse(info["physical_output"])
+        self.assertEqual(self.call("stop")["state"], "idle")
+        self.assertEqual(self.ros.executor_core.nodes, [core])
+        self.assertEqual(self.call("start", input_topics=[topic])["state"], "ready")
+        receive(types.SimpleNamespace(data=json.dumps(dict(cmd, seq=2))))
+        self.assertEqual(self.call()["accepted"], 0)
+        self.check_no_output()
+
+    def test_pose_difference_rotated_into_torso_and_unknown_direct_speed(self):
+        self.assertEqual(self.feedback()["pose_interval"]["status"], "missing")
+        self.odom(99800, yaw=math.pi / 2 - .02)
+        self.assertEqual(self.feedback()["pose_interval"]["status"], "need_previous")
+        self.odom(99900, x=.01, y=.03, yaw=math.pi / 2)
+        delta = self.feedback()["pose_interval"]
+        self.assertEqual(delta["status"], "estimate")
+        self.assertEqual(delta["age_ms"], 100.)
+        self.assertAlmostEqual(delta["x"], .3)
+        self.assertAlmostEqual(delta["y"], -.1)
+        self.assertAlmostEqual(delta["yaw"], .2)
+        self.odom(99950, yaw=math.pi - .01)
+        self.odom(100000, yaw=-math.pi + .01)
+        self.assertAlmostEqual(self.feedback()["pose_interval"]["yaw"], .4)
+        self.check_no_output()
+
+    def test_invalid_pose_stamps_and_expiry_never_return_cached_speed(self):
+        self.odom(99900)
+        self.odom(99900)
+        self.assertEqual(self.feedback()["pose_interval"]["status"], "non_increasing_stamp")
+        for kwargs, status in (({"ms": 0}, "invalid_stamp"), ({"ms": 100001}, "future_stamp"),
+                               ({"ms": 99500}, "stale"), ({"ms": 99920, "child": "camera"}, "invalid_pose_or_frame"),
+                               ({"ms": 99920, "x": math.nan}, "invalid_pose_or_frame")):
+            self.odom(99900)
+            self.odom(**kwargs)
+            delta = self.feedback()["pose_interval"]
+            self.assertEqual(delta["status"], status)
+            self.assertIsNone(delta["x"])
+        self.odom(99990)
+        self.odom(100000)
+        self.time.monotonic_ns.return_value += 500_000_000
+        self.assertEqual(self.feedback()["pose_interval"]["status"], "stale")
+        self.check_no_output()
+
+    def test_torso_measurement_is_separate_from_chest_and_base_motion(self):
+        msg = {"header": {"frame_id": "base_link", "stamp": {"sec": 100, "nanosec": 0}},
+               "angular_velocity_covariance": [0.] * 9, "angular_velocity": {"z": -.25}}
+        self.callbacks["/aima/hal/imu/chest/state"](msg)
+        self.assertEqual(self.feedback()["torso_imu"]["status"], "missing")
+        torso = self.callbacks["/aima/hal/imu/torso/state"]
+        torso(msg)
+        self.assertEqual(self.feedback()["torso_imu"]["angular_z"], -.25)
+        torso(dict(msg, angular_velocity_covariance=[-1.] + [0.] * 8))
+        self.assertEqual(self.feedback()["torso_imu"]["status"], "unavailable")
+        torso(dict(msg, angular_velocity={"z": math.inf}))
+        self.assertEqual(self.feedback()["torso_imu"]["status"], "invalid_gyro")
+        torso(msg)
+        self.time.time_ns.return_value += 500_000_000
+        self.assertIsNone(self.feedback()["torso_imu"]["angular_z"])
+        self.assertEqual(self.feedback()["torso_imu"]["status"], "stale")
+        self.check_no_output()
+
+    def test_future_pose_stays_invalid_after_clock_catches_up_and_preserves_baseline(self):
+        self.odom(99950, x=.01)
+        self.odom(100050, x=1.)  # 50 ms ahead at receipt, no info until 100 ms later
+        self.time.time_ns.return_value += 100_000_000
+        self.time.monotonic_ns.return_value += 100_000_000
+        delta = self.feedback()["pose_interval"]
+        self.assertEqual(delta["status"], "future_stamp")
+        self.assertIsNone(delta["x"])
+        self.odom(100000, x=.02)
+        restored = self.feedback()["pose_interval"]
+        self.assertEqual(restored["status"], "estimate")
+        self.assertAlmostEqual(restored["x"], .2)
+        self.assertEqual(restored["interval_ms"], 50.)
+        self.check_no_output()
+
+    def test_future_imu_stays_invalid_after_clock_catches_up_and_accepts_earlier_valid_stamp(self):
+        torso = self.callbacks["/aima/hal/imu/torso/state"]
+        msg = {"header": {"frame_id": "base_link", "stamp": {"sec": 100, "nanosec": 50_000_000}},
+               "angular_velocity_covariance": [0.] * 9, "angular_velocity": {"z": .5}}
+        torso(msg)
+        self.time.time_ns.return_value += 100_000_000
+        self.time.monotonic_ns.return_value += 100_000_000
+        gyro = self.feedback()["torso_imu"]
+        self.assertEqual(gyro["status"], "future_stamp")
+        self.assertIsNone(gyro["angular_z"])
+        torso(dict(msg, header={"frame_id": "base_link", "stamp": {"sec": 100, "nanosec": 0}},
+                   angular_velocity={"z": -.25}))
+        self.assertEqual(self.feedback()["torso_imu"]["angular_z"], -.25)
+        self.check_no_output()
 
 
 class StartStopLifecycleTests(unittest.TestCase):

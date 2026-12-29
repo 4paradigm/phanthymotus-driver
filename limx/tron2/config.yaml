@@ -7,6 +7,8 @@ robot:
   response_timeout_seconds: 5
   stale_after_seconds: 5
 plugins:
+  # 仅 WF_TRON2A，固定空跑。订阅原厂里程计需上层开发模式和主控 2.8.7+。
+  loco_servo: {enabled: true, subscribe_odom: false}
   loco_servo_arm: {enabled: true, expected_hz: 30, dry_run: false}
   loco_leg: {enabled: true}
   battery: {enabled: true}

@@ -48,6 +48,7 @@ from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
+from agibot.A3.loco_servo import LegVelocityFeedback, ODOMETRY_TOPIC, build_preview
 from agibot.A3.teleop_motion_player import DEFAULT_MDU_HOST, MOTION_PLAYER_PORT, validate_mdu_host
 from common.vendor_runtime import action_schema, jsonable, tool
 try:
@@ -826,25 +827,61 @@ class A3Nodes:
         class _CoreFacade:
             def __init__(self, node, bridge):
                 self._node, self._bridge = node, bridge
+                self._loss_lock = threading.Lock()
+                self._direct_loss = None
+                # One callback per native Core node, not per Canvas restart.
+                # No publisher or a quiet topic is not evidence of transport loss.
+                on_shutdown = getattr(getattr(node, "context", None), "on_shutdown", None)
+                if callable(on_shutdown):
+                    self._direct_loss = {}
+                    on_shutdown(self._direct_closed)
+
+            def _direct_closed(self):
+                with self._loss_lock:
+                    pending, self._direct_loss = self._direct_loss, None
+                for notify in (pending or {}).values():
+                    notify()
 
             def create_publisher(self, msg_type, topic, qos):
                 if self._bridge is not None:
                     return BridgePublisher(self._bridge, topic, msg_type)
                 return self._node.create_publisher(msg_type, topic, qos)
 
-            def create_subscription(self, msg_type, topic, callback, qos):
+            def create_subscription(self, msg_type, topic, callback, qos, *, on_lost=None):
                 if self._bridge is not None:
+                    if on_lost is not None:
+                        return self._bridge.subscribe(topic, msg_type, callback, qos, on_lost=on_lost)
                     return self._bridge.subscribe(topic, msg_type, callback, qos)
-                return self._node.create_subscription(msg_type, topic, callback, qos)
+                if on_lost is None:
+                    return self._node.create_subscription(msg_type, topic, callback, qos)
+                with self._loss_lock:
+                    if self._direct_loss is None:
+                        raise RuntimeError("Core context closed or shutdown monitoring unavailable")
+                subscription = self._node.create_subscription(msg_type, topic, callback, qos)
+                with self._loss_lock:
+                    if self._direct_loss is not None:
+                        self._direct_loss[id(subscription)] = on_lost
+                        return subscription
+                # Shutdown raced creation. Let the caller roll back this handle.
+                on_lost()
+                return subscription
 
             def destroy_subscription(self, subscription):
                 if self._bridge is not None:
                     return self._bridge.unsubscribe(subscription)
-                return self._node.destroy_subscription(subscription)
+                result = self._node.destroy_subscription(subscription)
+                if result is not False:
+                    with self._loss_lock:
+                        if self._direct_loss is not None:
+                            self._direct_loss.pop(id(subscription), None)
+                return result
 
             def destroy_node(self):
                 if self._node is not None:
-                    return self._node.destroy_node()
+                    try:
+                        return self._node.destroy_node()
+                    finally:
+                        self._direct_closed()
 
             def __getattr__(self, name):
                 if self._node is None:
@@ -896,10 +933,21 @@ class A3Nodes:
         # robot's BEST_EFFORT writers under CycloneDDS.
         sensor_qos = qos_profile_sensor_data
         self.loco_odometry = None
-        if config.get("plugins", {}).get("loco", {}).get("enabled"):
+        self.leg_velocity = None
+        # Resolve once for the odometry subscription and both cards. In
+        # particular, a quoted YAML "false" must never enable motion.
+        loco = config.get("plugins", {}).get("loco", {})
+        switch = loco.get("enabled", False) if isinstance(loco, dict) else None
+        self.loco_enabled = switch is True
+        if not isinstance(switch, bool):
+            print("[loco] plugins.loco.enabled 必须是布尔值，已禁用 loco 和 loco_servo", flush=True)
+        if self.loco_enabled:
+            servo = config["plugins"].get("loco_servo", {})
+            if isinstance(servo, dict) and servo.get("enabled", True) is True:
+                self.leg_velocity = LegVelocityFeedback(LocoPlugin.CARD_LIMITS, LocoOdometry.MAX_AGE_S)
             try:
                 from nav_msgs.msg import Odometry
-                self.robot.create_subscription(Odometry, "/legged_odometry_node/legged_odometry",
+                self.robot.create_subscription(Odometry, ODOMETRY_TOPIC,
                                                self._on_loco_odometry, sensor_qos)
             except ImportError as exc:
                 print(f"[loco] leg odometry unavailable: {exc}", flush=True)
@@ -1873,8 +1921,17 @@ class A3Nodes:
                     "prebuilt (ros2_plugin_proto_aarch64) to publish wrapper commands")
         return self._wrapper_msg_type
 
+    def subscribe_core_text(self, topic, receive):
+        """Read the newest input on the Core domain and report bridge loss."""
+        handle = self.core.create_subscription(
+            self._String, topic, lambda msg: receive(msg.data), 1, on_lost=lambda: receive(None))
+        return lambda: self.core.destroy_subscription(handle)
+
     def _on_loco_odometry(self, msg):
-        self.loco_odometry = LocoOdometry.from_odometry(msg, self.robot.get_clock().now().nanoseconds)
+        now_ns = self.robot.get_clock().now().nanoseconds
+        self.loco_odometry = LocoOdometry.from_odometry(msg, now_ns)
+        if self.leg_velocity is not None:
+            self.leg_velocity.update(msg, now_ns)
 
     def _make_wrapper(self, topic: str, proto_dict: dict):
         """Serialize a protobuf payload dict into a RosMsgWrapper message.
@@ -2706,7 +2763,6 @@ def _sync_relay_streams(stream_names):
 
 
 _SOURCE_SIZES_CACHE = {"path": None, "mtime": None, "sizes": {}}
-_RELAY_STATUS_CACHE = {"path": None, "mtime": None, "status": None}
 RELAY_HEARTBEAT_TIMEOUT_SECONDS = 5.0
 
 
@@ -2755,8 +2811,21 @@ def _relay_status():
     """Latest heartbeat and per-stream counters written by jazzy_relay, or None."""
     control = os.environ.get("A3_RELAY_CONTROL_FILE", "/opt/phanthy-motus/data/a3-relay/active_streams")
     path = os.environ.get("A3_RELAY_STATUS_FILE", os.path.join(os.path.dirname(control), "status.json"))
-    return _read_cached_json(_RELAY_STATUS_CACHE, path, "status", None,
-                             lambda data: data if isinstance(data, dict) else None)
+    # A replacement heartbeat can have the same mtime and size. Read the
+    # small status file on each health check, never reuse a previous result.
+    try:
+        with open(path, encoding="utf-8") as handle:
+            status = json.load(handle)
+        if not isinstance(status, dict) or not isinstance(status.get("streams", {}), dict):
+            return None
+        # Older relays can report counters and preview settings without a
+        # heartbeat. Keep those diagnostics; _relay_health still requires a time.
+        if "timestamp" not in status:
+            return status
+        stamp = status.get("timestamp")
+        return status if type(stamp) in (int, float) and math.isfinite(stamp) else None
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return None
 
 
 def _relay_source_sizes():
@@ -7448,12 +7517,18 @@ def build_plugins(config, namespace, ros2):
             # 不要让每次 capture_photo 在运行期空转 CAMERA_UNAVAILABLE。
             print(f"[vision_capture] disabled: camera stream {stream} not selected",
                   flush=True)
-    # loco/waist_control/face_play publish RosMsgWrapper commands and are withheld
+    # loco/waist_control publish RosMsgWrapper commands and are withheld
     # (not just broken at dispatch) when ros2_plugin_proto is absent — degraded
     # startup must expose no half-working command tools (5th PR review).
     wrapper_cmds = nodes.wrapper_available
-    if enabled("loco") and wrapper_cmds:
-        plugins["loco"] = LocoPlugin(nodes)
+    if nodes.loco_enabled:
+        if wrapper_cmds:
+            plugins["loco"] = LocoPlugin(nodes)
+        # The preview reads Core text and leg odometry, never command wrappers.
+        if nodes.leg_velocity is not None:
+            plugins["loco_servo"] = build_preview(nodes)
+    elif isinstance(plugins_cfg.get("loco_servo"), dict) and plugins_cfg["loco_servo"].get("enabled") is True:
+        print("[loco_servo] 未注册只读预览，底盘总开关 plugins.loco.enabled 未开启", flush=True)
     if enabled("mc_mode"):
         # mc_mode brings loco to a stop before any posture switch.
         plugins["mc_mode"] = McModePlugin(nodes, loco=plugins.get("loco"))

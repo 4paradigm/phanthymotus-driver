@@ -10,6 +10,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -34,6 +35,22 @@ from deep_robotics.s10_pro.basic_server import (
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "deep_robotics" / "s10_pro"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def s10_driver_imports():
+    # The driver runs with its own directory first. M20's basic_server and
+    # A3's domain_bridge can already be cached when suites run together.
+    names = {path.stem for path in DRIVER.glob("*.py")}
+    saved = {name: sys.modules.pop(name) for name in names if name in sys.modules}
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.syspath_prepend(str(DRIVER))
+            yield
+    finally:
+        for name in names:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved)
 
 
 def _load_device(monkeypatch):
@@ -89,6 +106,19 @@ class FakeNative(NavigationFeedback):
         pass
 
 
+@pytest.fixture
+def spatial_ssh_client(monkeypatch):
+    """Only simulate SSH discovery for registration and mocked drmap calls."""
+    monkeypatch.syspath_prepend(str(DRIVER))
+    import spatial
+
+    def which(command):
+        return "/mock/bin/ssh" if command == "ssh" else shutil.which(command)
+
+    monkeypatch.setattr(spatial, "shutil", SimpleNamespace(which=which))
+
+
+@pytest.mark.usefixtures("spatial_ssh_client")
 def test_pro_config_registers_navigation_and_matches_marketplace_cards(monkeypatch):
     device = _load_device(monkeypatch)
     config = yaml.safe_load((DRIVER / "config.yaml").read_text())
@@ -116,6 +146,11 @@ def test_pro_config_registers_navigation_and_matches_marketplace_cards(monkeypat
     assert "15745" in dockerfile
     assert "COPY --from=drdds-builder /s10_pro_ws/install/" in dockerfile
     assert "rm -rf build log src" in dockerfile
+    runtime = dockerfile.split(" AS runtime-dependencies\n", 1)[1].split("\nFROM ", 1)[0]
+    packages = runtime.split("for package in ", 1)[1].split("; do", 1)[0].split()
+    assert {"openssh-client", "sshpass"} <= set(packages)
+    assert "apt-get install -y --no-install-recommends $missing" in runtime
+    assert dockerfile.rsplit("\nFROM ", 1)[1].startswith("runtime-dependencies\n")
 
 
 def test_standard_state_cards_read_native_reports(monkeypatch):
@@ -871,7 +906,6 @@ def test_domain_bridge_log_topic_is_escaped_and_bounded():
 
 def test_domain_control_subscriber_treats_external_shutdown_as_clean_exit(monkeypatch):
     import queue
-    import sys
     from deep_robotics.s10_pro import domain_bridge
 
     shutdown = {"called": False, "destroyed": False}
@@ -1038,6 +1072,17 @@ def test_main_auto_selects_interface_from_kernel_route(monkeypatch):
     with pytest.raises(ValueError, match="maps to 2 interfaces"):
         module.resolve_robot_interface({"ros": {"robot_interface": "auto"},
                                         "basic_server": {"host": "10.21.33.103"}})
+
+
+def test_controlled_spatial_rejects_ssh_mode_without_client(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(DRIVER))
+    from spatial import S10ControlledSpatialPlugin
+
+    monkeypatch.delenv("S10_DRMAP_MODE", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert shutil.which("ssh") is None
+    with pytest.raises(ValueError, match="ssh client is required"):
+        S10ControlledSpatialPlugin({"controlled_spatial": {"mode": "ssh"}})
 
 
 def test_controlled_spatial_auto_detects_aos_and_external_execution(monkeypatch, tmp_path):
@@ -1641,8 +1686,8 @@ def test_actuator_lifecycle_never_starts_charging_or_sends_idle_commands(monkeyp
     assert native.calls[-1][0] == (0x00100004, 0x00100002, {"Charge": 0})
 
 
+@pytest.mark.usefixtures("spatial_ssh_client")
 def test_controlled_spatial_uses_fixed_drmap_commands_and_confirmation(monkeypatch):
-    monkeypatch.syspath_prepend(str(DRIVER))
     from spatial import S10ControlledSpatialPlugin
 
     calls = []
@@ -1694,8 +1739,8 @@ def test_controlled_spatial_uses_fixed_drmap_commands_and_confirmation(monkeypat
     assert "drmap mapping stop" in calls[-1][0][-1]
 
 
+@pytest.mark.usefixtures("spatial_ssh_client")
 def test_controlled_spatial_reports_invalid_json_and_remote_failures(monkeypatch):
-    monkeypatch.syspath_prepend(str(DRIVER))
     from spatial import S10ControlledSpatialPlugin
 
     responses = [SimpleNamespace(returncode=0, stdout="not-json", stderr=""),
@@ -1707,8 +1752,8 @@ def test_controlled_spatial_reports_invalid_json_and_remote_failures(monkeypatch
     assert plugin.dispatch("mapping_start", {"confirm": True})["code"] == "DRMAP_FAILED"
 
 
+@pytest.mark.usefixtures("spatial_ssh_client")
 def test_controlled_spatial_tags_match_g1_contract_and_persist_by_map(monkeypatch, tmp_path):
-    monkeypatch.syspath_prepend(str(DRIVER))
     from spatial import S10ControlledSpatialPlugin
 
     class Navigation:
@@ -1737,8 +1782,8 @@ def test_controlled_spatial_tags_match_g1_contract_and_persist_by_map(monkeypatc
     assert tags_file.exists()
 
 
+@pytest.mark.usefixtures("spatial_ssh_client")
 def test_controlled_spatial_sanitizes_and_bounds_remote_output(monkeypatch):
-    monkeypatch.syspath_prepend(str(DRIVER))
     from spatial import S10ControlledSpatialPlugin
 
     result = SimpleNamespace(returncode=2, stdout="map\x1b[31mname", stderr="x\x00y" * 2000)

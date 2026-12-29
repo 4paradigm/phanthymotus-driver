@@ -2,6 +2,8 @@ mcp_port: 15716
 ros_namespace: ""
 name: "云深处山猫 M20"
 model_variant: "standard"
+loco_servo:
+  enabled: true  # 只读联调，不提供实动开关
 velocity_command_timeout: 0.5
 ros:
   robot_domain_id: 0

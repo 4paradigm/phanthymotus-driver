@@ -54,7 +54,12 @@ except Exception:
 def _load_config() -> dict:
     config_path = os.environ.get("CONFIG_PATH", str(Path(__file__).parent / "config.yaml"))
     with open(config_path) as f:
-        return yaml.safe_load(f)
+        cfg = yaml.safe_load(f)
+    # 旧挂载缺少新卡时仍可联调。直接构造的单卡 bundle 保留传入的卡片清单。
+    plugins = cfg.setdefault("plugins", {})
+    if isinstance(plugins, dict):
+        plugins.setdefault("loco_servo", {"enabled": True})
+    return cfg
 
 
 def _resolve_namespace(cfg: dict) -> str:
@@ -136,6 +141,12 @@ class Go1Bundle:
             print("[bundle] activity_monitor loaded")
 
         # 控制卡 - 从 controllers.py 导入
+        preview = pc.get("loco_servo")
+        if isinstance(preview, dict) and preview.get("enabled", True) is True:
+            import controllers
+            self._plugins.append(controllers.make_loco_servo(executor, client))
+            print("[bundle] loco_servo loaded (preview only)")
+
         if pc.get("loco", {}).get("enabled", False):
             import controllers
             self._plugins.append(controllers.make_loco(pc["loco"], namespace, executor, client))

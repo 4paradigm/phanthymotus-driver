@@ -138,6 +138,10 @@ class Stand:
             raise MoveError('Collision protection or compliance status does not meet the standing requirements.',False)
         return sample
 
+    def checked_status(self):
+        """Read validated lower-body feedback without requesting a transition."""
+        return self._read_status()['data']
+
     def dispatch(self):
         r = self.reader
         walking=getattr(r,'walk',None)

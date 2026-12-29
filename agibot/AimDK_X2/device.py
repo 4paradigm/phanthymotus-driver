@@ -20,6 +20,8 @@ import time
 from pathlib import Path
 
 from common.vendor_runtime import action_schema, jsonable, tool
+from common.control.navi_preview import NaviPreview, ros_subscription
+from x2_feedback import X2Feedback, X2_FOOTPRINT
 
 
 HAND_TYPES = {0: "none", 1: "nimble_hands", 2: "claw", 3: "leisai_nimble_hands", 255: "error"}
@@ -133,6 +135,7 @@ class AimdkNodes:
 
         self.lock = threading.RLock()
         self.values = {}
+        self.preview_feedback = None
 
         sensor_qos = QoSProfile(depth=5, reliability=QoSReliabilityPolicy.BEST_EFFORT)
         command_qos = QoSProfile(depth=10, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL)
@@ -263,6 +266,8 @@ class AimdkNodes:
                 # array into a full Python list on every frame for nothing, which was throttling
                 # camera_rgb to ~8fps despite the source publishing at 30Hz.
                 value = jsonable(msg)
+                if key == "slam_odom" and self.preview_feedback is not None:
+                    self.preview_feedback.observe_odom(value)
                 output = String()
                 output.data = json.dumps(value, ensure_ascii=False)
                 publisher.publish(output)
@@ -279,6 +284,8 @@ class AimdkNodes:
             with self.lock:
                 combined = self.values.setdefault("imu", {})
                 combined[source] = jsonable(msg)
+                if source == "torso" and self.preview_feedback is not None:
+                    self.preview_feedback.observe_imu(combined[source])
                 snapshot = dict(combined)
             output = String()
             output.data = json.dumps(snapshot, ensure_ascii=False)
@@ -1196,4 +1203,14 @@ def build_plugins(config, namespace, ros2):
     ]
     if enabled("slam", default=False):
         plugins.append(SlamControlPlugin(nodes))
+    if enabled("locomotion") is True and enabled("loco_servo") is True and ros2.executor_core is not None:
+        # Only the Core domain receives Navi. The preview has no robot publisher or service client.
+        nodes.preview_feedback = X2Feedback()
+        plugins.append(NaviPreview(
+            "智元灵犀 X2 (AimDK)",
+            subscribe=ros_subscription(ros2.executor_core, context=ros2.ctx_core),
+            feedback=nodes.preview_feedback.snapshot,
+            lateral=True,
+            footprint=dict(X2_FOOTPRINT),
+        ))
     return plugins

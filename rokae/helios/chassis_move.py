@@ -151,6 +151,10 @@ class HeliosChassisMove(HeliosRelativeMove):
         self._last_move = None
         self._info_lock = threading.Lock()
 
+    @property
+    def allow_lateral(self):
+        return self._allow_lateral
+
     # ── tool definition ──────────────────────────────────────────────────
     def get_tools(self):
         lin, ang = self._max_linear, self._max_angular_deg

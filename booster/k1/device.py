@@ -36,12 +36,16 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPo
 from std_msgs.msg import String
 from sensor_msgs.msg import CompressedImage
 
+from common.odom import build_interface
+from k1_feedback import K1Feedback
+
 _LOW_LAT_QOS = QoSProfile(
     reliability=ReliabilityPolicy.BEST_EFFORT,
     history=HistoryPolicy.KEEP_LAST,
     depth=200,
     durability=DurabilityPolicy.VOLATILE,
 )
+_NAVI_ODOM_HZ = 10.0  # Driver transfer cadence, not the hardware sample rate.
 
 
 def _not_connected() -> dict:
@@ -134,15 +138,18 @@ class _K1StateNode(Node):
 
     _JOINTS_INTERVAL = 0.1  # 10 Hz poll (boosteros has no subscribe_joint_states)
 
-    def __init__(self, robot, imu_topic, battery_topic, joints_topic, odom_topic, fall_topic):
+    def __init__(self, robot, imu_topic, battery_topic, joints_topic, odom_topic, fall_topic,
+                 navi_odom_topic):
         super().__init__("k1_state")
         self._robot = robot
         self._imu_pub     = self.create_publisher(String, imu_topic,     _LOW_LAT_QOS)
         self._battery_pub = self.create_publisher(String, battery_topic, _LOW_LAT_QOS)
         self._joints_pub  = self.create_publisher(String, joints_topic,  _LOW_LAT_QOS)
         self._odom_pub    = self.create_publisher(String, odom_topic,    _LOW_LAT_QOS)
+        self._navi_pub    = self.create_publisher(String, navi_odom_topic, _LOW_LAT_QOS)
         self._fall_pub    = self.create_publisher(String, fall_topic,    _LOW_LAT_QOS)
 
+        self.feedback = K1Feedback("disconnected" if robot is None else None)
         self._lock = threading.Lock()
         self._last_imu: dict = {}
         self._last_battery: dict = {}
@@ -155,16 +162,18 @@ class _K1StateNode(Node):
             self.get_logger().warn("K1StateNode: robot not connected, topics will stay empty")
             return
 
-        try:
-            self._subs.append(robot.subscribe_imu(self._on_imu))
-            self._subs.append(robot.subscribe_battery(self._on_battery))
-            self._subs.append(robot.subscribe_odom(self._on_odom))
-            self._subs.append(robot.subscribe_fall_down_state(self._on_fall))
-        except Exception as e:
-            self.get_logger().warn(f"K1StateNode: subscribe failed: {e}")
+        # A missing battery sensor must not suppress odometry and fall events.
+        for name, callback in (("imu", self._on_imu), ("battery", self._on_battery),
+                               ("odom", self._on_odom), ("fall_down_state", self._on_fall)):
+            try:
+                subscribe = getattr(robot, "subscribe_" + name)
+                self._subs.append(subscribe(callback))
+            except Exception as e:
+                self.get_logger().warn(f"K1StateNode: subscribe_{name} failed: {e}")
 
         # No subscribe_joint_states in boosteros — poll get_joint_states() instead.
         self.create_timer(self._JOINTS_INTERVAL, self._poll_joints)
+        self.create_timer(1.0 / _NAVI_ODOM_HZ, self._publish_navi_odom)
 
     def _on_imu(self, imu) -> None:
         # boosteros IMUState.orientation is [x,y,z,w]; skeleton spec wants [w,x,y,z].
@@ -198,18 +207,16 @@ class _K1StateNode(Node):
         self._battery_pub.publish(out)
 
     def _on_odom(self, odom) -> None:
-        out = String()
-        out.data = json.dumps({
-            "position": list(getattr(odom, "position", [])),
-            "orientation": list(getattr(odom, "orientation", [])),
-            "linear_velocity": list(getattr(odom, "linear_velocity", [])),
-            "angular_velocity": list(getattr(odom, "angular_velocity", [])),
-            "timestamp": getattr(odom, "timestamp", None),
-        })
-        self._odom_pub.publish(out)
+        legacy = self.feedback.odom(odom)
+        self._odom_pub.publish(String(data=json.dumps(legacy, allow_nan=False)))
+
+    def _publish_navi_odom(self) -> None:
+        sample = self.feedback.take_sample()
+        if sample is not None:
+            self._navi_pub.publish(String(data=json.dumps(sample, allow_nan=False)))
 
     def _on_fall(self, fall) -> None:
-        data = {"fallen": getattr(fall, "fallen", None), "timestamp": getattr(fall, "timestamp", None)}
+        data = self.feedback.fall(fall)
         with self._lock:
             self._last_fall = data
         out = String()
@@ -249,9 +256,12 @@ class StatePlugin:
         self._battery_topic = f"/{namespace}/state/battery"
         self._joints_topic  = f"/{namespace}/state/joints"
         self._odom_topic    = f"/{namespace}/state/odom"
+        self._navi_odom_topic = f"/{namespace}/navi/state/odom"
         self._fall_topic    = f"/{namespace}/state/fall_down_state"
         self._node = _K1StateNode(robot, self._imu_topic, self._battery_topic,
-                                   self._joints_topic, self._odom_topic, self._fall_topic)
+                                   self._joints_topic, self._odom_topic, self._fall_topic,
+                                   self._navi_odom_topic)
+        self.feedback = self._node.feedback.info
         executor.add_node(self._node)
 
     def get_tools(self) -> list:
@@ -285,9 +295,11 @@ class StatePlugin:
     def _odom_tool(self) -> dict:
         return {
             "name": "odom", "type": "sensor", "multiInstance": False,
-            "description": f"K1 odometry — position/orientation/velocity. Publishes to {self._odom_topic}",
+            "description": "K1 里程计。首路保留原厂位置、姿态和速度，第二路向 Navi 提供机身速度。",
             "inputSchema": {"type": "object", "properties": {}},
-            "topic_out": [{"topic": self._odom_topic, "format": "data/json"}],
+            "topic_out": [{"topic": self._odom_topic, "format": "data/json"},
+                          {"topic": self._navi_odom_topic, "format": "state/odom",
+                           "desc": "Navi 机身速度（motus.odom/1），未知轴为 null"}],
         }
 
     def _fall_tool(self) -> dict:
@@ -318,11 +330,15 @@ class StatePlugin:
             return {"state": "idle"}
         if action == "info":
             tool_name = args.get('_tool_name', '')
+            if tool_name == "odom":
+                return {"state": "running", "topic_out": self._odom_tool()["topic_out"],
+                        "odom_interface": build_interface(
+                            provides=["vx", "vy", "wz"], rate_hz=_NAVI_ODOM_HZ,
+                            timing={"stamp_source": "robot"})}
             topic_map = {
                 'imu':             (self._imu_topic,     'data/json'),
                 'battery':         (self._battery_topic, 'data/json'),
                 'joints':          (self._joints_topic,  'sensor/skeleton'),
-                'odom':            (self._odom_topic,    'data/json'),
                 'fall_down_state': (self._fall_topic,    'data/json'),
             }
             if tool_name in topic_map:

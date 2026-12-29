@@ -63,10 +63,10 @@ class StateTests(unittest.TestCase):
         self.assertEqual([j['name'] for j in packet['joints']], skeleton.JOINT_NAMES)
         self.assertEqual(packet['joints'][14]['q'], .14)
         self.assertEqual(packet['joints'][15]['q'], .15)
-        self.assertEqual(packet['joints'][3]['label'], '肘')
-        self.assertEqual(packet['joints'][3]['group'], '左臂')
-        self.assertEqual(packet['joints'][10]['group'], '右臂')
-        self.assertEqual(packet['joints'][14]['group'], '头部')
+        self.assertEqual(packet['joints'][3]['label'], 'Elbow')
+        self.assertEqual(packet['joints'][3]['group'], 'Left arm')
+        self.assertEqual(packet['joints'][10]['group'], 'Right arm')
+        self.assertEqual(packet['joints'][14]['group'], 'Head')
         self.assertAlmostEqual(packet['joints'][3]['q_deg'], math.degrees(.03))
         self.assertNotIn('imu_quat', packet)
         sample['data'] = state.joint_state(joints(names=list(reversed(skeleton.JOINT_NAMES))))
@@ -170,13 +170,30 @@ class CacheTests(unittest.TestCase):
             self.reader.accept_info(bad)
         self.assertFalse(self.reader.connected)
 
-    def test_auto_identity_is_bound_once_per_process(self):
-        reader = RobotReader(settings(serial=''))
+    def test_configured_identity_is_bound_once_per_process(self):
+        reader = RobotReader(settings())
         reader.accept_info(info())
         self.assertEqual(reader.serial, 'DACH_TRON2A_TEST')
         reader.disconnect('Disconnected')
         with self.assertRaises(ValueError):
             reader.accept_info(info('OTHER'))
+        self.assertFalse(reader.connected)
+
+    def test_auto_identity_is_bound_for_one_connection(self):
+        reader = RobotReader(settings(serial=''))
+        reader.accept_info(info())
+        self.assertTrue(reader.configuration['fixed_for_connection'])
+        self.assertEqual(reader.serial, 'DACH_TRON2A_TEST')
+        with self.assertRaises(ValueError):
+            reader.accept_info(info('WF_TRON2A_TEST'))
+        self.assertEqual(reader.serial, 'DACH_TRON2A_TEST')
+        reader.disconnect('Disconnected')
+        self.assertFalse(reader.connected)
+        self.assertIsNone(reader.serial)
+        self.assertEqual(reader.configuration['state'], 'pending')
+        reader.accept_info(info('WF_TRON2A_TEST'))
+        self.assertEqual(reader.serial, 'WF_TRON2A_TEST')
+        self.assertEqual(reader.configuration['mode'], 'wheel_foot')
 
 
 class JointPublicationTests(unittest.IsolatedAsyncioTestCase):
@@ -845,15 +862,16 @@ class PackagingTests(unittest.TestCase):
             Adapter(lambda *args:None,settings(enabled_cards=['joint_angles']))
 
     def test_work_image_path_does_not_index_shallow_parents(self):
+        root = Path('/work').resolve()
         with patch.object(Path, 'is_file', autospec=True,
-                          side_effect=lambda p: str(p) == '/work/common/logsafe.py'):
-            self.assertEqual(self.function('common_root')('/work/main.py'), Path('/work'))
+                          side_effect=lambda p: p == root / 'common' / 'logsafe.py'):
+            self.assertEqual(self.function('common_root')(root / 'main.py'), root)
 
     def test_staged_entry_imports_without_repository_layout(self):
         from device import VERSION
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for name in ('main.py','device.py','vendor.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','ros2.py','config.yaml'):
+            for name in ('main.py','device.py','vendor.py','arm_servo.py','loco_servo.py','wf_odom.py','stand.py','sit_down.py','walk.py','state.py','reset.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','ros2.py','config.yaml'):
                 shutil.copyfile(DRIVER/name, root/name)
             shutil.copytree(DRIVER/'resource', root/'resource')
             shutil.copytree(DRIVER/'head_follow', root/'head_follow')
@@ -870,14 +888,44 @@ class PackagingTests(unittest.TestCase):
         source = ast.parse((DRIVER/'vendor.py').read_text())
         calls = [n for n in ast.walk(source) if isinstance(n,ast.Call)
                  and isinstance(n.func,ast.Attribute) and n.func.attr == 'send_json']
-        self.assertEqual(len(calls),6)
+        self.assertEqual(len(calls), 7)
         payloads = [{k.value:v for k,v in zip(c.args[0].keys,c.args[0].values)} for c in calls]
         literal = [p for p in payloads if isinstance(p['title'], ast.Constant)]
-        self.assertEqual({p['title'].value for p in literal}, {'request_get_joint_state', 'request_movej', 'request_moveh', 'request_servoj'})
+        self.assertEqual(len(literal), 6)
+        self.assertCountEqual([p['title'].value for p in literal], [
+            'request_get_joint_state', 'request_enable_imu', 'request_movej',
+            'request_moveh', 'request_servoj', 'request_servoj',
+        ])
+        imu = next(p for p in literal if p['title'].value == 'request_enable_imu')
+        self.assertEqual(set(imu), {'title', 'accid', 'guid', 'timestamp', 'data'})
+        self.assertEqual(ast.literal_eval(imu['data']), {'enable': True})
+        self.assertIs(ast.literal_eval(imu['data'])['enable'], True)
         query = next(p for p in literal if p['title'].value == 'request_get_joint_state')
         self.assertEqual(query['data'].keys, [])
         for filename in ('motion.py','control.py','record.py','teach.py'):
             self.assertFalse((DRIVER/filename).exists())
+
+    def test_wheel_foot_odometry_has_only_the_subscription_switch(self):
+        source = ast.parse((DRIVER / 'wf_odom.py').read_text(encoding='utf-8'))
+        calls = [n for n in ast.walk(source) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Attribute) and n.func.attr == 'send_json']
+        send, = calls
+        self.assertEqual(len(send.args), 1)
+        self.assertEqual(send.keywords, [])
+        self.assertIsInstance(send.args[0], ast.Name)
+        self.assertEqual(send.args[0].id, 'request')
+        prepare, = [n for n in ast.walk(source) if isinstance(n, ast.FunctionDef)
+                    and n.name == 'prepare_switch']
+        payload, = [n.value for n in ast.walk(prepare)
+                    if isinstance(n, ast.Return) and n.value is not None]
+        fields = {k.value: v for k, v in zip(payload.keys, payload.values)}
+        self.assertCountEqual([k.value for k in payload.keys],
+                              ['title', 'accid', 'guid', 'timestamp', 'data'])
+        self.assertEqual(ast.literal_eval(fields['title']), 'request_enable_odom')
+        data = fields['data']
+        self.assertEqual([k.value for k in data.keys], ['enable'])
+        self.assertIsInstance(data.values[0], ast.Name)
+        self.assertEqual(data.values[0].id, 'enable')
 
     def test_config_defaults_and_invalid_poll_or_write_plugin(self):
         load = self.function('load_settings')
@@ -900,7 +948,7 @@ class PackagingTests(unittest.TestCase):
                 with patch.dict(os.environ,CONFIG_PATH=str(path)), self.assertRaisesRegex(ValueError, 'read-only sensor'): load()
                 path.write_text(yaml.safe_dump(config))
                 with patch.dict(os.environ,CONFIG_PATH=str(path)):
-                    self.assertEqual(set(load()['enabled_cards']),{'battery', 'joints', 'loco_leg', 'loco_servo_arm', 'arm_control', 'move_head', 'pose', 'gripper', 'camera', 'camera_left', 'camera_right', 'head_visual_follow'})
+                    self.assertEqual(set(load()['enabled_cards']),{'battery', 'joints', 'loco_leg', 'loco_servo', 'loco_servo_arm', 'arm_control', 'move_head', 'pose', 'gripper', 'camera', 'camera_left', 'camera_right', 'head_visual_follow'})
 
     def test_camera_only_and_fixed_source_configuration(self):
         load = self.function('load_settings')

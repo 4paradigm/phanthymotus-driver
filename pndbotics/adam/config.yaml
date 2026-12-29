@@ -45,6 +45,9 @@ plugins:
   loco:
     enabled: true
     grpc_api: "rl"
+  # 只读联调。依赖 ROS 2 和 state 的反馈接口，独立于 loco，不能切换为实动模式。
+  loco_servo:
+    enabled: true
   # Focused RL execution cards. Keep ``loco`` enabled for the backwards-
   # compatible aggregate card; each focused card can be disabled separately.
   motion:

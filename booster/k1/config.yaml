@@ -8,6 +8,9 @@ plugins:
     enabled: true
   loco:
     enabled: true
+  # 仅订阅 Navi 速度预览和读取 state 缓存，不下发动作。关闭 loco 也会隐藏本卡。
+  loco_servo:
+    enabled: true
   upper_body:
     enabled: true
   action:

@@ -16,6 +16,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -124,6 +126,7 @@ class FakeClient:
 class FakeNode:
     def __init__(self, name, context=None):
         self.name = name
+        self.context = context
         self.publishers = []
         self.subscriptions = []
 
@@ -142,6 +145,9 @@ class FakeNode:
         if subscription in self.subscriptions:
             self.subscriptions.remove(subscription)
         return True
+
+    def destroy_node(self):
+        self.subscriptions.clear()
 
     def create_timer(self, period, callback):
         return types.SimpleNamespace(period=period, callback=callback)
@@ -177,6 +183,9 @@ class FakeExecutor:
 
     def add_node(self, node):
         self.nodes.append(node)
+
+    def remove_node(self, node):
+        self.nodes.remove(node)
 
 
 class FakeRos:
@@ -306,6 +315,7 @@ CONFIG = {
         "tts": "/hardware/tts", "native_node_control": "/motion/node_control",
         "heartbeat": "/heartbeat",
         "odometry": "/manifold/ODIN2/device0/odometry",
+        "odometry_child_frame_id": "base_link",  # Explicitly known in the simulated test rig.
         "vision_cloud_raw": "/manifold/ODIN2/device0/cloud/raw",
         "vision_cloud_slam": "/manifold/ODIN2/device0/cloud/slam",
         "vision_camera_left": "/manifold/ODIN2/device0/camera0/compressed",
@@ -351,6 +361,354 @@ class DevicePluginContractTests(unittest.TestCase):
     def tearDown(self):
         self.device._notify_acp_completion = self._original_notify_acp
 
+    def _preview_bundle(self, plugins, *, topics=None):
+        from main import T800DeviceBundle
+
+        ros = FakeRos()
+        with mock.patch.dict(sys.modules, {"device": self.device}):
+            config = dict(CONFIG, plugins=plugins, topics=CONFIG["topics"] if topics is None else topics)
+            bundle = T800DeviceBundle(config, "robot", ros)
+            bundle.start_all()
+        self.addCleanup(bundle.stop_all)
+        self.assertEqual({}, bundle._startup_errors)
+        return bundle, ros
+
+    def test_navi_preview_registration_and_no_implicit_motion_dependencies(self):
+        defaults = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+        preview = defaults["plugins"]["loco_servo"]
+        self.assertIs(preview["enabled"], True)
+        registry = yaml.safe_load((ROOT / "driver.yaml").read_text(encoding="utf-8"))
+        self.assertEqual([{"name": "loco_servo", "type": "actuator"}],
+                         [card for card in registry["cards"] if card["name"] == "loco_servo"])
+        for key, visible in ((preview, True), (None, True), ({}, True),
+                             ({"enabled": False}, False), ({"enabled": "false"}, False)):
+            with self.subTest(setting=key):
+                plugins = {"state": {"enabled": False}, "locomotion": {"enabled": False}}
+                if key is not None:
+                    plugins["loco_servo"] = key
+                bundle, ros = self._preview_bundle(plugins)
+                tools = bundle.get_all_tools()
+                self.assertEqual(["loco_servo"] if visible else [], [t["name"] for t in tools])
+                self.assertFalse(any(n.subscriptions for n in ros.executor_robot.nodes))
+                if visible:
+                    self.assertEqual("control/velocity", tools[0]["topic_in"][0]["format"])
+                    info = bundle.dispatch("loco_servo", {"action": "info"})
+                    self.assertTrue(info["dry_run"])
+                    self.assertFalse(info["physical_output"])
+                    self.assertEqual("odometer_unavailable", info["feedback"]["reason"])
+                    self.assertFalse(info["feedback"]["command_origin_verified"])
+                    self.assertIn("局域网", info["feedback"]["command_origin_warning"])
+                    self.assertNotIn("footprint", info["control_interface"])
+
+    def test_navi_preview_core_only_subscription_and_rejected_live_request(self):
+        bundle, ros = self._preview_bundle({"state": {"enabled": False}})
+        topic = "/actucore/navi/cmd"
+        for args in ({"input_topics": [topic, "/other/cmd"]},
+                     {"input_topic": topic, "dry_run": False, "require_standing": False}):
+            result = bundle.dispatch("loco_servo", {"action": "start", **args})
+            self.assertEqual("error", result["state"])
+        self.assertFalse(any(n.subscriptions for n in ros.executor_core.nodes))
+        started = bundle.dispatch("loco_servo", {"action": "start", "input_topics": [topic]})
+        self.assertEqual("ready", started["state"])
+        node, = [n for n in ros.executor_core.nodes if n.subscriptions]
+        self.assertIs(node.context, ros.ctx_core)
+        sub, = node.subscriptions
+        self.assertEqual(topic, sub.topic)
+        now = time.time_ns() // 1_000_000
+        command = dict(schema="motus.control/1", mode="twist", dof=6, stamp_ms=now,
+                       obs_stamp_ms=now, ttl_ms=200, source="mcp__actucore__navi",
+                       priority=50, seq=1, values=[0.15, -0.05, 0, 0, 0, 0.25])
+        sub.callback(types.SimpleNamespace(data=json.dumps(command)))
+        status = bundle.dispatch("loco_servo", {"action": "info"})
+        self.assertEqual([0.1, -0.05, 0, 0, 0, 0.15], status["preview"])
+        self.assertEqual(1, status["accepted"])
+        self.assertEqual([], bundle._motion_interrupt_group.blocking_outputs())
+        self.assertFalse(status["feedback"]["command_origin_verified"])
+        self.assertIn("同域同名", status["feedback"]["command_origin_warning"])
+        self.assertFalse(node.publishers)
+        result = bundle.dispatch("loco_servo", {"action": "stop"})
+        self.assertEqual("idle", result["state"])
+        self.assertNotIn(node, ros.executor_core.nodes)
+        self.assertFalse(node.subscriptions)
+        self.assertFalse(any(n.publishers for n in ros.executor_robot.nodes))
+
+    def test_navi_preview_uses_measured_odin2_twist_and_motion_state_only(self):
+        bundle, ros = self._preview_bundle({"odometer": {"enabled": True},
+                                           "motion_command_trace": {"enabled": True}})
+        def info():
+            return bundle.dispatch("loco_servo", {"action": "info"})["feedback"]
+
+        def feed(topic, msg):
+            for node in ros.executor_robot.nodes:
+                for sub in node.subscriptions:
+                    if sub.topic == CONFIG["topics"][topic]:
+                        sub.callback(msg)
+
+        feed("body_velocity", types.SimpleNamespace(linear_velocity=[0.4, -0.1], yaw_velocity=0.2))
+        self.assertEqual("no_data", info()["reason"])
+        self.assertEqual({"x": None, "y": None, "yaw": None}, info()["velocity"])
+        feed("motion_state", types.SimpleNamespace(current_motion_task="passive",
+                                                    available_transition_motions=[]))
+        feed("odometry", odometry_message(stamp=time.time() - 0.1, linear=(0.01, -0.02, 0),
+                                           angular=(0, 0, -1.3)))
+        measured = info()
+        self.assertEqual("passive", measured["motion_task"])
+        self.assertTrue(measured["available"])
+        self.assertFalse(measured["command_origin_verified"])
+        self.assertIn("本机", measured["command_origin_warning"])
+        self.assertEqual(CONFIG["topics"]["odometry"], measured["source_topic"])
+        self.assertEqual({"x": 0.01, "y": -0.02, "yaw": -1.3}, measured["velocity"])
+        self.assertEqual({"x": "m/s", "y": "m/s", "yaw": "rad/s"}, measured["units"])
+        self.assertEqual(["yaw"], measured["outside_control_limits"])
+        self.assertEqual(1.0, measured["control_limits"]["yaw"])
+        self.assertGreaterEqual(measured["source_age_ms"], 99)
+        self.assertFalse(any(n.publishers for n in ros.executor_robot.nodes))
+
+    def _preview_with_cached_feedback(self):
+        bundle, _ = self._preview_bundle({"odometer": {"enabled": True}})
+        state, = (p for p in bundle._active_plugins if isinstance(p, self.device.StatePlugin))
+        odom, = (p for p in bundle._active_plugins if isinstance(p, self.device.OdometerPlugin))
+        state._on_motion(types.SimpleNamespace(current_motion_task="passive",
+                                              available_transition_motions=[]))
+        odom._on_odometry(odometry_message(stamp=time.time() - 0.1, linear=(0.1, 0, 0)))
+        return bundle, state, odom
+
+    def test_navi_preview_reads_each_cache_once_without_sibling_dispatch(self):
+        bundle, state, odom = self._preview_with_cached_feedback()
+        with (
+            mock.patch.object(state, "dispatch", wraps=state.dispatch) as state_dispatch,
+            mock.patch.object(odom, "dispatch", wraps=odom.dispatch) as odom_dispatch,
+            mock.patch.object(state, "_snapshot", wraps=state._snapshot) as motion_read,
+            mock.patch.object(odom, "velocity_snapshot", wraps=odom.velocity_snapshot) as odom_read,
+            mock.patch.object(odom, "_snapshot", wraps=odom._snapshot) as dashboard_read,
+        ):
+            feedback = bundle.dispatch("loco_servo", {"action": "info"})["feedback"]
+            self.assertEqual("passive", feedback["motion_task"])
+            self.assertEqual(0.1, feedback["velocity"]["x"])
+            motion_read.assert_called_once_with("motion_state")
+            odom_read.assert_called_once_with()
+            dashboard_read.assert_not_called()
+            self.assertEqual([], state_dispatch.call_args_list + odom_dispatch.call_args_list)
+
+        state._updated["motion_state"] = time.monotonic() - 60.0
+        feedback = bundle.dispatch("loco_servo", {"action": "info"})["feedback"]
+        self.assertIsNone(feedback["motion_task"])
+        self.assertEqual(0.1, feedback["velocity"]["x"])
+
+    def test_navi_preview_excludes_failed_providers_with_cached_data(self):
+        bundle, state, odom = self._preview_with_cached_feedback()
+        bundle.stop_all()
+        with (
+            mock.patch.object(state, "start", side_effect=RuntimeError("no motion state")),
+            mock.patch.object(odom, "start", side_effect=RuntimeError("no odometry")),
+        ):
+            bundle.start_all()
+        self.assertEqual({"StatePlugin", "OdometerPlugin"}, set(bundle._startup_errors))
+        feedback = bundle.dispatch("loco_servo", {"action": "info"})["feedback"]
+        self.assertEqual("odometer_unavailable", feedback["reason"])
+        self.assertIsNone(feedback["motion_task"])
+        self.assertEqual({"x": None, "y": None, "yaw": None}, feedback["velocity"])
+
+    def test_navi_preview_needs_only_public_odometer_status(self):
+        config = dict(CONFIG, plugins={"odometer": {"source_timeout_sec": 0.25}})
+        odom = self.device.OdometerPlugin(config, "robot", self.ros)
+        public = types.SimpleNamespace(velocity_snapshot=odom.velocity_snapshot)
+        empty = self.device.navi_feedback(public, None)
+        self.assertEqual("no_data", empty["reason"])
+        self.assertEqual(CONFIG["topics"]["odometry"], empty["source_topic"])
+        self.assertEqual(0.25, empty["timeout_sec"])
+        odom._on_odometry(odometry_message(stamp=time.time() - 0.4))
+        self.assertEqual("stale", self.device.navi_feedback(public, None)["reason"])
+        odom._on_odometry(odometry_message(stamp=time.time() - 0.01, angular=(0, 0, -1.25)))
+        measured = self.device.navi_feedback(public, None)
+        self.assertEqual(-1.25, measured["velocity"]["yaw"])
+        self.assertEqual(["yaw"], measured["outside_control_limits"])
+        self.assertEqual(1.0, measured["control_limits"]["yaw"])
+
+    def test_navi_preview_treats_rejected_odom_as_unknown_even_after_a_good_sample(self):
+        now = time.time()
+        for bad, reason in (
+            (odometry_message(stamp=now, angular=(0, 0, math.nan)), "non_finite_value"),
+            (odometry_message(stamp=now, linear=(80.0, 0, 0)), "implausible_linear_speed"),
+            (odometry_message(stamp=now - 1), "timestamp_not_increasing"),
+            (odometry_message(stamp=now, x=100), "position_jump"),
+            (odometry_message(stamp=now, frame_id="map"), "frame_changed"),
+            (odometry_message(stamp=now, child_frame_id="lidar"), "unverified_frame"),
+            (odometry_message(stamp=now + 5), "future_stamp"),
+            (odometry_message(stamp=0), "missing_stamp"),
+        ):
+            with self.subTest(reason=reason):
+                odom = self.device.OdometerPlugin(CONFIG, "robot", self.ros)
+                odom._on_odometry(odometry_message(stamp=now - 0.1, linear=(0.2, 0, 0)))
+                odom._on_odometry(bad)
+                feedback = self.device.navi_feedback(odom, self.state)
+                self.assertFalse(feedback["available"])
+                self.assertTrue(all(v is None for v in feedback["velocity"].values()))
+                self.assertEqual(reason, feedback["reason"])
+                json.dumps(feedback, allow_nan=False)
+
+    def test_navi_preview_checks_both_odometry_clocks_and_recovers(self):
+        odom = self.device.OdometerPlugin(CONFIG, "robot", self.ros)
+        odom._on_odometry(odometry_message(linear=(math.inf, 0, 0)))
+        odom._on_odometry(odometry_message(stamp=time.time() - 3))
+        self.assertEqual("stale", self.device.navi_feedback(odom, None)["reason"])
+        odom._on_odometry(odometry_message(stamp=time.time() - 0.1))
+        self.assertTrue(self.device.navi_feedback(odom, None)["available"])
+        with mock.patch.object(self.device.time, "monotonic", return_value=time.monotonic() + 2):
+            self.assertEqual("stale", self.device.navi_feedback(odom, None)["reason"])
+
+    def test_navi_preview_rejects_conflicting_frames_and_malformed_source_clock(self):
+        odom = self.device.OdometerPlugin(CONFIG, "robot", self.ros)
+        sample = odometry_message(frame_id="base_link", stamp=time.time() - 0.1)
+        odom._on_odometry(sample)
+        self.assertEqual("frame_conflict", self.device.navi_feedback(odom, None)["reason"])
+        for nanos in (-1, 1_000_000_000):
+            sample.header.stamp.nanosec = nanos
+            odom._on_odometry(sample)
+            self.assertEqual("invalid_timestamp", self.device.navi_feedback(odom, None)["reason"])
+
+    def test_odometer_retains_pose_and_trip_when_preview_rejects_sensor_clock_lead(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled), mock.patch.object(self.device, "time") as clock:
+                now = 1_700_000_000.0
+                config = dict(CONFIG, plugins={"loco_servo": {"enabled": enabled}})
+                odom = self.device.OdometerPlugin(config, "robot", self.ros)
+                for elapsed in (0, 0.1):
+                    clock.time.return_value = now + elapsed
+                    clock.monotonic.return_value = 40.0 + elapsed
+                    odom._on_odometry(odometry_message(stamp=now + elapsed + 0.003, x=elapsed,
+                                                        linear=(0.1, 0, 0)))
+                    status = odom.dispatch("status", {})
+                    self.assertEqual("running", status["state"])
+                    self.assertEqual(elapsed, status["position_m"]["x"])
+                    self.assertEqual(elapsed, status["trip_distance_m"])
+                    self.assertEqual(elapsed, status["trajectory_position_m"]["x"])
+                    if enabled:
+                        feedback = self.device.navi_feedback(odom, None)
+                        self.assertFalse(feedback["available"])
+                        self.assertEqual("future_stamp", feedback["reason"])
+                self.assertEqual(2, status["sample_count"]["valid"])
+                self.assertEqual(0, status["sample_count"]["invalid"])
+                self.assertEqual(5, status["trajectory_point_count"])  # 0 through 0.1 m, spaced 0.025 m
+
+    def test_navi_preview_packaged_and_legacy_frames_are_unverified(self):
+        defaults = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+        legacy = dict(defaults["topics"])
+        legacy.pop("odometry_child_frame_id", None)
+        for topics in (defaults["topics"], legacy):
+            with self.subTest(configured="odometry_child_frame_id" in topics):
+                bundle, ros = self._preview_bundle({"odometer": {"enabled": True}}, topics=topics)
+                self.assertIn("loco_servo", [tool["name"] for tool in bundle.get_all_tools()])
+                node, = [n for n in ros.executor_robot.nodes if n.name == "t800_odometer"]
+                now = time.time()
+                for index in (0, 1):
+                    node.subscriptions[0].callback(odometry_message(
+                        stamp=now - .2 + .1 * index, x=.01 * index, linear=(.1, 0, 0)))
+                info = bundle.dispatch("loco_servo", {"action": "info"})
+                feedback = info["feedback"]
+                self.assertFalse(info["physical_output"])
+                self.assertFalse(feedback["available"])
+                self.assertEqual("unverified_frame", feedback["reason"])
+                self.assertIsNone(feedback["expected_child_frame_id"])
+                self.assertEqual({"x": None, "y": None, "yaw": None}, feedback["velocity"])
+                self.assertEqual(.1, feedback["raw_velocity"]["x"])
+                pose = bundle.dispatch("odometer", {"action": "status"})
+                self.assertEqual(.1, pose["linear_velocity_m_s"]["x"])
+                self.assertEqual(2, pose["sample_count"]["valid"])
+                self.assertAlmostEqual(.01, pose["trip_distance_m"])
+
+    def test_navi_preview_requires_one_explicit_exact_body_frame(self):
+        for expected, child, available in (
+            ("base_link", "base", False),
+            ("base_link", "device0/base_link", False),
+            ("device0/base_link", "device0/base_link", True),
+            ("device0/base_link", "base_link", False),
+            ("base", "base", True),
+            ("", "", False), (None, "base_link", False), (False, "base_link", False),
+            (" base_link", " base_link", False), (["base_link"], "base_link", False),
+        ):
+            with self.subTest(expected=expected, child=child):
+                topics = dict(CONFIG["topics"], odometry_child_frame_id=expected)
+                odom = self.device.OdometerPlugin(dict(CONFIG, topics=topics), "robot", self.ros)
+                odom._on_odometry(odometry_message(stamp=time.time() - 0.05, child_frame_id=child,
+                                                    linear=(0.1, 0, 0)))
+                result = self.device.navi_feedback(odom, None)
+                self.assertEqual(available, result["available"])
+                self.assertEqual(child, result["child_frame_id"])
+                self.assertEqual(CONFIG["topics"]["odometry"], result["source_topic"])
+                if available:
+                    self.assertEqual(expected, result["expected_child_frame_id"])
+                    self.assertEqual(0.1, result["velocity"]["x"])
+                else:
+                    self.assertEqual("unverified_frame", result["reason"])
+                    self.assertIsNone(result["velocity"]["x"])
+
+    def test_navi_preview_future_stamp_cannot_become_fresh_without_new_odometry(self):
+        bundle, ros = self._preview_bundle({"odometer": {"enabled": True}, "state": {"enabled": False}})
+        odom, = [node for node in ros.executor_robot.nodes if node.name == "t800_odometer"]
+        receive = odom.subscriptions[0].callback
+        now = 1_700_000_000.0
+        with mock.patch.object(self.device, "time") as clock:
+            clock.time.return_value, clock.monotonic.return_value = now, 50.0
+            receive(odometry_message(stamp=now + 0.05, linear=(0.2, 0, 0)))
+            for elapsed in (0, 0.1):
+                clock.time.return_value = now + elapsed
+                clock.monotonic.return_value = 50.0 + elapsed
+                feedback = bundle.dispatch("loco_servo", {"action": "info"})["feedback"]
+                self.assertEqual("future_stamp", feedback["reason"])
+                self.assertFalse(feedback["available"])
+                self.assertIsNone(feedback["velocity"]["x"])
+            pose = bundle.dispatch("odometer", {"action": "status"})
+            self.assertEqual("running", pose["state"])
+            self.assertEqual(0.2, pose["linear_velocity_m_s"]["x"])
+            self.assertEqual(1, pose["sample_count"]["valid"])
+            receive(odometry_message(stamp=now + 0.09, linear=(-0.1, 0, 0)))
+            recovered = bundle.dispatch("loco_servo", {"action": "info"})["feedback"]
+            self.assertTrue(recovered["available"])
+            self.assertEqual(-0.1, recovered["velocity"]["x"])
+
+    def test_navi_preview_future_stamp_cannot_advance_velocity_baseline(self):
+        odom = self.device.OdometerPlugin(CONFIG, "robot", self.ros)
+        now = 1_700_000_000.0
+        with mock.patch.object(self.device, "time") as clock:
+            clock.time.return_value, clock.monotonic.return_value = now, 50.0
+            odom._on_odometry(odometry_message(stamp=now - 0.1))
+            odom._on_odometry(odometry_message(stamp=now + 3600, x=20, linear=(0.2, 0, 0)))
+            self.assertEqual("future_stamp", self.device.navi_feedback(odom, None)["reason"])
+            odom._on_odometry(odometry_message(stamp=now, x=0.01, linear=(-0.1, 0, 0)))
+            recovered = self.device.navi_feedback(odom, None)
+            self.assertTrue(recovered["available"], recovered)
+            self.assertEqual(-0.1, recovered["velocity"]["x"])
+            snapshot = odom.dispatch("status", {})
+            # The original odometer follows source time. Its rejection of the
+            # next sample must not prevent the preview from recovering.
+            self.assertEqual(20.0, snapshot["trip_distance_m"])
+            self.assertEqual(2, snapshot["sample_count"]["valid"])
+            self.assertEqual(0, snapshot["sample_count"]["invalid"])
+            self.assertEqual(1, snapshot["sample_count"]["timestamp_rejected"])
+            self.assertEqual("timestamp_not_increasing", snapshot["last_rejection"])
+            odom._on_odometry(odometry_message(stamp=now - 0.05))
+            self.assertEqual("timestamp_not_increasing", self.device.navi_feedback(odom, None)["reason"])
+
+    def test_navi_preview_keeps_jump_and_frame_checks_after_clock_divergence(self):
+        odom = self.device.OdometerPlugin(CONFIG, "robot", self.ros)
+        now = 1_700_000_000.0
+        with mock.patch.object(self.device, "time") as clock:
+            clock.time.return_value, clock.monotonic.return_value = now, 50.0
+            for offset, x, frame, reason in (
+                (-0.3, 0, "odom", ""),
+                (3600, 20, "odom", "future_stamp"),
+                (-0.2, 20, "odom", "position_jump"),
+                (-0.1, 20.01, "odom", ""),
+                (0, 20.02, "map", "frame_changed"),
+            ):
+                odom._on_odometry(odometry_message(stamp=now + offset, x=x, frame_id=frame,
+                                                    linear=(0.1, 0, 0)))
+                result = self.device.navi_feedback(odom, None)
+                self.assertEqual(reason, result["reason"])
+                self.assertEqual(not reason, result["available"])
+                self.assertEqual(None if reason else 0.1, result["velocity"]["x"])
+
     def test_stream_interrupt_registration_independent_of_teleop(self):
         from main import T800DeviceBundle
         from virtual_gamepad import VirtualGamepadPlugin
@@ -380,7 +738,8 @@ class DevicePluginContractTests(unittest.TestCase):
         from main import T800DeviceBundle
 
         for enabled in (False, True):
-            plugins = {"state": {"enabled": False}, "ext_mic": {"enabled": enabled}}
+            plugins = {"state": {"enabled": False}, "ext_mic": {"enabled": enabled},
+                       "loco_servo": {"enabled": False}}
             with (
                 self.subTest(enabled=enabled),
                 mock.patch.dict(sys.modules, {"device": self.device}),

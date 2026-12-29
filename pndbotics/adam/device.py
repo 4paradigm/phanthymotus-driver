@@ -12,6 +12,7 @@ Plugins:
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import io
@@ -32,6 +33,7 @@ import numpy as np
 
 from estop import EStopPlugin
 from leg_odometry import AdamLegOdometry, odom_interface as leg_odom_interface
+from loco_feedback import AdamFeedback
 from battery_status import BatteryStatusReceiver
 try:
     from common import lifecycle as _lifecycle
@@ -699,11 +701,17 @@ class _StatePublisherNode(Node):
         )
 
         self._battery_receiver = None
+        self._motion = AdamFeedback()
         self._latest_state = None
         self._latest_state_at_ms = None
         self._active = False
         self._leg_odom_active = self._leg_odom_enabled
         self._lock = threading.Lock()
+        # Serialize DDS integration and pause/reset. Publishers and preview
+        # readers take only _lock, never this longer-lived writer lock.
+        self._ingest_lock = threading.Lock()
+        self._receipts = itertools.count()
+        self._last_receipt = -1
 
         interval = 1.0 / publish_rate_hz
         self._timer = self.create_timer(interval, self._publish)
@@ -715,30 +723,59 @@ class _StatePublisherNode(Node):
         )
 
     def update_state(self, state):
+        # Capture arrival before waiting. Lock acquisition need not be FIFO,
+        # and the legacy odometer accepts packets without a DDS tick.
+        receipt = next(self._receipts)
         now_s = time.monotonic()
         now_ms = int(time.time() * 1000)
+        with self._ingest_lock:
+            if receipt <= self._last_receipt:
+                return
+            self._last_receipt = receipt
+            with self._lock:
+                self._latest_state = state
+                self._latest_state_at_ms = now_ms
+                if not self._active:
+                    return
+                enabled = self._leg_odom_active and self._leg_odom is not None
+            # Publish raw state immediately. Keep the last complete preview
+            # until this sample's kinematics and IMU data can be read together.
+            planar = self._update_leg_odom(state, now_s, now_ms) if enabled else None
+            with self._lock:
+                self._motion.update(state, now_s, now_ms, odom_enabled=enabled, planar=planar)
+
+    def _update_leg_odom(self, state, now_s, now_ms):
+        # The legacy publisher integrates on receipt time, independently of
+        # optional DDS ticks. Only pass a successful current estimate downstream.
+        motors = getattr(state, "motor_state", None)
+        imu = getattr(state, "imu_state", None)
+        if motors is None or imu is None:
+            return None
+        try:
+            motor_q = [float(motors[i].q) for i in range(12)]
+            quat = tuple(float(v) for v in list(imu.quaternion)[:4])
+            gyro = tuple(float(v) for v in list(imu.gyroscope)[:3])
+            if self._leg_odom.update(motor_q, quat, gyro, now_s, now_ms):
+                return self._leg_odom.latest_planar()
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+            return None
+        return None
+
+    def motion_feedback(self):
         with self._lock:
-            self._latest_state = state
-            self._latest_state_at_ms = now_ms
-            leg_odom_active = self._active and self._leg_odom_active
-        if leg_odom_active and self._leg_odom is not None and state is not None:
-            motors = getattr(state, "motor_state", None)
-            imu = getattr(state, "imu_state", None)
-            if motors is not None and len(motors) >= 12 and imu is not None:
-                try:
-                    motor_q = [float(motors[i].q) for i in range(12)]
-                    quat = tuple(float(v) for v in list(imu.quaternion)[:4])
-                    gyro = tuple(float(v) for v in list(imu.gyroscope)[:3])
-                    self._leg_odom.update(motor_q, quat, gyro, now_s, now_ms)
-                except Exception:
-                    pass
+            return self._motion.snapshot(time.monotonic(), active=self._active)
 
     def set_leg_odom_active(self, active: bool):
         """Enable or pause leg odometry acquisition/publishing while preserving pose."""
-        with self._lock:
-            self._leg_odom_active = bool(active)
-        if not active and self._leg_odom is not None:
-            self._leg_odom.pause()
+        with self._ingest_lock:
+            with self._lock:
+                if self._leg_odom_active != bool(active):
+                    self._last_receipt = next(self._receipts)
+                self._leg_odom_active = bool(active)
+                if not active:
+                    self._motion.clear_linear()
+            if not active and self._leg_odom is not None:
+                self._leg_odom.pause()
 
     def _publish_leg_odom(self):
         with self._lock:
@@ -759,10 +796,15 @@ class _StatePublisherNode(Node):
             self._pub_leg_odom.publish(msg_odom)
 
     def set_active(self, active: bool):
-        with self._lock:
-            self._active = bool(active)
-        if not active and self._leg_odom is not None:
-            self._leg_odom.pause()
+        with self._ingest_lock:
+            with self._lock:
+                if self._active != bool(active):
+                    self._last_receipt = next(self._receipts)
+                self._active = bool(active)
+                if not active:
+                    self._motion = AdamFeedback()
+            if not active and self._leg_odom is not None:
+                self._leg_odom.pause()
 
     def _publish(self):
         with self._lock:
@@ -894,6 +936,9 @@ class StatePlugin:
 
         # DDS subscribers (pre-created in main.py before rclpy.init to avoid conflict)
         self._lowstate_sub = dds_lowstate_sub
+
+    def motion_feedback(self):
+        return dict(self._node.motion_feedback(), dds_reader_available=self._lowstate_sub is not None)
 
     def _poll_dds(self, stop_event: threading.Event):
         """Poll DDS subscribers in a background thread."""
@@ -5118,6 +5163,7 @@ class AdamDeviceBundle:
         )
 
         # StatePlugin
+        state_plugin = None
         if plugins_cfg.get("state", {}).get("enabled", True) and self._ros2_enabled:
             p = StatePlugin(
                 plugins_cfg.get("state", {}), namespace, executor,
@@ -5127,6 +5173,7 @@ class AdamDeviceBundle:
                 pac_url=plugins_cfg.get("estop", {}).get("pac_url") or
                     "http://{}:8626".format(os.environ.get("GRPC_HOST", config.get("grpc_host", "localhost"))),
             )
+            state_plugin = p
             self._plugins.append(p)
 
         # Physical emergency-stop sensor. This is intentionally read-only and
@@ -5148,6 +5195,18 @@ class AdamDeviceBundle:
                 grpc_client=grpc_client,
             )
             self._plugins.append(p)
+
+        # SetVelocity is reserved. Only the Core ROS executor and a read-only
+        # state snapshot reach the preview, independently of RL locomotion.
+        preview_cfg = plugins_cfg.get("loco_servo", {})
+        feedback = getattr(state_plugin, "motion_feedback", None)
+        if (isinstance(preview_cfg, dict) and preview_cfg.get("enabled", True) is True
+                and callable(feedback)):
+            from common.control.navi_preview import NaviPreview, ros_subscription
+            self._plugins.append(NaviPreview(
+                "PNDbotics Adam", subscribe=ros_subscription(executor),
+                feedback=feedback, lateral=False,
+            ))
 
         # RL execution is also exposed as focused cards.  ``loco`` remains
         # available as a backwards-compatible aggregate card, while these

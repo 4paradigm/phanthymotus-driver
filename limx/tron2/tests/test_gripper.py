@@ -1010,11 +1010,15 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.cap=88
         adapter,runner,call=await self.shared_http_app()
         try:
-            with patch.multiple('gripper',TIMEOUT=.12,POLL_SECONDS=.005,STABILITY_SECONDS=.015,
-                                RECOVERY_TIMEOUT=.2,RECOVERY_STABILITY_SECONDS=.015):
+            # Keep normal deadlines for the queued close even if CI stalls the
+            # loopback reader. Only accelerate polling and stability windows.
+            reply_timeout = settings()['response_timeout_seconds']
+            with patch.dict(self.reader.settings, response_timeout_seconds=reply_timeout), \
+                    patch.multiple('gripper', POLL_SECONDS=.005, STABILITY_SECONDS=.015,
+                                   RECOVERY_STABILITY_SECONDS=.015):
                 for side,target in [('left',94),('right',70)]:
                     result=await call('gripper_'+side,{'action':'open','opening_mm':mm(target),'speed':10,'force':10})
-                    self.assertFalse(result['isError'])
+                    self.assertFalse(result['isError'],(side,result))
                 result=await call('gripper_left',{'action':'close','speed':10,'force':10})
                 self.assertFalse(result['isError'],result)
                 admitted=json.loads(result['content'][0]['text'])
@@ -1022,9 +1026,13 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(prior['status'],'error');self.assertEqual(prior['error_code'],'target_not_reached')
                 self.assertEqual(prior['target_opening'],94);self.assertEqual(prior['reported_opening'],88)
                 self.assertFalse(prior['target_opening_verified']);self.assertTrue(prior['callback_delivered'])
+                self.assertGreaterEqual(prior['stationary_target_miss']['verified_samples'],3)
                 self.assertTrue(prior['close_handover']['reported_stationary_verified'])
                 self.assertGreaterEqual(prior['close_handover']['verified_samples'],3)
                 await adapter.grippers['gripper_left'].task
+                await adapter.grippers['gripper_right'].task
+                self.assertEqual(adapter.grippers['gripper_right'].last['status'],'completed')
+                self.assertEqual(adapter.grippers['gripper_right'].last['reported_opening'],70)
                 self.assertEqual(adapter.grippers['gripper_left'].last['status'],'completed')
                 self.assertEqual(adapter.grippers['gripper_left'].last['reported_opening'],0)
                 self.assertEqual(adapter.grippers['gripper_left'].last['previous_action_error'],prior)

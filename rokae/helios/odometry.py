@@ -9,11 +9,12 @@ import threading
 
 from google.protobuf.message import DecodeError
 
+from common.control.navi_preview import NaviPreview, ros_subscription
 from common.odom import build_interface, build_sample
 from common.vendor_runtime import tool
 from .chassis_pose_pb2 import UiDatagram
 from .battery import parse_battery_frame
-from .feedback import SharedStreamFeedback, positive_number
+from .feedback import ObservationConflict, SharedStreamFeedback, positive_number
 from .sdk_odometry import SdkOdometryClient
 
 
@@ -42,22 +43,32 @@ def parse_speed_frame(raw):
 
 class SpeedParser:
     def __init__(self):
-        self._last_stamp = None
+        self.reset()
 
     def __call__(self, raw):
         feedback = parse_speed_frame(raw)
         if feedback is None:
             return None
         stamp = feedback["source_stamp_ms"]
+        if self._conflicted and (stamp is None or stamp <= self._last_stamp):
+            return None
+        speed = tuple(feedback["speed"]) if feedback["speed"] is not None else None
         if stamp is not None and self._last_stamp is not None and stamp <= self._last_stamp:
+            if stamp == self._last_stamp and speed != self._last_speed:
+                axes = SPEED_AXES if speed is None or self._last_speed is None else tuple(
+                    axis for axis, a, b in zip(SPEED_AXES, self._last_speed, speed) if a != b)
+                self._conflicted = True
+                return ObservationConflict(stamp, axes)
             # Replayed frames must not keep a frozen observation fresh.
             return None
         if stamp is not None:
-            self._last_stamp = stamp
+            self._last_stamp, self._last_speed = stamp, speed
+            self._conflicted = False
         return feedback
 
     def reset(self):
-        self._last_stamp = None
+        self._last_stamp = self._last_speed = None
+        self._conflicted = False
 
 
 def chassis_feedback(config):
@@ -75,6 +86,19 @@ def chassis_feedback(config):
     )
     return {key: stream.view(key, stale) for key, stale in
             (("batteries", battery_stale), ("speed_feedback", speed_stale))}
+
+
+def odometry_cards(config, namespace, ros2, *, client, lateral=False):
+    """One telemetry owner. The optional Navi monitor only reads its caches."""
+    odometry = HeliosOdometry(config, namespace, ros2, client=client)
+    cards = [odometry]
+    preview = config.get("loco_servo", {})
+    if isinstance(preview, dict) and preview.get("enabled", True) is True:
+        cards.append(NaviPreview(
+            "珞石 Helios-2.1", subscribe=ros_subscription(ros2.executor_core, ros2.ctx_core),
+            feedback=odometry.preview_feedback, lateral=lateral,
+        ))
+    return cards
 
 
 class HeliosOdometry:
@@ -150,13 +174,54 @@ class HeliosOdometry:
         with self._lock:
             return self._snapshot()
 
-    def _snapshot(self):
-        snap = self.client.snapshot()
+    @staticmethod
+    def _speed_sample(snap):
+        """Use one axis validity rule for both the preview and odometry."""
         raw = snap["speed_feedback"] if snap["available"] else None
         speed = raw.get("speed") if raw else None
+        invalid = [] if speed is None else [k for k, v in zip(SPEED_AXES, speed) if v is None]
+        return raw, speed, invalid
+
+    def preview_feedback(self):
+        """Never start a worker, renew a sample or infer speed from pose/commands."""
+        snap = self.client.snapshot()
+        sample, speed, invalid = self._speed_sample(snap)
+        state = snap["state"]
+        if sample is not None:
+            if sample["source_stamp_ms"] is None:
+                state = "invalid_timestamp"
+            elif speed is None:
+                state = "missing_speed"
+            elif invalid:
+                state = "invalid_axis"
+        axes = dict(zip(SPEED_AXES, speed)) if speed is not None else dict.fromkeys(SPEED_AXES)
+        pose = self._native.snapshot()
+        return {
+            "source": "AGVInfo.current_state.speed", "frame": "body",
+            "units": {"vx": "m/s", "vy": "m/s", "wz": "rad/s"}, **axes,
+            "state": state, "available": state == "online" and speed is not None,
+            "invalid_axes": invalid,
+            "conflict_axes": snap.get("conflict_axes", []),
+            "timestamp_source": "driver_receive", "age_ms": snap["age_ms"],
+            "stale_after_ms": self.client.stale_timeout * 1000,
+            "received_at_ms": snap["received_at_ms"],
+            "source_stamp_ms": sample["source_stamp_ms"] if sample else snap.get("conflict_stamp_ms"),
+            "pose": {
+                "source": "vmr_sdk_odometry", "frame": self._frame,
+                "state": "online" if pose else "missing_or_stale" if self._native.installed else "sdk_unavailable",
+                "x_m": pose["x"] if pose else None, "y_m": pose["y"] if pose else None,
+                "yaw_rad": pose["yaw"] if pose else None, "age_ms": pose.get("age_ms") if pose else None,
+                "received_at_ms": pose["stamp_ms"] if pose else None,
+                "source_stamp_ns": pose["source_stamp_ns"] if pose else None,
+            },
+        }
+
+    def _snapshot(self):
+        snap = self.client.snapshot()
+        raw, speed, invalid = self._speed_sample(snap)
         vx, vy, wz = speed if speed is not None else (None, None, None)
         native = self._native.snapshot()
-        speed_available = all(value is not None for value in (vx, vy, wz))
+        speed_available = speed is not None and not invalid
         available = native is not None and speed_available
         return {
             "position": [native["x"], native["y"], None] if native else None,

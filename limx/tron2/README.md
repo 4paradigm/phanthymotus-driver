@@ -7,6 +7,7 @@
 | `joints` | sensor | 按ACCID选择DACH上肢16轴、WF轮足或SF足式10轴；独立model提供URDF | `/limx_tron2/state/joints`（sensor/skeleton） |
 | `battery` | sensor | 1Hz发布soc、current、cycle；无效值为null | `/limx_tron2/state/battery`（data/json） |
 | `loco_leg` | actuator | stand_up、sit_down、move、stop_move；轮足速度与时间控制 | 无 |
+| `loco_servo` | actuator | 仅 WF_TRON2A 轮足，校验 Navi 速度流，可选只读里程计，始终不发运动 | 单路输入 `control/velocity` |
 | `loco_servo_arm` | actuator | 双臂14轴、双夹爪2维与头部2轴；关节rad、夹爪0～1 | 输入control/joint |
 | `pose` | actuator | salute/wave/welcome预设轨迹；挥手含右夹爪一次开合；整套ACP完成 | 无；详情显示共享双臂任务 |
 | `gripper` | actuator | 选择左/右夹爪并设置目标开口，0mm闭合 | 无；详情显示所选侧反馈 |
@@ -25,6 +26,23 @@
 传感器通过Motus本机ROS2总线发布JSON：joints声明sensor/skeleton，旧joint_state入口保留兼容。默认每0.5秒查询关节并发布缓存，实际频率受厂家响应影响。robot_status不再作为卡片或ROS2 topic公开，但通知中的连接、固件、模式等仍供内部运动校验；值不变不表示这些信息没有用途。
 
 `battery`直接复用厂家状态通知：soc为0～100%的电量，current为厂家原始有符号电流（按设备使用方提供的单位标注为mA，正负约定未确认），cycle为非负充电循环数。缺失、断线、过期值不伪装成0。旧joint_state话题仍兼容，默认使用joints；骨架流包含joints数组及可用时的真实imu_quat四元数，模型由独立model资源提供，不伪造IMU姿态。
+
+## TRON2 轮足 Navi 底盘速度联调（只读）
+
+> **预览会限制 Navi 的输出。** 启动时 Navi 读取这张卡的预览限值（`limits_source=preview_policy`）。前后速度上限为 0.5 m/s，横向为 0，不预览横移，偏航角速度上限为 0.75 rad/s。这些数值只用于联调，不能作为实动参数。请把 `cmd` 单独接到预览卡，确认没有实动卡订阅同一话题。换卡前先停止项目并断开预览连线。
+
+`loco_servo` 对照 Navi 规划速度和轮足反馈。固定 `dry_run=true`、`physical_output=false`。它不能行走、制动、起立、切换模式或解除保护。暂停、停止和预览归零均不代表物理停稳。
+
+1. 驱动启动时读 `CONFIG_PATH` 指向的 YAML，缺省用随包 `config.yaml`。已有 `loco_leg` 且未配置 `loco_servo` 时默认启用预览，显式关闭任一卡即隐藏。仅在当前连接实报 `WF_TRON2A_…` 后可搜索，等待 Core 刷新工具列表。固定底座 DACH、足式 SF、未知和断连均不可启动。
+2. 把 Navi 的 **cmd** 输出接到唯一的 `control/velocity` 输入口。请勿接 `head_cmd` 或手臂卡 `loco_servo_arm`。启动校验需有效上层开发模式、IMU 和电机正常、防碰撞开启、柔顺关闭，且无维护或其他运动占用。缺项时只排查，不自动更改设备状态。
+3. 先用 `info` 对照 `control_interface`。仅校验 `motus.control/1` 六维 `twist`，按 `[vx,vy,vz,wx,wy,wz]` 排列，前三轴 m/s，后三轴 rad/s。仅允许前后与偏航。观察 `accepted`、`rejected`、`reason` 和 `preview`。预览限步与限速只用于联调。按[厂家用户手册](https://www.limxdynamics.com/en/documents/844648486841487360)声明总宽 478 mm 的一半和直立高度 1015 mm，未核实前后长度、附件和动态外廓。
+4. `plugins.loco_servo.subscribe_odom` 默认 `false`，此时没有里程计请求，实测速度为 `null`。**启用里程计推送会改变机器人端的上报状态。** 仅在获准更改该状态后由部署者设为 YAML 布尔 `true`，驱动下次加载配置生效。启动预览且识别主控 2.8.7 或更新版本后，驱动用原连接发一次 `request_enable_odom`，核对设备、请求编号和成功响应后才读 `notify_odom`。停止或清理时，在原连接仍有效且需要关闭推送时会发关闭请求。只读指不控制底盘运动，开启此选项后会向设备发送里程计开关命令。不支持或版本不明不猜测数据，不改用关节角或指令推算。订阅期间复用已有反馈机制，关节查询间隔最多 0.1 秒。
+5. 查看 `info.feedback`。核对 `state` 和 `axes.vx/vy/wz` 的原值、单位及是否超出指令范围。侧向指令上限为零，侧向实测值按原值显示。`message_age_ms` 是消息年龄，按厂商毫秒时间戳和本地接收时长取较大者，不能验证传感器采样时刻。消息年龄达到 500 ms 标为 `stale`，无反馈、无效、时间冲突、订阅被拒和确认超时分别为 `missing`、`invalid`、`conflict`、`rejected`、`ack_timeout`。时钟未对齐可能导致拒收。电量和姿态单列，急停未知。
+6. 分轴和全零输入应立即清除对应预览量，断流后再次查询应看到零预览。手动下肢请求会暂停预览。暂停保留传感器订阅，停止释放输入并请求关闭本次启用的里程计，`disable_requested` 仅表示已请求关闭。断线会清空会话，恢复后需重新启动。
+
+若发送开启请求期间出现运动占用，驱动在原连接上请求关闭里程计，单次发送最多等待 0.5 秒。仅收到本次关闭编号的成功回包后显示 `disable_confirmed`。确认超时即释放加速轮询，关闭未确认前禁止覆盖旧订阅。出现 `send_unconfirmed` 或 `disable_unconfirmed` 时，先查看 `info`，再用 `stop` 显式清理。不会在新连接上补发旧请求。
+
+协议依据见[中文 SDK 指南](https://www.limxdynamics.com/zh/documents/847884267345285120)第 3.8.10 节和[英文 SDK 指南](https://www.limxdynamics.com/zh/documents/856848486581276672)第 3.8.3 节。两版对 WF 转向指令的单位标注不一致，本卡只读里程计角速度，绝不套用旧 `loco_leg` 的经验换算。尚无此版真机、急停状态、避障或停稳验证。
 
 ## 人物头部视觉跟随
 
@@ -104,7 +122,7 @@ VOP发布时间、可选处理耗时、本地接收时间只用于新鲜度/重�
 - 厂家关节时间戳的时钟及单位尚未验证，因此 `robot_timestamp` 仅作为原始值保留，`measurement_time_verified` 为 `false`。接收年龄不能证明测量数据的真实年龄。
 - 默认超过5秒没有对应数据则`available: false`、`sample_status: stale`、缓存`data: null`。骨架发布空joints与不可用状态。断连时立即清空。
 
-关节传感器start/stop兼容单实例生命周期，不启动/停止机器人，也不停止后台采样。info读取缓存，不额外请求机器人。camera的start/stop实际开启/释放只读视频连接。公开传感器及 arm_control/pose/move_head/gripper/head_visual_follow/loco_leg/loco_servo_arm 动作卡片和 model resource；不提供独立robot_status/reset_pose卡片或助手卡片。
+关节传感器start/stop兼容单实例生命周期，不启动/停止机器人，也不停止后台采样。info读取缓存，不额外请求机器人。camera的start/stop实际开启/释放只读视频连接。公开传感器及 arm_control/pose/move_head/gripper/head_visual_follow/loco_leg/loco_servo_arm 动作卡片、WF 只读 loco_servo 和 model resource。不提供独立robot_status/reset_pose卡片或助手卡片。
 
 兼容Agent Core自动注入的instance_id和_trace_id：最长128字符、无控制字符，不参与机器人请求或回显。关节传感器通过内部info查看当前原始缓存。
 
@@ -257,7 +275,7 @@ sudo docker exec embodied-limx-tron2 /bin/bash -c 'source /opt/ros/humble/setup.
 从仓库根目录执行（Python含aiohttp、PyYAML）：
 
 ```bash
-PYTHONPATH=.:limx/tron2:limx/tron2/tests python3 -m unittest test_battery test_joints test_loco_leg test_loco_servo_arm -v
+PYTHONPATH=.:limx/tron2:limx/tron2/tests python3 -m unittest test_battery test_joints test_loco_leg test_loco_servo_arm test_loco_servo -v
 ```
 
 普通测试不需要机器人；DDS专用项默认跳过，仅在私有网络/IPC隔离容器中设置TRON2_TEST_PRIVATE_DDS=1、ROS_DOMAIN_ID=TRON2_CORE_DOMAIN_ID=213及独立FastDDS profile时运行。它使用真实DDS与真实ServoJ组包、模拟机器人WebSocket，不打开机器人连接。物理运动效果仍需独立验收。

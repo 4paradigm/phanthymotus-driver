@@ -33,7 +33,7 @@ class PoseTests(unittest.IsolatedAsyncioTestCase):
         self.reader=RobotReader(settings());packet=info();packet['data']['sw_version']='test-fw'
         self.reader.accept_info(packet);self.reader.ws=types.SimpleNamespace(closed=False)
         self.stamp=100;self.position=HOME+[0,0];self.accept_feedback()
-        self.adapter=Adapter(lambda *a:None,settings(enabled_cards=['joint_state','arm_control','move_head','gripper','pose'],home_file=str(self.file)),reader=self.reader)
+        self.adapter=Adapter(lambda *a:None,settings(enabled_cards=['joints','arm_control','move_head','gripper','pose'],home_file=str(self.file)),reader=self.reader)
         self.adapter._report_completion=AsyncMock(return_value=True)
         self.adapter.pose.guard=AsyncMock(return_value=None)
         self.reader.head_control_status=AsyncMock(return_value={'vr_head_follow':False})
@@ -86,6 +86,9 @@ class PoseTests(unittest.IsolatedAsyncioTestCase):
         if name=='reset':plan['frames']=plan['frames'][-1:]
         for f in plan['frames']:
             if f.get('kind')!='gripper':f.update(time=.1,hold=0)
+        # Synchronous geometry checks can outlive the initial sample on slow CI.
+        # Supply one stationary sample before dispatch, never during verification.
+        self.accept_feedback()
         return plan
 
     def test_public_schema_has_only_pose_and_actionless_acp(self):
@@ -127,8 +130,8 @@ class PoseTests(unittest.IsolatedAsyncioTestCase):
 
     def test_right_only_preserves_actual_left_and_first_shoulder_preserves_actual_elbow(self):
         actual=list(HOME);actual[3]-=.005;actual[10]-=.005
-        self.accept_feedback(actual+[0,0])
         for name in ('salute','wave'):
+            self.accept_feedback(actual+[0,0])
             plan=self.adapter.pose.plan({'pose':pose.LABELS[name]})
             self.assertTrue(all(f['joint'][:7]==actual[:7] for f in plan['waypoints']))
             self.assertEqual(plan['waypoints'][0]['joint'][10:14],actual[10:14])
@@ -151,6 +154,7 @@ class PoseTests(unittest.IsolatedAsyncioTestCase):
 
     def test_salute_more_lateral_and_presentation_holds_one_second(self):
         for name in ('salute','welcome'):
+            self.accept_feedback()
             plan=self.adapter.pose.plan({'pose':pose.LABELS[name]})
             displayed=next(f for f in plan['waypoints'] if f['label']==name)
             self.assertEqual(displayed['hold'],1)
@@ -160,6 +164,7 @@ class PoseTests(unittest.IsolatedAsyncioTestCase):
         plan=self.adapter.pose.plan({'pose':'wave'})
         normal=plan['planned_motion_seconds']
         with patch('pose.WAVE_DEG_PER_SECOND',12):
+            self.accept_feedback()
             old=self.adapter.pose.plan({'pose':'wave'})
         for current,prior in zip(plan['waypoints'],old['waypoints']):
             self.assertEqual(current['joint'],prior['joint'])

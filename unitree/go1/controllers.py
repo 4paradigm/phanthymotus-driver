@@ -8,7 +8,7 @@ controllers.py — Go1 运动控制卡合集(actuator)。
   - gesture: 表演/表情卡
   - special_motion: 官方特殊动作（jump_yaw_left / straight_hand）
 
-所有控制卡通过共享 client 下发 HighCmd，无 ROS2 topic 发布。
+loco_servo 只订阅 Navi 速度并读反馈。其他运动卡通过共享 client 下发 HighCmd。
 """
 
 from __future__ import annotations
@@ -16,6 +16,18 @@ from __future__ import annotations
 import math
 import threading
 import time
+
+
+def make_loco_servo(executor, client):
+    """只给预览卡读取缓存的能力，绝不调用运动接口或同步查询子进程。"""
+    from common.control.navi_preview import NaviPreview, ros_subscription
+    from go1_sdk_client import velocity_report
+
+    return NaviPreview(
+        "Unitree Go1", subscribe=ros_subscription(executor),
+        feedback=getattr(client, "velocity_feedback", velocity_report),
+        lateral=True, footprint=None,
+    )
 
 # ============================================================================
 # loco — 基础运动控制（三维速度 + 站立/姿态/身高/阻尼）

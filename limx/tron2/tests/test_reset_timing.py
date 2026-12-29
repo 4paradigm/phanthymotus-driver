@@ -31,6 +31,7 @@ class ResetTimingTests(unittest.IsolatedAsyncioTestCase):
         self.accept_feedback(q+[0,0])
         arm=self.adapter.call('arm_control',{'action':'reset'})
         for preset in ('salute','wave','welcome'):
+            self.accept_feedback()
             plan=self.adapter.pose.plan({'pose':preset});home=plan['frames'][0]
             self.assertEqual(home['kind'],'home');self.assertEqual(home['joint'],arm['target_q'])
             self.assertEqual(home['time'],arm['duration_seconds'])
@@ -44,6 +45,7 @@ class ResetTimingTests(unittest.IsolatedAsyncioTestCase):
 
     def test_only_wave_has_one_right_gripper_cycle_at100_speed_and10_force(self):
         for preset in ('salute','wave','welcome'):
+            self.accept_feedback()
             plan=self.adapter.pose.plan({'pose':preset})
             steps=[f['gripper'] for f in plan['frames'] if f.get('kind')=='gripper']
             expected=[{'side':'right','opening_mm':mm,'speed':100,'force':10} for mm in (85,0)] if preset=='wave' else []

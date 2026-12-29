@@ -81,7 +81,7 @@ class JsonPublisher:
             lambda message: callback(message.data), qos)
 
     def unsubscribe(self, subscription):
-        self.node.destroy_subscription(subscription)
+        return self.node.destroy_subscription(subscription)
 
     def close(self):
         if self.executor is not None:

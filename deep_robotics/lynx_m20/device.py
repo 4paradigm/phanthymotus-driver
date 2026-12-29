@@ -11,6 +11,7 @@ import struct
 import threading
 import time
 from array import array
+from copy import deepcopy
 
 from deep_robotics.lynx_m20.basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -127,6 +128,7 @@ class M20Nodes:
         self._header_lock = threading.Lock()
         self.values = {}
         self._received_at = {}
+        self._motion_received_ns = None
         self._publish_errors = {}
         self._joint_invalid = False
         self._joint_drops = 0
@@ -205,6 +207,8 @@ class M20Nodes:
         value = _state_json_value(value)
         with self.lock:
             self.values[key] = value
+            if key == "motion_info":
+                self._motion_received_ns = time.time_ns()
             if received_at is not None:
                 self._received_at[key] = received_at
         return value
@@ -490,6 +494,12 @@ class M20Nodes:
             self._active_motion = None
             self._motion_condition.notify_all()
         self.publish_motion_event("motion_stopped", reason=reason, previous=active)
+
+    def motion_info_snapshot(self):
+        """Return one motion sample with its monotonic seconds and wall-clock receipt ns."""
+        with self.lock:
+            return (deepcopy(self.values.get("motion_info")),
+                    self._received_at.get("motion_info"), self._motion_received_ns)
 
     def motion_summary(self):
         with self.lock:
@@ -1137,6 +1147,10 @@ def build_plugins(config, namespace, ros2):
     if nodes.is_pro:
         plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        preview = config.get("loco_servo", {})
+        if isinstance(preview, dict) and preview.get("enabled", True) is True:
+            from deep_robotics.lynx_m20.loco_servo import build_preview
+            plugins.append(build_preview(nodes))
         if nodes.is_pro:
             try:
                 from deep_robotics.lynx_m20.gas_sensor import GasSensorPlugin, gas_config

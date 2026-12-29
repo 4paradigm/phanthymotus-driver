@@ -1,9 +1,8 @@
 """
-go1_sdk_client.py — Unitree Go1 (EDU) 原始 unitree_legged_sdk 封装（go1_bundle bundle · 只读版）。
+go1_sdk_client.py — Unitree Go1 (EDU) 原始 unitree_legged_sdk 高层客户端。
 
-本 bundle 只做**状态读取**（loco_state / battery 两张卡），因此这里只保留一个
-**只读的 HIGHLEVEL 客户端**：后台以 ~500Hz 走 UDP 收状态（HighState），把 comm.h 结构
-解析成一份线程安全的 `snapshot()` dict。所有状态卡都读这同一份 snapshot，不各自开 UDP。
+后台以 ~500Hz 走 UDP 收发 HighState / HighCmd。所有状态卡共用一份 snapshot，
+Navi 只读取同一状态包生成的速度缓存，不另开 UDP 或下发 HighCmd。
 
 【实现基座】官方 unitree_legged_sdk（Go1 分支 v3.8.6）的 pybind11 绑定 `robot_interface`
 （HighCmd/HighState/...）。镜像内 `cmake -DPYTHON_BUILD=ON` 按容器 python 版本构建，
@@ -21,6 +20,7 @@ snapshot 为空（fresh=False）。MCP server 仍能起、注册、列 tool，�
 
 from __future__ import annotations
 
+import math
 import struct
 import threading
 import time
@@ -41,6 +41,8 @@ VX_MAX = 1.0            # 前后 m/s
 VY_MAX = 0.6            # 平移 m/s
 VYAW_MAX = 2.0          # 偏航 rad/s
 MOVE_WATCHDOG_S = 0.5   # 看门狗：超过此时长无新 move → 自动回 idle(mode=0) 停下（控制卡停发即自停）
+# 仅用于显示收包时效，沿用本机型已有的断流窗口。HighState 无设备采样时间。
+RECEIVE_WINDOW_S = MOVE_WATCHDOG_S
 
 # HighState.mode（Go1 legacy comm.h）
 MODE_NAMES = {0: "idle", 1: "force_stand", 2: "walk", 5: "stand_down",
@@ -75,6 +77,84 @@ def _g(obj, name, default=None):
         return getattr(obj, name, default)
     except Exception:
         return default
+
+
+def _number(value):
+    """共享缓存内部以 NaN 表示缺项，以 inf 表示非法，均不作为数值输出。"""
+    if value is None:
+        return math.nan
+    if type(value) in (int, float):
+        try:
+            if math.isfinite(value):
+                return float(value)
+        except OverflowError:
+            pass
+    return math.inf
+
+
+def _finite(value):
+    return value if math.isfinite(value) else None
+
+
+def _byte_enum(value):
+    """HighState mode/gaitType are uint8_t; the shared cache stores doubles."""
+    if type(value) in (int, float) and 0 <= value <= 255 and value == int(value):
+        return int(value)
+    return None
+
+
+def velocity_report(sample=None, *, status="unavailable"):
+    """HighState 的接收年龄和原始机身速度。没有设备时戳，不能证明采样年龄。"""
+    report = {
+        "source": "Go1.HighState", "frame": "body", "status": status,
+        "received_recently": False, "receive_age_ms": None, "sample_age_ms": None,
+        "receive_window_ms": int(RECEIVE_WINDOW_S * 1000),
+        "vx_m_s": None, "vy_m_s": None, "wz_rad_s": None,
+        "mode": None, "gait_type": None,
+        "estop": None, "control_owner": None,
+    }
+    if sample is None or not sample[0]:
+        return report
+    stamp, vx, vy, wz, mode, gait = sample
+    age = time.monotonic() - stamp
+    recent = 0 <= age < RECEIVE_WINDOW_S
+    issues = {}
+    for axis, value in (("vx_m_s", vx), ("vy_m_s", vy), ("wz_rad_s", wz)):
+        report[axis] = _finite(value)
+        if report[axis] is None:
+            issues[axis] = "missing" if math.isnan(value) else "invalid"
+    report.update(
+        status="stale" if not recent else "incomplete" if issues else "received",
+        received_recently=recent, receive_age_ms=round(age * 1000, 3) if age >= 0 else None,
+        mode=_byte_enum(mode), gait_type=_byte_enum(gait), issues=issues,
+    )
+    return report
+
+
+class VelocityCache:
+    """一个原子快照。SDK 和预览读者都不等待对方，不经过控制命令队列。"""
+
+    def __init__(self, context=None):
+        self._lock = context.Lock() if context else threading.Lock()
+        self._data = context.RawArray("d", 6) if context else [0.] * 6
+
+    def update(self, sample):
+        if self._lock.acquire(False):
+            try:
+                self._data[:] = sample
+                return True
+            finally:
+                self._lock.release()
+        return False
+
+    def read(self):
+        if not self._lock.acquire(False):
+            return velocity_report(status="busy")
+        try:
+            sample = self._data[:]
+        finally:
+            self._lock.release()
+        return velocity_report(sample, status="no_packet")
 
 
 def _cartesian_list(v):
@@ -159,20 +239,15 @@ def parse_wireless_remote(raw: bytes) -> dict:
         return {"buttons": {}, "axes": {}}
 
 
-# ── HIGHLEVEL 只读客户端 ─────────────────────────────────────────────────────
+# ── HIGHLEVEL 客户端 ────────────────────────────────────────────────────────
 
 class Go1HighSdkClient:
-    """原始 SDK 高层**只读**客户端：后台 UDP 收 HighState → 线程安全 snapshot()。
-
-    所有状态卡共用同一个实例（唯一 UDP 收发线程）。这里不下发任何控制命令：
-    每个循环发一个由 InitCmdData 初始化的空闲 HighCmd 只是为了维持 UDP 会话（Go1 需
-    持续心跳才回状态），mode 恒为 0(idle)，不会让机器人动。
-    """
+    """唯一 UDP 收发线程。没有运动或姿态目标时仅发送 mode=0 的空闲心跳。"""
 
     def __init__(self, network_iface: str = "",
                  target_ip: str = DEFAULT_TARGET_IP,
                  target_port: int = HIGH_TARGET_PORT,
-                 local_port: int = HIGH_LOCAL_PORT):
+                 local_port: int = HIGH_LOCAL_PORT, velocity_cache=None):
         self._target_ip = target_ip
         self._target_port = target_port
         self._local_port = local_port
@@ -185,6 +260,9 @@ class Go1HighSdkClient:
         self._running = False
         self._thread = None
         self._snapshot: dict = {}
+        self._received_at = None
+        self._velocity_cache = velocity_cache or VelocityCache()
+        self._preview_write_drops = 0
         # 控制目标（move()/stop_move() 写，_loop 读并合成 HighCmd）；None=只发 idle 心跳。
         self._move_cmd = None       # (vx, vy, vyaw, gait) 或 None
         self._move_deadline = 0.0   # monotonic 截止；过期即回 idle
@@ -207,6 +285,10 @@ class Go1HighSdkClient:
             self._cmd = sdk.HighCmd()
             self._state = sdk.HighState()
             self._udp.InitCmdData(self._cmd)   # 空闲心跳命令（mode=0），只为维持会话
+            if _g(_g(self._udp, "udpState"), "RecvCount") is None:
+                print("[Go1HighSdk] 警告：robot_interface 缺少 udpState.RecvCount，"
+                      "Recv() 返回 0 时无法确认新包，状态和速度反馈不会刷新。请核对随镜像构建的 SDK 绑定。",
+                      flush=True)
             self.available = True
             print(f"[Go1HighSdk] robot_interface ready → {self._target_ip}:{self._target_port}", flush=True)
         except Exception as e:
@@ -227,22 +309,42 @@ class Go1HighSdkClient:
         period = 1.0 / LOOP_HZ
         while self._running:
             try:
-                self._udp.Recv()
-                self._udp.GetRecv(self._state)
-                self._bump("recv_count")
+                received_at = self._receive_state()
                 self._compose_cmd()            # 合成 _cmd：默认 idle；有 move 目标且未过期则下发速度
                 self._udp.SetSend(self._cmd)
                 self._udp.Send()
                 self._bump("send_count")
-                self._set_diag("accessible", True)
                 self._read_udp_state()         # 尽力拉底层 CRC/丢包/标志错误计数
-                self._parse_state(self._state)
+                if received_at is not None:
+                    self._parse_state(self._state, received_at)
+                    self._set_diag("accessible", True)
             except Exception as e:
                 self._bump("send_error")
                 self._set_diag("accessible", False)
                 print(f"[Go1HighSdk] loop error: {e}", flush=True)
             self._bump("total_count")
             time.sleep(period)
+
+    def _receive_state(self):
+        # SDK 无新包或 CRC 失败时 GetRecv 仍会返回缓存。用原生计数确认本轮有新包。
+        before = getattr(getattr(self._udp, "udpState", None), "RecvCount", None)
+        result = self._udp.Recv()
+        if type(result) is not int or result < 0:
+            return None
+        if before is not None:
+            if self._udp.udpState.RecvCount <= before:
+                return None
+        elif result == 0:  # 旧绑定未导出计数时，不能用零长度更新时效
+            return None
+        received_at = time.monotonic()
+        self._udp.GetRecv(self._state)
+        if _g(self._state, "levelFlag") != HIGHLEVEL:
+            return None
+        self._bump("recv_count")
+        return received_at
+
+    def velocity_feedback(self):
+        return self._velocity_cache.read()
 
     # ── UDP 诊断计数（纯新增，供 udp_diagnostics 卡读取）─────────────────────────
 
@@ -273,9 +375,16 @@ class Go1HighSdkClient:
     def diagnostics(self) -> dict:
         """UDP 通信健康快照（线程安全拷贝）。STUB 下计数恒为 0、accessible=False。"""
         with self._diag_lock:
-            return dict(self._diag)
+            diag = dict(self._diag)
+        diag["accessible"] = diag["accessible"] and self._recent()
+        diag["preview_write_drops"] = self._preview_write_drops
+        return diag
 
-    def _parse_state(self, s) -> None:
+    def _recent(self):
+        stamp = self._received_at
+        return stamp is not None and 0 <= time.monotonic() - stamp < RECEIVE_WINDOW_S
+
+    def _parse_state(self, s, received_at=None) -> None:
         """HighState → 一份完整 snapshot dict。
 
         当前 loco_state 只用其中 mode/gait/velocity/position/body_height/yaw_speed，
@@ -284,18 +393,23 @@ class Go1HighSdkClient:
         新卡只需写一个 builder 读这些字段即可，不必再碰本文件。见 CONTRIBUTING.md。
         """
         try:
-            out = {"fresh": True, "control_level": "HIGHLEVEL"}
-            out["mode"] = int(_g(s, "mode", 0))
+            out = {"control_level": "HIGHLEVEL"}
+            out["mode"] = _byte_enum(_g(s, "mode"))
             out["mode_name"] = MODE_NAMES.get(out["mode"], "unknown")
-            gt = int(_g(s, "gaitType", 0))
+            gt = _byte_enum(_g(s, "gaitType"))
             out["gait_type"] = gt
             out["gait_name"] = GAIT_NAMES.get(gt, "unknown")
             out["progress"] = _r(_g(s, "progress", 0.0))
             out["body_height"] = _r(_g(s, "bodyHeight", 0.0))
             out["foot_raise_height"] = _r(_g(s, "footRaiseHeight", 0.0))
-            out["yaw_speed"] = _r(_g(s, "yawSpeed", 0.0))
-            vel = _g(s, "velocity", None)
-            out["velocity"] = [_r(v) for v in vel] if vel is not None else None
+            yaw = _number(_g(s, "yawSpeed"))
+            vel = _g(s, "velocity")
+            if not isinstance(vel, (list, tuple)):
+                vel = [] if vel is None else [math.inf, math.inf]
+            xyz = [_number(vel[i] if i < len(vel) else None) for i in range(3)]
+            # 原状态卡保留四位小数，联调缓存直接保留未舍入的原始轴值。
+            out["yaw_speed"] = round(yaw, 4) if math.isfinite(yaw) else None
+            out["velocity"] = [round(v, 4) if math.isfinite(v) else None for v in xyz]
             pos = _g(s, "position", None)
             out["position"] = [_r(p) for p in pos] if pos is not None else None
             out["imu"] = parse_imu(_g(s, "imu", None))
@@ -311,6 +425,13 @@ class Go1HighSdkClient:
             out["battery"] = parse_battery(_g(s, "bms", None))
             with self._lock:
                 self._snapshot = out
+                self._received_at = received_at
+            if received_at is not None:
+                sample = (received_at, xyz[0], xyz[1], yaw, _number(out["mode"]), _number(gt))
+                if not self._velocity_cache.update(sample):
+                    # The SDK receive thread is the only writer. Never wait for
+                    # a dashboard reader or renew an older preview sample.
+                    self._preview_write_drops += 1
         except Exception as e:
             print(f"[Go1HighSdk] parse_state error: {e}", flush=True)
 
@@ -410,4 +531,4 @@ class Go1HighSdkClient:
 
     def snapshot(self) -> dict:
         with self._lock:
-            return dict(self._snapshot) if self._snapshot else {"fresh": False}
+            return dict(self._snapshot, fresh=self._recent())

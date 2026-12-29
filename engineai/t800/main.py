@@ -180,6 +180,7 @@ class T800DeviceBundle:
             StatePlugin,
             TtsPlugin,
             VisionPlugin,
+            navi_feedback,
             _t800_acp_preflight,
             _t800_acp_status,
         )
@@ -248,6 +249,24 @@ class T800DeviceBundle:
             provider = instances.get(key)
             if provider is not None and hasattr(provider, "health_sources"):
                 state.register_health_provider(key, provider.health_sources)
+
+        preview = plugins.get("loco_servo", {})
+        if isinstance(preview, dict) and preview.get("enabled", True) is True:
+            from common.control.navi_preview import NaviPreview, ros_subscription
+
+            # Core and robot contexts share the process CycloneDDS interface.
+            # A Core-only subscription does not verify which host sent cmd.
+            # Only read cached feedback from successfully started providers.
+            odometer = instances.get("odometer")
+            self._plugins.append(NaviPreview(
+                "众擎 T800",
+                subscribe=ros_subscription(ros2.executor_core, context=ros2.ctx_core),
+                feedback=lambda: navi_feedback(
+                    odometer if odometer in self._active_plugins else None,
+                    state if state in self._active_plugins else None,
+                ),
+                lateral=True,
+            ))
 
         locomotion = instances.get("locomotion")
         if locomotion is not None:

@@ -8,6 +8,7 @@ import json
 import math
 import threading
 import time
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 
@@ -240,6 +241,12 @@ class StreamFeedbackClient:
                 await asyncio.sleep(self.reconnect_delay)
 
 
+class ObservationConflict(NamedTuple):
+    """Revoke a previously accepted observation without renewing its timestamp."""
+    source_stamp_ms: int
+    axes: tuple[str, ...]
+
+
 class SharedStreamFeedback(StreamFeedbackClient):
     """One subscription whose frames feed several parsers; each card reads its own view.
 
@@ -250,6 +257,7 @@ class SharedStreamFeedback(StreamFeedbackClient):
     def __init__(self, url, parsers, **kwargs):
         self._parsers = parsers
         self._latest = {}
+        self._invalid = set()
         self._users = set()
         super().__init__(url, parser=self._parse, data_key="frame", **kwargs)
 
@@ -270,6 +278,7 @@ class SharedStreamFeedback(StreamFeedbackClient):
     def _on_connect(self):
         with self._lock:
             self._latest.clear()
+            self._invalid.clear()
         for parser in self._parsers.values():
             getattr(parser, "reset", lambda: None)()
 
@@ -279,11 +288,23 @@ class SharedStreamFeedback(StreamFeedbackClient):
             try:
                 value = parser(raw)
             except (ValueError, TypeError) as exc:
+                # A bad frame invalidates only the affected view. Returning
+                # None (unrelated or replayed data) never refreshes a sample.
+                with self._lock:
+                    self._latest.pop(key, None)
+                    self._invalid.add(key)
                 errors.append(str(exc))
+                continue
+            if isinstance(value, ObservationConflict):
+                with self._lock:
+                    previous = self._latest.get(key)
+                    if previous is not None:
+                        self._latest[key] = (value, *previous[1:])
                 continue
             if value is not None:
                 with self._lock:
                     self._latest[key] = (value, time.monotonic(), int(time.time() * 1000))
+                    self._invalid.discard(key)
                 parsed = True
         if parsed is None and errors:
             raise ValueError("; ".join(errors))
@@ -294,11 +315,17 @@ class SharedStreamFeedback(StreamFeedbackClient):
         snap.pop(self._data_key)
         with self._lock:
             latest = self._latest.get(view.key) if snap["connected"] else None
+            invalid = view.key in self._invalid and snap["connected"]
             running = view in self._users
         age = None if latest is None else max(0, time.monotonic() - latest[1])
-        available = running and age is not None and age <= view.stale_timeout
-        state = ("idle" if not running else "online" if available else "stale" if latest is not None
+        conflict = latest[0] if latest and isinstance(latest[0], ObservationConflict) else None
+        fresh = age is not None and age <= view.stale_timeout
+        available = running and fresh and conflict is None
+        state = ("idle" if not running else "invalid" if invalid else
+                 "online" if available else "conflict" if fresh and conflict else "stale" if latest is not None
                  else "waiting" if snap["state"] == "online" else snap["state"])
+        if conflict and running:
+            snap.update(conflict_stamp_ms=conflict.source_stamp_ms, conflict_axes=list(conflict.axes))
         return {**snap, "state": state, "available": available,
                 "age_ms": None if age is None else round(age * 1000),
                 "received_at_ms": None if latest is None else latest[2],

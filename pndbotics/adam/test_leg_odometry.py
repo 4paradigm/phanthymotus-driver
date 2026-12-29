@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from itertools import count
 import math
 import sys
 import types
@@ -200,11 +201,14 @@ class LegKinematicsTests(unittest.TestCase):
             def __init__(self):
                 self.data = ""
 
+        ticks = count(1)
+
         def _make_state(hip_pitch: float = 0.0, wz: float = 0.0):
             motors = [types.SimpleNamespace(q=0.0) for _ in range(31)]
             motors[0].q = hip_pitch
             motors[6].q = hip_pitch
             return types.SimpleNamespace(
+                tick=next(ticks),
                 motor_state=motors,
                 imu_state=types.SimpleNamespace(
                     quaternion=[1.0, 0.0, 0.0, 0.0],
