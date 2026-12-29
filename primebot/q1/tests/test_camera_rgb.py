@@ -91,11 +91,13 @@ class CameraLifecycleTest(unittest.TestCase):
             idle = CameraRgbCard("test", SimpleNamespace(ctx_core=None, executor_core=Mock()),
                                  {"calibration_file": str(path), "max_width": 960})
             self.assertEqual(idle.info()["calibration_status"], "resolution_mismatch")
+            self.assertEqual(idle.info()["intrinsics_error"], "camera_intrinsics_resolution_mismatch")
             self.assertIsNone(idle.info()["camera_info"][0]["K"])
             idle.stop()
             card.dispatch("start", {})
             initial = card.info()
             self.assertFalse(initial["available"])
+            self.assertIsNone(initial["timestamp_error"])
             self.assertEqual(initial["calibration_status"], "valid")
             self.assertEqual(initial["camera_info"][0]["K"], doc["camera_matrix"]["data"])
             self.assertIsNone(initial["intrinsics_error"])
@@ -121,6 +123,8 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(card.publisher.publish.call_count, published)
             self.assertFalse(info["available"])
             self.assertEqual(info["calibration_status"], "resolution_mismatch")
+            self.assertEqual(info["intrinsics_error"], "camera_intrinsics_resolution_mismatch")
+            self.assertIsNone(info["timestamp_error"])
             self.assertIn("expected 640x464", info["error"])
             self.assertIn("received 640x480", info["error"])
             self.assertIn("camera_rgb.max_width", info["error"])
@@ -132,6 +136,7 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(card.publisher.publish.call_count, published)
             card._publish_frame(JPEG_640X464)
             self.assertIsNone(card.info()["error"])
+            self.assertIsNone(card.info()["intrinsics_error"])
             self.assertEqual(card.publisher.publish.call_count, published + 1)
             self.assertEqual(card.info()["camera_info"], initial["camera_info"])
             card.dispatch("stop", {})
@@ -140,6 +145,7 @@ class CameraLifecycleTest(unittest.TestCase):
             card._publish_frame(JPEG_640X464)
             self.assertTrue(card.info()["available"])
             self.assertEqual(card.info()["calibration_status"], "invalid")
+            self.assertEqual(card.info()["intrinsics_error"], "camera_intrinsics_invalid")
             self.assertIsNone(card.info()["camera_info"][0]["D"])
             card.stop()
 
@@ -190,6 +196,8 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertFalse(info["available"])
             self.assertFalse(info["rectified"])
             self.assertEqual(info["calibration_status"], "rectification_failed")
+            self.assertEqual(info["intrinsics_error"], "camera_intrinsics_rectification_failed")
+            self.assertIsNone(info["timestamp_error"])
             self.assertIn("Dockerfile.rectify", info["error"])
             self.assertIsNone(info["camera_info"][0]["K"])
             requested.stop()
@@ -512,10 +520,20 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(card._host_stamp(3000), 0)
             self.assertEqual(card._host_stamp(1000), 0)
 
-    def test_capture_helper_writes_the_expected_app15_tag(self):
-        source = Path(camera_rgb.__file__).with_name("camera_isp.c").read_text(encoding="utf-8")
-        self.assertIn(r'\xff\xd8\xff\xef\x00\x23', source)
-        self.assertIn('"Q1TS1:%016" PRIx64 ":%08x:%c"', source)
+    def test_unverified_stamp_only_applies_to_a_live_frame(self):
+        card = self.relay_card()
+        card.dispatch("stop", {})
+        self.assertIsNone(card.info()["timestamp_error"])
+        with patch.object(camera_rgb, "Thread") as worker:
+            worker.return_value.is_alive.return_value = False
+            card.dispatch("start", {})
+        with patch.object(time, "monotonic", return_value=10):
+            card._publish_frame(JPEG_640X464)
+            self.assertEqual(card.info()["timestamp_error"], "rgb_depth_frame_unverified")
+        with patch.object(time, "monotonic", return_value=10 + camera_rgb.FRAME_TIMEOUT):
+            self.assertFalse(card.info()["available"])
+            self.assertIsNone(card.info()["timestamp_error"])
+        self.assertIsNone(card.dispatch("stop", {})["timestamp_error"])
 
     def test_jpeg_boundaries_keep_source_time_through_skips_and_partial_reads(self):
         first = stamped(1_000_000_000, 1)

@@ -12,7 +12,9 @@ from threading import Event, Lock, Thread
 from common.camera_info import build as camera_info
 from common.vendor_runtime import action_schema, tool
 from primebot.q1.camera_calibration import DEFAULT_FILE, FRAME_ID, Rectifier, load_calibration, optics
-from primebot.q1.camera_isp import check_isp_device, isp_command, isp_settings, isp_size, isp_tcp_address, stop_capture
+from primebot.q1.camera_isp import (
+    MAX_HANDSHAKE_NS, check_isp_device, isp_command, isp_settings, isp_size, isp_tcp_address, stop_capture,
+)
 
 
 JPEG = "image/jpeg"
@@ -23,7 +25,6 @@ STOP_TIMEOUT = 4
 STAMP_TAG = re.compile(rb"\xff\xef\x00\x23Q1TS1:([0-9a-f]{16}):([0-9a-f]{8}):([SE])")
 ISP_CLOCK = "primebot/q1/isp/CLOCK_MONOTONIC"
 CLOCK_SAMPLE = re.compile(rb"Q1CLK1:([0-9a-f]{16})\n")
-MAX_HANDSHAKE_NS = 50_000_000  # Admission limit, not a measured bound on long-term drift.
 CLOCK_REFRESH_NS = 10_000_000_000  # 100 ppm changes the offset by 1 ms per interval.
 CLOCK_EXPIRY_NS = 3 * CLOCK_REFRESH_NS
 DEVICE_REQUIRED = "Set Q1_CAMERA_ISP_DEVICE for local capture or Q1_CAMERA_ISP_TCP for the onboard relay."
@@ -373,7 +374,7 @@ class CameraRgbCard:
         pipe = JpegPipe(fd, self.stopping, stderr_fd)
         sampled = attempted = connected_ns
         if connected_ns is not None:
-            # Drop the old board clock even if the new handshake times out.
+            # Clear the previous session before waiting. A timeout leaves this reset in effect.
             self.clock_offset_ns, self.last_capture_ns, self.handshake_ns = None, 0, None
             self.clock_offset_ns, self.last_capture_ns, self.handshake_ns = pipe.relay_clock(connected_ns)
         timeout = FIRST_FRAME_TIMEOUT
@@ -446,9 +447,9 @@ class CameraRgbCard:
                 "header_stamp_ms": header_ns // 1_000_000 if header_ns else None,
                 "handshake_ms": self.handshake_ns / 1e6 if available and self.handshake_ns is not None else None,
                 "capture_sequence": self.capture_sequence if stamp else None,
-                "timestamp_error": None if header_ns else "rgb_depth_frame_unverified",
+                "timestamp_error": "rgb_depth_frame_unverified" if available and not header_ns else None,
                 "calibration_status": calibration_status, "rectified": rectified,
-                "intrinsics_error": None if calibration_status == "valid" else "camera_intrinsics_missing",
+                "intrinsics_error": None if calibration_status == "valid" else f"camera_intrinsics_{calibration_status}",
                 "error": (self.rectification_error or self.error) if self.has_source else DEVICE_REQUIRED,
                 "topic_out": self.outputs,
                 "camera_info": [camera_info(topic=self.topic, id="primebot/q1/camera_rgb-isp", format=JPEG,

@@ -82,9 +82,11 @@ PY
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 RUN pactl --version >/dev/null && /usr/bin/python3 -c "import ctypes; ctypes.CDLL('libpulse.so.0')"
 RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
-RUN LD_BIND_NOW=1 q1-isp 2>&1 | grep -q 'usage: q1-isp' \
+RUN status=0; usage=$(LD_BIND_NOW=1 q1-isp 2>&1) || status=$?; \
+    test "$status" -eq 1 && echo "$usage" | grep -q 'usage: q1-isp' \
     && gst-inspect-1.0 appsrc >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 appsink >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
+    && gst-inspect-1.0 videoconvert >/dev/null \
     && /usr/bin/python3 -c "from primebot.q1 import camera_rgb, camera_relay"
 EXPOSE 15748
 ENTRYPOINT []

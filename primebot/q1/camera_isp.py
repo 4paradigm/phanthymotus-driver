@@ -7,6 +7,7 @@ from pathlib import Path
 
 ISP_WIDTH = 960
 ISP_HEIGHT = 696
+MAX_HANDSHAKE_NS = 50_000_000  # Clock sample admission limit on the wired link.
 
 
 def isp_size(max_width):

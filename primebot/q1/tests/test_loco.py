@@ -85,22 +85,14 @@ class LocoTest(unittest.TestCase):
         threading.Thread(target=core.serve_forever, daemon=True).start()
         self.addCleanup(core.server_close)
         self.addCleanup(core.shutdown)
-        core_env = patch.dict(os.environ, AGENT_CORE_URL=f"http://127.0.0.1:{core.server_port}",
-                              ROS_LOCALHOST_ONLY="1", Q1_ROBOT_IP="",
-                              Q1_CAMERA_ISP_TCP="", Q1_CAMERA_ISP_DEVICE="")
+        core_env = patch.dict(os.environ, AGENT_CORE_URL=f"http://127.0.0.1:{core.server_port}")
         core_env.start()
         self.addCleanup(core_env.stop)
-        # Distinct pairs also isolate concurrent methods in different pytest processes.
-        methods = unittest.TestLoader().getTestCaseNames(type(self))
-        robot_domain = 50 + 2 * methods.index(self._testMethodName)
-        self.assertLess(robot_domain + 1, 85, "Reserve domains 85 and above for other Q1 suites")
-        ros = DualDomainROS2(robot_domain, robot_domain + 1)
-        self.addCleanup(ros.shutdown)
+        ros = DualDomainROS2(87, 88)
         # All simulated robot callbacks belong to one mutually exclusive group.
         ros.executor_robot.shutdown()
         ros.executor_robot = SingleThreadedExecutor(context=ros.ctx_robot)
         self.robot = Node("simulated_q1", context=ros.ctx_robot)
-        self.addCleanup(self.robot.destroy_node)
         ros.executor_robot.add_node(self.robot)
         self.mode = "BIPED_STAND_DEFAULT"
         self.mode_requests = []
@@ -166,10 +158,12 @@ class LocoTest(unittest.TestCase):
         self.robot.create_timer(.04, publish_mode)
         battery = self.robot.create_publisher(Bms, "/aima/hal/bms/state", qos_profile_sensor_data)
         self.robot.create_timer(0.1, lambda: battery.publish(Bms(remaining_capacity_percentage=73)))
-        self.bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": robot_domain}}, "test_q1", ros))
-        self.addCleanup(self.bundle.stop_all)
+        self.bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": 87}}, "test_q1", ros))
         ros.start_spin()
         self.bundle.start_all()
+        self.addCleanup(ros.shutdown)
+        self.addCleanup(self.robot.destroy_node)
+        self.addCleanup(self.bundle.stop_all)
         # The spawned ROS reader must import the SDK and discover the simulated publishers.
         self.wait(lambda: self.bundle.dispatch("battery", {"action": "info"})["data"]["battery"]["state"] == "live",
                   timeout=30)

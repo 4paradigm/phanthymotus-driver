@@ -1,6 +1,5 @@
 """Exercise Q1 walking state and odometry on isolated DDS domains."""
 import json
-import os
 import sys
 import time
 import unittest
@@ -71,7 +70,6 @@ class LocoStateTest(unittest.TestCase):
         reader.flush()
         self.assertTrue(output.empty())
 
-    @patch.dict(os.environ, ROS_LOCALHOST_ONLY="1", Q1_ROBOT_IP="", Q1_CAMERA_ISP_TCP="", Q1_CAMERA_ISP_DEVICE="")
     def test_robot_to_canvas(self):
         from aimdk_msgs.msg import Bms, McCommonState
         from nav_msgs.msg import Odometry
@@ -80,8 +78,7 @@ class LocoStateTest(unittest.TestCase):
         from std_msgs.msg import String
         from main import build_plugins
 
-        robot_domain = 91
-        ros = DualDomainROS2(robot_domain, robot_domain + 1)
+        ros = DualDomainROS2(91, 92)
         vendor = Node("test_q1_native_odom", context=ros.ctx_robot)
         canvas = Node("test_q1_canvas_odom", context=ros.ctx_core)
         ros.executor_robot.add_node(vendor)
@@ -94,7 +91,7 @@ class LocoStateTest(unittest.TestCase):
         motion.action_info.switch_ready = True
         motion.is_moving = True
         bms = Bms(remaining_capacity_percentage=73)
-        plugins = build_plugins({"ros": {"robot_domain_id": robot_domain}}, "test_q1", ros)
+        plugins = build_plugins({"ros": {"robot_domain_id": 91}}, "test_q1", ros)
         battery = next(card for card in plugins if card.PREFIX == "battery")
         bundle = DriverBundle(plugins)
         tools = {entry["name"]: entry for entry in bundle.get_all_tools()}

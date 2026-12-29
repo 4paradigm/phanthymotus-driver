@@ -577,7 +577,9 @@ The driver strips this marker before publishing the JPEG. No RGB topic or Core c
 - Before starting capture, the TCP relay sends `Q1CLK1:<16 hex monotonic ns>\n` once.
   Its sample falls between the driver's connect attempt and reception of the prefix.
   The driver uses the earlier bound, so setup delay can make the frame look older by
-  up to the handshake interval (50 ms maximum at sampling).
+  up to the handshake interval (50 ms maximum at sampling). After sending the
+  prefix the relay allows 50 ms for probes from the old session to disconnect
+  before it opens the ISP. This wait applies once per new stream.
   Every 10 seconds while streaming, the driver opens a short connection to the same
   wired endpoint. The relay echoes the active stream's original prefix followed by
   a fresh clock sample, without reopening the ISP or inserting bytes into the JPEGs.
@@ -603,7 +605,8 @@ The driver strips this marker before publishing the JPEG. No RGB topic or Core c
   The capture helper also rejects unknown clock flags, future stamps and stamps at least
   one second old at dequeue. A missing or slow clock handshake keeps the original
   capture metadata when available but gives a zero header and the same unverified
-  status. Image preview and optical calibration remain independent.
+  status. When no live frame is available, `timestamp_error` is null. Check
+  `available` before using any timing fields.
 - A valid RGB stamp alone cannot verify a depth result. Monocular depth must copy the
   corresponding input header through inference. Match that frame's nonzero stamp and
   optical frame, and check freshness separately. Never use inference completion time.
@@ -649,7 +652,7 @@ at the final resolution. If the calibration requires correction but the image la
 OpenCV or the map fails to initialize, the RGB card stays idle with
 `calibration_status=rectification_failed`. Switch to the derivative or disable
 correction in the config, then restart the Q1 driver. Missing or invalid calibration still permits
-an uncalibrated preview with `intrinsics_error=camera_intrinsics_missing`.
+an uncalibrated preview.
 Refresh consumers that cache camera information after any change of geometry.
 
 ### Calibrate the head RGB output
@@ -693,9 +696,10 @@ different geometry. Keep each robot's calibration local and repeat after any opt
 
 The fitted K and five distortion coefficients describe the uncorrected ISP JPEG after
 resize. In raw mode the card declares `source=measured`, `distortion_model=pinhole` and
-`vendor.ros_distortion_model=plumb_bob` with the optical `vendor.frame_id`. Missing or invalid
-files and resolution mismatches leave K/D null and report
-`intrinsics_error=camera_intrinsics_missing`. The driver cannot detect a different lens or a
+`vendor.ros_distortion_model=plumb_bob` with the optical `vendor.frame_id`. Valid calibration
+clears `intrinsics_error`. Otherwise K/D are null and `intrinsics_error` gives the cause as
+`camera_intrinsics_` followed by `calibration_status` (`missing`, `invalid`,
+`resolution_mismatch` or `rectification_failed`). The driver cannot detect a different lens or a
 same-size crop. Remove the file and restart the card to revert. Checkerboard calibration describes
 the lens. It neither changes the V4L2 capture stamp nor calibrates the monocular model's distance scale.
 
@@ -909,17 +913,13 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests \
 ```
 
 Four tests run inside the driver image, against local publishers on isolated domains and
-never the robot: `test_battery.py` (a BMS publisher on domains 85/86, through the link
+never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
 process), `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
 `McCommonState` playback states: a gesture completing, a routine interrupted by
-`stop_motion`, a basic posture settling), `test_waist_robot.py` (a simulated MC with a
-separate domain pair per case, covering a full turn, a stop during the transition and during the hold, a lift, the mode being taken away,
+`stop_motion`, a basic posture settling), `test_waist_robot.py` (a simulated MC on domains
+91/92 for `waist`: a full turn, a stop during the transition and during the hold, a lift, the mode being taken away,
 missing joint state, no command subscriber and exclusion against `loco`), and
 `test_speaker.py` (MCP, `AudioChunk` playback and volume services on domains 87/88).
-
-The waist cases avoid Q1's configured domains 0 and 42 and the range 50–94 reserved
-for other Q1 tests, including `test_loco_state.py` on 90 and 91/92. Run the simulators
-in an isolated Linux container with the default ephemeral port range.
 
 ```bash
 docker run --rm --network none \

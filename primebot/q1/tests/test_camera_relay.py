@@ -12,15 +12,21 @@ COMMAND = ["gst-launch-1.0", "videotestsrc"]
 
 
 class CameraRelayTest(unittest.TestCase):
-    def serve(self, connections, start_capture=None, probes=0):
+    def serve(self, connections, start_capture=None, probes=0, early_close=False):
         with patch.object(camera_relay, "socket") as sockets, \
                 patch.object(camera_relay, "select") as events, \
                 patch.object(camera_relay.subprocess, "Popen", side_effect=start_capture) as spawn:
             listener = sockets.create_server.return_value.__enter__.return_value
             listener.accept.side_effect = [*connections, StopIteration("end of clients")]
-            # The receive-only peer has closed its end. The relay sees a readable socket.
-            events.select.side_effect = [([listener], [], [])] * probes + [
-                ([stream], [], []) for stream, _ in connections]
+            probe_events = iter([listener] * probes)
+
+            def ready(readers, writers, errors, timeout):
+                stream = readers[0]
+                if listener not in readers:
+                    return ([stream] if early_close else []), [], []
+                return [next(probe_events, stream)], [], []
+
+            events.select.side_effect = ready
             with self.assertRaisesRegex(StopIteration, "end of clients"):
                 camera_relay.serve(("192.0.2.1", 15848), PEER, COMMAND)
             return spawn
@@ -30,6 +36,13 @@ class CameraRelayTest(unittest.TestCase):
         spawn = self.serve([(stranger, ("192.0.2.3", 1000))])
         spawn.assert_not_called()
         stranger.__exit__.assert_called_once()
+
+    def test_probe_rejecting_a_new_session_does_not_open_the_isp(self):
+        probe = MagicMock()
+        spawn = self.serve([(probe, (PEER, 1))], early_close=True)
+        probe.sendall.assert_called_once()
+        spawn.assert_not_called()
+        probe.__exit__.assert_called_once()
 
     def test_clock_probes_share_the_session_without_writing_into_jpegs_or_restarting_capture(self):
         stream, stranger, closed, probe = (MagicMock() for _ in range(4))
@@ -43,6 +56,7 @@ class CameraRelayTest(unittest.TestCase):
         hello = b"Q1CLK1:0000000000000001\n"
         stream.sendall.assert_called_once_with(hello)
         stranger.sendall.assert_not_called()
+        probe.settimeout.assert_called_once_with(0.05)
         probe.sendall.assert_called_once_with(hello + b"Q1CLK1:0000000000000003\n")
         capture.wait.assert_called_once()
 

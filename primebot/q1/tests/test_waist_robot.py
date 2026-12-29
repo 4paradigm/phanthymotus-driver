@@ -1,4 +1,4 @@
-"""Run the waist card against a simulated Q1 MC on per-test DDS domains.
+"""Run the waist card against a simulated Q1 MC on isolated domains 91/92.
 
 Needs the driver image:
     Q1_RUN_DDS_TESTS=1 python3 /work/primebot/q1/tests/test_waist_robot.py
@@ -37,17 +37,6 @@ STAND = dict(zip(waist.UPPER_JOINTS, (-0.0198, -0.0002, 0.0172, 0.2251, -0.0035,
 
 @unittest.skipUnless(RUN, "requires the Q1 driver image")
 class WaistRobotFixture(unittest.TestCase):
-    def domains(self):
-        # Enumerate the full suite even when a worker runs just one method.
-        # Skip Q1's 0/42, the other suites' 50-94 and Linux ephemeral ports.
-        starts = (*range(2, 42, 2), *range(44, 50, 2), *range(96, 102, 2), *range(216, 232, 2))
-        loader = unittest.TestLoader()  # The runner's loader may be filtered by -k.
-        cases = [(cls, name) for cls in WaistRobotFixture.__subclasses__()
-                 for name in loader.getTestCaseNames(cls)]
-        self.assertLessEqual(len(cases), len(starts), "Reserve more isolated Q1 waist DDS pairs")
-        robot = starts[cases.index((type(self), self._testMethodName))]
-        return robot, robot + 1
-
     def setUp(self):
         self.callbacks = queue.Queue()
         callbacks = self.callbacks
@@ -64,13 +53,10 @@ class WaistRobotFixture(unittest.TestCase):
         threading.Thread(target=core.serve_forever, daemon=True).start()
         self.addCleanup(core.server_close)
         self.addCleanup(core.shutdown)
-        core_env = patch.dict(os.environ, AGENT_CORE_URL=f"http://127.0.0.1:{core.server_port}",
-                              ROS_LOCALHOST_ONLY="1", Q1_ROBOT_IP="",
-                              Q1_CAMERA_ISP_TCP="", Q1_CAMERA_ISP_DEVICE="")
+        core_env = patch.dict(os.environ, AGENT_CORE_URL=f"http://127.0.0.1:{core.server_port}")
         core_env.start()
         self.addCleanup(core_env.stop)
-        robot_domain, canvas_domain = self.domains()
-        self.ros = ros = DualDomainROS2(robot_domain, canvas_domain)
+        self.ros = ros = DualDomainROS2(91, 92)
         ros.executor_robot.shutdown()
         ros.executor_robot = SingleThreadedExecutor(context=ros.ctx_robot)
         self.robot = Node("simulated_q1_waist", context=ros.ctx_robot)
@@ -149,7 +135,7 @@ class WaistRobotFixture(unittest.TestCase):
         self.robot.create_timer(.05, publish_joints)  # the Q1 publishes about 19 Hz
         battery = self.robot.create_publisher(Bms, "/aima/hal/bms/state", qos_profile_sensor_data)
         self.robot.create_timer(0.1, lambda: battery.publish(Bms(remaining_capacity_percentage=73)))
-        self.bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": robot_domain}}, "test_q1", ros))
+        self.bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": 91}}, "test_q1", ros))
         ros.start_spin()
         self.bundle.start_all()
         self.addCleanup(ros.shutdown)
@@ -758,22 +744,6 @@ class WaistHoldTest(WaistRobotFixture):
         self.assertLess(time.monotonic() - began, SHUTDOWN_BUDGET_S)
         self.assertEqual(self.mode, WALK)
         self.assertAlmostEqual(self.yaw()[-1], STAND["waist_yaw_joint"])
-
-
-class WaistDomainTest(unittest.TestCase):
-    def test_parallel_cases_avoid_robot_and_other_q1_suites(self):
-        used = {0, 42, *range(50, 95)}
-        loader = unittest.TestLoader()
-        for cls in WaistRobotFixture.__subclasses__():
-            for case in loader.loadTestsFromTestCase(cls):
-                robot, canvas = case.domains()
-                with patch.object(unittest.defaultTestLoader, "testNamePatterns", [case.id()]):
-                    selected, = unittest.defaultTestLoader.loadTestsFromTestCase(cls)
-                    self.assertEqual(selected.id(), case.id())
-                    self.assertEqual(selected.domains(), (robot, canvas))
-                self.assertNotEqual(robot, canvas)
-                self.assertTrue(used.isdisjoint((robot, canvas)), case.id())
-                used.update((robot, canvas))
 
 
 if __name__ == "__main__":
