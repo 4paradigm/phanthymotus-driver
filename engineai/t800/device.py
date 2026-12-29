@@ -569,44 +569,6 @@ class StatePlugin:
         }
         self._urdf_path = Path(__file__).parent / "resource" / "serial_t800.urdf"
 
-    def _load_camera_specs(self) -> None:
-        try:
-            import camera_specs
-        except Exception:
-            return
-        left, right = camera_specs.load_odin2_calibration(self._calib_path)
-        if isinstance(self._intrinsics_cfg.get("left"), dict):
-            left = camera_specs.Intrinsics.from_dict(
-                self._intrinsics_cfg["left"],
-                default_frame_id=camera_specs.LEFT_OPTICAL_FRAME,
-            )
-        if isinstance(self._intrinsics_cfg.get("right"), dict):
-            right = camera_specs.Intrinsics.from_dict(
-                self._intrinsics_cfg["right"],
-                default_frame_id=camera_specs.RIGHT_OPTICAL_FRAME,
-            )
-        self._left_intrinsics = left
-        self._right_intrinsics = right
-
-    def _camera_info_for(self, tool_name: str) -> list[dict]:
-        import camera_specs
-
-        if tool_name == "camera":
-            return camera_specs.declare_camera(
-                self._cam_left_topic,
-                self._cam_right_topic,
-                left_intrinsics=self._left_intrinsics,
-                right_intrinsics=self._right_intrinsics,
-            )
-        if tool_name == "depth":
-            return camera_specs.declare_depth(
-                self._depth_topic,
-                body_mount_topic=self._body_mount_topic,
-                intrinsics=self._left_intrinsics,
-                mount_cfg=self._mount_cfg,
-            )
-        return []
-
     def get_tools(self) -> list[dict]:
         tools = [
             sensor_tool(name, description, f"/{self._ns}/{relative}", fmt)
@@ -694,6 +656,15 @@ class StatePlugin:
     def current_motion(self) -> tuple[str, list[str]]:
         with self._lock:
             return self._current_motion, list(self._available_motions)
+
+    def motion_state_status(self) -> dict:
+        """Public motion-state freshness view for actuator admission gates."""
+        snap = self._snapshot("motion_state")
+        return {
+            "motion": str(snap.get("current_motion_task") or ""),
+            "age_sec": snap.get("age_sec"),
+            "stale": bool(snap.get("stale", True)),
+        }
 
     def motion_snapshot(self) -> tuple[str, list[str], int]:
         with self._lock:
@@ -1700,7 +1671,7 @@ class OdometerPlugin:
         self._motus_last_pose: tuple[float, float, float] | None = None
         self._motus_pose_reset_count = 0
 
-    _MOTUS_ODOM_AXES = ("vx", "vy", "vz", "wx", "wy", "wz")
+    _MOTUS_ODOM_AXES = ("vx", "vy", "wz")
 
     def _odom_interface(self) -> dict:
         from common.odom import build_interface
@@ -1743,9 +1714,9 @@ class OdometerPlugin:
             "description": (
                 "T800 Odin2 只读里程计，提供两项主要能力：status 查询当前位置、航向、"
                 "线/角速度、累计里程、单次行程、静止状态及数据健康；reset_trip 清零单次"
-                "行程的里程与轨迹起点，不修改 Odin2 原始坐标或累计总里程。卡片发布两路"
+                "行程的里程与轨迹起点，不修改 Odin2 原始坐标或累计总里程。卡片发布三路"
                 "数据流：data/json 输出实时里程计状态；sensor/mapping 输出单次行程的"
-                "鸟瞰轨迹、当前位置和朝向。"
+                "鸟瞰轨迹、当前位置和朝向；state/odom 输出 motus.odom/1 标准里程计流。"
             ),
             "inputSchema": schema,
             "topic_out": self._topic_out(),
@@ -1946,47 +1917,37 @@ class OdometerPlugin:
                 "jump_rejected": jump_rejected,
                 "baseline_reset": baseline_reset,
             }
-            if jump_rejected:
-                # Reject anomalous jump from motus.odom/1 and anchor continuous
-                # pose offset so subsequent samples never teleport Navi.
-                self._motus_latest_rejected = True
-                if self._motus_last_pose is not None:
-                    self._motus_pose_offset = (
-                        position[0] - self._motus_last_pose[0],
-                        position[1] - self._motus_last_pose[1],
-                        position[2] - self._motus_last_pose[2],
-                    )
-                    self._motus_pose_reset_count += 1
-            else:
-                if (
-                    baseline is not None
-                    and frame_id != baseline["frame_id"]
-                    and self._motus_last_pose is not None
-                ):
-                    self._motus_pose_offset = (
-                        position[0] - self._motus_last_pose[0],
-                        position[1] - self._motus_last_pose[1],
-                        position[2] - self._motus_last_pose[2],
-                    )
-                    self._motus_pose_reset_count += 1
+            # Re-anchor position on a jump or frame change. A rejected jump
+            # itself must never reach the navigation stream.
+            if baseline_reset and self._motus_last_pose is not None:
+                self._motus_pose_offset = tuple(
+                    x - last for x, last in zip(position, self._motus_last_pose)
+                )
+                self._motus_pose_reset_count += 1
+            self._motus_latest_rejected = jump_rejected
+            if not jump_rejected:
                 cont_pos = (
                     position[0] - self._motus_pose_offset[0],
                     position[1] - self._motus_pose_offset[1],
                     position[2] - self._motus_pose_offset[2],
                 )
                 self._motus_last_pose = cont_pos
-                self._motus_latest_rejected = False
                 self._motus_latest = {
                     "stamp_ms": motus_stamp_ms,
                     "stamp_provenance": dict(motus_stamp_provenance),
                     "twist": [
-                        linear[0], linear[1], linear[2],
-                        angular[0], angular[1], angular[2],
+                        linear[0], linear[1], None,
+                        None, None, angular[2],
                     ],
-                    "pose": [
-                        cont_pos[0], cont_pos[1], cont_pos[2],
-                        quaternion[0], quaternion[1], quaternion[2], quaternion[3],
-                    ],
+                    "pose": {
+                        "position": {"x": cont_pos[0], "y": cont_pos[1], "z": cont_pos[2]},
+                        "orientation": {
+                            "x": quaternion[0],
+                            "y": quaternion[1],
+                            "z": quaternion[2],
+                            "w": quaternion[3],
+                        },
+                    },
                     "stationary": bool(self._stationary),
                     "pose_reset_count": self._motus_pose_reset_count,
                 }
@@ -3772,44 +3733,6 @@ class JointPlanPlugin:
         self._state = state
         self._core_topic = f"/{namespace}/state/joint_plan"
         self._core_pub = self._pub_node.create_publisher(String, self._core_topic, _BEST_EFFORT)
-
-    def _load_camera_specs(self) -> None:
-        try:
-            import camera_specs
-        except Exception:
-            return
-        left, right = camera_specs.load_odin2_calibration(self._calib_path)
-        if isinstance(self._intrinsics_cfg.get("left"), dict):
-            left = camera_specs.Intrinsics.from_dict(
-                self._intrinsics_cfg["left"],
-                default_frame_id=camera_specs.LEFT_OPTICAL_FRAME,
-            )
-        if isinstance(self._intrinsics_cfg.get("right"), dict):
-            right = camera_specs.Intrinsics.from_dict(
-                self._intrinsics_cfg["right"],
-                default_frame_id=camera_specs.RIGHT_OPTICAL_FRAME,
-            )
-        self._left_intrinsics = left
-        self._right_intrinsics = right
-
-    def _camera_info_for(self, tool_name: str) -> list[dict]:
-        import camera_specs
-
-        if tool_name == "camera":
-            return camera_specs.declare_camera(
-                self._cam_left_topic,
-                self._cam_right_topic,
-                left_intrinsics=self._left_intrinsics,
-                right_intrinsics=self._right_intrinsics,
-            )
-        if tool_name == "depth":
-            return camera_specs.declare_depth(
-                self._depth_topic,
-                body_mount_topic=self._body_mount_topic,
-                intrinsics=self._left_intrinsics,
-                mount_cfg=self._mount_cfg,
-            )
-        return []
 
     def get_tools(self) -> list[dict]:
         return [
@@ -6598,8 +6521,6 @@ class VisionPlugin:
 
     _SOURCES = ("raw", "slam")
     _TOOL_NAMES = ("pointcloud", "camera", "depth")
-    _DEPTH_WIDTH = 640
-    _DEPTH_HEIGHT = 480
 
     def __init__(self, config: dict, namespace: str, ros2):
         self._config = config
@@ -6625,10 +6546,13 @@ class VisionPlugin:
         ros2.executor_robot.add_node(self._sub_node)
         ros2.executor_core.add_node(self._pub_node)
         self._ros2 = ros2
+        # Separate from the frame counters: callbacks must finish while stop joins.
+        self._lifecycle_lock = threading.Lock()
         self._fast_sub_node = None
         self._fast_executor = None
         self._fast_thread: threading.Thread | None = None
         self._fast_stop = threading.Event()
+        self._fallback_fast_subs_created = False
         self._running = False
         self._initialized = False
         self._enabled_tools: set[str] = set()
@@ -6657,7 +6581,10 @@ class VisionPlugin:
         self._right_intrinsics = right
 
     def _camera_info_for(self, tool_name: str) -> list[dict]:
-        import camera_specs
+        try:
+            import camera_specs
+        except ImportError:
+            return []
 
         if tool_name == "camera":
             return camera_specs.declare_camera(
@@ -6722,11 +6649,27 @@ class VisionPlugin:
         )
 
     def start(self) -> None:
-        if self._running:
-            return
+        self._set_enabled("", True)
+
+    def stop(self) -> None:
+        self._set_enabled("", False)
+
+    def _set_enabled(self, tool: str, enabled: bool) -> None:
+        with self._lifecycle_lock:
+            tools = {tool} if tool else set(self._TOOL_NAMES)
+            if enabled:
+                self._initialize()
+                if tools.intersection(("camera", "depth")):
+                    self._start_fast_vision()
+                self._enabled_tools.update(tools)
+            else:
+                self._enabled_tools.difference_update(tools)
+            self._running = bool(self._enabled_tools)
+            if not self._enabled_tools.intersection(("camera", "depth")):
+                self._stop_fast_vision()
+
+    def _initialize(self) -> None:
         if self._initialized:
-            self._enabled_tools.update(self._TOOL_NAMES)
-            self._running = True
             return
         import array as _array
         import struct as _struct
@@ -6734,11 +6677,10 @@ class VisionPlugin:
         from sensor_msgs.msg import CompressedImage, Image, PointCloud2
         from std_msgs.msg import UInt8MultiArray
 
-        self._running = True
         self._struct = _struct
         self._np = _np
-        from sensor_msgs.msg import CompressedImage as _CI
-        self._image_type = _CI
+        self._image_type = CompressedImage
+        self._depth_msg_type = Image
         self._array = _array
         self._multi_type = UInt8MultiArray
         self._cloud_pub = self._pub_node.create_publisher(UInt8MultiArray, self._cloud_topic, _BEST_EFFORT)
@@ -6751,55 +6693,72 @@ class VisionPlugin:
         self._sub_node.create_subscription(
             PointCloud2, self._topics["vision_cloud_slam"], self._on_cloud_slam, _BEST_EFFORT_ONE
         )
-        # Isolate low-latency camera/depth callbacks onto their own depth=1
-        # executor thread so 500Hz joint_state and 34k-point cloud callbacks on
-        # executor_robot never starve Navi observations past MAX_OBS_AGE_MS (500ms).
-        fast_node = self._sub_node
-        fast_exec = None
+        self._initialized = True
+
+    def _subscribe_images(self, node) -> None:
+        node.create_subscription(
+            self._image_type, self._topics["vision_camera_left"], self._on_camera_left, _BEST_EFFORT_ONE
+        )
+        node.create_subscription(
+            self._image_type, self._topics["vision_camera_right"], self._on_camera_right, _BEST_EFFORT_ONE
+        )
+        node.create_subscription(
+            self._depth_msg_type, self._topics["vision_depth"], self._on_depth, _RELIABLE_ONE
+        )
+
+    def _start_fast_vision(self) -> None:
+        """Share one low-latency executor between the camera and depth cards."""
+        if self._fast_thread is not None:
+            if self._fast_thread.is_alive() and not self._fast_stop.is_set():
+                return
+            self._stop_fast_vision()
+
         try:
-            import rclpy.executors as _rclpy_executors
-            if hasattr(_rclpy_executors, "SingleThreadedExecutor"):
-                fast_node = Node("t800_vision_fast_sub", context=self._ros2.ctx_robot)
-                fast_exec = _rclpy_executors.SingleThreadedExecutor(context=self._ros2.ctx_robot)
-                fast_exec.add_node(fast_node)
-                self._fast_sub_node = fast_node
-                self._fast_executor = fast_exec
-        except Exception:
-            fast_node = self._sub_node
-            fast_exec = None
+            from rclpy.executors import SingleThreadedExecutor
+        except ImportError:
+            if not self._fallback_fast_subs_created:
+                self._subscribe_images(self._sub_node)
+                self._fallback_fast_subs_created = True
+            return
 
-        fast_node.create_subscription(
-            CompressedImage, self._topics["vision_camera_left"], self._on_camera_left, _BEST_EFFORT_ONE
-        )
-        fast_node.create_subscription(
-            CompressedImage, self._topics["vision_camera_right"], self._on_camera_right, _BEST_EFFORT_ONE
-        )
-        fast_node.create_subscription(
-            Image, self._topics["vision_depth"], self._on_depth, _RELIABLE_ONE
-        )
-
-        if fast_exec is not None:
+        ctx = self._ros2.ctx_robot
+        self._fast_sub_node = Node("t800_vision_fast_sub", context=ctx)
+        try:
+            self._fast_executor = SingleThreadedExecutor(context=ctx)
+            self._fast_executor.add_node(self._fast_sub_node)
+            self._subscribe_images(self._fast_sub_node)
             self._fast_stop.clear()
-
-            def _spin_fast() -> None:
-                while not self._fast_stop.is_set() and self._ros2.ctx_robot.ok():
-                    try:
-                        fast_exec.spin_once(timeout_sec=0.05)
-                    except Exception:
-                        break
-
             self._fast_thread = threading.Thread(
-                target=_spin_fast,
-                daemon=True,
-                name="t800_vision_fast",
+                target=self._spin_fast, daemon=True, name="t800_vision_fast"
             )
             self._fast_thread.start()
-        self._initialized = True
-        self._enabled_tools.update(self._TOOL_NAMES)
+        except Exception:
+            self._stop_fast_vision()
+            raise
 
-    def stop(self) -> None:
-        self._running = False
-        self._enabled_tools.clear()
+    def _spin_fast(self) -> None:
+        while not self._fast_stop.is_set() and self._ros2.ctx_robot.ok():
+            self._fast_executor.spin_once(timeout_sec=0.05)
+
+    def _stop_fast_vision(self) -> None:
+        self._fast_stop.set()
+        thread = self._fast_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+            if thread.is_alive():
+                # Leave its resources intact until the in-flight callback exits.
+                raise RuntimeError("T800 vision worker is still stopping")
+        executor, node = self._fast_executor, self._fast_sub_node
+        self._fast_thread = self._fast_executor = self._fast_sub_node = None
+        try:
+            if executor is not None:
+                try:
+                    executor.remove_node(node)
+                finally:
+                    executor.shutdown()
+        finally:
+            if node is not None:
+                node.destroy_node()
 
     def _on_cloud_raw(self, msg) -> None:
         self._on_cloud(msg, "raw")
@@ -6849,34 +6808,52 @@ class VisionPlugin:
         z_values *= -1
 
     @staticmethod
-    def _stamp_host_realtime(header) -> None:
-        """Replace non-Unix device/uptime stamps (e.g. Odin2 boot clock) with host Unix time."""
+    def _needs_host_realtime_stamp(header) -> bool:
+        """True when a ROS header carries a non-Unix boot-relative stamp (e.g. Odin2 uptime)."""
         stamp = getattr(header, "stamp", None)
         if stamp is None or not hasattr(stamp, "sec") or not hasattr(stamp, "nanosec"):
-            return
+            return False
         try:
-            sec = int(getattr(stamp, "sec", 0))
+            return int(getattr(stamp, "sec", 0)) < 1_500_000_000
         except Exception:
-            sec = 0
-        if sec < 1_500_000_000:
-            now = time.time()
-            whole = int(now)
+            return False
+
+    @staticmethod
+    def _set_host_realtime_stamp(out_header, src_header) -> None:
+        out_header.frame_id = getattr(src_header, "frame_id", "")
+        now = time.time()
+        whole = int(now)
+        nsec = int((now - whole) * 1_000_000_000)
+        stamp = getattr(out_header, "stamp", None)
+        if stamp is not None and hasattr(stamp, "sec") and hasattr(stamp, "nanosec"):
             stamp.sec = whole
-            stamp.nanosec = int((now - whole) * 1_000_000_000)
+            stamp.nanosec = nsec
+        else:
+            import types as _types
+            out_header.stamp = _types.SimpleNamespace(sec=whole, nanosec=nsec)
+
+    def _republish_camera(self, pub, msg, name: str) -> None:
+        header = getattr(msg, "header", None)
+        if self._needs_host_realtime_stamp(header):
+            # Build a fresh message rather than mutating the received ROS message in place.
+            out = self._image_type()
+            self._set_host_realtime_stamp(out.header, header)
+            out.format = getattr(msg, "format", "")
+            out.data = msg.data
+            pub.publish(out)
+        else:
+            pub.publish(msg)
+        self._record_frame(name)
 
     def _on_camera_left(self, msg) -> None:
         if not self._running or "camera" not in self._enabled_tools:
             return
-        self._stamp_host_realtime(getattr(msg, "header", None))
-        self._cam_left_pub.publish(msg)
-        self._record_frame("camera_left")
+        self._republish_camera(self._cam_left_pub, msg, "camera_left")
 
     def _on_camera_right(self, msg) -> None:
         if not self._running or "camera" not in self._enabled_tools:
             return
-        self._stamp_host_realtime(getattr(msg, "header", None))
-        self._cam_right_pub.publish(msg)
-        self._record_frame("camera_right")
+        self._republish_camera(self._cam_right_pub, msg, "camera_right")
 
     def _on_depth(self, msg) -> None:
         if not self._running or "depth" not in self._enabled_tools:
@@ -6920,17 +6897,11 @@ class VisionPlugin:
 
         # Agent Core's depth renderer consumes the Image payload without its
         # ROS metadata and therefore requires a fixed 640x480 uint16 buffer.
-        target_width = self._DEPTH_WIDTH
-        target_height = self._DEPTH_HEIGHT
-        if width * target_height > height * target_width:
-            crop_width = max(1, height * target_width // target_height)
-            x0 = (width - crop_width) // 2
-            depth_mm = depth_mm[:, x0:x0 + crop_width]
-        elif width * target_height < height * target_width:
-            crop_height = max(1, width * target_height // target_width)
-            y0 = (height - crop_height) // 2
-            depth_mm = depth_mm[y0:y0 + crop_height, :]
-        source_height, source_width = depth_mm.shape
+        from camera_specs import DEPTH_H, DEPTH_W, depth_crop
+
+        target_width, target_height = DEPTH_W, DEPTH_H
+        x0, y0, source_width, source_height = depth_crop(width, height)
+        depth_mm = depth_mm[y0:y0 + source_height, x0:x0 + source_width]
         rows = self._np.arange(target_height) * source_height // target_height
         cols = self._np.arange(target_width) * source_width // target_width
         depth_mm = depth_mm[rows[:, None], cols[None, :]].astype("<u2", copy=False)
@@ -6941,8 +6912,10 @@ class VisionPlugin:
         # per-message width/height.
         import zlib as _zlib
         out = self._image_type()
-        out.header = msg.header
-        self._stamp_host_realtime(out.header)
+        if self._needs_host_realtime_stamp(getattr(msg, "header", None)):
+            self._set_host_realtime_stamp(out.header, msg.header)
+        else:
+            out.header = msg.header
         out.format = "16UC1; compressedDepth zlib"
         out.data = _zlib.compress(depth_mm.tobytes(order="C"), 1)
         self._depth_pub.publish(out)
@@ -7028,25 +7001,8 @@ class VisionPlugin:
         if tool_name not in self._TOOL_NAMES:
             tool_name = ""
 
-        if action == "start":
-            was_initialized = self._initialized
-            if not was_initialized:
-                self.start()
-            if tool_name and not was_initialized:
-                # Direct use outside the bundle initializes all publishers and
-                # subscriptions once, but only activates the requested card.
-                self._enabled_tools = {tool_name}
-            elif tool_name:
-                self._enabled_tools.add(tool_name)
-            else:
-                self._enabled_tools.update(self._TOOL_NAMES)
-            self._running = bool(self._enabled_tools)
-        elif action == "stop":
-            if tool_name:
-                self._enabled_tools.discard(tool_name)
-                self._running = bool(self._enabled_tools)
-            else:
-                self.stop()
+        if action in ("start", "stop"):
+            self._set_enabled(tool_name, action == "start")
         if action in ("start", "stop", "info", "status", "pointcloud", "camera", "depth"):
             topic_out_by_tool = {
                 "pointcloud": [{"topic": self._cloud_topic, "format": "sensor/pointcloud"}],

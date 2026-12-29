@@ -29,13 +29,12 @@ class FakeClock:
 
 
 class StrictInterruptGroup:
-    """Matches real device.MotionInterruptGroup.blocking_outputs() signature (no `exclude` kwarg)."""
 
     def __init__(self, blockers: list[str] | None = None):
         self.blockers = list(blockers or [])
 
-    def blocking_outputs(self) -> list[str]:
-        return list(self.blockers)
+    def blocking_outputs(self, *, exclude=()) -> list[str]:
+        return [name for name in self.blockers if name not in exclude]
 
 
 def make_cmd(
@@ -377,7 +376,6 @@ class TestT800LocoServoPlugin(unittest.TestCase):
         bundle = main_mod.T800DeviceBundle.__new__(main_mod.T800DeviceBundle)
         bundle._motion_events = None
         bundle._motion_gate = threading.Lock()
-        bundle._streaming_servos = {}
         loco_active = {"value": True}
 
         class RealSigInterruptGroup:
@@ -412,6 +410,7 @@ class TestT800LocoServoPlugin(unittest.TestCase):
                 return {"state": "called", "action": action}
 
         bundle._motion_interrupt_group = group
+        bundle._streaming_servos = {"loco_servo": plugin}
         bundle._active_plugins = [plugin, DummyLoco()]
 
         # 1. While locomotion is active, live loco_servo start is blocked!
@@ -425,10 +424,18 @@ class TestT800LocoServoPlugin(unittest.TestCase):
         self.assertEqual(started["state"], "ready")
         self.assertTrue(plugin.output_reserved())
 
-        # 3. While loco_servo is live, loco move is blocked by ["loco_servo"].
-        loco_blocked = bundle.dispatch("loco", {"action": "move", "vx": 0.2})
-        self.assertIn("error", loco_blocked)
-        self.assertEqual(loco_blocked["blocking_outputs"], ["loco_servo"])
+        # The actual bundle preempts the stream before admitting a move.
+        moved = bundle.dispatch("loco", {"action": "move", "vx": 0.2})
+        self.assertEqual(moved["state"], "called")
+        self.assertTrue(plugin._paused)
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
+        bundle.dispatch("loco_servo", {"action": "resume"})
+        self.publish_error = RuntimeError("brake failed")
+        blocked = bundle.dispatch("loco", {"action": "move", "vx": 0.2})
+        self.assertEqual(blocked["blocking_outputs"], ["loco_servo"])
+        self.publish_error = None
+        bundle.dispatch("loco_servo", {"action": "stop"})
+        started = bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})
 
         # 4. While loco_servo is live, config(dry_run=True) MUST NOT self-block and MUST brake.
         plugin.handle_command(
@@ -736,6 +743,72 @@ class TestT800LocoServoPlugin(unittest.TestCase):
         plugin._on_message(_json.dumps(cmd_a), session_id=sid_a)
         self.assertEqual(self.published, [])
 
+    def test_old_posture_check_cannot_brake_after_explicit_takeover(self):
+        plugin = self._make_plugin({"dry_run": False})
+        plugin._ensure_repeat_thread = lambda: None
+        started = plugin.dispatch("start", {"input_topic": "/a"})
+        plugin.handle_command(make_cmd([0.4, 0, 0, 0, 0, 0], ts=self.clock(),
+                                       descriptor=started["control_interface"]))
+
+        def read_during_takeover():
+            plugin._motion_reader = lambda: dict(self.motion_state)
+            plugin.pause_for_explicit_command("loco.move")
+            self.published.clear()
+            return {"motion": "passive", "age_sec": 0.1}
+
+        plugin._motion_reader = read_during_takeover
+        plugin._tick(session_id=plugin._session_id)
+        self.assertTrue(plugin._paused)
+        self.assertEqual(self.published, [])
+
+    def test_interrupt_during_open_cancels_live_start(self):
+        for action in ("pause", "halt"):
+            with self.subTest(action=action):
+                plugin = self._make_plugin({"dry_run": False})
+                def interrupt_on_open(topic, session_id):
+                    if action == "halt":
+                        plugin.halt()
+                    else:
+                        plugin.dispatch(action, {})
+                    return None, None
+
+                plugin._open = interrupt_on_open
+                reply = plugin.dispatch("start", {"input_topic": "/a"})
+                self.assertEqual(reply["state"], "idle")
+                self.assertFalse(plugin.output_reserved())
+
+    def test_same_topic_mode_switch_during_decode_drops_old_command(self):
+        import json
+        from unittest.mock import patch
+
+        for dry in (True, False):
+            with self.subTest(dry=dry):
+                plugin = self._make_plugin({"dry_run": dry})
+                started = plugin.dispatch("start", {"input_topic": "/a"})
+                cmd = make_cmd([0.4, 0, 0, 0, 0, 0], ts=self.clock(), descriptor=started["control_interface"])
+
+                def decode(_data):
+                    if dry:
+                        plugin.dispatch("config", {"dry_run": False})
+                    else:
+                        plugin.dispatch("pause", {})
+                        plugin.dispatch("resume", {})
+                    self.published.clear()
+                    return cmd
+
+                with patch.object(json, "loads", decode):
+                    plugin._on_message("payload", session_id=plugin._session_id)
+                self.assertEqual(self.published, [])
+                plugin.dispatch("stop", {})
+
+    def test_offline_rewire_brakes_without_ros_node_and_releases_output(self):
+        plugin = self._make_plugin({"dry_run": False})
+        plugin.dispatch("start", {"input_topic": "/a"})
+        plugin.dispatch("start", {"input_topic": "/b"})
+        self.assertEqual(self.published, [(0.0, 0.0, 0.0)])
+        plugin.dispatch("stop", {})
+        self.assertFalse(plugin.output_reserved())
+
     def test_stale_motion_state_flag_and_timeout_block_live_motion(self):
         plugin = self._make_plugin({"dry_run": False})
         started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
@@ -752,6 +825,18 @@ class TestT800LocoServoPlugin(unittest.TestCase):
             make_cmd([0.40, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=2, descriptor=started["control_interface"])
         )
         self.assertEqual(self.published, [])
+
+    def test_pause_for_explicit_command_preempts_live_servo(self):
+        plugin = self._make_plugin({"dry_run": False})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        plugin.handle_command(
+            make_cmd([0.40, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=started["control_interface"])
+        )
+        self.assertTrue(plugin.output_reserved())
+        self.assertTrue(plugin.pause_for_explicit_command("loco.move"))
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
+        self.assertFalse(plugin.output_reserved())
+        self.assertFalse(plugin.pause_for_explicit_command("loco.move"))
 
     def test_packaging_and_metadata_include_loco_servo(self):
         self.assertIn("loco_servo:", (T800_DIR / "config.yaml").read_text(encoding="utf-8"))
@@ -795,6 +880,21 @@ class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
         self.assertEqual(mount["schema"], "motus.camera_mount/1")
         self.assertEqual(mount["origin"], "ground_projected")
         self.assertAlmostEqual(mount["matrix"][2][3], 1.35)
+
+    def test_depth_projection_matches_center_crop_before_resizing(self):
+        import camera_specs
+        from common.camera_info import parse
+
+        for w, h, cx, cy in [(1280, 720, 670, 330), (720, 720, 390, 330)]:
+            with self.subTest(size=(w, h)):
+                intr = camera_specs.Intrinsics(w, h, 750, 750, cx, cy)
+                depth, = camera_specs.declare_depth("/depth", body_mount_topic="/mount", intrinsics=intr)
+                k = parse(depth).K
+                scale = max(640 / w, 480 / h)
+                self.assertAlmostEqual(k[0], 750 * scale)
+                self.assertAlmostEqual(k[4], 750 * scale)
+                self.assertAlmostEqual(k[2], 320 + 30 * scale)
+                self.assertAlmostEqual(k[5], 240 - 30 * scale)
 
     def test_odin2_calib_yaml_parser_handles_cam_0_and_resolution_suffix(self):
         import tempfile
@@ -846,7 +946,7 @@ class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
         from common.odom import build_interface, build_sample, parse_interface
 
         iface = build_interface(
-            provides=("vx", "vy", "vz", "wx", "wy", "wz"),
+            provides=("vx", "vy", "wz"),
             rate_hz=5.0,
             pose_drift="bounded",
             timing={"stamp_source": "received", "max_measurement_delay_ms": 250.0},
@@ -855,15 +955,20 @@ class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
         parsed = parse_interface(iface)
         self.assertEqual(parsed.frame, "body")
         self.assertTrue(parsed.usable_for_control)
+        self.assertFalse(parsed.has("vz"))
 
         sample = build_sample(
             stamp_ms=1_700_000_000_000,
-            twist=[0.2, 0.0, 0.0, 0.0, 0.0, 0.1],
-            pose=[1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            twist=[0.2, 0.0, None, None, None, 0.1],
+            pose={
+                "position": {"x": 1.0, "y": 2.0, "z": 0.0},
+                "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+            },
             vendor={"source": "engineai_t800/odin2_odometry"},
         )
         self.assertEqual(sample["schema"], "motus.odom/1")
         self.assertEqual(sample["twist"][0], 0.2)
+        self.assertIsNone(sample["twist"][2])
 
 
 if __name__ == "__main__":

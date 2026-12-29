@@ -89,10 +89,10 @@ plugins:
     expected_hz: 10.0
     publish_rate_hz: 100.0
     cmd_duration_s: 0.5
-    max_vx_forward: 0.60       # 对齐已合并 Unitree G1 导航速度上限
-    max_vx_backward: 0.50      # 对齐已合并 Unitree G1 倒退速度上限
+    max_vx_forward: 0.60       # T800 实机自主行走验证通过（32.66m / 4次导航达标 / refused=0），与 G1 上限一致
+    max_vx_backward: 0.50      # T800 倒退保守上限，与 G1 一致
     max_vy: 0.30
-    max_wz: 1.00               # 对齐已合并 Unitree G1 旋转上限（覆盖实测 0.50 起转死区）
+    max_wz: 1.00               # T800 实机转向验证通过（覆盖实测 0.50 起转死区），与 G1 一致
     min_vx: 0.40               # 实机实测：0.35 m/s 不起步，0.40 m/s 稳定迈步
     min_wz: 0.50               # 实机实测：0.3/0.4 rad/s 原地不转，0.50 rad/s 稳定起转
     footprint_half_width: 0.35 # 实测总宽 0.65m + 5cm 摆臂安全裕度 = 0.70m -> 半宽 0.35m（含裕度）

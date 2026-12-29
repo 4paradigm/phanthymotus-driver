@@ -773,7 +773,10 @@ class DevicePluginContractTests(unittest.TestCase):
         plugin._publish()
         self.assertEqual(1, len(plugin._motus_odom_publisher.messages))
         first = json.loads(plugin._motus_odom_publisher.messages[-1].data)
-        self.assertAlmostEqual(0.0, first["pose"][0], places=5)
+        self.assertAlmostEqual(0.0, first["pose"]["position"]["x"], places=5)
+        self.assertIsNone(first["twist"][2])
+        self.assertIsNone(first["twist"][3])
+        self.assertIsNone(first["twist"][4])
 
         # Impossible 20 m jump must be rejected from motus.odom/1 (never sent to Navi).
         plugin._on_odometry(odometry_message(x=20.0, linear=(0.1, 0.0, 0.0), stamp=1.1))
@@ -786,7 +789,7 @@ class DevicePluginContractTests(unittest.TestCase):
         plugin._publish()
         self.assertEqual(2, len(plugin._motus_odom_publisher.messages))
         resumed = json.loads(plugin._motus_odom_publisher.messages[-1].data)
-        self.assertAlmostEqual(0.05, resumed["pose"][0], places=5)
+        self.assertAlmostEqual(0.05, resumed["pose"]["position"]["x"], places=5)
         self.assertEqual(1, resumed["vendor"]["pose_reset_count"])
 
     def test_motion_events_is_one_shot_status_actuator_without_topic_stream(self):
@@ -3301,6 +3304,128 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertEqual("image/jpeg", tools["camera"]["topic_out"][0]["format"])
         self.assertEqual(2, len(tools["camera"]["topic_out"]))
         self.assertEqual("image/depth-zlib", tools["depth"]["topic_out"][0]["format"])
+
+    def test_vision_fast_executor_teardown_and_non_mutating_restamp(self):
+        created_executors = []
+        destroyed_nodes = []
+
+        class FakeFastExecutor:
+            def __init__(self, context=None):
+                self.context = context
+                self.nodes = []
+                self.removed = []
+                self.shut_down = False
+                created_executors.append(self)
+
+            def add_node(self, node):
+                self.nodes.append(node)
+                orig_destroy = getattr(node, "destroy_node", None)
+                def _destroy():
+                    destroyed_nodes.append(node)
+                    if callable(orig_destroy):
+                        orig_destroy()
+                node.destroy_node = _destroy
+
+            def remove_node(self, node):
+                self.removed.append(node)
+
+            def spin_once(self, timeout_sec=0.05):
+                time.sleep(0.005)
+
+            def shutdown(self):
+                self.shut_down = True
+
+        self.ros.ctx_robot = types.SimpleNamespace(ok=lambda: True)
+        fake_rclpy = types.ModuleType("rclpy")
+        fake_executors = types.ModuleType("rclpy.executors")
+        fake_executors.SingleThreadedExecutor = FakeFastExecutor
+        fake_rclpy.executors = fake_executors
+        prev_rclpy = sys.modules.get("rclpy")
+        prev_exec = sys.modules.get("rclpy.executors")
+        sys.modules["rclpy"] = fake_rclpy
+        sys.modules["rclpy.executors"] = fake_executors
+        try:
+            plugin = self.device.VisionPlugin(CONFIG, "robot", self.ros)
+            plugin.start()
+            first_node = plugin._fast_sub_node
+            first_thread = plugin._fast_thread
+            self.assertIsNotNone(first_node)
+            self.assertIsNotNone(first_thread)
+            self.assertEqual(3, len(first_node.subscriptions))
+
+            # Uptime stamp (< 1.5e9) must be normalized onto a fresh message without mutating input.
+            incoming = types.SimpleNamespace(
+                header=types.SimpleNamespace(
+                    frame_id="odin2_camera0_optical_frame",
+                    stamp=types.SimpleNamespace(sec=1234, nanosec=567),
+                ),
+                format="jpeg",
+                data=bytes([0xFF, 0xD8]),
+            )
+            plugin._on_camera_left(incoming)
+            self.assertEqual(1234, incoming.header.stamp.sec)
+            published = plugin._cam_left_pub.messages[-1]
+            self.assertIsNot(incoming, published)
+            self.assertGreaterEqual(published.header.stamp.sec, 1_500_000_000)
+
+            plugin.dispatch("stop", {"_tool_name": "camera"})
+            self.assertTrue(first_thread.is_alive())  # depth still subscribed
+            plugin.dispatch("stop", {"_tool_name": "depth"})
+            self.assertTrue(plugin._running)  # pointcloud is independent
+            self.assertIsNone(plugin._fast_sub_node)
+            self.assertIsNone(plugin._fast_executor)
+            self.assertIsNone(plugin._fast_thread)
+            self.assertFalse(first_thread.is_alive())
+            self.assertIn(first_node, destroyed_nodes)
+            self.assertTrue(created_executors[0].shut_down)
+
+            # Second start/stop cycle via dispatch("start") also recreates and cleans up fast node.
+            plugin.dispatch("start", {"_tool_name": "camera"})
+            second_node = plugin._fast_sub_node
+            second_thread = plugin._fast_thread
+            self.assertIsNotNone(second_node)
+            self.assertIsNot(first_node, second_node)
+            plugin.stop()
+            self.assertFalse(second_thread.is_alive())
+            self.assertIn(second_node, destroyed_nodes)
+            self.assertEqual(2, len(created_executors))
+
+            # A partial startup must not poison subsequent starts.
+            with mock.patch.object(type(first_node), "create_subscription", side_effect=RuntimeError("QoS")):
+                with self.assertRaisesRegex(RuntimeError, "QoS"):
+                    plugin.dispatch("start", {"_tool_name": "depth"})
+            self.assertTrue(created_executors[-1].shut_down)
+            self.assertIsNone(plugin._fast_sub_node)
+            self.assertFalse(plugin._running)
+            plugin.dispatch("start", {"_tool_name": "pointcloud"})
+            self.assertIsNone(plugin._fast_thread)
+            plugin.dispatch("start", {"_tool_name": "depth"})
+            self.assertTrue(plugin._fast_thread.is_alive())
+            plugin.stop()
+        finally:
+            if prev_exec is None:
+                sys.modules.pop("rclpy.executors", None)
+            else:
+                sys.modules["rclpy.executors"] = prev_exec
+            if prev_rclpy is None:
+                sys.modules.pop("rclpy", None)
+            else:
+                sys.modules["rclpy"] = prev_rclpy
+
+    def test_state_plugin_public_motion_state_status(self):
+        initial = self.state.motion_state_status()
+        self.assertEqual("", initial["motion"])
+        self.assertTrue(initial["stale"])
+        self.state._on_motion(
+            types.SimpleNamespace(
+                current_motion_task="rl_basic",
+                available_transition_motions=["passive", "rl_basic"],
+            )
+        )
+        fresh = self.state.motion_state_status()
+        self.assertEqual("rl_basic", fresh["motion"])
+        self.assertFalse(fresh["stale"])
+        self.assertIsNotNone(fresh["age_sec"])
 
     def test_head_declares_lifecycle_and_completion_schema(self):
         plan = self.device.JointPlanPlugin(CONFIG, "robot", self.ros, self.state)

@@ -352,6 +352,7 @@ class T800DeviceBundle:
                 "loco_servo", instance.halt, instance.output_reserved
             )
             instances["loco_servo"] = instance
+            self._streaming_servos["loco_servo"] = instance
             self._plugins.append(instance)
 
         if plugins.get("teleop_control", {}).get("enabled", False):
@@ -361,7 +362,6 @@ class T800DeviceBundle:
                 "teleop_control", instance.halt, instance.output_reserved
             )
             instances["teleop_control"] = instance
-            self._plugins.append(instance)
             self._plugins.append(instance)
 
         controlled_spatial_config = plugins.get("controlled_spatial", {})

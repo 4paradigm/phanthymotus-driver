@@ -63,6 +63,13 @@ DEFAULT_CALIB_PATHS = (
 )
 
 
+def depth_crop(width: int, height: int) -> tuple[int, int, int, int]:
+    """Pixel window (left, top, width, height) before the 640x480 resize."""
+    w = min(width, max(1, height * DEPTH_W // DEPTH_H))
+    h = min(height, max(1, width * DEPTH_H // DEPTH_W))
+    return (width - w) // 2, (height - h) // 2, w, h
+
+
 @dataclass(frozen=True)
 class Intrinsics:
     width: int
@@ -104,19 +111,17 @@ class Intrinsics:
             serial=str(data.get("serial", "")),
         )
 
-    def scaled(self, target_w: int, target_h: int) -> "Intrinsics":
-        """Exact K-matrix rescaling for direct resize (supports non-square pixels)."""
-        if target_w <= 0 or target_h <= 0:
-            raise ValueError(f"invalid target size: {target_w}x{target_h}")
-        sx = target_w / float(self.width)
-        sy = target_h / float(self.height)
+    def for_depth(self) -> "Intrinsics":
+        """Apply the same center crop and resize as VisionPlugin._on_depth."""
+        left, top, w, h = depth_crop(self.width, self.height)
+        sx, sy = DEPTH_W / w, DEPTH_H / h
         return Intrinsics(
-            width=int(target_w),
-            height=int(target_h),
+            width=DEPTH_W,
+            height=DEPTH_H,
             fx=self.fx * sx,
             fy=self.fy * sy,
-            cx=self.cx * sx,
-            cy=self.cy * sy,
+            cx=(self.cx - left) * sx,
+            cy=(self.cy - top) * sy,
             coeffs=self.coeffs,
             distortion_model=self.distortion_model,
             frame_id=self.frame_id,
@@ -461,7 +466,7 @@ def declare_depth(
             pipeline=[CAMERA_ID_LEFT, "pcd2depth_ros2_node", CAMERA_ID_DEPTH],
             vendor=vendor,
         )]
-    scaled = intrinsics.scaled(DEPTH_W, DEPTH_H)
+    scaled = intrinsics.for_depth()
     return [build(
         topic=topic,
         id=CAMERA_ID_DEPTH,
