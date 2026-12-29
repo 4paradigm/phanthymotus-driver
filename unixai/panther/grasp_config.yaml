@@ -1,0 +1,118 @@
+# Panther Pro right-arm pick task tuning.
+#
+# This file is intentionally separate from the actuator-card config (config.yaml):
+# gripper calibration remains single-sourced in plugins.eef_grasp, live joint
+# limits are always intersected with /robot_description, and this file holds the
+# task-level motion, tolerance and workspace parameters that operators tune on
+# site.  Values marked unverified have NOT been swept on a real Panther Pro.
+schema: panther_pro_grasp_task/1
+arm: right
+reference_frame: base_link
+
+# Used only when dry_run=true has no live /joint_states (nominal planning seed).
+# The right-arm seed is a sample of the bundled URDF inside its joint limits;
+# the left arm is held at this nominal pose in dry-run previews only.  In live
+# mode the task always reads and holds the REAL measured left-arm joints.
+dry_run_seed:
+  right_joint_deg: [-12.7514, -70.1778, -67.6675, 128.5837, -103.8932, 24.1221, -1.6813, 6.6191]
+  left_joint_deg: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  tcp_quaternion_xyzw: [-0.2582602, 0.902285, 0.0888397, 0.3336032]
+  note: "Nominal dry-run seed only; verify the actual mounted TCP before live use."
+
+motion:
+  control_hz: 50.0
+  # Below arm_servo's 20 deg/s default so the limiter has tracking headroom.
+  max_joint_speed_rad_s: 0.17
+  max_joint_accel_rad_s2: 0.45
+  cartesian_step_m: 0.003
+  orientation_step_rad: 0.05
+  ik_max_iters: 500
+  ik_pos_tol_m: 0.004
+  ik_rot_tol_rad: 0.02
+  # Reject a large single-step IK branch/wrist flip before any motion.
+  max_ik_step_rad: 0.25
+  # A record can only be reversed when the measured arm still matches its end.
+  history_rebind_tol_rad: 0.20
+  max_trajectory_s: 40.0
+  arm_servo_ttl_ms: 150.0
+  settle_hold_s: 0.40
+  feedback_max_age_s: 0.35
+  feedback_loss_grace_s: 0.50
+  # Persistent gross deviation (not a few degrees of steady-state error).
+  tracking_error_rad: 0.35
+  tracking_error_persist_s: 0.80
+  # Only a large, persistent lack of progress is STALLED.
+  stall_min_remaining_rad: 0.08
+  stall_progress_rad: 0.01
+  stall_time_s: 2.0
+  stall_grace_s: 0.80
+  min_progress_rad: 0.02
+  min_progress_m: 0.003
+  max_history_records: 30
+
+approach:
+  # Pregrasp is this far behind the grasp TCP along the resolved approach axis.
+  # 6 cm works for the nominal dry-run seed within the wrist limits; raise it
+  # only after verifying the actual mounted arm/TCP reaches the pregrasp pose.
+  standoff_m: 0.06
+  lift_default_m: 0.10
+  lift_max_m: 0.25
+  # The approach axis is the TCP +Z axis (wrist -> fingertips).  This makes a
+  # straight insertion/pull-back direction for both top-down and side grasps.
+  approach_axis: tcp_z_plus
+
+# The final position/orientation checks are deliberately spatial, not "every
+# joint reached its exact float target".  They are starting points for on-site
+# tuning and are not claimed as hardware-validated values yet.
+stage_tolerances:
+  pregrasp:
+    pos_m: 0.020
+    rot_rad: 0.12
+  approach:
+    pos_m: 0.012
+    rot_rad: 0.10
+  lift:
+    pos_m: 0.015
+    rot_rad: 0.12
+  place:
+    pos_m: 0.015
+    rot_rad: 0.12
+  home:
+    pos_m: 0.025
+    rot_rad: 0.15
+  undo:
+    pos_m: 0.025
+    rot_rad: 0.15
+
+# Basic pre-motion geometric screen.  The vendor repo has no collision mesh
+# model bundled (only the URDF links), so this is a workspace box plus a torso
+# keep-out cylinder, NOT a certified collision checker.  The table height must
+# be replaced by the measured value on the target Panther Pro before live use.
+workspace:
+  x_min_m: 0.10
+  x_max_m: 1.05
+  y_min_m: -0.90
+  y_max_m: 0.20
+  z_min_m: 0.05
+  z_max_m: 1.65
+  table_z_m: 0.0
+  table_clearance_m: 0.01
+  torso_center_x_m: 0.163
+  torso_center_y_m: 0.0
+  torso_radius_m: 0.10
+  torso_z_min_m: 0.35
+  torso_z_max_m: 1.25
+  torso_check_joint_indices: [3, 4, 5, 6, 7]
+  verified: false
+  note: "Workspace/torso/table values are conservative defaults; calibrate and mark verified before production."
+
+# Task-level grasp defaults.  Width/force calibration itself stays in config.yaml.
+grasp:
+  force_level: medium
+  require_fresh_body_height_live: true
+  fallback_body_lift_m: 0.60
+  allow_history_with_hold: true
+
+cli:
+  mcp_url: "http://127.0.0.1:15792/mcp"
+  request_timeout_s: 300.0

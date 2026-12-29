@@ -22,6 +22,14 @@ TOOL_LINK_TARGETS: dict[str, tuple[str, str]] = {
 }
 
 
+def urdf_root(source: Path | str) -> ET.Element:
+    """Parse a URDF from a path or from XML text (e.g. live /robot_description)."""
+    text = str(source)
+    if text.lstrip().startswith("<"):
+        return ET.fromstring(text)
+    return ET.parse(text).getroot()
+
+
 @dataclass(frozen=True)
 class FixedTransform:
     xyz: tuple[float, float, float]
@@ -98,7 +106,7 @@ def load_arm_chains(
     require_live_limits: bool = False,
 ) -> dict[str, tuple[JointSpec, ...]]:
     """Parse Panther left/right 8-DOF arm chains from URDF."""
-    root = ET.parse(str(urdf_path)).getroot()
+    root = urdf_root(urdf_path)
     by_name = {joint.attrib["name"]: joint for joint in root.findall("joint") if "name" in joint.attrib}
 
     def _parse_side(names: tuple[str, ...]) -> tuple[JointSpec, ...]:
@@ -138,7 +146,7 @@ def load_tool_transforms(
     urdf_path: Path | str = DEFAULT_URDF_PATH,
 ) -> dict[str, tuple[FixedTransform, ...]]:
     """Parse fixed post-wrist tool transforms (link_la7->link_lf, link_ra7->link_rf) from URDF."""
-    root = ET.parse(str(urdf_path)).getroot()
+    root = urdf_root(urdf_path)
     by_parent: dict[str, list[ET.Element]] = {}
     for joint in root.findall("joint"):
         parent_el = joint.find("parent")
@@ -243,6 +251,19 @@ class PantherArmKinematics:
         jac[:3] = np.cross(axes, pos - origins).T
         jac[3:] = axes.T
         return pos, rot, jac
+
+    def joint_origins(self, side: str, q: np.ndarray | list[float]) -> np.ndarray:
+        """Return the eight joint origins in body_link coordinates, shape (8, 3)."""
+        frames = self._joint_frames[side]
+        rot, pos = np.eye(3), np.zeros(3)
+        origins = np.empty((len(frames), 3), dtype=np.float64)
+        for idx, (xyz, fixed, _axis, local_axis) in enumerate(frames):
+            pos = pos + rot @ xyz
+            if fixed is not None:
+                rot = rot @ fixed
+            origins[idx] = pos
+            rot = rot @ _rot_axis(local_axis, float(q[idx]))
+        return origins
 
     def ee_pose_7(self, side: str, q: np.ndarray | list[float]) -> list[float]:
         """Return [x, y, z, qx, qy, qz, qw] in body_link frame."""

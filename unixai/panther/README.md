@@ -16,11 +16,16 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `base_servo`, `loco_relative_move`, `arm_control`, `gripper`, `lifting`, `head`, and `head_gesture`.
+- Actuators: `base_drive`, `base_servo`, `loco_relative_move`, `arm_control`, `arm_servo`, `eef_grasp`, `grasp`, `gripper`, `lifting`, `head`, and `head_gesture`.
 - Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
 - Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
+
+Right-arm grasping (local `grasp` task, `arm_servo`, `eef_grasp`, interactive CLI,
+controller/feedback flow, safety gates and the hardware-validation checklist) is
+documented in [`README_GRASP.md`](README_GRASP.md). It is dry-run by default and
+has **not** been validated on a physical Panther Pro yet.
 
 The audio cards run in separate domain-42 processes and use the host PulseAudio
 server; they never open ALSA devices directly. `PANTHER_PULSE_SERVER=auto`

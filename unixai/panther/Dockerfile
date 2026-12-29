@@ -68,7 +68,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && \
 COPY --from=interface-builder /panther_ws/install /panther_ws/install
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py device.py plugins.py contracts.py core_bridge.py camera.py stereo_camera.py audio.py controlled_spatial.py spatial_map.py spatial_inputs.py base_servo.py loco_relative_move.py joint_display.py panther_media.py teleop_kinematics.py teleop_control.py teleop_trajectory.py panther_teaching.py config.yaml driver.yaml /work/
+COPY main.py device.py plugins.py contracts.py core_bridge.py camera.py stereo_camera.py audio.py controlled_spatial.py spatial_map.py spatial_inputs.py base_servo.py loco_relative_move.py arm_servo.py eef_grasp.py gripper_model.py right_arm_model.py grasp_executor.py grasp_cli.py joint_display.py panther_media.py teleop_kinematics.py teleop_control.py teleop_trajectory.py panther_teaching.py config.yaml grasp_config.yaml driver.yaml /work/
 COPY resource/panther.urdf /work/resource/panther.urdf
 COPY resource/cyclonedds-muzzle.xml /work/resource/cyclonedds-muzzle.xml
 COPY entrypoint.sh /work/entrypoint.sh
@@ -80,4 +80,3 @@ ENV PYTHONUNBUFFERED=1
 ENV RCUTILS_COLORIZED_OUTPUT=0
 EXPOSE 15792
 CMD ["/work/entrypoint.sh"]
-
