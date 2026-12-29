@@ -153,7 +153,7 @@ the standalone `lights` card with `"off"`/`"on"` switch values. See
 
 需要切换时，驱动先检查静止反馈和充电状态，涉及导航时核对任务是否空闲。驱动发送一次 `1101/5`，在 3 秒重试窗口内通过新的 `1002/6` 回读确认。模式切换会将步态重置为基础步态。准备失败时返回 `precondition_failed` 及 `reason`、`message`。
 
-M20 Pro 进桩前，驱动确认充电和导航空闲、底盘静止，并按任务策略确认已进入导航模式，再发送 `Charge=1`。退桩直接发送 `Charge=0`，避免中断充电。查询、取消、停止、软急停和充电复位无需切换。协议见[使用模式](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)、[运动控制](https://developer.deeprobotics.cn/docs/m20/interfaces/control/state/)、[定位](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/localization/)和[充电](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/charging/)。
+M20 Pro 进桩前，驱动确认充电和导航空闲、底盘静止，确认导航模式生效并复核导航状态后再发送 `Charge=1`。退桩直接发送 `Charge=0`，避免中断充电。查询、取消、停止、软急停和充电复位无需切换。协议见[使用模式](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)、[运动控制](https://developer.deeprobotics.cn/docs/m20/interfaces/control/state/)、[定位](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/localization/)和[充电](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/charging/)。
 
 ## 休眠
 

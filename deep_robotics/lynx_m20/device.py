@@ -11,6 +11,7 @@ import struct
 import threading
 import time
 from array import array
+from contextlib import nullcontext
 
 from deep_robotics.lynx_m20.basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -133,7 +134,7 @@ class M20Nodes:
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
-        self._motion_condition = threading.Condition(threading.Lock())
+        self._motion_condition = threading.Condition()
         self._motion_command = None
         self._motion_shutdown = False
         self.chassis_command_lock = threading.Lock()
@@ -474,14 +475,20 @@ class M20Nodes:
             if event:
                 self.publish_motion_event(event[0], **event[1])
 
-    def cancel_pending_task(self) -> None:
-        self.stop_generation += 1
+    def cancel_pending_task(self, *, discard_velocity: bool = False) -> None:
+        with self._motion_condition:
+            self.stop_generation += 1
+            if discard_velocity:
+                self._motion_command = None
+                self._active_motion = None
+                self._motion_condition.notify_all()
 
     def stop_velocity(self, reason="command"):
         with self._motion_condition:
-            self.cancel_pending_task()
             command = self._motion_command
             active = command["motion"] if command else self._active_motion
+            # Discard the stream even if the transport cannot send the stop frames.
+            self.cancel_pending_task(discard_velocity=True)
             if command:
                 self._stop_stream_locked(command)
             else:
@@ -491,9 +498,6 @@ class M20Nodes:
                 self._stop_stream_locked(fallback)
                 for _ in range(3):
                     self._publish_nav_cmd((0.0, 0.0, 0.0))
-            self._motion_command = None
-            self._active_motion = None
-            self._motion_condition.notify_all()
         self.publish_motion_event("motion_stopped", reason=reason, previous=active)
 
     def motion_summary(self):
@@ -515,9 +519,10 @@ class M20Nodes:
 
     def run_motion(
         self, command, *args, allow_while_asleep=False, task: str | None = None,
+        expected_generation: int | None = None,
     ):
         # A stop during a blocking status query supersedes the pending task.
-        generation = self.stop_generation
+        generation = self.stop_generation if expected_generation is None else expected_generation
         if not self.chassis_command_lock.acquire(blocking=False):
             return {"state": "precondition_failed", "reason": "chassis_busy", "message": "The chassis is busy."}
         try:
@@ -532,9 +537,12 @@ class M20Nodes:
                 failure = _prepare_task(self, task, generation)
                 if failure:
                     return failure
-            if not allow_while_asleep and generation != self.stop_generation:
-                return _task_failure("task_cancelled", "The task was stopped before execution.")
-            return command(*args)
+            # Serialize local velocity startup and the ROS stand continuation with stop.
+            local_motion = task in ("axis", "velocity") or expected_generation is not None
+            with self._motion_condition if local_motion else nullcontext():
+                if not allow_while_asleep and generation != self.stop_generation:
+                    return _task_failure("task_cancelled", "The task was stopped before execution.")
+                return command(*args)
         finally:
             self.chassis_command_lock.release()
 
@@ -704,7 +712,7 @@ class M20MotionPlugin:
             if action in ("axis", "velocity"):
                 return self._velocity(action, args)
             if action == "soft_estop":
-                self.nodes.cancel_pending_task()
+                self.nodes.cancel_pending_task(discard_velocity=True)
             if action not in ("stand", "lie", "gait"):
                 return self._dispatch(action, args)
             if action == "gait" and args.get("gait") not in GAITS:
@@ -730,7 +738,9 @@ class M20MotionPlugin:
             if self.nodes.stop_generation != generation:
                 return
             if self.nodes.motion_summary()["state"] == 1:
-                result = self.nodes.run_motion(self.nodes.publish_motion_state, 17)
+                result = self.nodes.run_motion(
+                    self.nodes.publish_motion_state, 17, expected_generation=generation,
+                )
                 if result.get("state") == "precondition_failed":
                     self.nodes.publish_motion_event(
                         "motion_command_failed", action="stand", transport="ros2", error=result["reason"],
@@ -1063,10 +1073,16 @@ def _prepare_task(nodes: M20Nodes, task: str, generation: int) -> dict | None:
             return _task_failure("task_cancelled", "The task was stopped before execution.")
         report = _send_native_command(native, 1002, 6)
         remaining = deadline - time.monotonic()
+        if nodes.stop_generation != generation:
+            return _task_failure("task_cancelled", "The task was stopped before execution.")
         if remaining <= 0:
             break
         if _basic_status_int(report, "ControlUsageMode") == target:
-            return _task_blocker(task, report) or _stationary_blocker(nodes)
+            if failure := _task_blocker(task, report):
+                return failure
+            if target == 1 and not _navigation_idle(native):
+                return _task_failure("navigation_not_idle", "Wait for navigation to finish or cancel it.")
+            return _stationary_blocker(nodes)
         time.sleep(min(remaining, MODE_SWITCH_POLL_S))
     return _task_failure("mode_switch_unconfirmed", "Task readiness was not confirmed.")
 
