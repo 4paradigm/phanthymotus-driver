@@ -35,6 +35,8 @@ Each driver is a standalone [MCP](https://modelcontextprotocol.io) HTTP server t
 | [`phanthy/office`](phanthy/office/README.md) | Office scene: front-desk Windows PC + printer | 15750 | Over SSH: list today's visitors and print their badge from the visitor-management site |
 | [`qarmbot/armcafe`](qarmbot/armcafe/README.md) | QarmBot ArmCafe Coffee Machine | 15752 | Cloud REST API (2 actuator cards): status/menu queries, single/multi-cup ordering with latte art upload, and ops_password-gated O&M controls |
 
+**Panther upgrade note** — Legacy mounts with `plugins.base_drive` enabled and valid speed limits now show [`base_servo`](unixai/panther/README.md) when `plugins.base_servo.enabled` is absent. The card is then restricted to dry runs, including after runtime configuration changes. To hide it, set `plugins.base_servo.enabled: false` in the mounted configuration and restart the driver. Check the tool list and dry-run status in `info` after upgrading.
+
 ## Quick Start
 
 ### Prerequisites

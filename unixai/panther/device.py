@@ -1074,7 +1074,7 @@ class PantherDevice:
         # Only the route selection itself needs both locks here.
         with self._base_gate, self._drive_lock:
             if self._drive_pub is not None and (
-                (self._base_servo is not None and self._base_servo._reserved)
+                (self._base_servo is not None and self._base_servo.owns_chassis)
                 or (self._loco_relative_move is not None and self._loco_relative_move.is_active())
                 or self._drive_action_id is not None or self._drive_stop_request is not None
             ):
@@ -1201,7 +1201,7 @@ class PantherDevice:
     def base_check_available(self, owner):
         """Called under _base_gate: a resource label alone is not a motor lock."""
         self.base_check_non_servo_available(owner)
-        if owner != "base_servo" and self._base_servo is not None and self._base_servo._reserved:
+        if owner != "base_servo" and self._base_servo is not None and self._base_servo.owns_chassis:
             raise RuntimeError("base_servo owns the chassis; confirm its stop first")
 
     def _verify_base_cmd_vel_timeout(self, card: str) -> None:

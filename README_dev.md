@@ -1948,6 +1948,12 @@ Three rules come out of that failure, and each is a separate way to stay broken:
 
 ### Use `common/control.ControlSink` — do not write the checks yourself
 
+Panther [`base_servo`](unixai/panther/base_servo.py) enables
+`reject_raw_bounds` and calls `rearm` on resume to reject stale commands.
+The AS2-W examples below refer to the changes in
+[PR #1062](https://github.com/4paradigm/phanthymotus-driver/pull/1062).
+Until that PR lands, check the installed bundle before relying on its settings.
+
 There are fourteen bundles here. A safety chain copied fourteen times diverges
 fourteen ways, and the copy that drifts is the one on the robot nobody is
 watching.

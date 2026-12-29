@@ -881,7 +881,7 @@ class ArbitrationCancelAndAcpTest(unittest.TestCase):
                 stop.start()
                 self.assertTrue(veto.wait(2.0))
 
-        device._base_servo = NS(_reserved=False, pause_for_explicit_command=request_stop)
+        device._base_servo = NS(owns_chassis=False, pause_for_explicit_command=request_stop)
         try:
             with self.assertRaisesRegex(RuntimeError, "cancelled"):
                 run_move({"x": .25})

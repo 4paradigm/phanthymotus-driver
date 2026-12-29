@@ -334,7 +334,7 @@ class StreamTest(unittest.TestCase):
         with patch("base_servo.time.sleep", self.clock.advance):
             self.servo.pause_for_explicit_command()
         self.servo._process = NS(is_alive=lambda: True)
-        for conflict in ({"dry_run": True}, {"rotate_only": True}, {"dry_run": 0}):
+        for conflict in ({"dry_run": True}, {"rotate_only": True}):
             result = self.servo.dispatch("resume", {"confirm": True, **conflict})
             self.assertEqual(result["state"], "error")
             self.assertIn("conflicts", result["error"])
@@ -344,6 +344,25 @@ class StreamTest(unittest.TestCase):
         result = self.servo.dispatch("resume", {"confirm": True, "dry_run": False})
         self.assertEqual(result["state"], "ready")
         self.device.servo_prepare.assert_called_once_with(False)
+
+    def test_non_boolean_run_settings_explain_type_error_without_arming(self):
+        with patch("base_servo.time.sleep", self.clock.advance):
+            self.servo.pause_for_explicit_command()
+        self.servo._process = NS(is_alive=lambda: True)
+        for action in ("start", "resume", "config"):
+            card = BaseServoPlugin(self.device, {}) if action == "start" else self.servo
+            before = card.info()
+            for key in ("dry_run", "rotate_only"):
+                for value in (0, 1, None, "false"):
+                    with self.subTest(action=action, key=key, value=value):
+                        with patch.object(card, "_ctx") as ctx, mock_output_thread():
+                            result = card.dispatch(action, {key: value, "confirm": True})
+                            ctx.Process.assert_not_called()
+                        self.assertEqual(result["state"], "error")
+                        self.assertIn(f"{key} must be a boolean", result["error"])
+                        self.assertEqual(card.info(), before)
+        self.device.servo_prepare.assert_not_called()
+        self.assertEqual(self.device.output, [ZERO] * 3)
 
     def test_resume_does_not_rewire_or_prepare_a_different_topic(self):
         self.servo._input = "/navi/chassis"
@@ -511,6 +530,65 @@ class StreamTest(unittest.TestCase):
             thread.Thread.return_value.start.assert_called_once()
             ctx.Process.return_value.start.assert_called_once()
         self.assertEqual(self.servo.info()["sink"]["counters"], {})
+
+    def test_ownership_snapshot_does_not_wait_on_chassis_or_lifecycle_lock(self):
+        snapshot = []
+        finished = threading.Event()
+
+        def check():
+            snapshot.append(getattr(self.servo, "owns_chassis", None))
+            finished.set()
+
+        with self.device._base_gate, self.servo._lifecycle_lock:
+            worker = threading.Thread(target=check)
+            worker.start()
+            read_while_locked = finished.wait(1)
+        worker.join(1)
+        self.assertTrue(read_while_locked)
+        self.assertEqual(snapshot, [True])
+        with patch("base_servo.time.sleep", self.clock.advance):
+            self.servo.pause_for_explicit_command()
+        self.assertFalse(self.servo.owns_chassis)
+
+    def test_stop_retries_keep_one_hold_per_fault_and_three_confirmed_zeros(self):
+        for episode in (1, 2):
+            self.device.matched = False
+            self.device.output.clear()
+            for _ in range(20):
+                self.clock.advance(.051)
+                self.servo._step()
+                self.servo._step()  # no extra write within the same slot
+            self.assertEqual(self.device.output, [ZERO] * 20)
+            info = self.servo.info()
+            self.assertEqual(info["holds"], episode)
+            self.assertEqual(info["state"], "stop_unconfirmed")
+            self.assertTrue(info["reserved"])
+            self.assertFalse(info["stop_confirmed"])
+            self.assertIn("matched subscriber", info["error"])
+            self.device.matched = True
+            for i in range(3):
+                self.clock.advance(.051)
+                self.servo._step()
+                self.assertEqual(self.servo.info()["reserved"], i < 2)
+            self.assertEqual(self.device.output, [ZERO] * 23)
+            self.assertEqual(self.servo.info()["state"], "paused")
+            self.assertEqual(self.servo.info()["holds"], episode)
+            self.servo._process = NS(is_alive=lambda: True)
+            self.assertEqual(self.servo.dispatch("resume", {"confirm": True})["state"], "ready")
+
+    def test_unmatched_retry_restarts_zero_streak_without_counting_a_second_hold(self):
+        for matched in (False, True, True, False, True, True):
+            self.device.matched = matched
+            self.clock.advance(.051)
+            self.servo._step()
+            self.assertTrue(self.servo.owns_chassis)
+            self.assertFalse(self.servo.info()["stop_confirmed"])
+        self.clock.advance(.051)
+        self.servo._step()
+        self.assertTrue(self.servo.info()["stop_confirmed"])
+        self.assertFalse(self.servo.owns_chassis)
+        self.assertEqual(self.device.output, [ZERO] * 7)
+        self.assertEqual(self.servo.info()["holds"], 1)
 
     def test_unmatched_zero_requires_confirmation_then_explicit_resume(self):
         self.send(command(self.clock))
@@ -1086,6 +1164,27 @@ class LifecycleTest(unittest.TestCase):
         self.assertFalse(card.dispatch("config", {"dry_run": False, "confirm": True})["dry_run"])
         self.assertIsNone(card._process)
         device.servo_prepare.assert_not_called()
+
+    def test_dry_run_only_resume_rejects_live_output_even_with_confirmation(self):
+        device = Device()
+        device._cfg["plugins"]["base_drive"]["enabled"] = True
+        build_plugins(device._cfg, "lab", device)
+        card = device._base_servo
+        with patch.object(card, "_ctx"), mock_output_thread(), patch("base_servo.time.sleep"):
+            self.assertTrue(card.dispatch("start", {})["dry_run_only"])
+            card.pause_for_explicit_command()
+            paused = card.info()
+            for extra in ({}, {"confirm": True}):
+                result = card.dispatch("resume", {"dry_run": False, **extra})
+                self.assertEqual(result["state"], "error")
+                self.assertIn("enabled", result["error"])
+                self.assertEqual(card.info(), paused)
+            device.servo_prepare.assert_called_once_with(True)
+            resumed = card.dispatch("resume", {"confirm": True})
+            self.assertEqual(resumed["state"], "ready")
+            self.assertTrue(resumed["dry_run"] and resumed["dry_run_only"])
+            card._apply((.1, 0., 0., 0., 0., 0.))
+            self.assertEqual(device.output, [])
 
     def test_head_cmd_input_rejected_before_prepare(self):
         for args in ({"input_topic": "/actucore/navi/head_cmd"},

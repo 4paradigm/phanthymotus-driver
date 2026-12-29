@@ -26,6 +26,8 @@
 | `phanthy/remote_control` | 远程控制桥接 | 15710 | 远程控制中继 |
 | [`qarmbot/armcafe`](qarmbot/armcafe/README.md) | 千臂智能咖啡机（QarmBot ArmCafe） | 15752 | 云端 REST API（两张 actuator 卡片）：状态与菜单查询、单/多杯下单制作与艺术拉花上传、口令门控全量云端运维 |
 
+**Panther 升级提示**　旧挂载已启用 `plugins.base_drive` 且速度上限有效时，若未设置 `plugins.base_servo.enabled`，升级重启后画布会显示 [`base_servo`](unixai/panther/README.md)。这种情况下卡片只能空跑，运行时配置不能开启实动。要隐藏卡片，在挂载配置中明确设置 `plugins.base_servo.enabled: false` 后重启驱动。升级后先核对工具列表和 `info` 的空跑状态。
+
 ## 快速开始
 
 ### 环境要求

@@ -185,6 +185,11 @@ class BaseServoPlugin:
         self._adapter_rejected = 0
 
     @property
+    def owns_chassis(self) -> bool:
+        """Nonblocking snapshot. Hold the device's chassis gate across any handover decision."""
+        return self._reserved
+
+    @property
     def _effective_dry_run(self):
         # A stop can return while the writer still owns the chassis. Keep
         # even its final zero writes simulated until ownership is released.
@@ -199,7 +204,10 @@ class BaseServoPlugin:
             default=True, const=True, enum=[True],
             description="Saved settings allow dry run only. Robot output requires a confirmed operator call.")
         return {"name": self.name, "type": "actuator", "multiInstance": False,
-                "description": "Panther base servo for one Navi control/velocity input. Robot output requires operator confirmation.",
+                "description": ("Panther base servo for one Navi control/velocity input. "
+                                "Live output requires per-call operator confirmation. "
+                                "The confirm flag is a caller assertion and does not verify identity. "
+                                "Legacy mounts without explicit enablement allow dry run only."),
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": False,
                     "properties": {"action": {"type": "string", "enum": ["start", "stop", "pause", "resume", "info", "config"]},
                                    "instance_id": {"type": "string"},
@@ -232,7 +240,7 @@ class BaseServoPlugin:
 
     def _dispatch(self, action, args):
         try:
-            if action in ("start", "config") and self._dry_run_only and args.get("dry_run") is False:
+            if action in ("start", "resume", "config") and self._dry_run_only and args.get("dry_run") is False:
                 raise ValueError("Dry run only. Set plugins.base_servo.enabled: true in the deployment and restart.")
             if action == "start":
                 return self._start(args)
@@ -258,8 +266,9 @@ class BaseServoPlugin:
                     if self._reserved:
                         raise RuntimeError("pause/stop and confirm zero output before configuration")
                     updates = {key: args[key] for key in ("dry_run", "rotate_only") if key in args}
-                    if any(type(v) is not bool for v in updates.values()):
-                        raise ValueError("dry_run and rotate_only must be booleans")
+                    for key, value in updates.items():
+                        if type(value) is not bool:
+                            raise ValueError(f"{key} must be a boolean")
                     if updates.get("dry_run") is False:
                         _require_live_confirmation(args)
                     for key, value in updates.items():
@@ -317,6 +326,8 @@ class BaseServoPlugin:
         if new_session and args.get("dry_run") is True:
             dry_run = True
         for key, value in (("dry_run", dry_run), ("rotate_only", self._rotate_only)):
+            if key in args and type(args[key]) is not bool:
+                raise ValueError(f"{key} must be a boolean")
             if key in args and args[key] is not value:
                 raise ValueError(f"{key} conflicts with the current setting. Pause or stop before config.")
         # A plain new start never requests live output. An explicit request,
@@ -456,23 +467,27 @@ class BaseServoPlugin:
                 print(f"[base_servo] nonzero control resumed after {reason} (dry_run={self._effective_dry_run})",
                       flush=True)
 
-    def _hold(self, resume_reason=None):
+    def _hold(self, resume_reason=None, *, count=True):
         if resume_reason:
             self._resume_reason = resume_reason
         self._values = ZERO
         self._lease_until = 0.
-        self._holds += 1
+        if count:
+            self._holds += 1
         if self._sink is not None:
             self._sink.rebase(ZERO)
 
     def _stop_failed(self, reason):
+        # Count the transition, not every failed zero write while paused.
+        # Always reset the lease, zero streak and sink on each failed retry.
+        new_hold = not self._paused
         self._paused = True
         self._pending = None
         self._zero_count = 0
         self._stop_confirmed = False
         # Preserve the triggering write error across subsequent stop retries.
         self._error = self._error or reason
-        self._hold()
+        self._hold(count=new_hold)
 
     def _zero(self):
         try:
