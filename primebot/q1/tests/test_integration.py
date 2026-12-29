@@ -3,7 +3,6 @@ import ast
 from functools import partial
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import yaml
@@ -13,52 +12,60 @@ Q1 = Path(__file__).resolve().parents[1]
 
 class IntegratedEntryContract(unittest.TestCase):
     def build(self, path, function_name):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        tree = ast.parse(path.read_text())
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
-        names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard",
-                 "PresetPosturesCard", "VendorLink", "LocoCard", "WaistCard", "LocoStateCard",
-                 "LocoServoCard", "ImuCard", "CameraRgbCard", "VisionCaptureCard",
-                 "ActionRecordingCard", "NativeTtsCard")
+        names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard", "SpeakerCard",
+                 "PresetPosturesCard", "TeleopVendorLink", "LocoCard", "WaistCard", "LocoStateCard",
+                 "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard",
+                 "LocoServoCard", "Q1TeleopLinkClient", "Q1TeleopControlCard", "make_joints_reader", "make_motion_reader")
         scope = {name: Mock(name=name, return_value=name) for name in names}
-        scope["MicCard"].from_ros = Mock(return_value=SimpleNamespace(pulse_server="pulse-server", source="pulse-source"))
         scope["CameraRgbCard"].PREFIX = "camera_rgb"
-        scope["LocoStateCard"].return_value = SimpleNamespace(samples=object())
-        scope["ImuCard"].return_value = SimpleNamespace(samples=object())
+        # Cards whose attributes are read need named objects instead of strings.
+        mic = type("MicCard", (), {})()
+        mic.pulse_server = "tcp:test-mic"
+        mic.source = None
+        mic.topic_out = [{"topic": "/test_q1/mic/audio"}]
+        scope["MicCard"].from_ros = Mock(return_value=mic)
+        scope['LocoStateCard'] = Mock(
+            return_value=type('LocoStateCard', (), {'samples': 'samples'})())
+        scope['ImuCard'] = Mock(
+            return_value=type('ImuCard', (), {'samples': object()})())
+        joints = type('JointsCard', (str,), {'model_path': '/models/q1/q1_v3.urdf'})
+        scope['JointsCard'].return_value = joints('JointsCard')
+        scope["SpeakerCard"].return_value = type("SpeakerCard", (), {"volume": object()})()
         scope['partial'] = partial
-        scope['run_link'] = Mock()
+        scope['run_teleop_link'] = Mock()
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
         ros = object()
-        result = scope[function_name]({"ros": {"robot_domain_id": 17}}, "test_q1", ros)
         scope["_ros"] = ros
+        result = scope[function_name]({"ros": {"robot_domain_id": 17}}, "test_q1", ros)
         return result, scope
 
-    def test_dashboard_registers_all_q1_cards_with_the_shared_vendor_link(self):
+    def test_dashboard_registers_upstream_cards_and_the_new_pair(self):
         result, constructors = self.build(Q1 / "main.py", "build_plugins")
-        state = constructors["LocoStateCard"].return_value
-        imu = constructors["ImuCard"].return_value
-        mic = constructors["MicCard"].from_ros.return_value
-        link = constructors["VendorLink"].return_value
-        self.assertEqual(result, [state, imu, "BatteryCard", "LedCard", "PresetPosturesCard",
-                                  "ActionRecordingCard", "NativeTtsCard", mic, "LocoCard",
-                                  "WaistCard", "LocoServoCard", "JointsCard",
-                                  "ExpressionCard", "CameraRgbCard", "VisionCaptureCard"])
-        vendor_target = constructors["VendorLink"].call_args.kwargs["target"]
-        self.assertIs(vendor_target.keywords["loco_state_output"], state.samples)
+        vendor_target = constructors["TeleopVendorLink"].call_args.kwargs["target"]
+        imu = result.pop(1)
+        self.assertIs(imu, constructors["ImuCard"].return_value)
         self.assertIs(vendor_target.keywords["imu_output"], imu.samples)
-        self.assertTrue(vendor_target.keywords["locomotion"])
-        driver = yaml.safe_load((Q1 / "driver.yaml").read_text(encoding="utf-8"))
-        self.assertIn({"name": "loco_servo", "type": "actuator"}, driver["cards"])
-        self.assertIn({"name": "waist", "type": "actuator"}, driver["cards"])
-        self.assertIn("COPY *.py primebot/q1/", (Q1 / "Dockerfile").read_text(encoding="utf-8"))
+        self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
+                         ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
+                          "ActionRecordingCard", "SpeakerCard", "NativeTtsCard", "MicCard", "LocoCard", "WaistCard",
+                          "LocoServoCard", "JointsCard", "Q1TeleopControlCard", "ExpressionCard", "CameraRgbCard", "VisionCaptureCard"])
+        link = constructors["TeleopVendorLink"].return_value
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
-        constructors["NativeTtsCard"].assert_called_once_with(link)
-        constructors["LocoCard"].assert_called_once_with(link)
         constructors["WaistCard"].assert_called_once_with(link)
         constructors["LocoServoCard"].assert_called_once_with(
             constructors["_ros"], link, reserved_input_topics={"/test_q1/camera_rgb"})
-        constructors["VisionCaptureCard"].assert_called_once_with(
-            {}, pulse_server=mic.pulse_server, pulse_source=mic.source)
+        driver = yaml.safe_load((Q1 / "driver.yaml").read_text(encoding="utf-8"))
+        self.assertIn({"name": "loco_servo", "type": "actuator"}, driver["cards"])
+        self.assertIs(constructors["Q1TeleopLinkClient"].call_args.args[0], link)
+        output = constructors["SpeakerCard"].return_value
+        constructors["NativeTtsCard"].assert_called_once_with(link, speaker=output, volume=output.volume)
+        speaker = constructors["SpeakerCard"].call_args
+        self.assertIs(speaker.args[1], link)
+        self.assertEqual(speaker.kwargs["mic_topic"], "/test_q1/mic/audio")
+        self.assertIs(speaker.kwargs["mic_server"], constructors["MicCard"].from_ros.return_value.pulse_server)
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")

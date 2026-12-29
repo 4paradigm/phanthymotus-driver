@@ -61,6 +61,7 @@ class MotionServoOwnershipTest(unittest.TestCase):
     def controller(self, motion_module):
         controller = motion_module.MotionController.__new__(motion_module.MotionController)
         controller.lock = threading.Lock()
+        controller.cancel = threading.Event()
         controller.state = {"state": "idle", "busy": False}
         controller.held = None
         controller.pending = None

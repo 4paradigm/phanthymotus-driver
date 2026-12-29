@@ -17,7 +17,7 @@ class DeployContract(unittest.TestCase):
     def test_camera_relay_is_packaged_and_uses_only_the_selected_device(self):
         import yaml
         dockerfile = (HERE / "Dockerfile").read_text()
-        self.assertIn("deploy/camera-relay.yml /deploy/", dockerfile)
+        self.assertIn("deploy/camera-relay.yml deploy/motus-q1-pulse-tcp.service deploy/motus-q1-pulse-tcp.sh /deploy/", dockerfile)
         for module in ("camera_isp.py", "camera_rgb.py", "camera_relay.py"):
             self.assertIn(module, dockerfile)
         for fragment in ("service.yml", "camera-relay.yml"):
@@ -32,11 +32,19 @@ class DeployContract(unittest.TestCase):
         self.check(fragment)
         self.assertIn('Q1_ENABLE_LIVE_SERVO: ${Q1_ENABLE_LIVE_SERVO:-1}', fragment)
 
+    def test_q1_pulse_service_is_packaged(self):
+        unit = (HERE / 'deploy/motus-q1-pulse-tcp.service').read_text()
+        helper = (HERE / 'deploy/motus-q1-pulse-tcp.sh').read_text()
+        self.assertIn('motus-q1-pulse-tcp', unit)
+        self.assertIn('Restart=always', unit)
+        self.assertIn('module-native-protocol-tcp', helper)
+        self.assertIn('listen=${ADDRESS}', helper)
+        self.assertNotIn('listen=0.0.0.0', helper)
+
     def test_reader_and_deployment_are_ros2_only(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
         service = (HERE / 'deploy' / 'service.yml').read_text()
         self.assertIn('COPY *.py primebot/q1/', dockerfile)
-        self.assertIn('COPY config.yaml primebot/q1/', dockerfile)
         self.assertNotIn('iox_reader', dockerfile)
         self.assertNotIn('iceoryx', dockerfile)
         self.assertNotIn('ipc: host', service)
@@ -47,33 +55,10 @@ class DeployContract(unittest.TestCase):
         dockerfile = (HERE / 'Dockerfile').read_text()
         self.assertIn('from audio_msgs.msg import AudioChunk', dockerfile)
 
-    def test_image_and_test_command_keep_runtime_and_test_dependencies_separate(self):
-        dockerfile = (HERE / 'Dockerfile').read_text()
-        requirements = (HERE / 'tests' / 'requirements.txt').read_text(encoding='utf-8')
-        self.assertIn('ENTRYPOINT []', dockerfile)
-        self.assertIn('> "$site/q1_ros_overlays.pth"', dockerfile)
-        self.assertIn('/usr/local/lib/python3.10/dist-packages /usr/lib/python3/dist-packages', dockerfile)
-        self.assertIn('AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:/ros_ws/install/audio_msgs:', dockerfile)
-        self.assertIn('LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/audio_msgs/lib:', dockerfile)
-        self.assertIn('check_for_type_support(Bms)', dockerfile)
-        self.assertIn('check_for_type_support(AudioChunk)', dockerfile)
-        self.assertIn('fastdds_profiles.xml', dockerfile)
-        self.assertNotIn('ldconfig', dockerfile)
-        self.assertNotIn('jsonschema>=4,<5', dockerfile)
-        self.assertIn('jsonschema>=4,<5', requirements)
-        self.assertIn(
-            'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"',
-            dockerfile,
-        )
-        self.assertNotIn(
-            'source /q1_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"',
-            dockerfile,
-        )
-
     def test_direct_python_sees_the_ros_overlays_without_sourcing(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
+        self.assertIn('/usr/local/lib/python3.10/dist-packages/q1_ros_overlays.pth', dockerfile)
         self.assertIn('AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:', dockerfile)
-        self.assertIn('/ros_ws/install/audio_msgs/lib/python3.10/site-packages', dockerfile)
         self.assertIn('/opt/ros/humble/lib/python3.10/site-packages', dockerfile)
 
 

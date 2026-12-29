@@ -1,16 +1,19 @@
 # ROKAE Helios-2.1 驱动
 
-通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。`point2point_teach` 和 `trajectory_teach` 提供单臂拖动示教与回放：开始拖动、开始录制和回放均需显式设置 `confirm=true`，一次只操作一臂，回放会实际驱动该臂。
+通过 iNex 和底盘 WebSocket 读取 20 轴关节、双电池和急停状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。`base_drive` 提供按速度和时长的底盘开环移动（默认关闭），`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。`point2point_teach` 和 `trajectory_teach` 提供单臂拖动示教与回放：开始拖动、开始录制和回放均需显式设置 `confirm=true`，一次只操作一臂，回放会实际驱动该臂。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
+| `estop` | sensor | 急停、上身上电与控制服务运行时间 |
 | `camera_rgb` | sensor，支持多实例 | 选择一路彩色相机，标准 JPEG / FPS 视图，默认 15 fps |
+| `vision_capture` | actuator，支持多实例 | 每张卡选一台相机，拍照保存 JPG，录像保存 MP4，返回文件与附件路径 |
 | `camera_depth` | sensor，支持多实例 | 每个实例选择头部或胸部，发布原生毫米深度，见 [深度部署与接口](DEPTH_INTERFACE.md) |
 | `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
+| `base_drive` | actuator | 按 `vx`/`vy`/`vyaw` 和 `duration_s` 移动，在名义终点（速度×时长）停车，通过 ACP 完成；默认关闭 |
 | `loco_relative_move` | actuator | 按起始机体系前进 / 左移后转向，闭环到位后通过 ACP 完成 |
 | `mic` | sensor | AIUI 麦克风阵列选定声道，`audio/pcm-16k`，接 Perception ASR |
 | `speaker` | actuator | 播放 `audio/pcm-16k`（如 Perception TTS），见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md) |
@@ -98,6 +101,21 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 ## 数据与单位
 
+### 急停与上电状态
+
+`estop` 通过 `/rokae_helios/state/estop` 发布 `data/json`。查看急停状态前先核对 `source`。当它为 `override` 时，即使显示 `online`，也不能据此判断运动控制器的急停状态。
+
+| 字段 | 含义 |
+|---|---|
+| `source` | `deployment` 表示当前订阅地址与启动时的部署地址一致（优先使用 `HELIOS_STATE_URL`），`override` 表示地址不同。停止或断连时仍标记所选地址的来源，不代表连接有效。 |
+| `is_estop` | iNex 硬件急停来源。按 iNex 1.0.9 的 `safety/estop_status` 消息中 `params.source_mask` 第 1 和第 2 位解析 |
+| `is_remote_estop` | iNex 软件急停来源。按同一来源掩码的第 0 位解析 |
+| `is_power_on` | iNex `robot/system_status.powered_mask` 报告双臂、躯干、头部中有任一部件上电 |
+| `work_time` | iNex 控制服务连续运行时间，单位为秒。每 10 秒只读查询 `system/uptime`，按整数请求 ID 匹配回复，读取 `result.system_uptime_s`。两次查询间按接收后经过的时间递增。回复无效、断连或连续 30 秒无有效回复时返回 `null` |
+| `state` | `online` 表示有有效急停状态且未触发。`estop_active` 表示 iNex 报告整体急停，包含未归入前两个来源的触发。其他值表示等待、失联、数据过期、无效或停止 |
+
+急停和上电状态流各自检查数据新鲜度。超过 `config.yaml` 中的 `estop_stale_timeout_s`（默认 1 秒，约 10 个实测平均周期）未收到有效消息时，清空对应值并重连。`state` 只反映急停流，`work_time` 为 `null` 表示运行时间不可用。硬件与软件来源位来自 iNex 组件，非零掩码尚未实机对照，详见[验证记录](VALIDATION.md#estop)。底盘控制器状态由其独立接口提供。
+
 ### 里程计
 
 - `/{namespace}/loco/state`（`data/json`）显示原厂 `position=[x,y,null]`、
@@ -151,6 +169,21 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 关节默认 1 秒、电池默认 3 秒无有效报文即过期。断线、无效、过期或停止时清空相应数据；无关报文不刷新有效期。关节流的 `received_at_ms` 是 Driver 接收时间；`timestamp_ms` 是发布时刻。没有厂家采样时间，无法仅凭接收计数排除控制器内部数据冻结。
 
+### 定时移动 `base_drive`
+
+`move` 以恒定机体速度 `vx`（m/s，前为正）、`vy`（m/s，左为正，需另行开启横移）、`vyaw`（°/s，逆时针为正）移动，目标为速度×`duration_s`。做法与启元 Q1 的 `loco` 相同：纯开环，发令时长在动作前按标定算好，途中不用反馈决定停车或修正。详见 [CHASSIS_MOVE_INTERFACE.md](CHASSIS_MOVE_INTERFACE.md)：
+
+- 标定按前、后、左、右、左转、右转分开，共两层。基础模型（速度比例、加速度、减速度、停车延迟）按速度和距离换算发令时长；在此之上，把某个速度下实测的误差（实测−目标，米或度）填进 `error`，下次发令时长按差值补偿，不同速度之间线性插值。
+- 配置写在 `config.yaml` 的 `chassis_calibration`，或部署时用 `HELIOS_BASE_DRIVE_CALIBRATION` 传同样结构的 JSON（优先）。例如前进 1 m/s 多走 8 cm、左转 90°/s 少转 4°：`{"forward":{"error":[[1.0,0.08]]},"turn_left":{"error":[[90,-4]]}}`。
+- 默认标定：平移由 2026-12-21、22 的 41 次真机动作（1～7 m）拟合，以激光定位为准，四个方向共用一组值，其中横移只实测过 1 m/s × 1 s，其余沿用前后方向的结果；转弯由 2026-12-22 的 25 次转弯重新拟合，以里程计×1.081（与底盘三路陀螺仪之比）为准。转弯时激光定位会漂移，不要用它标定转角。
+- 实测覆盖到平移 1.5 m/s、转弯 180°/s。实际车速会超过 1.5 m/s 的动作，发令时长是外推值，先在空旷场地实测。
+- 刹车距离长：发零速（包括 `stop_move`）后，1 m/s 还会滑约 1.1 m，1.5 m/s 约 2.3 m。
+- `HELIOS_BASE_DRIVE_CALIBRATION` 写错时不影响驱动里的其他卡片，只是本卡拒绝 `move`，原因见 `info` 的 `calibration_error`。
+- 底盘唤醒和轮子转向期间（最长约 2.7 s）不计时，按里程计的起步行程反推真正起步的时刻，从那一刻开始计时。
+- 停稳后返回实测位移和误差（定位优先，否则里程计），用于标定。开环无法修正每次加速快慢的差异，速度越高、时间越短越明显；要求终点准确时用 `loco_relative_move`。
+
+运动默认关闭：部署时设置 `HELIOS_CHASSIS_MOTION_ENABLED=1`（横移另设 `HELIOS_CHASSIS_ALLOW_LATERAL=1`），变量为空时按 `config.yaml`。速度上限 `chassis_max_linear_m_s`（`vx` 与 `vy` 的合速度）为 1.5，`chassis_max_angular_deg_s` 为 180，都是真机测过的最高速度，只能调低。单次时长上限 `chassis_max_duration_s` 默认 12 秒，即真机测过的最长动作；确需更久时在 `config.yaml` 里放宽，最多 3525 秒。动作在独立 SDK 子进程中执行，连接、底盘唤醒和刹车码容忍、获取控速重试、零速与释放确认、`stop_move` 异步确认和未确认停车锁存都与 `loco_relative_move` 共用同一套实现（`relative_move_worker.serve`）。两张卡互斥：一张在走或在停时，另一张的 `move` 被拒绝。
+
 ### 相对移动
 
 `move` 保持起始朝向平移 `x_m`（前）/ `y_m`（左），停稳并把位置修正到 3 cm 内，再转 `yaw_deg`（逆时针为正，最多 ±360°），停稳并把角度修正到 1.5° 内。修正合计最多 5 次；只有转向本身使位置偏出 3 cm 时，转完才会再平移。每段沿固定方向逼近，不在段内反向；超调先停稳，再由下一次修正补回。
@@ -173,7 +206,7 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 ## 画布与 Core 前端
 
-在卡片共享配置中保存状态地址，再将需要的 `joints`、`battery`、`camera_rgb`、`imu` 或 `loco_state` 加入画布并启动。`model` 无需单独运行；首次请求时读取同一 iNex 地址的 `/api/robot_3d_model` 及其同源 `urdf_url`，核对 20 轴名称后在进程内缓存。没有把厂家模型打入镜像。模型服务暂不可用时明确返回错误，不影响传感器订阅启动。监控页从 `joints` 自动生成骨架。
+在卡片共享配置中保存状态地址，再将需要的 `joints`、`battery`、`estop`、`camera_rgb`、`imu` 或 `loco_state` 加入画布并启动。`model` 无需单独运行；首次请求时读取同一 iNex 地址的 `/api/robot_3d_model` 及其同源 `urdf_url`，核对 20 轴名称后在进程内缓存。没有把厂家模型打入镜像。模型服务暂不可用时明确返回错误，不影响传感器订阅启动。监控页从 `joints` 自动生成骨架。
 
 官方 Core 无需修改即可使用：监控页按真实 Driver ID 读取 URDF 显示骨架，电池在日志视图每字段一行、"最新"模式每字段一格。已知差异：
 
@@ -185,9 +218,11 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 ## 配置
 
-默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖；`battery` 与 `loco_state` 共用同一条底盘订阅。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
+侧栏切换 `state_url` 只更新关节反馈、模型和急停读数。关节运动和示教仍使用驱动启动时的部署地址。切换到其他控制器后，请核对读数来源与实际控制对象，切勿依据另一台设备的急停读数操作当前设备。新订阅启动失败时保留原地址。若旧连接清理失败，驱动上报错误并保留已切换的新地址。
 
-`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。传感器通过 WebSocket 只读订阅。示教卡通过 iNex 执行单臂模式切换与回放。里程计位姿与相对移动由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
+默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖；`joints`、`model` 和 `estop` 共用 `state_url`（在 `joints` 共享配置中留空或传入 `null` 保留当前地址，输入 `default` 恢复部署默认地址，切换后 `estop` 在收到新数据前显示为 `null`），`battery` 与 `loco_state` 共用同一条底盘订阅。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
+
+`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。传感器通过 WebSocket 只读订阅。示教卡通过 iNex 执行单臂模式切换与回放。里程计位姿、定时移动与相对移动由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
 
 ## RGB 相机
 
@@ -198,6 +233,23 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 底盘前后两台 S10 相机不在选择器中：底盘配置当前 `read_rgb=0`，没有已验证的 RGB 数据源。此 Driver 不启用底盘 RGB、不重载避障感知、不把深度/红外画面当作 RGB。详细来源、采集约束及未完成事项见 [CAMERA_INTERFACE.md](CAMERA_INTERFACE.md)。
 
 部署片段以只读方式绑定 `/dev` 和 `/run/udev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`capture-vi-channel`）及深度和 IMU 共用的六个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。不能放开为整个 81 主设备号或使用 privileged。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
+
+## 拍照与录像
+
+从基础驱动拖入 `vision_capture`（Actuator）并启动项目。在动作表单的 **Camera** 下拉框中选择胸部 RGB、头部 RGB、头前鱼眼、头后左鱼眼或头后右鱼眼，再点击执行。可同时添加多张卡并分别选择机位。每次拍摄或录像都须明确指定机位，选择为空时返回错误。实时画面和帧率可在 `camera_rgb` 查看。
+
+拍摄完成后释放本次使用的机位，其他使用者仍在使用该机位时继续共享底层采集。拍照、录像、结束录像通过显式的 `camera` 寻址，每个物理机位允许一个录像任务。多个机位可以并行录像。画布和 Skill 可直接传 `camera`、动作及相应参数。生命周期 `start`、`stop` 要求 `instance_id`；无实例 `info` 用于 Core 发现，指定 `camera` 查询录像状态。若画布手动执行未携带实例 ID，使用同一机位的 `stop_recording` 结束对应录像。最后一张已启动卡片停止时，驱动会释放并取消未携带实例 ID 的录像，不会发布未完成的文件，之后调用 `stop_recording` 返回 `idle`。若录像清理仍在进行，`stop` 返回 `stopping`，可用相同的 `instance_id` 调用 `info` 等待 `idle`。所有实例共享媒体目录，JPG 和 MP4 通过动作结果返回 `filename`、`file_path`、`channel_reply_path` 和 `mime`，兼容字段 `path` 与 `file_path` 相同。
+
+| 操作 | 用法 |
+|---|---|
+| `capture_image` | 等待新一帧并保存 JPG。可用 `image_name` 指定不带扩展名的文件名 |
+| `record_video` | 录制 1–60 秒的无声 MP4，默认 5 秒。可用 `video_name` 指定不带扩展名的文件名。开始时返回 `recording` 和 `action_id`，文件写完后通过 ACP 返回 `recorded` 和路径，也可用 `list` 查看 |
+| `start_recording` / `stop_recording` | 手动录像达到 60 秒时自动保存。在同一机位开始下一次录像前，首次调用 `stop_recording` 仍会返回文件路径和 `duration_limit_reached=true`，再次调用返回 `idle` |
+| `list` / `delete` | 按修改时间从新到旧混排列出照片和视频。删除时用 `name` 指定带扩展名的文件名，文件不存在时返回 `NOT_FOUND` |
+
+`camera_rgb` 与 `vision_capture` 沿用现有的中文机位显示名称，机位 ID 不变。保存时遇到重名返回 `FILE_EXISTS`，保留原文件。若媒体目录映射无效，拍摄卡会在请求时报告配置错误，其他卡片仍能启动。
+
+录像复用镜像中的 GStreamer JPEG 解码和 MP4 封装能力，通过 Ubuntu 的 `gstreamer1.0-plugins-ugly` 提供 `x264enc`。应用通过标准 Compose 挂载把媒体保存到宿主机 `/opt/phanthy-motus/data/images`，Core 默认在 `/work/resource/images` 读取。使用其他映射时，将同一宿主机目录挂到 Core 允许发送的目录，再在部署环境中将 `PHANTHY_CHANNEL_OUTPUT_DIR` 设为 Core 容器内该目录的绝对路径。例如使用 `/work/attachments/helios`，返回的附件路径就是 `/work/attachments/helios/<文件名>`。
 
 ## 相机 IMU
 
@@ -226,7 +278,7 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_hel
 python scripts/check_service_yml.py rokae/helios
 ```
 
-测试覆盖映射和单位、缺失和非有限值、独立过期、断线重连、停止再启动、握手取消、MCP 模型响应，以及电池连接不发送应用层控制消息。固定样本仅用于回归，不作为生产数据源。
+测试覆盖映射和单位、缺失和非有限值、独立过期、断线重连、停止再启动、握手取消、MCP 模型响应，急停来源和地址切换、RGB 相机实例隔离，以及电池连接不发送应用层控制消息。固定样本仅用于回归，不作为生产数据源。
 
 ## 构建与部署
 
