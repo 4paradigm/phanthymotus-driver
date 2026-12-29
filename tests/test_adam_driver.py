@@ -64,6 +64,8 @@ class AdamStatePluginTests(unittest.TestCase):
             _topic_skeleton="/adam/state/joints",
             _topic_motor_state="/adam/state/motors",
             _topic_robot_state="/adam/state/robot",
+            _topic_leg_odom_json="/adam/state/leg_odometry",
+            _topic_leg_odom="/adam/state/odom",
             _topic_imu="/adam/state/imu",
             _topic_battery="/adam/state/battery",
             set_active=mock.Mock(),
@@ -91,6 +93,25 @@ class AdamStatePluginTests(unittest.TestCase):
             [{"topic": "/adam/state/robot", "format": "data/json"}],
             plugin.dispatch("info", {"_tool_name": "robot_state"})["topic_out"],
         )
+
+
+class AdamTeleopRegistrationTests(unittest.TestCase):
+    def test_teleop_registration_never_starts_a_live_session(self):
+        device = load_device()
+        cfg = {"variant": "pro", "plugins": {"teleop_control": {"enabled": True}}}
+        with mock.patch.object(sys, "path", [str(DRIVER), *sys.path]):
+            bundle = device.AdamDeviceBundle(cfg, "adam", None, None)
+        tools = {t["name"]: t for t in bundle.get_all_tools()}
+        schema = tools["teleop_control"]
+        self.assertEqual(schema["topic_in"][0]["format"], "data/teleop-cmd")
+        self.assertEqual(schema["topic_out"][0]["topic"], "/teleop/state")
+        self.assertFalse(schema["configSchema"]["properties"]["allow_full_body_hold"]["default"])
+        self.assertFalse(bundle.dispatch("teleop_control", {"action": "info"})["reserved"])
+        self.assertIn("error", bundle.dispatch("teleop_control", {
+            "action": "start", "input_topic": "/teleop/command"}))
+        cfg["plugins"]["teleop_control"]["enabled"] = False
+        bundle = device.AdamDeviceBundle(cfg, "adam", None, None)
+        self.assertNotIn("teleop_control", [t["name"] for t in bundle.get_all_tools()])
 
 
 class AdamBatteryPayloadTests(unittest.TestCase):

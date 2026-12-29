@@ -54,7 +54,7 @@ class Channel:
                     self.__threadReader.start()
                 self.__reader = DataReader(participant, topic, qos, Listener(on_data_available=self.__OnDataAvailable))
 
-        def Read(self, timeout: float = None):
+        def Read(self, timeout: float = None, *, raise_errors=False):
             sample = None
             try:
                 if timeout is None:
@@ -62,12 +62,16 @@ class Channel:
                 else:
                     sample = self.__reader.take_one(timeout=duration(seconds=timeout))
             except DDSException as e:
+                if raise_errors:
+                    raise
                 print("[Reader] catch DDSException msg:", e.msg)
             except (TimeoutError, StopIteration):
                 # Polling readers commonly time out while feedback is absent;
                 # CycloneDDS may report an empty take as StopIteration.
                 pass
             except Exception as exc:
+                if raise_errors:
+                    raise
                 print(f"[Reader] take sample error: {type(exc).__name__}: {exc}")
 
             return sample
@@ -181,8 +185,8 @@ class Channel:
     def Write(self, sample: Any, timeout: float = None):
         return self.__writer.Write(sample, timeout)
 
-    def Read(self, timeout: float = None):
-        return self.__reader.Read(timeout)
+    def Read(self, timeout: float = None, *, raise_errors=False):
+        return self.__reader.Read(timeout, raise_errors=raise_errors)
 
     def CloseReader(self):
         self.__reader.Close()
@@ -305,6 +309,10 @@ class ChannelSubscriber:
 
     def Read(self, timeout: int = None):
         return self.__channel.Read(timeout)
+
+    def ReadChecked(self, timeout: float = None):
+        """Distinguish reader errors from an empty take without printing."""
+        return self.__channel.Read(timeout, raise_errors=True)
 
 """
 " function ChannelFactoryInitialize. used to intialize channel everenment.

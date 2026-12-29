@@ -100,15 +100,19 @@ class EStopPlugin:
         self._state = None
         self._received_at_ms = None
         self._active = False
+        self.servo_active = False
+        self._sample_started = None
+        self._rl_busy = False
         self._lock = threading.Lock()
         self._node = None
         self._pub = None
 
+        rate = max(0.1, float(plugin_config.get("poll_rate_hz", 2.0)))
+        self._feedback_timeout_ms = min(self._stale_after_ms, 2000 / rate)
         if HAS_ROS2 and executor is not None:
             try:
                 self._node = Node("adam_estop")
                 self._pub = self._node.create_publisher(String, self._topic, QOS)
-                rate = max(0.1, float(plugin_config.get("poll_rate_hz", 2.0)))
                 self._node.create_timer(1.0 / rate, self._tick)
                 executor.add_node(self._node)
             except Exception as exc:
@@ -149,6 +153,7 @@ class EStopPlugin:
         try:
             grpc_state = self._grpc.get_robot_state()
             state["fsm_state"] = grpc_state.get("fsm_state", grpc_state.get("mode"))
+            state["playing"] = bool(grpc_state.get("motion_playing") or grpc_state.get("tracking_playing"))
         except Exception:
             pass
 
@@ -157,6 +162,7 @@ class EStopPlugin:
         return state
 
     def _refresh(self):
+        started = time.monotonic()
         try:
             state = self._status_reader()
         except Exception as exc:
@@ -166,6 +172,12 @@ class EStopPlugin:
             and isinstance(state.get("rcu_power_enabled"), bool)
         )
         with self._lock:
+            if self._sample_started is not None and self._sample_started > started:
+                return
+            self._sample_started = started
+            # Losing the RL service cannot establish STOP after observed activity.
+            if state.get("playing") or state.get("fsm_state") is not None:
+                self._rl_busy = bool(state.get("playing")) or state.get("fsm_state") != "STOP"
             self._state = state
             # Freshness denotes a complete physical sample, not merely that a
             # polling attempt finished. Drop the timestamp immediately when
@@ -182,10 +194,28 @@ class EStopPlugin:
             received_at_ms = self._received_at_ms
         return build(state, received_at_ms, stale_after_ms=self._stale_after_ms)
 
+    def cached_status(self):
+        """Return the latest PAC status without polling the device."""
+        return self._data()
+
+    def power_ready(self):
+        """Never block the LowCmd clock on PAC. Allow at most two poll periods."""
+        with self._lock:
+            if self._sample_started is None:
+                return False
+            age_ms = (time.monotonic() - self._sample_started) * 1000
+            data = build(self._state, self._received_at_ms, stale_after_ms=self._stale_after_ms)
+            # Developer mode can disable the RL service. A reported active
+            # controller vetoes takeover even when PAC power is healthy.
+            return (data["emergency_stop"] is False and 0 <= age_ms <= self._feedback_timeout_ms
+                    and not self._rl_busy)
+
     def _tick(self):
-        if not self._active or self._pub is None:
+        if not (self._active or self.servo_active) or self._pub is None:
             return
         self._refresh()
+        if not self._active:
+            return
         msg = String()
         msg.data = json.dumps(self._data(), ensure_ascii=False)
         self._pub.publish(msg)
