@@ -135,8 +135,10 @@ class VelocityCache:
         if self._lock.acquire(False):
             try:
                 self._data[:] = sample
+                return True
             finally:
                 self._lock.release()
+        return False
 
     def read(self):
         if not self._lock.acquire(False):
@@ -253,6 +255,7 @@ class Go1HighSdkClient:
         self._snapshot: dict = {}
         self._received_at = None
         self._velocity_cache = velocity_cache or VelocityCache()
+        self._preview_write_drops = 0
         # 控制目标（move()/stop_move() 写，_loop 读并合成 HighCmd）；None=只发 idle 心跳。
         self._move_cmd = None       # (vx, vy, vyaw, gait) 或 None
         self._move_deadline = 0.0   # monotonic 截止；过期即回 idle
@@ -363,6 +366,7 @@ class Go1HighSdkClient:
         with self._diag_lock:
             diag = dict(self._diag)
         diag["accessible"] = diag["accessible"] and self._recent()
+        diag["preview_write_drops"] = self._preview_write_drops
         return diag
 
     def _recent(self):
@@ -412,8 +416,11 @@ class Go1HighSdkClient:
                 self._snapshot = out
                 self._received_at = received_at
             if received_at is not None:
-                self._velocity_cache.update((received_at, xyz[0], xyz[1], yaw,
-                                             _number(out["mode"]), _number(gt)))
+                sample = (received_at, xyz[0], xyz[1], yaw, _number(out["mode"]), _number(gt))
+                if not self._velocity_cache.update(sample):
+                    # The SDK receive thread is the only writer. Never wait for
+                    # a dashboard reader or renew an older preview sample.
+                    self._preview_write_drops += 1
         except Exception as e:
             print(f"[Go1HighSdk] parse_state error: {e}", flush=True)
 

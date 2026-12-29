@@ -131,6 +131,7 @@ class SubscriptionTests(unittest.TestCase):
 class PreviewTests(unittest.TestCase):
     def test_core_action_split_retains_all_actions_and_only_start_needs_a_topic(self):
         schema = self.card.get_tool()["inputSchema"]
+        self.assertEqual(1, schema["properties"]["input_topics"]["maxItems"])
         actions = schema["x-action-params"]
         self.assertEqual(set(actions), {"start", "stop", "pause", "resume", "info"})
         self.assertEqual(set(actions), set(schema["properties"]["action"]["enum"]))
@@ -163,6 +164,7 @@ class PreviewTests(unittest.TestCase):
     def start(self):
         result = self.card.dispatch("start", {"input_topic": TOPIC, "input_topics": [TOPIC]})
         self.assertEqual("ready", result["state"])
+        self.assertTrue(result["ok"])
         self.assertTrue(result["control_interface"]["dry_run"])
         self.assertEqual([{"topic": TOPIC, "format": "control/velocity"}], result["topic_in"])
         self.now += 1
@@ -229,6 +231,9 @@ class PreviewTests(unittest.TestCase):
 
     def test_reject_before_clamping(self):
         self.start()
+        self.receive(self.frame(source="untrusted_sender"))
+        self.assertIn("mcp__actucore__navi", self.info()["reason"])
+        self.assertNotIn("untrusted_sender", self.info()["reason"])
         for change in ({"source": "mcp__actucore__navi_head"}, {"schema": "bad"},
                        {"obs_stamp_ms": None}, {"stamp_ms": 2000},
                        {"ttl_ms": 301}, {"frame": "map"}, {"seq": -1},
@@ -236,7 +241,7 @@ class PreviewTests(unittest.TestCase):
                        {"values": [True] * 6}, {"values": [10**400] * 6}):
             self.receive(self.frame(**change))
         self.receive("{")
-        self.assertEqual(12, self.info()["rejected"])
+        self.assertEqual(13, self.info()["rejected"])
         self.receive(self.frame(obs_stamp_ms=1))
         self.assertEqual(1, self.info()["dropped"])
         self.assertIn("observation", self.info()["last_drop_reason"])
@@ -424,6 +429,7 @@ class PreviewTests(unittest.TestCase):
         self.receive(self.frame())
         self.receive(None)
         self.assertEqual("error", self.info()["state"])
+        self.assertFalse(self.info()["ok"])
         self.assertFalse(self.info()["topic_in"])
         self.assertFalse(any(self.info()["preview"]))
         self.card.dispatch("stop", {})

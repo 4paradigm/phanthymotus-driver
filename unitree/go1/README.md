@@ -19,6 +19,16 @@
 3. 检查 `accepted`、`rejected`、`reason` 和 `preview`。六轴顺序为 `vx, vy, vz, wx, wy, wz`，前后和横向用 m/s，偏航用 rad/s，其余三轴须为零。单帧按预览策略限步，零值立即归零。暂停、断流到期或停止后查询应见零预览。停止只关闭订阅，不能刹车、撤销其他卡的动作或解除保护。
 4. 对照 `info.feedback`。前后 `vx_m_s`、横向 `vy_m_s` 来自 `HighState.velocity[0:2]`，偏航 `wz_rad_s` 来自 `HighState.yawSpeed`。同一包还记录 `mode` 与 `gait_type`。读共享缓存不等待 SDK 请求队列。预览值不写入反馈。收包正常也不能证明机器人按指令运动。
 
+SDK 诊断的 `preview_write_drops` 统计当前进程中缓存正被读取而跳过写入的次数。
+这时保留原有样本和接收时间，不把旧数据当作新反馈。它与 Navi 接收端丢帧计数 `dropped` 分开。
+
+接收判据见 [UDPState 定义](unitree_legged_sdk/include/unitree_legged_sdk/comm.h)
+和 [Python 绑定](unitree_legged_sdk/python_wrapper/python_interface.cpp)。
+随包 amd64 SDK 的隔离回环中，无包时 `Recv()=-1`，三次校验失败时均为 `-3`，
+`RecvCRCError` 依次为 1、2、3，`RecvCount` 全程为 0。
+这些结果只覆盖无包和错误包。未用设备验证有效高层包及其断流后的计数，也未验证
+ARM64 库对此的行为。时间按本地接收计算，不据此推断设备采样时刻或停稳。
+
 | `feedback.status` | 如何判断 |
 |---|---|
 | `received` | 三轴齐全，`receive_age_ms` 为自容器收到高层包起的单调时钟耗时。 |

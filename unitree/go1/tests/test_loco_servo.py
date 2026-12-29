@@ -147,6 +147,18 @@ def test_loop_receives_only_new_high_state(modules, client, result, count, flag,
     assert client.velocity_feedback()["vx_m_s"] == (.12 if valid else None)
 
 
+def test_busy_preview_cache_never_blocks_or_renews_the_previous_sample(client):
+    client._parse_state({"velocity": [.1, 0., 0.]}, time.monotonic())
+    assert client.diagnostics()["preview_write_drops"] == 0
+    with client._velocity_cache._lock:
+        client._parse_state({"velocity": [.2, 0., 0.]}, time.monotonic())
+    assert client.diagnostics()["preview_write_drops"] == 1
+    assert client.velocity_feedback()["vx_m_s"] == .1
+    client._parse_state({"velocity": [.3, 0., 0.]}, time.monotonic())
+    assert client.velocity_feedback()["vx_m_s"] == .3
+    assert client.diagnostics()["preview_write_drops"] == 1
+
+
 def test_incomplete_stale_and_invalid_feedback(modules, client):
     client._parse_state({"mode": 1, "gaitType": 1}, time.monotonic())
     snap = client.snapshot()
