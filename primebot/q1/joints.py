@@ -187,10 +187,12 @@ class JointsCard:
         data = attach_orientation(self.sample[1], now) if self.sample and state == "live" else {
             "joints": [], "imu_quat": None, "imu_state": "waiting"}
         error = self.error or source_error
+        stamp = data.get("stamp")
         return {**data, "state": state, "stale": state != "live",
                 "age_s": round(age, 3) if age is not None else None,
                 "source_age_s": round(max(0, source_age), 3) if source_age is not None else None,
                 "timestamp_ms": time.time_ns() // 1_000_000,
+                "stamp_ms": stamp["sec"] * 1000 + stamp["nanosec"] // 1_000_000 if stamp else None,
                 "source": JOINT_TOPIC, "position_unit": "rad",
                 "expected_count": len(self.expected), "error": error}
 

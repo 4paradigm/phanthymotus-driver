@@ -9,6 +9,7 @@ from expression import ExpressionCard
 from imu import ImuCard
 from joints import JointsCard
 from joint_command import JointCommandCard
+from joint_servo import JointServoCard
 from led import LedCard
 from mic import MicCard
 from speaker import SpeakerCard
@@ -37,6 +38,7 @@ def build_plugins(config, namespace, ros):
                        imu_output=imu.samples, locomotion=True),
     )
     joints = JointsCard(namespace, ros, config["ros"]["robot_domain_id"], publish_angles=True)
+    read_joints = make_joints_reader(joints)
     teleop_cfg = config.get("teleop_control", {})
     teleop_client = Q1TeleopLinkClient(
         link,
@@ -60,11 +62,13 @@ def build_plugins(config, namespace, ros):
         WaistCard(link),
         joints,
         JointCommandCard(link),
+        JointServoCard(namespace, ros, Q1TeleopLinkClient(link, owner="joint_servo"),
+                       read_joints, joints.model_path),
         Q1TeleopControlCard(
             {**teleop_cfg, "core_domain_id": config["ros"].get("core_domain_id", 42)},
             ros,
             teleop_client,
-            make_joints_reader(joints),
+            read_joints,
             make_motion_reader(state),
             urdf_path=joints.model_path,
         ),

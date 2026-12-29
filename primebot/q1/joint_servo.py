@@ -1,0 +1,391 @@
+"""ActuCore joint-position stream for the Q1's two four-axis arms."""
+import json
+from contextlib import contextmanager
+from functools import partial
+from pathlib import Path
+from threading import Event, Lock, RLock, Thread
+import time
+
+from common.control.sink import ControlSink, Verdict
+from common.teleop_contract import unique_json_pairs
+from common.vendor_runtime import action_schema, tool
+from teleop_kinematics import (
+    BASE_LINK, DUAL_ARM_INDICES, DUAL_ARM_JOINTS, Q1ArmKinematics, UPPER_BODY_JOINTS, WAIST_INDICES,
+)
+from teleop_robot import UpperBodyTeleopBackend
+from waist import RATE_HZ as VENDOR_RATE_HZ
+
+RATE_HZ = 30
+MAX_SPEED = 0.25
+WATCHDOG_MS = 300
+MAX_OBS_AGE_MS = 300
+TRACKING_LIMIT_RAD = 0.12
+WAIT_FOR_TRAJECTORY_S = 8
+OWNER = "joint_servo"
+
+
+class JointServoVendorBackend(UpperBodyTeleopBackend):
+    """Use the joint_command firmware format under the existing teleop reservation."""
+
+    def __init__(self, motion, wait_for_state):
+        super().__init__(motion, wait_for_state)
+        self._stream = {"sequence": 0, "pose": None}
+
+    def command(self, payload):
+        if payload.get("owner") != OWNER:
+            return super().command(payload)
+        with self._lock:
+            try:
+                if not self._authority:
+                    raise RuntimeError("上肢控制权已释放")
+                self._check_standing(require_custom_upper=True)
+                positions = (*payload["waist_position"], *payload["arm_position"])
+                pose = dict(zip(UPPER_BODY_JOINTS, positions, strict=True))
+                if not self._pub.get_subscription_count():
+                    raise RuntimeError("厂家关节指令话题没有订阅者")
+                now = time.monotonic()
+                if now >= min(self._lease_deadline, payload["deadline_monotonic"]):
+                    raise RuntimeError("上肢控制租约或 IK 帧已过期")
+                self._stream["pose"] = pose
+                self._motion.publish_upper(self._pub, self._stream)
+                self._lease_deadline = now + self._lease_seconds
+                return {"ok": True}
+            except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+                return {"ok": False, "error": str(exc)}
+
+
+def _servo_session(transport, send, motion, light, *, acquire_cancel):
+    from teleop_vendor_link import TeleopLinkSession
+
+    def wait_for_state(delay):
+        transport.rclpy.spin_once(transport.node, timeout_sec=delay)
+
+    backend = JointServoVendorBackend(motion, wait_for_state) if motion is not None else None
+    return TeleopLinkSession(transport, send, motion, light, backend, acquire_cancel=acquire_cancel)
+
+
+def _install_vendor_backend(client):
+    from teleop_control import Q1TeleopLinkClient
+    from teleop_vendor_link import run_teleop_link
+    from vendor_link import run_link
+
+    if isinstance(client, Q1TeleopLinkClient):
+        # Plugins are constructed before the shared vendor process starts.
+        # Keep its domain, queues and cancellation event while selecting this session.
+        link = client._link
+        target = link.target
+        if isinstance(target, partial) and target.func is run_teleop_link:
+            options = dict(target.keywords)
+            acquire_cancel = options.pop("acquire_cancel")
+            link.target = partial(run_link, *target.args, **options, session_factory=partial(
+                _servo_session, acquire_cancel=acquire_cancel))
+        else:
+            raise RuntimeError("不支持的 Q1 joint_servo 厂家连接")
+
+
+def joint_descriptor(model_topic, limits):
+    bounds = [limits[name] for name in DUAL_ARM_JOINTS]
+    return {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": len(bounds),
+        "joint_names": list(DUAL_ARM_JOINTS),
+        "units": {"angle": "rad", "time": "s"},
+        "frame": BASE_LINK,
+        "urdf_topic": model_topic,
+        "groups": [
+            {"name": "arm_l", "resource": "arm_l", "offset": 0, "count": 4, "unit": "rad"},
+            {"name": "arm_r", "resource": "arm_r", "offset": 4, "count": 4, "unit": "rad"},
+        ],
+        "limits": {
+            "lower": [lo for lo, _ in bounds],
+            "upper": [hi for _, hi in bounds],
+            "max_velocity": [MAX_SPEED] * len(bounds),
+        },
+        "rate": {"expected_hz": RATE_HZ, "max_hz": 50, "watchdog_ms": WATCHDOG_MS,
+                 "max_obs_age_ms": MAX_OBS_AGE_MS, "max_command_ttl_ms": WATCHDOG_MS},
+        "force_torque": None,
+    }
+
+
+class JointServoCard:
+    PREFIX = "joint_servo"
+    INPUT = [{"format": "control/joint", "desc": "ActuCore 双臂关节位置流（8 轴，弧度）"}]
+
+    def __init__(self, namespace, ros, link, read_joints, urdf_path):
+        self._ros = ros
+        self._link = link
+        _install_vendor_backend(link)
+        self._read_joints = read_joints
+        self._model_path = Path(urdf_path)
+        self._model_topic = f"/{namespace}/robot_description"
+        self._model = Q1ArmKinematics(self._model_path)
+        self._limits = self._model.upper_body_limits
+        self._descriptor = joint_descriptor(self._model_topic, self._limits)
+        self._lifecycle = RLock()
+        self._lock = RLock()
+        self._worker = None
+        self._cancel = Event()
+        self._node = None
+        self._subscription = None
+        self._topic = ""
+        self._packet = None
+        self._enabled = False
+        self._authority = False
+        self._applied = 0
+        self._received = 0
+        self._accepted = 0
+        self._last_seq = None
+        self._last_measured = None
+        self._last_target = None
+        self._last_error = None
+
+    def get_tool(self):
+        schema = action_schema({
+            "start": (["input_topic"], "订阅连接的 IK 输出，保持执行停用"),
+            "enable": (["confirm"], "现场确认后启用双臂执行"),
+            "pause": ([], "停止执行并释放上肢控制权"),
+            "stop": ([], "释放控制权并停止订阅"),
+            "info": ([], "查看控制接口和执行状态"),
+        }, {"input_topic": {"type": "string"}, "confirm": {"type": "boolean"}})
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "pause"},
+                             "on_interrupt_all": {"action": "pause"}}
+        schema["x-is-dangerous"] = True
+        schema["x-resource"] = ["base", "waist", "arm_l", "arm_r"]
+        # Physical enable is an explicit operator action on the card.
+        schema["x-action-params"].pop("enable")
+        return tool(self.PREFIX, "actuator", "Q1 双臂关节伺服，支持 ActuCore IK。订阅后需单独启用执行。",
+                    schema, topic_in=self.INPUT)
+
+    def start(self):
+        """Publish the installed model, without subscribing to motion."""
+        from rclpy.node import Node
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from std_msgs.msg import String
+
+        node = Node("primebot_q1_joint_servo", context=self._ros.ctx_core)
+        try:
+            if self._model.from_urdf:
+                publisher = node.create_publisher(String, self._model_topic, QoSProfile(
+                    depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                    durability=DurabilityPolicy.TRANSIENT_LOCAL))
+                publisher.publish(String(data=self._model_path.read_text(encoding="utf-8")))
+            self._ros.executor_core.add_node(node)
+        except Exception:
+            node.destroy_node()
+            raise
+        self._node = node
+
+    def stop(self):
+        with self._lifecycle:
+            self._stop_subscription()
+            if self._node is not None:
+                self._ros.executor_core.remove_node(self._node)
+                self._node.destroy_node()
+                self._node = None
+
+    def dispatch(self, action, args):
+        with self._lifecycle:
+            if action in (self.PREFIX, "info", "status"):
+                return self._info()
+            if action == "start":
+                return self._subscribe(args)
+            if action == "enable":
+                return self._enable(args)
+            if action == "pause":
+                self._pause()
+                return self._info()
+            if action == "stop":
+                return self._stop_subscription()
+        return None
+
+    def _info(self):
+        with self._lock:
+            return {
+                "state": "running" if self._topic else "idle",
+                "control_enabled": self._enabled,
+                "has_authority": self._authority,
+                "input": self._topic,
+                "input_topics": [self._topic] if self._topic else [],
+                "control_interface": self._descriptor,
+                "applied": self._applied,
+                "ik_frames_received": self._received,
+                "ik_frames_accepted": self._accepted,
+                "last_ik_seq": self._last_seq,
+                "last_measured_rad": self._last_measured,
+                "last_target_rad": self._last_target,
+                "last_error": self._last_error,
+            }
+
+    def _subscribe(self, args):
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
+        from std_msgs.msg import String
+
+        topic = args.get("input_topic") or (args.get("input_topics") or [""])[0]
+        if not isinstance(topic, str) or not topic.startswith("/") or self._node is None:
+            return {"state": "error", "message": "需要已连接的绝对 control/joint 话题"}
+        if self._subscription is not None:
+            if topic == self._topic:
+                return self._info()
+            return {"state": "error", "message": "更改输入话题前请停止本卡"}
+        try:
+            self._subscription = self._node.create_subscription(
+                String, topic, self._receive, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        except Exception as exc:
+            return {"state": "error", "message": str(exc)}
+        with self._lock:
+            self._topic = topic
+        return self._info()
+
+    def _stop_subscription(self):
+        self._pause()
+        if self._subscription is not None:
+            self._node.destroy_subscription(self._subscription)
+            self._subscription = None
+        with self._lock:
+            self._topic = ""
+        return self._info()
+
+    def _enable(self, args):
+        if args.get("confirm") is not True:
+            return {"state": "error", "message": "请在现场确认机器人站稳且两臂周围无障碍后传入 confirm=true"}
+        if not self._topic or not self._model.from_urdf:
+            return {"state": "error", "message": "启用前需要已连接的指令话题和本机 Q1 URDF"}
+        if self._worker is not None and self._worker.is_alive():
+            return {"state": "error", "message": "执行已经启用或正在释放控制权"}
+        with self._lock:
+            self._packet = None
+            self._enabled = True
+            self._last_error = None
+            self._cancel = Event()
+        self._worker = Thread(target=self._run, args=(self._cancel,), name="q1-joint-servo", daemon=True)
+        self._worker.start()
+        return self._info()
+
+    def _pause(self):
+        with self._lock:
+            self._cancel.set()
+            self._enabled = False
+            self._packet = None
+        if self._worker is not None:
+            self._worker.join(timeout=17)
+            if self._worker.is_alive():
+                with self._lock:
+                    self._last_error = "上肢控制权正在释放"
+
+    def _receive(self, msg):
+        if len(msg.data) > 8192:
+            return
+        with self._lock:
+            self._received += 1
+            if self._enabled:
+                self._packet = msg.data
+
+    def _positions(self):
+        positions, error, _ = self._read_joints()
+        if positions is None or error is not None:
+            raise RuntimeError(error or "Q1 关节反馈不可用")
+        upper = tuple(positions[i] for i in WAIST_INDICES + DUAL_ARM_INDICES)
+        for name, value in zip(UPPER_BODY_JOINTS, upper):
+            lower, upper_bound = self._limits[name]
+            if not lower <= value <= upper_bound:
+                raise RuntimeError(f"实测关节超限：{name}")
+        return upper[:2], upper[2:]
+
+    def _run(self, cancel):
+        acquired = False
+        try:
+            self._positions()
+            acquired = True  # A timed-out acquire may still need owner-scoped cleanup.
+            reply = self._link.acquire(cancel)
+            if not reply.get("ok"):
+                raise RuntimeError(reply.get("error") or "上肢接管失败")
+            with self._lock:
+                self._authority = True
+            self._stream(cancel)
+        except Exception as exc:
+            if not cancel.is_set():
+                with self._lock:
+                    self._last_error = str(exc)
+        finally:
+            try:
+                if acquired:
+                    reply = self._link.release()
+                    if not reply.get("ok"):
+                        with self._lock:
+                            self._last_error = reply.get("error") or "上肢释放失败"
+            finally:
+                with self._lock:
+                    self._authority = False
+                    self._enabled = False
+                    self._packet = None
+
+    def _stream(self, cancel):
+        waist, last = self._positions()
+        desired = last
+
+        def accept(values, _gripper):
+            nonlocal desired
+            desired = values
+
+        sink = ControlSink(self._descriptor, accept, require_observation=True,
+                           future_tolerance_ms=50, require_live_lease=True,
+                           min_stamp_ms=time.time_ns() // 1_000_000)
+        waits_until = time.monotonic() + WAIT_FOR_TRAJECTORY_S
+        vendor_period = 1 / VENDOR_RATE_HZ
+        previous_send = time.monotonic() - vendor_period
+        expires = None
+        while not cancel.is_set():
+            tick = time.monotonic()
+            with self._lock:
+                raw, self._packet = self._packet, None
+            if raw is not None:
+                try:
+                    packet = json.loads(raw, object_pairs_hook=unique_json_pairs)
+                    if isinstance(packet, dict) and packet.get("source") == "actucore:ik":
+                        outcome = sink.submit(packet)
+                        if outcome.verdict in (Verdict.APPLIED, Verdict.CLAMPED):
+                            expires = outcome.expires_at_ms / 1000.0
+                            with self._lock:
+                                self._accepted += 1
+                                self._last_seq = packet["seq"]
+                                self._last_error = None
+                        else:
+                            with self._lock:
+                                self._last_error = outcome.reason
+                except (ValueError, TypeError, OverflowError) as exc:
+                    with self._lock:
+                        self._last_error = str(exc)
+            if tick >= (expires if expires is not None else waits_until):
+                return
+            measured_waist, measured = self._positions()
+            if (any(abs(a - b) > TRACKING_LIMIT_RAD for a, b in zip(desired, measured))
+                    or any(abs(a - b) > TRACKING_LIMIT_RAD for a, b in zip(last, measured))
+                    or any(abs(a - b) > TRACKING_LIMIT_RAD for a, b in zip(waist, measured_waist))):
+                raise RuntimeError("Q1 未跟随关节目标，已释放控制权")
+            dt = min(0.05, max(0.001, tick - previous_send))
+            step = MAX_SPEED * dt
+            target = tuple(a + max(-step, min(step, b - a)) for a, b in zip(last, desired))
+            deadline = expires if expires is not None else waits_until
+            reply = self._send(cancel, deadline, waist, target)
+            if not reply.get("ok"):
+                raise RuntimeError(reply.get("error") or "Q1 关节指令未发送")
+            last, previous_send = target, tick
+            if expires is not None:
+                with self._lock:
+                    self._applied += 1
+                    self._last_target = list(target)
+                    self._last_measured = list(measured)
+            cancel.wait(max(0.0, vendor_period - (time.monotonic() - tick)))
+
+    def _send(self, cancel, deadline, waist, target):
+        @contextmanager
+        def guard():
+            with self._lock:
+                yield ({"ok": False, "error": "执行已停止或指令已过期"}
+                       if cancel.is_set() or time.monotonic() >= deadline else None)
+
+        return self._link.send_command({
+            "waist_position": waist, "arm_position": target,
+            "deadline_monotonic": deadline,
+        }, guard)
