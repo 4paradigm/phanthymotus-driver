@@ -72,6 +72,62 @@ class AdapterTests(unittest.TestCase):
         self.assertFalse(result['available'])
         self.assertFalse(result['any_source_available'])
 
+    def test_arm_feedback_and_system_e_stop_complete_the_arm_coverage(self):
+        from unittest.mock import Mock
+        from native_backend import NativeBackend
+        normal = {'left_arm': {'available': True, 'estop': False, 'fault': False},
+                  'right_arm': {'available': True, 'estop': False, 'fault': False}}
+
+        def run(system_active=False, arms=None, failure=False):
+            rpc = Mock()
+
+            def call(board, service, method, args=None):
+                if method == 'GetStatus':
+                    return {'value': {'is_active': system_active, 'trigger_sources': []}}
+                if method == 'ObserveStatus':
+                    return {'current': {'estop': False, 'fault': False}}
+                if method == 'GetJointIds':
+                    return {'ok': {'value': ['joint-torso-lift']}}
+                return {'current': {'statuses': [
+                    {'joint_id': 'joint-torso-lift', 'estop': False, 'fault': False}]}}
+
+            rpc.call.side_effect = call
+            factory = Mock()
+            if failure:
+                factory.arm_safety.side_effect = RuntimeError('arm_feedback_unavailable')
+            else:
+                factory.arm_safety.return_value = normal if arms is None else arms
+            return NativeBackend(Mock(), rpc, factory).call('estop.latest', {})
+
+        idle = run()
+        self.assertTrue(idle['coverage_complete'])
+        self.assertTrue(idle['available'])
+        self.assertIs(idle['estop'], False)
+        self.assertIs(idle['fault'], False)
+        self.assertEqual([], idle['unknown_sources'])
+        self.assertEqual({'available': True, 'estop': False, 'fault': False},
+                         idle['sources']['left_arm'])
+
+        stopped = run(system_active=True)
+        self.assertIs(stopped['estop'], True)
+        self.assertIs(stopped['sources']['left_arm']['estop'], True)
+        self.assertIs(stopped['sources']['right_arm']['estop'], True)
+
+        local_estop = run(arms={'left_arm': {'available': True, 'estop': True, 'fault': False},
+                               'right_arm': {'available': True, 'estop': False, 'fault': False}})
+        self.assertIs(local_estop['estop'], True)
+        self.assertIs(local_estop['sources']['left_arm']['estop'], True)
+
+        faulty = run(arms={'left_arm': {'available': True, 'estop': False, 'fault': True},
+                          'right_arm': {'available': True, 'estop': False, 'fault': False}})
+        self.assertIs(faulty['fault'], True)
+
+        missing = run(failure=True)
+        self.assertFalse(missing['coverage_complete'])
+        self.assertIsNone(missing['estop'])
+        self.assertIn('left_arm', missing['unknown_sources'])
+        self.assertIn('right_arm', missing['unknown_sources'])
+
     def test_changing_odom_without_timestamp_is_not_suppressed(self):
         worker = MappingWorker({"chassis.odometry": {
             "twist": {"twist": {"linear": {"x": .1}}}}})

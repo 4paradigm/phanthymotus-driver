@@ -28,8 +28,9 @@ plugins:
   teach:
     # Off: the lead-through tasks it runs have not been tried on the robot, and
     # neither has the hand-guiding session that runs on the motion board.
-    # Even when enabled it refuses to record or play on this hardware: the
-    # driver has no verified e-stop/fault source for the arms (see estop).
+    # The safety gate reads the robot-level EStopControl, chassis/lift status
+    # and the arm actuator feedback (see arm_safety). It still refuses when
+    # any source is missing or reports an e-stop/fault.
     # To enable, also add { name: teach, type: actuator } to driver.yaml cards,
     # right after arm_gesture.
     enabled: false

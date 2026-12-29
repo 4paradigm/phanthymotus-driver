@@ -63,6 +63,36 @@ class MotorTests(unittest.TestCase):
             self.assertEqual('subscribe',json.loads(ws.send.call_args.args[0])['op'])
         shared.close.assert_not_called()
 
+    def test_arm_safety_splits_the_feedback_and_keeps_emergency_and_faults(self):
+        sensors = FactorySensors()
+        sample = arm_motor_sample(self.frame())
+        sample['previous_nonzero_error_ids'] = []
+        sensors.arm_diagnostics = Mock(return_value=sample)
+        clean = sensors.arm_safety()
+        self.assertEqual({'left_arm': {'available': True, 'estop': False, 'fault': False},
+                          'right_arm': {'available': True, 'estop': False, 'fault': False}}, clean)
+
+        def changed(name, **fields):
+            value = arm_motor_sample(self.frame())
+            value['previous_nonzero_error_ids'] = []
+            next(m for m in value['motors'] if m['name'] == name).update(fields)
+            sensors.arm_diagnostics.return_value = value
+            return sensors.arm_safety()
+
+        stopped = changed('L_shoulder_pitch_motor', control_mode=4)
+        self.assertTrue(stopped['left_arm']['estop'])
+        self.assertFalse(stopped['right_arm']['estop'])
+        faulted = changed('R_wrist_pitch_motor', error_code=7)
+        self.assertTrue(faulted['right_arm']['fault'])
+        warned = changed('L_elbow_roll_motor', status=1)
+        self.assertTrue(warned['left_arm']['fault'])
+        errored = changed('R_elbow_yaw_motor', control_mode=6)
+        self.assertTrue(errored['right_arm']['fault'])
+        value = arm_motor_sample(self.frame())
+        value['previous_nonzero_error_ids'] = [1]
+        sensors.arm_diagnostics.return_value = value
+        self.assertTrue(sensors.arm_safety()['left_arm']['fault'])
+
 
 class JointOwnerTests(unittest.TestCase):
     def test_the_shared_stream_closes_only_after_its_last_owner_leaves(self):
@@ -680,7 +710,7 @@ class TeachCardTests(unittest.TestCase):
             model.check_path(arms(inside), arms(inside - .5), .38)
         model.check_path(arms(inside), arms(elbow + 10), .38)  # the way out stays open
 
-    def test_real_backend_without_an_arm_safety_source_refuses_lead_through(self):
+    def test_real_backend_without_arm_feedback_refuses_lead_through(self):
         rpc = Mock()
         rpc.call.side_effect = lambda board, service, method, args=None: {
             'GetStatus': {'value': {'is_active': False, 'trigger_sources': []}},
@@ -692,6 +722,29 @@ class TeachCardTests(unittest.TestCase):
         self.worker.call = lambda method, **kw: backend.call(method, kw) if method == 'estop.latest' else real(method, **kw)
         self.assertEqual('estop_or_fault_active_or_unknown', self.start_recording()['result']['error'])
         self.assertEqual([], self.worker.tasks_asked_for())
+
+    def test_real_backend_with_arm_feedback_allows_lead_through(self):
+        rpc = Mock()
+        rpc.call.side_effect = lambda board, service, method, args=None: {
+            'GetStatus': {'value': {'is_active': False, 'trigger_sources': []}},
+            'ObserveStatus': {'current': {'estop': False, 'fault': False}},
+            'GetJointIds': {'ok': {'value': ['joint-torso-lift']}},
+            'ObserveStatuses': {'current': {'statuses': [
+                {'joint_id': 'joint-torso-lift', 'estop': False, 'fault': False}]}}}[method]
+        factory = Mock()
+        factory.arm_safety.return_value = {
+            'left_arm': {'available': True, 'estop': False, 'fault': False},
+            'right_arm': {'available': True, 'estop': False, 'fault': False}}
+        backend, real = NativeBackend(Mock(), rpc, factory), self.worker.call
+        self.worker.call = lambda method, **kw: backend.call(method, kw) if method == 'estop.latest' else real(method, **kw)
+        try:
+            ended = self.start_recording('safety')
+            self.assertEqual('completed', ended['status'], ended)
+            self.assertEqual(['lead_through_start_left_arm'], self.worker.tasks_asked_for())
+            self.assertEqual({'left': 'lead_through'}, self.card.dispatch('info', {})['held'])
+        finally:
+            self.worker.call = real
+            self.card.dispatch('stop_trajectory', {})
 
     def test_exit_that_takes_too_long_is_not_stopped(self):
         self.start_recording()

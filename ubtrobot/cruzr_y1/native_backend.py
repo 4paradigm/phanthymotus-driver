@@ -239,11 +239,29 @@ class NativeBackend:
         except Exception:
             sources['joints'] = {'available':False,'estop':None,'fault':None,
                                  'reason':'feedback_unavailable_or_stale'}
-        # The installed native API exposes lift only. ROS joint positions do
-        # not establish arm emergency-stop status; never infer safety from them.
-        for side in ('left_arm','right_arm'):
-            sources[side] = {'available':False,'estop':None,'fault':None,
-                             'reason':'no_verified_arm_safety_source'}
+        # The installed native JointControl API exposes lift only. The robot's
+        # EStopControl is the emergency-stop authority for the whole machine,
+        # including the arms; the actuator feedback adds the arms' own
+        # emergency mode and fault fields. ROS joint positions are not used.
+        system_available = sources.get('system', {}).get('available') is True
+        system_estop = sources.get('system', {}).get('estop') if system_available else None
+        try:
+            arms = self.factory.arm_safety()
+            if not isinstance(arms, dict):
+                raise ValueError('arm_safety_not_a_mapping')
+            for side in ('left_arm', 'right_arm'):
+                arm = arms.get(side)
+                if (not isinstance(arm, dict) or arm.get('available') is not True
+                        or type(arm.get('estop')) is not bool or type(arm.get('fault')) is not bool):
+                    raise ValueError('arm_safety_invalid')
+                # The system switch covers both arms; a per-arm emergency mode
+                # can only add a block, never clear the system source.
+                estop = True if arm['estop'] else (system_estop if system_available else None)
+                sources[side] = {'available': True, 'estop': estop, 'fault': arm['fault']}
+        except Exception:
+            for side in ('left_arm', 'right_arm'):
+                sources[side] = {'available':False,'estop':None,'fault':None,
+                                 'reason':'arm_feedback_unavailable_or_invalid'}
         return {**self._combine_safety(sources),
                 'trigger_sources':system.get('trigger_sources',[]) if system else [],
                 'timestamp_basis':'host_read_completion; sources_not_synchronized'}

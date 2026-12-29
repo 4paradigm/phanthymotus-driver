@@ -153,7 +153,7 @@ ARM_STATE_TOPIC = '/mc/avatar_hw/actuator_state'
 
 
 def arm_motor_sample(message):
-    """Raw Avatar-01 diagnostics only. No verified mapping to safety or traction."""
+    """Raw Avatar-01 diagnostics. The safety gate applies ``arm_safety`` conservatively."""
     from arm_model import ALL_ARM_JOINTS
     timing = source_timing(message)
     if timing['source_stamp_ns'] is None:
@@ -229,6 +229,36 @@ class FactorySensors:
                 ws.close(timeout=.2)
         finally:
             self.motor_query.release()
+
+    def arm_safety(self):
+        """Per-arm sources for the driver's e-stop/fault gate.
+
+        The robot-level EStopControl remains the emergency-stop authority; the
+        arm motors have no separate JointControl status entry. The actuator
+        topic adds per-arm emergency-stop mode and fault hints. Its fields have
+        no public enum, so a nonzero status or error code, a retained first-frame
+        error, or the documented ERROR control mode is treated as a fault, and
+        only the documented EMERGENCY_STOP mode is treated as an arm e-stop.
+        A clean read does not by itself prove an e-stop was released; the
+        system EStopControl source does that.
+        """
+        sample = self.arm_diagnostics()
+        motors = sample.get('motors') if isinstance(sample, dict) else None
+        if not isinstance(motors, list) or len(motors) != 14:
+            raise RuntimeError('arm_motor_coverage_invalid')
+        previous = set(sample.get('previous_nonzero_error_ids') or [])
+        result = {}
+        for side, prefix in (('left_arm', 'L_'), ('right_arm', 'R_')):
+            arm = [m for m in motors if isinstance(m, dict) and str(m.get('name', '')).startswith(prefix)]
+            if len(arm) != 7:
+                raise RuntimeError('arm_motor_coverage_invalid')
+            result[side] = {
+                'available': True,
+                'estop': any(m.get('control_mode') == 4 for m in arm),
+                'fault': any(m.get('error_code') != 0 or m.get('id') in previous
+                             or m.get('control_mode') == 6 or m.get('status') != 0 for m in arm),
+            }
+        return result
 
     def start(self, camera_id=None, stream='color', owner='default'):
         key = (camera_id, stream) if camera_id else ('joints', '')

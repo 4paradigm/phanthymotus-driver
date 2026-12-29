@@ -123,7 +123,7 @@ Y1地图本体由导航板原厂SLAM/MapRepository保存：stop_mapping调用Com
 | joints | 按真实关节名展开position/velocity/effort/position_unit的data/json；同次测量另输出sensor/skeleton，未知值null |
 | battery / estop | 原生电池SoC/charging及急停反馈，未知单位不猜测 |
 
-estop分别读取系统EStopControl、底盘Chassis及已发现关节的ObserveStatuses。任一来源急停触发时estop=true；没有触发但有未观测来源时estop=null、available=false，sources/unknown_sources明确列出覆盖范围，不把未知解释为解除。当前原生关节安全API仅发现升降，双臂安全反馈仍未知；ROS关节位置不能代替急停反馈。fault同样不把缺失值当false。该卡只读反馈，不等于整机安全认证或硬件急停通路。
+estop分别读取系统EStopControl、底盘Chassis、已发现关节的ObserveStatuses（当前只有升降）和两臂的 `arm_safety`。EStopControl 是整机（含双臂）的急停权威来源；两臂执行器反馈另报每臂的急停控制模式与电机故障。任一已观测来源急停触发时 estop=true；只有全部来源都可读且为清除时才为 false；来源缺失时不把未知解释为解除。fault 同样不把缺失值当 false；非零电机 `status`/`error_code`、首帧保留的错误和 ERROR 控制模式都按故障处理，EMERGENCY_STOP 控制模式按急停处理。ROS 关节位置不用于推断急停；执行器字段没有公开枚举，规则是保守的。该卡只读反馈，不等于整机安全认证或硬件急停通路，替换安全源后仍需真机急停/故障验证。
 | model | 镜像内真实URDF，见resource/README.md，不附大体积mesh |
 
 model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点；实时 skeleton 消息中 q 为米、手臂关节 q 为弧度。需要支持 prismatic 骨段和 URDF ZYX 旋转顺序的 Core（fix_joints_present）；不再将升降冻结为 fixed 快照或插入旋转补偿关节。升级后重新打开一次关节图加载原生模型，后续位置随实时消息更新，无需反复重载。
