@@ -5,6 +5,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 from aimdk_msgs.msg import Bms
@@ -26,8 +27,11 @@ class BatteryTest(unittest.TestCase):
         self.assertEqual(service["environment"]["FASTRTPS_DEFAULT_PROFILES_FILE"], profile)
         self.assertEqual(os.environ.get("RCUTILS_COLORIZED_OUTPUT"), "0")
 
+    @patch.dict(os.environ, ROS_LOCALHOST_ONLY="1", Q1_ROBOT_IP="")
     def test_robot_to_canvas(self):
-        ros = DualDomainROS2(87, 88)
+        # Keep the simulated BMS and its canvas subscriber off other suites' domains.
+        robot_domain = 85
+        ros = DualDomainROS2(robot_domain, 86)
         vendor = Node("test_q1", context=ros.ctx_robot)
         canvas = Node("test_canvas", context=ros.ctx_core)
         ros.executor_robot.add_node(vendor)
@@ -37,7 +41,7 @@ class BatteryTest(unittest.TestCase):
         frames = []
         canvas.create_subscription(String, "/test_q1/battery",
                                    lambda msg: frames.append(json.loads(msg.data)), 5)
-        link = VendorLink(87)
+        link = VendorLink(robot_domain)
         card = BatteryCard("test_q1", ros, link)
         ros.start_spin()
         bundle = DriverBundle([card])
