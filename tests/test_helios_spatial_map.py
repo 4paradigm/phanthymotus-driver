@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 from queue import Queue
+import sqlite3
 import ssl
 import struct
 import subprocess
@@ -257,6 +258,39 @@ def test_shutdown_allows_cancel_rpc_and_latches_unconfirmed_motion(vmr_sensor):
     assert vmr_sensor._navigation_uncertain
 
 
+@pytest.mark.parametrize("restart_from_receiver", [False, True])
+def test_worker_can_drain_before_cancel_on_shutdown(vmr_sensor, restart_from_receiver):
+    # Exceed the kernel pipe capacity before the worker can observe stdin EOF.
+    sensor = vmr_sensor
+    reader, writer = os.pipe()
+    stop_reader, sensor._stop_writer = os.pipe()
+    os.close(stop_reader)
+    program = """
+import os, sys
+with os.fdopen(int(sys.argv[1]), "w") as out:
+    print('{"state":"partial","localization_epoch":1}', file=out, flush=True)
+    for _ in range(64):
+        print('{"scan":"' + 'A' * 65536 + '"}', file=out)
+sys.stdin.read()
+print("cancel and close", flush=True)
+"""
+    with sensor._lock:
+        proc = sensor._process = subprocess.Popen(
+            [sys.executable, "-c", program, str(writer)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            pass_fds=(writer,), text=True)
+        os.close(writer)
+        receive = threading.Thread(target=sensor._receive, args=(proc, reader), daemon=True)
+        receive.start()
+        if not restart_from_receiver:
+            sensor._end_process()
+    receive.join(timeout=12)
+    assert not receive.is_alive()
+    assert proc.returncode == 0
+    assert proc.stdout.read().strip() == "cancel and close"
+    proc.stdout.close()
+    assert sensor._data["state"] != "partial"
+
+
 @pytest.mark.parametrize("missing", ["map_manager", "point_cloud"])
 def test_incomplete_spatial_sdk_reports_the_missing_module(vmr_sensor, missing):
     sensor = vmr_sensor
@@ -316,6 +350,20 @@ def test_worker_timeout_is_a_card_error(vmr_sensor, monkeypatch):
     monkeypatch.setattr("rokae.helios.spatial_map.Future", lambda: future)
     assert "VMR command timed out" in sensor.dispatch("list_maps", {})["error"]
     assert not sensor._pending
+
+
+def test_relocalization_timeout_reaps_worker_before_releasing_base(vmr_sensor, monkeypatch):
+    reader, vmr_sensor._stop_writer = os.pipe()
+    os.close(reader)
+    proc = vmr_sensor._process = Mock()
+    proc.poll.return_value = None
+    future = Mock()
+    future.result.side_effect = FutureTimeout()
+    monkeypatch.setattr("rokae.helios.spatial_map.Future", lambda: future)
+    with pytest.raises(RuntimeError, match="timed out"):
+        vmr_sensor.command("relocalize")
+    proc.wait.assert_called_once()
+    assert vmr_sensor._process is None and not vmr_sensor.base_blocker()
 
 
 def test_cloud_snapshot_excludes_writes_until_packing_finishes(vmr_sensor):
@@ -498,6 +546,44 @@ def test_helios_mapping_workflow(vmr_sensor, monkeypatch):
     assert sensor._process is None
 
 
+@pytest.mark.parametrize("action", ["tag_place", "list_tags"])
+def test_preview_tick_skips_busy_tag_connection(vmr_sensor, action):
+    sensor = vmr_sensor
+    bundle = DriverBundle([sensor])
+    bundle.dispatch(sensor.PREFIX, {"action": "start"})
+    wait_for(lambda: sensor.payload()["state"] == "online")
+    sensor._map_publisher = Mock()
+    sensor._cloud_message = SimpleNamespace
+    sensor.cloud.read = Mock(return_value=XYZ.pack(1, 2, 3))
+    busy, release = threading.Event(), threading.Event()
+    statement = "COMMIT" if action == "tag_place" else "SELECT name, description, x, y, yaw FROM tags"
+
+    def trace(sql):
+        if sql.startswith(statement):
+            busy.set()
+            release.wait(5)
+
+    sensor.control.db.set_trace_callback(trace)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        request = pool.submit(bundle.dispatch, "controlled_spatial", {"action": action, "name": "desk"})
+        try:
+            assert busy.wait(3)
+            pool.submit(sensor._tick).result(timeout=2)
+            sensor._map_publisher.publish.assert_not_called()
+        finally:
+            release.set()
+        assert "error" not in request.result(timeout=3)
+    sensor.control.db.set_trace_callback(None)
+    sensor._tick()
+    sensor._map_publisher.publish.assert_called_once()
+    assert [t["name"] for t in sensor._last_preview[3]] == (["desk"] if action == "tag_place" else [])
+
+
+def test_sqlite_failure_returns_a_card_error(vmr_sensor, monkeypatch):
+    monkeypatch.setattr(vmr_sensor.control, "open", Mock(side_effect=sqlite3.OperationalError("db unavailable")))
+    assert vmr_sensor.dispatch("start", {}) == {"error": "db unavailable"}
+
+
 def test_info_does_not_query_the_tag_transaction(vmr_sensor):
     sensor = vmr_sensor
     bundle = DriverBundle([sensor])
@@ -572,7 +658,7 @@ def test_inspect_returns_card_error_for_damaged_map_archive(vmr_sensor, monkeypa
 
 
 @pytest.mark.parametrize("caller", ["controlled_spatial", "controlled_spatial_map"])
-def test_workbench_info_during_relocalization(vmr_sensor, mcp_http, caller):
+def test_workbench_info_during_relocalization(vmr_sensor, mcp_http, caller, base_cards):
     sensor = vmr_sensor
     marker = sensor._sdk / "relocating"
     release = sensor._sdk / "release"
@@ -596,6 +682,8 @@ def relocate(seed):
         try:
             wait_for(marker.exists)
             assert pool.submit(info).result(timeout=2)["busy"] is True
+            for card, move in base_cards:
+                assert "relocaliz" in card.dispatch("move", move)["error"]
         finally:
             release.touch()
         assert task.result(timeout=3)["status"] == "localized"
@@ -1273,6 +1361,7 @@ def test_navigation_and_drive_exclude_each_other_until_stopped(vmr_sensor, mcp_h
         reply = card.dispatch("move", move)
         card.response_sent(reply["action_id"])
         assert "another card" in call("navigate_to_tag", tag_name="desk")["error"]
+        assert "another card" in call("relocalize", map_name="lab", x=0, y=0, yaw=0)["error"]
         assert call("stop_nav") == {"status": "stopped"}
         assert card.busy()
         card._proc.reply = json.dumps(UNCONFIRMED)

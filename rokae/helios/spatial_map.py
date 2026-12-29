@@ -9,6 +9,8 @@ import json
 import math
 import os
 from pathlib import Path
+from queue import Full, Queue
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -63,6 +65,8 @@ class HeliosSpatialMap(BaseMotion):
         self._navigation_uncertain = False
         self._completion = None
         self._callbacks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-acp")
+        # MCP tag operations and preview publication share this lock. Info and
+        # motion interrupts bypass it and must not read the SQLite connection.
         self._operations = threading.RLock()
         self._stop_count = 0
         self._maintenance = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-map")
@@ -153,63 +157,87 @@ class HeliosSpatialMap(BaseMotion):
         threading.Thread(target=self._receive, args=(proc, reader), daemon=True).start()
 
     def _receive(self, proc, reader):
-        with os.fdopen(reader, encoding="utf-8") as stream:
-            for line in stream:
-                if not line.endswith("\n"):
-                    break
+        # A full pipe blocks the worker's event loop, including stdin EOF and
+        # handle.cancel(). Drain independently even when this thread initiates
+        # shutdown under _lock. Discard snapshots once the worker is detached.
+        lines = Queue(maxsize=8)
+
+        def enqueue(line):
+            while True:
                 try:
-                    data = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    print(f"[helios] invalid spatial worker reply: {exc}", file=sys.stderr)
-                    continue
-                with self._lock:
+                    lines.put(line, timeout=.1)
+                    return
+                except Full:
+                    # A detached consumer can no longer make space during wait().
                     if proc is not self._process:
                         return
-                    if "navigation_finished" in data:
-                        self._finish_navigation(data["navigation_finished"])
-                        continue
-                    if "reply" in data:
-                        ident = data["reply"]
-                        if data.get("outcome_unknown"):
-                            self._navigation_uncertain = True
-                        result = data.get("result", {})
-                        if result.get("action_id") == ident:
-                            self._navigation = result["action_id"] = NavigationId(ident)
-                        pending = self._pending.pop(ident, None)
-                        if pending:
-                            _, future = pending
-                            future.set_result(data)
-                        continue
-                    scan = data.pop("scan", "")
-                    if scan and (self.control.building or self.recording):
-                        raw = base64.b64decode(scan)
-                        for offset in range(0, len(raw), XYZ.size):
-                            cell = tuple(math.floor(v * 10) for v in XYZ.unpack_from(raw, offset))
-                            self.voxels[cell] = raw[offset:offset + XYZ.size]
-                            if len(self.voxels) > MAX_POINTS:
-                                self.voxels.pop(next(iter(self.voxels)))
-                    if not data:
-                        continue
-                    epoch = data.pop("localization_epoch", None)
-                    if data.get("localization") is not None:
-                        self._sample_count += 1
-                        self._retried_localization_epoch = None
-                    elif (epoch and epoch != self._retried_localization_epoch and not self._navigation
-                          and not self._navigation_uncertain
-                          and not self._pending and self._operations.acquire(blocking=False)):
-                        try:
-                            # Rediscover the localization service without interrupting a card action.
-                            self._retried_localization_epoch = epoch
-                            self._end_process()
-                            self._data = {"state": "waiting"}
-                            return
-                        finally:
-                            self._operations.release()
-                    if data["state"] in ("online", "partial"):
-                        self._last_map_read = time.monotonic()
-                    elif data["state"] == "unavailable" and self._data["state"] != "unavailable":
-                        print(f"[helios] spatial VMR unavailable: {data['message'][:256]!r}", flush=True)
-                    self._data = data
+
+        def drain():
+            try:
+                with os.fdopen(reader, encoding="utf-8") as stream:
+                    for line in stream:
+                        if proc is self._process:
+                            enqueue(line)
+            finally:
+                enqueue(None)
+
+        threading.Thread(target=drain, name="helios-vmr-pipe", daemon=True).start()
+        for line in iter(lines.get, None):
+            if not line.endswith("\n"):
+                break
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError as exc:
+                print(f"[helios] invalid spatial worker reply: {exc}", file=sys.stderr)
+                continue
+            with self._lock:
+                if proc is not self._process:
+                    return
+                if "navigation_finished" in data:
+                    self._finish_navigation(data["navigation_finished"])
+                    continue
+                if "reply" in data:
+                    ident = data["reply"]
+                    if data.get("outcome_unknown"):
+                        self._navigation_uncertain = True
+                    result = data.get("result", {})
+                    if result.get("action_id") == ident:
+                        self._navigation = result["action_id"] = NavigationId(ident)
+                    pending = self._pending.pop(ident, None)
+                    if pending:
+                        _, future = pending
+                        future.set_result(data)
+                    continue
+                scan = data.pop("scan", "")
+                if scan and (self.control.building or self.recording):
+                    raw = base64.b64decode(scan)
+                    for offset in range(0, len(raw), XYZ.size):
+                        cell = tuple(math.floor(v * 10) for v in XYZ.unpack_from(raw, offset))
+                        self.voxels[cell] = raw[offset:offset + XYZ.size]
+                        if len(self.voxels) > MAX_POINTS:
+                            self.voxels.pop(next(iter(self.voxels)))
+                if not data:
+                    continue
+                epoch = data.pop("localization_epoch", None)
+                if data.get("localization") is not None:
+                    self._sample_count += 1
+                    self._retried_localization_epoch = None
+                elif (epoch and epoch != self._retried_localization_epoch and not self._navigation
+                      and not self._navigation_uncertain
+                      and not self._pending and self._operations.acquire(blocking=False)):
+                    try:
+                        # Rediscover the localization service without interrupting a card action.
+                        self._retried_localization_epoch = epoch
+                        self._end_process()
+                        self._data = {"state": "waiting"}
+                        return
+                    finally:
+                        self._operations.release()
+                if data["state"] in ("online", "partial"):
+                    self._last_map_read = time.monotonic()
+                elif data["state"] == "unavailable" and self._data["state"] != "unavailable":
+                    print(f"[helios] spatial VMR unavailable: {data['message'][:256]!r}", flush=True)
+                self._data = data
 
     def _finish_navigation(self, result):
         if result["action_id"] == self._navigation:
@@ -308,6 +336,8 @@ class HeliosSpatialMap(BaseMotion):
             if self._navigation_uncertain:
                 return {"state": "error", "error": "Navigation outcome unknown; verify task end and chassis stop "
                         "in VMR before using controlled_spatial.stop_nav(confirm_inactive=true)"}
+            if any(a == "relocalize" for a, _ in self._pending.values()):
+                return {"error": "another card is relocalizing; wait for localization before moving"}
             if self._navigation or any(a in ("navigate", "resume_nav", "stop_nav") for a, _ in self._pending.values()):
                 return {"error": "another card is navigating, paused or stopping the base; use stop_nav first"}
         return None
@@ -315,10 +345,11 @@ class HeliosSpatialMap(BaseMotion):
     def command(self, action, *, stop_count=None, confirm_inactive=False, **args):
         ident, future = uuid.uuid4().hex, Future()
         motion = action in ("navigate", "resume_nav")
+        uses_base = motion or action == "relocalize"
         try:
             # _receive replaces the pending reservation with the active goal under
             # _lock. Neither waiting for VMR nor interrupting it needs the base lock.
-            with (self._base_lock if motion else nullcontext()), self._lock:
+            with (self._base_lock if uses_base else nullcontext()), self._lock:
                 proc = self._process
                 if action == "stop_nav":
                     if args.get("expected_id"):
@@ -350,7 +381,7 @@ class HeliosSpatialMap(BaseMotion):
                     raise ValueError("Navigation interrupted before dispatch")
                 if proc is None or proc.poll() is not None:
                     raise ConnectionError("VMR worker unavailable")
-                if motion:
+                if uses_base:
                     blocker = self._base_taken()
                     if blocker:
                         raise ValueError(blocker["error"])
@@ -368,6 +399,11 @@ class HeliosSpatialMap(BaseMotion):
                 raise ValueError(reply["error"])
             return reply["result"]
         except FutureTimeout as exc:
+            if action == "relocalize":
+                # A delayed pose reset must not race the next move.
+                with self._lock:
+                    if ident in self._pending:
+                        self._end_process()
             if motion:
                 # A late acceptance has no MCP owner. Queue cancellation before releasing the request.
                 try:
@@ -709,5 +745,5 @@ class HeliosSpatialMap(BaseMotion):
                 if action == "start":
                     return {"state": "ready"}
                 return self.control.execute(action, args, self)
-        except (ValueError, OSError, RuntimeError) as exc:
+        except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
             return {"error": str(exc)}

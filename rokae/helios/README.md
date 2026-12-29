@@ -28,7 +28,7 @@
 
 导航默认关闭。部署时显式设置 `HELIOS_SPATIAL_NAV_ENABLED=1` 才能按坐标或标签导航、恢复导航。环境变量未设置或为空时，使用 `config.yaml` 的布尔值 `spatial_navigation_enabled`。控制卡的 `info` 返回 `navigation_enabled`。关闭导航仍可使用地图、标签和停止操作。`HELIOS_CHASSIS_MOTION_ENABLED` 只控制 `base_drive`。
 
-同一 Driver 内，`controlled_spatial`、`base_drive` 和 `loco_relative_move` 互斥。导航提交中、运行、暂停、停止中或结果未知时，另外两张卡拒绝移动。定时或相对移动执行中、停止中或停车未确认时，导航也会被拒绝。请用发起任务的卡停止运动，切换控制方式前确认底盘停稳。其他进程和原厂控制台不受此互斥保护。
+同一 Driver 内，`controlled_spatial`、`base_drive` 和 `loco_relative_move` 互斥。导航提交中、运行、暂停、停止中或结果未知时，另外两张卡拒绝移动。定时或相对移动执行中、停止中或停车未确认时，导航和重定位也会被拒绝。重定位期间两张移动卡拒绝新运动。请用发起任务的卡停止运动，切换控制方式前确认底盘停稳。其他进程和原厂控制台不受此互斥保护。
 
 在画布绑定这两张卡。用 `start_mapping(map_name)` 开始手动建图，沿途用 `tag_place(name)` 记录位置，`stop_mapping` 保存地图。用 `list_maps` 查看机载目录，`load_map(map_name)` 加载并定位。控制卡只允许删除本卡创建且底盘当前未使用的地图。
 
