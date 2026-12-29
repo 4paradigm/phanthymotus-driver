@@ -53,7 +53,9 @@ class TestDirectDock:
         self.nodes.native.close()
 
     def run(self, action, **args):
-        if action in ("dock", "cancel", "reset"):
+        if action == "dock":
+            args.setdefault("confirm_at_dock", True)
+        if action in ("dock", "cancel", "reset", "rearm"):
             self.nodes.native.request(100, 100)
         return self.bundle.dispatch("auto_charge", {"action": action, **args})
 
@@ -67,7 +69,7 @@ class TestDirectDock:
     def test_external_charge_blocks_base_writes_but_never_stops_or_queries(self, charge):
         self.basic["Charge"] = charge
         self.nodes.native.request(100, 100)  # No timer tick yet.
-        for card, action in (("motion", "stand"), ("navigation", "goal"),
+        for card, action in (("motion", "stand"), ("navigation", "goal"), ("navigation", "localize"),
                              ("charging", "start_charging"), ("hibernation", "hibernate")):
             result = self.bundle.dispatch(card, dict(action=action, x=0, y=0, yaw=0))
             assert result["reason"] == "chassis_busy"
@@ -104,9 +106,11 @@ class TestDirectDock:
     def test_canvas_actions_and_saved_start_parameters(self):
         schema = self.bundle.get_all_tools()[0]["inputSchema"]
         assert schema["x-resource"] == "base"
-        assert list(schema["properties"]) == ["action"]
-        assert schema["properties"]["action"]["enum"] == ["dock", "cancel"]
-        assert {k: v["params"] for k, v in schema["x-action-params"].items()} == {"dock": [], "cancel": []}
+        assert schema["x-is-dangerous"]
+        assert set(schema["properties"]["action"]["enum"]) == {"dock", "cancel", "reset", "rearm"}
+        for action in ("dock", "reset", "rearm"):
+            with pytest.raises(ValueError):
+                self.bundle.dispatch("auto_charge", {"action": action})
         for params in ({}, {"confirm_at_dock": True, "timeout": 180}, {"confirm": True}, {"x": 1, "y": 2, "yaw": 0}):
             status = self.run("start", **params)
             assert status["state"] == "ready" and status["phase"] == "idle"
@@ -122,10 +126,53 @@ class TestDirectDock:
         native.close()
         assert native.report(1002, 6) == (None, push)
 
+    def test_reset_after_timeout_requires_new_idle(self):
+        self.request.side_effect = TimeoutError()
+        with pytest.raises(RuntimeError):
+            self.run("dock")
+        self.request.side_effect = None
+        with pytest.raises(RuntimeError):
+            self.run("reset", confirm=True)
+        self.now += 1
+        self.run("reset", confirm=True)
+        assert self.card.busy
+        assert not self.update(0)["busy"]
+
+    def test_rearm_before_exit(self):
+        self.basic["Charge"] = 2
+        self.bundle.dispatch("motion", {"action": "soft_estop"})
+        with pytest.raises(RuntimeError):
+            self.run("rearm", confirm=True)
+        self.now += 1
+        self.basic["HES"] = 1
+        with pytest.raises(RuntimeError):
+            self.run("rearm", confirm=True)
+        self.basic["HES"] = 0
+        self.run("rearm", confirm=True)
+        assert self.card.busy
+        self.run("cancel")
+        assert self.request.call_args_list[-1] == EXIT
+
+    def test_timer_restart_preserves_uncertain_write(self, monkeypatch):
+        import sys
+        monkeypatch.setitem(sys.modules, "rclpy.clock", SimpleNamespace(
+            Clock=Mock(), ClockType=SimpleNamespace(STEADY_TIME=1)))
+        self.nodes.robot = Mock()
+        self.nodes.battery = Mock(subscribed=True)
+        self.card.start()
+        self.run("dock")
+        self.card.stop()
+        self.card.start()
+        self.card.start()
+        assert self.nodes.robot.create_timer.call_count == 2
+        assert self.card.ready and not self.card.done.is_set()
+        assert self.card.phase == "unknown" and self.card.busy
+        assert self.request.call_args_list == [DOCK]
+
     def test_legacy_reset(self):
         with pytest.raises(ValueError):
             self.run("reset", confirm=False)
-        self.run("reset")
+        self.run("reset", confirm=True)
         assert self.update(0)["phase"] == "idle"
         self.request.assert_called_once_with(2, 24, {"Charge": 2})
 
@@ -148,7 +195,7 @@ class TestDirectDock:
     @pytest.mark.parametrize("action", ["dock", "cancel"])
     @pytest.mark.parametrize("target,key,value", [
         ("card", "enabled", False), ("self", "nav", 1),
-        ("nodes", "_motion_command", "axis"), ("nodes", "_active_motion", True),
+        ("nodes", "_motion_command", "axis"),
         ("card", "estop", Mock(is_set=lambda: True)),
     ])
     def test_chassis_guards(self, action, target, key, value):

@@ -33,6 +33,8 @@ class AutoCharge:
         self.lock = nodes.chassis_command_lock
         self._lifecycle = threading.Lock()
         self.done, self.estop = threading.Event(), threading.Event()
+        self._stop_lock = threading.Lock()
+        self._stopped_at = None
         self.ready = self.dock_observed = False
         self.phase, self.attempt, self.raw = "idle", 0, {}
         self.sample = None, []
@@ -66,8 +68,13 @@ class AutoCharge:
         return self._activity() is not None
 
     def get_tool(self):
-        schema = action_schema({"dock": ([], "立即进桩，仅限桩前、通道清空且独占控制时使用"),
-                                "cancel": ([], "取消进桩或退出充电桩，包括遥控器发起的充电")}, {})
+        schema = action_schema({
+            "dock": (["confirm_at_dock"], "现场确认桩前安全后进桩"),
+            "cancel": ([], "取消进桩或退出充电桩，包括遥控器发起的充电"),
+            "reset": (["confirm"], "确认空闲后复位控制器"),
+            "rearm": (["confirm"], "现场解除急停后恢复操作权限，不发运动指令"),
+        }, {"confirm_at_dock": {"type": "boolean"}, "confirm": {"type": "boolean"}})
+        schema["x-is-dangerous"] = True
         schema["x-resource"] = "base"
         return tool("auto_charge", "actuator", "M20 Pro reflector-relative direct docking", schema,
                     topic_out=[{"topic": self.topic, "format": "data/json"}])
@@ -80,7 +87,7 @@ class AutoCharge:
 
     def start(self):
         with self._lifecycle:
-            if not self.enabled or self.done.is_set():
+            if not self.enabled:
                 return
             try:
                 from rclpy.clock import Clock, ClockType
@@ -92,6 +99,7 @@ class AutoCharge:
                 raise
             # Exit still needs status tracking if the battery subscription failed.
             self.ready = self.nodes.battery.subscribed
+            self.done.clear()
             self._start_error = None if self.ready else "无 BMS 订阅，仅允许退桩"
 
     def stop(self):
@@ -122,6 +130,27 @@ class AutoCharge:
             raise ValueError("invalid pushed report")
         self.raw[f"1002/{cmd}"] = stamp, body
         return body["Items"][field]
+
+    def latch_estop(self):
+        with self._stop_lock:
+            self._stopped_at = self.clock()
+            self.estop.set()
+
+    def _rearm(self):
+        # A local acknowledgement only. Never discard an uncertain write.
+        with self._stop_lock:
+            if not self.estop.is_set() or self._stopped_at is None:
+                raise RuntimeError("no soft E-stop to rearm")
+            nav = self._report(7, "NavStatus")["Status"]
+            basic = self._report(6, "BasicStatus")
+            if (min(self.raw[key][0] for key in ("1002/6", "1002/7")) <= self._stopped_at
+                    or self.nodes.motion_active() or type(nav) is not int or nav != 0
+                    or type(basic.get("HES")) is not int or basic["HES"] != 0
+                    or type(basic.get("Charge")) is not int or basic["Charge"] not in range(4)):
+                raise RuntimeError("verify E-stop release and fresh chassis feedback")
+            self.estop.clear()
+            self._stopped_at = None
+        return self._state(self._activity())
 
     def _feedback(self):
         nav = self._report(7, "NavStatus")["Status"]
@@ -334,12 +363,16 @@ class AutoCharge:
         return self.nodes.run_motion(self._command, "cancel", {}, transport, allow_while_charging=True)
 
     def _command(self, action, args, legacy_transport=None):
-        if action not in _COMMANDS:
+        if action not in _COMMANDS and action != "rearm":
             raise ValueError(action)
         if not self.enabled or self.done.is_set():
             raise RuntimeError("auto_charge disabled or unavailable")
-        if not self.ready and (action != "cancel" or self._timer is None):
+        if not self.ready and (action not in ("cancel", "rearm", "reset") or self._timer is None):
             raise RuntimeError(self._start_error or "auto_charge unavailable")
+        if action in ("reset", "rearm") and args.get("confirm") is not True:
+            raise ValueError("confirm=true required")
+        if action == "rearm":
+            return self._rearm()
         if self.phase in _EXIT or self.phase == "reset_request":
             raise RuntimeError("正在退桩或复位，未重复发送指令")
         if action == "dock":
@@ -347,11 +380,9 @@ class AutoCharge:
                 raise RuntimeError("chassis busy")
             if not self.sign:
                 raise ValueError("calibrate current_sign first")
-            if args.get("confirm_at_dock", True) is not True or args.keys() - {"_tool_name", "confirm_at_dock"}:
+            if args.get("confirm_at_dock") is not True or args.keys() - {"_tool_name", "confirm_at_dock"}:
                 raise ValueError("dock requires onsite confirmation and accepts no other parameters")
             self.attempt, self.raw = 0, {}
-        if action == "reset" and args.get("confirm", True) is not True:
-            raise ValueError("confirm=true required")
         try:
             reply = self._execute(action, legacy_transport or "native")
         except Exception as exc:

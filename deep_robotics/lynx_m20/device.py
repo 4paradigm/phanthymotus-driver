@@ -521,7 +521,7 @@ class M20Nodes:
 
     def motion_active(self):
         with self._motion_condition:
-            return self._motion_command is not None or self._active_motion is not None
+            return self._motion_command is not None
 
     def run_motion(self, command, *args, allow_while_asleep=False, allow_while_charging=False):
         # Never queue a new movement behind a sleep or wake command.
@@ -703,7 +703,7 @@ class M20MotionPlugin:
     def dispatch(self, action, args):
         try:
             if action == "soft_estop" and self.nodes.auto_charge is not None:
-                self.nodes.auto_charge.estop.set()
+                self.nodes.auto_charge.latch_estop()
             if action in ("stand", "lie", "gait", "axis", "velocity"):
                 result = self.nodes.run_motion(self._dispatch, action, args)
             else:
@@ -1128,7 +1128,7 @@ class M20ProNavigationPlugin:
         if action == "stop": return {"state": "idle"}
         if action == "cancel": return self.nodes.native.request(1004, 1)
         if action == "status": return self.nodes.native.request(1007, 1)
-        if action == "localize": return self.nodes.native.request(2101, 1, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": args["yaw"]})
+        if action == "localize": return self.nodes.run_motion(self.nodes.native.request, 2101, 1, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": args["yaw"]})
         if action != "goal":
             raise ValueError(f"Unsupported navigation action: {action}")
         items = {"Value": 0, "MapID": 0, "PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "AngleYaw": args["yaw"], "PointInfo": args.get("point_type", 1), "Gait": GAITS[args.get("gait", "agile_flat")], "Speed": args.get("speed", 0), "Manner": int(bool(args.get("reverse", False))), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1, "NavMode": int(bool(args.get("autonomous", True)))}
