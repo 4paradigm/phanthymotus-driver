@@ -1,8 +1,10 @@
 """ActuCore motus.control/1 20-DoF whole-body joint_position sink for Kuavo 5-W.
 
-Single ControlSink dispatches one 20-DoF upper/lower-body command per tick
+Single ControlSink ingests one 20-DoF upper/lower-body command per 50 Hz tick
 under a single publish lock (preventing cross-card clock tearing and
-interleaving):
+interleaving), with change-gated steady-state channel publishing and a
+120 ms (~8.3 Hz) streaming cadence cap on ``/lb_leg_traj`` (lower-body MPC
+setpoint topic; hold/baseline frames always flush all 3 channels immediately):
 - indices ``0..3``   (``torso``): ``knee_joint``, ``leg_joint``,
   ``waist_pitch_joint``, ``waist_yaw_joint`` -> ROS 1 ``/lb_leg_traj`` (deg)
 - indices ``4..17``  (``left_arm``, ``right_arm``): ``zarm_l1_joint..l7``,
@@ -76,11 +78,11 @@ DOF = len(WHOLE_BODY_JOINT_NAMES)   # 20
 
 # Kuavo 5-W v63 head command limits imported from head_servo.py (single source of truth):
 # - Yaw: +/-28 deg soft limit (head_servo.DEFAULT_YAW_*, 2 deg braking margin inside +/-30 deg
-#   mechanical stop; resting yaw on #026 is ~0 deg).
-# - Pitch: +/-25 deg (head_servo.HARD_PITCH_*, matching HeadPlugin at device.py:1119).
-#   ControlSink runs step 4 (_limit_step) BEFORE step 5 (_check_hard_limits) on the slewed
-#   output; because Kuavo 5-W #026 physically rests at +24.8 deg pitch on /sensors_data_raw,
-#   narrowing pitch to +/-22 deg deadlocks ControlSink permanently on every in-band command.
+#   mechanical stop; nominal resting yaw on #026 is ~0 deg).
+# - Pitch: +/-25 deg (head_servo.HARD_PITCH_*, matching HeadPlugin firmware limit at
+#   device.py:1119, inside URDF +/-30.14 deg mechanical stop). Nominal resting pitch on #026
+#   is ~0 deg (~0.0009 rad); when previously driven to the down-limit, measured pitch rests
+#   at +24.8 deg, so narrowing below +/-25 deg would reject valid in-band commands.
 HEAD_BOUNDS_RAD = (
     (math.radians(_HEAD_DEFAULT_YAW_MIN_DEG), math.radians(_HEAD_DEFAULT_YAW_MAX_DEG)),
     (math.radians(_HEAD_HARD_PITCH_MIN_DEG), math.radians(_HEAD_HARD_PITCH_MAX_DEG)),
@@ -88,6 +90,11 @@ HEAD_BOUNDS_RAD = (
 DEFAULT_HEAD_YAW_MAX_SPEED_RAD_S = _HEAD_DEFAULT_MAX_WZ    # 0.45 rad/s (head_servo.DEFAULT_MAX_WZ)
 DEFAULT_HEAD_PITCH_MAX_SPEED_RAD_S = _HEAD_DEFAULT_MAX_WY  # 0.35 rad/s (head_servo.DEFAULT_MAX_WY)
 DEFAULT_HEAD_MAX_SPEED_RAD_S = DEFAULT_HEAD_YAW_MAX_SPEED_RAD_S
+
+# Lower-body /lb_leg_traj steady-state streaming cadence cap (s): Kuavo's lower-body MPC
+# treats each /lb_leg_traj message as a fresh setpoint ramp, so 50 Hz micro-increments cause
+# visible waist/leg jitter. Hold/baseline frames bypass this cap and flush immediately.
+LEG_STREAM_MIN_INTERVAL_S = 0.12
 
 CARD_CONTROL_MODE = 3
 DEFAULT_EXPECTED_HZ = 50.0
@@ -562,9 +569,6 @@ class WholeBodyServo:
                 request_epoch=self._epoch,
                 notify=False,
             )
-        except _TransientLeaseError:
-            _finish_leases(secondary_leases, "cancelled")
-            raise
         except Exception as exc:
             # Mirror device.py _UncertainMotionSend handling: start_motion() leaves the
             # primary tracker entry active with (exc.channel, exc.action_id) when publish()
@@ -740,6 +744,7 @@ class WholeBodyServo:
                 "active_leases": sorted(self._leases.keys()),
                 "applied_count": self._applied_count,
                 "hold_count": self._hold_count,
+                "leg_stream_min_interval_s": LEG_STREAM_MIN_INTERVAL_S,
                 "holding": bool(self._sink.stats().get("holding", False)) if self._sink is not None else False,
                 "hold_frame_policy": "unclamped_measured_pose",
                 "stood_down": bool(self._sink.stats().get("stood_down", False)) if self._sink is not None else False,
@@ -1301,7 +1306,7 @@ class WholeBodyServo:
             eps_deg = 1e-3
             now_mono = time.monotonic()
             leg_changed = force_all or any(abs(a - b) > eps_deg for a, b in zip(leg_deg, prev[1]))
-            pub_leg = force_all or (leg_changed and (now_mono - self._last_leg_pub_mono >= 0.12))
+            pub_leg = force_all or (leg_changed and (now_mono - self._last_leg_pub_mono >= LEG_STREAM_MIN_INTERVAL_S))
             pub_arm = force_all or any(abs(a - b) > eps_deg for a, b in zip(arm_deg, prev[2]))
             pub_head = force_all or any(abs(a - b) > eps_deg for a, b in zip(head_deg, prev[3]))
             if pub_leg:
