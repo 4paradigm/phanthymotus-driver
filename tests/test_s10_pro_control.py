@@ -49,6 +49,10 @@ def _load_device(monkeypatch):
 
 
 class NavigationFeedback:
+    def send_checked(self, message_type, command, items, *, before_send):
+        before_send()
+        return self.send(message_type, command, items)
+
     def report_navigation(self, mode, gait):
         self.report_time = time.monotonic()
         basic = {"Gait": gait, "MotionState": 17}
@@ -1974,7 +1978,9 @@ def test_loco_servo_start_respects_explicitly_saved_live_configuration(monkeypat
     plugin = S10LocoServoPlugin(FakeNative({}), ros2=object())
     try:
         tool_schema = plugin.get_tool()["inputSchema"]
-        assert "dry_run" in tool_schema["x-action-params"]["start"]["params"]
+        assert {"start", "config"} <= set(tool_schema["properties"]["action"]["enum"])
+        assert tool_schema["properties"]["dry_run"]["type"] == "boolean"
+        assert set(tool_schema["x-action-params"]) == {"pause", "info"}
         assert "default" not in tool_schema["properties"]["dry_run"]
         assert plugin.dispatch("config", {"dry_run": False, "confirm": True})["ok"]
         started = plugin.dispatch("start", {"input_topic": "/policy/velocity", "confirm": True})
@@ -1999,6 +2005,82 @@ def test_s10_motion_posture_gate_requires_fresh_standing_state(monkeypatch, stat
     assert expected in plugin.standing_problem()
 
 
+@pytest.mark.parametrize("key", ["topic_in", "input_bindings"])
+@pytest.mark.parametrize("topic", ["<omitted>", None, "", "  ", 7])
+def test_loco_servo_names_incomplete_binding_before_preparation(monkeypatch, key, topic):
+    monkeypatch.syspath_prepend(str(DRIVER))
+    monkeypatch.setenv("S10_MOTION_ENABLED", "1")
+    from loco_servo import S10LocoServoPlugin
+
+    native = FakeNative({})
+    plugin = S10LocoServoPlugin(native, ros2=object())
+    monkeypatch.setattr("loco_servo.CoreSubscriber", lambda *_: pytest.fail("unexpected subscription"))
+    # Static tool metadata describes the port but has no bound topic.
+    binding = plugin.get_tool()["topic_in"][0]
+    if topic != "<omitted>":
+        binding["topic"] = topic
+    result = plugin.dispatch("start", {
+        "input_topic": "/nav/cmd", key: [binding], "dry_run": False, "confirm": True,
+    })
+    assert result["state"] == "error"
+    assert f"{key}[0].topic" in result["message"] and "input_topic" not in result["message"]
+    assert not native.calls and not plugin.dispatch("info", {})["topic_in"]
+    assert "缺少 input_topic" in plugin.dispatch("start", {})["message"]
+
+
+def test_loco_servo_distinguishes_queued_and_old_timestamp_drops(monkeypatch):
+    monkeypatch.syspath_prepend(str(DRIVER))
+    from loco_servo import S10LocoServoPlugin
+
+    native = FakeNative({})
+    plugin = S10LocoServoPlugin(native, ros2=object())
+    subscriber = SimpleNamespace(_process=SimpleNamespace(is_alive=lambda: True), stop=lambda: None)
+    monkeypatch.setattr("loco_servo.CoreSubscriber", lambda *_: subscriber)
+    monkeypatch.setattr(plugin, "_read_loop", lambda: None)
+    now = [10000]
+    monkeypatch.setattr(plugin, "_wall_ms", lambda: now[0])
+    binding = [{"topic": "/nav/cmd", "format": "control/velocity"}]
+    try:
+        result = plugin.dispatch("start", {
+            "input_topic": "/nav/cmd", "topic_in": binding, "input_bindings": binding, "dry_run": True,
+        })
+        assert result["state"] == "ready" and result["topic_in"] == binding
+        now[0] += 1
+        frame = {"schema": "motus.control/1", "mode": "twist", "dof": 6,
+                 "source": "test-policy", "seq": 1, "stamp_ms": now[0], "obs_stamp_ms": now[0],
+                 "ttl_ms": 200, "values": [.01, 0, 0, 0, 0, 0]}
+        with plugin._lock:
+            for offset in (-1, 0):
+                plugin._receive(json.dumps(frame), plugin._armed_ns + offset)
+                info = plugin.dispatch("info", {})
+                assert info["last_command"] == {"verdict": "DROPPED", "reason": "queued before start/resume/config"}
+                assert info["refused"] == info["applied"] == 0
+                assert not plugin._sink.stats()["counters"]
+            old = {**frame, "stamp_ms": now[0] - 1, "obs_stamp_ms": now[0] - 1}
+            plugin._receive(json.dumps(old), plugin._armed_ns + 1)
+            info = plugin.dispatch("info", {})
+            assert info["last_command"] == {"verdict": "DROPPED", "reason": "command predates start/resume/config",
+                                            "source": "test-policy", "seq": 1}
+            assert info["refused"] == plugin._sink.stats()["counters"]["rejected"] == 1
+            assert info["applied"] == 0
+            plugin._receive(json.dumps(frame), plugin._armed_ns + 2)
+        info = plugin.dispatch("info", {})
+        assert info["dry_run_commands"] == info["applied"] == info["refused"] == 1
+        assert info["last_command"]["verdict"] == "APPLIED" and not native.calls
+    finally:
+        plugin.stop()
+
+
+def _receive_servo_frame(plugin, values, seq=1):
+    with plugin._lock:
+        stamp = max(plugin._wall_ms(), plugin._barrier_ms + 1)
+        plugin._receive(json.dumps({
+            "schema": "motus.control/1", "mode": "twist", "dof": 6, "source": "test-policy",
+            "seq": seq, "priority": 1, "stamp_ms": stamp, "obs_stamp_ms": stamp,
+            "ttl_ms": 500, "values": values,
+        }), time.monotonic_ns())
+
+
 def test_loco_servo_holds_and_refuses_velocity_when_robot_is_not_standing(monkeypatch):
     monkeypatch.syspath_prepend(str(DRIVER))
     from loco_servo import S10LocoServoPlugin
@@ -2008,7 +2090,9 @@ def test_loco_servo_holds_and_refuses_velocity_when_robot_is_not_standing(monkey
     plugin = S10LocoServoPlugin(native, ros2=object(), motion=motion)
     plugin._dry_run = False
 
-    plugin._apply((0.5, 0.0, 0.0, 0.0, 0.0, 0.2))
+    plugin._running = True
+    plugin._new_sink()
+    _receive_servo_frame(plugin, [0.5, 0.0, 0.0, 0.0, 0.0, 0.2])
 
     assert plugin._refused == 1
     assert plugin._applied == 0
@@ -2077,7 +2161,8 @@ def test_loco_servo_holds_if_core_subscriber_dies(monkeypatch):
     try:
         assert plugin.dispatch("config", {"dry_run": False, "confirm": True})["ok"]
         assert plugin.dispatch("start", {"input_topic": "/policy/velocity", "confirm": True})["state"] == "ready"
-        plugin._apply([0.2, 0.0, 0.0, 0.0, 0.0, 0.1])
+        for seq in range(1, 8):
+            _receive_servo_frame(plugin, [0.2, 0.0, 0.0, 0.0, 0.0, 0.1], seq)
         assert native.calls[-1][0][2]["X"] == 0.2
 
         subscriber._process.alive = False
@@ -2153,13 +2238,20 @@ def test_loco_servo_core_stream_validates_messages_and_watchdog_holds(monkeypatc
 
         time.sleep(0.06)
         subscriber.payloads.append(command([2.0, 0.0, 0.0, 0.0, 0.0, 0.0], seq=3))
+        wait_for(lambda: (plugin._last or {}).get("verdict") == "REJECTED")
+        assert "vx" in plugin._last["reason"]
+        assert len(native.calls) == 1
+
+        # A valid large step still slews from the last applied target.
+        subscriber.payloads.append(command([0.5, 0.0, 0.0, 0.0, 0.0, 0.0], seq=4))
         wait_for(lambda: (plugin._last or {}).get("verdict") == "CLAMPED")
         assert len(native.calls) == 2
         assert native.calls[-1][0][2]["X"] == pytest.approx(.06)
 
         time.sleep(0.06)
-        subscriber.payloads.append(command([0.1, 0.0, 0.2, 0.0, 0.0, 0.0], seq=4))
+        subscriber.payloads.append(command([0.1, 0.0, 0.2, 0.0, 0.0, 0.0], seq=5))
         wait_for(lambda: (plugin._last or {}).get("verdict") == "REJECTED")
+        assert "vz" in plugin._last["reason"]
         assert len(native.calls) == 2
 
         refused = plugin.dispatch("info", {})["refused"]
@@ -2191,9 +2283,11 @@ def test_loco_servo_native_send_failure_holds_and_disarms(monkeypatch, failure):
     plugin = S10LocoServoPlugin(Native({}), ros2=object())
     plugin._dry_run = False
     plugin._running = True
-    plugin._sink = SimpleNamespace(rebase=lambda values: None)
-    with pytest.raises((RuntimeError, Exception)):
-        plugin._apply([0.2, 0, 0, 0, 0, 0.1])
+    plugin._new_sink()
+    with pytest.raises(RuntimeError, match="send failed|native velocity command rejected"):
+        _receive_servo_frame(plugin, [0.2, 0, 0, 0, 0, 0.1])
+    assert len(plugin.native.calls) == 2
+    assert plugin.native.calls[0][0][2]["X"] == pytest.approx(.03)
     assert plugin._running is False
     assert plugin._paused is True
     assert plugin._sink is None

@@ -93,6 +93,7 @@ controlled_spatial:
 
 # Operational settings for the continuous velocity card; no motion at bundle startup.
 loco_servo:
+  enabled: true  # 注册供画布搜索，不自动订阅或发出速度。
   dry_run: true
   rotate_only: false
   speed_preset: normal  # S10 Pro vx ceilings: slow=.30, normal=.60, fast=1.00 m/s.

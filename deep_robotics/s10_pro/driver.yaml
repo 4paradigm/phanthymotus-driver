@@ -25,6 +25,8 @@ cards:
   - { name: camera_front_depth, type: sensor }
   - { name: camera_right, type: sensor }
   - { name: loco,        type: actuator }
+  # 静态卡片目录只说明镜像提供此能力，实际可用工具以运行时 tools/list 为准。
+  # 随包默认注册并空跑。显式禁用、enabled 非布尔或伺服参数无效时不注册。
   - { name: loco_servo,  type: actuator }
   - { name: head_light,  type: actuator }
   - { name: tail_light,  type: actuator }

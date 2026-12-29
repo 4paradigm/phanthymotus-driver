@@ -14,6 +14,10 @@ from common.control import ControlSink, parse_descriptor
 from domain_bridge import CoreSubscriber
 
 AXES = ["vx", "vy", "vz", "wx", "wy", "wz"]
+UNITS = {"linear": "m/s", "angular": "rad/s", "time": "s"}
+# Core domain 42 runs on this host. Allow one millisecond for timestamp
+# rounding, not a remote clock skew allowance.
+FUTURE_TOLERANCE_MS = 1
 VX_LIMIT, WZ_LIMIT = 1.67, 1.0
 LEGACY_VY_LIMIT = 0.4
 # S10 Pro operating maximum: 2 m/s (https://www.deeprobotics.cn/products/detail/2.html).
@@ -26,6 +30,8 @@ DEFAULT_SETTINGS = {"dry_run": True, "rotate_only": False, "speed_preset": "norm
 
 
 def _validated_settings(values):
+    if not all(isinstance(key, str) for key in values):
+        raise ValueError("loco_servo setting names must be strings")
     unknown = set(values) - set(DEFAULT_SETTINGS)
     if unknown:
         raise ValueError("unsupported loco_servo setting: " + ", ".join(sorted(unknown)))
@@ -33,7 +39,7 @@ def _validated_settings(values):
     for key in ("dry_run", "rotate_only"):
         if type(result[key]) is not bool:
             raise ValueError(f"{key} must be a boolean")
-    if result["speed_preset"] not in SPEED_PRESETS:
+    if not isinstance(result["speed_preset"], str) or result["speed_preset"] not in SPEED_PRESETS:
         raise ValueError("speed_preset must be slow, normal or fast")
     for key in ("min_vx", "min_vy", "min_wz", "linear_acceleration", "angular_acceleration", "wz_limit"):
         value = result[key]
@@ -66,7 +72,7 @@ def build_descriptor(expected_hz=10.0, settings=None):
     angular_step = settings["angular_acceleration"] / expected_hz
     return {
         "control_interface": "motus.control/1", "mode": "twist", "dof": 6,
-        "joint_names": AXES, "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
+        "joint_names": list(AXES), "units": dict(UNITS),
         "limits": {"lower": [-vx, 0, 0, 0, 0, -settings["wz_limit"]],
                    "upper": [vx, 0, 0, 0, 0, settings["wz_limit"]],
                    "min_magnitude": [min(vx, settings["min_vx"]), 0, 0, 0, 0, settings["min_wz"]],
@@ -80,6 +86,14 @@ def build_descriptor(expected_hz=10.0, settings=None):
                  "max_command_ttl_ms": 1000, "max_obs_age_ms": 1000},
         "force_torque": None,
     }
+
+
+class _RefusedVelocity(RuntimeError):
+    """Abort submit before it can record an output that was never applied."""
+
+
+class _ExpiredVelocity(_RefusedVelocity):
+    """The command passed admission but expired before the write."""
 
 
 class S10LocoServoPlugin:
@@ -101,6 +115,7 @@ class S10LocoServoPlugin:
         self._activation = None
         self._awaiting_standup = False
         self._sink = None
+        self._pending_frame = None
         self._node = None
         self._timer = None
         self._running = False
@@ -112,6 +127,7 @@ class S10LocoServoPlugin:
         self._dry_run = self._settings["dry_run"]
         self._live_selected = False
         self._barrier_ms = 0
+        self._armed_ns = 0
         self._last_output = [0.] * 6
         self._dry_run_commands = 0
         self._last = None
@@ -142,12 +158,16 @@ class S10LocoServoPlugin:
                 "description": "山猫 S10 Pro 连续速度控制：速度档位、空跑及执行限制，默认空跑。",
                 "inputSchema": {"type": "object", "properties": {
                     "action": {"type": "string", "enum": ["start", "stop", "pause", "resume", "info", "config"]},
-                    "input_topic": {"type": "string"}, "confirm": {"type": "boolean",
+                    "input_topic": {"type": "string"},
+                    "input_topics": {"type": "array", "items": {"type": "string"},
+                                     "minItems": 1, "maxItems": 1},
+                    "confirm": {"type": "boolean",
                         "description": "启动或配置时可显式确认实机控制。空跑选 No 后，恢复使用已选模式。显式 false 会拒绝实机请求。"},
                     **copy.deepcopy(properties)}, "required": ["action"], "x-is-dangerous": True,
-                    "x-action-params": {"start": {"params": ["input_topic", *properties, "confirm"]}, "stop": {"params": []},
-                        "pause": {"params": []}, "resume": {"params": [], "description": "继续执行"}, "info": {"params": []},
-                        "config": {"params": [*properties, "confirm"]}}, "x-resource": "base",
+                    # Agent Core expands this mapping into LLM functions. Live
+                    # output and resumption must remain operator decisions.
+                    "x-action-params": {"pause": {"params": []}, "info": {"params": []}},
+                    "x-resource": "base",
                     "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                                 "on_interrupt_all": {"action": "pause"}}},
                 "configSchema": {"type": "object", "properties": {
@@ -196,6 +216,7 @@ class S10LocoServoPlugin:
                 return {"state": "recovery_required" if pending else state,
                         **({"message": "已连接，等待起身"} if self._awaiting_standup and not self._paused else {}),
                         "motion_enabled": self._refresh_motion_permission()[0], "input": self._topic,
+                        "topic_in": self._topic_in() if self._running else [],
                         **self._settings, "dry_run": self._dry_run,
                         "vx_limit": self._descriptor_raw["limits"]["upper"][0],
                         "applied": self._applied, "refused": self._refused,
@@ -205,7 +226,7 @@ class S10LocoServoPlugin:
                         "control_interface": copy.deepcopy(self._descriptor_raw)}
         return None
 
-    def _configure(self, args):
+    def _configure(self, args, *, stage_only=False):
         try:
             nested = args.get("config", {})
             if not isinstance(nested, dict):
@@ -223,11 +244,15 @@ class S10LocoServoPlugin:
                             or not (args.get("confirm") is True or changes.get("dry_run") is False
                                     or self._live_selected)):
                         return {"ok": False, "code": "CONFIRM_REQUIRED", "message": "real chassis control was not confirmed"}
-                if candidate == {**self._settings, "dry_run": self._dry_run}:
+                if not stage_only and candidate == {**self._settings, "dry_run": self._dry_run}:
                     self._live_selected = not candidate["dry_run"]
                     return {"ok": True, **candidate}
                 raw = build_descriptor(settings=candidate)
                 parsed = parse_descriptor(raw)
+                if stage_only:
+                    # A failed or cancelled start must not save its live
+                    # selection or lend it to a concurrent partial config.
+                    return {"ok": True, "selection": (candidate, raw, parsed)}
                 if self._running or self._stop_pending:
                     if not self._hold():
                         self._paused = True
@@ -236,20 +261,22 @@ class S10LocoServoPlugin:
                         # Saving settings must not activate an existing stream.
                         # Only a subsequent start/resume enters native mode.
                         self._paused = True
-                self._settings, self._dry_run = candidate, candidate["dry_run"]
-                self._live_selected = not self._dry_run
-                if self._dry_run:
-                    self._awaiting_standup = False
-                self._descriptor_raw, self._descriptor = raw, parsed
-                if self._running:
-                    # Settings keep the twist layout fixed. The confirmed hold
-                    # rebased velocity; retain admission and watchdog history.
-                    self._sink.descriptor = parsed
-                self._barrier_ms = int(time.time() * 1000)
+                self._install_settings(candidate, raw, parsed)
+                self._arm_stream()
                 return {"ok": True, **candidate,
                         "state": "paused" if self._paused else "running" if self._running else "idle"}
         except (ValueError, TypeError, RuntimeError, OSError) as exc:
             return {"ok": False, "code": "INVALID_ARGUMENT", "message": str(exc)}
+
+    def _install_settings(self, candidate, raw, parsed):
+        if self._sink is not None:
+            # Preserve arbitration, sequence history and the output baseline.
+            self._sink.reconfigure(parsed)
+        self._settings, self._dry_run = candidate, candidate["dry_run"]
+        self._live_selected = not self._dry_run
+        if self._dry_run:
+            self._awaiting_standup = False
+        self._descriptor_raw, self._descriptor = raw, parsed
 
     def _other_chassis_owner(self):
         if self.motion is not None and self.motion.is_moving():
@@ -317,9 +344,46 @@ class S10LocoServoPlugin:
                         pass  # Only subsequent device feedback can release the gate.
             self._preparing.clear()
 
+    def _topic_in(self):
+        return [{"topic": self._topic, "format": "control/velocity"}]
+
+    @staticmethod
+    def _monotonic_ms():
+        return int(time.monotonic() * 1000)
+
+    @staticmethod
+    def _wall_ms():
+        return int(time.time() * 1000)
+
+    @property
+    def _min_stamp_ms(self):
+        return self._barrier_ms + 1
+
+    def _arm_stream(self):
+        # Keep the high-water mark across stop/start, which replaces the sink.
+        # Commands are stamped in whole ms. The first eligible stamp is the
+        # following millisecond, even when the wall clock moved backwards.
+        self._barrier_ms = max(self._barrier_ms, self._wall_ms())
+        if self._sink is not None:
+            self._sink.rearm(min_stamp_ms=self._min_stamp_ms)
+        # Independently reject payloads queued with a rounded-up timestamp.
+        self._armed_ns = time.monotonic_ns()
+
+    def _velocity_sink(self, *, apply, wall_clock, on_watchdog=None, old_frame_diagnostic=False):
+        # Admission and pre-write checks share policy, never sequence history.
+        return ControlSink(
+            self._descriptor, apply, on_watchdog=on_watchdog, on_abort=on_watchdog,
+            clock=lambda: self._monotonic_ms(), wall_clock=wall_clock,
+            hold_on_command_expiry=True, require_live_lease=True, require_observation=True,
+            reject_raw_bounds=True, future_tolerance_ms=FUTURE_TOLERANCE_MS,
+            min_stamp_ms=None if old_frame_diagnostic else self._min_stamp_ms,
+        )
+
     def _new_sink(self):
-        self._sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold,
-                                 on_abort=self._hold, hold_on_command_expiry=True)
+        self._last = None
+        self._sink = self._velocity_sink(
+            apply=self._apply, wall_clock=lambda: self._wall_ms(), on_watchdog=self._hold,
+        )
         self._last_output = [0.] * 6
         self._sink.rebase(self._last_output)
 
@@ -331,26 +395,55 @@ class S10LocoServoPlugin:
         with self.chassis_lifecycle:
             if self._running or self._activation is not None:
                 return {"state": "error", "message": "loco_servo 已在运行或正在启动"}
-            if self._subscriber is not None:
+            if self._subscriber is not None or self._stop_pending:
                 stopped = self._stop()
                 if stopped["state"] == "error":
                     return stopped
-            topic = str(args.get("input_topic") or "").strip()
-            if not topic: return {"state": "error", "message": "缺少 input_topic，请连接 control/velocity 输出"}
+            topics = args.get("input_topics", [])
+            if not isinstance(topics, list) or len(topics) > 1:
+                return {"state": "error", "message": "只能接一路 control/velocity 输入"}
+            single = args.get("input_topic")
+            if single is not None and not (isinstance(single, str) and not single.strip()):
+                topics = [single, *topics]
+            # Core starts with input_topic/input_topics. Metadata supplied
+            # by a direct caller cannot substitute or contradict that wiring.
+            if not topics:
+                return {"state": "error", "message": "缺少 input_topic，请连接 control/velocity 输出"}
+            for key in ("topic_in", "input_bindings"):
+                if key in args:
+                    bindings = args[key]
+                    if (not isinstance(bindings, list) or len(bindings) != 1
+                            or not isinstance(bindings[0], dict)
+                            or bindings[0].get("format") != "control/velocity"):
+                        return {"state": "error", "message": f"{key} 必须为一路 control/velocity 绑定"}
+                    problem = self._contract_problem(bindings[0], binding=True)
+                    if problem:
+                        return {"state": "error", "message": f"{key}: {problem}"}
+                    bound_topic = bindings[0].get("topic")
+                    if not isinstance(bound_topic, str) or not bound_topic.strip():
+                        return {"state": "error", "message": f"{key}[0].topic 缺失或无效，请提供非空话题名"}
+                    topics = [*topics, bound_topic]
+            if not all(isinstance(t, str) and t.strip() for t in topics):
+                return {"state": "error", "message": "缺少 input_topic，请连接 control/velocity 输出"}
+            topic = topics[0].strip()
+            if any(t.strip() != topic for t in topics):
+                return {"state": "error", "message": "输入话题与绑定不一致"}
             if self.ros2 is None:
                 return {"state": "error", "message": "没有 ROS runtime，无法接入 control/velocity"}
             owner = self._other_chassis_owner()
             if owner:
                 return {"state": "error", "message": owner}
-            config = self._configure({k: v for k, v in args.items() if k not in {"input_topic", "input_topics"}})
+            wiring = {"input_topic", "input_topics", "topic_in", "input_bindings"}
+            config = self._configure({k: v for k, v in args.items() if k not in wiring}, stage_only=True)
             if not config.get("ok"):
                 return {**config, "state": "error"}
-            token = self._activation = object()
-            live = not self._dry_run
+            selection = config["selection"]
+            live = not selection[0]["dry_run"]
             defer_prepare = live and bool(self._standing_problem())
-        return self._activate(token, topic, live, defer_prepare=defer_prepare)
+            token = self._activation = object()
+        return self._activate(token, topic, live, defer_prepare=defer_prepare, selection=selection)
 
-    def _activate(self, token, topic, live, *, defer_prepare=False):
+    def _activate(self, token, topic, live, *, defer_prepare=False, selection=None):
         # Prepare slow local DDS and transport dependencies outside the chassis
         # lock. A stop or explicit command invalidates this activation meanwhile.
         subscriber = stream = None
@@ -374,7 +467,7 @@ class S10LocoServoPlugin:
                 if topic:
                     stage = "启动 control/velocity 订阅失败"
                     self._subscriber, subscriber = subscriber, None
-                    self._reader_stop.clear()
+                    self._reader_stop = threading.Event()
                     self._reader = threading.Thread(target=self._read_loop, daemon=True,
                                                     name="s10-loco-servo-reader")
                     self._reader.start()
@@ -382,12 +475,13 @@ class S10LocoServoPlugin:
                 if live and not self._refresh_motion_permission()[0]:
                     raise RuntimeError("S10_MOTION_ENABLED must be 1")
                 if defer_prepare:
+                    self._install_settings(*selection)
                     self._awaiting_standup = True
-                    self._barrier_ms = int(time.time() * 1000)
+                    self._arm_stream()
                     self._running, self._paused = True, False
                     self._topic = topic
                     return {"state": "ready", "input": topic, "message": "已连接，等待起身",
-                            "control_interface": self._descriptor_raw}
+                            "topic_in": self._topic_in(), "control_interface": copy.deepcopy(self._descriptor_raw)}
                 stage = "启动导航模式失败" if topic else "恢复导航模式失败"
                 required = self._begin_preparation() if live else {}
             deadline = time.monotonic() + self.PREPARE_TIMEOUT
@@ -401,15 +495,18 @@ class S10LocoServoPlugin:
                         raise RuntimeError("S10_MOTION_ENABLED must be 1")
                     missing = self._missing_feedback(required)
                     if not missing:
+                        if selection is not None:
+                            self._install_settings(*selection)
                         if live:
                             self._preparing.clear()
                             self._restore_pending.clear()
                         self._awaiting_standup = False
-                        self._barrier_ms = int(time.time() * 1000)
+                        self._arm_stream()
                         self._running, self._paused = True, False
                         if topic:
                             self._topic = topic
-                            return {"state": "ready", "input": topic, "control_interface": self._descriptor_raw}
+                            return {"state": "ready", "input": topic, "topic_in": self._topic_in(),
+                                    "control_interface": copy.deepcopy(self._descriptor_raw)}
                         return {"state": "running", "input": self._topic}
                     if time.monotonic() >= deadline:
                         raise RuntimeError(f"timed out waiting for new S10 feedback: {', '.join(missing)}")
@@ -474,12 +571,12 @@ class S10LocoServoPlugin:
                 if self._standing_problem():
                     self._awaiting_standup = True
                     self._paused = False
-                    self._barrier_ms = int(time.time() * 1000)
+                    self._arm_stream()
                     return {"state": "running", "input": self._topic, "message": "已连接，等待起身"}
                 token = self._activation = object()
             else:
                 self._paused = bool(paused)
-                self._barrier_ms = int(time.time() * 1000)
+                self._arm_stream()
                 return {"state": "paused" if paused else "running", "input": self._topic}
         return self._activate(token, None, True)
 
@@ -492,7 +589,7 @@ class S10LocoServoPlugin:
             if self._stop_pending or (self._running and not self._paused):
                 keep_waiting = self._awaiting_standup and not self._stop_pending and not self._dry_run
                 self._paused = True
-                self._barrier_ms = int(time.time() * 1000)
+                self._arm_stream()
                 if not self._hold():
                     return {"state": "error", "code": "STOP_UNCONFIRMED",
                             "message": "native stop unconfirmed; servo retains control"}
@@ -503,43 +600,150 @@ class S10LocoServoPlugin:
     def attach_navigation(self, plugin):
         self.navigation = plugin
 
-    def _on_message(self, message):
-        with self._lock:
-            if self._running and not self._paused and self._sink:
-                try: self._submit(json.loads(message.data))
-                except (TypeError, ValueError): self._refused += 1
+    def _receive(self, payload, received_ns):
+        """Consume a single subscriber payload under the lifecycle state lock."""
+        if not self._running or self._paused or not self._sink or self._awaiting_standup:
+            return
+        if received_ns <= self._armed_ns:
+            self._last = {"verdict": "DROPPED", "reason": "queued before start/resume/config"}
+            return
+        try:
+            command = json.loads(payload)
+        except (TypeError, ValueError):
+            self._refused += 1
+            return
+        self._admit(command)
+        if isinstance(command, dict):
+            # This is a stream, not an asynchronous ACP action. Correlate
+            # each verdict with the producer's existing sequence identifier.
+            if isinstance(command.get("source"), str):
+                self._last["source"] = command["source"]
+            if type(command.get("seq")) is int:
+                self._last["seq"] = command["seq"]
 
-    def _submit(self, command):
-        if self._awaiting_standup:
+    def _contract_problem(self, command, *, binding=False):
+        interface = command.get("control_interface", {})
+        if not isinstance(interface, dict):
+            return "control_interface must be a descriptor"
+        # Bindings and periodic descriptor echoes need the same checks as
+        # packets, but only packets go through ControlSink.
+        if interface.get("control_interface", "motus.control/1") != "motus.control/1":
+            return "expected descriptor control_interface=motus.control/1"
+        for fields in (command, interface) if binding else (interface,):
+            for key, expected in (("mode", self._descriptor.mode), ("dof", self._descriptor.dof),
+                                  ("schema", "motus.control/1")):
+                if key in fields and fields[key] != expected:
+                    return f"expected {key}={expected}"
+        for fields in (command, interface):
+            for key, expected in (("joint_names", AXES), ("frame", self._descriptor.frame),
+                                  ("frame_id", self._descriptor.frame)):
+                if key in fields and fields[key] != expected:
+                    return f"expected {key}={expected}"
+            # Navi can put a head on port 0 with the same source name as the
+            # base. Check every explicit target, including descriptor echoes.
+            groups = fields.get("groups", [])
+            if not isinstance(groups, list) or not all(isinstance(g, dict) for g in groups):
+                return "expected a list of control groups"
+            for target in (fields, *groups):
+                if target.get("format", "control/velocity") != "control/velocity":
+                    return "expected format=control/velocity"
+                if target.get("resource", "base") != "base":
+                    return "expected resource=base"
+            units = fields.get("units", UNITS)
+            if (not isinstance(units, dict) or not units
+                    or any(key not in UNITS or value != UNITS[key] for key, value in units.items())):
+                return "expected SI twist units (m/s, rad/s, s)"
+        # The declared port and frame are checked on both bindings and packets.
+        # Direct ROS frames can omit both. Block the known Core head source as
+        # an extra guard, never as proof that other senders are chassis inputs.
+        source = command.get("source")
+        if isinstance(source, str):
+            if not source or source.strip() != source:
+                return "expected a nonempty source without surrounding spaces"
+            if source.endswith("_head"):
+                return "head command cannot drive chassis"
+        return ""
+
+    def _admit(self, command):
+        # The end-of-loop poll is too late: an arriving frame must not renew
+        # an expired command before braking. A failed brake keeps the gate closed.
+        self._sink.tick()
+        if self._stop_pending or self._paused:
+            self._refused += 1
+            self._last = {"verdict": "REFUSED", "reason": self._stop_error or "paused"}
             return
         if isinstance(command, dict):
-            stamp = command.get("stamp_ms")
-            if isinstance(stamp, (int, float)) and stamp <= self._barrier_ms:
-                self._last = {"verdict": "DROPPED", "reason": "command predates start/resume/config"}
+            problem = self._contract_problem(command)
+            if problem:
+                self._last = {"verdict": "REJECTED", "reason": problem}
+                self._refused += 1
                 return
-        if self._settings["rotate_only"] and isinstance(command, dict):
-            # Existing policies can send a bounded forward component with yaw.
             values = command.get("values")
-            if isinstance(values, list) and len(values) == 6 and type(values[0]) in (float, int):
-                if abs(values[0]) <= SPEED_PRESETS[self._settings["speed_preset"]]:
-                    command = {**command, "values": [0., *values[1:]]}
-        sink, refused = self._sink, self._refused
-        outcome = sink.submit(command)
+            if self._settings["rotate_only"] and isinstance(values, list) and len(values) == 6:
+                # vx is the only value hidden from the shared raw bounds check.
+                limit = SPEED_PRESETS[self._settings["speed_preset"]]
+                if type(values[0]) not in (int, float) or not -limit <= values[0] <= limit:
+                    self._last = {"verdict": "REJECTED", "reason": f"vx outside ±{limit}"}
+                    self._refused += 1
+                    return
+                command = {**command, "values": [0., *values[1:]]}
+        sink = self._sink
+        # ControlSink invokes _apply synchronously and only returns its expiry
+        # after _apply. Capture the same clocks before admission, under _lock.
+        self._pending_frame = (command, self._monotonic_ms(), self._wall_ms())
+        try:
+            outcome = sink.submit(command)
+        except _RefusedVelocity as exc:
+            self._refused += 1
+            # Leave submit before rebasing on zero. A revoked permission has
+            # already disarmed the sink and requested its own stop.
+            stopped = self._sink is sink and self._hold()
+            expired = isinstance(exc, _ExpiredVelocity)
+            self._last = {"verdict": "DROPPED" if expired and stopped else "REFUSED",
+                          "reason": str(exc), "output": list(self._last_output),
+                          "dry_run": self._dry_run}
+            return
+        finally:
+            self._pending_frame = None
         if self._sink is sink:
             sink.rebase(self._last_output)
-        self._last = {"verdict": outcome.verdict.name if self._refused == refused else "REFUSED",
-                      "reason": outcome.reason, "output": list(self._last_output),
+        verdict = outcome.verdict.name
+        reason = outcome.reason
+        if verdict == "REJECTED":
+            self._refused += 1
+            # Count every rejection. Only translate the diagnostic after the
+            # sink has made its decision, independent of its error wording.
+            stamp = command.get("stamp_ms") if isinstance(command, dict) else None
+            if type(stamp) in (int, float) and 0 <= stamp < self._min_stamp_ms:
+                # The floor follows contract/TTL checks but precedes raw bounds.
+                # Inspect the rejected frame at its own timestamp without a
+                # session floor, callback, arbitration or second counter update.
+                check = self._velocity_sink(apply=None, wall_clock=lambda: stamp,
+                                            old_frame_diagnostic=True).validate(command)
+                old = "command predates start/resume/config"
+                if check is None or check.verdict.name == "DROPPED":
+                    self._last = {"verdict": "DROPPED", "reason": old}
+                    return
+                reason = f"{check.reason}, {old}"
+        self._last = {"verdict": verdict,
+                      "reason": reason, "output": list(self._last_output),
                       "dry_run": self._dry_run}
 
     def _read_loop(self):
         # The starter installs the sink before releasing its local setup lock.
         with self._lock:
+            if self._reader is not threading.current_thread():
+                return
+            subscriber, stopped = self._subscriber, self._reader_stop
             if not self._running and not self._stop_pending and self._activation is None:
                 return
         next_prepare = 0.0
-        while not self._reader_stop.wait(0.05):
+        while not stopped.wait(0.05):
             if self._stop_pending:
-                self._tick()
+                with self._lock:
+                    if stopped.is_set():
+                        return
+                    self._tick()
                 continue
             if not self._running:
                 if self._activation is not None:
@@ -548,6 +752,8 @@ class S10LocoServoPlugin:
             if self._awaiting_standup and not self._paused and time.monotonic() >= next_prepare:
                 token = None
                 with self.chassis_lifecycle, self._lock:
+                    if stopped.is_set():
+                        return
                     if (self._awaiting_standup and self._running and not self._paused
                             and self._activation is None and not self._dry_run
                             and not self._standing_problem() and not self._other_chassis_owner()):
@@ -556,30 +762,38 @@ class S10LocoServoPlugin:
                     result = self._activate(token, None, True)
                     if result["state"] == "error":
                         with self._lock:
+                            if stopped.is_set():
+                                return
                             self._last = {"verdict": "REFUSED", "reason": result["message"]}
                         next_prepare = time.monotonic() + 1.0
                 else:
                     next_prepare = time.monotonic() + 0.25
-            subscriber = self._subscriber
-            if subscriber is None:
-                return
-            if not subscriber._process.is_alive():
+            try:
+                if not subscriber._process.is_alive():
+                    raise RuntimeError("control/velocity 订阅已退出")
+                read_started = time.monotonic_ns()
+                payload = subscriber.latest()
+            except Exception as exc:
                 with self._lock:
-                    if self._subscriber is subscriber:
-                        self._refused += 1
-                        self._disarm()
+                    if stopped.is_set():
+                        return
+                    self._refused += 1
+                    self._last = {"verdict": "ERROR", "reason": str(exc)}
+                    self._disarm()
                 continue
-            payload = subscriber.latest()
-            if payload is not None:
-                with self._lock:
-                    if self._running and not self._paused and self._sink:
-                        try: self._submit(json.loads(payload))
-                        except (TypeError, ValueError): self._refused += 1
-                        except Exception as exc:
-                            # Keep the stop retry loop alive after a native send
-                            # fault has already disarmed command admission.
-                            self._last = {"verdict": "ERROR", "reason": str(exc)}
-            self._tick()
+            with self._lock:
+                # stop() may detach us while latest() is in progress. Never
+                # submit that old payload into a replacement subscription.
+                if stopped.is_set():
+                    return
+                if payload is not None:
+                    try:
+                        self._receive(payload, getattr(subscriber, "received_ns", read_started))
+                    except Exception as exc:
+                        self._last = {"verdict": "ERROR", "reason": str(exc)}
+                        if self._running:
+                            self._disarm()
+                self._tick()
 
     def _tick(self):
         with self._lock:
@@ -589,24 +803,49 @@ class S10LocoServoPlugin:
             elif self._running and not self._paused and not self._awaiting_standup and self._sink:
                 self._sink.tick()
 
+    def _velocity_guard(self):
+        """Revalidate before writing without consuming another sequence or lease."""
+        command, received, wall = self._pending_frame
+        # The active sink records seq before entering apply, so validating on
+        # that instance would reject this command as its own replay. This
+        # read-only validator never submits, arbitrates or touches hardware.
+        # Advance the entry wall time by monotonic elapsed time as a floor.
+        # A backwards clock step or an allowed 1 ms lead cannot add lifetime.
+        origin = max(wall, command["stamp_ms"], command.get("obs_stamp_ms") or 0)
+
+        def effective_wall():
+            return max(self._wall_ms(), origin + self._monotonic_ms() - received)
+
+        verifier = self._velocity_sink(apply=None, wall_clock=effective_wall)
+
+        def check():
+            if (self._monotonic_ms() - received >= self._descriptor.watchdog_ms
+                    or verifier.validate(command) is not None):
+                raise _ExpiredVelocity("command or observation expired before S10 velocity write")
+        return check
+
     def _apply(self, values, _gripper=None):
         # Keep signed zeros identical in native commands and status reports.
         values = [0.0 if value == 0 else value for value in values]
         if self._settings["rotate_only"]:
             values[0] = values[1] = 0.
         values[5] = max(-self._settings["wz_limit"], min(self._settings["wz_limit"], values[5]))
+        moving = any(values)
+        if moving and self._pending_frame is None:
+            raise _RefusedVelocity("missing S10 velocity frame for deadline check")
+        check = self._velocity_guard() if moving else None
         standing_problem = getattr(self.motion, "standing_problem", None)
         if standing_problem is not None:
             problem = standing_problem()
             if problem:
-                self._refused += 1
                 self._posture_refused += 1
                 if self._posture_refused == 1 or self._posture_refused % 100 == 0:
                     print(f"[loco_servo] 拒绝速度命令（第 {self._posture_refused} 条）：{problem}",
                           flush=True)
-                self._hold()
-                return
+                raise _RefusedVelocity(str(problem))
         self._posture_refused = 0
+        if check is not None:
+            check()
         if self._dry_run:
             self._last_output = values
             self._applied += 1
@@ -614,17 +853,28 @@ class S10LocoServoPlugin:
             return
         enabled, valid = self._refresh_motion_permission()
         if not valid or not enabled:
-            self._refused += 1
             self._disarm()
-            return
+            raise _RefusedVelocity("S10_MOTION_ENABLED must be 1")
+        if check is not None:
+            send_checked = getattr(self.native, "send_checked", None)
+            if not callable(send_checked):
+                raise _RefusedVelocity("non-zero S10 velocity requires send_checked")
         try:
-            ret = self.native.send(0x00100001, 0x00110002,
-                                   {"X": float(values[0]), "Y": float(values[1]), "Z": 0.0,
-                                    "Roll": 0.0, "Pitch": 0.0, "Yaw": float(values[5])})
-            if isinstance(ret, dict) and ret.get("ErrorCode", 0) not in (0, "0"):
-                raise RuntimeError(f"native velocity command rejected: {ret.get('ErrorCode')}")
+            items = {"X": float(values[0]), "Y": float(values[1]), "Z": 0.0,
+                     "Roll": 0.0, "Pitch": 0.0, "Yaw": float(values[5])}
+            if check is not None:
+                ret = send_checked(0x00100001, 0x00110002, items, before_send=check)
+            else:
+                ret = self.native.send(0x00100001, 0x00110002, items)
+            if isinstance(ret, dict) and (ret.get("ErrorCode", 0) not in (0, "0")
+                                          or ret.get("state") == "disabled"):
+                raise RuntimeError(f"native velocity command rejected: {ret}")
             self._last_output = values
             self._applied += 1
+        except _ExpiredVelocity:
+            # Leave submit without recording a successful apply. The caller
+            # sends zero after the native client's send lock is released.
+            raise
         except Exception:
             self._refused += 1
             # A failed send cannot satisfy ControlSink's watchdog. Hold the
@@ -650,8 +900,9 @@ class S10LocoServoPlugin:
             try:
                 result = self.native.send(0x00100001, 0x00110002,
                     {"X": 0.0, "Y": 0.0, "Z": 0.0, "Roll": 0.0, "Pitch": 0.0, "Yaw": 0.0})
-                if isinstance(result, dict) and result.get("ErrorCode", 0) not in (0, "0"):
-                    raise RuntimeError(f"native stop rejected: {result['ErrorCode']}")
+                if isinstance(result, dict) and (result.get("ErrorCode", 0) not in (0, "0")
+                                                 or result.get("state") == "disabled"):
+                    raise RuntimeError(f"native stop rejected: {result}")
             except Exception as exc:
                 self._stop_pending, self._stop_error = True, str(exc)
                 self._paused = True

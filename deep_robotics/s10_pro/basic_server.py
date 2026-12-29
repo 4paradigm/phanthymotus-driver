@@ -296,13 +296,20 @@ class BasicServerClient:
 
     def send(self, message_type: int, command: int, items: dict | None = None):
         """Send a documented fire-and-forget command (axis/velocity have no reply)."""
+        return self.send_checked(message_type, command, items, before_send=None)
+
+    def send_checked(self, message_type: int, command: int, items: dict | None, *, before_send):
+        """Run a caller's deadline check after any wait for the socket lock or connection."""
         if not self.enabled:
             return {"state": "disabled"}
         with self._lock:
             self._connect()
             self._ensure_reader()
             message_id = self._next_id()
-            self._socket.sendall(encode_frame(message_id, message_type, command, items))
+            frame = encode_frame(message_id, message_type, command, items)
+            if before_send is not None:
+                before_send()
+            self._socket.sendall(frame)
             return {"state": "sent", "transport": "TCP", "message_id": message_id,
                     "type": int(message_type), "command": int(command)}
 

@@ -6,6 +6,7 @@ import multiprocessing as mp
 import os
 import queue
 import threading
+import time
 
 
 _TYPE_NAMES = {
@@ -176,12 +177,13 @@ class CoreSubscriber:
         finally:
             ready.close()
         self._dropped = 0
+        self.received_ns = 0
 
     def latest(self):
         item = None
         while True:
             try:
-                item = self._messages.get_nowait()
+                self.received_ns, item = self._messages.get_nowait()
             except queue.Empty:
                 return item
 
@@ -279,7 +281,9 @@ def _run_subscriber(messages, profile, topic, domain, ready):
     rclpy.init(domain_id=domain)
     node = Node("s10_pro_core_control")
     def receive(message):
-        _put_latest(messages, message.data)
+        # Preserve receipt order across the multiprocessing queue when the
+        # operator re-arms a stream during the same Unix millisecond.
+        _put_latest(messages, (time.monotonic_ns(), message.data))
     node.create_subscription(String, topic, receive, 1)
     ready.send_bytes(b"ready")
     ready.close()

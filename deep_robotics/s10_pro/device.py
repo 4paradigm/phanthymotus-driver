@@ -1939,6 +1939,30 @@ class S10ChargePlugin:
         return None
 
 
+def _build_servo(native, ros2, motion, settings):
+    # A missing section and a bare YAML "loco_servo:" both selected dry run
+    # on old mounts. Other non-mappings must not be coerced to live settings.
+    if settings is None:
+        settings = {}
+    if not isinstance(settings, dict):
+        print("[s10] loco_servo 配置必须为映射，未注册底盘伺服卡", flush=True)
+    else:
+        options = settings.copy()
+        if "enabled" not in options and options.get("dry_run") is False:
+            options["dry_run"] = True
+        enabled = options.pop("enabled", True)
+        if type(enabled) is not bool:
+            print("[s10] loco_servo.enabled 必须为布尔值 true 或 false，未注册底盘伺服卡", flush=True)
+        elif enabled:
+            try:
+                return S10LocoServoPlugin(native, ros2, motion, config=options), True
+            except ValueError as exc:
+                print(f"[s10] loco_servo 配置错误，未注册底盘伺服卡。{exc}", flush=True)
+    # Discrete motion and navigation still share the lifecycle lock when
+    # the streaming card is explicitly disabled or its settings are invalid.
+    return S10LocoServoPlugin(native, ros2, motion), False
+
+
 def build_plugins(config, namespace=None, ros2=None):
     if ros2 is not None:
         from deep_robotics.s10_pro.ros_runtime import install_robot_executor_guard
@@ -1946,7 +1970,7 @@ def build_plugins(config, namespace=None, ros2=None):
     native = BasicServerClient(config)
     nodes = S10Nodes(config, namespace or "", ros2) if ros2 is not None else None
     motion = S10MotionPlugin(native, nodes)
-    servo = S10LocoServoPlugin(native, ros2, motion, config=config.get("loco_servo", {}))
+    servo, servo_enabled = _build_servo(native, ros2, motion, config.get("loco_servo"))
     motion.attach_servo(servo)
     navigation = (S10NavigationPlugin(native)
                   if str(config.get("model_variant", "standard")).lower() == "pro" else None)
@@ -1954,7 +1978,7 @@ def build_plugins(config, namespace=None, ros2=None):
         navigation.attach_servo(servo)
         servo.attach_navigation(navigation)
     plugins = [S10ModelPlugin(), S10StatePlugin(native, nodes), motion,
-               servo,
+               *([servo] if servo_enabled else []),
                S10SingleLightPlugin(native, "head"),
                S10SingleLightPlugin(native, "tail"),
                S10ChargePlugin(native)]

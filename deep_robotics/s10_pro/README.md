@@ -87,6 +87,59 @@ procedure cannot confirm plaintext or reports that the robot must be rebooted,
 the card start fails with the reason shown in the frontend; no execution command
 is sent. After a successful check, this driver uses TCP for basic_server.
 Dry-run loco_servo skips this transport handshake.
+
+### 将 Navi 速度接到 S10 Pro
+
+1. 保留随包 `loco_servo.dry_run: true`，在画布搜索 `loco_servo`，把 Navi 的 `cmd`
+   （端口 0，`control/velocity`）接入本卡，只接一路。旧挂载缺少整段配置或
+   `enabled` 时默认注册并空跑，即使旧文件里曾写入 `dry_run: false`。
+   YAML 中空白的 `loco_servo:` 与空对象沿用相同默认值。`enabled: false` 则不注册。
+   开关显式填入 `null`、其他非布尔值或伺服参数不合法时，启动日志会提示错误并关闭本卡。
+   其他工具及底盘互斥仍然可用。
+   `driver.yaml` 是镜像支持的静态目录，禁用后目录中仍有
+   该名称，但运行时工具列表不再提供这张卡。底盘互斥仍然生效。
+   画布通过 `input_topic` 或单元素 `input_topics` 传入话题，两者都指定时必须一致。
+   未接线不会启动，也不会为错误接线准备模式或步态。直接调用若一并传入已查询的
+   `topic_in` 或 `input_bindings`，其内容只用于排查接错线，不替代实际话题。
+   二者都要求绑定项包含与实际接线一致的非空 `topic`。工具的静态端口说明没有绑定话题，
+   直接回填会提示 `topic_in[0].topic` 或 `input_bindings[0].topic` 缺失或无效。
+2. 在卡片齿轮中设置速度档、只转不走和限步参数。保存后旧帧失效，修改规划上限后重启
+   Navi 重新读入。画布选择启动时不再显示这些参数，请先在齿轮页保存。
+   模型工具仅保留暂停和查询。人工配置、启动、停止和恢复仍从画布执行。
+   关闭空跑后启动或恢复可能改变底盘模式、步态并产生运动，需现场安全检查和单独授权，
+   仍受 `S10_MOTION_ENABLED` 及原有姿态和控制权检查约束。启动参数仅在订阅和必要的
+   准备成功后生效，失败或取消不会把临时实控参数写入历史配置。已连接且等待起身时，
+   启动已受理，站立检查通过后才会准备模式和步态。
+3. 启动结果中的 `topic_in` 应与 `info.topic_in` 一致。查看 `control_interface`，核对 `motus.control/1` 速度帧
+   `[vx, vy, vz, wx, wy, wz]`。仅前后 m/s 和偏航 rad/s 可动。先验证合法帧、单轴归零、
+   全零，再检查超限、未来时间戳、过期与断流。空跑应只更新计数，不发送原厂速度。
+   端口 0 也能接头部执行器。只接底盘，声明目标时须为 `format=control/velocity` 和
+   `resource=base`。接线、帧、接口描述和分组中的头部声明均会被拒绝，即使来源与底盘相同。
+   Core 的 `_head` 来源、非 `base_link` 坐标系和不一致的接线也会被拒绝。
+   仅连接可信的底盘速度源。没有附带端口信息、且伪装成底盘的直接 ROS 发布者无法靠名称识别。
+   接线绑定、帧中或回显的接口描述中写明的
+   单位、模式和轴序须与底盘接口一致。用 `info.last_command.reason` 区分两种 `DROPPED`。
+   重新启动会清除上一订阅的末帧记录。
+   - `queued before start/resume/config` 表示订阅进程收到帧的单调时钟时间不晚于启用时刻。
+     驱动在解析之前丢弃该帧，末帧记录没有 `source` 和 `seq`，不增加 `info.refused` 或公共控制器计数。
+   - `command predates start/resume/config` 表示帧在启用后收到，但指令时间戳早于允许的首个毫秒。
+     普通旧帧显示 `DROPPED`。若还缺少 `ttl_ms`、`source` 等必填字段或原始速度越界，
+     则显示 `REJECTED` 并说明具体原因。仅为诊断，驱动按原指令时刻 `stamp_ms` 只读复核，
+     观测时间仍取自原帧的 `obs_stamp_ms`。进入公共控制器的上述旧帧各计一次 `rejected`
+     和一次 `info.refused`，保留可用的来源和序号，不占用该序号。
+4. Core 与驱动在同一主机，Unix 毫秒时间戳只允许 1 ms 取整差。所有来源均须携带实际
+   观测时间 `obs_stamp_ms`，旧策略缺项也会拒绝，不能用发送时间掩盖过期观测。
+   启动、恢复或修改配置后从下一毫秒接收新指令。此前已经到达订阅进程的排队帧会被丢弃，
+   即使二者在同一毫秒发生。先检查原始限值再限步，
+   过期后的新帧也要先发零。姿态读取后与 TCP 写入前复核指令和观测期限，
+   超过任一期限只请求停车。姿态不满足时，`last_command.verdict` 为 `REFUSED`，
+   `reason` 保留具体原因。该帧不增加应用计数，不延长上次指令期限或重置看门狗。
+   确认零速发送后，下一条合法帧从零限步。非零发送必须由原厂客户端在获锁、连接和
+   封帧后执行 `send_checked` 写前复检，缺少该接口时拒绝运动并请求零速。
+   读取异常暂停输出并请求停车，
+   发送失败检查 `stop_pending`、`stop_error`。TCP 发送成功不代表设备已停稳。
+   本次仅离线验证，未在真机测量制动时延和距离。
+
 `loco_servo` is the streaming counterpart for visual navigation policies. It
 subscribes on Core domain 42 through a loopback-only bridge process. The card defaults to dry run. Start/restart preserve the settings saved by the
 card; action schemas carry no stale defaults that could overwrite the gear form.
@@ -149,6 +202,10 @@ without an applied command. The reader polls every 50 ms. The descriptor caps
 command TTL at 1000 ms. The reader sends zero at the first poll after an applied
 command reaches its effective TTL or its observation reaches 1000 ms, whichever
 comes first. Time already elapsed before receipt counts against both limits.
+Every producer must supply `obs_stamp_ms` for the observation used to compute
+the command. An older mount without `loco_servo.enabled` starts in dry run,
+even if it previously selected live output. A non-boolean `enabled` is logged
+and prevents registration.
 The watchdog counts a strike after 1000 ms without an applied command. Incoming
 commands also have to pass sequence/priority arbitration and base ownership checks.
 Runtime permission revocation disarms the stream and sends zero.
