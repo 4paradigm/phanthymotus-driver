@@ -246,7 +246,9 @@ head bounds, bundled URDF, and live `/robot_description` limits.
 
 `head_servo` is enabled by default (`enabled: true`, `dry_run: false`, capped
 at the hardware-validated `max_wy_rad_s = max_wz_rad_s = 0.30 rad/s` ceiling
-measured on `t-desktop` on 2026-12-28; see `VALIDATION.md`). Operators can
+measured on `t-desktop` on 2026-12-28; see `VALIDATION.md`). Registration
+requires `plugins.head.enabled: true` (matching `head_gesture`), so disabling
+`head` disables all head motion cards. Operators can
 still switch `dry_run: true` via `config` while paused or stopped. On explicit
 zero commands, command TTL/observation expiry, 300 ms watchdog silence, `pause`,
 `stop`, receiver exit, or explicit `head`/`head_gesture` handover, the hold path
@@ -256,7 +258,11 @@ restoring torque rather than drifting with measured motion; stop confirmation
 requires both a matched subscriber and a fresh active
 `head_forward_position_controller`. If `/joint_states` is stale on entry, the
 live path publishes the last verified safe measured pose from the current
-session while surfacing `stop_unconfirmed` and the feedback error. `head`,
+session while surfacing `stop_unconfirmed` and the feedback error; if no
+verified pose was cached yet in the current session (`_last_safe_hold is None`),
+nothing is published (never replaying a previous session's pose), the
+controller retains its last forward-lead setpoint (up to `max_lead_deg` ahead),
+and the card reports `stop_unconfirmed`. `head`,
 `head_gesture`, and `head_servo` share `_head_arb_lock`: explicit `head`
 (`look`/`home`) and `head_gesture` motions pause `head_servo` and refuse
 handover if hold confirmation fails, while explicit `head` / `head_gesture`

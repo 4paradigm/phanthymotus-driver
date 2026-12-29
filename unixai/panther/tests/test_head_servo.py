@@ -218,6 +218,20 @@ class HeadServoSchemaTest(unittest.TestCase):
         self.assertIn("boolean", bad["error"])
         self.assertIs(servo._dry_run, False)
 
+    def test_head_servo_skipped_when_head_disabled(self):
+        device = FakeHeadDevice()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            built = plugins.build_plugins(
+                {"plugins": {"head": {"enabled": False}, "head_servo": {"enabled": True}}},
+                "test",
+                device,
+            )
+        tool_names = [tool["name"] for tool in DriverBundle(built).get_all_tools()]
+        self.assertNotIn("head_servo", tool_names)
+        self.assertIsNone(device._head_servo)
+        self.assertIn("plugins.head is disabled; skipping head_servo registration", buf.getvalue())
+
 
 class HeadServoStreamTest(unittest.TestCase):
     def setUp(self):

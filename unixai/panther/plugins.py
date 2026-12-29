@@ -379,7 +379,12 @@ def build_plugins(config, namespace, device):
         device._loco_relative_move = relative_move
         plugins.append(relative_move)
 
-    if on("head_servo"):
+    if on("head_servo") and not on("head"):
+        print(
+            "[head_servo] plugins.head is disabled; skipping head_servo registration",
+            flush=True,
+        )
+    if on("head") and on("head_servo"):
         from head_servo import HeadServoPlugin
         head_servo = HeadServoPlugin(device, enabled["head_servo"])
         device._head_servo = head_servo

@@ -400,6 +400,11 @@ class ControlStreamPlugin:
                     if self._pending is not None:
                         cmd, received = self._pending
                         explicit_zero = isinstance(cmd, dict) and cmd.get("values") == list(ZERO)
+                        # ControlSink enforces max_delta_per_step (sized as
+                        # acceleration / expected_hz) per admitted frame, so a
+                        # producer sending at max_hz (20 Hz) can ramp at up to
+                        # max_hz / expected_hz (2x) the nominal acceleration
+                        # (matching base_servo).
                         if explicit_zero or now - self._last_apply + 1e-9 >= 1.0 / self._admission_hz:
                             self._pending = None
                             self._accept(cmd, received)
