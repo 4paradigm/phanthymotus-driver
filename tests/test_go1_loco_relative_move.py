@@ -821,8 +821,27 @@ class TestBasePeerArbitration(unittest.TestCase):
         self.assertTrue(card.dispatch("stop_move", {})["ok"])
         client.set_posture = orig_set_posture
 
-        # MOVE_UNCONFIRMED when SDK returns non-dict/None, and watchdog keeps loco busy.
+        # Explicit SDK refusal (e.g. protected posture) surfaces the SDK reason with
+        # PRECONDITION_FAILED and must NOT arm the 0.5 s velocity watchdog.
         orig_move = client.move
+        client.move = lambda *a, **k: {"error": "Robot is in protected posture mode=7; stand up before moving"}
+        refused = loco.dispatch("move", {"vx": 0.2})
+        self.assertFalse(refused["ok"])
+        self.assertEqual(refused["code"], "PRECONDITION_FAILED")
+        self.assertIn("protected posture", refused["error"])
+        self.assertFalse(loco.is_busy())
+        client.move = orig_move
+
+        # STUB mode (client.available = False) must NOT permanently latch _stop_unconfirmed.
+        client.available = False
+        client.stop_reply_override = {"stopped": False, "error": "UDP transport is not sending"}
+        stub_stop = loco.dispatch("stop", {})
+        self.assertTrue(stub_stop["ok"], msg=stub_stop)
+        self.assertFalse(loco.is_busy())
+        client.available = True
+        client.stop_reply_override = None
+
+        # MOVE_UNCONFIRMED when SDK returns non-dict/None, and watchdog keeps loco busy.
         client.move = lambda *a, **k: None
         res = loco.dispatch("move", {"vx": 0.2})
         self.assertFalse(res["ok"])
@@ -2252,6 +2271,15 @@ class TestGo1SdkClientAndPackaging(unittest.TestCase):
         printed_capped = [call.args[0] for call in output.call_args_list]
         self.assertEqual(len(printed_capped), 1)
         self.assertFalse(any(line.startswith("[RelativeMotionData]") for line in printed_capped))
+
+        # Non-finite values in result are caught inside save_motion_diagnostics and still
+        # return a compact summary rather than raising out of the helper.
+        with patch("builtins.print"):
+            nan_summary = lrm.save_motion_diagnostics(
+                Path("/nonexistent"), "go1_nan", "error", {"error": "nan", "val": float("nan")},
+            )
+        self.assertIn("diagnostics_error", nan_summary)
+        self.assertLess(len(json.dumps(nan_summary, ensure_ascii=True)), 600)
 
 
 if __name__ == "__main__":

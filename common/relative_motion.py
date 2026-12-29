@@ -448,11 +448,6 @@ def save_motion_diagnostics(
     """Persist motion diagnostics locally and keep the ACP summary below 600 chars."""
     if status != "error" and not result.get("error"):
         result = {k: v for k, v in result.items() if k != "motion_trace"}
-    payload = json.dumps(
-        {"action_id": action_id, "status": status, "result": result},
-        ensure_ascii=True,
-        allow_nan=False,
-    )
     summary: dict = dict(extra_summary or {})
     for key in ("safety_reason", "stop_confirmed_by_feedback"):
         if key in result:
@@ -464,8 +459,14 @@ def save_motion_diagnostics(
             value = result[key]
             summary[key] = round(value, 4) if isinstance(value, float) else value
 
+    payload = ""
     temporary = None
     try:
+        payload = json.dumps(
+            {"action_id": action_id, "status": status, "result": result},
+            ensure_ascii=True,
+            allow_nan=False,
+        )
         diagnostics_dir.mkdir(parents=True, exist_ok=True)
         destination = diagnostics_dir / f"{action_id}.json"
         temporary = destination.with_suffix(f".{uuid4().hex}.tmp")

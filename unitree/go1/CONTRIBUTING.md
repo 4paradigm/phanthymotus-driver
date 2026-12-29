@@ -80,7 +80,7 @@ def make_plugin(plugin_config, namespace, executor, client):
 **底盘互斥与 `x-resource` 契约**（防止多张底盘卡同写 `HighCmd` 与全局屏障误阻塞）：
 
 - 所有占有物理执行资源的 `type: "actuator"` 控制卡都应在 `inputSchema` 中显式声明真实物理通道 `x-resource`（底盘用 `"base"`、发声用 `"mouth"`、面灯用 `"face_light"`、拍照录像用 `"camera"`）；纯只读不占物理执行通道且保留 `type: "actuator"` 的既有卡（如 `system_health`、`activity_monitor`）保持不声明 `x-resource` 并写明原因，不随意改为 `sensor` 以免放宽 `viewer` 角色权限（详见仓库根 `README_dev.md` 的 *Physical Resources (`x-resource`)*；注意未声明 `x-resource` 的执行卡在 agent-core 资源屏障中对所有资源互斥，因此在长耗时 `loco_relative_move.move` 运行期间会被排队等待，最长 120s，属预期行为）。
-- 凡声明 `x-resource: "base"` 的控制卡，`Go1Bundle` 会按 schema 自动发现并传入 `loco_relative_move` 做驱动内底盘仲裁：`LocoRelativeMovePlugin.__init__` 会在启动时强制校验每个 base peer 实现 `is_busy(snapshot=None)`（含 `stop` 动作的还须实现 `stop_for_handoff()`），缺失直接抛 `TypeError`；运行时由 `Go1Bundle.dispatch()` 通过共享 `common.relative_motion.BasePeerArbitrator`（`rel.peer_base_guard(...)`，与 G1 共用同一仲裁模式）串行化并亲自调用各卡的 `dispatch()`。
+- 凡声明 `x-resource: "base"` 的控制卡，`Go1Bundle` 会按 schema 自动发现并传入 `loco_relative_move` 做驱动内底盘仲裁：`LocoRelativeMovePlugin.__init__` 会在启动时强制校验每个 base peer 实现 `is_busy(snapshot=None)`（含 `stop` 动作的还须实现 `stop_for_handoff()`），缺失直接抛 `TypeError`；运行时由 `Go1Bundle.dispatch()` 通过共享 `common.relative_motion.BasePeerArbitrator`（`rel.peer_base_guard(...)`，与 G1 共用同一仲裁模式）将各底盘卡与 `loco_relative_move` 互斥串行化并亲自调用各卡的 `dispatch()`（注：该仲裁仅针对与 `loco_relative_move` 的互斥与交接，不改变 `loco_relative_move` 空闲时其余既有底盘卡彼此的原有行为）。
 
 `make_plugin` 的入参：`plugin_config` 是 `config.yaml` 里该卡的子 dict；`namespace` 用于填 topic；
 `executor` 是 rclpy executor（可能为 `None`）；`client` 是共享的只读 SDK client。

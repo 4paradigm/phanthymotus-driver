@@ -149,6 +149,14 @@ class LocoPlugin:
         return self.dispatch("stop", {})
 
     def _stop_velocity(self):
+        if getattr(self._client, "available", True) is False:
+            # STUB mode (no robot_interface/hardware): never latch _stop_unconfirmed.
+            with self._tlock:
+                self._stop_unconfirmed = False
+                self._move_busy_until = 0.0
+                self._pending_posture_mode = None
+                self._pending_posture_since = 0.0
+            return True
         try:
             reply = self._client.stop_move()
             confirmed = (isinstance(reply, dict) and reply.get("stopped") is True
@@ -344,11 +352,16 @@ class LocoPlugin:
                 reply = c.move(vx, vy, vyaw)
             except Exception:
                 reply = None
-            finally:
-                # A failed RPC may still have reached the SDK before its deadline.
-                with self._tlock:
-                    self._move_busy_until = time.monotonic() + MOVE_WATCHDOG_S
-            if not isinstance(reply, dict) or reply.get("error"):
+            # Explicit SDK refusal (e.g. protected damp/stand_down posture) never moved
+            # the chassis: surface the actionable reason and do not arm the watchdog.
+            if isinstance(reply, dict) and reply.get("error"):
+                return {"ok": False, "card": CARD_LOCO, "action": action,
+                        "code": "PRECONDITION_FAILED", "error": str(reply["error"])}
+            # Either succeeded or failed ambiguously (timeout/exception, where the RPC
+            # may still have reached the SDK before its deadline): arm the watchdog.
+            with self._tlock:
+                self._move_busy_until = time.monotonic() + MOVE_WATCHDOG_S
+            if not isinstance(reply, dict):
                 return {"ok": False, "card": CARD_LOCO, "action": action,
                         "code": "MOVE_UNCONFIRMED", "error": "SDK did not acknowledge move"}
             return ok({"vx": vx, "vy": vy, "vyaw_deg": vyaw_deg,
