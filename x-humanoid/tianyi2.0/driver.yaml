@@ -53,4 +53,5 @@ cards:
   - { name: ext_mic,            type: sensor }
   - { name: light,              type: actuator }
   - { name: vision_capture,     type: actuator }
+  - { name: press_button,       type: actuator }
   - { name: weigh,              type: actuator }
