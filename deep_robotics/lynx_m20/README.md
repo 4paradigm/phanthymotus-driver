@@ -124,7 +124,7 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 1. 使用受管部署在宿主机预置 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，限制为服务账户可读。容器只读挂载到 `/run/secrets/hikvision`，与可见光共用目录。未配置设备时 Compose 可创建 root 所有的空目录。正式启用前由部署方预置目录与文件并核实服务账户读取权限。不要把凭据写入镜像、YAML 或日志。
 2. 在该目录提供 `m20_hikvision.json`（username 和 password）和设备信任证书 `m20_hikvision_device_cert.pem`。凭据和证书内容不得填入环境变量。不要在共用 `/opt/phanthy-motus/.env` 中写入 `CONFIG_PATH`，它会影响其他 Driver。
 3. 标准服务片段要求同机回环 Core。非回环部署先按下文配置受信任的 HTTPS 与公开 CA。
-4. 确认解析为 Pro 后，通过正式部署使用已有的 `/opt/phanthy-motus/.env`。指定非敏感的 `M20_AUDIO_HOST`（设备 IPv4）和 `M20_AUDIO_TLS_SERVER_NAME`（已核实的证书名称）。
+4. 确认解析为 Pro 后，通过正式部署使用已有的 `/opt/phanthy-motus/.env`。指定非敏感的 `M20_AUDIO_HOST`（设备 IPv4）和 `M20_AUDIO_TLS_SERVER_NAME`（已核实的证书名称）。当前固件的证书只有 CN，因此仅对指定设备名允许 CN 回退。固件提供带匹配 SAN 的证书后应移除此兼容处理并重新验证。
 5. 通过 `M20_MICROPHONE_ENABLED=true` 控制注册。取得独占授权后才可设 `M20_AUDIO_EXCLUSIVE=true`。
 6. 可通过 `M20_AUDIO_SPEAKER_VOLUME` 指定临时硬件音量，填 0 至 70 的十进制整数。未设置时采用镜像默认值 50，格式错误或越界时拒绝开流。
 7. 重部署后核对 MCP 工具清单和原有 Pro 卡片。已注册的卡通过 `info` 返回后端或桥接初始化错误。若显式启用后仍缺卡，检查 Driver 注册日志中的 `Skipping optional audio` 及镜像版本，保持停用并回滚。

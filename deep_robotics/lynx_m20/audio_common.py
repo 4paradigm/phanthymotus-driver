@@ -153,10 +153,12 @@ class AudioActions:
         deferred = False
 
         def run():
+            # Stop never waits for CA parsing. Delivery itself always uses acp_notify.
+            check_on_send = action == "stop" or cancel.is_set()
+            error = None
             try:
-                # CA parsing may block. Keep info and stop available and recheck
-                # cancellation before the first device operation.
-                error = _callback_error() if action == "start" and not cancel.is_set() else None
+                if not check_on_send:
+                    error = _callback_error()
                 with self.lock:
                     if action == "stop":
                         result.update(self.stop(cancel_pending=False))
@@ -178,8 +180,9 @@ class AudioActions:
                 status = "error" if result.get("state") == "error" else "completed"
                 if cancelled and status == "completed":
                     status = "cancelled"
-                # Stop is always admitted, even with invalid callback settings.
-                delivered = not _callback_error() and acp_notify(
+                if check_on_send:
+                    error = _callback_error()
+                delivered = not error and acp_notify(
                     action_id, status, result, self.PREFIX, retries=2, verify_hostname=True)
                 with self._start_intent_lock:
                     self._last_completion = {"action_id": str(action_id), "status": status, "delivered": delivered}

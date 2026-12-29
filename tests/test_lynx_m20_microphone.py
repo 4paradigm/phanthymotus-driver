@@ -42,6 +42,7 @@ class Tests(unittest.TestCase):
         notified = threading.Event()
         with patch.object(card, "_open", side_effect=lambda *a, **k: (
                 release.wait(2), {"state": "running"})[1]), \
+                patch.object(audio_common, "_callback_error", wraps=audio_common._callback_error) as check, \
                 patch.object(audio_common, "SYNC_WAIT", 0.02), \
                 patch.object(audio_common, "acp_notify", side_effect=lambda *a, **k: notified.set() or False) as notify:
             self.assertIn("start", card.get_tool()["inputSchema"]["x-completion"]["actions"])
@@ -64,6 +65,7 @@ class Tests(unittest.TestCase):
             bundle.action_response_sent(marks[0])
             self.assertTrue(notified.wait(1))
             notify.assert_called_once()
+            check.assert_called_once_with()
             self.assertEqual("m20_audio_admitted", marks[0].response_mark)
             self.assertEqual((result["action_id"], "completed"), notify.call_args.args[:2])
             self.assertTrue(wait_for(lambda: card.dispatch("info", {}).get("last_completion")))
