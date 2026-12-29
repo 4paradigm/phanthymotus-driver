@@ -30,7 +30,7 @@ class DeployContract(unittest.TestCase):
     def test_dashboard_fragment(self):
         fragment = (HERE / 'deploy' / 'service.yml').read_text()
         self.check(fragment)
-        self.assertIn('Q1_ENABLE_LIVE_SERVO: ${Q1_ENABLE_LIVE_SERVO:-1}', fragment)
+        self.assertIn('Q1_ENABLE_LIVE_SERVO: ${Q1_ENABLE_LIVE_SERVO:-0}', fragment)
 
     def test_q1_pulse_service_is_packaged(self):
         unit = (HERE / 'deploy/motus-q1-pulse-tcp.service').read_text()
@@ -45,6 +45,7 @@ class DeployContract(unittest.TestCase):
         dockerfile = (HERE / 'Dockerfile').read_text()
         service = (HERE / 'deploy' / 'service.yml').read_text()
         self.assertIn('COPY *.py primebot/q1/', dockerfile)
+        self.assertTrue((HERE / "loco_servo.py").is_file())
         self.assertNotIn('iox_reader', dockerfile)
         self.assertNotIn('iceoryx', dockerfile)
         self.assertNotIn('ipc: host', service)

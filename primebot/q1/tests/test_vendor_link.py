@@ -5,7 +5,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -362,7 +362,7 @@ class VendorLinkTest(unittest.TestCase):
         session = LinkSession(transport, child_events.append, motion)
         conn = Mock()
         try:
-            first = {"seq": 9001, "values": [0.2, 0.0, 0.0]}
+            first = {"seq": 9001, "stamp_ms": time.time() * 1000, "obs_stamp_ms": None, "ttl_ms": 300, "values": [0.2, 0.0, 0.0]}
             self.assertFalse(link.offer_velocity(first))
             link._route(("initialized",))
             link._send_latest_velocity(conn)
@@ -374,6 +374,7 @@ class VendorLinkTest(unittest.TestCase):
             self.assertNotEqual(first_rid, payload["seq"])
 
             session.handle(kind, first_rid, payload, deadline)
+            motion.set_servo_velocity.assert_called_once_with(first, deadline=deadline)
             first_ack = child_events.pop()
             self.assertEqual(first_ack[:2], ("velocity_ack", first_rid))
             link._route(first_ack)
@@ -385,7 +386,7 @@ class VendorLinkTest(unittest.TestCase):
             })
 
             motion.set_servo_velocity.return_value = {"accepted": False, "reason": "base is not ready"}
-            second = {"seq": 9002, "values": [0.0, 0.0, 0.0]}
+            second = {"seq": 9002, "stamp_ms": time.time() * 1000, "obs_stamp_ms": None, "ttl_ms": 300, "values": [0.0, 0.0, 0.0]}
             link.offer_velocity(second)
             link._send_latest_velocity(conn)
             self.assertEqual(conn.send.call_count, 2)
@@ -412,8 +413,8 @@ class VendorLinkTest(unittest.TestCase):
         link = VendorLink(93)
         conn = Mock()
         link._route(("initialized",))
-        first = {"seq": 9101, "values": [0.2, 0.0, 0.0]}
-        second = {"seq": 9102, "values": [0.0, 0.0, 0.0]}
+        first = {"seq": 9101, "stamp_ms": time.time() * 1000, "obs_stamp_ms": None, "ttl_ms": 300, "values": [0.2, 0.0, 0.0]}
+        second = {"seq": 9102, "stamp_ms": time.time() * 1000, "obs_stamp_ms": None, "ttl_ms": 300, "values": [0.0, 0.0, 0.0]}
         self.assertTrue(link.offer_velocity(first))
         conn.send.side_effect = lambda _message: self.assertTrue(link.offer_velocity(second))
 
@@ -421,6 +422,24 @@ class VendorLinkTest(unittest.TestCase):
 
         self.assertEqual(link._velocity_inflight[1], first["seq"])
         self.assertEqual(link._velocity_latest[1], second)
+
+    def test_velocity_deadline_preserves_remaining_command_and_observation_age(self):
+        for values, stamp_ms, obs_ms, expected in [
+            ([0.2, 0.0, 0.0], 9805, 9990, 10.005),
+            ([0.2, 0.0, 0.0], 9990, 9501, 10.001),
+            ([0.0, 0.0, 0.0], 9990, 9000, 10.190),
+            ([0.2, 0.0, 0.0], 9700, 9990, 10.0),
+        ]:
+            with self.subTest(values=values, stamp_ms=stamp_ms, obs_ms=obs_ms):
+                link, conn = VendorLink(93), Mock()
+                link._route(("initialized",))
+                frame = {"seq": 1, "stamp_ms": stamp_ms, "obs_stamp_ms": obs_ms,
+                         "ttl_ms": 200, "values": values}
+                link.offer_velocity(frame)
+                with patch("vendor_link.time.time", return_value=10.0), \
+                     patch("vendor_link.time.monotonic", return_value=10.0):
+                    link._send_latest_velocity(conn)
+                self.assertAlmostEqual(conn.send.call_args.args[0][3], expected)
 
     def test_a_dead_link_reports_its_running_motion_as_unknown(self):
         link = VendorLink(93, target=lost_link)

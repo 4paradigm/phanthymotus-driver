@@ -1987,8 +1987,8 @@ The chain, in order:
 | 1 | schema / mode / dof against the descriptor | **REJECTED** |
 | 2 | ttl expiry, stale observation, seq regression | **DROPPED** |
 | 3 | priority arbitration between sources | **DROPPED** |
-| 4 | `max_delta_per_step` | **CLAMPED** (applied) |
-| 5 | position bounds, `max_velocity` | **REJECTED** |
+| 4 | `max_delta_per_step` and radial norm envelope | **CLAMPED** (applied) |
+| 5 | position bounds, radial norm, `max_velocity` | **REJECTED** |
 | 6 | collision re-validation | *not implemented — see below* |
 | 7 | per-axis force-torque threshold | **ABORTED** |
 | 8 | continuity / committed window | *your controller's job — see below* |

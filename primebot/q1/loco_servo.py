@@ -144,7 +144,7 @@ class LocoServoCard:
         self.context = ros.ctx_core
         self.stream = self.topic = self.node = None
         self.paused = False
-        self.hardware_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "1").strip() == "1"
+        self.hardware_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
         self._dropped_frames = 0
         self._dropped_frame_reasons = {}
 
@@ -153,7 +153,7 @@ class LocoServoCard:
 
     def get_tools(self):
         schema = action_schema({
-            "start": ([], "Subscribe to the connected velocity stream. Live vendor output is enabled by default; set Q1_ENABLE_LIVE_SERVO=0 for dry-run."),
+            "start": ([], "Subscribe to the connected velocity stream. Dry-run is the default; set Q1_ENABLE_LIVE_SERVO=1 explicitly for live output."),
             "stop": ([], "Stop the stream and command zero velocity."),
             "info": ([], "Read stream state, active source, last command and output."),
             "pause": ([], "Pause the stream and send a live zero velocity while keeping the subscription."),
@@ -169,7 +169,7 @@ class LocoServoCard:
         definition = tool(
             self.PREFIX,
             "actuator",
-            "Q1 base velocity servo for continuous control. The input is a motus.control/1 twist stream; live motion is enabled by default. Set Q1_ENABLE_LIVE_SERVO=0 for dry-run.",
+            "Q1 base velocity servo for continuous control. The input is a motus.control/1 twist stream; dry-run is the default. Set Q1_ENABLE_LIVE_SERVO=1 explicitly for live motion.",
             schema,
             topic_in=[{
                 "format": "control/velocity",
@@ -296,13 +296,13 @@ class LocoServoCard:
                     self.stream.watchdog()
                 except Exception as exc:
                     print(f"[loco_servo] zero on pause failed: {exc}", flush=True)
-        return {"state": "paused", "paused": True, "input_topic": self.topic}
+        return {"state": "ready", "paused": True, "input_topic": self.topic}
 
     def _resume(self):
         if self.stream is None:
             return {"state": "idle", "paused": False}
         self.paused = False
-        return {"state": "running", "paused": False, "input_topic": self.topic,
+        return {"state": "ready", "paused": False, "input_topic": self.topic,
                 "dry_run": self.stream.dry_run, "control_interface": self._descriptor()}
 
     def dispatch(self, action, args):
@@ -352,5 +352,5 @@ class LocoServoCard:
                 return {"state": "error", "message": f'Unable to subscribe to velocity stream: {exc}'}
             self.stream, self.topic = stream, topic
             self.paused = False
-            return {"state": "running", "input_topic": topic, "dry_run": dry_run,
+            return {"state": "ready", "input_topic": topic, "dry_run": dry_run,
                     "control_interface": self._descriptor()}

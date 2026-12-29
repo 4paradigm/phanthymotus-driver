@@ -191,7 +191,7 @@ class AdmissionTest(unittest.TestCase):
 
 
 class CardTest(unittest.TestCase):
-    def test_schema_defaults_to_live_with_explicit_dry_run(self):
+    def test_schema_defaults_to_dry_run_with_explicit_live_output(self):
         with patch.dict(os.environ, {"Q1_ENABLE_LIVE_SERVO": "0"}, clear=True):
             dry_card = LocoServoCard(Mock(), Mock())
         self.assertFalse(dry_card.hardware_enabled)
@@ -203,8 +203,8 @@ class CardTest(unittest.TestCase):
         self.assertEqual(definition["name"], LocoServoCard.PREFIX)
         self.assertEqual(definition["topic_in"][0]["format"], "control/velocity")
         self.assertIn("Q1 base velocity servo", definition["description"])
-        self.assertIn("Q1_ENABLE_LIVE_SERVO=0", definition["description"])
-        self.assertTrue(card.hardware_enabled)
+        self.assertIn("Q1_ENABLE_LIVE_SERVO=1", definition["description"])
+        self.assertFalse(card.hardware_enabled)
         self.assertIn("motus.control/1 twist [vx, vy, vz, wx, wy, wz]", definition["topic_in"][0]["desc"])
         self.assertNotIn("dry_run", schema["properties"])
         self.assertNotIn("input_topic", schema["properties"])
@@ -221,8 +221,8 @@ class CardTest(unittest.TestCase):
         self.assertNotIn("start", schema["x-action-params"])
         self.assertNotIn("stop", schema["x-action-params"])
         status = card.dispatch("info", {})
-        self.assertTrue(status["live_enabled"])
-        self.assertFalse(status["dry_run"])
+        self.assertFalse(status["live_enabled"])
+        self.assertTrue(status["dry_run"])
         self.assertFalse(status["envelope_validated_on_q1"])
         self.assertFalse(status["deadband_validated_on_q1"])
         self.assertEqual(status["control_interface"], DESCRIPTOR)
@@ -241,12 +241,12 @@ class CardTest(unittest.TestCase):
         with patch.object(card, "_subscription_node", return_value=Mock()):
             card.hardware_enabled = False
             result = card.dispatch("start", {"input_topic": "/test"})
-            self.assertEqual(result["state"], "running")
+            self.assertEqual(result["state"], "ready")
             self.assertTrue(result["dry_run"])
             card.stop()
             card.hardware_enabled = True
             result = card.dispatch("start", {"input_topic": "/test"})
-            self.assertEqual(result["state"], "running")
+            self.assertEqual(result["state"], "ready")
             self.assertFalse(result["dry_run"])
             card.stop()
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
@@ -309,7 +309,7 @@ class CardTest(unittest.TestCase):
         stream = VelocityStream(clock=lambda: now, wall_clock=lambda: now + 10, dry_run=True)
         fake_modules = {name: Mock() for name in ("rclpy.clock", "rclpy.qos", "std_msgs.msg")}
         with patch.dict(sys.modules, fake_modules), patch("loco_servo.VelocityStream", return_value=stream):
-            self.assertEqual(card.dispatch("start", {"input_topic": "/test"})["state"], "running")
+            self.assertEqual(card.dispatch("start", {"input_topic": "/test"})["state"], "ready")
         self.addCleanup(card.stop)
         node.create_timer.assert_called_once()
         period, tick = node.create_timer.call_args.args
@@ -365,14 +365,14 @@ class CardTest(unittest.TestCase):
         stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20., dry_run=True)
         with patch.object(card, "_subscription_node", return_value=node), \
              patch("loco_servo.VelocityStream", return_value=stream):
-            self.assertEqual(card.dispatch("start", {"input_topic": "/test"})["state"], "running")
+            self.assertEqual(card.dispatch("start", {"input_topic": "/test"})["state"], "ready")
             card._receive(stream, json.dumps(command()))
             before_pause = stream.velocity
-            self.assertEqual(card.dispatch("pause", {}), {"state": "paused", "paused": True, "input_topic": "/test"})
+            self.assertEqual(card.dispatch("pause", {}), {"state": "ready", "paused": True, "input_topic": "/test"})
             card._receive(stream, json.dumps(command(2, values=[.30, 0, 0, 0, 0, 0])))
             self.assertEqual(stream.velocity, before_pause)
             self.assertEqual(card.dispatch("info", {})["state"], "paused")
-            self.assertEqual(card.dispatch("start", {})["state"], "running")
+            self.assertEqual(card.dispatch("start", {})["state"], "ready")
             card._receive(stream, json.dumps(command(3)))
             self.assertEqual(stream.sink.stats()["active"], True)
             ros.executor_core.remove_node.assert_not_called()
@@ -387,10 +387,10 @@ class CardTest(unittest.TestCase):
         next_stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20., dry_run=True)
         with patch("loco_servo.VelocityStream", side_effect=[stream, next_stream]), \
              patch.object(card, "_subscription_node", side_effect=[node, next_node]):
-            self.assertEqual(card.dispatch("start", {"input_topic": "/first"})["state"], "running")
+            self.assertEqual(card.dispatch("start", {"input_topic": "/first"})["state"], "ready")
             self.assertEqual(card.dispatch("pause", {})["input_topic"], "/first")
             result = card.dispatch("start", {"input_topic": "/second"})
-            self.assertEqual(result["state"], "running")
+            self.assertEqual(result["state"], "ready")
             self.assertEqual(result["input_topic"], "/second")
             self.assertIs(card.stream, next_stream)
             self.assertEqual(card.topic, "/second")
@@ -421,7 +421,7 @@ class CardTest(unittest.TestCase):
             self.assertEqual(card.dispatch("stop", {}), {"state": "idle"})
             ros.executor_core.remove_node.assert_called_once_with(node)
             node.destroy_node.assert_called_once()
-            self.assertEqual(card.dispatch("start", {"input_topic": "/next"})["state"], "running")
+            self.assertEqual(card.dispatch("start", {"input_topic": "/next"})["state"], "ready")
             card._receive(stream, json.dumps(command(2)))
             info = card.dispatch("info", {})
             self.assertEqual(info["dropped_frame_reasons"]["stale_subscription"], 1)
@@ -455,11 +455,11 @@ class VendorLinkIntegrationTest(unittest.TestCase):
         with patch.dict(sys.modules, fake_modules), patch("loco_servo.time.time", lambda: now):
             card.hardware_enabled = False
             params = {"input_topic": "/test"}
-            self.assertEqual(card.dispatch("start", params)["state"], "running")
+            self.assertEqual(card.dispatch("start", params)["state"], "ready")
             self.assertTrue(card.dispatch("info", {})["dry_run"])
             card.stop()
             card.hardware_enabled = True
-            self.assertEqual(card.dispatch("start", params)["state"], "running")
+            self.assertEqual(card.dispatch("start", params)["state"], "ready")
             self.assertFalse(card.dispatch("info", {})["dry_run"])
             node = ros.rclpy.create_node.return_value
             node.create_publisher.assert_not_called()

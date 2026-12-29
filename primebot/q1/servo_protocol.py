@@ -12,9 +12,8 @@ MAX_ACCEL_STEP = 0.20
 MAX_LINEAR_SPEED = 0.30
 MAX_YAW_SPEED = 0.30
 MAX_AGE_MS = 300
-# Navi's object detections arrive at roughly 4 Hz on Q1. Keep the command
-# watchdog at 300 ms so a broken command stream still brakes quickly, but allow
-# one detector interval plus scheduling jitter for the observation timestamp.
+# Provisional observation budget for commissioning. Q1 detector cadence and
+# end-to-end image age still require measurement before envelope validation.
 MAX_OBSERVATION_AGE_MS = 500
 FUTURE_TOLERANCE_MS = 50
 
@@ -22,7 +21,8 @@ FUTURE_TOLERANCE_MS = 50
 def validate_frame(frame):
     """Validate only the serialized frame shape crossing into the vendor link.
 
-    Time and motion-envelope policy is enforced once by ControlSink. A stop frame may
+    ControlSink admits time and motion-envelope policy. The vendor link preserves
+    the remaining command and observation lifetime across its queue and RPCs. A stop frame may
     carry ``obs_stamp_ms=None`` because it is a driver-generated primitive and
     has no sensor observation to timestamp.
     """

@@ -12,7 +12,7 @@ import time
 from collections import deque
 from uuid import uuid4
 
-from servo_protocol import MAX_AGE_MS
+from servo_protocol import MAX_AGE_MS, MAX_OBSERVATION_AGE_MS
 
 BMS_TOPIC = "/aima/hal/bms/state"
 RESTART_DELAY_S = 5
@@ -58,7 +58,7 @@ class LinkSession:
                     if self.motion is None:
                         result = {"accepted": False, "reason": "Q1 motion controller is unavailable"}
                     else:
-                        result = self.motion.set_servo_velocity(payload)
+                        result = self.motion.set_servo_velocity(payload, deadline=deadline)
             except Exception as exc:  # malformed frames must not kill the vendor link
                 result = {"accepted": False, "reason": str(exc)}
             self.send(("velocity_ack", rid, result))
@@ -555,7 +555,11 @@ class VendorLink:
             seq, command = self._velocity_latest
             self._velocity_latest = None
             self._velocity_inflight = (seq, command["seq"])
-            deadline = time.monotonic() + MAX_AGE_MS / 1000
+            expires_ms = command["stamp_ms"] + min(command["ttl_ms"], MAX_AGE_MS)
+            if any(command["values"]) and command["obs_stamp_ms"] is not None:
+                expires_ms = min(expires_ms, command["obs_stamp_ms"] + MAX_OBSERVATION_AGE_MS)
+            remaining_ms = min(MAX_AGE_MS, expires_ms - time.time() * 1000)
+            deadline = time.monotonic() + max(0.0, remaining_ms / 1000)
         # Keep the shared lock out of the potentially blocking pipe write. The
         # inflight marker prevents a newer frame from overtaking this one.
         try:

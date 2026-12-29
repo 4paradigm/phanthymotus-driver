@@ -118,7 +118,7 @@ The descriptor leaves `min_magnitude` at zero because Q1 deadband has not been
 measured; gait deadband handling remains with the controller. The `0.20` step
 value is an estimated `MAX_ACCEL_STEP`, not a measured deadband.
 
-`start` defaults to live vendor output. Set `Q1_ENABLE_LIVE_SERVO=0` for dry-run.
+`start` defaults to dry-run. Set `Q1_ENABLE_LIVE_SERVO=1` explicitly for attended Q1 commissioning.
 Only use live mode during attended commissioning with a clear movement area and
 an operator at the emergency stop.
 Agent Core starts connected cards with their input topic and does not forward
@@ -148,9 +148,9 @@ on a Q1 or confirmed against a Q1 vendor safety specification.
 | Minimum command magnitude | `0` | Q1 deadband has not been measured; controller owns gait deadband |
 | Linear and yaw caps | `0.30 m/s` and `0.30 rad/s` | Initial software envelope, not Q1-validated |
 | Command lease | `300 ms` | Starting value copied from the R1 watchdog, not Q1-validated |
-| Observation age | `500 ms` | Matches Q1 Navi object-detection cadence; independent from the command watchdog |
+| Observation age | `500 ms` | Provisional commissioning budget; Q1 detection cadence and image age remain unmeasured |
 
-At the linear cap, the 300 ms command lease permits 9 cm of constant-speed travel before braking. Observation age is intentionally 500 ms because Q1 object detections arrive at about 4 Hz; the shorter lease still zeros the output when commands stop.
+At the linear cap, the 300 ms command lease permits 9 cm of constant-speed travel before braking. Observation freshness uses a separate provisional 500 ms budget. Q1 detection cadence and transport jitter remain to be measured.
 The software envelope and deadband remain unvalidated on Q1. `info` reports
 `envelope_validated_on_q1=false` and `deadband_validated_on_q1=false` until an
 attended commissioning run records live start and motion, stream-loss/watchdog
@@ -860,7 +860,7 @@ docker run --rm --network none -e Q1_RUN_DDS_TESTS=1 \
   <driver image> /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py
 ```
 
-The image registers ROS 2 and both installed overlays through environment variables,
+The image registers ROS 2 and both installed overlays through environment variables and
 `.pth` files. Direct `/usr/bin/python3` calls can import `rclpy`, `aimdk_msgs` and
 `audio_msgs` even when a runner replaces `PYTHONPATH`.
 ## joints card

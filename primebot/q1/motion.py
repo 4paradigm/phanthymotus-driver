@@ -18,8 +18,7 @@ from aimdk_msgs.msg import (CommonState, JointCommand, JointStateArray, McAction
 from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource
 
 SOURCE = "phanthymotus_q1"
-WALK = "BIPED_WALK_RUN"
-WALK_ACTION = 1002
+WALK, WALK_ACTION = waist.WALK
 # Returning 60° at the 0.6 rad/s cosine peak takes up to 2.74 s. Settling and all
 # WALK request/confirmation calls share the same 6 s, leaving 1 s for executor
 # shutdown before the parent terminates the child at 7 s.
@@ -28,8 +27,7 @@ SHUTDOWN_BUDGET_S = 6
 # Until then the MC ignores hold frames and stop_move cannot interrupt the wait.
 ENTRY_WAIT_S = 2
 # Stationary biped modes with a direct SDK transition to WALK.
-STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_UPPER",
-                  "BIPED_WALK_RUN_DEFAULT", "BIPED_BLIND_TERRAIN", "BIPED_RUN"}
+STANDING_MODES = waist.STANDING_MODES
 ZERO = (0.0, 0.0, 0.0)
 SERVO_LEASE_S = MAX_AGE_MS / 1000
 SERVO_REFRESH_S = 0.05
@@ -87,7 +85,8 @@ class MotionController:
         self.servo_last_publish = 0.0
         self.servo_last_seq = -1
         self.servo_rearm_required = False
-        self.servo_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "1").strip() == "1"
+        # Keep the child gate because it owns the final vendor publication path.
+        self.servo_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
         self.servo_external_motion = False
         # A continuous command may arrive while Q1 is safely standing in a
         # non-WALK biped mode. Mode switching is asynchronous so the vendor
@@ -474,10 +473,10 @@ class MotionController:
         if info.action_desc != WALK or info.status.value != McActionStatus.RUNNING:
             raise ValueError("Q1 未处于已就绪的 WALK 模式；请先通过 loco 卡切换并站稳")
 
-    def set_servo_velocity(self, frame):
+    def set_servo_velocity(self, frame, *, deadline):
         """Apply the vendor motion gate to a structurally valid Driver frame."""
         if not self.servo_enabled:
-            return {"accepted": False, "reason": "Q1_ENABLE_LIVE_SERVO=1 未启用，实机速度入口保持关闭"}
+            return {"accepted": False, "reason": "Q1_ENABLE_LIVE_SERVO 未设置为 1，实机速度入口保持关闭"}
         reason = validate_frame(frame)
         if reason:
             return {"accepted": False, "reason": reason}
@@ -509,6 +508,8 @@ class MotionController:
                 # can take longer than the 300 ms servo lease. Start it once,
                 # keep output stopped until WALK is confirmed, and let the
                 # next fresh command acquire the vendor input source.
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("速度帧在厂家进程中已过期")
                 try:
                     self._servo_ready()
                 except ValueError as exc:
@@ -525,14 +526,18 @@ class MotionController:
                 if getattr(self, "servo_transitioning", False):
                     return {"accepted": False,
                             "reason": "Q1 正在切换到已就绪的 WALK 模式，请保持发送新鲜速度帧"}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("速度帧在厂家进程中已过期")
                 if not self.servo_active:
                     self.input_source(McInputAction.INPUTACTION_ADD, timeout_ms=int(SERVO_LEASE_S * 1000),
-                                      call_timeout_sec=SERVO_SOURCE_RPC_TIMEOUT_S)
+                                      call_timeout_sec=min(SERVO_SOURCE_RPC_TIMEOUT_S, remaining))
                     self.servo_active = True
-                    # The parent link's deadline and ControlSink admission cover
-                    # command freshness; do not duplicate that policy here.
+                now = time.monotonic()
+                if now >= deadline:
+                    raise TimeoutError("速度帧在申请底盘控制权期间已过期")
                 self.servo_velocity = (vx, vy, wz)
-                self.servo_deadline = time.monotonic() + SERVO_LEASE_S
+                self.servo_deadline = min(deadline, now + SERVO_LEASE_S)
                 self._publish_servo_locked()
                 return {"accepted": True}
             except Exception as exc:

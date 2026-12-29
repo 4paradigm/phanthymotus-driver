@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 from types import ModuleType
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -84,7 +85,7 @@ class MotionServoOwnershipTest(unittest.TestCase):
         from loco_servo import LocoServoCard
 
         module = load_motion_module()
-        for environment, expected in (({}, True), ({"Q1_ENABLE_LIVE_SERVO": "1"}, True),
+        for environment, expected in (({}, False), ({"Q1_ENABLE_LIVE_SERVO": "1"}, True),
                                       ({"Q1_ENABLE_LIVE_SERVO": "0"}, False)):
             with self.subTest(environment=environment), patch.dict(os.environ, environment, clear=True), \
                  patch.object(module.rclpy, "create_node", return_value=Mock()), \
@@ -196,7 +197,7 @@ class MotionServoOwnershipTest(unittest.TestCase):
                 controller.input_source = Mock()
                 frame = {"seq": 11, "values": list(velocity)}
                 with patch.object(module, "validate_frame", return_value=None):
-                    reply = controller.set_servo_velocity(frame)
+                    reply = controller.set_servo_velocity(frame, deadline=time.monotonic() + 1)
                 self.assertFalse(reply["accepted"])
                 self.assertIn("loco", reply["reason"])
                 controller.publish.assert_not_called()
@@ -207,8 +208,8 @@ class MotionServoOwnershipTest(unittest.TestCase):
         controller = self.controller(motion_module)
         frame = {"seq": 11, "values": [0.2, 0.0, 0.0]}
         with patch.object(motion_module, "validate_frame", return_value=None):
-            rejected = controller.set_servo_velocity(frame)
-            replayed = controller.set_servo_velocity(frame)
+            rejected = controller.set_servo_velocity(frame, deadline=time.monotonic() + 1)
+            replayed = controller.set_servo_velocity(frame, deadline=time.monotonic() + 1)
 
         self.assertFalse(rejected["accepted"])
         self.assertIn("姿态动作", rejected["reason"])
@@ -378,7 +379,7 @@ class MotionServoOwnershipTest(unittest.TestCase):
              patch.object(controller, "standing_mode", return_value=info), \
              patch.object(controller, "_start_servo_transition_locked") as start, \
              patch.object(motion_module, "validate_frame", return_value=None):
-            result = controller.set_servo_velocity(frame)
+            result = controller.set_servo_velocity(frame, deadline=time.monotonic() + 1)
 
         self.assertFalse(result["accepted"])
         self.assertIn("切换到已就绪的 WALK", result["reason"])
@@ -393,7 +394,7 @@ class MotionServoOwnershipTest(unittest.TestCase):
         frame = {"seq": 11, "values": [0.0, 0.0, 0.0]}
         with patch.object(controller, "_cancel_servo_transition_locked") as cancel, \
              patch.object(motion_module, "validate_frame", return_value=None):
-            result = controller.set_servo_velocity(frame)
+            result = controller.set_servo_velocity(frame, deadline=time.monotonic() + 1)
 
         self.assertTrue(result["accepted"])
         self.assertTrue(result["stopped"])
@@ -424,13 +425,44 @@ class MotionServoOwnershipTest(unittest.TestCase):
              patch.object(controller, "input_source") as input_source, \
              patch.object(controller, "_publish_servo_locked"), \
              patch.object(motion_module, "validate_frame", return_value=None):
-            result = controller.set_servo_velocity(frame)
+            result = controller.set_servo_velocity(frame, deadline=time.monotonic() + 1)
 
         self.assertTrue(result["accepted"])
         input_source.assert_called_once_with(
             motion_module.McInputAction.INPUTACTION_ADD, timeout_ms=300,
             call_timeout_sec=motion_module.SERVO_SOURCE_RPC_TIMEOUT_S)
         self.assertIs(type(input_source.call_args.kwargs["timeout_ms"]), int)
+
+    def test_servo_keeps_the_boundary_deadline_after_acquiring_the_source(self):
+        module = load_motion_module()
+        for rpc_elapsed, accepted in ((0.01, True), (0.03, False)):
+            with self.subTest(rpc_elapsed=rpc_elapsed):
+                controller = self.controller(module)
+                controller.servo_external_motion = False
+                now = [10.0]
+                events = []
+
+                def source(action, **options):
+                    events.append((action, options))
+                    if action == module.McInputAction.INPUTACTION_ADD:
+                        now[0] += rpc_elapsed
+
+                controller.input_source = source
+                controller.publish = Mock()
+                frame = {"seq": 11, "values": [0.2, 0.0, 0.0]}
+                with patch.object(controller, "_servo_ready"), \
+                     patch.object(module, "validate_frame", return_value=None), \
+                     patch.object(module.time, "monotonic", side_effect=lambda: now[0]):
+                    result = controller.set_servo_velocity(frame, deadline=10.025)
+
+                self.assertEqual(result["accepted"], accepted)
+                self.assertAlmostEqual(events[0][1]["call_timeout_sec"], 0.025)
+                if accepted:
+                    self.assertEqual(controller.servo_deadline, 10.025)
+                    controller.publish.assert_called_once_with((0.2, 0.0, 0.0))
+                else:
+                    self.assertFalse(controller.servo_active)
+                    self.assertTrue(all(call.args[0] == module.ZERO for call in controller.publish.call_args_list))
 
     def test_servo_source_cleanup_uses_a_short_rpc_timeout(self):
         motion_module = load_motion_module()

@@ -698,7 +698,8 @@ class ControlSink:
             if norm(current) <= radial.max_norm:
                 continue
             if step_bounds is None:
-                scaled = candidate(radial.max_norm / norm(current))
+                # Leave rounding room for the strict hard-limit check below.
+                scaled = candidate(radial.max_norm * (1.0 - 1e-12) / norm(current))
             else:
                 # The previous applied vector is in the step box and has
                 # already passed this radial envelope. The closest-to-zero
