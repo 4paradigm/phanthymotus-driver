@@ -128,7 +128,7 @@ class ISWClient:
     ) -> dict:
         action = endpoint.rsplit("/", 1)[-1]
         req_timeout = self.timeout if timeout is None else timeout
-        if method.upper() == "POST":
+        if method.upper() == "POST" and body is not None:
             payload_bytes = json.dumps({"id": 0, **(body or {})}, ensure_ascii=False).encode("utf-8")
             target = Request(
                 f"{self.base_url}/v1/{endpoint}",
@@ -143,6 +143,8 @@ class ISWClient:
                     encoded[key] = _encode_query_value(value)
             query = urlencode(encoded)
             target = f"{self.base_url}/v1/{endpoint}?{query}"
+            if method.upper() == "POST":
+                target = Request(target, data=b"", method="POST")
         try:
             with self.opener.open(target, timeout=req_timeout) as response:
                 limit = 4 * 1024 * 1024
@@ -668,6 +670,28 @@ class ISWDevice:
 
     # ── Execution & safety helpers ───────────────────────────────────────────
 
+    def run_script(self, path):
+        def prepare():
+            if self.readonly:
+                raise ValueError("当前为只读模式，禁止执行脚本")
+            try:
+                content = path.read_bytes().decode("utf-8-sig")
+            except UnicodeDecodeError:
+                raise ValueError("请上传 UTF-8 编码的脚本") from None
+            except OSError:
+                raise ValueError("无法读取已上传的脚本") from None
+            if not content.strip() or "\x00" in content:
+                raise ValueError("脚本为空或含有无效字符")
+            self._require_device_status(("200", "idle"), "仪器未空闲，禁止执行脚本")
+            if self.readonly:
+                raise ValueError("当前为只读模式，禁止执行脚本")
+            return {"language": "", "scriptName": path.name, "scriptContent": content}
+
+        return self._start_async_control(
+            "experiment_script", "run_script", "LhsInstrument/RunScriptByContent",
+            method="POST", prepare_params=prepare,
+        )
+
     def _require_device_status(self, allowed: tuple[str, ...], message: str) -> dict:
         device = self._dispatch_sensor("device_status", {})
         # V16 p.217-218: 100=未复位, 200/Idle=空闲, 300=运行, 400=暂停, 500=错误, 600=复位, 700=阻塞
@@ -699,6 +723,7 @@ class ISWDevice:
         method: str = "GET",
         body: dict | None = None,
         readback: tuple[str, str, object] | None = None,
+        prepare_params=None,
     ) -> dict:
         if not self.lock.acquire(blocking=False):
             raise ValueError("另一个设备动作正在执行")
@@ -706,6 +731,8 @@ class ISWDevice:
             # Capture the target client while holding self.lock so reconfigure() cannot swap
             # self.client underneath an in-flight write or its follow-up readback.
             client = self._snapshot_client()
+            if prepare_params is not None:
+                params = prepare_params()
         except Exception:
             self.lock.release()
             raise
@@ -1011,4 +1038,4 @@ def build_plugins(config: dict) -> list[PrepALLCard]:
         control_timeout_s=control_timeout_s,
     )
     acp_timeout = int(control_timeout_s) + int(timeout_s) + 30
-    return [PrepALLCard(name, spec, backend, mode, acp_timeout=acp_timeout) for name, spec in CARD_SPECS.items()] + [HistoryCard(backend), ScriptCard()]
+    return [PrepALLCard(name, spec, backend, mode, acp_timeout=acp_timeout) for name, spec in CARD_SPECS.items()] + [HistoryCard(backend), ScriptCard(backend, acp_timeout)]

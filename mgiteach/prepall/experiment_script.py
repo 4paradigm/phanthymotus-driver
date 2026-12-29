@@ -1,10 +1,11 @@
-"""Report a staged upload without opening, importing or running its contents."""
+"""Check staged uploads locally or submit an explicitly selected script to ISW."""
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
 from common import file_intake
 from common.vendor_runtime import tool
+from schemas import RESOURCE_DECK, _str_select
 
 
 # All uploads enter through the single driver process's ThreadingHTTPServer.
@@ -31,6 +32,14 @@ class ScriptCard:
     name = PREFIX = "experiment_script"
     stopped = False
 
+    def __init__(self, backend=None, acp_timeout=180):
+        self.backend = backend
+        self.acp_timeout = acp_timeout
+
+    def response_sent(self, action_id):
+        if self.backend is not None:
+            self.backend.response_sent(action_id)
+
     def start(self):
         self.stopped = False
 
@@ -38,14 +47,20 @@ class ScriptCard:
         self.stopped = True
 
     def get_tool(self):
-        return tool(self.name, "actuator", "Upload an experiment script to driver storage without overwriting existing scripts", {
+        return tool(self.name, "actuator", "Check an upload locally or submit a trusted script to the physical instrument.", {
             "type": "object", "required": ["action", "script_file"],
+            "x-resource": RESOURCE_DECK,
+            "x-is-dangerous": True,
+            "x-completion": {"actions": ["run_script"], "timeout": self.acp_timeout},
             "properties": {
-                "action": {"type": "string", "enum": ["check_upload"]},
+                "action": _str_select([
+                    ("check_upload", "Check upload"),
+                    ("run_script", "Run script on instrument"),
+                ], "Only run_script sends content to ISW", default="check_upload"),
                 "script_file": {
                     "type": "string", "format": "file", "uploadTo": "mcp",
                     "x-drop-file": True, "maxBytes": file_intake.DEFAULT_MAX_BYTES,
-                    "description": "Drop or choose one script. Check upload only, never execute.",
+                    "description": "Drop or choose one script. Only run trusted files.",
                 },
             },
         })
@@ -57,7 +72,7 @@ class ScriptCard:
             if action != "info":
                 getattr(self, action)()
             return {"state": "idle" if self.stopped else "ready", "busy": False}
-        if self.stopped or action != "check_upload":
+        if self.stopped or action not in ("check_upload", "run_script"):
             raise ValueError("脚本卡已停止或操作不支持")
         raw = args.get("script_file")
         if not isinstance(raw, str) or not raw:
@@ -75,4 +90,8 @@ class ScriptCard:
                 raise ValueError
         except (OSError, RuntimeError, ValueError):
             raise ValueError("文件无效或不存在，请重新上传") from None
+        if action == "run_script":
+            if self.backend is None:
+                raise ValueError("尚未配置 ISW")
+            return self.backend.run_script(path)
         return {"name": path.name, "bytes": size, "path": str(path), "message": "已保存，未执行"}

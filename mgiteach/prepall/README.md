@@ -20,7 +20,13 @@ Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/ser
 
 `live_readonly` 与 `live` 两种模式均注册与 `driver.yaml` 完全一致的 **12 张卡片**；卡片命名遵循仓库惯例不带驱动前缀（Agent Core 自动挂载 `mcp__mgiteach-prepall-driver__<card>__<action>` 命名空间）：
 
-### 实验脚本执行卡 experiment_script
+### 实验脚本上传与执行 experiment_script
+
+默认操作为“检查上传”。选择“执行脚本（实机）”（`run_script`）会将已上传的 UTF-8 脚本提交给 ISW，可能直接启动仪器。仅执行已审核的可信脚本。驱动需配置 ISW 地址并处于 `live` 模式，仪器须空闲。旧动作 `simulate_execution` 已停用，不会自动转换为实机执行。
+
+驱动按接口参数表调用 `POST /v1/LhsInstrument/RunScriptByContent`，查询参数包含 `id=0`、空的 `language`、文件名 `scriptName` 和脚本正文 `scriptContent`。正文可能进入服务器或代理的 URL 日志，请勿包含密钥。上传大小限制与服务端 URL 长度限制相互独立，较长脚本可能被拒绝。
+
+提交后通过 ACP 异步返回结果。`confirmed` 仅表示 ISW 确认请求成功，实验进度和最终结果请在 ISW 核实。超时或结果不明确时不会自动重试，请先核对仪器状态，避免重复运行。
 
 将一个非空脚本拖到卡片，或点击“选择文件”，立即通过 Agent Core 上传至驱动。单文件上限 64 MiB，不限制扩展名。按存储文件名跨日期查重，不区分大小写。同名时拒绝覆盖，可改名另存或取消。点击“检查上传”（check_upload）仅检查已上传文件，返回文件名、大小和驱动内路径，不解析、运行或下发脚本。需配套支持 x-drop-file 的画布。
 
@@ -72,9 +78,9 @@ Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/ser
 
 ## ISW 状态联调与 Web 配置（默认 `live_readonly`）
 
-镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 120`）。支持以下两种方式配置 ISW 地址与运行模式（供 10 张设备卡和历史同步共用）：
+镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 120`）。支持以下两种方式配置 ISW 地址与运行模式（供 10 张设备卡、脚本执行和历史同步共用）：
 
-1. **Web 控制台共享配置（推荐，免重启）**：在 Agent Core 侧边栏点击 `device` 卡片的设置图标，直接填写 **ISW Server URL**（`isw_url`，如 `http://<ISW_IP>:10090`）并选择 **Operating Mode**（`live_readonly` 或 `live`），保存后通过 `action="config"` 热生效于设备卡和历史同步。
+1. **Web 控制台共享配置（推荐，免重启）**：在 Agent Core 侧边栏点击 `device` 卡片的设置图标，直接填写 **ISW Server URL**（`isw_url`，如 `http://<ISW_IP>:10090`）并选择 **Operating Mode**（`live_readonly` 或 `live`），保存后通过 `action="config"` 热生效于设备卡、脚本执行和历史同步。
 2. **宿主机环境变量兜底**：也可在宿主机 `/opt/phanthy-motus/.env`（或 Agent Core compose 环境）中配置 `PREPALL_ISW_URL=http://<ISW_IP>:10090` 与 `PREPALL_MODE=live_readonly` / `live`（协议默认端口为 `10090`）。
 
 - `live_readonly` 模式下，全部 12 张卡均按 `driver.yaml` 注册（保持画布布局与资源中心清单一致）：5 张 `sensor` 卡的聚合快照均直连 ISW 生效；此外，挂在 `worktable` / `pipette` / `modules` 执行卡上且在 `x-action-params` 中标记 `readOnly: true` 的 8 项带参数定向查询（`compatible_locations`、`tip_status`、`channel_temp`、`temp_query`、`heater_shaker_query`、`heater_shaker_running`、`pcr_methods`、`pcr_status`）同样在 `live_readonly` 模式下开放且不加写锁；所有写控制动作均 fail-closed 拒绝并返回当前模式提示，需显式切换到 `live` 后启用。
