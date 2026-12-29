@@ -252,8 +252,11 @@ class BaseCommandRouter:
     """
 
     def __init__(self, publish_rate: float, stop_repetitions: int, frame_id: str, enabled: bool):
+        self.publish_rate = float(publish_rate)
+        self.stop_repetitions = int(stop_repetitions)
+        self.frame_id = str(frame_id)
         self.driver = _SubprocDriver(
-            publish_rate, stop_repetitions, frame_id, enabled=enabled,
+            self.publish_rate, self.stop_repetitions, self.frame_id, enabled=enabled,
         )
         self._lock = threading.Lock()
         self._owner: str | None = None
@@ -292,20 +295,37 @@ def get_base_router(
     client,
     executor,
     *,
-    publish_rate: float = 10.0,
-    stop_repetitions: int = 3,
-    frame_id: str = "",
+    publish_rate: float | None = None,
+    stop_repetitions: int | None = None,
+    frame_id: str | None = None,
 ) -> BaseCommandRouter:
     router = getattr(client, "_q5_base_command_router", None)
     if router is None:
         router = BaseCommandRouter(
-            publish_rate=publish_rate,
-            stop_repetitions=stop_repetitions,
-            frame_id=frame_id,
+            publish_rate=10.0 if publish_rate is None else float(publish_rate),
+            stop_repetitions=3 if stop_repetitions is None else int(stop_repetitions),
+            frame_id="" if frame_id is None else str(frame_id),
             enabled=executor is not None,
         )
         if client is not None:
             setattr(client, "_q5_base_command_router", router)
+        return router
+
+    if publish_rate is not None and abs(float(publish_rate) - router.publish_rate) > 1e-6:
+        raise ValueError(
+            f"Shared Q5 base router publish_rate mismatch: existing={router.publish_rate}, "
+            f"requested={float(publish_rate)}"
+        )
+    if stop_repetitions is not None and int(stop_repetitions) != router.stop_repetitions:
+        raise ValueError(
+            f"Shared Q5 base router stop_repetitions mismatch: existing={router.stop_repetitions}, "
+            f"requested={int(stop_repetitions)}"
+        )
+    if frame_id is not None and str(frame_id) != router.frame_id:
+        raise ValueError(
+            f"Shared Q5 base router frame_id mismatch: existing={router.frame_id!r}, "
+            f"requested={str(frame_id)!r}"
+        )
     return router
 
 
@@ -495,14 +515,22 @@ class Plugin:
         self._router.release(CARD)
         return {"state": "idle"}
 
-    def _finish_active(self, status: str, result: dict, action_id: str | None = None):
+    def _finish_active(
+        self,
+        status: str,
+        result: dict,
+        action_id: str | None = None,
+        *,
+        release_router: bool = True,
+    ):
         with self._action_lock:
             active = self._active_action
             if active is None or (action_id is not None and active["action_id"] != action_id):
                 return None
             self._active_action = None
             active["stop_event"].set()
-        self._router.release(CARD)
+        if release_router:
+            self._router.release(CARD)
         _acp_notify(active["action_id"], status, {**active["command"], **result}, CARD)
         return active
 
@@ -518,7 +546,11 @@ class Plugin:
         self._finish_active("completed", {"duration_s": duration_s, "stopped_automatically": True}, action_id)
 
     def _cancel_for_replacement(self):
-        active = self._finish_active("cancelled", {"reason": "replaced_by_new_command"})
+        active = self._finish_active(
+            "cancelled",
+            {"reason": "replaced_by_new_command"},
+            release_router=False,
+        )
         if active is not None:
             self._driver.stop()
 
@@ -533,9 +565,6 @@ class Plugin:
                 status=self._control_status(),
             )
         self._cancel_for_replacement()
-        ok, owner = self._router.acquire(CARD)
-        if not ok:
-            return _failure("BASE_BUSY", f"Q5 base is currently owned by '{owner}'", active_owner=owner)
         if not self._driver.move(linear_x, angular_z, duration_s):
             self._router.release(CARD)
             return _failure("ROS_UNAVAILABLE",

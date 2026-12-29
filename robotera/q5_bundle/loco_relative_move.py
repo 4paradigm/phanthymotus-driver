@@ -3,7 +3,9 @@
 Drives the Q5 differential wheeled chassis (`/wr1_base_drive_controller/cmd_vel`
 zero-timestamp `TwistStamped` via the shared `BaseCommandRouter` CycloneDDS
 publisher) using live wheel-encoder feedback from `/wr1_base_drive_controller/odom`
-(`nav_msgs/msg/Odometry`).
+(`nav_msgs/msg/Odometry`). Maintains its own BEST_EFFORT subscription rather than
+reusing `odom.py`'s snapshot so 20 Hz closed-loop control gets synchronous monotonic
+timestamps and odom-generation reset tracking decoupled from sensor JSON publishing.
 
 Safety & contract properties:
   * Enforces **<= 5% relative displacement tolerance** (`0.05 * target_distance`)
@@ -118,7 +120,16 @@ class MotionTrace:
 class Plugin:
     PREFIX = CARD
 
-    def __init__(self, plugin_config: dict, namespace: str, executor, client, *, notify=None):
+    def __init__(
+        self,
+        plugin_config: dict,
+        namespace: str,
+        executor,
+        client,
+        *,
+        notify=None,
+        gate_http_responses: bool = False,
+    ):
         del namespace
         cfg = plugin_config or {}
         self._client = client
@@ -139,6 +150,12 @@ class Plugin:
         self._max_motion_s = float(cfg.get("max_motion_s", 120.0))
         self._stop_confirm_timeout_s = float(cfg.get("stop_confirm_timeout_s", 2.5))
         self._handoff_timeout_s = float(cfg.get("handoff_timeout_s", 4.0))
+        self._stop_speed = float(cfg.get("stop_speed_m_s", Q5RelativeController.STOP_SPEED))
+        self._stop_yaw_rate = float(
+            cfg.get("stop_yaw_rate_rad_s", Q5RelativeController.STOP_YAW_RATE)
+        )
+        self._settle_s = float(cfg.get("settle_s", Q5RelativeController.SETTLE_SECONDS))
+        self._stall_s = float(cfg.get("stall_s", Q5RelativeController.STALL_SECONDS))
         self._distance_scale = float(cfg.get("distance_scale", 1.0))
         self._yaw_scale = float(cfg.get("yaw_scale", 1.0))
         self._diagnostics_dir = Path(
@@ -155,20 +172,28 @@ class Plugin:
             raise ValueError("loco_relative_move requires 0 < min_yaw_speed_deg_s <= yaw_speed_deg_s <= max_angular_z_degps")
         if self._loop_hz < 10.0 or self._lease_s <= 1.0 / self._loop_hz:
             raise ValueError("loco_relative_move requires loop_hz >= 10 and lease_s > 1 / loop_hz")
+        if self._stop_speed <= 0 or self._stop_yaw_rate <= 0:
+            raise ValueError("loco_relative_move requires stop_speed_m_s > 0 and stop_yaw_rate_rad_s > 0")
+        if self._settle_s <= 0 or self._stall_s <= 0:
+            raise ValueError("loco_relative_move requires settle_s > 0 and stall_s > 0")
 
         self._safety_cfg = dict(cfg.get("safety") or {})
-        MotionSafety(self._speed, math.radians(self._yaw_speed_deg), self._safety_cfg)
+        safety_probe = MotionSafety(self._speed, math.radians(self._yaw_speed_deg), self._safety_cfg)
+        self._effective_safety_cfg = dict(safety_probe.config)
 
-        feedback_timeout_s = float(self._safety_cfg.get("feedback_timeout_s", 0.5))
+        feedback_timeout_s = self._effective_safety_cfg["feedback_timeout_s"]
         self.tracker = Q5OdomTracker(
             timeout=feedback_timeout_s,
             distance_scale=self._distance_scale,
             yaw_scale=self._yaw_scale,
         )
 
-        publish_rate = float(cfg.get("publish_rate_hz", 20.0))
-        stop_repetitions = int(cfg.get("stop_repetitions", 3))
-        frame_id = str(cfg.get("frame_id", ""))
+        # Shared /wr1_base_drive_controller/cmd_vel publisher settings are owned by
+        # plugins.base_drive; only forward explicit overrides so get_base_router()
+        # validates parity loudly instead of carrying dead config keys.
+        publish_rate = float(cfg["publish_rate_hz"]) if "publish_rate_hz" in cfg else None
+        stop_repetitions = int(cfg["stop_repetitions"]) if "stop_repetitions" in cfg else None
+        frame_id = str(cfg["frame_id"]) if "frame_id" in cfg else None
         self._router = get_base_router(
             client,
             executor,
@@ -195,7 +220,7 @@ class Plugin:
         self._handoff_lock = threading.RLock()
         self._response_gates_lock = threading.Lock()
         self._response_gates: dict[str, threading.Event] = {}
-        self._gate_http_responses = False
+        self._gate_http_responses = bool(gate_http_responses)
         self.active: dict | None = None
         self._last_worker: threading.Thread | None = None
         self.faulted = False
@@ -205,9 +230,6 @@ class Plugin:
     @property
     def busy(self) -> bool:
         return self.active is not None
-
-    def enable_http_response_gate(self, enabled: bool = True) -> None:
-        self._gate_http_responses = bool(enabled)
 
     def response_sent(self, action_id: str) -> None:
         with self._response_gates_lock:
@@ -241,7 +263,7 @@ class Plugin:
                         "maximum": MAX_DISTANCE_M,
                         "description": (
                             "Relative longitudinal coordinate (m) in the starting body frame: "
-                            "positive forward, negative backward (0 or |distance| in [0.05, 5.0] m)."
+                            "positive forward, negative backward (0 or |distance| in [0.2, 5.0] m)."
                         ),
                     },
                     "y": {
@@ -364,6 +386,13 @@ class Plugin:
                     "yaw_scale": self._yaw_scale,
                     "stop_lead_s": self._stop_lead_s,
                     "lease_s": self._lease_s,
+                    "stop_confirm_timeout_s": self._stop_confirm_timeout_s,
+                    "handoff_timeout_s": self._handoff_timeout_s,
+                    "stop_speed_m_s": self._stop_speed,
+                    "stop_yaw_rate_rad_s": self._stop_yaw_rate,
+                    "settle_s": self._settle_s,
+                    "stall_s": self._stall_s,
+                    "safety": dict(self._effective_safety_cfg),
                 },
                 "last_result": self._last_result,
             }
@@ -500,12 +529,12 @@ class Plugin:
             except Exception:
                 return False
             if (
-                pose["speed"] <= Q5RelativeController.STOP_SPEED
-                and pose["angular_speed"] <= Q5RelativeController.STOP_YAW_RATE
+                pose["speed"] <= self._stop_speed
+                and pose["angular_speed"] <= self._stop_yaw_rate
             ):
                 if stable_since is None:
                     stable_since = pose["odom_stamp"]
-                if pose["odom_stamp"] - stable_since >= Q5RelativeController.SETTLE_SECONDS:
+                if pose["odom_stamp"] - stable_since >= self._settle_s:
                     return True
             else:
                 stable_since = None
@@ -513,6 +542,7 @@ class Plugin:
         return False
 
     def _cancel_and_stop(self) -> dict:
+        cancelled_peer = self._router.cancel_other(CARD)
         with self._command_lock:
             job = self.active
             if job is not None:
@@ -527,6 +557,7 @@ class Plugin:
                     "ret": 0 if stopped else None,
                     "state": "idle" if stopped else "stop_failed",
                     "stop_confirmed_by_feedback": stopped,
+                    "cancelled_peer": cancelled_peer,
                     "error": None if stopped else "Stop could not be confirmed from fresh Q5 odometry",
                 }
 
@@ -541,6 +572,7 @@ class Plugin:
                 "ret": 0 if stopped else None,
                 "state": "idle" if stopped else "stop_failed",
                 "stop_confirmed_by_feedback": bool(finished and job["stop_confirmed"]),
+                "cancelled_peer": cancelled_peer,
                 "error": None if stopped else "Cancelled Q5 motion did not confirm zero speed",
             }
 
@@ -607,6 +639,10 @@ class Plugin:
             yaw_speed=math.radians(self._yaw_speed_deg),
             min_yaw_speed=math.radians(self._min_yaw_speed_deg),
             stop_lead_s=self._stop_lead_s,
+            stop_speed_m_s=self._stop_speed,
+            stop_yaw_rate_rad_s=self._stop_yaw_rate,
+            settle_s=self._settle_s,
+            stall_s=self._stall_s,
         )
         trace = MotionTrace(
             job["initial"],
@@ -710,6 +746,4 @@ class Plugin:
 
 
 def make_plugin(plugin_config: dict, namespace: str, executor, client) -> Plugin:
-    plugin = Plugin(plugin_config, namespace, executor, client)
-    plugin.enable_http_response_gate(True)
-    return plugin
+    return Plugin(plugin_config, namespace, executor, client, gate_http_responses=True)

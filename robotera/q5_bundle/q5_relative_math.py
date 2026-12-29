@@ -18,7 +18,10 @@ import threading
 import time
 
 
-MIN_NONZERO_DISTANCE_M = 0.05
+# At 0.20 m the 5% band (10 mm) and aim band (+/-4 mm = 8 mm) exceed 3x the
+# 2.5 mm creep tick (0.05 m/s at 20 Hz), preventing bang-bang stall while
+# preserving strict <= 5% relative error across all legal distances.
+MIN_NONZERO_DISTANCE_M = 0.20
 MAX_DISTANCE_M = 5.0
 MAX_ANGLE_DEG = 360.0
 
@@ -71,6 +74,13 @@ class SafetyViolation(RuntimeError):
 class MotionSafety:
     """Latched per-job checks; persistence uses distinct sensor sample timestamps."""
 
+    # Estimated engineering bounds (configurable under plugins.loco_relative_move.safety):
+    # - feedback_timeout_s (0.5 s): ~25 ticks at 50 Hz odom; verified no false trips on Q5 #010.
+    # - tilt_threshold_deg / tilt_stop_deg / tilt_hold_s: estimated anti-tip bounds for wheeled Q5.
+    # - speed_factor / speed_margin_m_s / yaw_margin_rad_s / overspeed_hold_s: estimated envelope
+    #   above commanded speed to catch runaway wheel commands without tripping on transient spikes.
+    # - position_jump_slack_m (0.08 m): estimated per-sample slack (tightened from 0.12 m).
+    # - angle_jump_slack_deg (12 deg): estimated per-sample heading/attitude jump slack.
     DEFAULTS = dict(
         feedback_timeout_s=0.5,
         tilt_threshold_deg=20.0,
@@ -80,7 +90,7 @@ class MotionSafety:
         speed_margin_m_s=0.12,
         yaw_margin_rad_s=0.25,
         overspeed_hold_s=0.2,
-        position_jump_slack_m=0.12,
+        position_jump_slack_m=0.08,
         angle_jump_slack_deg=12.0,
     )
 
@@ -343,12 +353,6 @@ def plan_relative_move(args: dict) -> dict:
     if not math.isfinite(angle):
         raise ValueError("angle must be finite")
 
-    if "direction" in args and args["direction"] is not None:
-        if args["direction"] not in ("left", "right") or angle < 0:
-            raise ValueError("direction must be 'left' or 'right' with a non-negative angle")
-        if args["direction"] == "right":
-            angle = -angle
-
     if abs(x) > MAX_DISTANCE_M or abs(y) > MAX_DISTANCE_M:
         raise ValueError(f"x and y must be within [-{MAX_DISTANCE_M:g}, {MAX_DISTANCE_M:g}] m")
     distance = math.hypot(x, y)
@@ -382,6 +386,10 @@ class Q5RelativeController:
     AIM_POSITION_CAP_M = 0.015
     AIM_ANGLE_RAD = math.radians(1.5)
     CREEP_SECONDS = 1.5
+    # Estimated settle/stall defaults (overridable via plugins.loco_relative_move in config.yaml):
+    # STOP_SPEED / STOP_YAW_RATE match G1 relative-move stillness thresholds;
+    # SETTLE_SECONDS = 0.5 s verified clean stop confirmation across 6 real moves on Q5 #010;
+    # STALL_SECONDS = 10.0 s estimated patience before aborting a non-progressing phase.
     SETTLE_SECONDS = 0.5
     STOP_SPEED = 0.03
     STOP_YAW_RATE = 0.05
@@ -401,6 +409,8 @@ class Q5RelativeController:
         yaw_speed: float = math.radians(25.0),
         min_yaw_speed: float = math.radians(6.0),
         stop_lead_s: float = 0.0,
+        stop_speed_m_s: float = STOP_SPEED,
+        stop_yaw_rate_rad_s: float = STOP_YAW_RATE,
         settle_s: float = SETTLE_SECONDS,
         stall_s: float = STALL_SECONDS,
         max_corrections: int = MAX_CORRECTIONS,
@@ -421,6 +431,8 @@ class Q5RelativeController:
         self.yaw_speed = _finite(yaw_speed, "yaw_speed")
         self.min_yaw_speed = _finite(min_yaw_speed, "min_yaw_speed")
         self.stop_lead_s = _finite(stop_lead_s, "stop_lead_s")
+        self.stop_speed = _finite(stop_speed_m_s, "stop_speed_m_s")
+        self.stop_yaw_rate = _finite(stop_yaw_rate_rad_s, "stop_yaw_rate_rad_s")
         self.settle_s = _finite(settle_s, "settle_s")
         self.stall_s = _finite(stall_s, "stall_s")
         self.max_corrections = int(max_corrections)
@@ -431,6 +443,14 @@ class Q5RelativeController:
             raise ValueError("min_yaw_speed must be in (0, yaw_speed]")
         if not 0 <= self.stop_lead_s <= 1.0:
             raise ValueError("stop_lead_s must be in [0, 1]")
+        if self.stop_speed <= 0:
+            raise ValueError("stop_speed_m_s must be > 0")
+        if self.stop_yaw_rate <= 0:
+            raise ValueError("stop_yaw_rate_rad_s must be > 0")
+        if self.settle_s <= 0:
+            raise ValueError("settle_s must be > 0")
+        if self.stall_s <= 0:
+            raise ValueError("stall_s must be > 0")
 
         self.travel_sign = -1 if self.x_req < 0 else 1
         self.travel_bearing = math.atan2(self.y_req, self.x_req) if self.distance_req > 0 else 0.0
@@ -640,7 +660,7 @@ class Q5RelativeController:
         return math.copysign(min(self.yaw_speed, magnitude), error)
 
     def _settled(self, pose: dict) -> bool:
-        if pose["speed"] > self.STOP_SPEED or pose["angular_speed"] > self.STOP_YAW_RATE:
+        if pose["speed"] > self.stop_speed or pose["angular_speed"] > self.stop_yaw_rate:
             self.settle_since = None
             return False
         if self.settle_since is None:

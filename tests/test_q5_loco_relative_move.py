@@ -7,7 +7,6 @@ import importlib.util
 import json
 import math
 from pathlib import Path
-import re
 import sys
 import tempfile
 import threading
@@ -133,21 +132,16 @@ class SimulatedQ5Driver:
 
 
 class TestQ5PackagingAndDockerfileParity(unittest.TestCase):
-    def test_dockerfile_copies_exact_set_of_runtime_python_modules(self):
-        # Mirrors Q5BasicSensorTests.test_dockerfile_copies_every_runtime_python_module
-        dockerfile = (Q5_DIR / "Dockerfile").read_text(encoding="utf-8")
-        copied_modules = set(
-            re.findall(r"^COPY ([A-Za-z0-9_]+\.py) /work/", dockerfile, flags=re.MULTILINE)
-        )
-        runtime_modules = {
-            path.name for path in Q5_DIR.glob("*.py") if not path.name.startswith("test_")
-        }
-        self.assertSetEqual(copied_modules, runtime_modules)
-
     def test_driver_yaml_config_yaml_and_schema_contracts(self):
         driver_yaml = yaml.safe_load((Q5_DIR / "driver.yaml").read_text(encoding="utf-8"))
         config_yaml = yaml.safe_load((Q5_DIR / "config.yaml").read_text(encoding="utf-8"))
-        self.assertTrue(config_yaml["plugins"]["loco_relative_move"]["enabled"])
+        rel_cfg = config_yaml["plugins"]["loco_relative_move"]
+        self.assertTrue(rel_cfg["enabled"])
+        self.assertNotIn("publish_rate_hz", rel_cfg)
+        self.assertNotIn("stop_repetitions", rel_cfg)
+        self.assertNotIn("frame_id", rel_cfg)
+        self.assertIsInstance(rel_cfg.get("safety"), dict)
+        self.assertIn("position_jump_slack_m", rel_cfg["safety"])
         cards = {c["name"]: c["type"] for c in driver_yaml["cards"]}
         self.assertEqual(cards.get("loco_relative_move"), "actuator")
 
@@ -166,8 +160,19 @@ class TestQ5PackagingAndDockerfileParity(unittest.TestCase):
         for verb in ("start", "info", "stop"):
             reply = plugin.dispatch(verb, {})
             self.assertIsInstance(reply, dict)
+        self.assertIn("safety", plugin.dispatch("info", {})["settings"])
 
         ast.parse((Q5_DIR / "main.py").read_text(encoding="utf-8"))
+
+    def test_shared_router_rejects_mismatched_publisher_settings(self):
+        client = FakeQ5Client()
+        q5_base_drive.get_base_router(client, None, publish_rate=10.0, stop_repetitions=3, frame_id="")
+        with self.assertRaises(ValueError):
+            q5_base_drive.get_base_router(client, None, publish_rate=20.0)
+        with self.assertRaises(ValueError):
+            q5_base_drive.get_base_router(client, None, stop_repetitions=5)
+        with self.assertRaises(ValueError):
+            q5_base_drive.get_base_router(client, None, frame_id="base_link")
 
 
 class TestQ5OdomTrackerAndMath(unittest.TestCase):
@@ -202,10 +207,112 @@ class TestQ5OdomTrackerAndMath(unittest.TestCase):
             safety.check(p2, now[0])
         self.assertEqual(err.exception.reason, "odom_reset")
 
-    def test_5_percent_relative_tolerance_and_legacy_direction_compat(self):
-        plan_right = qm.plan_relative_move({"x": 0.5, "y": 0.0, "angle": 90, "direction": "right"})
-        self.assertAlmostEqual(plan_right["angle_deg"], -90.0)
+    def test_5_percent_relative_tolerance_and_min_distance_floor(self):
+        for too_short in (0.05, 0.19):
+            with self.assertRaises(ValueError):
+                qm.plan_relative_move({"x": too_short, "y": 0.0})
 
+        short_plan = qm.plan_relative_move({"x": 0.20, "y": 0.0})
+        init = {
+            "x": 0.0,
+            "y": 0.0,
+            "yaw": 0.0,
+            "odom_yaw": 0.0,
+            "raw_yaw": 0.0,
+            "roll": 0.0,
+            "pitch": 0.0,
+            "vx": 0.0,
+            "vy": 0.0,
+            "speed": 0.0,
+            "yaw_rate": 0.0,
+            "angular_speed": 0.0,
+            "odom_stamp": 0.0,
+            "odom_generation": 0,
+        }
+        short_ctrl = qm.Q5RelativeController(init, short_plan, 0.0)
+        self.assertAlmostEqual(short_ctrl.position_tolerance, 0.010)
+
+        ctrl = qm.Q5RelativeController(init, qm.plan_relative_move({"x": 0.5, "y": 0.0}), 0.0)
+        # 5% of 0.5 m is strictly 0.025 m (2.5 cm) — an 8 cm error (x=0.42 m) MUST keep driving!
+        self.assertAlmostEqual(ctrl.position_tolerance, 0.025)
+        (vx, wz), done = ctrl.step({**init, "x": 0.42, "odom_stamp": 0.5}, 0.5)
+        self.assertFalse(done)
+        self.assertGreaterEqual(vx, 0.05)
+        self.assertEqual(wz, 0.0)
+
+    def test_motion_safety_latches_tilt_jumps_and_overspeed(self):
+        def make_pose(stamp: float, **overrides) -> dict:
+            base = {
+                "x": 0.0,
+                "y": 0.0,
+                "yaw": 0.0,
+                "odom_yaw": 0.0,
+                "raw_yaw": 0.0,
+                "roll": 0.0,
+                "pitch": 0.0,
+                "vx": 0.0,
+                "vy": 0.0,
+                "speed": 0.0,
+                "yaw_rate": 0.0,
+                "angular_speed": 0.0,
+                "odom_stamp": stamp,
+                "odom_generation": 0,
+            }
+            base.update(overrides)
+            return base
+
+        # Sustained tilt (>= tilt_threshold_deg for tilt_hold_s)
+        s_tilt = qm.MotionSafety(0.25, math.radians(25.0))
+        s_tilt.check(make_pose(0.0, roll=math.radians(22.0)), 0.0)
+        s_tilt.check(make_pose(0.10, roll=math.radians(22.0)), 0.10)
+        with self.assertRaises(qm.SafetyViolation) as err:
+            s_tilt.check(make_pose(0.16, roll=math.radians(22.0)), 0.16)
+        self.assertEqual(err.exception.reason, "tilt")
+
+        # Instantaneous severe tilt (>= tilt_stop_deg)
+        s_severe = qm.MotionSafety(0.25, math.radians(25.0))
+        with self.assertRaises(qm.SafetyViolation) as err:
+            s_severe.check(make_pose(0.0, pitch=math.radians(31.0)), 0.0)
+        self.assertEqual(err.exception.reason, "tilt")
+
+        # Position jump beyond speed_limit * dt + position_jump_slack_m
+        s_pos = qm.MotionSafety(0.25, math.radians(25.0))
+        s_pos.check(make_pose(0.0, x=0.0), 0.0)
+        with self.assertRaises(qm.SafetyViolation) as err:
+            s_pos.check(make_pose(0.05, x=0.25), 0.05)
+        self.assertEqual(err.exception.reason, "position_jump")
+
+        # Yaw jump beyond angular_limit * dt + angle_jump_slack_deg
+        s_yaw = qm.MotionSafety(0.25, math.radians(25.0))
+        s_yaw.check(make_pose(0.0, yaw=0.0), 0.0)
+        with self.assertRaises(qm.SafetyViolation) as err:
+            s_yaw.check(make_pose(0.05, yaw=math.radians(25.0)), 0.05)
+        self.assertEqual(err.exception.reason, "attitude_jump")
+
+        # Roll/pitch jump beyond angular_limit * dt + angle_jump_slack_deg
+        s_rp = qm.MotionSafety(0.25, math.radians(25.0))
+        s_rp.check(make_pose(0.0, roll=0.0), 0.0)
+        with self.assertRaises(qm.SafetyViolation) as err:
+            s_rp.check(make_pose(0.05, roll=math.radians(18.0)), 0.05)
+        self.assertEqual(err.exception.reason, "attitude_jump")
+
+        # Linear overspeed sustained hold
+        s_lin = qm.MotionSafety(0.25, math.radians(25.0))
+        s_lin.check(make_pose(0.0, speed=0.80), 0.0)
+        s_lin.check(make_pose(0.10, speed=0.80), 0.10)
+        with self.assertRaises(qm.SafetyViolation) as err:
+            s_lin.check(make_pose(0.21, speed=0.80), 0.21)
+        self.assertEqual(err.exception.reason, "linear_overspeed")
+
+        # Angular overspeed sustained hold
+        s_ang = qm.MotionSafety(0.25, math.radians(25.0))
+        s_ang.check(make_pose(0.0, angular_speed=1.5), 0.0)
+        s_ang.check(make_pose(0.10, angular_speed=1.5), 0.10)
+        with self.assertRaises(qm.SafetyViolation) as err:
+            s_ang.check(make_pose(0.21, angular_speed=1.5), 0.21)
+        self.assertEqual(err.exception.reason, "angular_overspeed")
+
+    def test_controller_latches_position_residual_after_max_corrections(self):
         init = {
             "x": 0.0,
             "y": 0.0,
@@ -223,12 +330,13 @@ class TestQ5OdomTrackerAndMath(unittest.TestCase):
             "odom_generation": 0,
         }
         ctrl = qm.Q5RelativeController(init, qm.plan_relative_move({"x": 0.5, "y": 0.0}), 0.0)
-        # 5% of 0.5 m is strictly 0.025 m (2.5 cm) — an 8 cm error (x=0.42 m) MUST keep driving!
-        self.assertAlmostEqual(ctrl.position_tolerance, 0.025)
-        (vx, wz), done = ctrl.step({**init, "x": 0.42, "odom_stamp": 0.5}, 0.5)
-        self.assertFalse(done)
-        self.assertGreaterEqual(vx, 0.05)
-        self.assertEqual(wz, 0.0)
+        ctrl.phase = "rotate"
+        ctrl.corrections = qm.Q5RelativeController.MAX_CORRECTIONS
+        drifted = {**init, "x": 0.40, "odom_stamp": 0.0}
+        ctrl.step(drifted, 0.0)
+        with self.assertRaises(qm.SafetyViolation) as err:
+            ctrl.step({**drifted, "odom_stamp": 0.6}, 0.6)
+        self.assertEqual(err.exception.reason, "position_residual")
 
 
 class TestQ5EndToEndClosedLoopAndBaseArbitration(unittest.TestCase):
@@ -311,8 +419,14 @@ class TestQ5EndToEndClosedLoopAndBaseArbitration(unittest.TestCase):
                 notified.set()
 
             client = FakeQ5Client(fsm_state=4)
-            card = q5_rel.Plugin({"diagnostics_dir": tmp}, "q5", None, client, notify=on_notify)
-            card.enable_http_response_gate(True)
+            card = q5_rel.Plugin(
+                {"diagnostics_dir": tmp},
+                "q5",
+                None,
+                client,
+                notify=on_notify,
+                gate_http_responses=True,
+            )
             sim = SimulatedQ5Driver(card.tracker)
             card._router.driver = sim
             card._driver = sim
@@ -337,6 +451,105 @@ class TestQ5EndToEndClosedLoopAndBaseArbitration(unittest.TestCase):
             cleared = card.dispatch("stop_move", {})
             self.assertEqual(cleared["state"], "idle")
             self.assertFalse(card.faulted)
+
+    def test_shortest_legal_move_0_20_m_completes_within_5_percent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done_evt = threading.Event()
+            outcomes = []
+
+            def on_notify(action_id, status, summary, tool):
+                outcomes.append((action_id, status, summary, tool))
+                done_evt.set()
+
+            client = FakeQ5Client()
+            card = q5_rel.Plugin({"diagnostics_dir": tmp}, "q5", None, client, notify=on_notify)
+            sim = SimulatedQ5Driver(card.tracker)
+            card._router.driver = sim
+            card._driver = sim
+            self.addCleanup(sim.close)
+            self.addCleanup(card.stop)
+
+            res = card.dispatch("move", {"x": 0.20, "y": 0.0, "angle": 0})
+            self.assertEqual(res["state"], "moving", msg=res)
+            self.assertTrue(done_evt.wait(10.0), "0.20 m short move timed out")
+            _, status, summary, _ = outcomes[0]
+            self.assertEqual(status, "completed", msg=summary)
+            self.assertLessEqual(summary["position_error_m"], 0.010)
+            self.assertLessEqual(summary["position_error_ratio"], 0.05)
+
+    def test_stop_move_cancels_active_base_drive_and_releases_lease(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeQ5Client()
+            base_card = q5_base_drive.Plugin({}, "q5", None, client)
+            rel_card = q5_rel.Plugin({"diagnostics_dir": tmp}, "q5", None, client, notify=lambda *a: None)
+            sim = SimulatedQ5Driver(rel_card.tracker)
+            base_card._router.driver = sim
+            base_card._driver = sim
+            rel_card._driver = sim
+            self.addCleanup(sim.close)
+            self.addCleanup(rel_card.stop)
+            self.addCleanup(base_card.stop)
+
+            started = base_card.dispatch("forward", {"speed_mps": 0.2, "duration_s": -1})
+            self.assertTrue(started["ok"], msg=started)
+            self.assertEqual(base_card._router.active_owner(), "base_drive")
+
+            stopped = rel_card.dispatch("stop_move", {})
+            self.assertEqual(stopped["state"], "idle", msg=stopped)
+            self.assertEqual(stopped["cancelled_peer"], "base_drive")
+            self.assertIsNone(base_card._active_action)
+            self.assertIsNone(base_card._router.active_owner())
+            self.assertEqual(base_card.dispatch("info", {})["state"], "idle")
+
+    def test_confirm_stop_failure_latches_fault_and_holds_router_lease(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done_evt = threading.Event()
+            outcomes = []
+
+            def on_notify(action_id, status, summary, tool):
+                outcomes.append((action_id, status, summary, tool))
+                done_evt.set()
+
+            client = FakeQ5Client()
+            card = q5_rel.Plugin(
+                {"diagnostics_dir": tmp, "stop_confirm_timeout_s": 0.4, "settle_s": 0.15},
+                "q5",
+                None,
+                client,
+                notify=on_notify,
+            )
+            sim = SimulatedQ5Driver(card.tracker)
+            card._router.driver = sim
+            card._driver = sim
+            self.addCleanup(sim.close)
+
+            # Force _send_zero to fail so stop cannot be confirmed
+            sim.stop_ok = False
+            stopped = card.dispatch("stop_move", {})
+            self.assertEqual(stopped["state"], "stop_failed")
+            self.assertFalse(stopped["stop_confirmed_by_feedback"])
+            self.assertTrue(card.faulted)
+
+            # Clear stop failure and recover
+            sim.stop_ok = True
+            recovered = card.dispatch("stop_move", {})
+            self.assertEqual(recovered["state"], "idle")
+            self.assertFalse(card.faulted)
+            self.assertIsNone(card._router.active_owner())
+
+            # Fail stop during an active move -> status error, faulted=True, lease held
+            res = card.dispatch("move", {"x": 1.0, "y": 0.0, "angle": 0})
+            self.assertEqual(res["state"], "moving")
+            sim.stop_ok = False
+            cancel_res = card.dispatch("stop_move", {})
+            self.assertEqual(cancel_res["state"], "stop_failed")
+            self.assertTrue(done_evt.wait(3.0))
+            self.assertEqual(outcomes[0][1], "error")
+            self.assertTrue(card.faulted)
+            self.assertEqual(card._router.active_owner(), "loco_relative_move")
+
+            sim.stop_ok = True
+            card.stop()
 
 
 if __name__ == "__main__":

@@ -17,7 +17,8 @@ plugins:
     stop_repetitions: 3
   loco_relative_move:
     enabled: true
-    frame_id: ""
+    # Shared /wr1_base_drive_controller/cmd_vel publisher settings (frame_id,
+    # publish_rate_hz, stop_repetitions) are owned by plugins.base_drive via BaseCommandRouter.
     max_linear_x_mps: 0.50
     max_angular_z_degps: 45.0
     speed_m_s: 0.25
@@ -31,10 +32,25 @@ plugins:
     stop_lead_s: 0.0
     lease_s: 0.35
     loop_hz: 20.0
-    publish_rate_hz: 20.0
-    stop_repetitions: 3
+    stop_confirm_timeout_s: 2.5  # estimated stop-confirmation wait budget
+    handoff_timeout_s: 4.0       # estimated worker shutdown handoff budget
+    stop_speed_m_s: 0.03         # estimated stillness threshold (m/s), matches G1
+    stop_yaw_rate_rad_s: 0.05    # estimated stillness threshold (rad/s), matches G1
+    settle_s: 0.5                # verified on Q5 #010 (6 real moves settled cleanly)
+    stall_s: 10.0                # estimated per-phase non-progress abort window
     max_motion_s: 120.0
     diagnostics_dir: "/opt/phanthy-motus/data/relative_motion"
+    safety:
+      feedback_timeout_s: 0.5    # verified on Q5 #010 (~50 Hz odom, no false trips)
+      tilt_threshold_deg: 20.0   # estimated sustained anti-tip threshold
+      tilt_stop_deg: 30.0        # estimated immediate anti-tip cutoff
+      tilt_hold_s: 0.15          # estimated persistence window for tilt_threshold_deg
+      speed_factor: 1.5          # estimated multiplier above commanded speed
+      speed_margin_m_s: 0.12     # estimated additive linear overspeed margin
+      yaw_margin_rad_s: 0.25     # estimated additive angular overspeed margin
+      overspeed_hold_s: 0.2      # estimated persistence window for overspeed trip
+      position_jump_slack_m: 0.08  # estimated per-sample position jump slack
+      angle_jump_slack_deg: 12.0   # estimated per-sample heading/attitude jump slack
   joints:
     enabled: true
   joints_state:
