@@ -442,6 +442,8 @@ class BaseServoPlugin:
                     item, self.inbox = self.inbox, None
                 if item:
                     self._submit(*item)
+            # Submitting a buffered frame can replace the deadline, and time
+            # can advance even under this lock. Recheck before selecting output.
             now = time.monotonic()*1000
             if self.deadline and now >= self.deadline:
                 self._hold()

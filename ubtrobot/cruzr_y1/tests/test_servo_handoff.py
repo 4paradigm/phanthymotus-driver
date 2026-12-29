@@ -371,6 +371,38 @@ class FactoryIdleTests(_ReaderFixture):
     def test_takeover_rechecks_navigation_at_60_ms(self):
         self.second_frame('navigator',takeover=True)
 
+    def test_takeover_minimum_watchdog_starts_on_delivery(self):
+        drive = BaseDrivePlugin({'watchdog_ms': 20}, self.worker, self.gate, servo=self.servo)
+        with patch('cards.threading.Thread.start', autospec=True):
+            move = drive.dispatch('move', self.args)
+        self.assertEqual('moving', move['state'], move)
+        wall, start = time.time(), time.monotonic()
+        with patch('time.time', return_value=wall), patch('time.monotonic', return_value=start) as clock:
+            def delayed(board, service, method, *args, **kwargs):
+                if method == 'GetBatteryStatus':
+                    clock.return_value += .040
+                return self.factory(board, service, method, *args, **kwargs)
+            self.backend.rpc.call.side_effect = delayed
+            timing = drive._drive(*drive._active, dict(vx=.03, vy=0, wz=0))
+        sent, = [p for method, p in self.calls if method == 'chassis.drive']
+        self.assertEqual(20, sent['watchdog_ms'])
+        self.assertEqual((wall*1000+100, start*1000+100),
+                         (sent['expires_wall_ms'], sent['expires_mono_ms']))
+        self.assertEqual(40, timing['stages_ms']['battery'])
+        self.assertEqual(['Drive'], self.writes)
+        self.assertEqual(20_000_000, self.backend.rpc.call.call_args.args[3]['watchdog_timeout'])
+
+    def test_ordinary_drive_keeps_configured_wall_deadline_without_a_servo_session(self):
+        self.servo.stop()
+        drive = BaseDrivePlugin({'watchdog_ms': 375}, self.worker, self.gate, servo=self.servo)
+        with patch('cards.threading.Thread.start', autospec=True):
+            move = drive.dispatch('move', dict(duration=.1, vx=.03, confirm_motion=True))
+        self.assertEqual('moving', move['state'], move)
+        with patch('time.time', return_value=123.45675):
+            drive._drive(*drive._active, dict(vx=.03, vy=0, wz=0))
+        sent, = [p for method, p in self.calls if method == 'chassis.drive']
+        self.assertEqual(dict(vx=.03, vy=0, wz=0, watchdog_ms=375, expires_wall_ms=123831), sent)
+
     def test_second_frame_blocks_busy_workflow_before_navigation(self):
         self.second_frame('workflow')
 

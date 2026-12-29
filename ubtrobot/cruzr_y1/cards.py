@@ -322,14 +322,17 @@ class BaseDrivePlugin:
                     return
                 if self.gate.owner != ident:
                     raise WorkerError('base_ownership_changed')
-                params = dict(watchdog_ms=self._watchdog_ms,
-                              expires_wall_ms=int(time.time()*1000)+self._watchdog_ms)
-                if self._session is not None:
+                if self._session is None:
+                    params = dict(watchdog_ms=self._watchdog_ms,
+                                  expires_wall_ms=int(time.time()*1000)+self._watchdog_ms)
+                else:
                     if self._stop_receipt is not None or self._brake_failed:
                         raise WorkerError('base_drive_after_stop')
                     self._write_seq += 1
                     self._inflight = (self._session,self._write_seq)
-                    params.update(servo_id=self._session,write_seq=self._write_seq,
+                    # Preflight has 100 ms, as in base_servo. The hardware
+                    # watchdog starts on delivery and can be as short as 20 ms.
+                    params = dict(servo_id=self._session,write_seq=self._write_seq,
                                   watchdog_ms=min(100,self._watchdog_ms),
                                   expires_wall_ms=time.time()*1000+100,
                                   expires_mono_ms=time.monotonic()*1000+100)

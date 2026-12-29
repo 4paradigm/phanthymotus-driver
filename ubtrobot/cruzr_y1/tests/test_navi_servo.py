@@ -487,6 +487,21 @@ class CanvasTests(unittest.TestCase):
         self.assertGreater(sent['expires_mono_ms']-250000,20)
         self.assertLessEqual(sent['expires_mono_ms']-250000,100)
 
+    def test_buffered_frame_can_expire_after_commit_before_output_selection(self):
+        callback = self.activate()
+        submit = self.card._submit
+        with patch('time.monotonic', return_value=250.) as clock:
+            def delayed(*args):
+                submit(*args)
+                self.assertNotEqual(ZERO, self.card.output)
+                clock.return_value += .201
+            with patch.object(self.card, '_submit', side_effect=delayed):
+                callback(command(1, ttl_ms=200))
+                self.card._tick()
+        self.assertEqual(1, self.card.applied)
+        self.assertEqual(ZERO, self.card.output)
+        self.assertEqual(0, self.card.last_apply)
+
     def test_cancel_does_not_refresh_previous_velocity_between_samples(self):
         callback = self.activate(dry_run=False, confirm_motion=True)
         callback(command(1))
