@@ -29,7 +29,8 @@ class HistoryTests(unittest.TestCase):
         schema = self.card.get_tool()['inputSchema']
         self.assertNotIn('x-workbench', schema)
         actions = schema['properties']['action']['enum']
-        self.assertEqual(actions, ['list','delete','review_metadata'])
+        self.assertEqual(actions, ['list', 'delete'])
+        self.assertEqual(set(schema['x-action-params']), set(actions))
         self.assertFalse({'q','page','new_name','started','ended','result','note'} & set(schema['properties']))
         self.assertIn('cursor', schema['properties'])
         self.assertIn('cursor', schema['x-action-params']['list']['params'])
@@ -53,7 +54,7 @@ class HistoryTests(unittest.TestCase):
             self.call('create', name='new')
         self.assertEqual(self.call('list')['total'], 0)
 
-    def test_existing_records_and_reproduction_check(self):
+    def test_existing_records_and_confirmed_delete(self):
         self.seed_existing('A', note='原文')
         self.seed_existing('B', note='原文', started='2026-11-01 10:00:00', ended='2026-11-01 11:00:00', result='ok')
         self.seed_existing('C', note='副本', started='2026-11-01 10:00:00', ended='2026-11-01 11:00:00', result='ok')
@@ -62,19 +63,15 @@ class HistoryTests(unittest.TestCase):
         rows = HistoryCard(self.backend,self.card.path).dispatch('list',{})['rows']
         self.assertEqual([r['name'] for r in rows], ['C','B','A'])
         self.assertEqual([r['note'] for r in rows], ['副本','原文','原文'])
-        self.assertNotIn('missing', str(rows))
-        self.assertEqual(self.call('review_metadata', name='A')['missing'], ['开始时间','结束时间','运行结果'])
-        review = self.call('review_metadata', name='C')
-        self.assertEqual(review['missing'], [])
-        self.assertEqual(review['state'], 'reviewed')
-        self.assertFalse(review['executed'])
-        self.assertIn('快照', review['message'])
+        for action in ('reproduce', 'review_metadata'):
+            with self.assertRaisesRegex(ValueError, '操作不支持'):
+                self.call(action, name='C')
         for args in [{}, {'confirm':'B'}, {'confirm':True}]:
             with self.assertRaises(ValueError):
                 self.call('delete', name='A', **args)
         self.call('delete', name='A', confirm='A')
         self.assertEqual(self.call('list')['total'],2)
-        for action in ('review_metadata','delete','update','execute'):
+        for action in ('delete','update','execute'):
             with self.assertRaises(ValueError):
                 self.call(action, name='A', confirm='A', new_name='D')
 
@@ -164,7 +161,9 @@ class HistoryTests(unittest.TestCase):
         for msg in ['超时', '4 MiB', '格式无效', '查询失败']:
             data = self.call('list', **{'to':'2026-11-20'})
             self.assertIn(msg, data['warning'])
-            self.assertEqual(self.call('review_metadata', name='keep')['state'], 'incomplete')
+        db = self.card.connect()
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute('SELECT name FROM history').fetchone()[0], 'keep')
         self.assertEqual(client.opener.open.call_count, 6)
 
     def test_removed_actions_and_default_range(self):

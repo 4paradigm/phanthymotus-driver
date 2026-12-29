@@ -16,7 +16,6 @@ NO_ERROR = "未报告异常"
 ACTIONS = {
     "list": (["search", "from", "to", "cursor"], [], "Sync automatically and list newest records first"),
     "delete": (["name", "confirm"], ["name", "confirm"], "Delete a local record by repeating its exact name"),
-    "review_metadata": (["name"], ["name"], "Review timestamps and result only. Does not run an experiment."),
 }
 
 
@@ -95,9 +94,7 @@ class HistoryCard:
 
     def get_tool(self):
         properties = {
-            "action": {"type": "string", "enum": list(ACTIONS),
-                       "oneOf": [{"const": key, "title": "Review metadata" if key == "review_metadata" else key}
-                                 for key in ACTIONS]},
+            "action": {"type": "string", "enum": list(ACTIONS)},
             "cursor": {"type": "string", "description": "Paste next_cursor with unchanged filters. Blank starts a new search."},
             "search": {"type": "string", "description": "Optional name, alias or note filter"},
             "name": {"type": "string", "description": "Exact unique record name"},
@@ -109,7 +106,7 @@ class HistoryCard:
             "type": "object", "required": ["action"], "properties": properties,
             "x-action-params": {
                 action: {"params": params, "required": required, "description": desc,
-                         "readOnly": action in ("list", "review_metadata")}
+                         "readOnly": action == "list"}
                 for action, (params, required, desc) in ACTIONS.items()
             },
         })
@@ -158,28 +155,16 @@ class HistoryCard:
             raise ValueError("历史卡已停止或操作不支持")
         if action == "list":
             return self.list_rows(args)
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN" if action in ("list", "review_metadata") else "BEGIN IMMEDIATE")
+        if action == "delete":
             name = record_name(args.get("name"))
-            row = db.execute("SELECT * FROM history WHERE name=?", (name,)).fetchone()
-            if not row:
-                raise ValueError("记录不存在，请用 list 核对名称")
-            if action == "delete":
-                if record_name(args.get("confirm", "")) != name:
-                    raise ValueError("请在 confirm 再次输入完整名称以确认删除")
-                db.execute("DELETE FROM history WHERE name=?", (name,))
-                return {"deleted": name}
-            if action == "review_metadata":
-                missing = [label for k, label in (("started", "开始时间"), ("ended", "结束时间")) if not row[k]]
-                if row["result"] == "unknown":
-                    missing.append("运行结果")
-                if row["ended"] and row["started"] > row["ended"]:
-                    missing.append("起止时间顺序异常")
-                summary = "请核对" + "、".join(missing) if missing else "历史摘要字段齐全"
-                return {"name": name, "missing": missing, "executed": False, "snapshot_verified": False,
-                        "state": "incomplete" if missing else "reviewed",
-                        "message": summary + "。仅核对历史摘要，未验证工程快照，未启动仪器。"}
-            raise ValueError("操作不支持")
+            if record_name(args.get("confirm", "")) != name:
+                raise ValueError("请在 confirm 再次输入完整名称以确认删除")
+            with closing(self.connect()) as db, db:
+                deleted = db.execute("DELETE FROM history WHERE name=?", (name,))
+                if not deleted.rowcount:
+                    raise ValueError("记录不存在，请用 list 核对名称")
+            return {"deleted": name}
+        raise ValueError("操作不支持")
 
     def list_rows(self, args):
         search = clean(args.get("search", ""), 200)
