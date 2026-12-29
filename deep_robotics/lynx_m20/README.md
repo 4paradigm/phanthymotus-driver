@@ -49,6 +49,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - **Standard 和 Pro** 的 `joints` 在 `/<ns>/lynx_m20/state/joints` 输出 `sensor/skeleton`，画布通过 `model` 加载骨架。原始关节 JSON 请从聚合状态 `state.joints` 读取。
 - 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 的 `age_s` 是原始关节数据接收时长，转换失败标记 `invalid`，发布失败标记 `publish_error`。
 - Standard 和 Pro 的 `odom` 按 10 Hz 向 `/<ns>/lynx_m20/state/odom` 发布 `motus.odom/1`。每 100 ms 对 `vx`、`vy`（m/s）和 `wz`（rad/s）分别取均值，未测轴为 `null`，空窗口不发布。末帧时间缺失、超前或偏差过大时改用接收时间，来源见 `vendor.stamp_source`。
+- `odom` 由独立插件注册，`state` 只汇总其状态。`stream_status.odom.age_s` 从最近一次成功入队的速度窗口末帧到达驱动时算起，数据源为 `/MOTION_INFO`。该值不能确认下游已收到消息。
 - 仅 Pro 提供位姿卡 `odometry` 和导航功能。本体 `/ODOM` 仍为 `nav_msgs/msg/Odometry`。Core 侧保留 `/<ns>/lynx_m20/odometry` 和 `data/odometry`，按监控端约定将原始字段编码为 JSON，直接订阅 Core 的客户端需使用 `std_msgs/msg/String`。标准速度流请连接 `odom`，定位上报缺失不影响速度。
 - 按[厂商协议](https://developer.deeprobotics.cn/docs/m20/guide/communication/basic-server/)，本体通过 TCP 主动推送运控 `1002:4`（10 Hz）、设备 `1002:5` 和基础状态 `1002:6`（各 2 Hz）。`100:100` 用于保活。三张 `native_*` 卡的 `read` 返回完整有效报文，监控每秒将最新有效的 `PatrolDevice.Items` 发布到 `/<ns>/lynx_m20/<卡名>`（`data/json`），无新报文时不重复发布。
 - M20 Pro 实测仅发送心跳即可收到 `1002:7`，其中 `Items.LocationStatus` 提供定位状态。该编号与厂商 JSON 示例一致，驱动也兼容协议表中的 `1007:3`。定位上报自 V1.1.8 起支持。
@@ -64,7 +65,7 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 ## 标准部署与共享运行时
 
-- 相机依赖 FFmpeg 解码 H.265。对比共用 15 个基础层的 ARM64 镜像 `release.261215.dd16289` 和 `release.261217.5651d44`，加入 FFmpeg 后，APT 层压缩大小从 3,341 字节增至 104,632,509 字节，增加约 99.8 MiB。该层未压缩的 tar 数据增加约 255.1 MiB，实际占用随基础镜像和依赖版本变化。
+- 前后相机使用 `common/requirements.media.lock` 锁定的 ARM64 版 FFmpeg 9.0.2，将 RTSP H.265 转为 JPEG。旧 APT 依赖层实测增加约 99.8 MiB（解压后 255.1 MiB）。改用独立 wheel 后，安装包约 58.1 MiB，避免引入整套系统媒体依赖。新镜像的实际增量尚未测量。
 - 使用公司 Dashboard / PR 镜像部署流程；镜像内的 `/deploy/service.yml` 是正式部署契约。使用 host 网络、只读 fleet DDS profile、固定 Driver ID 与有界日志。
 - 本体 ROS Domain 0 只启用 GOS 本机雷达使用的回环地址和经校验的机器人网卡地址（`10.21.31.0/24` 或 `10.21.33.0/24`）。父进程在创建 DDS 参与者前加载机器人配置，`ros.core_domain_id` 为 `null`。独立发布进程使用只读挂载的 `dds-local.xml` 接入 Core Domain 42。缺少该文件或机器人路由时启动失败。
 - 现场 M20 Pro 可通过持久环境变量 `M20_MODEL_VARIANT=pro` 或上文的宿主机配置选择型号。切换镜像后核对生效的型号，不要直接修改运行容器。

@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from subprocess import PIPE, Popen
 
 from common.camera_info import build as camera_info
+from common.ffmpeg import ffmpeg_executable
 from common.snapshot_archive import terminate_process
 from common.vendor_runtime import tool
 
@@ -15,6 +16,9 @@ WIDTH, HEIGHT = 480, 360
 
 
 def _ffmpeg_command(url: str) -> list[str]:
+    executable = ffmpeg_executable()
+    if not executable:
+        raise FileNotFoundError("FFmpeg not found")
     # Wait for a keyframe, then keep at most one frame per 30 Hz tick.
     video_filter = (
         r"select=if(key\,st(0\,1)\,ld(0)),"
@@ -23,10 +27,10 @@ def _ffmpeg_command(url: str) -> list[str]:
         f"force_divisible_by=2:flags=fast_bilinear,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
     )
     return [
-        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
-        "-rtsp_transport", "tcp", "-stimeout", "5000000", "-threads", "2",
+        executable, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+        "-rtsp_transport", "tcp", "-timeout", "5000000", "-threads", "2",
         "-fflags", "+discardcorrupt", "-flags", "low_delay", "-err_detect", "explode",
-        "-filter_threads", "1", "-i", url, "-map", "0:v:0", "-an", "-vf", video_filter, "-vsync", "vfr",
+        "-filter_threads", "1", "-i", url, "-map", "0:v:0", "-an", "-vf", video_filter, "-fps_mode", "vfr",
         "-threads", "1", "-q:v", "5", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
     ]
 
@@ -92,7 +96,8 @@ class M20CameraPlugin:
         return result
 
     def _run(self):
-        failures = 0
+        self._retries = 0
+        previous_error = None
         while not self._stop.is_set():
             try:
                 with ExitStack() as stack:
@@ -105,10 +110,11 @@ class M20CameraPlugin:
             except Exception as exc:
                 error = (str(exc) or type(exc).__name__).replace(self.url, "RTSP")[:180]
             with self._lock:
-                failures = failures + 1 if error == self._last_error else 1
                 self._process, self._last_error = None, error
-            if not self._stop.is_set() and (failures == 1 or failures % 60 == 0):
-                print(f"[{self.name}] reconnecting ({failures}): {error!r}", flush=True)
+            self._retries = self._retries + 1 if error == previous_error else 1
+            previous_error = error
+            if not self._stop.is_set() and (self._retries == 1 or self._retries % 60 == 0):
+                print(f"[{self.name}] reconnecting ({self._retries}): {error!r}", flush=True)
             if self._stop.wait(1):
                 return
 
@@ -139,6 +145,7 @@ class M20CameraPlugin:
 
     def _publish_frames(self, chunks):
         buffer = bytearray()
+        stable_since = None
         for chunk in chunks:
             if self._stop.is_set():
                 return
@@ -161,11 +168,20 @@ class M20CameraPlugin:
                 self.publisher.publish(image)
             except Exception as exc:
                 failure = str(exc) or type(exc).__name__
-            if self._last_frame_at is None or bool(failure) != bool(self._publish_failure):
+            now = time.monotonic()
+            # A single frame between disconnects does not end a retry streak.
+            if failure:
+                stable_since = None
+            elif stable_since is None:
+                stable_since = now
+            announce = self._last_frame_at is None and not self._retries
+            if self._retries and stable_since is not None and now - stable_since >= self.STALE_SECONDS:
+                self._retries, announce = 0, True
+            if announce or bool(failure) != bool(self._publish_failure):
                 status = f"publish failed: {failure[:180]!r}" if failure else "streaming"
                 print(f"[{self.name}] {status}", flush=True)
             with self._lock:
-                self._last_frame_at, self._last_error, self._publish_failure = time.monotonic(), None, failure
+                self._last_frame_at, self._last_error, self._publish_failure = now, None, failure
 
     def _status(self):
         if self._stop.is_set():

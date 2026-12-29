@@ -341,25 +341,27 @@ class LynxM20ContractTests(unittest.TestCase):
         with patch.dict(sys.modules, {"sensor_msgs.msg": messages}):
             card = camera.M20CameraPlugin(nodes, "host", "camera_front", "rtsp://camera")
         old, latest = b"\xff\xd8old\xff\xd9", b"\xff\xd8new\xff\xd9"
-        with (patch.object(camera, "Popen") as spawn, patch.object(camera.select, "select") as ready,
-              patch.object(card._stop, "wait", side_effect=[False, False, False, True]), patch("builtins.print") as log):
+        with (patch.object(camera, "ffmpeg_executable", return_value="/media/ffmpeg"),
+              patch.object(camera, "Popen") as spawn, patch.object(camera.select, "select") as ready,
+              patch.object(card._stop, "wait", side_effect=[False] * 5 + [True]), patch("builtins.print") as log):
             process = spawn.return_value
-            spawn.side_effect = [RuntimeError("worker failed")] * 2 + [process, process]
+            spawn.side_effect = [process] + [RuntimeError("worker failed")] * 2 + [process] * 3
             proc = process.__enter__.return_value
             proc.poll.return_value = None
-            proc.stdout.read.side_effect = [old + latest + old[:1], old[1:], latest, b""]
+            proc.returncode = 1
+            proc.stdout.read.side_effect = [old + latest + old[:1], old[1:]] + [latest, b""] * 3
             proc.stderr.read.return_value = b"Could not find ref with POC"
             out = ([proc.stdout], [], [])
-            ready.side_effect = [out, out, ([proc.stderr, proc.stdout], [], []), out, out]
+            ready.side_effect = [out, out, ([proc.stderr, proc.stdout], [], [])] + [out] * 6
             card.dispatch("start", {})
             card._thread.join(2)
             self.assertFalse(card._thread.is_alive())
             self.assertEqual("unavailable", card.dispatch("info", {})["stream_state"])
             self.assertEqual("idle", card.dispatch("stop", {})["stream_state"])
-        self.assertEqual(1, str(log.call_args_list).count("worker failed"))
-        self.assertIn("H.265", str(log.call_args_list))
+        for event in ("streaming", "ffmpeg exited", "worker failed", "H.265"):
+            self.assertEqual(1, str(log.call_args_list).count(event), event)
         frames = [call.args[0].data.tobytes() for call in card.publisher.publish.call_args_list]
-        self.assertEqual([latest, old, latest], frames)
+        self.assertEqual([latest, old] + [latest] * 3, frames)
 
     def test_heartbeat_discards_invalid_reports_and_resets_after_two_timeouts(self):
         client = protocol.BasicServerClient({})
