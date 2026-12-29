@@ -31,6 +31,8 @@ import signal
 import socket
 import sys
 import threading
+import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -68,11 +70,66 @@ def _resolve_namespace(cfg: dict) -> str:
 
 # ── Bundle ────────────────────────────────────────────────────────────────────
 
+class _BaseControl:
+    """One reservation and feedback stream per bundle, independent of Navi."""
+
+    def __init__(self, loco, blockers):
+        from servo_feedback import Feedback
+        self.feedback = Feedback()
+        self.loco = loco
+        self.blockers = blockers
+        self.lock = threading.RLock()
+        self.pending = 0
+        self.closed = False
+        self._handoff = None
+
+    def interrupt_handoff(self):
+        # Under the bundle lock. A cancelled transfer stays reserved until
+        # the caller returns, even if a brake finishes before the RPC does.
+        if self._handoff is not None:
+            self._handoff.set()
+
+    @contextmanager
+    def _handoff_guard(self, token):
+        # Check at enqueue and receipt. Never hold the lock across the RPC.
+        with self.lock:
+            if self.closed or self._handoff is not token or token.is_set():
+                raise ValueError("交接已中断")
+            yield
+
+    def call(self, call, *, prepare, emergency, handoff, exclusive=False):
+        reserve = handoff or exclusive
+        with self.lock:
+            if emergency:
+                self.interrupt_handoff()
+            elif self._handoff is not None:
+                return {"ret": -1, "state": "error", "message": "避障或原生导航请求进行中"}
+            elif self.closed or (reserve and (self.pending or self.loco is not None and self.loco.motion_busy())):
+                return {"ret": -1, "state": "error", "message": "底盘占用或驱动正在关闭"}
+            elif self.loco is not None and self.loco.stop_failed:
+                return {"ret": -1, "state": "error", "message": "上一段移动停车未确认"}
+            result = prepare(bool(self.pending))
+            if result is not None:
+                return result
+            self.pending += 1
+            if reserve:
+                token = self._handoff = threading.Event()
+        try:
+            return call(guard=lambda: self._handoff_guard(token)) if handoff else call()
+        finally:
+            with self.lock:
+                self.pending -= 1
+                if reserve:
+                    self._handoff = None
+
+
 class Go2DeviceBundle:
     def __init__(self, cfg: dict, namespace: str, executor, rpc_proxy: RpcProxy, network_iface: str = "eth0"):
         self._plugins: list = []
         self._rpc_proxy = rpc_proxy
+        self._servo = None
         plugins_cfg = cfg.get("plugins", {})
+        loco = loco_state = state = None
 
         if plugins_cfg.get("mic", {}).get("enabled", False):
             from device import MicPlugin
@@ -91,13 +148,16 @@ class Go2DeviceBundle:
 
         if plugins_cfg.get("loco", {}).get("enabled", False):
             from device import LocoStatePlugin, LocoPlugin
-            self._plugins.append(LocoStatePlugin(plugins_cfg["loco"], namespace, executor))
-            self._plugins.append(LocoPlugin(plugins_cfg["loco"], namespace, executor, rpc_proxy))
+            loco_state = LocoStatePlugin(plugins_cfg["loco"], namespace, executor)
+            loco = LocoPlugin(plugins_cfg["loco"], namespace, executor, rpc_proxy)
+            self._plugins.extend((loco_state, loco))
             print("[bundle] LocoStatePlugin + LocoPlugin loaded")
 
+        self._avoidance = None
         if plugins_cfg.get("obstacles_avoid", {}).get("enabled", False):
             from device import ObstaclesAvoidPlugin
-            self._plugins.append(ObstaclesAvoidPlugin(plugins_cfg["obstacles_avoid"], namespace, executor, rpc_proxy))
+            self._avoidance = ObstaclesAvoidPlugin(plugins_cfg["obstacles_avoid"], namespace, executor, rpc_proxy)
+            self._plugins.append(self._avoidance)
             print("[bundle] ObstaclesAvoidPlugin loaded")
 
         if plugins_cfg.get("camera", {}).get("enabled", False):
@@ -107,13 +167,37 @@ class Go2DeviceBundle:
 
         if plugins_cfg.get("state", {}).get("enabled", False):
             from device import StatePlugin
-            self._plugins.append(StatePlugin(plugins_cfg["state"], namespace, executor))
+            state = StatePlugin(plugins_cfg["state"], namespace, executor)
+            self._plugins.append(state)
             print("[bundle] StatePlugin loaded")
 
         if plugins_cfg.get("motion_switcher", {}).get("enabled", False):
             from device import MotionSwitcherPlugin
             self._plugins.append(MotionSwitcherPlugin(plugins_cfg["motion_switcher"], namespace, executor, rpc_proxy))
             print("[bundle] MotionSwitcherPlugin loaded")
+
+        # Attach only to existing producers and actuators. A missing state
+        # source stays missing and cannot authorise an OA release.
+        self._base = None
+        if any(plugins_cfg.get(k, {}).get("enabled", False) for k in
+               ("loco", "obstacles_avoid", "motion_switcher", "spatial", "controlled_spatial")):
+            self._base = _BaseControl(loco, self._base_busy)
+            for consumer in (loco_state, state, loco, self._avoidance):
+                if consumer is not None:
+                    consumer.attach_feedback(self._base.feedback)
+
+        servo_cfg = plugins_cfg.get("loco_servo", {})
+        if (isinstance(servo_cfg, dict) and servo_cfg.get("enabled", True) is True
+                and all(plugins_cfg.get(k, {}).get("enabled") is True
+                        for k in ("loco", "state", "motion_switcher"))
+                and not plugins_cfg.get("controlled_spatial", {}).get("enabled", False)):
+            from loco_servo import LocoServo
+            self._servo = LocoServo(servo_cfg, executor, self._base)
+            self._plugins.insert(0, self._servo)
+            if self._servo.config_error:
+                print(f"[bundle] Go2 伺服禁止启动，{self._servo.config_error}", flush=True)
+            else:
+                print("[bundle] Go2 Navi 底盘伺服已注册")
 
         if plugins_cfg.get("lidar", {}).get("enabled", False):
             from lidar import LidarPlugin
@@ -131,7 +215,9 @@ class Go2DeviceBundle:
             from spatial import SpatialPlugin
             spatial_cfg = dict(plugins_cfg["spatial"])
             spatial_cfg["network_iface"] = network_iface
-            self._plugins.append(SpatialPlugin(spatial_cfg, namespace, executor, rpc_proxy))
+            spatial = SpatialPlugin(spatial_cfg, namespace, executor, rpc_proxy,
+                                    servo_feedback=self._base.feedback)
+            self._plugins.append(spatial)
             print("[bundle] SpatialPlugin loaded")
 
         if plugins_cfg.get("asr", {}).get("enabled", False):
@@ -168,6 +254,9 @@ class Go2DeviceBundle:
         print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
 
     def stop_all(self) -> None:
+        if self._base is not None:
+            with self._base.lock:
+                self._base.closed = True
         for p in self._plugins:
             p.stop()
         print("[bundle] All plugins stopped")
@@ -189,6 +278,50 @@ class Go2DeviceBundle:
             "inputSchema": {"type": "object", "properties": {}},
         }
 
+    def _base_busy(self):
+        blockers = {}
+        for plugin in self._plugins:
+            if hasattr(plugin, "motion_blocker"):
+                reason = plugin.motion_blocker()
+            elif hasattr(plugin, "motion_busy") and plugin.motion_busy():
+                reason = "底盘占用或停车未确认"
+            else:
+                continue
+            if reason:
+                blockers[getattr(plugin, "PREFIX", type(plugin).__name__)] = reason
+        return blockers
+
+    @staticmethod
+    def _uses_base(plugin, tools):
+        if hasattr(plugin, "USES_BASE"):
+            return plugin.USES_BASE
+        return any(t["type"] == "actuator" for t in tools)
+
+    def _prepare_base(self, plugin, action, navigating, emergency, other_pending):
+        # Called under the same reservation as a live servo start. Planning
+        # runs outside that lock, so a manual brake can cancel it immediately.
+        if self._servo is not None:
+            result = self._servo.prepare_base_action(action, emergency)
+            if result is not None:
+                return result
+        if emergency:
+            for owner in self._plugins:
+                if hasattr(owner, "cancel_navigation"):
+                    owner.cancel_navigation()
+            return
+        blockers = self._base_busy()
+        if navigating:
+            if blockers or other_pending:
+                return {"error": blockers.get("spatial") or blockers.get("obstacles_avoid")
+                        or "其他底盘操作尚未结束"}
+            return plugin.reserve_navigation()
+        if "spatial" in blockers:
+            return {"ret": -1, "state": "error", "message": blockers["spatial"]}
+        # Only the actual OA owner may process its own claim. All other
+        # writers, including aliases, must respect even an uncertain release.
+        if "obstacles_avoid" in blockers and plugin is not self._avoidance:
+            return {"ret": -1, "state": "error", "message": blockers["obstacles_avoid"]}
+
     def dispatch(self, tool_name: str, args: dict) -> dict | None:
         if tool_name == "model":
             urdf_path = Path(__file__).parent / "resource" / "go2_model.urdf"
@@ -201,7 +334,23 @@ class Go2DeviceBundle:
                         return p.dispatch(tool_name, args)
                     action = args.pop("action", tool_name)
                     args['_tool_name'] = tool_name
-                    result = p.dispatch(action, args)
+                    # An actuator plugin owns the base by default. Check all
+                    # aliases because they share the same dispatch function.
+                    if (self._base is not None and p is not self._servo
+                            and self._uses_base(p, plugin_tools)
+                            and action not in getattr(p, "BASE_SAFE_ACTIONS", ())):
+                        emergency = hasattr(p, "base_interrupt") and p.base_interrupt(action, args)
+                        if emergency and self._servo is not None:
+                            self._servo.interrupt()
+                        navigating = action in getattr(p, "NAV_ACTIONS", ())
+                        call = p.run_reserved_navigation if navigating else p.dispatch
+                        result = self._base.call(
+                            lambda **kw: call(action, args, **kw), emergency=emergency,
+                            handoff=p is self._avoidance,
+                            exclusive=action in getattr(p, "BASE_EXCLUSIVE_ACTIONS", ()),
+                            prepare=lambda busy: self._prepare_base(p, action, navigating, emergency, busy))
+                    else:
+                        result = p.dispatch(action, args)
                     # A plugin that only knows its own verbs declines these
                     # rather than failing at them — see common/lifecycle.py.
                     if action in _lifecycle.LIFECYCLE_ACTIONS and _lifecycle.is_declined(result):
@@ -353,6 +502,23 @@ def _start_registration(mcp_port: int, name: str, category: str):
     threading.Thread(target=_run, daemon=True, name="register").start()
 
 
+def _spin(executor, bundle):
+    failures = 0
+    while rclpy.ok():
+        try:
+            executor.spin_once(timeout_sec=0.1)
+            failures = 0
+        except Exception as exc:
+            if not rclpy.ok():
+                break
+            if bundle._servo is not None:
+                bundle._servo.receive_fault(exc)
+            failures += 1
+            if failures == 1 or failures % 100 == 0:
+                print(f"[bundle] ROS spin failed ({failures}): {exc}", flush=True)
+            time.sleep(.1)
+
+
 def main():
     global _bundle
 
@@ -409,11 +575,7 @@ def main():
     _bundle = Go2DeviceBundle(cfg, namespace, executor, rpc_proxy, network_iface=rpc_iface)
     _bundle.start_all()
 
-    def _spin():
-        while rclpy.ok():
-            executor.spin_once(timeout_sec=0.1)
-
-    spin_thread = threading.Thread(target=_spin, daemon=True, name="bundle_spin")
+    spin_thread = threading.Thread(target=_spin, args=(executor, _bundle), daemon=True, name="bundle_spin")
     spin_thread.start()
 
     _start_registration(mcp_port, cfg.get("name", "Unitree Go2"), "driver")

@@ -27,6 +27,7 @@ import sqlite3
 import struct
 import threading
 import time
+from contextlib import contextmanager
 
 import numpy as np
 from rclpy.node import Node
@@ -1231,10 +1232,15 @@ class _SpatialNode(Node):
 
 # ── SpatialPlugin ────────────────────────────────────────────────────────────
 
+class _NavigationCancelled(Exception):
+    """Cancellation beat a queued motion or takeover request."""
+
+
 class SpatialPlugin:
     """Go2 autonomous spatial intelligence — auto mapping, Scan Context, navigation."""
 
     PREFIX = "spatial"
+    NAV_ACTIONS = ("navigate_to_tag", "navigate_to_map_coordinate", "navigate_to_relative_pose")
 
     @staticmethod
     def _ensure_slam_service():
@@ -1270,11 +1276,12 @@ class SpatialPlugin:
 
         time.sleep(5)
 
-    def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy=None):
+    def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy=None, *, servo_feedback=None):
         network_iface = plugin_config.get("network_iface", "eth0")
         self._ensure_slam_service()
         self._client = _SlamRpcProxy(network_iface)
         self._rpc_proxy = rpc_proxy  # for obstacles_avoid calls
+        self.servo_feedback = servo_feedback
 
         self._map_dir = plugin_config.get("native_slam_pcd_dir", "/home/unitree/maps")
         import subprocess as _sp
@@ -1293,6 +1300,12 @@ class SpatialPlugin:
         from path_planner import PathPlanner
         self._planner = PathPlanner()
         self._nav_executing = False
+        self._nav_workers = 0
+        self._nav_release_error = None
+        self._nav_closed = False
+        self._nav_idle = threading.Event()
+        self._nav_idle.set()
+        self._nav_lock = threading.Lock()
         self._nav_waypoints: list[tuple] = []
         self._nav_target_yaw: float = 0.0
 
@@ -1427,6 +1440,14 @@ class SpatialPlugin:
         threading.Thread(target=_auto_start, daemon=True).start()
 
     def stop(self) -> None:
+        with self._nav_lock:
+            self._nav_closed = True
+            self._nav_executing = False
+            done = self._nav_idle
+        # Give the worker a bounded opportunity to release OA before the
+        # bundle shuts down the RPC process. Timeout never confirms a stop.
+        if not done.wait(3.) or self._nav_release_error:
+            print(f"[Spatial] Shutdown with unconfirmed release: {self.motion_blocker()}", flush=True)
         self._node._stop_save_timer()
         self._client.stop()
 
@@ -1592,6 +1613,12 @@ class SpatialPlugin:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            if args.get("_tool_name", self.PREFIX) == self.PREFIX:
+                result = self.cancel_navigation()
+                if "error" in result:
+                    return {"state": "error", "message": result["error"]}
+                if result["release_pending"]:
+                    return {"state": "stopping", "release_pending": True}
             return {"state": "idle"}
         if action == "info":
             tool_name = args.get('_tool_name', '')
@@ -1608,6 +1635,7 @@ class SpatialPlugin:
             return {
                 "map_name": self._node._active_map,
                 "pose": pose,
+                "base_blocker": self.motion_blocker(),
                 "slam_alive": self._node.is_slam_alive(),
                 "bias_set": self._node._bias_set,
                 "bias": {"x": round(self._node._bias_x, 3), "y": round(self._node._bias_y, 3), "yaw": round(self._node._bias_yaw, 3)} if self._node._bias_set else None,
@@ -1678,64 +1706,38 @@ class SpatialPlugin:
                 return {"error": "tag_name is required"}
             return self._relocalize_at_tag(tag_name)
 
-        elif action == "navigate_to_tag":
-            tag_name = args.get("tag_name", "")
-            if not tag_name:
-                return {"error": "tag_name is required"}
-            active_map = self._node._active_map or "default"
-            poi = self._db.find_poi(tag_name, active_map)
-            if not poi:
-                return {"error": f"Tag '{tag_name}' not found", "available": [p["name"] for p in self._db.list_pois(active_map)]}
-            yaw = poi.get("yaw", 0)
-            return self._navigate_with_planner(poi["x"], poi["y"], yaw, tag_name=tag_name)
-
-        elif action == "navigate_to_map_coordinate":
-            x = float(args.get("x", 0))
-            y = float(args.get("y", 0))
-            yaw = float(args.get("yaw", 0))
-            return self._navigate_with_planner(x, y, yaw)
-
-        elif action == "navigate_to_relative_pose":
-            # 相对于当前位置的偏移
-            dx = float(args.get("x", 0))
-            dy = float(args.get("y", 0))
-            yaw = float(args.get("yaw", 0))
-            pose = self._node.get_pose_nav()
-            if not pose:
-                return {"error": "No current pose"}
-            # 将相对偏移转换为 map 绝对坐标（考虑当前朝向）
-            cos_y = math.cos(pose["yaw"])
-            sin_y = math.sin(pose["yaw"])
-            abs_x = pose["x"] + cos_y * dx - sin_y * dy
-            abs_y = pose["y"] + sin_y * dx + cos_y * dy
-            return self._navigate_with_planner(abs_x, abs_y, yaw)
+        elif action in self.NAV_ACTIONS:
+            return self.reserve_navigation() or self.run_reserved_navigation(action, args)
 
         elif action == "wait_navigation_done":
             stall_timeout = float(args.get("stall_timeout", 60))
-            start_time = time.time()
-
-            while self._nav_executing:
-                time.sleep(1.0)
-                if time.time() - start_time > stall_timeout:
+            with self._nav_lock:
+                done = self._nav_idle
+            done.wait(stall_timeout)
+            with self._nav_lock:
+                if done is not self._nav_idle:
+                    return {"status": "error", "error": "Navigation request changed while waiting"}
+                if not done.is_set():
+                    error = f"Navigation timeout after {stall_timeout}s"
                     self._nav_executing = False
-                    return {"status": "timeout", "error": f"Navigation timeout after {stall_timeout}s"}
-
-            if self._node._nav_error:
-                error = self._node._nav_error
-                self._node._nav_error = None
-                return {"status": "error", "error": error}
+                    self._node._nav_error = self._node._nav_error or error
+                    return {"status": "timeout", "error": error}
+                if self._nav_release_error:
+                    return {"status": "error", "error": self._nav_release_error}
+                if self._node._nav_error:
+                    return {"status": "error", "error": self._node._nav_error}
             return {"status": "arrived", "pose": self._node.get_pose()}
 
         elif action == "pause_nav":
-            self._nav_executing = False
+            with self._nav_lock:
+                self._nav_executing = False
             return {"status": "paused"}
 
         elif action == "resume_nav":
             return {"error": "resume not supported with path planner navigation"}
 
         elif action == "stop_nav":
-            self._nav_executing = False
-            return {"status": "stopped"}
+            return self.cancel_navigation()
 
         return None
 
@@ -1964,6 +1966,77 @@ class SpatialPlugin:
 
         return {"error": f"Invalid step={step}, use 1 or 2"}
 
+    def cancel_navigation(self):
+        with self._nav_lock:
+            self._nav_executing = False
+            if self._nav_release_error:
+                return {"status": "error", "error": self._nav_release_error}
+            return {"status": "stopped", "release_pending": bool(self._nav_workers)}
+
+    def reserve_navigation(self):
+        # Reserve before looking up a tag, pose or path. A late plan cannot
+        # undo a cancellation or overwrite another navigation's state.
+        with self._nav_lock:
+            if self._nav_closed:
+                return {"error": "导航服务正在关闭"}
+            if self._nav_workers or self._nav_release_error:
+                return {"error": self._nav_release_error or "导航尚未释放底盘"}
+            self._nav_workers = 1
+            self._nav_idle = threading.Event()
+            self._nav_executing = True
+            self._node._nav_error = None
+            self._node._nav_arrived.clear()
+
+    def run_reserved_navigation(self, action, args):
+        try:
+            result = self._plan_navigation(action, args)
+            with self._nav_lock:
+                if not self._nav_executing:
+                    result = {"error": self._node._nav_error or "Navigation cancelled before start"}
+                if "error" not in result:
+                    threading.Thread(target=self._execute_waypoints, daemon=True).start()
+                    return result
+                self._node._nav_error = result["error"]
+        except Exception as exc:
+            self._node._nav_error = str(exc) or type(exc).__name__
+            self._finish_navigation(False, False)
+            raise
+        self._finish_navigation(False, False)
+        return result
+
+    def _plan_navigation(self, action, args):
+        if action == "navigate_to_tag":
+            tag_name = args.get("tag_name", "")
+            if not tag_name:
+                return {"error": "tag_name is required"}
+            active_map = self._node._active_map or "default"
+            poi = self._db.find_poi(tag_name, active_map)
+            if not poi:
+                return {"error": f"Tag '{tag_name}' not found", "available": [p["name"] for p in self._db.list_pois(active_map)]}
+            yaw = poi.get("yaw", 0)
+            return self._navigate_with_planner(poi["x"], poi["y"], yaw, tag_name=tag_name)
+
+        elif action == "navigate_to_map_coordinate":
+            x = float(args.get("x", 0))
+            y = float(args.get("y", 0))
+            yaw = float(args.get("yaw", 0))
+            return self._navigate_with_planner(x, y, yaw)
+
+        elif action == "navigate_to_relative_pose":
+            # 相对于当前位置的偏移
+            dx = float(args.get("x", 0))
+            dy = float(args.get("y", 0))
+            yaw = float(args.get("yaw", 0))
+            pose = self._node.get_pose_nav()
+            if not pose:
+                return {"error": "No current pose"}
+            # 将相对偏移转换为 map 绝对坐标（考虑当前朝向）
+            cos_y = math.cos(pose["yaw"])
+            sin_y = math.sin(pose["yaw"])
+            abs_x = pose["x"] + cos_y * dx - sin_y * dy
+            abs_y = pose["y"] + sin_y * dx + cos_y * dy
+            return self._navigate_with_planner(abs_x, abs_y, yaw)
+
     def _navigate_with_planner(self, target_x: float, target_y: float, target_yaw: float,
                                tag_name: str | None = None) -> dict:
         """路径规划 + 导航。Buffer/planner 在 map 坐标系（bias 已应用到点云）。"""
@@ -2006,14 +2079,8 @@ class SpatialPlugin:
         # 设置导航状态
         self._nav_waypoints = waypoints
         self._nav_target_yaw = target_yaw
-        self._nav_executing = True
-        self._node._nav_arrived.clear()
-        self._node._nav_error = None
         if tag_name:
             self._node.set_nav_target(tag_name)
-
-        # 后台执行移动
-        threading.Thread(target=self._execute_waypoints, daemon=True).start()
 
         return {
             "status": "navigating",
@@ -2083,6 +2150,73 @@ class SpatialPlugin:
         proj_y = ay + t * aby
         return math.sqrt((px - proj_x) ** 2 + (py - proj_y) ** 2)
 
+    # The same dispatch method serves motion and sensor aliases.
+    BASE_SAFE_ACTIONS = ("start", "stop", "info", "get_status", "test_icp", "tag_place",
+                         "untag_place", "list_tags", "list_maps", "delete_map",
+                         "wait_navigation_done", "pause_nav", "stop_nav")
+
+    def motion_busy(self):
+        return self.motion_blocker() is not None
+
+    def motion_blocker(self):
+        # _nav_executing alone is cleared before an interrupted worker has
+        # stopped sending Move and released OA control.
+        with self._nav_lock:
+            return self._nav_release_error or ("导航或控制权交还进行中" if self._nav_workers else None)
+
+    @contextmanager
+    def _nav_guard(self):
+        with self._nav_lock:
+            if not self._nav_executing:
+                raise _NavigationCancelled()
+            yield
+
+    def _nav_send(self, method, *args):
+        if not self._nav_executing:
+            raise _NavigationCancelled()
+        code = getattr(self._rpc_proxy, method)(*args, guard=self._nav_guard)
+        if type(code) is not int or code != 0:
+            raise RuntimeError(f"{method} 返回 {code!r}")
+
+    def _finish_navigation(self, requested, acquired):
+        # Attempt each cleanup RPC once. Track unconfirmed release separately
+        # from active workers, including after the worker exits.
+        failures = []
+
+        def check(method, *args):
+            try:
+                code = getattr(self._rpc_proxy, method)(*args)
+                if type(code) is not int or code != 0:
+                    failures.append(f"{method} 返回 {code!r}")
+            except Exception as exc:
+                failures.append(f"{method} 异常 {type(exc).__name__}")
+
+        if acquired:
+            check("OA_Move", 0, 0, 0)
+        if requested:
+            check("OA_UseRemoteCommandFromApi", False)
+            if not failures and self.servo_feedback is not None:
+                try:
+                    self.servo_feedback.navigation_released()
+                except Exception as exc:
+                    failures.append(f"交接反馈异常 {type(exc).__name__}")
+        with self._nav_lock:
+            if failures:
+                self._nav_release_error = "导航停车或控制权释放未确认，" + "，".join(failures)
+            if not self._nav_executing and not self._node._nav_error:
+                self._node._nav_error = "Navigation cancelled before completion"
+            complete = self._nav_executing and not self._node._nav_error and not failures
+            self._nav_executing = False
+            self._nav_workers -= 1
+            overlay = self._node._nav_path_overlay
+            self._nav_idle.set()
+            self._node._nav_arrived.set()
+        if complete:
+            print("[Spatial] Navigation complete", flush=True)
+            time.sleep(5)
+        if self._node._nav_path_overlay is overlay:
+            self._node._nav_path_overlay = None
+
     def _execute_waypoints(self):
         """后台线程：平滑导航 + 动态重规划。
 
@@ -2092,33 +2226,20 @@ class SpatialPlugin:
         - SLAM health check: abort if SLAM service dies
         - 硬件避障开启
         """
-        final_goal = self._nav_waypoints[-1]
-        last_replan_time = time.time()
-
-        # 开启硬件避障 + 获取控制权
+        requested = acquired = False
         try:
-            self._rpc_proxy.OA_SwitchSet(True)
-            self._rpc_proxy.OA_UseRemoteCommandFromApi(True)
+            final_goal = self._nav_waypoints[-1]
+            last_replan_time = time.time()
+            self._nav_send("OA_SwitchSet", True)
+            requested = True
+            self._nav_send("OA_UseRemoteCommandFromApi", True)
+            acquired = True
             print("[Spatial] Obstacle avoidance enabled, API control taken", flush=True)
-        except Exception:
-            pass
 
-        def _check_slam():
-            if not self._node.is_slam_alive():
-                self._rpc_proxy.OA_Move(0, 0, 0)
-                self._nav_executing = False
-                self._node._nav_error = "SLAM service lost, navigation aborted"
-                self._node._nav_path_overlay = None
-                self._node._nav_arrived.set()
-                print("[Spatial] Navigation aborted: SLAM service lost", flush=True)
-                return True
-            return False
-
-        try:
             i = 0
             while i < len(self._nav_waypoints) and self._nav_executing:
-                if _check_slam():
-                    return
+                if not self._node.is_slam_alive():
+                    raise RuntimeError("SLAM service lost, navigation aborted")
                 wx, wy = self._nav_waypoints[i]
                 is_first = (i == 0)
                 is_last = (i == len(self._nav_waypoints) - 1)
@@ -2173,7 +2294,7 @@ class SpatialPlugin:
                         if abs(err) < 0.2:
                             break
                         vyaw = max(-1.5, min(1.5, err * 1.5))
-                        self._rpc_proxy.OA_Move(0, 0, vyaw)
+                        self._nav_send("OA_Move", 0, 0, vyaw)
                         time.sleep(0.1)
                         if time.time() - turn_start > 8:
                             break
@@ -2216,7 +2337,7 @@ class SpatialPlugin:
                             self._turn_dir = 1.0 if heading_err > 0 else -1.0
                         vyaw = self._turn_dir * min(2.0, abs(heading_err) * 2.0)
                         vx = 0.05
-                        self._rpc_proxy.Move(vx, 0, vyaw)
+                        self._nav_send("Move", vx, 0, vyaw)
                         front_dist = 999.0  # 转向时不做避障检测
                     else:
                         if hasattr(self, '_turn_dir'):
@@ -2235,7 +2356,7 @@ class SpatialPlugin:
                             vx = max(0.15, min(1.0, dist * 0.8))
                             vyaw = max(-0.8, min(0.8, heading_err * 1.0))
 
-                        self._rpc_proxy.OA_Move(vx, 0, vyaw)
+                        self._nav_send("OA_Move", vx, 0, vyaw)
 
                     # 每 0.5s 打印一次导航状态
                     if not hasattr(self, '_last_nav_log') or time.time() - self._last_nav_log > 0.5:
@@ -2348,6 +2469,8 @@ class SpatialPlugin:
             if self._nav_executing and self._nav_target_yaw != 0:
                 print(f"[Spatial] Final yaw adjustment to {self._nav_target_yaw:.2f}", flush=True)
                 for _ in range(50):
+                    if not self._nav_executing:
+                        break
                     pose = self._node.get_pose_nav()
                     if not pose:
                         time.sleep(0.1)
@@ -2356,29 +2479,17 @@ class SpatialPlugin:
                     if abs(yaw_err) < 0.15:
                         break
                     vyaw = max(-1.0, min(1.0, yaw_err * 1.5))
-                    self._rpc_proxy.OA_Move(0, 0, vyaw)
+                    self._nav_send("OA_Move", 0, 0, vyaw)
                     time.sleep(0.1)
 
-            self._rpc_proxy.OA_Move(0, 0, 0)
-            self._rpc_proxy.OA_UseRemoteCommandFromApi(False)
-
-            if self._nav_executing:
-                self._nav_executing = False
-                self._node._nav_arrived.set()
-                print("[Spatial] Navigation complete", flush=True)
-                # Keep path overlay visible for 5s after completion
-                time.sleep(5)
-                self._node._nav_path_overlay = None
-
-        except Exception as e:
-            print(f"[Spatial] Navigation error: {e}", flush=True)
-            import traceback
-            traceback.print_exc()
-            self._rpc_proxy.OA_Move(0, 0, 0)
-            self._nav_executing = False
-            self._node._nav_error = str(e)
-            self._node._nav_path_overlay = None
-            self._node._nav_arrived.set()
+        except _NavigationCancelled:
+            # A cancelled acquisition was never enqueued.
+            requested = acquired
+        except Exception as exc:
+            print(f"[Spatial] Navigation error: {exc}", flush=True)
+            self._node._nav_error = str(exc) or type(exc).__name__
+        finally:
+            self._finish_navigation(requested, acquired)
 
     def _try_replan(self, current_wp_idx: int, final_goal: tuple) -> bool:
         """检查剩余路径是否被阻挡，如果是则重新规划。返回 True 如果路径已更新。"""

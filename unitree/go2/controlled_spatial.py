@@ -278,6 +278,10 @@ class ControlledSpatialPlugin:
     """Controlled mapping & navigation — user drives Go2 manually during mapping."""
 
     PREFIX = "controlled_spatial"
+    # Retain cancellation and read access while another base writer is held.
+    BASE_SAFE_ACTIONS = ("start", "stop", "info", "list_tags", "list_maps",
+                         "pause_nav", "stop_nav", "wait_navigation_done")
+    BASE_EXCLUSIVE_ACTIONS = ("navigate_to_pose", "navigate_to_tag", "resume_nav")
 
     @staticmethod
     def _ensure_slam_service():

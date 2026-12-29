@@ -35,6 +35,7 @@ def _timestamp():
 
 class VisionCapturePlugin:
     PREFIX = "vision_capture"
+    USES_BASE = False
 
     def __init__(self, plugin_config, namespace, executor, external_camera=None):
         self._front_topic = f"/{namespace}/camera/front"

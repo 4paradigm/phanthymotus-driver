@@ -31,6 +31,8 @@ import struct
 import subprocess
 import threading
 import time
+import uuid
+from contextlib import contextmanager
 
 import rclpy
 from rclpy.node import Node
@@ -334,6 +336,7 @@ class _SpeakerNode(Node):
 
 class SpeakerPlugin:
     PREFIX = "speaker"
+    USES_BASE = False
 
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy, network_iface: str = "eth0"):
         self._node = _SpeakerNode(network_iface)
@@ -389,6 +392,7 @@ class SpeakerPlugin:
 class VuiPlugin:
     """Go2 volume/brightness control via VuiClient RPC."""
     PREFIX = "vui"
+    USES_BASE = False
 
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy
@@ -453,6 +457,7 @@ class _LocoStateNode(Node):
     """Subscribes to DDS rt/sportmodestate and republishes at 10Hz to ROS2."""
 
     _THROTTLE_INTERVAL = 0.1  # 10Hz
+    servo_feedback = None
 
     def __init__(self, topic: str):
         super().__init__("go2_loco_state")
@@ -471,6 +476,8 @@ class _LocoStateNode(Node):
 
     def _on_state(self, msg) -> None:
         now = time.monotonic()
+        if self.servo_feedback is not None:
+            self.servo_feedback.sport(msg, now)
         if now - self._last_pub_time < self._THROTTLE_INTERVAL:
             return
         self._last_pub_time = now
@@ -500,6 +507,9 @@ class _LocoStateNode(Node):
 
 class LocoStatePlugin:
     PREFIX = "loco_state"
+
+    def attach_feedback(self, feedback):
+        self._node.servo_feedback = feedback
 
     def __init__(self, plugin_config: dict, namespace: str, executor):
         self._topic = f"/{namespace}/loco/state"
@@ -547,11 +557,60 @@ _GO2_STATE_CODES = {
 class LocoPlugin:
     """Go2 locomotion control via SportClient RPC — exposes 4 tools."""
     PREFIX = "loco"
+    BASE_SAFE_ACTIONS = ("start", "stop", "info", "auto_recovery_get")
+
+    @staticmethod
+    def base_interrupt(action, args):
+        duration = args.get("duration")
+        return action in ("stop_move", "damp") or (
+            action == "move" and type(duration) in (int, float) and duration == 0)
 
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy
-        self._continuous_move_lock = threading.Lock()
-        self._continuous_move_stop: threading.Event | None = None
+        self._move_lock = threading.Lock()
+        self._move_token: threading.Event | None = None
+        self._unconfirmed_move = False
+        self.stop_failed = False
+        self.servo_feedback = None
+
+    def motion_busy(self):
+        if not self._move_lock.acquire(blocking=False):
+            return True
+        try:
+            return self._move_token is not None or self._unconfirmed_move
+        finally:
+            self._move_lock.release()
+
+    def attach_feedback(self, feedback):
+        self.servo_feedback = feedback
+
+    def _stop_locked(self, *, damp=False):
+        pending = self.stop_failed or self._unconfirmed_move or self._move_token is not None
+        if self._move_token is not None:
+            self._move_token.set()
+            self._move_token = None
+        self._stop_blocked = (self.servo_feedback.stop_block_reason
+                              if not damp and self.servo_feedback is not None else None)
+        if self._stop_blocked:
+            # A refused idle stop sent no RPC. Preserve an outstanding move
+            # or earlier failed brake, but do not invent a new pending stop.
+            if pending:
+                self.stop_failed = self._unconfirmed_move = True
+            return -1  # StopMove can itself release a stand lock.
+        self.stop_failed = self._unconfirmed_move = True
+        if damp and self.servo_feedback is not None:
+            self.servo_feedback.begin_damp()
+        ret = self._proxy.Damp() if damp else self._proxy.StopMove()
+        self.stop_failed = self._unconfirmed_move = type(ret) is not int or ret != 0
+        if damp and not self.stop_failed and self.servo_feedback is not None:
+            self.servo_feedback.confirm_damp()
+        return ret if type(ret) is int else -1
+
+    def _manual_stop_locked(self):
+        ret = self._stop_locked()
+        if self._stop_blocked:
+            return {"ret": ret, "state": "error", "message": self._stop_blocked}
+        return {"ret": ret}
 
     def get_tools(self) -> list:
         return [self._loco_tool(), self._switch_gait_tool(), self._gesture_tool(), self._acrobatics_tool()]
@@ -701,42 +760,36 @@ class LocoPlugin:
         pass
 
     def stop(self) -> None:
-        self._stop_continuous_move()
-        self._proxy.StopMove()
+        with self._move_lock:
+            if self.servo_feedback is None or self._move_token is not None or self._unconfirmed_move:
+                self._stop_locked()
 
-    def _stop_continuous_move(self) -> bool:
-        with self._continuous_move_lock:
-            stop_event = self._continuous_move_stop
-            self._continuous_move_stop = None
-        if stop_event is None:
-            return False
-        stop_event.set()
-        return True
-
-    def _start_continuous_move(self, vx: float, vy: float, vyaw_rps: float,
-                               vyaw_dps: float) -> dict:
-        self._stop_continuous_move()
-        stop_event = threading.Event()
-        with self._continuous_move_lock:
-            self._continuous_move_stop = stop_event
-
-        def run() -> None:
-            failed = False
-            try:
-                while not stop_event.is_set():
-                    if self._proxy.Move(vx, vy, vyaw_rps) != 0:
-                        failed = True
-                        break
-                    stop_event.wait(0.1)
-            finally:
-                if failed:
-                    self._proxy.StopMove()
-                with self._continuous_move_lock:
-                    if self._continuous_move_stop is stop_event:
-                        self._continuous_move_stop = None
-
-        threading.Thread(target=run, daemon=True, name="go2_loco_continuous_move").start()
-        return {"ret": 0, "status": "running", "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": -1}
+    def _repeat_move(self, token, velocity, duration):
+        # Serialize the ownership check and send with cancellation. Sleep outside
+        # the lock so a stop can interrupt either timed or continuous motion.
+        deadline = None
+        while True:
+            with self._move_lock:
+                if self._move_token is not token:
+                    return -1
+                if self.servo_feedback is not None and self.servo_feedback.locked:
+                    return self._stop_locked()
+                if deadline is not None and time.monotonic() >= deadline:
+                    return self._stop_locked()
+                self._unconfirmed_move = True
+                try:
+                    ret = self._proxy.Move(*velocity)
+                except Exception:
+                    self._stop_locked()
+                    raise
+                if type(ret) is not int or ret != 0:
+                    stop_ret = self._stop_locked()
+                    return stop_ret or (ret if type(ret) is int else -1)
+                if deadline is None and duration > 0:
+                    deadline = time.monotonic() + duration
+            delay = .1 if deadline is None else max(0., min(.1, deadline - time.monotonic()))
+            if token.wait(delay):
+                return -1
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
@@ -745,49 +798,51 @@ class LocoPlugin:
             return {"state": "idle"}
 
         # ── loco tool actions ──
+        if action not in ("move", "stop_move", "damp", "info", "auto_recovery_get") and self.stop_failed:
+            return {"ret": -1, "state": "error", "message": "上一段移动停车未确认"}
         if action == "move":
             vx   = max(-2.5, min(3.8, float(args.get("vx",   0))))
             vy   = max(-1.0, min(1.0, float(args.get("vy",   0))))
             vyaw_dps = max(-180.0, min(180.0, float(args.get("vyaw", 0))))
             vyaw_rps = math.radians(vyaw_dps)
             duration = args.get("duration")
-            if duration is None:
-                if self._stop_continuous_move():
-                    self._proxy.StopMove()
-                ret = self._proxy.Move(vx, vy, vyaw_rps)
-                return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps}
-
-            duration = float(duration)
-            if duration == 0:
-                self._stop_continuous_move()
-                ret = self._proxy.StopMove()
-                return {"ret": ret, "status": "stopped", "duration": 0}
-            if duration < -1:
-                return {"ret": -1, "message": "duration must be -1, 0, or a positive number"}
+            if duration is not None:
+                duration = float(duration)
+                if not math.isfinite(duration) or (duration < 0 and duration != -1):
+                    return {"ret": -1, "message": "duration must be -1, 0, or a positive number"}
+            response = {"vx": vx, "vy": vy, "vyaw": vyaw_dps}
+            velocity = (vx, vy, vyaw_rps)
+            with self._move_lock:
+                if duration == 0:
+                    result = self._manual_stop_locked()
+                    return {**result, "status": "stopped" if result["ret"] == 0 else "error", "duration": 0}
+                reason = self.servo_feedback.stop_block_reason if self.servo_feedback is not None else None
+                if reason:
+                    return {"ret": -1, "state": "error", "message": reason}
+                if self.stop_failed:
+                    return {"ret": -1, "state": "error", "message": "上一段移动停车未确认"}
+                if self._move_token is not None:
+                    ret = self._stop_locked()
+                    if ret != 0:
+                        return {"ret": ret, "message": "上一段移动停车未确认"}
+                if duration is None:
+                    self._unconfirmed_move = True
+                    return {"ret": self._proxy.Move(*velocity), **response}
+                token = self._move_token = threading.Event()
             if duration == -1:
-                return self._start_continuous_move(vx, vy, vyaw_rps, vyaw_dps)
-
-            if self._stop_continuous_move():
-                self._proxy.StopMove()
-            ret = self._proxy.Move(vx, vy, vyaw_rps)
-            if ret != 0:
-                return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
-
-            try:
-                deadline = time.monotonic() + duration
-                while time.monotonic() < deadline:
-                    time.sleep(min(0.1, deadline - time.monotonic()))
-                    if time.monotonic() < deadline:
-                        ret = self._proxy.Move(vx, vy, vyaw_rps)
-                        if ret != 0:
-                            return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
-            finally:
-                self._proxy.StopMove()
-            return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
+                try:
+                    threading.Thread(target=self._repeat_move, args=(token, velocity, duration),
+                                     daemon=True, name="go2_loco_continuous_move").start()
+                except Exception:
+                    with self._move_lock:
+                        if self._move_token is token:
+                            self._move_token = None
+                    raise
+                return {"ret": 0, "status": "running", **response, "duration": -1}
+            return {"ret": self._repeat_move(token, velocity, duration), **response, "duration": duration}
         elif action == "stop_move":
-            self._stop_continuous_move()
-            ret = self._proxy.StopMove()
-            return {"ret": ret}
+            with self._move_lock:
+                return self._manual_stop_locked()
         elif action == "balance_stand":
             ret = self._proxy.BalanceStand()
             return {"ret": ret}
@@ -801,8 +856,8 @@ class LocoPlugin:
             ret = self._proxy.RecoveryStand()
             return {"ret": ret}
         elif action == "damp":
-            ret = self._proxy.Damp()
-            return {"ret": ret}
+            with self._move_lock:
+                return {"ret": self._stop_locked(damp=True)}
         elif action == "euler":
             roll = max(-math.degrees(0.75), min(math.degrees(0.75), float(args.get("roll", 0))))
             pitch = max(-math.degrees(0.75), min(math.degrees(0.75), float(args.get("pitch", 0))))
@@ -928,25 +983,126 @@ class LocoPlugin:
 class ObstaclesAvoidPlugin:
     """Go2 dedicated obstacle avoidance — velocity/incremental/absolute position control with auto-avoidance."""
     PREFIX = "obstacles_avoid"
+    BASE_SAFE_ACTIONS = ("start", "stop", "info", "get_status")
+    HANDOFF = ("交还前其他底盘操作受限。确认停稳且两路新反馈有效后，"
+               "仅由原实例操作员用最新 claim_id 明确调用 release_control，模型不得代为交还。")
+    UNKNOWN = "接管未确认，禁止补发接管或代为交还，请由操作员现场核实控制权。"
 
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy
+        self._claimed = False
+        self._writer = threading.Lock()
+        self._feedback = self._control_generation = None
+        self._owner = self._claim_id = self._activity = None
+        self._last_take_control = None
+        self._last_release_control = None
+
+    def attach_feedback(self, feedback):
+        self._feedback = feedback
+
+    def motion_busy(self):
+        return self._claimed
+
+    def motion_blocker(self):
+        if not self._claimed:
+            return None
+        receipt = self._last_release_control or self._last_take_control
+        return receipt["message"] if receipt else "已请求避障移动，" + self.UNKNOWN
+
+    @staticmethod
+    def _refuse(reason):
+        return {"ret": -1, "state": "error", "message": reason}
+
+    def _take_control(self):
+        self._control_generation = self._feedback.override_generation if self._feedback else None
+        self._last_take_control = {"api_control": None, "ret": None,
+                                   "message": "正在等待避障接管回执，控制权未知"}
+        try:
+            code = self._proxy.OA_UseRemoteCommandFromApi(True)
+        except Exception as exc:
+            code = None
+            detail = f"接口异常 {type(exc).__name__}"
+        else:
+            detail = f"返回 {code}" if type(code) is int else "返回码无效"
+        ret = code if type(code) is int else -1
+        if ret == 0:
+            message = "避障接管已确认，尚无控制权释放回执。" + self.HANDOFF
+        else:
+            message = f"OA_UseRemoteCommandFromApi {detail}，控制权未知。避障" + self.UNKNOWN
+        self._last_take_control = {"ret": ret, "api_control": True if ret == 0 else None,
+                                   "claim_id": self._claim_id, "message": message}
+        return self._last_take_control.copy()
+
+    def _release_control(self, args, guard):
+        # This RPC is global to the avoidance service. Neither the switch
+        # status nor a move receipt establishes ownership for this plugin.
+        if not self._claimed or args.get("claim_id") != self._claim_id:
+            return self._refuse("缺少当前避障请求编号或编号不匹配")
+        if not self._last_take_control or self._last_take_control["api_control"] is not True:
+            return self._refuse("本卡避障接管未确认，不能代为交还控制权")
+        feedback = self._feedback
+        generation = self._control_generation
+        if feedback is None or generation is None or guard is None:
+            return self._refuse("缺少独立反馈或底盘互斥保护，拒绝交还")
+
+        @contextmanager
+        def check():
+            with guard():
+                issues = feedback.inspect(False, after=self._activity, generation=generation)["issues"]
+                if issues:
+                    raise ValueError("避障交接反馈异常，" + "，".join(issues))
+                yield
+
+        try:
+            with check():
+                self._last_release_control = {"ret": None, "api_control": None,
+                                              "message": "正在等待避障交还回执"}
+        except ValueError as exc:
+            return self._refuse(str(exc))
+        # Recheck again at IPC enqueue, after waiting behind other clients.
+        # A failed or interrupted transfer cannot be retried automatically.
+        code = None
+        try:
+            code = self._proxy.OA_UseRemoteCommandFromApi(False, guard=check)
+            if type(code) is not int or code != 0:
+                detail = f"返回 {code}" if type(code) is int else "返回码无效"
+            else:
+                with check():
+                    feedback.control_released("独立避障", generation=generation)
+                    self._last_release_control = {
+                        "ret": 0, "api_control": False, "claim_id": self._claim_id,
+                        "message": "避障交还已确认，实动伺服启动还需两路新静止反馈"}
+                    self._claimed = False
+                    self._owner = self._claim_id = None
+                    return self._last_release_control.copy()
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, ValueError) else f"接口异常 {type(exc).__name__}"
+        rpc_ret = code if type(code) is int else None
+        self._last_release_control = {
+            "ret": rpc_ret or -1, "rpc_ret": rpc_ret, "api_control": None,
+            "claim_id": self._claim_id, "state": "error",
+            "message": f"避障交还未确认，OA_UseRemoteCommandFromApi {detail}，保留锁定"}
+        return self._last_release_control.copy()
 
     def get_tool(self) -> dict:
         return {
             "name": "obstacles_avoid",
             "type": "actuator",
             "multiInstance": False,
-            "description": "Go2 obstacle avoidance — move with intelligent collision avoidance. Supports velocity, incremental position, and absolute position control. Must call take_control before API movement.",
+            "description": ("Go2 避障。未安排操作员交还时禁止接管或移动。"
+                            "移动前须核实 take_control 返回 ret=0 且 api_control=true。"
+                            + self.HANDOFF),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["enable", "disable", "get_status", "take_control",
+                        "enum": ["enable", "disable", "get_status", "take_control", "release_control",
                                  "move", "move_to_increment", "move_to_absolute"],
                         "description": "Action to perform",
                     },
+                    "claim_id": {"type": "string", "description": "显式交还时传本卡最近一次接管或移动返回的编号"},
+                    "instance_id": {"type": "string", "description": "使用接管时的原实例编号"},
                     "vx":  {"type": "number", "description": "X velocity m/s [-1.5, 1.5] or X position m [-2.0, 2.0]"},
                     "vy":  {"type": "number", "description": "Y velocity m/s [-1.0, 1.0] or Y position m [-2.0, 2.0]"},
                     "vyaw": {"type": "number", "description": "Yaw velocity rad/s [-1.57, 1.57] or Yaw angle rad"},
@@ -970,24 +1126,57 @@ class ObstaclesAvoidPlugin:
     def stop(self) -> None:
         pass
 
-    def dispatch(self, action: str, args: dict) -> dict | None:
+    def dispatch(self, action: str, args: dict, *, guard=None) -> dict | None:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
             return {"state": "idle"}
-        if action == "enable":
-            ret = self._proxy.OA_SwitchSet(True)
-            return {"ret": ret, "enabled": True}
-        elif action == "disable":
-            ret = self._proxy.OA_SwitchSet(False)
-            return {"ret": ret, "enabled": False}
-        elif action == "get_status":
+        if action == "get_status":
             code, enabled = self._proxy.OA_SwitchGet()
-            return {"ret": code, "enabled": enabled}
-        elif action == "take_control":
-            ret = self._proxy.OA_UseRemoteCommandFromApi(True)
-            return {"ret": ret, "api_control": True}
-        elif action == "move":
+            take, release = self._last_take_control, self._last_release_control
+            return {"ret": code, "enabled": enabled, "base_blocker": self.motion_blocker(),
+                    "last_take_control": take.copy() if take else None,
+                    "last_release_control": release.copy() if release else None}
+        if action not in ("enable", "disable", "take_control", "release_control",
+                          "move", "move_to_increment", "move_to_absolute"):
+            return None
+        if not self._writer.acquire(blocking=False):
+            return self._refuse("避障操作正在进行，拒绝排队")
+        try:
+            if self._claimed and self._last_release_control:
+                return self._refuse(self._last_release_control["message"])
+            if action in ("enable", "disable"):
+                enabled = action == "enable"
+                return {"ret": self._proxy.OA_SwitchSet(enabled), "enabled": enabled}
+            owner = args.get("instance_id")
+            if owner == "":
+                owner = None  # Core uses an empty string for an unnamed instance.
+            if owner is not None and (not isinstance(owner, str) or not owner.strip()):
+                return self._refuse("instance_id 必须是非空字符串")
+            if self._claimed and owner != self._owner:
+                return self._refuse("避障实例不匹配")
+            if action == "release_control":
+                return self._release_control(args, guard)
+            # Rotate the ID on every motion, including an unconfirmed write.
+            # An older release must never clear a newer claim.
+            if not self._claimed:
+                self._last_take_control = self._last_release_control = None
+            self._owner, self._claim_id = owner, uuid.uuid4().hex
+            self._claimed = True
+            try:
+                if action == "take_control":
+                    return self._take_control()
+                result = self._move(action, args)
+                confirmed = self._last_take_control and self._last_take_control["api_control"] is True
+                return {**result, "claim_id": self._claim_id,
+                        "message": "移动回执不证明已停稳。" + (self.HANDOFF if confirmed else self.UNKNOWN)}
+            finally:
+                self._activity = time.monotonic()
+        finally:
+            self._writer.release()
+
+    def _move(self, action, args):
+        if action == "move":
             vx   = max(-1.5,  min(1.5,  float(args.get("vx",   0))))
             vy   = max(-1.0,  min(1.0,  float(args.get("vy",   0))))
             vyaw = max(-1.57, min(1.57, float(args.get("vyaw", 0))))
@@ -1248,6 +1437,7 @@ class _LowStateNode(Node):
     _IMU_INTERVAL    = 0.05    # 20 Hz
     _BMS_INTERVAL    = 1.0     # 1 Hz
     _REMOTE_INTERVAL = 0.1     # 10 Hz
+    servo_feedback = None
 
     def __init__(
         self, imu_topic: str, battery_topic: str, joints_topic: str, remote_topic: str,
@@ -1276,6 +1466,8 @@ class _LowStateNode(Node):
 
     def _on_state(self, msg) -> None:
         now = time.monotonic()
+        if self.servo_feedback is not None:
+            self.servo_feedback.low(msg, now, _parse_wireless_remote)
 
         # IMU: throttle to 20 Hz
         if now - self._last_imu_time >= self._IMU_INTERVAL:
@@ -1353,6 +1545,9 @@ class _LowStateNode(Node):
 
 class StatePlugin:
     PREFIX = "state"
+
+    def attach_feedback(self, feedback):
+        self._node.servo_feedback = feedback
 
     def __init__(self, plugin_config: dict, namespace: str, executor):
         self._imu_topic     = f"/{namespace}/state/imu"
@@ -1443,6 +1638,7 @@ class StatePlugin:
 class MotionSwitcherPlugin:
     """Go2 motion mode switching — check/select/release motion mode, silent mode."""
     PREFIX = "motion_switcher"
+    BASE_SAFE_ACTIONS = ("start", "stop", "info", "check_mode")
 
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy
