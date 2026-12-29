@@ -104,6 +104,17 @@ def test_idle_feedback_failure_requires_operator_resume():
     assert card.dispatch("resume", {})["state"] == "running"
 
 
+def test_playback_checks_the_same_margin_as_the_full_collision_model():
+    card, _ = card_at()
+    p = card.motion.planner
+    poses = np.linspace(HOME, READY, 51)
+    full = np.array([p.clearance(q, {}) for q in poses])
+    bounded = np.array([p.clearance(q, {}, margin_only=True) for q in poses])
+    assert min(full) < MARGIN < max(full)
+    np.testing.assert_array_equal(full < MARGIN, bounded < MARGIN)
+    np.testing.assert_allclose(full[full < MARGIN], bounded[full < MARGIN])
+
+
 def test_default_circle_and_square_have_one_clock_and_no_lap_pause():
     card, _ = card_at(HOME)
     planner = card.motion.planner
@@ -275,7 +286,7 @@ def test_delayed_ros_copy_does_not_abort_native_playback(live, monkeypatch, lost
     card.motion.skeleton = (now(), READY.copy())
     plan = Plan(np.tile(READY, (total, 1)), 0, 1, .03)
     card.motion.planner.plan = Mock(return_value=plan)
-    card.motion.planner.clearance = lambda q, obs: .03
+    card.motion.planner.clearance = lambda q, obs, **kw: .03
 
     def advance(_delay):
         # Recover after a brief delay in one run. Keep the copy stale
@@ -325,7 +336,7 @@ def test_pause_while_evaluating_collision_blocks_next_write(live):
     card, writes, notify, done = live
     entered, release = threading.Event(), threading.Event()
 
-    def delayed(q, obs):
+    def delayed(q, obs, **kw):
         entered.set()
         assert release.wait(2)
         return .03
@@ -338,6 +349,73 @@ def test_pause_while_evaluating_collision_blocks_next_write(live):
     assert card.dispatch("pause", {})["state"] == "paused"
     release.set()
     assert done.wait(2) and notify.call_args.args[1] == "cancelled" and not writes
+
+
+@pytest.mark.parametrize("delay_at", ["wake", "clearance", "watchdog", "repeated",
+                                      "no_new_state", "tracking", "collision", "write"])
+def test_frame_587_timing_and_validation(live, monkeypatch, delay_at):
+    # Drive the real scheduling loop with a virtual monotonic clock, including
+    # both revalidation and fault paths. No ROS or SDK I/O.
+    card, writes, _, _ = live
+    now = [time.monotonic()]
+    clock = Mock()
+    clock.monotonic.side_effect = lambda: now[0]
+    clock.monotonic_ns.side_effect = lambda: int(now[0]*1e9)
+    clock.time.side_effect = time.time
+    clock.time_ns.side_effect = time.time_ns
+    monkeypatch.setattr(servo, "time", clock)
+    monkeypatch.setattr(control, "time", clock)
+    original = card.low_state.snapshot.side_effect
+    def snapshot():
+        current = original()
+        current.sampled_ns = clock.monotonic_ns()
+        if len(writes) == 587 and delay_at == "no_new_state":
+            current.sampled_ns -= 160_000_000
+        return current
+    card.low_state.snapshot.side_effect = snapshot
+    delays = {587, 588} if delay_at == "repeated" else {587}
+    def wait(seconds):
+        now[0] += seconds
+        if delay_at != "clearance" and len(writes) in delays:
+            delays.remove(len(writes))
+            now[0] += .300 if delay_at == "watchdog" else .135
+            if delay_at == "tracking":
+                original().message.motor_state[15].q += .2
+    monkeypatch.setattr(control, "sleep", wait)
+    checks = []
+    def check(q, obs, *, margin_only):
+        assert margin_only
+        checks.append(len(writes))
+        if delay_at == "clearance" and len(writes) in delays:
+            delays.remove(len(writes))
+            now[0] += .135
+        return .012 if delay_at == "collision" and len(writes) == 587 else .035
+    card.motion.planner.clearance = check
+    timestamps = []
+    sdk = card.channel.publish_servo_position
+    original_write = sdk.side_effect
+    def record(q, weight):
+        timestamps.append(now[0])
+        if delay_at == "write" and len(writes) == 587:
+            now[0] += .26
+        return original_write(q, weight)
+    sdk.side_effect = record
+    samples = np.tile(READY, (807, 1))
+    samples[:, 0] += .01 * np.sin(np.arange(807) / 20)
+    plan = Plan(samples, 311, 3, .03)
+    job = control.Job()
+    if delay_at in ("wake", "clearance"):
+        assert card.motion._play(job, plan, False)
+        assert job.sent == 807 and job.resyncs == 1
+        np.testing.assert_array_equal(writes, samples)
+        assert checks.count(587) == (2 if delay_at == "clearance" else 1)
+        assert timestamps[587] - timestamps[586] > .13
+        assert min(np.diff(timestamps)) > .031
+    else:
+        message = {"tracking": "tracking error", "collision": "self_collision"}.get(delay_at, "deadline missed")
+        with pytest.raises(RuntimeError, match=message):
+            card.motion._play(job, plan, False)
+        assert job.sent == len(writes) == (588 if delay_at in ("repeated", "write") else 587)
 
 
 def test_playback_waits_for_reply_and_reports_real_feedback(live):

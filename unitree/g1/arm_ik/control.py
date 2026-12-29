@@ -16,6 +16,11 @@ from .paths import MARGIN, PARTS, SHAPES, Planner, request
 
 log = logging.getLogger(__name__)
 
+CHECK_TTL_S = .100
+# Agent Core adds 10 s to expected_duration_s. Leave room for arrival,
+# notification and scheduling after the final write.
+MAX_STRETCH_S = 5.
+
 
 def add_tools(tool):
     tool["description"] += (
@@ -67,6 +72,11 @@ class Job:
     replied: threading.Event = field(default_factory=threading.Event)
     sent: int = 0
     local_only_frames: int = 0
+    resyncs: int = 0
+    timing_ms: dict = field(default_factory=dict)
+
+    def record(self, stage, elapsed):
+        self.timing_ms[stage] = max(self.timing_ms.get(stage, 0.), elapsed * 1000)
 
 
 class LocalMotion:
@@ -196,6 +206,83 @@ class LocalMotion:
             if self.job and self.job.ident == ident:
                 self.job.replied.set()
 
+    def _play(self, job, plan, dry):
+        """One index per successful paired write. Never replay or skip a sample."""
+        card = self.card
+        interval = 1 / self.planner.hz
+        watchdog = card.raw["rate"]["watchdog_ms"] / 1000
+        start = last = due = time.monotonic()
+        previous_late = False
+        for i, sample in enumerate(plan.samples):
+            check_margin = i >= plan.approach and not dry
+            # Use part of the inter-frame interval for FK instead of adding
+            # its variable runtime to the intended write time.
+            wake = due - (interval / 3 if check_margin else 0.)
+            delay = wake - time.monotonic()
+            if delay > 0:
+                sleep(delay)
+            for attempt in range(2):
+                with card.lock:
+                    if job.cancel.is_set() or card.interrupt.is_set():
+                        return False
+                    self._ready()
+                    began = time.monotonic()
+                    if not attempt:
+                        job.record("wake", began - wake)
+                    feedback = card.low_state.snapshot()
+                    if feedback is None:
+                        raise RuntimeError("stale arm feedback")
+                    actual, obs, local_only = self._read(feedback, playback=True)
+                checked = time.monotonic()
+                job.record("feedback", checked - began)
+                if check_margin:
+                    gap = self.planner.clearance(actual, obs, margin_only=True)
+                    job.record("clearance", time.monotonic() - checked)
+                    if gap < MARGIN:
+                        raise RuntimeError("measured self_collision margin")
+                # A pause/stop during FK must be able to acquire the lock.
+                delay = due - time.monotonic()
+                if delay > 0:
+                    sleep(delay)
+                with card.lock:
+                    if job.cancel.is_set() or card.interrupt.is_set():
+                        return False
+                    self._ready()
+                    now = time.monotonic()
+                    job.record("late", now - due)
+                    job.record("gap", now - last)
+                    limit = min(last + watchdog, start + i * interval + MAX_STRETCH_S)
+                    if now >= limit:
+                        raise RuntimeError("arm playback deadline missed: watchdog or total delay")
+                    late = now - due >= CHECK_TTL_S
+                    if late and previous_late:
+                        raise RuntimeError("arm playback deadline missed: consecutive overruns")
+                    # Discard an expired computation, never an arm target.
+                    # After an isolated late tick require native feedback
+                    # sampled AFTER the missed slot and a new collision check.
+                    if (now - began >= CHECK_TTL_S or
+                            (late and feedback.sampled_ns <= due * 1e9)):
+                        if not attempt:
+                            continue
+                        raise RuntimeError("arm playback deadline missed: no fresh validation")
+                    if not dry and np.any(abs(sample - card.last) > self.planner.step):
+                        raise RuntimeError("unexpected joint discontinuity")
+                    card._apply_step(tuple(map(float, sample)), valid_until=min(limit, began + CHECK_TTL_S))
+                    finished = time.monotonic()
+                    job.record("apply", finished - now)
+                    job.sent += 1
+                    job.local_only_frames += int(local_only)
+                    job.resyncs += int(late)
+                    if finished - now >= watchdog:
+                        raise RuntimeError("arm playback deadline missed: SDK write stalled")
+                    previous_late = late
+                    last = now
+                    # Rebase on actual writes. A slow tick stretches the
+                    # path for both arms, without a burst to catch up.
+                    due = max(due + interval, finished + .95 * interval)
+                    break
+        return True
+
     def _run(self, job, plan, dry):
         card = self.card
         status, error = "cancelled", ""
@@ -203,49 +290,14 @@ class LocalMotion:
         try:
             if not job.replied.wait(5):
                 raise ValueError("acceptance response was not sent")
-            interval = 1 / self.planner.hz
-            due = time.monotonic()
-            for i, sample in enumerate(plan.samples):
-                # Sleep to an absolute deadline. Some platforms round event
-                # waits to the system tick, which accumulates across laps.
-                delay = due - time.monotonic()
-                if delay > 0:
-                    sleep(delay)
-                with card.lock:
-                    if job.cancel.is_set() or card.interrupt.is_set():
-                        break
-                    self._ready()
-                    now = time.monotonic()
-                    if now - due > .1:
-                        raise RuntimeError("arm playback deadline missed")
-                    actual, obs, local_only = self._read(playback=True)
-                # FK / collision evaluation can take most of a tick on Jetson.
-                # Keep ROS callbacks and cancellation responsive during it.
-                gap = self.planner.clearance(actual, obs) if i >= plan.approach and not dry else None
-                with card.lock:
-                    if job.cancel.is_set() or card.interrupt.is_set():
-                        break
-                    self._ready()
-                    if gap is not None and gap < MARGIN:
-                        raise RuntimeError("measured self_collision margin")
-                    if time.monotonic() - due > .1:
-                        raise RuntimeError("arm playback deadline missed")
-                    if not dry and np.any(abs(sample - card.last) > self.planner.step):
-                        raise RuntimeError("unexpected joint discontinuity")
-                    # _apply_step obtains another checked LowState immediately
-                    # before writing, including FSM, model and tracking guards.
-                    card._apply_step(tuple(map(float, sample)))
-                    job.sent += 1
-                    job.local_only_frames += int(local_only)
-                    due = max(due + interval, now + .95 * interval)
-            else:
+            if self._play(job, plan, dry):
                 # A sent frame is not evidence of physical arrival. Require
                 # feedback newer than the last write, without issuing extra targets.
                 if dry:
                     status = "completed"
                 else:
                     written_ns = time.monotonic_ns()
-                    while not job.cancel.wait(interval):
+                    while not job.cancel.wait(1 / self.planner.hz):
                         with card.lock:
                             if job.cancel.is_set() or card.interrupt.is_set():
                                 break
@@ -254,7 +306,7 @@ class LocalMotion:
                             if feedback is None:
                                 raise RuntimeError("stale arm feedback")
                             actual, obs, _ = self._read(feedback, playback=True)
-                            if self.planner.clearance(actual, obs) < MARGIN:
+                            if self.planner.clearance(actual, obs, margin_only=True) < MARGIN:
                                 raise RuntimeError("measured self_collision margin")
                             final_error = float(np.max(abs(plan.samples[-1] - actual)))
                             if feedback.sampled_ns > written_ns and final_error <= .03:
@@ -270,7 +322,8 @@ class LocalMotion:
                     card.interrupt.set()
         finally:
             result = dict(sent_frames=job.sent, planned_frames=len(plan.samples), dry_run=dry,
-                          local_only_frames=job.local_only_frames, final_error_rad=final_error, error=error)
+                          local_only_frames=job.local_only_frames, final_error_rad=final_error, error=error,
+                          resyncs=job.resyncs, max_ms={k: round(v, 2) for k, v in job.timing_ms.items()})
             with card.lock:
                 if self.job is job:
                     self.job = None

@@ -241,13 +241,17 @@ class G1ArmServo:
             log.error("arm_servo fault pause: %s", exc)
             raise ApplyRejected(str(exc)) from exc
 
-    def _apply_step(self, values):
+    def _apply_step(self, values, *, valid_until=None):
         if self.interrupt.is_set():
             raise RuntimeError("arm stream interrupted")
         measured = self._feedback()
         if not self.dry:
             if any(abs(a-b) > .1 for a, b in zip(values, measured)):
                 raise RuntimeError("arm tracking error")
+            if self.interrupt.is_set():
+                raise RuntimeError("arm stream interrupted")
+            if valid_until is not None and time.monotonic() >= valid_until:
+                raise RuntimeError("arm playback deadline missed before SDK write")
             self._write(values, 1.)
         self.last = values
         self.frames += 1

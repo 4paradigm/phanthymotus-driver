@@ -175,9 +175,12 @@ class Planner:
                         [self.tree.part_pose(k, fk)[0] for k in PARTS])
         return (tips - torso[:3, 3]) @ torso[:3, :3]
 
-    def clearance(self, q, obs):
+    def clearance(self, q, obs, *, margin_only=False):
         fk = self.tree.forward_kinematics(q, obs)
-        gap = self.checker.evaluate(fk)[1]
+        # Playback needs the same hard margin but not the additional nearby
+        # pairs and normals used to steer the QP. Outside the search window
+        # evaluate() may return its threshold as a lower bound on clearance.
+        gap = self.checker.evaluate(fk, activation_dist_m=0. if margin_only else .08)[1]
         if not math.isfinite(gap):
             raise ValueError("invalid collision model clearance")
         return gap
