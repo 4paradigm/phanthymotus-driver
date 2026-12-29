@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +54,8 @@ class FakeNodes:
         self.chassis_command_lock = threading.Lock()
         self.sleep_interlock = False
         self.sleep_state_known = True
+        self.is_pro = False
+        self.stop_generation = 0
         self.last_velocity = None
         self.motion_event_topic = "/host/lynx_m20/motion_events"
         self.events = []
@@ -70,9 +72,153 @@ class FakeNodes:
         self.last_velocity = ("native", command, values, duration)
         return {**self.native.send_velocity(command, values), "duration": duration, "auto_stop": duration > 0}
     def stop_velocity(self, reason="command"):
+        self.stop_generation += 1
         self.last_velocity = ("stopped", reason)
         self.publish_motion_event("motion_stopped", reason=reason)
     def motion_summary(self): return {"state": 17}
+
+
+class TaskModeTests(unittest.TestCase):
+    def setUp(self):
+        from common.vendor_runtime import DriverBundle
+
+        self.nodes = FakeNodes()
+        self.nodes.is_pro = True
+        self.nodes.motion_active = Mock(return_value=False)
+        self.nodes.motion_summary = Mock(return_value={
+            "state": 17, "age_s": 0.1, "vel_x": 0, "vel_y": 0, "vel_yaw": 0,
+        })
+        self.request = self.nodes.native.request = Mock()
+        self.bundle = DriverBundle([
+            m20.M20MotionPlugin(self.nodes), m20.M20ProNavigationPlugin(self.nodes),
+            m20.M20ChargePlugin(self.nodes),
+        ])
+        self.goal = {"action": "goal", "x": 1, "y": 2, "yaw": 0}
+
+    @staticmethod
+    def status(mode, charge=0):
+        return {"PatrolDevice": {"Items": {"BasicStatus": {"ControlUsageMode": mode, "Charge": charge}}}}
+
+    def prepare(self, source, target, *replies):
+        self.request.reset_mock()
+        self.request.side_effect = [
+            self.status(source), {"PatrolDevice": {"Items": {"ErrorCode": 0, "Status": 0}}},
+            {"PatrolDevice": {"Items": {"ErrorCode": 0}}}, self.status(target), *replies,
+        ]
+
+    def test_task_selects_mode_before_original_command(self):
+        for card, args, target, command in (
+            ("navigation", self.goal, 1, (1003, 1)),
+            ("navigation", {**self.goal, "action": "localize"}, 1, (2101, 1)),
+            ("motion", {"action": "axis", "x": 0.1}, 2, None),
+            ("motion", {"action": "velocity", "x": 0.1}, 1, None),
+            ("motion", {"action": "stand"}, 0, (2, 22)),
+            ("motion", {"action": "lie"}, 0, (2, 22)),
+            ("motion", {"action": "gait", "gait": "basic"}, 0, (2, 23)),
+            ("charging", {"action": "start_charging"}, 0, (2, 24)),
+        ):
+            with self.subTest(card=card, action=args["action"]):
+                self.prepare((target + 1) % 3, target, {"accepted": True})
+                result = self.bundle.dispatch(card, args)
+                self.assertEqual([
+                    call(1002, 6, None), call(1007, 1, None),
+                    call(1101, 5, {"Mode": target}), call(1002, 6, None),
+                ], self.request.call_args_list[:4])
+                if command:
+                    self.assertEqual(command, self.request.call_args.args[:2])
+                    self.assertEqual({"accepted": True}, result)
+                else:
+                    self.assertEqual(21 if target == 2 else 25, result["command"])
+                    self.assertEqual(4, self.request.call_count)
+
+    def test_same_mode_stream_update_and_safety_actions_skip_switch(self):
+        self.nodes.motion_active.return_value = True
+        self.request.return_value = self.status(2)
+        self.bundle.dispatch("motion", {"action": "axis", "x": 0.1})
+        self.request.assert_called_once_with(1002, 6, None)
+        self.request.reset_mock()
+        for card, action in (("navigation", "cancel"), ("navigation", "status"),
+                             ("motion", "soft_estop"), ("motion", "stopmotion"),
+                             ("charging", "stop_charging"), ("charging", "reset")):
+            self.bundle.dispatch(card, {"action": action})
+        self.assertEqual([call(1004, 1), call(1007, 1), call(2, 22, {"MotionParam": 2}),
+                          call(2, 24, {"Charge": 0}), call(2, 24, {"Charge": 2})],
+                         self.request.call_args_list)
+
+    def test_blockers_prevent_mode_write_and_task(self):
+        for report, reason in ((self.status(0, 2), "charging_active"), ({}, "mode_unconfirmed"),
+                               (self.status(0, None), "charge_unconfirmed"), (TimeoutError(), "mode_unconfirmed")):
+            with self.subTest(reason=reason):
+                self.request.reset_mock()
+                self.request.side_effect = [report]
+                result = self.bundle.dispatch("navigation", self.goal)
+                self.assertEqual(reason, result["reason"])
+                self.request.assert_called_once_with(1002, 6, None)
+        self.request.side_effect = [self.status(1), {"PatrolDevice": {"Items": {"ErrorCode": 0, "Status": 1}}}]
+        result = self.bundle.dispatch("motion", {"action": "axis"})
+        self.assertEqual("navigation_not_idle", result["reason"])
+        self.assertIsNone(self.nodes.last_velocity)
+
+    def test_switch_requires_ack_and_fresh_confirmation(self):
+        self.request.side_effect = [self.status(0), {"PatrolDevice": {"Items": {"ErrorCode": 0, "Status": 0}}},
+                                    {"PatrolDevice": {"Items": {"ErrorCode": 9}}}]
+        result = self.bundle.dispatch("navigation", self.goal)
+        self.assertEqual(("mode_switch_failed", 9), (result["reason"], result["vendor_error_code"]))
+        self.assertEqual(3, self.request.call_count)
+        self.prepare(0, 0)
+        with patch.object(m20.time, "monotonic", side_effect=[0, 0, 1, 3]), patch.object(m20.time, "sleep"):
+            result = self.bundle.dispatch("navigation", self.goal)
+        self.assertEqual("mode_switch_unconfirmed", result["reason"])
+        self.assertEqual(4, self.request.call_count)
+
+    def test_recheck_after_switch_and_stop_during_readback(self):
+        self.prepare(0, 1)
+        fresh = self.nodes.motion_summary.return_value
+        self.nodes.motion_summary.side_effect = [fresh, {**fresh, "age_s": 4}]
+        result = self.bundle.dispatch("navigation", self.goal)
+        self.assertEqual("stale_motion_feedback", result["reason"])
+        self.assertEqual(4, self.request.call_count)
+        self.nodes.motion_summary.side_effect = None
+
+        def readback(*args):
+            if self.request.call_count == 4:
+                self.bundle.dispatch("motion", {"action": "stopmotion"})
+                return self.status(1)
+            return self.status(0) if self.request.call_count == 1 else {
+                "PatrolDevice": {"Items": {"ErrorCode": 0, "Status": 0}},
+            }
+
+        self.request.reset_mock()
+        self.request.side_effect = readback
+        result = self.bundle.dispatch("navigation", self.goal)
+        self.assertEqual("task_cancelled", result["reason"])
+        self.assertEqual(4, self.request.call_count)
+
+    def test_delayed_confirmation_does_not_repeat_write(self):
+        self.prepare(0, 0, self.status(1), {"accepted": True})
+        with patch.object(m20.time, "sleep"):
+            result = self.bundle.dispatch("navigation", self.goal)
+        self.assertEqual({"accepted": True}, result)
+        self.assertEqual([1002, 1007, 1101, 1002, 1002, 1003],
+                         [request.args[0] for request in self.request.call_args_list])
+
+    def test_active_stream_and_stale_feedback_prevent_switch(self):
+        for reason, active, age in (("chassis_motion_active", True, 0.1), ("stale_motion_feedback", False, 4)):
+            with self.subTest(reason=reason):
+                self.prepare(0, 2)
+                self.nodes.motion_active.return_value = active
+                self.nodes.motion_summary.return_value["age_s"] = age
+                result = self.bundle.dispatch("motion", {"action": "axis"})
+                self.assertEqual(reason, result["reason"])
+                self.assertEqual(2, self.request.call_count)
+                self.assertIsNone(self.nodes.last_velocity)
+
+    def test_invalid_task_never_switches(self):
+        with self.assertRaises(ValueError):
+            self.bundle.dispatch("motion", {"action": "axis", "x": 2})
+        with self.assertRaises(ValueError):
+            self.bundle.dispatch("navigation", {**self.goal, "x": float("nan")})
+        self.request.assert_not_called()
 
 
 class LynxM20ContractTests(unittest.TestCase):
@@ -87,6 +233,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.chassis_command_lock = threading.Lock()
         nodes.sleep_interlock = False
         nodes.sleep_state_known = True
+        nodes.stop_generation = 0
         nodes._active_motion = None
         nodes.events = []
         nodes.nav_frames = []

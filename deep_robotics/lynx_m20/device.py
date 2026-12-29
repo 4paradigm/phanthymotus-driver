@@ -137,6 +137,7 @@ class M20Nodes:
         self._motion_command = None
         self._motion_shutdown = False
         self.chassis_command_lock = threading.Lock()
+        self.stop_generation = 0
         self.sleep_interlock = False
         self.sleep_state_known = False
         self.motion_event_topic = f"/{namespace}/lynx_m20/motion_events"
@@ -475,6 +476,7 @@ class M20Nodes:
 
     def stop_velocity(self, reason="command"):
         with self._motion_condition:
+            self.stop_generation += 1
             command = self._motion_command
             active = command["motion"] if command else self._active_motion
             if command:
@@ -508,8 +510,9 @@ class M20Nodes:
         with self._motion_condition:
             return self._motion_command is not None
 
-    def run_motion(self, command, *args, allow_while_asleep=False):
-        # Never queue a new movement behind a sleep or wake command.
+    def run_motion(self, command, *args, allow_while_asleep=False, required_mode=None):
+        # A stop during a blocking status query supersedes the pending task.
+        generation = self.stop_generation
         if not self.chassis_command_lock.acquire(blocking=False):
             return {"state": "precondition_failed", "reason": "chassis_busy", "message": "The chassis is busy."}
         try:
@@ -520,6 +523,14 @@ class M20Nodes:
                     self.publish_motion_event("motion_command_blocked", reason="sleep_not_cleared")
                 return {"state": "precondition_failed", "reason": "sleep_not_cleared",
                         "message": "Wake the robot and wait for confirmation first."}
+            if required_mode is not None and self.is_pro:
+                if not self.sleep_state_known:
+                    return _task_failure("sleep_unconfirmed", "Wait for the robot to report its wake state.")
+                failure = _prepare_task(self, required_mode, generation)
+                if failure:
+                    return failure
+            if not allow_while_asleep and generation != self.stop_generation:
+                return _task_failure("task_cancelled", "The task was stopped before execution.")
             return command(*args)
         finally:
             self.chassis_command_lock.release()
@@ -652,7 +663,7 @@ class M20MotionPlugin:
         "soft_estop": (["transport"], "触发最高优先级软急停"),
         "gait": (["transport", "gait"], "切换四种官方步态"),
         "axis": (["x", "y", "yaw", "duration"], "原生 Cmd=21 归一化轴控制；duration>0 时到期自动停止，0 表示持续到显式 stopmotion"),
-        "velocity": (["transport", "x", "y", "yaw", "duration"], "导航模式速度控制；duration>0 时到期自动停止，0 表示持续到显式 stopmotion"),
+        "velocity": (["transport", "x", "y", "yaw", "duration"], "速度控制；duration>0 时到期自动停止，0 表示持续到显式 stopmotion"),
         "stopmotion": (["transport"], "立即发送零速度，停止当前移动或转向"),
     }
     def __init__(self, nodes):
@@ -685,8 +696,17 @@ class M20MotionPlugin:
     def dispatch(self, action, args):
         try:
             if action in ("stand", "lie", "gait", "axis", "velocity"):
-                result = self.nodes.run_motion(self._dispatch, action, args)
+                if action == "gait" and args.get("gait") not in GAITS:
+                    raise ValueError("Unsupported gait")
+                if action in ("axis", "velocity"):
+                    self._validate_velocity(action, args)
+                required_mode = {"axis": "assist", "velocity": "navigation"}.get(action, "normal")
+                result = self.nodes.run_motion(
+                    self._dispatch, action, args, required_mode=required_mode,
+                )
             else:
+                if action == "soft_estop":
+                    self.nodes.stop_generation += 1
                 result = self._dispatch(action, args)
             if action == "stand" and args.get("transport", "native") != "native" and "transition" in result:
                 threading.Thread(target=self._enter_rl, daemon=True).start()
@@ -710,6 +730,17 @@ class M20MotionPlugin:
                 return
             time.sleep(0.1)
 
+    @staticmethod
+    def _validate_velocity(action, args):
+        if not 0 <= float(args.get("duration", 1)) <= 60:
+            raise ValueError("duration 必须在 [0, 60] 秒")
+        if action == "axis" and args.get("transport", "native") != "native":
+            raise ValueError("axis 仅对应 basic_server Cmd=21")
+        for key in ("x", "y", "yaw"):
+            value = float(args.get(key, 0))
+            if not math.isfinite(value) or (action == "axis" and abs(value) > 1):
+                raise ValueError(f"Invalid {action} value for {key}")
+
     def _dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop":
@@ -732,18 +763,14 @@ class M20MotionPlugin:
             result = self.nodes.native.request(2, 23, {"GaitParam": gait}) if transport == "native" else self.nodes.publish_gait(gait)
             self.nodes.publish_motion_event("gait_requested", gait=args["gait"], gait_value=gait, transport=transport, accepted=True)
             return result
+        if action == "stopmotion":
+            self.nodes.stop_velocity(reason="command")
+            return {"state": "stopped"}
         values = {"X": float(args.get("x", 0)), "Y": float(args.get("y", 0)), "Z": 0.0, "Roll": 0.0, "Pitch": 0.0, "Yaw": float(args.get("yaw", 0))}
         duration = float(args["duration"]) if "duration" in args else 1.0
-        if duration < 0 or duration > 60:
-            raise ValueError("duration 必须在 [0, 60] 秒；0 表示持续到显式 stopmotion")
         if action == "axis":
-            if transport != "native": raise ValueError("axis 仅对应 basic_server Cmd=21")
-            if any(abs(values[key]) > 1 for key in ("X", "Y", "Yaw")): raise ValueError("axis 的 x/y/yaw 必须在 [-1, 1]")
             return self.nodes.set_native_velocity(21, values, duration)
-        if action in ("velocity", "stopmotion"):
-            if action == "stopmotion":
-                self.nodes.stop_velocity(reason="command")
-                return {"state": "stopped"}
+        if action == "velocity":
             if transport == "native":
                 return self.nodes.set_native_velocity(25, values, duration)
             return self.nodes.set_ros_velocity(values["X"], values["Y"], values["Yaw"], duration)
@@ -788,6 +815,7 @@ class M20ChargePlugin:
         return self.nodes.run_motion(
             self._send_charge, values[action], args.get("transport", "native"),
             allow_while_asleep=action == "reset",
+            required_mode="normal" if action == "start_charging" else None,
         )
 
     def _send_charge(self, value: int, transport: str) -> dict:
@@ -898,6 +926,9 @@ class M20LightsPlugin:
 STATIONARY_SPEED_LIMIT = 0.05  # Conservative engineering threshold in m/s, not a hardware measurement.
 STATIONARY_YAW_LIMIT = 0.05  # Conservative engineering threshold in rad/s, not a hardware measurement.
 MODE_NAMES = {0: "normal", 1: "navigation", 2: "assist"}
+MODE_VALUES = {name: value for value, name in MODE_NAMES.items()}
+MODE_SWITCH_TIMEOUT_S = 3.0
+MODE_SWITCH_POLL_S = 0.25
 HIBERNATION_ACTIONS = {
     "hibernate": ([], "Enter hibernation"),
     "wake": ([], "Wake robot"),
@@ -922,6 +953,96 @@ def _reported_mode(report: dict) -> str | None:
     if type(mode) is int and type(outer_mode) is int and mode == outer_mode:
         return MODE_NAMES.get(mode)
     return None
+
+
+def _navigation_idle(native) -> bool:
+    result = _send_native_command(native, 1007, 1)
+    if result["state"] == "rejected":
+        # Completion or cancellation may be returned in ErrorCode.
+        if result["vendor_error_code"] not in (0x2300, 0x2302, "8960", "8962", "0x2300", "0x2302"):
+            return False
+    elif result["state"] != "acknowledged":
+        return False
+    items = result["PatrolDevice"].get("Items")
+    status = items.get("Status") if isinstance(items, dict) else None
+    return type(status) is int and status in (0, 4)
+
+
+def _motion_feedback(motion):
+    age = motion.get("age_s")
+    fresh = type(age) in (int, float) and 0 <= age <= STREAM_STALE_AFTER_S
+    speeds = [motion.get(key) for key in ("vel_x", "vel_y", "vel_yaw")]
+    valid = all(type(speed) in (int, float) and math.isfinite(speed) for speed in speeds)
+    moving = fresh and valid and (
+        any(abs(speed) > STATIONARY_SPEED_LIMIT for speed in speeds[:2])
+        or abs(speeds[2]) > STATIONARY_YAW_LIMIT
+    )
+    return fresh, valid, moving
+
+
+def _task_failure(reason, message, **details):
+    return {"state": "precondition_failed", "reason": reason, "message": message, **details}
+
+
+def _switch_blocker(nodes, generation):
+    if nodes.stop_generation != generation:
+        return _task_failure("task_cancelled", "The task was stopped before execution.")
+    if nodes.motion_active():
+        return _task_failure("chassis_motion_active", "Stop the current movement first.")
+    fresh, valid, moving = _motion_feedback(nodes.motion_summary())
+    if not fresh:
+        return _task_failure("stale_motion_feedback", "Wait for current motion feedback.")
+    if not valid:
+        return _task_failure("invalid_velocity", "Velocity feedback is incomplete.")
+    if moving:
+        return _task_failure("robot_moving", "Wait until the robot is stationary.")
+    return None
+
+
+def _charging_blocker(report):
+    items = _status_items(report)
+    basic = items.get("BasicStatus", items)
+    charge = basic.get("Charge", items.get("Charge"))
+    if type(charge) is not int or charge not in range(6) or items.get("Charge", charge) != charge:
+        return _task_failure("charge_unconfirmed", "Wait for current charging status.")
+    if charge in (1, 2, 3):
+        return _task_failure("charging_active", "Finish charging or docking first.")
+    return None
+
+
+def _prepare_task(nodes, target, generation):
+    """Run under the chassis lock. Only a new status reply can confirm a switch."""
+    native = nodes.native
+    status = _send_native_command(native, 1002, 6)
+    current = _reported_mode(status)
+    if current is None:
+        return _task_failure("mode_unconfirmed", "Robot status is unavailable. Retry the task.")
+    if failure := _charging_blocker(status):
+        return failure
+    if current == target:
+        return None
+    if not _navigation_idle(native):
+        return _task_failure("navigation_not_idle", "Wait for navigation to finish or cancel it.")
+    if failure := _switch_blocker(nodes, generation):
+        return failure
+
+    result = _send_native_command(native, 1101, 5, {"Mode": MODE_VALUES[target]})
+    if result["state"] != "acknowledged":
+        return _task_failure("mode_switch_failed", "The robot could not prepare for this task.",
+                             write_state=result["state"], vendor_error_code=result.get("vendor_error_code"),
+                             detail=result.get("reason"))
+    deadline = time.monotonic() + MODE_SWITCH_TIMEOUT_S
+    while time.monotonic() < deadline:
+        if nodes.stop_generation != generation:
+            return _task_failure("task_cancelled", "The task was stopped before execution.")
+        report = _send_native_command(native, 1002, 6)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if _reported_mode(report) == target:
+            return _charging_blocker(report) or _switch_blocker(nodes, generation)
+        time.sleep(min(remaining, MODE_SWITCH_POLL_S))
+    return _task_failure("mode_switch_unconfirmed", "The robot did not confirm readiness for this task.")
 
 
 class M20HibernatePlugin:
@@ -960,13 +1081,7 @@ class M20HibernatePlugin:
         # Sample posture after the potentially blocking mode query.
         motion = self.nodes.motion_summary()
         age = motion.get("age_s")
-        fresh = type(age) in (int, float) and 0 <= age <= STREAM_STALE_AFTER_S
-        speeds = [motion.get(key) for key in ("vel_x", "vel_y", "vel_yaw")]
-        valid = all(type(speed) in (int, float) and math.isfinite(speed) for speed in speeds)
-        moving = fresh and valid and (
-            any(abs(speed) > STATIONARY_SPEED_LIMIT for speed in speeds[:2])
-            or abs(speeds[2]) > STATIONARY_YAW_LIMIT
-        )
+        fresh, valid, moving = _motion_feedback(motion)
         active = self.nodes.motion_active()
         blockers = {}
         if self.nodes.native.enabled is False:
@@ -1000,7 +1115,7 @@ class M20HibernatePlugin:
     def _preflight(self) -> dict:
         check = self._check()
         if check["sleep_ready"] and self.nodes.is_pro:
-            if not self._navigation_idle():
+            if not _navigation_idle(self.nodes.native):
                 return {**check, "sleep_ready": False, "sleep_blockers": ["navigation_not_idle"],
                         "message": "Ensure the navigation task has ended."}
             # Navigation I/O can outlast the previous motion sample.
@@ -1090,18 +1205,6 @@ class M20HibernatePlugin:
             return bool(sleep), None
         return None, "invalid_readback"
 
-    def _navigation_idle(self) -> bool:
-        result = _send_native_command(self.nodes.native, 1007, 1)
-        if result["state"] == "rejected":
-            # Completion or cancellation may be returned in ErrorCode.
-            if result["vendor_error_code"] not in (0x2300, 0x2302, "8960", "8962", "0x2300", "0x2302"):
-                return False
-        elif result["state"] != "acknowledged":
-            return False
-        items = result["PatrolDevice"].get("Items")
-        status = items.get("Status") if isinstance(items, dict) else None
-        return type(status) is int and status in (0, 4)
-
 
 class M20ProNavigationPlugin:
     def __init__(self, nodes): self.nodes = nodes
@@ -1117,13 +1220,30 @@ class M20ProNavigationPlugin:
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
-        if action == "cancel": return self.nodes.native.request(1004, 1)
+        if action == "cancel":
+            self.nodes.stop_generation += 1
+            return self.nodes.native.request(1004, 1)
         if action == "status": return self.nodes.native.request(1007, 1)
-        if action == "localize": return self.nodes.native.request(2101, 1, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": args["yaw"]})
-        if action != "goal":
+        if action not in ("goal", "localize"):
             raise ValueError(f"Unsupported navigation action: {action}")
-        items = {"Value": 0, "MapID": 0, "PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "AngleYaw": args["yaw"], "PointInfo": args.get("point_type", 1), "Gait": GAITS[args.get("gait", "agile_flat")], "Speed": args.get("speed", 0), "Manner": int(bool(args.get("reverse", False))), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1, "NavMode": int(bool(args.get("autonomous", True)))}
-        return self.nodes.run_motion(self.nodes.native.request, 1003, 1, items)
+        position = {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0)}
+        yaw = args["yaw"]
+        if not all(type(value) in (int, float) and math.isfinite(value) for value in (*position.values(), yaw)):
+            raise ValueError("Navigation coordinates must be finite numbers")
+        if action == "localize":
+            command, items = 2101, {**position, "Yaw": yaw}
+        else:
+            command = 1003
+            items = {
+                **position, "Value": 0, "MapID": 0, "AngleYaw": yaw,
+                "PointInfo": args.get("point_type", 1), "Gait": GAITS[args.get("gait", "agile_flat")],
+                "Speed": args.get("speed", 0), "Manner": int(bool(args.get("reverse", False))),
+                "ObsMode": 0 if args.get("avoid_obstacles", True) else 1,
+                "NavMode": int(bool(args.get("autonomous", True))),
+            }
+        return self.nodes.run_motion(
+            self.nodes.native.request, command, 1, items, required_mode="navigation",
+        )
 
 
 def build_plugins(config, namespace, ros2):

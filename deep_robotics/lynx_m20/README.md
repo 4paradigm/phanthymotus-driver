@@ -138,6 +138,20 @@ For a canvas or Solution that previously switched lamps through `device`, use
 the standalone `lights` card with `"off"`/`"on"` switch values. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
 
+## M20 Pro 任务执行
+
+在画布上直接执行任务。驱动使用 `basic_server` 读取 `1002/6`，按任务选择使用模式。
+
+| 任务 | 驱动选择 |
+| --- | --- |
+| `navigation.goal`、`navigation.localize`、`motion.velocity` | 导航（1） |
+| `motion.axis` | 辅助（2），由机器人提供避障辅助 |
+| `motion.stand`、`motion.lie`、`motion.gait`、`charging.start_charging` | 常规（0） |
+
+当前模式匹配时直接执行。切换前确认导航空闲、底盘静止和充电状态，随后发送一次 `1101/5`，在 3 秒重试窗口内通过新的 `1002/6` 回读确认。切换会将步态重置为基础步态。若准备失败，返回 `precondition_failed` 和 JSON 中的 `reason`、`message`，任务指令不会发出。
+
+查询、取消、停止、软急停、退桩和充电复位沿用原指令。退桩直接使用 `Charge=0`，避免在充电中切换模式。协议见[使用模式](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)、[运动控制](https://developer.deeprobotics.cn/docs/m20/interfaces/control/state/)和[自主充电](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/charging/)。
+
 ## 休眠
 
 通过 `config.yaml` 的 `basic_server` 连接机器人控制服务，在画布中添加 `hibernation` 执行卡。手动操作无需连线，默认选中 `Enter hibernation`。
@@ -151,7 +165,7 @@ the standalone `lights` card with `"off"`/`"on"` switch values. See
 
 进程启动后的第一条底盘命令会先读取 `1101/7`，确认设备已唤醒才放行。休眠期间或休眠结果不明确时，驱动限制新的底盘运动、导航目标和充电进出桩。重试底盘命令时会重新读取 `1101/7`，观察到 `Sleep: 0` 后解除互锁。停止运动、软急停和取消导航仍可用，拒绝命令时会发布 `motion_command_blocked` 事件。灯光使用独立资源，实际效果以设备反馈为准。充电异常复位 `reset` 可在休眠互锁期间执行，仍需等待正在执行的底盘命令结束。重新执行 `wake` 并回读确认唤醒后，驱动解除互锁。后续手动休眠会读取新的模式反馈。
 
-原 `device` 卡的 `sleep` 和 `wake` 分别迁移为 `hibernation` 的 `hibernate` 和 `wake`。模式切换、自动休眠和独立休眠查询已移除。旧画布需要通过机器人端切换 `ControlUsageMode`。协议字段见[云深处 M20 模式接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)。
+原 `device` 卡的 `sleep` 和 `wake` 分别迁移为 `hibernation` 的 `hibernate` 和 `wake`。自动休眠和独立休眠查询已移除。协议字段见[云深处 M20 模式接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)。
 
 `0.05 m/s` 是用于判断线速度静止的保守工程阈值，`0.05 rad/s` 是用于判断角速度静止的保守工程阈值。`2 秒` 是同步回读的固定重试窗口，两者都不是供应商硬件测量值。M20 Pro 的导航状态 `0` 表示空闲、`4` 表示完成，`0x2300` 表示单点任务完成，`0x2302` 表示任务取消。来源是云深处 M20 导航任务接口。
 
