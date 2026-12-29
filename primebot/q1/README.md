@@ -835,7 +835,7 @@ The battery, full locomotion, waist, DDS and vendor-message integration tests re
 Humble and the compiled overlays. The suite runs against local publishers on isolated domains
 and never a real robot. Run it in a pre-provisioned test runner image with the test-only
 requirements (`pytest` and `jsonschema`) installed. The driver-image integration tests cover
-`test_battery.py` (a BMS publisher on domains 87/88), `test_dds_link.py` (a fake Q1 controller
+`test_battery.py` (a BMS publisher on reserved per-test domains), `test_dds_link.py` (a fake Q1 controller
 on domain 93) and `test_waist_robot.py` (a simulated MC on domains 91/92, including transition,
 hold, safety and exclusion cases). `test_speaker.py` also covers MCP playback and volume services:
 

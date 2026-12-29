@@ -7,6 +7,8 @@ from unittest.mock import Mock
 
 import yaml
 
+from primebot.q1.tests.dds_test_domains import reserve_dds_domains
+
 Q1 = Path(__file__).resolve().parents[1]
 
 
@@ -72,6 +74,17 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertEqual(result, ["JointsCard", "ExpressionCard"])
         constructors["BatteryCard"].assert_not_called()
         constructors["ExpressionCard"].assert_called_once_with(17)
+
+
+class DdsDomainReservationTest(unittest.TestCase):
+    def test_concurrent_fixtures_reserve_distinct_domains(self):
+        first, second = unittest.TestCase(), unittest.TestCase()
+        for owner in (first, second):
+            self.addCleanup(owner.doCleanups)
+        first_domains = reserve_dds_domains(first)
+        second_domains = reserve_dds_domains(second)
+        self.assertEqual(len(set(first_domains + second_domains)), 4)
+        self.assertTrue(set(first_domains + second_domains).isdisjoint({0, 42, 87, 88, 91, 92}))
 
 
 if __name__ == "__main__":

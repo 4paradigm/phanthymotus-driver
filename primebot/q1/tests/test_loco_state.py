@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.odom import parse_interface
+from primebot.q1.tests.dds_test_domains import reserve_dds_domains
 from common.vendor_runtime import DriverBundle, DualDomainROS2
 from loco_state import MAX_AGE_MS, LocoStateReader
 
@@ -78,7 +79,8 @@ class LocoStateTest(unittest.TestCase):
         from std_msgs.msg import String
         from main import build_plugins
 
-        ros = DualDomainROS2(91, 92)
+        robot_domain, core_domain = reserve_dds_domains(self)
+        ros = DualDomainROS2(robot_domain, core_domain)
         vendor = Node("test_q1_native_odom", context=ros.ctx_robot)
         canvas = Node("test_q1_canvas_odom", context=ros.ctx_core)
         ros.executor_robot.add_node(vendor)
@@ -91,7 +93,7 @@ class LocoStateTest(unittest.TestCase):
         motion.action_info.switch_ready = True
         motion.is_moving = True
         bms = Bms(remaining_capacity_percentage=73)
-        plugins = build_plugins({"ros": {"robot_domain_id": 91}}, "test_q1", ros)
+        plugins = build_plugins({"ros": {"robot_domain_id": robot_domain}}, "test_q1", ros)
         battery = next(card for card in plugins if card.PREFIX == "battery")
         bundle = DriverBundle(plugins)
         tools = {entry["name"]: entry for entry in bundle.get_all_tools()}
