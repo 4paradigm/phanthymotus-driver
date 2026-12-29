@@ -101,8 +101,11 @@ class ChargingController:
         data = self.battery.snapshot()
         if data["age_s"] is None:
             return None, []
-        slots = data["slots"][:data["reported_slot_count"]]
-        valid = not data["slot_count_issue"] and all(s["state"] in ("present", "placeholder") for s in slots)
+        count = data["reported_slot_count"]
+        if data["slot_count_issue"] or type(count) is not int or count <= 0:
+            return now - data["age_s"], []
+        slots = data["slots"][:count]
+        valid = len(slots) == count and all(s["state"] in ("present", "placeholder") for s in slots)
         currents = [s["current_a"] for s in slots if s["state"] == "present"] if valid else []
         return now - data["age_s"], currents
 
@@ -117,6 +120,10 @@ class ChargingController:
         return body["Items"][field]
 
     def latch_estop(self):
+        # Disabled charging has no guarded motion to latch. The motion card
+        # still sends the vendor soft E-stop independently.
+        if not self.enabled:
+            return
         with self._stop_lock:
             self._stopped_at = self.clock()
             self.estop.set()

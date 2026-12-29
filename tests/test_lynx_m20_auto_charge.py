@@ -508,6 +508,19 @@ class TestDirectDock:
         self.nodes.charge_pub.publish.assert_called_once()
         self.request.assert_not_called()
 
+    @pytest.mark.parametrize("count, issue, expected", [
+        (None, "invalid_slot_array", []),
+        (0, None, []),
+        (2, None, []),
+        (1, None, [2.0]),
+    ])
+    def test_bms_invalid_slot_count_never_confirms_current(self, count, issue, expected):
+        self.bms.snapshot.return_value = {
+            "age_s": 0.25, "reported_slot_count": count, "slot_count_issue": issue,
+            "slots": [{"state": "present", "current_a": 2.0}],
+        }
+        assert self.controller._battery_sample() == (self.now - 0.25, expected)
+
     def test_bms_age_uses_source_threshold(self):
         self.bms.stale_after_s = 5
         self.run("dock")
@@ -526,6 +539,20 @@ class TestDirectDock:
         with pytest.raises(RuntimeError, match="E-stop"):
             self.bundle.dispatch("charging", dict(args, confirm=True))
         self.request.assert_not_called()
+
+    def test_disabled_legacy_schema_and_motion_estop(self):
+        self.controller.enabled = False
+        definition = self.bundle.plugins[1].get_tool()
+        schema = definition["inputSchema"]
+        assert schema["properties"]["action"]["enum"] == ["stop_charging"]
+        assert set(schema["x-action-params"]) == {"stop_charging"}
+        assert "confirm" not in schema["properties"]
+        assert "confirm_at_dock" not in schema["properties"]
+        assert "auto_charge.status" in definition["description"]
+        self.bundle.dispatch("motion", {"action": "soft_estop"})
+        assert not self.controller.estop.is_set()
+        assert self.controller._stopped_at is None
+        self.request.assert_called_once_with(2, 22, {"MotionParam": 2})
 
     def test_disabled_legacy_reset_cannot_fall_back_to_wire(self):
         self.controller.enabled = False

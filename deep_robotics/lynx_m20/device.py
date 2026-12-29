@@ -799,20 +799,25 @@ class M20ChargePlugin:
         self.controller = controller
 
     def get_tool(self):
+        actions = {"start_charging": ([], "进桩充电"), "stop_charging": ([], "退出充电"), "reset": ([], "异常时强制复位")}
+        description = "山猫 M20 选配自主充电（机器人需已位于充电桩前）"
+        if self.controller is not None and not self.controller.enabled:
+            actions = {"stop_charging": ([], "退出充电，现场确认后方净空")}
+            description += "；Pro 自动充电未启用，进桩与复位不可用。请查询 auto_charge.status 了解启用条件。"
         schema = action_schema(
-            {"start_charging": ([], "进桩充电"), "stop_charging": ([], "退出充电"), "reset": ([], "异常时强制复位")},
+            actions,
             {"transport": {"type": "string", "enum": ["native", "ros2"], "default": "native"}},
         )
         schema["x-resource"] = "base"
         schema["x-is-dangerous"] = True
-        if self.controller is not None:
+        if self.controller is not None and self.controller.enabled:
             schema["properties"]["confirm_at_dock"] = {"type": "boolean"}
             schema["properties"]["confirm"] = {"type": "boolean"}
             actions = schema["x-action-params"]
             for action, flag in (("reset", "confirm"), ("start_charging", "confirm_at_dock")):
                 actions[action].update(params=[flag], required=[flag])
                 actions[action]["description"] += f"，现场确认后传 {flag}=true"
-        return tool("charging", "actuator", "山猫 M20 选配自主充电（机器人需已位于充电桩前）", schema)
+        return tool("charging", "actuator", description, schema)
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
