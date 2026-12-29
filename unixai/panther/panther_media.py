@@ -99,9 +99,9 @@ class _Microphone:
                             proc.wait(timeout=0.5)
                         except subprocess.TimeoutExpired:
                             proc.kill()
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             # Missing device, unavailable server or broken pipe: preserve usable PCM.
-            pass
+            print(f"[vision_capture] microphone unavailable: {exc}", flush=True)
         finally:
             self.ready.set()
 
@@ -298,7 +298,8 @@ class VisionCapture:
             mic.start()
         try:
             if cancel.is_set():
-                return b"", "cancelled"
+                # The take is cancelled; _run_video discards audio_status with it.
+                return b"", ""
             with source.open("wb") as output:
                 first = self._camera.capture_jpeg(timeout_s=3.0)
                 start = time.monotonic()
@@ -337,17 +338,20 @@ class VisionCapture:
                                   "audio_requested": include_audio, "include_audio": bool(pcm),
                                   "audio_status": audio_status, "video_timing": "nominal_10fps",
                                   "file_path": str(path), "filename": path.name}
-                        self._recording = None
         except Exception as exc:
             if status != "completed" and not cancel.is_set():
                 status, result = "error", _error("RECORD_FAILED", self._camera._bounded_error(exc))
         finally:
-            with self._lock:
-                if self._recording and self._recording[0] == action_id:
-                    self._recording = None
-            if not self._gate.wait(action_id, timeout=5.0):
-                print(f"[vision_capture] dispatch response timeout for {action_id}", flush=True)
-            self._notify(action_id, status, result, "vision_capture")
+            try:
+                if not self._gate.wait(action_id, timeout=5.0):
+                    print(f"[vision_capture] dispatch response timeout for {action_id}", flush=True)
+                self._notify(action_id, status, result, "vision_capture")
+            finally:
+                # Hold the slot until the ACP event is out, so the next take's
+                # terminal event can never overtake this one's.
+                with self._lock:
+                    if self._recording and self._recording[0] == action_id:
+                        self._recording = None
 
     def stop(self):
         with self._lock:
@@ -372,7 +376,8 @@ class VisionCapture:
                 available = self._camera.rgb_available()
                 with self._lock:
                     recording = self._recording[0] if self._recording else None
-                status = {"camera_available": available, "action_id": recording,
+                status = {"camera_available": available, "audio_available": bool(self.mic_config),
+                          "action_id": recording,
                           "source_topic": self._camera.COLOR_TOPIC,
                           "photos_dir": str(self._directory / "photos"),
                           "videos_dir": str(self._directory / "videos")}
@@ -385,7 +390,7 @@ class VisionCapture:
             if action == "capture_photo":
                 return self._photo()
             if action == "record_video":
-                return self._start_video(args.get("duration_s", 5), args.get("include_audio", True))
+                return self._start_video(args.get("duration_s", 5), args.get("include_audio", False))
             if action == "stop":
                 return self.stop()
             if action == "list":

@@ -2,12 +2,15 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 from queue import Queue
 import shutil
+import struct
 import subprocess
 import sys
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -111,8 +114,10 @@ def test_capture_reports_missing_publisher_and_does_not_write_a_file(capture, tm
     started = bundle.dispatch("vision_capture", {"action": "start"})
     assert started["state"] == "ready"
     assert started["camera_available"] is False
+    assert started["audio_available"] is False  # The test config enables no mic plugin.
     info = bundle.dispatch("vision_capture", {"action": "info"})
     assert (info["state"], info["camera_available"]) == ("waiting_for_camera", False)
+    assert info["audio_available"] is False
     runtime._node.count_publishers = lambda _: 1
     started = bundle.dispatch("vision_capture", {"action": "start"})
     assert (started["state"], started["camera_available"]) == ("ready", True)
@@ -137,15 +142,16 @@ def test_record_video_schema_and_mic_config_reuse():
     vision = media.VisionCapture(SimpleNamespace(), {}, lambda *_args: None)
     audio_cfg = {"server": "auto", "uid": 1001, "gid": 1002,
                  "source": "mic-source", "sink": "speaker-sink"}
-    device = SimpleNamespace(_vision=vision, vision_capture=lambda _args: None)
+    device = SimpleNamespace(_vision=vision, vision_capture=lambda _args: None,
+                             vision_capture_configure_mic=lambda cfg: setattr(vision, "mic_config", cfg))
     config = {"plugins": {"vision_capture": {"enabled": True}, "audio": audio_cfg,
                           "mic": {"enabled": True}}}
     built = _load("plugins").build_plugins(config, "test", device)
     card = next(plugin for plugin in built if plugin.name == "vision_capture")
     schema = card.get_tool()["inputSchema"]
     assert schema["properties"]["include_audio"] == {
-        "type": "boolean", "default": True,
-        "description": "Request microphone audio; false keeps the microphone closed"}
+        "type": "boolean", "default": False,
+        "description": "Off by default, which keeps the microphone closed; true requests microphone audio"}
     assert schema["x-action-params"]["record_video"]["params"] == ["duration_s", "include_audio"]
     assert vision.mic_config == {"server": "auto", "uid": 1001, "gid": 1002, "device": "mic-source"}
     vision.close()
@@ -244,7 +250,7 @@ def test_record_video_can_encode_a_real_aac_track(capture, tmp_path, monkeypatch
         return {"data": image.tobytes()}
 
     monkeypatch.setattr(runtime, "capture_jpeg", capture_jpeg)
-    job = bundle.dispatch("vision_capture", {"action": "record_video", "duration_s": 1})
+    job = bundle.dispatch("vision_capture", {"action": "record_video", "duration_s": 1, "include_audio": True})
     assert job["audio_requested"] is True
     bundle.action_response_sent(job["action_id"])
     _, state, result, _ = completions.get(timeout=20)
@@ -290,6 +296,228 @@ def test_cancelled_video_does_not_publish_a_partial_file(capture, tmp_path, monk
     _, state, _, _ = completions.get(timeout=4)
     assert state == "cancelled"
     assert not list((tmp_path / "videos").iterdir())
+
+
+def test_record_video_keeps_the_microphone_closed_unless_audio_is_requested(capture, monkeypatch):
+    import panther_media
+
+    opened = []
+    monkeypatch.setattr(panther_media, "_Microphone", lambda *args: opened.append(args))
+    bundle, runtime, completions = capture
+    # The shipped config enables the mic plugin beside vision_capture.
+    bundle.plugins[0].device.vision_capture_configure_mic(
+        {"server": "test", "device": "test", "uid": 1001, "gid": 1002})
+    assert bundle.dispatch("vision_capture", {"action": "info"})["audio_available"] is True
+    monkeypatch.setattr(shutil, "which", lambda _: "unused-encoder")
+    runtime._node.count_publishers = lambda _: 1
+    frame_requested = threading.Event()
+    monkeypatch.setattr(runtime, "capture_jpeg",
+                        lambda timeout_s: frame_requested.set() or {"data": b"synthetic frame"})
+    job = bundle.dispatch("vision_capture", {"action": "record_video", "duration_s": 2})
+    assert job["audio_requested"] is False
+    bundle.action_response_sent(job["action_id"])
+    assert frame_requested.wait(1)
+    assert bundle.dispatch("vision_capture", {"action": "stop"})["state"] == "stopping"
+    assert completions.get(timeout=4)[1] == "cancelled"
+    assert not opened
+
+
+def test_recording_slot_stays_taken_until_the_terminal_event_is_sent(capture, monkeypatch):
+    bundle, runtime, completions = capture
+    vision = bundle.plugins[0].device._vision
+    monkeypatch.setattr(shutil, "which", lambda _: "unused-encoder")
+    runtime._node.count_publishers = lambda _: 1
+    monkeypatch.setattr(runtime, "capture_jpeg", lambda timeout_s: {"data": b"synthetic frame"})
+    held, gate_wait = threading.Event(), vision._gate.wait
+    monkeypatch.setattr(vision._gate, "wait", lambda *args, **kwargs: held.set() or gate_wait(*args, **kwargs))
+    record = {"action": "record_video", "duration_s": 2}
+    job = bundle.dispatch("vision_capture", record)
+    assert bundle.dispatch("vision_capture", {"action": "stop"})["state"] == "stopping"
+    # The take is over, but its cancelled event waits for the dispatch response.
+    assert held.wait(2)
+    assert completions.empty()
+    assert bundle.dispatch("vision_capture", record)["code"] == "RESOURCE_BUSY"
+    bundle.action_response_sent(job["action_id"])
+    action_id, state, _, _ = completions.get(timeout=2)
+    assert (action_id, state) == (job["action_id"], "cancelled")
+    deadline = time.monotonic() + 2
+    while bundle.dispatch("vision_capture", {"action": "info"})["action_id"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    following = bundle.dispatch("vision_capture", record)
+    assert following["state"] == "recording" and following["action_id"] != job["action_id"]
+    bundle.action_response_sent(following["action_id"])
+
+
+class _Parec:
+    """Stands in for the parec child on a real pipe, so select() and read() run as shipped."""
+
+    def __init__(self):
+        read_fd, self.write_fd = os.pipe()
+        self.stdout = os.fdopen(read_fd, "rb", buffering=0)
+        self.launches = []
+        self.terminated = threading.Event()
+        self._feeders = []
+
+    def __call__(self, command, **options):
+        self.launches.append((command, options))
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.stdout.close()
+        return False
+
+    def poll(self):
+        return 0 if self.terminated.is_set() else None
+
+    def terminate(self):
+        self.terminated.set()
+
+    kill = terminate
+
+    def wait(self, timeout=None):
+        return 0
+
+    def feed(self, pcm):
+        def write():
+            view = memoryview(pcm)
+            try:
+                while view:
+                    view = view[os.write(self.write_fd, view):]
+            except OSError:
+                pass  # The reader hung up with PCM still queued.
+
+        self._feeders.append(threading.Thread(target=write, daemon=True))
+        self._feeders[-1].start()
+
+    def hang_up(self):
+        os.close(self.write_fd)
+        self.write_fd = None
+
+    def close(self):
+        self.stdout.close()  # Unblocks a feeder that is still writing.
+        for feeder in self._feeders:
+            feeder.join(timeout=2)
+        if self.write_fd is not None:
+            self.hang_up()
+
+
+@pytest.fixture
+def microphone(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT))
+    monkeypatch.syspath_prepend(str(DRIVER))
+    media, audio, parec = _load("panther_media"), _load("audio"), _Parec()
+    monkeypatch.setitem(sys.modules, "audio", audio)
+    monkeypatch.setattr(audio, "_resolve_pulse",
+                        lambda config, mode, cancel=None: {**config, "server": "unix:/test/native"})
+    monkeypatch.setattr(media.subprocess, "Popen", parec)
+    monkeypatch.setattr(media, "AUDIO_START_TIMEOUT_S", 0.3)
+    mics = []
+
+    def open_mic(cancel=None):
+        config = {"server": "auto", "device": "mic-source", "uid": os.geteuid(), "gid": os.getegid()}
+        mics.append(media._Microphone(config, cancel or threading.Event()))
+        return mics[-1]
+
+    try:
+        yield media, audio, parec, open_mic
+    finally:
+        for mic in mics:
+            mic.close()
+        parec.close()
+
+
+def test_microphone_aligns_captured_pcm_to_the_first_video_frame(microphone):
+    media, audio, parec, open_mic = microphone
+    # A ramp, so a shifted or truncated track cannot pass for the right one.
+    fed = b"".join(struct.pack("<h", sample) for sample in range(24_000))  # 1.5 s
+    mic = open_mic()
+    os.write(parec.write_fd, fed[:audio.CHUNK_BYTES])
+    before = time.monotonic()
+    mic.start()
+    after = time.monotonic()
+    command, options = parec.launches[0]
+    assert command[0] == "parec" and "--device=mic-source" in command
+    assert options["env"]["PULSE_SERVER"] == "unix:/test/native"
+    # The first block is 64 ms long, so its first sample predates its arrival by that much.
+    assert before - 0.064 <= mic.first_sample <= after - 0.064
+    start = mic.first_sample + 0.25  # The first JPEG arrives a quarter second into the audio.
+    mic.end = start + 1
+    parec.feed(fed[audio.CHUNK_BYTES:])
+    pcm, status = mic.finish(start, 1)
+    assert status == "recorded"
+    assert pcm == fed[8_000:40_000]
+    assert not mic.thread.is_alive() and parec.terminated.is_set()
+
+
+@pytest.mark.parametrize("source", ["silent", "closed", "unreachable"])
+def test_microphone_without_samples_reports_unavailable(microphone, monkeypatch, source):
+    media, audio, parec, open_mic = microphone
+    if source == "closed":
+        parec.hang_up()
+    elif source == "unreachable":
+        def unreachable(*_args, **_kwargs):
+            raise RuntimeError("No reachable host PulseAudio server")
+
+        monkeypatch.setattr(audio, "_resolve_pulse", unreachable)
+    mic = open_mic()
+    mic.start()
+    assert mic.finish(time.monotonic(), 1) == (b"", "unavailable")
+    mic.close()
+    assert not mic.thread.is_alive()
+    # A stream that opened is always torn down; an unreachable server never opens one.
+    assert bool(parec.launches) == parec.terminated.is_set() == (source != "unreachable")
+
+
+def test_microphone_opens_no_stream_once_discovery_outlasts_the_start_timeout(microphone, monkeypatch):
+    media, audio, parec, open_mic = microphone
+    found = threading.Event()
+
+    def slow(config, mode, cancel=None):
+        assert found.wait(5)
+        return {**config, "server": "unix:/test/native"}
+
+    monkeypatch.setattr(audio, "_resolve_pulse", slow)
+    mic = open_mic()
+    mic.start()
+    found.set()
+    # No close() yet: giving up at the timeout is what must keep the stream shut.
+    mic.thread.join(timeout=2)
+    assert not mic.thread.is_alive()
+    assert not parec.launches
+    assert mic.finish(time.monotonic(), 1) == (b"", "unavailable")
+
+
+@pytest.mark.parametrize("ending", ["close", "cancel"])
+def test_microphone_teardown_terminates_parec_mid_stream(microphone, ending):
+    media, audio, parec, open_mic = microphone
+    cancel = threading.Event()
+    mic = open_mic(cancel)
+    os.write(parec.write_fd, bytes(audio.CHUNK_BYTES))
+    mic.start()
+    assert mic.first_sample is not None and not parec.terminated.is_set()
+    if ending == "cancel":
+        cancel.set()
+        mic.thread.join(timeout=1)
+    else:
+        mic.close()
+    assert not mic.thread.is_alive()
+    assert parec.terminated.is_set()
+
+
+def test_microphone_stops_reading_at_the_storage_bound(microphone, monkeypatch):
+    media, audio, parec, open_mic = microphone
+    monkeypatch.setattr(media, "MAX_DURATION_S", 0)  # Leaves the 6 s margin as the whole bound.
+    limit = 6 * media.SAMPLE_RATE * 2
+    mic = open_mic()
+    parec.feed(bytes(limit + 64_000))
+    mic.start()
+    mic.thread.join(timeout=5)
+    assert not mic.thread.is_alive()
+    assert limit <= len(mic.pcm) < limit + audio.CHUNK_BYTES
+    assert parec.terminated.is_set()
 
 
 def test_captures_are_refused_when_saved_media_reach_the_limit(capture, tmp_path, monkeypatch):

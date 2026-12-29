@@ -368,15 +368,17 @@ saved under `/opt/phanthy-motus/data/vision_capture/panther/photos/` on the robo
 existing persistent data mount. `record_video` takes `duration_s` (1–30 s,
 default 5 s) and saves an H.264 MP4 in the sibling `videos/` directory.
 
-**Recording now requests microphone audio by default**, even if the `mic` card
-has not been started on the canvas. Pass `include_audio: false` for silent video.
-An enabled `mic` supplies the configured PulseAudio source; each recording owns
-its own `parec` stream and never starts or stops the canvas mic. Disabling the
-mic plugin in configuration also disables audio capture for recordings.
+Recordings are silent by default. Pass `include_audio: true` to add microphone
+audio; this works even if the `mic` card has not been started on the canvas.
+`info` and `start` report `audio_available` (the mic plugin is enabled), so the
+caller can pick `include_audio` without guessing. An enabled `mic` supplies the
+configured PulseAudio source; each recording owns its own `parec` stream and
+never starts or stops the canvas mic. Disabling the mic plugin in configuration
+also disables audio capture for recordings.
 
 The initial reply reports `audio_requested`. The completion's `include_audio`
 reports whether the file contains an AAC track (mono, 16 kHz). `audio_status`
-is `disabled` for an explicit opt-out, `unavailable` if no usable samples arrive,
+is `disabled` when audio was not requested, `unavailable` if no usable samples arrive,
 `interrupted` for a partial track padded with silence, or `recorded`. A silent
 room can still produce a valid track. Audio is trimmed or padded relative to
 first JPEG receipt; `video_timing: nominal_10fps` is not hardware synchronization.

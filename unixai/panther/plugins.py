@@ -179,7 +179,7 @@ class ActuatorPlugin:
         if self.name == "head_gesture":
             self.device.head_gesture_response_sent(action_id)
         elif self.name == "vision_capture":
-            self.device._vision.response_sent(action_id)
+            self.device.vision_capture_response_sent(action_id)
 
 
 class CameraPlugin:
@@ -301,7 +301,7 @@ def _action_schema(actions, properties, required_by_action=None, resource=None,
 
 def build_plugins(config, namespace, device):
     enabled = config.get("plugins", {})
-    plugins: list[object] = []
+    plugins = []
 
     def on(name):
         return bool(enabled.get(name, {}).get("enabled", False))
@@ -338,13 +338,14 @@ def build_plugins(config, namespace, device):
             ["capture_photo", "record_video", "list", "delete", "start", "info", "stop"],
             {"duration_s": {"type": "integer", "minimum": 1, "maximum": MAX_DURATION_S, "default": 5,
                             "description": "Video duration in seconds"},
-             "include_audio": {"type": "boolean", "default": True,
-                               "description": "Request microphone audio; false keeps the microphone closed"},
+             "include_audio": {"type": "boolean", "default": False,
+                               "description": "Off by default, which keeps the microphone closed; "
+                                              "true requests microphone audio"},
              "name": {"type": "string", "description": "Complete filename returned by list"}},
             {"capture_photo": {"params": [], "description": "Save the next RGB frame as a JPEG"},
              "record_video": {"params": ["duration_s", "include_audio"],
-                              "description": "Record RGB MP4 with microphone audio by default, silent if "
-                                             "unavailable. The reply names the destination file"},
+                              "description": "Record a silent RGB MP4; include_audio adds microphone audio, "
+                                             "silent if unavailable. The reply names the destination file"},
              "list": {"params": [], "description": "List saved photos and videos"},
              "delete": {"params": ["name"], "description": "Delete one saved photo or video"},
              "start": {"params": [], "description": "Mark the card ready; camera_available reports the RGB source"},
@@ -364,7 +365,7 @@ def build_plugins(config, namespace, device):
                 plugins.append(plugin)
                 if name == "mic" and on("vision_capture"):
                     # Reuse the resolved device/UID overrides, never the mic card's process.
-                    device._vision.mic_config = plugin.config.copy()
+                    device.vision_capture_configure_mic(plugin.config.copy())
 
     if on("controlled_spatial"):
         from controlled_spatial import ControlledSpatialPlugin

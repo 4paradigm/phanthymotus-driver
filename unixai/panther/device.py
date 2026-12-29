@@ -2208,3 +2208,10 @@ class PantherDevice:
     def vision_capture(self, args: dict) -> dict:
         return self._vision.dispatch(args)
 
+    def vision_capture_response_sent(self, action_id) -> None:
+        self._vision.response_sent(action_id)
+
+    def vision_capture_configure_mic(self, mic_config: dict) -> None:
+        """Reuse the mic card's resolved device and UID overrides for recordings."""
+        self._vision.mic_config = dict(mic_config)
+
