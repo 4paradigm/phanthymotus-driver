@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import Mock
 
-from face import EXPRESSION_LABELS, EXPRESSIONS, FacePlugin, SHOWABLE
+from face import EXPRESSION_LABELS, EXPRESSIONS, FacePlugin
 
 
 def worker(safety=None):
@@ -15,9 +15,7 @@ def worker(safety=None):
         if method == 'estop.latest':
             if isinstance(safety, Exception):
                 raise safety
-            return {'estop': None, 'fault': None, 'available': False,
-                    'any_source_available': True,
-                    'sources': {'system': {'available': True, 'estop': False, 'fault': None}}} if safety is None else safety
+            return {'screen_clear': True} if safety is None else safety
         return {'accepted': True}
     result.call.side_effect = call
     result.calls = calls
@@ -65,14 +63,18 @@ class FaceCardTests(unittest.TestCase):
         self.assertEqual('unknown_action', card.dispatch('wave', {})['error'])
 
     def test_show_refuses_while_estop_or_fault(self):
-        for safety in ({'estop': True, 'fault': False}, {'estop': None, 'fault': True}):
+        for safety in ({'screen_clear': False, 'estop': True, 'fault': False},
+                       {'screen_clear': False, 'estop': None, 'fault': True}):
             card = FacePlugin({}, worker(safety))
             result = card.dispatch('show', {'expression': 'happy'})
             self.assertEqual(('error', 'face_safety_expression_active'), (result['state'], result['error']))
             self.assertEqual(['estop.latest'], [m for m, _ in card.worker.calls])
 
-    def test_show_refuses_when_no_safety_source_readable(self):
-        for safety in ({'estop': None, 'fault': None}, {'sources': {}}):
+    def test_show_refuses_when_safety_verdict_is_not_clear(self):
+        for safety in ({'screen_clear': False, 'estop': None, 'fault': None},
+                       {'screen_clear': False, 'estop': False, 'fault': False},
+                       {'screen_clear': None},
+                       {}):
             card = FacePlugin({}, worker(safety))
             result = card.dispatch('show', {'expression': 'happy'})
             self.assertEqual(('error', 'face_safety_status_unknown'), (result['state'], result['error']))

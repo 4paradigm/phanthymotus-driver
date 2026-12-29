@@ -98,28 +98,15 @@ class FacePlugin:
         return {'state': 'idle'}
 
     def _safety_clear(self):
-        # The vendor shows e-stop and fault screens itself; never cover them.
-        # Every source that can be read must say that there is no e-stop; its
-        # fault counts when it tells of one, as the system source does not.
-        # A source that cannot be read is stood for only by there being
-        # nothing to read for it, as for the arms of this robot. Any other
-        # source that cannot be read, as one that went stale, leaves it
-        # unknown whether the robot is in e-stop or fault: the screen is left
-        # alone.
+        # The backend works the verdict out: every source that can be read says
+        # that there is no e-stop (and, apart from the e-stop service, no
+        # fault), and the arms, which this robot can never read, are named as
+        # such. Only that verdict lets the screen be changed.
         safety = self.worker.call('estop.latest')
         safety = safety if isinstance(safety, dict) else {}
-        sources = safety.get('sources')
-        sources = [source for source in sources.values() if isinstance(source, dict)] if isinstance(sources, dict) else []
-        active = any(source.get('estop') is True or source.get('fault') is True for source in sources)
-        if active or safety.get('estop') is True or safety.get('fault') is True:
-            raise RuntimeError('face_safety_expression_active')
-        for source in sources:
-            if source.get('available'):
-                if source.get('estop') is not False:
-                    raise RuntimeError('face_safety_status_unknown')
-            elif source.get('reason') != 'no_verified_arm_safety_source':
-                raise RuntimeError('face_safety_status_unknown')
-        if not any(source.get('available') for source in sources):
+        if safety.get('screen_clear') is not True:
+            if safety.get('estop') is True or safety.get('fault') is True:
+                raise RuntimeError('face_safety_expression_active')
             raise RuntimeError('face_safety_status_unknown')
 
     def _show(self, expression):
