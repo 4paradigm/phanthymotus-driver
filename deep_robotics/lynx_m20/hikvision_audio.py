@@ -29,8 +29,8 @@ class DeviceTLSAdapter(HTTPAdapter):
         self.server_name = server_name
         # Requests loads the mounted CA into this context, without system roots.
         self.device_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        # This verified device uses a CN-only certificate. urllib3 otherwise
-        # refuses commonName fallback even when an explicit CN is supplied.
+        # Temporary exception for this firmware's CN-only certificate.
+        # Remove this fallback once the device certificate has a SAN.
         self.device_context.hostname_checks_common_name = True
         super().__init__()
 
@@ -367,6 +367,7 @@ class AudioSession:
                         state["frames"] += 1
                         state["last_frame_at"] = time.time()
 
+        failure = None
         try:
             # Estimated short dropout budget: two retries after 0.5 s and 1 s.
             for attempt in range(3):
@@ -390,7 +391,7 @@ class AudioSession:
                         state["reconnect_attempts"] += 1
                     cancel.wait(0.5 * (attempt + 1))
         except Exception as exc:
-            state["last_error"] = public_error(exc)
+            failure = public_error(exc)
         finally:
             with self._lifecycle:
                 with self._lock:
@@ -398,6 +399,7 @@ class AudioSession:
                     # The same lifecycle lock guards stop's lookup and cancel.
                     # A worker selected for join can never enter the card hook.
                     notify = on_failure if not cancel.is_set() else None
+                    state["last_error"] = failure
                     state["state"] = "stopping"
                 self._close_if_idle()
                 with self._lock:

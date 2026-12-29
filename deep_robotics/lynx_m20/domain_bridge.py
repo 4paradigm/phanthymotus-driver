@@ -10,6 +10,7 @@ from pathlib import Path
 from queue import Empty, Full
 from types import SimpleNamespace
 
+# Linux CLOCK_MONOTONIC is shared by the parent and child.
 # Estimate: five 40 ms capture chunks. Verify queue age on the deployed Core.
 AUDIO_IPC_MAX_AGE_MS = 200
 

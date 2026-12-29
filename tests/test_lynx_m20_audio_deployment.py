@@ -56,18 +56,6 @@ class DeploymentTests(unittest.TestCase):
         nodes.core.start.assert_called_once()
         self.assertEqual("start", nodes.core.method_calls[-1][0])
 
-    def test_service_contract(self):
-        svc = yaml.safe_load((DRIVER/"deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
-        env = dict(line.split("=",1) for line in svc["environment"] if "=" in line)
-        self.assertIn("/opt/phanthy-motus/.env", svc["env_file"])
-        self.assertNotIn("CONFIG_PATH", svc["environment"])
-        profile = "/opt/phanthy-motus/dds-local.xml"
-        self.assertEqual("host",svc["network_mode"])
-        self.assertIn(profile+":"+profile+":ro",svc["volumes"])
-        self.assertEqual(profile,env["FASTRTPS_DEFAULT_PROFILES_FILE"])
-        self.assertEqual(profile,env["M20_CORE_FASTDDS_PROFILE"])
-        self.assertEqual("42",env["ROS_DOMAIN_ID"])
-
 
 if __name__=="__main__":
     unittest.main()

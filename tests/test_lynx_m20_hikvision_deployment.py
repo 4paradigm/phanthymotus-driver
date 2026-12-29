@@ -17,6 +17,8 @@ SERVICE = "deep-robotics-lynx-m20"
 class AudioConfigurationTests(unittest.TestCase):
     def test_read_only_hikvision_directory(self):
         service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())[SERVICE]
+        self.assertIn("/opt/phanthy-motus/.env", service["env_file"])
+        self.assertFalse(any(item.split("=", 1)[0] == "CONFIG_PATH" for item in service["environment"]))
         mounts = [v for v in service["volumes"] if isinstance(v, dict)
                   and v["target"] == "/run/secrets/hikvision"]
         self.assertEqual(1, len(mounts))

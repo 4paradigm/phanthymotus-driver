@@ -135,7 +135,7 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
 默认同机 Core 使用公共 ACP 的回环地址 `https://localhost:15678`。本镜像不要求主机预装 Core 证书才能启动其他 Card。若正式部署使用非回环 `AGENT_CORE_URL`，需 HTTPS、匹配的证书名称及 `AGENT_CORE_CA_CERT`。由部署系统单独只读映射安装器管理的公开证书 `/opt/phanthy-motus/data/certs/cert.pem`，并设置容器内路径。不要复制证书或挂载含私钥的目录。轮换后重新部署并复核。当前标准服务片段不提供该额外挂载，未配置时禁止启动远端回调的音频。停止及恢复操作始终可用。
 
-耗时超过 1.5 秒的启停返回 action_id 和 starting 或 stopping。MCP 响应写出后，Driver 通过 ACP 报告终态。停止尚未完成时再次 stop 只返回当前 stopping 状态，不会再次清理或发出第二个 action_id。`info.last_completion` 记录最近一次异步结果及送达状态。若 `delivered=false`，先核对 `info` 的设备状态和帧计数，排查 Core 证书与连接。通道占用或基线错误按下文人工核对，勿盲目重试。
+耗时超过 1.5 秒的启停返回 action_id 和 starting 或 stopping。MCP 响应写出后，Driver 通过 ACP 报告终态。停止尚未完成时再次 stop 只返回当前 stopping 状态，不会再次清理或发出第二个 action_id。`info.last_completion` 记录最近一次异步结果及送达状态。麦克风未声明独占资源，Core 会保守地将其待完成动作与所有执行器视为冲突。若终态丢失，后续冲突动作可能等待该动作的 90 秒超时。多个冲突动作的等待预算可累加。若 `delivered=false`，先核对 `info` 的设备状态和帧计数，排查 Core 证书与连接。通道占用或基线错误按下文人工核对，勿盲目重试。
 
 现场验收前保持关闭。会话打开前检查设备型号、通道空闲、G.711 μ-law 和本机核准的 LineIn/LineOut 基线。临时切换为 MicIn/Speaker，同时写入 `audio.hikvision.speaker_volume`（默认 50，范围 0 至 70，70 为历史设备探测用过的保守上限，并非厂商最大值）。启动期间收到停止请求时，在当前请求结束后中止后续步骤，回滚已写入的临时配置。结束后关闭通道，写回原始 XML 并回读核对。恢复未确认时禁止重开，排障后再次 stop 重试。
 
