@@ -4,10 +4,11 @@
 
 `teleop_control` is disabled by default. Set `teleop_control.enabled: true`
 in the site configuration to register the card. Connect one same-host
-`data/teleop-gamepad` source to **Teleop Control**. Install a compatible publisher
-separately. The shared [gamepad contract](../../common/teleop_contract.py)
-defines the builder and validator for `motus.teleop.command/1` (kind `gamepad`):
-eight scalar axes, eleven buttons, matching host clock and a 150 ms watchdog.
+`data/teleop-gamepad` source to **Teleop Control**: either an external publisher
+or the optional PiPER sensor below, never both on the same topic.
+The [PiPER adapter](gamepad_input.py) uses `motus.teleop.command/1` (kind
+`gamepad`), eight required axes, eleven buttons and a shared monotonic clock.
+The 150 ms input watchdog is an estimate, not a measured braking distance.
 `start` binds the topic for **input monitoring only** without opening CAN,
 running virtual simulation, or sending motion commands. Release L1/R1
 once, then hold L1 or R1 to verify live `input_state` and requested
@@ -20,6 +21,25 @@ set `tip_offset_z_m` for the installed fingers/tool, or `0.0` for the Joint 6 fl
 - `D-Pad X` / `RY` / `RX`: Roll / Pitch / Yaw angular velocity (D-Pad Y reserved)
 - `Circle` / `Square` / `Cross`: open / close / toggle gripper; `Triangle`: toggle boost
 - `PS`: request a software stop (`ps_stop`); not a physical emergency stop.
+
+### Optional standalone USB DualSense input
+
+Only USB 054c:0ce6 with Linux hid-generic mapping is supported. Verify the
+event node first (numbers may change). Grant only that node in a site compose
+override, e.g. `devices: ["/dev/input/event8:/dev/input/event8:r"]`, and set
+`piper_gamepad: {enabled: true, device: /dev/input/event8}` in the site config.
+No extra permissions are enabled by default.
+
+Connect **piper_gamepad** → **teleop_control**. Start with controls released.
+The sensor polls evdev at 50 Hz on `/piper/gamepad` and never opens CAN.
+Check axis signs, triggers, PS and L1/R1 disarmed with motion permission off
+before use. A disconnect, event loss, sampling timeout or >150 ms without
+evdev events while commanding nonzero motion requires inspection, Stop and
+a new Start. A perfectly steady deflection can cause this conservative stop
+on change-only devices. No Bluetooth or automatic reconnect. Disable the sensor
+and remove its device mapping when switching to an external publisher.
+
+### Input lifecycle
 
 The first disconnected heartbeat does not select a device. After a disconnect,
 a disarmed session accepts a newer connection epoch from the same device,
@@ -71,12 +91,12 @@ and `trace.arms` separately, particularly for unconfirmed stops. There is no
 inter-arm collision detection or synchronized motion. Use only isolated,
 non-overlapping workspaces; never use for common loads. The secondary
 `PiperRuntime` (`can_b`) is scoped to `teleop_control`: `piper_status`,
-`joints`, `arm_control`, and `deploy/diagnose.py` monitor only the primary
-(`can_a`) runtime, so inspect `teleop_control.info.arms` and `trace.arms`
-for right-arm state and `stop_unconfirmed`.
+`joints` and `arm_control` monitor only the primary runtime. The passive
+diagnostic checks both teleop states for `stop_unconfirmed`; inspect
+`teleop_control.info.arms` and `trace.arms` for individual feedback.
 
-Migration: unset any leftover `PIPER_TELEOP_SIDE` environment variable (during
-driver startup, `build_plugins` logs a warning and skips registering
+Migration: unset any leftover `PIPER_TELEOP_SIDE` environment variable (when
+teleop is enabled, `build_plugins` logs a warning and skips registering
 `teleop_control` on any invalid `teleop_control` configuration or leftover
 `PIPER_TELEOP_SIDE`, so `arm_control`, `joints`, `model`, and cameras remain
 available) and remove `deadman_side` before enabling teleop. Replace separate

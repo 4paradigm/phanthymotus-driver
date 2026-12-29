@@ -281,6 +281,15 @@ def build_plugins(config, namespace, ros2):
     configured = ros.get('core_domain_id', 42)
     core_domain = None if configured is None else int(configured)
     plugins.append(PiperExtCameraPlugin(namespace=namespace, domain_id=core_domain))
+    gamepad = config.get('piper_gamepad', {})
+    if not isinstance(gamepad, dict) or type(gamepad.get('enabled', False)) is not bool:
+        print('[piper_gamepad] WARNING: expected a mapping with boolean enabled; skipping', flush=True)
+    elif gamepad.get('enabled'):
+        from agilex.piper.gamepad import PiperGamepad
+        try:
+            plugins.append(PiperGamepad(ros2, gamepad.get('device')))
+        except ValueError as exc:
+            print(f'[piper_gamepad] WARNING: {exc}', flush=True)
     try:
         teleop = _build_teleop_plugin(ros2, config, runtime)
     except Exception as exc:

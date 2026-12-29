@@ -22,7 +22,7 @@ from agilex.piper.teleop_kinematics import (
     _soft_bounds_rad, follows_pivot, line_origin, path_reference, workspace_margins, workspace_violation,
 )
 from agilex.piper.user_motion import euler
-from common import teleop_contract as contract
+from agilex.piper import gamepad_input as contract
 from common.vendor_runtime import action_schema, tool
 
 NAME = 'teleop_control'
@@ -223,7 +223,7 @@ def dispatch_shutdown(arms, action, finish):
             arm.request_cancel()
         if primary.shutdown_pending:
             raise RuntimeError('Teleop shutdown is already pending; check status.')
-        primary._record_event('cancel_requested', f'source=teleop_control.{action}')
+        primary.record_event('cancel_requested', f'source=teleop_control.{action}')
         for arm in arms.values():
             arm.shutdown_pending = True
 
@@ -341,12 +341,12 @@ class TeleopControl:
         if self.runtime is not None:
             self.runtime.register_cancel_hook(NAME, self._cancel_own_runtime_locked)
 
-    def _record_event(self, kind, detail=None):
+    def record_event(self, kind, detail=None):
         entry = {'ts_ms': int(time.time() * 1000), 'event': kind}
         if detail is not None:
             entry['detail'] = _sanitize_log_text(detail, limit=200)
         self._events.append(entry)
-        if kind.startswith('input_'):
+        if kind == 'guards' or kind.startswith('input_'):
             now = time.monotonic()
             last = self._last_input_print.get(kind)
             if last is not None and now - last < 1.0:
@@ -589,7 +589,7 @@ class TeleopControl:
                     result = exit_teaching_and_hold(driver, on_switch=on_switch, require_permission=check_exit)
                     check_exit()
                 with self.lock:
-                    self._record_event(
+                    self.record_event(
                         'teaching_exit',
                         f'side={self.deadman_side} executed={result.get("executed")} '
                         f'mode={result.get("control_mode")} firmware={result.get("firmware")} '
@@ -611,7 +611,7 @@ class TeleopControl:
                     self._hw_hold_error = failure
                     self._hw_hold_submitted = False
                 if failure is not None:
-                    self._record_event('teaching_exit_failed', f'side={self.deadman_side} {failure}')
+                    self.record_event('teaching_exit_failed', f'side={self.deadman_side} {failure}')
                 self._hw_cancel.clear()
                 self._teaching_exit_thread = None
                 self._teaching_exit_done.set()
@@ -669,7 +669,7 @@ class TeleopControl:
                 self._hw_max_tracking_err_deg = 0.0
                 self._hw_pending_gripper = None
                 self._hw_target_twist = (0.0,) * 6
-                self._record_event(
+                self.record_event(
                     'arm_requested',
                     f'speed={self.speed_percent}% step={self.max_hw_step_deg}deg '
                     f'lead={self.max_lead_deg}deg max_err={self.max_tracking_err_deg}deg '
@@ -720,7 +720,7 @@ class TeleopControl:
         except Exception as exc:
             terminal = {'state': 'disarmed', 'reason': str(exc)}
             with self.lock:
-                self._record_event('hw_fault', str(exc))
+                self.record_event('hw_fault', str(exc))
         self._finish_hw(**terminal)
 
     def _finish_hw(self, state, reason, hold_submitted=False, hold_error=None):
@@ -766,7 +766,7 @@ class TeleopControl:
             self.twist = (0.0,) * 6
             self._armed_at_ns = monotonic_ns()
             self._hw_state = 'armed'
-            self._record_event('armed', f'joints={[round(v, 2) for v in initial.joints_deg]}')
+            self.record_event('armed', f'joints={[round(v, 2) for v in initial.joints_deg]}')
 
         feedback_q = None
         attempted = False
@@ -849,7 +849,7 @@ class TeleopControl:
                         with self.lock:
                             self._target_pos, self._target_rot = measured_pos, measured_rot
                             self.twist = (0.0,) * 6
-                            self._record_event('streaming_start', f'joints={[round(v, 2) for v in measured.joints_deg]}')
+                            self.record_event('streaming_start', f'joints={[round(v, 2) for v in measured.joints_deg]}')
                         last_target = tuple(round(float(v), 3) for v in measured.joints_deg)
                     else:
                         errs = [abs(t - m) for t, m in zip(last_target, measured.joints_deg)]
@@ -863,7 +863,7 @@ class TeleopControl:
                             detail = (f'J{max_idx + 1} target={last_target[max_idx]:.2f} '
                                       f'measured={measured.joints_deg[max_idx]:.2f} err={max_err:.2f}deg')
                             with self.lock:
-                                self._record_event('diverged', detail)
+                                self.record_event('diverged', detail)
                             raise RuntimeError(f'Measured joints diverged from teleop tracking target ({detail}).')
                         stalled = _stalled_joint(watches, last_target, measured.joints_deg,
                                                  tick_start, stall_threshold)
@@ -871,7 +871,7 @@ class TeleopControl:
                             detail = (f'stalled J{stalled + 1} target={last_target[stalled]:.2f} '
                                       f'measured={measured.joints_deg[stalled]:.2f} err={errs[stalled]:.2f}deg')
                             with self.lock:
-                                self._record_event('diverged', detail)
+                                self.record_event('diverged', detail)
                             raise RuntimeError(f'Measured joints diverged from teleop tracking target ({detail}).')
 
                     with self.lock:
@@ -952,7 +952,7 @@ class TeleopControl:
                             if guards_key != last_guards_logged:
                                 last_guards_logged = guards_key
                                 if guards:
-                                    self._record_event('guards', f'guards={guards} limited={limited}')
+                                    self.record_event('guards', f'guards={guards} limited={limited}')
 
                     if still_live and clamped != last_target:
                         send_target(driver, clamped, self.speed_percent, 'joints', require_live_input,
@@ -964,7 +964,7 @@ class TeleopControl:
                             self._hw_applied += 1
                             if tick_start - last_log_at >= 1.0:
                                 last_log_at = tick_start
-                                self._record_event(
+                                self.record_event(
                                     'stream',
                                     f'frames={self._hw_applied} joints={[round(v, 1) for v in measured.joints_deg]} '
                                     f'target_pose_mm={[round(float(v) * 1000, 1) for v in pos]} '
@@ -982,7 +982,7 @@ class TeleopControl:
                             require_enabled=True, require_permission=require_live_input,
                         )
                         with self.lock:
-                            self._record_event('gripper_cmd', f'width_mm={pending_grip:.1f}')
+                            self.record_event('gripper_cmd', f'width_mm={pending_grip:.1f}')
                 else:
                     if needs_release_hold:
                         send_target(driver, measured.joints_deg, self.speed_percent, 'joints',
@@ -990,7 +990,7 @@ class TeleopControl:
                         needs_release_hold = False
                         resting = None
                         with self.lock:
-                            self._record_event('release_hold', f'joints={[round(v, 2) for v in measured.joints_deg]}')
+                            self.record_event('release_hold', f'joints={[round(v, 2) for v in measured.joints_deg]}')
                     if self.peer is not None:
                         # Distinct feedback times, not the number of control ticks, establish rest.
                         if resting is None or measured.feedback_time < resting[0] or max(
@@ -1030,7 +1030,7 @@ class TeleopControl:
             if self.peer is not None:
                 self.peer.request_cancel()
             self._hw_state = 'disarming'
-            self._record_event(
+            self.record_event(
                 'disarming',
                 f'reason={reason} frames={self._hw_applied} max_err={self._hw_max_tracking_err_deg:.2f}deg',
             )
@@ -1043,10 +1043,10 @@ class TeleopControl:
                 hold_pose = checked_state(driver, ready=True).joints_deg
                 send_target(driver, hold_pose, self.speed_percent, 'joints', require_hold_owner, hold=True)
                 with self.lock:
-                    self._record_event('hold_ok', f'joints={[round(v, 2) for v in hold_pose]}')
+                    self.record_event('hold_ok', f'joints={[round(v, 2) for v in hold_pose]}')
             except Exception as exc:
                 with self.lock:
-                    self._record_event('hold_failed', str(exc))
+                    self.record_event('hold_failed', str(exc))
                 return {'state': 'stop_unconfirmed', 'reason': reason, 'hold_submitted': False, 'hold_error': str(exc)}
         return {'state': 'disarmed', 'reason': reason, 'hold_submitted': attempted, 'hold_error': None}
 
@@ -1101,7 +1101,7 @@ class TeleopControl:
         if ((prev_state != reason and (reason in FATAL_INPUT_STATES or reason == 'stale'))
                 or (reason == 'release_required' and self.input_error is not None
                     and (prev_state != reason or prev_error != self.input_error))):
-            self._record_event(f'input_{reason}', self.input_error)
+            self.record_event(f'input_{reason}', self.input_error)
 
     def _deadman_held(self, frame):
         if self.deadman_side == 'any':

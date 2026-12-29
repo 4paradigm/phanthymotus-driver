@@ -4,6 +4,10 @@ ros_namespace: ""
 can_interface: can0
 data_dir: /opt/phanthy-motus/data/piper
 async_actions: true
+piper_gamepad:
+  enabled: false  # Optional USB DualSense (hid-generic). Map only the verified device read-only.
+  device: /dev/input/event8
+# Gamepad freshness: 150 ms is an engineering estimate, not a measured stopping distance.
 teleop_control:
   enabled: false  # Input-only gamepad binding on start; CAN motion still requires PIPER_MOTION_ENABLED=1 and explicit arm().
   # Single card: mode: dual plus arms.left/right.can_interface (see README).

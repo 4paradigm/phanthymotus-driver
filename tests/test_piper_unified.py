@@ -102,6 +102,7 @@ class UnifiedTests(unittest.TestCase):
         from pathlib import Path
         definition = yaml.safe_load((Path(__file__).resolve().parents[1] / 'agilex/piper/driver.yaml').read_text())
         config = {**self.config, 'teleop_control': {'enabled': True},
+                  'piper_gamepad': {'enabled': True, 'device': '/dev/input/event8'},
                   'three_view': {'enabled': True, 'sources': THREE_VIEW_SOURCES}}
         bundle = DriverBundle(build_plugins(config, 'piper_arm1', None))
         self.addCleanup(bundle.stop_all)

@@ -51,10 +51,11 @@ def limits(value, count, label):
     return value
 
 
-MOTION_CARDS = frozenset({
-    "arm_control", "piper_arm", "piper_joint",
-    "piper_gripper", "piper_enable", "piper_disable",
-})
+ARM_CARDS = frozenset({"arm_control", "piper_arm", "piper_joint"})
+# Stopping a permission owner revokes its manual grant. Stopping an auxiliary
+# operation (e.g. gripper) only cancels that operation, not the arm's grant.
+MANUAL_PERMISSION_OWNERS = ARM_CARDS | {"piper_permission"}
+MOTION_CARDS = ARM_CARDS | {"piper_gripper", "piper_enable", "piper_disable"}
 PERMISSION_CARDS = MOTION_CARDS | frozenset({"piper_mode", "piper_standby", "piper_can"})
 
 
@@ -221,7 +222,7 @@ class PiperRuntime:
             else:
                 self.stopped_cards.add(name)
             if (name is None
-                    or name in {"arm_control", "piper_arm", "piper_joint", "piper_permission"}
+                    or name in MANUAL_PERMISSION_OWNERS
                     or name in self._external_motion_cards):
                 self.revoke_manual_permission()
             if name not in {"piper_photo", "piper_status"}:

@@ -1,0 +1,187 @@
+"""Opt-in wired DualSense sensor for the Linux hid-generic layout on PiPER #018."""
+import math
+import os
+import re
+import stat
+import struct
+import threading
+from time import monotonic_ns
+
+from agilex.piper import gamepad_input as wire
+from agilex.piper.monitor import RosPublisher
+from common.vendor_runtime import action_schema, tool
+
+NAME = 'piper_gamepad'
+OUTPUT = [{'port_id': 'gamepad', 'topic': wire.GAMEPAD_TOPIC,
+           'format': wire.GAMEPAD_FORMAT, 'schema': wire.COMMAND_SCHEMA}]
+# Linux input codes, NOT joydev indices. hid-playstation has different axes and L1/R1.
+AXES = {0: 'lx', 1: 'ly', 2: 'rx', 5: 'ry', 3: 'l2', 4: 'r2', 16: 'dpad_x', 17: 'dpad_y'}
+KEYS = {0x130: 'square', 0x131: 'cross', 0x132: 'circle', 0x133: 'triangle',
+        0x134: 'l1', 0x135: 'r1', 0x138: 'create', 0x139: 'options',
+        0x13a: 'l3', 0x13b: 'r3', 0x13c: 'ps'}
+EVENT = struct.Struct('@llHHi')
+
+
+def _read_ioctl(fd, nr, size):
+    from fcntl import ioctl
+    # Linux _IOR('E', nr, ...), ARM64/x86_64. No input-device writes.
+    return ioctl(fd, 0x80004500 | (size << 16) | nr, bytes(size))
+
+
+def _keys(fd, nr):
+    bits = _read_ioctl(fd, nr, 96)
+    return {name: bool(bits[code // 8] & (1 << (code % 8))) for code, name in KEYS.items()}
+
+
+def _open(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        if not stat.S_ISCHR(os.fstat(fd).st_mode):
+            raise ValueError('Expected an evdev character device.')
+        bus, vendor, product, _ = struct.unpack('=4H', _read_ioctl(fd, 0x02, 8))
+        if (bus, vendor, product) != (3, 0x054c, 0x0ce6) or not all(_keys(fd, 0x21).values()):
+            raise ValueError('Expected USB DualSense 054c:0ce6 with hid-generic button layout.')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _axis(fd, code):
+    value, low, high, *_ = struct.unpack('=6i', _read_ioctl(fd, 0x40 + code, 24))
+    hat = code in (16, 17)
+    if (low, high) != ((-1, 1) if hat else (0, 255)) or not low <= value <= high:
+        raise ValueError(f'Unsupported DualSense axis {code} or range.')
+    if hat:
+        return -value if code == 17 else value
+    trigger = code in (3, 4)
+    x = value / 255 if trigger else (value - 127.5) / 127.5
+    scaled = max(0.0, (abs(x) - 0.08) / 0.92)
+    if trigger:
+        return scaled
+    return math.copysign(scaled ** 3, -x if code in (1, 5) else x)
+
+
+def _sample(fd):
+    # Poll current kernel state, not a replay of queued motion. Preserve short
+    # PS presses and reject release + re-press within the same tick.
+    try:
+        events = os.read(fd, 256 * EVENT.size)
+    except BlockingIOError:
+        events = b''
+    else:
+        if not events or len(events) == 256 * EVENT.size:
+            raise RuntimeError('Gamepad disconnected or input backlog.')
+    axes = {name: _axis(fd, code) for code, name in AXES.items()}
+    buttons = _keys(fd, 0x18)
+    for _, _, kind, code, value in EVENT.iter_unpack(events):
+        if kind == 0 and code == 3:  # SYN_DROPPED
+            raise RuntimeError('Gamepad event loss; restart with controls released.')
+        if kind == 1 and code == 0x13c and value:
+            buttons['ps'] = True
+        if kind == 1 and code in (0x134, 0x135) and not value and buttons[KEYS[code]]:
+            raise RuntimeError('Deadman re-pressed between samples; restart with controls released.')
+    return axes, buttons, bool(events)
+
+
+class PiperGamepad:
+    def __init__(self, ros, device):
+        if not isinstance(device, str) or not re.fullmatch(r'/dev/input/event[0-9]+', device):
+            raise ValueError('Set piper_gamepad.device to one /dev/input/eventN node.')
+        self.ros, self.device = ros, device
+        self.lock = threading.RLock()
+        self.publisher = self.fd = self.error = None
+        self.clock = wire.host_clock_id()
+        self.epoch = self.sequence = 0
+
+    def get_tool(self):
+        return tool(NAME, 'sensor', 'Wired DualSense (hid-generic); input only, no CAN.',
+                    action_schema({'start': ([], 'Start with controls released'),
+                                   'stop': ([], 'Release device'), 'info': ([], 'Input status')}, {}),
+                    topic_out=OUTPUT)
+
+    def start(self):
+        # Bundle startup must not open hardware.
+        pass
+
+    def _publish(self, now, axes, buttons, connected):
+        self.sequence += 1
+        left, right = buttons['l1'], buttons['r1']
+        frame = wire.build_gamepad_input(
+            instance_id=NAME, device_id='usb-054c-0ce6', clock_id=self.clock,
+            sequence=self.sequence, connection_epoch=self.epoch, received_monotonic_ns=now,
+            last_event_monotonic_ns=self.last_event, connected=connected,
+            active=connected and (left != right) and not buttons['ps'],
+            deadman_left=left, deadman_right=right, boost=False, axes=axes, buttons=buttons)
+        self.publisher.publish(wire.GAMEPAD_FORMAT, frame)
+
+    def _disconnect(self):
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            os.close(fd)
+            if self.publisher is not None:
+                self._publish(monotonic_ns(), dict.fromkeys(AXES.values(), 0.0),
+                              dict.fromkeys(KEYS.values(), False), False)
+
+    def _tick(self, epoch):
+        with self.lock:
+            if self.fd is None or epoch != self.epoch:
+                return
+            try:
+                now = monotonic_ns()
+                if now - self.last_tick > wire.MAX_GAMEPAD_AGE_NS:
+                    raise RuntimeError('Gamepad sampling overdue; stop and restart.')
+                axes, buttons, changed = _sample(self.fd)
+                if monotonic_ns() - now > wire.MAX_GAMEPAD_AGE_NS:
+                    raise RuntimeError('Gamepad read timed out; stop and restart.')
+                self.last_tick = now
+                if changed:
+                    self.last_event = now
+                # ponytail: change-only evdev cannot distinguish a frozen device
+                # from steady deflection. Use report-level liveness for sustained holds.
+                if ((buttons['l1'] or buttons['r1']) and any(axes.values())
+                        and now - self.last_event > wire.MAX_GAMEPAD_AGE_NS):
+                    raise RuntimeError('No fresh gamepad events during motion; stop and restart.')
+                self._publish(now, axes, buttons, True)
+            except Exception as exc:
+                self.error = str(exc)
+                print(f'[{NAME}] input stopped: {exc}', flush=True)
+                try:
+                    self._disconnect()
+                except Exception as error:
+                    print(f'[{NAME}] disconnect notification failed: {error}', flush=True)
+
+    def stop(self):
+        with self.lock:
+            try:
+                self._disconnect()
+            finally:
+                publisher, self.publisher = self.publisher, None
+                if publisher is not None:
+                    publisher.close()
+                self.error = None
+
+    def dispatch(self, action, args):
+        with self.lock:
+            if action == 'stop':
+                self.stop()
+            elif action == 'start':
+                if self.error:
+                    raise RuntimeError('Stop before restarting the gamepad.')
+                if self.publisher is None:
+                    self.fd = _open(self.device)
+                    try:
+                        axes, buttons, _ = _sample(self.fd)
+                        if any(buttons.values()) or any(axes.values()):
+                            raise RuntimeError('Release buttons and center the controls before start.')
+                        epoch = self.epoch = self.last_event = self.last_tick = monotonic_ns()
+                        self.sequence = 0
+                        self.publisher = RosPublisher(self.ros, NAME, OUTPUT, 0.02, lambda: self._tick(epoch))
+                    except BaseException:
+                        self._disconnect()
+                        raise
+            elif action != 'info':
+                raise ValueError('Unsupported gamepad action.')
+            return {'state': 'error' if self.error else 'running' if self.fd is not None else 'idle',
+                    'error': self.error, 'device': self.device, 'sequence': self.sequence,
+                    'topic_out': OUTPUT}

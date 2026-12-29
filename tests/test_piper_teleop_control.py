@@ -249,7 +249,19 @@ def test_single_arm_accepts_either_deadman(input_env):
     assert feed(True, {'ly': 1})['input_state'] == 'active'
 
 
-def test_public_gamepad_validator_is_authoritative(input_env, monkeypatch):
+def test_guards_throttled_without_losing_events(monkeypatch, capsys):
+    card = pad.TeleopControl(None, {})
+    monkeypatch.setattr(pad.time, 'monotonic', lambda: 10.0)
+    for i in range(10):
+        card.record_event('guards', str(i))
+    assert capsys.readouterr().out.count('[teleop_control] guards') == 1
+    assert card.snapshot_info()['recent_events'][-1]['detail'] == '9'
+    monkeypatch.setattr(pad.time, 'monotonic', lambda: 11.0)
+    card.record_event('guards', 'next')
+    assert 'guards next' in capsys.readouterr().out
+
+
+def test_piper_gamepad_validator_is_authoritative(input_env, monkeypatch):
     _, feed, clock = input_env
     calls = []
 
@@ -2062,6 +2074,14 @@ def test_diagnose_accepts_both_enabled_and_disabled_teleop_rollback(monkeypatch)
                     with patch.object(diagnose, 'rpc', side_effect=transport), \
                          patch.object(diagnose, 'host_check', return_value={'returncode': 0, 'output': ''}):
                         report = diagnose.diagnose('http://fake/mcp')
+                        if enabled:
+                            assert report['teleop_states'] == {'single': 'disarmed'}
+                            with patch.object(plugins[-1], 'dispatch', return_value={
+                                    'mode': 'dual', 'arms': {'left': {'hardware_state': 'disarmed'},
+                                                            'right': {'hardware_state': 'stop_unconfirmed'}}}):
+                                unsafe = diagnose.diagnose('http://fake/mcp')
+                            assert not unsafe['passed']
+                            assert 'right: stop_unconfirmed' in unsafe['errors']['teleop_states']
                     assert report['passed'], report['errors']
                     assert ('teleop_control' in report['cards']) is enabled
                     assert report['teleop_control_registered'] is enabled
@@ -2447,6 +2467,20 @@ def test_runtime_halt_block_motion_and_read_state_cancel_active_teleop(monkeypat
         env.runtime.request_stop(pad.NAME)
         assert env.runtime.motion_enabled is False
         assert env.runtime.manual_motion_permission is False
+    finally:
+        env.cleanup()
+
+
+def test_stopping_auxiliary_cards_does_not_revoke_arm_grant(monkeypatch):
+    env = _make_hw_env(monkeypatch)
+    try:
+        for card in ('piper_gripper', 'piper_enable', 'piper_disable', 'piper_mode',
+                     'piper_permission', 'arm_control', 'piper_arm', 'piper_joint'):
+            env.runtime.motion_enabled = env.runtime.manual_motion_permission = True
+            env.runtime.request_stop(card)
+            keep = card in ('piper_gripper', 'piper_enable', 'piper_disable', 'piper_mode')
+            assert env.runtime.motion_enabled is keep
+            assert env.runtime.manual_motion_permission is keep
     finally:
         env.cleanup()
 

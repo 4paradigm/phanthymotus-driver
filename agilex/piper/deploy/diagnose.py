@@ -77,7 +77,7 @@ def diagnose(endpoint, photos=0):
         expected = {"arm_control", "joints", "model", "piper_photo", "piper_camera_live",
                     "piper_camera_depth", "ext_camera"}
         missing = expected - set(cards)
-        unexpected = set(cards) - expected - {"teleop_control"}
+        unexpected = set(cards) - expected - {"teleop_control", "piper_gamepad"}
         if missing or unexpected:
             raise RuntimeError(f"Production tools mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}")
         report["teleop_control_registered"] = "teleop_control" in cards
@@ -102,6 +102,17 @@ def diagnose(endpoint, photos=0):
         return {"robot": robot.attrib.get("name"), "six_axis_joints": sorted(n for n in names if n in {f"joint{i}" for i in range(1, 7)})}
     # Reject a mismatched interface before asking it to perform any operation.
     if cards is not None:
+        if "teleop_control" in cards:
+            def teleop_states():
+                info = call(endpoint, "teleop_control", "info")
+                arms = info["arms"] if info.get("mode") == "dual" else {"single": info}
+                sides = ("left", "right") if info.get("mode") == "dual" else ("single",)
+                states = {side: arms[side]["hardware_state"] for side in sides}
+                for side, state in states.items():
+                    if state == "stop_unconfirmed":
+                        raise RuntimeError(f"{side}: stop_unconfirmed; inspect the arm before restarting")
+                return states
+            check("teleop_states", teleop_states)
         check("before", lambda: call(endpoint,"arm_control","info"))
         before = check("feedback", lambda: snapshot("before"))
         if before is not None:
