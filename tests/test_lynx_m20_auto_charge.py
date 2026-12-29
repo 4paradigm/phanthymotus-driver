@@ -172,6 +172,93 @@ class TestDirectDock:
         self.run("dock")
         assert self.request.call_args_list == [DOCK]
 
+    @pytest.mark.parametrize("state", [0, 3, 4])
+    @pytest.mark.parametrize("latched", [False, True])
+    def test_rearm_stand_waits_for_feedback(self, state, latched):
+        if latched:
+            self.card.latch_estop()
+            self.now += 1
+        self.basic["MotionState"] = state
+        result = self.run("rearm", confirm=True, stand=True)
+        assert result["phase"] == "standing_up" and result["busy"]
+        assert not result["soft_estop_latched"]
+        with pytest.raises(RuntimeError):
+            self.run("rearm", confirm=True, stand=True)
+        with pytest.raises(RuntimeError):
+            self.run("dock")
+        self.basic["MotionState"] = 17
+        self.nodes.native.request(100, 100)
+        assert self.card.tick()["busy"]
+        self.basic["MotionState"] = 1
+        assert self.update(0)["busy"]
+        self.basic["MotionState"] = 17
+        assert self.update(0)["phase"] == "idle"
+        assert self.request.call_args_list == [call(2, 22, {"MotionParam": 1})]
+        assert not self.run("rearm", confirm=True, stand=True)["stand_requested"]
+        self.run("dock")
+        assert self.request.call_args_list[-1] == DOCK
+
+    @pytest.mark.parametrize("key,value", [("MotionState", 2), ("MotionState", 1),
+        ("MotionState", False), ("Charge", 2), ("HES", 1), ("Sleep", 1),
+        ("Version", "STD"), ("ControlUsageMode", 2)])
+    def test_unsafe_rearm_stand_keeps_latch(self, key, value):
+        self.card.latch_estop()
+        self.now += 1
+        self.basic.update(MotionState=4)
+        self.basic[key] = value
+        with pytest.raises(RuntimeError):
+            self.run("rearm", confirm=True, stand=True)
+        assert self.card.estop.is_set()
+        self.request.assert_not_called()
+
+    def test_rearm_stand_ambiguous_ack(self):
+        self.basic["MotionState"] = 0
+        self.request.side_effect = TimeoutError("no reply")
+        with pytest.raises(RuntimeError):
+            self.run("rearm", confirm=True, stand=True)
+        assert self.card.busy
+        with pytest.raises(RuntimeError):
+            self.run("rearm", confirm=True, stand=True)
+        self.request.assert_called_once()
+
+    def test_estop_before_stand_write(self, monkeypatch):
+        self.basic["MotionState"] = 0
+        original = self.nodes.native.request
+
+        def interrupt(typ, cmd, *args, **kwargs):
+            if (typ, cmd) == (2, 22):
+                self.card.latch_estop()
+            return original(typ, cmd, *args, **kwargs)
+
+        monkeypatch.setattr(self.nodes.native, "request", interrupt)
+        with pytest.raises(RuntimeError):
+            self.run("rearm", confirm=True, stand=True)
+        assert self.card.estop.is_set()
+        self.request.assert_not_called()
+
+    @pytest.mark.parametrize("fault", ["timeout", "estop", "charge", "nav"])
+    def test_stand_interrupted(self, fault):
+        self.basic["MotionState"] = 0
+        self.run("rearm", confirm=True, stand=True)
+        if fault == "timeout":
+            self.now += 10
+        elif fault == "estop":
+            self.card.latch_estop()
+        elif fault == "nav":
+            self.nav = 1
+        result = self.update(1 if fault == "charge" else 0)
+        assert result["phase"] == "unknown" and result["busy"]
+        self.request.assert_called_once()
+
+    def test_stand_confirmation_schema(self):
+        schema = self.card.get_tool()["inputSchema"]
+        assert "stand" in schema["x-action-params"]["rearm"]["params"]
+        assert schema["properties"]["stand"]["default"] is False
+        for args in ({"stand": True}, {"stand": 1, "confirm": True}):
+            with pytest.raises(ValueError):
+                self.run("rearm", **args)
+        self.request.assert_not_called()
+
     def test_rearm_before_exit(self):
         self.basic["Charge"] = 2
         self.bundle.dispatch("motion", {"action": "soft_estop"})

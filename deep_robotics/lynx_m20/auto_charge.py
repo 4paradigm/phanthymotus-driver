@@ -90,11 +90,14 @@ class AutoCharge:
             "dock": (["confirm_at_dock"], "现场确认安全后传 confirm_at_dock=true，随后轮询 status"),
             "cancel": ([], "取消进桩或退出充电桩，包括遥控器发起的充电"),
             "reset": (["confirm"], "确认空闲后传 confirm=true 复位控制器"),
-            "rearm": (["confirm"], "现场解除急停后传 confirm=true 恢复操作权限，不发运动指令"),
+            "rearm": (["confirm"], "现场解除急停并确认周围安全后传 confirm=true，勾选 stand=true 同时请求起立"),
         }, {"confirm_at_dock": {"type": "boolean"}, "confirm": {"type": "boolean"}})
         for action in ("dock", "reset", "rearm"):
             entry = schema["x-action-params"][action]
             entry["required"] = list(entry["params"])
+        schema["properties"]["stand"] = {"type": "boolean", "default": False,
+                                         "description": "同时起立（会移动机器人，须现场确认已解除急停、姿态正常且周围净空）"}
+        schema["x-action-params"]["rearm"]["params"].append("stand")
         schema["x-is-dangerous"] = True
         schema["x-resource"] = "base"
         return tool("auto_charge", "actuator", "M20 Pro reflector-relative direct docking", schema,
@@ -172,24 +175,75 @@ class AutoCharge:
             blockers.append(f"MotionState={state}（需现场确认安全并恢复站立，等待反馈 17）")
         return blockers
 
-    def _rearm(self):
-        # A local acknowledgement only. Never discard an uncertain write.
+    def _rearm_feedback(self):
+        latched = self.estop.is_set()
+        nav = self._report(7, "NavStatus")["Status"]
+        basic = self._report(6, "BasicStatus")
+        hes = basic.get("HES")
+        if type(hes) is not int or hes != 0:
+            raise RuntimeError(f"E-stop: HES={hes}，未确认硬件急停解除，rearm 无法解除硬件急停")
+        stamp = min(self.raw[key][0] for key in ("1002/6", "1002/7"))
+        if latched and (self._stopped_at is None or stamp <= self._stopped_at):
+            raise RuntimeError("E-stop: 等待急停后的新底盘与导航反馈")
+        if (self.nodes.motion_active() or type(nav) is not int or nav != 0
+                or type(basic.get("Charge")) is not int or basic["Charge"] not in range(4)):
+            raise RuntimeError("verify E-stop release and fresh chassis feedback")
+        return latched, basic
+
+    def _stand_check(self, basic):
+        if self.done.is_set() or self.phase not in _IDLE or self.submitted_at is not None:
+            raise RuntimeError("底盘任务未结束，禁止起立")
+        if (self._pending((1003, 1), self.raw["1002/7"][0])
+                or any(self._pending(cmd, self.raw["1002/6"][0]) for cmd in ((2, 24), (2, 22)))):
+            raise RuntimeError("请等待上一条底盘指令后的状态反馈")
+        state = basic.get("MotionState")
+        if (basic.get("Version") != "PRO" or basic["Charge"] != 0
+                or type(basic.get("Sleep")) is not int or basic["Sleep"] != 0
+                or type(basic.get("ControlUsageMode")) is not int
+                or basic["ControlUsageMode"] not in (0, 1)
+                or type(state) is not int or state not in (0, 3, 4, 17)):
+            raise RuntimeError(f"禁止起立：MotionState={state}，请核对急停、充电状态、睡眠和控制模式")
+        return state
+
+    def _request_stand(self, initial):
+        def begin():
+            # Recheck after acquiring the TCP lock. Never clear a newer stop.
+            with self._stop_lock:
+                latched, basic = self._rearm_feedback()
+                if latched or self._stand_check(basic) != initial:
+                    raise RuntimeError("起立前状态已改变，未发送指令")
+                self.phase, self.submitted_at, self.error = "standing_up", self.clock(), None
+        try:
+            reply = self.native.request(2, 22, {"MotionParam": 1}, before_send=begin)
+            body = reply.get("PatrolDevice", {})
+            codes = _ack_codes(body)
+            if (body.get("Type"), body.get("Command")) != (2, 22) or not codes:
+                raise RuntimeError("起立回执不明")
+            if any(codes):
+                self.phase, self.submitted_at = "failed", None
+                raise RuntimeError(f"起立被拒绝：{codes}")
+            if self.estop.is_set() or self.done.is_set():
+                raise RuntimeError("起立期间收到停止信号")
+        except Exception as exc:
+            if self.phase == "standing_up":
+                self.phase = "unknown"
+            self.error = str(exc)
+            raise RuntimeError(f"起立未确认，请现场检查：{exc}") from exc
+
+    def _rearm(self, stand):
+        if type(stand) is not bool:
+            raise ValueError("stand must be boolean")
         with self._stop_lock:
-            latched = self.estop.is_set()
-            nav = self._report(7, "NavStatus")["Status"]
-            basic = self._report(6, "BasicStatus")
-            hes = basic.get("HES")
-            if type(hes) is not int or hes != 0:
-                raise RuntimeError(f"E-stop: HES={hes}，未确认硬件急停解除，rearm 无法解除硬件急停")
-            stamp = min(self.raw[key][0] for key in ("1002/6", "1002/7"))
-            if latched and (self._stopped_at is None or stamp <= self._stopped_at):
-                raise RuntimeError("E-stop: 等待急停后的新底盘与导航反馈")
-            if (self.nodes.motion_active() or type(nav) is not int or nav != 0
-                    or type(basic.get("Charge")) is not int or basic["Charge"] not in range(4)):
-                raise RuntimeError("verify E-stop release and fresh chassis feedback")
+            latched, basic = self._rearm_feedback()
+            state = self._stand_check(basic) if stand else None
             if latched:
                 self.estop.clear()
                 self._stopped_at = None
+        if stand:
+            if state != 17:
+                self._request_stand(state)
+            return dict(self._state(self._activity()), rearmed=latched, stand_requested=state != 17,
+                        message="已站立，无需重复起立" if state == 17 else "起立请求已受理，等待新反馈 MotionState=17")
         result = self._state(self._activity())
         message = "已清除本驱动软急停标记" if latched else "本驱动没有软急停标记，无需重复 rearm"
         message += "。rearm 不执行起立或进桩。"
@@ -295,6 +349,19 @@ class AutoCharge:
             self.attempt, self.error = 0, None
         nav, basic, charge = self._feedback()
         if self._awaiting_feedback():
+            return self.phase
+        if self.phase == "standing_up":
+            state = basic.get("MotionState")
+            if (nav or charge or basic.get("Version") != "PRO"
+                    or type(basic.get("Sleep")) is not int or basic["Sleep"] != 0
+                    or type(basic.get("ControlUsageMode")) is not int
+                    or basic["ControlUsageMode"] not in (0, 1)
+                    or type(state) is not int or state not in (0, 1, 3, 4, 17)):
+                raise RuntimeError("起立期间底盘状态异常，请现场检查")
+            if state == 17:
+                return "idle"
+            if self.clock() - self.submitted_at >= 10:
+                raise RuntimeError("10 秒内未确认起立，请现场检查，禁止自动重试")
             return self.phase
         if self.phase == "reset_request":
             return "idle" if nav == charge == 0 else self.phase
@@ -457,7 +524,7 @@ class AutoCharge:
         if action in ("reset", "rearm") and args.get("confirm") is not True:
             raise ValueError("confirm=true required")
         if action == "rearm":
-            return self._rearm()
+            return self._rearm(args.get("stand", False))
         if self.phase in _EXIT or self.phase == "reset_request":
             raise RuntimeError("正在退桩或复位，未重复发送指令")
         if action == "dock":
