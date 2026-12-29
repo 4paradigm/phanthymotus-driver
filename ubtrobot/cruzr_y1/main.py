@@ -17,7 +17,8 @@ from canvas_lifecycle import CanvasCard
 
 
 def canvas_plugins(config, namespace, ros2):
-    return [CanvasCard(card) for card in build_plugins(config, namespace, ros2)]
+    return [card if getattr(card, 'owns_canvas_lifecycle', False) is True else CanvasCard(card)
+            for card in build_plugins(config, namespace, ros2)]
 
 
 def main() -> None:

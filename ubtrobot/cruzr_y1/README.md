@@ -23,15 +23,74 @@
 - `move(vx,vy,vyaw,duration)`：本体 X/Y 速度 m/s，逆时针角速度 **deg/s**；未填写速度为0。duration 为0.1–10秒，或-1持续至stop_move。无避障。
 - `move_relative(x,y,yaw,speed)`：相对机身位移，米；yaw为度，范围[-180,180]，合位移≤5m。speed为low/medium/high，对应限速30%/60%/100%。按有效odom闭环，到位阈值2cm/1°、稳定0.5秒，停车反馈后ACP完成；停滞8秒或总计120秒报错并请求停车。
 - `stop_move()`取消本卡运动，不制动其他卡片导航。生命周期stop也走本卡取消。info读取状态与限速。
+- **接管正在实控的 Navi 伺服**　操作员先检查场地和急停，核对本次动作目标和单位。画布动作面板不提供接管开关。经授权后，通过 Core 的 `POST /api/mcp/{mcp_id}/call` 调用 `base_drive`，在同一请求的 `arguments` 中指定 `action=move` 或 `action=move_relative`，并显式传布尔值 `confirm_motion=true` 和 `takeover_servo=true`。后者不写入配置、不从上次操作继承、不加入模型动作参数。缺确认或参数不合法时不会接管。未占用时沿用原来的运动确认要求。
+- 交接先暂停伺服并退订，核对会话、写入序号和停车依据。若 reader 确认本次会话从未向原厂发送 Drive，包括首帧在发出前撤销，即使写序已前进也标记 `no_write`，不制动其他控制方。若 Drive 已发出或结果不明，须取得原厂 Stop 回执、停车后新的三轴静止采样和静止状态，才能标记 `confirmed_stop`。在 `base_servo.info` 中查看 `stop_basis`，单独的 `not_driver_owned` 不能证明已停车。
+- 两种情况都要复查原厂空闲、底盘模式、急停、电量和本次交接开始后新收到的三轴零速反馈，核实新会话后再转移控制权。相对移动在交接后读取起始位姿。确认 `moving` 回执和同一 `action_id` 的完成通知，检查伺服仍为 `paused`。结束后不会自动恢复，实控恢复须重新确认。
+- 交接中用 `stop_move` 取消待执行动作。返回 `terminal_confirmed=false` 时需核实状态。只有原 reader 会话仍在时，才可在现场确认后由操作员显式调用 `base_servo.stop` 核实或重试，已经交权的移动卡用 `base_drive.stop_move`。已有有效停车回执时，移动卡复核同一会话、停车序号、当前状态和有效的三轴静止反馈，成功后返回原回执的 `servo_id`、`write_seq` 和 `stop_basis`。这次复核不重复发出制动指令。
+- **出现 `base_servo_reader_session_lost` 时立即按现场安全流程停车，核实底盘停稳和实际控制方。** 原 reader 已失去会话记录，即使新 reader 返回健康、零速，也不能证明原动作已停止。旧会话保留占用，重复点击停车无法恢复。禁止续动或用重启代替停车。请保留 `servo_id`、`reader_started_ns` 和动作编号，待现场确认安全、明确授权后由维护人员恢复驱动，重新核对反馈、控制权和本次动作授权。没有自动解锁、无条件制动或自动续动。
+- 普通移动沿用原有停车等待，原厂状态尚未确认静止时每 50 毫秒复查，等待窗口为 5 秒。接管会话的 Stop 回执本身须有新鲜三轴静止反馈，此后的复核一旦出现重新运动、缺轴或回执不匹配，立即报错并保留控制权，不能依靠后续一次零速自动放行。交接失败后若报 `base_servo_paused_with_owner`，须先核对现场并按提示调用 `base_servo.stop`。
 - 默认平移**合速度≤0.8m/s**、旋转≤1rad/s（约57.2958°/s）。硬件RPC、配置项 `max_angular_speed_rad_s`、base_servo及odom仍为SI弧度制，MCP角速度只转换一次。
 
 [官方产品页](https://ihdev.ubtrobot.com/zh-cn/products/cruzr-y1/)标注额定速度1.5m/s。现场GetDeviceInfo和硬件配置报告X/Y=5m/s、角速度1rad/s，但配置同时注明出厂默认值待整机确认；不把5m/s作为已验证机械安全速度。0.8m/s低于产品额定值，但本轮没有实机运动验收。
 
-### base_servo
+### base_servo · 用 Navi 控制 Y1 底盘速度
 
-接Navi `control/velocity`，`start(input_topic,dry_run,confirm_motion)`，默认 `/actucore/navi/cmd`、dry_run=true。声明 `motus.control/1`，twist六轴[vx,vy,vz,wx,wy,wz]，仅执行vx/vy/wz。使用共享ControlSink校验序列、轴数、限幅、步长、观测年龄≤500ms、TTL≤500ms、未来容差50ms；300ms指令看门狗与100ms硬件看门狗。按expected_hz取最新命令，不重放暂停队列，不延长原指令TTL。pause停车、resume只收新指令；停车未确认保留资源。实控start/resume必须本次提供confirm_motion=true；原厂导航/工作流空闲，且ObserveStatus确认底盘自主模式、静止、estop=false/fault=false后才创建或恢复订阅。检查超时、缺失或拒绝不激活实控，dry_run不要求确认、不发硬件RPC。此为一次启动的人工确认加原厂状态准入，不是虚构的Y1运动使能API，也不是原子硬件租约；其他控制端并发协作仍需实机验收。
+接线时同时检查话题和帧的 `source`。配套 Core 的 Navi 在速度发布处使用固定前缀生成 `mcp__actucore__navi`。头部命令的来源另有 `_head` 后缀。只改订阅话题不会改变来源限制。出现 `unexpected_navi_source` 时核对是否选错输出或中继改写了来源，禁止将头部输出重命名后接入底盘。发送方如需变更协议标识，应先配套更新两端再做离线验证。
 
-控制链使用独立1秒HTTP超时，不继承通用50秒worker超时。ControlSink看门狗回调仅清零本地指令、标记待停；Drive/Stop/ObserveStatus在控制锁外通过单一I/O通道顺序执行。stop/pause先标记暂停/终止，再至多等待I/O锁150ms；已阻塞则返回stop_outcome_unconfirmed并保留资源。获得通道后Stop和状态查询各受1秒传输超时限制，线程退出检查200ms；未确认停车/线程退出前不释放资源，需重试stop。info不等待生命周期锁；配置和resume不能绕过未完成停车。硬件Drive仍带100ms看门狗和绝对过期时间；HTTP超时并不能取消已经送到板端的RPC，不将超时解释为停车完成。
+遇到旧序号也先检查静态声明。单位、坐标系、轴数或数值超限按 `rejected` 记录。声明和速度有效但序号不递增时，按 `dropped` 记录并提示核对发送方是否重启。两者都不能更新待发速度或延长旧指令的时效。
+
+填入估算的车身尺寸时，必须标明 `footprint.source=estimate`，只用于 `dry_run=true` 的空跑。Navi 会采用所填数据并提示估值，低估尺寸会缩小避障范围。伺服卡拒绝将估值用于实控，包括空跑后改配置和再次启动。来源缺失或无效、几何数据不合法，或挂载配置同时指定估值和实控时，只关闭伺服卡并记录原因。修正配置并重启驱动后再检查画布注册。没有可靠尺寸且不做估算时保持随包的 `footprint: null`。
+
+未测得原厂里程计静止噪声。首次制动若未能确认三轴为零，保留底盘占用与失败回执，不自动再次下发制动。操作员需先核查现场和反馈，再显式请求 `stop`，不得直接恢复运动。
+
+保留既有画布卡名 `base_servo`，用途对应 `loco_servo`。这张卡只消费速度流，规划和避障由 Navi 处理。随包和缺少开关的旧挂载默认可搜索、空跑。旧挂载缺开关时只能空跑，实控必须显式启用 `plugins.base_servo.enabled`。开关只接受布尔值，类型错误时记录告警并禁用。明确配置 `plugins.base_servo.enabled: false` 后不注册。空跑不申请底盘、不查原厂服务、不发运动或停车请求。
+
+**部署前核对实控条件**　随包 `plugins.base_servo.enabled: true` 已注册本卡，`dry_run: true` 默认空跑。**填写 `external_ros.odom_clock_error_bound_ms` 会解除一项阻止实动的保护。** 没有当前设备跨板时钟的核定依据时保持 `null`，不能用示例值、收包时间或假定的零误差代替测量。核定后也须取得本次实动授权，核对当次确认、控制权和原厂状态。注册卡片、填写配置、云构建或测试通过都不代表获得实动授权。
+
+画布动作面板没有 `confirm_motion` 参数，无法直接启动或恢复实控。关闭空跑后仍需按第 4 步通过操作员入口逐次确认。
+
+1. 将目标检测和深度接入 Navi，推荐同时把 `loco_state` 的 `state/odom` 输出接至 Navi。将 Navi 的 **cmd（端口 0，control/velocity）** 单独接到 Y1 底盘伺服。请勿接头部控制或显示端口。画布传入 `input_topic` 或单元素 `input_topics`，两者并存须一致。未指定时沿用 `/actucore/navi/cmd`。
+2. 先在卡片设置中保持 `dry_run=true`，启动后查看 `info`。核对话题、空跑标志、`last.seq`、`last.source`、`last.verdict` 和限步后的 `output`。空跑时 `accepted_drive_calls` 不增长。按顺序检查非零、分轴归零、全零、断流、暂停和恢复。启动和恢复均拒绝同毫秒及更早的帧。暂停退订，恢复后仍要求序号递增。若 Navi 在暂停期间重启，`last.reason=non_increasing_seq` 时按 `last.hint` 先 `stop` 再重新 `start`。切换空跑须先停止，相同设置可重放。
+3. 在随包 `config.yaml` 或部署挂载的 `plugins.base_servo` 修改频率和车身数据，驱动重启后重新启动 Navi 协商。平移、转向限速复用 `plugins.base_drive`，随包分别为合速度 0.8 m/s、角速度 1 rad/s。未查到可核实的 Y1 整车尺寸，`footprint` 默认留空。Navi 会提示使用通用估值，不能据此认定有足够净距。核定导航姿态、双臂和载荷最外缘后，可填 `half_width`、`half_length`、`turn_radius_m`（半宽、半长、旋转包络半径，米）及 `source`（`measured` 实测或 `vendor-spec` 厂商规格）。未标定的死区不声明。
+4. 操作员经授权并核对场地和急停准备后，才可通过受控的 Core 工具调用入口 `POST /api/mcp/{mcp_id}/call` 调用 `base_servo`。`mcp_id` 为现场注册的驱动 ID。Core 先下发 `action=config` 设置共享的 `dry_run`，再单独传 `action=start` 和 `input_topic`。实控时操作员须在当次请求的 `arguments` 中随 `start` 或 `resume` 明确提交布尔值 `confirm_motion=true`。禁止把确认保存到配置或由模型代填。该值表达当次授权意图，不能验证调用人身份。无受控入口时保持空跑。底盘控制权冲突、原厂导航忙、底盘未处于正常自主模式、急停或故障、系统急停状态未知、正在充电、电量字段无效或为空、静止反馈不足均拒绝实控。电量检查要求 1–100% 且未充电，未获得厂商低电阈值。卡片不改模式、不自动解除保护，不执行重定位。
+5. 实控时由镜像内 reader 自动读取原厂 `/odom`。每次 Drive 前重新读取和复核底盘状态、系统急停、电池、`nav_msgs/Odometry` 车体坐标系和前后、横向、偏航三轴实测速度。跨板时钟未核定时，保持 `external_ros.odom_clock_error_bound_ms: null`，实控将返回 `base_servo_odom_clock_unverified`。仅当原厂时间戳和 Jetson 已同步到 Unix 时间且有持续有效的最大误差依据时，在部署配置填入这个上界（毫秒）并重启驱动。不可从收包时刻反推偏移。按本卡观测时限，采样年龄加误差、单调时钟接收年龄均必须严格小于 500 毫秒和现场 `max_age_s` 限制。扣除误差后可能位于未来、停车后采样无法判明先后、时间戳缺失、数据无效或速度超限均拒绝。静止确认严格要求三轴为零。同一 `odom` 时间戳的车体坐标系或任一速度轴前后矛盾会报 `base_servo_conflicting_odometry`。重复帧不会刷新时效或解除冲突，须接收到严格更新且有效的新采样。
+6. `pause` 或 `stop` 后若曾发速度，检查 Stop 受理、停车后新采样及原厂 `moving=false`。收到合法全零帧、暂停或停止时，先通知 reader 撤销正在检查的本会话写入序号。归零撤销成功后保持订阅，`last` 仍记录已接受的零帧，`last_drive.cancelled` 标明先前驱动请求被撤销。若非零 Drive 已发出，返回时立即尝试首次制动，无需等待下一次循环。若 Drive 已送达原厂或撤销通知未及时到达，仍须核对停车结果。若 Drive 仍在途，等候 150 毫秒超时会返回 `base_servo_io_busy` 并保留控制权。Drive 返回后会补发尚未发出的首次 Stop。已经尝试过的制动若失败，系统不自动重试。先核对现场。仅在原 reader 会话仍有效时显式调用 `stop` 确认或重试。会话丢失按上文现场停车流程处理，确认前不释放资源。查看 `last_measured` 的采样时间和测量值、`last_drive` 的请求序号和受理状态、`stop_confirmed` 及 `error`。重复启动或恢复失败后可查 `error`、`running` 与 `paused`。`applied` 统计软件通过帧，`accepted_drive_calls` 含重复刷新，看见受理不能认定实际运动或停稳。
+
+**输入统计**　按 `info.last.verdict` 区分丢弃和拒绝。指令有效期已过、观测过旧、序号回退或优先级仲裁未通过计入 `dropped`。来源、接线、格式、单位及限值错误计入 `rejected`，启动或恢复前的帧也按协议拒绝。`applied` 表示本地接受的输入，包括生效的归零指令。待处理帧可能被更新的指令覆盖，不能把接收总数当成已处理帧数。对已接受帧的写入失败或撤销不会再计输入拒绝，查看 `last_drive` 和 `error` 核实。
+
+**协议与验证边界**　使用共享 ControlSink 校验 `motus.control/1`、`twist`、`base_link` 六轴 `[vx,vy,vz,wx,wy,wz]`，只允许 vx、vy（m/s）和 wz（rad/s）。原始轴或合速度越界整帧拒绝。命令 TTL 超过 500 毫秒拒绝，实际有效期不超过 300 毫秒，观测年龄上限 500 毫秒，未来容差 50 毫秒。默认 10 Hz 限步，至多 20 Hz 刷新。有效零帧立即撤销待发速度。提前到达的分轴归零先整车停，下一个有效周期再从零限步。硬件看门狗至多 100 毫秒，按剩余有效期缩短。驱动与 reader 都串行化底盘写入，超时的旧请求不能越过同一会话后来的停车序号。
+
+**在实控准入期间暂停或停止**　当 `start` 或 `resume` 还在等待原厂准入时，画布 `pause`（含中断钩子）和 `stop` 立即取消本次激活，返回 `base_servo_admission_cancelling` 和 `terminal_confirmed=false`。原厂请求返回前保留底盘占用，迟到许可不会建立订阅或发出 Drive。整个驱动退出时会等待准入收尾，再关闭录像和相机。
+
+等原请求返回后，先核对现场状态和 `info.error`。迟到许可对应 `base_servo_activation_cancelled`，准入失败则保留实际原因。仅用 `pause` 取消 `resume` 时，原会话保持暂停，重新授权后可再次 `resume`。若取消的是首次 `start` 或期间调用过 `stop`，请用 `stop` 确认收尾，再次实控须经当次授权重新 `start`。成功停止或重新激活后，原错误清除。
+
+**原厂请求时限**　Navi 伺服及接管后的显式移动均在每次 Drive 前重新检查原厂工作流和导航是否空闲，不复用上帧结果。原厂忙、状态未知或查询超时，均不再发出该帧 Drive。无伺服会话的普通移动仍沿用原有的 300 毫秒空闲检查周期。
+
+控制线程按指令剩余有效期和 100 毫秒上限取较小值，传入单调时钟截止时间。reader 独立检查墙钟截止时间。相比原先命中空闲缓存的一帧，正常发送多出工作流服务发现、工作流状态、导航状态三次原厂请求。它们与当帧底盘状态、急停、电量读取及 Drive 共用剩余预算。每次请求前重算余量，低于 20 毫秒不再发起后续请求。不缓存急停、电量和底盘状态。硬件看门狗保留现场更短配置，并受实际发出时的指令余量约束。查询与发出命令之间仍可能发生原厂状态变化，已发送的请求仍按停车流程核实。
+
+**部署风险与排查**　100 毫秒是软件预算上限，包含传到 reader 时已经消耗的时间。即使初始有完整的 100 毫秒，前置检查若超过 80 毫秒也不足以发起 Drive。真实原厂延时尚未测量，不能确认可维持默认 10 Hz。任一帧出现 `drive_expired` 都会让伺服进入暂停并记录错误。按第 6 步核实停车、排除超时原因后，操作员须先 `stop`，再经当次授权重新 `start`。不得为了恢复刷新率放宽时限、跳过检查或重复下发移动。
+
+1. 先查看 `base_servo.info` 的 `error`、`paused`、`stop_confirmed` 和 `last_drive`。按 `seq` 对照输入帧，`write_seq` 区分同帧的写入尝试。若 `last_drive.timing.stage=driver`，说明驱动侧余量已不足，该次没有请求 reader。接管后的 `move` 或 `move_relative` 查看同一 `action_id` 终态的 `drive_timing`。只返回本次最近一次调用的诊断，不保留历史帧。
+2. reader 用毫秒报告开始检查时的 `initial_ms`、检查至返回或失败的 `elapsed_ms`、此刻剩余的 `remaining_ms` 以及各阶段 `stages_ms`。阶段顺序为 `entry`（初始余量）、`workflow`（服务发现和原厂工作流）、`navigation`（原厂导航）、`chassis`（底盘状态）、`estop`（急停）、`battery`（电量）、`odometry`（里程计）、`drive`（发送前检查与调用）。耗时含本地处理。reader 开始前的排队和传输会减少 `initial_ms`，不计入 `elapsed_ms`。
+3. `stage` 指最后进入的阶段。若报 `drive_expired` 或 `base_drive_expired`，该阶段发起请求前的余量已不足，再结合 `stages_ms` 找出此前耗时的步骤。例如 `stage=navigation` 且 `workflow` 耗时长，表示检查导航前预算已不足。不能用阶段名或返回时的剩余时间推断原厂是否收到 Drive。回执异常时 `accepted` 可能为 `null`，若 reader 未响应，耗时也可能未知。按第 6 步核实停车和控制权，勿把未知当成未发出或已停稳。
+
+**时限依据**　以下为软件约束与保守估计，尚未测量原厂延迟、制动时间或安全距离。
+
+| 参数与边界 | 采用依据 |
+|---|---|
+| 控制看门狗和命令有效期上限 300 毫秒 | 沿用原 Y1 伺服看门狗，与默认 10 Hz 的三个指令周期相同。即使发送方声明更长，实际租期也不越过该上限。 |
+| 输入 TTL 上限和观测年龄上限各 500 毫秒，未来容差 50 毫秒 | 延续原 Y1 的协议校验，分别相当于默认频率下五个周期和 20 Hz 刷新时的一个周期。启动和恢复采用毫秒时间戳，舍弃边界同毫秒及更早的帧，避免旧命令重放。 |
+| 原厂里程计年龄及停车后新采样等待各至多 500 毫秒 | 复用观测年龄上限，不以更宽的窗口确认停车。若 `external_ros.max_age_s` 更短则从严。静止容差无实测依据，三轴严格为零。 |
+| 原厂看门狗上限和单帧请求预算各 100 毫秒 | 随包 `plugins.base_drive.watchdog_ms` 为 100，对应默认一个指令周期。硬件看门狗保留更短值。20 毫秒是驱动接受的看门狗下限，剩余租期更短时不再发起 Drive。 |
+| 等待底盘写锁 150 毫秒、撤销通道 50 毫秒 | 写锁与既有移动卡一致，按一帧预算加一个 20 Hz 刷新周期限制阻塞。撤销请求单独限制在一个刷新周期，超时仍需停车核实。 |
+
+时钟误差上界由本次部署配置提供。reader 启动时覆盖进程环境中的同名值，防止继承上一次部署的标定。时钟未核定或反馈过期时，核对错误中的原厂采样时间 `stamp_ns` 和 reader 当前 Unix 时间 `reader_unix_ns`。两值单位均为纳秒，只用于识别时间基准异常，不能把两者之差用作时钟标定。未测得静止噪声，三轴严格为零是保守拒绝条件，不能据此认定实车能满足。
+
+停车和接管等待新里程计样本时，reader 允许另一条有效停车请求进入，拒绝新的速度写入和会话准入（`base_servo_feedback_pending`）。原厂已受理制动时，显式重试沿用这次制动的时间界限，重新检查当前状态与最新反馈，不重复发 Stop。先前的等待若被替代，不能再确认停车或完成接管（`base_servo_feedback_superseded`）。父进程的 150 毫秒写锁预算、reader 的反馈等待上限和实际制动时间分别计算。
+
+reader 进程退出后由驱动监督重启。它与父进程位于同一容器，使用同一单调时钟。实控会话号 `servo_id` 是准入请求发出时的单调时钟纳秒数。新 reader 拒绝不晚于本实例启动时刻 `reader_started_ns` 的会话，包括交接中的前一会话和重放的准入请求。这两个时间只用于本机进程间排序，不用于跨板里程计标定。reader 重新可用不等于旧动作已停车。
+
+在仓库根目录单独运行 `python3 -m pytest ubtrobot/cruzr_y1/tests`。新增用例使用合成数据和模拟原厂调用，未验证真机时钟、实际车身、速度反馈噪声、原厂调用时延、制动距离或双臂安全状态。硬件反馈变化及观察延迟可能导致保守拒绝。HTTP 超时不能撤销已到达原厂的请求。
 
 ### arm_gesture
 

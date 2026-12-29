@@ -4,7 +4,7 @@ import time
 from uuid import uuid4
 from common.vendor_runtime import tool, action_schema
 from joint_contract import lift_limits, lift_identity
-from device import _finite_number, _acp_notify, _require_confirmation, _motion_schema
+from device import finite_number, _acp_notify, _require_confirmation, _motion_schema
 
 
 class LiftPlugin:
@@ -14,8 +14,8 @@ class LiftPlugin:
         self.limit_error = None
         try:
             low, high = lift_limits(urdf)
-            configured_low = _finite_number(config.get('direct_min_position_m', low), 'direct_min_position_m')
-            configured_high = _finite_number(config.get('direct_max_position_m', high), 'direct_max_position_m')
+            configured_low = finite_number(config.get('direct_min_position_m', low), 'direct_min_position_m')
+            configured_high = finite_number(config.get('direct_max_position_m', high), 'direct_max_position_m')
             low, high = max(low, configured_low), min(high, configured_high)
             if low >= high:
                 raise ValueError('lift_config_model_limits_disjoint')
@@ -95,7 +95,7 @@ class LiftPlugin:
                 if action != 'set_position':
                     raise ValueError('unknown_action')
                 _require_confirmation(args)
-                target = _finite_number(args.get('position_m'), 'position_m')
+                target = finite_number(args.get('position_m'), 'position_m')
                 if self.low is None or self.high is None or not self.low <= target <= self.high:
                     raise ValueError('target_outside_verified_joint_limits')
                 if self.active:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 from array import array
 import math
 import os
@@ -11,7 +12,15 @@ import threading
 import time
 from pathlib import Path
 from xml.sax.saxutils import escape
-from telemetry import header_stamp_ns, source_timing
+from telemetry import header_stamp_ns, odom_motion, source_timing
+
+
+def odom_clock_bound(environ):
+    try:
+        return json.loads(environ.get('CRUZR_Y1_ODOM_CLOCK_ERROR_BOUND_MS', 'null'))
+    except (ValueError, RecursionError):
+        # Invalid deployment data disables servo admission, not the reader.
+        return None
 
 
 def network_settings(environ=None, address_lookup=None):
@@ -76,6 +85,8 @@ class SnapshotBackend:
         if not math.isfinite(self.max_age_s) or self.max_age_s <= 0:
             raise ValueError('max_age_s_must_be_positive')
         self.clock, self.lock, self.samples, self.sequence = clock, threading.Lock(), {}, 0
+        self.odom_ready = threading.Condition(self.lock)
+        self.odom_conflict = None
         self.source_stamps = {}
 
     def receive(self, source, message):
@@ -91,12 +102,46 @@ class SnapshotBackend:
         stamp = header_stamp_ns(data.get('header'))
         with self.lock:
             if source != 'map' and stamp is not None and stamp <= self.source_stamps.get(source, -1):
+                if (source == 'odom' and stamp == self.source_stamps[source]
+                        and self.odom_conflict is None):
+                    old = odom_motion(self.samples[source][2])
+                    new = odom_motion(data)
+                    # Python considers False == 0. An invalid type must not
+                    # silently corroborate an earlier stationary sample.
+                    if any(type(v) is not type(old[k]) or v != old[k] for k,v in new.items()):
+                        self.odom_conflict = (stamp,old,new)
+                        self.odom_ready.notify_all()
                 return  # Repeated/regressed captures never renew sample freshness.
             if stamp is not None:
                 self.source_stamps[source] = stamp
+                if source == 'odom':
+                    # Only a strictly newer capture can supersede a conflict.
+                    # The reader still checks every axis, frame and both ages.
+                    self.odom_conflict = None
             data['timing'] = source_timing(data)
             self.sequence += 1
             self.samples[source] = (self.clock(), self.sequence, data)
+            if source == 'odom':
+                self.odom_ready.notify_all()
+
+    def servo_snapshot(self, after=None, *, wait=True):
+        """Read the same /odom cache as loco_state, never command echoes."""
+        with self.odom_ready:
+            if after is not None:
+                if not self.odom_ready.wait_for(
+                        lambda: self.odom_conflict is not None or (
+                            'odom' in self.samples and self.samples['odom'][0] > after),
+                        timeout=min(self.max_age_s, .5) if wait else 0):
+                    raise RuntimeError('base_servo_missing_post_stop_odometry')
+            if 'odom' not in self.samples:
+                raise RuntimeError('base_servo_missing_odometry vx=unknown vy=unknown wz=unknown age_ms=unknown')
+            received, _, data = self.samples['odom']
+            age_ms = (self.clock() - received) * 1000
+            if self.odom_conflict is not None:
+                stamp,old,new = self.odom_conflict
+                raise RuntimeError(f'base_servo_conflicting_odometry stamp_ns={stamp} '
+                                   f'first={old} conflicting={new} receive_age_ms={age_ms:.2f}')
+            return data, age_ms, min(500, self.max_age_s * 1000)
 
     def health(self):
         with self.lock:
@@ -169,7 +214,7 @@ def main():
         from http.server import ThreadingHTTPServer
         snapshots = SnapshotBackend(float(os.environ.get('CRUZR_Y1_SOURCE_MAX_AGE_S', '1.0')))
         from native_backend import NativeBackend
-        backend = NativeBackend(snapshots)
+        backend = NativeBackend(snapshots, odom_clock_error_bound_ms=odom_clock_bound(os.environ))
         port = int(os.environ.get('CRUZR_Y1_WORKER_PORT', '18748'))
         rclpy.init()
         node = rclpy.create_node('cruzr_y1_external_reader')

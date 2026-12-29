@@ -8,6 +8,10 @@ from __future__ import annotations
 import time
 
 
+class ReaderSessionLost(RuntimeError):
+    """The originating reader cannot attest to this chassis session anymore."""
+
+
 def header_stamp_ns(header):
     stamp = (header or {}).get('stamp') or {}
     sec, nano = stamp.get('sec'), stamp.get('nanosec')
@@ -15,6 +19,16 @@ def header_stamp_ns(header):
             and sec * 1_000_000_000 + nano > 0):
         return sec * 1_000_000_000 + nano
     return None
+
+
+def odom_motion(sample):
+    """Extract exactly the body frame and three axes used for Y1 servo checks."""
+    def field(obj, name):
+        return obj.get(name) if isinstance(obj, dict) else None
+    twist = field(sample.get('twist'), 'twist')
+    linear = field(twist, 'linear')
+    return {'frame':sample.get('child_frame_id'), 'vx':field(linear,'x'), 'vy':field(linear,'y'),
+            'wz':field(field(twist,'angular'),'z')}
 
 
 def source_timing(value, receipt_ns=None):

@@ -1,6 +1,7 @@
 """Supervise the robot-domain reader without changing the parent's DDS environment."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -16,6 +17,9 @@ class ReaderProcess:
         from joint_contract import model_path
         self.env['CRUZR_Y1_URDF_PATH'] = model_path(config.get('plugins',{}).get('model',{}))
         settings = config.get('external_ros', {})
+        # Do not inherit an old clock declaration when switching deployments.
+        self.env['CRUZR_Y1_ODOM_CLOCK_ERROR_BOUND_MS'] = json.dumps(
+            settings.get('odom_clock_error_bound_ms'))
         for key, variable, default in (
                 ('interface', 'CRUZR_Y1_ROBOT_INTERFACE', 'eno1'),
                 ('robot_ip', 'CRUZR_Y1_ROBOT_IP', '192.168.1.4'),

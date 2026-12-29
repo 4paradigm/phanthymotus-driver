@@ -95,8 +95,12 @@ class ExternalReaderTests(unittest.TestCase):
             'sensor_msgs.msg': SimpleNamespace(Imu=object(), LaserScan=object()),
         }
         ros.spin.side_effect = modules['rclpy.executors'].ExternalShutdownException()
-        with patch.dict(sys.modules, modules), patch.dict(os.environ, {'ROS_DOMAIN_ID': '42'}), \
-             patch('native_backend.NativeBackend', side_effect=lambda s:s), patch('external_ros.network_settings', return_value=('192.168.1.254', '192.168.1.4', 23)), \
+        def backend(snapshots, *, odom_clock_error_bound_ms):
+            self.assertEqual(2.5,odom_clock_error_bound_ms)
+            return snapshots
+        env = {'ROS_DOMAIN_ID': '42', 'CRUZR_Y1_ODOM_CLOCK_ERROR_BOUND_MS': '2.5'}
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, env), \
+             patch('native_backend.NativeBackend', side_effect=backend), patch('external_ros.network_settings', return_value=('192.168.1.254', '192.168.1.4', 23)), \
              patch('http.server.ThreadingHTTPServer', return_value=http) as server:
             main()
         self.assertEqual(['/odom', '/imu', '/scan', '/slam/pose', '/map'],

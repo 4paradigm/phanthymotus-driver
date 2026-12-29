@@ -10,8 +10,6 @@ description: 优必选 Cruzr Y1，支持底盘、双臂、RGB-D 相机、头部�
 build_context_extras:
   - ../../common
 cards:
-  - { name: base_drive, type: actuator }
-  - { name: base_servo, type: actuator }
   - { name: arm_gesture, type: actuator }
   - { name: camera, type: sensor }
   - { name: vision_capture, type: actuator }
@@ -30,3 +28,5 @@ cards:
   - { name: model, type: resource }
   - { name: speaker, type: actuator }
   - { name: ext_mic, type: sensor }
+  - { name: base_drive, type: actuator }
+  - { name: base_servo, type: actuator }

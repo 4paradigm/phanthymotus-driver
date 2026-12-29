@@ -1,4 +1,5 @@
 """Cross-driver card contracts and documented ROSA behavior adapters."""
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -9,10 +10,11 @@ import xml.etree.ElementTree as ET
 from uuid import uuid4
 
 from common.odom import build_interface, build_sample
-from telemetry import source_timing, display_fields
+from base_servo import matches_servo_status, matches_servo_stop
+from telemetry import ReaderSessionLost, source_timing, display_fields
 from joint_contract import model_path, lift_identity
 from common.vendor_runtime import action_schema, tool
-from device import (_JsonSensorPlugin, WorkerClient, WorkerError, _finite_number,
+from device import (_JsonSensorPlugin, WorkerClient, WorkerError, finite_number,
                     _require_confirmation, _motion_schema, _acp_notify)
 
 
@@ -184,11 +186,22 @@ class MotionGate:
             if self.owner == owner:
                 self.owner = None
 
+    def transfer(self, current, successor):
+        with self.lock:
+            if not current or self.owner != current:
+                raise ValueError('base_ownership_changed')
+            self.owner = successor
+
 
 class BaseDrivePlugin:
-    def __init__(self, config, worker, gate, notify=None):
-        self._worker = (WorkerClient(worker.base_url, timeout_s=1., transport=worker._transport if worker._transport != worker._http_transport else None)
-                        if isinstance(worker, WorkerClient) else worker)
+    def __init__(self, config, worker, gate, notify=None, *, servo=None):
+        self._worker = worker.clone(timeout_s=1.) if isinstance(worker, WorkerClient) else worker
+        self._servo = servo
+        self._reader_error = None
+        self._pending = self._session = self._inflight = None
+        self._write_seq = 0
+        self._stop_receipt = None
+        self._brake_failed = self._session_wrote = False
         self._io_lock = threading.Lock()
         self._max_linear = float(config.get("max_linear_speed_mps", 0.8))
         self._max_angular = float(config.get("max_angular_speed_rad_s", 1.0))
@@ -226,14 +239,41 @@ class BaseDrivePlugin:
             'move_relative':(['x','y','yaw','speed'], '按里程计反馈完成相对机身位移/角度，米/度；无避障。'),
             'stop_move':([], '取消本卡运动并等待停车反馈，不制动其他卡片导航。')}, props)
         _motion_schema(schema, ('move', 'move_relative'))
-        schema.update({'x-resource':'base','x-is-dangerous':True,
+        # Like live servo confirmation, takeover is a direct operator argument.
+        # Never persist it or expose it as an automatically filled action field.
+        schema['properties']['takeover_servo'] = {
+            'type':'boolean','description':'接管正在实控的底盘伺服时，本次还须明确填 true。先暂停、核验停车，完成后不自动恢复。'}
+        schema.update({'x-resource':['base'],'x-is-dangerous':True,
                        'x-completion':{'actions':['move','move_relative'],'timeout':180},
                        'x-hooks':{'on_interrupt_motion':{'action':'stop_move'},'on_interrupt_all':{'action':'stop_move'}}})
         return tool('base_drive','actuator','Y1全向底盘；角度制，速度/相对位移接口与Kuavo 5-W一致，无避障。',schema)
 
     def _release_motion(self, ident):
         with self._io_lock:
+            if self.gate.owner == ident:
+                self._session = None
+                self._stop_receipt = None
             self.gate.release(ident)
+
+    def _verify_servo_stop(self):
+        # An ordered brake already proved a stop. Any later disagreement
+        # or missing axis invalidates it and needs an explicit operator check.
+        status = self._worker.call('chassis.status',servo_id=self._session,write_seq=self._write_seq)
+        if not matches_servo_status(status,self._session,self._write_seq):
+            raise WorkerError('base_stop_unconfirmed')
+        return True
+
+    def _wait_stationary(self):
+        if self._session is not None:
+            self._verify_servo_stop()
+            return
+        # A legacy Stop receipt only acknowledges the request. Wait for the
+        # original five-second settling window without issuing another Stop.
+        deadline = time.monotonic()+5
+        while self._worker.call('chassis.status').get('moving') is not False:
+            if time.monotonic() >= deadline:
+                raise WorkerError('stop_not_confirmed')
+            time.sleep(.05)
 
     def _stop_hardware(self, owner):
         # Serialize with drive, but never block lifecycle cancellation on I/O.
@@ -247,8 +287,31 @@ class BaseDrivePlugin:
             with self.gate.lock:
                 if self.gate.owner != owner:
                     raise WorkerError('base_ownership_changed')
-            result = self._worker.call('chassis.stop', if_driver_owned=True)
-            return result, self._worker.call('chassis.status').get('moving') is False
+            if self._reader_error:
+                raise ReaderSessionLost(self._reader_error)
+            if self._session is None:
+                result = self._worker.call('chassis.stop', if_driver_owned=True)
+                return result, self._worker.call('chassis.status').get('moving') is False
+            if self._brake_failed:
+                raise WorkerError('base_stop_requires_explicit_retry')
+            if self._stop_receipt is not None:
+                # The receipt avoids duplicate brake writes only. It cannot
+                # establish that the base is stationary at this later instant.
+                return deepcopy(self._stop_receipt), self._verify_servo_stop()
+            self._write_seq += 1
+            try:
+                result = self._worker.call('chassis.stop',if_driver_owned=True,
+                                           servo_id=self._session,write_seq=self._write_seq)
+                if not matches_servo_stop(result,self._session,self._write_seq,wrote=self._session_wrote):
+                    raise WorkerError('base_stop_unconfirmed')
+            except Exception:
+                self._brake_failed = True
+                raise
+            self._stop_receipt = deepcopy(result)
+            return result,self._verify_servo_stop()
+        except ReaderSessionLost as exc:
+            self._reader_error = str(exc)
+            raise
         finally:
             self._io_lock.release()
 
@@ -257,11 +320,45 @@ class BaseDrivePlugin:
             with self._lock:
                 if cancelled.is_set() or self._active is None or self._active[0] != ident:
                     return
-            self._worker.call('chassis.drive', **velocity, watchdog_ms=self._watchdog_ms,
-                              expires_wall_ms=int(time.time()*1000)+self._watchdog_ms)
+                if self.gate.owner != ident:
+                    raise WorkerError('base_ownership_changed')
+                if self._session is None:
+                    params = dict(watchdog_ms=self._watchdog_ms,
+                                  expires_wall_ms=int(time.time()*1000)+self._watchdog_ms)
+                else:
+                    if self._stop_receipt is not None or self._brake_failed:
+                        raise WorkerError('base_drive_after_stop')
+                    self._write_seq += 1
+                    self._inflight = (self._session,self._write_seq)
+                    # Preflight has 100 ms, as in base_servo. The hardware
+                    # watchdog starts on delivery and can be as short as 20 ms.
+                    params = dict(servo_id=self._session,write_seq=self._write_seq,
+                                  watchdog_ms=min(100,self._watchdog_ms),
+                                  expires_wall_ms=time.time()*1000+100,
+                                  expires_mono_ms=time.monotonic()*1000+100)
+            try:
+                reply = self._worker.call('chassis.drive', **velocity, **params)
+                if self._session is not None:
+                    if reply.get('accepted') is True:
+                        self._session_wrote = True
+                    elif not cancelled.is_set():
+                        exc = WorkerError('base_drive_expired' if reply.get('expired') else 'base_drive_not_accepted')
+                        exc.drive_timing = reply.get('drive_timing')
+                        raise exc
+                    return reply.get('drive_timing')
+            except ReaderSessionLost as exc:
+                self._reader_error = str(exc)
+                raise
+            finally:
+                with self._lock:
+                    self._inflight = None
 
     def _stop_action(self, action):
         with self._lock:
+            if self._pending:
+                self._pending[1].set()
+                return {'state':'error','error':'base_move_admission_cancelling',
+                        'action_id':self._pending[0],'terminal_confirmed':False}
             with self.gate.lock:
                 owner = self.gate.owner
                 if not (owner and owner.startswith('cruzr_move_') and
@@ -269,6 +366,10 @@ class BaseDrivePlugin:
                     return {'state': 'idle'}
                 if self._active:
                     self._active[1].set()
+                inflight = self._inflight
+                self._brake_failed = False  # Explicit retry only.
+        if inflight:
+            self._servo.cancel_write(*inflight)
         try:
             result, stationary = self._stop_hardware(owner)
         except Exception as exc:
@@ -283,6 +384,9 @@ class BaseDrivePlugin:
                 'physical_state': 'stopped' if stationary else 'stopping'}
 
     def dispatch(self, action, args):
+        if self._reader_error:
+            return {'state':'error','error':self._reader_error,'action_id':self.gate.owner,
+                    'terminal_confirmed':False,'physical_state':'unknown'}
         if action in ('stop', 'stop_move'):
             return self._stop_action(action)
         if action == 'info':
@@ -296,76 +400,107 @@ class BaseDrivePlugin:
                                    'watchdog_ms': self._watchdog_ms}}
             except (ValueError, WorkerError) as exc:
                 return {'state': 'error', 'error': str(exc)}
+        if action == 'start':
+            return {'state':'ready'}
+        if action not in ('move','move_relative'):
+            return {'state':'error','error':'unknown_action:'+action}
+        try:
+            _require_confirmation(args)
+            if action == 'move':
+                duration = finite_number(args.get("duration"), "duration")
+                if duration != -1 and not .1 <= duration <= 10:
+                    raise ValueError("duration must be -1 or in [0.1,10] seconds")
+                velocity = {k: finite_number(args.get(k,0), k) for k in ("vx", "vy")}
+                yaw_deg_s = finite_number(args.get("vyaw",0), "vyaw")
+                if abs(yaw_deg_s) > math.degrees(self._max_angular):
+                    raise ValueError("vyaw exceeds configured driver cap (deg/s)")
+                velocity["wz"] = math.radians(yaw_deg_s)
+                if math.hypot(velocity["vx"],velocity["vy"]) > self._max_linear + 1e-9 or abs(velocity["wz"]) > self._max_angular + 1e-9:
+                    raise ValueError("velocity exceeds configured driver cap")
+                return self._begin_move(args,duration,velocity)
+            x,y,yaw = [finite_number(args.get(k),k) for k in ('x','y','yaw')]
+            if math.hypot(x,y)>5 or abs(yaw)>180:
+                raise ValueError('relative_target_exceeds_5m_or_180deg')
+            speed=args.get('speed','low')
+            if speed not in ('low','medium','high'):
+                raise ValueError('invalid_speed_preset')
+            return self._begin_move(args,(x,y,math.radians(yaw)),speed,relative=True)
+        except Exception as exc:
+            return {'state':'error','error':str(exc)}
+
+    def _begin_move(self, args, target, settings, *, relative=False):
+        ident,cancelled = 'cruzr_move_'+uuid4().hex,threading.Event()
         with self._lock:
-            try:
-                if action in ("move", "move_relative"):
-                    _require_confirmation(args)
-                if action == "move":
-                    duration = _finite_number(args.get("duration"), "duration")
-                    if duration != -1 and not .1 <= duration <= 10:
-                        raise ValueError("duration must be -1 or in [0.1,10] seconds")
-                    velocity = {k: _finite_number(args.get(k,0), k) for k in ("vx", "vy")}
-                    yaw_deg_s = _finite_number(args.get("vyaw",0), "vyaw")
-                    if abs(yaw_deg_s) > math.degrees(self._max_angular):
-                        raise ValueError("vyaw exceeds configured driver cap (deg/s)")
-                    velocity["wz"] = math.radians(yaw_deg_s)
-                    if math.hypot(velocity["vx"],velocity["vy"]) > self._max_linear + 1e-9 or abs(velocity["wz"]) > self._max_angular + 1e-9:
-                        raise ValueError("velocity exceeds configured driver cap")
-                    ident, cancelled = "cruzr_move_" + uuid4().hex, threading.Event()
-                    self.gate.claim(ident)
-                    self._active = (ident, cancelled)
-                    threading.Thread(target=self._move, args=(ident, cancelled, duration, velocity), daemon=True).start()
-                    return {"state": "moving", "action_id": ident}
-                if action == 'move_relative':
-                    with self.gate.lock:
-                        if self.gate.owner:
-                            raise ValueError('base_busy:'+self.gate.owner)
-                    x,y,yaw = [_finite_number(args.get(k),k) for k in ('x','y','yaw')]
-                    if math.hypot(x,y)>5 or abs(yaw)>180:
-                        raise ValueError('relative_target_exceeds_5m_or_180deg')
-                    speed=args.get('speed','low')
-                    if speed not in ('low','medium','high'):
-                        raise ValueError('invalid_speed_preset')
-                    self._relative_frame=None
-                    initial=self._odom_pose()
-                    px,py,pa=initial
-                    target=(px+math.cos(pa)*x-math.sin(pa)*y,py+math.sin(pa)*x+math.cos(pa)*y,pa+math.radians(yaw))
-                    ident,cancelled='cruzr_move_'+uuid4().hex,threading.Event()
-                    self.gate.claim(ident)
-                    self._active=(ident,cancelled)
-                    threading.Thread(target=self._relative,args=(ident,cancelled,target,speed),daemon=True).start()
-                    return {'state':'moving','action_id':ident}
-                if action == 'start':
-                    return {'state': 'ready'}
-                return {'state': 'error', 'error': 'unknown_action:' + action}
-            except (ValueError, WorkerError) as exc:
-                return {"state": "error", "error": str(exc)}
+            # A completed worker can still own an unconfirmed brake. Never
+            # replace its session or intercept the operator's stop retry.
+            if self._pending or self._active or self._session is not None:
+                raise ValueError('base_busy:move')
+            with self.gate.lock:
+                if self.gate.owner and self.gate.owner.startswith('cruzr_move_'):
+                    raise ValueError('base_busy:'+self.gate.owner)
+            self._pending = (ident,cancelled)
+        try:
+            # Never hold _lock across a brake, admission RPC or odometry read.
+            # stop_move must be able to invalidate this exact pending request.
+            if self._servo is not None:
+                session = self._servo.claim_for_move(ident,cancelled,args)
+            else:
+                if args.get('takeover_servo') is True:
+                    raise ValueError('no_active_servo_to_take_over')
+                self.gate.claim(ident)
+                session = None
+            if relative:
+                self._relative_frame=None
+                px,py,pa = self._odom_pose()
+                x,y,yaw = target
+                target = (px+math.cos(pa)*x-math.sin(pa)*y,py+math.sin(pa)*x+math.cos(pa)*y,pa+yaw)
+            with self._lock:
+                if cancelled.is_set() or self.gate.owner != ident:
+                    raise RuntimeError('base_move_cancelled_or_ownership_lost')
+                self._session,self._write_seq = session,0
+                self._stop_receipt = None
+                self._brake_failed = self._session_wrote = False
+                self._active = self._pending
+                self._pending = None
+                threading.Thread(target=self._relative if relative else self._move,
+                                 args=(ident,cancelled,target,settings),daemon=True).start()
+            return {'state':'moving','action_id':ident}
+        except Exception:
+            with self._lock:
+                if self._pending and self._pending[0] == ident:
+                    self._pending = None
+                if self._active and self._active[0] == ident:
+                    self._active = self._session = None
+                self.gate.release(ident)
+            raise
 
     def _move(self, ident, cancelled, duration, velocity):
         status, result = "completed", {}
+        timing = None
         try:
             deadline = float("inf") if duration == -1 else time.monotonic() + duration
             while not cancelled.is_set() and time.monotonic() < deadline:
-                self._drive(ident, cancelled, velocity)
+                timing = self._drive(ident, cancelled, velocity)
                 cancelled.wait(min(self._watchdog_ms / 3000.0, max(0, deadline-time.monotonic())))
             self._stop_hardware(ident)
-            stationary_deadline = time.monotonic() + 5
-            while self._worker.call("chassis.status").get("moving") is not False:
-                if time.monotonic() >= stationary_deadline:
-                    raise WorkerError("stop_not_confirmed")
-                time.sleep(0.05)
+            self._wait_stationary()
             status = "cancelled" if cancelled.is_set() else "completed"
             self._release_motion(ident)
         except Exception as exc:
             status, result = "error", {"error": str(exc), "physical_outcome": "unknown"}
+            timing = getattr(exc,'drive_timing',None)
             try:
                 self._stop_hardware(ident)
+            except ReaderSessionLost as lost:
+                result['stop_error'] = str(lost)
             except Exception:
                 pass
         finally:
             with self._lock:
                 if self._active and self._active[0] == ident:
                     self._active = None
+            if timing:
+                result['drive_timing'] = timing
             self.notify(ident, status, result, "base_drive")
 
     def start(self):
@@ -385,8 +520,8 @@ class BaseDrivePlugin:
         self._relative_frame=frame
         pose=(raw.get('pose') or {}).get('pose') or {}
         p,q=pose.get('position') or {},pose.get('orientation') or {}
-        x,y=[_finite_number(p.get(k),k) for k in ('x','y')]
-        qx,qy,qz,qw=[_finite_number(q.get(k),k) for k in ('x','y','z','w')]
+        x,y=[finite_number(p.get(k),k) for k in ('x','y')]
+        qx,qy,qz,qw=[finite_number(q.get(k),k) for k in ('x','y','z','w')]
         if abs(qx*qx+qy*qy+qz*qz+qw*qw-1)>.05:
             raise ValueError('invalid_odometry_orientation')
         return x,y,math.atan2(2*(qw*qz+qx*qy),1-2*(qy*qy+qz*qz))
@@ -395,6 +530,7 @@ class BaseDrivePlugin:
         fraction={'low':.3,'medium':.6,'high':1.}[speed]
         linear,angular=self._max_linear*fraction,self._max_angular*fraction
         status,result='error',{}
+        timing=None
         try:
             deadline=time.monotonic()+120
             stable_since=None
@@ -424,25 +560,25 @@ class BaseDrivePlugin:
                               'wz':max(-angular,min(angular,angle))}
                 if time.monotonic()>deadline:
                     raise TimeoutError('relative_move_timeout')
-                self._drive(ident, cancelled, velocity)
+                timing=self._drive(ident, cancelled, velocity)
                 cancelled.wait(self._watchdog_ms/3000.)
             self._stop_hardware(ident)
-            until=time.monotonic()+5
-            while self._worker.call('chassis.status').get('moving') is not False:
-                if time.monotonic()>until:
-                    raise RuntimeError('stop_not_confirmed')
-                time.sleep(.05)
+            self._wait_stationary()
             status='cancelled' if cancelled.is_set() else 'completed'
             result={'target':{'x_m':target[0],'y_m':target[1],'yaw_deg':math.degrees(target[2])}}
             self._release_motion(ident)
         except Exception as exc:
             result={'error':str(exc),'physical_outcome':'unknown'}
+            timing=getattr(exc,'drive_timing',None)
             try:self._stop_hardware(ident)
+            except ReaderSessionLost as lost:result['stop_error']=str(lost)
             except Exception:pass
         finally:
             with self._lock:
                 if self._active and self._active[0] == ident:
                     self._active=None
+            if timing:
+                result['drive_timing']=timing
             self.notify(ident,status,result,'base_drive')
 
 
@@ -470,8 +606,8 @@ class BuiltinSkillPlugin:
     def _instruction(self, args):
         if self.skill == "Localization":
             return {}
-        x, y, yaw = [_finite_number(args.get(k), k) for k in ("x", "y", "yaw")]
-        speed = _finite_number(args.get("speed", 0.1), "speed")
+        x, y, yaw = [finite_number(args.get(k), k) for k in ("x", "y", "yaw")]
+        speed = finite_number(args.get("speed", 0.1), "speed")
         if not 0 < speed <= float(self.config.get("max_speed_mps", 0.1)):
             raise ValueError("navigation speed exceeds driver cap")
         instruction = {"operation": "navigateTo", "destination": {"position": {"x": x, "y": y}, "rotation": yaw},

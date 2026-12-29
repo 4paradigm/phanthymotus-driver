@@ -10,6 +10,7 @@ from cards import MotionGate
 from common.control import parse_descriptor
 from native_backend import NativeBackend
 from device import WorkerClient
+from test_navi_servo import accepted_motion
 
 
 class ServoTests(unittest.TestCase):
@@ -42,7 +43,7 @@ class ServoTests(unittest.TestCase):
     def test_admission_precedes_subscription_and_dry_run_skips_it(self):
         for dry in (False,True):
             worker,node,gate=Mock(),Mock(),MotionGate();events=[]
-            worker.call.side_effect=lambda *a,**k: events.append('admit') or {'admitted':True}
+            worker.call.side_effect=lambda *a,**k: events.append('admit') or {'admitted':True,'servo_id':k['servo_id']}
             node.create_subscription.side_effect=lambda *a,**k: events.append('subscribe') or Mock()
             c=BaseServoPlugin({}, {}, 'test',Obj(ctx_core=object(),executor_core=Mock()),worker,gate)
             with self.ros(node),patch('base_servo.threading.Thread'):
@@ -67,7 +68,7 @@ class ServoTests(unittest.TestCase):
                 entered,release=threading.Event(),threading.Event()
                 def call(method,**kwargs):
                     if method=='chassis.stop':entered.set();release.wait(2)
-                    return {'moving':False}
+                    return accepted_motion(method,**kwargs)
                 w.call.side_effect=call
                 t=threading.Thread(target=c._tick);t.start()
                 try:
@@ -88,7 +89,7 @@ class ServoTests(unittest.TestCase):
         def call(method,**kwargs):
             calls.append(method)
             if method=='chassis.drive':entered.set();release.wait(2)
-            return {'moving':False}
+            return accepted_motion(method,**kwargs)
         w.call.side_effect=call
         t=threading.Thread(target=c._tick);t.start()
         try:
@@ -96,9 +97,82 @@ class ServoTests(unittest.TestCase):
             self.assertEqual('error',c.dispatch('stop',{})['state'])
             self.assertFalse(c.running);self.assertEqual('cruzr_servo',g.owner)
         finally:release.set();t.join(1)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(c.stop_confirmed)
+        self.assertEqual(['chassis.drive','chassis.stop','chassis.status'],calls)
         self.assertEqual('idle',c.dispatch('stop',{})['state'])
         c._tick()
         self.assertEqual(['chassis.drive','chassis.stop','chassis.status'],calls)
+
+    def test_halt_during_drive_issues_one_brake_without_second_request(self):
+        for action, fail in (('stop',False),('pause',False),('stop',True)):
+            with self.subTest(action=action, fail=fail):
+                c,w,g=self.card()
+                c.inbox=(self.command(),time.monotonic())
+                entered,release=threading.Event(),threading.Event()
+                calls=[]
+                def call(method,**args):
+                    calls.append((method,args.get('write_seq')))
+                    if method=='chassis.drive':
+                        entered.set()
+                        release.wait(3)
+                    if method=='chassis.stop' and fail:
+                        raise TimeoutError('brake_failed')
+                    return accepted_motion(method,**args)
+                w.call.side_effect=call
+                thread=c.thread=threading.Thread(target=c._run)
+                thread.start()
+                try:
+                    self.assertTrue(entered.wait(1))
+                    response=c.dispatch(action,{})
+                    self.assertIn('io_busy',response['error'])
+                    self.assertFalse(response['terminal_confirmed'])
+                    self.assertEqual('cruzr_servo',g.owner)
+                finally:
+                    release.set()
+                    thread.join(1)
+                self.assertFalse(thread.is_alive())
+                expected=[('chassis.drive',1),('chassis.stop',2)]
+                if not fail:
+                    expected.append(('chassis.status',2))
+                self.assertEqual(expected,calls)
+                self.assertEqual(not fail,c.stop_confirmed)
+                self.assertEqual(fail,c.hardware_active)
+                self.assertEqual('cruzr_servo',g.owner)
+                c._tick()
+                self.assertEqual(expected,calls)
+                if fail:
+                    self.assertIn('brake_failed',c.dispatch('info',{})['error'])
+                    self.assertEqual('error',c.dispatch('pause',{})['state'])
+                    self.assertEqual(expected,calls)
+                    fail=False
+                    expected.extend([('chassis.stop',3),('chassis.status',3)])
+                self.assertEqual('idle',c.dispatch('stop',{})['state'])
+                self.assertEqual(expected,calls)
+                self.assertIsNone(g.owner)
+
+    def test_waiting_halt_does_not_retry_failed_brake_after_drive(self):
+        c,w,g=self.card()
+        c.inbox=(self.command(),time.monotonic())
+        entered=threading.Event()
+        calls=[]
+        def call(method,**args):
+            calls.append(method)
+            if method=='chassis.drive':
+                entered.set()
+                c.event.wait(1)
+                return {'accepted':True}
+            raise TimeoutError('failed_first_brake')
+        w.call.side_effect=call
+        thread=c.thread=threading.Thread(target=c._run)
+        thread.start()
+        self.assertTrue(entered.wait(1))
+        self.assertEqual('error',c.dispatch('stop',{})['state'])
+        thread.join(1)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(['chassis.drive','chassis.stop'],calls)
+        self.assertEqual('cruzr_servo',g.owner)
+        self.assertFalse(c.stop_confirmed)
 
     def test_native_admission_fails_closed_without_chassis_health_or_mode(self):
         good={'mode':'CHASSIS_MODE_AUTONOMOUS','moving':False,'estop':False,'fault':False}
@@ -116,17 +190,18 @@ class ServoTests(unittest.TestCase):
         rpc.call.assert_not_called()
 
     def card(self,dry=False):
-        worker=Mock();worker.call.return_value={'moving':False}
+        worker=Mock();worker.call.side_effect=accepted_motion
         gate=MotionGate();card=BaseServoPlugin({'dry_run':dry},{},'test',None,worker,gate)
         card.inbox_lock=threading.Lock();card.inbox=None
         card.running=True;card.paused=False
-        if not dry:gate.claim('cruzr_servo');card.owner='cruzr_servo'
-        card._new_sink()
+        if not dry:gate.claim('cruzr_servo');card.owner='cruzr_servo';card.servo_id=1
+        with patch('time.time',return_value=time.time()-.002):
+            card._new_sink()
         return card,worker,gate
 
     def command(self,**updates):
         now=time.time()*1000
-        return {'schema':'motus.control/1','mode':'twist','dof':6,'source':'navi','priority':50,
+        return {'schema':'motus.control/1','mode':'twist','dof':6,'source':'mcp__actucore__navi','priority':50,
                 'seq':1,'values':[.05,0,0,0,0,.1],'stamp_ms':now,'obs_stamp_ms':now,'ttl_ms':200,**updates}
 
     def test_declares_navi_twist_body_si_limits(self):
@@ -146,13 +221,7 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(ZERO,c.output)
         self.assertTrue(c.stop_confirmed)
         old=self.command(seq=2)
-        # The barrier is `stamp < min_stamp_ms`, strict, against the
-        # time.time() taken inside _new_sink(). Two time.time() calls a couple
-        # of microseconds apart can return the same float, and then this
-        # command does not predate the resume and comes back clamped instead.
-        # Separate the two instants rather than relying on how long
-        # _new_sink() happens to take.
-        time.sleep(.002)
+        # A packet from before activation is rejected even in the same millisecond.
         c._new_sink();c.inbox=(old,time.monotonic());c._tick()
         self.assertEqual('rejected',c.last['verdict'])
         self.assertEqual(ZERO,c.output)
@@ -172,7 +241,7 @@ class ServoTests(unittest.TestCase):
         c,w,g=self.card();c.hardware_active=True;w.call.side_effect=RuntimeError('offline')
         self.assertEqual('error',c.dispatch('stop',{})['state'])
         self.assertEqual('cruzr_servo',g.owner)
-        w.call.side_effect=None
+        w.call.side_effect=accepted_motion
         self.assertEqual('idle',c.dispatch('stop',{})['state'])
         self.assertIsNone(g.owner)
 

@@ -134,7 +134,11 @@ def make_handler(backend, runner: AsyncRunner):
                 result = runner.call(backend.dispatch(method, params))
                 self._send(200, {"id": request_id, "result": _jsonable(result)})
             except Exception as exc:
-                self._send(200, {"id": locals().get("request_id"),
-                                 "error": {"code": type(exc).__name__, "message": str(exc)[:500]}})
+                error = {"code": type(exc).__name__, "message": str(exc)[:500]}
+                if isinstance(getattr(exc, 'drive_timing', None), dict):
+                    error['drive_timing'] = exc.drive_timing
+                    if isinstance(exc, TimeoutError):
+                        error['code'] = 'TimeoutError'
+                self._send(200, {"id": locals().get("request_id"), "error": error})
 
     return Handler

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import ssl
@@ -19,7 +20,7 @@ from urllib.request import Request, urlopen, build_opener, HTTPSHandler, HTTPRed
 
 from common.vendor_runtime import tool
 from factory_ros import RECORD_COLOR, RECORD_FPS
-from telemetry import source_timing, camera_timing, set_message_stamp, display_fields
+from telemetry import ReaderSessionLost, source_timing, camera_timing, set_message_stamp, display_fields
 
 
 class WorkerError(RuntimeError):
@@ -38,6 +39,10 @@ class WorkerClient:
         self._transport = transport or self._http_transport
         self._request_id = 0
         self._request_id_lock = threading.Lock()
+
+    def clone(self, *, timeout_s):
+        transport = None if self._transport == self._http_transport else self._transport
+        return WorkerClient(self.base_url, timeout_s, transport)
 
     def _http_transport(self, path: str, payload: dict | None):
         body = None if payload is None else json.dumps(payload).encode("utf-8")
@@ -85,7 +90,12 @@ class WorkerClient:
             raise WorkerError("worker_protocol_error: mismatched response id")
         if response.get("error"):
             error = response["error"]
-            raise WorkerError(f"{error.get('code', 'worker_error')}: {error.get('message', '')}")
+            if error.get('code') == ReaderSessionLost.__name__:
+                raise ReaderSessionLost(error['message'])
+            exc = WorkerError(f"{error.get('code', 'worker_error')}: {error.get('message', '')}")
+            if method == 'chassis.drive' and isinstance(error.get('drive_timing'), dict):
+                exc.drive_timing = error['drive_timing']
+            raise exc
         result = response.get("result")
         if not isinstance(result, dict):
             raise WorkerError("worker_protocol_error: result must be an object")
@@ -101,7 +111,7 @@ def _failure(exc: Exception) -> dict:
     return {"state": "error", "error": str(exc)}
 
 
-def _finite_number(value, name: str) -> float:
+def finite_number(value, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite number")
     value = float(value)
@@ -1017,7 +1027,7 @@ def build_plugins(config: dict, namespace: str, ros2):
     from cards import ModelPlugin, MotionGate, BaseDrivePlugin, LocoStatePlugin, FactoryMotionPlugin
     from lift import LiftPlugin
     from chest_panel import ChestPanelPlugin
-    from base_servo import BaseServoPlugin
+    from base_servo import BaseServoPlugin, FootprintError
     from controlled_spatial import ControlledSpatial
     from spatial_map import SpatialMapPlugin
     from camera import CameraCard, StereoCameraCard
@@ -1030,10 +1040,21 @@ def build_plugins(config: dict, namespace: str, ros2):
                           float(worker_cfg.get('timeout_s', 10)))
     gate, model = MotionGate(), ModelPlugin(plugins.get('model', {}))
     cards = []
-    if enabled('base_drive'):
-        cards.append(BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate))
-    if enabled('base_servo'):
-        cards.append(BaseServoPlugin(plugins.get('base_servo',{}),plugins.get('base_drive',{}),namespace,ros2,worker,gate))
+    stream = None
+    servo = plugins.get('base_servo', {})
+    if isinstance(servo, dict) and servo.get('enabled', True) is True:
+        # A legacy mount with no servo section should discover the card, but
+        # cannot inherit an opt-in to physical control from a missing switch.
+        if 'enabled' not in servo:
+            servo = dict(servo, dry_run=True)
+        try:
+            stream = BaseServoPlugin(servo,plugins.get('base_drive',{}),namespace,ros2,worker,gate,
+                                     live_enabled='enabled' in servo)
+        except FootprintError as error:
+            logging.getLogger(__name__).warning(
+                'plugins.base_servo.footprint 配置错误，伺服卡未注册。请核对尺寸与来源，estimate 仅可空跑。%s', error)
+    elif not isinstance(servo,dict) or servo.get('enabled') is not False:
+        logging.getLogger(__name__).warning('plugins.base_servo.enabled must be a boolean; card disabled')
     if enabled('arm_gesture'):
         cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
     if enabled('camera') or enabled('vision_capture'):
@@ -1066,4 +1087,10 @@ def build_plugins(config: dict, namespace: str, ros2):
         cards.append(SpeakerPlugin(namespace, ros2))
     if enabled('ext_mic'):
         cards.append(ExtMicPlugin(namespace, ros2))
+    # DriverBundle stops in reverse order. Stop velocity inputs and the
+    # chassis before waiting for camera RPCs or recording finalization.
+    if enabled('base_drive'):
+        cards.append(BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate, servo=stream))
+    if stream is not None:
+        cards.append(stream)
     return cards

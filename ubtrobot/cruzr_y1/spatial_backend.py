@@ -3,6 +3,7 @@ import threading
 from uuid import uuid4
 import math
 import time
+from firmware_rpc import rpc_options
 
 PREFIX='rosanext.navigation.grpc.'
 CHASSIS='rosa.hardware.grpc.Chassis'
@@ -54,10 +55,11 @@ class SpatialBackend:
         self.mapping_restore_pending=False
         self.mapping_saved=None
 
-    def invoke(self,service,method,args=None):
+    def invoke(self,service,method,args=None,*,budget=None):
         # Firmware uses fixed endpoints declared in /etc/robot/pnc/config.toml;
         # Mapper, Localizer and MapRepository all share SLAM's port 3005.
-        return self.rpc.call('navigator' if service=='Navigator' else 'slam',PREFIX+service,method,args)
+        return self.rpc.call('navigator' if service=='Navigator' else 'slam',PREFIX+service,method,args,
+                             **rpc_options(budget))
 
     def maps(self):
         return self.invoke('MapRepository','FindAllMaps').get('value',[])
@@ -133,9 +135,14 @@ class SpatialBackend:
             raise ValueError('map_missing_or_ambiguous; select map_uuid or unique map_name')
         return matches[0]
 
-    def idle(self):
-        self.skills.assert_factory_idle()
-        status=self.invoke('Navigator','GetStatus').get('value',{}).get('state')
+    def idle(self, *, budget=None, timing=None):
+        if budget is None:
+            self.skills.assert_factory_idle()
+        else:
+            self.skills.assert_factory_idle(budget=budget)
+        if timing:
+            timing.enter('navigation')
+        status=self.invoke('Navigator','GetStatus',budget=budget).get('value',{}).get('state')
         if status not in ('NAVIGATION_STATE_STOPPED','NAVIGATION_STATE_COMPLETED','NAVIGATION_STATE_ABORTED','NAVIGATION_STATE_IDLE'):
             raise RuntimeError('factory_navigator_busy_or_unknown')
 

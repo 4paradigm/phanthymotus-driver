@@ -2,7 +2,7 @@
 import json
 import threading
 
-from firmware_rpc import FirmwareError
+from firmware_rpc import FirmwareError, rpc_options
 
 CATALOG = 'rosa.behavior.grpc.SkillCatalog'
 STORE = 'rosa.behavior.grpc.WorkflowStore'
@@ -14,8 +14,8 @@ class NativeSkills:
     def __init__(self, rpc):
         self.rpc, self.lock, self.jobs = rpc, threading.RLock(), {}
 
-    def assert_factory_idle(self):
-        state = self.rpc.call('discovered', SCHEDULER, 'InFlightWorkflowStatus')
+    def assert_factory_idle(self, *, budget=None):
+        state = self.rpc.call('discovered', SCHEDULER, 'InFlightWorkflowStatus', **rpc_options(budget))
         if 'current_none' in state:
             return
         current = state.get('current')

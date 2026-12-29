@@ -10,6 +10,9 @@ external_ros:
   robot_ip: 192.168.1.4
   domain_id: 23
   max_age_s: 1.0
+  # 仅在原厂 /odom 与 Jetson 共用同步的 Unix 时间基准且已核定误差上界后填写（毫秒）。
+  # 未核定时保持 null，底盘伺服仅允许空跑。
+  odom_clock_error_bound_ms: null
 worker:
   url: http://127.0.0.1:18748
   timeout_s: 50.0
@@ -73,3 +76,7 @@ plugins:
     enabled: true
     expected_hz: 10
     dry_run: true
+    # 无整车实测值时保持 null，Navi 会提示使用通用估值。
+    # 核定后填写米制 half_width、half_length、turn_radius_m 及 source（measured 或 vendor-spec）。
+    # 显式传入估值请标记 source: estimate，仅支持 dry_run: true。
+    footprint: null
