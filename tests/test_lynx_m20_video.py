@@ -22,8 +22,9 @@ def card():
     card.client.credentials.return_value = ("synthetic-user", "synthetic-pass")
     card.pub = Mock()
     card._message = bytes
-    yield card
-    card.stop()
+    with patch.object(camera, "Video", return_value=Mock(frames=0, overwritten=0)):
+        yield card
+        card.stop()
 
 
 def test_preview_contract(card):
@@ -49,24 +50,22 @@ def test_invalid_start_never_reads_credentials_or_opens_stream(card, key, value)
     card.cfg[key] = value
     if key == "allow_insecure_rtsp":
         card.dispatch("config", {"allow_insecure_rtsp": True})
-    with patch.object(camera, "Video") as spawn:
-        assert card.dispatch("start", {})["state"] == "error"
-        assert card.info()["error"]
-        spawn.assert_not_called()
+    assert card.dispatch("start", {})["state"] == "error"
+    assert card.info()["error"]
+    camera.Video.assert_not_called()
     card.client.credentials.assert_not_called()
 
 
 def test_stop_during_credentials_cancels_pending_start(card):
     card.client.credentials.side_effect = card.stop
-    with patch.object(camera, "Video") as spawn:
-        assert card.dispatch("start", {})["error"] == "preview start cancelled"
-        spawn.assert_not_called()
+    assert card.dispatch("start", {})["error"] == "preview start cancelled"
+    camera.Video.assert_not_called()
     assert card.info()["state"] == "idle"
 
 
-def test_preview_restart_and_rejected_live_config(card):
+def test_preview_and_live_reconfiguration(card):
     sent = Event()
-    stream = Mock(frames=1, overwritten=0)
+    stream = camera.Video.return_value
 
     def read():
         if not card.count:
@@ -75,34 +74,35 @@ def test_preview_restart_and_rejected_live_config(card):
         card.cancel.wait(1)
 
     stream.next_frame = read
-    with patch.object(camera, "Video", return_value=stream) as spawn:
-        assert card.dispatch("start", {})["state"] == "running"
-        assert sent.wait(2)
-        assert card.dispatch("start", {})["state"] == "running"
-        spawn.assert_called_once()
-        card.pub.publish.assert_called_once_with(JPEG)
-        assert card.info()["preview_dimensions"] == [3, 2]
-        card.client.credentials.side_effect = OSError("private detail")
-        with pytest.raises(ValueError, match="credentials unavailable"):
-            card.dispatch("config", {"target_fps": 10})
-        assert "target_fps" not in card.cfg and card.info()["ready"]
-        assert card.dispatch("stop", {})["state"] == "idle"
-        stream.close.assert_called_once()
-        card.client.credentials.side_effect = None
-        sent.clear()
-        assert card.dispatch("start", {})["state"] == "running"
-        assert sent.wait(2)
-        assert card.stop()["state"] == "idle"
+    assert card.dispatch("start", {})["state"] == "running"
+    assert sent.wait(2)
+    assert card.dispatch("start", {})["state"] == "running"
+    camera.Video.assert_called_once()
+    card.pub.publish.assert_called_once_with(JPEG)
+    assert card.info()["preview_dimensions"] == [3, 2]
+    card.client.credentials.side_effect = OSError("private detail")
+    with pytest.raises(ValueError, match="credentials unavailable"):
+        card.dispatch("config", {"target_fps": 10})
+    assert "target_fps" not in card.cfg and card.info()["ready"]
+    card.client.credentials.side_effect = None
+    sent.clear()
+    assert card.dispatch("config", {"target_fps": 10})["state"] == "configured"
+    stream.close.assert_called_once()
+    assert sent.wait(2) and camera.Video.call_args.args[0]["target_fps"] == 10
+    assert card.dispatch("stop", {})["state"] == "idle"
 
 
-def test_reconnect_caps_backoff_and_sanitizes_errors(card, caplog):
-    stream = Mock(frames=1, overwritten=0)
-    stream.next_frame.side_effect = [(b"bad JPEG", 0), OSError()]
-    failures = [stream] + [OSError("private detail")] * 4
-    with (
-        patch.object(camera, "Video", side_effect=failures),
-        patch.object(card.cancel, "wait", side_effect=[False] * 4 + [True]) as wait,
-    ):
+@pytest.mark.parametrize("frame", [
+    b"bad JPEG", b"\xff\xd8\xff\xd9",
+    JPEG[:4] + b"\0\1" + JPEG[6:], JPEG[:4] + b"\xff\xff" + JPEG[6:],
+    JPEG[:7] + struct.pack("!HH", 8193, 1) + JPEG[11:],
+    JPEG[:7] + struct.pack("!HH", 6000, 6000) + JPEG[11:],
+])
+def test_bad_frame_reconnects_with_capped_backoff_and_safe_errors(card, caplog, frame):
+    stream = camera.Video.return_value
+    stream.next_frame.side_effect = [(frame, 0), OSError()]
+    camera.Video.side_effect = [stream] + [OSError("private detail")] * 4
+    with patch.object(card.cancel, "wait", side_effect=[False] * 4 + [True]) as wait:
         card._loop()
     card.pub.publish.assert_not_called()
     stream.close.assert_called_once()
@@ -112,34 +112,48 @@ def test_reconnect_caps_backoff_and_sanitizes_errors(card, caplog):
 
 
 def test_failed_close_prevents_restart_until_reclaimed(card):
-    stream = Mock(frames=0, overwritten=0)
+    stream = camera.Video.return_value
     stream.next_frame.side_effect = video.VideoError("RTSP frame timeout")
     stream.close.side_effect = [OSError(), OSError(), None]
-    with patch.object(camera, "Video", return_value=stream) as spawn:
-        card._loop()
-        assert card.dispatch("start", {})["state"] == "error"
-        assert card.info()["error"] == "RTSP frame timeout; RTSP decoder did not stop"
-        spawn.assert_called_once()
+    card._loop()
+    assert card.dispatch("start", {})["state"] == "error"
+    assert card.info()["error"] == "RTSP frame timeout; RTSP decoder did not stop"
+    camera.Video.assert_called_once()
     assert card.stop()["state"] == "idle"
     assert card.video is None
 
 
-def test_credentials_use_stdin_and_only_latest_frame_survives(card):
-    process = Mock()
-    process.poll.return_value = 0
-    process.stdin.write.side_effect = len
+def test_decoder_owns_stdout_until_reader_exits(card):
+    reading, release = Event(), Event()
     size = struct.pack("!I", 3)
-    process.stdout = io.BytesIO(size + b"old" + size + b"new")
+    frames = io.BytesIO(size + b"old" + size + b"new")
+
+    def read(n):
+        chunk = frames.read(n)
+        if not chunk:
+            reading.set()
+            release.wait(3)
+        return chunk
+
+    process = Mock()
+    process.stdout.read.side_effect = read
+    process.stdin.write.side_effect = len
+    process.poll.return_value = 0
     with patch.object(subprocess, "Popen", return_value=process) as spawn:
         stream = video.Video(card.cfg, card.client.credentials())
-        try:
-            stream.reader.join(2)
-            assert stream.next_frame(0)[0] == b"new"
-            assert (stream.frames, stream.overwritten) == (2, 1)
-            with pytest.raises(video.VideoError, match="decoder exited"):
-                stream.next_frame(0)
-        finally:
+    try:
+        assert reading.wait(1)
+        assert stream.next_frame(0)[0] == b"new"
+        assert (stream.frames, stream.overwritten) == (2, 1)
+        with pytest.raises(video.VideoError, match="decoder exited"):
+            stream.next_frame(0)
+        with pytest.raises(RuntimeError, match="reader did not stop"):
             stream.close()
+        process.stdout.close.assert_not_called()
+    finally:
+        release.set()
+        stream.close()
+    process.stdout.close.assert_called_once()
     command = " ".join(spawn.call_args.args[0])
     assert "synthetic" not in command and "rtsp://" not in command
     assert spawn.call_args.kwargs["stderr"] == subprocess.DEVNULL
@@ -153,8 +167,7 @@ def test_decode_scales_and_limits_real_jpegs(card):
     settings["preview_width"] = 32
     args = dict(settings=settings, host=host, port=port, channel=channel, credentials=["u", "p"])
     output = io.BytesIO()
-    source = Mock()
-    source.streams.video = [Mock()]
+    source = Mock(streams=Mock(video=[Mock()]))
     source.decode.return_value = [av.VideoFrame(64, 48, "yuv420p") for _ in range(3)]
     with (
         patch.object(av, "open") as connect,

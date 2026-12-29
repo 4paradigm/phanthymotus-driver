@@ -143,6 +143,9 @@ class Video:
                     self.pending.put_nowait((frame, captured))
         except (EOFError, OSError, ValueError):
             return
+        finally:
+            # Only the reader may close its pipe, even if stop() timed out.
+            self.process.stdout.close()
 
     def next_frame(self, timeout=0.2):
         try:
@@ -163,6 +166,7 @@ class Video:
 
     def _close(self):
         self.closed.set()
+        reader = getattr(self, "reader", None)
         try:
             if self.process.poll() is None:
                 try:
@@ -180,13 +184,14 @@ class Video:
                         self.process.wait(timeout=CLOSE_STEP_S)
                     except subprocess.TimeoutExpired:
                         raise RuntimeError("RTSP decoder did not stop") from None
-            reader = getattr(self, "reader", None)
-            if reader and reader.ident is not None:
+            if reader is not None and reader.ident is not None:
                 reader.join(timeout=CLOSE_STEP_S)
                 if reader.is_alive():
                     raise RuntimeError("RTSP reader did not stop")
         finally:
-            self.process.stdout.close()
+            # Startup can fail before a reader takes ownership.
+            if reader is None or reader.ident is None:
+                self.process.stdout.close()
             if not self.process.stdin.closed:
                 self.process.stdin.close()
 

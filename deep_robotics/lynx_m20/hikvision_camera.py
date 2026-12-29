@@ -5,6 +5,7 @@ import threading
 import time
 from array import array
 
+from common import camera_info
 from common.vendor_runtime import action_schema, tool
 from deep_robotics.lynx_m20.hikvision_client import Client
 from deep_robotics.lynx_m20.hikvision_video import (
@@ -66,6 +67,14 @@ class Camera:
         self.client = client or Client(cfg)
         self.topic = f"/{namespace}/lynx_m20/{name}"
         self.topic_out = [{"topic": self.topic, "format": "image/jpeg"}]
+        self._port = camera_info.build(
+            topic=self.topic,
+            id=f"deeprobotics/lynx-m20/{self.name}",
+            format="image/jpeg",
+            source="unknown",
+            pipeline=[self.name],
+            vendor={"note": "HIKMICRO visible-light preview"},
+        )
         self.lock = threading.RLock()
         self.lifecycle_lock = threading.RLock()
         self.cancel = threading.Event()
@@ -112,6 +121,7 @@ class Camera:
             )
 
     def start(self) -> None:
+        # Bundle startup must not open the camera. Only an explicit start may do so.
         pass
 
     @staticmethod
@@ -134,6 +144,7 @@ class Camera:
             age = time.monotonic() - self.last if self.last is not None else None
             duration = self.last - self.metrics_start if age is not None else 0
             channel = self.cfg.get("rtsp_channel_id")
+            width, height = self.dimensions or (None, None)
             if running:
                 state = "running"
             elif self.error or self.video is not None or (
@@ -158,24 +169,9 @@ class Camera:
                 "decoded_frames": self.decoded + (self.video.frames if self.video else 0),
                 "dropped_frames": self.dropped + (self.video.overwritten if self.video else 0),
                 "max_queue_age_s": self.max_queue_age,
-                "camera_info": [self._camera_info()],
+                "camera_info": [{**self._port, "width": width, "height": height}],
                 "topic_out": self.topic_out,
             }
-
-    def _camera_info(self):
-        from common.camera_info import build
-
-        width, height = self.dimensions or (None, None)
-        return build(
-            topic=self.topic,
-            id=f"deeprobotics/lynx-m20/{self.name}",
-            format="image/jpeg",
-            width=width,
-            height=height,
-            source="unknown",
-            pipeline=[self.name],
-            vendor={"note": "HIKMICRO visible-light preview"},
-        )
 
     def _publish(self, frame: bytes, captured: float) -> None:
         dimensions = jpeg_dimensions(frame)

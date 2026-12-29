@@ -4,17 +4,15 @@ ARG DEEP_ROBOTICS_MSG_REV=a0d1a29eec5c4db5a9107595bb51e3be8122b86c
 ARG DEEP_ROBOTICS_MSG_SHA256=1d268a76e80af8ea5aa3dc28de0c236de87bce55a5d397fdad1e23515f02a537
 ARG PYPI_MIRROR=https://pypi.org/simple/
 # NumPy validates and samples dense PointCloud2 frames without a Python loop over points.
-RUN apt-get update && apt-get install -y --no-install-recommends python3-pip python3-numpy python3-colcon-common-extensions ros-humble-rmw-fastrtps-cpp && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends binutils python3-pip python3-numpy python3-colcon-common-extensions ros-humble-rmw-fastrtps-cpp && rm -rf /var/lib/apt/lists/*
 # build.sh targets linux/arm64. The lock pins CPython 3.10 aarch64 wheels.
 # Standard and Pro share this image. See README.md for the PyAV size trade-off.
 # Strip only extension debug sections, leave av.libs intact, then fail the
 # build if the stripped extensions cannot load the three required codecs.
-COPY requirements.txt requirements.arm64.lock /tmp/lynx-m20/
-RUN (command -v strip >/dev/null || { echo 'PyAV requires strip from binutils' >&2; exit 1; }) && \
-    pip3 install --no-cache-dir --only-binary=:all: --require-hashes -i ${PYPI_MIRROR} \
-        -c /tmp/lynx-m20/requirements.txt -r /tmp/lynx-m20/requirements.arm64.lock && \
-    rm /tmp/lynx-m20/requirements.txt /tmp/lynx-m20/requirements.arm64.lock && \
-    rmdir /tmp/lynx-m20 && \
+COPY requirements.arm64.lock /tmp/
+RUN pip3 install --no-cache-dir --only-binary=:all: --require-hashes -i ${PYPI_MIRROR} \
+        -r /tmp/requirements.arm64.lock && \
+    rm /tmp/requirements.arm64.lock && \
     find "$(python3 -c 'import av; print(av.__path__[0])')" -type f -name '*.so' -exec strip --strip-debug {} + && \
     python3 -c "import av; av.Codec('h264', 'r'); av.Codec('hevc', 'r'); av.Codec('mjpeg', 'w')"
 COPY deep-robotics-msg-${DEEP_ROBOTICS_MSG_REV}.zip /tmp/deep-robotics-msg.zip

@@ -140,9 +140,13 @@ M20 Standard 和 Pro 继续共用一个 `linux/arm64` 镜像。机型和选配�
 
 以 [`release.261229.f93fa60`](https://github.com/4paradigm/phanthymotus-driver/pull/763#issuecomment-8185648866) 为例，去除调试信息后 PyAV 15.1.0 安装文件合计 81.53 MiB。镜像压缩层合计 282.95 MiB，比同日未集成相机的 [`release.261229.0ff2cfb`](https://github.com/4paradigm/phanthymotus-driver/pull/1093#issuecomment-8178001736) 多 31.20 MiB。两组数字分别用于估算磁盘和传输成本，不能相加。更换安装包下载源不减少安装后的文件。拆分镜像则需要分别维护两套发布与回滚路径。
 
-PyAV 在子进程内拼接认证地址，避免凭据出现在 FFmpeg 命令行中。标准输入传入启动参数，标准输出只传长度前缀和 JPEG，禁止写入日志。标准错误输出丢弃，防止泄露认证地址。
+主线的 `common/ffmpeg.py` 负责定位编码器。若通过 FFmpeg 命令行的 `-i` 参数传入带认证信息的 RTSP 地址，凭据会出现在进程参数中。M20 通过标准输入传入启动参数，由子进程使用 PyAV 在进程内拼接地址。标准输出只传长度前缀和 JPEG，标准错误输出丢弃，防止泄露认证地址。
 
-本地开发使用 `requirements.txt`。ROS Humble 镜像使用 `requirements.arm64.lock` 校验 CPython 3.10 ARM64 安装包的 SHA-256。安装层仅去除 PyAV 扩展的调试信息，保留配套的 libav 库，随后检查 H.264、HEVC 解码器和 MJPEG 编码器。升级依赖或更换 Python 版本时同步核对安装包哈希和镜像体积。
+本地开发使用 `requirements.txt`。ROS Humble 镜像仅使用 `requirements.arm64.lock` 校验 CPython 3.10 ARM64 安装包的 SHA-256。构建时显式安装 `binutils`，用其中的 `strip` 去除 PyAV 扩展的调试信息，保留配套的 libav 库，随后检查 H.264、HEVC 解码器和 MJPEG 编码器。升级依赖或更换 Python 版本时同步核对安装包哈希和镜像体积。
+
+### Pro 交付前复核
+
+在获准使用的 M20 Pro 上核对最终镜像。启用后确认 `tools/list` 出现 `inspection_camera`，预览持续出帧。`stop` 后确认状态回到 `idle`、解码子进程数归零，再次启动应恢复画面。在未配置相机凭据的环境中，确认原有里程计和导航仍可用。保留现场凭据和挂载不变。
 
 ## Lights
 
