@@ -116,14 +116,19 @@ class PantherDriverTest(unittest.TestCase):
             "head": {"enabled": True, "low_speed_deg_s": 10.0, "high_speed_deg_s": 20.0},
             "head_gesture": {"enabled": True},
         }}
-        bundle = DriverBundle(plugins.build_plugins(config, "test", FakeDevice()))
+        device = FakeDevice()
+        device._cfg = config
+        device._base_gate = threading.RLock()
+        bundle = DriverBundle(plugins.build_plugins(config, "test", device))
         tools = bundle.get_all_tools()
         json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}},
                    allow_nan=False)
         discovered = {tool["name"] for tool in tools}
-        expected = {*card_names, "model", "base_drive", "arm_control",
+        expected = {*card_names, "model", "base_drive", "base_servo", "arm_control",
                     "gripper", "lifting", "head", "head_gesture"}
         self.assertEqual(discovered, expected)
+        self.assertTrue(device._base_servo.info()["dry_run"])
+        self.assertFalse(device._base_servo.info()["reserved"])
 
     def test_control_cards_use_runtime_safety_checks_and_lifecycle(self):
         class FakeDevice:
@@ -157,8 +162,13 @@ class PantherDriverTest(unittest.TestCase):
                      "home_pose_deg": {"yaw_deg": 0.0, "pitch_deg": 0.0}},
             "head_gesture": {"enabled": True},
         }}
+        device = FakeDevice()
+        device._cfg = config
+        device._base_gate = threading.RLock()
         tools = {plugin.name: plugin.get_tool()
-                 for plugin in plugins.build_plugins(config, "test", FakeDevice())}
+                 for plugin in plugins.build_plugins(config, "test", device)}
+        self.assertEqual(tools["base_servo"]["topic_in"][0]["format"], "control/velocity")
+        self.assertTrue(tools["base_servo"]["inputSchema"]["x-is-dangerous"])
         base = tools["base_drive"]["inputSchema"]
         self.assertNotIn("confirm_motion", base["properties"])
         self.assertEqual(base["x-completion"]["actions"], ["move"])

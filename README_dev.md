@@ -1948,6 +1948,13 @@ Three rules come out of that failure, and each is a separate way to stay broken:
 
 ### Use `common/control.ControlSink` — do not write the checks yourself
 
+Panther [`base_servo`](unixai/panther/base_servo.py) enables
+`reject_raw_bounds` and calls `rearm` on resume to reject stale commands.
+The receiver keeps session state separate from the sink's sequence checks.
+通用库默认不启用 `reject_raw_bounds`。Panther 启用后，原始输入越界不会占用通道或推进序号。
+恢复时 `rearm` 只提高时间下限，保留原有序号、优先级、锁止和到期时间，即使 `reset` 也不会回退这一下限。
+Panther 直接调用 `submit`。其他机型若用 `validate` 预检，通过后仍须用 `submit` 重新校验并仲裁。
+
 There are fourteen bundles here. A safety chain copied fourteen times diverges
 fourteen ways, and the copy that drifts is the one on the robot nobody is
 watching.
@@ -1978,6 +1985,7 @@ The chain, in order:
 |---|-------|---------|
 | 1 | schema / mode / dof against the descriptor | **REJECTED** |
 | 2 | ttl expiry, stale observation, seq regression | **DROPPED** |
+| 2a | raw value bounds, only with `reject_raw_bounds=True` | **REJECTED** before arbitration |
 | 3 | priority arbitration between sources | **DROPPED** |
 | 4 | `max_delta_per_step` | **CLAMPED** (applied) |
 | 5 | position bounds, `max_velocity` | **REJECTED** |

@@ -27,6 +27,7 @@ from contracts import (
     HEAD_GESTURE_SPEED_DEFAULT,
     HEAD_GESTURE_SPEED_RATIOS,
     effective_head_cfg_bounds_deg,
+    finite_number,
     head_gesture_amplitude_bounds_deg,
     head_gesture_completion_timeout_s,
     head_gesture_speeds_deg_s,
@@ -297,6 +298,23 @@ def _action_schema(actions, properties, required_by_action=None, resource=None,
     return schema
 
 
+def _base_caps_available(config, card):
+    # All three cards require deployed speed caps. Only timed moves use
+    # the duration cap.
+    keys = ("max_linear_mps", "max_angular_deg_s")
+    if card == "base_drive":
+        keys += ("max_duration_s",)
+    for key in keys:
+        try:
+            value = finite_number(config.get(key), f"base_drive.{key}")
+            if value <= 0:
+                raise ValueError(f"base_drive.{key} must be positive")
+        except (ValueError, OverflowError) as exc:
+            print(f"[bundle] Skipping {card}: invalid base_drive.{key} ({exc})", flush=True)
+            return False
+    return True
+
+
 def build_plugins(config, namespace, device):
     enabled = config.get("plugins", {})
     plugins = []
@@ -367,20 +385,58 @@ def build_plugins(config, namespace, device):
             from spatial_map import SpatialMapPlugin
             plugins.append(SpatialMapPlugin(spatial, namespace))
 
-    if on("base_servo"):
+    drive_cfg = enabled.get("base_drive", {})
+    if not isinstance(drive_cfg, dict):
+        print("[bundle] Skipping base_drive: plugins.base_drive must be a mapping", flush=True)
+        drive_cfg = {}
+    elif "enabled" in drive_cfg and type(drive_cfg["enabled"]) is not bool:
+        print("[bundle] Skipping base_drive: enabled must be boolean", flush=True)
+        drive_cfg = {}
+    drive_enabled = drive_cfg.get("enabled") is True
+    servo_cfg = enabled.get("base_servo", {})
+    # A string such as "false" must not opt a motion card into registration.
+    if not isinstance(servo_cfg, dict):
+        print("[bundle] Skipping base_servo: plugins.base_servo must be a mapping", flush=True)
+    elif "enabled" in servo_cfg and type(servo_cfg["enabled"]) is not bool:
+        print("[bundle] Skipping base_servo: enabled must be boolean", flush=True)
+    elif servo_cfg.get("enabled", drive_enabled) and _base_caps_available(drive_cfg, "base_servo"):
         from base_servo import BaseServoPlugin
-        servo = BaseServoPlugin(device, enabled["base_servo"])
-        device._base_servo = servo
-        plugins.append(servo)
+        # Runtime config cannot opt a legacy mount into robot output.
+        servo_cfg = dict(servo_cfg)
+        dry_run_only = "enabled" not in servo_cfg
+        # Old YAML mounts used a blank value or an empty mapping for an
+        # unspecified footprint. Leave Navi's conservative defaults intact.
+        if servo_cfg.get("footprint") in (None, {}):
+            servo_cfg.pop("footprint", None)
+        try:
+            servo = BaseServoPlugin(device, servo_cfg, dry_run_only=dry_run_only)
+        except (KeyError, ValueError, TypeError, OverflowError) as exc:
+            # Invalid declarations must not become silently widened limits.
+            print(f"[bundle] Skipping base_servo: {type(exc).__name__} {str(exc)[:240]!r}", flush=True)
+        else:
+            if dry_run_only and servo_cfg.get("dry_run") is False:
+                print("[bundle] base_servo ignores dry_run: false without enabled: true. "
+                      "Dry run only until explicitly enabled in the deployment and restarted.", flush=True)
+            device._base_servo = servo
+            plugins.append(servo)
 
-    if on("loco_relative_move"):
+    relative_cfg = enabled.get("loco_relative_move", {})
+    if not isinstance(relative_cfg, dict):
+        print("[bundle] Skipping loco_relative_move: config must be a mapping", flush=True)
+    elif "enabled" in relative_cfg and type(relative_cfg["enabled"]) is not bool:
+        print("[bundle] Skipping loco_relative_move: enabled must be boolean", flush=True)
+    elif relative_cfg.get("enabled") and _base_caps_available(drive_cfg, "loco_relative_move"):
         from loco_relative_move import LocoRelativeMovePlugin
-        relative_move = LocoRelativeMovePlugin(device, enabled["loco_relative_move"])
-        device._loco_relative_move = relative_move
-        plugins.append(relative_move)
+        try:
+            relative_move = LocoRelativeMovePlugin(device, relative_cfg)
+        except (KeyError, ValueError, TypeError, OverflowError) as exc:
+            print(f"[bundle] Skipping loco_relative_move: {type(exc).__name__} {str(exc)[:240]!r}", flush=True)
+        else:
+            device._loco_relative_move = relative_move
+            plugins.append(relative_move)
 
-    if on("base_drive"):
-        cfg = enabled["base_drive"]
+    if drive_enabled and _base_caps_available(drive_cfg, "base_drive"):
+        cfg = drive_cfg
         schema = _action_schema(
             ["start", "info", "move", "stop", "cancel"],
             {

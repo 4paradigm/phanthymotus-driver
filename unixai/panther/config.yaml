@@ -88,7 +88,7 @@ plugins:
     stop_match_timeout_s: 3.0
   base_servo:
     enabled: true
-    dry_run: false
+    dry_run: true  # 首次接线仅检查速度流，不发到底盘。
     rotate_only: false
     expected_hz: 10.0
     # Defaults to the existing base_drive caps (0.50 m/s, 45 deg/s).

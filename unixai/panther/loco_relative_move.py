@@ -433,6 +433,7 @@ class LocoRelativeMovePlugin:
         self._stop_lock = threading.Lock()
         self._completion_gate = CompletionGate()
         self._active: dict | None = None
+        self._admission_generation = 0
         self._stop_unconfirmed = False
         self._closed = False
         self._last_result: dict | None = None
@@ -527,6 +528,11 @@ class LocoRelativeMovePlugin:
         with self._state_lock:
             return self._active is not None or self._stop_unconfirmed
 
+    def invalidate_preflight(self) -> None:
+        """A chassis stop must also invalidate a move still waiting on ROS."""
+        with self._state_lock:
+            self._admission_generation += 1
+
     def response_sent(self, action_id) -> None:
         """Release the ACP completion barrier only for marked admitted actions."""
         if isinstance(action_id, AdmittedAction):
@@ -552,10 +558,6 @@ class LocoRelativeMovePlugin:
         )
 
     def _status(self, *, check_ready: bool) -> dict:
-        with self._state_lock:
-            active = self._active
-            stop_unconfirmed = self._stop_unconfirmed
-            last_result = dict(self._last_result) if self._last_result else None
         odom_ok = False
         odom_error = None
         try:
@@ -578,6 +580,11 @@ class LocoRelativeMovePlugin:
             except Exception:
                 controllers = None
 
+        # Controller queries can block. Report ownership after those waits.
+        with self._state_lock:
+            active = self._active
+            stop_unconfirmed = self._stop_unconfirmed
+            last_result = dict(self._last_result) if self._last_result else None
         if stop_unconfirmed:
             state = "stop_unconfirmed"
         elif active is not None:
@@ -590,7 +597,7 @@ class LocoRelativeMovePlugin:
         payload = {
             "state": state,
             "active_action_id": active["action_id"] if active else None,
-            "stop_confirmed": not stop_unconfirmed,
+            "stop_confirmed": active is None and not stop_unconfirmed,
             "odom_ready": odom_ok,
             "odom_error": odom_error,
             "limits": {
@@ -622,6 +629,10 @@ class LocoRelativeMovePlugin:
         return min(self._max_motion_timeout_s, max(10.0, budget))
 
     def _start_move(self, args: dict) -> dict:
+        # A stop can arrive while this request waits for the chassis gate,
+        # e.g. during servo readiness checks. Never nest the locks in reverse.
+        with self._state_lock:
+            generation = self._admission_generation
         x, y, yaw_deg, speed = validate_relative_move(
             args,
             max_distance_m=self._max_distance_m,
@@ -631,9 +642,11 @@ class LocoRelativeMovePlugin:
         max_angular_rad_s = math.radians(max_angular_deg_s)
         timeout_s = self._compute_timeout_s(x, y, yaw_deg, max_linear_mps, max_angular_deg_s)
 
-        # Fast non-blocking state & non-servo ownership check before any ROS wait.
+        # Check state and non-servo ownership before any ROS wait.
         with self.device._base_gate:
             with self._state_lock:
+                if generation != self._admission_generation:
+                    raise RuntimeError("loco_relative_move preflight cancelled or superseded")
                 if self._closed:
                     raise RuntimeError("loco_relative_move is shutting down")
                 if self._stop_unconfirmed:
@@ -664,12 +677,14 @@ class LocoRelativeMovePlugin:
                 }
             self.device.base_check_non_servo_available(self.NAME)
 
-        # Run read-only ROS preflight (controller/cmd_vel_timeout/topic match) OUTSIDE
+        # Run ROS preflight (controller/cmd_vel_timeout/topic match) OUTSIDE
         # _base_gate so slow ROS service waits never block base_servo's 10 ms watchdog.
         topic, cmd_topics = self.device.relative_move_prepare()
 
         with self.device._base_gate:
             with self._state_lock:
+                if generation != self._admission_generation:
+                    raise RuntimeError("loco_relative_move preflight cancelled or superseded")
                 if self._closed:
                     raise RuntimeError("loco_relative_move is shutting down")
                 if self._stop_unconfirmed:
@@ -677,6 +692,8 @@ class LocoRelativeMovePlugin:
                 if self._active is not None:
                     raise RuntimeError("loco_relative_move is already running; stop or cancel it first")
             self.device.base_check_non_servo_available(self.NAME)
+            if self.device.base_route() != topic:
+                raise RuntimeError("base command topic changed during loco_relative_move preflight")
 
             tracker = self._make_tracker()
             try:
@@ -710,8 +727,12 @@ class LocoRelativeMovePlugin:
                 name="panther_loco_relative_move",
             )
             job["thread"] = worker
-            self._completion_gate.open(action_id)
             with self._state_lock:
+                # stop_move may have arrived during the servo's zero burst.
+                if self._closed or generation != self._admission_generation:
+                    raise RuntimeError("loco_relative_move preflight cancelled or superseded")
+                self._admission_generation += 1
+                self._completion_gate.open(action_id)
                 self._active = job
             try:
                 worker.start()
@@ -738,6 +759,7 @@ class LocoRelativeMovePlugin:
     def cancel_move(self, reason: str = "cancelled_by_request") -> dict:
         with self._stop_lock:
             with self._state_lock:
+                self._admission_generation += 1
                 active = self._active
                 stop_unconfirmed = self._stop_unconfirmed
                 if active is not None:

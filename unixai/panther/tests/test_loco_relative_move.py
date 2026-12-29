@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -83,6 +84,7 @@ class SimulatedPantherBase:
         }
         self._base_servo = None
         self._loco_relative_move = None
+        self._drive_topic = "/cmd_vel"
         self._controlled_spatial = None
         self._drive_action_id = None
         self._drive_stop_request = None
@@ -128,6 +130,9 @@ class SimulatedPantherBase:
         if not self.controller_active:
             raise RuntimeError("controller movebase3_drive_controller is 'inactive', expected 'active'")
         return self._select_drive_topic()
+
+    def base_route(self):
+        return self._drive_topic
 
     def relative_move_publish(self, vx: float, vy: float, wz: float) -> bool:
         moving = any((vx, vy, wz))
@@ -294,6 +299,25 @@ class SchemaAndPackagingTest(unittest.TestCase):
         for tier, (v, w) in presets.items():
             self.assertLessEqual(v, 0.50, tier)
             self.assertLessEqual(w, 45.0, tier)
+
+    def test_bad_mount_does_not_enable_relative_motion_or_break_other_tools(self):
+        device = SimulatedPantherBase(FakeClock())
+        device.topics = {"battery": "/lab/battery"}
+        caps = device._cfg["plugins"]["base_drive"]
+        for drive, relative in (
+            (None, {"enabled": True}),
+            ({}, {"enabled": True}),
+            ({"max_linear_mps": .5}, {"enabled": True}),
+            (caps, {"enabled": "false"}),
+            (caps, {"enabled": True, "max_linear_mps": .6}),
+            (caps, {"enabled": False}),
+        ):
+            with self.subTest(drive=drive, relative=relative):
+                device._cfg["plugins"] = {"base_drive": drive, "loco_relative_move": relative,
+                                          "battery": {"enabled": True}}
+                plugins = build_plugins(device._cfg, "lab", device)
+                self.assertEqual([p.get_tool()["name"] for p in plugins], ["battery"])
+                self.assertIsNone(device._loco_relative_move)
 
 
 class ValidationTest(unittest.TestCase):
@@ -719,6 +743,178 @@ class SafetyAndOdomFaultTest(unittest.TestCase):
 
 
 class ArbitrationCancelAndAcpTest(unittest.TestCase):
+    def test_stop_cancels_move_already_waiting_for_chassis_gate(self):
+        device = SimulatedPantherBase(FakeClock())
+        plugin, completions, _, run_move = make_plugin(device)
+        gate = device._base_gate
+        waiting = threading.Event()
+
+        class ObservedGate:
+            def __enter__(self):
+                waiting.set()
+                return gate.__enter__()
+
+            def __exit__(self, *args):
+                return gate.__exit__(*args)
+
+        device._base_gate = ObservedGate()
+        device.relative_move_prepare = Mock(wraps=device.relative_move_prepare)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            # The servo holds the gate for a readiness query. An independent
+            # stop must veto a move already waiting for its first gate check.
+            with gate:
+                queued = pool.submit(run_move, {"x": .25})
+                self.assertTrue(waiting.wait(2.0))
+                self.assertEqual(plugin.dispatch("stop_move", {})["state"], "idle")
+            with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                queued.result(timeout=2.0)
+        device.relative_move_prepare.assert_not_called()
+        self.assertFalse(plugin.is_active())
+        self.assertEqual(device.commands, [])
+        self.assertEqual(completions, [])
+        self.assertEqual(run_move({"x": .25})[1][1], "completed")
+
+    def test_stop_during_relative_preflight_blocks_late_motion(self):
+        for stop_card in ("base_drive", "loco_relative_move"):
+            with self.subTest(stop_card=stop_card):
+                device = SimulatedPantherBase(FakeClock())
+                plugin, completions, _, run_move = make_plugin(device)
+                prepare = device.relative_move_prepare
+
+                def stop_during_prepare():
+                    if stop_card == "base_drive":
+                        device.drive({"action": "stop"})
+                    else:
+                        plugin.dispatch("stop_move", {})
+                    return prepare()
+
+                device.relative_move_prepare = stop_during_prepare
+                with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                    run_move({"x": .25})
+                self.assertFalse(plugin.is_active())
+                self.assertEqual(device.commands, [])
+                self.assertEqual(completions, [])
+                device.relative_move_prepare = prepare
+                self.assertEqual(run_move({"x": .25})[1][1], "completed")
+
+    def test_relative_preflight_keeps_the_servo_route_until_confirmed_zero(self):
+        # Teleop fallback is already moving. A newly visible primary reader
+        # must not get the servo's stop burst in place of the original reader.
+        dev = object.__new__(PantherDevice)
+        dev._base_gate, dev._drive_lock = threading.RLock(), threading.Lock()
+        dev._cfg = SimulatedPantherBase(FakeClock())._cfg
+        dev._drive_action_id = dev._drive_stop_request = None
+        dev._node = Mock()
+        dev._node.count_subscribers.return_value = 1
+        dev._twist_type = lambda: NS(linear=NS(), angular=NS())
+        dev._drive_qos = None
+        dev._ensure_motion_ready = dev._require_controller = dev._verify_base_cmd_vel_timeout = Mock()
+        dev._drive_topic = "/cmd_vel_teleop"
+        original = dev._drive_pub = Mock()
+        original.get_subscription_count.return_value = 1
+        preferred = dev._node.create_publisher.return_value
+        preferred.get_subscription_count.return_value = 1
+        servo = dev._base_servo = BaseServoPlugin(dev, {"dry_run": False})
+        servo._running = servo._reserved = True
+        servo._stop_confirmed = False
+        self.assertEqual(dev.relative_move_prepare()[0], "/cmd_vel_teleop")
+        self.assertEqual(dev.base_route(), "/cmd_vel_teleop")
+        original.get_subscription_count.return_value = 0
+        with self.assertRaisesRegex(RuntimeError, "cmd_vel_teleop"):
+            dev._select_drive_topic(timeout_s=0)
+        self.assertIs(dev._drive_pub, original)
+        original.get_subscription_count.return_value = 1
+        with dev._base_gate, patch("base_servo.time.sleep"):
+            servo.pause_for_explicit_command()
+        self.assertEqual(original.publish.call_count, 3)
+        for call in original.publish.call_args_list:
+            msg = call.args[0]
+            self.assertEqual((msg.linear.x, msg.linear.y, msg.angular.z), (0., 0., 0.))
+        preferred.publish.assert_not_called()
+        self.assertEqual(dev.relative_move_prepare()[0], "/cmd_vel")
+        self.assertEqual(dev.base_route(), "/cmd_vel")
+        self.assertIs(dev._drive_pub, preferred)
+
+    def test_stop_during_servo_handover_never_queues_the_relative_move(self):
+        clock = FakeClock()
+        device = SimulatedPantherBase(clock)
+        plugin, completions, _, run_move = make_plugin(device)
+        servo = device._base_servo = BaseServoPlugin(device, {"dry_run": False})
+        servo._running = servo._reserved = True
+        servo._stop_confirmed = False
+
+        def stop_during_zero(values):
+            if not device.servo_output:
+                plugin.dispatch("stop_move", {})
+            device.servo_output.append(tuple(values))
+            return True
+
+        device.servo_publish = stop_during_zero
+        with patch("base_servo.time.sleep", clock.advance), self.assertRaisesRegex(RuntimeError, "cancelled"):
+            run_move({"x": .25})
+        self.assertEqual(device.servo_output, [ZERO] * 3)
+        self.assertTrue(servo._paused)
+        self.assertFalse(servo._reserved)
+        self.assertEqual(device.commands, [])
+        self.assertEqual(completions, [])
+
+    def test_route_changed_during_preflight_is_not_used_for_motion(self):
+        device = SimulatedPantherBase(FakeClock())
+        plugin, completions, _, run_move = make_plugin(device)
+        device._drive_topic = "/cmd_vel_teleop"
+        with self.assertRaisesRegex(RuntimeError, "topic changed"):
+            run_move({"x": .25})
+        self.assertFalse(plugin.is_active())
+        self.assertEqual(device.commands, [])
+        self.assertEqual(completions, [])
+
+    def test_device_route_recheck_precedes_servo_braking_and_motion(self):
+        device = SimulatedPantherBase(FakeClock())
+        plugin, completions, _, run_move = make_plugin(device)
+        servo = device._base_servo = BaseServoPlugin(device, {"dry_run": False})
+        servo._running = servo._reserved = True
+        servo._stop_confirmed = False
+        # The device may derive its route independently of the cached field.
+        device.base_route = Mock(return_value="/cmd_vel_teleop")
+        with patch("base_servo.time.sleep"), self.assertRaisesRegex(RuntimeError, "topic changed"):
+            run_move({"x": .25})
+        device.base_route.assert_called_once_with()
+        self.assertTrue(servo.owns_chassis)
+        self.assertFalse(servo._paused or plugin.is_active())
+        self.assertEqual(device.servo_output, [])
+        self.assertEqual(device.commands, [])
+        self.assertEqual(completions, [])
+
+    def test_chassis_stop_vetoes_handover_before_waiting_for_gate(self):
+        device = SimulatedPantherBase(FakeClock())
+        plugin, completions, _, run_move = make_plugin(device)
+        veto = threading.Event()
+        invalidate = plugin.invalidate_preflight
+
+        def invalidate_and_signal():
+            invalidate()
+            veto.set()
+
+        plugin.invalidate_preflight = invalidate_and_signal
+        stop = threading.Thread(target=device.drive, args=({"action": "stop"},))
+
+        def request_stop():
+            if stop.ident is None:
+                stop.start()
+                self.assertTrue(veto.wait(2.0))
+
+        device._base_servo = NS(owns_chassis=False, pause_for_explicit_command=request_stop)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                run_move({"x": .25})
+        finally:
+            if stop.ident is not None:
+                stop.join(2.0)
+        self.assertFalse(stop.is_alive())
+        device._drive_impl.assert_called_once_with({"action": "stop"})
+        self.assertEqual(device.commands, [])
+        self.assertEqual(completions, [])
+
     def test_bidirectional_arbitration_blocks_peers_while_running_and_handles_cancel(self):
         clock = FakeClock()
         device = SimulatedPantherBase(clock)
@@ -738,6 +934,9 @@ class ArbitrationCancelAndAcpTest(unittest.TestCase):
         self.assertTrue(entered.wait(2.0))
 
         # Every peer card is blocked via _base_gate / base_check_available.
+        info = plugin.dispatch("info", {})
+        self.assertEqual(info["active_action_id"], reply["action_id"])
+        self.assertFalse(info["stop_confirmed"])
         with self.assertRaisesRegex(RuntimeError, "loco_relative_move"):
             device.base_check_available("base_drive")
         with self.assertRaisesRegex(RuntimeError, "loco_relative_move"):
@@ -784,7 +983,8 @@ class ArbitrationCancelAndAcpTest(unittest.TestCase):
         device._drive_action_id = None
 
         # Active Nav2 blocks loco_relative_move AND does not pause a running base_servo.
-        servo = BaseServoPlugin(device, {})
+        # Explicitly exercise the matched-output path on the simulated device.
+        servo = BaseServoPlugin(device, {"dry_run": False})
         device._base_servo = servo
         servo._running = True
         servo._reserved = True

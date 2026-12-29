@@ -80,13 +80,24 @@ def main():
             rclpy.spin_once(node, timeout_sec=.02)
     thread = threading.Thread(target=spin); thread.start()
     device = PrivateDevice(node)
-    servo = BaseServoPlugin(device, {})
+    # Only this private Twist recorder exercises the output path.
+    servo = BaseServoPlugin(device, {"dry_run": False})
     source = None
     try:
-        started = servo.dispatch('start', {'input_topic': INPUT})
-        assert started['state'] == 'running', started
+        started = servo.dispatch('start', {'input_topic': INPUT, 'confirm': True})
+        assert started['state'] == 'ready' and started['reserved'] and not started['applied'], started
         source = mp.get_context('spawn').Process(target=producer)
-        source.start(); source.join(timeout=10)
+        source.start()
+        deadline = time.monotonic()+8
+        while source.is_alive() and time.monotonic() < deadline:
+            running = servo.info()
+            if running['state'] == 'running':
+                break
+            time.sleep(.01)
+        else:
+            raise AssertionError(servo.info())
+        assert running['state'] == 'running' and running['applied'] > 0, running
+        source.join(timeout=10)
         assert not source.is_alive() and source.exitcode == 0
         time.sleep(.6)
         moving = [(t, v) for t, v in received if any(v)]
@@ -95,6 +106,7 @@ def main():
         first_zero = next(t for t, v in received if t > last_motion and not any(v))
         assert first_zero-last_motion < .35, first_zero-last_motion
         assert not any(received[-1][1])
+        assert servo.info()['state'] == 'ready', servo.info()
         paused = servo.dispatch('pause', {})
         assert paused['stop_confirmed'] and not paused['reserved'], paused
         stopped = servo.dispatch('stop', {})

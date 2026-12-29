@@ -159,50 +159,49 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 
 ## Continuous visual navigation: base_servo
 
-Wire ActuCore `navi`'s `control/velocity` output to `base_servo`. Its
-`control_interface` declares `motus.control/1`, six body-frame SI values in
-`[vx, vy, vz, wx, wy, wz]` order. Default input is `/actucore/navi/cmd`;
-`start(input_topic)` selects another canvas connection. Only vx/vy/wz are
-actuated; nonzero vz/wx/wy are rejected. Output uses the existing matched
-Panther `/cmd_vel` route (or its configured fallback) on robot domain 0.
-Angular values here are **rad/s**, unlike the call-shaped `base_drive` form.
+### 用 Navi 控制 Panther 底盘（中文操作说明 / Operating instructions in Chinese）
 
-The card's bundle `start()` is inert. Explicit canvas/MCP `start` reserves the
-chassis and attaches an isolated FastDDS domain-42 receiver. `pause` zeros the
-output and releases ownership after three matched zero writes; `resume`
-requires fresh readiness, ownership and newly generated commands. `stop`
-also tears down the receiver. `config(dry_run, rotate_only)` requires a
-confirmed pause/stop; dry-run runs command validation without robot output.
+1. 在画布搜索 `base_servo`，把 Navi 的 `cmd`（端口 0，`control/velocity`）单独接到这张卡。不要接头部速度或多个来源。单路 `input_topics` 和 `input_topic` 指定同一话题时可以并存。画布未接线而传入空字符串时会报错。新会话完全省略两个参数时仍用 `/actucore/navi/cmd`。
+2. 镜像的 `plugins.base_servo` 默认可见并空跑，启动容器不占底盘。明确设置 `enabled: false` 会隐藏卡片。挂载的 `enabled: true, dry_run: false` 保留原设置，仍需当次确认才能启动实动。部署配置重启生效。停止或确认暂停后可用 `config` 设置空跑和仅转向。若只需本次空跑，启动新会话时传 `dry_run: true`，无需更改配置。
+3. 先保持空跑，核对 `info` 的 `warning`、`input_topic`、`dry_run`、`rotate_only` 和车身声明。按现有收臂配置，Navi 读取半宽 0.33 米和转弯半径 0.37 米，未推算车长。显式启动后先显示 `ready`，新鲜且有效的非零速度帧到达才显示 `running`。空跑时 `warning` 会一直提示，`running` 只代表正在模拟，不发送底盘速度指令。检查前后、横向速度的单位为米/秒，偏航为弧度/秒。超限、错坐标系和过期数据不会产生新的动作。
+4. 在空跑下验证分轴归零、全零、断流、暂停、停止和重启。读取当前状态用 `info`。实动会话正常运行时，Core 启动项目重发 `start`，若省略 `confirm` 和 `dry_run` 且未要求更改模式或接线，只读返回当前 `ready` 或 `running`。首次启动时可省略 `instance_id`，提供时须为包含非空白字符的字符串。若已绑定实例，只读重发时须带相同标识。只读重发可省略话题，不续租、不重建订阅、不恢复运动。暂停和故障仍需单独处理。
+5. 即使空闲时只发零速，实际输出通路短暂失去订阅者也会触发暂停。出现 `stop_unconfirmed` 时卡片仍保留底盘，连续三次零速写入有匹配订阅者后才释放。查看 `info.fault` 区分正常暂停和故障锁止。故障时该值为真，零速确认后即使已从 `stop_unconfirmed` 转成 `paused`，仍保留故障标识和 `error` 原因。先排除故障、确认现场安全。暂停中的会话需显式恢复，已停止的会话需重新启动，两者都只接收新帧。若接收进程已退出，先停止再重新启动。`stop_confirmed` 只描述空跑或零速写入结果，物理停稳、制动距离和本次版本真机效果待测。
 
-The default ceilings inherit `base_drive`: 0.50 m/s per linear axis and 45°/s
-(0.785 rad/s) in yaw. The servo config can lower either ceiling. Acceleration
-step bounds use configured acceleration / the
-20 Hz maximum input rate; a 10 Hz source therefore ramps more conservatively.
-The sink is rebased to zero for the first command and after each watchdog hold.
-Explicit zero axes stop immediately. Navi uses the configured chassis half-width
-of 0.33 m. The vendor CAD main `base_link` mesh spans about 0.454 m laterally;
-0.33 m includes margin for the chassis. The separate turning radius of 0.37 m
-comes from vendor Nav2. The footprint describes the chassis with its arms stowed.
+**查看最近一次故障。** `info.last_fault` 保存最近一次触发故障暂停或停车锁止的原因，初始为空字符串。同次停车中的重试不会覆盖最初原因。成功恢复后 `fault` 变为假、`error` 清空，`last_fault` 仍可查。正常暂停、停止和同一卡片重新启动会话也保留这条记录。新的故障会替换它。记录只存在于当前插件的内存中，重建插件或重启驱动后清空。历史记录不参与动作许可或恢复判断。
 
-Commands require finite generation and observation timestamps, source/sequence,
-matching mode/width, and TTL in `(0, 500]` ms. Expired, old-session, regressed,
-unsupported-axis and future-dated commands are rejected. A single latest-value
-inbox bounds backlog and input application is capped at 20 Hz. The output
-lease expires at the earliest command TTL, observation expiry or 300 ms of
-silence. An independent thread emits zeros, including after receiver exit;
-stop status remains unconfirmed if its output has no matched subscriber.
-Confirmed here means zero commands reached a matched ROS reader, not measured
-physical standstill. The vendor's own `cmd_vel_timeout` must be in `(0, 0.5]` s
-before real stream start; it provides the controller-side process-death backstop.
-No timeout parameter is changed by the card.
+**English quick guide.** Connect only Navi’s chassis `cmd` output to `base_servo`. Start in dry run, check the topic and mode with `info`, then test pause, stop and loss of input. Live output requires separate authorization and explicit deployment enablement. After a confirmed pause or stop, request `dry_run: false` with `confirm: true` and confirm each live start or resume separately. If `fault` is true, resolve the cause and verify physical safety before proceeding. `last_fault` retains the latest cause across sessions until the plugin is recreated. Three matched zero writes do not prove physical standstill.
 
-`base_drive`, `loco_relative_move`, `controlled_spatial` Nav2 goals and `base_servo` share an explicit
-chassis gate. Stream start/resume refuses an existing call motion, relative move, pending
-stop or Nav2 goal. A new explicit `base_drive` motion, `loco_relative_move` or Nav2 goal pauses the
-stream first and refuses handover if zero output is unconfirmed. Once paused,
-old queued commands cannot resume the stream. A Nav2 cancellation retains
-ownership until its terminal result. This arbitration covers this driver's
-cards; external vendor/remote-control publishers remain separate authorities.
+**实动必须另获授权。** 当前 Core 画布自动接线和项目启动支持空跑，不提供当次实动确认。保存设置、重连和模型的拆分工具均不提供 `confirm` 参数。需实测时，由已获授权的操作员使用 Agent Core 的 `POST /api/mcp/{mcp_id}/call`，请求体选择 `tool: base_servo`，下列参数逐次放在 `arguments` 中。也可使用受控的 MCP `tools/call`，指定 `name: base_servo`。确认值只接受布尔 `true`。它表达调用者本次确认，不能核验操作者身份，须限制调用端权限。
+
+**启动后读回 `info`。** `configured_dry_run` 表示当前配置，`dry_run` 表示实际生效模式。画布配置只提供 `dry_run: true`。若卡片已配置实动，新会话启动时显式传 `dry_run: true`（即使同时传入 `confirm: true`），或同时省略 `dry_run` 和 `confirm`，都只开启本次空跑。此时 `session_dry_run_override=true`，日志与 `warning` 会提示，原配置保持不变。暂停后直接恢复仍为空跑，停止并释放底盘后 `dry_run` 再次显示原配置。再次普通启动仍为空跑，显式请求 `dry_run: false` 又缺少确认则报错。
+
+重复 `start` 和 `resume` 均不能更改当前模式、接线或已绑定的实例。空跑和实动会话都可省略话题以沿用原订阅，例如 `/navi/chassis`。即使再次明确提供 `confirm: true`，也不会回退到默认话题。提供话题时须与原订阅一致，空字符串和空列表仍被拒绝。换线前先停止。切换模式前先暂停或停止并确认零速，再按下列步骤配置。接线错误、模式冲突或显式实动请求缺少确认仍会报错，Core 可能回滚项目。实动准备包含控制器服务和接收进程的等待。若调用超时，先用 `info` 核对会话状态、接线和底盘占用，勿直接重试。
+
+- 先用 `action: info` 核对当前话题和设置。停止或暂停并确认零速后，关闭空跑时在同一次调用传 `action: config`、`dry_run: false` 和 `confirm: true`。核对返回的 `dry_run` 和 `rotate_only`。此步不启动底盘。
+- 实动启动每次都需 `action: start`、实际接线的 `input_topic` 和新的 `confirm: true`。实动恢复每次都需 `action: resume` 和新的 `confirm: true`。建议两种调用同时传预期的 `dry_run`、`rotate_only`，防止 Core 在调用前恢复旧设置引起不一致。若保存的 `dry_run: true` 被恢复，显式要求实动的请求会因冲突被拒绝。核对已保存设置及 `info`，勿反复启动。检查卡片自身的 `state`、`error` 和 `dry_run`，HTTP 成功或 `ready` 均不能证明已开启实动。
+- `pause`、`stop`、`info` 和切回空跑无需确认。试验结束后停止并核对 `stop_confirmed`，再用 `config` 恢复 `dry_run: true`。
+
+伺服、定时移动和相对移动都依赖挂载中 `plugins.base_drive` 的速度上限 `max_linear_mps` 和 `max_angular_deg_s`。限值缺失、非正或无效时，启动日志会指出缺项并跳过依赖它的卡，其他工具仍可注册。即使相对移动卡单独配置了速度上限，也须核对底盘的两项总限值。若工具列表中找不到已启用的相对移动卡，检查启动日志中的 `Skipping loco_relative_move` 和对应配置项。只有定时移动卡还要求 `max_duration_s`。请核实现场限值并修正挂载，驱动不会代填运动上限。
+
+旧挂载已启用 `base_drive`、速度上限有效但缺 `base_servo.enabled` 时，伺服卡可见且 `info.dry_run_only` 为真。已有 `dry_run: false` 会打印告警并保持空跑，`config` 和 `start` 都不能解锁实动。获得实动授权后，须在部署配置显式设定 `base_servo.enabled: true`，同时核实原有 `dry_run` 设置，再重启生效。
+
+旧挂载只有 `radius` 和 `half_width`、没有 `shape` 时也会映射 `turn_radius_m`。挂载缺少 `footprint`、留空、填 `null` 或 `{}` 时，卡片省略该声明。Navi 保留自身的保守半宽（本次对照的 Core 为 0.35 米），并报告车身声明缺失。`false` 和 `0` 属于错误的尺寸类型，不等于未填写。若尺寸声明类型错误、不完整、相互冲突或数值非法，驱动会在日志中报告 `Skipping base_servo`，仅跳过这张卡，其他工具仍可注册。请检查挂载并重启，系统不会替换无效的限值。
+
+Core 的标准 `twist` 命令不带顶层 `frame` 或 `frame_id`。Navi 周期回显的 `control_interface.frame` 应为 `base_link`，普通命令无需携带回显。若发送端附加坐标系字段，卡片会逐一核对顶层与 `control_interface` 内的 `frame` 和 `frame_id`，任何显式声明均须为 `base_link`。使用里程计标识 `body` 或地图坐标系 `map` 的命令会被拒绝。
+
+命令顶层、`control_interface` 回显以及两处的 `groups` 各分组若有声明，`format` 须为 `control/velocity`，`resource` 须为 `base`，`frame` 和 `frame_id` 须为 `base_link`。端口 0 也可能承载头部纯偏航，任一处冲突都会拒绝。旧版缺目标声明时仍拒绝以 `/head_cmd` 结尾的话题和来自 `mcp__actucore__navi_head` 的消息。这两项名称检查只用于拒绝。待 Core #562 和驱动 #1082 已部署、所有发送端均要求逐帧声明 `format` 和 `resource` 且接收端拒绝缺项后，再一起移除。若话题和来源也无法区分，单凭六轴偏航数值不能辨别目标。显式单位应为 `m/s`、`rad/s` 和 `s`，回显中的协议、模式、轴数与轴序需和底盘一致。启动或恢复后只接收时间戳晚于切换毫秒的新帧。暂停期间保留各来源序号，空跑切换到实动也需新序号。如果上游重启并将序号归零，先停止再重新启动伺服会话。
+
+`info.rejected` 累计卡片未采纳的帧，包括序号过旧等丢弃。`info.adapter_rejected` 单列当前会话在进入共享库前的拒绝数。`info.sink_submit_errors` 单列本会话提交给共享库时抛出的输入类型或数值异常。两类拒绝各计一次，不计为写入故障。`info.holds` 记录保护动作，空闲或已暂停时重复暂停和停止不增加次数。`info.sink` 原样返回共享库统计，`counters.rejected` 和 `counters.dropped` 分别记录库内拒绝和丢弃。周期写入失败也会占用当前 50 毫秒输出时段。连续三次零速确认后，如果旧输出线程还未退出，`start` 会明确报错。等该线程退出后再启动。
+
+本次复用 AS2-W [#1062 的 8cd503a2](https://github.com/4paradigm/phanthymotus-driver/pull/1062/commits/8cd503a2122c62a2f77a9bf337e60dc55fbb343e) 中的 `common/control/sink.py` 和 `tests/test_control_sink.py`，两文件内容一致。此分支携带这份共享改动以便独立构建与评审。先合入 #1062，再对齐主线复核，避免覆盖共享库后续修订。Panther 显式启用 `reject_raw_bounds=True`，在仲裁和限步前拒绝原始速度越界。暂停后执行 `ControlSink.rearm` 推进最早可接受时间，保留原来源和序号记录。共享库默认行为不变。该项离线回归不能代替目标机器在 20 Hz 下的订阅稳定性与实际制动测试。
+
+### 底盘接口和联锁
+
+- 接收器使用独立的 FastDDS 进程，默认域 42。输入为 `motus.control/1` 的 `[vx, vy, vz, wx, wy, wz]`。仅支持 `vx`、`vy` 和 `wz`，其余三轴必须为零。实动输出沿用机器人域 0 已匹配的 `/cmd_vel` 或配置的备用通道。
+- 随包线速度单轴上限为 0.50 米/秒，偏航上限为 45 度/秒（约 0.785 弧度/秒）。伺服可降低上限。每步限幅为配置加速度除以预期输入频率，默认 10 Hz，最高 20 Hz。首帧和看门狗停车后从零限步，明确归零的轴直接归零。原厂 `base_link` 主体模型横向约 0.454 米，半宽声明含余量，转弯半径取自原厂 Nav2。
+- 指令必须有有效的生成时间、观测时间、来源、序号和模式，`ttl_ms` 大于 0 且不超过 500。只缓存最新一帧。命令有效期、观测有效期或 300 毫秒断流期限中任一先到，独立输出线程就会归零，接收进程退出也会触发停车。实动前检查控制器的 `cmd_vel_timeout` 大于 0 且不超过 0.5 秒，卡片不修改该参数。
+- 本驱动的 `base_drive`、`loco_relative_move`、`controlled_spatial` 和 `base_servo` 共用底盘互斥锁。定时移动、相对移动、停车或 Nav2 任务未结束时，伺服不可启动或恢复。发起定时移动、相对移动或导航目标会先暂停伺服，确认零速后才交接。取消 Nav2 目标须等到终态才释放。暂停保留订阅，停止才关闭接收器。外部原厂程序和遥控器不受此锁约束。
+- 相对移动查询控制器和订阅者时，正在使用的输出话题保持不变。原话题失去订阅者时，即使另一话题有读者，也不能用它确认原话题的零速写入。在相对移动预检或伺服归零期间调用 `loco_relative_move.stop_move` 或 `base_drive.stop` 会取消待交接的请求。执行中请按 `active_action_id` 核对动作，`stop_confirmed` 在动作结束前为假。
 
 ## Closed-loop relative displacement: loco_relative_move
 
@@ -405,12 +404,10 @@ instead of recording a size that becomes stale with the moving base image.
 These ROS packages can increase image size when absent from the base; no
 zero-growth claim is made. The follow-up review fix adds no packages or mounts.
 
-Physical capabilities are registered only when their plugin has
-`enabled: true`. Motion cards are declared as `type: actuator`, so Agent Core
-applies its platform-level execution confirmation; Panther does not expose or
-inject a second `confirm_motion` parameter. After confirmation, commands are
-still rejected unless live robot/controller state and configured limits pass
-their card-specific checks.
+Motion cards declare `type: actuator`. The continuous `base_servo` also checks
+the per-call `confirm` flag described above. A legacy mount can expose this
+card in dry-run only. Panther does not inject a `confirm_motion` parameter.
+Commands still require the card-specific readiness and limit checks.
 Arm and head commands
 also require a live `/robot_description`; missing limits cause a hard rejection
 rather than a guessed fallback. Base and arm movements are

@@ -399,7 +399,7 @@ class PantherDevice:
             self._base_servo.stop()
         if self._loco_relative_move is not None:
             self._loco_relative_move.close()
-        base_cfg = self._cfg.get("plugins", {}).get("base_drive", {})
+        base_cfg = self._drive_stop_config()
         stop_wait = (float(base_cfg.get("stop_match_timeout_s", 3.0))
                      + float(base_cfg.get("stop_publish_duration_s", 1.0)))
         self.cancel_drive("driver_shutdown", force=True, wait_s=stop_wait)
@@ -1069,8 +1069,18 @@ class PantherDevice:
             )
         if selected is None:
             raise RuntimeError(f"no Panther base command topic has subscribers: {counts}")
-        with self._drive_lock:
-            if self._drive_pub is None or self._drive_topic != selected:
+        # Preflight can run concurrently with a servo or a pending stop.
+        # A newly matched reader must not divert writes from the active route.
+        # Only the route selection itself needs both locks here.
+        # Keep _base_gate -> _drive_lock -> loco_relative_move._state_lock (is_active).
+        with self._base_gate, self._drive_lock:
+            if self._drive_pub is not None and (
+                (self._base_servo is not None and self._base_servo.owns_chassis)
+                or (self._loco_relative_move is not None and self._loco_relative_move.is_active())
+                or self._drive_action_id is not None or self._drive_stop_request is not None
+            ):
+                selected = self._drive_topic
+            elif self._drive_pub is None or self._drive_topic != selected:
                 self._drive_pub = self._node.create_publisher(
                     self._twist_type, selected, self._drive_qos
                 )
@@ -1104,9 +1114,15 @@ class PantherDevice:
                 "last_error": request.get("last_error"),
                 "message": "waiting for a matched subscriber before sending zero velocity"}
 
+    def _drive_stop_config(self) -> dict:
+        # Shutdown runs even when no base card could register. The existing
+        # defaults here apply to stopping only, never to motion limits.
+        cfg = self._cfg.get("plugins", {}).get("base_drive")
+        return cfg if isinstance(cfg, dict) else {}
+
     def _drive_stop_worker(self, request: dict) -> None:
         from geometry_msgs.msg import Twist
-        cfg = self._cfg["plugins"]["base_drive"]
+        cfg = self._drive_stop_config()
         rate = max(1.0, float(cfg.get("publish_rate_hz", 20.0)))
         duration = max(0.1, float(cfg.get("stop_publish_duration_s", 1.0)))
         repetitions = max(1, int(cfg.get("stop_repetitions", 5)))
@@ -1186,7 +1202,7 @@ class PantherDevice:
     def base_check_available(self, owner):
         """Called under _base_gate: a resource label alone is not a motor lock."""
         self.base_check_non_servo_available(owner)
-        if owner != "base_servo" and self._base_servo is not None and self._base_servo._reserved:
+        if owner != "base_servo" and self._base_servo is not None and self._base_servo.owns_chassis:
             raise RuntimeError("base_servo owns the chassis; confirm its stop first")
 
     def _verify_base_cmd_vel_timeout(self, card: str) -> None:
@@ -1205,6 +1221,11 @@ class PantherDevice:
                 raise RuntimeError(f"{card} requires controller cmd_vel_timeout in (0, 0.5] seconds")
         finally:
             self._node.destroy_client(client)
+
+    def base_route(self) -> str | None:
+        """Snapshot only. Keep _base_gate held across a chassis handover."""
+        with self._drive_lock:
+            return self._drive_topic
 
     def relative_move_prepare(self) -> tuple[str, dict[str, int]]:
         """Verify base motion readiness, active controller, cmd_vel_timeout, and matched /cmd_vel topic."""
@@ -1249,10 +1270,16 @@ class PantherDevice:
         return self._publish_base_twist(values[0], values[1], values[5])
 
     def drive(self, args: dict) -> dict:
-        if args.get("action", "move") == "move":
+        action = args.get("action", "move")
+        if action in ("start", "info"):
+            # A slow readiness check must not suspend the servo watchdog.
+            return self._drive_impl(args)
+        if action == "move":
             self._ensure_motion_ready()
+        if action in ("stop", "cancel") and self._loco_relative_move is not None:
+            # Do not wait behind a servo zero burst to veto a pending handover.
+            self._loco_relative_move.invalidate_preflight()
         with self._base_gate:
-            action = args.get("action", "move")
             if action in ("move", "stop", "cancel"):
                 if self._base_servo is not None:
                     self._base_servo.pause_for_explicit_command()
@@ -1340,7 +1367,7 @@ class PantherDevice:
                      completion_status: str = "cancelled",
                      completion_result: dict | None = None,
                      wait_s: float | None = None) -> dict:
-        cfg = self._cfg["plugins"]["base_drive"]
+        cfg = self._drive_stop_config()
         default_wait = (float(cfg.get("stop_match_timeout_s", 3.0))
                         + float(cfg.get("stop_publish_duration_s", 1.0)))
         pending = self._wait_for_pending_drive_stop(default_wait if wait_s is None else wait_s)
