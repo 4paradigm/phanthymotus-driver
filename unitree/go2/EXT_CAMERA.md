@@ -111,6 +111,107 @@ obstacle avoidance are downstream capabilities, not implemented by this sensor.
   The worker allows 10 seconds after `sensor.start` for both first frames;
   after both streams have arrived, its stream-stall deadline is 3 seconds.
 
+## Camera parameters (`camera_info`)
+
+`info` returns one `motus.camera/1` declaration for the instance's current
+output (`common/camera_info.py`, built by `camera_specs.py`), whether or not
+it is streaming. Consumers such as `measure` and `navi` join it by `topic`.
+
+- RealSense factory intrinsics are read once per camera on `config`/`start`,
+  in a short-lived process that only queries stream profiles
+  (`get_intrinsics()`); no stream is opened. `K`, `D` and the SDK distortion
+  model are declared with `source: derived-from-K`.
+- Depth and left infrared are the same 640x480 pixel grid and share the id
+  `unitree/go2/realsense_stereo`. RealSense color uses
+  `unitree/go2/realsense_color` with the intrinsics of the configured RGB
+  resolution. Because the ids differ, `navi` and `measure` refuse color
+  detections paired with this unregistered depth; detect on infrared instead.
+- Depth/infrared declare the message `frame_id`. As on
+  `deep_robotics/s10_pro`, depth says what it is registered to with
+  `vendor.registered_view: "infrared_left"` and `depth_aligned_to_rgb: false`,
+  not with `registration_to_color` (whose `unknown` `navi` reads as BLIND);
+  the differing color id is what refuses a color+depth pairing.
+  Every pipeline is `["unitree/go2/ext_camera"]`: the driver is the only stage.
+- Concurrent `config`/`start` calls share a probe per USB path and camera
+  serial. While the probe is in progress, other callers see `K: null` and
+  `camera_info_error` reporting the pending probe. Query `info` again for
+  the result. The driver checks the sysfs serial again after probing and on
+  `info`. A replacement camera on the same port gets no previous calibration.
+  Until probed, `camera_info_error` asks the operator to run `config` or `start`.
+  If the serial is unreadable, intrinsics stay unknown until the device can
+  be identified and probed on a subsequent `config`/`start`.
+- By default, depth and left IR keep the ROS node's current time in
+  `header.stamp` (`ros_now`). An absent or invalid mount leaves SDK clock
+  options untouched. Only a valid measured mount requests `global_time_enabled`
+  when supported. Only SDK `GLOBAL_TIME` qualifies as mapped camera time for
+  both streams (`source_capture_mapped`). `SYSTEM_TIME` alone does not establish
+  capture time. Both streams still publish frames with an unset (zero) stamp
+  when mapping fails. `info().last_timestamp` reports each stream's domain and
+  source (`unavailable` for an unmapped frame), or null before its first frame.
+- A plain USB camera, an RGB size without SDK intrinsics, or a failed probe is
+  declared with `K: null`, `source: unknown`; a probe failure is also reported
+  as `camera_info_error`. Once the child starts, the probe waits up to 5 s
+  for the result and normal exit combined, plus at most 0.5 s after a kill.
+  For 5 s after failure, calls for the same USB path and serial reuse the error
+  without blocking on another probe. The next `config` or `start` after that
+  interval retries.
+  Capture can still start without calibration. The probe timeout and retry
+  interval are both estimates.
+
+## Experimental camera mount (`body_mount`)
+
+Keep this disabled for navigation pending tilted-body verification.
+`realsense_mount` describes one camera. The driver counts the RealSense cameras
+it sees at startup and on every `config`/`start`. Once a second RealSense
+(including a replacement camera) has been seen, no mount is declared for any
+camera until the driver restarts. Running depth/infrared capture restarts without
+it, the reason is in `info().realsense_mount.error`, and a consumer such as `navi`
+must be rebound.
+
+`navi` drops floor pixels by height only when it knows where the camera is
+relative to the ground. Without that it stays in 2D camera mode, and on a
+walking Go2 the floor ahead reads as an obstacle ("前方被挡住了 … 前向制动").
+Following `deep_robotics/s10_pro/front_depth.py`, the depth output can declare
+a dynamic, ground-projected `motus.camera_mount/1`:
+
+- Set `plugins.ext_camera.realsense_mount` in `config.yaml` to the **measured**
+  lens position relative to the trunk centre (`base_link`): `forward_m`,
+  `left_m`, `up_m`, `pitch_down_deg`, and `measured_on`. Roll and yaw of the
+  mount are taken as zero. Extra keys (including roll and yaw) invalidate
+  the mount. Left at `null` (the default), nothing is declared
+  and `navi` says so in `degraded`; a malformed value is reported under
+  `info().realsense_mount.error` and treated the same way.
+- With a mount, the capture process subscribes `rt/sportmodestate` and, for
+  every depth frame, publishes on `<depth topic>/body_mount` (std_msgs/String
+  JSON, before the frame, same `stamp_ns` as its header) the transform
+  levelled by IMU roll/pitch and lifted by `body_height`. More than 100 ms
+  between DDS receipt and frame capture in either direction, a `body_height`
+  outside 0.10–0.60 m, or a missing feed yields `status: "unavailable"` with a
+  reason. Counts are in `info().body_mount`. The 100 ms pairing limit and the
+  0.10–0.60 m height range are estimates, not measurements. At 6 fps over USB 2,
+  just one frame of buffering (~167 ms) can exceed the 100 ms limit even while
+  state messages keep arriving.
+- **Once a mount is declared, navi requires a matching usable sample.**
+  It can wait or stop instead of switching to 2D. Repeated USB 2 queue
+  delays or unmapped timestamps can keep it waiting. A measured mount requires
+  USB 3 (15 fps); on USB 2 mounted frames may be unavailable. If DDS
+  initialization fails, every sample is unavailable until the capture process restarts.
+  Check `info().body_mount.error` and `last_reason`. To use 2D navigation,
+  set `realsense_mount` to `null`, restart the driver and rebind navi.
+- With a measured mount, depth and left infrared both declare
+  `timestamp_semantics: source_capture_mapped` and a `clock_reference`.
+  Both streams leave the stamp unset (zero) when capture time cannot be mapped.
+  A zero depth stamp marks the matching mount sample `unavailable`.
+  For a zero image stamp, `vop` omits `image_stamp` and still runs detection.
+- Enabling `realsense_mount` for navigation requires checking on the robot first
+  that the floor projects to about 0 m with the body level and tilted in both
+  pitch and roll. On 2026-12-21, pitch was verified on one Go2. On 2026-12-25,
+  roll was checked on one stand-locked Go2 with two feet of one side raised. At
+  IMU roll +5.1, +10.0 and -8.5 degrees, the floor projected through
+  `body_mount` stayed level within 0.8 degrees left to right, and would tilt by
+  9.6 to 19.2 degrees with the sign flipped. `accuracy_validated` stays
+  `false`.
+
 ## Build and verification
 
 The Dockerfile copies `realsense.py` and installs the official pinned

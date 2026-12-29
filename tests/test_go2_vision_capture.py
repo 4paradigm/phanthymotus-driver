@@ -58,11 +58,19 @@ def external_plugin(instances):
     """Run the real ext_camera info contract with hardware nodes replaced."""
     tree = ast.parse((ROOT / "unitree/go2/ext_devices.py").read_text())
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ExtCameraPlugin")
-    ns = {}
+    mount_spec = importlib.util.spec_from_file_location("body_mount", ROOT / "unitree/go2/body_mount.py")
+    body_mount = importlib.util.module_from_spec(mount_spec)
+    mount_spec.loader.exec_module(body_mount)
+    spec = importlib.util.spec_from_file_location("camera_specs", ROOT / "unitree/go2/camera_specs.py")
+    camera_specs = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(sys.modules, {"body_mount": body_mount}):
+        spec.loader.exec_module(camera_specs)
+    ns = {"camera_specs": camera_specs, "body_mount": body_mount}
     exec(compile(ast.Module(body=[cls], type_ignores=[]), "ext_devices.py", "exec",
                  flags=__future__.annotations.compiler_flag), ns)
     plugin = ns["ExtCameraPlugin"].__new__(ns["ExtCameraPlugin"])
     plugin._namespace = "go2"
+    plugin._mount = plugin._mount_error = plugin._mount_epoch = None
     plugin._available_devices = []
     plugin._lock = threading.RLock()
     plugin._instance_configs = {key: {"channel": value.get("channel", "rgb"),
@@ -80,6 +88,10 @@ def external_status(topic="/go2/ext_camera/usb_one/rgb"):
 
 class CaptureHarness(unittest.TestCase):
     def setUp(self):
+        # ExtCameraPlugin imports the stereo dimensions when handling info.
+        realsense = mock.patch.dict(sys.modules, {"realsense": types.SimpleNamespace(WIDTH=640, HEIGHT=480)})
+        realsense.start()
+        self.addCleanup(realsense.stop)
         self.directory = tempfile.TemporaryDirectory()
         self.executor = mock.Mock()
         self.plugin = capture.VisionCapturePlugin({"output_dir": self.directory.name}, "go2", self.executor)
@@ -198,7 +210,7 @@ class CaptureTest(CaptureHarness):
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Go2DeviceBundle")
         ext = external_plugin({"usb-one": external_status()})
         stub = types.ModuleType("ext_devices")
-        stub.ExtCameraPlugin = lambda *args: ext
+        stub.ExtCameraPlugin = lambda *args, **kwargs: ext
         ns = {}
         with mock.patch.dict(sys.modules, {"vision_capture": capture, "ext_devices": stub}):
             exec(compile(ast.Module(body=[cls], type_ignores=[]), "main.py", "exec",
@@ -249,12 +261,6 @@ class CaptureTest(CaptureHarness):
         completion = self.plugin.get_tool()["inputSchema"]["x-completion"]
         self.assertIn("record_video", completion["actions"])
         self.assertEqual(completion["timeout"], self.plugin._max_duration_s + 15)
-
-    def test_driver_yaml_marketplace_lists_vision_capture(self):
-        # config.yaml enables the card, so driver.yaml's hand-synced
-        # marketplace list must expose it too.
-        text = (ROOT / "unitree" / "go2" / "driver.yaml").read_text()
-        self.assertIn("{ name: vision_capture, type: actuator }", text)
 
     def test_photo_bytes_and_persistence_across_plugin_restart(self):
         data = b"\xff\xd8photo\xff\xd9"

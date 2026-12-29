@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CHILD_ENTRIES = {
     "unitree/go2/rpc_proxy.py": ["_rpc_worker"],
     "unitree/go2/device.py": ["_speaker_worker", "_run_camera_process"],
-    "unitree/go2/realsense.py": ["_capture"],
+    "unitree/go2/realsense.py": ["_probe", "_capture"],
     "unitree/go2/spatial.py": ["_slam_rpc_worker"],
     "unitree/go2/controlled_spatial.py": ["_slam_rpc_worker"],
     "unitree/go2/ext_devices.py": ["_run_ext_camera_process"],

@@ -14,6 +14,7 @@ import socket
 import struct
 from pathlib import Path
 
+from common.config_errors import ConfigErrorAdapter
 from common.vendor_runtime import run_driver
 from device import build_plugins
 
@@ -21,30 +22,12 @@ from device import build_plugins
 CONFIG_ERROR_TOOLS = frozenset({"loco_servo", "camera_front_depth"})
 
 
-class _ConfigErrorAdapter:
-    """Turn rejected config actions into ValueError so MCP returns a JSON-RPC error."""
-
-    def __init__(self, plugin):
-        self._plugin = plugin
-
-    def __getattr__(self, name):
-        return getattr(self._plugin, name)
-
-    def dispatch(self, action, args):
-        result = self._plugin.dispatch(action, args)
-        if (action == "config" and isinstance(result, dict)
-                and (result.get("ok") is False or result.get("state") == "error")):
-            tool_name = args.get("_tool_name", "tool") if isinstance(args, dict) else "tool"
-            raise ValueError(result.get("message") or f"{tool_name} configuration failed")
-        return result
-
-
 def wrap_config_error_plugins(plugins):
     wrapped = []
     for plugin in plugins:
         tools = plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()]
         if any(t.get("name") in CONFIG_ERROR_TOOLS for t in tools):
-            wrapped.append(_ConfigErrorAdapter(plugin))
+            wrapped.append(ConfigErrorAdapter(plugin))
         else:
             wrapped.append(plugin)
     return wrapped

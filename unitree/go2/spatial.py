@@ -1293,6 +1293,9 @@ class SpatialPlugin:
         from path_planner import PathPlanner
         self._planner = PathPlanner()
         self._nav_executing = False
+        self._nav_active_count = 0
+        self._nav_state_lock = threading.Lock()
+        self._servo = None
         self._nav_waypoints: list[tuple] = []
         self._nav_target_yaw: float = 0.0
 
@@ -1592,6 +1595,8 @@ class SpatialPlugin:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            with self._nav_state_lock:
+                self._nav_executing = False
             return {"state": "idle"}
         if action == "info":
             tool_name = args.get('_tool_name', '')
@@ -1964,6 +1969,14 @@ class SpatialPlugin:
 
         return {"error": f"Invalid step={step}, use 1 or 2"}
 
+    def attach_servo(self, servo) -> None:
+        self._servo = servo
+
+    def is_moving(self) -> bool:
+        with self._nav_state_lock:
+            active = self._nav_active_count > 0
+        return bool(self._nav_executing or active)
+
     def _navigate_with_planner(self, target_x: float, target_y: float, target_yaw: float,
                                tag_name: str | None = None) -> dict:
         """路径规划 + 导航。Buffer/planner 在 map 坐标系（bias 已应用到点云）。"""
@@ -2003,17 +2016,36 @@ class SpatialPlugin:
         self._node._last_map_publish_time = 0
         self._node._maybe_publish_full_map()
 
-        # 设置导航状态
-        self._nav_waypoints = waypoints
-        self._nav_target_yaw = target_yaw
-        self._nav_executing = True
-        self._node._nav_arrived.clear()
-        self._node._nav_error = None
-        if tag_name:
-            self._node.set_nav_target(tag_name)
+        # 设置导航状态；先在底盘生命周期锁内暂停 loco_servo，避免双写底盘。
+        def _arm_nav():
+            self._nav_waypoints = waypoints
+            self._nav_target_yaw = target_yaw
+            with self._nav_state_lock:
+                self._nav_executing = True
+                self._nav_active_count += 1
+            self._node._nav_arrived.clear()
+            self._node._nav_error = None
+            if tag_name:
+                self._node.set_nav_target(tag_name)
+
+        if self._servo is not None:
+            with self._servo.chassis_lifecycle:
+                error = self._servo.pause_for_explicit_command("spatial.navigate")
+                if error:
+                    return error
+                _arm_nav()
+        else:
+            _arm_nav()
 
         # 后台执行移动
-        threading.Thread(target=self._execute_waypoints, daemon=True).start()
+        try:
+            threading.Thread(target=self._execute_waypoints, daemon=True).start()
+        except Exception:
+            with self._nav_state_lock:
+                self._nav_active_count = max(0, self._nav_active_count - 1)
+                if self._nav_active_count == 0:
+                    self._nav_executing = False
+            raise
 
         return {
             "status": "navigating",
@@ -2094,27 +2126,28 @@ class SpatialPlugin:
         """
         final_goal = self._nav_waypoints[-1]
         last_replan_time = time.time()
+        arrived = False
 
         # 开启硬件避障 + 获取控制权
         try:
-            self._rpc_proxy.OA_SwitchSet(True)
-            self._rpc_proxy.OA_UseRemoteCommandFromApi(True)
-            print("[Spatial] Obstacle avoidance enabled, API control taken", flush=True)
-        except Exception:
-            pass
+            try:
+                self._rpc_proxy.OA_SwitchSet(True)
+                self._rpc_proxy.OA_UseRemoteCommandFromApi(True)
+                print("[Spatial] Obstacle avoidance enabled, API control taken", flush=True)
+            except Exception:
+                pass
 
-        def _check_slam():
-            if not self._node.is_slam_alive():
-                self._rpc_proxy.OA_Move(0, 0, 0)
-                self._nav_executing = False
-                self._node._nav_error = "SLAM service lost, navigation aborted"
-                self._node._nav_path_overlay = None
-                self._node._nav_arrived.set()
-                print("[Spatial] Navigation aborted: SLAM service lost", flush=True)
-                return True
-            return False
+            def _check_slam():
+                if not self._node.is_slam_alive():
+                    self._rpc_proxy.OA_Move(0, 0, 0)
+                    self._nav_executing = False
+                    self._node._nav_error = "SLAM service lost, navigation aborted"
+                    self._node._nav_path_overlay = None
+                    self._node._nav_arrived.set()
+                    print("[Spatial] Navigation aborted: SLAM service lost", flush=True)
+                    return True
+                return False
 
-        try:
             i = 0
             while i < len(self._nav_waypoints) and self._nav_executing:
                 if _check_slam():
@@ -2360,25 +2393,39 @@ class SpatialPlugin:
                     time.sleep(0.1)
 
             self._rpc_proxy.OA_Move(0, 0, 0)
-            self._rpc_proxy.OA_UseRemoteCommandFromApi(False)
 
             if self._nav_executing:
+                arrived = True
                 self._nav_executing = False
                 self._node._nav_arrived.set()
                 print("[Spatial] Navigation complete", flush=True)
-                # Keep path overlay visible for 5s after completion
-                time.sleep(5)
-                self._node._nav_path_overlay = None
 
         except Exception as e:
             print(f"[Spatial] Navigation error: {e}", flush=True)
             import traceback
             traceback.print_exc()
-            self._rpc_proxy.OA_Move(0, 0, 0)
+            try:
+                self._rpc_proxy.OA_Move(0, 0, 0)
+            except Exception:
+                pass
             self._nav_executing = False
             self._node._nav_error = str(e)
             self._node._nav_path_overlay = None
             self._node._nav_arrived.set()
+        finally:
+            try:
+                self._rpc_proxy.OA_UseRemoteCommandFromApi(False)
+            except Exception:
+                pass
+            with self._nav_state_lock:
+                self._nav_active_count = max(0, self._nav_active_count - 1)
+                if self._nav_active_count == 0:
+                    self._nav_executing = False
+
+        if arrived:
+            # Keep path overlay visible for 5s after completion (chassis is already released).
+            time.sleep(5)
+            self._node._nav_path_overlay = None
 
     def _try_replan(self, current_wp_idx: int, final_goal: tuple) -> bool:
         """检查剩余路径是否被阻挡，如果是则重新规划。返回 True 如果路径已更新。"""
