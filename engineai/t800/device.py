@@ -81,6 +81,12 @@ _BEST_EFFORT = QoSProfile(
     depth=3,
     durability=DurabilityPolicy.VOLATILE,
 )
+_BEST_EFFORT_ONE = QoSProfile(
+    reliability=ReliabilityPolicy.BEST_EFFORT,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    durability=DurabilityPolicy.VOLATILE,
+)
 _RELIABLE = QoSProfile(
     reliability=ReliabilityPolicy.RELIABLE,
     history=HistoryPolicy.KEEP_LAST,
@@ -6618,6 +6624,11 @@ class VisionPlugin:
         self._pub_node = Node("t800_vision_pub", context=ros2.ctx_core)
         ros2.executor_robot.add_node(self._sub_node)
         ros2.executor_core.add_node(self._pub_node)
+        self._ros2 = ros2
+        self._fast_sub_node = None
+        self._fast_executor = None
+        self._fast_thread: threading.Thread | None = None
+        self._fast_stop = threading.Event()
         self._running = False
         self._initialized = False
         self._enabled_tools: set[str] = set()
@@ -6735,20 +6746,54 @@ class VisionPlugin:
         self._cam_right_pub = self._pub_node.create_publisher(CompressedImage, self._cam_right_topic, _BEST_EFFORT)
         self._depth_pub = self._pub_node.create_publisher(self._image_type, self._depth_topic, _BEST_EFFORT)
         self._sub_node.create_subscription(
-            PointCloud2, self._topics["vision_cloud_raw"], self._on_cloud_raw, _BEST_EFFORT
+            PointCloud2, self._topics["vision_cloud_raw"], self._on_cloud_raw, _BEST_EFFORT_ONE
         )
         self._sub_node.create_subscription(
-            PointCloud2, self._topics["vision_cloud_slam"], self._on_cloud_slam, _BEST_EFFORT
+            PointCloud2, self._topics["vision_cloud_slam"], self._on_cloud_slam, _BEST_EFFORT_ONE
         )
-        self._sub_node.create_subscription(
-            CompressedImage, self._topics["vision_camera_left"], self._on_camera_left, _BEST_EFFORT
+        # Isolate low-latency camera/depth callbacks onto their own depth=1
+        # executor thread so 500Hz joint_state and 34k-point cloud callbacks on
+        # executor_robot never starve Navi observations past MAX_OBS_AGE_MS (500ms).
+        fast_node = self._sub_node
+        fast_exec = None
+        try:
+            import rclpy.executors as _rclpy_executors
+            if hasattr(_rclpy_executors, "SingleThreadedExecutor"):
+                fast_node = Node("t800_vision_fast_sub", context=self._ros2.ctx_robot)
+                fast_exec = _rclpy_executors.SingleThreadedExecutor(context=self._ros2.ctx_robot)
+                fast_exec.add_node(fast_node)
+                self._fast_sub_node = fast_node
+                self._fast_executor = fast_exec
+        except Exception:
+            fast_node = self._sub_node
+            fast_exec = None
+
+        fast_node.create_subscription(
+            CompressedImage, self._topics["vision_camera_left"], self._on_camera_left, _BEST_EFFORT_ONE
         )
-        self._sub_node.create_subscription(
-            CompressedImage, self._topics["vision_camera_right"], self._on_camera_right, _BEST_EFFORT
+        fast_node.create_subscription(
+            CompressedImage, self._topics["vision_camera_right"], self._on_camera_right, _BEST_EFFORT_ONE
         )
-        self._sub_node.create_subscription(
-            Image, self._topics["vision_depth"], self._on_depth, _RELIABLE
+        fast_node.create_subscription(
+            Image, self._topics["vision_depth"], self._on_depth, _RELIABLE_ONE
         )
+
+        if fast_exec is not None:
+            self._fast_stop.clear()
+
+            def _spin_fast() -> None:
+                while not self._fast_stop.is_set() and self._ros2.ctx_robot.ok():
+                    try:
+                        fast_exec.spin_once(timeout_sec=0.05)
+                    except Exception:
+                        break
+
+            self._fast_thread = threading.Thread(
+                target=_spin_fast,
+                daemon=True,
+                name="t800_vision_fast",
+            )
+            self._fast_thread.start()
         self._initialized = True
         self._enabled_tools.update(self._TOOL_NAMES)
 
