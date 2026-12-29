@@ -2,6 +2,7 @@
 
 import os
 import ssl
+import struct
 import threading
 from uuid import uuid4
 
@@ -11,7 +12,42 @@ from deep_robotics.lynx_m20.gas_sensor import env_flag
 FORMAT = "audio/pcm-16k"
 MESSAGE_TYPE = "audio_msgs/msg/AudioChunk"
 FRAME_BYTES = 640  # 20 ms, mono, signed 16-bit little endian, 16 kHz
+WIRE_BYTES = FRAME_BYTES // 4
 SYNC_WAIT = 1.5
+
+
+def _encode(sample):
+    # G.711 mu-law with 16-bit PCM input (bias 132 before segment selection).
+    mask = 255 if sample >= 0 else 127
+    x = min(32767, abs(sample) + 132)
+    segment = min(7, max(0, x.bit_length() - 8))
+    return ((segment << 4) | ((x >> (segment + 3)) & 15)) ^ mask
+
+
+def pcm_to_ulaw(pcm, *, volume=100):
+    if len(pcm) != FRAME_BYTES:
+        raise AudioConfigError("expected 20 ms Core PCM frame")
+    if volume == 0:
+        return b"\xff" * WIRE_BYTES
+    samples = struct.unpack("<320h", pcm)
+    # A two-sample average reduces, but cannot eliminate, aliasing above 4 kHz.
+    mono = ((samples[i] + samples[i+1]) // 2 for i in range(0, 320, 2))
+    if volume != 100:
+        mono = (int(sample * volume / 100) for sample in mono)
+    return bytes(map(_encode, mono))
+
+
+class AudioConfigError(ValueError):
+    """Safe, driver-defined configuration diagnostic."""
+
+
+class AudioDeviceError(OSError):
+    """Safe, driver-defined ISAPI diagnostic."""
+
+
+def public_error(exc):
+    # Network/library errors may contain credentials, paths, URLs or raw XML.
+    return str(exc) if isinstance(exc, (AudioConfigError, AudioDeviceError)) else type(exc).__name__
 
 
 def card_config(config, name):
@@ -50,6 +86,7 @@ class AudioActions:
         self._start_cancel = threading.Event()
         self._pending = set()
         self._gate = CompletionGate()
+        self._last_completion = None
 
     def start(self):
         # Bundle startup must not open a microphone or playback session.
@@ -65,6 +102,8 @@ class AudioActions:
         with self._start_intent_lock:
             if action in ("info", self.PREFIX):
                 result = self._info()
+                if self._last_completion:
+                    result["last_completion"] = dict(self._last_completion)
                 if self._pending:
                     result["state"] = "stopping" if "stop" in self._pending else "starting"
                 return result
@@ -99,7 +138,7 @@ class AudioActions:
                     else:
                         result.update(self._start_action(args, cancel))
             except Exception as exc:
-                result.update(state="error", error=type(exc).__name__)
+                result.update(state="error", error=public_error(exc))
             with self._start_intent_lock:
                 cancelled = action == "start" and cancel.is_set()
                 self._pending.remove(action)
@@ -109,7 +148,9 @@ class AudioActions:
                 status = "error" if result.get("state") == "error" else "completed"
                 if cancelled and status == "completed":
                     status = "cancelled"
-                acp_notify(action_id, status, result, self.PREFIX, retries=2, verify_hostname=True)
+                delivered = acp_notify(action_id, status, result, self.PREFIX, retries=2, verify_hostname=True)
+                with self._start_intent_lock:
+                    self._last_completion = {"action_id": str(action_id), "status": status, "delivered": delivered}
 
         try:
             threading.Thread(target=run, name=action_id, daemon=True).start()

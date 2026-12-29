@@ -25,7 +25,7 @@ class Tests(unittest.TestCase):
         with patch.object(card, "_open", side_effect=lambda *a, **k: (
                 release.wait(2), {"state": "running"})[1]), \
                 patch.object(audio_common, "SYNC_WAIT", 0.02), \
-                patch.object(audio_common, "acp_notify", side_effect=lambda *a, **k: notified.set()) as notify:
+                patch.object(audio_common, "acp_notify", side_effect=lambda *a, **k: notified.set() or False) as notify:
             self.assertIn("start", card.get_tool()["inputSchema"]["x-completion"]["actions"])
             result = card.dispatch("start", {"input_topic": "/pcm"})
             self.assertEqual("starting", result["state"])
@@ -41,6 +41,9 @@ class Tests(unittest.TestCase):
             self.assertTrue(notified.wait(1))
             notify.assert_called_once()
             self.assertEqual((result["action_id"], "completed"), notify.call_args.args[:2])
+            self.assertTrue(wait_for(lambda: card.dispatch("info", {}).get("last_completion")))
+            completion = card.dispatch("info", {})["last_completion"]
+            self.assertEqual(("completed", False), (completion["status"], completion["delivered"]))
 
     def test_stream_failure_releases_subscription_before_restart(self):
         card = self.card()

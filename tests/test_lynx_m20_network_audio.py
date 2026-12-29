@@ -178,6 +178,11 @@ class FailureTests(unittest.TestCase):
         transport.close()
         self.assertIsNone(transport.control)
 
+        self.assertEqual([], transport.cleanup_failures)
+        transport.cleanup_failures = ["close"]
+        transport.close()
+        self.assertEqual([], transport.cleanup_failures)
+
     def test_device_cleanup_retains_both_failures_without_private_details(self):
         from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
         transport=HikvisionTransport({})
@@ -250,7 +255,7 @@ class FailureTests(unittest.TestCase):
     def test_exact_config_restore(self):
         from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport, CHANNEL
         import xml.etree.ElementTree as ET
-        original=b"<TwoWayAudioChannel><enabled>false</enabled><audioCompressionType>G.711ulaw</audioCompressionType><audioInputType>LineIn</audioInputType><audioOutputType>LineOut</audioOutputType><speakerVolume>50</speakerVolume></TwoWayAudioChannel>"
+        original=b"<TwoWayAudioChannel xmlns='urn:device:audio' version='2.0'><enabled>false</enabled><audioCompressionType>G.711ulaw</audioCompressionType><audioInputType>LineIn</audioInputType><audioOutputType>LineOut</audioOutputType><speakerVolume>50</speakerVolume></TwoWayAudioChannel>"
         caps=b'<TwoWayAudioChannel><audioInputType opt="MicIn,LineIn"/><audioOutputType opt="Speaker,LineOut"/></TwoWayAudioChannel>'
         state={"raw":original,"opens":0,"closes":0}
         t = HikvisionTransport({"host": "127.0.0.1", "exclusive": True})
@@ -270,6 +275,7 @@ class FailureTests(unittest.TestCase):
             return raw,ET.fromstring(raw)
         t._xml=xml
         t.open()
+        self.assertEqual("{urn:device:audio}TwoWayAudioChannel", ET.fromstring(state["raw"]).tag)
         self.assertIn(b"MicIn",state["raw"])
         self.assertIn(b"Speaker",state["raw"])
         self.assertEqual(1,state["opens"])

@@ -21,7 +21,10 @@ class AudioConfigurationTests(unittest.TestCase):
         self.assertEqual(1, len(mounts))
         self.assertIs(mounts[0]["read_only"], True)
         self.assertEqual(f"/opt/phanthy-motus/drivers/{SERVICE}/hikvision", mounts[0]["source"])
-        self.assertIn("AGENT_CORE_CA_CERT=/run/secrets/hikvision/agent_core_ca.pem", service["environment"])
+        ca = "/opt/phanthy-motus/data/certs/cert.pem"
+        self.assertIn(f"AGENT_CORE_CA_CERT={ca}", service["environment"])
+        self.assertIn({"type": "bind", "source": ca, "target": ca, "read_only": True,
+                       "bind": {"create_host_path": False}}, service["volumes"])
 
     @patch.dict(os.environ, {}, clear=True)
     def test_service_env_only_overrides_audio_and_fails_closed(self):

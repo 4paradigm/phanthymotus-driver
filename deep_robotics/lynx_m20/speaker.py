@@ -3,7 +3,7 @@
 import re
 
 from common.vendor_runtime import action_schema, tool
-from deep_robotics.lynx_m20.audio_common import AudioActions, FORMAT, MESSAGE_TYPE
+from deep_robotics.lynx_m20.audio_common import AudioActions, public_error, FORMAT, MESSAGE_TYPE
 
 # The older Core file player uses a different label for the same byte layout.
 _PCM_FORMATS = frozenset((FORMAT, "pcm_16k_16bit_mono"))
@@ -131,7 +131,7 @@ class HikvisionSpeakerPlugin(AudioActions):
         except Exception as exc:
             self.stop(cancel_pending=False)
             self.error = ("core_audio_subscription_unconfirmed_restart_required"
-                          if self._bridge_fault() else type(exc).__name__)
+                          if self._bridge_fault() else public_error(exc))
             return {**self._info(), "state": "error"}
 
     def stop(self, *, cancel_pending=True):

@@ -172,6 +172,15 @@ class StreamingTests(unittest.TestCase):
                 self.assertEqual((0, 0, ORIGINAL), (state.opens, state.closes, state.config))
                 self.assertIsNone(audio.transport.original)
 
+            state.config = ORIGINAL.replace(b"LineIn", b"MicIn")
+            for card in plugins:
+                result = card.dispatch("start", {"input_topic": "/pcm"})
+                self.assertIn("baseline", result["last_error"])
+                self.assertEqual(0, state.opens)
+                with patch.object(audio.transport, "_session", side_effect=OSError("private")):
+                    result = card.dispatch("start", {"input_topic": "/pcm"})
+                    self.assertEqual("OSError", result["last_error"])
+
     def test_speaker_sends_unframed_g711_and_restores_device_configuration(self):
         with device_server() as (state, audio):
             try:

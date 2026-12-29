@@ -10,7 +10,6 @@ import ipaddress
 from concurrent.futures import CancelledError
 from pathlib import PurePosixPath
 import ssl
-import struct
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -18,7 +17,7 @@ import xml.etree.ElementTree as ET
 from requests import exceptions as http_errors
 from requests.adapters import HTTPAdapter
 
-from deep_robotics.lynx_m20.audio_common import FRAME_BYTES
+from deep_robotics.lynx_m20.audio_common import AudioConfigError, AudioDeviceError, public_error, FRAME_BYTES, WIRE_BYTES, pcm_to_ulaw
 from deep_robotics.lynx_m20.hikvision_client import credentials_from_config
 
 
@@ -28,13 +27,13 @@ def tls_settings(cfg):
     name = cfg.get("tls_server_name")
     if (not isinstance(name, str) or not name or len(name) > 253
             or any(c in name for c in "/\\:@?#\r\n")):
-        raise ValueError("invalid TLS server name")
+        raise AudioConfigError("invalid TLS server name")
     ca_file = cfg.get("tls_ca_file")
     if not isinstance(ca_file, str) or not ca_file:
-        raise ValueError("custom TLS identity requires mounted trust certificate")
+        raise AudioConfigError("custom TLS identity requires mounted trust certificate")
     ca = PurePosixPath(ca_file)
     if not ca.is_absolute() or ca.parent != PurePosixPath("/run/secrets/hikvision"):
-        raise ValueError("mount TLS trust certificate under /run/secrets/hikvision")
+        raise AudioConfigError("mount TLS trust certificate under /run/secrets/hikvision")
     return name, str(ca_file)
 
 
@@ -57,35 +56,14 @@ class DeviceTLSAdapter(HTTPAdapter):
         options["ssl_context"] = self.device_context
         return host, options
 
-WIRE_BYTES = FRAME_BYTES // 4
 # Core TTS begins with five 100 ms frames; retain that bounded prebuffer.
 MAX_QUEUE_FRAMES = 40
 MAX_QUEUE_AGE = MAX_QUEUE_FRAMES * 0.02  # One queue of 20 ms frames.
 CHANNEL = "/ISAPI/System/TwoWayAudio/channels/1"
 
 
-class AudioStreamEnded(OSError):
+class AudioStreamEnded(AudioDeviceError):
     """An established audio stream ended without an explicit stop."""
-
-
-def _encode(sample):
-    # G.711 mu-law with 16-bit PCM input (bias 132 before segment selection).
-    mask = 255 if sample >= 0 else 127
-    x = min(32767, abs(sample) + 132)
-    segment = min(7, max(0, x.bit_length() - 8))
-    return ((segment << 4) | ((x >> (segment + 3)) & 15)) ^ mask
-
-
-def pcm_to_ulaw(pcm, *, volume=100):
-    if len(pcm) != FRAME_BYTES:
-        raise ValueError("expected 20 ms Core PCM frame")
-    if volume == 0:
-        return b"\xff" * WIRE_BYTES
-    samples = struct.unpack("<320h", pcm)
-    mono = ((samples[i] + samples[i+1]) // 2 for i in range(0, 320, 2))
-    if volume != 100:
-        mono = (int(sample * volume / 100) for sample in mono)
-    return bytes(map(_encode, mono))
 
 
 def _name(node):
@@ -110,8 +88,11 @@ class HikvisionTransport:
         import requests
         from requests.auth import HTTPDigestAuth
         if not isinstance(self.config.get("credential_file", ""), str):
-            raise ValueError("invalid HIKMICRO credential file path")
-        values = credentials_from_config(self.config)
+            raise AudioConfigError("invalid HIKMICRO credential file path")
+        try:
+            values = credentials_from_config(self.config)
+        except (ValueError, OSError):
+            raise AudioConfigError("invalid credential file") from None
         name, ca_file = tls_settings(self.config)
         host = str(ipaddress.IPv4Address(self.config.get("host")))
         session = requests.Session()
@@ -129,16 +110,16 @@ class HikvisionTransport:
         headers = {"Content-Type": "application/xml"} if data is not None else {}
         with self._request(self.control, method, path, data=data, headers=headers, stream=True) as response:
             if response.status_code != 200:
-                raise OSError("ISAPI HTTP " + str(response.status_code))
+                raise AudioDeviceError("ISAPI HTTP " + str(response.status_code))
             raw = response.raw.read(65537, decode_content=True)
         if len(raw) > 65536:
-            raise ValueError("oversize ISAPI response")
+            raise AudioConfigError("oversize ISAPI response")
         if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
-            raise ValueError("unsupported ISAPI XML declaration")
+            raise AudioConfigError("unsupported ISAPI XML declaration")
         root = ET.fromstring(raw)
         status = _fields(root).get("statusCode")
         if (method == "PUT" or status is not None) and status not in ("0", "1"):
-            raise OSError("ISAPI operation rejected")
+            raise AudioDeviceError("ISAPI operation rejected")
         return raw, root
 
     def open(self, cancelled=None):
@@ -148,13 +129,13 @@ class HikvisionTransport:
 
         check_cancelled()
         if self.config.get("exclusive") is not True:
-            raise ValueError("exclusive device audio access must be explicitly configured")
+            raise AudioConfigError("exclusive device audio access must be explicitly configured")
         host = ipaddress.IPv4Address(self.config.get("host"))
         if self.config.get("scheme", "https") != "https":
-            raise ValueError("HIKMICRO audio requires HTTPS")
+            raise AudioConfigError("HIKMICRO audio requires HTTPS")
         volume = self.config.get("speaker_volume", 50)
         if type(volume) is not int or not 0 <= volume <= 70:
-            raise ValueError("speaker_volume must be an integer from 0 to 70")
+            raise AudioConfigError("speaker_volume must be an integer from 0 to 70")
         self.base = f"https://{host}"
         if self.opened or self.original is not None:
             raise RuntimeError("previous audio configuration restoration unresolved")
@@ -162,28 +143,32 @@ class HikvisionTransport:
         try:
             _, device = self._xml("GET", "/ISAPI/System/deviceInfo")
             if _fields(device).get("model") != "HM-TD5767T-7/W":
-                raise ValueError("unexpected HIKMICRO model")
+                raise AudioConfigError("unexpected HIKMICRO model")
             check_cancelled()
             raw, root = self._xml("GET", CHANNEL)
             original = _fields(root)
             if (_name(root) != "TwoWayAudioChannel" or original.get("enabled") != "false"
                     or original.get("audioCompressionType") != "G.711ulaw"):
-                raise ValueError("unexpected audio configuration or busy channel")
+                raise AudioConfigError("unexpected audio configuration or busy channel")
             # A crash can leave the temporary configuration on an idle device.
             # A matching target is not proof of ownership. Never adopt or reset it.
             if (original.get("audioInputType"), original.get("audioOutputType")) != ("LineIn", "LineOut"):
-                raise ValueError("unconfirmed channel baseline; check previous session")
+                raise AudioConfigError("unconfirmed channel baseline; check previous session")
             check_cancelled()
             _, caps = self._xml("GET", CHANNEL + "/capabilities")
             target = {"audioInputType": "MicIn", "audioOutputType": "Speaker", "speakerVolume": str(volume)}
             for key, value in list(target.items())[:2]:
                 node = next((n for n in caps.iter() if _name(n) == key), None)
                 if node is None or value not in node.attrib.get("opt", "").split(","):
-                    raise ValueError("device does not advertise required audio mode")
+                    raise AudioConfigError("device does not advertise required audio mode")
             check_cancelled()
             self.original = raw
             if root.tag.startswith("{"):
-                ET.register_namespace("", root.tag.split("}")[0][1:])
+                # Keep the camera's default namespace local to this outgoing XML.
+                ns = root.tag.split("}", 1)[0] + "}"
+                root.set("xmlns", ns[1:-1])
+                for element in root.iter():
+                    element.tag = element.tag.removeprefix(ns)
             for node in root:
                 if _name(node) in target:
                     node.text = target[_name(node)]
@@ -191,7 +176,7 @@ class HikvisionTransport:
             check_cancelled()
             _, check = self._xml("GET", CHANNEL)
             if any(_fields(check).get(k) != v for k, v in target.items()):
-                raise OSError("temporary audio configuration readback mismatch")
+                raise AudioDeviceError("temporary audio configuration readback mismatch")
             check_cancelled()
             # The device may apply the open even if its response is lost.
             self.opened = True
@@ -200,14 +185,15 @@ class HikvisionTransport:
             try:
                 self.close()
             except Exception as cleanup_error:
-                raise OSError(f"audio setup failed ({type(setup_error).__name__}); "
-                              "rollback unconfirmed") from cleanup_error
+                raise AudioDeviceError(f"audio setup failed ({public_error(setup_error)}), "
+                                       "rollback unconfirmed") from cleanup_error
             raise
 
     def close(self):
         """Do not discard the original configuration unless readback confirms it."""
         if self.control is None:
             if not self.opened and self.original is None:
+                self.cleanup_failures = []
                 return
             self.control = self._session()
         failures = []
@@ -224,7 +210,7 @@ class HikvisionTransport:
                 restored = _fields(current)
                 if _name(current) != "TwoWayAudioChannel" or any(
                         restored.get(k) != v for k, v in _fields(ET.fromstring(self.original)).items()):
-                    raise OSError("audio configuration restoration not verified")
+                    raise AudioDeviceError("audio configuration restoration not verified")
                 self.original = None
             except Exception:
                 failures.append("restore")
@@ -233,7 +219,7 @@ class HikvisionTransport:
         control, self.control = self.control, None
         control.close()
         if failures:
-            raise OSError("audio cleanup unconfirmed: " + ", ".join(failures))
+            raise AudioDeviceError("audio cleanup unconfirmed: " + ", ".join(failures))
 
     def transmit(self, stop, frame):
         import requests
@@ -241,7 +227,7 @@ class HikvisionTransport:
             # Obtain a Digest challenge before streaming the non-replayable body.
             with self._request(session, "GET", CHANNEL) as response:
                 if response.status_code != 200:
-                    raise OSError("audio output authentication rejected")
+                    raise AudioDeviceError("audio output authentication rejected")
             def frames():
                 deadline = time.monotonic()
                 while not stop.is_set():
@@ -260,7 +246,7 @@ class HikvisionTransport:
             try:
                 with session.send(prepared, timeout=(2, 3), allow_redirects=False, stream=True) as response:
                     if response.status_code != 200:
-                        raise OSError("audio output HTTP " + str(response.status_code))
+                        raise AudioDeviceError("audio output HTTP " + str(response.status_code))
                     if not stop.is_set():
                         raise AudioStreamEnded("audio output ended unexpectedly")
             except (requests.ConnectionError, requests.Timeout):
@@ -324,7 +310,7 @@ class AudioSession:
         try:
             self.transport.close()
         except Exception as exc:
-            failure = type(exc).__name__
+            failure = public_error(exc)
         with self._lock:
             self._cleanup_error = failure
             self._open = failure is not None
@@ -434,20 +420,21 @@ class AudioSession:
         except Exception as exc:
             # Only the transport may classify an expected network termination
             # during cancellation. An arbitrary worker error is never success.
-            state["last_error"] = type(exc).__name__
+            state["last_error"] = public_error(exc)
         finally:
             with self._lifecycle:
                 with self._lock:
                     self._workers.pop(direction)
+                    # The same lifecycle lock guards stop's lookup and cancel.
+                    # A worker selected for join can never enter the card hook.
+                    notify = on_failure if not cancel.is_set() else None
                     state["state"] = "stopping"
                     state["buffer_frames"] = 0
                 self._close_if_idle()
                 with self._lock:
                     state["state"] = "error" if state["last_error"] or self._cleanup_error else "idle"
-            # stop() joins only registered workers. Invoke card cleanup after
-            # removal and outside both locks so a simultaneous stop can finish.
-            if on_failure and not cancel.is_set():
-                on_failure()
+            if notify:
+                notify()
 
     def offer(self, pcm):
         with self._lock:
