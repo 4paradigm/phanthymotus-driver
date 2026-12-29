@@ -8,15 +8,14 @@ from contextlib import ExitStack
 from subprocess import PIPE, Popen
 
 from common.camera_info import build as camera_info
-from common.rtsp_jpeg import latest_jpeg_frames, rtsp_jpeg_command
 from common.snapshot_archive import terminate_process
 from common.vendor_runtime import tool
+from deep_robotics.lynx_m20.rtsp_jpeg import latest_jpeg_frames, rtsp_jpeg_command
 
 WIDTH, HEIGHT = 480, 360
 
 
 class M20CameraPlugin:
-    PREFIX = "camera"
     LIFECYCLE_STATES = {"info": "ready", "start": "running", "stop": "idle"}
     STARTUP_SECONDS, STALE_SECONDS = 10.0, 5.0
     STREAM_LOST = "RTSP stream stopped delivering frames"
@@ -24,7 +23,7 @@ class M20CameraPlugin:
     def __init__(self, nodes, namespace: str, name: str, url: str):
         from sensor_msgs.msg import CompressedImage
 
-        self.name, self.url = name, url
+        self.PREFIX, self.url = name, url
         self.core, self.native = nodes.core, nodes.native
         self.clock, self._image_type = nodes.robot.get_clock(), CompressedImage
         self.topic = f"/{namespace}/lynx_m20/{name}"
@@ -38,7 +37,7 @@ class M20CameraPlugin:
         self._thread = self._process = None
 
     def get_tool(self):
-        return tool(self.name, "sensor", f"山猫 M20 {self.name} JPEG 图像流", topic_out=self.topic_out)
+        return tool(self.PREFIX, "sensor", f"山猫 M20 {self.PREFIX} JPEG 图像流", topic_out=self.topic_out)
 
     def start(self): pass  # Only a canvas start request opens the camera.
 
@@ -57,7 +56,7 @@ class M20CameraPlugin:
                 self._startup_deadline = time.monotonic() + self.STARTUP_SECONDS
                 self._last_frame_at = self._last_error = self._publish_failure = None
                 self._stop.clear()
-                self._thread = threading.Thread(target=self._run, name=f"m20-{self.name}", daemon=True)
+                self._thread = threading.Thread(target=self._run, name=f"m20-{self.PREFIX}", daemon=True)
                 self._thread.start()
             stream, details = self._status()
         if stream == "stopping" and action == "start":
@@ -66,7 +65,7 @@ class M20CameraPlugin:
         result = dict(details, state=state, stream_state=stream, topic_out=self.topic_out)
         if action == "info":
             power = self.native.report(5)
-            side = "Front" if self.name == "camera_front" else "Back"
+            side = "Front" if self.PREFIX == "camera_front" else "Back"
             for key in ("PatrolDevice", "Items", "DevEnable", "Video", side):
                 power = power.get(key) if isinstance(power, dict) else None
             power_on = bool(power) if type(power) is int and power in (0, 1) else None
@@ -95,12 +94,12 @@ class M20CameraPlugin:
             self._retries = self._retries + 1 if error == previous_error else 1
             previous_error = error
             if not self._stop.is_set() and (self._retries == 1 or self._retries % 60 == 0):
-                print(f"[{self.name}] reconnecting ({self._retries}): {error!r}", flush=True)
+                print(f"[{self.PREFIX}] reconnecting ({self._retries}): {error!r}", flush=True)
             if self._stop.wait(1):
                 return
 
     def _read_pipe(self, proc):
-        # Check stderr first: a lost HEVC reference can still produce a valid JPEG.
+        # Fallback for HEVC reference loss that still yields a JPEG despite -xerror and -err_detect explode.
         pipes, log = [proc.stderr, proc.stdout], b""
         startup = time.monotonic() + self.STARTUP_SECONDS
         while not self._stop.is_set():
@@ -147,7 +146,7 @@ class M20CameraPlugin:
                 self._retries, announce = 0, True
             if announce or bool(failure) != bool(self._publish_failure):
                 status = f"publish failed: {failure[:180]!r}" if failure else "streaming"
-                print(f"[{self.name}] {status}", flush=True)
+                print(f"[{self.PREFIX}] {status}", flush=True)
             with self._lock:
                 self._last_frame_at, self._last_error, self._publish_failure = now, None, failure
 

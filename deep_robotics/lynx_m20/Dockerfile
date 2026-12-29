@@ -21,7 +21,7 @@ RUN pip3 install --no-cache-dir --no-deps --require-hashes --only-binary=:all: \
     "$ffmpeg" -hide_banner -decoders | grep -Eq '^[[:space:]]*V[^ ]* +hevc ' && \
     "$ffmpeg" -hide_banner -h demuxer=rtsp | grep -q -- '-timeout ' && \
     "$ffmpeg" -nostdin -v error -f lavfi -i color=size=16x16 -frames:v 1 -fps_mode vfr -c:v mjpeg -f image2pipe - >/dev/null
-COPY main.py device.py basic_server.py odom.py camera.py domain_bridge.py m20_model.py battery.py battery_plugin.py gas_sensor.py config.yaml driver.yaml fastdds-robot.xml.in /work/deep_robotics/lynx_m20/
+COPY main.py device.py basic_server.py odom.py camera.py rtsp_jpeg.py domain_bridge.py m20_model.py battery.py battery_plugin.py gas_sensor.py config.yaml driver.yaml fastdds-robot.xml.in /work/deep_robotics/lynx_m20/
 COPY resource/ /work/deep_robotics/lynx_m20/resource/
 COPY deploy/ /deploy/
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 RCUTILS_COLORIZED_OUTPUT=0 PYTHONUNBUFFERED=1 PYTHONPATH=/work

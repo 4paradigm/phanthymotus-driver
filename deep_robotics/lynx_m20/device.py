@@ -631,7 +631,7 @@ class M20StatePlugin:
 
     def __init__(self, nodes):
         self.nodes = nodes
-        self.streams = nodes.streams.copy()  # Snapshot the ROS cards before derived plugins register their outputs.
+        self.streams = nodes.streams
 
     def _topic_out(self, name):
         if name in self.nodes.status_topics:

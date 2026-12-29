@@ -152,6 +152,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         cards = bundle.get_all_tools()
                         extra = {"odometry", "navigation", "gas_sensor"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
+                        # Even when constructed after odom, state must not claim its tool.
+                        late_state = device.M20StatePlugin(nodes)
+                        self.assertNotIn("odom", {card["name"] for card in late_state.get_tools()})
                         for plugin in plugins:
                             if isinstance(plugin, (device.M20HibernatePlugin, device.M20MotionPlugin,
                                                    device.M20ProNavigationPlugin)):

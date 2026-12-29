@@ -332,6 +332,26 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertNotIn("create_timer(0.05, self._send_active_native_velocity)", source)
         self.assertNotIn("create_timer(0.1, self._publish_active_velocity)", source)
 
+    def test_camera_identity_enable_gate_and_native_power(self):
+        for name, disabled, side in (("camera_front", "camera_rear", "Front"),
+                                     ("camera_rear", "camera_front", "Back")):
+            nodes = Mock(is_pro=False, native=protocol.BasicServerClient({}), streams={},
+                         internal_streams={"motion_info": {"robot_topic": "/MOTION_INFO"}})
+            with (self.subTest(camera=name), patch.object(m20, "M20Nodes", return_value=nodes),
+                  patch.dict(sys.modules, {"sensor_msgs.msg": Mock(), "std_msgs.msg": Mock()})):
+                config = {disabled: {"enabled": False}, "battery": {"enabled": False}}
+                plugins = m20.build_plugins(config, "host", Mock())
+                card, = (p for p in plugins if isinstance(p, m20.M20CameraPlugin))
+                self.assertEqual(name, card.PREFIX)
+                self.assertEqual(name, card.get_tool()["name"])
+                topics = [c.args[1] for c in nodes.core.create_publisher.call_args_list]
+                self.assertNotIn(f"/host/lynx_m20/{disabled}", topics)
+                self.assertIsNone(card.dispatch("info", {})["power_on"])
+                for value, expected in ((1, True), (0, False), (2, None), ("1", None), (True, None)):
+                    items = {"DevEnable": {"Video": {side: value}}}
+                    nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 5, "Items": items}})
+                    self.assertIs(card.dispatch("info", {})["power_on"], expected)
+
     def test_camera_reconnects_after_worker_failure_and_missing_reference(self):
         from deep_robotics.lynx_m20 import camera
 
@@ -341,7 +361,7 @@ class LynxM20ContractTests(unittest.TestCase):
         with patch.dict(sys.modules, {"sensor_msgs.msg": messages}):
             card = camera.M20CameraPlugin(nodes, "host", "camera_front", "rtsp://camera")
         old, latest = b"\xff\xd8old\xff\xd9", b"\xff\xd8new\xff\xd9"
-        with (patch("common.rtsp_jpeg.ffmpeg_executable", return_value="/media/ffmpeg"),
+        with (patch("deep_robotics.lynx_m20.rtsp_jpeg.ffmpeg_executable", return_value="/media/ffmpeg"),
               patch.object(camera, "Popen") as spawn, patch.object(camera.select, "select") as ready,
               patch.object(card._stop, "wait", side_effect=[False] * 5 + [True]), patch("builtins.print") as log):
             process = spawn.return_value
@@ -686,6 +706,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         flush()
         flush()
         self.nodes.odom.publisher.publish.assert_called_once()
+        self.assertEqual("fresh", self.nodes.snapshot()["stream_status"]["odom"]["state"])
         sample = self.nodes.values["odom"]
         self.assertEqual([None, 3.125, None, None, None, 0], sample["twist"])
         self.assertEqual(received_ms, sample["stamp_ms"])

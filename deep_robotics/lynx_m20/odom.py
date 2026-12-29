@@ -16,7 +16,8 @@ class M20OdomPlugin:
         self.nodes, self._string_type = nodes, String
         topic = f"/{namespace}/lynx_m20/state/odom"
         self.topic_out = [{"topic": topic, "format": "state/odom"}]
-        nodes.streams[self.PREFIX] = dict(self.topic_out[0], **nodes.internal_streams["motion_info"])
+        # The state snapshot tracks this stream, but only this plugin registers the tool.
+        nodes.internal_streams[self.PREFIX] = dict(self.topic_out[0], **nodes.internal_streams["motion_info"])
         self.publisher = nodes.core.create_publisher(String, topic, 10)
         self.interface = build_interface(provides=["vx", "vy", "wz"], rate_hz=self.RATE_HZ,
                                          timing={"stamp_source": "received"})
@@ -56,7 +57,7 @@ class M20OdomPlugin:
         _, status = self.nodes.stream_snapshot(self.PREFIX)
         stream_state = "running" if status["state"] == "fresh" else status["state"]
         state = {"info": "ready", "start": "running"}.get(action, stream_state)
-        result = dict(self.nodes.streams[self.PREFIX], state=state, stream_state=stream_state,
+        result = dict(self.nodes.internal_streams[self.PREFIX], state=state, stream_state=stream_state,
                       stream_status={self.PREFIX: status}, topic_out=self.topic_out, odom_interface=self.interface)
         if "error" in status:
             result.update(state="error", error=status["error"])

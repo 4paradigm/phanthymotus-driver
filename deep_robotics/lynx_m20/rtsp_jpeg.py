@@ -1,4 +1,4 @@
-"""Low-latency RTSP capture using FFmpeg's MJPEG image pipe."""
+"""Lynx M20 low-latency HEVC capture using FFmpeg's MJPEG image pipe."""
 
 from common.ffmpeg import ffmpeg_executable
 

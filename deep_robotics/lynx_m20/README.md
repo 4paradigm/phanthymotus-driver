@@ -55,6 +55,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - M20 Pro 实测仅发送心跳即可收到 `1002:7`，其中 `Items.LocationStatus` 提供定位状态。该编号与厂商 JSON 示例一致，驱动也兼容协议表中的 `1007:3`。定位上报自 V1.1.8 起支持。
 - 首次上报前为 `waiting`，满 3 秒为 `stale`，错误或空上报清除该项。断线或连续两次超时清空缓存并重连。诊断见 `state.basic_server` 的 `reports`、`stale_reports` 和 `report_errors`。
 - `camera_front`、`camera_rear` 默认启用，可分别在 `config.yaml` 设置 `enabled: false`。启动后按需拉取 H.265 RTSP，等比缩放补边到 480×360 JPEG，最高 30 FPS，不补帧，断流自动重连。
+- 每路相机启动后各占用一个 FFmpeg 进程。双路并发的 CPU 占用和温度尚未实测。验收时需在两路持续出帧期间同步记录驱动容器 CPU 占用、GOS 温度及各路实际帧率。
 - 旧画布的 `video1`、`video2` 请分别改绑前后相机的 `image/jpeg` 话题。直接取 RTSP 地址使用 `read` 的 `source_url` 和 `source_format`。`info` 返回 `motus.camera/1`（视场角未知）和 `power_on`，实际出帧状态见 `stream_state`。
 
 ## 型号边界

@@ -216,6 +216,7 @@ class HibernateCardTests(unittest.TestCase):
         self.assertEqual("navigation", self.plugin._check()["actual_mode"])
         self.assertEqual("success", self.call("wake")["state"])
         self.assertEqual("mode_unconfirmed", self.call("hibernate")["reason"])
+        # Windows can give wake and the next report the same clock tick. Only a strictly newer report counts.
         with patch.object(time, "monotonic", return_value=self.plugin._woke_at + 0.1):
             native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"ControlUsageMode": 0}}})
             self.assertTrue(self.plugin._check()["sleep_ready"])
