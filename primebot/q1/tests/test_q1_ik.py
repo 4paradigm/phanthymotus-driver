@@ -1,3 +1,4 @@
+import json
 from threading import Event
 import unittest
 from unittest.mock import Mock
@@ -5,7 +6,7 @@ from unittest.mock import Mock
 import numpy as np
 
 from q1_ik import PLAN_SPEED_RAD_S, Q1IKCard, RATE_HZ, plan_circle
-from teleop_kinematics import Q1ArmKinematics
+from teleop_kinematics import DUAL_ARM_INDICES, JOINT_NAMES, Q1ArmKinematics
 
 
 class Q1IKTest(unittest.TestCase):
@@ -36,3 +37,27 @@ class Q1IKTest(unittest.TestCase):
         card._running = True
         self.assertFalse(card.dispatch("draw_circle", {"text": "右臂画园"})["ok"])
         card._publisher.publish.assert_not_called()
+
+    def test_trace_detects_a_completed_circle_and_rejects_a_stationary_wrist(self):
+        for follows in (True, False):
+            with self.subTest(follows=follows):
+                q = [0.0] * len(JOINT_NAMES)
+                for index, angle in zip(DUAL_ARM_INDICES[4:], [0.005, -0.203, 0.02, 1.047]):
+                    q[index] = angle
+                card = Q1IKCard("test", None, lambda: (q, None, 0.001), "/missing/q1.urdf")
+                card._cancel.wait = Mock()
+                card._message_type = lambda *, data: json.loads(data)
+
+                def publish(message):
+                    if follows:
+                        for index, angle in zip(DUAL_ARM_INDICES, message["values"]):
+                            q[index] = angle
+
+                card._publisher = Mock()
+                card._publisher.publish.side_effect = publish
+                card._draw()
+                result = card.dispatch("trajectory", {})
+                self.assertEqual(bool(result["closure"] and result["closure"]["ok"]), follows)
+                self.assertGreater(len(result["samples"]), RATE_HZ)
+                self.assertLessEqual(result["samples"][0]["observation_ms"],
+                                     result["samples"][0]["target_ms"])
