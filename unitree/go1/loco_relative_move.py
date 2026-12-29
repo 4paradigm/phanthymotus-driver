@@ -42,11 +42,11 @@ from common.snapshot_archive import CompletionGate, acp_notify as _common_acp_no
 CARD_LOCO_RELATIVE_MOVE = "loco_relative_move"
 
 # Go1 HighState.mode values permitted to start / continue closed-loop motion:
-#   0 = idle (Go1 default planted stand in HIGHLEVEL),
 #   1 = force_stand, 2 = walk, 6 = stand_up.
-# Modes 5 (stand_down), 7 (damp), 8 (recovery), 10 (jump_yaw), 11 (straight_hand)
-# are rejected.
-ADMITTED_MODES = frozenset({0, 1, 2, 6})
+# Mode 0 (idle) is excluded to stay consistent with LocoPlugin._POSTURE_SETTLED_MODES_LOCO
+# (fail-closed until standing is confirmed); modes 5 (stand_down), 7 (damp),
+# 8 (recovery), 10 (jump_yaw), 11 (straight_hand) are also rejected.
+ADMITTED_MODES = frozenset({1, 2, 6})
 
 _TROT_GAIT = 1
 _DEFAULT_MAX_CORRECTIONS = 3
@@ -746,12 +746,13 @@ class LocoRelativeMovePlugin:
         `Go1Bundle.dispatch()` remains the sole caller of every card's `dispatch()`
         for MCP traffic (peer-to-peer stop handoff uses the declared
         `peer.stop_for_handoff()` contract). Policy:
-        - Emergency posture-drop actions (`damp`, `stand_down`) skip the 3-4 s
-          `_confirm_stop()` standstill wait and bound `command_lock`/`_dispatch_lock`
-          waits to 0.2 s (still bounded by `SdkProxy`'s single IPC lock, up to 2 s
-          worst-case if a `snapshot()` RPC is stalled), latching `faulted` so the
-          worker never issues a trailing `stop_move()` that would overwrite the
-          emergency posture.
+        - Emergency posture-drop actions (`damp`, `stand_down`) preempt an active
+          `loco_relative_move` job only (not sibling `gesture`/`special_motion`
+          peers), skipping the 3-4 s `_confirm_stop()` standstill wait and bounding
+          `command_lock`/`_dispatch_lock` waits to 0.2 s (still bounded by
+          `SdkProxy`'s single IPC lock, up to 2 s worst-case if a `snapshot()` RPC
+          is stalled), latching `faulted` so the worker never issues a trailing
+          `stop_move()` that would overwrite the emergency posture.
         - Ordinary peer stop/interrupt actions (`stop`, `stop_move`,
           `interrupt_motion`, `interrupt_all`) run `_cancel_and_stop()` first to
           confirm standstill before handing off.
