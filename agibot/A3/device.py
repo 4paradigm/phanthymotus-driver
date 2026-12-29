@@ -934,10 +934,16 @@ class A3Nodes:
         sensor_qos = qos_profile_sensor_data
         self.loco_odometry = None
         self.leg_velocity = None
-        loco_enabled = config.get("plugins", {}).get("loco", {}).get("enabled")
-        if loco_enabled:
+        # Resolve once for the odometry subscription and both cards. In
+        # particular, a quoted YAML "false" must never enable motion.
+        loco = config.get("plugins", {}).get("loco", {})
+        switch = loco.get("enabled", False) if isinstance(loco, dict) else None
+        self.loco_enabled = switch is True
+        if not isinstance(switch, bool):
+            print("[loco] plugins.loco.enabled 必须是布尔值，已禁用 loco 和 loco_servo", flush=True)
+        if self.loco_enabled:
             servo = config["plugins"].get("loco_servo", {})
-            if loco_enabled is True and isinstance(servo, dict) and servo.get("enabled", True) is True:
+            if isinstance(servo, dict) and servo.get("enabled", True) is True:
                 self.leg_velocity = LegVelocityFeedback(LocoPlugin.CARD_LIMITS, LocoOdometry.MAX_AGE_S)
             try:
                 from nav_msgs.msg import Odometry
@@ -7515,7 +7521,7 @@ def build_plugins(config, namespace, ros2):
     # (not just broken at dispatch) when ros2_plugin_proto is absent — degraded
     # startup must expose no half-working command tools (5th PR review).
     wrapper_cmds = nodes.wrapper_available
-    if enabled("loco"):
+    if nodes.loco_enabled:
         if wrapper_cmds:
             plugins["loco"] = LocoPlugin(nodes)
         # The preview reads Core text and leg odometry, never command wrappers.

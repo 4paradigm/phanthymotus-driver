@@ -182,6 +182,19 @@ def test_explicit_preview_request_explains_parent_disablement(capsys):
     assert "[loco_servo]" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("value", ["true", "false", 1, 0, None])
+def test_non_boolean_loco_switch_never_registers_motion_or_preview(value, capsys):
+    plugins, transport = build(joints={"enabled": True}, loco={"enabled": value},
+                               loco_servo={"enabled": True})
+    nodes = plugins["joints"].nodes
+    assert "loco" not in plugins and "loco_servo" not in plugins
+    assert nodes.leg_velocity is None
+    assert ODOMETRY_TOPIC not in dict(nodes.robot.subscriptions)
+    assert nodes.locomotion_pub.published == [] and not transport.calls
+    log = capsys.readouterr().out
+    assert "plugins.loco.enabled" in log and "布尔" in log
+
+
 @pytest.mark.parametrize("settings", [{}, {"loco_servo": {"enabled": True}}])
 def test_preview_needs_no_command_wrapper_but_motion_cards_still_do(settings):
     with td.missing_ros_module("ros2_plugin_proto.msg"):
@@ -323,12 +336,12 @@ def odometry():
     nodes.robot.get_clock.return_value.now.return_value.nanoseconds = 2_000_000_000
 
     def receive(*, stamp_ns=1_950_000_000, vx=.1, vy=-.08, wz=.2,
-                frames=("odom", "pelvis"), stamp_parts=None):
+                frames=("odom", "pelvis"), stamp_parts=None, orientation_w=1.):
         msg = td.FakeMsg()
         msg.header.frame_id, msg.child_frame_id = frames
         msg.header.stamp.sec, msg.header.stamp.nanosec = stamp_parts or divmod(stamp_ns, 10**9)
         q = msg.pose.pose.orientation
-        q.w, q.x, q.y, q.z = 1., 0., 0., 0.
+        q.w, q.x, q.y, q.z = orientation_w, 0., 0., 0.
         msg.twist.twist.linear.x, msg.twist.twist.linear.y = vx, vy
         msg.twist.twist.angular.z = wz
         callback(msg)
@@ -350,6 +363,24 @@ def test_feedback_preserves_units_and_legacy_turn_state(odometry):
     assert [(axes[k]["value"], axes[k]["unit"]) for k in ("vx", "vy", "wz")] == [
         (.1, "m/s"), (-.08, "m/s"), (.2, "rad/s")]
     assert nodes.loco_odometry.rate_deg_s == pytest.approx(math.degrees(.2))
+
+
+@pytest.mark.parametrize(("fields", "status", "turn_sample"), [
+    ({"orientation_w": 0.}, "fresh", False),
+    ({"stamp_ns": 2_020_000_000}, "invalid", True),
+    ({"stamp_ns": 2_051_000_000}, "invalid", False),
+    ({"stamp_ns": 1_500_000_000}, "stale", False),
+])
+def test_twist_diagnostics_do_not_authorize_a_turn(odometry, fields, status, turn_sample):
+    receive, nodes = odometry
+    sample = receive(**fields)
+    assert sample["status"] == status
+    assert (nodes.loco_odometry is not None) is turn_sample
+    assert sample["orientation_checked"] is False and sample["standstill"] is None
+    if status == "invalid":
+        assert all(axis["value"] is None for axis in sample["axes"].values())
+    else:
+        assert sample["axes"]["vx"]["value"] == .1
 
 
 @pytest.mark.parametrize(("fields", "status"), [
@@ -380,6 +411,7 @@ def test_identical_odometry_stamp_does_not_refresh_age(odometry):
         duplicate = receive()
         assert duplicate["status"] == "stale" and duplicate["age_ms"] == 550
         assert duplicate["axes"]["vx"]["value"] == .1
+        assert all(axis["status"] == "stale" for axis in duplicate["axes"].values())
         assert receive(stamp_ns=1_960_000_000)["status"] == "fresh"
 
 

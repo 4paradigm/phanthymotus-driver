@@ -4,6 +4,8 @@
 
 先核对时钟。腿部里程计的 `header.stamp` 与驱动 ROS 节点的 `robot.get_clock()` 必须处在同一时间基准，跨主机部署需同步时钟。对同一帧记录接收时的节点时间、消息时间戳及二者之差，再核对 `age_ms`。时间差包含传输延迟，不能单凭它推算时钟偏差。消息时间比节点时间晚时反馈为 `invalid`，采样已超过 400 ms 时为 `stale`。此时先查时间源、同步和传输，禁止用收到消息的时间替换原始采样时间。尚无现场时钟偏差实测。
 
+预览只检查原坐标系的 `twist` 速度，`orientation_checked=false`。即使姿态四元数全零，速度也可能显示 `fresh`，不能据此判断姿态有效、允许转向或已停稳。底盘相对转向另需校验四元数和角速度，原控制逻辑允许消息时间领先节点最多 50 ms。若同一帧领先 20 ms，预览仍按未来时间拒绝。过期的有效读数保留作历史对照，整帧及对应速度轴均标为 `stale`。时间戳或坐标系无效、数据冲突时三轴值均为 `null`。
+
 > **预览会限制 Navi 的输出。** 启动时 Navi 读取这张卡的预览限值（`limits_source=preview_policy`）。前后速度上限为 0.5 m/s，横向为 0.3 m/s，偏航角速度上限为 0.75 rad/s。这些数值只用于联调，不能作为实动参数。请把 `cmd` 单独接到预览卡，确认没有实动卡订阅同一话题。换卡前先停止项目并断开预览连线。
 
 升级说明：中继健康检查每次重读 `status.json`，不再仅凭文件修改时间复用上一次读数。
@@ -11,7 +13,7 @@
 
 在画布中搜索 `loco_servo`，对照 Navi 的速度指令和腿部里程计。该卡固定空跑，不能接管底盘、发速度、制动或切换姿态。原有 `loco.move` 仍会驱动机器人。请勿用它测试预览。
 
-1. 驱动启动时读取 `config.yaml` 或 `CONFIG_PATH` 指向的配置。随包已开 `plugins.loco_servo.enabled`，旧挂载缺此开关也显示。关闭 `loco` 或关闭本卡时不注册。只读预览使用 Core 文本订阅和腿部里程计，缺少 `ros2_plugin_proto` 时仍可查看，此时实动卡 `loco` 和 `waist_control` 均不注册。改配置后下次启动生效，画布不能把预览改为实动。
+1. 驱动启动时读取 `config.yaml` 或 `CONFIG_PATH` 指向的配置。底盘总开关 `plugins.loco.enabled` 仅在值为布尔 `true` 时开启。缺项或明确关闭时不注册底盘和预览卡。字符串 `"true"`、`"false"` 或数字均会记录配置错误并关闭两卡。随包已开 `plugins.loco_servo.enabled`，在底盘开启时，旧挂载缺此开关也显示，明确关闭则隐藏预览。只读预览使用 Core 文本订阅和腿部里程计，缺少 `ros2_plugin_proto` 时仍可查看，此时实动卡 `loco` 和 `waist_control` 均不注册。改配置后下次启动生效，画布不能把预览改为实动。
 2. 将同一相机的 VOP 检测结果和深度图或深度摘要接入 Navi。只将 Navi 的 `cmd` 输出（`control/velocity`）接到本卡。不要接 `head_cmd`。未接、接多路或请求 `dry_run: false` 均应报错。
 3. 启动画布后查看 `info`，应看到 `state=ready`、`dry_run=true`、`physical_output=false`。查 `topic_in` 确认接线。A3 通过现有 Core 域订阅接收 `motus.control/1` 的 `twist`，检查来源、时效、序号和限值后更新 `accepted` 与 `preview`。依次为 vx、vy、vz（m/s）和 wx、wy、wz（rad/s）。预览的限幅和限步仅用于联调。
 4. 对照 `feedback` 中的 `/legged_odometry_node/legged_odometry` 原始反馈。三轴取自 `twist.twist.linear.x/y` 和 `angular.z`，按 `child_frame` 解释，不做坐标变换。`age_ms` 从采样时间算起，超过 400 ms 即过期。缺失、无效、同时间戳冲突、时间倒退及超出原 `loco` 卡限值分别报告。未标定三轴停稳阈值，`standstill` 始终未知。预览和反馈互不替代。

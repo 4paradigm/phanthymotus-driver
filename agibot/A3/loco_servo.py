@@ -63,6 +63,7 @@ class LegVelocityFeedback:
             else:
                 valid = type(value) in (int, float) and math.isfinite(value)
                 condition = ("missing" if value is None else "invalid" if not valid else
+                             "stale" if state == "stale" else
                              "over_limit" if not low <= value <= high else "in_range")
             axes[axis] = {"value": value if valid else None, "unit": "rad/s" if axis == "wz" else "m/s",
                           "status": condition, "card_limits": [low, high]}
@@ -73,7 +74,8 @@ class LegVelocityFeedback:
                 "age_ms": round(age * 1000, 3) if stamp and age is not None else None,
                 "max_age_ms": self._max_age_s * 1000, "parent_frame": frames[0],
                 "child_frame": frames[1], "axes": axes, "standstill": None,
-                "note": "仅报告腿部里程计原坐标系下的读数。范围来自 loco 卡，未标定停稳阈值。"}
+                "orientation_checked": False,
+                "note": "仅报告腿部里程计原坐标系下的速度，未校验姿态，不能判定可转向。范围来自 loco 卡，未标定停稳阈值。"}
 
 
 def build_preview(nodes):
