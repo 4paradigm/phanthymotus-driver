@@ -149,21 +149,9 @@ class PiperForceInteractPlugin:
         definition["multiInstance"] = False
         return [definition]
 
-    def _passive_read(self) -> tuple[dict | None, str | None]:
-        """Best-effort passive snapshot without opening CAN or blocking control."""
-        if not self.runtime.connection_lock.acquire(blocking=False):
-            return None, "CAN connection is changing; retry shortly"
-        try:
-            if self.runtime.closed or self.runtime.driver is None:
-                return None, "PiPER CAN receiver is not connected"
-            return self.runtime.driver.get_effort(), None
-        except Exception as exc:
-            return None, public_error(exc)
-        finally:
-            self.runtime.connection_lock.release()
-
     def _info(self) -> dict:
-        effort, effort_error = self._passive_read()
+        snapshot = self.runtime.read_effort_snapshot()
+        reason = next(iter(snapshot["reasons"].values()), None)
         with self._lock, self.runtime.lifecycle:
             running = self.runtime.active_card == PREFIX
             state = "ready" if self._started else "idle"
@@ -173,8 +161,8 @@ class PiperForceInteractPlugin:
                 "state": state,
                 "active_action": self.runtime.active_action if running else None,
                 "last_result": self.runtime.last_actions.get(PREFIX),
-                "effort": effort,
-                "effort_error": effort_error,
+                "effort": snapshot["effort"],
+                "effort_error": public_error(reason) if reason else None,
                 "motion_enabled": self.runtime.motion_enabled,
                 "motor_torque_released": False,
             }
@@ -255,41 +243,44 @@ class PiperForceInteractPlugin:
 
         baseline = []
         deadline = self._clock() + params["timeout_s"]
-        last_stamp = None
+        last_stamps = None
         consecutive = 0
         candidate = None
         since = None
         while self._clock() < deadline:
             snap = sample()
-            stamp = snap["feedback_time"]
-            if last_stamp is not None and stamp <= last_stamp:
+            stamps = snap["effort_timestamps"]
+            if stamps is None:
+                raise RuntimeError("Handover requires per-motor CAN timestamps")
+            # A partial update can invalidate a tug, but never confirm it.
+            if len(baseline) == BASELINE_SAMPLES:
+                delta, source = effort_delta_nm(snap, joints, grip)
+                if delta < params["threshold_nm"] or candidate != source:
+                    candidate = None
+            # The oldest timestamp can advance while the triggering axis
+            # stays frozen. Only count a complete new set of effort samples.
+            if last_stamps is not None and any(t <= prev for t, prev in zip(stamps, last_stamps)):
                 self._sleep(POLL_INTERVAL_S)
                 continue
-            last_stamp = stamp
+            last_stamps = stamps
             if len(baseline) < BASELINE_SAMPLES:
                 baseline.append(snap)
                 if len(baseline) == BASELINE_SAMPLES:
                     joints = [sum(axis) / BASELINE_SAMPLES for axis in
                               zip(*(item["joint_effort_nm"] for item in baseline))]
                     grip = sum(item["gripper_effort_nm"] for item in baseline) / BASELINE_SAMPLES
-            else:
-                delta, source = effort_delta_nm(snap, joints, grip)
+            elif delta >= params["threshold_nm"]:
                 now = self._clock()
-                if delta < params["threshold_nm"]:
-                    candidate = None
-                else:
-                    if candidate != source:
-                        candidate, since, consecutive = source, now, 0
-                    consecutive += 1
-                    if (now < deadline and consecutive >= params["confirm_samples"]
-                            and now - since >= params["confirm_duration_s"]):
-                        break
+                if candidate is None:
+                    candidate, since, consecutive = source, now, 0
+                consecutive += 1
+                if (now < deadline and consecutive >= params["confirm_samples"]
+                        and now - since >= params["confirm_duration_s"]):
+                    break
             self._sleep(POLL_INTERVAL_S)
         else:
             raise TimeoutError("Timed out waiting for sustained contact")
 
-        if self._clock() >= deadline:
-            raise TimeoutError("Timed out waiting for sustained contact")
         self._check_motion()
         ready_to_move(driver.get_state())
         current = driver.get_gripper()
@@ -298,6 +289,8 @@ class PiperForceInteractPlugin:
         if (target <= current.width_mm if action == "handover_give" else target >= current.width_mm):
             raise ValueError("Target width conflicts with the handover direction")
         self._check_motion()
+        if self._clock() >= deadline:
+            raise TimeoutError("Handover deadline expired before gripper motion")
         actual = driver.move_gripper(
             target, params["torque_nm"], require_permission=self.runtime.require_motion_permission,
             stall_timeout_s=params["stall_timeout_s"],

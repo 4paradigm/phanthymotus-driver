@@ -70,7 +70,9 @@ the setup changes. Polling and baseline sizes remain estimates.
 Start the card with the arm pre-positioned. Each `handover_give` (open) or
 `handover_receive` (close) requires manual motion permission and explicit
 `workspace_clear=true`. Confirm that fingers are clear of the gripper.
-The card samples a baseline and waits for consecutive fresh effort changes.
+Each baseline and trigger sample requires new timestamps from all six
+high-speed motor frames and the gripper. An SDK with only an aggregate
+timestamp supports passive telemetry but cannot trigger a handover.
 Receive also requires a deployment-only stall_timeout_s. Measure the
 longest normal startup and closing pause under supervision. Select a
 no-progress window above that pause and below the 5 s travel deadline.

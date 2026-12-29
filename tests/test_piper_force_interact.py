@@ -193,6 +193,9 @@ class PiperForceInteractTests(unittest.TestCase):
         card = PiperForceInteractPlugin(_FakeRuntime(driver))
         self.assertEqual(card.dispatch("start", {})["state"], "ready")
         self.assertIsNotNone(card.dispatch("read_effort", {})["effort"])
+        with self.assertRaisesRegex(RuntimeError, "per-motor"):
+            card.dispatch("handover_give", dict(workspace_clear=True))
+        self.assertFalse(driver.gripper_moves)
         driver.arm.time_stamp -= 1
         with self.assertRaisesRegex(RuntimeError, "stale"):
             card.dispatch("read_effort", {})
@@ -237,6 +240,44 @@ class PiperForceInteractTests(unittest.TestCase):
                     card.dispatch(action, {"workspace_clear": True, field: value})
                 profile[field] = value
         self.assertFalse(runtime.driver.gripper_moves)
+
+    def test_one_cached_tug_cannot_be_counted_as_multiple_samples(self):
+        driver = _FakeDriver(now=10.)
+        elapsed = [0.]
+        def advance(dt):
+            elapsed[0] += dt
+            driver.refresh_timestamps(10. + elapsed[0] - .2)
+            if elapsed[0] >= .1:
+                driver.arm.efforts_milli[2] = 950
+                # J3 stays frozen while older frames catch up to it.
+                driver.arm.frame_times[HIGH_SPD_CAN_IDS[2]] = 10.1
+        driver.refresh_timestamps(9.8)
+        card = PiperForceInteractPlugin(_FakeRuntime(driver), clock=lambda: elapsed[0], sleeper=advance)
+        with patch("time.time", new=lambda: 10. + elapsed[0]):
+            card.dispatch("start", {})
+            with self.assertRaisesRegex(RuntimeError, "stale"):
+                card.dispatch("handover_give", dict(workspace_clear=True, timeout_s=1.))
+        self.assertFalse(driver.gripper_moves)
+
+    def test_partial_update_can_break_a_tug(self):
+        driver = _FakeDriver()
+        ticks = [0]
+        def advance(dt):
+            ticks[0] += 1
+            previous = driver.arm.frame_times[HIGH_SPD_CAN_IDS[0]]
+            driver.refresh_timestamps()
+            if ticks[0] >= 5:
+                # J3 drops below threshold when J1 has no new feedback.
+                gap = ticks[0] % 3 == 0
+                driver.arm.efforts_milli[2] = 200 if gap else 950
+                if gap:
+                    driver.arm.frame_times[HIGH_SPD_CAN_IDS[0]] = previous
+        card = PiperForceInteractPlugin(_FakeRuntime(driver), clock=lambda: ticks[0] * .02,
+                                        sleeper=advance)
+        card.dispatch("start", {})
+        with self.assertRaises(TimeoutError):
+            card.dispatch("handover_give", dict(workspace_clear=True, timeout_s=1.))
+        self.assertFalse(driver.gripper_moves)
 
     def test_short_or_alternating_spikes_do_not_open(self):
         driver = _FakeDriver()

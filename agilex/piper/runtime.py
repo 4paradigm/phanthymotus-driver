@@ -352,13 +352,23 @@ class PiperRuntime:
     def read_gripper_snapshot(self):
         return self._read_passive_feedback({"gripper": None, "reasons": {}}, include_arm=False)
 
-    def _read_passive_feedback(self, result, *, include_arm):
+    def read_effort_snapshot(self):
+        return self._read_passive_feedback({"effort": None, "reasons": {}},
+                                           include_arm=False, effort_only=True)
+
+    def _read_passive_feedback(self, result, *, include_arm, effort_only=False):
         if not self.connection_lock.acquire(blocking=False):
             result["reasons"]["connection"] = "连接正在变更，本次监控读取不等待"
             return result
         try:
             if self.driver is None or self.closed:
                 result["reasons"]["connection"] = "驱动已停止" if self.closed else "尚未连接；监控不会另开 CAN"
+                return result
+            if effort_only:
+                try:
+                    result["effort"] = self.driver.get_effort()
+                except Exception as exc:
+                    result["reasons"]["effort"] = str(exc)
                 return result
             try:
                 result["gripper"] = fresh_gripper(self.driver.get_gripper())

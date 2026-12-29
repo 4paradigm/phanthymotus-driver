@@ -221,6 +221,9 @@ class PiperDriver:
             "control_mode": arm_state.control_mode,
             "error_code": int(arm_state.error_code),
             "enabled": list(arm_state.enabled),
+            # An aggregate SDK stamp is enough for display only. Handover
+            # needs independent samples from all six axes and the gripper.
+            "effort_timestamps": [*high_times, grip.feedback_time] if len(high_times) == 6 else None,
             "feedback_time": feedback_time,
             "data_age_ms": data_age_ms,
             "timestamp_ms": int(round(feedback_time * 1000)),
