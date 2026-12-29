@@ -320,6 +320,7 @@ class LocoRelativeMovePlugin:
             status,
             result,
             log_prefix='[RelativeMotion]',
+            dump_chunks_on_failure=True,
         )
 
     def _send_stop(self):

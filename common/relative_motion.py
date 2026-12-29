@@ -336,6 +336,8 @@ class RelativeController:
         # circular tolerance, without commanding ineffective small components.
         active = [i for i in range(2) if abs(errors[i]) > axis_deadband]
         if not active:
+            # Defensive guard for IEEE-754 rounding near 45 deg where distance > tol
+            # can still leave both rotated axis components <= tol / sqrt(2).
             active = [max(range(2), key=lambda i: abs(errors[i]))]
         if len(active) == 2 and self.speed < math.sqrt(2.0) * self.min_speed:
             active = [max(active, key=lambda i: abs(errors[i]))]
@@ -373,7 +375,7 @@ class RelativeController:
 
 
 class MotionTrace:
-    """Bounded rolling preview plus full diagnostic history on error; no per-tick stdout."""
+    """Bounded rolling preview plus capped full diagnostic history on error; no per-tick stdout."""
 
     def __init__(
         self,
@@ -382,12 +384,13 @@ class MotionTrace:
         settings: dict,
         *,
         time_basis: str = "local_callback_receive; source_capture_time_unavailable",
+        max_full_records: int = 3000,
     ):
         self.started = time.monotonic()
         self.wall_time = time.time()
         self.records: deque = deque(maxlen=400)
         self.total = 0
-        self.all_records: list = []
+        self.all_records: deque = deque(maxlen=max_full_records)
         self.initial = dict(initial)
         self.target = dict(target)
         self.settings = dict(settings)
@@ -411,6 +414,7 @@ class MotionTrace:
                 return [clean(v) for v in value]
             return value
 
+        selected = list(self.all_records) if full else list(self.records)
         return clean({
             "version": 1,
             "started_unix_s": self.wall_time,
@@ -420,8 +424,8 @@ class MotionTrace:
             "requested_target": self.target,
             "settings": self.settings,
             "record_count": self.total,
-            "dropped_records": 0 if full else max(0, self.total - len(self.records)),
-            "records": self.all_records if full else list(self.records),
+            "dropped_records": max(0, self.total - len(selected)),
+            "records": selected,
         })
 
 
@@ -433,6 +437,8 @@ def save_motion_diagnostics(
     *,
     extra_summary: dict | None = None,
     log_prefix: str = "[RelativeMotion]",
+    dump_chunks_on_failure: bool = False,
+    max_fallback_log_bytes: int = 16384,
 ) -> dict:
     """Persist motion diagnostics locally and keep the ACP summary below 600 chars."""
     if status != "error" and not result.get("error"):
@@ -480,14 +486,21 @@ def save_motion_diagnostics(
                 temporary.unlink(missing_ok=True)
             except OSError:
                 pass
-        chunks = [payload[i:i + 700] for i in range(0, len(payload), 700)]
+        payload_bytes = len(payload.encode("utf-8"))
+        chunk_count = (len(payload) + 699) // 700 if payload else 0
+        env_dump = os.environ.get("RELATIVE_MOTION_LOG_DIAGNOSTICS_FALLBACK", "").strip().lower() in (
+            "1", "true", "yes",
+        )
+        should_dump = env_dump or (dump_chunks_on_failure and payload_bytes <= max_fallback_log_bytes)
         print(
             f"{log_prefix} action_id={action_id} diagnostics_write_failed={str(exc)[:160]} "
-            f"chunks={len(chunks)}",
+            f"bytes={payload_bytes} chunks={chunk_count}",
             flush=True,
         )
-        for index, chunk in enumerate(chunks, 1):
-            print(f"[RelativeMotionData] {action_id} {index}/{len(chunks)} {chunk}", flush=True)
+        if should_dump:
+            chunks = [payload[i:i + 700] for i in range(0, len(payload), 700)]
+            for index, chunk in enumerate(chunks, 1):
+                print(f"[RelativeMotionData] {action_id} {index}/{len(chunks)} {chunk}", flush=True)
         summary["diagnostics_error"] = "Failed to save trace file; see container log"
         if len(json.dumps(summary, ensure_ascii=True)) > 560:
             summary = {

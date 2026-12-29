@@ -82,10 +82,12 @@ class LocoPlugin:
         self._move_busy_until = 0.0
         self._stop_unconfirmed = False
         self._pending_posture_mode = None
+        self._pending_posture_since = 0.0
 
     def is_busy(self, snapshot=None):
         with self._tlock:
             pending_mode = self._pending_posture_mode
+            pending_since = self._pending_posture_since
             base_busy = (self._stop_unconfirmed
                          or time.monotonic() < self._move_busy_until
                          or (self._thread is not None and self._thread.is_alive()))
@@ -102,11 +104,20 @@ class LocoPlugin:
                 except Exception:
                     snap = None
         if isinstance(snap, dict) and snap.get("fresh") is True:
+            snap_ts = snap.get("received_monotonic_s")
+            snap_is_newer = (
+                snap_ts is None
+                or pending_since <= 0.0
+                or (isinstance(snap_ts, (int, float))
+                    and not isinstance(snap_ts, bool)
+                    and float(snap_ts) >= pending_since)
+            )
             settled = _POSTURE_SETTLED_MODES_LOCO.get(pending_mode, frozenset({pending_mode}))
-            if snap.get("mode") in settled:
+            if snap_is_newer and snap.get("mode") in settled:
                 with self._tlock:
                     if self._pending_posture_mode == pending_mode:
                         self._pending_posture_mode = None
+                        self._pending_posture_since = 0.0
                 return False
         return True
 
@@ -145,6 +156,7 @@ class LocoPlugin:
             if confirmed:
                 self._move_busy_until = 0.0
                 self._pending_posture_mode = None
+                self._pending_posture_since = 0.0
         return confirmed
 
     def _cancel_timed(self):
@@ -304,6 +316,7 @@ class LocoPlugin:
         # settled mode or an explicit stop clears it; never expire by wall clock.
         with self._tlock:
             self._pending_posture_mode = mode
+            self._pending_posture_since = time.monotonic()
         try:
             reply = c.set_posture(mode)
         except Exception:

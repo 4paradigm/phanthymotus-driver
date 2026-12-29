@@ -107,12 +107,15 @@ plugins:
     # Default disabled in shipped config per motion-card safety policy; enable on verified Go1 robots.
     # Fails closed on non-standing HighState.mode admission ({0, 1, 2, 6} only; sit/crouch/damp are
     # rejected) and inherits shared MotionSafety.DEFAULTS from common/relative_motion.py:
-    # tilt_threshold_deg=25 / tilt_stop_deg=35 are conservative flat-ground quadruped trot limits
-    # (normal flat-floor Go1 trot pitch/roll stays well below 10 deg; >35 deg indicates tip-over or
-    # extreme slope), and speed_factor=1.5 + margins observed not to false-trip on unitree5990.
+    # tilt_threshold_deg=25 / tilt_stop_deg=35, speed_factor=1.5, and overspeed/stall timeouts are
+    # estimated conservative flat-ground quadruped trot limits (not false-tripped across the 4
+    # unitree5990 verification runs: +0.5 m forward, -0.3 m back, +0.2 m lateral, +90 deg turn).
+    # Note: read-only actuator cards without `x-resource` (`system_health`, `activity_monitor`)
+    # are exclusive against all resources in agent-core and will wait behind an active
+    # `loco_relative_move.move` (up to MAX_MOTION_SECONDS=120 s) rather than running concurrently.
     enabled: false
     allow_lateral: true
-    # Tightened from common/relative_motion.py defaults (0.08 m / 5.0 deg) after
+    # Measured/narrowed from common/relative_motion.py defaults (0.08 m / 5.0 deg) after
     # unitree5990 hardware runs converged cleanly within 4 cm / 2 deg with lateral enabled.
     position_tolerance_m: 0.04
     angle_tolerance_deg: 2.0

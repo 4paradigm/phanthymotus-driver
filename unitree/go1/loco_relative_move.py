@@ -324,12 +324,23 @@ class LocoRelativeMovePlugin:
 
         self.command_lock = threading.RLock()
         self.handoff_lock = threading.RLock()
+        self._epoch_lock = threading.Lock()
+        self._stop_epoch = 0
         self._arbitrator = BasePeerArbitrator(self.handoff_lock, self.command_lock)
         self._completion_gate = CompletionGate()
         self.active: dict | None = None
         self.faulted = False
         self.closed = False
         self.last_result: dict | None = None
+
+    def _bump_stop_epoch(self) -> int:
+        with self._epoch_lock:
+            self._stop_epoch += 1
+            return self._stop_epoch
+
+    def _current_stop_epoch(self) -> int:
+        with self._epoch_lock:
+            return self._stop_epoch
 
     def response_sent(self, action_id: str) -> None:
         """Release a terminal ACP callback after the MCP caller receives action_id."""
@@ -536,6 +547,8 @@ class LocoRelativeMovePlugin:
     def dispatch(self, action: str, args: dict | None) -> dict | None:
         if action == "info":
             return self._info()
+        if action == "move":
+            return self._dispatch_move(dict(args or {}))
         with self.handoff_lock:
             return self._dispatch(action, dict(args or {}))
 
@@ -543,6 +556,7 @@ class LocoRelativeMovePlugin:
         if action == "start":
             return {"state": "ready"}
         if action in ("stop", "stop_move"):
+            self._bump_stop_epoch()
             peer_stop_acknowledged_at = None
             if not self.busy:
                 for peer, peer_name in self._peer_entries:
@@ -581,15 +595,15 @@ class LocoRelativeMovePlugin:
                 # any unconfirmed stop stays latched internally in self.faulted.
                 return {"state": "idle"}
             return stop_result
-        if action != "move":
-            return None
+        return None
 
+    def _dispatch_move(self, args: dict) -> dict:
         try:
             target = self.plan(args)
         except (ValueError, TypeError, OverflowError) as exc:
             return {"ok": False, "code": "INVALID_ARGUMENT", "error": str(exc), "message": str(exc)}
 
-        # Fast local state checks under command_lock without any blocking SDK RPC.
+        # Fast local state checks outside handoff_lock and without any blocking SDK RPC.
         with self.command_lock:
             if self.closed:
                 return {"ok": False, "code": "SHUT_DOWN",
@@ -609,9 +623,12 @@ class LocoRelativeMovePlugin:
             if target["x"] == 0.0 and target["y"] == 0.0 and target["yaw"] == 0.0:
                 return {"ok": True, "ret": 0, "card": self.PREFIX,
                         "state": "idle", "noop": True}
+            move_stop_epoch = self._current_stop_epoch()
 
-        # Fetch one SDK snapshot outside command_lock and reuse it for both peer busy
-        # checks (so LocoPlugin.is_busy makes zero extra RPCs) and pose/admission checks.
+        # Fetch one SDK snapshot outside BOTH handoff_lock and command_lock so an
+        # emergency damp/stand_down or stop_move never queues behind a 2 s SdkProxy
+        # snapshot RPC. Reuse the snapshot inside handoff_lock for peer checks and
+        # pose/admission checks (zero SDK RPCs under handoff_lock).
         snap_error: Exception | None = None
         snap: dict = {"fresh": False}
         if self._client is not None:
@@ -621,81 +638,89 @@ class LocoRelativeMovePlugin:
             except Exception as exc:  # noqa: BLE001
                 snap_error = exc
 
-        busy_peer, busy_reason = self._busy_peer_info(snapshot=snap)
-        if busy_peer:
-            detail = f"{busy_peer}: {busy_reason}" if busy_reason else f"{busy_peer} is running"
-            msg = f"Base is busy ({detail}); stop it first"
-            out = {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg,
-                   "owner": busy_peer}
-            if busy_reason:
-                out["peer_reason"] = busy_reason
-            return out
-
-        try:
-            if snap_error is not None:
-                raise snap_error
-            initial, snap = self._tracker.read_pose(snap=snap)
-            admission = self._check_admission(snap)
-            safety = MotionSafety(self.speed, self.yaw_speed, self.safety_config)
-            safety.check(initial, self._clock())
-        except SafetyViolation as exc:
-            return {
-                "ok": False,
-                "code": "PRECONDITION_FAILED",
-                "error": str(exc),
-                "message": str(exc),
-                "safety_reason": exc.reason,
-                **exc.details,
-            }
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "code": "INTERNAL_ERROR",
-                    "error": str(exc), "message": str(exc)}
-
-        with self.command_lock:
-            if self.closed:
-                return {"ok": False, "code": "SHUT_DOWN",
-                        "error": "loco_relative_move is shut down",
-                        "message": "loco_relative_move is shut down"}
-            if self.faulted:
-                msg = "Previous stop or safety check was not cleared; call stop_move first"
-                return {"ok": False, "code": "FAULT_LATCHED", "error": msg, "message": msg}
-            if self.busy:
-                msg = "loco_relative_move is already running"
+        with self.handoff_lock:
+            if self._current_stop_epoch() != move_stop_epoch:
+                msg = "Move admission was preempted by a concurrent stop or emergency action"
                 return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
-            in_flight = self._arbitrator.in_flight_owner()
-            if in_flight:
-                msg = f"Base is busy ({in_flight} is running); stop it first"
-                return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg,
-                        "owner": in_flight}
 
-            now = self._clock()
-            action_id = f"go1_rel_{uuid4().hex[:8]}"
-            self._completion_gate.open(action_id)
-            job = {
-                "id": action_id,
-                "cancel": threading.Event(),
-                "preempted_by_emergency": threading.Event(),
-                "motion_done": threading.Event(),
-                "stop_confirmed": False,
-                "deadline": now + self.MAX_MOTION_SECONDS,
-                "initial": initial,
-                "safety": safety,
-                "admission": admission,
-            }
-            self.active = job
+            busy_peer, busy_reason = self._busy_peer_info(snapshot=snap)
+            if busy_peer:
+                detail = f"{busy_peer}: {busy_reason}" if busy_reason else f"{busy_peer} is running"
+                msg = f"Base is busy ({detail}); stop it first"
+                out = {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg,
+                       "owner": busy_peer}
+                if busy_reason:
+                    out["peer_reason"] = busy_reason
+                return out
+
             try:
-                worker = threading.Thread(
-                    target=self._run,
-                    args=(job, target),
-                    daemon=True,
-                    name=f"go1_rel_{job['id']}",
-                )
-                job["worker"] = worker
-                worker.start()
-            except Exception:
-                self.active = None
-                self._completion_gate.close(action_id)
-                raise
+                if snap_error is not None:
+                    raise snap_error
+                initial, snap = self._tracker.read_pose(snap=snap)
+                admission = self._check_admission(snap)
+                safety = MotionSafety(self.speed, self.yaw_speed, self.safety_config)
+                safety.check(initial, self._clock())
+            except SafetyViolation as exc:
+                return {
+                    "ok": False,
+                    "code": "PRECONDITION_FAILED",
+                    "error": str(exc),
+                    "message": str(exc),
+                    "safety_reason": exc.reason,
+                    **exc.details,
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "code": "INTERNAL_ERROR",
+                        "error": str(exc), "message": str(exc)}
+
+            with self.command_lock:
+                if self.closed:
+                    return {"ok": False, "code": "SHUT_DOWN",
+                            "error": "loco_relative_move is shut down",
+                            "message": "loco_relative_move is shut down"}
+                if self.faulted:
+                    msg = "Previous stop or safety check was not cleared; call stop_move first"
+                    return {"ok": False, "code": "FAULT_LATCHED", "error": msg, "message": msg}
+                if self.busy:
+                    msg = "loco_relative_move is already running"
+                    return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
+                in_flight = self._arbitrator.in_flight_owner()
+                if in_flight:
+                    msg = f"Base is busy ({in_flight} is running); stop it first"
+                    return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg,
+                            "owner": in_flight}
+                if self._current_stop_epoch() != move_stop_epoch:
+                    msg = "Move admission was preempted by a concurrent stop or emergency action"
+                    return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
+
+                now = self._clock()
+                action_id = f"go1_rel_{uuid4().hex[:8]}"
+                self._completion_gate.open(action_id)
+                job = {
+                    "id": action_id,
+                    "cancel": threading.Event(),
+                    "preempted_by_emergency": threading.Event(),
+                    "motion_done": threading.Event(),
+                    "stop_confirmed": False,
+                    "deadline": now + self.MAX_MOTION_SECONDS,
+                    "initial": initial,
+                    "safety": safety,
+                    "admission": admission,
+                }
+                self.active = job
+                try:
+                    worker = threading.Thread(
+                        target=self._run,
+                        args=(job, target),
+                        daemon=True,
+                        name=f"go1_rel_{job['id']}",
+                    )
+                    job["worker"] = worker
+                    worker.start()
+                except Exception:
+                    self.active = None
+                    self._completion_gate.close(action_id)
+                    raise
 
         return {
             "ok": True,
@@ -734,11 +759,16 @@ class LocoRelativeMovePlugin:
                    f"call stop_move before '{tool_name}.{action}'")
             return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
 
+        def _is_busy_or_faulted():
+            if stopping:
+                self._bump_stop_epoch()
+            return self.busy or self.faulted
+
         return self._arbitrator.guard(
             tool_name,
             stopping=stopping,
             passthrough=action in ("start", "info"),
-            is_busy_or_faulted=lambda: self.busy or self.faulted,
+            is_busy_or_faulted=_is_busy_or_faulted,
             cancel_and_stop=(
                 self._cancel_immediate_for_emergency
                 if emergency_immediate
@@ -756,6 +786,7 @@ class LocoRelativeMovePlugin:
         `preempted_by_emergency` and `cancel` ensure the worker skips trailing
         velocity/stop commands and latches `faulted=True`.
         """
+        self._bump_stop_epoch()
         active_job = self.active
         if active_job is not None:
             active_job["preempted_by_emergency"].set()
@@ -854,6 +885,7 @@ class LocoRelativeMovePlugin:
         }
 
     def _cancel_and_stop(self, *, peer_stop_acknowledged_at: float | None = None) -> dict:
+        self._bump_stop_epoch()
         # Signal cancellation immediately without waiting for an in-flight RPC holding command_lock.
         active_job = self.active
         if active_job is not None:

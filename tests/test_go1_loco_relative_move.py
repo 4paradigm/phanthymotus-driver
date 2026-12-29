@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import queue
 import ssl
 import sys
@@ -1394,6 +1395,64 @@ class TestBasePeerArbitration(unittest.TestCase):
             sdk_client._compose_cmd()
             self.assertEqual(sdk_client._cmd.mode, 2)
 
+    def test_emergency_damp_not_blocked_by_move_admission_snapshot_rpc(self):
+        client = SimulatedGo1Client()
+        loco = controllers.make_loco({}, "unitree5990", None, client)
+        card = lrm.LocoRelativeMovePlugin(
+            {"settle_seconds": 0.05}, "unitree5990", None, client,
+            notify=lambda *a, **k: None, peer_plugins=[loco],
+        )
+
+        snap_entered = threading.Event()
+        release_snap = threading.Event()
+        orig_snapshot = client.snapshot
+        standing_snap = orig_snapshot()
+
+        def slow_snapshot():
+            snap_entered.set()
+            release_snap.wait(2.0)
+            return dict(standing_snap)
+
+        client.snapshot = slow_snapshot
+        move_result = []
+        t_move = threading.Thread(
+            target=lambda: move_result.append(card.dispatch("move", {"x": 0.5})),
+            daemon=True,
+        )
+        t_move.start()
+        self.assertTrue(snap_entered.wait(1.0))
+
+        # While move admission is stalled inside client.snapshot(), emergency damp
+        # must acquire handoff_lock and command mode=7 immediately (not queue for 2 s).
+        t0 = time.monotonic()
+        with card.peer_base_guard("loco", "damp", {}) as guard:
+            self.assertIsNone(guard.blocked)
+            damp_res = guard.finalize(loco.dispatch("damp", {}))
+        elapsed = time.monotonic() - t0
+        self.assertTrue(damp_res["ok"], msg=damp_res)
+        self.assertLess(elapsed, 0.3)
+        self.assertEqual(client.mode, 7)
+
+        # Even when the stale pre-damp snapshot returns mode=1, move admission must
+        # detect the stop epoch preemption and refuse without starting a worker.
+        release_snap.set()
+        t_move.join(timeout=2.0)
+        self.assertFalse(t_move.is_alive())
+        self.assertFalse(move_result[0]["ok"])
+        self.assertEqual(move_result[0]["code"], "BASE_BUSY")
+        self.assertFalse(card.busy)
+        self.assertEqual(client.mode, 7)
+        self.assertEqual(client.move_calls, [])
+
+        # A snapshot captured before stand_up was commanded must not falsely clear
+        # LocoPlugin._pending_posture_mode even if its mode is 1.
+        older_ts = time.monotonic() - 1.0
+        self.assertTrue(loco.dispatch("stand_up", {})["ok"])
+        older_snap = make_snapshot(mode=1, received_monotonic_s=older_ts)
+        self.assertTrue(loco.is_busy(snapshot=older_snap))
+        newer_snap = make_snapshot(mode=1, received_monotonic_s=time.monotonic() + 0.1)
+        self.assertFalse(loco.is_busy(snapshot=newer_snap))
+
     def test_gesture_stop_for_handoff_is_transport_honest(self):
         client = SimulatedGo1Client()
         gesture = controllers.make_gesture({}, "unitree5990", None, client)
@@ -1940,6 +1999,66 @@ class TestGo1SdkClientAndPackaging(unittest.TestCase):
             matches = [c for c in driver["cards"] if c["name"] == "loco_relative_move"]
             self.assertEqual(len(matches), 1)
             self.assertEqual(matches[0]["type"], "actuator")
+
+    def test_diagnostics_fallback_avoids_log_flood_and_bounds_trace_records(self):
+        trace = lrm.MotionTrace(
+            initial=make_pose(),
+            target={"x": 0.5, "y": 0.0, "yaw": 0.0},
+            settings={"speed": 0.25},
+            max_full_records=25,
+        )
+        for i in range(40):
+            trace.add("control", index=i)
+        exported = trace.export(full=True)
+        self.assertEqual(exported["record_count"], 40)
+        self.assertEqual(len(exported["records"]), 25)
+        self.assertEqual(exported["dropped_records"], 15)
+
+        client = SimulatedGo1Client()
+        card = lrm.LocoRelativeMovePlugin(
+            {"settle_seconds": 0.05}, "unitree5990", None, client,
+            notify=lambda *a, **k: None,
+        )
+        large_result = {"error": "boom", "motion_trace": exported, "pad": "x" * 2000}
+
+        # Default Go1 diagnostics write failure logs a single compact line (bytes=/chunks=),
+        # with zero [RelativeMotionData] log dump lines.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RELATIVE_MOTION_LOG_DIAGNOSTICS_FALLBACK", None)
+            with patch.object(Path, "mkdir", side_effect=OSError("read-only filesystem")), \
+                    patch("builtins.print") as output:
+                summary = card._save_diagnostics("go1_rel_ro", "error", large_result)
+        self.assertIn("diagnostics_error", summary)
+        self.assertLess(len(json.dumps(summary, ensure_ascii=True)), 600)
+        printed = [call.args[0] for call in output.call_args_list]
+        self.assertEqual(len(printed), 1)
+        self.assertIn("bytes=", printed[0])
+        self.assertIn("chunks=", printed[0])
+        self.assertFalse(any(line.startswith("[RelativeMotionData]") for line in printed))
+
+        # Explicit env flag opt-in dumps reconstructable chunks for debugging.
+        with patch.dict(os.environ, {"RELATIVE_MOTION_LOG_DIAGNOSTICS_FALLBACK": "1"}), \
+                patch.object(Path, "mkdir", side_effect=OSError("read-only filesystem")), \
+                patch("builtins.print") as output:
+            card._save_diagnostics("go1_rel_ro", "error", large_result)
+        chunks = [call.args[0].split(" ", 3)[3] for call in output.call_args_list
+                  if call.args[0].startswith("[RelativeMotionData]")]
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(json.loads("".join(chunks))["result"], large_result)
+
+        # Even with dump_chunks_on_failure=True (G1 compatibility), payloads over
+        # max_fallback_log_bytes skip the chunk dump unless the env flag is set.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RELATIVE_MOTION_LOG_DIAGNOSTICS_FALLBACK", None)
+            with patch.object(Path, "mkdir", side_effect=OSError("read-only filesystem")), \
+                    patch("builtins.print") as output:
+                lrm.save_motion_diagnostics(
+                    Path("/nonexistent"), "g1_big", "error", large_result,
+                    dump_chunks_on_failure=True, max_fallback_log_bytes=256,
+                )
+        printed_capped = [call.args[0] for call in output.call_args_list]
+        self.assertEqual(len(printed_capped), 1)
+        self.assertFalse(any(line.startswith("[RelativeMotionData]") for line in printed_capped))
 
 
 if __name__ == "__main__":
