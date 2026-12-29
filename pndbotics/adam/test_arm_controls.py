@@ -22,6 +22,10 @@ class _FakePublisher:
 
     def Write(self, command, **kwargs):
         self.commands.append(command)
+        return True
+
+    def IsMatched(self):
+        return True
 
 
 def _fake_lowcmd(dof):
@@ -41,7 +45,9 @@ def _prime_arm_plugin(publisher):
     plugin._seg_start = {}
     plugin._seg_span = plugin._DEFAULT_TRANSITION_SECONDS
     plugin._seg_started_at = time.monotonic()
-    plugin._state_ready.set()
+    plugin._feed(types.SimpleNamespace(
+        tick=1, motor_state=[types.SimpleNamespace(q=q, dq=0., state=0)
+                            for q in plugin._hold_q]))
     return plugin
 
 
@@ -145,6 +151,7 @@ class ArmControlTests(unittest.TestCase):
             plugin._stop_event.set()
             plugin._thread.join(1.0)
             plugin._thread = None
+            plugin._stop_event.clear()  # Resume manual ticking of the stopped worker.
             plugin._seg_started_at = time.monotonic() - plugin._seg_span
             plugin._write_command(0.02)
         finally:
@@ -245,7 +252,7 @@ class ArmControlTests(unittest.TestCase):
         plugin = _prime_arm_plugin(publisher)
         shoulder = ADAM_PRO_JOINTS.index("shoulderPitch_Left")
         hold = plugin._hold_q[shoulder]
-        plugin._set_targets({"shoulderPitch_Left": -1.0})
+        plugin._stage_locked({"shoulderPitch_Left": -1.0})
         self.assertEqual(plugin._seg_current[shoulder], hold)
         self.assertEqual(plugin._seg_start[shoulder], hold)
         self.assertEqual(plugin._target_q[shoulder], -1.0)
@@ -266,7 +273,7 @@ class ArmControlTests(unittest.TestCase):
 
         # Retarget to a new pose: the new segment starts from current output,
         # not from the original hold or previous target.
-        plugin._set_targets({"shoulderPitch_Left": 0.5})
+        plugin._stage_locked({"shoulderPitch_Left": 0.5})
         self.assertAlmostEqual(plugin._seg_start[shoulder], mid)
         self.assertEqual(plugin._target_q[shoulder], 0.5)
 
@@ -300,7 +307,7 @@ class ArmControlTests(unittest.TestCase):
         hold = plugin._hold_q[shoulder]
         samples = 400
         for distance in (0.2, 0.5, 1.0, 2.0):
-            plugin._set_targets({"shoulderPitch_Left": hold - distance})
+            plugin._stage_locked({"shoulderPitch_Left": hold - distance})
             span = plugin._seg_span
             peak = 0.0
             previous = ease(0.0)
@@ -322,7 +329,7 @@ class ArmControlTests(unittest.TestCase):
         publisher = _FakePublisher()
         plugin = _prime_arm_plugin(publisher)
         shoulder = ADAM_PRO_JOINTS.index("shoulderPitch_Left")
-        plugin._set_targets({"shoulderPitch_Left": plugin._hold_q[shoulder] - 0.05})
+        plugin._stage_locked({"shoulderPitch_Left": plugin._hold_q[shoulder] - 0.05})
         # The velocity budget only ever lengthens a segment, so a nudge is
         # smoothed over the configured transition rather than made quicker.
         self.assertAlmostEqual(plugin._DEFAULT_TRANSITION_SECONDS,
@@ -382,8 +389,11 @@ class GestureLifecycleTests(unittest.TestCase):
         self.assertTrue(first_thread.is_alive())
         # A real gesture leaves the controller active, which is what makes a
         # subsequent stop actually tear the writer down.
-        control._active = True
-        control.dispatch("stop", {})
+        from unittest.mock import patch
+        with patch.object(device, "pnd_adam_msg_dds__LowCmd_", _fake_lowcmd, create=True):
+            control._RELEASE_SECONDS = 0.04
+            control._active = True
+            self.assertTrue(control.dispatch("stop", {})["success"])
         self.assertIsNone(control._thread)
         # Second start must spawn a fresh, live thread.
         self.assertEqual({"state": "ready"}, control.dispatch("start", {}))

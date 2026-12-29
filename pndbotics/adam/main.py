@@ -180,6 +180,12 @@ def make_handler():
                 elif method == "tools/call":
                     name   = params.get("name", "")
                     args   = params.get("arguments") or {}
+                    # Manual two-stage execution belongs to the local terminal.
+                    # Keep the existing Workbench verbs and stop accessible.
+                    if name == "arm_control" and args.get("action") in ("prepare_step", "commit_step", "path_pulse"):
+                        if self.client_address[0] not in ("127.0.0.1", "::1") or self.headers.get("Origin"):
+                            err(-32600, "Manual arm steps require a local terminal")
+                            return
                     result = _bundle.dispatch(name, args)
                     if result is None:
                         err(-32601, f"Unknown tool: {name}")
