@@ -63,7 +63,7 @@ def load_settings():
     if settings['stale_after_seconds'] < settings['poll_interval_seconds']:
         raise ValueError('Stale threshold must cover the poll interval')
     plugins = config.get('plugins', {})
-    allowed = {'loco_servo_arm', 'loco_leg', 'battery','joints','joint_state', 'arm_control', 'move_head', 'pose', 'gripper', 'gripper_left', 'gripper_right','head_visual_follow'} | set(CAMERA_SOURCES)
+    allowed = {'loco_servo_arm', 'loco_leg', 'battery','joints','joint_state', 'arm_control', 'move_head', 'pose', 'gripper', 'gripper_left', 'gripper_right','head_visual_follow','rua'} | set(CAMERA_SOURCES)
     if not isinstance(plugins, dict) or set(plugins) - allowed:
         raise ValueError('Only TRON2 sensor, arm_control and gripper plugins may be configured')
     enabled = []
@@ -135,6 +135,8 @@ async def run():
             await web.TCPSite(runner, '127.0.0.1', PORT).start()
             LOG.info('TRON2 MCP on loopback:%s; sensor poll interval %ss',
                      PORT, settings['poll_interval_seconds'])
+            if adapter.rua is not None:
+                adapter.rua.start()
             tasks = [asyncio.create_task(adapter.reader.run(session)),
                      asyncio.create_task(adapter.publish_loop()),
                      asyncio.create_task(adapter.register_loop(session)),
@@ -146,6 +148,8 @@ async def run():
                 for task in done:
                     task.result()
             finally:
+                if adapter.rua is not None:
+                    await adapter.rua.close()
                 await adapter.close_lower(shutting_down=True)
                 await adapter.arm_servo.close()
                 if adapter.follow_runtime is not None:
@@ -159,6 +163,8 @@ async def run():
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
     finally:
+        if adapter is not None and adapter.rua is not None:
+            await adapter.rua.close()
         if adapter is not None and adapter.follow_runtime is not None:
             await adapter.follow_runtime.close()
         if adapter is not None:

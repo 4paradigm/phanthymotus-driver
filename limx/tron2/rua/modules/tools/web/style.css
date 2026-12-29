@@ -1,0 +1,32 @@
+*{box-sizing:border-box}
+header,nav{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.grow{flex:1;min-width:140px}
+h2,h3{margin:0 0 5px}h3{font-size:18px}h4{margin-bottom:12px}
+small,#summary,header span{display:block;color:#586e84;font-size:13px}
+button,input,select{font:inherit;color:inherit;background:white;border:1px solid #cfdbe5;border-radius:8px;padding:8px 12px;max-width:100%}
+button,summary,select{cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+button:hover:not(:disabled){border-color:#148979}
+.primary{background:#08776b;color:white;border-color:transparent}
+nav{margin:20px 0 14px;gap:4px;border-bottom:1px solid #d7e2eb}
+nav button{background:none;border:0;border-radius:0;padding:11px 14px;border-bottom:3px solid transparent}
+nav .selected{color:#076e65;border-color:#078578;font-weight:600}
+[role=alert]{color:#a83624;position:sticky;top:0;background:#fff4eb;z-index:2}
+[role=alert]:not(:empty){padding:10px}
+.grid{display:grid;grid-template-columns:320px minmax(0,1fr);gap:18px;align-items:start}
+section,aside{background:white;border-radius:12px;border:1px solid #dae4ed;padding:22px;overflow-wrap:anywhere}
+aside{padding:12px}aside input,aside select,aside button{width:100%;margin:3px 0}
+#list{margin-top:10px;max-height:65vh;overflow:auto}
+#list button{text-align:left;border:0;position:relative;padding:11px}
+#list button:hover,#list .selected{background:#e4f4f1;color:#065f58}
+#list span{position:absolute;top:11px;right:11px;font-size:12px;color:#65798a}
+#list .enabled{color:#08776b}
+code{color:#345b76}p{line-height:1.75}
+details{border-top:1px solid #e5eaf0;margin:14px 0;padding-top:12px}
+summary{margin-bottom:10px}
+pre{background:#f4f7fa;white-space:pre-wrap;overflow-wrap:anywhere;padding:15px;border-radius:9px;font:13px/1.6 ui-monospace,monospace;max-height:460px;overflow:auto}
+form label{display:grid;grid-template-columns:1fr 48%;gap:6px;padding-bottom:16px;align-items:center}
+label small{grid-column:1/-1}label b{font-weight:550}
+img{display:block;width:min(100%,850px);margin:12px 0;border-radius:6px}.target{cursor:crosshair}
+section header{margin:10px 0}
+@media(max-width:780px){.grid{grid-template-columns:1fr}#list{max-height:185px}nav button{padding:8px}section{padding:14px}header .grow{flex-basis:100%}}

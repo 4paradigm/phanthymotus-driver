@@ -13,9 +13,11 @@ limx-tron2:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - ${TRON2_CA_CERT:-/opt/phanthy-motus/data/certs/cert.pem}:/certs/core.pem:ro
     - /opt/phanthy-motus/data/tron2:/config/tron2:ro
+    - /opt/phanthy-motus/data/tron2-rua:/data/rua:rw
   environment:
     - TRON2_SERIAL=${TRON2_SERIAL:-}
     - TRON2_HOME_FILE=/config/tron2/home.json
+    - TRON2_RUA_DATA_DIR=/data/rua
     - TRON2_ROBOT_URL=${TRON2_ROBOT_URL:-ws://10.192.1.2:5000}
     - AGENT_CORE_URL=${TRON2_AGENT_CORE_URL:-https://phanthy-motus:15678}
     - AGENT_CORE_CA_CERT=/certs/core.pem
