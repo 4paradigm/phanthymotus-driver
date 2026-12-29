@@ -1,0 +1,5 @@
+services:
+  pndbotics-adam:
+    volumes:
+      - ./dual-follow/jetson/head_servo.py:/work/head_servo.py:ro
+      - ./dual-follow/jetson/standing_servo.py:/work/standing_servo.py:ro

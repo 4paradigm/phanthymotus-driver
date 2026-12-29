@@ -92,6 +92,7 @@ class StateCleanupTests(unittest.TestCase):
     def make_plugin(self):
         plugin = object.__new__(StatePlugin)
         plugin._running = True
+        plugin._servo_active = False
         plugin._node = mock.Mock()
         plugin._executor = mock.Mock()
         plugin._battery_receiver = mock.Mock()
