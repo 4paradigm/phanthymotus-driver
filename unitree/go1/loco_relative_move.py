@@ -743,13 +743,15 @@ class LocoRelativeMovePlugin:
     def peer_base_guard(self, tool_name: str, action: str, args: dict | None = None):
         """Arbitrate a sibling `x-resource: base` call via `BasePeerArbitrator`.
 
-        `Go1Bundle.dispatch()` remains the sole caller of every card's `dispatch()`.
-        Policy:
-        - Emergency posture-drop actions (`damp`, `stand_down`) cancel an active
-          relative move *immediately* (without waiting 3-4 s on standstill
-          confirmation) and latch `faulted` so the emergency action is never delayed
-          and the worker never issues a trailing `stop_move()` that would overwrite
-          the emergency posture.
+        `Go1Bundle.dispatch()` remains the sole caller of every card's `dispatch()`
+        for MCP traffic (peer-to-peer stop handoff uses the declared
+        `peer.stop_for_handoff()` contract). Policy:
+        - Emergency posture-drop actions (`damp`, `stand_down`) skip the 3-4 s
+          `_confirm_stop()` standstill wait and bound `command_lock`/`_dispatch_lock`
+          waits to 0.2 s (still bounded by `SdkProxy`'s single IPC lock, up to 2 s
+          worst-case if a `snapshot()` RPC is stalled), latching `faulted` so the
+          worker never issues a trailing `stop_move()` that would overwrite the
+          emergency posture.
         - Ordinary peer stop/interrupt actions (`stop`, `stop_move`,
           `interrupt_motion`, `interrupt_all`) run `_cancel_and_stop()` first to
           confirm standstill before handing off.
