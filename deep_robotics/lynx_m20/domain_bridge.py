@@ -42,9 +42,7 @@ class CoreBridge:
         self._stop = self._context.Event()
         self._lanes = []
         self._worker = None
-        self._commands = self._context.Queue(maxsize=4)
-        self._replies = self._context.Queue(maxsize=4)
-        self._audio_in = self._context.Queue(maxsize=32)
+        self._commands = self._replies = self._audio_in = None
         # Serialize subscription changes with delivery, including the bounded
         # child handshake. Recheck generation and age after acquiring the lock.
         self._sub_lock = threading.RLock()
@@ -53,8 +51,17 @@ class CoreBridge:
         self._rx_thread = None
         self._sub_fault = False
         # One counter per writer keeps status independent of child locks.
-        self._audio_in_dropped = self._context.RawValue("L", 0)
+        self._audio_in_dropped = None
         self._input_rejected = 0
+
+    def prepare_audio_input(self):
+        """Allocate playback IPC only for the enabled speaker, before spawn."""
+        if self._worker is not None or self._stop.is_set() or self._commands is not None:
+            raise RuntimeError("Core audio input must be prepared once before startup")
+        self._commands, self._replies, self._audio_in, self._audio_in_dropped = (
+            self._context.Queue(maxsize=4), self._context.Queue(maxsize=4),
+            self._context.Queue(maxsize=32), self._context.RawValue("L", 0)
+        )
 
     def create_publisher(self, msg_type, topic, depth, *, latest_only=None):
         from rclpy.serialization import serialize_message
@@ -95,20 +102,23 @@ class CoreBridge:
         return SimpleNamespace(publish=publish)
 
     def _command(self, operation, token, topic="", depth=10):
-        if self._worker is None or not self._worker.is_alive() or self._stop.is_set():
+        if self._commands is None or self._worker is None or not self._worker.is_alive() or self._stop.is_set():
             raise RuntimeError("Core DDS bridge unavailable")
         if self._sub_fault:
             raise RuntimeError("Core audio subscription state unresolved; restart Driver")
         try:
             self._commands.put((operation, token, topic, depth), timeout=1)
             reply = self._replies.get(timeout=2)
-            if reply != (operation, token, True):
-                raise RuntimeError("Core audio subscription rejected")
-        except (Empty, Full, RuntimeError):
-            self._sub_fault = True
-            # A late reply may still be queued. Never issue another command
-            # against an unknown child subscription state in this process.
-            raise RuntimeError("Core audio subscription not confirmed; restart Driver") from None
+        except (Empty, Full, EOFError, OSError, ValueError, RuntimeError):
+            reply = None
+        if reply == (operation, token, True):
+            return
+        if operation == "subscribe" and reply == (operation, token, False):
+            # A confirmed refusal created no subscription. A new token is safe.
+            raise RuntimeError("Core audio subscription rejected")
+        # A late reply or an unconfirmed removal makes the child state unknown.
+        self._sub_fault = True
+        raise RuntimeError("Core audio subscription not confirmed; restart Driver")
 
     def audio_subscription_fault(self):
         return self._sub_fault
@@ -157,6 +167,7 @@ class CoreBridge:
             with self._sub_lock:
                 item = self._subscription
                 if item is None or item[0] != token:
+                    self._input_rejected += 1
                     continue
                 # Linux CLOCK_MONOTONIC is shared by both processes.
                 # Estimated age budget: two 100 ms Core TTS chunks.
@@ -169,7 +180,7 @@ class CoreBridge:
                     self._input_rejected += 1
 
     def audio_in_dropped(self):
-        return self._audio_in_dropped.value + self._input_rejected
+        return self._audio_in_dropped.value + self._input_rejected if self._audio_in_dropped is not None else 0
 
     def start(self):
         if self._worker is not None or self._stop.is_set():
@@ -195,9 +206,10 @@ class CoreBridge:
             raise
         threading.Thread(target=self._monitor_worker, daemon=True,
                          name="lynx-m20-core-watchdog").start()
-        self._rx_thread = threading.Thread(target=self._receive_audio, daemon=True,
-                                           name="lynx-m20-core-audio-rx")
-        self._rx_thread.start()
+        if self._audio_in is not None:
+            self._rx_thread = threading.Thread(target=self._receive_audio, daemon=True,
+                                               name="lynx-m20-core-audio-rx")
+            self._rx_thread.start()
 
     def errors(self):
         dead = self._worker is not None and not self._worker.is_alive()
@@ -228,8 +240,9 @@ class CoreBridge:
         if self._rx_thread is not None:
             self._rx_thread.join(timeout=1)
         for ipc in (self._commands, self._replies, self._audio_in):
-            ipc.cancel_join_thread()
-            ipc.close()
+            if ipc is not None:
+                ipc.cancel_join_thread()
+                ipc.close()
         for pending, *_ in self._lanes:
             pending.cancel_join_thread()
             pending.close()
@@ -290,8 +303,12 @@ def _publish_core(profile, domain, lanes, stop, ready,
 
                             qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
                             subscription = node.create_subscription(AudioChunk, topic, forward, qos)
-                            active_token = token
-                            success = True
+                            if subscription is not None:
+                                active_token = token
+                                success = True
+                        elif operation == "subscribe":
+                            # A conflicting live subscription is not a clean refusal.
+                            success = None
                         elif operation == "unsubscribe" and token == active_token:
                             success = bool(node.destroy_subscription(subscription))
                             if success:

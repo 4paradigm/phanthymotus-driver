@@ -1147,7 +1147,13 @@ def _register_audio(plugins, nodes, config):
         # Keep enabled cards discoverable even if their transport cannot load.
         logging.getLogger(__name__).warning("Audio backend unavailable (%s)", type(exc).__name__)
 
-    plugins.append(HikvisionSpeakerPlugin(nodes, speaker, audio))
+    playback = HikvisionSpeakerPlugin(nodes, speaker, audio)
+    if audio is not None:
+        try:
+            nodes.core.prepare_audio_input()
+        except Exception as exc:
+            playback.config_error = f"playback input unavailable ({type(exc).__name__})"
+    plugins.append(playback)
 
 
 def build_plugins(config, namespace, ros2):

@@ -77,6 +77,8 @@ class Tests(unittest.TestCase):
                 status = card.dispatch("info", {})
                 self.assertEqual("stopping", status["state"])
                 self.assertTrue(status["closing"])
+                self.assertEqual(status, card.dispatch("stop", {}))
+                self.assertEqual("error", card.dispatch("start", {"input_topic": "/test"})["state"])
                 self.assertNotIn("playback_confirmed", status)
             finally:
                 release.set()

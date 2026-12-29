@@ -58,11 +58,13 @@ class DeploymentTests(unittest.TestCase):
             disabled = DriverBundle(device.build_plugins(config, "test", Mock()))
             baseline = {card["name"] for card in disabled.get_all_tools()}
             self.assertNotIn("speaker", baseline)
+            nodes.core.prepare_audio_input.assert_not_called()
             transport.assert_not_called()
             config["speaker"]["enabled"] = True
             enabled = DriverBundle(device.build_plugins(config, "test", Mock()))
             self.assertEqual(baseline | {"speaker"}, {card["name"] for card in enabled.get_all_tools()})
             self.assertEqual(100, enabled.dispatch("speaker", {"action": "get_volume"})["volume"])
+            nodes.core.prepare_audio_input.assert_called_once_with()
             transport.assert_called_once()
             transport.return_value.open.assert_not_called()
         self.assertEqual(nodes.core.create_publisher.call_args_list,
@@ -89,8 +91,24 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(profile,env["M20_CORE_FASTDDS_PROFILE"])
         self.assertEqual("42",env["ROS_DOMAIN_ID"])
 
+    @patch.dict("os.environ", {}, clear=True)
+    def test_input_allocation_failure_isolated_to_speaker(self):
+        bridge = CoreBridge(__file__)
+        plugins = []
+        config = {"speaker": {"enabled": True}, "audio": {"backend": "hikvision", "hikvision": {}}}
+        with patch.object(bridge._context, "Queue", side_effect=[Queue(), OSError("private")]):
+            device._register_audio(plugins, SimpleNamespace(core=bridge, is_pro=True), config)
+        result = plugins[0].dispatch("start", {"input_topic": "/tts"})
+        self.assertEqual("error", result["state"])
+        self.assertNotIn("private", str(result))
+        self.assertIsNone(bridge._commands)
+        self.assertIsNone(bridge._audio_in)
+        bridge.destroy_node()
+
     def test_core_bridge_latches_late_or_mismatched_subscription_reply(self):
-        for reply in (Empty, ("subscribe", 99, True), ("subscribe", 1, False)):
+        for op, reply in (("subscribe", Empty), ("subscribe", EOFError),
+                          ("subscribe", ("subscribe", 99, True)),
+                          ("subscribe", ("subscribe", 1, None)), ("unsubscribe", ("unsubscribe", 1, False))):
             with self.subTest(reply=reply):
                 bridge = CoreBridge(__file__)
                 bridge._worker = Mock()
@@ -98,38 +116,47 @@ class DeploymentTests(unittest.TestCase):
                 bridge._replies = Mock()
                 bridge._replies.get.side_effect = [reply, ("subscribe", 1, True)]
                 with self.assertRaisesRegex(RuntimeError, "restart Driver"):
-                    bridge._command("subscribe", 1, "/tts")
+                    bridge._command(op, 1, "/tts")
                 with self.assertRaisesRegex(RuntimeError, "restart Driver"):
                     bridge._command("subscribe", 2, "/new_tts")
                 self.assertTrue(bridge.audio_subscription_fault())
-                self.assertEqual(("subscribe", 1, "/tts", 10), bridge._commands.get_nowait())
+                self.assertEqual((op, 1, "/tts", 10), bridge._commands.get_nowait())
                 self.assertTrue(bridge._commands.empty())
                 bridge._replies.get.assert_called_once()
 
     def test_core_bridge_audio_subscribe_age_generation_and_unsubscribe(self):
         bridge = CoreBridge(__file__)
+        self.assertIsNone(bridge._commands)
+        self.assertIsNone(bridge._audio_in)
+        with patch.object(bridge._context, "Queue", side_effect=Queue):
+            bridge.prepare_audio_input()
         bridge._worker = Mock()
-        bridge._commands, bridge._replies = Queue(), Queue()
-        bridge._replies.put(("subscribe", 1, True))
-        bridge._replies.put(("unsubscribe", 1, True))
+        bridge._replies.put(("subscribe", 1, False))
+        bridge._replies.put(("subscribe", 2, True))
+        bridge._replies.put(("unsubscribe", 2, True))
         accepted = []
         with self.assertRaises(ValueError):
             bridge.create_subscription(str, "/cmd", accepted.append, 10)
         serialization = SimpleNamespace(serialize_message=lambda msg: b"",
                                         deserialize_message=lambda data, cls: data)
         with patch.dict(sys.modules, {"rclpy.serialization": serialization}):
+            with self.assertRaisesRegex(RuntimeError, "rejected"):
+                bridge.create_subscription(AudioChunk, "/tts", accepted.append, 10)
+            self.assertFalse(bridge.audio_subscription_fault())
+            self.assertIsNone(bridge._subscription)
             lane = bridge.create_subscription(AudioChunk, "/tts", accepted.append, 10)
-            self.assertEqual(("subscribe", 1, "/tts", 10), bridge._commands.get_nowait())
-            bridge._audio_in = Mock()
-            bridge._audio_in.get.side_effect = [
-                (0, 10, b"old-topic"), (lane, 9.799, b"expired"), (lane, 9.801, b"current")]
+            for token in (1, 2):
+                self.assertEqual(("subscribe", token, "/tts", 10), bridge._commands.get_nowait())
+            bridge._audio_in.put((0, 10, b"old-topic"))
+            bridge._audio_in.put((lane, 9.799, b"expired"))
+            bridge._audio_in.put((lane, 9.801, b"current"))
             with patch.object(bridge._stop, "is_set", side_effect=[False]*3 + [True]), \
                     patch("deep_robotics.lynx_m20.domain_bridge.time.monotonic", return_value=10):
                 bridge._receive_audio()
         self.assertEqual([b"current"], accepted)
-        self.assertEqual(1, bridge.audio_in_dropped())
+        self.assertEqual(2, bridge.audio_in_dropped())
         self.assertTrue(bridge.destroy_subscription(lane))
-        self.assertEqual(("unsubscribe", 1, "", 10), bridge._commands.get_nowait())
+        self.assertEqual(("unsubscribe", 2, "", 10), bridge._commands.get_nowait())
         self.assertFalse(bridge.destroy_subscription(lane))
         self.assertIsNone(bridge._subscription)
 

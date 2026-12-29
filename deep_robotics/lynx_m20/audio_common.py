@@ -153,7 +153,7 @@ class AudioActions:
         if self.config_error:
             return {"state": "error", "error": self.config_error}
         with self._start_intent_lock:
-            if action in ("info", self.PREFIX):
+            if action in ("info", self.PREFIX) or (action == "stop" and "stop" in self._pending):
                 result = self._info()
                 if self._last_completion:
                     result["last_completion"] = dict(self._last_completion)
@@ -168,8 +168,6 @@ class AudioActions:
                 # The handler may already hold the bundle when stop_all runs.
                 if self._driver_stopped:
                     return {"state": "error", "error": "Driver is stopping"}
-                if error := _callback_error():
-                    return {"state": "error", "error": error}
                 self._start_cancel.clear()
             else:
                 self._start_cancel.set()
@@ -183,11 +181,16 @@ class AudioActions:
 
         def run():
             try:
+                # CA parsing may block. Keep info and stop available and recheck
+                # cancellation before the first device operation.
+                error = _callback_error() if action == "start" and not cancel.is_set() else None
                 with self.lock:
                     if action == "stop":
                         result.update(self.stop(cancel_pending=False))
                     elif cancel.is_set():
                         result.update(self._info())
+                    elif error:
+                        result.update(state="error", error=error)
                     else:
                         result.update(self._start_action(args, cancel))
             except Exception as exc:
