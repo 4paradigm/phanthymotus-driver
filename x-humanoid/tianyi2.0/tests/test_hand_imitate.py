@@ -75,7 +75,14 @@ def rig(monkeypatch):
 
     def frame(*persons, dt=0.1, age=0):
         clock.now += dt
-        return {"timestamp": clock.now - age, "persons": list(persons)}
+        image_stamp = clock.now - age
+        out_persons = []
+        for p in persons:
+            rec = dict(p)
+            if "hand_image_stamp" not in rec:
+                rec["hand_image_stamp"] = {"left": image_stamp, "right": image_stamp}
+            out_persons.append(rec)
+        return {"timestamp": clock.now, "image_stamp": image_stamp, "persons": out_persons}
 
     def send(*persons, **kwargs):
         return plugin.accept(frame(*persons, **kwargs))
@@ -193,57 +200,75 @@ def test_gate_and_pause(rig):
     assert rig.call("resume", confirm_motion=True)["state"] == "running"
     assert len(rig.messages()) == 1
     assert rig.send(person(True))
-    assert rig.messages()[-1].position[0] == pytest.approx(0.45)
+    assert rig.messages()[-1].position[0] == pytest.approx(1.0 - rig.mod.Settings().step_limit)
 
 
-@pytest.mark.parametrize("bad", ["future", "old", "body", "missing", "zero"])
+@pytest.mark.parametrize("bad", [
+    "future", "old", "body", "missing_image_stamp", "zero_image_stamp", "missing_hand_stamp",
+])
 def test_invalid_observation_cannot_arm_or_drive(rig, bad):
     rig.call("start", input_topic="/camera/pose")
     p = person(True)
+    if bad == "missing_hand_stamp":
+        p["hand_image_stamp"] = {}
     frame = rig.frame(p, age={"future": -1, "old": 2}.get(bad, 0))
     if bad == "body":
-        p["keypoints"] = p["keypoints"][:17]
-    if bad == "missing":
-        del frame["timestamp"]
-    if bad == "zero":
-        frame["timestamp"] = 0
+        frame["persons"][0]["keypoints"] = frame["persons"][0]["keypoints"][:17]
+    if bad == "missing_image_stamp":
+        # Even with a fresh post-inference timestamp, missing image_stamp must fail closed.
+        del frame["image_stamp"]
+    if bad == "zero_image_stamp":
+        frame["image_stamp"] = 0
     assert not rig.plugin.accept(frame)
     assert "error" in rig.call("execute", confirm_motion=True)
     assert rig.call("info")["rejects"]
     assert not rig.messages()
     assert not rig.send(person())
     assert rig.call("execute", confirm_motion=True)["state"] == "running"
-    if bad not in ("future", "old", "missing", "zero"):
+    if bad in ("body", "missing_hand_stamp"):
         rig.clock.now += 0.1
-        frame["timestamp"] = rig.clock.now
+        frame["timestamp"] = frame["image_stamp"] = rig.clock.now
     assert not rig.plugin.accept(frame)
     assert not rig.messages()
 
 
-@pytest.mark.parametrize("occluded", ["empty", "invisible", "nan", "edge_on"])
+@pytest.mark.parametrize("occluded", ["empty", "invisible", "nan", "edge_on", "held_hand"])
 def test_occluded_or_edge_on_hand_arms_cleanly_and_holds(rig, occluded):
     rig.call("start", input_topic="/camera/pose")
-    p = person(True)
-    if occluded == "invisible":
-        for point in p["keypoints"][17:38]:
-            point[2] = 0
-    elif occluded == "nan":
-        p["keypoints"][20][0] = float("nan")
-    elif occluded == "edge_on":
-        # Collapse palm width (x -> 0.05*x) to simulate 90-degree sideways hand flip
-        for point in p["keypoints"][17:38]:
-            point[0] = point[0] * 0.05
-    frame = rig.frame() if occluded == "empty" else rig.frame(p)
-    assert not rig.plugin.accept(frame)
+
+    def make_frame():
+        if occluded == "empty":
+            return rig.frame()
+        p = person(True)
+        if occluded == "invisible":
+            for point in p["keypoints"][17:38]:
+                point[2] = 0
+        elif occluded == "nan":
+            p["keypoints"][20][0] = float("nan")
+        elif occluded == "edge_on":
+            # Collapse palm width (x -> 0.05*x) to simulate 90-degree sideways hand flip
+            for point in p["keypoints"][17:38]:
+                point[0] = point[0] * 0.05
+        f = rig.frame(p)
+        if occluded == "held_hand":
+            # Perception replayed cached hand keypoints from an earlier frame.
+            f["persons"][0]["hand_image_stamp"] = {
+                "left": f["image_stamp"] - 0.15,
+                "right": f["image_stamp"] - 0.15,
+            }
+        return f
+
+    assert not rig.plugin.accept(make_frame())
     # Stream is fresh so operator can click execute before walking into frame!
     assert rig.call("execute", confirm_motion=True)["state"] == "running"
     assert not rig.messages()
-    # Once hand appears, tracking starts immediately.
+    if occluded == "held_hand":
+        assert "held or stale hand landmarks" in rig.call("info")["rejects"][-1]
+    # Once hand appears with fresh capture stamp, tracking starts immediately.
     assert rig.send(person(True))
     assert len(rig.messages()) == 1
-    # Re-entering occlusion/edge-on holds last pose without sending junk.
-    frame2 = rig.frame() if occluded == "empty" else rig.frame(p)
-    assert not rig.plugin.accept(frame2)
+    # Re-entering occlusion/edge-on/held holds last pose without sending junk.
+    assert not rig.plugin.accept(make_frame())
     assert len(rig.messages()) == 1
 
 
@@ -260,8 +285,10 @@ def test_person_lock_rate_filter_and_watchdog(rig):
     assert not rig.send(b, dt=0.01)
     info = rig.call("info")
     assert info["person_id"] == 2 and info["commands"] == 2
-    assert info["last_target"]["right"][0] == 55
-    assert "throttled" in info["rejects"][-1]
+    assert info["last_target"]["right"][0] == pytest.approx(rig.mod.Settings().step_limit)
+    # Routine throttling is counted rather than drowning rejects.
+    assert info["counters"]["right"]["throttled"] >= 1
+    assert not any("throttled" in r for r in info["rejects"])
     assert not rig.send()
     rig.clock.now += 1
     rig.active[0].tick()
@@ -269,11 +296,14 @@ def test_person_lock_rate_filter_and_watchdog(rig):
     assert info["control_stream"]["right"]["holding"]
     assert info["commands"] == len(rig.messages()) == 2
     assert not info["input_ready"] and info["obs_age_ms"]["samples"] > 0
+    assert info["capture_to_command_ms"]["samples"] == 2
     assert rig.call("info") == info
-    # Hand reappears after watchdog hold: automatically resumes tracking!
+    # Hand reappears after watchdog hold: automatically resumes and announces it.
     assert rig.send(person(False, pid=2))
     assert len(rig.messages()) == 3
-    assert not rig.call("info")["control_stream"]["right"]["holding"]
+    info = rig.call("info")
+    assert not info["control_stream"]["right"]["holding"]
+    assert any("resumed after watchdog" in r for r in info["rejects"])
 
 
 def test_yuqiang_stress_flip_shake_and_multi_hand(rig):
@@ -306,13 +336,41 @@ def test_yuqiang_stress_flip_shake_and_multi_hand(rig):
 
 def test_ema_step_and_deadband(rig):
     rig.run()
+    step = rig.mod.Settings().step_limit
     assert rig.send(person())
     assert rig.send(person(True))
     assert rig.send(person(True))
     assert rig.send(person(True))
+    assert [m.position[0] for m in rig.messages()] == pytest.approx([1.0, 1.0 - step, 1.0 - 2 * step, 1.0 - 3 * step])
+    # Once converged to full fist, repeated identical frames hit deadband counter without flooding rejects.
+    for _ in range(12):
+        rig.send(person(True))
     assert not rig.send(person(True))
-    assert [m.position[0] for m in rig.messages()] == pytest.approx([1, .45, .35**2, .35**3])
-    assert "deadband" in rig.call("info")["rejects"][-1]
+    info = rig.call("info")
+    assert info["counters"]["right"]["deadband"] >= 1
+    assert not any("deadband" in r for r in info["rejects"])
+
+
+@pytest.mark.parametrize("max_hz", [15.0, 20.0])
+def test_velocity_margin_no_sink_rejections_at_max_hz(rig, max_hz):
+    plugin = rig.mod.TianyiHandImitatePlugin({"max_hz": max_hz}, "test", rig.ros)
+    try:
+        assert plugin.dispatch("start", {"input_topic": "/camera/pose"})["state"] == "armed"
+        assert not plugin.accept(rig.frame(person(), age=0.15))
+        assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "running"
+        assert plugin.accept(rig.frame(person(), dt=1.0 / max_hz, age=0.15))
+        # Saturate from open -> fist at exact 1/max_hz spacing; 10% velocity margin prevents sink rejects.
+        for _ in range(20):
+            plugin.accept(rig.frame(person(True), dt=1.0 / max_hz, age=0.15))
+        info = plugin.dispatch("info", {})
+        sink_counters = info["control_stream"]["right"]["counters"]
+        assert sink_counters.get("rejected", 0) == 0
+        assert sink_counters.get("dropped", 0) == 0
+        assert info["last_target"]["right"][0] >= 1.0 - plugin._cfg.deadband
+        assert info["capture_to_command_ms"]["samples"] > 0
+        assert info["capture_to_command_ms"]["last"] == pytest.approx(150.0, abs=2.0)
+    finally:
+        plugin.stop()
 
 
 def test_instances_and_missing_hand(rig):

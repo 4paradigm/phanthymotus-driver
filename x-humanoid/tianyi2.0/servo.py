@@ -53,6 +53,7 @@ import time
 from common.control import ControlSink, Verdict, parse_descriptor
 
 from device import (
+    HAND_MAX_VELOCITY,
     _RATED_MOTOR_CURRENT_A,
     _RELIABLE_QOS,
     ArmPlugin,
@@ -64,9 +65,6 @@ from device import (
 # and sends a calmer value as the per-command speed.
 ARM_MAX_VELOCITY = 1.5
 ARM_COMMAND_SPEED = 0.5
-# Fingers: full travel in half a second. There is no vendor figure for this, so
-# it is deliberately conservative rather than invented precision.
-HAND_MAX_VELOCITY = 2.0
 
 DEFAULT_EXPECTED_HZ = 30.0
 MAX_HZ = 50.0

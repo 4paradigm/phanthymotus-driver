@@ -5065,6 +5065,12 @@ class WaistPlugin:
 # HandPlugin (actuator)
 # ══════════════════════════════════════════════════════════════════════════════
 
+# Fingers: full travel in half a second (normalised closure / s). Shared by
+# both streaming cards (`servo` and `hand_imitate`) so they enforce the same
+# hardware speed ceiling on `/inspire_hand/ctrl/{left,right}_hand`.
+HAND_MAX_VELOCITY = 2.0
+
+
 def _inspire_hand_command(angles: list):
     """Inspire hand target from percentages (0=open, 100=closed) in HandPlugin._FINGER_NAMES order.
 

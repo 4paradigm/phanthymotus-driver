@@ -11,21 +11,23 @@ from dataclasses import dataclass, fields
 from uuid import uuid4
 
 from common.control import ControlSink
-from device import HandPlugin, _inspire_hand_command, _RELIABLE_QOS
+from device import HAND_MAX_VELOCITY, HandPlugin, _inspire_hand_command, _RELIABLE_QOS
 
 POSE_INPUT_CONTRACT = {
     "id": "motus.pose2d.timestamped/1",
     "format": "sensor/pose2d",
-    "required": ["persons", "timestamp"],
-    "timestamp": "finite positive Unix capture seconds; same host clock",
+    "required": ["persons", "timestamp", "image_stamp"],
+    "image_stamp": "finite positive Unix camera capture seconds; same host clock (no publish-time fallback)",
+    "hand_image_stamp": "per-person {left, right} capture seconds matching image_stamp (cached/held hands are ignored)",
     "hands": "59 keypoints: body17, left21, right21",
-    "visibility": "invisible or edge-on hands hold their last position independently",
-    "validation": "fresh timestamped pose2d stream required; visible bound hand gates motion",
+    "visibility": "invisible, held, or edge-on hands hold their last position independently",
+    "validation": "fresh camera-stamped pose2d stream required; visible fresh bound hand gates motion",
 }
 OFFSETS = {"left": 17, "right": 38}
 OPPOSITE = {"left": "right", "right": "left"}
 PERSON_LOCK_GRACE_S = 1.2
 MIN_PALM_WIDTH_RATIO = 0.22
+VELOCITY_MARGIN = 0.9
 
 
 def _finite(x):
@@ -34,18 +36,26 @@ def _finite(x):
 
 @dataclass(frozen=True)
 class Settings:
-    max_hz: float = 20.0
-    ema_alpha: float = 0.65
-    deadband: float = 0.04
-    max_step: float = 0.55
+    max_hz: float = 15.0
+    ema_alpha: float = 0.75
+    deadband: float = 0.025
+    max_step: float = 0.12
     open_ref: float = 0.12
     fist_ref: float = 0.65
     thumb_bend_max: float = 0.95
     thumb_rotation_max: float = 0.75
-    watchdog_ms: int = 600
-    max_obs_age_ms: int = 500
+    # Measured on Tianyi 2.0 (192.168.11.9, release.261229.e7970dc): image_stamp
+    # capture-to-driver age is ~158 ms median / ~263 ms p99 at ~13 Hz.
+    watchdog_ms: int = 300
+    max_obs_age_ms: int = 350
     future_tolerance_ms: int = 50
     min_hand_visibility: float = 0.5
+
+    @property
+    def step_limit(self):
+        # Reserve 10% below HAND_MAX_VELOCITY so integer-ms dt truncation in
+        # ControlSink never causes spurious velocity rejections at max_hz.
+        return min(self.max_step, round(VELOCITY_MARGIN * HAND_MAX_VELOCITY / self.max_hz, 6))
 
     def __post_init__(self):
         if not all(_finite(v) for v in vars(self).values()):
@@ -53,7 +63,7 @@ class Settings:
         if not (self.max_hz > 0 and self.watchdog_ms >= 1 and self.max_obs_age_ms >= 1
                 and 0 <= self.future_tolerance_ms <= 500
                 and 0 < self.ema_alpha <= 1 and 0 < self.max_step <= 1
-                and 0 <= self.deadband < self.max_step and 0 <= self.open_ref < self.fist_ref <= 1
+                and 0 <= self.deadband < self.step_limit and 0 <= self.open_ref < self.fist_ref <= 1
                 and 0 <= self.thumb_bend_max <= 1.0 and 0 <= self.thumb_rotation_max <= 0.85
                 and 0 <= self.min_hand_visibility <= 1):
             raise ValueError("invalid hand_imitate rate, filter or calibration")
@@ -65,7 +75,8 @@ class Settings:
             "units": {"angle": "normalized"},
             "limits": {"lower": [0.0] * 6,
                        "upper": [1.0] * 4 + [self.thumb_bend_max, self.thumb_rotation_max],
-                       "max_delta_per_step": [self.max_step] * 6},
+                       "max_velocity": [HAND_MAX_VELOCITY] * 6,
+                       "max_delta_per_step": [self.step_limit] * 6},
             "rate": {"max_hz": self.max_hz, "expected_hz": min(10, self.max_hz),
                      "watchdog_ms": self.watchdog_ms, "max_obs_age_ms": self.max_obs_age_ms},
             "force_torque": None,
@@ -157,6 +168,8 @@ class _Hand:
         self.last_sample = -math.inf
         self.last_command_ms = None
         self.reason = ""
+        self.counters = {"throttled": 0, "deadband": 0, "hand_missing": 0}
+        self.capture_to_command_ms = deque(maxlen=256)
 
     def _hold(self):
         self.reason = "watchdog"
@@ -170,10 +183,11 @@ class _Hand:
         self.commands += 1
         self.last_command_ms = int(time.time() * 1000)
 
-    def submit(self, target, stamp, now):
-        if now - self.last_sample < 1 / self.cfg.max_hz:
-            self.reason = "throttled"
-            return
+    def submit(self, target, cmd_stamp_ms, obs_stamp_ms, now):
+        if now - self.last_sample < 1 / self.cfg.max_hz - 1e-6:
+            self.counters["throttled"] += 1
+            self.reason = ""
+            return ""
         alpha = self.cfg.ema_alpha
         ema = target if self.ema is None else [
             a + alpha * (b - a) for a, b in zip(self.ema, target)
@@ -184,17 +198,25 @@ class _Hand:
         ]
         self.seq += 1
         before = self.commands
+        was_holding = bool(self.sink.stats().get("holding"))
         outcome = self.sink.submit({
             "schema": "motus.control/1", "mode": "joint_position", "dof": 6,
             "values": values, "source": "tianyi_hand_imitate", "priority": 50,
-            "seq": self.seq, "stamp_ms": stamp, "obs_stamp_ms": stamp,
+            "seq": self.seq, "stamp_ms": cmd_stamp_ms, "obs_stamp_ms": obs_stamp_ms,
             "ttl_ms": int(self.cfg.max_obs_age_ms),
         })
         if outcome.applied:
             self.ema, self.last_sample = ema, now
-            self.reason = "deadband" if before == self.commands else ""
-        else:
-            self.reason = outcome.reason
+            if before == self.commands:
+                self.counters["deadband"] += 1
+                self.reason = ""
+            else:
+                self.capture_to_command_ms.append(
+                    round(time.time() * 1000 - obs_stamp_ms, 2))
+                self.reason = ""
+            return "resumed after watchdog" if was_holding else ""
+        self.reason = outcome.reason
+        return outcome.reason
 
 
 class _Stream:
@@ -255,9 +277,11 @@ class _Stream:
         age = (time.time() - self.stream_stamp) * 1000
         return -self.cfg.future_tolerance_ms <= age <= self.cfg.max_obs_age_ms
 
-    def select(self, persons, now):
+    def select(self, persons, now, frame_stamp, wall):
         candidates = []
         body_only = False
+        held_hand = False
+        missing_hand_stamp = False
         for person in persons:
             if not isinstance(person, dict) or not isinstance(person.get("keypoints"), list):
                 continue
@@ -265,16 +289,28 @@ class _Stream:
             if len(points) < 59:
                 body_only = True
                 continue
+            hand_stamps = person.get("hand_image_stamp")
             targets = {}
+            stamps = {}
             hand_scale = 0.0
             for side in self.sides:
-                offset = OFFSETS[OPPOSITE[side] if self.mirror else side]
+                src_side = OPPOSITE[side] if self.mirror else side
+                offset = OFFSETS[src_side]
                 try:
                     slice_pts = points[offset:offset + 21]
-                    targets[side] = hand_target(slice_pts, self.cfg)
-                    hand_scale = max(hand_scale, math.dist(slice_pts[0][:2], slice_pts[9][:2]))
+                    target = hand_target(slice_pts, self.cfg)
                 except (ValueError, OverflowError):
                     continue
+                hs = hand_stamps.get(src_side) if isinstance(hand_stamps, dict) else None
+                if not _finite(hs) or hs <= 0:
+                    missing_hand_stamp = True
+                    continue
+                if hs < frame_stamp - 1e-6 or (wall - hs) * 1000 > self.cfg.max_obs_age_ms:
+                    held_hand = True
+                    continue
+                targets[side] = target
+                stamps[side] = hs
+                hand_scale = max(hand_scale, math.dist(slice_pts[0][:2], slice_pts[9][:2]))
             if not targets:
                 continue
             pid = person.get("id")
@@ -283,20 +319,24 @@ class _Stream:
             if self.person_id is not None and pid != self.person_id and now - self.seen < PERSON_LOCK_GRACE_S:
                 continue
             score = person.get("score")
-            candidates.append((pid, hand_scale, score if _finite(score) else 0, targets))
+            candidates.append((pid, hand_scale, score if _finite(score) else 0, targets, stamps))
         if not candidates:
             if body_only:
                 raise ValueError("pose hands not enabled (expected 59 keypoints)")
+            if held_hand:
+                raise ValueError("held or stale hand landmarks")
+            if missing_hand_stamp:
+                raise ValueError("missing hand_image_stamp")
             raise ValueError("no visible bound hand (need 21 valid keypoints) or person occluded")
         if len(candidates) > 1 and all(p[0] is None for p in candidates):
             raise ValueError("ambiguous persons without id")
-        pid, _, _, targets = max(candidates, key=lambda p: (
+        pid, _, _, targets, stamps = max(candidates, key=lambda p: (
             p[0] is not None and p[0] == self.person_id, p[0] is not None, p[1], p[2]))
         if pid != self.person_id:
             for hand in self.hands.values():
                 hand.ema = None
         self.person_id, self.seen = pid, now
-        return targets
+        return targets, stamps
 
     def reject(self, reason):
         self.input_error = reason
@@ -304,13 +344,13 @@ class _Stream:
         return False
 
     def accept(self, payload):
-        stamp = payload.get("timestamp") if isinstance(payload, dict) else None
+        stamp = payload.get("image_stamp") if isinstance(payload, dict) else None
         if not _finite(stamp) or stamp <= 0:
-            return self.reject("invalid capture timestamp")
+            return self.reject("missing or invalid image_stamp")
         wall = time.time()
         age = (wall - stamp) * 1000
         if age < -self.cfg.future_tolerance_ms:
-            return self.reject("future timestamp")
+            return self.reject("future image_stamp")
         if age > self.cfg.max_obs_age_ms:
             return self.reject("stale observation")
         if self.stream_stamp is not None and stamp <= self.stream_stamp:
@@ -325,16 +365,17 @@ class _Stream:
             self.ages.append(round(age, 2))
             return False
         try:
-            targets = self.select(persons, now)
+            targets, stamps = self.select(persons, now, stamp, wall)
         except ValueError as exc:
             reason = str(exc)
-            if reason.startswith("pose hands not enabled"):
+            if reason.startswith("pose hands not enabled") or reason == "missing hand_image_stamp":
                 return self.reject(reason)
-            # Valid timestamped pose2d frame arrived, but hand is temporarily occluded/edge-on:
+            # Valid camera-stamped pose2d frame arrived, but hand is temporarily occluded/edge-on/held:
             # keep stream ready so execute() works before walking into frame and occlusion holds cleanly.
             self.stream_stamp, self.input_error = stamp, ""
             self.hand_error = reason
-            self.rejects.append(reason)
+            if reason == "held or stale hand landmarks":
+                self.rejects.append(reason)
             self.ages.append(round(age, 2))
             return False
         self.stream_stamp = self.stamp = stamp
@@ -343,36 +384,49 @@ class _Stream:
         if self.state != "running":
             return False
         wrote = False
+        cmd_stamp_ms = int(wall * 1000)
         for side, hand in self.hands.items():
             before = hand.commands
             if side in targets:
                 try:
-                    hand.submit(targets[side], int(stamp * 1000), now)
+                    event = hand.submit(targets[side], cmd_stamp_ms, int(stamps[side] * 1000), now)
                 except Exception as exc:
                     self.state = "paused"
                     return self.reject(f"{side} command failed: {exc}")
+                if event:
+                    self.rejects.append(f"{side}: {event}")
             else:
-                hand.reason = "hand missing"
-            if hand.reason:
-                self.rejects.append(f"{side}: {hand.reason}")
+                hand.counters["hand_missing"] += 1
             wrote |= hand.commands > before
         return wrote
 
+    @staticmethod
+    def _latency_summary(samples):
+        if not samples:
+            return {"samples": 0, "last": None, "p99": None, "max": None}
+        ordered = sorted(samples)
+        return {
+            "samples": len(ordered),
+            "last": samples[-1],
+            "p99": ordered[int(len(ordered) * 0.99)],
+            "max": ordered[-1],
+        }
+
     def info(self):
-        ages = sorted(self.ages)
+        c2c = [v for h in self.hands.values() for v in h.capture_to_command_ms]
         return {
             "state": self.state, "paused": self.state != "running", "armed": self.state == "armed",
             "topic": self.topic, "topic_in": [{"topic": self.topic, "format": "sensor/pose2d"}],
             "input_ready": self.ready(), "input_error": self.input_error,
             "hand_error": self.hand_error,
             "person_id": self.person_id, "input_timestamp": self.stream_stamp,
-            "obs_age_ms": {"samples": len(ages), "last": self.ages[-1] if ages else None,
-                           "max": ages[-1] if ages else None,
-                           "p99": ages[int(len(ages) * 0.99)] if ages else None},
+            "obs_age_ms": self._latency_summary(self.ages),
+            "capture_to_command_ms": self._latency_summary(c2c),
             "commands": sum(h.commands for h in self.hands.values()),
             "last_command_ms": max((h.last_command_ms or 0 for h in self.hands.values()), default=0),
-            "last_target": {s: [round(100 * x, 3) for x in h.last] if h.last else None
+            "last_target": {s: [round(x, 4) for x in h.last] if h.last else None
                             for s, h in self.hands.items()},
+            "counters": {s: dict(h.counters) for s, h in self.hands.items()},
             "control_stream": {s: deepcopy(h.sink.stats()) for s, h in self.hands.items()},
             "rejects": list(self.rejects),
         }
