@@ -1429,6 +1429,12 @@ def test_open_budget_expired_success_never_arms_card(clock, late, confirmed):
     result = start_live(card)
     assert result["state"] == "error" and result["dry_run"] and "超时" in result["message"]
     assert result["live_session_reserved"] is not confirmed
+    assert "厂家会话可能已打开" in result["message"] and "关闭" in result["message"]
+    assert result["vendor"]["state"] == "unknown" and not result["vendor"]["ok"]
+    assert result["close_result"] == {"ok": confirmed, "state": "idle" if confirmed else "unknown"}
+    if not confirmed:
+        assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "error"
+        assert card.token == calls[0][0]
     assert [c[1] for c in calls] == ["open", "close"] and calls[0][0] == calls[1][0]
     assert calls[1][2] == 4 and card.gate is card.node is None
     node.destroy_node.assert_called_once()
@@ -1477,7 +1483,9 @@ def test_padded_source_cannot_claim_renew_or_replace_brake(clock, source, queued
     bad = command(8, 0. if queued else .5, source=source, priority=99, ttl_ms=300)
     card._receive(gate, json.dumps(bad))
     assert gate.last["verdict"] == "rejected" and "source" in gate.last["reason"]
-    assert gate.sink.stats()["counters"]["rejected"] == 1
+    assert gate.stats()["counters"]["rejected"] == 1
+    assert gate.stats()["q1_rejected"] == 1
+    assert gate.sink.stats()["counters"].get("rejected", 0) == 0
     assert gate.sink.stats()["holder"] == "navi" and gate.sink._seq_by_source == {"navi": 7}
     assert gate.pending is pending and gate.values[0] == .2
     card.link.request.assert_not_called()
@@ -1501,11 +1509,35 @@ def test_command_steps_require_fresh_frames_and_stop_without_ramp(clock):
     assert gate.submit(command(4, 0.)) and gate.values == ZERO
 
 
+def test_info_keeps_driver_rejections_out_of_shared_sink(clock):
+    card = LocoServoCard(Mock(), Mock(), False)
+    card._subscribe = Mock()
+    assert card.dispatch("start", {"input_topic": TOPIC})["dry_run"]
+    clock[0] += .01
+    gate = card.gate
+    for bad in (command(1, .19), command(1, source="navi "), command(1, .51)):
+        card._receive(gate, json.dumps(bad))
+        assert gate.last["verdict"] == "rejected"
+    assert gate.sink.stats()["counters"]["rejected"] == 1
+    for _ in range(2):
+        reported = card.dispatch("info", {})["sink"]
+        assert reported["counters"]["rejected"] == 3 and reported["q1_rejected"] == 2
+        assert reported["holder"] is None
+        reported["counters"]["rejected"] = 100
+    card._receive(gate, json.dumps(command(1)))
+    assert gate.values[0] == .2
+    assert gate.sink.stats()["counters"]["rejected"] == 1
+    assert card.dispatch("info", {})["sink"]["counters"]["rejected"] == 3
+    card.link.request.assert_not_called()
+
+
 def test_deadband_counts_as_rejection_without_reserving_source(clock):
     gate = TwistGate()
     with pytest.raises(ValueError):
         gate.submit(command(1, .19))
-    assert gate.sink.stats()["counters"]["rejected"] == 1
+    assert gate.stats()["counters"]["rejected"] == 1
+    assert gate.stats()["q1_rejected"] == 1
+    assert gate.sink.stats()["counters"].get("rejected", 0) == 0
     assert gate.sink.stats()["holder"] is None
     assert gate.submit(command(1, .2))
 
@@ -1532,7 +1564,9 @@ def test_axis_software_limits_and_reversal(clock, idx, axis, key, unit, maximum)
         with pytest.raises(ValueError, match=f"{axis}.*0.2 {unit}"):
             gate.submit(command(8, values=vector))
         assert gate.values == ZERO
-    assert gate.sink.stats()["counters"]["rejected"] == 2
+    assert gate.stats()["counters"]["rejected"] == 2
+    assert gate.stats()["q1_rejected"] == 2
+    assert gate.sink.stats()["counters"].get("rejected", 0) == 0
 
 
 def test_axis_software_limits_are_independent(clock, monkeypatch):
@@ -1585,6 +1619,8 @@ def test_axis_software_limits_in_details():
     info = card.dispatch("info", {})
     assert "0.2 m/s" in info["description"] and "0.2 rad/s" in info["description"]
     assert "实际步态死区未标定" in info["description"]
+    assert "软件策略" in info["description"] and "加速度" in info["description"]
+    assert "未实测" in info["description"]
     card.link.request.assert_not_called()
 
 

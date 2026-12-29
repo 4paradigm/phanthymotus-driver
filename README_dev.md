@@ -1952,10 +1952,9 @@ There are fourteen bundles here. A safety chain copied fourteen times diverges
 fourteen ways, and the copy that drifts is the one on the robot nobody is
 watching.
 
-For Q1, see [the velocity receiver](primebot/q1/loco_servo.py). The AS2-W
-example and its configuration restrictions below refer to
-[PR #1062](https://github.com/4paradigm/phanthymotus-driver/pull/1062).
-Check the installed AS2-W version before relying on those settings.
+Q1 的[速度接收器](primebot/q1/loco_servo.py)先调用 `validate` 核对帧与时限。
+预检不取得控制权。若当场丢弃错误帧，用 `record_rejection=True` 记录一次，
+不要重复提交。通过预检的帧仍须调用 `submit` 重新核对有效期并仲裁。
 
 ```python
 from common.control import ControlSink
@@ -1992,34 +1991,6 @@ The chain, in order:
 | 8 | continuity / committed window | *your controller's job — see below* |
 | 9 | `watchdog_ms` with no valid command | hold |
 | 10 | N consecutive watchdog periods | **stand down** (recoverable) |
-
-The default is `reject_raw_bounds=False`. With this option enabled, an
-out-of-range input at step 2a cannot acquire priority or advance the source
-sequence number. Step 5 still checks the output after step clamping and
-enforces any configured velocity limits. AS2-W opts in so a request outside
-its velocity envelope cannot be hidden by the step clamp.
-
-Use `sink.validate(message)` for a read-only check before an expensive state
-query. It checks the abort latch and steps 1 through 2a, returning an
-`Outcome` on failure or `None` on success. It neither reserves the channel
-nor applies a command. A successful check must still be followed by
-`submit(message)` to recheck freshness, arbitrate and check the output.
-If the caller discards failures immediately, `record_rejection=True` counts
-them in the sink. Do not submit a counted failure a second time.
-
-When reusing a sink across a pause, call `sink.rearm(min_stamp_ms=now_ms)`
-with Unix milliseconds under the same lock as `submit`. Both `validate` and
-`submit` reject stamps earlier than this threshold. The threshold can only
-advance. Sequence and priority checks, the previous output, the abort latch
-and the original watchdog and lease deadlines survive a resume. Use
-`rebase` separately if the driver has confirmed a new output baseline.
-Even `reset()` retains the timestamp threshold while clearing sequence history.
-
-For AS2-W, persistent `configSchema` fields for `dry_run` and
-`require_standing` restrict the boolean to `enum: [true]` so Core can
-restore enabled protections. Do not rely on a modal to enforce this.
-The driver also rejects disabling a protection without explicit confirmation
-in that request. Keep confirmation out of persistent and model-facing fields.
 
 **DROPPED vs REJECTED matters.** Dropped is the network being a network — stale,
 out of order, outranked — and is counted, not reported. Rejected means somebody

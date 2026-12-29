@@ -20,6 +20,8 @@ OPEN_TIMEOUT = 1.9  # Leave scheduling margin within the 2 s synchronous budget.
 # Only the original packet lease can authorise publishing a nonzero velocity.
 IPC_TIMEOUT = 4.
 CONFIRM_TTL = 120
+LIMIT_NOTE = ("速度限值、每帧步进和超时预算均为软件策略。实际步态死区未标定，"
+              "加速度和制动距离未实测。")
 INTERFACE = {
     "control_interface": "motus.control/1", "mode": "twist", "dof": 6,
     "frame": "base_link", "joint_names": list(JOINT_NAMES),
@@ -75,6 +77,7 @@ class TwistGate:
         self.rebase()
         self.last = {}
         self.next_step = 0.
+        self.q1_rejected = 0
 
     def rebase(self, values=ZERO):
         self.values = values
@@ -86,10 +89,15 @@ class TwistGate:
             self.rebase()
             self.last = {"verdict": outcome.verdict.value, "reason": outcome.reason}
 
-    def _count_rejected(self):
-        # Only for a Q1 rejection after successful shared validation.
-        counters = self.sink.counters
-        counters["rejected"] = counters.get("rejected", 0) + 1
+    def stats(self):
+        # Keep the existing canvas total. Only merge Q1-specific rejections
+        # into the snapshot returned to this caller, never into the shared sink.
+        stats = self.sink.stats()
+        stats["q1_rejected"] = self.q1_rejected
+        if self.q1_rejected:
+            counters = stats["counters"]
+            counters["rejected"] = counters.get("rejected", 0) + self.q1_rejected
+        return stats
 
     def validate(self, message):
         if not isinstance(message, dict) or "gripper" in message:
@@ -101,7 +109,7 @@ class TwistGate:
         try:
             check_deadband(message["values"])
         except ValueError:
-            self._count_rejected()
+            self.q1_rejected += 1
             raise
         echo = message.get("control_interface", {})
         if not isinstance(echo, dict) or echo.get("control_interface", INTERFACE["control_interface"]) != INTERFACE["control_interface"]:
@@ -117,7 +125,7 @@ class TwistGate:
         source = message["source"]
         # The sink uses the exact wire string for ownership and sequence checks.
         if source != source.strip():
-            self._count_rejected()
+            self.q1_rejected += 1
             raise ValueError("source 首尾不能有空白字符")
         priority = message.get("priority", 0)
         if type(priority) not in (float, int) or not math.isfinite(priority):
@@ -223,6 +231,10 @@ class LocoServoCard:
         card = tool(self.PREFIX, "actuator", "启元 Q1 探索版底盘速度伺服，连接 Navi，默认空跑。",
                     schema, topic_in=[{"format": "control/velocity",
                                        "desc": "单路机身速度，前进、左移为 m/s，左转为 rad/s"}])
+        # Project start replays saved instance config, then calls ordinary
+        # start without a one-shot live argument. A persisted confirm alone
+        # would also authorize the next replay. Bind it to a short-lived code
+        # in this process, consumed by the matching instance's start attempt.
         card["configSchema"] = {"type": "object", "properties": {
             "dry_run": {"type": "boolean", "scope": "instance", "default": True, "title": "仅空跑（下次启动生效）"},
             "confirm": {"type": "boolean", "scope": "instance", "default": False, "title": "确认已获得本次实机运动授权"},
@@ -244,7 +256,8 @@ class LocoServoCard:
     def _stopping(self):
         return {"state": "stopping", "dry_run": True, "live_session_reserved": self.token is not None,
                 "input_topic": self.topic, "control_interface": deepcopy(INTERFACE),
-                "message": "已停用速度输入，正在请求停车，尚未确认停稳"}
+                "message": "已停用速度输入，正在请求停车，尚未确认停稳",
+                "description": f"正在请求停车，尚未确认停稳。{LIMIT_NOTE}"}
 
     def _finish_pause(self):
         with self.lock:
@@ -289,7 +302,7 @@ class LocoServoCard:
         live = self.token is not None and self.state == "running"
         description = "启元 Q1 探索版底盘速度伺服，默认空跑。"
         description += (f" 驱动非零指令下限为前后、横移各 {MIN_LINEAR_M_S:g} m/s，"
-                        f"偏航 {MIN_YAW_RAD_S:g} rad/s。实际步态死区未标定。")
+                        f"偏航 {MIN_YAW_RAD_S:g} rad/s。{LIMIT_NOTE}")
         # Canvas details display the description, not the nested vendor status.
         warning = self.vendor.get("vendor_timing", {}).get("warning")
         if warning:
@@ -306,7 +319,7 @@ class LocoServoCard:
         gate = self.gate
         if gate:
             with gate.condition:
-                last, target, stats = gate.last.copy(), list(gate.values), gate.sink.stats()
+                last, target, stats = gate.last.copy(), list(gate.values), gate.stats()
         else:
             last, target, stats = {}, list(ZERO), {}
         return {"state": "ready" if self.state == "running" else self.state,
@@ -341,7 +354,9 @@ class LocoServoCard:
             if deadline is not None and self.vendor.get("ok") is True and time.monotonic() >= deadline:
                 # Even a reply routed on time may reach this thread too late.
                 # Keep the original token for the independently budgeted close.
-                self.vendor = {"ok": False, "state": "unknown", "message": "厂家启动检查超时，未启用速度输入"}
+                self.vendor = {"ok": False, "state": "unknown",
+                               "message": "厂家启动检查超时，厂家会话可能已打开，须关闭原会话。"
+                                          "请核对关闭回执和 live_session_reserved。"}
         except Exception as exc:
             self.vendor = {"state": "unknown", "message": f"厂家通信异常 {exc}"}
         if self.vendor.get("ok") is not True:
@@ -480,7 +495,7 @@ class LocoServoCard:
 
     def _busy_info(self):
         message = "伺服请求处理中，当前厂家状态未确认，请稍后查询"
-        return {"state": "busy", "message": message, "description": message,
+        return {"state": "busy", "message": message, "description": f"{message}。{LIMIT_NOTE}",
                 "live_session_reserved": self.token is not None,
                 "input_topic": self.topic, "control_interface": deepcopy(INTERFACE)}
 
@@ -590,8 +605,13 @@ class LocoServoCard:
                     failure = self.vendor
                     if failure.get("state") != "unknown" and not failure.get("close_required"):
                         self.token = None
-                    self._close("error")
-                    return {**self._status(), "state": "error", "message": failure.get("message", "厂家连接未就绪"),
+                    closing = self.token is not None
+                    result = self._close("error")
+                    if closing:
+                        # The close can have its own proof or failure. Do not
+                        # replace it with the earlier open outcome.
+                        result["close_result"] = self.vendor
+                    return {**result, "state": "error", "message": failure.get("message", "厂家连接未就绪"),
                             "vendor": failure}
             # Include the entire activation millisecond in the discarded window.
             with self.quick:
