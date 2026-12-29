@@ -169,7 +169,7 @@ class FrontendContracts(unittest.TestCase):
     def test_y1_config_masks_only_the_base_link_point_cloud(self):
         import yaml
         config = yaml.safe_load((Path(__file__).resolve().parents[1] / 'config.yaml').read_text())
-        # Beam 184 at y=34.45 cm must now survive. Then two body hits, a box and a wall.
+        # Beam 184 at y=34.45 cm falls inside the square. The box and wall remain.
         returns = {184: .425, 254: .430, 744: .388, 1493: .835, 1800: 2.5}
         observe, scan = self.y1_laser(returns, self_filter_enabled=False)
         enabled, _ = self.y1_laser(returns, **config['plugins']['laser_scan'])
@@ -185,32 +185,47 @@ class FrontendContracts(unittest.TestCase):
             info = card.dispatch('info', {})
             self.assertNotIn('self_filter_box', info['scan_interface'])
             self.assertEqual(.35, info['self_filter_half_length_m'])
-            self.assertEqual(.30, info['self_filter_half_width_m'])
-            self.assertEqual(.105, info['self_filter_corner_cut_m'])
+            self.assertEqual(.35, info['self_filter_half_width_m'])
+            self.assertEqual(0., info['self_filter_corner_cut_m'])
+            self.assertEqual('y1-base-link-box-350mm', info['self_filter_profile'])
             self.assertEqual(5, info['latest']['valid_points'])
-            self.assertEqual({'left': 1, 'right': 1}, info['latest']['self_filter']['candidates'])
+            self.assertEqual({'left': 2, 'right': 1}, info['latest']['self_filter']['candidates'])
             self.assertEqual(card is enabled, info['self_filter_enabled'])
             self.assertEqual(card is enabled, info['latest']['self_filter']['active'])
-            self.assertEqual(2 if card is enabled else 0, info['latest']['self_filter']['removed'])
-            self.assertEqual(3 if card is enabled else 5, info['latest']['published_points'])
+            self.assertEqual(3 if card is enabled else 0, info['latest']['self_filter']['removed'])
+            self.assertEqual(2 if card is enabled else 5, info['latest']['published_points'])
         nearest = enabled.dispatch('info', {})['latest']['proximity']['nearest']
-        self.assertEqual(184, nearest['beam'])
-        self.assertAlmostEqual(.34454, nearest['y_m'], places=4)
+        self.assertEqual(1493, nearest['beam'])
+        self.assertAlmostEqual(1.07892, nearest['x_m'], places=4)
         original = bytes(observe._points_publisher.publish.call_args.args[0].data)
         filtered = bytes(enabled._points_publisher.publish.call_args.args[0].data)
         self.assertEqual(struct.pack('<II', 16, 5), original[:8])
-        self.assertEqual(struct.pack('<II', 16, 3) + original[8:24] + original[8 + 3*16:], filtered)
+        self.assertEqual(struct.pack('<II', 16, 2) + original[8 + 3*16:], filtered)
 
-    def test_self_filter_preserves_flanks_and_chamfered_corners(self):
+    def test_self_filter_includes_square_boundary_and_preserves_points_beyond_either_axis(self):
         from laser_self_filter import LaserSelfFilter
         mask = LaserSelfFilter(True)
         for sx in (-1, 1):
             for sy in (-1, 1):
-                for x, y in ((.35, .1), (.2, .30), (.3, .2449)):
+                for x, y in ((.35, 0.), (0., .35), (.35, .35), (.3, .345)):
                     self.assertTrue(mask.omit(x*sx, y*sy))
-                for x, y in ((.35001, 0), (0, .30001), (.3, .2451), (.35, .30), (.35, .35)):
+                for x, y in ((.35001, 0.), (0., .35001), (.35, .35001), (.35001, .35)):
                     self.assertFalse(mask.omit(x*sx, y*sy))
-        self.assertEqual(12, mask.removed)
+        self.assertEqual(16, mask.removed)
+
+    def test_box_filter_keeps_farther_returns_on_the_same_beams(self):
+        card, scan = self.y1_laser({184: .425, 732: .475}, self_filter_enabled=True)
+        card._publish(scan)
+        card._points_publisher.publish.assert_not_called()
+        self.assertEqual('lidar_no_returns_after_self_filter', card.dispatch('info', {})['message'])
+        self.assertEqual({'left': 1, 'right': 1}, card._last['self_filter']['candidates'])
+        # Keep both rays once their projected lateral offsets exceed 35 cm.
+        scan['ranges'][184], scan['ranges'][732] = .434, .55
+        card._publish(scan)
+        card._points_publisher.publish.assert_called_once()
+        self.assertEqual(2, card._last['published_points'])
+        self.assertEqual(0, card._last['self_filter']['removed'])
+        self.assertEqual(184, card._last['proximity']['nearest']['beam'])
 
     def test_navigation_published_before_preview_with_scan_edge_evidence(self):
         card, scan = self.y1_laser({1999: .4, 0: 1.4, 974: .359, 1493: 1.}, self_filter_enabled=True)
@@ -271,7 +286,7 @@ class FrontendContracts(unittest.TestCase):
         self.assertEqual(2, card._json_publisher.publish.call_count)
 
     def test_single_return_is_reported_immediately_even_without_a_neighbour(self):
-        card, scan = self.y1_laser({732: .475, 1493: .9}, self_filter_enabled=True)
+        card, scan = self.y1_laser({732: .55, 1493: .9}, self_filter_enabled=True)
         scan['diagnostic_pose'] = [0., 0., 0.]
         for _ in range(2):
             card._publish(scan)

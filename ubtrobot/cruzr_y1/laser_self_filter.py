@@ -1,20 +1,14 @@
 """Y1 point-cloud mask and near-return diagnostics in the checked base_link frame."""
 import math
 
-from base_geometry import BASE_HALF_LENGTH, BASE_HALF_WIDTH
-
 
 class LaserSelfFilter:
     """Only geometry may omit a point. Raw scan ports are unaffected."""
 
-    HALF_LENGTH_M = BASE_HALF_LENGTH
-    HALF_WIDTH_M = BASE_HALF_WIDTH
-    # Keep the 105 mm corner cut from 030's factory /pnc/robot_footprint
-    # (.325 + .275 - .495), applied to the measured 700 x 600 mm bounds.
-    # This is an estimate of the scan plane, independent of the arm envelope.
-    CORNER_CUT_M = .105
-    DIAGONAL_M = HALF_LENGTH_M + HALF_WIDTH_M - CORNER_CUT_M
-    PROFILE = "y1-base-link-700x600-chamfer105"
+    # The point-cloud mask is independent of the measured Loco footprint.
+    HALF_LENGTH_M = HALF_WIDTH_M = .35
+    CORNER_CUT_M = 0.
+    PROFILE = "y1-base-link-box-350mm"
 
     def __init__(self, enabled):
         self.enabled = enabled
@@ -26,8 +20,7 @@ class LaserSelfFilter:
 
     @classmethod
     def inside(cls, forward, left):
-        x, y = abs(forward), abs(left)
-        return x <= cls.HALF_LENGTH_M and y <= cls.HALF_WIDTH_M and x + y <= cls.DIAGONAL_M
+        return abs(forward) <= cls.HALF_LENGTH_M and abs(left) <= cls.HALF_WIDTH_M
 
     def omit(self, forward, left, beam=None):
         if self.inside(forward, left):

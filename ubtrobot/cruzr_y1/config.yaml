@@ -37,7 +37,7 @@ plugins:
   laser_scan:
     enabled: true
     hz: 10
-    # 仅过滤首口点云，按裸底盘实测外接尺寸裁剪。原始扫描口保留全部测距。
+    # 首口点云按 base_link 前后左右各 35 cm 的方框过滤，原始扫描口保留全部测距。
     self_filter_enabled: true
   loco_state:
     enabled: true
