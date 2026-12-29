@@ -11,13 +11,28 @@ import yaml
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
 sys.path.insert(0, str(DRIVER))
 import device
-from microphone import HikvisionMicrophonePlugin, MicrophonePlugin
+from deep_robotics.lynx_m20.microphone import HikvisionMicrophonePlugin
 
 class DeploymentTests(unittest.TestCase):
+    def test_opt_in_ignores_disabled_and_reports_bad_config_without_opening(self):
+        nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
+        config = {"audio": {"backend": "hikvision", "hikvision": None}, "battery": {"enabled": False}}
+        with patch.object(device, "M20Nodes", return_value=nodes), patch.dict("os.environ", {}, clear=True):
+            for flag in (None, False, "true", True):
+                if flag is not None:
+                    config["microphone"] = {"enabled": flag}
+                plugins = device.build_plugins(config, "test", Mock())
+                cards = [plugin for plugin in plugins if isinstance(plugin, HikvisionMicrophonePlugin)]
+                self.assertEqual(int(flag is True), len(cards))
+                if cards:
+                    self.assertEqual("error", cards[0].dispatch("info", {})["state"])
+                    self.assertEqual("error", cards[0].dispatch("start", {})["state"])
+
 
     def test_workbench_audio_manifest_matches_microphone_card(self):
         manifest = json.loads((DRIVER / "deploy/m20-audio.json").read_text(encoding="utf-8"))
-        self.assertEqual({"version": 1, "card": "microphone"}, manifest)
+        card = HikvisionMicrophonePlugin(Mock(), "test", {}, None)
+        self.assertEqual({"version": 1, "card": card.get_tool()["name"]}, manifest)
 
     def test_enabled_hikvision_pro_registers_microphone_before_bridge_start(self):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
@@ -36,28 +51,11 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual("microphone", microphone.get_tool()["name"])
         self.assertCountEqual(nodes.core.create_publisher.call_args_list, [
             call(str, "/lynx_m20/lynx_m20/gas_sensor", 10),
-            call(chunk, "/lynx_m20/lynx_m20/microphone", 32),
+            call(chunk, "/lynx_m20/lynx_m20/microphone", 32, ordered_audio=True),
         ])
         nodes.core.start.assert_called_once()
         self.assertEqual("start", nodes.core.method_calls[-1][0])
 
-    def test_enabled_alsa_requires_explicit_device_passthrough(self):
-        svc=yaml.safe_load((DRIVER/"deploy/alsa.override.yml").read_text())["services"]["deep-robotics-lynx-m20"]
-        self.assertEqual(["/dev/snd:/dev/snd"],svc["devices"])
-        self.assertEqual("true",svc["environment"]["M20_ALSA_PASSTHROUGH"])
-        with patch.dict("os.environ",{},clear=True),patch.object(device,"M20Nodes", return_value=SimpleNamespace(streams={}, rtsp_streams={}, state_output=[], is_pro=False, core=Mock(), robot=Mock(), close=Mock())) as nodes:
-            plugins = device.build_plugins({"microphone":{"enabled":True},"audio":{"backend":"alsa"},"battery":{"enabled":False}},"test",SimpleNamespace(executor_robot=Mock()))
-            microphone = next(plugin for plugin in plugins if isinstance(plugin, MicrophonePlugin))
-            self.assertEqual("error", microphone.dispatch("info", {} )["state"])
-            self.assertIn("ALSA needs", microphone.dispatch("start", {})["error"])
-        nodes.assert_called_once()
-
-    def test_disabled_microphone_ignores_unrelated_audio_backend(self):
-        config = {"microphone": {"enabled": False}, "audio": {"backend": "invalid"}, "battery": {"enabled": False}}
-        nodes = SimpleNamespace(streams={}, rtsp_streams={}, state_output=[], is_pro=False, core=Mock(), robot=Mock(), close=Mock())
-        with patch.object(device, "M20Nodes", return_value=nodes):
-            plugins = device.build_plugins(config, "test", SimpleNamespace(executor_robot=Mock()))
-        self.assertFalse(any(isinstance(plugin, MicrophonePlugin) for plugin in plugins))
     def test_bridge_mode_skips_parent_core_participant(self):
         import main as entry
         import os

@@ -11,9 +11,10 @@ from types import SimpleNamespace
 from urllib.request import parse_http_list, parse_keqv_list
 
 import requests
+import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"))
-from hikvision_audio import AudioSession, HikvisionTransport, CHANNEL, ulaw_to_pcm
+from deep_robotics.lynx_m20.hikvision_audio import AudioSession, HikvisionTransport, CHANNEL, ulaw_to_pcm
 
 ORIGINAL = (b"<TwoWayAudioChannel><enabled>false</enabled>"
             b"<audioCompressionType>G.711ulaw</audioCompressionType>"
@@ -137,25 +138,25 @@ def device_server():
         worker.join(2)
 
 
-def test_http_microphone_digest_reconnect_and_restore():
-    with device_server() as (state, audio):
-        captured = []
-        try:
-            audio.start("rx", captured.append)
-            until(lambda: state.rx >= 2 and len(captured) >= 4)
-            assert captured[0] == ulaw_to_pcm(bytes([160]) * 160)
-            assert struct.unpack("<h", captured[0][:2])[0] != 0
-            assert audio.info("rx")["reconnect_attempts"] == 1
-            audio.stop("rx")
-            stopped_count = len(captured)
-            assert len(captured) == stopped_count
-            assert not audio.info("rx")["session_open"]
-            assert state.config == ORIGINAL and state.opens == state.closes == 1
-            audio.start("rx", captured.append)
-            previous = len(captured)
-            until(lambda: len(captured) > previous)
-            audio.stop("rx")
-            assert state.config == ORIGINAL and state.opens == state.closes == 2
-            assert state.challenges >= 4
-        finally:
-            audio.stop("rx")
+class StreamingTests(unittest.TestCase):
+    def test_http_microphone_digest_reconnect_and_restore(self):
+        with device_server() as (state, audio):
+            captured = []
+            try:
+                audio.start("rx", captured.append)
+                until(lambda: state.rx >= 2 and len(captured) >= 4)
+                assert captured[0] == ulaw_to_pcm(bytes([160]) * 160)
+                assert struct.unpack("<h", captured[0][:2])[0] != 0
+                assert audio.info("rx")["reconnect_attempts"] == 1
+                audio.stop("rx")
+                assert audio.info("rx")["state"] == "idle"
+                assert not audio.info("rx")["session_open"]
+                assert state.config == ORIGINAL and state.opens == state.closes == 1
+                audio.start("rx", captured.append)
+                previous = len(captured)
+                until(lambda: len(captured) > previous)
+                audio.stop("rx")
+                assert state.config == ORIGINAL and state.opens == state.closes == 2
+                assert state.challenges >= 4
+            finally:
+                audio.stop("rx")

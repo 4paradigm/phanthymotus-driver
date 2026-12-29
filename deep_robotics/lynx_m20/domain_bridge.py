@@ -36,14 +36,14 @@ CORE_DOMAIN = 42
 class CoreBridge:
     def __init__(self, profile):
         if not Path(profile).is_file():
-            raise RuntimeError("Missing Agent Core FastDDS profile")
+            raise RuntimeError(f"Missing Agent Core FastDDS profile: {profile}")
         self._profile = str(profile)
         self._context = multiprocessing.get_context("spawn")
         self._stop = self._context.Event()
         self._lanes = []
         self._worker = None
 
-    def create_publisher(self, msg_type, topic, depth, *, latest_only=None):
+    def create_publisher(self, msg_type, topic, depth, *, latest_only=None, ordered_audio=False):
         from rclpy.serialization import serialize_message
 
         if self._worker is not None or self._stop.is_set():
@@ -51,14 +51,13 @@ class CoreBridge:
         depth = int(depth)
         if depth < 1 or any(lane[1] == str(topic) for lane in self._lanes):
             raise ValueError("Invalid queue depth or duplicate Core topic")
-        audio = msg_type.__name__ == "AudioChunk" and msg_type.__module__.split(".", 1)[0] == "audio_msgs"
         generation = SimpleNamespace(epoch=self._context.Value("q", 0),
                                      dropped=self._context.Value("L", 0),
-                                     max_wait_ms=self._context.Value("L", 0)) if audio else None
-        if audio and latest_only is True:
+                                     max_wait_ms=self._context.Value("L", 0)) if ordered_audio else None
+        if ordered_audio and latest_only is True:
             raise ValueError("audio requires an ordered queue")
         if latest_only is None:
-            latest_only = not audio and not str(topic).endswith("/motion_events")
+            latest_only = not ordered_audio and not str(topic).endswith("/motion_events")
         pending = self._context.Queue(maxsize=1 if latest_only else depth)
         package = msg_type.__module__.split(".", 1)[0]
         failed = self._context.RawValue("b", False)

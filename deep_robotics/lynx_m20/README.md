@@ -70,6 +70,8 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 ## 验证状态
 
+当前 `microphone` 音频代码仅在本地及模拟设备上验证。尚未使用本版本在 M20 Pro 上验收采集或发声、断流、停止及海康配置恢复。默认关闭，禁止把既有设备探测结果当作本镜像的验收结论。
+
 在 M20 Pro 上使用提交 `78cb6635` 的驱动，通过 Agent Core 监控 WebSocket 只读采样 10 秒，前后雷达各收到 101 帧，每帧 10,000 个有效点，状态收到 11 帧。统计可能包含连接时的缓存帧。该结果仅覆盖当时的传感器数据流，后续退出和故障恢复修改需单独验证。
 
 已在静止的 M20 Pro 实机上只读订阅 `/JOINTS_DATA` 和 `/IMU`。采集到的关节数据已在开发机回放，验证每帧能转换为完整的 16 关节骨架数据。另用官方 [SDK 编码公式](https://github.com/DeepRoboticsLab/sdk_deploy/blob/aebe93a7db39ecfec01af40ba269b8456b733d94/src/M20_sdk_deploy/interface/robot/simulation/mujoco_simulation_ros2.py) 和 [URDF](https://github.com/DeepRoboticsLab/deep_robotics_model/blob/d87167d022441480821c5b952781b51ff7521b4c/M20/urdf/M20.urdf) 离线核对了关节顺序、轴方向和零点偏移。
@@ -115,59 +117,24 @@ temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
-## Audio lifecycle
+## M20 Pro 海康音频
 
-Fast start and stop calls return their result directly. After 1.5 seconds a pending
-transition returns an action_id. Core receives the terminal result via ACP after
-the MCP reply. Stop cancels pending open. Check info for stream health and any
-unconfirmed cleanup before restarting. The manual Compose overrides are opt-in,
-not part of the standard service. The external remote-container-manager maintenance
-tool reads the v1 card identifier in remote_worker.py (read_m20_contract).
+仅支持经批准的 HM-TD5767T-7/W 双向音频通道 1。镜像默认不注册音频卡，注册也不会开始采集或播放。单机只部署一个 Driver。
 
-## HIKMICRO configuration
+1. 使用受管部署在宿主机预置 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，限制为服务账户可读。容器只读挂载到 `/run/secrets/hikvision`，与可见光共用目录。未配置设备时 Compose 可创建空目录，不会伪造文件。不要把凭据写入镜像、YAML 或日志。
+2. 在该目录提供 `m20_hikvision.json`（username 和 password）、设备信任证书 `m20_hikvision_device_cert.pem` 和基于本镜像完整配置的 `m20_hikvision_driver.yaml`。旧单文件挂载须迁移，并更新 YAML 内的路径。只为本服务显式选择 `CONFIG_PATH=/run/secrets/hikvision/m20_hikvision_driver.yaml` 和 `M20_MODEL_VARIANT=pro`，不要修改全局环境。仅放入文件不会覆盖 Driver 配置。示例见 `deploy/hikvision.override.yml`，标准部署只提取 `service.yml`。
+3. 保留端口、topics、本体、六气体、电池和 DDS 配置（robot_domain_id 为 0，core_domain_id 为 null）。填写 `audio.hikvision.host` 与核验的 `tls_server_name`，使用 HTTPS 和只读证书。仅经设备独占授权后设置 `audio.hikvision.exclusive: true` 和相应卡的 enabled 字段。通过 MCP tools/list 检查卡片，默认工具清单不包含音频卡。
 
-The service mounts the driver-local directory
-`/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision` read-only at
-`/run/secrets/hikvision`. Provision only an approved complete Pro YAML
-(`m20_hikvision_driver.yaml`), device certificate (`m20_hikvision_device_cert.pem`)
-and credential JSON (`m20_hikvision.json`, username and password). Migrate legacy
-single-file binds and update paths in the YAML before commissioning.
-An explicit `CONFIG_PATH` wins. Without the YAML the image defaults apply.
-Include the port, basic_server.host, topics, ros and audio sections. Set the
-approved audio.hikvision.host IPv4 address and verified TLS server name in that YAML. Never commit secrets.
+- `microphone.enabled: true` 开启注册。显式 start 后按序输出 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，每 40 ms 1280 字节）。停止时撤销发布代次，清空半包，不保存录音。
 
-## Microphone audio
+耗时超过 1.5 秒的启停返回 action_id 和 starting 或 stopping。MCP 响应写出后，Driver 通过 ACP 报告终态。用 info 核验错误和实际帧计数，网络送达不等于声学验收。
 
-The default static card catalogue omits this disabled optional microphone;
-approved configuration registers it through the live MCP tool list.
-Building or switching the image alone does not grant access to the site microphone.
-The approved deployment must mount a complete Pro Driver configuration at
-`/run/secrets/hikvision/m20_hikvision_driver.yaml` plus the credential JSON and device
-certificate at the read-only paths above. That configuration must retain
-`ros.robot_domain_id: 0` and `ros.core_domain_id: null`, set
-`microphone.enabled: true`, and select `audio.backend: hikvision`.
-Before treating the image as usable, verify all three inputs are regular files,
-`CONFIG_PATH` selects the mounted configuration, and the live MCP tool list
-contains `microphone`. An empty directory means the optional configuration
-was not supplied, so the microphone will be absent even if the image built.
-Capture is opt-in and starts only on explicit `start`. Choose `audio.backend: hikvision` on Pro,
-mount the approved complete YAML, credential JSON and device certificate, and set the separately
-authorized `audio.hikvision.exclusive: true`. The alternative ALSA backend needs approved `/dev/snd`
-mapping using the Compose override and a configured real capture device.
-HIKMICRO 20 ms frames are combined into 40 ms, 1280-byte mono S16_LE 16 kHz AudioChunk packets.
-Stop releases capture, discards partial packets and invalidates queued packets from the old session.
-The receive-only transport has bounded retry and configuration restoration. The
-TwoWayAudio channel setup is intended to select MicIn and Speaker while capture runs,
-then restore the original settings; confirm that behaviour during the commissioned
-physical acceptance. This PR has no Core inbound audio lane or device audio transmission.
-No recordings are saved. The speaker card remains in separate PR #929.
+会话打开前检查设备型号、通道空闲、G.711 μ-law 和本机核准的 LineIn/LineOut 基线。临时切换为 MicIn/Speaker，同时写入 `audio.hikvision.speaker_volume`（默认 50，范围 0 至 70，70 为历史设备探测用过的保守上限，并非厂商最大值）。结束后关闭通道，写回原始 XML 并回读核对。恢复未确认时禁止重开，排障后再次 stop 重试。
 
-ALSA utilities support the existing local-device backend; requests supports HTTPS/Digest streaming. These dependencies grow only this component image. apt recommendations and pip caches are disabled. The existing audio_msgs workspace is sourced for AudioChunk.
+**异常退出处理**  操作前在受控现场保留获准的通道原配置。强杀、断电或超出容器停止宽限期会丢失内存快照。遇到通道仍忙或 MicIn/Speaker 残留时，禁止自动接管、反复开关或猜测原值。经管理员确认独占并批准后，用厂商工具核对设备和通道 1，关闭已确认属于本 Driver 的遗留会话，恢复事前留存的原配置并逐项回读。无法确认归属或基线时保持音频关闭。核对完成后再恢复已批准的镜像与配置。
 
-`deploy/m20-audio.json` is the workbench deployment declaration. It is version 1 and
-its `card` value must match the live MCP card name (`microphone`). The workbench uses
-this declaration to select the approved M20 audio configuration; the file contains no
-credentials.
+`deploy/m20-audio.json` 是外部维护工作台的 v1 镜像标识（card 对应 MCP 工具名），不提供权限。部署与回滚均须通过获准入口。
+
 ## Lights
 
 The standalone `lights` actuator card is registered on both Lynx M20 Standard

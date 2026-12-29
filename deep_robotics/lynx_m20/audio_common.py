@@ -1,6 +1,5 @@
-"""M20 optional local ALSA backend; never selects an unverified device."""
-import re
-import subprocess
+"""M20 Pro audio format and Card action completion."""
+
 import threading
 from uuid import uuid4
 
@@ -9,36 +8,22 @@ from common.snapshot_archive import CompletionGate, acp_notify
 FORMAT = "audio/pcm-16k"
 MESSAGE_TYPE = "audio_msgs/msg/AudioChunk"
 FRAME_BYTES = 640  # 20 ms, mono, signed 16-bit little endian, 16 kHz
-CAPTURE_BYTES = 2 * FRAME_BYTES  # Core ASR needs at least 512 samples per chunk.
-EOF = bytes.fromhex("0100ffff0100ffff")
-
-def command(program, device):
-    if program not in ("arecord", "aplay"):
-        raise ValueError("unsupported audio program")
-    if not isinstance(device, str) or not re.fullmatch(r"[A-Za-z0-9_:=,.-]{1,128}", device):
-        raise ValueError("explicit ALSA device required")
-    return [program, "-q", "-D", device, "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1"]
-
-def close_process(process):
-    if process is None: return
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=1)
-    for stream in (process.stdin, process.stdout):
-        if stream is not None: stream.close()
-
-
 SYNC_WAIT = 1.5
+
+
+class AudioActionId(str):
+    __slots__ = ()
+    response_mark = "m20_audio_action"
 
 
 class AudioActions:
     """Keep fast transitions synchronous. Hand slow device operations to Core ACP."""
 
-    def __init__(self, name):
+    def __init__(self, name, cfg, audio):
+        self.audio = audio
+        self.cfg = cfg
+        self.error = None
+        self.config_error = None if audio is not None else "invalid audio.hikvision configuration"
         self._name = name
         self.lock = threading.RLock()
         self._start_intent_lock = threading.Lock()
@@ -46,10 +31,17 @@ class AudioActions:
         self._pending = set()
         self._gate = CompletionGate()
 
+    def start(self):
+        # Bundle startup must not open a microphone or playback session.
+        pass
+
     def response_sent(self, action_id):
-        self._gate.release(action_id)
+        if isinstance(action_id, AudioActionId):
+            self._gate.release(action_id)
 
     def dispatch(self, action, args):
+        if self.config_error:
+            return {"state": "error", "error": self.config_error}
         with self._start_intent_lock:
             if action in ("info", self._name):
                 if self._pending:
@@ -66,7 +58,7 @@ class AudioActions:
             self._pending.add(action)
 
         done = threading.Event()
-        action_id = f"{self._name}_{action}_{uuid4().hex}"
+        action_id = AudioActionId(f"{self._name}_{action}_{uuid4().hex}")
         result = {}
         deferred = False
 
@@ -82,12 +74,13 @@ class AudioActions:
             except Exception as exc:
                 result.update(state="error", error=type(exc).__name__)
             with self._start_intent_lock:
+                cancelled = action == "start" and cancel.is_set()
                 self._pending.remove(action)
                 done.set()
             if deferred:
                 self._gate.wait(action_id, 5)
                 status = "error" if result.get("state") == "error" else "completed"
-                if action == "start" and cancel.is_set() and status == "completed":
+                if cancelled and status == "completed":
                     status = "cancelled"
                 acp_notify(action_id, status, result, self._name, retries=2, verify_hostname=True)
 

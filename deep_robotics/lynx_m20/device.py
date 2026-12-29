@@ -1127,32 +1127,29 @@ class M20ProNavigationPlugin:
 
 
 def _register_audio(plugins, nodes, namespace, config):
-    audio_config = config.get("audio", {})
-    mic_config = config.get("microphone", {})
-    audio_enabled = mic_config.get("enabled") is True
-    backend = audio_config.get("backend", "alsa")
-    audio_error = None
-    if audio_enabled and backend not in ("alsa", "hikvision"):
-        audio_error = "unsupported audio backend"
-    elif audio_enabled and backend == "hikvision" and config["model_variant"] != "pro":
-        audio_error = "HIKMICRO audio requires model_variant: pro"
-    elif audio_enabled and backend == "alsa":
-        if os.environ.get("M20_ALSA_PASSTHROUGH") != "true" or not os.path.isdir("/dev/snd"):
-            audio_error = "ALSA needs approved /dev/snd mapping via deploy/alsa.override.yml"
+    if not nodes.is_pro:
+        return
+    microphone = config.get("microphone")
+    microphone = microphone if isinstance(microphone, dict) and microphone.get("enabled") is True else None
+    if not microphone:
+        return
+    from deep_robotics.lynx_m20.hikvision_audio import AudioSession, HikvisionTransport
 
-    if audio_enabled:
-        from microphone import HikvisionMicrophonePlugin, MicrophonePlugin
-        if audio_error:
-            microphone = MicrophonePlugin(nodes, namespace,
-                                          {"enabled": False, "_config_error": audio_error})
-        elif backend == "hikvision":
-            from hikvision_audio import AudioSession, HikvisionTransport
-            audio = AudioSession(HikvisionTransport(audio_config.get("hikvision", {})))
-            microphone = HikvisionMicrophonePlugin(nodes, namespace, mic_config, audio)
-        else:
-            microphone = MicrophonePlugin(nodes, namespace, mic_config)
-        microphone.prepare_core()
-        plugins.append(microphone)
+    section = config.get("audio")
+    audio = None
+    if isinstance(section, dict) and section.get("backend") == "hikvision":
+        settings = section.get("hikvision")
+        if isinstance(settings, dict):
+            audio = AudioSession(HikvisionTransport(settings))
+    if microphone:
+        from deep_robotics.lynx_m20.microphone import HikvisionMicrophonePlugin
+
+        capture = HikvisionMicrophonePlugin(nodes, namespace, microphone, audio)
+        try:
+            capture.prepare_core()
+        except Exception as exc:
+            capture.config_error = f"capture publisher unavailable ({type(exc).__name__})"
+        plugins.append(capture)
 
 
 def build_plugins(config, namespace, ros2):
@@ -1188,7 +1185,7 @@ def build_plugins(config, namespace, ros2):
             plugins.append(battery)
         try:
             _register_audio(plugins, nodes, namespace, config)
-        except Exception as exc:
+        except ImportError as exc:
             logging.getLogger(__name__).warning(
                 "Skipping optional audio during registration (%s)", type(exc).__name__
             )

@@ -1,19 +1,26 @@
-import sys, unittest
+import sys
+import threading
+import time
+import types
+import unittest
 from pathlib import Path
-from unittest.mock import patch
-DRIVER=Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"
-sys.path.insert(0,str(DRIVER))
-from microphone import MicrophonePlugin
-from audio_common import FORMAT, MESSAGE_TYPE, command, FRAME_BYTES, CAPTURE_BYTES
+from unittest.mock import Mock, patch
+
+from common.vendor_runtime import DriverBundle, jsonable, marked_strings
+from deep_robotics.lynx_m20 import audio_common
+from deep_robotics.lynx_m20.audio_common import FORMAT, FRAME_BYTES, MESSAGE_TYPE
+from deep_robotics.lynx_m20.microphone import HikvisionMicrophonePlugin, CAPTURE_BYTES
+
+DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
+
+
 class Tests(unittest.TestCase):
-    def card(self,cfg):
-        return MicrophonePlugin(None,'test',cfg)
+    def card(self):
+        from deep_robotics.lynx_m20.hikvision_audio import AudioSession
+        return HikvisionMicrophonePlugin(Mock(), "test", {"enabled": True}, AudioSession(Mock(cleanup_failures=[])))
 
     def test_slow_audio_actions_report_once_after_mcp_response(self):
-        import threading
-        import audio_common
-        from unittest.mock import patch
-        card = self.card({"enabled": True})
+        card = self.card()
         release = threading.Event()
         notified = threading.Event()
         with patch.object(card, "_open", side_effect=lambda *a, **k: (
@@ -26,38 +33,22 @@ class Tests(unittest.TestCase):
             self.assertEqual("starting", card.dispatch("info", {})["state"])
             release.set()
             self.assertFalse(notified.wait(.05))
-            card.response_sent(result["action_id"])
+            marks = marked_strings(result)
+            self.assertEqual([result["action_id"]], marks)
+            self.assertEqual(str(marks[0]), jsonable(result)["action_id"])
+            DriverBundle([card]).action_response_sent(marks[0])
             self.assertTrue(notified.wait(1))
             notify.assert_called_once()
             self.assertEqual((result["action_id"], "completed"), notify.call_args.args[:2])
 
 
     def test_contract(self):
-        card=self.card({})
+        card=self.card()
         definition=card.get_tool()
         self.assertEqual("microphone",definition["name"])
         self.assertEqual(FORMAT,definition["topic_out"][0]["format"])
         self.assertEqual(MESSAGE_TYPE,definition["topic_out"][0]["message_type"])
         self.assertEqual("idle",card.dispatch("info",{})["state"])
-    def test_disabled_and_boot_no_process(self):
-        card=self.card({})
-        with patch("microphone.subprocess.Popen") as spawn:
-            card.start()
-            self.assertEqual("error",card.dispatch("start",{"input_topic":"/test/pcm"})["state"])
-            spawn.assert_not_called()
-        self.assertEqual("idle",card.dispatch("stop",{})["state"])
-    def test_explicit_device(self):
-        self.assertEqual(["arecord","-q","-D","plughw:CARD=USB,DEV=0","-t","raw","-f","S16_LE","-r","16000","-c","1"],command("arecord","plughw:CARD=USB,DEV=0"))
-        for value in [None,"","bad; command","/tmp/device"]:
-            with self.assertRaises(ValueError): command("arecord",value)
-        self.assertEqual(640,FRAME_BYTES)
-    def test_missing_device(self):
-        card=self.card({"enabled":True})
-        with patch("microphone.subprocess.Popen") as spawn:
-            self.assertEqual("error",card.dispatch("start",{"input_topic":"/test/pcm"})["state"])
-            spawn.assert_not_called()
-
-
 class IntegrationTests(unittest.TestCase):
     def test_registration_and_image(self):
         self.assertNotIn("name: microphone,", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
@@ -65,8 +56,6 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("microphone:", (DRIVER/"config.yaml").read_text(encoding="utf-8"))
 
 
-import io, threading, time, types
-from unittest.mock import Mock
 class Chunk:
     def __init__(self):
         self.header=types.SimpleNamespace(stamp=types.SimpleNamespace(sec=0,nanosec=0))
@@ -83,7 +72,6 @@ def wait_for(predicate):
 
 class AudioFlowTests(unittest.TestCase):
     def test_hikvision_chunks_meet_core_asr_minimum_and_clear_partial_on_restart(self):
-        from microphone import HikvisionMicrophonePlugin
         class Audio:
             state = "idle"
             def info(self, direction):
@@ -98,17 +86,18 @@ class AudioFlowTests(unittest.TestCase):
         audio = Audio()
         published = []
         core = Mock()
-        core.create_publisher.return_value = types.SimpleNamespace(publish=published.append)
+        core.create_publisher.return_value = types.SimpleNamespace(publish=published.append, set_active=Mock())
         card = HikvisionMicrophonePlugin(types.SimpleNamespace(core=core), "test",
                                         {"enabled": True}, audio)
         with patch.dict(sys.modules, modules()):
+            card.prepare_core()
             card.dispatch("start", {})
             audio.emit(b"\x01\x00" * 320)
             self.assertEqual([], published)
             card.dispatch("stop", {})
             self.assertEqual(1, card.partial_frames_dropped)
             card.dispatch("start", {})
-            with patch("microphone.time.monotonic", side_effect=[1, 2, 2.02]):
+            with patch("deep_robotics.lynx_m20.microphone.time.monotonic", side_effect=[1, 2, 2.02]):
                 audio.emit(b"\x02\x00" * 320)
                 audio.emit(b"\x03\x00" * 320)  # old partial frame expired across reconnect
                 audio.emit(b"\x04\x00" * 320)
@@ -146,7 +135,7 @@ class AudioFlowTests(unittest.TestCase):
             profile = Path(scratch) / "dds.xml"
             profile.touch()
             bridge = domain_bridge.CoreBridge(profile)
-            publisher = bridge.create_publisher(AudioChunk, "/test/audio", 4)
+            publisher = bridge.create_publisher(AudioChunk, "/test/audio", 4, ordered_audio=True)
             publisher.set_active(True)
             publisher.publish(b"old")
             publisher.set_active(False)
@@ -166,24 +155,3 @@ class AudioFlowTests(unittest.TestCase):
             self.assertEqual([b"new-1", b"new-2"],
                              [call.args[0] for call in node.create_publisher.return_value.publish.call_args_list])
             self.assertEqual(1, publisher.dropped())
-
-    def test_capture_real_pcm_bytes_from_fake_process(self):
-        nodes=Mock()
-        p=Mock()
-        p.stdout=io.BytesIO(b"\x01\x00"*640+b"\x01")
-        p.stdin=None;p.poll.return_value=None
-        card=MicrophonePlugin(nodes,"test",{"enabled":True,"device":"default"})
-        with patch.dict(sys.modules,modules()),patch("microphone.subprocess.Popen",return_value=p) as spawn:
-            card.dispatch("start",{})
-            self.assertTrue(wait_for(lambda:card.frames==1))
-            card.worker.join(1)
-            message=card.publisher.publish.call_args.args[0]
-            self.assertEqual(FORMAT,message.format)
-            self.assertEqual(b"\x01\x00"*640,message.data)
-            self.assertEqual(1,card.publisher.publish.call_count)
-            self.assertFalse(card.dispatch("info",{})["capture_timestamp_trusted"])
-            self.assertEqual("idle",card.dispatch("stop",{})["state"])
-            spawn.assert_called_once()
-            p.terminate.assert_called()
-
-if __name__=="__main__": unittest.main()

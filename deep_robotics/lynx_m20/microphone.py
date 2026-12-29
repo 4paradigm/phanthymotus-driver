@@ -1,140 +1,44 @@
-"""Opt-in microphone capture for a verified local ALSA device."""
-import subprocess
-import threading
+"""Opt-in HIKMICRO capture for the ordered Core PCM lane."""
+
 import time
-from common.vendor_runtime import tool, action_schema
-from audio_common import AudioActions, FORMAT, MESSAGE_TYPE, FRAME_BYTES, CAPTURE_BYTES, command, close_process
 
-class MicrophonePlugin(AudioActions):
-    def __init__(self, nodes, namespace, cfg):
-        self.nodes, self.cfg = nodes, cfg
-        self.topic = f"/{namespace}/lynx_m20/microphone"
-        super().__init__("microphone")
-        self.cancel = threading.Event()
-        self.process = self.worker = self.publisher = None
-        self.frames = 0
-        self.last_frame_at = None
-        self.error = None
-        self.config_error = cfg.get("_config_error")
+from common.vendor_runtime import action_schema, tool
+from deep_robotics.lynx_m20.audio_common import AudioActions, FORMAT, FRAME_BYTES, MESSAGE_TYPE
 
-    def prepare_core(self):
-        # Register a publisher lane before the isolated DDS bridge is started.
-        # No microphone capture or network device access happens here.
-        if self.cfg.get("enabled") is True and self.publisher is None:
-            from audio_msgs.msg import AudioChunk
-            self.publisher = self.nodes.core.create_publisher(AudioChunk, self.topic, 32)
-
-    def get_tool(self):
-        result = tool("microphone", "sensor", "Optional configured ALSA microphone; capture starts only on explicit start.", action_schema({"start":([], "Start capture"),"stop":([], "Stop capture"),"info":([], "Capture status")},{}), topic_out=[{"topic":self.topic,"format":FORMAT,"message_type":MESSAGE_TYPE}])
-
-        result["inputSchema"]["x-completion"] = {"actions": ["start", "stop"], "timeout": 90}
-        return result
-
-    def _set_publishing(self, active):
-        set_active = getattr(self.publisher, "set_active", None)
-        if set_active is not None:
-            set_active(active)
-
-    def start(self):
-        pass
-
-    def _info(self):
-        running = self.worker is not None and self.worker.is_alive() and self.process is not None and self.process.poll() is None and not self.cancel.is_set()
-        state = "error" if self.config_error else ("running" if running else "idle")
-        return {"state":state, "frames":self.frames,
-                "last_frame_at":self.last_frame_at, "capture_timestamp_trusted":False,
-                "last_error":self.error or self.config_error, "topic_out":self.get_tool()["topic_out"]}
-
-    def _capture(self, process):
-        from audio_msgs.msg import AudioChunk
-        buffer = bytearray()
-        try:
-            while not self.cancel.is_set():
-                chunk = process.stdout.read(CAPTURE_BYTES-len(buffer))
-                if not chunk:
-                    if not self.cancel.is_set(): self.error = "capture ended"
-                    break
-                buffer.extend(chunk)
-                if len(buffer) != CAPTURE_BYTES: continue
-                if self.cancel.is_set(): break
-                msg = AudioChunk()
-                now = time.time_ns()
-                msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(now, 1_000_000_000)
-                msg.format, msg.data = FORMAT, bytes(buffer)
-                self.publisher.publish(msg)
-                self.frames += 1
-                self.last_frame_at = now / 1e9
-                buffer.clear()
-        except (OSError, ValueError, RuntimeError):
-            if not self.cancel.is_set(): self.error = "capture failed"
-        finally:
-            if process.poll() is None and not self.cancel.is_set():
-                process.terminate()
-
-    def _open(self, cancelled=None):
-        with self.lock:
-            if self.config_error:
-                return {"state":"error", "error":self.config_error}
-            if self._info()["state"] == "running": return self._info()
-            if self.cfg.get("enabled") is not True:
-                return {"state":"error","error":"microphone disabled; verify hardware and configure local ALSA device"}
-            stopped = self.stop(cancel_pending=False)
-            if stopped["state"] == "error":
-                return stopped
-            try:
-                argv = command("arecord", self.cfg.get("device"))
-                from audio_msgs.msg import AudioChunk
-                if self.publisher is None:
-                    self.publisher = self.nodes.core.create_publisher(AudioChunk, self.topic, 32)
-                process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
-            except (OSError, ValueError, ImportError) as exc:
-                return {"state":"error", "error":str(exc)}
-            self.process = process
-            self._set_publishing(True)
-            self.cancel.clear()
-            self.frames, self.last_frame_at, self.error = 0, None, None
-            self.worker = threading.Thread(target=self._capture,args=(process,),daemon=True)
-            try:
-                self.worker.start()
-            except RuntimeError:
-                self.worker = None
-                self.stop(cancel_pending=False)
-                raise
-            return self._info()
-
-    def stop(self, *, cancel_pending=True):
-        if cancel_pending:
-            with self._start_intent_lock:
-                self._start_cancel.set()
-        with self.lock:
-            self.cancel.set()
-            self._set_publishing(False)
-            close_process(self.process)
-            if self.worker:
-                self.worker.join(2)
-                if self.worker.is_alive():
-                    self.error = "worker_stop_timeout"
-                    return {**self._info(), "state": "error"}
-            self.worker = self.process = None
-            return self._info()
-
-    def _start_action(self, args, cancelled):
-        return self._open(cancelled)
+CAPTURE_BYTES = 2 * FRAME_BYTES  # 640 samples, above the Core ASR minimum of 512.
 
 
-class HikvisionMicrophonePlugin(MicrophonePlugin):
-    """Existing microphone Card contract with the shared HIKMICRO backend."""
-
+class HikvisionMicrophonePlugin(AudioActions):
     def __init__(self, nodes, namespace, cfg, audio):
-        super().__init__(nodes, namespace, cfg)
-        self.audio = audio
+        super().__init__("microphone", cfg, audio)
+        self.nodes = nodes
+        self.topic = f"/{namespace}/lynx_m20/microphone"
+        self.publisher = None
         self._partial = bytearray()
         self.partial_frames_dropped = self.capture_chunks = 0
 
+    def prepare_core(self):
+        if self.config_error or self.publisher is not None:
+            return
+        from audio_msgs.msg import AudioChunk
+        self.publisher = self.nodes.core.create_publisher(AudioChunk, self.topic, 32, ordered_audio=True)
+
     def get_tool(self):
-        result = super().get_tool()
-        result["description"] = "Opt-in HIKMICRO microphone; publishes Core PCM only after explicit capture start."
-        return result
+        schema = action_schema({
+            "start": ([], "Start capture"),
+            "stop": ([], "Stop capture"),
+            "info": ([], "Capture status"),
+        }, {})
+        schema["x-completion"] = {"actions": ["start", "stop"], "timeout": 90}
+        return tool("microphone", "sensor", "Opt-in HIKMICRO microphone. Start to publish Core PCM.",
+                    schema, topic_out=[{"topic": self.topic, "format": FORMAT, "message_type": MESSAGE_TYPE}])
+
+    def _set_publishing(self, active):
+        if self.publisher is not None:
+            self.publisher.set_active(active)
+
+    def _start_action(self, args, cancelled):
+        return self._open(cancelled)
 
     def _info(self):
         result = self.audio.info("rx")
@@ -157,7 +61,7 @@ class HikvisionMicrophonePlugin(MicrophonePlugin):
         try:
             from audio_msgs.msg import AudioChunk
             if self.publisher is None:
-                self.publisher = self.nodes.core.create_publisher(AudioChunk, self.topic, 32)
+                return {"state": "error", "error": "capture publisher not initialized"}
             self._partial = pending = bytearray()
             self.partial_frames_dropped = self.capture_chunks = 0
             first_at = None
@@ -198,9 +102,13 @@ class HikvisionMicrophonePlugin(MicrophonePlugin):
         if cancel_pending:
             with self._start_intent_lock:
                 self._start_cancel.set()
+        if self.config_error:
+            return {"state": "idle"}
         with self.lock:
-            self._set_publishing(False)
-            result = self.audio.stop("rx")
+            try:
+                self._set_publishing(False)
+            finally:
+                result = self.audio.stop("rx")
             self.partial_frames_dropped += len(self._partial) // FRAME_BYTES
             self._partial.clear()
-            return {**self._info(), "state": result["state"]}
+            return {**self._info(), **result}
