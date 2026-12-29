@@ -99,9 +99,12 @@ class SpeakingArbiter:
         after_speech = args.get("after_speech") is True
         error = args.get("error") is True
         stamp = time.monotonic() if received_at is None else received_at
-        return self._run_or_defer(lambda: self._apply_hook(hook, trace, after_speech, error), event_stamp=stamp)
+        # Speech and idle carry trace/sequence transitions even when the face is unchanged.
+        visual = None if hook in ("on_speaking", "on_idle") else hook
+        return self._run_or_defer(lambda: self._apply_hook(hook, trace, after_speech, error),
+                                  event_stamp=stamp, visual=visual)
 
-    def _run_or_defer(self, callback, *, canvas_stop=False, event_stamp=None):
+    def _run_or_defer(self, callback, *, canvas_stop=False, event_stamp=None, visual=None):
         """Run on the free screen lock, or preserve hook order outside Core's HTTP thread."""
         with self._deferred_lock:
             # A queued DDS event from the previous canvas cannot start a new loop.
@@ -122,7 +125,9 @@ class SpeakingArbiter:
                 self._deferred.clear()
             if (self.preparing or self._deferred_thread is not None or self._deferred
                     or not self.lock.acquire(blocking=False)):
-                self._deferred.append(callback)
+                # Coalesce only adjacent identical visuals, never across a timer or a state change.
+                if visual is None or not self._deferred or self._deferred[-1][0] != visual:
+                    self._deferred.append((visual, callback))
                 if self._deferred_thread is None:
                     thread = threading.Thread(target=self._drain_deferred, name="q1-screen-hooks", daemon=True)
                     try:
@@ -167,7 +172,7 @@ class SpeakingArbiter:
                         self._deferred.clear()
                         self._deferred_thread = None
                         return
-                    callback = self._deferred.popleft()
+                    _, callback = self._deferred.popleft()
                 try:
                     callback()
                 except Exception as exc:

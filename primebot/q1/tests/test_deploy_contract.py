@@ -82,10 +82,16 @@ class DeployContract(unittest.TestCase):
 
     def test_image_installs_the_screen_dependencies_together(self):
         dockerfile = (HERE / "Dockerfile").read_text().replace('\\\n', ' ')
-        install, = [line for line in dockerfile.splitlines() if "openssh-client" in line]
-        self.assertEqual(install.count("apt-get update"), 1)
-        for name in ("ffmpeg", "python3-pil", "fonts-wqy-microhei", "prlimit", "libx264"):
-            self.assertIn(name, install)
+        layer, = [line for line in dockerfile.splitlines() if "openssh-client" in line]
+        self.assertEqual(layer.count("apt-get update"), 1)
+        packages = layer.partition("apt-get install ")[2].partition("&&")[0].split()
+        for name in ("ffmpeg", "openssh-client", "python3-pil", "fonts-wqy-microhei"):
+            self.assertIn(name, packages)
+
+    def test_image_checks_screen_runtime_tools(self):
+        dockerfile = (HERE / "Dockerfile").read_text()
+        self.assertIn("command -v prlimit ", dockerfile)
+        self.assertIn("ffmpeg -hide_banner -encoders | grep -qw libx264", dockerfile)
 
     def test_direct_python_sees_the_ros_overlays_without_sourcing(self):
         dockerfile = (HERE / 'Dockerfile').read_text()

@@ -75,6 +75,20 @@ class ScreenStatesTest(speech.ScreenCase):
         self.assertFalse(f.timers)
         self.assertIsNone(f.info()["showing"])
 
+    def test_busy_screen_coalesces_repeats_without_crossing_idle(self):
+        f = self.fixture()
+
+        def slow_reply(*args, **kwargs):
+            f.now += .6  # Each reply takes longer than the per-hook throttle.
+            return f.transport(*args, **kwargs)
+
+        f.player._request.side_effect = slow_reply
+        with f.player.lock:
+            for hook in ["on_hearing"] * 8 + ["on_idle", "on_hearing"]:
+                self.assertEqual(f.hook(hook)["state"], "scheduled")
+        f.wait_deferred()
+        self.assert_playbacks(f, ("listening", 1), speech.CALM, ("listening", 1))
+
     def test_manual_hold_expires_but_error_can_interrupt_it(self):
         f = self.fixture()
         f.expression.dispatch("play", {"emotion": "happy"})
