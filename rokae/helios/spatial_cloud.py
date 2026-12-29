@@ -8,7 +8,7 @@ import math
 import struct
 import time
 from urllib.request import Request, urlopen
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import yaml
 
@@ -91,7 +91,11 @@ def fetch_map(origin, name):
     request = Request(origin + "/tool/rob/getRunMapZip", data=json.dumps({"name": name}).encode(),
                       headers={"Content-Type": "application/json"})
     with urlopen(request, timeout=10) as response:
-        return read_map(io.BytesIO(response.read()), name)
+        archive = io.BytesIO(response.read())
+    try:
+        return read_map(archive, name)
+    except (BadZipFile, yaml.YAMLError, KeyError, TypeError) as exc:
+        raise ValueError(f"Invalid map archive for {name}: {exc}") from exc
 
 
 def save_pcd(path, points):

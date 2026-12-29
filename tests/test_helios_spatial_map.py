@@ -5,6 +5,8 @@ import base64
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
+from zipfile import ZipFile
+import io
 import json
 import os
 from pathlib import Path
@@ -499,6 +501,23 @@ def test_inspect_returns_card_error_for_incomplete_pcd_header(vmr_sensor, field)
     path.write_bytes(("\n".join(header) + "\n").encode() + XYZ.pack(1, 2, 3))
     result = DriverBundle([vmr_sensor]).dispatch(vmr_sensor.PREFIX, {"action": "inspect"})
     assert "PCD" in result["error"]
+
+
+@pytest.mark.parametrize("damage", ["zip", "yaml", "missing-image", "missing-pgm"])
+def test_inspect_returns_card_error_for_damaged_map_archive(vmr_sensor, monkeypatch, damage):
+    archive = io.BytesIO()
+    if damage == "zip":
+        archive.write(b"truncated")
+    else:
+        with ZipFile(archive, "w") as package:
+            package.writestr("lab.yaml", {"yaml": "image: [", "missing-image": "resolution: 0.5",
+                                          "missing-pgm": "image: lab.pgm"}[damage])
+    archive.seek(0)
+    monkeypatch.setattr("rokae.helios.spatial_cloud.urlopen", lambda *a, **kw: archive)
+    bundle = DriverBundle([vmr_sensor])
+    result = bundle.dispatch(vmr_sensor.PREFIX, {"action": "inspect"})
+    assert "lab" in result["error"]
+    assert bundle.dispatch(vmr_sensor.PREFIX, {"action": "info"})["busy"] is False
 
 
 @pytest.mark.parametrize("caller", ["controlled_spatial", "controlled_spatial_map"])
@@ -1135,6 +1154,27 @@ def ctrl_speed_factor(factor):
     assert acp_posts.get(timeout=3)[1]["status"] == "completed"
 
 
+def test_stop_without_interrupt_byte_still_cancels_active_navigation():
+    async def stop(reader):
+        # Turn an accidental blocking read into an immediate test failure.
+        os.set_blocking(reader, False)
+        stream = io.StringIO()
+        nav = worker.Navigation(None, None, None, stream, reader)
+        nav.goal = {"id": "running", "target": "lab"}
+        nav.started = 0
+        future = asyncio.get_running_loop().create_future()
+        nav.handle = SimpleNamespace(future=future, cancel=future.cancel)
+        future.add_done_callback(nav.finished)
+        assert await nav.command("stop_nav", {"interrupt_pending": True}) == {"status": "stopped"}
+        assert future.cancelled()
+        result = json.loads(stream.getvalue())["navigation_finished"]
+        assert (result["action_id"], result["state"]) == ("running", "cancelled")
+
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb"), os.fdopen(writer, "wb"):
+        asyncio.run(stop(reader))
+
+
 def test_lost_submission_reply_never_reports_stopped(vmr_sensor, mcp_http, acp_posts):
     with (vmr_sensor._sdk / "nav.py").open("a") as file:
         file.write("\ndef async_NavigateTo(params): raise ConnectionError('RPC disconnected')\n")
@@ -1283,6 +1323,32 @@ def test_navigation_total_timeout(monkeypatch, paused):
         handle.future.result.return_value = SimpleNamespace(err_code=12, err_message="cancelled")
         nav.finished(handle.future)
     nav.complete.assert_called_once_with("error", error="timeout_600s")
+
+
+def test_resume_does_not_restart_motion_if_speed_setup_crosses_deadline(monkeypatch):
+    clock = Mock(return_value=599)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=clock))
+    sdk, manager, location = Mock(), Mock(), Mock()
+    manager.get_current_map_name.return_value = "lab"
+    location.fresh.return_value = {"x": 0, "y": 0, "theta": 0}
+
+    def set_speed(factor):
+        clock.return_value = 600
+        return True
+
+    sdk.ctrl_speed_factor.side_effect = set_speed
+    stream = io.StringIO()
+    nav = worker.Navigation(sdk, manager, location, stream)
+    nav.started, nav.paused = 0, True
+    nav.goal = {"id": "paused", "target": "door", "map_name": "lab",
+                "x": 1, "y": 2, "yaw": 0, "speed_factor": .2}
+    with pytest.raises(ValueError, match="timeout_600s"):
+        asyncio.run(nav.command("resume_nav", {}))
+    sdk.async_NavigateTo.assert_not_called()
+    nav.check_progress()
+    result = json.loads(stream.getvalue())["navigation_finished"]
+    assert (result["action_id"], result["state"], result["error"]) == ("paused", "error", "timeout_600s")
+    assert nav.goal is None
 
 
 @pytest.mark.parametrize("stall_timeout", [.1, 90], ids=["stall", "operator-stop"])

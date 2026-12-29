@@ -81,6 +81,12 @@ class Navigation:
         self.goal = self.handle = self.reason = self.cancel_deadline = None
         self.paused = self.outcome_unknown = False
 
+    def _interrupt_pending(self):
+        return self.stop_reader is not None and bool(select.select([self.stop_reader], [], [], 0)[0])
+
+    def _expired(self):
+        return time.monotonic() - self.started >= self.TIMEOUT_S
+
     def launch(self, goal):
         if self.manager.get_current_map_name() != goal["map_name"] or not self.location.fresh():
             raise ValueError("Active map changed or localization unavailable")
@@ -91,8 +97,12 @@ class Navigation:
         if not self.nav.ctrl_speed_factor(goal["speed_factor"]):
             raise ValueError("VMR rejected speed_factor. Navigation was not started.")
         # A stop can arrive during a superseded task's cancellation or either SDK call above.
-        if self.stop_reader is not None and select.select([self.stop_reader], [], [], 0)[0]:
+        if self._interrupt_pending():
             raise ValueError("Navigation interrupted before dispatch")
+        # A paused goal keeps its original deadline, even while the SDK sets speed.
+        if self.paused and self._expired():
+            self.complete("error", error=self.TIMEOUT_ERROR)
+            raise ValueError(self.TIMEOUT_ERROR)
         try:
             self.handle = self.nav.async_NavigateTo(params)
         except Exception as exc:
@@ -185,7 +195,8 @@ class Navigation:
 
     async def command(self, action, req):
         if action == "stop_nav":
-            if req.get("interrupt_pending"):
+            # The byte vetoes launch. Never wait for it before cancelling a live handle.
+            if req.get("interrupt_pending") and self._interrupt_pending():
                 os.read(self.stop_reader, 1)
             if req.get("expected_id") and self.goal and req["expected_id"] != self.goal["id"]:
                 return {"status": "superseded"}
@@ -216,7 +227,7 @@ class Navigation:
         return {"status": "resumed"}
 
     def check_progress(self):
-        expired = self.goal and time.monotonic() - self.started >= self.TIMEOUT_S
+        expired = self.goal and self._expired()
         if expired and self.paused:
             self.complete("error", error=self.TIMEOUT_ERROR)
         if not self.handle or self.handle.future.done():
