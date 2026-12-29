@@ -222,9 +222,13 @@ class Robot:
                 or status.get('fault') is not False):
             raise TeachError('estop_or_fault_active_or_unknown')
         chassis = self.worker.call('chassis.status')
-        if (chassis.get('moving') is not False or chassis.get('mode') != 'CHASSIS_MODE_AUTONOMOUS'
+        # Teaching moves only the arms. Both an autonomous chassis and a
+        # stationary parked (braked) chassis are safe to teach from; manual or
+        # free-drive could be driven by another controller, so they stay out.
+        if (chassis.get('moving') is not False
+                or chassis.get('mode') not in ('CHASSIS_MODE_AUTONOMOUS', 'CHASSIS_MODE_PARKED')
                 or chassis.get('estop') is not False or chassis.get('fault') is not False):
-            raise TeachError('chassis_not_stationary_autonomous')
+            raise TeachError('chassis_not_stationary_safe_mode')
 
     def arm_angles(self, arms):
         """The angles of the given arms, in degrees, each as a list of seven, shoulder to wrist.

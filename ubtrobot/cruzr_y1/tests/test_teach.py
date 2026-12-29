@@ -904,6 +904,32 @@ class TeachCardTests(unittest.TestCase):
                 self.assertFalse(self.worker.tasks_asked_for())
                 self.assertIsNone(self.gate.owner)
 
+    def test_a_parked_chassis_is_allowed_for_teaching(self):
+        real = self.worker.call
+
+        def call(method, **kw):
+            if method == 'chassis.status':
+                return {'moving': False, 'mode': 'CHASSIS_MODE_PARKED', 'fault': False, 'estop': False}
+            return real(method, **kw)
+
+        self.worker.call = call
+        ended = self.start_recording('parked')
+        self.assertEqual('completed', ended['status'], ended)
+
+    def test_manual_or_free_drive_chassis_is_refused(self):
+        real = self.worker.call
+        for mode in ('CHASSIS_MODE_MANUAL', 'CHASSIS_MODE_FREE_DRIVE', None):
+            with self.subTest(mode=mode):
+                def call(method, **kw):
+                    if method == 'chassis.status':
+                        return {'moving': False, 'mode': mode, 'fault': False, 'estop': False}
+                    return real(method, **kw)
+
+                self.worker.call = call
+                result = self.start_recording('refused-' + str(mode))
+                self.assertEqual('chassis_not_stationary_safe_mode', result['result']['error'])
+                self.assertFalse(self.worker.tasks_asked_for())
+
     def test_feedback_loss_marks_incomplete_and_exits_traction(self):
         self.start_recording()
         real = self.worker.call
