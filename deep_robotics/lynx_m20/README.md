@@ -140,17 +140,18 @@ the standalone `lights` card with `"off"`/`"on"` switch values. See
 
 ## M20 Pro 任务执行
 
-在画布上直接执行任务。驱动使用 `basic_server` 读取 `1002/6`，按任务选择使用模式。
+直接执行任务，驱动通过 `1002/6` 检查机器人状态。模式选择由驱动内部完成。
 
-| 任务 | 驱动选择 |
+| 任务 | 模式策略 |
 | --- | --- |
-| `navigation.goal`、`navigation.localize`、`motion.velocity` | 导航（1） |
-| `motion.axis` | 辅助（2），由机器人提供避障辅助 |
-| `motion.stand`、`motion.lie`、`motion.gait`、`charging.start_charging` | 常规（0） |
+| `navigation.goal`、`motion.velocity` | 导航（1） |
+| `motion.axis` | 辅助（2），使用机器人避障辅助 |
+| `motion.stand`、`motion.lie` | 常规（0），作为手动姿态控制的默认策略 |
+| `navigation.localize`、`motion.gait`、`charging.start_charging` | 保持当前模式 |
 
-当前模式匹配时直接执行。切换前确认导航空闲、底盘静止和充电状态，随后发送一次 `1101/5`，在 3 秒重试窗口内通过新的 `1002/6` 回读确认。切换会将步态重置为基础步态。若准备失败，返回 `precondition_failed` 和 JSON 中的 `reason`、`message`，任务指令不会发出。
+需要切换时，驱动先检查静止反馈和充电状态，涉及导航时核对任务是否空闲。驱动发送一次 `1101/5`，在 3 秒重试窗口内通过新的 `1002/6` 回读确认。模式切换会将步态重置为基础步态。准备失败时返回 `precondition_failed` 及 `reason`、`message`。
 
-查询、取消、停止、软急停、退桩和充电复位沿用原指令。退桩直接使用 `Charge=0`，避免在充电中切换模式。协议见[使用模式](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)、[运动控制](https://developer.deeprobotics.cn/docs/m20/interfaces/control/state/)和[自主充电](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/charging/)。
+进桩前需确认充电和导航空闲。退桩直接发送 `Charge=0`，避免中断充电。查询、取消、停止、软急停和充电复位无需切换。协议见[使用模式](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)、[运动控制](https://developer.deeprobotics.cn/docs/m20/interfaces/control/state/)、[定位](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/localization/)和[充电](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/charging/)。
 
 ## 休眠
 

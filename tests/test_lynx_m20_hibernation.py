@@ -311,7 +311,7 @@ class HibernateCardTests(unittest.TestCase):
     def test_blocked_ros_stand_transition_reports_failure(self):
         self.motion["state"] = 1
         with self.nodes.chassis_command_lock:
-            device.M20MotionPlugin(self.nodes)._enter_rl()
+            device.M20MotionPlugin(self.nodes)._enter_rl(self.nodes.stop_generation)
         self.nodes.publish_motion_state.assert_not_called()
         self.nodes.publish_motion_event.assert_called_once_with(
             "motion_command_failed", action="stand", transport="ros2", error="chassis_busy",
