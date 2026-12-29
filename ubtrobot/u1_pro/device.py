@@ -21,7 +21,7 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from common.vendor_runtime import action_schema, jsonable, tool
 
@@ -39,6 +39,12 @@ CAMERA_FRAME_TIMEOUT = 3.0
 CAMERA_RIGHT_RETRY_TIMEOUT = 5.0
 MIC_TOPIC = "/sys/device/audio_in/raw"
 MIC_SDK_FIRST_FRAME_TIMEOUT = 1.0
+# The 8-channel raw topic carries 6 microphones (0-5) and 2 playback loopback
+# channels (6, 7) -- vendor walker-audio audio_sense_controller/config/
+# internal_mics.yml: "6 base mic + 2 backplay", mic_base_indexs [0..5]. The
+# loopback channels are the robot's own speaker output; mixing them into the
+# microphone puts every sentence the robot says straight into ASR.
+DEFAULT_MIC_CHANNELS = (0, 1, 2, 3, 4, 5)
 SPEAKER_TOPIC = "/sys/device/audio_out/raw"
 AUDIO_FORMAT = "audio/pcm-16k"
 PLAYBACK_TOPIC = "/robo/media/subscribe/playback_state"
@@ -57,8 +63,36 @@ VENDOR_ACTION_RESOURCE = "u1_action"
 EVENT_TOPICS = {"playback_state": PLAYBACK_TOPIC}
 
 
-def _normalize_pcm16k(message: Any, data: Any) -> bytes:
-    """Convert U1 AudioInData PCM to the driver's mono 16 kHz S16LE contract."""
+def _mic_channels_from_config(config: Any) -> tuple:
+    """`audio.mic_channels` from config.yaml, or the vendor's microphone set."""
+    audio = (config or {}).get("audio") or {}
+    value = audio.get("mic_channels") if isinstance(audio, dict) else None
+    if value is None:
+        return DEFAULT_MIC_CHANNELS
+    if isinstance(value, int) and not isinstance(value, bool):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"audio.mic_channels must be a list of channel indexes, got {value!r}")
+    channels = []
+    for index in value:
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            raise ValueError(f"audio.mic_channels has an invalid channel index: {index!r}")
+        if index not in channels:
+            channels.append(index)
+    if not channels:
+        raise ValueError("audio.mic_channels must list at least one channel")
+    return tuple(channels)
+
+
+def _normalize_pcm16k(message: Any, data: Any,
+                      mic_channels: Optional[tuple] = DEFAULT_MIC_CHANNELS) -> bytes:
+    """Convert U1 AudioInData PCM to the driver's mono 16 kHz S16LE contract.
+
+    Multi-channel input is mixed from `mic_channels` only, so the playback
+    loopback channels stay out of the microphone signal. Indexes beyond the
+    message's channel count are ignored; if none of them exist (a different
+    array layout), all channels are mixed as before.
+    """
     raw = bytes(data)
     sample_rate = int(getattr(message, "sample_rate", 16000) or 16000)
     channels = max(1, int(getattr(message, "channels", 1) or 1))
@@ -75,7 +109,11 @@ def _normalize_pcm16k(message: Any, data: Any) -> bytes:
             return b""
         samples = samples[:len(samples) - len(samples) % channels]
         if channels > 1:
-            samples = samples.reshape(-1, channels).mean(axis=1)
+            frames = samples.reshape(-1, channels)
+            selected = [index for index in (mic_channels or ()) if index < channels]
+            if selected and len(selected) < channels:
+                frames = frames[:, selected]
+            samples = frames.mean(axis=1)
         if sample_rate != 16000 and len(samples) > 1:
             target_len = max(1, round(len(samples) * 16000 / sample_rate))
             positions = np.linspace(0, len(samples) - 1, target_len)
@@ -478,6 +516,7 @@ class U1Nodes:
         self._executor_core.add_node(self.core)
         self._closed = False
         self.config = config
+        self._mic_channels = _mic_channels_from_config(config)
         self.namespace = namespace
         self.mic_topic = f"/{namespace}/mic/audio"
         self.AudioChunk = AudioChunk
@@ -808,7 +847,8 @@ class U1Nodes:
             data = getattr(message, "data", None)
         if not data:
             return
-        payload = _normalize_pcm16k(message, data)
+        payload = _normalize_pcm16k(
+            message, data, getattr(self, "_mic_channels", DEFAULT_MIC_CHANNELS))
         if not payload:
             return
         with self._mic_source_lock:

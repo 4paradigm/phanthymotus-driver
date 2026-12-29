@@ -1,5 +1,11 @@
 mcp_port: 15740
 ros_namespace: ""
+audio:
+  # Channels of the 8-channel device mic topic mixed into the mic card's mono
+  # output. 0-5 are the six microphones, 6-7 the speaker loopback (vendor
+  # internal_mics.yml); leave 6-7 out or the robot hears its own voice. One
+  # entry uses that microphone alone. Drop a dead microphone here per robot.
+  mic_channels: [0, 1, 2, 3, 4, 5]
 ros:
   # Vendor control, authorization, TTS, and motion services run on domain 20.
   robot_domain_id: 20

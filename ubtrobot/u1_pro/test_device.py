@@ -266,6 +266,69 @@ class U1CardContractTests(unittest.TestCase):
         self.assertEqual(len(normalized), 8)
         self.assertEqual(struct.unpack("<4h", normalized), (0, 333, 666, 1000))
 
+    def test_eight_channel_mic_excludes_speaker_loopback_channels(self):
+        import device
+
+        message = types.SimpleNamespace(sample_rate=16000, channels=8,
+                                        sample_format="S16LE")
+        # mics 0-5 = 600, loopback 6-7 = 30000 (the robot's own voice)
+        payload = struct.pack("<8h", 600, 600, 600, 600, 600, 600, 30000, 30000)
+        normalized = device._normalize_pcm16k(message, payload)
+        self.assertEqual(struct.unpack("<h", normalized), (600,))
+
+    def test_mic_channels_select_a_subset_or_a_single_microphone(self):
+        import device
+
+        message = types.SimpleNamespace(sample_rate=16000, channels=8,
+                                        sample_format="S16LE")
+        payload = struct.pack("<8h", 900, 0, 300, 600, 0, 0, 30000, 30000)
+        self.assertEqual(struct.unpack("<h", device._normalize_pcm16k(
+            message, payload, (0, 2, 3))), (600,))
+        self.assertEqual(struct.unpack("<h", device._normalize_pcm16k(
+            message, payload, (3,))), (600,))
+
+    def test_mic_channels_out_of_range_fall_back_to_all_channels(self):
+        import device
+
+        message = types.SimpleNamespace(sample_rate=16000, channels=2,
+                                        sample_format="S16LE")
+        payload = struct.pack("<hh", 1000, -1000)
+        self.assertEqual(struct.unpack("<h", device._normalize_pcm16k(
+            message, payload, (6, 7))), (0,))
+
+    def test_mic_channels_config(self):
+        import device
+
+        self.assertEqual(device._mic_channels_from_config({}), (0, 1, 2, 3, 4, 5))
+        self.assertEqual(device._mic_channels_from_config(
+            {"audio": {"mic_channels": [0, 2, 2, 5]}}), (0, 2, 5))
+        self.assertEqual(device._mic_channels_from_config(
+            {"audio": {"mic_channels": 3}}), (3,))
+        for bad in ([], [-1], ["0"], [True], "0,1"):
+            with self.assertRaises(ValueError):
+                device._mic_channels_from_config({"audio": {"mic_channels": bad}})
+
+    def test_shipped_config_mixes_only_the_six_microphones(self):
+        import device
+        import yaml
+
+        config = yaml.safe_load(Path(__file__).with_name("config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(device._mic_channels_from_config(config), (0, 1, 2, 3, 4, 5))
+
+    def test_device_topic_callback_uses_configured_mic_channels(self):
+        import device
+
+        published = []
+        node = types.SimpleNamespace(
+            _mic_forwarding=True, _mic_source_lock=__import__("threading").Lock(),
+            _mic_source="topic", _mic_channels=(3,),
+            _publish_topic_mic_frame=lambda payload, header=None: published.append(payload))
+        message = types.SimpleNamespace(
+            sample_rate=16000, channels=8, sample_format="S16LE", header=None,
+            data=struct.pack("<8h", 1, 2, 3, 444, 5, 6, 30000, 30000))
+        device.U1Nodes._mic_topic_callback(node, message)
+        self.assertEqual([struct.unpack("<h", p) for p in published], [(444,)])
+
     def test_u1_cyclonedds_config_matches_official_sdk_runtime(self):
         config = Path(__file__).with_name("config.yaml").read_text(encoding="utf-8")
         self.assertIn("robot_domain_id: 20", config)
