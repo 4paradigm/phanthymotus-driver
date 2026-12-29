@@ -131,11 +131,11 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
 开关只接受去掉首尾空白、不区分大小写的 true，拼写错误视为关闭，缺省沿用镜像内 `config.yaml`。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
 
-- `speaker.enabled: true` 开启注册。start 需要绝对 input_topic，接收 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，兼容 pcm_16k_16bit_mono）。set_volume / get_volume 设置和读取软件增益，范围 0 至 100%，0 静音，默认 100%。成功返回 `state=ready` 和 `volume`，不改写硬件音量。桥接输入丢弃在本机跨进程队列等待超过 200 毫秒的块。该计时不含上游延迟。播放队列最多 40 帧（800 毫秒），发送计数不能证明实际发声。订阅明确被拒时可在排障后再次 start。回执超时、序号不匹配或退订未确认时，检查 restart_required，确认设备恢复后经批准重启 Driver。
+- `speaker.enabled: true` 开启注册。画布未连线时，省略 input_topic 的 start 只返回当前状态，不打开通道或中断已有播放。显式传入空值或无效主题时报错。播放需提供绝对 input_topic，接收 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，兼容 pcm_16k_16bit_mono）。set_volume / get_volume 设置和读取软件增益，范围 0 至 100%，0 静音，默认 100%。成功返回 `state=ready` 和 `volume`，不改写硬件音量。桥接输入丢弃在本机跨进程队列等待超过 200 毫秒的块。该计时不含上游延迟。播放队列最多 40 帧（800 毫秒），发送计数不能证明实际发声。订阅明确被拒时可在排障后再次 start。回执超时、序号不匹配或退订未确认时，检查 restart_required，确认设备恢复后经批准重启 Driver。
 
 默认同机 Core 使用公共 ACP 的回环地址 `https://localhost:15678`。本镜像不要求主机预装 Core 证书才能启动其他 Card。若正式部署使用非回环 `AGENT_CORE_URL`，需 HTTPS、匹配的证书名称及 `AGENT_CORE_CA_CERT`。由部署系统单独只读映射安装器管理的公开证书 `/opt/phanthy-motus/data/certs/cert.pem`，并设置容器内路径。不要复制证书或挂载含私钥的目录。轮换后重新部署并复核。当前标准服务片段不提供该额外挂载，未配置时禁止启动远端回调的音频。停止及恢复操作始终可用。
 
-耗时超过 1.5 秒的启停返回 action_id 和 starting 或 stopping。MCP 响应写出后，Driver 通过 ACP 报告终态。停止尚未完成时再次 stop 只返回当前 stopping 状态，不会再次清理或发出第二个 action_id。`info.last_completion` 记录最近一次异步结果及送达状态。若 `delivered=false`，先核对 `info` 的设备状态和帧计数，排查 Core 证书与连接。通道占用或基线错误按下文人工核对，勿盲目重试。
+耗时超过 1.5 秒的启停返回 action_id 和 starting 或 stopping。MCP 响应写出后，Driver 通过 ACP 报告终态。停止尚未完成时再次 stop 只返回当前 stopping 状态，不会再次清理或发出第二个 action_id。`info.last_completion` 记录最近一次异步结果及送达状态。扬声器占用 mouth 资源，与其他 mouth 动作或未声明资源的执行器互斥。若终态丢失，后续冲突动作可能等待该动作的 90 秒超时。多个冲突动作的等待预算可累加。若 `delivered=false`，先核对 `info` 的设备状态和帧计数，排查 Core 证书与连接。通道占用或基线错误按下文人工核对，勿盲目重试。
 
 现场验收前保持关闭。会话打开前检查设备型号、通道空闲、G.711 μ-law 和本机核准的 LineIn/LineOut 基线。临时切换为 MicIn/Speaker，同时写入 `audio.hikvision.speaker_volume`（默认 50，范围 0 至 70，70 为历史设备探测用过的保守上限，并非厂商最大值）。启动期间收到停止请求时，在当前请求结束后中止后续步骤，回滚已写入的临时配置。结束后关闭通道，写回原始 XML 并回读核对。恢复未确认时禁止重开，排障后再次 stop 重试。
 

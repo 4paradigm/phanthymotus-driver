@@ -19,7 +19,7 @@ class HikvisionSpeakerPlugin(AudioActions):
 
     def get_tool(self):
         schema = action_schema({
-            "start": (["input_topic"], "Start playback"),
+            "start": (["input_topic"], "Start playback on the connected topic. Without a connection, report status."),
             "stop": ([], "Stop playback"),
             "info": ([], "Playback status"),
             "set_volume": (["volume"], "Set the speaker card playback volume."),
@@ -50,6 +50,10 @@ class HikvisionSpeakerPlugin(AudioActions):
         return result
 
     def dispatch(self, action, args):
+        # Core starts unwired Canvas cards without a topic. Leave any existing
+        # playback untouched. Explicit invalid topics still fail validation.
+        if action == "start" and "input_topic" not in args:
+            return super().dispatch("info", args)
         if self.config_error or action not in ("get_volume", "set_volume"):
             return super().dispatch(action, args)
         if self.cfg.get("enabled") is not True:

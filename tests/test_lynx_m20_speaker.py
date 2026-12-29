@@ -20,7 +20,7 @@ class Tests(unittest.TestCase):
         with patch.object(card, "_start_action") as start:
             for url in ("https://named.test", "https://localhost.example", "http://named.test", "https://["):
                 with self.subTest(url=url), patch.dict("os.environ", {"AGENT_CORE_URL": url}, clear=True):
-                    self.assertIn("Core", card.dispatch("start", {})["error"])
+                    self.assertIn("Core", card.dispatch("start", {"input_topic": "/pcm"})["error"])
                     self.assertEqual("idle", card.dispatch("stop", {})["state"])
             start.assert_not_called()
         self.assertEqual("error", card.dispatch("unsupported", {})["state"])
@@ -28,7 +28,7 @@ class Tests(unittest.TestCase):
     def test_slow_audio_actions_report_once_after_mcp_response(self):
         card = self.card()
         with patch.dict("os.environ", AGENT_CORE_CA_CERT="/missing/core-ca.pem"):
-            self.assertEqual("error", card.dispatch("start", {})["state"])
+            self.assertEqual("error", card.dispatch("start", {"input_topic": "/pcm"})["state"])
             card.audio.transport.open.assert_not_called()
         release = threading.Event()
         notified = threading.Event()
@@ -165,9 +165,20 @@ class Tests(unittest.TestCase):
             self.assertEqual("error", card.dispatch(action, {"volume": 0})["state"])
         card.audio.transport.open.assert_not_called()
 
+    def test_unwired_canvas_start_is_idle_without_io(self):
+        card = self.card()
+        bundle = DriverBundle([card])
+        with patch.object(audio_common, "_callback_error", return_value=None) as check:
+            result = bundle.dispatch("speaker", {"action": "start"})
+            self.assertEqual("idle", result["state"])
+            self.assertFalse(result["topic_in"])
+            check.assert_not_called()
+        card.audio.transport.open.assert_not_called()
+        card.nodes.core.create_subscription.assert_not_called()
+
     def test_invalid_topic(self):
         card = self.card()
-        for topic in ("not_absolute", "/tts/42", "/tts//pcm", "/tts/"):
+        for topic in (None, "", "not_absolute", "/tts/42", "/tts//pcm", "/tts/"):
             self.assertEqual("error", card.dispatch("start", {"input_topic": topic})["state"])
         card.audio.transport.open.assert_not_called()
 
@@ -226,6 +237,8 @@ class AudioFlowTests(unittest.TestCase):
 
             with patch.dict(sys.modules, modules()):
                 self.assertEqual("ready", card.dispatch("start", {"input_topic": "/audio/test"})["state"])
+            self.assertEqual("/audio/test", card.dispatch("start", {})["input_topic"])
+            core.create_subscription.assert_called_once()
             callback = core.create_subscription.call_args.args[2]
 
             callback(chunk)
