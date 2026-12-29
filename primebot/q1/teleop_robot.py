@@ -47,6 +47,11 @@ class UpperBodyTeleopBackend:
         self._lease_seconds = DEFAULT_SOURCE_TIMEOUT_MS / 1000.0
 
     @property
+    def publisher(self):
+        """The shared vendor process must have only one custom upper command writer."""
+        return self._pub
+
+    @property
     def active(self) -> bool:
         with self._lock:
             return self._authority or self._restore_mode is not None or self._source_registered

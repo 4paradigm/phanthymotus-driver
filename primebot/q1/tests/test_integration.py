@@ -14,6 +14,7 @@ class IntegratedEntryContract(unittest.TestCase):
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard", "SpeakerCard",
+                 "ReplayController", "ArmGestureCard",
                  "PresetPosturesCard", "TeleopVendorLink", "LocoCard", "WaistCard", "LocoStateCard",
                  "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard",
                  "Q1TeleopLinkClient", "Q1TeleopControlCard", "make_joints_reader", "make_motion_reader")
@@ -32,6 +33,7 @@ class IntegratedEntryContract(unittest.TestCase):
         scope['JointsCard'].return_value = joints('JointsCard')
         scope["SpeakerCard"].return_value = type("SpeakerCard", (), {"volume": object()})()
         scope['partial'] = partial
+        scope['replay_output_enabled'] = Mock(return_value=False)
         scope['run_teleop_link'] = Mock()
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
         ros = object()
@@ -41,15 +43,20 @@ class IntegratedEntryContract(unittest.TestCase):
     def test_dashboard_registers_upstream_cards_and_the_new_pair(self):
         result, constructors = self.build(Q1 / "main.py", "build_plugins")
         vendor_target = constructors["TeleopVendorLink"].call_args.kwargs["target"]
+        constructors["replay_output_enabled"].assert_called_once_with({"ros": {"robot_domain_id": 17}})
+        self.assertIs(vendor_target.keywords["replay_enabled"], False)
         imu = result.pop(1)
         self.assertIs(imu, constructors["ImuCard"].return_value)
         self.assertIs(vendor_target.keywords["imu_output"], imu.samples)
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
                           "ActionRecordingCard", "SpeakerCard", "NativeTtsCard", "MicCard", "LocoCard", "WaistCard",
-                          "JointsCard", "Q1TeleopControlCard", "ExpressionCard", "CameraRgbCard", "VisionCaptureCard"])
+                          "ArmGestureCard", "JointsCard", "Q1TeleopControlCard", "ExpressionCard", "CameraRgbCard", "VisionCaptureCard"])
         link = constructors["TeleopVendorLink"].return_value
-        constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
+        constructors["ReplayController"].assert_called_once_with(link)
+        constructors["ActionRecordingCard"].assert_called_once_with(
+            17, motion_link=link, replay=constructors["ReplayController"].return_value)
+        constructors["ArmGestureCard"].assert_called_once_with(constructors["ActionRecordingCard"].return_value, link)
         constructors["WaistCard"].assert_called_once_with(link)
         self.assertIs(constructors["Q1TeleopLinkClient"].call_args.args[0], link)
         output = constructors["SpeakerCard"].return_value

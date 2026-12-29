@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from preset_postures import (BASIC_POSTURES, BODY, MOTIONS, PRESETS, MotionAction,
-                             PresetController, PresetPosturesCard)
+                             PresetController, PresetPosturesCard, _mode_id)
 from preset_robot import (RobotTransport, select_posture, reconcile_action,
                           FULL_IMU, TORSO_ORIENTATION, MC_STATE)
 
@@ -601,6 +601,122 @@ class PresetTests(unittest.TestCase):
         self.assertIs(select_posture({FULL_IMU: (10, imu(x=1))}, 10)["upright"], False)
         for sample in (imu(w=0), imu(covariance=-1), imu(w=float("nan"))):
             self.assertIsNone(select_posture({FULL_IMU: (10, sample)}, 10)["upright"])
+
+    def test_mode_id_falls_back_to_description_when_value_is_zero(self):
+        self.assertEqual(_mode_id({"value": 1002, "description": "BIPED_CUSTOM_UPPER"}), 1002)
+        self.assertEqual(_mode_id({"value": 1014, "description": "unknown"}), 1014)
+        self.assertEqual(_mode_id({"value": 1012, "description": "obstacle"}), 1012)
+        self.assertEqual(_mode_id({"value": 0, "description": "BIPED_CUSTOM_UPPER"}), 1014)
+        self.assertEqual(_mode_id({"value": 0, "description": "BIPED_WALK_RUN"}), 1002)
+        self.assertEqual(_mode_id({"value": 0, "description": "UNKNOWN_MODE"}), 0)
+
+    def test_switch_replay_mode_already_in_mode_and_description_fallback(self):
+        robot = FakeRobot(1014)
+        result = PresetController(robot).switch_replay_mode(1014)
+        self.assertEqual(result["state"], "ready")
+        self.assertTrue(result["already_in_mode"])
+        self.assertTrue(result["execution_confirmed"])
+        self.assertFalse(result["mode_request_sent"])
+        self.assertEqual(robot.calls, [])
+
+        robot = FakeRobot(0)
+        original_query = robot.query
+        robot.query = lambda: {**original_query(), "description": "BIPED_CUSTOM_UPPER"}
+        result = PresetController(robot).switch_replay_mode(1014)
+        self.assertEqual(result["state"], "ready")
+        self.assertTrue(result["already_in_mode"])
+        self.assertEqual(result["mode_value"], 1014)
+        self.assertEqual(robot.calls, [])
+
+        robot = FakeRobot(0)
+        desc = ["BIPED_WALK_RUN"]
+
+        def set_mode_desc(mode):
+            robot.calls.append(("mode", mode))
+            desc[0] = "BIPED_CUSTOM_UPPER" if mode == 1014 else "BIPED_WALK_RUN"
+            return robot.last_response
+
+        robot.set_mode = set_mode_desc
+        robot.query = lambda: {**FakeRobot(0).query(), "description": desc[0]}
+        result = PresetController(robot).switch_replay_mode(1014)
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(result["mode_value"], 1014)
+        self.assertTrue(result["execution_confirmed"])
+        self.assertTrue(result["mode_request_sent"])
+        self.assertEqual(robot.calls, [("mode", 1014)])
+
+    def test_switch_replay_mode_two_step_from_wbc_and_rejects_obstacle_or_invalid_target(self):
+        robot = FakeRobot(1005)
+        result = PresetController(robot).switch_replay_mode(1014)
+        self.assertEqual(robot.calls, [("mode", 1002), ("mode", 1014)])
+        self.assertEqual(result["state"], "ready")
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["mode"], "BIPED_CUSTOM_UPPER")
+        self.assertEqual(result["mode_value"], 1014)
+        self.assertEqual(result["previous_mode"], "BIPED_WHOLE_BODY_CTRL")
+        self.assertTrue(result["execution_confirmed"])
+        self.assertTrue(result["mode_request_sent"])
+        self.assertFalse(result["motion_request_sent"])
+
+        robot = FakeRobot(1014)
+        back = PresetController(robot).switch_replay_mode(1002)
+        self.assertEqual(robot.calls, [("mode", 1002)])
+        self.assertEqual(back["state"], "ready")
+        self.assertEqual(back["mode"], "BIPED_WALK_RUN")
+
+        robot = FakeRobot(1012)
+        obstacle = PresetController(robot).switch_replay_mode(1014)
+        self.assertEqual(obstacle["state"], "rejected")
+        self.assertIs(obstacle["accepted"], False)
+        self.assertFalse(obstacle["mode_request_sent"])
+        self.assertEqual(robot.calls, [])
+
+        for mode, target in ((1002, 1005), (2, 1014), (1001, 1002)):
+            with self.subTest(mode=mode, target=target):
+                robot = FakeRobot(mode)
+                rejected = PresetController(robot).switch_replay_mode(target)
+                self.assertEqual(rejected["state"], "rejected")
+                self.assertIs(rejected["accepted"], False)
+                self.assertFalse(rejected["mode_request_sent"])
+                self.assertEqual(robot.calls, [])
+
+    def test_switch_replay_mode_handles_interrupt_rejection_and_unready_timeout(self):
+        robot = FakeRobot(1005)
+        robot.pause = lambda _: setattr(robot, "mode", 2)
+        interrupted = PresetController(robot).switch_replay_mode(1014)
+        self.assertEqual(robot.calls, [("mode", 1002)])
+        self.assertEqual(interrupted["state"], "unknown")
+        self.assertIsNone(interrupted["accepted"])
+        self.assertTrue(interrupted["mode_request_sent"])
+        self.assertFalse(interrupted["execution_confirmed"])
+
+        for status, ready in ((200, True), (100, False)):
+            with self.subTest(status=status, ready=ready):
+                robot = FakeRobot(1002)
+                clock = [0.0]
+
+                def set_mode_unready(mode):
+                    robot.calls.append(("mode", mode))
+                    robot.mode, robot.status, robot.ready = mode, status, ready
+                    return robot.last_response
+
+                robot.set_mode = set_mode_unready
+                robot.pause = lambda _: clock.__setitem__(0, clock[0] + 3.5)
+                with patch("preset_postures.time.monotonic", side_effect=lambda: clock[0]):
+                    timed_out = PresetController(robot).switch_replay_mode(1014)
+                self.assertEqual(robot.calls, [("mode", 1014)])
+                self.assertEqual(timed_out["state"], "unknown")
+                self.assertIsNone(timed_out["accepted"])
+                self.assertTrue(timed_out["mode_request_sent"])
+                self.assertFalse(timed_out["execution_confirmed"])
+
+        robot = FakeRobot(1002)
+        robot.last_response = {"code": 1, "state": 1, "reason": 5, "task_id": 0}
+        rejected = PresetController(robot).switch_replay_mode(1014)
+        self.assertEqual(robot.calls, [("mode", 1014)])
+        self.assertEqual(rejected["state"], "rejected")
+        self.assertIs(rejected["accepted"], False)
+        self.assertTrue(rejected["mode_request_sent"])
 
 
 if __name__ == "__main__":

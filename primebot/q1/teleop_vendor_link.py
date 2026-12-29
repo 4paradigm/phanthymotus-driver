@@ -15,11 +15,22 @@ class TeleopLinkSession(LinkSession):
         self._acquire_cancel = acquire_cancel
         self._next_cleanup = 0.0
 
+    @property
+    def upper_publisher(self):
+        return self.teleop.publisher if self.teleop is not None else None
+
     def handle(self, kind, rid, payload, deadline):
         if kind == "teleop":
             action, args = payload
             if self.teleop is None:
                 self.send(("reply", rid, {"ok": False, "error": "上肢遥操后端未启用"}))
+                return
+            if (self.replay is not None and (self.replay.playing or self.replay.capture is not None)
+                    and action in ("availability", "acquire", "command")):
+                reason = "本地示教或回放正在占用上肢"
+                result = ({"available": False, "reason": reason} if action == "availability"
+                          else {"ok": False, "error": reason})
+                self.send(("reply", rid, result))
                 return
             if action == "availability":
                 if self.teleop.cleanup_pending:
@@ -77,6 +88,8 @@ class TeleopLinkSession(LinkSession):
             finally:
                 completion.close()
             return
+        if kind == "replay" and payload[0] in ("info", "list_clips"):
+            return super().handle(kind, rid, payload, deadline)
         if kind in ("light", "status"):
             return super().handle(kind, rid, payload, deadline)
         if kind == "stop_motion":
@@ -129,8 +142,8 @@ def run_teleop_link(domain, conn, cancelled, *, acquire_cancel, **kwargs):
 class TeleopVendorLink(VendorLink):
     """Use the existing vendor channel and its body reservation for teleop RPCs."""
 
-    def __init__(self, domain, target=run_teleop_link):
-        super().__init__(domain)
+    def __init__(self, domain, target=run_teleop_link, *, registration_refresh=None):
+        super().__init__(domain, registration_refresh=registration_refresh)
         self._acquire_cancel = self.mp.Event()
         self.target = partial(target, acquire_cancel=self._acquire_cancel)
 
