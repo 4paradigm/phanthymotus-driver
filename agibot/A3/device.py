@@ -371,6 +371,66 @@ TTS_AIMDK_STATES = {
 # TTS 完成契约超时（tianyi2.0 tts speak 同款 180 s）：1024 字节文本播报远短于此，
 # 媒体文件播放留出充足裕量；轮询 GetAudioStatus，超时兜底。
 TTS_COMPLETION_TIMEOUT_S = 180
+# 需要切段的 speak 文本上限。PlayTTS 一次只收 1024 字节，更长的文本切成几段依次播；
+# 但整段仍是一个 ACP 动作，要在 TTS_COMPLETION_TIMEOUT_S 内说完。按每秒 3 个字这个
+# 偏慢的估计，500 字约 167 s。一段放得下的文本不受这个限制。
+TTS_MAX_TOTAL_CHARS = 500
+_TTS_SENTENCE_ENDS = "。！？!?；;…\n"
+_TTS_CLAUSE_ENDS = "，,、：:"
+
+
+def _split_tts_text(text: str, max_bytes: int = TTS_MAX_TEXT_BYTES) -> list:
+    """Cut ``text`` into pieces of at most ``max_bytes`` UTF-8 bytes for PlayTTS.
+
+    Pieces end at sentence punctuation where possible, then at clause
+    punctuation, and only as a last resort mid-sentence (never inside a
+    character). Joining the pieces gives back ``text`` exactly. Text that
+    already fits is returned as a single piece.
+    """
+    def size(s):
+        return len(s.encode("utf-8"))
+
+    if size(text) <= max_bytes:
+        return [text]
+
+    def units(s, ends):
+        out, start = [], 0
+        for i, ch in enumerate(s):
+            if ch in ends:
+                out.append(s[start:i + 1])
+                start = i + 1
+        if start < len(s):
+            out.append(s[start:])
+        return out
+
+    def hard_cut(s):
+        out, piece = [], ""
+        for ch in s:
+            if piece and size(piece + ch) > max_bytes:
+                out.append(piece)
+                piece = ""
+            piece += ch
+        return out + ([piece] if piece else [])
+
+    def fit(s, levels):
+        if size(s) <= max_bytes:
+            return [s]
+        if not levels:
+            return hard_cut(s)
+        out = []
+        for unit in units(s, levels[0]):
+            out.extend(fit(unit, levels[1:]))
+        return out
+
+    pieces, current = [], ""
+    for unit in fit(text, [_TTS_SENTENCE_ENDS, _TTS_CLAUSE_ENDS]):
+        if current and size(current + unit) > max_bytes:
+            pieces.append(current)
+            current = ""
+        current += unit
+    if current:
+        pieces.append(current)
+    return pieces
 
 # Volume (AimDK §7.2.7): 0-100 scale but >70 risks speaker damage.
 VOLUME_HARD_MAX = 70
@@ -4978,6 +5038,9 @@ class TtsPlugin:
         # _play_action_id / _play_trace_id must be atomic (MotionPlayPlugin 同款).
         self._play_lock = threading.Lock()
         self._terminal_event = None
+        # 长文本的后续分段：(text, priority_level, is_interrupted)。当前段播完由
+        # _play_worker 接着播下一段；取消或被新播报顶替时清空。
+        self._pending_pieces = []
         self._subscribe_playback_events()
 
     def _subscribe_playback_events(self):
@@ -5011,7 +5074,8 @@ class TtsPlugin:
 
     def get_tool(self):
         schema = action_schema(self.ACTIONS, {
-            "text": {"type": "string", "description": "播报文本（UTF-8，≤1024 字节）"},
+            "text": {"type": "string", "description": f"播报文本（≤{TTS_MAX_TOTAL_CHARS} 字；"
+                                                     "超过 1024 字节时按句切段依次播，整段算一次播报）"},
             "priority_level": {"type": "string",
                                "enum": ["BACKGROUND_L1", "SERVICE_L2", "INTERACTION_L6"],
                                "default": "INTERACTION_L6",
@@ -5052,6 +5116,7 @@ class TtsPlugin:
         POST cancelled（LocoPlugin._settle_active 同款语义）。
         """
         action_id, self._play_action_id = self._play_action_id, None
+        self._pending_pieces = []
         if action_id is not None:
             _tts_notify(action_id, status, detail)
         return (action_id, self._play_trace_id) if action_id is not None else None
@@ -5161,15 +5226,25 @@ class TtsPlugin:
                     result["completion_source"] = "estimated_duration_then_not_in_queue"
                     result["estimated_wait_s"] = estimated_wait_s
                 if "completion_source" in result:
-                    result["final_state"] = TTS_AUDIO_DONE
-                    self._finish(action_id, "completed", result)
-                    return
+                    nxt = self._continue_or_finish(action_id, result)
+                    if nxt is None:
+                        return
+                    trace_id, estimated_wait_s = nxt
+                    started_at = time.monotonic()
+                    observed_playing, missing_polls = False, 0
+                    continue
             if state in (None, 0, TTS_AUDIO_PLAYING, TTS_AUDIO_NOT_IN_QUEUE):
                 continue
-            result["final_state"] = state
             if state == TTS_AUDIO_DONE:
-                self._finish(action_id, "completed", result)
-            elif state == TTS_AUDIO_STOPPED:
+                nxt = self._continue_or_finish(action_id, result)
+                if nxt is None:
+                    return
+                trace_id, estimated_wait_s = nxt
+                started_at = time.monotonic()
+                observed_playing, missing_polls = False, 0
+                continue
+            result["final_state"] = state
+            if state == TTS_AUDIO_STOPPED:
                 self._finish(action_id, "cancelled", result)
             else:
                 result["error"] = error or f"playback ended in state {reported_state}"
@@ -5179,12 +5254,61 @@ class TtsPlugin:
         result["error"] = f"playback terminal state not observed within {TTS_COMPLETION_TIMEOUT_S}s"
         self._finish(action_id, "error", result)
 
+    def _continue_or_finish(self, action_id, result):
+        """当前段播完：还有下一段就接着播，返回 (trace_id, estimated_wait_s)；
+        没有了（或动作已被取消 / 顶替）就结算，返回 None。
+
+        on_speaking / on_idle 只在整段文本的开头和结尾各发一次，段与段之间不发，
+        说话表情不会在两段之间闪回空闲。"""
+        with self._play_lock:
+            if self._play_action_id != action_id:
+                return None  # 已被取消/顶替，终态由对方回报
+            failure = None
+            if self._pending_pieces:
+                piece = self._pending_pieces.pop(0)
+                try:
+                    trace_id = self._play_piece(*piece)
+                except Exception as exc:
+                    self._pending_pieces = []
+                    failure = f"PlayTTS failed on piece {result.get('piece', 1) + 1}: {exc}"
+                else:
+                    result["piece"] = result.get("piece", 1) + 1
+                    result["trace_id"] = trace_id
+                    result.pop("completion_source", None)
+                    result.pop("estimated_wait_s", None)
+                    self._play_trace_id = trace_id
+                    self._terminal_event = None
+                    print(f"[TTS] next piece action_id={action_id} piece={result['piece']}/"
+                          f"{result.get('pieces')} trace_id={trace_id}", flush=True)
+                    return trace_id, self._estimated_wait_s(piece[0])
+        if failure is not None:
+            result["error"] = failure
+            self._finish(action_id, "error", result)
+        else:
+            result["final_state"] = TTS_AUDIO_DONE
+            self._finish(action_id, "completed", result)
+        return None
+
+    def _play_piece(self, text, priority, is_interrupted):
+        """PlayTTS 一段（≤1024 字节），返回实际的 trace_id。调用方持有 _play_lock。"""
+        requested_trace = uuid4().hex
+        response = self.nodes.rpc.play_tts(text, priority_level=priority,
+                                           is_interrupted=is_interrupted,
+                                           trace_id=requested_trace)
+        if response.get("is_sucess") is False:
+            raise RpcError(response.get("error_message") or "PlayTTS rejected playback")
+        return self._playback_trace_id(response, requested_trace)
+
+    def _estimated_wait_s(self, text):
+        return len(text) / self._ESTIMATED_CHARS_PER_SECOND + self._PLAYBACK_MARGIN_S
+
     def _finish(self, action_id, status, result):
         """原子终态：锁内确认仍持有该 action_id 才清 id，锁外回报。"""
         with self._play_lock:
             if self._play_action_id != action_id:
                 return  # 已被取消/顶替，终态由对方回报
             self._play_action_id = None
+            self._pending_pieces = []
         _tts_notify(action_id, status, result)
 
     @staticmethod
@@ -5240,8 +5364,11 @@ class TtsPlugin:
             return {"resources": self.nodes.rpc.list_resources("audio")}
         if action == "speak":
             text = args.get("text", "")
-            _require(len(text.encode("utf-8")) <= TTS_MAX_TEXT_BYTES,
-                     f"播报文本超长（>{TTS_MAX_TEXT_BYTES} 字节）")
+            pieces = _split_tts_text(text)
+            # 一段能放下的照旧（1024 个英文字符也行）；要切段的才受总字数限制。
+            _require(len(pieces) == 1 or len(text) <= TTS_MAX_TOTAL_CHARS,
+                     f"播报文本超长（>{TTS_MAX_TOTAL_CHARS} 字，一次播报要在 "
+                     f"{TTS_COMPLETION_TIMEOUT_S} s 内说完）")
             error = args.get("error", False)
             _require(isinstance(error, bool), "error 必须是布尔值")
             priority = args.get("priority_level", "INTERACTION_L6")
@@ -5255,19 +5382,27 @@ class TtsPlugin:
                         self.nodes.rpc.stop_tts_trace_id(prior[1])
                     except Exception:
                         pass
+                level = priority if priority in TTS_PRIORITY_LEVELS.values() else TTS_PRIORITY_LEVELS[priority]
+                interrupt = bool(args.get("is_interrupted", True))
                 requested_trace = str(args.get("trace_id") or uuid4().hex)
                 response = self.nodes.rpc.play_tts(
-                    text,
-                    priority_level=priority if priority in TTS_PRIORITY_LEVELS.values() else TTS_PRIORITY_LEVELS[priority],
-                    is_interrupted=bool(args.get("is_interrupted", True)),
+                    pieces[0],
+                    priority_level=level,
+                    is_interrupted=interrupt,
                     trace_id=requested_trace,
                 )
                 trace_id = self._playback_trace_id(response, requested_trace)
                 if response.get("is_sucess") is False:
                     raise RpcError(response.get("error_message") or "PlayTTS rejected playback")
-                estimated_wait_s = len(text) / self._ESTIMATED_CHARS_PER_SECOND + self._PLAYBACK_MARGIN_S
-                return self._arm_completion("speak", trace_id, {"text": text[:50]},
-                                            estimated_wait_s=estimated_wait_s, error=error)
+                detail = {"text": text[:50]}
+                if len(pieces) > 1:
+                    detail.update(pieces=len(pieces), piece=1)
+                result = self._arm_completion("speak", trace_id, detail,
+                                              estimated_wait_s=self._estimated_wait_s(pieces[0]),
+                                              error=error)
+                # 在锁内、武装之后放后续分段：worker 线程要等锁才能读到它们。
+                self._pending_pieces = [(piece, level, interrupt) for piece in pieces[1:]]
+                return result
         if action == "play_media":
             file_name = args.get("file_name", "")
             _require(file_name, "file_name 不能为空")
