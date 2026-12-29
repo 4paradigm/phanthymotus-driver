@@ -333,9 +333,14 @@ def test_refused_move_does_not_signal_servo(attr, peer):
     setattr(card.relative if peer else drive, attr, True)
     assert "error" in drive.dispatch("move", {"vx": .1, "duration_s": 1})
     assert not card.cancel.is_set() and not drive._responses
-    # Explicit stop must still reach the servo, even if moves are barred.
-    assert drive.dispatch("stop_move", {})["state"] == "stopping"
+    # Unlike invalid moves, explicit stops still signal cancellation.
+    drive._notify = lambda *_: None
+    reply = drive.dispatch("stop_move", {})
     assert card.cancel.is_set()
+    if "action_id" in reply:
+        drive.response_sent(reply["action_id"])
+    card.relative.finish_servo(card.cancel)
+    wait_for(lambda: not drive._responses)
 
 
 def test_explicit_motion_interrupts_servo_and_unconfirmed_stop_blocks():
@@ -343,10 +348,13 @@ def test_explicit_motion_interrupts_servo_and_unconfirmed_stop_blocks():
     card.relative.reserve_servo(card.cancel)
     assert "error" in card.relative.dispatch("move", {"x_m": .1})
     assert card.cancel.is_set()
-    assert card.relative.dispatch("stop_move", {})["stopped"] is False
+    card.relative._notify = lambda *_: None
+    reply = card.relative.dispatch("stop_move", {})
+    assert reply["stopped"] is False
+    card.relative.response_sent(reply["action_id"])
     with pytest.raises(ValueError):
         card.relative.reserve_servo(threading.Event())
-    card.relative.release_servo(card.cancel)
+    card.relative.finish_servo(card.cancel)
     for attr in ("_stopping", "_proc", "_stop_fault", "_stops_pending"):
         relative = HeliosRelativeMove({})
         setattr(relative, attr, True)
@@ -802,6 +810,15 @@ def close_third_speed_ctrl():
             wait_for(lambda: "release" in log.read_text())
             assert card.relative.busy() and card.confirmed is False
             assert "error" in drive.dispatch("move", {"vx": .1, "duration_s": 1})
+            # The SDK has released. ACP must still wait for fresh rest feedback.
+            notices = []
+            drive._notify = lambda *event: notices.append(event)
+            stop = drive.dispatch("stop_move", {})
+            drive.response_sent(stop["action_id"])
+            wait_for(lambda: notices)
+            (stop_id, status, result), = notices
+            assert stop_id == stop["action_id"] and result["stopped"] is (failure == "arrived")
+            assert status == ("completed" if failure == "arrived" else "error")
         elif failure != "stream":
             assert card.relative.dispatch("move", {"x_m": .1})["state"] == "error"
         wait_for(lambda: not card.thread.is_alive())
@@ -867,7 +884,7 @@ def close_third_speed_ctrl():
                 assert card.dispatch("resume", {})["state"] == "error"
                 next_session = threading.Event()
                 assert card.relative.reserve_servo(next_session) == (None if waking else [])
-                card.relative.release_servo(next_session)
+                card.relative.finish_servo(next_session)
     finally:
         if card.confirmed is False and card.state == "error":
             with pytest.raises(RuntimeError, match="unconfirmed"):
@@ -881,7 +898,7 @@ def test_pause_cannot_acknowledge_fault_or_unlock_stop(confirmed):
     card = locked_servo()
     card.confirmed = confirmed
     if confirmed is not False:
-        card.relative.release_servo(card.cancel)
+        card.relative.finish_servo(card.cancel)
         card.fault = "command_expired" if confirmed else "preflight_refused"
     paused = card.dispatch("pause", {})
     assert paused["state"] == "error" and paused["error"] == card.fault
@@ -1076,7 +1093,7 @@ def test_servo_only_uses_latest_base_notices(latest):
     report_move(card.relative, [[311, 1]])
     report_move(drive, latest)
     assert card.relative.reserve_servo(card.cancel) == latest
-    card.relative.release_servo(card.cancel)
+    card.relative.finish_servo(card.cancel)
     assert card.relative.reserve_servo(threading.Event()) is None
 
 
@@ -1107,13 +1124,91 @@ def test_timed_request_interrupts_servo_without_queuing_or_false_stop(action):
     drive = timed_peer(card)
     token = threading.Event()
     card.relative.reserve_servo(token)
+    drive._notify = lambda *_: None
     reply = drive.dispatch(action, {"vx": .1, "duration_s": 1})
     assert token.is_set() and reply["state"] == ("error" if action == "move" else "stopping")
-    assert not reply.get("stopped") and not drive._responses
-    card.relative.release_servo(threading.Event())
+    assert not reply.get("stopped")
+    if action == "stop_move":
+        drive.response_sent(reply["action_id"])
+    card.relative.finish_servo(threading.Event())
     assert card.relative.busy()
-    card.relative.release_servo(token)
+    card.relative.finish_servo(token)
+    wait_for(lambda: not drive._responses)
     assert not card.relative.busy() and not drive.busy()
+
+
+@pytest.mark.parametrize("confirmed", [True, False, None])
+def test_servo_stop_acp_tracks_one_session_and_waits_for_response(confirmed):
+    card = make(LIVE)
+    drive = timed_peer(card)
+    bundle = DriverBundle([card.relative, drive, card])
+    replies, notices = {}, {}
+    entered, finish = threading.Event(), threading.Event()
+
+    def live():
+        entered.set()
+        assert finish.wait(4)
+        card.zeroed = card.released = card.confirmed = confirmed
+
+    card._live = live
+    assert card.dispatch("start", LIVE_START)["state"] == "loading"
+    assert entered.wait(2)
+    try:
+        for move in (card.relative, drive):
+            notices[move] = []
+            move._notify = lambda *event, target=move: notices[target].append(event)
+            reply = bundle.dispatch(move.PREFIX, {"action": "stop_move"})
+            assert reply["state"] == "stopping" and reply["stopped"] is False
+            assert reply["action_id"].response_mark and card.cancel.is_set()
+            replies[move] = reply["action_id"]
+            assert "error" in move.dispatch("stop_move", {})  # no duplicate waiter
+            assert not notices[move]
+        assert replies[card.relative] != replies[drive]
+    finally:
+        finish.set()
+        card.thread.join(2)
+    assert not card.thread.is_alive() and not any(notices.values())
+    for move, action_id in replies.items():
+        bundle.action_response_sent(action_id)
+        wait_for(lambda target=move: notices[target])
+        (received_id, status, result), = notices[move]
+        assert received_id == action_id and not move._responses
+        assert result["stopped"] is (confirmed is True)
+        assert status == ("completed" if confirmed else "error")
+    assert card.relative.busy() is (confirmed is False)
+    if confirmed is False:
+        reply = drive.dispatch("stop_move", {})
+        assert "error" in reply and "action_id" not in reply and card.relative.busy()
+
+
+def test_servo_stop_wait_timeout_does_not_release_or_complete_twice(monkeypatch):
+    from rokae.helios import relative_move
+    monkeypatch.setattr(relative_move, "SERVO_STOP_WAIT_S", 0)
+    card = make(LIVE)
+    move = card.relative
+    move.reserve_servo(card.cancel)
+    notices = []
+    move._notify = lambda *event: notices.append(event)
+    reply = move.dispatch("stop_move", {})
+    move.response_sent(reply["action_id"])
+    wait_for(lambda: notices)
+    assert notices[0][1] == "error" and not notices[0][2]["stopped"] and move.busy()
+    move.finish_servo(card.cancel, confirmed=True)
+    assert not move.busy() and len(notices) == 1 and not move._responses
+
+
+def test_servo_stop_waiter_start_failure_still_cancels(monkeypatch):
+    card = make(LIVE)
+    move = card.relative
+    move.reserve_servo(card.cancel)
+
+    def fail(_):
+        raise RuntimeError("cannot start waiter")
+
+    monkeypatch.setattr(threading.Thread, "start", fail)
+    reply = move.dispatch("stop_move", {})
+    assert "error" in reply and "action_id" not in reply and card.cancel.is_set()
+    assert move.busy() and not move._responses and not move._stops_pending
 
 
 def test_reservations_are_scoped_to_base_owner_and_session():
@@ -1122,16 +1217,16 @@ def test_reservations_are_scoped_to_base_owner_and_session():
     token, next_token = threading.Event(), threading.Event()
     card.relative.reserve_servo(token)
     other.relative.reserve_servo(next_token)
-    drive.release_servo(token)
+    drive.finish_servo(token)
     with pytest.raises(ValueError, match="busy"):
         drive.reserve_servo(next_token)
-    card.relative.release_servo(token)
+    card.relative.finish_servo(token)
     card.relative.reserve_servo(next_token)
-    card.relative.release_servo(token)
+    card.relative.finish_servo(token)
     assert card.relative.busy() and other.relative.busy()
-    card.relative.release_servo(next_token)
+    card.relative.finish_servo(next_token)
     assert not card.relative.busy() and other.relative.busy()
-    other.relative.release_servo(next_token)
+    other.relative.finish_servo(next_token)
 
 
 def test_servo_occupancy_is_visible_to_timed_peer():
@@ -1139,7 +1234,7 @@ def test_servo_occupancy_is_visible_to_timed_peer():
     drive = timed_peer(card)
     card.relative.reserve_servo(card.cancel)
     assert drive.busy() and drive.dispatch("info", {})["state"] == "reserved"
-    card.relative.release_servo(card.cancel)
+    card.relative.finish_servo(card.cancel)
     assert drive.dispatch("info", {})["state"] == "ready"
 
 
@@ -1166,6 +1261,9 @@ def test_restart_blocks_all_moves_until_independent_verification(tmp_path, monke
         info = restored.dispatch("info", {})
         assert info["stop_basis"] == "restart" and info["stop_confirmed"] is False
         assert drive.dispatch("info", {})["state"] == "reserved"
+        for move in (drive, restored.relative):
+            reply = move.dispatch("stop_move", {})
+            assert reply["state"] == "error" and "action_id" not in reply and not move._responses
         assert restored.dispatch("start", LIVE_START)["state"] == "error"
         assert "error" in drive.dispatch("move", {"vx": .1, "duration_s": 1})
         assert "error" in restored.relative.dispatch("move", {"x_m": .1})

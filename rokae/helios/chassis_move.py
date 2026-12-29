@@ -180,7 +180,8 @@ class HeliosChassisMove(HeliosRelativeMove):
                 # Core hides start/stop/info from the canvas action list (system actions), so manual
                 # stopping needs a public action, as on G1 loco.
                 "stop_move": {"params": [], "description": "Stop the base: zero the speed and release speed "
-                                                         "control; completes once the stop is confirmed"},
+                                                         "control; during Navi, interrupt the servo. Completes "
+                                                         "once the stop is confirmed"},
                 "stop": {"params": [], "description": "Stop the base immediately"},
                 "info": {"params": [], "description": "Limits, motion switches, calibration and the last "
                                                      "move's result"},

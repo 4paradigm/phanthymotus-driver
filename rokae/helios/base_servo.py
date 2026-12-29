@@ -234,7 +234,7 @@ class HeliosBaseServo:
             self.config_error = "cannot exclusively open persistent Navi interlock"
             self.stop_basis = "storage_error"
         # Restore the same reservation even if the new deployment is disarmed.
-        self.relative.reserve_servo(self.cancel)
+        self.relative.reserve_servo(self.cancel, interlocked=True)
         self.cancel.set()
         self.state, self.fault = "error", "stop_unconfirmed"
         self.dry = self.confirmed = False
@@ -557,7 +557,7 @@ class HeliosBaseServo:
                 self.state = "error"
                 self.recovery_error = error or "stop_only_failed"
             elif self._set_pending(False):
-                self.relative.release_servo(self.cancel)
+                self.relative.finish_servo(self.cancel)
                 self.cancel = threading.Event()
                 # Read-only recovery verifies free ownership without SDK stop receipts.
                 self.confirmed = True if basis == "released" else None
@@ -665,7 +665,7 @@ class HeliosBaseServo:
             self.state = "idle"
             self.thread = None
             if not dry:
-                self.relative.release_servo(self.cancel)
+                self.relative.finish_servo(self.cancel)
             self._detach(cleanup)
             raise
 
@@ -685,8 +685,10 @@ class HeliosBaseServo:
             with ExitStack() as cleanup, self.lock:
                 self.cancel.set()
                 self._hold()
-                if not self.dry and self.confirmed is not False and self._set_pending(False):
-                    self.relative.release_servo(self.cancel, resting)
+                if not self.dry:
+                    if self.confirmed is not False:
+                        self._set_pending(False)  # Storage failure sets confirmed=False and keeps the interlock.
+                    self.relative.finish_servo(self.cancel, resting, confirmed=self.confirmed)
                 if self.confirmed is False or self.fault:
                     self.state = "error"
                 else:
