@@ -151,15 +151,18 @@ def test_acp_rejects_unverified_peer(acp_posts, trusted, core_certs, monkeypatch
     assert "CERTIFICATE_VERIFY_FAILED" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("setting", ["unset", "missing-file", "invalid-pem", "http"])
-def test_navigation_rejects_invalid_callback_configuration(vmr_sensor, monkeypatch, tmp_path, setting):
+@pytest.mark.parametrize("setting", ["unset", "missing-file", "invalid-pem", "http", "bad-port", "query", "fragment"])
+def test_navigation_rejects_invalid_callback_configuration(vmr_sensor, monkeypatch, tmp_path, core_certs, setting):
     sensor = vmr_sensor
     bundle = DriverBundle([sensor])
     bundle.dispatch("controlled_spatial", {"action": "start"})
     wait_for(lambda: sensor.payload()["state"] == "online")
     monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
-    if setting == "http":
-        monkeypatch.setenv("AGENT_CORE_URL", "http://127.0.0.1:15678")
+    invalid_urls = {"http": "http://127.0.0.1:15678", "bad-port": "https://127.0.0.1:65536",
+                    "query": "https://127.0.0.1:15678?path=wrong", "fragment": "https://127.0.0.1:15678#"}
+    if setting in invalid_urls:
+        monkeypatch.setenv("AGENT_CORE_CA_CERT", str(core_certs["phanthy-motus"][0]))
+        monkeypatch.setenv("AGENT_CORE_URL", invalid_urls[setting])
     elif setting != "unset":
         cert = tmp_path / "ca.pem"
         if setting == "invalid-pem":
@@ -1437,13 +1440,18 @@ def test_submission_and_stop_timeout_keep_base_reserved(vmr_sensor, monkeypatch,
         os.close(reader)
 
 
-def test_lost_submission_reply_never_reports_stopped(vmr_sensor, mcp_http, acp_posts, base_cards):
+@pytest.mark.parametrize("submission", ["raise ConnectionError('RPC disconnected')", "return None",
+                                         "return NS(future=asyncio.get_running_loop().create_future())"])
+def test_lost_submission_reply_never_reports_stopped(vmr_sensor, mcp_http, acp_posts, base_cards, submission):
     with (vmr_sensor._sdk / "nav.py").open("a") as file:
-        file.write("\ndef async_NavigateTo(params): raise ConnectionError('RPC disconnected')\n")
+        file.write(f"\ndef async_NavigateTo(params): {submission}\n")
     call, _ = mcp_http
     call("start")
     wait_for(lambda: vmr_sensor.payload()["state"] == "online")
-    assert "RPC disconnected" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
+    error = call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
+    assert "outcome unknown" in error
+    if "disconnected" in submission:
+        assert "RPC disconnected" in error
     assert "original VMR handle unavailable" in call("stop_nav")["error"]
     assert "outcome unknown" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
     assert acp_posts.empty()
@@ -1451,6 +1459,33 @@ def test_lost_submission_reply_never_reports_stopped(vmr_sensor, mcp_http, acp_p
         assert "outcome unknown" in card.dispatch("move", move)["error"]
     assert call("stop_nav", confirm_inactive=True)["confirmed_by"] == "operator"
     assert not vmr_sensor.base_blocker()
+
+
+def test_resume_without_result_channel_retries_cancel_and_keeps_base(vmr_sensor, mcp_http, acp_posts, base_cards):
+    marker = vmr_sensor._sdk / "cancel-attempt"
+    with (vmr_sensor._sdk / "nav.py").open("a") as file:
+        file.write(f"""
+from pathlib import Path
+original = async_NavigateTo
+def async_NavigateTo(params):
+    global async_NavigateTo
+    async_NavigateTo = lambda p: NS(cancel=Path({str(marker)!r}).touch)
+    return original(params)
+""")
+    call, _ = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    goal = call("navigate_to_pose", x=2, y=0, yaw=0)
+    assert call("pause_nav") == {"status": "paused"}
+    assert "outcome unknown" in call("resume_nav")["error"]
+    assert marker.is_file()
+    _, result = acp_posts.get(timeout=4)
+    assert (result["action_id"], result["status"]) == (goal["action_id"], "error")
+    assert result["result"]["outcome_unknown"]
+    marker.unlink()
+    assert "cancel attempt" in call("stop_nav")["error"] and marker.is_file()
+    for card, move in base_cards:
+        assert "outcome unknown" in card.dispatch("move", move)["error"]
 
 
 def test_card_stop_releases_only_control_when_cancel_fails(vmr_sensor, mcp_http, acp_posts):

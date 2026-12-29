@@ -111,13 +111,18 @@ class Navigation:
             self.complete("error", error=self.TIMEOUT_ERROR)
             raise ValueError(self.TIMEOUT_ERROR)
         try:
-            self.handle = self.nav.async_NavigateTo(params)
+            handle = self.nav.async_NavigateTo(params)
+            if not callable(getattr(handle, "cancel", None)):
+                raise ValueError("VMR returned no cancellable task")
+            self.handle = handle
+            handle.future.add_done_callback(self.finished)
         except Exception as exc:
-            self.outcome_unknown = True
-            if self.goal:
-                self.complete("error", error=str(exc), outcome_unknown=True)
-            raise ValueError(f"{self.LOST_HANDLE} {exc}") from exc
-        self.handle.future.add_done_callback(self.finished)
+            # The controller may already be moving. Keep a usable cancel handle
+            # even if subscribing to the result failed, including on resume.
+            self.mark_unknown(str(exc))
+            self.retry_cancel()
+            reason = "Navigation outcome unknown after cancel attempt." if self.uncertain_handle else self.LOST_HANDLE
+            raise ValueError(f"{reason} {exc}") from exc
         self.goal, self.reason, self.paused = goal, None, False
         self.last_pose, self.last_move = pose_of(self.location), time.monotonic()
 
@@ -160,7 +165,8 @@ class Navigation:
     def mark_unknown(self, error):
         self.uncertain_handle, self.handle = self.handle, None
         self.outcome_unknown = True
-        self.complete("error", error=error, outcome_unknown=True)
+        if self.goal:  # Initial submission may have failed before returning an action_id.
+            self.complete("error", error=error, outcome_unknown=True)
 
     def retry_cancel(self):
         # Only the original Python handle exposes cancel(). Sending it is not a stop acknowledgement.

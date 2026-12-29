@@ -73,8 +73,10 @@ class NavigationCompletion:
     def __init__(self):
         endpoint = os.getenv("AGENT_CORE_URL", "https://127.0.0.1:15678").rstrip("/")
         core = urlsplit(endpoint)
-        if core.scheme != "https" or not core.hostname:
-            raise ValueError("Helios navigation completion requires an HTTPS AGENT_CORE_URL")
+        # Validate the port and URL suffix before accepting any motion. A query or
+        # fragment would consume the appended completion path.
+        if core.scheme != "https" or not core.hostname or core.port == 0 or "?" in endpoint or "#" in endpoint:
+            raise ValueError("Helios navigation completion requires an HTTPS AGENT_CORE_URL without query or fragment")
         self.url = endpoint + "/api/acp/complete"
         # Shared acp_notify skips hostname checks on loopback. Here even local callbacks
         # must verify the Core certificate name and may never follow redirects.
