@@ -270,6 +270,105 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         await self.call('stop')
         self.ws.send_json.assert_not_called()
 
+    async def test_interrupt_reads_binding_under_lock_and_pauses_outside_it(self):
+        await self.start()
+        wheel = self.adapter.loco_servo
+        lock = wheel._state_lock
+        observed = threading.Event()
+        paused = []
+        dispatch = wheel.preview.dispatch
+
+        class BindingLock:
+            def __enter__(self):
+                observed.set()
+                lock.acquire()
+
+            def __exit__(self, *_):
+                lock.release()
+
+        def trace(action, args):
+            if action == 'pause':
+                paused.append((wheel.bound_ws, lock.locked()))
+            return dispatch(action, args)
+
+        def manual():
+            try:
+                wheel.interrupt()
+            finally:
+                observed.set()
+
+        with patch.object(wheel, '_state_lock', BindingLock()), patch.object(wheel.preview, 'dispatch', trace):
+            # Interleave a manual interrupt with the locked binding update.
+            with lock:
+                wheel.bound_ws = None
+                task = asyncio.create_task(asyncio.to_thread(manual))
+                try:
+                    self.assertTrue(await asyncio.to_thread(observed.wait, 1))
+                finally:
+                    wheel.bound_ws = self.ws
+            await asyncio.wait_for(task, 1)
+            self.assertEqual(paused, [(self.ws, False)])
+            self.assertEqual((await self.call('info'))['state'], 'paused')
+            await self.call('stop')
+            wheel.interrupt()
+            self.assertEqual(len(paused), 1)
+        self.ws.send_json.assert_not_called()
+
+    async def test_late_status_failure_cannot_pause_replacement_session(self):
+        wheel = self.adapter.loco_servo
+        for reconnect in (False, True):
+            with self.subTest(reconnect=reconnect):
+                await self.start()
+                previous = self.ws
+                checking, release = threading.Event(), threading.Event()
+                owner = threading.get_ident()
+                available = wheel._available
+
+                def slow_check():
+                    if threading.get_ident() == owner:
+                        return available()
+                    checking.set()
+                    if not release.wait(2):
+                        raise AssertionError('status check blocked lifecycle transition')
+                    raise ValueError('old status invalid')
+
+                with patch.object(wheel, '_available', slow_check):
+                    delayed = asyncio.create_task(asyncio.to_thread(
+                        wheel.receive, previous, {'title':'notify_robot_info', 'accid':WF}))
+                    try:
+                        self.assertTrue(await asyncio.to_thread(checking.wait, 1))
+                        if reconnect:
+                            self.r.disconnect('changed')
+                            self.ws = self.r.ws = SimpleNamespace(closed=False, send_json=AsyncMock())
+                            self.r.accept_info({'accid':WF, 'data':STATUS})
+                        else:
+                            await self.call('stop')
+                        self.assertEqual((await self.start())['state'], 'ready')
+                    finally:
+                        release.set()
+                    await asyncio.wait_for(delayed, 1)
+                self.assertEqual((await self.call('info'))['state'], 'ready')
+                await self.call('stop')
+                previous.send_json.assert_not_called()
+                self.ws.send_json.assert_not_called()
+
+    async def test_each_status_checks_maintenance_without_automatic_resume(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / 'motion-maintenance.json'
+            with patch.dict(os.environ, TRON2_MOTION_MAINTENANCE_FILE=str(marker)):
+                await self.start()
+                await self.packet('notify_robot_info', STATUS)
+                self.assertEqual((await self.call('info'))['state'], 'ready')
+                marker.touch()
+                await self.packet('notify_robot_info', STATUS)
+                self.assertEqual((await self.call('info'))['state'], 'paused')
+                marker.unlink()
+                await self.packet('notify_robot_info', STATUS)
+                self.assertEqual((await self.call('info'))['state'], 'paused')
+                self.assertEqual((await self.call('resume'))['state'], 'ready')
+                await self.call('stop')
+        self.ws.send_json.assert_not_called()
+
     async def test_abnormal_status_pauses_without_automatic_resume(self):
         await self.start()
         self.bus.active[TOPIC](frame())

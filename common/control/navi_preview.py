@@ -10,6 +10,9 @@ from . import ControlSink, SCHEMA, Verdict
 
 _ZERO = (0.0,) * 6
 _MAX_CLOSE_ATTEMPTS = 3
+# ActuCore plugins/navi/plugin.py::_command_message names its base stream
+# with the card prefix. The head stream and other producers are not accepted.
+_NAVI_SOURCE = "mcp__actucore__navi"
 
 
 class _RollbackFailed(RuntimeError):
@@ -402,9 +405,9 @@ class NaviPreview:
                 message = json.loads(raw)
                 if not isinstance(message, dict):
                     raise ValueError
-                if message.get("source") != "mcp__actucore__navi":
+                if message.get("source") != _NAVI_SOURCE:
                     self._rejected += 1
-                    self._clear("Navi 来源不匹配，底盘预览要求 mcp__actucore__navi")
+                    self._clear(f"Navi 来源不匹配，底盘预览要求 {_NAVI_SOURCE}")
                     return
                 if "gripper" in message:
                     raise ValueError

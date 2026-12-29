@@ -50,10 +50,18 @@ def subscribe(topic, receive):
     def forward():
         try:
             while not stop.is_set():
-                receive(reader.recv())
-        except (EOFError, OSError):
+                try:
+                    raw = reader.recv()
+                except (EOFError, OSError):
+                    return
+                if stop.is_set() or raw is None:
+                    return
+                receive(raw)
+        finally:
+            # Invalidate on pipe loss or a failed callback. Keep callback
+            # exceptions visible to the thread's exception handler.
             if not stop.is_set():
-                receive(None)  # Invalidate the last preview on worker failure.
+                receive(None)
 
     thread = threading.Thread(target=forward, daemon=True, name="lynx-m20-navi")
     def close():

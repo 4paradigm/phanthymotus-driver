@@ -73,11 +73,13 @@ class WheelPreview:
                 'estop':None, 'physical_stop_verified':False,
                 'note':'仅校验速度流。里程计为消息时间，急停与物理停稳未确认。'}
 
-    def interrupt(self):
-        # A manual command always wins. Do not wait for telemetry or issue
-        # additional requests in the critical path of a physical stop.
-        if self.bound_ws is not None:
-            self.preview.dispatch('pause', {'action':'pause'})
+    def interrupt(self, *, session=None):
+        # A manual command always wins. Ignore a delayed status failure from a
+        # previous subscription, even when the socket was reused on restart.
+        with self._state_lock:
+            if self.bound_ws is None or (session is not None and session is not self.odom):
+                return
+        self.preview.dispatch('pause', {'action':'pause'})
 
     def _close_poll_locked(self):
         if self.polling is None:
@@ -109,12 +111,13 @@ class WheelPreview:
         with self._state_lock:
             self.odom.receive(ws, body)
             self._release_failed_poll()
-            bound = self.bound_ws is ws
-        if bound and body.get('title') == 'notify_robot_info':
+            session = self.odom if ws is not None and self.bound_ws is ws else None
+        if session is not None and body.get('title') == 'notify_robot_info':
             try:
+                # Recheck the maintenance marker on every status, outside the lock.
                 self._available()
             except ValueError:
-                self.interrupt()
+                self.interrupt(session=session)
 
     def disconnect(self):
         with self._state_lock:

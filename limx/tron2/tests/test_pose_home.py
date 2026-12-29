@@ -26,6 +26,13 @@ class HomePreparationTests(unittest.IsolatedAsyncioTestCase):
         self.accept_feedback(q+([.2,.3] if head else [0,0]))
         return q
 
+    def plan_for_dispatch(self, preset):
+        plan = self.adapter.pose.plan({'pose': preset})
+        # Synchronous geometry checks can outlive the fixture's initial sample.
+        # Send one unchanged sample before admission, then let each test own feedback.
+        self.accept_feedback()
+        return plan
+
     def test_away_plan_screens_original_home_then_head_then_gesture_and_preserves_file(self):
         before=self.file.read_bytes();start=self.away(head=True)
         for preset in ('salute','wave','welcome'):
@@ -88,7 +95,7 @@ class HomePreparationTests(unittest.IsolatedAsyncioTestCase):
     async def test_home_unknown_ack_or_target_miss_never_centers_head_or_streams_or_grips(self):
         for fault in ('ack','arrival'):
             self.adapter.motion.active=None;self.away(head=True)
-            plan=self.adapter.pose.plan({'pose':'wave'})
+            plan=self.plan_for_dispatch('wave')
             self.reader.send_moveh=AsyncMock();self.reader.send_pose_servoj=AsyncMock()
             if fault=='ack':self.reader.send_movej.side_effect=MoveError('unknown ACK',True)
             else:
@@ -104,7 +111,7 @@ class HomePreparationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_verified_home_precedes_head_and_gesture_under_one_parent_acp(self):
         self.away(head=True);events=[]
-        plan=self.adapter.pose.plan({'pose':'salute'})
+        plan=self.plan_for_dispatch('salute')
         async def home(q,duration):
             events.append('home');self.assertEqual(q,HOME);self.assertAlmostEqual(duration,16/1.2)
             self.accept_feedback(q+self.position[14:]);return {'status':'accepted','motion_sent':True}
@@ -133,7 +140,7 @@ class HomePreparationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.adapter.motion.active)
 
     async def test_stop_while_home_in_flight_verifies_it_then_sends_no_head_or_gesture(self):
-        self.away(head=True);plan=self.adapter.pose.plan({'pose':'salute'})
+        self.away(head=True);plan=self.plan_for_dispatch('salute')
         self.reader.send_moveh=AsyncMock();self.reader.send_pose_servoj=AsyncMock()
         async def home(q,duration):
             self.accept_feedback(q+self.position[14:]);self.adapter.pose.stop()
@@ -151,7 +158,7 @@ class HomePreparationTests(unittest.IsolatedAsyncioTestCase):
             self.adapter.motion.active=None
             if prepare:self.away()
             else:self.accept_feedback(HOME+[0,0])
-            plan=self.adapter.pose.plan({'pose':'salute'})
+            plan=self.plan_for_dispatch('salute')
             task=asyncio.create_task(self.adapter.motion.dispatch_sequence(plan,self.adapter.pose.guard))
             await asyncio.sleep(.03)
             self.reader.send_movej.assert_not_awaited()
@@ -164,7 +171,7 @@ class HomePreparationTests(unittest.IsolatedAsyncioTestCase):
     async def test_frozen_stale_or_drifting_start_never_issues_reset(self):
         self.start_verifier.stop()
         for fault in ('frozen','stale','drift'):
-            self.away();plan=self.adapter.pose.plan({'pose':'salute'})
+            self.away();plan=self.plan_for_dispatch('salute')
             async def update():
                 while True:
                     if fault=='frozen':self.accept_feedback(advance=False)
@@ -185,7 +192,7 @@ class HomePreparationTests(unittest.IsolatedAsyncioTestCase):
         async def update():
             while True:
                 self.accept_feedback();observations.append(self.stamp);await asyncio.sleep(.01)
-        updater=asyncio.create_task(update());plan=self.adapter.pose.plan({'pose':'salute'})
+        updater=asyncio.create_task(update());plan=self.plan_for_dispatch('salute')
         async def gesture(owner,job,frame,admitted):
             self.assertGreaterEqual(len(observations),3)
             admitted({'motion_sent':True});self.accept_feedback(frame['joint']+[0,0])

@@ -140,6 +140,95 @@ class DeploymentTests(unittest.TestCase):
 
 
 class RuntimeIntegrationTests(unittest.TestCase):
+    def test_preview_reader_callback_failure_invalidates_the_session(self):
+        for failure in (RuntimeError("sink failed"), OSError("callback failed")):
+            with self.subTest(failure=failure):
+                self._check_preview_reader_exit(failure)
+
+    def test_preview_reader_eof_invalidates_the_session(self):
+        self._check_preview_reader_exit("eof")
+
+    def test_preview_reader_stop_does_not_report_subscription_loss(self):
+        self._check_preview_reader_exit("stop")
+
+    def _check_preview_reader_exit(self, outcome):
+        import json
+        import threading
+        import time
+        from multiprocessing import Pipe
+        from deep_robotics.lynx_m20 import loco_servo
+
+        # Keep the actual pipe, forwarding thread and preview. Replace only
+        # the child process that would otherwise create a ROS participant.
+        reader, sender = Pipe(duplex=False)
+        self.addCleanup(reader.close)
+        self.addCleanup(sender.close)
+        ctx = Mock()
+        ctx.Pipe.return_value = (reader, Mock())
+        ctx.Event.side_effect = threading.Event
+        worker = ctx.Process.return_value
+        worker.start.side_effect = lambda: sender.send(None)
+        worker.is_alive.side_effect = lambda: not sender.closed
+        worker.join.side_effect = lambda timeout: sender.close()
+        errors, received = [], []
+        finished, first = threading.Event(), threading.Event()
+
+        class ObservedReader(threading.Thread):
+            def run(self):
+                try:
+                    super().run()
+                except Exception as exc:
+                    errors.append(exc)
+                finally:
+                    finished.set()
+
+        nodes = Mock(variant="pro", streams={"motion_info": {"robot_topic": "/MOTION_INFO"}})
+        nodes.motion_info_snapshot.return_value = (None, None, None)
+        nodes.robot.count_publishers.return_value = 0
+        card = loco_servo.build_preview(nodes)
+        self.addCleanup(card.stop)
+        receive = card._receive
+
+        def observed(session, raw):
+            received.append(raw)
+            receive(session, raw)
+            first.set()
+
+        card._receive = observed
+        with patch.object(loco_servo.multiprocessing, "get_context", return_value=ctx), \
+                patch.object(loco_servo, "threading", Mock(wraps=threading, Thread=ObservedReader)), \
+                patch.dict(os.environ, {"M20_CORE_FASTDDS_PROFILE": __file__}):
+            ready = card.dispatch("start", {"input_topic": "/navi/cmd"})
+        self.assertEqual(ready["state"], "ready")
+        now = time.time_ns() // 1_000_000
+        frame = json.dumps(dict(schema="motus.control/1", source="mcp__actucore__navi", seq=1,
+                                stamp_ms=now, obs_stamp_ms=now, ttl_ms=300, mode="twist", dof=6,
+                                values=[.2, 0, 0, 0, 0, 0]))
+        sender.send(frame)
+        self.assertTrue(first.wait(2))
+        info = card.dispatch("info", {})
+        self.assertFalse(info["feedback"]["motion_authorized"])
+        self.assertGreater(info["preview"][0], 0)
+        if outcome == "stop":
+            self.assertEqual(card.dispatch("stop", {})["state"], "idle")
+        elif outcome == "eof":
+            sender.close()
+        else:
+            card._sink.submit = Mock(side_effect=outcome)
+            sender.send(frame)
+        self.assertTrue(finished.wait(2))
+        if outcome != "stop":
+            status = card.dispatch("info", {})
+            self.assertEqual(status["state"], "error")
+            self.assertEqual(status["reason"], "subscription lost")
+            self.assertEqual(status["topic_in"], [])
+            self.assertEqual(status["preview"], [0.] * 6)
+        self.assertEqual(card.dispatch("stop", {})["state"], "idle")
+        self.assertEqual(received.count(None), 0 if outcome == "stop" else 1)
+        self.assertEqual(errors, [outcome] if isinstance(outcome, Exception) else [])
+        self.assertTrue(reader.closed)
+        worker.kill.assert_not_called()
+
     def test_preview_registration_legacy_and_explicit_disables(self):
         from common.vendor_runtime import DriverBundle
         for options, expected in [({}, True), ({"loco_servo": {}}, True),
