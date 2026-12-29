@@ -34,7 +34,7 @@
 
 Jetson 与 RM75-6F-V，按 VOP 标签选择目标，沿用 `vision_pick_and_drop` 的抓取设置。
 
-2026-12-29，PR 镜像 `release.261228.df4071c`（`df4071cd8`）。13:10:48 以 10% 速度启动空爪任务 `weigh_50173924f4f54ee2a4147c1451c6bf16`，13:10:49 在 `move_to_observation` 阶段调用 `stopmotion`。
+2026-12-29，3:10:48 以 10% 速度启动空爪任务 `weigh_50173924f4f54ee2a4147c1451c6bf16`，13:10:49 在 `move_to_observation` 阶段调用 `stopmotion`。
 
 13:10:50 任务已取消（`status=cancelled`、`valid=false`、`recovery_required=false`），卡片空闲，视觉订阅有效。缓停后间隔 0.55 秒读取两次关节角，最大差值为 0.008°。
 
