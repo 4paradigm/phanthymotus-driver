@@ -131,10 +131,17 @@ class Bundle:
         if p.get("loco", {}).get("enabled", True):
             loco = LocoPlugin(p.get("loco", {}), namespace, executor, proxy)
             self.plugins.append(loco)
-        if p.get("loco_servo", {}).get("enabled", False):
+        servo_config = p.get("loco_servo", {})
+        # Older mounts omitted this block. Discoverable must not mean armed.
+        # If the operator disabled loco, only an explicit servo opt-in
+        # registers a separate chassis control path.
+        default_servo = p.get("loco", {}).get("enabled", True) is True
+        if isinstance(servo_config, dict) and servo_config.get("enabled", default_servo) is True:
             from loco_servo import LocoServoPlugin
+            if "enabled" not in servo_config:
+                servo_config = {**servo_config, "dry_run": True, "require_standing": True}
             loco_servo = LocoServoPlugin(
-                p.get("loco_servo", {}), namespace, executor, proxy,
+                servo_config, namespace, executor, proxy,
                 loco_plugin=loco)
             self.plugins.append(loco_servo)
         if p.get("special_motion", {}).get("enabled", True):
