@@ -1,4 +1,4 @@
-"""Validation helpers, dropdown builders, and 10-card MCP schema definitions for MGI PrepALL P8."""
+"""Validation helpers, dropdown builders, and 11-card MCP schema definitions for MGI PrepALL P8."""
 
 from __future__ import annotations
 
@@ -579,7 +579,7 @@ _SYSTEM_LIFECYCLE_ACTIONS: dict[str, tuple[list[str], list[str], str]] = {
 
 
 def build_shared_config_schema() -> dict:
-    """Shared connection and mode configSchema exposed exclusively on the device card for all 10 cards."""
+    """Shared connection and mode configSchema exposed exclusively on the device card for all device cards and history sync."""
     return {
         "type": "object",
         "properties": {
@@ -589,7 +589,7 @@ def build_shared_config_schema() -> dict:
                 "scope": "shared",
                 "description": (
                     "PrepALL P8 IController ISW HTTP address (e.g. http://192.168.1.10:10090). "
-                    "Shared across all 10 PrepALL cards; leave empty if injected via PREPALL_ISW_URL."
+                    "Shared across all PrepALL device cards and history sync; leave empty if injected via PREPALL_ISW_URL."
                 ),
             },
             "mode": {

@@ -5,6 +5,7 @@ mgiteach-prepall:
   extra_hosts:
     - "${PREPALL_AGENT_CORE_HOSTNAME:-phanthy-motus}:${PREPALL_AGENT_CORE_ADDRESS:-127.0.0.1}"
   volumes:
+    - /opt/phanthy-motus/data/prepall-history:/var/lib/prepall
     - ${PREPALL_CA_DIR:-/opt/phanthy-motus/data/certs}/cert.pem:/opt/phanthy-motus/data/certs/cert.pem:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   environment:

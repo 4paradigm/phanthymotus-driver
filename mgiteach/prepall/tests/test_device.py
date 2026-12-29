@@ -1,4 +1,4 @@
-"""Unit tests for MGI PrepALL P8 10-card driver (5 sensor + 5 actuator, ISW V16 HTTP, ACP async)."""
+"""Unit tests for MGI PrepALL P8 11-card driver (5 sensor + 5 actuator + history, ISW V16 HTTP, ACP async)."""
 
 from __future__ import annotations
 
@@ -729,7 +729,8 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
     def test_manifest_matches_all_modes_and_schemas_are_valid(self):
         manifest = yaml.safe_load((DRIVER_DIR / "driver.yaml").read_text(encoding="utf-8"))
         manifest_cards = [(c["name"], c["type"]) for c in manifest["cards"]]
-        self.assertEqual(len(manifest_cards), 10)
+        self.assertEqual(len(manifest_cards), 11)
+        self.assertIn(('experiment_history', 'processor'), manifest_cards)
         self.assertEqual([n for n, t in manifest_cards if t == "sensor"], list(SENSOR_CARDS))
         self.assertEqual([n for n, t in manifest_cards if t == "actuator"], list(ACTUATOR_CARDS))
 
@@ -753,7 +754,7 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
                 unconfigured_map["device"].dispatch("initialize", {})
             self.assertIn("PREPALL_ISW_URL", str(ctx.exception))
 
-            # Configuring isw_url & mode on `device` hot-configures all 10 cards without restart.
+            # Configuring isw_url & mode on `device` hot-configures all device cards and history sync without restart.
             self.assertIn("configSchema", unconfigured_map["device"].get_tool())
             cfg_props = unconfigured_map["device"].get_tool()["configSchema"]["properties"]
             self.assertEqual(set(cfg_props), {"isw_url", "mode"})
@@ -770,7 +771,7 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 unconfigured_map["device"].dispatch("config", {"isw_url": "ftp://bad-scheme"})
 
-            # Valid config hot-applies to all 10 cards (device + sensors + other actuators).
+            # Valid config hot-applies to all device cards and history sync (device + sensors + other actuators).
             applied = unconfigured_map["device"].dispatch(
                 "config",
                 {"isw_url": "http://192.168.1.20:10090", "mode": "live"},

@@ -1,6 +1,6 @@
 # MGI PrepALL P8
 
-基于《MGI PrepALL P8 IController接口协议-V16-中文.pdf》（适用 IController V1.7.0）实现的纯 HTTP（无 ROS/DDS）MCP 硬件驱动，默认采用 fail-closed 的 `live_readonly` 模式（未配置 `PREPALL_ISW_URL` / `isw_url` 时保持服务存活注册并上报 `state: error` + `configured: false`，同时拒绝所有查询与控制调用，避免在 `restart: always` 下陷入重启循环，也不向画布误报已就绪）。
+基于《MGI PrepALL P8 IController接口协议-V16-中文.pdf》（适用 IController V1.7.0）实现的纯 HTTP（无 ROS/DDS）MCP 硬件驱动，默认采用 fail-closed 的 `live_readonly` 模式（未配置 `PREPALL_ISW_URL` / `isw_url` 时保持服务存活注册并上报 `state: error` + `configured: false`，同时拒绝所有仪器查询与控制调用，避免在 `restart: always` 下陷入重启循环，也不向画布误报已就绪）。
 
 在仓库根目录安装本地开发依赖（镜像构建阶段直接复用 `ros-base` 自带的 `python3-yaml`）：
 
@@ -8,7 +8,7 @@
 python3 -m pip install -r mgiteach/prepall/requirements.txt
 ```
 
-本地启动驱动（默认 `live_readonly`；未配置 `PREPALL_ISW_URL` 时上报 `state: error` / `configured: false` 并在画布注册全部 10 张卡片，拒绝实际调用）：
+本地启动驱动（默认 `live_readonly`；未配置 `PREPALL_ISW_URL` 时上报 `state: error` / `configured: false` 并在画布注册全部 11 张卡片，历史卡可管理本地数据，仪器请求不可用）：
 
 ```sh
 PYTHONPATH=. python3 mgiteach/prepall/main.py
@@ -16,9 +16,19 @@ PYTHONPATH=. python3 mgiteach/prepall/main.py
 
 Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/service.yml` 中经 `extra_hosts` 映射到 `127.0.0.1`），并需同步挂载 Agent Core 自签名证书 `AGENT_CORE_CA_CERT`（默认 `/opt/phanthy-motus/data/certs/cert.pem`，由 `${PREPALL_CA_DIR}` 只读挂载）。MCP 地址为 `http://localhost:15754/mcp`。
 
-## 卡片架构（5 张 Sensor 卡 + 5 张 Actuator 卡）
+## 卡片架构（5 张 Sensor 卡 + 5 张 Actuator 卡 + 1 张历史管理卡）
 
-`live_readonly` 与 `live` 两种模式均注册与 `driver.yaml` 完全一致的 **10 张卡片**；卡片命名遵循仓库惯例不带驱动前缀（Agent Core 自动挂载 `mcp__mgiteach-prepall-driver__<card>__<action>` 命名空间）：
+`live_readonly` 与 `live` 两种模式均注册与 `driver.yaml` 完全一致的 **11 张卡片**；卡片命名遵循仓库惯例不带驱动前缀（Agent Core 自动挂载 `mcp__mgiteach-prepall-driver__<card>__<action>` 命名空间）：
+
+### 实验历史 experiment_history
+
+在支持 `motus.workbench/1` 的 Agent Core 中选择 Open history。按名称、别名、备注、结果和时间范围筛选，每页 10 条。新增、修改和确认删除只影响本地 SQLite。无需连接仪器即可查看本地历史。
+
+按日期同步读取 V16 第 72–74 页的历史摘要，起止日期需在同一年。使用协议表中的 POST 查询参数，尚待真机确认。设备地址和记录 ID 用于去重。保留本地别名、备注，忽略脚本路径和异常堆栈。缺少 ID 的记录跳过并计数。删除本地副本后再次同步会重新导入，不会修改仪器原始记录。
+
+选中记录后点击「一键复现 · 核对资料」才检查摘要完整性和起止顺序。该入口只预览，不校验工程版本、不发送任何运行指令。未提供历史工程快照，无法判定实验可以复现。
+
+容器持久化目录为 `/opt/phanthy-motus/data/prepall-history`。本地开发默认使用 `~/.prepall/history.sqlite3`，可通过 `PREPALL_HISTORY_DB` 覆盖。记录由这台板上的同一驱动实例共享，切换设备不会自动清除历史。
 
 ### Sensor 卡（纯感知、无可执行动作按钮、免 ACP 屏障、直接返回分域实时快照）
 
@@ -46,12 +56,12 @@ Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/ser
 
 ## ISW 状态联调与 Web 配置（默认 `live_readonly`）
 
-镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 120`）。支持以下两种方式配置 ISW 地址与运行模式（共享生效于全部 10 张卡）：
+镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 120`）。支持以下两种方式配置 ISW 地址与运行模式（供 10 张设备卡和历史同步共用）：
 
-1. **Web 控制台共享配置（推荐，免重启）**：在 Agent Core 侧边栏点击 `device` 卡片的设置图标，直接填写 **ISW Server URL**（`isw_url`，如 `http://<ISW_IP>:10090`）并选择 **Operating Mode**（`live_readonly` 或 `live`），保存后通过 `action="config"` 热生效于全部 10 张卡片。
+1. **Web 控制台共享配置（推荐，免重启）**：在 Agent Core 侧边栏点击 `device` 卡片的设置图标，直接填写 **ISW Server URL**（`isw_url`，如 `http://<ISW_IP>:10090`）并选择 **Operating Mode**（`live_readonly` 或 `live`），保存后通过 `action="config"` 热生效于设备卡和历史同步。
 2. **宿主机环境变量兜底**：也可在宿主机 `/opt/phanthy-motus/.env`（或 Agent Core compose 环境）中配置 `PREPALL_ISW_URL=http://<ISW_IP>:10090` 与 `PREPALL_MODE=live_readonly` / `live`（协议默认端口为 `10090`）。
 
-- `live_readonly` 模式下，全部 10 张卡均按 `driver.yaml` 注册（保持画布布局与资源中心清单一致）：5 张 `sensor` 卡的聚合快照均直连 ISW 生效；此外，挂在 `worktable` / `pipette` / `modules` 执行卡上且在 `x-action-params` 中标记 `readOnly: true` 的 8 项带参数定向查询（`compatible_locations`、`tip_status`、`channel_temp`、`temp_query`、`heater_shaker_query`、`heater_shaker_running`、`pcr_methods`、`pcr_status`）同样在 `live_readonly` 模式下开放且不加写锁；所有写控制动作均 fail-closed 拒绝并返回当前模式提示，需显式切换到 `live` 后启用。
+- `live_readonly` 模式下，全部 11 张卡均按 `driver.yaml` 注册（保持画布布局与资源中心清单一致）：5 张 `sensor` 卡的聚合快照均直连 ISW 生效；此外，挂在 `worktable` / `pipette` / `modules` 执行卡上且在 `x-action-params` 中标记 `readOnly: true` 的 8 项带参数定向查询（`compatible_locations`、`tip_status`、`channel_temp`、`temp_query`、`heater_shaker_query`、`heater_shaker_running`、`pcr_methods`、`pcr_status`）同样在 `live_readonly` 模式下开放且不加写锁；所有写控制动作均 fail-closed 拒绝并返回当前模式提示，需显式切换到 `live` 后启用。
 
 ## 外挂板实机部署（`live` 模式）
 

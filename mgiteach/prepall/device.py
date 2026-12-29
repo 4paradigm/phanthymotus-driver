@@ -1,4 +1,4 @@
-"""MGI PrepALL P8 MCP driver: 5 sensor cards + 5 actuator cards over ISW V16 HTTP API with ACP."""
+"""MGI PrepALL P8 MCP driver: 5 sensor cards + 5 actuator cards + history over ISW V16 HTTP API with ACP."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from common.snapshot_archive import acp_notify
 from common.vendor_runtime import tool
+from experiment_history import HistoryCard
 from schemas import (
     CARD_SPECS,
     RESOURCE_DECK,
@@ -213,7 +214,7 @@ class ISWDevice:
         return client
 
     def reconfigure(self, *, isw_url=None, mode=None) -> dict:
-        """Hot-update shared ISW URL and/or operating mode for all 10 cards."""
+        """Hot-update shared ISW URL and/or operating mode for all device cards and history sync."""
         new_url = None if isw_url is None else str(isw_url).strip()
         new_mode = None if mode is None else str(mode).strip()
         if new_mode == "":
@@ -1009,4 +1010,4 @@ def build_plugins(config: dict) -> list[PrepALLCard]:
         control_timeout_s=control_timeout_s,
     )
     acp_timeout = int(control_timeout_s) + int(timeout_s) + 30
-    return [PrepALLCard(name, spec, backend, mode, acp_timeout=acp_timeout) for name, spec in CARD_SPECS.items()]
+    return [PrepALLCard(name, spec, backend, mode, acp_timeout=acp_timeout) for name, spec in CARD_SPECS.items()] + [HistoryCard(backend)]

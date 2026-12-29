@@ -4,7 +4,8 @@ FROM ${ROS_BASE_IMAGE}
 # no pip install needed.
 WORKDIR /work
 COPY common/ ./common/
-COPY *.py config.yaml ./
+COPY *.py config.yaml history.html ./
+ENV PREPALL_HISTORY_DB=/var/lib/prepall/history.sqlite3
 COPY deploy/ /deploy/
 ENV PYTHONUNBUFFERED=1
 ENV RCUTILS_COLORIZED_OUTPUT=0
