@@ -453,7 +453,10 @@ def declare_depth(
             "clock_id": CLOCK_ID,
             "timestamp_basis": CLOCK_ID,
         },
+        "timestamp_semantics": "source_capture_mapped",
+        "timestamp_source": "driver_receive",
         "body_mount": mount,
+        "body_mount_required": False,
     }
     if intrinsics is None:
         return [build(

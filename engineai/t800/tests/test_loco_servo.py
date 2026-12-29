@@ -876,7 +876,11 @@ class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
         self.assertEqual(depth_info.height, 480)
         self.assertAlmostEqual(depth_info.K[0], 350.0)
         self.assertAlmostEqual(depth_info.K[2], 320.0)
-        mount = depth_decls[0]["vendor"]["body_mount"]
+        vendor = depth_decls[0]["vendor"]
+        self.assertEqual(vendor["timestamp_semantics"], "source_capture_mapped")
+        self.assertEqual(vendor["timestamp_source"], "driver_receive")
+        self.assertIs(vendor["body_mount_required"], False)
+        mount = vendor["body_mount"]
         self.assertEqual(mount["schema"], "motus.camera_mount/1")
         self.assertEqual(mount["origin"], "ground_projected")
         self.assertAlmostEqual(mount["matrix"][2][3], 1.35)

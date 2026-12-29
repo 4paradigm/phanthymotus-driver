@@ -40,8 +40,9 @@ WATCHDOG_MS = 300
 MAX_OBS_AGE_MS = 500
 DEFAULT_CMD_DURATION_S = 0.5
 DEFAULT_PUBLISH_RATE_HZ = 100.0
-# Default matches config.yaml ros.source_timeout_sec (1.0 s); do not relax
-# without measuring /motion/motion_state cadence and drop behavior on robot.
+# Default matches config.yaml ros.source_timeout_sec (1.0 s). On real T800,
+# /motion/motion_state publishes at ~5 Hz (10 s measured max age 0.203 s),
+# so 1.0 s provides a ~5x cadence margin consistent with StatePlugin.stale.
 MOTION_STATE_MAX_AGE_S = 1.0
 
 # Measured on physical standing T800 (2026-12-29) with 5 cm clearance margin:
@@ -60,7 +61,11 @@ DEFAULT_MAX_VY = 0.30
 DEFAULT_MAX_WZ = 1.00
 
 # SI acceleration limits (m/s^2 and rad/s^2); divided by expected_hz in
-# build_descriptor() to obtain per-step deltas (floored at standstill deadband).
+# build_descriptor() to obtain per-step deltas, then floored at each axis's
+# standstill deadband (min_vx=0.40, min_wz=0.50). Because T800's deadband
+# exceeds 1.5/10 = 0.15 m/s and 2.5/10 = 0.25 rad/s, the deadband floor
+# intentionally supersedes the acceleration cap on standstill launch so
+# ControlSink does not clamp Navi's first step back below the gait deadband.
 VX_ACCEL_MPS2 = 1.5
 VY_ACCEL_MPS2 = 1.0
 WZ_ACCEL_RADPS2 = 2.5
