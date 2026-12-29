@@ -10,6 +10,8 @@ Run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_snapshot_arch
 
 import json
 import os
+import ssl
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -348,6 +350,84 @@ def test_delete_matches_the_suffix_case_insensitively(tmp_path):
 
 
 # -- acp_notify -----------------------------------------------------------------
+
+@pytest.fixture
+def strict_core(tmp_path, monkeypatch):
+    cert, key = tmp_path / "core.pem", tmp_path / "core.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=core.test", "-addext", "subjectAltName=DNS:core.test",
+                    "-out", str(cert), "-keyout", str(key)], check=True, capture_output=True, timeout=15)
+    seen, replies = [], []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            status, body = replies.pop(0) if replies else (200, b"{}")
+            self.send_response(status)
+            if status == 307:
+                self.send_header("Location", "/unexpected")
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        monkeypatch.setenv("AGENT_CORE_URL", f"https://127.0.0.1:{server.server_port}/core")
+        monkeypatch.setenv("AGENT_CORE_CA_CERT", str(cert))
+        monkeypatch.setattr(sa.time, "sleep", lambda seconds: None)
+        thread = threading.Thread(target=server.serve_forever, args=(.01,), daemon=True)
+        thread.start()
+        try:
+            yield seen, replies
+        finally:
+            server.shutdown()
+            thread.join(3)
+
+
+def test_strict_acp_binds_endpoint_before_motion_and_reuses_retry_and_ack(strict_core, monkeypatch):
+    seen, replies = strict_core
+    endpoint = sa.StrictAcpEndpoint(loopback_hostname="core.test")
+    monkeypatch.setenv("AGENT_CORE_URL", "http://localhost:1")
+    replies.extend([(503, b""), (200, b'{"ok":true,"action_id":"other"}'),
+                    (200, b'{"ok":true,"action_id":"move"}')])
+    assert sa.acp_notify("move", "completed", {"x": 1}, "example", strict_endpoint=endpoint,
+                         retries=2, verify_ack=True)
+    assert [path for path, _ in seen] == ["/core/api/acp/complete"] * 3
+    assert all(body == seen[0][1] for _, body in seen)
+    assert seen[0][1]["result"] == {"x": 1}
+
+
+def test_strict_acp_rejects_redirect_and_wrong_loopback_name(strict_core):
+    seen, replies = strict_core
+
+    def notify(name):
+        return sa.acp_notify("move", "error", {}, "example",
+                             strict_endpoint=sa.StrictAcpEndpoint(loopback_hostname=name))
+
+    assert not notify("wrong.test")
+    assert not seen
+    replies.append((307, b""))
+    assert not notify("core.test")
+    assert [path for path, _ in seen] == ["/core/api/acp/complete"]
+
+
+def test_strict_acp_loopback_override_does_not_replace_remote_identity(strict_core, monkeypatch):
+    monkeypatch.setenv("AGENT_CORE_URL", "https://localhost.example:15678")
+    endpoint = sa.StrictAcpEndpoint(loopback_hostname="core.test")
+    assert endpoint.server_hostname == "localhost.example"
+    assert endpoint.context.check_hostname and endpoint.context.verify_mode == ssl.CERT_REQUIRED
+
+
+def test_strict_acp_requires_https_and_ca_even_on_loopback(monkeypatch):
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    monkeypatch.setenv("AGENT_CORE_URL", "http://localhost:123")
+    with pytest.raises(ValueError, match="HTTPS"):
+        sa.StrictAcpEndpoint(loopback_hostname="core.test")
+    monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:123")
+    with pytest.raises(ValueError, match="AGENT_CORE_CA_CERT"):
+        sa.StrictAcpEndpoint(loopback_hostname="core.test")
+
 
 @pytest.fixture
 def core(monkeypatch):

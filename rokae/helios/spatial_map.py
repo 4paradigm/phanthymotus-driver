@@ -1,7 +1,6 @@
 """Helios map preview and chassis controls. The SDK worker runs only while the card is active."""
 
 from array import array
-import asyncio
 import base64
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import nullcontext
@@ -18,8 +17,9 @@ import time
 from urllib.parse import quote, unquote, urlsplit
 import uuid
 
+from common.snapshot_archive import StrictAcpEndpoint, acp_notify
 from common.vendor_runtime import tool
-from .controlled_spatial import ControlledSpatial, NavigationCompletion, definition
+from .controlled_spatial import ControlledSpatial, definition
 from .odometry import chassis_feedback
 from .relative_move import BaseMotion
 from .spatial_map_worker import Navigation, RPC_TIMEOUT_S
@@ -255,8 +255,12 @@ class HeliosSpatialMap(BaseMotion):
             except (OSError, ValueError, RuntimeError) as exc:
                 print(f"[helios] failed to cancel unacknowledged navigation {action_id}: {exc}", file=sys.stderr)
             return
-        action_id.terminal.add_done_callback(
-            lambda done: self._callbacks.submit(asyncio.run, self._completion.send(done.result())))
+        action_id.terminal.add_done_callback(self._notify_navigation)
+
+    def _notify_navigation(self, done):
+        result = done.result()
+        self._callbacks.submit(acp_notify, result["action_id"], result["state"], result, "controlled_spatial",
+                               retries=2, allow_nan=False, strict_endpoint=self._completion)
 
     def _end_process(self):
         proc, self._process = self._process, None
@@ -305,7 +309,10 @@ class HeliosSpatialMap(BaseMotion):
             now = time.monotonic()
             if self._process and self._process.poll() is not None:
                 self._restart_worker(now)
-            elif (self._process and not self._navigation_uncertain and now - self._last_map_read > 10 and not self._pending
+            # Map RPC failures do not imply loss of the navigation service.
+            # Keep the only cancellable handle until the worker reports a terminal result.
+            elif (self._process and not self._navigation and not self._navigation_uncertain
+                  and now - self._last_map_read > 10 and not self._pending
                   and self._operations.acquire(blocking=False)):
                 try:
                     self._restart_worker(now)
@@ -386,7 +393,7 @@ class HeliosSpatialMap(BaseMotion):
                     if blocker:
                         raise ValueError(blocker["error"])
                 if action == "navigate" and self._completion is None:
-                    self._completion = NavigationCompletion()
+                    self._completion = StrictAcpEndpoint(loopback_hostname="phanthy-motus")
                 self._pending[ident] = (action, future)
                 try:
                     proc.stdin.write(json.dumps({"id": ident, "action": action, **args}) + "\n")
@@ -671,6 +678,7 @@ class HeliosSpatialMap(BaseMotion):
         with self._operations:
             self._enable(self.PREFIX)
             name = self.command("pose")["map_name"]
+        # Download outside _operations so the canvas can stop the map card during I/O.
         if not name:
             raise ValueError("请先加载原厂地图")
         points = load_native_cloud(self.cloud.origin, name, self.native_path(name))

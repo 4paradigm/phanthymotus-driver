@@ -1,16 +1,8 @@
 """Map-scoped named poses and Helios canvas actions."""
 
-import asyncio
 import math
-import os
 from pathlib import Path
 import sqlite3
-import ssl
-import sys
-import time
-from urllib.parse import urlsplit
-
-import aiohttp
 
 from common.vendor_runtime import action_schema, tool
 from .feedback import positive_number
@@ -43,8 +35,8 @@ def definition():
         "y": {"type": "number", "description": "Target Y coordinate (meters)"},
         "yaw": {"type": "number", "description": "Target yaw (radians)"},
         "speed": {"type": "number", "description": "Absolute speed is unsupported. Omit this field."},
-        "speed_factor": {"type": "number", "minimum": 0, "maximum": Navigation.MAX_SPEED_FACTOR,
-                         "default": Navigation.DEFAULT_SPEED_FACTOR,
+        "speed_factor": {"type": "number", "minimum": Navigation.MIN_SPEED_FACTOR,
+                         "maximum": Navigation.MAX_SPEED_FACTOR, "default": Navigation.DEFAULT_SPEED_FACTOR,
                          "description": "VMR navigation speed multiplier. Reapplied on resume."},
         "mode": {"type": "integer", "description": "Omit or use 0 for automatic detour; stop-on-obstacle is unsupported"},
         "confirm_inactive": {"type": "boolean", "description": "Confirm only after the vendor console shows the previous task ended and the chassis safely stopped"},
@@ -65,44 +57,6 @@ def definition():
     return tool("controlled_spatial", "actuator",
                 "Controlled mapping & navigation — user manually drives the robot during mapping. "
                 "Supports: start/stop mapping, tag places, list/delete maps, load map, navigate between tags.", schema)
-
-
-class NavigationCompletion:
-    """Authenticated Core callback for navigation accepted by the VMR worker."""
-
-    def __init__(self):
-        endpoint = os.getenv("AGENT_CORE_URL", "https://127.0.0.1:15678").rstrip("/")
-        core = urlsplit(endpoint)
-        # Validate the port and URL suffix before accepting any motion. A query or
-        # fragment would consume the appended completion path.
-        if core.scheme != "https" or not core.hostname or core.port == 0 or "?" in endpoint or "#" in endpoint:
-            raise ValueError("Helios navigation completion requires an HTTPS AGENT_CORE_URL without query or fragment")
-        self.url = endpoint + "/api/acp/complete"
-        # Shared acp_notify skips hostname checks on loopback. Here even local callbacks
-        # must verify the Core certificate name and may never follow redirects.
-        self.server_hostname = ("phanthy-motus" if core.hostname in ("localhost", "127.0.0.1", "::1")
-                                else core.hostname)
-        cert = os.getenv("AGENT_CORE_CA_CERT")
-        if not cert:
-            raise ValueError("AGENT_CORE_CA_CERT is required for Helios navigation completion")
-        self.context = ssl.create_default_context(cafile=cert)
-
-    async def send(self, result):
-        payload = {"action_id": result["action_id"], "status": result["state"],
-                   "result": result, "tool": "controlled_spatial", "ts": time.time()}
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as client:
-            for attempt in range(3):
-                try:
-                    async with client.post(self.url, json=payload, ssl=self.context,
-                                           server_hostname=self.server_hostname, allow_redirects=False) as response:
-                        if 200 <= response.status < 300:
-                            return
-                        error = f"HTTP {response.status}"
-                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                    error = str(exc)
-                if attempt < 2:
-                    await asyncio.sleep(0.5)
-        print(f"[helios] ACP completion {result['action_id']} failed: {error}", file=sys.stderr)
 
 
 def _pose_coordinates(values):
@@ -198,8 +152,9 @@ class ControlledSpatial:
         if "speed" in args or args.get("mode", 0) != 0:
             raise ValueError("VMR requires automatic detour (mode=0). Omit speed and use speed_factor for scaling.")
         factor = args.get("speed_factor", Navigation.DEFAULT_SPEED_FACTOR)
-        if type(factor) not in (int, float) or not 0 <= factor <= Navigation.MAX_SPEED_FACTOR:
-            raise ValueError(f"speed_factor must be a number between 0 and {Navigation.MAX_SPEED_FACTOR}")
+        if type(factor) not in (int, float) or not Navigation.MIN_SPEED_FACTOR <= factor <= Navigation.MAX_SPEED_FACTOR:
+            raise ValueError(f"speed_factor must be a number between {Navigation.MIN_SPEED_FACTOR} and "
+                             f"{Navigation.MAX_SPEED_FACTOR}")
         tag = args.get("tag_name")
         if action == "navigate_to_tag":
             if not tag:

@@ -278,9 +278,43 @@ def _is_loopback_host(hostname):
         return False
 
 
+class StrictAcpEndpoint:
+    """Validate and pin a Core destination before accepting an asynchronous action.
+
+    Require HTTPS, a CA file and hostname verification even on loopback. A local
+    connection may use the deployment's certificate name. Remote hosts always
+    use the URL hostname. Only this opt-in transport needs aiohttp.
+    """
+
+    def __init__(self, *, loopback_hostname=None):
+        import aiohttp
+
+        self.url = os.getenv("AGENT_CORE_URL", "https://127.0.0.1:15678").rstrip("/")
+        core = urlsplit(self.url)
+        if core.scheme != "https" or not core.hostname or core.port == 0 or "?" in self.url or "#" in self.url:
+            raise ValueError("ACP requires an HTTPS AGENT_CORE_URL without query or fragment")
+        cert = os.getenv("AGENT_CORE_CA_CERT")
+        if not cert:
+            raise ValueError("AGENT_CORE_CA_CERT is required for strict ACP callbacks")
+        self.context = ssl.create_default_context(cafile=cert)
+        self.server_hostname = (loopback_hostname if loopback_hostname and _is_loopback_host(core.hostname)
+                                else core.hostname)
+        self._client = aiohttp
+
+    async def _post(self, payload, read_ack):
+        async with self._client.ClientSession(timeout=self._client.ClientTimeout(total=3)) as client:
+            async with client.post(self.url + "/api/acp/complete", data=payload,
+                                   headers={"Content-Type": "application/json"}, ssl=self.context,
+                                   server_hostname=self.server_hostname, allow_redirects=False) as response:
+                if not 200 <= response.status < 300:
+                    raise RuntimeError(f"HTTP {response.status}")
+                if read_ack:
+                    return await response.read()
+
+
 def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
                hostname_whitelist=("localhost", "127.0.0.1"),
-               require_ca_cert=False, allow_nan=True, verify_hostname=False):
+               require_ca_cert=False, allow_nan=True, verify_hostname=False, strict_endpoint=None):
     """POST one terminal event to Agent Core's ``/api/acp/complete``.
 
     Never raises: a lost callback is logged and reported as False. TLS checks are
@@ -295,9 +329,12 @@ def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
     endpoints require ``https://`` and ``AGENT_CORE_CA_CERT`` and verify the
     certificate hostname; literal loopback hosts skip the hostname check, verify
     the certificate when a CA is configured, and keep the legacy unverified path
-    when none is configured.
+    when none is configured. A prevalidated StrictAcpEndpoint supersedes these
+    transport flags, forbids redirects and bounds each attempt to 3 seconds.
+    Call that mode on a worker thread without a running asyncio event loop.
     """
-    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+    url = (strict_endpoint.url if strict_endpoint is not None else
+           os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/"))
     try:
         if allow_nan:
             payload = json.dumps({"action_id": action_id, "status": status, "result": result,
@@ -309,7 +346,9 @@ def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
         print(f"[{tool}] ACP callback failed for action {action_id}: invalid JSON payload", flush=True)
         return False
     parts = urlsplit(url)
-    if verify_hostname:
+    if strict_endpoint is not None:
+        import asyncio
+    elif verify_hostname:
         loopback = _is_loopback_host(parts.hostname)
         if parts.scheme == "http" and loopback:
             context = ssl.create_default_context()
@@ -375,16 +414,20 @@ def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
     for attempt in range(retries + 1):
         if attempt:
             time.sleep(0.5 * 2 ** (attempt - 1))
-        request = urllib.request.Request(url + "/api/acp/complete", data=payload,
-                                         headers={"Content-Type": "application/json"},
-                                         method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=3, context=context) as response:
-                if verify_ack:
-                    ack = json.loads(response.read())
-                    if (not isinstance(ack, dict) or ack.get("ok") is not True
-                            or ack.get("action_id") != action_id):
-                        raise RuntimeError("Agent Core did not acknowledge this action_id")
+            if strict_endpoint is not None:
+                body = asyncio.run(strict_endpoint._post(payload, verify_ack))
+            else:
+                request = urllib.request.Request(url + "/api/acp/complete", data=payload,
+                                                 headers={"Content-Type": "application/json"},
+                                                 method="POST")
+                with urllib.request.urlopen(request, timeout=3, context=context) as response:
+                    body = response.read() if verify_ack else None
+            if verify_ack:
+                ack = json.loads(body)
+                if (not isinstance(ack, dict) or ack.get("ok") is not True
+                        or ack.get("action_id") != action_id):
+                    raise RuntimeError("Agent Core did not acknowledge this action_id")
             return True
         except Exception as exc:
             failure = exc

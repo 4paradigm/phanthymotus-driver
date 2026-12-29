@@ -70,6 +70,7 @@ RPC_TIMEOUT_S = 2
 class Navigation:
     # Provisional limits pending on-robot stopping and stall measurements (VALIDATION.md).
     DEFAULT_SPEED_FACTOR = 0.1
+    MIN_SPEED_FACTOR = 0.05
     MAX_SPEED_FACTOR = 0.2
     DEFAULT_STALL_S = 15
     MAX_STALL_S = 30

@@ -24,7 +24,6 @@ import pytest
 
 from common.vendor_runtime import DriverBundle, make_handler
 from rokae.helios import spatial_map_worker as worker
-from rokae.helios.controlled_spatial import NavigationCompletion
 from rokae.helios.chassis_move import HeliosChassisMove
 from rokae.helios.relative_move import HeliosRelativeMove
 from rokae.helios.spatial_map import HeliosSpatialMap, NavigationId
@@ -84,7 +83,7 @@ def test_helios_spatial_card_contracts():
         "pause_nav", "resume_nav", "stop_nav",
     }
     factor = schema["properties"]["speed_factor"]
-    assert (factor["type"], factor["minimum"], factor["maximum"], factor["default"]) == ("number", 0, .2, .1)
+    assert (factor["type"], factor["minimum"], factor["maximum"], factor["default"]) == ("number", .05, .2, .1)
     stall = schema["properties"]["stall_timeout"]
     assert (stall["exclusiveMinimum"], stall["maximum"], stall["default"]) == (0, 30, 15)
     assert schema["x-resource"] == "base"
@@ -144,11 +143,18 @@ def acp_posts(monkeypatch, core_certs, request):
 
 @pytest.mark.parametrize("acp_posts, trusted", [("phanthy-motus", "other-core"), ("other-core", "other-core")],
                          indirect=["acp_posts"], ids=["untrusted-certificate", "wrong-hostname"])
-def test_acp_rejects_unverified_peer(acp_posts, trusted, core_certs, monkeypatch, capsys):
+def test_acp_rejects_unverified_peer(vmr_sensor, acp_posts, trusted, core_certs, monkeypatch, capsys):
     monkeypatch.setenv("AGENT_CORE_CA_CERT", str(core_certs[trusted][0]))
-    asyncio.run(NavigationCompletion().send({"action_id": "tls-check", "state": "completed"}))
+    bundle = DriverBundle([vmr_sensor])
+    bundle.dispatch("controlled_spatial", {"action": "start"})
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    reply = bundle.dispatch("controlled_spatial", {"action": "navigate_to_pose", "x": 1, "y": 0, "yaw": 0})
+    goal = reply["action_id"]
+    assert goal.terminal.result(timeout=3)["state"] == "completed"
+    bundle.action_response_sent(goal)
+    vmr_sensor._callbacks.submit(lambda: None).result(timeout=8)
     assert acp_posts.empty()
-    assert "CERTIFICATE_VERIFY_FAILED" in capsys.readouterr().err
+    assert "CERTIFICATE_VERIFY_FAILED" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("setting", ["unset", "missing-file", "invalid-pem", "http", "bad-port", "query", "fragment"])
@@ -458,7 +464,8 @@ def get_sub_server_details():
     assert (tag["name"], tag["distance"], tag["bearing"]) == ("desk", 0, "front")
 
 
-def test_recovers_map_rpc_after_vmr_restart_during_navigation(vmr_sensor, mcp_http, acp_posts):
+@pytest.mark.parametrize("end", ["stop", "pause-then-stop", "stall"])
+def test_recovers_map_rpc_after_vmr_restart_during_navigation(vmr_sensor, mcp_http, acp_posts, end, base_cards):
     sensor = vmr_sensor
     marker = sensor._sdk / "service-restarted"
     manager = sensor._sdk / "map_manager.py"
@@ -476,21 +483,35 @@ def get_current_map_name():
     control("start")
     wait_for(lambda: sensor.payload()["state"] == "online")
     control("tag_place", name="desk")
-    accepted = control("navigate_to_pose", x=2, y=0, yaw=0)
+    accepted = control("navigate_to_pose", x=2, y=0, yaw=0, stall_timeout=4 if end == "stall" else 30)
+    if end == "pause-then-stop":
+        assert control("pause_nav") == {"status": "paused"}
     first = sensor._process
     marker.touch()
     wait_for(lambda: sensor.payload()["state"] == "unavailable")
     assert sensor._process is first
     assert "RPC call timeout" in control("list_tags")["error"]
+    with sensor._lock:
+        sensor._last_map_read -= 15
+    sensor._tick()
+    assert sensor._process is first and first.poll() is None
+    for card, move in base_cards:
+        assert "another card" in card.dispatch("move", move)["error"]
+    if end != "stall":
+        assert control("stop_nav") == {"status": "stopped"}
+    _, completion = acp_posts.get(timeout=7)
+    assert completion["action_id"] == accepted["action_id"]
+    if end == "stall":
+        assert completion["status"] == "error" and completion["result"]["error"] == "stall_timeout"
+    else:
+        assert completion["status"] == "cancelled"
+    assert not sensor._navigation_uncertain and sensor._navigation is None
 
     def recovered():
         sensor._tick()
         return sensor._process is not first and sensor.payload()["state"] == "online"
 
     wait_for(recovered, timeout=20)
-    _, completion = acp_posts.get(timeout=4)
-    assert (completion["action_id"], completion["status"]) == (accepted["action_id"], "error")
-    assert "outcome was known" in completion["result"]["error"]
     assert acp_posts.empty()
     tags = control("list_tags")
     assert tags["map"] == "lab" and tags["tags"][0]["distance"] == 0
@@ -1210,6 +1231,9 @@ def test_interrupt_cancels_navigation_during_cloud_io(vmr_sensor, mcp_http, acp_
             assert pool.submit(control, **binding).result(timeout=3) == {"status": "stopped"}
             _, completion = acp_posts.get(timeout=2)
             assert (completion["action_id"], completion["status"]) == (accepted["action_id"], "cancelled")
+            if operation == "inspect":
+                stopped = pool.submit(control, "stop", tool_name=sensor.PREFIX).result(timeout=2)
+                assert stopped["state"] == "idle"
             assert not preview.done()
         finally:
             release.set()
@@ -1705,7 +1729,7 @@ def async_NavigateTo(params):
     control("start")
     wait_for(lambda: vmr_sensor.payload()["state"] == "online")
     control("tag_place", name="station")
-    for invalid in (-0.1, 0.201, 1.0, 1.1, True, "0.2", None):
+    for invalid in (-0.1, 0, .049, 0.201, 1.0, 1.1, True, "0.2", None):
         assert "speed_factor" in control("navigate_to_tag", tag_name="station", speed_factor=invalid)["error"]
     assert not log.exists()
     assert "speed_factor" in control("navigate_to_pose", x=1, y=0, yaw=0, speed_factor=0.15)["error"]
@@ -1721,12 +1745,12 @@ def async_NavigateTo(params):
     second = control("navigate_to_pose", x=1, y=0, yaw=0)
     assert second["speed_factor"] == 0.1
     assert acp_posts.get(timeout=4)[1]["status"] == "completed"
-    for factor in (0.0, 0.2):
+    for factor in (0.05, 0.2):
         goal = control("navigate_to_pose", x=1, y=0, yaw=0, speed_factor=factor)
         assert goal["speed_factor"] == factor
         assert acp_posts.get(timeout=4)[1]["action_id"] == goal["action_id"]
     assert log.read_text().splitlines() == [
-        "0.15", "0.2", "navigate", "0.2", "navigate", "0.1", "navigate", "0.0", "navigate", "0.2", "navigate",
+        "0.15", "0.2", "navigate", "0.2", "navigate", "0.1", "navigate", "0.05", "navigate", "0.2", "navigate",
     ]
 
 

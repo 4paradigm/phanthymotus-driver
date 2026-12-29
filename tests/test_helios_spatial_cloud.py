@@ -35,6 +35,18 @@ def test_oversized_map_reads_are_bounded(monkeypatch, source):
         read_map(data, "lab")
 
 
+def test_failed_map_preview_logs_one_bounded_line(capsys):
+    cloud = spatial_cloud.SavedCloud("http://localhost")
+    name = cloud.name = "lab\n\x1bmap" + "x" * 1000
+    cloud.pending = Mock()
+    cloud.pending.result.side_effect = ValueError("bad\r\narchive\x00" + "y" * 1000)
+    assert cloud.read(name, None, None) == b""
+    message = capsys.readouterr().out
+    assert len(message.splitlines()) == 1 and len(message) < 512
+    assert "\x1b" not in message and "\x00" not in message
+    assert "lab" in message and "archive" in message
+
+
 def test_saved_native_xyz_matches_core_wire_format():
     data = io.BytesIO()
     with ZipFile(data, "w") as z:

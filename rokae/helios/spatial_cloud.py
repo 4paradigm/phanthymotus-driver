@@ -171,7 +171,7 @@ class SavedCloud:
                 return self.pending.result()
             except Exception as exc:
                 if not self.retry_at:
-                    print(f"[helios] preview {name}: {exc}", flush=True)
+                    print(f"[helios] preview {name[:128]!r}: {str(exc)[:256]!r}", flush=True)
                 self.pending, self.retry_at = None, time.monotonic() + 5
         if not self.pending and time.monotonic() >= self.retry_at:
             self.pending = self.pool.submit(load_cloud, self.origin, name, recorded_path, native_path)
