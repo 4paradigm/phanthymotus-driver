@@ -113,6 +113,10 @@ def _post_acp_callback(action_id, status, result, tool_name):
 def _notify_acp_async(action_id, status, result, tool_name):
     """Deliver completion without blocking the motion/navigation worker."""
     def worker():
+        if tool_name == relative_move.NAME and isinstance(result, dict):
+            fields = ('action', 'reason', 'angle_deg', 'actual_angle_deg', 'error_deg', 'motion_guard')
+            summary = {key: result[key] for key in fields if key in result}
+            print(f'[relative] {action_id} {status} {json.dumps(summary, default=str)}', flush=True)
         try:
             _post_acp_callback(action_id, status, result, tool_name)
         except Exception as exc:

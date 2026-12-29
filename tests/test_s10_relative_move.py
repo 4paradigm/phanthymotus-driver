@@ -86,6 +86,22 @@ def test_discontinuities(rm, kwargs, code):
         ctrl.step(sample(rm, .2, **kwargs), .2)
 
 
+@pytest.mark.parametrize('velocity,linear,angular', [
+    ((.08, -.08, .2), True, False), ((0., 0., -.71), False, True), ((.11, 0., .8), True, True),
+])
+def test_rotation_guard_reports_rejected_velocity_not_unverified_yaw(rm, velocity, linear, angular):
+    controller = rm.RelativeController((0., 0., math.radians(-15)), sample(rm, 1.), 1., rotation_test_only=True)
+    controller.step(sample(rm, 1.1, yaw=-.03), 1.1)
+    with pytest.raises(ValueError, match='UNEXPECTED_MOTION'):
+        controller.step(sample(rm, 1.2, yaw=-.08, velocity=velocity, age=.02), 1.2)
+    result = controller.result()
+    assert result['actual_angle_deg'] == pytest.approx(math.degrees(-.03))
+    guard = result['motion_guard']
+    assert guard['speed_exceeded'] is linear and guard['yaw_rate_exceeded'] is angular
+    assert guard['velocity_age_ms'] == 20 and guard['wz_rad_s'] == velocity[2]
+    assert guard['max_speed_m_s'] == .10 and guard['max_abs_wz_rad_s'] == .7
+
+
 def test_no_progress_and_timeout(rm):
     ctrl = rm.RelativeController((1., 0., 0.), sample(rm, 0), 0)
     with pytest.raises(ValueError, match='NO_PROGRESS'):

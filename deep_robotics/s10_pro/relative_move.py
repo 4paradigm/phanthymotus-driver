@@ -336,6 +336,7 @@ class RelativeController:
         self.max_yaw_rate = TEST_YAW_RATE if rotation_test_only else .4
         self.start = self.previous = sample
         self.dx = self.dy = self.turn = 0.
+        self.motion_guard = None
         self.remaining = self.best = abs(self.angle) or math.hypot(self.x, self.y)
         self.last_progress = self.last_tick = now
         self.settling = None
@@ -351,7 +352,15 @@ class RelativeController:
         if not all(math.isfinite(v) for v in (sample.yaw, *sample.position, *sample.velocity)):
             raise ValueError('INVALID_FEEDBACK')
         vx, vy, wz = sample.velocity
-        if math.hypot(vx, vy) > (.10 if self.angle else .40) or abs(wz) > (.7 if self.angle else .3):
+        speed = math.hypot(vx, vy)
+        max_speed, max_yaw = (.10, .7) if self.angle else (.40, .3)
+        if speed > max_speed or abs(wz) > max_yaw:
+            self.motion_guard = {
+                'vx_m_s': vx, 'vy_m_s': vy, 'speed_m_s': speed, 'max_speed_m_s': max_speed,
+                'wz_rad_s': wz, 'max_abs_wz_rad_s': max_yaw,
+                'speed_exceeded': speed > max_speed, 'yaw_rate_exceeded': abs(wz) > max_yaw,
+                'velocity_age_ms': round((now-sample.clocks[0][1])*1000, 1),
+            }
             raise ValueError('UNEXPECTED_MOTION')
         for (ts, at), (prev, last) in zip(sample.clocks, self.previous.clocks):
             if not (ts > 0 and 0 <= now-at <= MAX_AGE and 0 <= ts-prev <= .4
@@ -364,10 +373,11 @@ class RelativeController:
                 raise ValueError('SOURCE_TIME_DRIFT')
 
     def result(self):
+        diagnostics = {'motion_guard': self.motion_guard.copy()} if self.motion_guard else {}
         if self.angle:
-            return {'action': 'rotate', 'feedback': 'imu', 'angle_deg': math.degrees(self.angle),
+            return {**diagnostics, 'action': 'rotate', 'feedback': 'imu', 'angle_deg': math.degrees(self.angle),
                     'actual_angle_deg': math.degrees(self.turn), 'error_deg': math.degrees(self.angle-self.turn)}
-        return {'action': 'move', 'feedback': self.start.segment[0], 'x_m': self.x, 'y_m': self.y,
+        return {**diagnostics, 'action': 'move', 'feedback': self.start.segment[0], 'x_m': self.x, 'y_m': self.y,
                 'actual_x_m': self.dx, 'actual_y_m': self.dy, 'error_m': self.remaining}
 
     def step(self, sample, now):
