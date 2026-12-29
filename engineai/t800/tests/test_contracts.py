@@ -115,13 +115,13 @@ class McpHttpContractTests(unittest.TestCase):
     def test_tools_call_reports_write_outcome_only_for_marked_admissions(self):
         class Receipt(str):
             response_mark = "test_admitted"
-            write_failed = False
 
         replies = Queue()
         result = {"state": "running", "action_id": Receipt("move-1")}
         bundle = types.SimpleNamespace(
             dispatch=lambda name, args: result,
-            action_response_sent=lambda value: replies.put((str(value), value.write_failed)),
+            action_response_sent=lambda value: replies.put((str(value), True)),
+            action_response_failed=lambda value: replies.put((str(value), False)),
         )
         handler = self.server.RequestHandlerClass
         send_json = handler._send_json
@@ -134,13 +134,13 @@ class McpHttpContractTests(unittest.TestCase):
         with patch.object(self.module, "_bundle", bundle):
             response = self.rpc("tools/call", {"name": "move"})
             self.assertEqual(json.loads(response["result"]["content"][0]["text"]), result)
-            self.assertEqual(replies.get(timeout=1), ("move-1", False))
+            self.assertEqual(replies.get(timeout=1), ("move-1", True))
             result["action_id"] = "move-1"
             self.rpc("tools/call", {"name": "status"})
             result["action_id"] = Receipt("move-2")
             with patch.object(handler, "_send_json", fail_result_write):
                 self.rpc("tools/call", {"name": "move"})
-            self.assertEqual(replies.get(timeout=1), ("move-2", True))
+            self.assertEqual(replies.get(timeout=1), ("move-2", False))
         self.assertTrue(replies.empty())
 
     def test_gait_stable_key_survives_actual_mcp_tools_call_envelope(self):

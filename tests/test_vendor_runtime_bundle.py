@@ -251,7 +251,7 @@ class ActionResponseHookTests(unittest.TestCase):
 class ResponseGateMarkerTests(unittest.TestCase):
     """Only an admission response may release an async completion gate."""
 
-    def _post(self, result):
+    def _post(self, result, *, bundle=None, fail=False):
         from common.vendor_runtime import make_handler
 
         class Bundle:
@@ -263,7 +263,8 @@ class ResponseGateMarkerTests(unittest.TestCase):
             def action_response_sent(self, action_id):
                 self.released.append(action_id)
 
-        bundle = Bundle()
+        if bundle is None:
+            bundle = Bundle()
         handler_type = make_handler(lambda: bundle, "test", "test-driver")
         handler = handler_type.__new__(handler_type)
         handler.path = "/mcp"
@@ -275,6 +276,18 @@ class ResponseGateMarkerTests(unittest.TestCase):
         handler.send_response = lambda *args, **kwargs: None
         handler.send_header = lambda *args, **kwargs: None
         handler.end_headers = lambda: None
+        if fail:
+            send = handler.send_json
+
+            def fail_result(status, payload):
+                if "result" in payload:
+                    raise BrokenPipeError("simulated write failure")
+                send(status, payload)
+
+            handler.send_json = fail_result
+            with patch("traceback.print_exc"):
+                handler.do_POST()
+            return bundle, None, None
         handler.do_POST()
         raw = handler.wfile.getvalue().decode()
         outer = json.loads(raw)
@@ -290,6 +303,24 @@ class ResponseGateMarkerTests(unittest.TestCase):
         self.assertNotIn("response_mark", raw)
         self.assertEqual(json.loads(raw)["result"]["content"][0]["text"],
                          '{"ok": true, "action_id": "aid"}')
+
+    def test_failed_write_notifies_opted_in_plugins_and_preserves_legacy_hooks(self):
+        from common.snapshot_archive import AdmittedAction
+
+        result = {"action_id": AdmittedAction("aid")}
+        calls = []
+        aware = SimpleNamespace(response_sent=lambda key: calls.append(("sent", key)),
+                                response_failed=lambda key: calls.append(("failed", key)))
+        legacy = SimpleNamespace(response_sent=lambda key: calls.append(("legacy", key)))
+        bundle = DriverBundle([aware, legacy])
+        bundle.dispatch = lambda name, args: result
+        self._post(result, bundle=bundle, fail=True)
+        self.assertEqual(calls, [("failed", "aid"), ("legacy", "aid")])
+        calls.clear()
+        self._post(result, bundle=bundle)
+        self.assertEqual(calls, [("sent", "aid"), ("legacy", "aid")])
+        old_bundle, _, _ = self._post(result, fail=True)
+        self.assertEqual(old_bundle.released, ["aid"])
 
     def test_a_marked_value_nested_in_the_result_is_found(self):
         from common.snapshot_archive import AdmittedAction

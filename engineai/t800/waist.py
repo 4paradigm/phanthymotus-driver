@@ -9,8 +9,7 @@ from uuid import uuid4
 from control import T800_JOINT_INDEX, action_schema, waist_feedback
 from device import _t800_acp_notify, _t800_acp_status, _with_lifecycle
 
-JOINT = "J12_TORSO_YAW"
-INDEX = T800_JOINT_INDEX[JOINT]
+INDEX = T800_JOINT_INDEX["J12_TORSO_YAW"]
 # Engineering estimates for initial qualification, not hardware limits.
 LIMIT_DEG = 30
 MAX_MEAN_DEG_S = 10
@@ -30,7 +29,6 @@ class WaistActionId(str):
     """Only the admission reply is marked. Status and ACP carry plain strings."""
 
     response_mark = "t800_waist_admitted"
-    write_failed = False
 
 
 @dataclass
@@ -63,6 +61,7 @@ class Move:
 
 
 class WaistPlugin:
+    PREFIX = "waist"
     pauses_streams_after_admission = True
 
     def __init__(self, state, planner, group, config, pause_streams):
@@ -103,7 +102,7 @@ class WaistPlugin:
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"},
                              "on_interrupt_all": {"action": "stop"}}
-        return {"name": "waist", "type": "actuator", "multiInstance": False, "inputSchema": schema,
+        return {"name": self.PREFIX, "type": "actuator", "multiInstance": False, "inputSchema": schema,
                 "description": "T800 腰部左右转动、回正与实测读角。动作需下身平衡模式和现场确认。"}
 
     def start(self):
@@ -227,7 +226,7 @@ class WaistPlugin:
         with self.admission_lock:
             if self.active:
                 return {"error": "waist is busy or still stopping"}
-            ticket = self.group.motion_ticket("waist")
+            ticket = self.group.motion_ticket(self.PREFIX)
             _, error = self._ready()
             if error:
                 return {"error": error}
@@ -237,12 +236,12 @@ class WaistPlugin:
             try:
                 # The bundle checks for conflicting writers before admission.
                 # Only pause a stream for a valid move, then check its release.
-                self.pause_streams("waist", action)
-                blockers = self.group.blocking_outputs(exclude=("waist",))
+                self.pause_streams(self.PREFIX, action)
+                blockers = self.group.blocking_outputs(exclude=(self.PREFIX,))
                 if blockers:
                     return {"error": "motion output active", "blocking_outputs": blockers}
                 initial, error = self._ready()
-                if ticket is None or ticket is not self.group.motion_ticket("waist"):
+                if ticket is None or ticket is not self.group.motion_ticket(self.PREFIX):
                     return {"error": "waist request cancelled before publication"}
                 if error:
                     return {"error": error}
@@ -256,9 +255,7 @@ class WaistPlugin:
                             progress_step=min(MAX_PROGRESS_STEP_DEG, distance * PROGRESS_FRACTION))
                 # Start the observer before publication. It cannot enter until admission finishes.
                 self._start_monitor(move)
-                plan = self.planner._dispatch_owned("waist", "plan_named", {
-                    "joint_names": [JOINT], "target_positions": [math.radians(target)], "duration": duration,
-                })
+                plan = self.planner.plan_waist(math.radians(target), duration)
                 if "error" in plan:
                     return plan
                 move.request_id = plan["request_id"]
@@ -267,24 +264,30 @@ class WaistPlugin:
                         "target_deg": target, "duration_s": duration}
             finally:
                 if not self.active:
-                    self.planner.release_head("waist")
+                    self.planner.release_head(self.PREFIX)
 
     def response_sent(self, action_id):
+        self._handle_reply(action_id, sent=True)
+
+    def response_failed(self, action_id):
+        self._handle_reply(action_id, sent=False)
+
+    def _handle_reply(self, action_id, *, sent):
         if not isinstance(action_id, WaistActionId):
             return
         with self.admission_lock:
             move = self.active
             if not move or move.action_id != action_id or move.replied is not None or move.reported:
                 return
-            move.replied = not action_id.write_failed
-            if action_id.write_failed:
+            move.replied = sent
+            if not sent:
                 self._cancel(move, "MCP reply failed")
             elif move.cancelling is None and time.monotonic() - move.started > MCP_REPLY_TIMEOUT_S:
                 # A late reply can acquire the lock before the next monitor tick.
                 self._cancel(move, "MCP reply timeout")
 
     def halt(self):
-        self.group.cancel_pending("waist")
+        self.group.cancel_pending(self.PREFIX)
         with self.admission_lock:
             self.armed = False
             if not self.active:
@@ -307,7 +310,7 @@ class WaistPlugin:
         if move.cancel_sent_at is not None and not move.reported:
             return
         try:
-            result = self.planner._dispatch_owned("waist", "cancel", {"request_id": move.request_id})
+            result = self.planner.cancel_waist(move.request_id)
             move.cancel_error = result.get("error", "")
         except Exception as exc:  # noqa: BLE001 - 保留控制权并允许重试底层发布。
             move.cancel_error = f"cancel failed: {exc}"
@@ -384,9 +387,9 @@ class WaistPlugin:
                     report = dict(self.last)
                 if settled:
                     self.active = None
-                    self.planner.release_head("waist")
+                    self.planner.release_head(self.PREFIX)
             if report:
-                sent = _t800_acp_notify(move.action_id, report["state"], report, "waist")
+                sent = _t800_acp_notify(move.action_id, report["state"], report, self.PREFIX)
                 with self.admission_lock:
                     if self.last.get("action_id") == move.action_id:
                         self.last["acp_sent"] = sent

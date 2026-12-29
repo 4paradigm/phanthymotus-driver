@@ -194,6 +194,27 @@ def tool(
     return result
 
 
+def notify_action_response(plugins: Iterable[Any], action_id, *, sent: bool) -> None:
+    """Notify each plugin once after an MCP response write attempt.
+
+    Plugins can opt into response_failed(action_id) for a failed local write.
+    Existing response_sent hooks release their gate on either outcome.
+    """
+    if not action_id:
+        return
+    for plugin in plugins:
+        hook = None if sent else getattr(plugin, "response_failed", None)
+        if hook is None:
+            hook = getattr(plugin, "response_sent", None)
+        if hook is None:
+            continue
+        try:
+            hook(action_id)
+        except Exception as exc:
+            print(f"[bundle] {type(plugin).__name__} response hook failed: {exc}",
+                  flush=True)
+
+
 class DriverBundle:
     def __init__(self, plugins: Iterable[Any]):
         # Most drivers return a list, while config-gated drivers may retain a
@@ -241,17 +262,10 @@ class DriverBundle:
         registered the pending action; an immediate failure otherwise races the
         dispatch response and the completion is lost.
         """
-        if not action_id:
-            return
-        for plugin in self.plugins:
-            hook = getattr(plugin, "response_sent", None)
-            if hook is None:
-                continue
-            try:
-                hook(action_id)
-            except Exception as exc:
-                print(f"[bundle] {type(plugin).__name__} response hook failed: {exc}",
-                      flush=True)
+        notify_action_response(self.plugins, action_id, sent=True)
+
+    def action_response_failed(self, action_id):
+        notify_action_response(self.plugins, action_id, sent=False)
 
 
 def make_handler(
@@ -371,13 +385,18 @@ def make_handler(
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
+                        sent = False
                         try:
                             ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
+                            sent = True
                         finally:
-                            # Notify even if writing the response failed; the
-                            # card decides what an unconfirmed reply means.
-                            for value in marked:
-                                bundle.action_response_sent(value)
+                            # Custom bundles may only implement the original hook.
+                            if marked:
+                                notify = bundle.action_response_sent
+                                if not sent:
+                                    notify = getattr(bundle, "action_response_failed", notify)
+                                for value in marked:
+                                    notify(value)
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

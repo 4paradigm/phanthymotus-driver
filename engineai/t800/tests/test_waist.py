@@ -24,7 +24,7 @@ class WaistTests(unittest.TestCase):
         with patch.dict(sys.modules, {"device": self.device}):
             self.bundle = T800DeviceBundle(dict(CONFIG, plugins=plugins), "robot", FakeRos())
             import waist
-        self.card = self.bundle.waist
+        self.card = next(p for p in self.bundle._plugins if isinstance(p, waist.WaistPlugin))
         self.state = self.card.state
         self.plan = self.card.planner
         self.done = threading.Event()
@@ -158,7 +158,7 @@ class WaistTests(unittest.TestCase):
         self.assertEqual(self.call("status")["state"], "unavailable")
 
     def test_unknown_verb_is_an_action_error(self):
-        self.assertIn("unsupported", self.call("unsupported")["error"])
+        self.assertIn("unknown waist action", self.call("unsupported")["error"])
         self.assertFalse(self.plan._publisher.messages)
 
     def test_info_and_status_agree_on_availability_and_admission(self):
@@ -223,6 +223,21 @@ class WaistTests(unittest.TestCase):
         self.plan._on_state(Feedback(centered["request_id"], Feedback.IDLE, 1.0))
         self.settle(0)
 
+    def test_planner_requires_waist_ownership_and_matching_cancel(self):
+        self.assertIn("error", self.plan.plan_waist(0.1, 1.5))
+        self.assertIn("error", self.plan.cancel_waist(1))
+        self.assertFalse(self.plan._publisher.messages)
+        rid = self.begin()["request_id"]
+        self.assertIn("error", self.plan.plan_waist(0.2, 1.5))
+        self.assertIn("error", self.plan.cancel_waist(rid + 1))
+        self.assertEqual(len(self.plan._publisher.messages), 1)
+        self.call("stop")
+        self.assertEqual(self.plan._publisher.messages[-1].request_id, rid)
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
+        self.settle(0)
+        self.assertIn("error", self.plan.cancel_waist(rid))
+        self.assertEqual(len(self.plan._publisher.messages), 2)
+
     def test_direct_plan_pending_and_reverse_exclusion(self):
         direct = self.plan.dispatch("plan", {"joint_indices": [12], "target_positions": [0.1]})
         self.assertIn("error", self.call("center", confirm=True))
@@ -269,8 +284,7 @@ class WaistTests(unittest.TestCase):
         self.assertEqual(report["error"], "MCP reply timeout")
         self.assertGreaterEqual(report["elapsed_s"], 2 + 3)
         self.assertEqual(self.plan.head_status()["owner"], "waist")
-        result["action_id"].write_failed = True
-        self.bundle.action_response_sent(result["action_id"])
+        self.bundle.action_response_failed(result["action_id"])
         self.assertEqual(len(self.plan._publisher.messages), 2)
         idle_at = time.monotonic()
         self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
@@ -432,8 +446,8 @@ class WaistTests(unittest.TestCase):
 
     def test_failed_response_stops_plan_and_prevents_false_completion(self):
         result = self.begin(reply=False)
-        result["action_id"].write_failed = True
-        self.bundle.action_response_sent(result["action_id"])
+        self.bundle.action_response_failed(result["action_id"])
+        self.assertEqual(self.plan._publisher.messages[-1].request_type, self.plan._request_type.REQUEST_CANCEL)
         self.plan._on_state(Feedback(result["request_id"], Feedback.IDLE, 1))
         self.settle(10)
         self.assertEqual(self.reports[0][1], "error")
@@ -502,7 +516,7 @@ class WaistTests(unittest.TestCase):
     def test_stall_and_rejected_cancel_keep_both_causes_through_timeout(self):
         rid = self.begin()["request_id"]
         self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.7))
-        with patch.object(self.plan, "_dispatch_owned", return_value={"error": "planner busy"}):
+        with patch.object(self.plan, "cancel_waist", return_value={"error": "planner busy"}):
             with self.card.admission_lock:
                 self.card.active.progress_at -= 2
             self.assertTrue(self.done.wait(1))
@@ -523,9 +537,8 @@ class WaistTests(unittest.TestCase):
 
     def test_mcp_error_survives_cancel_exception_and_successful_retry(self):
         result = self.begin(reply=False)
-        result["action_id"].write_failed = True
         with patch.object(self.plan._publisher, "publish", side_effect=RuntimeError("offline")):
-            self.bundle.action_response_sent(result["action_id"])
+            self.bundle.action_response_failed(result["action_id"])
             retry = self.call("stop")
         self.assertEqual(retry["error"], "MCP reply failed")
         self.assertIn("offline", retry["cancel_error"])

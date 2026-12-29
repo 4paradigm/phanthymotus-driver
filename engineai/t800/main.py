@@ -37,6 +37,7 @@ except ImportError:  # a checkout rather than the container image, where
     _sys.path.insert(0, str(_pathlib.Path(__file__).resolve().parents[2]))
     from common import lifecycle as _lifecycle
 
+from common.vendor_runtime import notify_action_response
 
 _REGISTRATION_STATUS_LOCK = threading.Lock()
 _REGISTRATION_STATUS = {
@@ -271,11 +272,11 @@ class T800DeviceBundle:
         if waist_config.get("enabled") and state in self._plugins and "joint_plan" in instances:
             from waist import WaistPlugin
 
-            self.waist = WaistPlugin(state, instances["joint_plan"], motion_interrupt_group,
-                                     waist_config, self._pause_streams_for)
-            instances["waist"] = self.waist
-            motion_interrupt_group.register("waist", self.waist.halt, self.waist.motion_active)
-            self._plugins.append(self.waist)
+            instance = WaistPlugin(state, instances["joint_plan"], motion_interrupt_group,
+                                   waist_config, self._pause_streams_for)
+            instances[instance.PREFIX] = instance
+            motion_interrupt_group.register(instance.PREFIX, instance.halt, instance.motion_active)
+            self._plugins.append(instance)
 
         if plugins.get("gesture", {}).get("enabled", True) and "joint_plan" in instances:
             instance = GesturePlugin(instances["joint_plan"])
@@ -399,17 +400,15 @@ class T800DeviceBundle:
             self._plugins.append(NativeSdkPlugin(native_config, namespace, ros2))
 
     def action_response_sent(self, action_id) -> None:
-        if self._started:
-            self._runtime.action_response_sent(action_id)
+        notify_action_response(self._active_plugins, action_id, sent=True)
+
+    def action_response_failed(self, action_id) -> None:
+        notify_action_response(self._active_plugins, action_id, sent=False)
 
     def start_all(self) -> None:
-        from common.vendor_runtime import DriverBundle
-
         if self._started:
             return
-        # Share the live plugin list with the common response dispatcher.
-        self._runtime = DriverBundle([])
-        self._active_plugins = self._runtime.plugins
+        self._active_plugins = []
         self._startup_errors = {}
         for plugin in self._plugins:
             ready = getattr(plugin, "dependencies_ready", None)
@@ -451,7 +450,7 @@ class T800DeviceBundle:
                 plugin.stop()
             except Exception as exc:
                 print(f"[bundle] {type(plugin).__name__} stop failed: {exc}", flush=True)
-        self._active_plugins.clear()
+        self._active_plugins = []
         self._started = False
 
     def get_all_tools(self, *, refresh_devices: bool = True) -> list[dict]:
@@ -791,11 +790,10 @@ def make_handler():
                             written = ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]})
                         finally:
                             for action_id in marked:
-                                # Preserve the shared one-argument hook. T800
-                                # motion receipts also need to detect failed writes.
-                                if not written and hasattr(action_id, "write_failed"):
-                                    action_id.write_failed = True
-                                _bundle.action_response_sent(action_id)
+                                if written:
+                                    _bundle.action_response_sent(action_id)
+                                else:
+                                    _bundle.action_response_failed(action_id)
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

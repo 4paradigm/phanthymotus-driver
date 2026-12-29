@@ -113,6 +113,13 @@ Gesture/Head 的 planner cancel 无论发布
 用于原地转向侧面观众，完成讲解后显式回正。依赖 `state` 和 `joint_plan`。
 T800DeviceBundle 启动时用 `dependencies_ready(active_plugins)` 检查两者是否已启动。
 若有依赖启动失败，跳过腰卡并在健康检查中记录原因。
+
+腰卡通过 JointPlanPlugin 的卡间接口控制 J12。先用 `waist_blocker()` 查询，
+以 `acquire_waist()` 取得独占权。每次占用只允许 `plan_waist(target_rad, duration_s)`
+发布一个弧度目标，`cancel_waist(request_id)` 仅接受本次发布的请求号。
+通过 `waist_progress()` 核对规划状态，发布失败或确认停稳后调用 `release_head("waist")`
+交还共享规划器。这些接口仅供 Driver 内部调用。
+
 默认 `plugins.waist.motion_enabled: false`，可查角度。运动启用前先在现场只读核实
 站立中位是否对应 J12 的 0 rad，核对正方向、限位、控制权和中止手段，记录机型、镜像与观测值。
 确认后由现场操作者在 Driver 配置中启用运动并重启，画布参数无法开启此开关。
@@ -140,6 +147,7 @@ T800DeviceBundle 启动时用 `dependencies_ready(active_plugins)` 检查两者�
 需先核实实际停稳和控制权，再恢复时钟或按现场安排重启 Driver。
 
 受理返回 `action_id` 和 `request_id`。仅此回复携带公共运行时的动作标记。
+HTTP 和 SSE 写入成功调用 `response_sent(action_id)`，失败调用 `response_failed(action_id)`。
 为限制调用方可能未知的运动，MCP 回复写入失败或从规划开始 2 秒仍未确认写入时，
 按本卡请求号取消。写入成功只说明本地发送完成。收到同号 IDLE 及执行或充分进度证据后，
 需连续 0.25 秒获得新鲜腰角（年龄 ≤0.2 秒、误差 ≤1°、速度绝对值 ≤0.03 rad/s）

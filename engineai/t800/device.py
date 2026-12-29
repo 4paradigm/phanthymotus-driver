@@ -3922,6 +3922,18 @@ class JointPlanPlugin:
         finally:
             self._publish_lock.release()
 
+    def plan_waist(self, target_rad: float, duration_s: float) -> dict:
+        """Publish one J12 target under the waist card's existing reservation."""
+        return self._dispatch_plan({
+            "joint_indices": [T800_JOINT_INDEX["J12_TORSO_YAW"]],
+            "target_positions": [target_rad],
+            "duration": duration_s,
+        }, owner="waist")
+
+    def cancel_waist(self, request_id: int) -> dict:
+        """Cancel the owned plan. The card releases it only after measured stillness."""
+        return self._publish_request("cancel", {"request_id": request_id}, owner="waist")
+
     def _busy_locked(self) -> dict:
         message = "joint planner is busy" if self._head_owner == "waist" else "head is busy"
         return {"error": message, "owner": self._head_owner, "request_id": self._head_request_id}
@@ -3983,6 +3995,14 @@ class JointPlanPlugin:
         owner = owner or "joint_plan"
         # head、gesture 和 waist 共用规划器，其他请求可能抬高 request_id 抢占当前动作。
         with self._head_lock:
+            if owner == "waist":
+                if self._head_owner != owner:
+                    return {"error": "waist does not own the planner"}
+                if action == "cancel":
+                    if self._head_request_id is None or args["request_id"] != self._head_request_id:
+                        return {"error": "waist request id mismatch"}
+                elif self._head_request_id is not None:
+                    return self._busy_locked()
             # 外部 joint_plan 直接调用共享 owner="joint_plan"，持有锁时不允许重入
             if self._head_owner not in (None, owner) or (self._head_owner == "joint_plan" and action != "cancel"):
                 return self._busy_locked()
