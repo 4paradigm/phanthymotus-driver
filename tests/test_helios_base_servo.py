@@ -19,6 +19,8 @@ from rokae.helios import base_servo as servo
 from rokae.helios import base_servo_worker as worker
 from rokae.helios.relative_move import HeliosRelativeMove
 
+CONFIRM = {"confirm_motion": True, "confirm_controlled_shutdown": True}
+LIVE_START = dict(CONFIRM, dry_run=False)
 DRIVER = Path(__file__).resolve().parents[1] / "rokae/helios"
 LIVE = {"servo_motion_enabled": True, "servo_max_linear_m_s": 0.1, "servo_max_angular_rad_s": 0.25,
         "servo_max_obs_age_ms": 500, "servo_call_timeout_ms": 80, "servo_stop_grace_s": 65}
@@ -103,7 +105,7 @@ def test_model_actions_cannot_arm_resume_or_attest_for_operator():
     bundle = DriverBundle([card])
     schema = card.get_tool()["inputSchema"]
     assert {"start", "stop", "resume", "retry_stop", "recover"} <= set(schema["properties"]["action"]["enum"])
-    for name in ("dry_run", "confirm_motion", "confirm_exclusive", "confirm_control_free"):
+    for name in ("dry_run", "confirm_motion", "confirm_controlled_shutdown", "confirm_exclusive", "confirm_control_free"):
         assert schema["properties"][name]["type"] == "boolean"
     assert set(schema["x-action-params"]) == {"pause", "info"}
     assert schema["x-action-params"]["info"]["readOnly"] is True
@@ -282,9 +284,26 @@ def test_dry_run_lifecycle_no_sdk_and_no_old_frames(monkeypatch):
     assert card.dispatch("stop", {})["state"] == "idle"
 
 
+@pytest.mark.parametrize("action", ["start", "resume"])
+@pytest.mark.parametrize("key", ["confirm_motion", "confirm_controlled_shutdown"])
+def test_live_session_needs_both_operator_confirmations(monkeypatch, action, key):
+    card = make(LIVE)
+    if action == "resume":
+        card.state, card.dry = "paused", False
+    monkeypatch.setattr(card, "_begin", lambda *_: pytest.fail("admitted without both confirmations"))
+    for value in (None, False, 1, "true"):
+        args = dict(LIVE_START if action == "start" else CONFIRM)
+        if value is None:
+            del args[key]
+        else:
+            args[key] = value
+        assert key in card.dispatch(action, args)["error"]
+        assert not card.relative.busy() and not card.thread
+
+
 @pytest.mark.parametrize("config, args", [
-    ({}, {"dry_run": False, "confirm_motion": True}), (LIVE, {"dry_run": False}),
-    (LIVE, {"dry_run": False, "confirm_motion": "true"}), (LIVE, {"dry_run": "false"}),
+    ({}, LIVE_START), (LIVE, {"dry_run": False}),
+    (LIVE, dict(LIVE_START, confirm_motion="true")), (LIVE, {"dry_run": "false"}),
     (LIVE, {"input_topic": "relative"}), (LIVE, {"input_topic": "/cmd//bad"}),
 ])
 def test_invalid_starts_do_not_subscribe(config, args):
@@ -663,7 +682,7 @@ def close_third_speed_ctrl():
     monkeypatch.setenv(worker.motion.RESTING_ENV, "[[122, 2]]")
     if failure in ("timed_wake", "relative_wake"):
         report_move(drive if failure == "timed_wake" else card.relative, [[311, 1]])
-    start = card.dispatch("start", {"dry_run": False, "confirm_motion": True})
+    start = card.dispatch("start", LIVE_START)
     assert start["state"] == "loading"
     try:
         if failure.endswith("_grant"):
@@ -798,7 +817,7 @@ def close_third_speed_ctrl():
                 assert info["released"] and info["zero_accepted"] and info["error"] == "stop_unconfirmed"
             assert info["stop_confirmed"] is False
             assert info["state"] == "error" and card.relative.busy()
-            assert card.dispatch("resume", {"confirm_motion": True})["state"] == "error"
+            assert card.dispatch("resume", CONFIRM)["state"] == "error"
             assert card.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
             assert "error" in card.relative.dispatch("move", {"x_m": .1})
             token = card.cancel
@@ -828,7 +847,7 @@ def close_third_speed_ctrl():
                 assert result["stop_basis"] == "released" and result["stop_confirmed"] is True
             assert result["state"] == "idle" and not card.relative.busy()
             assert token is not card.cancel and not card.cancel.is_set()
-            assert card.dispatch("resume", {"confirm_motion": True})["state"] == "error"
+            assert card.dispatch("resume", CONFIRM)["state"] == "error"
             assert log.read_text() == before + "".join(e + "\n" for e in events)
         else:
             assert info["stop_confirmed"] and info["released"] and info["zero_accepted"], info
@@ -836,7 +855,7 @@ def close_third_speed_ctrl():
             if failure == "stream":
                 assert info["state"] == "error" and info["error"] == "command_expired"
                 assert info["stop_basis"] == "released" and info["stop_confirmed"] is True
-                assert card.dispatch("resume", {"confirm_motion": True})["state"] == "error"
+                assert card.dispatch("resume", CONFIRM)["state"] == "error"
                 assert card.dispatch("stop", {})["stop_confirmed"] is True
             elif failure in ("feedback", "read_error"):
                 assert info["error"] == "stale_feedback"
@@ -969,7 +988,7 @@ def test_stop_during_start_never_acquires(monkeypatch):
     monkeypatch.setattr(servo, "stationary", preflight)
     monkeypatch.setattr(servo.subprocess, "Popen", lambda *_a, **_kw: pytest.fail("launched after cancel"))
     card = make(LIVE)
-    card.dispatch("start", {"dry_run": False, "confirm_motion": True})
+    card.dispatch("start", LIVE_START)
     assert entered.wait(1)
     assert card.dispatch("stop", {})["state"] == "stopping"
     finish.set()
@@ -1020,7 +1039,7 @@ def test_failed_subscription_releases_reservation():
         raise RuntimeError("subscription failed")
 
     card._subscribe = raise_error
-    assert card.dispatch("start", {"dry_run": False, "confirm_motion": True})["state"] == "error"
+    assert card.dispatch("start", LIVE_START)["state"] == "error"
     assert not card.relative.busy() and card.thread is None
     assert card.dry and card.topic == servo.TOPIC
 
@@ -1077,7 +1096,7 @@ def test_timed_motion_or_unconfirmed_stop_refuses_servo(block):
     card = make(LIVE)
     drive = timed_peer(card)
     setattr(drive, block, True)
-    result = card.dispatch("start", {"dry_run": False, "confirm_motion": True})
+    result = card.dispatch("start", LIVE_START)
     assert result["state"] == "error" and not card.relative.busy() and not card.thread
     assert card.dry
 
@@ -1135,7 +1154,7 @@ def test_restart_blocks_all_moves_until_independent_verification(tmp_path, monke
         raise OSError("lost worker")
 
     card._spawn = lost_worker
-    assert card.dispatch("start", {"dry_run": False, "confirm_motion": True})["state"] == "loading"
+    assert card.dispatch("start", LIVE_START)["state"] == "loading"
     card.thread.join(2)
     assert card.fault == "stop_unconfirmed"
     with pytest.raises(RuntimeError, match="unconfirmed"):
@@ -1147,7 +1166,7 @@ def test_restart_blocks_all_moves_until_independent_verification(tmp_path, monke
         info = restored.dispatch("info", {})
         assert info["stop_basis"] == "restart" and info["stop_confirmed"] is False
         assert drive.dispatch("info", {})["state"] == "reserved"
-        assert restored.dispatch("start", {"dry_run": False, "confirm_motion": True})["state"] == "error"
+        assert restored.dispatch("start", LIVE_START)["state"] == "error"
         assert "error" in drive.dispatch("move", {"vx": .1, "duration_s": 1})
         assert "error" in restored.relative.dispatch("move", {"x_m": .1})
         assert restored.dispatch("stop", {})["state"] == "error"
@@ -1187,7 +1206,7 @@ def test_interlock_storage_unavailable_or_already_owned(tmp_path):
         blocked = make(LIVE, state_dir=directory)
         assert blocked.dispatch("info", {})["stop_basis"] == "storage_error"
         assert blocked.relative.busy()
-        assert blocked.dispatch("start", {"dry_run": False, "confirm_motion": True})["state"] == "error"
+        assert blocked.dispatch("start", LIVE_START)["state"] == "error"
         assert blocked.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
     first.stop()
 
@@ -1211,7 +1230,7 @@ def test_interlock_io_error_keeps_base_reserved(tmp_path, monkeypatch, failure):
         raise OSError("simulated spawn failure")
 
     card._spawn = refused
-    card.dispatch("start", {"dry_run": False, "confirm_motion": True})
+    card.dispatch("start", LIVE_START)
     card.thread.join(2)
     assert len(launches) == (0 if failure == "arm" else 1)
     assert card.dispatch("info", {})["stop_basis"] == "storage_error"
@@ -1265,6 +1284,20 @@ def test_misdirected_or_preview_frames_never_drive(clock, bad):
     card = active()
     card._receive(frame(**bad), card.cancel)
     assert card.output == servo.ZERO and card.rejected == 1
+
+
+def test_disarmed_limits_and_shutdown_budget_are_independent(monkeypatch):
+    config = dict(LIVE, servo_motion_enabled=False, servo_max_obs_age_ms=375)
+    info = make(config).dispatch("info", {})
+    assert info["servo_stop_grace_s"] == 65 and info["limits_profile"] == "configured"
+    assert info["dry_run"] and not info["motion_enabled"]
+    assert info["control_interface"]["rate"]["max_obs_age_ms"] == 375
+    monkeypatch.setenv("HELIOS_SERVO_STOP_GRACE_S", "30")
+    info = make(LIVE).dispatch("info", {})
+    assert info["servo_stop_grace_s"] == 30 and info["limits_profile"] == "configured"
+    assert info["config_error"] and not info["motion_enabled"]
+    del config["servo_max_linear_m_s"]
+    assert make(config).dispatch("info", {})["limits_profile"] == "dry_run"
 
 
 def test_standard_periodic_echo_and_dry_limits(clock):
@@ -1396,6 +1429,24 @@ def test_unusable_feedback_cannot_prove_stop(clock, value):
                                       {"yaw_speed": 1e-8}])
 def test_nonzero_feedback_is_not_a_confirmed_stop(clock, feedback):
     assert not servo.stationary(lambda: dict(sample(), **feedback))
+
+
+def test_navi_uses_effective_caps_and_leaves_step_and_expiry_to_sink(clock):
+    card = make(dict(LIVE, chassis_max_linear_m_s=.06, servo_max_obs_age_ms=350))
+    card._reset()
+    card.state = "ready"
+    time.sleep(.01)
+    now = int(time.time() * 1000)
+    # The raw request fits the site limit but exceeds the negotiated chassis limit.
+    card._receive(frame(values=[.07, 0, 0, 0, 0, 0]), card.cancel)
+    assert card.rejected == 1 and not card.accepted
+    # A full-period margin is required even though this observation has not expired.
+    values = [.06, 0, 0, 0, 0, 0]
+    card._receive(frame(values=values, obs_stamp_ms=now - 250), card.cancel)
+    assert card.obs_drops == 1 and not card.accepted
+    card._receive(frame(values=values, obs_stamp_ms=now - 249), card.cancel)
+    assert card.accepted == 1 and card.output[0] == card.raw["limits"]["max_delta_per_step"][0]
+    assert card.deadline - time.monotonic() == pytest.approx(.101, abs=.001)
 
 
 def test_reject_raw_overspeed_before_slew_limiting_or_consuming_sequence(clock):
@@ -1766,7 +1817,7 @@ def test_sdk_timeout_is_explicit_and_bounded_by_navi_period(bad):
         del config["servo_call_timeout_ms"]
     card = make(config)
     assert not card.enabled and "servo_call_timeout_ms" in card.config_error
-    assert card.dispatch("start", {"dry_run": False, "confirm_motion": True})["state"] == "error"
+    assert card.dispatch("start", LIVE_START)["state"] == "error"
 
 
 @pytest.mark.parametrize("raw", ["0", "80.5", "3000", "nan"])
@@ -1808,7 +1859,8 @@ def test_short_or_missing_service_grace_blocks_admission(monkeypatch, grace):
     del config["servo_stop_grace_s"]
     card = make(config)
     assert not card.enabled and "servo_stop_grace_s" in card.config_error
-    assert card.dispatch("start", {"dry_run": False, "confirm_motion": True})["state"] == "error"
+    assert card.dispatch("info", {})["servo_stop_grace_s"] == (int(grace) if grace in ("30", "64") else None)
+    assert card.dispatch("start", LIVE_START)["state"] == "error"
     assert not card.relative.busy() and not card.thread
 
 
@@ -1817,7 +1869,7 @@ def test_short_or_missing_service_grace_blocks_admission(monkeypatch, grace):
 def test_wrong_command_topic_refused_before_subscription_or_control(topic, dry):
     card = make(LIVE)
     card._subscribe = lambda _: pytest.fail("unexpected subscription")
-    reply = card.dispatch("start", {"input_topic": topic, "dry_run": dry, "confirm_motion": True})
+    reply = card.dispatch("start", dict(CONFIRM, input_topic=topic, dry_run=dry))
     assert reply["state"] == "error" and "Navi" in reply["error"]
     assert not card.relative.busy() and not card.thread
 
@@ -1865,7 +1917,7 @@ def test_service_opt_in_requires_independent_session_confirmation(monkeypatch):
     card = make(config)
     info = card.dispatch("info", {})
     assert info["motion_enabled"] and info["dry_run"] and not info["config_error"]
-    assert info["servo_call_timeout_ms"] == 80
+    assert info["servo_call_timeout_ms"] == 80 and info["servo_stop_grace_s"] == 65
     assert info["control_interface"]["rate"]["max_obs_age_ms"] == 420
     assert info["control_interface"]["limits"]["upper"] == [.04, 0, 0, 0, 0, .12]
     assert "error" in card.dispatch("start", {"dry_run": False})
@@ -1884,7 +1936,7 @@ def test_partial_or_invalid_deployment_remains_disarmed(monkeypatch, bad):
     monkeypatch.setenv("HELIOS_SERVO_CALL_TIMEOUT_MS", "80")
     card = make()
     assert not card.enabled and card.dispatch("info", {})["config_error"]
-    assert "error" in card.dispatch("start", {"dry_run": False, "confirm_motion": True})
+    assert "error" in card.dispatch("start", LIVE_START)
     assert not card.relative.busy() and card.thread is None
 
 
@@ -1895,7 +1947,7 @@ def test_motion_requires_explicit_bounded_observation_limit(limit):
         del config["servo_max_obs_age_ms"]
     card = make(config)
     assert not card.enabled and "servo_max_obs_age_ms" in card.config_error
-    assert "error" in card.dispatch("start", {"dry_run": False, "confirm_motion": True})
+    assert "error" in card.dispatch("start", LIVE_START)
     assert not card.relative.busy() and card.thread is None
     assert card.dispatch("start", {})["dry_run"]
     card.stop()
@@ -1914,7 +1966,7 @@ def test_invalid_yaml_limit_does_not_break_bootstrap(bad):
     bundle.start_all()
     info = bundle.dispatch("base_servo", {"action": "info"})
     assert info["config_error"] and not info["motion_enabled"]
-    assert "error" in card.dispatch("start", {"dry_run": False, "confirm_motion": True})
+    assert "error" in card.dispatch("start", LIVE_START)
     assert card.thread is None
 
 

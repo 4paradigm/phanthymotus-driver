@@ -51,6 +51,16 @@ CLEANUP_WAIT_S = 7
 RETRY_TIMEOUT_S = 25  # Same worker budget as relative_move's 15 s stop_only + 10 s grace.
 
 
+def stop_grace(config):
+    """Read the declared budget once. The driver cannot inspect Core's stop policy."""
+    value = os.environ.get("HELIOS_SERVO_STOP_GRACE_S")
+    try:
+        seconds = int(value) if value else config.get("servo_stop_grace_s")
+    except ValueError:
+        return None
+    return seconds if type(seconds) is int and seconds > 0 else None
+
+
 def deployment(config):
     """Require site speed and observation limits before arming."""
     profile = dict(config)
@@ -64,23 +74,17 @@ def deployment(config):
         if value:
             profile[key] = parse(value)
     enabled = profile.get("servo_motion_enabled") is True
-    if enabled and not all(key in profile for key in limits):
+    configured = all(profile.get(key) is not None for key in limits)
+    if enabled and not configured:
         raise ValueError("real motion requires speed and timing limits")
     timeout_ms = profile.get("servo_call_timeout_ms")
     if timeout_ms is not None and (type(timeout_ms) is not int or not 0 < timeout_ms <= PERIOD_MS):
         raise ValueError("SDK call timeout must fit in one Navi period")
-    if enabled and timeout_ms is None:
-        raise ValueError("missing SDK call timeout")
-    if enabled:
-        grace = os.environ.get("HELIOS_SERVO_STOP_GRACE_S")
-        grace = int(grace) if grace else profile.get("servo_stop_grace_s")
-        if type(grace) is not int or grace < MIN_STOP_GRACE_S:
-            raise ValueError("insufficient service shutdown budget")
     raw = descriptor(profile)
     upper = raw["limits"]["upper"]
     clamped = (profile.get("servo_max_linear_m_s", upper[0]) > upper[0]
                or profile.get("servo_max_angular_rad_s", upper[5]) > upper[5])
-    return raw, enabled, timeout_ms, clamped
+    return raw, enabled, timeout_ms, clamped, configured
 
 
 def descriptor(config):
@@ -177,16 +181,19 @@ class HeliosBaseServo:
 
     def __init__(self, config, namespace, ros2, relative, odometry, *, state_dir=Path("/var/lib/helios-teach")):
         self.config_error = None
+        self.stop_grace_s = stop_grace(config)
         try:
-            self.raw, self.enabled, self.call_timeout_ms, self.limits_clamped = deployment(config)
+            self.raw, self.enabled, self.call_timeout_ms, self.limits_clamped, self.configured = deployment(config)
         except (ValueError, OverflowError):
             self.call_timeout_ms = None
-            self.limits_clamped = False
+            self.limits_clamped = self.configured = False
             self.config_error = (f"check servo speed limits, servo_call_timeout_ms (1..{PERIOD_MS}) "
                                  f"and servo_max_obs_age_ms "
-                                 f"({PERIOD_MS} < integer <= {OBS_CAP_MS}), "
-                                 f"servo_stop_grace_s (>= {MIN_STOP_GRACE_S}); real motion disabled")
+                                 f"({PERIOD_MS} < integer <= {OBS_CAP_MS}); real motion disabled")
             self.raw, self.enabled = descriptor({k: v for k, v in config.items() if not k.startswith("servo_")}), False
+        if self.enabled and (self.stop_grace_s is None or self.stop_grace_s < MIN_STOP_GRACE_S):
+            self.config_error = f"servo_stop_grace_s must be >= {MIN_STOP_GRACE_S}; real motion disabled"
+            self.enabled = False
         self.host = config.get("odometry_sdk_host")
         self.port = str(config.get("odometry_sdk_port", 9003))
         if self.enabled and not self.host:
@@ -264,6 +271,9 @@ class HeliosBaseServo:
             "input_topics": {"type": "array", "items": {"type": "string", "enum": [self.topic]}, "maxItems": 1},
             "dry_run": {"type": "boolean", "default": True, "description": "启动时仅校验，不控制底盘"},
             "confirm_motion": {"type": "boolean", "description": "现场人员确认本次实控启动或恢复"},
+            "confirm_controlled_shutdown": {
+                "type": "boolean",
+                "description": "现场已限制强制移除、重部署和短超时停服，核实受控关闭与底盘独立失联停车"},
             "confirm_exclusive": {"type": "boolean", "description": "retry_stop 前人工核实本次排他停车"},
             "confirm_control_free": {"type": "boolean", "description": "recover 前人工核实控制权空闲"}})
         # The raw MCP schema also covers canvas and operator calls. Only the
@@ -323,7 +333,8 @@ class HeliosBaseServo:
                 "topic_in": [{"topic": self.topic, "format": "control/velocity"}] if self.sub is not None else [],
                 "config_error": self.config_error,
                 "motion_enabled": self.enabled, "control_interface": copy.deepcopy(self.raw),
-                "limits_profile": "configured" if self.enabled else "dry_run",
+                "servo_stop_grace_s": self.stop_grace_s,
+                "limits_profile": "configured" if self.configured else "dry_run",
                 "limits_clamped": self.limits_clamped,
                 "last_seq": self.last_seq,
                 "received": self.received, "accepted": self.accepted,
@@ -381,8 +392,8 @@ class HeliosBaseServo:
         # Core passes the descriptor through unchanged. Navi echoes it every 50 commands.
         if "control_interface" in frame and frame["control_interface"] != self.raw:
             raise ValueError("expected negotiated Navi base command")
-        # The wire contract forbids requesting reverse, lateral motion or speeds
-        # beyond the negotiated caps even when a step clamp could mask them.
+        # ControlSink checks its output after step clamping. Reject unsupported
+        # raw requests before queuing, using the very same negotiated bounds.
         values = frame.get("values")
         desc = self.sink.descriptor
         if (not isinstance(values, list) or len(values) != desc.dof
@@ -435,8 +446,8 @@ class HeliosBaseServo:
             self.first_rejection = self.last
 
     def _submit(self, frame):
-        # Check at use, including time spent in the burst slot. Never start a
-        # motion pulse on a picture that expires before the next nominal frame.
+        # Navi needs a full frame of observation margin at dequeue. ControlSink
+        # accepts shorter leases and remains the sole owner of actual expiry.
         if any(frame["values"]):
             self.pending = None  # A newer sample supersedes the slot even if it is too old to drive.
             age = int(time.time() * 1000) - frame["obs_stamp_ms"]
@@ -617,8 +628,13 @@ class HeliosBaseServo:
                         raise ValueError(f"expected configured Navi input {self.topic}")
                     if type(dry) is not bool:
                         raise ValueError("dry_run must be boolean")
-                if not dry and (not self.enabled or args.get("confirm_motion") is not True):
-                    raise ValueError(self.config_error or "requires a verified deployment and confirm_motion=true")
+                if not dry:
+                    if not self.enabled or args.get("confirm_motion") is not True:
+                        raise ValueError(self.config_error or "requires a verified deployment and confirm_motion=true")
+                    # Compose grace cannot prevent a short Core stop or forced removal.
+                    # Require fresh operator confirmation on both start and resume.
+                    if args.get("confirm_controlled_shutdown") is not True:
+                        raise ValueError("verify controlled shutdown and set confirm_controlled_shutdown=true")
                 self._begin(dry, cleanup)
                 return self._info()
             except (ValueError, TypeError, RuntimeError, ImportError, OSError) as exc:
