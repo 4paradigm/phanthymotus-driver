@@ -3,7 +3,10 @@
 import json
 from pathlib import Path
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -122,6 +125,10 @@ class AdamNaviTests(unittest.TestCase):
         self.assertFalse(info["feedback"]["dds_reader_available"])
         self.assertIsNone(info["feedback"]["vx_m_s"])
         self.receive[0](json.dumps(frame))
+        self.assertEqual(call("info")["dropped"], 1)
+        self.assertEqual(call("info")["rejected"], 0)
+        self.assertEqual(call("info")["preview"], info["preview"])
+        self.receive[0](json.dumps(dict(frame, seq=2, frame_id="map")))
         self.assertEqual(call("info")["rejected"], 1)
         self.assertEqual(call("info")["preview"], [0.] * 6)
         self.assertEqual(call("stop")["state"], "idle")
@@ -161,6 +168,128 @@ class AdamNaviTests(unittest.TestCase):
             self.assertEqual(info()["status"], "inactive")
             node.set_active(True)
             self.assertEqual(info()["status"], "waiting")
+
+    def test_kinematics_does_not_block_dashboard_or_mix_preview_samples(self):
+        node = self.bundle()._tool_map["leg_odometry"]._node
+        node.set_active(True)
+        node._pub_leg_odom_json, node._pub_leg_odom = Mock(), Mock()
+        entered, release = threading.Event(), threading.Event()
+        update = node._leg_odom.update
+
+        def blocked(*args):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("timed out waiting for the reader")
+            return update(*args)
+
+        with patch.object(device, "time") as clock, ThreadPoolExecutor(max_workers=1) as pool:
+            clock.monotonic.return_value = clock.time.return_value = 10.
+            node.update_state(state(10))
+            clock.monotonic.return_value = clock.time.return_value = 10.02
+            with patch.object(node._leg_odom, "update", side_effect=blocked):
+                pending = pool.submit(node.update_state, state(11, .005, -.35))
+                try:
+                    self.assertTrue(entered.wait(2))
+                    self.assertTrue(node._lock.acquire(blocking=False),
+                                    "leg kinematics held the dashboard lock")
+                    node._lock.release()
+                    previous = node.motion_feedback()
+                    self.assertEqual((10, .2), (previous["last_tick"], previous["wz_rad_s"]))
+                    self.assertIsNone(previous["vx_m_s"])
+                    with patch.object(device, "String", SimpleNamespace):
+                        node._publish_leg_odom()
+                    node._pub_leg_odom_json.publish.assert_called_once()
+                    node._pub_leg_odom.publish.assert_called_once()
+                finally:
+                    release.set()
+                pending.result(timeout=2)
+            current = node.motion_feedback()
+            self.assertEqual((11, -.35), (current["last_tick"], current["wz_rad_s"]))
+            self.assertGreater(current["vx_m_s"], 0.)
+            first = json.loads(node._pub_leg_odom_json.publish.call_args.args[0].data)
+            second = node._leg_odom.build_samples(10.02)[0]
+            self.assertEqual([1, 1], [first["samples"], second["samples"]])
+            self.assertEqual([10000, 10020], [first["stamp_ms"], second["stamp_ms"]])
+            self.assertEqual([.2, -.35], [first["angular_vel_rad_s_z"], second["angular_vel_rad_s_z"]])
+            self.assertIsNone(node._leg_odom.build_samples(10.02))
+
+    def test_ingest_wait_never_refreshes_or_reorders_dds_samples(self):
+        for scenario in ("delay", "newer", "same_time", "restart", "resume_leg"):
+            with self.subTest(scenario=scenario), patch.object(device, "time") as clock:
+                node = self.bundle()._tool_map["leg_odometry"]._node
+                node.set_active(True)
+                clock.monotonic.return_value = clock.time.return_value = 10.
+                lock = node._ingest_lock
+
+                @contextmanager
+                def queued_once():
+                    # Emulate a lock waiter being overtaken before acquisition.
+                    node._ingest_lock = lock
+                    if scenario != "same_time":
+                        clock.monotonic.return_value = clock.time.return_value = 11.
+                    if scenario in ("same_time", "newer"):
+                        node.update_state(state(12, .005, -.35))
+                    elif scenario in ("restart", "resume_leg"):
+                        gate = node.set_active if scenario == "restart" else node.set_leg_odom_active
+                        gate(False)
+                        gate(True)
+                    with lock:
+                        yield
+
+                node._ingest_lock = queued_once()
+                node.update_state(state(11))
+                feedback = node.motion_feedback()
+                if scenario == "delay":
+                    self.assertEqual("stale", feedback["status"])
+                    self.assertEqual(10000, feedback["received_at_ms"])
+                    self.assertEqual(10000, node._latest_state_at_ms)
+                    self.assertIsNone(node._leg_odom.build_samples(11.))
+                elif scenario in ("same_time", "newer"):
+                    self.assertEqual(12, node._latest_state.tick)
+                    self.assertEqual((12, -.35), (feedback["last_tick"], feedback["wz_rad_s"]))
+                    self.assertEqual(1, node._leg_odom.build_samples()[0]["samples"])
+                else:
+                    self.assertIsNone(node._leg_odom.build_samples())
+                    node.update_state(state(12, .005, -.35))
+                    self.assertEqual(12, node.motion_feedback()["last_tick"])
+                    self.assertIsNone(node.motion_feedback()["vx_m_s"])
+
+    def test_pausing_during_ingestion_clears_the_sample_before_restart(self):
+        for stop_all in (False, True):
+            with self.subTest(stop_all=stop_all), ThreadPoolExecutor(max_workers=2) as pool:
+                node = self.bundle()._tool_map["leg_odometry"]._node
+                node.set_active(True)
+                gate = node.set_active if stop_all else node.set_leg_odom_active
+                entered, release, stopping = threading.Event(), threading.Event(), threading.Event()
+                update = node._leg_odom.update
+
+                def blocked(*args):
+                    entered.set()
+                    if not release.wait(5):
+                        raise AssertionError("pause did not start")
+                    return update(*args)
+
+                def pause():
+                    stopping.set()
+                    gate(False)
+
+                with patch.object(node._leg_odom, "update", side_effect=blocked):
+                    pending = pool.submit(node.update_state, state(21))
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        stopped = pool.submit(pause)
+                        self.assertTrue(stopping.wait(2))
+                    finally:
+                        release.set()
+                    pending.result(timeout=2)
+                    stopped.result(timeout=2)
+                self.assertIsNone(node._leg_odom.build_samples())
+                gate(True)
+                if stop_all:
+                    self.assertEqual("waiting", node.motion_feedback()["status"])
+                node.update_state(state(22, .01))
+                self.assertIsNone(node.motion_feedback()["vx_m_s"])
+                self.assertEqual(1, node._leg_odom.build_samples()[0]["samples"])
 
     def test_without_a_tick_both_legacy_odometry_streams_keep_integrating(self):
         node = self.bundle()._tool_map["leg_odometry"]._node

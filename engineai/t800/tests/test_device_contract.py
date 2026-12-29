@@ -396,6 +396,8 @@ class DevicePluginContractTests(unittest.TestCase):
                     self.assertTrue(info["dry_run"])
                     self.assertFalse(info["physical_output"])
                     self.assertEqual("odometer_unavailable", info["feedback"]["reason"])
+                    self.assertFalse(info["feedback"]["command_origin_verified"])
+                    self.assertIn("局域网", info["feedback"]["command_origin_warning"])
                     self.assertNotIn("footprint", info["control_interface"])
 
     def test_navi_preview_core_only_subscription_and_rejected_live_request(self):
@@ -421,6 +423,8 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertEqual([0.1, -0.05, 0, 0, 0, 0.15], status["preview"])
         self.assertEqual(1, status["accepted"])
         self.assertEqual([], bundle._motion_interrupt_group.blocking_outputs())
+        self.assertFalse(status["feedback"]["command_origin_verified"])
+        self.assertIn("同域同名", status["feedback"]["command_origin_warning"])
         self.assertFalse(node.publishers)
         result = bundle.dispatch("loco_servo", {"action": "stop"})
         self.assertEqual("idle", result["state"])
@@ -450,6 +454,8 @@ class DevicePluginContractTests(unittest.TestCase):
         measured = info()
         self.assertEqual("passive", measured["motion_task"])
         self.assertTrue(measured["available"])
+        self.assertFalse(measured["command_origin_verified"])
+        self.assertIn("本机", measured["command_origin_warning"])
         self.assertEqual(CONFIG["topics"]["odometry"], measured["source_topic"])
         self.assertEqual({"x": 0.01, "y": -0.02, "yaw": -1.3}, measured["velocity"])
         self.assertEqual({"x": "m/s", "y": "m/s", "yaw": "rad/s"}, measured["units"])

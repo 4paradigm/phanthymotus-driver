@@ -68,6 +68,8 @@ def _copied_sources(dockerfile: Path, *, runtime_only=False):
     return out
 
 
+# These pin the original paths and indirectly loaded adapters. Direct preview
+# imports (including future drivers) are discovered separately below.
 @pytest.mark.parametrize('bundle, location, modules', [
     ('agibot/A3', '/work/agibot/A3', ('loco_servo.py',)),
     ('agibot/AimDK_X2', '/work/agibot/AimDK_X2', ('x2_feedback.py',)),
@@ -146,6 +148,28 @@ def _imports(source):
             yield from (alias.name for alias in node.names)
 
 
+def _preview_importers(context):
+    for source in context.glob('*.py'):
+        if _is_test_module(source.stem) or b'navi_preview' not in source.read_bytes():
+            continue
+        if 'common.control.navi_preview' in _imports(source):
+            yield source.name
+
+
+def test_preview_importers_ship_with_common(tmp_path):
+    # An unshipped adapter cannot be found by walking shipped modules alone.
+    source = tmp_path / 'adapter.py'
+    source.write_text('from common.control.navi_preview import NaviPreview\n')
+    (tmp_path / 'test_adapter.py').write_bytes(source.read_bytes())
+    dockerfile = tmp_path / 'Dockerfile'
+    dockerfile.write_text('FROM base AS build\nCOPY *.py /work/\nFROM base\n')
+    assert _missing_runtime_modules(dockerfile) == [
+        'adapter.py (Navi preview)', 'common/control/navi_preview.py (Navi preview)']
+    with dockerfile.open('a') as stream:
+        stream.write('COPY *.py /work/\nCOPY common/ /work/common/\n')
+    assert _missing_runtime_modules(dockerfile) == []
+
+
 def _sibling_imports(driver_dir: Path, shipped: set) -> dict:
     """`{module: [files that import it]}` for imports of sibling modules.
 
@@ -194,6 +218,10 @@ def _entry_modules(dockerfile: Path) -> set:
 def _missing_runtime_modules(dockerfile: Path):
     copied = _copied_names(dockerfile, runtime_only=True)
     missing = [f'{name} (entry point)' for name in sorted(_entry_modules(dockerfile) - copied)]
+    previews = set(_preview_importers(dockerfile.parent))
+    missing.extend(f'{name} (Navi preview)' for name in sorted(previews - copied))
+    if previews and not {'common/', 'common/control/'} & copied:
+        missing.append('common/control/navi_preview.py (Navi preview)')
     for module, importers in sorted(_sibling_imports(dockerfile.parent, copied).items()):
         if f'{module}.py' not in copied:
             missing.append(f'{module}.py (imported by {", ".join(sorted(importers))})')

@@ -34,7 +34,7 @@
 1. 驱动启动时读 `CONFIG_PATH` 指向的 YAML，缺省用随包 `config.yaml`。已有 `loco_leg` 且未配置 `loco_servo` 时默认启用预览，显式关闭任一卡即隐藏。仅在当前连接实报 `WF_TRON2A_…` 后可搜索，等待 Core 刷新工具列表。固定底座 DACH、足式 SF、未知和断连均不可启动。
 2. 把 Navi 的 **cmd** 输出接到唯一的 `control/velocity` 输入口。请勿接 `head_cmd` 或手臂卡 `loco_servo_arm`。启动校验需有效上层开发模式、IMU 和电机正常、防碰撞开启、柔顺关闭，且无维护或其他运动占用。缺项时只排查，不自动更改设备状态。
 3. 先用 `info` 对照 `control_interface`。仅校验 `motus.control/1` 六维 `twist`，按 `[vx,vy,vz,wx,wy,wz]` 排列，前三轴 m/s，后三轴 rad/s。仅允许前后与偏航。观察 `accepted`、`rejected`、`reason` 和 `preview`。预览限步与限速只用于联调。按[厂家用户手册](https://www.limxdynamics.com/en/documents/844648486841487360)声明总宽 478 mm 的一半和直立高度 1015 mm，未核实前后长度、附件和动态外廓。
-4. `plugins.loco_servo.subscribe_odom` 默认 `false`，此时没有里程计请求，实测速度为 `null`。仅在获准读取时由部署者设为 YAML 布尔 `true`，驱动下次加载配置生效。启动预览且识别主控 2.8.7 或更新版本后，驱动用原连接发一次 `request_enable_odom`，核对设备、请求编号和成功响应后才读 `notify_odom`。不支持或版本不明不猜测数据，不改用关节角或指令推算。订阅期间复用已有反馈机制，关节查询间隔最多 0.1 秒。
+4. `plugins.loco_servo.subscribe_odom` 默认 `false`，此时没有里程计请求，实测速度为 `null`。**启用里程计推送会改变机器人端的上报状态。** 仅在获准更改该状态后由部署者设为 YAML 布尔 `true`，驱动下次加载配置生效。启动预览且识别主控 2.8.7 或更新版本后，驱动用原连接发一次 `request_enable_odom`，核对设备、请求编号和成功响应后才读 `notify_odom`。不支持或版本不明不猜测数据，不改用关节角或指令推算。订阅期间复用已有反馈机制，关节查询间隔最多 0.1 秒。
 5. 查看 `info.feedback`。核对 `state` 和 `axes.vx/vy/wz` 的原值、单位及是否超出指令范围。侧向指令上限为零，侧向实测值按原值显示。`message_age_ms` 是消息年龄，按厂商毫秒时间戳和本地接收时长取较大者，不能验证传感器采样时刻。消息年龄达到 500 ms 标为 `stale`，无反馈、无效、时间冲突、订阅被拒和确认超时分别为 `missing`、`invalid`、`conflict`、`rejected`、`ack_timeout`。时钟未对齐可能导致拒收。电量和姿态单列，急停未知。
 6. 分轴和全零输入应立即清除对应预览量，断流后再次查询应看到零预览。手动下肢请求会暂停预览。暂停保留传感器订阅，停止释放输入并请求关闭本次启用的里程计，`disable_requested` 仅表示已请求关闭。断线会清空会话，恢复后需重新启动。
 

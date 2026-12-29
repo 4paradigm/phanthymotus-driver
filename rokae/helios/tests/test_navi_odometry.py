@@ -235,5 +235,9 @@ def test_preview_axis_diagnostics_without_vmr(stamp, speed, state, axes):
     assert feedback["state"] == state and feedback["available"] == (state == "online")
     assert tuple(feedback[k] for k in ("vx", "vy", "wz")) == axes
     assert feedback["invalid_axes"] == (["vx", "wz"] if state == "invalid_axis" else [])
+    odom = card._snapshot()
+    assert (*odom["velocity"][:2], odom["yaw_speed"]) == axes
+    assert odom["speed_state"] == ("online" if state == "online" else "unavailable")
+    assert not odom["available"]  # No native pose in this fixture.
     assert feedback["pose"]["state"] == "sdk_unavailable" and feedback["pose"]["x_m"] is None
     json.dumps(feedback, allow_nan=False)

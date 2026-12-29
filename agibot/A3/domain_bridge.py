@@ -219,6 +219,9 @@ class _BridgeSubscription:
             if self._reader is not None:
                 self._messages.close()
                 if not self._reader.poll(self.START_TIMEOUT_S):
+                    print(f"[dds-bridge] no Core subscription readiness after "
+                          f"{self.START_TIMEOUT_S:g}s (worker alive={self._process.is_alive()})",
+                          flush=True)
                     raise TimeoutError("Core subscription did not initialize")
                 if self._reader.recv_bytes() != b"ready" or not self._process.is_alive():
                     raise RuntimeError("Core subscription failed during initialization")

@@ -12,6 +12,7 @@ Plugins:
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import io
@@ -706,6 +707,11 @@ class _StatePublisherNode(Node):
         self._active = False
         self._leg_odom_active = self._leg_odom_enabled
         self._lock = threading.Lock()
+        # Serialize DDS integration and pause/reset. Publishers and preview
+        # readers take only _lock, never this longer-lived writer lock.
+        self._ingest_lock = threading.Lock()
+        self._receipts = itertools.count()
+        self._last_receipt = -1
 
         interval = 1.0 / publish_rate_hz
         self._timer = self.create_timer(interval, self._publish)
@@ -717,14 +723,25 @@ class _StatePublisherNode(Node):
         )
 
     def update_state(self, state):
+        # Capture arrival before waiting. Lock acquisition need not be FIFO,
+        # and the legacy odometer accepts packets without a DDS tick.
+        receipt = next(self._receipts)
         now_s = time.monotonic()
         now_ms = int(time.time() * 1000)
-        with self._lock:
-            self._latest_state = state
-            self._latest_state_at_ms = now_ms
-            if self._active:
+        with self._ingest_lock:
+            if receipt <= self._last_receipt:
+                return
+            self._last_receipt = receipt
+            with self._lock:
+                self._latest_state = state
+                self._latest_state_at_ms = now_ms
+                if not self._active:
+                    return
                 enabled = self._leg_odom_active and self._leg_odom is not None
-                planar = self._update_leg_odom(state, now_s, now_ms) if enabled else None
+            # Publish raw state immediately. Keep the last complete preview
+            # until this sample's kinematics and IMU data can be read together.
+            planar = self._update_leg_odom(state, now_s, now_ms) if enabled else None
+            with self._lock:
                 self._motion.update(state, now_s, now_ms, odom_enabled=enabled, planar=planar)
 
     def _update_leg_odom(self, state, now_s, now_ms):
@@ -750,11 +767,15 @@ class _StatePublisherNode(Node):
 
     def set_leg_odom_active(self, active: bool):
         """Enable or pause leg odometry acquisition/publishing while preserving pose."""
-        with self._lock:
-            self._leg_odom_active = bool(active)
+        with self._ingest_lock:
+            with self._lock:
+                if self._leg_odom_active != bool(active):
+                    self._last_receipt = next(self._receipts)
+                self._leg_odom_active = bool(active)
+                if not active:
+                    self._motion.clear_linear()
             if not active and self._leg_odom is not None:
                 self._leg_odom.pause()
-                self._motion.clear_linear()
 
     def _publish_leg_odom(self):
         with self._lock:
@@ -775,12 +796,15 @@ class _StatePublisherNode(Node):
             self._pub_leg_odom.publish(msg_odom)
 
     def set_active(self, active: bool):
-        with self._lock:
-            self._active = bool(active)
-            if not active:
-                self._motion = AdamFeedback()
-                if self._leg_odom is not None:
-                    self._leg_odom.pause()
+        with self._ingest_lock:
+            with self._lock:
+                if self._active != bool(active):
+                    self._last_receipt = next(self._receipts)
+                self._active = bool(active)
+                if not active:
+                    self._motion = AdamFeedback()
+            if not active and self._leg_odom is not None:
+                self._leg_odom.pause()
 
     def _publish(self):
         with self._lock:

@@ -2103,6 +2103,11 @@ def navi_feedback(odometer: OdometerPlugin | None, state: StatePlugin | None) ->
     mode = state.motion_state_snapshot() if state is not None else {}
     result = {
         "available": False,
+        "command_origin_verified": False,
+        "command_origin_warning": (
+            "Core 域的 CycloneDDS 话题可能在局域网内跨机器人可见。"
+            "同域同名的速度指令可能来自其他机器人，无法确认由本机发出。"
+        ),
         "velocity": {"x": None, "y": None, "yaw": None},
         "units": {"x": "m/s", "y": "m/s", "yaw": "rad/s"},
         "motion_task": None if mode.get("stale", True) else mode.get("current_motion_task") or None,

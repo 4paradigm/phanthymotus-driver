@@ -18,7 +18,7 @@ import threading
 import time
 
 
-def make_loco_servo(plugin_config, namespace, executor, client):
+def make_loco_servo(executor, client):
     """只给预览卡读取缓存的能力，绝不调用运动接口或同步查询子进程。"""
     from common.control.navi_preview import NaviPreview, ros_subscription
     from go1_sdk_client import velocity_report

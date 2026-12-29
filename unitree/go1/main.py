@@ -144,7 +144,7 @@ class Go1Bundle:
         preview = pc.get("loco_servo")
         if isinstance(preview, dict) and preview.get("enabled", True) is True:
             import controllers
-            self._plugins.append(controllers.make_loco_servo(preview, namespace, executor, client))
+            self._plugins.append(controllers.make_loco_servo(executor, client))
             print("[bundle] loco_servo loaded (preview only)")
 
         if pc.get("loco", {}).get("enabled", False):

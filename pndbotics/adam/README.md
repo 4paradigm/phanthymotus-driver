@@ -13,6 +13,6 @@
 - 先确认 `dry_run=true`、`physical_output=false`。出现 `ready` 表示订阅已建立。收到 Navi 的有效 `motus.control/1`、`twist` 帧后，`accepted` 增加。检查 `preview` 的顺序为 `[vx, vy, vz, wx, wy, wz]`，线速度单位 m/s，角速度单位 rad/s。只预览前后与偏航，横移能力未确认。限制仅用于预览，未声明实测车身尺寸。
 - 再看 `feedback`。机身缓存与预览独立更新。检查 `dds_reader_available`、`status`、`last_tick` 和 `receipt_age_ms`。接收时间由本机记录，真实采样年龄未知，`sample_age_ms` 为 `null`。接收超过 500 ms 时，沿用腿部里程计的时效窗口，返回 `stale`，三轴均未知。重复、倒序、缺失或非法的 `tick` 不更新诊断时间，也不再生成新的腿部里程计样本。
 - 核对 `wz_rad_s`，它取自 IMU 陀螺仪 Z 轴。有效姿态以归一化 `quaternion_wxyz` 表示。Adam Pro 启用 `leg_odometry` 且具有连续有效的关节、姿态和时间差时，`vx_m_s` 与 `vy_m_s` 给出本帧腿部运动学估计，精度未验证。ROS 里的里程计使用窗口均值，两者可能有差异。停用里程计仍可查看 IMU。未知值为 `null`，不可当作零速。
-- 最后检查拒绝和断流。多路输入或请求 `dry_run=false` 会报错。错来源、过期等帧使 `rejected` 增加并清空预览。输入断流超过有效期，下一次 `info` 显示归零。暂停清空预览，恢复等待新帧，停止释放订阅。预览归零不能证明机器人已停稳。
+- 最后检查拒绝和断流。多路输入或请求 `dry_run=false` 会报错。错来源等协议错误使 `rejected` 增加并清空预览。迟到、重复或乱序时查看 `dropped` 和 `last_drop_reason`，这些帧不会清空或延长上一帧的预览。有效期一到，下一次 `info` 显示归零。暂停清空预览，恢复等待新帧，停止释放订阅。预览归零不能证明机器人已停稳。
 
 离线测试使用合成传感器数据、模拟控制器和隔离 ROS 2 回环。真实机身反馈、目标固件、部署镜像及现场画布尚未验证。

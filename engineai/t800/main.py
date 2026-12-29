@@ -254,8 +254,9 @@ class T800DeviceBundle:
         if isinstance(preview, dict) and preview.get("enabled", True) is True:
             from common.control.navi_preview import NaviPreview, ros_subscription
 
-            # No robot-domain transport or output ownership. Disabled or failed
-            # feedback providers must stay unavailable, even if partly started.
+            # Core and robot contexts share the process CycloneDDS interface.
+            # A Core-only subscription does not verify which host sent cmd.
+            # Only read cached feedback from successfully started providers.
             odometer = instances.get("odometer")
             self._plugins.append(NaviPreview(
                 "众擎 T800",

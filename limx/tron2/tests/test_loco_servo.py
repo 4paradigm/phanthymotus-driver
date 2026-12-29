@@ -153,9 +153,14 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
                 await self.start()
             self.assertFalse(self.bus.active)
             self.ws.send_json.assert_not_called()
+        self.make(serial=WF)
+        self.assertIn('loco_servo', [t['name'] for t in self.adapter.tools()])
         self.r.disconnect('offline')
+        self.assertNotIn('loco_servo', [t['name'] for t in self.adapter.tools()])
         with self.assertRaises(ValueError):
             await self.start()
+        self.assertFalse(self.bus.active)
+        self.ws.send_json.assert_not_called()
 
     async def test_refused_ros_cleanup_requires_explicit_stop_before_restart(self):
         self.assertEqual('ready', (await self.start())['state'])

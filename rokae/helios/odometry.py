@@ -174,19 +174,25 @@ class HeliosOdometry:
         with self._lock:
             return self._snapshot()
 
+    @staticmethod
+    def _speed_sample(snap):
+        """Use one axis validity rule for both the preview and odometry."""
+        raw = snap["speed_feedback"] if snap["available"] else None
+        speed = raw.get("speed") if raw else None
+        invalid = [] if speed is None else [k for k, v in zip(SPEED_AXES, speed) if v is None]
+        return raw, speed, invalid
+
     def preview_feedback(self):
         """Never start a worker, renew a sample or infer speed from pose/commands."""
         snap = self.client.snapshot()
-        sample = snap["speed_feedback"] if snap["available"] else None
+        sample, speed, invalid = self._speed_sample(snap)
         state = snap["state"]
-        speed = None
         if sample is not None:
-            speed = sample["speed"]
             if sample["source_stamp_ms"] is None:
                 state = "invalid_timestamp"
             elif speed is None:
                 state = "missing_speed"
-            elif None in speed:
+            elif invalid:
                 state = "invalid_axis"
         axes = dict(zip(SPEED_AXES, speed)) if speed is not None else dict.fromkeys(SPEED_AXES)
         pose = self._native.snapshot()
@@ -194,7 +200,7 @@ class HeliosOdometry:
             "source": "AGVInfo.current_state.speed", "frame": "body",
             "units": {"vx": "m/s", "vy": "m/s", "wz": "rad/s"}, **axes,
             "state": state, "available": state == "online" and speed is not None,
-            "invalid_axes": [axis for axis, v in axes.items() if v is None] if speed is not None else [],
+            "invalid_axes": invalid,
             "conflict_axes": snap.get("conflict_axes", []),
             "timestamp_source": "driver_receive", "age_ms": snap["age_ms"],
             "stale_after_ms": self.client.stale_timeout * 1000,
@@ -212,11 +218,10 @@ class HeliosOdometry:
 
     def _snapshot(self):
         snap = self.client.snapshot()
-        raw = snap["speed_feedback"] if snap["available"] else None
-        speed = raw.get("speed") if raw else None
+        raw, speed, invalid = self._speed_sample(snap)
         vx, vy, wz = speed if speed is not None else (None, None, None)
         native = self._native.snapshot()
-        speed_available = all(value is not None for value in (vx, vy, wz))
+        speed_available = speed is not None and not invalid
         available = native is not None and speed_available
         return {
             "position": [native["x"], native["y"], None] if native else None,

@@ -102,7 +102,12 @@ def test_preview_never_touches_motion_or_snapshot_rpc(modules, monkeypatch, clie
     assert data["wz_rad_s"] == -.092 and data["mode"] == 2 and data["gait_type"] == 1
     assert data["estop"] is None and data["control_owner"] is None
     listeners[TOPIC](json.dumps(msg))
+    assert call("info")["dropped"] == 1
+    assert call("info")["rejected"] == 0
+    assert call("info")["preview"] == msg["values"]
+    listeners[TOPIC](json.dumps(dict(msg, seq=2, frame_id="map")))
     assert call("info")["rejected"] == 1
+    assert call("info")["preview"] == [0.] * 6
     assert call("stop")["state"] == "idle" and not listeners
     bundle.stop_all()
 

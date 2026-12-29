@@ -76,7 +76,10 @@ def test_bridge_start_requires_worker_confirmation(monitored, topic, monkeypatch
     card, bridge = monitored
     if topic == "/timeout":
         monkeypatch.setattr(domain_bridge._BridgeSubscription, "START_TIMEOUT_S", .1)
-    assert card.dispatch("start", {"input_topic": topic})["state"] == "error"
+    result = card.dispatch("start", {"input_topic": topic})
+    assert result["state"] == "error"
+    if topic == "/timeout":
+        assert "初始化超时" in result["message"]
     assert not bridge._subscriptions
     info = card.dispatch("info", {})
     assert info["state"] == "idle" and info["topic_in"] == []
