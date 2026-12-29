@@ -724,7 +724,11 @@ labels may differ. Conflicting frame-rate/resolution requests report an error;
 stop other users before changing shared capture settings. Stopping one instance
 removes only its publication routes; stopping the last releases the device.
 
-Route updates are acknowledged after any in-flight publication completes.
+During a cold start, route changes wait for the listener only within the
+remaining 12-second startup window of the original capture process. Listener
+readiness does not imply frame readiness. Each route change then has 2 seconds
+from sending the revision to receive a matching acknowledgement. The worker
+acknowledges changes only after any in-flight publication completes.
 After a successful stop returns, that instance receives no new publications;
 DDS messages already queued in transport/subscribers cannot be retracted. An
 unresponsive worker is closed after a bounded route-update timeout, and the
