@@ -141,10 +141,17 @@ class TestDirectDock:
             legacy.dispatch("start_charging", {})
         self.request.assert_not_called()
 
-    def test_standard_charging_is_dangerous(self):
+    def test_standard_charging_exit_only_is_dangerous(self):
         self.nodes.charging = None
-        schema = device.M20ChargePlugin(self.nodes, None).get_tool()["inputSchema"]
+        legacy = device.M20ChargePlugin(self.nodes, None)
+        schema = legacy.get_tool()["inputSchema"]
         assert schema["x-is-dangerous"] and "confirm_at_dock" not in schema["properties"]
+        assert schema["properties"]["action"]["enum"] == ["stop_charging"]
+        assert set(schema["x-action-params"]) == {"stop_charging"}
+        for action in ("start_charging", "reset"):
+            with pytest.raises(RuntimeError, match="unavailable on Standard"):
+                legacy.dispatch(action, {"confirm": True, "confirm_at_dock": True})
+        self.request.assert_not_called()
 
     def test_cache_preserves_receive_time_and_invalidates_disconnect(self):
         native = self.nodes.native

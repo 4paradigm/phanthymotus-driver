@@ -320,22 +320,17 @@ class HibernateCardTests(unittest.TestCase):
             "motion_command_failed", action="stand", transport="ros2", error="chassis_busy",
         )
 
-    def test_sleep_interlock_blocks_docking_but_allows_reset_and_lights(self):
+    def test_sleep_interlock_blocks_exit_and_unguarded_charging_but_allows_lights(self):
         self.nodes.sleep_interlock = True
         self.native.request.return_value = reply({"ErrorCode": 0})
         charging = device.M20ChargePlugin(self.nodes, None)
-        for action in ("start_charging", "stop_charging"):
-            self.assertEqual("sleep_not_cleared", charging.dispatch(action, {})["reason"])
-        self.assertEqual([
-            call(1101, 7, None),
-            call(1101, 7, None),
-        ], self.native.request.call_args_list)
-        self.native.request.reset_mock()
-        charging.dispatch("reset", {})
-        self.native.request.assert_called_once_with(2, 24, {"Charge": 2}, before_send=None, write_lock=None)
+        for action in ("start_charging", "reset"):
+            with self.assertRaisesRegex(RuntimeError, "unavailable on Standard"):
+                charging.dispatch(action, {"confirm_at_dock": True, "confirm": True})
+        self.native.request.assert_not_called()
+        self.assertEqual("sleep_not_cleared", charging.dispatch("stop_charging", {})["reason"])
+        self.native.request.assert_called_once_with(1101, 7, None)
         self.assertTrue(self.nodes.sleep_interlock)
-        with self.nodes.chassis_command_lock:
-            self.assertEqual("chassis_busy", charging.dispatch("reset", {})["reason"])
         self.native.request.reset_mock()
         lights = device.M20LightsPlugin(self.nodes)
         result = lights.dispatch("lights", {"front": "off", "rear": "off"})

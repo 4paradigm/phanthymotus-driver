@@ -801,9 +801,12 @@ class M20ChargePlugin:
     def get_tool(self):
         actions = {"start_charging": ([], "进桩充电"), "stop_charging": ([], "退出充电"), "reset": ([], "异常时强制复位")}
         description = "山猫 M20 选配自主充电（机器人需已位于充电桩前）"
-        if self.controller is not None and not self.controller.enabled:
+        if self.controller is None or not self.controller.enabled:
             actions = {"stop_charging": ([], "退出充电，现场确认后方净空")}
-            description += "；Pro 自动充电未启用，进桩与复位不可用。请查询 auto_charge.status 了解启用条件。"
+            if self.controller is None:
+                description += "；Standard 未提供已验证的进桩及复位保护检查，暂仅支持退出充电。"
+            else:
+                description += "；Pro 自动充电未启用，进桩与复位不可用。请查询 auto_charge.status 了解启用条件。"
         schema = action_schema(
             actions,
             {"transport": {"type": "string", "enum": ["native", "ros2"], "default": "native"}},
@@ -828,14 +831,16 @@ class M20ChargePlugin:
             raise ValueError(f"Unsupported charging action: {action}")
         transport = args.get("transport", "native")
         controller = self.controller
-        if action in ("start_charging", "reset") and controller is not None:
+        if action in ("start_charging", "reset"):
+            if controller is None:
+                raise RuntimeError("guarded docking/reset unavailable on Standard M20")
             command = "dock" if action == "start_charging" else "reset"
             return controller.legacy_command(command, transport, args)
         # Only exit remains available without the Pro controller's guarded checks.
         if action == "stop_charging" and controller is not None and controller.enabled:
             return controller.cancel(transport)
         return self.nodes.run_motion(
-            self.nodes.send_charge, values[action], transport, allow_while_asleep=action == "reset",
+            self.nodes.send_charge, values[action], transport,
         )
 
 

@@ -193,6 +193,14 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         cards = bundle.get_all_tools()
                         extra = {"odometry", "navigation", "gas_sensor", "auto_charge"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
+                        charging_schema = next(c["inputSchema"] for c in cards if c["name"] == "charging")
+                        self.assertEqual({"start_charging", "stop_charging", "reset"} if opt_in else {"stop_charging"},
+                                         set(charging_schema["properties"]["action"]["enum"]))
+                        if variant == "standard":
+                            for action in ("start_charging", "reset"):
+                                with self.assertRaisesRegex(RuntimeError, "unavailable on Standard"):
+                                    bundle.dispatch("charging", {"action": action, "confirm_at_dock": True, "confirm": True})
+                            native.request.assert_not_called()
                         for plugin in plugins:
                             if isinstance(plugin, (device.M20HibernatePlugin, device.M20MotionPlugin,
                                                    device.M20ProNavigationPlugin)):

@@ -418,16 +418,22 @@ class LynxM20ContractTests(unittest.TestCase):
                     nodes.stop_velocity.assert_not_called()
                 nodes.close.assert_not_called()
 
-    def test_charging_actions_have_distinct_names_and_keep_protocol(self):
+    def test_standard_charging_only_exits_with_existing_protocol(self):
         from unittest.mock import Mock
         nodes = FakeNodes()
         nodes.native = Mock()
+        nodes.charge_pub = Mock()
         plugin = m20.M20ChargePlugin(nodes, None)
         actions = plugin.get_tool()["inputSchema"]["properties"]["action"]["enum"]
-        self.assertEqual({"start_charging", "stop_charging", "reset"}, set(actions))
-        for action, value in (("start_charging", 1), ("stop_charging", 0), ("reset", 2)):
-            plugin.dispatch(action, {"transport": "native"})
-            nodes.native.request.assert_called_with(2, 24, {"Charge": value}, before_send=None, write_lock=None)
+        self.assertEqual({"stop_charging"}, set(actions))
+        for action in ("start_charging", "reset"):
+            for transport in ("native", "ros2"):
+                with self.subTest(action=action, transport=transport), self.assertRaisesRegex(RuntimeError, "unavailable on Standard"):
+                    plugin.dispatch(action, {"transport": transport, "confirm_at_dock": True, "confirm": True})
+        nodes.native.request.assert_not_called()
+        nodes.charge_pub.publish.assert_not_called()
+        plugin.dispatch("stop_charging", {"transport": "native"})
+        nodes.native.request.assert_called_once_with(2, 24, {"Charge": 0}, before_send=None, write_lock=None)
         nodes.native.reset_mock()
         with self.assertRaises(ValueError):
             plugin.dispatch("unknown", {})
