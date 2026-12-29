@@ -14,6 +14,19 @@ FRAME_BYTES = 640  # 20 ms, mono, signed 16-bit little endian, 16 kHz
 SYNC_WAIT = 1.5
 
 
+class AudioConfigError(ValueError):
+    """Safe, driver-defined configuration diagnostic."""
+
+
+class AudioDeviceError(OSError):
+    """Safe, driver-defined ISAPI diagnostic."""
+
+
+def public_error(exc):
+    # Network/library errors may contain credentials, paths, URLs or raw XML.
+    return str(exc) if isinstance(exc, (AudioConfigError, AudioDeviceError)) else type(exc).__name__
+
+
 def card_config(config, name):
     section = config.get(name, {})
     if isinstance(section, dict) and env_flag(f"M20_{name.upper()}_ENABLED", section.get("enabled") is True):
@@ -50,6 +63,7 @@ class AudioActions:
         self._start_cancel = threading.Event()
         self._pending = set()
         self._gate = CompletionGate()
+        self._last_completion = None
 
     def start(self):
         # Bundle startup must not open a microphone or playback session.
@@ -65,6 +79,8 @@ class AudioActions:
         with self._start_intent_lock:
             if action in ("info", self.PREFIX):
                 result = self._info()
+                if self._last_completion:
+                    result["last_completion"] = dict(self._last_completion)
                 if self._pending:
                     result["state"] = "stopping" if "stop" in self._pending else "starting"
                 return result
@@ -99,7 +115,7 @@ class AudioActions:
                     else:
                         result.update(self._start_action(args, cancel))
             except Exception as exc:
-                result.update(state="error", error=type(exc).__name__)
+                result.update(state="error", error=public_error(exc))
             with self._start_intent_lock:
                 cancelled = action == "start" and cancel.is_set()
                 self._pending.remove(action)
@@ -109,7 +125,9 @@ class AudioActions:
                 status = "error" if result.get("state") == "error" else "completed"
                 if cancelled and status == "completed":
                     status = "cancelled"
-                acp_notify(action_id, status, result, self.PREFIX, retries=2, verify_hostname=True)
+                delivered = acp_notify(action_id, status, result, self.PREFIX, retries=2, verify_hostname=True)
+                with self._start_intent_lock:
+                    self._last_completion = {"action_id": str(action_id), "status": status, "delivered": delivered}
 
         try:
             threading.Thread(target=run, name=action_id, daemon=True).start()

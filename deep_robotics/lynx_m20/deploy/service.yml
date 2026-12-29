@@ -4,6 +4,14 @@ deep-robotics-lynx-m20:
   network_mode: host
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # Mount only the installer-managed public Core certificate for ACP.
+    # Never expose the CA directory or create a directory at a missing file.
+    - type: bind
+      source: /opt/phanthy-motus/data/certs/cert.pem
+      target: /opt/phanthy-motus/data/certs/cert.pem
+      read_only: true
+      bind:
+        create_host_path: false
     # Fixed driver-local directory: env_file is container environment, not
     # Compose path interpolation. An unprovisioned robot gets an empty bind.
     - type: bind
@@ -17,8 +25,7 @@ deep-robotics-lynx-m20:
   environment:
     - ROS_DOMAIN_ID=42
     - ROS_NAMESPACE=lynx_m20
-    # Public Core CA in the optional read-only audio directory, never a private key.
-    - AGENT_CORE_CA_CERT=/run/secrets/hikvision/agent_core_ca.pem
+    - AGENT_CORE_CA_CERT=/opt/phanthy-motus/data/certs/cert.pem
     - M20_MODEL_VARIANT
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
     - M20_CORE_FASTDDS_PROFILE=/opt/phanthy-motus/dds-local.xml

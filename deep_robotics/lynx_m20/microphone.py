@@ -3,7 +3,7 @@
 import time
 
 from common.vendor_runtime import action_schema, tool
-from deep_robotics.lynx_m20.audio_common import AudioActions, FORMAT, FRAME_BYTES, MESSAGE_TYPE
+from deep_robotics.lynx_m20.audio_common import AudioActions, public_error, FORMAT, FRAME_BYTES, MESSAGE_TYPE
 
 CAPTURE_BYTES = 2 * FRAME_BYTES  # 640 samples, above the Core ASR minimum of 512.
 
@@ -111,7 +111,7 @@ class HikvisionMicrophonePlugin(AudioActions):
                     "topic_out": self.get_tool()["topic_out"]}
         except Exception as exc:
             self._set_publishing(False)
-            self.error = type(exc).__name__
+            self.error = public_error(exc)
             return {**self._info(), "state": "error"}
 
     def stop(self, *, cancel_pending=True):

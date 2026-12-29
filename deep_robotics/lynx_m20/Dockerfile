@@ -14,13 +14,13 @@ RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -
     mv /tmp/deep-robotics-msg-unpacked/deep-robotics-msg-${DEEP_ROBOTICS_MSG_REV} /lynx_m20_ws/src/deep-robotics-msg && \
     . /opt/ros/humble/setup.sh && cd /lynx_m20_ws && colcon build --packages-select drdds && \
     rm -rf /tmp/deep-robotics-msg.zip /tmp/deep-robotics-msg-unpacked
-RUN /bin/bash -c 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && python3 -B -c "from audio_msgs.msg import AudioChunk; AudioChunk()"'
 WORKDIR /work
 COPY common/ /work/common/
 COPY main.py device.py basic_server.py domain_bridge.py m20_model.py battery.py battery_plugin.py gas_sensor.py config.yaml driver.yaml fastdds-robot.xml.in audio_common.py hikvision_audio.py hikvision_client.py microphone.py /work/deep_robotics/lynx_m20/
 COPY resource/ /work/deep_robotics/lynx_m20/resource/
 COPY deploy/ /deploy/
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 RCUTILS_COLORIZED_OUTPUT=0 PYTHONUNBUFFERED=1 PYTHONPATH=/work
+RUN /bin/bash -c 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && python3 -B -c "from audio_msgs.msg import AudioChunk; AudioChunk(); from deep_robotics.lynx_m20 import audio_common, hikvision_audio, microphone"'
 EXPOSE 15716
 # Source the shared AudioChunk workspace even when a launcher overrides the ROS entrypoint.
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /lynx_m20_ws/install/setup.bash && python3 /work/deep_robotics/lynx_m20/main.py"]

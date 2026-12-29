@@ -33,7 +33,7 @@ class Tests(unittest.TestCase):
         with patch.object(card, "_open", side_effect=lambda *a, **k: (
                 release.wait(2), {"state": "running"})[1]), \
                 patch.object(audio_common, "SYNC_WAIT", 0.02), \
-                patch.object(audio_common, "acp_notify", side_effect=lambda *a, **k: notified.set()) as notify:
+                patch.object(audio_common, "acp_notify", side_effect=lambda *a, **k: notified.set() or False) as notify:
             self.assertIn("start", card.get_tool()["inputSchema"]["x-completion"]["actions"])
             result = card.dispatch("start", {"input_topic": "/pcm"})
             self.assertEqual("starting", result["state"])
@@ -49,6 +49,9 @@ class Tests(unittest.TestCase):
             self.assertTrue(notified.wait(1))
             notify.assert_called_once()
             self.assertEqual((result["action_id"], "completed"), notify.call_args.args[:2])
+            self.assertTrue(wait_for(lambda: card.dispatch("info", {}).get("last_completion")))
+            completion = card.dispatch("info", {})["last_completion"]
+            self.assertEqual(("completed", False), (completion["status"], completion["delivered"]))
 
     def test_stream_failure_invalidates_publisher_and_partial_chunk(self):
         card = self.card()
@@ -69,6 +72,29 @@ class Tests(unittest.TestCase):
             self.assertEqual("error", card.dispatch("info", {})["state"])
             card.publisher.set_active.assert_called_with(False)
             card.publisher.publish.assert_not_called()
+
+    def test_failure_callback_waiting_for_card_lock_cannot_block_stop(self):
+        card = self.card()
+        fail = threading.Event()
+
+        def receive(stop, emit):
+            fail.wait(2)
+            raise OSError("test failure")
+
+        card.audio.transport.receive = receive
+        with patch.dict(sys.modules, modules()):
+            card.prepare_core()
+            self.addCleanup(card.stop)
+            self.assertEqual("running", card.dispatch("start", {})["state"])
+            with card.lock:
+                worker = card.audio._workers["rx"][0]
+                fail.set()
+                self.assertTrue(wait_for(lambda: card.audio.info("rx")["state"] == "error"))
+                self.assertTrue(worker.is_alive())
+                with patch.object(worker, "join", side_effect=AssertionError("callback must not be joined")):
+                    self.assertEqual("idle", card.stop()["state"])
+            worker.join(1)
+            self.assertFalse(worker.is_alive())
 
     def test_contract(self):
         card=self.card()
