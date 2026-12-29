@@ -1759,12 +1759,20 @@ class S10RelativeMovePlugin:
                 request = self.lio_enable.status()
             return {**result, 'enable_service_visible': visible, 'request': request,
                     'enable_on_prepare': self.lio_on_prepare, 'enable_on_start': self.lio_on_start}
-        if action == 'enable_lio':
+        if action in {'prepare', 'enable_lio'}:
             error = _confirmation_error(action, args)
             if error:
                 return error
-            if set(args) - {'action', 'confirm', '_tool_name'}:
-                return {'ok': False, 'code': 'INVALID_ARGUMENT', 'error': 'enable_lio accepts only confirm'}
+            # Canvas hides unused fields but serializes the speed select anyway.
+            # Only tolerate a known tier; never consume it or accept motion targets.
+            speed = args.get('speed', 'normal')
+            if not isinstance(speed, str) or speed not in relative_move.SPEEDS:
+                return {'ok': False, 'code': 'INVALID_ARGUMENT', 'error': 'invalid speed tier'}
+            extra = set(args) - {'action', 'confirm', '_tool_name', 'speed'}
+            if extra:
+                return {'ok': False, 'code': 'INVALID_ARGUMENT',
+                        'error': f'{action}: clear unrelated fields: {", ".join(sorted(extra))}'}
+        if action == 'enable_lio':
             with self.servo.chassis_lifecycle:
                 if self.servo.base_in_use():
                     return {'ok': False, 'code': 'BASE_BUSY'}
@@ -1790,8 +1798,6 @@ class S10RelativeMovePlugin:
         if action not in {'prepare', 'move', 'rotate'}:
             return None
         preparing = action == 'prepare'
-        if preparing and set(args) - {'action', '_tool_name', 'confirm'}:
-            return {'ok': False, 'code': 'INVALID_ARGUMENT', 'error': 'prepare accepts only confirm'}
         try:
             goal = None if preparing else relative_move.target(action, args)
         except ValueError as exc:
@@ -1804,9 +1810,10 @@ class S10RelativeMovePlugin:
                 action != 'rotate' or abs(goal[2]) > math.radians(relative_move.TEST_ANGLE_DEG)):
             return {'ok': False, 'code': 'ROTATION_TEST_ONLY',
                     'error': 'Commissioning only permits rotate with magnitude 5–15 degrees'}
-        error = _confirmation_error(action, args)
-        if error:
-            return error
+        if not preparing:
+            error = _confirmation_error(action, args)
+            if error:
+                return error
         with self.servo.chassis_lifecycle:
             if self.servo.base_in_use():
                 return {'ok': False, 'code': 'BASE_BUSY', 'error': 'stop other base tasks first'}

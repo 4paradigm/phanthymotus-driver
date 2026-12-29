@@ -413,6 +413,28 @@ def test_prepare_single_action_in_order_then_no_velocity(prep):
     assert result['stage'] == 'ready' and result['sent'] == ['stand_up', 'mode', 'gait']
 
 
+@pytest.mark.parametrize('speed', ['slow', 'normal', 'fast'])
+def test_canvas_hidden_speed_does_not_block_prepare(prep, speed):
+    bundle = DriverBundle([prep.card])
+    # The Canvas select has a value even when hidden by x-action-params.
+    assert 'speed' not in prep.card.get_tool()['inputSchema']['x-action-params']['prepare']['params']
+    result = bundle.dispatch('loco_relative_move', {'action': 'prepare', 'confirm': True, 'speed': speed})
+    assert result['state'] == 'accepted'
+    prep.card.dispatch('stop_move', {})
+    assert not prep.native.writes
+
+
+@pytest.mark.parametrize('action', ['prepare', 'enable_lio'])
+def test_canvas_hidden_speed_never_substitutes_for_consent_or_permits_other_fields(prep, action):
+    bundle = DriverBundle([prep.card])
+    for extras in ({'confirm': False}, {'confirm': 'true'}, {'speed': 'turbo'}, {'speed': []},
+                   {'command': 0}, {'x_m': .2}, {'y_m': 0}, {'angle_deg': 10}, {'unknown': True}):
+        args = {'action': action, 'confirm': True, 'speed': 'slow', **extras}
+        result = bundle.dispatch('loco_relative_move', args)
+        assert result['code'] == 'INVALID_ARGUMENT'
+    assert not prep.native.writes and not prep.motion.is_moving()
+
+
 def test_prepare_already_ready_skips_all_writes(prep):
     prep.nodes.motion_state, prep.nodes.gait_state = 17, 12290
     prep.native.basic['ControlUsageMode'] = 1
@@ -727,6 +749,16 @@ def test_lio_rechecks_graph_and_non_polled_velocity_samples(commissioning, rig, 
     c.tick()
     assert not c.requests
     c.card.stop()
+
+
+def test_canvas_hidden_speed_keeps_lio_guards(commissioning):
+    c = commissioning
+    result = DriverBundle([c.card]).dispatch('loco_relative_move',
+        {'action': 'enable_lio', 'confirm': True, 'speed': 'slow'})
+    assert result['state'] == 'waiting' and not c.requests
+    c.card.dispatch('stop_move', {})
+    c.tick(20)
+    assert not c.requests
 
 
 def test_manual_lio_enable_separates_reply_from_ready(commissioning, rig):
