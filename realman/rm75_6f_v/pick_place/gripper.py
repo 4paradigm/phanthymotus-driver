@@ -5,6 +5,8 @@ import time
 
 from .motion import FeedbackPending
 
+POSITION_TOLERANCE = 5
+
 
 class Gripper:
     def __init__(self, client, motion, send, check):
@@ -88,7 +90,7 @@ class Gripper:
         while True:
             state = self.state()
             actual, speed, status = (state[k][0] for k in ("pos", "speed", "dof_state"))
-            at_target = abs(actual - position) <= 5 and status == 2 and abs(speed) <= 1
+            at_target = abs(actual - position) <= POSITION_TOLERANCE and status == 2 and abs(speed) <= 1
             stable = stable + 1 if at_target and (previous is None or abs(actual - previous) <= 2) else 0
             previous = actual
             checks += 1

@@ -10,7 +10,7 @@ from hardware import motion_speed_limit
 from numeric import is_finite_number
 from pick_place.completion import Completion
 from pick_place.geometry import positions
-from pick_place.gripper import Gripper
+from pick_place.gripper import POSITION_TOLERANCE, Gripper
 from pick_place.inputs import MAX_FRAME_AGE, ObservationInputs
 from pick_place.motion import ObservationMotion, pose_close
 from pick_place.observation import make_observation
@@ -52,9 +52,8 @@ def _motion_seconds(safety):
 
 
 def _grip_confirmed(before, after):
-    # The ZX travel endpoints are 0 and 1000. Use the pick card's endpoint tolerance.
-    return all(5 < state["pos"][0] < 995 and abs(state["speed"][0]) <= 1
-               for state in (before, after))
+    return all(POSITION_TOLERANCE < state["pos"][0] < 1000 - POSITION_TOLERANCE
+               and abs(state["speed"][0]) <= 1 for state in (before, after))
 
 
 def _profile(vision, target, safety, motion_config):
@@ -397,7 +396,7 @@ class WeighPlugin:
                       "first": scale.stats(zero), "second": scale.stats(check),
                       "code": "unstable" if noisy else scale.measure(check).get("code", "force_change")}
         if config is None:
-            return error_result("inputs_unavailable", "视觉未启动，已读取静态力数据",
+            return error_result("inputs_unavailable", "视觉称重未就绪，已读取静态力数据",
                                 moved=False, force_check=diagnostic)
         if noisy:
             return error_result("unstable_tare", "静态力读数波动较大", moved=False, force_check=diagnostic)
@@ -448,7 +447,7 @@ class WeighPlugin:
             cycle = config = None
             if action == "prepare":
                 _motion_seconds(self.safety)
-            if self.inputs.info()["fresh"]:
+            if self.inputs.info()["fresh"] and (action == ACTION or self.vision.get("enabled") is True):
                 config, item, station = self._station_profile(target)
                 if action == ACTION:
                     cycle = _Cycle(self, target, config, item, station, wait_s)

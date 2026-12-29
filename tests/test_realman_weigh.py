@@ -290,6 +290,28 @@ class CardTests(unittest.TestCase):
                     self.assertIn("max_motion_seconds", reply["error"])
         self.card.arm.motion_lock.acquire.assert_not_called()
 
+    def test_prepare_checks_force_with_live_inputs_and_vision_disabled(self):
+        self.configure_station()
+        self.card.vision["enabled"] = False
+        with patch.object(WristScale, "sample", side_effect=[window(2), window(2.1)]):
+            reply = self.card.dispatch("prepare", {"confirm": True})
+        self.assertEqual(reply["code"], "inputs_unavailable")
+        self.assertFalse(reply["moved"])
+        self.assertEqual(reply["force_check"]["first"]["force_n"][2], 2)
+        self.assertEqual(reply["force_check"]["second"]["force_n"][2], 2.1)
+        self.card.arm.motion_lock.release.assert_called_once()
+        result = self.card.dispatch("weigh", {"target": "pear", "confirm_motion": True})
+        self.assertEqual(result["code"], "vision_disabled")
+        self.card.arm.command.assert_not_called()
+
+    def test_grip_confirmation_excludes_both_endpoints(self):
+        held = {"pos": [500], "speed": [0]}
+        for position, expected in ((5, False), (6, True), (994, True), (995, False)):
+            with self.subTest(position=position):
+                state = {"pos": [position], "speed": [0]}
+                self.assertEqual(weigh._grip_confirmed(state, held), expected)
+                self.assertEqual(weigh._grip_confirmed(held, state), expected)
+
     def test_prepare_unstable_tare(self):
         self.configure_station()
         noisy = replace(window(2), force_span_n=.31)

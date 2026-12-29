@@ -34,17 +34,17 @@
 
 Jetson 与 RM75-6F-V，按 VOP 标签选择目标，沿用 `vision_pick_and_drop` 的抓取设置。
 
-2026-12-29，3:10:48 以 10% 速度启动空爪任务 `weigh_50173924f4f54ee2a4147c1451c6bf16`，13:10:49 在 `move_to_observation` 阶段调用 `stopmotion`。
+2026-12-29，13:10:48 以 10% 速度启动空爪任务 `weigh_50173924f4f54ee2a4147c1451c6bf16`，13:10:49 在 `move_to_observation` 阶段调用 `stopmotion`。
 
 13:10:50 任务已取消（`status=cancelled`、`valid=false`、`recovery_required=false`），卡片空闲，视觉订阅有效。缓停后间隔 0.55 秒读取两次关节角，最大差值为 0.008°。
 
-2026-12-29，称重时间按 PhanthyMotus 原始日志校正。14:04:34 执行 `weigh`（`target=orange`），14:05:22 完成，耗时 48 秒。14:06:06 读取 **68.2 克**，机械臂已回程，夹爪已合上。
+称重任务 `weigh_7dfbaa3c4b0b44cbbddf2b653e99c33e`（`target=orange`）耗时 48 秒，读数为 **68.2 克**。机械臂已回程，夹爪已合上。
+
+当前 `read` 成功状态示例
 
 ```json
 {
-  "action_id": "weigh_7dfbaa3c4b0b44cbbddf2b653e99c33e",
-  "state": "weighed", "status": "completed", "object": "orange", "mass_g": 68.2,
-  "calibrated": false, "scale_source": "default",
+  "state": "completed", "status": "completed",
   "ok": true, "valid": true, "returned": true, "gripper_closed": true
 }
 ```
@@ -72,7 +72,7 @@ SDK 以 `ctypes.c_float * 6` 返回六维力数据。所有驱动共用的 `comm
 - 每个物品只需 `label`。启用 `enabled` 后沿用抓取卡的深度计算、夹爪反馈和末端位姿检查。
 - 到达观察位后先检查夹爪，再取图。从取得快照到下发首条抓取移动指令，目标选择、深度解码和位姿反馈共用 1 秒，超时返回 `stale_scene`。
 - 本工位按夹爪向下、传感器 Z 轴竖直的安装条件计算。每组取 `force_data` 的 Z 分量中位数，以及七个关节角各自的中位数。空载组与持物组的最大关节角差不超过 1° 时可用作基线。两组都可用时按时间插值，一组可用时采用这一组，两组都不可用时照常放回和回程，返回 `baseline_pose_mismatch`。同一批读数也记录了 `zero_force_data` 的 Z 分量。补偿力较稳、净力方向一致且与原始估计的差异在实测波动范围内时，采用补偿结果。日志用 `force_source` 记录采用的来源。未校准时 `calibrated=false`，结果仅作估算。
-- `prepare` 的 `force_check` 提供两组静止读数，不保存零点。画布未启用时仍可读取，外层 `inputs_unavailable` 表示视觉尚未就绪。内层 `below_resolution` 表示力差未超过采样波动，`unstable` 表示空载窗口波动较大。
+- `prepare` 的 `force_check` 提供两组静止读数，不保存零点。视觉称重关闭或输入未就绪时，`prepare` 返回 `inputs_unavailable` 和 `force_check`。内层 `below_resolution` 表示力差未超过采样波动，`unstable` 表示空载窗口波动较大。
 
 ## 静置与复采
 
