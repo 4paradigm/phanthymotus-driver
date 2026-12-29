@@ -73,6 +73,10 @@ REQUIRED_ENV = {
     'deep_robotics/s10_pro': {'NETWORK_INTERFACE', 'ROBOT_NETWORK_CIDR'},
 }
 
+CORE_PROFILE_ENV = {
+    'deep_robotics/lynx_m20': 'M20_CORE_FASTDDS_PROFILE',
+}
+
 # Drivers a FastDDS profile cannot isolate, with what they would need instead. Reported,
 # not fatal — the point is that the gap stays visible rather than passing as compliant.
 KNOWN_GAPS = {
@@ -115,6 +119,9 @@ def check(path, driver):
     for name in REQUIRED_ENV.get(driver, set()):
         if name not in env:
             bad.append(f'missing required environment passthrough {name!r}')
+    profile_env = CORE_PROFILE_ENV.get(driver)
+    if profile_env and env.get(profile_env) != PROFILE:
+        bad.append(f'{profile_env}={env.get(profile_env)!r}, expected {PROFILE}')
 
     gap = KNOWN_GAPS.get(driver)
 
@@ -182,7 +189,7 @@ def main(argv):
 
     failed = gaps = 0
     for path in paths:
-        driver = os.path.relpath(os.path.dirname(os.path.dirname(path)), root)
+        driver = os.path.relpath(os.path.dirname(os.path.dirname(path)), root).replace(os.sep, '/')
         try:
             bad, notes = check(path, driver)
         except Exception as exc:                      # noqa: BLE001 — report, keep going

@@ -197,7 +197,7 @@ class _BridgeSubscription:
         self._process = context.Process(
             target=_run_subscription,
             args=(self._messages, self._stop, profile, domain, topic,
-                  _type_name(msg_type), qos),
+                  _type_name(msg_type), getattr(qos, "depth", qos)),
             name="a3-core-domain-bridge-subscription", daemon=True)
         self._thread = threading.Thread(target=self._dispatch, daemon=True,
                                         name="a3-core-domain-bridge-dispatch")

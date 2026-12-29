@@ -1,32 +1,13 @@
 """Q1 motion transport: vendor DDS configuration never leaks into Motus DDS."""
-import math
 import time
 
+from imu_source import FULL_IMU, TORSO_ORIENTATION, fresh_imu_samples, imu_quaternion
 from preset_postures import MODE_NAMES
 
 SERVICE_PREFIX = "/aimdk_5Fmsgs/srv/"
 SOURCE = "motus_q1_preset_postures"
-FULL_IMU = "/aima/hal/imu/state"
-TORSO_ORIENTATION = "/torso_imu_orientation"
 MC_STATE = "/aima/mc/common/state"
 FRESH_SECONDS = .5
-
-
-def upright_quaternion(msg):
-    if msg.orientation_covariance[0] == -1:
-        return None
-    return upright_orientation(msg.orientation)
-
-
-def upright_orientation(orientation):
-    q = [getattr(orientation, name) for name in ("w", "x", "y", "z")]
-    if not all(math.isfinite(v) for v in q):
-        return None
-    norm = math.hypot(*q)
-    if norm < 1e-8:
-        return None
-    w, x, y, z = [v / norm for v in q]
-    return 1 - 2 * (x * x + y * y) > .85
 
 
 def action_info(info):
@@ -69,10 +50,11 @@ def reconcile_action(rpc, common, now):
 
 
 def select_posture(samples, now):
-    for topic in (FULL_IMU, TORSO_ORIENTATION):
-        sample = samples.get(topic)
-        if sample and 0 <= now - sample[0] <= FRESH_SECONDS and sample[1] is not None:
-            return {"upright": sample[1], "source": topic, "age_s": now - sample[0]}
+    for topic, received, msg in fresh_imu_samples(samples, now):
+        quaternion = imu_quaternion(topic, msg)
+        if quaternion is not None:
+            x, y, _, _ = quaternion
+            return {"upright": 1 - 2 * (x * x + y * y) > .85, "source": topic, "age_s": now - received}
     return {"upright": None, "source": None, "age_s": None,
             "reason": "未收到新鲜有效的姿态数据；不能据此判断未站立"}
 
@@ -102,10 +84,10 @@ class RobotTransport:
         self.node.create_subscription(McCommonState, MC_STATE, self._common, qos_profile_sensor_data)
 
     def _imu(self, msg):
-        self.imu[FULL_IMU] = (time.monotonic(), upright_quaternion(msg))
+        self.imu[FULL_IMU] = (time.monotonic(), msg)
 
     def _torso(self, msg):
-        self.imu[TORSO_ORIENTATION] = (time.monotonic(), upright_orientation(msg.pose.pose.orientation))
+        self.imu[TORSO_ORIENTATION] = (time.monotonic(), msg)
 
     def _common(self, msg):
         self.common = (time.monotonic(), common_state(msg))

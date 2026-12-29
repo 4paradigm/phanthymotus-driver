@@ -8,6 +8,7 @@ services:
       - /opt/phanthy-motus/data/helios-arm-teach:/var/lib/helios-teach
       - /opt/phanthy-motus/data/helios-spatial:/var/lib/helios-spatial
       - ${HELIOS_VMR_SDK_DIR:-/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk}:/opt/helios-spatial-sdk:ro
+      - /opt/phanthy-motus/data/images:/opt/phanthy-motus/data/images:rw
       - /dev:/dev:ro
       - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
       - /run/udev:/run/udev:ro

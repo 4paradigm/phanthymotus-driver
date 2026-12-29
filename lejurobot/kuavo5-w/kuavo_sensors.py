@@ -930,6 +930,17 @@ class KuavoSensors:
                 self._odom_window.clear()
                 self._errors['loco_state'] = str(exc)
 
+    def teleop_snapshot(self):
+        """Coherent runtime model and measured joints; read-only, no preparation."""
+        self.require_profile()
+        with self._lock:
+            q, captured_at, capture_ns = self.joint_positions()
+            if not self._urdf or not self._names:
+                raise RuntimeError('teleop runtime URDF is unavailable')
+            return {'q': q, 'captured_at': captured_at, 'capture_ns': capture_ns,
+                    'urdf': self._urdf, 'joint_names': list(self._names),
+                    'model_sha256': self._model_sha256}
+
     def joint_positions(self):
         self.require_profile()
         with self._lock:
