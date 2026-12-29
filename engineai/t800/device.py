@@ -7068,6 +7068,7 @@ class ControlledSpatialPlugin:
     _TAG_APPROACH_MIN_M_S = 0.20
     _TAG_STRIDE_M_S = 0.30
     _TAG_ALIGN_MIN_RAD_S = 0.35
+    _TAG_ALIGN_DRIFT_LIMIT_M = 0.10  # Extra margin during rotation only, never for arrival.
     _NAV_TURN_THRESHOLD_RAD = 0.5         # 保守初估 (~28.6°)：偏航过大时先原地转向对准
     _NAV_ARRIVAL_HYSTERESIS_STEPS = 2     # 设计约束：至少 2 帧递增时间戳观测均达标，防单帧抖动误判
     _NAV_STALL_DISTANCE_EPSILON_M = 0.05 # 保守初估：5cm 平移进度阈值，待真机标定
@@ -8002,7 +8003,8 @@ class ControlledSpatialPlugin:
         next_log = 0.
         deadline = time.monotonic() + self._nav_timeout_s
         last_stamp = None
-        was_in_position = False
+        align_error = None
+        align_deadline = deadline
         hold = False
         stall_pose: dict | None = None
         stall_since = time.monotonic()
@@ -8034,12 +8036,8 @@ class ControlledSpatialPlugin:
             in_position = dist <= radius
             arrived = in_position and abs(yaw_error) <= yaw_tolerance
             if odom_stamp != last_stamp:
-                # A single outlying tag sample must not restart translation
-                # during final rotation or restart rotation after braking.
-                hold = is_tag and (
-                    (was_in_position and not in_position) or (arrival_steps > 0 and not arrived)
-                )
-                was_in_position = in_position
+                # Don't restart motion on a single outlier after braking.
+                hold = is_tag and arrival_steps > 0 and not arrived
                 last_stamp = odom_stamp
                 arrival_steps = arrival_steps + 1 if arrived else 0
             if arrival_steps >= self._NAV_ARRIVAL_HYSTERESIS_STEPS:
@@ -8048,10 +8046,31 @@ class ControlledSpatialPlugin:
                     "pose": pose,
                     "distance": round(dist, 3),
                 }
+            # Once we start turning to the tag, never steer back towards
+            # its XY bearing. Gait sway can straddle the radius for many
+            # frames and that bearing can oppose the saved heading.
+            if align_error is not None or (is_tag and in_position and not arrived and not hold):
+                if dist > radius + min(radius / 3, self._TAG_ALIGN_DRIFT_LIMIT_M):
+                    return {
+                        "status": "error", "pose": pose,
+                        "error": f"tag alignment drifted too far from goal ({dist:.3f} m)",
+                    }
+                # Sway and oscillations must not renew the progress timer.
+                if align_error is None or align_error - abs(yaw_error) > self._nav_stall_yaw_epsilon_rad:
+                    align_error = abs(yaw_error)
+                    align_deadline = now + self._nav_stall_timeout_s
+                elif now > align_deadline and not arrived:
+                    return {
+                        "status": "error", "pose": pose,
+                        "error": f"tag alignment stalled: distance={dist:.3f} m, "
+                                 f"yaw error={yaw_error:.3f} rad",
+                    }
+                if abs(yaw_error) <= yaw_tolerance:
+                    hold = True
             if arrived or hold:
                 phase = "hold"
                 vx = vy = vyaw = 0.0
-            elif in_position:
+            elif in_position or align_error is not None:
                 phase = "align_tag"
                 turn = self._NAV_K_YAW * abs(yaw_error)
                 if is_tag:

@@ -368,6 +368,79 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
                             for m in loco.moves))
         self.assertEqual(1, loco.halt_count)
 
+    def _check_turn_with_sway(self, distances, target_yaw):
+        # Replay measured radial excursions. Integrate yaw from the actual
+        # commands, with the path along +X so facing it would undo the turn.
+        loco = SimulatedLocomotion(None)
+        samples = iter(distances[1:])
+        yaw = 0.
+
+        def advance(args):
+            nonlocal yaw
+            yaw += .2 * args["vyaw"]
+            distance = next(samples, .27)
+            loco.publish_pose(distances[0] - distance, 0., yaw)
+
+        loco._advance = advance
+        action = self._start_tag(loco, distances[0], target_yaw, speed=.5)
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["completed"], self.notifier.statuses(action))
+        self.assertTrue(all(cmd["vx"] == cmd["vy"] == 0. for cmd in loco.moves))
+        self.assertTrue(all(-.6 <= cmd["vyaw"] < 0. for cmd in loco.moves[:-1]),
+                        [round(cmd["vyaw"], 3) for cmd in loco.moves])
+        self.assertLessEqual(abs(target_yaw - yaw), .15)
+        self.assertEqual(1, loco.halt_count)
+
+    def test_hall_tag_2_turn_with_sway(self):
+        self._check_turn_with_sway(
+            [.297, .216, .255, .190, .293, .319, .327, .290, .314, .320, .291,
+             .309, .334, .331, .394], -1.871)
+
+    def test_hall_tag_3_turn_with_sway(self):
+        self._check_turn_with_sway(
+            [.267, .303, .301, .292, .256, .314, .337, .320, .335, .320, .327, .323],
+            -2.241)
+
+    def test_tag_alignment_outside_radius_holds_until_two_valid_samples(self):
+        loco = SimulatedLocomotion(None)
+        distances = iter([.32, .32, .29, .31, .29, .29])
+        loco._advance = lambda args: loco.publish_pose(.29 - next(distances), 0., -.18)
+        action = self._start_tag(loco, .29, -.20)
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["completed"], self.notifier.statuses(action))
+        self.assertEqual(6, len(loco.moves))
+        self.assertTrue(all(m["vx"] == m["vy"] == m["vyaw"] == 0. for m in loco.moves[1:]))
+
+    def test_tag_alignment_excess_drift_aborts_without_turning_back(self):
+        loco = SimulatedLocomotion(None)
+        loco._advance = lambda args: loco.publish_pose(-.12, 0., -.1)
+        action = self._start_tag(loco, .29, -1., nav_stall_timeout_s=.15)
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["error"], self.notifier.statuses(action))
+        self.assertIn("drift", self.spatial._last_navigation["error"])
+        self.assertEqual(1, len(loco.moves))
+        self.assertEqual(1, loco.halt_count)
+
+    def test_tag_alignment_sway_cannot_mask_stalled_yaw(self):
+        loco = SimulatedLocomotion(None)
+        loco._advance = lambda args: loco.publish_pose(.08 if len(loco.moves) % 2 else 0., 0., 0.)
+        action = self._start_tag(loco, .29, -1., nav_stall_timeout_s=.15, navigation_timeout_s=.6)
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["error"], self.notifier.statuses(action))
+        self.assertIn("stalled", self.spatial._last_navigation["error"])
+        self.assertEqual(1, loco.halt_count)
+
+    def test_tag_alignment_yaw_alone_cannot_complete_outside_radius(self):
+        loco = SimulatedLocomotion(None)
+        loco._advance = lambda args: loco.publish_pose(-.04, 0., .18)
+        action = self._start_tag(loco, .29, .20, nav_stall_timeout_s=.15, navigation_timeout_s=.6)
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["error"], self.notifier.statuses(action))
+        self.assertIn("stalled", self.spatial._last_navigation["error"])
+        self.assertGreater(loco.moves[0]["vyaw"], 0.)
+        self.assertTrue(all(m["vx"] == m["vy"] == m["vyaw"] == 0. for m in loco.moves[1:]))
+        self.assertEqual(1, loco.halt_count)
+
     def test_tag_single_outliers_and_duplicate_stamps_do_not_trigger_correction(self):
         loco = SimulatedLocomotion(None)
         # Two isolated excursions. Repeated controller ticks without fresh
