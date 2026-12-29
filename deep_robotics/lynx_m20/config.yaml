@@ -40,7 +40,7 @@ topics:
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
 
-# Pro only. Tested M20 Pro reports positive net current during charging.
+# Pro only. Verify polarity on each robot before enabling docking.
 auto_charge:
-  enabled: true
-  current_sign: 1  # +1 for positive charging current, -1 for negative
+  enabled: false
+  current_sign: 0  # +1 for positive charging current, -1 for negative

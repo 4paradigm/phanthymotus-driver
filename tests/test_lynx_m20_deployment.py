@@ -131,6 +131,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
             with self.subTest(expose=expose), patch.dict(sys.modules, modules), \
                     patch.object(device, "M20Nodes", return_value=nodes), patch("threading.Thread"):
                 bundle = DriverBundle(device.build_plugins(config, "test", Mock()))
+                self.assertIn("auto_charge", {t["name"] for t in bundle.get_all_tools()})
                 self.assertEqual(expose, "battery" in {t["name"] for t in bundle.get_all_tools()})
                 with patch.object(nodes.robot, "create_subscription", side_effect=RuntimeError("no BMS")):
                     with self.assertRaisesRegex(RuntimeError, "no BMS"):
@@ -146,7 +147,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 for data, amps in (([slot], [1.25]), ([slot, slot], [1.25, 1.25]),
                                    ([slot, None], []), ([slot] * 3, [])):
                     receive(SimpleNamespace(data=data))
-                    self.assertEqual(amps, nodes.auto_charge.status()["currents_a"])
+                    with patch.object(nodes.battery, "dispatch", side_effect=AssertionError):
+                        self.assertEqual(amps, nodes.auto_charge.status()["currents_a"])
                 nodes.auto_charge.stop()
                 nodes.battery.stop()
                 nodes.robot.destroy_subscription.assert_called_once()
@@ -155,7 +157,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         from common.vendor_runtime import DriverBundle
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
-        self.assertEqual({"enabled": True, "current_sign": 1}, config["auto_charge"])
+        self.assertEqual({"enabled": False, "current_sign": 0}, config["auto_charge"])
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
         removed = {"motion_info", "errors", "capabilities", "ros_graph", "device"}
@@ -182,7 +184,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
-                        extra = {"odometry", "navigation", "gas_sensor", "auto_charge"} if variant == "pro" else set()
+                        extra = {"odometry", "navigation", "gas_sensor"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         for plugin in plugins:
                             if isinstance(plugin, (device.M20HibernatePlugin, device.M20MotionPlugin,

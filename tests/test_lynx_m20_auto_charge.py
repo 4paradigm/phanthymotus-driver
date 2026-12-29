@@ -42,7 +42,8 @@ class TestDirectDock:
             return encode_frame(mid, typ, cmd, self.request(typ, cmd, body["Items"]))
 
         tcp.recv.side_effect = reply
-        self.card = AutoCharge(self.nodes, {"enabled": True, "current_sign": 1}, "test", clock=lambda: self.now)
+        self.bms = Mock(subscribed=True, stale_after_s=3)
+        self.card = AutoCharge(self.nodes, {"enabled": True, "current_sign": 1}, "test", clock=lambda: self.now, battery=self.bms)
         self.nodes.auto_charge = self.card
         self.card.ready = True
         self.nodes.publish_motion_event, self.nodes.stop_velocity = Mock(), Mock()
@@ -92,7 +93,7 @@ class TestDirectDock:
 
     def test_legacy_exit_requires_robot_feedback_but_not_battery_current(self):
         self.nodes.robot = Mock()
-        self.nodes.battery = SimpleNamespace(subscribed=False)
+        self.bms.subscribed = False
         with patch.dict("sys.modules", {"rclpy.clock": Mock()}):
             self.card.start()
         assert not self.card.ready
@@ -158,7 +159,6 @@ class TestDirectDock:
         monkeypatch.setitem(sys.modules, "rclpy.clock", SimpleNamespace(
             Clock=Mock(), ClockType=SimpleNamespace(STEADY_TIME=1)))
         self.nodes.robot = Mock()
-        self.nodes.battery = Mock(subscribed=True)
         self.card.start()
         self.run("dock")
         self.card.stop()
@@ -168,6 +168,91 @@ class TestDirectDock:
         assert self.card.ready and not self.card.done.is_set()
         assert self.card.phase == "unknown" and self.card.busy
         assert self.request.call_args_list == [DOCK]
+
+    @pytest.mark.parametrize("transport", ["native", "ros2"])
+    @pytest.mark.parametrize("confirm", [None, False, 1, "true"])
+    def test_legacy_dock_requires_confirmation(self, transport, confirm):
+        args = dict(action="start_charging", transport=transport)
+        if confirm is not None:
+            args["confirm_at_dock"] = confirm
+        with pytest.raises(ValueError):
+            self.bundle.dispatch("charging", args)
+        self.request.assert_not_called()
+
+    @pytest.mark.parametrize("fault", ["disabled", "polarity", "hes", "nav", "sleep", "standing"])
+    def test_legacy_dock_checks(self, fault):
+        if fault == "disabled":
+            self.card.enabled = False
+        elif fault == "polarity":
+            self.card.sign = 0
+        elif fault == "nav":
+            self.nav = 1
+        else:
+            self.basic[{"hes": "HES", "sleep": "Sleep", "standing": "MotionState"}[fault]] = 1
+        self.update(0)
+        with pytest.raises((ValueError, RuntimeError)):
+            self.bundle.dispatch("charging", dict(action="start_charging", confirm_at_dock=True))
+        self.request.assert_not_called()
+
+    def test_confirmed_legacy_ros_dock(self):
+        self.nodes.config = {"topics": {"charge": "/CHARGE"}}
+        self.nodes.charge_pub = Mock()
+        with patch.dict("sys.modules", {"drdds.msg": SimpleNamespace(StdMsgInt32=SimpleNamespace)}):
+            reply = self.bundle.dispatch("charging", dict(action="start_charging",
+                                         transport="ros2", confirm_at_dock=True))
+        assert reply["value"] == 1 and self.card.busy
+        self.nodes.charge_pub.publish.assert_called_once()
+        self.request.assert_not_called()
+
+    def test_bms_age_uses_source_threshold(self):
+        self.bms.stale_after_s = 5
+        self.run("dock")
+        self.card.sample = (self.now, [1.25, 1.25])
+        self.now += 3
+        assert self.update(2)["phase"] == "charging"
+        self.now += 1
+        assert self.update(2)["phase"] == "evidence_lost"
+
+    @pytest.mark.parametrize("transport", ["native", "ros2"])
+    def test_legacy_reset_confirmation_and_estop(self, transport):
+        args = dict(action="reset", transport=transport)
+        with pytest.raises(ValueError):
+            self.bundle.dispatch("charging", args)
+        self.card.latch_estop()
+        with pytest.raises(RuntimeError, match="E-stop"):
+            self.bundle.dispatch("charging", dict(args, confirm=True))
+        self.request.assert_not_called()
+
+    def test_disabled_legacy_reset_cannot_fall_back_to_wire(self):
+        self.card.enabled = False
+        with pytest.raises(RuntimeError, match="disabled"):
+            self.bundle.dispatch("charging", dict(action="reset", confirm=True))
+        self.request.assert_not_called()
+
+    def test_legacy_reset_tracks_new_idle(self):
+        self.bundle.dispatch("charging", dict(action="reset", confirm=True))
+        assert self.card.phase == "reset_request" and self.card.busy
+        assert not self.update(0)["busy"]
+
+    @pytest.mark.parametrize("native_enabled", [False, True])
+    def test_disabled_tool_hidden(self, native_enabled):
+        self.nodes.native.enabled = native_enabled
+        card = AutoCharge(self.nodes, {"enabled": not native_enabled}, "test")
+        assert not DriverBundle([card]).get_all_tools()
+        assert card.dispatch("start", {})["state"] == "disabled"
+        self.request.assert_not_called()
+
+    @pytest.mark.parametrize("disconnect", [False, True])
+    def test_stale_external_feedback_blocks_without_claiming_activity(self, disconnect):
+        self.basic["Charge"] = 2
+        self.nodes.native.request(100, 100)
+        if disconnect:
+            self.nodes.native.close()
+        else:
+            self.now += 4
+        state = self.run("status")
+        assert state["busy"] and "stale" in state["error"]
+        assert not self.update(0)["busy"]
 
     def test_legacy_reset(self):
         with pytest.raises(ValueError):
@@ -201,8 +286,13 @@ class TestDirectDock:
     def test_chassis_guards(self, action, target, key, value):
         self.basic["Charge"] = 2 if action == "cancel" else 0
         setattr(self if target == "self" else getattr(self, target), key, value)
-        with pytest.raises(RuntimeError):
-            self.run(action)
+        if not self.card.enabled:
+            assert self.run(action) is None
+            with pytest.raises(RuntimeError, match="disabled"):
+                self.card.dispatch(action, {"confirm_at_dock": True})
+        else:
+            with pytest.raises(RuntimeError):
+                self.run(action)
         assert self.card.busy == (action == "cancel" and self.card.enabled)
         self.request.assert_not_called()
 
@@ -233,7 +323,7 @@ class TestDirectDock:
         if source == "auto_charge":
             self.run("dock")
         elif source == "charging":
-            self.bundle.dispatch("charging", {"action": "start_charging"})
+            self.bundle.dispatch("charging", {"action": "start_charging", "confirm_at_dock": True})
         self.update(charge)
         if legacy_exit:
             reply = self.bundle.dispatch("charging", {"action": "stop_charging"})

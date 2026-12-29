@@ -795,6 +795,12 @@ class M20ChargePlugin:
             {"transport": {"type": "string", "enum": ["native", "ros2"], "default": "native"}},
         )
         schema["x-resource"] = "base"
+        if self.nodes.auto_charge is not None:
+            schema["properties"]["confirm_at_dock"] = {"type": "boolean"}
+            schema["properties"]["confirm"] = {"type": "boolean"}
+            schema["x-action-params"]["reset"]["params"] = ["confirm"]
+            schema["x-action-params"]["start_charging"]["params"] = ["confirm_at_dock"]
+            schema["x-is-dangerous"] = True
         return tool("charging", "actuator", "山猫 M20 选配自主充电（机器人需已位于充电桩前）", schema)
     def start(self): pass
     def stop(self): pass
@@ -806,6 +812,9 @@ class M20ChargePlugin:
             raise ValueError(f"Unsupported charging action: {action}")
         transport = args.get("transport", "native")
         controller = self.nodes.auto_charge
+        if action in ("start_charging", "reset") and controller is not None:
+            command = "dock" if action == "start_charging" else "reset"
+            return controller.legacy_command(command, transport, args)
         if action == "stop_charging" and controller is not None and controller.enabled:
             return controller.cancel(transport)
         return self.nodes.run_motion(
@@ -1172,7 +1181,7 @@ def build_plugins(config, namespace, ros2):
         if nodes.is_pro:
             from deep_robotics.lynx_m20.auto_charge import AutoCharge
 
-            nodes.auto_charge = AutoCharge(nodes, charging, namespace)
+            nodes.auto_charge = AutoCharge(nodes, charging, namespace, battery=getattr(nodes, "battery", None))
             nodes.auto_charge.prepare_publisher()
             plugins.append(nodes.auto_charge)
         nodes.core.start()

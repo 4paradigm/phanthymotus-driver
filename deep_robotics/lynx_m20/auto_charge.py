@@ -1,5 +1,6 @@
 """M20 Pro direct docking. The robot controls motion and reports its progress."""
 import json
+import logging
 import threading
 import time
 
@@ -11,7 +12,7 @@ _COMMANDS = {"dock": (1, "docking", "进桩"), "cancel": (0, "cancelled_request"
 _EXIT = ("cancelled_request", "exiting")
 _CHARGING = ("charging", "evidence_lost")
 _IDLE = ("idle", "ended", "failed")
-_FRESH_S = 3
+_CONTROLLER_FRESH_S = 3
 
 
 def _ack_codes(body):
@@ -23,7 +24,8 @@ def _ack_codes(body):
 
 
 class AutoCharge:
-    def __init__(self, nodes, config, namespace, clock=time.monotonic):
+    def __init__(self, nodes, config, namespace, clock=time.monotonic, *, battery=None):
+        self.battery = battery
         self.nodes, self.clock = nodes, clock
         self.enabled = config.get("enabled") is True and nodes.native.enabled
         sign = config.get("current_sign")
@@ -61,11 +63,19 @@ class AutoCharge:
             charge = push["PatrolDevice"]["Items"]["BasicStatus"]["Charge"]
         except (KeyError, TypeError):
             return None
-        return "external" if type(charge) is int and charge in (1, 2, 3) else None
+        if type(charge) is not int or charge not in (1, 2, 3):
+            return None
+        # Never interpret lost contact during external docking as permission to move.
+        if stamp is None or not 0 <= self.clock() - stamp <= _CONTROLLER_FRESH_S:
+            return "stale_external"
+        return "external"
 
     @property
     def busy(self):
         return self._activity() is not None
+
+    def get_tools(self):
+        return [self.get_tool()] if self.enabled else []
 
     def get_tool(self):
         schema = action_schema({
@@ -98,7 +108,7 @@ class AutoCharge:
                 self._start_error = f"回充卡启动失败：{exc}"
                 raise
             # Exit still needs status tracking if the battery subscription failed.
-            self.ready = self.nodes.battery.subscribed
+            self.ready = self.battery is not None and self.battery.subscribed
             self.done.clear()
             self._start_error = None if self.ready else "无 BMS 订阅，仅允许退桩"
 
@@ -113,7 +123,7 @@ class AutoCharge:
 
     def _battery_sample(self):
         now = self.clock()
-        data = self.nodes.battery.dispatch("query", {})
+        data = self.battery.snapshot()
         if data["age_s"] is None:
             return None, []
         slots = data["slots"][:data["reported_slot_count"]]
@@ -123,7 +133,7 @@ class AutoCharge:
 
     def _report(self, cmd, field):
         stamp, data = self.native.report(1002, cmd)
-        if stamp is None or not 0 <= self.clock() - stamp <= _FRESH_S:
+        if stamp is None or not 0 <= self.clock() - stamp <= _CONTROLLER_FRESH_S:
             raise RuntimeError(f"stale or missing push 1002/{cmd}")
         body = data["PatrolDevice"]
         if (body["Type"], body["Command"]) != (1002, cmd):
@@ -238,7 +248,8 @@ class AutoCharge:
     def _has_current(self, now):
         stamp, currents = self.sample
         return (stamp is not None and (self.submitted_at is None or stamp >= self.submitted_at)
-                and 0 <= now - stamp <= _FRESH_S and sum(currents) * self.sign > 0)
+                and 0 <= now - stamp <= self.battery.stale_after_s
+                and sum(currents) * self.sign > 0)
 
     def _next_phase(self, activity):
         if activity == "unknown" and self.submitted_at is not None:
@@ -301,9 +312,12 @@ class AutoCharge:
             activity = self._activity()
             if self.done.is_set() and activity:
                 self.phase, self.error = "unknown", self.error or "shutdown: check dock onsite"
-            elif advance and activity not in (None, "pending"):
+            elif advance and activity not in (None, "pending", "stale_external"):
                 try:
+                    previous = self.phase
                     self.phase = self._next_phase(activity)
+                    if previous != self.phase:
+                        logging.getLogger(__name__).info("auto_charge %s -> %s", previous, self.phase)
                     if self.phase in _IDLE:
                         self.submitted_at, activity = None, self._activity()
                 except Exception as exc:
@@ -315,9 +329,12 @@ class AutoCharge:
     def _state(self, activity, issue=None):
         now, phase = self.clock(), self.phase
         stamp, currents = self.sample
-        if phase == "charging" and (now - self.raw["1002/6"][0] > _FRESH_S or not self._has_current(now)):
+        if phase == "charging" and (now - self.raw["1002/6"][0] > _CONTROLLER_FRESH_S or not self._has_current(now)):
             phase = "evidence_lost"
         result = {}
+        if activity == "stale_external":
+            issue = "stale charge feedback; chassis locked until fresh status"
+            phase = "unknown"
         if activity == "pending":
             result["message"] = "已收到回充指令回执，等待机器人上报新状态"
         elif phase == "docking" and not self.dock_observed:
@@ -349,12 +366,22 @@ class AutoCharge:
         # Canvas lifecycle calls never move the robot or wait on TCP.
         if action in ("info", "start", "stop"):
             state = "idle" if action == "stop" or self.done.is_set() else "ready"
-            if state == "ready" and self._start_error:
+            if not self.enabled:
+                state = "disabled"
+            elif state == "ready" and (self._start_error or not self.ready):
                 state = "error"
             return {"state": state, **self.status(cached=True)}
         if action == "status":
             return self.status()
         return self.nodes.run_motion(self._command, action, args, allow_while_charging=True)
+
+    def legacy_command(self, action, transport, args):
+        """Legacy Pro entry point, retaining both transports and their reply format."""
+        params = {k: v for k, v in args.items() if k != "transport"}
+        if transport not in ("native", "ros2"):
+            raise ValueError(f"Unsupported charging transport: {transport}")
+        return self.nodes.run_motion(self._command, action, params, transport,
+                                     allow_while_charging=action == "reset")
 
     def cancel(self, transport):
         """Use the legacy card's transport and retain its response envelope."""

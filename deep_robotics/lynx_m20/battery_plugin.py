@@ -129,10 +129,17 @@ class M20BatteryPlugin:
             self._published_count += 1
             self._last_publish_error = None
 
+    @property
+    def stale_after_s(self):
+        return self._monitor.stale_after_s
+
+    def snapshot(self):
+        with self._lock:
+            return self._monitor.snapshot(self._monotonic())
+
     def dispatch(self, action, args):
         if action == "query":
-            with self._lock:
-                return self._monitor.snapshot(self._monotonic())
+            return self.snapshot()
         if action == "info":
             with self._lock:
                 status = self._monitor.status(self._monotonic())
