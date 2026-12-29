@@ -32,6 +32,8 @@ import yaml
 
 def load_settings():
     from camera import CAMERA_SOURCES
+    from depth_camera import DEPTH_CAMERA_SOURCES
+    from bridge_client import resolve_bridge_config
     path = Path(os.environ.get('CONFIG_PATH', Path(__file__).with_name('config.yaml')))
     config = yaml.safe_load(path.read_text())
     if not isinstance(config, dict) or config.get('mcp_port') != 15791:
@@ -63,7 +65,8 @@ def load_settings():
     if settings['stale_after_seconds'] < settings['poll_interval_seconds']:
         raise ValueError('Stale threshold must cover the poll interval')
     plugins = config.get('plugins', {})
-    allowed = {'loco_servo_arm', 'loco_leg', 'battery','joints','joint_state', 'arm_control', 'move_head', 'pose', 'gripper', 'gripper_left', 'gripper_right','head_visual_follow'} | set(CAMERA_SOURCES)
+    allowed = ({'action_states', 'eef', 'vision_capture', 'loco_servo_arm', 'loco_leg', 'battery','joints','joint_state', 'arm_control', 'move_head', 'pose', 'gripper', 'gripper_left', 'gripper_right','head_visual_follow'}
+               | set(CAMERA_SOURCES) | set(DEPTH_CAMERA_SOURCES))
     if not isinstance(plugins, dict) or set(plugins) - allowed:
         raise ValueError('Only TRON2 sensor, arm_control and gripper plugins may be configured')
     enabled = []
@@ -72,13 +75,17 @@ def load_settings():
             raise ValueError('Expected boolean enabled for ' + name)
         if value['enabled']:
             enabled.append(name)
-    if not set(enabled) & ({'joints','battery','joint_state'} | set(CAMERA_SOURCES)):
+    if not set(enabled) & ({'action_states', 'joints','battery','joint_state','eef','vision_capture'} | set(CAMERA_SOURCES) | set(DEPTH_CAMERA_SOURCES)):
         raise ValueError('Enable at least one read-only sensor')
     if 'head_visual_follow' in enabled and (not {'camera','move_head'} <= set(enabled) or not {'joint_state','joints'} & set(enabled)):
         raise ValueError('头部跟随需要joint_state、camera和move_head')
     settings['loco_servo_arm'] = plugins.get('loco_servo_arm', {})
     settings['enabled_cards'] = enabled
     settings['home_file'] = os.environ.get('TRON2_HOME_FILE', '/config/tron2/home.json')
+    if 'bridge' in config or os.environ.get('TRON2_BRIDGE_HOST') or os.environ.get('TRON2_BRIDGE_PORT') or (
+            set(enabled) & (set(DEPTH_CAMERA_SOURCES) | {'action_states'})):
+        b_host, b_port, b_enabled = resolve_bridge_config(config.get('bridge'))
+        settings['bridge'] = {'host': b_host, 'port': b_port, 'enabled': b_enabled}
     # Fixed read-only video source on the same configured robot host. Callers
     # cannot select arbitrary URLs, topics, credentials, or control endpoints.
     host = '[' + parsed.hostname + ']' if ':' in parsed.hostname else parsed.hostname
@@ -105,9 +112,15 @@ async def run():
     from device import Adapter, SENSOR_TOPICS, PORT, LOG
     from ros2 import JsonPublisher
     from camera import CAMERA_SOURCES
+    from depth_camera import DEPTH_CAMERA_SOURCES
+    from action_states import ACTION_STATE_TOPICS
     settings = load_settings()
-    publisher = JsonPublisher([SENSOR_TOPICS[name] for name in settings['enabled_cards'] if name in SENSOR_TOPICS],
-        image_topics=[source[0] for name, source in CAMERA_SOURCES.items() if name in settings['enabled_cards']])
+    publisher = JsonPublisher(
+        [SENSOR_TOPICS[name] for name in settings['enabled_cards'] if name in SENSOR_TOPICS],
+        image_topics=[source[0] for name, source in CAMERA_SOURCES.items() if name in settings['enabled_cards']],
+        depth_topics=[source[0] for name, source in DEPTH_CAMERA_SOURCES.items() if name in settings['enabled_cards']],
+        action_state_topics=[entry['topic'] for entry in ACTION_STATE_TOPICS] if 'action_states' in settings['enabled_cards'] else (),
+    )
     tasks = []
     runner = None
     adapter = None
@@ -147,10 +160,17 @@ async def run():
                     task.result()
             finally:
                 await adapter.close_lower(shutting_down=True)
+                if adapter.eef is not None:
+                    await adapter.eef.close()
                 await adapter.arm_servo.close()
                 if adapter.follow_runtime is not None:
                     await adapter.follow_runtime.close()
                 await asyncio.gather(*(stream.close() for stream in adapter.cameras.values()))
+                await asyncio.gather(*(stream.close() for stream in adapter.depth_cameras.values()))
+                if adapter.action_states is not None:
+                    await adapter.action_states.stop_async()
+                if adapter.bridge is not None:
+                    await adapter.bridge.close_async()
                 await adapter.motion.close()
                 await adapter.head.close()
                 for owner in adapter.grippers.values():
@@ -163,6 +183,12 @@ async def run():
             await adapter.follow_runtime.close()
         if adapter is not None:
             await adapter.close_lower(shutting_down=True)
+            if adapter.eef is not None:
+                await adapter.eef.close()
+            if adapter.action_states is not None:
+                await adapter.action_states.stop_async()
+            if adapter.bridge is not None:
+                await adapter.bridge.close_async()
             await adapter.arm_servo.close()
         if runner:
             await runner.cleanup()

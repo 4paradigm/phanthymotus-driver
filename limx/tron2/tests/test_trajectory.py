@@ -376,6 +376,8 @@ class TrajectoryTests(unittest.IsolatedAsyncioTestCase):
         import check
         from device import VERSION
         self.assertEqual(check.VERSION,VERSION)
+        # The shared pose fixture uses the legacy alias; check.py checks the deployed card.
+        self.adapter.enabled[self.adapter.enabled.index('joint_state')] = 'joints'
         self.adapter.registered_id='offline-registered'
         self.reader.send_moveh=AsyncMock()
         self.reader.send_pose_servoj=AsyncMock()

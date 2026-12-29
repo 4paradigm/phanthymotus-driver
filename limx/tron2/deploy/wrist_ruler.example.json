@@ -1,0 +1,29 @@
+{
+  "left_wrist": {
+    "_note": "Synthetic example only. Replace with the calibration for this arm, D405 and mounting before use. Never mirror it to the other wrist.",
+    "T_tcp_from_color": [
+      [1, 0, 0, 0],
+      [0, -1, 0, 0],
+      [0, 0, -1, 0],
+      [0, 0, 0, 1]
+    ],
+    "tip_offset_mm": 65.0,
+    "rgb_intrinsics": {
+      "width": 848, "height": 480,
+      "K": [424, 0, 424, 0, 424, 240, 0, 0, 1],
+      "D": [0, 0, 0, 0, 0], "distortion_model": "plumb_bob"
+    },
+    "depth_intrinsics": {
+      "width": 640, "height": 480, "native_width": 848, "native_height": 480,
+      "K": [320, 0, 320, 0, 424, 240, 0, 0, 1],
+      "native_K": [424, 0, 424, 0, 424, 240, 0, 0, 1]
+    },
+    "depth_to_color": {
+      "rotation": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+      "translation": [0, 0, 0]
+    },
+    "depth_scale_m": 0.001,
+    "layer_half_mm": 1.8, "std_max_mm": 1.8, "slope_max": 0.08,
+    "grid_mm": 3.5, "min_pts": 10
+  }
+}

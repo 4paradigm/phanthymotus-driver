@@ -22,7 +22,7 @@ from camera import CameraStream, CAMERA_SOURCES
 from gripper import Gripper, tool as gripper_tool, command as gripper_command, MOTION_ACTIONS, recovery_arguments, normalize_arguments, GRIPPER_SIDES, combined_tool, combined_arguments
 
 LOG = logging.getLogger('tron2')
-VERSION = '0.25.0'
+VERSION = '0.26.0'
 PORT = 15791
 SERVER_NAME = 'LimX TRON2 Sensors and Arm Control'
 TOPICS = {name: '/limx_tron2/' + name for name in
@@ -32,9 +32,12 @@ SENSOR_TOPICS = {'joints':'/limx_tron2/state/joints','battery':'/limx_tron2/stat
 DESCRIPTIONS = {
     'battery':'TRON2 battery telemetry (read-only, 1 Hz). soc is remaining charge (0–100%), current is signed current in mA, and cycle is the nonnegative charge-cycle count. BMS voltage, current validity and update time, temperatures, and any additional bms_ fields retain their vendor representation. Null means no valid reading.',
     'joints':'TRON2 skeleton selected by vendor ACCID. DACH reports 16 joints, WF/SF report 10. Publishes vendor joint names, q/dq/tau, and a separate model resource. Lower-body imu_quat is reported in w,x,y,z order when available.',
-    'camera': 'Read-only TRON2 head RGB stream. Start connects to vendor MJPEG and publishes JPEG at up to 10 fps. Stop releases the connection. Reception time is not measurement time.',
-    'camera_left': 'Read-only corrected TRON2 left wrist RGB stream, up to 10 fps, with independent start, stop and info. Reception time is not measurement time.',
-    'camera_right': 'Read-only corrected TRON2 right wrist RGB stream, up to 10 fps, with independent start, stop and info. Reception time is not measurement time.',
+    'camera': 'Read-only TRON2 head RGB stream (15 Hz, bridge-synced with HTTP MJPEG fallback) and motus.camera/1 metadata. Start connects and publishes JPEG; stop releases the connection.',
+    'camera_left': 'Read-only TRON2 left wrist RGB stream (15 Hz, bridge-synced with HTTP MJPEG fallback) and motus.camera/1 metadata.',
+    'camera_right': 'Read-only TRON2 right wrist RGB stream (15 Hz, bridge-synced with HTTP MJPEG fallback) and motus.camera/1 metadata.',
+    'camera_depth': 'Read-only TRON2 head depth stream (15 Hz, image/depth-zlib 640x480 16UC1 mm) with motus.camera/1 intrinsics and depth_to_color extrinsics.',
+    'camera_left_depth': 'Read-only TRON2 left wrist D405 depth stream (15 Hz, image/depth-zlib 640x480 INTER_NEAREST 16UC1 mm) with scaled K and depth_to_color extrinsics.',
+    'camera_right_depth': 'Read-only TRON2 right wrist D405 depth stream (15 Hz, image/depth-zlib 640x480 INTER_NEAREST 16UC1 mm) with scaled K and depth_to_color extrinsics.',
     'joint_state': 'Legacy skeleton stream using the current configuration and vendor URDF. Prefer the joints card.',
     'arm_control': 'TRON2 dual-arm control. Move accepts 14 joint targets in radians. Reset returns the arms to their neutral hanging pose. Both actions return an action ID and report completion through ACP after feedback confirms the target.',
 }
@@ -54,8 +57,10 @@ class Adapter:
     def __init__(self, publish, settings, reader=None, session=None):
         self.publish = publish
         self.settings = settings
+        from depth_camera import DEPTH_CAMERA_SOURCES, DepthCameraStream
+        from bridge_client import Tron4BridgeClient, RGB_CARD_TO_BRIDGE_CAM, resolve_bridge_config
         self.enabled = settings['enabled_cards']
-        if set(self.enabled) - (set(SENSOR_TOPICS) | set(CAMERA_SOURCES) | ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES))):
+        if set(self.enabled) - (set(SENSOR_TOPICS) | set(CAMERA_SOURCES) | set(DEPTH_CAMERA_SOURCES) | ({'action_states', 'eef', 'vision_capture', 'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES))):
             raise ValueError('Unknown TRON2 card in configuration')
         if 'head_visual_follow' in self.enabled and (not {'camera','move_head'} <= set(self.enabled) or not {'joint_state','joints'} & set(self.enabled)):
             raise ValueError('头部跟随需要joint_state、camera和move_head')
@@ -84,13 +89,44 @@ class Adapter:
             owner.pose_owner = self.motion
         self.pose.gripper_prepare = self.grippers['gripper_right'].prepare_pose
         self.motion.gripper_step = self.grippers['gripper_right'].execute_pose_step
+        bridge_cfg = settings.get('bridge')
+        if bridge_cfg is not None:
+            b_host, b_port, b_enabled = resolve_bridge_config(bridge_cfg)
+            self.bridge = Tron4BridgeClient(host=b_host, port=b_port, enabled=b_enabled)
+        elif set(self.enabled) & (set(DEPTH_CAMERA_SOURCES) | {'action_states'}):
+            b_host, b_port, b_enabled = resolve_bridge_config(None)
+            self.bridge = Tron4BridgeClient(host=b_host, port=b_port, enabled=b_enabled)
+        else:
+            self.bridge = None
         urls = settings.get('camera_urls', {})
         self.cameras = {name: CameraStream(urls.get(name, settings.get('camera_url', '') if name == 'camera' else ''),
-                                          publish, session, topic=source[0])
+                                          publish, session, topic=source[0],
+                                          bridge=self.bridge,
+                                          bridge_cam=RGB_CARD_TO_BRIDGE_CAM.get(name),
+                                          card_name=name)
                         for name, source in CAMERA_SOURCES.items()}
         self.camera = self.cameras['camera']
+        self.depth_cameras = {name: DepthCameraStream(name, source[0], source[1], source[2], publish, self.bridge)
+                              for name, source in DEPTH_CAMERA_SOURCES.items()}
         from arm_servo import ArmServoPlugin
         self.arm_servo = ArmServoPlugin(self, settings.get('loco_servo_arm', {}))
+        self.eef = None
+        if 'eef' in self.enabled:
+            from eef import EefController
+            self.eef = EefController(self)
+            self.motion.peers.append(self.eef)
+            self.head.peers.append(self.eef)
+            for owner in self.grippers.values():
+                owner.peer = MotionPeers(self.motion, self.head, self.eef)
+        self.vision_capture = None
+        if 'vision_capture' in self.enabled:
+            from vision_capture import VisionCapture
+            from wrist_ruler import load_config
+            self.vision_capture = VisionCapture(self, load_config())
+        self.action_states = None
+        if 'action_states' in self.enabled:
+            from action_states import Tron2ActionStates
+            self.action_states = Tron2ActionStates(publish, self.bridge, eef_controller=self.eef)
 
     async def _report_lower_completion(self, tool, action_id, status, result):
         # Core associates each instance with the unique action_id returned to it.
@@ -108,6 +144,9 @@ class Adapter:
 
     async def report_head_completion(self, action_id, status, result):
         return await self._report_completion('move_head', action_id, status, result)
+
+    async def report_eef_completion(self, action_id, status, result):
+        return await self._report_completion('eef', action_id, status, result)
 
     async def _report_completion(self, tool, action_id, status, result):
         if self.session is None:
@@ -128,7 +167,7 @@ class Adapter:
                 pass
             if attempt < 2:
                 await asyncio.sleep(.5 * 2 ** attempt)
-        LOG.warning('Completion delivery failed; local motion owner retained')
+        LOG.warning('Completion delivery failed for %s (%s); owner may retain motion lock', tool, action_id)
         return False
 
     def _arm_control_tool(self):
@@ -188,6 +227,12 @@ class Adapter:
 
     def tools(self):
         tools = []
+        if 'eef' in self.enabled and getattr(self, 'eef', None) is not None:
+            from eef import tool as eef_tool
+            tools.append(eef_tool(metadata_properties()))
+        if 'vision_capture' in self.enabled and getattr(self, 'vision_capture', None) is not None:
+            from vision_capture import tool as vision_capture_tool
+            tools.append(vision_capture_tool(metadata_properties()))
         if 'loco_servo_arm' in self.enabled:
             tools.append(self.arm_servo.get_tool())
         if 'loco_leg' in self.enabled:
@@ -213,8 +258,21 @@ class Adapter:
                     'properties': {'action': {'type': 'string', 'enum': ['info', 'start', 'stop']},
                                    **metadata_properties()}},
                 'topic_out': [{'topic': CAMERA_SOURCES[name][0], 'format': 'image/jpeg'}]})
+        depth_cameras = getattr(self, 'depth_cameras', {})
+        for name, stream in depth_cameras.items():
+            if name not in self.enabled:
+                continue
+            tools.append({'name': name, 'type': 'sensor', 'multiInstance': False,
+                'description': DESCRIPTIONS[name],
+                'inputSchema': {'type': 'object', 'additionalProperties': False,
+                    'properties': {'action': {'type': 'string', 'enum': ['info', 'start', 'stop']},
+                                   **metadata_properties()}},
+                'topic_out': [{'topic': stream.topic, 'format': 'image/depth-zlib'}]})
+        if 'action_states' in self.enabled and getattr(self, 'action_states', None) is not None:
+            from action_states import tool as action_states_tool
+            tools.append(action_states_tool(metadata_properties()))
         for name in self.enabled:
-            if name in ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or name in CAMERA_SOURCES:
+            if name in ({'action_states', 'eef', 'vision_capture', 'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or name in CAMERA_SOURCES or name in depth_cameras:
                 continue
             tools.append({'name': name, 'type': 'sensor', 'multiInstance': False,
                 'description': DESCRIPTIONS[name],
@@ -280,6 +338,12 @@ class Adapter:
 
     def call(self, name, args):
         allowed = {'action', 'instance_id', '_trace_id'}
+        if name == 'eef':
+            from eef import ALLOWED_FIELDS as EEF_ALLOWED_FIELDS
+            allowed |= EEF_ALLOWED_FIELDS
+        if name == 'vision_capture':
+            from vision_capture import ALLOWED_FIELDS as VC_ALLOWED_FIELDS
+            allowed |= VC_ALLOWED_FIELDS
         if name == 'loco_servo_arm':
             allowed |= {'input_topic', 'input_topics', 'dry_run'}
         if name == 'head_visual_follow':
@@ -304,6 +368,12 @@ class Adapter:
             if not isinstance(value, str) or len(value) > 128 or any(
                     ord(c) < 32 or ord(c) == 127 for c in value):
                 raise ValueError('Invalid Core metadata: ' + key)
+        if name == 'eef' and name in self.enabled:
+            from eef import validate_arguments as eef_validate
+            return eef_validate(args)
+        if name == 'vision_capture' and name in self.enabled:
+            from vision_capture import validate_arguments as vc_validate
+            return vc_validate(args)
         if name == 'loco_servo_arm' and name in self.enabled:
             if args.get('action', 'info') not in ('info', 'start', 'stop', 'pause', 'resume', 'config'):
                 raise ValueError('Unsupported loco_servo_arm action')
@@ -359,8 +429,9 @@ class Adapter:
                 return result
             side,action,values=combined_arguments(args)
             return {'action':action,'side':side,'arguments':values,'motion_sent':False,'status':'validated'}
+        depth_cameras = getattr(self, 'depth_cameras', {})
         action = args.get('action', 'move' if name == 'move_head' else
-                          'info' if name in SENSOR_TOPICS or name in CAMERA_SOURCES else None)
+                          'info' if (name in SENSOR_TOPICS or name in CAMERA_SOURCES or name in depth_cameras or name == 'action_states') else None)
         if not isinstance(action, str):
             raise ValueError('An action string is required')
         if name not in self.enabled:
@@ -410,6 +481,14 @@ class Adapter:
             if action not in ('info', 'start', 'stop'):
                 raise ValueError('Unsupported camera action')
             return self.cameras[name].info()  # Lifecycle I/O is awaited in the RPC path.
+        if name in depth_cameras:
+            if action not in ('info', 'start', 'stop'):
+                raise ValueError('Unsupported depth camera action')
+            return depth_cameras[name].info()
+        if name == 'action_states' and getattr(self, 'action_states', None) is not None:
+            if action not in ('info', 'start', 'stop'):
+                raise ValueError('Unsupported action_states action')
+            return self.action_states.info()
         if name == 'arm_control':
             if action in ('start', 'stop'):
                 return {'state': 'ready' if action == 'start' else 'idle',
@@ -527,6 +606,7 @@ class Adapter:
         # Explicit commands outrank the stream. Await its in-flight send and
         # release writer ownership before admitting another motor owner.
         if getattr(self, 'arm_servo', None) is not None and (
+                name == 'eef' and data.get('action') in ('move_by', 'move_to', 'set_gripper') or
                 name == 'pose' and data.get('status') == 'validated' or
                 name == 'arm_control' and data.get('action') in ('move', 'reset') or
                 name == 'move_head' and data.get('action') == 'move' or
@@ -534,6 +614,10 @@ class Adapter:
                 name == 'head_visual_follow' and (args.get('action', 'follow') == 'follow' or
                     args.get('action') == 'not_follow' and args.get('non_follow_action') == 'reset')):
             await self.arm_servo.preempt()
+        if name == 'eef' and name in self.enabled:
+            return await self.eef.call(args)
+        if name == 'vision_capture' and name in self.enabled:
+            return await self.vision_capture.call(args)
         if name=='loco_leg':
             action=args.get('action','info')
             if action=='stand_down':action='sit_down'
@@ -547,6 +631,11 @@ class Adapter:
             return await self.follow_runtime.call(args)
         if name in CAMERA_SOURCES:
             data = await self.cameras[name].call(args.get('action', 'info'))
+        depth_cameras = getattr(self, 'depth_cameras', {})
+        if name in depth_cameras:
+            data = await depth_cameras[name].call(args.get('action', 'info'))
+        if name == 'action_states' and getattr(self, 'action_states', None) is not None:
+            data = await self.action_states.call_async(args.get('action', 'info'))
         if name == 'arm_control' and data.get('action') in ('move', 'reset'):
             action = data['action']
             target = data['joint'] if action == 'move' else data['target_q']
@@ -609,9 +698,11 @@ class Adapter:
                     error = False
                 except (ValueError, TypeError) as exc:
                     data, error = {'error': str(exc)[:240],
-                        'read_only': params.get('name') not in self.enabled or params.get('name') not in ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or
+                        'read_only': params.get('name') not in self.enabled or params.get('name') not in ({'eef', 'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or
                             params.get('name') in GRIPPER_SIDES and params.get('arguments', {}).get('action') not in MOTION_ACTIONS,
                         'motion_sent': getattr(exc, 'motion_sent', False)}, True
+                    if params.get('name') == 'eef' and getattr(self, 'eef', None) is not None:
+                        data['eef'] = self.eef.summary()
                     if params.get('name') == 'gripper' and 'gripper' in self.enabled:
                         arguments=params.get('arguments',{})
                         side=arguments.get('side') if isinstance(arguments,dict) else None
@@ -624,8 +715,13 @@ class Adapter:
                     if params.get('name') == 'move_head' and 'move_head' in self.enabled:
                         data['error_code'] = getattr(exc,'code',None)
                         data['head_motion'] = self.head.summary()
-                result = {'content': [{'type': 'text', 'text': json.dumps(data,
-                           ensure_ascii=False, allow_nan=False)}], 'isError': error}
+                mcp_images = data.pop('_mcp_images', None) if isinstance(data, dict) else None
+                content = [{'type': 'text', 'text': json.dumps(data,
+                           ensure_ascii=False, allow_nan=False)}]
+                if mcp_images:
+                    content.extend({'type': 'image', 'mimeType': img['mimeType'], 'data': img['data']}
+                                   for img in mcp_images)
+                result = {'content': content, 'isError': error}
             else:
                 return web.json_response({'jsonrpc': '2.0', 'id': rid,
                     'error': {'code': -32601, 'message': 'Method not found'}})
@@ -638,11 +734,18 @@ class Adapter:
         samples = self.snapshot()
         # An optional battery field must not regress existing joint readiness.
         required = {k: v for k, v in samples.items() if k in ('joint_state', 'joints')} or samples
+        if not required and getattr(self, 'eef', None) is not None:
+            required = {'joint_state': self.reader.sample('joint_state')}
         ready = self.reader.connected and bool(required) and all(s['available'] for s in required.values())
         cameras = {name: stream.info() for name, stream in self.cameras.items() if name in self.enabled}
+        depth_cameras = {name: stream.info() for name, stream in getattr(self, 'depth_cameras', {}).items() if name in self.enabled}
         if not samples and cameras:
             ready = all(info['available'] for info in cameras.values())
-        return {'walk':self.walk.info(), 'sit_down':self.sit_down.info(), 'stand': self.stand.info(), 'version': VERSION, 'read_only': not set(self.enabled) & ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose'} | set(GRIPPER_SIDES)), 'ready': ready,
+        return {'walk':self.walk.info(), 'sit_down':self.sit_down.info(), 'stand': self.stand.info(), 'version': VERSION, 'read_only': not set(self.enabled) & ({'eef', 'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose'} | set(GRIPPER_SIDES)), 'ready': ready,
+            'eef': self.eef.summary() if getattr(self, 'eef', None) is not None else None,
+            'vision_capture': self.vision_capture.info() if getattr(self, 'vision_capture', None) is not None else None,
+            'action_states': self.action_states.info() if getattr(self, 'action_states', None) is not None else None,
+            'bridge': self.bridge.status() if getattr(self, 'bridge', None) is not None else None,
             'loco_servo_arm': self.arm_servo.info(),
             'arm_motion': self.motion.summary(),
             'head_motion': self.head.summary(),
@@ -650,6 +753,7 @@ class Adapter:
             'grippers': {name: owner.info() for name, owner in self.grippers.items() if name in self.enabled or 'gripper' in self.enabled},
             'camera': self.camera.info() if 'camera' in self.enabled else None,
             'cameras': cameras,
+            'depth_cameras': depth_cameras,
             'configuration': dict(self.reader.configuration),
             'imu_subscription': getattr(self.reader, 'imu_subscription', None),
             'robot_connected': self.reader.connected, 'registered_mcp_id': self.registered_id,
