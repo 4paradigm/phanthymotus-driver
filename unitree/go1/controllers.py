@@ -163,13 +163,13 @@ class LocoPlugin:
                 self._pending_posture_since = 0.0
         return confirmed
 
-    def _cancel_timed(self):
+    def _cancel_timed(self, timeout=1.5):
         with self._tlock:
             worker, cancel = self._thread, self._cancel
             if worker is None:
                 return True
             cancel.set()
-        worker.join(timeout=1.5)
+        worker.join(timeout=timeout)
         with self._tlock:
             if worker.is_alive():
                 return False
@@ -230,6 +230,19 @@ class LocoPlugin:
         }
 
     def dispatch(self, action, args):
+        if action in ("damp", "stand_down"):
+            # Signal preemption immediately and bound _dispatch_lock wait (<= 0.2 s)
+            # so a stalled SDK RPC or timed-move join cannot delay emergency posture.
+            with self._tlock:
+                self._emergency_epoch += 1
+                if self._cancel is not None:
+                    self._cancel.set()
+            acquired = self._dispatch_lock.acquire(timeout=0.2)
+            try:
+                return self._dispatch(action, args, emergency_preempt=True)
+            finally:
+                if acquired:
+                    self._dispatch_lock.release()
         pre_snap = None
         start_epoch = None
         # Fetch any posture-settlement snapshot OUTSIDE _dispatch_lock so an
@@ -250,7 +263,7 @@ class LocoPlugin:
         with self._dispatch_lock:
             return self._dispatch(action, args, pre_snap=pre_snap, start_epoch=start_epoch)
 
-    def _dispatch(self, action, args, *, pre_snap=None, start_epoch=None):
+    def _dispatch(self, action, args, *, pre_snap=None, start_epoch=None, emergency_preempt=False):
         if action == "start":
             return {"state": "ready"}
         if action == "info":
@@ -282,8 +295,9 @@ class LocoPlugin:
             return None
 
         if action in ("stop", "damp", "stand_down"):
-            with self._tlock:
-                self._emergency_epoch += 1
+            if not emergency_preempt:
+                with self._tlock:
+                    self._emergency_epoch += 1
         elif start_epoch is not None:
             with self._tlock:
                 preempted = self._emergency_epoch != start_epoch
@@ -306,7 +320,7 @@ class LocoPlugin:
         else:
             snap_arg = pre_snap if pre_snap is not None else {"fresh": False}
             was_busy = self._check_busy(snapshot=snap_arg, include_move_watchdog=True)
-        worker_stopped = self._cancel_timed()
+        worker_stopped = self._cancel_timed(timeout=0.2 if emergency_preempt else 1.5)
         stop_acknowledged = True
         if action == "stop" or was_busy:
             stop_acknowledged = self._stop_velocity()

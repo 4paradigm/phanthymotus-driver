@@ -390,7 +390,9 @@ class MotionTrace:
         self.wall_time = time.time()
         self.records: deque = deque(maxlen=400)
         self.total = 0
-        self.all_records: deque = deque(maxlen=max_full_records)
+        self._head_limit = min(64, max_full_records // 4) if max_full_records > 0 else 0
+        self._head_records: list = []
+        self._tail_records: deque = deque(maxlen=max(0, max_full_records - self._head_limit))
         self.initial = dict(initial)
         self.target = dict(target)
         self.settings = dict(settings)
@@ -400,7 +402,10 @@ class MotionTrace:
         now = time.monotonic()
         record = {"event": event, "elapsed_s": now - self.started, **fields}
         self.records.append(record)
-        self.all_records.append(record)
+        if len(self._head_records) < self._head_limit:
+            self._head_records.append(record)
+        else:
+            self._tail_records.append(record)
         self.total += 1
         return record
 
@@ -414,7 +419,7 @@ class MotionTrace:
                 return [clean(v) for v in value]
             return value
 
-        selected = list(self.all_records) if full else list(self.records)
+        selected = (self._head_records + list(self._tail_records)) if full else list(self.records)
         return clean({
             "version": 1,
             "started_unix_s": self.wall_time,
@@ -501,10 +506,16 @@ def save_motion_diagnostics(
             chunks = [payload[i:i + 700] for i in range(0, len(payload), 700)]
             for index, chunk in enumerate(chunks, 1):
                 print(f"[RelativeMotionData] {action_id} {index}/{len(chunks)} {chunk}", flush=True)
-        summary["diagnostics_error"] = "Failed to save trace file; see container log"
+            diag_err = "Failed to save trace file; see container log"
+        else:
+            diag_err = (
+                "Failed to save trace file; trace dump omitted "
+                "(set RELATIVE_MOTION_LOG_DIAGNOSTICS_FALLBACK=1 to log chunks)"
+            )
+        summary["diagnostics_error"] = diag_err
         if len(json.dumps(summary, ensure_ascii=True)) > 560:
             summary = {
-                "diagnostics_error": "Failed to save trace file; see container log",
+                "diagnostics_error": diag_err,
                 "action_id": action_id,
             }
     return summary

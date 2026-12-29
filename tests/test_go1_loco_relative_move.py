@@ -1592,6 +1592,31 @@ class TestBasePeerArbitration(unittest.TestCase):
         self.assertEqual(client.mode, 7)
         self.assertTrue(card.faulted)
 
+        # 3. Even if a stalled SDK RPC holds LocoPlugin._dispatch_lock for 1.5 s,
+        #    emergency loco.damp must bound the wait (<= 0.2 s) and command mode=7 promptly.
+        lock_held = threading.Event()
+        release_lock = threading.Event()
+
+        def hold_dispatch_lock():
+            with loco._dispatch_lock:
+                lock_held.set()
+                release_lock.wait(2.0)
+
+        holder = threading.Thread(target=hold_dispatch_lock, daemon=True)
+        holder.start()
+        self.assertTrue(lock_held.wait(1.0))
+        try:
+            client.mode = 1
+            t0 = time.monotonic()
+            damp_fast = loco.dispatch("damp", {})
+            elapsed = time.monotonic() - t0
+            self.assertTrue(damp_fast["ok"], msg=damp_fast)
+            self.assertLess(elapsed, 0.5)
+            self.assertEqual(client.mode, 7)
+        finally:
+            release_lock.set()
+            holder.join(timeout=2.0)
+
     def test_gesture_stop_for_handoff_is_transport_honest(self):
         client = SimulatedGo1Client()
         gesture = controllers.make_gesture({}, "unitree5990", None, client)
@@ -2160,12 +2185,16 @@ class TestGo1SdkClientAndPackaging(unittest.TestCase):
             settings={"speed": 0.25},
             max_full_records=25,
         )
-        for i in range(40):
+        trace.add("start", admission="ok")
+        for i in range(39):
             trace.add("control", index=i)
         exported = trace.export(full=True)
         self.assertEqual(exported["record_count"], 40)
         self.assertEqual(len(exported["records"]), 25)
         self.assertEqual(exported["dropped_records"], 15)
+        # Head (start/admission) and tail (latest control ticks) are both preserved.
+        self.assertEqual(exported["records"][0]["event"], "start")
+        self.assertEqual(exported["records"][-1]["index"], 38)
 
         client = SimulatedGo1Client()
         card = lrm.LocoRelativeMovePlugin(
@@ -2182,6 +2211,7 @@ class TestGo1SdkClientAndPackaging(unittest.TestCase):
                     patch("builtins.print") as output:
                 summary = card._save_diagnostics("go1_rel_ro", "error", large_result)
         self.assertIn("diagnostics_error", summary)
+        self.assertIn("omitted", summary["diagnostics_error"])
         self.assertLess(len(json.dumps(summary, ensure_ascii=True)), 600)
         printed = [call.args[0] for call in output.call_args_list]
         self.assertEqual(len(printed), 1)
