@@ -21,6 +21,7 @@ class AudioConfigurationTests(unittest.TestCase):
         self.assertEqual(1, len(mounts))
         self.assertIs(mounts[0]["read_only"], True)
         self.assertEqual(f"/opt/phanthy-motus/drivers/{SERVICE}/hikvision", mounts[0]["source"])
+        self.assertIn("AGENT_CORE_CA_CERT=/run/secrets/hikvision/agent_core_ca.pem", service["environment"])
 
     @patch.dict(os.environ, {}, clear=True)
     def test_service_env_only_overrides_audio_and_fails_closed(self):
@@ -49,6 +50,12 @@ class AudioConfigurationTests(unittest.TestCase):
                 with patch.dict(os.environ, M20_AUDIO_EXCLUSIVE="true"):
                     register()
                     self.assertTrue(factory.call_args.args[0]["exclusive"])
+                with patch("deep_robotics.lynx_m20.hikvision_audio.HikvisionTransport",
+                           side_effect=ImportError("private")):
+                    unavailable, = register()
+                    result = unavailable.dispatch("info", {})
+                    self.assertEqual("error", result["state"])
+                    self.assertNotIn("private", str(result))
                 os.environ[flag] = "false"
                 self.assertFalse(register())
                 self.assertIs(image[name]["enabled"], False)

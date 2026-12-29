@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import struct
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -134,6 +135,43 @@ def device_server():
 
 
 class StreamingTests(unittest.TestCase):
+    def test_bundle_shutdown_after_profile_put_skips_channel_open_and_restores(self):
+        from unittest.mock import Mock, patch
+        from common.vendor_runtime import DriverBundle
+        from deep_robotics.lynx_m20 import device
+
+        with device_server() as (state, audio), patch.dict(
+                sys.modules, {"audio_msgs.msg": SimpleNamespace(AudioChunk=Mock())}):
+            cfg = {"audio": {"backend": "hikvision", "hikvision": {}}, "speaker": {"enabled": True}}
+            plugins = []
+            device._register_audio(plugins, Mock(is_pro=True), cfg)
+            self.assertEqual(1, len(plugins))
+            bundle = DriverBundle(plugins)
+            for card in plugins:
+                card.audio = audio
+            request = audio.transport._xml
+            for card in plugins:
+                applied = threading.Event()
+                cancelled = []
+
+                def pause(method, path, data=None):
+                    result = request(method, path, data)
+                    if path == CHANNEL and method == "PUT" and data != ORIGINAL:
+                        applied.set()
+                        cancelled.append(card._start_cancel.wait(2))
+                    return result
+
+                with patch.object(audio.transport, "_xml", pause):
+                    start = threading.Thread(target=card.dispatch, args=("start", {"input_topic": "/pcm"}))
+                    start.start()
+                    self.assertTrue(applied.wait(2))
+                    bundle.stop_all()
+                    start.join(2)
+                self.assertFalse(start.is_alive())
+                self.assertEqual([True], cancelled)
+                self.assertEqual((0, 0, ORIGINAL), (state.opens, state.closes, state.config))
+                self.assertIsNone(audio.transport.original)
+
     def test_speaker_sends_unframed_g711_and_restores_device_configuration(self):
         with device_server() as (state, audio):
             try:

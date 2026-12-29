@@ -45,7 +45,7 @@ audio:
   hikvision:
     host: null
     scheme: "https"
-    # Set the approved per-device certificate identity in the mounted YAML.
+    # Set the approved device identity via M20_AUDIO_TLS_SERVER_NAME.
     tls_server_name: null
     tls_ca_file: "/run/secrets/hikvision/m20_hikvision_device_cert.pem"
     exclusive: false

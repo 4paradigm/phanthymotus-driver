@@ -6,7 +6,7 @@ class FakeTransport:
     def __init__(self):
         self.opens=self.closes=0
         self.played=[]
-    def open(self): self.opens+=1
+    def open(self, cancelled=None): self.opens+=1
     def close(self): self.closes+=1
     def transmit(self, stop, frame):
         while not stop.wait(.005):
@@ -20,6 +20,18 @@ def wait(predicate):
     return False
 
 class NetworkAudioTests(unittest.TestCase):
+    def test_worker_timeout_does_not_claim_channel_release(self):
+        import threading
+        worker = Mock()
+        worker.is_alive.return_value = True
+        transport = FakeTransport()
+        audio = AudioSession(transport)
+        audio._workers["tx"] = (worker, threading.Event())
+        result = audio.stop("tx")
+        self.assertEqual(("error", "worker_stop_timeout"), (result["state"], result["last_error"]))
+        worker.join.assert_called_once_with(20)
+        self.assertEqual(0, transport.closes)
+
 
     def test_transmit_stream_tls_close_reconnects_without_terminal_error(self):
         import requests

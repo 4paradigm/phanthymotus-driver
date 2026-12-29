@@ -158,6 +158,7 @@ class CoreBridge:
                 item = self._subscription
                 if item is None or item[0] != token:
                     continue
+                # Linux CLOCK_MONOTONIC is shared by both processes.
                 # Discard a backlog older than two 100 ms Core TTS chunks.
                 if time.monotonic() - queued_at > 0.2:
                     self._input_rejected += 1

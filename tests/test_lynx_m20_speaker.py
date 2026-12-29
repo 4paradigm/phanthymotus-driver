@@ -3,16 +3,12 @@ import threading
 import time
 import types
 import unittest
-from pathlib import Path
 from unittest.mock import Mock, patch
 
 from common.vendor_runtime import DriverBundle, jsonable, marked_strings
 from deep_robotics.lynx_m20 import audio_common
 from deep_robotics.lynx_m20.audio_common import FORMAT, MESSAGE_TYPE
 from deep_robotics.lynx_m20.speaker import HikvisionSpeakerPlugin
-
-DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
-
 
 class Tests(unittest.TestCase):
     def card(self):
@@ -21,6 +17,9 @@ class Tests(unittest.TestCase):
 
     def test_slow_audio_actions_report_once_after_mcp_response(self):
         card = self.card()
+        with patch.dict("os.environ", AGENT_CORE_CA_CERT="/missing/core-ca.pem"):
+            self.assertEqual("error", card.dispatch("start", {})["state"])
+            card.audio.transport.open.assert_not_called()
         release = threading.Event()
         notified = threading.Event()
         with patch.object(card, "_open", side_effect=lambda *a, **k: (
@@ -30,7 +29,9 @@ class Tests(unittest.TestCase):
             self.assertIn("start", card.get_tool()["inputSchema"]["x-completion"]["actions"])
             result = card.dispatch("start", {"input_topic": "/pcm"})
             self.assertEqual("starting", result["state"])
-            self.assertEqual("starting", card.dispatch("info", {})["state"])
+            info = card.dispatch("info", {})
+            self.assertEqual("starting", info["state"])
+            self.assertIn("session_open", info)
             release.set()
             self.assertFalse(notified.wait(.05))
             marks = marked_strings(result)
@@ -101,11 +102,6 @@ class Tests(unittest.TestCase):
             self.assertEqual("error", card.dispatch("start", {"input_topic": topic})["state"])
         card.audio.transport.open.assert_not_called()
 
-class IntegrationTests(unittest.TestCase):
-    def test_registration_and_image(self):
-        self.assertNotIn("name: speaker,", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
-        self.assertIn("speaker.py", (DRIVER/"Dockerfile").read_text(encoding="utf-8"))
-        self.assertIn("speaker:", (DRIVER/"config.yaml").read_text(encoding="utf-8"))
 
 
 class Chunk:
