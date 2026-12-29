@@ -18,6 +18,7 @@ sys.path.insert(0, str(DRIVER_ROOT))
 from common.payment_grant import (
     PaymentGrantError,
     PaymentGrantVerifier,
+    _HAS_CRYPTO,
     compute_quote_hash,
     grant_signing_bytes,
 )
@@ -281,6 +282,7 @@ def test_armcafe_x_payable_schema_and_double_gate(tmp_path):
     assert set(payable['actions']) == {'make', 'make_latte_art', 'make_batch'}
     assert payable['supports_partial_fulfill'] is True
     assert payable['require_grant'] is True
+    assert payable['menu_sku_field'] == 'makeConfigId'
 
     # 2. Direct make WITHOUT _payment_grant fails closed with ZERO cloud calls
     with pytest.raises(PaymentGrantError) as no_grant:
@@ -412,3 +414,177 @@ def test_armcafe_multi_cup_partial_failure_polls_all_cups_and_reports_item_outco
         'item_0': 'failed',
         'item_1': 'succeeded',
     }
+
+
+@pytest.mark.skipif(not _HAS_CRYPTO, reason='cryptography not installed in this interpreter')
+def test_payment_grant_verifier_ed25519_verify_tamper_and_replay(tmp_path, monkeypatch):
+    """Production Ed25519 public-key verification: valid passes, tamper/replay fail closed."""
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives import serialization
+
+    priv = Ed25519PrivateKey.generate()
+    pub_b64 = base64.b64encode(priv.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )).decode('ascii')
+    pub_file = tmp_path / 'grant_public.key'
+    pub_file.write_text(pub_b64 + '\n', encoding='utf-8')
+    monkeypatch.setenv('MOTUS_PAYMENT_GRANT_PUBLIC_KEY_FILE', str(pub_file))
+    monkeypatch.delenv('MOTUS_PAYMENT_GRANT_PUBLIC_KEY', raising=False)
+    monkeypatch.delenv('MOTUS_PAYMENT_GRANT_HMAC_KEY', raising=False)
+    monkeypatch.delenv('MOTUS_PAYMENT_GRANT_HMAC_KEY_FILE', raising=False)
+
+    verifier = PaymentGrantVerifier(
+        'armcafe',
+        ledger_path=tmp_path / 'ed25519_grants.json',
+    )
+    assert verifier.configured is True
+
+    qhash = compute_quote_hash(
+        currency='CNY',
+        machine_ref='armcafe:eq:12',
+        items_priced=[{'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800}],
+        total_fen=1800,
+        canonical_request={'action': 'make_batch', 'items': [{'item_key': 'item_0', 'makeConfigId': 101, 'count': 1}]},
+    )
+
+    def _sign_ed25519(order_id: str, jti: str, *, paid_fen: int = 1800, qh: str = qhash) -> dict:
+        now = int(time.time())
+        body = {
+            'v': 1,
+            'alg': 'ed25519',
+            'order_id': order_id,
+            'jti': jti,
+            'mcp_id': 'qarmbot-armcafe',
+            'tool': 'coffee_maker',
+            'quote_hash': qh,
+            'paid_fen': paid_fen,
+            'currency': 'CNY',
+            'fulfill_nonce': 'fn_ed_01',
+            'iat': now,
+            'exp': now + 300,
+        }
+        sig_b64 = base64.b64encode(priv.sign(grant_signing_bytes(body))).decode('ascii')
+        body['sig'] = 'ed25519:' + sig_b64
+        return body
+
+    # 1. Valid Ed25519 grant passes and persists
+    grant = _sign_ed25519('ord_ed_1', 'jti_ed_1')
+    is_dup, rec = verifier.verify_and_reserve(grant, tool_name='coffee_maker', expected_quote_hash=qhash)
+    assert is_dup is False
+    assert rec['order_id'] == 'ord_ed_1'
+
+    # 2. Tampered field after signing MUST fail closed with bad_signature
+    tampered = dict(grant, order_id='ord_ed_tampered', jti='jti_ed_tampered')
+    with pytest.raises(PaymentGrantError) as exc_tamper:
+        verifier.verify_and_reserve(tampered, tool_name='coffee_maker', expected_quote_hash=qhash)
+    assert exc_tamper.value.code == 'bad_signature'
+
+    # 3. Grant signed by a different Ed25519 key MUST fail closed
+    other_priv = Ed25519PrivateKey.generate()
+    wrong_key_grant = dict(grant, order_id='ord_ed_other', jti='jti_ed_other')
+    wrong_key_grant.pop('sig', None)
+    wrong_sig = base64.b64encode(other_priv.sign(grant_signing_bytes(wrong_key_grant))).decode('ascii')
+    wrong_key_grant['sig'] = 'ed25519:' + wrong_sig
+    with pytest.raises(PaymentGrantError) as exc_wrong:
+        verifier.verify_and_reserve(wrong_key_grant, tool_name='coffee_maker', expected_quote_hash=qhash)
+    assert exc_wrong.value.code == 'bad_signature'
+
+    # 4. Replay of same jti with different order_id MUST fail closed
+    replay = _sign_ed25519('ord_ed_2', 'jti_ed_1')
+    with pytest.raises(PaymentGrantError) as exc_replay:
+        verifier.verify_and_reserve(replay, tool_name='coffee_maker', expected_quote_hash=qhash)
+    assert exc_replay.value.code == 'grant_replayed'
+
+
+def test_armcafe_paid_pre_dispatch_returns_structured_error_codes(tmp_path):
+    """Paid calls return structured PRE_DISPATCH_* error_codes and release reservation so Core can retry/refund safely."""
+    busy_state = {'status': 423, 'message': 'machine brewing'}
+    base_requester, _, created_orders = _make_fake_armcafe_requester()
+
+    def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith('/order/place/isBusy'):
+            return {'code': 200, 'result': dict(busy_state)}
+        return base_requester(url, payload, headers, timeout)
+
+    hmac_key = 'armcafe_struct_err_key'
+    verifier = PaymentGrantVerifier('armcafe', hmac_key=hmac_key, ledger_path=tmp_path / 'grants.json')
+    cfg = {'coffee': {'account': 'u', 'password': 'p', 'equipment_id': 12, 'order_poll_interval_s': 0.05}}
+    done = threading.Event()
+    plugin = CoffeePlugin(
+        cfg,
+        client=CoffeeApiClient(cfg, requester=requester),
+        notify=lambda *a: done.set(),
+        payment_required=True,
+        grant_verifier=verifier,
+    )
+    bundle = DriverBundle([plugin])
+
+    quote = bundle.dispatch('coffee_maker', {
+        'action': 'quote',
+        'target_action': 'make_batch',
+        'params': {'items': [{'sku_id': '101', 'qty': 1}]},
+    })
+    assert quote['ok'] is True
+    priced = [{'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800}]
+    qhash = compute_quote_hash(
+        currency='CNY', machine_ref=quote['machine_ref'],
+        items_priced=priced, total_fen=1800, canonical_request=quote['canonical_request'],
+    )
+    grant = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_err_1', jti='jti_err_1',
+        tool='coffee_maker', quote_hash=qhash, paid_fen=1800,
+    )
+    make_args = {
+        **quote['canonical_request'],
+        '_payment_grant': grant,
+        '_priced_items': priced,
+        '_total_fen': 1800,
+        '_currency': 'CNY',
+        '_machine_ref': quote['machine_ref'],
+    }
+
+    # 1. Machine status 423 -> structured PRE_DISPATCH_BUSY + zero cloud create_order + reservation released
+    res_busy = bundle.dispatch('coffee_maker', make_args)
+    assert res_busy['error_code'] == 'PRE_DISPATCH_BUSY'
+    assert created_orders == []
+    assert verifier.get_order_record('ord_err_1') is None
+
+    # 2. Machine status 406 (not open / maintenance) -> structured PRE_DISPATCH_UNAVAILABLE + reservation released
+    busy_state.update({'status': 406, 'message': 'maintenance'})
+    res_unavail = bundle.dispatch('coffee_maker', make_args)
+    assert res_unavail['error_code'] == 'PRE_DISPATCH_UNAVAILABLE'
+    assert created_orders == []
+    assert verifier.get_order_record('ord_err_1') is None
+
+    # 3. Invalid item in paid make_batch (while machine idle) -> structured PRE_DISPATCH_REJECTED
+    busy_state.update({'status': 200, 'message': 'ok'})
+    bad_req = {'action': 'make_batch', 'items': [{'item_key': 'item_0', 'makeConfigId': 99999, 'count': 1}]}
+    bad_priced = [{'item_key': 'item_0', 'sku_id': '99999', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800}]
+    bad_qhash = compute_quote_hash(
+        currency='CNY', machine_ref=quote['machine_ref'],
+        items_priced=bad_priced, total_fen=1800, canonical_request=bad_req,
+    )
+    bad_grant = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_err_2', jti='jti_err_2',
+        tool='coffee_maker', quote_hash=bad_qhash, paid_fen=1800,
+    )
+    res_rej = bundle.dispatch('coffee_maker', {
+        **bad_req,
+        '_payment_grant': bad_grant,
+        '_priced_items': bad_priced,
+        '_total_fen': 1800,
+        '_currency': 'CNY',
+        '_machine_ref': quote['machine_ref'],
+    })
+    assert res_rej['error_code'] == 'PRE_DISPATCH_REJECTED'
+    assert created_orders == []
+    assert verifier.get_order_record('ord_err_2') is None
+
+    # 4. Once machine returns status 200, the SAME grant retries cleanly and starts brewing!
+    res_ok = bundle.dispatch('coffee_maker', make_args)
+    assert res_ok['state'] == 'running'
+    plugin.response_sent(res_ok['action_id'])
+    assert len(created_orders) == 1
+    assert done.wait(timeout=5.0)

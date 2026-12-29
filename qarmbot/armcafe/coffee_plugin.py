@@ -1062,10 +1062,12 @@ class CoffeePlugin:
         resolved: list[dict[str, Any]] = []
         printable_items: list[bool] = []
         for entry in raw_items:
-            cnt = int(entry.get("count", 1) or 1)
+            cnt = int(entry.get("count") or entry.get("qty") or 1)
             mid = entry.get("makeConfigId")
             if mid is None:
                 mid = entry.get("make_config_id")
+            if mid is None:
+                mid = entry.get("sku_id")
             if mid is None:
                 mid = entry.get("id")
             muuid = entry.get("mcUUID") or entry.get("mc_uuid")
@@ -1210,7 +1212,13 @@ class CoffeePlugin:
         }
 
     def _quote_order(self, args: dict[str, Any]) -> dict[str, Any]:
-        """motus.payable/1 `quote`: side-effect-free validation and canonicalization (no cloud order created)."""
+        """motus.payable/1 `quote`: validate availability and freeze canonical_request (never creates a cloud brew order).
+
+        Note: for printable latte-art requests carrying raw image bytes/paths, this resolves
+        and uploads the print image so the resulting HTTPS flower URL is frozen inside
+        `canonical_request` before quote_hash signing. Machine status `423` (currently brewing
+        a previous cup) is accepted here so subsequent customers can pay and join Core's FIFO queue.
+        """
         target_action = str(args.get("target_action") or "make").strip().lower()
         if target_action not in ("make", "make_latte_art", "make_batch"):
             raise ValueError(f"unsupported payable target_action: {target_action!r}")
@@ -1349,7 +1357,7 @@ class CoffeePlugin:
             )
         disk_rec = self._grant_verifier.get_order_record(order_id)
         rec = mem_rec or disk_rec
-        if rec is None or rec.get("status") == "not_found":
+        if rec is None:
             return {"ok": True, "order_id": order_id, "status": "not_found", "item_outcomes": []}
 
         otd_uuids = list(rec.get("otd_uuids") or [])
@@ -1477,33 +1485,46 @@ class CoffeePlugin:
             if self._order_shutdown_event.is_set():
                 if commerce_order_id and commerce_grant_jti:
                     self._grant_verifier.release_unused_reservation(commerce_order_id, commerce_grant_jti)
+                    return {"error": "coffee driver is shutting down", "error_code": "PRE_DISPATCH_UNAVAILABLE"}
                 raise RuntimeError("coffee driver is shutting down")
             if self._order_in_progress or self._active_order is not None:
                 if commerce_order_id and commerce_grant_jti:
                     self._grant_verifier.release_unused_reservation(commerce_order_id, commerce_grant_jti)
+                    return {"error": "coffee_maker already has an active order", "error_code": "PRE_DISPATCH_BUSY"}
                 raise CoffeeBusyError("coffee_maker already has an active order")
             self._order_in_progress = True
 
         action_id: str | None = None
-        cloud_order_created = False
+        pre_dispatch_phase = True
         try:
             busy_info = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=equipment_id)
             with self._lock:
                 self._last_busy = busy_info
             if busy_info["status"] != 200:
-                raise CoffeeApiError(
-                    f"coffee machine not ready: status={busy_info['status']} ({busy_info['status_label']})",
-                    code=busy_info["status"],
-                    payload=busy_info,
-                )
+                msg = f"coffee machine not ready: status={busy_info['status']} ({busy_info['status_label']})"
+                if commerce_order_id and commerce_grant_jti:
+                    self._grant_verifier.release_unused_reservation(commerce_order_id, commerce_grant_jti)
+                    with self._lock:
+                        self._order_in_progress = False
+                    code = "PRE_DISPATCH_BUSY" if busy_info["status"] == 423 else "PRE_DISPATCH_UNAVAILABLE"
+                    return {"error": msg, "error_code": code}
+                raise CoffeeApiError(msg, code=busy_info["status"], payload=busy_info)
 
-            resolved_items, total_cups = self._resolve_order_items(
-                args,
-                machine_status=busy_info["status"],
-                corp_uuid=corp_uuid,
-                equipment_id=equipment_id,
-                locked_prices_fen=locked_prices_fen,
-            )
+            try:
+                resolved_items, total_cups = self._resolve_order_items(
+                    args,
+                    machine_status=busy_info["status"],
+                    corp_uuid=corp_uuid,
+                    equipment_id=equipment_id,
+                    locked_prices_fen=locked_prices_fen,
+                )
+            except ValueError as exc:
+                if commerce_order_id and commerce_grant_jti:
+                    self._grant_verifier.release_unused_reservation(commerce_order_id, commerce_grant_jti)
+                    with self._lock:
+                        self._order_in_progress = False
+                    return {"error": str(exc), "error_code": "PRE_DISPATCH_REJECTED"}
+                raise
             item_keys: list[str] = []
             cloud_items: list[dict[str, Any]] = []
             for idx, it in enumerate(resolved_items):
@@ -1513,13 +1534,14 @@ class CoffeePlugin:
                     item_keys.append(ik)
                 cloud_items.append({k: v for k, v in it.items() if not str(k).startswith("_")})
 
+            # Leaving pre-dispatch phase: any error during or after create_order is AMBIGUOUS.
+            pre_dispatch_phase = False
             order = self.client.create_order(
                 cloud_items,
                 corp_uuid=corp_uuid,
                 equipment_id=equipment_id,
                 lang=lang,
             )
-            cloud_order_created = True
             otd_uuids = [
                 str(it["otdUUID"])
                 for it in (order.get("items") or [])
@@ -1712,7 +1734,7 @@ class CoffeePlugin:
                 **({"order_id": commerce_order_id} if commerce_order_id else {}),
             }
         except Exception:
-            if commerce_order_id and commerce_grant_jti and not cloud_order_created:
+            if commerce_order_id and commerce_grant_jti and pre_dispatch_phase:
                 self._grant_verifier.release_unused_reservation(commerce_order_id, commerce_grant_jti)
             if action_id is not None:
                 self._completion_gate.close(action_id)

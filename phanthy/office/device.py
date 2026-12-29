@@ -36,27 +36,13 @@ _NOT_DETECTED = "还没检测：填好前台电脑 IP、用户名和密码后，
 _DETECT_MESSAGES = {"preparing": "正在安装或升级前台电脑上的程序（约 2–3 分钟），装好后再执行一次检测"}
 
 
-def _load_sibling(name: str):
-    import importlib
-    try:
-        return importlib.import_module(name)
-    except ImportError:
-        import importlib.util
-        import sys
-        mod_path = Path(__file__).resolve().parent / f"{name}.py"
-        spec = importlib.util.spec_from_file_location(name, mod_path)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-        return module
-
-
 def build_plugins(config: dict) -> list:
+    from avatar_screen import AvatarScreenPlugin
+    from remote_screen import RemoteScreenPlugin
+
     plugins_cfg = config.get("plugins", {})
     port = int(config.get("mcp_port", 15750))
-    remote_screen = _load_sibling("remote_screen").RemoteScreenPlugin(plugins_cfg.get("remote_screen", {}), port=port)
-    AvatarScreenPlugin = _load_sibling("avatar_screen").AvatarScreenPlugin
+    remote_screen = RemoteScreenPlugin(plugins_cfg.get("remote_screen", {}), port=port)
     return [
         VisitorBadgePlugin(plugins_cfg.get("visitor_badge", {})),
         remote_screen,

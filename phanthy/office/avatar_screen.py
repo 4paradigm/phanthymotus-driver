@@ -63,9 +63,29 @@ _DEFAULTS: dict[str, Any] = {
     "title": "你好",
     "subtitle": "直接跟我说",
     "items": [],
+    "order_tools": [],
     "mouth_delay_ms": 0,
     "play_sound": False,
 }
+_SAFE_QR_SCHEMES = frozenset({"https", "weixin", "alipays"})
+
+
+def _is_safe_payment_qr_url(url: str, *, is_mock: bool = False) -> bool:
+    """Allow only known payment QR URI schemes; reject javascript:, data:, file:, or control chars."""
+    text = str(url or "").strip()
+    if not text or len(text) > 1024 or any(ord(c) < 32 or c.isspace() for c in text):
+        return False
+    lower = text.lower()
+    if lower.startswith("https://"):
+        return _is_safe_http_url(text)
+    scheme, sep, rest = lower.partition("://")
+    if not sep or not rest:
+        return False
+    if scheme in _SAFE_QR_SCHEMES:
+        return True
+    if is_mock and scheme == "mockpay":
+        return True
+    return False
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -102,10 +122,14 @@ def sanitize_order_view(raw: dict[str, Any]) -> dict[str, Any] | None:
         })
     raw_pay = raw.get("payment")
     payment_out: dict[str, Any] | None = None
+    is_mock = bool(raw.get("is_mock", False))
     if isinstance(raw_pay, dict) and raw_pay.get("qr_code_url"):
+        qr_url = str(raw_pay.get("qr_code_url") or "").strip()
+        if not _is_safe_payment_qr_url(qr_url, is_mock=is_mock):
+            return None
         payment_out = {
             "out_trade_no": _clean_text(raw_pay.get("out_trade_no"), 80),
-            "qr_code_url": str(raw_pay.get("qr_code_url") or "").strip()[:1024],
+            "qr_code_url": qr_url,
             "provider_label": _clean_text(raw_pay.get("provider_label"), 60),
             "attempt_status": _clean_text(raw_pay.get("attempt_status"), 24).upper(),
             "expires_at": _safe_float(raw_pay.get("expires_at"), 0.0),
@@ -121,10 +145,12 @@ def sanitize_order_view(raw: dict[str, Any]) -> dict[str, Any] | None:
         }
     return {
         "order_id": order_id,
+        "mcp_id": _clean_text(raw.get("mcp_id"), 80),
+        "tool_name": _clean_text(raw.get("tool_name"), 80),
         "display_code": _clean_text(raw.get("display_code"), 24) or order_id[-4:].upper(),
         "merchant_name": _clean_text(raw.get("merchant_name"), 80) or "PhanthyMotus 商户",
         "status": status,
-        "is_mock": bool(raw.get("is_mock", False)),
+        "is_mock": is_mock,
         "currency": _clean_text(raw.get("currency"), 8).upper() or "CNY",
         "total_fen": max(0, _safe_int(raw.get("total_fen"), 0)),
         "paid_fen": max(0, _safe_int(raw.get("paid_fen"), 0)),
@@ -330,6 +356,11 @@ class AvatarScreenPlugin:
                         f"最多 {MAX_ITEMS} 个，超过 6 个会自动滚动；留空列表就不显示"
                     ),
                 },
+                "order_tools": {
+                    "type": "array", "title": "接收订单的付费设备（留空接收全部）", "scope": "shared", "default": [],
+                    "items": {"type": "string"},
+                    "description": '多门店/多设备时可填工具名或 mcp_id/tool_name（如 ["coffee_maker"]），只显示对应设备的收款码',
+                },
                 "mouth_delay_ms": {"type": "integer", "title": "口型延后（毫秒）", "scope": "shared",
                                    "minimum": 0, "maximum": 3000, "default": 0,
                                    "description": "嘴比扬声器的声音先动时调大，蓝牙音响通常要几百毫秒"},
@@ -487,7 +518,16 @@ class AvatarScreenPlugin:
 
         view = sanitize_order_view(args)
         if view is None:
-            return {"status": "error", "code": "bad_order", "error": "order_id is required"}
+            return {"status": "error", "code": "bad_order", "error": "invalid order_id or unsafe qr_code_url"}
+        # Filter by configured order_tools when set so multi-room TVs never show another machine's QR.
+        with self._lock:
+            allowed_sources = [str(s).strip() for s in (self._cfg.get("order_tools") or []) if str(s).strip()]
+        if allowed_sources:
+            src_mcp = view.get("mcp_id", "")
+            src_tool = view.get("tool_name", "")
+            candidates = {src_tool, src_mcp, f"{src_mcp}/{src_tool}" if src_mcp and src_tool else ""}
+            if not any(s in candidates for s in allowed_sources):
+                return {"state": "running", "ignored": True, "reason": "filtered_order_source"}
         with self._lock:
             old_timer, self._order_clear_timer = self._order_clear_timer, None
             self._order = view
@@ -552,12 +592,20 @@ class AvatarScreenPlugin:
             delay = min(3000, max(0, int(args.get("mouth_delay_ms", self._cfg["mouth_delay_ms"]) or 0)))
         except (TypeError, ValueError):
             return {"status": "error", "code": "bad_delay", "error": "口型延后要填毫秒数"}
+        parsed_order_tools: list[str] | None = None
+        if "order_tools" in args:
+            raw_ot = args["order_tools"]
+            if not isinstance(raw_ot, list) or not all(isinstance(x, str) for x in raw_ot):
+                return {"status": "error", "code": "bad_order_tools", "error": "order_tools 须为字符串列表"}
+            parsed_order_tools = [x.strip()[:80] for x in raw_ot if x.strip()][:20]
         with self._lock:
             for key in ("brand", "title", "subtitle"):
                 if key in args:
                     self._cfg[key] = str(args[key] or "")[:2000]
             if "items" in args:
                 self._cfg["items"] = items
+            if parsed_order_tools is not None:
+                self._cfg["order_tools"] = parsed_order_tools
             self._cfg["mouth_delay_ms"] = delay
             if "play_sound" in args:
                 self._cfg["play_sound"] = args["play_sound"] in (True, "true", "True", 1, "1")

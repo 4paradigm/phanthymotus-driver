@@ -132,13 +132,9 @@ class PaymentGrantVerifier:
             else:
                 hmac_file = os.environ.get('MOTUS_PAYMENT_GRANT_HMAC_KEY_FILE', '').strip()
                 if not hmac_file:
-                    for cand in (
-                        '/opt/phanthy-motus/data/commerce/public/grant_hmac.key',
-                        '/opt/phanthy-motus/data/commerce/grant_hmac.key',
-                    ):
-                        if Path(cand).is_file():
-                            hmac_file = cand
-                            break
+                    cand = '/opt/phanthy-motus/data/commerce/grant_hmac.key'
+                    if Path(cand).is_file():
+                        hmac_file = cand
                 if hmac_file and Path(hmac_file).is_file():
                     self._hmac_key = Path(hmac_file).read_text(encoding='utf-8').strip()
 

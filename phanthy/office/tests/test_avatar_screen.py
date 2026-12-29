@@ -364,6 +364,63 @@ class AvatarScreenTest(unittest.TestCase):
         self.assertIsNone(evts[3]["order"])
         self.assertIsNone(self.entry.current_scene["order"])
 
+    def test_order_overlay_filters_by_order_tools_and_rejects_unsafe_qr_url(self) -> None:
+        self.start_on_screen()
+
+        # Configure TV to only display orders from qarmbot-armcafe / coffee_maker
+        cfg_bad = self.card.dispatch("config", {"order_tools": "coffee_maker"})
+        self.assertEqual(cfg_bad["code"], "bad_order_tools")
+        self.assertEqual(self.card.dispatch("config", {"order_tools": ["coffee_maker"]})["status"], "ok")
+
+        # 1. Order from another room's device is ignored
+        ignored = self.card.dispatch("order_overlay", {
+            "hook_id": "on_order_updated",
+            "order_id": "ord_other_room",
+            "mcp_id": "vending-hall-b",
+            "tool_name": "snack_vending",
+            "display_code": "B02",
+            "status": "AWAITING_PAYMENT",
+            "total_fen": 500,
+            "payment": {"qr_code_url": "https://pay.example.com/qr/b02"},
+        })
+        self.assertTrue(ignored.get("ignored"))
+        self.assertEqual(ignored.get("reason"), "filtered_order_source")
+        self.assertIsNone(self.entry.current_scene["order"])
+
+        # 2. Unsafe QR URLs (javascript:, file:, or mockpay:// when is_mock=False) are rejected
+        for bad_url, is_mock in (
+            ("javascript:alert(1)", False),
+            ("file:///etc/passwd", False),
+            ("mockpay://ord_1/pay", False),
+            ("https://pay.example.com/a b", False),
+        ):
+            res_bad = self.card.dispatch("order_overlay", {
+                "hook_id": "on_order_updated",
+                "order_id": "ord_bad_qr",
+                "mcp_id": "qarmbot-armcafe",
+                "tool_name": "coffee_maker",
+                "status": "AWAITING_PAYMENT",
+                "is_mock": is_mock,
+                "total_fen": 1800,
+                "payment": {"qr_code_url": bad_url},
+            })
+            self.assertEqual(res_bad["code"], "bad_order", f"expected bad_order for {bad_url!r}")
+
+        # 3. Matching device with valid https / mockpay (when is_mock=True) succeeds
+        ok_mock = self.card.dispatch("order_overlay", {
+            "hook_id": "on_order_updated",
+            "order_id": "ord_ok_1",
+            "mcp_id": "qarmbot-armcafe",
+            "tool_name": "coffee_maker",
+            "display_code": "A09",
+            "status": "AWAITING_PAYMENT",
+            "is_mock": True,
+            "total_fen": 1800,
+            "payment": {"qr_code_url": "mockpay://ord_ok_1/test"},
+        })
+        self.assertEqual(ok_mock["status"], "AWAITING_PAYMENT")
+        self.assertEqual(self.entry.current_scene["order"]["order_id"], "ord_ok_1")
+
     # ── HTTP ──────────────────────────────────────────────────────────────────
 
     def test_page_files_are_served_and_nothing_else(self) -> None:

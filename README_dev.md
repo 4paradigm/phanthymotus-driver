@@ -2536,3 +2536,67 @@ Saved canvases wire `topic_out` by port index: keep active ports in place when
 adding a point cloud, and if legacy JSON or visualization ports are removed
 (e.g. Tianyi `laser_scan` exposing only `sensor/pointcloud` on port 0), update
 any saved canvas wired to the old ports.
+
+## Payable Devices (`motus.payable/1`)
+
+Commercial hardware cards (vending, coffee machines, printers, lockers) opt into
+Agent Core's generic payment gate by declaring `x-payable` inside their tool's
+`inputSchema`. Agent Core never embeds device-specific error prose, menu keys, or
+pricing rules; everything travels across this contract. Reference driver:
+`qarmbot/armcafe`.
+
+### Tool Schema Declaration (`x-payable`)
+
+```json
+"x-payable": {
+  "protocol": "motus.payable/1",
+  "actions": ["make", "make_latte_art", "make_batch"],
+  "catalog_action": "catalog",
+  "quote_action": "quote",
+  "fulfill_status_action": "fulfill_status",
+  "menu_sku_field": "makeConfigId",
+  "cancel_item_action": null,
+  "currency": "CNY",
+  "cancellable_after_fulfill_start": false,
+  "supports_partial_fulfill": true,
+  "require_grant": true
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `protocol` | Must be `"motus.payable/1"` |
+| `actions` | Paid execution actions hidden from the LLM and blocked from direct calls unless accompanied by a valid `_payment_grant` (or `payment_mode == "disabled"` in Core) |
+| `catalog_action` | Internal Core-only action returning `{"ok": true, "currency": "CNY", "machine_ref": "...", "items": [{"sku_id", "name", "available", "ref_price_fen"}]}` for Core pricebook sync (never exposed to the LLM) |
+| `quote_action` | Internal Core-only action validating hardware availability and returning `{"ok": true, "machine_ref": "...", "currency": "CNY", "expires_in_s": 180, "items": [{"item_key", "sku_id", "name", "qty", "spec"}], "canonical_request": {...}}` without creating a physical fulfillment order. Must accept both `items: [{"sku_id", "qty"}]` (generic/external-OMS) and native params |
+| `fulfill_status_action` | Read-only authoritative fulfillment check `{"action": "fulfill_status", "order_id": "..."}` returning `{"ok": true, "order_id": "...", "status": "not_found" \| "running" \| "completed" \| "partial_failed" \| "failed", "item_outcomes": [{"item_key", "vendor_ref", "status": "succeeded" \| "failed" \| "pending"}]}`. Used by Core reconciler and as secondary verification before any automatic refund |
+| `menu_sku_field` | Optional field name on `menu` items identifying the SKU (default `"sku_id"`), so Core overlays unified prices onto `menu` results without device-specific code |
+| `cancellable_after_fulfill_start` | Whether cancellation is supported after hardware execution starts (`false` for consumables) |
+| `supports_partial_fulfill` | Whether per-item `item_outcomes` are reported for exact partial refunds |
+| `require_grant` | Whether paid actions require a Core-signed single-use `_payment_grant` |
+
+### Driver Grant Verification & Structured Pre-Dispatch Errors
+
+Use `common/payment_grant.py` (`PaymentGrantVerifier`) to verify Core-issued
+**Ed25519** `_payment_grant` tokens and persist a crash-safe anti-replay ledger
+under `/opt/phanthy-motus/data/grants`.
+
+- **Key isolation**: Mount **only** the read-only public key file
+  `/opt/phanthy-motus/data/commerce/public/grant_public.key` into the driver
+  container (`service.yml`), and include `cryptography>=43.0` in the driver's
+  `requirements.txt`. Never mount Core's private signing key or HMAC fallback key.
+- **Structured `error_code` on paid dispatch**: Agent Core's `FulfillmentDispatcher`
+  **never** parses driver prose strings to decide refunds. On paid calls (when
+  `_payment_grant` is present), drivers MUST distinguish pre-dispatch refusal from
+  post-dispatch ambiguity using `error_code`:
+  - `PRE_DISPATCH_BUSY`: Machine is temporarily busy (e.g. arm parking / status `423`) strictly **before** invoking hardware. Call `release_unused_reservation()` first; Core safely re-queues the order in `PAID_QUEUED`.
+  - `PRE_DISPATCH_UNAVAILABLE`: Machine offline / out of materials / not operating strictly **before** invoking hardware. Call `release_unused_reservation()`; Core safely triggers `PRE_DISPATCH_UNAVAILABLE` auto-refund.
+  - `PRE_DISPATCH_REJECTED`: Validation rejected strictly **before** invoking hardware. Call `release_unused_reservation()`; Core triggers `DISPATCH_DEFINITELY_NOT_SENT` auto-refund.
+  - `AMBIGUOUS` (or any exception / omitted `error_code`): Hardware may already have been invoked — **never** release the reservation; Core enters `NEEDS_RECONCILIATION` and queries `fulfill_status` instead of blind-refunding.
+- **ACP completion payload**: Paid async completions MUST echo `order_id`,
+  `fulfill_nonce` (from `_payment_grant`), and per-item `item_outcomes`.
+- **Customer display hooks**: Screen cards (e.g. `phanthy/office` `avatar_screen`)
+  may subscribe via hidden `x-hooks` to `on_order_updated` and `on_order_closed`
+  (never exposed in `action.enum`) to render dynamic QR codes, voice-confirmation
+  masks, and fulfillment progress.
+
