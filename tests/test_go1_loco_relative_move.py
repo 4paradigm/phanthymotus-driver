@@ -1662,6 +1662,53 @@ class TestBasePeerArbitration(unittest.TestCase):
             self.assertEqual(blocked_during_stop["code"], "BASE_BUSY")
             self.assertEqual(blocked_during_stop["owner"], "gesture")
 
+        # 5. A stalled client.snapshot() (>1 s) inside the 20 Hz worker tick must NOT
+        #    hold command_lock, so stop_move() sends stop immediately and completes
+        #    within HANDOFF_TIMEOUT once the snapshot returns.
+        client2 = SimulatedGo1Client(slip_x=0.05)
+        card2 = lrm.LocoRelativeMovePlugin(
+            {"settle_seconds": 0.05}, "unitree5990", None, client2,
+            notify=lambda *a, **k: None,
+        )
+        card2.CONTROL_PERIOD_S = 0.01
+        tick_snap_entered = threading.Event()
+        release_tick_snap = threading.Event()
+        orig_snap2 = client2.snapshot
+        snap_count2 = [0]
+
+        def stalling_tick_snapshot():
+            snap_count2[0] += 1
+            if snap_count2[0] == 2:
+                tick_snap_entered.set()
+                release_tick_snap.wait(1.2)
+            return orig_snap2()
+
+        client2.snapshot = stalling_tick_snapshot
+        started2 = card2.dispatch("move", {"x": 2.0})
+        self.assertTrue(started2["ok"])
+        card2.response_sent(started2["action_id"])
+        self.assertTrue(tick_snap_entered.wait(1.0))
+
+        # command_lock must be free while the worker tick is stalled in client.snapshot().
+        got_lock = card2.command_lock.acquire(blocking=False)
+        self.assertTrue(got_lock)
+        if got_lock:
+            card2.command_lock.release()
+
+        # Concurrent stop_move() completes cleanly within HANDOFF_TIMEOUT.
+        t_rel = threading.Timer(0.15, release_tick_snap.set)
+        t_rel.start()
+        try:
+            t0 = time.monotonic()
+            stopped2 = card2.dispatch("stop_move", {})
+            elapsed2 = time.monotonic() - t0
+            self.assertTrue(stopped2["ok"], msg=stopped2)
+            self.assertLess(elapsed2, card2.HANDOFF_TIMEOUT)
+            self.assertFalse(card2.busy)
+        finally:
+            t_rel.cancel()
+            release_tick_snap.set()
+
     def test_gesture_stop_for_handoff_is_transport_honest(self):
         client = SimulatedGo1Client()
         gesture = controllers.make_gesture({}, "unitree5990", None, client)

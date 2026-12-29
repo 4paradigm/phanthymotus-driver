@@ -252,11 +252,35 @@ class LocoPlugin:
                 if self._cancel is not None:
                     self._cancel.set()
             acquired = self._dispatch_lock.acquire(timeout=0.2)
-            try:
-                return self._dispatch(action, args, emergency_preempt=True)
-            finally:
-                if acquired:
+            if acquired:
+                try:
+                    return self._dispatch(action, args, emergency_preempt=True)
+                finally:
                     self._dispatch_lock.release()
+            # Lock still held by a stalled RPC: issue ONLY the emergency posture
+            # command and posture bookkeeping without re-entering _dispatch() unlocked.
+            mode = M_DAMP_LOCO if action == "damp" else M_STAND_DOWN_LOCO
+            with self._tlock:
+                self._pending_posture_mode = mode
+                self._pending_posture_since = time.monotonic()
+            try:
+                reply = self._client.set_posture(mode)
+            except Exception:
+                reply = None
+            if (not isinstance(reply, dict) or reply.get("error")
+                    or type(reply.get("mode")) is not int or reply["mode"] != mode):
+                with self._tlock:
+                    self._stop_unconfirmed = True
+                return {"ok": False, "card": CARD_LOCO, "action": action,
+                        "code": "POSTURE_UNCONFIRMED",
+                        "error": "SDK did not acknowledge the requested posture"}
+            if action == "damp":
+                with self._tlock:
+                    self._move_busy_until = 0.0
+            return {"ok": True, "card": CARD_LOCO, "action": action,
+                    "control_level": CONTROL_LEVEL_LOCO,
+                    "applied": {"mode": mode}, "timestamp_ms": _ms_loco(),
+                    "sdk_acknowledged": True, "posture_confirmed_by_feedback": False}
         pre_snap = None
         start_epoch = None
         # Fetch any posture-settlement snapshot OUTSIDE _dispatch_lock so an
@@ -721,6 +745,8 @@ class GesturePlugin:
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout=2.5)
             worker_stopped = not worker.is_alive()
+        if getattr(self._client, "available", True) is False:
+            return worker_stopped, True, True
         try:
             stop_reply = self._client.stop_move()
             stop_ok = (

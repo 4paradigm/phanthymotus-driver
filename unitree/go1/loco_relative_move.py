@@ -1082,6 +1082,19 @@ class LocoRelativeMovePlugin:
         last_velocity = (0.0, 0.0, 0.0)
         try:
             while True:
+                if job["cancel"].is_set():
+                    break
+                # Read SDK snapshot outside command_lock so a stalled 2 s SdkProxy
+                # snapshot RPC never blocks stop_move() or peer handoff.
+                snap_exc: Exception | None = None
+                tick_snap: dict = {"fresh": False}
+                if self._client is not None:
+                    try:
+                        raw_snap = self._client.snapshot()
+                        tick_snap = raw_snap if isinstance(raw_snap, dict) else {"fresh": False}
+                    except Exception as exc:  # noqa: BLE001
+                        snap_exc = exc
+
                 with self.command_lock:
                     if job["cancel"].is_set():
                         break
@@ -1095,8 +1108,10 @@ class LocoRelativeMovePlugin:
                     previous_tick = now
                     if now >= job["deadline"]:
                         raise TimeoutError("Relative movement deadline expired")
+                    if snap_exc is not None:
+                        raise snap_exc
 
-                    pose, snap = self._tracker.read_pose()
+                    pose, snap = self._tracker.read_pose(snap=tick_snap)
                     tick["locomotion_admission"] = self._check_admission(snap)
                     observed = self._clock()
                     tick.update(
