@@ -557,7 +557,7 @@ class BaseServoPlugin:
                 with self.lock:
                     self.error+='; '+str(stop_error)
 
-    def _halt(self, stop, *, retain_owner=False):
+    def _halt(self, stop, *, retain_owner=False, clear_error=True):
         with self.lock:
             self.paused = True
             if stop:
@@ -579,7 +579,8 @@ class BaseServoPlugin:
             if self.owner and not retain_owner:
                 self.gate.release(self.owner)
                 self.owner = self.servo_id = None
-            self.error = None
+            if clear_error:
+                self.error = None
         return {'state':'idle' if stop else 'paused','terminal_confirmed':self.stop_confirmed}
 
     def _handoff_session(self, args):
@@ -727,11 +728,7 @@ class BaseServoPlugin:
                 thread.start()
                 self.thread = thread
         except Exception:
-            try:
-                self._halt(not resume)
-            finally:
-                with self.lock:
-                    self._admitting = False
+            self._halt(not resume, clear_error=False)
             raise
         return {'state':'ready','input_topic':self.topic,'dry_run':self.dry_run,
                 'control_interface':copy.deepcopy(self.raw)}
@@ -785,16 +782,22 @@ class BaseServoPlugin:
                 return {'state':'error','error':'base_servo_admission_pending',
                         'terminal_confirmed':False}
             if halt:
+                # Neither a teardown waiting for admission nor a repeated
+                # pause should erase the original activation's final error.
+                clear_error = not self._admitting and (action == 'stop' or not self.paused)
                 if action == 'stop':
                     # Only an explicit stop after a failed attempt permits retry.
                     self.brake_error = None
                 self.paused = True
                 self.event.set()
                 self.generation += 1
-                if action == 'stop' and self._admitting:
+                if self._admitting:
                     # No Drive or subscription exists yet. The activation
                     # still owns the gate until its outstanding RPC unwinds.
-                    self.running = False
+                    # Pause preserves a paused session on resume, but must
+                    # never reopen one already invalidated by a stop.
+                    if action == 'stop':
+                        self.running = False
                     self.error = 'base_servo_admission_cancelling'
                     if not wait_for_admission:
                         return {'state':'error','error':self.error,'terminal_confirmed':False}
@@ -806,7 +809,7 @@ class BaseServoPlugin:
         with self.lifecycle:
             try:
                 if halt:
-                    return self._halt(action == 'stop')
+                    return self._halt(action == 'stop', clear_error=clear_error)
                 if action == 'config':
                     if 'confirm_motion' in args:
                         raise ValueError('confirm_motion_only_on_start_or_resume')
@@ -828,6 +831,9 @@ class BaseServoPlugin:
                 return self._activate(action, args, generation)
             except Exception as exc:
                 with self.lock:
+                    if action in ('start', 'resume'):
+                        # Publish the final reason and end admission atomically.
+                        self._admitting = False
                     if self._reader_error:
                         return {'state':'error','error':self._reader_error,'terminal_confirmed':False,
                                 'physical_state':'unknown'}

@@ -97,7 +97,7 @@ class CanvasTests(unittest.TestCase):
         self.assertEqual('ready',result['state'],result)
         return self.node.create_subscription.call_args.args[2]
 
-    def _stop_during_admission(self, shutdown, *, resume=False, fail=False):
+    def _halt_during_admission(self, *actions, shutdown=False, resume=False, fail=False):
         from main import canvas_plugins
         closed = []
         camera = SimpleNamespace(owns_canvas_lifecycle=True, get_tool=lambda: {'name': 'camera'},
@@ -105,6 +105,7 @@ class CanvasTests(unittest.TestCase):
         with patch('main.build_plugins', return_value=[camera, self.card]):
             bundle = DriverBundle(canvas_plugins({}, 'test', self.ros))
         entering, release = threading.Event(), threading.Event()
+        resumable = resume and 'stop' not in actions and not shutdown
         request = dict(action='start', dry_run=False, confirm_motion=True)
         if resume:
             old_callback = self.activate(dry_run=False, confirm_motion=True)
@@ -134,21 +135,28 @@ class CanvasTests(unittest.TestCase):
                     self.assertFalse(stop.done())
                     self.assertFalse(closed)
                 else:
-                    for _ in range(2):
-                        stop = pool.submit(bundle.dispatch, 'base_servo', dict(action='stop'))
+                    for action in actions:
+                        stop = pool.submit(bundle.dispatch, 'base_servo', dict(action=action))
                         receipt = stop.result(timeout=.5)  # Cannot wait for release below.
                         self.assertEqual('error', receipt['state'])
                         self.assertFalse(receipt['terminal_confirmed'])
                         self.assertEqual('base_servo_admission_cancelling', receipt['error'])
                     if resume:
                         old_callback(command(1))
-                    retry = pool.submit(bundle.dispatch, 'base_servo', request).result(timeout=.5)
-                    self.assertEqual('error', retry['state'])
-                    info = self.card.dispatch('info', {})
-                    self.assertFalse(info['stop_confirmed'])
-                    self.assertFalse(info['running'])
+                    for action in ('start','resume'):
+                        retry = pool.submit(bundle.dispatch, 'base_servo', dict(request, action=action)).result(timeout=.5)
+                        self.assertEqual('error', retry['state'])
+                        self.assertEqual('base_servo_admission_pending', retry['error'])
+                info = self.card.dispatch('info', {})
+                self.assertEqual('base_servo_admission_cancelling', info['error'])
+                self.assertFalse(info['stop_confirmed'])
+                self.assertIsNone(info['stop_basis'])
+                self.assertEqual(resumable, info['running'])
+                self.assertEqual(resumable, info['paused'])
                 self.assertFalse(launch.done())
                 self.assertEqual('cruzr_servo', self.card.gate.owner)
+                with self.assertRaisesRegex(ValueError, 'base_busy:cruzr_servo'):
+                    self.card.gate.claim('other')
                 self.assertIsNone(self.card.subscription)
             finally:
                 release.set()
@@ -160,30 +168,58 @@ class CanvasTests(unittest.TestCase):
         self.assertEqual([None] if shutdown else [], closed)
         self.node.create_subscription.assert_not_called()
         self.assertIsNone(self.card.subscription)
-        self.assertFalse(self.card.running)
+        info = self.card.dispatch('info', {})
+        self.assertEqual(expected, info['error'])
+        self.assertEqual(resumable, info['running'])
+        self.assertEqual(resumable, info['paused'])
         self.assertFalse(self.card.gate.owner)
         self.assertEqual(['chassis.servo_admit'], [c.args[0] for c in self.worker.call.call_args_list])
-        if not shutdown:
+        if resumable:
+            self.assertIn('confirm_motion', bundle.dispatch('base_servo', dict(action='resume'))['error'])
+            self.worker.call.side_effect = accepted_motion
+            self.activate('resume', confirm_motion=True)
+            self.node.create_subscription.assert_called_once()
+            self.assertIsNone(self.card.dispatch('info', {})['error'])
+        elif not shutdown:
             self.assertTrue(bundle.dispatch('base_servo', {'action': 'stop'})['terminal_confirmed'])
+            self.assertIsNone(self.card.dispatch('info', {})['error'])
             self.assertEqual('error', bundle.dispatch('base_servo', dict(action='resume', confirm_motion=True))['state'])
             self.worker.call.side_effect = accepted_motion
             self.activate(dry_run=False, confirm_motion=True)
             self.node.create_subscription.assert_called_once()
 
     def test_canvas_stop_cancels_pending_admission(self):
-        self._stop_during_admission(False)
+        self._halt_during_admission('stop','stop')
 
     def test_canvas_stop_cancels_pending_resume(self):
-        self._stop_during_admission(False, resume=True)
+        self._halt_during_admission('stop','stop', resume=True)
 
     def test_canvas_stop_preserves_late_admission_failure(self):
-        self._stop_during_admission(False, fail=True)
+        self._halt_during_admission('stop','stop', fail=True)
 
     def test_canvas_stop_preserves_late_resume_failure(self):
-        self._stop_during_admission(False, resume=True, fail=True)
+        self._halt_during_admission('stop','stop', resume=True, fail=True)
+
+    def test_pause_while_admitting_cancels_subscription(self):
+        self._halt_during_admission('pause','pause')
+
+    def test_canvas_pause_preserves_late_admission_failure(self):
+        self._halt_during_admission('pause','pause', fail=True)
+
+    def test_canvas_pause_cancels_pending_resume(self):
+        self._halt_during_admission('pause','pause', resume=True)
+
+    def test_canvas_pause_preserves_late_resume_failure(self):
+        self._halt_during_admission('pause','pause', resume=True, fail=True)
+
+    def test_canvas_stop_during_pending_resume_wins_over_pause(self):
+        self._halt_during_admission('pause','stop','pause', resume=True)
 
     def test_bundle_shutdown_cancels_pending_admission(self):
-        self._stop_during_admission(True)
+        self._halt_during_admission(shutdown=True)
+
+    def test_bundle_shutdown_preserves_late_admission_failure(self):
+        self._halt_during_admission(shutdown=True, fail=True)
 
     def test_canvas_lifecycle_requires_explicit_opt_in(self):
         from canvas_lifecycle import CanvasCard
@@ -265,6 +301,8 @@ class CanvasTests(unittest.TestCase):
             info = send('info')
             self.assertEqual('vendor_admission_failed',info['error'])
             self.assertTrue(info['paused'])
+            self.assertEqual('paused',send('pause')['state'])
+            self.assertEqual('vendor_admission_failed',send('info')['error'])
             self.assertEqual('paused',send('config',dry_run=False)['state'])
             self.assertEqual('vendor_admission_failed',send('info')['error'])
             self.assertIsNone(info['owner'])
@@ -667,7 +705,7 @@ class CanvasTests(unittest.TestCase):
         self.assertEqual('idle',self.card.stop()['state'])
         self.assertIsNone(self.card.gate.owner)
 
-    def test_pause_while_admitting_cancels_subscription(self):
+    def test_direct_shutdown_while_admitting_cancels_subscription(self):
         started, release = threading.Event(), threading.Event()
         def admit(method, **params):
             started.set()
