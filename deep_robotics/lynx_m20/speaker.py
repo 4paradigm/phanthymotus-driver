@@ -1,9 +1,7 @@
 """Opt-in HIKMICRO playback from the isolated Core audio subscription."""
 
-import re
-
 from common.vendor_runtime import action_schema, tool
-from deep_robotics.lynx_m20.audio_common import AudioActions, public_error, FORMAT, MESSAGE_TYPE
+from deep_robotics.lynx_m20.audio_common import AudioActions, valid_audio_topic, public_error, FORMAT, MESSAGE_TYPE
 
 # The older Core file player uses a different label for the same byte layout.
 _PCM_FORMATS = frozenset((FORMAT, "pcm_16k_16bit_mono"))
@@ -74,7 +72,7 @@ class HikvisionSpeakerPlugin(AudioActions):
         return int(value) if isinstance(value, (int, float)) else 0
 
     def _info(self):
-        result = self.audio.info("tx")
+        result = self.audio.info()
         bridge_fault = self._bridge_fault()
         return {**result, "input_topic": self.topic, "frames_written": result["frames"],
                 "volume": self.audio.get_volume(),
@@ -89,7 +87,7 @@ class HikvisionSpeakerPlugin(AudioActions):
     def _open(self, topic, cancelled=None):
         if self.cfg.get("enabled") is not True:
             return {"state": "error", "error": "speaker disabled; explicit authorization required"}
-        if not isinstance(topic, str) or not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", topic) or "//" in topic or topic.endswith("/"):
+        if not valid_audio_topic(topic):
             return {"state": "error", "error": "valid absolute input_topic required"}
         current = self._info()
         if current["state"] in ("starting", "running", "reconnecting") and self.topic == topic:
@@ -123,7 +121,7 @@ class HikvisionSpeakerPlugin(AudioActions):
             from audio_msgs.msg import AudioChunk
             # Make the bounded playback queue available before DDS can deliver
             # the upstream's initial TTS burst inside subscription setup.
-            state = self.audio.start("tx", cancelled=cancelled, on_failure=failed)["state"]
+            state = self.audio.start(cancelled=cancelled, on_failure=failed)["state"]
             if state not in ("starting", "running", "reconnecting") or (cancelled and cancelled.is_set()):
                 return self.stop(cancel_pending=False)
             self.subscription = self.nodes.core.create_subscription(AudioChunk, topic, receive, 10)
@@ -142,7 +140,7 @@ class HikvisionSpeakerPlugin(AudioActions):
             return {"state": "idle"}
         with self.lock:
             self._generation += 1
-            result = self.audio.stop("tx")
+            result = self.audio.stop()
             if not self._unsubscribe():
                 return {**self._info(), "state": "error"}
             return {**self._info(), "state": result["state"], "last_error": result.get("last_error") or self.error}

@@ -15,6 +15,16 @@ class Tests(unittest.TestCase):
         from deep_robotics.lynx_m20.hikvision_audio import AudioSession
         return HikvisionSpeakerPlugin(Mock(), {"enabled": True}, AudioSession(Mock(cleanup_failures=[])))
 
+    def test_invalid_callback_refuses_start_without_blocking_stop(self):
+        card = self.card()
+        with patch.object(card, "_start_action") as start:
+            for url in ("https://named.test", "https://localhost.example", "http://named.test", "https://["):
+                with self.subTest(url=url), patch.dict("os.environ", {"AGENT_CORE_URL": url}, clear=True):
+                    self.assertIn("Core", card.dispatch("start", {})["error"])
+                    self.assertEqual("idle", card.dispatch("stop", {})["state"])
+            start.assert_not_called()
+        self.assertEqual("error", card.dispatch("unsupported", {})["state"])
+
     def test_slow_audio_actions_report_once_after_mcp_response(self):
         card = self.card()
         with patch.dict("os.environ", AGENT_CORE_CA_CERT="/missing/core-ca.pem"):
@@ -210,10 +220,10 @@ class AudioFlowTests(unittest.TestCase):
         try:
             with patch.dict(sys.modules, modules()):
                 self.assertEqual("ready", card.dispatch("start", {"input_topic": "/tts/first"})["state"])
-            self.assertTrue(wait(lambda: audio.info("tx")["frames"] >= 25))
+            self.assertTrue(wait(lambda: audio.info()["frames"] >= 25))
             self.assertEqual([pcm_to_ulaw(message.data[:640]) for message in messages for _ in range(5)],
                              frames[:25])
-            self.assertEqual(0, audio.info("tx")["frames_dropped"])
+            self.assertEqual(0, audio.info()["frames_dropped"])
         finally:
             consume.set()
             card.stop()
@@ -243,7 +253,7 @@ class AudioFlowTests(unittest.TestCase):
                 self.assertNotIn(pcm_to_ulaw(a.data), state.tx[1])
                 self.assertEqual("idle", card.dispatch("stop", {})["state"])
                 callbacks[1](b)
-                self.assertFalse(audio.info("tx")["session_open"])
-                self.assertEqual(0, audio.info("tx")["buffer_frames"])
+                self.assertFalse(audio.info()["session_open"])
+                self.assertEqual(0, audio.info()["buffer_frames"])
             finally:
                 card.stop()

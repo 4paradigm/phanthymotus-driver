@@ -122,16 +122,20 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 仅支持经批准的 HM-TD5767T-7/W 双向音频通道 1。镜像默认不注册音频卡，注册也不会开始采集或播放。单机只部署一个 Driver。
 
 1. 使用受管部署在宿主机预置 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，限制为服务账户可读。容器只读挂载到 `/run/secrets/hikvision`，与可见光共用目录。未配置设备时 Compose 可创建空目录，不会伪造文件。不要把凭据写入镜像、YAML 或日志。
-2. 在该目录提供 `m20_hikvision.json`（username 和 password）和设备信任证书 `m20_hikvision_device_cert.pem`。部署前确认安装器已提供 `/opt/phanthy-motus/data/certs/cert.pem`。服务只读挂载此公开证书供 ACP 使用，不复制证书或挂载私钥目录。若文件缺失，保持原服务并修复 Core 安装。证书轮换后应重新部署并复核挂载，域名须与证书匹配。凭据和证书内容不得填入环境变量。不要在共用 `/opt/phanthy-motus/.env` 中写入 `CONFIG_PATH`，它会影响其他 Driver。
+2. 在该目录提供 `m20_hikvision.json`（username 和 password）和设备信任证书 `m20_hikvision_device_cert.pem`。凭据和证书内容不得填入环境变量。不要在共用 `/opt/phanthy-motus/.env` 中写入 `CONFIG_PATH`，它会影响其他 Driver。
 3. 确认解析为 Pro 后，通过正式部署使用已有的 `/opt/phanthy-motus/.env`。指定非敏感的 `M20_AUDIO_HOST`（设备 IPv4）和 `M20_AUDIO_TLS_SERVER_NAME`（已核实的证书名称）。通过 `M20_SPEAKER_ENABLED=true` 控制注册。取得独占授权后才可设 `M20_AUDIO_EXCLUSIVE=true`。重部署后核对 MCP 工具清单和原有 Pro 卡片。开关只接受去掉首尾空白、不区分大小写的 true，拼写错误视为关闭，缺省沿用镜像内 `config.yaml`。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
 
 - `speaker.enabled: true` 开启注册。start 需要绝对 input_topic，接收 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，兼容 pcm_16k_16bit_mono）。set_volume / get_volume 设置和读取软件增益，范围 0 至 100%，0 静音，默认 100%。这两个增益操作不会改写硬件音量。订阅确认失败时检查 restart_required，确认设备恢复后经批准重启 Driver。
+
+默认同机 Core 使用公共 ACP 的回环地址 `https://localhost:15678`。本镜像不要求主机预装 Core 证书才能启动其他 Card。若正式部署使用非回环 `AGENT_CORE_URL`，需 HTTPS、匹配的证书名称及 `AGENT_CORE_CA_CERT`。由部署系统单独只读映射安装器管理的公开证书 `/opt/phanthy-motus/data/certs/cert.pem`，并设置容器内路径。不要复制证书或挂载含私钥的目录。轮换后重新部署并复核。当前标准服务片段不提供该额外挂载，未配置时禁止启动远端回调的音频。停止及恢复操作始终可用。
 
 耗时超过 1.5 秒的启停返回 action_id 和 starting 或 stopping。MCP 响应写出后，Driver 通过 ACP 报告终态。`info.last_completion` 记录最近一次异步结果及送达状态。若 `delivered=false`，先核对 `info` 的设备状态和帧计数，排查 Core 证书与连接。通道占用或基线错误按下文人工核对，勿盲目重试。
 
 现场验收前保持关闭。会话打开前检查设备型号、通道空闲、G.711 μ-law 和本机核准的 LineIn/LineOut 基线。临时切换为 MicIn/Speaker，同时写入 `audio.hikvision.speaker_volume`（默认 50，范围 0 至 70，70 为历史设备探测用过的保守上限，并非厂商最大值）。启动期间收到停止请求时，在当前请求结束后中止后续步骤，回滚已写入的临时配置。结束后关闭通道，写回原始 XML 并回读核对。恢复未确认时禁止重开，排障后再次 stop 重试。
 
 Requests 与 urllib3 的固定版本也用于保持设备要求的流式 PUT 格式（`Content-Length: 0`，无 `Transfer-Encoding` 分块标记）。升级前复测线上字节格式及设备兼容性。
+
+**停止与恢复**  正常升级前先 stop，确认 `session_open=false` 且 `cleanup_failures` 为空。工作线程最多等待 20 秒，服务退出宽限期为 30 秒。网络的连接和读超时按单次操作计，不能保证整体在宽限期内完成。超时或回读失败时保持停用，确认现场设备状态。
 
 **异常退出处理**  操作前在受控现场保留获准的通道原配置。强杀、断电或超出容器停止宽限期会丢失内存快照。遇到通道仍忙或 MicIn/Speaker 残留时，禁止自动接管、反复开关或猜测原值。经管理员确认独占并批准后，用厂商工具核对设备和通道 1，关闭已确认属于本 Driver 的遗留会话，恢复事前留存的原配置并逐项回读。无法确认归属或基线时保持音频关闭。核对完成后再恢复已批准的镜像与配置。
 

@@ -1,9 +1,11 @@
 """M20 Pro audio format and Card action completion."""
 
 import os
+import re
 import ssl
 import struct
 import threading
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from common.snapshot_archive import AdmittedAction, CompletionGate, acp_notify
@@ -73,6 +75,32 @@ def device_config(config):
     return result
 
 
+def valid_audio_topic(topic):
+    return isinstance(topic, str) and re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", topic) is not None
+
+
+def _callback_error():
+    # Same trust policy as acp_notify(verify_hostname=True). Fail before
+    # changing the camera. Never gate a stop or the rest of the Driver on ACP.
+    try:
+        core = urlsplit(os.environ.get("AGENT_CORE_URL", "https://localhost:15678"))
+        if not core.hostname or core.port == 0 or core.username is not None or core.query or core.fragment:
+            return "invalid Agent Core URL"
+        local = core.hostname in ("localhost", "127.0.0.1", "::1")
+        if core.scheme != "https" and not (local and core.scheme == "http"):
+            return "Core callback requires HTTPS"
+        ca = os.environ.get("AGENT_CORE_CA_CERT", "").strip()
+        if not local and not ca:
+            return "named Core requires AGENT_CORE_CA_CERT"
+        if ca:
+            ssl.create_default_context(cafile=ca)
+    except ValueError:
+        return "invalid Agent Core URL"
+    except OSError:
+        return "Core callback CA unavailable"
+    return None
+
+
 class AudioActions:
     """Keep fast transitions synchronous. Hand slow device operations to Core ACP."""
 
@@ -108,15 +136,11 @@ class AudioActions:
                     result["state"] = "stopping" if "stop" in self._pending else "starting"
                 return result
             if action not in ("start", "stop"):
-                return None
+                return {"state": "error", "error": "unsupported audio action"}
             if "stop" in self._pending or action in self._pending:
                 return {"state": "error", "error": "audio transition in progress"}
-            if action == "start" and (ca := os.environ.get("AGENT_CORE_CA_CERT")):
-                # A missing or corrupt Core CA must not strand a deferred action.
-                try:
-                    ssl.create_default_context(cafile=ca)
-                except OSError:
-                    return {"state": "error", "error": "Core callback CA unavailable"}
+            if action == "start" and (error := _callback_error()):
+                return {"state": "error", "error": error}
             self._start_cancel.set()
             if action == "start":
                 self._start_cancel = threading.Event()
@@ -124,6 +148,7 @@ class AudioActions:
             self._pending.add(action)
 
         done = threading.Event()
+        # The runtime's response mark releases this gate after the MCP reply.
         action_id = AdmittedAction(f"{self.PREFIX}_{action}_{uuid4().hex}")
         result = {}
         deferred = False
@@ -142,13 +167,16 @@ class AudioActions:
             with self._start_intent_lock:
                 cancelled = action == "start" and cancel.is_set()
                 self._pending.remove(action)
+                send_completion = deferred
                 done.set()
-            if deferred:
+            if send_completion:
                 self._gate.wait(action_id, 5)
                 status = "error" if result.get("state") == "error" else "completed"
                 if cancelled and status == "completed":
                     status = "cancelled"
-                delivered = acp_notify(action_id, status, result, self.PREFIX, retries=2, verify_hostname=True)
+                # Stop is always admitted, even with invalid callback settings.
+                delivered = not _callback_error() and acp_notify(
+                    action_id, status, result, self.PREFIX, retries=2, verify_hostname=True)
                 with self._start_intent_lock:
                     self._last_completion = {"action_id": str(action_id), "status": status, "delivered": delivered}
 

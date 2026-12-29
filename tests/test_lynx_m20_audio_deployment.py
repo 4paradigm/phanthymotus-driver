@@ -77,7 +77,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertNotIn("COPY resource/audio_msgs/", docker)
         self.assertIn("colcon build --packages-select drdds", docker)
         self.assertIn("source /lynx_m20_ws/install/setup.bash", docker)
-        self.assertIn("source /ros_ws/install/setup.bash", docker)
+        self.assertIn("from audio_msgs.msg import AudioChunk; AudioChunk()", docker)
 
     def test_service_contract(self):
         svc = yaml.safe_load((DRIVER/"deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
@@ -183,7 +183,7 @@ class DeploymentTests(unittest.TestCase):
         result=plugin.stop()
         self.assertEqual("error",result["state"])
         self.assertEqual("core_subscription_cleanup_unconfirmed",result["last_error"])
-        audio.stop.assert_called_once_with("tx")
+        audio.stop.assert_called_once_with()
 
     def test_speaker_info_exposes_failed_subscription_restart_requirement(self):
         audio = Mock()

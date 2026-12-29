@@ -4,7 +4,6 @@ from __future__ import annotations
 import multiprocessing
 import os
 import signal
-import re
 import threading
 import time
 from pathlib import Path
@@ -113,13 +112,12 @@ class CoreBridge:
         return self._sub_fault
 
     def create_subscription(self, msg_type, topic, callback, depth):
+        from deep_robotics.lynx_m20.audio_common import valid_audio_topic
         # The only inbound lane is the existing Core audio message contract.
         # Never bridge robot command types or arbitrary DDS subscriptions.
         if (msg_type.__module__.split(".", 1)[0] != "audio_msgs"
                 or msg_type.__name__ != "AudioChunk"
-                or not isinstance(topic, str)
-                or not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", topic)
-                or "//" in topic or topic.endswith("/")
+                or not valid_audio_topic(topic)
                 or not callable(callback) or not 1 <= int(depth) <= 32):
             raise ValueError("invalid Core audio subscription")
         with self._sub_lock:

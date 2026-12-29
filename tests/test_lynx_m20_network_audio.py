@@ -26,8 +26,8 @@ class NetworkAudioTests(unittest.TestCase):
         worker.is_alive.return_value = True
         transport = FakeTransport()
         audio = AudioSession(transport)
-        audio._workers["tx"] = (worker, threading.Event())
-        result = audio.stop("tx")
+        audio._worker = (worker, threading.Event(), Mock())
+        result = audio.stop()
         self.assertEqual(("error", "worker_stop_timeout"), (result["state"], result["last_error"]))
         worker.join.assert_called_once_with(20)
         self.assertEqual(0, transport.closes)
@@ -49,13 +49,13 @@ class NetworkAudioTests(unittest.TestCase):
         transport.transmit = transmit
         audio = AudioSession(transport)
         try:
-            audio.start("tx")
-            self.assertTrue(wait(lambda: audio.info("tx")["reconnect_attempts"] == 1))
-            self.assertTrue(wait(lambda: audio.info("tx")["state"] == "running"))
-            self.assertIsNone(audio.info("tx")["last_error"])
+            audio.start()
+            self.assertTrue(wait(lambda: audio.info()["reconnect_attempts"] == 1))
+            self.assertTrue(wait(lambda: audio.info()["state"] == "running"))
+            self.assertIsNone(audio.info()["last_error"])
             self.assertEqual(2, calls)
         finally:
-            audio.stop("tx")
+            audio.stop()
 
     def test_transmit_reconnect_discards_audio_queued_before_disconnect(self):
         import requests, threading
@@ -77,22 +77,22 @@ class NetworkAudioTests(unittest.TestCase):
 
         transport.transmit = transmit
         audio = AudioSession(transport)
-        audio.start("tx")
+        audio.start()
         old_pcm = bytes.fromhex("e803") * 1600
         new_pcm = bytes.fromhex("d007") * 320
         try:
             self.assertTrue(audio.offer(old_pcm))
             fail.set()
             self.assertTrue(resumed.wait(2))
-            self.assertTrue(wait(lambda: audio.info("tx")["state"] == "running"))
-            self.assertEqual(0, audio.info("tx")["buffer_frames"])
-            self.assertEqual(5, audio.info("tx")["frames_dropped"])
+            self.assertTrue(wait(lambda: audio.info()["state"] == "running"))
+            self.assertEqual(0, audio.info()["buffer_frames"])
+            self.assertEqual(5, audio.info()["frames_dropped"])
             self.assertTrue(audio.offer(new_pcm))
             self.assertTrue(wait(lambda: pcm_to_ulaw(new_pcm) in played))
             self.assertNotIn(pcm_to_ulaw(old_pcm[:640]), played)
         finally:
             fail.set()
-            audio.stop("tx")
+            audio.stop()
 
     def test_tts_prebuffer_is_ordered_and_bounded_by_audio_duration(self):
         import threading
@@ -108,27 +108,27 @@ class NetworkAudioTests(unittest.TestCase):
 
         transport.transmit = transmit
         audio = AudioSession(transport)
-        audio.start("tx")
+        audio.start()
         try:
             # The real Core TTS publishes five 100 ms chunks before pacing.
             chunks = [int(value).to_bytes(2, "little", signed=True) * 1600
                       for value in (1000, 2000, 3000, 4000, 5000)]
             for chunk in chunks:
                 self.assertTrue(audio.offer(chunk))
-            self.assertEqual(25, audio.info("tx")["buffer_frames"])
+            self.assertEqual(25, audio.info()["buffer_frames"])
             for _ in range((MAX_QUEUE_FRAMES - 25) // 5):
                 self.assertTrue(audio.offer(chunks[-1]))
             self.assertFalse(audio.offer(chunks[-1]))
-            self.assertEqual(MAX_QUEUE_FRAMES, audio.info("tx")["buffer_frames"])
+            self.assertEqual(MAX_QUEUE_FRAMES, audio.info()["buffer_frames"])
             consume.set()
-            self.assertTrue(wait(lambda: audio.info("tx")["frames"] >= MAX_QUEUE_FRAMES))
+            self.assertTrue(wait(lambda: audio.info()["frames"] >= MAX_QUEUE_FRAMES))
             expected = [pcm_to_ulaw(chunk[:640]) for chunk in chunks for _ in range(5)]
             self.assertEqual(expected, transmitted[:25])
-            self.assertEqual(5, audio.info("tx")["frames_dropped"])
+            self.assertEqual(5, audio.info()["frames_dropped"])
         finally:
             consume.set()
-            audio.stop("tx")
-        self.assertEqual(0, audio.info("tx")["buffer_frames"])
+            audio.stop()
+        self.assertEqual(0, audio.info()["buffer_frames"])
         self.assertFalse(audio.offer(chunks[0]))
 
     def test_codec(self):
@@ -141,14 +141,14 @@ class NetworkAudioTests(unittest.TestCase):
         def fail(*args): raise OSError("test fault")
         t.transmit=fail
         a=AudioSession(t)
-        a.start("tx")
-        self.assertTrue(wait(lambda:a.info("tx")["state"]=="error" and t.closes==1))
-        self.assertNotIn("test fault",a.info("tx")["last_error"])
+        a.start()
+        self.assertTrue(wait(lambda:a.info()["state"]=="error" and t.closes==1))
+        self.assertNotIn("test fault",a.info()["last_error"])
 
     def test_open_failure_does_not_spawn(self):
         t=FakeTransport(); t.open=Mock(side_effect=OSError("private"))
         a=AudioSession(t)
-        with self.assertRaises(OSError): a.start("tx")
+        with self.assertRaises(OSError): a.start()
         self.assertFalse(a.offer(bytes(640)))
         self.assertEqual(0,t.closes)
 
@@ -200,19 +200,19 @@ class FailureTests(unittest.TestCase):
         t=FakeTransport()
         t.close=Mock(side_effect=OSError("restore failed"))
         a=AudioSession(t)
-        a.start("tx")
-        a.stop("tx")
-        self.assertEqual("error",a.info("tx")["state"])
-        self.assertEqual("OSError",a.info("tx")["session_error"])
-        with self.assertRaises(RuntimeError): a.start("tx")
+        a.start()
+        a.stop()
+        self.assertEqual("error",a.info()["state"])
+        self.assertEqual("OSError",a.info()["session_error"])
+        with self.assertRaises(RuntimeError): a.start()
         t.close.side_effect=None
-        a.stop("tx")
-        self.assertIsNone(a.info("tx")["session_error"])
-        self.assertFalse(a.info("tx")["session_open"])
+        a.stop()
+        self.assertIsNone(a.info()["session_error"])
+        self.assertFalse(a.info()["session_open"])
 
-        a.start("tx")
-        self.assertTrue(a.info("tx")["session_open"])
-        a.stop("tx")
+        a.start()
+        self.assertTrue(a.info()["session_open"])
+        a.stop()
 
     def test_cleanup_does_not_block_status_during_device_restore(self):
         import threading
@@ -220,27 +220,37 @@ class FailureTests(unittest.TestCase):
         transport = FakeTransport()
         transport.close = lambda: (entered.set(), release.wait(3))
         audio = AudioSession(transport)
-        audio.start("tx")
-        stop = threading.Thread(target=audio.stop, args=("tx",))
+        audio.start()
+        stop = threading.Thread(target=audio.stop)
         stop.start()
         try:
             self.assertTrue(entered.wait(1))
-            self.assertTrue(audio.info("tx")["closing"])
+            self.assertTrue(audio.info()["closing"])
             self.assertEqual(1, transport.opens)
         finally:
             release.set()
             stop.join(2)
-        self.assertFalse(audio.info("tx")["session_open"])
+        self.assertFalse(audio.info()["session_open"])
 
     def test_repeat_start_stop(self):
         t=FakeTransport()
         a=AudioSession(t)
         for _ in range(20):
-            a.start("tx")
-            a.stop("tx")
+            a.start()
+            a.stop()
         self.assertEqual(20,t.opens)
         self.assertEqual(20,t.closes)
-        self.assertFalse(a.info("tx")["session_open"])
+        self.assertFalse(a.info()["session_open"])
+
+    def test_bad_host_has_safe_diagnostic_before_network(self):
+        from deep_robotics.lynx_m20.hikvision_audio import AudioConfigError, HikvisionTransport, tls_settings
+        for value in (None, True, 1, "", "invalid.example", "127.0.0.1/path", "::1"):
+            t = HikvisionTransport({"exclusive": True, "host": value})
+            t._session = Mock()
+            for validate in (t.open, lambda: tls_settings(t.config)):
+                with self.subTest(host=value), self.assertRaisesRegex(AudioConfigError, "M20_AUDIO_HOST"):
+                    validate()
+            t._session.assert_not_called()
 
     def test_config_rejected_before_network(self):
         from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
@@ -421,6 +431,6 @@ class LaunchTests(unittest.TestCase):
         audio = AudioSession(transport)
         with patch("threading.Thread.start", side_effect=RuntimeError("no worker")):
             with self.assertRaisesRegex(RuntimeError, "no worker"):
-                audio.start("tx")
+                audio.start()
         transport.close.assert_called_once()
-        assert not audio.info("tx")["session_open"]
+        assert not audio.info()["session_open"]
