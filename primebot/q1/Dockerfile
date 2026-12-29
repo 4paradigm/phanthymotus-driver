@@ -1,9 +1,15 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
 FROM ${ROS_BASE_IMAGE} AS isp-build
 ARG DEBIAN_FRONTEND=noninteractive
-# Avoid upgrading the base toolchain and mixing libc versions under ARM64 QEMU.
-RUN apt-get update && apt-get install -y --no-install-recommends --no-upgrade \
-    gcc libc6-dev pkg-config libgstreamer-plugins-base1.0-dev && rm -rf /var/lib/apt/lists/*
+# Extract build dependencies only. Configuring them runs libc-bin triggers
+# that crash under ARM64 QEMU. Only the compiled helper leaves this stage.
+RUN set -eu; apt-get update; \
+    apt-get install -y --download-only --no-install-recommends --no-upgrade \
+        gcc libc6-dev pkg-config libgstreamer-plugins-base1.0-dev; \
+    for deb in /var/cache/apt/archives/*.deb; do \
+        [ -f "$deb" ] || break; \
+        dpkg-deb -x "$deb" /; \
+    done
 COPY camera_isp.c /src/camera_isp.c
 RUN gcc -O2 -Wall -Wextra -Werror /src/camera_isp.c -o /q1-isp $(pkg-config --cflags --libs gstreamer-app-1.0)
 
@@ -75,7 +81,8 @@ PY
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 RUN pactl --version >/dev/null && /usr/bin/python3 -c "import ctypes; ctypes.CDLL('libpulse.so.0')"
 RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
-RUN gst-inspect-1.0 appsrc >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
+RUN LD_BIND_NOW=1 q1-isp 2>&1 | grep -q 'usage: q1-isp' \
+    && gst-inspect-1.0 appsrc >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 appsink >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
     && /usr/bin/python3 -c "from primebot.q1 import camera_rgb, camera_relay"
 EXPOSE 15748
