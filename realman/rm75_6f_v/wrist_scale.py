@@ -190,7 +190,7 @@ class WristScale:
             return error_result("below_resolution", "竖直力差无法与波动或零点漂移区分", **diagnostics)
         raw_g = abs(delta) * 1000 / G
         mass_g = raw_g / (self.scale or 1.0)
-        return {**self.stats(reading), **diagnostics, "state": "weighed", "valid": True,
+        return {**self.stats(reading), **diagnostics, "state": "completed", "valid": True,
                 "delta_z_n": round(delta, 5),
                 "mass_g": round(mass_g, 1), "mass_kg": round(mass_g / 1000, 4),
                 "tare_age_s": round(reading.timestamp - self.zero.timestamp, 2),

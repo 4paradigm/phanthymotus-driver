@@ -6,6 +6,7 @@ import time
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
+from hardware import motion_speed_limit
 from numeric import is_finite_number
 from pick_place.completion import Completion
 from pick_place.geometry import positions
@@ -36,10 +37,11 @@ def build_weigh(client, config, ros2, *, motion_config):
 
 
 def _speed(config, safety):
-    limit = safety.get("max_speed_percent", 10)
-    if not is_finite_number(limit) or not 1 <= limit <= 100:
-        raise ValueError("Invalid safety.max_speed_percent")
-    return min(config["speed_percent"], int(limit), 10)
+    if "max_speed_percent" in safety:
+        limit = safety["max_speed_percent"]
+        if not is_finite_number(limit) or not 1 <= limit <= 100:
+            raise ValueError("Invalid safety.max_speed_percent")
+    return min(config["speed_percent"], motion_speed_limit(safety))
 
 
 def _motion_seconds(safety):
@@ -302,7 +304,7 @@ class _Cycle:
             except Exception as stop_exc:
                 self.stop_error = str(stop_exc)[:200]
         progress = self.transfer.progress() if self.transfer else {}
-        for key in ("mass_g", "mass_kg", "raw_kg"):
+        for key in ("mass_g", "mass_kg", "raw_kg", "raw_sensor_mass_g"):
             self.result.pop(key, None)
         self.result.update(progress)
         cancelled = self.cancel.is_set()
@@ -563,7 +565,7 @@ class WeighPlugin:
         mass = result["mass_g"]
         display = f"{mass:.1f}" if calibrated else f"约 {mass:.0f}"
         summary = f"{target}称重结果为 {display} 克。机械臂已回程，夹爪已合上。"
-        return {"state": "weighed", "action_id": action_id, "status": "completed",
+        return {"state": "completed", "action_id": action_id, "status": "completed",
                 "mass_g": result["mass_g"], "object": target, "summary": summary,
                 "calibrated": calibrated, "scale_source": result.get("scale_source", "default"),
                 "warnings": list(result.get("warnings", [])),

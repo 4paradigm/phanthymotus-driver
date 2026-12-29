@@ -50,6 +50,13 @@ class TransferTests(unittest.TestCase):
         self.now += seconds
         self.on_wait()
 
+    def cancel_after_stall(self):
+        if self.now < 1300:
+            self.now = min(self.now + 10, 1300)
+            return
+        self.on_wait = lambda: None
+        self.plugin.dispatch("cancel", {})
+
     def snapshot(self, after, cancel, check):
         check()
         return {**self.copy(self.photo_data), "captured_at": after + .01,
@@ -837,15 +844,12 @@ class TransferTests(unittest.TestCase):
         def stuck(method, args):
             if method == "rm_set_hand_follow_pos":
                 self.grip_position = 950
+                self.on_wait = self.cancel_after_stall
         self.after_command = stuck
-        def cancel():
-            if self.now >= 1300:
-                self.on_wait = lambda: None
-                self.plugin.dispatch("cancel", {})
-        self.on_wait = cancel
         result = self.transfer()
         self.assertEqual(result["state"], "cancelled", result)
         self.assertGreaterEqual(self.now, 1300)
+        self.assertEqual(result["result"]["stage"], "pick_open")
         self.assertEqual(len(self.moves()), 1)
         self.assertEqual(self.commands[-1][0], "rm_set_arm_slow_stop")
 
@@ -1085,6 +1089,8 @@ class TransferTests(unittest.TestCase):
                         if self.now >= deadline:
                             self.pose = pose[:]
                             restored.append(True)
+                        else:
+                            self.now = min(self.now + 1, deadline)
                 self.after_command, self.on_wait = disturb, recover
                 result = self.transfer()
                 self.assertEqual(result["state"], "completed", result)
@@ -1141,12 +1147,8 @@ class TransferTests(unittest.TestCase):
         def disturb(method, args):
             if method == "rm_set_hand_follow_pos" and args[0][0] == 0:
                 self.pose[0] += .0015
+                self.on_wait = self.cancel_after_stall
         self.after_command = disturb
-        def cancel():
-            if self.now >= 1300:
-                self.on_wait = lambda: None
-                self.plugin.dispatch("cancel", {})
-        self.on_wait = cancel
         result = self.transfer()
         self.assertEqual(result["state"], "cancelled", result)
         self.assertGreaterEqual(self.now, 1300)

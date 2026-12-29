@@ -558,6 +558,11 @@ def preflight_arm(client, *, require_enabled: bool = True) -> dict:
     return state
 
 
+def motion_speed_limit(safety) -> int:
+    cap = 10
+    return min(int(safety.get("max_speed_percent", cap)), cap)
+
+
 def effective_joint_limits(client) -> list[tuple[float, float]]:
     """Intersect official RM75 limits with live controller drive limits; fail closed on invalid data."""
     raw_min = client.call("rm_get_joint_drive_min_pos")

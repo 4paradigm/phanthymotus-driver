@@ -173,6 +173,32 @@ class CardTests(unittest.TestCase):
         self.assertTrue(reply["recovery_required"])
         self.assertTrue(self.card.arm.motion_lock.locked())
         self.assertNotIn("mass_g", reply)
+        self.assertEqual(self.card.dispatch("reset", {"confirm": True})["code"], "recovery_required")
+        self.assertTrue(self.card.arm.motion_lock.locked())
+        with patch.object(weigh._Motion, "settled") as settled:
+            reset = self.card.dispatch("reset", {"confirm": True, "palm_empty": True})
+        settled.assert_called_once()
+        self.assertEqual(reset["state"], "reset")
+        self.assertFalse(self.card.arm.motion_lock.locked())
+        self.assertFalse(self.card._recovery)
+
+    def test_cancel_after_measurement_clears_mass(self):
+        cycle = self.start_cycle()
+        cycle.motion = weigh._Motion(self.card.arm, cycle.cancel, 300)
+        masses = dict(mass_g=70, mass_kg=.07, raw_kg=.07, raw_sensor_mass_g=71)
+
+        def finish_measurement():
+            cycle.result.update(masses, ok=True, valid=True, returned=True, gripper_closed=True)
+            cycle.cancel.set()
+            return "completed"
+
+        cycle.run = finish_measurement
+        self.card._worker(cycle)
+        reply = self.card.dispatch("read", {"action_id": cycle.action_id})
+        self.assertEqual(reply["status"], "cancelled")
+        self.assertFalse(reply["valid"])
+        self.assertTrue(masses.keys().isdisjoint(self.card._last_job["result"]))
+        self.assertNotIn("mass_g", reply)
 
     def test_invalid_target_position(self):
         for position in ([1.01, 0], [0, -1.01], [0, float("nan")], [0], None):
@@ -470,9 +496,19 @@ class CardTests(unittest.TestCase):
                     t.gripper.move.assert_not_called()
                 else:
                     self.assertEqual(status, "completed")
+                    self.assertEqual(cycle.result["state"], "completed")
                     self.assertEqual(events[5:], ["close_empty", "finished"])
                     t.gripper.move.assert_called_once_with(0)
                     self.assertEqual(cycle.result["mass_g"], 71.4)
+
+    def test_recovery_blocks_completed_read(self):
+        result = dict(object="orange", mass_g=70, ok=True, valid=True, returned=True, gripper_closed=True)
+        self.card._last_job = dict(action_id="current", status="completed", result=result)
+        self.card._recovery = True
+        reply = self.card.dispatch("read", {"action_id": "current"})
+        self.assertTrue(reply["recovery_required"])
+        self.assertFalse(reply["valid"])
+        self.assertNotIn("mass_g", reply)
 
     def test_read(self):
         result = dict(object="orange", mass_g=70, ok=True, valid=True, returned=True, gripper_closed=True)
@@ -481,6 +517,7 @@ class CardTests(unittest.TestCase):
         args = {"action_id": "current"}
         result.update(calibrated=False, scale_source="default", warnings=["uncalibrated"])
         reply = self.card.dispatch("read", args)
+        self.assertEqual(reply["state"], "completed")
         self.assertEqual(reply["mass_g"], 70)
         self.assertEqual(reply["warnings"], ["uncalibrated"])
         self.assertIn("orange称重结果为 约 70 克", reply["summary"])

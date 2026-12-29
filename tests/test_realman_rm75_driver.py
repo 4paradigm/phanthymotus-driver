@@ -2031,6 +2031,16 @@ class RealManRM75SDKClientTests(unittest.TestCase):
     def setUpClass(cls):
         cls.device = load_device()
 
+    def test_joint_and_cartesian_speed_limits(self):
+        for limit, expected in ((5, 5), (50, 10)):
+            with self.subTest(limit=limit):
+                config = {"safety": {"max_speed_percent": limit}}
+                client = self.device.RM75SDKClient(config)
+                arm = self.device.RM75Plugin(client, config)
+                cart = self.device.CartesianPlugin(client, config, arm_plugin=arm)
+                self.assertEqual(arm.max_speed_percent, expected)
+                self.assertEqual(cart.max_speed_percent, expected)
+
     def test_disabled_by_default_and_motion_is_independently_locked(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             client = self.device.RM75SDKClient({"arm_ip": "", "tcp_port": 8080})

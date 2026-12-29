@@ -11,7 +11,7 @@
 
 | 动作 | 参数与结果 |
 |---|---|
-| `read` | 传 `action_id` 核对本次结果，成功时把 `summary` 原样传给 `task_done`。校准状态保留在无参 `read()` 的 `calibrated` 和 `last_measurement.calibrated` 中 |
+| `read` | 传 `action_id` 核对本次结果。成功时 `state` 和 `status` 均为 `completed`，将 `summary` 原样传给 `task_done`。无参调用可查看校准状态和最近一次测量 |
 | `prepare` | 可选。传 `confirm=true`，检查配置、视觉输入和六维力读数。采样时 `read` 返回 `busy=true`，`stopmotion` 或 `stop` 可中断采样。成功返回 `state=ready`、`moved=false`，不保存零点 |
 | `weigh` | `target` 填 VOP 标签或物品键。每次运动须显式传 `confirm_motion=true`。可传 `wait_s` 等待目标出现，取值 0 至 30 秒，默认 0 仅取一组新帧 |
 | `reset` | `confirm=true` 清除历史。持物异常时还需现场人员确认已处理且空爪，显式传 `palm_empty=true`。驱动核验静止后才解锁，停止失败仍需现场维护。 |
@@ -38,7 +38,7 @@ Jetson 与 RM75-6F-V，按 VOP 标签选择目标，沿用 `vision_pick_and_drop
 
 13:10:50 任务已取消（`status=cancelled`、`valid=false`、`recovery_required=false`），卡片空闲，视觉订阅有效。缓停后间隔 0.55 秒读取两次关节角，最大差值为 0.008°。
 
-2026-12-29，称重时间按 PhanthyMotus 原始日志校正。14:04:34 执行 `weigh`（`target=orange`），14:05:22 完成，耗时 48 秒。17:06:06 读取 **68.2 克**，机械臂已回程，夹爪已合上。
+2026-12-29，称重时间按 PhanthyMotus 原始日志校正。14:04:34 执行 `weigh`（`target=orange`），14:05:22 完成，耗时 48 秒。14:06:06 读取 **68.2 克**，机械臂已回程，夹爪已合上。
 
 ```json
 {
@@ -49,13 +49,13 @@ Jetson 与 RM75-6F-V，按 VOP 标签选择目标，沿用 `vision_pick_and_drop
 }
 ```
 
-PR #1040 的 RM75 驱动测试通过 450 项。全零 `zero_force_data` 补偿分支仅经自动化测试验证。
+自动化测试覆盖全零补偿读数、恢复锁下拒绝读数、确认空爪并核验静止后复位解锁，以及取消后清除重量。
 
 ## 参数来源
 
 `weigh` 是异步运动动作，零点限于本次任务。请用 `read` 的 `vision` 查看视觉与任务状态，`last_measurement` 查看最近的有效结果。
 
-SDK 以 `ctypes.c_float * 6` 返回六维力数据。`common/vendor_runtime.py` 的 `jsonable` 将 `ctypes.Array` 转为数值列表，避免 SDK 返回值在序列化时丢失各轴读数。
+SDK 以 `ctypes.c_float * 6` 返回六维力数据。所有驱动共用的 `common/vendor_runtime.py` 在 `jsonable` 中将 `ctypes.Array` 转为数值列表，保留各轴读数，无新增依赖。
 
 每次称重通过 `motion_config()` 读取抓取卡的运动配置快照。两张卡各自向 `pick_place.observation.make_observation()` 传入本次图像、检测结果、位姿和控制器地址。观察关节角、运行速度、X/Y 补偿、夹持力和抓取下降距离在抓取卡设置。称重放回使用本次闭爪前记录的位姿，普通搬运继续使用 `place_descent_mm`。任务中途修改只影响下次称重。
 
