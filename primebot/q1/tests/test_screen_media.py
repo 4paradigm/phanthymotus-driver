@@ -258,6 +258,42 @@ class ScreenMediaTests(unittest.TestCase):
         self.request.assert_called_once()
 
 
+@patch.dict(os.environ, Q1_SCREEN_MODE="", Q1_SCREEN_EFFECTS="", Q1_ROBOT_IP="", Q1_SCREEN_IMAGE_ORIGINS="")
+class WorkbenchCloseGuard(unittest.TestCase):
+    def test_info_reports_busy_while_a_submission_is_preparing(self):
+        """workbench.js closes only when info.busy is false; FFmpeg + SFTP must count.
+
+        With effects on, preparation releases the shared lock (prepare_media);
+        without them it holds it. Both must answer busy until playback is sent.
+        """
+        for config in ({}, {"effects": {"on_speaking": {"emotion": "speaking"}}}):
+            with self.subTest(effects=bool(config)):
+                media = ScreenMediaCard.from_config(93, dict(config, font_path=FONT))
+                self.addCleanup(media.stop)
+                media.transfer.publish = Mock(return_value="/draw.mp4")
+                media.screen._request = Mock(return_value={
+                    "state": "accepted", "accepted": True, "request_sent": True,
+                    "playback_completed": None})
+                entered, release = threading.Event(), threading.Event()
+
+                def slow_encode(*_a, **_k):
+                    entered.set()
+                    release.wait(5)
+                    return b"clip"
+
+                with patch("screen_media.encode_mp4", side_effect=slow_encode):
+                    worker = threading.Thread(target=media.dispatch, args=("draw", {"drawing": "[]"}))
+                    worker.start()
+                    try:
+                        self.assertTrue(entered.wait(3))
+                        self.assertIs(media.dispatch("info", {})["busy"], True)
+                        media.screen._request.assert_not_called()
+                    finally:
+                        release.set()
+                        worker.join(5)
+                self.assertIs(media.dispatch("info", {})["busy"], False)
+
+
 @patch.dict(os.environ, Q1_SCREEN_MODE="", Q1_SCREEN_EFFECTS="")
 class ScreenPlayerContracts(unittest.TestCase):
     def test_bundles_start_and_release_one_worker_in_either_card_order(self):
