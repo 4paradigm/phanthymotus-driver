@@ -1,10 +1,12 @@
 """Q1 SDK walking mode and velocity commands, on the vendor DDS participant."""
 import math
+import os
 import time
-from contextlib import nullcontext
-from threading import Event, Lock, Thread
+from contextlib import ExitStack, nullcontext
+from threading import Event, Lock, Thread, current_thread
 
 from relative_motion import RelativeMotion, brake_sample, displacement, settled_sample
+from servo_protocol import MAX_ACCEL_STEP, MAX_AGE_MS, validate_frame
 import joints
 import waist
 
@@ -24,8 +26,14 @@ SHUTDOWN_BUDGET_S = 6
 # On the robot the MC reports BIPED_CUSTOM_UPPER 12–14 ms after the request.
 # Until then the MC ignores hold frames and stop_move cannot interrupt the wait.
 ENTRY_WAIT_S = 2
+# Stationary biped modes with a direct SDK transition to WALK.
 STANDING_MODES = waist.STANDING_MODES
 ZERO = (0.0, 0.0, 0.0)
+SERVO_LEASE_S = MAX_AGE_MS / 1000
+SERVO_REFRESH_S = 0.05
+SERVO_SOURCE_RPC_TIMEOUT_S = 0.1
+SERVO_TRANSITION_RETRY_S = 1.0
+
 HELD_MESSAGE = "腰部保持中，请先用 waist 的 center 回正"
 
 
@@ -51,6 +59,10 @@ class MotionController:
         self.node = rclpy.create_node("primebot_q1_loco", start_parameter_services=False)
         self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.node)
+        # Service futures are spun from both the loco worker and the servo
+        # WALK-handoff worker. A SingleThreadedExecutor cannot be entered
+        # concurrently, so serialize all RPC spins.
+        self.rpc_lock = Lock()
         self.sample = None
         self.feedback = RelativeMotion()
         self.set_mode = self.node.create_client(SetMcAction, "/aimdk_5Fmsgs/srv/SetMcAction")
@@ -67,6 +79,24 @@ class MotionController:
         self.disabled_tools = {waist.TOOL}
         self.active_tool = None
         self.cleanup_source = True
+        self.servo_active = False
+        self.servo_velocity = ZERO
+        self.servo_deadline = 0.0
+        self.servo_last_publish = 0.0
+        self.servo_last_seq = -1
+        self.servo_rearm_required = False
+        # Keep the child gate because it owns the final vendor publication path.
+        self.servo_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
+        self.servo_external_motion = False
+        # A continuous command may arrive while Q1 is safely standing in a
+        # non-WALK biped mode. Mode switching is asynchronous so the vendor
+        # link never blocks past the servo frame deadline.
+        self.servo_transitioning = False
+        self.servo_transition_thread = None
+        self.servo_transition_cancel = Event()
+        self.servo_transition_generation = 0
+        self.servo_transition_error = None
+        self.servo_transition_retry_after = 0.0
         self.state = {"state": "idle", "busy": False}
         # A waist turn with keep: the held angles and the commands waiting for the worker.
         self.held = None
@@ -125,6 +155,13 @@ class MotionController:
                     self.state = {**self.state, "state": "stopping"}
                 return {"state": "idle"}
             if action == "stop_move":
+                if getattr(self, "servo_transitioning", False):
+                    self._cancel_servo_transition_locked()
+                if self.servo_active:
+                    self.servo_rearm_required = True
+                    # A dead SDK publisher must not make the interrupt RPC
+                    # take down the vendor link.
+                    self._safe_stop_servo_locked("stop zero failed")
                 if self.state["busy"]:
                     self.cancel.set()
                     self.state = {**self.state, "state": "stopping"}
@@ -140,22 +177,33 @@ class MotionController:
                         "message": "腰部没有处于保持状态，无需回正；转动中的腰部请用 stop_move 停止并回正"}
             if self.state["busy"]:
                 return {"error": "上一条指令仍在执行", **self.state}
-            self.active_tool = tool_name
+            if self.servo_external_motion:
+                return {"error": "Q1 姿态动作正在执行，底盘暂不可用于移动", "state": "busy"}
+            if getattr(self, "servo_transitioning", False):
+                return {"error": "伺服正在切换 WALK 模式，请稍后再试", "state": "busy"}
+            if self.servo_active:
+                self._safe_stop_servo_locked("loco handoff stop failed")
             try:
                 self.standing_mode()
             except ValueError as exc:
                 self.state = {"state": "failed", "busy": False, "message": str(exc)}
                 return {"error": str(exc), **self.state}
+            self.active_tool = tool_name
             self.cancel.clear()
             self.state = {"state": "preparing", "busy": True, "action": action}
             if action == "move":
                 self.state.update(requested_duration_s=args["duration"], applied_duration_s=args["publish_duration"])
+            # Set the handoff guard before starting the worker. Very short actions
+            # can finish before Thread.start() returns; setting it afterwards
+            # would re-arm a completed action and block the next servo frame.
+            self.servo_rearm_required = True
             self.worker = Thread(target=self.run, args=(action, args), daemon=True)
             self.pending = completion
             try:
                 self.worker.start()
             except RuntimeError as exc:
                 self.worker = self.pending = None
+                self.servo_rearm_required = False
                 self.state = {"state": "failed", "busy": False, "message": str(exc)}
                 return {"error": str(exc), **self.state}
             return {**self.state, "accepted": True}
@@ -194,6 +242,13 @@ class MotionController:
             # center ends a held turn with a cancel, but its own command completes.
             if self.cancel.is_set() and outcome["state"] != "failed" and not outcome.get("centered"):
                 outcome["state"] = "stopped"
+            # move() publishes a zero velocity and releases the vendor input
+            # source in its finally block. Once that handoff completed normally,
+            # the next fresh Navi frame may reacquire the base directly. Keep the
+            # guard after an abnormal cleanup so a failed zero/cleanup path still
+            # requires an explicit zero frame before live servo control resumes.
+            if outcome["state"] in {"completed", "stopped"}:
+                self.servo_rearm_required = False
             if outcome.get("centered"):
                 outcome["action"] = "center"
             if self.held is not None:
@@ -228,54 +283,71 @@ class MotionController:
             return seconds
         remaining = self.close_deadline - time.monotonic()
         if remaining <= 0:
-            raise RuntimeError("驱动正在关闭，已超出关闭时限")
+            raise RuntimeError("driver shutdown deadline exceeded")
         return min(seconds, remaining)
 
-    def call(self, client, request, keep=None, *, cancel=None, request_pending=None):
-        """One service call; *keep* runs at 100 Hz while it is pending (the waist's hold frames).
+    def call(self, client, request, keep=None, *, timeout_sec=None, cancel=None, request_pending=None):
+        """Serialize executor spins within the caller's RPC deadline.
 
-        *cancel* is the caller's stop event. It defaults to this worker's own, which a
-        finished loco or waist command leaves set; teleop passes its takeover event.
+        Upper-body entry takes the motion lock before the RPC lock and releases
+        the motion lock after dispatch. Never acquire it while holding only the
+        RPC lock, because the servo path already owns the motion lock.
         """
         cancel = self.cancel if cancel is None else cancel
-        available = client.wait_for_service(timeout_sec=self.budget(1))
-        self.budget(0)
+        deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
+        if deadline is None:
+            available = client.wait_for_service(timeout_sec=self.budget(1))
+            self.budget(0)
+        else:
+            available = client.service_is_ready()
+        if not available:
+            raise RuntimeError(f"服务不可用：{client.srv_name}")
         setting_mode = isinstance(request, SetMcAction.Request)
         entering_upper = setting_mode and request.command.action_desc == waist.CUSTOM_UPPER[0]
-        # A stop can arrive during service discovery. Serialize only entry dispatch with stop_move.
-        with self.lock if entering_upper else nullcontext():
-            if entering_upper and cancel.is_set():
-                raise MotionCancelled()
-            if not available:
-                raise RuntimeError(f"服务不可用：{client.srv_name}")
-            header = request.header if setting_mode else request.request.header
-            header.stamp = self.node.get_clock().now().to_msg()
-            future = client.call_async(request)
-            if request_pending is not None:
-                request_pending.set()
-        try:
-            if keep is None:
-                self.executor.spin_until_future_complete(future, timeout_sec=self.budget(2))
-            else:
-                period = 1 / waist.RATE_HZ
-                next_tick = time.monotonic()
-                deadline = next_tick + self.budget(2)
-                while not future.done():
-                    now = time.monotonic()
-                    if now >= deadline:
-                        break
-                    if now >= next_tick:
-                        keep()
-                        next_tick = next_tick + period if next_tick + period > now else now + period
-                    remaining = min(next_tick, deadline) - time.monotonic()
-                    self.executor.spin_once(timeout_sec=self.budget(max(0, remaining)))
-            self.budget(0)
-            if not future.done():
-                raise RuntimeError(f"服务超时：{client.srv_name}")
-            return future.result()
-        finally:
-            if not future.done():
-                client.remove_pending_request(future)
+        with ExitStack() as cleanup:
+            # Serialize only entry dispatch with stop_move. All executor users
+            # take the RPC lock after any motion lock they need for dispatch.
+            with self.lock if entering_upper else nullcontext():
+                if entering_upper and cancel.is_set():
+                    raise MotionCancelled()
+                remaining = self.budget(2) if deadline is None else max(0., deadline - time.monotonic())
+                if not self.rpc_lock.acquire(timeout=remaining):
+                    raise RuntimeError(f"服务超时：{client.srv_name}")
+                cleanup.callback(self.rpc_lock.release)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise RuntimeError(f"服务超时：{client.srv_name}")
+                header = request.header if setting_mode else request.request.header
+                header.stamp = self.node.get_clock().now().to_msg()
+                future = client.call_async(request)
+                if request_pending is not None:
+                    request_pending.set()
+            try:
+                if deadline is not None:
+                    remaining = max(0., deadline - time.monotonic())
+                    self.executor.spin_until_future_complete(future, timeout_sec=remaining)
+                elif keep is None:
+                    self.executor.spin_until_future_complete(future, timeout_sec=self.budget(2))
+                else:
+                    period = 1 / waist.RATE_HZ
+                    next_tick = time.monotonic()
+                    deadline = next_tick + self.budget(2)
+                    while not future.done():
+                        now = time.monotonic()
+                        if now >= deadline:
+                            break
+                        if now >= next_tick:
+                            keep()
+                            next_tick = next_tick + period if next_tick + period > now else now + period
+                        remaining = min(next_tick, deadline) - time.monotonic()
+                        self.executor.spin_once(timeout_sec=self.budget(max(0, remaining)))
+                if timeout_sec is None:
+                    self.budget(0)
+                if not future.done():
+                    raise RuntimeError(f"服务超时：{client.srv_name}")
+                return future.result()
+            finally:
+                if not future.done():
+                    client.remove_pending_request(future)
 
     def read_mode(self, keep=None):
         response = self.call(self.mode, GetMcAction.Request(), keep)
@@ -309,15 +381,16 @@ class MotionController:
             raise RuntimeError(f"切换到 {mode} 被拒绝（code={response.header.code}, "
                                f"state={response.state.value}, reason={response.state.reason}）")
 
-    def prepare_walking(self):
+    def prepare_walking(self, cancel_event=None):
+        stop_event = self.cancel if cancel_event is None else cancel_event
         native = self.confirmed_mode(WALK)
         if native.action_desc == WALK:
             return
-        if self.cancel.is_set():
+        if stop_event.is_set():
             raise MotionCancelled()
-        self.request_mode(SOURCE, WALK, WALK_ACTION)
+        self.request_mode(SOURCE, WALK, WALK_ACTION, cancel=stop_event)
         deadline = time.monotonic() + 30
-        while not self.cancel.is_set():
+        while not stop_event.is_set():
             live = self.standing_mode(transitioning=True)
             if live.action_desc not in (native.action_desc, WALK):
                 raise RuntimeError(f"机器人已切换到 {live.action_desc}，本次移动已终止")
@@ -325,19 +398,222 @@ class MotionController:
                 return
             if time.monotonic() >= deadline:
                 raise RuntimeError("等待走跑模式就绪超时，请确认机器人状态后重试")
-            self.cancel.wait(.1)
+            stop_event.wait(.1)
         raise MotionCancelled()
 
-    def input_source(self, action, missing_ok=False, *, source=SOURCE, timeout_ms=1000):
+
+    def _start_servo_transition_locked(self):
+        """Start one bounded WALK transition without blocking the DDS link."""
+        if self.servo_transition_thread is not None and self.servo_transition_thread.is_alive():
+            return
+        self.servo_transition_generation += 1
+        generation = self.servo_transition_generation
+        self.servo_transition_cancel = Event()
+        self.servo_transition_error = None
+        self.servo_transition_retry_after = 0.0
+        self.servo_transitioning = True
+        worker = Thread(target=self._run_servo_transition,
+                        args=(generation, self.servo_transition_cancel), daemon=True)
+        self.servo_transition_thread = worker
+        try:
+            worker.start()
+        except RuntimeError:
+            self.servo_transitioning = False
+            self.servo_transition_thread = None
+            raise
+
+    def _cancel_servo_transition_locked(self):
+        self.servo_transition_generation += 1
+        self.servo_transition_cancel.set()
+        self.servo_transitioning = False
+        # Keep the handle until the cancelled worker has left the ROS executor.
+        self.servo_transition_error = None
+        self.servo_transition_retry_after = 0.0
+
+    def _run_servo_transition(self, generation, cancel_event):
+        error = None
+        try:
+            self.prepare_walking(cancel_event=cancel_event)
+        except MotionCancelled:
+            error = "WALK 模式切换已取消"
+        except Exception as exc:
+            error = str(exc)
+        with self.lock:
+            if generation != self.servo_transition_generation:
+                return
+            self.servo_transitioning = False
+            self.servo_transition_thread = None
+            self.servo_transition_error = error
+            if error:
+                self.servo_transition_retry_after = time.monotonic() + SERVO_TRANSITION_RETRY_S
+                print(f"[loco-servo] WALK mode transition failed: {error}", flush=True)
+
+    def input_source(self, action, missing_ok=False, timeout_ms=1000, *, source=SOURCE, call_timeout_sec=None):
         req = SetMcInputSource.Request()
         req.action.value = action
         req.input_source.name = source
         if action == McInputAction.INPUTACTION_ADD:
             req.input_source.priority = 60
             req.input_source.timeout = timeout_ms
-        response = self.call(self.source, req).response
+        response = self.call(self.source, req, timeout_sec=call_timeout_sec).response
         if not missing_ok and (response.header.code or response.state.value not in (CommonState.UNKNOWN, CommonState.SUCCESS)):
             raise RuntimeError(f"SetMcInputSource({action}) 返回 code={response.header.code}, state={response.state.value}")
+
+    def _servo_ready(self):
+        sample = self.sample
+        if sample is None or time.monotonic() - sample[0] > .5:
+            raise ValueError("运控状态过期，拒绝连续速度控制")
+        msg = sample[1]
+        if msg.is_fallen or msg.lift_state.is_lifted or msg.form_state.current_form != McFormState.BIPEDAL:
+            raise ValueError("Q1 跌倒、被提起或不在双足形态，拒绝连续速度控制")
+        roll, pitch = msg.posture.roll, msg.posture.pitch
+        if not (math.isfinite(roll) and math.isfinite(pitch) and math.cos(roll) * math.cos(pitch) > .85):
+            raise ValueError("Q1 机身未直立，拒绝连续速度控制")
+        info = msg.action_info
+        if info.action_desc != WALK or info.status.value != McActionStatus.RUNNING:
+            raise ValueError("Q1 未处于已就绪的 WALK 模式；请先通过 loco 卡切换并站稳")
+
+    def set_servo_velocity(self, frame, *, deadline):
+        """Apply the vendor motion gate to a structurally valid Driver frame."""
+        if not self.servo_enabled:
+            return {"accepted": False, "reason": "Q1_ENABLE_LIVE_SERVO 未设置为 1，实机速度入口保持关闭"}
+        reason = validate_frame(frame)
+        if reason:
+            return {"accepted": False, "reason": reason}
+        vx, vy, wz = frame["values"]
+        seq = frame["seq"]
+
+        with self.lock:
+            if seq <= self.servo_last_seq:
+                return {"accepted": False, "reason": "速度帧序号回退或重复"}
+            # Consume every fresh sequence, including frames
+            # refused by an ownership/readiness guard, so a captured frame
+            # cannot be replayed after the other motion releases the base.
+            self.servo_last_seq = seq
+            if self.state["busy"]:
+                return {"accepted": False, "reason": "loco 动作正在执行，底盘由 loco 卡占用"}
+            if self.servo_external_motion:
+                return {"accepted": False, "reason": "Q1 姿态动作正在执行，伺服速度暂不可用"}
+            if not any((vx, vy, wz)):
+                if getattr(self, "servo_transitioning", False):
+                    self._cancel_servo_transition_locked()
+                if self.servo_active:
+                    self._safe_stop_servo_locked("zero command cleanup failed")
+                self.servo_rearm_required = False
+                return {"accepted": True, "stopped": True}
+            if self.servo_rearm_required:
+                return {"accepted": False, "reason": "底盘刚由 loco 卡控制；请先停止/重启导航并发送零速度帧"}
+            try:
+                # Do not synchronously call prepare_walking here: the mode RPC
+                # can take longer than the 300 ms servo lease. Start it once,
+                # keep output stopped until WALK is confirmed, and let the
+                # next fresh command acquire the vendor input source.
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("速度帧在厂家进程中已过期")
+                try:
+                    self._servo_ready()
+                except ValueError as exc:
+                    info = self.standing_mode()
+                    if info.action_desc != WALK:
+                        if not getattr(self, "servo_transitioning", False):
+                            if time.monotonic() >= getattr(self, "servo_transition_retry_after", 0.0):
+                                self._start_servo_transition_locked()
+                            elif self.servo_transition_error:
+                                return {"accepted": False, "reason": self.servo_transition_error}
+                        return {"accepted": False,
+                                "reason": "Q1 正在切换到已就绪的 WALK 模式，请保持发送新鲜速度帧"}
+                    raise exc
+                if getattr(self, "servo_transitioning", False):
+                    return {"accepted": False,
+                            "reason": "Q1 正在切换到已就绪的 WALK 模式，请保持发送新鲜速度帧"}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("速度帧在厂家进程中已过期")
+                if not self.servo_active:
+                    self.input_source(McInputAction.INPUTACTION_ADD, timeout_ms=int(SERVO_LEASE_S * 1000),
+                                      call_timeout_sec=min(SERVO_SOURCE_RPC_TIMEOUT_S, remaining))
+                    self.servo_active = True
+                now = time.monotonic()
+                if now >= deadline:
+                    raise TimeoutError("速度帧在申请底盘控制权期间已过期")
+                # Queue admission can advance while frames are dropped or refused.
+                # Limit the next actual publication from the last published velocity.
+                target = (vx, vy, wz)
+                delta = tuple(value - previous for value, previous in zip(target, self.servo_velocity))
+                largest_step = max(abs(value) for value in delta)
+                scale = MAX_ACCEL_STEP / max(MAX_ACCEL_STEP, largest_step)
+                self.servo_velocity = tuple(previous + scale * step
+                                            for previous, step in zip(self.servo_velocity, delta))
+                self.servo_deadline = min(deadline, now + SERVO_LEASE_S)
+                self._publish_servo_locked()
+                return {"accepted": True}
+            except Exception as exc:
+                if self.servo_active:
+                    self._safe_stop_servo_locked("servo exception cleanup failed")
+                return {"accepted": False, "reason": str(exc)}
+
+    def begin_external_motion(self):
+        """Pause velocity ownership before preset/posture actions use the chassis."""
+        with self.lock:
+            if self.state["busy"]:
+                return {"accepted": False, "reason": "Q1 locomotion action is already active"}
+            if self.servo_external_motion:
+                return {"accepted": False, "reason": "another Q1 posture action already owns the base"}
+            try:
+                if getattr(self, "servo_transitioning", False):
+                    self._cancel_servo_transition_locked()
+                if self.servo_active:
+                    self.servo_rearm_required = True
+                    self._stop_servo_locked()
+                self.servo_external_motion = True
+                return {"accepted": True}
+            except Exception as exc:
+                self.servo_external_motion = False
+                return {"accepted": False, "reason": f"could not stop velocity stream: {exc}"}
+
+    def end_external_motion(self):
+        with self.lock:
+            self.servo_external_motion = False
+
+    def _publish_servo_locked(self):
+        self.publish(self.servo_velocity)
+        self.servo_last_publish = time.monotonic()
+
+    def _stop_servo_locked(self):
+        was_active = self.servo_active
+        self.servo_velocity = ZERO
+        try:
+            self.publish(ZERO)
+        finally:
+            self.servo_active = False
+            self.servo_deadline = 0.0
+            if was_active:
+                try:
+                    self.input_source(McInputAction.INPUTACTION_DELETE, missing_ok=True,
+                                      call_timeout_sec=SERVO_SOURCE_RPC_TIMEOUT_S)
+                except Exception as exc:
+                    print(f"[loco-servo] source cleanup failed: {exc}", flush=True)
+
+    def _safe_stop_servo_locked(self, message):
+        try:
+            self._stop_servo_locked()
+        except Exception as exc:
+            print(f"[loco-servo] {message}: {exc}", flush=True)
+
+    def servo_tick(self):
+        with self.lock:
+            if not self.servo_active:
+                return
+            if time.monotonic() >= self.servo_deadline:
+                self._safe_stop_servo_locked("lease expiry stop failed")
+                return
+            try:
+                self._servo_ready()
+                if time.monotonic() - self.servo_last_publish >= SERVO_REFRESH_S:
+                    self._publish_servo_locked()
+            except Exception as exc:
+                print(f"[loco-servo] standing guard stopped velocity: {exc}", flush=True)
+                self._safe_stop_servo_locked("standing guard stop failed")
 
     def publish(self, velocity):
         msg = McLocomotionVelocity()
@@ -762,6 +1038,16 @@ class MotionController:
         self.close_deadline = time.monotonic() + SHUTDOWN_BUDGET_S
         self.closing.set()
         self.cancel.set()
+        with self.lock:
+            transition = self.servo_transition_thread
+            if getattr(self, "servo_transitioning", False):
+                self._cancel_servo_transition_locked()
+        if transition and transition is not current_thread():
+            transition.join(timeout=3)
+        if transition and transition.is_alive():
+            print("[loco-servo] shutdown left the WALK transition running; confirm Q1 is stopped", flush=True)
+            # The transition can still be spinning this executor after cancellation.
+            return
         if self.worker:
             # 6 s for return, settle and WALK + 0.5 s to unwind leaves at least
             # 0.5 s of the parent's 7 s for executor shutdown.
@@ -772,11 +1058,16 @@ class MotionController:
         running = self.worker is not None and self.worker.is_alive()
         if running:
             if self.state.get("action") == waist.ACTION:
-                print("[waist] 关闭时腰部动作仍在运行，机器人可能仍在 BIPED_CUSTOM_UPPER，请用遥控器切回走跑模式", flush=True)
+                print("[waist] shutdown left the waist worker running; confirm Q1 is stopped", flush=True)
             else:
-                print("[loco] 关闭时运动线程仍在运行，机器人状态未知，请确认 Q1 已停稳", flush=True)
-            # The worker may still be spinning this executor. Leave both objects to
-            # process exit rather than race it. The parent terminates us at 7 s.
+                print("[loco] shutdown left the motion worker running; confirm Q1 is stopped", flush=True)
+            # Do not race an executor still being used by the worker.
             return
+        with self.lock:
+            if self.servo_active:
+                try:
+                    self._stop_servo_locked()
+                except Exception as exc:
+                    print(f"[loco-servo] shutdown stop failed: {exc}", flush=True)
         self.executor.shutdown()
         self.node.destroy_node()

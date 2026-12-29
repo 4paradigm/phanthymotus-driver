@@ -1337,3 +1337,159 @@ def test_a_non_boolean_advisory_is_refused():
     raw["groups"][1]["advisory"] = "false"
     with pytest.raises(DescriptorError, match="advisory"):
         parse_descriptor(raw)
+
+# ── shared radial hard limits ────────────────────────────────────────────────
+
+def test_radial_limit_declaration_resolves_named_axes():
+    raw = descriptor_dict(
+        mode="twist",
+        joint_names=["vx", "vy"],
+        units={"linear": "m/s"},
+        limits={
+            "lower": [-1.0, -1.0],
+            "upper": [1.0, 1.0],
+            "radial": [{"axes": ["vx", "vy"], "max_norm": 0.5}],
+        },
+    )
+
+    descriptor = parse_descriptor(raw)
+
+    assert len(descriptor.radial_limits) == 1
+    assert descriptor.radial_limits[0].indices == (0, 1)
+    assert descriptor.radial_limits[0].max_norm == 0.5
+
+
+def test_radial_limit_scales_without_rejecting_or_losing_arbitration():
+    clock, apply = FakeClock(), Recorder()
+    raw = descriptor_dict(
+        limits={
+            "lower": [-1.0, -1.0],
+            "upper": [1.0, 1.0],
+            "radial": [{"axes": ["shoulder", "elbow"], "max_norm": 0.5}],
+        },
+    )
+    sink = make_sink(clock, apply, raw)
+
+    assert sink.submit(message(clock, [0.0, 0.0], seq=1)).verdict is Verdict.APPLIED
+    clock.advance(10)
+    outcome = sink.submit(message(clock, [0.4, 0.4], seq=1,
+                                 source="teleop", priority=90))
+
+    assert outcome.verdict is Verdict.CLAMPED
+    assert math.hypot(*apply.last) <= 0.5
+    assert sink.stats()["holder"] == "teleop"
+    assert sink._seq_by_source["teleop"] == 1
+
+
+def test_radial_scaling_preserves_per_axis_step_limits():
+    raw = descriptor_dict(
+        limits={
+            "lower": [-1.0, -1.0],
+            "upper": [1.0, 1.0],
+            "max_delta_per_step": [0.1, 0.1],
+            "radial": [{"axes": ["shoulder", "elbow"], "max_norm": 0.5}],
+        },
+    )
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, raw)
+
+    assert sink.submit(message(clock, [0.35, 0.35], seq=1)).verdict is Verdict.APPLIED
+    clock.advance(10)
+    outcome = sink.submit(message(clock, [0.5, -0.5], seq=2))
+
+    assert outcome.verdict is Verdict.CLAMPED
+    assert math.hypot(*apply.last) <= 0.5 + 1e-12
+    assert all(abs(current - previous) <= 0.1 + 1e-12
+               for current, previous in zip(apply.last, (0.35, 0.35)))
+
+
+def test_radial_descriptor_rejects_invalid_declarations():
+    invalid = [
+        {"radial": {"axes": ["shoulder", "elbow"], "max_norm": 0.5}},
+        {"radial": [{"axes": ["shoulder"], "max_norm": 0.5}]},
+        {"radial": [{"axes": ["shoulder", "shoulder"], "max_norm": 0.5}]},
+        {"radial": [{"axes": ["shoulder", "wrist"], "max_norm": 0.5}]},
+        {"radial": [{"axes": ["shoulder", "elbow"], "max_norm": 0}]},
+        {"radial": [{"axes": ["shoulder", "elbow"], "max_norm": math.inf}]},
+    ]
+    for limits_update in invalid:
+        raw = descriptor_dict()
+        raw["limits"].update(limits_update)
+        with pytest.raises(DescriptorError, match="radial"):
+            parse_descriptor(raw)
+
+
+def test_radial_limit_ignores_advisory_axes():
+    raw = descriptor_dict(
+        mode="twist",
+        joint_names=["shoulder", "elbow"],
+        groups=[
+            {"name": "driven", "offset": 0, "count": 1, "mode": "twist"},
+            {"name": "advisory", "offset": 1, "count": 1, "mode": "twist", "advisory": True},
+        ],
+        units={"linear": "m/s"},
+        limits={
+            "lower": [-1.0, -1.0],
+            "upper": [1.0, 1.0],
+            "radial": [{"axes": ["shoulder", "elbow"], "max_norm": 0.5}],
+        },
+    )
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, raw)
+    outcome = sink.submit(message(clock, [0.4, 99.0], mode="twist"))
+    assert outcome.verdict is Verdict.APPLIED
+    assert apply.last == (0.4, 99.0)
+
+
+def test_control_sink_requires_an_apply_callback():
+    with pytest.raises(TypeError, match="requires apply"):
+        ControlSink(descriptor_dict())
+
+
+@pytest.mark.parametrize("step_limits", [None, [0.1, 0.1]])
+def test_first_radial_clamp_stays_inside_the_envelope_after_rounding(step_limits):
+    limits = {"lower": [-1.0, -1.0], "upper": [1.0, 1.0],
+              "radial": [{"axes": ["shoulder", "elbow"], "max_norm": 0.5}]}
+    if step_limits is not None:
+        limits["max_delta_per_step"] = step_limits
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, descriptor_dict(limits=limits))
+
+    outcome = sink.submit(message(clock, [0.3, 0.5]))
+
+    assert outcome.verdict is Verdict.CLAMPED
+    assert math.sqrt(sum(value ** 2 for value in apply.last)) <= 0.5
+
+
+def test_apply_with_message_receives_clamped_values_and_the_original_message():
+    clock = FakeClock()
+    received = []
+    sink = make_sink(clock, None, apply_with_message=lambda *args: received.append(args))
+    sink.rebase((0.0, 0.0))
+    command = message(clock, [0.5, 0.05], gripper=0.4)
+
+    outcome = sink.submit(command)
+
+    assert outcome.verdict is Verdict.CLAMPED
+    assert received[0][0] == (0.1, 0.05)
+    assert received[0][1] == 0.4
+    assert received[0][2] is command
+
+
+def test_hard_limit_rejection_leaves_the_callback_and_arbitration_unchanged():
+    clock = FakeClock()
+    received = []
+    raw = descriptor_dict(limits={"lower": [-1.0, -1.0], "upper": [1.0, 1.0]})
+    sink = make_sink(clock, None, raw, apply_with_message=lambda *args: received.append(args))
+    assert sink.submit(message(clock, [0.1, 0.1])).verdict is Verdict.APPLIED
+    holder_seen = sink._holder_seen_ms
+    clock.advance(20)
+
+    outcome = sink.submit(message(clock, [2.0, 0.0], source="teleop", priority=90))
+
+    assert outcome.verdict is Verdict.REJECTED
+    assert len(received) == 1
+    assert sink.stats()["holder"] == "vla"
+    assert sink._holder_seen_ms == holder_seen
+    assert "teleop" not in sink._seq_by_source
+    assert sink.submit(message(clock, [0.2, 0.1], source="teleop", priority=90)).verdict is Verdict.APPLIED

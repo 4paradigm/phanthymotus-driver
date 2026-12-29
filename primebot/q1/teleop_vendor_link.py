@@ -31,6 +31,9 @@ class TeleopLinkSession(LinkSession):
                     result = {"available": False, "reason": "出厂姿态动作正在执行"}
                 elif self.motion is not None and self.motion.state.get("busy"):
                     result = {"available": False, "reason": "loco 显式移动指令正在执行"}
+                elif self.motion is not None and (getattr(self.motion, "servo_active", False)
+                                                   or getattr(self.motion, "servo_transitioning", False)):
+                    result = {"available": False, "reason": "loco_servo is using the base"}
                 else:
                     result = {"available": True}
             elif action == "acquire":
@@ -40,6 +43,9 @@ class TeleopLinkSession(LinkSession):
                     result = {"ok": False, "error": "出厂姿态动作正在执行"}
                 elif self.motion is not None and self.motion.state.get("busy"):
                     result = {"ok": False, "error": "loco 显式移动指令正在执行"}
+                elif self.motion is not None and (getattr(self.motion, "servo_active", False)
+                                                   or getattr(self.motion, "servo_transitioning", False)):
+                    result = {"ok": False, "error": "loco_servo is using the base"}
                 else:
                     options = {"timeout_ms": args.get("timeout_ms", 500), "deadline": deadline}
                     if self._acquire_cancel is not None:
@@ -64,6 +70,9 @@ class TeleopLinkSession(LinkSession):
             return
         if self.teleop is None or not self.teleop.active:
             return super().handle(kind, rid, payload, deadline)
+        if kind == "velocity":
+            self.send(("velocity_ack", rid, {"accepted": False, "reason": "upper-body teleop is active"}))
+            return
         if kind == "reserve_teaching":
             self.send(("reply", rid, {"body_idle": False}))
             return

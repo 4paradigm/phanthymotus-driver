@@ -13,6 +13,7 @@ from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import String
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from primebot.q1.tests.dds_test_domains import reserve_dds_domains
 from common.vendor_runtime import DualDomainROS2, DriverBundle
 from battery import BatteryCard
 from vendor_link import VendorLink
@@ -27,7 +28,8 @@ class BatteryTest(unittest.TestCase):
         self.assertEqual(os.environ.get("RCUTILS_COLORIZED_OUTPUT"), "0")
 
     def test_robot_to_canvas(self):
-        ros = DualDomainROS2(87, 88)
+        robot_domain, core_domain = reserve_dds_domains(self)
+        ros = DualDomainROS2(robot_domain, core_domain)
         vendor = Node("test_q1", context=ros.ctx_robot)
         canvas = Node("test_canvas", context=ros.ctx_core)
         ros.executor_robot.add_node(vendor)
@@ -37,7 +39,7 @@ class BatteryTest(unittest.TestCase):
         frames = []
         canvas.create_subscription(String, "/test_q1/battery",
                                    lambda msg: frames.append(json.loads(msg.data)), 5)
-        link = VendorLink(87)
+        link = VendorLink(robot_domain)
         card = BatteryCard("test_q1", ros, link)
         ros.start_spin()
         bundle = DriverBundle([card])

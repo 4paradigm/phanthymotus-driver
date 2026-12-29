@@ -1651,6 +1651,7 @@ from it.
         "lower": [...], "upper": [...],         # required
         "max_velocity": [...],                  # optional
         "max_delta_per_step": [...],            # optional
+        "radial": [{"axes": ["vx", "vy"], "max_norm": 0.30}], # optional
     },
     "frame": "base_link",           # eef_pose / twist only
     "end_effector": {"type": "gripper_2f", "range": [0.0, 0.09], "units": "m"},
@@ -1660,6 +1661,13 @@ from it.
     "urdf_ref": "mcp__<id>__model",
 }
 ```
+
+`radial` declares a Euclidean norm budget shared by the named axes. The
+shared `ControlSink` applies `max_delta_per_step`, then scales the result into
+the radial envelope while projecting it into the per-axis step bounds. If the
+step bounds leave no feasible point within the radial envelope, hard-limit
+validation rejects the command. Dimensions declared as `advisory` are ignored
+by the radial calculation because the driver does not execute them.
 
 `force_torque` must be present **even as `null`**. `parse_descriptor` rejects a
 descriptor that omits it, because omitting it is how a robot ends up assumed to
@@ -1979,8 +1987,8 @@ The chain, in order:
 | 1 | schema / mode / dof against the descriptor | **REJECTED** |
 | 2 | ttl expiry, stale observation, seq regression | **DROPPED** |
 | 3 | priority arbitration between sources | **DROPPED** |
-| 4 | `max_delta_per_step` | **CLAMPED** (applied) |
-| 5 | position bounds, `max_velocity` | **REJECTED** |
+| 4 | `max_delta_per_step` and radial norm envelope | **CLAMPED** (applied) |
+| 5 | position bounds, radial norm, `max_velocity` | **REJECTED** |
 | 6 | collision re-validation | *not implemented — see below* |
 | 7 | per-axis force-torque threshold | **ABORTED** |
 | 8 | continuity / committed window | *your controller's job — see below* |

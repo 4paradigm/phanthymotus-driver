@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, Mock, patch
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
+from primebot.q1.tests.dds_test_domains import reserve_dds_domains
 from common.vendor_runtime import DualDomainROS2
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -944,6 +945,9 @@ class SpeakerTest(unittest.TestCase):
     def test_mcp_to_robot_audio(self):
         streams = queue.Queue()
         volume = 26
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            mcp_port = reservation.getsockname()[1]
 
         class Sink(socketserver.StreamRequestHandler):
             def handle(self):
@@ -962,7 +966,7 @@ class SpeakerTest(unittest.TestCase):
             return response
 
         def rpc(method, *, error_code=None, **params):
-            request = Request("http://127.0.0.1:15748/mcp", headers={"Content-Type": "application/json"},
+            request = Request(f"http://127.0.0.1:{mcp_port}/mcp", headers={"Content-Type": "application/json"},
                               data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
                                                "params": params}).encode())
             with urlopen(request, timeout=20) as response:
@@ -979,7 +983,8 @@ class SpeakerTest(unittest.TestCase):
 
         with socketserver.TCPServer(("127.0.0.1", 0), Sink) as sink, tempfile.TemporaryDirectory() as folder:
             sink.timeout = 5
-            ros = DualDomainROS2(87, 88)
+            robot_domain, core_domain = reserve_dds_domains(self)
+            ros = DualDomainROS2(robot_domain, core_domain)
             vendor = Node("mock_q1_volume", context=ros.ctx_robot, start_parameter_services=False)
             canvas = Node("mock_motus_audio", context=ros.ctx_core, start_parameter_services=False)
             ros.executor_robot.add_node(vendor)
@@ -991,8 +996,8 @@ class SpeakerTest(unittest.TestCase):
             ros.start_spin()
 
             config = Path(folder) / "config.json"
-            config.write_text(json.dumps({"mcp_port": 15748, "ros_namespace": "test_q1",
-                                          "ros": {"robot_domain_id": 87, "core_domain_id": 88},
+            config.write_text(json.dumps({"mcp_port": mcp_port, "ros_namespace": "test_q1",
+                                          "ros": {"robot_domain_id": robot_domain, "core_domain_id": core_domain},
                                           "speaker": {"port": sink.server_address[1], "timeout_s": 3}}),
                               encoding="utf-8")
             profile = Path(folder) / "fastdds.xml"

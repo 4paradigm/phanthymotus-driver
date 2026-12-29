@@ -19,6 +19,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from primebot.q1.tests.dds_test_domains import reserve_dds_domains
 from common.vendor_runtime import DriverBundle, DualDomainROS2, make_handler
 from main import build_plugins
 from loco import move_parameters, timed_publish_duration
@@ -88,7 +89,8 @@ class LocoTest(unittest.TestCase):
         core_env = patch.dict(os.environ, AGENT_CORE_URL=f"http://127.0.0.1:{core.server_port}")
         core_env.start()
         self.addCleanup(core_env.stop)
-        ros = DualDomainROS2(87, 88)
+        robot_domain, core_domain = reserve_dds_domains(self)
+        ros = DualDomainROS2(robot_domain, core_domain)
         # All simulated robot callbacks belong to one mutually exclusive group.
         ros.executor_robot.shutdown()
         ros.executor_robot = SingleThreadedExecutor(context=ros.ctx_robot)
@@ -158,7 +160,7 @@ class LocoTest(unittest.TestCase):
         self.robot.create_timer(.04, publish_mode)
         battery = self.robot.create_publisher(Bms, "/aima/hal/bms/state", qos_profile_sensor_data)
         self.robot.create_timer(0.1, lambda: battery.publish(Bms(remaining_capacity_percentage=73)))
-        self.bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": 87}}, "test_q1", ros))
+        self.bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": robot_domain}}, "test_q1", ros))
         ros.start_spin()
         self.bundle.start_all()
         self.addCleanup(ros.shutdown)
@@ -433,6 +435,11 @@ class LocoTest(unittest.TestCase):
         self.assertEqual(relative["x-action-params"]["move_distance"]["params"], ["x_m", "y_m"])
         self.assertEqual(set(relative["x-completion"]["actions"]), {"move_distance", "rotate"})
         self.assertEqual(relative["x-resource"], schema["x-resource"])
+        for motion_schema in (schema, relative):
+            self.assertEqual(motion_schema["x-hooks"]["on_interrupt_motion"],
+                             {"action": "stop_move"})
+            self.assertEqual(motion_schema["x-hooks"]["on_interrupt_all"],
+                             {"action": "stop_move"})
         self.assertIsNone(self.bundle.dispatch("loco", {"action": "rotate", "angle_deg": 10}))
         self.assertIsNone(self.bundle.dispatch("loco_relative_move", {"action": "move", "vx": .25}))
         for x, y in ((0, 0), (.04, .04), (.8, .8), (float("nan"), .2)):

@@ -215,6 +215,65 @@ class DriverLifecycleTests(unittest.TestCase):
         ])
 
 
+class DualDomainExecutorTests(unittest.TestCase):
+    def run_executor(self, error, *, shutting_down=False):
+        class InvalidHandle(Exception):
+            pass
+
+        active = threading.Event()
+        active.set()
+        progressed = threading.Event()
+        ros = object.__new__(vendor_runtime.DualDomainROS2)
+        ros.rclpy = SimpleNamespace(ok=lambda **kwargs: active.is_set())
+        ros.ctx_robot, ros.ctx_core = object(), object()
+        ros.executor_robot, ros.executor_core = Mock(), Mock()
+        ros.executor_robot.spin_once.side_effect = lambda **kwargs: progressed.wait(.01)
+        ros._threads = []
+        calls = []
+
+        def core_spin(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                if shutting_down:
+                    active.clear()
+                if error == "invalid_handle":
+                    raise InvalidHandle("destroyed entity")
+                raise RuntimeError("broken executor")
+            progressed.set()
+            active.clear()
+
+        ros.executor_core.spin_once.side_effect = core_spin
+        exceptions = SimpleNamespace(InvalidHandle=InvalidHandle)
+        with patch.dict(sys.modules, {"rclpy.exceptions": exceptions}), \
+                patch("builtins.print") as output:
+            ros.start_spin()
+            for thread in ros._threads:
+                thread.join(timeout=1)
+            active.clear()
+            for thread in ros._threads:
+                thread.join(timeout=1)
+                self.assertFalse(thread.is_alive())
+        return calls, progressed.is_set(), output
+
+    def test_destroyed_core_entity_keeps_executor_running_for_other_cards(self):
+        calls, progressed, output = self.run_executor("invalid_handle")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(progressed)
+        self.assertIn("recovering destroyed entity handle", output.call_args_list[0].args[0])
+
+    def test_destroyed_entity_during_shutdown_does_not_retry(self):
+        calls, progressed, output = self.run_executor("invalid_handle", shutting_down=True)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(progressed)
+        output.assert_not_called()
+
+    def test_unexpected_executor_error_remains_visible_and_stops(self):
+        calls, progressed, output = self.run_executor("unexpected")
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(progressed)
+        self.assertIn("core executor stopped: broken executor", output.call_args.args[0])
+
+
 class ActionResponseHookTests(unittest.TestCase):
     def test_hook_reaches_only_plugins_that_define_it(self):
         class WithHook:

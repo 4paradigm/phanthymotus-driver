@@ -1,4 +1,4 @@
-"""Run the waist card against a simulated Q1 MC on isolated domains 91/92.
+"""Run the waist card against a simulated Q1 MC on reserved test domains.
 
 Needs the driver image:
     Q1_RUN_DDS_TESTS=1 python3 /work/primebot/q1/tests/test_waist_robot.py
@@ -26,6 +26,7 @@ if RUN:
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+    from primebot.q1.tests.dds_test_domains import reserve_dds_domains
     from common.vendor_runtime import DriverBundle, DualDomainROS2
     from main import build_plugins
     from motion import SHUTDOWN_BUDGET_S
@@ -56,7 +57,8 @@ class WaistRobotFixture(unittest.TestCase):
         core_env = patch.dict(os.environ, AGENT_CORE_URL=f"http://127.0.0.1:{core.server_port}")
         core_env.start()
         self.addCleanup(core_env.stop)
-        self.ros = ros = DualDomainROS2(91, 92)
+        robot_domain, core_domain = reserve_dds_domains(self)
+        self.ros = ros = DualDomainROS2(robot_domain, core_domain)
         ros.executor_robot.shutdown()
         ros.executor_robot = SingleThreadedExecutor(context=ros.ctx_robot)
         self.robot = Node("simulated_q1_waist", context=ros.ctx_robot)
@@ -135,7 +137,7 @@ class WaistRobotFixture(unittest.TestCase):
         self.robot.create_timer(.05, publish_joints)  # the Q1 publishes about 19 Hz
         battery = self.robot.create_publisher(Bms, "/aima/hal/bms/state", qos_profile_sensor_data)
         self.robot.create_timer(0.1, lambda: battery.publish(Bms(remaining_capacity_percentage=73)))
-        self.bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": 91}}, "test_q1", ros))
+        self.bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": robot_domain}}, "test_q1", ros))
         ros.start_spin()
         self.bundle.start_all()
         self.addCleanup(ros.shutdown)

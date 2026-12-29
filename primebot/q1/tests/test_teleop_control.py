@@ -58,6 +58,7 @@ class TeleopModeSharingTest(unittest.TestCase):
         controller = motion.MotionController.__new__(motion.MotionController)
         controller.close_deadline = None
         controller.lock = Lock()
+        controller.rpc_lock = Lock()
         controller.node = Mock()
         controller.executor = Mock()
         controller.set_mode = Mock()
@@ -171,6 +172,33 @@ class TeleopModeSharingTest(unittest.TestCase):
 
 
 class TeleopLinkSessionTest(unittest.TestCase):
+    def test_servo_activity_and_walk_transition_block_teleop_acquisition(self):
+        from types import SimpleNamespace
+
+        for active, transitioning in ((True, False), (False, True)):
+            with self.subTest(active=active, transitioning=transitioning):
+                motion = SimpleNamespace(state={"busy": False}, servo_active=active,
+                                         servo_transitioning=transitioning)
+                backend = Mock(active=False, cleanup_pending=False)
+                send = Mock()
+                session = TeleopLinkSession(Mock(), send, motion=motion, teleop=backend)
+                deadline = time.monotonic() + 1
+                session.handle("teleop", 1, ("availability", {}), deadline)
+                self.assertFalse(send.call_args.args[0][2]["available"])
+                session.handle("teleop", 2, ("acquire", {}), deadline)
+                self.assertFalse(send.call_args.args[0][2]["ok"])
+                backend.acquire.assert_not_called()
+
+    def test_active_teleop_rejects_servo_velocity_with_a_velocity_ack(self):
+        backend = Mock(active=True)
+        send = Mock()
+        session = TeleopLinkSession(Mock(), send, teleop=backend)
+        session.handle("velocity", "velocity-1", {"values": [0.2, 0., 0.]}, time.monotonic() + 1)
+        kind, request_id, reply = send.call_args.args[0]
+        self.assertEqual((kind, request_id), ("velocity_ack", "velocity-1"))
+        self.assertFalse(reply["accepted"])
+        backend.acquire.assert_not_called()
+
     def test_busy_command_defers_mode_restore_until_cleanup(self):
         from threading import Lock
         from types import SimpleNamespace
@@ -890,7 +918,8 @@ class TestQ1TeleopControl(unittest.TestCase):
 
         deadline = time.monotonic() + 5
         replies = Mock()
-        motion = Mock(state={"state": "held", "busy": True, "action": ACTION})
+        motion = Mock(state={"state": "held", "busy": True, "action": ACTION},
+                      servo_active=False, servo_transitioning=False)
         backend = Mock(active=False, cleanup_pending=False)
         session = TeleopLinkSession(Mock(), replies, motion=motion, teleop=backend)
 

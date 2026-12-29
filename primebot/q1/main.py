@@ -13,6 +13,7 @@ from mic import MicCard
 from speaker import SpeakerCard
 from preset_postures import PresetPosturesCard
 from loco import LocoCard, WaistCard
+from loco_servo import LocoServoCard
 from loco_state import LocoStateCard
 from teleop_control import (
     Q1TeleopControlCard,
@@ -57,6 +58,7 @@ def build_plugins(config, namespace, ros):
         mic,
         LocoCard(link),
         WaistCard(link),
+        LocoServoCard(ros, link, reserved_input_topics={f"/{namespace}/{CameraRgbCard.PREFIX}"}),
         joints,
         Q1TeleopControlCard(
             {**teleop_cfg, "core_domain_id": config["ros"].get("core_domain_id", 42)},
