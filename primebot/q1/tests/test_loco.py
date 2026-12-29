@@ -91,7 +91,7 @@ class LocoTest(unittest.TestCase):
         core_env.start()
         self.addCleanup(core_env.stop)
         # Distinct pairs also isolate concurrent methods in different pytest processes.
-        methods = unittest.defaultTestLoader.getTestCaseNames(type(self))
+        methods = unittest.TestLoader().getTestCaseNames(type(self))
         robot_domain = 50 + 2 * methods.index(self._testMethodName)
         self.assertLess(robot_domain + 1, 85, "Reserve domains 85 and above for other Q1 suites")
         ros = DualDomainROS2(robot_domain, robot_domain + 1)

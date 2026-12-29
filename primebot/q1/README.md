@@ -905,13 +905,17 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests \
 ```
 
 Four tests run inside the driver image, against local publishers on isolated domains and
-never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
+never the robot: `test_battery.py` (a BMS publisher on domains 85/86, through the link
 process), `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
 `McCommonState` playback states: a gesture completing, a routine interrupted by
-`stop_motion`, a basic posture settling), `test_waist_robot.py` (a simulated MC on domains
-91/92 for `waist`: a full turn, a stop during the transition and during the hold, a lift, the mode being taken away,
+`stop_motion`, a basic posture settling), `test_waist_robot.py` (a simulated MC with a
+separate domain pair per case, covering a full turn, a stop during the transition and during the hold, a lift, the mode being taken away,
 missing joint state, no command subscriber and exclusion against `loco`), and
 `test_speaker.py` (MCP, `AudioChunk` playback and volume services on domains 87/88).
+
+The waist cases avoid Q1's configured domains 0 and 42 and the range 50–94 reserved
+for other Q1 tests, including `test_loco_state.py` on 90 and 91/92. Run the simulators
+in an isolated Linux container with the default ephemeral port range.
 
 ```bash
 docker run --rm --network none \
