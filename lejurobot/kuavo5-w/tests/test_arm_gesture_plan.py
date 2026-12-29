@@ -50,7 +50,7 @@ class ArmGesturePlanTests(unittest.TestCase):
                 for waypoint in result['waypoints']:
                     self.assertEqual(len(waypoint['positions_rad']), 14)
                     self.assertGreaterEqual(waypoint['hold_s'], 0.)
-                    self.assertLessEqual(waypoint['hold_s'], .5)
+                    self.assertLessEqual(waypoint['hold_s'], .2)
                     for value, (lower, upper) in zip(waypoint['positions_rad'], self.bounds):
                         self.assertTrue(math.isfinite(value))
                         self.assertLessEqual(lower, value)
@@ -61,6 +61,18 @@ class ArmGesturePlanTests(unittest.TestCase):
                         self.assertTrue(all(math.isfinite(value) for value in pose))
                         self.assertAlmostEqual(sum(value * value for value in pose[3:]), 1.)
         self.assertEqual(self.snapshot, before)
+
+    def test_only_display_poses_and_final_targets_have_a_stable_arrival_hold(self):
+        display_actions = {'salute', 'raise', 'high_five', 'arms_out', 'reset'}
+        for action in gestures.ACTIONS:
+            with self.subTest(action=action):
+                points = self.run_plan(action, cycles=5)['waypoints']
+                self.assertEqual(points[-1]['hold_s'], .2)
+                for point in points[:-1]:
+                    expected = .2 if point['label'] == action and action in display_actions else 0.
+                    self.assertEqual(point['hold_s'], expected, point['label'])
+                if action in ('welcome', 'shake_hands'):
+                    self.assertEqual(sum(point['hold_s'] for point in points), .2)
 
     def test_left_and_right_targets_have_mirrored_fk_positions_and_orientations(self):
         signs = (1., -1., 1.)

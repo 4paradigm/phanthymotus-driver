@@ -26,6 +26,7 @@ class HeadGestureTests(unittest.TestCase):
         reply = self.call('head_gesture', action, **params)
         self.assertEqual(reply['state'], 'executing', reply)
         self.assertEqual(marked_strings(reply), [reply['action_id']])
+        self.assertEqual((reply['speed'], reply['peak_speed_deg_s']), ('medium', 12.))
         self.bundle.action_response_sent(reply['action_id'])
         return reply['action_id']
 
@@ -58,7 +59,7 @@ class HeadGestureTests(unittest.TestCase):
             self.measured(*(feedback(*pose) if feedback else pose))
             return bool(self.callbacks)
 
-        self.assertTrue(wait_until(echo, timeout=10.), self.targets())
+        self.assertTrue(wait_until(echo, timeout=22.), self.targets())
         self.assert_terminal(aid, expected)
         positions = self.targets()
         if expected == 'completed':
@@ -74,24 +75,102 @@ class HeadGestureTests(unittest.TestCase):
             send(target)
 
         with patch.object(self.bundle, 'head_position', side_effect=observe):
-            self.follow_motion('scan', cycles=1, scan_amplitude_deg=20, scan_hold_s=.2,
+            self.follow_motion('scan', cycles=1, scan_amplitude_deg=25, scan_hold_s=.2,
                                instance_id='card', _trace_id='trace', _tool_name='head_gesture')
         yaws = [yaw for _, yaw in sent]
-        self.assertLess(yaws.index(20.), yaws.index(-20.))
-        for peak in (20., -20.):
+        self.assertLess(yaws.index(25.), yaws.index(-25.))
+        for peak in (25., -25.):
             i = yaws.index(peak)
             self.assertGreaterEqual(sent[i+1][0] - sent[i][0], .2)
 
     def test_nod_uses_downward_raw_pitch_and_returns_to_center(self):
-        positions = self.follow_motion('nod', cycles=1, speed='high', nod_amplitude_deg=25)
+        positions = self.follow_motion('nod', cycles=1, nod_amplitude_deg=25)
         self.assertTrue(all(yaw == 0 and 0 <= pitch <= 25 for yaw, pitch in positions))
         self.assertAlmostEqual(max(pitch for _, pitch in positions), 25.)
+
+    def test_shake_from_downward_pitch_finishes_centering_before_yaw(self):
+        # A previous nod may have stopped well below the centre position.
+        poses = self.follow_motion('shake', start=(.62, 17.1), cycles=1, speed='high')
+        centred = poses.index([0., 0.])
+        self.assertTrue(all(abs(yaw) <= .62 for yaw, _ in poses[:centred]))
+        self.assertTrue(all(pitch == 0. for _, pitch in poses[centred:]))
+        self.assertLess(poses.index([25., 0.]), poses.index([-25., 0.]))
+        self.assertFalse(self.ros.sent_services)
+
+    def test_saved_high_uses_medium_and_waits_for_lagging_feedback_without_skipping_frames(self):
+        sent = []
+        send = self.bundle.head_position
+
+        def observe(target):
+            sent.append((time.monotonic(), tuple(target)))
+            send(target)
+
+        def delayed_pose(yaw, pitch):
+            # Samples are fresh. Only the simulated actuator lags its commands.
+            cutoff = time.monotonic() - .7
+            return next((pose for at, pose in reversed(sent) if at <= cutoff), gestures.HOME)
+
+        with patch.object(self.bundle, 'head_position', side_effect=observe):
+            self.follow_motion('nod', cycles=1, speed='high', nod_amplitude_deg=20, feedback=delayed_pose)
+        peak = (0., 20.)
+        expected = list(gestures.segment(gestures.HOME, peak))
+        expected.extend(gestures.segment(peak, gestures.HOME))
+        self.assertEqual([pose for _, pose in sent], expected)
+        intervals = [b[0] - a[0] for a, b in zip(sent, sent[1:])]
+        self.assertGreaterEqual(min(intervals), gestures.PERIOD - .002)
+        self.assertGreater(max(intervals[:len(sent)//2 - 1]), 1.5 * gestures.PERIOD)
+        self.assertFalse(self.ros.sent_services)
+        self.assertFalse(self.bundle.state.motion_blocked)
+
+    def test_fresh_but_stalled_feedback_limits_pending_target_and_times_out(self):
+        with patch.object(gestures, 'SETTLE_TIMEOUT', .2):
+            targets = self.follow_motion('shake', cycles=1, feedback=lambda *_: gestures.HOME,
+                                         expected='error')
+        self.assertLessEqual(max(abs(yaw) for yaw, _ in targets), 6.5)
+        self.assertIn('feedback did not catch up', self.callbacks[0][3]['reason'])
+        self.assertTrue(self.bundle.state.motion_blocked)
+
+    def test_same_cached_sample_cannot_advance_multiple_frames_before_expiry(self):
+        self.measured(0., 0.)
+        aid = self.start_motion('nod', cycles=1)
+        self.assert_terminal(aid, 'error')
+        self.assertIn('stale', self.callbacks[0][3]['reason'])
+        self.assertEqual(len(self.targets()), 1)
+        self.assertTrue(self.bundle.state.motion_blocked)
+
+    def test_tracking_error_beyond_eight_degrees_aborts_before_pacing(self):
+        send = self.bundle.head_position
+
+        def slip(target):
+            send(target)
+            self.measured(8.1, 0.)
+
+        with patch.object(self.bundle, 'head_position', side_effect=slip):
+            aid = self.start_motion('nod', cycles=1)
+            self.assert_terminal(aid, 'error')
+        self.assertIn('tracking error exceeds software limit', self.callbacks[0][3]['reason'])
+        self.assertEqual(len(self.targets()), 1)
+        self.assertTrue(self.bundle.state.motion_blocked)
+
+    def test_tracking_guard_still_aborts_during_settle(self):
+        def slip(yaw, pitch):
+            return (yaw, -4.) if pitch == 5. else (yaw, pitch)
+
+        self.follow_motion('nod', cycles=1, nod_amplitude_deg=5, feedback=slip, expected='error')
+        self.assertEqual(self.targets()[-1], [0., 5.])
+        self.assertIn('tracking error exceeds software limit', self.callbacks[0][3]['reason'])
+        self.assertTrue(self.bundle.state.motion_blocked)
+
+    def test_final_settle_cannot_overrun_total_action_deadline(self):
+        with patch.object(gestures, 'RUN_TIMEOUT', .2):
+            self.follow_motion('reset', expected='error')
+        self.assertIn('time budget exceeded', self.callbacks[0][3]['reason'])
 
     def test_reset_interpolates_both_axes_from_feedback(self):
         positions = self.follow_motion('reset', start=(2., -1.))
         self.assertTrue(any(0 < yaw < 2 and -1 < pitch < 0 for yaw, pitch in positions))
 
-    def test_low_speed_nod_with_static_yaw_residual_reaches_peak_and_returns(self):
+    def test_saved_low_uses_medium_and_preserves_static_yaw_residual(self):
         positions = self.follow_motion('nod', start=(1.95, 0.), feedback=lambda yaw, pitch: (1.95, pitch),
                                        cycles=1, nod_amplitude_deg=5, speed='low')
         self.assertLess(positions.index([0., 0.]), positions.index([0., 5.]))
@@ -209,6 +288,60 @@ class HeadGestureTests(unittest.TestCase):
             self.bundle.action_response_sent(aid)
         self.assert_terminal(aid, 'cancelled')
 
+    def test_cancel_interrupts_wait_for_feedback_and_holds_once(self):
+        aid = self.start_motion('nod', cycles=1, nod_amplitude_deg=20)
+        limited = [pose for pose in gestures.segment(gestures.HOME, (0., 20.)) if pose[1] <= 6.5]
+
+        def holding():
+            self.measured(0., 0.)
+            return len(self.targets()) >= len(limited)
+
+        self.assertTrue(wait_until(holding, timeout=2))
+        self.assertFalse(wait_until(lambda: holding() and len(self.targets()) > len(limited), timeout=.15))
+        reply = self.call('head_gesture', 'cancel')
+        self.assertTrue(reply['hold_sent'])
+        self.assert_terminal(aid, 'cancelled')
+        self.assertEqual(self.targets(), [list(pose) for pose in limited] + [[0., 0.]])
+        self.assertFalse(self.ros.sent_services)
+
+    def test_failed_hold_cannot_resume_when_feedback_recovers_before_global_pause(self):
+        entered, release = threading.Event(), threading.Event()
+        pause = self.bundle.pause
+        sample = self.bundle.sensors.joint_positions
+        replies, failures = [], []
+        stopper = threading.Thread(target=lambda: replies.append(self.call('head_gesture', 'cancel')))
+
+        def fail_once():
+            if threading.current_thread() is stopper and not failures:
+                failures.append(len(self.targets()))
+                raise RuntimeError('hold measurement missing')
+            return sample()
+
+        def pause_later(*args, **kwargs):
+            entered.set()
+            release.wait(2)
+            return pause(*args, **kwargs)
+
+        with patch.object(self.bundle.sensors, 'joint_positions', fail_once), \
+                patch.object(self.bundle, 'pause', pause_later):
+            aid = self.start_motion('nod')
+            self.assertTrue(wait_until(self.targets))
+            stopper.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                self.assertTrue(self.bundle.tracker.current('head', aid))
+                self.assertTrue(self.bundle.tracker._active['head'][2].is_set())
+                self.assertTrue(self.bundle.state.motion_blocked)
+                self.measured(0., 0.)
+                self.assertFalse(wait_until(lambda: len(self.targets()) != failures[0], timeout=.15))
+            finally:
+                release.set()
+                stopper.join(2)
+        self.assertEqual(replies[0]['state'], 'error')
+        self.assert_terminal(aid, 'error')
+        self.assertEqual(self.callbacks[0][3]['reason'], 'hold measurement missing')
+        self.assertEqual(failures, [len(self.targets())])
+
     def test_stale_feedback_after_admission_aborts(self):
         aid = self.start_motion('scan')
         with self.bundle.sensors._lock:
@@ -223,6 +356,8 @@ class HeadGestureTests(unittest.TestCase):
             if topic == POSITION and self.targets():
                 raise ConnectionError('interrupted send')
             publish(topic, kind, msg)
+            if topic == POSITION:
+                self.measured(*msg['joint_data'])
 
         with patch.object(self.ros, 'publish', side_effect=fail_during_motion):
             aid = self.start_motion('shake')
@@ -241,15 +376,16 @@ class HeadGestureTests(unittest.TestCase):
         self.assertEqual(schema['x-hooks']['on_interrupt_motion']['action'], 'stop_move')
         self.assertEqual(schema['x-hooks']['on_interrupt_all']['action'], 'stop_move')
         self.assertEqual(schema['x-completion']['actions'], ['nod', 'shake', 'scan', 'reset'])
-        self.assertEqual(fields['speed']['enum'], ['low', 'medium', 'high'])
-        for action, maximum in [('nod', 25), ('shake', 20), ('scan', 20)]:
+        self.assertNotIn('speed', fields)
+        self.assertEqual(gestures.PEAK_SPEED_DEG_S, 12.)
+        for action, default in [('nod', 22), ('shake', 25), ('scan', 25)]:
             field = fields[action + '_amplitude_deg']
-            self.assertEqual((field['minimum'], field['default'], field['maximum']), (5, 20, maximum))
+            self.assertEqual((field['minimum'], field['default'], field['maximum']), (5, default, 25))
         self.assertEqual([option['const'] for option in fields['action']['oneOf']], fields['action']['enum'])
         for name, spec in schema['x-action-params'].items():
-            expected = {'nod': ['cycles', 'nod_amplitude_deg', 'speed'],
-                        'shake': ['cycles', 'shake_amplitude_deg', 'speed'],
-                        'scan': ['cycles', 'scan_amplitude_deg', 'scan_hold_s', 'speed']}
+            expected = {'nod': ['cycles', 'nod_amplitude_deg'],
+                        'shake': ['cycles', 'shake_amplitude_deg'],
+                        'scan': ['cycles', 'scan_amplitude_deg', 'scan_hold_s']}
             self.assertEqual(spec['params'], expected.get(name, []))
 
     def test_gesture_defaults_on_with_head_enabled_and_respects_explicit_disable(self):
@@ -274,7 +410,7 @@ class HeadGestureTests(unittest.TestCase):
         self.ros.emit('/enable_control_state', False)
         for action, args in [('nod', {'cycles': True}), ('nod', {'cycles': 0}), ('shake', {'cycles': 4}),
                              ('nod', {'nod_amplitude_deg': 26}), ('shake', {'shake_amplitude_deg': 4}),
-                             ('shake', {'shake_amplitude_deg': 21}), ('scan', {'scan_amplitude_deg': 21}),
+                             ('shake', {'shake_amplitude_deg': 26}), ('scan', {'scan_amplitude_deg': 26}),
                              ('scan', {'scan_amplitude_deg': float('nan')}), ('nod', {'speed': 'fast'}),
                              ('scan', {'scan_hold_s': 1.1}), ('nod', {'yaw': 30})]:
             with self.subTest(action=action, args=args):
@@ -311,6 +447,8 @@ class HeadGestureTests(unittest.TestCase):
         self.assertEqual(self.call('head_gesture', 'start'), {'state': 'ready'})
         info = self.call('head_gesture', 'info')
         self.assertEqual(info['measured_deg'], {'yaw': 5., 'pitch': -4.})
+        self.assertEqual(info['gesture_validation']['command_lead_limit_deg'], 6.5)
+        self.assertEqual(info['gesture_validation']['tracking_abort_deg'], 8.)
         self.assertFalse(self.ros.published)
         self.assertFalse(self.ros.sent_services)
 
@@ -322,16 +460,8 @@ class HeadGestureTests(unittest.TestCase):
         self.assertIn('missed target', self.callbacks[0][3]['reason'])
 
     def test_partial_motion_is_reported_as_approximate_only_after_stabilizing(self):
-        aid = self.start_motion('nod', cycles=1, nod_amplitude_deg=5)
-
-        def follow_with_residual():
-            self.ros.emit('/mobile_manipulator/lb_mpc_control_mode', 3)
-            positions = self.targets()
-            self.measured(0., min(3.5, positions[-1][1]) if positions else 0.)
-            return bool(self.callbacks)
-
-        self.assertTrue(wait_until(follow_with_residual, timeout=3.))
-        self.assert_terminal(aid, 'completed')
+        self.follow_motion('nod', cycles=1, nod_amplitude_deg=5,
+                           feedback=lambda yaw, pitch: (yaw, min(3.5, pitch)))
         result = self.callbacks[0][3]
         self.assertTrue(result['approximate'])
         self.assertFalse(result['measured_convergence'])
@@ -373,33 +503,37 @@ class HeadGestureTests(unittest.TestCase):
 
 
 class PlannerTests(unittest.TestCase):
-    def test_default_cycles_amplitudes_speed_and_scan_holds(self):
+    def test_defaults_and_legacy_canvases_have_one_motion_plan(self):
         home = ((0., 0.), 0.)
-        self.assertEqual(gestures.plan('nod', {}), ('high', [((0., 20), 0.), home] * 2))
-        self.assertEqual(gestures.plan('shake', {}), ('high', [((20, 0.), 0.), ((-20, 0.), 0.)] * 2 + [home]))
-        self.assertEqual(gestures.plan('scan', {}), ('high', [((20, 0.), .8), ((-20, 0.), .8)] * 2 + [home]))
-        self.assertEqual(gestures.plan('reset', {'speed': 'high'}), ('low', [home]))
+        plans = {'nod': [((0., 22), 0.), home] * 2,
+                 'shake': [((25, 0.), 0.), ((-25, 0.), 0.)] * 2 + [home],
+                 'scan': [((25, 0.), .8), ((-25, 0.), .8)] * 2 + [home],
+                 'reset': [home]}
+        for action, expected in plans.items():
+            for args in ({}, {'speed': 'low'}, {'speed': 'medium'}, {'speed': 'high'}):
+                with self.subTest(action=action, args=args):
+                    self.assertEqual(gestures.plan(action, args), expected)
 
     def test_planner_never_clamps_out_of_range_amplitudes(self):
-        for action, maximum in [('nod', 25), ('shake', 20), ('scan', 20)]:
+        for action, maximum in [('nod', 25), ('shake', 25), ('scan', 25)]:
             field = action + '_amplitude_deg'
             with self.subTest(action=action):
-                _, points = gestures.plan(action, {field: maximum})
+                points = gestures.plan(action, {field: maximum})
                 self.assertEqual(gestures.distance(points[0][0], gestures.HOME), maximum)
                 for invalid in (4.99, maximum + .01):
                     with self.assertRaisesRegex(ValueError, field):
                         gestures.plan(action, {field: invalid})
 
-    def test_extreme_poses_obey_speed_limits_and_fit_acp_budget(self):
-        for tier, speed in gestures.SPEEDS.items():
-            for action in gestures.MOTIONS:
-                selected, path = gestures.plan(action, dict(speed=tier, cycles=3, nod_amplitude_deg=25,
-                    shake_amplitude_deg=20, scan_amplitude_deg=20, scan_hold_s=1.))
+    def test_extreme_poses_obey_medium_speed_limit_and_fit_acp_budget(self):
+        for action in gestures.MOTIONS:
+            with self.subTest(action=action):
+                path = gestures.plan(action, dict(cycles=3, nod_amplitude_deg=25,
+                    shake_amplitude_deg=25, scan_amplitude_deg=25, scan_hold_s=1.))
                 previous = (-30., 25.)
                 elapsed = 0.
                 for target, hold in [(gestures.HOME, 0.)] + path:
-                    for frame in gestures.segment(previous, target, selected):
-                        self.assertLessEqual(gestures.distance(frame, previous), speed * gestures.PERIOD + 1e-9)
+                    for frame in gestures.segment(previous, target):
+                        self.assertLessEqual(gestures.distance(frame, previous), 12. * gestures.PERIOD + 1e-9)
                         self.assertLessEqual(abs(frame[0]), 30)
                         self.assertLessEqual(abs(frame[1]), 25)
                         elapsed += gestures.PERIOD

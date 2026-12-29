@@ -1052,15 +1052,18 @@ class _AcceptedArmGesture(str):
 class ArmGesturePlugin(_KuavoPlugin):
     """Kuavo model-bound presets on the existing arm channel and wire format."""
     PREFIX, CHANNEL = 'arm_gesture', 'arms'
-    PERIOD = .05
+    # Match the live arm stream. Keep the requested joint speed and send
+    # smaller steps, never a burst of overdue frames after a delayed publish.
+    PERIOD = 1. / 30
+    SETTLE_PERIOD = .02
     SETTLE_TIMEOUT = 5.
     RUN_TIMEOUT = 105.
     CONVERGENCE_RAD = .035  # Same endpoint policy as arm.set/zero.
     # Same software tracking policy as the existing arm recording player.
     # This remains an uncalibrated guard, not a measured hardware safety limit.
     TRACKING_LIMIT_RAD = 1.
-    MOTIONS = ('salute', 'welcome', 'raise', 'shake_hands', 'high_five', 'arms_out', 'reset')
-    LABELS = ('敬礼', '挥手迎宾', '举手', '握手', '击掌', '侧平举保持', '双臂复位')
+    MOTIONS = arm_gestures.ACTIONS
+    LABELS = ('Salute', 'Welcome', 'Raise arm', 'Shake hands', 'High five', 'Arms out (hold)', 'Reset')
 
     def __init__(self, bundle):
         super().__init__(bundle)
@@ -1074,39 +1077,43 @@ class ArmGesturePlugin(_KuavoPlugin):
 
     def tool(self):
         fields = {
-            'gesture': {'type': 'string', 'title': '预览动作', 'enum': list(self.MOTIONS),
-                        'oneOf': [{'const': key, 'title': label} for key, label in zip(self.MOTIONS, self.LABELS)]},
-            'side': {'type': 'string', 'title': '执行手臂', 'enum': ['left', 'right', 'both'], 'default': 'right',
-                     'oneOf': [{'const': key, 'title': label} for key, label in
-                               (('left', '左臂'), ('right', '右臂'), ('both', '双臂'))]},
-            'salute_side': {'type': 'string', 'title': '敬礼手臂', 'enum': ['left', 'right'], 'default': 'right',
-                            'oneOf': [{'const': 'left', 'title': '左臂'}, {'const': 'right', 'title': '右臂'}]},
-            'cycles': {'type': 'integer', 'title': '次数', 'minimum': 1, 'maximum': 5, 'default': 2},
+            'side': {'type': 'string', 'title': 'Side', 'enum': ['right', 'left', 'both'], 'default': 'right',
+                     'oneOf': [{'const': 'right', 'title': 'Right'}, {'const': 'left', 'title': 'Left'},
+                               {'const': 'both', 'title': 'Both'}]},
+            'salute_side': {'type': 'string', 'title': 'Salute side', 'enum': ['right', 'left'], 'default': 'right',
+                            'oneOf': [{'const': 'right', 'title': 'Right'}, {'const': 'left', 'title': 'Left'}]},
+            'cycles': {'type': 'integer', 'title': '次数', 'minimum': 1, 'maximum': 5,
+                       'default': arm_gestures.DEFAULT_CYCLES},
             'speed': {'type': 'number', 'title': '关节峰值速度（rad/s）',
-                      'minimum': .2, 'maximum': .8, 'default': .3},
+                      'minimum': arm_gestures.SPEED_MIN, 'maximum': arm_gestures.SPEED_MAX,
+                      'default': arm_gestures.DEFAULT_SPEED},
             'confirm': {'type': 'boolean', 'title': '确认执行', 'default': False,
-                        'description': '已确认从当前姿态到预设动作及回程的活动空间。握手和击掌用于隔空演示。'},
+                        'description': '确认本次动作及回程空间畅通后填 true。握手和击掌仅作隔空演示。'},
+            'whole_body': {'type': 'boolean', 'default': False,
+                           'description': '默认只停止本卡。全身中断时传 true，同时请求暂停其他运动。'},
         }
         actions = {'start': ([], '检查连接，不发送运动指令'),
-                   'info': ([], '查看状态与最近结果'),
-                   'preview': (['gesture', 'side', 'salute_side', 'cycles', 'speed'], '计算目标角度，不发送运动指令')}
+                   'info': ([], '查看状态与最近结果')}
         for action, label in zip(self.MOTIONS, self.LABELS):
             params = ['salute_side'] if action == 'salute' else [] if action == 'reset' else ['side']
             if action in ('welcome', 'shake_hands'):
                 params.append('cycles')
             actions[action] = (params + ['speed', 'confirm'], label)
-        actions.update({'cancel': ([], '取消本卡并保持实测姿态'),
-                        'stop': ([], '停止本卡并保持实测姿态'),
-                        'stop_move': ([], '请求全身软件暂停')})
+        actions['stop'] = (['whole_body'], '停止本卡并保持实测姿态')
         tool = self.schema('Kuavo 5-W 双臂预设动作，按本机模型计算，直接使用 arm 位置接口，无需示教或 PICO。',
-            fields, actions, ['arm_l', 'arm_r'], self.MOTIONS,
-            required={**{action: ['confirm'] for action in self.MOTIONS}, 'preview': ['gesture']})
+            fields, actions, ['arm_l', 'arm_r'], self.MOTIONS, stop='stop',
+            required={action: ['confirm'] for action in self.MOTIONS})
         tool['multiInstance'] = False
         schema = tool['inputSchema']
         schema['additionalProperties'] = False
         schema['x-is-dangerous'] = True
         schema['properties']['action']['oneOf'] = [{'const': key, 'title': spec[1]} for key, spec in actions.items()]
-        schema['x-hooks']['on_interrupt_all'] = {'action': 'stop_move'}
+        # Agent Core matches interrupt bindings by tool/action, ignoring params.
+        # Keep the local lifecycle stop out of the LLM's split tools so it
+        # cannot be mistaken for a whole-body interrupt.
+        del schema['x-action-params']['stop']
+        schema['x-hooks'] = {hook: {'action': 'stop', 'params': {'whole_body': True}}
+                             for hook in ('on_interrupt_motion', 'on_interrupt_all')}
         return tool
 
     def response_sent(self, action_id):
@@ -1118,6 +1125,10 @@ class ArmGesturePlugin(_KuavoPlugin):
             owner = self.tracker._active.get(self.CHANNEL)
             return bool(owner and owner[1] == self.PREFIX)
 
+    def _frame_count(self, origin, target, speed):
+        distance = max(abs(a-b) for a, b in zip(origin, target))
+        return max(1, math.ceil(distance * math.pi / (2 * speed * self.PERIOD)))
+
     def _plan(self, action, args):
         snapshot = self.bundle.sensors.teleop_snapshot()
         plan = arm_gestures.plan(action, args, snapshot=snapshot,
@@ -1128,9 +1139,8 @@ class ArmGesturePlugin(_KuavoPlugin):
         # allowance. Per-waypoint and overall deadlines still apply at runtime.
         budget = self.SETTLE_TIMEOUT
         for point in plan['waypoints']:
-            distance = max(abs(a-b) for a, b in zip(previous, point['positions_rad']))
-            budget += math.ceil(distance * math.pi / (2 * plan['speed'] * self.PERIOD)) * self.PERIOD
-            budget += max(.2, point['hold_s'])
+            budget += self._frame_count(previous, point['positions_rad'], plan['speed']) * self.PERIOD
+            budget += self.SETTLE_PERIOD + point['hold_s']
             previous = point['positions_rad']
         if budget > self.RUN_TIMEOUT:
             raise ValueError('gesture path exceeds time budget; reduce cycles or use a nearer starting posture')
@@ -1138,8 +1148,11 @@ class ArmGesturePlugin(_KuavoPlugin):
         return plan
 
     def dispatch(self, action, args):
-        if action in ('cancel', 'stop'):
-            return self.stop()
+        if action == 'stop':
+            whole_body = args.get('whole_body', False)
+            if type(whole_body) is not bool:
+                return {'state': 'error', 'error': 'whole_body_must_be_boolean'}
+            return self.bundle.pause('stopped_by_request') if whole_body else self.stop()
         if action == 'info':
             with self.tracker.lock:
                 status = {'state': 'executing' if self.playing() else 'ready',
@@ -1152,9 +1165,9 @@ class ArmGesturePlugin(_KuavoPlugin):
                 except (RuntimeError, ValueError, ConnectionError) as exc:
                     status['feedback_error'] = _safe_log(str(exc))
                 return status
-        if action in ('start', 'stop_move'):
+        if action == 'start':
             return super().dispatch(action, args)
-        if action not in (*self.MOTIONS, 'preview'):
+        if action not in self.MOTIONS:
             return {'state': 'error', 'error': 'unknown arm gesture action'}
         self._request_context.epoch = self._cancel_epoch
         if not self._admitting.acquire(blocking=False):
@@ -1165,26 +1178,23 @@ class ArmGesturePlugin(_KuavoPlugin):
             self._admitting.release()
 
     def _dispatch(self, action, args):
-        if action != 'preview' and args.get('confirm') is not True:
-            raise ValueError('explicit_gesture_confirmation_required')
-        if action != 'preview':
-            allowed = {'speed', 'confirm', 'instance_id', '_trace_id', '_tool_name'}
-            if action == 'salute':
-                allowed.add('salute_side')
-            elif action != 'reset':
-                allowed.add('side')
-            if action in ('welcome', 'shake_hands'):
-                allowed.add('cycles')
-            if args.keys() - allowed:
-                raise ValueError('parameter_not_applicable_to_arm_gesture')
+        if args.get('confirm') is not True:
+            return {'state': 'error', 'error': 'explicit_gesture_confirmation_required',
+                    'message': '请先确认本次动作及回程空间畅通，CONFIRM 须为布尔值 true。'}
+        allowed = {'speed', 'confirm', 'instance_id', '_trace_id', '_tool_name'}
+        if action == 'salute':
+            allowed.add('salute_side')
+        elif action != 'reset':
+            allowed.add('side')
+        if action in ('welcome', 'shake_hands'):
+            allowed.add('cycles')
+        if args.keys() - allowed:
+            raise ValueError('parameter_not_applicable_to_arm_gesture')
         selection = dict(args)
-        selection.pop('confirm', None)
-        chosen = selection.pop('gesture', None) if action == 'preview' else action
-        plan = self._plan(chosen, selection)
+        selection.pop('confirm')
+        plan = self._plan(action, selection)
         if self._request_context.epoch != self._cancel_epoch:
             raise InterruptedError('arm gesture cancelled during validation')
-        if action == 'preview':
-            return {'state': 'previewed', 'executed': False, **plan}
 
         current = [None]
         def validate():
@@ -1281,8 +1291,7 @@ class ArmGesturePlugin(_KuavoPlugin):
                     raise RuntimeError('arm gesture starting posture changed before first frame')
             for point in plan['waypoints']:
                 target = point['positions_rad']
-                distance = max(abs(a-b) for a, b in zip(command, target))
-                count = max(1, math.ceil(distance * math.pi / (2 * plan['speed'] * self.PERIOD)))
+                count = self._frame_count(command, target, plan['speed'])
                 origin = list(command)
                 for index in range(1, count + 1):
                     if cancelled.wait(self.PERIOD):
@@ -1326,7 +1335,7 @@ class ArmGesturePlugin(_KuavoPlugin):
 
     def _settle(self, aid, cancelled, generation, model_sha, target, sent, hold, issued):
         since = previous = None
-        while not cancelled.wait(.02):
+        while not cancelled.wait(self.SETTLE_PERIOD):
             with self.tracker.lock:
                 if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
                     return
@@ -1337,7 +1346,7 @@ class ArmGesturePlugin(_KuavoPlugin):
                     raise RuntimeError(f'arm gesture tracking error {error:.4f} rad exceeds software limit')
                 if now-sent > self.SETTLE_TIMEOUT+hold or now-issued > self.RUN_TIMEOUT:
                     raise TimeoutError(f'arm gesture waypoint did not converge: error_rad={error:.4f}')
-                if sample['captured_at'] < sent or (previous is not None and sample['capture_ns'] <= previous):
+                if sample['captured_at'] <= sent or (previous is not None and sample['capture_ns'] <= previous):
                     continue
                 previous = sample['capture_ns']
                 if error > self.CONVERGENCE_RAD:
@@ -1345,9 +1354,8 @@ class ArmGesturePlugin(_KuavoPlugin):
                     continue
                 if since is None:
                     since = (sample['capture_ns'], sample['captured_at'])
-                duration = max(.2, hold)
-                if (sample['capture_ns']-since[0] >= duration*1e9
-                        and sample['captured_at']-since[1] >= duration):
+                if (sample['capture_ns']-since[0] >= hold*1e9
+                        and sample['captured_at']-since[1] >= hold):
                     return error
 
 
@@ -1535,7 +1543,7 @@ class HeadGesturePlugin(_KuavoPlugin):
         self._gesture = self._generation = None
 
     def tool(self):
-        tool = self.schema('Kuavo 5-W 头部动作。点头、摇头和左右扫视后归中，与 head 共用头部控制权。',
+        tool = self.schema('Kuavo 5-W 头部动作。固定中速，点头、摇头和左右扫视后归中，与 head 共用头部控制权。',
                            gestures.FIELDS, gestures.ACTIONS, self.CHANNEL, gestures.MOTIONS)
         schema = tool['inputSchema']
         schema['additionalProperties'] = False
@@ -1569,6 +1577,7 @@ class HeadGesturePlugin(_KuavoPlugin):
                               'hardware_validated': False,
                               'absolute_residual_limit_deg': gestures.RESIDUAL_LIMIT_DEG,
                               'relative_error_fraction': gestures.RELATIVE_ERROR_FRACTION,
+                              'command_lead_limit_deg': gestures.MAX_COMMAND_LEAD_DEG,
                               'tracking_abort_deg': gestures.MAX_TRACKING_DEG,
                               'settle_timeout_s': gestures.SETTLE_TIMEOUT},
                           'control_ownership': self.bundle.control_ownership()}
@@ -1593,7 +1602,7 @@ class HeadGesturePlugin(_KuavoPlugin):
             self.tracker.responses.release(action_id)
 
     def _dispatch(self, action, args):
-        speed, points = gestures.plan(action, args)
+        points = gestures.plan(action, args)
         for target, _ in points:
             _head_target(target)
         # Same explicit takeover as head.move_pos, after checking the form
@@ -1629,13 +1638,14 @@ class HeadGesturePlugin(_KuavoPlugin):
                 raise InterruptedError('head gesture cancelled before admission')
             try:
                 threading.Thread(target=self._run, name='kuavo-head-gesture', daemon=True,
-                                 args=(aid, cancelled, generation, issued, action, speed, start, points)).start()
+                                 args=(aid, cancelled, generation, issued, action, start, points)).start()
                 self.tracker.admit(self.CHANNEL, aid)
             except Exception:
                 self.tracker.cancel(self.CHANNEL, 'worker start failed', status='error')
                 raise
         return {'state': 'executing', 'action_id': gestures.AcceptedGesture(aid), 'gesture': action,
-                'speed': speed, 'peak_speed_deg_s': gestures.SPEEDS[speed], 'control_preparation': preparation}
+                'speed': 'medium', 'peak_speed_deg_s': gestures.PEAK_SPEED_DEG_S,
+                'control_preparation': preparation}
 
     def _checked_pose(self, generation):
         self.state.require_motion(self.ALLOWED_MODES)
@@ -1664,6 +1674,10 @@ class HeadGesturePlugin(_KuavoPlugin):
                     self._send(measured)
                 except Exception as exc:
                     reason = _safe_log(str(exc))
+                    # Stop the worker before dropping the publication lock.
+                    # The global pause below may have to wait for other IO.
+                    active[2].set()
+                    self.state.motion_blocked = True
                 else:
                     self.tracker.cancel(self.CHANNEL, 'head_gesture_cancelled')
                     return {'state': 'idle', 'hold_sent': True, 'physical_stop_confirmed': False}
@@ -1677,9 +1691,34 @@ class HeadGesturePlugin(_KuavoPlugin):
         result = self.bundle.pause('gesture_preparation_cancelled', expected_transition=pending)
         return result if result.get('error') else {'state': 'idle'}
 
-    def _run(self, aid, cancelled, generation, issued, action, speed, command, points):
+    def _advance(self, aid, cancelled, generation, deadline, command, frame, stamp):
+        """Retry this exact frame on later ticks until fresh feedback permits it."""
+        waiting_since = None
+        while not cancelled.wait(gestures.PERIOD):
+            with self.tracker.lock:
+                if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
+                    return
+                measured, _, current = self._checked_pose(generation)
+                now = time.monotonic()
+                gestures.tracking_error(measured, command)
+                if now > deadline:
+                    raise TimeoutError('head gesture time budget exceeded')
+                lead = gestures.distance(measured, frame)
+                if waiting_since is not None and now - waiting_since > gestures.SETTLE_TIMEOUT:
+                    raise TimeoutError(f'head gesture feedback did not catch up: lead_deg={lead:.2f}, '
+                                       f'measured_deg={measured}, next_deg={frame}')
+                if (stamp is not None and current <= stamp) or lead > gestures.MAX_COMMAND_LEAD_DEG:
+                    if waiting_since is None:
+                        waiting_since = now
+                    continue
+                self._send(frame)
+                return current
+
+    def _run(self, aid, cancelled, generation, issued, action, command, points):
         worst = relative_worst = 0.
         center = command
+        deadline = issued + gestures.RUN_TIMEOUT
+        stamp = None
         try:
             for index, (target, hold) in enumerate(points):
                 # Compare every peak and return against the same measured
@@ -1687,55 +1726,52 @@ class HeadGesturePlugin(_KuavoPlugin):
                 # relative tolerance or turn an unchanged pose into a gesture.
                 amplitude = max(gestures.distance(command, gestures.HOME),
                                 gestures.distance(target, gestures.HOME))
-                for frame in gestures.segment(command, target, speed):
-                    if cancelled.wait(gestures.PERIOD):
+                for frame in gestures.segment(command, target):
+                    stamp = self._advance(aid, cancelled, generation, deadline, command, frame, stamp)
+                    if stamp is None:
                         return
-                    with self.tracker.lock:
-                        if not self.tracker.current(self.CHANNEL, aid):
-                            return
-                        measured, _, stamp = self._checked_pose(generation)
-                        if time.monotonic() - issued > gestures.RUN_TIMEOUT:
-                            raise TimeoutError('head gesture time budget exceeded')
-                        if gestures.distance(measured, command) > gestures.MAX_TRACKING_DEG:
-                            raise RuntimeError('head gesture tracking error exceeds software limit')
-                        self._send(frame)
-                        command = frame
+                    command = frame
                 # Check every peak. A final home reading alone is not evidence
                 # of movement. Scan dwell starts only after verified arrival.
                 final = index == len(points) - 1
                 centering = index == 0 and target == gestures.HOME
                 relative_tolerance = min(gestures.RESIDUAL_LIMIT_DEG,
                                          gestures.RELATIVE_ERROR_FRACTION * amplitude)
-                result = self._settle(aid, cancelled, generation, stamp, target, hold,
+                result = self._settle(aid, cancelled, generation, deadline, stamp, target, hold,
                     final, None if centering else center, relative_tolerance)
                 if result is None:
                     return
-                measured, error, relative_error = result
+                measured, error, relative_error, stamp = result
                 if centering:
                     center = measured
                 worst = max(worst, error)
                 relative_worst = max(relative_worst, relative_error)
-            self.tracker.finish(self.CHANNEL, aid, self.PREFIX, 'completed', {
-                'gesture': action, 'completion_basis': 'measured_head_gesture',
-                'measured_convergence': worst <= 1., 'approximate': worst > 1.,
-                'max_waypoint_error_deg': round(worst, 4),
-                'max_relative_error_deg': round(relative_worst, 4),
-                'center_measured_deg': {'yaw': center[0], 'pitch': -center[1]},
-                'measured_deg': {'yaw': measured[0], 'pitch': -measured[1]}})
+            with self.tracker.lock:
+                if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
+                    return
+                self.tracker.finish(self.CHANNEL, aid, self.PREFIX, 'completed', {
+                    'gesture': action, 'completion_basis': 'measured_head_gesture',
+                    'measured_convergence': worst <= 1., 'approximate': worst > 1.,
+                    'max_waypoint_error_deg': round(worst, 4),
+                    'max_relative_error_deg': round(relative_worst, 4),
+                    'center_measured_deg': {'yaw': center[0], 'pitch': -center[1]},
+                    'measured_deg': {'yaw': measured[0], 'pitch': -measured[1]}})
         except Exception as exc:
             self.bundle.pause(_safe_log(str(exc)), status='error', expected=(self.CHANNEL, aid))
 
-    def _settle(self, aid, cancelled, generation, stamp, target, hold, final, center, relative_tolerance):
+    def _settle(self, aid, cancelled, generation, deadline, stamp, target, hold, final, center, relative_tolerance):
         sent = time.monotonic()
         exact, plateau = _StableFeedback(.3), _StableFeedback(1.)
         reached = None
         while not cancelled.wait(.02):
             with self.tracker.lock:
-                if not self.tracker.current(self.CHANNEL, aid):
+                if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
                     return
                 measured, captured, current = self._checked_pose(generation)
                 now = time.monotonic()
-                error = gestures.distance(measured, target)
+                error = gestures.tracking_error(measured, target)
+                if now > deadline:
+                    raise TimeoutError('head gesture time budget exceeded')
                 relative_error = (0. if center is None else gestures.distance(
                     tuple(value - origin for value, origin in zip(measured, center)), target))
                 relative_ok = center is None or relative_error <= relative_tolerance
@@ -1759,7 +1795,7 @@ class HeadGesturePlugin(_KuavoPlugin):
                 if reached is None:
                     reached = (captured, now)
                 if min(captured - reached[0], now - reached[1]) >= hold:
-                    return measured, error, relative_error
+                    return measured, error, relative_error, stamp
 
 
 class KuavoBundle:

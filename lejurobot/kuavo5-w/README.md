@@ -32,30 +32,31 @@ plugins:
 
 ## 双臂预设动作 arm_gesture
 
-`arm_gesture` 提供七个内置动作，直接使用 Kuavo 的双臂关节接口，无需 PICO、遥操卡、示教卡或录制文件。启用 `arm` 时本卡默认开启，可用 `plugins.arm_gesture.enabled: false` 关闭。构造、`start`、`info` 和 `preview` 均不发送运动指令。
+`arm_gesture` 直接使用 Kuavo 的双臂关节接口，无需 PICO、遥操卡、示教卡或录制文件。启用 `arm` 时本卡默认开启，可用 `plugins.arm_gesture.enabled: false` 关闭。构造、`start` 和 `info` 均不发送运动指令。
 
-| 动作 | 手臂选择 | 动作效果 |
+卡面只显示以下七个动作。`side` 默认 Right，可选 Left 或 Both。敬礼使用单独的 `salute_side`，可选 Right 或 Left。接口参数仍使用小写的 `right`、`left`、`both`。复位始终作用于双臂。
+
+| 卡面选项 | 接口动作 | 效果 |
 | --- | --- | --- |
-| `salute` 敬礼 | `salute_side` 选左臂或右臂 | 大臂接近水平，屈肘把手收向头侧，然后回到起始姿态 |
-| `welcome` 挥手迎宾 | `side` | 肩和腕保持固定，由肘部带动小臂左右摆动 `cycles` 次，然后回到起始姿态 |
-| `raise` 举手 | `side` | 举手后回到起始姿态 |
-| `shake_hands` 握手 | `side` | 向前伸臂，在空中模拟握手 `cycles` 次后回到起始姿态 |
-| `high_five` 击掌 | `side` | 在空中做击掌姿势后回到起始姿态 |
-| `arms_out` 侧平举保持 | `side` | 保持侧平举，放下双臂需另行确认并执行 `reset` |
-| `reset` 双臂复位 | 固定双臂 | 双臂 14 个关节均以零角为目标，与 `arm.zero` 一致 |
+| Salute | `salute` | 单臂敬礼，大臂接近水平，屈肘把手收向头侧 |
+| Welcome | `welcome` | 挥手迎宾，摆动时肩和腕保持固定，由肘部带动小臂左右摆动 |
+| Raise arm | `raise` | 举手 |
+| Shake hands | `shake_hands` | 向前伸臂，在空中模拟握手 |
+| High five | `high_five` | 在空中做击掌姿势 |
+| Arms out (hold) | `arms_out` | 侧平举后保持，放下双臂需另行确认并执行 Reset |
+| Reset | `reset` | 双臂复位，14 个关节均以零角为目标，与 `arm.zero` 一致 |
 
-起始姿态取本次动作开始时的实测关节角。`side` 可选 `left`、`right` 或 `both`，`salute_side` 只接受 `left` 或 `right`。`speed` 为关节插值速度，范围 0.2–0.8 rad/s，默认 0.3。`cycles` 仅用于挥手和握手，取 1–5 的整数，默认 2。
+前五个动作结束后回到本次起始实测姿态。`speed` 限制关节插值速度峰值，范围 0.2–0.8 rad/s，默认 0.3。`cycles` 仅用于挥手和握手，取 1–5 的整数，默认 2。
 
-1. 先用 `info` 查看状态。选择 `preview`，在 `gesture` 中指定动作并填写对应参数，例如 `{"action":"preview","gesture":"welcome","side":"right","cycles":2,"speed":0.3}`。核对目标关节角、正运动学结果与模型哈希。预览不生成令牌，也不授权运动。
-2. 确认机器人稳定、控制权可用、双臂往返路径和周围空间畅通后，直接选择表中动作。每次执行都须显式勾选 `confirm`，接口只接受布尔值 `true`，复位也需要确认。**本卡只控制手臂关节，无手指动作和接触力控制。握手、击掌仅作隔空演示，请勿与人或物接触。**
-3. 用受理返回的 `action_id` 核对 ACP 终态和实测动作。驱动按运行时 URDF 校验关节限位，通过 `/kuavo_arm_traj` 下发并检查关节反馈。单臂动作也独占双臂通道，不能同时执行 `arm` 动作、遥操或示教回放。
-4. `cancel` 用于取消本卡动作，`stop_move` 请求全身软件暂停。停止发送命令不代表机器人已物理静止。
+1. 先用 `info` 核对控制状态与关节反馈，选择动作和手臂。确认机器人稳定，双臂往返路径和周围空间畅通。敬礼时还要检查手臂前伸和靠近头部的空间。**本卡只控制手臂关节，无手指动作和接触力控制。握手、击掌仅作隔空演示，请勿与人或物接触。**
+2. 每次执行都须显式确认 `confirm`，接口只接受布尔值 `true`，复位也需要确认。执行时驱动可能自动恢复控制并切换到 BaseArm。单臂动作也独占双臂通道，不能同时执行 `arm` 动作、遥操或示教回放。
+3. 用受理返回的 `action_id` 核对 ACP 终态和现场实测动作。正常停止本卡调用 `stop`，取消后续轨迹并在控制及反馈有效时发送实测姿态保持指令。`on_interrupt_motion` 和 `on_interrupt_all` 均调用 `stop` 并传 `whole_body: true`，请求全身软件暂停。停止发送命令不能证明机器人已物理静止。
 
-预设角度由本驱动 `resource/kuavo5w_model.urdf` 的轴向和正运动学推导，数值见 `arm_gesture.py`。执行前要求实时手臂链几何与参考模型一致，并取实时控制器、实时 URDF 和参考 URDF 的限位交集；不匹配时拒绝执行。单臂动作保留另一臂的起始实测角，首帧前起点变化超过 0.035 rad 会拒绝继续。插值使用 20 Hz 余弦曲线，`speed` 限制目标角速度峰值。
+预设角度由本驱动 `resource/kuavo5w_model.urdf` 的轴向和正运动学推导，数值见 `arm_gesture.py`。执行前要求实时手臂链几何与参考模型一致，并取实时控制器、实时 URDF 和参考 URDF 的限位交集。单臂动作保留另一臂的起始实测角，首帧前起点变化超过 0.035 rad 会拒绝继续。驱动按 30 Hz 做余弦插值，再通过 `/kuavo_arm_traj` 下发并检查关节反馈。默认速度下每帧最大关节步长由 0.015 rad 降至 0.010 rad。若调度延迟，驱动不追帧。
 
-每个姿态要求新鲜实测误差不超过 0.035 rad 并持续至少 0.2 秒，沿用现有 `arm.set/zero` 的软件到位策略。跟踪中断阈值为 1 rad，沿用录制回放器的软件策略，尚未由手势真机数据标定。单姿态等待预算为 5 秒加停留时间，整次动作上限 105 秒，均为软件超时预算。七个动作尚未完成真机验证。关节限位和预览不能证明整条路径无碰撞，现场验证项目见[手势真机验收记录](GESTURE_ACCEPTANCE.md)。
+每个目标都须收到下发后的新关节样本，最大关节误差须在 0.035 rad 以内。过渡点以及挥手、握手的摆动极值有一次到位反馈即可继续。展示姿态和最终目标须稳定至少 0.2 秒。单姿态等待预算为 5 秒加停留时间，整次动作上限 105 秒。跟踪中断阈值为 1 rad，沿用录制回放器的软件策略。这些参数尚未经过手势真机标定。驱动没有做全路径碰撞检测，七个动作的现场验收记录见[手势真机验收表](GESTURE_ACCEPTANCE.md)。
 
-Dockerfile 复制新增的 `arm_gesture.py`，替换原先基于资产目录的 `kuavo_teleop/gestures.py`。没有新增 apt/pip 依赖或基础镜像，源码体积变化和实际压缩镜像增量以构建结果为准。
+Dockerfile 复制新增的 `arm_gesture.py`。没有新增 apt/pip 依赖或基础镜像，源码体积变化和实际压缩镜像增量以构建结果为准。
 
 ## 头部动作 head_gesture
 
@@ -65,14 +66,16 @@ Dockerfile 复制新增的 `arm_gesture.py`，替换原先基于资产目录的 
 
 | 动作 | 参数与效果 |
 | --- | --- |
-| 点头 `nod` | `nod_amplitude_deg` 向下 5–25°，默认 20°，每次点头后回正 |
-| 摇头 `shake` | `shake_amplitude_deg` 单侧 5–20°，默认 20°，左右交替后回正 |
-| 左右扫视 `scan` | `scan_amplitude_deg` 单侧 5–20°，默认 20°。每侧到位后停留 `scan_hold_s` 秒，范围 0.2–1，默认 0.8 |
-| 低速归中 `reset` | 固定低速回到偏航、俯仰均为 0° 的位置 |
+| 点头 `nod` | `nod_amplitude_deg` 向下 5–25°，默认 22°，每次点头后回正 |
+| 摇头 `shake` | `shake_amplitude_deg` 单侧 5–25°，默认 25°，左右交替后回正 |
+| 左右扫视 `scan` | `scan_amplitude_deg` 单侧 5–25°，默认 25°。每侧到位后停留 `scan_hold_s` 秒，范围 0.2–1，默认 0.8 |
+| 归中 `reset` | 回到偏航、俯仰均为 0° 的位置 |
 
-默认幅度仅用于未传对应参数的请求。已有画布若保存了旧的 12° 或 15°，升级后仍按保存值执行，需在卡面改为 20° 或重置参数。
+默认幅度只在请求未指定该参数时生效。旧画布已经保存的幅度会保留，清空幅度输入框可使用新默认值。
 
-`speed` 选 `low`、`medium`、`high`（默认），分别限制目标角速度峰值为 6、12、20°/s。按 20 Hz 余弦插值，偏航限制 ±30°、俯仰 ±25°。卡面俯仰正值向上，控制器正值向下。首验可用 `{"action":"nod","cycles":1,"nod_amplitude_deg":5,"speed":"low"}`。
+四个头部动作均固定使用中速，目标角速度峰值为 12°/s，卡面没有速度选择。旧画布若仍提交 `speed` 的历史值，驱动也按中速执行。旧低速动作和归中原为 6°/s，升级后请重新核对动作时序。按 20 Hz 余弦插值，偏航限制 ±30°、俯仰 ±25°。卡面俯仰正值向上，控制器正值向下。
+
+插值时，同一条头部反馈最多推进一帧。若反馈样本未更新，或下一帧候选目标与实测姿态的最大轴差超过 6.5°，驱动等待新反馈满足条件后再下发该帧，最多等待 2.5 秒。已下发目标与实测姿态的最大轴差超过 8°、反馈过期或等待超时时，本次动作报错并请求全身软件暂停。
 
 运动返回 `action_id` 后，通过 ACP 回报终态。命令始终围绕绝对零位，不放大角度补偿误差。开始归中后保留一次实测姿态作为本次动作的固定基准，未触发开始归中时使用动作起始实测姿态。每个峰值和最终回程都须有新鲜反馈，同时满足绝对误差不超过 5°、相对固定基准的动作误差不超过幅度的 40% 且最多 5°。基准在整次动作中保持不变，避免逐段重新取基准掩盖漂移。40% 是软件验收策略，选择小于一半的比例使静止读数无法同时满足峰值与回程，未经硬件标定。
 
@@ -84,10 +87,10 @@ Dockerfile 复制新增的 `arm_gesture.py`，替换原先基于资产目录的 
 | --- | --- |
 | 5° 近似上限 | 来自既有头部卡的软件策略，不是测得的固定偏移。[历史现场记录](ROBOT_INSPECTION.md#用户多目标头部反馈复核2026-11-19) 有约 3.4–3.9°、随接近方向反号的残差；[SDK 记录](SDK_ANALYSIS.md) 另有请求 5°、实际只移动 1.464° 的样本 |
 | 40% 相对误差 | 软件设计选择，用于核验实际峰值与回程，未由真机统计拟合 |
-| 8° 跟踪中断阈值、2.5 秒转折点等待预算 | 软件保护参数，未完成 Kuavo 跟踪时延、速度或负载标定，不是硬件安全界限 |
-| 6 / 12 / 20°/s | 参考卡的插值命令峰值档位，实际物理速度待本机验证 |
+| 6.5° 候选目标领先上限、8° 跟踪中断阈值、2.5 秒等待预算 | 软件保护参数，尚未完成 Kuavo 跟踪时延、速度或负载标定 |
+| 12°/s | 沿用原中速档命令峰值，实际物理速度待本机验证 |
 
-用户后续日志两次报告归中目标最大轴误差 1.95°，没有逐轴轨迹，不能据此推断固定偏移或跟踪时延。卡面 5°–20° 等范围只约束请求，现有记录不足以保证最小幅度一定可达。小动作实际响应不足、未按要求回程或反馈过期时会报错并请求暂停；不会为了完成动作放宽门槛。`info.gesture_validation.hardware_validated` 当前为 `false`。固定偏差和冻结反馈等模拟回归验证软件判定逻辑，真机运动验收仍待完成。
+用户后续日志两次报告归中目标最大轴误差 1.95°，没有逐轴轨迹，不能据此推断固定偏移或跟踪时延。卡面 5°–25° 的范围只约束请求，现有记录不足以保证最小幅度一定可达。小动作实际响应不足、未按要求回程或反馈过期时会报错并请求暂停；不会为了完成动作放宽门槛。`info.gesture_validation.hardware_validated` 当前为 `false`。固定偏差和冻结反馈等模拟回归验证软件判定逻辑，真机运动验收仍待完成。
 
 合并前仍需补齐本提交上 `nod`、`shake`、`scan` 和动作中 `cancel` 的低速及高速真机记录。[验收记录表](GESTURE_ACCEPTANCE.md) 当前各项均为未执行，不能用旧版 `head.move_pos` 或离线测试代替新运动路径的验证。
 
@@ -451,7 +454,7 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | `base_servo` | `pause`、`resume`、`config`（`speed_preset` / `dry_run`）；生命周期 `start/stop/info` | ActuCore navi 的 `control/velocity` → `/cmd_vel` |
 | `head_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore navi 的 `control/head_velocity` → `/cmd_head_vel`（默认开启供 `navi` 头部跟随，未连线 `start` 前不订阅也不发控） |
 | `arm` | `set`、`zero`、`stop_move` | `/kuavo_arm_traj` |
-| `arm_gesture` | `salute`、`welcome`、`raise`、`shake_hands`、`high_five`、`arms_out`、`reset`、`preview`、`cancel`、`stop_move`、`start/stop/info` | 复用 `/kuavo_arm_traj` 和双臂实测关节反馈 |
+| `arm_gesture` | `salute`、`welcome`、`raise`、`shake_hands`、`high_five`、`arms_out`、`reset`、`start/stop/info` | 复用 `/kuavo_arm_traj` 和双臂实测关节反馈 |
 | `leg` | `set`、`zero`、`move_joints`、`stop_move` | `/lb_leg_traj` |
 | `head` | `move_pos`、`zero`、`stop_move` | `/robot_head_motion_data`；停止残余速度用`/cmd_head_vel` |
 | `head_gesture` | `nod`、`shake`、`scan`、`reset`、`cancel`、`stop_move`、`start/stop/info` | 复用 `head` 的绝对角度话题及实测关节反馈 |

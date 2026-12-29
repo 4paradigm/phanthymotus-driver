@@ -22,12 +22,13 @@ class GestureRegistrationTests(unittest.TestCase):
                     else:
                         self.assertEqual(bundle.dispatch(card, {'action': 'start'})['state'], 'ready')
                 if 'arm_gesture' in names:
-                    # No model discovery or fresh joint sample yet. Preview cannot
-                    # invent a starting pose or enable the controller to get one.
+                    # Even a confirmed preset needs a real model and fresh joints
+                    # before it can enable the controller.
                     info = bundle.dispatch('arm_gesture', {'action': 'info'})
-                    self.assertIn('state', info)
-                    preview = bundle.dispatch('arm_gesture', {'action': 'preview', 'gesture': 'salute'})
-                    self.assertEqual(preview['state'], 'error', preview)
+                    self.assertIn('feedback_error', info)
+                    result = bundle.dispatch('arm_gesture', {'action': 'salute', 'confirm': True})
+                    self.assertEqual(result['state'], 'error', result)
+                    self.assertEqual(bundle.dispatch('arm_gesture', {'action': 'stop'})['state'], 'idle')
                     self.assertFalse(bundle.tracker._active)
                 self.assertEqual(ros.published, [])
                 self.assertEqual(ros.sent_services, [])

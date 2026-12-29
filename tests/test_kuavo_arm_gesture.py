@@ -51,6 +51,10 @@ class ArmGestureTests(unittest.TestCase):
     def call(self, action, **kwargs):
         return self.bundle.dispatch('arm_gesture', {'action': action, **kwargs})
 
+    def plan(self, action, **kwargs):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'arm_gesture')
+        return plugin._plan(action, kwargs)
+
     def start(self, action, *, acknowledge=True, **kwargs):
         reply = self.call(action, confirm=True, **kwargs)
         self.assertEqual(reply['state'], 'executing', reply)
@@ -78,10 +82,10 @@ class ArmGestureTests(unittest.TestCase):
         for value, target in zip(actual, expected):
             self.assertAlmostEqual(value, target)
 
-    def follow(self, action, start, *, timeout=12, **params):
+    def follow(self, action, start, *, speed=.8, timeout=12, **params):
         """Echo degree commands as fresh v63 joint samples through the ROS subscriber."""
         self.measured(start)
-        aid = self.start(action, speed=.8, **params)
+        aid = self.start(action, speed=speed, **params)
         refresh = time.monotonic() + 1.
 
         def echo():
@@ -111,7 +115,7 @@ class ArmGestureTests(unittest.TestCase):
         previous = start
         for target in targets:
             step = max(abs(a-b) for a, b in zip(previous, target))
-            self.assertLessEqual(step, .8 * fixtures.driver.ArmGesturePlugin.PERIOD + 1e-9)
+            self.assertLessEqual(step, speed * fixtures.driver.ArmGesturePlugin.PERIOD + 1e-9)
             previous = target
         return targets
 
@@ -121,14 +125,15 @@ class ArmGestureTests(unittest.TestCase):
         self.assertNotIn('kuavo5w_teaching', tools)
         schema = tools['arm_gesture']['inputSchema']
         fields = schema['properties']
-        self.assertEqual(fields['gesture']['enum'], MOTIONS)
+        self.assertEqual(fields['action']['enum'], ['start', 'info', *MOTIONS, 'stop'])
+        self.assertNotIn('gesture', fields)
         self.assertEqual([item['const'] for item in fields['action']['oneOf']], fields['action']['enum'])
         self.assertEqual(schema['x-completion']['actions'], MOTIONS)
         self.assertEqual(schema['x-resource'], ['arm_l', 'arm_r'])
         self.assertIs(schema['x-is-dangerous'], True)
         self.assertIs(fields['confirm']['default'], False)
-        self.assertEqual(fields['side']['enum'], ['left', 'right', 'both'])
-        self.assertEqual(fields['salute_side']['enum'], ['left', 'right'])
+        self.assertEqual(fields['side']['enum'], ['right', 'left', 'both'])
+        self.assertEqual(fields['salute_side']['enum'], ['right', 'left'])
         for action in MOTIONS:
             controls = schema['x-action-params'][action]
             expected = {'speed', 'confirm'}
@@ -139,28 +144,35 @@ class ArmGestureTests(unittest.TestCase):
             self.assertEqual(set(controls['params']), expected, action)
             self.assertEqual(controls['required'], ['confirm'])
 
-    def test_all_previews_use_live_model_without_enabling_or_moving(self):
+    def test_plans_use_live_model_without_enabling_or_moving(self):
         self.ros.emit('/enable_control_state', False)
         self.assertEqual(self.call('start')['state'], 'ready')
         self.assertEqual(self.call('info')['gestures'], MOTIONS)
         for action in MOTIONS:
             with self.subTest(action=action):
                 self.measured(START)
-                preview = self.call('preview', gesture=action)
-                self.assertEqual(preview['state'], 'previewed', preview)
-                self.assertIs(preview['executed'], False)
-                self.assertEqual(preview['runtime_urdf_sha256'], self.bundle.sensors.teleop_snapshot()['model_sha256'])
-                for point in preview['waypoints']:
+                plan = self.plan(action)
+                self.assertEqual(plan['runtime_urdf_sha256'], self.bundle.sensors.teleop_snapshot()['model_sha256'])
+                for point in plan['waypoints']:
                     self.assertEqual(set(point['eef_base']), {'left', 'right'})
                     if action != 'reset':
                         self.assertEqual(point['positions_rad'][:7], START[:7])
-                final = preview['waypoints'][-1]['positions_rad']
+                final = plan['waypoints'][-1]['positions_rad']
                 if action == 'reset':
                     self.assertEqual(final, [0.] * 14)
                 elif action == 'arms_out':
                     self.assertNotEqual(final, START)
                 else:
                     self.assertEqual(final, START)
+        self.assertFalse(self.ros.sent_services)
+        self.assertFalse(self.ros.published)
+        self.assertFalse(self.bundle.tracker._active)
+
+    def test_removed_actions_do_not_prepare_or_move(self):
+        self.ros.emit('/enable_control_state', False)
+        for action in ('preview', 'cancel', 'stop_move'):
+            with self.subTest(action=action):
+                self.assertEqual(self.call(action)['state'], 'error')
         self.assertFalse(self.ros.sent_services)
         self.assertFalse(self.ros.published)
         self.assertFalse(self.bundle.tracker._active)
@@ -184,22 +196,20 @@ class ArmGestureTests(unittest.TestCase):
             with self.subTest(action=action, args=args):
                 self.assertEqual(self.call(action, confirm=True, **args)['state'], 'error')
         self.bundle.sensors._joint_limit_config['arm']['lower_deg'][7] = -90.
-        for action, args in [('preview', {'gesture': 'raise'}), ('raise', {'confirm': True})]:
-            self.assertIn('outside_runtime_limits', self.call(action, **args)['error'])
+        with self.assertRaisesRegex(ValueError, 'outside_runtime_limits'):
+            self.plan('raise')
+        self.assertIn('outside_runtime_limits', self.call('raise', confirm=True)['error'])
         self.assertFalse(self.ros.sent_services)
         self.assertFalse(self.ros.published)
 
-    def test_inapplicable_controls_are_rejected_on_motion_but_not_preview(self):
+    def test_inapplicable_controls_are_rejected_before_preparation(self):
         self.ros.emit('/enable_control_state', False)
         for action, args in [('raise', {'salute_side': 'left'}), ('reset', {'side': 'left'}),
-                             ('salute', {'side': 'left', 'salute_side': 'right'})]:
+                             ('salute', {'side': 'left', 'salute_side': 'right'}),
+                             ('raise', {'gesture': 'raise'}), ('raise', {'whole_body': True})]:
             with self.subTest(action=action):
                 result = self.call(action, confirm=True, **args)
                 self.assertIn('parameter_not_applicable_to_arm_gesture', result['error'])
-                preview = self.call('preview', gesture=action, side='right', salute_side='right',
-                                    cycles=2, speed=.3)
-                self.assertEqual(preview['state'], 'previewed', preview)
-                self.assertFalse(preview['executed'])
         self.assertFalse(self.ros.sent_services)
         self.assertFalse(self.ros.published)
 
@@ -233,14 +243,18 @@ class ArmGestureTests(unittest.TestCase):
     def test_arms_out_holds_selected_arm_instead_of_returning(self):
         start = [0., .14, 0., -.78, 0., 0., 0.] + START[7:]
         self.measured(start)
-        target = self.call('preview', gesture='arms_out', side='left')['waypoints'][-1]['positions_rad']
+        target = self.plan('arms_out', side='left')['waypoints'][-1]['positions_rad']
         targets = self.follow('arms_out', start, side='left')
         self.assert_pose(targets[-1], target)
         self.assertGreater(targets[-1][1], 1.5)
 
     def test_reset_reaches_zero_on_both_arms(self):
-        targets = self.follow('reset', START)
-        self.assertGreater(len(targets), 1)
+        # At the card default, 30 Hz must deliver the same path with a
+        # maximum step of 0.010 rad instead of the old 0.015 rad.
+        targets = self.follow('reset', START, speed=.3)
+        self.assertEqual(len(targets), math.ceil(max(map(abs, START)) * math.pi / 2 / .3 * 30))
+        for a, b in zip([START, *targets], targets):
+            self.assertLessEqual(max(abs(x-y) for x, y in zip(a, b)), .010 + 1e-9)
         self.assert_pose(targets[-1], [0.] * 14)
 
     def test_unconfirmed_reset_cannot_cancel_or_replace_an_active_action(self):
@@ -252,10 +266,10 @@ class ArmGestureTests(unittest.TestCase):
             self.assertEqual(self.call('reset', confirm=True)['state'], 'error')
             self.assertTrue(self.bundle.tracker.current('arms', aid))
             self.assertEqual(self.ros.published, before)
-        self.call('cancel')
+        self.call('stop')
         self.assert_terminal(aid, 'cancelled')
 
-    def test_cancel_holds_measured_pose_without_cancelling_other_owners(self):
+    def test_stop_holds_measured_pose_without_cancelling_other_owners(self):
         tracker = self.bundle.tracker
         head, _ = tracker.begin('head', 'head', notify=False)
         self.addCleanup(tracker.cancel, 'head', 'cleanup')
@@ -264,7 +278,7 @@ class ArmGestureTests(unittest.TestCase):
         with tracker.lock:
             hold = START[:7] + [-.11, -.05, 0., -.12, 0., 0., 0.]
             self.measured(hold)
-            result = self.call('cancel')
+            result = self.call('stop')
             self.assertIs(result['hold_sent'], True)
             self.assertIs(result['physical_stop_confirmed'], False)
             count = len(self.ros.published)
@@ -276,15 +290,126 @@ class ArmGestureTests(unittest.TestCase):
         self.assertFalse(self.ros.sent_services)
         self.assertEqual({topic for topic, _, _ in self.ros.published}, {ARM_TOPIC})
 
-    def test_cancel_callback_waits_for_the_matching_mcp_response(self):
+    def assert_interrupt_pauses_whole_body(self, hook):
+        tracker = self.bundle.tracker
+        head, _ = tracker.begin('head', 'head', notify=False)
+        self.addCleanup(tracker.cancel, 'head', 'cleanup')
+        aid = self.start('high_five')
+        schema = next(tool for tool in self.bundle.get_all_tools()
+                      if tool['name'] == 'arm_gesture')['inputSchema']
+        binding = schema['x-hooks'][hook]
+        result = self.call(binding['action'], **binding['params'])
+        self.assertEqual(result['state'], 'paused', result)
+        self.assertEqual(result['scope'], 'whole_body')
+        self.assert_terminal(aid, 'cancelled')
+        self.assertFalse(tracker.current('head', head))
+        self.assertTrue(self.bundle.state.motion_blocked)
+        self.assertIn(('/enable_control', 'std_srvs/SetBool', {'data': False}), self.ros.sent_services)
+
+    def test_motion_interrupt_pauses_other_motion_owners(self):
+        self.assert_interrupt_pauses_whole_body('on_interrupt_motion')
+
+    def test_all_interrupt_pauses_other_motion_owners(self):
+        self.assert_interrupt_pauses_whole_body('on_interrupt_all')
+
+    def test_stop_whole_body_requires_a_boolean(self):
+        tracker = self.bundle.tracker
+        head, _ = tracker.begin('head', 'head', notify=False)
+        self.addCleanup(tracker.cancel, 'head', 'cleanup')
+        for value in ('true', 1, None):
+            with self.subTest(value=value):
+                self.assertEqual(self.call('stop', whole_body=value)['state'], 'error')
+                self.assertTrue(tracker.current('head', head))
+        self.assertFalse(self.ros.sent_services)
+        self.assertFalse(self.ros.published)
+
+    def settle_worker(self, hold):
+        """Feed the real endpoint gate independently of interpolation timing."""
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'arm_gesture')
+        tracker = self.bundle.tracker
+        aid, cancelled = tracker.begin('arms', 'arm_gesture', notify=False)
+        self.addCleanup(tracker.cancel, 'arms', 'cleanup')
+        target = START[:-1] + [.1]
+        sent = time.monotonic()
+        source = {'q': [0.] * 4 + target + [0., 0.], 'captured_at': sent-.01,
+                  'capture_ns': time.time_ns(), 'phase': 'stale'}
+        observed = {name: threading.Event() for name in ('stale', 'target', 'off_target')}
+        done = threading.Event()
+        results, errors = [], []
+
+        def checked(*_args):
+            observed[source['phase']].set()
+            return {key: list(value) if key == 'q' else value
+                    for key, value in source.items() if key != 'phase'}
+
+        def update(positions, phase='target'):
+            with tracker.lock:
+                source.update(q=[0.] * 4 + list(positions) + [0., 0.],
+                              captured_at=time.monotonic(), capture_ns=time.time_ns(), phase=phase)
+
+        def run():
+            try:
+                results.append(plugin._settle(aid, cancelled, self.ros.connection[1], 'fixture-model',
+                                              target, sent, hold, sent))
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                done.set()
+
+        patcher = patch.object(plugin, '_checked', side_effect=checked)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        worker = threading.Thread(target=run)
+        worker.start()
+
+        def close():
+            cancelled.set()
+            worker.join(1)
+            self.assertFalse(worker.is_alive())
+
+        self.addCleanup(close)
+        return target, update, observed, done, results, errors
+
+    def test_zero_hold_still_requires_a_fresh_feedback_sample_at_the_endpoint(self):
+        target, update, observed, done, results, errors = self.settle_worker(0.)
+        self.assertTrue(observed['stale'].wait(1))
+        self.assertFalse(done.wait(.05), 'a pre-command sample cannot confirm arrival')
+        update(START, 'off_target')
+        self.assertTrue(observed['off_target'].wait(1))
+        self.assertFalse(done.wait(.05), 'fresh feedback outside the target tolerance cannot pass')
+        update(target)
+        self.assertTrue(done.wait(1), 'zero hold should pass on the first fresh converged sample')
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [0.])
+
+    def test_final_endpoint_requires_continuous_stability_and_resets_after_a_deviation(self):
+        target, update, observed, done, results, errors = self.settle_worker(.2)
+        self.assertTrue(observed['stale'].wait(1))
+        update(target)
+        self.assertTrue(observed['target'].wait(1))
+        self.assertFalse(done.wait(.05), 'one fresh endpoint sample is insufficient for completion')
+        update(START, 'off_target')
+        self.assertTrue(observed['off_target'].wait(1))
+        self.assertFalse(done.wait(.04))
+        resumed = time.monotonic()
+        deadline = resumed+1.
+        while not done.is_set() and time.monotonic() < deadline:
+            update(target)
+            done.wait(.02)
+        self.assertTrue(done.is_set())
+        self.assertGreaterEqual(time.monotonic()-resumed, .18)
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [0.])
+
+    def test_stop_callback_waits_for_the_matching_mcp_response(self):
         aid = self.start('welcome', acknowledge=False)
-        self.assertEqual(self.call('cancel')['state'], 'idle')
+        self.assertEqual(self.call('stop')['state'], 'idle')
         self.bundle.action_response_sent('other_action')
         self.assertFalse(fixtures.wait_until(lambda: self.callbacks, timeout=.1))
         self.bundle.action_response_sent(aid)
         self.assert_terminal(aid, 'cancelled')
 
-    def test_failed_cancel_hold_latches_before_pause_and_feedback_recovery(self):
+    def test_failed_stop_hold_latches_before_pause_and_feedback_recovery(self):
         plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'arm_gesture')
         run, pause = plugin._run, self.bundle.pause
         sample = self.bundle.sensors.teleop_snapshot
@@ -309,7 +434,7 @@ class ArmGestureTests(unittest.TestCase):
             release.wait(2)
             return pause(*args, **kwargs)
 
-        cancelling = threading.Thread(target=lambda: replies.append(self.call('cancel')))
+        cancelling = threading.Thread(target=lambda: replies.append(self.call('stop')))
         with patch.object(plugin, '_run', observe_run), \
                 patch.object(self.bundle.sensors, 'teleop_snapshot', fail_hold_once), \
                 patch.object(self.bundle, 'pause', block_pause):
@@ -355,14 +480,13 @@ class ArmGestureTests(unittest.TestCase):
         self.assertIn('starting posture changed', result['reason'])
         self.assertFalse(self.positions())
 
-    def test_idle_cancel_cannot_take_over_an_unrelated_arm_command(self):
+    def test_idle_stop_cannot_take_over_an_unrelated_arm_command(self):
         tracker = self.bundle.tracker
         aid, _ = tracker.begin('arms', 'arm', notify=False)
         self.addCleanup(tracker.cancel, 'arms', 'cleanup')
         self.assertEqual(self.call('raise', confirm=True)['state'], 'error')
-        for action in ('stop', 'cancel'):
-            self.assertEqual(self.call(action)['state'], 'idle')
-            self.assertTrue(tracker.current('arms', aid))
+        self.assertEqual(self.call('stop')['state'], 'idle')
+        self.assertTrue(tracker.current('arms', aid))
         self.assertFalse(self.ros.published)
         self.assertFalse(self.ros.sent_services)
 

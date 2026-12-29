@@ -157,7 +157,7 @@ def plan(action, args, *, snapshot, bounds):
     limits = _effective_bounds(bounds, model, reference)
     waypoints = []
 
-    def waypoint(label, left=None, *, hold=.3, measured=False):
+    def waypoint(label, left=None, *, hold=0., measured=False):
         target = list(start)
         if not measured:
             for side in sides:
@@ -178,10 +178,12 @@ def plan(action, args, *, snapshot, bounds):
         if not low <= value <= high:
             raise ValueError('measured_arm_outside_runtime_limits:' + name)
     if action == 'reset':
-        waypoint('reset', _left_pose('reset'), hold=.5)
+        waypoint('reset', _left_pose('reset'), hold=.2)
     else:
         waypoint('prepare', _left_pose('prepare'))
-        waypoint(action, _left_pose(action), hold=.5)
+        # Cyclic motions verify their endpoints without an artificial dwell.
+        # Display poses and final targets keep a short stable-arrival hold.
+        waypoint(action, _left_pose(action), hold=0. if action in ('welcome', 'shake_hands') else .2)
         if action == 'welcome':
             for cycle in range(cycles):
                 for index, elbow in enumerate((-78., -108.)):
@@ -194,7 +196,7 @@ def plan(action, args, *, snapshot, bounds):
             waypoint('handshake_center', _left_pose(action))
         if action != 'arms_out':
             waypoint('recover', _left_pose('prepare'))
-            waypoint('return', measured=True)
+            waypoint('return', hold=.2, measured=True)
     return {'action': action, 'speed': speed, 'cycles': cycles, 'selected_sides': sides,
             'joint_names': list(JOINT_NAMES), 'waypoints': waypoints,
             'runtime_urdf_sha256': model.sha256, 'eef_frame': 'base_link',
