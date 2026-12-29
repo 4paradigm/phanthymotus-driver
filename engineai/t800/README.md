@@ -143,6 +143,8 @@ T800DeviceBundle 启动时用 `dependencies_ready(active_plugins)` 检查两者�
 启动要求 `lower_body_balance`、腿部各关节速度绝对值 ≤0.2 rad/s、腰部静止，
 执行中检查姿态（倾角 ≤8°）、电源、电机和反馈时效。先结束遥操、步行、回放和其他规划，
 腰卡通过初检并取得规划器后才暂停头部跟随，发布前复查控制权、停止请求及反馈。
+若复查被拒、并发中止或发布失败，已暂停的跟随保持暂停。用 `head_servo.info`
+查看状态，确认现场允许后显式 `resume`，实机输出仍需 `confirm=true`。
 现场还须排除独立于本 Driver 的控制源。
 目标误差超过 1° 时，实测距离每缩短初始行程的 1%（最多 0.1°）重置进展计时。
 连续 1.5 秒无此进展则请求取消并报错。停止、中断或执行故障后需重新 `start`。
@@ -167,7 +169,16 @@ HTTP 和 SSE 写入成功调用 `response_sent(action_id)`，失败调用 `respo
 动作结果和回调发送情况见 `last_result`。回执中的 `error` 保留最初故障，
 `cancel_error` 记录上报时最近一次取消发送的错误。停止期间可查 `status`，
 重试 `stop` 成功发出取消后，实时 `cancel_error` 清空，仍需等待停稳。
-实时监看使用 `joints`、`joint_plan_state`。
+
+`status` 和 `info` 的 `planner_owner` 显示共享规划器当前持有者，空闲时为 null。
+`stopping` 期间，`stop_timed_out` 表示是否已上报停止超时，`waiting_for` 显示最近
+一次检查中尚未满足的条件。先看 `planner`（规划终态），再看 `joint_feedback`（有效腰角）、
+`stillness`（连续停稳）和 `mcp_reply`（受理回复）。`feedback_error` 表示读取异常，
+会重新累计停稳时间。可结合 `joints`、`joint_plan_state` 核查。
+
+取消和异常终态各动作只写一条 `[waist]` 日志，含动作号、请求号、角度、停稳情况及原因。
+若 `settled=False`，仍由腰卡持有规划器。恢复有效反馈并确认规划终态和停稳后自动交还，
+不会重发动作或重复回调。此时 `last_result` 保留原上报结果，当前占用以 `planner_owner` 为准。
 本卡只发单次规划。以下是初始工程取值和软件预算，T800 的实机数据待补。
 
 | 参数 | 取值依据和现场核验项 |

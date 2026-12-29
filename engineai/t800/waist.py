@@ -1,5 +1,6 @@
 """One bounded J12 plan at a time, with measured completion and stop confirmation."""
 
+import logging
 import math
 import threading
 import time
@@ -54,6 +55,7 @@ class Move:
     error: str = ""
     cancel_error: str = ""
     reported: bool = False
+    waiting_for: str | None = "planner"
     stable_since: float | None = None
     stable_min: float = 0.0
     stable_max: float = 0.0
@@ -174,7 +176,9 @@ class WaistPlugin:
         return sample, received, frame
 
     def _guard(self, sample, frame, motion):
-        if self.closed or not self.enabled:
+        if self.closed:
+            return "waist plugin closed"
+        if not self.enabled:
             return "waist motion disabled"
         if motion.get("stale", True) or motion.get("current_motion_task") != "lower_body_balance":
             return "fresh lower_body_balance required"
@@ -244,7 +248,10 @@ class WaistPlugin:
                 result = {"state": "ready", "angle_deg": math.degrees(sample[0]) if sample else None,
                           "age_s": frame.get("age_sec"), "motion_enabled": self.enabled, "last_result": dict(self.last),
                           "motion": motion.get("current_motion_task"), "armed": self.armed}
-                if action in ("info", "status") and not move:
+                if action == "start":
+                    return result
+                result["planner_owner"] = self.planner.head_status()["owner"]
+                if not move:
                     blockers = self.group.blocking_outputs()
                     result["blocking_outputs"] = blockers
                     if blockers:
@@ -253,11 +260,13 @@ class WaistPlugin:
                         result["blocked"] = self.planner.waist_blocker() or self._start_error(sample, frame, motion, action)
                     if sample is None or self.closed:
                         result["state"] = "unavailable"
-                if move:
+                else:
                     result.update(state="stopping" if move.cancelling is not None else "running",
                                   action_id=move.action_id, request_id=move.request_id,
                                   target_deg=move.target, blocked=move.error or "waist busy",
                                   cancel_error=move.cancel_error)
+                    if move.cancelling is not None:
+                        result.update(stop_timed_out=move.reported, waiting_for=move.waiting_for)
                 return result
         if action not in ("set_angle", "center"):
             return {"error": f"unknown waist action: {action}"}
@@ -357,6 +366,7 @@ class WaistPlugin:
         if move.cancelling is None:
             move.cancelling = time.monotonic()
             move.stable_since = None
+            move.waiting_for = "planner"
         if move.cancel_sent_at is not None and not move.reported:
             return
         try:
@@ -370,7 +380,8 @@ class WaistPlugin:
         elif move.cancel_sent_at is None:
             move.cancel_sent_at = time.monotonic()
 
-    def _observe(self, move):
+    def _observe(self, move) -> tuple[str | None, float | None]:
+        """Return the outstanding confirmation and measured angle. None clears the hold."""
         now = time.monotonic()
         timeout_at = move.cancelling + STOP_TIMEOUT_S if move.reported else None
         idle, plan_error = self.planner.waist_progress(
@@ -395,12 +406,19 @@ class WaistPlugin:
             if error:
                 self._cancel(move, error)
 
-        stopping = move.cancelling is not None
-        if not idle or not sample or abs(sample[1]) > STILL_RAD_S or (
-                not stopping and abs(angle - move.target) > TOLERANCE_DEG):
+        # Report the first missing piece of evidence from this observation.
+        if not idle or not sample:
             move.stable_since = None
-            return False, angle
-        return move.settled(angle, received, now) and (move.replied is not None or move.reported), angle
+            return ("planner" if not idle else "joint_feedback"), angle
+        if abs(sample[1]) > STILL_RAD_S or (
+                move.cancelling is None and abs(angle - move.target) > TOLERANCE_DEG):
+            move.stable_since = None
+            return "stillness", angle
+        if not move.settled(angle, received, now):
+            return "stillness", angle
+        if move.replied is None and not move.reported:
+            return "mcp_reply", angle
+        return None, angle
 
     def _monitor(self, move):
         while True:
@@ -409,11 +427,14 @@ class WaistPlugin:
                 if self.active is not move:
                     return
                 try:
-                    settled, angle = self._observe(move)
+                    move.waiting_for, angle = self._observe(move)
                 except Exception as exc:  # noqa: BLE001 - 反馈异常也必须尝试取消并回报 ACP。
+                    move.error = move.error or f"feedback failed: {exc}"
                     if move.cancelling is None:
-                        self._cancel(move, f"feedback failed: {exc}")
-                    settled, angle = False, None
+                        self._cancel(move)
+                    move.stable_since = None
+                    move.waiting_for, angle = "feedback_error", None
+                settled = move.waiting_for is None
                 now = time.monotonic()
                 expired = move.cancelling is not None and now - move.cancelling >= STOP_TIMEOUT_S
                 if (settled or expired) and not move.reported:
@@ -433,6 +454,15 @@ class WaistPlugin:
                     self.active = None
                     self.planner.release_head(self.PREFIX)
             if report:
+                if report["state"] != "completed":
+                    # Keep raw transport exception details out of container logs.
+                    logging.getLogger(__name__).warning(
+                        "[waist] action_id=%s request_id=%s state=%s settled=%s "
+                        "angle_deg=%s waiting_for=%s error=%r cancel_error=%r",
+                        move.action_id, move.request_id, report["state"], settled,
+                        angle, move.waiting_for, report["error"].partition(":")[0],
+                        report["cancel_error"].partition(":")[0],
+                    )
                 sent = _t800_acp_notify(move.action_id, report["state"], report, self.PREFIX)
                 with self.admission_lock:
                     if self.last.get("action_id") == move.action_id:

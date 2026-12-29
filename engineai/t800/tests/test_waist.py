@@ -183,6 +183,7 @@ class WaistTests(unittest.TestCase):
         self.sample(0)
         self.card.stop()
         check("unavailable")
+        self.assertIn("closed", self.call("status")["blocked"])
         self.assertFalse(self.plan._publisher.messages)
 
     def test_only_admission_is_marked_for_the_common_runtime(self):
@@ -383,14 +384,49 @@ class WaistTests(unittest.TestCase):
     def test_unconfirmed_stop_keeps_lease_and_late_idle_does_not_report_twice(self):
         rid = self.begin()["request_id"]
         self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.1))
-        self.card.group.interrupt()
-        self.assertTrue(self.done.wait(1))
+        with self.assertLogs("waist", level="WARNING") as logs:
+            self.card.group.interrupt()
+            self.assertTrue(self.done.wait(1))
+            for action in ("info", "status"):
+                status = self.call(action)
+                self.assertEqual(status["planner_owner"], "waist")
+                self.assertEqual(status["request_id"], rid)
+                self.assertTrue(status["stop_timed_out"])
+                self.assertEqual(status["waiting_for"], "planner")
+            self.assertIn("waist", self.card.group.blocking_outputs())
+            self.assertIn("error", self.call("center", confirm=True))
+            self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.2))
+            self.settle(2)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(f"request_id={rid}", logs.output[0])
+        self.assertIn("stop unconfirmed", logs.output[0])
+        self.assertIn("settled=False", logs.output[0])
+        self.assertIsNone(self.call("status")["planner_owner"])
         self.assertEqual(self.reports[0][1], "error")
-        self.assertIn("waist", self.card.group.blocking_outputs())
-        self.assertIn("error", self.call("center", confirm=True))
-        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.2))
-        self.settle(2)
         self.assertEqual(len(self.reports), 1)
+
+    def test_feedback_exception_breaks_stop_confirmation_window(self):
+        rid = self.begin()["request_id"]
+        failed = threading.Event()
+        read = self.state.joint_sample
+
+        def interrupted_read():
+            if failed.is_set() or self.card.active.stable_since is not None:
+                failed.set()
+                raise RuntimeError("lost feedback")
+            return read()
+
+        with patch.object(self.state, "joint_sample", interrupted_read):
+            self.call("stop")
+            self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
+            self.assertTrue(failed.wait(1))
+            with self.card.admission_lock:
+                self.assertIsNone(self.card.active.stable_since)
+                self.assertEqual(self.plan.head_status()["owner"], "waist")
+        self.settle(2)
+        self.assertEqual(len(self.plan._publisher.messages), 2)
+        self.assertEqual([r[1] for r in self.reports], ["error"])
+        self.assertIn("lost feedback", self.reports[0][2]["error"])
 
     def test_cancel_before_executing_requires_new_idle_and_measured_stop(self):
         rid = self.begin()["request_id"]
@@ -652,6 +688,18 @@ class WaistTests(unittest.TestCase):
         self.assertEqual(self.reports[0][2]["error"], "MCP reply failed")
         self.assertFalse(self.reports[0][2].get("cancel_error"))
 
+    def test_cancel_exception_is_logged_once_without_transport_details(self):
+        rid = self.begin()["request_id"]
+        with self.assertLogs("waist", level="WARNING") as logs:
+            with patch.object(self.plan, "cancel_waist", side_effect=RuntimeError("private detail")):
+                self.call("stop")
+            self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
+            self.settle(1)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("cancel failed", logs.output[0])
+        self.assertNotIn("private detail", logs.output[0])
+        self.assertEqual(self.reports[0][1], "error")
+
     def test_cancel_transport_failure_is_retryable_without_replaying_target(self):
         rid = self.begin()["request_id"]
         self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.1))
@@ -680,13 +728,55 @@ class WaistTests(unittest.TestCase):
         self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.2))
         self.state._set("motion_state", {"current_motion_task": "passive"})
         self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.2))
-        for _ in range(10):
+        deadline = time.monotonic() + 0.2
+        while time.monotonic() < deadline:
             self.sample(1)
             self.assertFalse(self.done.wait(0.01))
-        self.assertEqual(self.call("status")["state"], "stopping")
+            if self.call("status").get("waiting_for") == "mcp_reply":
+                break
+        status = self.call("status")
+        self.assertEqual(status["state"], "stopping")
+        self.assertEqual(status["waiting_for"], "mcp_reply")
+        self.assertFalse(status["stop_timed_out"])
         self.bundle.action_response_sent(result["action_id"])
         self.settle(1)
         self.assertEqual(self.reports[0][1], "error")
+
+    def test_power_motor_and_summary_faults_block_start_and_cancel_active_plan(self):
+        for source, key, value, expected in (
+            ("battery", "enabled", False, "power unavailable"),
+            ("battery", "error_code", 1, "power unavailable"),
+            ("motor_health", "enabled", 0, "invalid J12 motor"),
+            ("motor_health", "offline", 1, "invalid J12 motor"),
+            ("motor_health", "error_code", 1, "invalid J12 motor"),
+            ("motor_health", "motor_temperature_c", 120, "motor or power fault"),
+        ):
+            with self.subTest(key=key, expected=expected):
+                self.refresh_state()
+                self.call("start")
+                self.done.clear()
+                fault = self.state.dispatch(source, {})
+                if source == "battery":
+                    fault[key] = value
+                else:
+                    fault[key] = list(fault.get(key, [0] * 25))
+                    fault[key][12] = value
+                self.state._set(source, fault)
+                before = len(self.plan._publisher.messages)
+                self.assertIn(expected, self.call("center", confirm=True)["error"])
+                self.assertEqual(len(self.plan._publisher.messages), before)
+                self.refresh_state()
+                rid = self.begin()["request_id"]
+                self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.2))
+                self.state._set(source, fault)
+                self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
+                self.settle(10)
+                self.assertEqual(len(self.plan._publisher.messages), before + 2)
+                cancel = self.plan._publisher.messages[-1]
+                self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, rid))
+                self.assertEqual(self.reports[-1][1], "error")
+                self.assertIn(expected, self.reports[-1][2]["error"])
+                self.assertFalse(self.call("status")["armed"])
 
     def test_publication_in_progress_cannot_be_overtaken(self):
         entered, release = threading.Event(), threading.Event()
@@ -708,12 +798,22 @@ class WaistTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
 
     def test_publication_failure_releases_reservation(self):
+        from head_servo import HeadServoPlugin
+
+        servo = HeadServoPlugin({}, "robot", FakeRos(), state=self.state)
+        self.addCleanup(servo.stop)
+        self.bundle._streaming_servos = {"head_servo": servo}
+        with patch.object(servo, "_open_ros"), patch.object(servo, "_start_control_loop"):
+            self.assertEqual(servo.dispatch("start", {"dry_run": True})["state"], "running")
         with (
             patch.object(self.plan._publisher, "publish", side_effect=RuntimeError("offline")),
             self.assertRaisesRegex(RuntimeError, "offline"),
         ):
             self.call("center", confirm=True)
         self.assertIsNone(self.plan.head_status()["owner"])
+        self.assertEqual(servo.dispatch("info", {})["state"], "paused")
+        with patch.object(servo, "_start_control_loop"):
+            self.assertEqual(servo.dispatch("resume", {})["state"], "running")
         self.assertFalse(self.card.motion_active())
         self.assertFalse(self.reports)
 
