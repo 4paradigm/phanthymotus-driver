@@ -1988,42 +1988,26 @@ The chain, in order:
 | 9 | `watchdog_ms` with no valid command | hold |
 | 10 | N consecutive watchdog periods | **stand down** (recoverable) |
 
-The default is `reject_raw_bounds=False`. With this option enabled, an
-out-of-range input at step 2a cannot acquire priority or advance the source
-sequence number. Step 5 still checks the output after step clamping and
-enforces any configured velocity limits. AS2-W opts in so a request outside
-its velocity envelope cannot be hidden by the step clamp.
-
-Use `sink.validate(message)` for a read-only check before an expensive state
-query. It checks the abort latch and steps 1 through 2a, returning an
-`Outcome` on failure or `None` on success. It neither reserves the channel
-nor applies a command. A successful check must still be followed by
-`submit(message)` to recheck freshness, arbitrate and check the output.
-If the caller discards failures immediately, `record_rejection=True` counts
-them in the sink. Do not submit a counted failure a second time.
-
-When reusing a sink across a pause, call `sink.rearm(min_stamp_ms=now_ms)`
-with Unix milliseconds under the same lock as `submit`. Both `validate` and
-`submit` reject stamps earlier than this threshold. The threshold can only
-advance. Sequence and priority checks, the previous output, the abort latch
-and the original watchdog and lease deadlines survive a resume. Use
-`rebase` separately if the driver has confirmed a new output baseline.
-Even `reset()` retains the timestamp threshold while clearing sequence history.
-
-For AS2-W, persistent `configSchema` fields for `dry_run` and
-`require_standing` restrict the boolean to `enum: [true]` so Core can
-restore enabled protections. Do not rely on a modal to enforce this.
-The driver also rejects disabling a protection without explicit confirmation
-in that request. Keep confirmation out of persistent and model-facing fields.
-
 **DROPPED vs REJECTED matters.** Dropped is the network being a network — stale,
 out of order, outranked — and is counted, not reported. Rejected means somebody
 wired something up wrong, and has to be visible. Do not collapse the two.
+
+只读预览使用 `reject_raw_bounds=True`，限步前先拒绝原始越界输入。
+恢复时 `rearm` 更新最早允许的时间戳，原有序号和锁止仍有效。
+执行预检的机型可用 `validate` 先检查，再调用 `submit` 重新核对有效期并仲裁。
 
 只读 `NaviPreview` 的 `info` 按当前订阅分别记录 `accepted`、`dropped` 和
 `rejected`。迟到、重复和乱序帧只更新丢帧计数及 `last_drop_reason`，
 不清空上一帧，也不会延长原有效期。协议错误会立即清空预览，原因见 `reason`。
 预览归零不表示设备已制动。
+
+预览只接 Navi 的单路 `cmd`，来源须为 `mcp__actucore__navi`。启动时画布注入
+`input_topic`，兼容字段 `input_topics` 最多一项，若两者同时给出，话题须相同。
+每帧核对六轴 twist、底盘资源、坐标系及分组，`control_interface` 回显也须一致。
+共用 `preview_policy` 便于在相同输入下跨机型比较方向和限步。该描述会参与
+Navi 的限值协商，不能据此给实动卡设置限值，也不能与实动卡并接。
+核对设备时应读 `feedback` 的来源、坐标系、时龄及对应轴上的实测值和已知阈值。
+反馈无有效阈值时保持未知，不用预览值代替。
 
 **Standing down is not aborting, and they need different things from you.**
 Step 7 latches: the arm hit something, so the next command is precisely the one

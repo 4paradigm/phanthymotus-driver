@@ -19,11 +19,14 @@ This package is that agreement. Two halves:
   reaches a motor: contract reconciliation, freshness, arbitration between
   sources, clamping, hard limits, force-torque abort, watchdog, and escalation.
 
-Deliberately free of ROS, of any vendor SDK, and of the bundles themselves —
-the same reason `common/lifecycle.py` is. Subscribing to a topic and decoding
-JSON is the driver's job; what arrives here is a plain dict, so the whole of
-the safety logic is testable with a fake clock and a fake `apply` on a laptop.
-See tests/test_control_sink.py.
+The descriptor, sink and package imports are independent of ROS, SDKs and
+driver bundles. The sink accepts plain dictionaries and can run with a fake
+clock and apply callback. See tests/test_control_sink.py.
+
+The optional navi_preview module also provides a read-only ROS adapter.
+Only opening that subscription imports ROS messages and node APIs. Drivers
+provide their Core executor or a custom bridge. Neither transport is used by
+the sink, and importing this package never starts a node or a subscription.
 
 Design notes and the reasoning behind each check:
 `phanthymotus/docs/vla-integration.md` § "通用控制接口".

@@ -50,6 +50,9 @@ host (Ubuntu 24.04, ROS 2 Jazzy, domain 0)          this container (ros-base Hum
 
 ## 用 Navi 检查底盘速度接线（只读）
 
+预览默认可搜索，注册时不创建订阅。只有画布接线并启动预览后才订阅速度话题。
+本卡没有运动发布器或制动通路。不要将预览描述中的限值用于实动。
+
 1. 驱动启动时读取 `config.yaml`。随包配置和缺少 `plugins.loco_servo` 的旧挂载都默认注册。将 `plugins.loco_servo.enabled` 设为布尔值 `false`，下次启动后隐藏。预览不需要开启 `loco`，也不切换模式、申请控制权或启动宿主服务。整个驱动原有的宿主服务管理和实动卡各自独立，见下文。
 2. 在画布搜索天骄 Omni 的 `loco_servo`，只把 Navi 的第 0 路 `cmd`（`control/velocity`）接到本卡。不要接 `head_cmd` 或并接实动卡。要给 Navi 提供里程计，另将 `loco_state` 的 `state/odom` 连接到其里程计输入。先启动所需传感器，再启动接好线的预览和 Navi。
 3. 在 `info` 核对 `state=ready`、话题、`dry_run=true` 与 `physical_output=false`。预览只在 Core 域订阅，检查来源、序号、有效期、观测时间与指令范围。收到有效帧后 `accepted` 增加，`preview` 按 `base_link` 的 `[vx, vy, vz, wx, wy, wz]` 顺序显示限步结果。预览策略见 `control_interface.limits`，不代表机体额定值。过期或重复的帧计入 `dropped`，不会覆盖仍有效的预览。拒绝帧时核对 `rejected` 和 `reason`。当前指令过期后再查应为全零。

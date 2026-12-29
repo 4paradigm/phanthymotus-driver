@@ -103,6 +103,7 @@ def _interface(lateral, footprint):
     # Fixed diagnostic policy envelope, deliberately not hardware ratings.
     # Keep Core's 300 ms command cap and the Navi default 500 ms observation
     # budget for comparing wiring across models. Neither measures braking.
+    # Never copy these diagnostic limits into a live actuator descriptor.
     watchdog_ms = 300
     upper = [0.5, 0.3 if lateral else 0.0, 0.0, 0.0, 0.0, 0.75]
     interface = {
@@ -198,6 +199,8 @@ class NaviPreview:
                 "properties": {
                     "action": {"type": "string", "enum": ["start", "stop", "pause", "resume", "info"]},
                     "input_topic": {"type": "string", "description": "Navi 的 cmd 话题"},
+                    "input_topics": {"type": "array", "maxItems": 1, "items": {"type": "string"},
+                                     "description": "画布的单路接线回显，须与 input_topic 一致"},
                 },
                 "required": ["action"],
                 "x-action-params": {
@@ -268,7 +271,8 @@ class NaviPreview:
             self._sink.tick()
         state = "idle" if self._session is None else "paused" if self._paused else "ready"
         bound = [{"topic": self._topic, "format": "control/velocity"}] if self._topic and not self._lost else []
-        return {"state": "error" if self._lost else state, "topic_in": bound, "input_topic": self._topic,
+        return {"ok": not self._lost, "state": "error" if self._lost else state,
+                "topic_in": bound, "input_topic": self._topic,
                 "dry_run": True, "physical_output": False,
                 "control_interface": deepcopy(self._interface), "preview": list(self._preview),
                 "accepted": self._accepted, "rejected": self._rejected, "reason": self._reason,
@@ -389,8 +393,12 @@ class NaviPreview:
                 if not isinstance(raw, str) or len(raw) > 65536:
                     raise ValueError
                 message = json.loads(raw)
-                if not isinstance(message, dict) or message.get("source") != "mcp__actucore__navi":
+                if not isinstance(message, dict):
                     raise ValueError
+                if message.get("source") != "mcp__actucore__navi":
+                    self._rejected += 1
+                    self._clear("Navi 来源不匹配，底盘预览要求 mcp__actucore__navi")
+                    return
                 if "gripper" in message:
                     raise ValueError
                 # Normal twists carry mode and dof. The optional descriptor
