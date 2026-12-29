@@ -993,6 +993,10 @@ class TeachCard:
     def _close(self, wait_s=None):
         """Stop the card; give up its joint subscription only once nothing is going on."""
         reply = self._request_stop('card_stopped', wait_s=wait_s)
+        # A stop that does not confirm idle leaves this card as the joints
+        # stream owner for the life of the driver: the subscription is kept
+        # so a retry can still read feedback. The held owner is visible in info
+        # until a retry succeeds or the driver restarts.
         with self.lock:
             if reply['state'] == 'idle' and self.owner is None and self.joints_started:
                 try:

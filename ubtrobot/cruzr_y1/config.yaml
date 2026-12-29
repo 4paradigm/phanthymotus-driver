@@ -26,9 +26,10 @@ plugins:
   arm_gesture:
     enabled: true
   teach:
-    # Enabled for staged robot testing. The safety gate still reads the
-    # robot-level EStopControl, chassis/lift status and arm actuator feedback,
-    # and refuses when any source is missing or reports an e-stop/fault.
+    # Staged robot testing only; the card must be disabled by default before
+    # merge. The safety gate still reads the robot-level EStopControl,
+    # chassis/lift status and arm actuator feedback, and refuses when any
+    # source is missing or reports an e-stop/fault.
     enabled: true
   joints:
     enabled: true

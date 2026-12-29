@@ -11,9 +11,8 @@ towards positive angles takes load off the motor, so the push is
 2026-12-28 with the arm held: rest noise below 0.01 Nm, pushes 1 to 10 Nm, and
 about 0.1 Nm left after letting go. The five joints from shoulder to elbow
 followed a hand on the robot on 2026-12-28. The wrist roll and pitch followed on
-2026-12-29; at a gain of 2 deg/s per Nm the wrist felt heavy, so its gain is 4
-now. These settings were measured on the left arm; the right arm uses the same
-numbers until it has been tried. They are estimated settings, not factory limits.
+2026-12-29; the right arm also followed with the same values in all-joint tests
+on 2026-12-29. These remain estimated settings, not factory limits.
 
 While the arm is at rest, its rest load is slowly relearned, so a change in
 gravity or friction after a move does not use up the push threshold.

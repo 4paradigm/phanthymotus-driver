@@ -163,7 +163,7 @@ def _acp_notify(action_id: str, status: str, result: dict, tool_name: str) -> No
         with opener.open(request, timeout=5):
             pass
     except Exception as exc:
-        print(f"[ACP] {tool_name} completion failed for {action_id} ({type(exc).__name__})", flush=True)
+        print(f"[ACP] {tool_name} completion failed ({type(exc).__name__})", flush=True)
 
 
 def _sensor_ack(snapshot: dict, state: str) -> dict:

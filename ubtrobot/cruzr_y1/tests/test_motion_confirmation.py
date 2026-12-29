@@ -16,6 +16,7 @@ class MotionConfirmationTests(unittest.TestCase):
         return [
             (TeachCard, ('start_trajectory', {'name':'take','side':'left'})),
             (TeachCard, ('play', {'name':'take'})),
+            (TeachCard, ('home', {})),
             (BaseDrivePlugin, ('move', {'duration':1})),
             (BaseDrivePlugin, ('move_relative', {'x':1,'y':0,'yaw':0})),
             (LiftPlugin, ('set_position', {'position_m':.1})),
