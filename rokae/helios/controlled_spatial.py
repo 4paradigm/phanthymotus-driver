@@ -43,12 +43,14 @@ def definition():
         "y": {"type": "number", "description": "Target Y coordinate (meters)"},
         "yaw": {"type": "number", "description": "Target yaw (radians)"},
         "speed": {"type": "number", "description": "Absolute speed is unsupported. Omit this field."},
-        "speed_factor": {"type": "number", "minimum": 0, "maximum": 1,
+        "speed_factor": {"type": "number", "minimum": 0, "maximum": Navigation.MAX_SPEED_FACTOR,
                          "default": Navigation.DEFAULT_SPEED_FACTOR,
-                         "description": "VMR navigation speed multiplier (0 to 1). Reapplied on resume."},
+                         "description": "VMR navigation speed multiplier. Reapplied on resume."},
         "mode": {"type": "integer", "description": "Omit or use 0 for automatic detour; stop-on-obstacle is unsupported"},
         "confirm_inactive": {"type": "boolean", "description": "Confirm only after the vendor console shows the previous task ended and the chassis safely stopped"},
-        "stall_timeout": {"type": "number", "description": "Seconds without movement before declaring timeout (default 90)"},
+        "stall_timeout": {"type": "number", "exclusiveMinimum": 0, "maximum": Navigation.MAX_STALL_S,
+                          "default": Navigation.DEFAULT_STALL_S,
+                          "description": "Seconds without movement before cancelling navigation"},
     })
     schema["x-action-params"]["navigate_to_pose"]["required"] = ["x", "y", "yaw"]
     schema["x-action-params"]["relocalize"]["required"] = ["map_name", "x", "y", "yaw"]
@@ -74,7 +76,8 @@ class NavigationCompletion:
         if core.scheme != "https" or not core.hostname:
             raise ValueError("Helios navigation completion requires an HTTPS AGENT_CORE_URL")
         self.url = endpoint + "/api/acp/complete"
-        # Core's self-signed certificate names phanthy-motus on the loopback transport.
+        # Shared acp_notify skips hostname checks on loopback. Here even local callbacks
+        # must verify the Core certificate name and may never follow redirects.
         self.server_hostname = ("phanthy-motus" if core.hostname in ("localhost", "127.0.0.1", "::1")
                                 else core.hostname)
         cert = os.getenv("AGENT_CORE_CA_CERT")
@@ -193,8 +196,8 @@ class ControlledSpatial:
         if "speed" in args or args.get("mode", 0) != 0:
             raise ValueError("VMR requires automatic detour (mode=0). Omit speed and use speed_factor for scaling.")
         factor = args.get("speed_factor", Navigation.DEFAULT_SPEED_FACTOR)
-        if type(factor) not in (int, float) or not 0 <= factor <= 1:
-            raise ValueError("speed_factor must be a number between 0 and 1")
+        if type(factor) not in (int, float) or not 0 <= factor <= Navigation.MAX_SPEED_FACTOR:
+            raise ValueError(f"speed_factor must be a number between 0 and {Navigation.MAX_SPEED_FACTOR}")
         tag = args.get("tag_name")
         if action == "navigate_to_tag":
             if not tag:
@@ -208,7 +211,9 @@ class ControlledSpatial:
                 raise ValueError("navigate_to_pose requires x, y and yaw")
             target = args
         coords = _pose_coordinates(target)
-        timeout = positive_number(args.get("stall_timeout", 90), "stall_timeout")
+        timeout = positive_number(args.get("stall_timeout", Navigation.DEFAULT_STALL_S), "stall_timeout")
+        if timeout > Navigation.MAX_STALL_S:
+            raise ValueError(f"stall_timeout must not exceed {Navigation.MAX_STALL_S} seconds")
         result = sensor.command("navigate", stop_count=stop_count, map_name=name, target=tag or "pose",
                                 speed_factor=factor, stall_timeout=timeout, **coords)
         return {"status": "navigating", "action_id": result["action_id"], "speed_factor": factor,

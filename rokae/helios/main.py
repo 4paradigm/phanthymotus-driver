@@ -50,7 +50,8 @@ def main():
     if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
         arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL") or config["state_url"])
     relative_move, base_drive = HeliosRelativeMove(config), HeliosChassisMove(config)
-    HeliosRelativeMove.share_base(relative_move, base_drive)  # one card drives the base at a time
+    spatial = HeliosSpatialMap(config, namespace, ros2, client=chassis["chassis"])
+    HeliosRelativeMove.share_base(relative_move, base_drive, spatial)
     estop = HeliosEstop(config, namespace, ros2)
     plugins = [HeliosJoints(config, namespace, ros2, on_state_url_change=estop.configure_state_url),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
@@ -62,7 +63,7 @@ def main():
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                relative_move,
                base_drive,
-               HeliosSpatialMap(config, namespace, ros2, client=chassis["chassis"]),
+               spatial,
                HeliosJointMove(config, controller=arm_control),
                # Shares arm_control's controller: one iNex lease holder per process.
                HeliosWaist(config, controller=arm_control),

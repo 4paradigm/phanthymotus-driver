@@ -66,7 +66,7 @@ def chassis_feedback(config):
     url = os.getenv("HELIOS_BATTERY_STATE_URL") or config.get("battery_state_url", "ws://192.168.0.100/ws/AGVInfo")
     battery_stale = config.get("battery_stale_timeout_s", 3)
     speed_stale = config.get("odometry_stale_timeout_s", 1)
-    location_stale = 3
+    location_stale = positive_number(config.get("location_stale_timeout_s", 3), "location_stale_timeout_s")
     stream = SharedStreamFeedback(
         url, {"batteries": parse_battery_frame, "speed_feedback": SpeedParser(), "chassis": ChassisMapState()},
         binary=True, max_msg_size=8 * 1024 * 1024,

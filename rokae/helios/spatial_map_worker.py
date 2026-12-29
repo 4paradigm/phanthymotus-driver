@@ -64,8 +64,15 @@ def pose_of(location):
     return {"x": value["x"], "y": value["y"], "yaw": value["theta"]} if value else None
 
 
+RPC_TIMEOUT_S = 2
+
+
 class Navigation:
-    DEFAULT_SPEED_FACTOR = 0.2
+    # Provisional limits pending on-robot stopping and stall measurements (VALIDATION.md).
+    DEFAULT_SPEED_FACTOR = 0.1
+    MAX_SPEED_FACTOR = 0.2
+    DEFAULT_STALL_S = 15
+    MAX_STALL_S = 30
     TIMEOUT_S = 600
     TIMEOUT_ERROR = f"timeout_{TIMEOUT_S}s"
     CANCEL_TIMEOUT = 8
@@ -129,7 +136,9 @@ class Navigation:
             error = None
             if result.err_code:
                 error = result.err_message or f"VMR navigation failed (code {result.err_code})"
-            cancelled = error is not None and any(word in error.casefold() for word in ("cancel", "取消"))
+            # Only a requested cancellation on this handle can explain a nonzero terminal
+            # result as a cancel. A successful arrival can still win the race.
+            cancelled = self.reason is not None and error is not None
         except asyncio.CancelledError:
             cancelled, error = True, "cancelled"
         except Exception as exc:
@@ -399,7 +408,7 @@ async def run(host, port, stream, resume_capture, stop_reader):
     # VMR binds navigation result handlers when the RPC client starts.
     config = rpc.ClientConfig()
     config.ip, config.port = host, port
-    config.connect_timeout_ms = config.call_timeout_ms = 2000
+    config.connect_timeout_ms = config.call_timeout_ms = RPC_TIMEOUT_S * 1000
     if not rpc.init_client(config):
         raise ConnectionError("VMR connection failed")
     try:

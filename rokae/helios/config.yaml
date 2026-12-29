@@ -4,6 +4,8 @@ ros_namespace: rokae_helios
 state_url: ws://192.168.0.161:8888/ws
 battery_state_url: ws://192.168.0.100/ws/AGVInfo
 spatial_db: /var/lib/helios-spatial/tags.db
+spatial_navigation_enabled: false  # opt in per deployment: HELIOS_SPATIAL_NAV_ENABLED=1
+location_stale_timeout_s: 3.0
 battery_publish_hz: 1
 battery_stale_timeout_s: 3.0
 # Both iNex status topics averaged 10 Hz (VALIDATION.md). Match the joints deadline.

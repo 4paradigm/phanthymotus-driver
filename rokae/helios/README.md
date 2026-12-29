@@ -1,6 +1,6 @@
 # ROKAE Helios-2.1 驱动
 
-通过 iNex 和底盘 WebSocket 读取 20 轴关节、双电池和急停状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。空间卡通过底盘 VMR SDK 建图、打点与导航。`base_drive` 提供按速度和时长的底盘开环移动（默认关闭），`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。`point2point_teach` 和 `trajectory_teach` 提供单臂拖动示教与回放：开始拖动、开始录制和回放均需显式设置 `confirm=true`，一次只操作一臂，回放会实际驱动该臂。
+通过 iNex 和底盘 WebSocket 读取 20 轴关节、双电池和急停状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。空间卡通过底盘 VMR SDK 建图、打点与导航（导航默认关闭）。`base_drive` 提供按速度和时长的底盘开环移动（默认关闭），`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。`point2point_teach` 和 `trajectory_teach` 提供单臂拖动示教与回放：开始拖动、开始录制和回放均需显式设置 `confirm=true`，一次只操作一臂，回放会实际驱动该臂。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
@@ -26,25 +26,29 @@
 
 ## 建图与导航
 
-导航尚未接入 `base_drive` 与 `loco_relative_move` 的底盘互斥机制。请勿并发下发底盘运动。切换控制方式前，请确认原任务已结束且底盘已停稳。
+导航默认关闭。部署时显式设置 `HELIOS_SPATIAL_NAV_ENABLED=1` 才能按坐标或标签导航、恢复导航。环境变量未设置或为空时，使用 `config.yaml` 的布尔值 `spatial_navigation_enabled`。控制卡的 `info` 返回 `navigation_enabled`。关闭导航仍可使用地图、标签和停止操作。`HELIOS_CHASSIS_MOTION_ENABLED` 只控制 `base_drive`。
+
+同一 Driver 内，`controlled_spatial`、`base_drive` 和 `loco_relative_move` 互斥。导航提交中、运行、暂停、停止中或结果未知时，另外两张卡拒绝移动。定时或相对移动执行中、停止中或停车未确认时，导航也会被拒绝。请用发起任务的卡停止运动，切换控制方式前确认底盘停稳。其他进程和原厂控制台不受此互斥保护。
 
 在画布绑定这两张卡。用 `start_mapping(map_name)` 开始手动建图，沿途用 `tag_place(name)` 记录位置，`stop_mapping` 保存地图。用 `list_maps` 查看机载目录，`load_map(map_name)` 加载并定位。控制卡只允许删除本卡创建且底盘当前未使用的地图。
 
 `navigate_to_tag(tag_name)` 和 `navigate_to_pose(x, y, yaw)` 使用原厂自由导航。按坐标导航须传齐三个数值，位置单位为米，朝向为弧度。底盘自动规划绕障，`mode` 可省略或设为 0。指定绝对速度 `speed` 或遇障停车模式会返回错误。
 
-两个导航动作都接受速度倍率 `speed_factor`（0～1，默认 0.2）。每次发起导航或从暂停恢复时，Driver 先调用 `ctrl_speed_factor` 设置该任务的倍率，成功后才调用 `async_NavigateTo`。倍率 0.2 表示 20%，实际速度由底盘规划。
+两个导航动作都接受速度倍率 `speed_factor`（0～0.2，默认 0.1）。每次发起导航或从暂停恢复时，Driver 先调用 `ctrl_speed_factor` 设置该任务的倍率，成功后才调用 `async_NavigateTo`。倍率 0.2 表示 20%，实际速度由底盘规划。
 
-导航回执带有 `action_id` 和 `speed_factor`，Core 通过 ACP 等待终态。单次导航总时限为 600 秒，含暂停时间。ACP 等待 630 秒，预留取消确认和终态回调的时间。连续无位移超时由 `stall_timeout` 单独控制，默认 90 秒。`pause_nav` 取消当前原厂任务并保留目标，`resume_nav` 向同一目标重新规划，沿用原 `action_id`。`stop_nav` 请求取消整次导航。
+导航回执带有 `action_id` 和 `speed_factor`，Core 通过 ACP 等待终态。单次导航总时限为 600 秒，含暂停时间。ACP 等待 630 秒，预留取消确认和终态回调的时间。连续无位移超时由 `stall_timeout` 单独控制，默认 15 秒，须大于 0 且不超过 30 秒。超出倍率或时限范围时拒绝请求。`pause_nav` 取消当前原厂任务并保留目标，`resume_nav` 向同一目标重新规划，沿用原 `action_id`。`stop_nav` 请求取消整次导航。
 
-断连或取消未获确认时，卡片将导航结果标为未知，阻止新导航。画布停止控制卡后，`state=idle` 仅表示卡片已释放。`outcome_unknown=true` 表示仍需现场确认底盘停稳，重新启动卡片也会保留此限制。原任务句柄仍在时，`stop_nav` 和连接恢复都会尝试通过该句柄取消。子进程退出后，SDK 无法通过新连接找回原句柄。此时软件中断无法确认停车，请在现场确保底盘停止，核对原厂界面中的旧任务已结束，再执行 `stop_nav(confirm_inactive=true)` 解除阻塞。
+断连或取消未获确认时，卡片将导航结果标为未知，阻止三张卡发起新运动。画布停止控制卡后，`state=idle` 仅表示卡片已释放。`outcome_unknown=true` 表示仍需现场确认底盘停稳，重新启动卡片也会保留此限制。原任务句柄仍在时，`stop_nav` 和连接恢复都会尝试通过该句柄取消。子进程退出后，SDK 无法通过新连接找回原句柄。此时软件中断无法确认停车，请在现场确保底盘停止，核对原厂界面中的旧任务已结束，再执行 `stop_nav(confirm_inactive=true)` 解除阻塞。
 
 地图卡用 `select_map` 预览已存地图，选择预览图不切换底盘地图。监控页按 `sensor/mapping` v2 显示原厂 PCD 或按地图坐标转换的二维占据栅格。帧头携带车身位姿，XYZ 点集包含标签位置和朝向标记。地图目录和各图标签通过地图卡的 `list_maps` 获取，控制卡的 `list_tags` 查询当前地图的点位。建图时预览跟随新图。监控帧最多发送 16,000 个点，包含标签标记。点云、位姿和标签没有变化时跳过定时重发。选图、刷新或订阅数量改变时重新发送。
 
 `record_cloud(map_name)` 开始录制本地预览点云，已有同名缓存时需要显式传入 `overwrite=true`。`stop_record_cloud` 结束录制并保存，`save_cloud` 可单独保存当前预览。若返回 `state=loading`、`saved=false`，待点云加载完成后再次保存。仅在本地录制的点云可以选择和显示；底盘定位使用通过建图流程创建的原厂地图。
 
-底盘停稳且导航空闲时，在运行中的画布选择地图卡的「重定位」并执行。工作台会打开底盘当前加载的原厂地图。从车身所在位置拖向车头方向，再点击确认。导航执行、暂停或重定位期间，地图卡的 `info` 返回 `busy=true`，工作台等待操作结束后再关闭。
+底盘停稳且导航空闲时，在运行中的画布选择地图卡的「重定位」并执行。工作台会打开底盘当前加载的原厂地图，均匀抽样至最多 16,000 点。从车身所在位置拖向车头方向，再点击确认。导航执行、暂停或重定位期间，地图卡的 `info` 返回 `busy=true`，工作台等待操作结束后再关闭。
 
-空间卡使用与车载控制器匹配的完整 VMR SDK。将主机的 `HELIOS_VMR_SDK_DIR` 指向厂商对应版本的目录（默认 `/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk`），部署清单将它只读挂载到 `/opt/helios-spatial-sdk`。其 `lib/` 下须有适用于 Linux arm64、CPython 3.12 的 `map_manager`、`point_cloud`、`nav`、`localization` 和 `py_client_common`。镜像内的里程计运行库不含前两个模块。空间卡与里程计共用 `odometry_sdk_host` 和 `odometry_sdk_port`，默认为 `192.168.0.100:9003`。标签库由 `spatial_db` 指定，点云缓存在同一目录。
+空间卡使用与车载控制器匹配的完整 VMR SDK。将主机的 `HELIOS_VMR_SDK_DIR` 指向厂商对应版本的目录（默认 `/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk`），部署清单将它只读挂载到 `/opt/helios-spatial-sdk`。其 `lib/` 下须有适用于 Linux arm64、CPython 3.12 的 `map_manager`、`point_cloud`、`nav`、`localization` 和 `py_client_common`。镜像内的里程计运行库不含前两个模块。空间卡与里程计共用 `odometry_sdk_host` 和 `odometry_sdk_port`，默认为 `192.168.0.100:9003`。缺少 SDK 时挂载目录可为空，空间卡报告缺失模块。安装后需重建容器。标签库由 `spatial_db` 指定，点云缓存在同一目录。
+
+地图下载接口 `/tool/rob/getRunMapZip` 沿用 AGVInfo 连接的主机和端口（`HELIOS_BATTERY_STATE_URL` 或 `battery_state_url`），`ws` 对应 HTTP，`wss` 对应 HTTPS。下载包、解压后的点记录和栅格各限 64 MiB，文件头和 YAML 各限 64 KiB。`location_stale_timeout_s` 控制 AGVInfo 定位反馈的过期时间，默认 3 秒。
 
 导航与手臂控制共用 Core 的只读证书挂载。部署前确认 `HELIOS_CORE_CA_FILE`（默认 `/opt/phanthy-motus/data/certs/cert.pem`）指向 Core 公共证书。导航通过回环地址回调时，按官方 Core 证书中的 `phanthy-motus` 校验服务器名称。使用非回环地址时，证书须匹配 URL 中的主机名。
 
@@ -208,7 +212,7 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 - 底盘唤醒和轮子转向期间（最长约 2.7 s）不计时，按里程计的起步行程反推真正起步的时刻，从那一刻开始计时。
 - 停稳后返回实测位移和误差（定位优先，否则里程计），用于标定。开环无法修正每次加速快慢的差异，速度越高、时间越短越明显；要求终点准确时用 `loco_relative_move`。
 
-运动默认关闭：部署时设置 `HELIOS_CHASSIS_MOTION_ENABLED=1`（横移另设 `HELIOS_CHASSIS_ALLOW_LATERAL=1`），变量为空时按 `config.yaml`。速度上限 `chassis_max_linear_m_s`（`vx` 与 `vy` 的合速度）为 1.5，`chassis_max_angular_deg_s` 为 180，都是真机测过的最高速度，只能调低。单次时长上限 `chassis_max_duration_s` 默认 12 秒，即真机测过的最长动作；确需更久时在 `config.yaml` 里放宽，最多 3525 秒。动作在独立 SDK 子进程中执行，连接、底盘唤醒和刹车码容忍、获取控速重试、零速与释放确认、`stop_move` 异步确认和未确认停车锁存都与 `loco_relative_move` 共用同一套实现（`relative_move_worker.serve`）。两张卡互斥：一张在走或在停时，另一张的 `move` 被拒绝。
+运动默认关闭：部署时设置 `HELIOS_CHASSIS_MOTION_ENABLED=1`（横移另设 `HELIOS_CHASSIS_ALLOW_LATERAL=1`），变量为空时按 `config.yaml`。速度上限 `chassis_max_linear_m_s`（`vx` 与 `vy` 的合速度）为 1.5，`chassis_max_angular_deg_s` 为 180，都是真机测过的最高速度，只能调低。单次时长上限 `chassis_max_duration_s` 默认 12 秒，即真机测过的最长动作；确需更久时在 `config.yaml` 里放宽，最多 3525 秒。动作在独立 SDK 子进程中执行，连接、底盘唤醒和刹车码容忍、获取控速重试、零速与释放确认、`stop_move` 异步确认和未确认停车锁存都与 `loco_relative_move` 共用同一套实现（`relative_move_worker.serve`）。定时移动、相对移动和空间卡导航共用底盘互斥机制，详见「建图与导航」。
 
 ### 相对移动
 

@@ -8,7 +8,31 @@ from zipfile import ZipFile
 import pytest
 
 from rokae.helios.spatial_cloud import XYZ, mapping_frame, read_map
+from rokae.helios import spatial_cloud
 from rokae.helios.spatial_map_worker import MappingScan
+
+
+@pytest.mark.parametrize("source", ["zip", "pcd", "pgm", "header", "yaml"])
+def test_oversized_map_reads_are_bounded(monkeypatch, source):
+    monkeypatch.setattr(spatial_cloud, "MAX_MAP_BYTES", 1024, raising=False)
+    if source == "zip":
+        data = io.BytesIO(b"z" * 1025)
+        monkeypatch.setattr(spatial_cloud, "urlopen", lambda *a, **kw: data)
+        with pytest.raises(ValueError, match="exceeds"):
+            spatial_cloud.fetch_map("http://localhost", "lab")
+        return
+    data = io.BytesIO()
+    with ZipFile(data, "w") as z:
+        if source == "pcd":
+            z.writestr("lidmap/lab/map.pcd", b"FIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\n"
+                       b"POINTS 1000000000\nDATA binary\n")
+        elif source == "header":
+            z.writestr("lidmap/lab/map.pcd", b"#" * 65537)
+        else:
+            z.writestr("lab.yaml", b"#" * 65537 if source == "yaml" else b"image: lab.pgm")
+            z.writestr("lab.pgm", b"P5\n1000000 1000000\n255\n")
+    with pytest.raises(ValueError, match="exceeds"):
+        read_map(data, "lab")
 
 
 def test_saved_native_xyz_matches_core_wire_format():

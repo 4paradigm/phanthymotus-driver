@@ -15,11 +15,33 @@ import yaml
 XYZ = struct.Struct("<fff")
 MAX_POINTS = 80000
 MAX_SEND_POINTS = 16000
+MAX_MAP_BYTES = 64 * 1024 * 1024  # Bound both the HTTP response and each decoded raster/point buffer.
+MAX_HEADER_BYTES = 64 * 1024
+
+
+def _header_lines(stream):
+    remaining = MAX_HEADER_BYTES
+    while line := stream.readline(remaining + 1):
+        remaining -= len(line)
+        if remaining < 0:
+            raise ValueError("Map header exceeds size limit")
+        yield line
+
+
+def _records(stream, size, label):
+    if size > MAX_MAP_BYTES:
+        raise ValueError(f"{label} exceeds size limit")
+    if size < 0:
+        raise ValueError(f"Invalid {label} size")
+    data = stream.read(size + 1)
+    if len(data) != size:
+        raise ValueError(f"Incomplete {label}")
+    return data
 
 
 def read_pcd(stream):
     header = {}
-    for line in stream:
+    for line in _header_lines(stream):
         cells = line.decode("ascii").strip().split()
         if cells and not cells[0].startswith("#"):
             header[cells[0]] = cells[1:]
@@ -33,9 +55,7 @@ def read_pcd(stream):
         raise ValueError("Unsupported Helios binary XYZ PCD")
     count = int(header["POINTS"][0])
     width = 4 * len(fields)
-    raw = stream.read()
-    if len(raw) != count * width:
-        raise ValueError("Incomplete PCD point records")
+    raw = _records(stream, count * width, "PCD point records")
     result = bytearray()
     for i in range(min(count, MAX_POINTS)):
         pos = (i * count // min(count, MAX_POINTS)) * width
@@ -46,21 +66,22 @@ def read_pcd(stream):
 
 def read_grid(package, name):
     with package.open(name + ".yaml") as meta:
-        lines = (line for line in meta if not line.startswith(b"%YAML:"))
+        lines = (line for line in _header_lines(meta) if not line.startswith(b"%YAML:"))
         config = yaml.safe_load(b"".join(lines))
     with package.open(config["image"]) as pgm:
         header = []
-        while len(header) < 4:
-            line = pgm.readline()
-            if not line:
-                raise ValueError("Incomplete PGM header")
+        for line in _header_lines(pgm):
             header.extend(line.split(b"#", 1)[0].split())
+            if len(header) >= 4:
+                break
+        else:
+            raise ValueError("Incomplete PGM header")
         if header[0] != b"P5" or header[3] != b"255":
             raise ValueError("Expected an 8-bit binary PGM map")
         width, height = map(int, header[1:3])
-        pixels = pgm.read()
-    if len(pixels) != width * height:
-        raise ValueError("Incomplete PGM raster")
+        if width <= 0 or height <= 0:
+            raise ValueError("Invalid PGM dimensions")
+        pixels = _records(pgm, width * height, "PGM raster")
     threshold = config["occupied_thresh"] * 255
     occupied = bytes(int((v if config["negate"] else 255 - v) > threshold) for v in range(256))
     mask = pixels.translate(occupied)
@@ -91,9 +112,11 @@ def fetch_map(origin, name):
     request = Request(origin + "/tool/rob/getRunMapZip", data=json.dumps({"name": name}).encode(),
                       headers={"Content-Type": "application/json"})
     with urlopen(request, timeout=10) as response:
-        archive = io.BytesIO(response.read())
+        data = response.read(MAX_MAP_BYTES + 1)
+        if len(data) > MAX_MAP_BYTES:
+            raise ValueError(f"Map archive for {name} exceeds size limit")
     try:
-        return read_map(archive, name)
+        return read_map(io.BytesIO(data), name)
     except (BadZipFile, yaml.YAMLError, KeyError, TypeError) as exc:
         raise ValueError(f"Invalid map archive for {name}: {exc}") from exc
 
@@ -155,6 +178,14 @@ class SavedCloud:
         return b""
 
 
+def sample_points(points, capacity=MAX_SEND_POINTS):
+    count = len(points) // XYZ.size
+    if count <= capacity:
+        return points
+    offsets = (i * count // capacity * XYZ.size for i in range(capacity))
+    return b"".join(points[pos:pos + XYZ.size] for pos in offsets)
+
+
 def mapping_frame(points, pose, tags):
     """Core sensor/mapping v2: full XYZ cloud including tag markers, yaw in display coordinates."""
     markers = bytearray()
@@ -168,9 +199,7 @@ def mapping_frame(points, pose, tags):
                 markers.extend(XYZ.pack(x + .10 * math.cos(angle), y + .10 * math.sin(angle), i * .05))
             markers.extend(XYZ.pack(x + .03*i*math.cos(yaw), y + .03*i*math.sin(yaw), .12))
     capacity = MAX_SEND_POINTS - len(markers) // XYZ.size
-    count = len(points) // XYZ.size
-    if count > capacity:
-        points = b"".join(points[(i*count//capacity)*12:(i*count//capacity)*12+12] for i in range(capacity))
+    points = sample_points(points, capacity)
     x, y, yaw = (pose["x"], pose["y"], -pose["theta"]) if pose else (0., 0., 0.)
     count = (len(points) + len(markers)) // XYZ.size
     return struct.pack("<fffBI", x, y, yaw, 0x03, count) + points + markers

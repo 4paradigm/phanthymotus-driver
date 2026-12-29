@@ -36,24 +36,26 @@ def test_depth_ships_with_existing_helios_cards_and_service():
     assert {mount for mount in svc["volumes"] if isinstance(mount, str)} == {
         "/opt/phanthy-motus/data/helios-arm-teach:/var/lib/helios-teach",
         "/opt/phanthy-motus/data/helios-spatial:/var/lib/helios-spatial",
-        "${HELIOS_VMR_SDK_DIR:-/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk}:/opt/helios-spatial-sdk:ro",
         "/dev:/dev:ro", "/run/udev:/run/udev:ro",
         "/opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro",
         "/opt/phanthy-motus/data/images:/opt/phanthy-motus/data/images:rw",
     }
     read_only_binds = {mount["target"]: mount for mount in svc["volumes"] if isinstance(mount, dict)}
     assert set(read_only_binds) == {
-        "/run/helios-core-ca/cert.pem", "/opt/helios-inex-sdk", "/opt/helios-inex-config",
+        "/run/helios-core-ca/cert.pem", "/opt/helios-inex-sdk", "/opt/helios-inex-config", "/opt/helios-spatial-sdk",
     }
     assert all(mount["type"] == "bind" and mount["read_only"] is True
                for mount in read_only_binds.values())
     # The vendor artefacts are optional: a missing bind source must not stop
     # the container, or joints, cameras, depth and odometry go down with the
-    # arm. Both are directories, so Docker cannot materialise a missing path as
+    # arm. All three are directories, so Docker cannot materialise a missing path as
     # a directory standing where the vendor's own file belongs. The Core
     # certificate stays required -- Agent Core writes it on this same host.
     assert read_only_binds["/opt/helios-inex-sdk"]["bind"]["create_host_path"] is True
     assert read_only_binds["/opt/helios-inex-config"]["bind"]["create_host_path"] is True
+    spatial = read_only_binds["/opt/helios-spatial-sdk"]
+    assert spatial["source"] == "${HELIOS_VMR_SDK_DIR:-/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk}"
+    assert spatial["bind"]["create_host_path"] is True
     assert read_only_binds["/run/helios-core-ca/cert.pem"]["bind"]["create_host_path"] is False
     assert not svc.get("privileged")
 
@@ -91,7 +93,9 @@ def test_helios_compose_can_disable_arm_motion_without_host_artifacts(tmp_path, 
         return json.loads(result.stdout)["services"]["rokae-helios"]
 
     monkeypatch.delenv("HELIOS_JOINT_MOVE_ENABLED", raising=False)
+    monkeypatch.delenv("HELIOS_SPATIAL_NAV_ENABLED", raising=False)
     defaults = resolve(base)
+    assert defaults["environment"]["HELIOS_SPATIAL_NAV_ENABLED"] == ""
     assert defaults["environment"]["HELIOS_JOINT_MOVE_ENABLED"] == "1"
     default_sources = {mount["target"]: mount["source"] for mount in defaults["volumes"]}
     assert set(artifact_targets.values()) <= default_sources.keys()

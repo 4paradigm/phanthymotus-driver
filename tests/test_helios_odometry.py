@@ -285,8 +285,9 @@ def test_chassis_localization_validity_and_replay():
         parse(b"\xff")
 
 
-def test_chassis_replay_expires_without_expiring_other_views(monkeypatch):
-    views = chassis_feedback(CONFIG)
+@pytest.mark.parametrize("settings, deadline", [({}, 3), ({"location_stale_timeout_s": .5}, .5)])
+def test_chassis_replay_expires_without_expiring_other_views(monkeypatch, settings, deadline):
+    views = chassis_feedback({**CONFIG, **settings})
     location = views["chassis"]
     stream = location.stream
     stream._running = stream._connected = True
@@ -294,7 +295,7 @@ def test_chassis_replay_expires_without_expiring_other_views(monkeypatch):
     raw = chassis_frame().SerializeToString()
     monkeypatch.setattr(time, "monotonic", lambda: 10)
     assert stream._parse(raw) and location.snapshot()["available"]
-    monkeypatch.setattr(time, "monotonic", lambda: 13.1)
+    monkeypatch.setattr(time, "monotonic", lambda: 10 + deadline + .1)
     assert stream._parse(raw)
     assert location.snapshot()["state"] == "stale"
     assert views["batteries"].snapshot()["batteries"][0]["soc_pct"] == 75

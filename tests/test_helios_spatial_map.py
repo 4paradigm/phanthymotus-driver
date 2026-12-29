@@ -24,9 +24,12 @@ import pytest
 from common.vendor_runtime import DriverBundle, make_handler
 from rokae.helios import spatial_map_worker as worker
 from rokae.helios.controlled_spatial import NavigationCompletion
-from rokae.helios.spatial_map import HeliosSpatialMap
+from rokae.helios.chassis_move import HeliosChassisMove
+from rokae.helios.relative_move import HeliosRelativeMove
+from rokae.helios.spatial_map import HeliosSpatialMap, NavigationId
 from rokae.helios.spatial_cloud import XYZ, read_pcd, save_pcd
 from rokae.helios.spatial_state import ChassisMapState, UiDatagram
+from test_helios_chassis_move import FakeProc, UNCONFIRMED, completed
 from test_helios_joints import wait_for
 
 
@@ -80,7 +83,9 @@ def test_helios_spatial_card_contracts():
         "pause_nav", "resume_nav", "stop_nav",
     }
     factor = schema["properties"]["speed_factor"]
-    assert (factor["type"], factor["minimum"], factor["maximum"], factor["default"]) == ("number", 0, 1, 0.2)
+    assert (factor["type"], factor["minimum"], factor["maximum"], factor["default"]) == ("number", 0, .2, .1)
+    stall = schema["properties"]["stall_timeout"]
+    assert (stall["exclusiveMinimum"], stall["maximum"], stall["default"]) == (0, 30, 15)
     assert schema["x-resource"] == "base"
     assert schema["x-completion"] == {"actions": ["navigate_to_tag", "navigate_to_pose"], "timeout": 630}
     for action in schema["x-completion"]["actions"]:
@@ -164,7 +169,8 @@ def test_navigation_rejects_invalid_callback_configuration(vmr_sensor, monkeypat
 
 
 @pytest.fixture
-def vmr_sensor(tmp_path):
+def vmr_sensor(tmp_path, monkeypatch):
+    monkeypatch.delenv("HELIOS_SPATIAL_NAV_ENABLED", raising=False)
     (tmp_path / "py_client_common.py").write_text(
         "class ClientConfig: pass\ndef init_client(c): return True\ndef is_client_connected(): return True\ndef close_client(): pass\n")
     (tmp_path / "localization.py").write_text("""import asyncio, time
@@ -209,7 +215,7 @@ def point_cloud_pub(cb, x=1):
         "  if x==4: loop.call_later(.1, f.cancel)\n"
         "  else: loop.call_later(.1, f.set_result, NS(err_code=12,err_message='cancelled'))\n"
         " return NS(id=4,future=f,cancel=cancel)\n")
-    sensor = HeliosSpatialMap({"spatial_db": str(tmp_path / "tags.db")})
+    sensor = HeliosSpatialMap({"spatial_db": str(tmp_path / "tags.db"), "spatial_navigation_enabled": True})
     sensor._python, sensor._sdk = Path(sys.executable), tmp_path
     sensor.chassis = Mock()
     sensor.chassis.snapshot.return_value = {"available": True, "chassis": {"located": True, "mapping": False}}
@@ -217,6 +223,38 @@ def point_cloud_pub(cb, x=1):
         yield sensor
     finally:
         sensor.stop()
+
+
+@pytest.mark.parametrize("flag, setting, enabled", [(None, False, False), ("", "false", False),
+                                                   ("0", True, False), ("1", False, True), ("", True, True)])
+def test_navigation_requires_explicit_opt_in(monkeypatch, flag, setting, enabled):
+    monkeypatch.setenv("HELIOS_CHASSIS_MOTION_ENABLED", "1")
+    if flag is None:
+        monkeypatch.delenv("HELIOS_SPATIAL_NAV_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("HELIOS_SPATIAL_NAV_ENABLED", flag)
+    sensor = HeliosSpatialMap({} if flag is None else {"spatial_navigation_enabled": setting})
+    bundle = DriverBundle([sensor])
+    assert bundle.dispatch("controlled_spatial", {"action": "info"})["navigation_enabled"] is enabled
+    if not enabled:
+        for action in ("navigate_to_pose", "navigate_to_tag", "resume_nav"):
+            result = bundle.dispatch("controlled_spatial", {"action": action})
+            assert "HELIOS_SPATIAL_NAV_ENABLED" in result["error"]
+        assert bundle.dispatch("controlled_spatial", {"action": "stop_nav"}) == {"status": "stopped"}
+        assert sensor._process is None and not sensor._users
+
+
+def test_shutdown_allows_cancel_rpc_and_latches_unconfirmed_motion(vmr_sensor):
+    proc = vmr_sensor._process = Mock()
+    proc.wait.side_effect = [subprocess.TimeoutExpired("worker", 8), 0]
+    reader, vmr_sensor._stop_writer = os.pipe()
+    os.close(reader)
+    goal = vmr_sensor._navigation = NavigationId("running")
+    vmr_sensor._end_process()
+    assert proc.wait.call_args_list[0].kwargs["timeout"] > 2
+    proc.kill.assert_called_once()
+    assert goal.terminal.result(timeout=1)["outcome_unknown"]
+    assert vmr_sensor._navigation_uncertain
 
 
 @pytest.mark.parametrize("missing", ["map_manager", "point_cloud"])
@@ -501,6 +539,19 @@ def test_inspect_returns_card_error_for_incomplete_pcd_header(vmr_sensor, field)
     path.write_bytes(("\n".join(header) + "\n").encode() + XYZ.pack(1, 2, 3))
     result = DriverBundle([vmr_sensor]).dispatch(vmr_sensor.PREFIX, {"action": "inspect"})
     assert "PCD" in result["error"]
+
+
+def test_inspect_bounds_workbench_map_without_truncating_cache(vmr_sensor):
+    path = vmr_sensor.native_path("lab")
+    path.parent.mkdir()
+    points = b"".join(XYZ.pack(i, 0, 0) for i in range(80000))
+    save_pcd(path, points)
+    result = DriverBundle([vmr_sensor]).dispatch(vmr_sensor.PREFIX, {"action": "inspect"})
+    preview = base64.b64decode(result["xyz_f32le"])
+    assert len(preview) == 16000 * XYZ.size
+    assert XYZ.unpack_from(preview, -XYZ.size)[0] == 79995
+    with path.open("rb") as stream:
+        assert read_pcd(stream) == points
 
 
 @pytest.mark.parametrize("damage", ["zip", "yaml", "missing-image", "missing-pgm"])
@@ -824,6 +875,26 @@ def test_navigation_with_sparse_chassis_mapping_flag(vmr_sensor, mcp_http, acp_p
     assert "mapping" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
 
 
+@pytest.mark.parametrize("message", [None, "", "task ended"])
+def test_cancel_uses_request_and_current_handle(vmr_sensor, mcp_http, acp_posts, message):
+    sdk = vmr_sensor._sdk / "nav.py"
+    sdk.write_text(sdk.read_text().replace("err_message='cancelled'", f"err_message={message!r}")
+                   .replace("no route", "cannot cancel route"))
+    call, _ = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    goal = call("navigate_to_pose", x=2, y=0, yaw=0)
+    assert call("pause_nav") == {"status": "paused"}
+    assert acp_posts.empty()
+    assert call("resume_nav") == {"status": "resumed"}
+    assert call("stop_nav") == {"status": "stopped"}
+    _, result = acp_posts.get(timeout=4)
+    assert (result["action_id"], result["status"]) == (goal["action_id"], "cancelled")
+    failed = call("navigate_to_pose", x=3, y=0, yaw=0)
+    _, result = acp_posts.get(timeout=4)
+    assert (result["action_id"], result["status"]) == (failed["action_id"], "error")
+
+
 @pytest.mark.parametrize("message", [None, ""])
 def test_vmr_error_without_text_is_terminal(vmr_sensor, mcp_http, acp_posts, message):
     sdk = vmr_sensor._sdk / "nav.py"
@@ -1108,7 +1179,7 @@ def test_stop_during_pose_lookup_prevents_dispatch(vmr_sensor, mcp_http, acp_pos
 
 
 @pytest.mark.parametrize("resume", [False, True])
-def test_interrupt_during_speed_setup_prevents_vmr_launch(vmr_sensor, mcp_http, acp_posts, resume):
+def test_interrupt_during_speed_setup_prevents_vmr_launch(vmr_sensor, mcp_http, acp_posts, resume, base_cards):
     sdk = vmr_sensor._sdk
     with (sdk / "nav.py").open("a") as file:
         file.write("""
@@ -1139,6 +1210,8 @@ def ctrl_speed_factor(factor):
         goal = pool.submit(call, "resume_nav") if resume else pool.submit(call, "navigate_to_pose", x=2, y=0, yaw=0)
         try:
             wait_for((sdk / "setting").exists)
+            for card, move in base_cards:
+                assert "another card" in card.dispatch("move", move)["error"]
             stop = pool.submit(call, "stop_nav")
             wait_for(lambda: any(a == "stop_nav" for a, _ in vmr_sensor._pending.values()), timeout=2)
         finally:
@@ -1175,7 +1248,107 @@ def test_stop_without_interrupt_byte_still_cancels_active_navigation():
         asyncio.run(stop(reader))
 
 
-def test_lost_submission_reply_never_reports_stopped(vmr_sensor, mcp_http, acp_posts):
+@pytest.fixture
+def base_cards(vmr_sensor, monkeypatch):
+    monkeypatch.setenv("HELIOS_CHASSIS_MOTION_ENABLED", "1")
+
+    def popen(argv, **kwargs):
+        proc = FakeProc(completed(), int(argv[11]))
+        if argv[-1] == "stop_only":
+            proc.done.set()
+        return proc
+
+    drive, relative = [cls({}, popen=popen, notify=lambda *args: None)
+                       for cls in (HeliosChassisMove, HeliosRelativeMove)]
+    HeliosRelativeMove.share_base(relative, drive, vmr_sensor)
+    return [(drive, {"vx": .5, "duration_s": 2}), (relative, {"x_m": .5})]
+
+
+def test_navigation_and_drive_exclude_each_other_until_stopped(vmr_sensor, mcp_http, acp_posts, base_cards):
+    call, _ = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    call("tag_place", name="desk")
+    for card, move in base_cards:
+        reply = card.dispatch("move", move)
+        card.response_sent(reply["action_id"])
+        assert "another card" in call("navigate_to_tag", tag_name="desk")["error"]
+        assert call("stop_nav") == {"status": "stopped"}
+        assert card.busy()
+        card._proc.reply = json.dumps(UNCONFIRMED)
+        card._proc.done.set()
+        wait_for(lambda: not card.busy())
+        assert "unconfirmed" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
+        assert card.dispatch("stop", {})["stopped"]
+    goal = call("navigate_to_pose", x=2, y=0, yaw=0)
+    for action in (None, "pause_nav", "resume_nav"):
+        if action:
+            assert "status" in call(action)
+        for card, move in base_cards:
+            assert "another card" in card.dispatch("move", move)["error"]
+            assert card.dispatch("stop_move", {}) == {"state": "idle", "stopped": False}
+    assert call("stop_nav") == {"status": "stopped"}
+    assert acp_posts.get(timeout=4)[1]["action_id"] == goal["action_id"]
+    for card, move in base_cards:
+        reply = card.dispatch("move", move)
+        card.response_sent(reply["action_id"])
+        card._proc.done.set()
+        wait_for(lambda: not card.busy())
+
+
+def test_concurrent_base_requests_accept_only_one(vmr_sensor, mcp_http, acp_posts, base_cards, monkeypatch):
+    call, _ = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    ready = threading.Barrier(3, timeout=4)
+    command = vmr_sensor.command
+
+    def submit(action, **kwargs):
+        if action == "navigate":
+            ready.wait()
+        return command(action, **kwargs)
+
+    def move(card, args):
+        ready.wait()
+        return card.dispatch("move", args)
+
+    monkeypatch.setattr(vmr_sensor, "command", submit)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        moves = [pool.submit(move, *pair) for pair in base_cards]
+        goal = call("navigate_to_pose", x=2, y=0, yaw=0)
+        results = [task.result(timeout=3) for task in moves]
+    for (card, _), result in zip(base_cards, results):
+        if "action_id" in result:
+            card.response_sent(result["action_id"])
+            card._proc.done.set()
+            wait_for(lambda: not card.busy())
+    if "action_id" in goal:
+        assert call("stop_nav") == {"status": "stopped"}
+        assert acp_posts.get(timeout=4)[1]["action_id"] == goal["action_id"]
+    assert sum("action_id" in r for r in [goal, *results]) == 1
+    assert sum("another card" in r.get("error", "") for r in [goal, *results]) == 2
+
+
+def test_submission_and_stop_timeout_keep_base_reserved(vmr_sensor, monkeypatch, base_cards):
+    reader, vmr_sensor._stop_writer = os.pipe()
+    proc = vmr_sensor._process = Mock()
+    proc.poll.return_value = None
+    vmr_sensor._completion = Mock()
+    future = Mock()
+    future.result.side_effect = FutureTimeout()
+    monkeypatch.setattr("rokae.helios.spatial_map.Future", lambda: future)
+    try:
+        with pytest.raises(RuntimeError, match="timed out"):
+            vmr_sensor.command("navigate")
+        assert [json.loads(c.args[0])["action"] for c in proc.stdin.write.call_args_list] == ["navigate", "stop_nav"]
+        assert not vmr_sensor._pending and vmr_sensor._navigation_uncertain
+        for card, move in base_cards:
+            assert "outcome unknown" in card.dispatch("move", move)["error"]
+    finally:
+        os.close(reader)
+
+
+def test_lost_submission_reply_never_reports_stopped(vmr_sensor, mcp_http, acp_posts, base_cards):
     with (vmr_sensor._sdk / "nav.py").open("a") as file:
         file.write("\ndef async_NavigateTo(params): raise ConnectionError('RPC disconnected')\n")
     call, _ = mcp_http
@@ -1185,6 +1358,10 @@ def test_lost_submission_reply_never_reports_stopped(vmr_sensor, mcp_http, acp_p
     assert "original VMR handle unavailable" in call("stop_nav")["error"]
     assert "outcome unknown" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
     assert acp_posts.empty()
+    for card, move in base_cards:
+        assert "outcome unknown" in card.dispatch("move", move)["error"]
+    assert call("stop_nav", confirm_inactive=True)["confirmed_by"] == "operator"
+    assert not vmr_sensor.base_blocker()
 
 
 def test_card_stop_releases_only_control_when_cancel_fails(vmr_sensor, mcp_http, acp_posts):
@@ -1266,7 +1443,7 @@ def test_navigation_rejects_non_numeric_inputs_before_submission(vmr_sensor, mcp
             result = control("navigate_to_pose", **{**pose, key: value})
             assert key in result["error"] and "action_id" not in result
     for action, target in (("navigate_to_pose", pose), ("navigate_to_tag", {"tag_name": "desk"})):
-        for value in (True, False, "3", None, 0, -1, float("inf")):
+        for value in (True, False, "3", None, 0, -1, 30.01, 599, float("inf")):
             result = control(action, **target, stall_timeout=value)
             assert "stall_timeout" in result["error"] and "action_id" not in result
     assert not any(call.args[0] == "navigate" for call in commands.call_args_list)
@@ -1351,7 +1528,7 @@ def test_resume_does_not_restart_motion_if_speed_setup_crosses_deadline(monkeypa
     assert nav.goal is None
 
 
-@pytest.mark.parametrize("stall_timeout", [.1, 90], ids=["stall", "operator-stop"])
+@pytest.mark.parametrize("stall_timeout", [.1, 30], ids=["stall", "operator-stop"])
 def test_missing_cancel_result_settles_without_starting_another_goal(vmr_sensor, mcp_http, acp_posts, stall_timeout):
     sdk_nav = vmr_sensor._sdk / "nav.py"
     sdk_nav.write_text(sdk_nav.read_text().replace(" def cancel():", " def cancel():\n  if x==5: return"))
@@ -1359,7 +1536,7 @@ def test_missing_cancel_result_settles_without_starting_another_goal(vmr_sensor,
     call("start")
     wait_for(lambda: vmr_sensor.payload()["state"] == "online")
     first = call("navigate_to_pose", x=5, y=0, yaw=0, stall_timeout=stall_timeout)
-    if stall_timeout == 90:
+    if stall_timeout == 30:
         assert "outcome unknown" in call("stop_nav")["error"]
     _, completion = acp_posts.get(timeout=15)
     assert (completion["action_id"], completion["status"]) == (first["action_id"], "error")
@@ -1394,7 +1571,7 @@ navigate = async_NavigateTo
 def ctrl_speed_factor(factor):
     with open({str(log)!r}, "a") as f:
         print(factor, file=f)
-    return factor != 0.4
+    return factor != 0.15
 
 def async_NavigateTo(params):
     with open({str(log)!r}, "a") as f:
@@ -1404,28 +1581,28 @@ def async_NavigateTo(params):
     control("start")
     wait_for(lambda: vmr_sensor.payload()["state"] == "online")
     control("tag_place", name="station")
-    for invalid in (-0.1, 1.1, True, "0.2", None):
+    for invalid in (-0.1, 0.201, 1.0, 1.1, True, "0.2", None):
         assert "speed_factor" in control("navigate_to_tag", tag_name="station", speed_factor=invalid)["error"]
     assert not log.exists()
-    assert "speed_factor" in control("navigate_to_pose", x=1, y=0, yaw=0, speed_factor=0.4)["error"]
-    assert log.read_text().splitlines() == ["0.4"]
+    assert "speed_factor" in control("navigate_to_pose", x=1, y=0, yaw=0, speed_factor=0.15)["error"]
+    assert log.read_text().splitlines() == ["0.15"]
     assert acp_posts.empty()
 
-    first = control("navigate_to_tag", tag_name="station", speed_factor=0.3)
-    assert first["speed_factor"] == 0.3
+    first = control("navigate_to_tag", tag_name="station", speed_factor=0.2)
+    assert first["speed_factor"] == 0.2
     assert control("pause_nav") == {"status": "paused"}
     assert control("resume_nav") == {"status": "resumed"}
     control("stop_nav")
     assert acp_posts.get(timeout=4)[1]["action_id"] == first["action_id"]
     second = control("navigate_to_pose", x=1, y=0, yaw=0)
-    assert second["speed_factor"] == 0.2
+    assert second["speed_factor"] == 0.1
     assert acp_posts.get(timeout=4)[1]["status"] == "completed"
-    for factor in (0.0, 1.0):
+    for factor in (0.0, 0.2):
         goal = control("navigate_to_pose", x=1, y=0, yaw=0, speed_factor=factor)
         assert goal["speed_factor"] == factor
         assert acp_posts.get(timeout=4)[1]["action_id"] == goal["action_id"]
     assert log.read_text().splitlines() == [
-        "0.4", "0.3", "navigate", "0.3", "navigate", "0.2", "navigate", "0.0", "navigate", "1.0", "navigate",
+        "0.15", "0.2", "navigate", "0.2", "navigate", "0.1", "navigate", "0.0", "navigate", "0.2", "navigate",
     ]
 
 
