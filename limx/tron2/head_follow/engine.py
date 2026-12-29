@@ -19,7 +19,7 @@ def speed_multiplier(value):
     return float(value)
 
 
-def tool():
+def tool(metadata=None):
     return {'name':'head_visual_follow','type':'actuator','multiInstance':False,
         'description':'连接VOP人物检测后进行平滑头部跟随；不跟随模式可暂停或复位头部。',
         'inputSchema':{'type':'object','additionalProperties':False,'properties':{
@@ -32,7 +32,8 @@ def tool():
             'speed':{'type':'string','enum':['1','0.5','2','4'],'default':'1','title':'Speed',
                 'description':'Follow speed multiplier; actual motion remains limited by feedback and the robot controller.',
                 'oneOf':[{'const':v,'title':v+'\u00d7'} for v in ('1','0.5','2','4')]},
-            'input_topic':{'type':'string','description':'由画布VOP输出连线注入；仅接受TRON2头部相机的对象话题'}},
+            'input_topic':{'type':'string','description':'由画布VOP输出连线注入；仅接受TRON2头部相机的对象话题'},
+            **(metadata or {})},
             'required':[],'x-resource':['head','arm_l','arm_r'],
             'x-action-params':{'follow':{'params':['speed']},'not_follow':{'params':['non_follow_action']}},
             'x-completion':{'background':True,'timeout':0,'silent_completion':True}},

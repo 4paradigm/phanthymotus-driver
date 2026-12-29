@@ -11,7 +11,7 @@ import aiohttp
 from aiohttp import web
 from test_sensors import settings, info, joints
 from head import HeadCompletion, arguments, tool, card_degrees, COORDINATE_CONVENTION
-from device import Adapter
+from device import Adapter, metadata_properties
 from skeleton import JOINT_NAMES
 from state import joint_state
 from vendor import MoveError, RobotReader, validate_moveh, HEAD_RAD_LIMITS
@@ -25,8 +25,8 @@ class HeadValidationTests(unittest.TestCase):
             for actual,expected in zip(card_degrees(target),(pitch,yaw)):
                 self.assertAlmostEqual(actual,expected)
             self.assertEqual(duration,5)
-        props=tool()['inputSchema']
-        self.assertEqual(set(props['properties']),{'pitch_deg','yaw_deg','time'})
+        props=tool(metadata_properties())['inputSchema']
+        self.assertEqual(set(props['properties']),{'pitch_deg','yaw_deg','time','instance_id','_trace_id'})
         self.assertEqual(props['properties']['pitch_deg']['minimum'],-60)
         self.assertEqual(props['properties']['pitch_deg']['maximum'],45)
         self.assertEqual(props['properties']['yaw_deg']['minimum'],-88)
@@ -305,10 +305,29 @@ class HeadCompletionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class HeadWireTests(unittest.IsolatedAsyncioTestCase):
+    async def test_moveh_wire_order_with_success_ack(self):
+        reader=RobotReader(settings())
+        reader.head_control_status=AsyncMock(return_value={'vr_head_follow':False})
+        async def acknowledge(body):
+            reader.head_pending[1].set_result({'result':'success'})
+        reader.ws=types.SimpleNamespace(closed=False,send_json=AsyncMock(side_effect=acknowledge))
+        pitch,yaw=math.radians(5),math.radians(-35)
+        for version,expected in ((None,[pitch,yaw]), ('mock',[pitch,yaw]),
+                                 ('robot-tron2-r-2.7.15.20261030202447',[pitch,yaw]),
+                                 ('2.7.16',[yaw,pitch]), ('2.10.0',[yaw,pitch])):
+            with self.subTest(version=version):
+                status=info()
+                if version is not None:status['data']['sw_version']=version
+                reader.accept_info(status)
+                reply=await reader.send_moveh([pitch,yaw],1)
+                self.assertEqual(reply['status'],'accepted')
+                self.assertEqual(reader.ws.send_json.await_args.args[0]['data']['joint'],expected)
+
     async def test_real_mcp_websocket_and_acp_use_head_only_and_exact_correlation(self):
-        requests=[];ack_mode=['success'];stamp=[100];head_q=[0.0,0.0];completions=[];vr_follow=[False]
+        requests=[];ack_mode=['accepted'];stamp=[100];head_q=[0.0,0.0];completions=[];vr_follow=[False]
         async def robot(request):
-            ws=web.WebSocketResponse();await ws.prepare(request);await ws.send_json(info())
+            status=info();status['data']['sw_version']='robot-tron2-r-2.7.16.20261030202447'
+            ws=web.WebSocketResponse();await ws.prepare(request);await ws.send_json(status)
             async for msg in ws:
                 body=json.loads(msg.data);requests.append(body)
                 if body['title']=='request_get_joint_state':
@@ -316,14 +335,18 @@ class HeadWireTests(unittest.IsolatedAsyncioTestCase):
                     await ws.send_json({'title':'response_get_joint_state','accid':'DACH_TRON2A_TEST','guid':body['guid'],
                         'data':joints(q=[0]*14+head_q,timestamp=stamp[0])})
                 elif body['title']=='request_moveh':
-                    ack={'title':'response_moveh','accid':'DACH_TRON2A_TEST','guid':body['guid'],'data':{'result':'success'}}
+                    ack={'title':'response_moveh','accid':'DACH_TRON2A_TEST','guid':body['guid'],
+                         'data':{'result':'accepted','time':3}}
                     await ws.send_json({**ack,'guid':'wrong'})
                     await ws.send_json({**ack,'accid':'wrong'})
                     await ws.send_json({**ack,'title':'response_movej'})
-                    if ack_mode[0]=='success':
-                        head_q[:]=body['data']['joint'];await ws.send_json(ack)
+                    if ack_mode[0]=='accepted':
+                        yaw,pitch=body['data']['joint']
+                        head_q[:]=[pitch,yaw];await ws.send_json(ack)
                     elif ack_mode[0]=='reject':
                         await ws.send_json({**ack,'data':{'result':'fail_motor'}})
+                    elif ack_mode[0]=='missing':
+                        await ws.send_json({**ack,'data':{}})
             return ws
         async def complete(request):
             payload=await request.json();completions.append(payload)
@@ -370,17 +393,21 @@ class HeadWireTests(unittest.IsolatedAsyncioTestCase):
                 with patch.dict('os.environ',{'AGENT_CORE_URL':'http://127.0.0.1:'+str(port)}),patch('completion.STABILITY_SECONDS',.05):
                     async with session.post('http://127.0.0.1:'+str(site2._server.sockets[0].getsockname()[1])+'/mcp',json={
                         'jsonrpc':'2.0','id':7,'method':'tools/call','params':{'name':'move_head','arguments':{
-                            'pitch_deg':10,'yaw_deg':12,'time':.1,'_trace_id':'trace','instance_id':'card'}}}) as response:
-                        result=(await response.json())['result'];self.assertFalse(result['isError'])
+                            'pitch_deg':10,'yaw_deg':12,'time':3,'_trace_id':'trace','instance_id':'card'}}}) as response:
+                        result=(await response.json())['result'];self.assertFalse(result['isError'],result['content'])
                         admitted=json.loads(result['content'][0]['text']);self.assertFalse(admitted['arrival_verified'])
-                    await asyncio.wait_for(adapter.head.task,2)
+                    self.assertEqual(admitted['state'],'moving')
+                    self.assertFalse(completions)
+                    await asyncio.wait_for(adapter.head.task,5)
                 writes=[p for p in requests if p['title']!='request_get_joint_state']
                 self.assertEqual(len(writes),1);self.assertEqual(writes[0]['title'],'request_moveh')
-                self.assertEqual(writes[0]['data'],{'joint':[math.radians(-10),math.radians(12)],'time':.1})
+                self.assertEqual(writes[0]['data'],{'joint':[math.radians(12),math.radians(-10)],'time':3})
                 self.assertNotIn('_trace_id',writes[0]);self.assertNotIn('instance_id',writes[0])
                 self.assertEqual(completions[0]['tool'],'move_head');self.assertEqual(completions[0]['status'],'completed')
                 self.assertEqual(completions[0]['action_id'],admitted['action_id'])
+                self.assertTrue(completions[0]['result']['vendor_acknowledged'])
                 self.assertTrue(completions[0]['result']['head_target_verified'])
+                self.assertEqual(completions[0]['result']['reported_vendor_rad'],[math.radians(-10),math.radians(12)])
                 self.assertEqual(completions[0]['result']['coordinate_convention'],COORDINATE_CONVENTION)
                 self.assertEqual(completions[0]['result']['target_pitch_deg'],10)
                 self.assertEqual(completions[0]['result']['reported_pitch_deg'],10)
@@ -398,8 +425,11 @@ class HeadWireTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(adapter.head.active)
                 self.assertEqual(before,len([p for p in requests if p['title']=='request_moveh']))
                 vr_follow[0]=False
-                ack_mode[0]='reject'
-                with self.assertRaisesRegex(MoveError,'rejected'):await reader.send_moveh([0,0],1)
+                for mode in ('reject','missing'):
+                    ack_mode[0]=mode
+                    with self.assertRaisesRegex(MoveError,'rejected') as caught:await reader.send_moveh([0,0],1)
+                    self.assertEqual(caught.exception.code,'vendor_rejected')
+                    self.assertTrue(caught.exception.motion_sent)
                 ack_mode[0]='timeout'
                 with self.assertRaisesRegex(MoveError,'unconfirmed'):await reader.send_moveh([0,0],1)
                 self.assertIsNone(reader.head_pending)

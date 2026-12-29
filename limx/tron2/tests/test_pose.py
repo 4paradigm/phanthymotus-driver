@@ -88,9 +88,10 @@ class PoseTests(unittest.IsolatedAsyncioTestCase):
             if f.get('kind')!='gripper':f.update(time=.1,hold=0)
         return plan
 
-    def test_public_schema_has_only_pose_and_actionless_acp(self):
-        t=pose.tool();s=t['inputSchema']
-        self.assertEqual(t['name'],'pose');self.assertEqual(set(s['properties']),{'pose'})
+    def test_public_schema_requires_only_pose_and_actionless_acp(self):
+        s=next(t for t in self.adapter.tools() if t['name']=='pose')['inputSchema']
+        self.assertEqual(set(s['properties']),{'pose','instance_id','_trace_id'})
+        self.assertEqual(s['required'],['pose'])
         self.assertEqual(s['x-completion'],{'timeout':480});self.assertEqual(s['x-resource'],['arm_l','arm_r','head'])
         self.assertEqual(list(s['properties']['pose']['enum']),['salute','wave','welcome'])
 

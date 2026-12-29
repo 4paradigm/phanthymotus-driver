@@ -135,7 +135,7 @@ def tool(metadata, side):
                 'x-completion': {'actions': list(MOTION_ACTIONS), 'timeout': ACP_TIMEOUT}}}
 
 
-def combined_tool():
+def combined_tool(metadata=None):
     """One customer entry; side selection never changes the two motion owners."""
     return {'name':'gripper','type':'actuator','multiInstance':False,
         'description':'Set the selected gripper gap from 0 mm (closed) to 85 mm (nominal maximum). Force is a relative level. Reaching the gap does not confirm a grasp.',
@@ -144,7 +144,8 @@ def combined_tool():
                 'side':{'type':'string','enum':['left','right'],'title':'Gripper side','description':'Select the left or right gripper.'},
                 'opening_mm':{'type':'number','minimum':0,'maximum':85,'title':'Opening (mm)','description':'Nominal gap from 0 to 85 mm. Zero is closed.'},
                 'speed':{'type':'number','exclusiveMinimum':0,'maximum':100,'description':'Relative speed, greater than 0 and up to 100.'},
-                'force':{'type':'number','minimum':0,'maximum':100,'description':'Relative force, 0–100. Values are not in newtons.'}},
+                'force':{'type':'number','minimum':0,'maximum':100,'description':'Relative force, 0–100. Values are not in newtons.'},
+                **(metadata or {})},
             'required':['side','opening_mm','speed','force'],
             # Core currently supports static resource declarations only.
             'x-resource':['arm_l','arm_r'], 'x-completion':{'timeout':ACP_TIMEOUT}}}

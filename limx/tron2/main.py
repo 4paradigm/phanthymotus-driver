@@ -32,6 +32,7 @@ import yaml
 
 def load_settings():
     from camera import CAMERA_SOURCES
+    from device import ACTUATORS, READ_ONLY_CARDS
     path = Path(os.environ.get('CONFIG_PATH', Path(__file__).with_name('config.yaml')))
     config = yaml.safe_load(path.read_text())
     if not isinstance(config, dict) or config.get('mcp_port') != 15791:
@@ -63,16 +64,16 @@ def load_settings():
     if settings['stale_after_seconds'] < settings['poll_interval_seconds']:
         raise ValueError('Stale threshold must cover the poll interval')
     plugins = config.get('plugins', {})
-    allowed = {'loco_servo_arm', 'loco_leg', 'battery','joints','joint_state', 'arm_control', 'move_head', 'pose', 'gripper', 'gripper_left', 'gripper_right','head_visual_follow'} | set(CAMERA_SOURCES)
+    allowed = ACTUATORS | READ_ONLY_CARDS
     if not isinstance(plugins, dict) or set(plugins) - allowed:
-        raise ValueError('Only TRON2 sensor, arm_control and gripper plugins may be configured')
+        raise ValueError('Only TRON2 sensor and actuator plugins may be configured')
     enabled = []
     for name, value in plugins.items():
         if not isinstance(value, dict) or type(value.get('enabled')) is not bool:
             raise ValueError('Expected boolean enabled for ' + name)
         if value['enabled']:
             enabled.append(name)
-    if not set(enabled) & ({'joints','battery','joint_state'} | set(CAMERA_SOURCES)):
+    if not set(enabled) & READ_ONLY_CARDS:
         raise ValueError('Enable at least one read-only sensor')
     if 'head_visual_follow' in enabled and (not {'camera','move_head'} <= set(enabled) or not {'joint_state','joints'} & set(enabled)):
         raise ValueError('头部跟随需要joint_state、camera和move_head')
@@ -102,12 +103,11 @@ async def identify_configuration(reader):
 
 
 async def run():
-    from device import Adapter, SENSOR_TOPICS, PORT, LOG
+    from device import Adapter, IMAGE_SOURCES, SENSOR_TOPICS, PORT, LOG
     from ros2 import JsonPublisher
-    from camera import CAMERA_SOURCES
     settings = load_settings()
     publisher = JsonPublisher([SENSOR_TOPICS[name] for name in settings['enabled_cards'] if name in SENSOR_TOPICS],
-        image_topics=[source[0] for name, source in CAMERA_SOURCES.items() if name in settings['enabled_cards']])
+        image_topics=[source[0] for name, source in IMAGE_SOURCES.items() if name in settings['enabled_cards']])
     tasks = []
     runner = None
     adapter = None
@@ -146,11 +146,12 @@ async def run():
                 for task in done:
                     task.result()
             finally:
+                await asyncio.gather(adapter.pick_place.close(), adapter.press.close(), return_exceptions=True)
                 await adapter.close_lower(shutting_down=True)
                 await adapter.arm_servo.close()
                 if adapter.follow_runtime is not None:
                     await adapter.follow_runtime.close()
-                await asyncio.gather(*(stream.close() for stream in adapter.cameras.values()))
+                await asyncio.gather(*(stream.close() for stream in adapter.streams.values()))
                 await adapter.motion.close()
                 await adapter.head.close()
                 for owner in adapter.grippers.values():
@@ -159,6 +160,8 @@ async def run():
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
     finally:
+        if adapter is not None:
+            await asyncio.to_thread(adapter.close_audio)
         if adapter is not None and adapter.follow_runtime is not None:
             await adapter.follow_runtime.close()
         if adapter is not None:

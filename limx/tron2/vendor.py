@@ -1,4 +1,4 @@
-"""Vendor WebSocket reader with explicit, correlated MoveJ calls."""
+"""Vendor WebSocket reader with explicit, correlated motion calls."""
 import asyncio
 import json
 import math
@@ -26,6 +26,20 @@ ARM_UPPER = (2.6005, 3.1940, 1.4835, .2618, 1.3963, .7854, 1.5708,
              2.6005, .2618, 3.6652, .2618, 1.7453, .7854, 1.5708)
 
 
+# LimX SDK §3.6.3: paired MoveP targets in metres, left then right.
+MOVE_P_BOUNDS = {'left': ((.250, .732), (-.213, .900), (-.673, .500)),
+                 'right': ((.250, .732), (-.900, .213), (-.673, .500))}
+
+
+def validate_movep(side, pose):
+    if (not isinstance(pose, (list, tuple)) or len(pose) != 7
+            or any(type(v) not in (int, float) or not low <= v <= high
+                   for v, (low, high) in zip(pose[:3], MOVE_P_BOUNDS[side]))
+            or any(type(v) not in (int, float) or not -1 <= v <= 1 for v in pose[3:])
+            or abs(math.hypot(*pose[3:]) - 1) > .001):
+        raise ValueError(f'Invalid {side} MoveP position or quaternion')
+
+
 # Operator requests the DACH manual/URDF limits for both axes. Pitch motion
 # was reported working on 0.7.3; yaw endpoints are not yet field-verified.
 # Preserve native vendor signs and exact degree-to-radian conversion.
@@ -36,8 +50,15 @@ HEAD_DEG_LIMITS = ((-45, 60), (-90, 90))
 HEAD_YAW_COMMAND_LIMIT_DEG = 88
 
 
+def _moveh_wire_order_yaw_first(sw_version):
+    if not isinstance(sw_version, str):
+        return False
+    match = re.search(r'(?<!\d)(\d+)\.(\d+)\.(\d+)(?!\d)', sw_version)
+    return match is not None and tuple(map(int, match.groups())) >= (2, 7, 16)
+
+
 def validate_moveh(joint, duration):
-    # Protocol order is pitch,yaw (NOT URDF traversal order). Never clamp.
+    # Internal targets and joint feedback are always pitch,yaw. Never clamp.
     limits = HEAD_RAD_LIMITS
     if not isinstance(joint, list) or len(joint) != 2:
         raise ValueError('MoveH requires exactly pitch,yaw in radians')
@@ -131,6 +152,7 @@ class RobotReader:
         self.move_pending = None
         self.head_pending = None
         self.gripper_pending = {}
+        self.movep_pending = {}
         self._pose_servo = None
         self._pose_feedback_leases = set()
         self._joint_poll_wake = None  # Create on the reader's running loop.
@@ -180,6 +202,10 @@ class RobotReader:
             self._pose_servo['error'] = 'Robot disconnected during ServoJ'
         self.connected = False
         self.ws = None
+        for title, future in self.movep_pending.values():
+            if not future.done():
+                future.set_exception(MoveError('MoveP disconnected; outcome unconfirmed',
+                                               None if title == 'response_movep' else False))
         for _, future in self.gripper_pending.values():
             if not future.done():
                 future.set_exception(MoveError('夹爪连接中断，结果未确认；不会自动重发', None))
@@ -272,7 +298,8 @@ class RobotReader:
             # ServoJ has no success response. Treat any vendor failure during
             # this owned output session as a fault, never silently ignore it.
             self._pose_servo['error'] = 'Vendor ServoJ failure notification'
-        pending = self.gripper_pending.get(body.get('guid'))
+        guid = body.get('guid')
+        pending = self.gripper_pending.get(guid) or self.movep_pending.get(guid)
         if pending and body.get('accid') == self.serial:
             expected, future = pending
             if not future.done() and body.get('title') == expected:
@@ -331,7 +358,7 @@ class RobotReader:
             self.last_error = None
             return
 
-    async def send_movej(self, q, move_time):
+    async def send_movej(self, q, move_time, *, guard=None):
         """Send once and await correlated acknowledgement; never claim arrival."""
         q, move_time = validate_movej(q, move_time)
         if not self.connected or self.ws is None or self.ws.closed or not self.serial:
@@ -347,11 +374,16 @@ class RobotReader:
         guid = str(uuid.uuid4())
         future = asyncio.get_running_loop().create_future()
         self.move_pending = (guid, future)
+
+        async def send():
+            if guard is not None:
+                guard()
+            await self.ws.send_json({'title': 'request_movej', 'accid': self.serial,
+                'guid': guid, 'timestamp': int(time.time()*1000), 'data': {'joint': q, 'time': move_time}})
+
         try:
             try:
-                await asyncio.wait_for(self.ws.send_json({'title': 'request_movej',
-                    'accid': self.serial, 'guid': guid, 'timestamp': int(time.time()*1000),
-                    'data': {'joint': q, 'time': move_time}}), 5)
+                await asyncio.wait_for(send(), 5)
             except (OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 raise MoveError('Send result unknown; do not automatically retry', None) from exc
             try:
@@ -416,6 +448,7 @@ class RobotReader:
         status = self.sample('robot_status')
         if not status['available'] or not motion_readiness(status['data'])['ready'] or self.head_pending or self.move_pending:
             raise MoveError('核对头部模式期间运动状态改变，未发送转动指令',False)
+        wire_joint = [q[1], q[0]] if _moveh_wire_order_yaw_first(status['data'].get('sw_version')) else list(q)
         if guard is not None:
             guard()  # Recheck follow ownership, deadline and feedback AFTER the awaited mode probe.
         guid = str(uuid.uuid4()); future = asyncio.get_running_loop().create_future()
@@ -425,14 +458,14 @@ class RobotReader:
             try:
                 await asyncio.wait_for(ws.send_json({'title':'request_moveh','accid':serial,
                     'guid':guid,'timestamp':int(time.time()*1000),
-                    'data':{'joint':q,'time':move_time}}), 5)
+                    'data':{'joint':wire_joint,'time':move_time}}), 5)
                 sent = True
                 reply = await asyncio.wait_for(future, self.settings['response_timeout_seconds'])
             except (OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 raise MoveError('Head send/ACK unconfirmed; no automatic retry', True if sent else None) from exc
             if self.ws is not ws or self.serial != serial or not self.connected:
                 raise MoveError('Head connection changed; result unknown', True)
-            if not isinstance(reply, dict) or reply.get('result') != 'success':
+            if not isinstance(reply, dict) or reply.get('result') not in ('success', 'accepted'):
                 raise MoveError('Vendor rejected MoveH; no arrival confirmed', True, 'vendor_rejected')
             return {'status':'accepted','motion_sent':True,'arrival_verified':False,'head_control':control}
         finally:
@@ -516,7 +549,70 @@ class RobotReader:
             data.update({side + '_opening': int(opening * 100), side + '_speed': 100, side + '_force': 50})
         return await self._gripper_request('request_set_limx_2fclaw_cmd', data, True)
 
-    async def _gripper_request(self, title, data, motion):
+    async def read_move_pose(self):
+        reply = await self._move_pose_request()
+        poses = []
+        for side in ('left', 'right'):
+            xyz, wxyz = reply.get(side + '_position'), reply.get(side + '_quat')
+            if not isinstance(xyz, list) or len(xyz) != 3 or not isinstance(wxyz, list) or len(wxyz) != 4:
+                raise ValueError('Missing paired MoveP feedback')
+            pose = [*xyz, *wxyz[1:], wxyz[0]]
+            validate_movep(side, pose)
+            norm = math.hypot(*wxyz)
+            poses.append([*xyz, *(v / norm for v in pose[3:])])
+        return poses
+
+    async def send_move_p(self, left, right, duration, token, *, guard=None):
+        if type(duration) not in (int, float) or not .1 <= duration <= 60:
+            raise MoveError('Invalid MoveP duration', False)
+        pos = []
+        for side, pose in (('left', left), ('right', right)):
+            validate_movep(side, pose)
+            pos.extend([*pose[:3], pose[6], *pose[3:6]])  # xyzw -> native wxyz
+        return await self._move_pose_request({'time': duration, 'pos': pos}, token, guard)
+
+    async def _move_pose_request(self, move=None, token=None, guard=None):
+        ws, serial = self.ws, self.serial
+        if not self.connected or ws is None or ws.closed or not serial or self.movep_pending:
+            raise MoveError('MoveP transport unavailable', False)
+        title = 'request_get_move_pose' if move is None else 'request_movep'
+        guid = str(uuid.uuid4())
+        future = asyncio.get_running_loop().create_future()
+        self.movep_pending[guid] = (title.replace('request_', 'response_', 1), future)
+
+        async def send():
+            if move is not None:
+                status = self.sample('robot_status')
+                if (token is None or token is not self._pose_servo or token.get('error')
+                        or token['ws'] is not ws or token['serial'] != serial or self.ws is not ws
+                        or self.configuration.get('mode') != 'upper_limb' or not status['available']
+                        or status['data'].get('motor') != 'OK' or not motion_readiness(status['data'])['ready']):
+                    raise MoveError('MoveP owner, connection or mode changed', False)
+                if guard is not None:
+                    guard()
+            await ws.send_json({'title': title, 'accid': serial, 'guid': guid,
+                                'timestamp': int(time.time()*1000), 'data': move or {}})
+
+        try:
+            await asyncio.wait_for(send(), 5)
+            if self._joint_poll_wake is not None:
+                self._joint_poll_wake.set()
+            reply = await asyncio.wait_for(future, self.settings['response_timeout_seconds'])
+            if (self.ws is not ws or ws.closed or self.serial != serial or not self.connected
+                    or (move is not None and (token is not self._pose_servo or token.get('error')))
+                    or not isinstance(reply, dict) or reply.get('result') != 'success'):
+                raise MoveError('MoveP rejected or unconfirmed; do not retry', move is not None)
+            return reply
+        except (OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            raise MoveError('MoveP result unknown; do not retry', None if move else False) from exc
+        finally:
+            self.movep_pending.pop(guid, None)
+            if not future.done():
+                future.cancel()
+            elif not future.cancelled():
+                future.exception()
+
+    async def _gripper_request(self, title, data, motion, guard=None):
         if (motion is True and title != 'request_set_limx_2fclaw_cmd') or \
                 (motion is False and (title != 'request_get_limx_2fclaw_state' or data != {})) or type(motion) is not bool:
             raise MoveError('不支持的夹爪协议请求', False)
@@ -527,10 +623,16 @@ class RobotReader:
         future = asyncio.get_running_loop().create_future()
         self.gripper_pending[guid] = (title.replace('request_', 'response_', 1), future)
         sent = False
+
+        async def send():
+            if guard is not None:
+                guard()
+            await ws.send_json({'title': title, 'accid': serial, 'guid': guid,
+                                'timestamp': int(time.time() * 1000), 'data': data})
+
         try:
             try:
-                await asyncio.wait_for(ws.send_json({'title': title, 'accid': serial, 'guid': guid,
-                    'timestamp': int(time.time() * 1000), 'data': data}), 5)
+                await asyncio.wait_for(send(), 5)
                 sent = True
                 reply = await asyncio.wait_for(future, self.settings['response_timeout_seconds'])
             except (OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
@@ -550,7 +652,7 @@ class RobotReader:
     async def read_gripper(self):
         return await self._gripper_request('request_get_limx_2fclaw_state', {}, False)
 
-    async def send_gripper(self, data):
+    async def send_gripper(self, data, *, guard=None):
         # This private transport accepts exactly one validated side, never a generic vendor command.
         from gripper import percentage, opening_target
         keys = set(data) if isinstance(data, dict) else set()
@@ -565,7 +667,7 @@ class RobotReader:
         status = self.sample('robot_status')
         if not status['available'] or status['data'].get('working_mode') != 'developer_mode' or status['data'].get('working_mode_valid') is not True:
             raise MoveError('需要机器人处于上层开发模式且状态反馈有效，未发送夹爪指令', False)
-        return await self._gripper_request('request_set_limx_2fclaw_cmd', data, True)
+        return await self._gripper_request('request_set_limx_2fclaw_cmd', data, True, guard)
 
     def sample(self, name):
         if name not in ('joint_state', 'robot_status', 'battery_state'):
