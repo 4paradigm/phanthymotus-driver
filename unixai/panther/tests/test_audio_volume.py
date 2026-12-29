@@ -1,16 +1,67 @@
 """Speaker volume must attenuate its own playback without changing mic PCM."""
 import queue
 import struct
+import subprocess
 import sys
+import threading
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from audio import AudioPlugin, FORMAT, _speaker_pcm, _worker
+from audio import AudioPlugin, FORMAT, _resolve_pulse, _run_pulse_probe, _speaker_pcm, _worker
 
 CONFIG = {'server': 'auto', 'uid': 1001, 'gid': 1002, 'source': 'mic', 'sink': 'speaker'}
+
+
+class PulseDiscoveryCancellationTest(unittest.TestCase):
+    def test_probe_cancellation_terminates_and_reaps_pactl(self):
+        cancel = threading.Event()
+        process = Mock()
+        process.__enter__ = Mock(return_value=process)
+        process.__exit__ = Mock(return_value=False)
+        process.communicate.side_effect = subprocess.TimeoutExpired(["pactl"], 2)
+        process.wait.return_value = 0
+        command = ["pactl", "list", "short", "sources"]
+
+        with patch("audio.subprocess.Popen", return_value=process) as popen, \
+             patch("audio._pulse_user", return_value={}), \
+             patch("audio.time.monotonic", side_effect=[0.0, 0.01, 0.02]):
+            def cancel_during_wait(*_args, **_kwargs):
+                cancel.set()
+                raise subprocess.TimeoutExpired(command, 2)
+
+            process.communicate.side_effect = cancel_during_wait
+            result = _run_pulse_probe(command, {}, 2, {"uid": 1001, "gid": 1002}, cancel)
+
+        self.assertIsNone(result)
+        popen.assert_called_once()
+        process.terminate.assert_called_once()
+        process.wait.assert_called_once_with(timeout=0.2)
+        process.kill.assert_not_called()
+
+    def test_resolve_pulse_stops_before_trying_next_candidate(self):
+        cancel = threading.Event()
+        with patch("audio.glob.glob", return_value=["/tmp/pulse-a/native", "/tmp/pulse-b/native"]), \
+             patch("audio._run_pulse_probe", return_value=None) as probe:
+            with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                _resolve_pulse({"server": "auto", "uid": 1001, "gid": 1002,
+                                "device": "mic"}, "mic", cancel=cancel)
+        probe.assert_called_once()
+
+    def test_resolve_pulse_retains_regular_timeout_fallback(self):
+        complete = subprocess.CompletedProcess(["pactl", "list", "short", "sources"],
+                                               0, "0\tmic\tmodule\ts16le 1ch 16kHz\n", "")
+        with patch("audio._run_pulse_probe", side_effect=[
+            subprocess.CompletedProcess(["pactl", "info"], 0, "", ""), complete
+        ]) as probe:
+            result = _resolve_pulse({"server": "unix:/pulse", "uid": 1001,
+                                     "gid": 1002, "device": "mic"}, "mic")
+        self.assertEqual(result["server"], "unix:/pulse")
+        self.assertEqual(probe.call_args_list[0].args[2], 1)
+        self.assertEqual(probe.call_args_list[1].args[2], 2)
+        self.assertIsNone(probe.call_args_list[0].kwargs.get("cancel"))
 
 
 class PlaybackLifecycleTest(unittest.TestCase):
@@ -45,8 +96,9 @@ class PlaybackLifecycleTest(unittest.TestCase):
             'audio_msgs.msg': SimpleNamespace(AudioChunk=object()),
         }
         with patch.dict(sys.modules, modules), patch.dict('os.environ'), \
-             patch.object(logsafe, 'install'), patch('audio._resolve_pulse', return_value={'server': 'test'}), \
-             patch('audio._pulse_user', return_value={}), patch('audio.time.sleep'), \
+             patch('audio._pulse_user', return_value={}), \
+             patch('audio._resolve_pulse', return_value={'server': 'test'}), \
+             patch('audio.time.sleep'), \
              patch('audio.subprocess.Popen', return_value=playback), patch('audio.threading.Thread'):
             _worker('speaker', '', {'server': 'test', 'device': 'test'}, commands, replies)
 

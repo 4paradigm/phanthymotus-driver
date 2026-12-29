@@ -39,6 +39,8 @@ def _report_error(key, items):
         return "invalid"
     if (code := str(items.get("ErrorCode", 0))) != "0":
         return f"ErrorCode={code}"
+    if key == "1002:6" and type(items.get("ControlUsageMode")) is int:
+        return None  # Mode feedback may arrive without a BasicStatus wrapper.
     if key in ("1002:7", "1007:3"):
         status = items.get("LocationStatus")
         return None if isinstance(status, dict) and _finite_number(status.get("Location")) else "invalid"
@@ -126,7 +128,7 @@ class BasicServerClient:
         self._message_id = 0
         self._stop = threading.Event()
         self._thread = None
-        self._reports = {}  # key -> (expiry, valid payload, error)
+        self._reports = {}  # key -> (received_at, valid payload, error)
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -152,9 +154,15 @@ class BasicServerClient:
         key = f"{body.get('Type')}:{body.get('Command')}"
         error = _report_error(key, body.get("Items")) if key in REPORT_GROUPS else None
         with self._state_lock:
-            expiry = time.monotonic() + REPORT_STALE_AFTER_S
-            self._reports[key] = (expiry, None if error else payload, error)
+            self._reports[key] = (time.monotonic(), None if error else payload, error)
         return body
+
+    def read_report(self, key: str, *, since: float, max_age: float) -> dict | None:
+        with self._state_lock:
+            received_at, payload, _ = self._reports.get(key, (0.0, None, None))
+            if received_at <= since or time.monotonic() - received_at > max_age:
+                return None
+            return payload
 
     def report(self, command: int) -> dict:
         if not self.enabled:
@@ -167,12 +175,12 @@ class BasicServerClient:
             return self._report(key, time.monotonic())
 
     def _report(self, key, now):
-        expiry, payload, error = self._reports.get(key, (None, None, None))
+        received_at, payload, error = self._reports.get(key, (None, None, None))
         if error:
             return {"state": "invalid" if error == "invalid" else "error", "report": key, "error": error}
-        if expiry is None:
+        if received_at is None:
             return {"state": "waiting", "report": key}
-        return payload if now < expiry else {"state": "stale", "report": key}
+        return payload if now - received_at < REPORT_STALE_AFTER_S else {"state": "stale", "report": key}
 
     def localization(self):
         report = self.report(7)
