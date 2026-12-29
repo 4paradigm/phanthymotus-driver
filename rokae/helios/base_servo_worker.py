@@ -74,7 +74,7 @@ def drive(nav, channel, cancel, health, max_v, max_w, stats, timeout_ms):
             return "chassis_fault"
         cmd = motion.twist(nav, vx, 0., wz)
         if time.monotonic() >= until:
-            return "expired"
+            return "command_expired"
         if cancel.is_set():
             return "stopped"
         if measured(stats, "write", nav.send_third_expected_speed, cmd) is not True:
@@ -84,7 +84,7 @@ def drive(nav, channel, cancel, health, max_v, max_w, stats, timeout_ms):
         if stats["write"] >= timeout_ms:
             return "write_timeout"
         if time.monotonic() >= until:
-            return "expired"
+            return "command_expired"
         pull = "ack"
         cancel.wait(max(0, period - (time.monotonic() - began)))
     return "stopped"
@@ -144,6 +144,8 @@ def run(nav, channel, cancel, health, max_v, max_w, *, stats=None, timeout_ms=10
 def main(fd, host, port, max_v, max_w, timeout_ms):
     motion.LOG_NAME = "base_servo"
     channel = socket.socket(fileno=int(fd))
+    # Wait at most one 10 Hz Navi period for the parent. On timeout the
+    # loop exits to zero/release instead of replaying the last command.
     channel.settimeout(0.1)
     cancel = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: cancel.set())

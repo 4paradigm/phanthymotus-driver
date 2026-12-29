@@ -43,8 +43,9 @@ imu_cameras:
   chest: {uid: gmsl2-2, frame_id: helios_gemini_chest_imu_frame}
 # Navi dry-run profile. Real operation needs verified site limits, exclusive
 # VMR access, device-side timeout protection and per-session confirmation.
-# Standard Compose forces this off. See deploy/compose.servo.yml for the
-# opt-in and the corresponding shutdown budget.
+# Configure the same topic as ActuCore Navi. Compose supplies the shutdown
+# budget (default 30 s). Live operation needs servo_stop_grace_s >= 65.
+servo_navi_topic: /actucore/navi/cmd
 servo_motion_enabled: false
 # To arm, also set measured servo_max_linear_m_s, servo_max_angular_rad_s,
 # servo_max_obs_age_ms (integer, 101..500) and servo_call_timeout_ms (integer, 1..100).

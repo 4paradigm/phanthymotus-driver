@@ -10,32 +10,25 @@ import threading
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
-from common.vendor_runtime import (
-    DriverBundle,
-    load_config,
-    make_handler,
-    resolve_namespace,
-    start_registration,
-)
-
+from common.vendor_runtime import DriverBundle, load_config, make_handler, resolve_namespace, start_registration
 from .arm_teach import ArmTeach
-from .audio import HeliosMic, HeliosSpeaker
-from .base_servo import HeliosBaseServo
+from .trajectory_teach import TrajectoryTeach
+from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
 from .camera_capture import CameraSources
-from .chassis_move import HeliosChassisMove
+from .vision_capture import VisionCapture
 from .depth import create_depth_card
-from .device import HeliosJoints
 from .estop import HeliosEstop
 from .imu import HeliosImu
-from .joint_controller import InexJointController
-from .joint_move import TOOL_NAME, HeliosJointMove
 from .odometry import HeliosOdometry, chassis_feedback
+from .joint_move import HeliosJointMove, TOOL_NAME
+from .joint_controller import InexJointController
 from .relative_move import HeliosRelativeMove
-from .trajectory_teach import TrajectoryTeach
-from .vision_capture import VisionCapture
+from .chassis_move import HeliosChassisMove
+from .base_servo import HeliosBaseServo
 from .waist import HeliosWaist
+from .audio import HeliosMic, HeliosSpeaker
 
 
 def main():

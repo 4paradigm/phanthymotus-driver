@@ -41,6 +41,7 @@ COMMAND_CAP_MS = 2 * PERIOD_MS
 NAVI_FIELDS = {"schema", "source", "seq", "stamp_ms", "obs_stamp_ms", "ttl_ms",
                "priority", "mode", "dof", "values", "control_interface"}
 TOPIC = "/actucore/navi/cmd"
+MIN_STOP_GRACE_S = 65  # Original 30 s arm budget + 30 s stop_only drain + 5 s spare.
 # Parent supervision only, never a command lease. Allow one slow bind plus
 # wake backoff, then two calls (zero, close) and terminal pipe delivery.
 ADMIT_WAIT_S = 4
@@ -68,6 +69,11 @@ def deployment(config):
         raise ValueError("SDK call timeout must fit in one Navi period")
     if enabled and timeout_ms is None:
         raise ValueError("missing SDK call timeout")
+    if enabled:
+        grace = os.environ.get("HELIOS_SERVO_STOP_GRACE_S")
+        grace = int(grace) if grace else profile.get("servo_stop_grace_s")
+        if type(grace) is not int or grace < MIN_STOP_GRACE_S:
+            raise ValueError("insufficient service shutdown budget")
     return descriptor(profile), enabled, timeout_ms
 
 
@@ -149,7 +155,8 @@ class HeliosBaseServo:
             self.call_timeout_ms = None
             self.config_error = (f"check servo speed limits, servo_call_timeout_ms (1..{PERIOD_MS}) "
                                  f"and servo_max_obs_age_ms "
-                                 f"({PERIOD_MS} < integer <= {OBS_CAP_MS}); real motion disabled")
+                                 f"({PERIOD_MS} < integer <= {OBS_CAP_MS}), "
+                                 f"servo_stop_grace_s (>= {MIN_STOP_GRACE_S}); real motion disabled")
             self.raw, self.enabled = descriptor({k: v for k, v in config.items() if not k.startswith("servo_")}), False
         self.host = config.get("odometry_sdk_host")
         self.port = str(config.get("odometry_sdk_port", 9003))
@@ -165,7 +172,16 @@ class HeliosBaseServo:
         self.closing = False
         self.shutdown_ok = False
         self.want_idle = True
-        self.state, self.topic, self.dry = "idle", TOPIC, True
+        self.state, self.dry = "idle", True
+        self.topic = os.environ.get("HELIOS_SERVO_NAVI_TOPIC") or config.get("servo_navi_topic", TOPIC)
+        if (not isinstance(self.topic, str) or len(self.topic) > 240
+                or not re.fullmatch(r"(/[A-Za-z_][A-Za-z0-9_]*)+", self.topic)):
+            self.config_error = "servo_navi_topic requires an absolute ROS topic"
+            self.enabled, self.topic = False, TOPIC
+        # Core passes only the resolved topic to a consumer. Advertise the
+        # remaining restrictions to publishers and enforce them locally.
+        self.raw["x-navi"] = {"topic": self.topic, "source": "mcp__actucore__navi",
+                              "fields": sorted(NAVI_FIELDS)}
         self.writes = 0
         self.fault = self.last = self.zeroed = self.released = self.confirmed = None
         self.stop_basis = self.recovery_error = None
@@ -190,9 +206,15 @@ class HeliosBaseServo:
             "info": ([], "只读会话状态与帧统计。error 表示会话故障，另查 stop_confirmed、zero_accepted 和 released 判断停车与交权"),
         }
         schema = action_schema(actions, {
-            "input_topic": {"type": "string", "description": f"绝对 ROS 速度话题，缺省 {TOPIC}"},
-            "input_topics": {"type": "array", "items": {"type": "string"}, "maxItems": 1,
-                             "description": "画布传入的唯一底盘速度话题"}})
+            "input_topic": {"type": "string", "enum": [self.topic], "description": "部署指定的 Navi 底盘话题"},
+            "input_topics": {"type": "array", "items": {"type": "string", "enum": [self.topic]}, "maxItems": 1},
+            "dry_run": {"type": "boolean", "default": True, "description": "启动时仅校验，不控制底盘"},
+            "confirm_motion": {"type": "boolean", "description": "现场人员确认本次实控启动或恢复"},
+            "confirm_exclusive": {"type": "boolean", "description": "retry_stop 前人工核实本次排他停车"},
+            "confirm_control_free": {"type": "boolean", "description": "recover 前人工核实控制权空闲"}})
+        # The raw MCP schema also covers canvas and operator calls. Only the
+        # two actions in x-action-params become Agent Core model tools.
+        schema["properties"]["action"]["enum"].extend(["start", "stop", "resume", "retry_stop", "recover"])
         # Operator recovery uses the raw MCP call and polls info by retry_id.
         # No split model action or ACP pending entry exists for that path.
         schema["x-action-params"]["info"]["readOnly"] = True
@@ -201,7 +223,7 @@ class HeliosBaseServo:
             "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                         "on_interrupt_all": {"action": "pause"}}})
         card = tool(self.PREFIX, "actuator", "执行官方 Navi 连续速度，前进 m/s、偏航 rad/s，默认空跑。",
-                    schema, topic_in=[{"format": "control/velocity", "default_topic": TOPIC}])
+                    schema, topic_in=[{"format": "control/velocity", "default_topic": self.topic}])
         card["control_interface"] = copy.deepcopy(self.raw)
         return card
 
@@ -284,13 +306,15 @@ class HeliosBaseServo:
         self.next_frame = 0.
 
     def _check_target(self, frame):
+        profile = self.raw["x-navi"]
+        if frame.get("source") != profile["source"]:
+            raise ValueError("unexpected source: only ActuCore Navi base commands are supported")
         for key in frame:
-            if key not in NAVI_FIELDS:
+            if key not in profile["fields"]:
                 label = key if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,47}", key) else "<invalid>"
                 raise ValueError(f"unsupported Navi field: {label}")
         # Core passes the descriptor through unchanged. Navi echoes it every 50 commands.
-        if (frame.get("source") != "mcp__actucore__navi"
-                or frame.get("control_interface", self.raw) != self.raw):
+        if frame.get("control_interface", self.raw) != self.raw:
             raise ValueError("expected negotiated Navi base command")
         # The wire contract forbids requesting reverse, lateral motion or speeds
         # beyond the negotiated caps even when a step clamp could mask them.
@@ -507,32 +531,31 @@ class HeliosBaseServo:
                     raise ValueError("stop before restarting, resume only from paused")
                 if self.thread and self.thread.is_alive():
                     raise ValueError("session is still stopping")
-                topic, dry = self.topic, self.dry
+                dry = self.dry
                 if action == "start":
                     topics = args.get("input_topics", [])
                     if not isinstance(topics, list) or len(topics) > 1:
                         raise ValueError("expected one Navi topic")
-                    topic = args.get("input_topic", topics[0] if topics else TOPIC)
+                    topic = args.get("input_topic", topics[0] if topics else self.topic)
                     dry = args.get("dry_run", True)
                     if topics and topics[0] != topic:
                         raise ValueError("conflicting Navi topics")
-                    if (not isinstance(topic, str) or len(topic) > 240
-                            or not re.fullmatch(r"(/[A-Za-z_][A-Za-z0-9_]*)+", topic)):
-                        raise ValueError("absolute input_topic required")
+                    if topic != self.topic:
+                        raise ValueError(f"expected configured Navi input {self.topic}")
                     if type(dry) is not bool:
                         raise ValueError("dry_run must be boolean")
                 if not dry and (not self.enabled or args.get("confirm_motion") is not True):
                     raise ValueError(self.config_error or "requires a verified deployment and confirm_motion=true")
-                self._begin(topic, dry, cleanup)
+                self._begin(dry, cleanup)
                 return self._info()
             except (ValueError, TypeError, RuntimeError, ImportError, OSError) as exc:
                 return {"state": "error", "error": str(exc)}
 
-    def _begin(self, topic, dry, cleanup):
+    def _begin(self, dry, cleanup):
         session = threading.Event()
         self.resting = None if dry else self.relative.reserve_servo(session)
-        previous = self.topic, self.dry, self.last_seq
-        self.topic, self.dry = topic, dry
+        previous = self.dry, self.last_seq
+        self.dry = dry
         if self.state == "idle":
             self.last_seq = -1
         self.cancel = session
@@ -548,7 +571,7 @@ class HeliosBaseServo:
             self.thread = threading.Thread(target=self._run, name="helios-base-servo", daemon=True)
             self.thread.start()
         except Exception:
-            self.topic, self.dry, self.last_seq = previous
+            self.dry, self.last_seq = previous
             self.cancel.set()
             self.state = "idle"
             self.thread = None

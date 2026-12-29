@@ -172,16 +172,19 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 ### 视觉导航底盘伺服 `base_servo`
 
+**部署前先核对关闭路径。** 已核对的 Core 停止接口只留 5 秒，移除或重新部署可能强制删除容器，均可绕过 Compose 宽限。若无法限制这些操作并保证受控关闭至少 65 秒，保持实控关闭。见[人工恢复与关闭服务](#人工恢复与关闭服务)。
+
 模型工具列表只提供 `pause` 与只读 `info`。画布通过驱动直接调用 `start`、`stop` 和 `info`。实控启用、恢复、重试停车和解除锁定须由获授权的现场人员核实条件后直接调用。工具列表只限制模型能看到的动作，仍需限制驱动接口的直接访问权限。
 
 把同一个前视 `camera_rgb` 实例同时接给 `vop` 与 `visual_depth`，将检测结果、深度图和本底盘 `loco_state` 的 `state/odom` 接到 ActuCore `navi`。从 Navi 的 `cmd` 输出（端口 0，`control/velocity`）单独连到本卡。不要同时接入速度预览卡。原生深度与 RGB 是不同光学来源，直接接入前须做时间同步和空间配准。应在目标范围内独立核验深度、视场角及车体净距。
 
 - `info` 在未启动时就提供 `control_interface`。接收 `motus.control/1` 的六轴 `twist`，顺序为 `vx vy vz wx wy wz`，坐标系为 `base_link`。只接受前进速度 `vx`（m/s）和左右偏航 `wz`（rad/s），禁止横移和倒车。输入源为官方 `mcp__actucore__navi`。
-- `start(input_topic, dry_run, confirm_motion)` 按画布实际话题订阅，也接受单元素 `input_topics`，多个话题或两种写法冲突时拒绝启动。缺省话题为 `/actucore/navi/cmd`。每次 start 默认 `dry_run=true`，不占底盘、不启动 SDK 工作者。项目启动后先核对 `info`，再由 Navi 选择目标并执行 `navigate_to`。本卡不发起目标搜索。画布自动启动默认空跑。切换实控前先取消旧目标，单独停止空跑会话，确认 `idle` 后按原话题显式启动实控。等待 `ready` 后才允许发送新目标。3 秒内没有首个有效帧会退出控速。
+- 驱动在工具描述及 `info.control_interface` 的 `x-navi` 中声明话题、来源和允许的字段。这是本卡的输入限制。Core 按 `control/velocity` 接线，只传入话题，不验证发送方。VLA 和头部输出不适用。缺省话题为 `/actucore/navi/cmd`，定制时将 `HELIOS_SERVO_NAVI_TOPIC` 或 `servo_navi_topic` 与上游配置为同一绝对话题。确保该话题只有一个获准的发布者，帧内来源不提供身份认证。
+- `start(input_topic, dry_run, confirm_motion)` 仅允许部署指定的话题，也接受单元素 `input_topics`。多话题、话题不符或两种写法冲突时在订阅与申请控制权前拒绝。每次 start 默认 `dry_run=true`，不占底盘、不启动 SDK 工作者。项目启动后先核对 `info`，再由 Navi 选择目标并执行 `navigate_to`。本卡不发起目标搜索。画布自动启动默认空跑。切换实控前先取消旧目标，单独停止空跑会话，确认 `idle` 后按原话题显式启动实控。等待 `ready` 后才允许发送新目标。3 秒内没有首个有效帧会退出控速。
 - 实控启动立即返回 `loading`，表示正在核对静止反馈和控速准入。此时不接受速度。轮询 `info` 直到 `ready` 再发目标。停止请求返回 `stopping` 时仍保留底盘占用，停稳并交权后才返回 `idle`（暂停为 `paused`）。会话故障和物理停车分开判断，`pause` 保留故障。
-- 正常到达时 Navi 先发零速帧，随后静默。收到该帧且停稳交权后伺服进入 `paused`，目标是否到达以 Navi 结果为准。若末帧丢失或仅取消上游，最后一条非零命令可能到期。此时 `state=error`、`error=command_expired` 或 `expired` 表示速度流异常结束。若 `zero_accepted`、`released`、`stop_confirmed` 均为真，已确认停车与交权。保留故障供排查，显式 `stop` 确认故障后方可重新启动，不可直接 `resume`。
+- 正常到达时 Navi 先发零速帧，随后静默。收到该帧且停稳交权后伺服进入 `paused`，目标是否到达以 Navi 结果为准。若末帧丢失或仅取消上游，最后一条非零命令可能到期。此时 `state=error`、`error=command_expired` 表示速度流异常结束，父进程和 SDK 工作者先发现到期均按此报告。若 `zero_accepted`、`released`、`stop_confirmed` 均为真，已确认停车与交权。保留故障供排查，显式 `stop` 确认故障后方可重新启动，不可直接 `resume`。
 - `stop_confirmed=false` 表示尚未确认停车。若最终为 `stop_unconfirmed`，即使已收到零速和释放回执也保持锁定，按下文人工核验。`stop_confirmed=null` 不提供物理停稳证明。无论会话状态如何，都不能用单个状态名代替回执与反馈。
-- 只接受官方 Navi 的单帧六轴速度消息和可选的协商描述回显，详见[字段清单](../../README_dev.md#message)。扩展字段会被拒绝，只报告首个字段名，超长或非标准标识符以 `<invalid>` 代替。未协商的扩展字段、不同的描述、倒车、非零侧移或超出协商上限的原始请求均拒绝。该输入约束在步长处理前生效，避免将异常请求截成一次合法前进。ControlSink 负责帧格式、时效、同会话序号、仲裁、步长及输出硬限位。恢复后保留上一会话的序号下限，突发缓存按待提交帧序号更新。
+- 只接受官方 Navi 的单帧六轴速度消息。顶层字段限于 `schema`、`source`、`seq`、`stamp_ms`、`obs_stamp_ms`、`ttl_ms`、`priority`、`mode`、`dof`、`values` 和可选的 `control_interface` 原样回显。每帧检查来源并拒绝 `chunk`、`gripper` 等扩展，只报告首个字段名，超长或非标准标识符以 `<invalid>` 代替。未协商的扩展字段、不同的描述、倒车、非零侧移或超出协商上限的原始请求均拒绝。该输入约束在步长处理前生效，避免将异常请求截成一次合法前进。ControlSink 负责帧格式、时效、同会话序号、仲裁、步长及输出硬限位。恢复后保留上一会话的序号下限，突发缓存按待提交帧序号更新。
 - 官方 Navi 的 `control_stream.negotiate.ttl_ms` 按两个周期协商指令有效期。10 Hz 下每周期 100 ms，本卡将指令上限和断流看门狗均限定为 200 ms。超过此值的指令被拒绝，较短有效期和观测剩余时间优先生效。200 ms 是软件时限，不能据此推断物理制动时间。允许的未来时差仍为 30 ms。每步按相对移动的线加速度 0.4 m/s²、角加速度 45°/s² 除以 10 Hz，分别限制为 0.04 m/s 和约 0.07854 rad/s。突发非零帧仅保留最新候选，零速优先。实控进程沿用相对移动的 SDK 刷新频率，每次写入前检查剩余有效期。过期或断流不续发旧速度。
 - 空跑默认按 Navi 的 500 ms 上限检查观测。实控须按本机链路核验并显式配置 `servo_max_obs_age_ms`（整数，100 < 值 ≤ 500）。以非零帧提交时刻减 `obs_stamp_ms` 计算年龄，含排队时间。剩余观测有效期须大于一个 10 Hz 周期（100 ms），否则拒绝本帧，不续期、不重放缓存。以 500 ms 为例，年龄达到 400 ms 即拒绝非零帧。零速不受该余量要求限制，仍做协议与时效校验。通过检查后，真实可执行时长仍取指令与观测剩余有效期的较小值。
 - `info.peak_obs_age_ms` 为本次启动或恢复后提交的非零候选帧最大观测年龄，无样本时为空。`dropped` 统计已判定过期、重复或乱序等丢帧，其中因观测余量不足丢弃的非零帧计入 `obs_drops`。`rejected` 统计契约、限值拒绝与提交被中止的帧。`first_rejection` 只保留首次拒绝或中止原因，不被日常丢帧占用。突发时被替换的待提交帧没有提交判定，不能用接收数减去通过数推算拒绝数。Navi 可能在上游忽略旧观测或发出零速。未收到非零帧时需同时检查视觉输入与 Navi 决策，不能只凭零拒绝判定时效合格。
@@ -200,7 +203,7 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 #### 人工恢复与关闭服务
 
-仅限获授权的现场人员在满足上述条件后使用 Agent Core 的 `POST /api/mcp/<mcp_id>/call`。选择当前驱动实例，正文为 `{"tool":"base_servo","arguments":{"action":"info"}}`，读取返回内容中的状态。人工动作使用同一入口，按下表替换 `arguments`。模型的拆分工具及只接受其动作枚举的客户端均不提供这两个动作。该直接接口不登记 ACP 等待项。
+仅限获授权的现场人员在满足上述条件后使用 Agent Core 的 `POST /api/mcp/<mcp_id>/call`。选择当前驱动实例，正文为 `{"tool":"base_servo","arguments":{"action":"info"}}`，读取返回内容中的状态。人工动作使用同一入口，按下表替换 `arguments`。驱动原始工具声明完整的动作和确认参数。Core 按 `x-action-params` 拆分给模型的工具仅包含 `pause` 和 `info`。该直接接口不登记 ACP 等待项。
 
 | 已独立核实的条件 | arguments | 结果核对 |
 |---|---|---|
@@ -211,13 +214,13 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 停服务前先取消上游目标并停止本卡及其他执行卡。实控后核实零速、交权和持续停稳，任何一项未知均不得靠容器操作恢复。驱动关闭时先拒绝新伺服会话和恢复，并通知伺服停止，再按原顺序清理各卡和 ROS。公共框架会记录单卡停止异常并继续清理。若伺服线程未按时退出或停车未确认，珞石入口在清理完成后以非零状态退出。退出码 0 也不能证明现场停稳。强制终止可能丢失回执，自动重启不会保留进程内互斥。
 
-标准 `deploy/service.yml` 固定关闭伺服实控，沿用 30 秒关闭宽限。只有在获准且已核实关闭流程的现场，才可在基础 Compose 后叠加 [deploy/compose.servo.yml](deploy/compose.servo.yml)。该覆盖为整个服务预留 65 秒，涵盖原有机械臂 30 秒、停车重试 30 秒和调度余量 5 秒。重试等待含子进程 25 秒、反馈复查 2.5 秒与启动清理余量 2.5 秒。使用覆盖后即使仍空跑也适用 65 秒，正常退出无需等满。
+标准 `deploy/service.yml` 默认关闭实控，沿用 30 秒关闭宽限。`HELIOS_SERVO_STOP_GRACE_S` 同时设置整个服务的 Compose 宽限及驱动读取的秒数。不可低于机械臂所需的 30 秒。获准实控时须设为至少 65 的整数，覆盖机械臂 30 秒、停车重试 30 秒及调度余量 5 秒。重试等待含子进程 25 秒、反馈复查 2.5 秒与启动清理余量 2.5 秒。正常退出无需等满。
 
 **外层限制**　已核对的 [Agent Core 驱动管理接口](https://github.com/4paradigm/phanthymotus/blob/f807940216e40247652095858c99411080be1439/agent-core/src/api/drivers.py#L573-L595)停止容器只给 5 秒，移除及[重新部署](https://github.com/4paradigm/phanthymotus/blob/f807940216e40247652095858c99411080be1439/agent-core/src/api/drivers.py#L439-L457)可能强制移除容器。仅修改 Compose 不能延长这些路径。现场须核对实际版本、限制此类操作并保证正常关闭路径至少留足 65 秒。无法保证时保持实控关闭。
 
 **实控限制**　发布配置 `servo_motion_enabled: false`。空跑上限 0.1 m/s 和 0.25 rad/s 仅用于离线验证。只有在独立验证 VMR 排他、底盘自身断流停车、健康和急停、可用空间、反馈时效和制动距离后，才可在经批准的部署配置中启用并明确设置 `servo_max_linear_m_s`、`servo_max_angular_rad_s`、`servo_max_obs_age_ms` 和 `servo_call_timeout_ms`。两项速度限值还受定时移动和相对移动速度上限约束。伺服、定时移动各有独立开关，开启其中一张卡不会启用另一张。没有通过画布永久开启实控的选项。实控启动要求本次指定 `dry_run=false` 且 `confirm_motion=true`，恢复亦需重新确认。直接调用的并发保护仅覆盖同一进程的定时移动、相对移动和本卡。外部导航、回充、跟随或其他 Driver 仍须独立排除。SDK 调用挂起或整机断电时，软件看门狗无法保证物理制动。
 
-标准部署仅允许空跑。叠加伺服覆盖文件后，`HELIOS_SERVO_MOTION_ENABLED` 仍默认关闭，仅 `1` 可启用。以下四项可在空跑时预先核对，包括 `HELIOS_SERVO_MAX_LINEAR_M_S`（m/s）、 `HELIOS_SERVO_MAX_ANGULAR_RAD_S`（rad/s）、`HELIOS_SERVO_MAX_OBS_AGE_MS`（ms）和 `HELIOS_SERVO_CALL_TIMEOUT_MS`（ms）。四项限值为空时沿用文件配置。未明确配置两项速度限值、观测年龄上限及 SDK 调用超时，或数值非法时保持空跑，检查 `info.config_error`。启用后仍须核对 `info.motion_enabled`、实际限值和本次实控确认。切勿用定时移动开关或空跑示例值替代现场确认。
+标准部署在 Compose 解析时读取 `HELIOS_SERVO_MOTION_ENABLED`，默认 `0`，仅 `1` 可申请启用。关闭宽限不足 65 秒时即使开关打开也禁止实控。以下四项可在空跑时预先核对，包括 `HELIOS_SERVO_MAX_LINEAR_M_S`（m/s）、 `HELIOS_SERVO_MAX_ANGULAR_RAD_S`（rad/s）、`HELIOS_SERVO_MAX_OBS_AGE_MS`（ms）和 `HELIOS_SERVO_CALL_TIMEOUT_MS`（ms）。四项限值为空时沿用文件配置。未明确配置两项速度限值、观测年龄上限及 SDK 调用超时，或数值非法时保持空跑，检查 `info.config_error`。启用后仍须核对 `info.motion_enabled`、实际限值和本次实控确认。切勿用定时移动开关或空跑示例值替代现场确认。
 
 ### 定时移动 `base_drive`
 

@@ -18,11 +18,12 @@ from rokae.helios.relative_move import HeliosRelativeMove
 
 DRIVER = Path(__file__).resolve().parents[1] / "rokae/helios"
 LIVE = {"servo_motion_enabled": True, "servo_max_linear_m_s": 0.1, "servo_max_angular_rad_s": 0.25,
-        "servo_max_obs_age_ms": 500, "servo_call_timeout_ms": 80}
+        "servo_max_obs_age_ms": 500, "servo_call_timeout_ms": 80, "servo_stop_grace_s": 65}
 
 
 @pytest.fixture(autouse=True)
 def isolate_servo_config(monkeypatch):
+    monkeypatch.delenv("HELIOS_SERVO_NAVI_TOPIC", raising=False)
     for key in LIVE:
         monkeypatch.delenv("HELIOS_" + key.upper(), raising=False)
 
@@ -91,7 +92,9 @@ def test_model_actions_cannot_arm_resume_or_attest_for_operator():
     card = make(LIVE)
     bundle = DriverBundle([card])
     schema = card.get_tool()["inputSchema"]
-    assert set(schema["properties"]["action"]["enum"]) == {"pause", "info"}
+    assert {"start", "stop", "resume", "retry_stop", "recover"} <= set(schema["properties"]["action"]["enum"])
+    for name in ("dry_run", "confirm_motion", "confirm_exclusive", "confirm_control_free"):
+        assert schema["properties"][name]["type"] == "boolean"
     assert set(schema["x-action-params"]) == {"pause", "info"}
     assert schema["x-action-params"]["info"]["readOnly"] is True
     assert all(not spec["params"] for spec in schema["x-action-params"].values())
@@ -255,9 +258,9 @@ def test_deployment_age_limit_applies_before_motion_and_survives_descriptor_echo
 def test_dry_run_lifecycle_no_sdk_and_no_old_frames(monkeypatch):
     card = make()
     monkeypatch.setattr(card, "_live", lambda: pytest.fail("unexpected SDK"))
-    assert card.dispatch("start", {"input_topic": "/test/cmd"})["state"] == "ready"
+    assert card.dispatch("start", {"input_topic": servo.TOPIC})["state"] == "ready"
     old = card.cancel
-    assert card.relative._servo_cancel is None
+    assert not card.relative.busy()
     card.dispatch("pause", {})
     card.thread.join(1)
     msg = frame()
@@ -278,7 +281,7 @@ def test_invalid_starts_do_not_subscribe(config, args):
     card = make(config)
     card._subscribe = lambda _: pytest.fail("subscription started")
     assert card.dispatch("start", args)["state"] == "error"
-    assert card.relative._servo_cancel is None
+    assert not card.relative.busy()
     assert card.dry and card.topic == servo.TOPIC
 
 
@@ -383,7 +386,7 @@ def test_irregular_parent_exit_stops_and_releases(monkeypatch):
     assert nav.calls == ["acquire", (.06, -.1), (0., 0.), "release"]
 
 
-@pytest.mark.parametrize("duration,remaining,expected", [(.001, .0005, "expired"), (.09, .18, "write_timeout")])
+@pytest.mark.parametrize("duration,remaining,expected", [(.001, .0005, "command_expired"), (.09, .18, "write_timeout")])
 def test_write_crossing_lease_is_distinct_from_sdk_timeout(clock, monkeypatch, duration, remaining, expected):
     nav = Nav()
     send = nav.send_third_expected_speed
@@ -410,7 +413,7 @@ def test_no_replay_after_expiry_or_cancel_during_acquire(monkeypatch):
         if cancelled:
             nav.set_third_speed_ctrl = lambda event=event: event.set() or True
         reason, zero, release = worker.run(nav, None, event, lambda: True, .1, .25)
-        assert (reason, zero, release) == ("stopped" if cancelled else "expired", True, True)
+        assert (reason, zero, release) == ("stopped" if cancelled else "command_expired", True, True)
         assert nav.calls[-2:] == [(0., 0.), "release"] and (.1, .2) not in nav.calls
 
 
@@ -782,7 +785,7 @@ def close_third_speed_ctrl():
             if failure == "unsettled":
                 assert info["released"] and info["zero_accepted"] and info["error"] == "stop_unconfirmed"
             assert info["stop_confirmed"] is False
-            assert info["state"] == "error" and card.relative._servo_cancel is not None
+            assert info["state"] == "error" and card.relative.busy()
             assert card.dispatch("resume", {"confirm_motion": True})["state"] == "error"
             assert card.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
             assert "error" in card.relative.dispatch("move", {"x_m": .1})
@@ -816,7 +819,7 @@ def close_third_speed_ctrl():
             assert log.read_text() == before + "".join(e + "\n" for e in events)
         else:
             assert info["stop_confirmed"] and info["released"] and info["zero_accepted"], info
-            assert card.relative._servo_cancel is None
+            assert not card.relative.busy()
             if failure == "stream":
                 assert info["state"] == "error" and info["error"] == "command_expired"
                 assert info["stop_basis"] == "released" and info["stop_confirmed"] is True
@@ -958,7 +961,7 @@ def test_stop_during_start_never_acquires(monkeypatch):
     assert card.dispatch("stop", {})["state"] == "stopping"
     finish.set()
     card.thread.join(1)
-    assert card.state == "idle" and card.relative._servo_cancel is None
+    assert card.state == "idle" and not card.relative.busy()
 
 
 def test_mock_ros_wiring_and_silent_watchdog(monkeypatch):
@@ -984,7 +987,7 @@ def test_mock_ros_wiring_and_silent_watchdog(monkeypatch):
     executor = SimpleNamespace(add_node=lambda _: calls.append("add"), remove_node=lambda _: calls.append("remove"))
     ros = SimpleNamespace(executor_core=executor, ctx_core=None)
     card = servo.HeliosBaseServo({}, "offline", ros, HeliosRelativeMove({}), SimpleNamespace(payload=sample))
-    assert card.dispatch("start", {"input_topic": "/connected/navi"})["state"] == "ready"
+    assert card.dispatch("start", {"input_topic": servo.TOPIC})["state"] == "ready"
     try:
         time.sleep(.005)
         card.node.callback(SimpleNamespace(data=frame(ttl_ms=100)))
@@ -993,7 +996,7 @@ def test_mock_ros_wiring_and_silent_watchdog(monkeypatch):
         assert card.last["verdict"] == "hold" and card.writes == 0
     finally:
         card.stop()
-    assert calls == ["add", "/connected/navi", "remove", "destroy"]
+    assert calls == ["add", servo.TOPIC, "remove", "destroy"]
 
 
 def test_failed_subscription_releases_reservation():
@@ -1004,7 +1007,7 @@ def test_failed_subscription_releases_reservation():
 
     card._subscribe = raise_error
     assert card.dispatch("start", {"dry_run": False, "confirm_motion": True})["state"] == "error"
-    assert card.relative._servo_cancel is None and card.thread is None
+    assert not card.relative.busy() and card.thread is None
     assert card.dry and card.topic == servo.TOPIC
 
 
@@ -1078,6 +1081,24 @@ def test_timed_request_interrupts_servo_without_queuing_or_false_stop(action):
     assert card.relative.busy()
     card.relative.release_servo(token)
     assert not card.relative.busy() and not drive.busy()
+
+
+def test_reservations_are_scoped_to_base_owner_and_session():
+    card, other = make(LIVE), make(LIVE)
+    drive = timed_peer(card)
+    token, next_token = threading.Event(), threading.Event()
+    card.relative.reserve_servo(token)
+    other.relative.reserve_servo(next_token)
+    drive.release_servo(token)
+    with pytest.raises(ValueError, match="busy"):
+        drive.reserve_servo(next_token)
+    card.relative.release_servo(token)
+    card.relative.reserve_servo(next_token)
+    card.relative.release_servo(token)
+    assert card.relative.busy() and other.relative.busy()
+    card.relative.release_servo(next_token)
+    assert not card.relative.busy() and other.relative.busy()
+    other.relative.release_servo(next_token)
 
 
 def test_race_only_one_of_three_cards_can_acquire():
@@ -1180,7 +1201,7 @@ def test_canvas_topic_is_only_changed_after_admission():
     card = make()
     assert "error" in card.dispatch("start", {"input_topic": "/other", "dry_run": False})
     assert card.topic == servo.TOPIC and card.dry
-    assert card.dispatch("start", {"input_topics": ["/cmd"]})["input_topic"] == "/cmd"
+    assert card.dispatch("start", {"input_topics": [servo.TOPIC]})["input_topic"] == servo.TOPIC
     card.stop()
 
 
@@ -1213,6 +1234,20 @@ def test_no_first_command_cancels_live_session(clock):
 @pytest.mark.parametrize("value", [None, math.nan, math.inf, True])
 def test_unusable_feedback_cannot_prove_stop(clock, value):
     assert not servo.stationary(lambda: dict(sample(), position=[value, 0., None]))
+
+
+@pytest.mark.parametrize("feedback", [{"velocity": [1e-8, 0., None]}, {"velocity": [0., -1e-8, None]},
+                                      {"yaw_speed": 1e-8}])
+def test_nonzero_feedback_is_not_a_confirmed_stop(clock, feedback):
+    assert not servo.stationary(lambda: dict(sample(), **feedback))
+
+
+def test_reject_raw_overspeed_before_slew_limiting_or_consuming_sequence(clock):
+    card = active()
+    card._receive(frame(1, [5., 0, 0, 0, 0, 0]), card.cancel)
+    assert card.rejected == 1 and card.output == servo.ZERO and card.pending is None
+    card._receive(frame(1), card.cancel)
+    assert card.accepted == 1 and card.output[0] > 0
 
 
 def test_limit_rejection_does_not_extend_a_live_command(clock):
@@ -1359,9 +1394,9 @@ def test_driver_shutdown_reserves_arm_and_servo_time_and_rejects_new_work(monkey
         card.stop()
     assert not card.shutdown_ok
     assert servo.RETRY_TIMEOUT_S + 2.5 < waits[0] <= 30
-    override = yaml.safe_load((DRIVER / "deploy/compose.servo.yml").read_text())["services"]["rokae-helios"]
-    assert service["stop_grace_period"] == "30s"
-    assert waits[0] + 30 + 5 <= int(override["stop_grace_period"].removesuffix("s"))
+    assert waits[0] + 30 + 5 <= servo.MIN_STOP_GRACE_S
+    assert service["stop_grace_period"] == "${HELIOS_SERVO_STOP_GRACE_S:-30}s"
+    assert "HELIOS_SERVO_STOP_GRACE_S=${HELIOS_SERVO_STOP_GRACE_S:-30}" in service["environment"]
     assert card.relative.busy()
     card.thread = card.retry_id = None
     monkeypatch.setattr(card, "_stop_only", lambda: pytest.fail("new worker during shutdown"))
@@ -1552,12 +1587,53 @@ def test_ros_teardown_never_waits_for_callback_under_session_lock(startup_failur
     assert detached == [True, "destroyed"] and card.node is None and not card.received
 
 
+@pytest.mark.parametrize("grace", [None, "30", "64", "65.0", "fast"])
+def test_short_or_missing_service_grace_blocks_admission(monkeypatch, grace):
+    if grace is not None:
+        monkeypatch.setenv("HELIOS_SERVO_STOP_GRACE_S", grace)
+    config = dict(LIVE)
+    del config["servo_stop_grace_s"]
+    card = make(config)
+    assert not card.enabled and "servo_stop_grace_s" in card.config_error
+    assert card.dispatch("start", {"dry_run": False, "confirm_motion": True})["state"] == "error"
+    assert not card.relative.busy() and not card.thread
+
+
+@pytest.mark.parametrize("topic", ["/actucore/vla/cmd", "/actucore/navi/head_cmd", "/other"])
+@pytest.mark.parametrize("dry", [True, False])
+def test_wrong_command_topic_refused_before_subscription_or_control(topic, dry):
+    card = make(LIVE)
+    card._subscribe = lambda _: pytest.fail("unexpected subscription")
+    reply = card.dispatch("start", {"input_topic": topic, "dry_run": dry, "confirm_motion": True})
+    assert reply["state"] == "error" and "Navi" in reply["error"]
+    assert not card.relative.busy() and not card.thread
+
+
+def test_configured_navi_input_matches_advertisement_and_checks_sender(monkeypatch):
+    topic = "/vision/navigation"
+    monkeypatch.setenv("HELIOS_SERVO_NAVI_TOPIC", topic)
+    card = make()
+    tool = card.get_tool()
+    assert tool["topic_in"][0]["default_topic"] == topic
+    assert tool["inputSchema"]["properties"]["input_topic"]["enum"] == [topic]
+    contract = tool["control_interface"]["x-navi"]
+    assert contract["source"] == "mcp__actucore__navi" and contract["topic"] == topic
+    assert "chunk" not in contract["fields"]
+    assert card.dispatch("start", {"input_topics": [topic]})["state"] == "ready"
+    try:
+        card._receive(frame(source="mcp__actucore__vla", chunk={"index": 0, "size": 1}), card.cancel)
+        info = card.dispatch("info", {})
+        assert info["rejected"] == 1 and info["accepted"] == 0
+        assert "source" in info["first_rejection"]["reason"]
+    finally:
+        card.stop()
+
+
 def test_service_opt_in_requires_independent_session_confirmation(monkeypatch):
     service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["rokae-helios"]
     config = yaml.safe_load((DRIVER / "config.yaml").read_text())
-    assert "HELIOS_SERVO_MOTION_ENABLED=0" in service["environment"]
-    override = yaml.safe_load((DRIVER / "deploy/compose.servo.yml").read_text())["services"]["rokae-helios"]
-    assert override["environment"]["HELIOS_SERVO_MOTION_ENABLED"] == "${HELIOS_SERVO_MOTION_ENABLED:-0}"
+    assert "HELIOS_SERVO_MOTION_ENABLED=${HELIOS_SERVO_MOTION_ENABLED:-0}" in service["environment"]
+    monkeypatch.setenv("HELIOS_SERVO_STOP_GRACE_S", "65")
     monkeypatch.setenv("HELIOS_SERVO_MOTION_ENABLED", "1")
     for key, value in (("MAX_LINEAR_M_S", ".04"), ("MAX_ANGULAR_RAD_S", ".12"),
                        ("MAX_OBS_AGE_MS", "420"), ("CALL_TIMEOUT_MS", "80")):
@@ -1579,6 +1655,7 @@ def test_service_opt_in_requires_independent_session_confirmation(monkeypatch):
 @pytest.mark.parametrize("bad", ["", "nan", "inf", "-1", "0", "fast"])
 def test_partial_or_invalid_deployment_remains_disarmed(monkeypatch, bad):
     monkeypatch.setenv("HELIOS_SERVO_MOTION_ENABLED", "1")
+    monkeypatch.setenv("HELIOS_SERVO_STOP_GRACE_S", "65")
     monkeypatch.setenv("HELIOS_SERVO_MAX_LINEAR_M_S", bad)
     monkeypatch.setenv("HELIOS_SERVO_MAX_ANGULAR_RAD_S", ".12")
     monkeypatch.setenv("HELIOS_SERVO_MAX_OBS_AGE_MS", "420")
