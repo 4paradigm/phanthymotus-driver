@@ -169,6 +169,31 @@ def test_control_sink_rejects_linear_vx_and_accepts_wy_wz():
     assert plugin._counts["dry_run_commands"] == 1
 
 
+def test_forwarded_base_yaw_cannot_turn_the_head(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [1_750_000_000.]
+    monkeypatch.setattr(HS.time, "time", lambda: now[0])
+    plugin = _make_plugin(dry_run=False)
+    plugin._cmd_pub = pub
+    plugin._on_head_status(_status_msg())
+    plugin._on_power_status(_power_msg())
+    monkeypatch.setattr(plugin, "_open_ros", lambda topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    assert plugin.dispatch("start", {"input_topic": "/forward/cmd"})["state"] == "running"
+
+    # The payload fits both devices and a relay may keep the same source.
+    now[0] += .01  # A new frame, strictly after the stream was armed.
+    command = _twist_msg(0., .15)
+    command.update(source="relay", format="control/velocity", resource="base")
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(command)))
+    assert not published
+    assert plugin._counts["rejected"] == 1
+    command.update(format="control/head_velocity", resource="head")
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(command)))
+    assert len(published) == 1 and plugin._counts["accepted"] == 1
+    assert any(c.name == 3 and c.pos > 0 for c in published[0].cmds)
+
+
 def test_velocity_integration_publishes_clamped_head_positions(monkeypatch):
     pub, published = _install_fake_bodyctrl(monkeypatch)
     now = [100.0]

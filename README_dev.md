@@ -1652,7 +1652,7 @@ from it.
         "max_velocity": [...],                  # optional
         "max_delta_per_step": [...],            # optional
     },
-    "frame": "base_link",           # eef_pose / twist only
+    "frame": "base_link",           # eef_pose reference frame or driven link for a base twist
     "end_effector": {"type": "gripper_2f", "range": [0.0, 0.09], "units": "m"},
     "rate": {"max_hz": 100, "expected_hz": 30, "watchdog_ms": 200,
              "max_obs_age_ms": 300},
@@ -1664,6 +1664,37 @@ from it.
 `force_torque` must be present **even as `null`**. `parse_descriptor` rejects a
 descriptor that omits it, because omitting it is how a robot ends up assumed to
 have a protection it does not have.
+
+#### 单独控制底盘或头部时的 `twist` 描述
+
+在 `motus.control/1` 中，单独控制底盘或头部的 `twist` 速度必须用
+**被驱动部位自身的坐标系**表达。只要声明了 `frame` 或 `frame_id`，就必须填写该部位的坐标系。
+若上游速度在其他坐标系中表达，先将速度变换到被驱动部位的坐标系，再声明并发送。
+例如，头部速度必须用 `head_link` 表达，即使只发偏航速度也不能写成 `base_link`。
+接收端不做坐标变换。`eef_pose` 的 `frame` 仍表示末端绝对位姿的参考坐标系。
+
+下列字段在接口顶层和各分组中均可选。新驱动建议用顶层 `frame` 和
+`groups[].resource` 明确目标。兼容的声明位置也覆盖 Core 协商和接口回显中
+单独出现的字段，驱动无需重复填写。若声明多项，各项必须一致。
+
+| 接口顶层 | 分组 | 底盘 | 头部 |
+|---|---|---|---|
+| `resource` | `groups[].resource` | `base` | `head` |
+| `format` | `groups[].format` | `control/velocity` | `control/head_velocity` |
+| `frame` | `groups[].frame` | `base_link` | `head_link` |
+| `frame_id` | `groups[].frame_id` | `base_link` | `head_link` |
+
+本表适用于接口和所有分组均为 `twist` 的单目标控制。分组声明多个已知资源、
+混合控制模式及机械臂等其他执行器沿用自身契约。单独控制其他执行器时，不能再声明
+底盘或头部的资源或速度格式。资源仲裁仍只看 `groups[].resource`。
+
+- 纯 `twist` 接口拒绝未知资源名，如 `Base`。顶层和分组的空字符串 `resource` 等同
+  缺省。接收端也兼容旧分组的 `null` 资源，仍检查其他分组的单一声明。
+- 对单目标速度接口，若显式声明 `format`，必须用表中格式。坐标系名只接受表中值
+  及兼容的空字符串、`body`、`world`。后三者不推断目标。拼错的 `head_links`
+  等名称在解析时即报错。缺少可识别目标时，仍执行驱动原有检查。
+- 表中任一声明都能识别目标。若声明同时指向底盘和头部，接收端拒绝带目标标记的
+  速度帧。运行中可删去冗余的顶层声明，但不能通过更新限值移除或改换目标。
 
 #### `groups` — 混合向量，以及 `advisory`
 
@@ -1735,6 +1766,29 @@ to that is to refuse — not to apply the first `dof` values and hope.
 
 Payload is JSON in a `std_msgs/String`, like the perception cards: 30 Hz x 14 DOF
 is about 30 KB/s, and the dashboard can render it directly.
+
+#### 速度帧的目标（`twist`）
+
+单独控制底盘或头部时，生产者按协商结果在每一帧的顶层添加下列两个字段，
+包括零速帧和两次接口回显之间的帧。转发器须原样保留这两个字段。
+
+| 目标 | `format` | `resource` |
+|---|---|---|
+| 底盘 | `control/velocity` | `base` |
+| 头部 | `control/head_velocity` | `head` |
+
+格式表 `VELOCITY_FORMATS` 位于驱动的 `common/control/descriptor.py` 和 Core 的
+`actucore/plugins/control_stream/message.py`。修改时须同步核对两端。
+
+底盘和头部都可能只发偏航速度，且可以共用生产者和端口。不要通过话题名、端口号、
+向量维数或数值猜目标。接收端按上文 Descriptor 确定本端目标，再逐项核对消息中
+实际携带的 `format`、`resource`。即使这两项都没带，消息顶层的 `frame` 或
+`frame_id` 只要明确写了 `base_link` 或 `head_link`，也要与目标一致。比如仅带
+`frame: head_link` 的偏航不能驱动底盘。冲突时返回 `REJECTED`，不写入目标，
+不消耗该指令的序号，也不为上一条指令续期。
+
+消息中的其他坐标系名称（含 `body`、`world`）由各驱动按原规则处理。旧连接和
+移除全部标记的转发仍须人工核对接线。目标标记不能证明发送者身份、控制权或机器人已经停稳。
 
 ### `twist` — the limit fields mean something different here
 

@@ -84,7 +84,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from . import rotation
-from .descriptor import SCHEMA, Descriptor, parse_descriptor
+from .descriptor import SCHEMA, VELOCITY_FORMATS, VELOCITY_LINKS, Descriptor, parse_descriptor
 
 
 class Verdict(str, Enum):
@@ -218,6 +218,7 @@ class ControlSink:
         # 了这个轴」而卡死的限位会把**整条**指令拒掉，连同那些本可以执行的维。
         # G1 的 1 自由度腰上就是这样：25 步全数在 waist_roll 的 ±0.02 处被拒。
         self._advisory_indices = self.descriptor.advisory_indices
+        self._twist_targets = self.descriptor.twist_targets
 
         self._apply = apply
         self._on_watchdog = on_watchdog
@@ -419,7 +420,7 @@ class ControlSink:
         candidate = descriptor if isinstance(descriptor, Descriptor) else parse_descriptor(descriptor)
         for name in (
             "mode", "dof", "joint_names", "units", "groups", "frame",
-            "end_effector", "force_torque", "zero_immediate",
+            "end_effector", "force_torque", "zero_immediate", "twist_targets",
         ):
             if getattr(candidate, name) != getattr(self.descriptor, name):
                 raise ValueError(f"reconfigure cannot change descriptor.{name}")
@@ -537,6 +538,27 @@ class ControlSink:
 
         if not isinstance(message.get("source"), str) or not message["source"]:
             return Outcome(Verdict.REJECTED, "source is required and must be a string")
+        if mode == "twist" and self._twist_targets:
+            return self._check_twist_target(message)
+        return None
+
+    def _check_twist_target(self, message: dict) -> Outcome | None:
+        """A forwarded yaw can fit either actuator. Only route unambiguous twists."""
+        links = [(key, message.get(key)) for key in ("frame", "frame_id")
+                 if message.get(key) in VELOCITY_LINKS.values()]
+        if not links and "resource" not in message and "format" not in message:
+            return None
+        if len(self._twist_targets) != 1:
+            return Outcome(Verdict.REJECTED, "twist receiver target declarations disagree")
+        target = next(iter(self._twist_targets))
+        expected = VELOCITY_FORMATS[target]
+        if message.get("resource", target) != target:
+            return Outcome(Verdict.REJECTED, f"twist receiver expects resource={target!r}")
+        if message.get("format", expected) != expected:
+            return Outcome(Verdict.REJECTED, f"twist receiver expects format={expected!r}")
+        for key, link in links:
+            if link != VELOCITY_LINKS[target]:
+                return Outcome(Verdict.REJECTED, f"twist receiver expects {key}={VELOCITY_LINKS[target]!r}")
         return None
 
     def _check_freshness(self, message: dict, now: float, *, hold_on_expiry: bool) -> Outcome | float:
