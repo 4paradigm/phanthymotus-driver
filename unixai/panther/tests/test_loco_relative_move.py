@@ -131,6 +131,9 @@ class SimulatedPantherBase:
             raise RuntimeError("controller movebase3_drive_controller is 'inactive', expected 'active'")
         return self._select_drive_topic()
 
+    def base_route(self):
+        return self._drive_topic
+
     def relative_move_publish(self, vx: float, vy: float, wz: float) -> bool:
         moving = any((vx, vy, wz))
         if moving:
@@ -815,6 +818,7 @@ class ArbitrationCancelAndAcpTest(unittest.TestCase):
         servo._running = servo._reserved = True
         servo._stop_confirmed = False
         self.assertEqual(dev.relative_move_prepare()[0], "/cmd_vel_teleop")
+        self.assertEqual(dev.base_route(), "/cmd_vel_teleop")
         original.get_subscription_count.return_value = 0
         with self.assertRaisesRegex(RuntimeError, "cmd_vel_teleop"):
             dev._select_drive_topic(timeout_s=0)
@@ -828,6 +832,7 @@ class ArbitrationCancelAndAcpTest(unittest.TestCase):
             self.assertEqual((msg.linear.x, msg.linear.y, msg.angular.z), (0., 0., 0.))
         preferred.publish.assert_not_called()
         self.assertEqual(dev.relative_move_prepare()[0], "/cmd_vel")
+        self.assertEqual(dev.base_route(), "/cmd_vel")
         self.assertIs(dev._drive_pub, preferred)
 
     def test_stop_during_servo_handover_never_queues_the_relative_move(self):
@@ -860,6 +865,23 @@ class ArbitrationCancelAndAcpTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "topic changed"):
             run_move({"x": .25})
         self.assertFalse(plugin.is_active())
+        self.assertEqual(device.commands, [])
+        self.assertEqual(completions, [])
+
+    def test_device_route_recheck_precedes_servo_braking_and_motion(self):
+        device = SimulatedPantherBase(FakeClock())
+        plugin, completions, _, run_move = make_plugin(device)
+        servo = device._base_servo = BaseServoPlugin(device, {"dry_run": False})
+        servo._running = servo._reserved = True
+        servo._stop_confirmed = False
+        # The device may derive its route independently of the cached field.
+        device.base_route = Mock(return_value="/cmd_vel_teleop")
+        with patch("base_servo.time.sleep"), self.assertRaisesRegex(RuntimeError, "topic changed"):
+            run_move({"x": .25})
+        device.base_route.assert_called_once_with()
+        self.assertTrue(servo.owns_chassis)
+        self.assertFalse(servo._paused or plugin.is_active())
+        self.assertEqual(device.servo_output, [])
         self.assertEqual(device.commands, [])
         self.assertEqual(completions, [])
 

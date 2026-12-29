@@ -692,7 +692,7 @@ class LocoRelativeMovePlugin:
                 if self._active is not None:
                     raise RuntimeError("loco_relative_move is already running; stop or cancel it first")
             self.device.base_check_non_servo_available(self.NAME)
-            if self.device._drive_topic != topic:
+            if self.device.base_route() != topic:
                 raise RuntimeError("base command topic changed during loco_relative_move preflight")
 
             tracker = self._make_tracker()

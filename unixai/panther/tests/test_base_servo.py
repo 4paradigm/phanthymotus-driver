@@ -451,6 +451,7 @@ class StreamTest(unittest.TestCase):
             self.assertEqual(self.servo.info()["stop_confirmed"], confirmed)
             self.assertEqual(self.servo._reserved, not confirmed)
         self.assertEqual(self.servo.info()["state"], "idle")
+        self.assertFalse(self.servo.info()["fault"])
         self.assertTrue(all(c.args[0] == ZERO for c in self.device.servo_publish.call_args_list[1:]))
 
     def test_write_error_is_not_an_input_rejection_or_a_successful_zero(self):
@@ -590,6 +591,33 @@ class StreamTest(unittest.TestCase):
             self.servo._process = NS(is_alive=lambda: True)
             self.assertEqual(self.servo.dispatch("resume", {"confirm": True})["state"], "ready")
 
+    def test_fault_distinguishes_a_failed_stop_from_a_normal_pause(self):
+        self.servo._process = NS(is_alive=lambda: True)
+        with patch.object(self.servo._stopped, "wait", return_value=False):
+            pending = self.servo.dispatch("pause", {})
+        self.assertEqual(pending["state"], "stop_unconfirmed")
+        self.assertFalse(pending["fault"])
+        for _ in range(3):
+            self.servo._zero()
+        self.assertEqual(self.servo.info()["state"], "paused")
+        self.assertFalse(self.servo.info()["fault"])
+        self.assertEqual(self.servo.dispatch("resume", {"confirm": True})["state"], "ready")
+        with patch.object(self.device, "servo_publish", side_effect=RuntimeError()):
+            self.servo._zero()
+        self.assertEqual(self.servo.info()["state"], "stop_unconfirmed")
+        self.assertTrue(self.servo.info()["fault"])
+        for _ in range(3):
+            self.servo._zero()
+        paused = self.servo.info()
+        self.assertEqual(paused["state"], "paused")
+        self.assertTrue(paused["fault"])
+        self.assertTrue(paused["error"])
+        self.assertEqual(self.servo.dispatch("resume", {})["state"], "error")
+        self.assertEqual(self.servo.info(), paused)
+        resumed = self.servo.dispatch("resume", {"confirm": True})
+        self.assertEqual(resumed["state"], "ready")
+        self.assertFalse(resumed["fault"] or resumed["error"])
+
     def test_unmatched_retry_restarts_zero_streak_without_counting_a_second_hold(self):
         for matched in (False, True, True, False, True, True):
             self.device.matched = matched
@@ -609,6 +637,7 @@ class StreamTest(unittest.TestCase):
         self.device.matched = False
         self.send(command(self.clock, seq=2, values=list(ZERO)))
         self.assertEqual(self.servo.info()["state"], "stop_unconfirmed")
+        self.assertTrue(self.servo.info()["fault"])
         self.assertEqual(self.servo.info()["applied"], 1)
         self.assertEqual(self.servo.info()["last_command"]["verdict"], "aborted")
         self.assertEqual(self.servo.dispatch("resume", {})["state"], "error")
@@ -621,6 +650,7 @@ class StreamTest(unittest.TestCase):
             self.servo._step()
         self.assertEqual(self.device.output[-3:], [ZERO] * 3)
         self.assertEqual(self.servo.info()["state"], "paused")
+        self.assertTrue(self.servo.info()["fault"])
         self.servo._process = NS(is_alive=lambda: True)
         self.assertEqual(self.servo.dispatch("resume", {"confirm": True})["state"], "ready")
         self.servo._step()
@@ -923,8 +953,31 @@ class LifecycleTest(unittest.TestCase):
             self.assertEqual(card.dispatch("resume", {"confirm": True})["state"], "ready")
             device.servo_prepare.assert_called_with(False)
 
+    def test_invalid_instance_never_binds_a_new_session_or_prepares_output(self):
+        for instance in (7, 1, "", "  \t", None, False, ["servo"]):
+            for live in (False, True):
+                for via_bundle in (False, True):
+                    device = Device()
+                    card = BaseServoPlugin(device, {"dry_run": False})
+                    before = card.info()
+                    args = {"instance_id": instance}
+                    if live:
+                        args["confirm"] = True
+                    with self.subTest(instance=instance, live=live, via_bundle=via_bundle), \
+                            patch.object(card, "_ctx") as ctx, mock_output_thread():
+                        result = (DriverBundle([card]).dispatch("base_servo", {"action": "start", **args})
+                                  if via_bundle else card.dispatch("start", args))
+                        self.assertEqual(result["state"], "error")
+                        self.assertIn("instance_id", result["error"])
+                        self.assertEqual(card.info(), before)
+                        self.assertIsNone(card._instance_id)
+                        self.assertIsNone(card._thread)
+                        device.servo_prepare.assert_not_called()
+                        ctx.Process.assert_not_called()
+                        self.assertFalse(device.output)
+
     def test_plain_start_is_session_only_for_every_caller_even_during_delayed_stop(self):
-        for meta in ({}, {"instance_id": "servo"}, {"instance_id": ""}, {"instance_id": 1},
+        for meta in ({}, {"instance_id": "servo"}, {"instance_id": "7"},
                      {"input_topic": "/lab/cmd"}, {"input_topics": ["/lab/cmd"]},
                      {"instance_id": "servo", "input_topic": "/lab/cmd", "rotate_only": False}):
             for via_bundle in (False, True):
@@ -1147,6 +1200,8 @@ class LifecycleTest(unittest.TestCase):
         self.assertIs(saved["const"], True)
         self.assertEqual(schema["properties"]["dry_run"], {"type": "boolean"})
         self.assertIn("rotate_only", tool["configSchema"]["properties"])
+        self.assertEqual(schema["x-action-params"]["start"]["params"], ["input_topic", "input_topics"])
+        self.assertEqual(schema["properties"]["input_topics"]["maxItems"], 1)
         for action in schema["x-action-params"].values():
             self.assertNotIn("confirm", action["params"])
             self.assertNotIn("dry_run", action["params"])

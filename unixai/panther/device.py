@@ -1221,6 +1221,11 @@ class PantherDevice:
         finally:
             self._node.destroy_client(client)
 
+    def base_route(self) -> str | None:
+        """Snapshot only. Keep _base_gate held across a chassis handover."""
+        with self._drive_lock:
+            return self._drive_topic
+
     def relative_move_prepare(self) -> tuple[str, dict[str, int]]:
         """Verify base motion readiness, active controller, cmd_vel_timeout, and matched /cmd_vel topic."""
         self._ensure_motion_ready()

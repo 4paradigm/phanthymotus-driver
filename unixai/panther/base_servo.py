@@ -39,6 +39,15 @@ def _require_live_confirmation(args):
         raise ValueError("Robot output requires operator confirmation for this call (confirm=true).")
 
 
+def _instance_id(args):
+    if "instance_id" not in args:
+        return None
+    instance = args["instance_id"]
+    if not isinstance(instance, str) or not instance.strip():
+        raise ValueError("instance_id must be a nonempty string")
+    return instance
+
+
 def _input_topic(args):
     topic = args.get("input_topic", INPUT_TOPIC)
     if "input_topics" in args:
@@ -214,7 +223,7 @@ class BaseServoPlugin:
                                 "Legacy mounts without explicit enablement allow dry run only."),
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": False,
                     "properties": {"action": {"type": "string", "enum": ["start", "stop", "pause", "resume", "info", "config"]},
-                                   "instance_id": {"type": "string"},
+                                   "instance_id": {"type": "string", "pattern": r"\S"},
                                    "input_topic": {"type": "string", "default": INPUT_TOPIC},
                                    "input_topics": {"type": "array", "minItems": 1, "maxItems": 1,
                                                     "items": {"type": "string"}},
@@ -223,7 +232,7 @@ class BaseServoPlugin:
                                    **{key: {"type": "boolean"} for key in toggles}},
                     # Core replays configSchema fields and exposes x-action-params
                     # to the model. Keep confirmation out of both channels.
-                    "x-action-params": {"start": {"params": ["input_topic"]},
+                    "x-action-params": {"start": {"params": ["input_topic", "input_topics"]},
                         **{a: {"params": []} for a in ("stop", "pause", "resume", "info")},
                         "config": {"params": ["rotate_only"]}},
                     "x-resource": "base", "x-is-dangerous": True, "x-hooks": {
@@ -322,7 +331,8 @@ class BaseServoPlugin:
         self._error = ""
         self._stopped.clear()
 
-    def _check_run_settings(self, args, *, new_session=False):
+    def _check_run_settings(self, args, *, start=False):
+        new_session = start and not self._running
         dry_run = self._effective_dry_run
         # Allow a safer session choice only before taking ownership. A repeat
         # or resume must match the current mode and cannot silently switch it.
@@ -333,11 +343,14 @@ class BaseServoPlugin:
                 raise ValueError(f"{key} must be a boolean")
             if key in args and args[key] is not value:
                 raise ValueError(f"{key} conflicts with the current setting. Pause or stop before config.")
-        # A plain new start never requests live output. A live request or
-        # resume always needs fresh confirmation. A read-only replay exits earlier.
-        if new_session and "confirm" not in args and "dry_run" not in args:
-            return True
-        if not dry_run:
+        # A plain start can only open a dry session or read the existing
+        # one. Explicit live starts and live resumes need fresh confirmation.
+        if start and "confirm" not in args and "dry_run" not in args:
+            if new_session:
+                return True
+            if not dry_run:
+                self._check_live_replay(args)
+        elif not dry_run:
             _require_live_confirmation(args)
         return dry_run
 
@@ -346,27 +359,21 @@ class BaseServoPlugin:
         # the current wire. Explicit empty or conflicting inputs still fail.
         if ("input_topic" in args or "input_topics" in args) and _input_topic(args) != self._input:
             raise RuntimeError("stop before changing the input topic")
-        if "instance_id" in args:
-            instance = args["instance_id"]
-            if not isinstance(instance, str) or not instance.strip():
-                raise ValueError("instance_id must be a nonempty string")
-            if self._instance_id is not None and instance != self._instance_id:
-                raise RuntimeError("stop before changing the base_servo instance")
+        instance = _instance_id(args)
+        if instance is not None and self._instance_id is not None and instance != self._instance_id:
+            raise RuntimeError("stop before changing the base_servo instance")
 
-    def _live_replay_info(self, args):
+    def _check_live_replay(self, args):
         # Core replays start when starting a project. This path can only
         # read an existing session, never reserve the chassis, arm or resume.
         if self._instance_id is not None and "instance_id" not in args:
             raise RuntimeError("repeat the live start with the same base_servo instance")
-        if args.get("rotate_only", self._rotate_only) is not self._rotate_only:
-            raise ValueError("rotate_only conflicts with the current setting")
         # Panther currently has no force/torque abort source. A latched
         # sink must still never be presented as a healthy live session.
         if (self._error or not self._reserved or self._sink is None or self._sink.stats()["aborted"]
                 or self._process is None or not self._process.is_alive()
                 or self._thread is None or not self._thread.is_alive()):
             raise RuntimeError(self._error or "base_servo session is not healthy; check info")
-        return self.info()
 
     def _start(self, args):
         with self._lock:
@@ -374,14 +381,13 @@ class BaseServoPlugin:
                 self._check_session(args)
                 if self._paused:
                     raise RuntimeError("base_servo is paused; use resume")
-                if not self._effective_dry_run and "confirm" not in args and "dry_run" not in args:
-                    return self._live_replay_info(args)
-                self._check_run_settings(args)
+                self._check_run_settings(args, start=True)
                 return self.info()
             if self._reserved:
                 raise RuntimeError("previous stop is unconfirmed")
             topic = _input_topic(args)
-            dry_run = self._check_run_settings(args, new_session=True)
+            instance = _instance_id(args)
+            dry_run = self._check_run_settings(args, start=True)
             # A retry can confirm the third zero inside _step before the old
             # output thread reaches its exit check. Never rearm it by starting
             # a new session during that window.
@@ -395,7 +401,7 @@ class BaseServoPlugin:
             self._arm()
             self._running = True
             self._input = topic
-            self._instance_id = args.get("instance_id")
+            self._instance_id = instance
             self._inbox = self._ctx.Queue(maxsize=1)
             self._closing = self._ctx.Event()
             ready = self._ctx.Event()
@@ -519,7 +525,7 @@ class BaseServoPlugin:
         self._zero_count = 0
         self._stop_confirmed = False
         # Preserve the triggering write error across subsequent stop retries.
-        self._error = self._error or reason
+        self._error = self._error or reason or "base_servo output failed"
         self._hold(count=new_hold)
 
     def _zero(self):
@@ -672,6 +678,7 @@ class BaseServoPlugin:
                     "warning": DRY_SESSION_WARNING if dry_run and not self._dry_run else "",
                     "rotate_only": self._rotate_only, "reserved": self._reserved,
                     "stop_confirmed": self._stop_confirmed, "error": self._error,
+                    "fault": state in ("paused", "stop_unconfirmed") and bool(self._error),
                     "applied": self._applied, "holds": self._holds, "rejected": self._rejected,
                     "last_command": self._last_command, "adapter_rejected": self._adapter_rejected,
                     "sink_submit_errors": self._sink_submit_errors, "sink": sink,
