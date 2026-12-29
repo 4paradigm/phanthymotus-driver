@@ -111,7 +111,7 @@ class TestDirectDock:
         schema = self.bundle.get_all_tools()[0]["inputSchema"]
         assert schema["x-resource"] == "base"
         assert schema["x-is-dangerous"]
-        assert set(schema["properties"]["action"]["enum"]) == {"dock", "cancel", "reset", "rearm"}
+        assert set(schema["properties"]["action"]["enum"]) == {"dock", "cancel", "reset", "rearm", "status"}
         for action in ("dock", "reset", "rearm"):
             with pytest.raises(ValueError):
                 self.bundle.dispatch("auto_charge", {"action": action})
@@ -292,6 +292,49 @@ class TestDirectDock:
         state = self.run("status")
         assert state["busy"] and "stale" in state["error"]
         assert not self.update(0)["busy"]
+
+    @pytest.mark.parametrize("name", ["auto_charge", "charging"])
+    def test_confirmed_reset_while_asleep(self, name):
+        self.nodes.sleep_interlock = True
+        self.basic["Sleep"] = 1
+        self.update(0)
+        with pytest.raises(ValueError):
+            self.bundle.dispatch(name, {"action": "reset"})
+        self.bundle.dispatch(name, {"action": "reset", "confirm": True})
+        self.request.assert_called_once_with(2, 24, {"Charge": 2})
+        assert self.nodes.sleep_interlock and self.card.phase == "reset_request"
+
+    @pytest.mark.parametrize("name,action", [("auto_charge", "dock"), ("auto_charge", "cancel"),
+                                           ("charging", "start_charging"), ("charging", "stop_charging")])
+    def test_sleep_exemption_does_not_apply_to_movement(self, name, action):
+        self.nodes.sleep_interlock = True
+        with patch.object(self.nodes, "refresh_sleep_interlock"):
+            response = self.bundle.dispatch(name, {"action": action, "confirm_at_dock": True})
+        assert response["reason"] == "sleep_not_cleared"
+        self.request.assert_not_called()
+
+    def test_confirmation_schema(self):
+        tools = {x["name"]: x["inputSchema"] for x in self.bundle.get_all_tools()}
+        for name, dock in (("auto_charge", "dock"), ("charging", "start_charging")):
+            actions = tools[name]["x-action-params"]
+            assert actions[dock]["required"] == ["confirm_at_dock"]
+            assert actions["reset"]["required"] == ["confirm"]
+        assert tools["auto_charge"]["x-action-params"]["rearm"]["required"] == ["confirm"]
+
+    @pytest.mark.parametrize("phase", ["charging", "cancelled_request"])
+    def test_missing_report_still_publishes_locked_status(self, phase):
+        self.card.phase = phase
+        self.card.submitted_at = self.now
+        self.card.raw.clear()
+        state = self.run("status")
+        assert state["busy"] and state["phase"] in ("evidence_lost", "cancelled_request")
+
+    def test_first_charging_logged_once_per_session(self, capsys):
+        self.run("dock")
+        for current in (1, 0, 1):
+            self.card.sample = self.now, [current]
+            self.update(2)
+        assert capsys.readouterr().out.count("-> charging") == 1
 
     def test_legacy_reset(self):
         with pytest.raises(ValueError):

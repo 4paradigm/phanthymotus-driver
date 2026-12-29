@@ -1,6 +1,5 @@
 """M20 Pro direct docking. The robot controls motion and reports its progress."""
 import json
-import logging
 import threading
 import time
 
@@ -39,6 +38,8 @@ class AutoCharge:
         self._stopped_at = None
         self.ready = self.dock_observed = False
         self.phase, self.attempt, self.raw = "idle", 0, {}
+        self._logged_phase = "idle"
+        self._logged_charging = False
         self.sample = None, []
         self._timer = self._start_error = self._publish_error = None
         self.submitted_at = self.error = None
@@ -85,11 +86,15 @@ class AutoCharge:
             return tool("auto_charge", "actuator", self._disabled_message(),
                         action_schema({"status": ([], "查看停用原因和启用方法")}, {}))
         schema = action_schema({
-            "dock": (["confirm_at_dock"], "现场确认桩前安全后进桩"),
+            "status": ([], "查询进桩阶段及电流证据，仅 charging 确认充电"),
+            "dock": (["confirm_at_dock"], "现场确认安全后传 confirm_at_dock=true，随后轮询 status"),
             "cancel": ([], "取消进桩或退出充电桩，包括遥控器发起的充电"),
-            "reset": (["confirm"], "确认空闲后复位控制器"),
-            "rearm": (["confirm"], "现场解除急停后恢复操作权限，不发运动指令"),
+            "reset": (["confirm"], "确认空闲后传 confirm=true 复位控制器"),
+            "rearm": (["confirm"], "现场解除急停后传 confirm=true 恢复操作权限，不发运动指令"),
         }, {"confirm_at_dock": {"type": "boolean"}, "confirm": {"type": "boolean"}})
+        for action in ("dock", "reset", "rearm"):
+            entry = schema["x-action-params"][action]
+            entry["required"] = list(entry["params"])
         schema["x-is-dangerous"] = True
         schema["x-resource"] = "base"
         return tool("auto_charge", "actuator", "M20 Pro reflector-relative direct docking", schema,
@@ -344,10 +349,7 @@ class AutoCharge:
                 self.phase, self.error = "unknown", self.error or "shutdown: check dock onsite"
             elif advance and activity not in (None, "pending", "stale_external"):
                 try:
-                    previous = self.phase
                     self.phase = self._next_phase(activity)
-                    if previous != self.phase:
-                        logging.getLogger(__name__).info("auto_charge %s -> %s", previous, self.phase)
                     if self.phase in _IDLE:
                         self.submitted_at, activity = None, self._activity()
                 except Exception as exc:
@@ -359,7 +361,9 @@ class AutoCharge:
     def _state(self, activity, issue=None):
         now, phase = self.clock(), self.phase
         stamp, currents = self.sample
-        if phase == "charging" and (now - self.raw["1002/6"][0] > _CONTROLLER_FRESH_S or not self._has_current(now)):
+        report = self.raw.get("1002/6")
+        if phase == "charging" and (not report or not 0 <= now - report[0] <= _CONTROLLER_FRESH_S
+                                    or not self._has_current(now)):
             phase = "evidence_lost"
         result = {}
         if activity == "stale_external":
@@ -372,14 +376,34 @@ class AutoCharge:
         elif phase == "exiting":
             result["message"] = "机器人正在退桩"
         elif phase == "cancelled_request":
-            _, body = self.raw["1002/6"]
-            charge = body["Items"]["BasicStatus"]["Charge"]
-            result["message"] = ("退桩指令已受理，等待机器人上报新状态" if self._awaiting_feedback()
-                                 else f"等待退桩完成，机器人仍上报 Charge={charge}")
+            result["message"] = "退桩指令已受理，等待机器人上报新状态"
+            if report and not self._awaiting_feedback():
+                charge = report[1].get("Items", {}).get("BasicStatus", {}).get("Charge")
+                if type(charge) is int:
+                    result["message"] = f"等待退桩完成，机器人仍上报 Charge={charge}"
+        self._log_transition(phase)
         return dict(result, phase=phase, soft_estop_latched=self.estop.is_set(), mode="direct", busy=activity is not None,
                     ready=self.ready, attempt=self.attempt, error=self.error or self._start_error or issue,
                     currents_a=currents, battery_age_s=None if stamp is None else now - stamp,
                     reports={k: dict(age_s=now-t, raw=v) for k, (t, v) in self.raw.items()})
+
+    def _log_transition(self, phase):
+        previous = self._logged_phase
+        if phase == previous:
+            return
+        self._logged_phase = phase
+        if phase in _IDLE or previous in _IDLE:
+            self._logged_charging = False
+        if phase == "charging":
+            if self._logged_charging:
+                return
+            self._logged_charging = True
+        elif phase == "evidence_lost" and previous == "charging":
+            return
+        try:
+            print(f"[auto_charge] {previous} -> {phase}", flush=True)
+        except OSError:
+            pass  # Output failure must not change the outcome of a physical command.
 
     def _publish(self):
         if self.done.is_set():
@@ -405,7 +429,8 @@ class AutoCharge:
             return {"state": state, **self.status(cached=True)}
         if action == "status":
             return self.status()
-        return self.nodes.run_motion(self._command, action, args, allow_while_charging=True)
+        return self.nodes.run_motion(self._command, action, args, allow_while_charging=True,
+                                     allow_while_asleep=action == "reset")
 
     def legacy_command(self, action, transport, args):
         """Legacy Pro entry point, retaining both transports and their reply format."""
@@ -413,7 +438,8 @@ class AutoCharge:
         if transport not in ("native", "ros2"):
             raise ValueError(f"Unsupported charging transport: {transport}")
         return self.nodes.run_motion(self._command, action, params, transport,
-                                     allow_while_charging=action == "reset")
+                                     allow_while_charging=action == "reset",
+                                     allow_while_asleep=action == "reset")
 
     def cancel(self, transport):
         """Use the legacy card's transport and retain its response envelope."""

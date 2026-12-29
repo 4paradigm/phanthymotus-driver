@@ -798,8 +798,10 @@ class M20ChargePlugin:
         if self.nodes.auto_charge is not None:
             schema["properties"]["confirm_at_dock"] = {"type": "boolean"}
             schema["properties"]["confirm"] = {"type": "boolean"}
-            schema["x-action-params"]["reset"]["params"] = ["confirm"]
-            schema["x-action-params"]["start_charging"]["params"] = ["confirm_at_dock"]
+            actions = schema["x-action-params"]
+            for action, flag in (("reset", "confirm"), ("start_charging", "confirm_at_dock")):
+                actions[action].update(params=[flag], required=[flag])
+                actions[action]["description"] += f"，现场确认后传 {flag}=true"
             schema["x-is-dangerous"] = True
         return tool("charging", "actuator", "山猫 M20 选配自主充电（机器人需已位于充电桩前）", schema)
     def start(self): pass
