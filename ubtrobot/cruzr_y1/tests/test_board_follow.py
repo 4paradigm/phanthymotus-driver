@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import board_follow
+import board_home
 import board_play
 import board_login
 
@@ -67,8 +68,9 @@ class PayloadTests(unittest.TestCase):
     def test_the_payload_carries_the_runner_the_arm_model_and_the_urdf(self):
         raw = base64.b64decode(board_follow._payload(URDF))
         with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as archive:
-            self.assertEqual({'follow_runner.py', 'play_runner.py', 'arm_follow.py', 'arm_model.py',
-                              'arm_collision.py', 'joint_contract.py', 'armlink.py', 'wrist_coupling.py',
+            self.assertEqual({'follow_runner.py', 'play_runner.py', 'home_runner.py', 'arm_home.py',
+                              'arm_follow.py', 'arm_model.py', 'arm_collision.py', 'joint_contract.py',
+                              'armlink.py', 'wrist_coupling.py',
                               'arm_link.c', 'cruzr_y1.urdf'},
                              set(archive.getnames()))
             self.assertEqual(b'<robot', archive.extractfile('cruzr_y1.urdf').read()[:6])
@@ -253,6 +255,30 @@ class PlaybackBoardTests(unittest.TestCase):
                 play.start(self.record(), 0.5, 30)
         self.assertEqual('board_key_missing', caught.exception.reason)
         run.assert_not_called()
+
+
+class HomeBoardTests(unittest.TestCase):
+    def test_a_home_session_runs_the_home_runner(self):
+        process = FakeProcess(events=[{'event': 'ready', 'arms': ['left'], 'skipped': {'right': 'already_home'}},
+                                      {'event': 'ended', 'reason': 'done', 'arms': ['left'],
+                                       'skipped': {'right': 'already_home'}, 'off_home_deg': {}}])
+        home = board_home.BoardHome(URDF, popen=lambda *args, **kwargs: process)
+        with patch.object(board_login, 'ssh_command', return_value=['ssh', 'board', 'cmd']) as ssh:
+            home.start()
+        script = base64.b64decode(
+            ssh.call_args.args[0][len('sh -c "$(echo '):-len(' | base64 -d)"')]).decode()
+        self.assertIn('home_runner.py "$T"', script)
+        self.assertEqual('ready', home.next_event(1)['event'])
+        self.assertEqual('done', home.stop(0.5)['reason'])
+        self.assertIn('stop\n', process.stdin.written)
+
+    def test_missing_board_login_is_reported_before_a_home_session_starts(self):
+        home = board_home.BoardHome(URDF)
+        with patch.object(board_login, 'ssh_command', side_effect=board_login.BoardError('board_key_missing')):
+            with self.assertRaises(board_home.BoardHomeError) as caught:
+                home.start()
+        self.assertEqual('board_key_missing', caught.exception.reason)
+        self.assertIsNone(home.process)
 
 
 if __name__ == '__main__':

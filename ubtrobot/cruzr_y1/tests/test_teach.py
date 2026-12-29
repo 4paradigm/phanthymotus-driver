@@ -432,17 +432,33 @@ class TeachCardTests(unittest.TestCase):
                          self.card.dispatch('start_trajectory', {'name': 'pick'})['error'])
         self.assertEqual([], self.worker.tasks_asked_for())
 
-    def test_home_runs_the_factory_arms_down_preset(self):
+    def home(self, **args):
+        home = FakeHome(URDF, **args)
+        self.card.home_factory = lambda urdf: home
         self.assertEqual('error', self.card.dispatch('home', {})['state'])
-        self.assertEqual([], self.worker.tasks_asked_for())
+        self.assertFalse(home.started)
         reply = self.card.dispatch('home', {'confirm_motion': True})
         self.assertEqual('running', reply['state'], reply)
         latest = self.wait_for(reply['action_id'])
+        self.assertIsNone(self.gate.owner)
+        return home, latest
+
+    def test_home_homes_the_arms_through_the_board(self):
+        home, latest = self.home(arms=['left'], skipped={'right': 'already_home'})
         self.assertEqual('completed', latest['status'], latest)
         self.assertEqual('home', latest['result']['result'])
-        self.assertEqual('avatar/avatar_downward', latest['result']['preset'])
-        self.assertEqual(['avatar/avatar_downward'], self.worker.tasks_asked_for())
-        self.assertIsNone(self.gate.owner)
+        self.assertEqual('board', latest['result']['backend'])
+        self.assertEqual(['left'], latest['result']['arms'])
+        self.assertEqual({'right': 'already_home'}, latest['result']['skipped'])
+        self.assertTrue(home.started)
+        self.assertEqual([], self.worker.tasks_asked_for())
+
+    def test_home_fails_when_the_board_cannot_reach_the_pose(self):
+        home, latest = self.home(ended='arm_did_not_reach_home')
+        self.assertEqual('error', latest['status'], latest)
+        self.assertIn('home_failed:arm_did_not_reach_home', latest['result']['error'])
+        self.assertTrue(home.stopped)
+        self.assertEqual([], self.worker.tasks_asked_for())
 
     def test_board_playback_runs_and_lets_go_afterwards(self):
         holder = self.fake_board_play()
@@ -1331,6 +1347,41 @@ class FakeBoardPlay:
 
     def reason(self):
         return str((self.ended or {}).get('reason') or 'ended')
+
+
+class FakeHome:
+    """Stands in for the direct home session on the motion board."""
+
+    def __init__(self, urdf, ended='done', arms=('left',), skipped=None, ready=True, start_error=None):
+        self.urdf = urdf
+        self.events = queue.Queue()
+        self.started = False
+        self.stopped = False
+        self.ended = {'event': 'ended', 'reason': ended, 'arms': list(arms),
+                      'skipped': dict(skipped or {}), 'off_home_deg': {}}
+        self.start_error = start_error
+        if ready:
+            self.events.put({'event': 'ready', 'arms': list(arms), 'skipped': dict(skipped or {})})
+        self.events.put(self.ended)
+        self.events.put({'event': 'eof'})
+
+    def start(self):
+        self.started = True
+        if self.start_error is not None:
+            raise self.start_error
+
+    def next_event(self, timeout=None):
+        try:
+            return self.events.get(timeout=timeout if timeout is not None else 0)
+        except queue.Empty:
+            return None
+
+    def stop(self):
+        self.stopped = True
+        return self.ended
+
+    def reason(self):
+        return str(self.ended.get('reason') or 'ended')
 
 
 class HandGuidingTests(unittest.TestCase):

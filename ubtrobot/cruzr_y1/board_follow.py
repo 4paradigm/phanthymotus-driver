@@ -27,8 +27,8 @@ import board_login
 HERE = Path(__file__).resolve().parent
 RESOURCE = HERE / 'resource'
 # Files copied into the motion container's temporary folder for one session.
-FILES = ('follow_runner.py', 'play_runner.py', 'arm_follow.py', 'arm_model.py', 'arm_collision.py',
-         'joint_contract.py', 'armlink.py', 'wrist_coupling.py')
+FILES = ('follow_runner.py', 'play_runner.py', 'home_runner.py', 'arm_home.py', 'arm_follow.py',
+         'arm_model.py', 'arm_collision.py', 'joint_contract.py', 'armlink.py', 'wrist_coupling.py')
 CONTAINER_PATTERN = '^walker-motion\\.manipulation_robot_app-'
 STOP_TIMEOUT_S = 5.0
 HEARTBEAT_SEND_S = 0.2
@@ -59,7 +59,7 @@ def _payload(urdf_text):
             info.mtime = 0
             archive.addfile(info, io.BytesIO(data))
         for name in FILES:
-            folder = RESOURCE if name in ('follow_runner.py', 'play_runner.py') else HERE
+            folder = RESOURCE if name in ('follow_runner.py', 'play_runner.py', 'home_runner.py') else HERE
             add(name, (folder / name).read_bytes())
         add('arm_link.c', (RESOURCE / 'arm_link.c').read_bytes())
         add('cruzr_y1.urdf', urdf_text.encode())

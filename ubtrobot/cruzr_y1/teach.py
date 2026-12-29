@@ -40,8 +40,10 @@ from pathlib import Path
 from uuid import uuid4
 
 import board_follow
+import board_home
 import board_login
 import board_play
+from arm_home import HOME_DEGREES
 from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 from device import _motion_schema, _require_confirmation, _acp_notify
 from common.vendor_runtime import action_schema, tool
@@ -63,14 +65,13 @@ MAX_RECORDING_S = 500
 # How long to wait for the motion system to say a task has ended, for the
 # tasks that begin and end lead-through. Estimated; no Y1 teach measurements yet.
 TASK_TIMEOUT_S = 30
-# The factory preset that puts both arms down, and how long the factory preset
-# card allows a workflow of its own to take.
-HOME_PRESET = 'avatar/avatar_downward'
-HOME_TIMEOUT_S = 280.0
 # How long to wait for the hand-guiding session on the motion board to start and
 # say its rest measurement is done. Estimated: the torque observer answers at
 # 10 Hz, the rest is 25 samples, and the board has to unpack and compile first.
 FOLLOW_READY_S = 20.0
+# How long a home session may take to validate its starting pose and announce
+# itself before the card gives up waiting for it.
+HOME_READY_S = 20.0
 # Playback validation can check every path segment on the board, so allow it
 # longer to announce itself than a hand-guiding session.
 PLAY_READY_S = 300.0
@@ -504,7 +505,7 @@ class TeachCard:
     MOTION_ACTIONS = ('start_trajectory', 'play', 'home')
 
     def __init__(self, config, worker, gate, store=None, clock=time.monotonic, urdf=None, notify=None,
-                 follower_factory=None, play_factory=None):
+                 follower_factory=None, play_factory=None, home_factory=None):
         self.gate, self.notify = gate, notify or _acp_notify
         self.robot = Robot(worker)
         # The arm model as it was given, for the board session, which reads it
@@ -512,6 +513,7 @@ class TeachCard:
         self.urdf = urdf if isinstance(urdf, str) else (config or {}).get('urdf')
         self.follower_factory = follower_factory or board_follow.BoardFollow
         self.play_factory = play_factory or board_play.BoardPlay
+        self.home_factory = home_factory or board_home.BoardHome
         self.playback_backend = (config or {}).get('playback_backend', 'board')
         if self.playback_backend not in ('board', 'factory'):
             raise ValueError('invalid_playback_backend')
@@ -560,7 +562,7 @@ class TeachCard:
                                  '让手臂进入牵引状态并开始录制关节角度。由操作者牵引手臂完成动作，再执行 stop_trajectory。mode=follow 时手臂留在位置控制下、目标随手推动，可跟随单臂或双臂。会改变手臂的状态。'),
             'stop_trajectory': ([], '请求结束录制；使用 info 确认退出结果。'),
             'play': (['name', 'speed'], '检查轨迹，并在板端位置控制下按倍率回放；需要安全检查和确认。'),
-            'home': ([], '把双臂移到原厂 Arms down（avatar/avatar_downward）复位预置；不是硬件归零。会改变手臂状态。'),
+            'home': ([], '通过板端位置控制把双臂移回 Arms down 姿态；已在位的手臂跳过，未在位置控制的远处手臂会被拒绝。不是硬件归零。会改变手臂状态。'),
             'stop_motion': ([], '请求停止回放或录制，不是急停；使用 info 确认退出结果。'),
             'delete_trajectory': (['name'], '删除一条已录制的轨迹。'),
             'start': ([], '启动卡片：开始读取关节角度。不产生运动。'),
@@ -1205,12 +1207,67 @@ class TeachCard:
                     pass
 
     def _home(self, args):
-        """Put both arms down with the factory preset; the factory keeps its own collision and limit checks."""
+        """Return both arms to Arms down through their direct position buffers.
+
+        The factory avatar_downward task plans in the factory planner's own
+        joint state. After the card's direct position sessions that state can
+        still be at home while the physical arm is not, so the task plans an
+        empty path and reports success without moving. The board session here
+        therefore writes the home targets itself, checks the whole path and
+        wrist coupling before moving, and leaves an arm already at home alone
+        (including an arm whose control mode is inactive).
+        """
         self.robot.check_safety()
         self._check_cancel()
-        self.robot.run_task(HOME_PRESET, self.cancel, timeout_s=HOME_TIMEOUT_S)
-        self._check_cancel()
-        return {'result': 'home', 'preset': HOME_PRESET}
+        if self.collision_model is None:
+            raise TeachError('arm_model_unavailable:' + str(self.arm_model_error))
+        self._subscribe_joints()
+        homing = self.home_factory(self.urdf)
+        try:
+            homing.start()
+        except board_home.BoardHomeError as exc:
+            raise TeachError('home_start_failed:' + exc.reason) from None
+        ready, ended, stopped = False, None, False
+        began = time.monotonic()
+        safety_due = began
+        try:
+            while True:
+                now = time.monotonic()
+                if self.cancel.is_set():
+                    raise TeachError('home_cancelled')
+                if not ready and now > began + HOME_READY_S:
+                    raise TeachError('home_not_ready')
+                if now >= safety_due:
+                    safety_due = now + .5
+                    self.robot.check_safety()
+                event = homing.next_event(0.2)
+                if event is None:
+                    continue
+                kind = event.get('event')
+                if kind == 'ready':
+                    ready = True
+                elif kind == 'ended':
+                    ended = event
+                    break
+                elif kind == 'eof':
+                    raise TeachError('home_session_ended:' + str(homing.reason())[:160])
+            homing.stop()
+            stopped = True
+            if ended is None:
+                raise TeachError('home_session_ended_without_result')
+            if ended.get('reason') != 'done':
+                raise TeachError('home_failed:' + str(ended.get('reason'))[:160])
+            current = self.robot.arm_angles(('left', 'right'))
+            if not self._are_there(('left', 'right'), HOME_DEGREES, current):
+                raise TeachError('arms_did_not_reach_home')
+            return {'result': 'home', 'backend': 'board', 'arms': ended.get('arms', []),
+                    'skipped': ended.get('skipped', {}), 'off_home_deg': ended.get('off_home_deg', {})}
+        finally:
+            if not stopped:
+                try:
+                    homing.stop()
+                except Exception:
+                    pass
 
     def _check_the_way(self, arms, step, now=None, lift=None):
         """Whether the arms may go from where they are to the angles in `step`.
