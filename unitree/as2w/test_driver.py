@@ -11,7 +11,7 @@ import threading
 import time
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 
@@ -2352,6 +2352,107 @@ class TestDriverContracts(unittest.TestCase):
             "/test/state/remote_controller",
             tool["topic_out"][0]["topic"])
         self.assertIn("name: remote_controller", (ROOT / "driver.yaml").read_text())
+
+    def _diagnostics_card(self):
+        publishers = {}
+        subscribers = {}
+
+        def publisher(_message_type, topic, _qos):
+            publishers[topic] = Mock()
+            return publishers[topic]
+
+        def subscriber(topic, _message_type):
+            subscribers[topic] = Mock()
+            return subscribers[topic]
+
+        ros_node = Mock()
+        ros_node.create_publisher.side_effect = publisher
+        clock = Mock(time=Mock(return_value=1700000000.0),
+                     monotonic=Mock(return_value=100.0))
+        time_patch = patch.object(self.device, "time", clock)
+        time_patch.start()
+        self.addCleanup(time_patch.stop)
+        with patch("rclpy.node.Node", return_value=ros_node), \
+                patch.object(self.device, "ChannelSubscriber", side_effect=subscriber), \
+                patch.object(self.device.threading, "Thread"):
+            plugin = self.device.StatePlugin({}, "test", Mock())
+        self.addCleanup(plugin.stop)
+        bundle = self.main.Bundle.__new__(self.main.Bundle)
+        bundle.plugins = [plugin]
+        receive_sport = subscribers["rt/lf/sportmodestate"].Init.call_args.args[0]
+        return bundle, plugin._state, receive_sport, publishers, clock
+
+    def test_diagnostics_reads_raw_sport_fault_code(self):
+        bundle, _, receive_sport, _, _ = self._diagnostics_card()
+        card = "device_diagnostics"
+        tool = next(item for item in bundle.tools() if item["name"] == card)
+        self.assertEqual("sensor", tool["type"])
+        self.assertEqual(["read"], tool["inputSchema"]["properties"]["action"]["enum"])
+        self.assertIn("name: device_diagnostics", (ROOT / "driver.yaml").read_text())
+        self.assertEqual(
+            {"status": "waiting", "fresh": False, "error_code": None,
+             "last_received_at_ms": None, "age_s": None},
+            bundle.call(card, {"action": "read"}))
+
+        for code in (0x80000001, 0):
+            with self.subTest(code=code):
+                receive_sport(types.SimpleNamespace(error_code=code))
+                self.assertEqual(
+                    {"status": "fresh", "fresh": True, "error_code": code,
+                     "last_received_at_ms": 1700000000000, "age_s": 0.0},
+                    bundle.call(card, {"action": "read"}))
+
+        for sample in (types.SimpleNamespace(), types.SimpleNamespace(error_code=True),
+                       types.SimpleNamespace(error_code=-1),
+                       types.SimpleNamespace(error_code=0x100000000)):
+            with self.subTest(sample=sample):
+                receive_sport(types.SimpleNamespace(error_code=0x80000001))
+                receive_sport(sample)
+                result = bundle.call(card, {"action": "read"})
+                self.assertEqual("invalid", result["status"])
+                self.assertFalse(result["fresh"])
+                self.assertIsNone(result["error_code"])
+
+    def test_diagnostics_expires_old_code_in_read_and_stream(self):
+        bundle, state, receive_sport, publishers, clock = self._diagnostics_card()
+        card = "device_diagnostics"
+        topic = "/test/state/device_diagnostics"
+        out = publishers[topic]
+        self.assertEqual(
+            {"state": "running", "topic_out": [{"topic": topic, "format": "data/json"}]},
+            bundle.call(card, {"action": "start"}))
+
+        def publish_once():
+            # Run one real publisher iteration with no wall-clock sleeps.
+            with patch.object(state, "_stop_event") as stop_event:
+                stop_event.is_set.side_effect = [False, True]
+                state._publish_loop()
+            return json.loads(out.publish.call_args.args[0].data)
+
+        receive_sport(types.SimpleNamespace(error_code=23))
+        live = bundle.call(card, {"action": "read"})
+        self.assertEqual(23, live["error_code"])
+        self.assertEqual(live, publish_once())
+
+        clock.monotonic.return_value = 100.999
+        self.assertEqual(23, bundle.call(card, {"action": "read"})["error_code"])
+        clock.monotonic.return_value = 101.0
+        stale = bundle.call(card, {"action": "read"})
+        self.assertEqual(
+            {"status": "stale", "fresh": False, "error_code": None,
+             "last_received_at_ms": live["last_received_at_ms"], "age_s": 1.0}, stale)
+        self.assertEqual(stale, publish_once())
+        self.assertEqual(2, out.publish.call_count)
+
+        clock.monotonic.return_value = 101.5
+        clock.time.return_value = 1700000001.5
+        receive_sport(types.SimpleNamespace(error_code=0))
+        recovered = bundle.call(card, {"action": "read"})
+        self.assertEqual("fresh", recovered["status"])
+        self.assertTrue(recovered["fresh"])
+        self.assertEqual(0, recovered["error_code"])
+        self.assertEqual(1700000001500, recovered["last_received_at_ms"])
+        self.assertEqual(recovered, publish_once())
 
     @staticmethod
     def _vision_plugin(output_dir):
