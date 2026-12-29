@@ -1450,14 +1450,13 @@ class HandGuidingTests(unittest.TestCase):
             time.sleep(0.02)
         return self.card.latest
 
-    def test_the_schema_offers_the_position_control_mode(self):
+    def test_the_schema_offers_follow_without_the_unsupported_factory_mode(self):
         schema = CanvasCard(self.card).get_tool()['inputSchema']
-        self.assertEqual(['lead_through', 'follow'], schema['properties']['mode']['enum'])
-        self.assertEqual('follow', schema['properties']['mode']['default'])
+        self.assertNotIn('mode', schema['properties'])
+        self.assertNotIn('mode', schema['x-action-params']['start_trajectory']['params'])
         self.assertEqual('all', schema['properties']['joint']['default'])
         self.assertIn('elbow_yaw', schema['properties']['joint']['enum'])
         self.assertIn('joint', schema['x-action-params']['start_trajectory']['params'])
-        self.assertIn('mode', schema['x-action-params']['start_trajectory']['params'])
 
     def test_one_joint_can_be_opened_for_following(self):
         latest = self.start(joint='elbow_yaw')

@@ -47,11 +47,11 @@
 
 默认关闭，且当前不在 `driver.yaml` 的卡片清单中；阶段测试需要显式同时开启 `config.yaml` 的 `teach.enabled` 和 manifest，不能把默认镜像当作可直接示教的版本。所有会动臂的动作都必须传 `confirm_motion=true`。
 
-动作：`start_trajectory`（`side=left/right/both`，`mode=follow/lead_through`，`joint=all/单关节`）、`stop_trajectory`、`play`、`home`、`inspect_trajectory`、`list_trajectories`、`delete_trajectory`、`stop_motion`、`info`、`motor_diagnostics`。`follow` 在位置控制下随手推动并录制；`play` 和 `home` 在板端运行，直接写 `/dev/shm/shm_buffer_mc_*_arm_joint_command`，不经过原厂规划器。`arm_link.so` 在驱动镜像构建时预编译，会话不再依赖 `walker-motion` 容器里的 `gcc`。
+动作：`start_trajectory`（`side=left/right/both`，`joint=all/单关节`）、`stop_trajectory`、`play`、`home`、`inspect_trajectory`、`list_trajectories`、`delete_trajectory`、`stop_motion`、`info`、`motor_diagnostics`。`start_trajectory` 在位置控制下随手推动并录制；`play` 和 `home` 在板端运行，直接写 `/dev/shm/shm_buffer_mc_*_arm_joint_command`，不经过原厂规划器。`arm_link.so` 在驱动镜像构建时预编译，会话不再依赖 `walker-motion` 容器里的 `gcc`。
 
 板端链路：卡片经 SSH 以 `3rbadm@192.168.1.112` 登录，在 `walker-motion.manipulation_robot_app-*` 里用 `sudo -n docker exec` 运行 runner。`board_key` 是卡片设置项，只写不读，私钥保存为 `/opt/phanthy-motus/data/cruzr_y1/board-login/ssh_key`（0600），不回显、不写日志、不进镜像。首次连接通过 `ssh-keyscan` 记录板端主机公钥到同目录 `known_hosts`，之后校验；这是已知的 TOFU 决策，尚未与机器人侧指纹做带外核对。
 
-安全边界：这条路径会直接写厂家的命令缓冲区，绕过原厂规划器；急停/故障源检查、路径碰撞、腕部耦合、跟随误差、负载和心跳都会运行，但**尚未完成物理急停、故障注入和卡片级 home/play 真机验收**。在完成这些验证前保持默认关闭。`mode=lead_through` 仍保留在接口中，但原厂牵引闭环本身也未被标定，不应视为已验收路径。
+安全边界：这条路径会直接写厂家的命令缓冲区，绕过原厂规划器；急停/故障源检查、路径碰撞、腕部耦合、跟随误差、负载和心跳都会运行，但**尚未完成物理急停、故障注入和卡片级 home/play 真机验收**。在完成这些验证前保持默认关闭。原厂 `lead_through` 任务在当前 Y1（`avatar_v1`）上会被原厂实现以 `robot version is not supported` 拒绝，因此不提供该模式的卡片入口。
 
 ### lifting — 与 Panther 参数一致
 
