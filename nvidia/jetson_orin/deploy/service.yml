@@ -1,0 +1,28 @@
+nvidia-jetson-orin:
+  image: __IMAGE__
+  container_name: embodied-nvidia-jetson-orin
+  network_mode: host
+  pid: host
+  privileged: true
+  env_file:
+    - /opt/phanthy-motus/.env
+  volumes:
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    - /opt/phanthy-motus/data:/opt/phanthy-motus/data
+    - /dev:/dev
+    - /sys:/sys:ro
+    - /run/user:/run/user
+    - /var/run/dbus/system_bus_socket:/var/run/dbus/system_bus_socket
+  environment:
+    - ROS_DOMAIN_ID=42
+    - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
+    - AUTO_ENABLE_BLUETOOTH_AUDIO=${AUTO_ENABLE_BLUETOOTH_AUDIO:-1}
+    - PYTHONUNBUFFERED=1
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+  stop_grace_period: 30s
+  restart: always
