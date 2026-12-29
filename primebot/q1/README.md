@@ -769,22 +769,35 @@ automatically when their dependencies are absent.
 
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests \
-  --ignore=primebot/q1/tests/test_battery.py
+  --ignore=primebot/q1/tests/test_battery.py \
+  --ignore=primebot/q1/tests/test_loco.py \
+  --ignore=primebot/q1/tests/test_loco_state.py \
+  --ignore=primebot/q1/tests/test_relative_braking.py
 ```
 
-Four tests run inside the driver image, against local publishers on isolated domains and
-never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
-process), `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
-`McCommonState` playback states: a gesture completing, a routine interrupted by
-`stop_motion`, a basic posture settling), `test_waist_robot.py` (a simulated MC on domains
-91/92 for `waist`: a full turn, a stop during the transition and during the hold, a lift, the mode being taken away,
-missing joint state, no command subscriber and exclusion against `loco`), and
-`test_speaker.py` (MCP, `AudioChunk` playback and volume services on domains 87/88).
+Run the ROS and SDK tests in an isolated driver container with the default Linux
+ephemeral port range. The simulators use local publishers on separate DDS domains.
+
+| Suite | Domains | Coverage |
+| --- | --- | --- |
+| `test_loco.py` | Pairs starting at 50, below 85 | One simulated controller per motion case |
+| `test_battery.py` | 85/86 | BMS through the link process |
+| `test_speaker.py` | 87/88 | MCP, AudioChunk playback and volume services |
+| `test_loco_state.py` | 90 and 91/92 | Walking state and odometry |
+| `test_dds_link.py` | 93/94 | SDK services, gesture completion, stop_motion and posture settling |
+| `test_waist_robot.py` | One pair per case outside 0, 42 and 50–94 | Turns, holds, stops, missing feedback, mode takeover and exclusion with loco |
+
+`test_relative_braking.py` uses the installed motion types with a simulated plant
+and reads the checkout's deployment settings relative to the tests directory.
 
 ```bash
 docker run --rm --network none \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
+  -v "$PWD/primebot/q1/deploy/service.yml:/work/primebot/q1/deploy/service.yml:ro" \
   <driver image> bash -ec '/usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
+    /usr/bin/python3 /work/primebot/q1/tests/test_loco.py &&
+    /usr/bin/python3 /work/primebot/q1/tests/test_loco_state.py &&
+    /usr/bin/python3 -B -m unittest /work/primebot/q1/tests/test_relative_braking.py &&
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py &&
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_waist_robot.py &&
     /usr/bin/python3 -B -m unittest /work/primebot/q1/tests/test_speaker.py'
