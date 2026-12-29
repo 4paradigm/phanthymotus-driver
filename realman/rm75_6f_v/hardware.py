@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
 import os
 from pathlib import Path
@@ -59,9 +60,11 @@ def _sdk_result(name, result, on_transport_error=None):
         if code in TRANSPORT_ERROR_CODES and on_transport_error is not None:
             on_transport_error(name, code)
         raise RealManSDKError(name, code)
-    if len(result) == 2:
-        return jsonable(result[1])
-    return jsonable(result[1:])
+    data = result[1] if len(result) == 2 else result[1:]
+    if name == "rm_get_force_data" and isinstance(data, dict):
+        data = {key: list(value) if isinstance(value, ctypes.Array) else value
+                for key, value in data.items()}
+    return jsonable(data)
 
 
 class RM75SDKClient:
@@ -561,6 +564,10 @@ def preflight_arm(client, *, require_enabled: bool = True) -> dict:
 def motion_speed_limit(safety) -> int:
     cap = 10
     limit = safety.get("max_speed_percent", cap)
+    if isinstance(limit, str) and limit.strip().isdecimal():
+        limit = int(limit)
+    elif isinstance(limit, float) and limit.is_integer():
+        limit = int(limit)
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("Invalid safety.max_speed_percent")
     return min(limit, cap)

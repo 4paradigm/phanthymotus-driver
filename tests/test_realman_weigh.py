@@ -18,7 +18,9 @@ def window(z, time=0, angle=0):
 class ScaleTests(unittest.TestCase):
     def test_force_array(self):
         force = (ctypes.c_float * 6)(*range(6))
-        data = _sdk_result("rm_get_force_data", (0, {"force_data": force}))
+        zero = (ctypes.c_float * 6)()
+        data = _sdk_result("rm_get_force_data", (0, {"force_data": force, "zero_force_data": zero}))
+        self.assertEqual(data["zero_force_data"], [0.0] * 6)
         self.assertEqual(data["force_data"], list(range(6)))
 
     def setUp(self):
@@ -501,7 +503,7 @@ class CardTests(unittest.TestCase):
             self.assertFalse(lock.locked())
 
     def test_invalid_speed_returns_error(self):
-        for limit in (101, 3.9, True):
+        for limit in (0, 101, 3.9, "3.9", True):
             self.card.safety["max_speed_percent"] = limit
             for action in ("read", "info"):
                 self.assertEqual(self.card.dispatch(action, {})["code"], "preflight_failed")

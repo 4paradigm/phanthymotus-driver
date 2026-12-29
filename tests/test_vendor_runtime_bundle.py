@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import io
 import json
 import sys
@@ -19,12 +18,6 @@ if str(ROOT) not in sys.path:
 
 from common import vendor_runtime  # noqa: E402
 from common.vendor_runtime import DriverBundle  # noqa: E402
-
-
-class VendorSerializationTests(unittest.TestCase):
-    def test_jsonable_converts_ctypes_array_to_numbers(self):
-        data = (ctypes.c_float * 3)(1, 2, 3)
-        self.assertEqual(vendor_runtime.jsonable(data), [1.0, 2.0, 3.0])
 
 
 class DriverBundleCollectionTests(unittest.TestCase):

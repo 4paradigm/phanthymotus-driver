@@ -2032,7 +2032,7 @@ class RealManRM75SDKClientTests(unittest.TestCase):
         cls.device = load_device()
 
     def test_joint_and_cartesian_speed_limits(self):
-        for limit, expected in ((5, 5), (50, 10)):
+        for limit, expected in ((5, 5), (5.0, 5), ("5", 5), (10.0, 10), ("10", 10), (50, 10)):
             with self.subTest(limit=limit):
                 config = {"safety": {"max_speed_percent": limit}}
                 client = self.device.RM75SDKClient(config)
