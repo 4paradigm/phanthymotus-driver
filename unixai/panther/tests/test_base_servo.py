@@ -1013,6 +1013,24 @@ class LifecycleTest(unittest.TestCase):
                         self.assertFalse(card.dispatch("start", {"confirm": True})["dry_run"])
                         device.servo_prepare.assert_called_with(False)
 
+    def test_configured_dry_project_warns_while_ready_and_running(self):
+        device = Device()
+        card = BaseServoPlugin(device, {"dry_run": True})
+        bundle = DriverBundle([card])
+        wire = {"action": "start", "instance_id": "servo", "input_topic": "/navi/chassis"}
+        with patch.object(card, "_ctx"), mock_output_thread():
+            ready = bundle.dispatch("base_servo", wire)
+            self.assertEqual(ready["state"], "ready")
+            self.assertIn("空跑", ready["warning"])
+            self.assertFalse(ready["session_dry_run_override"])
+            card._apply([0., 0., 0., 0., 0., .2])
+            info = bundle.dispatch("base_servo", {"action": "info"})
+            self.assertEqual(info["state"], "running")
+            self.assertIn("不发送", info["warning"])
+            self.assertEqual(bundle.dispatch("base_servo", wire)["warning"], info["warning"])
+            self.assertFalse(device.output)
+            device.servo_prepare.assert_called_once_with(True)
+
     def test_explicit_dry_start_is_a_session_choice_even_with_live_confirmation(self):
         for extra in ({}, {"confirm": True}, {"confirm": False}):
             device = Device()

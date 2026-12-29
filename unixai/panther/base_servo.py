@@ -675,10 +675,14 @@ class BaseServoPlugin:
                 state = "ready"
             sink = self._sink.stats() if self._sink else None
             dry_run = self._effective_dry_run
+            warning = ""
+            if dry_run:
+                warning = ("当前为空跑，running 仅表示正在模拟，不发送底盘速度指令。"
+                           if self._dry_run else DRY_SESSION_WARNING)
             return {"state": state, "input_topic": self._input, "dry_run": dry_run,
                     "configured_dry_run": self._dry_run, "dry_run_only": self._dry_run_only,
                     "session_dry_run_override": dry_run and not self._dry_run,
-                    "warning": DRY_SESSION_WARNING if dry_run and not self._dry_run else "",
+                    "warning": warning,
                     "rotate_only": self._rotate_only, "reserved": self._reserved,
                     "stop_confirmed": self._stop_confirmed, "error": self._error,
                     "fault": state in ("paused", "stop_unconfirmed") and bool(self._error),
