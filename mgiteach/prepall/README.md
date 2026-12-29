@@ -16,7 +16,7 @@ PYTHONPATH=. python3 mgiteach/prepall/main.py
 
 Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/service.yml` 中经 `extra_hosts` 映射到 `127.0.0.1`），并需同步挂载 Agent Core 自签名证书 `AGENT_CORE_CA_CERT`（默认 `/opt/phanthy-motus/data/certs/cert.pem`，由 `${PREPALL_CA_DIR}` 只读挂载）。MCP 地址为 `http://localhost:15754/mcp`。
 
-## 卡片架构（5 张 Sensor 卡 + 6 张 Actuator 卡（含脚本上传）+ 1 张历史管理卡）
+## 卡片架构（5 张 Sensor 卡 + 7 张 Actuator 卡，含实验历史和脚本上传）
 
 `live_readonly` 与 `live` 两种模式均注册与 `driver.yaml` 完全一致的 **12 张卡片**；卡片命名遵循仓库惯例不带驱动前缀（Agent Core 自动挂载 `mcp__mgiteach-prepall-driver__<card>__<action>` 命名空间）：
 
@@ -28,7 +28,7 @@ Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/ser
 
 首次从未挂载目录的旧版本升级时，若已有脚本，先暂停上传，在删除旧容器前将 `embodied-mgiteach-prepall:/work/uploads/.` 的内容复制到开发板上的空目录 `/opt/phanthy-motus/data/prepall-scripts`，保留日期和子目录结构。核对文件后再重建容器。若目标目录已有文件，请先单独备份并检查重名，避免覆盖。
 
-### 实验历史 experiment_history
+### 实验历史执行卡 experiment_history
 
 在画布选择 ACTION 后点击执行，结果显示在卡片下方。名称是本地记录的唯一标识，区分大小写，去除首尾空格，最长 200 个字符。无需输入内部 ID。
 
@@ -58,9 +58,9 @@ Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/ser
 | `pipette_sensors` | 移液器硬件传感 | `tips_status`（全通道吸头在位）、`channel_temp`（全 8 通道温度） |
 | `module_telemetry` | 选配模块遥测 | `temp`（`TempControl1`）、`heater_shaker`（`HeatShaker1` 温度与运行态）、`pcr`（`PCR1` 状态） |
 
-### Actuator 卡（英文参数接口、共享 `x-resource: "prepall_deck"`、长耗时动作走 ACP 异步完成）
+### 设备 Actuator 卡（英文参数接口、共享 `x-resource: "prepall_deck"`、长耗时动作走 ACP 异步完成）
 
-所有执行卡的动作名、参数名、下拉枚举与描述均为英文；带参数的定向只读查询（标注 `readOnly: true`）同时支持 `live_readonly` 模式且不加写锁：
+以下 5 张设备执行卡的动作名、参数名、下拉枚举与描述均为英文；带参数的定向只读查询（标注 `readOnly: true`）同时支持 `live_readonly` 模式且不加写锁：
 
 | 卡片名 | 职责 | 包含动作 |
 |---|---|---|
@@ -95,7 +95,7 @@ PREPALL_ISW_URL=http://<ISW_IP>:10090
 - **急停与阻塞解除优先通道**：`device` 卡片统一通过 `x-hooks` 为全局急停声明 `on_interrupt_motion`（`stop_all_device`），与 Agent Core `hooks.register()` 的只增不删注册机制保持一致（避免通过 Web UI 热切换 `live` ↔ `live_readonly` 时产生陈旧 hook 绑定）；`live` 模式下可由 LLM 显式调用或手动 `POST /api/hooks/fire {"hook": "on_interrupt_motion"}` 绕过 155 s ACP 屏障直达硬件，`live_readonly` 模式下仍在 `dispatch` 层拒绝包含 `stop_all_device` 在内的所有写动作，不产生任何硬件副作用。`resolve_dialog` 与 `modules` 的局部停止动作（`stop_scan`、`temp_stop`、`heater_shaker_stop`、`pcr_stop`）刻意不绑定 `on_interrupt_*`，避免绕过屏障时触发 Agent Core 误取消在途移液。全部停止与解阻动作在驱动侧均免内部锁、使用短超时（`min(timeout_s, 5)` 秒）并在超时时直接返回 `accepted` 而不阻塞二次回读。
   - **刻意不绑定自动语音打断**：Agent Core 仅在用户对话 barge-in 时自动触发 `on_interrupt_all` / `on_interrupt_speak`；本驱动刻意不绑定 `on_interrupt_all`，避免用户在移液或 PCR 运行期间正常提问时误停整机（急停须显式调用 `device.stop_all_device` 或触发 `on_interrupt_motion`）。
   - 由于 `_sync_control_no_lock` 不会等待在途异步写请求结束，显式触发急停/局部停止时可能与前一条运动 HTTP 请求并发抵达 IController（ISW 的 `StopAllDevice` / `SetDialogDealInfo` 设计即为阻塞态并发中断接口，仍需在 P8 实机联调时确认其并发行为）。
-- **共享资源屏障说明**：5 张 `actuator` 卡共享同一个 `x-resource: "prepall_deck"`（单台移液工作站台面与机械臂互斥），因此挂在 `worktable` / `pipette` / `modules` 上的 8 项带参只读查询在运动动作执行期间会按 ACP 屏障排队，而 5 张纯 `sensor` 卡完全不受屏障阻塞，可随时并发读取整机状态。
+- **共享资源屏障说明**：5 张设备 `actuator` 卡共享同一个 `x-resource: "prepall_deck"`（单台移液工作站台面与机械臂互斥），因此挂在 `worktable` / `pipette` / `modules` 上的 8 项带参只读查询在运动动作执行期间会按 ACP 屏障排队，而 5 张纯 `sensor` 卡完全不受屏障阻塞，可随时并发读取整机状态。
 - **网络与浏览器隔离**：MCP 回环服务启用 `block_browser=True` 拒绝跨源浏览器简单请求（防 CSRF）；`ISWClient` 显式使用 `ProxyHandler({})` 绕过容器代理环境变量，禁止 HTTP 重定向、限制响应体不超过 4 MiB、对远端错误信息做 `unicode_escape` 转义和 200 字符截断；ACP 回调复用 `common.snapshot_archive.acp_notify(retries=2, verify_ack=True, require_ca_cert=True)`。
 
 ## ISW V16 协议映射与注意事项

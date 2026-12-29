@@ -1,4 +1,4 @@
-"""MGI PrepALL P8 MCP driver: 5 sensor cards + 5 actuator cards + history + script upload over ISW V16 HTTP API with ACP."""
+"""MGI PrepALL P8 MCP driver: 5 sensor cards + 5 hardware actuator cards + history actuator + script upload over ISW V16 HTTP API with ACP."""
 
 from __future__ import annotations
 

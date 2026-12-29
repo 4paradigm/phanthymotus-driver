@@ -132,7 +132,7 @@ class HistoryCard:
             "from": {"type": "string", "description": "Optional YYYY-MM-DD"},
             "to": {"type": "string", "description": "Optional YYYY-MM-DD"},
         }
-        return tool(self.name, "processor", "Named experiment history (no hardware execution)", {
+        return tool(self.name, "actuator", "Named experiment history (no hardware execution)", {
             "type": "object", "required": ["action"], "properties": properties,
             "x-action-params": {
                 action: {"params": params, "required": required, "description": desc,

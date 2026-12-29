@@ -1,4 +1,4 @@
-"""Unit tests for MGI PrepALL P8 12-card driver (5 sensor + 5 actuator + history + script upload, ISW V16 HTTP, ACP async)."""
+"""Unit tests for MGI PrepALL P8 12-card driver (5 sensor + 5 hardware actuators + history actuator + script upload, ISW V16 HTTP, ACP async)."""
 
 from __future__ import annotations
 
@@ -255,7 +255,7 @@ class TestISWSensorsAndReadonly(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dev.dispatch("pipette", "channel_temp", {"channels": bad_channels})
 
-        # All write actions across all 5 actuator cards fail closed in live_readonly.
+        # All write actions across all 5 hardware actuator cards fail closed in live_readonly.
         for tool_name, action in (
             ("device", "initialize"),
             ("device", "stop_all_device"),
@@ -730,10 +730,10 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
         manifest = yaml.safe_load((DRIVER_DIR / "driver.yaml").read_text(encoding="utf-8"))
         manifest_cards = [(c["name"], c["type"]) for c in manifest["cards"]]
         self.assertEqual(len(manifest_cards), 12)
-        self.assertIn(('experiment_history', 'processor'), manifest_cards)
+        self.assertIn(('experiment_history', 'actuator'), manifest_cards)
         self.assertIn(("experiment_script", "actuator"), manifest_cards)
         self.assertEqual([n for n, t in manifest_cards if t == "sensor"], list(SENSOR_CARDS))
-        self.assertEqual([n for n, t in manifest_cards if t == "actuator"], [*ACTUATOR_CARDS, "experiment_script"])
+        self.assertEqual([n for n, t in manifest_cards if t == "actuator"], [*ACTUATOR_CARDS, "experiment_history", "experiment_script"])
 
         with patch.dict(os.environ, {}, clear=True):
             # Default (unset mode + unset URL) stays up and reports state="error" so Agent Core
@@ -847,7 +847,7 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
                     props = schema["properties"]
                     self.assertEqual(props["action"]["description"], "Action to perform")
                     self.assertNotIn("oneOf", props["action"])
-                    # Every actuator card declares lifecycle verbs so Agent Core mcp_manage probes info.
+                    # Every hardware actuator card declares lifecycle verbs so Agent Core mcp_manage probes info.
                     for sys_act in ("info", "start", "stop"):
                         self.assertIn(sys_act, props["action"]["enum"], f"{name} missing lifecycle verb {sys_act}")
                     for prop_name, prop_def in props.items():
