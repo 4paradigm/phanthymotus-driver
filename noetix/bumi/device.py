@@ -398,6 +398,10 @@ class StatePlugin:
 
 # ── LocoPlugin (actuator, multi-tool) ────────────────────────────────────────
 
+class _ServoHandoffError(RuntimeError):
+    """A new motion cannot take over a failed servo brake."""
+
+
 class LocoPlugin:
     PREFIX = "loco"
 
@@ -468,9 +472,10 @@ class LocoPlugin:
         with separate limiters can interleave inside a single publish, and the
         SDK has no way to tell us that happened.
         """
-        self._publish_cmd(x, y, z, _get_default_cmd(), 0)
+        guard = self._servo.check_velocity_lease if self._servo and (x or y or z) else None
+        self._publish_cmd(x, y, z, _get_default_cmd(), 0, before_send=guard)
 
-    def _preempt_servo(self, reason: str) -> bool:
+    def _preempt_servo(self, reason: str, *, stop: bool = False) -> bool:
         """An explicit action outranks a streaming policy.
 
         This direction is not negotiable: a person or the LLM saying "stop" or
@@ -486,12 +491,22 @@ class LocoPlugin:
         """
         if self._servo is None:
             return False
-        return bool(self._servo.pause_for_explicit_command(reason))
+        preempted = bool(self._servo.pause_for_explicit_command(reason))
+        if not stop:
+            self._check_servo_handoff()
+        return preempted
+
+    def _check_servo_handoff(self):
+        check = getattr(self._servo, "handoff_problem", None)
+        problem = check() if check else ""
+        if problem:
+            raise _ServoHandoffError(problem)
 
     def _set_servo_velocity_owner(self, owned: bool) -> None:
         """Transfer the shared velocity publisher after/before loco.move."""
         if self._servo is not None:
-            self._servo.set_explicit_velocity_owner(owned)
+            if self._servo.set_explicit_velocity_owner(owned) is False and owned:
+                self._check_servo_handoff()
 
     def get_tools(self) -> list:
         return [
@@ -730,7 +745,7 @@ class LocoPlugin:
             # policy publishing into it means the next command restarts the
             # robot somebody just stopped, within 100 ms and with nothing in the
             # log connecting the two.
-            self._preempt_servo("loco.stop")
+            self._preempt_servo("loco.stop", stop=True)
             self._stop_move()
             return {"state": "idle"}
 
@@ -784,7 +799,7 @@ class LocoPlugin:
                 self._body_action = f"{tool_name}.{action}"
                 self._rotate_stop_event.set()
         try:
-            preempted = self._preempt_servo(f"{tool_name}.{action}")
+            preempted = self._preempt_servo(f"{tool_name}.{action}", stop=action == "stop_move")
             if body_action and not self._wait_for_rotate_idle():
                 return {"state": "error", "command_sent": False,
                         "error": "rotation has not stopped; competing action was not sent"}
@@ -792,13 +807,15 @@ class LocoPlugin:
             if preempted and isinstance(result, dict):
                 result["preempted_loco_servo"] = True
             return result
+        except _ServoHandoffError as exc:
+            return {"state": "error", "command_sent": False, "error": str(exc)}
         finally:
             if body_action:
                 with self._rotate_lock:
                     self._body_action = None
 
     def _publish_cmd(self, x: float, y: float, z: float, action_cmd, index: int = 0,
-                     *, cancel_event: threading.Event | None = None):
+                     *, cancel_event: threading.Event | None = None, before_send=None):
         """Send command with rate limiting (≥2ms between calls). action_cmd is ControlCmd enum."""
         with self._lock:
             now = time.monotonic()
@@ -809,6 +826,8 @@ class LocoPlugin:
             # rate-limit wait: a cancelled rotation must not restart motion.
             if cancel_event is not None and cancel_event.is_set():
                 return
+            if before_send is not None:
+                before_send()
             self._high_ctrl.publish_cmd(x, y, z, action_cmd, index)
             self._last_cmd_time = time.monotonic()
 

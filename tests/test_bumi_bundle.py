@@ -170,3 +170,176 @@ def test_existing_bumi_plugin_loading_is_unchanged(bundle_module):
     assert [tool["name"] for tool in bundle.get_all_tools()] == [
         "loco", "loco_servo", "speaker"]
 
+
+@pytest.mark.parametrize("section", [
+    None, {}, {"dry_run": True}, {"dry_run": False, "require_standing": False}, "packaged",
+])
+def test_navi_default_and_legacy_registration_is_inert(bundle_module, section):
+    import yaml
+
+    if section == "packaged":
+        section = yaml.safe_load((BUMI / "config.yaml").read_text())["plugins"]["loco_servo"]
+    cfg = {"plugins": {} if section is None else {"loco_servo": section}}
+    bundle = bundle_module.BumiDeviceBundle(cfg, "", object(), FakeHighCtrl(), None)
+    assert [t["name"] for t in bundle.get_all_tools()] == ["loco_servo"]
+    bundle.start_all()
+    info = bundle.dispatch("loco_servo", {"action": "info"})
+    assert info["state"] == "idle" and info["dry_run"] is True
+    assert info["require_standing"] is True
+    assert info["topic_in"] == [] and info["published"] == 0
+
+
+@pytest.mark.parametrize("enabled", ["true", "false", 1, None])
+def test_loco_servo_reports_invalid_enabled_and_stays_disabled(bundle_module, capsys, enabled):
+    bundle = bundle_module.BumiDeviceBundle(
+        _config(loco=False, loco_servo=enabled), "bumi_test", object(), FakeHighCtrl(), None)
+    assert bundle.get_all_tools() == []
+    assert "loco_servo.enabled" in capsys.readouterr().out
+
+
+def test_bumi_mcp_config_replay_start_pause_and_stop(bundle_module, monkeypatch):
+    import io
+    import json
+    import time
+    cfg = {"plugins": {"loco": {"enabled": True},
+                       "loco_servo": {"dry_run": False, "require_standing": False}}}
+    controller = FakeHighCtrl()
+    controller.get_mode = lambda: 2
+    bundle = bundle_module.BumiDeviceBundle(cfg, "", object(), controller, None)
+    monkeypatch.setattr(bundle_module, "_bundle", bundle)
+    card = bundle._plugins[-1]
+    sent = []
+    card._loco.publish_velocity = lambda *v: sent.append(v)
+    card._open = lambda _: object()
+    card._start_repeat = lambda: None
+    wall = [10000]
+    monkeypatch.setattr(time, "time", lambda: wall[0] / 1000)
+
+    def rpc(action, **extra):
+        # Exercise the real tools/call handler with an in-memory HTTP body.
+        raw = json.dumps({"jsonrpc": "2.0", "id": 71, "method": "tools/call",
+                          "params": {"name": "loco_servo", "arguments": {"action": action, **extra}}}).encode()
+        handler = object.__new__(bundle_module.make_handler())
+        handler.path, handler.rfile = "/mcp", io.BytesIO(raw)
+        handler.headers = {"Content-Length": str(len(raw))}
+        replies = []
+        handler._send = lambda status, body: replies.append((status, json.loads(body)))
+        handler.do_POST()
+        status, reply = replies[0]
+        assert status == 200 and reply["id"] == 71
+        return reply if "error" in reply else json.loads(reply["result"]["content"][0]["text"])
+
+    def frame(seq):
+        wall[0] += 10
+        body = {"schema": "motus.control/1", "mode": "twist", "dof": 6,
+                "source": "mcp__actucore__navi", "stamp_ms": wall[0], "obs_stamp_ms": wall[0],
+                "ttl_ms": 200, "priority": 50, "seq": seq, "values": [.2, 0, 0, 0, 0, .1]}
+        card._on_message(types.SimpleNamespace(data=json.dumps(body)), card._sub_node)
+    try:
+        assert rpc("info")["dry_run"] and rpc("info")["require_standing"]
+        assert rpc("start", input_topic="/nav/cmd", instance_id="body")["dry_run"]
+        frame(1)
+        assert not sent and rpc("info")["applied"] == 1
+        assert rpc("stop")["state"] == "idle"
+        # Core aborts start only for an actual JSON-RPC error, not a text
+        # result containing ok=false. An old saved row cannot enable motion.
+        rejected = rpc("config", dry_run=False, require_standing=False)
+        assert "error" in rejected and "confirm" in rejected["error"]["message"]
+        assert rpc("info")["state"] == "idle" and rpc("info")["dry_run"] and not sent
+        old = rpc("config", dry_run=False, require_standing=True, confirm=True)
+        assert old["error"]["code"] == -32602 and "confirm" in old["error"]["message"]
+        assert rpc("info")["dry_run"] and not sent
+        live = {"config": {"dry_run": False, "require_standing": True}, "confirm": True}
+        assert rpc("config", **live)["error"]["code"] == -32602
+        assert rpc("request_confirmation", config=live["config"])["error"]["code"] == -32602
+        assert rpc("start", input_topic="/nav/cmd", instance_id="body")["dry_run"]
+        offer = rpc("request_confirmation", config=live["config"])
+        assert offer["input"] == "/nav/cmd" and offer["config"] == live["config"]
+        live["confirmation_id"] = offer["confirmation_id"]
+        assert live["confirmation_id"] not in json.dumps(rpc("info"))
+        assert rpc("config", **live)["ok"]
+        assert not rpc("info")["dry_run"]
+        frame(1)
+        assert sent[-1][0] > 0
+        assert rpc("config", rotate_only=False)["ok"]  # Safe replay before model pause.
+        assert rpc("pause")["state"] == "paused" and sent[-1] == (0, 0, 0)
+        assert rpc("resume")["state"] == "running"  # canvas action
+        frame(2)
+        assert sent[-1][0] > 0
+        # Core also replays saved settings before pause. A rejected replay
+        # must brake here since the subsequent pause will not be dispatched.
+        assert "error" in rpc("config", require_standing=False)
+        assert sent[-1] == (0, 0, 0) and rpc("info")["state"] == "paused"
+        assert rpc("stop")["state"] == "idle" and not rpc("info")["topic_in"]
+        previous = len(sent)
+        assert rpc("config", **live)["error"]["code"] == -32602
+        assert rpc("start", input_topic="/nav/cmd", instance_id="body")["dry_run"]
+        frame(1)
+        assert rpc("info")["require_standing"] and len(sent) == previous
+        assert rpc("stop")["state"] == "idle"
+        params = card.get_tool()["inputSchema"]["x-action-params"]
+        assert set(params) == {"pause", "info"}
+    finally:
+        bundle.stop_all()
+
+
+@pytest.mark.parametrize("section, field", [
+    ({"enabled": True, "dry_run": "false"}, "dry_run"),
+    ({"enabled": True, "require_standing": 1}, "require_standing"),
+    ({"enabled": True, "rotate_only": None}, "rotate_only"),
+    ({"rotate_only": "true"}, "rotate_only"),
+    ({"enabled": True, "full_scale_vx_mps": 0}, "full_scale_vx_mps"),
+    ({"min_vy_mps": .20}, "min_vy_mps"),
+    ({"calibration_source": "bad"}, "calibration_source"),
+    ({"min_vx_mps": True}, "min_vx_mps"),
+    ({"full_scale_wz_rads": 10**400}, "full_scale_wz_rads"),
+    ({"expected_hz": 99}, "expected_hz"),
+    ({"expected_hz": False}, "expected_hz"),
+    ({"expected_hz": True}, "expected_hz"),
+    ({"expected_hz": []}, "expected_hz"),
+    ({"expected_hz": None}, "expected_hz"),
+    ({"expected_hz": "bad"}, "expected_hz"),
+    ({"expected_hz": 10**400}, "expected_hz"),
+    ({"expected_hz": float("nan")}, "expected_hz"),
+    ({"expected_hz": float("inf")}, "expected_hz"),
+    (None, "loco_servo"),
+    (["bad"], "loco_servo"),
+])
+def test_bad_servo_settings_disable_only_the_servo(bundle_module, capsys, section, field):
+    cfg = _config()
+    cfg["plugins"]["loco_servo"] = section
+    cfg["plugins"]["speaker"] = {"enabled": True}
+    bundle = bundle_module.BumiDeviceBundle(cfg, "", object(), FakeHighCtrl(), object())
+    assert [t["name"] for t in bundle.get_all_tools()] == ["loco", "speaker"]
+    assert field in capsys.readouterr().out
+    assert bundle._plugins[0].servo is None
+    bundle.start_all()
+    try:
+        assert bundle.dispatch("loco", {"action": "info"}) == {"state": "info"}
+        assert bundle.dispatch("loco_servo", {"action": "start"}) is None
+    finally:
+        bundle.stop_all()
+
+
+def test_legacy_servo_override_is_visible_in_startup_log(bundle_module, capsys):
+    cfg = {"plugins": {"loco_servo": {"dry_run": False, "require_standing": False}}}
+    bundle = bundle_module.BumiDeviceBundle(cfg, "", object(), FakeHighCtrl(), None)
+    text = capsys.readouterr().out
+    assert "loco_servo.enabled" in text and "dry_run=true" in text and "require_standing=true" in text
+    info = bundle.dispatch("loco_servo", {"action": "info"})
+    assert info["dry_run"] and info["require_standing"] and not info["published"]
+
+
+def test_enabled_legacy_yaml_does_not_grant_persistent_live_output(bundle_module):
+    cfg = _config(servo_config={"confirm": True, "dry_run": False, "require_standing": False})
+    bundle = bundle_module.BumiDeviceBundle(cfg, "", object(), FakeHighCtrl(), None)
+    servo = bundle._plugins[-1]
+    servo._open = lambda _: object()
+    servo._start_repeat = lambda: None
+    try:
+        result = bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/nav/cmd"})
+        assert result["dry_run"] and servo._info()["require_standing"]
+        assert not servo._info()["published"]
+    finally:
+        bundle.stop_all()
+

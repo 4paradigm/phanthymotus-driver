@@ -148,16 +148,26 @@ class BumiDeviceBundle:
             self._plugins.append(loco_plugin)
             print("[bundle] LocoPlugin loaded")
 
-        if (plugins_cfg.get("loco_servo", {}).get("enabled", False)
-                and high_ctrl is not None):
+        servo_cfg = plugins_cfg.get("loco_servo", {})
+        if not isinstance(servo_cfg, dict):
+            print("[bundle] loco_servo 配置必须为对象，已禁用该卡片")
+        elif type(servo_cfg.get("enabled", True)) is not bool:
+            print("[bundle] loco_servo.enabled 必须为布尔值，已禁用该卡片")
+        elif servo_cfg.get("enabled", True) and high_ctrl is not None:
             from loco_servo import LocoServoPlugin
-            self._plugins.append(LocoServoPlugin(
-                plugins_cfg["loco_servo"], namespace, executor, high_ctrl,
-                # When the call-shaped card is enabled, both paths share its
-                # lock/rate limiter and explicit actions preempt the stream.
-                loco_plugin=loco_plugin,
-            ))
-            print("[bundle] LocoServoPlugin loaded")
+            if "enabled" not in servo_cfg:
+                # The constructor enforces both protections for every mount.
+                print("[bundle] 缺少 loco_servo.enabled，使用 dry_run=true、require_standing=true")
+            try:
+                # Both paths share the loco lock/rate limiter when enabled.
+                servo = LocoServoPlugin(servo_cfg, namespace, executor, high_ctrl,
+                                        loco_plugin=loco_plugin)
+            except ValueError as exc:
+                # Includes rate, calibration and descriptor validation errors.
+                print(f"[bundle] {exc}，已禁用该卡片")
+            else:
+                self._plugins.append(servo)
+                print("[bundle] LocoServoPlugin loaded")
 
         if plugins_cfg.get("mic", {}).get("enabled", False) and media_ctrl is not None:
             from device import MicPlugin
@@ -354,9 +364,13 @@ def make_handler():
                 elif method == "tools/call":
                     name   = params.get("name", "")
                     args   = params.get("arguments") or {}
+                    servo_config = name == "loco_servo" and args.get("action") in ("config", "request_confirmation")
                     result = _bundle.dispatch(name, args)
                     if result is None:
                         err(-32601, f"Unknown tool: {name}")
+                    elif servo_config and result.get("ok") is not True:
+                        # Core checks JSON-RPC errors before issuing start.
+                        err(-32602, result.get("error", "底盘伺服配置未生效"))
                     else:
                         ok({"content": [{"type": "text", "text": json.dumps(result)}]})
                 else:

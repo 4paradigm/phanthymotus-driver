@@ -1489,7 +1489,12 @@ def test_competing_action_waits_for_unpublished_rotation_worker(monkeypatch):
         return preflight(args)
 
     monkeypatch.setattr(plugin, '_rotate_preflight', blocked_preflight)
-    monkeypatch.setattr(plugin, '_preempt_servo', lambda reason: body_entered.set() or False)
+    def preempt(reason, *, stop=False):
+        assert not stop
+        body_entered.set()
+        return False
+
+    monkeypatch.setattr(plugin, '_preempt_servo', preempt)
     monkeypatch.setattr(plugin, '_do_preset_action', lambda action: command_sent.set() or {'state': 'completed'})
     rotate = threading.Thread(target=lambda: plugin.dispatch(
         'rotate', {'_tool_name': 'loco_relative_move', 'angle_deg': 30}))
@@ -1668,3 +1673,33 @@ def test_preset_action_from_whole_body_walking_returns_to_walking_first(monkeypa
     prepared = plugin._prepare_workmode(2, "wave")
     assert prepared["state"] == "completed" and prepared["workmode"] == 2
     assert [step["command"] for step in prepared["steps"]] == ["WALK"]
+
+
+def test_failed_servo_zero_blocks_explicit_move_but_not_manual_stop(monkeypatch):
+    device, _ = _load_device(monkeypatch)
+    from loco_servo import LocoServoPlugin
+
+    ctrl = FakeHighCtrl()
+    loco = device.LocoPlugin({}, 'robot', None, ctrl)
+    servo = LocoServoPlugin({}, '', object(), ctrl, loco)
+    servo._open = lambda _: object()
+    servo._start_repeat = lambda: None
+    assert servo.dispatch("start", {"input_topic": "/nav/cmd"})["dry_run"]
+    settings = {"dry_run": False}
+    offer = servo.dispatch("request_confirmation", {"config": settings})
+    assert servo.dispatch("config", {"config": settings, "confirm": True,
+                                     "confirmation_id": offer["confirmation_id"]})["ok"]
+    calls = []
+    def fail_zero(*args):
+        calls.append(args)
+        raise RuntimeError("servo stop unavailable")
+    monkeypatch.setattr(loco, "publish_velocity", fail_zero)
+    monkeypatch.setattr(loco, "_do_move", lambda *_: pytest.fail("motion while stop unconfirmed"))
+    monkeypatch.setattr(loco, "_stop_move", lambda: {"state": "stopped"})
+    for _ in range(2):
+        result = loco.dispatch("move", {"_tool_name": "loco", "vx": .1})
+        assert result["state"] == "error" and not result["command_sent"]
+        assert "stop unavailable" in result["error"]
+    assert calls == [(0., 0., 0.)]
+    assert loco.dispatch("stop_move", {"_tool_name": "loco"})["state"] == "stopped"
+    assert servo._info()["output_fault"]
