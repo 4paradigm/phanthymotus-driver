@@ -1,114 +1,182 @@
 syntax = "proto3";
-
 package adam_control;
 
+// Define the service
 service RobotControl {
-  rpc SetMode (SetModeRequest) returns (SetModeResponse);
-  rpc SetStandMotion (SetStandMotionRequest) returns (SetStandMotionResponse);
-  rpc SetStandCarryBox (SetCarryBoxRequest) returns (SetCarryBoxResponse);
-  rpc SetStandAction (SetActionRequest) returns (SetActionResponse);
-  rpc SetStandDynamic (SetDynamicStandRequest) returns (SetDynamicStandResponse);
-  rpc SetSpeed (SetSpeedRequest) returns (SetSpeedResponse);
-  rpc AutoUnigaitCOM (SetUnigaitCOMRequest) returns (SetUnigaitCOMResponse);
-  rpc SetErrorClear (SetErrorClearRequest) returns (SetErrorClearResponse);
-  rpc GetStandList (GetStandListRequest) returns (GetStandListResponse);
-  rpc GetRobotState (GetRobotStateRequest) returns (GetRobotStateResponse);
+  rpc SetMode (SetModeRequest) returns (SetModeResponse); // Set robot mode
+  rpc SetStandMotion (SetStandMotionRequest) returns (SetStandMotionResponse); // In Stand mode - execute predefined motion capture actions
+  rpc SetStandCarryBox (SetCarryBoxRequest) returns (SetCarryBoxResponse); // In Stand mode - execute box-carrying actions
+  rpc SetStandAction (SetActionRequest) returns (SetActionResponse); // In Stand mode - execute posture control and squat height control
+  rpc SetStandDynamic (SetDynamicStandRequest) returns (SetDynamicStandResponse); // In Stand mode - adjust dynamic balance
+
+  rpc SetSpeed (SetSpeedRequest) returns (SetSpeedResponse); // In Walk and Run modes - set speed
+  rpc AutoUnigaitCOM (SetUnigaitCOMRequest) returns (SetUnigaitCOMResponse); // In Walk and Run modes - COM X-direction offset balance
+  rpc SetErrorClear (SetErrorClearRequest) returns (SetErrorClearResponse); // Error reset without restarting
+  rpc GetStandList (GetStandListRequest) returns (GetStandListResponse); // Get robot mode list
+  rpc GetRobotState (GetRobotStateRequest) returns (GetRobotStateResponse); // Get current executable state
+
+  rpc CloseProgram (CloseProgramRequest) returns (CloseProgramResponse); // Close the program
+
+  // 控制范式切换：Traditional(0) / RL(1)
+  rpc SetControlMode (SetControlModeRequest) returns (SetControlModeResponse);
+
+  // 读取当前控制范式状态（DDS rt/control_mode_state 反馈）
+  rpc GetControlState (GetControlStateRequest) returns (GetControlStateResponse);
 }
 
-// --- Mode ---
+/*********************************************************************/
+/*********************************************************************/
 message SetModeRequest {
-  int32 mode = 1;
+    string mode = 1;
 }
+// Return control mode and state machine information
 message SetModeResponse {
-  int32 code = 1;
-  string message = 2;
+    bool success = 1;  // Whether the operation was successful
+    string message = 2;  // Response message
 }
-
-// --- Stand Motion (predefined pose) ---
+/*********************************************************************/
+// In Stand mode - execute motion capture actions
 message SetStandMotionRequest {
-  int32 motion_id = 1;
+    string motion = 1; // Fixed actions, four in total
 }
 message SetStandMotionResponse {
-  int32 code = 1;
-  string message = 2;
+    bool success = 1;  // Whether the operation was successful
+    string message = 2;  // Response message
 }
-
-// --- Carry Box ---
+/*********************************************************************/
+// In Stand mode - execute box-carrying actions
 message SetCarryBoxRequest {
-  bool enable = 1;
+    string carry_box = 1; // 1:Squat to carry box 2:Stand to carry box 0:Place box
 }
 message SetCarryBoxResponse {
-  int32 code = 1;
-  string message = 2;
+    bool success = 1;  // Whether the operation was successful
+    string message = 2;  // Response message
 }
-
-// --- Stand Action (gesture/dance) ---
+/*********************************************************************/
+// In Stand mode - posture and height control
 message SetActionRequest {
-  int32 action_id = 1;
+    double stand_pitch = 1;  // Pitch angle of the standing posture
+    double stand_roll = 2;  // Roll angle of the standing posture
+    double stand_yaw = 3;  // Yaw angle of the standing posture
+    double stand_height = 4;  // Standing height
 }
 message SetActionResponse {
-  int32 code = 1;
-  string message = 2;
+    bool success = 1;  // Whether the operation was successful
+    string message = 2;  // Response message
 }
-
-// --- Dynamic Stand ---
+/*********************************************************************/
+// In Stand mode - self-recovery standing (switch to walking until stable and then stand)
 message SetDynamicStandRequest {
-  float pitch = 1;
-  float roll = 2;
-  float yaw = 3;
-  float height = 4;
+    bool dynamic_stand = 1;  // Whether to enable dynamic standing
 }
 message SetDynamicStandResponse {
-  int32 code = 1;
-  string message = 2;
+    bool success = 1;  // Whether the operation was successful
+    string message = 2;  // Response message
 }
-
-// --- Speed (locomotion) ---
+/*********************************************************************/
+// In Unigait mode - set movement speed
 message SetSpeedRequest {
-  float vx = 1;
-  float vy = 2;
-  float vyaw = 3;
+    double x_speed = 1;  // X-direction speed
+    double y_speed = 2;  // Y-direction speed
+    double yaw_speed = 3;  // Yaw speed
+    bool continous = 4; // If true, keep sending data; otherwise, continue for 5s
 }
 message SetSpeedResponse {
-  int32 code = 1;
-  string message = 2;
+    bool success = 1;  // Whether the operation was successful
+    string message = 2;  // Response message
 }
-
-// --- Unigait COM ---
+/*********************************************************************/
+// In Unigait mode - adjust COM offset
 message SetUnigaitCOMRequest {
-  bool enable = 1;
+    bool unigait_mode_com_x = 1;  // Pressed is 1
 }
 message SetUnigaitCOMResponse {
-  int32 code = 1;
-  string message = 2;
+    bool success = 1;  // Whether the operation was successful
+    string message = 2;  // Response message
 }
-
-// --- Error Clear ---
-message SetErrorClearRequest {}
+/*********************************************************************/
+// Error clearing
+message SetErrorClearRequest {
+    bool error_clear_flag = 1;
+}
 message SetErrorClearResponse {
-  int32 code = 1;
-  string message = 2;
+    bool success = 1;  // Whether the operation was successful
+    string message = 2;  // Response message
 }
-
-// --- Get Stand List ---
-message GetStandListRequest {}
+/*********************************************************************/
+// mode: fsm_name: 0:Start 1:Zero 2:Z2S 3:Stand 4:S2W 5:Walk 6:UniGait 7:Dual2Single 8:SingleStand 9:Single2Dual 10:Stop 11:Swing
+// Displayable: Start Zero Stand Walk Run SingleStand Stop
+/*********************************************************************/
+message GetStandListRequest {
+    bool mode_list_req = 1;  // String array, representing the mode list to be retrieved
+}
 message GetStandListResponse {
-  int32 code = 1;
-  string message = 2;
-  repeated StandItem motions = 3;
-  repeated StandItem actions = 4;
+    bool success = 1;  // Whether the operation was successful
+    string message = 2;  // Response message
+    repeated string mode_list = 3; // Mode list (Start Zero Stand Walk Run Stop)
+    repeated string motion_list = 4; // Motion list  (Greeting, Chest Expansion, Stretching, Gentleman's Salute)
+    repeated string action_list = 5; // Action list (Roll, Pitch, Yaw, Base Height)
+    repeated string carrybox_list = 6; // Box list (Squatting to Pick up the Box, Standing to Pick up the Box,Put Down the Box)
+    string balance_control = 7; // Dynamic balance (Dynamic Balance)
 }
-message StandItem {
-  int32 id = 1;
-  string name = 2;
+// motion: stand_motion(up&down, pitch&roll&yaw) box_motion(carry_box, place_box) arm_motion(motion1, motion2, motion3, ...)
+// balance_control: stand balance controller
+message GetRobotStateRequest {
+    bool get_state_flag = 1;
 }
-
-// --- Get Robot State ---
-message GetRobotStateRequest {}
 message GetRobotStateResponse {
-  int32 code = 1;
-  string message = 2;
-  int32 mode = 3;
-  int32 gait_state = 4;
-  float battery_percentage = 5;
+    bool success = 1;  // Whether the operation was successful
+    string message = 2;  // Response message
+    string fsm_name = 3;  // Current state machine name
+    string current_motion = 4; // Current single action being performed
+    repeated string current_action_list = 5; // Current posture set being performed
+
+    repeated string mode_enable_list = 6;  // Executable mode list
+    repeated string motion_enable_list = 7;  // Executable motion list
+    repeated string action_enable_list = 8;  // Executable posture list
+    repeated string carrybox_enable_list = 9; // Executable box-carrying list
+    string balance_control_enable = 10; // Executable dynamic balance
+
+    double stand_pitch = 11;  // Pitch angle
+    double stand_roll = 12;  // Roll angle
+    double stand_yaw = 13;  // Yaw angle
+    double stand_height = 14;  // Standing height
+
+    double x_vel = 15; // X velocity
+    double y_vel = 16; // Y velocity
+    double yaw_vel = 17; // Yaw velocity
+    bool balance_control_state = 18; // Whether currently in dynamic balance mode
+
+    bool motion_files_enable = 19; // Whether motion files are enabled
+    int32 current_control_mode = 20; // 当前控制范式：0=Traditional, 1=RL（由底层 ControlModeState_ 确认）
 }
+/*********************************************************************/
+message CloseProgramRequest {
+    bool close_flag = 1;
+}
+message CloseProgramResponse {
+    bool success = 1;  // Whether the operation was successful
+    string message = 2;  // Response message
+}
+/*********************************************************************/
+// 控制范式切换：发送 DDS rt/control_mode_cmd 指令，底层切换后通过 rt/control_mode_state 回报
+// domain_id: 0 = Traditional MPC, 1 = RL
+message SetControlModeRequest {
+    int32 domain_id = 1;
+}
+message SetControlModeResponse {
+    bool success = 1;
+    string message = 2;
+    // 底层 DDS rt/control_mode_state 最新回报：0=Traditional, 1=RL, -1=尚未收到（非 queued 目标）
+    int32 current_mode = 3;
+}
+/*********************************************************************/
+// GetControlState — 读取 DDS rt/control_mode_state 反馈的控制范式（与 SetControlModeResponse.current_mode 同源）
+// domain_id: 0=Traditional, 1=RL；-1 表示尚未收到 state
+message GetControlStateRequest {}
+message GetControlStateResponse {
+    bool success = 1;
+    string message = 2;  // pending 时为 "..., switching to X (DDS retry in progress)"
+    int32 domain_id = 3;
+}
+/*********************************************************************/

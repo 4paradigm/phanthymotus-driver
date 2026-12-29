@@ -5,7 +5,7 @@ import warnings
 
 import adam_control_pb2 as adam__control__pb2
 
-GRPC_GENERATED_VERSION = '1.83.0'
+GRPC_GENERATED_VERSION = '1.76.0'
 GRPC_VERSION = grpc.__version__
 _version_not_supported = False
 
@@ -25,8 +25,9 @@ if _version_not_supported:
     )
 
 
-class RobotControlStub:
-    """Missing associated documentation comment in .proto file."""
+class RobotControlStub(object):
+    """Define the service
+    """
 
     def __init__(self, channel):
         """Constructor.
@@ -84,67 +85,114 @@ class RobotControlStub:
                 request_serializer=adam__control__pb2.GetRobotStateRequest.SerializeToString,
                 response_deserializer=adam__control__pb2.GetRobotStateResponse.FromString,
                 _registered_method=True)
+        self.CloseProgram = channel.unary_unary(
+                '/adam_control.RobotControl/CloseProgram',
+                request_serializer=adam__control__pb2.CloseProgramRequest.SerializeToString,
+                response_deserializer=adam__control__pb2.CloseProgramResponse.FromString,
+                _registered_method=True)
+        self.SetControlMode = channel.unary_unary(
+                '/adam_control.RobotControl/SetControlMode',
+                request_serializer=adam__control__pb2.SetControlModeRequest.SerializeToString,
+                response_deserializer=adam__control__pb2.SetControlModeResponse.FromString,
+                _registered_method=True)
+        self.GetControlState = channel.unary_unary(
+                '/adam_control.RobotControl/GetControlState',
+                request_serializer=adam__control__pb2.GetControlStateRequest.SerializeToString,
+                response_deserializer=adam__control__pb2.GetControlStateResponse.FromString,
+                _registered_method=True)
 
 
-class RobotControlServicer:
-    """Missing associated documentation comment in .proto file."""
+class RobotControlServicer(object):
+    """Define the service
+    """
 
     def SetMode(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """Set robot mode
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def SetStandMotion(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """In Stand mode - execute predefined motion capture actions
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def SetStandCarryBox(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """In Stand mode - execute box-carrying actions
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def SetStandAction(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """In Stand mode - execute posture control and squat height control
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def SetStandDynamic(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """In Stand mode - adjust dynamic balance
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def SetSpeed(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """In Walk and Run modes - set speed
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def AutoUnigaitCOM(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """In Walk and Run modes - COM X-direction offset balance
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def SetErrorClear(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """Error reset without restarting
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def GetStandList(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """Get robot mode list
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def GetRobotState(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """Get current executable state
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CloseProgram(self, request, context):
+        """Close the program
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetControlMode(self, request, context):
+        """控制范式切换：Traditional(0) / RL(1)
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetControlState(self, request, context):
+        """读取当前控制范式状态（DDS rt/control_mode_state 反馈）
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -202,6 +250,21 @@ def add_RobotControlServicer_to_server(servicer, server):
                     request_deserializer=adam__control__pb2.GetRobotStateRequest.FromString,
                     response_serializer=adam__control__pb2.GetRobotStateResponse.SerializeToString,
             ),
+            'CloseProgram': grpc.unary_unary_rpc_method_handler(
+                    servicer.CloseProgram,
+                    request_deserializer=adam__control__pb2.CloseProgramRequest.FromString,
+                    response_serializer=adam__control__pb2.CloseProgramResponse.SerializeToString,
+            ),
+            'SetControlMode': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetControlMode,
+                    request_deserializer=adam__control__pb2.SetControlModeRequest.FromString,
+                    response_serializer=adam__control__pb2.SetControlModeResponse.SerializeToString,
+            ),
+            'GetControlState': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetControlState,
+                    request_deserializer=adam__control__pb2.GetControlStateRequest.FromString,
+                    response_serializer=adam__control__pb2.GetControlStateResponse.SerializeToString,
+            ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
             'adam_control.RobotControl', rpc_method_handlers)
@@ -210,8 +273,9 @@ def add_RobotControlServicer_to_server(servicer, server):
 
 
  # This class is part of an EXPERIMENTAL API.
-class RobotControl:
-    """Missing associated documentation comment in .proto file."""
+class RobotControl(object):
+    """Define the service
+    """
 
     @staticmethod
     def SetMode(request,
@@ -473,6 +537,87 @@ class RobotControl:
             '/adam_control.RobotControl/GetRobotState',
             adam__control__pb2.GetRobotStateRequest.SerializeToString,
             adam__control__pb2.GetRobotStateResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CloseProgram(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/adam_control.RobotControl/CloseProgram',
+            adam__control__pb2.CloseProgramRequest.SerializeToString,
+            adam__control__pb2.CloseProgramResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetControlMode(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/adam_control.RobotControl/SetControlMode',
+            adam__control__pb2.SetControlModeRequest.SerializeToString,
+            adam__control__pb2.SetControlModeResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetControlState(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/adam_control.RobotControl/GetControlState',
+            adam__control__pb2.GetControlStateRequest.SerializeToString,
+            adam__control__pb2.GetControlStateResponse.FromString,
             options,
             channel_credentials,
             insecure,

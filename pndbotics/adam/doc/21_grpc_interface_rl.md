@@ -1,7 +1,9 @@
+> 当前 Adam Pro 默认采用[传统 MPC 控制](11_grpc_interface.md)，本页的 RL 配置仅供可选部署。
+
 # 强化学习 gRPC 运动控制
 
 本驱动支持 Adam 的 `pnd.robot.RobotControl` 强化学习接口。服务端固定监听
-`50051`，默认配置见 `config.yaml`；与旧版传统控制接口（`6666`）不兼容。协议代码使用
+`50051`，本节仅适用于显式启用 RL 的部署；与旧版传统控制接口（`6666`）不兼容。协议代码使用
 厂家接口生成的 `proto/robot_control_pb2*.py`。
 
 ## 配置
