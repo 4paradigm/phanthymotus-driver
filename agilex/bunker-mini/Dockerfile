@@ -17,4 +17,7 @@ ENV FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
 ENV PYTHONUNBUFFERED=1
 ENV RCUTILS_COLORIZED_OUTPUT=0
 EXPOSE 15744
-ENTRYPOINT ["/bin/bash", "/deploy/entrypoint.sh"]
+# Only the default service command should bootstrap host CAN. An explicit
+# command (such as an isolated test shell) must not initialize the hardware.
+ENTRYPOINT []
+CMD ["/bin/bash", "/deploy/entrypoint.sh"]

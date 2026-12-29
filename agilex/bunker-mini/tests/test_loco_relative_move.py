@@ -1115,6 +1115,60 @@ def test_stop_move_cancels_and_no_velocity_follows():
     assert not device._relative_faulted
 
 
+@pytest.mark.parametrize("exit_path", ["goal", "abort", "cancel"])
+@pytest.mark.parametrize("failure", ["stale", "unsent", "exception"])
+def test_relative_worker_latches_an_unconfirmed_zero(monkeypatch, exit_path, failure):
+    device = make_device()
+    can = device.can
+    stop = can.stop_motion
+    set_target = can.set_target
+    attempts = []
+
+    def plant_target(*args, **kwargs):
+        set_target(*args, **kwargs)
+        if exit_path == "cancel":
+            device._active_move_stop.set()
+
+    def stop_after_handoff():
+        receipt = stop()
+        if not can.targets:  # Initial handoff succeeded.
+            return receipt
+        attempts.append(len(can.targets))
+        if failure == "exception":
+            raise OSError("private bus detail")
+        receipt.update(zero_command_required=True, zero_command_sent=False)
+        if failure == "stale":
+            receipt["zero_skipped"] = "feedback stale"
+        return receipt
+
+    monkeypatch.setattr(can, "stop_motion", stop_after_handoff)
+    monkeypatch.setattr(can, "set_target", plant_target)
+    if exit_path == "abort":
+        can.inject_cancel_after = (1, "chassis left CAN control mode")
+    with patch("device._acp_notify") as notify:
+        started = move(device, x=.06)
+        action_id, status, result = run_to_end(device, notify)
+    assert action_id == started["action_id"] and result["commanded"]
+    assert status == result["state"] == "error", result
+    assert result["stop_failed"] and device.servo.stop_failed
+    assert result["stop_error"] == device.servo.last_error == (
+        "StopSkipped: feedback stale" if failure == "stale" else "StopFailed")
+    assert result["safety_reason"] == ("control_mode_lost" if exit_path == "abort" else "stop_failed")
+    assert "private bus detail" not in json.dumps(result)
+    # Fresh simulated odometry still proves standstill independently of TX.
+    assert result["stop_confirmed_by_feedback"] is True
+    assert attempts == [len(can.targets)] and device._active_move_id is None
+    info = device.dispatch("info", {"_tool_name": "loco_relative_move"})
+    assert info["last_result"] == result and info["faulted"]
+    assert device.servo.dispatch("info", {})["stop_failed"]
+    with pytest.raises(RuntimeError, match="stop unconfirmed"):
+        device.servo.dispatch("start", {"input_topic": "/nav/cmd"})
+    assert "stop unconfirmed" in device.dispatch("move", {
+        "_tool_name": "base_drive", "vx": .1, "duration_s": 1})["error"]
+    assert "error" in move(device, x=.06)
+    assert attempts == [len(can.targets)] and can.mode_requests == 1
+
+
 def test_can_watchdog_cancellation_is_error_latched_and_cleared_by_stop_move():
     can = SimCAN()
     can.inject_cancel_after = (3, "chassis left CAN control mode")

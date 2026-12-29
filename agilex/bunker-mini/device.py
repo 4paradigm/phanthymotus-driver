@@ -311,9 +311,11 @@ class BunkerMiniDevice:
             print(f"[{RELATIVE_TOOL}] shutdown stop failed ({type(exc).__name__})", flush=True)
         if self._state_thread:
             self._state_thread.join(timeout=2)
-        self.servo.dispatch("stop", {})
-        self.can.stop()
-        self.bridge.close()
+        try:
+            self.servo.dispatch("stop", {})
+        finally:
+            self.can.stop()
+            self.bridge.close()
 
     def _publish_loop(self):
         while not self._stop.wait(0.1):
@@ -463,20 +465,21 @@ class BunkerMiniDevice:
                         raise MotionSafetyCancellation("safety watchdog cancelled motion")
                     stop_event.wait(min(0.02, remaining))
                 status = "cancelled" if stop_event.is_set() else "completed"
-            if target_started:
-                result = self.can.stop_motion()
         except Exception as exc:
             status = "cancelled" if stop_event.is_set() else "error"
             result = {"error": type(exc).__name__}
             if isinstance(exc, MotionSafetyCancellation):
                 result["message"] = str(exc)
-            if target_started:
-                try:
-                    self.can.stop_motion()
-                except Exception:
-                    pass
         finally:
             with self._motion_lock:
+                if target_started:
+                    try:
+                        stopped = self.servo.stop_locked()
+                        result["stop"] = stopped
+                    except Exception as exc:
+                        status = "error"
+                        result.setdefault("error", type(exc).__name__)
+                        result["stop_failed"] = True
                 if self._active_move_id == action_id:
                     self._active_move_id = None
                     self._active_move_stop = None
@@ -555,6 +558,8 @@ class BunkerMiniDevice:
             return {"state": "idle", "noop": True}
         if not self._motion_enabled:
             raise RuntimeError("movement is disabled by BUNKER_MOTION_ENABLED=0")
+        if self.servo.stop_failed:
+            return {"error": "base stop unconfirmed; inspect the chassis before moving"}
         if self._relative_faulted:
             return {"error": f"{RELATIVE_TOOL} is faulted; call stop_move to confirm "
                              "the stop and clear the fault before moving again"}
@@ -613,6 +618,8 @@ class BunkerMiniDevice:
         with self._motion_lock:
             if self._active_move_id is not None:
                 return None, busy_message
+            if self.servo.stop_failed or self.can.target_status()["last_tx_error"]:
+                return None, "base stop unconfirmed; inspect the chassis before moving"
             if refuse_if_faulted and self._relative_faulted:
                 return None, f"{RELATIVE_TOOL} is faulted; call stop_move first"
             stop_event = threading.Event()
@@ -629,8 +636,12 @@ class BunkerMiniDevice:
                     self._active_move_id = None
                     self._active_move_stop = None
                 return False
+            if self.servo.stop_failed:
+                raise RuntimeError("base stop unconfirmed during handoff")
             self.servo.pause_locked()
-            self.can.stop_motion()
+            # The reservation suppresses pause_locked's normal stop. Check
+            # transmission here before allowing either move worker to start.
+            self.servo.stop_locked()
             if duration is not None:
                 self._direct_until = time.monotonic() + duration
             return True
@@ -645,30 +656,42 @@ class BunkerMiniDevice:
     def _stop_relative(self, lifecycle: bool = False, confirm: bool = True) -> dict:
         """Stop the base. Any active move (relative or timed) is cancelled."""
         with self._motion_lock:
-            self.servo.pause_locked()
             active_id = self._active_move_id
             if self._active_move_stop is not None:
                 # The worker re-checks this under the same lock before every
                 # set_target, so no velocity can follow this point.
                 self._active_move_stop.set()
             self._direct_until = 0.0
-            zero = self.can.stop_motion()
             worker = self._relative_worker
+            failure = None
+            try:
+                zero = self.servo.pause_locked()
+                if zero is None:
+                    zero = self.servo.stop_locked()
+            except Exception as exc:
+                # A failed brake must still allow shutdown to join the worker.
+                failure = exc
+        pending = worker is not None and worker is not threading.current_thread() and worker.is_alive()
+        if lifecycle and pending:
+            # Join outside _motion_lock: the worker takes it to clear its id.
+            worker.join(timeout=RELATIVE_JOIN_TIMEOUT_S)
+            pending = worker.is_alive()
+        if failure is not None:
+            raise failure
         result = {"zero_command_sent": bool(zero.get("zero_command_sent", False))}
+        if self.servo.stop_failed:
+            result.update(stop_failed=True, stop_error=self.servo.last_error)
 
-        if worker is not None and worker.is_alive() \
-                and worker is not threading.current_thread():
+        if pending:
             if not lifecycle:
                 # Final outcome (cancelled + stop confirmation) arrives via ACP.
                 return {**result, "state": "stopping", "action_id": active_id}
-            # Join outside _motion_lock: the worker takes it to clear its id.
-            worker.join(timeout=RELATIVE_JOIN_TIMEOUT_S)
-            if worker.is_alive():
-                return {**result, "state": "idle", "warning": "relative worker still exiting"}
+            return {**result, "state": "idle", "warning": "relative worker still exiting"}
 
         if self._relative_faulted and confirm:
             confirmed = self._confirm_stopped()
-            if confirmed:
+            # Standstill cannot clear a failed CAN transmission.
+            if confirmed and not self.servo.stop_failed:
                 self._relative_faulted = False
             result.update(stop_confirmed_by_feedback=confirmed,
                           faulted=self._relative_faulted)
@@ -734,6 +757,20 @@ class BunkerMiniDevice:
             stop_event.wait(0.02)
         return None
 
+    def _stop_relative_target(self) -> str:
+        """Return the checked brake failure separately from odometry feedback."""
+        with self._motion_lock:
+            # An interrupt may already have attempted this stop. A second
+            # no-target receipt cannot certify a skipped or failed zero.
+            if self.servo.stop_failed:
+                return self.servo.last_error
+            try:
+                self.servo.stop_locked()
+            except Exception:
+                # stop_locked latches the base and records a safe diagnostic.
+                return self.servo.last_error or "StopFailed"
+            return ""
+
     def _run_relative(self, action_id: str, stop_event: threading.Event,
                       plan: dict, settings: dict,
                       response_event: threading.Event) -> None:
@@ -742,6 +779,7 @@ class BunkerMiniDevice:
         target_started = False
         commanded = False  # any velocity target ever issued by this action
         stop_confirmed = False
+        stop_error = ""
         started_at = time.monotonic()
         period = 1.0 / settings["loop_hz"]
         try:
@@ -804,9 +842,10 @@ class BunkerMiniDevice:
                     stop_event.wait(max(0.0, period - (time.monotonic() - tick)))
 
                 # --- goal reached: stop, confirm, re-measure ---------------
-                with self._motion_lock:
-                    self.can.stop_motion()
-                    target_started = False
+                stop_error = self._stop_relative_target()
+                if stop_error:
+                    raise RelativeAbort("stop_failed", stop_error)
+                target_started = False
                 stop_confirmed = self._confirm_stopped(
                     settings["stop_confirm_timeout_s"], pulse_rebases=tracker.pulse_rebases)
                 if stop_event.is_set():
@@ -844,11 +883,7 @@ class BunkerMiniDevice:
             status = "cancelled" if stop_event.is_set() and reason != "odom_reset" else "error"
             if status == "cancelled":
                 reason = None if reason == "cancelled" else reason
-            try:
-                with self._motion_lock:
-                    self.can.stop_motion()
-            except Exception:
-                pass
+            stop_error = stop_error or self._stop_relative_target()
             if commanded and not stop_confirmed:
                 try:
                     stop_confirmed = self._confirm_stopped(
@@ -860,14 +895,21 @@ class BunkerMiniDevice:
                 except Exception:
                     stop_confirmed = False
 
-        # Latch only if this action actually drove the base and either hit a
-        # safety condition or could not prove it stopped.
-        latch = commanded and (
-            (status == "error" and reason not in NON_LATCHING_REASONS) or not stop_confirmed)
-        result = self._relative_summary(status, reason, message, controller, plan,
-                                        settings, stop_confirmed, started_at)
-        result["commanded"] = commanded
         with self._motion_lock:
+            # Include an interrupt racing the final feedback window. Preserve
+            # the original failure (e.g. odometry reset) alongside the brake.
+            if self.servo.stop_failed:
+                stop_error = stop_error or self.servo.last_error
+            if stop_error:
+                status, reason = "error", reason or "stop_failed"
+            latch = commanded and (
+                bool(stop_error) or not stop_confirmed
+                or (status == "error" and reason not in NON_LATCHING_REASONS))
+            result = self._relative_summary(status, reason, message, controller, plan,
+                                            settings, stop_confirmed, started_at)
+            result["commanded"] = commanded
+            if stop_error:
+                result.update(stop_failed=True, stop_error=stop_error)
             if latch:
                 self._relative_faulted = True
             self._relative_last_result = result
@@ -969,7 +1011,7 @@ class BunkerMiniDevice:
                  topic_out=odom_topics),
             tool("base_drive", "actuator", "Guarded Bunker Mini base movement", schema),
             self._relative_tool(),
-            self.servo.get_tool(),
+            *([self.servo.get_tool()] if self.servo.enabled else []),
         ]
 
     def dispatch(self, action, args):
@@ -1001,11 +1043,12 @@ class BunkerMiniDevice:
             return {"state": "ready"}
         if tool_name == "base_drive" and action == "stop":
             with self._motion_lock:
-                self.servo.pause_locked()
                 if self._active_move_stop is not None:
                     self._active_move_stop.set()
                 self._direct_until = 0.0
-                result = self.can.stop_motion()
+                result = self.servo.pause_locked()
+                if result is None:
+                    result = self.servo.stop_locked()
                 return {**result, "state": "idle"}
         if action == "info" and tool_name == "base_drive":
             return {"state": self.can.snapshot(),

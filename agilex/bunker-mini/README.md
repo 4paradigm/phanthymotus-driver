@@ -89,28 +89,67 @@ fault flags, and remains within configured speed limits. Software movement
 permission defaults to enabled and can be disabled with
 `BUNKER_MOTION_ENABLED=0`.
 
-`bunker_servo` consumes ActuCore navi's `control/velocity` output. Connect navi's
-command output to this card and connect the single `odom` output to navi's
-`state/odom` input. The servo's `info` and `start` responses advertise its
-`motus.control/1` descriptor for Agent Core negotiation. Its six-axis body
-twist is `[vx, vy, vz, wx, wy, wz]`, in m/s and **rad/s**; only `vx` and `wz`
-are supported, with the other axes pinned to zero. This stream uses rad/s even
-though the human-facing `base_drive.move.vyaw` uses degrees/s.
+## Navi 底盘伺服 `bunker_servo`
 
-The subscription runs in the Agent Core DDS domain with BEST_EFFORT QoS and a
-one-message queue. `ControlSink` checks the schema, timestamps/observation age,
-sequence/source arbitration and limits, and caps each command step to 0.1 m/s
-and 0.2 rad/s. Both the sink watchdog and the CAN target lease expire after
-300 ms without accepted commands. Fresh chassis state, CAN mode and critical
-fault checks still apply. `pause` stops the servo while keeping its subscription;
-`resume` rechecks the chassis and creates a fresh sink. `stop` removes the
-subscription. A direct `base_drive.move` pauses the servo and leaves it paused
-after completion; resume explicitly to let navigation take control again.
-Servo start/resume is refused while a direct move is active.
+1. 在画布搜索 `bunker_servo`。将 `odom` 的 `state/odom` 接入 Navi，再将 Navi 的
+   `control/velocity` 单独接到本卡。多路速度输入会在订阅和 CAN 操作前被拒绝。
+   随包及旧挂载缺项均注册。默认部署读取镜像内的 `/work/agilex/bunker-mini/config.yaml`。
+   若需关闭，设 `bunker_servo_enabled: false` 后重建镜像。已有外部配置时，也可以在部署配置中
+   将完整 YAML 只读挂载至容器内，例如 `/etc/bunker/config.yaml`，并设置环境变量
+   `CONFIG_PATH=/etc/bunker/config.yaml`。重新创建容器后核对工具列表。
+   已挂载文件的内容更新在驱动重启时生效。保留 `BUNKER_MOTION_ENABLED=0` 的禁动限制。
+2. 先查 `info.control_interface`。机身坐标的 `motus.control/1` 速度顺序为
+   `[vx, vy, vz, wx, wy, wz]`，仅前进 `vx`（m/s）与偏航 `wz`（rad/s）可非零。
+   直接移动卡 `base_drive.move.vyaw` 仍用度/秒。里程计只提供实测前向速度。
+   实测偏航速度、车身包络与最小有效速度均未知，不能据此确认避障净距或实际停稳。
+3. 取得现场运动授权且底盘已在 CAN 模式后才启动。伺服不会切换控制权。
+   `running` 表示已订阅，后续有效帧会控制底盘。驱动按序号与优先级仲裁，
+   默认只接受 `mcp__actucore__navi`。如需接入已核实的其他来源（包括简写 `navi`），
+   须在 `config.yaml` 的 `bunker_servo_sources` 中列出其来源名，重启后核对
+   `info.accepted_sources`。来源名仅用于路由，不代替设备授权。优先级较高的有效帧可接管。
+   只接底盘速度口。驱动检查逐帧声明的 `format`、`resource` 和回显元数据。
+   旧帧可能缺少端口标记，仍拒绝带 `head_cmd` 路径段的话题和以 `_head` 结尾的来源。
+   若发布者改名且省略标记，仅凭六维速度无法分辨头部与底盘。顶层 `mode` 或 `dof` 冲突
+   记入 `info.sink.counters.rejected`，嵌套描述冲突显示 `IncompatibleNaviFrame`。
+   先拒绝坐标、单位冲突和原始越界，
+   首帧从零限步，相邻帧的非零变化量上限为 0.1 m/s、0.2 rad/s。
+   任一轴要求归零时该轴立即置零，另一轴仍限步。CAN 发送循环按 50 Hz 复查状态，
+   目标有效期取指令剩余时间、观测剩余时间和 300 ms 中最短者。
+   300 ms 沿用驱动看门狗的工程上限（10 Hz 下三期），通常 Navi 发 200 ms。
+   500 ms 是原接口的观测时效上限。二者均为软件限制，未做制动距离标定。
+   `stamp_ms` 与 `obs_stamp_ms` 都必填，缺失、未来或已过期的时间戳不能续发目标。
+4. 用模拟 CAN 先核对前进、仅转向、全零、过期、断流和故障。观察 `info` 的
+   `sink`、`last_error`、`last_fault` 和 `stop_failed`，结合实际反馈另行确认制动。
+   `last_drop` 单独记录最近一次被丢弃的帧及原因，例如重复序号。它只保留历史原因，
+   后续合法帧仍可接收。判断故障时须另看当前状态、错误和停车回执。
+   `pause` 停止输入并保留订阅及序号，`resume` 不接受已处理过的序号。
+   `pause` 和 `stop` 实际调用停车时，回执中 `zero_command_required` 表示是否需要发送零速，
+   `zero_command_sent` 表示是否已发送。未启动或由其他移动任务占用时不干预，回执不含这两项。
+   发送成功不代表已停稳。连续停车失败时，`last_error` 说明最近一次失败的原因。
+   若上游 Navi 单独重启并从 1 重新编号，先确认底盘安全，再显式 `stop` 解除订阅，
+   然后 `start` 新建连接。定时移动或相对移动抢占后，
+   待动作完成、故障排除，再显式 `resume` 并发送新帧。若停车发送失败，须现场检查
+   和确认安全，重发 `resume`、重新连线或改用定时与相对移动均不会解锁。
 
-No footprint or minimum usable speed has been measured on this chassis, so
-the descriptor does not invent these values. The odometry reports measured
-forward velocity only; navigation has no measured yaw-rate feedback.
+如果 `info.stop_failed` 为真，`bunker_servo`、`base_drive.move` 和相对移动都会拒绝新运动。
+此后即使再次暂停或停止时订阅已处于 `idle`，返回值也会保留 `stop_failed` 和 `last_error`。
+该锁只保存在当前驱动进程内，`stop` 不负责解锁。部署文件设置了 `restart: always`，
+进程异常退出后的容器自动重启、手动重启或重建容器都会丢失这条故障记录。
+即使重新启动后 `stop_failed` 为假，也不能据此确认上次停车成功。
+出现发送故障或意外重启后，请暂停下发新动作，先请现场人员确认底盘已停稳，
+核查总线、控制模式和实际反馈并排除故障。重启或恢复操作须另行获得授权。
+若停车时底盘反馈过期或已切出 CAN 模式，驱动不争抢控制权。此时 `last_error` 报
+`StopSkipped` 并保持锁定。定时动作的停车回执在 `result.stop`，与动作本身的终态分开。
+定时动作因安全条件取消时也保留成功返回的停车回执。如果停车抛错，检查
+`result.stop_failed`。伺服异常暂停后，先读 `info.last_fault` 核对异常类型和可公开的
+底盘拒绝原因，再检查 `last_error` 与 `stop_failed`。未知异常的原因留空。
+成功重新启动或恢复接收时清除 `last_fault`。底盘自身的通信保护无法证明车辆已经停稳。
+短暂断流且停车发送成功时，新的有效帧会恢复输入，恢复事件见日志和 `info.last_activity`。
+随包服务不覆盖镜像命令。默认 `CMD` 执行 `/deploy/entrypoint.sh`，先初始化宿主 CAN，
+再加载 ROS 环境并通过 `setpriv` 降权启动驱动。显式设置 Compose `command` 或在
+`docker run` 镜像名后指定命令会替换该默认命令，跳过这些步骤。生产服务不要覆盖命令。
+离线测试只使用隔离环境和模拟总线，不运行初始化脚本，不带宿主挂载或初始化权限。
+本次仅做离线模拟，真机未验证。获得现场授权并安排有人监护的验收前，不在机器人上启动此卡。
 
 ## Wheel odometry source (`odometry_source`)
 
@@ -188,10 +227,11 @@ Actions:
   complete before Agent Core has registered it. On runtime versions without
   the mark/hook, the gate is skipped; a 5 s fallback still delivers the
   terminal if the reply never goes out.
-- `stop_move`: cancel and stop now. The outcome (`cancelled`) arrives through
-  ACP. If no move is running and a fault is latched, `stop_move` confirms
-  standstill from fresh feedback and then clears the fault. Interrupt hooks
-  map to `stop_move`.
+- `stop_move` 取消并停车，中断钩子使用同一入口。按动作编号核对 ACP 终态。
+  正常取消返回 `cancelled`。到达目标、取消或异常退出时若跳过零帧或发送失败，终态为
+  `error`，同时查看 `result.stop_failed` 和 `result.stop_error`。已有的安全原因仍记在
+  `safety_reason`。也可从相对移动卡的 `info.last_result` 查看。反馈确认停稳
+  `stop_confirmed_by_feedback=true` 不能证明 CAN 已发零，后续再次停车不会解除发送故障锁。
 
 The card reports `completed` only when all of these hold: position within
 0.02 m, heading within 5 degrees, and standstill confirmed by fresh counters
@@ -220,8 +260,9 @@ stops the base and latches a fault on any of these: stale or missing
 odometry, odometry counter jump/reset, position or heading jump, sustained
 overspeed, CAN watchdog cancellation (`feedback_stale`, `chassis_fault`,
 `estop`, `control_mode_lost`, `lease_expired`, `can_tx_error`), or a stop
-that cannot be confirmed. A latched card rejects `move` until `stop_move`
-clears it. Precision and progress failures (`position_residual`, `stalled`
+that cannot be confirmed. `stop_move` can clear a relative tracking fault
+after fresh standstill confirmation. A CAN stop failure blocks motion for the
+life of the driver process. Precision and progress failures (`position_residual`, `stalled`
 after 10 s without progress, `timeout` after 120 s) are reported but not
 latched. `BUNKER_MOTION_ENABLED=0`, a missing CAN mode and stale chassis
 state are all refused before any motion.

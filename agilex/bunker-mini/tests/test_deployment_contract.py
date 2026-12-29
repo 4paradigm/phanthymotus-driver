@@ -27,6 +27,21 @@ def test_mcp_port_is_unique_and_consistent():
         assert other.get("port") != port, f"{path} already uses port {port}"
 
 
+def test_hardware_bootstrap_is_the_service_default_not_a_test_wrapper():
+    import json
+    lines = (DRIVER_DIR / "Dockerfile").read_text().splitlines()
+    entry = json.loads(next(s for s in reversed(lines) if s.startswith("ENTRYPOINT ")).split(" ", 1)[1])
+    command = next((json.loads(s.split(" ", 1)[1]) for s in reversed(lines) if s.startswith("CMD ")), [])
+    service = yaml.safe_load((DRIVER_DIR / "deploy" / "service.yml").read_text())["agilex-bunker-mini"]
+    assert "entrypoint" not in service and "command" not in service
+    # No command override in production. The same bootstrap must run first.
+    assert entry + command == ["/bin/bash", "/deploy/entrypoint.sh"]
+    # The review runner explicitly supplies a shell in an isolated container.
+    # It must never start the hardware bootstrap or touch host kernel modules.
+    tests = ["/bin/bash", "-lc", "python3 -m pytest"]
+    assert entry + tests == tests
+
+
 def test_runtime_image_has_deployment_fragment_and_plain_ros_logs():
     dockerfile = (DRIVER_DIR / "Dockerfile").read_text()
     assert "COPY deploy/ /deploy/" in dockerfile
