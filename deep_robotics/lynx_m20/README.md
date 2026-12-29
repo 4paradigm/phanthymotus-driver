@@ -119,7 +119,7 @@ M20_INSPECTION_CAMERA_ENABLED=true
 M20_HIKVISION_ALLOW_INSECURE_RTSP=true
 ```
 
-两个开关只覆盖镜像中 `inspection_camera` 的对应设置。去除首尾空白并忽略大小写后，只有 `true` 表示开启。无需挂载整份 Driver 配置。实测 RTSP 102 使用明文 TCP，Digest 认证交换和视频没有传输加密。画布不能授予传输权限。
+两个开关只覆盖镜像中 `inspection_camera` 的对应设置。去除首尾空白并忽略大小写后，只有 `true` 表示开启。使用镜像默认地址、端口与通道时无需另行挂载配置。其他取流地址需在完整的 Driver 配置中设置 `host`、`rtsp_port` 和 `rtsp_channel_id`，通过现有 `CONFIG_PATH` 指向容器可读的配置文件。实测 RTSP 102 使用明文 TCP，Digest 认证交换和视频没有传输加密。画布不能授予传输权限。
 
 相机凭据沿用宿主机专属目录 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，与[仓库中其他驱动的私有配置](../../lejurobot/kuavo5-w/deploy/service.yml)一样，独立于共享数据目录。升级时无需迁移凭据。仅在启用相机前由管理员准备该目录和文件。
 
@@ -127,7 +127,7 @@ Compose 可能已创建空目录供其他卡片正常启动。放入凭据前确
 
 ### 使用与排障
 
-- `start` 启动预览，`info` 查询状态。首次启动前和正常停止后均为 `idle`。启动被拒绝时，`info` 保留脱敏原因，直到停止或再次成功启动。运行中最近 3 秒收到有效帧才算就绪。首次启动或重连提示 `camera credentials unavailable` 时，检查凭据挂载、文件权限和内容。恢复挂载后，重连会重新读取凭据。
+- `start` 启动预览，`info` 查询状态。首次启动前和正常停止后均为 `idle`。启动被拒绝时，`info` 保留脱敏原因，直到停止或再次成功启动。`running` 表示预览任务仍在运行，重连时可同时查看 `error`。`ready` 表示最近 3 秒收到有效帧，这个窗口相当于最低帧率 1 fps 下的三个出帧周期，用于提示画面过期。首次启动或重连提示 `camera credentials unavailable` 时，检查凭据挂载、文件权限和内容。恢复挂载后，重连会重新读取凭据。
 - 满 8 秒无帧时重连，包括打开 4 秒、读取 3 秒和 1 秒余量。解码进程或读取线程退出也会触发重连。重试间隔为 1、2、4、8 秒，此后保持 8 秒，成功发布后重置。连续失败时，容器日志在第 1 次和每 100 次重试时记录固定原因。`frames` 累计本次会话的帧数，重连后 `output_fps` 从新连接的第二帧开始计算。
 - `config` 仅调整 `preview_width`、`preview_height` 和 `target_fps`。默认上限 704×576、25 fps。画面按比例缩小，不裁剪或放大。编码时宽高分别向下取偶数，最小为 2 像素。实际尺寸见 `info` 的 `preview_dimensions`。按单调时钟记录的到达时间限帧，流时间戳缺失时仍有效。运行中先校验参数和凭据，失败时保留现有流。工作线程重启失败时恢复原配置，排查后重新启动。
 - `stop` 取消尚未完成的启动，等待工作线程最多 2.5 秒。取帧轮询最多 0.2 秒，终止、强制退出、回收读取线程各 0.5 秒，余下 0.8 秒供调度和清理。关闭失败时停止重连并保留原始诊断。即使在启动中途遇到此类故障，也应查看 `info` 并再次停止，确认资源释放后再启动。
@@ -142,7 +142,7 @@ M20 Standard 和 Pro 继续共用一个 `linux/arm64` 镜像。机型和选配�
 
 主线的 `common/ffmpeg.py` 负责定位编码器。若通过 FFmpeg 命令行的 `-i` 参数传入带认证信息的 RTSP 地址，凭据会出现在进程参数中。M20 通过标准输入传入启动参数，由子进程使用 PyAV 在进程内拼接地址。标准输出只传长度前缀和 JPEG，标准错误输出丢弃，防止泄露认证地址。
 
-本地开发使用 `requirements.txt`。ROS Humble 镜像仅使用 `requirements.arm64.lock` 校验 CPython 3.10 ARM64 安装包的 SHA-256。构建时显式安装 `binutils`，用其中的 `strip` 去除 PyAV 扩展的调试信息，保留配套的 libav 库，随后检查 H.264、HEVC 解码器和 MJPEG 编码器。升级依赖或更换 Python 版本时同步核对安装包哈希和镜像体积。
+本地开发使用 `requirements.txt`。ROS Humble 镜像仅使用 `requirements.arm64.lock` 校验 CPython 3.10 ARM64 安装包的 SHA-256。构建阶段使用 `strip` 去除 PyAV 扩展的调试信息，保留配套的 libav 库。基础镜像缺少 `strip` 时才在构建阶段安装 `binutils`。运行阶段只从构建阶段复制安装好的 Python 依赖，再检查 H.264、HEVC 解码器和 MJPEG 编码器。升级依赖或更换 Python 版本时同步核对安装包哈希和镜像体积。
 
 ### Pro 交付前复核
 
