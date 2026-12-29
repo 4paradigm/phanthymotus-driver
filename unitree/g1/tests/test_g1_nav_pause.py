@@ -38,7 +38,10 @@ def run_commands(monkeypatch, commands, *, pause=(0, ""), resume=(0, ""), stop=0
     callbacks = {}
 
     def subscribe(topic, _):
-        return SimpleNamespace(Init=lambda callback, depth: callbacks.update({topic: callback}))
+        def init(callback, depth, *, latest_only=False):
+            assert latest_only is (topic in ("rt/lowstate", "rt/odommodestate"))
+            callbacks[topic] = callback
+        return SimpleNamespace(Init=init)
 
     modules = {
         "rclpy": Mock(), "rclpy.node": SimpleNamespace(Node=Node),

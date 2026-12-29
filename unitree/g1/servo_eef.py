@@ -760,7 +760,7 @@ class G1ServoEefPlugin:
         from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_
 
         subscriber = ChannelSubscriber(LOW_STATE_TOPIC, LowState_)
-        subscriber.Init(self._on_low_state, 10)
+        subscriber.Init(self._on_low_state, 10, latest_only=True)
         self._low_state_sub = subscriber
 
     def _on_low_state(self, message):

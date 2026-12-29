@@ -651,7 +651,7 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
     try:
         from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_
         lowstate_sub = ChannelSubscriber("rt/lowstate", LowState_)
-        lowstate_sub.Init(on_lowstate, 10)
+        lowstate_sub.Init(on_lowstate, 10, latest_only=True)
         print(f"[SmartMotion:pid={os.getpid()}] LowState subscribed (tilt + temp)")
     except Exception as e:
         print(f"[SmartMotion:pid={os.getpid()}] WARNING: LowState subscribe failed: {e}")
@@ -694,7 +694,7 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
     try:
         from unitree_sdk2py.idl.unitree_go.msg.dds_ import SportModeState_
         odom_sub = ChannelSubscriber("rt/odommodestate", SportModeState_)
-        odom_sub.Init(on_odom, 10)
+        odom_sub.Init(on_odom, 10, latest_only=True)
         print(f"[SmartMotion:pid={os.getpid()}] OdomState subscribed (foot force)")
     except Exception as e:
         print(f"[SmartMotion:pid={os.getpid()}] WARNING: OdomState subscribe failed: {e}")

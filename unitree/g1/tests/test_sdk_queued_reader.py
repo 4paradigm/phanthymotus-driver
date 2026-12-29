@@ -206,7 +206,7 @@ def test_direct_callback_keeps_listener_and_ignores_empty_take(channel_module, m
     ('rt/api/robot/response', None, 10), ('rt/api/robot/request', None, 10),
     ('rt/slam_info', None, 10), ('rt/slam_key_info', None, 10), ('rt/audio_msg', None, 10),
     ('rt/api/robot/response', 2, 2), ('rt/lowstate', None, 1),
-    ('rt/unitree/slam_mapping/points', None, 1),
+    ('rt/unitree/slam_mapping/points', None, 1), ('new/event/topic', None, 10),
 ])
 def test_queued_events_retain_bursts_without_enlarging_sensor_history(channel_module, monkeypatch, name, qos, depth):
     sdk = channel_module
@@ -230,13 +230,53 @@ def test_queued_events_retain_bursts_without_enlarging_sensor_history(channel_mo
 
     monkeypatch.setattr(sdk, 'DataReader', Reader)
     channel = sdk.Channel(None, name, object)
-    channel.SetReader(qos=qos, handler=handler, queueLen=10)
+    if name in ('rt/lowstate', 'rt/unitree/slam_mapping/points'):
+        # Exercise the sensor's subscription path down to the DDS reader.
+        monkeypatch.setattr(sdk, 'ChannelFactory',
+                            lambda: SimpleNamespace(CreateChannel=lambda *_: channel))
+        sdk.ChannelSubscriber(name, object).Init(handler, 10, latest_only=True)
+    else:
+        channel.SetReader(qos=qos, handler=handler, queueLen=10)
     try:
         assert done.wait(1)
     finally:
         channel.CloseReader()
     assert histories == [depth]
     assert received == [1, 2][-depth:]
+
+
+def test_queued_failure_logs_once_until_recovery(channel_module, monkeypatch):
+    sdk = channel_module
+    records = []
+    monkeypatch.setattr(sdk._log, 'warning', lambda *a, **kw: records.append(a))
+    attempts = iter([False]*12 + [True] + [False]*4)
+    stopped = threading.Event()
+    delays = []
+    monkeypatch.setattr(stopped, 'wait', delays.append)
+
+    class Reader:
+        def take_iter(self, timeout):
+            ok = next(attempts, None)
+            if ok is None:
+                stopped.set()
+            elif ok:
+                yield 1
+            else:
+                raise sdk.DDSException()
+
+    sdk.Channel._Channel__Reader._Reader__TakeQueued(sdk.BQueue(10), stopped, Reader())
+    assert delays == [.1]*16
+    assert len(records) == 2
+
+
+def test_latest_only_subscriber_keeps_one_dds_sample(channel_module, monkeypatch):
+    sdk = channel_module
+    settings = []
+    ch = SimpleNamespace(SetReader=lambda qos, handler, n: settings.append((qos, n)))
+    monkeypatch.setattr(sdk, "ChannelFactory", lambda: SimpleNamespace(CreateChannel=lambda *_: ch))
+    sdk.ChannelSubscriber("sensor", int).Init(lambda _: None, 10, latest_only=True)
+    sdk.ChannelSubscriber("events", int).Init(lambda _: None, 10)
+    assert settings == [(1, 10), (None, 10)]
 
 
 def test_handler_close_during_owner_shutdown_is_idempotent(channel_module, monkeypatch):

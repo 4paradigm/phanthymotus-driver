@@ -92,6 +92,16 @@ class G1DeviceBundle:
         self._navigation_pending = False
         self._base_dispatches = 0
         plugins_cfg = cfg.get("plugins", {})
+        loco_cfg = plugins_cfg.get("loco", {})
+        loco_enabled = loco_cfg.get("enabled", False) if isinstance(loco_cfg, dict) else None
+        if type(loco_enabled) is not bool:
+            # Block the entire chassis family on a malformed parent. Do not
+            # mutate the mount or suppress explicitly conflicting valid flags.
+            print("[bundle] loco.enabled 必须是布尔值，已停用底盘、转腰和导航卡", flush=True)
+            loco_enabled = False
+            blocked = ("loco", "loco_servo", "loco_relative_move", "waist",
+                       "smart_motion", "controlled_spatial", "controlled_spatial_map", "slam")
+            plugins_cfg = {**plugins_cfg, **{name: {"enabled": False} for name in blocked}}
         self._waist = None
         load_waist = plugins_cfg.get("waist", {}).get("enabled", False)
         self._low_state = None
@@ -127,9 +137,6 @@ class G1DeviceBundle:
             self._plugins.append(LedPlugin(plugins_cfg["led"], namespace, executor, audio_client))
             print("[bundle] LedPlugin loaded")
 
-        loco_enabled = plugins_cfg.get("loco", {}).get("enabled", False)
-        if type(loco_enabled) is not bool:
-            raise ValueError("loco.enabled 必须是布尔值")
         if loco_enabled:
             from device import LocoStatePlugin, LocoPlugin, StatePlugin
             loco_state = LocoStatePlugin(plugins_cfg["loco"], namespace, executor)

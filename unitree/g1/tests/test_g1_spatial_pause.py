@@ -30,6 +30,10 @@ def test_only_integer_zero_confirms_nav_control(spatial, action, rpc, expected, 
     plugin._lock = threading.Lock()
     plugin._nav_arrived = threading.Event()
     plugin._nav_action_id = None
+    if action == "resume_nav":
+        plugin._nav_action_id = "active"
+        plugin._nav_watch = spatial._NavWatch("active", "A", 5., {"x": 4., "y": 2.})
+        plugin._nav_error = None
     getattr(plugin._client, rpc).return_value = (code, "reply")
     result = plugin.dispatch(action, {})
     if type(code) is int and code == 0:
@@ -141,6 +145,143 @@ def active_nav(spatial, monkeypatch):
     monkeypatch.setattr(spatial, "_acp_notify", Mock())
     monkeypatch.setattr(spatial, "threading", SimpleNamespace(Thread=Mock()))
     return plugin
+
+
+@pytest.fixture
+def isolated_nav(spatial, active_nav):
+    """Keep the real proxy and child dispatch, replacing just the two queues."""
+    plugin = active_nav
+    plugin._smart_motion = plugin._nav_error = None
+    plugin._nav_arrived.clear()
+    plugin._current_pose = dict(plugin._nav_target_pose)
+    plugin._pose_ts = spatial.time.monotonic()
+    plugin._client.PauseNav.return_value = plugin._client.ResumeNav.return_value = (0, "")
+    plugin._client.NavigateTo.return_value = (0, "")
+
+    proxy = spatial.ControlledSpatialIsolatedProxy.__new__(spatial.ControlledSpatialIsolatedProxy)
+    proxy._proc = SimpleNamespace(is_alive=lambda: True)
+    proxy._ipc_lock, proxy._request_id = threading.Lock(), 0
+    proxy._nav_blocked = threading.Event()
+    proxy._result_queue = Queue()
+
+    def send(cmd):
+        result = plugin.dispatch(cmd["action"], cmd["args"])
+        proxy._result_queue.put({"id": cmd["id"], "result": result})
+
+    proxy._command_queue = SimpleNamespace(put=send)
+    return proxy, plugin
+
+
+@pytest.mark.parametrize("terminal", ["obstacle", "arrival", "stop", "idle"])
+def test_isolated_resume_requires_a_live_target(spatial, isolated_nav, terminal):
+    proxy, plugin = isolated_nav
+    if terminal == "idle":
+        plugin._nav_watch = plugin._nav_action_id = plugin._nav_target_pose = None
+    elif terminal == "stop":
+        assert proxy.dispatch("stop_nav", {})["status"] == "stopped"
+    else:
+        data = ('{"type":"ctrl_info","data":{"obsInfo":{"state":true,"time":11}}}'
+                if terminal == "obstacle" else '{"type":"ctrl_info","data":{"is_arrived":true}}')
+        plugin._on_slam_info(SimpleNamespace(data=data))
+        plugin._acp_wait_nav("active", "A", 5., watch=plugin._nav_watch)
+    assert plugin._nav_watch is None and plugin._nav_action_id is None
+
+    rejected = proxy.dispatch("resume_nav", {})
+    plugin._client.ResumeNav.assert_not_called()
+    assert rejected["dispatched"] is False and "error" in rejected
+    assert not proxy.navigation_blocked
+    if terminal == "obstacle":
+        # The pose is at the goal, but ACP and a later synchronous waiter
+        # must still report the same terminal obstacle failure.
+        assert plugin._arrived_at(plugin._nav_target_pose) == 0.
+        assert proxy.dispatch("wait_navigation_done", {}) == {
+            "status": "error", "error": "blocked by obstacle for >10s"}
+        assert spatial._acp_notify.call_args.args[:2] == ("active", "error")
+    assert proxy.dispatch("stop_nav", {}) == {"status": "stopped"}
+    assert spatial._acp_notify.call_count == (0 if terminal == "idle" else 1)
+    assert proxy.dispatch("resume_nav", {})["dispatched"] is False
+    plugin._client.ResumeNav.assert_not_called()
+
+    accepted = proxy.dispatch("navigate_to_pose", {"x": 8.})
+    watch = plugin._nav_watch
+    assert watch.action_id == accepted["action_id"] != "active"
+    assert plugin._nav_error is None and not plugin._nav_arrived.is_set()
+    assert proxy.dispatch("pause_nav", {}) == {"status": "paused"}
+    assert proxy.dispatch("resume_nav", {}) == {"status": "resumed"}
+    assert plugin._nav_watch is watch and plugin._nav_action_id == watch.action_id
+    plugin._client.ResumeNav.assert_called_once_with()
+
+
+@pytest.mark.parametrize("race", ["arrival", "obstacle", "owner_changed"])
+def test_pending_completion_cannot_be_resumed(isolated_nav, race):
+    proxy, plugin = isolated_nav
+    if race == "owner_changed":
+        plugin._nav_action_id = "other"
+    else:
+        plugin._nav_arrived.set()
+        if race == "obstacle":
+            plugin._nav_error = "blocked"
+    assert proxy.dispatch("resume_nav", {})["dispatched"] is False
+    plugin._client.ResumeNav.assert_not_called()
+    assert not proxy.navigation_blocked
+
+
+def test_isolated_watch_cannot_retire_mid_resume(spatial, isolated_nav):
+    proxy, plugin = isolated_nav
+    watch = plugin._nav_watch
+    gate = plugin._nav_submit_lock
+    retiring = threading.Event()
+    observed = []
+
+    class ObservedGate:
+        def __enter__(self):
+            if gate.locked():
+                retiring.set()
+            gate.acquire()
+
+        def __exit__(self, *exc):
+            gate.release()
+
+    plugin._nav_submit_lock = ObservedGate()
+    spatial._acp_notify.side_effect = lambda *args: retiring.set()
+    waiter = threading.Thread(target=plugin._acp_wait_nav, args=("active", "A", 5.),
+                              kwargs={"watch": watch})
+
+    def resume():
+        plugin._nav_arrived.set()
+        waiter.start()
+        observed.append((retiring.wait(2.), plugin._nav_watch is watch,
+                         plugin._lock.locked(), spatial._acp_notify.call_count))
+        return 0, ""
+
+    plugin._client.ResumeNav.side_effect = resume
+    assert proxy.dispatch("resume_nav", {}) == {"status": "resumed"}
+    waiter.join(2.)
+    assert not waiter.is_alive()
+    assert observed == [(True, True, False, 0)]
+    assert plugin._nav_watch is None
+    spatial._acp_notify.assert_called_once()
+    assert spatial._acp_notify.call_args.args[:2] == ("active", "completed")
+
+
+@pytest.mark.parametrize("contradiction", [{"dispatched": 0}, {"status": "resumed"}, {"code": None}])
+def test_ambiguous_resume_refusal_remains_blocked(isolated_nav, contradiction):
+    proxy, plugin = isolated_nav
+    plugin.dispatch = Mock(return_value={"error": "failed", "code": "NO_ACTIVE_NAVIGATION",
+                                         "dispatched": False, **contradiction})
+    assert proxy.dispatch("resume_nav", {})["status"] == "nav_unconfirmed"
+    assert proxy.navigation_blocked
+
+
+def test_isolated_resume_rpc_timeout_still_blocks_until_fresh_stop(isolated_nav):
+    proxy, plugin = isolated_nav
+    plugin._client.ResumeNav.side_effect = TimeoutError("lost after dispatch")
+    assert proxy.dispatch("resume_nav", {})["status"] == "nav_unconfirmed"
+    assert proxy.navigation_blocked
+    assert proxy.dispatch("resume_nav", {})["status"] == "nav_unconfirmed"
+    plugin._client.ResumeNav.assert_called_once_with()
+    assert proxy.dispatch("stop_nav", {}) == {"status": "stopped"}
+    assert not proxy.navigation_blocked
 
 
 @pytest.mark.parametrize("smart", [True, False])

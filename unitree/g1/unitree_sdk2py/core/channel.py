@@ -115,6 +115,7 @@ class Channel:
 
         @staticmethod
         def __TakeQueued(queue, stopped, reader):
+            failures = 0
             while not stopped.is_set():
                 try:
                     with closing(reader.take_iter(timeout=duration(seconds=.1))) as samples:
@@ -122,11 +123,14 @@ class Channel:
                             if stopped.is_set():
                                 return
                             if sample is not None and not isinstance(sample, InvalidSample):
+                                failures = 0
                                 queue.Put(sample)
                 except TimeoutError:
                     continue
                 except Exception:
-                    _log.warning("[Reader] queued take failed", exc_info=True)
+                    failures += 1
+                    if failures == 1 or failures % 100 == 0:
+                        _log.warning("[Reader] queued take failed (%d)", failures, exc_info=True)
                     stopped.wait(.1)
 
         def __OnDataAvailable(self, reader: DataReader):
@@ -237,11 +241,8 @@ class Channel:
         self.__writer.Init(self.__participant, self.__topic, qos, self.__name)
 
     def SetReader(self, qos: Qos = None, handler: Callable = None, queueLen: int = 0):
-        # Protect successive unkeyed replies until the decoder runs. Do not
-        # enlarge histories for latest-state sensors or large point clouds.
-        if (qos is None and handler is not None and queueLen > 0
-                and (self.__name.startswith('rt/api/')
-                     or self.__name in ('rt/slam_info', 'rt/slam_key_info', 'rt/audio_msg'))):
+        # Match the caller's queue for bursts unless it specified a policy.
+        if qos is None and handler is not None and queueLen > 0:
             from cyclonedds.qos import Policy
             qos = Qos(Policy.History.KeepLast(queueLen))
         self.__reader.Init(self.__participant, self.__topic, qos, handler, queueLen)
@@ -360,9 +361,15 @@ class ChannelSubscriber:
         self.__channel = factory.CreateChannel(name, type)
         self.__inited = False
 
-    def Init(self, handler: Callable = None, queueLen: int = 0):
+    def Init(self, handler: Callable = None, queueLen: int = 0, *, latest_only: bool = False):
         if not self.__inited:
-            self.__channel.SetReader(None, handler, queueLen)
+            # State readers keep a single DDS sample even if their handler
+            # has a longer queue. Event/RPC readers retain distinct replies.
+            qos = None
+            if latest_only:
+                from cyclonedds.qos import Policy
+                qos = Qos(Policy.History.KeepLast(1))
+            self.__channel.SetReader(qos, handler, queueLen)
             self.__inited = True
 
     def Close(self):

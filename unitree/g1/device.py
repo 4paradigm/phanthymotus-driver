@@ -1301,7 +1301,7 @@ class _LocoStateNode(Node):
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from unitree_sdk2py.idl.unitree_go.msg.dds_ import SportModeState_
             odom_sub = ChannelSubscriber("rt/odommodestate", SportModeState_)
-            odom_sub.Init(self._on_odom, 10)
+            odom_sub.Init(self._on_odom, 10, latest_only=True)
             self.get_logger().info(f"LocoStateNode subscribed rt/odommodestate → {odom_topic}")
         except Exception as e:
             self.get_logger().warn(f"LocoStateNode: failed to subscribe rt/odommodestate: {e}")
@@ -1310,7 +1310,7 @@ class _LocoStateNode(Node):
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from sport_mode_state import SportModeState_ as HgSportModeState_
             sport_sub = ChannelSubscriber("rt/sportmodestate", HgSportModeState_)
-            sport_sub.Init(self._on_motion, 10)
+            sport_sub.Init(self._on_motion, 10, latest_only=True)
             self.get_logger().info(f"LocoStateNode subscribed rt/sportmodestate → {motion_topic}")
         except Exception as e:
             self.get_logger().warn(f"LocoStateNode: failed to subscribe rt/sportmodestate: {e}")
@@ -2371,7 +2371,7 @@ class _LowStateNode(Node):
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from unitree_sdk2py.idl.unitree_hg.msg.dds_ import BmsState_
             bms_sub = ChannelSubscriber("rt/lf/bmsstate", BmsState_)
-            bms_sub.Init(self._on_bms, 10)
+            bms_sub.Init(self._on_bms, 10, latest_only=True)
             self.get_logger().info(f"LowStateNode subscribed rt/lf/bmsstate → {battery_topic}")
         except Exception as e:
             self.get_logger().warn(f"LowStateNode: failed to subscribe rt/lf/bmsstate: {e}")
@@ -2380,7 +2380,7 @@ class _LowStateNode(Node):
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from unitree_sdk2py.idl.unitree_hg.msg.dds_ import MainBoardState_
             mb_sub = ChannelSubscriber("rt/lf/mainboardstate", MainBoardState_)
-            mb_sub.Init(self._on_mainboard, 10)
+            mb_sub.Init(self._on_mainboard, 10, latest_only=True)
             self.get_logger().info(f"LowStateNode subscribed rt/lf/mainboardstate → {mainboard_topic}")
         except Exception as e:
             self.get_logger().warn(f"LowStateNode: failed to subscribe rt/lf/mainboardstate: {e}")
@@ -2693,7 +2693,7 @@ class _LidarNode(Node):
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from unitree_sdk2py.idl.sensor_msgs.msg.dds_ import Imu_
             self._livox_imu_sub = ChannelSubscriber("rt/utlidar/imu_livox_mid360", Imu_)
-            self._livox_imu_sub.Init(self._on_livox_imu, 10)
+            self._livox_imu_sub.Init(self._on_livox_imu, 10, latest_only=True)
             self.get_logger().info("LidarNode subscribed rt/utlidar/imu_livox_mid360 for gravity alignment")
         except Exception as e:
             self.get_logger().warn(f"LidarNode: failed to subscribe Livox IMU: {e}")
@@ -3063,7 +3063,7 @@ class _SlamInfoNode(Node):
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from unitree_sdk2py.idl.sensor_msgs.msg.dds_ import PointCloud2_
             map_cloud_sub = ChannelSubscriber("rt/unitree/slam_mapping/points", PointCloud2_)
-            map_cloud_sub.Init(self._on_mapping_cloud, 10)
+            map_cloud_sub.Init(self._on_mapping_cloud, 10, latest_only=True)
             self._dds_subs.append(map_cloud_sub)
             self.get_logger().info("SpatialNode subscribed rt/unitree/slam_mapping/points")
         except Exception as e:
@@ -3073,7 +3073,7 @@ class _SlamInfoNode(Node):
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from unitree_sdk2py.idl.sensor_msgs.msg.dds_ import PointCloud2_
             reloc_cloud_sub = ChannelSubscriber("rt/unitree/slam_relocation/points", PointCloud2_)
-            reloc_cloud_sub.Init(self._on_mapping_cloud, 10)
+            reloc_cloud_sub.Init(self._on_mapping_cloud, 10, latest_only=True)
             self._dds_subs.append(reloc_cloud_sub)
             self.get_logger().info("SpatialNode subscribed rt/unitree/slam_relocation/points")
         except Exception as e:
@@ -3838,9 +3838,9 @@ class SpatialPlugin:
             from unitree_sdk2py.idl.sensor_msgs.msg.dds_ import PointCloud2_
             # Re-create subscriptions
             sub1 = ChannelSubscriber("rt/unitree/slam_mapping/points", PointCloud2_)
-            sub1.Init(self._node._on_mapping_cloud, 10)
+            sub1.Init(self._node._on_mapping_cloud, 10, latest_only=True)
             sub2 = ChannelSubscriber("rt/unitree/slam_relocation/points", PointCloud2_)
-            sub2.Init(self._node._on_mapping_cloud, 10)
+            sub2.Init(self._node._on_mapping_cloud, 10, latest_only=True)
             # Replace old refs
             self._node._dds_subs = [s for s in self._node._dds_subs
                                     if not hasattr(s, '_topic') or 'points' not in str(getattr(s, '_topic', ''))]

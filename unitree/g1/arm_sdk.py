@@ -151,7 +151,7 @@ def read_low_state_once(timeout_s: float = 2.0):
 
     received: dict = {}
     subscriber = ChannelSubscriber(LOW_STATE_TOPIC, LowState_)
-    subscriber.Init(lambda message: received.setdefault("m", message), 10)
+    subscriber.Init(lambda message: received.setdefault("m", message), 10, latest_only=True)
     try:
         deadline = time.monotonic() + timeout_s
         while "m" not in received and time.monotonic() < deadline:
@@ -197,7 +197,7 @@ def detect_dex1(motor_state, timeout_s: float = DEX1_STATE_TIMEOUT_S) -> str:
     try:
         for side, topic in DEX1_STATE_TOPICS.items():
             subscriber = ChannelSubscriber(topic, MotorStates_)
-            subscriber.Init(lambda m, side=side: seen.setdefault(side, m), 10)
+            subscriber.Init(lambda m, side=side: seen.setdefault(side, m), 10, latest_only=True)
             subscribers.append(subscriber)
         deadline = time.monotonic() + timeout_s
         while not seen and time.monotonic() < deadline:
@@ -379,7 +379,7 @@ class ArmSdkChannel:
             # 而这个仓库里「孤儿订阅」的历史是：卡片 stop 之后回调还在跑，图看着健康，
             # 全栈订阅却在某一次 teardown 顺序错误时一起停摆。
             subscriber = ChannelSubscriber(LOW_STATE_TOPIC, LowState_)
-            subscriber.Init(_on_state, 10)
+            subscriber.Init(_on_state, 10, latest_only=True)
             try:
                 deadline = time.monotonic() + self.LOW_STATE_TIMEOUT_S
                 while "m" not in received and time.monotonic() < deadline:

@@ -430,10 +430,21 @@ def test_bundle_registration_and_dispatch(monkeypatch, capsys):
         plugins = {"loco": actual["loco"], "smart_motion": {"enabled": False}, "loco_servo": invalid}
         driver = bundle({"plugins": plugins}, "test", Mock(), Mock(), Mock(), Mock(), Mock())
         assert all(t["name"] != "loco_servo" for t in driver.get_all_tools())
-    for invalid in ("false", "true", 1):
-        plugins = {"loco": {"enabled": invalid}, "loco_servo": {"enabled": True}}
-        with pytest.raises(ValueError, match="loco.enabled"):
-            bundle({"plugins": plugins}, "test", Mock(), Mock(), Mock(), Mock(), Mock())
+    # Invalid parent switches must never authorize motion, including by
+    # truthiness in the relative move and waist branches.
+    device.LedPlugin = Mock(return_value=fake)
+    monkeypatch.setitem(sys.modules, "low_state", SimpleNamespace(LowStateSource=Mock()))
+    device.LocoPlugin.reset_mock()
+    for invalid in ({"enabled": "false"}, {"enabled": "true"}, {"enabled": 1}, None, []):
+        plugins = {"loco": invalid, **{name: {"enabled": True} for name in
+                   ("led", "loco_servo", "loco_relative_move", "waist",
+                    "smart_motion", "controlled_spatial", "controlled_spatial_map", "slam")}}
+        driver = bundle({"plugins": plugins}, "test", Mock(), Mock(), Mock(), Mock(), Mock())
+        assert driver._plugins == [fake]
+        device.LocoPlugin.assert_not_called()
+        assert plugins["loco"] is invalid and plugins["waist"]["enabled"] is True
+        assert 'loco.enabled' in capsys.readouterr().out
+    assert device.LedPlugin.call_count == 5
 
 
 def test_unmarked_relay_cannot_claim_base_or_consume_first_seq(wall):

@@ -658,6 +658,13 @@ class ControlledSpatialPlugin:
         with self._nav_submit_lock:
             if self._nav_dispatch_error and action != "stop_nav":
                 return unconfirmed_navigation(self._nav_dispatch_error)
+            if action == "resume_nav":
+                with self._lock:
+                    watch = self._nav_watch
+                    if (watch is None or watch.action_id != self._nav_action_id
+                            or self._nav_error or self._nav_arrived.is_set()):
+                        return {"error": "ResumeNav requires an active navigation target",
+                                "code": "NO_ACTIVE_NAVIGATION", "dispatched": False}
             try:
                 code, resp = getattr(self._client, rpc)()
                 if type(code) is not int or code != 0:
@@ -765,8 +772,8 @@ class ControlledSpatialPlugin:
         last_move_time = time.time()
 
         def retire():
-            # Claim just this result before notifying. A newer goal and its
-            # callback may already have replaced us during the wait.
+            # Called under _nav_submit_lock, so a target cannot retire
+            # between the resume ownership check and the RPC.
             with self._lock:
                 if (self._nav_dispatch_error or self._nav_action_id != action_id
                         or (watch is not None and self._nav_watch is not watch)):
@@ -783,7 +790,8 @@ class ControlledSpatialPlugin:
 
             if self._nav_arrived.wait(timeout=1.0):
                 elapsed = round(time.time() - t0, 1)
-                owned, error = retire()
+                with self._nav_submit_lock:
+                    owned, error = retire()
                 if not owned:
                     return
                 if error:
@@ -802,7 +810,8 @@ class ControlledSpatialPlugin:
             dist = self._arrived_at(target_pose)
             if dist is not None:
                 elapsed = round(time.time() - t0, 1)
-                owned, error = retire()
+                with self._nav_submit_lock:
+                    owned, error = retire()
                 if not owned:
                     return
                 if error:
@@ -851,8 +860,9 @@ class ControlledSpatialPlugin:
                 return
 
             if time.time() - t0 > 180:
-                if not retire()[0]:
-                    return
+                with self._nav_submit_lock:
+                    if not retire()[0]:
+                        return
                 _acp_notify(action_id, "error", {
                     "target": target, "error": "timeout_180s",
                     "elapsed": 180,
@@ -1268,12 +1278,15 @@ class ControlledSpatialIsolatedProxy:
             if motion:
                 if not isinstance(reply, dict):
                     return self._unconfirmed()
-                # NavigateTo separates preflight errors from unknown SDK outcomes.
-                # A failed ResumeNav has no such guarantee.
+                # A resume refusal is safe only when the child explicitly
+                # rejected it before the SDK call. A lost reply stays latched.
                 expected = "resumed" if action == "resume_nav" else "navigating"
                 accepted = (reply.get("status") == expected and "error" not in reply
                             and (expected == "resumed" or bool(reply.get("action_id"))))
-                refused = (expected == "navigating" and "status" not in reply and reply.get("error"))
+                local_resume_refusal = (reply.get("code") == "NO_ACTIVE_NAVIGATION"
+                                        and reply.get("dispatched") is False)
+                refused = ("status" not in reply and reply.get("error")
+                           and (expected == "navigating" or local_resume_refusal))
                 if not accepted and not refused:
                     return self._unconfirmed(reply)
                 self._nav_blocked.clear()
