@@ -27,6 +27,15 @@ from common.vendor_runtime import action_schema, jsonable, tool
 
 
 SERVICE_TIMEOUT = 10.0
+PLAYBACK_TIMEOUT = 120
+PLAYBACK_EARLY_EVENTS_MAX = 16
+PLAYBACK_TERMINAL_STATUS = {
+    "SUCCEEDED": "completed",
+    "FAILED": "error",
+    "TIMEOUT": "error",
+    "CANCELLED": "cancelled",
+    "PREEMPTED": "cancelled",
+}
 AUDIO_ENABLE_TIMEOUT = 2.0
 PULSE_SERVER_DEFAULT = "tcp:127.0.0.1:34567"
 SPEAKER_BLOCK_MS = 40
@@ -123,12 +132,12 @@ def _event_data(event: Any) -> dict:
 
 def _bounded_playback(data: dict) -> dict:
     """Forward only the bounded playback fields needed by Agent Core."""
-    allowed = ("uuid", "request_type", "phase", "state", "state_name", "code", "success", "message")
+    allowed = ("uuid", "request_type", "phase", "state", "state_name",
+               "reason", "code", "success", "message")
     result = {key: data[key] for key in allowed if key in data}
-    if isinstance(result.get("message"), str):
-        result["message"] = result["message"][:512]
-    if isinstance(result.get("uuid"), str):
-        result["uuid"] = result["uuid"][:128]
+    for key, limit in (("message", 512), ("reason", 512), ("uuid", 128)):
+        if isinstance(result.get(key), str):
+            result[key] = result[key][:limit]
     return result
 
 
@@ -513,6 +522,7 @@ class U1Nodes:
         self._camera_callback_group = ReentrantCallbackGroup() if ReentrantCallbackGroup else None
         self._video_users = 0
         self._video_stream = {}
+        self._video_enabled_vision = False
         self._video_lock = threading.Lock()
         self._video_metadata = {}
         self._video_metadata_lock = threading.Lock()
@@ -656,6 +666,13 @@ class U1Nodes:
                 and response.get("code") == "OK"
                 and isinstance(response.get("data"), dict)
                 and response["data"].get("authorized") is True):
+            code = response.get("code") if isinstance(response, dict) else None
+            if code == "DEVICE_BUSY":
+                raise RuntimeError("U1 Pro device is busy during authorization (DEVICE_BUSY)")
+            if code == "INTERNAL_ERROR":
+                raise RuntimeError("U1 Pro SDK reported an internal error during authorization (INTERNAL_ERROR)")
+            if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) and code != "OK":
+                raise RuntimeError(f"U1 Pro authorization was rejected ({code})")
             raise RuntimeError("U1 Pro authorization was rejected")
         print("[U1 init] authorization request completed", flush=True)
 
@@ -932,16 +949,47 @@ class U1Nodes:
             return response
         return {"success": bool(getattr(response, "success", False)), "message": message}
 
+    def _ensure_vision_enabled_for_video(self) -> None:
+        # In Uworld SDK v1.0.0, set_vision_enabled(False) stops both physical
+        # V4L2 camera streams and /robo/video/call/open_stream does not turn
+        # them back on. Ensure vision is enabled before opening video and track
+        # whether this driver turned it on so close_video can restore it.
+        state = self.get_system_enabled("vision_enabled_state")
+        # Match set_system_enabled: prefer the authoritative business enabled
+        # field even when a ROS Trigger transport flag is False.
+        current = U1Nodes._system_enabled_value(state)
+        if current is None:
+            raise RuntimeError("U1 Pro vision_enabled state readback failed")
+        if current is True:
+            return
+        self._video_enabled_vision = True
+        self.set_system_enabled("vision_enabled", True)
+
+    def clear_video_vision_restore(self) -> None:
+        with self._video_lock:
+            self._video_enabled_vision = False
+
+    def _restore_vision_disabled_for_video(self) -> None:
+        if not self._video_enabled_vision:
+            return
+        self._video_enabled_vision = False
+        try:
+            self.set_system_enabled("vision_enabled", False)
+        except Exception as exc:
+            print(f"[U1 video] vision_enabled restore failed: {str(exc)[:160]}", flush=True)
+
     def open_video(self) -> dict:
         with self._video_lock:
             if self._video_users:
                 self._video_users += 1
                 return {"state": {"state": "OPEN"}, "stream": dict(self._video_stream),
                         "users": self._video_users}
-            opened = self.trigger_call("video_open")
-            if _vendor_request_failed(opened):
-                raise RuntimeError("U1 Pro video stream open was rejected")
+            opened = None
             try:
+                self._ensure_vision_enabled_for_video()
+                opened = self.trigger_call("video_open")
+                if _vendor_request_failed(opened):
+                    raise RuntimeError("U1 Pro video stream open was rejected")
                 state = self.trigger_call("video_state")
                 if _vendor_request_failed(state):
                     raise RuntimeError("U1 Pro video stream state request was rejected")
@@ -951,10 +999,12 @@ class U1Nodes:
                 if str(stream.get("state", "OPEN")).upper() == "CLOSED":
                     raise RuntimeError("U1 Pro video stream remained closed after open_stream")
             except Exception:
-                try:
-                    self.trigger_call("video_close")
-                except Exception:
-                    pass
+                if opened is not None and not _vendor_request_failed(opened):
+                    try:
+                        self.trigger_call("video_close")
+                    except Exception:
+                        pass
+                self._restore_vision_disabled_for_video()
                 raise
             self._video_stream = stream
             self._video_users = 1
@@ -969,11 +1019,10 @@ class U1Nodes:
                 return {"state": "open", "users": self._video_users}
             try:
                 result = self.trigger_call("video_close")
-            except Exception:
+            finally:
                 self._video_users = 0
                 self._video_stream = {}
-                raise
-            self._video_stream = {}
+                self._restore_vision_disabled_for_video()
             if _vendor_request_failed(result):
                 raise RuntimeError("U1 Pro video stream close was rejected")
             return {"state": "closed", "users": 0, "vendor": result}
@@ -1257,6 +1306,7 @@ class U1Nodes:
                 pass
             self._video_users = 0
             self._video_stream = {}
+        self._restore_vision_disabled_for_video()
         self._audio_executor.remove_node(self.audio_device)
         self._audio_executor.shutdown()
         self.audio_device.destroy_node()
@@ -1406,11 +1456,16 @@ class SpeakerPlugin:
 class AudioPlugin:
     PREFIX = "tts"
 
-    def __init__(self, nodes: U1Nodes):
+    def __init__(self, nodes: U1Nodes, timer_factory=threading.Timer):
         self.nodes = nodes
         self.running = False
         self._lock = threading.Lock()
         self._active: dict | None = None
+        self._active_uuid_confirmed = False
+        self._active_timing_out = False
+        self._early_terminal_events: dict[str, tuple[str, str, dict]] = {}
+        self._playback_timer: Any = None
+        self._timer_factory = timer_factory
         self.nodes.add_playback_listener(self._on_playback_state)
 
     def get_tool(self):
@@ -1426,7 +1481,7 @@ class AudioPlugin:
             "action_id": {"type": "string", "description": "可选的调用关联 ID；未提供时自动生成 UUID。"},
         }
         schema = action_schema(actions, properties)
-        schema["x-completion"] = {"actions": ["speak"], "timeout": 120}
+        schema["x-completion"] = {"actions": ["speak"], "timeout": PLAYBACK_TIMEOUT}
         schema["x-resource"] = VENDOR_ACTION_RESOURCE
         return tool(self.PREFIX, "actuator", "U1 Pro 文本转语音输出。提交文本即可播报；本卡不提供预设动作或原始音频播放。", schema)
 
@@ -1437,7 +1492,7 @@ class AudioPlugin:
     def stop(self):
         with self._lock:
             active = self._active
-            self._active = None
+            self._clear_active_locked()
         result = {"state": "idle"}
         if active:
             try:
@@ -1449,6 +1504,38 @@ class AudioPlugin:
         self.running = False
         return result
 
+    def _clear_active_locked(self) -> None:
+        self._active = None
+        self._active_uuid_confirmed = False
+        self._active_timing_out = False
+        self._early_terminal_events.clear()
+        if self._playback_timer is not None:
+            self._playback_timer.cancel()
+            self._playback_timer = None
+
+    def _on_playback_timeout(self, active: dict) -> None:
+        with self._lock:
+            if self._active is not active or self._active_timing_out:
+                return
+            self._active_timing_out = True
+            if self._playback_timer is not None:
+                self._playback_timer.cancel()
+                self._playback_timer = None
+        action_id = active["action_id"]
+        safe_id = action_id.encode("unicode_escape").decode("ascii")[:128]
+        print(f"[U1 playback] terminal event timed out for action_id={safe_id}", flush=True)
+        try:
+            self.nodes.trigger_call("interrupt")
+        except Exception as exc:
+            print(f"[U1 playback] timeout interrupt failed for action_id={safe_id}: {str(exc)[:160]}", flush=True)
+        with self._lock:
+            if self._active is not active:
+                return
+            self._clear_active_locked()
+        _acp_notify(action_id, "error", {"state": "timeout", "action_id": action_id,
+                                         "message": "U1 Pro playback terminal event timed out"},
+                    active["tool_name"])
+
     def _queue(self, kind: str, payload: dict, action_id: str, tool_name: str = "audio") -> dict:
         with self._lock:
             if self._active:
@@ -1456,47 +1543,103 @@ class AudioPlugin:
             vendor_uuid = str(uuid.uuid4())
             vendor_payload = dict(payload)
             vendor_payload["uuid"] = vendor_uuid
-            self._active = {"action_id": action_id, "vendor_uuid": vendor_uuid, "kind": kind, "tool_name": tool_name}
+            active = {"action_id": action_id, "vendor_uuid": vendor_uuid, "kind": kind, "tool_name": tool_name}
+            self._active = active
+            self._active_uuid_confirmed = False
+            self._early_terminal_events.clear()
         try:
             result = self.nodes.string_call(kind, vendor_payload)
         except Exception as exc:
             with self._lock:
-                if self._active and self._active["action_id"] == action_id:
-                    self._active = None
+                if self._active is not active:
+                    raise
+                self._clear_active_locked()
             _acp_notify(action_id, "error", {"state": "error", "message": str(exc)}, tool_name)
             raise
         # Some vendor services report rejection in their normal response
         # envelope instead of raising. Do not leave the action barrier active
         # when that happens, because no matching playback event may follow.
         if _vendor_request_failed(result):
-            with self._lock:
-                if self._active and self._active["action_id"] == action_id:
-                    self._active = None
             message = str(result.get("message") or result.get("error") or "vendor rejected the request")
+            with self._lock:
+                if self._active is not active:
+                    raise RuntimeError(message)
+                self._clear_active_locked()
             error = {"state": "error", "message": message[:512], "action_id": action_id}
             _acp_notify(action_id, "error", error, tool_name)
             raise RuntimeError(message)
         returned_uuid = _vendor_action_uuid(result)
-        if returned_uuid:
-            with self._lock:
-                if self._active and self._active["action_id"] == action_id:
-                    self._active["vendor_uuid"] = returned_uuid
+        timeout = PLAYBACK_TIMEOUT
+        if kind == "play_text":
+            # Match Agent Core's estimate (len(text) / 3 + 10) using the text sent to the SDK.
+            timeout = len(payload["text"]) / 3 + 10
+        early_completion: tuple[str, str, dict] | None = None
+        with self._lock:
+            if self._active is active:
+                resolved_uuid = returned_uuid or vendor_uuid
+                active["vendor_uuid"] = resolved_uuid
+                self._active_uuid_confirmed = True
+                early_completion = (
+                    self._early_terminal_events.pop(resolved_uuid, None)
+                    or self._early_terminal_events.pop(vendor_uuid, None)
+                )
+                if early_completion is not None:
+                    self._clear_active_locked()
+                else:
+                    self._early_terminal_events.clear()
+                    self._playback_timer = self._timer_factory(timeout, self._on_playback_timeout, args=(active,))
+                    self._playback_timer.daemon = True
+                    self._playback_timer.start()
+        if early_completion is not None:
+            status, state_name, data = early_completion
+            # The terminal event arrived before dispatch() returned. Return the
+            # settled outcome inline and omit action_id so Agent Core does not
+            # register a pending action or wait on an out-of-band ACP callback.
+            return {
+                "state": state_name.lower() or status,
+                "status": status,
+                "playback": _bounded_playback(data),
+                "request": result,
+            }
         return {"state": "queued", "action_id": action_id, "request": result}
 
     def _on_playback_state(self, event: dict) -> None:
         data = _event_data(event)
-        if data.get("phase") != "result":
+        if data.get("phase") not in (None, "result"):
             return
+        state_name = str(data.get("state") or "").upper()
+        status = PLAYBACK_TERMINAL_STATUS.get(state_name)
+        if status is None:
+            if state_name in ("PENDING", "RUNNING") or data.get("phase") != "result":
+                return
+            legacy_state = str(data.get("state_name") or "").upper()
+            has_legacy_signal = (
+                isinstance(data.get("success"), bool)
+                or legacy_state in ("COMPLETED", "FAILED")
+                or state_name == "COMPLETED"
+            )
+            if not has_legacy_signal:
+                return
+            effective_state = legacy_state or state_name
+            failed = effective_state == "FAILED" or data.get("success") is False
+            success = not failed and (data.get("success") is True or effective_state == "COMPLETED")
+            status = "completed" if success else "error"
+            state_name = effective_state
         event_uuid = data.get("uuid")
+        if not event_uuid:
+            return
         with self._lock:
             active = self._active
-            if not active or not event_uuid or event_uuid != active["vendor_uuid"]:
+            if not active or self._active_timing_out:
                 return
-            self._active = None
-        state_name = str(data.get("state_name") or data.get("state") or "").upper()
-        failed = state_name == "FAILED" or data.get("success") is False
-        success = not failed and (data.get("success") is True or state_name == "COMPLETED")
-        status = "completed" if success else "error"
+            if not self._active_uuid_confirmed:
+                self._early_terminal_events[event_uuid] = (status, state_name, data)
+                while len(self._early_terminal_events) > PLAYBACK_EARLY_EVENTS_MAX:
+                    self._early_terminal_events.pop(next(iter(self._early_terminal_events)))
+                return
+            if event_uuid != active["vendor_uuid"]:
+                return
+            self._clear_active_locked()
         _acp_notify(active["action_id"], status, {"state": state_name.lower() or status, "action_id": active["action_id"], "playback": _bounded_playback(data)}, active["tool_name"])
 
     def dispatch(self, action, args):
@@ -1580,7 +1723,8 @@ class EyeCameraPlugin:
     def get_tool(self):
         return tool(
             self.PREFIX, "sensor",
-            f"U1 Pro {('左' if self.eye == 'left' else '右')}眼 RGB 摄像头：以 JPEG 图像流输出物理摄像头画面。",
+            f"U1 Pro {('左' if self.eye == 'left' else '右')}眼 RGB 摄像头：以 JPEG 图像流输出物理摄像头画面。"
+            "SDK v1.0.0 下若 visual_behavior（vision_enabled）当前关闭，启动期间会临时开启该固件视觉总开关并在所有相机流停止后恢复关闭。",
             _sensor_schema(),
             topic_out=[{"topic": self.topic, "format": "image/jpeg"}],
         )
@@ -1866,7 +2010,7 @@ class ExpressionPlugin:
             "name": {"type": "string", "enum": sorted(self.EXPRESSIONS), "description": "Declared readable expression name, such as smile or blink."},
             "action_id": {"type": "string", "description": "Optional ACP action correlation ID."},
         })
-        schema["x-completion"] = {"actions": ["play"], "timeout": 120}
+        schema["x-completion"] = {"actions": ["play"], "timeout": PLAYBACK_TIMEOUT}
         schema["x-resource"] = VENDOR_ACTION_RESOURCE
         return tool(self.PREFIX, "actuator", "控制 U1 Pro 预设表情和轻量手势，例如微笑和眨眼；头部动作由 head 卡片提供。", schema)
 
@@ -1997,6 +2141,8 @@ class SystemControlsPlugin:
             enabled = action == "enable"
             results = {item: self.nodes.set_system_enabled(self.SWITCHES[item][0], enabled)
                        for item in targets}
+            if "visual_behavior" in targets:
+                self.nodes.clear_video_vision_restore()
             return results if control == "all" else results[control]
         return None
 
@@ -2034,7 +2180,7 @@ class HeadPlugin:
                      "description": "Readable head motion name."},
             "action_id": {"type": "string", "description": "Optional ACP action correlation ID."},
         })
-        schema["x-completion"] = {"actions": ["play"], "timeout": 120}
+        schema["x-completion"] = {"actions": ["play"], "timeout": PLAYBACK_TIMEOUT}
         schema["x-resource"] = VENDOR_ACTION_RESOURCE
         return tool(self.PREFIX, "actuator",
                     "控制 U1 Pro 预设头部动作，不提供原始关节角度控制。",
