@@ -52,6 +52,14 @@ class RealManSDKError(RuntimeError):
         super().__init__(message or _format_sdk_error(method, self.code))
 
 
+def _sdk_jsonable(value):
+    if isinstance(value, dict):
+        return {str(key): _sdk_jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, ctypes.Array)):
+        return [_sdk_jsonable(item) for item in value]
+    return jsonable(value)
+
+
 def _sdk_result(name, result, on_transport_error=None):
     if not isinstance(result, tuple) or not result:
         raise RuntimeError(f"{name} returned an invalid SDK result: {result!r}")
@@ -60,11 +68,7 @@ def _sdk_result(name, result, on_transport_error=None):
         if code in TRANSPORT_ERROR_CODES and on_transport_error is not None:
             on_transport_error(name, code)
         raise RealManSDKError(name, code)
-    data = result[1] if len(result) == 2 else result[1:]
-    if name == "rm_get_force_data" and isinstance(data, dict):
-        data = {key: list(value) if isinstance(value, ctypes.Array) else value
-                for key, value in data.items()}
-    return jsonable(data)
+    return _sdk_jsonable(result[1] if len(result) == 2 else result[1:])
 
 
 class RM75SDKClient:

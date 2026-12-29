@@ -23,6 +23,13 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(data["zero_force_data"], [0.0] * 6)
         self.assertEqual(data["force_data"], list(range(6)))
 
+    def test_sdk_arrays_outside_force_data(self):
+        values = (ctypes.c_float * 2)(1.5, -2.5)
+        expected = [1.5, -2.5]
+        self.assertEqual(_sdk_result("other_method", (0, values)), expected)
+        self.assertEqual(_sdk_result("other_method", (0, {"samples": [values]}, 7)),
+                         [{"samples": [expected]}, 7])
+
     def setUp(self):
         self.scale = WristScale(None, {})
         self.scale.tare(window(2))

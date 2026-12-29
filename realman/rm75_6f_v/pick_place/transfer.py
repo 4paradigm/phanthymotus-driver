@@ -218,6 +218,7 @@ class Transfer:
             self.gripper.move(1000)
             matched_at = self.gripper.force(self.config["pick_grip_force"])
             if on_pick_ready is not None:
+                # The callback must keep the arm at top and finish before descent.
                 on_pick_ready(matched_at)
         self.set_stage(f"{kind}_descend")
         self.move(bottom, vertical=True)
