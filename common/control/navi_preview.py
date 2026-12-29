@@ -6,7 +6,7 @@ import re
 import threading
 import time
 
-from . import ControlSink, SCHEMA
+from . import ControlSink, SCHEMA, Verdict
 
 _ZERO = (0.0,) * 6
 _MAX_CLOSE_ATTEMPTS = 3
@@ -101,7 +101,9 @@ def ros_subscription(executor, context=None):
 
 def _interface(lateral, footprint):
     # Fixed diagnostic policy envelope, deliberately not hardware ratings.
-    watchdog_ms = 300  # Core caps its negotiated command lifetime at this value.
+    # Keep Core's 300 ms command cap and the Navi default 500 ms observation
+    # budget for comparing wiring across models. Neither measures braking.
+    watchdog_ms = 300
     upper = [0.5, 0.3 if lateral else 0.0, 0.0, 0.0, 0.0, 0.75]
     interface = {
         "control_interface": SCHEMA, "mode": "twist", "dof": 6,
@@ -183,7 +185,8 @@ class NaviPreview:
         self._paused = False
         self._topic = self._reason = ""
         self._preview = _ZERO
-        self._accepted = self._rejected = 0
+        self._accepted = self._rejected = self._dropped = 0
+        self._last_drop_reason = ""
 
     def get_tool(self):
         return {
@@ -197,8 +200,14 @@ class NaviPreview:
                     "input_topic": {"type": "string", "description": "Navi 的 cmd 话题"},
                 },
                 "required": ["action"],
-                "x-action-params": {"pause": {"params": [], "description": "暂停预览"},
-                                    "resume": {"params": [], "description": "恢复预览"}},
+                "x-action-params": {
+                    "start": {"params": ["input_topic"], "required": ["input_topic"],
+                              "description": "订阅接入的单路 Navi 底盘速度话题，只读预览"},
+                    "pause": {"params": [], "description": "暂停预览"},
+                    "resume": {"params": [], "description": "恢复预览，等待新的速度帧"},
+                    "stop": {"params": [], "description": "退订并清空预览，不制动底盘"},
+                    "info": {"params": [], "description": "读取预览状态和已有反馈"},
+                },
                 "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                             "on_interrupt_all": {"action": "pause"}},
             },
@@ -262,7 +271,8 @@ class NaviPreview:
         return {"state": "error" if self._lost else state, "topic_in": bound, "input_topic": self._topic,
                 "dry_run": True, "physical_output": False,
                 "control_interface": deepcopy(self._interface), "preview": list(self._preview),
-                "accepted": self._accepted, "rejected": self._rejected, "reason": self._reason}
+                "accepted": self._accepted, "rejected": self._rejected, "reason": self._reason,
+                "dropped": self._dropped, "last_drop_reason": self._last_drop_reason}
 
     def _connect(self, topic):
         if not topic:
@@ -288,6 +298,8 @@ class NaviPreview:
                 raise TypeError("subscription requires cleanup")
         except _RollbackFailed as exc:
             return self._cleanup_failed(exc.close, exc.__cause__)
+        except TimeoutError:
+            return _error("订阅初始化超时（TimeoutError），请检查 Core 订阅进程及 DDS 就绪日志")
         except Exception as exc:
             return _error(f"订阅失败（{type(exc).__name__}）")
         with self._lock:
@@ -295,7 +307,8 @@ class NaviPreview:
                 self._close = close
                 self._session = session
                 self._topic = topic
-                self._accepted = self._rejected = 0
+                self._accepted = self._rejected = self._dropped = 0
+                self._last_drop_reason = ""
                 self._reset()
                 return self._summary()
         with self._lock:
@@ -393,6 +406,12 @@ class NaviPreview:
                 result = self._sink.submit(message)
                 if result.applied:
                     self._accepted += 1
+                    return
+                if result.verdict is Verdict.DROPPED:
+                    # tick() still expires the last valid frame on its own
+                    # deadline. Network loss neither clears nor renews it.
+                    self._dropped += 1
+                    self._last_drop_reason = result.reason[:160]
                     return
                 reason = result.reason[:160]
             except (TypeError, ValueError, OverflowError, RecursionError):

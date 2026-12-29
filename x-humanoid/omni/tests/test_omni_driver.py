@@ -1768,6 +1768,13 @@ def test_driver_yaml_cards_match_bundle_tools_and_lifecycle():
     assert tool_map == yaml_map
     assert len(tool_map) == len(tools) == 13
     assert tool_map["loco_servo"] == "actuator"
+    # The interrupt must still stop a physical loco move. Pausing the
+    # independently subscribed preview cannot replace that hook.
+    hooks = {t["name"]: t["inputSchema"]["x-hooks"]
+             for t in tools if t["name"] in {"loco", "loco_servo"}}
+    for event in ("on_interrupt_motion", "on_interrupt_all"):
+        assert hooks["loco"][event] == {"action": "stop_move"}
+        assert hooks["loco_servo"][event] == {"action": "pause"}
     assert {
         "light", "speaker", "smart_motion",
         "camera_rgb", "camera_depth", "ext_mic", "ext_camera",
@@ -1974,7 +1981,26 @@ def test_navi_preview_waist_velocity_is_not_a_base_link_command(monkeypatch):
     assert stale["state"] == "stale" and stale["available"] is False
     assert stale["axes"]["vx"]["over_limit"] is None
     assert inspect({**sample, "error_code": 400})["state"] == "motion_error"
-    assert inspect({**sample, "vendor_frame_id": "map"})["state"] == "frame_conflict"
+    # MotionStatus.velocity has a declared waist frame. The firmware's header
+    # naming convention is unknown, even when its text happens to say "waist".
+    for label in ("map", "waist", "base_link", "vendor/Frame_42"):
+        result = inspect({**sample, "vendor_frame_id": label})
+        assert result["state"] == "valid" and result["available"]
+        assert result["frame"] == "waist"
+        assert result["frame_source"] == "MotionStatus.velocity"
+        assert result["vendor_frame_id"] == label
+        assert result["vendor_frame_status"] == "unverified"
+        assert result["axes"]["vx"]["value"] == -.3
+        assert all(axis["over_limit"] is None for axis in result["axes"].values())
+    assert good["vendor_frame_id"] is None
+    assert good["vendor_frame_status"] == "unspecified"
+    empty = inspect({**sample, "vendor_frame_id": ""})
+    assert empty["vendor_frame_id"] == ""
+    assert empty["vendor_frame_status"] == "unspecified"
+    assert empty["axes"]["vx"]["over_limit"] is True
+    stale_label = inspect({**sample, "vendor_frame_id": "map"}, age=.401)
+    assert stale_label["state"] == "stale" and not stale_label["available"]
+    assert stale_label["vendor_frame_status"] == "unverified"
     assert inspect({**sample, "received_ms": 100_001})["state"] == "invalid_timestamp"
     assert inspect({**sample, "vendor_stamp_ms": None})["state"] == "invalid_timestamp"
     assert inspect({**sample, "vendor_stamp_ms": 99_991})["state"] == "invalid_timestamp"
@@ -1997,6 +2023,25 @@ def test_navi_preview_waist_velocity_is_not_a_base_link_command(monkeypatch):
     feedback = inspect(sample)
     assert set(feedback["invalid_limits"]) == {"unknown_axis", "vx_m_s", "vy_m_s"}
     assert all(a["over_limit"] is None for a in feedback["axes"].values())
+
+
+def test_navi_preview_preserves_vendor_header_from_motion_callback(monkeypatch):
+    from types import SimpleNamespace as Record
+
+    hub = OmniTelemetryHub()
+    bundle = _preview_bundle({"plugins": {"loco_servo": {"waist_limits": {"vx_m_s": [-.1, .1]}}}},
+                             hub, FakeMotionBackend())
+    monkeypatch.setattr(time, "time", lambda: 100.0)
+    monkeypatch.setattr(time, "time_ns", lambda: 100_000_000_000)
+    velocity = Record(linear=Record(x=.3, y=.1, z=0.), angular=Record(x=0., y=0., z=-.2))
+    for label, expected in (("vendor/Body_01", "unverified"), ("", "unspecified")):
+        header = Record(stamp=Record(sec=99, nanosec=980_000_000), frame_id=label)
+        hub._on_motion_status(Record(header=header, velocity=velocity, walk_mode=WalkMode.WALK,
+                                     is_console_control=True, is_swing_arm=False, error_code=0))
+        data = bundle.dispatch("loco_servo", {"action": "info"})["feedback"]
+        assert data["vendor_frame_id"] == label and data["vendor_frame_status"] == expected
+        assert data["axes"]["vx"]["value"] == .3
+        assert data["axes"]["vx"]["over_limit"] is (None if label else True)
 
 
 def test_actuation_healthy_null_outside_fixed_pose_and_checked_in_fixed_pose():

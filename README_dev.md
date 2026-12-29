@@ -2020,6 +2020,11 @@ in that request. Keep confirmation out of persistent and model-facing fields.
 out of order, outranked — and is counted, not reported. Rejected means somebody
 wired something up wrong, and has to be visible. Do not collapse the two.
 
+只读 `NaviPreview` 的 `info` 按当前订阅分别记录 `accepted`、`dropped` 和
+`rejected`。迟到、重复和乱序帧只更新丢帧计数及 `last_drop_reason`，
+不清空上一帧，也不会延长原有效期。协议错误会立即清空预览，原因见 `reason`。
+预览归零不表示设备已制动。
+
 **Standing down is not aborting, and they need different things from you.**
 Step 7 latches: the arm hit something, so the next command is precisely the one
 that must not run, and only `reset()` clears it (`stats()["aborted"]`). Step 10

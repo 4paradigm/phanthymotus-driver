@@ -52,8 +52,6 @@ def _sample_state(sample, age, timeout, now_ms):
         return "invalid_timestamp"
     if age > timeout or now_ms - vendor > timeout * 1000:
         return "stale"
-    if sample.get("vendor_frame_id", "") not in ("", "waist"):
-        return "frame_conflict"
     if type(sample.get("error_code")) is not int or sample["error_code"] != 0:
         return "motion_error"
     return "valid"
@@ -64,13 +62,18 @@ def _feedback(hub, timeout, limits, invalid):
     now_ms = time.time_ns() // 1_000_000
     state = _sample_state(sample, age, timeout, now_ms)
     sample = sample or {}
+    # MotionStatus.msg defines velocity in the waist frame. No captured
+    # message establishes the vendor's header naming convention. Preserve a
+    # supplied label verbatim, but do not infer a match or a conflict from it.
+    frame_id = sample.get("vendor_frame_id")
+    frame_status = "unspecified" if frame_id in (None, "") else "unverified"
     axes = {}
     for name, (_, unit) in _AXES.items():
         raw = sample.get(name)
         valid = _number(raw)
         bounds = limits.get(name)
         over = None
-        if state == "valid" and valid and bounds is not None:
+        if state == "valid" and frame_status == "unspecified" and valid and bounds is not None:
             over = not bounds[0] <= raw <= bounds[1]
         axes[name] = {
             "value": raw if valid else None, "unit": unit,
@@ -82,7 +85,8 @@ def _feedback(hub, timeout, limits, invalid):
     stamp, received, error = (sample.get(key) for key in ("vendor_stamp_ms", "received_ms", "error_code"))
     return {
         "available": state == "valid", "state": state, "topic": topic,
-        "frame": "waist", "vendor_frame_id": sample.get("vendor_frame_id"),
+        "frame": "waist", "frame_source": "MotionStatus.velocity",
+        "vendor_frame_id": frame_id, "vendor_frame_status": frame_status,
         "received_ms": received if type(received) is int else None,
         "vendor_stamp_ms": stamp if type(stamp) is int else None,
         "sample_age_s": (now_ms - stamp) / 1000 if type(stamp) is int and 0 < stamp <= now_ms else None,

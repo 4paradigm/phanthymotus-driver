@@ -129,6 +129,24 @@ class SubscriptionTests(unittest.TestCase):
 
 
 class PreviewTests(unittest.TestCase):
+    def test_core_action_split_retains_all_actions_and_only_start_needs_a_topic(self):
+        schema = self.card.get_tool()["inputSchema"]
+        actions = schema["x-action-params"]
+        self.assertEqual(set(actions), {"start", "stop", "pause", "resume", "info"})
+        self.assertEqual(set(actions), set(schema["properties"]["action"]["enum"]))
+        for name, action in actions.items():
+            expected = ["input_topic"] if name == "start" else []
+            self.assertEqual(action["params"], expected)
+            self.assertEqual(action.get("required", []), expected)
+
+    def test_subscription_timeout_diagnoses_initialization_without_exposing_payload(self):
+        self.listen.side_effect = TimeoutError("private detail")
+        result = self.card.dispatch("start", {"input_topic": TOPIC})
+        self.assertEqual(result["state"], "error")
+        self.assertIn("初始化超时", result["message"])
+        self.assertNotIn("private detail", result["message"])
+        self.assertEqual(self.card.dispatch("info", {})["topic_in"], [])
+
     def setUp(self):
         self.now = 1700000000000
         for name, value in (
@@ -180,18 +198,48 @@ class PreviewTests(unittest.TestCase):
         self.assertFalse(any(self.info()["preview"]))
         self.receive(self.frame(2))
         self.assertEqual(3, self.info()["accepted"])
+        self.assertEqual(1, self.info()["dropped"])
+        self.assertEqual(0, self.info()["rejected"])
+
+    def test_network_drops_neither_erase_nor_renew_the_last_valid_preview(self):
+        self.start()
+        self.now += 250
+        self.receive(self.frame(3))
+        previous = self.info()["preview"]
+        self.assertTrue(any(previous))
+        self.now += 50
+        self.receive(self.frame(3))
+        self.receive(self.frame(2))
+        old = self.now - 220
+        self.receive(self.frame(4, stamp_ms=old, obs_stamp_ms=old))
+        state = self.info()
+        self.assertEqual(previous, state["preview"])
+        self.assertEqual((1, 3, 0), (state["accepted"], state["dropped"], state["rejected"]))
+        self.assertIn("expired", state["last_drop_reason"])
+        self.now += 151
+        self.assertFalse(any(self.info()["preview"]))
+        self.receive(self.frame(4))
+        self.assertTrue(any(self.info()["preview"]))
+        self.receive(self.frame(5, frame_id="map"))
         self.assertEqual(1, self.info()["rejected"])
+        self.assertFalse(any(self.info()["preview"]))
+        self.card.dispatch("stop", {})
+        self.start()
+        self.assertEqual((0, ""), (self.info()["dropped"], self.info()["last_drop_reason"]))
 
     def test_reject_before_clamping(self):
         self.start()
         for change in ({"source": "mcp__actucore__navi_head"}, {"schema": "bad"},
-                       {"obs_stamp_ms": None}, {"obs_stamp_ms": 1}, {"stamp_ms": 2000},
+                       {"obs_stamp_ms": None}, {"stamp_ms": 2000},
                        {"ttl_ms": 301}, {"frame": "map"}, {"seq": -1},
                        {"values": [1, 0, 0, 0, 0, 0]}, {"values": [float("nan")] * 6},
                        {"values": [True] * 6}, {"values": [10**400] * 6}):
             self.receive(self.frame(**change))
         self.receive("{")
-        self.assertEqual(13, self.info()["rejected"])
+        self.assertEqual(12, self.info()["rejected"])
+        self.receive(self.frame(obs_stamp_ms=1))
+        self.assertEqual(1, self.info()["dropped"])
+        self.assertIn("observation", self.info()["last_drop_reason"])
         self.assertFalse(any(self.info()["preview"]))
 
     def test_advertised_ttl_covers_the_core_watchdog_and_rejects_overruns(self):
