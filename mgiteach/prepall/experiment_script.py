@@ -16,7 +16,7 @@ class ScriptCard:
         self.stopped = True
 
     def get_tool(self):
-        return tool(self.name, "processor", "Upload an experiment script to temporary driver storage only", {
+        return tool(self.name, "actuator", "Upload an experiment script to temporary driver storage only", {
             "type": "object", "required": ["action", "script_file"],
             "properties": {
                 "action": {"type": "string", "enum": ["check_upload"]},

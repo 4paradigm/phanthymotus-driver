@@ -16,11 +16,11 @@ PYTHONPATH=. python3 mgiteach/prepall/main.py
 
 Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/service.yml` 中经 `extra_hosts` 映射到 `127.0.0.1`），并需同步挂载 Agent Core 自签名证书 `AGENT_CORE_CA_CERT`（默认 `/opt/phanthy-motus/data/certs/cert.pem`，由 `${PREPALL_CA_DIR}` 只读挂载）。MCP 地址为 `http://localhost:15754/mcp`。
 
-## 卡片架构（5 张 Sensor 卡 + 5 张 Actuator 卡 + 1 张历史管理卡 + 1 张脚本上传卡）
+## 卡片架构（5 张 Sensor 卡 + 6 张 Actuator 卡（含脚本上传）+ 1 张历史管理卡）
 
 `live_readonly` 与 `live` 两种模式均注册与 `driver.yaml` 完全一致的 **12 张卡片**；卡片命名遵循仓库惯例不带驱动前缀（Agent Core 自动挂载 `mcp__mgiteach-prepall-driver__<card>__<action>` 命名空间）：
 
-### 实验脚本 experiment_script
+### 实验脚本执行卡 experiment_script
 
 将一个非空脚本拖到卡片，或点击“选择文件”，立即通过 Agent Core 上传至驱动。单文件上限 64 MiB，不限制扩展名。同名上传独立保存。点击“检查上传”（check_upload）仅检查暂存文件，返回文件名、大小和驱动内路径，不解析、运行或下发脚本。默认目录为容器内 /work/uploads，按日期分组，后续上传时清理超过 7 天的目录，容器重建后可能需要重新上传。需配套支持 x-drop-file 的画布。
 

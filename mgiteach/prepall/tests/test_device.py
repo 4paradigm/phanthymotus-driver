@@ -731,9 +731,9 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
         manifest_cards = [(c["name"], c["type"]) for c in manifest["cards"]]
         self.assertEqual(len(manifest_cards), 12)
         self.assertIn(('experiment_history', 'processor'), manifest_cards)
-        self.assertIn(("experiment_script", "processor"), manifest_cards)
+        self.assertIn(("experiment_script", "actuator"), manifest_cards)
         self.assertEqual([n for n, t in manifest_cards if t == "sensor"], list(SENSOR_CARDS))
-        self.assertEqual([n for n, t in manifest_cards if t == "actuator"], list(ACTUATOR_CARDS))
+        self.assertEqual([n for n, t in manifest_cards if t == "actuator"], [*ACTUATOR_CARDS, "experiment_script"])
 
         with patch.dict(os.environ, {}, clear=True):
             # Default (unset mode + unset URL) stays up and reports state="error" so Agent Core

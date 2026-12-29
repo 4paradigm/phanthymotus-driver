@@ -27,6 +27,7 @@ class ScriptTests(unittest.TestCase):
             token="", provided_token="")
 
     def test_receipt_and_same_name(self):
+        self.assertEqual(self.card.get_tool()["type"], "actuator")
         field = self.card.get_tool()["inputSchema"]["properties"]["script_file"]
         self.assertEqual(field["uploadTo"], "mcp")
         self.assertTrue(field["x-drop-file"])
