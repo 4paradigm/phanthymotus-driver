@@ -37,7 +37,7 @@ from pathlib import Path
 
 import yaml
 
-from control_contract import prepare_call_args
+from control_contract import DEFAULT_VISIBLE_CARDS, prepare_call_args
 
 _HAS_ROS2 = False
 
@@ -74,15 +74,38 @@ class Q5Bundle:
 
     def __init__(self, cfg, namespace, executor, client):
         self._plugins = []
-        pc = cfg.get("plugins", {}) or {}
+        pc = dict(cfg.get("plugins", {}) or {})
+        for card in DEFAULT_VISIBLE_CARDS:
+            pc.setdefault(card, {})
+        loaded = {}
+        pending = []
         for card, conf in pc.items():
-            if not (isinstance(conf, dict) and conf.get("enabled")):
+            if not isinstance(conf, dict):
+                continue
+            if card in DEFAULT_VISIBLE_CARDS:
+                if conf.get("enabled", True) is not True:
+                    continue
+            elif not conf.get("enabled"):
                 continue
             try:
                 mod = importlib.import_module(card)
-                self._plugins.append(mod.make_plugin(conf, namespace, executor, client))
+                plugin = mod.make_plugin(conf, namespace, executor, client)
+                siblings = getattr(type(plugin), "OPTIONAL_SIBLINGS", ())
+                if siblings:
+                    pending.append((card, plugin, siblings))
+                    continue
+                self._plugins.append(plugin)
+                loaded[card] = plugin
             except Exception as e:
                 print(f"[bundle] 卡 '{card}' 加载失败，跳过: {e}", flush=True)
+        # Bind after independent providers, regardless of YAML key order.
+        # Disabled or unavailable siblings stay absent, never auto-enabled.
+        for card, plugin, siblings in pending:
+            try:
+                plugin.bind(*(loaded.get(name) for name in siblings))
+                self._plugins.append(plugin)
+            except Exception as e:
+                print(f"[bundle] 卡 '{card}' 绑定失败，跳过: {e}", flush=True)
         print(f"[bundle] {len(self._plugins)} plugins: {[type(p).__module__ for p in self._plugins]}", flush=True)
 
     def start_all(self):

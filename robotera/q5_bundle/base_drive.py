@@ -12,6 +12,7 @@ or media callbacks.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
 import multiprocessing as mp
 import os
@@ -19,7 +20,7 @@ import queue
 import threading
 import time
 
-from control_contract import q5_active_status, q5_is_control_ready
+from control_contract import BASE_DRIVE_PUBLISHER_NODE, q5_active_status, q5_is_control_ready
 from q5_acp import notify as _acp_notify
 
 try:
@@ -103,6 +104,9 @@ class _SubprocDriver:
     def __init__(self, publish_rate: float, stop_repetitions: int, frame_id: str, enabled: bool = True):
         self._ctx = mp.get_context("spawn")
         self._cmd_q = self._ctx.Queue()
+        self._servo_ack = self._ctx.Queue(maxsize=4)
+        self._token = 0
+        self._servo_expiry = None
         self._ready = self._ctx.Event()
         self._publish_rate = publish_rate
         self._stop_repetitions = stop_repetitions
@@ -118,11 +122,17 @@ class _SubprocDriver:
         with self._lock:
             if self._proc is not None and self._proc.is_alive():
                 return self._ready.is_set()
+            if self._proc is not None:
+                # Never replay a dead publisher's pending commands in a new process.
+                self._cmd_q = self._ctx.Queue()
+                self._servo_ack = self._ctx.Queue(maxsize=4)
+                self._servo_expiry = None
             self._ready.clear()
             self._proc = self._ctx.Process(
                 target=_subproc_main,
-                args=(self._cmd_q, self._ready, self._publish_rate, self._stop_repetitions, self._frame_id),
-                name="q5_base_drive_subproc", daemon=True,
+                args=(self._cmd_q, self._ready, self._publish_rate, self._stop_repetitions,
+                      self._frame_id, self._servo_ack),
+                name=BASE_DRIVE_PUBLISHER_NODE, daemon=True,
             )
             self._proc.start()
             print(f"[base_drive] subproc started → pid={self._proc.pid}", flush=True)
@@ -146,13 +156,45 @@ class _SubprocDriver:
         return True
 
     def stop(self):
-        if not self.start():
+        # Shutdown must address the existing worker, never start a replacement
+        # and mistake its empty queue for a stop of the original publisher.
+        with self._lock:
+            if self._proc is None or not self._proc.is_alive() or not self._ready.is_set():
+                return False
+            try:
+                self._cmd_q.put_nowait({"kind": "stop"})
+            except Exception:
+                return False
+            return True
+
+    def servo(self, vx, wz, deadline):
+        """Single publisher, one in-flight frame. Receipt means local write only."""
+        if not self._proc or not self._proc.is_alive() or not self._ready.is_set():
             return False
-        try:
-            self._cmd_q.put_nowait({"kind": "stop"})
-        except Exception:
-            return False
-        return True
+        with self._lock:
+            self._token += 1
+            # Serialize ownership through the local publish acknowledgement.
+            # An info call may wait here for up to one 10 Hz command period.
+            timeout = time.monotonic() + 0.1
+            if vx or wz:
+                timeout = min(timeout, deadline)
+                if self._servo_expiry is not None:
+                    # A queued replacement must reach the actual publisher
+                    # before the previous command expires, even between ticks.
+                    timeout = min(timeout, self._servo_expiry)
+                if time.monotonic() >= timeout:
+                    return False
+            try:
+                self._cmd_q.put_nowait(dict(kind="servo", token=self._token, vx=vx, wz=wz,
+                                            deadline=deadline, send_before=timeout))
+                while True:
+                    token, written = self._servo_ack.get(timeout=max(0, timeout - time.monotonic()))
+                    if token == self._token:
+                        if written:
+                            self._servo_expiry = deadline if vx or wz else None
+                        return written
+            except (queue.Empty, OSError, ValueError):
+                return False
 
     def get_status(self) -> dict:
         return {
@@ -162,9 +204,38 @@ class _SubprocDriver:
         }
 
 
+def _servo_write(cmd, scheduler, publish, exclusive, now):
+    """Replace scheduled motion, never extend the producer's lease in the queue."""
+    vx, wz = cmd["vx"], cmd["wz"]
+    moving = bool(vx or wz)
+    allowed = exclusive and (not moving or now < min(cmd["send_before"], cmd["deadline"]))
+    if moving and allowed:
+        # Only *zeros* may be repeated independently of fresh commands. Even
+        # if the MCP/guard process stalls, this worker brakes at the deadline.
+        scheduler.accept({"kind": "stop"}, cmd["deadline"])
+    else:
+        scheduler.accept({"kind": "stop"}, now)
+        scheduler.next_output(now)  # first repetition is written below
+        vx = wz = 0.0
+    publish(vx, wz)
+    return allowed
+
+
+def _ack_servo(acks, token, written, scheduler):
+    """Failure to reach the waiting parent must leave a working brake."""
+    try:
+        acks.put_nowait((token, written))
+        return True
+    except (queue.Full, ValueError, OSError):
+        scheduler.accept({"kind": "stop"}, time.monotonic())
+        return False
+
+
 def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_repetitions: int,
-                  frame_id: str):
+                  frame_id: str, servo_ack):
     """Subprocess entry — CycloneDDS + Domain 211, publishes TwistStamped."""
+    from common import logsafe
+    logsafe.install(check_fd=False)
     os.environ["ROS_DOMAIN_ID"] = "211"
     os.environ["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"
     os.environ.pop("FASTDDS_BUILTIN_TRANSPORTS", None)
@@ -179,7 +250,7 @@ def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_re
     from geometry_msgs.msg import TwistStamped
 
     rclpy.init()
-    node = Node("q5_base_drive_subproc")
+    node = Node(BASE_DRIVE_PUBLISHER_NODE)
     pub = node.create_publisher(
         TwistStamped, "/wr1_base_drive_controller/cmd_vel",
         QoSProfile(
@@ -214,17 +285,32 @@ def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_re
         pub.publish(msg)
 
     scheduler = _CommandScheduler(publish_rate, stop_repetitions)
+    servo_write_failures = 0
 
     while running:
-        now = time.monotonic()
         # Apply every queued command in arrival order before publishing. This
         # makes move(-1) followed by stop resolve to zero velocity immediately.
         try:
             while True:
-                scheduler.accept(cmd_q.get_nowait(), now)
+                cmd = cmd_q.get_nowait()
+                if cmd.get("kind") != "servo":
+                    scheduler.accept(cmd, time.monotonic())
+                    continue
+                written = False
+                try:
+                    exclusive = node.count_publishers(TOPIC) == 1 and pub.get_subscription_count() > 0
+                    written = _servo_write(cmd, scheduler, _publish, exclusive, time.monotonic())
+                except Exception as exc:
+                    scheduler.accept({"kind": "stop"}, time.monotonic())
+                    servo_write_failures += 1
+                    if servo_write_failures == 1 or servo_write_failures % 100 == 0:
+                        node.get_logger().error(f"servo write failed ({servo_write_failures}): {exc}")
+                if not _ack_servo(servo_ack, cmd["token"], written, scheduler):
+                    # Run the scheduled zero before draining any more commands.
+                    break
         except queue.Empty:
             pass
-        output = scheduler.next_output(now)
+        output = scheduler.next_output(time.monotonic())
         if output is not None:
             _publish(*output)
 
@@ -260,6 +346,10 @@ class Plugin:
             self._publish_rate, self._stop_repetitions, self._frame_id, enabled=executor is not None,
         )
         self._action_lock = threading.Lock()
+        self.motion_lock = threading.RLock()
+        self._interrupt_lock = threading.Lock()
+        self._pending_interrupts = 0
+        self._servo_owner = None
         self._active_action = None
 
         if min(self._max_linear, self._max_angular, self._max_duration, self._publish_rate) <= 0:
@@ -414,10 +504,86 @@ class Plugin:
                             status=self._control_status())
         return {"state": "ready", "safety": self._control_status()}
 
+    @contextmanager
+    def interrupt_motion(self):
+        """Announce cancellation before waiting for the serialized brake."""
+        # Never hold the intent lock during I/O or while taking motion_lock.
+        # A count keeps one caller from clearing another's outstanding stop.
+        with self._interrupt_lock:
+            self._pending_interrupts += 1
+        try:
+            with self.motion_lock:
+                yield
+        finally:
+            with self._interrupt_lock:
+                self._pending_interrupts -= 1
+
+    def interrupt_pending(self):
+        with self._interrupt_lock:
+            return self._pending_interrupts > 0
+
     def stop(self):
-        self._driver.stop()
-        self._finish_active("cancelled", {"reason": "plugin_stopped"})
-        return {"state": "idle"}
+        with self.interrupt_motion():
+            owner = self.servo_owner
+            try:
+                if owner is not None:
+                    result = owner.stop()
+            finally:
+                # The owner's acknowledged brake and the publisher's
+                # scheduled stop are distinct. Never skip the latter on exit.
+                queued = self._driver.stop()
+            if owner is not None and result.get("state") != "idle":
+                return result
+            stopped = self._finish_stop(queued, "plugin_stopped", owned=owner is not None)
+            return {"state": "idle"} if stopped["ok"] else stopped
+
+    def _finish_stop(self, queued, reason, *, owned=False):
+        active = self._finish_active("cancelled" if queued else "failed",
+                                     {"reason": reason if queued else "stop_not_queued"})
+        action_id = active["action_id"] if active else None
+        if not queued and (owned or active is not None):
+            return {"ok": False, "state": "error", "action_id": action_id,
+                    "message": "底盘停车请求未能入队，未确认停稳"}
+        return {"ok": True, "state": "idle", "reason": "command", "action_id": action_id}
+
+    def busy(self):
+        with self._action_lock:
+            return self._active_action is not None
+
+    def servo_limits(self):
+        return self._max_linear, self._max_angular, self._frame_id, self._publish_rate
+
+    def servo_available(self):
+        status = self._driver.get_status()
+        return status["subproc_alive"] and status["publisher_ready"]
+
+    @property
+    def servo_owner(self):
+        with self.motion_lock:
+            return self._servo_owner
+
+    def claim_servo(self, owner):
+        with self.motion_lock:
+            if (owner is None or self._servo_owner is not None or self.busy()
+                    or not self.servo_available()):
+                return False
+            self._servo_owner = owner
+            return True
+
+    def release_servo(self, owner):
+        with self.motion_lock:
+            if owner is None or self._servo_owner is not owner:
+                return False
+            self._servo_owner = None
+            return True
+
+    def write_servo(self, owner, vx, wz, deadline):
+        with self.motion_lock:
+            if (owner is None or self._servo_owner is not owner
+                    or not math.isfinite(vx) or not math.isfinite(wz)
+                    or abs(vx) > self._max_linear or abs(wz) > self._max_angular):
+                return False
+            return self._driver.servo(vx, wz, deadline)
 
     def _finish_active(self, status: str, result: dict, action_id: str | None = None):
         with self._action_lock:
@@ -474,6 +640,21 @@ class Plugin:
         }
 
     def dispatch(self, action, args):
+        # Keep manual start serialized through publisher readiness (up to 5 s)
+        # so no servo can claim the base while the worker is being replaced.
+        # An existing owner rejects start before the wait.
+        with self.interrupt_motion() if action in ("stop", "cancel") else self.motion_lock:
+            if self.servo_owner is not None:
+                if action == "stop":
+                    return self.servo_owner.stop()
+                if action == "cancel":
+                    return self.servo_owner.request_pause()
+                if action == "info":
+                    return {"ok": True, "state": "owned_by_loco_servo", "safety": self._control_status()}
+                return _failure("BASE_IN_USE", "底盘由 loco_servo 占用，先暂停并确认停稳")
+            return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         if action == "start":
             return self.start()
         if action == "info":
@@ -483,10 +664,7 @@ class Plugin:
                     "active_command": active["command"] if active else None,
                     "safety": self._control_status()}
         if action in ("cancel", "stop"):
-            self._driver.stop()
-            active = self._finish_active("cancelled", {"reason": "cancelled_by_request"})
-            return {"ok": True, "state": "idle", "reason": "command",
-                    "action_id": active["action_id"] if active else None}
+            return self._finish_stop(self._driver.stop(), "cancelled_by_request")
 
         if action not in ("forward", "backward", "turn_left", "turn_right", "move"):
             return None

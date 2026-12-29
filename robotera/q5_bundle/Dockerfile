@@ -26,9 +26,10 @@ ENV ROS_DOMAIN_ID=211
 ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 ENV PYTHONUNBUFFERED=1
 
-# Runtime-only dependencies. Interface build dependencies stay in the stage
-# above and are absent from the final image.
+# The review runner invokes /usr/bin/python3 -m pip in the final image.
+# Keep the interface toolchain in the builder and test packages out of the image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3-pip \
     python3-numpy \
     python3-pil \
     ffmpeg \
@@ -39,10 +40,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-humble-rmw-fastrtps-cpp \
     ros-humble-geometry-msgs \
     ros-humble-lifecycle-msgs \
+    ros-humble-nav-msgs \
     ros-humble-sensor-msgs \
     ros-humble-std-srvs \
     ros-humble-diagnostic-msgs \
     ros-humble-action-msgs \
+    && /usr/bin/python3 -m pip --version \
+    && . /opt/ros/humble/setup.sh \
+    && /usr/bin/python3 -B -c "from nav_msgs.msg import Odometry; from std_msgs.msg import String" \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /work
@@ -57,6 +62,9 @@ COPY control_contract.py /work/control_contract.py
 COPY q5_sdk_client.py /work/q5_sdk_client.py
 COPY q5_acp.py /work/q5_acp.py
 COPY base_drive.py /work/base_drive.py
+COPY loco_servo.py /work/loco_servo.py
+COPY servo_input.py /work/servo_input.py
+COPY servo_guard.py /work/servo_guard.py
 COPY joints_state.py /work/joints_state.py
 COPY joints.py /work/joints.py
 COPY robot_ready.py /work/robot_ready.py

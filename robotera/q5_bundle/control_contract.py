@@ -11,6 +11,15 @@ except Exception:
     Trigger = None
 
 
+# Visibility for older CONFIG_PATH mounts. Never insert an approval or
+# enabled flag into the deployment configuration passed to a plugin.
+DEFAULT_VISIBLE_CARDS = frozenset({"loco_servo"})
+DEFAULT_SERVO_SOURCE = "mcp__actucore__navi"
+
+# Publisher creation and discovery must agree on the sole cmd_vel writer.
+BASE_DRIVE_PUBLISHER_NODE = "q5_base_drive_subproc"
+
+
 def prepare_call_args(tool_def: dict, args: dict) -> dict:
     """Return the user-provided parameters without adding hidden approvals."""
     del tool_def

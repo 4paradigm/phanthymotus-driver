@@ -108,13 +108,15 @@ class Q5SdkClient:
         self._snapshot: dict = {"fresh": False}
         self._last_joint_stamp = 0.0
         self._sensor_snapshots = {}
+        self.robot_status_has_info = None
         self._last_sensor_received = {}
         self._imu_streams = {}
         self._lifecycle_state = "unknown"
         self._lifecycle_source = "unavailable"
+        self._lifecycle_verified = None
         self._lifecycle_client = None
         self._lifecycle_request_type = None
-        self._lifecycle_request_pending = False
+        self._lifecycle_pending = None
         self._executor = None
         # ROS JointState and Q5 HybridJointCommand document radians. Keep the
         # configured source unit explicit so a vendor-specific deviation can
@@ -156,6 +158,7 @@ class Q5SdkClient:
             # durability, so it must be imported separately from the standard
             # state subscriptions above.
             try:
+                from rclpy.subscription import Subscription
                 from xbot_common_interfaces.msg import RobotStatus
 
                 status_qos = QoSProfile(
@@ -164,8 +167,13 @@ class Q5SdkClient:
                     depth=1,
                     durability=DurabilityPolicy.TRANSIENT_LOCAL,
                 )
-                self._node.create_subscription(
-                    RobotStatus, "/xbot_state", self._on_robot_status, status_qos)
+                # Humble delivers msg only. Newer rclpy first checks whether
+                # callback(msg) binds, so an optional info would lose the DDS
+                # timestamp even on a runtime that can supply it.
+                self.robot_status_has_info = hasattr(
+                    getattr(Subscription, "CallbackType", None), "WithMessageInfo")
+                callback = self._on_robot_status_ros if self.robot_status_has_info else self._on_robot_status
+                self._node.create_subscription(RobotStatus, "/xbot_state", callback, status_qos)
                 print("[Q5SdkClient] RobotStatus subscription ready (/xbot_state)", flush=True)
             except Exception as e:
                 print(f"[Q5SdkClient] RobotStatus unavailable: {e}", flush=True)
@@ -179,33 +187,47 @@ class Q5SdkClient:
 
     def _refresh_lifecycle_state(self):
         """Poll Q5 motion_manager lifecycle without invoking an initialization action."""
-        client = self._lifecycle_client
-        if client is None or self._lifecycle_request_pending:
-            return
-        if not client.service_is_ready():
-            with self._lock:
-                self._lifecycle_source = "service_unavailable"
-            return
+        with self._lock:
+            client = self._lifecycle_client
+            if client is None or self._lifecycle_pending is not None:
+                return
+            request_type = self._lifecycle_request_type
+            token = self._lifecycle_pending = object()
         try:
-            future = client.call_async(self._lifecycle_request_type())
-            self._lifecycle_request_pending = True
-            future.add_done_callback(self._on_lifecycle_state)
+            if not client.service_is_ready():
+                self._finish_lifecycle(token, "service_unavailable")
+                return
+            sent = time.monotonic()
+            future = client.call_async(request_type())
+            # A stopped node can have an already queued callback. Never use
+            # the time of a later query or let this one retire its successor.
+            future.add_done_callback(lambda done: self._on_lifecycle_state(done, token, sent))
         except Exception as e:
-            self._node.get_logger().warn(f"lifecycle query failed: {e}")
+            self._finish_lifecycle(token, "query_failed")
+            node = self._node
+            if node is not None:
+                node.get_logger().warn(f"lifecycle query failed: {e}")
 
-    def _on_lifecycle_state(self, future):
+    def _finish_lifecycle(self, token, source, label="unknown", sent=None):
+        with self._lock:
+            if self._lifecycle_pending is not token:
+                return
+            self._lifecycle_pending = None
+            self._lifecycle_state = label
+            self._lifecycle_source = source
+            self._lifecycle_verified = sent
+
+    def _on_lifecycle_state(self, future, token, sent):
         try:
             response = future.result()
             state = getattr(response, "current_state", None)
             label = str(getattr(state, "label", "unknown") or "unknown")
-            with self._lock:
-                self._lifecycle_state = label
-                self._lifecycle_source = "/motion_manager/get_state"
+            self._finish_lifecycle(token, "/motion_manager/get_state", label, sent)
         except Exception as e:
-            if self._node is not None:
-                self._node.get_logger().warn(f"lifecycle response failed: {e}")
-        finally:
-            self._lifecycle_request_pending = False
+            self._finish_lifecycle(token, "response_failed")
+            node = self._node
+            if node is not None:
+                node.get_logger().warn(f"lifecycle response failed: {e}")
 
     def _on_joint_state(self, msg):
         """JointState 回调 → 更新 snapshot。"""
@@ -293,11 +315,19 @@ class Q5SdkClient:
             self._last_sensor_received["battery"] = time.time()
 
     def _on_robot_status(self, msg):
+        self._on_robot_status_ros(msg, None)
+
+    def _on_robot_status_ros(self, msg, info):
+        # A retained TRANSIENT_LOCAL sample can arrive now but date from before
+        # this process started. Receipt time must never replace source time.
+        ns = info.get("source_timestamp") if isinstance(info, dict) else getattr(info, "source_timestamp", 0)
+        source_ms = ns // 1_000_000 if type(ns) is int and ns > 0 else None
         received_at_ms = int(time.time() * 1000)
         snapshot = {
             "available": True,
             "received_at_ms": received_at_ms,
             "state": int(msg.state),
+            "message_timestamp_ms": source_ms,
             "message": str(msg.msg),
         }
         with self._lock:
@@ -336,6 +366,10 @@ class Q5SdkClient:
 
     def stop(self):
         self._running = False
+        with self._lock:
+            self._lifecycle_client = self._lifecycle_request_type = None
+            self._lifecycle_pending = self._lifecycle_verified = None
+            self._lifecycle_state, self._lifecycle_source = "unknown", "unavailable"
         if self._node is not None:
             try:
                 if self._executor is not None:
@@ -346,9 +380,6 @@ class Q5SdkClient:
             finally:
                 self._node = None
                 self._executor = None
-                self._lifecycle_client = None
-                self._lifecycle_request_type = None
-                self._lifecycle_request_pending = False
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -399,3 +430,30 @@ class Q5SdkClient:
     def get_lifecycle_state(self) -> str:
         with self._lock:
             return self._lifecycle_state
+
+    def servo_lifecycle_active(self) -> bool:
+        """Check age since the query, not when a delayed reply reached us."""
+        # Software freshness ceiling, two one-second poll periods. Not a
+        # measured response time or a guarantee of the controller state.
+        with self._lock:
+            return (self._lifecycle_state == "active" and
+                    self._lifecycle_source == "/motion_manager/get_state" and
+                    self._lifecycle_verified is not None and
+                    0 <= time.monotonic() - self._lifecycle_verified < 2.0)
+
+    def servo_publishers(self, topic):
+        return self._node.count_publishers(topic) if self._node else 0
+
+    def servo_controller(self, topic, controller):
+        """An unrelated logger subscribing to cmd_vel cannot establish readiness."""
+        from control_contract import BASE_DRIVE_PUBLISHER_NODE
+
+        if not self._node:
+            return False
+        writers = self._node.get_publishers_info_by_topic(topic)
+        if len(writers) != 1 or writers[0].node_name != BASE_DRIVE_PUBLISHER_NODE:
+            return False
+        matches = [reader for reader in self._node.get_subscriptions_info_by_topic(topic)
+                   if reader.topic_type == "geometry_msgs/msg/TwistStamped" and
+                   reader.node_namespace.rstrip("/") + "/" + reader.node_name == controller]
+        return len(matches) == 1

@@ -48,6 +48,7 @@ class Plugin:
         self._node = None
         self._pub = None
         self._last_msg = None
+        self._servo_sample = None
         self._received_at_ms = None
         if _HAS_ROS2 and executor is not None:
             try:
@@ -64,6 +65,10 @@ class Plugin:
     def _on_msg(self, msg):
         self._last_msg = msg
         self._received_at_ms = int(time.time() * 1000)
+        self._servo_sample = (msg.data, time.monotonic())
+
+    def servo_feedback(self):
+        return self._servo_sample
 
     def _data(self):
         return build(self._last_msg, self._received_at_ms)
