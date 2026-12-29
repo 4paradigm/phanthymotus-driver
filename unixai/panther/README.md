@@ -16,7 +16,7 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `base_servo`, `loco_relative_move`, `arm_control`, `gripper`, `lifting`, `head`, and `head_gesture`.
+- Actuators: `base_drive`, `base_servo`, `loco_relative_move`, `arm_control`, `arm_servo`, `gripper`, `eef_grasp`, `lifting`, `head`, and `head_gesture`.
 - Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
@@ -222,6 +222,70 @@ a sustained-overspeed latch on measured `/odom` twist (if an external vendor or
 remote-control authority drives the base simultaneously on `/cmd_vel`, the card
 relies on its jump/stall/timeout guards and operator stop rather than an
 overspeed abort).
+
+## Grasp stack for ActuCore armnavi + ik: arm_servo and eef_grasp
+
+Panther exposes two cooperating cards for ActuCore `armnavi` + `ik`:
+
+### `arm_servo` (16-DoF arms only)
+
+- `motus.control/1`, `mode: joint_position`, `dof: 16`, exact joint names
+  `joint_la0..joint_la7` / `joint_ra0..joint_ra7`, groups `arm_l` / `arm_r`
+  with `tip_link` `link_lf` / `link_rf`. It owns only `arm_l` / `arm_r`, so the
+  OmniPicker grippers remain owned by `eef_grasp`.
+- Accepts the `ik` command stream on `control/joint` (default
+  `/actucore/ik/cmd`, domain 42) and writes the active
+  `dual_arm_forward_position_controller` on domain 0. All commands pass
+  `common.control.ControlSink` (limits, freshness, TTL, watchdog, opt-in burst
+  velocity window). A 50 Hz limiter bounds joint speed/acceleration from the
+  measured pose; watchdog/TTL expiry holds the current slewed pose.
+- Declares `urdf_topic` (`/<namespace>/panther/arm_servo/urdf`) and publishes
+  the bundled Panther URDF latched/transient-local on domain 42 for `ik`.
+- Explicit MCP `start` only; `dry_run: true` by default. Live start requires
+  fresh `/joint_states`, live `/robot_description` limits, fresh hardware
+  state, and no active `arm_control`/`teleop_control`. `arm_control` and live
+  `teleop_control` pause an active servo and restore its prior controllers;
+  call `resume` to re-arm from fresh measured joints. `stop`/driver shutdown
+  restores controllers.
+- **Not validated on hardware yet.** Force/torque is not wired
+  (`force_torque: null`); there is no collision checker in the driver.
+
+### `eef_grasp` (OmniPicker width + force level)
+
+- Declares `motus.eef_profile/1` (`panther_omnipicker`, approach mode `side`,
+  TCP frame/offset derived from the calibrated Panther fingertip point and
+  `link_rf`/`link_lf` fixed transforms, pocket depth 30 mm estimated;
+  `source: "estimated"`). `armnavi`/`ik` consume it to align the gripper.
+- Plans grasps by **opening width + squeeze level**:
+  `gentle` ~3 mm, `medium` ~5 mm, `firm` ~8 mm narrower than the object width.
+  Widths come from the measured right-gripper curve; the left
+  gripper has no calibration and width-based actions are refused there until
+  `width_calibration.left` is measured.
+- Stepwise contract:
+  `plan_grasp` (read-only force/opening-width options; accepts and ignores the
+  legacy `grasp_type`) -> `prepare_grasp` (commits `plan_id`, pre-opens and
+  waits to settle) -> `armnavi.align_and_insert` -> `grasp`/`hold` (closes,
+  waits for finger feedback, reports `held` / `confirmed_held` / `outcome` and
+  `align_and_insert`) -> `check_grasp` (read-only recheck) -> `release`.
+  Feedback uses stopped-short-of-command position or contact effort; stale or
+  unsettled feedback is `uncertain`/`no_feedback`, never success.
+- Optional `control/grasp` input (`motus.grasp/1`, default
+  `/actucore/armnavi/grasp_cmd`) and `state/grasp` output
+  (`/<namespace>/panther/eef_grasp/state`) bridge one-click armnavi pick/place;
+  duplicate `req_id` retries replay the cached ack without re-running hardware.
+- `dry_run: true` by default: planning/prepare/commit still work, but no
+  gripper command is published and `grasp` returns `outcome: "dry_run"`.
+- While a grasp is held or uncertain, the regular `gripper` card and
+  `teleop_control` gripper enablement refuse to command that gripper until
+  `eef_grasp.release`. The holding latch is in-memory and resets on driver
+  restart; callers must verify/release explicitly.
+- **Not validated on hardware yet.** OmniPicker has fixed internal force and no
+  force/position control mode; "force level" is a squeeze-depth setting, not a
+  measured force. Left arm/gripper and pocket TCP depth require calibration.
+
+Offline tests: `unixai/panther/tests/test_arm_servo.py`,
+`test_eef_grasp.py`, `test_grasp_integration.py`, plus shared
+`tests/test_control_sink.py` / `tests/test_urdf_topic.py`.
 
 ## Controlled mapping and navigation
 

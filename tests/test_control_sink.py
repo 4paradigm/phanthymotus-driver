@@ -678,6 +678,84 @@ def test_velocity_limit_rejects():
     assert len(apply.calls) == 1
 
 
+def test_velocity_limit_tolerates_single_burst_jitter_when_opted_in_only():
+    """Default ControlSink strictly enforces wall-clock dt (unchanged for existing drivers).
+    With `burst_velocity_window=True`, single-frame bridge jitter passes at the declared
+    max_velocity while sustained faster-than-limit stepping (including past the 16-entry
+    history cap) is still rejected."""
+    raw = descriptor_dict()
+    del raw["limits"]["max_delta_per_step"]
+    raw["limits"]["max_velocity"] = [0.5, 0.5]  # rad/s at expected_hz=30 (nom_dt=33.3 ms)
+
+    # 1. Default (opt-in off): 14 ms burst at 0.014 rad = 1.0 rad/s > 0.5 -> REJECTED!
+    clock_strict, apply_strict = FakeClock(), Recorder()
+    strict_sink = ControlSink(parse_descriptor(raw), apply_strict, clock=clock_strict, wall_clock=clock_strict)
+    assert strict_sink.submit(message(clock_strict, [0.0, 0.0], seq=1)).verdict is Verdict.APPLIED
+    clock_strict.advance(52)
+    assert strict_sink.submit(message(clock_strict, [0.014, 0.0], seq=2)).verdict is Verdict.APPLIED
+    clock_strict.advance(14)
+    assert strict_sink.submit(message(clock_strict, [0.028, 0.0], seq=3)).verdict is Verdict.REJECTED
+
+    # 2. Opt-in `burst_velocity_window=True`: single bridge burst passes, sustained overspeed rejected!
+    clock, apply = FakeClock(), Recorder()
+    sink = ControlSink(
+        parse_descriptor(raw), apply, clock=clock, wall_clock=clock, burst_velocity_window=True
+    )
+    assert sink.has_baseline is False
+
+    # Frame 1 at t=0
+    assert sink.submit(message(clock, [0.0, 0.0], seq=1)).verdict is Verdict.APPLIED
+    assert sink.has_baseline is True
+    # Advance >16 normal frames to exercise the 16-entry history cap cleanly
+    pos = 0.0
+    prod_ms = clock()
+    for seq in range(2, 22):
+        clock.advance(34)
+        prod_ms += 34
+        pos += 0.010  # ~0.294 rad/s <= 0.5
+        assert sink.submit(message(clock, [pos, 0.0], seq=seq, stamp_ms=prod_ms)).verdict is Verdict.APPLIED
+    assert len(sink._apply_history) <= 16
+
+    # Delayed frame + 14 ms bridge burst where sender produced at nominal 33 ms cadence -> ACCEPTED
+    clock.advance(52)
+    prod_ms += 33
+    pos += 0.014
+    assert sink.submit(message(clock, [pos, 0.0], seq=22, stamp_ms=prod_ms)).verdict is Verdict.APPLIED
+    clock.advance(14)
+    prod_ms += 33
+    pos += 0.014
+    assert sink.submit(message(clock, [pos, 0.0], seq=23, stamp_ms=prod_ms)).verdict is Verdict.APPLIED
+    # Repeating 33/50/16 ms bridge arrival jitter at nominal 33 ms sender cadence -> ACCEPTED
+    seq_n = 23
+    for dt_ms in (33, 50, 16, 33, 50, 17, 33):
+        clock.advance(dt_ms)
+        prod_ms += 33
+        seq_n += 1
+        pos += 0.014
+        assert sink.submit(message(clock, [pos, 0.0], seq=seq_n, stamp_ms=prod_ms)).verdict is Verdict.APPLIED
+
+    # Buggy sender genuinely producing frames every 14 ms (small stamp_ms gap) -> REJECTED immediately!
+    clock.advance(14)
+    seq_n += 1
+    bad_fast = sink.submit(message(clock, [pos + 0.014, 0.0], seq=seq_n, stamp_ms=prod_ms + 14))
+    assert bad_fast.verdict is Verdict.REJECTED
+    assert "would move at" in bad_fast.reason
+
+    # Sender forging nominal +33 ms stamp_ms every 10 ms wall time -> REJECTED by wall-clock window!
+    rejected = False
+    for _ in range(4):
+        clock.advance(10)
+        prod_ms += 33
+        seq_n += 1
+        pos += 0.014
+        out = sink.submit(message(clock, [pos, 0.0], seq=seq_n, stamp_ms=prod_ms))
+        if out.verdict is Verdict.REJECTED:
+            assert "would move at" in out.reason
+            rejected = True
+            break
+    assert rejected is True
+
+
 # ── 7. force-torque abort ────────────────────────────────────────────────────
 
 def test_force_torque_over_threshold_aborts_and_blocks_further_commands():
@@ -1337,3 +1415,30 @@ def test_a_non_boolean_advisory_is_refused():
     raw["groups"][1]["advisory"] = "false"
     with pytest.raises(DescriptorError, match="advisory"):
         parse_descriptor(raw)
+
+
+def test_burst_window_bounds_path_variation_not_only_net_displacement():
+    """Alternating +d/-d commands have near-zero net displacement but sustained
+    overspeed. The burst allowance must reject the return leg instead of letting
+    a 100 Hz oscillator pass indefinitely under 30 Hz timestamp stamps."""
+    raw = descriptor_dict()
+    del raw["limits"]["max_delta_per_step"]
+    raw["limits"]["max_velocity"] = [0.5, 0.5]
+    clock = FakeClock()
+    sink = ControlSink(
+        parse_descriptor(raw), Recorder(), clock=clock, wall_clock=clock,
+        burst_velocity_window=True,
+    )
+    stamp = clock()
+    assert sink.submit(message(clock, [0.0, 0.0], seq=1, stamp_ms=stamp)).verdict is Verdict.APPLIED
+    # First early frame is the documented bounded burst (one direction, max step).
+    clock.advance(10)
+    stamp += 33
+    assert sink.submit(message(clock, [0.0165, 0.0], seq=2, stamp_ms=stamp)).verdict is Verdict.APPLIED
+    # Returning 0.0165 within 10 ms wall time is a second overspeed leg; net
+    # displacement from the old anchor is zero, so only the path check catches it.
+    clock.advance(10)
+    stamp += 33
+    rejected = sink.submit(message(clock, [0.0, 0.0], seq=3, stamp_ms=stamp))
+    assert rejected.verdict is Verdict.REJECTED
+    assert "sustained path would move at" in rejected.reason
