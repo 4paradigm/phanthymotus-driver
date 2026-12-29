@@ -12,6 +12,7 @@ _EXIT = ("cancelled_request", "exiting")
 _CHARGING = ("charging", "evidence_lost")
 _IDLE = ("idle", "ended", "failed")
 _CONTROLLER_FRESH_S = 3
+_DOCK_START_TIMEOUT_S = 60
 _NAV_INACTIVE = (0, 4)  # M20 NavStatus: idle or navigation completed.
 _ESTOP_ERROR = "stopped or E-stop active"
 
@@ -404,7 +405,12 @@ class AutoCharge:
             if self.submitted_at is None:
                 return "idle"
             if not self.dock_observed:
-                return self.phase  # Initial idle may precede motion.
+                # Require a fresh idle report at or beyond the deadline, not just a timer tick.
+                if self.raw["1002/6"][0] - self.submitted_at >= _DOCK_START_TIMEOUT_S:
+                    raise RuntimeError(
+                        f"{_DOCK_START_TIMEOUT_S} 秒内未观察到进桩，保持互锁。"
+                        "请现场确认底盘空闲后使用 reset(confirm=true)，若已进桩请检查后使用 cancel")
+                return self.phase
             if self.phase not in _CHARGING:
                 self.error = "机器人已回到空闲，充电未确认"
             return "ended"

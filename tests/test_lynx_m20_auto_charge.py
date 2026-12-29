@@ -130,6 +130,59 @@ class TestDirectDock:
         native.close()
         assert native.report(1002, 6) == (None, push)
 
+    def test_dock_start_timeout_requires_confirmed_reset_and_fresh_idle(self):
+        self.run("dock")
+        self.now += 58
+        assert self.update(0)["phase"] == "docking"
+        status = self.update(0)
+        assert status["phase"] == "unknown" and status["busy"]
+        assert "60" in status["error"] and "reset" in status["error"]
+        assert self.update(0)["phase"] == "unknown"
+        with pytest.raises(ValueError):
+            self.run("reset", confirm=False)
+        assert self.request.call_args_list == [DOCK]
+        self.run("reset", confirm=True)
+        assert self.request.call_args_list == [DOCK, call(2, 24, {"Charge": 2})]
+        assert self.card.tick()["busy"]
+        assert not self.update(0)["busy"]
+
+    def test_dock_deadline_needs_new_zero_report_not_cached_idle(self):
+        self.run("dock")
+        self.now += 58
+        assert self.update(0)["phase"] == "docking"
+        self.now += 1
+        assert self.card.tick()["phase"] == "docking"
+        assert self.update(1)["phase"] == "docking"
+        self.now += 60
+        assert self.update(1)["phase"] == "docking"
+        assert self.request.call_args_list == [DOCK]
+
+    def test_start_timeout_after_feedback_gap_keeps_late_dock_locked(self):
+        self.run("dock")
+        self.now += 61
+        assert self.card.tick()["phase"] == "unknown"
+        assert self.update(0)["phase"] == "unknown"
+        assert self.update(1)["busy"]
+        with pytest.raises(RuntimeError):
+            self.run("reset", confirm=True)
+        assert self.request.call_args_list == [DOCK]
+        self.run("cancel")
+        assert self.request.call_args_list == [DOCK, EXIT]
+
+    @pytest.mark.parametrize("charge", [0, 1, 2])
+    def test_interlock_reports_each_block_without_writing(self, charge):
+        self.run("dock")
+        self.card.sample = self.now, [0.5, 0.8]
+        assert self.update(charge)["phase"] == ("charging" if charge == 2 else "docking")
+        self.nodes.publish_motion_event.reset_mock()
+        for name, action in (("motion", "stand"), ("navigation", "goal"),
+                             ("navigation", "localize"), ("hibernation", "hibernate")):
+            result = self.bundle.dispatch(name, dict(action=action, x=0, y=0, yaw=0))
+            assert result["reason"] == "chassis_busy"
+        assert self.nodes.publish_motion_event.call_args_list == [
+            call("motion_command_blocked", reason="charging")] * 4
+        assert self.request.call_args_list == [DOCK]
+
     def test_reset_after_timeout_requires_new_idle(self):
         self.request.side_effect = TimeoutError()
         with pytest.raises(RuntimeError):
@@ -503,7 +556,7 @@ class TestDirectDock:
         self.request.assert_not_called()
 
     @pytest.mark.parametrize("sign", [1, -1])
-    def test_direct_dock_without_map_or_deadline(self, sign):
+    def test_direct_dock_without_map_or_completion_deadline(self, sign):
         self.card.sign = sign
         status = self.run("dock", confirm_at_dock=True)
         assert (status["mode"], status["phase"]) == ("direct", "docking")

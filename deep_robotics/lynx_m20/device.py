@@ -537,6 +537,8 @@ class M20Nodes:
                 return {"state": "precondition_failed", "reason": "sleep_not_cleared",
                         "message": "Wake the robot and wait for confirmation first."}
             if not allow_while_charging and self.auto_charge is not None and self.auto_charge.busy:
+                if hasattr(self, "publish_motion_event"):
+                    self.publish_motion_event("motion_command_blocked", reason="charging")
                 return {"state": "precondition_failed", "reason": "chassis_busy",
                         "message": "Charging is active. Wait for exit before moving the chassis."}
             return command(*args)
