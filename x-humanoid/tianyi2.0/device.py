@@ -5095,6 +5095,30 @@ def _inspire_hand_command(angles: list):
     return msg
 
 
+def _inspire_hand_state_to_closure(msg) -> list[float] | None:
+    """Inverse of `_inspire_hand_command`: JointState (1.0=open..0.0=closed) -> 6-DOF closure [0..1].
+
+    Returns None when any of finger IDs 1..6 is missing or non-finite.
+    """
+    names = list(getattr(msg, "name", []) or [])
+    positions = list(getattr(msg, "position", []) or [])
+    values = {}
+    for index, raw_name in enumerate(names):
+        if index >= len(positions):
+            break
+        try:
+            finger_id = int(raw_name)
+        except (TypeError, ValueError):
+            finger_id = index + 1
+        val = float(positions[index])
+        if not math.isfinite(val):
+            return None
+        values[finger_id] = min(1.0, max(0.0, 1.0 - val))
+    if any(i not in values for i in range(1, 7)):
+        return None
+    return [values[i] for i in range(1, 7)]
+
+
 class HandPlugin:
     """Inspire 灵巧手控制.
 

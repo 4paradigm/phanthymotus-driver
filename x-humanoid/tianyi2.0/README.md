@@ -978,3 +978,42 @@ It uses pyalsaaudio when a working one is installed and otherwise captures
 through `arecord`, so PC1 needs no pip install and no internet. If its capture
 fails, the process exits rather than keep an empty port open, and the next
 health check restarts it.
+
+## Hand imitation card (`hand_imitate`)
+
+`hand_imitate` maps 21-point 2D hand landmarks from perception's `pose` card
+(`sensor/pose2d`, domain 42) to continuous 6-DOF finger closure commands on the
+Inspire hands (`/inspire_hand/ctrl/{left,right}_hand`, domain 0) through
+`common.control.ControlSink`.
+
+- **Canvas wiring**: connect `camera_head` → `pose` → `hand_imitate`. Enable
+  `hands: true`, `hand_interval_s: 0`, and `hand_hold_s: 0` on `pose` (lower
+  `hand_confidence` to `0.30` if back-of-hand tracking is needed).
+- **Capture-time freshness**: requires `image_stamp` on the skeleton payload and
+  matching per-hand `hand_image_stamp[side]` (no publish-time fallback; cached
+  landmarks held across frames are ignored so the hand holds safely).
+- **Measured first-step rebase**: subscribes to `/inspire_hand/state/{left,right}_hand`
+  on domain 0, converts wire polarity (`1.0 - position`) via the shared helper in
+  `device.py`, and timestamps feedback on receipt using `time.monotonic()`
+  (measured on Tianyi 2.0 `192.168.11.9`: the x86 motion board's `header.stamp`
+  leads Jetson wall time by ~182.5 s, matching `HandStatePlugin` and `servo.py`).
+  `execute`, `resume`, and post-watchdog recovery fail closed without fresh
+  feedback and call `ControlSink.rebase(measured)` so the very first write is
+  step-clamped from the robot's actual finger pose.
+- **Single-operator binding**: each `confirm_motion: true` locks tracking to one
+  `confirmed_person_id` (the currently visible operator, or the first operator to
+  enter if confirmed before stepping into frame). Bystanders cannot take over
+  control; call `pause` then `resume(confirm_motion=True)` to switch operators.
+- **Arbitration & lifecycle**: `start` subscribes only; `stop` is canvas-only
+  (omitted from `x-action-params`); `pause` is the model halt and interrupt hook
+  target. Explicit `hand` calls (gestures, `set_fingers_raw`, `reset`) and `servo`
+  `start`/`resume` preempt active `hand_imitate` streams, and `hand_imitate`
+  refuses `execute`/`resume` while `hand` motion is in flight or `servo` is
+  streaming.
+- **Measured thresholds (`192.168.11.9`)**: with head RGB on `RELIABLE depth=1`,
+  `array('B')` JPEG buffer, and dedicated `executor_rgb`, `capture_to_command_ms`
+  measured ~126 ms typical / 192.5 ms p99 at ~16 Hz (`max_obs_age_ms: 300`,
+  `watchdog_ms: 600`, `max_hz: 20`, `max_step: 0.40` with 10% margin below
+  `9.0 /s`, `ema_alpha: 0.90`, `deadband: 0.025`). Inspect `info.capture_to_command_ms`,
+  `info.counters`, `info.control_stream`, and `info.rejects` on commissioning.
+

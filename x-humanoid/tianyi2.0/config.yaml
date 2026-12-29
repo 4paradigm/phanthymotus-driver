@@ -137,6 +137,7 @@ plugins:
     thumb_rotation_max: 0.75
     watchdog_ms: 600      # 避免手部偶发遮挡误触发看门狗
     max_obs_age_ms: 300   # 对齐 servo.py；192.168.11.9 实测 p99 = 192.5 ms
+    min_hand_visibility: 0.30  # 放宽可见度以配合低置信度手背检测
   servo:
     # 执行模型（VLA 等）的连续控制入口：26 维 = 14 臂(rad) + 12 指(0 张开..1 握紧)。
     #

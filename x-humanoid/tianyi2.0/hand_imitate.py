@@ -11,7 +11,12 @@ from dataclasses import dataclass, fields
 from uuid import uuid4
 
 from common.control import ControlSink
-from device import HandPlugin, _inspire_hand_command, _RELIABLE_QOS
+from device import (
+    HandPlugin,
+    _RELIABLE_QOS,
+    _inspire_hand_command,
+    _inspire_hand_state_to_closure,
+)
 
 # Real-robot measurement on Tianyi 2.0 (192.168.11.9):
 # - 2.0 /s (0.12/step at 15 Hz) clamped 106/110 commands (travel stuck ~0.24).
@@ -27,13 +32,14 @@ POSE_INPUT_CONTRACT = {
     "hand_image_stamp": "per-person {left, right} capture seconds matching image_stamp (cached/held hands are ignored)",
     "hands": "59 keypoints: body17, left21, right21",
     "visibility": "invisible, held, or edge-on hands hold their last position independently",
-    "validation": "fresh camera-stamped pose2d stream required; visible fresh bound hand gates motion",
+    "operator_binding": "confirm_motion locks control to one operator person_id until pause/resume re-confirms",
+    "validation": "fresh camera-stamped pose2d stream + fresh hand feedback required; visible fresh bound hand gates motion",
 }
 OFFSETS = {"left": 17, "right": 38}
 OPPOSITE = {"left": "right", "right": "left"}
-PERSON_LOCK_GRACE_S = 1.2
 MIN_PALM_WIDTH_RATIO = 0.22
 VELOCITY_MARGIN = 0.9
+FEEDBACK_MAX_AGE_MS = 1000
 
 
 def _finite(x):
@@ -56,7 +62,8 @@ class Settings:
     watchdog_ms: int = 600
     max_obs_age_ms: int = 300
     future_tolerance_ms: int = 50
-    min_hand_visibility: float = 0.5
+    min_hand_visibility: float = 0.30
+    feedback_max_age_ms: int = FEEDBACK_MAX_AGE_MS
 
     @property
     def step_limit(self):
@@ -68,6 +75,7 @@ class Settings:
         if not all(_finite(v) for v in vars(self).values()):
             raise ValueError("hand_imitate requires finite numeric settings")
         if not (self.max_hz > 0 and self.watchdog_ms >= 1 and self.max_obs_age_ms >= 1
+                and self.feedback_max_age_ms >= 1
                 and 0 <= self.future_tolerance_ms <= 500
                 and 0 < self.ema_alpha <= 1 and 0 < self.max_step <= 1
                 and 0 <= self.deadband < self.step_limit and 0 <= self.open_ref < self.fist_ref <= 1
@@ -177,10 +185,40 @@ class _Hand:
         self.reason = ""
         self.counters = {"throttled": 0, "deadband": 0, "hand_missing": 0}
         self.capture_to_command_ms = deque(maxlen=256)
+        # Hardware JointState feedback on domain 0 (/inspire_hand/state/{side}_hand).
+        # Measured on 192.168.11.9: x86 motion-board header.stamp leads Jetson by
+        # ~182.5 s, so freshness uses local monotonic receipt time (matching servo.py
+        # and HandStatePlugin).
+        self.feedback = None
+        self.feedback_seen = -math.inf
+        self.needs_rebase = True
+
+    def observe_state(self, msg, now=None):
+        closure = _inspire_hand_state_to_closure(msg)
+        if closure is None:
+            return False
+        self.feedback = closure
+        self.feedback_seen = time.monotonic() if now is None else now
+        return True
+
+    def measured_baseline(self, now=None):
+        if self.feedback is None:
+            return None
+        current = time.monotonic() if now is None else now
+        if (current - self.feedback_seen) * 1000 > self.cfg.feedback_max_age_ms:
+            return None
+        return list(self.feedback)
+
+    def rebase(self, measured):
+        self.sink.rebase(measured)
+        self.last = tuple(measured)
+        self.ema = list(measured)
+        self.needs_rebase = False
 
     def _hold(self):
         self.reason = "watchdog"
         self.ema = None
+        self.needs_rebase = True
 
     def _apply(self, values, gripper):
         if self.last == values:
@@ -195,6 +233,12 @@ class _Hand:
             self.counters["throttled"] += 1
             self.reason = ""
             return ""
+        if self.needs_rebase:
+            measured = self.measured_baseline(now)
+            if measured is None:
+                self.reason = "missing or stale hand feedback"
+                return self.reason
+            self.rebase(measured)
         alpha = self.cfg.ema_alpha
         ema = target if self.ema is None else [
             a + alpha * (b - a) for a, b in zip(self.ema, target)
@@ -232,9 +276,11 @@ class _Stream:
         self.sides = tuple(OFFSETS) if side == "both" else (side,)
         self.state = "armed"
         self.sub = self.pub = None
-        self.attached = False
+        self.attached_core = False
+        self.attached_tianyi = False
         self.hands = {}
         self.person_id = None
+        self.confirmed_person_id = None
         self.seen = 0
         self.stamp = None
         self.stream_stamp = None
@@ -243,7 +289,7 @@ class _Stream:
         self.ages = deque(maxlen=256)
         self.rejects = deque(maxlen=10)
 
-    def open(self, ros, callback, tick):
+    def open(self, ros, callback, tick, on_state):
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
         from sensor_msgs.msg import JointState
@@ -254,29 +300,40 @@ class _Stream:
         suffix = uuid4().hex[:12]
         self.sub = Node("tianyi_hand_sub_" + suffix, context=ros.ctx_core)
         self.pub = Node("tianyi_hand_pub_" + suffix, context=ros.ctx_tianyi)
+        state_qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, depth=1,
+                               history=HistoryPolicy.KEEP_LAST, durability=DurabilityPolicy.VOLATILE)
         for side in self.sides:
             publisher = self.pub.create_publisher(
                 JointState, f"/inspire_hand/ctrl/{side}_hand", _RELIABLE_QOS)
             self.hands[side] = _Hand(publisher, self.cfg)
+            self.pub.create_subscription(
+                JointState, f"/inspire_hand/state/{side}_hand",
+                lambda msg, s=side: on_state(s, msg), state_qos)
         qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, depth=1,
                          history=HistoryPolicy.KEEP_LAST, durability=DurabilityPolicy.VOLATILE)
         self.sub.create_subscription(String, self.topic, callback, qos)
         self.sub.create_timer(self.cfg.watchdog_ms / 2000, tick)
         ros.executor_core.add_node(self.sub)
-        self.attached = True
+        self.attached_core = True
+        ros.executor_tianyi.add_node(self.pub)
+        self.attached_tianyi = True
 
     def close(self, ros):
         self.state = "idle"
         try:
             if self.sub is not None:
                 try:
-                    if self.attached:
+                    if self.attached_core:
                         ros.executor_core.remove_node(self.sub)
                 finally:
                     self.sub.destroy_node()
         finally:
             if self.pub is not None:
-                self.pub.destroy_node()
+                try:
+                    if self.attached_tianyi:
+                        ros.executor_tianyi.remove_node(self.pub)
+                finally:
+                    self.pub.destroy_node()
 
     def ready(self):
         if self.input_error or self.stream_stamp is None:
@@ -289,6 +346,8 @@ class _Stream:
         body_only = False
         held_hand = False
         missing_hand_stamp = False
+        other_person_seen = False
+        locked = self.confirmed_person_id if self.state == "running" else None
         for person in persons:
             if not isinstance(person, dict) or not isinstance(person.get("keypoints"), list):
                 continue
@@ -323,7 +382,8 @@ class _Stream:
             pid = person.get("id")
             if pid is not None and type(pid) not in (str, int):
                 continue
-            if self.person_id is not None and pid != self.person_id and now - self.seen < PERSON_LOCK_GRACE_S:
+            if locked is not None and pid != locked:
+                other_person_seen = True
                 continue
             score = person.get("score")
             candidates.append((pid, hand_scale, score if _finite(score) else 0, targets, stamps))
@@ -334,6 +394,8 @@ class _Stream:
                 raise ValueError("held or stale hand landmarks")
             if missing_hand_stamp:
                 raise ValueError("missing hand_image_stamp")
+            if other_person_seen and locked is not None:
+                raise ValueError("locked operator not visible (bystander ignored; pause/resume to switch)")
             raise ValueError("no visible bound hand (need 21 valid keypoints) or person occluded")
         if len(candidates) > 1 and all(p[0] is None for p in candidates):
             raise ValueError("ambiguous persons without id")
@@ -343,6 +405,8 @@ class _Stream:
             for hand in self.hands.values():
                 hand.ema = None
         self.person_id, self.seen = pid, now
+        if self.state == "running" and self.confirmed_person_id is None and pid is not None:
+            self.confirmed_person_id = pid
         return targets, stamps
 
     def reject(self, reason):
@@ -426,7 +490,9 @@ class _Stream:
             "topic": self.topic, "topic_in": [{"topic": self.topic, "format": "sensor/pose2d"}],
             "input_ready": self.ready(), "input_error": self.input_error,
             "hand_error": self.hand_error,
-            "person_id": self.person_id, "input_timestamp": self.stream_stamp,
+            "person_id": self.person_id, "confirmed_person_id": self.confirmed_person_id,
+            "input_timestamp": self.stream_stamp,
+            "feedback_ready": {s: h.measured_baseline() is not None for s, h in self.hands.items()},
             "obs_age_ms": self._latency_summary(self.ages),
             "capture_to_command_ms": self._latency_summary(c2c),
             "commands": sum(h.commands for h in self.hands.values()),
@@ -464,8 +530,10 @@ class TianyiHandImitatePlugin:
             for stream in self._streams.values():
                 if stream.state == "running" and any(s in affected for s in stream.sides):
                     stream.state = "paused"
+                    stream.confirmed_person_id = None
                     for hand in stream.hands.values():
                         hand.ema = None
+                        hand.needs_rebase = True
                     stream.rejects.append(f"preempted by {reason}")
                     paused += 1
         return paused
@@ -539,8 +607,10 @@ class TianyiHandImitatePlugin:
                         continue
                     if action == "pause":
                         stream.state = "paused"
+                        stream.confirmed_person_id = None
                         for hand in stream.hands.values():
                             hand.ema = None
+                            hand.needs_rebase = True
                     else:
                         del self._streams[key]
                         try:
@@ -579,7 +649,8 @@ class TianyiHandImitatePlugin:
                             raise ValueError("hand already bound to a live stream")
                         try:
                             stream.open(self._ros, lambda msg: self._message(iid, stream, msg),
-                                        lambda: self._tick(iid, stream))
+                                        lambda: self._tick(iid, stream),
+                                        lambda side, msg: self._hand_state(iid, stream, side, msg))
                         except Exception as exc:
                             stream.close(self._ros)
                             raise ValueError(f"subscribe failed: {exc}") from exc
@@ -588,6 +659,8 @@ class TianyiHandImitatePlugin:
                 elif action in ("execute", "resume"):
                     if not stream:
                         raise ValueError("start first")
+                    if self._binding(args, (stream.side, stream.mirror)) != (stream.side, stream.mirror):
+                        raise ValueError("stop before rebinding")
                     if args.get("confirm_motion") is not True:
                         raise ValueError("confirm_motion: true required")
                     if not stream.ready():
@@ -596,6 +669,18 @@ class TianyiHandImitatePlugin:
                         raise ValueError("hand motion in flight")
                     if self._servo is not None and self._servo.is_streaming():
                         raise ValueError("servo stream is active")
+                    now_mono = time.monotonic()
+                    baselines = {}
+                    for side, hand in stream.hands.items():
+                        measured = hand.measured_baseline(now_mono)
+                        if measured is None:
+                            raise ValueError(f"missing or stale {side} hand feedback")
+                        baselines[side] = measured
+                    for side, hand in stream.hands.items():
+                        hand.rebase(baselines[side])
+                    # Bind this confirmation to the currently visible operator (or
+                    # to the first operator who appears if confirming before walking in).
+                    stream.confirmed_person_id = stream.person_id if not stream.hand_error else None
                     stream.state = "running"
                 elif action != "info":
                     return None
@@ -626,6 +711,14 @@ class TianyiHandImitatePlugin:
                 stream.reject("invalid JSON")
                 return
             stream.accept(payload)
+
+    def _hand_state(self, iid, stream, side, msg):
+        with self._lock:
+            if self._streams.get(iid) is not stream:
+                return
+            hand = stream.hands.get(side)
+            if hand is not None:
+                hand.observe_state(msg)
 
     def _tick(self, iid, stream):
         with self._lock:
