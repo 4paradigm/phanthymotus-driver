@@ -125,7 +125,7 @@ class M20Nodes:
         self.charge_pub = self.robot.create_publisher(StdMsgInt32, topics.get("charge", "/CHARGE"), 10)
         self.lock = threading.Lock()
         self.battery = None
-        self.auto_charge = None
+        self.charging = None
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
         self.values = {}
@@ -539,7 +539,7 @@ class M20Nodes:
                     self.publish_motion_event("motion_command_blocked", reason="sleep_not_cleared")
                 return {"state": "precondition_failed", "reason": "sleep_not_cleared",
                         "message": "Wake the robot and wait for confirmation first."}
-            if not allow_while_charging and self.auto_charge is not None and self.auto_charge.busy:
+            if not allow_while_charging and self.charging is not None and self.charging.busy:
                 if hasattr(self, "publish_motion_event"):
                     self.publish_motion_event("motion_command_blocked", reason="charging")
                 return {"state": "precondition_failed", "reason": "chassis_busy",
@@ -708,8 +708,8 @@ class M20MotionPlugin:
     def stop(self): self.nodes.stop_velocity()
     def dispatch(self, action, args):
         try:
-            if action == "soft_estop" and self.nodes.auto_charge is not None:
-                self.nodes.auto_charge.latch_estop()
+            if action == "soft_estop" and self.nodes.charging is not None:
+                self.nodes.charging.latch_estop()
             if action in ("stand", "lie", "gait", "axis", "velocity"):
                 result = self.nodes.run_motion(self._dispatch, action, args)
             else:
@@ -794,21 +794,24 @@ class M20MotionEventsPlugin:
 
 
 class M20ChargePlugin:
-    def __init__(self, nodes): self.nodes = nodes
+    def __init__(self, nodes, controller):
+        self.nodes = nodes
+        self.controller = controller
+
     def get_tool(self):
         schema = action_schema(
             {"start_charging": ([], "进桩充电"), "stop_charging": ([], "退出充电"), "reset": ([], "异常时强制复位")},
             {"transport": {"type": "string", "enum": ["native", "ros2"], "default": "native"}},
         )
         schema["x-resource"] = "base"
-        if self.nodes.auto_charge is not None:
+        schema["x-is-dangerous"] = True
+        if self.controller is not None:
             schema["properties"]["confirm_at_dock"] = {"type": "boolean"}
             schema["properties"]["confirm"] = {"type": "boolean"}
             actions = schema["x-action-params"]
             for action, flag in (("reset", "confirm"), ("start_charging", "confirm_at_dock")):
                 actions[action].update(params=[flag], required=[flag])
                 actions[action]["description"] += f"，现场确认后传 {flag}=true"
-            schema["x-is-dangerous"] = True
         return tool("charging", "actuator", "山猫 M20 选配自主充电（机器人需已位于充电桩前）", schema)
     def start(self): pass
     def stop(self): pass
@@ -819,7 +822,7 @@ class M20ChargePlugin:
         if action not in values:
             raise ValueError(f"Unsupported charging action: {action}")
         transport = args.get("transport", "native")
-        controller = self.nodes.auto_charge
+        controller = self.controller
         if action in ("start_charging", "reset") and controller is not None:
             command = "dock" if action == "start_charging" else "reset"
             return controller.legacy_command(command, transport, args)
@@ -1157,10 +1160,8 @@ def build_plugins(config, namespace, ros2):
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [
-        M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes),
-        M20ChargePlugin(nodes), M20HibernatePlugin(nodes), M20LightsPlugin(nodes),
-    ]
+    plugins = []
+    nodes.charging = None
     if nodes.is_pro:
         plugins.append(M20ProNavigationPlugin(nodes))
     try:
@@ -1188,11 +1189,16 @@ def build_plugins(config, namespace, ros2):
                 nodes.battery.prepare_publisher()
             plugins.append(nodes.battery)
         if nodes.is_pro:
-            from deep_robotics.lynx_m20.auto_charge import AutoCharge
+            from deep_robotics.lynx_m20.auto_charge import AutoCharge, ChargingController
 
-            nodes.auto_charge = AutoCharge(nodes, charging, namespace, battery=getattr(nodes, "battery", None))
-            nodes.auto_charge.prepare_publisher()
-            plugins.append(nodes.auto_charge)
+            nodes.charging = ChargingController(nodes, charging, battery=getattr(nodes, "battery", None))
+            auto_charge = AutoCharge(nodes.charging, namespace)
+            auto_charge.prepare_publisher()
+            plugins.append(auto_charge)
+        plugins = [
+            M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes),
+            M20ChargePlugin(nodes, nodes.charging), M20HibernatePlugin(nodes), M20LightsPlugin(nodes),
+        ] + plugins
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

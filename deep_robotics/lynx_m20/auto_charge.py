@@ -30,17 +30,17 @@ def _ack_codes(body):
     return codes if all(type(code) is int for code in codes) else []
 
 
-class AutoCharge:
-    def __init__(self, nodes, config, namespace, clock=time.monotonic, *, battery=None):
+class ChargingController:
+    """Shared Pro command checks, feedback and chassis interlock. No tool registration."""
+
+    def __init__(self, nodes, config, clock=time.monotonic, *, battery=None):
         self.battery = battery
         self.nodes, self.clock = nodes, clock
         self.enabled = config.get("enabled") is True and nodes.native.enabled
         sign = config.get("current_sign")
         self.sign = sign if type(sign) is int and sign in (-1, 1) else 0
-        self.topic = f"/{namespace}/lynx_m20/auto_charge/state"
         self.native = nodes.native
         self.lock = nodes.chassis_command_lock
-        self._lifecycle = threading.Lock()
         self.done, self.estop = threading.Event(), threading.Event()
         self._stop_lock = threading.Lock()
         self._stopped_at = None
@@ -49,9 +49,21 @@ class AutoCharge:
         self._logged_phase = "idle"
         self._logged_charging = False
         self.sample = None, []
-        self._timer = self._start_error = self._publish_error = None
+        self.monitoring = False
+        self.start_error = self.publish_error = None
         self.submitted_at = self.error = None
         self._resume_phase = None
+
+    def start_monitoring(self):
+        # A missing BMS subscription must not disable guarded exit.
+        self.ready = self.battery is not None and self.battery.subscribed
+        self.monitoring = True
+        self.done.clear()
+        self.start_error = None if self.ready else "无 BMS 订阅，仅允许退桩"
+
+    def stop_monitoring(self):
+        self.done.set()
+        self.monitoring = self.ready = False
 
     def _pending(self, command, stamp):
         # A newer acknowledgement invalidates idle reports from before that command.
@@ -83,66 +95,6 @@ class AutoCharge:
     @property
     def busy(self):
         return self._activity() is not None
-
-    def _disabled_message(self):
-        if not self.native.enabled:
-            return "M20 Pro 自主充电已停用，请检查 basic_server.enabled 和 auto_charge.enabled。"
-        return ("M20 Pro 自主充电仅供查看。请先按本机充电电流方向设置 auto_charge.current_sign "
-                "为 1 或 -1，再设置 auto_charge.enabled=true 并重启驱动。")
-
-    def get_tool(self):
-        if not self.enabled:
-            return tool("auto_charge", "actuator", self._disabled_message(),
-                        action_schema({"status": ([], "查看停用原因和启用方法")}, {}))
-        schema = action_schema({
-            "status": ([], "查询进桩阶段及电流证据，仅 charging 确认充电"),
-            "dock": (["confirm_at_dock"], "现场确认安全后传 confirm_at_dock=true，随后轮询 status"),
-            "cancel": ([], "取消进桩或退出充电桩，包括遥控器发起的充电"),
-            "reset": (["confirm"], "确认空闲后传 confirm=true 复位控制器"),
-            "rearm": (["confirm"], "现场解除急停并确认周围安全后传 confirm=true，勾选 stand=true 同时请求起立"),
-        }, {"confirm_at_dock": {"type": "boolean"}, "confirm": {"type": "boolean"}})
-        for action in ("dock", "reset", "rearm"):
-            entry = schema["x-action-params"][action]
-            entry["required"] = list(entry["params"])
-        schema["properties"]["stand"] = {"type": "boolean", "default": False,
-                                         "description": "同时起立（会移动机器人，须现场确认已解除急停、姿态正常且周围净空）"}
-        schema["x-action-params"]["rearm"]["params"].append("stand")
-        schema["x-is-dangerous"] = True
-        schema["x-resource"] = "base"
-        return tool("auto_charge", "actuator", "M20 Pro 反光柱桩前直充。" + _STOP_NOTICE, schema,
-                    topic_out=[{"topic": self.topic, "format": "data/json"}])
-
-    def prepare_publisher(self):
-        if self.enabled:
-            from std_msgs.msg import String
-            self.message = String
-            self.publisher = self.nodes.core.create_publisher(String, self.topic, 10)
-
-    def start(self):
-        with self._lifecycle:
-            if not self.enabled:
-                return
-            try:
-                from rclpy.clock import Clock, ClockType
-                if self._timer is None:
-                    self._timer = self.nodes.robot.create_timer(
-                        0.5, self._publish, clock=Clock(clock_type=ClockType.STEADY_TIME))
-            except Exception as exc:
-                self._start_error = f"回充卡启动失败：{exc}"
-                raise
-            # Exit still needs status tracking if the battery subscription failed.
-            self.ready = self.battery is not None and self.battery.subscribed
-            self.done.clear()
-            self._start_error = None if self.ready else "无 BMS 订阅，仅允许退桩"
-
-    def stop(self):
-        with self._lifecycle:
-            self.done.set()
-            self.ready = False
-            if self._timer is not None:
-                self.nodes.robot.destroy_timer(self._timer)
-                self._timer = None
-        self.status(cached=True)
 
     def _battery_sample(self):
         now = self.clock()
@@ -431,8 +383,8 @@ class AutoCharge:
     def status(self, *, advance=False, cached=False):
         # Only the timer advances the phase. Never wait for TCP in the ROS executor.
         sample = None
-        issue = None if cached else self._publish_error
-        if not cached and self.ready and self._timer is not None:
+        issue = None if cached else self.publish_error
+        if not cached and self.ready and self.monitoring:
             try:
                 sample = self._battery_sample()
             except Exception as exc:
@@ -443,7 +395,7 @@ class AutoCharge:
             # Do not read mutable report buffers while a command owns the lock.
             return dict(ready=self.ready, busy=True, phase="unknown", mode="direct",
                         soft_estop_latched=self.estop.is_set(), attempt=self.attempt,
-                        error=self.error or self._start_error, currents_a=[],
+                        error=self.error or self.start_error, currents_a=[],
                         battery_age_s=None, reports={})
         try:
             if sample is not None:
@@ -494,7 +446,7 @@ class AutoCharge:
                     result["message"] = f"等待退桩完成，机器人仍上报 Charge={charge}"
         self._log_transition(phase)
         return dict(result, phase=phase, soft_estop_latched=self.estop.is_set(), mode="direct", busy=activity is not None,
-                    ready=self.ready, attempt=self.attempt, error=self.error or self._start_error or issue,
+                    ready=self.ready, attempt=self.attempt, error=self.error or self.start_error or issue,
                     currents_a=currents, battery_age_s=None if stamp is None else now - stamp,
                     reports={k: dict(age_s=now-t, raw=v) for k, (t, v) in self.raw.items()})
 
@@ -516,34 +468,7 @@ class AutoCharge:
         except OSError:
             pass  # Output failure must not change the outcome of a physical command.
 
-    def _publish(self):
-        if self.done.is_set():
-            return
-        try:
-            state = self.tick()
-            if state is not None and not self.done.is_set():
-                state.pop("reports", None)  # Raw controller frames are available via status.
-                self.publisher.publish(self.message(data=json.dumps(state)))
-                self._publish_error = None
-        except Exception as exc:
-            self._publish_error = f"publish: {exc}"
-
-    def dispatch(self, action, args):
-        # Canvas lifecycle calls never move the robot or wait on TCP.
-        if not self.enabled:
-            if action in ("info", "start", "stop", "status"):
-                return {"state": "disabled", "ready": False, "message": self._disabled_message()}
-            raise RuntimeError("auto_charge disabled")
-        if action in ("info", "start", "stop"):
-            state = "idle" if action == "stop" or self.done.is_set() else "ready"
-            if state == "ready" and (self._start_error or not self.ready):
-                state = "error"
-            result = {"state": state, **self.status(cached=True)}
-            if action == "stop":
-                result["message"] = _STOP_NOTICE + result.get("message", "")
-            return result
-        if action == "status":
-            return self.status()
+    def command(self, action, args):
         return self.nodes.run_motion(self._command, action, args, allow_while_charging=True,
                                      allow_while_asleep=action == "reset")
 
@@ -567,8 +492,8 @@ class AutoCharge:
             raise ValueError(action)
         if not self.enabled or self.done.is_set():
             raise RuntimeError("auto_charge disabled or unavailable")
-        if not self.ready and (action not in ("cancel", "rearm", "reset") or self._timer is None):
-            raise RuntimeError(self._start_error or "auto_charge unavailable")
+        if not self.ready and (action not in ("cancel", "rearm", "reset") or not self.monitoring):
+            raise RuntimeError(self.start_error or "auto_charge unavailable")
         if action in ("reset", "rearm") and args.get("confirm") is not True:
             raise ValueError("confirm=true required")
         if action == "rearm":
@@ -593,3 +518,101 @@ class AutoCharge:
         if legacy_transport is not None and reply is not None:
             return reply
         return self._state(self._activity())
+
+
+class AutoCharge:
+    """Canvas lifecycle, tool schema and ROS state publication for direct docking."""
+
+    def __init__(self, controller, namespace):
+        self.controller = controller
+        self.topic = f"/{namespace}/lynx_m20/auto_charge/state"
+        self._lifecycle = threading.Lock()
+        self._timer = None
+
+    def _disabled_message(self):
+        if not self.controller.native.enabled:
+            return "M20 Pro 自主充电已停用，请检查 basic_server.enabled 和 auto_charge.enabled。"
+        return ("M20 Pro 自主充电仅供查看。请先按本机充电电流方向设置 auto_charge.current_sign "
+                "为 1 或 -1，再设置 auto_charge.enabled=true 并重启驱动。")
+
+    def get_tool(self):
+        if not self.controller.enabled:
+            return tool("auto_charge", "actuator", self._disabled_message(),
+                        action_schema({"status": ([], "查看停用原因和启用方法")}, {}))
+        schema = action_schema({
+            "status": ([], "查询进桩阶段及电流证据，仅 charging 确认充电"),
+            "dock": (["confirm_at_dock"], "现场确认安全后传 confirm_at_dock=true，随后轮询 status"),
+            "cancel": ([], "取消进桩或退出充电桩，包括遥控器发起的充电"),
+            "reset": (["confirm"], "确认空闲后传 confirm=true 复位控制器"),
+            "rearm": (["confirm"], "现场解除急停并确认周围安全后传 confirm=true，勾选 stand=true 同时请求起立"),
+        }, {"confirm_at_dock": {"type": "boolean"}, "confirm": {"type": "boolean"}})
+        for action in ("dock", "reset", "rearm"):
+            entry = schema["x-action-params"][action]
+            entry["required"] = list(entry["params"])
+        schema["properties"]["stand"] = {"type": "boolean", "default": False,
+                                         "description": "同时起立（会移动机器人，须现场确认已解除急停、姿态正常且周围净空）"}
+        schema["x-action-params"]["rearm"]["params"].append("stand")
+        schema["x-is-dangerous"] = True
+        schema["x-resource"] = "base"
+        return tool("auto_charge", "actuator", "M20 Pro 反光柱桩前直充。" + _STOP_NOTICE, schema,
+                    topic_out=[{"topic": self.topic, "format": "data/json"}])
+
+    def prepare_publisher(self):
+        if self.controller.enabled:
+            from std_msgs.msg import String
+            self.message = String
+            self.publisher = self.controller.nodes.core.create_publisher(String, self.topic, 10)
+
+    def start(self):
+        with self._lifecycle:
+            if not self.controller.enabled:
+                return
+            try:
+                from rclpy.clock import Clock, ClockType
+                if self._timer is None:
+                    self._timer = self.controller.nodes.robot.create_timer(
+                        0.5, self._publish, clock=Clock(clock_type=ClockType.STEADY_TIME))
+            except Exception as exc:
+                self.controller.start_error = f"回充卡启动失败：{exc}"
+                raise
+            self.controller.start_monitoring()
+
+    def stop(self):
+        with self._lifecycle:
+            self.controller.stop_monitoring()
+            if self._timer is not None:
+                self.controller.nodes.robot.destroy_timer(self._timer)
+                self._timer = None
+        self.controller.status(cached=True)
+
+    def _publish(self):
+        if self.controller.done.is_set():
+            return
+        try:
+            state = self.controller.tick()
+            if state is not None and not self.controller.done.is_set():
+                state.pop("reports", None)  # Raw controller frames are available via status.
+                self.publisher.publish(self.message(data=json.dumps(state)))
+                self.controller.publish_error = None
+        except Exception as exc:
+            self.controller.publish_error = f"publish: {exc}"
+
+    def dispatch(self, action, args):
+        # Canvas lifecycle calls never move the robot or wait on TCP.
+        if not self.controller.enabled:
+            if action == "stop":
+                return {"state": "idle", "ready": False}
+            if action in ("info", "start", "status"):
+                return {"state": "disabled", "ready": False, "message": self._disabled_message()}
+            raise RuntimeError("auto_charge disabled")
+        if action in ("info", "start", "stop"):
+            state = "idle" if action == "stop" or self.controller.done.is_set() else "ready"
+            if state == "ready" and (self.controller.start_error or not self.controller.ready):
+                state = "error"
+            result = {"state": state, **self.controller.status(cached=True)}
+            if action == "stop":
+                result["message"] = _STOP_NOTICE + result.get("message", "")
+            return result
+        if action == "status":
+            return self.controller.status()
+        return self.controller.command(action, args)

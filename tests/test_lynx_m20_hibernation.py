@@ -44,7 +44,7 @@ class HibernateCardTests(unittest.TestCase):
         self.native = Mock(enabled=True)
         self.native.read_report.return_value = reply({"ControlUsageMode": 0})
         self.motion = {"state": 4, "age_s": 0.1, "vel_x": 0.0, "vel_y": 0.0, "vel_yaw": 0.0}
-        self.nodes = Mock(native=self.native, is_pro=False, auto_charge=None,
+        self.nodes = Mock(native=self.native, is_pro=False, charging=None,
                           chassis_command_lock=threading.Lock(), sleep_interlock=False,
                           sleep_state_known=True)
         self.nodes.run_motion.side_effect = lambda *args, **kwargs: device.M20Nodes.run_motion(
@@ -323,7 +323,7 @@ class HibernateCardTests(unittest.TestCase):
     def test_sleep_interlock_blocks_docking_but_allows_reset_and_lights(self):
         self.nodes.sleep_interlock = True
         self.native.request.return_value = reply({"ErrorCode": 0})
-        charging = device.M20ChargePlugin(self.nodes)
+        charging = device.M20ChargePlugin(self.nodes, None)
         for action in ("start_charging", "stop_charging"):
             self.assertEqual("sleep_not_cleared", charging.dispatch(action, {})["reason"])
         self.assertEqual([

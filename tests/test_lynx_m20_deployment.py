@@ -131,15 +131,21 @@ class RuntimeIntegrationTests(unittest.TestCase):
             with self.subTest(expose=expose), patch.dict(sys.modules, modules), \
                     patch.object(device, "M20Nodes", return_value=nodes), patch("threading.Thread"):
                 bundle = DriverBundle(device.build_plugins(config, "test", Mock()))
+                from deep_robotics.lynx_m20.auto_charge import AutoCharge
+                auto_charge = next(p for p in bundle.plugins if isinstance(p, AutoCharge))
+                legacy = next(p for p in bundle.plugins if isinstance(p, device.M20ChargePlugin))
+                self.assertIs(auto_charge.controller, nodes.charging)
+                self.assertIs(legacy.controller, nodes.charging)
+                self.assertNotIn(nodes.charging, bundle.plugins)
                 self.assertIn("auto_charge", {t["name"] for t in bundle.get_all_tools()})
                 self.assertEqual(expose, "battery" in {t["name"] for t in bundle.get_all_tools()})
                 with patch.object(nodes.robot, "create_subscription", side_effect=RuntimeError("no BMS")):
                     with self.assertRaisesRegex(RuntimeError, "no BMS"):
                         nodes.battery.start()
-                    nodes.auto_charge.start()
-                    self.assertFalse(nodes.auto_charge.ready)
+                    auto_charge.start()
+                    self.assertFalse(nodes.charging.ready)
                 nodes.battery.start()
-                nodes.auto_charge.start()
+                auto_charge.start()
                 nodes.robot.create_subscription.assert_called_once()
                 receive = nodes.robot.create_subscription.call_args.args[2]
                 slot = SimpleNamespace(current=125, battery_level=52, voltage=7500, remaining_capacity=200,
@@ -148,8 +154,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                    ([slot, None], []), ([slot] * 3, [])):
                     receive(SimpleNamespace(data=data))
                     with patch.object(nodes.battery, "dispatch", side_effect=AssertionError):
-                        self.assertEqual(amps, nodes.auto_charge.status()["currents_a"])
-                nodes.auto_charge.stop()
+                        self.assertEqual(amps, nodes.charging.status()["currents_a"])
+                auto_charge.stop()
                 nodes.battery.stop()
                 nodes.robot.destroy_subscription.assert_called_once()
 
@@ -224,8 +230,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                             sock.assert_not_called()
                                         continue
                                     if name == "auto_charge":
-                                        self.assertTrue(nodes.auto_charge.enabled)
-                                        self.assertEqual(nodes.auto_charge.sign, 1)
+                                        self.assertTrue(nodes.charging.enabled)
+                                        self.assertEqual(nodes.charging.sign, 1)
                                         params = card["inputSchema"]["x-action-params"]
                                         self.assertIn("confirm_at_dock", params["dock"]["params"])
                                         self.assertIn("confirm", params["reset"]["params"])

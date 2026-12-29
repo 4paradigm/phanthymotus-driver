@@ -49,7 +49,7 @@ class FakeNative:
 class FakeNodes:
     run_motion = m20.M20Nodes.run_motion
     send_charge = m20.M20Nodes.send_charge
-    auto_charge = None
+    charging = None
 
     def __init__(self):
         self.native = FakeNative()
@@ -86,7 +86,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes._motion_condition = threading.Condition(threading.Lock())
         nodes._motion_command = None
         nodes._motion_shutdown = False
-        nodes.auto_charge = None
+        nodes.charging = None
         nodes.chassis_command_lock = threading.Lock()
         nodes.sleep_interlock = False
         nodes.sleep_state_known = True
@@ -394,7 +394,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.rtsp_streams = {"camera_front": {"url": "rtsp://robot/front", "format": "video/h265"}}
         nodes.motion_event_topic = "/host/lynx_m20/motion_events"
         plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
-                   m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes),
+                   m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes, None),
                    m20.M20HibernatePlugin(nodes), m20.M20LightsPlugin(nodes),
                    m20.M20ProNavigationPlugin(nodes)]
         bundle = DriverBundle(plugins)
@@ -422,7 +422,7 @@ class LynxM20ContractTests(unittest.TestCase):
         from unittest.mock import Mock
         nodes = FakeNodes()
         nodes.native = Mock()
-        plugin = m20.M20ChargePlugin(nodes)
+        plugin = m20.M20ChargePlugin(nodes, None)
         actions = plugin.get_tool()["inputSchema"]["properties"]["action"]["enum"]
         self.assertEqual({"start_charging", "stop_charging", "reset"}, set(actions))
         for action, value in (("start_charging", 1), ("stop_charging", 0), ("reset", 2)):
@@ -437,7 +437,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes = Mock()
         motion = m20.M20MotionPlugin(nodes).get_tool()
         navigation = m20.M20ProNavigationPlugin(nodes).get_tool()
-        charging = m20.M20ChargePlugin(nodes).get_tool()
+        charging = m20.M20ChargePlugin(nodes, None).get_tool()
         hibernation = m20.M20HibernatePlugin(nodes).get_tool()
         self.assertEqual("base", motion["inputSchema"]["x-resource"])
         self.assertEqual(["base", "map"], navigation["inputSchema"]["x-resource"])
