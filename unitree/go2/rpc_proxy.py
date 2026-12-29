@@ -10,7 +10,9 @@ Sport has its own worker so slow calls such as snapshots cannot delay Move or
 StopMove. All other clients share a second worker.
 """
 
+from collections import deque
 import multiprocessing
+import queue
 import threading
 import time
 
@@ -18,14 +20,32 @@ import time
 DEFAULT_RPC_TIMEOUT_S = 15.0
 
 
-def _execute_rpc(client, cmd, cmd_queue):
+def _next_command(cmd_queue, pending):
+    """Pop the next command after draining already-queued items into `pending`.
+
+    Draining into a worker-local deque lets the worker check whether a newer
+    command is waiting without calling `multiprocessing.Queue.empty()`, which
+    Python documents as unreliable.
+    """
+    if not pending:
+        pending.append(cmd_queue.get())
+    while True:
+        try:
+            pending.append(cmd_queue.get_nowait())
+        except queue.Empty:
+            break
+    return pending.popleft()
+
+
+def _execute_rpc(client, cmd, has_newer=False):
     """Run one SDK method and return its paired reply."""
     method = cmd.get("method")
     if cmd["client"] == "sport":
         remaining = cmd["deadline"] - time.monotonic()
         if remaining <= 0:
-            # Never drop an emergency Damp behind later commands; coalesce expired StopMove to the last one.
-            if method != "Damp" and (method != "StopMove" or not cmd_queue.empty()):
+            # Never drop an emergency Damp behind later commands; coalesce expired
+            # StopMove only when another command is already queued behind it.
+            if method != "Damp" and (method != "StopMove" or has_newer):
                 return {"id": cmd["id"], "error": "request expired", "expired": True}
             timeout = 0.5
         else:
@@ -95,14 +115,16 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
     time.sleep(0.5)
     print(f"[RpcWorker] ready (Go2: {', '.join(clients)})", flush=True)
 
+    pending = deque()
     while True:
         try:
-            cmd = cmd_queue.get()
+            cmd = _next_command(cmd_queue, pending)
         except Exception:
             break
         if cmd is None:
             break
 
+        has_newer = any(item is not None for item in pending)
         request_id = cmd["id"]
         client_name = cmd.get("client")
 
@@ -139,7 +161,7 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
                 result_queue.put({"id": request_id, "result": 0})
                 continue
 
-            result_queue.put(_execute_rpc(client, cmd, cmd_queue))
+            result_queue.put(_execute_rpc(client, cmd, has_newer=has_newer))
         except Exception as e:
             result_queue.put({"id": request_id, "error": str(e)})
 

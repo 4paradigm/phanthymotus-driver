@@ -1595,7 +1595,8 @@ class SpatialPlugin:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
-            self._nav_executing = False
+            with self._nav_state_lock:
+                self._nav_executing = False
             return {"state": "idle"}
         if action == "info":
             tool_name = args.get('_tool_name', '')

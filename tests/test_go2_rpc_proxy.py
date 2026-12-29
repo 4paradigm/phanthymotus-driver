@@ -1,5 +1,6 @@
 """Go2 RPC request pairing without spawning workers or loading the SDK."""
 
+from collections import deque
 import queue
 import threading
 import time
@@ -22,7 +23,7 @@ def test_expired_move_returns_a_quiet_error_without_running(proxy, capsys):
     client = mock.Mock()
     cmd = {"id": 1, "client": "sport", "method": "Move",
            "args": (0.1, 0, 0), "deadline": time.monotonic() - 1}
-    reply = rpc_proxy._execute_rpc(client, cmd, queue.Queue())
+    reply = rpc_proxy._execute_rpc(client, cmd, has_newer=False)
     assert reply["id"] == 1 and "error" in reply
     proxy._sport._result_q.get.return_value = reply
     assert proxy.Move(0.1, 0, 0, timeout=0.5) == 3104
@@ -35,23 +36,46 @@ def test_only_the_last_expired_stop_move_runs():
     client.StopMove.return_value = 0
     commands = queue.Queue()
     stale = {"id": 1, "client": "sport", "method": "StopMove", "deadline": time.monotonic() - 1}
+    commands.put(stale)
     commands.put({**stale, "id": 2})
-    reply = rpc_proxy._execute_rpc(client, stale, commands)
+    pending = deque()
+
+    first = rpc_proxy._next_command(commands, pending)
+    reply = rpc_proxy._execute_rpc(client, first, has_newer=any(item is not None for item in pending))
     assert reply["id"] == 1 and "error" in reply
     assert client.mock_calls == []
 
-    assert rpc_proxy._execute_rpc(client, commands.get_nowait(), commands) == {"id": 2, "result": 0}
+    second = rpc_proxy._next_command(commands, pending)
+    assert rpc_proxy._execute_rpc(
+        client, second, has_newer=any(item is not None for item in pending)) == {"id": 2, "result": 0}
     assert client.mock_calls == [mock.call.SetTimeout(0.5), mock.call.StopMove()]
+
+
+def test_expired_stop_move_runs_even_if_queue_empty_lies_or_shutdown_follows():
+    class LyingEmptyQueue(queue.Queue):
+        def empty(self):
+            return False
+
+    client = mock.Mock()
+    client.StopMove.return_value = 0
+    commands = LyingEmptyQueue()
+    commands.put({"id": 1, "client": "sport", "method": "StopMove", "deadline": time.monotonic() - 1})
+    commands.put(None)  # shutdown sentinel behind the expired StopMove
+    pending = deque()
+
+    cmd = rpc_proxy._next_command(commands, pending)
+    has_newer = any(item is not None for item in pending)
+    assert has_newer is False
+    assert rpc_proxy._execute_rpc(client, cmd, has_newer=has_newer) == {"id": 1, "result": 0}
+    assert client.mock_calls == [mock.call.SetTimeout(0.5), mock.call.StopMove()]
+    assert rpc_proxy._next_command(commands, pending) is None
 
 
 def test_expired_damp_runs_even_when_another_command_is_queued():
     client = mock.Mock()
     client.Damp.return_value = 0
-    commands = queue.Queue()
     damp = {"id": 1, "client": "sport", "method": "Damp", "deadline": time.monotonic() - 1}
-    commands.put({"id": 2, "client": "sport", "method": "Move", "args": (0.2, 0, 0),
-                  "deadline": time.monotonic() + 10})
-    assert rpc_proxy._execute_rpc(client, damp, commands) == {"id": 1, "result": 0}
+    assert rpc_proxy._execute_rpc(client, damp, has_newer=True) == {"id": 1, "result": 0}
     assert client.mock_calls == [mock.call.SetTimeout(0.5), mock.call.Damp()]
 
 
@@ -60,7 +84,7 @@ def test_sport_timeout_uses_remaining_time_and_resets_for_default_call(proxy):
     client.StopMove.return_value = client.StandUp.return_value = 0
     commands = proxy._sport._cmd_q
     proxy._sport._result_q.get.side_effect = lambda timeout: rpc_proxy._execute_rpc(
-        client, commands.get_nowait(), commands)
+        client, commands.get_nowait(), has_newer=False)
     with mock.patch.object(rpc_proxy, "time") as clock:
         clock.monotonic.side_effect = [10, 10, 10.375, 11, 11, 11]
         assert proxy.StopMove(timeout=0.5) == 0
@@ -81,9 +105,11 @@ def test_lost_stop_reply_only_blocks_one_caller_timeout(proxy):
         return 0
 
     def worker():
+        pending = deque()
         for _ in range(2):
-            cmd = commands.get(timeout=1)
-            proxy._sport._result_q.put(rpc_proxy._execute_rpc(client, cmd, commands))
+            cmd = rpc_proxy._next_command(commands, pending)
+            has_newer = any(item is not None for item in pending)
+            proxy._sport._result_q.put(rpc_proxy._execute_rpc(client, cmd, has_newer=has_newer))
 
     client.StopMove.side_effect = stop_move
     thread = threading.Thread(target=worker, daemon=True)
@@ -100,7 +126,7 @@ def test_expired_other_lane_move_still_runs_without_setting_timeout():
     client.Move.return_value = 42
     cmd = {"id": 7, "client": "obstacles_avoid", "method": "Move",
            "args": (0.1, 0, 0), "deadline": time.monotonic() - 1}
-    assert rpc_proxy._execute_rpc(client, cmd, queue.Queue()) == {"id": 7, "result": 42}
+    assert rpc_proxy._execute_rpc(client, cmd, has_newer=False) == {"id": 7, "result": 42}
     assert client.mock_calls == [mock.call.Move(0.1, 0, 0)]
 
 

@@ -835,6 +835,9 @@ class LocoPlugin:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            # Lifecycle stop for `loco` only: halts loco's own active/latched moves
+            # without taking chassis ownership from `loco_servo` (use `stop_move`
+            # or `loco_servo.pause`/`stop` to halt a streaming policy).
             with self._continuous_move_lock:
                 active = self._continuous_move_stop is not None or self._latched_moving
             if active:
@@ -1110,6 +1113,8 @@ class ObstaclesAvoidPlugin:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            # Lifecycle stop for `obstacles_avoid` only: halts its own latched move
+            # without taking chassis ownership from `loco_servo`.
             if self._latched_moving:
                 ret = self._proxy.OA_Move(0.0, 0.0, 0.0)
                 if ret != 0:
