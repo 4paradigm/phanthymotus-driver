@@ -58,6 +58,10 @@ MAX_RECORDING_S = 500
 # How long to wait for the motion system to say a task has ended, for the
 # tasks that begin and end lead-through. Estimated; no Y1 teach measurements yet.
 TASK_TIMEOUT_S = 30
+# The factory preset that puts both arms down, and how long the factory preset
+# card allows a workflow of its own to take.
+HOME_PRESET = 'avatar/avatar_downward'
+HOME_TIMEOUT_S = 280.0
 # How long to wait for the hand-guiding session on the motion board to start and
 # say its rest measurement is done. Estimated: the torque observer answers at
 # 10 Hz, the rest is 25 samples, and the board has to unpack and compile first.
@@ -257,13 +261,15 @@ class Robot:
     def run_move(self, angles, cancel):
         self.require_protected_playback()
 
-    def run_task(self, task, cancel=None):
+    def run_task(self, task, cancel=None, timeout_s=None):
         """Run one task of the motion system and wait for it to end. Returns how it ended.
 
         The task is asked for by its name there. What comes back is the state
         the motion system reported: succeeded, failed or stopped.
         """
-        return self._run('cruzr_teach_' + uuid4().hex, skill(task), TASK_TIMEOUT_S + 5, cancel,
+        timeout = TASK_TIMEOUT_S if timeout_s is None else timeout_s
+        wait = timeout + 5
+        return self._run('cruzr_teach_' + uuid4().hex, skill(task, timeout), wait, cancel,
                          leaving=any(task == pair[1] for pair in LEAD_THROUGH.values()))
 
     def _run(self, ident, instruction, wait_s, cancel, leaving=False):
@@ -486,7 +492,7 @@ class TeachCard:
     lead-through has been asked to end and the motion system has answered
     that it ended, and when a playback has finished or been stopped.
     """
-    MOTION_ACTIONS = ('start_trajectory', 'play')
+    MOTION_ACTIONS = ('start_trajectory', 'play', 'home')
 
     def __init__(self, config, worker, gate, store=None, clock=time.monotonic, urdf=None, notify=None,
                  follower_factory=None):
@@ -541,6 +547,7 @@ class TeachCard:
                                  '让手臂进入牵引状态并开始录制关节角度。由操作者牵引手臂完成动作，再执行 stop_trajectory。mode=follow 时手臂留在位置控制下、目标随手推动，每次一条手臂。会改变手臂的状态。'),
             'stop_trajectory': ([], '请求结束录制；使用 info 确认退出结果。'),
             'play': (['name', 'speed'], '检查轨迹；原厂保护和限速尚未验证，真机回放禁用。'),
+            'home': ([], '把双臂移到原厂 Arms down（avatar/avatar_downward）复位预置；不是硬件归零。会改变手臂状态。'),
             'stop_motion': ([], '请求停止回放或录制，不是急停；使用 info 确认退出结果。'),
             'delete_trajectory': (['name'], '删除一条已录制的轨迹。'),
             'start': ([], '启动卡片：开始读取关节角度。不产生运动。'),
@@ -552,8 +559,8 @@ class TeachCard:
                       'description': '轨迹的名称，1 到 40 个字母、数字、- 或 _，以字母或数字开头。录制时不能与已有轨迹重名。'},
              'side': {'type': 'string', 'enum': ['left', 'right', 'both'], 'default': 'left',
                       'description': '哪条手臂进入牵引：left 左臂，right 右臂，both 双臂（follow 模式只支持单臂）。'},
-             'mode': {'type': 'string', 'enum': ['lead_through', 'follow'], 'default': 'lead_through',
-                      'description': 'lead_through: 原厂牵引任务；follow: 位置控制下随手推动，每次一条手臂。'},
+             'mode': {'type': 'string', 'enum': ['lead_through', 'follow'], 'default': 'follow',
+                      'description': 'follow（默认）: 位置控制下随手推动，每次一条手臂；lead_through: 原厂牵引任务。'},
              'speed': {'type': 'string', 'enum': list(SPEEDS), 'default': '1x',
                        'description': '采样点之间的等待倍率，不限制机械臂速度。'}})
         _motion_schema(schema, self.MOTION_ACTIONS)
@@ -638,7 +645,7 @@ class TeachCard:
                         raise TeachError('stop the recording or playback before deleting a trajectory')
                     record = self.store.delete(args.get('name'))
                     return {'state': 'ready', 'deleted': summary(record)}
-            if action in ('start_trajectory', 'play'):
+            if action in ('start_trajectory', 'play', 'home'):
                 _require_confirmation(args)
                 with self.lock:
                     if self.held:
@@ -676,6 +683,9 @@ class TeachCard:
             if action == 'start_trajectory':
                 result = self._begin_recording(args)
                 status = 'completed'
+            elif action == 'home':
+                result = self._home(args)
+                status = 'completed'
             else:
                 result = self._play(args)
                 status = 'completed'
@@ -712,7 +722,7 @@ class TeachCard:
         """
         name = self.store.check_name(args.get('name'))
         self.store.check_new(name)
-        mode = args.get('mode', 'lead_through')
+        mode = args.get('mode', 'follow')
         arms = _arms_of(args.get('side', 'left'))
         if self.collision_model is None:
             raise TeachError('arm_model_unavailable:' + str(self.arm_model_error))
@@ -1118,6 +1128,14 @@ class TeachCard:
         self._check_cancel()
         return {'result': 'played', 'name': name, 'speed': speed_name, 'point_count': len(points),
                 'recorded_s': times_ms[-1] / 1000, 'took_s': round(self.clock() - began, 3)}
+
+    def _home(self, args):
+        """Put both arms down with the factory preset; the factory keeps its own collision and limit checks."""
+        self.robot.check_safety()
+        self._check_cancel()
+        self.robot.run_task(HOME_PRESET, self.cancel, timeout_s=HOME_TIMEOUT_S)
+        self._check_cancel()
+        return {'result': 'home', 'preset': HOME_PRESET}
 
     def _check_the_way(self, arms, step, now=None, lift=None):
         """Whether the arms may go from where they are to the angles in `step`.

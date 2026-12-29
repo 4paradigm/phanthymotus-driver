@@ -368,7 +368,8 @@ class TeachCardTests(unittest.TestCase):
         self.fail('the action did not end')
 
     def start_recording(self, name='pick', side='left'):
-        reply = self.card.dispatch('start_trajectory', {'name': name, 'side': side, 'confirm_motion': True})
+        reply = self.card.dispatch('start_trajectory', {'name': name, 'side': side, 'mode': 'lead_through',
+                                                        'confirm_motion': True})
         self.assertEqual('running', reply['state'], reply)
         deadline = time.time() + 5
         while self.card.active is not None and time.time() < deadline:
@@ -379,13 +380,26 @@ class TeachCardTests(unittest.TestCase):
         definition = CanvasCard(self.card).get_tool()
         schema = definition['inputSchema']
         actions = schema['x-action-params']
-        for name in ('start_trajectory', 'stop_trajectory', 'play', 'stop_motion', 'delete_trajectory', 'list_trajectories', 'info'):
+        for name in ('start_trajectory', 'stop_trajectory', 'play', 'home', 'stop_motion', 'delete_trajectory',
+                     'list_trajectories', 'info'):
             self.assertIn(name, actions)
         self.assertEqual('error', self.card.dispatch('start_trajectory', {'name': 'pick'})['state'])
         self.assertEqual('error', self.card.dispatch('play', {'name': 'pick'})['state'])
         self.assertEqual('confirm_motion=true is required for physical motion',
                          self.card.dispatch('start_trajectory', {'name': 'pick'})['error'])
         self.assertEqual([], self.worker.tasks_asked_for())
+
+    def test_home_runs_the_factory_arms_down_preset(self):
+        self.assertEqual('error', self.card.dispatch('home', {})['state'])
+        self.assertEqual([], self.worker.tasks_asked_for())
+        reply = self.card.dispatch('home', {'confirm_motion': True})
+        self.assertEqual('running', reply['state'], reply)
+        latest = self.wait_for(reply['action_id'])
+        self.assertEqual('completed', latest['status'], latest)
+        self.assertEqual('home', latest['result']['result'])
+        self.assertEqual('avatar/avatar_downward', latest['result']['preset'])
+        self.assertEqual(['avatar/avatar_downward'], self.worker.tasks_asked_for())
+        self.assertIsNone(self.gate.owner)
 
     def test_recording_begins_with_lead_through_and_the_arm_is_kept_until_it_is_asked_to_end(self):
         ended = self.start_recording('pick')
@@ -1214,7 +1228,7 @@ class HandGuidingTests(unittest.TestCase):
     def test_the_schema_offers_the_position_control_mode(self):
         schema = CanvasCard(self.card).get_tool()['inputSchema']
         self.assertEqual(['lead_through', 'follow'], schema['properties']['mode']['enum'])
-        self.assertEqual('lead_through', schema['properties']['mode']['default'])
+        self.assertEqual('follow', schema['properties']['mode']['default'])
         self.assertIn('mode', schema['x-action-params']['start_trajectory']['params'])
 
     def test_hand_guiding_runs_on_the_board_and_keeps_the_arm_until_it_ends(self):
