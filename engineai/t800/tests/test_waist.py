@@ -24,6 +24,7 @@ class WaistTests(unittest.TestCase):
         with patch.dict(sys.modules, {"device": self.device}):
             self.bundle = T800DeviceBundle(dict(CONFIG, plugins=plugins), "robot", FakeRos())
             import waist
+        self.waist = waist
         self.card = next(p for p in self.bundle._plugins if isinstance(p, waist.WaistPlugin))
         self.state = self.card.state
         self.plan = self.card.planner
@@ -120,6 +121,15 @@ class WaistTests(unittest.TestCase):
         self.assertFalse(self.call("status")["armed"])
         self.assertIn("error", self.call("center", confirm=True))
         self.assertFalse(self.plan._publisher.messages)
+
+    def test_center_rejects_angle_before_pausing_or_publishing(self):
+        with patch.object(self.card, "pause_streams") as pause:
+            for value in (20, 0, None):
+                result = self.call("center", angle_deg=value, confirm=True)
+                self.assertIn("angle_deg", result["error"])
+            pause.assert_not_called()
+        self.assertFalse(self.plan._publisher.messages)
+        self.assertIsNone(self.plan.head_status()["owner"])
 
     def test_restart_routes_receipts_only_to_started_plugins(self):
         self.bundle.stop_all()
@@ -620,6 +630,39 @@ class WaistTests(unittest.TestCase):
         self.assertEqual(len(self.plan._publisher.messages), published)
         self.assertEqual(len(self.reports), 1)
         self.assertFalse(self.call("status")["armed"])
+
+    def test_shutdown_does_not_wait_for_blocked_acp_or_replay_on_restart(self):
+        release = threading.Event()
+
+        def delayed_notify(*args):
+            self.done.set()
+            release.wait(3)
+            return False
+
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.1))
+        worker = self.card.worker
+        with patch.object(self.waist, "_t800_acp_notify", side_effect=delayed_notify) as notify:
+            try:
+                started = time.monotonic()
+                self.card.stop()
+                self.assertLess(time.monotonic() - started, 2)
+                self.assertTrue(self.done.is_set())
+                self.assertTrue(worker.is_alive())
+                self.assertEqual(self.card.last["state"], "error")
+                self.assertFalse(self.card.last["settled"])
+                self.assertEqual(self.plan.head_status()["owner"], "waist")
+                self.card.start()
+                self.assertIn("error", self.call("start"))
+                self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.1))
+                self.settle(1)
+                self.assertEqual(len(self.plan._publisher.messages), 2)
+            finally:
+                release.set()
+                worker.join(1)
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(self.card.last["acp_sent"])
+            notify.assert_called_once()
 
     def test_repeated_source_stamp_cannot_prove_settling(self):
         rid = self.begin()["request_id"]

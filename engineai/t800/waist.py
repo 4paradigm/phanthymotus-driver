@@ -19,6 +19,7 @@ MAX_CENTER_TRAVEL_DEG = 2 * LIMIT_DEG
 MAX_MEAN_DEG_S = 10
 MAX_AGE_S = 0.2
 MAX_TILT_RAD = math.radians(8)
+START_LEG_SPEED_RAD_S = 0.2
 STILL_RAD_S = 0.03
 TOLERANCE_DEG = 1.0
 NORMAL_RANGE_DEG = LIMIT_DEG + TOLERANCE_DEG
@@ -26,6 +27,9 @@ NORMAL_RANGE_DEG = LIMIT_DEG + TOLERANCE_DEG
 # the reported speed and its implied maximum displacement over that window.
 SETTLE_S = 0.3
 STOP_TIMEOUT_S = 3.0
+# After stop confirmation, reserve one second for the local Core receipt.
+# The remaining shutdown time belongs to the other plugins and ROS.
+SHUTDOWN_ACK_WAIT_S = 1.0
 ARRIVAL_GRACE_S = 3.0
 MCP_REPLY_TIMEOUT_S = 2.0
 NO_PROGRESS_S = 1.5
@@ -122,7 +126,7 @@ class WaistPlugin:
         schema = action_schema(_with_lifecycle({
             "start": ([], "启动本次会话，配置允许时启用腰部控制"),
             "set_angle": (["angle_deg", "duration_s", "confirm"], "按标定中位指定绝对腰角"),
-            "center": (["duration_s", "confirm"], f"仅将腰部偏航回到零位，最大回正行程 {MAX_CENTER_TRAVEL_DEG}°"),
+            "center": (["duration_s", "confirm"], f"回到零位，无角度参数，最大回正行程 {MAX_CENTER_TRAVEL_DEG}°"),
             "status": ([], "查询实测角度、模式、当前动作和最近结果"),
             "stop": ([], "停用并取消本卡动作，等待规划器与腰部停稳反馈"),
         }), {
@@ -134,6 +138,7 @@ class WaistPlugin:
         }, "T800 腰部转动", completion=(["set_angle", "center"], 30))
         schema["allOf"] = [
             {"if": {"properties": {"action": {"const": "set_angle"}}}, "then": {"required": ["angle_deg"]}},
+            {"if": {"properties": {"action": {"const": "center"}}}, "then": {"not": {"required": ["angle_deg"]}}},
             {"if": {"properties": {"action": {"enum": ["set_angle", "center"]}}},
              "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}}},
         ]
@@ -146,11 +151,12 @@ class WaistPlugin:
     def start(self):
         with self.admission_lock:
             self.armed = False
-            self.closed = False
-            # Teardown can time out before the last stop is confirmed.
-            # Resume observation only, keeping the lease until feedback arrives.
-            if self.active and not self.worker.is_alive():
+            # A previous observer may still be waiting for an ACP response.
+            # Resume stop confirmation without depending on that network call.
+            if self.closed and self.active:
+                self.active.stable_since = None
                 self._start_monitor(self.active)
+            self.closed = False
 
     def _start_monitor(self, move):
         worker = threading.Thread(target=self._monitor, args=(move,), daemon=True, name="waist")
@@ -162,9 +168,17 @@ class WaistPlugin:
             self.closed = True
             self.halt()
             worker = self.worker
+            action_id = self.active.action_id if self.active else self.last.get("action_id")
+            # stop_all() calls halt() first. Credit time already spent stopping.
+            remaining = 0.0
+            if self.active and self.active.cancelling is not None:
+                remaining = max(0.0, self.active.cancelling + STOP_TIMEOUT_S - time.monotonic())
         if worker:
-            # _t800_acp_notify uses a 5 s HTTP timeout. Allow 0.5 s for teardown.
-            worker.join(timeout=STOP_TIMEOUT_S + 5.5)
+            worker.join(timeout=remaining + SHUTDOWN_ACK_WAIT_S)
+            if worker.is_alive():
+                logging.getLogger(__name__).warning(
+                    "[waist] shutdown wait expired, terminal delivery unconfirmed: action_id=%s", action_id,
+                )
 
     def motion_active(self):
         return self.active is not None
@@ -216,7 +230,7 @@ class WaistPlugin:
             return "call waist.start before moving"
         if abs(sample[1]) > STILL_RAD_S:
             return "waist is moving"
-        if any(not abs(j["dq"]) <= 0.2 for j in frame["joints"][:INDEX]):
+        if any(not abs(j["dq"]) <= START_LEG_SPEED_RAD_S for j in frame["joints"][:INDEX]):
             return "leg feedback unavailable or robot moving"
         if not _t800_acp_status()["configured"]:
             return "ACP transport unavailable"
@@ -270,6 +284,8 @@ class WaistPlugin:
                 return result
         if action not in ("set_angle", "center"):
             return {"error": f"unknown waist action: {action}"}
+        if action == "center" and "angle_deg" in args:
+            return {"error": "center takes no angle_deg, use set_angle for an explicit target"}
         target = 0 if action == "center" else args.get("angle_deg")
         duration = args.get("duration_s", 1.5)
         if args.get("confirm") is not True:
@@ -367,7 +383,7 @@ class WaistPlugin:
             move.cancelling = time.monotonic()
             move.stable_since = None
             move.waiting_for = "planner"
-        if move.cancel_sent_at is not None and not move.reported:
+        if move.cancel_sent_at is not None and (not move.reported or self.closed):
             return
         try:
             result = self.planner.cancel_waist(move.request_id)
@@ -424,7 +440,9 @@ class WaistPlugin:
         while True:
             report = None
             with self.admission_lock:
-                if self.active is not move:
+                # On restart, an old ACP call can finish after a new observer
+                # took over the same unconfirmed move.
+                if self.worker is not threading.current_thread() or self.active is not move:
                     return
                 try:
                     move.waiting_for, angle = self._observe(move)
