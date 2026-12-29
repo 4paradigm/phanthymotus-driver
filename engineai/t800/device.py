@@ -7064,6 +7064,10 @@ class ControlledSpatialPlugin:
     _NAV_SPEED_MAX_M_S = 0.8              # 保守初估：用户可调速度上限（<= 默认 max_vx=2.0 的 40%）
     _NAV_K_LINEAR = 0.5                   # 保守初估 P 增益 (s^-1)：1m 误差给 0.5 m/s，待真机调优
     _NAV_K_YAW = 1.0                      # 保守初估 P 增益 (s^-1)：待真机原地转向阻尼标定
+    # Tag-only terminal commands. Provisional floors above the commands
+    # reconstructed from stalled poses. Always respect the original caps.
+    _TAG_APPROACH_MIN_M_S = 0.20
+    _TAG_ALIGN_MIN_RAD_S = 0.35
     _NAV_TURN_THRESHOLD_RAD = 0.5         # 保守初估 (~28.6°)：偏航过大时先原地转向对准
     _NAV_ARRIVAL_HYSTERESIS_STEPS = 2     # 设计约束：至少 2 帧递增时间戳观测均达标，防单帧抖动误判
     _NAV_STALL_DISTANCE_EPSILON_M = 0.05 # 保守初估：5cm 平移进度阈值，待真机标定
@@ -7851,7 +7855,7 @@ class ControlledSpatialPlugin:
             "y": float(poi["y"]),
             "yaw": float(poi.get("yaw", 0.0)),
         }
-        return self._start_navigation(target, tag_name, args)
+        return self._start_navigation(target, tag_name, args, is_tag=True)
 
     def _navigate_to_pose(self, args: dict) -> dict:
         active_map = self._active_map
@@ -7869,7 +7873,7 @@ class ControlledSpatialPlugin:
             target, f"pose({target['x']:g},{target['y']:g})", args
         )
 
-    def _start_navigation(self, target: dict, label: str, args: dict) -> dict:
+    def _start_navigation(self, target: dict, label: str, args: dict, *, is_tag=False) -> dict:
         if self._locomotion is None:
             return {
                 "error": "locomotion card is disabled; "
@@ -7923,6 +7927,7 @@ class ControlledSpatialPlugin:
                     "speed": effective_speed,
                     "max_turn": effective_turn,
                     "label": label,
+                    "is_tag": is_tag,
                 },),
                 daemon=True,
                 name="t800-controlled-spatial-nav",
@@ -7979,8 +7984,16 @@ class ControlledSpatialPlugin:
 
     def _navigate_steps(self, nav: dict) -> dict:
         target = nav["target"]
+        is_tag = nav["is_tag"]
+        radius = self._nav_arrival_radius_m
+        yaw_tolerance = self._nav_yaw_tolerance_rad
+        min_forward = self._nav_min_speed_m_s
+        if is_tag:
+            min_forward = max(min_forward, self._TAG_APPROACH_MIN_M_S)
         deadline = time.monotonic() + self._nav_timeout_s
-        last_arrival_stamp = None
+        last_stamp = None
+        was_in_position = False
+        hold = False
         stall_pose: dict | None = None
         stall_since = time.monotonic()
         arrival_steps = 0
@@ -8008,25 +8021,32 @@ class ControlledSpatialPlugin:
             yaw_error = self._wrap_angle(target["yaw"] - pose["yaw"])
 
             max_turn = nav.get("max_turn", self._nav_max_turn_rad_s)
-            if dist <= self._nav_arrival_radius_m:
-                if abs(yaw_error) <= self._nav_yaw_tolerance_rad:
-                    # A controller tick is not a new odometry observation.
-                    if odom_stamp != last_arrival_stamp:
-                        arrival_steps += 1
-                        last_arrival_stamp = odom_stamp
-                    if arrival_steps >= self._NAV_ARRIVAL_HYSTERESIS_STEPS:
-                        return {
-                            "status": "completed",
-                            "pose": pose,
-                            "distance": round(dist, 3),
-                        }
-                    vx = vy = vyaw = 0.0
-                else:
-                    arrival_steps = 0
-                    vyaw = clamp(self._NAV_K_YAW * yaw_error, -max_turn, max_turn)
-                    vx = vy = 0.0
+            in_position = dist <= radius
+            arrived = in_position and abs(yaw_error) <= yaw_tolerance
+            if odom_stamp != last_stamp:
+                # A single outlying tag sample must not restart translation
+                # during final rotation or restart rotation after braking.
+                hold = is_tag and (
+                    (was_in_position and not in_position) or (arrival_steps > 0 and not arrived)
+                )
+                was_in_position = in_position
+                last_stamp = odom_stamp
+                arrival_steps = arrival_steps + 1 if arrived else 0
+            if arrival_steps >= self._NAV_ARRIVAL_HYSTERESIS_STEPS:
+                return {
+                    "status": "completed",
+                    "pose": pose,
+                    "distance": round(dist, 3),
+                }
+            if arrived or hold:
+                vx = vy = vyaw = 0.0
+            elif in_position:
+                turn = self._NAV_K_YAW * abs(yaw_error)
+                if is_tag:
+                    turn = max(turn, self._TAG_ALIGN_MIN_RAD_S)
+                vyaw = math.copysign(min(turn, max_turn), yaw_error)
+                vx = vy = 0.0
             else:
-                arrival_steps = 0
                 heading_error = self._wrap_angle(
                     math.atan2(target["y"] - pose["y"], target["x"] - pose["x"]) - pose["yaw"]
                 )
@@ -8035,8 +8055,13 @@ class ControlledSpatialPlugin:
                     vyaw = clamp(self._NAV_K_YAW * heading_error, -max_turn, max_turn)
                     vx = vy = 0.0
                 else:
-                    vx = min(max(self._NAV_K_LINEAR * dist, self._nav_min_speed_m_s), nav["speed"])
+                    vx = min(max(self._NAV_K_LINEAR * dist, min_forward), nav["speed"])
                     vyaw = clamp(self._NAV_K_YAW * heading_error, -max_turn, max_turn)
+                    # Close enough to cross the inner half of the arrival
+                    # circle on this heading: avoid steering on noisy bearings.
+                    if (is_tag and dist <= 1.5 * radius
+                            and dist * abs(math.sin(heading_error)) <= .5 * radius):
+                        vyaw = 0.0
                     vy = 0.0
 
             # 失速检测：有速度指令但位姿（平移或朝向）长时间不动视为受阻

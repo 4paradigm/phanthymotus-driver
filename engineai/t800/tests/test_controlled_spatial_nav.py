@@ -266,6 +266,87 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         self.assertTrue(self.wait_for_navigation_end())
         self.assertEqual(["completed"], self.notifier.statuses(result["action_id"]))
 
+    def _start_tag(self, loco, x, yaw, **config):
+        spatial = self.make_spatial(locomotion=loco, **config)
+        spatial._active_map = "map"
+        spatial._db.add_poi(name="goal", map_name="map", description="",
+                            x=x, y=0., z=0., yaw=yaw)
+        loco.publish_pose(0., 0., 0.)
+        result = spatial.dispatch("navigate_to_tag", {"tag_name": "goal", "speed": .2})
+        self.assertEqual("navigating", result["status"])
+        return result["action_id"]
+
+    def test_tag_terminal_commands_clear_simulated_dead_zones_without_relaxing_goal(self):
+        class DeadZoneLoco(SimulatedLocomotion):
+            def _advance(self, args):
+                args = dict(args)
+                if abs(args["vx"]) < .17:
+                    args["vx"] = 0.
+                if abs(args["vyaw"]) < .33:
+                    args["vyaw"] = 0.
+                super()._advance(args)
+
+        loco = DeadZoneLoco(None)
+        action = self._start_tag(loco, .331, -2.4, nav_stall_timeout_s=.4)
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["completed"], self.notifier.statuses(action))
+        self.assertEqual([.2], [m["vx"] for m in loco.moves if m["vx"]])
+        turns = [m for m in loco.moves if m["vyaw"]]
+        self.assertTrue(turns)
+        self.assertTrue(all(m["vx"] == 0 and -.6 <= m["vyaw"] <= -.35 for m in turns))
+        pose = self.spatial._last_navigation["pose"]
+        self.assertLessEqual(math.hypot(.331 - pose["x"], pose["y"]), .30)
+        self.assertLessEqual(abs(-2.4 - pose["yaw"]), .15)
+        self.assertEqual(1, loco.halt_count)
+
+    def test_tag_single_outliers_and_duplicate_stamps_do_not_trigger_correction(self):
+        loco = SimulatedLocomotion(None)
+        # Two isolated excursions. Repeated controller ticks without fresh
+        # odometry must neither resume motion nor count as arrival.
+        samples = iter([(-.02, 0.), None, (0., 0.), (0., .16), None, (0., 0.), (0., 0.)])
+        def advance(args):
+            sample = next(samples)
+            if sample:
+                loco.publish_pose(sample[0], 0., sample[1])
+        loco._advance = advance
+        action = self._start_tag(loco, .29, 0.)
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["completed"], self.notifier.statuses(action))
+        self.assertEqual(7, len(loco.moves))
+        self.assertTrue(all(m["vx"] == m["vy"] == m["vyaw"] == 0 for m in loco.moves))
+
+    def test_tag_persistent_drift_resumes_correction_with_loco_limits(self):
+        loco = SimulatedLocomotion(None, limits=(.16, .1, .22))
+        samples = iter([(-.03, 0.), (-.03, 0.), (0., .17), (0., .10), (0., .10)])
+        def advance(args):
+            x, yaw = next(samples)
+            loco.publish_pose(x, 0., yaw)
+        loco._advance = advance
+        action = self._start_tag(loco, .29, 0.)
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["completed"], self.notifier.statuses(action))
+        self.assertEqual([0., 0., .16, 0., 0.], [m["vx"] for m in loco.moves])
+        self.assertEqual([0., 0., 0., -.22, 0.], [m["vyaw"] for m in loco.moves])
+
+    def test_tag_no_progress_near_goal_is_not_success(self):
+        loco = SimulatedLocomotion(None, advance_pose=False)
+        action = self._start_tag(loco, .31, 0., nav_stall_timeout_s=.1)
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["error"], self.notifier.statuses(action))
+        self.assertIn("stalled", self.spatial._last_navigation["error"])
+        self.assertEqual(1, loco.halt_count)
+
+    def test_pose_approach_keeps_original_proportional_control(self):
+        loco = SimulatedLocomotion(None)
+        spatial = self.make_spatial(locomotion=loco)
+        spatial._active_map = "map"
+        loco.publish_pose(0., 0., 0.)
+        result = spatial.dispatch("navigate_to_pose", {"x": .32, "y": 0., "yaw": .18})
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["completed"], self.notifier.statuses(result["action_id"]))
+        self.assertAlmostEqual(.16, loco.moves[0]["vx"])
+        self.assertAlmostEqual(.18, loco.moves[1]["vyaw"])
+
     def test_get_pose_returns_fresh_odometry(self):
         spatial = self.make_spatial()
         missing = spatial.dispatch("get_pose", {})
