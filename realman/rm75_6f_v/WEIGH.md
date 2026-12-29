@@ -32,15 +32,15 @@
 
 ## 测试记录
 
-### 自动化测试（`fd983b908`）
+### 自动化测试（`df4071cd8`）
 
-PR #1040 的 RM75 驱动镜像测试通过 401 项。
+PR #1040 的 RM75 驱动镜像测试通过 448 项。中断测试覆盖运动中慢停、空闲时保留视觉订阅及停用卡片时关闭订阅。
 
-下表为提交 `fd983b908` 中 `realman/rm75_6f_v/` 目录下源文件的 Git 原始内容 SHA-256。
+下表为提交 `df4071cd8` 中 `realman/rm75_6f_v/` 目录下源文件的 Git 原始内容 SHA-256。
 
 | 源文件 | SHA-256 |
 |---|---|
-| `rm75_weigh.py` | `bc36bd2ffb7882c0b4a413bed9458a31388f5855b469ad3f0def8b364671bdae` |
+| `rm75_weigh.py` | `054629401e851d651dda87b0a529dd13325cab6228014b9456feb2e61dceb84d` |
 | `wrist_scale.py` | `fcbd7cfbc44f899c3fb0bc2d95bdcede892325486541c0e0d4f7b494decf207e` |
 | `numeric.py` | `090821f1eb47b1cbd8d9e45f4cff3f7b50cb69485fbcc61e25fd0cd3e5abde30` |
 | `pick_place/transfer.py` | `e5a1e20c4749ac591c344a5b235283526e26ead0d07e4f47fa4772efa53b7b6c` |
@@ -48,6 +48,12 @@ PR #1040 的 RM75 驱动镜像测试通过 401 项。
 | `pick_place/motion.py` | `931fa12862bcfc07d40d7dc69800a0f64842451210ba7eb4b3ebad3da5e9373f` |
 | `pick_place/inputs.py` | `ed7f50ac294aeaef5fc4987f38c081ca3e44aa23906399052bb6492005f13266` |
 | `pick_place/__init__.py` | `08d6350583fa73130a1b9f01dddaada82deb0d33dd9753c3179c4d09b9398bd8` |
+
+### Jetson 实机运动中断（`df4071cd8`）
+
+2026-12-29，Jetson 与 RM75-6F-V 使用 PR 镜像 `release.261228.df4071c`。13:10:48 以 10% 速度启动空爪称重任务 `weigh_50173924f4f54ee2a4147c1451c6bf16`，13:10:49 在 `move_to_observation` 阶段通过 MCP 调用 `stopmotion`。机械臂缓停，未进入抓取阶段。
+
+13:10:50 按任务编号读取结果，`status=cancelled`、`valid=false`、`recovery_required=false`。缓停后间隔 0.55 秒读取两次关节角，最大变化为 0.008°。称重卡空闲（`busy=false`），视觉订阅保持有效（`vision.inputs.fresh=true`）。
 
 ### Jetson 实机称重（现场人员记录）
 

@@ -35,6 +35,22 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.scale.measure(load, window(2, 2))["code"], "baseline_pose_mismatch")
         self.assertEqual(self.scale.measure(load, window(2, 2, 1))["baseline_source"], "release")
 
+    def test_zero_joint_does_not_skip_baseline_check(self):
+        load = replace(window(3, 1), joints_deg=(0.0, 1.1, 0.0, 0.0, 0.0, 0.0, 0.0))
+        release = window(2, 2)
+        mismatch = self.scale.measure(load, release)
+        self.assertEqual(mismatch["code"], "baseline_pose_mismatch")
+        self.assertEqual(mismatch["baseline_joint_error_deg"], {"tare": 1.1, "release": 1.1})
+        self.assertNotIn("mass_g", mismatch)
+
+        matching = replace(release, joints_deg=load.joints_deg)
+        self.assertEqual(self.scale.measure(load, matching)["baseline_source"], "release")
+        self.scale.tare(replace(window(2), joints_deg=load.joints_deg))
+        self.assertEqual(self.scale.measure(load, release)["baseline_source"], "tare")
+        result = self.scale.measure(load, matching)
+        self.assertTrue(result["valid"])
+        self.assertEqual(result["baseline_source"], "interpolated")
+
     def test_resolution(self):
         self.assertEqual(self.scale.measure(window(2), window(2))["code"], "below_resolution")
 
