@@ -15,7 +15,8 @@ class HikvisionMicrophonePlugin(AudioActions):
     def __init__(self, nodes, namespace, cfg, audio):
         super().__init__(cfg, audio)
         self.nodes = nodes
-        self.topic = f"/{namespace}/lynx_m20/microphone"
+        self._output = {"topic": f"/{namespace}/lynx_m20/microphone",
+                        "format": FORMAT, "message_type": MESSAGE_TYPE}
         self.publisher = None
         self._partial = bytearray()
         self.partial_frames_dropped = self.capture_chunks = 0
@@ -24,7 +25,7 @@ class HikvisionMicrophonePlugin(AudioActions):
         if self.config_error or self.publisher is not None:
             return
         from audio_msgs.msg import AudioChunk
-        self.publisher = self.nodes.core.create_publisher(AudioChunk, self.topic, 32, ordered_audio=True)
+        self.publisher = self.nodes.core.create_publisher(AudioChunk, self._output["topic"], 32, ordered_audio=True)
 
     def get_tool(self):
         schema = action_schema({
@@ -34,7 +35,7 @@ class HikvisionMicrophonePlugin(AudioActions):
         }, {})
         schema["x-completion"] = {"actions": ["start", "stop"], "timeout": 90}
         return tool(self.PREFIX, "sensor", "Opt-in HIKMICRO microphone. Start to publish Core PCM.",
-                    schema, topic_out=[{"topic": self.topic, "format": FORMAT, "message_type": MESSAGE_TYPE}])
+                    schema, topic_out=[self._output.copy()])
 
     def _set_publishing(self, active):
         if self.publisher is not None and self.publisher.set_active(active) is False:
@@ -56,7 +57,7 @@ class HikvisionMicrophonePlugin(AudioActions):
                 "bridge_queue_dropped": getattr(self.publisher, "dropped", lambda: 0)(),
                 "bridge_max_queue_wait_ms": getattr(self.publisher, "max_wait_ms", lambda: 0)(),
                 "last_error": self.error or result["last_error"],
-                "topic_out": self.get_tool()["topic_out"]}
+                "topic_out": [self._output.copy()]}
 
     def _open(self, cancelled):
         # Direct use outside the driver factory must also opt in to capture.
@@ -112,7 +113,7 @@ class HikvisionMicrophonePlugin(AudioActions):
             deadline = time.monotonic() + FIRST_CHUNK_TIMEOUT
             while state in ("starting", "running", "reconnecting"):
                 if state == "running" and self.capture_chunks:
-                    return {"state": "running", "topic_out": self.get_tool()["topic_out"]}
+                    return {"state": "running", "topic_out": [self._output.copy()]}
                 # A wire frame is 20 ms. Stop must interrupt even a silent input.
                 if cancelled.wait(.02):
                     return self.stop(cancel_pending=False)

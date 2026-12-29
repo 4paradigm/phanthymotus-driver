@@ -67,6 +67,7 @@ class DeviceTLSAdapter(HTTPAdapter):
 WIRE_BYTES = FRAME_BYTES // 4
 CHANNEL = "/ISAPI/System/TwoWayAudio/channels/1"
 CONTROL_TIMEOUT = Timeout(total=2, connect=1, read=1.5)
+WORKER_JOIN_TIMEOUT = 20
 STREAM_TIMEOUT = (1, 2)  # Do not count stream duration against the final response.
 
 
@@ -166,6 +167,7 @@ class HikvisionTransport:
             raise AudioDeviceError("previous audio configuration restoration unresolved")
         self.control = self._session()
         try:
+            check_cancelled()
             _, device = self._xml("GET", "/ISAPI/System/deviceInfo")
             if _fields(device).get("model") != "HM-TD5767T-7/W":
                 raise AudioConfigError("unexpected HIKMICRO model")
@@ -206,6 +208,7 @@ class HikvisionTransport:
             # The device may apply the open even if its response is lost.
             self.opened = True
             self._xml("PUT", CHANNEL + "/open", b"")
+            check_cancelled()
             print("[m20-audio] channel 1 opened", flush=True)
         except Exception as setup_error:
             try:
@@ -424,7 +427,7 @@ class AudioSession:
                 return self.info()
         # Stream exit, close, restore and readback with Digest: 2 * (3 + 3 * 2) = 18 s.
         # This only estimates socket inactivity, not a wall-clock bound.
-        item[0].join(20)
+        item[0].join(WORKER_JOIN_TIMEOUT)
         with self._lock:
             if item[0].is_alive():
                 return {**self.info(), "state": "error", "last_error": "worker_stop_timeout"}

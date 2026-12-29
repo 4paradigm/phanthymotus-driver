@@ -96,6 +96,7 @@ class AudioConfigurationTests(unittest.TestCase):
 
     @patch.dict(os.environ, {}, clear=True)
     def test_service_env_only_overrides_audio_and_fails_closed(self):
+        from deep_robotics.lynx_m20.gas_sensor import env_flag
         image = load_config(DRIVER / "main.py")
         nodes = Mock(is_pro=True)
         with patch("deep_robotics.lynx_m20.hikvision_audio.HikvisionTransport") as factory:
@@ -109,9 +110,13 @@ class AudioConfigurationTests(unittest.TestCase):
                               M20_AUDIO_EXCLUSIVE="yes")
             for name in ['microphone']:
                 flag = f"M20_{name.upper()}_ENABLED"
-                os.environ[flag] = "1"
-                self.assertFalse(register())
-                os.environ[flag] = " TRUE "
+                # Match the existing driver switch without a runtime import of another card.
+                for value in ("1", "", "yes", "false", " TRUE "):
+                    with patch.dict(os.environ, {flag: value}):
+                        enabled = bool(register())
+                        self.assertEqual(value == " TRUE ", enabled)
+                        self.assertEqual(env_flag(flag, False), enabled)
+                os.environ[flag] = "true"
                 card, = register()
                 self.assertEqual(name, card.get_tool()["name"])
                 settings = factory.call_args.args[0]
@@ -128,6 +133,13 @@ class AudioConfigurationTests(unittest.TestCase):
                     result = unavailable.dispatch("info", {})
                     self.assertEqual("error", result["state"])
                     self.assertNotIn("private", str(result))
+                    self.assertIn("dependencies", result["error"])
+                    self.assertNotIn("audio.hikvision", result["error"])
+                with patch.dict(image, audio={}):
+                    misconfigured, = register()
+                    message = misconfigured.dispatch("info", {})["error"]
+                    self.assertIn("audio.hikvision", message)
+                    self.assertNotIn("dependencies", message)
                 os.environ[flag] = "false"
                 self.assertFalse(register())
                 self.assertIs(image[name]["enabled"], False)

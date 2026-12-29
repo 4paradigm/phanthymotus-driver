@@ -300,7 +300,9 @@ class FailureTests(unittest.TestCase):
 
 class TransportTests(unittest.TestCase):
     def test_control_timeouts_leave_room_for_cleanup_during_join(self):
-        from deep_robotics.lynx_m20.hikvision_audio import CHANNEL, HikvisionTransport
+        from pathlib import Path
+        import yaml
+        from deep_robotics.lynx_m20.hikvision_audio import CHANNEL, HikvisionTransport, WORKER_JOIN_TIMEOUT
         transport = HikvisionTransport({})
         transport.control = Mock()
         transport.base = "https://127.0.0.1"
@@ -312,7 +314,12 @@ class TransportTests(unittest.TestCase):
             transport._request(transport.control, "GET", CHANNEL + "/audioData", stream=True)
         stream = transport.control.request.call_args.kwargs["timeout"]
         # Include connection setup, a Digest retry and all three cleanup requests.
-        self.assertLess(2 * (sum(stream) + 3 * control.total), 20)
+        self.assertLess(2 * (sum(stream) + 3 * control.total), WORKER_JOIN_TIMEOUT)
+        # Stop signals cancellation before taking the card lock. At most the
+        # current control exchange remains before rollback or worker shutdown.
+        service = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20/deploy/service.yml"
+        grace = yaml.safe_load(service.read_text())["deep-robotics-lynx-m20"]["stop_grace_period"]
+        self.assertLess(2 * control.total + WORKER_JOIN_TIMEOUT, int(grace.removesuffix("s")))
 
     def test_secret_and_xml_errors_reject_without_disclosing_content(self):
         import io

@@ -168,7 +168,12 @@ class Tests(unittest.TestCase):
         self.assertEqual("microphone",definition["name"])
         self.assertEqual(FORMAT,definition["topic_out"][0]["format"])
         self.assertEqual(MESSAGE_TYPE,definition["topic_out"][0]["message_type"])
-        self.assertEqual("idle",card.dispatch("info",{})["state"])
+        with patch.object(card, "get_tool", side_effect=AssertionError("status rebuilt tool schema")):
+            info = card.dispatch("info", {})
+        self.assertEqual("idle", info["state"])
+        self.assertEqual(definition["topic_out"], info["topic_out"])
+        info["topic_out"][0].clear()
+        self.assertEqual(definition["topic_out"], card.dispatch("info", {})["topic_out"])
 
 
 class Chunk:

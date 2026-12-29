@@ -1136,18 +1136,20 @@ def _register_audio(plugins, nodes, namespace, config):
         return
     from deep_robotics.lynx_m20.microphone import HikvisionMicrophonePlugin
 
+    settings = device_config(config)
     audio = None
-    try:
-        from deep_robotics.lynx_m20.hikvision_audio import AudioSession, HikvisionTransport
+    if settings is not None:
+        try:
+            from deep_robotics.lynx_m20.hikvision_audio import AudioSession, HikvisionTransport
 
-        settings = device_config(config)
-        if settings is not None:
             audio = AudioSession(HikvisionTransport(settings))
-    except Exception as exc:
-        # Keep enabled cards discoverable even if their transport cannot load.
-        logging.getLogger(__name__).warning("Audio backend unavailable (%s)", type(exc).__name__)
+        except Exception as exc:
+            # Keep enabled cards discoverable even if their transport cannot load.
+            logging.getLogger(__name__).warning("Audio backend unavailable (%s)", type(exc).__name__)
 
     capture = HikvisionMicrophonePlugin(nodes, namespace, microphone, audio)
+    if settings is None:
+        capture.config_error = "invalid audio.backend or audio.hikvision settings"
     try:
         capture.prepare_core()
     except Exception as exc:
