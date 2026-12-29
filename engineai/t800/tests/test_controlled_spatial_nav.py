@@ -411,14 +411,23 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         self.assertEqual(6, len(loco.moves))
         self.assertTrue(all(m["vx"] == m["vy"] == m["vyaw"] == 0. for m in loco.moves[1:]))
 
-    def test_tag_alignment_excess_drift_aborts_without_turning_back(self):
+    def test_tag_turn_continues_past_old_goal_distance_cutoff(self):
+        # Hall tags 2, 5 and 6 all crossed 40 cm while yaw was improving.
+        self._check_turn_with_sway(
+            [.297, .194, .220, .220, .264, .318, .303, .334, .411, .401, .422,
+             .416, .409, .38, .35, .33], -2.970)
+
+    def test_tag_alignment_excess_translation_from_turn_start_aborts(self):
         loco = SimulatedLocomotion(None)
-        loco._advance = lambda args: loco.publish_pose(-.12, 0., -.1)
+        # Even moving *towards* the goal is unexpected during a pure turn.
+        positions = iter([.12, .24, .31])
+        loco._advance = lambda args: loco.publish_pose(next(positions), 0., -.1 * len(loco.moves))
         action = self._start_tag(loco, .29, -1., nav_stall_timeout_s=.15)
         self.assertTrue(self.wait_for_navigation_end(2))
         self.assertEqual(["error"], self.notifier.statuses(action))
         self.assertIn("drift", self.spatial._last_navigation["error"])
-        self.assertEqual(1, len(loco.moves))
+        self.assertEqual(3, len(loco.moves))
+        self.assertTrue(all(m["vx"] == m["vy"] == 0. for m in loco.moves))
         self.assertEqual(1, loco.halt_count)
 
     def test_tag_alignment_sway_cannot_mask_stalled_yaw(self):
@@ -432,7 +441,7 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
 
     def test_tag_alignment_yaw_alone_cannot_complete_outside_radius(self):
         loco = SimulatedLocomotion(None)
-        loco._advance = lambda args: loco.publish_pose(-.04, 0., .18)
+        loco._advance = lambda args: loco.publish_pose(-.13, 0., .18)
         action = self._start_tag(loco, .29, .20, nav_stall_timeout_s=.15, navigation_timeout_s=.6)
         self.assertTrue(self.wait_for_navigation_end(2))
         self.assertEqual(["error"], self.notifier.statuses(action))

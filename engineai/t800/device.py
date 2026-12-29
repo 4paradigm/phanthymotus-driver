@@ -7068,7 +7068,7 @@ class ControlledSpatialPlugin:
     _TAG_APPROACH_MIN_M_S = 0.20
     _TAG_STRIDE_M_S = 0.30
     _TAG_ALIGN_MIN_RAD_S = 0.35
-    _TAG_ALIGN_DRIFT_LIMIT_M = 0.10  # Extra margin during rotation only, never for arrival.
+    _TAG_TURN_MAX_SHIFT_M = 0.30  # Measured from the start of rotation, not the tag.
     _NAV_TURN_THRESHOLD_RAD = 0.5         # 保守初估 (~28.6°)：偏航过大时先原地转向对准
     _NAV_ARRIVAL_HYSTERESIS_STEPS = 2     # 设计约束：至少 2 帧递增时间戳观测均达标，防单帧抖动误判
     _NAV_STALL_DISTANCE_EPSILON_M = 0.05 # 保守初估：5cm 平移进度阈值，待真机标定
@@ -8003,6 +8003,8 @@ class ControlledSpatialPlugin:
         next_log = 0.
         deadline = time.monotonic() + self._nav_timeout_s
         last_stamp = None
+        turn_origin = None
+        turn_shift = 0.
         align_error = None
         align_deadline = deadline
         hold = False
@@ -8040,6 +8042,18 @@ class ControlledSpatialPlugin:
                 hold = is_tag and arrival_steps > 0 and not arrived
                 last_stamp = odom_stamp
                 arrival_steps = arrival_steps + 1 if arrived else 0
+            # The approach can end near the edge of the arrival circle.
+            # Bound unintended translation relative to where the pivot began,
+            # independently of the distance remaining to the tag.
+            if is_tag and turn_origin is None and in_position and not arrived and not hold:
+                turn_origin = (pose["x"], pose["y"])
+            if turn_origin is not None:
+                turn_shift = math.hypot(pose["x"] - turn_origin[0], pose["y"] - turn_origin[1])
+                if turn_shift > self._TAG_TURN_MAX_SHIFT_M:
+                    return {
+                        "status": "error", "pose": pose,
+                        "error": f"tag alignment drifted {turn_shift:.3f} m from turn start",
+                    }
             if arrival_steps >= self._NAV_ARRIVAL_HYSTERESIS_STEPS:
                 return {
                     "status": "completed",
@@ -8049,12 +8063,7 @@ class ControlledSpatialPlugin:
             # Once we start turning to the tag, never steer back towards
             # its XY bearing. Gait sway can straddle the radius for many
             # frames and that bearing can oppose the saved heading.
-            if align_error is not None or (is_tag and in_position and not arrived and not hold):
-                if dist > radius + min(radius / 3, self._TAG_ALIGN_DRIFT_LIMIT_M):
-                    return {
-                        "status": "error", "pose": pose,
-                        "error": f"tag alignment drifted too far from goal ({dist:.3f} m)",
-                    }
+            if turn_origin is not None:
                 # Sway and oscillations must not renew the progress timer.
                 if align_error is None or align_error - abs(yaw_error) > self._nav_stall_yaw_epsilon_rad:
                     align_error = abs(yaw_error)
@@ -8070,7 +8079,7 @@ class ControlledSpatialPlugin:
             if arrived or hold:
                 phase = "hold"
                 vx = vy = vyaw = 0.0
-            elif in_position or align_error is not None:
+            elif in_position or turn_origin is not None:
                 phase = "align_tag"
                 turn = self._NAV_K_YAW * abs(yaw_error)
                 if is_tag:
@@ -8154,7 +8163,7 @@ class ControlledSpatialPlugin:
                 nav["terminal_trace"].append(
                     f"phase={phase} "
                     f"distance_m={dist:.3f} yaw_error_rad={yaw_error:.3f} "
-                    f"vx={vx:.3f} vyaw={vyaw:.3f}"
+                    f"vx={vx:.3f} vyaw={vyaw:.3f} turn_shift_m={turn_shift:.3f}"
                 )
                 last_logged_phase = phase
                 next_log = now + .5
