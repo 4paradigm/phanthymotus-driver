@@ -148,7 +148,9 @@ Provision the root-owned directory
 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision` (mode 0700)
 with `m20_hikvision.json` (username and password, mode 0600).
 The directory is bound read-only to `/run/secrets/hikvision`.
-If unprovisioned, Compose creates an empty directory; other cards still start.
+If the directory is missing, Compose creates it so other cards can start.
+It may already exist as a root-owned directory with wider permissions.
+Have an administrator verify ownership and set mode 0700 before adding the file.
 Never put credentials in YAML, `.env` or Git.
 
 These variables overlay only the `inspection_camera` section of the image

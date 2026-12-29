@@ -59,11 +59,17 @@ class CardTest(unittest.TestCase):
         self.assertIs(False, image["inspection_camera"]["enabled"])
 
     def test_bad_optional_camera_keeps_pro_driver_available(self):
-        for section in (True, {"enabled": True}):
+        for section, error in (
+            (True, None),
+            ({"enabled": True}, RuntimeError),
+            ({"enabled": True}, AttributeError),
+            ({"enabled": True}, KeyError),
+        ):
             nodes = Mock(is_pro=True, streams={})
-            nodes.core.create_publisher.side_effect = RuntimeError("duplicate lane")
+            if error:
+                nodes.core.create_publisher.side_effect = error("private detail")
             with (
-                self.subTest(section=section),
+                self.subTest(section=section, error=error),
                 patch.object(device, "M20Nodes", return_value=nodes),
                 patch.dict(
                     os.environ,
@@ -71,10 +77,13 @@ class CardTest(unittest.TestCase):
                     clear=True,
                 ),
                 patch.dict(sys.modules, {"sensor_msgs.msg": N(CompressedImage=Mock())}),
+                self.assertLogs(device.__name__, level="WARNING") as logs,
             ):
                 plugins = device.build_plugins(
                     {"inspection_camera": section, "battery": {"enabled": False}}, "test", Mock()
                 )
+                self.assertIn("Skipping inspection_camera", logs.output[0])
+                self.assertNotIn("private detail", str(logs.output))
                 self.assertFalse(any(isinstance(p, Camera) for p in plugins))
                 self.assertTrue(any(isinstance(p, device.M20ProNavigationPlugin) for p in plugins))
                 nodes.core.start.assert_called_once()

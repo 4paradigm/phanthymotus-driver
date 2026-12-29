@@ -903,7 +903,7 @@ def build_plugins(config, namespace, ros2):
                     camera = Camera(nodes, namespace, Camera.PREFIX, camera_cfg)
                     camera.prepare_core()
                     plugins.append(camera)
-            except (ImportError, SyntaxError, OSError, RuntimeError, ValueError, TypeError) as exc:
+            except Exception as exc:
                 logging.getLogger(__name__).warning(
                     "Skipping inspection_camera during registration (%s)", type(exc).__name__
                 )

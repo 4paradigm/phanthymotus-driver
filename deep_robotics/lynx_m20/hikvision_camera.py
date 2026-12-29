@@ -177,7 +177,11 @@ class Camera:
         if self.cancel.is_set():
             return
         queue_age = time.monotonic() - captured
-        self.pub.publish(self._message(frame))
+        try:
+            self.pub.publish(self._message(frame))
+        except Exception:
+            # Publisher errors can include private transport details.
+            raise VideoError("preview publish failed") from None
         now = time.monotonic()
         with self.lock:
             self.count += 1
@@ -197,6 +201,8 @@ class Camera:
         failures = 0
         while not self.cancel.is_set():
             video = None
+            reason = None
+            close_failed = False
             try:
                 with self.lock:
                     if self.cancel.is_set():
@@ -222,30 +228,32 @@ class Camera:
                         self._publish(*sample)
                         failures = 0
             except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError) as exc:
+                # Only VideoError contains a fixed, operator-safe diagnostic.
+                reason = str(exc) if isinstance(exc, VideoError) else None
                 if not self.cancel.is_set():
                     failures += 1
+                    diagnostic = reason or "RTSP source unavailable or invalid"
                     with self.lock:
                         self.retries += 1
                         self.last = None
-                        # Decoder exceptions may contain credentials. Only expose fixed reasons.
-                        if isinstance(exc, VideoError):
-                            self.error = f"{exc}; reconnecting"
-                        else:
-                            self.error = "RTSP source unavailable or invalid; reconnecting"
+                        self.error = f"{diagnostic}; reconnecting"
             finally:
-                if video:
+                if video is not None:
                     try:
                         video.close()
                     except (OSError, RuntimeError):
+                        close_failed = True
                         with self.lock:
                             self.error = "RTSP decoder did not stop"
-                        return
-                    with self.lock:
-                        self.decoded += video.frames
-                        self.dropped += video.overwritten
-                        if self.video is video:
-                            self.video = None
-            if self.cancel.is_set():
+                            if reason:
+                                self.error = f"{reason}; {self.error}"
+                    else:
+                        with self.lock:
+                            self.decoded += video.frames
+                            self.dropped += video.overwritten
+                            if self.video is video:
+                                self.video = None
+            if close_failed or self.cancel.is_set():
                 break
             if self.cancel.wait(min(2 ** min(failures - 1, 3), 8)):
                 break

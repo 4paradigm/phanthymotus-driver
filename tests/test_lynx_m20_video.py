@@ -447,6 +447,35 @@ class VideoTests(unittest.TestCase):
             finally:
                 card.stop()
 
+    def test_jpeg_dimensions_rejects_bad_framing_missing_sof_and_overrun(self):
+        for frame in (
+            JPEG[2:],
+            JPEG[:-2],
+            bytes.fromhex("ffd8ffe00002ffd9"),
+            JPEG[:4] + b"\xff\xff" + JPEG[6:],
+        ):
+            with self.subTest(frame=frame), self.assertRaises(ValueError):
+                jpeg_dimensions(frame)
+
+    def test_invalid_jpeg_reconnects_before_publishing(self):
+        card = self.card()
+        card.started_at = time.monotonic()
+        bad, good = Mock(frames=1, overwritten=0), Mock(frames=1, overwritten=0)
+        bad.next_frame.side_effect = [(JPEG[:-2], card.started_at)]
+        good.next_frame.side_effect = [(JPEG, card.started_at)]
+        card.pub.publish.side_effect = lambda frame: card.cancel.set()
+        with (
+            patch("deep_robotics.lynx_m20.hikvision_camera.Video", side_effect=[bad, good]),
+            patch.object(card.cancel, "wait", return_value=False) as wait,
+        ):
+            card._loop()
+        wait.assert_called_once_with(1)
+        bad.close.assert_called_once()
+        good.close.assert_called_once()
+        card.pub.publish.assert_called_once_with(JPEG)
+        self.assertEqual(1, card.info()["retries"])
+        self.assertIsNone(card.info()["error"])
+
     def test_failed_live_config_preserves_previous_settings_and_stream(self):
         card = self.card()
         with patch("deep_robotics.lynx_m20.hikvision_camera.Video", Stream):
@@ -551,6 +580,39 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(2, Stuck.attempts)
         self.assertIsNone(card.worker)
         self.assertIsNone(card.video)
+
+    def test_publish_and_close_failure_preserves_both_diagnostics_for_stop(self):
+        card = self.card()
+        video = Mock(frames=1, overwritten=0)
+        video.next_frame.side_effect = [(JPEG, time.monotonic())]
+        card.pub.publish.side_effect = AttributeError("private detail")
+        video.close.side_effect = [RuntimeError("private detail"), None]
+        with (
+            patch("deep_robotics.lynx_m20.hikvision_camera.Video", side_effect=[video]),
+            patch.object(card.cancel, "wait", return_value=True) as wait,
+        ):
+            card._loop()
+        wait.assert_not_called()
+        info = card.info()
+        self.assertEqual("error", info["state"])
+        self.assertEqual("preview publish failed; RTSP decoder did not stop", info["error"])
+        self.assertIs(card.video, video)
+        self.assertEqual("idle", card.stop()["state"])
+        self.assertEqual(2, video.close.call_count)
+        self.assertIsNone(card.video)
+
+    def test_failed_decoder_close_does_not_suppress_worker_interruption(self):
+        card = self.card()
+        video = Mock(frames=0, overwritten=0)
+        video.next_frame.side_effect = SystemExit
+        video.close.side_effect = [OSError("stuck"), None]
+        with (
+            patch("deep_robotics.lynx_m20.hikvision_camera.Video", return_value=video),
+            self.assertRaises(SystemExit),
+        ):
+            card._loop()
+        self.assertIs(card.video, video)
+        self.assertEqual("idle", card.stop()["state"])
 
     def test_failed_stop_blocks_restart(self):
         card = self.card()
