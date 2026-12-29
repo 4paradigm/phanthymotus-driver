@@ -60,6 +60,7 @@ class DeploymentTests(unittest.TestCase):
         svc = yaml.safe_load((DRIVER/"deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
         env = dict(line.split("=",1) for line in svc["environment"] if "=" in line)
         self.assertIn("/opt/phanthy-motus/.env", svc["env_file"])
+        self.assertNotIn("CONFIG_PATH", svc["environment"])
         profile = "/opt/phanthy-motus/dds-local.xml"
         self.assertEqual("host",svc["network_mode"])
         self.assertIn(profile+":"+profile+":ro",svc["volumes"])

@@ -1129,19 +1129,17 @@ class M20ProNavigationPlugin:
 def _register_audio(plugins, nodes, namespace, config):
     if not nodes.is_pro:
         return
-    microphone = config.get("microphone")
-    microphone = microphone if isinstance(microphone, dict) and microphone.get("enabled") is True else None
+    from deep_robotics.lynx_m20.audio_common import card_config, device_config
+
+    microphone = card_config(config, "microphone")
     if not microphone:
         return
     from deep_robotics.lynx_m20.hikvision_audio import AudioSession, HikvisionTransport
     from deep_robotics.lynx_m20.microphone import HikvisionMicrophonePlugin
 
-    section = config.get("audio")
-    audio = None
-    if isinstance(section, dict) and section.get("backend") == "hikvision":
-        settings = section.get("hikvision")
-        if isinstance(settings, dict):
-            audio = AudioSession(HikvisionTransport(settings))
+    settings = device_config(config)
+    audio = AudioSession(HikvisionTransport(settings)) if settings is not None else None
+
 
     capture = HikvisionMicrophonePlugin(nodes, namespace, microphone, audio)
     try:

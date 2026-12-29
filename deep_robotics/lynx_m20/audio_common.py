@@ -1,5 +1,6 @@
 """M20 Pro audio format and Card action completion."""
 
+import os
 import threading
 from uuid import uuid4
 
@@ -9,6 +10,35 @@ FORMAT = "audio/pcm-16k"
 MESSAGE_TYPE = "audio_msgs/msg/AudioChunk"
 FRAME_BYTES = 640  # 20 ms, mono, signed 16-bit little endian, 16 kHz
 SYNC_WAIT = 1.5
+
+
+def _flag(name, configured):
+    # Match the other optional Pro payloads. Only literal true grants access.
+    value = os.environ.get(name)
+    return configured is True if value is None else value.strip().lower() == "true"
+
+
+def card_config(config, name):
+    section = config.get(name, {})
+    if isinstance(section, dict) and _flag(f"M20_{name.upper()}_ENABLED", section.get("enabled")):
+        return {**section, "enabled": True}
+    return None
+
+
+def device_config(config):
+    audio = config.get("audio")
+    if not isinstance(audio, dict) or audio.get("backend") != "hikvision":
+        return None
+    settings = audio.get("hikvision")
+    if not isinstance(settings, dict):
+        return None
+    result = dict(settings)
+    result["exclusive"] = _flag("M20_AUDIO_EXCLUSIVE", settings.get("exclusive"))
+    for key in ("host", "tls_server_name"):
+        value = os.environ.get(f"M20_AUDIO_{key.upper()}")
+        if value is not None:
+            result[key] = value.strip()
+    return result
 
 
 class AudioActionId(str):

@@ -36,8 +36,10 @@ class HikvisionMicrophonePlugin(AudioActions):
                     schema, topic_out=[{"topic": self.topic, "format": FORMAT, "message_type": MESSAGE_TYPE}])
 
     def _set_publishing(self, active):
-        if self.publisher is not None:
-            self.publisher.set_active(active)
+        if self.publisher is not None and self.publisher.set_active(active) is False:
+            self.error = "core_publication_unconfirmed"
+            return False
+        return True
 
     def _start_action(self, args, cancelled):
         return self._open(cancelled)
@@ -54,6 +56,7 @@ class HikvisionMicrophonePlugin(AudioActions):
                 "topic_out": self.get_tool()["topic_out"]}
 
     def _open(self, cancelled=None):
+        # Direct use outside the driver factory must also opt in to capture.
         if self.cfg.get("enabled") is not True:
             return {"state": "error", "error": "microphone disabled; explicit authorization required"}
         current = self._info()
@@ -98,7 +101,8 @@ class HikvisionMicrophonePlugin(AudioActions):
                         self.partial_frames_dropped += len(pending) // FRAME_BYTES
                         pending.clear()
 
-            self._set_publishing(True)
+            if not self._set_publishing(True):
+                return {**self._info(), "state": "error"}
             state = self.audio.start("rx", publish, cancelled=cancelled, on_failure=failed)["state"]
             if state not in ("starting", "running", "reconnecting"):
                 self._set_publishing(False)
@@ -118,9 +122,13 @@ class HikvisionMicrophonePlugin(AudioActions):
             return {"state": "idle"}
         with self.lock:
             try:
-                self._set_publishing(False)
+                confirmed = self._set_publishing(False)
             finally:
                 result = self.audio.stop("rx")
             self.partial_frames_dropped += len(self._partial) // FRAME_BYTES
             self._partial.clear()
+            if not confirmed:
+                return {**self._info(), "state": "error"}
+            if self.error == "core_publication_unconfirmed":
+                self.error = None
             return {**self._info(), **result}

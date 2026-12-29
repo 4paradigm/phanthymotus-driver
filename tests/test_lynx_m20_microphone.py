@@ -1,3 +1,4 @@
+import multiprocessing.sharedctypes
 import sys
 import threading
 import time
@@ -12,6 +13,12 @@ from deep_robotics.lynx_m20.audio_common import FORMAT, MESSAGE_TYPE
 from deep_robotics.lynx_m20.microphone import HikvisionMicrophonePlugin, CAPTURE_BYTES
 
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
+
+
+def _hold_publication(generation):
+    # Simulate a child exiting mid-publish without releasing the semaphore.
+    if not generation.publishing.acquire(timeout=1):
+        raise RuntimeError("publish lock unavailable")
 
 
 class Tests(unittest.TestCase):
@@ -132,7 +139,6 @@ class AudioFlowTests(unittest.TestCase):
             card.stop()
 
     def test_ordered_bridge_discards_stopped_generation_and_keeps_new_frames(self):
-        import multiprocessing
         import queue
         import tempfile
         from deep_robotics.lynx_m20 import domain_bridge
@@ -184,4 +190,42 @@ class AudioFlowTests(unittest.TestCase):
             self.assertEqual([b"new-1", b"new-2"],
                              [call.args[0] for call in node.create_publisher.return_value.publish.call_args_list])
             self.assertEqual([True], queued_while_busy)
-            self.assertEqual(1, publisher.dropped())
+            self.assertEqual(0, publisher.dropped())  # The discarded frame was from the previous capture.
+            for _ in range(5):
+                publisher.publish(b"fill")
+            self.assertGreater(publisher.dropped(), 0)
+            publisher.set_active(False)
+            publisher.set_active(True)
+            self.assertEqual((0, 0), (publisher.dropped(), publisher.max_wait_ms()))
+
+    def test_dead_publisher_cannot_block_device_cleanup(self):
+        from deep_robotics.lynx_m20.domain_bridge import CoreBridge
+
+        class AudioChunk:
+            __module__ = "audio_msgs.msg"
+
+        bridge = CoreBridge(__file__)
+        self.addCleanup(bridge.destroy_node)
+        with patch.dict(sys.modules, {"rclpy.serialization": Mock()}):
+            publisher = bridge.create_publisher(AudioChunk, "/test", 4, ordered_audio=True)
+        publisher.set_active(True)
+        lane = bridge._lanes[0][4]
+        child = multiprocessing.get_context("spawn").Process(target=_hold_publication, args=(lane,))
+        child.start()
+        child.join(5)
+        self.assertEqual(0, child.exitcode)
+        card = HikvisionMicrophonePlugin(Mock(), "test", {"enabled": True}, Mock())
+        card.publisher = publisher
+        card.audio.info.return_value = {"state": "idle", "last_error": None}
+        card.audio.stop.return_value = {"state": "idle"}
+        results = []
+        stopper = threading.Thread(target=lambda: results.append(card.stop()), daemon=True)
+        try:
+            stopper.start()
+            stopper.join(2)
+            self.assertFalse(stopper.is_alive())
+            self.assertEqual("error", results[0]["state"])
+            card.audio.stop.assert_called_once_with("rx")
+        finally:
+            lane.publishing.release()
+            stopper.join(1)

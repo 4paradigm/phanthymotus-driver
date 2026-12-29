@@ -51,10 +51,12 @@ class CoreBridge:
         depth = int(depth)
         if depth < 1 or any(lane[1] == str(topic) for lane in self._lanes):
             raise ValueError("Invalid queue depth or duplicate Core topic")
-        generation = SimpleNamespace(epoch=self._context.Value("q", 0),
+        # Only the parent writes the epoch. The child owns the queue metrics
+        # during capture. Status reads must not wait on a crashed child.
+        generation = SimpleNamespace(epoch=self._context.RawValue("L", 0),
                                      publishing=self._context.Lock(),
-                                     dropped=self._context.Value("L", 0),
-                                     max_wait_ms=self._context.Value("L", 0)) if ordered_audio else None
+                                     expired=self._context.RawValue("L", 0),
+                                     max_wait_ms=self._context.RawValue("L", 0)) if ordered_audio else None
         if ordered_audio and latest_only is True:
             raise ValueError("audio requires an ordered queue")
         if latest_only is None:
@@ -77,10 +79,9 @@ class CoreBridge:
             with lock:
                 try:
                     if generation is not None:
-                        with generation.epoch.get_lock():
-                            if generation.epoch.value % 2 == 0:
-                                return
-                            encoded = (generation.epoch.value, time.monotonic(), encoded)
+                        if generation.epoch.value % 2 == 0:
+                            return
+                        encoded = (generation.epoch.value, time.monotonic(), encoded)
                     accepted = enqueue_sample(pending, encoded, latest_only=latest_only)
                 except ValueError:
                     if self._stop.is_set():
@@ -88,9 +89,6 @@ class CoreBridge:
                     raise
                 if not accepted:
                     dropped += 1
-                    if generation is not None:
-                        with generation.dropped.get_lock():
-                            generation.dropped.value += 1
                     if dropped == 1 or dropped % 100 == 0:
                         print(f"[dds-bridge] dropped samples topic={topic!r} count={dropped}", flush=True)
 
@@ -98,16 +96,25 @@ class CoreBridge:
             return SimpleNamespace(publish=publish)
 
         def set_active(active):
-            # Stop waits for any in-flight DDS publish, but producers only
-            # read the epoch and never wait on a slow subscriber.
-            with generation.publishing, generation.epoch.get_lock():
-                if bool(generation.epoch.value % 2) != active:
+            nonlocal dropped
+            with lock:
+                # Invalidate queued frames before waiting for the in-flight
+                # publish. A dead DDS child may never release this semaphore.
+                if not active and generation.epoch.value % 2:
                     generation.epoch.value += 1
+                if not generation.publishing.acquire(timeout=0.5):
+                    return False
+                try:
+                    if active and generation.epoch.value % 2 == 0:
+                        dropped = generation.expired.value = generation.max_wait_ms.value = 0
+                        generation.epoch.value += 1
+                    return True
+                finally:
+                    generation.publishing.release()
 
-        result = SimpleNamespace(publish=publish, set_active=set_active,
-                                 dropped=lambda: generation.dropped.value,
-                                 max_wait_ms=lambda: generation.max_wait_ms.value)
-        return result
+        return SimpleNamespace(publish=publish, set_active=set_active,
+                               dropped=lambda: dropped + generation.expired.value,
+                               max_wait_ms=lambda: generation.max_wait_ms.value)
 
     def start(self):
         if self._worker is not None or self._stop.is_set():
@@ -207,13 +214,14 @@ def _publish_core(profile, domain, lanes, stop, ready):
                         with generation.publishing:
                             age_ms = round((time.monotonic() - queued_at) * 1000)
                             # Drop capture older than five 40 ms ASR packets.
-                            if generation.epoch.value == token and age_ms <= 200:
-                                generation.max_wait_ms.value = max(generation.max_wait_ms.value, age_ms)
-                                publisher.publish(deserialize_message(encoded, msg_type))
-                                failed.value = False
-                            else:
-                                with generation.dropped.get_lock():
-                                    generation.dropped.value += 1
+                            if generation.epoch.value != token:
+                                continue
+                            if age_ms > 200:
+                                generation.expired.value += 1
+                                continue
+                            generation.max_wait_ms.value = max(generation.max_wait_ms.value, age_ms)
+                            publisher.publish(deserialize_message(encoded, msg_type))
+                            failed.value = False
                 except Exception as exc:
                     if not failed.value:
                         print(f"[dds-bridge] {topic} publish failed ({type(exc).__name__})", flush=True)

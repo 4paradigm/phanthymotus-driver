@@ -1,3 +1,4 @@
 PyYAML==6.0.2
+# Tested together for Digest, per-device CA loading and SNI/CN verification.
 requests==2.34.2
 urllib3==2.8.1
