@@ -1558,14 +1558,21 @@ def test_obstacles_avoid_refuses_motion_when_servo_stop_unconfirmed_but_allows_z
 
 
 def _import_go2_module(name):
-    import importlib
-    go2_dir = str(Path(__file__).resolve().parents[1] / "unitree" / "go2")
-    if go2_dir not in sys.path:
-        sys.path.insert(0, go2_dir)
-    if name in sys.modules:
-        return sys.modules[name]
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / "unitree" / "go2" / f"{name}.py"
+    unique_name = f"_go2_test_{name}"
+    if unique_name in sys.modules:
+        return sys.modules[unique_name]
+
+    def _load():
+        spec = importlib.util.spec_from_file_location(unique_name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[unique_name] = module
+        return module
+
     try:
-        return importlib.import_module(name)
+        return _load()
     except ModuleNotFoundError:
         fake_qos = SimpleNamespace(
             QoSProfile=lambda **kw: kw,
@@ -1581,8 +1588,13 @@ def _import_go2_module(name):
             "std_msgs": SimpleNamespace(msg=fake_std),
             "std_msgs.msg": fake_std,
         }
-        with mock.patch.dict(sys.modules, {k: v for k, v in stubs.items() if k not in sys.modules}):
-            return importlib.import_module(name)
+        inserted = {k: v for k, v in stubs.items() if k not in sys.modules}
+        sys.modules.update(inserted)
+        try:
+            return _load()
+        finally:
+            for k in inserted:
+                sys.modules.pop(k, None)
 
 
 def test_spatial_navigation_pauses_servo_and_blocks_start_until_stopped():

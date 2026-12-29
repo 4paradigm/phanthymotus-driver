@@ -1,4 +1,5 @@
 """Go2 dynamic camera body mount: geometry, pose gating and per-frame samples."""
+import importlib.util
 import math
 from pathlib import Path
 import sys
@@ -6,11 +7,13 @@ import types
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-for _path in (ROOT, ROOT / 'unitree/go2'):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-import body_mount  # noqa: E402
+_spec = importlib.util.spec_from_file_location('go2_body_mount_test', ROOT / 'unitree/go2/body_mount.py')
+body_mount = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = body_mount
+_spec.loader.exec_module(body_mount)
 
 MOUNT = {'forward_m': 0.30, 'left_m': 0.02, 'up_m': 0.10, 'pitch_down_deg': 15.0,
          'measured_on': '2026-12-18'}

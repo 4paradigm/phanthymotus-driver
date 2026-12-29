@@ -1,4 +1,5 @@
 """Camera discovery regression tests using V4L2 output from the Go2 host."""
+import importlib.util
 import itertools
 import sys
 import tempfile
@@ -13,9 +14,8 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
-for _path in (ROOT, ROOT / 'unitree/go2'):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 from common.camera_info import parse  # noqa: E402
 
 FACTORY = {'width': 640, 'height': 480, 'K': [383.2, 0, 320.4, 0, 383.2, 238.9, 0, 0, 1],
@@ -38,6 +38,25 @@ def load_ext_devices():
     stubs['std_msgs.msg'].Header = object
     stubs['sensor_msgs.msg'].CompressedImage = object
     stubs['audio_msgs.msg'].AudioChunk = object
+    def _load_sibling(name, extra=None):
+        spec = importlib.util.spec_from_file_location(f'go2_ext_camera_test_{name}', ROOT / f'unitree/go2/{name}.py')
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        extra = extra or {}
+        saved = {k: sys.modules.get(k) for k in extra}
+        sys.modules.update(extra)
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            for k, prev in saved.items():
+                if prev is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = prev
+        return mod
+
+    stubs['body_mount'] = _load_sibling('body_mount')
+    stubs['camera_specs'] = _load_sibling('camera_specs', {'body_mount': stubs['body_mount']})
     path = Path(__file__).resolve().parents[1] / 'unitree/go2/ext_devices.py'
     module = types.ModuleType('go2_ext_camera_test')
     with mock.patch.dict(sys.modules, stubs):

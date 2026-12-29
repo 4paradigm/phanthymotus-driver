@@ -1,4 +1,5 @@
 """Go2 RealSense factory intrinsics -> motus.camera/1, with a fake SDK."""
+import importlib.util
 import math
 from pathlib import Path
 import queue
@@ -8,13 +9,33 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-for _path in (ROOT, ROOT / 'unitree/go2'):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-import camera_specs  # noqa: E402
-import realsense  # noqa: E402
 from common.camera_info import parse, resolve_half_fov  # noqa: E402
+
+
+def _load_go2_module(name, extra_modules=None):
+    spec = importlib.util.spec_from_file_location(f'go2_camera_specs_test_{name}', ROOT / f'unitree/go2/{name}.py')
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    extra = extra_modules or {}
+    saved = {k: sys.modules.get(k) for k in extra}
+    sys.modules.update(extra)
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+    return module
+
+
+_body_mount = _load_go2_module('body_mount')
+camera_specs = _load_go2_module('camera_specs', {'body_mount': _body_mount})
+realsense = _load_go2_module('realsense')
 
 # D435i values reported by librealsense for the 640x480 depth grid.
 DEPTH_K = dict(fx=383.2, fy=383.2, ppx=320.4, ppy=238.9)
@@ -123,7 +144,8 @@ class ProbeTests(unittest.TestCase):
         sdk = types.SimpleNamespace(stream=rs.stream, camera_info=types.SimpleNamespace(physical_port='p'),
                                     context=lambda: types.SimpleNamespace(query_devices=lambda: [dev]))
         logsafe = types.SimpleNamespace(install=mock.Mock())
-        modules = {'pyrealsense2': sdk, 'common': types.SimpleNamespace(logsafe=logsafe)}
+        modules = {'pyrealsense2': sdk, 'common': types.SimpleNamespace(logsafe=logsafe),
+                   'camera_specs': camera_specs}
         for path, key in ((usb, 'intrinsics'), ('/sys/devices/usb2/2-2', 'error')):
             with self.subTest(path=path), mock.patch.dict(sys.modules, modules):
                 out = queue.Queue()
