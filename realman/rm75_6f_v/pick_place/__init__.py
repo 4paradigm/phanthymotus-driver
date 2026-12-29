@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 from .motion import ObservationMotion
+from .observation import make_observation
 from .inputs import ObservationInputs
 from .geometry import displacement, positions, rotation_degrees
 from .transfer import Transfer
@@ -412,24 +413,11 @@ class PickPlacePlugin:
                 result.pop("final_pose", None)  # The return may have moved beyond the place pose.
         return self._finish(active, status, result)
 
-    def make_observation(self, photo, active, feedback, frames):
-        observation_id = active["observation_id"]
-        metadata = {key: value for key, value in photo.items() if key not in ("jpeg", "depth_zlib", "request_id")}
-        metadata.update(observation_id=observation_id, arm_endpoint=self.client.status()["endpoint"],
-                        joint_degree=feedback["joints"], pose=feedback["pose"], frames=frames,
-                        config=active["config"], depth_encoding="zlib/uint16-le",
-                        depth_aligned_to="color", pose_units={"position": "m", "angle": "rad"})
-        result = {"ok": True, "media_type": "photo", "observation_id": observation_id,
-                  "captured_at": photo["captured_at"], "width": photo["width"], "height": photo["height"],
-                  "pose": list(feedback["pose"]),
-                  "objects": photo.get("objects", []), "count": len(photo.get("objects", [])),
-                  "objects_timestamp": photo.get("objects_timestamp"),
-                  "input_identity": photo["input_identity"] if "input_identity" in photo else self._inputs.identity(),
-                  "synchronization": photo.get("synchronization", {})}
-        # Keep one private snapshot. Public results never contain image/depth
-        # buffers, and later input frames cannot mutate the stored context.
-        return copy.deepcopy({"result": result, "metadata": metadata,
-                              "jpeg": bytes(photo["jpeg"]), "depth_zlib": bytes(photo["depth_zlib"])})
+    def _make_observation(self, photo, active, feedback, frames):
+        if "input_identity" not in photo:
+            photo = dict(photo, input_identity=self._inputs.identity())
+        return make_observation(photo, active["observation_id"], active["config"], feedback, frames,
+                                endpoint=self.client.status()["endpoint"])
 
     def _run_observe(self, active):
         try:
@@ -473,7 +461,7 @@ class PickPlacePlugin:
             active["stage"] = "observing"
 
         photo, feedback = motion.capture_at_observation(self._inputs, target, frames, feedback, camera_ready)
-        observation = self.make_observation(photo, active, feedback, frames)
+        observation = self._make_observation(photo, active, feedback, frames)
         result = copy.deepcopy(observation["result"])
         with self._config_lock:
             motion.check_cancel()

@@ -86,7 +86,7 @@ class ScaleTests(unittest.TestCase):
 
 class CardTests(unittest.TestCase):
     def setUp(self):
-        self.card = weigh.WeighPlugin(Mock(), {}, None, {}, pick_place=Mock(), inputs=Mock())
+        self.card = weigh.WeighPlugin(Mock(), {}, None, {}, motion_config=Mock(), inputs=Mock())
 
     def start_cycle(self):
         with patch.object(weigh, "Completion") as completion:
@@ -195,7 +195,7 @@ class CardTests(unittest.TestCase):
         self.assertEqual(self.card.dispatch("cancel", {})["code"], "unsupported_action")
 
     def test_calibration_status_matches_scale_validation(self):
-        self.card.pick_place.motion_config.return_value = {"speed_percent": 10}
+        self.card.motion_config.return_value = {"speed_percent": 10}
         self.assertFalse(self.card.dispatch("read", {})["calibrated"])
         for value in (0, -1, True, "1", float("nan"), float("inf")):
             with self.subTest(value=value):
@@ -209,13 +209,13 @@ class CardTests(unittest.TestCase):
         self.assertEqual(WristScale(None, self.card.settings).scale, 1.05)
 
     def test_speed_limits(self):
-        self.card.pick_place.motion_config.return_value = {"speed_percent": 50}
+        self.card.motion_config.return_value = {"speed_percent": 50}
         self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 10)
         self.card.safety["max_speed_percent"] = 5
         self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 5)
         self.card.safety["max_speed_percent"] = 50
         self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 10)
-        self.card.pick_place.motion_config.return_value = {"speed_percent": 8}
+        self.card.motion_config.return_value = {"speed_percent": 8}
         self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 8)
 
     def configure_station(self):
@@ -223,7 +223,7 @@ class CardTests(unittest.TestCase):
         self.card.arm.status.return_value = {"endpoint": "arm:8080"}
         self.card.inputs.identity.return_value = {"serial_number": "camera"}
         self.card.inputs.info.return_value = {"fresh": True}
-        self.card.pick_place.motion_config.side_effect = lambda: {"speed_percent": 50}
+        self.card.motion_config.side_effect = lambda: {"speed_percent": 50}
 
     def test_device_bindings(self):
         self.configure_station()
@@ -316,11 +316,18 @@ class CardTests(unittest.TestCase):
         def capture(*args):
             verify.assert_called_once()
             return {"input_identity": cycle.source, "captured_at": 100,
-                    "objects": [dict(name="pear", position=[0, 0], confidence=.9)]}, {}
+                    "jpeg": b"photo", "depth_zlib": b"depth", "width": 4, "height": 3,
+                    "objects": [dict(name="pear", position=[0, 0], confidence=.9)]}, {
+                        "joints": [0] * 7, "pose": [0] * 6}
 
         verify.side_effect = slow_check
         cycle.motion.capture_at_observation.side_effect = capture
         cycle._observe()
+        observation = transfer.call_args.args[2]
+        self.assertEqual(observation["metadata"]["arm_endpoint"], "arm")
+        self.assertEqual(observation["result"]["input_identity"], {"serial_number": "cam"})
+        self.assertEqual(observation["metadata"]["config"], cycle.config)
+        self.assertEqual(observation["result"]["observation_id"], cycle.result["observation_id"])
         self.assertTrue(cycle.result["position_normalized"])
         self.assertEqual(cycle.snapshot_time, 2)
         cycle.set_stage("move_to_pick")

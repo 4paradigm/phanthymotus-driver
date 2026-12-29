@@ -12,6 +12,7 @@ from pick_place.geometry import positions
 from pick_place.gripper import Gripper
 from pick_place.inputs import MAX_FRAME_AGE, ObservationInputs
 from pick_place.motion import ObservationMotion, pose_close
+from pick_place.observation import make_observation
 from pick_place.transfer import Transfer
 from wrist_scale import MAX_SPAN_N, SAMPLE_INTERVAL_S, WINDOW, MeasurementError, WristScale, error_result
 
@@ -29,9 +30,9 @@ SETTLE_S = {"tare": 0.5, "loaded": 0.5, "release": 1.0}
 FIRST_TARE_INTERVAL_S = 0.05
 
 
-def build_weigh(client, config, ros2, *, pick_place):
+def build_weigh(client, config, ros2, *, motion_config):
     return WeighPlugin(client, config.get("weigh", {}), ros2, config.get("safety", {}),
-                       pick_place=pick_place)
+                       motion_config=motion_config)
 
 
 def _speed(config, safety):
@@ -54,7 +55,7 @@ def _grip_confirmed(before, after):
                for state in (before, after))
 
 
-def _profile(vision, target, safety, pick_place):
+def _profile(vision, target, safety, motion_config):
     """Resolve the target and take one snapshot of the pick card settings."""
     if vision.get("enabled") is not True:
         raise MeasurementError("vision_disabled", "工位尚未启用视觉称重")
@@ -72,7 +73,7 @@ def _profile(vision, target, safety, pick_place):
         value = vision.get(key)
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"Missing weigh.vision.{key}")
-    config = pick_place.motion_config()
+    config = motion_config()
     config["speed_percent"] = _speed(config, safety)
     return config, item
 
@@ -199,8 +200,8 @@ class _Cycle:
                 self.set_stage("wait_target")
         self.result.update(label=self.item["label"], confidence=confidence, position=point, position_normalized=True,
                            observation_id=self.action_id + "_observation")
-        observation = self.card.pick_place.make_observation(
-            photo, {"observation_id": self.result["observation_id"], "config": self.config}, initial, frames)
+        observation = make_observation(photo, self.result["observation_id"], self.config, initial, frames,
+                                       endpoint=self.station["endpoint"])
         self.transfer = Transfer(self.arm, motion, observation, self.config, [point],
                                  self.send, self.set_stage, return_to_pick=True)
 
@@ -322,11 +323,11 @@ class WeighPlugin:
 
     PREFIX = ACTION
 
-    def __init__(self, client, settings, ros2, safety, *, pick_place, inputs=None, clock=time.monotonic):
+    def __init__(self, client, settings, ros2, safety, *, motion_config, inputs=None, clock=time.monotonic):
         self.client, self._clock = client, clock
         self._running = True
         self.settings = copy.deepcopy(settings)
-        self.pick_place = pick_place
+        self.motion_config = motion_config
         self.vision = self.settings.get("vision", {})
         self.safety = dict(safety)
         self.arm = client.exclusive_client()
@@ -446,7 +447,7 @@ class WeighPlugin:
                 value = station.get(key)
                 if value is None or (isinstance(value, str) and not value.strip()):
                     station[key] = current
-            config, item = _profile(station, target, self.safety, self.pick_place)
+            config, item = _profile(station, target, self.safety, self.motion_config)
             if endpoint != station["endpoint"]:
                 return error_result("wrong_controller", "控制器与已验证工位不匹配")
             if serial != station["camera_serial"]:
@@ -602,7 +603,7 @@ class WeighPlugin:
                 last = self._last_job["result"] if self._last_job else {}
                 try:
                     speed = (active.config["speed_percent"] if active
-                             else _speed(self.pick_place.motion_config(), self.safety))
+                             else _speed(self.motion_config(), self.safety))
                 except (KeyError, TypeError, ValueError) as exc:
                     return error_result("preflight_failed", str(exc)[:300],
                                   busy=active is not None, recovery_required=self._recovery)

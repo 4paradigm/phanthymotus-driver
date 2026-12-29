@@ -1935,7 +1935,7 @@ def build_plugins(config, namespace, ros2):
         RM75ServoPlugin(shared, config, namespace=namespace, ros2=ros2),
         cartesian,
         pick_place,
-        build_weigh(shared, config, ros2, pick_place=pick_place),
+        build_weigh(shared, config, ros2, motion_config=pick_place.motion_config),
         TeachPlugin(
             client.exclusive_client(),
             config,

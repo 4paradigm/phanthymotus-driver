@@ -329,7 +329,7 @@ class ObserveTests(unittest.TestCase):
     def test_make_observation_uses_photo_identity_without_reading_live_inputs(self):
         photo = self.snapshot(0, None, lambda: None)
         self.camera.identity.reset_mock()
-        observation = self.plugin.make_observation(
+        observation = self.plugin._make_observation(
             photo, {"observation_id": "test", "config": self.plugin.motion_config()},
             {"joints": self.joints, "pose": self.pose}, {})
         self.assertEqual(observation["result"]["input_identity"], photo["input_identity"])
@@ -352,12 +352,12 @@ class ObserveTests(unittest.TestCase):
 
     def test_cancellation_before_snapshot_commit_leaves_no_usable_observation(self):
         from unittest import mock
-        prepare = self.plugin.make_observation
+        prepare = self.plugin._make_observation
         def cancelled(*args):
             observation = prepare(*args)
             self.plugin.dispatch("cancel", {})
             return observation
-        with mock.patch.object(self.plugin, "make_observation", side_effect=cancelled):
+        with mock.patch.object(self.plugin, "_make_observation", side_effect=cancelled):
             result = self.observe()
         self.assertEqual(result["state"], "cancelled", result)
         self.assertTrue(result["observation_required"])
