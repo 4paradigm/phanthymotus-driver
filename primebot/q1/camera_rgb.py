@@ -30,13 +30,15 @@ FRAME_TIMEOUT = 4
 STOP_TIMEOUT = 4
 DEVICE_REQUIRED = "Set Q1_CAMERA_ISP_DEVICE for local capture or Q1_CAMERA_ISP_TCP for the onboard relay."
 RELAY_WAITING = "Waiting for the Q1 camera relay on the direct wired link."
+RELAY_PORT = 15848
+LEGACY_RELAY_PORT = 15749
 
 
 def routed_isp_relay(config):
     from primebot.q1.sdk_network import wired_endpoint
 
     robot_ip = os.environ.get("Q1_ROBOT_IP") or "10.1.1.100"
-    address = isp_tcp_address(f"{robot_ip}:{config.get('relay_port', 15848)}")
+    address = isp_tcp_address(f"{robot_ip}:{config.get('relay_port', RELAY_PORT)}")
     try:
         wired = wired_endpoint(robot_ip)
     except (OSError, RuntimeError):
@@ -278,8 +280,18 @@ class CameraRgbCard:
             if not self._refresh_auto_relay():
                 raise RuntimeError(self.source_error)
         if self.isp_tcp:
-            with socket.create_connection(self.isp_tcp, timeout=2, source_address=self.isp_source_address) as source:
-                self._read_frames(source.fileno())
+            try:
+                source = socket.create_connection(self.isp_tcp, timeout=2, source_address=self.isp_source_address)
+            except ConnectionRefusedError:
+                if not getattr(self, "auto_relay", False) or self.isp_tcp[1] != RELAY_PORT:
+                    raise
+                # Existing onboard relays use 15749. Keep automatic Orin
+                # deployments working when only the driver image is replaced.
+                legacy_address = (self.isp_tcp[0], LEGACY_RELAY_PORT)
+                source = socket.create_connection(legacy_address, timeout=2, source_address=self.isp_source_address)
+                self.isp_tcp = legacy_address
+            with source as stream:
+                self._read_frames(stream.fileno())
             return
         check_isp_device(self.isp_device)
         command = isp_command(self.isp_device, self.fps, self.isp_jpeg_quality, self.max_width)

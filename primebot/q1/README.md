@@ -607,8 +607,13 @@ For a separate Orin running Core, run [the camera relay](deploy/camera-relay.yml
 Set `Q1_CAMERA_RELAY_IMAGE`, `Q1_CAMERA_ISP_DEVICE`, `Q1_CAMERA_ISP_TCP` (Q1 wired IPv4
 address and port), and `Q1_CAMERA_RELAY_PEER` (Orin wired IPv4 address) in the relay Compose
 environment. The standard Orin image automatically connects to the Q1 on the direct wired link
-used by the SDK, on TCP port 15848. It uses `Q1_ROBOT_IP` as the robot address. Leave
-`Q1_CAMERA_ISP_DEVICE` empty on Orin. Set `Q1_CAMERA_ISP_TCP` to override the relay address or port.
+used by the SDK, on TCP port 15848. If that connection is refused, automatic mode
+also supports the existing onboard relay on port 15749 at the same robot address.
+This preserves camera capture across driver image replacements without an environment
+override. Both connections bind to the direct wired interface. An explicit
+`Q1_CAMERA_ISP_TCP` or a nondefault `camera_rgb.relay_port` selects a single destination.
+It uses `Q1_ROBOT_IP` as the robot address. Leave `Q1_CAMERA_ISP_DEVICE` empty on Orin.
+Set `Q1_CAMERA_ISP_TCP` to override the relay address or port.
 An explicit local device takes precedence over automatic relay selection. The relay captures
 while the driver is connected.
 Automatic relay discovery is retried while the camera card is running, so a temporary missing route or relay at driver startup does not leave the topic permanently idle. The Orin driver publishes JPEG to its local DDS bus. To override the frame rate, set the same
