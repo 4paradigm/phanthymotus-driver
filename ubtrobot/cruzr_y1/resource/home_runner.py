@@ -88,8 +88,6 @@ def snapshot(side):
         raise RuntimeError('joint_order_not_as_expected')
     if time.time() - state['stamp'] > .05:
         raise RuntimeError('state_stale')
-    if max(abs(v) for v in state['v']) > .01:
-        raise RuntimeError('arm_moving')
     return state, command
 
 

@@ -22,8 +22,7 @@ class Writer:
         self.at = self.lib.arm_open(path.encode())
         if not self.at: raise RuntimeError('command_buffer_not_as_expected')
     def write(self, q): return self.lib.arm_write(self.at, (ctypes.c_double * 7)(*q))
-def ready(side, now=None):
-    """The arm's own last target, if nobody else is commanding it and it stands there."""
+def _ready_snapshot(side, now=None):
     s, c = state(SHM % (side, 'states')), command(SHM % (side, 'command')); now = now or time.time()
     want = [side[0].upper() + '_' + x + '_joint' for x in SUFFIX]
     if s['names'] != want or c['names'] != want: raise RuntimeError('joint_order_not_as_expected')
@@ -31,5 +30,20 @@ def ready(side, now=None):
     if now - c['stamp'] < 1: raise RuntimeError('another_program_is_commanding_the_arm')
     if c['mode'] != [2] * 7: raise RuntimeError('arm_not_in_position_mode')
     if max(abs(a - b) for a, b in zip(s['q'], c['q'])) > math.radians(.1): raise RuntimeError('arm_not_at_its_target')
-    if max(map(abs, s['v'])) > .01: raise RuntimeError('arm_moving')
+    return s, c
+
+
+def ready(side, now=None):
+    """The arm's own last target, if nobody else is commanding it and it stands there.
+
+    A position change across a short interval is used as the rest test: the
+    raw joint velocity fields carry occasional encoder noise above the old
+    0.01 rad/s threshold even when the arm is still.
+    """
+    s, c = _ready_snapshot(side, now)
+    before = list(s['q'])
+    time.sleep(.15)
+    s, c = _ready_snapshot(side)
+    if max(abs(a - b) for a, b in zip(s['q'], before)) > math.radians(.1):
+        raise RuntimeError('arm_moving')
     return s, c
