@@ -25,11 +25,11 @@ from contextlib import ExitStack
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.arm import GRIPPER_SETTLE_S, GRIPPER_TRAVEL_S
 from agilex.piper.control import ready_to_move
-from agilex.piper.runtime import confirm, number
+from agilex.piper.runtime import HANDOVER_CARD, confirm, number
 from agilex.piper.intent_control import public_error
 from agilex.piper.completion import run_async
 
-PREFIX = "force_interact"
+PREFIX = HANDOVER_CARD
 MOTION_ACTIONS = ("handover_give", "handover_receive")
 POLL_INTERVAL_S = 0.02
 BASELINE_SAMPLES = 5
@@ -205,10 +205,8 @@ class PiperForceInteractPlugin:
         if duration >= timeout_s:
             raise ValueError("confirm_duration_s must be shorter than timeout_s")
         # Installed firmware and payload determine the longest normal pause.
-        stall_timeout = None
-        if not giving:
-            stall_timeout = number(profile, "stall_timeout_s", None, .05,
-                                   GRIPPER_TRAVEL_S - GRIPPER_SETTLE_S)
+        stall_timeout = number(profile, "stall_timeout_s", None, .05,
+                               GRIPPER_TRAVEL_S - GRIPPER_SETTLE_S)
         return {
             "confirm_duration_s": duration,
             "stall_timeout_s": stall_timeout,

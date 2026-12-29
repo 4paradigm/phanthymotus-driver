@@ -73,8 +73,9 @@ Start the card with the arm pre-positioned. Each `handover_give` (open) or
 Each baseline and trigger sample requires new timestamps from all six
 high-speed motor frames and the gripper. An SDK with only an aggregate
 timestamp supports passive telemetry but cannot trigger a handover.
-Receive also requires a deployment-only stall_timeout_s. Measure the
-longest normal startup and closing pause under supervision. Select a
+Both directions require a deployment-only `stall_timeout_s` in each profile.
+Measure the longest normal startup and travel pause separately for opening
+and closing under supervision. Select a
 no-progress window above that pause within 0.05–4.5 s. These software
 bounds span one polling interval up to the 5 s travel budget minus 0.5 s
 for settling. They do not replace measurements on the deployed gripper.
@@ -90,7 +91,9 @@ handover does not trip protection. Do not bypass a fault to complete it.
 The shared PiPER completion path reports
 fast outcomes directly and delivers longer tasks via ACP with a 120 s timeout
 to cover up to 90 s waiting plus gripper travel and delivery.
-`stopmotion` interrupts the active handover. `stop` also closes the card
+`stopmotion` interrupts the active handover. Arm control's Stop also
+interrupts a handover during the wait or gripper travel. The force card's
+`stop` also closes the card
 and revokes manual permission. A cancellation may send one measured-width
 hold only while motion permission remains. Revocation blocks the hold too.
 Check actual standstill after cancellation. A stop request cannot guarantee

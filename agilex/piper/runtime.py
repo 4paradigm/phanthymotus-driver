@@ -27,12 +27,13 @@ from agilex.piper.arm import PiperDriver
 from agilex.piper.monitor import fresh_gripper
 from agilex.piper.control import Previews, healthy, mode_name, mode_plan, ready_to_move, signature, summary, teaching_stopped
 
+HANDOVER_CARD = "force_interact"
+GRIPPER_CARDS = frozenset({"piper_gripper", HANDOVER_CARD})
 _REVOKE_PERMISSION_CARDS = frozenset({
-    "arm_control", "force_interact", "piper_arm", "piper_joint", "piper_permission",
+    "arm_control", HANDOVER_CARD, "piper_arm", "piper_joint", "piper_permission",
 })
-_FAULT_CANCEL_CARDS = frozenset({
-    "arm_control", "force_interact", "piper_arm", "piper_joint",
-    "piper_gripper", "piper_enable", "piper_disable",
+_FAULT_CANCEL_CARDS = GRIPPER_CARDS | frozenset({
+    "arm_control", "piper_arm", "piper_joint", "piper_enable", "piper_disable",
 })
 _BLOCK_MOTION_CARDS = _FAULT_CANCEL_CARDS | frozenset({
     "piper_mode", "piper_standby", "piper_can",
@@ -86,6 +87,7 @@ class PiperRuntime:
         self.closed = False
         self.stopped_cards = set()
         self.active_card = None
+        self.active_action = None
         self.active_object = None
         self.previews = Previews()
         self.last_signature = None
@@ -198,6 +200,12 @@ class PiperRuntime:
             else:
                 self.stopped_cards.discard(name)
 
+    def _cancel_active_locked(self):
+        """Caller holds lifecycle and has checked the active operation's scope."""
+        self.cancel.set()
+        if self.driver is not None and self.active_card != "piper_photo":
+            self.driver.cancel_motion()
+
     def request_stop(self, name=None, *, interrupt_only=False):
         with self.lifecycle:
             if not interrupt_only and (name is None or name in _REVOKE_PERMISSION_CARDS):
@@ -213,10 +221,8 @@ class PiperRuntime:
                 self.previews.invalidate()
             affected = self.gate.locked() and (name is None or name == self.active_card)
             if affected:
-                self.cancel.set()
                 self.previews.invalidate()
-                if self.driver is not None and self.active_card != "piper_photo":
-                    self.driver.cancel_motion()
+                self._cancel_active_locked()
         return {"state": "idle", "operation_stopping": affected,
                 "motor_torque_released": False,
                 "note": "Best-effort hold only; not an emergency stop. CAN loss can prevent holding."}
@@ -344,7 +350,7 @@ class PiperRuntime:
             "joint_limits_deg": None, "control_mode": None, "enabled": None,
             "gripper": None, "faults": None, "motion_enabled": self.motion_enabled,
             "busy": self.gate.locked(), "active_card": self.active_card,
-            "active_object": self.active_object, "active_action": getattr(self, "active_action", None),
+            "active_object": self.active_object, "active_action": self.active_action,
             "last_actions": deepcopy(dict(self.last_actions)),
             "reasons": {},
         }, include_arm=True)
@@ -424,9 +430,7 @@ class PiperRuntime:
                 self.previews.invalidate()
                 affected = self.gate.locked() and self.active_card in _BLOCK_MOTION_CARDS
                 if affected:
-                    self.cancel.set()
-                    if self.driver is not None:
-                        self.driver.cancel_motion()
+                    self._cancel_active_locked()
             return {"motion_enabled": False, "operation_stopping": affected,
                     "motor_torque_released": False, "executed": False,
                     "reminder": "运动许可已关闭；不会失能。失能仍需现场支撑确认。"}

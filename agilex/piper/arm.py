@@ -694,7 +694,7 @@ class PiperDriver:
     def move_gripper(self, width, torque=.5, *, require_permission=None, stall_timeout_s=None):
         self._gripper_command(width, torque, require_permission=require_permission)
         last_stamp = time.time()
-        best_width = None
+        best_error = None
         progress_at = time.monotonic()
         deadline = progress_at + GRIPPER_TRAVEL_S
         near_since = None
@@ -702,18 +702,19 @@ class PiperDriver:
             while time.monotonic() < deadline:
                 self._check_cancelled()
                 grip = self.get_gripper()
+                error = abs(grip.width_mm - width)
                 if stall_timeout_s is not None and grip.feedback_time > last_stamp:
                     last_stamp = grip.feedback_time
                     # Ignore echoed effort. Include startup latency in the
                     # calibrated no-progress window, regardless of CAN rate.
-                    if best_width is None or grip.width_mm < best_width:
-                        best_width = grip.width_mm
+                    if best_error is None or error < best_error:
+                        best_error = error
                         progress_at = time.monotonic()
-                if (stall_timeout_s is not None and grip.width_mm > width + .5
+                if (stall_timeout_s is not None and error > .5
                         and time.monotonic() - progress_at >= stall_timeout_s):
                     raise RuntimeError("Gripper stopped short of target; contact unverified")
                 self._gripper_command(width, torque, require_permission=require_permission)
-                if grip.enabled and abs(grip.width_mm-width) <= .5:
+                if grip.enabled and error <= .5:
                     if near_since is None:
                         near_since = time.monotonic()
                     elif time.monotonic()-near_since >= GRIPPER_SETTLE_S:

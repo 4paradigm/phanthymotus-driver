@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.device import PiperPlugin
-from agilex.piper.runtime import PiperRuntime
+from agilex.piper.runtime import GRIPPER_CARDS, PiperRuntime
 from agilex.piper.intent_motion import (DIRECTIONS, JOG_SPEED_PERCENT, SMALL_STEP_MM,
     DirectionUnavailable, checked_state, end_pose, move_cartesian)
 from agilex.piper.intent_teaching import exit_teaching_and_hold
@@ -373,12 +373,13 @@ class IntentControlPlugin(PiperPlugin):
         with self.lifecycle:
             with self.task_lock:
                 terminal = self.task['state'] in {'completed', 'cancelled', 'failed'}
-            affected = self.gate.locked() and self.active_card == CONTROL and not terminal
+            # The arm task may already be terminal while a separate handover owns the gate.
+            arm_task = self.active_card == CONTROL and not terminal
+            affected = self.gate.locked() and (arm_task or self.active_card in GRIPPER_CARDS)
             if affected:
-                self.cancel.set()
-                if self.driver is not None:
-                    self.driver.cancel_motion()
-                self._phase('stopping')
+                self._cancel_active_locked()
+                if arm_task:
+                    self._phase('stopping')
         return {'state': 'stopping' if affected else 'stopped', 'operation_stopping': affected,
                 'motor_torque_released': False}
 

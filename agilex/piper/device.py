@@ -5,7 +5,7 @@ import time
 
 from agilex.piper.cards import TITLES, build_tools
 from agilex.piper.control import healthy, mode_name, ready_to_move, teaching_stopped
-from agilex.piper.runtime import PiperRuntime, confirm, number
+from agilex.piper.runtime import GRIPPER_CARDS, PiperRuntime, confirm, number
 
 
 class PiperPlugin(PiperRuntime):
@@ -207,9 +207,9 @@ class PiperPlugin(PiperRuntime):
     def halt(self, target):
         affected_cards = {'piper_joint', 'piper_enable', 'piper_disable', 'piper_standby', 'piper_can'}
         if target == 'gripper':
-            affected_cards = {'piper_gripper'}
+            affected_cards = GRIPPER_CARDS
         elif target == 'all':
-            affected_cards |= {'piper_gripper', 'piper_photo'}
+            affected_cards |= GRIPPER_CARDS | {'piper_photo'}
         with self.lifecycle:
             self.previews.invalidate()
             active = self.active_card
@@ -218,9 +218,7 @@ class PiperPlugin(PiperRuntime):
                 in_scope = self.active_object == ('arm' if target == 'arm' else 'gripper')
             affected = self.gate.locked() and in_scope
             if affected:
-                self.cancel.set()
-                if self.driver is not None and active != 'piper_photo':
-                    self.driver.cancel_motion()
+                self._cancel_active_locked()
         return {'state': 'stopping' if affected else 'idle', 'operation_stopping': affected,
                 'active_card': active, 'motor_torque_released': False,
                 'message': '已请求取消并尽力保持；请读取反馈和完成结果' if affected else '本驱动当前没有所选范围内的动作',

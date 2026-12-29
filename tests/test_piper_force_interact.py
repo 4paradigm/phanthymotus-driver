@@ -100,6 +100,9 @@ class _FakeDriver:
         self.teach_status = "DISABLED"
         self.gripper_moves: list[tuple[float, float]] = []
 
+    def firmware(self):
+        return None
+
     def cancel_motion(self):
         self.cancelled.set()
 
@@ -472,6 +475,40 @@ class PiperForceInteractTests(unittest.TestCase):
                                               "threshold_nm": 0.5, "timeout_s": 1.0})
         self.assertEqual(driver.gripper_moves, [])
 
+    def test_disconnected_read_and_tool_routing(self):
+        card = PiperForceInteractPlugin(_FakeRuntime())
+        self.assertIsNone(card.dispatch("start", {"_tool_name": "arm_control"}))
+        info = card.dispatch("info", {})
+        self.assertEqual(info["state"], "idle")
+        self.assertIsNone(info["effort"])
+        self.assertTrue(info["effort_error"])
+        with self.assertRaises(RuntimeError):
+            card.dispatch("read_effort", {})
+
+    def test_stop_scopes_during_handover_wait(self):
+        for target in ("gripper", "all", "stop", "stop_motion"):
+            with self.subTest(target=target):
+                driver = _FakeDriver()
+                runtime = _FakeRuntime(driver)
+                runtime.task["state"] = "completed"
+
+                def interrupt(dt):
+                    if target in ("gripper", "all"):
+                        self.assertFalse(runtime.halt("arm")["operation_stopping"])
+                        result = runtime.halt(target)
+                    else:
+                        result = runtime.dispatch(target, {"_tool_name": "arm_control"})
+                    self.assertTrue(result["operation_stopping"])
+                    self.assertTrue(driver.cancelled.is_set())
+
+                card = PiperForceInteractPlugin(runtime, sleeper=interrupt)
+                card.dispatch("start", {})
+                with self.assertRaises(RuntimeError):
+                    card.dispatch("handover_give", dict(workspace_clear=True))
+                self.assertEqual(runtime.task["state"], "completed")
+                self.assertFalse(driver.gripper_moves)
+                self.assertFalse(runtime.gate.locked())
+
     def test_async_stopmotion_cancels_wait_and_reports_acp_cancelled(self):
         driver = _FakeDriver()
         runtime = _FakeRuntime(driver, motion_enabled=True, async_actions=True)
@@ -517,7 +554,7 @@ class PiperForceInteractTests(unittest.TestCase):
         self.assertEqual(driver.gripper_moves, [])
 
     def test_interrupt_during_gripper_and_permission_revocation(self):
-        for interrupt in ("stopmotion", "stop", "block_motion"):
+        for interrupt in ("stopmotion", "stop", "block_motion", "stop_motion"):
             with self.subTest(interrupt=interrupt):
                 driver = _FakeDriver()
                 runtime = _FakeRuntime(driver, async_actions=True)
@@ -544,6 +581,8 @@ class PiperForceInteractTests(unittest.TestCase):
                 self.assertTrue(entered.wait(1))
                 if interrupt == "block_motion":
                     runtime.motion_permission(interrupt)
+                elif interrupt == "stop_motion":
+                    self.assertTrue(runtime.dispatch(interrupt, {})["operation_stopping"])
                 else:
                     card.dispatch(interrupt, args)
                 self.assertTrue(driver.cancelled.is_set())
@@ -612,6 +651,27 @@ class PiperForceInteractTests(unittest.TestCase):
         self.assertEqual(driver.now, .33)
         self.assertEqual(driver.arm.GripperCtrl.call_args.args[0], 28000)
         self.assertFalse(hasattr(driver, "require_control_permission"))
+
+    def test_give_requires_calibration_and_holds_on_blocked_opening(self):
+        runtime = _FakeRuntime(_FakeDriver())
+        card = PiperForceInteractPlugin(runtime)
+        del runtime.config["force_interact"]["handover_give"]["stall_timeout_s"]
+        with self.assertRaisesRegex(ValueError, "stall_timeout_s"):
+            card.dispatch("handover_give", dict(workspace_clear=True))
+        driver = PiperDriver()
+        driver.arm = Mock()
+        driver.get_state = runtime.driver.get_state
+        driver.gripper_range = lambda: (0., 70.)
+        clock = [0.]
+        def advance(dt):
+            clock[0] += dt
+        driver.get_gripper = lambda: GripperState(min(25., 20. + clock[0]*10), .5, True, 0, clock[0])
+        with patch("time.time", new=lambda: clock[0]), patch("time.monotonic", new=lambda: clock[0]), patch(
+                "time.sleep", new=advance):
+            with self.assertRaisesRegex(RuntimeError, "contact unverified"):
+                driver.move_gripper(65., require_permission=lambda: None, stall_timeout_s=.3)
+        self.assertTrue(.79 <= clock[0] < 1.)
+        self.assertEqual(driver.arm.GripperCtrl.call_args.args[0], 25000)
 
     def test_slow_closing_progress_ignores_echoed_and_negative_effort(self):
         driver = PiperDriver()
