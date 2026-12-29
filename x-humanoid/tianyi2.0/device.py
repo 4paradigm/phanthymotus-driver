@@ -5076,12 +5076,14 @@ class WaistPlugin:
 # HandPlugin (actuator)
 # ══════════════════════════════════════════════════════════════════════════════
 
-# Fingers: full travel in half a second (normalised closure / s). There is no
-# vendor figure for this, so it is deliberately conservative rather than
-# invented precision. Shared by both streaming cards (`servo` and
-# `hand_imitate`) so they enforce the same ceiling on
-# `/inspire_hand/ctrl/{left,right}_hand`.
-HAND_MAX_VELOCITY = 2.0
+# Fingers: normalised closure / s on `/inspire_hand/ctrl/{left,right}_hand`.
+# Measured on Tianyi 2.0 (192.168.11.9) via `/inspire_hand/state/{left,right}_hand`
+# (24.8 Hz) during native firmware `hand.open_palm` <-> `hand.fist` full strokes:
+# 0->1 close takes 0.48 s (0.15<->0.85 open 2.17 /s avg), with sustained 100 ms
+# mid-stroke speed 3.10-3.63 /s across the four fingers (3.92 /s thumb_bend).
+# Shared by both streaming cards (`servo` and `hand_imitate`) so they enforce
+# the same hardware-grounded ceiling on the Inspire fingers.
+HAND_MAX_VELOCITY = 3.5
 
 
 def _inspire_hand_command(angles: list):

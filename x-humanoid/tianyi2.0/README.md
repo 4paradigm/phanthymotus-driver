@@ -1012,12 +1012,17 @@ Inspire hands (`/inspire_hand/ctrl/{left,right}_hand`, domain 0) through
   refuses `execute`/`resume` while `hand` motion is in flight or `servo` is
   streaming.
 - **Shared speed ceiling & measured thresholds (`192.168.11.9`)**: enforces the
-  same `HAND_MAX_VELOCITY = 2.0` (normalised closure / s) declared in
-  `device.py` and shared with `servo.py` (`max_step: 0.09` at `max_hz: 20` with
-  a 10% margin against integer-ms `dt` truncation). With head RGB on
+  same `HAND_MAX_VELOCITY = 3.5` (normalised closure / s) declared in
+  `device.py` and shared with `servo.py`, grounded in `/inspire_hand/state`
+  measurements (24.8 Hz) during native firmware `hand.open_palm` ↔ `hand.fist`
+  full strokes (0→1 close in 0.48 s; sustained 100 ms mid-stroke speed
+  3.10–3.63 /s across the four fingers, 3.92 /s thumb bend). Per-frame slewing
+  scales with actual elapsed `dt` (`0.9 * HAND_MAX_VELOCITY * dt`, capped by
+  `max_step: 0.30`, `max_hz: 30`) so variable pose rates stay smooth without
+  exceeding the hard velocity limit in `ControlSink`. With head RGB on
   `RELIABLE depth=1`, `array('B')` JPEG buffer, and dedicated `executor_rgb`,
-  `capture_to_command_ms` measured ~126 ms typical / 192–236 ms p99 at ~16 Hz
-  (`max_obs_age_ms: 300`, `watchdog_ms: 600`, `ema_alpha: 0.90`,
+  head camera runs ~24 Hz and `capture_to_command_ms` measured ~126 ms typical /
+  192–276 ms p99 (`max_obs_age_ms: 300`, `watchdog_ms: 600`, `ema_alpha: 0.90`,
   `deadband: 0.025`). Inspect `info.capture_to_command_ms`, `info.counters`,
   `info.control_stream`, and `info.rejects` on commissioning.
 

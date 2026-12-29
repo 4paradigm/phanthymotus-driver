@@ -411,8 +411,8 @@ def test_ema_step_and_deadband(rig):
     assert not any("deadband" in r for r in info["rejects"])
 
 
-@pytest.mark.parametrize("max_hz", [15.0, 20.0])
-def test_velocity_margin_no_sink_rejections_at_max_hz(rig, max_hz):
+@pytest.mark.parametrize("max_hz,fps", [(30.0, 30.0), (30.0, 16.0), (30.0, 8.0), (15.0, 15.0)])
+def test_velocity_margin_no_sink_rejections_at_max_hz(rig, max_hz, fps):
     plugin = rig.mod.TianyiHandImitatePlugin(
         {"max_hz": max_hz}, "test", rig.ros, clock=rig.mono_clock, wall_clock=rig.wall_clock)
     try:
@@ -422,9 +422,10 @@ def test_velocity_margin_no_sink_rejections_at_max_hz(rig, max_hz):
         rig.feed_state("right", 0.0)
         assert not plugin.accept(rig.frame(person(), age=0.15))
         assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "running"
-        # Saturate from open -> fist at exact 1/max_hz spacing; 10% velocity margin prevents sink rejects.
-        for _ in range(20):
-            plugin.accept(rig.frame(person(True), dt=1.0 / max_hz, age=0.15))
+        # Saturate from open -> fist across 8..30 Hz; dt-adaptive slew stays below HAND_MAX_VELOCITY
+        # with zero sink rejections and converges within ~0.4 s at every rate.
+        for _ in range(max(6, int(fps * 0.6))):
+            plugin.accept(rig.frame(person(True), dt=1.0 / fps, age=0.15))
         info = plugin.dispatch("info", {})
         sink_counters = info["control_stream"]["right"]["counters"]
         assert sink_counters.get("rejected", 0) == 0

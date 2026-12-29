@@ -43,17 +43,17 @@ def _finite(x):
 
 @dataclass(frozen=True)
 class Settings:
-    max_hz: float = 20.0
+    max_hz: float = 30.0
     ema_alpha: float = 0.90
     deadband: float = 0.025
-    max_step: float = 0.09
+    max_step: float = 0.30
     open_ref: float = 0.12
     fist_ref: float = 0.65
     thumb_bend_max: float = 0.95
     thumb_rotation_max: float = 0.75
     # Measured on Tianyi 2.0 (192.168.11.9):
-    # - obs_age_ms p99 = 184-203 ms, capture_to_command_ms p99 = 192-236 ms -> max_obs_age_ms = 300 (matches servo.py).
-    # - watchdog_ms = 600 avoids false holds during brief hand misses at ~16 Hz.
+    # - obs_age_ms p99 = 184-216 ms, capture_to_command_ms p99 = 192-276 ms -> max_obs_age_ms = 300 (matches servo.py).
+    # - watchdog_ms = 600 avoids false holds during brief hand misses.
     watchdog_ms: int = 600
     max_obs_age_ms: int = 300
     future_tolerance_ms: int = 50
@@ -62,8 +62,12 @@ class Settings:
 
     @property
     def step_limit(self):
-        # Reserve 10% below HAND_MAX_VELOCITY so integer-ms dt truncation in
-        # ControlSink never causes spurious velocity rejections at max_hz.
+        return self.max_step
+
+    @property
+    def min_period_step(self):
+        # Guaranteed step headroom at max_hz (10% below HAND_MAX_VELOCITY so
+        # integer-ms dt truncation in ControlSink never causes velocity rejects).
         return min(self.max_step, round(VELOCITY_MARGIN * HAND_MAX_VELOCITY / self.max_hz, 6))
 
     def __post_init__(self):
@@ -73,7 +77,7 @@ class Settings:
                 and self.feedback_max_age_ms >= 1
                 and 0 <= self.future_tolerance_ms <= 500
                 and 0 < self.ema_alpha <= 1 and 0 < self.max_step <= 1
-                and 0 <= self.deadband < self.step_limit and 0 <= self.open_ref < self.fist_ref <= 1
+                and 0 <= self.deadband < self.min_period_step and 0 <= self.open_ref < self.fist_ref <= 1
                 and 0 <= self.thumb_bend_max <= 1.0 and 0 <= self.thumb_rotation_max <= 0.85
                 and 0 <= self.min_hand_visibility <= 1):
             raise ValueError("invalid hand_imitate rate, filter or calibration")
@@ -87,8 +91,8 @@ class Settings:
                        "upper": [1.0] * 4 + [self.thumb_bend_max, self.thumb_rotation_max],
                        "max_velocity": [HAND_MAX_VELOCITY] * 6,
                        "max_delta_per_step": [self.step_limit] * 6},
-            # Measured ~16 Hz pose stream on Tianyi 2.0 (head RGB RELIABLE depth=1).
-            "rate": {"max_hz": self.max_hz, "expected_hz": min(16.0, self.max_hz),
+            # Measured camera/head ~24 Hz, pose ~16-24 Hz on Tianyi 2.0.
+            "rate": {"max_hz": self.max_hz, "expected_hz": min(24.0, self.max_hz),
                      "watchdog_ms": self.watchdog_ms, "max_obs_age_ms": self.max_obs_age_ms},
             "force_torque": None,
         }
@@ -183,6 +187,7 @@ class _Hand:
         self.ema = None
         self.commands = self.seq = 0
         self.last_sample = -math.inf
+        self.last_sink_ms = None
         self.last_command_ms = None
         self.reason = ""
         self.counters = {"throttled": 0, "deadband": 0, "hand_missing": 0}
@@ -245,10 +250,26 @@ class _Hand:
         ema = target if self.ema is None else [
             a + alpha * (b - a) for a, b in zip(self.ema, target)
         ]
-        values = ema if self.last is None else [
-            old if abs(new - old) < self.cfg.deadband else new
-            for old, new in zip(self.last, ema)
-        ]
+        # Scale per-frame slew by actual elapsed dt (matching ControlSink's
+        # integer-ms clock) so lower pose FPS keeps full smooth velocity up to
+        # max_step while higher FPS stays 10% below HAND_MAX_VELOCITY.
+        now_ms = int(now * 1000)
+        if self.last is None:
+            values = ema
+        else:
+            if self.last_sink_ms is None:
+                max_delta = self.cfg.step_limit
+            else:
+                eff_dt = max(0.0, (now_ms - self.last_sink_ms) / 1000.0)
+                max_delta = min(self.cfg.step_limit, VELOCITY_MARGIN * HAND_MAX_VELOCITY * eff_dt)
+            slewed = [
+                old + max(-max_delta, min(max_delta, new - old))
+                for old, new in zip(self.last, ema)
+            ]
+            values = [
+                old if abs(new - old) < self.cfg.deadband else new
+                for old, new in zip(self.last, slewed)
+            ]
         self.seq += 1
         before = self.commands
         was_holding = bool(self.sink.stats().get("holding"))
@@ -259,7 +280,7 @@ class _Hand:
             "ttl_ms": int(self.cfg.max_obs_age_ms),
         })
         if outcome.applied:
-            self.ema, self.last_sample = ema, now
+            self.ema, self.last_sample, self.last_sink_ms = ema, now, int(self._clock() * 1000)
             if before == self.commands:
                 self.counters["deadband"] += 1
                 self.reason = ""
