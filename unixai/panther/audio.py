@@ -68,7 +68,40 @@ def _pulse_user(config: dict) -> dict[str, int]:
     return _pulse_identity(config)
 
 
-def _resolve_pulse(config: dict, mode=None) -> dict:
+def _run_pulse_probe(command, env, timeout, identity, cancel):
+    """Run one PulseAudio discovery command, interruptible by a recording stop."""
+    if cancel is None:
+        identity_args = _pulse_user(identity)
+        return subprocess.run(command, env=env, timeout=timeout, capture_output=True, text=True,
+                              user=identity_args.get("user"), group=identity_args.get("group"))
+
+    identity_args = _pulse_user(identity)
+    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, user=identity_args.get("user"),
+                          group=identity_args.get("group")) as process:
+        deadline = time.monotonic() + timeout
+        while True:
+            if cancel.is_set():
+                process.terminate()
+                try:
+                    process.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                return None
+            try:
+                stdout, stderr = process.communicate(
+                    timeout=min(0.05, max(0.001, deadline - time.monotonic()))
+                )
+                return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    process.kill()
+                    stdout, stderr = process.communicate()
+                    raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr)
+
+
+def _resolve_pulse(config: dict, mode=None, cancel=None) -> dict:
     """Discover a live host server on every start; vendor sockets change on reboot."""
     resolved = dict(config)
     server = config["server"]
@@ -81,21 +114,23 @@ def _resolve_pulse(config: dict, mode=None) -> dict:
     for candidate in candidates:
         env = dict(os.environ, PULSE_SERVER=candidate)
         try:
-            probe = subprocess.run(["pactl", "info"], env=env, timeout=1,
-                                   capture_output=True, text=True, **_pulse_user(config))
+            probe = _run_pulse_probe(["pactl", "info"], env, 1, config, cancel)
         except subprocess.TimeoutExpired:
             failures.append(candidate + ": connection timed out")
             continue
+        if probe is None:
+            raise RuntimeError("PulseAudio discovery cancelled")
         if probe.returncode == 0:
             if mode is not None:
                 collection = "sources" if mode == "mic" else "sinks"
                 try:
-                    devices = subprocess.run(
-                        ["pactl", "list", "short", collection], env=env, timeout=2,
-                        capture_output=True, text=True, **_pulse_user(config))
+                    devices = _run_pulse_probe(["pactl", "list", "short", collection],
+                                               env, 2, config, cancel)
                 except subprocess.TimeoutExpired:
                     failures.append(candidate + ": device listing timed out")
                     continue
+                if devices is None:
+                    raise RuntimeError("PulseAudio discovery cancelled")
                 names = [row.split()[1] for row in devices.stdout.splitlines()
                          if len(row.split()) >= 2]
                 if devices.returncode != 0 or config["device"] not in names:
@@ -104,6 +139,8 @@ def _resolve_pulse(config: dict, mode=None) -> dict:
             resolved["server"] = candidate
             return resolved
         failures.append(probe.stderr.strip()[-120:])
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("PulseAudio discovery cancelled")
     raise RuntimeError("No reachable host PulseAudio server: " + "; ".join(failures))
 
 
