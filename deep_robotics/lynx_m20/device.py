@@ -123,6 +123,7 @@ class M20Nodes:
         self.nav_cmd_pub = self.robot.create_publisher(NavCmd, topics.get("nav_cmd", "/NAV_CMD"), 10)
         self.charge_pub = self.robot.create_publisher(StdMsgInt32, topics.get("charge", "/CHARGE"), 10)
         self.lock = threading.Lock()
+        self.battery = None
         self.auto_charge = None
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()

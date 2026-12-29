@@ -259,6 +259,48 @@ class TestDirectDock:
                 self.run("rearm", **args)
         self.request.assert_not_called()
 
+    def test_navigation_complete_does_not_block_dock_or_exit(self):
+        self.nav = 4
+        self.run("dock")
+        assert self.update(1)["phase"] == "docking"
+        self.run("cancel")
+        assert self.update(0)["phase"] == "idle"
+
+    def test_locked_status_preserves_fields(self):
+        status = self.run("status")
+        with self.nodes.chassis_command_lock:
+            locked = self.run("status")
+        assert locked.keys() == status.keys()
+        assert locked["busy"] and locked["reports"] == {}
+        assert locked["battery_age_s"] is None
+
+    def test_rearm_refreshes_external_estop(self):
+        self.card.latch_estop()
+        assert self.update(2)["phase"] == "unknown"
+        self.now += 1
+        result = self.run("rearm", confirm=True)
+        assert result["phase"] == "verifying" and result["busy"]
+        assert result["error"] is None
+
+    def test_rearm_preserves_interrupted_dock_lock(self):
+        self.run("dock")
+        self.card.latch_estop()
+        assert self.update(1)["phase"] == "unknown"
+        self.now += 1
+        result = self.run("rearm", confirm=True)
+        assert result["busy"] and result["phase"] == "unknown"
+        assert not result["soft_estop_latched"] and "现场检查" in result["error"]
+        assert self.request.call_args_list == [DOCK]
+
+    def test_rearm_idle_after_external_estop(self):
+        self.card.latch_estop()
+        self.update(2)
+        self.basic["Charge"] = 0
+        self.now += 1
+        result = self.run("rearm", confirm=True)
+        assert result["phase"] == "idle" and not result["busy"]
+        assert result["error"] is None
+
     def test_rearm_before_exit(self):
         self.basic["Charge"] = 2
         self.bundle.dispatch("motion", {"action": "soft_estop"})

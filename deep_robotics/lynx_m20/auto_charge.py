@@ -12,6 +12,8 @@ _EXIT = ("cancelled_request", "exiting")
 _CHARGING = ("charging", "evidence_lost")
 _IDLE = ("idle", "ended", "failed")
 _CONTROLLER_FRESH_S = 3
+_NAV_INACTIVE = (0, 4)  # M20 NavStatus: idle or navigation completed.
+_ESTOP_ERROR = "stopped or E-stop active"
 
 
 class FeedbackGap(RuntimeError):
@@ -190,7 +192,7 @@ class AutoCharge:
         stamp = min(self.raw[key][0] for key in ("1002/6", "1002/7"))
         if latched and (self._stopped_at is None or stamp <= self._stopped_at):
             raise RuntimeError("E-stop: 等待急停后的新底盘与导航反馈")
-        if (self.nodes.motion_active() or type(nav) is not int or nav != 0
+        if (self.nodes.motion_active() or type(nav) is not int or nav not in _NAV_INACTIVE
                 or type(basic.get("Charge")) is not int or basic["Charge"] not in range(4)):
             raise RuntimeError("verify E-stop release and fresh chassis feedback")
         return latched, basic
@@ -249,6 +251,16 @@ class AutoCharge:
                 self._request_stand(state)
             return dict(self._state(self._activity()), rearmed=latched, stand_requested=state != 17,
                         message="已站立，无需重复起立" if state == 17 else "起立请求已受理，等待新反馈 MotionState=17")
+        # Reconcile external feedback only. Never clear an uncertain command on rearm.
+        if self.phase == "unknown" and self.error == _ESTOP_ERROR and not self.done.is_set():
+            if self.submitted_at is not None or self._resume_phase is not None:
+                self.error = "急停前的指令结果未确认，保持互锁，请现场检查"
+            else:
+                try:
+                    self.phase = self._next_phase("unknown") if basic["Charge"] else "idle"
+                    self.error = None
+                except Exception as exc:
+                    self.phase, self.error = "unknown", str(exc)
         result = self._state(self._activity())
         message = "已清除本驱动软急停标记" if latched else "本驱动没有软急停标记，无需重复 rearm"
         message += "。rearm 不执行起立或进桩。"
@@ -264,7 +276,7 @@ class AutoCharge:
         if self.estop.is_set() or type(basic.get("HES")) is not int or basic["HES"] != 0:
             if self.phase not in _IDLE:
                 self.phase = "unknown"
-            raise RuntimeError("stopped or E-stop active")
+            raise RuntimeError(_ESTOP_ERROR)
         if type(nav) is not int or nav not in (0, 1, 2, 3, 4, 5, 255):
             raise ValueError("invalid navigation status")
         if type(charge) is not int or charge not in range(6):
@@ -278,7 +290,7 @@ class AutoCharge:
         if self.nodes.motion_active():
             raise RuntimeError("底盘有其他运动指令，请先停止运动")
         nav, basic, charge = self._feedback()
-        if nav or self._pending((1003, 1), self.raw["1002/7"][0]):
+        if nav not in _NAV_INACTIVE or self._pending((1003, 1), self.raw["1002/7"][0]):
             raise RuntimeError("导航尚未确认空闲，未发送回充指令")
         if self._pending((2, 24), self.raw["1002/6"][0]) or self._awaiting_feedback():
             raise RuntimeError("尚未收到上一条指令之后的新状态，未发送回充指令")
@@ -293,7 +305,7 @@ class AutoCharge:
         elif action == "reset" and (charge or self.phase not in (*_IDLE, "unknown")):
             raise RuntimeError("cancel active motion first")
         if self.estop.is_set() or self.done.is_set():
-            raise RuntimeError("stopped or E-stop active")
+            raise RuntimeError(_ESTOP_ERROR)
         return charge
 
     def _execute(self, action, transport):
@@ -320,7 +332,7 @@ class AutoCharge:
             if not sent:
                 raise RuntimeError("basic_server disabled")
             if self.done.is_set() or self.estop.is_set():
-                raise RuntimeError("stopped or E-stop active")
+                raise RuntimeError(_ESTOP_ERROR)
             if transport == "ros2":
                 self.phase = pending
                 return reply
@@ -364,7 +376,7 @@ class AutoCharge:
             return self.phase
         if self.phase == "standing_up":
             state = basic.get("MotionState")
-            if (nav or charge or basic.get("Version") != "PRO"
+            if (nav not in _NAV_INACTIVE or charge or basic.get("Version") != "PRO"
                     or type(basic.get("Sleep")) is not int or basic["Sleep"] != 0
                     or type(basic.get("ControlUsageMode")) is not int
                     or basic["ControlUsageMode"] not in (0, 1)
@@ -376,8 +388,8 @@ class AutoCharge:
                 raise RuntimeError("10 秒内未确认起立，请现场检查，禁止自动重试")
             return self.phase
         if self.phase == "reset_request":
-            return "idle" if nav == charge == 0 else self.phase
-        if nav or charge >= 4:
+            return "idle" if nav in _NAV_INACTIVE and charge == 0 else self.phase
+        if nav not in _NAV_INACTIVE or charge >= 4:
             raise RuntimeError(f"回充状态异常 (Status={nav}, Charge={charge})，请现场检查")
         if charge == 3:
             return "exiting"
@@ -418,8 +430,13 @@ class AutoCharge:
             except Exception as exc:
                 sample, issue = (None, []), f"BMS: {exc}"
         if not self.lock.acquire(blocking=False):
-            return None if advance else dict(ready=self.ready, busy=True, phase=self.phase,
-                                              error=self.error or self._start_error)
+            if advance:
+                return None
+            # Do not read mutable report buffers while a command owns the lock.
+            return dict(ready=self.ready, busy=True, phase="unknown", mode="direct",
+                        soft_estop_latched=self.estop.is_set(), attempt=self.attempt,
+                        error=self.error or self._start_error, currents_a=[],
+                        battery_age_s=None, reports={})
         try:
             if sample is not None:
                 self.sample = sample
