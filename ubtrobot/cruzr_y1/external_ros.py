@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 from xml.sax.saxutils import escape
-from laser_mount import LaserMount
+from laser_mount import LaserMount, scan_deadline
 from telemetry import header_stamp_ns, planar_yaw, source_timing
 
 
@@ -164,7 +164,7 @@ class SnapshotBackend:
                 data.update(self.laser_mount.for_scan(data.get('header') or {}, received, self.max_age_s))
                 # Navi's frame-less point-cloud input starts its 600 ms age
                 # window on receipt. Never inject an already expired sample.
-                data['scan_deadline'] = received + min(.6, self.max_age_s)
+                data['scan_deadline'] = scan_deadline(received, self.max_age_s)
             self.sequence += 1
             self.samples[source] = (received, self.sequence, data)
 

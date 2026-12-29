@@ -9,7 +9,10 @@ from common.vendor_runtime import action_schema, tool
 
 DEFAULT_TOPIC = '/actucore/navi/cmd'
 PRESETS = {'slow': 0.15, 'normal': 0.30, 'fast': 0.50}
-DEFAULT_LINEAR = 0.8
+# Older base_servo-only deployments can omit either base_drive cap. Keep the
+# original per-axis fallback even when constructing the plugin outside build_plugins.
+LEGACY_LINEAR_CAP = 0.1
+LEGACY_ANGULAR_CAP = 0.2
 
 
 def _positive(key, value, maximum=None):
@@ -24,9 +27,8 @@ def _positive(key, value, maximum=None):
 
 
 def _fields(drive: dict) -> dict:
-    # 上限取自同一台车的 base_drive，未覆盖时沿用它的默认值。
-    linear = _positive('max_linear_speed_mps', drive.get('max_linear_speed_mps', DEFAULT_LINEAR))
-    angular = _positive('max_angular_speed_rad_s', drive.get('max_angular_speed_rad_s', 1.0))
+    linear = _positive('max_linear_speed_mps', drive.get('max_linear_speed_mps', LEGACY_LINEAR_CAP))
+    angular = _positive('max_angular_speed_rad_s', drive.get('max_angular_speed_rad_s', LEGACY_ANGULAR_CAP))
     fields = {
         'dry_run': {'title': '空跑模式 (dry_run)', 'type': 'boolean', 'default': True,
                     'description': '开启后仅校验和预览。关闭后启动项目仍待命，执行 resume 才申请实控。'},
@@ -83,7 +85,7 @@ def _fields(drive: dict) -> dict:
 
 def _linear_limit(settings, drive):
     preset = PRESETS.get(settings['speed_preset'], settings['max_linear_speed_mps'])
-    return min(preset, drive.get('max_linear_speed_mps', DEFAULT_LINEAR))
+    return min(preset, drive.get('max_linear_speed_mps', LEGACY_LINEAR_CAP))
 
 
 def configure(current: dict, changes: dict, drive: dict) -> dict:

@@ -16,7 +16,6 @@ class LaserSelfFilter:
         self.enabled = enabled
         self.candidates = {"left": 0, "right": 0}
         self.removed = 0
-        self.has_remaining_obstacle = False
         self.nearest = None
         self.near = []
 
@@ -30,11 +29,7 @@ class LaserSelfFilter:
             if self.enabled:
                 self.removed += 1
                 return True
-        # After masking, far returns alone cannot establish a usable obstacle
-        # cloud. Allow for float32 rounding at Navi's 6 m near/far boundary.
         distance = math.hypot(forward, left)
-        if distance < 6. - 1e-6:
-            self.has_remaining_obstacle = True
         if self.nearest is None or distance < self.nearest['radius_m']:
             self.nearest = dict(beam=beam, x_m=forward, y_m=left, radius_m=distance)
         # Keep a support margin for the 5 cm spatial and 10 cm temporal

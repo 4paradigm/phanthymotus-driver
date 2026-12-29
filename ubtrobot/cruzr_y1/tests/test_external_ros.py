@@ -63,7 +63,15 @@ class ExternalReaderTests(unittest.TestCase):
         self.assertFalse(backend.health()['control_available'])
         self.assertEqual(0.3, asyncio.run(backend.dispatch('imu.latest', {}))['measurement']['angular_velocity']['z'])
 
-
+    def test_cloud_deadline_uses_first_receipt_and_respects_shorter_reader_limit(self):
+        for limit, expected in ((1., 10.6), (.25, 10.25)):
+            with self.subTest(max_age_s=limit):
+                clock = Mock(return_value=10.)
+                backend = SnapshotBackend(max_age_s=limit, clock=clock)
+                backend.receive('scan', {'header': {'frame_id': 'base_link'}, 'ranges': [1.]})
+                clock.return_value = 10.2
+                scan = asyncio.run(backend.dispatch('lidar.latest', {}))['scan']
+                self.assertEqual(expected, scan['scan_deadline'])
 
     def test_parent_dds_environment_is_not_changed_and_rpc_mode_has_no_child(self):
         with patch.dict(os.environ, {'ROS_DOMAIN_ID': '42', 'FASTRTPS_DEFAULT_PROFILES_FILE': '/local.xml'}):

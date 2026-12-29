@@ -39,7 +39,8 @@ class ServoTests(unittest.TestCase):
         backend.spatial.idle = Mock()
         self.backend = backend
         self.worker.call.side_effect = lambda method, **kw: backend.call(method, kw)
-        self.card = BaseServoPlugin({}, {}, 'test', self.ros, self.worker, self.gate)
+        drive = dict(max_linear_speed_mps=.8, max_angular_speed_rad_s=1.)
+        self.card = BaseServoPlugin({}, drive, 'test', self.ros, self.worker, self.gate)
         self.bundle = DriverBundle([CanvasCard(self.card)])
         self.bundle.start_all()
 
@@ -166,6 +167,25 @@ class ServoTests(unittest.TestCase):
         self.assertTrue(self.call('start', instance_id='one', input_topic=topic)['awaiting_confirmation'])
         self.worker.call.assert_not_called()
         return topic
+
+    def test_parked_resume_rejects_mismatched_wiring_before_admission(self):
+        topic = self.parked_canvas()
+        for args, reason in (
+                (dict(input_topic='/other/cmd', instance_id='one'), 'base_servo_resume_topic_mismatch'),
+                (dict(input_topic=topic, instance_id='old'), 'base_servo_resume_instance_mismatch')):
+            for confirmation in ({}, {'confirm_motion': True}):
+                with self.subTest(args=args, confirmation=confirmation):
+                    result = self.call('resume', **args, **confirmation)
+                    self.assertEqual(reason, result['error'])
+                    self.assertFalse(self.call('info')['armed'])
+        self.assert_parked_without_admission()
+
+    def assert_parked_without_admission(self):
+        self.worker.call.assert_not_called()
+        self.node.create_subscription.assert_not_called()
+        self.assertIsNone(self.gate.owner)
+        self.assertEqual('CHASSIS_MODE_PARKED', self.status['mode'])
+        self.assertFalse(self.writes)
 
     def test_wired_resume_exits_park_with_one_zero_before_subscribing(self):
         topic = self.parked_canvas()
@@ -1221,6 +1241,14 @@ class ServoTests(unittest.TestCase):
         self.activate()
         self.send(1)
         self.card._tick()
+        self.assert_queued_resume_cancelled({'confirm_motion': True}, 'paused')
+
+    def test_parked_queued_canvas_resume_cannot_unpark_after_config_change(self):
+        topic = self.parked_canvas()
+        self.assert_queued_resume_cancelled({'input_topic': topic}, 'ready')
+        self.assert_parked_without_admission()
+
+    def assert_queued_resume_cancelled(self, args, expected_state):
         original = self.card.lifecycle
         queued, proceed = threading.Event(), threading.Event()
 
@@ -1236,12 +1264,13 @@ class ServoTests(unittest.TestCase):
 
         self.card.lifecycle = TrackedLock()
         results = []
-        worker = threading.Thread(target=lambda: results.append(
-            self.card.dispatch('resume', {'confirm_motion': True})))
+        worker = threading.Thread(target=lambda: results.append(self.card.dispatch('resume', args)))
         worker.start()
         try:
             self.assertTrue(queued.wait(1))
-            self.assertEqual('paused', self.call('config', speed_preset='fast')['state'])
+            changed = self.call('config', speed_preset='fast')
+            self.assertTrue(changed['changed'])
+            self.assertEqual(expected_state, changed['state'])
         finally:
             proceed.set()
         worker.join(1)

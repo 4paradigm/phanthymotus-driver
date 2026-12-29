@@ -67,6 +67,8 @@ Y1 只注册一张连续速度执行卡 `base_servo`。Navi 负责目标跟踪�
 
 #### 参数与协议
 
+`base_servo` 从 `plugins.base_drive` 读取本机速度上限。随附部署配置为平移 0.8 m/s、转向 1.0 rad/s，默认 normal 档将平移限至 0.30 m/s。旧部署缺少某项上限时，仅对缺失项沿用原 `base_servo` 的限制，平移为 0.10 m/s，转向为 0.20 rad/s。齿轮可选范围和发给 Navi 的声明使用同一组限制。
+
 | 配置 | 行为 |
 |---|---|
 | `speed_preset` | `slow`、`normal`、`fast` 分别为 0.15、0.30、0.50 m/s。默认 normal。选择 `custom` 时使用 `max_linear_speed_mps`。所有档位都受本机 `base_drive` 平移上限约束。 |
@@ -267,7 +269,9 @@ model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点�
 
 近点统计仅供诊断。卡片不会按固定束号屏蔽测距或用旧点替代当前观测。Navi 的历史记忆、转向半径与这组诊断范围相互独立。
 
-剔除后若没有剩余点或仅剩远距回波，卡片暂停发布该帧点云并报告 `lidar_no_returns_after_self_filter`。恢复有效观测后自动继续发布。
+车身过滤后仍有有效点时，卡片发布剩余点云，包括只剩 6 米以外回波的帧。远近分类交给 Navi。原始扫描没有有效点时报告 `lidar_no_valid_returns`，有效点全部被车身过滤时报告 `lidar_no_returns_after_self_filter`。这两种情况都不发送空点云，恢复有效观测后自动继续发布。
+
+点云发布和 `info` 的过期判断均从读取进程首次收到该帧时计时，取 `external_ros.max_age_s` 和 600 ms 中较短的时限。随附配置的通用读取时限为 1 秒，雷达点云使用 600 ms。序列化与进程间传输消耗同一份时间预算。
 
 ## ext_mic / speaker 主机桥
 

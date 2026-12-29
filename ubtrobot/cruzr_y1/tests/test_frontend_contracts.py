@@ -324,6 +324,35 @@ class FrontendContracts(unittest.TestCase):
         card._points_publisher.publish.assert_called_once()
         self.assertEqual(2, card._json_publisher.publish.call_count)
 
+    def test_cloud_and_info_share_original_scan_deadline(self):
+        from telemetry import source_timing
+        for reader, effective in ((1.25, 1.25), (2., 1.6)):
+            with self.subTest(reader_deadline=reader):
+                card, scan = self.laser_card()
+                card._running = True
+                scan['timing'] = source_timing(scan, receipt_monotonic_s=1.)
+                scan['scan_deadline'] = reader
+                with patch('device.time.monotonic', return_value=1.2) as now:
+                    card._publish(scan)
+                    now.return_value = effective
+                    self.assertEqual('running', card._state()['state'])
+                    now.return_value += .001
+                    self.assertEqual('stale', card._state()['state'])
+                    card._publish(scan)
+                    self.assertEqual('lidar_scan_stale', card._state()['message'])
+                card._points_publisher.publish.assert_called_once()
+
+    def test_invalid_deadline_or_future_receipt_cannot_publish(self):
+        from telemetry import source_timing
+        card, scan = self.laser_card()
+        future = source_timing(scan, receipt_monotonic_s=2.)
+        with patch('device.time.monotonic', return_value=1.):
+            for data in ({'scan_deadline': math.nan}, {'timing': future}):
+                with self.subTest(data=data):
+                    card._publish(dict(scan, **data))
+                    self.assertEqual('lidar_scan_stale', card._state()['message'])
+        card._points_publisher.publish.assert_not_called()
+
     def test_single_return_is_reported_immediately_even_without_a_neighbour(self):
         card, scan = self.y1_laser({732: .55, 1493: .9}, self_filter_enabled=True)
         scan['diagnostic_pose'] = [0., 0., 0.]
@@ -382,15 +411,8 @@ class FrontendContracts(unittest.TestCase):
         self.assertEqual(0, info['clouds_published'])
         self.assertEqual(2, info['latest']['self_filter']['removed'])
         self.assertIsNone(info['latest']['points_frame_id'])
-        # Another in-box hit plus a far return cannot establish a usable cloud.
-        scan['ranges'][745] = .380
-        scan['ranges'][1493] = 7.
-        card._publish(scan)
-        card._points_publisher.publish.assert_not_called()
-        self.assertEqual('lidar_no_returns_after_self_filter', card.dispatch('info', {})['message'])
         card._publish(dict(scan, mount_to_base=None))
         self.assertIsNone(card.dispatch('info', {})['latest']['self_filter']['candidates'])
-        scan['ranges'][745] = scan['ranges'][1493] = None
         scan['ranges'][254] = scan['ranges'][744] = 1.
         card._publish(scan)
         info = card.dispatch('info', {})
@@ -398,6 +420,26 @@ class FrontendContracts(unittest.TestCase):
         self.assertEqual(1, info['clouds_published'])
         self.assertEqual(2, info['latest']['published_points'])
         self.assertEqual(0, info['latest']['self_filter']['removed'])
+
+    def test_self_filter_preserves_sparse_and_dense_far_returns(self):
+        for far_beams in ([1493], range(50, 2000, 50)):
+            with self.subTest(count=len(far_beams)):
+                far = {i: 7. for i in far_beams}
+                card, scan = self.y1_laser({254: .43, 744: .388, **far}, self_filter_enabled=True)
+                card._running = True
+                card._publish(scan)
+                info = card.dispatch('info', {})
+                self.assertEqual('running', info['state'])
+                self.assertEqual(2, info['latest']['self_filter']['removed'])
+                self.assertEqual(len(far), info['latest']['published_points'])
+                self.assertEqual(1, info['clouds_published'])
+                wire = bytes(card._points_publisher.publish.call_args.args[0].data)
+                self.assertEqual((16, len(far)), struct.unpack_from('<II', wire))
+                self.assertEqual(len(far)*16 + 8, len(wire))
+                points = struct.iter_unpack('<ffff', wire[8:])
+                self.assertTrue(all(math.hypot(x, y) > 6. for x, y, _, _ in points))
+                raw = json.loads(card._json_publisher.publish.call_args.args[0].data)
+                self.assertEqual(len(far) + 2, raw['valid_points'])
 
     def test_self_filter_requires_explicit_boolean_opt_in(self):
         for setting in (False, 1, 'true', 'false', None):

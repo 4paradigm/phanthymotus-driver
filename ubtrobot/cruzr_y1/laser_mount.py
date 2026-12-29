@@ -10,6 +10,13 @@ def _finite(*values):
     return all(type(v) in (int, float) and math.isfinite(v) for v in values)
 
 
+def scan_deadline(received, max_age_s=math.inf):
+    """Respect the reader's shorter limit and cap clouds at Navi's 600 ms window."""
+    if not _finite(received):
+        raise ValueError('lidar_scan_stale')
+    return received + min(.6, max_age_s)
+
+
 def _planar_mount(tf, source):
     if tf['header']['frame_id'] != 'base_link' or tf['child_frame_id'] != 'laser':
         raise ValueError('lidar_tf_frame_mismatch')
@@ -87,7 +94,7 @@ def checked_mount(scan, *, now=None):
     """Check the worker response at the point-cloud boundary."""
     # Worker and card share the Jetson monotonic clock. Include RPC delay.
     if now is not None:
-        if now > scan.get('scan_deadline', math.inf):
+        if 'scan_deadline' in scan and (not _finite(scan['scan_deadline']) or now > scan['scan_deadline']):
             raise ValueError('lidar_scan_stale')
         if now > scan.get('tf_deadline', math.inf):
             raise ValueError('lidar_tf_stale')

@@ -29,5 +29,9 @@ COPY resource/cruzr_y1.urdf /work/resource/cruzr_y1.urdf
 COPY resource/motion_presets.json /work/resource/motion_presets.json
 COPY common/logsafe.py /deploy/common/logsafe.py
 
+# Resolve lazy card imports with every plugin disabled, without starting ROS or the reader.
+RUN export PYTHONDONTWRITEBYTECODE=1 && . /opt/ros/humble/setup.sh && \
+    python3 -c 'from tf2_msgs.msg import TFMessage; import main, external_ros, native_backend, rpc; main.build_plugins({}, "build", None)'
+
 EXPOSE 15751
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /opt/cruzr-y1-audio/local_setup.bash && exec python3 /work/main.py"]

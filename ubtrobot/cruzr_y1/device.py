@@ -20,7 +20,7 @@ from urllib.request import Request, urlopen, build_opener, HTTPSHandler, HTTPRed
 from common.vendor_runtime import tool
 from common.camera_info import build as build_camera_info
 from factory_ros import CAMERAS as FACTORY_RGBD
-from laser_mount import checked_mount
+from laser_mount import checked_mount, scan_deadline
 from laser_self_filter import LaserSelfFilter, NearReturns
 from telemetry import source_timing, camera_timing, set_message_stamp, display_fields, check_receipt_age
 
@@ -866,7 +866,7 @@ class LidarSensorPlugin:
         self._last_error = ""
         self._scans = 0
         self._clouds = 0
-        self._received_at = None
+        self._scan_timing = None
         self._last = {}
         self._lock = threading.RLock()
 
@@ -932,7 +932,7 @@ class LidarSensorPlugin:
             self._stop_event = threading.Event()
             self._running = True
             self._last = {}
-            self._received_at = None
+            self._scan_timing = None
             self._last_error = ""
             self._thread = threading.Thread(target=self._poll_loop,
                                             name="cruzr-y1-lidar", daemon=True)
@@ -1023,7 +1023,10 @@ class LidarSensorPlugin:
             from array import array
             self_filter = LaserSelfFilter(self._self_filter_enabled)
             wire = self.pointcloud_bytes(payload, mount, self_filter)
-            if self_filter.removed and not self_filter.has_remaining_obstacle:
+            # Navi separates near obstacles and distant rays. Only a genuinely
+            # empty cloud would give it no observations after masking.
+            remaining = payload["valid_points"] - self_filter.removed
+            if not remaining:
                 error = "lidar_no_returns_after_self_filter"
             # The binary cloud has no source stamp. Check the original deadline
             # again after serialization, before starting Navi's arrival clock.
@@ -1033,18 +1036,19 @@ class LidarSensorPlugin:
                 try:
                     ready = time.monotonic()
                     checked_mount(scan, now=ready)
+                    received = first if first is not None else ready
+                    deadline = min(scan_deadline(received), scan.get("scan_deadline", math.inf))
+                    if not received <= ready <= deadline:
+                        raise ValueError("lidar_scan_stale")
                     if first is not None:
-                        if type(first) not in (int, float) or not 0 <= ready - first <= .6:
-                            raise ValueError("lidar_scan_stale")
                         reader_to_cloud_ms = round((ready - first) * 1000, 3)
                 except ValueError as exc:
                     error = str(exc)
             if not error:
                 self._points_publisher.publish(cloud)
                 self._clouds += 1
-                published = payload["valid_points"] - self_filter.removed
-                proximity = self._near_returns.describe(
-                    scan, self_filter, first if first is not None else ready)
+                published = remaining
+                proximity = self._near_returns.describe(scan, self_filter, received)
         if not published:
             self._near_returns = NearReturns()
         # Keep JSON encoding and native preview traffic off the cloud's critical
@@ -1074,7 +1078,7 @@ class LidarSensorPlugin:
                       },
                       "timestamp_ms": time.time_ns() // 1_000_000}
         self._scans += 1
-        self._received_at = first if published and first is not None else time.monotonic()
+        self._scan_timing = (received, deadline) if published else None
         self._last_error = error
 
     @staticmethod
@@ -1123,10 +1127,12 @@ class LidarSensorPlugin:
         return bytes(buf)
 
     def _state(self):
-        age = None if self._received_at is None else time.monotonic() - self._received_at
+        timing = self._scan_timing
+        now = time.monotonic()
+        age = None if timing is None else now - timing[0]
         state = "error" if self._last_error else "idle"
         if self._running and not self._last_error:
-            state = "loading" if age is None else "stale" if age > .6 else "running"
+            state = "loading" if timing is None else "stale" if now > timing[1] else "running"
         result = {"state": state, "age_s": age,
                   "topic_out": self._topics(),
                   "self_filter_enabled": self._self_filter_enabled,
@@ -1191,10 +1197,7 @@ def build_plugins(config: dict, namespace: str, ros2):
     if enabled('base_drive'):
         cards.append(BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate))
     if enabled('base_servo'):
-        # Old base_servo-only deployments may not declare base_drive limits.
-        # Keep their original caps, never inherit another card's saved settings.
-        drive = {'max_linear_speed_mps': .1, 'max_angular_speed_rad_s': .2,
-                 **plugins.get('base_drive', {})}
+        drive = plugins.get('base_drive', {})
         cards.append(BaseServoPlugin(plugins['base_servo'], drive, namespace, ros2, worker, gate))
     if enabled('arm_gesture'):
         cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))

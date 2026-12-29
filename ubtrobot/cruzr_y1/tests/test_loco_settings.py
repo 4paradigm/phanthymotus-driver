@@ -32,6 +32,23 @@ class LocoSettingsTests(unittest.TestCase):
         self.assertEqual({'half_length': .35, 'half_width': .35, 'source': 'estimate'}, raw['footprint'])
         self.assertNotIn('min_magnitude', raw['limits'])
 
+    def test_missing_drive_caps_stay_conservative_on_each_axis(self):
+        for drive, linear, angular in (
+                ({}, .1, .2),
+                ({'max_linear_speed_mps': .45}, .45, .2),
+                ({'max_angular_speed_rad_s': .7}, .1, .7),
+                (self.drive, .8, 1.)):
+            with self.subTest(drive=drive):
+                settings = defaults({'speed_preset': 'custom'}, drive)
+                raw = descriptor(settings, drive, 10)
+                fields = definition(settings, drive, raw)['configSchema']['properties']
+                self.assertEqual([linear, linear, 0, 0, 0, angular], raw['limits']['upper'])
+                for key, cap in [('max_linear_speed_mps', linear), ('max_vy', linear), ('wz_limit', angular)]:
+                    self.assertEqual(cap, fields[key]['maximum'])
+                    self.assertEqual(cap, fields[key]['default'])
+                    with self.assertRaisesRegex(ValueError, key):
+                        configure(settings, {key: cap + .01}, drive)
+
     def test_deployed_footprint_matches_canvas_and_keeps_explicit_overrides(self):
         config = yaml.safe_load((Path(__file__).resolve().parents[1] / 'config.yaml').read_text())['plugins']
         drive = config['base_drive']
