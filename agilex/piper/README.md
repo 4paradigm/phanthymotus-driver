@@ -70,11 +70,16 @@ to both sides. If Stop times out, `state: "stopping"` blocks restart: check the
 arms and retry Stop; do not disconnect a bus during a pending hold. Inspect `info.arms`
 and `trace.arms` separately, particularly for unconfirmed stops. There is no
 inter-arm collision detection or synchronized motion. Use only isolated,
-non-overlapping workspaces; never use for common loads.
+non-overlapping workspaces; never use for common loads. The secondary
+`PiperRuntime` (`can_b`) is scoped to `teleop_control`: `piper_status`,
+`joints`, `arm_control`, and `deploy/diagnose.py` monitor only the primary
+(`can_a`) runtime, so inspect `teleop_control.info.arms` and `trace.arms`
+for right-arm state and `stop_unconfirmed`.
 
 Migration: unset any leftover `PIPER_TELEOP_SIDE` environment variable (during
 driver startup, `build_plugins` logs a warning and skips registering
-`teleop_control` so `arm_control`, `joints`, `model`, and cameras remain
+`teleop_control` on any invalid `teleop_control` configuration or leftover
+`PIPER_TELEOP_SIDE`, so `arm_control`, `joints`, `model`, and cameras remain
 available) and remove `deadman_side` before enabling teleop. Replace separate
 side instances with one dual card, not two single-arm consumers of the same
 gamepad. Verify physical left/right wiring.

@@ -1845,7 +1845,7 @@ def test_card_toggles_enable_gripper_and_invert_axes_without_yaml(monkeypatch):
         env.cleanup()
 
 
-def test_all_actions_return_plain_dicts_and_opt_in_and_public_contract_only(monkeypatch):
+def test_all_actions_return_plain_dicts_and_opt_in_and_public_contract_only(monkeypatch, capsys):
     # Verify every teleop_control action returns a plain dict (no {"content": ...} double-encoding).
     env = _make_hw_env(monkeypatch)
     try:
@@ -1873,8 +1873,15 @@ def test_all_actions_return_plain_dicts_and_opt_in_and_public_contract_only(monk
             finally:
                 for p in disabled:
                     p.stop()
-            with pytest.raises(ValueError, match='enabled'):
-                build_plugins({'data_dir': tmp.name, 'teleop_control': {'enabled': 'true'}}, 'agilex', None)
+            bad = build_plugins({'data_dir': tmp.name, 'teleop_control': {'enabled': 'true'}}, 'agilex', None)
+            try:
+                names = {t['name'] for p in bad for t in (p.get_tools() if hasattr(p, 'get_tools') else [p.get_tool()])}
+                assert pad.NAME not in names
+                assert {'arm_control', 'joints', 'model'} <= names
+                assert 'enabled' in capsys.readouterr().out
+            finally:
+                for p in bad:
+                    p.stop()
         finally:
             tmp.cleanup()
 
@@ -2729,3 +2736,36 @@ def test_dual_start_attaches_right_before_executor_add_node(monkeypatch):
         bundle.stop_all()
         runtime.stop()
         tmp.cleanup()
+
+
+def test_bad_teleop_config_skips_only_teleop_without_leaking_hooks(capsys):
+    cases = [
+        {'teleop_control': 'bad'},
+        {'teleop_control': {'enabled': True, 'mode': 'typo'}},
+        {'teleop_control': {'enabled': True, 'bogus_key': 1}},
+        {
+            'can_interface': 'can0',
+            'joint_limits_deg': [(-90, 90)] * 6,
+            'teleop_control': {
+                'enabled': True,
+                'mode': 'dual',
+                'arms': {
+                    'left': {'can_interface': 'can0'},
+                    'right': {'can_interface': 'can1', 'workspace': {'z_min_m': 0.1, 'base_top_m': 0.05}},
+                },
+            },
+        },
+    ]
+    for cfg in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugins = build_plugins({**cfg, 'data_dir': tmp}, 'agilex', None)
+            try:
+                names = {t['name'] for p in plugins for t in (p.get_tools() if hasattr(p, 'get_tools') else [p.get_tool()])}
+                assert {'arm_control', 'joints', 'model'} <= names
+                assert pad.NAME not in names
+                assert plugins[0]._cancel_hooks == []
+                assert plugins[0]._external_motion_cards == set()
+                assert '[teleop_control] WARNING: teleop_control not registered:' in capsys.readouterr().out
+            finally:
+                for p in plugins:
+                    p.stop()

@@ -233,6 +233,33 @@ class PiperPlugin(PiperRuntime):
                 'next_step': '需要释放保持力时，到「电机失能」并确认支撑'}
 
 
+def _build_teleop_plugin(ros2, config, runtime):
+    teleop_cfg = config.get('teleop_control')
+    if teleop_cfg is None:
+        return None
+    if not isinstance(teleop_cfg, dict):
+        raise ValueError('teleop_control config must be a mapping')
+    enabled = teleop_cfg.get('enabled', False)
+    if type(enabled) is not bool:
+        raise ValueError('teleop_control.enabled must be a boolean')
+    if not enabled:
+        return None
+    if 'PIPER_TELEOP_SIDE' in os.environ:
+        raise ValueError(
+            'PIPER_TELEOP_SIDE is retired; remove PIPER_TELEOP_SIDE '
+            'and use one driver with teleop_control.mode: dual.'
+        )
+    from agilex.piper.teleop_control import TeleopControl
+
+    mode = teleop_cfg.get('mode', 'single')
+    if mode == 'dual':
+        from agilex.piper.teleop_dual import DualTeleopControl
+        return DualTeleopControl(ros2, config, runtime)
+    if mode == 'single' and 'arms' not in teleop_cfg:
+        return TeleopControl(ros2, config, runtime=runtime)
+    raise ValueError('Invalid teleop mode or arms configuration')
+
+
 def build_plugins(config, namespace, ros2):
     from agilex.piper.unified_control import UnifiedControlPlugin
     from agilex.piper.intent_monitor import add_intent_monitor
@@ -254,25 +281,15 @@ def build_plugins(config, namespace, ros2):
     configured = ros.get('core_domain_id', 42)
     core_domain = None if configured is None else int(configured)
     plugins.append(PiperExtCameraPlugin(namespace=namespace, domain_id=core_domain))
-    teleop_cfg = config.get('teleop_control', {})
-    if not isinstance(teleop_cfg, dict):
-        raise ValueError('teleop_control config must be a mapping')
-    enabled = teleop_cfg.get('enabled', False)
-    if type(enabled) is not bool:
-        raise ValueError('teleop_control.enabled must be a boolean')
-    if enabled:
-        if 'PIPER_TELEOP_SIDE' in os.environ:
-            print('[teleop_control] WARNING: PIPER_TELEOP_SIDE is retired; teleop_control not registered. '
-                  'Remove PIPER_TELEOP_SIDE and use one driver with teleop_control.mode: dual.', flush=True)
-        else:
-            from agilex.piper.teleop_control import TeleopControl
-
-            mode = teleop_cfg.get('mode', 'single')
-            if mode == 'dual':
-                from agilex.piper.teleop_dual import DualTeleopControl
-                plugins.append(DualTeleopControl(ros2, config, runtime))
-            elif mode == 'single' and 'arms' not in teleop_cfg:
-                plugins.append(TeleopControl(ros2, config, runtime=runtime))
-            else:
-                raise ValueError('Invalid teleop mode or arms configuration')
+    try:
+        teleop = _build_teleop_plugin(ros2, config, runtime)
+    except Exception as exc:
+        detail = ''.join(
+            ' ' if ch in '\r\n\t' else ch if ch.isprintable() else f'\\u{ord(ch):04x}'
+            for ch in str(exc)
+        ).strip()[:200]
+        print(f'[teleop_control] WARNING: teleop_control not registered: {detail}', flush=True)
+    else:
+        if teleop is not None:
+            plugins.append(teleop)
     return plugins

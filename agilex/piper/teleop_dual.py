@@ -80,13 +80,15 @@ class DualTeleopControl:
                 owner.bind_permission_owner(runtime)
             try:
                 arm = TeleopControl(ros, local, runtime=owner, lock=self.lock,
-                                    peer=_DualPeerLink(self.arms, side))
+                                    peer=_DualPeerLink(self.arms, side), register_hooks=False)
             except Exception:
                 if side == 'right':
                     owner.stop()
                 raise
             self.arms[side] = arm
         self.left, self.right = self.arms['left'], self.arms['right']
+        self.left.register_runtime_hooks()
+        self.right.register_runtime_hooks()
         # The left hook covers the primary CAN only. Card-wide stops must reach both runtimes.
         runtime.register_cancel_hook(NAME, self.right.cancel_runtime_if_active)
 

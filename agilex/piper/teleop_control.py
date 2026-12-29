@@ -275,7 +275,7 @@ def _opt_bool(args, key, default):
 
 
 class TeleopControl:
-    def __init__(self, ros2, config, runtime=None, *, lock=None, peer=None):
+    def __init__(self, ros2, config, runtime=None, *, lock=None, peer=None, register_hooks=True):
         self.ros = ros2
         self.runtime = runtime
         self.peer = peer
@@ -360,8 +360,12 @@ class TeleopControl:
         self._events = deque(maxlen=RECENT_EVENTS_MAXLEN)
         self._trace = deque(maxlen=40)
         self._reset()
-        if runtime is not None:
-            runtime.register_cancel_hook(NAME, self._cancel_own_runtime_locked)
+        if register_hooks:
+            self.register_runtime_hooks()
+
+    def register_runtime_hooks(self):
+        if self.runtime is not None:
+            self.runtime.register_cancel_hook(NAME, self._cancel_own_runtime_locked)
 
     def _record_event(self, kind, detail=None):
         entry = {'ts_ms': int(time.time() * 1000), 'event': kind}
