@@ -1,4 +1,4 @@
-"""MGI PrepALL P8 MCP driver: 6 sensor cards + 5 actuator cards over ISW V16 HTTP API with ACP."""
+"""MGI PrepALL P8 MCP driver: 5 sensor cards + 5 actuator cards over ISW V16 HTTP API with ACP."""
 
 from __future__ import annotations
 
@@ -213,7 +213,7 @@ class ISWDevice:
         return client
 
     def reconfigure(self, *, isw_url=None, mode=None) -> dict:
-        """Hot-update shared ISW URL and/or operating mode for all 11 cards."""
+        """Hot-update shared ISW URL and/or operating mode for all 10 cards."""
         new_url = None if isw_url is None else str(isw_url).strip()
         new_mode = None if mode is None else str(mode).strip()
         if new_mode == "":

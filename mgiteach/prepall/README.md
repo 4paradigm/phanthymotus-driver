@@ -8,7 +8,7 @@
 python3 -m pip install -r mgiteach/prepall/requirements.txt
 ```
 
-本地启动驱动（默认 `live_readonly`；未配置 `PREPALL_ISW_URL` 时上报 `state: error` / `configured: false` 并在画布注册全部 11 张卡片，拒绝实际调用）：
+本地启动驱动（默认 `live_readonly`；未配置 `PREPALL_ISW_URL` 时上报 `state: error` / `configured: false` 并在画布注册全部 10 张卡片，拒绝实际调用）：
 
 ```sh
 PYTHONPATH=. python3 mgiteach/prepall/main.py
@@ -16,20 +16,19 @@ PYTHONPATH=. python3 mgiteach/prepall/main.py
 
 Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/service.yml` 中经 `extra_hosts` 映射到 `127.0.0.1`），并需同步挂载 Agent Core 自签名证书 `AGENT_CORE_CA_CERT`（默认 `/opt/phanthy-motus/data/certs/cert.pem`，由 `${PREPALL_CA_DIR}` 只读挂载）。MCP 地址为 `http://localhost:15754/mcp`。
 
-## 卡片架构（6 张 Sensor 卡 + 5 张 Actuator 卡）
+## 卡片架构（5 张 Sensor 卡 + 5 张 Actuator 卡）
 
-`live_readonly` 与 `live` 两种模式均注册与 `driver.yaml` 完全一致的 **11 张卡片**；卡片命名遵循仓库惯例不带驱动前缀（Agent Core 自动挂载 `mcp__mgiteach-prepall-driver__<card>__<action>` 命名空间）：
+`live_readonly` 与 `live` 两种模式均注册与 `driver.yaml` 完全一致的 **10 张卡片**；卡片命名遵循仓库惯例不带驱动前缀（Agent Core 自动挂载 `mcp__mgiteach-prepall-driver__<card>__<action>` 命名空间）：
 
 ### Sensor 卡（纯感知、无可执行动作按钮、免 ACP 屏障、直接返回分域实时快照）
 
-6 张 `sensor` 卡的 `inputSchema` 不声明 `action`（画布不显示“执行”按钮），调用时无参直接返回该域的聚合实时快照：
+5 张 `sensor` 卡的 `inputSchema` 不声明 `action`（画布不显示“执行”按钮），调用时无参直接返回该域的聚合实时快照：
 
 | 卡片名 | 职责类别 | 返回快照字段 |
 |---|---|---|
 | `safety_interlock` | 安全联锁传感 | `emergency_stop`（急停开关）、`sliding_door`（推拉门）、`flip_door`（翻盖门） |
 | `device_status` | 整机运行状态 | `device_status`（100~700）、`initialization_status`、`module_modes`、`module_positions`、`sample_flux` |
 | `worktable_state` | 台面实时状态 | `workstations`、`current_workstation`、`labware` |
-| `labware_catalog` | 耗材与液体库 | `labware_definitions`、`tip_infos`、`liquid_classes` |
 | `pipette_sensors` | 移液器硬件传感 | `tips_status`（全通道吸头在位）、`channel_temp`（全 8 通道温度） |
 | `module_telemetry` | 选配模块遥测 | `temp`（`TempControl1`）、`heater_shaker`（`HeatShaker1` 温度与运行态）、`pcr`（`PCR1` 状态） |
 
@@ -47,12 +46,12 @@ Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/ser
 
 ## ISW 状态联调与 Web 配置（默认 `live_readonly`）
 
-镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 120`）。支持以下两种方式配置 ISW 地址与运行模式（共享生效于全部 11 张卡）：
+镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 120`）。支持以下两种方式配置 ISW 地址与运行模式（共享生效于全部 10 张卡）：
 
-1. **Web 控制台共享配置（推荐，免重启）**：在 Agent Core 侧边栏点击 `device` 卡片的设置图标，直接填写 **ISW Server URL**（`isw_url`，如 `http://<ISW_IP>:10090`）并选择 **Operating Mode**（`live_readonly` 或 `live`），保存后通过 `action="config"` 热生效于全部 11 张卡片。
+1. **Web 控制台共享配置（推荐，免重启）**：在 Agent Core 侧边栏点击 `device` 卡片的设置图标，直接填写 **ISW Server URL**（`isw_url`，如 `http://<ISW_IP>:10090`）并选择 **Operating Mode**（`live_readonly` 或 `live`），保存后通过 `action="config"` 热生效于全部 10 张卡片。
 2. **宿主机环境变量兜底**：也可在宿主机 `/opt/phanthy-motus/.env`（或 Agent Core compose 环境）中配置 `PREPALL_ISW_URL=http://<ISW_IP>:10090` 与 `PREPALL_MODE=live_readonly` / `live`（协议默认端口为 `10090`）。
 
-- `live_readonly` 模式下，全部 11 张卡均按 `driver.yaml` 注册（保持画布布局与资源中心清单一致）：6 张 `sensor` 卡的聚合快照均直连 ISW 生效；此外，挂在 `worktable` / `pipette` / `modules` 执行卡上且在 `x-action-params` 中标记 `readOnly: true` 的 8 项带参数定向查询（`compatible_locations`、`tip_status`、`channel_temp`、`temp_query`、`heater_shaker_query`、`heater_shaker_running`、`pcr_methods`、`pcr_status`）同样在 `live_readonly` 模式下开放且不加写锁；所有写控制动作均 fail-closed 拒绝并返回当前模式提示，需显式切换到 `live` 后启用。
+- `live_readonly` 模式下，全部 10 张卡均按 `driver.yaml` 注册（保持画布布局与资源中心清单一致）：5 张 `sensor` 卡的聚合快照均直连 ISW 生效；此外，挂在 `worktable` / `pipette` / `modules` 执行卡上且在 `x-action-params` 中标记 `readOnly: true` 的 8 项带参数定向查询（`compatible_locations`、`tip_status`、`channel_temp`、`temp_query`、`heater_shaker_query`、`heater_shaker_running`、`pcr_methods`、`pcr_status`）同样在 `live_readonly` 模式下开放且不加写锁；所有写控制动作均 fail-closed 拒绝并返回当前模式提示，需显式切换到 `live` 后启用。
 
 ## 外挂板实机部署（`live` 模式）
 
@@ -70,7 +69,7 @@ PREPALL_ISW_URL=http://<ISW_IP>:10090
 - **急停与阻塞解除优先通道**：`device` 卡片统一通过 `x-hooks` 为全局急停声明 `on_interrupt_motion`（`stop_all_device`），与 Agent Core `hooks.register()` 的只增不删注册机制保持一致（避免通过 Web UI 热切换 `live` ↔ `live_readonly` 时产生陈旧 hook 绑定）；`live` 模式下可由 LLM 显式调用或手动 `POST /api/hooks/fire {"hook": "on_interrupt_motion"}` 绕过 155 s ACP 屏障直达硬件，`live_readonly` 模式下仍在 `dispatch` 层拒绝包含 `stop_all_device` 在内的所有写动作，不产生任何硬件副作用。`resolve_dialog` 与 `modules` 的局部停止动作（`stop_scan`、`temp_stop`、`heater_shaker_stop`、`pcr_stop`）刻意不绑定 `on_interrupt_*`，避免绕过屏障时触发 Agent Core 误取消在途移液。全部停止与解阻动作在驱动侧均免内部锁、使用短超时（`min(timeout_s, 5)` 秒）并在超时时直接返回 `accepted` 而不阻塞二次回读。
   - **刻意不绑定自动语音打断**：Agent Core 仅在用户对话 barge-in 时自动触发 `on_interrupt_all` / `on_interrupt_speak`；本驱动刻意不绑定 `on_interrupt_all`，避免用户在移液或 PCR 运行期间正常提问时误停整机（急停须显式调用 `device.stop_all_device` 或触发 `on_interrupt_motion`）。
   - 由于 `_sync_control_no_lock` 不会等待在途异步写请求结束，显式触发急停/局部停止时可能与前一条运动 HTTP 请求并发抵达 IController（ISW 的 `StopAllDevice` / `SetDialogDealInfo` 设计即为阻塞态并发中断接口，仍需在 P8 实机联调时确认其并发行为）。
-- **共享资源屏障说明**：5 张 `actuator` 卡共享同一个 `x-resource: "prepall_deck"`（单台移液工作站台面与机械臂互斥），因此挂在 `worktable` / `pipette` / `modules` 上的 8 项带参只读查询在运动动作执行期间会按 ACP 屏障排队，而 6 张纯 `sensor` 卡完全不受屏障阻塞，可随时并发读取整机状态。
+- **共享资源屏障说明**：5 张 `actuator` 卡共享同一个 `x-resource: "prepall_deck"`（单台移液工作站台面与机械臂互斥），因此挂在 `worktable` / `pipette` / `modules` 上的 8 项带参只读查询在运动动作执行期间会按 ACP 屏障排队，而 5 张纯 `sensor` 卡完全不受屏障阻塞，可随时并发读取整机状态。
 - **网络与浏览器隔离**：MCP 回环服务启用 `block_browser=True` 拒绝跨源浏览器简单请求（防 CSRF）；`ISWClient` 显式使用 `ProxyHandler({})` 绕过容器代理环境变量，禁止 HTTP 重定向、限制响应体不超过 4 MiB、对远端错误信息做 `unicode_escape` 转义和 200 字符截断；ACP 回调复用 `common.snapshot_archive.acp_notify(retries=2, verify_ack=True, require_ca_cert=True)`。
 
 ## ISW V16 协议映射与注意事项
@@ -78,7 +77,7 @@ PREPALL_ISW_URL=http://<ISW_IP>:10090
 所有路径、参数名和状态码均对照《MGI PrepALL P8 IController接口协议-V16-中文.pdf》（避开文档标注 `【已弃用】` 与 96 通道 `LHS96SingleStep_*` 接口）：
 
 - **安全联锁与整机**：`GetInstrumentDeviceStatus`（p.217–218，`100`未复位/`200`或`Idle`空闲/`300`运行/`400`暂停/`500`错误/`600`复位/`700`阻塞，文档提示该接口可能阻塞）、`GetInitializeStatus`（p.93–94，返回示例 `{"id": 0, "Status": true, "IsSuccess": true, "Message": ""}`）、`Initialize`（p.93，query 键名按协议原文拼为 `Instrumentname`）、`HomeAll`（p.97–98）、`MoveRobotToSafe`（p.103）、`MoveClawToSafe`（p.103–104）、`InitializeData`（p.95）、`StopAllDevice`（p.108）、`SetDialogDealInfo`（p.218–219）、`GetSlidingDoorStatus`（p.198）、`GetFlipDoorStatus`（p.199）、`InstrumentGetEmergencyStopRealStatus`（p.207）、`GetModuleModeSetting`（p.10）、`GetModulePosInfo`（p.319–320）、`GetSampleflux`（p.319）。
-- **工作台与耗材目录**：`GetAllWorkstationNames`（p.57–58，返回 `names` 列表）、`GetCurrentUsedWorkstationName`（p.58–59，返回示例 `{"id": 0, "usedWorkstationName": "Config1", "usedWorkstationContent": {...}}`）、`SwitchWorkstation`（p.56–57，`isSyncCalibrator` 协议未明确覆盖方向，默认传 `false`，实机联调需现场确认）、`POST /v1/DeckApi/LoadDeck`（p.19–22）、`LoadDeckByPath`（p.23–26）、`ResetDeck`（p.27）、`GetAllExperimentLabware`（p.41–45）、`LabwareApi/GetAllLabware`（p.78–79）、`GetTipsInfos`（p.281–282）、`GetAllLiquidClass`（p.290）、`GetAllCompatibleLocation`（p.66–68）。
+- **工作台与耗材目录（目录查询仅保留内部接口）**：`GetAllWorkstationNames`（p.57–58，返回 `names` 列表）、`GetCurrentUsedWorkstationName`（p.58–59，返回示例 `{"id": 0, "usedWorkstationName": "Config1", "usedWorkstationContent": {...}}`）、`SwitchWorkstation`（p.56–57，`isSyncCalibrator` 协议未明确覆盖方向，默认传 `false`，实机联调需现场确认）、`POST /v1/DeckApi/LoadDeck`（p.19–22）、`LoadDeckByPath`（p.23–26）、`ResetDeck`（p.27）、`GetAllExperimentLabware`（p.41–45）、`LabwareApi/GetAllLabware`（p.78–79）、`GetTipsInfos`（p.281–282）、`GetAllLiquidClass`（p.290）、`GetAllCompatibleLocation`（p.66–68）。
 - **8 通道移液与移液传感**：`InstrumentGetTipsStatus`（p.211，`No` 0~8）、`POST /v1/LhsInstrument/GetChanelTemp`（p.175，请求体键名按协议原文拼为 `Chanels`）、`LHSSingleStep_LoadTips`（p.221–222，原始 `Labware` UUID）、`LHSSingleStep_UnloadTips`（p.226–227，原始 `Labware` UUID）、`LHSSingleStep_Aspirate`（p.235–238，按协议示例封装为 `{"LabwareId": "..."}` JSON 字符串）、`LHSSingleStep_Dispense`（p.245–248，按协议示例传原始字符串，待实机确认）、`LhsSingleStep_Mix`（p.257–259，按协议示例传原始字符串，待实机确认）、`LhsSingleStep_GoTo`（p.264–265）。
 - **夹爪搬运**：`LhsSingleStep_Transfer`（p.267–269，源板位键名按协议原文拼为 `SourcePOSoSourceLevel`，`Labware`/`TargetLabware` 封装为 `{"LabwareId": "..."}`）、`LhsSingleStep_PickUp`（p.270–271）、`LhsSingleStep_PutDown`（p.273–274）。
 - **选配模块与遥测**：`RobotScan`（p.134–136，返回字段 `Bacode`）、`StopScan`（p.134，`ScanerName`）、`QueryTemp`（p.140–141）、`TempSet`（p.186–187，4~105℃）、`TempStop`（p.187）、`TempAndShaker/Query`（p.436–437，`tempname`）、`TempAndShaker/IsRunningStatus`（p.453–454，`shakername`）、`HeaterShakerSet`（p.163–164，100~2000 rpm、方向 1~6）、`HeaterShakerStop`（p.164–165）、`Pcr/GetAllMethods`（p.412–413）、`Pcr/GetPcrOperation`（p.407–408）、`Pcr/OpenDoor` & `CloseDoor`（p.404–405）、`Pcr/RunMethod`（p.406–407）、`Pcr/StopMethod`（p.408–409）、`Pcr/Stop`（p.409）。

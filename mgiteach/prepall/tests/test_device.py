@@ -1,4 +1,4 @@
-"""Unit tests for MGI PrepALL P8 11-card driver (6 sensor + 5 actuator, ISW V16 HTTP, ACP async)."""
+"""Unit tests for MGI PrepALL P8 10-card driver (5 sensor + 5 actuator, ISW V16 HTTP, ACP async)."""
 
 from __future__ import annotations
 
@@ -35,7 +35,6 @@ SENSOR_CARDS = (
     "safety_interlock",
     "device_status",
     "worktable_state",
-    "labware_catalog",
     "pipette_sensors",
     "module_telemetry",
 )
@@ -186,7 +185,7 @@ class TestISWClientAndValidation(unittest.TestCase):
 
 
 class TestISWSensorsAndReadonly(unittest.TestCase):
-    def test_readonly_allows_all_6_sensor_snapshots_and_actuator_readonly_queries_while_blocking_writes(self):
+    def test_readonly_allows_all_5_sensor_snapshots_and_actuator_readonly_queries_while_blocking_writes(self):
         def handler(method, path, params, body):
             if path.endswith("GetChanelTemp"):
                 self.assertEqual(method, "POST")
@@ -224,8 +223,8 @@ class TestISWSensorsAndReadonly(unittest.TestCase):
         wt_snap = dev.dispatch("worktable_state", "worktable_state", {})
         self.assertEqual(set(wt_snap), {"workstations", "current_workstation", "labware"})
 
-        cat_snap = dev.dispatch("labware_catalog", "labware_catalog", {})
-        self.assertEqual(set(cat_snap), {"labware_definitions", "tip_infos", "liquid_classes"})
+        with self.assertRaises(ValueError):
+            dev.dispatch("labware_catalog", "labware_catalog", {})
 
         pip_snap = dev.dispatch("pipette_sensors", "pipette_sensors", {})
         self.assertEqual(set(pip_snap), {"tips_status", "channel_temp"})
@@ -730,7 +729,7 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
     def test_manifest_matches_all_modes_and_schemas_are_valid(self):
         manifest = yaml.safe_load((DRIVER_DIR / "driver.yaml").read_text(encoding="utf-8"))
         manifest_cards = [(c["name"], c["type"]) for c in manifest["cards"]]
-        self.assertEqual(len(manifest_cards), 11)
+        self.assertEqual(len(manifest_cards), 10)
         self.assertEqual([n for n, t in manifest_cards if t == "sensor"], list(SENSOR_CARDS))
         self.assertEqual([n for n, t in manifest_cards if t == "actuator"], list(ACTUATOR_CARDS))
 
@@ -754,7 +753,7 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
                 unconfigured_map["device"].dispatch("initialize", {})
             self.assertIn("PREPALL_ISW_URL", str(ctx.exception))
 
-            # Configuring isw_url & mode on `device` hot-configures all 11 cards without restart.
+            # Configuring isw_url & mode on `device` hot-configures all 10 cards without restart.
             self.assertIn("configSchema", unconfigured_map["device"].get_tool())
             cfg_props = unconfigured_map["device"].get_tool()["configSchema"]["properties"]
             self.assertEqual(set(cfg_props), {"isw_url", "mode"})
@@ -771,7 +770,7 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 unconfigured_map["device"].dispatch("config", {"isw_url": "ftp://bad-scheme"})
 
-            # Valid config hot-applies to all 11 cards (device + sensors + other actuators).
+            # Valid config hot-applies to all 10 cards (device + sensors + other actuators).
             applied = unconfigured_map["device"].dispatch(
                 "config",
                 {"isw_url": "http://192.168.1.20:10090", "mode": "live"},

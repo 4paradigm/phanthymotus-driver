@@ -1,4 +1,4 @@
-"""Validation helpers, dropdown builders, and 11-card MCP schema definitions for MGI PrepALL P8."""
+"""Validation helpers, dropdown builders, and 10-card MCP schema definitions for MGI PrepALL P8."""
 
 from __future__ import annotations
 
@@ -461,12 +461,6 @@ def build_sensor_snapshot(tool_name: str, reader) -> dict:
             "current_workstation": reader("current_workstation"),
             "labware": reader("list_labware"),
         }
-    if tool_name == "labware_catalog":
-        return {
-            "labware_definitions": reader("all_labware_definitions"),
-            "tip_infos": reader("tip_infos"),
-            "liquid_classes": reader("liquid_classes"),
-        }
     if tool_name == "pipette_sensors":
         return {
             "tips_status": reader("tip_status", {"channel_no": 0}),
@@ -585,7 +579,7 @@ _SYSTEM_LIFECYCLE_ACTIONS: dict[str, tuple[list[str], list[str], str]] = {
 
 
 def build_shared_config_schema() -> dict:
-    """Shared connection and mode configSchema exposed exclusively on the device card for all 11 cards."""
+    """Shared connection and mode configSchema exposed exclusively on the device card for all 10 cards."""
     return {
         "type": "object",
         "properties": {
@@ -595,7 +589,7 @@ def build_shared_config_schema() -> dict:
                 "scope": "shared",
                 "description": (
                     "PrepALL P8 IController ISW HTTP address (e.g. http://192.168.1.10:10090). "
-                    "Shared across all 11 PrepALL cards; leave empty if injected via PREPALL_ISW_URL."
+                    "Shared across all 10 PrepALL cards; leave empty if injected via PREPALL_ISW_URL."
                 ),
             },
             "mode": {
@@ -654,13 +648,6 @@ CARD_SPECS: dict[str, dict] = {
     "worktable_state": {
         "kind": "sensor",
         "label": "Worktable live state sensor (workstations, current workstation, loaded labware)",
-        "actions": {},
-        "properties": {},
-        "async_actions": [],
-    },
-    "labware_catalog": {
-        "kind": "sensor",
-        "label": "Labware and liquid-class catalog sensor (labware definitions, tip infos, liquid classes)",
         "actions": {},
         "properties": {},
         "async_actions": [],
@@ -785,8 +772,8 @@ CARD_SPECS: dict[str, dict] = {
             "is_return": _bool_select(False, "Return tips to original tip rack on unload (default false = eject to waste)"),
             "volume": {"type": "number", "minimum": 0, "description": "Liquid volume in uL (>0 for aspirate, mix, and volume dispense; 0 allowed for empty dispense)"},
             "dispense_mode": _str_select(["volume", "empty"], "Dispense mode (volume or empty)", default="volume"),
-            "liquid_class": {"type": "string", "description": "Liquid class UUID from labware_catalog sensor"},
-            "tip_type": {"type": "string", "description": "Tip type UUID or alias from labware_catalog sensor"},
+            "liquid_class": {"type": "string", "description": "Liquid class UUID"},
+            "tip_type": {"type": "string", "description": "Tip type UUID or alias"},
             "pre_air_volume": {"type": "number", "minimum": 0, "description": "Pre-aspirate air volume in uL (>= 0, default 0)"},
             "post_air_volume": {"type": "number", "minimum": 0, "maximum": 1032, "description": "Post-aspirate air volume in uL (0-1032, default 0)"},
             "height": {"type": "number", "description": "Z-axis aspirate/dispense height in mm (default 0)"},
