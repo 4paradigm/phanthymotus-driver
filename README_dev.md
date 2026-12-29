@@ -2006,6 +2006,8 @@ wired something up wrong, and has to be visible. Do not collapse the two.
 恢复时拒绝早于恢复时间的帧，同一毫秒仍须通过原有序号检查。
 预览只接 Navi 的单路 `cmd`，来源须为 `mcp__actucore__navi`。启动时画布注入
 `input_topic`，兼容字段 `input_topics` 最多一项，若两者同时给出，话题须相同。
+画布负责项目的 `start` 和 `stop`。工具的 `x-action-params` 只列出供 Agent 使用的
+`pause`、`resume`、`info`。由 Core 限定调用入口，不能把参数列表当作驱动端授权。
 每帧核对六轴 twist、底盘资源、坐标系及分组，`control_interface` 回显也须一致。
 共用 `preview_policy` 便于在相同输入下跨机型比较方向和限步。该描述会参与
 Navi 的限值协商，不能据此给实动卡设置限值，也不能与实动卡并接。

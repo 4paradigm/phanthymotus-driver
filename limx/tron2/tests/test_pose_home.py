@@ -29,6 +29,7 @@ class HomePreparationTests(unittest.IsolatedAsyncioTestCase):
     def test_away_plan_screens_original_home_then_head_then_gesture_and_preserves_file(self):
         before=self.file.read_bytes();start=self.away(head=True)
         for preset in ('salute','wave','welcome'):
+            self.accept_feedback()
             plan=self.adapter.pose.plan({'pose':preset})
             self.assertEqual([f['kind'] for f in plan['frames'][:3]],['home','head','trajectory'])
             home=plan['frames'][0]
@@ -42,6 +43,7 @@ class HomePreparationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_already_home_plan_skips_reset_and_keeps_gesture_speed_scales_vs_live092(self):
         for preset,scale in (('salute',1.44),('wave',1.44),('welcome',1.2)):
+            self.accept_feedback()
             plan=self.adapter.pose.plan({'pose':preset})
             self.assertFalse(plan['home_preparation_required'])
             self.assertEqual(plan['frames'][0]['kind'],'trajectory')

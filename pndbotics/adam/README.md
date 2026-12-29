@@ -6,7 +6,7 @@
 
 ## 接线与启动
 
-1. 使用包含本卡的驱动镜像。随包 [config.yaml](config.yaml) 默认启用 `plugins.state`、`plugins.loco` 和 `plugins.loco_servo`。指定 `CONFIG_PATH` 时，驱动启动时读取对应文件。旧配置缺新开关仍可发现本卡，任一依赖显式关闭或 ROS 2 不可用时隐藏。可将 `plugins.loco_servo.enabled` 设为 `false`，下次启动生效。没有实动开关。
+1. 使用包含本卡的驱动镜像。随包 [config.yaml](config.yaml) 默认启用 `plugins.state`、`plugins.loco` 和 `plugins.loco_servo`。指定 `CONFIG_PATH` 时，驱动启动时读取对应文件。只读预览依赖 ROS 2 和状态插件的运动反馈接口。关闭 `plugins.loco.enabled` 后，`loco` 运动卡隐藏，`loco_servo` 仍可独立显示。旧挂载缺少 `loco_servo` 段或该段缺少 `enabled` 时默认启用预览。将 `plugins.loco_servo.enabled` 或 `plugins.state.enabled` 设为 `false` 后预览隐藏，重启驱动生效。预览不会启用其他动作卡，也没有实动开关。
 2. 只接 Navi 的底盘 `cmd` 输出到本卡，格式为 `control/velocity`，默认话题为 `/actucore/navi/cmd`。不要接头部、图像或第二路控制源。无需触发旧 `loco.move`，该动作可能请求切换控制域和行走状态。
 3. 启动画布后，本卡在 Core 的 ROS 2 域订阅唯一输入，部署默认域为 42。机身数据由原有状态插件在独立的 DDS 域读取，随包默认域为 1。只读卡不启动新的机身通道。没有数据时，先用 `info` 检查 `topic_in`、`reason` 与 `feedback`。
 

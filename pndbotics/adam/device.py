@@ -5196,16 +5196,17 @@ class AdamDeviceBundle:
             )
             self._plugins.append(p)
 
-            # The RL interface labels SetVelocity as reserved. Only the
-            # Core ROS executor and a read-only snapshot reach the preview.
-            preview_cfg = plugins_cfg.get("loco_servo", {})
-            if (state_plugin is not None and isinstance(preview_cfg, dict)
-                    and preview_cfg.get("enabled", True) is True):
-                from common.control.navi_preview import NaviPreview, ros_subscription
-                self._plugins.append(NaviPreview(
-                    "PNDbotics Adam", subscribe=ros_subscription(executor),
-                    feedback=state_plugin.motion_feedback, lateral=False,
-                ))
+        # SetVelocity is reserved. Only the Core ROS executor and a read-only
+        # state snapshot reach the preview, independently of RL locomotion.
+        preview_cfg = plugins_cfg.get("loco_servo", {})
+        feedback = getattr(state_plugin, "motion_feedback", None)
+        if (isinstance(preview_cfg, dict) and preview_cfg.get("enabled", True) is True
+                and callable(feedback)):
+            from common.control.navi_preview import NaviPreview, ros_subscription
+            self._plugins.append(NaviPreview(
+                "PNDbotics Adam", subscribe=ros_subscription(executor),
+                feedback=feedback, lateral=False,
+            ))
 
         # RL execution is also exposed as focused cards.  ``loco`` remains
         # available as a backwards-compatible aggregate card, while these

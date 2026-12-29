@@ -78,12 +78,56 @@ class AdamNaviTests(unittest.TestCase):
         self.assertIn("loco_servo", names())
         plugins["loco_servo"] = {}
         self.assertIn("loco_servo", names())
-        for key in ("loco_servo", "loco", "state"):
+        for key in ("loco_servo", "state"):
             plugins[key]["enabled"] = False
             self.assertNotIn("loco_servo", names(), key)
             plugins[key]["enabled"] = True
         self.assertNotIn("loco_servo", self.bundle(ros=False)._tool_map)
         self.assertFalse(self.receive)
+
+    def test_preview_visibility_depends_on_feedback_not_the_loco_actuator(self):
+        plugins = self.cfg["plugins"]
+        plugins["loco"]["enabled"] = False
+        with patch.object(device, "RlLocoPlugin") as loco:
+            for mount in ({"enabled": True}, {}, None):
+                if mount is None:
+                    plugins.pop("loco_servo")
+                else:
+                    plugins["loco_servo"] = mount
+                with self.subTest(mount=mount):
+                    tools = {tool["name"] for tool in self.bundle().get_all_tools()}
+                    self.assertNotIn("loco", tools)
+                    self.assertIn("loco_servo", tools)
+                    self.assertIn("motion", tools)  # Independently configured card.
+            for mount in ({"enabled": False}, {"enabled": "false"}, None):
+                plugins["loco_servo"] = mount
+                self.assertNotIn("loco_servo", self.bundle()._tool_map)
+            plugins["loco_servo"] = {"enabled": True}
+            with patch.object(device.StatePlugin, "motion_feedback", None):
+                self.assertNotIn("loco_servo", self.bundle()._tool_map)
+            self.assertNotIn("loco_servo", self.bundle(ros=False)._tool_map)
+            plugins["state"]["enabled"] = False
+            self.assertNotIn("loco_servo", self.bundle()._tool_map)
+            loco.assert_not_called()
+        self.assertFalse(self.receive or self.grpc.mock_calls or self.writer.mock_calls)
+
+    def test_preview_only_startup_does_not_arm_subscribe_or_write(self):
+        for name, plugin in self.cfg["plugins"].items():
+            plugin["enabled"] = name in ("state", "loco_servo")
+        with patch.object(device, "RlLocoPlugin") as loco, patch.object(device, "BatteryStatusReceiver"):
+            bundle = self.bundle()
+            bundle.start_all()
+            self.assertFalse(self.receive)
+            self.assertIn("error", bundle.dispatch("loco", {"action": "move"}))
+            self.assertNotIn("motion", bundle._tool_map)
+            self.assertEqual(bundle.dispatch("loco_servo", {"action": "info"})["feedback"]["status"], "waiting")
+            bundle._tool_map["imu"]._node.update_state(state(7))
+            info = self._check_preview_roundtrip(bundle)
+            self.assertEqual(info["feedback"]["last_tick"], 7)
+            self.assertFalse(info["physical_output"])
+            bundle.stop_all()
+            loco.assert_not_called()
+        self.assertFalse(self.grpc.mock_calls or self.writer.mock_calls)
 
     def test_without_leg_odometry_only_report_available_imu(self):
         self.cfg["plugins"]["leg_odometry"]["enabled"] = False
@@ -99,7 +143,9 @@ class AdamNaviTests(unittest.TestCase):
         self.assertEqual(list(feedback["quaternion_wxyz"]), [1., 0., 0., 0.])
 
     def test_single_navi_input_never_reaches_an_actuator(self):
-        bundle = self.bundle()
+        self._check_preview_roundtrip(self.bundle())
+
+    def _check_preview_roundtrip(self, bundle):
         topic = "/actucore/navi/cmd"
 
         def call(action, **args):
@@ -135,6 +181,7 @@ class AdamNaviTests(unittest.TestCase):
         self.unsubscribe.assert_called_once_with()
         self.assertFalse(self.grpc.mock_calls)
         self.assertFalse(self.writer.mock_calls)
+        return info
 
     def test_kinematic_snapshot_does_not_drain_odom_and_resets(self):
         bundle = self.bundle()
