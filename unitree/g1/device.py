@@ -1680,6 +1680,16 @@ class LocoPlugin:
             result["servo_pause_error"] = pause_error
         return result
 
+    def pause_streaming(self) -> None:
+        # Waist preparation may proceed only after the stream yields the base.
+        failure = self._pause_loco_servo()
+        if failure is not None:
+            raise RuntimeError(failure["error"])
+
+    def stop_base(self) -> dict | None:
+        # 复用现有 stop_move 分支停止底盘。
+        return self.dispatch("stop_move", {})
+
     def is_base_available(self) -> dict:
         """Whether explicit loco is idle so loco_servo may safely own the base."""
         smart_motion = getattr(self, "_smart_motion", None)
@@ -2279,6 +2289,14 @@ class ArmActionPlugin:
 
     def stop(self) -> None:
         if self._stream is not None: self._stream.stop()
+
+    def occupies_arms(self) -> bool:
+        stream = self._stream
+        return bool(stream.status()["ownership_held"]) if stream is not None else False
+
+    def observes_arm_sdk(self) -> bool:
+        stream = self._stream
+        return bool(stream.observes_arm_sdk) if stream is not None else False
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         release = action in ('release', 'finish') or (action == 'execute' and

@@ -184,7 +184,9 @@ def test_bundle_owns_one_source_independent_of_display_and_arm(monkeypatch, stat
         def __init__(self, *args, low_state):
             super().__init__(); self.low_state = low_state; displays.append(self)
     class Stream:
-        def __init__(self, *args, low_state): self.low_state = low_state; arms.append(self)
+        def __init__(self, *args, low_state, legacy_busy):
+            self.low_state, self.legacy_busy = low_state, legacy_busy
+            arms.append(self)
     for name, attrs in {
         'low_state': {'LowStateSource':Source},
         'device': {'ArmActionPlugin':Arm, 'StatePlugin':State, 'LocoStatePlugin':LocoState,
@@ -207,6 +209,12 @@ def test_bundle_owns_one_source_independent_of_display_and_arm(monkeypatch, stat
     if loco:
         assert attached[0] in bundle._plugins
         assert attached[0].dispatch('info', {})['dry_run'] is True
+    if teleop:
+        with monkeypatch.context() as m:
+            m.setattr(bundle, '_waist', SimpleNamespace(busy=True))
+            assert arms[0].legacy_busy() is True
+            bundle._waist.busy = False
+            assert arms[0].legacy_busy() is False
     bundle.start_all(); bundle.stop_all()
     assert servo_calls == (['init', 0.05] if loco else [])
     if sources: assert events[0] == 'source_start' and events[-1] == 'source_stop'

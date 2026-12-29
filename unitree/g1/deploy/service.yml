@@ -1,6 +1,8 @@
 unitree-g1:
   image: __IMAGE__
   container_name: embodied-unitree-g1
+  # Docker 默认 10 s 可能在回正交还前强杀，权重停在 1。还要留时间给其余插件退出。
+  stop_grace_period: 30s
   network_mode: host
   ipc: host
   pid: host
