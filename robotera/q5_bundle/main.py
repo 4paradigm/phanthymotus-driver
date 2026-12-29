@@ -75,6 +75,19 @@ class Q5Bundle:
     def __init__(self, cfg, namespace, executor, client):
         self._plugins = []
         pc = cfg.get("plugins", {}) or {}
+        base_cfg = pc.get("base_drive")
+        if isinstance(base_cfg, dict):
+            try:
+                base_mod = importlib.import_module("base_drive")
+                base_mod.get_base_router(
+                    client,
+                    executor,
+                    publish_rate=float(base_cfg.get("publish_rate_hz", 10.0)),
+                    stop_repetitions=int(base_cfg.get("stop_repetitions", 3)),
+                    frame_id=str(base_cfg.get("frame_id", "")),
+                )
+            except Exception as e:
+                print(f"[bundle] 共享 base router 初始化失败: {e}", flush=True)
         for card, conf in pc.items():
             if not (isinstance(conf, dict) and conf.get("enabled")):
                 continue
@@ -97,11 +110,9 @@ class Q5Bundle:
         print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
 
     def stop_all(self):
-        # Stop closed-loop relative motion first so odom feedback stays live
-        # while physical zero-speed confirmation runs.
-        priority = [p for p in self._plugins if getattr(p, "PREFIX", "") == "loco_relative_move"]
-        remaining = [p for p in self._plugins if p not in priority]
-        for p in priority + remaining:
+        # Stop plugins in STOP_PRIORITY order (lower runs first; default 100) so
+        # closed-loop motion stops while odom feedback stays live.
+        for p in sorted(self._plugins, key=lambda plugin: getattr(plugin, "STOP_PRIORITY", 100)):
             stop = getattr(p, "stop", None)
             if not callable(stop):
                 continue
@@ -112,6 +123,9 @@ class Q5Bundle:
         print("[bundle] All plugins stopped")
 
     def action_response_sent(self, action_id: str) -> None:
+        # Q5Bundle predates common.vendor_runtime.DriverBundle (`self._plugins`
+        # and custom HTTP handler); keep this hook local to avoid refactoring
+        # the other 25 Q5 cards inside this feature PR.
         for p in self._plugins:
             fn = getattr(p, "response_sent", None)
             if callable(fn):
@@ -231,6 +245,8 @@ def make_handler():
                         try:
                             ok({"content": [{"type": "text", "text": json.dumps(result)}]})
                         finally:
+                            # Local mirror of common.vendor_runtime response gate
+                            # while Q5Bundle remains independent of DriverBundle.
                             action_id = result.get("action_id") if isinstance(result, dict) else None
                             notify_sent = getattr(_bundle, "action_response_sent", None)
                             if isinstance(action_id, str) and action_id and callable(notify_sent):

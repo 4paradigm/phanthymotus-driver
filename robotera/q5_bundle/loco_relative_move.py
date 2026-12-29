@@ -4,16 +4,17 @@ Drives the Q5 differential wheeled chassis (`/wr1_base_drive_controller/cmd_vel`
 zero-timestamp `TwistStamped` via the shared `BaseCommandRouter` CycloneDDS
 publisher) using live wheel-encoder feedback from `/wr1_base_drive_controller/odom`
 (`nav_msgs/msg/Odometry`). Maintains its own BEST_EFFORT subscription rather than
-reusing `odom.py`'s snapshot so 20 Hz closed-loop control gets synchronous monotonic
+reusing `odom.py`'s snapshot so 10 Hz closed-loop control gets synchronous monotonic
 timestamps and odom-generation reset tracking decoupled from sensor JSON publishing.
 
 Safety & contract properties:
-  * Enforces **<= 5% relative displacement tolerance** (`0.05 * target_distance`)
-    and **<= 5 deg heading tolerance**, confirmed after 0.5 s zero-speed settling.
+  * Enforces **<= 5% wheel-odometry relative displacement tolerance** (`0.05 * target_distance`,
+    calibrated via `distance_scale` / `yaw_scale`) and **<= 5 deg heading tolerance**,
+    confirmed after 0.5 s zero-speed settling.
   * Shares a single `/wr1_base_drive_controller/cmd_vel` publisher and mutex lease
     with `base_drive` so two cards never publish competing velocity streams;
     stopping from either card cancels and brakes the active owner.
-  * Sends short bounded leases (`lease_s = 0.35 s` renewed at `20 Hz`) so the
+  * Sends short bounded leases (`lease_s = 0.35 s` renewed at `10 Hz`) so the
     subprocess scheduler automatically emits zero-velocity stop frames if the
     control worker ever stalls.
   * Verifies Q5 `motion_manager == "active"`, `/xbot_state` `READY(3)` or
@@ -70,6 +71,16 @@ COMPLETION_TIMEOUT_S = 300
 RESPONSE_GATE_TIMEOUT_S = 2.0
 
 
+def _clean_json_value(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _clean_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, deque)):
+        return [_clean_json_value(v) for v in value]
+    return value
+
+
 class MotionTrace:
     """Bounded live ring buffer plus full history on error; no per-tick stdout."""
 
@@ -92,16 +103,7 @@ class MotionTrace:
         return record
 
     def export(self, full: bool = False) -> dict:
-        def clean(value):
-            if isinstance(value, float) and not math.isfinite(value):
-                return None
-            if isinstance(value, dict):
-                return {k: clean(v) for k, v in value.items()}
-            if isinstance(value, (list, tuple, deque)):
-                return [clean(v) for v in value]
-            return value
-
-        return clean(
+        return _clean_json_value(
             {
                 "version": 1,
                 "started_unix_s": self.wall_time,
@@ -119,6 +121,7 @@ class MotionTrace:
 
 class Plugin:
     PREFIX = CARD
+    STOP_PRIORITY = 10
 
     def __init__(
         self,
@@ -144,7 +147,7 @@ class Plugin:
         self._reverse_correction_speed = float(cfg.get("reverse_correction_speed_m_s", 0.08))
         self._yaw_speed_deg = float(cfg.get("yaw_speed_deg_s", 25.0))
         self._min_yaw_speed_deg = float(cfg.get("min_yaw_speed_deg_s", 6.0))
-        self._loop_hz = float(cfg.get("loop_hz", 20.0))
+        self._loop_hz = float(cfg.get("loop_hz", 10.0))
         self._lease_s = float(cfg.get("lease_s", 0.35))
         self._stop_lead_s = float(cfg.get("stop_lead_s", 0.0))
         self._max_motion_s = float(cfg.get("max_motion_s", 120.0))
@@ -245,8 +248,9 @@ class Plugin:
             "description": (
                 "Closed-loop relative displacement and heading control for the RobotEra Q5 "
                 "differential wheeled base using /wr1_base_drive_controller/odom wheel odometry. "
-                "Aligns toward relative target (x, y), translates with <= 5% relative displacement "
-                "error, settles to zero speed, then turns to cumulative angle within 5 degrees and "
+                "Aligns toward relative target (x, y), translates with <= 5% wheel-odometry relative "
+                "displacement error (configurable distance_scale / yaw_scale for site calibration), "
+                "settles to zero speed, then turns to cumulative angle within 5 degrees and "
                 "re-verifies position. Shares single-publisher base arbitration with base_drive and "
                 "latches faults on stale feedback, E-Stop/FSM loss, jumps, tilt, or unconfirmed stop."
             ),
@@ -293,7 +297,8 @@ class Plugin:
                     "move": {
                         "params": ["x", "y", "angle"],
                         "description": (
-                            "Drive Q5 to relative point (x, y) within <= 5% displacement error, "
+                            "Drive Q5 to relative point (x, y) within <= 5% wheel-odometry displacement "
+                            "error (see info().settings.calibration_status for distance_scale / yaw_scale), "
                             "settle, then turn by signed angle degrees within <= 5 deg."
                         ),
                     },
@@ -384,6 +389,11 @@ class Plugin:
                     "min_yaw_speed_deg_s": self._min_yaw_speed_deg,
                     "distance_scale": self._distance_scale,
                     "yaw_scale": self._yaw_scale,
+                    "calibration_status": (
+                        "default_uncalibrated"
+                        if (self._distance_scale == 1.0 and self._yaw_scale == 1.0)
+                        else "site_calibrated"
+                    ),
                     "stop_lead_s": self._stop_lead_s,
                     "lease_s": self._lease_s,
                     "stop_confirm_timeout_s": self._stop_confirm_timeout_s,
@@ -577,27 +587,31 @@ class Plugin:
             }
 
     def _save_diagnostics(self, action_id: str, status: str, result: dict) -> dict:
-        if status != "error" and not result.get("error"):
-            result = {k: v for k, v in result.items() if k != "motion_trace"}
-        payload = json.dumps(
-            {"action_id": action_id, "status": status, "result": result},
-            ensure_ascii=True,
-            allow_nan=False,
-        )
-        summary = {
-            k: result[k]
-            for k in ("safety_reason", "stop_confirmed_by_feedback", "corrections")
-            if k in result
-        }
-        if result.get("error"):
-            summary["error"] = str(result["error"])[:120]
-        for key in ("position_error_m", "position_error_ratio", "angle_error_deg", "phase"):
-            if key in result:
-                val = result[key]
-                summary[key] = round(val, 4) if isinstance(val, float) else val
-
+        summary: dict = {}
         temporary = None
         try:
+            cleaned_result = _clean_json_value(result)
+            if status != "error" and not cleaned_result.get("error"):
+                cleaned_result = {
+                    k: v for k, v in cleaned_result.items() if k != "motion_trace"
+                }
+            payload = json.dumps(
+                {"action_id": action_id, "status": status, "result": cleaned_result},
+                ensure_ascii=True,
+                allow_nan=False,
+            )
+            summary = {
+                k: cleaned_result[k]
+                for k in ("safety_reason", "stop_confirmed_by_feedback", "corrections")
+                if k in cleaned_result
+            }
+            if cleaned_result.get("error"):
+                summary["error"] = str(cleaned_result["error"])[:120]
+            for key in ("position_error_m", "position_error_ratio", "angle_error_deg", "phase"):
+                if key in cleaned_result:
+                    val = cleaned_result[key]
+                    summary[key] = round(val, 4) if isinstance(val, float) else val
+
             self._diagnostics_dir.mkdir(parents=True, exist_ok=True)
             destination = self._diagnostics_dir / f"{action_id}.json"
             temporary = destination.with_suffix(f".{uuid4().hex}.tmp")

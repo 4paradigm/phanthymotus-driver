@@ -164,15 +164,31 @@ class TestQ5PackagingAndDockerfileParity(unittest.TestCase):
 
         ast.parse((Q5_DIR / "main.py").read_text(encoding="utf-8"))
 
-    def test_shared_router_rejects_mismatched_publisher_settings(self):
+    def test_shared_router_keeps_owner_settings_on_mismatch(self):
         client = FakeQ5Client()
-        q5_base_drive.get_base_router(client, None, publish_rate=10.0, stop_repetitions=3, frame_id="")
-        with self.assertRaises(ValueError):
-            q5_base_drive.get_base_router(client, None, publish_rate=20.0)
-        with self.assertRaises(ValueError):
-            q5_base_drive.get_base_router(client, None, stop_repetitions=5)
-        with self.assertRaises(ValueError):
-            q5_base_drive.get_base_router(client, None, frame_id="base_link")
+        owner_router = q5_base_drive.get_base_router(
+            client, None, publish_rate=10.0, stop_repetitions=3, frame_id=""
+        )
+        self.assertIs(q5_base_drive.get_base_router(client, None, publish_rate=20.0), owner_router)
+        self.assertIs(q5_base_drive.get_base_router(client, None, stop_repetitions=5), owner_router)
+        self.assertIs(
+            q5_base_drive.get_base_router(client, None, frame_id="base_link"), owner_router
+        )
+        self.assertEqual(owner_router.publish_rate, 10.0)
+        self.assertEqual(owner_router.stop_repetitions, 3)
+        self.assertEqual(owner_router.frame_id, "")
+
+    def test_command_scheduler_honors_publish_rate_on_move_renewals(self):
+        sched = q5_base_drive._CommandScheduler(publish_rate=10.0, stop_repetitions=3)
+        sched.accept({"kind": "move", "linear_x": 0.2, "angular_z": 0.0, "duration_s": 0.35}, 0.0)
+        self.assertEqual(sched.next_output(0.0), (0.2, 0.0))
+        # A 20 Hz renewal arriving at t=0.05 must NOT bypass the 0.1 s cadence
+        sched.accept({"kind": "move", "linear_x": 0.22, "angular_z": 0.0, "duration_s": 0.35}, 0.05)
+        self.assertIsNone(sched.next_output(0.05))
+        self.assertEqual(sched.next_output(0.10), (0.22, 0.0))
+        # Stop command must emit immediately
+        sched.accept({"kind": "stop"}, 0.12)
+        self.assertEqual(sched.next_output(0.12), (0.0, 0.0))
 
 
 class TestQ5OdomTrackerAndMath(unittest.TestCase):
@@ -500,6 +516,63 @@ class TestQ5EndToEndClosedLoopAndBaseArbitration(unittest.TestCase):
             self.assertIsNone(base_card._active_action)
             self.assertIsNone(base_card._router.active_owner())
             self.assertEqual(base_card.dispatch("info", {})["state"], "idle")
+
+    def test_move_while_base_drive_owns_lease_does_not_steal_or_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeQ5Client()
+            base_card = q5_base_drive.Plugin({}, "q5", None, client)
+            rel_card = q5_rel.Plugin({"diagnostics_dir": tmp}, "q5", None, client, notify=lambda *a: None)
+            sim = SimulatedQ5Driver(rel_card.tracker)
+            base_card._router.driver = sim
+            base_card._driver = sim
+            rel_card._driver = sim
+            self.addCleanup(sim.close)
+            self.addCleanup(rel_card.stop)
+            self.addCleanup(base_card.stop)
+
+            started = base_card.dispatch("forward", {"speed_mps": 0.2, "duration_s": -1})
+            self.assertTrue(started["ok"], msg=started)
+            active_id = base_card._active_action["action_id"]
+
+            rejected = rel_card.dispatch("move", {"x": 0.5, "y": 0.0, "angle": 0})
+            self.assertIn("error", rejected)
+            self.assertEqual(rejected.get("active_owner"), "base_drive")
+            self.assertEqual(base_card._router.active_owner(), "base_drive")
+            self.assertIsNotNone(base_card._active_action)
+            self.assertEqual(base_card._active_action["action_id"], active_id)
+
+    def test_save_diagnostics_sanitizes_nan_and_never_wedges_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeQ5Client()
+            card = q5_rel.Plugin({"diagnostics_dir": tmp}, "q5", None, client, notify=lambda *a: None)
+            summary = card._save_diagnostics(
+                "nan_direct",
+                "error",
+                {"error": "boom", "position_error_m": float("nan"), "motion_trace": {"v": float("inf")}},
+            )
+            self.assertIn("diagnostics_file", summary)
+            saved = json.loads(Path(summary["diagnostics_file"]).read_text(encoding="utf-8"))
+            self.assertIsNone(saved["result"]["position_error_m"])
+            self.assertIsNone(saved["result"]["motion_trace"]["v"])
+
+            # Verify _run's finally completes, releases lease, and notifies ACP even if NaN appears
+            done_evt = threading.Event()
+            outcomes = []
+            card._notify = lambda aid, st, sm, tool: (outcomes.append((aid, st, sm, tool)), done_evt.set())
+            sim = SimulatedQ5Driver(card.tracker)
+            card._router.driver = sim
+            card._driver = sim
+            self.addCleanup(sim.close)
+            self.addCleanup(card.stop)
+
+            orig_save = card._save_diagnostics
+            card._save_diagnostics = lambda aid, st, res: orig_save(aid, st, {**res, "bad": float("nan")})
+            res = card.dispatch("move", {"x": 0.25, "y": 0.0, "angle": 0})
+            self.assertEqual(res["state"], "moving")
+            self.assertTrue(done_evt.wait(10.0))
+            self.assertIsNone(card.active)
+            self.assertIsNone(card._router.active_owner())
+            self.assertIn("diagnostics_file", outcomes[0][2])
 
     def test_confirm_stop_failure_latches_fault_and_holds_router_lease(self):
         with tempfile.TemporaryDirectory() as tmp:

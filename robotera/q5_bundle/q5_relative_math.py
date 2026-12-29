@@ -18,9 +18,9 @@ import threading
 import time
 
 
-# At 0.20 m the 5% band (10 mm) and aim band (+/-4 mm = 8 mm) exceed 3x the
-# 2.5 mm creep tick (0.05 m/s at 20 Hz), preventing bang-bang stall while
-# preserving strict <= 5% relative error across all legal distances.
+# At 0.20 m the 5% band (10 mm) and full aim band (+/-4 mm = 8 mm) exceed the
+# 5.0 mm creep tick (0.05 m/s at 10 Hz), preventing bang-bang stall while
+# preserving strict <= 5% wheel-odometry relative error across legal distances.
 MIN_NONZERO_DISTANCE_M = 0.20
 MAX_DISTANCE_M = 5.0
 MAX_ANGLE_DEG = 360.0
@@ -339,7 +339,7 @@ class Q5OdomTracker:
 
 
 def plan_relative_move(args: dict) -> dict:
-    """Validate move(x, y, angle[, direction]) without touching hardware."""
+    """Validate move(x, y, angle) without touching hardware."""
     x = _finite(args.get("x", 0), "x")
     y = _finite(args.get("y", 0), "y")
     # Canvas UI may serialize numeric inputs as strings when edited.

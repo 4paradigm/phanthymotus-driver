@@ -71,13 +71,15 @@ class _CommandScheduler:
             self._next_publish_at = now
         elif kind == "move":
             duration_s = float(command.get("duration_s", 1.0))
+            was_active = self._active is not None
             self._active = {
                 "linear_x": float(command.get("linear_x", 0.0)),
                 "angular_z": float(command.get("angular_z", 0.0)),
                 "deadline": None if duration_s == -1.0 else now + duration_s,
             }
             self._stop_remaining = 0
-            self._next_publish_at = now
+            if not was_active:
+                self._next_publish_at = now
 
     def next_output(self, now: float):
         if now < self._next_publish_at:
@@ -312,19 +314,22 @@ def get_base_router(
         return router
 
     if publish_rate is not None and abs(float(publish_rate) - router.publish_rate) > 1e-6:
-        raise ValueError(
-            f"Shared Q5 base router publish_rate mismatch: existing={router.publish_rate}, "
-            f"requested={float(publish_rate)}"
+        print(
+            f"[base_drive] WARNING: shared Q5 base router publish_rate mismatch: "
+            f"keeping existing={router.publish_rate}, ignoring requested={float(publish_rate)}",
+            flush=True,
         )
     if stop_repetitions is not None and int(stop_repetitions) != router.stop_repetitions:
-        raise ValueError(
-            f"Shared Q5 base router stop_repetitions mismatch: existing={router.stop_repetitions}, "
-            f"requested={int(stop_repetitions)}"
+        print(
+            f"[base_drive] WARNING: shared Q5 base router stop_repetitions mismatch: "
+            f"keeping existing={router.stop_repetitions}, ignoring requested={int(stop_repetitions)}",
+            flush=True,
         )
     if frame_id is not None and str(frame_id) != router.frame_id:
-        raise ValueError(
-            f"Shared Q5 base router frame_id mismatch: existing={router.frame_id!r}, "
-            f"requested={str(frame_id)!r}"
+        print(
+            f"[base_drive] WARNING: shared Q5 base router frame_id mismatch: "
+            f"keeping existing={router.frame_id!r}, ignoring requested={str(frame_id)!r}",
+            flush=True,
         )
     return router
 
