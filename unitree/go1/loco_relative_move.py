@@ -767,6 +767,7 @@ class LocoRelativeMovePlugin:
         return self._arbitrator.guard(
             tool_name,
             stopping=stopping,
+            immediate=emergency_immediate,
             passthrough=action in ("start", "info"),
             is_busy_or_faulted=_is_busy_or_faulted,
             cancel_and_stop=(
@@ -885,7 +886,7 @@ class LocoRelativeMovePlugin:
         }
 
     def _cancel_and_stop(self, *, peer_stop_acknowledged_at: float | None = None) -> dict:
-        self._bump_stop_epoch()
+        stop_epoch = self._bump_stop_epoch()
         # Signal cancellation immediately without waiting for an in-flight RPC holding command_lock.
         active_job = self.active
         if active_job is not None:
@@ -901,20 +902,14 @@ class LocoRelativeMovePlugin:
                 result = self._send_stop()
                 acknowledged_at = self._clock()
             if job is None:
+                # Standstill confirmation clears the fault latch regardless of body
+                # attitude so a tilted/fallen robot can still run loco.recovery_stand
+                # or loco.stand_up; tilt remains enforced on move admission and loop ticks.
                 stopped = result["ret"] == 0 and self._confirm_stop(
                     acknowledged_at=acknowledged_at,
                 )
-                if stopped:
-                    try:
-                        pose, _ = self._tracker.read_pose()
-                        safety = MotionSafety(self.speed, self.yaw_speed, self.safety_config)
-                        safety.check(pose, self._clock())
-                        tilt_limit = math.radians(safety.config["tilt_threshold_deg"])
-                        if max(abs(pose["roll"]), abs(pose["pitch"])) >= tilt_limit:
-                            stopped = False
-                    except Exception:  # noqa: BLE001
-                        stopped = False
-                self.faulted = not stopped
+                preempted = self._current_stop_epoch() != stop_epoch
+                self.faulted = (not stopped) or preempted
                 result.update(
                     ok=stopped,
                     card=self.PREFIX,

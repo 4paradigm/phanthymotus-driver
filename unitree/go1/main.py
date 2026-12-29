@@ -258,7 +258,7 @@ class Go1Bundle(DriverBundle):
     def stop_all(self):
         # Overrides DriverBundle.stop_all() because VisionCapturePlugin exposes a
         # distinct `shutdown()` that drains accepted recording workers beyond `stop()`.
-        for p in self.plugins:
+        for p in reversed(self.plugins):
             try:
                 getattr(p, "shutdown", p.stop)()
             except Exception:

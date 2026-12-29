@@ -554,9 +554,14 @@ class BasePeerArbitrator:
         is_busy_or_faulted,
         cancel_and_stop,
         make_blocked_error,
+        immediate: bool = False,
     ):
         if passthrough:
             yield PeerBaseGuard()
+            return
+        if immediate:
+            cancelled = cancel_and_stop() if is_busy_or_faulted() else None
+            yield PeerBaseGuard(cancelled=cancelled)
             return
         if stopping:
             with self._handoff_lock:

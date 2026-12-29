@@ -1524,6 +1524,74 @@ class TestBasePeerArbitration(unittest.TestCase):
         self.assertEqual(stand_result[0]["code"], "BASE_BUSY")
         self.assertEqual(client.mode, 7)
 
+    def test_tilt_fault_latch_clears_on_standstill_and_emergency_damp_bypasses_stop_move_handoff_lock(self):
+        # 1. A tilted/fallen robot at standstill must be able to clear the fault latch via
+        #    stop_move so loco.recovery_stand / loco.stand_up is reachable, while
+        #    loco_relative_move.move remains blocked by tilt admission.
+        client = SimulatedGo1Client()
+        loco = controllers.make_loco({}, "unitree5990", None, client)
+        card = lrm.LocoRelativeMovePlugin(
+            {"settle_seconds": 0.05}, "unitree5990", None, client,
+            notify=lambda *a, **k: None, peer_plugins=[loco],
+        )
+        card.CONTROL_PERIOD_S = 0.01
+        client.roll = math.radians(40.0)
+        card.faulted = True
+
+        with card.peer_base_guard("loco", "recovery_stand", {}) as guard:
+            self.assertIsNotNone(guard.blocked)
+            self.assertEqual(guard.blocked["code"], "BASE_BUSY")
+
+        cleared = card.dispatch("stop_move", {})
+        self.assertTrue(cleared["ok"], msg=cleared)
+        self.assertEqual(cleared["state"], "idle")
+        self.assertFalse(card.faulted)
+
+        # loco.recovery_stand is now reachable, while relative move still rejects tilt.
+        with card.peer_base_guard("loco", "recovery_stand", {}) as guard:
+            self.assertIsNone(guard.blocked)
+            rec = guard.finalize(loco.dispatch("recovery_stand", {}))
+        self.assertTrue(rec["ok"], msg=rec)
+        client.mode = 1
+        self.assertTrue(loco.dispatch("stop", {})["ok"])
+        blocked_tilt = card.dispatch("move", {"x": 0.3})
+        self.assertFalse(blocked_tilt["ok"])
+        self.assertEqual(blocked_tilt["code"], "PRECONDITION_FAILED")
+        self.assertEqual(blocked_tilt["safety_reason"], "tilt")
+
+        # 2. Emergency damp must not queue behind a concurrent stop_move holding handoff_lock.
+        confirm_entered = threading.Event()
+        release_confirm = threading.Event()
+
+        def slow_confirm(*a, **k):
+            confirm_entered.set()
+            release_confirm.wait(2.0)
+            return True
+
+        card._confirm_stop = slow_confirm
+        stop_out = []
+        t_stop = threading.Thread(
+            target=lambda: stop_out.append(card.dispatch("stop_move", {})),
+            daemon=True,
+        )
+        t_stop.start()
+        self.assertTrue(confirm_entered.wait(1.0))
+
+        t0 = time.monotonic()
+        with card.peer_base_guard("loco", "damp", {}) as guard:
+            self.assertIsNone(guard.blocked)
+            damp_res = guard.finalize(loco.dispatch("damp", {}))
+        elapsed = time.monotonic() - t0
+        self.assertTrue(damp_res["ok"], msg=damp_res)
+        self.assertLess(elapsed, 0.3)
+        self.assertEqual(client.mode, 7)
+
+        release_confirm.set()
+        t_stop.join(timeout=2.0)
+        self.assertFalse(t_stop.is_alive())
+        self.assertEqual(client.mode, 7)
+        self.assertTrue(card.faulted)
+
     def test_gesture_stop_for_handoff_is_transport_honest(self):
         client = SimulatedGo1Client()
         gesture = controllers.make_gesture({}, "unitree5990", None, client)
