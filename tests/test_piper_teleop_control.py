@@ -2819,3 +2819,43 @@ def test_exit_teaching_prereserves_gate_before_returning_running(monkeypatch):
     finally:
         gate_evt.set()
         env.cleanup()
+
+
+def test_unexpected_teleop_constructor_error_propagates(monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError('unexpected constructor failure')
+
+    monkeypatch.setattr(pad.TeleopControl, '__init__', boom)
+    with tempfile.TemporaryDirectory() as tmp:
+        with pytest.raises(RuntimeError, match='unexpected constructor failure'):
+            build_plugins({'data_dir': tmp, 'teleop_control': {'enabled': True}}, 'agilex', None)
+
+
+def test_record_event_and_receive_print_outside_lock(monkeypatch):
+    import builtins
+
+    card = pad.TeleopControl(None, {})
+    card.node = object()
+    lock_free = []
+    real_print = builtins.print
+
+    def check_print(*args, **kwargs):
+        result = []
+
+        def probe():
+            acquired = card.lock.acquire(blocking=False)
+            if acquired:
+                card.lock.release()
+            result.append(acquired)
+
+        worker = threading.Thread(target=probe)
+        worker.start()
+        worker.join(timeout=1.0)
+        lock_free.append((args, result))
+        return real_print(*args, **kwargs)
+
+    monkeypatch.setattr(builtins, 'print', check_print)
+    card.record_event('guards', 'test_outside')
+    card._receive(card.node, '{not-json')
+    assert len(lock_free) == 2
+    assert all(result == [True] for _, result in lock_free)

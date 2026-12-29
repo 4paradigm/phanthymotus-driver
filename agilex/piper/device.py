@@ -292,7 +292,7 @@ def build_plugins(config, namespace, ros2):
             print(f'[piper_gamepad] WARNING: {exc}', flush=True)
     try:
         teleop = _build_teleop_plugin(ros2, config, runtime)
-    except Exception as exc:
+    except ValueError as exc:
         detail = ''.join(
             ' ' if ch in '\r\n\t' else ch if ch.isprintable() else f'\\u{ord(ch):04x}'
             for ch in str(exc)

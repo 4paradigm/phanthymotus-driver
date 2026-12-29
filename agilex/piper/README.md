@@ -37,6 +37,11 @@ devices:
 
 Set `piper_gamepad: {enabled: true, device: /dev/input/event8}` in the site config.
 No extra permissions are enabled by default.
+`deploy/service.yml`'s default `device_cgroup_rules` allow only V4L2 (`c 81:*`)
+and USB (`c 189:*`), not `/dev/input/*` (`c 13:*`) or `/dev/hidraw*`. Enabling
+`piper_gamepad` without the `devices:` compose override (which installs
+per-device cgroup allow rules) therefore fails loudly with `EPERM` on `start`,
+even though `/dev:/dev:ro` is mounted.
 
 Connect **piper_gamepad** → **teleop_control**. Start with controls released.
 The sensor polls evdev at 50 Hz on `/piper/gamepad` and never opens CAN.
@@ -123,7 +128,9 @@ Stop and disarm signal cancellation before waiting for cleanup; see
 Explicit `arm(workspace_clear=true, take_control=true)` engages guarded 20 Hz
 CAN joint streaming on the shared `PiperRuntime` (same CAN handle, `operation`
 mutex, `motion_enabled` permission gate, `checked_state(ready=True)`, and
-`send_target`). See `config.yaml` for tracking limits and their basis.
+`send_target`). See `config.yaml` for tracking limits, `speed_percent`
+(default 20%, max 30% unloaded ceiling vs `move_joint`'s 10% cap), and their
+unloaded PiPER #018 basis.
 Unchanged joint targets are not re-sent. The stall watchdog is an engineering
 estimate, not a measured hardware limit: while joint error persists at or above
 `min(0.7 × max_lead_deg, 1°)`, require 0.15° of progress toward the target

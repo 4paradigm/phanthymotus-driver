@@ -325,7 +325,9 @@ class PiperRuntime:
                 state = self.connected().get_state()
             except Exception:
                 self.previews.invalidate()
-                if self.driver is not None and (self.active_card in MOTION_CARDS or self.active_card in self._external_motion_cards):
+                if self.driver is not None and (
+                        self.active_card in MOTION_CARDS
+                        or self.active_card in self._external_motion_cards):
                     self.driver.cancel_motion()
                 raise
             observed = signature(state)

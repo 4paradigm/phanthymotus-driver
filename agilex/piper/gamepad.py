@@ -16,7 +16,11 @@ NAME = 'piper_gamepad'
 TOPIC = '/piper/gamepad'
 OUTPUT = [{'port_id': 'gamepad', 'topic': TOPIC,
            'format': wire.GAMEPAD_FORMAT, 'schema': wire.COMMAND_SCHEMA}]
-# Linux input codes verified via evtest on hid-generic, NOT joydev indices or hid-playstation.
+# Linux hid-generic sequential BTN_GAMEPAD mapping (NOT joydev indices or hid-playstation):
+# 0x130 BTN_SOUTH=square, 0x131 BTN_EAST=cross, 0x132 BTN_C=circle, 0x133 BTN_NORTH=triangle,
+# 0x134 BTN_WEST=l1, 0x135 BTN_Z=r1 (0x136 BTN_TL / 0x137 BTN_TR are digital L2/R2 on hid-generic),
+# 0x138 BTN_TL2=create, 0x139 BTN_TR2=options, 0x13a BTN_SELECT=l3, 0x13b BTN_START=r3,
+# 0x13c BTN_MODE=ps. Confirmed on PiPER #018; requiring BTN_C/BTN_Z in _open() rejects hid-playstation.
 AXES = {0: 'lx', 1: 'ly', 2: 'rx', 5: 'ry', 3: 'l2', 4: 'r2', 16: 'dpad_x', 17: 'dpad_y'}
 KEYS = {0x130: 'square', 0x131: 'cross', 0x132: 'circle', 0x133: 'triangle',
         0x134: 'l1', 0x135: 'r1', 0x138: 'create', 0x139: 'options',
@@ -147,6 +151,8 @@ class PiperGamepad:
     def _publish(self, now, axes, buttons, connected):
         self.sequence += 1
         left, right = buttons['l1'], buttons['r1']
+        # boost=False is kept for the shared contract's momentary-boost producers;
+        # this sensor relies on teleop_control's Triangle toggle.
         frame = wire.build_gamepad_input(
             instance_id=NAME, device_id='usb-054c-0ce6', clock_id=self.clock,
             sequence=self.sequence, connection_epoch=self.epoch, received_monotonic_ns=now,
@@ -168,7 +174,13 @@ class PiperGamepad:
                 self._publish(monotonic_ns(), dict.fromkeys(AXES.values(), 0.0),
                               dict.fromkeys(KEYS.values(), False), False)
 
+    def _info(self):
+        return {'state': 'error' if self.error else 'running' if self.fd is not None else 'idle',
+                'error': self.error, 'device': self.device, 'sequence': self.sequence,
+                'topic_out': OUTPUT}
+
     def _tick(self, epoch):
+        logs = []
         with self.lock:
             if self.fd is None or epoch != self.epoch:
                 return
@@ -189,27 +201,34 @@ class PiperGamepad:
                 self._publish(now, axes, buttons, True)
             except Exception as exc:
                 self.error = str(exc)
-                print(f'[{NAME}] input stopped: {exc}', flush=True)
+                logs.append(f'[{NAME}] input stopped: {exc}')
                 try:
                     self._disconnect()
                 except Exception as error:
-                    print(f'[{NAME}] disconnect notification failed: {error}', flush=True)
+                    logs.append(f'[{NAME}] disconnect notification failed: {error}')
+        for line in logs:
+            print(line, flush=True)
 
     def stop(self):
-        with self.lock:
-            try:
-                self._disconnect()
-            finally:
-                publisher, self.publisher = self.publisher, None
-                if publisher is not None:
-                    publisher.close()
-                self.error = None
+        publisher = None
+        try:
+            with self.lock:
+                try:
+                    self._disconnect()
+                finally:
+                    publisher, self.publisher = self.publisher, None
+                    self.error = None
+        finally:
+            if publisher is not None:
+                publisher.close()
 
     def dispatch(self, action, args):
+        if action == 'stop':
+            self.stop()
+            with self.lock:
+                return self._info()
         with self.lock:
-            if action == 'stop':
-                self.stop()
-            elif action == 'start':
+            if action == 'start':
                 if self.error:
                     raise RuntimeError('Stop before restarting the gamepad.')
                 if self.publisher is None:
@@ -220,7 +239,9 @@ class PiperGamepad:
                             raise RuntimeError('Release buttons and center the controls before start.')
                         self.report_fd = _open_reports(self.fd)
                         self.report_seq = None
-                        epoch = self.epoch = self.last_event = self.last_report = monotonic_ns()
+                        now = monotonic_ns()
+                        epoch = self.epoch = max(self.epoch + 1, now)
+                        self.last_event = self.last_report = now
                         self.sequence = 0
                         self.publisher = RosPublisher(self.ros, NAME, OUTPUT, 0.02, lambda: self._tick(epoch))
                     except BaseException:
@@ -228,6 +249,4 @@ class PiperGamepad:
                         raise
             elif action != 'info':
                 raise ValueError('Unsupported gamepad action.')
-            return {'state': 'error' if self.error else 'running' if self.fd is not None else 'idle',
-                    'error': self.error, 'device': self.device, 'sequence': self.sequence,
-                    'topic_out': OUTPUT}
+            return self._info()

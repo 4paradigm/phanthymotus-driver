@@ -208,3 +208,41 @@ def test_no_stale_restart_and_short_ps_press(usb):
     old_tick()
     assert card.publisher.publish.call_count == calls
     card.stop()
+
+
+def test_stop_closes_publisher_outside_lock_and_restart_advances_epoch(usb):
+    import threading
+
+    card, _, _, clock = usb
+    card.dispatch('start', {})
+    old_tick = gamepad.RosPublisher.call_args.args[-1]
+    old_epoch = card.epoch
+    close_lock_free = []
+
+    def check_close():
+        result = []
+
+        def probe():
+            acquired = card.lock.acquire(blocking=False)
+            if acquired:
+                card.lock.release()
+            result.append(acquired)
+
+        worker = threading.Thread(target=probe)
+        worker.start()
+        worker.join(timeout=1.0)
+        close_lock_free.append(result)
+
+    card.publisher.close.side_effect = check_close
+    assert card.dispatch('stop', {})['state'] == 'idle'
+    assert close_lock_free == [[True]]
+
+    card.dispatch('start', {})
+    assert card.epoch > old_epoch
+    assert card.dispatch('info', {})['state'] == 'running'
+    calls = card.publisher.publish.call_count
+    old_tick()
+    assert card.publisher.publish.call_count == calls
+    card.publisher.close.side_effect = check_close
+    card.stop()
+    assert close_lock_free == [[True], [True]]

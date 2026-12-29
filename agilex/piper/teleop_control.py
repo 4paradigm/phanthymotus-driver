@@ -49,6 +49,13 @@ DEFAULT_R_MAX_M = 0.54
 DEFAULT_JOINT_MARGIN_DEG = 2.0
 
 # Hardware execution defaults (active only after explicit arm; require site validation).
+# Unlike single-shot arm_control/move_joint (capped at 10% for full-stroke goals),
+# 20 Hz teleop streams bounded increments (<=1.5 deg/tick, <=0.08 m/s) and needs
+# tracking headroom to avoid lag/divergence. Unloaded PiPER #018 evidence: 20% was
+# exercised across >4,000 dual-arm frames (step=1.5 deg, lead=4.0 deg, max_err=6.0 deg,
+# peak 0.83-3.36 deg); 28% ran 2,770 frames (peak 4.12 deg); 10% ran in baseline
+# (step=0.6 deg). 30% is an unloaded engineering ceiling, not a payload rating —
+# start lower (e.g. 10% with a smaller step) on new stations or loads and re-verify.
 DEFAULT_HW_RATE_HZ = 20.0
 DEFAULT_SPEED_PERCENT = 20
 MAX_SPEED_PERCENT = 30
@@ -223,9 +230,10 @@ def dispatch_shutdown(arms, action, finish):
             arm.request_cancel()
         if primary.shutdown_pending:
             raise RuntimeError('Teleop shutdown is already pending; check status.')
-        primary.record_event('cancel_requested', f'source=teleop_control.{action}')
+        primary._queue_event_locked('cancel_requested', f'source=teleop_control.{action}')
         for arm in arms.values():
             arm.shutdown_pending = True
+    primary.flush_prints()
 
     def release():
         with primary.lock:
@@ -339,6 +347,7 @@ class TeleopControl:
         self._input_fault = None
         self._release_epoch = 0
         self._events = deque(maxlen=RECENT_EVENTS_MAXLEN)
+        self._pending_prints = deque(maxlen=64)
         self._trace = deque(maxlen=40)
         self._reset()
         if register_hooks:
@@ -348,7 +357,7 @@ class TeleopControl:
         if self.runtime is not None:
             self.runtime.register_cancel_hook(NAME, self._cancel_own_runtime_locked)
 
-    def record_event(self, kind, detail=None):
+    def _queue_event_locked(self, kind, detail=None):
         entry = {'ts_ms': int(time.time() * 1000), 'event': kind}
         if detail is not None:
             entry['detail'] = _sanitize_log_text(detail, limit=200)
@@ -360,7 +369,20 @@ class TeleopControl:
                 return
             self._last_input_print[kind] = now
         suffix = f' {entry["detail"]}' if 'detail' in entry else ''
-        print(f'[teleop_control] {kind}{suffix}', flush=True)
+        self._pending_prints.append(f'[teleop_control] {kind}{suffix}')
+
+    def flush_prints(self):
+        while True:
+            with self.lock:
+                if not self._pending_prints:
+                    return
+                line = self._pending_prints.popleft()
+            print(line, flush=True)
+
+    def record_event(self, kind, detail=None):
+        with self.lock:
+            self._queue_event_locked(kind, detail)
+        self.flush_prints()
 
     def _clear_feedback(self):
         self.joints = self.pose = self._limits = self._feedback_at = None
@@ -606,13 +628,12 @@ class TeleopControl:
                     driver = self.runtime.connected(cancel_event=self.runtime.cancel)
                     result = exit_teaching_and_hold(driver, on_switch=on_switch, require_permission=check_exit)
                     check_exit()
-                with self.lock:
-                    self.record_event(
-                        'teaching_exit',
-                        f'side={self.deadman_side} executed={result.get("executed")} '
-                        f'mode={result.get("control_mode")} firmware={result.get("firmware")} '
-                        f'max_drift={result.get("max_drift_deg")}',
-                    )
+                self.record_event(
+                    'teaching_exit',
+                    f'side={self.deadman_side} executed={result.get("executed")} '
+                    f'mode={result.get("control_mode")} firmware={result.get("firmware")} '
+                    f'max_drift={result.get("max_drift_deg")}',
+                )
                 if self.peer is not None:
                     result = {**result, 'side': self.deadman_side}
                 return {**result, 'state': 'completed', 'hardware_state': 'disarmed'}
@@ -634,10 +655,11 @@ class TeleopControl:
                         self._hw_hold_error = failure
                         self._hw_hold_submitted = False
                     if failure is not None:
-                        self.record_event('teaching_exit_failed', f'side={self.deadman_side} {failure}')
+                        self._queue_event_locked('teaching_exit_failed', f'side={self.deadman_side} {failure}')
                     self._hw_cancel.clear()
                     self._teaching_exit_thread = None
                     self._teaching_exit_done.set()
+                self.flush_prints()
 
         if self.completions is not None:
             return submit_action(
@@ -694,12 +716,13 @@ class TeleopControl:
                 self._hw_max_tracking_err_deg = 0.0
                 self._hw_pending_gripper = None
                 self._hw_target_twist = (0.0,) * 6
-                self.record_event(
+                self._queue_event_locked(
                     'arm_requested',
                     f'speed={self.speed_percent}% step={self.max_hw_step_deg}deg '
                     f'lead={self.max_lead_deg}deg max_err={self.max_tracking_err_deg}deg '
                     f'gripper={self.hardware_gripper_enabled} invert=({self.invert_x},{self.invert_y})',
                 )
+            self.flush_prints()
             thread = threading.Thread(target=self._hw_run, name='piper_teleop_hw', daemon=True)
             self._hw_thread = thread
             try:
@@ -744,8 +767,7 @@ class TeleopControl:
                 terminal = self._hw_stream(driver, initial, checked_state, send_target)
         except Exception as exc:
             terminal = {'state': 'disarmed', 'reason': str(exc)}
-            with self.lock:
-                self.record_event('hw_fault', str(exc))
+            self.record_event('hw_fault', str(exc))
         self._finish_hw(**terminal)
 
     def _finish_hw(self, state, reason, hold_submitted=False, hold_error=None):
@@ -791,7 +813,8 @@ class TeleopControl:
             self.twist = (0.0,) * 6
             self._armed_at_ns = monotonic_ns()
             self._hw_state = 'armed'
-            self.record_event('armed', f'joints={[round(v, 2) for v in initial.joints_deg]}')
+            self._queue_event_locked('armed', f'joints={[round(v, 2) for v in initial.joints_deg]}')
+        self.flush_prints()
 
         feedback_q = None
         attempted = False
@@ -862,6 +885,7 @@ class TeleopControl:
                     })
                     pending_grip = self._hw_pending_gripper
                     self._hw_pending_gripper = None
+                self.flush_prints()
 
                 if card_state in FATAL_INPUT_STATES or card_state == 'stale':
                     reason = card_state
@@ -874,7 +898,11 @@ class TeleopControl:
                         with self.lock:
                             self._target_pos, self._target_rot = measured_pos, measured_rot
                             self.twist = (0.0,) * 6
-                            self.record_event('streaming_start', f'joints={[round(v, 2) for v in measured.joints_deg]}')
+                            self._queue_event_locked(
+                                'streaming_start',
+                                f'joints={[round(v, 2) for v in measured.joints_deg]}',
+                            )
+                        self.flush_prints()
                         last_target = tuple(round(float(v), 3) for v in measured.joints_deg)
                     else:
                         errs = [abs(t - m) for t, m in zip(last_target, measured.joints_deg)]
@@ -887,16 +915,14 @@ class TeleopControl:
                         if max_err > self.max_tracking_err_deg:
                             detail = (f'J{max_idx + 1} target={last_target[max_idx]:.2f} '
                                       f'measured={measured.joints_deg[max_idx]:.2f} err={max_err:.2f}deg')
-                            with self.lock:
-                                self.record_event('diverged', detail)
+                            self.record_event('diverged', detail)
                             raise RuntimeError(f'Measured joints diverged from teleop tracking target ({detail}).')
                         stalled = _stalled_joint(watches, last_target, measured.joints_deg,
                                                  tick_start, stall_threshold)
                         if stalled is not None:
                             detail = (f'stalled J{stalled + 1} target={last_target[stalled]:.2f} '
                                       f'measured={measured.joints_deg[stalled]:.2f} err={errs[stalled]:.2f}deg')
-                            with self.lock:
-                                self.record_event('diverged', detail)
+                            self.record_event('diverged', detail)
                             raise RuntimeError(f'Measured joints diverged from teleop tracking target ({detail}).')
 
                     with self.lock:
@@ -977,7 +1003,8 @@ class TeleopControl:
                             if guards_key != last_guards_logged:
                                 last_guards_logged = guards_key
                                 if guards:
-                                    self.record_event('guards', f'guards={guards} limited={limited}')
+                                    self._queue_event_locked('guards', f'guards={guards} limited={limited}')
+                    self.flush_prints()
 
                     if still_live and clamped != last_target:
                         send_target(driver, clamped, self.speed_percent, 'joints', require_live_input,
@@ -989,7 +1016,7 @@ class TeleopControl:
                             self._hw_applied += 1
                             if tick_start - last_log_at >= 1.0:
                                 last_log_at = tick_start
-                                self.record_event(
+                                self._queue_event_locked(
                                     'stream',
                                     f'frames={self._hw_applied} joints={[round(v, 1) for v in measured.joints_deg]} '
                                     f'target_pose_mm={[round(float(v) * 1000, 1) for v in pos]} '
@@ -997,6 +1024,7 @@ class TeleopControl:
                                     f'err={self._hw_tracking_err_deg:.2f}deg max_err={self._hw_max_tracking_err_deg:.2f}deg '
                                     f'guards={guards}',
                                 )
+                        self.flush_prints()
                     if still_live:
                         with self.lock:
                             self._hw_state = 'streaming'
@@ -1006,16 +1034,14 @@ class TeleopControl:
                             pending_grip, self.gripper_torque_nm,
                             require_enabled=True, require_permission=require_live_input,
                         )
-                        with self.lock:
-                            self.record_event('gripper_cmd', f'width_mm={pending_grip:.1f}')
+                        self.record_event('gripper_cmd', f'width_mm={pending_grip:.1f}')
                 else:
                     if needs_release_hold:
                         send_target(driver, measured.joints_deg, self.speed_percent, 'joints',
                                     self._check_hw_active, hold=True)
                         needs_release_hold = False
                         resting = None
-                        with self.lock:
-                            self.record_event('release_hold', f'joints={[round(v, 2) for v in measured.joints_deg]}')
+                        self.record_event('release_hold', f'joints={[round(v, 2) for v in measured.joints_deg]}')
                     if self.peer is not None:
                         # Distinct feedback times, not the number of control ticks, establish rest.
                         if resting is None or measured.feedback_time < resting[0] or max(
@@ -1055,10 +1081,11 @@ class TeleopControl:
             if self.peer is not None:
                 self.peer.request_cancel()
             self._hw_state = 'disarming'
-            self.record_event(
+            self._queue_event_locked(
                 'disarming',
                 f'reason={reason} frames={self._hw_applied} max_err={self._hw_max_tracking_err_deg:.2f}deg',
             )
+        self.flush_prints()
         if attempted:
             def require_hold_owner():
                 if self.runtime.active_card != NAME or self.runtime.driver is not driver:
@@ -1067,11 +1094,9 @@ class TeleopControl:
             try:
                 hold_pose = checked_state(driver, ready=True).joints_deg
                 send_target(driver, hold_pose, self.speed_percent, 'joints', require_hold_owner, hold=True)
-                with self.lock:
-                    self.record_event('hold_ok', f'joints={[round(v, 2) for v in hold_pose]}')
+                self.record_event('hold_ok', f'joints={[round(v, 2) for v in hold_pose]}')
             except Exception as exc:
-                with self.lock:
-                    self.record_event('hold_failed', str(exc))
+                self.record_event('hold_failed', str(exc))
                 return {'state': 'stop_unconfirmed', 'reason': reason, 'hold_submitted': False, 'hold_error': str(exc)}
         return {'state': 'disarmed', 'reason': reason, 'hold_submitted': attempted, 'hold_error': None}
 
@@ -1126,7 +1151,7 @@ class TeleopControl:
         if ((prev_state != reason and (reason in FATAL_INPUT_STATES or reason == 'stale'))
                 or (reason == 'release_required' and self.input_error is not None
                     and (prev_state != reason or prev_error != self.input_error))):
-            self.record_event(f'input_{reason}', self.input_error)
+            self._queue_event_locked(f'input_{reason}', self.input_error)
 
     def _deadman_held(self, frame):
         if self.deadman_side == 'any':
@@ -1147,10 +1172,14 @@ class TeleopControl:
             except (ValueError, TypeError, OverflowError, RecursionError) as exc:
                 if self.peer is not None:
                     self.peer.deliver_input_error(exc)
-                return self._block('invalid_input', error=exc)
-            self._consume(frame, now)
-            if self.peer is not None:
-                self.peer.deliver_frame(frame, now)
+                self._block('invalid_input', error=exc)
+            else:
+                self._consume(frame, now)
+                if self.peer is not None:
+                    self.peer.deliver_frame(frame, now)
+        self.flush_prints()
+        if self.peer is not None:
+            self.peer.flush_prints()
 
     def _consume(self, frame, now):
         with self.lock:

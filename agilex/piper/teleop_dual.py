@@ -43,6 +43,9 @@ class _DualPeerLink:
     def detach_shared_input(self):
         self._peer().detach_shared_input()
 
+    def flush_prints(self):
+        self._peer().flush_prints()
+
 
 class DualTeleopControl:
     def __init__(self, ros, config, runtime):
@@ -77,6 +80,7 @@ class DualTeleopControl:
                 if runtime is None:
                     raise ValueError('Dual teleop requires a primary PiperRuntime.')
                 local['data_dir'] = str(runtime.data_dir / 'teleop-right')
+                # Intentional ros2=None: teleop never creates owner.node (stop() dereferences self.ros2 if set).
                 owner = PiperRuntime(local)
                 owner.bind_permission_owner(runtime)
             try:
