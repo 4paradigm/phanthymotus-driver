@@ -147,12 +147,12 @@ class NativeBackend:
     def _servo_interlocks(self):
         if (self.spatial.mapping_owned or self.spatial.mapping_restore_pending
                 or self.spatial.invoke('Mapper', 'GetStatus').get('value', {}).get('state') != 'MAPPING_STATE_IDLE'):
-            raise RuntimeError('loco_servo_mapper_busy_or_unknown')
+            raise RuntimeError('base_servo_mapper_busy_or_unknown')
         for service, method, field in [('EStopControl', 'GetStatus', 'is_active'),
                                        ('PowerManager', 'GetBatteryStatus', 'charging')]:
             result = self.rpc.call('navigation', 'rosanext.system.grpc.' + service, method, timeout=.15)
             if result.get('value', {}).get(field) is not False:
-                raise RuntimeError('loco_servo_admission_blocked_' + field)
+                raise RuntimeError('base_servo_admission_blocked_' + field)
 
     def _unpark(self, session, params, arrival):
         # A single-use request is issued only by the read-only admission check.
@@ -162,7 +162,7 @@ class NativeBackend:
         if (not session or not request or session != request[0] or self._drive_active
                 or request[1] != self._last_chassis_write or arrival <= request[1]
                 or params.get('confirm_motion') is not True):
-            raise RuntimeError('loco_servo_stale_unpark_request')
+            raise RuntimeError('base_servo_stale_unpark_request')
         self._park_request = None
         self._last_chassis_write = arrival
         _, _, previous, checked_at = request
@@ -173,11 +173,11 @@ class NativeBackend:
             # Full checks just ran before the client cancellation checkpoint.
             # Keep the final write window narrow and re-read the parked state.
             if self.spatial.mapping_owned or self.spatial.mapping_restore_pending:
-                raise RuntimeError('loco_servo_mapper_busy_or_unknown')
+                raise RuntimeError('base_servo_mapper_busy_or_unknown')
             status = self.rpc.call('navigation', CHASSIS, 'ObserveStatus', timeout=.1).get('current', {})
             _stationary(status, (PARKED,))
             if _mode_stamp(status) != previous or not 0 <= time.monotonic() - checked_at <= .3:
-                raise RuntimeError('loco_servo_stale_unpark_request')
+                raise RuntimeError('base_servo_stale_unpark_request')
             # Parked -> Autonomous requires Drive, not Stop. Never accept
             # caller-supplied velocity, retry the write or reset an E-stop.
             self._servo_session = None
@@ -198,13 +198,13 @@ class NativeBackend:
                 if status['mode'] == AUTO and _mode_stamp(status) > previous:
                     break
             else:
-                raise RuntimeError('loco_servo_autonomous_mode_unconfirmed')
+                raise RuntimeError('base_servo_autonomous_mode_unconfirmed')
             self.spatial.idle()
             self._servo_interlocks()
             status = self.call('chassis.status', {})
             _stationary(status, (AUTO,))
             if _mode_stamp(status) <= previous:
-                raise RuntimeError('loco_servo_autonomous_mode_unconfirmed')
+                raise RuntimeError('base_servo_autonomous_mode_unconfirmed')
             self._unpark_pending = None
             self._servo_session, self._servo_seq = session, 0
             self._drive_checked_at = checked_at
@@ -217,7 +217,7 @@ class NativeBackend:
         # blindly or overwrite another operator's mode.
         pending = self._unpark_pending
         if not session or (pending and pending[0] != session) or self._drive_active:
-            raise RuntimeError('loco_servo_unpark_owner_mismatch')
+            raise RuntimeError('base_servo_unpark_owner_mismatch')
         if self._park_request and self._park_request[0] == session:
             self._park_request = None
         self._last_chassis_write = max(arrival, self._last_chassis_write)
@@ -225,7 +225,7 @@ class NativeBackend:
         _stationary(status, (PARKED, AUTO))
         stamp = _mode_stamp(status)
         if pending and stamp <= pending[1]:
-            raise RuntimeError('loco_servo_autonomous_mode_unconfirmed')
+            raise RuntimeError('base_servo_autonomous_mode_unconfirmed')
         if self._servo_session == session:
             self._servo_session = None
         self._unpark_pending = None
@@ -241,7 +241,7 @@ class NativeBackend:
             if method == 'chassis.servo_reconcile':
                 return self._reconcile_unpark(session, arrival)
             if self._unpark_pending:
-                raise RuntimeError('loco_servo_unpark_unconfirmed')
+                raise RuntimeError('base_servo_unpark_unconfirmed')
             if method == 'chassis.servo_unpark':
                 return self._unpark(session, params, arrival)
             if session is None or method == 'chassis.servo_admit':

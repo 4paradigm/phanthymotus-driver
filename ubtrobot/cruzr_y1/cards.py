@@ -255,7 +255,7 @@ class MotionGate:
         """Only the single continuous velocity card may volunteer to yield."""
         with self.lock:
             if self._pause_servo is not None:
-                raise ValueError('loco_servo_already_bound')
+                raise ValueError('base_servo_already_bound')
             self._servo_owner, self._pause_servo = owner, pause
 
     def claim(self, owner):
@@ -278,10 +278,10 @@ class MotionGate:
             try:
                 confirmed = self._pause_servo(reason)
             except Exception as exc:
-                raise ValueError('loco_servo_stop_unconfirmed') from exc
+                raise ValueError('base_servo_stop_unconfirmed') from exc
             with self.lock:
                 if confirmed is not True or self.owner is not None:
-                    raise ValueError('loco_servo_stop_unconfirmed')
+                    raise ValueError('base_servo_stop_unconfirmed')
                 self.owner = owner
         finally:
             with self.lock:

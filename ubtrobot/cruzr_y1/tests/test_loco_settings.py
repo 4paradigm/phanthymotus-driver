@@ -35,7 +35,7 @@ class LocoSettingsTests(unittest.TestCase):
     def test_deployed_footprint_matches_canvas_and_keeps_explicit_overrides(self):
         config = yaml.safe_load((Path(__file__).resolve().parents[1] / 'config.yaml').read_text())['plugins']
         drive = config['base_drive']
-        settings = defaults(config['loco_servo'], drive)
+        settings = defaults(config['base_servo'], drive)
         raw = descriptor(settings, drive, 10)
         self.assertEqual({'half_length': .35, 'half_width': .35, 'source': 'estimate'}, raw['footprint'])
         self.assertTrue(raw['dry_run'])
@@ -109,7 +109,7 @@ class LocoSettingsTests(unittest.TestCase):
         self.assertEqual((0.02, 0.02, 1e-6, 1e-6, 1e-6, 0.04), parsed.max_delta_per_step)
 
     def test_metadata_is_ignored_and_invalid_config_is_atomic(self):
-        replay = {'_tool_name': 'loco_servo', 'instance_id': 'card-1', **self.settings}
+        replay = {'_tool_name': 'base_servo', 'instance_id': 'card-1', **self.settings}
         self.assertEqual(self.settings, configure(self.settings, replay, self.drive))
         invalid = {'dry_run': 0, 'rotate_only': 'true', 'speed_preset': [],
                    'max_linear_speed_mps': 0.81, 'max_vy': 0.81, 'wz_limit': 1.01,
@@ -138,7 +138,7 @@ class LocoSettingsTests(unittest.TestCase):
         raw = descriptor(self.settings, self.drive, 10)
         card = definition(self.settings, self.drive, raw)
         json.dumps(card, allow_nan=False)
-        self.assertEqual(('loco_servo', 'actuator', False),
+        self.assertEqual(('base_servo', 'actuator', False),
                          (card['name'], card['type'], card['multiInstance']))
         self.assertEqual([{'format': 'control/velocity', 'topic': DEFAULT_TOPIC,
                            'desc': 'motus.control/1 twist [vx,vy,vz,wx,wy,wz]'}],

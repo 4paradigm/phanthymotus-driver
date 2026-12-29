@@ -6,9 +6,9 @@ from unittest.mock import Mock, patch
 
 from cards import BaseDrivePlugin, MotionGate
 from controlled_spatial import ControlledSpatial
-from loco_servo import OWNER
+from base_servo import OWNER
 from test_adapters import MappingWorker
-import test_loco_servo as simulated
+import test_base_servo_stream as simulated
 
 
 class HandoverTests(unittest.TestCase):
@@ -146,7 +146,7 @@ class HandoverTests(unittest.TestCase):
         self.sim.status['moving'] = True
         with patch('cards.threading.Thread') as thread:
             out = self.nav.dispatch('navigate_to_tag', dict(confirm_motion=True, tag_name='desk'))
-            self.assertEqual('loco_servo_stop_unconfirmed', out['error'])
+            self.assertEqual('base_servo_stop_unconfirmed', out['error'])
             thread.assert_not_called()
         self.assertEqual(OWNER, self.gate.owner)
         self.assertIsNone(self.nav.navigation.active)
@@ -155,7 +155,7 @@ class HandoverTests(unittest.TestCase):
         self.assertIsNone(self.gate.owner)
 
     def test_other_owners_are_not_eligible_for_handover(self):
-        for owner in ('cruzr_servo', 'cruzr_lift_test', 'cruzr_controlled_spatial_test'):
+        for owner in ('cruzr_external_motion', 'cruzr_lift_test', 'cruzr_controlled_spatial_test'):
             self.gate.claim(owner)
             out = self.drive.dispatch('move', dict(confirm_motion=True, vx=.1, duration=1))
             self.assertEqual('base_busy:' + owner, out['error'])

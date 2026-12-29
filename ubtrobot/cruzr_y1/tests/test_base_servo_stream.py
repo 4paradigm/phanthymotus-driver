@@ -8,13 +8,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from base_servo import BaseServoPlugin
 from canvas_lifecycle import CanvasCard
 from cards import LocoStatePlugin, MotionGate
 from common.odom import build_sample
 from common.vendor_runtime import DriverBundle
 from external_ros import SnapshotBackend
-from loco_servo import LocoServoPlugin, OWNER
+from base_servo import BaseServoPlugin, OWNER
 from native_backend import NativeBackend
 
 
@@ -23,7 +22,7 @@ class ServoTests(unittest.TestCase):
         self.ms = -1000
         clock = SimpleNamespace(monotonic=lambda: (self.ms + 1_000_000) / 1000,
                                 time=lambda: (self.ms + 1_000_000_000) / 1000)
-        for name in ('loco_stream', 'native_backend', 'base_servo', 'common.control.sink'):
+        for name in ('loco_stream', 'native_backend', 'common.control.sink'):
             self.enter(patch(name + '.time', clock))
         self.node = Mock()
         self.ros = SimpleNamespace(ctx_core=object(), executor_core=Mock())
@@ -40,7 +39,7 @@ class ServoTests(unittest.TestCase):
         backend.spatial.idle = Mock()
         self.backend = backend
         self.worker.call.side_effect = lambda method, **kw: backend.call(method, kw)
-        self.card = LocoServoPlugin({}, {}, 'test', self.ros, self.worker, self.gate)
+        self.card = BaseServoPlugin({}, {}, 'test', self.ros, self.worker, self.gate)
         self.bundle = DriverBundle([CanvasCard(self.card)])
         self.bundle.start_all()
 
@@ -65,7 +64,7 @@ class ServoTests(unittest.TestCase):
     def call(self, action, **kwargs):
         with patch('threading.Thread') as thread:
             thread.return_value.is_alive.return_value = False
-            return self.bundle.dispatch('loco_servo', {'action': action, **kwargs})
+            return self.bundle.dispatch('base_servo', {'action': action, **kwargs})
 
     def activate(self, dry=False, **kwargs):
         self.assertEqual('idle', self.call('config', dry_run=dry, **kwargs)['state'])
@@ -360,7 +359,7 @@ class ServoTests(unittest.TestCase):
         self.worker.call.assert_not_called()
 
     def test_dry_run_never_claims_or_calls_worker_and_ignores_stale_odom(self):
-        self.gate.claim('cruzr_servo')
+        self.gate.claim('cruzr_move_1')
         self.activate(dry=True)
         self.send()
         self.card._tick()
@@ -384,7 +383,7 @@ class ServoTests(unittest.TestCase):
         self.call('pause')
         self.call('resume')
         self.call('stop')
-        self.assertEqual('cruzr_servo', self.gate.owner)
+        self.assertEqual('cruzr_move_1', self.gate.owner)
         self.worker.call.assert_not_called()
 
     def test_rotated_y1_odom_reaches_measured_in_body_axes(self):
@@ -429,7 +428,7 @@ class ServoTests(unittest.TestCase):
         worker.call.side_effect = lambda method: ({} if method == 'chassis.status'
                                                   else asyncio.run(reader.dispatch(method, {})))
         state = LocoStatePlugin({}, 'test', worker, None)
-        with patch('cards.time') as clock, patch('loco_servo.wall_ms', side_effect=lambda: receipt+self.ms):
+        with patch('cards.time') as clock, patch('base_servo.wall_ms', side_effect=lambda: receipt+self.ms):
             clock.time_ns.return_value = (receipt+self.ms)*10**6
             clock.monotonic.return_value = 1000.3
             result = state._read()
@@ -456,7 +455,7 @@ class ServoTests(unittest.TestCase):
             msg = build_sample(stamp_ms=stamp, twist=[vx, None, None, None, None, None],
                                vendor={'timing': {'receipt_monotonic_s': first}})
             self.card._odom(SimpleNamespace(data=json.dumps(msg)), self.card.stream)
-        with patch('loco_servo.wall_ms') as wall:
+        with patch('base_servo.wall_ms') as wall:
             wall.return_value = 1_000_000_000
             receive(wall.return_value, 1000., .1)
             self.ms = 100
@@ -878,18 +877,13 @@ class ServoTests(unittest.TestCase):
         self.assertEqual('Stop', self.writes[-1][1])
         self.assertEqual('ttl_expired', self.card.stream.stop_reason)
 
-    def test_shared_gate_both_orders_and_foreign_navigation(self):
-        old = BaseServoPlugin({}, {}, 'test', self.ros, self.worker, self.gate)
+    def test_single_servo_binding_and_foreign_navigation(self):
         self.activate()
-        with patch('threading.Thread') as thread:
-            thread.return_value.is_alive.return_value = False
-            self.assertEqual('error', old.dispatch('start', dict(dry_run=False, confirm_motion=True))['state'])
-            self.assertEqual(OWNER, self.gate.owner)
-            self.call('pause')
-            self.assertEqual('ready', old.dispatch('start', dict(dry_run=False, confirm_motion=True))['state'])
-            self.assertIn('cruzr_servo', self.call('resume', confirm_motion=True)['error'])
-            self.assertEqual('cruzr_servo', self.gate.owner)
-            old.stop()
+        self.assertEqual('cruzr_servo', self.gate.owner)
+        with self.assertRaisesRegex(ValueError, 'base_servo_already_bound'):
+            BaseServoPlugin({}, {}, 'test', self.ros, self.worker, self.gate)
+        self.assertEqual(OWNER, self.gate.owner)
+        self.call('pause')
         for other in ('cruzr_move_1', 'factory_navigation'):
             self.gate.claim(other)
             self.assertIn(other, self.call('resume', confirm_motion=True)['error'])
@@ -1121,7 +1115,7 @@ class ServoTests(unittest.TestCase):
         self.ms += 100
         self.card._receive(old, self.card.stream)
         self.card._tick()
-        self.assertEqual('before_loco_servo_config', self.card.stream.last['reason'])
+        self.assertEqual('before_base_servo_config', self.card.stream.last['reason'])
         self.send(4, x=.15)
         self.card._tick()
         self.assertIn('not newer', self.card.stream.last['reason'])
@@ -1252,6 +1246,6 @@ class ServoTests(unittest.TestCase):
             proceed.set()
         worker.join(1)
         self.assertFalse(worker.is_alive())
-        self.assertEqual('loco_servo_start_cancelled', results[0]['error'])
+        self.assertEqual('base_servo_start_cancelled', results[0]['error'])
         self.assertFalse(self.call('info')['armed'])
         self.assertIsNone(self.gate.owner)

@@ -448,7 +448,7 @@ class FrontendContracts(unittest.TestCase):
         imu = next(c for c in cards if isinstance(c, ImuSensorPlugin))
         self.assertEqual(30, imu._hz)
 
-    def test_loco_servo_uses_deployed_base_drive_limits_and_hardware_watchdog(self):
+    def test_base_servo_uses_deployed_base_drive_limits_and_hardware_watchdog(self):
         import yaml
         config = yaml.safe_load((Path(__file__).resolve().parents[1] / 'config.yaml').read_text())
         drive = config['plugins']['base_drive']
@@ -457,7 +457,7 @@ class FrontendContracts(unittest.TestCase):
             # A different valid value catches falling back to the built-in default.
             drive['watchdog_ms'] = watchdog
             cards = build_plugins(config, 'test', None)
-            servo = next(card for card in cards if card.get_tool()['name'] == 'loco_servo')
+            servo = next(card for card in cards if card.get_tool()['name'] == 'base_servo')
             result = servo.dispatch('config', {'speed_preset': 'custom', 'max_linear_speed_mps': .8,
                                                'max_vy': .8})
             self.assertEqual('idle', result['state'])

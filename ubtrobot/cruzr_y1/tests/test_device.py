@@ -47,6 +47,46 @@ class CardContractTests(unittest.TestCase):
                          [item["name"] for item in definitions])
         self.assertEqual([card["type"] for card in manifest["cards"]],
                          [item["type"] for item in definitions])
+        actuators = [card for card in definitions if any(
+            port['format'] == 'control/velocity' for port in card.get('topic_in', []))]
+        self.assertEqual(['base_servo'], [card['name'] for card in actuators])
+        self.assertNotIn('loco_servo', config['plugins'])
+
+    def test_legacy_dual_config_registers_one_servo_and_cannot_replay_real_control(self):
+        from main import canvas_plugins
+        from common.vendor_runtime import DriverBundle
+
+        plugins = {'base_servo': {'enabled': True, 'expected_hz': 10, 'dry_run': True},
+                   'loco_servo': {'enabled': True, 'dry_run': False, 'speed_preset': 'fast'}}
+        bundle = DriverBundle(canvas_plugins({'plugins': plugins}, 'test', None))
+        tool, = bundle.get_all_tools()
+        self.assertEqual('base_servo', tool['name'])
+        self.assertIsNone(bundle.dispatch('loco_servo', {'action': 'resume'}))
+        self.assertEqual('error', bundle.dispatch('base_servo', {'action': 'resume'})['state'])
+        info = bundle.dispatch('base_servo', {'action': 'info'})
+        self.assertTrue(info['dry_run'])
+        self.assertEqual('normal', info['speed_preset'])
+        self.assertEqual((.1, .1, .2), (info['vx_limit'], info['vy_limit'], info['wz_limit']))
+        plugins['base_servo']['enabled'] = False
+        self.assertEqual([], build_plugins({'plugins': plugins}, 'test', None))
+
+    def test_base_servo_gear_settings_reach_navi_without_changing_action_forms(self):
+        config = yaml.safe_load((Path(__file__).resolve().parents[1] / 'config.yaml').read_text())
+        card, = [p for p in build_plugins(config, 'test', None) if p.get_tool()['name'] == 'base_servo']
+        initial = card.get_tool()
+        saved = dict(speed_preset='custom', max_linear_speed_mps=.22, max_vy=.12,
+                     wz_limit=.4, linear_acceleration=.5, angular_acceleration=.9)
+        self.assertEqual('idle', card.dispatch('config', saved)['state'])
+        updated = card.get_tool()
+        for key, value in saved.items():
+            self.assertEqual(value, updated['configSchema']['properties'][key]['default'])
+        self.assertEqual(initial['inputSchema'], updated['inputSchema'])
+        for action in ('pause', 'resume'):
+            self.assertEqual([], updated['inputSchema']['x-action-params'][action]['params'])
+        limits = updated['control_interface']['limits']
+        self.assertEqual([.22, .12, 0, 0, 0, .4], limits['upper'])
+        self.assertAlmostEqual(.05, limits['max_delta_per_step'][0])
+        self.assertAlmostEqual(.09, limits['max_delta_per_step'][5])
 
     def test_mcp_port_is_consistent_and_not_used_by_another_driver(self):
         root = Path(__file__).resolve().parents[1]
@@ -96,15 +136,15 @@ class CardContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             client.with_timeout(0)
 
-    def test_loco_servo_keeps_injected_transport_with_its_own_timeout(self):
-        from loco_servo import LocoServoPlugin
+    def test_base_servo_keeps_injected_transport_with_its_own_timeout(self):
+        from base_servo import BaseServoPlugin
 
         def transport(path, payload):
             self.assertEqual("/rpc", path)
             return {"id": payload["id"], "result": {"method": payload["method"]}}
 
         client = WorkerClient("http://127.0.0.1:18748", timeout_s=50, transport=transport)
-        card = LocoServoPlugin({}, {}, "test", None, client, MotionGate())
+        card = BaseServoPlugin({}, {}, "test", None, client, MotionGate())
         self.assertEqual((1., 50.), (card.worker.timeout_s, client.timeout_s))
         with patch("device.urlopen", side_effect=AssertionError("unexpected HTTP call")):
             self.assertEqual({"method": "chassis.status"}, card.worker.call("chassis.status"))

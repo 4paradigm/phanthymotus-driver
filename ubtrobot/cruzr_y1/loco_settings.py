@@ -3,7 +3,6 @@ from copy import deepcopy
 import math
 
 from base_geometry import BASE_HALF_LENGTH, BASE_HALF_WIDTH, DEFAULT_FOOTPRINT_HALF_WIDTH
-from base_servo import descriptor as base_descriptor
 from common.control import parse_descriptor
 from common.vendor_runtime import action_schema, tool
 
@@ -15,13 +14,13 @@ DEFAULT_LINEAR = 0.8
 
 def _positive(key, value, maximum=None):
     if type(value) not in (float, int) or not 0 < value < math.inf:
-        raise ValueError(f'loco_servo.{key} must be a positive finite number')
+        raise ValueError(f'base_servo.{key} must be a positive finite number')
     if maximum is not None and value > maximum:
-        raise ValueError(f'loco_servo.{key} exceeds {maximum:g}')
+        raise ValueError(f'base_servo.{key} exceeds {maximum:g}')
     try:
         return float(value)
     except OverflowError as exc:
-        raise ValueError(f'loco_servo.{key} out of range') from exc
+        raise ValueError(f'base_servo.{key} out of range') from exc
 
 
 def _fields(drive: dict) -> dict:
@@ -93,7 +92,7 @@ def configure(current: dict, changes: dict, drive: dict) -> dict:
     updated = {**current, **changes}
     unknown = updated.keys() - fields.keys() - {'_tool_name', 'instance_id'}
     if unknown:
-        raise ValueError(f'unknown loco_servo setting: {", ".join(sorted(map(str, unknown)))}')
+        raise ValueError(f'unknown base_servo setting: {", ".join(sorted(map(str, unknown)))}')
     settings = {}
     for key, spec in fields.items():
         value = updated.get(key, spec['default'])
@@ -104,9 +103,9 @@ def configure(current: dict, changes: dict, drive: dict) -> dict:
                 value = _positive(key, value, spec.get('maximum'))
         elif spec['type'] == 'boolean':
             if type(value) is not bool:
-                raise ValueError(f'loco_servo.{key} must be boolean')
+                raise ValueError(f'base_servo.{key} must be boolean')
         elif not isinstance(value, str) or value not in spec['enum']:
-            raise ValueError(f'invalid loco_servo.{key}')
+            raise ValueError(f'invalid base_servo.{key}')
         settings[key] = value
     vx = _linear_limit(settings, drive)
     for key, cap in (('min_vx', vx), ('min_vy', min(vx, settings['max_vy'])),
@@ -160,11 +159,20 @@ def descriptor(settings: dict, drive: dict, hz: float) -> dict:
     hz = _positive('expected_hz', hz, 20)
     settings = configure({}, settings, drive)
     vx = _linear_limit(settings, drive)
-    raw = base_descriptor({'expected_hz': hz}, {
-        'max_linear_speed_mps': vx, 'max_angular_speed_rad_s': settings['wz_limit']})
-    limits = raw['limits']
     vy = min(vx, settings['max_vy'])
-    limits['lower'][1], limits['upper'][1] = -vy, vy
+    wz = settings['wz_limit']
+    limits = {
+        'lower': [-vx, -vy, 0, 0, 0, -wz], 'upper': [vx, vy, 0, 0, 0, wz],
+        'max_delta_per_step': list(step_limits(settings, hz)), 'zero_immediate': True,
+    }
+    raw = {
+        'control_interface': 'motus.control/1', 'mode': 'twist', 'dof': 6,
+        'joint_names': ['vx', 'vy', 'vz', 'wx', 'wy', 'wz'], 'frame': 'base_link',
+        'units': {'linear': 'm/s', 'angular': 'rad/s', 'time': 's'}, 'force_torque': None,
+        'limits': limits,
+        'groups': [{'name': 'base', 'offset': 0, 'count': 6, 'unit': 'm/s', 'resource': 'base'}],
+        'rate': {'max_hz': 20., 'expected_hz': hz, 'watchdog_ms': 300, 'max_obs_age_ms': 500},
+    }
     # 只声明本车已有实测值。执行端不强行放大小指令，避免覆盖 Navi 的刹停意图。
     floors = [settings['min_vx'], settings['min_vy'], 0., 0., 0., settings['min_wz']]
     if any(floors) or settings['min_wz_moving']:
@@ -177,7 +185,6 @@ def descriptor(settings: dict, drive: dict, hz: float) -> dict:
             raw['footprint']['half_length'] = settings['footprint_half_length']
         if settings['turn_radius_m']:
             raw['footprint']['turn_radius_m'] = settings['turn_radius_m']
-    limits['max_delta_per_step'] = list(step_limits(settings, hz))
     # Navi 以两帧为有效期，低频时也不超过接收看门狗。
     raw['rate']['max_command_ttl_ms'] = raw['rate']['watchdog_ms']
     raw['description'] = ('启用轴超限拒绝整帧。平移合速度上限等于 vx 上限，'
@@ -213,7 +220,7 @@ def definition(settings: dict, drive: dict, raw: dict) -> dict:
     }, props)
     schema.update({'x-resource': ['base'], 'x-is-dangerous': True, 'x-hooks': {
         'on_interrupt_motion': {'action': 'pause'}, 'on_interrupt_all': {'action': 'pause'}}})
-    result = tool('loco_servo', 'actuator',
+    result = tool('base_servo', 'actuator',
                   'Y1 底盘连续速度控制。接收 Navi 速度流，执行前后、横移和转向，默认空跑。',
                   schema, topic_in=[{'format': 'control/velocity', 'topic': DEFAULT_TOPIC,
                                      'desc': 'motus.control/1 twist [vx,vy,vz,wx,wy,wz]'}])

@@ -75,10 +75,6 @@ plugins:
     enabled: true
     expected_hz: 10
     dry_run: true
-  loco_servo:
-    enabled: true
-    expected_hz: 10
-    dry_run: true
     speed_preset: normal
     rotate_only: false
     linear_acceleration: 0.3

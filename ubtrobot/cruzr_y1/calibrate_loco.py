@@ -1,4 +1,4 @@
-"""从 Y1 loco_servo.info 稳态片段估算双向最小有效速度。只读本地 JSON。"""
+"""从 Y1 base_servo.info 稳态片段估算双向最小有效速度。只读本地 JSON。"""
 import argparse
 import json
 import math
@@ -47,13 +47,13 @@ def _command(info, receipt, limits):
     return (x, y, w), drive['seq'], returned
 
 
-def _window(rows, baseline, topic, limits, previous):
+def _window(rows, baseline, owner, topic, limits, previous):
     _check(isinstance(rows, list) and rows, '空片段')
     target, start, latest_seq, last_ack = None, None, -1, 0
     samples, verified = [], True
     for row in rows:
         _check(row['dry_run'] is False and row['armed'] is True and row['state'] == 'ready'
-               and row['owner'] == 'cruzr_loco_servo' and not row.get('error'), '不是健康的实控记录')
+               and row['owner'] == owner and not row.get('error'), '不是健康的实控记录')
         _check(row['odom_topic'] == topic and _limits(row) == limits, '里程计话题或限速发生变化')
         m = row['measured']
         _check(m['units'] == UNITS and type(m['clock_verified']) is bool, '里程计单位或时钟信息无效')
@@ -96,15 +96,18 @@ def _response(values, target, noise):
 def _estimate(capture):
     stationary, trials = capture['stationary'], capture['trials']
     _check(isinstance(stationary, list) and stationary and isinstance(trials, list), '缺少基线或试验记录')
+    # Accept historical recordings as a whole, never mix owners in a trial.
+    owner = stationary[0]['owner']
+    _check(owner in ('cruzr_servo', 'cruzr_loco_servo'), '未知底盘控制者')
     topic, limits = stationary[0]['odom_topic'], _limits(stationary[0])
     _check(isinstance(topic, str) and topic.startswith('/'), '里程计话题无效')
-    _, still, previous, verified = _window(stationary, True, topic, limits, (0, 0))
+    _, still, previous, verified = _window(stationary, True, owner, topic, limits, (0, 0))
     noise = [3 * max(map(abs, axis)) for axis in still]
     results = {key: defaultdict(list) for key in PARAMS}
     base = None
     for index, trial in enumerate(trials, 1):
         try:
-            target, measured, previous, clock = _window(trial, False, topic, limits, previous)
+            target, measured, previous, clock = _window(trial, False, owner, topic, limits, previous)
             verified &= clock
             x, y, w = target
             axis = 2 if w else 1 if y else 0

@@ -9,7 +9,7 @@ from loco_settings import configure, defaults, descriptor
 
 
 def simulated_capture():
-    from test_loco_servo import ServoTests
+    from test_base_servo_stream import ServoTests
 
     rig = ServoTests()
     rig.setUp()
@@ -72,6 +72,18 @@ class CalibrationTests(unittest.TestCase):
         for incomplete in ([], trials[1:], trials[4:], trials[:-4], trials[:-8]):
             with self.subTest(length=len(incomplete)), self.assertRaises(ValueError):
                 estimate(dict(self.data, trials=incomplete))
+
+    def test_historical_captures_remain_readable_but_owners_cannot_be_mixed(self):
+        from copy import deepcopy
+        old = deepcopy(self.data)
+        for window in [old['stationary'], *old['trials']]:
+            for row in window:
+                self.assertEqual('cruzr_servo', row['owner'])
+                row['owner'] = 'cruzr_loco_servo'
+        self.assertEqual(estimate(self.data), estimate(old))
+        old['trials'][-1] = self.data['trials'][-1]
+        with self.assertRaises(ValueError):
+            estimate(old)
 
     def test_invalid_snapshots_and_feedback(self):
         trials = self.data['trials']

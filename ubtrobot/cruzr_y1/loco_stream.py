@@ -6,9 +6,10 @@ import time
 from collections import Counter
 from dataclasses import replace
 
-from base_servo import ZERO
 from common.control import ControlSink
 from loco_settings import step_limits
+
+ZERO = (0.,) * 6
 
 
 def monotonic_ms():
@@ -170,7 +171,7 @@ class VelocityStream:
             changed_at, changed_wall = self.settings_barrier
             sent = command.get('stamp_ms')
             if received < changed_at or not finite(sent) or sent <= changed_wall:
-                return self.reject('before_loco_servo_config')
+                return self.reject('before_base_servo_config')
         # Sink 先限步后检查硬上限。提前拒绝越界原值，避免被小步长掩盖或覆盖合法待发帧。
         x, y, _, _, _, yaw = values
         if self.settings['rotate_only']:
