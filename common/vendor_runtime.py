@@ -261,7 +261,8 @@ def make_handler(
     *,
     local_only_tools: tuple[str, ...] = (),
     upload_max_bytes: int | None = None,
-    upload_handler: Callable[[BaseHTTPRequestHandler], bool] | None = None,
+    upload_store: Callable | None = None,
+    upload_retention_days: int | None = None,
     block_browser: bool = False,
 ):
     """MCP handler. `block_browser=True` answers any request carrying an `Origin`
@@ -320,12 +321,14 @@ def make_handler(
         def do_POST(self):
             if self.refuse_browser():
                 return
-            if upload_handler is not None and upload_handler(self):
-                return
             if upload_max_bytes is not None:
                 from common import file_intake
 
-                if file_intake.serve_upload(self, max_bytes=upload_max_bytes):
+                # All stores share authentication, parsing and size enforcement.
+                if file_intake.serve_upload(
+                    self, max_bytes=upload_max_bytes, retention_days=upload_retention_days,
+                    store=file_intake.store_stream if upload_store is None else upload_store,
+                ):
                     return
             if self.path != "/mcp":
                 self.send_json(404, {"error": "not found"})

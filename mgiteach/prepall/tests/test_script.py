@@ -15,7 +15,8 @@ here = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(here), str(here.parents[1])]
 from common import file_intake
 from device import ISWClient, ISWDevice
-from experiment_script import ScriptCard, serve_script_upload
+from common.vendor_runtime import make_handler
+from experiment_script import SCRIPT_MAX_BYTES, ScriptCard, store_script
 
 
 class ScriptTests(unittest.TestCase):
@@ -38,7 +39,10 @@ class ScriptTests(unittest.TestCase):
         handler = Mock(path="/file/upload", rfile=io.BytesIO(body), wfile=io.BytesIO())
         handler.headers = {"Content-Type": "multipart/form-data; boundary=test",
                            "Content-Length": str(len(body)), "X-Access-Token": "test"}
-        self.assertTrue(serve_script_upload(handler))
+        cls = make_handler(lambda: None, "test", "test", upload_max_bytes=SCRIPT_MAX_BYTES,
+                           upload_store=store_script, upload_retention_days=0, block_browser=True)
+        handler.refuse_browser.side_effect = lambda: cls.refuse_browser(handler)
+        cls.do_POST(handler)
         return handler.send_response.call_args.args[0], json.loads(handler.wfile.getvalue())
 
     def test_script_mount_matches_upload_directory(self):
@@ -152,7 +156,12 @@ class ScriptTests(unittest.TestCase):
             card.dispatch("run_script", args)
         self.assertEqual(card.dispatch("check_upload", args)["path"], saved["path"])
         client.opener.open.assert_not_called()
-        backend.reconfigure(mode="live")
+        with self.assertRaisesRegex(ValueError, "只读部署"):
+            backend.reconfigure(mode="live")
+        client.opener.open.assert_not_called()
+        # Separate mock deployment for the pre-existing writable-mode tests.
+        backend = ISWDevice(client, readonly=False, acp_callback=lambda *args: results.put(args))
+        card = ScriptCard(backend)
         client.opener.open.return_value = io.BytesIO(b'{"Status":300}')
         with self.assertRaisesRegex(ValueError, "空闲"):
             card.dispatch("run_script", args)
@@ -198,6 +207,28 @@ class ScriptTests(unittest.TestCase):
             results = list(pool.map(lambda i: self.upload(f"script-{i}", str(i)), range(4)))
         self.assertEqual(sorted(code for code, _ in results), [200, 409, 409, 409])
         self.assertEqual(len(list(self.root.rglob("实验.py"))), 1)
+
+    def test_script_size_limit(self):
+        prop = self.card.get_tool()["inputSchema"]["properties"]["script_file"]
+        self.assertEqual(prop["maxBytes"], SCRIPT_MAX_BYTES)
+        self.assertEqual(self.upload("a", "x" * (SCRIPT_MAX_BYTES + 1))[0], 413)
+        status, saved = self.upload("a", "x" * SCRIPT_MAX_BYTES)
+        self.assertEqual(status, 200)
+        Path(saved["path"]).write_bytes(b"x" * (SCRIPT_MAX_BYTES + 1))
+        self.assertEqual(self.card.dispatch("list", {})["total"], 1)
+        with self.assertRaisesRegex(ValueError, "超过"):
+            self.card.dispatch("check_upload", {"script_file": saved["path"]})
+
+    def test_default_upload_store_and_disabled_upload(self):
+        handler = Mock(path="/file/upload", headers={})
+        handler.refuse_browser.return_value = False
+        with patch.object(file_intake, "serve_upload", return_value=True) as serve:
+            make_handler(lambda: None, "test", "test").do_POST(handler)
+            serve.assert_not_called()
+            handler.send_json.assert_called_once_with(404, {"error": "not found"})
+            make_handler(lambda: None, "test", "test", upload_max_bytes=123).do_POST(handler)
+            serve.assert_called_once_with(handler, max_bytes=123, retention_days=None,
+                                          store=file_intake.store_stream)
 
     def test_invalid_uploads(self):
         self.assertEqual(self.upload("script-1", "")[0], 400)

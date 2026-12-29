@@ -19,7 +19,7 @@ from common.vendor_runtime import tool
 NO_ERROR = "未报告异常"
 # Agent Core submits hidden fields too. Only consume the selected action's parameters.
 ACTIONS = {
-    "list": (["search", "from", "to"], [], "Sync automatically and list newest records first"),
+    "list": (["search", "from", "to", "cursor"], [], "Sync automatically and list newest records first"),
     "delete": (["name", "confirm"], ["name", "confirm"], "Delete a local record by repeating its exact name"),
     "reproduce": (["name"], ["name"], "Check metadata automatically. Replay blocked without a verified snapshot."),
 }
@@ -126,6 +126,7 @@ class HistoryCard:
     def get_tool(self):
         properties = {
             "action": {"type": "string", "enum": list(ACTIONS)},
+            "cursor": {"type": "string", "description": "Paste next_cursor with unchanged filters. Blank starts a new search."},
             "search": {"type": "string", "description": "Optional name, alias or note filter"},
             "name": {"type": "string", "description": "Exact unique record name"},
             "confirm": {"type": "string", "description": "Retype the exact name to delete locally"},
@@ -176,7 +177,11 @@ class HistoryCard:
         if action in ("start", "stop", "info"):
             if action != "info":
                 getattr(self, action)()
-            return {"state": "idle" if self.stopped else "ready", "busy": False}
+            configured = self.backend is not None and self.backend.is_configured()
+            if not self.stopped and not configured:
+                return {"state": "error", "configured": False, "busy": False,
+                        "error": "尚未配置 ISW 地址，仅本地功能可用"}
+            return {"state": "idle" if self.stopped else "ready", "configured": configured, "busy": False}
         if self.stopped or action not in ACTIONS:
             raise ValueError("历史卡已停止或操作不支持")
         if action == "list":
@@ -250,7 +255,7 @@ class HistoryCard:
     def sync(self, start, end):
         if end.year - start.year > 1:
             raise ValueError("同步范围过大，请分年查询")
-        client = self.backend._snapshot_client()
+        client = self.backend.snapshot_client()
         rows = []
         for year in range(start.year, end.year + 1):
             rows.extend(fetch_records(client, max(start, date(year, 1, 1)), min(end, date(year, 12, 31))))

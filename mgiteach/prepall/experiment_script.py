@@ -9,6 +9,9 @@ from common.vendor_runtime import tool
 from schemas import RESOURCE_DECK, _str_select
 
 
+# Estimated local bound: URL encoding can triple the file size. Not a measured ISW limit.
+SCRIPT_MAX_BYTES = 2 * 1024
+
 # All uploads enter through the single driver process's ThreadingHTTPServer.
 _upload_lock = Lock()
 
@@ -27,10 +30,6 @@ def store_script(stream, filename, base_dir, *, max_bytes, subdir):
         _check_available(Path(base_dir), name)
         return file_intake.store_stream(stream, name, base_dir, max_bytes=max_bytes,
                                         subdir="script-" + uuid4().hex)
-
-
-def serve_script_upload(handler):
-    return file_intake.serve_upload(handler, retention_days=0, store=store_script)
 
 
 def _script_size(path, root):
@@ -144,7 +143,7 @@ class ScriptCard:
                 "confirm": {"type": "boolean", "default": False, "description": "Explicit confirmation of deletion."},
                 "script_file": {
                     "type": "string", "format": "file", "uploadTo": "mcp",
-                    "x-drop-file": True, "maxBytes": file_intake.DEFAULT_MAX_BYTES,
+                    "x-drop-file": True, "maxBytes": SCRIPT_MAX_BYTES,
                     "description": "Drop or choose one script. Only run trusted files.",
                 },
             },
@@ -156,7 +155,11 @@ class ScriptCard:
         if action in ("start", "stop", "info"):
             if action != "info":
                 getattr(self, action)()
-            return {"state": "idle" if self.stopped else "ready", "busy": False}
+            configured = self.backend is not None and self.backend.is_configured()
+            if not self.stopped and not configured:
+                return {"state": "error", "configured": False, "busy": False,
+                        "error": "尚未配置 ISW 地址，仅本地功能可用"}
+            return {"state": "idle" if self.stopped else "ready", "configured": configured, "busy": False}
         if self.stopped or action not in ("check_upload", "list", "run_script", "rename", "delete"):
             raise ValueError("脚本卡已停止或操作不支持")
         root = Path(file_intake.DEFAULT_BASE_DIR).resolve()
@@ -190,6 +193,9 @@ class ScriptCard:
         size = _script_size(path, root)
         if size is None:
             raise ValueError("文件无效或不存在，请重新上传")
+        # Keep older, larger uploads visible for local management only.
+        if size > SCRIPT_MAX_BYTES:
+            raise ValueError("脚本超过当前 2 KiB 限制，不能提交")
         if action == "run_script":
             if self.backend is None:
                 raise ValueError("尚未配置 ISW")

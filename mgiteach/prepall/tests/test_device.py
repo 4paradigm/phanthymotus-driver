@@ -344,6 +344,10 @@ class TestISWLiveActuatorsAndACP(unittest.TestCase):
             self.assertEqual(dlg_res["state"], "confirmed")
             with self.assertRaises(ValueError):
                 dev.dispatch("device", "resolve_dialog", {"user_selection": "0"})
+            before = len(opener.calls)
+            with self.assertRaises(ValueError):
+                dev.dispatch("device", "resolve_dialog", {})
+            self.assertEqual(len(opener.calls), before)
             # Stop/unblock hooks must use short stop_timeout (<= 5 s).
             self.assertEqual(opener.calls[-2][4], 5.0)
             self.assertEqual(opener.calls[-1][4], 5.0)
@@ -761,28 +765,32 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
             self.assertEqual(set(cfg_props), {"isw_url", "mode"})
             self.assertEqual(cfg_props["isw_url"]["scope"], "shared")
             self.assertEqual(cfg_props["mode"]["scope"], "shared")
-            self.assertEqual(cfg_props["mode"]["enum"], ["live_readonly", "live"])
+            self.assertEqual(cfg_props["mode"]["enum"], ["live_readonly"])
+            selection = unconfigured_map["device"].get_tool()["inputSchema"]["properties"]["user_selection"]
+            self.assertNotIn("default", selection)
+            self.assertEqual(selection["enum"][0], "")
             for other_name, other_card in unconfigured_map.items():
                 if other_name != "device":
                     self.assertNotIn("configSchema", other_card.get_tool())
                     self.assertEqual(other_card.dispatch("config", {})["state"], "unsupported")
 
             # Empty config without env URL reports adapter_ok=False; invalid URL raises ValueError.
-            self.assertFalse(unconfigured_map["device"].dispatch("config", {"mode": "live"})["adapter_ok"])
+            with self.assertRaisesRegex(ValueError, "只读部署"):
+                unconfigured_map["device"].dispatch("config", {"mode": "live"})
             with self.assertRaises(ValueError):
                 unconfigured_map["device"].dispatch("config", {"isw_url": "ftp://bad-scheme"})
 
             # Valid config hot-applies to all device cards and history sync (device + sensors + other actuators).
             applied = unconfigured_map["device"].dispatch(
                 "config",
-                {"isw_url": "http://192.168.1.20:10090", "mode": "live"},
+                {"isw_url": "http://192.168.1.20:10090", "mode": "live_readonly"},
             )
             self.assertTrue(applied["adapter_ok"])
-            self.assertEqual(applied["mode"], "live")
+            self.assertEqual(applied["mode"], "live_readonly")
             self.assertEqual(applied["isw_url"], "http://192.168.1.20:10090")
             self.assertEqual(unconfigured_map["device"].dispatch("start", {})["state"], "ready")
             self.assertEqual(unconfigured_map["device_status"].dispatch("info", {})["state"], "running")
-            self.assertEqual(unconfigured_map["pipette"].dispatch("info", {})["mode"], "live")
+            self.assertEqual(unconfigured_map["pipette"].dispatch("info", {})["mode"], "live_readonly")
             self.assertIn("x-hooks", unconfigured_map["device"].get_tool()["inputSchema"])
 
             # Refuses swapping ISW URL while a hardware action lock is actively held.
@@ -793,10 +801,10 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
             finally:
                 unconfigured_map["device"].backend.lock.release()
 
-            # Switching back to live_readonly with empty isw_url keeps existing URL,
+            # A mode-only change keeps the URL,
             # keeps x-hooks schema consistent with Agent Core's additive hook registry,
             # and re-locks all writes (including stop_all_device) at dispatch.
-            relocked = unconfigured_map["device"].dispatch("config", {"isw_url": "", "mode": "live_readonly"})
+            relocked = unconfigured_map["device"].dispatch("config", {"mode": "live_readonly"})
             self.assertTrue(relocked["adapter_ok"])
             self.assertEqual(relocked["isw_url"], "http://192.168.1.20:10090")
             self.assertEqual(relocked["mode"], "live_readonly")
@@ -937,7 +945,7 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
         orig_client, orig_opener = make_client(blocking_handler)
         acp = ACPCollector()
         backend = device.ISWDevice(orig_client, readonly=False, acp_callback=acp)
-        dev_card = device.PrepALLCard("device", device.CARD_SPECS["device"], backend, "live", acp_timeout=155)
+        dev_card = device.PrepALLCard("device", device.CARD_SPECS["device"], backend, acp_timeout=155)
 
         reply = dev_card.dispatch("initialize", {})
         self.assertEqual(reply["state"], "running")
@@ -962,12 +970,32 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
         self.assertIs(backend.client, orig_client)
         self.assertEqual(len(orig_opener.calls), 4)
 
+    def test_clear_url_and_local_status(self):
+        with patch.dict(os.environ, {"PREPALL_MODE": "", "PREPALL_ISW_URL": ""}):
+            cards = {p.name: p for p in device.build_plugins({"isw_url": "http://localhost:10090"})}
+        owner = cards["device"]
+        for key in ("experiment_history", "experiment_script"):
+            self.assertTrue(cards[key].dispatch("info", {})["configured"])
+        with owner.backend.lock, self.assertRaises(ValueError):
+            owner.dispatch("config", {"isw_url": ""})
+        self.assertTrue(owner.backend.is_configured())
+        cleared = owner.dispatch("config", {"isw_url": "  "})
+        self.assertFalse(cleared["adapter_ok"])
+        self.assertEqual(cleared["isw_url"], "")
+        with self.assertRaises(ValueError):
+            owner.backend.snapshot_client()
+        for card in cards.values():
+            for action in ("start", "info"):
+                state = card.dispatch(action, {})
+                self.assertFalse(state["configured"])
+                self.assertEqual(state["state"], "error")
+
     def test_per_card_lifecycle_is_reversible_and_isolated(self):
         client, _ = make_client(lambda *_: {"id": 0, "Status": "Idle", "State": False, "isSuccess": True, "IsSuccess": True})
         acp = ACPCollector()
         backend = device.ISWDevice(client, readonly=False, acp_callback=acp)
         plugins = {
-            name: device.PrepALLCard(name, spec, backend, "live", acp_timeout=155)
+            name: device.PrepALLCard(name, spec, backend, acp_timeout=155)
             for name, spec in device.CARD_SPECS.items()
         }
         bundle = DriverBundle(list(plugins.values()))
@@ -1039,7 +1067,7 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
             readonly=False,
             acp_callback=lambda aid, st, res, t: device.acp_notify(aid, st, res, t, verify_ack=True),
         )
-        plugins = [device.PrepALLCard(name, spec, backend, "live", acp_timeout=155) for name, spec in device.CARD_SPECS.items()]
+        plugins = [device.PrepALLCard(name, spec, backend, acp_timeout=155) for name, spec in device.CARD_SPECS.items()]
         bundle = DriverBundle(plugins)
         mcp_server = ThreadingHTTPServer(
             ("127.0.0.1", 0),

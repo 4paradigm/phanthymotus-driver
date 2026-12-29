@@ -8,6 +8,7 @@ mgiteach-prepall:
     - /opt/phanthy-motus/data/prepall-history:/var/lib/prepall
     - /opt/phanthy-motus/data/prepall-scripts:/work/uploads
     - ${PREPALL_CA_DIR:-/opt/phanthy-motus/data/certs}/cert.pem:/opt/phanthy-motus/data/certs/cert.pem:ro
+    # Required by check_service_yml.py. This HTTP driver does not use DDS.
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   environment:
     - ROS_DOMAIN_ID=42

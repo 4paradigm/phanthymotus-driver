@@ -193,6 +193,7 @@ class ISWDevice:
     ):
         self.client = client
         self.readonly = readonly
+        self.live_allowed = not readonly
         self.mode = "live_readonly" if readonly else "live"
         self._timeout_s = client.timeout if client is not None else float(timeout_s)
         self._control_timeout_s = client.control_timeout if client is not None else float(control_timeout_s)
@@ -206,7 +207,7 @@ class ISWDevice:
         with self._cfg_lock:
             return self.client is not None
 
-    def _snapshot_client(self) -> ISWClient:
+    def snapshot_client(self) -> ISWClient:
         with self._cfg_lock:
             client = self.client
             mode = self.mode
@@ -224,9 +225,11 @@ class ISWDevice:
             new_mode = None
         if new_mode is not None and new_mode not in ("live_readonly", "live"):
             raise ValueError("mode 必须为 live_readonly 或 live")
+        if new_mode == "live" and not self.live_allowed:
+            raise ValueError("只读部署不允许通过配置切换到 live")
         new_client = ISWClient(new_url, self._timeout_s, control_timeout=self._control_timeout_s) if new_url else None
         acquired_write_lock = False
-        if new_client is not None:
+        if new_url is not None:
             # Acquire self.lock non-blockingly before _cfg_lock (same lock order as _start_async_control)
             # so an in-flight write can never race with swapping the target ISW endpoint.
             acquired_write_lock = self.lock.acquire(blocking=False)
@@ -234,7 +237,7 @@ class ISWDevice:
                 raise ValueError("设备动作正在执行，无法切换 ISW 地址")
         try:
             with self._cfg_lock:
-                if new_client is not None:
+                if new_url is not None:
                     self.client = new_client
                 if new_mode is not None:
                     self.readonly = new_mode == "live_readonly"
@@ -307,7 +310,7 @@ class ISWDevice:
     # ── Sensor / read-only endpoints (never acquire self.lock) ───────────────
 
     def _dispatch_sensor(self, action: str, args: dict, *, client: ISWClient | None = None) -> dict:
-        active_client = client if client is not None else self._snapshot_client()
+        active_client = client if client is not None else self.snapshot_client()
         if action == "device_status":
             return active_client.request("LhsInstrument/GetInstrumentDeviceStatus", Instrumentname="")
         if action == "initialization_status":
@@ -702,7 +705,7 @@ class ISWDevice:
     def _sync_control_no_lock(self, endpoint: str, *, method: str = "GET", body: dict | None = None, **params) -> dict:
         # Stop / dialog-unblock endpoints use a short timeout and skip follow-up device_status
         # readback on timeout/error so an e-stop never stalls on a second blocking endpoint.
-        client = self._snapshot_client()
+        client = self.snapshot_client()
         return self._execute_control(
             endpoint,
             timeout=client.stop_timeout,
@@ -730,7 +733,7 @@ class ISWDevice:
         try:
             # Capture the target client while holding self.lock so reconfigure() cannot swap
             # self.client underneath an in-flight write or its follow-up readback.
-            client = self._snapshot_client()
+            client = self.snapshot_client()
             if prepare_params is not None:
                 params = prepare_params()
         except Exception:
@@ -792,7 +795,7 @@ class ISWDevice:
     ) -> dict:
         # State-changing ISW requests must NEVER be retried automatically on timeout
         # or post-send transport failures; fall through to status readback instead.
-        active_client = client if client is not None else self._snapshot_client()
+        active_client = client if client is not None else self.snapshot_client()
         transport_issue = None
         reply = None
         try:
@@ -882,7 +885,7 @@ class ISWDevice:
 class PrepALLCard:
     PREFIX = ""
 
-    def __init__(self, name: str, spec: dict, backend, mode: str, *, acp_timeout: int = 180):
+    def __init__(self, name: str, spec: dict, backend, *, acp_timeout: int = 180):
         self.PREFIX = name
         self.name = name
         self.kind = spec["kind"]
@@ -893,13 +896,12 @@ class PrepALLCard:
         self.async_actions = list(spec.get("async_actions", []))
         self.hooks = spec.get("hooks")
         self.backend = backend
-        self._initial_mode = mode
         self.acp_timeout = acp_timeout
         self._stopped = False
 
     @property
     def mode(self) -> str:
-        return getattr(self.backend, "mode", self._initial_mode)
+        return self.backend.mode
 
     def start(self) -> None:
         self._stopped = False
@@ -937,7 +939,7 @@ class PrepALLCard:
         mode_label = {"live_readonly": "ISW read-only", "live": "ISW live"}[self.mode]
         definition = tool(self.name, self.kind, f"PrepALL {self.label} ({mode_label})", schema)
         if self.name == "device":
-            definition["configSchema"] = build_shared_config_schema()
+            definition["configSchema"] = build_shared_config_schema(live_allowed=self.backend.live_allowed)
         if self.kind == "sensor":
             definition["annotations"] = {"readOnlyHint": True}
         return definition
@@ -1026,7 +1028,7 @@ def build_plugins(config: dict) -> list[PrepALLCard]:
         client = None
         level = "WARNING" if mode == "live" else "INFO"
         print(
-            f"[prepall] {level} mode={mode} started unconfigured (all calls refused): "
+            f"[prepall] {level} mode={mode} started unconfigured (instrument calls refused): "
             "set PREPALL_ISW_URL or config isw_url",
             file=sys.stderr,
             flush=True,
@@ -1038,4 +1040,4 @@ def build_plugins(config: dict) -> list[PrepALLCard]:
         control_timeout_s=control_timeout_s,
     )
     acp_timeout = int(control_timeout_s) + int(timeout_s) + 30
-    return [PrepALLCard(name, spec, backend, mode, acp_timeout=acp_timeout) for name, spec in CARD_SPECS.items()] + [HistoryCard(backend), ScriptCard(backend, acp_timeout)]
+    return [PrepALLCard(name, spec, backend, acp_timeout=acp_timeout) for name, spec in CARD_SPECS.items()] + [HistoryCard(backend), ScriptCard(backend, acp_timeout)]

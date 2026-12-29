@@ -545,6 +545,7 @@ _STACK_TYPE_OPTIONS: list[str | tuple[str, str]] = [
 _TEMP_MODULE_OPTIONS = ["TempControl1", "TempControl2", "TempControl3", "TempControl4"]
 _SHAKER_MODULE_OPTIONS = ["HeatShaker1", "HeatShaker2"]
 _DIALOG_SELECTION_OPTIONS: list[str | tuple[str, str]] = [
+    ("", "Choose a response"),
     ("5", "5 - Ok (confirm)"),
     ("1", "1 - Ignore"),
     ("2", "2 - Retry"),
@@ -578,8 +579,11 @@ _SYSTEM_LIFECYCLE_ACTIONS: dict[str, tuple[list[str], list[str], str]] = {
 }
 
 
-def build_shared_config_schema() -> dict:
-    """Shared connection and mode configSchema exposed exclusively on the device card for all device cards and history sync."""
+def build_shared_config_schema(*, live_allowed=False) -> dict:
+    """The dashboard cannot grant write privileges beyond the deployment setting."""
+    modes = [("live_readonly", "Read-only (live_readonly)")]
+    if live_allowed:
+        modes.append(("live", "Live write control (live)"))
     return {
         "type": "object",
         "properties": {
@@ -589,21 +593,18 @@ def build_shared_config_schema() -> dict:
                 "scope": "shared",
                 "description": (
                     "PrepALL P8 IController ISW HTTP address (e.g. http://192.168.1.10:10090). "
-                    "Shared across all PrepALL device cards and history sync; leave empty if injected via PREPALL_ISW_URL."
+                    "Shared across all PrepALL device cards and history sync; omit to keep the current URL, clear to disconnect."
                 ),
             },
             "mode": {
                 "type": "string",
                 "title": "Operating Mode",
                 "scope": "shared",
-                "enum": ["live_readonly", "live"],
-                "oneOf": [
-                    {"const": "live_readonly", "title": "Read-only (live_readonly)"},
-                    {"const": "live", "title": "Live write control (live)"},
-                ],
+                "enum": [value for value, _ in modes],
+                "oneOf": [{"const": value, "title": title} for value, title in modes],
                 "default": "live_readonly",
                 "description": (
-                    "Default live_readonly blocks all writes. Switch to live only after P8 on-site verification; "
+                    "Read-only deployments cannot switch to live. On-site verification is required; "
                     "leave unset to keep PREPALL_MODE."
                 ),
             },
@@ -680,7 +681,7 @@ CARD_SPECS: dict[str, dict] = {
         },
         "properties": {
             "dialog_id": {"type": "string", "description": "Blocking dialog ID; leave empty to match all pending commands"},
-            "user_selection": _str_select(_DIALOG_SELECTION_OPTIONS, "Dialog response action (defaults to 5 - Ok; selecting 3 - Stop aborts the active protocol)", default="5"),
+            "user_selection": _str_select(_DIALOG_SELECTION_OPTIONS, "Explicit response required. Selecting 3 - Stop aborts the active protocol"),
             "user_content": {"type": "string", "description": "Optional callback payload text"},
         },
         "async_actions": ["initialize", "home_all", "move_robot_to_safe", "move_claw_to_safe", "initialize_data"],

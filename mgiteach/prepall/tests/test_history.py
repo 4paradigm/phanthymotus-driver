@@ -17,7 +17,7 @@ class HistoryTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.backend = Mock()
-        self.backend._snapshot_client.side_effect = ValueError('未配置 ISW')
+        self.backend.snapshot_client.side_effect = ValueError('未配置 ISW')
         self.card = HistoryCard(self.backend, Path(tmp.name)/'data'/'test.db')
         self.bundle = DriverBundle([self.card])
 
@@ -29,7 +29,9 @@ class HistoryTests(unittest.TestCase):
         self.assertNotIn('x-workbench', schema)
         actions = schema['properties']['action']['enum']
         self.assertEqual(actions, ['list','delete','reproduce'])
-        self.assertFalse({'q','page','cursor','new_name','started','ended','result','note'} & set(schema['properties']))
+        self.assertFalse({'q','page','new_name','started','ended','result','note'} & set(schema['properties']))
+        self.assertIn('cursor', schema['properties'])
+        self.assertIn('cursor', schema['x-action-params']['list']['params'])
         self.assertIn('search', schema['x-action-params']['list']['params'])
         for key in actions:
             meta = schema['x-action-params'][key]
@@ -94,14 +96,14 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(len(second['rows']), 2)
         self.assertFalse(second['next_cursor'])
         self.assertEqual(len({r['name'] for r in first['rows'] + second['rows']}), 12)
-        self.assertEqual(self.backend._snapshot_client.call_count, 1)
+        self.assertEqual(self.backend.snapshot_client.call_count, 1)
         self.assertIn('仅显示本地', first['warning'])
         self.assertEqual(self.call('list',search='test 1',result='fail')['total'],3)
         self.assertEqual(self.call('list',search='none')['total'],0)
 
     def test_sync_keeps_source_immutable_and_preserves_notes(self):
-        self.backend._snapshot_client.side_effect = None
-        c = self.backend._snapshot_client.return_value
+        self.backend.snapshot_client.side_effect = None
+        c = self.backend.snapshot_client.return_value
         c.base_url, c.timeout = 'http://example.invalid', 4
         raw = {'ExperimentMainList':[{'id':'abc','ExperimentName':'record','RunResult':False,
                'ScriptPath':'omitted','Errorinfo':'omitted','StartTime':'2026-10-01 09:10:00 '},{}]}
@@ -130,11 +132,12 @@ class HistoryTests(unittest.TestCase):
         self.call('start')
         with self.assertRaises(ValueError):
             self.call('list',**{'from':'2026-12-31','to':'2026-01-01'})
-        self.assertFalse(self.backend.mock_calls)
+        self.backend.snapshot_client.assert_not_called()
+        self.assertEqual(self.backend.is_configured.call_count, 2)
 
     def test_cross_year_and_offline(self):
-        self.backend._snapshot_client.side_effect = None
-        client = self.backend._snapshot_client.return_value
+        self.backend.snapshot_client.side_effect = None
+        client = self.backend.snapshot_client.return_value
         client.base_url = 'http://example.invalid'
         client.opener.open.side_effect = [
             io.BytesIO(b'{"ExperimentMainList":[]}'), io.BytesIO(b'{"ExperimentMainList":[]}'),
@@ -156,8 +159,8 @@ class HistoryTests(unittest.TestCase):
         for action in ('check','sync'):
             with self.assertRaises(ValueError):
                 self.call(action)
-        self.backend._snapshot_client.side_effect = None
-        client = self.backend._snapshot_client.return_value
+        self.backend.snapshot_client.side_effect = None
+        client = self.backend.snapshot_client.return_value
         client.base_url = 'http://example.invalid'
         client.opener.open.side_effect = lambda *a, **kw: io.BytesIO(b'{"ExperimentMainList":[]}')
         data = self.call('list')

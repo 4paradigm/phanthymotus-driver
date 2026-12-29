@@ -34,7 +34,7 @@ Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/ser
 
 提交后通过 ACP 异步返回结果。`confirmed` 仅表示 ISW 确认请求成功，实验进度和最终结果请在 ISW 核实。超时或结果不明确时不会自动重试，请先核对仪器状态，避免重复运行。
 
-将一个非空脚本拖到卡片，或点击“选择文件”，立即通过 Agent Core 上传至驱动。单文件上限 64 MiB，不限制扩展名。按存储文件名跨日期查重，不区分大小写。同名时拒绝覆盖，可改名另存或取消。点击“检查上传”（check_upload）仅检查已上传文件，返回文件名、大小和驱动内路径，不解析、运行或下发脚本。需配套支持 x-drop-file 的画布。
+将一个非空脚本拖到卡片，或点击“选择文件”，立即通过 Agent Core 上传至驱动。单文件上限 2 KiB（本地保守估算，URL 编码可能扩大至原字节数的三倍，非 ISW 实测值）。已有超限文件仍可列出、改名和删除，不能提交。上传，不限制扩展名。按存储文件名跨日期查重，不区分大小写。同名时拒绝覆盖，可改名另存或取消。点击“检查上传”（check_upload）仅检查已上传文件，返回文件名、大小和驱动内路径，不解析、运行或下发脚本。需配套支持 x-drop-file 的画布。
 
 按 `deploy/service.yml` 部署时，开发板目录 `/opt/phanthy-motus/data/prepall-scripts` 挂载到容器的 `/work/uploads`。脚本按日期分组，不自动清理。保留该目录并在同一开发板上重新挂载后，重建容器仍能读取原文件，重名检查继续生效。请留意磁盘空间。
 
@@ -52,7 +52,7 @@ Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/ser
 
 不填日期时按驱动本地日期同步最近 7 天，查询全部本地记录。只填 to 时同步截至该日的 7 天，只填 from 时从该日同步到今天。日期筛选按开始日期，跨相邻年份拆分查询。超过两个自然年或仪器不可用时提示仅查询本地。总数为本地匹配数，含不同来源的缓存，来源短码对应 ISW 地址。仅保存异常分类，不导入异常原文与路径。
 
-自动滚动和逐条按钮依赖配套 Agent Core 画布更新。每次加载最多 10 条，后续 list 携带上次返回的 next_cursor 作为 cursor，不重复同步。旧画布可通过 ACTION 选择一键复现。
+每页最多 10 条。首次查询将 `cursor` 留空。翻页时保持筛选条件不变，将上次结果中的 `next_cursor` 复制到 `cursor` 后再次执行 `list`，不会重复同步。返回空值表示已到末页。改变筛选条件时清空 `cursor`。
 
 不支持手动新增、修改或另存记录。升级旧库和同步仪器时，重名记录自动追加 (2)、(3) 等后缀，空名称使用“未命名”。同一设备地址和记录 ID 重复同步保留本地名称，删除本地副本后再次同步会重新导入。同步接口尚待真机确认。
 
@@ -76,7 +76,7 @@ Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/ser
 
 | 卡片名 | 职责 | 包含动作 |
 |---|---|---|
-| `device` | 整机控制 | `initialize`、`home_all`、`move_robot_to_safe`、`move_claw_to_safe`、`initialize_data`（全 ACP 异步）；`stop_all_device`（急停，通过 `on_interrupt_motion` 免 ACP 屏障直达且不触发对话打断）、`resolve_dialog`（解除状态 700 阻塞对话框，默认 `5 - Ok`，驱动侧免锁短超时直达） |
+| `device` | 整机控制 | `initialize`、`home_all`、`move_robot_to_safe`、`move_claw_to_safe`、`initialize_data`（全 ACP 异步）；`stop_all_device`（急停，通过 `on_interrupt_motion` 免 ACP 屏障直达且不触发对话打断）、`resolve_dialog`（解除状态 700 阻塞对话框，必须显式选择，未选择时拒绝请求，驱动侧免锁短超时直达） |
 | `worktable` | 工作台与台面 | `compatible_locations`（只读查询）；`switch_workstation`（默认 `sync_calibrator=false`）、`load_deck`（`POST /v1/DeckApi/LoadDeck`）、`load_deck_by_path`、`reset_deck`（全 ACP 异步） |
 | `pipette` | 8 通道移液 | `tip_status`、`channel_temp`（只读查询）；无状态单步移液（全 ACP 异步）：`load_tip`、`unload_tip`、`aspirate`、`dispense`、`mix`、`goto` |
 | `labware` | 夹爪耗材搬运 | 单步搬运（全 ACP 异步）：`transfer`、`pickup`、`putdown` |
@@ -86,8 +86,10 @@ Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/ser
 
 镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 120`）。支持以下两种方式配置 ISW 地址与运行模式（供 10 张设备卡、脚本执行和历史同步共用）：
 
-1. **Web 控制台共享配置（推荐，免重启）**：在 Agent Core 侧边栏点击 `device` 卡片的设置图标，直接填写 **ISW Server URL**（`isw_url`，如 `http://<ISW_IP>:10090`）并选择 **Operating Mode**（`live_readonly` 或 `live`），保存后通过 `action="config"` 热生效于设备卡、脚本执行和历史同步。
-2. **宿主机环境变量兜底**：也可在宿主机 `/opt/phanthy-motus/.env`（或 Agent Core compose 环境）中配置 `PREPALL_ISW_URL=http://<ISW_IP>:10090` 与 `PREPALL_MODE=live_readonly` / `live`（协议默认端口为 `10090`）。
+只读启动的进程无法通过网页或配置接口升级为可写模式。未传 `isw_url` 保持当前地址，显式提交空字符串断开连接，动作执行期间禁止变更或清空地址。未配置时各卡片的启动和状态查询均提示错误，历史和脚本的本地管理仍可用。
+
+1. **Web 控制台共享配置（推荐，免重启）**：在 Agent Core 侧边栏点击 `device` 卡片的设置图标，直接填写 **ISW Server URL**（`isw_url`，如 `http://<ISW_IP>:10090`）并选择部署允许的 **Operating Mode**，保存后通过 `action="config"` 热生效于设备卡、脚本执行和历史同步。
+2. **宿主机环境变量**：也可在宿主机 `/opt/phanthy-motus/.env`（或 Agent Core compose 环境）中配置 `PREPALL_ISW_URL=http://<ISW_IP>:10090` 与 `PREPALL_MODE=live_readonly` / `live`（协议默认端口为 `10090`）。
 
 - `live_readonly` 模式下，全部 12 张卡均按 `driver.yaml` 注册（保持画布布局与资源中心清单一致）：5 张 `sensor` 卡的聚合快照均直连 ISW 生效；此外，挂在 `worktable` / `pipette` / `modules` 执行卡上且在 `x-action-params` 中标记 `readOnly: true` 的 8 项带参数定向查询（`compatible_locations`、`tip_status`、`channel_temp`、`temp_query`、`heater_shaker_query`、`heater_shaker_running`、`pcr_methods`、`pcr_status`）同样在 `live_readonly` 模式下开放且不加写锁；所有写控制动作均 fail-closed 拒绝并返回当前模式提示，需显式切换到 `live` 后启用。
 
@@ -99,6 +101,16 @@ Agent Core 默认注册地址为 `https://phanthy-motus:15678`（在 `deploy/ser
 PREPALL_MODE=live
 PREPALL_ISW_URL=http://<ISW_IP>:10090
 ```
+
+### 离线验证边界
+
+| 参数 | 估算值 | P8 实测值 |
+| --- | --- | --- |
+| `timeout_s` | 5 s | 未测 |
+| `control_timeout_s` | 120 s | 未测 |
+| `stop_timeout` | min(timeout_s, 5 s) | 未测 |
+
+本驱动沿用仓库的 ros-base 和内置 PyYAML，不增加运行时依赖。DDS 配置用于通过部署清单检查，驱动本身只使用 HTTP。共享上传入口保留统一鉴权、大小检查和解析，仅注入文件存储策略与保留期，以便跨日期检查重名并保留历史上传。其他驱动保持原有默认值。
 
 安全与异步机制：
 
