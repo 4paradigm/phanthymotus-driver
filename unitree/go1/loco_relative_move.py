@@ -328,6 +328,7 @@ class LocoRelativeMovePlugin:
         self.handoff_lock = threading.RLock()
         self._epoch_lock = threading.Lock()
         self._stop_epoch = 0
+        self._last_emergency_epoch = 0
         self._arbitrator = BasePeerArbitrator(self.handoff_lock, self.command_lock)
         self._completion_gate = CompletionGate()
         self.active: dict | None = None
@@ -335,9 +336,11 @@ class LocoRelativeMovePlugin:
         self.closed = False
         self.last_result: dict | None = None
 
-    def _bump_stop_epoch(self) -> int:
+    def _bump_stop_epoch(self, *, emergency: bool = False) -> int:
         with self._epoch_lock:
             self._stop_epoch += 1
+            if emergency:
+                self._last_emergency_epoch = self._stop_epoch
             return self._stop_epoch
 
     def _current_stop_epoch(self) -> int:
@@ -775,7 +778,9 @@ class LocoRelativeMovePlugin:
             return {"ok": False, "code": "BASE_BUSY", "error": msg, "message": msg}
 
         if stopping:
-            self._bump_stop_epoch()
+            # An idle card skips the cancellation callback, but a stop may
+            # still be awaiting feedback while the emergency posture is sent.
+            self._bump_stop_epoch(emergency=emergency_immediate)
 
         return self._arbitrator.guard(
             tool_name,
@@ -800,7 +805,7 @@ class LocoRelativeMovePlugin:
         `preempted_by_emergency` and `cancel` ensure the worker skips trailing
         velocity/stop commands and latches `faulted=True`.
         """
-        self._bump_stop_epoch()
+        self._bump_stop_epoch(emergency=True)
         active_job = self.active
         if active_job is not None:
             active_job["preempted_by_emergency"].set()
@@ -925,8 +930,13 @@ class LocoRelativeMovePlugin:
                 stopped = result["ret"] == 0 and self._confirm_stop(
                     acknowledged_at=acknowledged_at,
                 )
-                preempted = self._current_stop_epoch() != stop_epoch
-                self.faulted = (not stopped) or preempted
+                # Ordinary overlapping stops invalidate move admission only. A newer
+                # emergency invalidates this confirmation and owns the fault latch.
+                with self._epoch_lock:
+                    if self._last_emergency_epoch > stop_epoch:
+                        stopped = False
+                        result["error"] = "Stop confirmation superseded by emergency posture"
+                    self.faulted = not stopped
                 result.update(
                     ok=stopped,
                     card=self.PREFIX,

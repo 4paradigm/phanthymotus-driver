@@ -402,7 +402,9 @@ class LocoPlugin:
             applied = {"vx": vx, "vy": vy, "vyaw_deg": vyaw_deg,
                        "gait": reply.get("gait", _TROT)}
             if duration > 0:
-                self._start_timed(vx, vy, vyaw, duration)
+                if not self._start_timed(vx, vy, vyaw, duration):
+                    return {"ok": False, "card": CARD_LOCO, "action": action,
+                            "code": "BASE_BUSY", "error": "Timed motion worker has not exited"}
                 applied["duration"] = duration
             return ok(applied)
         mode = {

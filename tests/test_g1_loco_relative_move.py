@@ -517,6 +517,15 @@ class TestClosedLoopCard(unittest.TestCase):
                   if call.args[0].startswith('[RelativeMotionData]')]
         self.assertEqual(json.loads(''.join(chunks))['result'], original)
 
+    def test_large_diagnostics_disk_failure_logs_only_summary_by_default(self):
+        card, _, _, _ = self.card()
+        with patch.dict('os.environ', RELATIVE_MOTION_LOG_DIAGNOSTICS_FALLBACK=''), \
+                patch.object(Path, 'mkdir', side_effect=OSError('disk full')), \
+                patch('builtins.print') as output:
+            card._save_diagnostics('g1_large', 'error', {'data': 'x' * 16384})
+        output.assert_called_once()
+        self.assertIn('diagnostics_write_failed', output.call_args.args[0])
+
     def test_rotation_completes_with_only_odometry_samples(self):
         # Exercise actual cache + safety + controller + stop without an IMU callback.
         feedback = PoseFeedback()

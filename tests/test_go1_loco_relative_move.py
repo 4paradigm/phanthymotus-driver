@@ -1618,6 +1618,27 @@ class TestBasePeerArbitration(unittest.TestCase):
         self.assertEqual(stand_result[0]["code"], "BASE_BUSY")
         self.assertEqual(client.mode, 7)
 
+    def test_ordinary_peer_stop_during_confirmation_does_not_latch_fault(self):
+        card = lrm.LocoRelativeMovePlugin({}, "unitree5990", None, SimulatedGo1Client())
+        card.faulted = True
+
+        def confirm(**kwargs):
+            # A peer announces its stop before waiting for the handoff lock.
+            card._bump_stop_epoch()
+            return True
+
+        with patch.object(card, "_confirm_stop", side_effect=confirm):
+            result = card.dispatch("stop_move", {})
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(card.faulted)
+
+    def test_timed_worker_refusal_is_reported(self):
+        loco = controllers.make_loco({}, "unitree5990", None, SimulatedGo1Client())
+        with patch.object(loco, "_start_timed", return_value=False):
+            result = loco.dispatch("move", {"vx": 0.1, "duration": 1.0})
+        self.assertEqual(result.get("code"), "BASE_BUSY", result)
+        self.assertTrue(loco.is_busy())
+
     def test_tilt_fault_latch_clears_on_standstill_and_emergency_damp_bypasses_stop_move_handoff_lock(self):
         # 1. A tilted/fallen robot at standstill must be able to clear the fault latch via
         #    stop_move so loco.recovery_stand / loco.stand_up is reachable, while
@@ -1683,6 +1704,9 @@ class TestBasePeerArbitration(unittest.TestCase):
         release_confirm.set()
         t_stop.join(timeout=2.0)
         self.assertFalse(t_stop.is_alive())
+        self.assertFalse(stop_out[0]["ok"])
+        self.assertEqual(stop_out[0]["state"], "stop_failed")
+        self.assertFalse(stop_out[0]["stop_confirmed_by_feedback"])
         self.assertEqual(client.mode, 7)
         self.assertTrue(card.faulted)
 
