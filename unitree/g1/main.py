@@ -86,6 +86,9 @@ class G1DeviceBundle:
                  network_iface: str = "eth0"):
         self._plugins: list = []
         self._smart_motion = smart_motion
+        self._isolated_spatial = None
+        from threading import Lock
+        self._navigation_handoff = Lock()
         plugins_cfg = cfg.get("plugins", {})
         self._waist = None
         load_waist = plugins_cfg.get("waist", {}).get("enabled", False)
@@ -343,7 +346,9 @@ class G1DeviceBundle:
             controlled_cfg["network_iface"] = network_iface
             if controlled_cfg.get("isolated_process", False):
                 from controlled_spatial import ControlledSpatialIsolatedProxy
-                self._plugins.append(ControlledSpatialIsolatedProxy(controlled_cfg, namespace, executor, slam_client, smart_motion=smart_motion))
+                self._isolated_spatial = ControlledSpatialIsolatedProxy(
+                    controlled_cfg, namespace, executor, slam_client, smart_motion=smart_motion)
+                self._plugins.append(self._isolated_spatial)
                 print("[bundle] ControlledSpatialPlugin loaded (isolated process)")
             else:
                 from controlled_spatial import ControlledSpatialPlugin
@@ -445,6 +450,17 @@ class G1DeviceBundle:
                         resource = tool_def.get("inputSchema", {}).get("x-resource")
                         is_base = (resource == "base" or isinstance(resource, list) and "base" in resource
                                    or tool_name in ("loco", "switch_mode", "switch_mode_expert", "spatial"))
+                    isolated = getattr(self, "_isolated_spatial", None)
+                    # A velocity subscription bypasses dispatch once running.
+                    # Serialize its start/resume with the pause and navigation RPC,
+                    # even on deployments without a relative-move card.
+                    base_request = is_base or tool_name in ("waist", "controlled_spatial")
+                    safe = (action in ("stop", "stop_move", "pause", "emergency_stop", "stop_nav",
+                                       "interrupt_motion", "info", "status", "list_tags", "list_maps",
+                                       "get_fsm_id", "get_fsm_mode", "get_balance_mode", "get_phase",
+                                       "get_swing_height", "get_stand_height", "get_current_mode")
+                            or (action == "switch_mode" and args.get("mode") == "emergency_stop"))
+                    handoff = getattr(self, "_navigation_handoff", None) if base_request and not safe else None
                     interrupts_motion = tool_name == "smart_motion" and action == "interrupt_motion"
                     waist_card = getattr(self, "_waist", None)
                     if waist_card and (interrupts_motion or
@@ -455,12 +471,30 @@ class G1DeviceBundle:
                         error = waist_card.enter_peer(tool_name)
                         if error:
                             return {"error": error}
+                    acquired = False
                     try:
+                        if handoff is not None:
+                            acquired = handoff.acquire(blocking=False)
+                            if not acquired:
+                                return {"error": "底盘正在交接，请先核对当前请求的结果"}
+                        if (base_request and not safe and isolated is not None
+                                and isolated.navigation_blocked is True):
+                            return {"status": "nav_unconfirmed", "base_available": False,
+                                    "error": "导航未确认，请先用 controlled_spatial.stop_nav 确认停止"}
+                        if (tool_name in ("controlled_spatial", "spatial")
+                                and action in ("navigate_to_tag", "navigate_to_pose", "resume_nav")
+                                and getattr(self, "_loco_servo_plugin", None) is not None):
+                            from loco_servo import pause_loco_servo
+                            error = pause_loco_servo(self._loco_servo_plugin)
+                            if error:
+                                return error
                         if point and tool_name != "loco_relative_move" and (is_base or interrupts_motion) and tool_def["type"] == "actuator":
                             result = point.dispatch_base(p, action, args)
                         else:
                             result = p.dispatch(action, args)
                     finally:
+                        if acquired:
+                            handoff.release()
                         if guarded:
                             waist_card.leave_peer(tool_name)
                     # A plugin that only knows its own verbs declines these

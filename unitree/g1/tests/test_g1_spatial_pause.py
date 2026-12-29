@@ -26,6 +26,10 @@ def test_only_integer_zero_confirms_nav_control(spatial, action, rpc, expected, 
     plugin = spatial.ControlledSpatialPlugin.__new__(spatial.ControlledSpatialPlugin)
     plugin._smart_motion = None
     plugin._client = Mock()
+    plugin._nav_submit_lock = threading.Lock()
+    plugin._lock = threading.Lock()
+    plugin._nav_arrived = threading.Event()
+    plugin._nav_action_id = None
     getattr(plugin._client, rpc).return_value = (code, "reply")
     result = plugin.dispatch(action, {})
     if type(code) is int and code == 0:
@@ -155,6 +159,105 @@ def test_rejection_retains_prior_target_and_completion(spatial, active_nav, smar
     assert plugin._nav_arrived.is_set() and plugin._nav_error == "prior"
     spatial._acp_notify.assert_not_called()
     spatial.threading.Thread.assert_not_called()
+
+
+@pytest.mark.parametrize("reply", [(3104, None), (False, None), None, TimeoutError("lost")])
+@pytest.mark.parametrize("has_previous", [True, False])
+def test_isolated_dispatch_latches_until_a_fresh_confirmed_stop(spatial, active_nav, reply, has_previous):
+    plugin = active_nav
+    plugin._smart_motion = None
+    if not has_previous:
+        plugin._nav_action_id = plugin._nav_watch = plugin._nav_target_pose = None
+    watch = plugin._nav_watch
+    client = plugin._client
+    client.NavigateTo.side_effect = [reply, (0, "C")]
+    client.PauseNav.side_effect = [(False, ""), TimeoutError("lost"), (0, "fresh")]
+    plugin._get_pose = Mock(return_value=None)
+    result = plugin.dispatch("navigate_to_pose", {"x": 5})
+    assert result["status"] == "nav_unconfirmed" and result["base_available"] is False
+    assert "stop_nav" in result["error"]
+    for action in ("pause_nav", "resume_nav", "navigate_to_pose", "navigate_to_tag", "wait_navigation_done"):
+        denied = plugin.dispatch(action, {"tag_name": "desk"})
+        assert denied["status"] == "nav_unconfirmed" and denied["terminal"] is False
+    for _ in range(2):
+        assert "PauseNav" in plugin.dispatch("stop_nav", {})["error"]
+        if has_previous:
+            plugin._acp_wait_nav("active", "A", 5., watch=watch)
+        assert plugin._nav_watch is watch
+        assert plugin.dispatch("resume_nav", {})["status"] == "nav_unconfirmed"
+    client.NavigateTo.assert_called_once()
+    client.ResumeNav.assert_not_called()
+    spatial._acp_notify.assert_not_called()
+    spatial.threading.Thread.assert_not_called()
+    assert plugin.dispatch("stop_nav", {}) == {"status": "stopped"}
+    assert client.PauseNav.call_count == 3
+    assert plugin._nav_watch is None and plugin._nav_action_id is None
+    assert plugin.dispatch("navigate_to_pose", {"x": 6})["status"] == "navigating"
+    spatial.threading.Thread.assert_called_once()
+    if has_previous:
+        plugin._acp_wait_nav("active", "A", 5., watch=watch)
+        spatial._acp_notify.assert_called_once()
+        assert spatial._acp_notify.call_args.args[:2] == ("active", "cancelled")
+    else:
+        spatial._acp_notify.assert_not_called()
+
+
+def test_isolated_late_arrival_during_rpc_keeps_old_watch(spatial, active_nav):
+    plugin = active_nav
+    plugin._smart_motion = None
+    plugin._get_pose = Mock(return_value=None)
+    watch = plugin._nav_watch
+
+    observed = []
+
+    def dispatch_lost(*args, **kwargs):
+        observed.append(plugin._lock.locked())
+        plugin._acp_wait_nav("active", "A", 5., watch=watch)
+        return 3104, None
+
+    plugin._client.NavigateTo.side_effect = dispatch_lost
+    assert "error" in plugin.dispatch("navigate_to_pose", {"x": 5})
+    assert observed == [False] and plugin._nav_watch is watch
+    spatial._acp_notify.assert_not_called()
+
+
+def test_isolated_stop_retires_accepted_watch_even_if_caller_lost_ack(spatial, active_nav):
+    plugin = active_nav
+    plugin._smart_motion = None
+    watch = plugin._nav_watch
+    plugin._client.PauseNav.side_effect = [(3104, None), (0, ""), (0, "")]
+    assert "error" in plugin.dispatch("stop_nav", {})
+    assert plugin._nav_watch is watch
+    spatial._acp_notify.assert_not_called()
+    for _ in range(2):
+        assert plugin.dispatch("stop_nav", {}) == {"status": "stopped"}
+    plugin._acp_wait_nav("active", "A", 5., watch=watch)
+    spatial._acp_notify.assert_called_once()
+    assert spatial._acp_notify.call_args.args[:2] == ("active", "cancelled")
+
+
+def test_uncertain_handoff_retains_previous_watch_until_confirmed_stop(spatial, active_nav):
+    plugin = active_nav
+    watch = plugin._nav_watch
+    smart = plugin._smart_motion
+    uncertain = {"status": "nav_unconfirmed", "terminal": False, "error": "Confirm stop_nav"}
+    smart.navigate_to.return_value = uncertain
+    smart.wait_nav_done.side_effect = [uncertain, {"status": "paused"}]
+    smart.stop_nav.side_effect = [{"error": "PauseNav failed"}, {"status": "stopped"}, {"status": "stopped"}]
+    assert plugin.dispatch("navigate_to_pose", {"x": 5}) == uncertain
+    plugin._acp_wait_nav("active", "A", 5., watch=watch)
+    assert "error" in plugin.dispatch("stop_nav", {})
+    plugin._acp_wait_nav("active", "A", 5., watch=watch)
+    assert plugin._nav_watch is watch and plugin._nav_action_id == "active"
+    spatial._acp_notify.assert_not_called()
+    spatial.threading.Thread.assert_not_called()
+    assert plugin.dispatch("stop_nav", {})["status"] == "stopped"
+    plugin._acp_wait_nav("active", "A", 5., watch=watch)
+    assert plugin.dispatch("stop_nav", {})["status"] == "stopped"
+    assert plugin._nav_watch is None and plugin._nav_action_id is None
+    spatial._acp_notify.assert_called_once()
+    assert spatial._acp_notify.call_args.args[:2] == ("active", "cancelled")
+    smart.resume_nav.assert_not_called()
 
 
 @pytest.mark.parametrize("action", ["stop_nav", "resume_nav"])

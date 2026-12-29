@@ -592,6 +592,8 @@ class G1LocoServoPlugin:
                 apply=self._apply_checked,
                 on_watchdog=self._on_watchdog,
                 on_abort=self._on_abort,
+                # Preserve fractional milliseconds when sizing SDK duration.
+                wall_clock=lambda: time.time() * 1000,
                 hold_on_command_expiry=True, require_observation=True,
                 require_live_lease=True, future_tolerance_ms=0, max_ttl_ms=WATCHDOG_MS,
                 reject_raw_bounds=True,
@@ -911,13 +913,10 @@ class G1LocoServoPlugin:
             return f"读取 FSM 状态失败：{exc}"
 
     def _remaining_ms(self, command):
-        """Use unrounded wall time at the SDK boundary. Never extend a lease."""
-        now = time.time() * 1000
-        max_age = self._descriptor.max_obs_age_ms
-        if max_age is None or now < max(command["stamp_ms"], command["obs_stamp_ms"]):
+        sink = self._sink
+        if sink is None or sink.descriptor.max_obs_age_ms is None:
             return 0.
-        return min(command["ttl_ms"] - (now - command["stamp_ms"]),
-                   max_age - (now - command["obs_stamp_ms"]))
+        return sink.remaining_ms(command)
 
     def _lease_duration(self, cap_s):
         left_ms = self._remaining_ms(self._command) if self._command is not None else 0.

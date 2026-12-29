@@ -159,6 +159,177 @@ def test_worker_stop_keeps_navigation_paused_until_explicit_resume(monkeypatch, 
     slam.ResumeNav.assert_called_once()  # explicit resume
 
 
+@pytest.mark.parametrize("reply", [(3104, None), (False, ""), (0., ""), None,
+                                   TimeoutError("timeout"), RuntimeError("lost reply")])
+def test_first_uncertain_dispatch_requires_fresh_stop_before_motion(monkeypatch, reply):
+    replies, slam, loco = run_commands(monkeypatch, [
+        {"method": "navigate_to", "action_id": "B"}, "get_state", "pause_nav", "resume_nav",
+        "move", "navigate_to", "wait_nav_done", "stop_nav", "get_state",
+        {"method": "navigate_to", "action_id": "C"}, "get_state",
+    ], navigate=[reply, (0, "")])
+    assert replies[1]["state"] == "nav_unconfirmed" and not replies[1]["base_available"]
+    target = replies[1]["navigation"]
+    assert target["dispatch_unconfirmed"] and "action_id" not in target
+    assert target["attempted_target"]["action_id"] == "B"
+    for index in (0, 2, 3, 4, 5, 6):
+        assert replies[index]["status"] == "nav_unconfirmed"
+        assert replies[index]["terminal"] is False and "stop_nav" in replies[index]["error"]
+    assert replies[7]["status"] == "stopped" and replies[8]["base_available"]
+    assert replies[9]["status"] == "navigating" and replies[10]["navigation"]["action_id"] == "C"
+    assert slam.NavigateTo.call_count == 2 and slam.PauseNav.call_count == 2  # Stop, shutdown.
+    assert [event["type"] for event in loco.events].count("nav_start") == 1
+    slam.ResumeNav.assert_not_called()
+    loco.BeginMove.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_stop", [(3104, ""), (False, ""), (0., ""), None, TimeoutError("lost")])
+def test_unknown_replacement_cannot_reuse_a_pause_or_accept_late_arrival(monkeypatch, bad_stop):
+    def setup(index, callbacks, loco, slam):
+        if index == 0:
+            slam.PauseNav.side_effect = [(0, "A"), bad_stop, (0, "fresh"), (0, "shutdown")]
+        if index == 3:
+            callbacks["rt/slam_info"](SimpleNamespace(data=json.dumps(
+                {"type": "ctrl_info", "data": {"is_arrived": True}})))
+
+    replies, slam, loco = run_commands(monkeypatch, [
+        {"method": "navigate_to", "action_id": "A"}, "pause_nav",
+        {"method": "navigate_to", "action_id": "B"}, "get_state",
+        {"method": "wait_nav_done", "action_id": "A"}, "stop_nav", "get_state",
+        "resume_nav", "navigate_to", "move", "stop_nav", "get_state",
+        {"method": "navigate_to", "action_id": "C"}, "get_state",
+    ], navigate=[(0, ""), (3104, None), (0, "")], before_command=setup)
+    assert "3104" in replies[2]["error"] and "stop_nav" in replies[2]["error"]
+    for snapshot in (replies[3], replies[6]):
+        assert snapshot["state"] == "nav_unconfirmed" and not snapshot["base_available"]
+        assert snapshot["navigation"]["action_id"] == "A"
+        assert snapshot["navigation"]["attempted_target"]["action_id"] == "B"
+    assert replies[4]["status"] == "nav_unconfirmed" and replies[4]["terminal"] is False
+    assert "PauseNav" in replies[5]["error"]
+    for denied in replies[7:10]:
+        assert "stop_nav" in denied["error"]
+    assert replies[10]["status"] == "stopped" and replies[11]["base_available"]
+    assert replies[12]["status"] == "navigating" and replies[13]["navigation"]["action_id"] == "C"
+    assert [event["type"] for event in loco.events].count("nav_stopped") == 1
+    assert slam.PauseNav.call_count == 4 and slam.NavigateTo.call_count == 3
+    slam.ResumeNav.assert_not_called()
+    loco.BeginMove.assert_not_called()
+
+
+@pytest.mark.parametrize("interrupt", ["deadline", "tilt"])
+def test_late_success_cannot_clear_uncertain_dispatch(monkeypatch, interrupt):
+    def setup(index, callbacks, loco, slam):
+        if index:
+            return
+
+        def late_success(*args, **kwargs):
+            if interrupt == "deadline":
+                import safety_harness as safety
+                safety.time.monotonic = lambda: 1.51
+            else:
+                callbacks["rt/lowstate"](SimpleNamespace(
+                    imu_state=SimpleNamespace(rpy=[1.5, 0., 0.]), motor_state=[]))
+            return 0, "late"
+
+        slam.NavigateTo.side_effect = late_success
+
+    replies, slam, loco = run_commands(monkeypatch, [
+        {"method": "navigate_to", "_expires_at": 1.5}, "get_state", "stop_nav", "get_state",
+    ], before_command=setup)
+    assert replies[0]["status"] == "nav_unconfirmed" and not replies[1]["base_available"]
+    assert replies[2]["status"] == "stopped" and replies[3]["base_available"]
+    assert slam.PauseNav.call_count == (2 if interrupt == "tilt" else 1)
+    assert all(event["type"] != "nav_start" for event in loco.events)
+    slam.ResumeNav.assert_not_called()
+
+
+def test_lost_worker_reply_blocks_new_commands_until_matching_stop(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    import safety_harness as safety
+
+    proxy = safety.SmartMotionProxy.__new__(safety.SmartMotionProxy)
+    proxy._req_lock, proxy._dispatch_lock = threading.Lock(), threading.Lock()
+    proxy._req_counter, proxy._pending = 0, {}
+    sent = []
+    stops = iter([{"status": "unconfirmed", "error": "PauseNav failed"}, {"status": "stopped"}])
+
+    def send(cmd):
+        sent.append(cmd)
+        if cmd["method"] == "stop_nav":
+            result = next(stops)
+        elif cmd["method"] == "get_state":
+            result = {"state": "idle", "base_available": True}
+        elif len(sent) == 1:
+            return  # The worker's SDK reply never reached the parent.
+        else:
+            result = {"status": "navigating"}
+        proxy._pending[cmd["_req_id"]].put(result)
+
+    proxy._cmd_queue = SimpleNamespace(put=send)
+    lost = proxy._call("navigate_to", timeout=0., x=1., y=0., yaw=0.)
+    assert lost["status"] == "nav_unconfirmed" and "stop_nav" in lost["error"]
+    assert "error" in proxy.stop_nav()
+    state = proxy.get_state()
+    assert state["state"] == "nav_unconfirmed" and not state["base_available"]
+    assert state["navigation"]["dispatch_unconfirmed"]
+    for denied in (proxy.resume_nav(), proxy.move(.2, 0., 0.), proxy.navigate_to(2., 0., 0.),
+                   proxy.wait_nav_done(action_id="A")):
+        assert denied["status"] == "nav_unconfirmed" and denied["terminal"] is False
+    assert proxy.stop_nav()["status"] == "stopped"
+    assert all(cmd["_fresh_pause"] for cmd in sent if cmd["method"] == "stop_nav")
+    assert proxy.get_state()["base_available"]
+    assert proxy.navigate_to(3., 0., 0.)["status"] == "navigating"
+    assert [cmd["method"] for cmd in sent] == [
+        "navigate_to", "stop_nav", "get_state", "stop_nav", "get_state", "navigate_to"]
+    assert not proxy._pending
+
+
+def test_enqueue_failure_and_other_ipc_timeouts_do_not_latch_navigation(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    import safety_harness as safety
+
+    proxy = safety.SmartMotionProxy.__new__(safety.SmartMotionProxy)
+    proxy._req_lock, proxy._dispatch_lock = threading.Lock(), threading.Lock()
+    proxy._req_counter, proxy._pending = 0, {}
+    proxy._cmd_queue = Mock()
+    proxy._cmd_queue.put.side_effect = OSError("not sent")
+    assert proxy.navigate_to(1., 0., 0.)["queued"] is False
+    proxy._cmd_queue.put.side_effect = None
+    assert "timeout" in proxy._call("get_state", timeout=0.)["error"]
+
+    def send(cmd):
+        proxy._pending[cmd["_req_id"]].put({"status": "navigating"})
+
+    proxy._cmd_queue.put.side_effect = send
+    assert proxy.navigate_to(1., 0., 0.)["status"] == "navigating"
+    assert proxy._cmd_queue.put.call_count == 3 and not proxy._pending
+
+
+def test_recovery_after_ipc_loss_never_reuses_a_previous_pause(monkeypatch):
+    def setup(index, callbacks, loco, slam):
+        if index == 0:
+            slam.PauseNav.side_effect = [(0, "A"), (3104, ""), (0, "confirmed")]
+
+    stop = {"method": "stop_nav", "_fresh_pause": True}
+    replies, slam, _ = run_commands(monkeypatch, [
+        "navigate_to", "pause_nav", stop, "get_state", stop, "get_state",
+    ], before_command=setup)
+    assert "error" in replies[2] and not replies[3]["base_available"]
+    assert replies[4]["status"] == "stopped" and replies[5]["base_available"]
+    assert slam.PauseNav.call_count == 3
+    slam.ResumeNav.assert_not_called()
+
+
+def test_safety_pause_after_lost_dispatch_does_not_release_base(monkeypatch):
+    replies, slam, _ = run_commands(monkeypatch, [
+        "navigate_to", "get_state", "resume_nav", "stop_nav", "get_state",
+    ], navigate=[(3104, "")], emergency="tilt")
+    assert replies[1]["state"] == "nav_unconfirmed" and not replies[1]["base_available"]
+    assert "stop_nav" in replies[2]["error"]
+    assert replies[3]["status"] == "stopped" and replies[4]["base_available"]
+    assert slam.PauseNav.call_count == 2  # Tilt, explicit stop.
+    slam.ResumeNav.assert_not_called()
+
+
 @pytest.mark.parametrize("reply", [(0, ""), (3104, ""), (False, ""), TimeoutError("timeout")])
 def test_replacement_never_resumes_previous_target(monkeypatch, reply):
     replies, slam, _ = run_commands(

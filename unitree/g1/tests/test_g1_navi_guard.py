@@ -271,6 +271,81 @@ def test_wall_rollback_during_apply_cannot_refresh_last_valid_lease(wall, future
     assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
 
 
+@pytest.mark.parametrize("elapsed, wall_change, duration", [
+    (80, -10, None), (80, 80, None), (30, -10, .15), (30, 30, .15), (10, 31, None),
+])
+def test_sdk_wait_uses_shorter_of_sink_deadline_and_wall_age(wall, elapsed, wall_change, duration):
+    card, client = open_card()
+    mono = SimpleNamespace(ms=4000)
+    sink = card._sink
+    sink._clock = lambda: mono.ms
+    card._on_message(frame(1))
+    previous = sink._last_apply_ms, sink._command_expires_ms
+    wall.ms += 20
+    mono.ms += 20
+    old_lock = card._sdk_lock
+
+    class WaitingLock:
+        def __enter__(self):
+            mono.ms += elapsed
+            wall.ms += wall_change
+            card._sdk_lock = old_lock
+
+        def __exit__(self, *_):
+            pass
+
+    card._sdk_lock = WaitingLock()
+    card._on_message(frame(2, stamp_ms=wall.ms - 20, obs_stamp_ms=wall.ms - 20, ttl_ms=200))
+    if duration is None:
+        client.SetVelocity.assert_called_once()
+        client.StopMove.assert_called_once()
+        assert card._info()["last"]["verdict"] == "REFUSED"
+        assert "150 ms" in card._info()["last"]["reason"]
+        assert (sink._last_apply_ms, sink._command_expires_ms) == previous
+        # Rejection after arbitration still consumes seq, but never renews the lease.
+        card._on_message(frame(2))
+        assert card._info()["last"]["verdict"] == "DROPPED"
+        client.SetVelocity.assert_called_once()
+    else:
+        assert client.SetVelocity.call_count == 2
+        assert client.SetVelocity.call_args.args[3] == duration
+        assert sink._command_expires_ms - mono.ms == duration * 1000
+        client.StopMove.assert_not_called()
+
+
+@pytest.mark.parametrize("cap, accepted", [(120, False), (170, True)])
+@pytest.mark.parametrize("dry", [False, True])
+def test_descriptor_ttl_limits_admission_before_sequence_and_output(wall, monkeypatch, cap, accepted, dry):
+    build = servo.build_descriptor
+
+    def capped_descriptor(*args, **kwargs):
+        descriptor = build(*args, **kwargs)
+        descriptor["rate"]["max_command_ttl_ms"] = cap
+        return descriptor
+
+    monkeypatch.setattr(servo, "build_descriptor", capped_descriptor)
+    card, client = open_card(dry)
+    sink = card._sink
+    sink._clock = lambda: 4000
+    wall.ms += 20
+    card._on_message(frame(1, stamp_ms=wall.ms - 20, obs_stamp_ms=wall.ms - 20, ttl_ms=200))
+    if not accepted:
+        client.SetVelocity.assert_not_called()
+        assert card._info()["last"]["verdict"] == "REFUSED"
+        assert sink.stats()["holder"] is None and not sink.stats()["active"]
+        assert not card._info()["source"]
+        # A short nonzero frame cannot consume seq or prevent a brake.
+        card._on_message(frame(1, vx=0., ttl_ms=5))
+        assert card._info()["last"]["seq"] == 1
+        assert client.StopMove.call_count == int(not dry)
+    else:
+        assert card._info()["last"]["seq"] == 1
+        assert sink._command_expires_ms == 4150
+        assert client.SetVelocity.call_count == int(not dry)
+        if not dry:
+            assert client.SetVelocity.call_args.args[3] == .15
+
+
 def test_live_dry_handoff_brakes_and_discards_pre_resume_frames(wall):
     card, client = open_card()
     card._on_message(frame())
@@ -355,7 +430,7 @@ def test_bundle_registration_and_dispatch(monkeypatch, capsys):
         plugins = {"loco": actual["loco"], "smart_motion": {"enabled": False}, "loco_servo": invalid}
         driver = bundle({"plugins": plugins}, "test", Mock(), Mock(), Mock(), Mock(), Mock())
         assert all(t["name"] != "loco_servo" for t in driver.get_all_tools())
-    for invalid in ("false", 1):
+    for invalid in ("false", "true", 1):
         plugins = {"loco": {"enabled": invalid}, "loco_servo": {"enabled": True}}
         with pytest.raises(ValueError, match="loco.enabled"):
             bundle({"plugins": plugins}, "test", Mock(), Mock(), Mock(), Mock(), Mock())
@@ -763,6 +838,7 @@ def test_direct_stop_requires_integer_zero_after_confirmed_pause(monkeypatch, re
 def test_short_lease_refuses_without_claiming_seq_or_extending_motion(monkeypatch, dry, fields):
     _mock_wall(monkeypatch, lambda: 1000.)
     card, client = open_card(dry)
+    card._sink._clock = lambda: 4000  # No SDK wait in this exact 150 ms boundary check.
     card._on_message(frame())
     card._on_message(frame(999, **fields))
     assert card._info()["last"]["verdict"] == "REFUSED"
@@ -776,6 +852,18 @@ def test_short_lease_refuses_without_claiming_seq_or_extending_motion(monkeypatc
     card._on_message(frame(3, vx=0., ttl_ms=5))
     assert card._info()["last"]["seq"] == 3
     assert client.StopMove.call_count == (0 if dry else 2)
+
+
+def test_fractional_wall_age_cannot_round_up_to_sdk_minimum(wall):
+    card, client = open_card()
+    card._sink._clock = lambda: 4000
+    wall.ms += .25
+    card._on_message(frame(1, ttl_ms=150))
+    assert card._info()["last"]["verdict"] == "REFUSED"
+    client.SetVelocity.assert_not_called()
+    card._on_message(frame(1, ttl_ms=150.25))
+    client.SetVelocity.assert_called_once()
+    assert client.SetVelocity.call_args.args[3] == .15
 
 
 def test_lease_rechecked_after_sdk_lock_and_brake_failure_latches(monkeypatch):
@@ -1152,6 +1240,7 @@ def test_observation_budget_matches_the_parsed_descriptor(wall, monkeypatch):
 
     monkeypatch.setattr(servo, "build_descriptor", stricter_descriptor)
     card, client = open_card()
+    card._sink._clock = lambda: 4000
     card._on_message(frame(1, obs_stamp_ms=wall.ms - 251))
     client.SetVelocity.assert_not_called()
     assert card.dispatch("info", {})["last"]["verdict"] == "REFUSED"
@@ -1162,6 +1251,7 @@ def test_observation_budget_matches_the_parsed_descriptor(wall, monkeypatch):
 
 def test_observation_reserves_minimum_duration_and_stale_feedback_brakes(wall):
     card, client = open_card()
+    card._sink._clock = lambda: 4000
     card._on_message(frame(1, obs_stamp_ms=wall.ms - 350))
     assert client.SetVelocity.call_args.args[3] == .15
     card._on_message(frame(2, obs_stamp_ms=wall.ms - 351))
@@ -1245,6 +1335,7 @@ def test_duration_default_matches_the_watchdog(wall, shipped):
     card = servo.G1LocoServoPlugin(config, "g1", Mock(), client, lambda: {"ts": time.time(), "fsm_id": 500})
     card._open = Mock()
     start = card.dispatch("start", {"input_topic": TOPIC})
+    card._sink._clock = lambda: 4000
     for reply in (start, card.dispatch("info", {})):
         assert reply["dry_run"] is True
         assert reply["cmd_duration_s"] == reply["cmd_duration_cap_s"] == .3
@@ -1299,6 +1390,7 @@ def test_legacy_duration_stays_visible_alongside_the_actual_cap(wall, configured
                                   "g1", Mock(), client, lambda: {"ts": time.time(), "fsm_id": 500})
     card._open = Mock()
     start = card.dispatch("start", {"input_topic": TOPIC})
+    card._sink._clock = lambda: 4000
     for reply in (start, card.dispatch("info", {})):
         assert reply["cmd_duration_s"] == configured
         assert reply["cmd_duration_cap_s"] == min(configured, .3)
@@ -1351,3 +1443,140 @@ def test_legacy_duration_warning_does_not_change_effective_lease(requested, capp
         else:
             assert not warning
     client.SetVelocity.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [
+    "nav_unconfirmed", "timeout", "broken_queue", "no_result", "mixed_reply", "resume_timeout",
+])
+def test_isolated_navigation_blocks_other_base_tools_until_correlated_stop(monkeypatch, failure):
+    import queue
+    monkeypatch.syspath_prepend(str(BASE))
+    from controlled_spatial import ControlledSpatialIsolatedProxy as Proxy
+
+    bundle, proxy, peer = _isolated_bundle(Proxy)
+    proxy._result_queue.get.side_effect = [
+        {"id": 1, "result": {"error": "unknown tag"}},
+        {"id": 2, "result": {"status": "navigating", "action_id": "A"}},
+        {"nav_unconfirmed": {"id": 3, "result": {"status": "nav_unconfirmed", "error": "3104"}},
+         "timeout": queue.Empty(), "broken_queue": EOFError(),
+         "mixed_reply": {"id": 3, "result": {"status": "navigating", "error": "timeout"}},
+         "resume_timeout": {"id": 3, "result": {"error": "ResumeNav failed"}},
+         "no_result": {"id": 3, "result": None}}[failure],
+        {"id": 3, "result": {"status": "stopped"}},
+        {"id": 4, "result": {"status": "stopped", "error": "not confirmed"}},
+        {"id": 5, "result": {"status": "stopped"}},
+    ]
+
+    def run(name, action):
+        return bundle.dispatch(name, {"action": action})
+
+    assert "error" in run("controlled_spatial", "navigate_to_tag")
+    assert not proxy._nav_blocked.is_set()
+    assert run("controlled_spatial", "navigate_to_pose")["action_id"] == "A"
+    assert not proxy._nav_blocked.is_set()
+    result = run("controlled_spatial", "resume_nav" if failure == "resume_timeout" else "navigate_to_pose")
+    assert result["status"] == "nav_unconfirmed" and result["base_available"] is False
+    assert proxy._nav_blocked.is_set()
+    for name, action in (("loco", "move"), ("loco_relative_move", "move"),
+                         ("loco_servo", "start"), ("loco_servo", "resume"),
+                         ("waist", "rotate"), ("spatial", "navigate_to_pose"),
+                         ("controlled_spatial", "resume_nav")):
+        assert "stop_nav" in run(name, action)["error"]
+    peer.dispatch.assert_not_called()
+    assert proxy._command_queue.put.call_count == 3
+    for name, action in (("loco", "stop_move"), ("smart_motion", "interrupt_motion"),
+                         ("loco_servo", "pause"), ("loco_servo", "info")):
+        assert run(name, action)["state"] == "ok"
+    assert "error" in run("controlled_spatial", "stop_nav")
+    assert "error" in run("loco", "move")
+    assert run("controlled_spatial", "stop_nav")["status"] == "stopped"
+    assert not proxy._nav_blocked.is_set()
+    assert run("loco", "move")["state"] == "ok"
+
+
+def _isolated_bundle(Proxy):
+    tree = ast.parse((BASE / "main.py").read_text(encoding="utf-8"))
+    tree.body = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "G1DeviceBundle"]
+    env = {"_lifecycle": lifecycle}
+    exec(compile(tree, "main.py", "exec"), env)
+    bundle = env["G1DeviceBundle"].__new__(env["G1DeviceBundle"])
+    proxy = Proxy.__new__(Proxy)
+    proxy._proc, proxy._command_queue, proxy._result_queue = Mock(), Mock(), Mock()
+    proxy._proc.is_alive.return_value = True
+    proxy._ipc_lock, proxy._request_id = threading.Lock(), 0
+    proxy._nav_blocked = threading.Event()
+
+    def tool(name):
+        return {"type": "actuator", "name": name, "inputSchema": {"x-resource": "base"}}
+
+    proxy._tools = [tool("controlled_spatial")]
+    peer = SimpleNamespace(get_tools=lambda: [tool(n) for n in (
+        "loco", "loco_relative_move", "loco_servo", "waist", "spatial", "smart_motion")],
+        dispatch=Mock(return_value={"state": "ok"}))
+    bundle._plugins = [proxy, peer]
+    bundle._isolated_spatial = proxy
+    bundle._navigation_handoff = threading.Lock()
+    return bundle, proxy, peer
+
+
+@pytest.mark.parametrize("with_point", [True, False])
+@pytest.mark.parametrize("action", ["navigate_to_pose", "navigate_to_tag", "resume_nav"])
+def test_navigation_handoff_quiesces_running_stream_before_ipc(monkeypatch, action, with_point):
+    monkeypatch.syspath_prepend(str(BASE))
+    from controlled_spatial import ControlledSpatialIsolatedProxy
+    bundle, proxy, _ = _isolated_bundle(ControlledSpatialIsolatedProxy)
+    card, sdk = open_card()
+    bundle._plugins = [proxy, card]
+    bundle._loco_servo_plugin = card
+    card._on_message(frame())
+    sdk.SetVelocity.assert_called_once()
+    sent, finish = threading.Event(), threading.Event()
+
+    def wait_for_reply(timeout):
+        sent.set()
+        assert finish.wait(3)
+        return {"id": 1, "result": {"status": "nav_unconfirmed", "error": "3104"}}
+
+    if with_point:
+        def enter_point(plugin, verb, args):
+            if plugin is proxy:
+                # Navigation already paused the stream, but the IPC request
+                # has not yet been enqueued. Re-enter before the proxy flag.
+                assert not proxy.navigation_blocked
+                assert "error" in bundle.dispatch("loco_servo", {"action": "resume"})
+            return plugin.dispatch(verb, args)
+        bundle._point_card = SimpleNamespace(dispatch_base=enter_point)
+    proxy._result_queue.get.side_effect = wait_for_reply
+    results = []
+    runner = threading.Thread(target=lambda: results.append(
+        bundle.dispatch("controlled_spatial", {"action": action})))
+    runner.start()
+    try:
+        assert sent.wait(3)
+        sdk.StopMove.assert_called_once()
+        assert "error" in bundle.dispatch("loco_servo", {"action": "resume"})
+        card._on_message(frame(2))
+        sdk.SetVelocity.assert_called_once()
+    finally:
+        finish.set()
+        runner.join(3)
+    assert results[0]["status"] == "nav_unconfirmed"
+    card._on_message(frame(3))
+    sdk.SetVelocity.assert_called_once()
+    assert "error" in bundle.dispatch("loco_servo", {"action": "resume"})
+
+
+def test_navigation_handoff_refused_if_servo_stop_not_confirmed(monkeypatch):
+    monkeypatch.syspath_prepend(str(BASE))
+    from controlled_spatial import ControlledSpatialIsolatedProxy
+    bundle, proxy, _ = _isolated_bundle(ControlledSpatialIsolatedProxy)
+    card, sdk = open_card()
+    bundle._loco_servo_plugin = card
+    card._on_message(frame())
+    proxy._result_queue.get.side_effect = EOFError()
+    sdk.StopMove.return_value = 3104
+    for _ in range(2):
+        reply = bundle.dispatch("controlled_spatial", {"action": "navigate_to_pose"})
+        assert "error" in reply
+    proxy._command_queue.put.assert_not_called()
+    sdk.StopMove.assert_called_once()

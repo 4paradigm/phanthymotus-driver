@@ -47,6 +47,16 @@ class MotionState(enum.Enum):
     MOVING = "moving"
     NAVIGATING = "navigating"
     NAV_PAUSED = "nav_paused"
+    NAV_UNCONFIRMED = "nav_unconfirmed"
+
+
+_NAV_STATES = (MotionState.NAVIGATING, MotionState.NAV_PAUSED, MotionState.NAV_UNCONFIRMED)
+_ACTIVE_STATES = (MotionState.MOVING, *_NAV_STATES)
+
+
+def unconfirmed_navigation(error):
+    return {"status": MotionState.NAV_UNCONFIRMED.value, "terminal": False, "base_available": False,
+            "error": error + ". Confirm stop_nav before sending another command."}
 
 
 class StopReason(enum.Enum):
@@ -83,6 +93,8 @@ class SpeedLimits:
 
 class SmartMotionProxy:
     """Main-process proxy that communicates with the SmartMotion subprocess."""
+
+    _lost_nav_reply: Optional[str] = None  # Request ID, protected by _dispatch_lock.
 
     def __init__(self, namespace: str, config: dict, network_iface: str):
         ctx = mp.get_context("spawn")
@@ -131,6 +143,11 @@ class SmartMotionProxy:
         req_id = self._next_req_id()
         result_q = queue.Queue(maxsize=1)
         with self._dispatch_lock:
+            lost = self._lost_nav_reply
+            if lost and method in ("move", "navigate_to", "pause_nav", "resume_nav", "wait_nav_done"):
+                return unconfirmed_navigation(f"SmartMotion NavigateTo reply lost ({lost})")
+            if lost and method == "stop_nav":
+                kwargs["_fresh_pause"] = True
             self._pending[req_id] = result_q
         try:
             deadline = time.monotonic() + timeout
@@ -140,9 +157,28 @@ class SmartMotionProxy:
                 self._cmd_queue.put({"method": method, "_req_id": req_id, **kwargs})
             except Exception as exc:
                 return {"error": f"SmartMotion enqueue failed ({method}): {exc}", "queued": False}
-            return result_q.get(timeout=max(0., deadline - time.monotonic()))
+            result = result_q.get(timeout=max(0., deadline - time.monotonic()))
+            with self._dispatch_lock:
+                # A stop initiated before the lost reply cannot resolve it.
+                if (method == "stop_nav" and lost and self._lost_nav_reply == lost
+                        and result.get("status") == "stopped" and "error" not in result):
+                    self._lost_nav_reply = None
+                if self._lost_nav_reply and method in ("get_state", "wait_nav_done"):
+                    error = f"SmartMotion NavigateTo reply lost ({self._lost_nav_reply})"
+                    if method == "wait_nav_done":
+                        return unconfirmed_navigation(error)
+                    result.update(state=MotionState.NAV_UNCONFIRMED.value, base_available=False)
+                    result.setdefault("navigation", {}).update(dispatch_unconfirmed=True, dispatch_error=error)
+            return result
         except queue.Empty:
-            return {"error": f"SmartMotion subprocess timeout ({method})"}
+            error = f"SmartMotion subprocess timeout ({method})"
+            if method == "navigate_to":
+                # The worker may have received an SDK success but lost the
+                # IPC response. Do not rely on a cached pause in that case.
+                with self._dispatch_lock:
+                    self._lost_nav_reply = req_id
+                return unconfirmed_navigation(error)
+            return {"error": error}
         finally:
             with self._dispatch_lock:
                 self._pending.pop(req_id, None)
@@ -347,14 +383,15 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
         return motion.stop(reason_str)
 
     def nav_stop_unconfirmed(target):
-        return target and (target.get("safety_stop_pending") or target.get("safety_stop_failed"))
+        return target and (target.get("safety_stop_pending") or target.get("safety_stop_failed")
+                           or target.get("dispatch_unconfirmed"))
 
-    def request_nav_pause(*, force=False):
+    def request_nav_pause(*, force=False, fresh=False):
         with motion.lock:
             if not force and nav_cmd:
                 if nav_cmd.get("safety_stop_pending"):
                     return {"status": "unconfirmed", "error": "Navigation safety stop pending"}
-                if state == MotionState.NAV_PAUSED and not nav_cmd.get("safety_stop_failed"):
+                if not fresh and state == MotionState.NAV_PAUSED and not nav_cmd.get("safety_stop_failed"):
                     # Reuse the target state without claiming a fresh RPC.
                     return {"status": "paused", "ret": None, "already_paused": True,
                             **pause_progress(nav_cmd)}
@@ -367,14 +404,14 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
                     "error": f"PauseNav failed or unconfirmed, code={code}"}
         return {"status": "paused", "ret": code}
 
-    def do_stop_nav(*, explicit=False):
+    def do_stop_nav(*, explicit=False, fresh=False):
         nonlocal state, nav_cmd, speed_zone
         with motion.lock:
             target = nav_cmd
             if nav_stop_unconfirmed(target) and not explicit:
                 return {"error": "Navigation safety stop unconfirmed"}
             had_fault = target and target.get("safety_stop_failed")
-        result = request_nav_pause()
+        result = request_nav_pause(fresh=fresh)
         if "error" in result:
             return result
         with motion.lock:
@@ -383,7 +420,7 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
                 return {"error": "Navigation changed during PauseNav"}
             if target and target.get("chassis_stop_failed"):
                 return {"error": "Chassis safety stop unconfirmed. Confirm stop_move first."}
-            was_nav = state in (MotionState.NAVIGATING, MotionState.NAV_PAUSED)
+            was_nav = state in _NAV_STATES
             if was_nav:
                 state = MotionState.IDLE
                 nav_cmd = None
@@ -519,7 +556,7 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
         # DDS safety callbacks run concurrently with the command loop. Claim
         # this target before either RPC and never hold the lock while waiting.
         with motion.lock:
-            was_active = state in (MotionState.MOVING, MotionState.NAVIGATING, MotionState.NAV_PAUSED)
+            was_active = state in _ACTIVE_STATES
             target = nav_cmd
             if target:
                 if reason_str == "comm_timeout":
@@ -529,6 +566,9 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
                     if target.get("safety_stop_pending") or target.get("comm_timeout_stop_requested"):
                         return
                     target["comm_timeout_stop_requested"] = True
+                if target.get("dispatch_unconfirmed"):
+                    # A stop racing NavigateTo cannot establish which took effect last.
+                    target["dispatch_interrupted"] = True
                 target["safety_stop_pending"] = target.get("safety_stop_pending", 0) + 1
         stop_result = do_stop(reason_str)
         if reason_str == "tilt":
@@ -588,7 +628,7 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
         pitch = abs(float(imu.rpy[1]))
 
         if (roll > tilt_threshold or pitch > tilt_threshold):
-            if not tilt_triggered and state in (MotionState.MOVING, MotionState.NAVIGATING, MotionState.NAV_PAUSED):
+            if not tilt_triggered and state in _ACTIVE_STATES:
                 tilt_triggered = True
                 emergency_stop("tilt", {
                     "roll_deg": round(math.degrees(roll), 1),
@@ -719,7 +759,7 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
         from uuid import uuid4
         if not all(math.isfinite(v) for v in (vx, vy, vyaw, duration)):
             return {"error": "Motion parameters must be finite"}
-        if state in (MotionState.NAVIGATING, MotionState.NAV_PAUSED):
+        if state in _NAV_STATES:
             stopped = do_stop_nav()
             if "error" in stopped:
                 return stopped
@@ -759,10 +799,11 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
             stopped = do_stop("command")
             if "error" in stopped:
                 return stopped
-        elif state in (MotionState.NAVIGATING, MotionState.NAV_PAUSED):
-            stopped = do_stop_nav()
-            if "error" in stopped:
-                return stopped
+        elif state == MotionState.NAVIGATING:
+            # Keep the old completion owner until the handoff is confirmed.
+            paused = handle_pause_nav("replacement")
+            if "error" in paused:
+                return paused
 
         # Reset arrival state for this navigation session
         with slam_info_lock:
@@ -771,22 +812,42 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
 
         q_z = math.sin(yaw / 2)
         q_w = math.cos(yaw / 2)
-        # Only an explicit resume_nav may restart the previous target.
-        if expires_at is not None and time.monotonic() >= expires_at:
-            return {"error": "navigate_to expired before dispatch"}
+        label = target_name or f"({x:.1f}, {y:.1f})"
+        attempted = {"target_name": label, "target_pose": {"x": x, "y": y, "yaw": yaw}}
+        if action_id:
+            attempted["action_id"] = action_id
+        with motion.lock:
+            if nav_stop_unconfirmed(nav_cmd):
+                return {"error": "Navigation safety stop unconfirmed. Confirm stop_nav first."}
+            if expires_at is not None and time.monotonic() >= expires_at:
+                return {"error": "navigate_to expired before dispatch"}
+            # Reserve the base before the RPC. A lost reply (e.g. SDK 3104)
+            # does not prove the new target was never sent or executed.
+            if nav_cmd is None:
+                nav_cmd = {}
+            target = nav_cmd
+            target.update(dispatch_unconfirmed=True, attempted_target=attempted)
+            state = MotionState.NAV_UNCONFIRMED
+            speed_zone = SpeedZone.STOPPED
+
+        error = resp = None
         try:
             code, resp = slam_client.NavigateTo(x, y, 0, 0, 0, q_z, q_w,
                                                 speed=speed, mode=mode)
+            if type(code) is not int or code != 0:
+                error = f"NavigateTo failed, code={code}"
         except Exception as exc:
-            return {"error": f"NavigateTo failed: {exc}"}
-        if type(code) is not int or code != 0:
-            return {"error": f"NavigateTo failed, code={code}", "response": resp}
+            error = f"NavigateTo failed: {exc}"
 
-        label = target_name or f"({x:.1f}, {y:.1f})"
         with motion.lock:
-            nav_cmd = {"target_name": label, "target_pose": {"x": x, "y": y, "yaw": yaw}, "start_time": time.time()}
-            if action_id:
-                nav_cmd["action_id"] = action_id
+            if not error and target.get("dispatch_interrupted"):
+                error = "NavigateTo interrupted by a safety stop"
+            if not error and expires_at is not None and time.monotonic() >= expires_at:
+                error = "NavigateTo response expired"
+            if error:
+                target["dispatch_error"] = error
+                return {**unconfirmed_navigation(error), "response": resp}
+            nav_cmd = {**attempted, "start_time": time.time()}
             state = MotionState.NAVIGATING
             speed_zone = SpeedZone.NORMAL
 
@@ -959,7 +1020,7 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
                                         and stop_repeat_count == 0 and motion.is_idle()}
             if current_cmd and state == MotionState.MOVING:
                 result["motion"] = current_cmd.copy()
-            if nav_cmd and state in (MotionState.NAVIGATING, MotionState.NAV_PAUSED):
+            if nav_cmd and state in _NAV_STATES:
                 result["navigation"] = nav_cmd.copy()
         with obstacle_lock:
             result["obstacle_distance"] = round(obstacle_dist, 2) if obstacle_dist != float("inf") else None
@@ -981,7 +1042,7 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
             lowstate_age = time.monotonic() - last_lowstate_time
             temp = max_motor_temp
 
-        if lowstate_age > comm_timeout and state in (MotionState.MOVING, MotionState.NAVIGATING, MotionState.NAV_PAUSED):
+        if lowstate_age > comm_timeout and state in _ACTIVE_STATES:
             emergency_stop("comm_timeout", {"last_msg_age_ms": round(lowstate_age * 1000)})
             return
 
@@ -1061,6 +1122,9 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
                 result = {"error": f"Navigation wait busy: {method} rejected"}
             elif expires_at is not None and time.monotonic() >= expires_at:
                 result = {"error": f"{method} expired in queue"}
+            elif state == MotionState.NAV_UNCONFIRMED and method in (
+                    "move", "navigate_to", "resume_nav", "pause_nav", "wait_nav_done"):
+                result = unconfirmed_navigation(nav_cmd["dispatch_error"])
             elif method in ("move", "navigate_to", "resume_nav") and nav_stop_unconfirmed(nav_cmd):
                 result = {"error": "Navigation safety stop unconfirmed. Confirm stop_nav first."}
             elif method == "move":
@@ -1091,7 +1155,7 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
             elif method == "resume_nav":
                 result = handle_resume_nav()
             elif method == "stop_nav":
-                result = do_stop_nav(explicit=True)
+                result = do_stop_nav(explicit=True, fresh=cmd.get("_fresh_pause", False))
             elif method == "wait_nav_done":
                 # A delayed ACP waiter must not claim the next target, or
                 # the same target after it has been explicitly resumed.
@@ -1133,7 +1197,7 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
                 result = {"status": "shutdown"}
                 if state == MotionState.MOVING:
                     do_stop("shutdown")
-                elif state in (MotionState.NAVIGATING, MotionState.NAV_PAUSED):
+                elif state in _NAV_STATES:
                     result["nav_pause"] = request_nav_pause(force=True)
                 running = False
 

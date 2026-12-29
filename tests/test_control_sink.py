@@ -641,6 +641,61 @@ def test_active_expiry_uses_reported_lease_without_extending_future_stamps(obser
     assert sink.stats()["watchdog_strikes"] == 0
 
 
+@pytest.mark.parametrize("elapsed, wall_change, remaining", [
+    (80, -10, 20), (20, 50, 50), (100, -10, 0), (10, -21, 0),
+])
+def test_remaining_ms_uses_same_frame_deadline_and_current_freshness(elapsed, wall_change, remaining):
+    wall, mono = FakeClock(1000), FakeClock(4000)
+    raw = _twist_descriptor()
+    raw["rate"].update(max_command_ttl_ms=120, max_obs_age_ms=500)
+    msg = message(wall, [0.1, 0.1], mode="twist", stamp_ms=980, obs_stamp_ms=980, ttl_ms=200)
+
+    def apply(values, gripper):
+        assert sink.remaining_ms(msg) == 100
+        assert sink.remaining_ms(dict(msg)) == 0  # Same fields, different object.
+        assert sink.remaining_ms(dict(msg, seq=2)) == 0
+        mono.advance(elapsed)
+        wall.advance(wall_change)
+        assert sink.remaining_ms(msg) == remaining
+
+    sink = ControlSink(raw, apply, clock=mono, wall_clock=wall, hold_on_command_expiry=True,
+                       future_tolerance_ms=0, require_live_lease=True)
+    initial = sink.stats()
+    assert sink.remaining_ms(msg) == 100
+    assert sink.remaining_ms(dict(msg, obs_stamp_ms=530)) == 30
+    assert sink.remaining_ms(dict(msg, ttl_ms=-1)) == 0
+    assert sink.stats() == initial
+    result = sink.submit(msg)
+    assert result.applied and result.expires_at_ms == 4100
+    assert sink.remaining_ms(msg) == 0  # Outside apply, consumed seq is stale again.
+    assert sink.stats()["counters"] == {"applied": 1}
+
+
+def test_remaining_ms_restores_callback_context_on_nested_failure():
+    clock = FakeClock()
+    outer = message(clock, [0.1, 0.1], seq=1, ttl_ms=100)
+    inner = message(clock, [0.2, 0.2], seq=2, ttl_ms=50)
+
+    def apply(values, gripper):
+        if values[0] == 0.2:
+            assert sink.remaining_ms(outer) == 0
+            assert sink.remaining_ms(inner) == 50
+            clock.advance(10)
+            raise RuntimeError("inner refused")
+        with pytest.raises(RuntimeError, match="inner refused"):
+            sink.submit(inner)
+        assert sink.remaining_ms(outer) == 90
+        assert sink.remaining_ms(inner) == 0
+        raise RuntimeError("outer refused")
+
+    sink = make_sink(clock, apply)
+    with pytest.raises(RuntimeError, match="outer refused"):
+        sink.submit(outer)
+    assert not sink.stats()["active"] and not sink.stats()["counters"]
+    assert sink.remaining_ms(outer) == sink.remaining_ms(inner) == 0
+    assert sink.remaining_ms(dict(inner, seq=3)) == 40
+
+
 def test_command_expiry_at_watchdog_boundary_holds_without_watchdog_strike():
     wall, mono, apply = FakeClock(1000), FakeClock(4000), Recorder()
     raw = _twist_descriptor()

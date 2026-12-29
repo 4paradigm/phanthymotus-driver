@@ -245,6 +245,8 @@ class ControlSink:
         self._last_values: tuple[float, ...] | None = None
         self._last_apply_ms: int | None = None
         self._command_expires_ms: float | None = None
+        # The current callback's lease is provisional until apply returns.
+        self._applying: tuple[dict, float, bool] | None = None
         # Highest-priority source seen recently, and the last seq per source.
         self._holder: str | None = None
         self._holder_priority: int = 0
@@ -323,7 +325,12 @@ class ControlSink:
             return self._count(outcome)
 
         gripper = message.get("gripper")
-        self._apply(values, float(gripper) if gripper is not None else None)
+        previous = self._applying
+        self._applying = (message, expires_at_ms, hold_on_expiry)
+        try:
+            self._apply(values, float(gripper) if gripper is not None else None)
+        finally:
+            self._applying = previous
 
         self._last_values = values
         self._last_apply_ms = now
@@ -578,7 +585,30 @@ class ControlSink:
             return Outcome(Verdict.REJECTED, "source is required and must be a string")
         return None
 
-    def _check_freshness(self, message: dict, now: float, *, hold_on_expiry: bool) -> Outcome | float:
+    def remaining_ms(self, message: dict) -> float:
+        """Read the available command/observation budget without admitting a frame.
+
+        Before submit this is a preview, never authorization. During synchronous
+        apply only the exact submitted message can query its deadline. Recheck
+        wall freshness after blocking I/O without retrying the consumed seq.
+        Zero means invalid, mismatched or expired. Use validate/submit for reasons.
+        """
+        applying = self._applying
+        if applying is None:
+            result = self._validate_request(message)
+            return 0.0 if isinstance(result, Outcome) else result[0]
+
+        current, deadline, hold_on_expiry = applying
+        if current is not message or self._latched:
+            return 0.0
+        budget = self._check_freshness(message, self._wall_clock(),
+                                       hold_on_expiry=hold_on_expiry, check_sequence=False)
+        if isinstance(budget, Outcome):
+            return 0.0
+        return max(0.0, min(budget, deadline - self._clock()))
+
+    def _check_freshness(self, message: dict, now: float, *, hold_on_expiry: bool,
+                         check_sequence: bool = True) -> Outcome | float:
         """2. Age and ordering. Return the remaining output lease on success.
 
         A command can be freshly generated and still act on an 800 ms old
@@ -624,13 +654,14 @@ class ControlSink:
                                f"observation {obs_age} ms old, limit {max_obs_age} ms")
             remaining = min(remaining, obs_remaining)
 
-        seq = message.get("seq")
-        if not isinstance(seq, int) or isinstance(seq, bool):
-            return Outcome(Verdict.REJECTED, "seq is required and must be an integer")
-        source = message["source"]
-        last = self._seq_by_source.get(source)
-        if last is not None and seq <= last:
-            return Outcome(Verdict.DROPPED, f"seq {seq} not newer than {last}")
+        if check_sequence:
+            seq = message.get("seq")
+            if not isinstance(seq, int) or isinstance(seq, bool):
+                return Outcome(Verdict.REJECTED, "seq is required and must be an integer")
+            source = message["source"]
+            last = self._seq_by_source.get(source)
+            if last is not None and seq <= last:
+                return Outcome(Verdict.DROPPED, f"seq {seq} not newer than {last}")
         if hold_on_expiry:
             # Clock skew must not extend the lifetime of an applied command.
             remaining = min(remaining, ttl)
