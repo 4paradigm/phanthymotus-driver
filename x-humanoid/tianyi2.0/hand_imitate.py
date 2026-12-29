@@ -11,7 +11,13 @@ from dataclasses import dataclass, fields
 from uuid import uuid4
 
 from common.control import ControlSink
-from device import HAND_MAX_VELOCITY, HandPlugin, _inspire_hand_command, _RELIABLE_QOS
+from device import HandPlugin, _inspire_hand_command, _RELIABLE_QOS
+
+# Real-robot measurement on Tianyi 2.0 (192.168.11.9, release.261229.909ad3e):
+# 2.0 /s (0.12/step at 15 Hz) clamped 106/110 live commands and limited finger
+# travel to ~0.12-0.24 during normal flexing. 5.0 /s (~0.2 s full stroke,
+# matching Inspire hand speed) yields 0.30/step at 15 Hz with 10% margin.
+IMITATE_MAX_VELOCITY = 5.0
 
 POSE_INPUT_CONTRACT = {
     "id": "motus.pose2d.timestamped/1",
@@ -39,23 +45,24 @@ class Settings:
     max_hz: float = 15.0
     ema_alpha: float = 0.75
     deadband: float = 0.025
-    max_step: float = 0.12
+    max_step: float = 0.30
     open_ref: float = 0.12
     fist_ref: float = 0.65
     thumb_bend_max: float = 0.95
     thumb_rotation_max: float = 0.75
-    # Measured on Tianyi 2.0 (192.168.11.9, release.261229.e7970dc): image_stamp
-    # capture-to-driver age is ~158 ms median / ~263 ms p99 at ~13 Hz.
-    watchdog_ms: int = 300
+    # Measured on Tianyi 2.0 (192.168.11.9, release.261229.909ad3e):
+    # - obs_age_ms p99 = 214.5 ms / max = 269.3 ms, capture_to_command_ms p99 = 270.2 ms -> max_obs_age_ms = 350.
+    # - watchdog_ms = 300 tripped 40+ times during brief hand misses at ~13 Hz -> watchdog_ms = 600.
+    watchdog_ms: int = 600
     max_obs_age_ms: int = 350
     future_tolerance_ms: int = 50
     min_hand_visibility: float = 0.5
 
     @property
     def step_limit(self):
-        # Reserve 10% below HAND_MAX_VELOCITY so integer-ms dt truncation in
+        # Reserve 10% below IMITATE_MAX_VELOCITY so integer-ms dt truncation in
         # ControlSink never causes spurious velocity rejections at max_hz.
-        return min(self.max_step, round(VELOCITY_MARGIN * HAND_MAX_VELOCITY / self.max_hz, 6))
+        return min(self.max_step, round(VELOCITY_MARGIN * IMITATE_MAX_VELOCITY / self.max_hz, 6))
 
     def __post_init__(self):
         if not all(_finite(v) for v in vars(self).values()):
@@ -75,7 +82,7 @@ class Settings:
             "units": {"angle": "normalized"},
             "limits": {"lower": [0.0] * 6,
                        "upper": [1.0] * 4 + [self.thumb_bend_max, self.thumb_rotation_max],
-                       "max_velocity": [HAND_MAX_VELOCITY] * 6,
+                       "max_velocity": [IMITATE_MAX_VELOCITY] * 6,
                        "max_delta_per_step": [self.step_limit] * 6},
             "rate": {"max_hz": self.max_hz, "expected_hz": min(10, self.max_hz),
                      "watchdog_ms": self.watchdog_ms, "max_obs_age_ms": self.max_obs_age_ms},
