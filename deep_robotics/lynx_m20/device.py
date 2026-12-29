@@ -11,6 +11,7 @@ import struct
 import threading
 import time
 from array import array
+from contextlib import nullcontext
 
 from deep_robotics.lynx_m20.basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -506,18 +507,20 @@ class M20Nodes:
             "age_s": age_s,
         }
 
-    def send_charge(self, value, transport="native", *, before_send=None):
+    def send_charge(self, value, transport="native", *, before_send=None, write_lock=None):
         if transport == "native":
-            return self.native.request(2, 24, {"Charge": value}, before_send=before_send)
+            return self.native.request(2, 24, {"Charge": value}, before_send=before_send,
+                                       write_lock=write_lock)
         if transport != "ros2":
             raise ValueError(f"Unsupported charging transport: {transport}")
         from drdds.msg import StdMsgInt32
 
         msg = StdMsgInt32()
         msg.value = value
-        if before_send is not None:
-            before_send()
-        self.charge_pub.publish(msg)
+        with write_lock if write_lock is not None else nullcontext():
+            if before_send is not None:
+                before_send()
+            self.charge_pub.publish(msg)
         return {"state": "published", "topic": self.config["topics"]["charge"], "value": value}
 
     def motion_active(self):
@@ -820,6 +823,7 @@ class M20ChargePlugin:
         if action in ("start_charging", "reset") and controller is not None:
             command = "dock" if action == "start_charging" else "reset"
             return controller.legacy_command(command, transport, args)
+        # Only exit remains available without the Pro controller's guarded checks.
         if action == "stop_charging" and controller is not None and controller.enabled:
             return controller.cancel(transport)
         return self.nodes.run_motion(

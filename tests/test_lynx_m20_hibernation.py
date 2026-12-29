@@ -332,7 +332,7 @@ class HibernateCardTests(unittest.TestCase):
         ], self.native.request.call_args_list)
         self.native.request.reset_mock()
         charging.dispatch("reset", {})
-        self.native.request.assert_called_once_with(2, 24, {"Charge": 2}, before_send=None)
+        self.native.request.assert_called_once_with(2, 24, {"Charge": 2}, before_send=None, write_lock=None)
         self.assertTrue(self.nodes.sleep_interlock)
         with self.nodes.chassis_command_lock:
             self.assertEqual("chassis_busy", charging.dispatch("reset", {})["reason"])

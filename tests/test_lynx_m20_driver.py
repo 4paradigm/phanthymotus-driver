@@ -427,7 +427,7 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual({"start_charging", "stop_charging", "reset"}, set(actions))
         for action, value in (("start_charging", 1), ("stop_charging", 0), ("reset", 2)):
             plugin.dispatch(action, {"transport": "native"})
-            nodes.native.request.assert_called_with(2, 24, {"Charge": value}, before_send=None)
+            nodes.native.request.assert_called_with(2, 24, {"Charge": value}, before_send=None, write_lock=None)
         nodes.native.reset_mock()
         with self.assertRaises(ValueError):
             plugin.dispatch("unknown", {})

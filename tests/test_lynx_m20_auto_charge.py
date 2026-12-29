@@ -1,4 +1,5 @@
 """Exercise both charging cards through the SDK with a simulated robot."""
+import json
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -87,9 +88,12 @@ class TestDirectDock:
         self.update(2)
         self.nodes.config = {"topics": {"charge": "/CHARGE"}}
         self.nodes.charge_pub = Mock()
+        locked = []
+        self.nodes.charge_pub.publish.side_effect = lambda msg: locked.append(self.card._stop_lock.locked())
         with patch.dict("sys.modules", {"drdds.msg": SimpleNamespace(StdMsgInt32=SimpleNamespace)}):
             result = self.bundle.dispatch("charging", {"action": "stop_charging", "transport": "ros2"})
         assert result == {"state": "published", "topic": "/CHARGE", "value": 0}
+        assert locked == [True]
         assert self.nodes.charge_pub.publish.call_args.args[0].value == 0
         assert self.update(3)["busy"] and not self.update(0)["busy"]
         self.request.assert_not_called()
@@ -273,6 +277,71 @@ class TestDirectDock:
         with pytest.raises(RuntimeError):
             self.run("rearm", confirm=True, stand=True)
         self.request.assert_called_once()
+
+    @pytest.mark.parametrize("stand", [True, False])
+    def test_stop_lock_covers_native_write_but_not_ack(self, stand):
+        tcp = self.nodes.native._tcp
+        seen = []
+        original = tcp.recv.side_effect
+
+        def inspect_write(frame):
+            if decode_frame(frame)[1]["PatrolDevice"]["Type"] == 2:
+                seen.append(("send", self.card._stop_lock.locked()))
+
+        def inspect_recv(size):
+            if seen:
+                seen.append(("recv", self.card._stop_lock.locked()))
+            return original(size)
+
+        tcp.sendall.side_effect = inspect_write
+        tcp.recv.side_effect = inspect_recv
+        if stand:
+            self.basic["MotionState"] = 0
+            self.run("rearm", confirm=True, stand=True)
+        else:
+            self.run("dock")
+        assert seen == [("send", True), ("recv", False)]
+
+    @pytest.mark.parametrize("fail_send", [True, False])
+    def test_stand_write_failure_or_stop_during_ack_remains_locked(self, fail_send):
+        self.basic["MotionState"] = 0
+        tcp = self.nodes.native._tcp
+        frames = []
+
+        def write(frame):
+            if decode_frame(frame)[1]["PatrolDevice"]["Type"] == 2:
+                frames.append(frame)
+                if fail_send:
+                    raise OSError("write failed")
+
+        def reply(*args):
+            assert not self.card._stop_lock.locked()
+            self.card.latch_estop()
+            return {"ErrorCode": 0}
+
+        tcp.sendall.side_effect = write
+        self.request.side_effect = reply
+        with pytest.raises(RuntimeError, match="起立未确认"):
+            self.run("rearm", confirm=True, stand=True)
+        assert len(frames) == 1 and not self.card._stop_lock.locked()
+        assert self.card.estop.is_set() == (not fail_send)
+        assert self.card.phase == "unknown" and self.card.busy
+
+    def test_canvas_stop_warns_without_moving(self):
+        self.run("dock")
+        stop = self.run("stop")
+        assert stop["busy"] and stop["phase"] == "docking"
+        for text in (self.card.get_tool()["description"], stop["message"]):
+            assert "stop" in text and "cancel" in text and "不会停止" in text
+        assert self.request.call_args_list == [DOCK]
+
+    def test_only_status_includes_raw_reports(self):
+        self.run("dock")
+        self.card.publisher, self.card.message = Mock(), SimpleNamespace
+        self.card._publish()
+        topic = json.loads(self.card.publisher.publish.call_args.args[0].data)
+        assert "reports" not in topic and topic["phase"] == "docking"
+        assert self.run("status")["reports"]["1002/6"]["raw"]["Items"]["BasicStatus"]
 
     def test_estop_before_stand_write(self, monkeypatch):
         self.basic["MotionState"] = 0

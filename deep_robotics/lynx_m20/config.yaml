@@ -40,7 +40,9 @@ topics:
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
 
-# Pro only. Positive charging current on the tested M20 Pro. Override for reversed BMS polarity.
+# Pro only. Before deployment, verify the charging current polarity on EACH unit.
+# +1 was measured on one M20 Pro only. Use -1 for negative charging current.
+# Disable auto_charge unless supervised operation and exclusive control are available.
 auto_charge:
   enabled: true
   current_sign: 1  # +1 for positive charging current, -1 for negative

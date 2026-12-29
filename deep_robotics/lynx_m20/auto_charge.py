@@ -13,6 +13,7 @@ _CHARGING = ("charging", "evidence_lost")
 _IDLE = ("idle", "ended", "failed")
 _CONTROLLER_FRESH_S = 3
 _DOCK_START_TIMEOUT_S = 60
+_STOP_NOTICE = "画布 stop 不会停止底盘运动。需退桩时请先确认后方净空，再调用 cancel。"
 _NAV_INACTIVE = (0, 4)  # M20 NavStatus: idle or navigation completed.
 _ESTOP_ERROR = "stopped or E-stop active"
 
@@ -108,7 +109,7 @@ class AutoCharge:
         schema["x-action-params"]["rearm"]["params"].append("stand")
         schema["x-is-dangerous"] = True
         schema["x-resource"] = "base"
-        return tool("auto_charge", "actuator", "M20 Pro reflector-relative direct docking", schema,
+        return tool("auto_charge", "actuator", "M20 Pro 反光柱桩前直充。" + _STOP_NOTICE, schema,
                     topic_out=[{"topic": self.topic, "format": "data/json"}])
 
     def prepare_publisher(self):
@@ -215,14 +216,14 @@ class AutoCharge:
 
     def _request_stand(self, initial):
         def begin():
-            # Recheck after acquiring the TCP lock. Never clear a newer stop.
-            with self._stop_lock:
-                latched, basic = self._rearm_feedback()
-                if latched or self._stand_check(basic) != initial:
-                    raise RuntimeError("起立前状态已改变，未发送指令")
-                self.phase, self.submitted_at, self.error = "standing_up", self.clock(), None
+            # The transport holds both TCP and stop locks through sendall.
+            latched, basic = self._rearm_feedback()
+            if latched or self._stand_check(basic) != initial:
+                raise RuntimeError("起立前状态已改变，未发送指令")
+            self.phase, self.submitted_at, self.error = "standing_up", self.clock(), None
         try:
-            reply = self.native.request(2, 22, {"MotionParam": 1}, before_send=begin)
+            reply = self.native.request(2, 22, {"MotionParam": 1},
+                                        before_send=begin, write_lock=self._stop_lock)
             body = reply.get("PatrolDevice", {})
             codes = _ack_codes(body)
             if (body.get("Type"), body.get("Command")) != (2, 22) or not codes:
@@ -329,7 +330,8 @@ class AutoCharge:
             sent = True
 
         try:
-            reply = self.nodes.send_charge(value, transport, before_send=begin)
+            reply = self.nodes.send_charge(value, transport, before_send=begin,
+                                           write_lock=self._stop_lock)
             if not sent:
                 raise RuntimeError("basic_server disabled")
             if self.done.is_set() or self.estop.is_set():
@@ -520,6 +522,7 @@ class AutoCharge:
         try:
             state = self.tick()
             if state is not None and not self.done.is_set():
+                state.pop("reports", None)  # Raw controller frames are available via status.
                 self.publisher.publish(self.message(data=json.dumps(state)))
                 self._publish_error = None
         except Exception as exc:
@@ -535,7 +538,10 @@ class AutoCharge:
             state = "idle" if action == "stop" or self.done.is_set() else "ready"
             if state == "ready" and (self._start_error or not self.ready):
                 state = "error"
-            return {"state": state, **self.status(cached=True)}
+            result = {"state": state, **self.status(cached=True)}
+            if action == "stop":
+                result["message"] = _STOP_NOTICE + result.get("message", "")
+            return result
         if action == "status":
             return self.status()
         return self.nodes.run_motion(self._command, action, args, allow_while_charging=True,
