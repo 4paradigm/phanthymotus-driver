@@ -1,0 +1,158 @@
+# Teach card real-machine verification
+
+Test date: 2026-12-29  
+Robot: Cruzr Y1  
+Driver image: `release.261229.47697db` (teach default-off)  
+Runtime for these tests: teach explicitly re-enabled in `/work/config.yaml` and `/work/driver.yaml`  
+Motion path: board-side follow / playback / home (`/dev/shm/shm_buffer_mc_*_arm_joint_command`)
+
+This is a manual test log. It records what was run on the robot and the
+responses returned by the card and the robot services.
+
+## Summary
+
+Verified on the robot:
+
+- left-arm, right-arm and both-arm board-side follow recording
+- board-side playback at `1x`
+- stopping a recording and stopping playback mid-motion
+- board-side `home`, including `already_home` skipping
+- parked-chassis safety gate
+- power-off self-check while the teach card is enabled
+
+Not verified:
+
+- physical e-stop while an arm is moving
+- fault injection on the arm, board or chassis
+- a formal deploy-approval record or video
+- factory-planner state handoff after direct command-buffer writes
+
+## Recorded trajectories
+
+All records below are saved on the robot and are in `recorded` state unless
+noted.
+
+| Trajectory | Arms | Points | Duration | Rate | End reason |
+|---|---:|---:|---:|---:|---|
+| `card-left-homefix-3` | left | 2646 | 132.254 s | 20 Hz | `stopped_by_user` |
+| `card-left-fullrange-1` | left | 4339 | 216.904 s | 20 Hz | `stopped_by_user` |
+| `card-right-follow-1` | right | 1385 | 69.204 s | 20 Hz | `stopped_by_user` |
+| `card-both-follow-1` | both | 1257 | 62.803 s | 20 Hz | `stopped_by_user` |
+| `card-left-homefix-2` | left | 46 | 2.252 s | 19.98 Hz | incomplete: `torque_prediction_stale` |
+| `1` | left | 2028 | 101.352 s | 20 Hz | incomplete: `card_stopped` |
+
+The two incomplete records are retained as negative evidence; they were not
+used for playback.
+
+## Follow and home
+
+### Left arm
+
+- `card-left-homefix-3` recorded 2646 points over 132.254 s at 20 Hz.
+- Playback at `1x`: `played`, backend `board`, 2646 points, 152.748 s.
+- Card `home` after playback: completed; left arm returned home.
+
+### Right arm
+
+- `card-right-follow-1` recorded 1385 points over 69.204 s at 20 Hz.
+- Card `home`: right arm moved home; left arm skipped as `already_home`;
+  final deviations left `0.0°`, right `0.0°`.
+
+### Both arms
+
+- `card-both-follow-1` recorded 1257 points over 62.803 s at 20 Hz.
+- Card `home`: both arms moved; final deviations left `0.0°`, right `0.001°`.
+- Playback at `1x`: `completed`, result `played`, backend `board`, 1257
+  points; observed total times included 73.659 s, 73.266 s and 73.358 s
+  (the board session adds startup time to the 62.803 s recording).
+- Playback to the end of the record was performed without following it with
+  `home`; both arms were left at the recorded end pose for the shutdown
+  self-check below. Afterwards `home` returned both arms to home with final
+  deviations left `0.0°`, right `0.001°`.
+
+## Playback cancellation
+
+- A first cancellation at about 10 s hit the board session before the
+  recorded motion began; the play action returned
+  `error: playback_cancelled`, but both arms were still home. This was not
+  accepted as a mid-motion test.
+- A second run stopped after about 45 s, while the recording was moving:
+  - play action ended with `status=error`, `result={"error":"playback_cancelled"}`
+  - the following card `home` reported both arms as `arms: ["left","right"]`
+    and `skipped: {}`, i.e. both arms had actually moved from home
+  - final deviations left `0.0°`, right `0.001°`
+
+## Chassis mode
+
+- The chassis was switched with the factory `rosa.hardware.grpc.Chassis`
+  service: `Park` changed it to `CHASSIS_MODE_PARKED`.
+- While parked, the card `home` action passed the safety gate and completed
+  with both arms skipped as `already_home`.
+- The chassis was returned to `CHASSIS_MODE_AUTONOMOUS` before the later
+  tests.
+
+## Power-off self-check
+
+The teach card was enabled and the arms were at the end pose of
+`card-both-follow-1`. The operator attempted a normal power-off.
+
+First result: the self-check did not pass. Android `logcat` showed:
+
+```text
+PowerActionViewModel: 负载检测失败: attempt=.../50
+common.RemoteException: UNAVAILABLE
+  at rosanext.motion.grpc.GrpcActionExecutorProxy.hasPayload
+```
+
+Root cause found on the motion board:
+
+- `walker-task.grpc_rosa_bridge-1` had exited after a SIGSEGV in
+  `rosa_bridge`.
+- The container had `exit=0` and `restart=on-failure`, so it had not been
+  restarted by Docker.
+- `hasPayload` therefore remained unreachable and the power-off self-check
+  failed after 50 retries. The arm pose was not the cause.
+
+After restarting `walker-task.grpc_rosa_bridge-1`, its logs showed the
+`ActionExecutor` gRPC service accepting client connections again. With the
+card still enabled and the arms at the recorded end pose, the operator
+retried power-off and reported that the self-check passed.
+
+The bridge failure is a factory-side service crash; it is recorded here
+because it affected the test result, not as a teach-card fix.
+
+## Factory lead-through attempt
+
+The card previously offered `mode=lead_through`. An attempt to start the
+factory tasks on the left arm showed that the task exists but the robot
+firmware rejects this version:
+
+```text
+[meta_lead_through.cpp:15]: MetaLeadThrough node is created, bt_node_name:
+                           lead_through_start_left_arm
+[lead_through.cpp:14]: arm_name: left_arm
+[lead_through.cpp:20]: robot_version: avatar_v1
+[lead_through.cpp:24]: robot version is not supported
+[lead_through.cpp:44]: LeadThrough init Failed
+```
+
+The corresponding stop task failed for the same reason. Motor diagnostics
+remained normal (all 14 motors `control_mode=2`, no errors), and no arm
+motion occurred. The card software reservation was cleared by restarting the
+driver; the factory lead-through code was then removed from the teach card.
+
+## Current safety limits and open items
+
+- Follow limits currently include `hold_push_nm=50`, `resume_push_nm=20`,
+  shoulder-pitch prediction slack 5° and `max_prediction_age_s=2.0`. These
+  values came from tuning trials and need a measured rationale/re-verification
+  before they are considered final safety limits.
+- The teach path writes the vendor command buffer directly and bypasses the
+  factory planner. The next factory workflow can see a stale planner state.
+- The safety-monitor test was added for a slow `check_safety()` read: the
+  recorder must end `incomplete` rather than continue. The real-robot
+  timing budget still needs measurement, including overlap with the estop
+  card.
+- The card remains default-off in the image and is absent from
+  `driver.yaml`; enabling it requires both the config flag and the manifest
+  entry.

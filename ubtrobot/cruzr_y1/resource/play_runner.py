@@ -137,8 +137,6 @@ def main():
                 raise RuntimeError('start_pose_mismatch')
         height = lift()
         start_other = {side: list(states[side]) for side in ('left', 'right')}
-        for arm in arms:
-            start_other[arm] = list(states[arm])
         # The whole way is checked before a target is written.
         for point in points:
             now = {side: list(states[side]) for side in ('left', 'right')}
