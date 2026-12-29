@@ -16,7 +16,7 @@ except ImportError:
     cv2 = None
 else:
     import calibrate_rgb
-    from camera_calibration import load_calibration, optics
+    from camera_calibration import load_calibration
 
 
 @unittest.skipIf(cv2 is None, "needs OpenCV and NumPy")
@@ -38,9 +38,10 @@ class CheckerboardTest(unittest.TestCase):
             path.write_text(yaml.safe_dump(doc))
             calibrated, status = load_calibration(path)
             self.assertEqual(status, "loaded")
-            fields, _ = optics((calibrated, status), (640, 464))
-            fit = fields["vendor"]["undistortion"]["input_calibration"]
-            np.testing.assert_allclose(fit["K"], k.ravel(), atol=0.1)
+            np.testing.assert_allclose(calibrated["camera_matrix"]["data"], k.ravel(), atol=0.1)
+            np.testing.assert_allclose(calibrated["distortion_coefficients"]["data"], 0, atol=0.001)
+            self.assertEqual(calibrated["distortion_model"], "plumb_bob")
+            self.assertEqual((calibrated["image_width"], calibrated["image_height"]), (640, 464))
         views[0][0] += 20
         with self.assertRaisesRegex(ValueError, "worst_test_rms_px"):
             calibrate_rgb.fit(views, (640, 464), (9, 6), 25.)

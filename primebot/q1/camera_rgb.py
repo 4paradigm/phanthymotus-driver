@@ -367,20 +367,23 @@ class CameraRgbCard:
                 offset, board_ns, span = pipe.relay_clock(now, hello)
         except (OSError, EOFError):
             return False
-        if offset is None or board_ns <= self.last_capture_ns:
-            return False
-        self.clock_offset_ns, self.handshake_ns = offset, span
+        with self.data_lock:
+            if offset is None or board_ns <= self.last_capture_ns:
+                return False
+            self.clock_offset_ns, self.handshake_ns = offset, span
         return True
 
     def _read_frames(self, fd, stderr_fd=None, *, connected_ns=None):
         pipe = JpegPipe(fd, self.stopping, stderr_fd)
         sampled = attempted = connected_ns
         if connected_ns is not None:
+            sample = None, 0, None
             try:
-                self.clock_offset_ns, self.last_capture_ns, self.handshake_ns = pipe.relay_clock(connected_ns)
-            except (OSError, EOFError):
-                self.clock_offset_ns, self.last_capture_ns, self.handshake_ns = None, 0, None
-                raise
+                sample = pipe.relay_clock(connected_ns)
+            finally:
+                # Reset the old session even if the new handshake failed.
+                with self.data_lock:
+                    self.clock_offset_ns, self.last_capture_ns, self.handshake_ns = sample
         timeout = FIRST_FRAME_TIMEOUT
         while not self.stopping.is_set():
             frame = pipe.next_frame(timeout)
@@ -391,7 +394,8 @@ class CameraRgbCard:
                     if self._refresh_clock(now, pipe.clock_hello):
                         sampled = now
                 if now - sampled >= CLOCK_EXPIRY_NS:
-                    self.clock_offset_ns = None
+                    with self.data_lock:
+                        self.clock_offset_ns = None
             self._publish_frame(frame)
             timeout = FRAME_TIMEOUT
 

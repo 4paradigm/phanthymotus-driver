@@ -577,15 +577,15 @@ The driver strips this marker before publishing the JPEG. No RGB topic or Core c
 - Before starting capture, the TCP relay sends `Q1CLK1:<16 hex monotonic ns>\n` once.
   Its sample falls between the driver's connect attempt and reception of the prefix.
   The driver uses the earlier bound, so setup delay can make the frame look older by
-  up to the handshake interval (50 ms maximum at sampling). After sending the
+  up to the handshake interval (10 ms maximum at sampling). After sending the
   prefix the relay allows 50 ms for probes from the old session to disconnect
   before it opens the ISP. This wait applies once per new stream.
   Every 10 seconds while streaming, the driver opens a short connection to the same
   wired endpoint and sends one ASCII `?` byte. Only probes send that byte. The
   relay echoes the active stream's original prefix followed by
   a fresh clock sample, without reopening the ISP or inserting bytes into the JPEGs.
-  A matching reply within 50 ms updates the offset without resetting the capture
-  guard. At 100 ppm relative drift, 10 seconds adds 1 ms of clock error.
+  A matching reply within 10 ms of starting the connection updates the offset
+  without resetting the capture guard. Clock drift adds error between samples.
   After 30 seconds without a valid sample, preview continues with zero headers until
   a valid probe succeeds. Upgrade the relay and driver together. Relays without a
   clock prefix cannot be probed. A second video client must retry after the current
@@ -599,8 +599,9 @@ The driver strips this marker before publishing the JPEG. No RGB topic or Core c
   Compare the original ROS headers at nanosecond precision for frame matching.
   `handshake_ms` measures the most recent
   accepted clock exchange or the initial handshake before the first accepted sample.
-  The 50 ms cutoff is an estimated budget. Record this interval and drift on the
-  wired link during commissioning.
+  The 10 ms cutoff uses the same budget as the Q1 wired clock audit (5 ms
+  half-RTT). It limits accepted exchanges. Actual timing error also depends on
+  drift and link asymmetry. Check the handshake and drift during commissioning.
   `frame_age_ms` measures local receive age only.
 - `camera_info[0].vendor` declares the clock of **nonzero** ROS stamps even before
   the first frame. `timestamp_semantics=source_capture_mapped` means the capture
@@ -624,8 +625,7 @@ The driver strips this marker before publishing the JPEG. No RGB topic or Core c
 
 The standard Q1 image needs no OpenCV. Use it for the relay and for an Orin with
 `camera_rgb.rectify: false` (default). This keeps the original ISP JPEG. The measured
-K/D, `plumb_bob` model and source resolution are in
-`camera_info[0].vendor.undistortion.input_calibration` for distortion-aware readers.
+K/D, `plumb_bob` model and source resolution remain in the local calibration YAML.
 With nonzero distortion, the standard geometry stays unknown until correction.
 On one 640×464 Q1 fit, K alone implied a 42.5° horizontal half-angle. Inverting
 the fitted distortion at the left and right edges gave 51.5° and 51.9°. A reader
@@ -635,7 +635,8 @@ starts. Keep the relay and driver width settings identical. When a calibrated st
 delivers a different size, the card withholds those frames and clears K/D.
 `info.error` shows the expected and received dimensions. Match `camera_rgb.max_width`
 on the relay and driver to the calibrated output and restart the changed service.
-The next matching JPEG clears the error and restores the calibration.
+The next matching JPEG clears the error and restores the calibration. Without a
+calibration, the preview reports the received size and has no intrinsics to invalidate.
 
 For correction, build the optional Orin image from the same release used on the relay.
 From the repository root, set `Q1_CAMERA_RELAY_IMAGE` to the full standard image reference

@@ -2459,9 +2459,8 @@ is `source_capture_mapped`. A nonzero ROS header carries capture time mapped to
 `vendor.clock_id` (`host_realtime`). A zero stamp means timing is unverified.
 `vendor.clock_reference` records the namespace in `domain_id` and uses
 `host_realtime` for both `clock_id` and `timestamp_basis`. When calibrated,
-`vendor.undistortion` records the output `state` (`raw` or `rectified`) and
-keeps the original `K`, `D`, `distortion_model` and `source_resolution` under
-`input_calibration`. Q1 leaves top-level `K` and `D` unset for distorted pixels.
+`vendor.undistortion.state` reports `raw` or `rectified`. Q1 leaves `K` and `D`
+unset for distorted pixels. The original fit stays in the calibration file.
 
 ### How it reaches a consumer
 

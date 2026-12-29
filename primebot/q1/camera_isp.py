@@ -8,9 +8,9 @@ from pathlib import Path
 ISP_WIDTH = 960
 ISP_HEIGHT = 696
 CLOCK_PROBE = b"?"
-# Estimated wired-link budget, pending Q1 RTT and drift measurements.
-# Reject longer exchanges because their setup delay can bias the mapped stamp.
-MAX_HANDSHAKE_NS = 50_000_000
+# The Q1 clock audit admits at most 5 ms half-RTT. Bound the entire TCP
+# exchange here, including connection setup. This is a rejection threshold.
+MAX_HANDSHAKE_NS = 10_000_000
 
 
 def isp_size(max_width):

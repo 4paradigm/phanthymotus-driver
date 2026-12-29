@@ -117,7 +117,7 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(decl.D, tuple(doc["distortion_coefficients"]["data"]))
             self.assertEqual(decl.distortion_model, "pinhole")
             self.assertEqual(resolve_half_fov(decl)[1], "derived-from-K")
-            self.assertEqual(decl.vendor["undistortion"]["input_calibration"]["distortion_model"], "plumb_bob")
+            self.assertEqual(decl.vendor["undistortion"], {"state": "raw"})
             self.assertEqual(decl.vendor["frame_id"], camera_rgb.FRAME_ID)
             self.assertEqual(info["camera_info"], initial["camera_info"])
             published = card.publisher.publish.call_count
@@ -181,11 +181,8 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertIsNone(decl.K)
             self.assertIsNone(decl.D)
             self.assertEqual((decl.source, decl.distortion_model), ("unknown", "unknown"))
-            fit = decl.vendor["undistortion"]["input_calibration"]
-            self.assertEqual(fit["K"], example_calibration()["camera_matrix"]["data"])
-            self.assertEqual(fit["D"], example_calibration()["distortion_coefficients"]["data"])
-            self.assertEqual(fit["distortion_model"], "plumb_bob")
-            self.assertEqual(fit["source_resolution"], [640, 464])
+            self.assertEqual(decl.vendor["undistortion"], {"state": "raw"})
+            self.assertEqual(load_calibration(path), (example_calibration(), "loaded"))
             raw.stop()
             worker.reset_mock()
             requested = CameraRgbCard("test", ros, dict(cfg, rectify=True))
@@ -253,7 +250,7 @@ class CameraLifecycleTest(unittest.TestCase):
             card.dispatch("start", {})
             before = card.info()["camera_info"][0]
             self.assertEqual(before["D"], [0.] * 5)
-            self.assertEqual(before["vendor"]["undistortion"]["state"], "rectified")
+            self.assertEqual(before["vendor"]["undistortion"], {"state": "rectified"})
             card.clock_offset_ns = 10_000_000_000
             with patch.object(time, "monotonic_ns", return_value=134_000_000_000), \
                     patch.object(time, "time_ns", return_value=1_800_000_000_000_000_000):
@@ -437,6 +434,7 @@ class CameraLifecycleTest(unittest.TestCase):
 
         def feed(pipe, deadline):
             nonlocal elapsed, initial
+            self.assertFalse(card.data_lock.locked(), "reading the wire must not block info()")
             if pipe.fd == 2:
                 reply, delay = probe(hello, elapsed)
                 elapsed += delay
@@ -501,7 +499,7 @@ class CameraLifecycleTest(unittest.TestCase):
                 raise TimeoutError
             if elapsed == 20 * 10**9:
                 return fresh + fresh, 0  # Different capture session.
-            return hello + fresh, 50_000_001 if elapsed == 30 * 10**9 else 0
+            return hello + fresh, 10_000_001 if elapsed == 30 * 10**9 else 0
 
         # A repeated JPEG at 40 s remains unverified even after a successful probe.
         frames = [(s, (30 if s == 40 else s) * 10**9) for s in (10, 20, 30, 40, 41)]
@@ -515,7 +513,7 @@ class CameraLifecycleTest(unittest.TestCase):
     def test_slow_initial_handshake_recovers_on_first_valid_probe(self):
         frames = [(1, 1_900_000_000), (10, 10_900_000_000)]
         readings = self.replay_relay(frames, lambda hello, _: (hello + b"Q1CLK1:000000028fa6ae00\n", 0),
-                                     setup_ns=50_000_001)
+                                     setup_ns=10_000_001)
         self.assertEqual(readings[0], (0, "rgb_depth_frame_unverified", 1_900_000_000))
         self.assertEqual(readings[1], (1_800_000_009_900_000_000, None, 10_900_000_000))
 
@@ -531,6 +529,16 @@ class CameraLifecycleTest(unittest.TestCase):
             frame, ns, seq, event = camera_rgb.capture_metadata(jpeg, 0)
             self.assertEqual((ns, seq, event), (0, None, None))
             self.assertEqual(camera_rgb.jpeg_size(frame), (640, 464))
+
+    def test_initial_clock_budget_includes_connection_time(self):
+        for elapsed, accepted in ((1_620_245, True), (10_000_000, True), (10_000_001, False)):
+            with self.subTest(elapsed=elapsed), patch.object(time, "monotonic_ns", return_value=2_000_000_000 + elapsed):
+                pipe = JpegPipe(-1, Event())
+                pipe.buffer.extend(b"Q1CLK1:000000003b9aca00\n" + JPEG_640X464)
+                sample = pipe.relay_clock(2_000_000_000)
+                expected = (1_000_000_000, 1_000_000_000, elapsed) if accepted else (None, 0, elapsed)
+                self.assertEqual(sample, expected)
+                self.assertEqual(pipe.next_frame(1), JPEG_640X464)
 
     def test_unsuitable_clock_sample_never_relabels_preview_as_host_time(self):
         for prefix in (b"Q1CLK1:000000003b9aca00\n", b"Q1CLK1:0000000000000000\n",

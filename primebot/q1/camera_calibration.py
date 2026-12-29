@@ -129,17 +129,9 @@ def optics(calibration, dimensions, rectifier=None):
     if dimensions != (doc["image_width"], doc["image_height"]):
         return unknown, "resolution_mismatch"
     check = doc["checkerboard"]
-    vendor["undistortion"] = {
-        "state": "rectified" if rectifier else "raw",
-        "calibration_source": "checkerboard",
-        "method": "opencv_remap_linear" if rectifier else None,
-        "input_calibration": {"K": doc["camera_matrix"]["data"].copy(),
-                              "D": doc["distortion_coefficients"]["data"].copy(),
-                              "distortion_model": doc["distortion_model"],
-                              "source_resolution": list(dimensions)},
-    }
+    vendor["undistortion"] = {"state": "rectified" if rectifier else "raw"}
     # resolve_half_fov derives a pinhole angle from K alone. Keep the measured
-    # plumb_bob fit in vendor until the published pixels are rectified.
+    # plumb_bob fit in the calibration file until the pixels are rectified.
     if rectifier is None and any(doc["distortion_coefficients"]["data"]):
         return unknown, "rectification_required"
     return dict(K=rectifier.K.copy() if rectifier else doc["camera_matrix"]["data"].copy(),
