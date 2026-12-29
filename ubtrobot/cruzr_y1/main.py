@@ -14,6 +14,7 @@ from common.vendor_runtime import run_driver, load_config
 from reader_process import ReaderProcess
 from device import build_plugins
 from canvas_lifecycle import CanvasCard
+from face import start_face_sync
 
 
 def canvas_plugins(config, namespace, ros2):
@@ -21,9 +22,14 @@ def canvas_plugins(config, namespace, ros2):
 
 
 def main() -> None:
-    with ReaderProcess(load_config(__file__)):
+    config = load_config(__file__)
+    if (config.get('plugins') or {}).get('face', {}).get('enabled', False):
+        # The face card only shows expressions.  Filling in its missing image
+        # files is part of the driver's startup, not a card action.
+        start_face_sync()
+    with ReaderProcess(config):
         run_driver(__file__, "ubtrobot-cruzr-y1-driver", "ubtrobot-cruzr-y1", canvas_plugins,
-                   listen_host="127.0.0.1")
+                   listen_host="127.0.0.1", config=config)
 
 
 if __name__ == "__main__":
