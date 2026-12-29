@@ -845,7 +845,6 @@ class WholeBodyServo:
             apply=self._apply,
             on_watchdog=self._on_watchdog_hold,
             hold_on_command_expiry=True,
-            max_ttl_ms=MAX_COMMAND_TTL_MS,
             require_observation=True,
         )
         if q0 is not None:
@@ -1070,7 +1069,6 @@ class WholeBodyServo:
             apply=self._apply,
             on_watchdog=self._on_watchdog_hold,
             hold_on_command_expiry=True,
-            max_ttl_ms=MAX_COMMAND_TTL_MS,
             require_observation=True,
         )
         if q0 is not None:

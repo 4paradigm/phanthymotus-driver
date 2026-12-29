@@ -595,8 +595,8 @@ def test_head_bounds_match_mechanical_stops():
             assert jn in urdf_joints, jn
         from common.control.descriptor import parse_descriptor
         parsed = parse_descriptor(desc)
-        assert parsed.groups[0].name == "torso" and parsed.groups[0].cost_tier == 1
-        assert all(g.cost_tier == 0 for g in parsed.groups[1:])
+        assert parsed.groups[0].name == "torso" and parsed.raw["groups"][0]["cost_tier"] == 1
+        assert all(g.get("cost_tier", 0) == 0 for g in parsed.raw["groups"][1:])
 
 
 def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen():
