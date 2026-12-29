@@ -145,7 +145,7 @@ class HikvisionTransport:
             raise AudioConfigError("HIKMICRO audio requires HTTPS")
         volume = self.config.get("speaker_volume", 50)
         if type(volume) is not int or not 0 <= volume <= 70:
-            raise AudioConfigError("speaker_volume must be an integer from 0 to 70")
+            raise AudioConfigError("speaker_volume (M20_AUDIO_SPEAKER_VOLUME) must be an integer from 0 to 70")
         self.base = f"https://{host}"
         if self.opened or self.original is not None:
             raise AudioDeviceError("previous audio configuration restoration unresolved")

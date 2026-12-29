@@ -43,6 +43,7 @@ topics:
 audio:
   backend: "hikvision"
   hikvision:
+    # Device identity alone never enables a card or grants exclusive access.
     host: null
     scheme: "https"
     # Set the approved device identity via M20_AUDIO_TLS_SERVER_NAME.

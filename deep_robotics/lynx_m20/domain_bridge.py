@@ -124,12 +124,12 @@ class CoreBridge:
         return self._sub_fault
 
     def create_subscription(self, msg_type, topic, callback, depth):
+        """Only Core AudioChunk enters this bridge. The child imports that type
+        independently and never accepts a message class or robot command via IPC.
+        """
+        from audio_msgs.msg import AudioChunk
         from deep_robotics.lynx_m20.audio_common import valid_audio_topic
-        # The only inbound lane is the existing Core audio message contract.
-        # Never bridge robot command types or arbitrary DDS subscriptions.
-        if (msg_type.__module__.split(".", 1)[0] != "audio_msgs"
-                or msg_type.__name__ != "AudioChunk"
-                or not valid_audio_topic(topic)
+        if (msg_type is not AudioChunk or not valid_audio_topic(topic)
                 or not callable(callback) or not 1 <= int(depth) <= 32):
             raise ValueError("invalid Core audio subscription")
         with self._sub_lock:

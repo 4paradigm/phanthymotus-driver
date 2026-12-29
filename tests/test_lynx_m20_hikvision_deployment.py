@@ -46,7 +46,7 @@ class AudioConfigurationTests(unittest.TestCase):
                 else:
                     device_audio = HikvisionTransport(dict(settings, host="127.0.0.1", exclusive=True))
                     with patch.object(device_audio, "_session") as connect:
-                        with self.assertRaisesRegex(ValueError, "speaker_volume"):
+                        with self.assertRaisesRegex(ValueError, "M20_AUDIO_SPEAKER_VOLUME"):
                             device_audio.open()
                         connect.assert_not_called()
         self.assertEqual(50, cfg["audio"]["hikvision"]["speaker_volume"])

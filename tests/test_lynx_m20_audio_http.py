@@ -205,16 +205,23 @@ class StreamingTests(unittest.TestCase):
                         cancelled.append(card._start_cancel.wait(2))
                     return result
 
-                with patch.object(audio.transport, "_xml", pause):
-                    start = threading.Thread(target=card.dispatch, args=("start", {"input_topic": "/pcm"}))
-                    start.start()
-                    self.assertTrue(applied.wait(2))
-                    bundle.stop_all()
-                    start.join(2)
-                self.assertFalse(start.is_alive())
-                self.assertEqual([True], cancelled)
-                self.assertEqual((0, 0, ORIGINAL), (state.opens, state.closes, state.config))
-                self.assertIsNone(audio.transport.original)
+                # The MCP stop action and whole-Driver shutdown must both cancel open.
+                for stop_all in (False, True):
+                    applied.clear()
+                    cancelled.clear()
+                    with patch.object(audio.transport, "_xml", pause):
+                        start = threading.Thread(target=card.dispatch, args=("start", {"input_topic": "/pcm"}))
+                        start.start()
+                        self.assertTrue(applied.wait(2))
+                        if stop_all:
+                            bundle.stop_all()
+                        else:
+                            self.assertEqual("idle", card.dispatch("stop", {})["state"])
+                        start.join(2)
+                    self.assertFalse(start.is_alive())
+                    self.assertEqual([True], cancelled)
+                    self.assertEqual((0, 0, ORIGINAL), (state.opens, state.closes, state.config))
+                    self.assertIsNone(audio.transport.original)
                 # An MCP handler may have obtained the bundle before shutdown.
                 with patch.object(audio.transport, "open", side_effect=AssertionError) as opened:
                     for plugin in plugins:

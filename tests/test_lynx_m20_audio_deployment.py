@@ -78,6 +78,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("colcon build --packages-select drdds", docker)
         self.assertIn("source /lynx_m20_ws/install/setup.bash", docker)
         self.assertIn("from audio_msgs.msg import AudioChunk; AudioChunk()", docker)
+        self.assertIn("/ros_entrypoint.sh", docker)
 
     def test_service_contract(self):
         svc = yaml.safe_load((DRIVER/"deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
@@ -135,11 +136,14 @@ class DeploymentTests(unittest.TestCase):
         bridge._replies.put(("subscribe", 2, True))
         bridge._replies.put(("unsubscribe", 2, True))
         accepted = []
-        with self.assertRaises(ValueError):
-            bridge.create_subscription(str, "/cmd", accepted.append, 10)
         serialization = SimpleNamespace(serialize_message=lambda msg: b"",
                                         deserialize_message=lambda data, cls: data)
-        with patch.dict(sys.modules, {"rclpy.serialization": serialization}):
+        with patch.dict(sys.modules, {**modules(), "rclpy.serialization": serialization}):
+            impostor = type("AudioChunk", (), {"__module__": "audio_msgs.msg"})
+            for other in (str, impostor):
+                with self.assertRaises(ValueError):
+                    bridge.create_subscription(other, "/tts", accepted.append, 10)
+            self.assertTrue(bridge._commands.empty())
             with self.assertRaisesRegex(RuntimeError, "rejected"):
                 bridge.create_subscription(AudioChunk, "/tts", accepted.append, 10)
             self.assertFalse(bridge.audio_subscription_fault())

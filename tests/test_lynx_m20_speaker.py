@@ -34,6 +34,7 @@ class Tests(unittest.TestCase):
         notified = threading.Event()
         with patch.object(card, "_open", side_effect=lambda *a, **k: (
                 release.wait(2), {"state": "running"})[1]), \
+                patch.object(audio_common, "_callback_error", wraps=audio_common._callback_error) as check, \
                 patch.object(audio_common, "SYNC_WAIT", 0.02), \
                 patch.object(audio_common, "acp_notify", side_effect=lambda *a, **k: notified.set() or False) as notify:
             self.assertIn("start", card.get_tool()["inputSchema"]["x-completion"]["actions"])
@@ -56,6 +57,7 @@ class Tests(unittest.TestCase):
             bundle.action_response_sent(marks[0])
             self.assertTrue(notified.wait(1))
             notify.assert_called_once()
+            check.assert_called_once_with()
             self.assertEqual("m20_audio_admitted", marks[0].response_mark)
             self.assertEqual((result["action_id"], "completed"), notify.call_args.args[:2])
             self.assertTrue(wait_for(lambda: card.dispatch("info", {}).get("last_completion")))
@@ -103,6 +105,7 @@ class Tests(unittest.TestCase):
                 fail.set()
                 self.assertTrue(wait_for(lambda: card.audio.info()["state"] == "error"))
                 self.assertTrue(worker.is_alive())
+                self.assertIsNone(card.audio._worker)
                 with patch.object(worker, "join", side_effect=AssertionError("must not join callback")):
                     self.assertEqual("idle", card.stop()["state"])
             worker.join(1)
@@ -306,6 +309,8 @@ class AudioFlowTests(unittest.TestCase):
                 self.assertNotIn(pcm_to_ulaw(a.data), state.tx[1])
                 self.assertEqual("idle", card.dispatch("stop", {})["state"])
                 callbacks[1](b)
+                self.assertEqual([], card.dispatch("info", {})["topic_in"])
+                self.assertEqual(FORMAT, card.get_tool()["topic_in"][0]["format"])
                 self.assertFalse(audio.info()["session_open"])
                 self.assertEqual(0, audio.info()["buffer_frames"])
             finally:
