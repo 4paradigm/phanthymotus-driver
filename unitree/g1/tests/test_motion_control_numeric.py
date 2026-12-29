@@ -123,6 +123,8 @@ def test_card_configures_empty_arm_and_keeps_previous_on_invalid_candidate(tmp_p
 def test_rejected_joint_envelope_cannot_contaminate_next_valid_target(tmp_path, monkeypatch):
     solver=IK(profile(tmp_path))
     q=np.zeros(10)
+    assert solver.self_test(q)['ready']
+    assert solver.ik.snapshot()['history_depth']==0
     targets=solver.palms(q)
     envelope=solver.motion_envelope
     def reject(*args, **kwargs):
@@ -141,6 +143,10 @@ def test_inward_targets_remain_valid_and_joint_limits_are_enforced(tmp_path):
     solver=IK(profile(tmp_path))
     q=np.array([.2037558,.28927523,.05398893,1.03511345,-.07312774,
                 .22553113,-.3246167,.02247042,.80643052,.08557935])
+    # Mirror worker startup before the timed solve. The self-test performs
+    # a real zero-motion solve and resets history; no solve is retried.
+    assert solver.self_test(q)['ready']
+    assert solver.ik.snapshot()['history_depth']==0
     targets=[t.copy() for t in solver.palms(q)]
     targets[0][1,3]-=.3;targets[1][1,3]+=.3
     assert len(solver.solve(targets,q,q,deadline_monotonic=time.monotonic()+1))==10
