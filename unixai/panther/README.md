@@ -159,7 +159,7 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 
 ## Continuous visual navigation: base_servo
 
-### 用 Navi 控制 Panther 底盘
+### 用 Navi 控制 Panther 底盘（中文操作说明 / Operating instructions in Chinese）
 
 1. 在画布搜索 `base_servo`，把 Navi 的 `cmd`（端口 0，`control/velocity`）单独接到这张卡。不要接头部速度或多个来源。单路 `input_topics` 和 `input_topic` 指定同一话题时可以并存。画布未接线而传入空字符串时会报错。新会话完全省略两个参数时仍用 `/actucore/navi/cmd`。
 2. 镜像的 `plugins.base_servo` 默认可见并空跑，启动容器不占底盘。明确设置 `enabled: false` 会隐藏卡片。挂载的 `enabled: true, dry_run: false` 保留原设置，仍需当次确认才能启动实动。部署配置重启生效。停止或确认暂停后可用 `config` 设置空跑和仅转向。若只需本次空跑，启动新会话时传 `dry_run: true`，无需更改配置。
@@ -171,7 +171,7 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 
 **启动后读回 `info`。** `configured_dry_run` 表示当前配置，`dry_run` 表示实际生效模式。画布配置只提供 `dry_run: true`。若卡片已配置实动，新会话启动时显式传 `dry_run: true`（即使同时传入 `confirm: true`），或同时省略 `dry_run` 和 `confirm`，都只开启本次空跑。此时 `session_dry_run_override=true`，日志与 `warning` 会提示，原配置保持不变。暂停后直接恢复仍为空跑，停止并释放底盘后 `dry_run` 再次显示原配置。再次普通启动仍为空跑，显式请求 `dry_run: false` 又缺少确认则报错。
 
-重复 `start` 和 `resume` 均不能更改当前模式或接线。恢复可省略话题，提供时须与原订阅一致。换线前先停止。切换模式前先暂停或停止并确认零速，再按下列步骤配置。接线错误、模式冲突或显式实动请求缺少确认仍会报错，Core 可能回滚项目。实动准备包含控制器服务和接收进程的等待。若调用超时，先用 `info` 核对会话状态、接线和底盘占用，勿直接重试。
+重复 `start` 和 `resume` 均不能更改当前模式、接线或已绑定的实例。空跑和实动会话都可省略话题以沿用原订阅，例如 `/navi/chassis`。即使再次明确提供 `confirm: true`，也不会回退到默认话题。提供话题时须与原订阅一致，空字符串和空列表仍被拒绝。换线前先停止。切换模式前先暂停或停止并确认零速，再按下列步骤配置。接线错误、模式冲突或显式实动请求缺少确认仍会报错，Core 可能回滚项目。实动准备包含控制器服务和接收进程的等待。若调用超时，先用 `info` 核对会话状态、接线和底盘占用，勿直接重试。
 
 - 先用 `action: info` 核对当前话题和设置。停止或暂停并确认零速后，关闭空跑时在同一次调用传 `action: config`、`dry_run: false` 和 `confirm: true`。核对返回的 `dry_run` 和 `rotate_only`。此步不启动底盘。
 - 实动启动每次都需 `action: start`、实际接线的 `input_topic` 和新的 `confirm: true`。实动恢复每次都需 `action: resume` 和新的 `confirm: true`。建议两种调用同时传预期的 `dry_run`、`rotate_only`，防止 Core 在调用前恢复旧设置引起不一致。若保存的 `dry_run: true` 被恢复，显式要求实动的请求会因冲突被拒绝。核对已保存设置及 `info`，勿反复启动。检查卡片自身的 `state`、`error` 和 `dry_run`，HTTP 成功或 `ready` 均不能证明已开启实动。
@@ -181,11 +181,11 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 
 旧挂载已启用 `base_drive`、速度上限有效但缺 `base_servo.enabled` 时，伺服卡可见且 `info.dry_run_only` 为真。已有 `dry_run: false` 会打印告警并保持空跑，`config` 和 `start` 都不能解锁实动。获得实动授权后，须在部署配置显式设定 `base_servo.enabled: true`，同时核实原有 `dry_run` 设置，再重启生效。
 
-旧挂载只有 `radius` 和 `half_width`、没有 `shape` 时也会映射 `turn_radius_m`。挂载缺少 `footprint`、留空、填 `null` 或 `{}` 时，卡片省略该声明。Navi 保留自身的保守半宽（本次对照的 Core 为 0.35 米），并报告车身声明缺失。若尺寸声明非空却不完整、相互冲突或数值非法，驱动会在日志中报告 `Skipping base_servo`，仅跳过这张卡，其他工具仍可注册。请检查挂载并重启，系统不会替换无效的限值。
+旧挂载只有 `radius` 和 `half_width`、没有 `shape` 时也会映射 `turn_radius_m`。挂载缺少 `footprint`、留空、填 `null` 或 `{}` 时，卡片省略该声明。Navi 保留自身的保守半宽（本次对照的 Core 为 0.35 米），并报告车身声明缺失。`false` 和 `0` 属于错误的尺寸类型，不等于未填写。若尺寸声明类型错误、不完整、相互冲突或数值非法，驱动会在日志中报告 `Skipping base_servo`，仅跳过这张卡，其他工具仍可注册。请检查挂载并重启，系统不会替换无效的限值。
 
 Core 的标准 `twist` 命令不带顶层 `frame` 或 `frame_id`。Navi 周期回显的 `control_interface.frame` 应为 `base_link`，普通命令无需携带回显。若发送端附加坐标系字段，卡片会逐一核对顶层与 `control_interface` 内的 `frame` 和 `frame_id`，任何显式声明均须为 `base_link`。使用里程计标识 `body` 或地图坐标系 `map` 的命令会被拒绝。
 
-命令顶层、`control_interface` 回显以及两处的 `groups` 各分组若有声明，`format` 须为 `control/velocity`，`resource` 须为 `base`，`frame` 和 `frame_id` 须为 `base_link`。端口 0 也可能承载头部纯偏航，任一处冲突都会拒绝。旧版缺目标声明时仍拒绝以 `/head_cmd` 结尾的话题和来自 `mcp__actucore__navi_head` 的消息。若话题和来源也无法区分，单凭六轴偏航数值不能辨别目标。显式单位应为 `m/s`、`rad/s` 和 `s`，回显中的协议、模式、轴数与轴序需和底盘一致。启动或恢复后只接收时间戳晚于切换毫秒的新帧。暂停期间保留各来源序号，空跑切换到实动也需新序号。如果上游重启并将序号归零，先停止再重新启动伺服会话。
+命令顶层、`control_interface` 回显以及两处的 `groups` 各分组若有声明，`format` 须为 `control/velocity`，`resource` 须为 `base`，`frame` 和 `frame_id` 须为 `base_link`。端口 0 也可能承载头部纯偏航，任一处冲突都会拒绝。旧版缺目标声明时仍拒绝以 `/head_cmd` 结尾的话题和来自 `mcp__actucore__navi_head` 的消息。这两项名称检查只用于拒绝。待 Core #562 和驱动 #1082 已部署、所有发送端均要求逐帧声明 `format` 和 `resource` 且接收端拒绝缺项后，再一起移除。若话题和来源也无法区分，单凭六轴偏航数值不能辨别目标。显式单位应为 `m/s`、`rad/s` 和 `s`，回显中的协议、模式、轴数与轴序需和底盘一致。启动或恢复后只接收时间戳晚于切换毫秒的新帧。暂停期间保留各来源序号，空跑切换到实动也需新序号。如果上游重启并将序号归零，先停止再重新启动伺服会话。
 
 `info.rejected` 累计卡片未采纳的帧，包括序号过旧等丢弃。`info.adapter_rejected` 单列当前会话在进入共享库前的拒绝数。`info.sink_submit_errors` 单列本会话提交给共享库时抛出的输入类型或数值异常。两类拒绝各计一次，不计为写入故障。`info.holds` 记录保护动作，空闲或已暂停时重复暂停和停止不增加次数。`info.sink` 原样返回共享库统计，`counters.rejected` 和 `counters.dropped` 分别记录库内拒绝和丢弃。周期写入失败也会占用当前 50 毫秒输出时段。连续三次零速确认后，如果旧输出线程还未退出，`start` 会明确报错。等该线程退出后再启动。
 

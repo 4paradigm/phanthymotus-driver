@@ -50,6 +50,8 @@ def _input_topic(args):
         topic = topics[0]
     if not isinstance(topic, str) or not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", topic):
         raise ValueError("input_topic must be an absolute ROS topic")
+    # Keep both legacy vetoes (topic and source) until Core #562 and driver
+    # #1082 are deployed and all senders require per-frame format/resource.
     if topic.endswith("/head_cmd"):
         raise ValueError("input_topic cannot use head_cmd. Connect the Navi chassis cmd port.")
     return topic
@@ -256,8 +258,7 @@ class BaseServoPlugin:
                         raise RuntimeError("pause base_servo before resume")
                     if not self._stop_confirmed:
                         raise RuntimeError("previous zero-output stop is unconfirmed")
-                    if ("input_topic" in args or "input_topics" in args) and _input_topic(args) != self._input:
-                        raise RuntimeError("stop before changing the input topic")
+                    self._check_session(args)
                     dry_run = self._check_run_settings(args)
                     self.device.base_check_available("base_servo")
                     self.device.servo_prepare(dry_run)
@@ -340,16 +341,27 @@ class BaseServoPlugin:
             _require_live_confirmation(args)
         return dry_run
 
+    def _check_session(self, args):
+        # Only a new session defaults to INPUT_TOPIC. An omitted topic keeps
+        # the current wire. Explicit empty or conflicting inputs still fail.
+        if ("input_topic" in args or "input_topics" in args) and _input_topic(args) != self._input:
+            raise RuntimeError("stop before changing the input topic")
+        if "instance_id" in args:
+            instance = args["instance_id"]
+            if not isinstance(instance, str) or not instance.strip():
+                raise ValueError("instance_id must be a nonempty string")
+            if self._instance_id is not None and instance != self._instance_id:
+                raise RuntimeError("stop before changing the base_servo instance")
+
     def _live_replay_info(self, args):
         # Core replays start when starting a project. This path can only
         # read an existing session, never reserve the chassis, arm or resume.
-        instance = args.get("instance_id")
-        if "instance_id" in args and (not isinstance(instance, str) or not instance.strip()):
-            raise ValueError("instance_id must be a nonempty string")
-        if self._instance_id is not None and instance != self._instance_id:
-            raise RuntimeError("stop before changing the base_servo instance")
+        if self._instance_id is not None and "instance_id" not in args:
+            raise RuntimeError("repeat the live start with the same base_servo instance")
         if args.get("rotate_only", self._rotate_only) is not self._rotate_only:
             raise ValueError("rotate_only conflicts with the current setting")
+        # Panther currently has no force/torque abort source. A latched
+        # sink must still never be presented as a healthy live session.
         if (self._error or not self._reserved or self._sink is None or self._sink.stats()["aborted"]
                 or self._process is None or not self._process.is_alive()
                 or self._thread is None or not self._thread.is_alive()):
@@ -357,21 +369,19 @@ class BaseServoPlugin:
         return self.info()
 
     def _start(self, args):
-        topic = _input_topic(args)
         with self._lock:
             if self._running:
-                replay = not self._effective_dry_run and "confirm" not in args and "dry_run" not in args
-                if topic != self._input and (not replay or "input_topic" in args or "input_topics" in args):
-                    raise RuntimeError("stop before changing the input topic")
+                self._check_session(args)
                 if self._paused:
                     raise RuntimeError("base_servo is paused; use resume")
-                if replay:
+                if not self._effective_dry_run and "confirm" not in args and "dry_run" not in args:
                     return self._live_replay_info(args)
-            elif self._reserved:
-                raise RuntimeError("previous stop is unconfirmed")
-            dry_run = self._check_run_settings(args, new_session=not self._running)
-            if self._running:
+                self._check_run_settings(args)
                 return self.info()
+            if self._reserved:
+                raise RuntimeError("previous stop is unconfirmed")
+            topic = _input_topic(args)
+            dry_run = self._check_run_settings(args, new_session=True)
             # A retry can confirm the third zero inside _step before the old
             # output thread reaches its exit check. Never rearm it by starting
             # a new session during that window.
@@ -534,6 +544,7 @@ class BaseServoPlugin:
     def _check_velocity_stream(self, command):
         # Legacy head twists may lack a resource, including between echoes.
         # The legacy source is only a veto, never a grant to any other sender.
+        # Retire with the /head_cmd veto in _input_topic under the same conditions.
         if command.get("source") == "mcp__actucore__navi_head":
             raise ValueError("Navi head_cmd cannot drive the Panther chassis")
         echo = command.get("control_interface", {})

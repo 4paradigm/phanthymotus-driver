@@ -873,7 +873,8 @@ class LifecycleTest(unittest.TestCase):
     def test_invalid_mount_disables_only_the_servo_without_replacing_limits(self):
         drive = yaml.safe_load((ROOT / "config.yaml").read_text())["plugins"]["base_drive"]
         for section in (None, [], "false", {"enabled": 1}, {"dry_run": "false"},
-                        {"footprint": []}, {"footprint": {"radius": .37}},
+                        {"footprint": []}, {"footprint": False}, {"footprint": 0},
+                        {"footprint": {"radius": .37}},
                         {"footprint": {"half_width": False}},
                         {"footprint": {"half_width": .35, "turn_radius_m": .2}},
                         {"enabled": True, "dry_run": False, "max_linear_mps": .9}):
@@ -1073,6 +1074,53 @@ class LifecycleTest(unittest.TestCase):
             self.assertEqual(card.info(), paused)
             self.assertEqual(len(device.output), 4)
             device.servo_prepare.assert_called_once_with(False)
+
+    def test_repeat_start_without_topic_keeps_the_custom_subscription(self):
+        for dry_run in (True, False):
+            device = Device()
+            card = BaseServoPlugin(device, {"dry_run": dry_run})
+            bundle = DriverBundle([card])
+            request = {"action": "start"} if dry_run else {"action": "start", "confirm": True}
+            with self.subTest(dry_run=dry_run), patch.object(card, "_ctx") as ctx, mock_output_thread():
+                ready = bundle.dispatch("base_servo", {**request, "input_topic": "/navi/chassis"})
+                self.assertEqual(ready["state"], "ready")
+                self.assertEqual(bundle.dispatch("base_servo", request), ready)
+                card._apply([.01, 0., 0., 0., 0., .1])
+                before = card.info()
+                self.assertEqual(before["state"], "running")
+                self.assertEqual(bundle.dispatch("base_servo", request), before)
+                for change in ({"input_topic": "/actucore/navi/cmd"}, {"input_topics": ["/other"]},
+                               {"input_topic": ""}, {"input_topics": []}, {"rotate_only": True},
+                               {"dry_run": not dry_run}):
+                    self.assertEqual(bundle.dispatch("base_servo", {**request, **change})["state"], "error")
+                self.assertEqual(card.info(), before)
+                self.assertEqual(len(device.output), 0 if dry_run else 1)
+                device.servo_prepare.assert_called_once_with(dry_run)
+                ctx.Process.assert_called_once()
+
+    def test_repeat_start_cannot_replace_a_bound_instance_even_with_confirmation(self):
+        for dry_run in (True, False):
+            device = Device()
+            card = BaseServoPlugin(device, {"dry_run": dry_run})
+            with self.subTest(dry_run=dry_run), patch.object(card, "_ctx") as ctx, mock_output_thread():
+                wire = {"input_topic": "/navi/chassis", "instance_id": "original", "confirm": True}
+                ready = card.dispatch("start", wire)
+                self.assertEqual(ready["state"], "ready")
+                for instance in ("another", "", None):
+                    self.assertEqual(card.dispatch("start", {**wire, "instance_id": instance})["state"], "error")
+                self.assertEqual(card.dispatch("start", {"instance_id": "original", "confirm": True}), ready)
+                self.assertEqual(card.info(), ready)
+                self.assertFalse(device.output)
+                with patch("base_servo.time.sleep"):
+                    card.pause_for_explicit_command()
+                paused = card.info()
+                self.assertEqual(paused["state"], "paused")
+                for action in ("start", "resume"):
+                    other = {"instance_id": "another", "confirm": True}
+                    self.assertEqual(card.dispatch(action, other)["state"], "error")
+                    self.assertEqual(card.info(), paused)
+                device.servo_prepare.assert_called_once_with(dry_run)
+                ctx.Process.assert_called_once()
 
     def test_idle_pause_and_stop_do_not_count_as_new_holds(self):
         card = BaseServoPlugin(Device(), {"dry_run": False})
