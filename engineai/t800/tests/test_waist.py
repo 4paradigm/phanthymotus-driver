@@ -42,8 +42,9 @@ class WaistTests(unittest.TestCase):
         self.addCleanup(patches.close)
         patches.enter_context(patch.object(waist, "_t800_acp_notify", report))
         patches.enter_context(patch.object(waist, "_t800_acp_status", return_value={"configured": True}))
-        patches.enter_context(patch.object(waist, "SETTLE_S", 0.04))
-        patches.enter_context(patch.object(waist, "STOP_TIMEOUT_S", 0.25))
+        self.timing = patches.enter_context(ExitStack())
+        self.timing.enter_context(patch.object(waist, "SETTLE_S", 0.04))
+        self.timing.enter_context(patch.object(waist, "STOP_TIMEOUT_S", 0.25))
         self.addCleanup(self.card.stop)
         self.refresh_state()
         self.call("start")
@@ -70,7 +71,7 @@ class WaistTests(unittest.TestCase):
         result = self.call("set_angle", angle_deg=target, confirm=True)
         self.assertEqual(result.get("state"), "accepted", result)
         if reply:
-            self.bundle.response_sent("waist", result, True)
+            self.bundle.action_response_sent(result["action_id"])
         return result
 
     def settle(self, angle, stamp=0):
@@ -143,6 +144,40 @@ class WaistTests(unittest.TestCase):
         self.assertIn("unsupported", self.call("unsupported")["error"])
         self.assertFalse(self.plan._publisher.messages)
 
+    def test_info_and_status_agree_on_availability_and_admission(self):
+        def check(expected):
+            info = self.call("info")
+            status = self.call("status")
+            self.assertEqual(info["state"], expected)
+            for key in ("state", "angle_deg", "blocked", "armed", "blocking_outputs"):
+                self.assertEqual(info[key], status[key])
+
+        self.card.enabled = False
+        check("ready")
+        self.state._joint_received -= 1
+        check("unavailable")
+        self.state._on_joints(types.SimpleNamespace(position=[], velocity=[], torque=[]))
+        check("unavailable")
+        self.sample(0)
+        self.card.stop()
+        check("unavailable")
+        self.assertFalse(self.plan._publisher.messages)
+
+    def test_only_admission_is_marked_for_the_common_runtime(self):
+        from common.vendor_runtime import DriverBundle, marked_strings
+
+        result = self.begin(reply=False)
+        self.assertEqual(marked_strings(result), [result["action_id"]])
+        for action in ("status", "info"):
+            self.assertFalse(marked_strings(self.call(action)))
+        self.assertIsNone(self.card.active.replied)
+        DriverBundle([self.card]).action_response_sent(result["action_id"])
+        self.assertTrue(self.card.active.replied)
+        self.plan._on_state(Feedback(result["request_id"], Feedback.IDLE, 1))
+        self.settle(10)
+        self.assertEqual(self.reports[0][1], "completed")
+        self.assertFalse(marked_strings(self.call("info")))
+
     def test_only_j12_and_fresh_stable_actual_angle_complete(self):
         self.sample(-20)
         result = self.begin(20)
@@ -165,7 +200,7 @@ class WaistTests(unittest.TestCase):
         self.assertAlmostEqual(report["angle_deg"], 20)
         self.done.clear()
         centered = self.call("center", confirm=True)
-        self.bundle.response_sent("waist", centered, True)
+        self.bundle.action_response_sent(centered["action_id"])
         self.assertEqual(self.plan._publisher.messages[-1].target_positions, [0.0])
         self.assertNotEqual(centered["action_id"], ident)
         self.plan._on_state(Feedback(centered["request_id"], Feedback.IDLE, 1.0))
@@ -176,8 +211,9 @@ class WaistTests(unittest.TestCase):
         self.assertIn("error", self.call("center", confirm=True))
         self.plan._on_state(Feedback(direct["request_id"], Feedback.IDLE, 1))
         move = self.begin()
-        self.assertIn("error", self.plan.dispatch("arm_pose", {"side": "left", "target_positions": [0.] * 5}))
-        self.assertIn("error", self.plan.acquire_head("gesture"))
+        busy = {"error": "joint planner is busy", "owner": "waist", "request_id": move["request_id"]}
+        self.assertEqual(self.plan.dispatch("arm_pose", {"side": "left", "target_positions": [0.] * 5}), busy)
+        self.assertEqual(self.plan.acquire_head("gesture"), busy)
         self.assertIn("error", self.call("center", confirm=True))
         self.plan._on_state(Feedback(move["request_id"], Feedback.EXECUTING, 0.25))
         self.assertEqual(self.call("stop")["state"], "stopping")
@@ -188,6 +224,42 @@ class WaistTests(unittest.TestCase):
         self.plan._on_state(Feedback(move["request_id"], Feedback.IDLE, 0.3))
         self.settle(3)
         self.assertEqual(self.reports[0][1], "cancelled")
+
+    def test_late_success_before_next_monitor_tick_cannot_complete(self):
+        with self.card.admission_lock:
+            result = self.begin(reply=False)
+            self.card.active.started -= 2.1
+            self.bundle.action_response_sent(result["action_id"])
+            self.assertEqual(self.card.active.error, "MCP reply timeout")
+        self.plan._on_state(Feedback(result["request_id"], Feedback.IDLE, 1))
+        self.settle(10)
+        self.assertEqual(self.reports[0][1], "error")
+
+    def test_production_reply_timeout_and_late_stop_confirmation(self):
+        self.timing.close()
+        result = self.begin(target=0, reply=False)
+        rid = result["request_id"]
+        started = self.card.active.started
+        self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.1))
+        while len(self.plan._publisher.messages) == 1 and time.monotonic() - started < 3:
+            self.refresh_state()
+            time.sleep(0.02)
+        cancel = self.plan._publisher.messages[-1]
+        self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, rid))
+        self.assertGreaterEqual(self.card.active.cancelling - started, 2)
+        self.assertTrue(self.done.wait(4))
+        report = self.reports[0][2]
+        self.assertEqual(report["error"], "MCP reply timeout")
+        self.assertGreaterEqual(report["elapsed_s"], 2 + 3)
+        self.assertEqual(self.plan.head_status()["owner"], "waist")
+        result["action_id"].write_failed = True
+        self.bundle.action_response_sent(result["action_id"])
+        self.assertEqual(len(self.plan._publisher.messages), 2)
+        idle_at = time.monotonic()
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
+        self.settle(0)
+        self.assertGreaterEqual(time.monotonic() - idle_at, 0.25)
+        self.assertEqual([r[1] for r in self.reports], ["error"])
 
     def test_unconfirmed_stop_keeps_lease_and_late_idle_does_not_report_twice(self):
         rid = self.begin()["request_id"]
@@ -302,7 +374,7 @@ class WaistTests(unittest.TestCase):
             self.call("start")
             self.done.clear()
             result = self.call("set_angle", angle_deg=target, duration_s=10, confirm=True)
-            self.bundle.response_sent("waist", result, True)
+            self.bundle.action_response_sent(result["action_id"])
             with self.card.admission_lock:
                 move = self.card.active
                 for step in range(101):
@@ -333,17 +405,18 @@ class WaistTests(unittest.TestCase):
         self.assertFalse(pauses)
         result = self.begin(reply=False)
         self.assertEqual(pauses, [("waist", "set_angle")])
-        self.bundle.response_sent("joint_plan", result, False)
-        self.bundle.response_sent("waist", self.call("status"), False)
+        self.bundle.action_response_sent("unrelated")
+        self.bundle.action_response_sent(self.call("status")["action_id"])
         self.assertIsNone(self.card.active.replied)
-        self.bundle.response_sent("waist", result, True)
+        self.bundle.action_response_sent(result["action_id"])
         self.plan._on_state(Feedback(result["request_id"], Feedback.IDLE, 1))
         self.settle(10)
         self.assertEqual(self.reports[0][1], "completed")
 
     def test_failed_response_stops_plan_and_prevents_false_completion(self):
         result = self.begin(reply=False)
-        self.bundle.response_sent("waist", result, False)
+        result["action_id"].write_failed = True
+        self.bundle.action_response_sent(result["action_id"])
         self.plan._on_state(Feedback(result["request_id"], Feedback.IDLE, 1))
         self.settle(10)
         self.assertEqual(self.reports[0][1], "error")
@@ -442,7 +515,7 @@ class WaistTests(unittest.TestCase):
             self.sample(1)
             self.assertFalse(self.done.wait(0.01))
         self.assertEqual(self.call("status")["state"], "stopping")
-        self.bundle.response_sent("waist", result, True)
+        self.bundle.action_response_sent(result["action_id"])
         self.settle(1)
         self.assertEqual(self.reports[0][1], "error")
 

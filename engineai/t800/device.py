@@ -3921,11 +3921,14 @@ class JointPlanPlugin:
         finally:
             self._publish_lock.release()
 
+    def _busy_locked(self) -> dict:
+        message = "joint planner is busy" if self._head_owner == "waist" else "head is busy"
+        return {"error": message, "owner": self._head_owner, "request_id": self._head_request_id}
+
     def acquire_head(self, owner: str) -> dict | None:
         with self._head_lock:
             if self._head_owner not in (None, owner):
-                return {"error": "head is busy", "owner": self._head_owner,
-                        "request_id": self._head_request_id}
+                return self._busy_locked()
             self._head_owner = owner
         return None
 
@@ -3952,7 +3955,7 @@ class JointPlanPlugin:
             return self._publish_locked(action, args, owner)
 
     def _publish_locked(self, action: str, args: dict, owner: str | None) -> dict:
-        # 先完成所有验证，再获取 head 所有权，避免验证失败导致所有权泄漏
+        # 先完成所有验证，再获取规划器所有权，避免验证失败导致所有权泄漏
         plan_payload: dict | None = None
         if action == "plan":
             indices, positions = validate_joint_positions(
@@ -3977,16 +3980,11 @@ class JointPlanPlugin:
             indices = []
         controls_head = action == "reset" or bool(set(indices) & set(T800_JOINT_GROUPS["head"]))
         owner = owner or "joint_plan"
-        # head 执行期间独占整个 planner：任何非所属请求一律拒绝，
-        # 避免非 head 关节的 plan 抬高 request_id 导致 head 被 superseded
+        # head、gesture 和 waist 共用规划器，其他请求可能抬高 request_id 抢占当前动作。
         with self._head_lock:
             # 外部 joint_plan 直接调用共享 owner="joint_plan"，持有锁时不允许重入
-            if self._head_owner == "joint_plan" and action != "cancel":
-                return {"error": "head is busy", "owner": self._head_owner,
-                        "request_id": self._head_request_id}
-            if self._head_owner not in (None, owner):
-                return {"error": "head is busy", "owner": self._head_owner,
-                        "request_id": self._head_request_id}
+            if self._head_owner not in (None, owner) or (self._head_owner == "joint_plan" and action != "cancel"):
+                return self._busy_locked()
             if controls_head:
                 self._head_owner = owner
         msg = self._request_type()

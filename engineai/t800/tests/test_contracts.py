@@ -112,12 +112,16 @@ class McpHttpContractTests(unittest.TestCase):
         content = response["result"]["content"]
         self.assertEqual({"echo": {"value": 7}}, json.loads(content[0]["text"]))
 
-    def test_tools_call_reports_response_write_outcome_for_action_ids(self):
+    def test_tools_call_reports_write_outcome_only_for_marked_admissions(self):
+        class Receipt(str):
+            response_mark = "test_admitted"
+            write_failed = False
+
         replies = Queue()
-        result = {"state": "running", "action_id": "move-1"}
+        result = {"state": "running", "action_id": Receipt("move-1")}
         bundle = types.SimpleNamespace(
             dispatch=lambda name, args: result,
-            response_sent=lambda name, reply, written: replies.put((name, reply, written)),
+            action_response_sent=lambda value: replies.put((str(value), value.write_failed)),
         )
         handler = self.server.RequestHandlerClass
         send_json = handler._send_json
@@ -128,11 +132,15 @@ class McpHttpContractTests(unittest.TestCase):
             send_json(request, status, payload)
 
         with patch.object(self.module, "_bundle", bundle):
-            self.rpc("tools/call", {"name": "move"})
-            self.assertEqual(replies.get(timeout=1), ("move", result, True))
+            response = self.rpc("tools/call", {"name": "move"})
+            self.assertEqual(json.loads(response["result"]["content"][0]["text"]), result)
+            self.assertEqual(replies.get(timeout=1), ("move-1", False))
+            result["action_id"] = "move-1"
+            self.rpc("tools/call", {"name": "status"})
+            result["action_id"] = Receipt("move-2")
             with patch.object(handler, "_send_json", fail_result_write):
                 self.rpc("tools/call", {"name": "move"})
-            self.assertEqual(replies.get(timeout=1), ("move", result, False))
+            self.assertEqual(replies.get(timeout=1), ("move-2", True))
         self.assertTrue(replies.empty())
 
     def test_gait_stable_key_survives_actual_mcp_tools_call_envelope(self):

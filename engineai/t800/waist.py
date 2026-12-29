@@ -20,9 +20,17 @@ STILL_RAD_S = 0.03
 TOLERANCE_DEG = 1.0
 SETTLE_S = 0.25
 STOP_TIMEOUT_S = 3.0
+MCP_REPLY_TIMEOUT_S = 2.0
 NO_PROGRESS_S = 1.5
 MAX_PROGRESS_STEP_DEG = 0.1
 PROGRESS_FRACTION = 0.01
+
+
+class WaistActionId(str):
+    """Only the admission reply is marked. Status and ACP carry plain strings."""
+
+    response_mark = "t800_waist_admitted"
+    write_failed = False
 
 
 @dataclass
@@ -190,7 +198,7 @@ class WaistPlugin:
                 result = {"state": "ready", "angle_deg": math.degrees(sample[0]) if sample else None,
                           "age_s": frame.get("age_sec"), "motion_enabled": self.enabled, "last_result": dict(self.last),
                           "motion": motion.get("current_motion_task"), "armed": self.armed}
-                if action == "status" and not move:
+                if action in ("info", "status") and not move:
                     blockers = self.group.blocking_outputs()
                     result["blocking_outputs"] = blockers
                     if blockers:
@@ -253,21 +261,25 @@ class WaistPlugin:
                     return plan
                 move.request_id = plan["request_id"]
                 self.active = move
-                return {"state": "accepted", "action_id": move.action_id, "request_id": move.request_id,
+                return {"state": "accepted", "action_id": WaistActionId(move.action_id), "request_id": move.request_id,
                         "target_deg": target, "duration_s": duration}
             finally:
                 if not self.active:
                     self.planner.release_head("waist")
 
-    def response_sent(self, result, written):
-        # A status response can carry the same action_id as the initial reply.
-        if result.get("state") != "accepted":
+    def response_sent(self, action_id):
+        if not isinstance(action_id, WaistActionId):
             return
         with self.admission_lock:
-            if self.active and self.active.action_id == result["action_id"]:
-                self.active.replied = written
-                if not written:
-                    self._cancel(self.active, "MCP reply failed")
+            move = self.active
+            if not move or move.action_id != action_id or move.replied is not None or move.reported:
+                return
+            move.replied = not action_id.write_failed
+            if action_id.write_failed:
+                self._cancel(move, "MCP reply failed")
+            elif move.cancelling is None and time.monotonic() - move.started > MCP_REPLY_TIMEOUT_S:
+                # A late reply can acquire the lock before the next monitor tick.
+                self._cancel(move, "MCP reply timeout")
 
     def halt(self):
         self.group.cancel_pending("waist")
@@ -317,7 +329,7 @@ class WaistPlugin:
             error = self._guard(sample, self.state.dispatch("motion_state", {}))
             if not error and move.stalled(angle, now):
                 error = "no measured progress toward waist target"
-            if move.replied is None and now - move.started > 2:
+            if move.replied is None and now - move.started > MCP_REPLY_TIMEOUT_S:
                 error = "MCP reply timeout"
             if now - move.started > move.duration + 3:
                 error = "waist target not confirmed"

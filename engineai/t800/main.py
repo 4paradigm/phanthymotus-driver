@@ -397,15 +397,11 @@ class T800DeviceBundle:
         native_config = plugins.get("native_sdk", {})
         if native_config.get("enabled", False):
             self._plugins.append(NativeSdkPlugin(native_config, namespace, ros2))
-        self._response_hooks = {
-            name: plugin.response_sent for name, plugin in instances.items()
-            if hasattr(plugin, "response_sent")
-        }
 
-    def response_sent(self, name: str, result: dict, written: bool) -> None:
-        hook = self._response_hooks.get(name)
-        if hook:
-            hook(result, written)
+    def action_response_sent(self, action_id) -> None:
+        from common.vendor_runtime import DriverBundle
+
+        DriverBundle(self._active_plugins).action_response_sent(action_id)
 
     def start_all(self) -> None:
         if self._started:
@@ -593,10 +589,9 @@ class T800DeviceBundle:
     def _pause_streams_for(self, tool_name: str, action: str) -> None:
         """An explicit motion command outranks a running policy stream.
 
-        Every motion output except audio pauses the stream-shaped cards first;
-        no list of "actions that touch the head" to keep in sync. A stream whose
-        release failed stays `motion_active()`, so the gate that follows refuses
-        the explicit command instead of letting two writers fight.
+        A plugin with pauses_streams_after_admission validates and reserves
+        its output before calling this method. A failed release keeps the
+        stream motion_active(), blocking publication by the new writer.
         """
         if tool_name in self._NON_JOINT_OUTPUTS:
             return
@@ -778,17 +773,24 @@ def make_handler():
                 elif method == "tools/list":
                     ok({"tools": _bundle.get_all_tools()})
                 elif method == "tools/call":
+                    from common.vendor_runtime import marked_strings
+
                     name = params.get("name", "")
                     result = _bundle.dispatch(name, params.get("arguments") or {})
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
+                        marked = marked_strings(result)
                         written = False
                         try:
                             written = ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]})
                         finally:
-                            if isinstance(result, dict) and result.get("action_id"):
-                                _bundle.response_sent(name, result, written)
+                            for action_id in marked:
+                                # Preserve the shared one-argument hook. T800
+                                # motion receipts also need to detect failed writes.
+                                if not written and hasattr(action_id, "write_failed"):
+                                    action_id.write_failed = True
+                                _bundle.action_response_sent(action_id)
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

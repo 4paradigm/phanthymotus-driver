@@ -119,7 +119,7 @@ Gesture/Head 的 planner cancel 无论发布
 | action | 输入与结果 |
 |---|---|
 | `start` | 启动画布时可调用。仅在配置允许时置 `armed=true`，本身不发运动指令 |
-| `status` | 空闲时有有效实测则为 ready，缺失或过期返回 unavailable 和 `angle_deg=null`。运动限制见 `blocked`，另见 `age_s`、`armed`、`motion` 和 `last_result` |
+| `status` / `info` | 空闲时有有效实测则为 ready，插件关闭或实测缺失、过期返回 unavailable。无有效实测时 `angle_deg=null`。运动限制见 `blocked`，另见 `age_s`、`armed`、`motion` 和 `last_result` |
 | `set_angle` | `angle_deg` 以直立零位为基准，正向沿 J12 正轴。目标 ±30° 以内，需布尔值 `confirm=true` |
 | `center` | 同样需 `confirm=true`，仅将 J12 转到 0° |
 | `stop` | 解除使能，按本卡 request_id 取消，无自动回正。stopping 表示仍在等待停稳，失败可重试 |
@@ -128,7 +128,8 @@ Gesture/Head 的 planner cancel 无论发布
 平均速度限制在 10°/s 以内，实际规划时长随受理结果返回。峰值取决于原生规划器。
 启动要求 `lower_body_balance`、腿部各关节速度绝对值 ≤0.2 rad/s、腰部静止，
 执行中检查姿态（倾角 ≤8°）、电源、电机和反馈时效。先结束遥操、步行、回放和其他规划，
-有效指令会暂停头部跟随。现场还须排除独立于本 Driver 的控制源。
+腰卡通过初检并取得规划器后才暂停头部跟随，发布前复查控制权、停止请求及反馈。
+现场还须排除独立于本 Driver 的控制源。
 目标误差超过 1° 时，实测距离每缩短初始行程的 1%（最多 0.1°）重置进展计时。
 连续 1.5 秒无此进展则请求取消并报错。停止、中断或执行故障后需重新 `start`。
 
@@ -136,7 +137,9 @@ Gesture/Head 的 planner cancel 无论发布
 首次收到非零时间戳后，重复、回退或归零的帧均无法刷新腰角。来源时钟重置时，
 需先核实实际停稳和控制权，再恢复时钟或按现场安排重启 Driver。
 
-受理返回 `action_id` 和 `request_id`。收到同号 IDLE 及执行或充分进度证据后，
+受理返回 `action_id` 和 `request_id`。仅此回复携带公共运行时的动作标记。
+为限制调用方可能未知的运动，MCP 回复写入失败或从规划开始 2 秒仍未确认写入时，
+按本卡请求号取消。写入成功只说明本地发送完成。收到同号 IDLE 及执行或充分进度证据后，
 需连续 0.25 秒获得新鲜腰角（年龄 ≤0.2 秒、误差 ≤1°、速度绝对值 ≤0.03 rad/s）
 才通过 ACP 报 completed。取消可在中间角度停稳。EXITING 和 STATUS_DISABLED 按异常处理，
 实测停稳后交还规划器。停止 3 秒仍未确认时上报一次 error，继续阻止冲突动作。
