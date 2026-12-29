@@ -1,11 +1,13 @@
 """Check camera lifecycle, metadata and framing without opening a device."""
 
 import importlib.util
+import json
 import os
 import sys
 import tempfile
 import time
 import unittest
+from io import BytesIO
 from pathlib import Path
 from threading import Event, Lock
 from types import SimpleNamespace
@@ -14,7 +16,7 @@ from unittest.mock import Mock, patch
 import yaml
 
 from common.camera_info import parse
-from common.vendor_runtime import DriverBundle
+from common.vendor_runtime import DriverBundle, make_handler
 from primebot.q1.camera_calibration import load_calibration
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -156,8 +158,24 @@ class CameraLifecycleTest(unittest.TestCase):
             raw.stop()
             worker.reset_mock()
             requested = CameraRgbCard("test", ros, dict(cfg, rectify=True))
-            with self.assertRaisesRegex(RuntimeError, "Dockerfile.rectify"):
+            with self.assertRaisesRegex(ValueError, "Dockerfile.rectify"):
                 requested.dispatch("start", {})
+            # Exercise the real tools/call error mapping without opening a port.
+            rpc = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": "camera_rgb", "arguments": {"action": "start"}}}).encode()
+            bundle = DriverBundle([requested])
+            handler_type = make_handler(lambda: bundle, "test", "test")
+            handler = handler_type.__new__(handler_type)
+            handler.path = "/mcp"
+            handler.headers = {"Content-Length": str(len(rpc))}
+            handler.rfile = BytesIO(rpc)
+            handler.send_json = Mock()
+            with patch("traceback.print_exc") as trace:
+                handler.do_POST()
+            trace.assert_not_called()
+            error = handler.send_json.call_args.args[1]["error"]
+            self.assertEqual(error["code"], -32602)
+            self.assertIn("Dockerfile.rectify", error["message"])
             worker.assert_not_called()
             info = requested.info()
             self.assertFalse(info["available"])

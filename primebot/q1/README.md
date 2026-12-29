@@ -644,7 +644,7 @@ on that same frame without an extra asynchronous decoder or nearest-neighbour re
 at the final resolution. If the calibration requires correction but the image lacks
 OpenCV or the map fails to initialize, the RGB card stays idle with
 `calibration_status=rectification_failed`. Switch to the derivative or disable
-correction and reload the driver config. Missing or invalid calibration still permits
+correction in the config, then restart the Q1 driver. Missing or invalid calibration still permits
 an uncalibrated preview with `intrinsics_error=camera_intrinsics_missing`.
 Refresh consumers that cache camera information after any change of geometry.
 

@@ -242,7 +242,7 @@ class CameraRgbCard:
         if doc and self.rectify and any(doc["distortion_coefficients"]["data"]):
             try:
                 self.rectifier = Rectifier(doc)
-            except (RuntimeError, ValueError) as exc:
+            except ValueError as exc:
                 doc, status = None, "rectification_failed"
                 self.rectification_error = str(exc)
         self.calibration = doc, status
@@ -283,7 +283,7 @@ class CameraRgbCard:
             self.last_header_ns = 0
             self._load_optics()
             if self.rectification_error:
-                raise RuntimeError(self.rectification_error)
+                raise ValueError(self.rectification_error)
             self.stopping.clear()
             self.thread = Thread(target=self._stream, name="q1-camera-rgb", daemon=True)
             self.thread.start()
