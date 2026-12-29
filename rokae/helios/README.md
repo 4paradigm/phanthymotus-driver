@@ -172,6 +172,8 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 ### 只读联调 Navi 底盘速度 `loco_servo`
 
+**预览范围比 Helios 随包的实动配置更宽。** `common/control/navi_preview.py` 为跨机型比较接线、方向和限幅选用统一测试范围，未按底盘规格或实测制动距离标定。Helios 随包 `config.yaml` 中，定时移动路径的 `relative_max_linear_m_s` 为 0.3 m/s，`relative_max_angular_deg_s` 为 30°/s（约 0.524 rad/s）。例如 0.4 m/s 可在预览中出现，已超过随包实动配置的线速度上限。对照 `base_drive` 时须另查实际挂载和控制条件，预览不能证明该指令可实动。
+
 > **预览会限制 Navi 的输出。** 启动时 Navi 读取这张卡的预览限值（`limits_source=preview_policy`）。前后速度上限为 0.5 m/s，横向默认禁用时为 0，允许横移时为 0.3 m/s，偏航角速度上限为 0.75 rad/s。这些数值只用于联调，不能作为实动参数。请把 `cmd` 单独接到预览卡，确认没有实动卡订阅同一话题。换卡前先停止项目并断开预览连线。
 
 用于核对接线、速度单位和反馈时效。此卡只订阅 Core 的速度话题，读取 `loco_state` 已有缓存。它不申请控制权，不启动额外的 SDK 进程，不调用 `base_drive` 或 `loco_relative_move`。**暂停或停止预览不会刹车**，也不会打断其他卡片。

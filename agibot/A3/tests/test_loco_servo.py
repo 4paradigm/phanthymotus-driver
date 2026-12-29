@@ -134,6 +134,15 @@ def test_preview_respects_disablement(settings):
         assert plugins["joints"].nodes.leg_velocity is None
 
 
+def test_explicit_preview_request_explains_parent_disablement(capsys):
+    plugins, transport = build(loco={"enabled": False}, loco_servo={"enabled": True})
+    assert "loco_servo" not in plugins and not transport.calls
+    log = capsys.readouterr().out
+    assert "[loco_servo]" in log and "plugins.loco.enabled" in log
+    build(loco={"enabled": False}, loco_servo={"enabled": False})
+    assert "[loco_servo]" not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("settings", [{}, {"loco_servo": {"enabled": True}}])
 def test_preview_needs_no_command_wrapper_but_motion_cards_still_do(settings):
     with td.missing_ros_module("ros2_plugin_proto.msg"):
@@ -274,10 +283,11 @@ def odometry():
     nodes.robot.get_clock = Mock()
     nodes.robot.get_clock.return_value.now.return_value.nanoseconds = 2_000_000_000
 
-    def receive(*, stamp_ns=1_950_000_000, vx=.1, vy=-.08, wz=.2):
+    def receive(*, stamp_ns=1_950_000_000, vx=.1, vy=-.08, wz=.2,
+                frames=("odom", "pelvis"), stamp_parts=None):
         msg = td.FakeMsg()
-        msg.header.frame_id, msg.child_frame_id = "odom", "pelvis"
-        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns, 10**9)
+        msg.header.frame_id, msg.child_frame_id = frames
+        msg.header.stamp.sec, msg.header.stamp.nanosec = stamp_parts or divmod(stamp_ns, 10**9)
         q = msg.pose.pose.orientation
         q.w, q.x, q.y, q.z = 1., 0., 0., 0.
         msg.twist.twist.linear.x, msg.twist.twist.linear.y = vx, vy
@@ -330,7 +340,30 @@ def test_identical_odometry_stamp_does_not_refresh_age(odometry):
         clock.monotonic.return_value = 10.5
         duplicate = receive()
         assert duplicate["status"] == "stale" and duplicate["age_ms"] == 550
+        assert duplicate["axes"]["vx"]["value"] == .1
         assert receive(stamp_ns=1_960_000_000)["status"] == "fresh"
+
+
+@pytest.mark.parametrize(("fields", "status"), [
+    ({"stamp_parts": (0, 1_960_000_000)}, "invalid"),
+    ({"stamp_ns": 2_010_000_000}, "invalid"),
+    ({"frames": ("odom", "")}, "invalid"),
+    ({"frames": ("odom", "odom")}, "invalid"),
+    ({"vx": -.2}, "conflict"),
+    ({"stamp_ns": 1_940_000_000}, "conflict"),
+])
+def test_invalid_frame_never_reports_plausible_velocities(odometry, fields, status):
+    receive, _ = odometry
+    assert receive()["status"] == "fresh"
+    bad = receive(wz=1., **fields)
+    for sample in (bad, receive()):  # the last good sequence cannot clear the fault
+        assert sample["status"] == status and sample["standstill"] is None
+        assert set(sample["axes"]) == {"vx", "vy", "wz"}
+        for axis in sample["axes"].values():
+            assert axis["value"] is None and axis["status"] == status
+            assert axis["unit"] and axis["card_limits"]
+    recovered = receive(stamp_ns=1_970_000_000)
+    assert recovered["status"] == "fresh" and recovered["axes"]["vx"]["value"] == .1
 
 
 def test_replayed_or_conflicting_feedback_does_not_become_fresh(odometry):

@@ -7521,6 +7521,8 @@ def build_plugins(config, namespace, ros2):
         # The preview reads Core text and leg odometry, never command wrappers.
         if nodes.leg_velocity is not None:
             plugins["loco_servo"] = build_preview(nodes)
+    elif isinstance(plugins_cfg.get("loco_servo"), dict) and plugins_cfg["loco_servo"].get("enabled") is True:
+        print("[loco_servo] 未注册只读预览，底盘总开关 plugins.loco.enabled 未开启", flush=True)
     if enabled("mc_mode"):
         # mc_mode brings loco to a stop before any posture switch.
         plugins["mc_mode"] = McModePlugin(nodes, loco=plugins.get("loco"))

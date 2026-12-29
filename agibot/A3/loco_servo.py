@@ -57,9 +57,13 @@ class LegVelocityFeedback:
             state = "stale"
         axes = {}
         for (axis, (low, high)), value in zip(self._limits.items(), values):
-            valid = type(value) in (int, float) and math.isfinite(value)
-            condition = ("missing" if value is None else "invalid" if not valid else
-                         "over_limit" if not low <= value <= high else "in_range")
+            if state in ("invalid", "conflict"):
+                # Bad timestamps, frames or replays invalidate the entire twist.
+                valid, condition = False, state
+            else:
+                valid = type(value) in (int, float) and math.isfinite(value)
+                condition = ("missing" if value is None else "invalid" if not valid else
+                             "over_limit" if not low <= value <= high else "in_range")
             axes[axis] = {"value": value if valid else None, "unit": "rad/s" if axis == "wz" else "m/s",
                           "status": condition, "card_limits": [low, high]}
         if not state:

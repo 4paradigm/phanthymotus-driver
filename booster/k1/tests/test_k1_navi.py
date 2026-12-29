@@ -103,8 +103,10 @@ def test_manifest_and_default_bundle(k1):
     ("loco_servo", {"enabled": "false"}, False),
     ("loco", None, True), ("loco", {}, True),
     ("loco", {"enabled": False}, False),
+    ("loco", {"enabled": "false"}, False), ("loco", {"enabled": 1}, False),
+    ("loco", [], False),
 ])
-def test_old_config_and_explicit_disable(k1, plugin, config, shown):
+def test_old_config_and_explicit_disable(k1, plugin, config, shown, capsys):
     if config is None:
         del k1.cfg["plugins"][plugin]
     else:
@@ -114,6 +116,8 @@ def test_old_config_and_explicit_disable(k1, plugin, config, shown):
     assert (servo(b, "info") is not None) == shown
     if plugin == "loco":
         assert "loco" not in {t["name"] for t in b.get_all_tools()}
+        log = capsys.readouterr().out
+        assert ("plugins.loco.enabled" in log and "loco_servo" in log) == (not shown)
 
 
 def test_no_state_or_robot(k1):

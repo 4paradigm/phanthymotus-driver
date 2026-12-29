@@ -396,6 +396,77 @@ class AdamNaviTests(unittest.TestCase):
                 self.assertIsNone(node.motion_feedback()["vx_m_s"])
                 self.assertIsNone(node.motion_feedback()["vy_m_s"])
 
+    def test_fixed_float_arrays_match_the_odometer_and_preserve_tick_order(self):
+        import ctypes
+
+        class Motor(ctypes.Structure):
+            _fields_ = [("q", ctypes.c_float)]
+
+        node = self.bundle()._tool_map["leg_odometry"]._node
+        node.set_active(True)
+        with patch.object(device, "time") as clock:
+            for index, tick in enumerate((10, 11, 9)):
+                clock.monotonic.return_value = clock.time.return_value = 10. + .02 * index
+                packet = state(tick, pitch=.005 * index)
+                packet.motor_state = (Motor * 31)(*(Motor(m.q) for m in packet.motor_state))
+                packet.imu_state.quaternion = (ctypes.c_float * 4)(1., 0., 0., 0.)
+                packet.imu_state.gyroscope = (ctypes.c_float * 3)(0., 0., -.25)
+                node.update_state(packet)
+                data = node.motion_feedback()
+                json.dumps(data, allow_nan=False)
+                if index == 1:
+                    planar = node._leg_odom.latest_planar()
+                    self.assertGreater(planar[0], 0.)
+                    self.assertEqual((data["vx_m_s"], data["vy_m_s"]), planar)
+                    self.assertEqual(data["wz_rad_s"], -.25)
+                    self.assertEqual(data["quaternion_wxyz"], (1., 0., 0., 0.))
+            self.assertEqual(data["status"], "out_of_order_tick")
+            self.assertTrue(all(data[k] is None for k in ("vx_m_s", "vy_m_s", "wz_rad_s")))
+        self.assertFalse(self.writer.mock_calls or self.grpc.mock_calls)
+
+    def test_preview_reads_only_fixed_indices_and_never_coerces_malformed_arrays(self):
+        class Indexed:
+            def __init__(self, values, size):
+                self.values, self.size = values, size
+
+            def __len__(self):
+                return self.size
+
+            def __getitem__(self, index):
+                if type(index) is not int or not 0 <= index < len(self.values):
+                    raise AssertionError("unexpected slice or extra read")
+                return self.values[index]
+
+            def __iter__(self):
+                raise AssertionError("unbounded iteration")
+
+        feedback = device.AdamFeedback()
+        packet = state(1)
+        packet.motor_state = Indexed(packet.motor_state[:12], 1000000)
+        packet.imu_state.quaternion = Indexed([1., 0., 0., 0.], 4)
+        packet.imu_state.gyroscope = Indexed([0., 0., .25], 3)
+
+        def read():
+            packet.tick += 1
+            feedback.update(packet, 1., 1000, odom_enabled=True, planar=(.1, .2))
+            return feedback.snapshot(1., active=True)
+
+        self.assertIsNone(read()["vx_m_s"])
+        self.assertEqual(read()["vx_m_s"], .1)
+        for invalid in ("123", b"123", {0: 0, 1: 0, 2: 1}, {0, 1, 2}, iter([0, 0, 1]),
+                        [0, 0], [0, 0, 1, 2], [0, 0, True], [0, 0, ".25"], [0, 0, [.25]],
+                        [0, 0, float("inf")], [0, 0, float("nan")]):
+            packet.imu_state.gyroscope = invalid
+            self.assertEqual(read()["wz_status"], "invalid_gyro")
+        packet.imu_state.gyroscope = (0, 0, .25)
+        for invalid in (dict(enumerate(state(1).motor_state)), state(1).motor_state[:11],
+                        [SimpleNamespace(q=True)] * 12, [SimpleNamespace(q=[1.])] * 12):
+            packet.motor_state = invalid
+            data = read()
+            self.assertEqual(data["linear_status"], "invalid_leg_angles")
+            self.assertIsNone(data["vx_m_s"])
+            self.assertEqual(data["wz_rad_s"], .25)
+
     def test_axes_remain_independent_when_imu_or_legs_degrade(self):
         node = self.bundle()._tool_map["leg_odometry"]._node
         node.set_active(True)

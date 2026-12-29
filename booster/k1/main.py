@@ -76,7 +76,8 @@ class K1DeviceBundle:
             self._plugins.append(CameraPlugin(plugins_cfg["camera"], namespace, executor, robot))
             print("[bundle] CameraPlugin loaded")
 
-        if plugins_cfg.get("loco", {}).get("enabled", False):
+        loco = plugins_cfg.get("loco", {})
+        if isinstance(loco, dict) and loco.get("enabled", False) is True:
             from device import LocoPlugin
             self._plugins.append(LocoPlugin(plugins_cfg["loco"], namespace, executor, robot))
             print("[bundle] LocoPlugin loaded")
@@ -84,8 +85,10 @@ class K1DeviceBundle:
         # The read-only preview has no dependency on the motion plugin.
         # Keep it visible in legacy configs but honor either explicit opt-out.
         preview = plugins_cfg.get("loco_servo", {})
-        if (isinstance(preview, dict) and preview.get("enabled", True) is True
-                and plugins_cfg.get("loco", {}).get("enabled", True) is True):
+        preview_enabled = isinstance(preview, dict) and preview.get("enabled", True) is True
+        if preview_enabled and not (isinstance(loco, dict) and loco.get("enabled", True) is True):
+            print("[bundle] plugins.loco.enabled 已关闭或配置无效，未注册 K1 loco_servo")
+        elif preview_enabled:
             from common.control.navi_preview import NaviPreview, ros_subscription
             from k1_feedback import K1Feedback
             feedback = state.feedback if state else K1Feedback("state_disabled").info

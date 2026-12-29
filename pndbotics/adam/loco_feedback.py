@@ -1,21 +1,38 @@
 """Read-only Adam rt/lowstate diagnostics, owned by the state node's lock."""
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Set
+from numbers import Real
 
 from leg_odometry import MAX_DT_S, normalize_quaternion
 
 
-def _vector(values, size):
-    if (not isinstance(values, Sequence) or isinstance(values, (str, bytes, bytearray))
-            or len(values) != size):
+def _vector(values, size, *, motors=False):
+    # Typed arrays need not register as Sequence or support slicing. Read
+    # only the fixed IMU layout or the first twelve leg joints, once each.
+    if isinstance(values, (str, bytes, bytearray, Mapping, Set)):
         return None
     try:
-        if all(type(v) in (int, float) and math.isfinite(v) for v in values):
-            return tuple(values)
-    except OverflowError:
-        pass
-    return None
+        count = len(values)
+        if count < size or (not motors and count != size):
+            return None
+        result = []
+        for index in range(size):
+            item = values[index]
+            value = item.q if motors else item
+            if type(value) not in (int, float):
+                # NumPy scalars must become native numbers for JSON. Exclude
+                # booleans, complex and time dtypes, and nested arrays.
+                kind = getattr(getattr(value, "dtype", None), "kind", None)
+                if kind not in ("i", "u", "f") or not isinstance(value, Real):
+                    return None
+                value = float(value)
+            if not math.isfinite(value):
+                return None
+            result.append(value)
+        return tuple(result)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError, NotImplementedError):
+        return None
 
 
 class AdamFeedback:
@@ -63,10 +80,7 @@ class AdamFeedback:
         if not odom_enabled:
             return
 
-        motors = getattr(state, "motor_state", None)
-        angles = None
-        if isinstance(motors, Sequence) and len(motors) >= 12:
-            angles = _vector([getattr(m, "q", None) for m in motors[:12]], 12)
+        angles = _vector(getattr(state, "motor_state", None), 12, motors=True)
         if angles is None or self._quat is None:
             self._linear = "invalid_leg_angles" if angles is None else "invalid_quaternion"
             return
