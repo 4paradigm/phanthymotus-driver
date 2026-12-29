@@ -393,3 +393,30 @@ def test_smart_spatial_clears_target_only_when_stopped(reply):
     else:
         spatial._node.set_nav_target.assert_called_once_with(None)
     spatial._client.PauseNav.assert_not_called()
+
+
+@pytest.mark.parametrize("same_goal", [False, True])
+def test_late_wait_cannot_take_over_replacement_or_resumed_goal(monkeypatch, same_goal):
+    second = "A" if same_goal else "B"
+    transition = (["pause_nav", "resume_nav"] if same_goal else
+                  ["stop_nav", {"method": "navigate_to", "action_id": second}])
+    replies, slam, _ = run_commands(monkeypatch, [
+        {"method": "navigate_to", "action_id": "A"}, *transition,
+        {"method": "wait_nav_done", "action_id": "A", "wait_generation": 0, "stall_timeout": .15},
+        {"method": "wait_nav_done", "action_id": second, "wait_generation": int(same_goal)},
+        "get_state", "pause_nav", "get_state",
+    ])
+    assert replies[3].get("status") == ("wait_superseded" if same_goal else "replaced")
+    assert replies[4]["status"] == "paused" and replies[4]["action_id"] == second
+    assert replies[5]["state"] == "navigating"
+    assert replies[7]["state"] == "nav_paused"
+    assert replies[7]["navigation"]["action_id"] == second
+    assert slam.ResumeNav.call_count == int(same_goal)
+
+
+def test_wait_after_terminal_stop_is_not_silently_discarded(monkeypatch):
+    replies, _, _ = run_commands(monkeypatch, [
+        {"method": "navigate_to", "action_id": "A"}, "stop_nav",
+        {"method": "wait_nav_done", "action_id": "A", "wait_generation": 0},
+    ])
+    assert replies[2].get("status") == "stopped"

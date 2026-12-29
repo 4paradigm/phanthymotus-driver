@@ -332,8 +332,11 @@ class G1DeviceBundle:
 
         if plugins_cfg.get("slam", {}).get("enabled", False):
             from device import SpatialPlugin
-            self._plugins.append(SpatialPlugin(plugins_cfg["slam"], namespace, executor, slam_client, smart_motion=smart_motion))
+            legacy_spatial = SpatialPlugin(plugins_cfg["slam"], namespace, executor, slam_client, smart_motion=smart_motion)
+            self._plugins.append(legacy_spatial)
             print("[bundle] SpatialPlugin loaded")
+        else:
+            legacy_spatial = None
 
         if plugins_cfg.get("controlled_spatial", {}).get("enabled", False):
             controlled_cfg = dict(plugins_cfg["controlled_spatial"])
@@ -344,7 +347,11 @@ class G1DeviceBundle:
                 print("[bundle] ControlledSpatialPlugin loaded (isolated process)")
             else:
                 from controlled_spatial import ControlledSpatialPlugin
-                self._plugins.append(ControlledSpatialPlugin(controlled_cfg, namespace, executor, slam_client, smart_motion=smart_motion))
+                controlled = ControlledSpatialPlugin(controlled_cfg, namespace, executor, slam_client, smart_motion=smart_motion)
+                if legacy_spatial is not None and smart_motion is not None:
+                    legacy_spatial.set_shared_navigation(controlled.navigate_from_peer,
+                                                         controlled.control_smart_nav)
+                self._plugins.append(controlled)
                 print("[bundle] ControlledSpatialPlugin loaded")
 
         if plugins_cfg.get("controlled_spatial_map", {}).get("enabled", False):

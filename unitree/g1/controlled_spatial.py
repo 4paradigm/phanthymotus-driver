@@ -355,6 +355,7 @@ class _NavWatch(NamedTuple):
     target: str
     stall_timeout: float
     pose: dict
+    generation: int = 0
 
 
 class ControlledSpatialPlugin:
@@ -392,9 +393,9 @@ class ControlledSpatialPlugin:
         self._nav_watch = None
         self._last_db_map_status: str | None = None
         self._lock = threading.Lock()
-        # Serialize fallback goal replacement against a stale waiter's PauseNav.
-        # Do not hold the pose lock across either RPC.
-        self._fallback_nav_lock = threading.Lock()
+        # Serialize goal admission through both cards, including installation
+        # of the watch. Never hold the pose lock across a motion RPC.
+        self._nav_submit_lock = threading.Lock()
 
         # Subscribe DDS for pose updates
         self._dds_subs = []
@@ -592,13 +593,14 @@ class ControlledSpatialPlugin:
         # Force stop-on-obstacle mode. A rejected handoff leaves the prior
         # target, arrival event and completion owner intact.
         if self._smart_motion:
-            result = self._smart_motion.navigate_to(x, y, yaw, tag_name, speed=speed, mode=1,
-                                                    action_id=action_id)
-            if result.get("status") != "navigating":
-                return result
-            previous = accept_target()
+            with self._nav_submit_lock:
+                result = self._smart_motion.navigate_to(x, y, yaw, tag_name, speed=speed, mode=1,
+                                                        action_id=action_id)
+                if result.get("status") != "navigating":
+                    return result
+                previous = accept_target()
         else:
-            with self._fallback_nav_lock:
+            with self._nav_submit_lock:
                 code, resp = self._client.NavigateTo(x, y, 0, 0, 0, math.sin(yaw / 2),
                                                      math.cos(yaw / 2), speed=speed, mode=1)
                 if type(code) is not int or code != 0:
@@ -620,25 +622,40 @@ class ControlledSpatialPlugin:
 
     def _start_watch(self, watch):
         def wait():
-            self._acp_wait_nav(*watch, watch=watch)
+            self._acp_wait_nav(watch.action_id, watch.target, watch.stall_timeout, watch.pose, watch=watch)
         threading.Thread(target=wait, daemon=True).start()
 
-    def _control_smart_nav(self, action):
+    def navigate_from_peer(self, *target):
+        """The legacy spatial card cannot replace a tracked or paused goal."""
+        if not self._nav_submit_lock.acquire(blocking=False):
+            return {"error": "正在提交导航目标，拒绝并发接管"}
+        try:
+            with self._lock:
+                if self._nav_watch is not None or self._nav_action_id is not None:
+                    return {"error": "已有受控导航目标，请先停止原任务或等待结束"}
+            return self._smart_motion.navigate_to(*target)
+        finally:
+            self._nav_submit_lock.release()
+
+    def control_smart_nav(self, action):
+        if action not in ("resume_nav", "stop_nav"):
+            return {"error": "Unknown navigation control"}
         with self._lock:
             watch = self._nav_watch
         result = self._smart_motion.resume_nav() if action == "resume_nav" else self._smart_motion.stop_nav()
+        expected = "resumed" if action == "resume_nav" else "stopped"
+        if result.get("error") or result.get("status") != expected:
+            return result
         with self._lock:
             if watch is None or self._nav_watch is not watch or self._nav_action_id != watch.action_id:
                 return result
             if result.get("status") == "resumed":
                 # The prior pause reply can arrive after resume. Retain the
                 # action ID but let only the new waiter report completion.
-                self._nav_watch = resumed = watch._replace()
-            elif result.get("status") == "stopped":
+                self._nav_watch = resumed = watch._replace(generation=watch.generation + 1)
+            else:
                 self._nav_watch = self._nav_action_id = None
                 resumed = None
-            else:
-                return result
         if resumed is not None:
             self._start_watch(resumed)
         else:
@@ -664,18 +681,22 @@ class ControlledSpatialPlugin:
         # The main process DDS callback for ctrl_info.is_arrived is unreliable
         # (SLAM service never publishes ctrl_info in practice).
         if self._smart_motion:
-            result = self._smart_motion.wait_nav_done(stall_timeout=stall_timeout)
+            result = self._smart_motion.wait_nav_done(
+                stall_timeout=stall_timeout, action_id=action_id,
+                wait_generation=watch.generation if watch is not None else 0)
             elapsed = round(time.time() - t0, 1)
             status = result.get("status", "error")
             with self._lock:
                 if self._nav_action_id != action_id or self._nav_watch is not watch:
                     return
-                if status == "paused":
+                if status in ("paused", "wait_superseded"):
+                    # An old wait can return before the resume caller installs
+                    # its successor. Only the latter may complete this action.
                     # Core's /api/acp/complete always releases the barrier.
                     # The worker reports progress via nav_paused and stop_move.
                     return
                 self._nav_watch = self._nav_action_id = None
-            if status == "stopped":
+            if status in ("stopped", "replaced"):
                 _acp_notify(action_id, "cancelled", {"target": target, "elapsed": elapsed})
             elif status == "arrived":
                 _acp_notify(action_id, "completed", {
@@ -770,7 +791,7 @@ class ControlledSpatialPlugin:
 
             if time.time() - last_move_time > stall_timeout:
                 reason = f"stall_timeout ({stall_timeout}s)"
-                with self._fallback_nav_lock:
+                with self._nav_submit_lock:
                     if not retire()[0]:
                         return
                     if self._client:
@@ -1014,7 +1035,7 @@ class ControlledSpatialPlugin:
                         last_pose = current_pose
 
                 if time.time() - stall_start > stall_timeout:
-                    with self._fallback_nav_lock:
+                    with self._nav_submit_lock:
                         result = progress()
                         if result:
                             return result
@@ -1031,13 +1052,13 @@ class ControlledSpatialPlugin:
 
         elif action == "resume_nav":
             if self._smart_motion:
-                return self._control_smart_nav(action)
+                return self.control_smart_nav(action)
             code, resp = self._client.ResumeNav()
             return {"status": "resumed"} if type(code) is int and code == 0 else _rpc_error("ResumeNav", code, resp)
 
         elif action == "stop_nav":
             if self._smart_motion:
-                return self._control_smart_nav(action)
+                return self.control_smart_nav(action)
             code, resp = self._client.PauseNav()
             return {"status": "stopped"} if type(code) is int and code == 0 else _rpc_error("PauseNav", code, resp)
 

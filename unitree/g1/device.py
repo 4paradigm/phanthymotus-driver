@@ -3704,6 +3704,12 @@ class _SlamInfoNode(Node):
 
 class SpatialPlugin:
     PREFIX = "spatial"
+    _shared_navigate = _shared_control = None
+
+    def set_shared_navigation(self, navigate, control):
+        """Use the completion owner when both plugins share SmartMotion."""
+        self._shared_navigate = navigate
+        self._shared_control = control
 
     def __init__(self, plugin_config: dict, namespace: str, executor, slam_client, smart_motion=None):
         self._client = slam_client
@@ -4025,7 +4031,8 @@ class SpatialPlugin:
 
             # Route through SmartMotion safety harness
             if self._smart_motion:
-                result = self._smart_motion.navigate_to(poi["x"], poi["y"], yaw, tag_name)
+                navigate = self._shared_navigate or self._smart_motion.navigate_to
+                result = navigate(poi["x"], poi["y"], yaw, tag_name)
                 if "error" not in result:
                     self._node.set_nav_target(tag_name)
                 return result
@@ -4046,7 +4053,8 @@ class SpatialPlugin:
 
             # Route through SmartMotion safety harness
             if self._smart_motion:
-                result = self._smart_motion.navigate_to(x, y, yaw)
+                navigate = self._shared_navigate or self._smart_motion.navigate_to
+                result = navigate(x, y, yaw)
                 if "error" not in result:
                     self._node.set_nav_target(f"({x:.1f}, {y:.1f})")
                 return result
@@ -4061,7 +4069,9 @@ class SpatialPlugin:
             return {"error": f"NavigateTo failed, code={code}", "response": resp}
 
         elif action in ("pause_nav", "resume_nav", "stop_nav"):
-            if self._smart_motion:
+            if self._shared_control is not None and action in ("resume_nav", "stop_nav"):
+                result = self._shared_control(action)
+            elif self._smart_motion:
                 result = getattr(self._smart_motion, action)()
             else:
                 method = "ResumeNav" if action == "resume_nav" else "PauseNav"

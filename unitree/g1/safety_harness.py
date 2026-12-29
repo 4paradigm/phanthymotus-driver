@@ -174,9 +174,9 @@ class SmartMotionProxy:
     def stop_nav(self) -> dict:
         return self._call("stop_nav")
 
-    def wait_nav_done(self, stall_timeout: float = 60) -> dict:
-        return self._call("wait_nav_done", stall_timeout=stall_timeout,
-                          timeout=stall_timeout + 30)
+    def wait_nav_done(self, stall_timeout: float = 60, *, action_id=None, wait_generation=0) -> dict:
+        return self._call("wait_nav_done", stall_timeout=stall_timeout, action_id=action_id,
+                          wait_generation=wait_generation, timeout=stall_timeout + 30)
 
     def get_state(self) -> dict:
         return self._call("get_state")
@@ -946,6 +946,8 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
         with motion.lock:
             if state != MotionState.NAV_PAUSED or nav_cmd is not target or nav_stop_unconfirmed(target):
                 return {"error": "Navigation changed during ResumeNav"}
+            if target.get("action_id"):
+                target["wait_generation"] = target.get("wait_generation", 0) + 1
             state = MotionState.NAVIGATING
         publish_event("nav_resumed", {})
         return {"status": "resumed"}
@@ -1091,7 +1093,21 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
             elif method == "stop_nav":
                 result = do_stop_nav(explicit=True)
             elif method == "wait_nav_done":
-                result = handle_wait_nav_done(cmd.get("stall_timeout", 60))
+                # A delayed ACP waiter must not claim the next target, or
+                # the same target after it has been explicitly resumed.
+                expected = cmd.get("action_id")
+                with motion.lock:
+                    current = nav_cmd or {}
+                    current_id = current.get("action_id")
+                    generation = current.get("wait_generation", 0)
+                if expected is not None and current and current_id != expected:
+                    result = {"status": "replaced", "action_id": expected}
+                elif expected is not None and current and generation > cmd.get("wait_generation", 0):
+                    result = {"status": "wait_superseded", "action_id": expected, "terminal": False}
+                elif expected is not None and current and generation != cmd.get("wait_generation", 0):
+                    result = {"error": "Unknown navigation wait generation"}
+                else:
+                    result = handle_wait_nav_done(cmd.get("stall_timeout", 60))
             elif method == "get_state":
                 result = handle_get_state()
             elif method == "start_mapping":

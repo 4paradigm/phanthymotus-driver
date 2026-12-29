@@ -80,6 +80,7 @@ def test_only_accepted_handoff_spawns_arrival_waiter(spatial, monkeypatch, actio
     plugin._smart_motion.navigate_to.return_value = ({"status": "navigating"} if accepted else
                                                      {"error": "PauseNav failed"})
     plugin._lock = threading.Lock()
+    plugin._nav_submit_lock = threading.Lock()
     plugin._nav_action_id = None
     plugin._nav_watch = None
     plugin._nav_arrived = threading.Event()
@@ -104,7 +105,7 @@ def test_stall_does_not_claim_cancellation(spatial, monkeypatch, code):
     plugin._smart_motion = plugin._nav_target_pose = None
     plugin._nav_error = None
     plugin._lock = threading.Lock()
-    plugin._fallback_nav_lock = threading.Lock()
+    plugin._nav_submit_lock = threading.Lock()
     plugin._get_pose = Mock(return_value=None)
     plugin._arrived_at = Mock(return_value=None)
     plugin._client = Mock()
@@ -121,10 +122,10 @@ def test_stall_does_not_claim_cancellation(spatial, monkeypatch, code):
 def active_nav(spatial, monkeypatch):
     plugin = spatial.ControlledSpatialPlugin.__new__(spatial.ControlledSpatialPlugin)
     plugin._lock = threading.Lock()
-    plugin._fallback_nav_lock = threading.Lock()
+    plugin._nav_submit_lock = threading.Lock()
     plugin._nav_action_id = "active"
     plugin._nav_target_pose = {"x": 4., "y": 2.}
-    plugin._nav_watch = ("active", "A", 5., plugin._nav_target_pose)
+    plugin._nav_watch = spatial._NavWatch("active", "A", 5., plugin._nav_target_pose)
     plugin._nav_arrived = threading.Event()
     plugin._nav_arrived.set()
     plugin._nav_error = "prior"
@@ -179,6 +180,10 @@ def test_paused_target_has_one_final_notification(spatial, active_nav, action):
         assert plugin.dispatch(action, {})["status"] == "resumed"
         assert spatial.threading.Thread.call_count == 2
         finish_wait()
+        waits = smart.wait_nav_done.call_args_list
+        assert [(c.kwargs["action_id"], c.kwargs["wait_generation"]) for c in waits] == [
+            (action_id, 0), (action_id, 1),
+        ]
         expected = "completed"
     else:
         assert plugin.dispatch(action, {})["status"] == "stopped"
@@ -294,13 +299,13 @@ def test_fallback_stall_reports_failed_pause_without_holding_pose_lock(spatial, 
     observed = []
 
     def pause():
-        observed.append((plugin._fallback_nav_lock.locked(), plugin._lock.locked()))
+        observed.append((plugin._nav_submit_lock.locked(), plugin._lock.locked()))
         raise TimeoutError()
 
     plugin._client.PauseNav.side_effect = pause
     plugin._acp_wait_nav("active", "A", 5., watch=plugin._nav_watch)
     assert observed == [(True, False)]
-    assert not plugin._fallback_nav_lock.locked()
+    assert not plugin._nav_submit_lock.locked()
     assert plugin._nav_action_id is None and plugin._nav_watch is None
     spatial._acp_notify.assert_called_once()
     action_id, status, report = spatial._acp_notify.call_args.args
@@ -340,3 +345,164 @@ def test_late_paused_waiter_cannot_clear_resumed_action(spatial, active_nav):
     spatial.threading.Thread.call_args.kwargs["target"]()
     spatial._acp_notify.assert_called_once()
     assert spatial._acp_notify.call_args.args[:2] == (action_id, "completed")
+
+
+@pytest.fixture
+def shared_spatial(active_nav, monkeypatch):
+    # Exercise the bundle's real wiring branches with no SDK, executor or DDS.
+    import ast
+    import types
+    folder = Path(__file__).resolve().parents[1]
+    device = ast.parse((folder / "device.py").read_text(encoding="utf8"))
+    device.body = [n for n in device.body if isinstance(n, ast.ClassDef) and n.name == 'SpatialPlugin']
+    module = types.ModuleType("device")
+    exec(compile(device, 'device.py', 'exec'), vars(module))
+    legacy = module.SpatialPlugin.__new__(module.SpatialPlugin)
+    legacy._node, legacy._db = Mock(), Mock()
+    legacy._db.find_poi.return_value = {"x": 1., "y": 2.}
+    legacy._smart_motion = active_nav._smart_motion
+    module.SpatialPlugin = Mock(return_value=legacy)
+    monkeypatch.setitem(sys.modules, 'device', module)
+    controlled = types.ModuleType('controlled_spatial')
+    controlled.ControlledSpatialPlugin = Mock(return_value=active_nav)
+    controlled.ControlledSpatialIsolatedProxy = Mock()
+    monkeypatch.setitem(sys.modules, 'controlled_spatial', controlled)
+    source = (folder / 'main.py').read_text(encoding='utf8')
+    start = source.index('        if plugins_cfg.get("slam",')
+    end = source.index('        if plugins_cfg.get("controlled_spatial_map",', start)
+    from textwrap import dedent
+    def wire(isolated=False):
+        bundle = SimpleNamespace(_plugins=[])
+        config = {'slam': {'enabled': True}, 'controlled_spatial': {'enabled': True,
+                  'isolated_process': isolated}}
+        exec(dedent(source[start:end]), dict(self=bundle, plugins_cfg=config, namespace='g1',
+             network_iface='lo', executor=None, slam_client=None, smart_motion=active_nav._smart_motion))
+        assert len(bundle._plugins) == 2
+        return bundle._plugins[0]
+    return wire
+
+
+@pytest.mark.parametrize("action", ["stop_nav", "resume_nav", "navigate_to_pose", "navigate_to_tag"])
+def test_legacy_commands_preserve_paused_completion_owner(spatial, active_nav, shared_spatial, action):
+    plugin = active_nav
+    legacy = shared_spatial()
+    smart = plugin._smart_motion
+    plugin._nav_action_id = None
+    smart.navigate_to.return_value = {"status": "navigating"}
+    smart.wait_nav_done.side_effect = [{"status": "paused"}, {"status": "arrived"}]
+    smart.resume_nav.return_value = {"status": "resumed"}
+    smart.stop_nav.return_value = {"status": "stopped"}
+    action_id = plugin.dispatch("navigate_to_pose", {"x": 5})["action_id"]
+    def finish_wait():
+        task = spatial.threading.Thread.call_args.kwargs
+        task["target"](*task.get("args", ()))
+    finish_wait()
+    result = legacy.dispatch(action, {"x": 1, "tag_name": "desk"})
+    if action.startswith("navigate_to"):
+        assert "error" in result
+        assert plugin._nav_action_id == action_id
+        assert smart.navigate_to.call_count == 1
+        spatial._acp_notify.assert_not_called()
+        return
+    if action == "resume_nav":
+        assert result["status"] == "resumed"
+        assert spatial.threading.Thread.call_count == 2
+        finish_wait()
+        waits = smart.wait_nav_done.call_args_list
+        assert [(c.kwargs["action_id"], c.kwargs["wait_generation"]) for c in waits] == [
+            (action_id, 0), (action_id, 1),
+        ]
+        expected = "completed"
+    else:
+        assert result["status"] == "stopped"
+        expected = "cancelled"
+    assert plugin._nav_action_id is None and plugin._nav_watch is None
+    spatial._acp_notify.assert_called_once()
+    assert spatial._acp_notify.call_args.args[:2] == (action_id, expected)
+
+
+@pytest.mark.parametrize("isolated", [True, False])
+def test_legacy_navigation_still_works_without_a_shared_action(active_nav, shared_spatial, isolated):
+    legacy = shared_spatial(isolated)
+    if not isolated:
+        active_nav._nav_action_id = active_nav._nav_watch = None
+    smart = active_nav._smart_motion
+    smart.navigate_to.return_value = {"status": "navigating"}
+    assert legacy.dispatch("navigate_to_pose", {"x": 1})["status"] == "navigating"
+    smart.navigate_to.assert_called_once_with(1., 0., 0.)
+
+
+@pytest.mark.parametrize('action,status', [('stop_nav', 'stopped'), ('resume_nav', 'resumed')])
+def test_failed_peer_control_preserves_watch(spatial, active_nav, shared_spatial, action, status):
+    legacy = shared_spatial()
+    watch = active_nav._nav_watch
+    reply = {'status': status, 'error': 'ack missing'}
+    getattr(active_nav._smart_motion, action).return_value = reply
+    assert legacy.dispatch(action, {}) == reply
+    assert active_nav._nav_action_id == 'active' and active_nav._nav_watch is watch
+    legacy._node.set_nav_target.assert_not_called()
+    spatial._acp_notify.assert_not_called()
+    spatial.threading.Thread.assert_not_called()
+
+
+def test_peer_stop_during_wait_cancels_once(spatial, active_nav, shared_spatial):
+    legacy = shared_spatial()
+    smart = active_nav._smart_motion
+    smart.stop_nav.return_value = {'status': 'stopped'}
+    smart.pause_nav.return_value = {'status': 'paused'}
+    def stop(**kwargs):
+        assert legacy.dispatch('stop_nav', {})['status'] == 'stopped'
+        return {'status': 'stopped'}
+    smart.wait_nav_done.side_effect = stop
+    assert legacy.dispatch('pause_nav', {})['status'] == 'paused'
+    spatial._acp_notify.assert_not_called()
+    active_nav._acp_wait_nav('active', 'A', 5., watch=active_nav._nav_watch)
+    smart.stop_nav.assert_called_once_with()
+    spatial._acp_notify.assert_called_once()
+    assert spatial._acp_notify.call_args.args[:2] == ('active', 'cancelled')
+    assert active_nav._nav_action_id is None and active_nav._nav_watch is None
+
+
+def test_legacy_submission_cannot_overtake_accepted_goal(active_nav, shared_spatial):
+    legacy = shared_spatial()
+    smart = active_nav._smart_motion
+    active_nav._nav_action_id = active_nav._nav_watch = None
+    entered = threading.Event()
+    release = threading.Event()
+    def navigate(*args, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        return {'status': 'navigating'}
+    smart.navigate_to.side_effect = navigate
+    result = []
+    sending = threading.Thread(target=lambda: result.append(active_nav.dispatch('navigate_to_pose', {'x': 5})))
+    sending.start()
+    try:
+        assert entered.wait(2)
+        assert active_nav._nav_submit_lock.locked() and not active_nav._lock.locked()
+        assert 'error' in legacy.dispatch('navigate_to_pose', {'x': 1})
+    finally:
+        release.set()
+        sending.join(3)
+    assert not sending.is_alive() and result[0]['action_id'] == active_nav._nav_action_id
+    assert smart.navigate_to.call_count == 1
+
+
+def test_retired_wait_during_resume_ack_cannot_consume_current_action(spatial, active_nav):
+    plugin = active_nav
+    smart = plugin._smart_motion
+    old = plugin._nav_watch
+    smart.wait_nav_done.side_effect = [{"status": "wait_superseded"}, {"status": "arrived"}]
+    def resume():
+        # The worker advanced the generation. Its old wait reply is processed
+        # before the host gets to install the new waiter.
+        plugin._acp_wait_nav("active", "A", 5., watch=old)
+        assert plugin._nav_watch is old
+        spatial._acp_notify.assert_not_called()
+        return {"status": "resumed"}
+    smart.resume_nav.side_effect = resume
+    assert plugin.dispatch("resume_nav", {})["status"] == "resumed"
+    assert plugin._nav_watch.generation == 1
+    spatial.threading.Thread.call_args.kwargs["target"]()
+    spatial._acp_notify.assert_called_once()
+    assert spatial._acp_notify.call_args.args[:2] == ("active", "completed")
