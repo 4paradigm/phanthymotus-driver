@@ -6,7 +6,7 @@ import threading
 import time
 from numbers import Integral, Real
 
-from common.odom import build_sample
+from common.odom import build_sample, resolve_stamp_ms
 
 
 # 与 Navi 默认观测有效期一致。仅用于离线诊断，不能作为硬件安全阈值。
@@ -122,11 +122,24 @@ class K1Feedback:
                 return None
             self._pending = False
             feedback = self._velocity(time.time(), time.monotonic())
-        stamp = feedback["timestamp"] if feedback["status"] in ("ok", "incomplete") else 0
+            received_ms = int(self._odom[1] * 1000)
+        # Screen stale or invalid samples before resolving provenance.
+        # A local arrival time must never make an old robot velocity fresh.
+        stamp_ms, provenance = 0, {}
+        if feedback["status"] in ("ok", "incomplete"):
+            stamp_ms, provenance = resolve_stamp_ms(
+                vendor_ms=int(feedback["timestamp"] * 1000), received_ms=received_ms)
+            if provenance["stamp_source"] != "robot":
+                stamp_ms = 0
+                feedback["status"] = "invalid_stamp"
+                for axis in UNITS:
+                    feedback[axis] = None
+                    feedback["axis_status"][axis] = "invalid_stamp"
+                provenance.pop("stamp_source")
         return build_sample(
-            stamp_ms=int(stamp * 1000),
+            stamp_ms=stamp_ms,
             twist=[feedback["vx"], feedback["vy"], None, None, None, feedback["wz"]],
-            vendor={"frame_id": feedback["frame_id"], "child_frame_id": feedback["child_frame_id"],
+            vendor={**provenance, "frame_id": feedback["frame_id"], "child_frame_id": feedback["child_frame_id"],
                     "status": feedback["status"],
                     "axis_status": feedback["axis_status"]},
         )

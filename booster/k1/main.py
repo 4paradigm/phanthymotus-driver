@@ -81,7 +81,8 @@ class K1DeviceBundle:
             self._plugins.append(LocoPlugin(plugins_cfg["loco"], namespace, executor, robot))
             print("[bundle] LocoPlugin loaded")
 
-        # Older mounted configs have no loco_servo entry. Explicit opt-outs win.
+        # The read-only preview has no dependency on the motion plugin.
+        # Keep it visible in legacy configs but honor either explicit opt-out.
         preview = plugins_cfg.get("loco_servo", {})
         if (isinstance(preview, dict) and preview.get("enabled", True) is True
                 and plugins_cfg.get("loco", {}).get("enabled", True) is True):

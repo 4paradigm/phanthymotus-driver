@@ -15,6 +15,8 @@
 
 随包使用独立的 Core 域桥。子进程成功创建订阅后才返回 `ready`，初始化失败或 3 秒内未确认会报错。DDS 发现对端仍可能需要时间，重启后首帧也可能到达时已经过期。请用 `accepted` 核实收到的有效帧数。子进程意外退出时 `info` 显示 `state=error` 和 `reason=subscription lost`，清空 `topic_in` 和速度预览。确认原因后先停止本卡，再重新启动。暂停、恢复不能修复断开的订阅。
 
+旧挂载未开 `ros.core_bridge` 时，直连模式监测本地 Core 节点销毁和 ROS 上下文关闭，这两种情况也会报告 `subscription lost`。上下文已经关闭或缺少关闭通知接口时，预览拒绝启动。直连监测不能判断远端发布者或执行线程是否存活。没有新帧时请核对 `accepted` 是否增长和原帧是否过期，不能仅凭 `ready` 判定数据畅通。
+
 [AimDK A3 Ultra v3.2 §1.2](https://open.agibot.com/docs/aimdk/a3-ultra/v3_2/dev_guide/01-a3_overview) 给出的静态宽度为 52 cm、长度 30 cm、高度 174 cm。协商中按静态箱体估计半宽 0.26 m、半长 0.15 m，标为 `estimate`。摆臂和行走时的实际占用空间、控制权、断流后的制动时间和距离均未实测。该卡没有真机行走或停稳结论。
 
 ## PICO 双臂遥操与示教（两张卡片）

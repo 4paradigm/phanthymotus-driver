@@ -101,6 +101,7 @@ def test_manifest_and_default_bundle(k1):
     ("loco_servo", None, True), ("loco_servo", {}, True),
     ("loco_servo", {"enabled": False}, False),
     ("loco_servo", {"enabled": "false"}, False),
+    ("loco", None, True), ("loco", {}, True),
     ("loco", {"enabled": False}, False),
 ])
 def test_old_config_and_explicit_disable(k1, plugin, config, shown):
@@ -111,6 +112,8 @@ def test_old_config_and_explicit_disable(k1, plugin, config, shown):
     b = bundle(k1)
     assert [t["name"] for t in b.get_all_tools()].count("loco_servo") == int(shown)
     assert (servo(b, "info") is not None) == shown
+    if plugin == "loco":
+        assert "loco" not in {t["name"] for t in b.get_all_tools()}
 
 
 def test_no_state_or_robot(k1):
@@ -172,11 +175,35 @@ def test_odom_outputs_and_native_axes(k1):
     assert len(k1.pubs[second["topic"]]) == 1
     odom = k1.pubs[second["topic"]][-1]
     assert odom["schema"] == "motus.odom/1" and odom["frame"] == "body"
+    assert odom["vendor"]["stamp_source"] == "robot"
+    assert 0 <= odom["vendor"]["stamp_skew_ms"] <= 500
     assert odom["twist"] == [.1, -.02, None, None, None, .05]
     feedback = servo(b, "info")["feedback"]
     assert [feedback[k] for k in ("vx", "vy", "wz")] == [.1, -.02, .05]
     assert feedback["units"] == {"vx": "m/s", "vy": "m/s", "wz": "rad/s"}
     k1.robot.set_velocity.assert_not_called()
+
+
+def test_no_substitute_time_on_unverifiable_robot_clock(k1, monkeypatch):
+    cache = k1.cache.K1Feedback()
+    cache.odom(sample())
+    monkeypatch.setattr(k1.cache, "resolve_stamp_ms", lambda **kw: (
+        kw["received_ms"], {"stamp_source": "received", "stamp_reason": "clock mismatch"}))
+    result = cache.take_sample()
+    assert result["stamp_ms"] == 0 and result["twist"] == [None] * 6
+    assert result["vendor"]["status"] == "invalid_stamp"
+    assert result["vendor"]["stamp_reason"] == "clock mismatch"
+    assert "stamp_source" not in result["vendor"]
+    assert set(result["vendor"]["axis_status"].values()) == {"invalid_stamp"}
+
+
+def test_clock_skew_does_not_rejuvenate_an_old_velocity(k1):
+    cache = k1.cache.K1Feedback()
+    cache.odom(sample(timestamp=time.time() - 3))
+    result = cache.take_sample()
+    assert result["stamp_ms"] == 0 and result["twist"] == [None] * 6
+    assert result["vendor"]["status"] == "stale"
+    assert result["vendor"].get("stamp_source") != "received"
 
 
 def test_legacy_lengths_are_independent_of_navi_velocity_shape(k1):

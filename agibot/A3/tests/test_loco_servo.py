@@ -18,10 +18,16 @@ from common.vendor_runtime import DriverBundle
 TOPIC = "/actucore/navi/cmd"
 
 
-def build(**plugins):
+def build(*, ros2=None, **plugins):
     config = json.loads(json.dumps(td.BASE_CONFIG))
     config["plugins"] = {"loco": {"enabled": True}, **plugins}
-    return td.build_bundle_plugins(config)
+    return td.build_bundle_plugins(config, ros2=ros2)
+
+
+def direct():
+    ros2 = td.FakeROS2()
+    ros2.executor_core.context = ros2.ctx_core = SimpleNamespace(on_shutdown=Mock())
+    return build(ros2=ros2)
 
 
 def test_shipped_and_legacy_config_with_core_bridge():
@@ -129,8 +135,73 @@ def test_preview_respects_missing_wrapper():
         assert "loco_servo" not in build()[0]
 
 
-def test_core_input_is_exclusive_and_cannot_enable_live_motion(monkeypatch):
+@pytest.mark.parametrize("loss", ["context", "node"])
+def test_direct_core_loss_invalidates_preview_but_idle_publisher_does_not(loss):
+    plugins, transport = direct()
+    card = plugins["loco_servo"]
+    nodes = plugins["loco"].nodes
+    assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "ready"
+    waiting = card.dispatch("info", {})
+    assert waiting["ok"] and waiting["accepted"] == 0 and waiting["topic_in"]
+    if loss == "context":
+        nodes.core.context.on_shutdown.assert_called_once()
+        nodes.core.context.on_shutdown.call_args.args[0]()
+    else:
+        nodes.core.destroy_node()
+    lost = card.dispatch("info", {})
+    assert lost["state"] == "error" and not lost["ok"]
+    assert lost["reason"] == "subscription lost" and not lost["topic_in"]
+    assert lost["preview"] == [0.] * 6
+    assert card.dispatch("resume", {})["state"] == "error"
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "error"
+    assert not nodes.locomotion_pub.published and not transport.calls
+
+
+def test_direct_core_unmonitored_context_cannot_claim_ready():
     plugins, transport = build()
+    nodes = plugins["loco"].nodes
+    card = plugins["loco_servo"]
+    assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "error"
+    assert TOPIC not in dict(nodes.core.subscriptions)
+    assert not card.dispatch("info", {})["topic_in"]
+    assert not nodes.locomotion_pub.published and not transport.calls
+
+
+def test_direct_core_shutdown_only_notifies_current_subscription_once():
+    plugins, _ = direct()
+    nodes = plugins["loco"].nodes
+    old, current = Mock(), Mock()
+    assert nodes.subscribe_core_text(TOPIC, old)()
+    close = nodes.subscribe_core_text(TOPIC, current)
+    nodes.core.context.on_shutdown.assert_called_once()
+    nodes.core.context.on_shutdown.call_args.args[0]()
+    nodes.core.destroy_node()
+    old.assert_not_called()
+    current.assert_called_once_with(None)
+    assert close()
+
+
+def test_direct_core_shutdown_during_subscribe_rolls_back_handle():
+    plugins, _ = direct()
+    nodes = plugins["loco"].nodes
+    card = plugins["loco_servo"]
+    native = nodes.core._node
+    subscribe = native.create_subscription
+
+    def race(*args):
+        handle = subscribe(*args)
+        native.context.on_shutdown.call_args.args[0]()
+        return handle
+
+    with patch.object(native, "create_subscription", race):
+        assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "error"
+    assert TOPIC in native.destroyed_subscriptions and TOPIC not in dict(native.subscriptions)
+    assert not card.dispatch("info", {})["topic_in"]
+
+
+def test_core_input_is_exclusive_and_cannot_enable_live_motion(monkeypatch):
+    plugins, transport = direct()
     bundle = DriverBundle(plugins)
     nodes = plugins["loco"].nodes
     now = 10000

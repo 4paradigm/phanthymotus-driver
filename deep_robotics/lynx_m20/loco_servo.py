@@ -9,6 +9,10 @@ import time
 from common.control.navi_preview import NaviPreview
 
 
+# Display comparison only, in m/s or rad/s per axis. No stop inference.
+_STILL_DISPLAY_LIMIT = 0.01
+
+
 def _listen(profile, topic, writer, stop):
     # Use the same isolated loopback profile as the sensor bridge. Do not
     # create a second participant in the parent's robot-facing domain.
@@ -119,8 +123,9 @@ def feedback(nodes):
         if type(value) not in (int, float) or not math.isfinite(value):
             value = None
         result = ("missing" if key not in data else "invalid" if value is None else
-                  "above_still_limit" if abs(value) > 0.01 else "within_still_limit")
-        axes[key] = {"value": value, "unit": unit, "still_limit": 0.01, "comparison": result}
+                  "above_still_limit" if abs(value) > _STILL_DISPLAY_LIMIT else "within_still_limit")
+        axes[key] = {"value": value, "unit": unit, "still_limit": _STILL_DISPLAY_LIMIT,
+                     "still_limit_source": "preview_policy", "comparison": result}
     if status in {"fresh", "received_only"} and any(a["value"] is None for a in axes.values()):
         status = "incomplete_velocity"
     motion = data.get("motion_state")

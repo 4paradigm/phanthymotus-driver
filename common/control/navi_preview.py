@@ -203,12 +203,12 @@ class NaviPreview:
                                      "description": "画布的单路接线回显，须与 input_topic 一致"},
                 },
                 "required": ["action"],
+                # An undeclared resource would block even unrelated physical actions.
+                "x-resource": ["base_preview"],
+                # Only Canvas knows the topic needed to start or restore a subscription.
                 "x-action-params": {
-                    "start": {"params": ["input_topic"], "required": ["input_topic"],
-                              "description": "订阅接入的单路 Navi 底盘速度话题，只读预览"},
                     "pause": {"params": [], "description": "暂停预览"},
                     "resume": {"params": [], "description": "恢复预览，等待新的速度帧"},
-                    "stop": {"params": [], "description": "退订并清空预览，不制动底盘"},
                     "info": {"params": [], "description": "读取预览状态和已有反馈"},
                 },
                 "x-hooks": {"on_interrupt_motion": {"action": "pause"},

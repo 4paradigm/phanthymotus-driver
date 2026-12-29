@@ -187,6 +187,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
             report = feedback(nodes)
             self.assertEqual("fresh", report["status"])
             self.assertEqual("above_still_limit", report["axes"]["vel_x"]["comparison"])
+            for axis in report["axes"].values():
+                self.assertEqual("preview_policy", axis["still_limit_source"])
+                self.assertEqual(0.01, axis["still_limit"])
+            self.assertFalse(report["motion_authorized"])
             self.assertFalse(report["motion_authorized"])
             nodes.robot.count_publishers.return_value = 2
             self.assertEqual("conflict", feedback(nodes)["status"])

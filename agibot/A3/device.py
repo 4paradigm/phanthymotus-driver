@@ -827,6 +827,20 @@ class A3Nodes:
         class _CoreFacade:
             def __init__(self, node, bridge):
                 self._node, self._bridge = node, bridge
+                self._loss_lock = threading.Lock()
+                self._direct_loss = None
+                # One callback per native Core node, not per Canvas restart.
+                # No publisher or a quiet topic is not evidence of transport loss.
+                on_shutdown = getattr(getattr(node, "context", None), "on_shutdown", None)
+                if callable(on_shutdown):
+                    self._direct_loss = {}
+                    on_shutdown(self._direct_closed)
+
+            def _direct_closed(self):
+                with self._loss_lock:
+                    pending, self._direct_loss = self._direct_loss, None
+                for notify in (pending or {}).values():
+                    notify()
 
             def create_publisher(self, msg_type, topic, qos):
                 if self._bridge is not None:
@@ -838,16 +852,36 @@ class A3Nodes:
                     if on_lost is not None:
                         return self._bridge.subscribe(topic, msg_type, callback, qos, on_lost=on_lost)
                     return self._bridge.subscribe(topic, msg_type, callback, qos)
-                return self._node.create_subscription(msg_type, topic, callback, qos)
+                if on_lost is None:
+                    return self._node.create_subscription(msg_type, topic, callback, qos)
+                with self._loss_lock:
+                    if self._direct_loss is None:
+                        raise RuntimeError("Core context closed or shutdown monitoring unavailable")
+                subscription = self._node.create_subscription(msg_type, topic, callback, qos)
+                with self._loss_lock:
+                    if self._direct_loss is not None:
+                        self._direct_loss[id(subscription)] = on_lost
+                        return subscription
+                # Shutdown raced creation. Let the caller roll back this handle.
+                on_lost()
+                return subscription
 
             def destroy_subscription(self, subscription):
                 if self._bridge is not None:
                     return self._bridge.unsubscribe(subscription)
-                return self._node.destroy_subscription(subscription)
+                result = self._node.destroy_subscription(subscription)
+                if result is not False:
+                    with self._loss_lock:
+                        if self._direct_loss is not None:
+                            self._direct_loss.pop(id(subscription), None)
+                return result
 
             def destroy_node(self):
                 if self._node is not None:
-                    return self._node.destroy_node()
+                    try:
+                        return self._node.destroy_node()
+                    finally:
+                        self._direct_closed()
 
             def __getattr__(self, name):
                 if self._node is None:
