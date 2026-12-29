@@ -47,8 +47,15 @@ def select_sensor_tools(tools: Any) -> dict[str, list[str]]:
         name = tool.get("name")
         if not isinstance(name, str) or not name:
             continue
+        entries = tool.get("topic_out") or []
+        # Tools that carry a direct high-rate Domain 42 stream (such as
+        # loco_state's state/odom) publish all of their ports via
+        # q5_media_bridge; polling them here would create duplicate publishers.
+        if any(isinstance(entry, dict) and entry.get("format") == "state/odom"
+               for entry in entries):
+            continue
         topics = []
-        for entry in tool.get("topic_out") or []:
+        for entry in entries:
             topic = entry.get("topic") if isinstance(entry, dict) else None
             fmt = entry.get("format") if isinstance(entry, dict) else None
             # Live media has a dedicated typed bridge. Publishing it here as

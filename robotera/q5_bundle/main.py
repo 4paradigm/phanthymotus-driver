@@ -288,11 +288,14 @@ def main():
         bridge.start()
         client.publish_audio = bridge.push_audio
         client.publish_media = bridge.push_media
+        client.publish_loco_state = bridge.push_loco_state
+        client.publish_laser_scan = bridge.push_laser_scan
         client.configure_speaker = bridge.configure_speaker
         client.pop_speaker_chunk = bridge.pop_speaker_chunk
         client.configure_velocity_input = bridge.configure_velocity_input
         client.clear_velocity_input = bridge.clear_velocity_input
         client.pop_velocity_commands = bridge.pop_velocity_commands
+        client.head_servo_bridge = bridge
         print("[bundle] Q5 media/audio bridge started (Domain 42/FastDDS)", flush=True)
     except Exception as exc:
         print(f"[bundle] media/audio bridge unavailable: {exc}", flush=True)

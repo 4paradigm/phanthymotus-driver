@@ -76,6 +76,7 @@ COPY hand_control.py /work/hand_control.py
 COPY hand_gesture.py /work/hand_gesture.py
 COPY arm_gesture.py /work/arm_gesture.py
 COPY head_control.py /work/head_control.py
+COPY head_servo.py /work/head_servo.py
 COPY head_gesture.py /work/head_gesture.py
 COPY leg_control.py /work/leg_control.py
 COPY waist_control.py /work/waist_control.py
@@ -92,6 +93,8 @@ COPY legacy_direct_control.py /work/legacy_direct_control.py
 COPY q5_media_bridge.py /work/q5_media_bridge.py
 COPY q5_camera_worker.py /work/q5_camera_worker.py
 COPY odom.py /work/odom.py
+COPY loco_state.py /work/loco_state.py
+COPY laser_scan.py /work/laser_scan.py
 COPY q5_ssh.py /work/q5_ssh.py
 COPY imu.py /work/imu.py
 COPY teleop_state.py /work/teleop_state.py

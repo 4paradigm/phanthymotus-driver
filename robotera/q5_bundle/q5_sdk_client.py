@@ -111,6 +111,7 @@ class Q5SdkClient:
         self._last_sensor_received = {}
         self._imu_streams = {}
         self._lifecycle_state = "unknown"
+        self._lifecycle_received_at = None
         self._lifecycle_source = "unavailable"
         self._lifecycle_client = None
         self._lifecycle_request_type = None
@@ -200,6 +201,7 @@ class Q5SdkClient:
             label = str(getattr(state, "label", "unknown") or "unknown")
             with self._lock:
                 self._lifecycle_state = label
+                self._lifecycle_received_at = time.monotonic()
                 self._lifecycle_source = "/motion_manager/get_state"
         except Exception as e:
             if self._node is not None:
@@ -355,10 +357,11 @@ class Q5SdkClient:
             snap = dict(self._snapshot) if self._snapshot else {
                 "available": False, "fresh": False, "stale": False, "age_ms": None,
             }
+            last_joint_stamp = self._last_joint_stamp
 
         # 检查新鲜度
         if snap.get("fresh"):
-            elapsed_ms = int((time.time() - self._last_joint_stamp) * 1000)
+            elapsed_ms = int((time.time() - last_joint_stamp) * 1000)
             snap["age_ms"] = elapsed_ms
             if elapsed_ms > STALE_THRESHOLD_MS:
                 snap["fresh"] = False
@@ -396,6 +399,10 @@ class Q5SdkClient:
     def sensor_topics(self):
         return dict(_SENSOR_TOPICS)
 
-    def get_lifecycle_state(self) -> str:
+    def get_lifecycle_state(self, *, max_age_s=None) -> str:
         with self._lock:
+            if max_age_s is not None:
+                received = self._lifecycle_received_at
+                if received is None or time.monotonic() - received > max_age_s:
+                    return "unknown"
             return self._lifecycle_state

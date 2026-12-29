@@ -4,25 +4,15 @@ q5_media_bridge.py — 独立子进程 DDS bridge，连接 Q5 驱动与 Domain 4
 
 架构：
   - 子进程（spawn 模式）拥有独立的 rclpy 节点（Domain 42/FastDDS）
-  - 父进程通过 multiprocessing.Queue 推送 sensor snapshot / media / audio，
-    并按需订阅 speaker PCM 与 control/velocity（motus.control/1）指令流
-  - 数据驱动发布：收到 snapshot / media / audio 立即转换为标准 ROS2 msg 并发布
-  - 发布类型：std_msgs/String、sensor_msgs/CompressedImage、sensor_msgs/Image、
+  - 父进程通过 multiprocessing.Queue / 共享内存槽推送 sensor snapshot / media /
+    audio / loco_state / laser_scan，并按需订阅 speaker PCM、control/velocity
+    与 control/head_velocity（motus.control/1）指令流
+  - 数据驱动发布：收到数据立即转换为标准 ROS2 msg 并发布
+  - 发布类型：std_msgs/String、sensor_msgs/CompressedImage、
              std_msgs/UInt8MultiArray、audio_msgs/AudioChunk 等
-
-与 G1 safety_harness.py 模式一致：独立 subprocess 拥有自己的 DDS + ROS2 节点。
-
-父进程调用方式：
-    from q5_media_bridge import BridgeWorker
-    bridge = BridgeWorker("q5")
-    bridge.start()
-    ...
-    bridge.shutdown()
-
-子进程由 spawn 启动 ``_run_bridge_subprocess(cmd_q, sensor_q, media_qs,
-audio_q, speaker_q, velocity_q, debug, namespace)`` 接收各 Queue。
 """
 
+import json
 import multiprocessing as mp
 import os
 import queue
@@ -33,6 +23,104 @@ import time
 from fastdds_transport import configure_bundled_fastdds_transport
 
 
+HEAD_ZERO_QUEUE_DEPTH = 8
+
+
+class _HeadServoInbox:
+    """Bounded FIFO for stop candidates and a latest-motion slot across processes."""
+
+    _MAX_BYTES = 8192
+    _LOCK_TIMEOUT_S = 0.005
+
+    def __init__(self, ctx):
+        self._lock = ctx.Lock()
+        self._session = ctx.Value("q", 0, lock=False)
+        self._zeros = tuple(ctx.Array("c", self._MAX_BYTES + 1, lock=False)
+                            for _ in range(HEAD_ZERO_QUEUE_DEPTH))
+        self._overflow = ctx.Value("b", False, lock=False)
+        # Only the bridge callback writes this latch, even if the lock is stuck.
+        self._stop_timeout = ctx.Value("b", False, lock=False)
+        self._zero_head = ctx.Value("i", 0, lock=False)
+        self._zero_count = ctx.Value("i", 0, lock=False)
+        self._motion = ctx.Array("c", self._MAX_BYTES + 1, lock=False)
+
+    def activate(self, session):
+        if not self._lock.acquire(timeout=self._LOCK_TIMEOUT_S):
+            raise RuntimeError("head_servo inbox activation timed out")
+        try:
+            self._session.value = session
+            self._stop_timeout.value = False
+            self._overflow.value = False
+            self._zero_head.value = self._zero_count.value = 0
+            self._motion.value = b""
+        finally:
+            self._lock.release()
+
+    def put(self, session, data):
+        if len(data) > self._MAX_BYTES:
+            return
+        encoded = data.encode("utf-8")
+        if len(encoded) > self._MAX_BYTES or b"\0" in encoded:
+            return
+        try:
+            payload = json.loads(data)
+        except (ValueError, RecursionError):
+            payload = None
+        values = payload.get("values") if isinstance(payload, dict) else None
+        zero = (isinstance(values, list) and len(values) == 6
+                and all(type(value) in (int, float) and value == 0 for value in values))
+        if not self._lock.acquire(timeout=self._LOCK_TIMEOUT_S):
+            if zero and self._session.value == session:
+                self._stop_timeout.value = True
+            return
+        try:
+            if self._session.value != session or self._overflow.value:
+                return
+            if zero:
+                # Under this lock any pending motion predates this stop candidate.
+                # Never replay it, even if ControlSink later rejects the stop.
+                self._motion.value = b""
+                # A later candidate has not been validated and must not evict
+                # an earlier stop when this bounded inbox is full.
+                if self._zero_count.value == HEAD_ZERO_QUEUE_DEPTH:
+                    # We cannot tell which stop is valid here. Fail closed until
+                    # a new session instead of releasing queued motion.
+                    self._overflow.value = True
+                    return
+                tail = (self._zero_head.value + self._zero_count.value) % HEAD_ZERO_QUEUE_DEPTH
+                self._zeros[tail].value = encoded
+                self._zero_count.value += 1
+            else:
+                self._motion.value = encoded
+        finally:
+            self._lock.release()
+
+    def pop(self, session, *, stops_only=False):
+        # The child may exit while holding the lock. Leave the servo's watchdog
+        # and bridge-exit check able to run.
+        if not self._lock.acquire(timeout=self._LOCK_TIMEOUT_S):
+            return None
+        try:
+            if self._session.value != session:
+                return None
+            if self._stop_timeout.value:
+                raise RuntimeError("head_servo stop enqueue timed out")
+            if self._overflow.value:
+                raise RuntimeError("head_servo stop queue overflow")
+            if self._zero_count.value:
+                head = self._zero_head.value
+                self._zero_head.value = (head + 1) % HEAD_ZERO_QUEUE_DEPTH
+                self._zero_count.value -= 1
+                return self._zeros[head].value, True
+            if stops_only:
+                return None
+            data = self._motion.value
+            self._motion.value = b""
+            return (data, False) if data else None
+        finally:
+            self._lock.release()
+
+
 class BridgeWorker:
     """Subprocess bridge that publishes Q5 sensor snapshots to Domain 42 (FastDDS)."""
 
@@ -41,17 +129,22 @@ class BridgeWorker:
         self._cmd_q = self._ctx.Queue()
         self._sensor_q = self._ctx.Queue()
         # Each stream owns its own latest-frame lane. A shared FIFO lets the
-        # 15 Hz RGB stream evict slower depth/pointcloud packets before the
-        # bridge has a chance to classify them.
+        # 15 Hz RGB stream evict slower depth/pointcloud/lidar packets before
+        # the bridge has a chance to classify them.
         self._media_qs = {
             "rgb": self._ctx.Queue(maxsize=2),
-            "depth_jpeg": self._ctx.Queue(maxsize=2),
+            "depth_zlib": self._ctx.Queue(maxsize=2),
             "pointcloud": self._ctx.Queue(maxsize=2),
+            "laser_scan": self._ctx.Queue(maxsize=2),
         }
         self._media_lock = threading.Lock()
+        self._loco_state_q = self._ctx.Queue(maxsize=2)
+        self._loco_state_lock = threading.Lock()
         self._audio_q = self._ctx.Queue(maxsize=100)
         self._speaker_q = self._ctx.Queue(maxsize=64)
         self._velocity_q = self._ctx.Queue(maxsize=4)
+        self._head_inbox = _HeadServoInbox(self._ctx)
+        self._head_subscription = self._ctx.Value("q", 0)
         self._proc = None
         self._debug = debug
         self._namespace = namespace
@@ -60,12 +153,14 @@ class BridgeWorker:
         """Spawn the bridge subprocess."""
         self._proc = self._ctx.Process(
             target=_run_bridge_subprocess,
-            args=(self._cmd_q, self._sensor_q, self._media_qs, self._audio_q, self._speaker_q,
-                  self._velocity_q, self._debug, self._namespace),
+            args=(self._cmd_q, self._sensor_q, self._media_qs, self._loco_state_q,
+                  self._audio_q, self._speaker_q, self._velocity_q,
+                  self._head_inbox, self._head_subscription,
+                  self._debug, self._namespace),
             name="q5_bridge_worker", daemon=True,
         )
         self._proc.start()
-        print(f"[BridgeWorker] subprocess started → pid={self._proc.pid}")
+        print(f"[BridgeWorker] subprocess started -> pid={self._proc.pid}")
 
     def push_snapshot(self, snap: dict):
         """Push a sensor snapshot to the bridge subprocess (non-blocking)."""
@@ -88,7 +183,7 @@ class BridgeWorker:
                 pass
             # Discard stale data from this stream only, then retry once. The
             # queue remains bounded even if Agent Core is temporarily slower
-            # than the camera.
+            # than the camera or lidar.
             try:
                 media_q.get_nowait()
             except queue.Empty:
@@ -97,6 +192,34 @@ class BridgeWorker:
                 media_q.put_nowait(media)
             except queue.Full:
                 pass
+
+    def push_laser_scan(self, payload: bytes) -> bool:
+        """Push one packed motus.scan/1 pointcloud payload onto the laser_scan lane."""
+        if self._proc is None or not self._proc.is_alive():
+            return False
+        self.push_media({"kind": "laser_scan", "data": payload})
+        return True
+
+    def push_loco_state(self, state_json: str | None, odom_json: str | None) -> bool:
+        """Push latest loco_state JSON and motus.odom/1 sample (drop-oldest)."""
+        if self._proc is None or not self._proc.is_alive():
+            return False
+        item = (state_json, odom_json)
+        with self._loco_state_lock:
+            try:
+                self._loco_state_q.put_nowait(item)
+                return True
+            except queue.Full:
+                pass
+            try:
+                self._loco_state_q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._loco_state_q.put_nowait(item)
+                return True
+            except queue.Full:
+                return False
 
     def push_audio(self, audio: bytes):
         """Queue ordered PCM audio independently of lossy latest-frame media."""
@@ -154,6 +277,25 @@ class BridgeWorker:
                 break
         return items
 
+    def configure_head_servo(self, topic, session):
+        if self._proc is None or not self._proc.is_alive():
+            return False
+        self._cmd_q.put_nowait({"kind": "head_servo_config", "topic": topic, "session": session})
+        return True
+
+    def head_servo_subscription(self, session):
+        if self._proc is None or not self._proc.is_alive():
+            return "bridge_exited"
+        subscription = self._head_subscription.value
+        if subscription == session:
+            return "ready"
+        if subscription == -session:
+            return "failed"
+        return "pending"
+
+    def pop_head_command(self, session, *, stops_only=False):
+        return self._head_inbox.pop(session, stops_only=stops_only)
+
     def shutdown(self):
         """Gracefully stop the bridge subprocess."""
         try:
@@ -168,8 +310,9 @@ class BridgeWorker:
 
 
 def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[str, mp.Queue],
-                           audio_q: mp.Queue, speaker_q: mp.Queue, velocity_q: mp.Queue,
-                           debug: bool, namespace: str):
+                           loco_state_q: mp.Queue, audio_q: mp.Queue, speaker_q: mp.Queue,
+                           velocity_q: mp.Queue, head_inbox: _HeadServoInbox,
+                           head_subscription, debug: bool, namespace: str):
     """Subprocess entry point — runs in separate process with own DDS domain."""
     try:
         from common import logsafe
@@ -189,7 +332,6 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     profile = configure_bundled_fastdds_transport()
 
     import hashlib
-    import json
     import signal
 
     import rclpy
@@ -198,7 +340,7 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
     from std_msgs.msg import String, UInt8MultiArray
-    from sensor_msgs.msg import CompressedImage, Image
+    from sensor_msgs.msg import CompressedImage
     from audio_msgs.msg import AudioChunk
 
     print(f"[BridgeWorker:pid={os.getpid()}] subprocess ready (Domain 42/FastDDS)", flush=True)
@@ -223,6 +365,11 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
         history=HistoryPolicy.KEEP_LAST,
         depth=20,
     )
+    QOS_HEAD = QoSProfile(
+        reliability=ReliabilityPolicy.BEST_EFFORT,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=8,
+    )
 
     # ── Publishers ─────────────────────────────────────────────────────────────
     def _pub(topic):
@@ -240,16 +387,21 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     pub_fault = _pub(f"{prefix}/faults")
     pub_hand = _pub(f"{prefix}/hand_sensor")
     pub_odom = _pub(f"{prefix}/odom")
+    # RELIABLE + KEEP_LAST(1) serves both BEST_EFFORT (ActuCore navi) and
+    # RELIABLE (CLI / dashboard) subscribers on loopback FastDDS without lag.
+    pub_loco_state = node.create_publisher(String, f"{prefix}/loco/state", QOS_MEDIA)
+    pub_state_odom = node.create_publisher(String, f"{prefix}/state/odom", QOS_MEDIA)
     pub_rgb = node.create_publisher(CompressedImage, f"{prefix}/camera/rgb", QOS_MEDIA)
-    pub_depth = node.create_publisher(Image, f"{prefix}/camera/depth", QOS_MEDIA)
-    pub_depth_preview = node.create_publisher(CompressedImage, f"{prefix}/camera/depth_preview", QOS_MEDIA)
+    pub_depth = node.create_publisher(CompressedImage, f"{prefix}/camera/depth", QOS_MEDIA)
     pub_pointcloud = node.create_publisher(UInt8MultiArray, f"{prefix}/camera/pointcloud", QOS_MEDIA)
+    pub_laser_scan = node.create_publisher(UInt8MultiArray, f"{prefix}/state/laser_scan/points", QOS_MEDIA)
     # Audio is a live lossy stream. Match the audio cards used by the other
     # drivers so Agent Core/FastDDS subscribers can request BEST_EFFORT without
     # a reliability negotiation mismatch or unnecessary retransmission delay.
     pub_mic = node.create_publisher(AudioChunk, f"{prefix}/mic/audio", QOS_AUDIO)
     speaker_sub = None
     velocity_sub = None
+    head_sub = None
     velocity_generation = 0
     velocity_frames_received = 0
     mic_frames_published = 0
@@ -321,8 +473,6 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     executor.add_node(node)
 
     # ── Helpers ────────────────────────────────────────────────────────────────
-    _clock = node.get_clock()
-
     def _publish_json(pub, snap):
         msg = String()
         msg.data = json.dumps(snap, ensure_ascii=False)
@@ -359,7 +509,7 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
                                      "firmware": version.get("components", {}),
                                      "firmware_source": version.get("source_service")})
 
-        # IMU: linear_acceleration → accel topic, angular_velocity → gyro topic
+        # IMU: linear_acceleration -> accel topic, angular_velocity -> gyro topic
         imu = snap.get("_sensor_imu")
         if imu:
             vec_accel = imu.get("linear_acceleration")
@@ -395,21 +545,10 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
             out.format = "jpeg"
             out.data = media["data"]
             pub_rgb.publish(out)
-        elif kind == "depth_jpeg":
+        elif kind == "depth_zlib":
             out = CompressedImage()
             out.header.stamp = node.get_clock().now().to_msg()
-            out.format = "jpeg"
-            out.data = media["data"]
-            pub_depth_preview.publish(out)
-        elif kind == "depth":
-            # Backward-compatible raw-depth path; currently unused by Q5.
-            out = Image()
-            out.header.stamp = node.get_clock().now().to_msg()
-            out.height = int(media["height"])
-            out.width = int(media["width"])
-            out.encoding = str(media["encoding"])
-            out.is_bigendian = int(media["is_bigendian"])
-            out.step = int(media["step"])
+            out.format = "16UC1; compressedDepth zlib"
             out.data = media["data"]
             pub_depth.publish(out)
         elif kind == "pointcloud":
@@ -418,6 +557,12 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
             out = UInt8MultiArray()
             out.data = list(media["data"])
             pub_pointcloud.publish(out)
+        elif kind == "laser_scan":
+            # motus.scan/1 binary envelope: uint32 step=12, uint32 count,
+            # float32 (x, y, z) * count in base_link.
+            out = UInt8MultiArray()
+            out.data = list(media["data"])
+            pub_laser_scan.publish(out)
 
     # ── Main loop ──────────────────────────────────────────────────────────────
     running = True
@@ -481,6 +626,24 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
                     except Exception:
                         break
                 node.get_logger().info("velocity subscription cleared")
+            elif isinstance(cmd, dict) and cmd.get("kind") == "head_servo_config":
+                session = cmd["session"]
+                head_subscription.value = 0
+                try:
+                    if head_sub is not None:
+                        node.destroy_subscription(head_sub)
+                        head_sub = None
+                    head_inbox.activate(session if cmd["topic"] else 0)
+                    if cmd["topic"]:
+                        head_sub = node.create_subscription(
+                            String, cmd["topic"],
+                            lambda msg, session=session: head_inbox.put(session, msg.data),
+                            QOS_HEAD)
+                        head_subscription.value = session
+                except Exception as exc:
+                    if session is not None:
+                        head_subscription.value = -session
+                    node.get_logger().error(f"head_servo subscription update failed: {exc}")
             elif debug:
                 node.get_logger().debug(f"bridge cmd: {cmd}")
         except Exception:
@@ -495,6 +658,23 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
                     break
             if newest_media is not None:
                 _dispatch_media(newest_media)
+
+        newest_loco = None
+        while True:
+            try:
+                newest_loco = loco_state_q.get_nowait()
+            except Exception:
+                break
+        if newest_loco is not None:
+            state_json, odom_json = newest_loco
+            if isinstance(state_json, str):
+                msg = String()
+                msg.data = state_json
+                pub_loco_state.publish(msg)
+            if isinstance(odom_json, str):
+                msg = String()
+                msg.data = odom_json
+                pub_state_odom.publish(msg)
 
         # Unlike images, PCM frames must preserve their order. Drain the
         # bounded queue so short bridge delays do not produce audible gaps.

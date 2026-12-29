@@ -65,7 +65,8 @@ class _FakeRouter:
             if self._owner == owner:
                 self._owner = None
 
-    def publish(self, positions: dict[str, float]) -> bool:
+    def publish(self, positions: dict[str, float], *, head_owner: str | None = None) -> bool:
+        del head_owner
         if self.fail_publish:
             return False
         cmd = dict(positions)

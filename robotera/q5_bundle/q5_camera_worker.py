@@ -138,7 +138,7 @@ class CameraProxy:
         self._kind = kind
         self._running = False
         self._topic = str(config.get("topic", ""))
-        self._format = {"rgb": "image/jpeg", "depth": "image/jpeg",
+        self._format = {"rgb": "image/jpeg", "depth": "image/depth-zlib",
                         "pointcloud": "sensor/pointcloud"}[kind]
 
     def get_tool(self):
