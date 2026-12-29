@@ -1,10 +1,14 @@
 """The board session: what it sends, what it reads back, and how it says it ended."""
 import base64
+import importlib.util
 import io
 import json
 import subprocess
 import tarfile
+import threading
+import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import board_follow
@@ -110,7 +114,8 @@ class SessionTests(unittest.TestCase):
         self.assertEqual('ready', follow.next_event(1)['event'])
         self.assertEqual('ended', follow.next_event(1)['event'])
         self.assertEqual('stopped', follow.stop(0.5)['reason'])
-        self.assertEqual(['stop\n'], process.stdin.written)
+        self.assertEqual('stop\n', process.stdin.written[-1])
+        self.assertTrue(all(line in ('ping\n', 'stop\n') for line in process.stdin.written))
         self.assertTrue(process.stdin.closed)
 
     def test_a_session_that_ended_by_itself_is_not_asked_again(self):
@@ -120,7 +125,20 @@ class SessionTests(unittest.TestCase):
         follow.next_event(1)
         process.returncode = 0
         self.assertEqual('arm_does_not_follow', follow.stop(0.5)['reason'])
-        self.assertEqual([], process.stdin.written)
+        self.assertNotIn('stop\n', process.stdin.written)
+
+    def test_the_session_is_kept_alive_by_a_ping(self):
+        with patch.object(board_follow, 'HEARTBEAT_SEND_S', .02):
+            follow, process = self.start([{'event': 'ready'}, {'event': 'ended', 'reason': 'stopped'}])
+            self.assertEqual('ready', follow.next_event(1)['event'])
+            deadline = time.time() + 1
+            while 'ping\n' not in process.stdin.written and time.time() < deadline:
+                time.sleep(.01)
+            self.assertIn('ping\n', process.stdin.written)
+            follow.stop(0.5)
+            written = len(process.stdin.written)
+            time.sleep(.1)
+            self.assertEqual(written, len(process.stdin.written))
 
     def test_an_end_that_cannot_be_confirmed_is_reported(self):
         follow, process = self.start([{'event': 'ready'}], exits=False)
@@ -150,6 +168,39 @@ class SessionTests(unittest.TestCase):
                     follow.start(60)
         self.assertEqual('payload_too_large', caught.exception.reason)
         self.assertIsNone(follow.process)
+
+
+class CommandReaderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = Path(__file__).resolve().parents[1] / 'resource' / 'follow_runner.py'
+        spec = importlib.util.spec_from_file_location('follow_runner_under_test', path)
+        cls.runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.runner)
+
+    def read(self, text):
+        stop, last = threading.Event(), [0.0]
+        self.runner.read_commands(io.StringIO(text), stop, last)
+        return stop.is_set(), last[0]
+
+    def test_pings_keep_the_session_alive_until_stdin_ends(self):
+        ended, last = self.read('ping\nping\n')
+        self.assertTrue(ended)
+        self.assertGreater(last, 0)
+
+    def test_a_stop_line_ends_the_session_at_once(self):
+        def lines():
+            yield 'stop\n'
+            time.sleep(5)
+            yield 'ping\n'
+
+        stop, last = threading.Event(), [0.0]
+        thread = threading.Thread(target=self.runner.read_commands, args=(lines(), stop, last), daemon=True)
+        thread.start()
+        thread.join(1)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(stop.is_set())
+        self.assertEqual(0.0, last[0])
 
 
 if __name__ == '__main__':

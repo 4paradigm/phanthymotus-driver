@@ -116,6 +116,28 @@ class FollowTests(unittest.TestCase):
                 arm.rest(50)
                 self.assertAlmostEqual(held, arm.f.target[joint], delta=.5)
 
+    def test_a_static_residual_is_slowly_relearned_while_the_arm_is_still(self):
+        follower = ArmFollower(LIMITS, settings=Settings(retare_s=.5))
+        for n in range(25):
+            follower.step(n * .02, START, [0.] * 7, [0.] * 7, n * .02)
+        self.assertIsNotNone(follower.bias)
+        before = list(follower.bias)
+        effort = [-.3] + [0.] * 6          # a 0.3 Nm offset, below the push threshold
+        for n in range(25, 225):
+            follower.step(n * .02, START, effort, [0.] * 7, n * .02)
+        self.assertLess(abs(follower.push[0]), .05)
+        self.assertGreater(follower.bias[0], before[0])
+
+    def test_the_rest_load_is_not_relearned_while_the_arm_is_moving(self):
+        follower = ArmFollower(LIMITS, settings=Settings(retare_s=.5))
+        for n in range(25):
+            follower.step(n * .02, START, [0.] * 7, [0.] * 7, n * .02)
+        before = list(follower.bias)
+        for n in range(25, 33):
+            follower.step(n * .02, START, [-5.] + [0.] * 6, [0.] * 7, n * .02)
+        self.assertTrue(any(follower.speed))
+        self.assertEqual(before, follower.bias)
+
     def test_stops_short_of_a_joint_limit_and_comes_back(self):
         arm = self.arm(Settings(limit_margin=3.))
         for _ in range(1000):

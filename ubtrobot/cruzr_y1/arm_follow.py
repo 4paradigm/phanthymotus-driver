@@ -15,6 +15,9 @@ followed a hand on the robot on 2026-12-28. The wrist roll and pitch followed on
 now. These settings were measured on the left arm; the right arm uses the same
 numbers until it has been tried. They are estimated settings, not factory limits.
 
+While the arm is at rest, its rest load is slowly relearned, so a change in
+gravity or friction after a move does not use up the push threshold.
+
 This file only does the arithmetic. It talks to nothing, and whoever sends its
 targets must stop sending when `fault` is set.
 """
@@ -71,6 +74,10 @@ class Settings:
     calm_recovery_s: float = 3.0
     rest_samples: int = 25
     rest_spread_nm: float = 0.3   # the arm must be left alone while its rest is taken
+    # Seconds to relearn the rest load while the arm is not being moved. A slow
+    # residual load after a move (up to 0.4 Nm on the wrist roll) would otherwise
+    # sit against the push threshold; 0 turns this off.
+    retare_s: float = 10.0
 
 
 class ArmFollower:
@@ -148,6 +155,11 @@ class ArmFollower:
             self.speed = [0.0] * self.count
         else:
             self.target = then
+        if not self.blocked and not any(self.speed) and s.retare_s > 0:
+            # Keep a slow residual from eating the threshold; a push that is
+            # moving the arm is not touched because its speed is not zero.
+            share = min(1.0, dt / s.retare_s)
+            self.bias = [bias + push * share for bias, push in zip(self.bias, self.push)]
         return list(self.target)
 
     def _take_rest(self, load, angles):

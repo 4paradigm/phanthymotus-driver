@@ -5,7 +5,9 @@ and the factory torque observer through the board's own bridge, and writes
 position targets for the arm's seven joints into the factory command
 buffer. The card ends the session with a line on stdin; the end of stdin or a
 signal does the same. Ending never releases the arm: the last targets stay in
-place under position control.
+place under position control. After the session is ready, a line other than
+``stop`` counts as the card's heartbeat; no heartbeat for HEARTBEAT_TIMEOUT_S
+ends the session, as the factory's freedrive mode does when its commands stop.
 
 One JSON event per line on stdout: ready, follow, ended.
 """
@@ -33,6 +35,7 @@ FREE = (0, 1, 2, 3, 4, 5, 6)
 RANGE_DEG = 15.0
 CYCLE_S = 0.02
 STATUS_S = 0.5
+HEARTBEAT_TIMEOUT_S = 1.5
 ARMLINK_CYLINDER = '/dev/shm/shm_buffer_mc_lifter_joint_states'
 
 
@@ -90,6 +93,18 @@ def emit(event, **fields):
 stop = threading.Event()
 
 
+def read_commands(stream, stop, last):
+    """Read the card's lines: stop ends a session, anything else is a heartbeat."""
+    try:
+        for line in stream:
+            if line.strip().lower() == 'stop':
+                break
+            last[0] = time.monotonic()
+    except Exception:
+        pass
+    stop.set()
+
+
 def main():
     folder = sys.argv[1]
     seconds = float(sys.argv[2])
@@ -101,15 +116,8 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: stop.set())
 
-    def watch_stdin():
-        try:
-            for _ in sys.stdin:
-                break
-        except Exception:
-            pass
-        stop.set()
-
-    threading.Thread(target=watch_stdin, daemon=True).start()
+    last_card = [time.monotonic()]
+    threading.Thread(target=read_commands, args=(sys.stdin, stop, last_card), daemon=True).start()
     reason = 'start_failed'
     try:
         limits, _, model = parse_arm_urdf(open(os.path.join(folder, 'cruzr_y1.urdf'), encoding='utf-8').read())
@@ -174,6 +182,9 @@ def main():
             if stop.is_set():
                 reason = 'stopped'
                 break
+            if ready_sent and time.monotonic() - last_card[0] > HEARTBEAT_TIMEOUT_S:
+                reason = 'card_silent'
+                break
             if o.error:
                 reason = 'observer_' + o.error
                 break
@@ -208,6 +219,7 @@ def main():
                 n += 1
                 if not ready_sent:
                     ready_sent = True
+                    last_card[0] = time.monotonic()
                     emit('ready', arm=side, range_deg=RANGE_DEG)
                 if time.monotonic() - last_status >= STATUS_S:
                     last_status = time.monotonic()

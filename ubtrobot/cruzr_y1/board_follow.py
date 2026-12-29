@@ -6,6 +6,11 @@ card sends ``stop`` on that connection's stdin to end it; closing the
 connection or the driver going away ends it the same way. Nothing is written to
 the robot until a session has been started, and ending a session leaves the arm
 under position control at the targets last written.
+
+Like the factory's freedrive mode, the session is kept alive by a command from
+the card: the card writes a ping line on stdin every HEARTBEAT_SEND_S, and the
+runner ends the session if that stream stops. Losing the connection has the
+same effect.
 """
 import base64
 import io
@@ -25,6 +30,7 @@ FILES = ('follow_runner.py', 'arm_follow.py', 'arm_model.py', 'arm_collision.py'
          'armlink.py', 'wrist_coupling.py')
 CONTAINER_PATTERN = '^walker-motion\\.manipulation_robot_app-'
 STOP_TIMEOUT_S = 5.0
+HEARTBEAT_SEND_S = 0.2
 MAX_SECONDS = 600.0
 # One SSH command carries the script and, encoded, the files; keep it well under
 # the packet size the SSH server accepts for an exec request.
@@ -92,7 +98,10 @@ class BoardFollow:
         self.logs = []
         self.ended = None
         self.lock = threading.Lock()
+        self.stdin_lock = threading.Lock()
         self.out_thread = None
+        self.heartbeat_stop = threading.Event()
+        self.heartbeat_thread = None
 
     def start(self, seconds=120.0, side='left'):
         if not 0 < seconds <= MAX_SECONDS:
@@ -114,6 +123,21 @@ class BoardFollow:
         self.out_thread = threading.Thread(target=self._read_stdout, name='cruzr-follow-out', daemon=True)
         self.out_thread.start()
         threading.Thread(target=self._read_stderr, name='cruzr-follow-err', daemon=True).start()
+        self.heartbeat_thread = threading.Thread(target=self._heartbeat, name='cruzr-follow-ping', daemon=True)
+        self.heartbeat_thread.start()
+
+    def _heartbeat(self):
+        """Keep the runner alive; it ends if these pings stop (or stdin closes)."""
+        while not self.heartbeat_stop.wait(HEARTBEAT_SEND_S):
+            process = self.process
+            if process is None or process.poll() is not None:
+                return
+            try:
+                with self.stdin_lock:
+                    process.stdin.write('ping\n')
+                    process.stdin.flush()
+            except (OSError, ValueError):
+                return
 
     def _log(self, line):
         line = line[:200]
@@ -167,6 +191,9 @@ class BoardFollow:
 
     def stop(self, timeout=STOP_TIMEOUT_S):
         """Ask the session to end and wait for it to say that it did. Raises if it did not."""
+        self.heartbeat_stop.set()
+        if self.heartbeat_thread is not None:
+            self.heartbeat_thread.join(timeout=1.0)
         process = self.process
         if process is None:
             # Nothing was started, so there is nothing on the board to stop.
@@ -174,12 +201,14 @@ class BoardFollow:
             return self.ended
         if process.poll() is None:
             try:
-                process.stdin.write('stop\n')
-                process.stdin.flush()
+                with self.stdin_lock:
+                    process.stdin.write('stop\n')
+                    process.stdin.flush()
             except (OSError, ValueError):
                 pass
             try:
-                process.stdin.close()
+                with self.stdin_lock:
+                    process.stdin.close()
             except (OSError, ValueError):
                 pass
         try:
@@ -201,6 +230,9 @@ class BoardFollow:
         return self.ended
 
     def close(self):
+        self.heartbeat_stop.set()
+        if self.heartbeat_thread is not None:
+            self.heartbeat_thread.join(timeout=1.0)
         process = self.process
         if process is not None and process.poll() is None:
             process.kill()
