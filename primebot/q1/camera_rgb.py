@@ -328,7 +328,11 @@ class CameraRgbCard:
         dimensions = jpeg_size(frame)
         if self.calibration[0] and dimensions != self.output_size:
             # A consumer may already be using K. Never send incompatible pixels.
-            self._clear_frame("Q1 RGB resolution mismatch", size_mismatch=True)
+            self._clear_frame(
+                f"Q1 RGB resolution mismatch: expected {self.output_size[0]}x{self.output_size[1]}, "
+                f"received {dimensions[0]}x{dimensions[1]}. Check camera_rgb.max_width on the driver and relay.",
+                size_mismatch=True,
+            )
             return
         if self.rectifier:
             frame = self.rectifier.apply(frame)
@@ -369,6 +373,8 @@ class CameraRgbCard:
         pipe = JpegPipe(fd, self.stopping, stderr_fd)
         sampled = attempted = connected_ns
         if connected_ns is not None:
+            # Drop the old board clock even if the new handshake times out.
+            self.clock_offset_ns, self.last_capture_ns, self.handshake_ns = None, 0, None
             self.clock_offset_ns, self.last_capture_ns, self.handshake_ns = pipe.relay_clock(connected_ns)
         timeout = FIRST_FRAME_TIMEOUT
         while not self.stopping.is_set():

@@ -31,7 +31,7 @@ class DeployContract(unittest.TestCase):
 
     def test_only_optional_orin_image_packages_rectification(self):
         standard = (HERE / "Dockerfile").read_text()
-        for dependency in ("requirements-camera.txt", "camera-python", "opencv", "import cv2"):
+        for dependency in ("requirements-camera.txt", "camera-python", "opencv", "import cv2", "calibrate_rgb.py"):
             self.assertNotIn(dependency, standard.lower())
         optional = (HERE / "Dockerfile.rectify").read_text()
         self.assertIn("FROM ${Q1_DRIVER_IMAGE}", optional)
@@ -39,6 +39,8 @@ class DeployContract(unittest.TestCase):
         self.assertIn('pip install -i "${PYPI_MIRROR}"', optional)
         self.assertIn("requirements-camera.txt", optional)
         self.assertIn("import cv2", optional)
+        self.assertIn("COPY calibrate_rgb.py /work/primebot/q1/", optional)
+        self.assertIn("primebot.q1.tests.test_camera_calibration_tool", optional)
 
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())

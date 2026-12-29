@@ -614,7 +614,10 @@ The standard Q1 image needs no OpenCV. Use it for the relay and for an Orin with
 `camera_rgb.rectify: false` (default). This keeps the original ISP JPEG and measured K/D.
 The card declares the configured ISP size and matching optics even before capture
 starts. Keep the relay and driver width settings identical. When a calibrated stream
-delivers a different size, those frames are withheld until the expected size returns.
+delivers a different size, the card withholds those frames and clears K/D.
+`info.error` shows the expected and received dimensions. Match `camera_rgb.max_width`
+on the relay and driver to the calibrated output and restart the changed service.
+The next matching JPEG clears the error and restores the calibration.
 
 For correction, build the optional Orin image from the same release used on the relay.
 From the repository root, set `Q1_CAMERA_RELAY_IMAGE` to the full standard image reference
@@ -626,8 +629,9 @@ docker buildx build --platform linux/arm64 --load \
   -f primebot/q1/Dockerfile.rectify -t local/q1:rectify primebot/q1
 ```
 
-Only the derivative includes the hash-checked headless OpenCV wheel. Its build runs
-the pixel, calibration and timestamp test using the driver's interpreter. Use
+Only the derivative includes the hash-checked headless OpenCV wheel and
+`/work/primebot/q1/calibrate_rgb.py`. Its build runs the checkerboard solver tests
+and checks rectified pixels, intrinsics and timestamps using the driver's interpreter. Use
 `local/q1:rectify` only on the Orin, keeping the relay on the original tag. Mount a
 copy of the full driver config, set `CONFIG_PATH` to its container path and enable
 correction there. Check image quality, throughput and latency before navigation.

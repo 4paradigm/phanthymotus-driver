@@ -145,7 +145,7 @@ int main(int argc, char **argv)
         next = next && now < next + period ? next + period : now + period;
         GstBuffer *raw = gst_buffer_new_allocate(NULL, WIDTH * HEIGHT * 3 / 2, NULL);
         GstMapInfo map;
-        if (!gst_buffer_map(raw, &map, GST_MAP_WRITE))
+        if (!raw || !gst_buffer_map(raw, &map, GST_MAP_WRITE))
             errx(1, "map NV12");
         for (unsigned p = 0; p < count; p++) {
             size_t rows = count == 1 ? HEIGHT * 3 / 2 : (p ? HEIGHT / 2 : HEIGHT);

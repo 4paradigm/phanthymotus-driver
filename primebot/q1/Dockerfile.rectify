@@ -11,6 +11,9 @@ RUN /usr/bin/python3 -m pip install -i "${PYPI_MIRROR}" --no-cache-dir --no-deps
 
 FROM ${Q1_DRIVER_IMAGE}
 COPY --from=camera-deps /camera-python/ /usr/local/lib/python3.10/dist-packages/
+COPY calibrate_rgb.py /work/primebot/q1/
 RUN --mount=type=bind,source=tests,target=/work/primebot/q1/tests \
     /usr/bin/python3 -B -c "import cv2" && \
-    /usr/bin/python3 -B -m unittest primebot.q1.tests.test_camera_rgb.CameraLifecycleTest.test_rectification_matches_published_pixels_and_keeps_capture_time
+    /usr/bin/python3 -B -m unittest \
+        primebot.q1.tests.test_camera_calibration_tool \
+        primebot.q1.tests.test_camera_rgb.CameraLifecycleTest.test_rectification_matches_published_pixels_and_keeps_capture_time
