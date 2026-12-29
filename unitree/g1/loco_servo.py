@@ -290,6 +290,7 @@ class G1LocoServoPlugin:
         self._command = None
         self._apply_error = ""
         self._epoch = 0
+        self._pending_interrupts = 0
 
         self._sink: ControlSink | None = None
         self._sub_node = None
@@ -420,8 +421,17 @@ class G1LocoServoPlugin:
 
     def pause_for_interrupt(self) -> dict:
         """A brake-only callback that does not wait for base arbitration IPC."""
-        with self._stream_lock:
-            return self._halt(True)
+        # Fence preflight and queued frames before waiting for an in-flight
+        # send. Keep braking serialized with submit and the SDK call itself.
+        with self._lock:
+            self._pending_interrupts += 1
+            self._epoch += 1
+        try:
+            with self._stream_lock:
+                return self._halt(True)
+        finally:
+            with self._lock:
+                self._pending_interrupts -= 1
 
     def dispatch(self, action: str, args: dict):
         if action == "pause":
@@ -763,11 +773,16 @@ class G1LocoServoPlugin:
             if rejected:
                 self._refuse(rejected.reason, verdict=rejected.verdict)
                 return
+            # Only the two legacy Navi base identifiers may omit the per-frame
+            # contract. Never infer a relay's target from its name or echo.
+            if command["source"] not in ("mcp__actucore__navi", "navi") and (
+                    command.get("format") != VELOCITY_FORMAT or command.get("resource") != "base"):
+                self._refuse("转发来源每帧均须声明 format=control/velocity 和 resource=base")
+                return
             if any(command["values"]) and self._remaining_ms(command) < MIN_CMD_DURATION_MS:
                 self._refuse(f"指令或观测剩余不足 {MIN_CMD_DURATION_MS} ms")
                 return
             with self._lock:
-                self._apply_error = ""
                 self._command = command
             try:
                 outcome = sink.submit(command)
@@ -896,7 +911,8 @@ class G1LocoServoPlugin:
 
     def _apply(self, values, _gripper=None):
         with self._lock:
-            if self._shutdown or not self._running or self._paused:
+            self._apply_error = ""
+            if self._shutdown or not self._running or self._paused or self._pending_interrupts:
                 self._apply_error = "指令已因状态改变失效"
                 return
             epoch = self._epoch
@@ -946,6 +962,10 @@ class G1LocoServoPlugin:
                 # Logging can block. Never send with the pre-log lease.
                 duration_s = self._lease_duration(duration_s)
                 if duration_s is None:
+                    return
+            with self._lock:
+                if self._pending_interrupts or self._epoch != epoch:
+                    self._apply_error = "暂停或状态改变，取消待发送指令"
                     return
             try:
                 ret = self._client.SetVelocity(vx, vy, wz, duration_s)

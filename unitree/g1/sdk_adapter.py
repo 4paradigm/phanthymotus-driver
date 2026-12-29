@@ -91,10 +91,12 @@ class FeedbackSubscriber:
     def _read_loop(self, handler):
         try:
             iterate = getattr(self._channel, "IterRead", None)
-            if iterate is not None:
+            if callable(iterate):
                 self._stream_feedback(iterate, handler)
                 return
             # Older SDKs only support one bounded read at a time.
+            logging.getLogger(__name__).warning(
+                "IterRead unavailable for %s; falling back to bounded SDK Read", self._topic)
             while not self._closed.is_set():
                 sample = self.Read()
                 if self._closed.is_set():

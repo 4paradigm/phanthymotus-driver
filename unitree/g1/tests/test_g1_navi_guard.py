@@ -328,6 +328,8 @@ def test_bundle_registration_and_dispatch(monkeypatch, capsys):
     monkeypatch.setattr(servo.G1LocoServoPlugin, "_open", Mock())
     actual = yaml.safe_load((BASE / "config.yaml").read_text(encoding="utf-8"))["plugins"]
     for cfg, dry_run in [(actual["loco_servo"], True), (None, True),
+                         ({"enabled": True, "dry_run": None}, True),
+                         ({"enabled": True, "dry_run": False, "require_standing": 0}, True),
                          ({"dry_run": False}, True), ({"enabled": False}, None),
                          ({"enabled": True, "dry_run": False}, False)]:
         plugins = {"loco": actual["loco"], "smart_motion": {"enabled": False}}
@@ -348,6 +350,58 @@ def test_bundle_registration_and_dispatch(monkeypatch, capsys):
         assert start["cmd_duration_s"] == start["cmd_duration_cap_s"] == .3
         assert driver.dispatch("loco_servo", {"action": "config", "dry_run": not dry_run})["ok"]
         assert driver.dispatch("loco_servo", {"action": "info"})["dry_run"] is not dry_run
+
+    for invalid in (None, "false", 1):
+        plugins = {"loco": actual["loco"], "smart_motion": {"enabled": False}, "loco_servo": invalid}
+        driver = bundle({"plugins": plugins}, "test", Mock(), Mock(), Mock(), Mock(), Mock())
+        assert all(t["name"] != "loco_servo" for t in driver.get_all_tools())
+    for invalid in ("false", 1):
+        plugins = {"loco": {"enabled": invalid}, "loco_servo": {"enabled": True}}
+        with pytest.raises(ValueError, match="loco.enabled"):
+            bundle({"plugins": plugins}, "test", Mock(), Mock(), Mock(), Mock(), Mock())
+
+
+def test_unmarked_relay_cannot_claim_base_or_consume_first_seq(wall):
+    card, client = open_card()
+    for hint in ({}, {"format": "control/velocity"}, {"resource": "base"},
+                 {"control_interface": {"resource": "base", "format": "control/velocity"}}):
+        card._on_message(frame(9, vx=0., wz=.2, source="custom_relay", **hint))
+        assert card._info()["source"] == ""
+        client.SetVelocity.assert_not_called()
+    card._on_message(frame(9, vx=0., wz=.2, source="custom_relay",
+                           format="control/velocity", resource="base"))
+    client.SetVelocity.assert_called_once()
+
+
+def test_interrupt_fences_velocity_even_when_the_stream_lock_is_busy(wall, monkeypatch):
+    card, client = open_card()
+    duration = card._lease_duration
+    requested = threading.Event()
+    lock = card._stream_lock
+
+    class Gate:
+        def __enter__(self):
+            if threading.current_thread() is pause:
+                requested.set()
+            lock.acquire()
+
+        def __exit__(self, *args):
+            lock.release()
+
+    pause = threading.Thread(target=card.pause_for_interrupt)
+
+    def delay(cap):
+        pause.start()
+        assert requested.wait(2)
+        return duration(cap)
+
+    monkeypatch.setattr(card, "_stream_lock", Gate())
+    monkeypatch.setattr(card, "_lease_duration", delay)
+    card._on_message(frame())
+    pause.join(2)
+    assert not pause.is_alive()
+    client.SetVelocity.assert_not_called()
+    assert card._info()["state"] == "paused"
 
 
 

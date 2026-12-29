@@ -206,6 +206,30 @@ def test_failed_emergency_cannot_release_base_through_pending_commands(monkeypat
     loco.BeginMove.assert_not_called()
 
 
+def test_comm_timeout_brakes_once_after_a_different_failed_stop(monkeypatch):
+    replies, slam, loco = run_commands(
+        monkeypatch, ["navigate_to"] + ["get_state"] * 24 + ["resume_nav"],
+        emergency="tilt", stop=3104)
+    events = [e for e in loco.events if e["type"].startswith("safety_stop")]
+    assert [e["reason"] for e in events] == ["tilt", "comm_timeout"]
+    assert all(e["type"] == "safety_stop_failed" for e in events)
+    assert not replies[-3]["base_available"] and "error" in replies[-2]
+    assert loco.BeginStopMove.call_count == 3  # tilt, timeout, shutdown
+    slam.ResumeNav.assert_not_called()
+
+
+def test_new_timeout_ack_does_not_clear_a_previous_emergency_failure(monkeypatch):
+    replies, slam, loco = run_commands(
+        monkeypatch, ["navigate_to"] + ["get_state"] * 24 + ["resume_nav"],
+        emergency="tilt", pause=(3104, ""))
+    events = [e for e in loco.events if e["type"].startswith("safety_stop")]
+    assert [e["reason"] for e in events] == ["tilt", "comm_timeout"]
+    assert events[-1]["nav_pause"]["status"] == "paused"
+    assert replies[-3]["navigation"]["safety_stop_failed"]
+    assert not replies[-3]["base_available"] and "error" in replies[-2]
+    slam.ResumeNav.assert_not_called()
+
+
 def test_failed_chassis_protection_cannot_be_cleared_by_slam_alone(monkeypatch):
     replies, _, _ = run_commands(
         monkeypatch, ["navigate_to", "stop_nav", "get_state"], emergency="tilt", stop=3104)

@@ -522,6 +522,13 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
             was_active = state in (MotionState.MOVING, MotionState.NAVIGATING, MotionState.NAV_PAUSED)
             target = nav_cmd
             if target:
+                if reason_str == "comm_timeout":
+                    # This fault owns one attempt per navigation target, even
+                    # if a different safety trigger failed earlier. Never let
+                    # a later success release the existing unconfirmed latch.
+                    if target.get("safety_stop_pending") or target.get("comm_timeout_stop_requested"):
+                        return
+                    target["comm_timeout_stop_requested"] = True
                 target["safety_stop_pending"] = target.get("safety_stop_pending", 0) + 1
         stop_result = do_stop(reason_str)
         if reason_str == "tilt":
@@ -968,8 +975,7 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
             temp = max_motor_temp
 
         if lowstate_age > comm_timeout and state in (MotionState.MOVING, MotionState.NAVIGATING, MotionState.NAV_PAUSED):
-            if not nav_stop_unconfirmed(nav_cmd):
-                emergency_stop("comm_timeout", {"last_msg_age_ms": round(lowstate_age * 1000)})
+            emergency_stop("comm_timeout", {"last_msg_age_ms": round(lowstate_age * 1000)})
             return
 
         # 2. Joint overheat

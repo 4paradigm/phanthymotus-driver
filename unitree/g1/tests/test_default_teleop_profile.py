@@ -151,6 +151,16 @@ def test_bundle_shutdown_cleans_all_owners_even_after_failure(failure):
 
 @pytest.mark.parametrize('state,teleop,loco', [(s,t,l) for s in (False,True) for t in (False,True) for l in (False,True)])
 def test_bundle_owns_one_source_independent_of_display_and_arm(monkeypatch, state, teleop, loco):
+    _check_bundle(monkeypatch, state, teleop, loco, expect_servo=loco)
+
+
+@pytest.mark.parametrize('enabled', [False, None, 0, 1, 'true', 'false'])
+def test_disabled_or_mistyped_servo_never_attaches_or_initializes_sdk(monkeypatch, enabled):
+    _check_bundle(monkeypatch, state=False, teleop=False, loco=True, expect_servo=False,
+                  servo_cfg={'enabled': enabled, 'dry_run': False})
+
+
+def _check_bundle(monkeypatch, state, teleop, loco, *, expect_servo, servo_cfg=None):
     import ast
     tree = ast.parse((DRIVER/'main.py').read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'G1DeviceBundle')
@@ -201,12 +211,15 @@ def test_bundle_owns_one_source_independent_of_display_and_arm(monkeypatch, stat
     }.items(): monkeypatch.setitem(sys.modules, name, SimpleNamespace(**attrs))
     cfg = {'plugins':{'state':{'enabled':state}, 'loco':{'enabled':loco}, 'arm':{'enabled':teleop},
                       'smart_motion':{'enabled':False}}, 'teleop_control':{'enabled':teleop}}
+    if servo_cfg is not None:
+        cfg['plugins']['loco_servo'] = servo_cfg
     bundle = namespace['G1DeviceBundle'](cfg,'offline',None,None,None,None,None)
     assert len(sources) == int(state or teleop)
     assert len(displays) == int(state) and len(arms) == int(teleop)
     assert all(c.low_state is bundle._low_state for c in displays+arms)
-    assert len(attached) == int(loco)
-    if loco:
+    assert len(attached) == int(expect_servo)
+    assert hasattr(bundle, '_loco_servo_plugin') is expect_servo
+    if expect_servo:
         assert attached[0] in bundle._plugins
         assert attached[0].dispatch('info', {})['dry_run'] is True
     if teleop:
@@ -216,7 +229,7 @@ def test_bundle_owns_one_source_independent_of_display_and_arm(monkeypatch, stat
             bundle._waist.busy = False
             assert arms[0].legacy_busy() is False
     bundle.start_all(); bundle.stop_all()
-    assert servo_calls == (['init', 0.05] if loco else [])
+    assert servo_calls == (['init', 0.05] if expect_servo else [])
     if sources: assert events[0] == 'source_start' and events[-1] == 'source_stop'
     else: assert not any(e.startswith('source') for e in events)
     if sources and bundle._plugins:

@@ -53,7 +53,10 @@ class RtcManager:
 
         # Pairing and DDS feedback use WSS only. Load codecs for an actual
         # offer, before consuming its ticket or touching any existing peer.
-        from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+        try:
+            from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+        except ImportError as exc:
+            raise RtcRequestError(503, "rtc_unavailable", "RTC transport is unavailable") from exc
 
         try:
             binding, generation = self._runtime.rtc_authority_snapshot()

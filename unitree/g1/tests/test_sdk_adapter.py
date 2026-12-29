@@ -74,6 +74,31 @@ def test_public_channel_qos_empty_invalid_and_restart(factory):
     sub.Close()
 
 
+@pytest.mark.parametrize("broken", [False, True])
+def test_bounded_fallback_warns_once_and_keeps_delivering(factory, caplog, broken):
+    opened, channel_type, _ = factory
+    if broken:
+        channel_type.IterRead = 1
+    sub = FeedbackSubscriber("rt/lowstate", object)
+    done = threading.Event()
+    got = []
+
+    def handler(value):
+        got.append(value)
+        if len(got) == 2:
+            done.set()
+
+    sub.Init(handler)
+    try:
+        opened[0].messages.put(1)
+        opened[0].messages.put(2)
+        assert done.wait(1)
+    finally:
+        sub.Close()
+    assert got == [1, 2]
+    assert len([m for m in caplog.messages if "IterRead" in m and "rt/lowstate" in m]) == 1
+
+
 def test_callback_close_waits_for_inflight_handler_and_drops_pending(factory):
     opened, _, invalid = factory
     entered, release, closed = threading.Event(), threading.Event(), threading.Event()

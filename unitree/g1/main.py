@@ -122,7 +122,10 @@ class G1DeviceBundle:
             self._plugins.append(LedPlugin(plugins_cfg["led"], namespace, executor, audio_client))
             print("[bundle] LedPlugin loaded")
 
-        if plugins_cfg.get("loco", {}).get("enabled", False):
+        loco_enabled = plugins_cfg.get("loco", {}).get("enabled", False)
+        if type(loco_enabled) is not bool:
+            raise ValueError("loco.enabled 必须是布尔值")
+        if loco_enabled:
             from device import LocoStatePlugin, LocoPlugin, StatePlugin
             loco_state = LocoStatePlugin(plugins_cfg["loco"], namespace, executor)
             self._plugins.append(loco_state)
@@ -141,10 +144,18 @@ class G1DeviceBundle:
             print("[bundle] LocoStatePlugin + LocoPlugin loaded")
 
         servo_cfg = plugins_cfg.get("loco_servo", {})
+        if not isinstance(servo_cfg, dict):
+            print("[loco_servo] 配置不是对象，已停用该卡", flush=True)
+            servo_cfg = {"enabled": False}
         # Legacy mounts with loco enabled also expose the card, initially dry.
-        if servo_cfg.get("enabled", plugins_cfg.get("loco", {}).get("enabled", False)) is True:
-            if not plugins_cfg.get("loco", {}).get("enabled", False):
+        if servo_cfg.get("enabled", loco_enabled) is True:
+            if not loco_enabled:
                 raise ValueError("loco_servo requires the loco_state publisher (enable loco)")
+            invalid = [name for name in ("dry_run", "rotate_only", "require_standing")
+                       if name in servo_cfg and type(servo_cfg[name]) is not bool]
+            if invalid:
+                print(f"[loco_servo] {', '.join(invalid)} 必须是布尔值，已恢复受保护的空跑", flush=True)
+                servo_cfg = {**servo_cfg, "dry_run": True, "rotate_only": True, "require_standing": True}
             if "enabled" not in servo_cfg:
                 if servo_cfg.get("dry_run") is False:
                     print("[loco_servo] 未配置 enabled，已忽略 dry_run=false，按空跑启动", flush=True)
