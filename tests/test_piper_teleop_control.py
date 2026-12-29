@@ -387,13 +387,13 @@ class _StepGate:
         self._proceed.set()
 
 
-def _make_hw_env(monkeypatch, extra_teleop=None, motion_enabled=True):
+def _make_hw_env(monkeypatch, extra_teleop=None, motion_enabled=True, *, async_actions=False):
     tmp = tempfile.TemporaryDirectory()
     config = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
     teleop_cfg = {**config['teleop_control'], 'enabled': True, 'hardware_rate_hz': 40}
     if extra_teleop:
         teleop_cfg.update(extra_teleop)
-    config = {**config, 'data_dir': tmp.name, 'async_actions': False, 'teleop_control': teleop_cfg}
+    config = {**config, 'data_dir': tmp.name, 'async_actions': async_actions, 'teleop_control': teleop_cfg}
     node = Mock()
     for name in ('rclpy', 'rclpy.node', 'rclpy.qos', 'std_msgs', 'std_msgs.msg'):
         monkeypatch.setitem(sys.modules, name, Mock(Node=Mock(return_value=node)))
@@ -457,6 +457,72 @@ def test_single_card_routes_only_after_full_release(monkeypatch):
         assert press(False, True) == ['release_required', 'active']
         assert press(True, False) == ['release_required'] * 2
         assert not env.sdk.calls
+    finally:
+        env.cleanup()
+
+
+@pytest.mark.parametrize('shutdown', [None, 'disarm', 'stop'])
+def test_async_dual_exit_and_priority_shutdown(monkeypatch, shutdown):
+    from agilex.piper import intent_teaching
+
+    env = _make_hw_env(monkeypatch, DUAL, async_actions=True)
+    entered, resume = threading.Event(), threading.Event()
+    env.runtime.acp_complete = Mock(return_value={'state': 'received'})
+
+    def delayed_exit(driver, *, on_switch, require_permission):
+        entered.set()
+        assert resume.wait(3)
+        require_permission()
+        return {'executed': True}
+
+    monkeypatch.setattr(intent_teaching, 'exit_teaching_and_hold', delayed_exit)
+    try:
+        schema = env.card.get_tool()['inputSchema']
+        assert set(schema['x-completion']['actions']) == {'exit_teaching_and_hold', 'disarm', 'stop'}
+        env.feed(False)
+        args = dict(action='exit_teaching_and_hold', side='right', workspace_clear=True, take_control=True)
+        result = env.bundle.dispatch(pad.NAME, args)
+        assert result['state'] == 'running' and entered.wait(1)
+        assert env.card.right.hardware_state() == 'exiting_teaching'
+        with pytest.raises(RuntimeError):
+            env.bundle.dispatch(pad.NAME, dict(args, action='arm', side='left'))
+        if shutdown:
+            stopped = env.bundle.dispatch(pad.NAME, {'action': shutdown})
+            assert stopped['state'] == 'running'
+            assert env.card.right.is_cancel_requested()
+        resume.set()
+        env.runtime.completions.wait(3)
+        calls = {c.args[0]: c.args[1:] for c in env.runtime.acp_complete.call_args_list}
+        assert env.runtime.acp_complete.call_count == 1 + bool(shutdown)
+        status, outcome, tool = calls[result['action_id']]
+        assert tool == pad.NAME and env.card.right.hardware_state() == 'disarmed'
+        if shutdown:
+            assert status == 'cancelled'
+            assert calls[stopped['action_id']][0] == 'completed'
+            assert calls[stopped['action_id']][1]['arms']['right']['hardware_state'] == 'disarmed'
+        else:
+            assert status == 'completed' and outcome['side'] == 'right'
+        assert not env.sdk.calls
+    finally:
+        resume.set()
+        env.cleanup()
+
+
+def test_async_reservation_failure_cannot_prevent_cancel(monkeypatch):
+    env = _make_hw_env(monkeypatch, async_actions=True)
+    try:
+        env.feed(False)
+        monkeypatch.setattr(env.runtime.completions, 'reserve', Mock(side_effect=RuntimeError('ACP full')))
+        with pytest.raises(RuntimeError, match='ACP full'):
+            env.bundle.dispatch(pad.NAME, dict(action='exit_teaching_and_hold',
+                                               workspace_clear=True, take_control=True))
+        assert env.card.hardware_state() == 'disarmed' and not env.sdk.calls
+        env.bundle.dispatch(pad.NAME, dict(action='arm', workspace_clear=True, take_control=True))
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        with pytest.raises(RuntimeError, match='ACP full'):
+            env.bundle.dispatch(pad.NAME, {'action': 'disarm'})
+        _wait_info(env, lambda s: s['hardware_state'] == 'disarmed')
+        assert not env.card.shutdown_pending
     finally:
         env.cleanup()
 
@@ -1159,8 +1225,10 @@ def test_hardware_aborts_on_tracking_error_divergence(monkeypatch):
         env.cleanup()
 
 
-def test_hardware_stop_unconfirmed_when_hold_fails(monkeypatch):
-    env = _make_hw_env(monkeypatch)
+@pytest.mark.parametrize('async_actions', [False, True])
+def test_hardware_stop_unconfirmed_when_hold_fails(monkeypatch, async_actions):
+    env = _make_hw_env(monkeypatch, async_actions=async_actions)
+    env.runtime.acp_complete = Mock(return_value={'state': 'received'})
     try:
         gate = _StepGate(monkeypatch, env.card)
         env.feed(False)
@@ -1171,11 +1239,27 @@ def test_hardware_stop_unconfirmed_when_hold_fails(monkeypatch):
         gate.step(2)
         assert env.card.snapshot_info()['applied_frames'] >= 2
 
+        resume = threading.Event()
+
         def fail_joint_ctrl(*target):
+            if async_actions:
+                assert resume.wait(3)
             raise RuntimeError('CAN bus disconnected during hold')
 
         monkeypatch.setattr(env.sdk, 'JointCtrl', fail_joint_ctrl)
-        disarmed = env.bundle.dispatch(pad.NAME, {'action': 'disarm'})
+        if async_actions:
+            try:
+                pending = env.bundle.dispatch(pad.NAME, {'action': 'disarm'})
+                assert pending['state'] == 'running'
+            finally:
+                resume.set()
+            env.runtime.completions.wait(3)
+            env.runtime.acp_complete.assert_called_once()
+            assert env.runtime.acp_complete.call_args.args[:2] == (pending['action_id'], 'error')
+            assert env.runtime.completions.snapshot()[-1]['status'] == 'error'
+            disarmed = env.card.snapshot_info()
+        else:
+            disarmed = env.bundle.dispatch(pad.NAME, {'action': 'disarm'})
         assert disarmed['hardware_state'] == 'stop_unconfirmed'
         assert disarmed['hold_submitted'] is False
         assert 'CAN bus disconnected' in disarmed['hold_error']
@@ -2395,7 +2479,7 @@ def test_dual_primary_block_motion_guards_right_arm_when_left_disarmed(monkeypat
         env.cleanup()
 
 
-def test_dual_primary_stop_paths_cancel_right_arm(monkeypatch):
+def test_dual_primary_stop_paths_cancel_right_arm(monkeypatch, capsys):
     from agilex.piper.device import PiperPlugin
 
     triggers = (
@@ -2423,6 +2507,7 @@ def test_dual_primary_stop_paths_cancel_right_arm(monkeypatch):
             elif action_name == 'unified_stop_motion':
                 assert res['state'] == 'stopping'
                 assert env.runtime.task['state'] == 'idle'
+                assert 'stop_motion cancel_requested card=teleop_control' in capsys.readouterr().out
             assert env.card.right.runtime.cancel.is_set()
 
             right_gate.release()

@@ -14,6 +14,7 @@ from time import monotonic_ns
 
 import numpy as np
 
+from agilex.piper.completion import submit_action
 from agilex.piper.intent_motion import fresh
 from agilex.piper.monitor import fresh_gripper
 from agilex.piper.teleop_kinematics import (
@@ -213,11 +214,45 @@ def _opt_bool(args, key, default):
     return args[key]
 
 
+def dispatch_shutdown(arms, action, finish):
+    """Cancel before reserving ACP capacity; never queue behind active motion."""
+    primary = next(iter(arms.values()))
+    with primary.lock:
+        prior = {side: arm.is_prior_unconfirmed() for side, arm in arms.items()}
+        for arm in arms.values():
+            arm.request_cancel()
+        if primary.shutdown_pending:
+            raise RuntimeError('Teleop shutdown is already pending; check status.')
+        primary._record_event('cancel_requested', f'source=teleop_control.{action}')
+        for arm in arms.values():
+            arm.shutdown_pending = True
+
+    def release():
+        with primary.lock:
+            for arm in arms.values():
+                arm.shutdown_pending = False
+
+    def execute():
+        result = finish(prior)
+        if any(arm.hardware_state() == 'stop_unconfirmed' for arm in arms.values()):
+            raise RuntimeError('Stop unconfirmed; inspect hardware and check teleop info.')
+        return result
+
+    if primary.completions is not None:
+        return submit_action(primary.completions, NAME, action, execute, release=release)
+    try:
+        return finish(prior)
+    finally:
+        release()
+
+
 class TeleopControl:
     def __init__(self, ros2, config, runtime=None, *, lock=None, peer=None, register_hooks=True):
         self.ros = ros2
         self.runtime = runtime
         self.peer = peer
+        self.shutdown_pending = False
+        self.completions = getattr(runtime, 'completions', None) if config.get('async_actions', True) else None
         self._armed_at_ns = 0
         # Lock hierarchy: _hw_lifecycle -> lock.
         self.lock = threading.RLock() if lock is None else lock
@@ -346,17 +381,11 @@ class TeleopControl:
         self._last_input_print = {}
 
     def get_tool(self):
-        # Intentionally omits x-completion: teleop_control has no ACP completion
-        # emitter and operators wait synchronously for confirmed hold results
-        # (~5.5 s bound on exit_teaching_and_hold; <=2 s per arm on disarm;
-        # arm returns immediately after launching the worker). Core's 60 s tool
-        # timeout is the only outer bound; x-manual-execution is a driver-side
-        # convention not yet enforced by agent-core.
         schema = action_schema({
             'start': (['input_topic'],
                       'Bind gamepad for input monitoring only (never opens CAN)'),
             'exit_teaching_and_hold': (['workspace_clear', 'take_control'],
-                'Exit stopped teaching and hold the measured pose. Wait for the synchronous result. '
+                'Exit stopped teaching and hold the measured pose. Wait for confirmed completion. '
                 'Requires a stationary, enabled arm and fresh released input. Does not arm teleop.'),
             'arm': (['workspace_clear', 'take_control', 'enable_gripper', 'invert_x', 'invert_y'],
                     'Enable guarded real-arm CAN teleoperation on shared PiperRuntime'),
@@ -384,6 +413,8 @@ class TeleopControl:
             'x-is-dangerous': True,
             'x-hooks': {h: {'action': 'disarm'} for h in ('on_interrupt_motion', 'on_interrupt_all')},
         })
+        if self.completions is not None:
+            schema['x-completion'] = {'actions': ['exit_teaching_and_hold', 'disarm', 'stop'], 'timeout': 45}
         result = tool(NAME, 'actuator',
                       'Cartesian gamepad teleoperation (input-only on start; explicit arm for guarded CAN control).',
                       schema, topic_in=[{'format': contract.GAMEPAD_FORMAT}])
@@ -398,6 +429,8 @@ class TeleopControl:
         pass
 
     def _bind(self, topic):
+        if self.shutdown_pending:
+            raise RuntimeError('Teleop shutdown pending.')
         if not isinstance(topic, str) or not topic.strip():
             raise ValueError('Connect one gamepad input topic first.')
         if self.node is not None:
@@ -523,7 +556,7 @@ class TeleopControl:
         confirm(args, 'workspace_clear')
         confirm(args, 'take_control')
         with self._hw_lifecycle, self.lock:
-            if self.runtime is None or self._hw_state != 'disarmed':
+            if self.shutdown_pending or self.runtime is None or self._hw_state != 'disarmed':
                 raise RuntimeError('Teaching exit requires a disarmed hardware runtime.')
             self.require_released_input()
             self.runtime.require_motion_permission()
@@ -531,7 +564,6 @@ class TeleopControl:
                 self.peer.require_motion_permission()
             self._hw_cancel.clear()
             self._teaching_exit_done.clear()
-            self._teaching_exit_thread = threading.current_thread()
             self._hw_state = 'exiting_teaching'
 
         switching = False
@@ -546,24 +578,31 @@ class TeleopControl:
             check_exit()
             switching = True
 
-        try:
-            with self.runtime.operation(NAME, 'exit_teaching_and_hold'):
-                self._check_hw_active()
-                driver = self.runtime.connected(cancel_event=self.runtime.cancel)
-                result = exit_teaching_and_hold(driver, on_switch=on_switch, require_permission=check_exit)
-                check_exit()
+        def execute():
+            nonlocal failure
             with self.lock:
-                self._record_event(
-                    'teaching_exit',
-                    f'side={self.deadman_side} executed={result.get("executed")} '
-                    f'mode={result.get("control_mode")} firmware={result.get("firmware")} '
-                    f'max_drift={result.get("max_drift_deg")}',
-                )
-            return {**result, 'state': 'completed', 'hardware_state': 'disarmed'}
-        except BaseException as exc:
-            failure = str(exc)
-            raise
-        finally:
+                self._teaching_exit_thread = threading.current_thread()
+            try:
+                with self.runtime.operation(NAME, 'exit_teaching_and_hold'):
+                    check_exit()
+                    driver = self.runtime.connected(cancel_event=self.runtime.cancel)
+                    result = exit_teaching_and_hold(driver, on_switch=on_switch, require_permission=check_exit)
+                    check_exit()
+                with self.lock:
+                    self._record_event(
+                        'teaching_exit',
+                        f'side={self.deadman_side} executed={result.get("executed")} '
+                        f'mode={result.get("control_mode")} firmware={result.get("firmware")} '
+                        f'max_drift={result.get("max_drift_deg")}',
+                    )
+                if self.peer is not None:
+                    result = {**result, 'side': self.deadman_side}
+                return {**result, 'state': 'completed', 'hardware_state': 'disarmed'}
+            except BaseException as exc:
+                failure = str(exc)
+                raise
+
+        def release():
             # Publish the terminal state and release the waiter atomically.
             with self.lock:
                 self._hw_reason = failure
@@ -576,6 +615,14 @@ class TeleopControl:
                 self._hw_cancel.clear()
                 self._teaching_exit_thread = None
                 self._teaching_exit_done.set()
+
+        if self.completions is not None:
+            return submit_action(self.completions, NAME, 'exit_teaching_and_hold', execute,
+                                 release=release, cancelled=lambda: not switching and self._hw_cancel.is_set())
+        try:
+            return execute()
+        finally:
+            release()
 
     def _arm(self, args):
         from agilex.piper.runtime import confirm
@@ -602,6 +649,8 @@ class TeleopControl:
             if self.runtime.gate.locked():
                 raise RuntimeError(f'Arm is currently busy with {self.runtime.active_card or "another operation"}.')
             with self.lock:
+                if self.shutdown_pending:
+                    raise RuntimeError('Teleop shutdown pending.')
                 self.require_released_input()
                 self.hardware_gripper_enabled = enable_gripper
                 self.invert_x = invert_x
@@ -1286,17 +1335,20 @@ class TeleopControl:
             with self.lock:
                 return {'hardware_state': self._hw_state, 'hardware_reason': self._hw_reason,
                         'samples': [sample.copy() for sample in self._trace]}
-        if action == 'stop':
-            self.stop()
-            with self.lock:
-                return {'state': 'idle', 'input_state': 'idle',
-                        'hardware_state': self._hw_state, 'hold_error': self._hw_hold_error}
+        if action in ('stop', 'disarm'):
+            def finish(prior):
+                if action == 'disarm':
+                    return self.disarm()
+                self.stop(clear_unconfirmed=prior['single'])
+                with self.lock:
+                    return {'state': 'idle', 'input_state': 'idle',
+                            'hardware_state': self._hw_state, 'hold_error': self._hw_hold_error}
+
+            return dispatch_shutdown({'single': self}, action, finish)
         if action == 'exit_teaching_and_hold':
             return self._exit_teaching(args)
         if action == 'arm':
             return self._arm(args)
-        if action == 'disarm':
-            return self.disarm()
         if action == 'start':
             with self._hw_lifecycle, self.lock:
                 self._bind(args.get('input_topic'))

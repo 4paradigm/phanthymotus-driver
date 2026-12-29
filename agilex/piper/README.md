@@ -86,9 +86,10 @@ gamepad. Verify physical left/right wiring.
 If teaching is stopped but still owns the arm, use the separate manual
 `teleop_control.exit_teaching_and_hold` action before arming. Both physical
 confirmations and deployment motion permission are required. It does not home,
-enable motors, or start teleoperation. `teleop_control.exit_teaching_and_hold`
-and `disarm` are intentionally synchronous manual-only actions without
-`x-completion`; see [teaching exit](TEACHING_EXIT.md).
+enable motors, or start teleoperation. Teaching exit, disarm and stop use
+`x-completion`: wait for the terminal result, not merely `running`.
+Stop and disarm signal cancellation before waiting for cleanup; see
+[teaching exit](TEACHING_EXIT.md).
 
 Explicit `arm(workspace_clear=true, take_control=true)` engages guarded 20 Hz
 CAN joint streaming on the shared `PiperRuntime` (same CAN handle, `operation`

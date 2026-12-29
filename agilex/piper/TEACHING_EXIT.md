@@ -1,9 +1,8 @@
 # Exit teaching and hold
 
-`arm_control` now exposes `exit_teaching_and_hold` with the English label
-**Exit teaching and hold**. It takes no parameters and participates in the same
-asynchronous task, completion, Stop and feedback lifecycle as Move. Move itself
-continues to reject teaching mode.
+The unified `arm_control` prepares supported motions by exiting stationary
+teaching when needed. Its standalone **Exit teaching and hold** counterpart
+is on `teleop_control`, not the unified motion card.
 
 The action requires fresh, finite, in-limit joint feedback, no fault, all six
 arm motors already enabled, and teaching recording/playback stopped. It queries
@@ -32,10 +31,9 @@ phase/results; accepting a task is not completion.
 
 ## Teleop card (`teleop_control.exit_teaching_and_hold`)
 
-`arm_control.exit_teaching_and_hold` remains available on `arm_control`. On the
-PiPER gamepad card, start input monitoring first, then explicitly select
+On the PiPER gamepad card, start input monitoring first, then explicitly select
 `teleop_control.exit_teaching_and_hold` with `workspace_clear=true` and
-`take_control=true`. This synchronous operation shares the arm mutex, requires
+`take_control=true`. This operation shares the arm mutex, requires
 the existing deployment motion permission (it cannot grant permission), and
 requires fresh released gamepad input. In single-card dual mode both sessions
 must be disarmed; specify `side: left` or `side: right` so only that arm is
@@ -47,12 +45,13 @@ latches `stop_unconfirmed`; inspect the physical arm before clearing via Stop.
 Wait for the action result and verify CAN feedback. Teleoperation remains
 disarmed and requires a separate explicit Arm request.
 
-`teleop_control.exit_teaching_and_hold` (~5.5 s bound) and dual `disarm`
-(up to 2 s per arm) are intentionally synchronous manual-only actions without
-`x-completion`, so operators wait for a confirmed hold before arming.
-`x-manual-execution` is a driver-side metadata convention not yet enforced by
-`agent-core`; callers wanting an asynchronous `x-completion` job should use
-`arm_control.exit_teaching_and_hold`.
+`exit_teaching_and_hold`, `disarm` and `stop` use ACP completion (45 s timeout)
+with the default `async_actions: true`. Fast calls can return a final result
+directly. For `running`, match the action ID to the completion or check
+`arm_control.get_status` completion records. Stop and Disarm signal both workers
+before waiting for cleanup, even if completion reservation fails. An error is
+not a confirmed stop: inspect both arms and actual feedback before retrying.
+A submitted hold is not proof of physical standstill.
 
 ## Evidence and limits
 

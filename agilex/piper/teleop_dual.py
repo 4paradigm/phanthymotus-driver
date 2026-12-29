@@ -2,7 +2,7 @@
 import threading
 
 from agilex.piper.runtime import PiperRuntime
-from agilex.piper.teleop_control import NAME, TeleopControl
+from agilex.piper.teleop_control import NAME, TeleopControl, dispatch_shutdown
 
 
 class _DualPeerLink:
@@ -87,6 +87,8 @@ class DualTeleopControl:
                 raise
             self.arms[side] = arm
         self.left, self.right = self.arms['left'], self.arms['right']
+        # Right owns its CAN gate, but both sides report through the registered card.
+        self.right.completions = self.left.completions
         self.left.register_runtime_hooks()
         self.right.register_runtime_hooks()
         # The left hook covers the primary CAN only. Card-wide stops must reach both runtimes.
@@ -126,13 +128,14 @@ class DualTeleopControl:
     def stop(self):
         self._stop_sessions(unbind=True)
 
-    def _stop_sessions(self, *, unbind):
+    def _stop_sessions(self, *, unbind, prior=None):
         with self.lock:
             if unbind:
                 self._stopping = True
-            prior = {side: arm.is_prior_unconfirmed() for side, arm in self.arms.items()}
+            if prior is None:
+                prior = {side: arm.is_prior_unconfirmed() for side, arm in self.arms.items()}
             self._cancel()
-        # A synchronous teaching exit may be waiting for the SDK. Signal first;
+        # A teaching exit may be waiting for the SDK. Signal first;
         # never report success or close its handle if the operation is stuck.
         if not self.lifecycle.acquire(timeout=2.0):
             raise RuntimeError('Dual teleop is still stopping; stop not confirmed.')
@@ -172,8 +175,11 @@ class DualTeleopControl:
             with self.lock:
                 return {'arms': {side: arm.dispatch(action, forwarded) for side, arm in self.arms.items()}}
         if action in ('stop', 'disarm'):
-            self._stop_sessions(unbind=action == 'stop')
-            return self._info()
+            def finish(prior):
+                self._stop_sessions(unbind=action == 'stop', prior=prior)
+                return self._info()
+
+            return dispatch_shutdown(self.arms, action, finish)
         with self.lifecycle:
             with self.lock:
                 if self._stopping:
