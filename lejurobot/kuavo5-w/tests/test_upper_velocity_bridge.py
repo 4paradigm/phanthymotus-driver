@@ -136,6 +136,17 @@ print(json.dumps({{'state':'held'}}),flush=True)
         return types.SimpleNamespace(manual_mode=False,mapping=False,soft_estop=False,
             estop=False,bumper=False,driver_error=False,driver_enable=True)
 
+    def test_servo_feedback_refuses_unknown_or_unsafe_factory_flags(self):
+        self.assertIsNone(remote.servo_feedback(None, 10.))
+        sample = remote.servo_feedback((self.state(), 10.), 10.1)
+        self.assertIsNone(sample['error'])
+        self.assertAlmostEqual(sample['age_s'], .1)
+        for key in vars(self.state()):
+            for invalid in (None, key != 'driver_enable'):
+                state = self.state()
+                setattr(state, key, invalid)
+                self.assertEqual(remote.servo_feedback((state, 10.), 10.1)['error'], key)
+
     def test_only_fresh_authorized_healthy_auto_velocity_is_forwarded(self):
         state=self.state();sample=(10.,True,[.1,0.,0.,0.,0.,.2])
         self.assertEqual(remote.bridge_values(sample,(state,10.),True,10.1),sample[2])

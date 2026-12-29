@@ -1198,6 +1198,27 @@ class KuavoBundle:
         if type(motion_enabled) is not bool:
             raise ValueError("motion_enabled must be a YAML boolean")
         plugins_cfg = config.get('plugins', {})
+        if not isinstance(plugins_cfg, dict):
+            raise ValueError('plugins must be a YAML mapping')
+        # Validate before both legacy profile upgrade and tool registration.
+        # Do not turn a malformed allowlist (e.g. enabled: "false") into consent.
+        drive_key = 'loco' if 'loco' in plugins_cfg and 'base_drive' not in plugins_cfg else 'base_drive'
+        for name in (drive_key, 'loco_state'):
+            section = plugins_cfg.get(name, {})
+            if not isinstance(section, dict):
+                raise ValueError(f'plugins.{name} must be a YAML mapping')
+            if type(section.get('enabled', True)) is not bool:
+                raise ValueError(f'plugins.{name}.enabled must be a YAML boolean')
+        servo_config = plugins_cfg.get('base_servo', {})
+        if not isinstance(servo_config, dict) or type(servo_config.get('enabled', True)) is not bool:
+            raise ValueError('plugins.base_servo.enabled must be a YAML boolean')
+        # Upgrade a mounted navigation profile, not a drive-only allowlist.
+        # No inherited movement consent for a card absent from the old mount.
+        add_servo = ('base_servo' not in plugins_cfg
+                     and all(name in plugins_cfg and plugins_cfg[name].get('enabled', True) is True
+                             for name in (drive_key, 'loco_state')))
+        if add_servo:
+            servo_config = {'enabled': True, 'dry_run': True}
         capture_config = plugins_cfg.get('vision_capture', {})
         capture_enabled = capture_config.get('enabled', True) if isinstance(capture_config, dict) else None
         if type(capture_enabled) is not bool:
@@ -1271,7 +1292,7 @@ class KuavoBundle:
         self.spatial = ControlledSpatialPlugin(self, config.get('controlled_spatial', {}))
         self.spatial_map = SpatialMap(ros2_node, namespace, self.spatial.archive,
                                       self.spatial.store, self.spatial.preview_pose_updates)
-        self.base_servo = BaseServo(self, ros2_node, (config.get('plugins') or {}).get('base_servo'))
+        self.base_servo = BaseServo(self, ros2_node, servo_config)
         self.head_servo = HeadServo(self, ros2_node, (config.get('plugins') or {}).get('head_servo'))
         self.boot_remote = BootRemote(self, config.get('host_runtime', {}).get('remote_ready_on_first_boot', False))
         self.upper_bridge = UpperVelocityBridge(self)
@@ -1279,6 +1300,8 @@ class KuavoBundle:
         self.tracker.on_completed = self.upper_bridge.request_return
         if "plugins" in config:
             plugin_config = dict(config['plugins'])
+            if add_servo:
+                plugin_config['base_servo'] = servo_config
             if 'teleop_control' in plugin_config:
                 plugin_config['teleop_control'] = teleop_config
             if 'kuavo5w_teaching' in plugin_config:
@@ -1388,6 +1411,39 @@ class KuavoBundle:
             self.state.remote_mode_unresolved = False
             return False
         return True
+
+    def require_base_servo_ready(self, *, stationary, linear_limit, angular_limit):
+        """Caller holds tracker.lock. Check the existing route without any preparation."""
+        reason = self.control_blocker()
+        if (reason or self.spatial.mapping_active() or self.spatial.boot_remote_pending()
+                or self.spatial.base_preparation_required):
+            raise RuntimeError(reason or 'base servo control is busy')
+        self.require_base_control(BaseServo.PREFIX)
+        if not self.chassis.upper_route_ready() or self.state.read('base_velocity_source')[0] != 'nav_mpc_move_base':
+            raise RuntimeError('base servo requires an established upper velocity route')
+        self.upper_bridge.require_servo_ready()
+        battery = self.peripherals.snapshot('battery')
+        if not battery['valid'] or battery['main_soc_percent'] <= 0:
+            raise RuntimeError('base servo main battery missing, stale or empty')
+        self.sensors.require_servo_odometry(stationary=stationary,
+                                            linear_limit=linear_limit, angular_limit=angular_limit)
+
+    def acquire_base_lease(self, *, request_epoch, validate, linear_limit, angular_limit):
+        """Reserve an already-enabled base for servo output, with an initial zero.
+
+        Never call start_motion or begin a transition: no enable, mode change,
+        native preparation, cancellation, soft-stop release or mux handoff.
+        """
+        with self.tracker.lock:
+            if request_epoch != self._stop_epoch:
+                raise InterruptedError('base servo request superseded by stop')
+            if 'base' in self.tracker._active:
+                raise RuntimeError('base is busy; stop the current action first')
+            self.require_base_servo_ready(stationary=True, linear_limit=linear_limit,
+                                          angular_limit=angular_limit)
+            return self._publish_motion_locked(
+                'base', BaseServo.PREFIX, (CARD_CONTROL_MODE,), lambda: self.twist('/cmd_vel'),
+                validate, {'automatic': False, 'mode': CARD_CONTROL_MODE}, notify=False)
 
     def _publish_motion_locked(self, channel, tool, modes, publish, validate, preparation, notify=True):
         self.state.require_motion(modes)
@@ -1602,7 +1658,7 @@ class KuavoBundle:
                 with self.tracker.lock:
                     self._check_transition(token)
                     self.twist('/cmd_vel')
-                handoff = self.chassis.execute_upper_handoff(token, upper_route_key, persist_preparation=True)
+                handoff = self.chassis.execute_upper_handoff(token, upper_route_key)
                 velocity, _ = self.state.read('upper_velocity_enabled')
                 preparation['chassis_velocity_source'] = handoff['velocity_source']
             if channel == 'base' and upper_velocity and velocity is not True:
@@ -1650,9 +1706,6 @@ class KuavoBundle:
             raise
         finally:
             self._end_control(token)
-
-    def prewarm_upper_route(self, request_epoch=None):
-        return self.chassis.prewarm_upper_route(request_epoch=request_epoch)
 
     def prepare_mapping_velocity(self, request_epoch):
         """Restore the factory remote's MPC route without enabling motors."""

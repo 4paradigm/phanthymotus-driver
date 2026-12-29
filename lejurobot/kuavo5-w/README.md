@@ -177,7 +177,8 @@ controller/host/chassis分别报告checking/ready/blocked及错误，不传输�
 只请求一次初始化，等待其后新鲜BaseArm(mode=3)反馈，再请求enable=false并确认新false。
 超时不重发、不假报complete。若已有外部控制器，仅在其已初始化且已暂停、型号/测量匹配时观察接管，
 不抢占另一控制者。`boot_pause_confirmed`是开机历史结果，当前使能仍以独立新鲜反馈为准。
-开机状态超过3秒未更新会阻止运动。新运动动作在参数/限位通过后自动恢复，不恢复旧目标；
+开机状态超过3秒未更新会阻止运动。支持主动准备的运动动作在参数/限位通过后自动恢复，不恢复旧目标。
+`base_servo` 只能使用已有控制通道。
 相机、音频或基础遥测的start/info不会触发enable=true。
 
 默认开启的 `host_runtime.remote_ready_on_first_boot: true` 仅在上述开机初始化并确认暂停完成后，
@@ -396,7 +397,9 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | `loco_state` | 系统 `start`、`stop`、`info` | 两路：map/odom 位置、角度、速度 JSON + 独立 `state/odom` / `motus.odom/1` |
 | `model` | resource 读取 | 本地 `resource/kuavo5w_model.urdf` 参考骨架；离线可读 |
 
-`base_servo` 是轮式底盘连续伺服卡。在画布将 ActuCore navi 的 `control/velocity` 输出连接到它；Agent Core 在 start 传入 `input_topic`，并从返回值读取 `control_interface` 描述符。相机/深度连接对应传感器，里程计连接 `loco_state` 的 odom 流。
+`base_servo` 是轮式底盘连续伺服卡。将 ActuCore Navi 的唯一一路 `control/velocity` 输出连接到它。
+Agent Core 在 `start` 时传入 `input_topic`，从返回值读取 `control_interface` 描述符。
+同时接入多路速度源会在订阅前被拒绝。
 
 视觉导航接线：`camera_head → vop → navi`（检测结果）、`camera_depth → navi`（米制深度）、`loco_state` 的 `state/odom → navi`、`laser_scan → navi`（2D 雷达避障，声明 `motus.scan/1`），输出分别连到 `navi → base_servo`（底盘）和 `navi → head_servo`（头部跟随）。需要预览叠加时，也可将 `camera_head` 的图像直接连入 navi。**不要把底盘 camera_left/right 的检测框与头部 camera_depth 混用**；它们来自不同镜头，像素位置不对应。底盘RGB如需视觉深度，应从同一路RGB生成 visual_depth。`camera_head` 与 `camera_depth` 不再重复暴露独立的 `state/extrinsic` 输出端口（旧画布若连接该端口需删除）；动态外参（`motus.camera_mount/1`，`origin: ground_projected`）统一随 `camera_info` 携带。
 
@@ -409,19 +412,118 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 `base_servo.info.control_interface.footprint` 优先读取真机 `/humanoid_description` 中 `base_link` 的直立圆柱碰撞体，标注 `source: vendor-spec`、`scope: chassis`，附运行时URDF哈希；当前v63模型半径0.37m，因此前/后/半宽均为0.37m，不另加规划器padding。此为厂家底盘模型，非全身实测包络，机器人高度仍为null。模型缺失/不支持时退回厂商costmap多边形加padding并标记estimate；若costmap包络更大则保留更大的估计值。当前现场costmap为±0.34m加0.01m padding。伸臂、头部姿态和实际避障效果须另行验证。
 
 
-速度协议与 R1 一致：ROS2 `std_msgs/String` JSON，`motus.control/1`、`mode=twist`、`dof=6`，机身系 `[vx,vy,vz,wx,wy,wz]`，单位 m/s、rad/s，vz/wx/wy 必须为零。复用主节点 domain 42 的隔离 DDS，工作线程经 rosbridge 转发 ROS1 `/cmd_vel`。期望10Hz、最大20Hz；校验序号、TTL和观测时间，300ms断流发零速、拒绝1000ms以上旧观测（适配头部 Orbbec Gemini 335L 软件 D2C ~500ms 硬件对齐滞后，实测全链路 670–788ms）；支持通过 `config` 动作设置 `speed_preset`（`low`/`medium`/`high`）与 `dry_run`；慢速使能完成后再次检查首帧是否过期，不执行积压旧目标。ROS2回调仅保留最新消息，不等待SSH或控制服务。
+速度协议使用 ROS 2 `std_msgs/String` JSON，经 domain 42 的 DDS 接收。命令为 `motus.control/1`、
+`mode=twist`、`dof=6`，机身系 `[vx,vy,vz,wx,wy,wz]`，单位 m/s 和 rad/s，vz、wx、wy 必须为零。
+六轴属于同一 `base` 组，顶层 `units` 按线速度、角速度和时间分别声明 m/s、rad/s 和 s。
+命令和回显描述符中的坐标系、模式、维数、单位及轴顺序不得冲突。机身系只接受 `base_link`。
+Agent Core 接线时传入 `input_topic` 或 `input_topics`。直接调用者若额外传入
+`input_format`，只接受 `control/velocity`。消息中的目标另行逐帧核对。
+Core #562 的 Navi 底盘帧标注 `format=control/velocity` 与 `resource=base`。
+头部帧标注 `control/head_velocity` 与 `head`，包括旧单口接线中与底盘同名的来源。
+顶层或回显中的任一目标冲突都会拒绝，并撤销实控确认。保留对旧话题末段 `head_cmd`
+和来源后缀 `_head` 的拦截，即使只发偏航速度且不带回显也拒绝。
+期望 10 Hz，最大 20 Hz。保留 1000 ms
+观测限制，覆盖头部 Orbbec Gemini 335L 软件 D2C 对齐滞后及此前实测的 670–788 ms 链路延迟。
+驱动校验来源、序号、指令和观测时效，再做限步。首帧、恢复及停车后的下一帧从零开始，
+每步 vx、vy 最多变化 0.05 m/s，偏航最多变化 0.1 rad/s。回到零的轴立即清零。
+同一工作周期内，先检查全零帧。第一条符合协议和时效的全零帧优先进入仲裁，
+同周期的非零目标直接丢弃，运动从后续周期的新帧开始。没有有效零帧时只取最新命令。
+每周期最多暂存 8 条零帧，达到上限后本周期不再收帧。拒绝时向自己占有的底盘发零速，丢弃旧目标。
+
+`info.last` 显示最近一次判定，`info.counters` 在本次驱动进程中按最终判定累计。
+每个选中处理的帧只记一次，可区分正常接受 `applied`、限步 `clamped`、丢弃 `dropped`、
+拒绝 `rejected` 和中止 `aborted`。加载期丢弃、目标错接、缺少确认或标记均有记录。
+未被选中的候选帧、零速预筛和定时器检查不单独计数。空跑也计入，不能据此认定底盘已移动。
 
 `pause`及全局中断锁存暂停，需`resume`才接收后续帧；普通`base_drive.move/move_relative`优先暂停伺服。与厂商导航/建图共用内部base通道互斥。速度流不创建ACP pending，视觉导航到达由ActuCore navi负责ACP。容器启动不会自动订阅速度流。`info`返回输入话题、描述符、底盘准备状态、最近校验结果和执行次数。厂商控制器的速度超时机制保留。
 
 `base_servo.start` 成功接受输入订阅统一返回执行器生命周期 `state: ready`；
 `stream_state` 与 `startup` 单独报告 paused/loading/running 和底盘准备结果。
-ready 仅表示卡片生命周期已接受，不表示底盘已完成准备或已使能；未完成准备时不执行速度输入。
-当 `base_servo` 处于 `running` 且底盘空闲无原生导航任务时，后台会自动预热上位机速度桥并将底盘 mux 切至 `nav_mpc_move_base`（`prewarm_upper_route`），以便首帧速度直通并保持 H12 遥控就绪。
+ready 仅表示卡片生命周期已接受，无法证明底盘已完成准备或已使能。
+其他卡准备底盘期间，本卡丢弃收到的输入，`info.last` 显示 `dropped` 和
+`chassis startup in progress`。准备完成后不会补发旧帧，须等待新帧。
+伺服只能使用已经就绪的上位机速度桥和 `nav_mpc_move_base` 通道。
+启动、恢复、空闲和首帧均不会启动底盘准备、解除急停、取消原有任务、使能全身、切换模式或重选通道。
 `info` 保留实际流状态，重复 start 同样返回 ready，且不重新接管其他底盘动作。
 
 速度依据为2026-11-19真机只读核对：正在使用的 `humanoid_wheel_interface/config/kuavo_s63/task.info` 中 `wheel_move.max_vel=[0.8,0.8,1.6]`；底盘 `leju_node.launch` 及运行时 `/leju_node/max_linear_vel`、`max_angular_vel` 均为1.0。驱动取交集：平移合速度0.8m/s、旋转1rad/s。这是厂商软件命令包络，不宣称硬件极限；其他固件仍可能进一步限幅。官方《轮臂控制API》给出了单位和停止语义，没有统一的硬件最高速度数字。`controlled_spatial`仍遵守厂商路径规划器自己的速度限制。
 
-新增模块复用既有 `common/control`、std_msgs及rclpy，无新增pip/apt依赖。旧的持久化配置需加入`plugins.base_servo: {enabled: true}`，显式禁用配置仍受尊重。404项离线测试覆盖速度流、断流、旧帧、全局暂停、动作抢占、重连及使能期间暂停的晚响应竞态。新镜像已验证domain 42下的真实DDS收发和断流零速，ROS1端使用内存替身，不连接电机；尚未以新档位执行真机运动或验证整条视觉导航到达。
+#### 配置与验证顺序
+
+本次交付只具备离线和空跑验证证据。常规部署保持 `dry_run: true`，同时检查旧挂载是否曾显式关闭空跑。
+实控仍待独立授权的现场验证。记录机器、候选镜像、原厂反馈频率与往返耗时、`/cmd_vel`、
+实测 `/odom` 和停车回执前，不将 `dry_run: false` 用于日常运行。以下实控步骤仅供获准的现场验证使用。
+
+1. 随包 `config.yaml` 中 `plugins.base_servo` 默认启用，低速档 `low`，`dry_run: true`。
+   驱动启动时从部署 YAML（可由 `CONFIG_PATH` 指定）读取实控许可。随包配置和缺少
+   `dry_run` 的旧挂载均只允许空跑。此时 `info.deployment_allows_live` 为 `false`，
+   配置和动作字段 `dry_run` 都限定为 `enum: [true]`，
+   画布、直接调用或重放的 `config`、`start` 请求若携带 `dry_run: false`，会报错并保留原配置。
+   暂停和停车仍可用。旧挂载若同时启用 `base_drive` 和 `loco_state`、未配置本卡，
+   升级后默认显示且只空跑。没有 `base_drive` 时沿用旧键 `loco`，两键并存时以
+   `base_drive` 为准。不会从旧键继承实控许可。仅点动的旧白名单、禁用底盘或
+   里程计的配置都不会自动新增本卡，显式禁用本卡仍生效。YAML 重启后生效。
+   `plugins` 及其中的 `base_drive`、`loco_state` 必须为映射，`enabled` 要用 YAML 布尔值。
+   若字段类型错误，驱动在注册 ROS 话题前报告配置路径并拒绝启动，请修正后重启。
+2. 在画布配置中确认空跑，再接入单路速度流。用 `info` 查看 `dry_run: true` 和
+   `dry_run_applied` 随有效帧递增。空跑不申请控制。速度档或空跑配置变更会先停车并暂停，
+   清除排队帧。Agent 调速表单列出 `speed_preset`，可选 `low`、`medium`、`high`。
+   表单不验证调用者身份。只有在独立获准的现场验证中，才可由部署方开启实控许可。
+   变更前先安全停车并断开速度流，再在部署文件中显式设置 `plugins.base_servo.dry_run: false`
+   并重启驱动。此时 `deployment_allows_live` 为 `true`，且初始已退出空跑。
+   重新接线前先在画布设为空跑并核对 `info`。
+   这项许可对所有可调用本卡的请求生效，任何调用方均可请求退出空跑，仍受控制权和反馈检查约束。
+   若要撤销许可，先安全停车，恢复部署文件中的 `dry_run: true` 后重启并核对 `info`。
+   升级驱动、切档或从空跑切到实控后，先停 Navi 和 `base_servo`，重新连接底盘卡，
+   再启动 Navi 读取当前声明和限值。启动失败后，重试不会沿用上次被拒绝的实控参数。
+   实控下，当前来源首次发送非零速度前或同一帧必须回显兼容的 `control_interface`，
+   含 `base_link` 六轴顺序、`base` 分组及独立的线速度、角速度和时间单位。
+   旧版把同组平移和偏航都标为 `unit: m/s`，这种声明会被拒绝并取消该次确认。
+   实控也会拒绝标为空跑或速度上下限与当前档位不符的回显。
+   通过 `info.confirmed_source` 核对已确认来源，查看 `last.reason` 了解拒绝原因。
+   同来源后续消息可省略回显。如果协商帧带有逐帧目标标记，后续无回显的非零实控帧
+   至少须保留正确的 `format` 或 `resource`。空跑可核对无回显消息，合法全零指令仍可停车。
+   旧版从未带标记的底盘可在有效回显后继续使用。旧版主口若换成同名头部且丢失回显，
+   它的纯偏航与底盘指令无法区分。不要在同一订阅混接或热切换，先停两端再重新协商。
+   若首帧丢失，当前 Navi 每 50 帧回显一次，10 Hz 下可能需等约 5 秒。
+   转发端须保留协商回显，完全不传声明的旧接线只能空跑和停车。
+   已订阅时，重复启动给出非法档位或更换输入话题会被拒绝，原订阅与配置保持不变。
+   配置后对原话题重复 `start` 仍保持暂停。显式恢复后使用下一周期的新帧。
+   时间戳精度为毫秒，启动或恢复所在毫秒的帧无法区分新旧，一律丢弃。
+   若提示 `in the future`，核对指令或观测时间戳、偏差和发布端与驱动端时钟同步。
+   即使只超前 1 ms 也拒绝。单个工作周期最多保留 8 条零速候选，达到上限后丢弃
+   本周期后续指令，包括非零速度。停车后需等新的有效帧。
+   暂停或切换空跑保留原来源的序号记录。完整 `stop` 再 `start` 后允许使用新的序号序列。
+3. 确认 `footprint` 来源。Core 使用 `2 * half_length` 计算车头至车尾的距离，
+   本卡从已有运行时底盘模型或 costmap 的前后边界求和后折半。无有效数据时不声明。
+   检查 `stamp_ms` 和 `obs_stamp_ms`。工作线程约每 50 ms 检查一次，以指令有效期、
+   观测剩余时间和 300 ms 断流限制中最短者为准。超时、未来、越界和恢复前的帧不能续期。
+4. 仅限获准现场验证。先在空跑或独立只读采集中记录候选镜像、机型、两端时钟偏差、
+   原厂反馈年龄与往返耗时、里程计采样与接收年龄。以下门槛尚无本版本真机验证。
+   取得现场运动授权、确认安全且 `deployment_allows_live: true` 时，核查 `control_ownership`、使能反馈、BaseArm、
+   底盘 AUTO、无急停或故障、主电池有效且非空、上位机通道已建立，再退出空跑。
+   通道由已获授权的控制流程（如 `base_drive`）完成上位机交接后建立。先确认前一动作已结束、
+   底盘停稳、速度源为 `nav_mpc_move_base`。全身暂停或 ROS 1 重连会使旧交接失效。
+   若出现 `requires an established upper velocity route`，保持空跑并由现场操作员核对控制权，
+   本卡不会自动准备通道或解除急停。
+   本卡通过随包速度桥读取原厂状态。参照底盘侧 `bridge_values` 的样本年龄上限，
+   暂以 300 ms 为样本年龄与整段往返耗时的合计上限，现场时延待测。运行中一旦超时即停车并暂停，
+   后续反馈恢复不会自动续动。显式恢复时重新检查同一时限。
+   机身系 `/odom` 的发布端和驱动主机须使用同步的系统时间。分别检查两路时间差，均须在
+   0 至 500 ms 内，包含两端。500 ms 参照现有 `loco_state` 快照的有效窗口，
+   属于软件估计，采集和接收延迟仍待现场分别实测。错误中的 `capture_age_s` 是驱动系统时间减去原始
+   `header.stamp`，`receive_age_s` 是本机单调时钟距最近一次接收的秒数。
+   `capture`、`receive` 分别显示 `fresh`（有效）、`stale`（过期）或 `future`（时间在未来）。
+   采样异常时核对两端时钟同步、时间戳来源和传输延迟。仅接收过期时检查话题发布和桥接是否中断。
+   只读里程计显示可能回退到接收时间，不能据此确认采样新鲜。任一路不合格都拒绝实控。
+   首次占用时 vx、vy、wz 绝对值分别不超过 0.01 m/s、0.01 m/s、0.01 rad/s。
+   运行中按当前档位检查实测平移合速度和偏航角速度的绝对值。低速档分别限于 0.24 m/s 和 0.3 rad/s。
+   这是当前档位的命令上限，未增加测量噪声余量。现场需对照指令和实测峰值，记录超调、停车时延和距离。
+   实测超限会触发停车和暂停。恢复前须重新核实通道就绪，伺服不代为恢复控制权。
+   反馈缺失、过期或控制权不明时拒绝实控，不能靠反复启动或恢复解除停车故障联锁。
+5. 配置切换后显式 `resume`，确认 `stream_state` 后发送新帧。核对 ROS 1 `/cmd_vel`、
+   独立里程计的实测速度和停稳。空闲零帧不申请控制。本轮用隔离回环和模拟反馈验证，
+   实际画布、设备反馈、制动时延、完整导航到达仍须现场验证。
 
 sensor/actuator 卡片实现系统生命周期动作；`model` 为读取型 resource。
 `model.start/stop/info`仅返回独立生命周期状态，不加入传感器发布循环；
@@ -429,7 +531,8 @@ sensor/actuator 卡片实现系统生命周期动作；`model` 为读取型 reso
 业务参数通过 `x-action-params` 分组并声明动作各自的 required；`dispatch()` 返回普通 dict，HTTP 层只包装一次 MCP content。
 `config.yaml` 的 `plugins.<card>.enabled` 决定卡片是否暴露。
 
-初始化流程等待实际BaseArm反馈（mode=3），再进入软件暂停；新的运动动作自动恢复控制。
+初始化流程等待实际 BaseArm 反馈（mode=3），再进入软件暂停。
+仅支持主动准备的运动动作可恢复控制，`base_servo` 不会自动恢复。
 不提供单独的模式切换/恢复卡，底盘、手臂等执行卡的 `stop_move` 和中断 hook 仍会全身软件暂停。
 底盘执行卡已从 `loco` 更名为 `base_drive`，动作、单位、ACP及`base`资源锁保持一致。
 旧部署配置的`plugins.loco`自动迁移为新名称；若同时指定`plugins.base_drive`，以新键为准。
@@ -964,8 +1067,9 @@ cancels the task.
 `navigate_to_pose` and `navigate_to_tag` accept a 0.05–0.5 m/s linear speed
 limit (default 0.15 m/s). The factory planner and obstacle handling determine
 the actual speed.
-`base_drive` and `base_servo` restore this switch before publishing; starting
-mapping restores the upper MPC remote-control route without resuming motors.
+`base_drive` restores this switch before publishing. `base_servo` requires
+the upper route to be ready already. Starting mapping restores the upper MPC
+remote-control route without resuming motors.
 Stops retain the software stop and require native cancellation plus fresh
 stationary odometry. Factory historical task queries can retain status 1 after
 a goal has been replaced; that history alone does not prove it is still active.

@@ -1300,6 +1300,43 @@ class DriverContractTests(unittest.TestCase):
         finally:
             bundle.close()
 
+    def test_loco_navigation_upgrade_uses_effective_drive_and_never_inherits_live_permission(self):
+        legacy = {'loco': {'enabled': True}, 'loco_state': {'enabled': True}}
+        off = {'enabled': False}
+        for changes, drive, visible in (
+                ({}, True, True),
+                ({'loco': {'dry_run': False}, 'loco_state': {}}, True, True),
+                ({'loco': off}, False, False),
+                ({'loco_state': off}, True, False),
+                ({'base_servo': {'enabled': False, 'dry_run': False}}, True, False),
+                ({'base_drive': off}, False, False),
+                ({'base_drive': {}, 'loco': off}, True, True)):
+            with self.subTest(changes=changes):
+                plugins = {**legacy, **changes}
+                config = {'plugins': copy.deepcopy(plugins)}
+                ros = FakeRos1()
+                bundle = driver.KuavoBundle(config, 'legacy', ros, FakeNode())
+                try:
+                    names = [tool['name'] for tool in bundle.get_all_tools()]
+                    self.assertNotIn('loco', names)
+                    self.assertEqual(names.count('base_drive'), int(drive))
+                    self.assertEqual(names.count('base_servo'), int(visible))
+                    replay = bundle.dispatch('base_servo', {'action': 'config', 'dry_run': False})
+                    info = bundle.dispatch('base_servo', {'action': 'info'})
+                    if visible:
+                        self.assertEqual(replay['state'], 'error')
+                        self.assertIn('plugins.base_servo.dry_run', replay['error'])
+                        self.assertTrue(info['dry_run'])
+                        self.assertFalse(info['deployment_allows_live'])
+                        self.assertEqual(info['state'], 'idle')
+                    else:
+                        self.assertIsNone(info)
+                        self.assertIsNone(replay)
+                    self.assertEqual(config['plugins'], plugins)
+                    self.assertFalse(ros.published or ros.sent_services)
+                finally:
+                    bundle.close()
+
     def test_arm_measured_completion_needs_no_vendor_reach_time(self):
         result = self.call("arm", "move_joints", positions=list(range(14)))
         self.assertIn("action_id", result)

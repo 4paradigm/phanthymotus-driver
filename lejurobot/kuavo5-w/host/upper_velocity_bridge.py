@@ -223,6 +223,19 @@ def upper_observer(request, velocities, statuses, stopping, ownership, acknowled
         gate.restore()
 
 
+def servo_feedback(chassis, now):
+    """Report the same factory state used by the local gate, without a control RPC."""
+    if chassis is None:
+        return None
+    state, received = chassis
+    error = None
+    for key in ('soft_estop', 'estop', 'bumper', 'driver_error', 'manual_mode', 'mapping', 'driver_enable'):
+        if getattr(state, key, None) is not (key == 'driver_enable'):
+            error = key
+            break
+    return {'age_s': now-received, 'error': error}
+
+
 def bridge_values(sample, chassis, allowed, now):
     if not allowed or sample is None or chassis is None:
         return [0.]*6
@@ -349,7 +362,9 @@ def bridge_chassis(request, observer, velocities, statuses, stopping,
             with lock:
                 matching=sample is not None and sample[3]==ownership.value and acknowledged.value==ownership.value
                 permit=frame['allow'] and matching and (ownership.value!=2 or remote_ready.value==1)
-                values = bridge_values(sample[:3] if sample else None, latest[0], permit, time.monotonic())
+                now = time.monotonic()
+                values = bridge_values(sample[:3] if sample else None, latest[0], permit, now)
+                chassis_feedback = servo_feedback(latest[0], now)
             # Do not continuously inject even zeros into a native navigation
             # task. Send one zero when relinquishing upper control, then keep
             # the data path silent until another upper lease owns the base.
@@ -358,6 +373,7 @@ def bridge_chassis(request, observer, velocities, statuses, stopping,
             was_allowed = frame['allow']
             nonce = secrets.token_hex(16)
             print(json.dumps({'state':'ready','nonce':nonce,'seq':seq,'forwarded_nonzero':any(values),
+                'chassis_feedback':chassis_feedback,
                 'input_owner':{0:'hold',1:'card',2:'remote'}.get(acknowledged.value),
                 'remote_state':'ready' if remote_ready.value==1 else 'waiting_for_neutral' if ownership.value==2 else 'blocked'}),flush=True)
         raise RuntimeError('upper_bridge_observer_stopped')

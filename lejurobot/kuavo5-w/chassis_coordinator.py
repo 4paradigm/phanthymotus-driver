@@ -1,12 +1,11 @@
 """Single-source-of-truth chassis control coordinator for Kuavo 5-W.
 
-Consolidates mode derivation, upper-velocity handoff, idle prewarm, first-boot
+Consolidates mode derivation, upper-velocity handoff, first-boot
 remote handoff, and H12 remote return decisions that were previously
 scattered across device.py, controlled_spatial.py, upper_velocity_bridge.py,
 boot_remote.py, and base_servo.py.
 """
 from enum import Enum
-import time
 
 
 class ChassisMode(str, Enum):
@@ -26,12 +25,10 @@ KNOWN_HANDOFF_STAGES = frozenset({
 
 
 class ChassisCoordinator:
-    """Single owner of Kuavo 5-W base mode, handoff, prewarm, and remote policy."""
+    """Single owner of Kuavo 5-W base mode, handoff, and remote policy."""
 
     def __init__(self, bundle):
         self.bundle = bundle
-        self._prewarm_error = None
-        self._prewarm_retry_at = 0.0
 
     def route_key(self):
         return (self.bundle._stop_epoch, self.bundle.ros1.connection)
@@ -94,19 +91,10 @@ class ChassisCoordinator:
             return 'remote'
         return 'hold'
 
-    def need_idle_prewarm_locked(self, *, dry_run, has_command, has_lease, startup):
-        """Caller holds tracker.lock: true when base_servo should pre-warm upper route."""
-        return (
-            not dry_run and not has_command and not has_lease
-            and (startup['state'] == 'running' or self.bundle.spatial.preserve_upper_route())
-            and time.monotonic() >= self._prewarm_retry_at
-            and not self.upper_route_ready()
-        )
-
-    def execute_upper_handoff(self, token, upper_route_key, *, persist_preparation=True):
-        """Shared guarded chassis upper_handoff used by start_motion and prewarm."""
+    def execute_upper_handoff(self, token, upper_route_key):
+        """Guarded chassis upper_handoff used by start_motion."""
         b = self.bundle
-        handoff = b.spatial.run_upper_handoff(token, persist_preparation=persist_preparation)
+        handoff = b.spatial.run_upper_handoff(token)
         with b.tracker.lock:
             b._check_transition(token)
             if (handoff.get('success') is not True or handoff.get('stationary') is not True
@@ -115,52 +103,9 @@ class ChassisCoordinator:
                 stage = handoff.get('stage')
                 detail = '_at_' + stage if stage in KNOWN_HANDOFF_STAGES else ''
                 raise RuntimeError('upper_chassis_velocity_handoff_unconfirmed' + detail)
-            if persist_preparation:
-                b.spatial.clear_preparation_locked()
+            b.spatial.clear_preparation_locked()
             b._upper_route_key = upper_route_key
             return handoff
-
-    def prewarm_upper_route(self, request_epoch=None):
-        """Pre-warm upper velocity bridge & chassis mux while base_servo is idle."""
-        b = self.bundle
-        with b.tracker.lock:
-            if (b._closing or b._transition is not None
-                    or b.state.motion_blocked
-                    or 'base' in b.tracker._active
-                    or b.spatial.mapping_active()
-                    or b.spatial.unresolved()
-                    or b.spatial.boot_remote_pending()):
-                return
-            if request_epoch is not None and request_epoch != b._stop_epoch:
-                return
-            if time.monotonic() < self._prewarm_retry_at:
-                return
-            key = self.route_key()
-            if self.upper_route_ready(key):
-                return
-            token = b._new_transition('prewarm_upper_route')
-            token['tool'] = 'base_servo_prewarm'
-        try:
-            b.upper_bridge.ensure()
-            with b.tracker.lock:
-                b._check_transition(token)
-                need_handoff = b._upper_route_key != key
-            if need_handoff:
-                self.execute_upper_handoff(token, key, persist_preparation=False)
-            with b.tracker.lock:
-                ready = self.upper_route_ready(key)
-            if ready:
-                self._prewarm_error = None
-                self._prewarm_retry_at = 0.0
-            else:
-                self._prewarm_error = 'upper_handoff_unconfirmed'
-                self._prewarm_retry_at = time.monotonic() + 5.0
-        except Exception as exc:
-            self._prewarm_error = f'{type(exc).__name__}: {exc}'[:200]
-            self._prewarm_retry_at = time.monotonic() + 5.0
-            print(f'[base_servo] prewarm skipped: {self._prewarm_error}', flush=True)
-        finally:
-            b._end_control(token)
 
     def enable_remote_for_boot(self):
         """Internal first-boot handoff: enable BaseArm, arm velocity bridge, hand back to H12."""

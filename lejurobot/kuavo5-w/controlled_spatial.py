@@ -238,25 +238,23 @@ class ControlledSpatialPlugin:
                 self._preparation = None
                 self._persist()
 
-    def run_upper_handoff(self, token, *, persist_preparation=True):
+    def run_upper_handoff(self, token):
         """Hold native lock, verify AUTO, and run chassis upper_handoff RPC."""
         with self._native_lock:
-            if persist_preparation:
-                with self.bundle.tracker.lock:
-                    self.bundle._check_transition(token)
-                    self._preparation = {'delivery_uncertain': False, 'stage': 'observe_chassis_auto'}
-                    self._persist()
+            with self.bundle.tracker.lock:
+                self.bundle._check_transition(token)
+                self._preparation = {'delivery_uncertain': False, 'stage': 'observe_chassis_auto'}
+                self._persist()
             self.ensure_auto_for_motion(token)
-            if persist_preparation:
-                with self.bundle.tracker.lock:
-                    self.bundle._check_transition(token)
-                    self._preparation = {'delivery_uncertain': True,
-                                         'operation': 'upper_handoff', 'stage': 'native_upper_handoff'}
-                    self._persist()
+            with self.bundle.tracker.lock:
+                self.bundle._check_transition(token)
+                self._preparation = {'delivery_uncertain': True,
+                                     'operation': 'upper_handoff', 'stage': 'native_upper_handoff'}
+                self._persist()
             handoff = self.client.native('upper_handoff')
             with self.bundle.tracker.lock:
                 self.bundle._check_transition(token)
-                if persist_preparation and handoff.get('delivery_uncertain') is False:
+                if handoff.get('delivery_uncertain') is False:
                     self._preparation = {'delivery_uncertain': False,
                                          'operation': 'upper_handoff', 'stage': handoff.get('stage'),
                                          'error_code': handoff.get('error_code')}

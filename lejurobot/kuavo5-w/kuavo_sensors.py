@@ -29,6 +29,17 @@ IDENTITY_REFRESH_S = 1.0
 IDENTITY_LEASE_S = 3.0
 JOINT_MAX_AGE_S = 0.5
 JOINT_FUTURE_TOLERANCE_S = 0.05
+# Software estimate based on the existing loco_state snapshot window.
+# Both capture and receipt ages must pass it. Hardware latency remains unmeasured.
+SERVO_ODOM_MAX_AGE_S = 0.5
+
+
+def _servo_odom_age_status(age_s):
+    if not math.isfinite(age_s):
+        return 'invalid'
+    if age_s < 0:
+        return 'future'
+    return 'fresh' if age_s <= SERVO_ODOM_MAX_AGE_S else 'stale'
 
 
 def finite(value):
@@ -595,6 +606,40 @@ class KuavoSensors:
                                  'preserving_torso_x_pitch_yaw_and_live_joint_limits')
             target = min(candidates, key=lambda t: sum((a-b)**2 for a,b in zip(t,q)))
             return target, {'x': x, 'z': height, 'pitch': pitch, 'yaw': q[3]}, status
+
+    def require_servo_odometry(self, *, stationary, linear_limit, angular_limit):
+        """Read measured body velocity, never the command or a receipt-time fallback."""
+        with self._lock:
+            if not self._session()[0] or 'loco_state' not in self._data:
+                detail = self._errors.get('loco_state', 'missing')
+                raise RuntimeError(f'base servo /odom vx,vy,wz unavailable: {detail}')
+            raw = self._data['loco_state']['vendor']
+            # The display stamp may fall back to receipt time on clock skew.
+            # Motion requires both a synchronized sample and a recent callback.
+            captured = ros_time_ns(raw['header'].get('stamp'), '/odom header.stamp')
+            capture_age = (time.time_ns() - captured) / 1e9
+            receive_age = time.monotonic() - self._seen['loco_state']
+            capture = _servo_odom_age_status(capture_age)
+            receive = _servo_odom_age_status(receive_age)
+            if capture != 'fresh' or receive != 'fresh':
+                hint = '; check /odom header.stamp and driver clock sync' if capture != 'fresh' else ''
+                raise RuntimeError(f'base servo /odom vx,vy,wz stale or future: '
+                                   f'capture={capture}, capture_age_s={capture_age:.9f}, '
+                                   f'receive={receive}, receive_age_s={receive_age:.9f}, '
+                                   f'limit_s={SERVO_ODOM_MAX_AGE_S}{hint}')
+            # _on_odom already checks the child frame and all three finite components.
+            twist = raw['twist']['twist']
+            x, y, yaw = twist['linear']['x'], twist['linear']['y'], twist['angular']['z']
+            # Same stationary thresholds as host/navigation_rpc.confirm_stationary.
+            if stationary:
+                linear_limit = angular_limit = .01
+            # Preset limits apply to measured speed without a noise allowance.
+            if (abs(x) > linear_limit or abs(y) > linear_limit or abs(yaw) > angular_limit
+                    or (not stationary and math.hypot(x, y) > linear_limit)):
+                raise RuntimeError(f'base servo /odom velocity exceeds limit: vx={x}, vy={y}, '
+                                   f'linear_limit={linear_limit} m/s, wz={yaw}, '
+                                   f'angular_limit={angular_limit} rad/s, '
+                                   f'capture_age_s={capture_age:.9f}, receive_age_s={receive_age:.9f}')
 
     def odom_pose(self):
         with self._lock:
