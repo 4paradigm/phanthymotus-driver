@@ -1,9 +1,24 @@
 #!/usr/bin/env python3
 """Read-only MCP/HTTP readiness check; does not open a robot command socket."""
 import json
+from pathlib import Path
+import sys
 import time
 import urllib.error
 import urllib.request
+
+
+def _ensure_common_root(entry):
+    directory = Path(entry).resolve().parent
+    for candidate in (directory, *directory.parents):
+        if (candidate / 'common' / 'logsafe.py').is_file():
+            if str(candidate) not in sys.path:
+                sys.path.insert(0, str(candidate))
+            return candidate
+    return directory
+
+
+_ensure_common_root(__file__)
 
 BASE = 'http://127.0.0.1:15791'
 from device import VERSION
@@ -106,9 +121,26 @@ def run_check(timeout=20, camera=False):
                 schema.get('x-resource')!=['arm_l','arm_r','head']:
             raise ValueError('Pose schema or shared physical resources differ')
     names = {tool['name'] for tool in tools}
-    expected = {**dict.fromkeys(CARDS | {'battery'} | set(CAMERA_SOURCES), 'sensor'), 'loco_servo_arm':'actuator', 'loco_leg':'actuator', 'arm_control': 'actuator', 'pose': 'actuator', 'move_head': 'actuator', 'gripper': 'actuator', 'model': 'resource', 'head_visual_follow':'actuator'}
-    if not CARDS <= names or names - set(expected) or any(tool['type'] != expected[tool['name']] for tool in tools):
-        raise ValueError('Expected skeleton sensor, optional camera/arm_control and model resource')
+    from depth_camera import DEPTH_CAMERA_SOURCES
+    expected = {**dict.fromkeys(CARDS | {'battery', 'action_states'} | set(CAMERA_SOURCES) | set(DEPTH_CAMERA_SOURCES), 'sensor'), 'eef': 'actuator', 'vision_capture': 'actuator', 'loco_servo_arm':'actuator', 'loco_leg':'actuator', 'arm_control': 'actuator', 'pose': 'actuator', 'move_head': 'actuator', 'gripper': 'actuator', 'model': 'resource', 'head_visual_follow':'actuator'}
+    eef_only = bool(names) and names <= {'eef', 'vision_capture'}
+    if (not eef_only and not CARDS <= names) or names - set(expected) or any(tool['type'] != expected[tool['name']] for tool in tools):
+        raise ValueError('Expected skeleton sensor, optional camera/arm_control/eef and model resource')
+    eef_tool = next((tool for tool in tools if tool['name'] == 'eef'), None)
+    if eef_tool:
+        schema = eef_tool['inputSchema']
+        if (set(schema.get('x-action-params', {})) != {'info', 'move_by', 'move_to', 'set_gripper', 'cancel'}
+                or schema.get('x-resource') != ['arm_l', 'arm_r', 'gripper_l', 'gripper_r']
+                or schema.get('x-is-dangerous') is not True):
+            raise ValueError('EEF schema or shared physical resources differ')
+        if eef_only:
+            reply = rpc('tools/call', {'name': 'eef', 'arguments': {'action': 'info'}})
+            if reply.get('isError') or json.loads(reply['content'][0]['text']).get('motion_sent') is not False:
+                raise ValueError('EEF read-only info failed')
+            if camera:
+                raise ValueError('Camera card is not enabled')
+            print('PASS: EEF card discovery, Core registration and read-only info')
+            return
     camera_tools = {tool['name']: tool for tool in tools if tool['name'] in CAMERA_SOURCES}
     for name, camera_tool in camera_tools.items():
         if camera_tool['topic_out'] != [{'topic': CAMERA_SOURCES[name][0], 'format': 'image/jpeg'}] \
@@ -162,8 +194,15 @@ def run_check(timeout=20, camera=False):
             if result.get('isError'):
                 raise ValueError('Sensor lifecycle failed: ' + name)
     motion_readiness = None
-    for name in (names & {'arm_control', 'move_head', 'gripper', 'pose'}) if mode == 'upper_limb' else ():
-        for action in ('info', 'start', 'stop'):
+    vc_tool = next((tool for tool in tools if tool['name'] == 'vision_capture'), None)
+    if vc_tool:
+        schema = vc_tool['inputSchema']
+        if set(schema.get('x-action-params', {})) != {'capture_photo', 'list_cameras', 'info'}:
+            raise ValueError('vision_capture schema differs from expected capture actions')
+    for name in (names & {'eef', 'vision_capture', 'arm_control', 'move_head', 'gripper', 'pose'}) if mode == 'upper_limb' else ():
+        # Strictly read-only: never call stop/start on motion cards (eef, pose, gripper, arm_control, move_head).
+        actions = ('info',) if name in ('eef', 'pose', 'gripper', 'arm_control', 'move_head') else ('info', 'start', 'stop')
+        for action in actions:
             reply = rpc('tools/call', {'name': name, 'arguments': {'action': action,
                 '_trace_id': 'readonly-check-trace', 'instance_id': 'readonly-check'}})
             if reply.get('isError'):

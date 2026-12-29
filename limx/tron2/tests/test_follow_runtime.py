@@ -291,7 +291,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 class PackagingTests(unittest.TestCase):
     def test_scope_does_not_add_dependencies_or_a_service(self):
         root=Path(__file__).resolve().parents[1]
-        self.assertEqual((root/'requirements.txt').read_bytes(),b'aiohttp>=3.10.11,<4\nPyYAML>=6.0.2,<7\n')
+        self.assertEqual((root/'requirements.txt').read_bytes(),b'aiohttp>=3.10.11,<4\nPyYAML>=6.0.2,<7\nPillow>=10,<13\n')
         self.assertIn('head_follow/servo.py',(root/'Dockerfile').read_text())
         self.assertFalse((root/'head_follow/Dockerfile').exists())
         self.assertFalse((root/'yolo_detect').exists())
