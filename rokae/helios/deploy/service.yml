@@ -100,6 +100,15 @@ rokae-helios:
     - HELIOS_CHASSIS_MOTION_ENABLED=${HELIOS_CHASSIS_MOTION_ENABLED:-}
     - HELIOS_CHASSIS_ALLOW_LATERAL=${HELIOS_CHASSIS_ALLOW_LATERAL:-}
     - HELIOS_BASE_DRIVE_CALIBRATION=${HELIOS_BASE_DRIVE_CALIBRATION:-}
+    # Empty uses config.yaml (off by default). Explicit 0 always disables motion.
+    - HELIOS_SERVO_MOTION_ENABLED=${HELIOS_SERVO_MOTION_ENABLED:-}
+    # Use this same grace value below. Live sessions require at least 65 s.
+    - HELIOS_SERVO_STOP_GRACE_S=${HELIOS_SERVO_STOP_GRACE_S:-30}
+    - HELIOS_SERVO_NAVI_TOPIC=${HELIOS_SERVO_NAVI_TOPIC:-}
+    - HELIOS_SERVO_MAX_LINEAR_M_S=${HELIOS_SERVO_MAX_LINEAR_M_S:-}
+    - HELIOS_SERVO_MAX_ANGULAR_RAD_S=${HELIOS_SERVO_MAX_ANGULAR_RAD_S:-}
+    - HELIOS_SERVO_MAX_OBS_AGE_MS=${HELIOS_SERVO_MAX_OBS_AGE_MS:-}
+    - HELIOS_SERVO_CALL_TIMEOUT_MS=${HELIOS_SERVO_CALL_TIMEOUT_MS:-}
   logging:
     driver: local
     options:
@@ -107,5 +116,7 @@ rokae-helios:
       max-file: "3"
   # Shutdown confirms the arm is standing still: halt, up to 4 s of feedback
   # polling, then cancel and a queue check, each RPC capped at 6 s.
-  stop_grace_period: 30s
+  # Preserve the arm's 30 s default. For live Navi add 30 s for a pending
+  # stop_only retry and 5 s spare. Core's 5 s stop bypasses Compose.
+  stop_grace_period: ${HELIOS_SERVO_STOP_GRACE_S:-30}s
   restart: always

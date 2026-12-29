@@ -41,6 +41,15 @@ depth_cameras:
 imu_cameras:
   head: {uid: gmsl2-0, frame_id: helios_gemini_head_imu_frame}
   chest: {uid: gmsl2-2, frame_id: helios_gemini_chest_imu_frame}
+# Navi dry-run profile. Real operation needs verified site limits, exclusive
+# VMR access, device-side timeout protection and per-session confirmation.
+# Configure the same topic as ActuCore Navi. Compose supplies the shutdown
+# budget (default 30 s). Live operation needs servo_stop_grace_s >= 65.
+servo_navi_topic: /actucore/navi/cmd
+servo_motion_enabled: false
+# To arm, also set measured servo_max_linear_m_s, servo_max_angular_rad_s,
+# servo_max_obs_age_ms (integer, 101..500) and servo_call_timeout_ms (integer, 1..100).
+
 # base_drive: open-loop timed movement (same SDK host/port as odometry above).
 chassis_motion_enabled: false  # opt in per deployment: HELIOS_CHASSIS_MOTION_ENABLED=1
 chassis_allow_lateral: false   # opt in per deployment: HELIOS_CHASSIS_ALLOW_LATERAL=1
