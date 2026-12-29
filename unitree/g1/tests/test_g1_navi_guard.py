@@ -373,8 +373,13 @@ def test_unmarked_relay_cannot_claim_base_or_consume_first_seq(wall):
     client.SetVelocity.assert_called_once()
 
 
-def test_interrupt_fences_velocity_even_when_the_stream_lock_is_busy(wall, monkeypatch):
+@pytest.mark.parametrize("active, ret", [(False, 0), (True, 0), (True, 3104)])
+def test_interrupt_fences_velocity_even_when_the_stream_lock_is_busy(wall, monkeypatch, active, ret):
     card, client = open_card()
+    if active:
+        card._on_message(frame())
+        client.SetVelocity.assert_called_once()
+    client.StopMove.side_effect = [ret, 3104 if ret == 0 else 0]
     duration = card._lease_duration
     requested = threading.Event()
     lock = card._stream_lock
@@ -397,11 +402,17 @@ def test_interrupt_fences_velocity_even_when_the_stream_lock_is_busy(wall, monke
 
     monkeypatch.setattr(card, "_stream_lock", Gate())
     monkeypatch.setattr(card, "_lease_duration", delay)
-    card._on_message(frame())
+    card._on_message(frame(2))
     pause.join(2)
     assert not pause.is_alive()
-    client.SetVelocity.assert_not_called()
-    assert card._info()["state"] == "paused"
+    assert client.SetVelocity.call_count == int(active)
+    client.StopMove.assert_called_once()
+    result = card._info()
+    assert result["last_stop_ret"] == ret
+    if ret:
+        assert card.dispatch("resume", {})["code"] == "STOP_UNCONFIRMED"
+    else:
+        assert result["state"] == "paused"
 
 
 

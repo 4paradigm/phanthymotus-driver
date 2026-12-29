@@ -560,8 +560,13 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
                 target["safety_stop_failed"] = True
                 if type(ret) is not int or ret != 0:
                     target["chassis_stop_failed"] = True
+            nav_unconfirmed = bool(nav_stop_unconfirmed(target)) or not confirmed
         if was_active:
             event_data = {"reason": reason_str, "ret": ret}
+            if target is not None:
+                # The current RPC can succeed while a prior failure still
+                # blocks this navigation target. Report both independently.
+                event_data.update(action_id=target.get("action_id"), stop_unconfirmed=nav_unconfirmed)
             if nav_pause is not None:
                 event_data["nav_pause"] = nav_pause
             if extra:

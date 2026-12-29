@@ -220,11 +220,12 @@ def test_comm_timeout_brakes_once_after_a_different_failed_stop(monkeypatch):
 
 def test_new_timeout_ack_does_not_clear_a_previous_emergency_failure(monkeypatch):
     replies, slam, loco = run_commands(
-        monkeypatch, ["navigate_to"] + ["get_state"] * 24 + ["resume_nav"],
+        monkeypatch, [{"method": "navigate_to", "action_id": "goal_A"}] + ["get_state"] * 24 + ["resume_nav"],
         emergency="tilt", pause=(3104, ""))
     events = [e for e in loco.events if e["type"].startswith("safety_stop")]
     assert [e["reason"] for e in events] == ["tilt", "comm_timeout"]
     assert events[-1]["nav_pause"]["status"] == "paused"
+    assert all(e["action_id"] == "goal_A" and e["stop_unconfirmed"] for e in events)
     assert replies[-3]["navigation"]["safety_stop_failed"]
     assert not replies[-3]["base_available"] and "error" in replies[-2]
     slam.ResumeNav.assert_not_called()

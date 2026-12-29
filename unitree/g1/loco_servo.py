@@ -302,6 +302,7 @@ class G1LocoServoPlugin:
 
         self._applied = 0
         self._holds = 0
+        self._brake_count = 0  # Completed SDK attempts only, excluding dry holds.
         self._refused = 0
         self._dropped = 0
         self._dropped_brake_requests = 0
@@ -426,9 +427,10 @@ class G1LocoServoPlugin:
         with self._lock:
             self._pending_interrupts += 1
             self._epoch += 1
+            brakes_at_request = self._brake_count
         try:
             with self._stream_lock:
-                return self._halt(True)
+                return self._halt(True, brakes_at_request=brakes_at_request)
         finally:
             with self._lock:
                 self._pending_interrupts -= 1
@@ -629,9 +631,14 @@ class G1LocoServoPlugin:
         with self._stream_lock:
             return self._halt(True, handoff=True)
 
-    def _halt(self, halted: bool, *, handoff=False) -> dict:
+    def _halt(self, halted: bool, *, handoff=False, brakes_at_request=None) -> dict:
+        # An interrupted submit may already have braked under the stream lock.
+        # Preserve that receipt, including failure. A later explicit request
+        # takes a fresh count and retains its own attempt.
+        with self._lock:
+            braked = brakes_at_request is not None and self._brake_count != brakes_at_request
         if self._stop_fault:
-            if halted and not handoff and not self._shutdown:
+            if halted and not handoff and not self._shutdown and not braked:
                 # Exactly one attempt for this explicit pause/interrupt.
                 # A successful reply still cannot release the stop latch.
                 self._hold()
@@ -650,8 +657,10 @@ class G1LocoServoPlugin:
             if not halted and self._paused:
                 resumed = True
             self._paused = bool(halted)
+            need_hold = not braked or self._active_motion
         if halted:
-            self._hold()
+            if need_hold:
+                self._hold()
             self._rebase_zero()
             if self._stop_fault:
                 return self._fault_reply()
@@ -992,6 +1001,7 @@ class G1LocoServoPlugin:
         # Publish the acknowledgement, hold count and motion state together.
         with self._lock:
             self._holds += 1
+            self._brake_count += 1
             self._last_stop_ret = ret
             if type(ret) is int and ret == 0:
                 self._last_twist = (0.0, 0.0, 0.0)
