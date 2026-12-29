@@ -261,6 +261,7 @@ def make_handler(
     *,
     local_only_tools: tuple[str, ...] = (),
     upload_max_bytes: int | None = None,
+    upload_handler: Callable[[BaseHTTPRequestHandler], bool] | None = None,
     block_browser: bool = False,
 ):
     """MCP handler. `block_browser=True` answers any request carrying an `Origin`
@@ -318,6 +319,8 @@ def make_handler(
 
         def do_POST(self):
             if self.refuse_browser():
+                return
+            if upload_handler is not None and upload_handler(self):
                 return
             if upload_max_bytes is not None:
                 from common import file_intake

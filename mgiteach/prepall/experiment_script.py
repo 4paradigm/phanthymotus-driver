@@ -1,8 +1,30 @@
 """Report a staged upload without opening, importing or running its contents."""
 from pathlib import Path
+from threading import Lock
+from uuid import uuid4
 
 from common import file_intake
 from common.vendor_runtime import tool
+
+
+# All uploads enter through the single driver process's ThreadingHTTPServer.
+_upload_lock = Lock()
+
+
+def store_script(stream, filename, base_dir, *, max_bytes, subdir):
+    # Client-generated subdirectories and dates must not bypass name conflicts.
+    name = file_intake.safe_filename(filename).rstrip(".")
+    key = name.casefold()
+    with _upload_lock:
+        for path in Path(base_dir).glob("*/script-*/*"):
+            if path.name.rstrip(".").casefold() == key:
+                raise file_intake.IntakeError("已有同名脚本，请改名后上传", status=409)
+        return file_intake.store_stream(stream, name, base_dir, max_bytes=max_bytes,
+                                        subdir="script-" + uuid4().hex)
+
+
+def serve_script_upload(handler):
+    return file_intake.serve_upload(handler, retention_days=0, store=store_script)
 
 
 class ScriptCard:
@@ -16,7 +38,7 @@ class ScriptCard:
         self.stopped = True
 
     def get_tool(self):
-        return tool(self.name, "actuator", "Upload an experiment script to temporary driver storage only", {
+        return tool(self.name, "actuator", "Upload an experiment script to driver storage without overwriting existing scripts", {
             "type": "object", "required": ["action", "script_file"],
             "properties": {
                 "action": {"type": "string", "enum": ["check_upload"]},
@@ -52,5 +74,5 @@ class ScriptCard:
             if not 0 < size <= file_intake.DEFAULT_MAX_BYTES:
                 raise ValueError
         except (OSError, RuntimeError, ValueError):
-            raise ValueError("文件无效或已过期，请重新上传") from None
-        return {"name": path.name, "bytes": size, "path": str(path), "message": "已暂存，未执行"}
+            raise ValueError("文件无效或不存在，请重新上传") from None
+        return {"name": path.name, "bytes": size, "path": str(path), "message": "已保存，未执行"}
