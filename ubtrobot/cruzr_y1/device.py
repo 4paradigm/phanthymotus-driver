@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen, build_opener, HTTPSHandler, HTTPRedirectHandler
 
 from common.vendor_runtime import tool
+from factory_ros import RECORD_COLOR, RECORD_FPS
 from telemetry import source_timing, camera_timing, set_message_stamp, display_fields
 
 
@@ -190,8 +191,8 @@ class CameraPlugin:
         self._topic = f"/{namespace}/camera/{self._name.removeprefix('camera_')}"
         self._capture_only = config.get("capture_only", False)
         self._hz = max(1.0, min(float(config.get("hz", 10.0)), 15.0))
-        if self._capture_only and self._stream_type == "record_color":
-            self._hz = 30.0
+        if self._capture_only and self._stream_type == RECORD_COLOR:
+            self._hz = RECORD_FPS
         self._running = False
         self._stop_event = threading.Event()
         self._thread = None
@@ -335,7 +336,8 @@ class CameraPlugin:
                 return
             wire_format, data, transform = self._encode_frame(frame)
             if self._capture_only:
-                self._cache_rgb(frame, data)
+                if wire_format == "jpeg":
+                    self._cache_rgb(frame, data)
                 self._last_capture_key = key
                 return
             from std_msgs.msg import Header

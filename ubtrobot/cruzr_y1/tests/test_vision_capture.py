@@ -12,13 +12,14 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.request import Request, urlopen
 
 import vision_capture as media
 from camera import CameraCard
 from canvas_lifecycle import CanvasCard
 from device import CameraPlugin, WorkerError, build_plugins
+from factory_ros import RECORD_COLOR
 from PIL import Image
 
 from common.vendor_runtime import DriverBundle, make_handler
@@ -154,13 +155,13 @@ class MediaTests(unittest.TestCase):
         backend = NativeBackend(Mock(), rpc=Mock(), factory=factory)
         device = DEVICES["head"]
         with patch("factory_ros.Subscription.start", lambda self: self):
-            for kind in ("record_color", "color", "depth"):
+            for kind in (RECORD_COLOR, "color", "depth"):
                 reply = backend.call("camera.start", {"camera_id": device, "stream_type": kind})
                 self.assertEqual([kind], reply["streams"])
-        fast, preview, depth = [factory.readers[device, k] for k in ("record_color", "color", "depth")]
+        fast, preview, depth = [factory.readers[device, k] for k in (RECORD_COLOR, "color", "depth")]
         self.assertEqual(preview.topics, fast.topics)
         self.assertEqual((33, 167, 167), (fast.throttle_ms, preview.throttle_ms, depth.throttle_ms))
-        backend.call("camera.stop_streams", {"camera_id": device, "streams": ["record_color"]})
+        backend.call("camera.stop_streams", {"camera_id": device, "streams": [RECORD_COLOR]})
         self.assertTrue(fast.stop_event.is_set())
         self.assertFalse(preview.stop_event.is_set())
         self.assertFalse(depth.stop_event.is_set())
@@ -172,7 +173,7 @@ class MediaTests(unittest.TestCase):
         opened = threading.Event()
 
         def slow(method, camera_id, **kwargs):
-            if method == "camera.capture_frame" and kwargs["stream_id"] == "record_color":
+            if method == "camera.capture_frame" and kwargs["stream_id"] == RECORD_COLOR:
                 opened.set()
                 time.sleep(.08)
             return original(method, camera_id, **kwargs)
@@ -261,10 +262,56 @@ class MediaTests(unittest.TestCase):
     def test_delayed_encode_does_not_make_an_old_frame_fresh(self):
         node = Mock()
         timer = threading.Event()
-        with patch.object(media.time, "monotonic", side_effect=[1., 2.5, 2.5, 2.6, 2.6]):
+        with patch.object(media, "time") as clock:
+            clock.monotonic.side_effect = [1., 2.5, 2.5, 2.6, 2.6]
             source = media._Source("head", node, timer, self.camera)
             node.latest_rgb.side_effect = [(True, (1.1, b"old")), (True, (2.55, b"new"))]
             self.assertEqual(b"new", source.take_frame().data)
+
+    def test_capture_only_ignores_non_jpeg_then_accepts_jpeg(self):
+        node = CameraPlugin({"capture_only": True}, "test", self.reader, None)
+        with patch.object(node, "_encode_frame", side_effect=[
+                ("depth", b"depth", None), ("jpeg", b"rgb", None)]):
+            node._publish_frame({"source_stamp_ns": 1})
+            self.assertIsNone(node.latest_rgb()[1])
+            node._publish_frame({"source_stamp_ns": 2})
+            self.assertEqual(b"rgb", node.latest_rgb()[1][1])
+
+    def test_video_directory_replaced_after_admission(self):
+        self.card.encoder = "unused"
+        original = self.card._record
+        folder = self.card.output / "videos"
+        other = self.card.root / "other"
+        other.mkdir()
+
+        def replace_then_record(*args):
+            folder.parent.mkdir(exist_ok=True)
+            folder.symlink_to(other, target_is_directory=True)
+            return original(*args)
+
+        with patch.object(self.card, "_record", replace_then_record):
+            reply = self.call("record_video")
+            self.bundle.action_response_sent(reply["action_id"])
+            _, status, result = self.await_slot()
+        self.assertEqual(("error", "STORAGE_ERROR"), (status, result["code"]))
+        self.assertFalse(self.reader.starts)
+        self.assertEqual([], list(other.iterdir()))
+        folder.unlink()
+        self.assertTrue(self.call("capture_photo")["ok"])
+
+    def test_encoder_write_timeout_reports_encoder_and_releases_stream(self):
+        self.card.encoder = "unused"
+        with patch.object(media, "socket") as sockets, patch.object(media, "subprocess"):
+            writer = MagicMock()
+            writer.sendall.side_effect = TimeoutError
+            sockets.socketpair.return_value = (MagicMock(), writer)
+            reply = self.call("record_video", duration_s=1)
+            self.bundle.action_response_sent(reply["action_id"])
+            _, status, result = self.await_slot()
+        self.assertEqual(("error", "RECORD_FAILED"), (status, result["code"]))
+        self.assertIn("FFmpeg", result["message"])
+        self.assertFalse(self.camera.shared.streams)
+        self.assertEqual([], list((self.card.output / "videos").iterdir()))
 
     def test_switching_wrist_keeps_recording_pinned_and_allows_new_capture(self):
         self.preview("left_wrist", ident="wrist")

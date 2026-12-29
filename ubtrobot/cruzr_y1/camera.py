@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import re
 import threading
 from device import CameraPlugin, DepthCameraPlugin
+from factory_ros import RECORD_COLOR
 from common.vendor_runtime import tool, action_schema
 
 DEVICES = {
@@ -138,10 +139,10 @@ class CameraCard:
     def temporary_rgb(self, location, *, recording=False):
         """Acquire only the selected RGB stream, without a canvas instance or DDS output."""
         device = next(d for d in DEVICES if LOCATIONS[d] == location)
-        channel = 'record_color' if recording else 'rgb'
+        channel = RECORD_COLOR if recording else 'rgb'
         handle = self.shared.handle(object(), {'device_path': device, 'channel': channel})
         node = CameraPlugin({'camera_id': device, 'name': 'capture_' + location,
-                             'capture_only': True, 'stream_type': 'record_color' if recording else 'color'},
+                             'capture_only': True, 'stream_type': RECORD_COLOR if recording else 'color'},
                             self.namespace, handle, None)
         try:
             node.start()

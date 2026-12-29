@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from factory_ros import FACTORY_MAX_AGE_S, RECORD_FPS
+
 from common import snapshot_archive as archive
 from common.ffmpeg import ffmpeg_executable
 from common.vendor_runtime import action_schema, tool
@@ -19,8 +21,10 @@ CAMERAS = {"head": "Head", "left_wrist": "Left Wrist", "right_wrist": "Right Wri
 FIRST_FRAME_S = 3
 COLD_FIRST_FRAME_S = 5  # Temporary streams also wait for reader RPC and rosbridge subscription.
 PREVIEW_FPS = 6
-RECORD_FPS = 30  # Standalone target. Report distinct sampled receipts separately.
-MAX_GAP_S = 1.0  # Allow jitter across several preview intervals, never loop a frozen feed.
+# Engineering limits, not measured Jetson throughput. Don't let scheduling
+# drift exceed the shortest supported clip (one second) in either mode.
+MAX_ENCODE_LAG_S = {PREVIEW_FPS: 1.0, RECORD_FPS: 1.0}
+ENCODER_WRITE_TIMEOUT_S = 1.0  # Bound a single blocked send, as on Kuavo.
 MAX_DURATION_S = 30
 DEFAULT_DURATION_S = 5
 ACTIONS = {
@@ -71,7 +75,7 @@ class _Source:
     def wait_new(self):
         while not self.cancel.is_set() and time.monotonic() < self.deadline:
             frame = self.latest()
-            if frame and frame[0] > self.requested and time.monotonic() - frame[0] <= MAX_GAP_S:
+            if frame and frame[0] > self.requested and time.monotonic() - frame[0] <= FACTORY_MAX_AGE_S:
                 return frame
             self.cancel.wait(0.02)
         if self.cancel.is_set():
@@ -163,6 +167,12 @@ class VisionCapture:
     def _channel_path(self, path):
         return archive.build_channel_path(path, self.root)
 
+    def _directory_error(self, *folders):
+        for path in (self.root, self.output, *(self.output / name for name in folders)):
+            if path.is_symlink():
+                return archive.error("STORAGE_ERROR", f"存档目录 {path.name} 不能是符号链接")
+        return None
+
     def dispatch(self, action, args):
         if not isinstance(action, str) or action not in ACTIONS:
             return archive.error("UNKNOWN_ACTION", "不支持此拍摄操作")
@@ -179,9 +189,8 @@ class VisionCapture:
             return archive.error("STOPPED", "请先启动 vision_capture")
         args = args or {}
         try:
-            if any(p.is_symlink() for p in (self.root, self.output, self.output / "photos",
-                                            self.output / "videos")):
-                return archive.error("STORAGE_ERROR", "存档目录不能是符号链接")
+            if error := self._directory_error("photos", "videos"):
+                return error
             if action == "list":
                 files = [f for f in archive.list_all(self.output)["files"] if not Path(f["path"]).is_symlink()]
                 # Canvas hides info. Surface measured cadence for the matching
@@ -244,6 +253,9 @@ class VisionCapture:
                     "target_fps": fps}
 
     def _record(self, session, key, node, fps):
+        # The destination may have changed since dispatch admitted the worker.
+        if error := self._directory_error("videos"):
+            return error
         directory = self.output / "videos"
         directory.mkdir(parents=True, exist_ok=True)
         if shutil.disk_usage(directory).free < 64 * 1024**2:
@@ -265,6 +277,8 @@ class VisionCapture:
                 return archive.error("RECORD_FAILED", "录像文件为空")
             os.fchmod(tmp.fileno(), 0o644)
             os.fsync(tmp.fileno())
+            if error := self._directory_error("videos"):
+                return error
             archive.publish_file(tmp.name, path)
             session.set_final_output(path)
             return archive.ok("recorded", camera=key, filename=path.name, file_path=str(path),
@@ -279,6 +293,7 @@ def _encode(session, source, executable, output, fps):
     """Time the output locally. Never queue up JPEGs or block the preview producer."""
     received, data = source.wait_new()
     count = session.duration_s * fps
+    max_lag = MAX_ENCODE_LAG_S[fps]
     command = [
         executable, "-nostdin", "-v", "error", "-xerror", "-y",
         "-f", "mjpeg", "-framerate", str(fps), "-i", "pipe:0", "-an",
@@ -289,7 +304,7 @@ def _encode(session, source, executable, output, fps):
     # A bounded socket write also lets RecordingSlot terminate a blocked encoder.
     reader, writer = socket.socketpair()
     with reader, writer:
-        writer.settimeout(MAX_GAP_S)
+        writer.settimeout(ENCODER_WRITE_TIMEOUT_S)
         process = subprocess.Popen(command, stdin=reader, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         reader.close()
         session.set_process(process)
@@ -300,18 +315,27 @@ def _encode(session, source, executable, output, fps):
                 due = start + index / fps
                 if session.cancel_event.wait(max(0, due - time.monotonic())):
                     return
-                if time.monotonic() - due > MAX_GAP_S:
-                    raise RuntimeError("视频编码跟不上采集速度")
+                lag = time.monotonic() - due
+                if lag > max_lag:
+                    raise RuntimeError(f"{fps} fps 录像进度落后 {lag:.3f} 秒，超过 {max_lag:g} 秒，请降低负载后重试")
                 if index:
                     # Absorb capture/encode jitter without stretching the clip or
                     # queuing frames. The preview path keeps its original cadence.
                     budget = max(0, due + 1 / fps - time.monotonic()) if fps == RECORD_FPS else 0
                     frame = source.latest(received, budget)
-                    if not frame or time.monotonic() - frame[0] > MAX_GAP_S:
-                        raise archive.FrameUnavailable(f"{source.camera} 录像期间断流")
+                    if not frame:
+                        raise archive.FrameUnavailable(f"{source.camera} 录像期间无 RGB 帧，请检查相机连接")
+                    age = time.monotonic() - frame[0]
+                    if age > FACTORY_MAX_AGE_S:
+                        raise archive.FrameUnavailable(
+                            f"{source.camera} 断流 {age:.3f} 秒，超过 {FACTORY_MAX_AGE_S:g} 秒，请检查相机连接后重试")
                     updates += int(frame[0] != received)
                     received, data = frame
-                writer.sendall(data)
+                try:
+                    writer.sendall(data)
+                except TimeoutError as exc:
+                    raise RuntimeError(
+                        f"{fps} fps 录像写入 FFmpeg 超时（{ENCODER_WRITE_TIMEOUT_S:g} 秒），请降低负载后重试") from exc
             if updates < 2:
                 raise archive.FrameUnavailable("录像期间只收到一帧 RGB 画面")
             writer.close()
