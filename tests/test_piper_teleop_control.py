@@ -2635,11 +2635,12 @@ def test_dual_right_arm_mirrors_primary_allow_motion_when_env_disabled(monkeypat
         env.cleanup()
 
 
-def test_gamepad_card_rejects_extended_frames(input_env):
+def test_gamepad_card_ignores_valid_extensions_only(input_env):
     _, feed, _ = input_env
     assert feed(False)['input_state'] == 'ready'
-    assert feed(False, {'touchpad': 0.0})['input_state'] == 'invalid_input'
-    assert feed(False, buttons_override={'extra': False})['input_state'] == 'invalid_input'
+    assert feed(True, {'touchpad': 0.2}, {'mute': True})['input_state'] == 'active'
+    assert feed(True, {'touchpad': 2.0})['input_state'] == 'invalid_input'
+    assert feed(False, buttons_override={'mute': 1})['input_state'] == 'invalid_input'
 
 
 def test_dual_start_attaches_right_before_executor_add_node(monkeypatch):

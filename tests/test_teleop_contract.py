@@ -12,12 +12,35 @@ NOW = 1_000_000_000
 OPTIONS = dict(instance_id="pico_1", clock_id="boot-test", now_ns=NOW)
 
 
-def test_gamepad_wire_contract():
-    frame = build_gamepad_input(
+def gamepad_args():
+    return dict(
         instance_id="pico_1", device_id="controller", clock_id="boot-test",
         sequence=1, connection_epoch=1, received_monotonic_ns=NOW, last_event_monotonic_ns=NOW,
         active=False, connected=True, deadman_left=False, deadman_right=False, boost=False,
         axes=dict.fromkeys(GAMEPAD_AXES, 0), buttons=dict.fromkeys(GAMEPAD_BUTTONS, False))
+
+
+def test_gamepad_builder_requires_controls_and_preserves_extensions():
+    args = gamepad_args()
+    args["axes"]["touchpad_x"] = 0.25
+    args["buttons"]["mute"] = True
+    frame = build_gamepad_input(**args)
+    assert frame["controls"]["buttons"]["mute"]["pressed"] is True
+    assert frame["controls"]["axes"]["touchpad_x"]["value"] == [0.25]
+    assert validate_gamepad_input(frame, **OPTIONS) == frame
+    for group, name, bad in (("buttons", "l1", None), ("buttons", "ps", 0),
+                             ("axes", "r2", -0.1), ("axes", "dpad_x", 0.5)):
+        broken = copy.deepcopy(args)
+        broken[group][name] = bad
+        with pytest.raises(ValueError):
+            build_gamepad_input(**broken)
+        del broken[group][name]
+        with pytest.raises(ValueError):
+            build_gamepad_input(**broken)
+
+
+def test_gamepad_wire_contract():
+    frame = build_gamepad_input(**gamepad_args())
     wire = json.loads(json.dumps(frame))
     snapshot = validate_gamepad_input(wire, **OPTIONS)
     assert snapshot == frame

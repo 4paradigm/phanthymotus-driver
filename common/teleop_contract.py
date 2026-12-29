@@ -204,15 +204,15 @@ def build_gamepad_input(
         raise ValueError("invalid_gamepad_controls")
     controls = {
         "axes": {
-            name: {"available": True, "value": [float(_number(axes.get(name), f"axis_{name}", lower=-1, upper=1))]}
-            for name in GAMEPAD_AXES
+            name: {"available": True, "value": [float(_number(value, f"axis_{name}", lower=-1, upper=1))]}
+            for name, value in axes.items()
         },
         "buttons": {
-            name: {"available": True, "pressed": buttons.get(name)}
-            for name in GAMEPAD_BUTTONS
+            name: {"available": True, "pressed": pressed}
+            for name, pressed in buttons.items()
         },
     }
-    return {
+    frame = {
         "schema": COMMAND_SCHEMA,
         "kind": GAMEPAD_KIND,
         "instance_id": instance_id,
@@ -230,11 +230,13 @@ def build_gamepad_input(
         "boost": boost,
         "controls": controls,
     }
+    # Validate at the sample timestamp; consumers still check age against their own clock.
+    return validate_gamepad_input(frame, clock_id=clock_id, now_ns=received_monotonic_ns)
 
 
 def validate_gamepad_input(value, *, clock_id, now_ns, instance_id=None,
                            max_age_ns=MAX_GAMEPAD_AGE_NS):
-    """Validate a `motus.teleop.command/1` (`kind: "gamepad"`) frame."""
+    """Require the gamepad baseline and retain validated optional controls."""
     _wire(value)
     if value.get("schema") != COMMAND_SCHEMA or value.get("kind") != GAMEPAD_KIND:
         raise ValueError("invalid_gamepad_schema")
@@ -250,7 +252,7 @@ def validate_gamepad_input(value, *, clock_id, now_ns, instance_id=None,
     controls = validate_controls(value.get("controls"))
     axes = controls.get("axes", {})
     buttons = controls.get("buttons", {})
-    if set(axes.keys()) != set(GAMEPAD_AXES):
+    if not set(GAMEPAD_AXES).issubset(axes):
         raise ValueError("invalid_gamepad_axes")
     for name in GAMEPAD_AXES:
         entry = axes[name]
@@ -264,7 +266,7 @@ def validate_gamepad_input(value, *, clock_id, now_ns, instance_id=None,
             raise ValueError("invalid_trigger_range")
         if name in ("dpad_x", "dpad_y") and val not in (-1, 0, 1):
             raise ValueError("invalid_dpad_value")
-    if set(buttons.keys()) != set(GAMEPAD_BUTTONS):
+    if not set(GAMEPAD_BUTTONS).issubset(buttons):
         raise ValueError("invalid_gamepad_buttons")
     for name in GAMEPAD_BUTTONS:
         entry = buttons[name]
