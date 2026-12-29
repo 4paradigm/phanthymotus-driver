@@ -111,7 +111,7 @@ With `mode: four_sectors` in the calibration JSON, each fresh packet adds
 Oblique sources can be rejected or mapped to a center. This mode learns
 768 ms of background at startup and after gaps. It weights phase evidence
 in rising frequency bands and checks all three pairs against the measured
-templates and the common-mode alternative. Confirmation requires two
+templates and the common-mode alternative. Standard confirmation requires two
 non-overlapping 384 ms votes for the same sector. The reported audio
 window covers both votes and any intervening gap, up to 1536 ms.
 The continuous estimator and its sensitivity setting remain the default
@@ -125,9 +125,14 @@ spectra in eight bands from 500 to 4500 Hz. Each bearing is tested at
 100%, 75% and 50% of the calibrated delays to allow for an elevated source
 above a roughly horizontal array. These are hypotheses about the delays,
 not measurements of elevation. A zero-delay model competes with every
-bearing. Ambiguous and low-energy windows produce no vote. Confirmation
-still requires two disjoint windows. Validate speech at both microphone
-height and normal calling height, plus silence, before enabling a profile.
+bearing. Phase-inverted zero-delay patterns also compete to reject
+synchronous interference. When the standard two votes are missing, this
+mode checks four consecutive non-overlapping 384 ms windows. At least
+three must independently favor the same sector. A changing signal level,
+multi-band support and separation from opposite and zero-delay patterns
+are required. The fallback reports a 1536 ms window and discards all
+contributing evidence after the event. Validate speech at microphone height
+and normal calling height, plus silence, before enabling a profile.
 
 The offline tools require NumPy for analysis and calibration. The calibration
 tool by default fits front/right delay signatures, then checks all four labels including

@@ -178,3 +178,36 @@ def test_whitening_requires_sectors_and_rejects_reversed_common_noise():
     pcm = recording([0, 0])
     pcm[:, 1] *= -1
     assert stream(estimator, pcm) == [{"state": "no_event"}] * 36
+
+
+@pytest.mark.parametrize("gain", [[1, .7, -1], [1, -1, -.85], [1, -.8, 1]])
+def test_whitened_inverted_zero_delay_with_modulated_gain(gain):
+    rng = np.random.default_rng(0)
+    pcm = rng.normal(0, 400, (125 * doa.WINDOW, 6))
+    envelope = np.repeat([0, 1, .4, .7, .2, .8, 1, .25], doa.RATE)[:, None]
+    pcm[:, :3] += rng.normal(0, 1400, (len(pcm), 1)) * envelope * gain
+    estimator = doa.Estimator({**PROFILE, "spatial_whitening": True}, DEVICE, 6)
+    assert stream(estimator, pcm.astype("<i2")) == [{"state": "no_event"}] * 125
+
+
+@pytest.mark.parametrize("direction", list(TEMPLATES))
+def test_spatial_consensus_uses_disjoint_windows(direction):
+    from deep_robotics.s10_pro.sound_direction_sectors import _SpatialFilter
+
+    k = list(TEMPLATES).index(direction)
+    scores = np.zeros(16)
+    scores[k] = .27
+    scores[(k + 1) % 4] = .24
+    def observation(mass, winner):
+        return winner, mass, .27, .03, 3, True, mass * scores
+
+    rows = [observation(m, k) for m in (140, 170, 50, 130)]
+    assert _SpatialFilter.consensus(rows) == direction
+    assert _SpatialFilter.consensus(rows[:3]) is None
+    assert _SpatialFilter.consensus([rows[0]] * 4) is None
+    rows[2] = observation(100, (k + 2) % 4)
+    assert _SpatialFilter.consensus(rows) is None
+    for rival in ((k + 2) % 4, 12, 13, 14, 15):
+        scores[rival] = .26
+        assert _SpatialFilter.consensus([observation(m, k) for m in (140, 170, 50, 130)]) is None
+        scores[rival] = 0

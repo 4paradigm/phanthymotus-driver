@@ -80,8 +80,9 @@ class SectorDetector:
         self.reset()
 
     def reset(self):
-        self._filter = None
         """Discard all evidence and require a new, contiguous background."""
+        self._filter = None
+        self._history = deque(maxlen=3 * _SPAN + 1)
         self._base = self._reliability = self._pending = None
         self._background = deque(maxlen=_WARM)
         self._recent = deque(maxlen=_SPAN)
@@ -184,7 +185,8 @@ class SectorDetector:
 
     def _confirm(self, label):
         self._background.clear()
-        self._recent.clear()  # The next vote cannot reuse this one's samples.
+        if not self._spatial:
+            self._recent.clear()
         if self._pending and self._pending[0] == label:
             span = self._ticks - self._pending[1] + _SPAN
             self._pending = None
@@ -203,13 +205,30 @@ class SectorDetector:
         if self._pending and self._ticks - self._pending[1] > _MAX_GAP:
             self._pending = None
         mass, scores = self._filter.project(spectrum)
-        self._recent.append((mass, scores))
+        self._recent.append((mass, scores, self._filter.inverted))
         if len(self._recent) == _SPAN:
-            label = self._filter.vote(self._recent)
-            if label == "zero":
+            observation = self._filter.observe(self._recent)
+            self._history.append(observation)
+            decision = None
+            # Keep sliding observations for the fallback, but never let two
+            # standard votes share even a single 64 ms audio block.
+            if not self._pending or self._ticks - self._pending[1] >= _SPAN:
+                label = self._filter.vote(observation)
+                if label == "zero":
+                    self._pending = None
+                    self._history.clear()
+                elif label:
+                    decision = self._confirm(label)
+            if decision is None and len(self._history) == self._history.maxlen:
+                label = self._filter.consensus(list(self._history)[::_SPAN])
+                if label and (not self._pending or self._pending[0] == label):
+                    decision = label, 4 * _SPAN
+            if decision is not None:
                 self._pending = None
-            elif label:
-                return self._confirm(label)
+                self._history.clear()
+                self._recent.clear()
+                self._background.clear()
+                return decision
         # Only refresh on a contiguous stretch of low excess energy.
         if self._floor_age >= 125 and not self._pending and mass.sum() < _MIN_EXCESS / _SPAN:
             self._background.append(spectrum)
@@ -217,6 +236,7 @@ class SectorDetector:
                 self._filter = _SpatialFilter(np.concatenate(self._background), self._centers)
                 self._background.clear()
                 self._recent.clear()
+                self._history.clear()
                 self._floor_age = 0
         else:
             self._background.clear()
@@ -240,6 +260,10 @@ class _SpatialFilter:
         scaled = np.vstack([centers[:-1, :2] * s for s in _SCALES] + [centers[-1:, :2]])
         delays = np.column_stack((np.zeros(len(scaled)), scaled))
         vectors = np.exp(-1j * _OMEGA[None, :128, None] * delays[:, None, :])
+        # Synchronous copies may also have a reversed channel. They can
+        # masquerade as a directional signal in some frequency bands.
+        signs = np.array([[1., -1., 1.], [1., 1., -1.], [1., -1., -1.]])
+        vectors = np.concatenate((vectors, np.broadcast_to(signs[:, None, :], (3, 128, 3))))
         a = np.einsum("fij,kfj->kfi", self.white, vectors)
         self.steer = (a / np.linalg.norm(a, axis=2, keepdims=True)).conj()
         power, proj = self._energy(background)
@@ -256,26 +280,59 @@ class _SpatialFilter:
         weight = np.clip(power / self.floor - 2.4, 0, 6)
         # Reduce each block to 8 bands of 500 Hz. Keep no microphone samples.
         mass = weight.reshape(-1, 8, 16).sum(axis=(0, 2))
-        scores = (focus * weight[:, :, None]).reshape(-1, 8, 16, _BEAMS).sum(axis=(0, 2))
+        weighted = focus * weight[:, :, None]
+        self.inverted = weighted[:, :, _BEAMS:].sum(axis=(0, 1))
+        scores = weighted[:, :, :_BEAMS].reshape(-1, 8, 16, _BEAMS).sum(axis=(0, 2))
         return mass, scores
 
     @staticmethod
-    def vote(recent):
-        masses, scores = zip(*recent)
+    def observe(recent):
+        masses, scores, inverted = zip(*recent)
         mass = np.sum(masses, axis=0)
         total = mass.sum()
         strong = mass > .045 * total
-        if total < _MIN_EXCESS or strong.sum() < 3 or not strong[3:].any():
-            return None
+        broad = strong.sum() >= 3 and strong[3:].any()
         bands = np.sum(scores, axis=0)
         # Pick one delay scale per bearing for the entire window. Other
         # scales of the same bearing do not count as competing directions.
-        strengths = bands[:, :-1].sum(axis=0).reshape(len(_SCALES), len(_LABELS))
-        chosen = strengths.argmax(axis=0)*len(_LABELS) + np.arange(len(_LABELS))
+        raw = np.concatenate((bands.sum(axis=0), np.sum(inverted, axis=0)))
+        strengths = raw[:_BEAMS-1].reshape(len(_SCALES), len(_LABELS))
+        chosen = strengths.argmax(axis=0) * len(_LABELS) + np.arange(len(_LABELS))
         bands = bands[:, np.r_[chosen, -1]]
-        mean = bands.sum(axis=0) / total
+        mean = bands.sum(axis=0) / max(total, 1e-9)
         k, runner = np.argsort(-mean)[:2]
         agree = strong & (bands.argmax(axis=1) == k)
-        if mean[k] < .15 or mean[k] - mean[runner] < .07 or agree.sum() < 3:
+        return k, total, mean[k], mean[k] - mean[runner], agree.sum(), broad, raw
+
+    @staticmethod
+    def vote(observation):
+        k, total, score, gap, n, broad, raw = observation
+        if total < _MIN_EXCESS or not broad or score < .15 or gap < .07 or n < 3:
             return None
+        if score - raw[_BEAMS:].max() / total < .07:
+            return "zero"
         return "zero" if k == len(_LABELS) else _LABELS[k]
+
+    @staticmethod
+    def consensus(rows):
+        """Three independent, consistent rises within four disjoint windows."""
+        active = [row for row in rows if row[1] >= _MIN_EXCESS and row[2] >= .15]
+        if len(active) < 3 or len({r[0] for r in active}) != 1:
+            return None
+        k = active[0][0]
+        if k == len(_LABELS):
+            return None
+        hits = [r for r in active if r[3] >= .01 and r[4] >= 2]
+        if len(hits) < 3 or max(r[4] for r in hits) < 3 or sum(r[5] for r in active) < 3:
+            return None
+        mass = [r[1] for r in rows]
+        if max(mass) < 1.8 * min(mass) or sum(r[3] for r in hits) < .1 * sum(r[2] for r in hits):
+            return None
+        opposite = (k + 2) % len(_LABELS)
+        if any(r[0] in (opposite, len(_LABELS)) and r[1] >= _MIN_EXCESS and r[2] >= .10 for r in rows):
+            return None
+        values = np.sum([r[6] for r in rows], axis=0) / sum(mass)
+        best = values[:_BEAMS-1].reshape(len(_SCALES), len(_LABELS)).max(axis=0)
+        if best.argmax() != k or best[k] - max(best[opposite], values[_BEAMS-1:].max()) < .07:
+            return None
+        return _LABELS[k]
