@@ -43,7 +43,7 @@ def _profile(error, previous, dt, cap, gain, accel, brake):
 
 def definition():
     schema = action_schema({
-        'prepare': (['confirm'], '一键准备：必要时起身，切换导航模式、导航平地步态。逐项等反馈，不平移、不旋转。'),
+        'prepare': (['confirm'], '一键准备：按需起身、切导航模式及平地步态，验证 LIO 稳定。部署授权后可单次开启共享 LIO；不平移、不旋转。'),
         'move': (['x_m', 'y_m', 'speed', 'confirm'], '按启动机身系平移 0.1–3 米，保持航向，需连续 LIO 位姿。'),
         'rotate': (['angle_deg', 'speed', 'confirm'], '按 IMU 旋转 5–360 度，需连续 LIO 监测位置漂移。试验模式限 5–15 度。'),
         'status': ([], '查询当前动作进度或上次结果。'),
@@ -148,10 +148,12 @@ class Feedback:
 class LioEnable:
     """Bounded discovery on the robot executor; never retry a service write."""
     WAIT_S = 30.
-    QUIET_S = 1.
+    QUIET_S = 3.
+    REPLY_S = 6.
 
     def __init__(self, command, servo):
-        self.command = command if type(command) is int and -(2**31) <= command < 2**31 else None
+        # S10 Pro LIO 1.0.19: 1 was verified on hardware. 0 would stop shared LIO.
+        self.command = 1 if type(command) is int and command == 1 else None
         self.servo = servo
         self.client = self.future = self.timer = None
         self.sent_at = self.quiet_since = self.last_stamp = None
@@ -171,7 +173,7 @@ class LioEnable:
                 return {'state': 'replied', 'vendor_result': future.result().result}
             except Exception:
                 return {'state': 'unconfirmed'}
-        return {'state': 'pending' if time.monotonic() - self.sent_at < 5 else 'unconfirmed'}
+        return {'state': 'pending' if time.monotonic() - self.sent_at < self.REPLY_S else 'unconfirmed'}
 
     def _finish(self, state, **details):
         self.wait_status = {'state': state, **details}
@@ -187,9 +189,39 @@ class LioEnable:
                 pass
 
     def cancel(self):
-        # Caller holds chassis_lifecycle. A sent request cannot be recalled.
-        if self.timer is not None:
+        # A queued timer or an inline preparation can be cancelled, not a sent request.
+        if self.wait_status['state'] == 'waiting':
             self._finish('cancelled')
+
+    def _begin(self, nodes):
+        from drdds.srv import StdSrvInt32
+        self.nodes = nodes
+        self.last_poll = self.observation_start = time.monotonic()
+        self.deadline = self.last_poll + self.WAIT_S
+        self.quiet_since = self.last_stamp = None
+        if self.client is None:
+            self.client = nodes.robot.create_client(StdSrvInt32, '/LIO_ENABLE')
+        self.message = StdSrvInt32.Request(command=self.command)
+        self.wait_status = {'state': 'waiting', 'reason': 'discovery'}
+
+    def prepare_tick(self, nodes, *, begin):
+        # The chassis worker is the sole owner during prepare. No timer and no
+        # lifecycle lock here: it would invert lifecycle -> motion._condition.
+        if self.sent_at is not None or self.command is None:
+            return
+        if self.timer is not None:
+            raise ValueError('LIO_REQUEST_PENDING')
+        try:
+            if begin:
+                if nodes._display_pose.control_diagnostics()['lio_ready']:
+                    return self._finish('already_ready', lio_ready=True)
+                self._begin(nodes)
+            if self.wait_status['state'] == 'waiting':
+                self._advance(preparing=True)
+        except Exception:
+            self._finish('error', ok=False, code='LIO_SERVICE_UNAVAILABLE')
+        if self.sent_at is None and self.wait_status['state'] == 'error':
+            raise ValueError(self.wait_status['code'])
 
     def request(self, nodes):
         # Serialized with cancellation and every timer tick by chassis_lifecycle.
@@ -201,16 +233,8 @@ class LioEnable:
             return {'ok': False, 'code': 'ROS_UNAVAILABLE'}
         if self.timer is not None:
             return self.status()
-        self.nodes = nodes
-        self.last_poll = time.monotonic()
-        self.deadline = self.last_poll + self.WAIT_S
-        self.quiet_since = self.last_stamp = None
         try:
-            from drdds.srv import StdSrvInt32
-            if self.client is None:
-                self.client = nodes.robot.create_client(StdSrvInt32, '/LIO_ENABLE')
-            self.message = StdSrvInt32.Request(command=self.command)
-            self.wait_status = {'state': 'waiting', 'reason': 'discovery'}
+            self._begin(nodes)
             # Discard callbacks queued before a cancellation or explicit retry.
             generation = self.generation
             self.timer = nodes.robot.create_timer(.25, lambda: self._poll(generation))
@@ -237,7 +261,7 @@ class LioEnable:
         self.quiet_since = self.last_stamp = None
         self.wait_status = {'state': 'waiting', 'reason': reason}
 
-    def _advance(self):
+    def _advance(self, *, preparing=False):
         now = time.monotonic()
         if now >= self.deadline:
             return self._finish('timeout', reason=self.wait_status['reason'])
@@ -245,15 +269,18 @@ class LioEnable:
             # A stalled executor is not evidence of quiet, stationary observations.
             self.quiet_since = self.last_stamp = None
         self.last_poll = now
-        if self.servo.base_in_use():
+        if not preparing and self.servo.base_in_use():
             return self._finish('error', ok=False, code='BASE_BUSY')
         diag = self.nodes._display_pose.control_diagnostics()
         if diag['lio_ready']:
             return self._finish('already_ready', lio_ready=True)
         streams = diag['streams'].values()
-        if any(s['last_rx_ms_ago'] is not None for s in streams):
-            # A producer is already active, even if its first pose is not usable yet.
-            if any(s['reason'] == 'waiting_for_continuous_odometry' for s in streams):
+        # A mode transition can stop publishing without removing either publisher.
+        # Ignore only historical arrivals predating this observation. A single
+        # new frame (even malformed) vetoes the write for this entire request.
+        elapsed_ms = (time.monotonic()-self.observation_start)*1000
+        if any(s['last_rx_ms_ago'] is not None and s['last_rx_ms_ago'] <= elapsed_ms for s in streams):
+            if preparing or any(s['reason'] == 'waiting_for_continuous_odometry' for s in streams):
                 return self._finish('frames_detected', lio_ready=False)
             return self._finish('error', ok=False, code='CHECK_LIO_FIRST')
         for field in ('Charge', 'HES'):
@@ -264,14 +291,15 @@ class LioEnable:
                 return self._finish('error', ok=False, code='INVALID_' + field.upper())
         with self.nodes._motion_lock:
             speed = self.nodes.relative_speed
+            history = tuple(self.nodes.lio_speed_history)
         if (not speed or not speed[0] or not 0 <= time.monotonic()-speed[1] <= MAX_AGE
                 or None in speed[2]):
             return self._wait('motion_feedback')
-        if not _stationary(speed[2]):
+        if not self._quiet(speed[2]):
             return self._finish('error', ok=False, code='STATIONARY_FEEDBACK_REQUIRED')
         if not self.client.service_is_ready():
             return self._wait('service_discovery')
-        if not streams or any(not s['publisher_selected'] or s['reason'] != 'no_frames' for s in streams):
+        if len(streams) != 2 or any(not s['publisher_selected'] for s in streams):
             return self._wait('odometry_discovery')
         if self.last_stamp is not None and not 0 < speed[0]-self.last_stamp <= 500:
             return self._wait('motion_feedback')
@@ -281,9 +309,35 @@ class LioEnable:
         if now-self.quiet_since < self.QUIET_S:
             self.wait_status = {'state': 'waiting', 'reason': 'observing_streams'}
             return
+        # The 250 ms discovery timer alone can miss short bursts of movement.
+        if (len(history) < 20 or history[-1] != speed
+                or any(not ts or at < self.quiet_since or not self._quiet(v) for ts, at, v in history)
+                or any(not 0 < b[0]-a[0] <= 250 or not 0 < b[1]-a[1] <= MAX_AGE
+                       for a, b in zip(history, history[1:]))):
+            return self._wait('motion_history')
+        robot = self.nodes.robot
+        if (dict(robot.get_service_names_and_types()).get('/LIO_ENABLE') != ['drdds/srv/StdSrvInt32']
+                or any(robot.count_publishers(t) != 1 for t in (*diag['streams'], '/MOTION_INFO'))):
+            return self._finish('error', ok=False, code='LIO_GRAPH_CHANGED')
+        # The separate pose reader may have received a frame during graph checks.
+        latest = self.nodes._display_pose.control_diagnostics()
+        if latest['lio_ready']:
+            return self._finish('already_ready', lio_ready=True)
+        elapsed_ms = (time.monotonic()-self.observation_start)*1000
+        if any(not s['publisher_selected'] or (s['last_rx_ms_ago'] is not None
+               and s['last_rx_ms_ago'] <= elapsed_ms) for s in latest['streams'].values()):
+            return self._finish('error', ok=False, code='CHECK_LIO_FIRST')
+        if not self.client.service_is_ready() or time.monotonic()-speed[1] > MAX_AGE:
+            return self._wait('service_discovery')
         self.sent_at = time.monotonic()
         self.future = self.client.call_async(self.message)
         self._finish('request_sent')
+
+    @staticmethod
+    def _quiet(velocity):
+        # #995's stationary gate is only for the shared service, never for driving.
+        vx, vy, wz = velocity
+        return None not in velocity and math.hypot(vx, vy) < .05 and abs(wz) < .02
 
 
 def feedback(motion, trial_bias=None):
@@ -329,6 +383,8 @@ def _observations(nodes, require_pose, trial_bias):
     trial_still = None
     if trial_bias is not None:
         trial_still = _trial_stationary(history, trial_bias)
+        if trial_still and require_pose:
+            trial_still = nodes._display_pose.stationary_pose(key, sample)
     return Feedback(yaw, velocity, clocks, position, segment, trial_still)
 
 
@@ -336,7 +392,10 @@ class Preparation:
     """One chassis owner and one ACP result; no retries, rollback or velocity commands."""
     steps = ('stand_up', 'mode', 'gait', 'ready')
 
-    def __init__(self, motion, bias):
+    def __init__(self, motion, bias, lio=None):
+        self.lio = lio
+        self.lio_since = self.pose_anchor = self.pose_source = None
+        self.lio_ready = False
         if bias is not None:
             _validate_bias(bias)
         self.bias = bias
@@ -349,7 +408,42 @@ class Preparation:
         self.stage, _, _, _ = self._observe(motion)
 
     def result(self):
-        return {'action': 'prepare', 'stage': self.stage, 'sent': list(self.sent)}
+        stage = 'lio' if self.lio_since is not None and not self.lio_ready else self.stage
+        return {'action': 'prepare', 'stage': stage, 'sent': list(self.sent),
+                'lio_ready': self.lio_ready, 'pose_source': self.pose_source,
+                'lio_request': self.lio.status() if self.lio else {'state': 'observe_only'}}
+
+    def finish(self):
+        if self.lio and self.lio_since is not None:
+            self.lio.cancel()
+
+    def _check_pose(self, nodes, now):
+        begin = self.lio_since is None
+        if begin:
+            self.lio_since = now
+            self.deadline = now + LioEnable.WAIT_S
+        if self.lio:
+            self.lio.prepare_tick(nodes, begin=begin)
+        try:
+            key, pose, first = nodes._display_pose.control_sample()
+        except ValueError:
+            self.pose_anchor = self.pose_source = None
+            return False
+        # Demand a full second of stable post-gait poses on one source/segment.
+        if pose.arrival <= self.lio_since:
+            return False
+        self.pose_source = key
+        segment = (key, first.stamp_ns, pose.frame, pose.child)
+        if self.pose_anchor is None or segment != self.pose_anchor[0]:
+            self.pose_anchor = (segment, pose)
+            return False
+        anchor = self.pose_anchor[1]
+        if (math.dist(pose.xyz[:2], anchor.xyz[:2]) > .01
+                or abs(_wrap(pose.rpy[2]-anchor.rpy[2])) > math.radians(.5)):
+            self.pose_anchor = (segment, pose)
+            return False
+        self.lio_ready = min(pose.arrival-anchor.arrival, (pose.stamp_ns-anchor.stamp_ns)/1e9) >= 1.
+        return self.lio_ready
 
     def _observe(self, motion):
         nodes = motion.nodes
@@ -399,6 +493,8 @@ class Preparation:
 
     def step(self, motion):
         now = time.monotonic()
+        if now >= self.deadline and self.lio_since is not None:
+            raise ValueError('LIO_NOT_STABLE')
         if now >= self.deadline or now-self.last_tick > .5:
             raise ValueError('PREPARE_TIMEOUT')
         self.last_tick = now
@@ -420,7 +516,7 @@ class Preparation:
             still = _near_bias(sample.velocity, self.bias)
         if not still:
             self.stable = None
-            if now-self.since > 3:
+            if self.lio_since is not None or now-self.since > 5:
                 raise ValueError('NOT_STATIONARY')
             return False
         if self.stable is None:
@@ -428,7 +524,7 @@ class Preparation:
         if now-self.stable < .4:
             return False
         if stage == 'ready':
-            return True
+            return self._check_pose(motion.nodes, now)
         expiry = min(now + .1, *(arrival + MAX_AGE for _, arrival in sample.clocks))
         if stage == 'stand_up':
             result = motion.native.send(0x00100001, 0x00200002, {'MotionParam': 1}, valid_until=expiry)
@@ -447,7 +543,7 @@ class RelativeController:
     def __init__(self, goal, sample, now, *, rotation_test_only=False, trial_bias=None,
                  speed='normal', allow_trim=False):
         self.x, self.y, self.angle = goal
-        self.trial_bias = trial_bias if rotation_test_only and self.angle else None
+        self.trial_bias = trial_bias
         self.speed = speed
         self.max_linear, self.max_yaw_rate = SPEEDS[speed]
         if rotation_test_only:

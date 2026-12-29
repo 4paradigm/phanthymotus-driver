@@ -5,6 +5,7 @@ import os
 import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -164,6 +165,7 @@ class DisplayOdometry:
         self._last_rx = {}
         self._rejections = {}
         self._latest = {}
+        self._recent = {key: deque(maxlen=64) for key in LIO_TOPICS}
         self._active = None
         self._origin = None
         self._reason = "waiting_for_odometry_frame_pose"
@@ -273,6 +275,8 @@ class DisplayOdometry:
                 self._last_rx.clear()
                 self._rejections.clear()
                 self._latest.clear()
+                for history in self._recent.values():
+                    history.clear()
                 self._active = self._origin = None
                 self._reason = "odometry_reader_unavailable"
             if executor:
@@ -315,6 +319,7 @@ class DisplayOdometry:
 
     def _invalidate(self, key, reason):
         self._latest.pop(key, None)
+        self._recent[key].clear()
         self._rejections[key] = reason
         if self._meter_key == key:
             self._meter_key = self._anchor = None
@@ -388,6 +393,7 @@ class DisplayOdometry:
                     self._rejections.pop(key, None)
                     self._latest[key] = (sample, first or old)
                     self._accumulate(key, old, sample)
+                self._recent[key].append(sample)
             except ValueError as exc:
                 self._invalidate(key, str(exc))
             except Exception:
@@ -422,6 +428,22 @@ class DisplayOdometry:
         if not 0 <= now - sample.arrival <= .25 or not abs(clock - sample.stamp_ns / 1e9) <= .25:
             return 'stale_control_pose'
         return None
+
+    def stationary_pose(self, key, sample):
+        """Corroborate an independently calibrated standing bias, never infer one."""
+        with self._lock:
+            history = tuple(self._recent[key])
+        if not history or sample not in history:
+            return False
+        latest = history[-1]
+        for count, pose in enumerate(reversed(history), 1):
+            if (math.dist(latest.xyz[:2], pose.xyz[:2]) > .01
+                    or abs(_yaw(latest, pose)) > math.radians(.5)):
+                return False
+            if (count >= 4 and latest.arrival-pose.arrival >= .4
+                    and latest.stamp_ns-pose.stamp_ns >= 400_000_000):
+                return True
+        return False
 
     def control_sample(self):
         """Borrow one continuous pose pair without changing the mileage/display origin."""

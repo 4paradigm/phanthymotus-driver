@@ -188,24 +188,27 @@ configuration boolean `false` removes this restriction. Both modes also require
 of the image config via `CONFIG_PATH` with `allow_live: true`, `rotation_test_only:
 true` and `lio_enable_command: null`. Remove the override after the trial.
 Check both flags via `status`; the limits do not apply to other chassis cards.
-For supervised rotation trials only, a robot-local `rotation_test_bias_m_s: [vx, vy]`
-can describe a standing offset independently measured against a fixed reference.
+`rotation_test_bias_m_s: [vx, vy]` is a robot-local standing offset for supervised
+rotation trials only. Full motion never inherits it. `standing_bias_m_s` requires
+a separate calibration against a fixed reference for that robot and gait.
 Leave unset unless stationary and repeatable in this gait; never estimate it
 from a moving robot. Slow steady translation cannot be ruled out by velocity
 alone. The optional check requires 11 consecutive standing navigation-flat
 samples spanning at least 0.4 s, offset magnitude ≤0.045 m/s, raw speed <0.05 m/s,
-residual ≤0.008 m/s and |yaw rate| <0.02 rad/s. It applies before rotation and
-when settling, never changes published velocity or applies to translation.
+residual ≤0.008 m/s and |yaw rate| <0.02 rad/s. Before driving and while settling,
+these optional checks also require ≥4 poses spanning ≥0.4 s on one LIO segment,
+within 1 cm / 0.5° of the latest pose. They never change published velocities or
+subtract an offset from the unexpected-motion guard.
 
 Only an explicit `prepare` can stand up or change mode or gait. `move` and
-`rotate` never invoke it. Neither motion nor `prepare` starts LIO. The optional
-startup policy below is disabled by default. The card does not plan paths or
+`rotate` never invoke it or start LIO. All LIO service writes are disabled
+by default. The card does not plan paths or
 avoid obstacles. It shares `loco`'s 10 Hz
 velocity worker, not a second TCP connection. No canvas input wires are needed.
 
 | Action | Contract |
 | --- | --- |
-| `prepare` | With `confirm=true`, stand if necessary, select navigation mode and navigation-flat gait, then verify stationary feedback. No translation, rotation or LIO command. |
+| `prepare` | With `confirm=true`, stand if necessary, select navigation mode and navigation-flat gait, then verify stationary feedback and stable LIO. Optional shared LIO start requires deployment permission. No translation or rotation. |
 | `move` | `x_m` forward, `y_m` left, missing component zero. Initial body frame, Euclidean distance 0.1–3 m. S10 translates laterally rather than turning to face the target. |
 | `rotate` | `angle_deg` positive left, negative right, magnitude 5–360°. Unwrapped body IMU yaw controls the turn. Continuous LIO is mandatory to monitor drift, including in restricted trials. No translation commands. |
 | `status` | Current or last action, ID, `speed`, `stage`, `corrections`, `settled`, `pose_source`, measured displacement and IMU angle, `error_m`, `error_deg`, `lio_yaw_deg` and `peak_turn_drift_m`. `stop_pending` means the final zero could not be sent. |
@@ -214,25 +217,33 @@ velocity worker, not a second TCP connection. No canvas input wires are needed.
 | `enable_lio` | Explicit `confirm=true` schedules a bounded readiness check. Requires a verified `lio_enable_command` in deployment configuration (default `null`, independent of `allow_live`). Never accepts a command from the caller. |
 | `stop_move` | Cancel only this card, or retry its failed zero. Both interrupt hooks call it. `loco.stop_move` also interrupts this worker. |
 
-**Delayed LIO startup.** This driver does not change the vendor boot sequence.
-If AOS requested LIO before the service was available, an operator can use
-`enable_lio` after boot or explicitly set `loco_relative_move.lio_enable_on_start: true`
-to schedule the same check once at driver startup. Both paths require a separately
-verified `lio_enable_command` for the installed firmware. Do not infer it from
-the integer service type. With `null`, neither path sends anything. Do not opt in
-if another module manages LIO.
+**Shared LIO commissioning.** This driver does not change the AOS boot sequence.
+For S10 Pro LIO 1.0.19, a single `/LIO_ENABLE` (`drdds/srv/StdSrvInt32`) request
+with integer `command=1` was verified to restore both streams on a stationary
+robot. This is the only accepted value of `lio_enable_command`; `null` disables
+all writes. Do not opt in if another task or operator manages LIO.
 
-The robot executor polls every 250 ms for up to 30 s without blocking startup.
-`check_lio.request` reports `waiting` and its reason. The driver requires a ready
-service client, both LIO publishers selected with no received frames, fresh clear
-`Charge`/`HES` reports, and advancing stationary velocity feedback for 1 s.
+Mode changes can stop an active stream. For a supervised session, set
+`lio_enable_command: 1`, `lio_enable_on_prepare: true` and leave
+`lio_enable_on_start: false` in the robot-local `loco_relative_move` section.
+This checks LIO **after** the final mode/gait change, with `prepare` still
+owning the base. Without this opt-in it waits for externally managed poses.
+An alternative standalone `enable_lio` or startup opt-in uses a 250 ms ROS
+timer. Do not combine those with prepare-time enabling: all three share one
+write budget. No startup request or `prepare` is implicit in a motion action.
+
+`check_lio.request` reports `waiting` and its reason. Before writing, the driver
+checks the exact service type, one publisher each for both LIO topics and
+`/MOTION_INFO`, no incoming LIO frames for 3 s, fresh clear `Charge`/`HES`,
+advancing motion feedback and the last 20 samples (<0.05 m/s and <0.02 rad/s).
+Historical pre-switch timestamps do not prevent detecting a stopped stream.
 An occupied base, detected movement, emergency stop, charging or incoming frames
 prevent the write. `stop_move` cancels an unsent request. Repeated calls do not
 extend the deadline. On `timeout` no request was sent; after resolving the cause,
 issue a new explicit request. There is no indefinite background retry.
 
 At most one service write is attempted per driver instance. `pending`, `replied`
-(raw `vendor_result`) or `unconfirmed` (exception or no reply in 5 s) describe
+(raw `vendor_result`) or `unconfirmed` (exception or no reply in 6 s) describe
 transport only. Only `check_lio.lio_ready` verifies continuous, fresh poses.
 No disable, reset or retry after ambiguous delivery is sent.
 
@@ -242,11 +253,13 @@ valid IMU and motion feedback, and a battery report no older than 5 s above
 ground, unplugged, under supervision. The observed resting state 0 requires
 fresh low height and gait 0; unknown postures are rejected. Each missing
 step is sent once, in order, only after stable feedback. `status.stage` shows
-`stand_up`, `mode`, `gait` or `ready`; wait for `state=completed` before a
-separate rotation. Timeout, cancellation or lost feedback stops subsequent
+`stand_up`, `mode`, `gait`, `lio` or `ready`. Posture/setup has a 20 s budget;
+the subsequent LIO check has 30 s. Completion requires 1 s of post-setup poses
+on one continuous segment within 1 cm and 0.5°. A service reply alone never
+completes preparation. Timeout, cancellation or lost feedback stops subsequent
 steps. `stop_move` cannot undo an already sent posture or setting command;
 there is no automatic rollback or stand-down. Use hardware emergency stop
-if necessary. `prepare` does not establish LIO availability.
+if necessary. Recheck `check_lio` and `check_rotation` after preparation.
 
 `move` and `rotate` additionally require explicit boolean `confirm=true`, stationary
 standing feedback, freshly reported navigation mode and navigation-flat gait,
@@ -255,7 +268,7 @@ controller first. Both actions require valid stamped `/MOTION_INFO` velocity
 and `/IMU` attitude, plus a continuous LIO pose pair from the reader below.
 The controller measures displacement relative to the initial LIO heading,
 not cumulative mileage, commanded velocity or double-integrated acceleration.
-`NO_CONTINUOUS_LIO` blocks both actions; `prepare` remains independent of LIO.
+`NO_CONTINUOUS_LIO` blocks both actions even after an earlier successful preparation.
 
 Both accept an optional `speed` tier. Linear/angular caps are `slow` 0.10 m/s
 and 0.18 rad/s, `normal` (default) 0.15 and 0.30, `fast` 0.20 and 0.40.

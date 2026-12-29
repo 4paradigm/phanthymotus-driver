@@ -102,10 +102,15 @@ loco_relative_move:
   allow_translation_trim: false
   # Optional robot-local [vx, vy] standing offset, verified against an external reference.
   rotation_test_bias_m_s: null
-  # Separate commissioning permission. Set only to a vendor-verified start command for this firmware.
+  # Independent full-mode calibration, not inherited from the rotation trial.
+  # Requires both the 11-sample raw velocity check and stable LIO before driving.
+  standing_bias_m_s: null
+  # S10 Pro LIO 1.0.19: only integer 1 is accepted; null disables all service writes.
   lio_enable_command: null
-  # Explicit opt-in for one bounded post-discovery request at driver startup.
-  # Never guess the firmware command; null inhibits both manual and startup requests.
+  # Opt in on site: after the final mode/gait change, with explicit prepare confirmation.
+  # With this off, prepare waits for externally supplied stable LIO without writing.
+  lio_enable_on_prepare: false
+  # Leave off when using prepare: changing modes may stop an already-enabled stream.
   lio_enable_on_start: false
 
 # Operational settings for the continuous velocity card; no motion at bundle startup.

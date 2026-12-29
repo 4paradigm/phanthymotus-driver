@@ -1,4 +1,5 @@
 """No ROS, network or hardware: exercise the controller and the real S10 velocity worker."""
+from collections import deque
 from concurrent.futures import Future
 from dataclasses import replace
 import importlib.util
@@ -330,6 +331,7 @@ def test_standing_offset_is_local_to_restricted_rotation(rig, device):
     samples = [(1000+i*50, now-.5+i*.05, (*bias, .004)) for i in range(11)]
     rig.nodes.relative_history = samples
     rig.nodes.relative_speed = samples[-1]
+    rig.nodes._display_pose.stationary_pose = lambda key, sample: True
     cfg = {'allow_live': True, 'rotation_test_bias_m_s': bias}
     card = device.S10RelativeMovePlugin(rig.motion, rig.servo, cfg)
     assert card.dispatch('check_rotation', {})['ready']
@@ -337,6 +339,12 @@ def test_standing_offset_is_local_to_restricted_rotation(rig, device):
     full = device.S10RelativeMovePlugin(rig.motion, rig.servo, dict(cfg, rotation_test_only=False))
     assert not full.dispatch('check_rotation', {})['ready']
     assert full.dispatch('move', {'x_m': .1, 'confirm': True})['error'] == 'NOT_STATIONARY'
+    calibrated = device.S10RelativeMovePlugin(rig.motion, rig.servo,
+        dict(cfg, rotation_test_only=False, standing_bias_m_s=bias))
+    rig.nodes._display_pose.stationary_pose = lambda key, sample: False
+    assert calibrated.dispatch('move', {'x_m': .1, 'confirm': True})['error'] == 'NOT_STATIONARY'
+    rig.nodes._display_pose.stationary_pose = lambda key, sample: True
+    assert calibrated._new_controller((.1, 0., 0.)).trial_bias == bias
     assert not rig.native.writes
 
 
@@ -393,7 +401,7 @@ def test_prepare_single_action_in_order_then_no_velocity(prep):
     prep.native.basic['ControlUsageMode'] = 1
     advance_preparation(prep, 3)
     prep.nodes.gait_state = 12290
-    end = time.monotonic()+1.5
+    end = time.monotonic()+2.5
     while not prep.done.wait(.025) and time.monotonic() < end:
         refresh(prep.nodes)
     assert prep.native.writes == [(0x00100001, 0x00200002, {'MotionParam': 1}),
@@ -409,10 +417,11 @@ def test_prepare_already_ready_skips_all_writes(prep):
     prep.nodes.motion_state, prep.nodes.gait_state = 17, 12290
     prep.native.basic['ControlUsageMode'] = 1
     assert prep.card.dispatch('prepare', {'confirm': True})['state'] == 'accepted'
-    end = time.monotonic()+1.5
+    end = time.monotonic()+2.5
     while not prep.done.wait(.025) and time.monotonic() < end:
         refresh(prep.nodes)
     assert prep.events[0][1] == 'completed' and not prep.native.writes
+    assert prep.events[0][2]['lio_ready'] and prep.events[0][2]['pose_source'] == '/LIO_ODOM'
 
 
 def test_prepare_trial_bias_waits_for_feedback_and_does_not_resend(prep):
@@ -585,8 +594,9 @@ def test_check_lio_readonly_without_motion_authorization(rig, device):
 
 @pytest.fixture
 def commissioning(rig, device, rm, monkeypatch):
-    # Synthetic sentinel, NOT a vendor command. No ROS network is involved.
-    command = -1234567
+    # S10 Pro 1.0.19 start, delivered only to a fake client.
+    command = 1
+    rig.nodes.lio_speed_history = deque(maxlen=20)
     requests, future = [], Future()
     service = SimpleNamespace(Request=SimpleNamespace)
     monkeypatch.setitem(sys.modules, 'drdds.srv', SimpleNamespace(StdSrvInt32=service))
@@ -608,11 +618,15 @@ def commissioning(rig, device, rm, monkeypatch):
         for _ in range(count):
             now[0] += .25
             if fresh:
-                rig.nodes.relative_speed = (int(now[0]*1000), now[0], (0., 0., 0.))
+                for j in range(4, -1, -1):
+                    at = now[0] - j*.05
+                    rig.nodes.relative_speed = (round(at*1000), at, (0., 0., 0.))
+                    rig.nodes.lio_speed_history.append(rig.nodes.relative_speed)
             if timers:
                 timers[0].tick()
     rig.nodes.robot = SimpleNamespace(create_client=create_client, create_timer=create_timer,
-                                      destroy_timer=timers.remove)
+                                      destroy_timer=timers.remove, count_publishers=lambda _: 1,
+                                      get_service_names_and_types=lambda: [('/LIO_ENABLE', ['drdds/srv/StdSrvInt32'])])
     reader = rig.nodes._display_pose = device.DisplayOdometry()
     reader._publishers.update({'/LIO_ODOM': b'A', '/LIO_ODOM_HIGH_FREQUENCY': b'B'})
     card = device.S10RelativeMovePlugin(rig.motion, rig.servo, {'lio_enable_command': command})
@@ -621,11 +635,107 @@ def commissioning(rig, device, rm, monkeypatch):
                            reader=reader, enable=lambda: card.dispatch('enable_lio', {'confirm': True}))
 
 
+@pytest.fixture
+def preparing_lio(commissioning, rig, rm):
+    c = commissioning
+    n = rig.nodes
+    # Simulate a pre-mode-switch stream whose publishers remain present after stop.
+    c.reader._last_rx['/LIO_ODOM'] = time.monotonic()-20
+    c.pose_available = False
+    c.segment = 1
+    def pose():
+        if not c.pose_available:
+            raise ValueError('NO_CONTINUOUS_LIO')
+        p = SimpleNamespace(frame='map', child='', arrival=c.now[0], stamp_ns=int(c.now[0]*1e9),
+                            xyz=(0., 0., 0.), rpy=(0., 0., 0.))
+        return '/LIO_ODOM', p, SimpleNamespace(stamp_ns=c.segment)
+    c.reader.control_sample = pose
+    def refresh_feedback():
+        n.motion_received_at = c.now[0]
+        n.body_height_m, n.body_height_received_at = .39, c.now[0]
+        n.relative_imu = (int(c.now[0]*1e9), c.now[0], n.relative_imu[2])
+        n.relative_battery = (80, c.now[0])
+    def step(count=1):
+        for _ in range(count):
+            c.tick()
+            refresh_feedback()
+            if c.prep.step(rig.motion):
+                return True
+        return False
+    refresh_feedback()
+    c.prep = rm.Preparation(rig.motion, None, c.card.lio_enable)
+    c.step = step
+    return c
+
+
+def test_prepare_observes_post_mode_silence_once_and_waits_for_stable_pose(preparing_lio, rig):
+    c = preparing_lio
+    assert not c.step(14) and c.prep.result()['stage'] == 'lio' and not c.requests
+    assert not c.step() and c.requests == [1] and not c.timers
+    c.future.set_result(SimpleNamespace(result=1))
+    assert not c.step(5) and not c.prep.result()['lio_ready']
+    c.pose_available = True
+    assert not c.step(4)
+    c.segment += 1
+    assert not c.step(4)
+    assert c.step() and c.prep.result()['lio_ready'] and c.requests == [1]
+    assert not rig.native.writes
+
+
+def test_prepare_reuses_live_lio_without_creating_service_client(preparing_lio):
+    c = preparing_lio
+    c.reader.control_diagnostics = lambda: {'lio_ready': True}
+    c.pose_available = True
+    assert c.step(10) and not c.requests and not c.timers
+    assert c.card.lio_enable.client is None
+    assert c.prep.result()['lio_request']['state'] == 'already_ready'
+
+
+def test_prepare_no_frames_after_successful_reply_is_not_ready(preparing_lio):
+    c = preparing_lio
+    c.step(15)
+    c.future.set_result(SimpleNamespace(result=1))
+    with pytest.raises(ValueError, match='LIO_NOT_STABLE'):
+        c.step(120)
+    assert c.requests == [1] and not c.prep.result()['lio_ready']
+
+
+def test_prepare_stops_wait_on_cancel_or_estop(preparing_lio, rig):
+    c = preparing_lio
+    c.step(10)
+    rig.native.basic['HES'] = 1
+    with pytest.raises(ValueError, match='INVALID_HES'):
+        c.step()
+    c.prep.finish()
+    c.tick(30)
+    assert not c.requests and c.card.lio_enable.status()['state'] == 'cancelled'
+
+
+@pytest.mark.parametrize('event', ['multiple', 'type', 'history', 'yaw'])
+def test_lio_rechecks_graph_and_non_polled_velocity_samples(commissioning, rig, event):
+    c = commissioning
+    c.enable()
+    c.tick(11)
+    if event == 'multiple':
+        rig.nodes.robot.count_publishers = lambda t: 2 if t == '/MOTION_INFO' else 1
+    elif event == 'type':
+        rig.nodes.robot.get_service_names_and_types = lambda: [('/LIO_ENABLE', ['other'])]
+    else:
+        stamp, at, _ = rig.nodes.lio_speed_history[-2]
+        velocity = (.051, 0., 0.) if event == 'history' else (0., 0., .021)
+        rig.nodes.lio_speed_history[-2] = (stamp, at, velocity)
+    c.tick()
+    assert not c.requests
+    c.card.stop()
+
+
 def test_manual_lio_enable_separates_reply_from_ready(commissioning, rig):
     c = commissioning
     assert not c.card.allow_live
     assert c.enable()['state'] == 'waiting'
-    c.tick(4)
+    c.tick(11)
+    assert not c.requests
+    c.tick()
     assert not c.timers and c.requests == [c.command]
     assert c.enable()['code'] == 'LIO_ALREADY_REQUESTED'
     assert c.card.dispatch('check_lio', {})['request']['state'] == 'pending'
@@ -661,7 +771,7 @@ def test_enable_does_not_repeat_on_unknown_delivery(commissioning):
         raise RuntimeError('unknown delivery')
     c.client.call_async = fail
     assert c.enable()['state'] == 'waiting'
-    c.tick(5)
+    c.tick(13)
     assert c.card.lio_enable.status()['state'] == 'unconfirmed'
     assert not c.timers
     assert c.enable()['code'] == 'LIO_ALREADY_REQUESTED'
@@ -687,9 +797,9 @@ def test_startup_waits_for_late_service_and_publishers(commissioning, rig, devic
     c.tick(4)
     assert card.lio_enable.status()['reason'] == 'odometry_discovery'
     c.reader._publishers.update(publishers)
-    c.tick(4)
+    c.tick(12)
     assert not c.requests
-    c.tick(4)
+    c.tick()
     assert c.requests == [c.command] and not c.timers and not rig.native.writes
 
 
@@ -703,7 +813,7 @@ def test_lio_wait_restarts_quiet_window_after_lost_service_or_spin_gap(commissio
     c.tick(4)
     assert not c.requests
     c.now[0] += 2
-    c.tick(4)
+    c.tick(12)
     assert not c.requests
     c.tick()
     assert c.requests == [c.command]
@@ -756,9 +866,22 @@ def test_lio_rechecks_before_deferred_write(commissioning, rig, event):
     assert not c.timers
 
 
-@pytest.mark.parametrize('value', [None, True, '1', 1.2, 2**31, -2**31-1])
+@pytest.mark.parametrize('value', [None, True, '1', 1.2, 0, 2, -1, 2**31, -2**31-1])
 def test_invalid_command_stays_disabled(rm, value):
     assert rm.LioEnable(value, None).request(None)['code'] == 'LIO_ENABLE_NOT_CONFIGURED'
+
+
+def test_calibrated_standing_requires_recent_continuous_stable_pose(device):
+    reader = device.DisplayOdometry()
+    key = '/LIO_ODOM'
+    points = [SimpleNamespace(xyz=(0., 0., 0.), rpy=(0., 0., 0.), arrival=i*.1,
+                              stamp_ns=i*100_000_000) for i in range(6)]
+    reader._recent[key].extend(points)
+    assert reader.stationary_pose(key, points[-1])
+    points[-3].xyz = (.015, 0., 0.)
+    assert not reader.stationary_pose(key, points[-1])
+    reader._invalidate(key, 'reset')
+    assert not reader.stationary_pose(key, points[-1])
 
 
 def test_actual_lio_cache_excludes_stale_and_single_samples(device):

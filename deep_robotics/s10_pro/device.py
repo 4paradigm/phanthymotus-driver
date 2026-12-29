@@ -296,6 +296,7 @@ class S10Nodes:
         self._imu_samples = deque(maxlen=250)
         self.relative_imu = self.relative_speed = self.relative_battery = None
         self.relative_history = deque(maxlen=11)
+        self.lio_speed_history = deque(maxlen=20)
         self._display_pose = DisplayOdometry()
         self._odom_telemetry = OdomTelemetry()
         self._imu_preview_last = -math.inf
@@ -789,6 +790,7 @@ class S10Nodes:
                 vendor_ms = sec * 1000 + nanosec // 1_000_000
         with self._motion_lock:
             self.relative_speed = (vendor_ms, time.monotonic(), (twist[0], twist[1], twist[5]))
+            self.lio_speed_history.append(self.relative_speed)
             if self.motion_state not in (1, 17) or self.gait_state != NAVIGATION['Gait']:
                 self.relative_history.clear()
             else:
@@ -1494,7 +1496,9 @@ class S10MotionPlugin:
         # Under _condition: serialize the last zero with cancellation and all ticks.
         active = self._active
         self._active = None
-        if not isinstance(active['relative'], relative_move.Preparation):
+        if isinstance(active['relative'], relative_move.Preparation):
+            active['relative'].finish()
+        else:
             try:
                 self._relative_zero()
             except Exception as exc:
@@ -1689,9 +1693,11 @@ class S10RelativeMovePlugin:
         self.motion, self.servo = motion, servo
         self.allow_live = config.get('allow_live') is True
         self.rotation_test_only = config.get('rotation_test_only') is not False
-        self.trial_bias = config.get('rotation_test_bias_m_s') if self.rotation_test_only else None
+        # Never carry an old rotation-only calibration over to unrestricted motion.
+        self.trial_bias = config.get('rotation_test_bias_m_s' if self.rotation_test_only else 'standing_bias_m_s')
         self.lio_enable = relative_move.LioEnable(config.get('lio_enable_command'), servo)
         self.lio_on_start = config.get('lio_enable_on_start') is True
+        self.lio_on_prepare = config.get('lio_enable_on_prepare') is True
         self.allow_trim = config.get('allow_translation_trim') is True
 
     def get_tool(self):
@@ -1706,7 +1712,7 @@ class S10RelativeMovePlugin:
         self.dispatch('stop_move', {})
 
     def _new_controller(self, goal, speed='normal'):
-        sample = relative_move.feedback(self.motion, self.trial_bias if goal[2] else None)
+        sample = relative_move.feedback(self.motion, self.trial_bias)
         return relative_move.RelativeController(goal, sample, time.monotonic(),
                                                 rotation_test_only=self.rotation_test_only,
                                                 trial_bias=self.trial_bias, speed=speed, allow_trim=self.allow_trim)
@@ -1749,9 +1755,10 @@ class S10RelativeMovePlugin:
                 visible = 'drdds/srv/StdSrvInt32' in services.get('/LIO_ENABLE', ())
             except (AttributeError, RuntimeError):
                 visible = None
-            with self.servo.chassis_lifecycle:
+            with self.servo.chassis_lifecycle, motion._condition:
                 request = self.lio_enable.status()
-            return {**result, 'enable_service_visible': visible, 'request': request}
+            return {**result, 'enable_service_visible': visible, 'request': request,
+                    'enable_on_prepare': self.lio_on_prepare, 'enable_on_start': self.lio_on_start}
         if action == 'enable_lio':
             error = _confirmation_error(action, args)
             if error:
@@ -1807,8 +1814,15 @@ class S10RelativeMovePlugin:
                 if motion._shutdown or not motion._thread.is_alive():
                     return {'ok': False, 'code': 'WORKER_UNAVAILABLE'}
                 try:
-                    controller = (relative_move.Preparation(motion, self.trial_bias) if preparing
-                                  else self._new_controller(goal, args.get('speed', 'normal')))
+                    if self.lio_enable.timer is not None:
+                        return {'ok': False, 'code': 'LIO_REQUEST_PENDING'}
+                    if preparing:
+                        if self.lio_on_prepare and self.lio_enable.command is None:
+                            return {'ok': False, 'code': 'LIO_ENABLE_NOT_CONFIGURED'}
+                        controller = relative_move.Preparation(
+                            motion, self.trial_bias, self.lio_enable if self.lio_on_prepare else None)
+                    else:
+                        controller = self._new_controller(goal, args.get('speed', 'normal'))
                 except (ValueError, RuntimeError) as exc:
                     return {'ok': False, 'code': 'NOT_READY', 'error': str(exc)}
                 action_id = f's10_relative_{uuid4().hex}'
