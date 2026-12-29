@@ -39,9 +39,10 @@ def sample(rm, t, x=0., y=0., yaw=0., velocity=(0., 0., 0.), segment=('LIO',), a
 
 @pytest.mark.parametrize('action,args', [
     ('rotate', {}), ('rotate', {'angle_deg': True}), ('rotate', {'angle_deg': 361}),
-    ('rotate', {'angle_deg': float('nan')}), ('rotate', {'angle_deg': 90, 'x_m': 1}),
+    ('rotate', {'angle_deg': float('nan')}), ('rotate', {'x_m': 1}),
     ('move', {'x_m': .01}), ('move', {'x_m': float('inf')}), ('move', {'x_m': '1'}),
-    ('move', {'x_m': 3, 'y_m': .1}), ('move', {'angle_deg': 42, 'x_m': 1}),
+    ('move', {'x_m': 3, 'y_m': .1}), ('move', {'angle_deg': 42}), ('move', {'y_m': .2}),
+    ('move', {'x_m': .2, 'y_m': True}), ('move', {'x_m': .2, 'command': 1}),
     ('move', {'x_m': 1, 'speed': 'turbo'}), ('rotate', {'angle_deg': 45, 'speed': []}),
 ])
 def test_reject_invalid(rm, action, args):
@@ -51,7 +52,7 @@ def test_reject_invalid(rm, action, args):
 
 @pytest.mark.parametrize('action,args', [
     ('rotate', {'angle_deg': a}) for a in [5, 90, -90, 180, -270, 360, -360]
-] + [('move', {'x_m': x, 'y_m': y}) for x, y in [(1, 0), (-1, 0), (0, -.5), (.4, .6), (3, 0)]])
+] + [('move', {'x_m': x}) for x in [1, -1, -.1, .2, 3]])
 @pytest.mark.parametrize('speed', ['slow', 'normal', 'fast'])
 def test_closed_loop_nonzero_heading_and_angle_wrap(rm, action, args, speed):
     goal = rm.target(action, args)
@@ -66,8 +67,9 @@ def test_closed_loop_nonzero_heading_and_angle_wrap(rm, action, args, speed):
             break
         a, b, w = velocity
         assert math.hypot(a, b) <= max_v + 1e-8 and abs(w) <= max_w
+        assert b == 0.
         if action == 'rotate':
-            assert a == b == 0.
+            assert a == 0.
         x += .1 * (a*math.cos(yaw) - b*math.sin(yaw))
         y += .1 * (a*math.sin(yaw) + b*math.cos(yaw))
         yaw += .1 * w
@@ -111,21 +113,123 @@ def test_rotation_guard_reports_rejected_velocity_not_unverified_yaw(rm, velocit
     assert guard['max_speed_m_s'] == .10 and guard['max_abs_wz_rad_s'] == .7
 
 
+@pytest.mark.parametrize('direction', [-1, 1])
+@pytest.mark.parametrize('turning', [False, True])
+def test_zone_caps_apply_to_primary_axis_only(rm, direction, turning):
+    zone = math.radians(12) if turning else .2
+    limit = .18 if turning else .1
+    goal = (0., 0., direction*zone) if turning else (direction*zone, 0., 0.)
+    c = rm.RelativeController(goal, sample(rm, 0.), 0., speed='slow')
+    assert rm._zone_cap(zone*2, zone, limit) == limit
+    assert rm._zone_cap(zone*.1, zone, limit) == pytest.approx(.3*limit)
+    for i in range(1, 7):
+        position = zone*direction*(i-1)/10
+        obs = sample(rm, i/10, yaw=position) if turning else sample(rm, i/10, x=position)
+        cmd = c.step(obs, i/10)
+        assert cmd[1] == cmd[0 if turning else 2] == 0.
+    # A fast approach may lower the cap further. With no more closing speed,
+    # the zone alone still limits demand to half the tier at the midpoint.
+    assert 0 < direction*cmd[2 if turning else 0] < limit/2
+    for i in range(7, 12):
+        obs = sample(rm, i/10, yaw=position) if turning else sample(rm, i/10, x=position)
+        cmd = c.step(obs, i/10)
+    assert cmd[2 if turning else 0] == pytest.approx(direction*limit/2)
+    assert rm.POSITION_TOLERANCE == .05 and rm.ANGLE_TOLERANCE == math.radians(3)
+
+
 def test_ramp_braking_and_heading_hold(rm):
     c = rm.RelativeController((1., 0., 0.), sample(rm, 0), 0, speed='fast')
     speeds = []
     for i in range(1, 13):
         x = max(0., (i-2)*.08)
         vx, vy, wz = c.step(sample(rm, i/10, x=x, yaw=.03), i/10)
-        assert -.08 <= wz < 0 and vy < 0 < vx
+        assert -.08 <= wz < 0 and vy == 0 < vx
         speeds.append(math.hypot(vx, vy))
     assert speeds[:3] == pytest.approx([.02, .04, .06])
-    assert max(speeds) == pytest.approx(.20)
-    assert speeds[-1] == pytest.approx(math.sqrt(2 * rm.LINEAR_BRAKE * .2))
-    assert speeds[-1] < .9 * .2
+    assert .14 < max(speeds) < .18
+    # With rapid measured closing speed, reserve half the 20 cm remaining.
+    assert speeds[-1] == pytest.approx(rm.APPROACH_GAIN * .1)
+    for i, speed in enumerate(speeds, 1):
+        remaining = 1.-max(0., (i-2)*.08)
+        assert speed*rm.APPROACH_S + speed**2/(2*rm.LINEAR_BRAKE) <= remaining + 1e-9
     # Conflicting sensor signs must not generate a turn command.
     obs = replace(sample(rm, 1.3, x=.85, yaw=.03), yaw=-.03)
     assert c.step(obs, 1.3)[2] == 0.
+
+
+@pytest.mark.parametrize('direction', [1, -1])
+def test_lio_lag_and_residual_speed_trigger_early_zero_and_post_stop_measurement(rm, direction):
+    ctrl = rm.RelativeController((.2*direction, 0., 0.), sample(rm, 0.), 0.)
+    for i in range(1, 10):
+        t = i/10
+        velocity = (direction*.2, 0., 0.) if i > 2 else rm.ZERO
+        obs = sample(rm, t, x=direction*.02*(i-1), age=.1, velocity=velocity)
+        cmd = ctrl.step(obs, t)
+        if i == 8:
+            assert 0 < direction*cmd[0] <= .04 and cmd[1] == 0.
+    # 4 cm short, outside the ordinary 2 cm aim: the 0.2 m/s measured approach
+    # and 100 ms old pose warrant zero now, not another positive command.
+    assert cmd == rm.ZERO and ctrl.result()['stage'] == 'settling'
+    for i in range(10, 22):
+        cmd = ctrl.step(sample(rm, i/10, x=direction*.195, age=.1), i/10)
+        if cmd is None:
+            break
+        assert cmd == rm.ZERO
+    result = ctrl.result()
+    assert result['settled'] and result['stop_pose_age_ms'] == 100
+    assert result['stop_x_m'] == pytest.approx(direction*.16)
+    assert result['coast_x_m'] == pytest.approx(direction*.035)
+    assert result['error_m'] == pytest.approx(.005)
+
+
+@pytest.mark.parametrize('lag_ticks', [0, 1, 2])
+@pytest.mark.parametrize('inertia', [0., .55, .85, .9])
+def test_short_slow_approach_with_delayed_pose_and_coasting(rm, lag_ticks, inertia):
+    initial = sample(rm, 0)
+    c = rm.RelativeController((.2, 0., 0.), initial, 0., speed='slow')
+    queue = deque([initial]*lag_ticks)
+    x = vx = 0.
+    for i in range(1, 100):
+        t = i/10
+        queue.append(sample(rm, t, x=x, velocity=(vx, 0., 0.)))
+        cmd = c.step(queue.popleft(), t)
+        if cmd is None:
+            break
+        assert 0 <= cmd[0] <= .1 and cmd[1:] == (0., 0.)
+        vx = inertia*vx + (1-inertia)*cmd[0]
+        x += .1*vx
+    assert cmd is None and c.result()['settled']
+    assert abs(x-.2) <= .021 and abs(vx) < .03
+
+
+@pytest.mark.parametrize('angle', [5, -5, 15, -15, 90, -90])
+@pytest.mark.parametrize('lag', [0, 2])
+def test_turn_buffers_delayed_imu_and_checks_real_yaw_response(rm, angle, lag):
+    initial = sample(rm, 0)
+    c = rm.RelativeController((0., 0., math.radians(angle)), initial, 0.,
+                              trial_bias=(-.012, -.038), speed='slow')
+    queue = deque([initial]*lag)
+    yaw = rate = 0.
+    for i in range(1, 200):
+        t = i/10
+        obs = sample(rm, t, yaw=yaw, velocity=(-.012, -.038, rate))
+        queue.append(replace(obs, trial_stationary=abs(rate) < .02))
+        cmd = c.step(queue.popleft(), t)
+        if cmd is None:
+            break
+        assert cmd[:2] == (0., 0.) and cmd[2]*angle >= 0
+        rate = .85*rate + .15*cmd[2]
+        yaw += .1*rate
+    assert cmd is None and c.result()['settled'] and c.result()['motion_response']['observed']
+    assert abs(math.degrees(yaw)-angle) <= 3
+
+
+def test_stale_pose_never_expands_success_tolerance(rm):
+    ctrl = rm.RelativeController((.2, 0., 0.), sample(rm, 0.), 0.)
+    ctrl.step(sample(rm, .1), .1)
+    with pytest.raises(ValueError, match='STALE_FEEDBACK'):
+        ctrl.step(sample(rm, .3, x=.16, age=.26), .3)
+    assert not ctrl.result()['settled']
 
 
 @pytest.mark.parametrize('on_stop', [False, True])
@@ -142,12 +246,36 @@ def test_turn_stops_for_position_drift_even_below_speed_guard(rm, on_stop):
     assert not result['settled'] and not result['corrections']
 
 
+@pytest.mark.parametrize('direction', [1, -1])
+def test_x_only_never_steers_sideways_and_aborts_lateral_drift(rm, direction):
+    with pytest.raises(ValueError, match='UNSUPPORTED_MOTION_AXES'):
+        rm.RelativeController((.2, .1, 0.), sample(rm, 0), 0)
+    c = rm.RelativeController((.2*direction, 0., 0.), sample(rm, 0), 0, allow_trim=True)
+    vx, vy, wz = c.step(sample(rm, .1, y=.025, yaw=.05), .1)
+    assert direction*vx > 0 and vy == 0 and wz < 0
+    with pytest.raises(ValueError, match='LATERAL_DRIFT'):
+        c.step(sample(rm, .2, y=.051), .2)
+    assert c.result()['actual_y_m'] == .051 and 'y_m' not in c.result()
+
+
+def test_x_trim_never_chases_sideways_error(rm):
+    c = rm.RelativeController((.1, 0., 0.), sample(rm, 0), 0, allow_trim=True)
+    c.step(sample(rm, .1), .1)
+    for i in (2, 3):
+        c.step(sample(rm, i/10, x=.02*i, velocity=(.08, 0., 0.)), i/10)
+    with pytest.raises(ValueError, match='FINAL_POSITION_ERROR'):
+        for i in range(4, 13):
+            assert c.step(sample(rm, i/10, x=.081, y=.048), i/10) == rm.ZERO
+    assert c.corrections == 0
+
+
 def test_stop_reports_post_coast_pose_in_initial_frame(rm):
     start = math.pi/2
     c = rm.RelativeController((0., 0., .16), sample(rm, 0, yaw=start), 0)
     c.step(sample(rm, .1, yaw=start), .1)
-    assert c.step(sample(rm, .2, yaw=start+.14), .2) == rm.ZERO
-    for i in range(3, 12):
+    c.step(sample(rm, .2, yaw=start+.05, velocity=(0., 0., .2)), .2)
+    assert c.step(sample(rm, .3, yaw=start+.14, velocity=(0., 0., .2)), .3) == rm.ZERO
+    for i in range(4, 13):
         cmd = c.step(sample(rm, i/10, y=.012, yaw=start+.17), i/10)
         if cmd is None:
             break
@@ -173,17 +301,31 @@ def test_moving_pose_with_zero_speed_cannot_settle(rm):
     c = rm.RelativeController((.1, 0., 0.), sample(rm, 0), 0)
     with pytest.raises(ValueError, match='SETTLE_TIMEOUT'):
         for i in range(1, 25):
-            assert c.step(sample(rm, i/10, x=.07 if i%2 else .09), i/10) == rm.ZERO
+            assert c.step(sample(rm, i/10, x=.09 if i%2 else .07), i/10) == rm.ZERO
+    assert c.result()['settle_wait'] == 'pose_changed'
+
+
+def test_stop_timeout_reports_velocity_when_stationary_check_blocks(rm):
+    c = rm.RelativeController((.1, 0., 0.), sample(rm, 0), 0)
+    c.step(sample(rm, .1), .1)
+    with pytest.raises(ValueError, match='SETTLE_TIMEOUT'):
+        for i in range(2, 25):
+            assert c.step(sample(rm, i/10, x=.09, velocity=(.04, 0., 0.)), i/10) == rm.ZERO
+    assert c.result()['settle_wait'] == 'stationary_check'
+    assert c.result()['last_velocity'] == (.04, 0., 0.)
 
 
 @pytest.mark.parametrize('allow,limit', [(False, 0), (True, 2)])
 def test_only_opted_in_short_translation_can_restart_after_stopping(rm, allow, limit):
     c = rm.RelativeController((.1, 0., 0.), sample(rm, 0), 0, allow_trim=allow)
-    tick = 0
+    tick = 1
+    c.step(sample(rm, .1), .1)
     with pytest.raises(ValueError, match='FINAL_POSITION_ERROR'):
         for attempt in range(limit+1):
-            tick += 1
-            assert c.step(sample(rm, tick/10, x=.07), tick/10) == rm.ZERO
+            for x in (.045, .085):
+                tick += 1
+                cmd = c.step(sample(rm, tick/10, x=x, velocity=(.04, 0., 0.)), tick/10)
+            assert cmd == rm.ZERO
             for _ in range(9):
                 tick += 1
                 cmd = c.step(sample(rm, tick/10, x=.04), tick/10)
@@ -195,11 +337,75 @@ def test_only_opted_in_short_translation_can_restart_after_stopping(rm, allow, l
     assert c.result()['corrections'] == limit
 
 
+@pytest.mark.parametrize('direction', [-1, 1])
+@pytest.mark.parametrize('turning', [False, True])
+def test_reverse_guard_uses_two_distinct_primary_axis_reports(rm, direction, turning):
+    goal = (0., 0., direction*.5) if turning else (direction*.5, 0., 0.)
+    c = rm.RelativeController(goal, sample(rm, 0), 0)
+    c.step(sample(rm, .1), .1)
+    opposite = (0., 0., -direction*.15) if turning else (-direction*.08, 0., 0.)
+    first = sample(rm, .2, velocity=opposite)
+    c.step(first, .2)
+    c.step(first, .3)
+    assert c.result()['motion_response']['reverse_samples'] == 1
+    with pytest.raises(ValueError, match='MOTION_REVERSED'):
+        c.step(sample(rm, .4, velocity=opposite), .4)
+    response = c.result()['motion_response']
+    assert response['reverse_samples'] == 2 and response['command']*response['measured'] < 0
+
+
+@pytest.mark.parametrize('turning', [False, True])
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_matching_speed_cannot_hide_opposite_pose(rm, turning, direction):
+    goal = (0., 0., direction*.5) if turning else (direction*.5, 0., 0.)
+    c = rm.RelativeController(goal, sample(rm, 0), 0)
+    c.step(sample(rm, .1), .1)
+    with pytest.raises(ValueError, match='POSE_REVERSED'):
+        for i in (2, 3, 4):
+            position = -direction*.02*(i-1)
+            obs = (sample(rm, i/10, yaw=position, velocity=(0., 0., direction*.1)) if turning
+                   else sample(rm, i/10, x=position, velocity=(direction*.1, 0., 0.)))
+            c.step(obs, i/10)
+    assert c.result()['motion_response']['observed'] and not c.settled
+
+
+@pytest.mark.parametrize('turning', [False, True])
+@pytest.mark.parametrize('lost_after_start', [False, True])
+def test_response_watchdog_ignores_bias_and_other_axes(rm, turning, lost_after_start):
+    goal = (0., 0., .8) if turning else (.8, 0., 0.)
+    bias = (-.035, -.014)
+    initial = replace(sample(rm, 0, velocity=(*bias, 0.)), trial_stationary=True)
+    c = rm.RelativeController(goal, initial, 0, trial_bias=bias)
+    with pytest.raises(ValueError, match='NO_MOTION_RESPONSE'):
+        for i in range(1, 26):
+            active = lost_after_start and 2 <= i <= 4
+            if turning:
+                velocity = (.04, 0., .15 if active else 0.)
+            else:
+                velocity = (.05 if active else bias[0], .08, -.15)
+            obs = sample(rm, i/10, velocity=velocity, x=0. if turning else i*.003,
+                         yaw=i*.005 if turning else 0.)
+            c.step(replace(obs, trial_stationary=True) if i == 1 else obs, i/10)
+    assert c.result()['motion_response']['observed'] is lost_after_start
+    assert i/10 >= (1.9 if lost_after_start else 1.6)
+
+
+def test_pose_alone_cannot_confirm_success_or_trigger_a_trim(rm):
+    c = rm.RelativeController((.1, 0., 0.), sample(rm, 0), 0, allow_trim=True)
+    c.step(sample(rm, .1), .1)
+    c.step(sample(rm, .2, x=.02, velocity=(.05, 0., 0.)), .2)
+    with pytest.raises(ValueError, match='NO_MOTION_RESPONSE'):
+        for i in range(3, 13):
+            assert c.step(sample(rm, i/10, x=.09), i/10) == rm.ZERO
+    assert not c.result()['settled'] and not c.corrections
+
+
 def test_no_progress_and_timeout(rm):
     ctrl = rm.RelativeController((1., 0., 0.), sample(rm, 0), 0)
+    ctrl.step(sample(rm, .1), .1)
     with pytest.raises(ValueError, match='NO_PROGRESS'):
-        for i in range(1, 25):
-            ctrl.step(sample(rm, i/10), i/10)
+        for i in range(2, 25):
+            ctrl.step(sample(rm, i/10, velocity=(.08, 0., 0.)), i/10)
     with pytest.raises(ValueError, match='TIMEOUT'):
         ctrl.step(sample(rm, 51), 51)
     with pytest.raises(ValueError, match='NOT_STATIONARY'):
@@ -230,13 +436,13 @@ class FakeNative:
         return {'state': 'sent'}
 
 
-def refresh(nodes, yaw=0., x=0.):
+def refresh(nodes, yaw=0., x=0., velocity=(0., 0., 0.)):
     t = time.monotonic()
     with nodes._motion_lock:
         nodes.motion_received_at = t
         nodes.relative_imu = (int(t*1e9), t, {'orientation_w': math.cos(yaw/2), 'orientation_z': math.sin(yaw/2),
                                                'orientation_x': 0., 'orientation_y': 0.})
-        nodes.relative_speed = (int(t*1000), t, (0., 0., 0.))
+        nodes.relative_speed = (int(t*1000), t, velocity)
     pose = SimpleNamespace(xyz=(x, 0., 0.), rpy=(0., 0., yaw), frame='map', child='',
                            stamp_ns=int(t*1e9), arrival=t)
     nodes._display_pose.control_sample = lambda: ('/LIO_ODOM', pose, SimpleNamespace(stamp_ns=1))
@@ -274,6 +480,8 @@ def test_registration_and_default_locked(device, rm):
     desc = next(d for d in bundle.get_all_tools() if d['name'] == rm.NAME)
     assert desc['inputSchema']['x-resource'] == 'base'
     assert 'prepare' in desc['inputSchema']['x-completion']['actions']
+    assert 'y_m' not in desc['inputSchema']['properties']
+    assert desc['inputSchema']['x-action-params']['move']['params'] == ['x_m', 'speed', 'confirm']
     assert bundle.dispatch(rm.NAME, {'action': 'prepare', 'confirm': True})['code'] == 'LIVE_DISABLED'
     assert desc['inputSchema']['x-hooks']['on_interrupt_motion']['action'] == 'stop_move'
     assert bundle.dispatch(rm.NAME, {'action': 'rotate', 'angle_deg': 90, 'confirm': True})['code'] == 'LIVE_DISABLED'
@@ -392,10 +600,16 @@ def test_prepare_single_action_in_order_then_no_velocity(prep):
     args = {'confirm': True}
     accepted = prep.card.dispatch('prepare', args)
     assert accepted['state'] == 'accepted'
-    assert prep.card.dispatch('prepare', args)['code'] == 'BASE_BUSY'
+    repeat = prep.card.dispatch('prepare', args)
+    assert repeat['state'] == 'running' and repeat['duplicate']
+    assert repeat['current_action_id'] == accepted['action_id'] and 'action_id' not in repeat
     assert prep.card.dispatch('rotate', dict(args, angle_deg=10))['code'] == 'BASE_BUSY'
     advance_preparation(prep, 1)
     assert prep.card.dispatch('status', {})['stage'] == 'stand_up'
+    for _ in range(4):
+        repeat = prep.card.dispatch('prepare', dict(args, speed='slow', x_m=.2, angle_deg=10))
+        assert repeat['stage'] == 'stand_up' and repeat['sent'] == ['stand_up']
+        assert repeat['current_action_id'] == accepted['action_id']
     prep.nodes.motion_state, prep.nodes.gait_state = 17, 4097
     advance_preparation(prep, 2)
     prep.native.basic['ControlUsageMode'] = 1
@@ -411,6 +625,9 @@ def test_prepare_single_action_in_order_then_no_velocity(prep):
     aid, state, result, name = prep.events[0]
     assert (aid, state, name) == (accepted['action_id'], 'completed', 'loco_relative_move')
     assert result['stage'] == 'ready' and result['sent'] == ['stand_up', 'mode', 'gait']
+    duplicate = prep.card.dispatch('prepare', args)
+    assert duplicate['state'] == 'debounced' and duplicate['last_state'] == 'completed'
+    assert 'action_id' not in duplicate and len(prep.events) == 1 and not prep.motion.is_moving()
 
 
 @pytest.mark.parametrize('speed', ['slow', 'normal', 'fast'])
@@ -418,7 +635,8 @@ def test_canvas_hidden_speed_does_not_block_prepare(prep, speed):
     bundle = DriverBundle([prep.card])
     # The Canvas select has a value even when hidden by x-action-params.
     assert 'speed' not in prep.card.get_tool()['inputSchema']['x-action-params']['prepare']['params']
-    result = bundle.dispatch('loco_relative_move', {'action': 'prepare', 'confirm': True, 'speed': speed})
+    result = bundle.dispatch('loco_relative_move', {'action': 'prepare', 'confirm': True, 'speed': speed,
+                                                   'x_m': .2, 'y_m': .2, 'angle_deg': 15})
     assert result['state'] == 'accepted'
     prep.card.dispatch('stop_move', {})
     assert not prep.native.writes
@@ -427,12 +645,45 @@ def test_canvas_hidden_speed_does_not_block_prepare(prep, speed):
 @pytest.mark.parametrize('action', ['prepare', 'enable_lio'])
 def test_canvas_hidden_speed_never_substitutes_for_consent_or_permits_other_fields(prep, action):
     bundle = DriverBundle([prep.card])
-    for extras in ({'confirm': False}, {'confirm': 'true'}, {'speed': 'turbo'}, {'speed': []},
-                   {'command': 0}, {'x_m': .2}, {'y_m': 0}, {'angle_deg': 10}, {'unknown': True}):
+    for extras in ({'confirm': False}, {'confirm': 'true'}, {'command': 0}, {'unknown': True}):
         args = {'action': action, 'confirm': True, 'speed': 'slow', **extras}
         result = bundle.dispatch('loco_relative_move', args)
         assert result['code'] == 'INVALID_ARGUMENT'
     assert not prep.native.writes and not prep.motion.is_moving()
+
+
+def test_canvas_motion_switch_ignores_only_inactive_targets(rig):
+    bundle = DriverBundle([rig.card])
+    args = dict(confirm=True, x_m=.2, angle_deg=-10, speed='slow')
+    for action in ('rotate', 'move'):
+        refresh(rig.nodes)
+        with rig.motion._condition:
+            result = bundle.dispatch('loco_relative_move', dict(args, action=action, y_m=.2 if action=='rotate' else 0))
+            assert result['state'] == 'accepted'
+            controller = rig.motion._active['relative']
+            assert controller.x == (0. if action=='rotate' else .2)
+            assert controller.angle == (math.radians(-10) if action=='rotate' else 0.)
+            assert rig.card.dispatch('prepare', args)['code'] == 'BASE_BUSY'
+            rig.card.dispatch('stop_move', {})
+    assert bundle.dispatch('loco_relative_move', dict(args, action='move', y_m=.2))['code'] == 'INVALID_ARGUMENT'
+    assert all(not any(command.values()) for command in rig.native.writes)
+
+
+def test_prepare_concurrent_clicks_create_one_worker_and_cancel_once(prep):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        replies = list(pool.map(lambda _: prep.card.dispatch('prepare', {'confirm': True}), range(12)))
+    ids = [r['action_id'] for r in replies if r['state'] == 'accepted']
+    assert len(ids) == 1 and sum(r.get('current_action_id') == ids[0] for r in replies) == 11
+    assert prep.card.dispatch('prepare', {})['code'] == 'INVALID_ARGUMENT'
+    prep.card.dispatch('stop_move', {})
+    assert len(prep.events) == 1 and prep.events[0][1] == 'cancelled'
+    assert prep.card.dispatch('prepare', {'confirm': True})['state'] == 'debounced'
+    assert not prep.native.writes
+    prep.motion.prepare_retry_at = 0.
+    refresh(prep.nodes)
+    assert prep.card.dispatch('prepare', {'confirm': True})['state'] == 'accepted'
+    prep.card.dispatch('stop_move', {})
 
 
 def test_prepare_already_ready_skips_all_writes(prep):
@@ -474,10 +725,25 @@ def test_prepare_cancel_stops_further_steps(prep):
     prep.card.dispatch('stop_move', {})
     assert prep.done.wait(1) and prep.events[0][1] == 'cancelled'
     assert len(prep.native.writes) == 1 and not prep.motion.is_moving()
+    duplicate = prep.card.dispatch('prepare', {'confirm': True})
+    assert 2000 < duplicate['retry_after_ms'] <= 4000 and duplicate['last_state'] == 'cancelled'
+
+
+def test_ambiguous_stand_up_write_keeps_full_wait_window(prep, monkeypatch):
+    def ambiguous(*args, **kwargs):
+        prep.native.writes.append(args)
+        raise OSError('write unconfirmed')
+    monkeypatch.setattr(prep.native, 'send', ambiguous)
+    assert prep.card.dispatch('prepare', {'confirm': True})['state'] == 'accepted'
+    advance_preparation(prep, 1)
+    assert prep.done.wait(1) and prep.events[0][2]['sent'] == []
+    duplicate = prep.card.dispatch('prepare', {'confirm': True})
+    assert 6500 < duplicate['retry_after_ms'] <= 8000
+    assert duplicate['last_reason'] == 'write unconfirmed' and len(prep.native.writes) == 1
 
 
 def test_prepare_rejects_unconfirmed_and_unsafe_states(prep):
-    for args in ({}, {'confirm': 1}, {'confirm': True, 'angle_deg': 10}):
+    for args in ({}, {'confirm': 1}, {'confirm': True, 'command': 1}):
         assert prep.card.dispatch('prepare', args)['code'] == 'INVALID_ARGUMENT'
     action = lambda: prep.card.dispatch('prepare', {'confirm': True})
     for key in ('Charge', 'HES'):
@@ -491,6 +757,13 @@ def test_prepare_rejects_unconfirmed_and_unsafe_states(prep):
     prep.nodes.relative_battery = None
     assert action()['error'] == 'NO_FRESH_BATTERY'
     assert not prep.native.writes
+
+
+def test_prepare_repeated_tick_does_not_advance_or_send(prep, rm):
+    controller = rm.Preparation(prep.motion, None)
+    assert not controller.step(prep.motion)
+    assert not controller.fresh and not prep.native.writes and controller.stable is None
+    assert not controller.step(prep.motion) and not prep.native.writes
 
 
 def test_prepare_lost_feedback_aborts_before_write(prep):
@@ -568,11 +841,29 @@ def test_turn_worker_stops_on_lio_loss_or_drift(rig, device, loss):
     assert not any(rig.native.writes[-1].values())
 
 
+@pytest.mark.parametrize('reverse', [True, False])
+def test_response_guard_stops_worker_and_reports_once(rig, reverse):
+    assert rig.card.dispatch('move', {'x_m': -.3, 'confirm': True})['state'] == 'accepted'
+    deadline = time.monotonic() + 3
+    while not rig.done.wait(.025) and time.monotonic() < deadline:
+        vx = .07 if reverse and rig.native.written.is_set() else 0.
+        refresh(rig.nodes, velocity=(vx, 0., 0.))
+    assert len(rig.events) == 1 and rig.events[0][1] == 'error'
+    result = rig.events[0][2]
+    assert result['reason'] == ('MOTION_REVERSED' if reverse else 'NO_MOTION_RESPONSE')
+    assert not result['motion_response']['observed']
+    assert rig.native.writes[0]['X'] < 0 and not any(rig.native.writes[-1].values())
+    assert all(not item['Y'] for item in rig.native.writes)
+
+
 def test_closed_loop_worker_reports_once_after_settling(rig):
     receipt = rig.card.dispatch('move', {'x_m': .1, 'confirm': True})
     deadline = time.monotonic() + 2
     while not rig.done.wait(.025) and time.monotonic() < deadline:
-        refresh(rig.nodes, x=.07 if rig.native.written.is_set() else 0.)
+        count = len(rig.native.writes)
+        moving = 1 <= count <= 3
+        refresh(rig.nodes, x=.012*count if count <= 3 else .07,
+                velocity=(.06 if moving else 0., 0., 0.))
     assert len(rig.events) == 1
     aid, status, result, name = rig.events[0]
     assert name == 'loco_relative_move' and aid == receipt['action_id']
@@ -754,7 +1045,7 @@ def test_lio_rechecks_graph_and_non_polled_velocity_samples(commissioning, rig, 
 def test_canvas_hidden_speed_keeps_lio_guards(commissioning):
     c = commissioning
     result = DriverBundle([c.card]).dispatch('loco_relative_move',
-        {'action': 'enable_lio', 'confirm': True, 'speed': 'slow'})
+        {'action': 'enable_lio', 'confirm': True, 'speed': 'slow', 'angle_deg': 10, 'x_m': .2, 'y_m': .2})
     assert result['state'] == 'waiting' and not c.requests
     c.card.dispatch('stop_move', {})
     c.tick(20)

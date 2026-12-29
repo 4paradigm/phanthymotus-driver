@@ -209,13 +209,23 @@ velocity worker, not a second TCP connection. No canvas input wires are needed.
 | Action | Contract |
 | --- | --- |
 | `prepare` | With `confirm=true`, stand if necessary, select navigation mode and navigation-flat gait, then verify stationary feedback and stable LIO. Optional shared LIO start requires deployment permission. No translation or rotation. |
-| `move` | `x_m` forward, `y_m` left, missing component zero. Initial body frame, Euclidean distance 0.1–3 m. S10 translates laterally rather than turning to face the target. |
+| `move` | `x_m` only, positive forward / negative backward, magnitude 0.1–3 m along the initial body X axis. Lateral motion is unsupported. A nonzero legacy `y_m` is rejected, never silently converted into an X move. |
 | `rotate` | `angle_deg` positive left, negative right, magnitude 5–360°. Unwrapped body IMU yaw controls the turn. Continuous LIO is mandatory to monitor drift, including in restricted trials. No translation commands. |
 | `status` | Current or last action, ID, `speed`, `stage`, `corrections`, `settled`, `pose_source`, measured displacement and IMU angle, `error_m`, `error_deg`, `lio_yaw_deg` and `peak_turn_drift_m`. `stop_pending` means the final zero could not be sent. |
 | `check_rotation` | Read-only snapshot of permissions, base ownership, worker and first feedback blocker. `ready` is not an authorization or a substitute for field safety checks. The actual request rechecks all gates. |
 | `check_lio` | Read-only, including with live motion disabled. Reports `/LIO_ENABLE` discovery (not activation), selected publisher and last raw receipt age for each LIO topic. `no_frames` means no callback since discovery. `lio_ready` requires a continuous, fresh control pose, not just DDS discovery. It does not indicate chassis readiness. |
 | `enable_lio` | Explicit `confirm=true` schedules a bounded readiness check. Requires a verified `lio_enable_command` in deployment configuration (default `null`, independent of `allow_live`). Never accepts a command from the caller. |
 | `stop_move` | Cancel only this card, or retry its failed zero. Both interrupt hooks call it. `loco.stop_move` also interrupts this worker. |
+
+**Canvas actions.** Hidden fields may still be posted. `prepare` and `enable_lio`
+ignore old targets and speed; `move` ignores a hidden angle, `rotate` ignores
+old distances. Only the selected action can run; explicit boolean `confirm=true`
+is still required. Remove and re-add an old card if the Y input remains visible.
+Repeated `prepare` while running reports the current stage and `current_action_id`
+without a second action or callback. A click within 2 s after termination returns
+`debounced` with the last outcome and `retry_after_ms`; an unacknowledged posture
+or mode/gait command retains its original wait window. Later requests recheck
+live feedback, skipping already satisfied steps.
 
 **Shared LIO commissioning.** This driver does not change the AOS boot sequence.
 For S10 Pro LIO 1.0.19, a single `/LIO_ENABLE` (`drdds/srv/StdSrvInt32`) request
@@ -273,17 +283,41 @@ not cumulative mileage, commanded velocity or double-integrated acceleration.
 Both accept an optional `speed` tier. Linear/angular caps are `slow` 0.10 m/s
 and 0.18 rad/s, `normal` (default) 0.15 and 0.30, `fast` 0.20 and 0.40.
 The trial cap applies even to `fast`. The worker ramps up command magnitudes,
-then reduces speed with proportional and braking-distance limits. These are
-command bounds, not calibrated stopping distances. Translation includes a
+then reduces speed with proportional and braking-distance limits. Within the
+last **20 cm or 12°**, a second cap scales the tier by remaining distance or
+angle divided by the zone size (clamped to 30–100%). This is not a minimum
+speed: braking, ramp and stop checks can demand less, including zero. These
+are command bounds, not calibrated stopping distances. Translation includes a
 small heading correction (≤0.08 rad/s) only when IMU and LIO agree on drift
-direction. Rotation always commands X=Y=0. Measured radial displacement over
+direction. Y is always zero, including during heading correction and trims.
+`actual_y_m` is a drift measurement only: more than 5 cm of cross-track error
+aborts a move (`LATERAL_DRIFT`). Rotation always commands X=Y=0. Measured radial displacement over
 5 cm aborts a turn (`ROTATION_DRIFT`), even during settling. This guard is
 not a physical travel limit; it cannot eliminate sensor delay or coasting.
 
+`motion_response` compares the preceding primary command with fresh
+`/MOTION_INFO` X or yaw rate. It requires two consecutive same-direction
+reports outside the standing deadband (0.03 m/s or 0.05 rad/s; with verified
+standing calibration, 0.015 m/s X residual or 0.02 rad/s). Two opposite
+reports abort (`MOTION_REVERSED`). Actual travel behind the starting pose by
+more than 5 cm or 3° aborts even with matching velocity (`POSE_REVERSED`).
+A missing or lost response for 1.5 s aborts (`NO_MOTION_RESPONSE`); after a
+confirmed response, deliberately sub-deadband approach commands still require
+pose progress but do not time out for low speed alone. A short move without
+confirmed response cannot pass or start a trim, even if the pose looks correct.
+
 Acceptance returns an `action_id`. Wait for the ACP terminal `completed`,
-`cancelled` or `error`. The worker aims for 3.5 cm or 2°, then holds zero
-and requires at least 0.4 s of new, stationary feedback with stable poses
-(within 1 cm and 0.5° of the window start), within a 2 s settling deadline.
+`cancelled` or `error`. The controller estimates closing speed from LIO X or
+unwrapped IMU yaw over ≥0.18 s. It reserves travel for feedback age plus a
+provisional 0.45 s response allowance and limits speed against the remaining
+braking space. Zero is requested at 2–5 cm or 2–3° remaining depending on
+closing speed and delay. `stop_x_m` and
+`stop_pose_age_ms` describe the observation at that request; `coast_x_m` is
+the signed change since then, not a physical brake-distance measurement.
+The worker holds zero and requires at least 0.4 s of new, stationary feedback
+with stable poses (within 1 cm and 0.5° of the window start), within a 2 s
+settling deadline. On `SETTLE_TIMEOUT`, check `settle_wait` and `last_velocity`
+(raw X, Y in m/s and yaw rate in rad/s) before considering another attempt.
 Success requires both position error ≤5 cm and IMU and LIO heading errors
 ≤3°. Error/cancel results may contain only the last validated pre-stop pose;
 check `settled` before interpreting them. These are feedback estimates, not

@@ -114,8 +114,9 @@ def _notify_acp_async(action_id, status, result, tool_name):
     """Deliver completion without blocking the motion/navigation worker."""
     def worker():
         if tool_name == relative_move.NAME and isinstance(result, dict):
-            fields = ('action', 'reason', 'stage', 'speed', 'angle_deg', 'actual_angle_deg', 'error_deg',
-                      'actual_x_m', 'actual_y_m', 'error_m', 'peak_turn_drift_m', 'motion_guard')
+            fields = ('action', 'reason', 'stage', 'speed', 'x_m', 'angle_deg', 'actual_angle_deg', 'error_deg',
+                      'actual_x_m', 'actual_y_m', 'error_m', 'stop_x_m', 'stop_pose_age_ms', 'coast_x_m',
+                      'peak_turn_drift_m', 'motion_guard', 'motion_response', 'settle_wait', 'last_velocity')
             summary = {key: result[key] for key in fields if key in result}
             print(f'[relative] {action_id} {status} {json.dumps(summary, default=str)}', flush=True)
         try:
@@ -1315,6 +1316,8 @@ class S10MotionPlugin:
         self._condition = threading.Condition()
         self._active = None
         self.relative_result = None
+        self.prepare_retry_at = 0.
+        self.prepare_outcome = None
         self.relative_stop_pending = False
         self._transition_lock = threading.Lock()
         self._active_transition = None
@@ -1497,7 +1500,13 @@ class S10MotionPlugin:
         active = self._active
         self._active = None
         if isinstance(active['relative'], relative_move.Preparation):
-            active['relative'].finish()
+            prep = active['relative']
+            prep.finish()
+            self.prepare_outcome = (status, reason)
+            # Coalesce clicks crossing completion. Cancellation cannot recall an in-flight write.
+            self.prepare_retry_at = time.monotonic() + 2.
+            if prep.waiting:
+                self.prepare_retry_at = max(self.prepare_retry_at, prep.since + (8 if prep.waiting == 'stand_up' else 4))
         else:
             try:
                 self._relative_zero()
@@ -1521,7 +1530,9 @@ class S10MotionPlugin:
             velocity = controller.step(sample, now)
             if velocity is not None:
                 vx, vy, wz = velocity
-                items = {'X': vx, 'Y': vy, 'Z': 0., 'Roll': 0., 'Pitch': 0., 'Yaw': wz}
+                if vy != 0. or (controller.angle and vx != 0.):
+                    raise ValueError('UNSUPPORTED_MOTION_AXES')
+                items = {'X': vx, 'Y': 0., 'Z': 0., 'Roll': 0., 'Pitch': 0., 'Yaw': wz}
                 expiry = min(controller.deadline, now + .1, *(at + relative_move.MAX_AGE for _, at in sample.clocks))
                 sent = self.native.send(0x00100001, 0x00110002, items, valid_until=expiry)
                 if sent.get('state') != 'sent':
@@ -1760,18 +1771,13 @@ class S10RelativeMovePlugin:
             return {**result, 'enable_service_visible': visible, 'request': request,
                     'enable_on_prepare': self.lio_on_prepare, 'enable_on_start': self.lio_on_start}
         if action in {'prepare', 'enable_lio'}:
+            try:
+                args = relative_move.action_args(action, args)
+            except ValueError as exc:
+                return {'ok': False, 'code': 'INVALID_ARGUMENT', 'error': str(exc)}
             error = _confirmation_error(action, args)
             if error:
                 return error
-            # Canvas hides unused fields but serializes the speed select anyway.
-            # Only tolerate a known tier; never consume it or accept motion targets.
-            speed = args.get('speed', 'normal')
-            if not isinstance(speed, str) or speed not in relative_move.SPEEDS:
-                return {'ok': False, 'code': 'INVALID_ARGUMENT', 'error': 'invalid speed tier'}
-            extra = set(args) - {'action', 'confirm', '_tool_name', 'speed'}
-            if extra:
-                return {'ok': False, 'code': 'INVALID_ARGUMENT',
-                        'error': f'{action}: clear unrelated fields: {", ".join(sorted(extra))}'}
         if action == 'enable_lio':
             with self.servo.chassis_lifecycle:
                 if self.servo.base_in_use():
@@ -1815,6 +1821,14 @@ class S10RelativeMovePlugin:
             if error:
                 return error
         with self.servo.chassis_lifecycle:
+            if preparing:
+                with motion._condition:
+                    active = motion._active or {}
+                    prep = active.get('relative')
+                    if isinstance(prep, relative_move.Preparation):
+                        # A second action_id would register another pending ACP completion.
+                        return {**prep.result(), 'state': 'running', 'duplicate': True,
+                                'current_action_id': active['action_id']}
             if self.servo.base_in_use():
                 return {'ok': False, 'code': 'BASE_BUSY', 'error': 'stop other base tasks first'}
             with motion._condition:
@@ -1824,6 +1838,11 @@ class S10RelativeMovePlugin:
                     if self.lio_enable.timer is not None:
                         return {'ok': False, 'code': 'LIO_REQUEST_PENDING'}
                     if preparing:
+                        remaining = motion.prepare_retry_at - time.monotonic()
+                        if remaining > 0:
+                            last_state, last_reason = motion.prepare_outcome
+                            return {'state': 'debounced', 'duplicate': True, 'retry_after_ms': math.ceil(remaining*1000),
+                                    'last_state': last_state, 'last_reason': last_reason}
                         if self.lio_on_prepare and self.lio_enable.command is None:
                             return {'ok': False, 'code': 'LIO_ENABLE_NOT_CONFIGURED'}
                         controller = relative_move.Preparation(
@@ -2215,8 +2234,8 @@ def build_plugins(config, namespace=None, ros2=None):
                S10ChargePlugin(native, servo)]
     if str(config.get("model_variant", "standard")).lower() == "pro":
         from audio import S10MicPlugin, S10SpeakerPlugin
-        plugins.extend([S10RelativeMovePlugin(motion, servo, config.get('loco_relative_move', {})),
-                        S10ControlledSpatialPlugin(config, navigation),
+        plugins.extend([S10ControlledSpatialPlugin(config, navigation),
                         S10MicPlugin(config, namespace or "", nodes), S10SpeakerPlugin(config),
                         FrontDepthPlugin(config, namespace or "", nodes)])
+        plugins.append(S10RelativeMovePlugin(motion, servo, config.get('loco_relative_move', {})))
     return plugins
