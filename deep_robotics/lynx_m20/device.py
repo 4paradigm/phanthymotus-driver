@@ -935,7 +935,7 @@ class M20LightsPlugin:
 STATIONARY_SPEED_LIMIT = 0.05  # Conservative engineering threshold in m/s, not a hardware measurement.
 STATIONARY_YAW_LIMIT = 0.05  # Conservative engineering threshold in rad/s, not a hardware measurement.
 MODE_NAMES = {0: "normal", 1: "navigation", 2: "assist"}
-TASK_MODES = {"goal": 1, "velocity": 1, "axis": 2}
+TASK_MODES = {"goal": 1, "velocity": 1, "start_charging": 1, "axis": 2}
 STAND_STATES = (MOTION_STATES["idle"], MOTION_STATES["damping"], MOTION_STATES["lie"])
 RL_ACTIONS = ("lie", "gait", "axis", "velocity")
 MODE_SWITCH_TIMEOUT_S = 3.0
@@ -1039,7 +1039,7 @@ def _prepare_task(nodes: M20Nodes, task: str, generation: int) -> dict | None:
         return _task_failure("chassis_motion_active", "Stop the current movement first.")
     if failure := _task_blocker(task, status):
         return failure
-    needs_nav_check = current == 1 or target == 1 or task == "start_charging"
+    needs_nav_check = current == 1 or target == 1
     if needs_nav_check and not _navigation_idle(native):
         return _task_failure("navigation_not_idle", "Wait for navigation to finish or cancel it.")
     if not switching and task not in ("stand", "lie", "gait", "start_charging"):

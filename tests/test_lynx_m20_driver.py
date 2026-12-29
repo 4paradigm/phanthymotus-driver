@@ -129,6 +129,30 @@ class TaskModeTests(unittest.TestCase):
                     self.assertEqual(command, self.request.call_args.args[:2])
                     self.assertEqual(self.accepted, result)
 
+    def test_docking_requires_confirmed_navigation_mode(self):
+        for mode in (0, 1, 2):
+            with self.subTest(mode=mode):
+                self.request.reset_mock()
+                replies = [self.status(mode), self.idle]
+                expected = [call(1002, 6, None), call(1007, 1, None)]
+                if mode != 1:
+                    replies.extend([self.accepted, self.status(1)])
+                    expected.extend([call(1101, 5, {"Mode": 1}), call(1002, 6, None)])
+                self.request.side_effect = [*replies, self.accepted]
+                result = self.bundle.dispatch("charging", {"action": "start_charging"})
+                self.assertEqual(self.accepted, result)
+                self.assertEqual(
+                    [*expected, call(2, 24, {"Charge": 1})], self.request.call_args_list,
+                )
+
+    def test_docking_stops_when_navigation_switch_fails(self):
+        self.request.side_effect = [self.status(0), self.idle, TimeoutError()]
+        result = self.bundle.dispatch("charging", {"action": "start_charging"})
+        self.assertEqual("mode_switch_failed", result["reason"])
+        self.assertEqual([
+            call(1002, 6, None), call(1007, 1, None), call(1101, 5, {"Mode": 1}),
+        ], self.request.call_args_list)
+
     def test_mode_independent_tasks_preserve_all_three_modes(self):
         for mode in range(3):
             for card, args, command in (
@@ -136,7 +160,6 @@ class TaskModeTests(unittest.TestCase):
                 ("motion", {"action": "gait", "gait": "agile_flat"}, (2, 23)),
                 ("motion", {"action": "stand"}, (2, 22)),
                 ("motion", {"action": "lie"}, (2, 22)),
-                ("charging", {"action": "start_charging"}, (2, 24)),
             ):
                 with self.subTest(mode=mode, action=args["action"]):
                     self.request.reset_mock()
