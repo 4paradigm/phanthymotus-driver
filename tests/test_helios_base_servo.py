@@ -820,11 +820,12 @@ def close_third_speed_ctrl():
                 assert card.dispatch("recover", {})["state"] == "error"
                 result = card.dispatch("recover", {"confirm_control_free": True})
                 assert result["released"] is result["zero_accepted"] is None
-                assert result["stop_basis"] == "verified_free"
+                assert result["stop_basis"] == "verified_free" and result["stop_confirmed"] is None
+                assert card.dispatch("info", {})["stop_confirmed"] is None
             else:
                 assert result["released"] and result["zero_accepted"]
-                assert result["stop_basis"] == "released"
-            assert result["state"] == "idle" and result["stop_confirmed"] and not card.relative.busy()
+                assert result["stop_basis"] == "released" and result["stop_confirmed"] is True
+            assert result["state"] == "idle" and not card.relative.busy()
             assert token is not card.cancel and not card.cancel.is_set()
             assert card.dispatch("resume", {"confirm_motion": True})["state"] == "error"
             assert log.read_text() == before + "".join(e + "\n" for e in events)
@@ -1160,7 +1161,8 @@ def test_restart_blocks_all_moves_until_independent_verification(tmp_path, monke
     monkeypatch.setattr(servo, "stationary", lambda *_: True)
     info = restored.dispatch("recover", args)
     assert info["state"] == "idle" and info["stop_basis"] == "verified_free"
-    assert info["released"] is info["zero_accepted"] is None
+    assert info["released"] is info["zero_accepted"] is info["stop_confirmed"] is None
+    assert restored.dispatch("info", {})["stop_confirmed"] is None
     assert not drive.busy()
     restored.stop()
     clean = make(LIVE, state_dir=tmp_path)
@@ -1216,6 +1218,16 @@ def test_interlock_io_error_keeps_base_reserved(tmp_path, monkeypatch, failure):
     assert card.dispatch("recover", {"confirm_control_free": True})["state"] == "error"
     with pytest.raises(RuntimeError, match="unconfirmed"):
         card.stop()
+
+
+def test_closed_interlock_during_recovery_keeps_base_reserved(monkeypatch):
+    card = locked_servo()
+    card.stop_basis = "at_rest"
+    monkeypatch.setattr(servo, "stationary", lambda *_: True)
+    card.marker.close()
+    result = card.dispatch("recover", {"confirm_control_free": True})
+    assert result["state"] == "error" and result["stop_basis"] == "storage_error"
+    assert result["stop_confirmed"] is False and card.relative.busy() and not card.enabled
 
 
 def test_race_only_one_of_three_cards_can_acquire():
@@ -1326,6 +1338,18 @@ def test_deployment_and_per_session_limits_only_tighten():
     card = make(dict(LIVE, chassis_max_linear_m_s=.05, chassis_max_angular_deg_s=4))
     caps = card.raw["limits"]["upper"]
     assert caps[0] == .05 and caps[-1] == pytest.approx(math.radians(4))
+    assert card.dispatch("info", {})["limits_clamped"] is True
+
+
+def test_report_effective_speed_caps_after_environment_override(monkeypatch):
+    monkeypatch.setenv("HELIOS_SERVO_MAX_LINEAR_M_S", ".5")
+    info = make(LIVE).dispatch("info", {})
+    assert info["limits_clamped"] is True
+    assert info["control_interface"]["limits"]["upper"][0] == .3
+    assert "limits_clamped" not in info["control_interface"]
+    monkeypatch.setenv("HELIOS_SERVO_MAX_LINEAR_M_S", ".3")
+    assert make(LIVE).dispatch("info", {})["limits_clamped"] is False
+    assert make(dict(LIVE, relative_max_angular_deg_s=5)).dispatch("info", {})["limits_clamped"] is True
 
 
 def test_canvas_topic_is_only_changed_after_admission():

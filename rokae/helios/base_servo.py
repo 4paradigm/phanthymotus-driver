@@ -76,7 +76,11 @@ def deployment(config):
         grace = int(grace) if grace else profile.get("servo_stop_grace_s")
         if type(grace) is not int or grace < MIN_STOP_GRACE_S:
             raise ValueError("insufficient service shutdown budget")
-    return descriptor(profile), enabled, timeout_ms
+    raw = descriptor(profile)
+    upper = raw["limits"]["upper"]
+    clamped = (profile.get("servo_max_linear_m_s", upper[0]) > upper[0]
+               or profile.get("servo_max_angular_rad_s", upper[5]) > upper[5])
+    return raw, enabled, timeout_ms, clamped
 
 
 def descriptor(config):
@@ -174,9 +178,10 @@ class HeliosBaseServo:
     def __init__(self, config, namespace, ros2, relative, odometry, *, state_dir=Path("/var/lib/helios-teach")):
         self.config_error = None
         try:
-            self.raw, self.enabled, self.call_timeout_ms = deployment(config)
+            self.raw, self.enabled, self.call_timeout_ms, self.limits_clamped = deployment(config)
         except (ValueError, OverflowError):
             self.call_timeout_ms = None
+            self.limits_clamped = False
             self.config_error = (f"check servo speed limits, servo_call_timeout_ms (1..{PERIOD_MS}) "
                                  f"and servo_max_obs_age_ms "
                                  f"({PERIOD_MS} < integer <= {OBS_CAP_MS}), "
@@ -233,7 +238,7 @@ class HeliosBaseServo:
                 raise OSError("interlock file removed or linked")
             self.marker.truncate(1 if pending else 0)
             os.fsync(self.marker.fileno())
-        except OSError:
+        except (OSError, ValueError):  # A closed file also invalidates the interlock.
             self.enabled = False
             self.config_error = "cannot persist Navi interlock"
             self.state, self.fault = "error", "stop_unconfirmed"
@@ -314,6 +319,7 @@ class HeliosBaseServo:
                 "config_error": self.config_error,
                 "motion_enabled": self.enabled, "control_interface": copy.deepcopy(self.raw),
                 "limits_profile": "configured" if self.enabled else "dry_run",
+                "limits_clamped": self.limits_clamped,
                 "last_seq": self.last_seq,
                 "received": self.received, "accepted": self.accepted,
                 "dropped": self.dropped, "rejected": self.rejected,
@@ -534,7 +540,8 @@ class HeliosBaseServo:
             elif self._set_pending(False):
                 self.relative.release_servo(self.cancel)
                 self.cancel = threading.Event()
-                self.confirmed = None if basis == "refused" else True
+                # Read-only recovery verifies free ownership without SDK stop receipts.
+                self.confirmed = True if basis == "released" else None
                 self.stop_basis = basis
                 self.state = "idle"
                 self.fault = self.recovery_error = None

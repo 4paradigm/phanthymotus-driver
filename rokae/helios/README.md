@@ -183,7 +183,7 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 - `start(input_topic, dry_run, confirm_motion)` 仅允许部署指定的话题，也接受单元素 `input_topics`。多话题、话题不符或两种写法冲突时在订阅与申请控制权前拒绝。每次 start 默认 `dry_run=true`，不占底盘、不启动 SDK 工作者。项目启动后先核对 `info`，再由 Navi 选择目标并执行 `navigate_to`。本卡不发起目标搜索。画布自动启动默认空跑。切换实控前先取消旧目标，单独停止空跑会话，确认 `idle` 后按原话题显式启动实控。等待 `ready` 后才允许发送新目标。3 秒内没有首个有效帧会退出控速。
 - 实控启动立即返回 `loading`，表示正在核对静止反馈和控速准入。此时不接受速度。轮询 `info` 直到 `ready` 再发目标。停止请求返回 `stopping` 时仍保留底盘占用，停稳并交权后才返回 `idle`（暂停为 `paused`）。会话故障和物理停车分开判断，`pause` 保留故障。
 - 正常到达时 Navi 先发零速帧，随后静默。收到该帧且停稳交权后伺服进入 `paused`，目标是否到达以 Navi 结果为准。若末帧丢失或仅取消上游，最后一条非零命令可能到期。此时 `state=error`、`error=command_expired` 表示速度流异常结束，父进程和 SDK 工作者先发现到期均按此报告。若 `zero_accepted`、`released`、`stop_confirmed` 均为真，已确认停车与交权。保留故障供排查，显式 `stop` 确认故障后方可重新启动，不可直接 `resume`。
-- `stop_confirmed=false` 表示尚未确认停车。若最终为 `stop_unconfirmed`，即使已收到零速和释放回执也保持锁定，按下文人工核验。`stop_confirmed=null` 不提供物理停稳证明。无论会话状态如何，都不能用单个状态名代替回执与反馈。
+- 仅在零速与交权均获 SDK 确认且新鲜反馈持续停稳时，`stop_confirmed=true`。`stop_confirmed=false` 表示尚未确认停车。若最终为 `stop_unconfirmed`，即使已收到零速和释放回执也保持锁定，按下文人工核验。`stop_confirmed=null` 不提供物理停稳证明。无论会话状态如何，都不能用单个状态名代替回执与反馈。
 - 只接受官方 Navi 的单帧六轴速度消息。顶层字段限于 `schema`、`source`、`seq`、`stamp_ms`、`obs_stamp_ms`、`ttl_ms`、`priority`、`mode`、`dof`、`values` 和可选的 `control_interface` 原样回显。每帧检查来源与允许的字段。官方 Navi 在首帧及此后每 50 帧回显协商描述，仅在携带时比对完整内容。拒绝 `chunk`、`gripper` 等扩展，只报告首个字段名，超长或非标准标识符以 `<invalid>` 代替。未协商的扩展字段、不同的描述、倒车、非零侧移或超出协商上限的原始请求均拒绝。该输入约束在步长处理前生效，避免将异常请求截成一次合法前进。ControlSink 负责帧格式、时效、同会话序号、仲裁、步长及输出硬限位。恢复后保留上一会话的序号下限，突发缓存按待提交帧序号更新。
 - 官方 Navi 的 `control_stream.negotiate.ttl_ms` 按两个周期协商指令有效期。10 Hz 下每周期 100 ms，本卡将指令上限和断流看门狗均限定为 200 ms。超过此值的指令被拒绝，较短有效期和观测剩余时间优先生效。200 ms 是软件时限，不能据此推断物理制动时间。允许的未来时差仍为 30 ms。每步按相对移动的线加速度 0.4 m/s²、角加速度 45°/s² 除以 10 Hz，分别限制为 0.04 m/s 和约 0.07854 rad/s。突发非零帧仅保留最新候选，零速优先。实控进程沿用相对移动的 SDK 刷新频率，每次写入前检查剩余有效期。过期或断流不续发旧速度。
 - 空跑默认按 Navi 的 500 ms 上限检查观测。实控须按本机链路核验并显式配置 `servo_max_obs_age_ms`（整数，100 < 值 ≤ 500）。以非零帧提交时刻减 `obs_stamp_ms` 计算年龄，含排队时间。剩余观测有效期须大于一个 10 Hz 周期（100 ms），否则拒绝本帧，不续期、不重放缓存。以 500 ms 为例，年龄达到 400 ms 即拒绝非零帧。零速不受该余量要求限制，仍做协议与时效校验。通过检查后，真实可执行时长仍取指令与观测剩余有效期的较小值。
@@ -197,7 +197,7 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 - `stop_basis=refused` 表示申请明确返回拒绝。若唤醒重试因反馈过期或位姿漂移终止，`error` 保留 `stale_feedback` 或 `stationary_feedback_required`，没有其他故障时才显示 `control_refused`。禁止向可能属于其他控制方的底盘补发零速。排除反馈故障、核实无速度写入、无控制权遗留且底盘静止后可调用 `recover(confirm_control_free=true)`。此操作只读，成功后回执及 `stop_confirmed` 仍为空。
 - 已调用控速申请但发生超时、异常或回执类型错误时，底盘可能已交权。原工作进程不再重试申请，不进入运动循环，立即尝试零速与交权。两项回执和新鲜停稳反馈齐备后上报 `acquire_error`，需要显式停止并重新启动。任何一项无法确认时保持 `stop_unconfirmed` 锁定。
 - 同一进程出现 `stop_unconfirmed` 且存储正常时先保障现场安全。确认原进程已退出、排除其他控制方、允许本次停车和交权后，显式调用 `retry_stop(confirm_exclusive=true)`。受理后返回 `stopping` 与 `retry_id`，按下文查询终态。两项回执齐全时仅复查反馈，否则复用相对移动的 `stop_only`，只发零速并尝试释放，不申请控速、不接收速度流。普通停止、中断和退出均不会自动重试。
-- `stop_basis=released` 表示零速和交权均获确认，仍须通过停稳复查。`at_rest` 只说明工作进程观察到静止，底盘仍锁定。此时须另行独立核实控速已释放且底盘静止，再用上述只读 `recover` 复查。成功时标记 `verified_free`，两项 SDK 回执保持未知。丢失终报、超时或失败不能直接走只读恢复，查看 `recovery_error`。
+- `stop_basis=released` 表示零速和交权均获确认，仍须通过停稳复查。`at_rest` 只说明工作进程观察到静止，底盘仍锁定。此时须另行独立核实控速已释放且底盘静止，再用上述只读 `recover` 复查。成功时标记 `verified_free`，`zero_accepted`、`released` 和 `stop_confirmed` 均为 `null`。丢失终报、超时或失败不能直接走只读恢复，查看 `recovery_error`。
 - 恢复与正常停车均限时 2.5 秒复查，要求至少 1 秒连续的新鲜零速度和稳定位姿。失败保留底盘互斥，排除问题后可显式重试。成功只回到 `idle`，旧目标不会恢复。禁止自动解锁或通过重启绕过检查。
 - 里程计的可用状态只表示可读。实控沿用相对移动的 300 ms 时效上限，分别检查位姿、速度，任一路超时即拒绝或停车。先在静止和空跑时记录两路更新间隔及最大年龄，确认静止速度能回到零。若不达标，保持实控关闭并检查数据源。
 
@@ -213,7 +213,7 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 | 已独立核实的条件 | arguments | 结果核对 |
 |---|---|---|
 | 本次运行内停车未确认、存储正常、原控速进程已退出且本次排他停车已获准 | `{"action":"retry_stop","confirm_exclusive":true}` | 记录返回的 `retry_id`，轮询同一实例的 `info`，每次核对编号。仅当状态为 `idle` 且零速、交权和停稳均确认为真时成功 |
-| 明确拒绝且未写入、仅有静止证据或重启遗留记录，已独立核实停稳及控制权空闲 | `{"action":"recover","confirm_control_free":true}` | 同步复查反馈，核对 `idle` 与 `stop_basis`，不会补造 SDK 回执 |
+| 明确拒绝且未写入、仅有静止证据或重启遗留记录，已独立核实停稳及控制权空闲 | `{"action":"recover","confirm_control_free":true}` | 同步复查反馈，成功返回 `idle`。明确拒绝保留 `refused`，静止或重启恢复标记 `verified_free`。三种情况下 `stop_confirmed` 均为 `null` |
 
 重试编号保留到下一次受理重试、只读恢复或新会话。编号缺失或变化、超时、响应丢失、返回 `error` 均不得推定成功，禁止自动重发。保留现场保护，核对 `recovery_error` 和控制权。
 
@@ -223,7 +223,7 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 **外层限制**　已核对的 [Agent Core 驱动管理接口](https://github.com/4paradigm/phanthymotus/blob/f807940216e40247652095858c99411080be1439/agent-core/src/api/drivers.py#L573-L595)停止容器只给 5 秒，移除及[重新部署](https://github.com/4paradigm/phanthymotus/blob/f807940216e40247652095858c99411080be1439/agent-core/src/api/drivers.py#L439-L457)可能强制移除容器。仅修改 Compose 不能延长这些路径。现场须核对实际版本、限制此类操作并保证正常关闭路径至少留足 65 秒。无法保证时保持实控关闭。
 
-**实控限制**　发布配置 `servo_motion_enabled: false`。当 `info.limits_profile=dry_run` 时描述仅供空跑协商，默认值为 0.1 m/s、0.25 rad/s、500 ms。`configured` 表示已显式配置并通过准入参数检查，现场标定仍需独立留证。只有在独立验证 VMR 排他、底盘自身断流停车、健康和急停、可用空间、反馈时效和制动距离后，才可在经批准的部署配置中启用并明确设置 `servo_max_linear_m_s`、`servo_max_angular_rad_s`、`servo_max_obs_age_ms` 和 `servo_call_timeout_ms`。两项速度限值还受定时移动和相对移动速度上限约束。伺服、定时移动各有独立开关，开启其中一张卡不会启用另一张。没有通过画布永久开启实控的选项。实控启动要求本次指定 `dry_run=false` 且 `confirm_motion=true`，恢复亦需重新确认。直接调用的并发保护仅覆盖同一进程的定时移动、相对移动和本卡。外部导航、回充、跟随或其他 Driver 仍须独立排除。SDK 调用挂起或整机断电时，软件看门狗无法保证物理制动。
+**实控限制**　发布配置 `servo_motion_enabled: false`。当 `info.limits_profile=dry_run` 时描述仅供空跑协商，默认值为 0.1 m/s、0.25 rad/s、500 ms。`configured` 表示已显式配置并通过准入参数检查，现场标定仍需独立留证。只有在独立验证 VMR 排他、底盘自身断流停车、健康和急停、可用空间、反馈时效和制动距离后，才可在经批准的部署配置中启用并明确设置 `servo_max_linear_m_s`、`servo_max_angular_rad_s`、`servo_max_obs_age_ms` 和 `servo_call_timeout_ms`。两项速度限值还受定时移动和相对移动速度上限约束。若显式配置的任一速度上限被调低，`info.limits_clamped=true`。实际前进和偏航上限见 `info.control_interface.limits.upper` 的第 1、6 项。伺服、定时移动各有独立开关，开启其中一张卡不会启用另一张。没有通过画布永久开启实控的选项。实控启动要求本次指定 `dry_run=false` 且 `confirm_motion=true`，恢复亦需重新确认。直接调用的并发保护仅覆盖同一进程的定时移动、相对移动和本卡。外部导航、回充、跟随或其他 Driver 仍须独立排除。SDK 调用挂起或整机断电时，软件看门狗无法保证物理制动。
 
 标准部署在 Compose 解析时读取 `HELIOS_SERVO_MOTION_ENABLED`，默认 `0`，仅 `1` 可申请启用。关闭宽限不足 65 秒时即使开关打开也禁止实控。以下四项可在空跑时预先核对，包括 `HELIOS_SERVO_MAX_LINEAR_M_S`（m/s）、 `HELIOS_SERVO_MAX_ANGULAR_RAD_S`（rad/s）、`HELIOS_SERVO_MAX_OBS_AGE_MS`（ms）和 `HELIOS_SERVO_CALL_TIMEOUT_MS`（ms）。四项限值为空时沿用文件配置。未明确配置两项速度限值、观测年龄上限及 SDK 调用超时，或数值非法时保持空跑，检查 `info.config_error`。启用后仍须核对 `info.motion_enabled`、实际限值和本次实控确认。切勿用定时移动开关或空跑示例值替代现场确认。
 
