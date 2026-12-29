@@ -1,5 +1,4 @@
-"""Offline PiPER gamepad wire and input tests; no device or CAN access."""
-import copy
+"""Offline PiPER gamepad input tests; no device or CAN access."""
 import json
 import struct
 from unittest.mock import Mock
@@ -7,63 +6,27 @@ from unittest.mock import Mock
 import pytest
 
 from agilex.piper import gamepad
-from agilex.piper.gamepad_input import (
-    GAMEPAD_AXES, GAMEPAD_BUTTONS, MAX_GAMEPAD_AGE_NS, build_gamepad_input, validate_gamepad_input,
-)
+from common.teleop_contract import MAX_GAMEPAD_AGE_NS
 
 NOW = 1_000_000_000
-OPTIONS = dict(instance_id="pico_1", clock_id="boot-test", now_ns=NOW)
 
 
-def gamepad_args():
-    return dict(
-        instance_id="pico_1", device_id="controller", clock_id="boot-test",
-        sequence=1, connection_epoch=1, received_monotonic_ns=NOW, last_event_monotonic_ns=NOW,
-        active=False, connected=True, deadman_left=False, deadman_right=False, boost=False,
-        axes=dict.fromkeys(GAMEPAD_AXES, 0), buttons=dict.fromkeys(GAMEPAD_BUTTONS, False))
+def test_read_ioctl_uses_mutable_bytearray_and_returns_bytes(monkeypatch):
+    import fcntl
 
+    payload = b'\x03\x00\x4c\x05\xe6\x0c\x01\x00'
+    seen = []
 
-def test_gamepad_builder_requires_controls_and_preserves_extensions():
-    args = gamepad_args()
-    args["axes"]["touchpad_x"] = 0.25
-    args["buttons"]["mute"] = True
-    frame = build_gamepad_input(**args)
-    assert frame["controls"]["buttons"]["mute"]["pressed"] is True
-    assert frame["controls"]["axes"]["touchpad_x"]["value"] == [0.25]
-    assert validate_gamepad_input(frame, **OPTIONS) == frame
-    for group, name, bad in (("buttons", "l1", None), ("buttons", "ps", 0),
-                             ("axes", "r2", -0.1), ("axes", "dpad_x", 0.5)):
-        broken = copy.deepcopy(args)
-        broken[group][name] = bad
-        with pytest.raises(ValueError):
-            build_gamepad_input(**broken)
-        del broken[group][name]
-        with pytest.raises(ValueError):
-            build_gamepad_input(**broken)
+    def fake_ioctl(fd, req, buf):
+        assert isinstance(buf, bytearray)
+        assert (fd, req, len(buf)) == (9, 0x80004500 | (8 << 16) | 0x02, 8)
+        buf[:] = payload
+        seen.append(bytes(buf))
+        return 0
 
-
-def test_gamepad_wire_contract():
-    frame = build_gamepad_input(**gamepad_args())
-    wire = json.loads(json.dumps(frame))
-    snapshot = validate_gamepad_input(wire, **OPTIONS)
-    assert snapshot == frame
-    assert MAX_GAMEPAD_AGE_NS == 150_000_000
-    for key, value in (("clock_id", "other"), ("instance_id", "other"), ("connected", 1),
-                       ("received_monotonic_ns", NOW + 1),
-                       ("received_monotonic_ns", NOW - MAX_GAMEPAD_AGE_NS - 1)):
-        with pytest.raises(ValueError):
-            validate_gamepad_input({**frame, key: value}, **OPTIONS)
-    for group, name, bad in (("axes", "dpad_y", [0.5]), ("axes", "l2", [-0.1]),
-                             ("axes", "lx", [0, 0]), ("buttons", "ps", 1)):
-        broken = copy.deepcopy(frame)
-        broken["controls"][group][name]["value" if group == "axes" else "pressed"] = bad
-        with pytest.raises(ValueError):
-            validate_gamepad_input(broken, **OPTIONS)
-        del broken["controls"][group][name]
-        with pytest.raises(ValueError):
-            validate_gamepad_input(broken, **OPTIONS)
-    wire["controls"]["axes"]["ly"]["value"][0] = 1
-    assert snapshot == frame
+    monkeypatch.setattr(fcntl, 'ioctl', fake_ioctl)
+    assert gamepad._read_ioctl(9, 0x02, 8) == payload
+    assert seen == [payload]
 
 
 @pytest.fixture

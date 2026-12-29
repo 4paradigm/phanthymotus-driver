@@ -8,14 +8,15 @@ import struct
 import threading
 from time import monotonic_ns
 
-from agilex.piper import gamepad_input as wire
+from common import teleop_contract as wire
 from agilex.piper.monitor import RosPublisher
 from common.vendor_runtime import action_schema, tool
 
 NAME = 'piper_gamepad'
-OUTPUT = [{'port_id': 'gamepad', 'topic': wire.GAMEPAD_TOPIC,
+TOPIC = '/piper/gamepad'
+OUTPUT = [{'port_id': 'gamepad', 'topic': TOPIC,
            'format': wire.GAMEPAD_FORMAT, 'schema': wire.COMMAND_SCHEMA}]
-# Linux input codes, NOT joydev indices. hid-playstation has different axes and L1/R1.
+# Linux input codes verified via evtest on hid-generic, NOT joydev indices or hid-playstation.
 AXES = {0: 'lx', 1: 'ly', 2: 'rx', 5: 'ry', 3: 'l2', 4: 'r2', 16: 'dpad_x', 17: 'dpad_y'}
 KEYS = {0x130: 'square', 0x131: 'cross', 0x132: 'circle', 0x133: 'triangle',
         0x134: 'l1', 0x135: 'r1', 0x138: 'create', 0x139: 'options',
@@ -26,7 +27,9 @@ EVENT = struct.Struct('@llHHi')
 def _read_ioctl(fd, nr, size):
     from fcntl import ioctl
     # Linux _IOR('E', nr, ...), ARM64/x86_64. No input-device writes.
-    return ioctl(fd, 0x80004500 | (size << 16) | nr, bytes(size))
+    buf = bytearray(size)
+    ioctl(fd, 0x80004500 | (size << 16) | nr, buf)
+    return bytes(buf)
 
 
 def _keys(fd, nr):

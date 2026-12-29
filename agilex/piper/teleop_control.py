@@ -22,7 +22,7 @@ from agilex.piper.teleop_kinematics import (
     _soft_bounds_rad, follows_pivot, line_origin, path_reference, workspace_margins, workspace_violation,
 )
 from agilex.piper.user_motion import euler
-from agilex.piper import gamepad_input as contract
+from common import teleop_contract as contract
 from common.vendor_runtime import action_schema, tool
 
 NAME = 'teleop_control'
@@ -246,13 +246,20 @@ def dispatch_shutdown(arms, action, finish):
         release()
 
 
+_UNSET = object()
+
+
 class TeleopControl:
-    def __init__(self, ros2, config, runtime=None, *, lock=None, peer=None, register_hooks=True):
+    def __init__(self, ros2, config, runtime=None, *, lock=None, peer=None,
+                 register_hooks=True, completions=_UNSET):
         self.ros = ros2
         self.runtime = runtime
         self.peer = peer
         self.shutdown_pending = False
-        self.completions = getattr(runtime, 'completions', None) if config.get('async_actions', True) else None
+        if completions is _UNSET:
+            self.completions = getattr(runtime, 'completions', None) if config.get('async_actions', True) else None
+        else:
+            self.completions = completions
         self._armed_at_ns = 0
         # Lock hierarchy: _hw_lifecycle -> lock.
         self.lock = threading.RLock() if lock is None else lock
@@ -566,6 +573,16 @@ class TeleopControl:
             self._teaching_exit_done.clear()
             self._hw_state = 'exiting_teaching'
 
+        reservation = self.runtime.operation(NAME, 'exit_teaching_and_hold')
+        try:
+            reservation.__enter__()
+        except BaseException:
+            with self.lock:
+                self._hw_state = 'disarmed'
+                self._hw_cancel.clear()
+                self._teaching_exit_done.set()
+            raise
+
         switching = False
         failure = None
 
@@ -582,6 +599,7 @@ class TeleopControl:
             nonlocal failure
             with self.lock:
                 self._teaching_exit_thread = threading.current_thread()
+            self.runtime.worker_context.reserved = (NAME, 'exit_teaching_and_hold')
             try:
                 with self.runtime.operation(NAME, 'exit_teaching_and_hold'):
                     check_exit()
@@ -601,24 +619,31 @@ class TeleopControl:
             except BaseException as exc:
                 failure = str(exc)
                 raise
+            finally:
+                self.runtime.worker_context.reserved = None
 
         def release():
-            # Publish the terminal state and release the waiter atomically.
-            with self.lock:
-                self._hw_reason = failure
-                self._hw_state = 'stop_unconfirmed' if switching and failure is not None else 'disarmed'
-                if self._hw_state == 'stop_unconfirmed':
-                    self._hw_hold_error = failure
-                    self._hw_hold_submitted = False
-                if failure is not None:
-                    self.record_event('teaching_exit_failed', f'side={self.deadman_side} {failure}')
-                self._hw_cancel.clear()
-                self._teaching_exit_thread = None
-                self._teaching_exit_done.set()
+            # Release runtime ownership before updating state and waking waiters.
+            try:
+                reservation.__exit__(None, None, None)
+            finally:
+                with self.lock:
+                    self._hw_reason = failure
+                    self._hw_state = 'stop_unconfirmed' if switching and failure is not None else 'disarmed'
+                    if self._hw_state == 'stop_unconfirmed':
+                        self._hw_hold_error = failure
+                        self._hw_hold_submitted = False
+                    if failure is not None:
+                        self.record_event('teaching_exit_failed', f'side={self.deadman_side} {failure}')
+                    self._hw_cancel.clear()
+                    self._teaching_exit_thread = None
+                    self._teaching_exit_done.set()
 
         if self.completions is not None:
-            return submit_action(self.completions, NAME, 'exit_teaching_and_hold', execute,
-                                 release=release, cancelled=lambda: not switching and self._hw_cancel.is_set())
+            return submit_action(
+                self.completions, NAME, 'exit_teaching_and_hold', execute, release=release,
+                cancelled=lambda: not switching and (self._hw_cancel.is_set() or self.runtime.cancel.is_set()),
+            )
         try:
             return execute()
         finally:

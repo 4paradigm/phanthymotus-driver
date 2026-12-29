@@ -2755,3 +2755,67 @@ def test_bad_teleop_config_skips_only_teleop_without_leaking_hooks(capsys):
             finally:
                 for p in plugins:
                     p.stop()
+
+
+def test_exit_teaching_prereserves_gate_before_returning_running(monkeypatch):
+    from agilex.piper import intent_teaching
+
+    dual = _make_hw_env(monkeypatch, DUAL, async_actions=True)
+    try:
+        assert dual.card.left.completions is dual.card.right.completions is dual.runtime.completions
+    finally:
+        dual.cleanup()
+
+    env = _make_hw_env(monkeypatch, async_actions=True)
+    gate_evt = threading.Event()
+    called = []
+    try:
+        env.feed(False)
+        env.sdk.mode, env.sdk.teach = 'TEACHING_MODE(0x2)', 'STOP_RECORDING(0x2)'
+        monkeypatch.setattr(
+            intent_teaching, 'exit_teaching_and_hold',
+            lambda *a, **kw: (called.append(True), {'executed': True})[1],
+        )
+
+        # Already-locked gate rejects synchronously and resets state.
+        with env.runtime.operation('arm_control', 'move'):
+            with pytest.raises(RuntimeError, match='正在执行操作'):
+                env.bundle.dispatch(pad.NAME, {
+                    'action': 'exit_teaching_and_hold', 'workspace_clear': True, 'take_control': True,
+                })
+        assert env.card.hardware_state() == 'disarmed'
+        assert env.card._teaching_exit_done.is_set()
+
+        # Delay worker entry until after dispatch returns running.
+        orig_submit = pad.submit_action
+
+        def delayed_submit(completions, name, action, execute, **kwargs):
+            def gated_execute():
+                gate_evt.wait(2.0)
+                return execute()
+            return orig_submit(completions, name, action, gated_execute, **kwargs)
+
+        monkeypatch.setattr(pad, 'submit_action', delayed_submit)
+        res = env.bundle.dispatch(pad.NAME, {
+            'action': 'exit_teaching_and_hold', 'workspace_clear': True, 'take_control': True,
+        })
+        assert res['state'] == 'running'
+        assert env.runtime.gate.locked() is True
+        assert env.runtime.active_card == pad.NAME
+        with pytest.raises(RuntimeError, match='正在执行操作'):
+            with env.runtime.operation('arm_control', 'move'):
+                pass
+
+        # Cancel arriving before worker executes must survive and prevent switching.
+        env.runtime.request_stop(pad.NAME)
+        assert env.runtime.cancel.is_set() is True
+        gate_evt.set()
+        env.runtime.completions.wait(3)
+        assert env.runtime.cancel.is_set() is True
+        assert called == []
+        assert env.runtime.completions.snapshot()[-1]['status'] == 'cancelled'
+        assert env.runtime.gate.locked() is False
+        assert env.card.hardware_state() == 'disarmed'
+    finally:
+        gate_evt.set()
+        env.cleanup()

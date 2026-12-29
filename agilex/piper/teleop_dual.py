@@ -57,6 +57,7 @@ class DualTeleopControl:
         self.lock = threading.RLock()
         self.lifecycle = threading.RLock()
         self._stopping = False
+        shared_completions = getattr(runtime, 'completions', None) if config.get('async_actions', True) else None
         for side in ('left', 'right'):
             params = arms[side]
             if not isinstance(params, dict) or set(params) - {'can_interface', 'workspace', 'tip_offset_z_m'}:
@@ -80,15 +81,14 @@ class DualTeleopControl:
                 owner.bind_permission_owner(runtime)
             try:
                 arm = TeleopControl(ros, local, runtime=owner, lock=self.lock,
-                                    peer=_DualPeerLink(self.arms, side), register_hooks=False)
+                                    peer=_DualPeerLink(self.arms, side), register_hooks=False,
+                                    completions=shared_completions)
             except Exception:
                 if side == 'right':
                     owner.stop()
                 raise
             self.arms[side] = arm
         self.left, self.right = self.arms['left'], self.arms['right']
-        # Right owns its CAN gate, but both sides report through the registered card.
-        self.right.completions = self.left.completions
         self.left.register_runtime_hooks()
         self.right.register_runtime_hooks()
         # The left hook covers the primary CAN only. Card-wide stops must reach both runtimes.
