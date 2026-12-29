@@ -5,6 +5,7 @@ Calibration is deliberately synthetic and cannot be used for physical acceptance
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import time
 
@@ -14,6 +15,8 @@ import pytest
 pytest.importorskip('casadi', reason='G1 requires CasADi 3.8.1')
 pytest.importorskip('pinocchio.casadi', reason='G1 requires CasADi-enabled Pinocchio 4.1.0')
 DRIVER=Path(__file__).resolve().parents[1]
+if __name__ == '__main__':
+    sys.path.insert(0, str(DRIVER.parent.parent))  # common.motion in a source checkout
 sys.path.insert(0,str(DRIVER))
 from motion.kinematics import IK
 from motion.worker import NumericalWorker
@@ -140,6 +143,15 @@ def test_rejected_joint_envelope_cannot_contaminate_next_valid_target(tmp_path, 
 
 
 def test_inward_targets_remain_valid_and_joint_limits_are_enforced(tmp_path):
+    # IPOPT accounts process CPU. Like NumericalWorker, keep unrelated pytest
+    # threads out of the solver process. No retry or change to the 65 ms cap.
+    result = subprocess.run([sys.executable, str(Path(__file__).resolve()), str(tmp_path)],
+                            capture_output=True, text=True, errors='replace', timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'inward and joint limit checks passed' in result.stdout.splitlines()
+
+
+def _check_inward_targets(tmp_path):
     solver=IK(profile(tmp_path))
     q=np.array([.2037558,.28927523,.05398893,1.03511345,-.07312774,
                 .22553113,-.3246167,.02247042,.80643052,.08557935])
@@ -228,3 +240,10 @@ def test_real_alignment_and_joint_replay_envelope_without_hardware(tmp_path):
             worker.joint_envelope(q, q, [100.]*10)
     finally:
         worker.close()
+
+
+if __name__ == '__main__':
+    if not __debug__:
+        raise RuntimeError('IK regression requires assertions')
+    _check_inward_targets(Path(sys.argv[1]))
+    print('inward and joint limit checks passed')
