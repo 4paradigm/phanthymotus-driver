@@ -821,10 +821,11 @@ class LocoRelativeMovePlugin:
             "error": None,
         }
 
-    def _check_admission(self, snap: dict) -> dict:
+    def _check_admission(self, snap: dict, *, allow_idle: bool = False) -> dict:
         mode = snap.get("mode")
         mode_name = snap.get("mode_name", "unknown")
-        admitted = isinstance(mode, int) and not isinstance(mode, bool) and mode in ADMITTED_MODES
+        allowed = (ADMITTED_MODES | {0}) if allow_idle else ADMITTED_MODES
+        admitted = isinstance(mode, int) and not isinstance(mode, bool) and mode in allowed
         state = {"admitted": admitted, "mode": mode, "mode_name": mode_name}
         if not admitted:
             raise SafetyViolation(
@@ -835,8 +836,12 @@ class LocoRelativeMovePlugin:
         return state
 
     def _info(self) -> dict:
-        # Read SDK snapshot outside command_lock so status polls cannot stall the 20 Hz loop.
-        snap = self._client.snapshot() if self._client is not None else {"fresh": False}
+        # Read SDK snapshot outside handoff_lock and command_lock so status polls cannot stall control.
+        try:
+            raw_snap = self._client.snapshot() if self._client is not None else {"fresh": False}
+            snap = raw_snap if isinstance(raw_snap, dict) else {"fresh": False}
+        except Exception:  # noqa: BLE001
+            snap = {"fresh": False}
         now = self._clock()
         mode = snap.get("mode") if isinstance(snap, dict) else None
         mode_name = snap.get("mode_name", "unknown") if isinstance(snap, dict) else "unknown"
@@ -1115,7 +1120,11 @@ class LocoRelativeMovePlugin:
                         raise snap_exc
 
                     pose, snap = self._tracker.read_pose(snap=tick_snap)
-                    tick["locomotion_admission"] = self._check_admission(snap)
+                    # While settling, _send_command(0,0,0) calls stop_move() -> mode=0 (idle);
+                    # admit mode 0 only when the previous command was a standstill command.
+                    tick["locomotion_admission"] = self._check_admission(
+                        snap, allow_idle=(last_velocity == (0.0, 0.0, 0.0)),
+                    )
                     observed = self._clock()
                     tick.update(
                         pose=dict(pose),

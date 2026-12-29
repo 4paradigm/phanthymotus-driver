@@ -213,7 +213,7 @@ class DriverBundle:
     def stop_all(self) -> None:
         for plugin in reversed(self.plugins):
             try:
-                getattr(plugin, "shutdown", plugin.stop)()
+                (getattr(plugin, "shutdown", None) or plugin.stop)()
             except Exception as exc:
                 print(f"[bundle] {type(plugin).__name__} stop failed: {exc}", flush=True)
 

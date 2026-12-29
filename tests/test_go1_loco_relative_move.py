@@ -599,6 +599,26 @@ class TestLocoRelativeMovePlugin(unittest.TestCase):
                 self.assertFalse(card.faulted)
                 self.assertNotIn(action_id, card._completion_gate._events)
 
+        # Even when stop_move() transitions HighState.mode to 0 (idle) during the settle
+        # window (matching Go1HighSdkClient._compose_cmd), the converged move must complete
+        # cleanly rather than faulting with locomotion_not_ready.
+        client_idle = SimulatedGo1Client()
+        orig_stop_idle = client_idle.stop_move
+
+        def stop_to_idle():
+            res = orig_stop_idle()
+            client_idle.mode = 0
+            return res
+
+        client_idle.stop_move = stop_to_idle
+        card_idle, _, notices_idle, done_idle = self._make_card(client=client_idle)
+        started_idle = card_idle.dispatch("move", {"x": 0.3})
+        self.assertTrue(started_idle["ok"], msg=started_idle)
+        card_idle.response_sent(started_idle["action_id"])
+        self.assertTrue(done_idle.wait(5.0))
+        self.assertEqual(notices_idle[0][1], "completed", msg=notices_idle[0])
+        self.assertFalse(card_idle.faulted)
+
     def test_stop_move_cancels_active_move_and_lifecycle_stop_returns_idle(self):
         client = SimulatedGo1Client(slip_x=0.05)
         card, _, notices, done = self._make_card(client=client)
