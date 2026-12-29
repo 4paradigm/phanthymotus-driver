@@ -127,16 +127,16 @@ plugins:
     enabled: true
     bound_side: right     # 机器人侧 left / right / both
     mirror: true          # 面对摄像头，人左手驱动机器人右手
-    max_hz: 15.0          # 每只手下发频率上限（与真机 ~13-15 Hz 感知流匹配）
-    ema_alpha: 0.75       # 新帧权重，越大响应越快
+    max_hz: 20.0          # 每只手下发频率上限（覆盖真机 16+ Hz 感知流，避免节流丢帧）
+    ema_alpha: 0.90       # 新帧权重，减少拖尾感
     deadband: 0.025       # 忽略小幅抖动（归一化单位 0..1）
-    max_step: 0.30        # 相邻指令最大闭合度变化（相对 5.0/s 留 10% 余量；0.12 真机实测钳死 96% 指令）
+    max_step: 0.40        # 相邻指令最大闭合度变化（相对 9.0/s 留 10% 余量，3 帧满幅）
     open_ref: 0.12        # 五指弯曲度标定下限
     fist_ref: 0.65        # 五指弯曲度标定上限
     thumb_bend_max: 0.95
     thumb_rotation_max: 0.75
-    watchdog_ms: 600      # 300 ms 在 13 Hz 下高频误触发看门狗，实测 600 ms 平稳
-    max_obs_age_ms: 350   # 192.168.11.9 实测 p99 = 214.5 ms / max = 269.3 ms
+    watchdog_ms: 600      # 避免手部偶发遮挡误触发看门狗
+    max_obs_age_ms: 300   # 对齐 servo.py；192.168.11.9 实测 p99 = 192.5 ms
   servo:
     # 执行模型（VLA 等）的连续控制入口：26 维 = 14 臂(rad) + 12 指(0 张开..1 握紧)。
     #

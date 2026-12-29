@@ -341,9 +341,11 @@ def test_ema_step_and_deadband(rig):
     assert rig.send(person(True))
     assert rig.send(person(True))
     assert rig.send(person(True))
-    assert [m.position[0] for m in rig.messages()] == pytest.approx([1.0, 1.0 - step, 1.0 - 2 * step, 1.0 - 3 * step])
+    pos = [m.position[0] for m in rig.messages()]
+    assert pos[:3] == pytest.approx([1.0, 1.0 - step, 1.0 - 2 * step])
+    assert pos[3] <= rig.mod.Settings().deadband
     # Once converged to full fist, repeated identical frames hit deadband counter without flooding rejects.
-    for _ in range(12):
+    for _ in range(5):
         rig.send(person(True))
     assert not rig.send(person(True))
     info = rig.call("info")

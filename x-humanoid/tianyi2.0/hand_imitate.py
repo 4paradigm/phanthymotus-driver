@@ -13,11 +13,11 @@ from uuid import uuid4
 from common.control import ControlSink
 from device import HandPlugin, _inspire_hand_command, _RELIABLE_QOS
 
-# Real-robot measurement on Tianyi 2.0 (192.168.11.9, release.261229.909ad3e):
-# 2.0 /s (0.12/step at 15 Hz) clamped 106/110 live commands and limited finger
-# travel to ~0.12-0.24 during normal flexing. 5.0 /s (~0.2 s full stroke,
-# matching Inspire hand speed) yields 0.30/step at 15 Hz with 10% margin.
-IMITATE_MAX_VELOCITY = 5.0
+# Real-robot measurement on Tianyi 2.0 (192.168.11.9):
+# - 2.0 /s (0.12/step at 15 Hz) clamped 106/110 commands (travel stuck ~0.24).
+# - 5.0 /s (0.30/step at 15 Hz) still clamped 234/336 commands and throttled 78 frames at 16 Hz.
+# - 9.0 /s yields 0.40/step at 20 Hz (with 10% margin), completing full stroke in 3 frames (~150-180 ms).
+IMITATE_MAX_VELOCITY = 9.0
 
 POSE_INPUT_CONTRACT = {
     "id": "motus.pose2d.timestamped/1",
@@ -42,19 +42,19 @@ def _finite(x):
 
 @dataclass(frozen=True)
 class Settings:
-    max_hz: float = 15.0
-    ema_alpha: float = 0.75
+    max_hz: float = 20.0
+    ema_alpha: float = 0.90
     deadband: float = 0.025
-    max_step: float = 0.30
+    max_step: float = 0.40
     open_ref: float = 0.12
     fist_ref: float = 0.65
     thumb_bend_max: float = 0.95
     thumb_rotation_max: float = 0.75
-    # Measured on Tianyi 2.0 (192.168.11.9, release.261229.909ad3e):
-    # - obs_age_ms p99 = 214.5 ms / max = 269.3 ms, capture_to_command_ms p99 = 270.2 ms -> max_obs_age_ms = 350.
-    # - watchdog_ms = 300 tripped 40+ times during brief hand misses at ~13 Hz -> watchdog_ms = 600.
+    # Measured on Tianyi 2.0 (192.168.11.9, release.261229.2c2819e):
+    # - obs_age_ms p99 = 184.2 ms, capture_to_command_ms p99 = 192.5 ms -> max_obs_age_ms = 300 (matches servo.py).
+    # - watchdog_ms = 600 avoids false holds during brief hand misses at ~16 Hz.
     watchdog_ms: int = 600
-    max_obs_age_ms: int = 350
+    max_obs_age_ms: int = 300
     future_tolerance_ms: int = 50
     min_hand_visibility: float = 0.5
 
