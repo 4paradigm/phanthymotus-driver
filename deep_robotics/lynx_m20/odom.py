@@ -1,6 +1,6 @@
 """Velocity-only odometry derived from the shared M20 motion subscription."""
 
-from common.odom import build_interface, build_sample, mean_twist, resolve_stamp_ms, ros_stamp_ms
+from common.odom import MAX_CLOCK_SKEW_MS, build_interface, build_sample, mean_twist, resolve_stamp_ms
 from common.vendor_runtime import tool
 
 
@@ -39,8 +39,13 @@ class M20OdomPlugin:
         if not window:
             return
         _, motion, received_at, received_ms, stamp = window[-1]
-        vendor_ms = ros_stamp_ms(stamp.get("sec"), stamp.get("nanosec", 0))
-        stamp_ms, vendor = resolve_stamp_ms(vendor_ms=vendor_ms, received_ms=received_ms, allow_future=False)
+        sec, ns = stamp.get("sec"), stamp.get("nanosec", 0)
+        vendor_ms = None
+        if type(sec) is int and type(ns) is int and sec >= 0 and 0 <= ns < 1_000_000_000 and (sec or ns):
+            vendor_ms = sec * 1000 + ns // 1_000_000
+        # A future timestamp fails is_fresh even when the clocks differ by only a few ms.
+        skew = 0 if vendor_ms and vendor_ms > received_ms else MAX_CLOCK_SKEW_MS
+        stamp_ms, vendor = resolve_stamp_ms(vendor_ms=vendor_ms, received_ms=received_ms, max_skew_ms=skew)
         vendor.update(samples=len(window), motion_state=motion.get("motion_state"), gait_state=motion.get("gait_state"))
         if self.nodes.is_pro:
             vendor["localization"] = self.nodes.native.localization()

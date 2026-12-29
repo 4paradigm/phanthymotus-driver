@@ -574,7 +574,7 @@ class M20StatePlugin:
 
     def __init__(self, nodes):
         self.nodes = nodes
-        self.streams = {key: stream for key, stream in nodes.streams.items() if key != M20OdomPlugin.PREFIX}
+        self.streams = nodes.streams.copy()  # Snapshot the ROS cards before derived plugins register their outputs.
 
     def _topic_out(self, name):
         if name == "state":

@@ -4,10 +4,11 @@ import select
 import threading
 import time
 from array import array
-from subprocess import PIPE
+from contextlib import ExitStack
+from subprocess import PIPE, Popen
 
 from common.camera_info import build as camera_info
-from common.rtsp_jpeg import camera_process, jpeg_frames
+from common.snapshot_archive import terminate_process
 from common.vendor_runtime import tool
 
 WIDTH, HEIGHT = 480, 360
@@ -84,24 +85,32 @@ class M20CameraPlugin:
             side = "Front" if self.name == "camera_front" else "Back"
             for key in ("PatrolDevice", "Items", "DevEnable", "Video", side):
                 power = power.get(key) if isinstance(power, dict) else None
-            result.update(camera_info=self.camera_info, power_on=bool(power) if type(power) is int and power in (0, 1) else None)
+            power_on = bool(power) if type(power) is int and power in (0, 1) else None
+            result.update(camera_info=self.camera_info, power_on=power_on)
         elif action not in ("start", "stop"):
             result.update(source_url=self.url, source_format="video/h265")
         return result
 
     def _run(self):
+        failures = 0
         while not self._stop.is_set():
             try:
-                with camera_process(_ffmpeg_command(self.url), stderr=PIPE) as proc:
+                with ExitStack() as stack:
+                    proc = stack.enter_context(Popen(_ffmpeg_command(self.url), stdout=PIPE, stderr=PIPE, bufsize=0))
+                    stack.callback(terminate_process, proc)
                     with self._lock:
                         self._process, self._last_frame_at = proc, None
                     self._publish_frames(self._read_pipe(proc))
                 error = f"ffmpeg exited with {proc.returncode}" if proc.returncode else self.STREAM_LOST
-            except (OSError, ValueError) as exc:
-                error = str(exc).replace(self.url, "RTSP")[:180]
+            except Exception as exc:
+                error = (str(exc) or type(exc).__name__).replace(self.url, "RTSP")[:180]
             with self._lock:
+                failures = failures + 1 if error == self._last_error else 1
                 self._process, self._last_error = None, error
-            self._stop.wait(1)
+            if not self._stop.is_set() and (failures == 1 or failures % 60 == 0):
+                print(f"[{self.name}] reconnecting ({failures}): {error!r}", flush=True)
+            if self._stop.wait(1):
+                return
 
     def _read_pipe(self, proc):
         # Check stderr first: a lost HEVC reference can still produce a valid JPEG.
@@ -129,9 +138,22 @@ class M20CameraPlugin:
             raise ValueError(log.decode(errors="replace").strip().splitlines()[-1])
 
     def _publish_frames(self, chunks):
-        for frame in jpeg_frames(chunks, latest_only=True):
+        buffer = bytearray()
+        for chunk in chunks:
             if self._stop.is_set():
                 return
+            buffer.extend(chunk)
+            # Publish only the newest complete JPEG and keep the next frame's partial tail.
+            end = buffer.rfind(b"\xff\xd9")
+            if end < 0:
+                if len(buffer) > 8 * 1024 * 1024:
+                    buffer.clear()
+                continue
+            start = buffer.rfind(b"\xff\xd8", 0, end)
+            frame = buffer[start:end + 2] if start >= 0 else None
+            del buffer[:end + 2]
+            if not frame:
+                continue
             image = self._image_type(format="jpeg", data=array("B", frame))
             image.header.stamp = self.clock.now().to_msg()
             failure = None
@@ -139,6 +161,9 @@ class M20CameraPlugin:
                 self.publisher.publish(image)
             except Exception as exc:
                 failure = str(exc) or type(exc).__name__
+            if self._last_frame_at is None or bool(failure) != bool(self._publish_failure):
+                status = f"publish failed: {failure[:180]!r}" if failure else "streaming"
+                print(f"[{self.name}] {status}", flush=True)
             with self._lock:
                 self._last_frame_at, self._last_error, self._publish_failure = time.monotonic(), None, failure
 

@@ -20,6 +20,7 @@ REPORT_GROUPS = {
     "1002:5": ("BatteryStatus", "DeviceTemperature", "DevEnable", "GPS", "CPU"),
     "1002:6": ("BasicStatus",),
     "1002:7": ("LocationStatus",),
+    "1007:3": ("LocationStatus",),
 }
 
 
@@ -38,7 +39,7 @@ def _report_error(key, items):
         return "invalid"
     if (code := str(items.get("ErrorCode", 0))) != "0":
         return f"ErrorCode={code}"
-    if key == "1002:7":
+    if key in ("1002:7", "1007:3"):
         status = items.get("LocationStatus")
         return None if isinstance(status, dict) and _finite_number(status.get("Location")) else "invalid"
     groups = [items.get(field) for field in REPORT_GROUPS[key]]
@@ -159,7 +160,11 @@ class BasicServerClient:
         if not self.enabled:
             return {"state": "disabled"}
         with self._state_lock:
-            return self._report(f"1002:{command}", time.monotonic())
+            key = f"1002:{command}"
+            if command == 7:
+                # The M20 navigation report table says 1007/3, its JSON example says 1002/7.
+                key = max((key, "1007:3"), key=lambda k: self._reports.get(k, (0,))[0])
+            return self._report(key, time.monotonic())
 
     def _report(self, key, now):
         expiry, payload, error = self._reports.get(key, (None, None, None))
@@ -192,6 +197,7 @@ class BasicServerClient:
                     break
                 if not data:
                     raise ConnectionError("basic_server TCP 连接已关闭")
+                # TCP pushes and replies share this socket. Cache every frame, even after the matching reply.
                 response = None
                 for received_id, payload in self._decoder.feed(data):
                     body = self._remember(payload)
@@ -220,12 +226,14 @@ class BasicServerClient:
         if not self.enabled or self._thread:
             return
         def heartbeat():
-            while not self._stop.wait(1.0):
+            while not self._stop.is_set():
+                deadline = time.monotonic() + 1.0
                 try:
                     self.request(100, 100)
                     self.last_error = None
                 except Exception as exc:
                     self.last_error = str(exc)
+                self._stop.wait(max(0, deadline - time.monotonic()))
         self._thread = threading.Thread(target=heartbeat, daemon=True, name="m20-basic-server")
         self._thread.start()
 

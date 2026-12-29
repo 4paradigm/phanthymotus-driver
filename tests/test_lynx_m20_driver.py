@@ -327,14 +327,56 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertNotIn("create_timer(0.05, self._send_active_native_velocity)", source)
         self.assertNotIn("create_timer(0.1, self._publish_active_velocity)", source)
 
+    def test_camera_reconnects_after_worker_failure_and_missing_reference(self):
+        from deep_robotics.lynx_m20 import camera
+
+        nodes = Mock()
+        nodes.core.errors.return_value = {}
+        messages = SimpleNamespace(CompressedImage=lambda **args: SimpleNamespace(header=SimpleNamespace(), **args))
+        with patch.dict(sys.modules, {"sensor_msgs.msg": messages}):
+            card = camera.M20CameraPlugin(nodes, "host", "camera_front", "rtsp://camera")
+        old, latest = b"\xff\xd8old\xff\xd9", b"\xff\xd8new\xff\xd9"
+        with (patch.object(camera, "Popen") as spawn, patch.object(camera.select, "select") as ready,
+              patch.object(card._stop, "wait", side_effect=[False, False, False, True]), patch("builtins.print") as log):
+            process = spawn.return_value
+            spawn.side_effect = [RuntimeError("worker failed")] * 2 + [process, process]
+            proc = process.__enter__.return_value
+            proc.poll.return_value = None
+            proc.stdout.read.side_effect = [old + latest + old[:1], old[1:], latest, b""]
+            proc.stderr.read.return_value = b"Could not find ref with POC"
+            out = ([proc.stdout], [], [])
+            ready.side_effect = [out, out, ([proc.stderr, proc.stdout], [], []), out, out]
+            card.dispatch("start", {})
+            card._thread.join(2)
+            self.assertFalse(card._thread.is_alive())
+            self.assertEqual("unavailable", card.dispatch("info", {})["stream_state"])
+            self.assertEqual("idle", card.dispatch("stop", {})["stream_state"])
+        self.assertEqual(1, str(log.call_args_list).count("worker failed"))
+        self.assertIn("H.265", str(log.call_args_list))
+        frames = [call.args[0].data.tobytes() for call in card.publisher.publish.call_args_list]
+        self.assertEqual([latest, old, latest], frames)
+
     def test_heartbeat_discards_invalid_reports_and_resets_after_two_timeouts(self):
         client = protocol.BasicServerClient({})
         tcp = client._tcp = Mock()
-        report = protocol.encode_frame(0, 1002, 6, {"BasicStatus": {"Gait": 0}})
-        tcp.recv.side_effect = [protocol.encode_frame(1, 100, 100) + report,
-                                protocol.encode_frame(0, 1002, 6, {"ErrorCode": 9}), TimeoutError(), TimeoutError()]
-        client.request(100, 100)
-        self.assertIn("PatrolDevice", client.report(6))
+        frame = protocol.encode_frame
+        stream = (frame(0, 1002, 4, {"MotionStatus": {"Roll": 0}}) + frame(1, 100, 100)
+                  + frame(0, 1002, 5, {"DevEnable": {"Video": {"Front": 1}}})
+                  + frame(0, 1002, 6, {"BasicStatus": {"Gait": 0}})
+                  + frame(0, 1002, 7, {"LocationStatus": {"Location": 1}}))
+        location = frame(0, 1007, 3, {"LocationStatus": {"Location": 0}})
+        tcp.recv.side_effect = [stream[:12], stream[12:], frame(2, 100, 100) + location,
+                                frame(0, 1002, 6, {"ErrorCode": 9}), TimeoutError(), TimeoutError()]
+        self.assertEqual("waiting", client.report(6)["state"])
+        with patch.object(time, "monotonic", return_value=100) as clock:
+            client.request(100, 100)
+            for command in (4, 5, 6):
+                self.assertIn("PatrolDevice", client.report(command))
+            self.assertEqual(1, client.localization()["code"])
+            clock.return_value += protocol.REPORT_STALE_AFTER_S
+            self.assertEqual("stale", client.report(6)["state"])
+            client.request(100, 100)
+            self.assertEqual(0, client.localization()["code"])
         self.assertRaises(TimeoutError, client.request, 100, 100)
         self.assertEqual("error", client.report(6)["state"])
         self.assertRaises(TimeoutError, client.request, 100, 100)

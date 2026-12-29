@@ -14,8 +14,6 @@ import math
 import threading
 import time
 
-from common.odom import ros_stamp_ms
-
 # 消息新鲜度阈值（ms）
 STALE_THRESHOLD_MS = 5000
 # Estimated 1 s display staleness ceiling (~10 card periods at 10 Hz; live Q5 readings arrive in ~45-50 ms; read-only display card only, not a motion-safety bound).
@@ -226,7 +224,10 @@ class Q5SdkClient:
                     effort_map[name] = float(msg.effort[i])
 
             received_at_ms = int(time.time() * 1000)
-            message_timestamp_ms = self._message_timestamp_ms(msg)
+            stamp = getattr(getattr(msg, "header", None), "stamp", None)
+            message_timestamp_ms = None
+            if stamp is not None and (stamp.sec or stamp.nanosec):
+                message_timestamp_ms = int(stamp.sec * 1000 + stamp.nanosec / 1_000_000)
             with self._lock:
                 self._last_joint_stamp = time.time()
                 self._snapshot = {
@@ -250,7 +251,9 @@ class Q5SdkClient:
     @staticmethod
     def _message_timestamp_ms(msg):
         stamp = getattr(getattr(msg, "header", None), "stamp", None)
-        return ros_stamp_ms(stamp.sec, stamp.nanosec) if stamp is not None else None
+        if stamp is not None and (stamp.sec or stamp.nanosec):
+            return int(stamp.sec * 1000 + stamp.nanosec / 1_000_000)
+        return None
 
     @staticmethod
     def _vector(msg, field):

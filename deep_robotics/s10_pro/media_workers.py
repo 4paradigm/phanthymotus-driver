@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import partial
 import multiprocessing as mp
 import queue
+import subprocess
 import threading
 import time
 
-from common.rtsp_jpeg import camera_process, split_jpegs
 from deep_robotics.s10_pro.undistortion import raw_command
 
 
@@ -25,6 +26,35 @@ def _rtsp_command(url):
             "-c:v", "wrapped_avframe", "-pix_fmt", "yuv420p", "-f", "fifo",
             "-fifo_format", "yuv4mpegpipe", "-queue_size", "2", "-drop_pkts_on_overflow", "1",
             "-format_opts", "flush_packets=1", "pipe:1"]
+
+
+@contextmanager
+def _camera_process(command, stdin, report_error):
+    process = subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, bufsize=0,
+                               stderr=subprocess.PIPE if report_error else subprocess.DEVNULL)
+    reader = None
+    try:
+        if report_error:
+            def drain_errors():
+                for line in process.stderr:
+                    text = line.decode("utf-8", errors="replace").strip()
+                    if text:
+                        report_error(text)
+            reader = threading.Thread(target=drain_errors, daemon=True)
+            reader.start()
+        yield process
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        process.stdout.close()
+        if reader:
+            reader.join()
+            process.stderr.close()
 
 
 class MediaWorkers:
@@ -107,8 +137,8 @@ class MediaWorkers:
 
                 # Only decoded frames may be discarded: the RTSP reader must
                 # keep consuming H.264 reference frames even when remap is slow.
-                with camera_process(_rtsp_command(url), stderr=report) as capture:
-                    with camera_process(command, capture.stdout, stderr=report) as converter:
+                with _camera_process(_rtsp_command(url), None, report) as capture:
+                    with _camera_process(command, capture.stdout, report) as converter:
                         capture.stdout.close()
                         self._rtsp_processes[lane] = (capture, converter)
                         if stopped() or (controller and generation != controller.generation(lane)):
@@ -137,7 +167,21 @@ class MediaWorkers:
             chunk = stream.read(65536)
             if not chunk:
                 return
-            for frame in split_jpegs(buffer, chunk):
+            buffer.extend(chunk)
+            while True:
+                start = buffer.find(b"\xff\xd8")
+                if start < 0:
+                    buffer[:] = buffer[-1:]
+                    break
+                end = buffer.find(b"\xff\xd9", start + 2)
+                if end < 0:
+                    if start:
+                        del buffer[:start]
+                    if len(buffer) > 8 * 1024 * 1024:
+                        buffer.clear()
+                    break
+                frame = bytes(buffer[start:end + 2])
+                del buffer[:end + 2]
                 controller = getattr(self, "camera_undistortion", None)
                 if controller and generation != controller.generation(lane):
                     continue

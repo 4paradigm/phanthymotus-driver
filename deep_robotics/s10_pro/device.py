@@ -11,6 +11,7 @@ import math
 import json
 import os
 import ssl
+import struct
 import urllib.request
 from uuid import uuid4
 from pathlib import Path
@@ -26,7 +27,7 @@ from undistortion import CameraUndistortion
 from chassis_settings import GAITS, MODES, NAVIGATION, S10ChassisSettings
 from loco_servo import S10LocoServoPlugin
 from spatial import S10ControlledSpatialPlugin
-from common.odom import build_interface, build_sample, resolve_stamp_ms, ros_stamp_ms
+from common.odom import build_interface, build_sample
 from common.camera_info import build as build_camera_info
 from deep_robotics.s10_pro.front_depth import FrontDepthPlugin
 
@@ -234,6 +235,7 @@ class S10Nodes:
             for lane in LIDAR_LANES
         }
         self.lidar_publisher = self.lidar_publishers["lidar_cloud"]
+        from sensor_msgs.msg import CompressedImage
         self.camera_publishers = {
             lane: self.bridge.create_publisher(lane, self.topics[lane]["topic"], CompressedImage)
             for lane in CAMERA_LANES
@@ -766,7 +768,13 @@ class S10Nodes:
         twist = [number("vel_x", "VelX"), number("vel_y", "VelY"), None,
                  None, None, number("vel_yaw", "VelYaw")]
         stamp = values.get("header", {}).get("stamp") if isinstance(values, dict) else None
-        vendor_ms = ros_stamp_ms(stamp.get("sec"), stamp.get("nanosec")) if isinstance(stamp, dict) else None
+        vendor_ms = None
+        if isinstance(stamp, dict):
+            sec, nanosec = stamp.get("sec"), stamp.get("nanosec")
+            if (type(sec) is int and type(nanosec) is int
+                    and 0 <= nanosec < 1_000_000_000):
+                vendor_ms = sec * 1000 + nanosec // 1_000_000
+        from common.odom import resolve_stamp_ms
         stamp_ms, stamp_provenance = resolve_stamp_ms(
             vendor_ms=vendor_ms, received_ms=int(time.time() * 1000))
         self._publish_json("odom", build_sample(

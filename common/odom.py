@@ -370,14 +370,7 @@ def mean_twist(readings) -> list:
 MAX_CLOCK_SKEW_MS = 2000
 
 
-def ros_stamp_ms(sec, nanosec):
-    """Convert a valid, nonzero ROS time to milliseconds without floating-point rounding."""
-    if type(sec) is int and type(nanosec) is int and sec >= 0 and 0 <= nanosec < 1_000_000_000:
-        return sec * 1000 + nanosec // 1_000_000 if sec or nanosec else None
-    return None
-
-
-def resolve_stamp_ms(*, vendor_ms, received_ms, max_skew_ms=MAX_CLOCK_SKEW_MS, allow_future=True):
+def resolve_stamp_ms(*, vendor_ms, received_ms, max_skew_ms=MAX_CLOCK_SKEW_MS):
     """Pick the timestamp to publish, and say where it came from.
 
     Returns `(stamp_ms, provenance)`; put the provenance straight into the
@@ -421,7 +414,7 @@ def resolve_stamp_ms(*, vendor_ms, received_ms, max_skew_ms=MAX_CLOCK_SKEW_MS, a
                                           f"({vendor} ms)",
                           "stamp_skew_ms": received - vendor}
     skew = received - vendor
-    if abs(skew) > int(max_skew_ms) or (not allow_future and skew < 0):
+    if abs(skew) > int(max_skew_ms):
         return received, {"stamp_source": "received",
                           "stamp_reason": f"vendor clock is {skew} ms off ours",
                           "stamp_skew_ms": skew}

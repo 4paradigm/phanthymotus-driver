@@ -49,7 +49,9 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 的 `age_s` 是原始关节数据接收时长，转换失败标记 `invalid`，发布失败标记 `publish_error`。
 - Standard 和 Pro 的 `odom` 按 10 Hz 向 `/<ns>/lynx_m20/state/odom` 发布 `motus.odom/1`。每 100 ms 对 `vx`、`vy`（m/s）和 `wz`（rad/s）分别取均值，未测轴为 `null`，空窗口不发布。末帧时间缺失、超前或偏差过大时改用接收时间，来源见 `vendor.stamp_source`。
 - 仅 Pro 保留原始位姿卡 `odometry`（`/ODOM` → `/<ns>/lynx_m20/odometry`，`data/odometry`）及定位初始化、单点导航、取消和状态查询。旧画布需区分位姿与速度，速度请连接 `odom`。`vendor.localization` 无有效上报时仅标明状态，不影响速度。
-- `native_motion_status`、`native_device_status`、`native_basic_status` 只读心跳缓存，对应 `state.basic_server.reports` 的 `1002:4/5/6`。首次上报前返回 `waiting`，满 3 秒返回 `stale`。错误或空上报清除该项，断线或连续两次超时清空缓存并重连。诊断见 `stale_reports` 和 `report_errors`。
+- 按[厂商协议](https://developer.deeprobotics.cn/docs/m20/guide/communication/basic-server/)，本体通过 TCP 主动推送运控 `1002:4`（10 Hz）、设备 `1002:5` 和基础状态 `1002:6`（各 2 Hz）。`100:100` 用于保活。每次请求都解码并缓存同一连接上的完整帧，三张 `native_*` 卡和相机电源诊断只读缓存。
+- M20 Pro 实测仅发送心跳即可收到 `1002:7`，其中 `Items.LocationStatus` 提供定位状态。该编号与厂商 JSON 示例一致，驱动也兼容协议表中的 `1007:3`。定位上报自 V1.1.8 起支持。
+- 首次上报前为 `waiting`，满 3 秒为 `stale`，错误或空上报清除该项。断线或连续两次超时清空缓存并重连。诊断见 `state.basic_server` 的 `reports`、`stale_reports` 和 `report_errors`。
 - `camera_front`、`camera_rear` 默认启用，可分别在 `config.yaml` 设置 `enabled: false`。启动后按需拉取 H.265 RTSP，等比缩放补边到 480×360 JPEG，最高 30 FPS，不补帧，断流自动重连。
 - 旧画布的 `video1`、`video2` 请分别改绑前后相机的 `image/jpeg` 话题。直接取 RTSP 地址使用 `read` 的 `source_url` 和 `source_format`。`info` 返回 `motus.camera/1`（视场角未知）和 `power_on`，实际出帧状态见 `stream_state`。
 
