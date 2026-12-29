@@ -1,4 +1,5 @@
 """Bounded S10 relative motion. No ROS subscriptions or independent velocity publisher."""
+from collections import deque
 from dataclasses import dataclass
 import math
 import time
@@ -19,7 +20,11 @@ ZERO = (0., 0., 0.)
 # Linear (m/s), angular (rad/s). Never exceed the previous S10 command limits.
 SPEEDS = {'slow': (.10, .18), 'normal': (.15, .30), 'fast': (.20, .40)}
 LINEAR_ACCEL = .20     # m/s², command ramp only, not measured braking capability
-ANGULAR_ACCEL = .50   # rad/s²
+ANGULAR_ACCEL = .50   # rad/s² for straight-line heading hold
+TURN_ACCEL = .25      # rad/s², avoid a sharp onset on the first steps
+TURN_START_CAP = .08  # rad/s until both heading sensors confirm progress
+TURN_PULSE_WINDOW = .6
+TURN_GUARD_OBSERVE = 1.2  # seconds, read-only after an emergency zero
 LINEAR_BRAKE = .06    # m/s², conservative planning envelope, not a stop guarantee
 ANGULAR_BRAKE = .10   # rad/s², planning envelope only
 POSITION_AIM = .02
@@ -553,7 +558,10 @@ class Preparation:
             still = _near_bias(sample.velocity, self.bias)
         if not still:
             self.stable = None
-            if self.lio_since is not None or now-self.since > 5:
+            # Let a just-raised chassis finish shifting its weight. Never resend
+            # stand_up or extend the overall preparation deadline.
+            wait = 10 if stage in ('mode', 'gait') and 'stand_up' in self.sent else 5
+            if self.lio_since is not None or now-self.since > wait:
                 raise ValueError('NOT_STATIONARY')
             return False
         if self.stable is None:
@@ -593,13 +601,33 @@ class MotionResponse:
         self.forward = self.reverse = 0
         self.observed = False
         self.demand = self.measured = None
+        self.turn_pulse = None
+        self.pulse_pairs = 0
 
     def track(self, command, now):
         self.demand = command[self.axis]
         if self.demand and self.since is None:
             self.since, self.deadline = now, now + RESPONSE_TIMEOUT
 
-    def check(self, sample, previous, now):
+    def _paired_turn(self, along, arrival, turn, heading):
+        # Steps can alternate between yaw pulses and quiet weight transfers.
+        # Never bridge a reverse sample, count quiet time as movement, or accept
+        # two isolated velocity spikes without independent IMU AND LIO progress.
+        if along < -self.deadband:
+            self.turn_pulse = None
+        if along <= self.deadband:
+            return False
+        last = self.turn_pulse
+        self.turn_pulse = (arrival, turn, heading)
+        if last is None or self.forward != 1 or not 0 < arrival-last[0] <= TURN_PULSE_WINDOW:
+            return False
+        sign = math.copysign(1., self.demand)
+        if min(sign*(turn-last[1]), sign*(heading-last[2])) < math.radians(.5):
+            return False
+        self.pulse_pairs += 1
+        return True
+
+    def check(self, sample, previous, now, turn, heading):
         if not self.demand:
             return
         stamp, arrival = sample.clocks[0]
@@ -610,7 +638,8 @@ class MotionResponse:
             self.forward = self.forward + 1 if along > self.deadband else 0
             if self.reverse >= 2:
                 raise ValueError('MOTION_REVERSED')
-            if self.forward >= 2:
+            paired = self.axis == 2 and self._paired_turn(along, arrival, turn, heading)
+            if self.forward >= 2 or paired:
                 self.observed = True
                 self.deadline = arrival + RESPONSE_TIMEOUT
         # Once confirmed, a deliberate slow approach can fall below the deadband.
@@ -622,7 +651,8 @@ class MotionResponse:
 
     def result(self):
         return {'axis': 'yaw_rad_s' if self.axis else 'x_m_s', 'observed': self.observed,
-                'command': self.demand, 'measured': self.measured, 'reverse_samples': self.reverse}
+                'command': self.demand, 'measured': self.measured, 'reverse_samples': self.reverse,
+                'turn_pulse_pairs': self.pulse_pairs}
 
 
 class RelativeController:
@@ -643,7 +673,10 @@ class RelativeController:
         self.start = self.previous = sample
         self.dx = self.dy = self.turn = self.heading = self.peak_drift = 0.
         self.zero_since = None
-        self.stop_x = self.stop_age_ms = None
+        self.stop_x = self.stop_age_ms = self.stop_turn = None
+        self.guard_zero_at = None
+        self.turn_trace = deque(maxlen=24)
+        self.started_at = now
         self.approach_latency = APPROACH_S
         self.approach_speed = 0.
         self.settle_wait = None
@@ -661,12 +694,7 @@ class RelativeController:
             raise ValueError('NOT_STATIONARY')
 
     def _validate(self, sample, now):
-        if not sample.segment or len(sample.position) != 3 or len(sample.clocks) != 3:
-            raise ValueError('NO_CONTINUOUS_LIO')
-        if sample.segment != self.start.segment:
-            raise ValueError('LIO_SEGMENT_CHANGED')
-        if not all(math.isfinite(v) for v in (sample.yaw, *sample.position, *sample.velocity)):
-            raise ValueError('INVALID_FEEDBACK')
+        self._validate_feedback(sample, now)
         vx, vy, wz = sample.velocity
         speed = math.hypot(vx, vy)
         max_speed, max_yaw = (.10, .7) if self.angle else (.40, .3)
@@ -676,8 +704,17 @@ class RelativeController:
                 'wz_rad_s': wz, 'max_abs_wz_rad_s': max_yaw,
                 'speed_exceeded': speed > max_speed, 'yaw_rate_exceeded': abs(wz) > max_yaw,
                 'velocity_age_ms': round((now-sample.clocks[0][1])*1000, 1),
+                'elapsed_ms': round((now-self.started_at)*1000),
             }
             raise ValueError('UNEXPECTED_MOTION')
+
+    def _validate_feedback(self, sample, now):
+        if not sample.segment or len(sample.position) != 3 or len(sample.clocks) != 3:
+            raise ValueError('NO_CONTINUOUS_LIO')
+        if sample.segment != self.start.segment:
+            raise ValueError('LIO_SEGMENT_CHANGED')
+        if not all(math.isfinite(v) for v in (sample.yaw, *sample.position, *sample.velocity)):
+            raise ValueError('INVALID_FEEDBACK')
         for (ts, at), (prev, last) in zip(sample.clocks, self.previous.clocks):
             if not (ts > 0 and 0 <= now-at <= MAX_AGE and 0 <= ts-prev <= .4
                     and 0 <= at-last <= .4 and abs((ts-prev)-(at-last)) < .2):
@@ -688,6 +725,29 @@ class RelativeController:
             if abs((ts-ts0) - (at-at0)) > MAX_AGE:
                 raise ValueError('SOURCE_TIME_DRIFT')
 
+    def _trace_turn(self, sample, now):
+        self.turn_trace.append((round((now-self.started_at)*1000), round(self.command[2], 4),
+                                *(round(v, 4) for v in sample.velocity), round(math.degrees(self.turn), 3),
+                                round(math.degrees(self.heading), 3), round(self.dx, 4), round(self.dy, 4),
+                                *(round((now-at)*1000) for _, at in sample.clocks)))
+
+    def guard_stopped(self, now):
+        # Called only after a successful zero write. This fault is terminal.
+        self.guard_zero_at = now
+        self.command = ZERO
+        if self.stop_turn is None:
+            self.stop_turn = self.turn
+
+    def observe_guard_stop(self, sample, now):
+        """Read-only coast measurement. Never infer completion or restart a turn."""
+        if self.guard_zero_at is None or not 0 <= now-max(self.last_tick, self.guard_zero_at) <= .35:
+            raise ValueError('CONTROL_GAP')
+        self._validate_feedback(sample, now)
+        self._observe_pose(sample, now-self.last_tick)
+        self._trace_turn(sample, now)
+        self.previous, self.last_tick = sample, now
+        return now-self.guard_zero_at >= TURN_GUARD_OBSERVE or now >= self.deadline
+
     def result(self):
         diagnostics = {'motion_guard': self.motion_guard.copy()} if self.motion_guard else {}
         source = self.start.segment[0]
@@ -697,7 +757,14 @@ class RelativeController:
         if not self.angle:
             diagnostics.update(stop_x_m=self.stop_x, stop_pose_age_ms=self.stop_age_ms,
                                coast_x_m=None if self.stop_x is None else self.dx-self.stop_x)
+        else:
+            diagnostics.update(stop_angle_deg=None if self.stop_turn is None else math.degrees(self.stop_turn),
+                               coast_angle_deg=None if self.stop_turn is None else math.degrees(self.turn-self.stop_turn),
+                               turn_trace=list(self.turn_trace))
         stage = 'settled' if self.settled else 'settling' if self.zero_since is not None else 'tracking'
+        if self.guard_zero_at is not None:
+            stage = 'guard_stop'
+            diagnostics['guard_observed_ms'] = max(0, round((self.last_tick-self.guard_zero_at)*1000))
         return {**diagnostics, 'action': 'rotate' if self.angle else 'move',
                 'motion_response': self.response.result(),
                 'stage': stage, 'settled': self.settled, 'corrections': self.corrections, 'speed': self.speed,
@@ -751,13 +818,20 @@ class RelativeController:
         if self.zero_since is None:
             self.zero_since = now
             self.settle_wait = 'post_zero_feedback'
-            if not self.angle:
+            if self.angle:
+                self.stop_turn = self.turn
+            else:
                 self.stop_x = self.dx
                 self.stop_age_ms = round((now-sample.clocks[-1][1])*1000, 1)
             return ZERO
-        if now-self.zero_since >= SETTLE_TIMEOUT:
+        # Only finish an already open stable window at zero. Never start a
+        # new window or a correction during this bounded grace period.
+        grace = now-self.zero_since >= SETTLE_TIMEOUT
+        if grace and (self.settling is None or now-self.zero_since >= SETTLE_TIMEOUT+.6):
             raise ValueError('SETTLE_TIMEOUT')
         if not sample.stationary() or any(at <= self.zero_since for _, at in sample.clocks):
+            if grace:
+                raise ValueError('SETTLE_TIMEOUT')
             self.settle_wait = 'stationary_check' if not sample.stationary() else 'post_zero_feedback'
             self.settling = None
             return ZERO
@@ -768,6 +842,8 @@ class RelativeController:
                     or abs(self.turn-turn) > math.radians(.5)
                     or abs(_wrap(sample.position[2]-anchor.position[2])) > math.radians(.5)):
                 self.settle_wait = 'pose_changed'
+                if grace:
+                    raise ValueError('SETTLE_TIMEOUT')
                 self.settling = None
         if self.settling is None:
             self.settling = (sample, self.turn)
@@ -782,7 +858,7 @@ class RelativeController:
             raise ValueError('NO_MOTION_RESPONSE')
         if position_error > POSITION_TOLERANCE:
             # Only trim a longitudinal shortfall. Never chase lateral error.
-            if (not self.allow_trim or self.corrections >= 2 or position_error > .07
+            if (grace or not self.allow_trim or self.corrections >= 2 or position_error > .07
                     or self.remaining <= POSITION_TOLERANCE):
                 raise ValueError('FINAL_POSITION_ERROR')
             self.corrections += 1
@@ -797,14 +873,20 @@ class RelativeController:
         self.settled = True
         return None
 
-    def _track(self, dt):
+    def _track(self, dt, now):
         # Brake against projected remaining travel. Bound the effect of one noisy
         # derivative estimate to half the remaining distance; only _settle latches zero.
         projected = max(.5*self.remaining, self.remaining-self.approach_speed*self.approach_latency)
         if self.angle:
             cap = _zone_cap(self.remaining, ANGULAR_SLOW_ZONE, self.max_yaw_rate)
+            # Do not wind up the yaw request while the feet are repositioning.
+            # Keep one continuous target, not a chain of stop/restart commands.
+            sign = math.copysign(1., self.angle)
+            if (min(self.turn*sign, self.heading*sign) < .01 or now-self.last_progress > .4
+                    or math.hypot(*self.previous.velocity[:2]) >= .075):
+                cap = min(cap, TURN_START_CAP)
             rate = _profile(math.copysign(projected, self.angle), self.command[2], dt, cap,
-                            1.4, ANGULAR_ACCEL, ANGULAR_BRAKE, latency=self.approach_latency)
+                            1.4, TURN_ACCEL, ANGULAR_BRAKE, latency=self.approach_latency)
             return 0., 0., rate
         cap = _zone_cap(self.remaining, LINEAR_SLOW_ZONE, self.max_linear)
         if self.corrections:
@@ -818,6 +900,8 @@ class RelativeController:
 
     def step(self, sample, now):
         """Return (vx, vy, wz), None after a confirmed stop, or fail closed."""
+        if self.guard_zero_at is not None:
+            raise ValueError('UNEXPECTED_MOTION')
         if now >= self.deadline:
             raise ValueError('TIMEOUT')
         dt = now-self.last_tick
@@ -831,8 +915,10 @@ class RelativeController:
                 return ZERO
             self.started = True
         self._observe_pose(sample, dt)
+        if self.angle:
+            self._trace_turn(sample, now)
         if self.zero_since is None:
-            self.response.check(sample, self.previous, now)
+            self.response.check(sample, self.previous, now, self.turn, self.heading)
         self.previous, self.last_tick = sample, now
         goal, position = (self.angle, self.turn) if self.angle else (self.x, self.dx)
         self.remaining = abs(goal-position)
@@ -853,8 +939,16 @@ class RelativeController:
             return self._settle(sample, now)
         if self.remaining < self.best - .01:
             self.best, self.last_progress = self.remaining, now
+        if (not self.angle and self.response.observed and now-self.last_progress >= .8
+                and math.hypot(self.remaining, self.dy) <= POSITION_TOLERANCE
+                and 0 < abs(self.command[0]) <= .03):
+            # A crawl inside tolerance may be below the gait's useful speed.
+            # Stop and verify the final pose, never claim success from a stall.
+            self.allow_trim = False
+            self.command = ZERO
+            return self._settle(sample, now)
         if now-self.last_progress > 2.0:
             raise ValueError('NO_PROGRESS')
-        self.command = self._track(dt)
+        self.command = self._track(dt, now)
         self.response.track(self.command, now)
         return self.command

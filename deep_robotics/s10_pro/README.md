@@ -264,7 +264,9 @@ ground, unplugged, under supervision. The observed resting state 0 requires
 fresh low height and gait 0; unknown postures are rejected. Each missing
 step is sent once, in order, only after stable feedback. `status.stage` shows
 `stand_up`, `mode`, `gait`, `lio` or `ready`. Posture/setup has a 20 s budget;
-the subsequent LIO check has 30 s. Completion requires 1 s of post-setup poses
+after a stand-up sent by this action, a mode/gait stage may wait up to 10 s
+instead of 5 s for stationary feedback within that same budget. No command
+is repeated. The subsequent LIO check has 30 s. Completion requires 1 s of post-setup poses
 on one continuous segment within 1 cm and 0.5°. A service reply alone never
 completes preparation. Timeout, cancellation or lost feedback stops subsequent
 steps. `stop_move` cannot undo an already sent posture or setting command;
@@ -296,15 +298,33 @@ aborts a move (`LATERAL_DRIFT`). Rotation always commands X=Y=0. Measured radial
 not a physical travel limit; it cannot eliminate sensor delay or coasting.
 
 `motion_response` compares the preceding primary command with fresh
-`/MOTION_INFO` X or yaw rate. It requires two consecutive same-direction
+`/MOTION_INFO` X or yaw rate. Normally it requires two consecutive same-direction
 reports outside the standing deadband (0.03 m/s or 0.05 rad/s; with verified
-standing calibration, 0.015 m/s X residual or 0.02 rad/s). Two opposite
-reports abort (`MOTION_REVERSED`). Actual travel behind the starting pose by
+standing calibration, 0.015 m/s X residual or 0.02 rad/s). During a turn,
+two same-direction yaw pulses separated by quiet samples also count if within
+0.6 s, with no intervening opposite pulse and ≥0.5° of same-direction change
+on **both** IMU and LIO between pulses. `turn_pulse_pairs` counts these pairs,
+not physical footfalls. Two consecutive opposite reports abort (`MOTION_REVERSED`).
+Actual travel behind the starting pose by
 more than 5 cm or 3° aborts even with matching velocity (`POSE_REVERSED`).
 A missing or lost response for 1.5 s aborts (`NO_MOTION_RESPONSE`); after a
 confirmed response, deliberately sub-deadband approach commands still require
 pose progress but do not time out for low speed alone. A short move without
 confirmed response cannot pass or start a trim, even if the pose looks correct.
+
+Large turns keep one initial pose, accumulated angle and deadline across gait
+adjustments. The yaw ramp is 0.25 rad/s²; the rate cap is at most 0.08 rad/s
+until both headings advance by 0.01 rad, after 0.4 s without progress, or
+when reported horizontal speed reaches 0.075 m/s. A single report exceeding
+0.10 m/s or 0.70 rad/s still aborts immediately. Following that zero write,
+`guard_stop` keeps ownership for about 1.2 s of read-only coast observation,
+then reports `UNEXPECTED_MOTION`, never success or automatic resumption.
+Loss of feedback ends observation early. `stop_angle_deg` is the last accepted
+angle before zero and `coast_angle_deg` the change since that reading, not a
+confirmed final angle. `turn_trace` retains at most 24 observations as
+`[elapsed_ms, prior_yaw_command, vx, vy, wz, imu_deg, lio_deg, x_m, y_m,
+velocity_age_ms, imu_age_ms, pose_age_ms]` (rates in m/s or rad/s). A rejected
+speed report is in `motion_guard`, not counted as a validated pose.
 
 Acceptance returns an `action_id`. Wait for the ACP terminal `completed`,
 `cancelled` or `error`. The controller estimates closing speed from LIO X or
@@ -315,8 +335,12 @@ closing speed and delay. `stop_x_m` and
 `stop_pose_age_ms` describe the observation at that request; `coast_x_m` is
 the signed change since then, not a physical brake-distance measurement.
 The worker holds zero and requires at least 0.4 s of new, stationary feedback
-with stable poses (within 1 cm and 0.5° of the window start), within a 2 s
-settling deadline. On `SETTLE_TIMEOUT`, check `settle_wait` and `last_velocity`
+with stable poses (within 1 cm and 0.5° of the window start). The 2 s settling
+deadline permits up to 0.6 s more **at zero only** to finish an existing
+unbroken stationary window. A confirmed translation crawling at ≤0.03 m/s
+command inside the 5 cm position tolerance without another 1 cm of progress
+for 0.8 s stops for this same final check instead of pushing on. Neither path
+can trigger a trim. On `SETTLE_TIMEOUT`, check `settle_wait` and `last_velocity`
 (raw X, Y in m/s and yaw rate in rad/s) before considering another attempt.
 Success requires both position error ≤5 cm and IMU and LIO heading errors
 ≤3°. Error/cancel results may contain only the last validated pre-stop pose;

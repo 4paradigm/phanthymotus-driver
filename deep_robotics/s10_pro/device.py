@@ -116,7 +116,8 @@ def _notify_acp_async(action_id, status, result, tool_name):
         if tool_name == relative_move.NAME and isinstance(result, dict):
             fields = ('action', 'reason', 'stage', 'speed', 'x_m', 'angle_deg', 'actual_angle_deg', 'error_deg',
                       'actual_x_m', 'actual_y_m', 'error_m', 'stop_x_m', 'stop_pose_age_ms', 'coast_x_m',
-                      'peak_turn_drift_m', 'motion_guard', 'motion_response', 'settle_wait', 'last_velocity')
+                      'peak_turn_drift_m', 'motion_guard', 'motion_response', 'settle_wait', 'last_velocity',
+                      'stop_angle_deg', 'coast_angle_deg', 'guard_observed_ms', 'turn_trace')
             summary = {key: result[key] for key in fields if key in result}
             print(f'[relative] {action_id} {status} {json.dumps(summary, default=str)}', flush=True)
         try:
@@ -1527,6 +1528,12 @@ class S10MotionPlugin:
                 return
             sample = relative_move.feedback(self, controller.trial_bias)
             now = time.monotonic()
+            if controller.guard_zero_at is not None:
+                if controller.observe_guard_stop(sample, now):
+                    self._end_relative('error', 'UNEXPECTED_MOTION')
+                else:
+                    command['next_send'] = now + .1
+                return
             velocity = controller.step(sample, now)
             if velocity is not None:
                 vx, vy, wz = velocity
@@ -1540,7 +1547,22 @@ class S10MotionPlugin:
                 command['next_send'] = now + .1
                 return
         except Exception as exc:
-            self._end_relative('error', str(exc))
+            reason = str(exc)
+            if isinstance(controller, relative_move.RelativeController) and controller.angle:
+                if controller.guard_zero_at is not None:
+                    reason = f'UNEXPECTED_MOTION; observation: {reason}'
+                elif reason == 'UNEXPECTED_MOTION' and controller.motion_guard is not None:
+                    # First stop immediately. Keep base ownership only for a short
+                    # read-only coast measurement; this action can never resume.
+                    try:
+                        self._relative_zero()
+                    except Exception as stop_exc:
+                        reason = f'UNEXPECTED_MOTION; first zero failed: {stop_exc}'
+                    else:
+                        controller.guard_stopped(time.monotonic())
+                        command['next_send'] = controller.guard_zero_at + .1
+                        return
+            self._end_relative('error', reason)
             return
         self._end_relative('completed', 'target_settled')
 
