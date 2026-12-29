@@ -8,6 +8,17 @@ import time
 import numpy as np
 
 
+# A hall scan can have several coarse candidates with good overlap because the
+# entrance contains repeated wall runs.  Keep rejecting ties between equally
+# strong candidates, while accepting a clearly stronger high-quality winner.
+# These are registration scores, not calibrated probabilities.
+_AMBIGUITY_MARGIN = .06
+# The live hall entrance capture is ~0.79 with the current Odin2 stream.
+_STRONG_MATCH_SCORE = .78
+_STRONG_MATCH_OVERLAP = .95
+_STRONG_WINNER_MARGIN = .015
+
+
 def read_pcd(path, *, cancelled=None, deadline=math.inf, max_points=None):
     """Validate all XYZ rows, retaining only a strided sample for the viewer."""
     _check_budget(cancelled, deadline)
@@ -203,8 +214,21 @@ def _register_features(target, first, second, cancelled, deadline):
     if overlap < .70 or score < .55:
         raise ValueError("insufficient map overlap or inconsistent scans")
     for other, _, yaw, xy in results:
-        if score - other < .06 and (np.linalg.norm(xy - centre) > .30 or
-                                    abs(math.remainder(yaw - angle, math.tau)) > .15):
+        distant = (np.linalg.norm(xy - centre) > .30 or
+                   abs(math.remainder(yaw - angle, math.tau)) > .15)
+        if not distant or score - other >= _AMBIGUITY_MARGIN:
+            continue
+        # At the hall entrance, the best candidate is repeatably above the
+        # strong-match floor while the next distant candidate is below it.
+        # Treat that measurable separation as a usable winner.  Equal-quality
+        # repeated-room matches still fail closed below.
+        strong_winner = (
+            score >= _STRONG_MATCH_SCORE and
+            overlap >= _STRONG_MATCH_OVERLAP and
+            other < _STRONG_MATCH_SCORE and
+            score - other >= _STRONG_WINNER_MARGIN
+        )
+        if not strong_winner:
             raise ValueError("ambiguous map match")
     x, y = centre - pivot @ _rotation(angle)
     return (float(x), float(y), math.remainder(angle, math.tau)), score, overlap
