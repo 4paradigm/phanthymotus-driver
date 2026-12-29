@@ -142,6 +142,10 @@ class Plugin:
             result["preset_vendor_certified"] = False
         return result
 
+    def start(self):
+        """DriverBundle lifecycle: same reply as the ``start`` action."""
+        return self.dispatch("start", {})
+
     def stop(self):
         self._control.stop()
 

@@ -295,6 +295,10 @@ class Plugin:
         action_id = str(args.get("action_id") or f"hand_control_{action}_{int(time.time() * 1000)}")
         return self._start_motion(command, action, action_id)
 
+    def start(self):
+        """DriverBundle lifecycle: same reply as the ``start`` action."""
+        return self.dispatch("start", {})
+
     def stop(self):
         self._stop("driver_shutdown")
 

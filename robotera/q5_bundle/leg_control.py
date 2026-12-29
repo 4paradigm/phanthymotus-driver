@@ -325,6 +325,10 @@ class Plugin:
             return self._stop("command")
         return None
 
+    def start(self):
+        """DriverBundle lifecycle: same reply as the ``start`` action."""
+        return self.dispatch("start", {})
+
     def stop(self):
         self._stop("driver_shutdown")
 

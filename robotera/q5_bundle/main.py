@@ -23,6 +23,28 @@ except ImportError as _e:  # running outside the container image
     import sys as _sys
     _sys.stderr.write(f"[bundle] logsafe unavailable ({_e}); stdout unprotected\n")
 
+# Separate guard: a broken vendor_runtime must never skip logsafe.install()
+# above, which has to run before anything prints.
+try:
+    from common.vendor_runtime import DriverBundle, marked_strings
+except ImportError as _e:  # running outside the container image
+    import sys as _sys
+    _sys.stderr.write(f"[bundle] vendor_runtime unavailable ({_e}); "
+                      "no reply marks, plain bundle fallback\n")
+
+    def marked_strings(value):
+        """No common/ on the path: no card here can mark a reply."""
+        return []
+
+    class DriverBundle:  # pragma: no cover - only without common/
+        """Minimal stand-in so the module still imports outside the image."""
+
+        def __init__(self, plugins):
+            self.plugins = list(plugins)
+
+        def action_response_sent(self, action_id):
+            return None
+
 
 import importlib
 import json
@@ -37,7 +59,6 @@ from pathlib import Path
 
 import yaml
 
-from control_contract import prepare_call_args
 
 _HAS_ROS2 = False
 
@@ -69,59 +90,30 @@ def _resolve_namespace(cfg: dict) -> str:
     return re.sub(r"[^a-zA-Z0-9_]", "_", socket.gethostname())
 
 
-class Q5Bundle:
-    """按 config 装配启用的卡片；对外提供 tools 列表与 dispatch。"""
+class Q5Bundle(DriverBundle):
+    """按 config 装配启用的卡片；对外提供 tools 列表与 dispatch。
+
+    The whole bundle protocol (start_all / stop_all / get_all_tools / dispatch
+    and the response-mark hook that releases an admitted recording) comes from
+    ``common.vendor_runtime.DriverBundle``.  The base ``dispatch`` adds
+    ``_tool_name`` to the arguments; every Q5 card reads parameters with
+    ``args.get(...)`` and ignores that key.
+    """
 
     def __init__(self, cfg, namespace, executor, client):
-        self._plugins = []
+        plugins = []
         pc = cfg.get("plugins", {}) or {}
         for card, conf in pc.items():
             if not (isinstance(conf, dict) and conf.get("enabled")):
                 continue
             try:
                 mod = importlib.import_module(card)
-                self._plugins.append(mod.make_plugin(conf, namespace, executor, client))
+                plugins.append(mod.make_plugin(conf, namespace, executor, client))
             except Exception as e:
                 print(f"[bundle] 卡 '{card}' 加载失败，跳过: {e}", flush=True)
-        print(f"[bundle] {len(self._plugins)} plugins: {[type(p).__module__ for p in self._plugins]}", flush=True)
-
-    def start_all(self):
-        for i, p in enumerate(self._plugins):
-            start = getattr(p, "start", None)
-            if not callable(start):
-                continue
-            try:
-                start()
-            except Exception as e:
-                print(f"[bundle] Plugin {i} ({type(p).__module__}) start() FAILED: {e}", flush=True)
-        print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
-
-    def stop_all(self):
-        for p in self._plugins:
-            stop = getattr(p, "stop", None)
-            if not callable(stop):
-                continue
-            try:
-                stop()
-            except Exception:
-                pass
-        print("[bundle] All plugins stopped")
-
-    def get_all_tools(self):
-        tools = []
-        for p in self._plugins:
-            tools.extend(p.get_tools() if hasattr(p, "get_tools") else [p.get_tool()])
-        return tools
-
-    def dispatch(self, tool_name, args):
-        for p in self._plugins:
-            for tool_def in (p.get_tools() if hasattr(p, "get_tools") else [p.get_tool()]):
-                if tool_def["name"] == tool_name:
-                    call_args = prepare_call_args(tool_def, args)
-                    action = call_args.pop("action", tool_name)
-                    return p.dispatch(action, call_args)
-        return None
-
+        super().__init__(plugins)
+        print(f"[bundle] {len(self.plugins)} plugins: {[type(p).__module__ for p in self.plugins]}",
+              flush=True)
 
 _bundle = None
 
@@ -215,7 +207,15 @@ def make_handler():
                     if result is None:
                         err(-32601, f"Unknown tool: {name}")
                     else:
-                        ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        # A card may mark a string to say "tell me when this
+                        # reply is out": an admitted recording holds its ACP
+                        # completion until Agent Core has seen its action_id.
+                        marked = marked_strings(result)
+                        try:
+                            ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        finally:
+                            for action_id in marked:
+                                _bundle.action_response_sent(action_id)
                 else:
                     err(-32601, f"Method not found: {method}")
             except Exception as e:

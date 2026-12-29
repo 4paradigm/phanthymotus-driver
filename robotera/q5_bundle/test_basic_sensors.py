@@ -458,14 +458,6 @@ class Q5BasicSensorTests(unittest.TestCase):
         base_schema = base_drive.Plugin({}, "test", None, _Client()).get_tool()["inputSchema"]
         self.assertIn("duration_s", base_schema["properties"])
 
-    def test_bundle_preserves_direct_control_arguments(self):
-        unchanged = control_contract.prepare_call_args(
-            {"inputSchema": {"x-is-dangerous": True}}, {"action": "move"},
-        )
-        normal = control_contract.prepare_call_args({"inputSchema": {}}, {"action": "info"})
-        self.assertEqual(unchanged, {"action": "move"})
-        self.assertEqual(normal, {"action": "info"})
-
     def test_vision_capture_records_video_asynchronously_with_acp_completion(self):
         class CameraWorker:
             _running = True
@@ -479,21 +471,23 @@ class Q5BasicSensorTests(unittest.TestCase):
         notifications = []
         original_notify = vision_capture._acp_notify
 
-        def fake_record(requested, cancel_event, active=None):
-            del active
-            self.assertEqual(requested, 5)
-            self.assertFalse(cancel_event.is_set())
+        plugin._recorder._response_timeout_s = 0.2
+
+        def fake_record(session):
+            self.assertEqual(session.duration_s, 5)
+            self.assertFalse(session.cancelled)
             started.set()
             self.assertTrue(release.wait(1))
             return {"ok": True, "media_type": "video", "file_path": "/tmp/test.mp4"}
 
         vision_capture._acp_notify = lambda *args: notifications.append(args)
-        plugin._record_video = fake_record
+        plugin._record = fake_record
         try:
             queued = plugin.dispatch("record_video", {"duration_s": 5})
             self.assertTrue(queued["ok"])
             self.assertEqual(queued["state"], "queued")
             self.assertTrue(queued["action_id"].startswith("vision_capture_record_video_"))
+            plugin.response_sent(queued["action_id"])
             self.assertTrue(started.wait(1))
             duplicate = plugin.dispatch("record_video", {"duration_s": 5})
             self.assertEqual(duplicate["code"], "RECORD_IN_PROGRESS")
@@ -505,7 +499,7 @@ class Q5BasicSensorTests(unittest.TestCase):
         finally:
             release.set()
             vision_capture._acp_notify = original_notify
-        self.assertEqual(notifications[0][0], queued["action_id"])
+        self.assertEqual(notifications[0][0], str(queued["action_id"]))
         self.assertEqual(notifications[0][1], "completed")
         self.assertEqual(notifications[0][3], "vision_capture")
         schema = plugin.get_tool()["inputSchema"]
