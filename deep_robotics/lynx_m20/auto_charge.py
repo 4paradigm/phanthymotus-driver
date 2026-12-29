@@ -14,6 +14,10 @@ _IDLE = ("idle", "ended", "failed")
 _CONTROLLER_FRESH_S = 3
 
 
+class FeedbackGap(RuntimeError):
+    """A controller report has expired or is missing after disconnect."""
+
+
 def _ack_codes(body):
     items = body.get("Items")
     if not isinstance(items, dict):
@@ -43,6 +47,7 @@ class AutoCharge:
         self.sample = None, []
         self._timer = self._start_error = self._publish_error = None
         self.submitted_at = self.error = None
+        self._resume_phase = None
 
     def _pending(self, command, stamp):
         # A newer acknowledgement invalidates idle reports from before that command.
@@ -148,7 +153,7 @@ class AutoCharge:
     def _report(self, cmd, field):
         stamp, data = self.native.report(1002, cmd)
         if stamp is None or not 0 <= self.clock() - stamp <= _CONTROLLER_FRESH_S:
-            raise RuntimeError(f"stale or missing push 1002/{cmd}")
+            raise FeedbackGap(f"stale or missing push 1002/{cmd}")
         body = data["PatrolDevice"]
         if (body["Type"], body["Command"]) != (1002, cmd):
             raise ValueError("invalid pushed report")
@@ -294,6 +299,7 @@ class AutoCharge:
     def _execute(self, action, transport):
         value, pending, label = _COMMANDS[action]
         if self._check(action) == 3:
+            self._resume_phase = None
             self.phase, self.error, self.submitted_at = "exiting", None, None
             return
         sent = False
@@ -304,6 +310,8 @@ class AutoCharge:
                 raise RuntimeError("机器人正在退桩，未重复发送指令")
             if action == "dock":
                 self.attempt, self.dock_observed, self.sample = 1, False, (None, [])
+            # An ambiguous new write must never inherit a recoverable read gap.
+            self._resume_phase = None
             self.phase, self.error, self.submitted_at = "unknown", None, self.clock()
             sent = True
 
@@ -341,8 +349,12 @@ class AutoCharge:
                 and sum(currents) * self.sign > 0)
 
     def _next_phase(self, activity):
-        if activity == "unknown" and self.submitted_at is not None:
-            return "unknown"  # An uncertain write cannot be cleared by passive feedback.
+        if activity == "unknown" and self._resume_phase is not None:
+            # Re-run the original phase checks under the chassis lock. Never resend.
+            self.phase, self._resume_phase, self.error = self._resume_phase, None, None
+            activity = self.phase
+        elif activity == "unknown" and self.submitted_at is not None:
+            return "unknown"  # Unconfirmed writes and safety faults stay locked.
         if activity == "external":
             self.raw.clear()
         if activity in ("external", "unknown"):
@@ -413,12 +425,17 @@ class AutoCharge:
                 self.sample = sample
             activity = self._activity()
             if self.done.is_set() and activity:
+                self._resume_phase = None
                 self.phase, self.error = "unknown", self.error or "shutdown: check dock onsite"
             elif advance and activity not in (None, "pending", "stale_external"):
                 try:
                     self.phase = self._next_phase(activity)
                     if self.phase in _IDLE:
                         self.submitted_at, activity = None, self._activity()
+                except FeedbackGap as exc:
+                    if self.phase in ("docking", "verifying", *_CHARGING, *_EXIT, "reset_request"):
+                        self._resume_phase = self.phase
+                    self.phase, self.error = "unknown", str(exc)
                 except Exception as exc:
                     self.phase, self.error = "unknown", str(exc)
             return self._state(activity, issue)
@@ -442,6 +459,8 @@ class AutoCharge:
             result["message"] = "进桩指令已受理，尚未确认进桩"
         elif phase == "exiting":
             result["message"] = "机器人正在退桩"
+        elif phase == "unknown" and self._resume_phase is not None:
+            result["message"] = "底盘反馈中断，保持互锁，等待新反馈后重新核验"
         elif phase == "cancelled_request":
             result["message"] = "退桩指令已受理，等待机器人上报新状态"
             if report and not self._awaiting_feedback():

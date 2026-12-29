@@ -596,7 +596,75 @@ class TestDirectDock:
         else:
             self.card.stop()
         assert self.card.busy and self.card.phase == "unknown"
+        if fault == "stale":
+            assert self.update(1)["phase"] == "docking"
+            assert self.card.error is None
         assert self.request.call_args_list == [DOCK]
+
+    @pytest.mark.parametrize("cmd", [6, 7, None])
+    def test_confirmed_charge_recovers_after_feedback_gap(self, cmd):
+        self.run("dock")
+        self.card.sample = self.now, [1, 1]
+        assert self.update(2)["phase"] == "charging"
+        if cmd is None:
+            self.nodes.native._close_tcp()
+        else:
+            original = self.nodes.native.report
+            def gap(typ, command):
+                stamp, payload = original(typ, command)
+                return (self.now - 4, payload) if (typ, command) == (1002, cmd) else (stamp, payload)
+            with patch.object(self.nodes.native, "report", side_effect=gap):
+                assert self.card.tick()["phase"] == "unknown"
+                assert self.card.tick()["busy"]
+        if cmd is None:
+            assert self.card.tick()["phase"] == "unknown"
+        self.now += 4
+        assert self.update(2)["phase"] == "evidence_lost"
+        self.card.sample = self.now, [1, 1]
+        result = self.update(2)
+        assert result["phase"] == "charging" and result["busy"]
+        assert result["error"] is None and result["attempt"] == 1
+        assert not self.update(0)["busy"]
+        assert self.request.call_args_list == [DOCK]
+
+    @pytest.mark.parametrize("action", ["cancel", "reset"])
+    def test_confirmed_recovery_waits_for_idle_after_gap(self, action):
+        self.basic["Charge"] = 2 if action == "cancel" else 0
+        self.run(action, confirm=True)
+        self.now += 4
+        assert self.card.tick()["phase"] == "unknown"
+        assert self.update(3)["busy"]
+        assert not self.update(0)["busy"]
+        self.request.assert_called_once()
+
+    def test_estop_after_gap_never_passively_releases_guard(self):
+        self.run("dock")
+        self.update(1)
+        self.now += 4
+        assert self.card.tick()["phase"] == "unknown"
+        self.basic["HES"] = 1
+        assert self.update(1)["phase"] == "unknown"
+        self.basic["HES"] = 0
+        assert self.update(0)["busy"]
+        assert self.request.call_args_list == [DOCK]
+
+    def test_unknown_exit_write_overrides_read_gap(self):
+        self.run("dock")
+        self.update(1)
+        self.now += 4
+        assert self.card.tick()["phase"] == "unknown"
+        self.request.side_effect = TimeoutError()
+        with pytest.raises(RuntimeError):
+            self.run("cancel")
+        assert self.update(0)["phase"] == "unknown"
+        assert self.card.busy
+
+    def test_stale_before_first_progress_keeps_pending_dock(self):
+        self.run("dock")
+        self.now += 4
+        self.card.tick()
+        assert self.update(0)["phase"] == "docking"
+        assert self.card.busy
 
     @pytest.mark.parametrize("hes,charge,error", [(1, 0, "E-stop"), (0, 4, "Charge=4")])
     def test_exit_fault_keeps_guard(self, hes, charge, error):

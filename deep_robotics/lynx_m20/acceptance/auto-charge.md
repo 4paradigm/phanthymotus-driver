@@ -1,6 +1,8 @@
 # M20 Pro 桩前充电实机验证记录表
 
-**部分验证。** [2026-12-29 实机日志与 11 次回读](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8187147164) 对应团队山猫 M20 Pro、提交 `b1793c8b`、[镜像 release.261229.3a2eb7b](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8186456585)。容器于北京时间 21:23:11 启动，容器内 auto_charge.py 的 SHA-256 与该提交一致。该次记录没有设备序号、确切固件版本、仓库 digest 或操作员信息。后续代码改动仍待同版复测。
+**最新实测基线。** [2026-12-29 团队山猫 M20 Pro 实机日志与仪表盘采样](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8188474065) 对应 `224768d4`、[镜像 release.261229.2f37dc2](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8188265012)。北京时间 22:12:17 启动。容器内 auto_charge.py 与该提交逐文件校验一致。下述时间均来自驱动阶段日志，不包含未记录的原始请求参数。反馈中断恢复改动尚未上机。
+
+**上一版记录。** [2026-12-29 实机日志与 11 次回读](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8187147164) 对应团队山猫 M20 Pro、提交 `b1793c8b`、[镜像 release.261229.3a2eb7b](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8186456585)。容器于北京时间 21:23:11 启动，容器内 auto_charge.py 的 SHA-256 与该提交一致。该次记录没有设备序号、确切固件版本、仓库 digest 或操作员信息。后续代码改动仍待同版复测。
 
 部署前逐台核实 BMS 充电电流极性。该机观察到正向电流，使用 `current_sign: 1`。极性相反时应配置 `-1`。确认现场急停与独占控制条件，禁止根据上一台机器的读数推定其他设备的极性。
 
@@ -10,10 +12,11 @@
 
 | 项目 | 核验内容 | 观察与日志 |
 | --- | --- | --- |
-| 进桩 | 桩前确认后进桩，记录 Charge 变化、充电标志和净电流，核对 charging | b1793c8b 部分验证。21:24:18 因 MotionState=0 拒绝进桩。21:24:48.894 原厂 2/24 回执 ErrorCode=0。21:29:29–50 两组采样均为 Charge=2、HES=0、MotionState=4、attempt=1，双槽 SOC 98%/98%。5 次 charging，净电流 +0.45～+1.13 A；6 次 evidence_lost，其中 3 次电流为零，3 次数据过期。未记录首次达到 Charge=2 的时刻。 |
+| 进桩 | 桩前确认后进桩，记录 Charge 变化、充电标志和净电流，核对 charging | 224768d4 于 22:16:17.538 进入 docking，22:16:47.098 进入 verifying，22:16:54.086 进入 charging，耗时约 36.55 秒。22:17:40–44 五次采样 Charge=2、HES=0、MotionState=4，三次 charging、两次 evidence_lost，末次双槽 +0.73/+1.07 A。 |
+| 进桩（历史） | 前一版本的姿态拦截及电流证据 | b1793c8b 部分验证。21:24:18 因 MotionState=0 拒绝进桩。21:24:48.894 原厂 2/24 回执 ErrorCode=0。21:29:29–50 两组采样均为 Charge=2、HES=0、MotionState=4、attempt=1，双槽 SOC 98%/98%。5 次 charging，净电流 +0.45～+1.13 A；6 次 evidence_lost，其中 3 次电流为零，3 次数据过期。未记录首次达到 Charge=2 的时刻。 |
 | 互锁 | 进桩、充电、退桩期间检查运动、导航、定位和休眠被拒绝，确认无下游写入。使用隔离输出检查危险指令 | 待测 |
-| 退桩 | 分别记录 cancel 与旧卡 stop_charging，确认后方净空、实际离桩、新空闲反馈及互锁释放时间 | 待测 |
+| 退桩 | 分别记录 cancel 与旧卡 stop_charging，确认后方净空、实际离桩、新空闲反馈及互锁释放时间 | 224768d4 于 22:13:48.902 进入 cancelled_request，22:13:50.084 进入 exiting，22:14:04.109 回到 idle，约 15.21 秒。日志未区分调用入口，双入口分别复测和物理净空确认仍待补。 |
 | 复位 | 仅在符合原厂复位条件时验证两个入口的确认与空闲反馈，记录复位后状态 | 待测 |
 | 急停与恢复 | 按现场急停验证流程记录锁存、HES 变化、现场解除、rearm 及恢复后的互锁状态 | 现场反馈使用遥控器急停。已记录姿态拦截，未采集急停瞬间 HES 或 rearm 回执，全流程待测。 |
-| 可选起立 | 受监护验证遥控器及软件急停解除后 rearm 的两种调用。核对不勾选不动，勾选起立仅一次 2/22，随后收到新的 MotionState=17 才释放互锁，不自动进桩 | 待测 |
+| 可选起立 | 受监护验证遥控器及软件急停解除后 rearm 的两种调用。核对不勾选不动，勾选起立仅一次 2/22，随后收到新的 MotionState=17 才释放互锁，不自动进桩 | 224768d4 于 22:14:58.307 进入 standing_up，22:15:02.073 回到 idle，约 3.77 秒。按该版代码推断收到新 MotionState=17，未保存原始帧。75.47 秒后出现独立进桩请求。急停来源和两种调用的完整对照仍待测。 |
 | 通信异常 | 隔离输出验证反馈过期、回执超时和断线期间不自动重发、不误解锁 | 待测 |
