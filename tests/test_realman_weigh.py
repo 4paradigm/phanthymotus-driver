@@ -510,8 +510,11 @@ class CardTests(unittest.TestCase):
             self.assertFalse(lock.locked())
 
     def test_invalid_speed_returns_error(self):
-        for limit in (0, 101, 3.9, "3.9", True):
+        for limit in (0, -5, 101, 3.9, "3.9", "10%", True):
             self.card.safety["max_speed_percent"] = limit
+            speed = self.card.get_tool()["configSchema"]["properties"]["speed_percent"]
+            self.assertTrue(speed["readOnly"])
+            self.assertIn("safety.max_speed_percent", speed["description"])
             for action in ("read", "info"):
                 self.assertEqual(self.card.dispatch(action, {})["code"], "preflight_failed")
 
@@ -551,7 +554,15 @@ class CardTests(unittest.TestCase):
 
                 t.cycle.side_effect = transfer
                 t.set_stage.side_effect = events.append
-                status = cycle.run()
+
+                def confirm_close(*args, **kwargs):
+                    cycle.motion.deadline = 0
+                    return True
+
+                t.gripper.wait_for_position.side_effect = confirm_close
+                self.card._active = cycle
+                self.card._worker(cycle)
+                status = self.card._last_job["status"]
                 self.assertTrue(cycle.result["returned"])
                 self.assertEqual(events[:5], ["observe", "move_to_pick", "pick", "place", "return"])
                 if error:
@@ -561,6 +572,8 @@ class CardTests(unittest.TestCase):
                     t.gripper.move.assert_not_called()
                 else:
                     self.assertEqual(status, "completed")
+                    self.assertTrue(cycle.finished)
+                    self.assertEqual(self.card.dispatch("read", {"action_id": cycle.action_id})["mass_g"], 71.4)
                     self.assertEqual(cycle.result["state"], "completed")
                     self.assertEqual(events[5:], ["close_empty", "finished"])
                     t.gripper.move.assert_called_once_with(0)

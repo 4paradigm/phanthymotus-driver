@@ -264,12 +264,15 @@ class _Cycle(MotionJob):
             # Preserve the verified reading separately if the final close fails.
             self.result["measurement"] = dict(measured, object=self.target, action_id=self.action_id)
             self._close_empty()
-        self.motion.check_cancel()
-        t.set_stage("finished")
-        self.result.update(t.progress(), recovery_required=False, object_position_verified=False)
-        self.result.update(measured)
-        self.result.pop("measurement", None)
-        self.result["ok"] = self.result["valid"]
+        with self.card._lock:
+            if self.cancel.is_set():
+                raise MeasurementError("cancelled", "称重已取消")
+            t.set_stage("finished")
+            self.result.update(t.progress(), recovery_required=False, object_position_verified=False)
+            self.result.update(measured)
+            self.result.pop("measurement", None)
+            self.result["ok"] = self.result["valid"]
+            self.finished = True
         return "completed" if self.result["ok"] else "error"
 
     def fail(self, exc):
@@ -381,8 +384,11 @@ class WeighPlugin(MotionRunner):
             "task_done 的 summary 必须原样使用本次 read 返回的 summary，不改写、不追加说明。",
             schema, topic_in=self.inputs.topics())
         with self._lock:
-            definition["configSchema"] = {"type": "object", "properties": self._motion_properties(),
-                                          "additionalProperties": False}
+            try:
+                properties = self._motion_properties()
+            except ValueError as exc:
+                properties = {"speed_percent": {"type": "integer", "readOnly": True, "description": str(exc)}}
+            definition["configSchema"] = {"type": "object", "properties": properties, "additionalProperties": False}
         return definition
 
     def _prepare(self, config, cancel):
