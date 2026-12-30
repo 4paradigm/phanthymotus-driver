@@ -11,7 +11,7 @@ PARTS = ("arm_l", "arm_r")
 WRISTS = ("LINK_WRIST_END_L", "LINK_WRIST_END_R")
 SHAPES = ("circle", "square", "triangle", "heart", "figure8", "custom", "hold")
 SIZE_CM = (2, 30)
-SPEED_SCALE = (.5, 2.)
+SPEED_SCALE = (.5, 4.)
 MAX_SECONDS = 100
 _DRAW = ("left", "right", "left_outline", "right_outline", "size_cm", "left_size_cm", "right_size_cm")
 _PATH = ("points_cm", "origin")
@@ -60,8 +60,12 @@ def add_tools(tool):
         "size_cm": {**size, "default": 8, "description": "共用尺寸，厘米。圆填直径，方填边长，其他图形填外框长边"},
         "left_size_cm": {**size, "description": "覆盖左臂的 size_cm"},
         "right_size_cm": {**size, "description": "覆盖右臂的 size_cm"},
-        "speed_scale": {"type": "number", "minimum": SPEED_SCALE[0], "maximum": SPEED_SCALE[1], "default": 1.,
-                        "description": "双臂同步倍速，半速填 0.5，快 25% 填 1.25。准备动作保持原速"},
+        "speed_scale": {
+            "type": "number", "minimum": SPEED_SCALE[0], "maximum": SPEED_SCALE[1], "default": 1.,
+            "description": (
+                f"双臂同步，{SPEED_SCALE[0]:g}–{SPEED_SCALE[1]:g} 倍连续可调。半速填 0.5，快 25% 填 1.25，"
+                "三倍半填 3.5，四倍速填 4。绘图或路径目标时长为同一动作的 1 倍时长除以倍速，准备阶段时长不变。"),
+        },
         "laps": {"type": "integer", "minimum": 1, "maximum": 5,
                  "description": "圈数，draw 默认 3，follow_path 默认 1，开放路径仅 1 圈"},
         "points_cm": _point_schema((2, 25), 6, -15, 15,
@@ -77,6 +81,9 @@ def add_tools(tool):
     props["action"]["oneOf"] = [
         {"const": name, "title": takeover if name == "confirm_takeover" else name} for name in actions
     ]
+    timing = (
+        "仅预览时传 preview=true。检查 speed_limited，若限速则告知用户计划倍速 planned_speed_scale "
+        "和预计总时长 duration_s，闭合轨迹另报单圈时长 lap_duration_s。")
     # Only x-action-params entries become agent tools. Keep gear and takeover manual.
     schema["x-action-params"].update({
         "info": {"params": [], "readOnly": True, "description": "查看运行模式和接管状态"},
@@ -92,14 +99,15 @@ def add_tools(tool):
                 "例如只让右手画边长 12 厘米的方形，半速两圈，传 left=hold、right=square、size_cm=12、"
                 "speed_scale=0.5、laps=2。左右大小不同时分别传 left_size_cm 和 right_size_cm。"
                 f"准备和所有圈数一次完成，整段限 {MAX_SECONDS} 秒。不要擅自改变尺寸、倍速或圈数。"
-                "仅预览时传 preview=true。若 speed_limited 为真，报告计划倍速和单圈时长。"),
+                + timing),
         },
         "follow_path": {
             "params": [*_PATH, *_SHARED], "required": ["points_cm"],
             "description": (
                 "按用户指令规划两侧腕端连续路径，一次传完整二维数组。LINK_WAIST_YAW 系 +x 前、+y 左、+z 上。"
                 "每行一对同步控制点，未移动的手填三个零。闭合路径末行回零。例如只让左腕上移 2 厘米，"
-                "传 [[0,0,0,0,0,0],[0,0,2,0,0,0]]。用户要求先抬起双臂时可指定 origin=ready。"),
+                "传 [[0,0,0,0,0,0],[0,0,2,0,0,0]]。用户要求先抬起双臂时可指定 origin=ready。"
+                + timing),
         },
     })
     schema["x-completion"] = {"actions": ["draw", "follow_path"], "timeout": 120}

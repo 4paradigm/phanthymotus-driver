@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 
 from arm_actions import add_tools
-from arm_paths import MARGIN
+from arm_paths import IK_ACCEL, IK_JERK, IK_SPEED, MARGIN, MAX_STEP
 from arm_playback import LocalMotion
 from common.control import ControlSink, parse_descriptor
 from control import (
@@ -36,9 +36,15 @@ def _positive(cfg, key, default, ceiling):
     return value
 
 
-def build_descriptor(cfg):
-    hz = _positive(cfg, "expected_hz", 30, 100)
-    speed = _positive(cfg, "max_speed_rad_s", 0.5, 1.0)
+def build_descriptor(cfg, *, standalone=False):
+    if standalone:
+        # Only the preflighted planner can use this private sink. The public
+        # descriptor and the externally negotiated stream keep their old limits.
+        hz = _positive(cfg, "control_rate_hz", 100, 100)
+        speed = min(_positive(cfg, "ik_max_speed_rad_s", IK_SPEED, IK_SPEED), MAX_STEP * hz)
+    else:
+        hz = _positive(cfg, "expected_hz", 30, 100)
+        speed = _positive(cfg, "max_speed_rad_s", 0.5, 1.0)
     velocities = [min(speed, T800_JOINT_VELOCITY_LIMITS[i]) for i in ARMS]
     return {
         "control_interface": "motus.control/1", "mode": "joint_position",
@@ -98,6 +104,10 @@ class ArmServoPlugin:
             raise ValueError("control_rate_hz must cover expected_hz")
         self._raw["rate"]["max_hz"] = self._hz
         self._descriptor = parse_descriptor(self._raw)
+        self._ik_raw = build_descriptor(cfg, standalone=True)
+        self._ik_descriptor = parse_descriptor(self._ik_raw)
+        self._ik_accel = _positive(cfg, "ik_max_accel_rad_s2", IK_ACCEL, IK_ACCEL)
+        self._ik_jerk = _positive(cfg, "ik_max_jerk_rad_s3", IK_JERK, IK_JERK)
         self._feedback_ms = _positive(cfg, "feedback_timeout_ms", 200, 200)
         self._hold_ms = _positive(cfg, "hold_ms", 200, 500)
         self._lead = _positive(cfg, "max_lead_rad", 0.08, 0.2)
@@ -263,7 +273,7 @@ class ArmServoPlugin:
 
     def _new_sink(self):
         return ControlSink(
-            self._descriptor, self._stage,
+            self._ik_descriptor if self._local else self._descriptor, self._stage,
             clock=lambda: self._clock() * 1000,
             wall_clock=lambda: self._wall() * 1000,
             min_stamp_ms=int(self._wall() * 1000),
@@ -382,6 +392,9 @@ class ArmServoPlugin:
             "control_interface": copy.deepcopy(self._raw),
             "control_rate_hz": self._hz, "thread_alive": bool(self._thread and self._thread.is_alive()),
             "reserved": self.motion_active(),
+            "ik_limits": {"max_speed_rad_s": max(self._ik_descriptor.max_velocity),
+                          "max_step_rad": max(self._ik_descriptor.max_delta_per_step),
+                          "max_accel_rad_s2": self._ik_accel, "max_jerk_rad_s3": self._ik_jerk},
             "actual": self._actual, "stamp_ms": self._stamp, "target": self._goal,
             "feedback_age_ms": None if self._stamp is None else self._wall() * 1000 - self._stamp,
             "preview": self._position if self._dry else None,
@@ -480,13 +493,21 @@ class ArmServoPlugin:
 
     def _start_loop(self, session):
         def run():
+            period = 1 / self._hz
+            deadline = self._clock()
             while not session.is_set():
                 start = self._clock()
                 with self.admission_lock:
                     if session is not self._session:
                         return
                     self._control_step()
-                delay = 1 / self._hz - (self._clock() - start)
+                # Anchor local playback to the sampling clock. Compensate for
+                # small sleep overshoots only, never burst after a missed tick.
+                if self._local:
+                    deadline = max(deadline + period, start + .95 * period)
+                else:
+                    deadline = start + period
+                delay = deadline - self._clock()
                 # Event.wait rounds up to a coarse OS tick on Windows. Keep
                 # short servo periods accurate without spinning or catching up.
                 if 0 < delay <= .02:

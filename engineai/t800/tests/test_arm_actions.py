@@ -49,8 +49,13 @@ def test_schema_preserves_external_confirmation_and_keeps_gear_out_of_agent_tool
         assert set(props[hand]["enum"]) == set(SHAPES)
         assert {hand, hand + "_outline", hand + "_size_cm"} <= set(tools["draw"]["params"])
     assert props["size_cm"]["maximum"] == 30
+    speed = props["speed_scale"]
+    assert speed["type"] == "number" and "enum" not in speed and "multipleOf" not in speed
+    assert (speed["minimum"], speed["default"], speed["maximum"]) == (.5, 1., 4.)
     for action in ("draw", "follow_path"):
         assert {"speed_scale", "laps", "preview"} <= set(tools[action]["params"]) <= props.keys()
+        assert "speed_limited" in tools[action]["description"]
+        assert "planned_speed_scale" in tools[action]["description"]
     json.dumps(tool, allow_nan=False)
 
 
@@ -96,10 +101,16 @@ def test_canvas_hidden_fields_do_not_change_gear_or_leak_into_agent_actions():
                 request(action, {**fields, **extra})
 
 
+@pytest.mark.parametrize("scale", [.5, 1.25, 2.01, 3.5, 4., 4])
+def test_continuous_speed_requests_reach_the_planner_unchanged(scale):
+    assert request("draw", {"speed_scale": scale}).speed_scale == scale
+    assert request("follow_path", {"points_cm": PATH, "speed_scale": scale}).speed_scale == scale
+
+
 @pytest.mark.parametrize("bad", [
     {"laps": True}, {"laps": 0}, {"laps": 6}, {"laps": 2.5}, {"preview": "false"},
     {"speed_scale": True}, {"speed_scale": "1"}, {"speed_scale": float("nan")},
-    {"speed_scale": .49}, {"speed_scale": 2.01}, {"speed_scale": float("inf")},
+    {"speed_scale": .49}, {"speed_scale": 4.01}, {"speed_scale": float("inf")},
     {"_trace_id": "agent", "enable_motion": True}, {"confirm": True}, {"poses": PATH},
 ])
 def test_bad_controls_reject_both_actions(bad):

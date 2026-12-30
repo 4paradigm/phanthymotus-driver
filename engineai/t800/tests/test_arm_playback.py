@@ -102,20 +102,32 @@ def test_preview_and_dry_run_do_not_publish_or_forge_feedback(rig):
 
 def test_virtual_robot_tracks_every_frame_then_confirms_endpoint(rig):
     p = takeover(rig)
-    job = p.dispatch("draw", DRAW)
+    job = p.dispatch("draw", dict(DRAW, size_cm=8, speed_scale=4))
     assert job["status"] == "accepted" and not job["dry_run"]
+    assert job["planned_speed_scale"] == 4 and not job["speed_limited"]
+    assert max(p._descriptor.max_velocity) == .5
+    assert p.dispatch("info", {})["ik_limits"]["max_speed_rad_s"] == 1.6
     p.response_sent(job["action_id"])
-    samples = p._motion.job.plan.samples
-    for frame in samples:
+    plan = p._motion.job.plan
+    assert job["duration_s"] == pytest.approx(job["approach_duration_s"] + job["path_duration_s"])
+    previous, peak = HOME, 0.
+    for i, frame in enumerate(plan.samples):
         tick(rig)
         msg = rig.out[-1]
         assert msg.position == frame.tolist()
+        assert msg.velocity == plan.velocities[i].tolist()
         assert msg.joint_indices == list(range(13, 23))
-        assert max(map(abs, msg.velocity)) <= .5
+        assert max(abs(a-b) for a, b in zip(msg.position, previous)) <= .016
+        previous = msg.position
+        if i >= plan.approach:
+            peak = max(peak, *map(abs, msg.velocity))
+    assert .5 < peak <= 1.6 and msg.velocity == [0.] * 10
     assert rig.events.empty() and p._motion.job is not None
     tick(rig)
     _, status, result, _ = rig.events.get(timeout=1)
     assert status == "completed" and result["final_error_rad"] == 0.
+    assert result["playback_speed_scale"] == 4
+    assert result["playback_path_s"] == job["path_duration_s"]
     assert p.dispatch("get_pose", {})["last_result"] == result
     assert p.motion_active() and rig.out[-1].velocity == [0.] * 10
     p.halt()
@@ -123,6 +135,25 @@ def test_virtual_robot_tracks_every_frame_then_confirms_endpoint(rig):
     assert p.dispatch("resume", {"confirm": True})["dry_run"]
     assert "error" in p.dispatch("draw", DRAW)
     assert p.stop()["state"] == "stopped"
+
+
+@pytest.mark.parametrize("refresh,reason", [(False, "joint feedback stale"), (True, "arm playback stalled")])
+def test_fast_motion_stops_on_stale_feedback_or_missed_writes(rig, refresh, reason):
+    p = takeover(rig)
+    job = p.dispatch("draw", dict(DRAW, size_cm=8, speed_scale=4))
+    p.response_sent(job["action_id"])
+    tick(rig)
+    if refresh:
+        # Current feedback, but more than two playback periods since the last write.
+        tick(rig, dt=.025)
+    else:
+        # Below both the 100 ms stall timeout and the 200 ms feedback timeout.
+        assert .09 * job["peak_joint_speed_rad_s"] > p._lead
+        rig.now += .09
+        p._control_step()
+    _, status, result, _ = rig.events.get(timeout=1)
+    assert status == "error" and result["reason"] == reason
+    assert rig.out[-1].weight == 0 and p._phase == "paused"
 
 
 @pytest.mark.parametrize("failure", ["tracking", "stale", "stall", "preempt", "arrival"])
@@ -212,12 +243,35 @@ def test_early_tick_does_not_drop_or_clip_sample(rig):
     accepted = p.dispatch("draw", DRAW)
     p.response_sent(accepted["action_id"])
     job = p._motion.job
-    for _ in range(50):
+    tick(rig)
+    tick(rig, dt=.003)  # Even a tiny displacement may not compress the velocity ramp.
+    assert job.sent == 1
+    for _ in range(49):
         tick(rig)
     tick(rig, dt=.0001)
     assert job.sent == 50 and p._phase == "running"
     tick(rig)
     assert job.sent == 51 and p._position == job.plan.samples[50].tolist()
+
+
+def test_small_scheduler_jitter_keeps_the_frame_and_rechecks_feedback(rig, monkeypatch):
+    p = takeover(rig)
+    result = p.dispatch("draw", dict(DRAW, speed_scale=4))
+    p.response_sent(result["action_id"])
+    tick(rig)
+    job = p._motion.job
+    first = job.last_write
+
+    def wake(delay):
+        assert 0 < delay <= .002
+        rig.now += delay + .0001
+
+    monkeypatch.setattr("arm_playback.time", SimpleNamespace(sleep=wake))
+    tick(rig, dt=.008)
+    assert job.sent == 2 and .0095 <= job.last_write - first < .01
+    monkeypatch.setattr("arm_playback.time", SimpleNamespace(sleep=lambda _: setattr(rig, "now", rig.now + .09)))
+    tick(rig, dt=.008)
+    assert job.sent == 2 and rig.out[-1].weight == 0 and p._reason == "joint feedback stale"
 
 
 def test_slow_check_aborts_before_writing(rig, monkeypatch):

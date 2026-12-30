@@ -112,7 +112,12 @@ plugins:
     max_obs_age_ms: 300
     feedback_timeout_ms: 200
     hold_ms: 200
+    # The external control/joint stream has its own bound.
     max_speed_rad_s: 0.5
+    # Standalone IK only. Software ceilings, reduce for commissioning or payloads.
+    ik_max_speed_rad_s: 1.6
+    ik_max_accel_rad_s2: 12.0
+    ik_max_jerk_rad_s3: 200.0
     max_lead_rad: 0.08
     takeover_s: 0.5
   head_servo:

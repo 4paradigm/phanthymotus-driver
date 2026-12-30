@@ -17,7 +17,7 @@ from teleop_kinematics import T800ArmKinematics
 HZ = 100
 HOME = np.array([0., .35, 0., -.7, 0., 0., -.35, 0., -.7, 0.])
 BODY = {i: 0. for i in range(25)}
-DESCRIPTOR = build_descriptor({})
+DESCRIPTOR = build_descriptor({}, standalone=True)
 
 
 @pytest.fixture(scope="module")
@@ -33,19 +33,24 @@ def wrists(samples):
                       fk.fk_arm("right", q[5:])["position"]] for q in samples]) - [0., 0., .10384]
 
 
-def draw(planner, **args):
-    plan = planner.plan(HOME, BODY, request("draw", args), threading.Event())
+def draw(planner, initial=HOME, **args):
+    plan = planner.plan(initial, BODY, request("draw", args), threading.Event())
     q = plan.samples
     assert q.shape[1] == 10 and np.isfinite(q).all()
-    np.testing.assert_allclose(q[0], HOME)
+    np.testing.assert_allclose(q[0], initial)
     np.testing.assert_allclose(q[-1], q[plan.approach], atol=1e-6)
     limits = DESCRIPTOR["limits"]
     assert np.all(q >= limits["lower"]) and np.all(q <= limits["upper"])
     # Include zero velocity before the approach and after the final frame.
     padded = np.pad(q, ((3, 3), (0, 0)), mode="edge")
-    for order, factor in enumerate((1., 3., 20.), 1):
+    v = np.pad(plan.velocities, ((2, 2), (0, 0)), mode="edge")
+    for order, limit in enumerate((limits["max_velocity"], 12., 200.), 1):
         peak = abs(np.diff(padded, n=order, axis=0)).max(axis=0) * HZ**order
-        assert np.all(peak <= factor * np.array(limits["max_velocity"]) + 1e-7)
+        assert np.all(peak <= np.asarray(limit) + 1e-7)
+        peak = abs(np.diff(v, n=order-1, axis=0)).max(axis=0) * HZ**(order-1)
+        assert np.all(peak <= np.asarray(limit) + 1e-7)
+    assert not plan.velocities[[0, plan.approach, -1]].any()
+    assert plan.peak_speed == pytest.approx(np.max(abs(np.diff(q, axis=0))) * HZ)
     return plan
 
 
@@ -63,7 +68,9 @@ def test_batched_waist_jacobians_against_independent_teleop_fk():
 
 
 def test_distinct_sizes_two_synchronized_laps_with_sharp_square(planner):
-    plan = draw(planner, left="circle", right="square", left_size_cm=12, right_size_cm=8, laps=2)
+    plan = draw(planner, left="circle", right="square", left_size_cm=12, right_size_cm=8,
+                laps=2, speed_scale=4.)
+    assert not plan.speed_limited and plan.planned_speed_scale == pytest.approx(4.)
     body = plan.samples[plan.approach:]
     assert len(body) == 2 * plan.cycle_ticks + 1
     tips = wrists(body)
@@ -89,6 +96,8 @@ def test_distinct_sizes_two_synchronized_laps_with_sharp_square(planner):
         i = distance[1:-1].argmin() + 1
         assert distance[i] < .001
         assert np.linalg.norm(square[i + 1] - square[i - 1]) * HZ / 2 < .01
+        assert not plan.velocities[plan.approach + i, 5:].any()
+        assert plan.velocities[plan.approach + i, :5].any()
 
 
 def test_custom_diamond_preserves_aspect_and_held_arm(planner):
@@ -102,34 +111,64 @@ def test_custom_diamond_preserves_aspect_and_held_arm(planner):
     np.testing.assert_allclose(abs(yz[:, 0]) + 2 * abs(yz[:, 1]), .05, atol=.003)
 
 
-def test_speed_retimes_both_arms_without_speeding_up_approach(planner):
-    slow, normal, fast = [draw(planner, laps=1, speed_scale=s) for s in (.5, 1., 2.)]
-    assert 0 < fast.cycle_ticks <= normal.cycle_ticks < slow.cycle_ticks
-    assert slow.cycle_ticks == pytest.approx(2 * normal.cycle_ticks, rel=.01)
-    for plan, requested in ((slow, .5), (normal, 1.), (fast, 2.)):
+def test_collinear_custom_stop_respects_feed_forward_jerk_at_full_speed(planner):
+    # A mandatory stop in the middle of a straight edge has the same travel
+    # direction on both sides. Position differences alone miss the jerk peak.
+    outline = [[0., 0.], [.5, 0.], [1., 0.], [1., 1.], [0., 1.]]
+    args = dict(left="custom", left_outline=outline, right="hold", size_cm=8, laps=1)
+    normal = draw(planner, **args)
+    fast = draw(planner, speed_scale=4., **args)
+    assert fast.cycle_ticks * 4 == normal.cycle_ticks
+    assert not fast.speed_limited
+    v = fast.velocities[fast.approach:, :5]
+    assert np.count_nonzero(~v.any(axis=1)) == 6
+
+
+@pytest.mark.parametrize("cm,previous_lap_s,fast_lap_s", [(8, 5.76, 1.4), (20, 11.16, 2.35), (30, 17.72, 3.48)])
+def test_speed_retimes_the_lap_without_speeding_up_approach(planner, cm, previous_lap_s, fast_lap_s):
+    def one_lap(scale):
+        return draw(planner, initial=np.zeros(10), size_cm=cm, laps=1, speed_scale=scale)
+
+    normal = one_lap(1.)
+    assert normal.cycle_ticks / HZ <= previous_lap_s
+    assert normal.approach / HZ == pytest.approx(3.2, abs=.2)
+    assert normal.planned_speed_scale == 1. and not normal.speed_limited
+    for scale in (.5, 1.25, 2., 3., 3.5, 4.):
+        plan = one_lap(scale)
         assert plan.approach == normal.approach
         np.testing.assert_allclose(plan.samples[:plan.approach], normal.samples[:normal.approach])
-        assert 0 < plan.planned_speed_scale <= requested + .001
-        assert plan.planned_speed_scale == pytest.approx(normal.cycle_ticks / plan.cycle_ticks, rel=.01)
-        if plan.planned_speed_scale < requested - .02:
-            assert plan.speed_limited
+        actual = len(plan.samples) - 1 - plan.approach
+        assert actual == plan.cycle_ticks and not plan.speed_limited
+        assert 0 <= actual - normal.cycle_ticks / scale < 1  # round duration up to a whole frame
+        assert plan.planned_speed_scale == pytest.approx(normal.cycle_ticks / actual)
+        if scale == 4.:
+            assert actual / HZ == pytest.approx(fast_lap_s, rel=.05)
 
 
-def test_large_draw_limits_speed_or_rejects_excess_duration_without_resizing(planner):
-    plan = draw(planner, left="heart", right="figure8", size_cm=30, laps=1, speed_scale=2.)
-    assert plan.speed_limited and 1. < plan.planned_speed_scale < 2.
+def test_lower_speed_cap_preserves_reference_and_size_or_rejects_excess_duration(planner):
+    capped = Planner(build_descriptor({"ik_max_speed_rad_s": .5}, standalone=True), HZ)
+    args = dict(left="heart", right="figure8", size_cm=30, laps=1)
+    normal = draw(planner, **args)
+    plan = draw(capped, speed_scale=4., **args)
+    assert plan.peak_speed <= .5 and plan.speed_limited
+    assert 1. < plan.planned_speed_scale < 4.
+    assert plan.planned_speed_scale == pytest.approx(normal.cycle_ticks / plan.cycle_ticks)
     tips = wrists(plan.samples[plan.approach:])
     np.testing.assert_allclose(np.ptp(tips, axis=0), [[0., .30, .30]] * 2, atol=.001)
     with pytest.raises(ValueError, match="100 s"):
         draw(planner, size_cm=30, laps=5, speed_scale=.5)
 
 
-def test_open_path_offsets_are_relative_to_each_measured_wrist(planner):
-    points = [[0.] * 6, [0., 0., 1., 0., 0., 2.], [1., 0., 2., -1., 0., 3.]]
-    spec = request("follow_path", {"points_cm": points})
+def test_open_path_reaches_each_pair_of_offsets_on_the_same_frame(planner):
+    # Alternate which wrist travels farther to expose independent segment clocks.
+    points = [[0.] * 6, [0., 0., 6., 0., 0., .5], [.5, 0., 6.5, 0., 0., 6.5], [1., 0., 7., -1., 0., 8.]]
+    spec = request("follow_path", {"points_cm": points, "speed_scale": 4.})
     plan = planner.plan(HOME, BODY, spec, threading.Event())
-    start, finish = wrists(plan.samples[[0, -1]])
-    np.testing.assert_allclose((finish - start).ravel(), np.array(points[-1]) / 100, atol=.001)
+    tips = wrists(plan.samples)
+    offsets = (tips - tips[0]).reshape(-1, 6)
+    errors = abs(offsets[:, None] - np.array(points) / 100).max(axis=2)
+    assert np.all(np.diff(errors.argmin(axis=0)) > 0)
+    assert errors.min(axis=0).max() < 1e-6 and errors[-1, -1] < 1e-6
 
 
 def test_cancelled_or_unreachable_path_is_rejected_as_a_whole(planner):
