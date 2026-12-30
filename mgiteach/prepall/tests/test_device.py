@@ -926,6 +926,43 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
                         res = ok_dev.dispatch("device", binding["action"], dict(binding["params"]))
                         self.assertEqual(res["state"], "confirmed")
 
+    def test_canvas_config_replay_does_not_block_stop_during_home(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def handler(_method, path, _params, _body):
+            if path.endswith("/GetInstrumentDeviceStatus"):
+                return {"Status": "Idle", "IsSuccess": True}
+            if path.endswith("/HomeAll"):
+                entered.set()
+                self.assertTrue(release.wait(5))
+            elif not path.endswith("/StopAllDevice"):
+                raise AssertionError(path)
+            return {"isSuccess": True}
+
+        client, opener = make_client(handler)
+        acp = ACPCollector()
+        backend = device.ISWDevice(client, readonly=False, acp_callback=acp)
+        card = device.PrepALLCard("device", device.CARD_SPECS["device"], backend)
+        home = card.dispatch("home_all", {})
+        card.response_sent(home["action_id"])
+        try:
+            self.assertTrue(entered.wait(3))
+            # The canvas replays saved config before dispatching stop_all_device.
+            for cfg in ({"isw_url": client.base_url, "mode": "live"},
+                        {"isw_url": client.base_url + "/"}):
+                self.assertEqual(card.dispatch("config", cfg), {
+                    "status": "ok", "adapter_ok": True, "mode": "live", "isw_url": client.base_url})
+            self.assertIs(backend.client, client)
+            with self.assertRaises(ValueError):
+                card.dispatch("config", {"isw_url": client.base_url, "mode": "live_readonly"})
+            self.assertEqual(card.dispatch("stop_all_device", {})["result"]["state"], "confirmed")
+            self.assertTrue(backend.is_busy())
+            self.assertEqual([c[1] for c in opener.calls].count("/v1/LhsInstrument/StopAllDevice"), 1)
+        finally:
+            release.set()
+            acp.wait_for(home["action_id"])
+
     def test_reconfigure_rejects_url_swap_while_async_control_is_in_flight(self):
         entered_control = threading.Event()
         release_control = threading.Event()

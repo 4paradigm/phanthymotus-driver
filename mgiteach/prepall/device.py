@@ -253,6 +253,14 @@ class ISWDevice:
             raise ValueError("mode 必须为 live_readonly 或 live")
         if new_mode == "live" and not self.live_allowed:
             raise ValueError("只读部署不允许通过配置切换到 live")
+        # Agent Core replays shared config before stop_all_device. An unchanged
+        # endpoint and mode need neither a new client nor the busy action lock.
+        if new_url:
+            with self._cfg_lock:
+                if (self.client is not None and new_mode in (None, self.mode)
+                        and new_url in (self.client.base_url, self.client.base_url + "/")):
+                    return {"status": "ok", "adapter_ok": True, "mode": self.mode,
+                            "isw_url": self.client.base_url}
         new_client = ISWClient(new_url, self._timeout_s, control_timeout=self._control_timeout_s) if new_url else None
         acquired_write_lock = False
         if new_url is not None:
