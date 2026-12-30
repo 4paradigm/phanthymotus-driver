@@ -37,7 +37,8 @@ def card():
     native.submit_patrol_goal.side_effect = lambda items: request(1003, 1, items) and 42
     native.request.side_effect = request
     native.report.side_effect = report
-    return PatrolTask(SimpleNamespace(native=native, check_patrol_motion=Mock()), "test")
+    return PatrolTask(SimpleNamespace(native=native, check_patrol_motion=Mock(),
+                                      run_motion=Mock(side_effect=lambda command: command())), "test")
 
 
 def test_sequence(card):
@@ -231,3 +232,13 @@ def test_invalid_canvas_route_never_moves(card, raw):
     with pytest.raises(ValueError, match="waypoints_json"):
         card.dispatch("run_patrol", {"waypoints_json": raw})
     assert not card.nodes.native.calls
+
+
+def test_patrol_sleep_or_chassis_interlock_blocks_goal(card):
+    for reason in ("sleep_not_cleared", "chassis_busy"):
+        card.nodes.run_motion.side_effect = None
+        card.nodes.run_motion.return_value = {"state": "precondition_failed", "reason": reason}
+        state = card.dispatch("start", ARGS)
+        assert state["state"] == "failed" and state["reason"] == reason
+        assert not card.active
+        assert not card.nodes.native.calls
