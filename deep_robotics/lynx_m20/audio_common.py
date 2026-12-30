@@ -2,9 +2,7 @@
 
 import ipaddress
 import os
-import re
 import ssl
-import struct
 import threading
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
@@ -17,45 +15,6 @@ MESSAGE_TYPE = "audio_msgs/msg/AudioChunk"
 FRAME_BYTES = 640  # 20 ms, mono, signed 16-bit little endian, 16 kHz
 WIRE_BYTES = FRAME_BYTES // 4
 SYNC_WAIT = 1.5
-
-
-def _decode(value):
-    value = (~value) & 255
-    sample = (((value & 15) << 3) + 132) << ((value & 112) >> 4)
-    return 132 - sample if value & 128 else sample - 132
-
-
-def ulaw_to_pcm(data):
-    if len(data) != WIRE_BYTES:
-        raise ValueError("expected 20 ms G.711 frame")
-    samples = [_decode(v) for v in data]
-    # Linear interpolation; the final sample is held at the frame boundary.
-    output = []
-    for i, value in enumerate(samples):
-        following = samples[min(i+1, len(samples)-1)]
-        output.extend((value, (value + following) // 2))
-    return struct.pack("<320h", *output)
-
-
-def _encode(sample):
-    # G.711 mu-law with 16-bit PCM input (bias 132 before segment selection).
-    mask = 255 if sample >= 0 else 127
-    x = min(32767, abs(sample) + 132)
-    segment = min(7, max(0, x.bit_length() - 8))
-    return ((segment << 4) | ((x >> (segment + 3)) & 15)) ^ mask
-
-
-def pcm_to_ulaw(pcm, *, volume=100):
-    if len(pcm) != FRAME_BYTES:
-        raise ValueError("expected 20 ms Core PCM frame")
-    if volume == 0:
-        return b"\xff" * WIRE_BYTES
-    samples = struct.unpack("<320h", pcm)
-    # A two-sample average is a minimal speech downsampler with limited alias rejection.
-    mono = ((samples[i] + samples[i+1]) // 2 for i in range(0, 320, 2))
-    if volume != 100:
-        mono = (int(sample * volume / 100) for sample in mono)
-    return bytes(map(_encode, mono))
 
 
 class AudioConfigError(ValueError):
@@ -81,11 +40,7 @@ def _audio_options(section, prefix, *keys):
         value = os.environ.get(f"M20_{prefix.upper()}_{key.upper()}")
         if value is not None:
             value = value.strip()
-            if key == "speaker_volume":
-                # Reject malformed values at open, never fall back to a louder default.
-                options[key] = int(value) if value.isascii() and value.isdecimal() and len(value) <= 2 else None
-            else:
-                options[key] = value.lower() == "true" if key in ("exclusive", "enabled") else value
+            options[key] = value.lower() == "true" if key in ("exclusive", "enabled") else value
     return options
 
 
@@ -99,11 +54,7 @@ def device_config(config):
     if not isinstance(audio, dict) or audio.get("backend") != "hikvision":
         return None
     return _audio_options(audio.get("hikvision"), "audio", "exclusive", "host",
-                          "tls_server_name", "baseline_sha256", "speaker_volume")
-
-
-def valid_audio_topic(topic):
-    return isinstance(topic, str) and re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", topic) is not None
+                          "tls_server_name", "baseline_sha256")
 
 
 def device_host(cfg):
@@ -159,7 +110,7 @@ class AudioActions:
 
     PREFIX = ""
 
-    def __init__(self, audio):
+    def __init__(self, audio, direction):
         if not self.PREFIX:
             raise TypeError("audio card requires a tool prefix")
         self.audio = audio
@@ -167,30 +118,19 @@ class AudioActions:
         self.config_error = None if audio is not None else "audio transport unavailable; check Driver dependencies"
         self.lock = threading.RLock()
         self._start_intent_lock = threading.Lock()
-        self._start_cancel = threading.Event()
-        self._shutdown_events = (self._start_cancel,)
-        self._driver_stopped = threading.Event()
+        self._start_cancel = audio.start_events[direction] if audio else threading.Event()
         self._pending = set()
         self._gate = CompletionGate()
         self._last_completion = None
 
-    def share_shutdown(self, peer):
-        # stop_all() visits one card at a time. Wake both pending starts before
-        # waiting for either card lock. MCP stop only cancels its own direction.
-        self._driver_stopped = peer._driver_stopped
-        self._shutdown_events = peer._shutdown_events = (self._start_cancel, peer._start_cancel)
-
     def _shutdown(self):
-        with self._start_intent_lock:
-            self._driver_stopped.set()
-            for event in self._shutdown_events:
-                event.set()
-        if self.audio is not None and len(self._shutdown_events) > 1:
-            self.audio.cancel_streams()
+        if self.audio is not None:
+            self.audio.shutdown()
 
     def start(self):
         # Re-enable admission only. No device operation until explicit start.
-        self._driver_stopped.clear()
+        if self.audio is not None:
+            self.audio.driver_stopped.clear()
 
     def response_sent(self, action_id):
         if isinstance(action_id, AudioActionId):
@@ -215,7 +155,7 @@ class AudioActions:
             if action == "start":
                 # The handler may already hold the bundle when stop_all runs.
                 self._start_cancel.clear()
-                if self._driver_stopped.is_set():
+                if self.audio.driver_stopped.is_set():
                     return {"state": "error", "error": "Driver is stopping"}
             else:
                 self._start_cancel.set()
