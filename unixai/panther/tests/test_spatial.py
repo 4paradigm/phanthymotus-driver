@@ -18,7 +18,7 @@ import audio
 class SpawnLoggingTest(unittest.TestCase):
     def test_logging_is_installed_before_child_setup(self):
         from common import logsafe
-        import base_servo
+        import servo_stream
         import spatial_map
 
         class InitializationReached(Exception):
@@ -27,7 +27,7 @@ class SpawnLoggingTest(unittest.TestCase):
         entries = [
             (audio._worker, (None,) * 5),
             (spatial_map._publisher, (None,) * 2),
-            (base_servo._receive, (None,) * 6),
+            (servo_stream.receive, (None,) * 6),
         ]
         for entry, args in entries:
             with self.subTest(entry=entry.__module__):

@@ -269,3 +269,177 @@ This follow-up adds no Docker packages, mounts or card declarations.
     - Cross-card `base_drive.stop` preemption (`panther_relmove_b6d4f6b9bd77`, `x=0.5, slow` -> `base_drive.stop` at 1 s): halted at `x=0.0761 m`, returning `state=idle, stopped=true, stop_confirmed=true, reason=cancelled_by_base_drive` (11 zeros, `1.57 s`).
     - Sub-tolerance `move(x=0.02, y=0, yaw_deg=0)` previously confirmed on `b02e76c` (`release.261224.5db1e1c`): returned synchronously `state=idle, noop=true, requested_below_tolerance=true, stop_confirmed=true` without commanding motion.
   - **On-site Master acceptance — 2026-12-25**: verified live on Beijing 3F Panther Pro (`10.100.129.74`) with image `release.261224.645e70a` (commit `1d30819`) via Web Canvas and MCP; the only post-acceptance change is renaming the public cancel action from `cancel` to `stop_move` (and updating `x-hooks`) to match `unitree/g1`, `agilex/bunker-mini`, `rokae/helios`, `noetix/bumi`, and `primebot/q1`.
+
+## Continuous head velocity control: head_servo — 2026-12-28
+
+Calibrated on Beijing 3F UniX AI Panther Pro (`t-desktop`, `10.100.129.74`)
+inside `embodied-unixai-panther` (`release.261228.3398c71`); companion stack on
+the host was `core:release.261215.70933d5` and
+`actucore:release.261210.ad2b195-jetson-jp6.1`.
+
+### Read-only preflight
+- **Controllers**: `head_forward_position_controller: active` (no head velocity
+  controller exposed); `1` matched subscriber on
+  `/head_forward_position_controller/commands`.
+- **URDF limits**:
+  - Bundled `resource/panther.urdf`: `joint_head0=[-20.00, 84.91] deg`,
+    `joint_head1=[-89.95, 89.95] deg`
+  - Live `/robot_description`: `joint_head0=[-19.94, 85.94] deg`,
+    `joint_head1=[-89.95, 89.95] deg`
+  - Effective 3-layer intersection (with `config.yaml`):
+    `joint_head0=[-19.94, 84.91] deg`, `joint_head1=[-86.00, 20.00] deg`
+- **`/joint_states` cadence**:
+  - `ros2 topic hz /joint_states -w 50`: `99.95–100.68 Hz`
+    (`dt_min=5 ms`, `dt_max=15 ms`, `std dev=0.70–1.17 ms`)
+  - 2 s calibration probe (`212` samples): `104.74 Hz`
+    (`dt_min=0.4 ms`, `dt_max=15.1 ms`, `dt_std=2.27 ms`) — >10× margin inside
+    `FEEDBACK_MAX_AGE_S = 0.15 s`.
+
+### Motion and latched-hold calibration
+Executed with an isolated probe mirroring `head_servo.py` integration,
+directional velocity-proportional lead clamping (`LEAD_HORIZON_S = 0.20 s`,
+`max_lead_deg = 5.0°`), single-axis latching, and latched hold at `20 Hz`
+(`±15°` safety box around start pose `yaw=+0.00 deg, pitch=-0.00 deg`; final
+pose `yaw=-0.01 deg, pitch=-0.01 deg`). Verified physical polarities:
+`+wz` = left (`+joint_head0`), `+wy` = down (`+joint_head1`).
+
+| Phase | Command | Move dur / travel | Eff. speed | Lead mean / max | Other-axis drift | Hold dur / stop dist | Settle time | Final − latch (tail ripple) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 (yaw left + zero hold) | `wz=+0.15 rad/s` (`8.59 deg/s`) | `1.17 s` / `+9.57 deg` | `8.22 deg/s` | `1.29` / `1.61 deg` | `0.00 deg` | `0.95 s` / `0.43 deg` | `106 ms` | `-0.00 deg` (`0.01 deg`) |
+| 2 (yaw right + 300 ms WD hold) | `wz=-0.30 rad/s` (`17.19 deg/s`) | `0.57 s` / `-9.68 deg` | `16.98 deg/s` | `2.44` / `3.12 deg` | `0.00 deg` | `1.00 s` / `1.24 deg` | `110 ms` | `-0.00 deg` (`0.01 deg`) |
+| 3 (pitch down + 1.5 s gravity hold) | `wy=+0.15 rad/s` (`8.59 deg/s`) | `0.96 s` / `+7.96 deg` | `8.29 deg/s` | `1.19` / `1.61 deg` | `0.00 deg` | `1.47 s` / `0.68 deg` | `105 ms` | `+0.00 deg` (`0.00 deg`) |
+
+### Built PR-image end-to-end verification (2026-12-28, commit `8248cf86`)
+- **Host & image**: Beijing 3F UniX AI Panther Pro (`t-desktop`,
+  `10.100.129.74`), image
+  `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/unixai/panther:release.261228.8248cf8`
+  (`sha256:7b550049562791447d28ba9ae5f2956f4f20be79d4cfeae738c511fc95a6d33c`),
+  launched via `run-pr-image.sh` (`GET /health` →
+  `{"state": "running", "driver": "unixai-panther-driver"}`).
+- **Method**: Exercised live over HTTP MCP (`http://127.0.0.1:15792/mcp`),
+  FastDDS domain-42 `/actucore/navi/head_cmd` (`qos_profile_sensor_data`), and
+  independent domain-0 `/joint_states` monitoring (start pose
+  `yaw=+0.00 deg, pitch=-0.00 deg`). All 8 cases passed:
+  1. **Schema & idle**: `head_servo` registered in `tools/list`
+     (`control/head_velocity -> /actucore/navi/head_cmd`, `x-resource: head`,
+     `max_wy=max_wz=0.30 rad/s`, `max_hz=expected_hz=10.0 Hz`,
+     `watchdog_ms=300`, `max_obs_age_ms=500`); initial `info` →
+     `state=idle, dry_run=False, reserved=False, stop_confirmed=True`.
+  2. **Lifecycle & config guard**: `start` matched FastDDS domain-42
+     subscriber (`subs=1`); `config(dry_run=True)` refused while armed
+     (`pause/stop and confirm hold before configuration`); `pause` confirmed
+     (`state=paused, stop_confirmed=True`); `config` toggled `dry_run`
+     `True -> False`; `resume` armed (`state=ready, reserved=True`).
+  3. **Invalid rejection + yaw left (`wz=+0.20 rad/s`) + explicit zero hold**:
+     rejected 2 invalid frames (`rejected=2, applied=0`, including stale
+     observation `653.48 ms > 500 ms`); live stream entered `running`
+     (`mid_applied=5`), slewed yaw `+0.00 -> +8.46 deg` (peak `+9.35 deg`,
+     pitch drift `+0.00 deg`), explicit zero held with `0.02 deg` tail span
+     and `stop_confirmed=True`.
+  4. **Yaw right (`wz=-0.25 rad/s`) + 300 ms watchdog silence hold**: silence
+     triggered watchdog hold (`holds 3 -> 7`), slewed yaw `+8.46 -> -0.85 deg`
+     (pitch drift `-0.00 deg`), post-watchdog hold tail span `0.00 deg`,
+     `state=ready, stop_confirmed=True`.
+  5. **Pitch down (`wy=+0.15 rad/s`) + explicit zero hold**: slewed pitch
+     `-0.00 -> +5.53 deg` (yaw drift `+0.00 deg`), gravity-loaded hold tail
+     span `0.01 deg`, `stop_confirmed=True`.
+  6. **Handover `head_servo -> head home`**: calling `head(home)` while armed
+     automatically paused `head_servo`
+     (`state=paused, reserved=False, stop_confirmed=True`) and homed head to
+     `(-0.15, +0.68) deg`.
+  7. **Handover `head_servo <-> head_gesture nod`**: calling
+     `head_gesture(nod, 10 deg, 1 cycle, low)` while armed paused `head_servo`
+     (`state=paused, stop_confirmed=True`); `head_servo(resume)` mid-gesture
+     was refused (`explicit head motion is still active; call stop first`);
+     after gesture completed, `head_servo(resume)` succeeded (`ready`) and
+     `head_servo(stop)` returned `idle` (`reserved=False, stop_confirmed=True`).
+  8. **Sibling regression & logs**: `head=ready`, `head_gesture=ready`,
+     `base_servo={state: idle, stop_confirmed: True}`, final pose
+     `(+0.00, +0.11) deg`. `docker logs` showed clean startup
+     (`HeadServoPlugin started`, MCP registered at `:15792/mcp`), only the two
+     throttled resume log lines (`explicit resume`, `watchdog hold`), and zero
+     tracebacks or errors.
+
+### Live ActuCore Navi integration & 20 Hz admission verification (2026-12-29, commit `6d5dfccd`)
+- **Companion `#476` stack on `t-desktop` (`10.100.129.74`)**:
+  `core:release.261215.8f53806`,
+  `actucore:release.261215.8f53806-jetson-jp6.1`,
+  `perception:release.261208.7bab39b-jetson-jp6.1`.
+- **Root cause found before fix (`release.261228.8248cf8`, `max_hz=10.0`)**:
+  A 6 s read-only capture during live `navi` `rotate_to(target='person',
+  actuator='head')` (with `head_servo` `dry_run=True`) showed a healthy
+  `10.00 Hz` `navi` stream (`60/60` nonzero `-0.300 rad/s`,
+  `dt=71.1–128.6 ms`, `ttl_ms=200`, `obs_age=4–312 ms`, `0` gaps >200 ms),
+  yet `head_servo` fired **`9` false `command expiry` holds in 6 s**
+  (`198` total holds, `457` clamped frames, continuous `nonzero control resumed
+  after command expiry` lines in `docker logs`) because the 10 Hz admission gate
+  ratcheted behind jittered 10 Hz arrivals.
+- **After fix (`release.261229.177f4cb`,
+  `sha256:ab1b025e2a982d03dae3dffb42d2f1ab59bc9ab3b2e528fe8ebed94d46579c54`,
+  commit `6d5dfccd`, `max_hz=20.0`, `expected_hz=10.0`,
+  `max_delta_per_step=accel/20.0=0.05 rad/s`)**:
+  - **Live ActuCore `navi` pairing (`dry_run=False`)**: `navi`
+    `rotate_to(target='person', actuator='head')` drove `head_servo` live and
+    settled on target (`target_deg=[15.79, 8.84]`, `distance=1.31 m`,
+    `bearing=0.055`, `pitch=0.015`, `"已对准目标，保持跟随"`). Over the 6 s
+    capture: `applied_delta=65` (`751` total applied), **`holds_delta=0`**,
+    **`rejected_delta=0`**, `dt=80.8–119.2 ms`, `obs_age=0–19 ms` (observed
+    once locked/settled; active VOP search/tracking in the pre-fix capture above
+    reached `4–312 ms`), and **zero `command expiry` lines** in `docker logs`
+    (only the single `explicit resume` log line after handover).
+  - **Built PR-image 8-case regression (`release.261229.177f4cb`)**: start
+    pose `yaw=+0.00 deg, pitch=-0.00 deg` — **8 / 8 PASSED**:
+    1. `Case1_SchemaAndIdle`: `max_hz=20.0, expected_hz=10.0,
+       watchdog_ms=300, max_obs_age_ms=500`, `dry_run=False,
+       stop_confirmed=True`.
+    2. `Case2_LifecycleAndConfigGuard`: `subs=2`, `config` refused while armed
+       (`pause/stop and confirm hold before configuration`), `pause` confirmed,
+       `dry_run` toggled `True -> False`, `resume` confirmed.
+    3. `Case3_RejectAndYawLeftZeroHold`: `rejected_delta=2, applied_delta_pre=0`
+       (stale `663.86 ms > 500 ms`), `mid_state=running`, `yaw +0.00 -> +6.66
+       deg` (peak `+7.29 deg`), `pitch_drift=+0.00 deg`,
+       `hold_tail_span=0.00 deg`, `stop_confirmed=True`.
+    4. `Case4_YawRightWatchdogHold`: `holds 18 -> 21`, `yaw +6.66 -> -0.61 deg`,
+       `pitch_drift=-0.00 deg`, `post_wd_tail_span=0.02 deg`, `state=ready,
+       stop_confirmed=True`.
+    5. `Case5_PitchDownZeroHold`: `pitch -0.00 -> +4.58 deg`,
+       `yaw_drift=+0.00 deg`, `hold_tail_span=0.09 deg`, `stop_confirmed=True`.
+    6. `Case6_HandoverToHeadHome`: `head_servo` auto-paused (`reserved=False,
+       stop_confirmed=True`), homed `(-0.03, +0.01) deg`.
+    7. `Case7_HandoverHeadGesture`: `nod` auto-paused `head_servo`, mid-gesture
+       `resume` refused (`explicit head motion is still active; call stop
+       first`), post-gesture `resume` (`ready`) + `stop` (`idle,
+       stop_confirmed=True`).
+    8. `Case8_SiblingRegression`: `head=ready, head_gesture=ready,
+       base_servo={state: idle, stop_confirmed: True}`, final pose
+       `(+0.00, -0.02) deg`.
+
+### Configuration & remaining scope
+- Shipped `config.yaml` enables `head_servo` in live mode (`enabled: true`,
+  `dry_run: false`) capped at the hardware-validated `0.30 rad/s` ceiling on
+  both axes.
+- `max_hz = 20.0 Hz` (`expected_hz = 10.0 Hz`) remains the internal admission
+  ceiling matching `base_servo` and the 20 Hz output republish loop, preventing
+  jittered 10 Hz Navi arrivals from ratcheting into false `command expiry` holds.
+  `max_delta_per_step = angular_acceleration_rad_s2 / expected_hz = 0.10 rad/s`
+  (restored post-review to match `README_dev.md`, `base_servo`, and
+  `x-humanoid/tianyi2.0/head_servo.py`; previously hardware-verified in the
+  `release.261228.8248cf8` 8/8 run).
+- `MAX_OBS_AGE_MS = 500 ms` is shared with `base_servo` and sized from the live
+  ActuCore Navi capture above: 3–4 Hz VOP detection cadence produced
+  `obs_age = 4–312 ms` with 10 Hz arrival `dt` up to `128.6 ms` (`0–19 ms` was
+  only observed once locked/settled). Surviving a `312 ms` frame across a
+  `128.6 ms` gap requires a `441 ms` lease floor, so `500 ms` keeps ~59 ms
+  (~13%) headroom and matches ActuCore Navi's `500 ms` gate.
+- `head_servo_publish(..., moving=False)` checks that
+  `head_forward_position_controller` is fresh and `active` before reporting
+  `stop_confirmed=True`; in `dry_run`, explicit `stop` (and explicit head
+  handover) releases ownership on stale `/joint_states` because nothing was
+  published to hardware, while preserving `measured_stale` and `error`.
+- **Out-of-scope follow-up (`camera.py`)**: During `navi` `navigate_to`,
+  Panther's existing `camera.py` does not yet declare
+  `origin: "ground_projected"` on `body_mount`, so `navi` falls back to 2D
+  camera mode (`cam_yaw_rad=null`) and holds the head during `navigate_to` (and
+  may treat floor depth seen after an off-axis `rotate_to` as an obstacle).
+  Updating `camera.py` extrinsics requires separate ground-plane measurement and
+  is deliberately kept out of this `head_servo` PR.
