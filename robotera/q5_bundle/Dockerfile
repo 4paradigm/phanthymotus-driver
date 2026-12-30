@@ -56,8 +56,10 @@ COPY sensor_contract.py /work/sensor_contract.py
 COPY control_contract.py /work/control_contract.py
 COPY q5_sdk_client.py /work/q5_sdk_client.py
 COPY q5_acp.py /work/q5_acp.py
-COPY base_transport.py /work/base_transport.py
+COPY base_command.py /work/base_command.py
 COPY base_drive.py /work/base_drive.py
+COPY q5_relative_math.py /work/q5_relative_math.py
+COPY loco_relative_move.py /work/loco_relative_move.py
 COPY loco_servo.py /work/loco_servo.py
 COPY joints_state.py /work/joints_state.py
 COPY joints.py /work/joints.py

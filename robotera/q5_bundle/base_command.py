@@ -1,15 +1,10 @@
-"""Shared CycloneDDS Domain 211 chassis publisher and base arbitration for Q5.
+"""Shared Q5 base publisher (`/wr1_base_drive_controller/cmd_vel`) and owner lease.
 
-Both ``base_drive`` (discrete call-shaped commands) and ``loco_servo``
-(continuous ``motus.control/1`` twist stream) drive the same Q5 chassis topic
-``/wr1_base_drive_controller/cmd_vel`` (``geometry_msgs/TwistStamped`` with
-empty ``frame_id`` and zero ROS timestamp at 10 Hz).
-
-Sharing one subprocess and one transport object ensures:
-  * Only one CycloneDDS publisher ever writes ``/wr1_base_drive_controller/cmd_vel``.
-  * Explicit human/LLM commands on ``base_drive`` always preempt ``loco_servo``.
-  * Continuous servo commands carry a bounded lease so a crashed parent still
-    triggers automatic zero-velocity braking inside the subprocess.
+Bundle-level module (like `body_command.py`) so `base_drive`,
+`loco_relative_move`, and `loco_servo` share one CycloneDDS publisher
+subprocess and one arbitrating lease without any card importing another.
+`Q5Bundle` builds the router once and passes it to each card's
+`make_plugin(..., router=router)`.
 """
 
 from __future__ import annotations
@@ -29,13 +24,8 @@ except Exception:
     _HAS_RCLPY = False
 
 TOPIC = "/wr1_base_drive_controller/cmd_vel"
-# Single source of truth for Q5 chassis deployment guardrails and transport
-# defaults, shared by both base_drive and loco_servo.
 MAX_LINEAR_X_MPS = 0.50
 MAX_ANGULAR_Z_RADPS = math.radians(45.0)
-DEFAULT_PUBLISH_RATE_HZ = 10.0
-DEFAULT_STOP_REPETITIONS = 3
-DEFAULT_FRAME_ID = ""
 
 
 class _CommandScheduler:
@@ -56,13 +46,15 @@ class _CommandScheduler:
             self._next_publish_at = now
         elif kind == "move":
             duration_s = float(command.get("duration_s", 1.0))
+            was_active = self._active is not None
             self._active = {
                 "linear_x": float(command.get("linear_x", 0.0)),
                 "angular_z": float(command.get("angular_z", 0.0)),
                 "deadline": None if duration_s == -1.0 else now + duration_s,
             }
             self._stop_remaining = 0
-            self._next_publish_at = now
+            if not was_active:
+                self._next_publish_at = now
 
     def next_output(self, now: float):
         if now < self._next_publish_at:
@@ -80,27 +72,23 @@ class _CommandScheduler:
         return None
 
 
-class _SubprocDriver:
-    """Spawn one CycloneDDS Domain 211 subprocess and send it commands via a Queue."""
+# ── Subprocess launcher (CycloneDDS only — publishes TwistStamped) ───────────
 
-    def __init__(
-        self,
-        publish_rate: float = DEFAULT_PUBLISH_RATE_HZ,
-        stop_repetitions: int = DEFAULT_STOP_REPETITIONS,
-        frame_id: str = DEFAULT_FRAME_ID,
-        enabled: bool = True,
-    ):
+class _SubprocDriver:
+    """Spawn a CycloneDDS subprocess and send it commands via a Queue."""
+
+    def __init__(self, publish_rate: float, stop_repetitions: int, frame_id: str, enabled: bool = True):
         self._ctx = mp.get_context("spawn")
         self._cmd_q = self._ctx.Queue()
         self._ready = self._ctx.Event()
-        self._publish_rate = float(publish_rate)
-        self._stop_repetitions = int(stop_repetitions)
-        self._frame_id = str(frame_id)
-        self._enabled = bool(enabled)
+        self._publish_rate = publish_rate
+        self._stop_repetitions = stop_repetitions
+        self._frame_id = frame_id
+        self._enabled = enabled
         self._proc = None
         self._lock = threading.Lock()
 
-    def start(self) -> bool:
+    def start(self, timeout_s: float = 5.0):
         """Spawn the publisher and wait until its ROS endpoint exists."""
         if not self._enabled or not _HAS_RCLPY:
             return False
@@ -110,19 +98,12 @@ class _SubprocDriver:
             self._ready.clear()
             self._proc = self._ctx.Process(
                 target=_subproc_main,
-                args=(
-                    self._cmd_q,
-                    self._ready,
-                    self._publish_rate,
-                    self._stop_repetitions,
-                    self._frame_id,
-                ),
-                name="q5_base_drive_subproc",
-                daemon=True,
+                args=(self._cmd_q, self._ready, self._publish_rate, self._stop_repetitions, self._frame_id),
+                name="q5_base_drive_subproc", daemon=True,
             )
             self._proc.start()
-            print(f"[base_transport] subproc started -> pid={self._proc.pid}", flush=True)
-        if self._ready.wait(timeout=5.0):
+            print(f"[base_drive] subproc started → pid={self._proc.pid}", flush=True)
+        if self._ready.wait(timeout=timeout_s):
             return True
         with self._lock:
             if self._proc is not None and self._proc.is_alive():
@@ -130,20 +111,25 @@ class _SubprocDriver:
                 self._proc.join(timeout=1.0)
         return False
 
-    def move(self, linear_x: float, angular_z: float, duration_s: float) -> bool:
+    def move(self, linear_x: float, angular_z: float, duration_s: float):
         if not self.start():
             return False
         self._cmd_q.put_nowait({
             "kind": "move",
-            "linear_x": float(linear_x),
-            "angular_z": float(angular_z),
-            "duration_s": float(duration_s),
+            "linear_x": linear_x,
+            "angular_z": angular_z,
+            "duration_s": duration_s,
         })
         return True
 
-    def stop(self) -> bool:
-        if not self.start():
-            return False
+    def stop(self):
+        with self._lock:
+            alive = self._proc is not None and self._proc.is_alive()
+            ready = self._ready.is_set()
+        if not (alive and ready):
+            # Bound respawn wait so stop_move / on_interrupt_motion stays responsive.
+            if not self.start(timeout_s=1.0):
+                return False
         try:
             self._cmd_q.put_nowait({"kind": "stop"})
         except Exception:
@@ -158,20 +144,15 @@ class _SubprocDriver:
         }
 
 
-def _subproc_main(
-    cmd_q: mp.Queue,
-    ready: mp.Event,
-    publish_rate: float,
-    stop_repetitions: int,
-    frame_id: str,
-):
+def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_repetitions: int,
+                  frame_id: str):
     """Subprocess entry — CycloneDDS + Domain 211, publishes TwistStamped."""
     try:
         from common import logsafe
         logsafe.install(check_fd=False)
     except ImportError as exc:
         sys.stderr.write(
-            f"[base_transport] logsafe unavailable ({exc}); stdout unprotected\n"
+            f"[base_command] logsafe unavailable ({exc}); stdout unprotected\n"
         )
 
     os.environ["ROS_DOMAIN_ID"] = "211"
@@ -183,15 +164,14 @@ def _subproc_main(
 
     import rclpy
     import rclpy.executors
-    from geometry_msgs.msg import TwistStamped
     from rclpy.node import Node
     from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+    from geometry_msgs.msg import TwistStamped
 
     rclpy.init()
     node = Node("q5_base_drive_subproc")
     pub = node.create_publisher(
-        TwistStamped,
-        TOPIC,
+        TwistStamped, "/wr1_base_drive_controller/cmd_vel",
         QoSProfile(
             reliability=ReliabilityPolicy.RELIABLE,
             history=HistoryPolicy.KEEP_LAST,
@@ -238,6 +218,7 @@ def _subproc_main(
         if output is not None:
             _publish(*output)
 
+        # Health log every 10s
         now = time.time()
         if now - last_log >= 10.0:
             last_log = now
@@ -253,17 +234,23 @@ def _subproc_main(
     rclpy.shutdown()
 
 
-class BaseTransport:
-    """Shared Q5 chassis command transport plus base_drive <-> loco_servo arbitration."""
+class BaseCommandRouter:
+    """Single CycloneDDS `/wr1_base_drive_controller/cmd_vel` publisher + owner lease.
+
+    Shared across `base_drive`, `loco_relative_move`, and `loco_servo`
+    (matching `body_command.py`) so no two cards ever spawn competing
+    TwistStamped publishers or fight over the chassis.
+    """
 
     def __init__(
         self,
-        publish_rate: float = DEFAULT_PUBLISH_RATE_HZ,
-        stop_repetitions: int = DEFAULT_STOP_REPETITIONS,
-        frame_id: str = DEFAULT_FRAME_ID,
+        publish_rate: float,
+        stop_repetitions: int,
+        frame_id: str,
+        enabled: bool,
+        *,
         max_linear_x_mps: float = MAX_LINEAR_X_MPS,
         max_angular_z_radps: float = MAX_ANGULAR_Z_RADPS,
-        enabled: bool = True,
         driver=None,
     ):
         self.publish_rate = float(publish_rate)
@@ -271,49 +258,77 @@ class BaseTransport:
         self.frame_id = str(frame_id)
         self.max_linear_x_mps = float(max_linear_x_mps)
         self.max_angular_z_radps = float(max_angular_z_radps)
-        self._driver = driver if driver is not None else _SubprocDriver(
-            publish_rate=self.publish_rate,
-            stop_repetitions=self.stop_repetitions,
-            frame_id=self.frame_id,
-            enabled=enabled,
+        self.driver = driver if driver is not None else _SubprocDriver(
+            self.publish_rate, self.stop_repetitions, self.frame_id, enabled=enabled,
         )
         self._io_lock = threading.Lock()
-        self._peer_lock = threading.Lock()
-        self._base_drive = None
+        self._lock = threading.Lock()
+        self._owner: str | None = None
+        self._cancel_callbacks: dict[str, object] = {}
         self._servo = None
 
-    def register_base_drive(self, plugin) -> None:
-        with self._peer_lock:
-            self._base_drive = plugin
+    def register_cancel(self, owner: str, callback) -> None:
+        with self._lock:
+            self._cancel_callbacks[owner] = callback
 
     def register_servo(self, plugin) -> None:
-        with self._peer_lock:
+        """Register the continuous `loco_servo` peer that yields to explicit cards."""
+        with self._lock:
             self._servo = plugin
 
-    def base_drive_active(self) -> bool:
-        with self._peer_lock:
-            plugin = self._base_drive
-        if plugin is None:
-            return False
-        checker = getattr(plugin, "is_moving", None)
-        return bool(checker()) if callable(checker) else False
+    def active_owner(self) -> str | None:
+        with self._lock:
+            return self._owner
+
+    def explicit_owner_active(self) -> bool:
+        """True while a discrete base card (`base_drive` / `loco_relative_move`) owns the base."""
+        with self._lock:
+            return self._owner not in (None, "loco_servo")
 
     def pause_servo_for_explicit(self, reason: str = "", *, brake: bool = True) -> bool:
-        """Pause a running loco_servo before an explicit base_drive action."""
-        with self._peer_lock:
+        """Pause a running `loco_servo` stream before explicit chassis control."""
+        with self._lock:
             servo = self._servo
         if servo is None:
             return False
         pauser = getattr(servo, "pause_for_explicit_command", None)
         return bool(pauser(reason, brake=brake)) if callable(pauser) else False
 
+    def acquire(self, owner: str, *, brake_servo: bool = True) -> tuple[bool, str | None]:
+        with self._lock:
+            if self._owner not in (None, owner):
+                return False, self._owner
+            self._owner = owner
+            servo = self._servo if owner != "loco_servo" else None
+        if servo is not None:
+            pauser = getattr(servo, "pause_for_explicit_command", None)
+            if callable(pauser):
+                pauser(f"{owner}.acquire", brake=brake_servo)
+        return True, None
+
+    def release(self, owner: str) -> None:
+        with self._lock:
+            if self._owner == owner:
+                self._owner = None
+
+    def cancel_other(self, caller: str) -> str | None:
+        with self._lock:
+            other = self._owner if self._owner not in (None, caller) else None
+            cb = self._cancel_callbacks.get(other) if other else None
+        if callable(cb):
+            cb()
+        paused_servo = False
+        if caller != "loco_servo":
+            paused_servo = self.pause_servo_for_explicit(f"{caller}.cancel", brake=True)
+        return other or ("loco_servo" if paused_servo else None)
+
     def start(self) -> bool:
         with self._io_lock:
-            return bool(self._driver.start())
+            return bool(self.driver.start())
 
     def move(self, linear_x: float, angular_z: float, duration_s: float) -> bool:
         with self._io_lock:
-            return bool(self._driver.move(linear_x, angular_z, duration_s))
+            return bool(self.driver.move(linear_x, angular_z, duration_s))
 
     def stream_velocity(self, linear_x: float, angular_z: float, lease_s: float) -> bool:
         """Send one bounded-lease continuous velocity command to Q5."""
@@ -321,70 +336,63 @@ class BaseTransport:
                 or not math.isfinite(lease_s) or lease_s <= 0.0):
             raise ValueError("stream_velocity requires a positive finite lease_s")
         with self._io_lock:
-            return bool(self._driver.move(linear_x, angular_z, float(lease_s)))
+            return bool(self.driver.move(float(linear_x), float(angular_z), float(lease_s)))
 
     def stop(self) -> bool:
         with self._io_lock:
-            return bool(self._driver.stop())
+            return bool(self.driver.stop())
 
     def get_status(self) -> dict:
-        return dict(self._driver.get_status())
+        return dict(self.driver.get_status())
 
 
-def configure_transport(
-    client,
-    bundle_cfg: dict | None,
+def create_base_router(
+    executor,
     *,
-    enabled: bool = True,
-) -> BaseTransport:
-    """Create and attach the bundle-shared BaseTransport from bundle config.
-
-    Called once by ``main.py`` before plugin construction so transport settings
-    (rate, stop burst, frame_id, deployment ceilings) never depend on plugin
-    ordering or whether ``base_drive`` is enabled.
-    """
-    cfg = bundle_cfg if isinstance(bundle_cfg, dict) else {}
-    plugins = cfg.get("plugins") if isinstance(cfg.get("plugins"), dict) else {}
-    base_cfg = plugins.get("base_drive") if isinstance(plugins.get("base_drive"), dict) else {}
-
-    transport = BaseTransport(
-        publish_rate=float(base_cfg.get("publish_rate_hz", DEFAULT_PUBLISH_RATE_HZ)),
-        stop_repetitions=int(base_cfg.get("stop_repetitions", DEFAULT_STOP_REPETITIONS)),
-        frame_id=str(base_cfg.get("frame_id", DEFAULT_FRAME_ID)),
-        max_linear_x_mps=float(base_cfg.get("max_linear_x_mps", MAX_LINEAR_X_MPS)),
-        max_angular_z_radps=float(base_cfg.get("max_angular_z_radps", MAX_ANGULAR_Z_RADPS)),
-        enabled=enabled,
+    publish_rate: float | None = None,
+    stop_repetitions: int | None = None,
+    frame_id: str | None = None,
+    max_linear_x_mps: float | None = None,
+    max_angular_z_radps: float | None = None,
+    driver=None,
+) -> BaseCommandRouter:
+    """Build the bundle's single base router; the bundle hands it to all base cards."""
+    return BaseCommandRouter(
+        publish_rate=10.0 if publish_rate is None else float(publish_rate),
+        stop_repetitions=3 if stop_repetitions is None else int(stop_repetitions),
+        frame_id="" if frame_id is None else str(frame_id),
+        enabled=executor is not None,
+        max_linear_x_mps=MAX_LINEAR_X_MPS if max_linear_x_mps is None else float(max_linear_x_mps),
+        max_angular_z_radps=(
+            MAX_ANGULAR_Z_RADPS if max_angular_z_radps is None else float(max_angular_z_radps)
+        ),
+        driver=driver,
     )
-    try:
-        setattr(client, "_q5_base_transport", transport)
-    except Exception:
-        pass
-    return transport
 
 
-def get_transport(
-    client,
+def warn_on_mismatch(
+    router: BaseCommandRouter,
     *,
-    publish_rate: float = DEFAULT_PUBLISH_RATE_HZ,
-    stop_repetitions: int = DEFAULT_STOP_REPETITIONS,
-    frame_id: str = DEFAULT_FRAME_ID,
-    max_linear_x_mps: float = MAX_LINEAR_X_MPS,
-    max_angular_z_radps: float = MAX_ANGULAR_Z_RADPS,
-    enabled: bool = True,
-) -> BaseTransport:
-    """Return the bundle-shared BaseTransport attached to ``client``."""
-    transport = getattr(client, "_q5_base_transport", None)
-    if transport is None:
-        transport = BaseTransport(
-            publish_rate=publish_rate,
-            stop_repetitions=stop_repetitions,
-            frame_id=frame_id,
-            max_linear_x_mps=max_linear_x_mps,
-            max_angular_z_radps=max_angular_z_radps,
-            enabled=enabled,
+    publish_rate: float | None = None,
+    stop_repetitions: int | None = None,
+    frame_id: str | None = None,
+) -> None:
+    """Log (not raise) when a card's own overrides disagree with the shared router."""
+    if publish_rate is not None and abs(float(publish_rate) - router.publish_rate) > 1e-6:
+        print(
+            f"[base_command] WARNING: shared Q5 base router publish_rate mismatch: "
+            f"keeping existing={router.publish_rate}, ignoring requested={float(publish_rate)}",
+            flush=True,
         )
-        try:
-            setattr(client, "_q5_base_transport", transport)
-        except Exception:
-            pass
-    return transport
+    if stop_repetitions is not None and int(stop_repetitions) != router.stop_repetitions:
+        print(
+            f"[base_command] WARNING: shared Q5 base router stop_repetitions mismatch: "
+            f"keeping existing={router.stop_repetitions}, ignoring requested={int(stop_repetitions)}",
+            flush=True,
+        )
+    if frame_id is not None and str(frame_id) != router.frame_id:
+        print(
+            f"[base_command] WARNING: shared Q5 base router frame_id mismatch: "
+            f"keeping existing={router.frame_id!r}, ignoring requested={str(frame_id)!r}",
+            flush=True,
+        )

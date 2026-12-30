@@ -1,7 +1,7 @@
 """Q5 direct base-drive velocity control card.
 
-This card publishes finite-duration TwistStamped commands via a separate
-subprocess running on rmw_cyclonedds_cpp / Domain 211.  The deployed Q5 base
+This card publishes finite-duration TwistStamped commands via the shared
+publisher subprocess in `base_command.py` (rmw_cyclonedds_cpp / Domain 211).  The deployed Q5 base
 controller accepts the verified direct stream (empty frame id, zero timestamp,
 10 Hz); the similarly shaped FastDDS remote-control stream is not a direct SDK
 route.
@@ -16,11 +16,13 @@ import math
 import threading
 import time
 
-from base_transport import (
+from base_command import (
+    BaseCommandRouter,
     MAX_ANGULAR_Z_RADPS,
     MAX_LINEAR_X_MPS,
     TOPIC,
-    get_transport,
+    create_base_router,
+    warn_on_mismatch,
 )
 from control_contract import q5_active_status, q5_is_control_ready
 from q5_acp import notify as _acp_notify
@@ -51,7 +53,8 @@ def _number(value, field: str):
 # ── Plugin ───────────────────────────────────────────────────────────────────
 
 class Plugin:
-    def __init__(self, plugin_config, namespace, executor, client):
+    def __init__(self, plugin_config, namespace, executor, client,
+                 router: BaseCommandRouter | None = None):
         self._client = client
         self._max_linear = float(plugin_config.get("max_linear_x_mps", MAX_LINEAR_X_MPS))
         self._max_angular = float(plugin_config.get("max_angular_z_radps", MAX_ANGULAR_Z_RADPS))
@@ -60,16 +63,25 @@ class Plugin:
         self._publish_rate = float(plugin_config.get("publish_rate_hz", 10.0))
         self._stop_repetitions = int(plugin_config.get("stop_repetitions", 3))
         self._frame_id = str(plugin_config.get("frame_id", ""))
-        self._driver = get_transport(
-            client,
-            publish_rate=self._publish_rate,
-            stop_repetitions=self._stop_repetitions,
-            frame_id=self._frame_id,
-            max_linear_x_mps=self._max_linear,
-            max_angular_z_radps=self._max_angular,
-            enabled=executor is not None,
-        )
-        self._driver.register_base_drive(self)
+        if router is None:
+            router = create_base_router(
+                executor,
+                publish_rate=self._publish_rate,
+                stop_repetitions=self._stop_repetitions,
+                frame_id=self._frame_id,
+                max_linear_x_mps=self._max_linear,
+                max_angular_z_radps=self._max_angular,
+            )
+        else:
+            warn_on_mismatch(
+                router,
+                publish_rate=self._publish_rate,
+                stop_repetitions=self._stop_repetitions,
+                frame_id=self._frame_id,
+            )
+        self._router = router
+        self._router.register_cancel(CARD, self._external_cancel)
+        self._driver = self._router.driver
         self._action_lock = threading.Lock()
         self._active_action = None
 
@@ -229,23 +241,34 @@ class Plugin:
         with self._action_lock:
             return self._active_action is not None
 
-    def _pause_servo(self, reason: str, *, brake: bool = True) -> bool:
-        pauser = getattr(self._driver, "pause_servo_for_explicit", None)
-        return bool(pauser(reason, brake=brake)) if callable(pauser) else False
+    def _external_cancel(self):
+        self._driver.stop()
+        self._finish_active("cancelled", {"reason": "cancelled_by_peer_base_card"})
 
     def stop(self):
-        self._pause_servo("base_drive.stop")
+        self._router.pause_servo_for_explicit("base_drive.stop")
         self._driver.stop()
-        self._finish_active("cancelled", {"reason": "plugin_stopped"})
+        active = self._finish_active("cancelled", {"reason": "plugin_stopped"})
+        if active is None:
+            self._router.release(CARD)
         return {"state": "idle"}
 
-    def _finish_active(self, status: str, result: dict, action_id: str | None = None):
+    def _finish_active(
+        self,
+        status: str,
+        result: dict,
+        action_id: str | None = None,
+        *,
+        release_router: bool = True,
+    ):
         with self._action_lock:
             active = self._active_action
             if active is None or (action_id is not None and active["action_id"] != action_id):
                 return None
             self._active_action = None
             active["stop_event"].set()
+        if release_router:
+            self._router.release(CARD)
         _acp_notify(active["action_id"], status, {**active["command"], **result}, CARD)
         return active
 
@@ -261,7 +284,11 @@ class Plugin:
         self._finish_active("completed", {"duration_s": duration_s, "stopped_automatically": True}, action_id)
 
     def _cancel_for_replacement(self):
-        active = self._finish_active("cancelled", {"reason": "replaced_by_new_command"})
+        active = self._finish_active(
+            "cancelled",
+            {"reason": "replaced_by_new_command"},
+            release_router=False,
+        )
         if active is not None:
             self._driver.stop()
 
@@ -269,12 +296,19 @@ class Plugin:
                             angular_z_degps: float, duration_s: float, supplied_action_id=None):
         # Pause loco_servo without queueing a separate stop ahead of our move so
         # the shared subprocess never inserts a 300 ms zero-burst stall; if move
-        # fails below, issue an explicit stop so the chassis does not coast.
-        paused_servo = self._pause_servo(f"base_drive.{action}", brake=False)
+        # fails below, release the router and issue an explicit stop.
+        ok, owner = self._router.acquire(CARD, brake_servo=False)
+        if not ok:
+            return _failure(
+                "BASE_BUSY",
+                f"Q5 base is currently owned by '{owner}'; stop it before running {CARD}",
+                active_owner=owner,
+                status=self._control_status(),
+            )
         self._cancel_for_replacement()
         if not self._driver.move(linear_x, angular_z, duration_s):
-            if paused_servo:
-                self._driver.stop()
+            self._router.release(CARD)
+            self._driver.stop()
             return _failure("ROS_UNAVAILABLE",
             "Q5 base-drive CycloneDDS publisher is unavailable; no velocity command was sent",
                             status=self._control_status())
@@ -309,11 +343,14 @@ class Plugin:
                     "active_command": active["command"] if active else None,
                     "safety": self._control_status()}
         if action in ("cancel", "stop"):
-            self._pause_servo(f"base_drive.{action}")
+            cancelled_peer = self._router.cancel_other(CARD)
             self._driver.stop()
             active = self._finish_active("cancelled", {"reason": "cancelled_by_request"})
+            if active is None:
+                self._router.release(CARD)
             return {"ok": True, "state": "idle", "reason": "command",
-                    "action_id": active["action_id"] if active else None}
+                    "action_id": active["action_id"] if active else None,
+                    "cancelled_peer": cancelled_peer}
 
         if action not in ("forward", "backward", "turn_left", "turn_right", "move"):
             return None
@@ -331,5 +368,5 @@ class Plugin:
                                         args.get("action_id"))
 
 
-def make_plugin(plugin_config, namespace, executor, client):
-    return Plugin(plugin_config, namespace, executor, client)
+def make_plugin(plugin_config, namespace, executor, client, router: BaseCommandRouter | None = None):
+    return Plugin(plugin_config, namespace, executor, client, router=router)

@@ -14,10 +14,11 @@ adapted to Q5's differential wheeled base and dual-DDS architecture:
     received in `q5_media_bridge.BridgeWorker` without altering producer
     timestamps, drained through a zero-priority bounded inbox into
     `common.control.ControlSink`, and dispatched over the shared Domain 211 /
-    CycloneDDS `BaseTransport` (`TwistStamped`, empty `frame_id`, zero stamp).
-  * **Arbitration with `base_drive`**: both cards share one `BaseTransport`.
-    Explicit `base_drive` actions preempt and pause `loco_servo` first;
-    `loco_servo` refuses to start or resume while `base_drive` is moving.
+    CycloneDDS `BaseCommandRouter` (`TwistStamped`, empty `frame_id`, zero stamp).
+  * **Arbitration with `base_drive` / `loco_relative_move`**: all base cards
+    share one `BaseCommandRouter`. Explicit `base_drive` / `loco_relative_move`
+    actions preempt and pause `loco_servo` first; `loco_servo` refuses to start
+    or resume while an explicit base card owns the chassis.
 """
 
 from __future__ import annotations
@@ -29,10 +30,11 @@ import re
 import threading
 import time
 
-from base_transport import (
+from base_command import (
+    BaseCommandRouter,
     MAX_ANGULAR_Z_RADPS as WZ_CEILING,
     MAX_LINEAR_X_MPS as VX_CEILING,
-    get_transport,
+    create_base_router,
 )
 from common.control import ControlSink, parse_descriptor
 from control_contract import q5_is_control_ready
@@ -307,6 +309,7 @@ class Plugin:
         executor,
         client,
         *,
+        router: BaseCommandRouter | None = None,
         transport=None,
         clock=None,
         wall_clock=None,
@@ -318,11 +321,13 @@ class Plugin:
         self._clock = clock or (lambda: int(time.monotonic() * 1000))
         self._wall_clock = wall_clock or (lambda: int(time.time() * 1000))
 
-        self._transport = transport if transport is not None else get_transport(
-            client, enabled=executor is not None
+        self._router = (
+            router if router is not None
+            else (transport if transport is not None else create_base_router(executor))
         )
-        default_vx_ceiling = getattr(self._transport, "max_linear_x_mps", VX_CEILING)
-        default_wz_ceiling = getattr(self._transport, "max_angular_z_radps", WZ_CEILING)
+        self._transport = self._router
+        default_vx_ceiling = getattr(self._router, "max_linear_x_mps", VX_CEILING)
+        default_wz_ceiling = getattr(self._router, "max_angular_z_radps", WZ_CEILING)
 
         self._expected_hz = _positive_finite(cfg.get("expected_hz", DEFAULT_EXPECTED_HZ), "expected_hz")
         if self._expected_hz > MAX_HZ:
@@ -675,10 +680,11 @@ class Plugin:
         except ValueError as exc:
             return {"state": "error", "message": str(exc)}
 
-        if self._transport.base_drive_active():
+        if self._router.explicit_owner_active():
+            owner = self._router.active_owner() or "base_drive"
             return {
                 "state": "error",
-                "message": "base_drive 正在驱动底盘，请先调用 base_drive 的 cancel 停止后再启动 loco_servo",
+                "message": f"{owner} 正在驱动底盘，请先停止 {owner} 后再启动 loco_servo",
             }
 
         cfg_sub = getattr(self._client, "configure_velocity_input", None)
@@ -770,10 +776,11 @@ class Plugin:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
             if not halted:
-                if self._transport.base_drive_active():
+                if self._router.explicit_owner_active():
+                    owner = self._router.active_owner() or "base_drive"
                     return {
                         "state": "error",
-                        "message": "base_drive 正在驱动底盘，请先停止 base_drive 后再恢复",
+                        "message": f"{owner} 正在驱动底盘，请先停止 {owner} 后再恢复",
                     }
                 dry_run = self._dry_run
             else:
@@ -827,7 +834,7 @@ class Plugin:
         # Brake before tearing down so wheels never coast, unless base_drive
         # currently owns the shared chassis (avoid cancelling an in-flight
         # base_drive move when stopping a paused loco_servo card).
-        if (was_running or was_moving) and not self._transport.base_drive_active():
+        if (was_running or was_moving) and not self._router.explicit_owner_active():
             self._hold("stop")
         else:
             with self._lock:
@@ -986,11 +993,12 @@ class Plugin:
             rotate_only = self._rotate_only
             dry_run = self._dry_run
 
-            if self._transport.base_drive_active():
-                # base_drive already owns the chassis and has queued its move;
-                # yield without issuing a stop that would cancel it.
+            if self._router.explicit_owner_active():
+                # An explicit base card already owns the chassis and has queued
+                # its move; yield without issuing a stop that would cancel it.
+                owner = self._router.active_owner() or "explicit_base"
                 self._last_applied_values = ZERO
-                self.pause_for_explicit_command("base_drive_active", brake=False)
+                self.pause_for_explicit_command(f"{owner}_active", brake=False)
                 return
 
             if rotate_only and vx != 0.0:
@@ -1065,9 +1073,9 @@ class Plugin:
             self._last_applied_values = ZERO
             dry_run = self._dry_run and not force_physical
 
-        # Never queue a physical stop onto the shared subprocess while
-        # base_drive owns the chassis (e.g. pause/config/stop while preempted).
-        if dry_run or self._transport.base_drive_active():
+        # Never queue a physical stop onto the shared subprocess while an
+        # explicit base card owns the chassis (e.g. pause/config/stop while preempted).
+        if dry_run or self._router.explicit_owner_active():
             with self._lock:
                 self._hardware_moving = False
             return True
@@ -1134,5 +1142,5 @@ class Plugin:
 LocoServoPlugin = Plugin
 
 
-def make_plugin(plugin_config, namespace, executor, client):
-    return Plugin(plugin_config, namespace, executor, client)
+def make_plugin(plugin_config, namespace, executor, client, router: BaseCommandRouter | None = None):
+    return Plugin(plugin_config, namespace, executor, client, router=router)

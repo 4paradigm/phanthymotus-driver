@@ -318,14 +318,12 @@ class JointControlTests(unittest.TestCase):
         import io
         import json
         requests = []
-        opener = mock.Mock()
-        def respond(request, timeout):
+        def respond(request, timeout=3, context=None):
             requests.append(json.loads(request.data))
             self.assertEqual("POST", request.get_method())
             self.assertTrue(request.full_url.endswith("/api/acp/complete"))
             return io.BytesIO(b'{"ok":true,"action_id":"action-test"}')
-        opener.open.side_effect = respond
-        with mock.patch.dict("os.environ", {"AGENT_CORE_CA_CERT": "/test/ca.pem"}), mock.patch("ssl.create_default_context"), mock.patch("urllib.request.build_opener", return_value=opener):
+        with mock.patch.dict("os.environ", {"AGENT_CORE_CA_CERT": "/test/ca.pem"}), mock.patch("ssl.create_default_context"), mock.patch("urllib.request.urlopen", side_effect=respond):
             for status in ("completed", "error", "cancelled"):
                 self.controller._post_completion("action-test", status, {"measured": True})
         self.assertEqual(["completed", "error", "cancelled"], [r["status"] for r in requests])

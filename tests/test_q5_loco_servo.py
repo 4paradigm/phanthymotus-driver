@@ -26,8 +26,8 @@ for p in (str(ROOT), str(Q5_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import base_command  # noqa: E402
 import base_drive  # noqa: E402
-import base_transport  # noqa: E402
 import loco_servo  # noqa: E402
 import q5_media_bridge  # noqa: E402
 from common.control import parse_descriptor  # noqa: E402
@@ -175,8 +175,7 @@ def _make_card(
 ):
     client = client or FakeQ5Client()
     driver = driver or FakeSubprocDriver()
-    transport = base_transport.BaseTransport(driver=driver)
-    setattr(client, "_q5_base_transport", transport)
+    router = base_command.create_base_router(None, driver=driver)
     mono = mono_ms if mono_ms is not None else [10_000]
     wall = wall_ms if wall_ms is not None else [1_700_000_000_000]
     card = loco_servo.Plugin(
@@ -184,11 +183,11 @@ def _make_card(
         "q5",
         executor=None,
         client=client,
-        transport=transport,
+        router=router,
         clock=lambda: mono[0],
         wall_clock=lambda: wall[0],
     )
-    return card, client, driver, transport, mono, wall
+    return card, client, driver, router, mono, wall
 
 
 # ── Descriptor & schema contracts ────────────────────────────────────────────
@@ -514,9 +513,9 @@ def test_speed_preset_updates_descriptor_and_caps_velocity():
 # ── Arbitration with base_drive ──────────────────────────────────────────────
 
 def test_base_drive_preempts_loco_servo_and_blocks_restart_while_moving():
-    card, client, driver, transport, mono, wall = _make_card(dry_run=False)
-    drive = base_drive.Plugin({}, "q5", executor=None, client=client)
-    assert drive._driver is transport
+    card, client, driver, router, mono, wall = _make_card(dry_run=False)
+    drive = base_drive.Plugin({}, "q5", executor=None, client=client, router=router)
+    assert drive._router is router
     try:
         card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
         client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
@@ -547,22 +546,18 @@ def test_base_drive_preempts_loco_servo_and_blocks_restart_while_moving():
 
 def test_apply_preemption_yields_without_cancelling_inflight_base_drive():
     """Defensive preemption in _apply must yield without queueing a stop on base_drive's move."""
-    card, client, driver, transport, mono, wall = _make_card(dry_run=False)
-    drive = base_drive.Plugin({}, "q5", executor=None, client=client)
+    card, client, driver, router, mono, wall = _make_card(dry_run=False)
+    drive = base_drive.Plugin({}, "q5", executor=None, client=client, router=router)
     try:
         assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
         client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
         assert _wait_until(lambda: len(driver.moves) == 1)
 
-        # Simulate the narrow race where base_drive already queued its move and
-        # became active while loco_servo is still unpaused.
-        assert transport.move(0.20, 0.0, 2.0) is True
-        with drive._action_lock:
-            drive._active_action = {
-                "action_id": "base_drive_race",
-                "command": {"action": "forward", "linear_x": 0.20, "duration_s": 2.0},
-                "stop_event": threading.Event(),
-            }
+        # Simulate the narrow race where an explicit base card already holds the
+        # shared router and queued its move while loco_servo is still unpaused.
+        assert router.move(0.20, 0.0, 2.0) is True
+        with router._lock:
+            router._owner = "base_drive"
         stops_before = driver.stops
         last_move_before = driver.moves[-1]
 
@@ -575,14 +570,15 @@ def test_apply_preemption_yields_without_cancelling_inflight_base_drive():
         assert driver.stops == stops_before
         assert driver.moves[-1] == last_move_before
     finally:
+        router.release("base_drive")
         drive.dispatch("cancel", {})
         card.dispatch("stop", {})
 
 
 def test_stop_while_preempted_does_not_cancel_inflight_base_drive():
     """Stopping a paused loco_servo card must not cancel an active base_drive move."""
-    card, client, driver, transport, mono, wall = _make_card(dry_run=False)
-    drive = base_drive.Plugin({}, "q5", executor=None, client=client)
+    card, client, driver, router, mono, wall = _make_card(dry_run=False)
+    drive = base_drive.Plugin({}, "q5", executor=None, client=client, router=router)
     try:
         assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
         client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
@@ -606,8 +602,8 @@ def test_stop_while_preempted_does_not_cancel_inflight_base_drive():
 
 def test_pause_and_config_while_preempted_do_not_cancel_inflight_base_drive():
     """Calling pause or config on a preempted loco_servo must not stop base_drive."""
-    card, client, driver, transport, mono, wall = _make_card(dry_run=False)
-    drive = base_drive.Plugin({}, "q5", executor=None, client=client)
+    card, client, driver, router, mono, wall = _make_card(dry_run=False)
+    drive = base_drive.Plugin({}, "q5", executor=None, client=client, router=router)
     try:
         assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
         client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
@@ -632,34 +628,41 @@ def test_pause_and_config_while_preempted_do_not_cancel_inflight_base_drive():
         card.dispatch("stop", {})
 
 
-def test_configure_transport_is_independent_of_plugin_order():
-    """Bundle-level configure_transport prevents first-caller-wins config drift."""
-    cfg = {
-        "plugins": {
-            "base_drive": {
-                "enabled": False,
-                "frame_id": "base_link_custom",
-                "publish_rate_hz": 12.0,
-                "stop_repetitions": 4,
-                "max_linear_x_mps": 0.40,
-                "max_angular_z_radps": 0.60,
-            },
-            "loco_servo": {
-                "enabled": True,
-            },
-        }
-    }
+def test_shared_router_is_independent_of_plugin_order_and_preempts_for_relative_move():
+    """Bundle-level BaseCommandRouter shares settings across all base cards."""
     client = FakeQ5Client()
-    transport = base_transport.configure_transport(client, cfg, enabled=False)
+    driver = FakeSubprocDriver()
+    router = base_command.create_base_router(
+        None,
+        publish_rate=12.0,
+        stop_repetitions=4,
+        frame_id="base_link_custom",
+        max_linear_x_mps=0.40,
+        max_angular_z_radps=0.60,
+        driver=driver,
+    )
     # Even when loco_servo is constructed alone (base_drive disabled), it receives
-    # the bundle transport settings and inherits the shared deployment ceilings.
-    card = loco_servo.Plugin(cfg["plugins"]["loco_servo"], "q5", executor=None, client=client)
-    assert card._transport is transport
-    assert transport.frame_id == "base_link_custom"
-    assert transport.publish_rate == pytest.approx(12.0)
-    assert transport.stop_repetitions == 4
-    assert card._max_vx_ceiling == pytest.approx(0.40)
-    assert card._max_wz == pytest.approx(0.60)
+    # the bundle router settings and inherits the shared deployment ceilings.
+    card = loco_servo.Plugin({"dry_run": False}, "q5", executor=None, client=client, router=router)
+    try:
+        assert card._router is router
+        assert router.frame_id == "base_link_custom"
+        assert router.publish_rate == pytest.approx(12.0)
+        assert router.stop_repetitions == 4
+        assert card._max_vx_ceiling == pytest.approx(0.40)
+        assert card._max_wz == pytest.approx(0.60)
+
+        # Acquiring router for loco_relative_move pauses running loco_servo & blocks resume.
+        assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
+        ok, owner = router.acquire("loco_relative_move")
+        assert ok is True and owner is None
+        assert card.dispatch("info", {})["state"] == "paused"
+        assert card.dispatch("resume", {})["state"] == "error"
+        router.release("loco_relative_move")
+        assert card.dispatch("resume", {})["state"] == "running"
+    finally:
+        router.release("loco_relative_move")
+        card.dispatch("stop", {})
 
 
 def test_concurrent_speed_preset_config_info_and_poll_no_deadlock():
@@ -722,10 +725,10 @@ def test_base_drive_supports_minimal_fake_driver_without_pause_servo():
     assert drive.stop() == {"state": "idle"}
 
 
-def test_base_transport_declares_verified_q5_dds_contract():
+def test_base_command_declares_verified_q5_dds_contract():
     """Mirror test_basic_sensors.py transport source checks."""
     drive_src = Path(base_drive.__file__).read_text(encoding="utf-8")
-    transport_src = Path(base_transport.__file__).read_text(encoding="utf-8")
+    transport_src = Path(base_command.__file__).read_text(encoding="utf-8")
     assert "reliability=ReliabilityPolicy.RELIABLE" in transport_src
     assert 'os.environ["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"' in transport_src
     assert 'plugin_config.get("publish_rate_hz", 10.0)' in drive_src
@@ -753,7 +756,7 @@ def test_media_bridge_declares_bounded_velocity_queue_and_best_effort_sub():
     assert "String, str(cmd[\"topic\"]), _on_velocity, QOS_SENSOR" in src
 
 
-def test_q5_bundle_packaging_includes_loco_servo_and_base_transport():
+def test_q5_bundle_packaging_includes_loco_servo_and_base_command():
     config = yaml.safe_load((Q5_DIR / "config.yaml").read_text(encoding="utf-8"))
     driver_yaml = yaml.safe_load((Q5_DIR / "driver.yaml").read_text(encoding="utf-8"))
     dockerfile = (Q5_DIR / "Dockerfile").read_text(encoding="utf-8")
@@ -761,7 +764,7 @@ def test_q5_bundle_packaging_includes_loco_servo_and_base_transport():
     assert config["plugins"]["loco_servo"]["enabled"] is True
     assert config["plugins"]["loco_servo"]["dry_run"] is True
     assert {"name": "loco_servo", "type": "actuator"} in driver_yaml["cards"]
-    assert "COPY base_transport.py /work/base_transport.py" in dockerfile
+    assert "COPY base_command.py /work/base_command.py" in dockerfile
     assert "COPY loco_servo.py /work/loco_servo.py" in dockerfile
 
     # Mirror Q5's strict Dockerfile runtime-module set-equality check.
