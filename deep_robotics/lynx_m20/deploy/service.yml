@@ -36,5 +36,4 @@ deep-robotics-lynx-m20:
       max-size: "10m"
       max-file: "3"
   restart: always
-  # Allow an in-flight audio stop to retry restoration before DDS teardown.
-  stop_grace_period: 60s
+  stop_grace_period: 30s

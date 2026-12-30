@@ -1,5 +1,5 @@
 # ROS Humble image, Python 3.10, manylinux arm64 and amd64.
-# The base image supplies python3-yaml. Dockerfile checks its import.
+# Only yaml.safe_load is needed by vendor_runtime. Use base python3-yaml (import checked at build).
 # Verify Digest streaming, per-device TLS and SNI before upgrading.
 --require-hashes
 --only-binary=:all:
