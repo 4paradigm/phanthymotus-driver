@@ -321,6 +321,7 @@ def test_no_sdk_no_device_and_enum_failure_do_not_break_listing(rig):
 
 def test_offline_selection_preserved_when_only_another_device_is_present(rig):
     rig.call("start")
+    wait(lambda: len(rig.sdk.streams) == 1)
     rig.call("stop")
     rig.sdk.devices = rig.sdk.devices[1:]
     rig.plugin._catalog._expires = 0
@@ -360,6 +361,133 @@ def test_slow_publisher_does_not_block_peer_or_accumulate_frames(rig):
         gate.set()
     wait(lambda: len(first.data) == 2)
     assert rig.call(key="B")["frames_published"] == 4
+
+
+def test_blocked_encoder_keeps_latest_per_channel_while_camera_reads(rig, monkeypatch):
+    from dobot.cra import camera_session
+    entered, release = threading.Event(), threading.Event()
+    encoded = []
+    original = camera_session.encode_frame
+
+    def slow(channel, frame):
+        encoded.append((channel, frame.data[0]))
+        if len(encoded) == 1:
+            entered.set()
+            release.wait(3)
+        return original(channel, frame)
+
+    monkeypatch.setattr(camera_session, "encode_frame", slow)
+    rig.call("start")
+    rig.call("start", "B", channel="depth")
+    wait(lambda: len(rig.sdk.streams) == 1)
+    stream, = rig.sdk.streams
+    try:
+        stream.send(rgb=RGB)
+        assert entered.wait(1)
+        stream.input.put({"rgb": RawFrame(bytes([2] * 48), 4, 4, "rgb8")})
+        stream.input.put({"depth": DEPTH})
+        stream.input.put({"rgb": RawFrame(bytes([3] * 48), 4, 4, "rgb8")})
+        stream.input.put({})  # When read, the previous frames have been enqueued.
+        wait(stream.input.empty)
+        assert encoded == [("rgb", 230)]
+    finally:
+        release.set()
+    wait(lambda: rig.call(key="B")["fresh"] and rig.call()["fresh"])
+    assert sorted(encoded) == [("depth", 52), ("rgb", 3), ("rgb", 230)]
+
+
+@pytest.mark.parametrize("late_error", [False, True])
+def test_late_encoder_result_does_not_cross_reconnect(rig, monkeypatch, late_error):
+    from dobot.cra import camera_session
+    entered, release, next_frame, finish = (threading.Event() for _ in range(4))
+    original = camera_session.encode_frame
+
+    def delayed(channel, frame):
+        if not entered.is_set():
+            entered.set()
+            release.wait(3)
+            if late_error:
+                raise ValueError("from old connection")
+        else:
+            next_frame.set()
+            finish.wait(3)
+        return original(channel, frame)
+
+    rig.plugin._clock = lambda: 1.0  # Ordering must not depend on timestamp precision.
+    monkeypatch.setattr(camera_session, "encode_frame", delayed)
+    rig.call("start")
+    wait(lambda: len(rig.sdk.streams) == 1)
+    old = rig.sdk.streams[0]
+    try:
+        old.send(rgb=RGB)
+        assert entered.wait(1)
+        old.input.put({"rgb": RGB})
+        old.input.put(CameraError("DEVICE_OFFLINE", "unplug"))
+        wait(lambda: len(rig.sdk.streams) == 2 and rig.sdk.streams[1].reads)
+        rig.sdk.streams[1].send(rgb=RGB)
+        release.set()
+        assert next_frame.wait(1)
+        assert rig.call()["state"] == "starting"
+        assert not rig.pubs[0].data
+    finally:
+        release.set()
+        finish.set()
+    wait(lambda: rig.call()["fresh"])
+    assert len(rig.pubs[0].data) == 1
+
+
+def test_encoder_shutdown_participates_in_stop_timeout(rig, monkeypatch):
+    from dobot.cra import camera_session
+    entered, release = threading.Event(), threading.Event()
+    original = camera_session.encode_frame
+
+    def blocked(channel, frame):
+        entered.set()
+        release.wait(3)
+        return original(channel, frame)
+
+    monkeypatch.setattr(camera_session, "encode_frame", blocked)
+    rig.plugin._stop_s = .05
+    rig.call("start")
+    wait(lambda: len(rig.sdk.streams) == 1)
+    stream = rig.sdk.streams[0]
+    try:
+        stream.send(rgb=RGB)
+        assert entered.wait(1)
+        assert rig.call("stop")["error_code"] == "STOP_TIMEOUT"
+        wait(lambda: stream.closed == 1)
+        assert rig.call("start", "B")["error_code"] == "STOPPING"
+    finally:
+        release.set()
+    wait(lambda: rig.call()["state"] == "idle")
+    assert not rig.pubs[0].data
+
+
+def test_publish_error_from_old_connection_does_not_cancel_new_frame(rig):
+    entered, release = threading.Event(), threading.Event()
+    rig.call("start")
+    wait(lambda: len(rig.sdk.streams) == 1)
+    pub, = rig.pubs
+    publish = pub.publish
+
+    def late_failure(data):
+        entered.set()
+        release.wait(3)
+        raise RuntimeError("old publisher")
+
+    pub.publish = late_failure
+    try:
+        rig.sdk.streams[0].send(rgb=RGB)
+        assert entered.wait(1)
+        rig.sdk.streams[0].input.put(CameraError("DEVICE_OFFLINE", "unplug"))
+        wait(lambda: len(rig.sdk.streams) == 2 and rig.sdk.streams[1].reads)
+        pub.publish = publish
+        rig.sdk.streams[1].send(rgb=RGB)
+        wait(lambda: rig.plugin._routes["cam-a"]._pending is not None)
+    finally:
+        release.set()
+    wait(lambda: rig.call()["fresh"])
+    assert len(pub.data) == 1
 
 
 def test_slow_enumeration_never_blocks_list_info_or_stop(rig):
@@ -537,6 +665,11 @@ def test_real_rpc_to_compressed_image_with_fake_dds(monkeypatch):
             status = invoke(key, "info")
             msg, = published[f"/dobot_cra/ext_camera/{key}/{ch}"]
             assert msg.format == fmt and msg.header.stamp == "ros-clock"
+            assert msg.data.typecode == "B"
+            if ch == "rgb":
+                assert Image.open(BytesIO(msg.data)).size == (4, 4)
+            else:
+                assert zlib.decompress(msg.data) == b"\x34\x12" * (640 * 480)
             assert msg.header.frame_id == status["frame_id"] == f"dobot_cra_hex_412d31_{ch}_optical"
             assert status["fresh"] and status["frames_published"] == 1
             assert invoke(key, "stop")["state"] == "idle"

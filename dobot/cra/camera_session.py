@@ -1,4 +1,4 @@
-"""One grab loop per serial, one latest-frame mailbox per ROS topic."""
+"""One grab loop and encoder per serial, one latest-frame mailbox per ROS topic."""
 
 from __future__ import annotations
 
@@ -54,8 +54,10 @@ class Subscription:
             self._pending = (self._epoch, packet, captured)
             self._ready.notify()
 
-    def fail(self, error):
+    def fail(self, error, *, expected_epoch=None):
         with self._ready:
+            if self._closed or (expected_epoch is not None and self._epoch != expected_epoch):
+                return
             self._error = error
             self._epoch += 1
             self._pending = None
@@ -88,7 +90,7 @@ class Subscription:
                 try:
                     self._publisher.publish(packet.data)
                 except Exception as exc:
-                    self.fail(camera_error(exc, "PUBLISH_FAILED"))
+                    self.fail(camera_error(exc, "PUBLISH_FAILED"), expected_epoch=epoch)
                     continue
                 with self._ready:
                     if self._closed or self._epoch != epoch:
@@ -141,6 +143,9 @@ class CameraSession:
         self._clock = clock
         self._retry_s = retry_s
         self._lock = threading.Lock()
+        self._ready = threading.Condition(self._lock)
+        self._pending = {}
+        self._epoch = 0
         self._routes = set()
         self._stop = threading.Event()
         self._failure = None
@@ -161,6 +166,7 @@ class CameraSession:
             self._routes.discard(route)
             if not self._routes:
                 self._stop.set()
+                self._ready.notify()
                 return True
             return False
 
@@ -197,23 +203,60 @@ class CameraSession:
             if not batch:
                 self._stop.wait(0.01)
                 continue
-            for channel, readers in targets.items():
-                frame = batch.get(channel)
-                if frame is None:
-                    continue
-                try:
-                    if isinstance(frame, CameraError):
-                        raise frame
-                    packet = encode_frame(channel, frame)
-                except Exception as exc:
-                    for route in readers:
-                        route.fail(camera_error(exc, "FRAME_INVALID"))
-                else:
+            # read() returns owned bytes. Keep the readers from before the read:
+            # a new subscriber must never inherit a prior subscription's frame.
+            with self._ready:
+                for channel, readers in targets.items():
+                    if batch.get(channel) is not None:
+                        self._pending[channel] = (batch[channel], readers, captured)
+                if self._pending:
+                    self._ready.notify()
+            del batch
+
+    def _encode(self):
+        while not self._stop.is_set():
+            self._encode_pending()
+
+    def _encode_pending(self):
+        # Limit raw image lifetimes to one batch, including during reconnects.
+        with self._ready:
+            self._ready.wait_for(lambda: self._stop.is_set() or self._pending)
+            if self._stop.is_set():
+                return
+            epoch, work = self._epoch, self._pending
+            self._pending = {}
+        for channel, (frame, readers, captured) in work.items():
+            error = None
+            try:
+                if isinstance(frame, CameraError):
+                    raise frame
+                packet = encode_frame(channel, frame)
+            except Exception as exc:
+                error = camera_error(exc, "FRAME_INVALID")
+            with self._lock:
+                if self._stop.is_set() or epoch != self._epoch:
+                    break
+                if error is None:
                     self._delay = self._retry_s
-                    for route in readers:
+                for route in readers:
+                    if error is not None:
+                        route.fail(error)
+                    else:
                         route.offer(packet, captured)
 
     def _run(self):
+        encoder = threading.Thread(target=self._encode, daemon=True, name="cra-camera-encode")
+        encoder.start()
+        try:
+            self._grab()
+        finally:
+            with self._ready:
+                self._stop.set()
+                self._pending.clear()
+                self._ready.notify()
+            encoder.join()
+
+    def _grab(self):
         self._delay = self._retry_s
         while not self._stop.is_set():
             stream = None
@@ -223,6 +266,9 @@ class CameraSession:
             except Exception as exc:
                 error = camera_error(exc, "OPEN_FAILED" if stream is None else "READ_FAILED")
                 with self._lock:
+                    # Discard queued work and any late result from this handle.
+                    self._epoch += 1
+                    self._pending.clear()
                     self._failure = error
                     self._channels = None
                     targets = tuple(self._routes)

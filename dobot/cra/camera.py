@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from array import array
 import re
 import threading
 import time
@@ -43,7 +44,9 @@ class _Publisher:
         msg.header.frame_id = self._frame_id
         msg.header.stamp = self._node.get_clock().now().to_msg()
         msg.format = self._format
-        msg.data = data
+        # ROS 2 accepts its native uint8 sequence directly. Assigning bytes
+        # makes the generated setter validate each byte in Python.
+        msg.data = array("B", data)
         self._pub.publish(msg)
 
     def close(self):

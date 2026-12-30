@@ -11,7 +11,6 @@ import zlib
 
 DEPTH_WIDTH, DEPTH_HEIGHT = 640, 480
 _DEPTH_FORMATS = {"16UC1": "<u2", "16UC1_BE": ">u2", "32FC1": "<f4"}
-_COMPACT_COLOR = ("rgb8_planar", "yuyv", "uyvy", "nv12", "nv21")
 
 
 @dataclass(frozen=True)
@@ -44,8 +43,8 @@ def _row_stride(frame: RawFrame, bytes_per_pixel: int) -> int:
     return stride
 
 
-def _compact_rgb(frame: RawFrame, fmt: str):
-    """Unpack named formats only. YUV assumes BT.601 limited range."""
+def _yuv_to_rgb(frame: RawFrame, fmt: str):
+    """Convert named YUV formats assuming BT.601 limited range."""
     import numpy as np
 
     w, h = frame.width, frame.height
@@ -54,11 +53,6 @@ def _compact_rgb(frame: RawFrame, fmt: str):
     if frame.stride not in (0, row_bytes):
         raise ValueError("Only tightly packed color planes are supported")
     buf = np.frombuffer(frame.data, dtype=np.uint8)
-    if fmt == "rgb8_planar":
-        if buf.size != 3 * w * h:
-            raise ValueError("Invalid planar RGB length")
-        return np.ascontiguousarray(buf.reshape(3, h, w).transpose(1, 2, 0))
-
     if w % 2 or (not packed_422 and h % 2):
         raise ValueError("Invalid dimensions for subsampled YUV")
     if packed_422:
@@ -106,8 +100,18 @@ def _jpeg_bytes(frame: RawFrame) -> bytes:
         if fmt in ("rgb8", "bgr8"):
             order = "RGB" if fmt == "rgb8" else "BGR"
             image = Image.frombytes("RGB", size, frame.data, "raw", order, _row_stride(frame, 3), 1)
-        elif fmt in _COMPACT_COLOR:
-            image = Image.fromarray(_compact_rgb(frame, fmt))
+        elif fmt == "rgb8_planar":
+            pixels = frame.width * frame.height
+            if frame.stride not in (0, frame.width) or len(frame.data) != 3 * pixels:
+                raise ValueError("Invalid planar RGB stride or length")
+            # The SDK stores three full planes. Map each band without a copy
+            # and let Pillow merge them directly into its native RGB layout.
+            buf = memoryview(frame.data)
+            bands = tuple(Image.frombuffer("L", size, buf[i:i + pixels], "raw", "L", 0, 1)
+                          for i in range(0, 3 * pixels, pixels))
+            image = Image.merge("RGB", bands)
+        elif fmt in ("yuyv", "uyvy", "nv12", "nv21"):
+            image = Image.fromarray(_yuv_to_rgb(frame, fmt))
         else:
             raise ValueError("Unsupported color pixel format")
         output = BytesIO()
@@ -143,15 +147,20 @@ def _depth(frame: RawFrame) -> EncodedFrame:
         ys = (2 * np.arange(h) + 1) * frame.height // (2 * h)
         raw = raw[np.ix_(ys, xs)]
 
-    with np.errstate(over="ignore", invalid="ignore"):
-        mm = raw.astype(np.float64) * (float(scale) * 1000)
-    invalid = ~np.isfinite(mm) | (mm < 1) | (mm > 65535)
-    for code in frame.invalid_values:
-        invalid |= raw == code
-    mm[invalid] = 0
     preview = np.zeros((DEPTH_HEIGHT, DEPTH_WIDTH), dtype="<u2")
-    preview[top:top + h, left:left + w] = np.floor(mm + 0.5)
-    return EncodedFrame(zlib.compress(preview.tobytes(), 1), DEPTH_WIDTH, DEPTH_HEIGHT,
+    content = preview[top:top + h, left:left + w]
+    if dtype.kind == "u" and float(scale) == 0.001 and frame.invalid_values in ((), (0,)):
+        # C16 already in millimetres. Assignment also handles big-endian input.
+        content[:] = raw
+    else:
+        with np.errstate(over="ignore", invalid="ignore"):
+            mm = raw.astype(np.float64) * (float(scale) * 1000)
+        invalid = ~np.isfinite(mm) | (mm < 1) | (mm > 65535)
+        for code in frame.invalid_values:
+            invalid |= raw == code
+        mm[invalid] = 0
+        content[:] = np.floor(mm + 0.5)
+    return EncodedFrame(zlib.compress(preview, 1), DEPTH_WIDTH, DEPTH_HEIGHT,
                         (frame.width, frame.height), (left, top, w, h))
 
 

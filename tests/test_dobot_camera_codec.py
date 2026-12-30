@@ -46,6 +46,14 @@ def test_device_jpeg_is_verified_without_a_second_lossy_encoding():
             encode_frame("rgb", bad)
 
 
+def test_planar_jpeg_matches_interleaved_rgb_byte_for_byte():
+    # Distinct rows and channels detect a full-plane vs. row-plane mix-up.
+    rgb = np.random.default_rng(5).integers(0, 256, (47, 63, 3), dtype=np.uint8)
+    expected = encode_frame("rgb", RawFrame(rgb.tobytes(), 63, 47, "rgb8"))
+    planes = rgb.transpose(2, 0, 1).tobytes()
+    assert encode_frame("rgb", RawFrame(planes, 63, 47, "rgb8_planar", stride=63)) == expected
+
+
 @pytest.mark.parametrize("fmt", ["rgb8_planar", "yuyv", "uyvy", "nv12", "nv21"])
 def test_compact_color_quadrants_stride_and_length(fmt):
     # Red / blue above black / white. The luma endpoints 16 and 235
@@ -94,6 +102,24 @@ def test_native_depth_roundtrips_all_uint16_values_little_endian():
     assert rect == (0, 0, 640, 480)
     assert pixels.tobytes() == raw.tobytes()
     assert pixels.ravel()[0x1234:0x1235].tobytes() == b"\x34\x12"
+
+
+@pytest.mark.parametrize("fmt,dtype", [("16UC1", "<u2"), ("16UC1_BE", ">u2")])
+def test_millimetre_depth_matches_canvas_bytes_with_row_padding(fmt, dtype):
+    w, h = 1536, 1280
+    rows = np.arange(h * (w + 1), dtype=dtype).reshape(h, w + 1)
+    frame = RawFrame(rows.tobytes(), w, h, fmt, stride=2 * (w + 1),
+                     depth_scale_m=.001, invalid_values=(0,))
+    expected = np.zeros((480, 640), dtype="<u2")
+    x = ((np.arange(576) + .5) * w / 576).astype(int)
+    y = ((np.arange(480) + .5) * h / 480).astype(int)
+    expected[:, 32:-32] = rows[np.ix_(y, x)]
+    packet = encode_frame("depth", frame)
+    assert packet.content_xywh == (32, 0, 576, 480)
+    assert packet.data == zlib.compress(expected.tobytes(), 1)
+    masked = replace(frame, invalid_values=(0, int(expected[0, 32])))
+    expected[expected == expected[0, 32]] = 0
+    assert encode_frame("depth", masked).data == zlib.compress(expected.tobytes(), 1)
 
 
 def test_big_endian_padded_rows_mask_device_codes_before_scaling():
