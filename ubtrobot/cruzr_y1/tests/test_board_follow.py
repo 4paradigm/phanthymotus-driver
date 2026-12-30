@@ -250,9 +250,10 @@ class PlaybackBoardTests(unittest.TestCase):
         self.assertEqual(1, run.call_count)
         self.assertEqual(self.record(), json.loads(run.call_args.kwargs['input']))
         self.assertEqual(2, ssh.call_count)
-        script = base64.b64decode(
-            ssh.call_args_list[1].args[0][len('sh -c "$(echo '):-len(' | base64 -d)"')]).decode()
-        self.assertIn('play_runner.py "$T" 0.5 /tmp/y1play-', script)
+        scripts = [base64.b64decode(
+            call.args[0][len('sh -c "$(echo '):-len(' | base64 -d)"')]).decode()
+            for call in ssh.call_args_list]
+        self.assertTrue(any('play_runner.py "$T" 0.5 /tmp/y1play-' in script for script in scripts))
         self.assertEqual('ready', play.next_event(1)['event'])
         self.assertEqual('done', play.stop(0.5)['reason'])
         self.assertIn('stop\n', process.stdin.written)
@@ -275,6 +276,23 @@ class PlaybackBoardTests(unittest.TestCase):
             with self.assertRaises(board_play.BoardPlayError) as caught:
                 play.start(self.record(), 0.5, 30)
         self.assertEqual('board_key_missing', caught.exception.reason)
+        run.assert_not_called()
+
+    def test_a_bad_urdf_is_rejected_before_upload(self):
+        run = Mock()
+        play = board_play.BoardPlay('not-a-robot-urdf', run=run)
+        with self.assertRaises(board_play.BoardPlayError):
+            play.start(self.record(), 0.5, 30)
+        run.assert_not_called()
+
+    def test_an_oversized_play_command_is_rejected_before_upload(self):
+        run = Mock()
+        play = board_play.BoardPlay(URDF, run=run)
+        with patch.object(board_play, 'MAX_COMMAND_BYTES', 10), \
+                patch.object(board_login, 'ssh_command', return_value=['ssh', 'board', 'x' * 100]):
+            with self.assertRaises(board_play.BoardPlayError) as caught:
+                play.start(self.record(), 0.5, 30)
+        self.assertEqual('payload_too_large', caught.exception.reason)
         run.assert_not_called()
 
 

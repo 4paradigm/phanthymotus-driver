@@ -507,6 +507,23 @@ class TeachCardTests(unittest.TestCase):
         self.assertTrue(player.stopped)
         self.assertIsNone(self.gate.owner)
 
+    def test_playback_reports_held_arms_until_it_ends(self):
+        holder = self.fake_board_play(auto_end=None)
+        self.store.save(self.take('board', [list(HANGING), list(HANGING), list(HANGING)]))
+        reply = self.card.dispatch('play', {'name': 'board', 'confirm_motion': True})
+        self.assertEqual('running', reply['state'], reply)
+        deadline = time.time() + 2
+        while 'play' not in holder and time.time() < deadline:
+            time.sleep(.02)
+        self.assertTrue(holder['play'].ready.wait(2))
+        info = self.card.dispatch('info', {})
+        self.assertEqual({'left': 'playing'}, info['held'])
+        self.assertEqual('board', info['playing'])
+        stopped = self.card.dispatch('stop_motion', {})
+        self.assertEqual('idle', stopped['state'], stopped)
+        self.assertEqual({}, self.card.dispatch('info', {})['held'])
+        self.assertIsNone(self.gate.owner)
+
     def test_board_playback_start_failure_is_reported(self):
         self.fake_board_play(start_error=board_play.BoardPlayError('no_board'))
         latest = self.play_to(list(HANGING), name='board')

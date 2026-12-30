@@ -363,10 +363,10 @@ class Recorder:
 class TeachCard:
     """The card as the canvas sees it: one action to begin recording, one to end it, and so on.
 
-    The card keeps the arms that are being led or played back to itself, so
-    that no other card moves them meanwhile. It lets go of them when the
-    board hand-guiding session has ended and the arms are seen at rest, and
-    when a playback has finished or been stopped.
+    The card keeps the arms that are being led, played back or homed to
+    itself, so that no other card moves them meanwhile. It lets go of them
+    when the board hand-guiding session has ended and the arms are seen at
+    rest, and when a playback or home has finished or been stopped.
     """
     MOTION_ACTIONS = ('start_trajectory', 'play', 'home')
 
@@ -438,7 +438,7 @@ class TeachCard:
              'side': {'type': 'string', 'enum': ['left', 'right', 'both'], 'default': 'left',
                       'description': '哪条手臂进入牵引：left 左臂，right 右臂，both 双臂。'},
              'joint': {'type': 'string', 'enum': ['all'] + list(FOLLOW_JOINTS), 'default': 'all',
-                       'description': 'follow 模式下可只放开这一个关节（肩 pitch/roll/yaw、肘 roll/yaw、腕 roll/pitch）；all 为整条手臂。仅单臂、follow 可用。'},
+                       'description': '跟随模式下可只放开这一个关节（肩 pitch/roll/yaw、肘 roll/yaw、腕 roll/pitch）；all 为整条手臂。仅单臂可用。'},
              'speed': {'type': 'string', 'enum': list(SPEEDS), 'default': '1x',
                        'description': '采样点之间的等待倍率，不限制机械臂速度。'}})
         _motion_schema(schema, self.MOTION_ACTIONS)
@@ -577,6 +577,10 @@ class TeachCard:
         finally:
             with self.lock:
                 self.active = self.playing = None
+                if action in ('play', 'home'):
+                    for arm, why in list(self.held.items()):
+                        if why in ('playing', 'homing'):
+                            self.held.pop(arm, None)
                 if self.stopping is None and not self.held:
                     self._release()
                 self.latest = {'action_id': ident, 'status': status, 'result': result, 'action': action}
@@ -701,6 +705,10 @@ class TeachCard:
         """End whatever this card is keeping the arms for."""
         if any(why == 'following' for why in self.held.values()):
             self._end_following()
+        with self.lock:
+            for arm, why in list(self.held.items()):
+                if why in ('playing', 'homing'):
+                    self.held.pop(arm, None)
 
     def _end_following(self):
         """End the board session, and only then let go of the arms, once they are seen at rest."""
@@ -913,6 +921,9 @@ class TeachCard:
         if not self._are_there(arms, points[0], current):
             raise TeachError('start_pose_mismatch')
         self._check_cancel()
+        with self.lock:
+            for arm in arms:
+                self.held[arm] = 'playing'
         return self._play_board(record, speed_name, share)
 
     def _play_board(self, record, speed_name, share):
@@ -988,6 +999,9 @@ class TeachCard:
         if self.collision_model is None:
             raise TeachError('arm_model_unavailable:' + str(self.arm_model_error))
         self._subscribe_joints()
+        with self.lock:
+            for arm in ('left', 'right'):
+                self.held[arm] = 'homing'
         homing = self.home_factory(self.urdf)
         try:
             homing.start()

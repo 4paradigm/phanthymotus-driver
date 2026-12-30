@@ -44,15 +44,18 @@ class BoardPlay(BoardFollow):
             raise BoardPlayError('invalid_trajectory')
         remote_path = '/tmp/y1play-%s.json' % uuid.uuid4().hex
         data = json.dumps(record, separators=(',', ':')).encode('utf-8')
+        payload = _payload(self.urdf)
         try:
-            self._upload(remote_path, data)
-            payload = _payload(self.urdf)
             command = board_login.ssh_command(_remote_command(
                 payload, int(seconds) + 10, 'play_runner.py', '%g %s' % (share, remote_path)))
         except board_login.BoardError as exc:
             raise BoardPlayError(exc.reason) from None
         if len(command[-1].encode()) > MAX_COMMAND_BYTES:
             raise BoardPlayError('payload_too_large')
+        try:
+            self._upload(remote_path, data)
+        except board_login.BoardError as exc:
+            raise BoardPlayError(exc.reason) from None
         try:
             self.process = self.popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, text=True, bufsize=1)

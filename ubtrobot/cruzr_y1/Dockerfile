@@ -6,19 +6,22 @@ RUN . /opt/ros/humble/setup.sh && colcon build --merge-install --install-base /o
 
 FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR=https://pypi.org/simple/
-# The base image's apt mirror resolves only inside the Tencent VPC, as phanthy/office says too.
+# The base image has gcc but no ssh; its apt mirror resolves only inside the
+# Tencent VPC. Use a temporary source list for the install so /etc/apt is never
+# rewritten. The long-term place for ssh and the mirror choice is the base image.
 ARG UBUNTU_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports
-# ssh, ssh-keygen and ssh-keyscan, for the teach card to reach the motion board;
-# installed only when the base image does not have them yet.
 RUN set -eu; \
-    cp -a /etc/apt /tmp/apt-sources.before-install; \
-    grep -RIl 'mirrors.tencentyun.com/ubuntu-ports' /etc/apt 2>/dev/null | \
-        xargs -r sed -i "s#https*://mirrors[.]tencentyun[.]com/ubuntu-ports#${UBUNTU_MIRROR}#g"; \
     if [ "$(dpkg-query -W -f='${Status}' openssh-client 2>/dev/null || true)" != "install ok installed" ]; then \
-        apt-get update && apt-get install -y --no-install-recommends openssh-client && rm -rf /var/lib/apt/lists/*; \
-    fi; \
-    rm -rf /etc/apt; \
-    mv /tmp/apt-sources.before-install /etc/apt
+        cp /etc/apt/sources.list /tmp/ubuntu.sources.list; \
+        sed -i "s#https*://mirrors[.]tencentyun[.]com/ubuntu-ports#${UBUNTU_MIRROR}#g" /tmp/ubuntu.sources.list; \
+        mkdir -p /tmp/apt-sources-empty; \
+        apt-get -o Dir::Etc::sourcelist=/tmp/ubuntu.sources.list \
+                -o Dir::Etc::sourceparts=/tmp/apt-sources-empty update; \
+        apt-get -o Dir::Etc::sourcelist=/tmp/ubuntu.sources.list \
+                -o Dir::Etc::sourceparts=/tmp/apt-sources-empty \
+                install -y --no-install-recommends openssh-client; \
+        rm -rf /tmp/ubuntu.sources.list /tmp/apt-sources-empty /var/lib/apt/lists/*; \
+    fi
 COPY --from=audio-builder /opt/cruzr-y1-audio/ /opt/cruzr-y1-audio/
 
 WORKDIR /work
@@ -49,6 +52,8 @@ COPY resource/follow_runner.py resource/play_runner.py resource/home_runner.py r
 # updates. Build the small shared object here and ship it with the payload.
 RUN gcc -O2 -Wall -Wextra -shared -fPIC -o /work/resource/arm_link.so \
         /work/resource/arm_link.c -lpthread
+RUN test -s /work/resource/arm_link.so && \
+    python3 -c "import ctypes; ctypes.CDLL('/work/resource/arm_link.so')"
 COPY common/logsafe.py /deploy/common/logsafe.py
 
 EXPOSE 15751
