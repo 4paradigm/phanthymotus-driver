@@ -332,24 +332,19 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertNotIn("create_timer(0.05, self._send_active_native_velocity)", source)
         self.assertNotIn("create_timer(0.1, self._publish_active_velocity)", source)
 
-    def test_camera_identity_enable_gate_and_native_power(self):
-        for name, disabled, side in (("camera_front", "camera_rear", "Front"),
-                                     ("camera_rear", "camera_front", "Back")):
-            nodes = Mock(is_pro=False, native=protocol.BasicServerClient({}), streams={})
-            with (self.subTest(camera=name), patch.object(m20, "M20Nodes", return_value=nodes),
+    def test_camera_identity_and_enable_gate(self):
+        for name, disabled in (("camera_front", "camera_rear"), ("camera_rear", "camera_front")):
+            nodes = Mock(is_pro=False, streams={})
+            with (self.subTest(camera=name), patch.dict(os.environ, {}, clear=True),
+                  patch.object(m20, "M20Nodes", return_value=nodes),
                   patch.dict(sys.modules, {"sensor_msgs.msg": Mock(), "std_msgs.msg": Mock()})):
-                config = {disabled: {"enabled": False}, "battery": {"enabled": False}}
+                config = {name: {"enabled": True}, "battery": {"enabled": False}}
                 plugins = m20.build_plugins(config, "host", Mock())
                 card, = (p for p in plugins if isinstance(p, m20.M20CameraPlugin))
                 self.assertEqual(name, card.PREFIX)
                 self.assertEqual(name, card.get_tool()["name"])
                 topics = [c.args[1] for c in nodes.core.create_publisher.call_args_list]
                 self.assertNotIn(f"/host/lynx_m20/{disabled}", topics)
-                self.assertIsNone(card.dispatch("info", {})["power_on"])
-                for value, expected in ((1, True), (0, False), (2, None), ("1", None), (True, None)):
-                    items = {"DevEnable": {"Video": {side: value}}}
-                    nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 5, "Items": items}})
-                    self.assertIs(card.dispatch("info", {})["power_on"], expected)
 
     def test_camera_reconnects_after_worker_failure_and_missing_reference(self):
         from deep_robotics.lynx_m20 import camera

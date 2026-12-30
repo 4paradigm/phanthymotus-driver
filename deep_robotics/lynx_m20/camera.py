@@ -8,9 +8,10 @@ from contextlib import ExitStack
 from subprocess import PIPE, Popen
 
 from common.camera_info import build as camera_info
+from common.mjpeg import jpeg_frames
 from common.snapshot_archive import terminate_process
 from common.vendor_runtime import tool
-from deep_robotics.lynx_m20.rtsp_jpeg import latest_jpeg_frames, rtsp_jpeg_command
+from deep_robotics.lynx_m20.rtsp_jpeg import rtsp_jpeg_command
 
 WIDTH, HEIGHT = 480, 360
 
@@ -24,13 +25,16 @@ class M20CameraPlugin:
         from sensor_msgs.msg import CompressedImage
 
         self.PREFIX, self.url = name, url
-        self.core, self.native = nodes.core, nodes.native
+        self.core = nodes.core
         self.clock, self._image_type = nodes.robot.get_clock(), CompressedImage
         self.topic = f"/{namespace}/lynx_m20/{name}"
         self.topic_out = [{"topic": self.topic, "format": "image/jpeg"}]
         camera_id = f"deep_robotics/lynx_m20/{name}"
-        self.camera_info = [camera_info(**self.topic_out[0], id=camera_id, width=WIDTH, height=HEIGHT,
-                                        half_fov_rad=None, source="unknown", pipeline=[camera_id])]
+        self.camera_info = [camera_info(
+            **self.topic_out[0], id=camera_id, width=WIDTH, height=HEIGHT,
+            half_fov_rad=None, source="unknown",
+            pipeline=[camera_id, f"{camera_id}/ffmpeg-scale-pad-{WIDTH}x{HEIGHT}"],
+        )]
         self.publisher = self.core.create_publisher(CompressedImage, self.topic, 2)
         self._lock, self._stop = threading.Lock(), threading.Event()
         self._stop.set()
@@ -64,19 +68,10 @@ class M20CameraPlugin:
         state = "error" if "error" in details else self.LIFECYCLE_STATES.get(action, stream)
         result = dict(details, state=state, stream_state=stream, topic_out=self.topic_out)
         if action == "info":
-            result.update(camera_info=self.camera_info, power_on=self._power_on())
+            result["camera_info"] = self.camera_info
         elif action not in ("start", "stop"):
             result.update(source_url=self.url, source_format="video/h265")
         return result
-
-    def _power_on(self):
-        value = self.native.read_report("1002:5", since=0.0, max_age=3.0)
-        side = "Front" if self.PREFIX == "camera_front" else "Back"
-        for key in ("PatrolDevice", "Items", "DevEnable", "Video", side):
-            if not isinstance(value, dict) or str(value.get("ErrorCode", 0)) != "0":
-                return None
-            value = value.get(key)
-        return bool(value) if type(value) is int and value in (0, 1) else None
 
     def _run(self):
         self._retries = 0
@@ -129,7 +124,7 @@ class M20CameraPlugin:
 
     def _publish_frames(self, chunks):
         stable_since = None
-        for frame in latest_jpeg_frames(chunks):
+        for frame in jpeg_frames(chunks, latest_only=True):
             if self._stop.is_set():
                 return
             image = self._image_type(format="jpeg", data=array("B", frame))

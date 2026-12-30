@@ -1,6 +1,7 @@
 """Lynx M20 low-latency HEVC capture using FFmpeg's MJPEG image pipe."""
 
 from common.ffmpeg import ffmpeg_executable
+from common.mjpeg import MJPEG_PIPE
 
 
 def rtsp_jpeg_command(url: str, *, width: int, height: int, fps: int) -> list[str]:
@@ -19,21 +20,5 @@ def rtsp_jpeg_command(url: str, *, width: int, height: int, fps: int) -> list[st
         "-rtsp_transport", "tcp", "-timeout", "5000000", "-threads", "2",
         "-fflags", "+discardcorrupt", "-flags", "low_delay", "-err_detect", "explode",
         "-filter_threads", "1", "-i", url, "-map", "0:v:0", "-an", "-vf", video_filter, "-fps_mode", "vfr",
-        "-threads", "1", "-q:v", "5", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+        "-q:v", "5", *MJPEG_PIPE,
     ]
-
-
-def latest_jpeg_frames(chunks):
-    """Yield the newest complete JPEG per read and keep the partial next frame."""
-    buffer = bytearray()
-    for chunk in chunks:
-        buffer.extend(chunk)
-        end = buffer.rfind(b"\xff\xd9")
-        if end < 0:
-            if len(buffer) > 8 * 1024 * 1024:
-                del buffer[:-1]  # A start marker may straddle reads.
-            continue
-        start = buffer.rfind(b"\xff\xd8", 0, end)
-        if start >= 0:
-            yield buffer[start:end + 2]
-        del buffer[:end + 2]

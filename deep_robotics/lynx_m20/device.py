@@ -1122,7 +1122,12 @@ def build_plugins(config, namespace, ros2):
         plugins.append(M20ProNavigationPlugin(nodes))
     try:
         for name, stream in (("camera_front", "video1"), ("camera_rear", "video2")):
-            if config.get(name, {}).get("enabled", True) is True:
+            section = config.get(name)
+            enabled = isinstance(section, dict) and section.get("enabled") is True
+            override = os.getenv(f"M20_{name.upper()}_ENABLED")
+            if override is not None:
+                enabled = override.strip().lower() == "true"
+            if enabled:
                 url = f"rtsp://{nodes.native.host}:8554/{stream}"
                 plugins.append(M20CameraPlugin(nodes, namespace, name, url))
         if nodes.is_pro:

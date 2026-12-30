@@ -135,20 +135,27 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
         }
-        for variant in ("standard", "pro"):
-            with self.subTest(variant=variant):
+        cameras = {"camera_front", "camera_rear"}
+        self.assertTrue(cameras.isdisjoint(expected))
+        for variant, enabled in (("standard", False), ("standard", True), ("pro", True)):
+            with self.subTest(variant=variant, cameras=enabled):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
                 core.errors.return_value = {}
+                env = {"M20_CORE_FASTDDS_PROFILE": "/test/dds.xml", "M20_MODEL_VARIANT": variant}
+                if enabled:
+                    env.update({f"M20_{name.upper()}_ENABLED": "true" for name in cameras})
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "deep_robotics.lynx_m20.domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
-                with patch.dict(sys.modules, modules), patch.dict(os.environ, {"M20_CORE_FASTDDS_PROFILE": "/test/dds.xml", "M20_MODEL_VARIANT": variant}, clear=True), patch.object(device, "BasicServerClient", return_value=native):
+                with patch.dict(sys.modules, modules), patch.dict(os.environ, env, clear=True), patch.object(device, "BasicServerClient", return_value=native):
                     plugins = device.build_plugins(config, "lynx_m20", ros2)
                     nodes = plugins[0].nodes
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
                         extra = {"odometry", "navigation", "gas_sensor"} if variant == "pro" else set()
+                        if enabled:
+                            extra.update(cameras)
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         for plugin in plugins:
                             if isinstance(plugin, (device.M20HibernatePlugin, device.M20MotionPlugin,
@@ -199,8 +206,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                     for action, state in (("info", "ready"), ("start", start), ("stop", "idle")):
                                         reply = bundle.dispatch(name, {"action": action})
                                         self.assertEqual(state, reply["state"])
-                                        if name in ("camera_front", "camera_rear") and action == "info":
+                                        if name in cameras and action == "info":
                                             spec, = reply["camera_info"]
+                                            self.assertEqual([spec["id"], f"{spec['id']}/ffmpeg-scale-pad-480x360"], spec["pipeline"])
                                             self.assertEqual((480, 360, None, "unknown"), (spec["width"], spec["height"], spec["half_fov_rad"], spec["source"]))
                                             self.assertEqual([{"topic": spec["topic"], "format": "image/jpeg"}], card["topic_out"])
                                         if name in ("joints", "imu", "camera_front", "camera_rear"):
