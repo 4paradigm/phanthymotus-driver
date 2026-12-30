@@ -789,7 +789,7 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
             self.assertEqual(applied["mode"], "live_readonly")
             self.assertEqual(applied["isw_url"], "http://192.168.1.20:10090")
             self.assertEqual(unconfigured_map["device"].dispatch("start", {})["state"], "ready")
-            self.assertEqual(unconfigured_map["device_status"].dispatch("info", {})["state"], "running")
+            self.assertEqual(unconfigured_map["device_status"].dispatch("info", {})["state"], "idle")
             self.assertEqual(unconfigured_map["pipette"].dispatch("info", {})["mode"], "live_readonly")
             self.assertNotIn("x-hooks", unconfigured_map["device"].get_tool()["inputSchema"])
 
@@ -1017,7 +1017,70 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
                 self.assertFalse(state["configured"])
                 self.assertEqual(state["state"], "error")
 
-    def test_per_card_lifecycle_is_reversible_and_isolated(self):
+    @patch("sensor_stream.SensorStream.interval", 0.1)
+    def test_five_sensor_streams_publish_independently(self):
+        client, _ = make_client(lambda *_: {"id": 0, "Status": "Idle", "isSuccess": True})
+        backend = device.ISWDevice(client, readonly=True)
+        for name in SENSOR_CARDS:
+            with self.subTest(name=name), patch("sensor_stream.JsonPublisher") as factory:
+                card = device.PrepALLCard(name, device.CARD_SPECS[name], backend)
+                self.addCleanup(card.stop)
+                frames = []
+                updated = threading.Event()
+
+                def capture(frame):
+                    frames.append(frame)
+                    if len(frames) >= 2:
+                        updated.set()
+
+                factory.return_value.publish.side_effect = capture
+                topic = f"/mgiteach/prepall/{name}"
+                info = card.dispatch("start", {})
+                self.assertEqual(info["topic_out"], [{"topic": topic, "format": "data/json"}])
+                self.assertEqual(card.dispatch("info", {}), info)
+                self.assertEqual(card.dispatch("start", {}), info)
+                factory.assert_called_once_with(name, topic)
+                self.assertTrue(updated.wait(2))
+                card.dispatch("stop", {})
+                factory.return_value.close.assert_called_once()
+                self.assertEqual(card.dispatch("info", {})["state"], "idle")
+                self.assertEqual(frames[0]["sensor"], name)
+                self.assertEqual(frames[0]["result"], backend.dispatch(name, name, {}))
+                self.assertGreater(frames[1]["timestamp"], frames[0]["timestamp"])
+
+    @patch("sensor_stream.JsonPublisher")
+    def test_sensor_stream_stop_drops_delayed_read_and_start_recovers(self, factory):
+        client, _ = make_client(lambda *_: {"id": 0})
+        backend = device.ISWDevice(client, readonly=True)
+        card = device.PrepALLCard("device_status", device.CARD_SPECS["device_status"], backend)
+        self.addCleanup(card.stop)
+        factory.side_effect = RuntimeError("unavailable")
+        with self.assertLogs(level="ERROR"):
+            self.assertEqual(card.dispatch("start", {})["state"], "error")
+        factory.side_effect = None
+        started, release, received = threading.Event(), threading.Event(), threading.Event()
+
+        def read(name, cancel, client):
+            if not started.is_set():
+                started.set()
+                release.wait(2)
+                return {"stale": True}
+            return {"fresh": True}
+
+        factory.return_value.publish.side_effect = lambda frame: received.set()
+        with patch.object(backend, "_read_sensor_snapshot", side_effect=read):
+            card.dispatch("start", {})
+            self.assertTrue(started.wait(2))
+            card.dispatch("stop", {})
+            card.dispatch("start", {})
+            release.set()
+            self.assertTrue(received.wait(2))
+            card.stop()
+            for call in factory.return_value.publish.call_args_list:
+                self.assertEqual(call.args[0]["result"], {"fresh": True})
+
+    @patch("sensor_stream.JsonPublisher")
+    def test_per_card_lifecycle_is_reversible_and_isolated(self, publisher):
         client, _ = make_client(lambda *_: {"id": 0, "Status": "Idle", "State": False, "isSuccess": True, "IsSuccess": True})
         acp = ACPCollector()
         backend = device.ISWDevice(client, readonly=False, acp_callback=acp)
@@ -1029,7 +1092,8 @@ class TestCardsSchemasAndManifest(unittest.TestCase):
         bundle.start_all()
 
         self.assertEqual(plugins["safety_interlock"].dispatch("start", {})["state"], "running")
-        self.assertEqual(plugins["device_status"].dispatch("info", {})["topic_out"], [])
+        self.assertEqual(plugins["device_status"].dispatch("info", {})["topic_out"],
+                         [{"topic": "/mgiteach/prepall/device_status", "format": "data/json"}])
         self.assertEqual(plugins["device"].dispatch("start", {})["state"], "ready")
 
         # Stopping worktable leaves sensors and other cards working, and start re-enables worktable.

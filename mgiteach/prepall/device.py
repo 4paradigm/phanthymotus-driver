@@ -17,6 +17,7 @@ from common.snapshot_archive import acp_notify
 from common.vendor_runtime import tool
 from experiment_history import HistoryCard
 from experiment_script import ScriptCard
+from sensor_stream import SensorStream
 from schemas import (
     CARD_SPECS,
     RESOURCE_DECK,
@@ -322,15 +323,20 @@ class ISWDevice:
             return self._dispatch_modules(action, args)
         raise ValueError(f"不支持的卡片 {tool_name}")
 
-    def _safe_sensor_read(self, action: str, args: dict | None = None) -> dict:
+    def _safe_sensor_read(self, action: str, args: dict | None = None, *, client=None) -> dict:
         try:
-            return self._dispatch_sensor(action, args or {})
+            return self._dispatch_sensor(action, args or {}, client=client)
         except (RuntimeError, ValueError) as exc:
             return {"error": str(exc)}
 
-    def _read_sensor_snapshot(self, tool_name: str) -> dict:
+    def _read_sensor_snapshot(self, tool_name: str, cancel=None, client=None) -> dict:
         """Read an aggregated domain snapshot for a pure sensor card (<= 5 ISW calls, partial-failure safe)."""
-        return build_sensor_snapshot(tool_name, self._safe_sensor_read)
+        def read(action, args=None):
+            if cancel is not None and (cancel.is_set() or client is not self.client):
+                return {}
+            return self._safe_sensor_read(action, args, client=client)
+
+        return build_sensor_snapshot(tool_name, read)
 
     # ── Sensor / read-only endpoints (never acquire self.lock) ───────────────
 
@@ -916,6 +922,7 @@ class PrepALLCard:
         self.hooks = spec.get("hooks")
         self.backend = backend
         self.acp_timeout = acp_timeout
+        self.stream = SensorStream(name, backend) if self.kind == "sensor" else None
         self._stopped = False
 
     @property
@@ -927,6 +934,8 @@ class PrepALLCard:
 
     def stop(self) -> None:
         self._stopped = True
+        if self.stream:
+            self.stream.stop()
 
     def response_sent(self, action_id: str) -> None:
         hook = getattr(self.backend, "response_sent", None)
@@ -987,9 +996,11 @@ class PrepALLCard:
                 if self.kind == "sensor":
                     reply["topic_out"] = []
                 return reply
-            return {"state": "running" if self.kind == "sensor" else "ready", "mode": self.mode}
+            if self.stream:
+                return self.stream.start()
+            return {"state": "ready", "mode": self.mode}
         if action == "stop":
-            self._stopped = True
+            self.stop()
             reply = {"state": "idle", "mode": self.mode}
             if self.kind == "actuator":
                 reply["busy"] = busy
@@ -1008,7 +1019,7 @@ class PrepALLCard:
                     reply["busy"] = busy
                 return reply
             if self.kind == "sensor":
-                return {"state": "idle" if self._stopped else "running", "topic_out": [], "mode": self.mode}
+                return self.stream.info()
             return {"state": "idle" if self._stopped else "ready", "busy": busy, "mode": self.mode}
         if self._stopped:
             raise ValueError(f"{self.name} 已停止，请先执行 start")
