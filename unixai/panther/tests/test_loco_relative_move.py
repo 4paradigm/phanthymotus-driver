@@ -82,6 +82,7 @@ class SimulatedPantherBase:
             }
         }
         self._base_servo = None
+        self._base_move = None
         self._loco_relative_move = None
         self._controlled_spatial = None
         self._drive_action_id = None

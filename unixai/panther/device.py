@@ -171,6 +171,7 @@ class PantherDevice:
 
     _teleop_active = False
     _teleop_grippers_owned = False
+    _base_move = None
     _loco_relative_move = None
     _odom_latest: dict | None = None
 
@@ -195,6 +196,7 @@ class PantherDevice:
         self._lock = threading.RLock()
         self._base_gate = threading.RLock()
         self._base_servo = None
+        self._base_move = None
         self._loco_relative_move = None
         self._controlled_spatial = None
         self._cache: dict[str, tuple[object, float]] = {}
@@ -1176,6 +1178,9 @@ class PantherDevice:
         """Check non-servo chassis owners under _base_gate before pausing base_servo."""
         if self._closed:
             raise RuntimeError("Panther device is closing")
+        mover = self._base_move
+        if owner != "base_move" and mover is not None and mover.busy:
+            raise RuntimeError("base_move owns the chassis; cancel it and await its terminal result")
         if owner != "loco_relative_move" and self._loco_relative_move is not None and self._loco_relative_move.is_active():
             raise RuntimeError("loco_relative_move owns the chassis; stop it and confirm zero velocity first")
         if owner != "controlled_spatial" and self._controlled_spatial is not None and self._controlled_spatial.nav:
@@ -1261,6 +1266,8 @@ class PantherDevice:
                         return self._controlled_spatial.stop_nav()
                     if self._loco_relative_move is not None and self._loco_relative_move.is_active():
                         return self._loco_relative_move.cancel_move("cancelled_by_base_drive")
+                    if self._base_move is not None and self._base_move.busy:
+                        return self._base_move.cancel()
                 if action == "move":
                     self.base_check_available("base_drive")
             return self._drive_impl(args)
