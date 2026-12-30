@@ -55,14 +55,14 @@ class CoreBridge:
         depth = int(depth)
         if depth < 1 or any(lane[1] == str(topic) for lane in self._lanes):
             raise ValueError("Invalid queue depth or duplicate Core topic")
+        if ordered_audio and latest_only is True:
+            raise ValueError("audio requires an ordered queue")
         # Only the parent writes the epoch. The child owns the queue metrics
         # during capture. Status reads must not wait on a crashed child.
         generation = SimpleNamespace(epoch=self._context.RawValue("L", 0),
                                      publishing=self._context.Lock(),
                                      expired=self._context.RawValue("L", 0),
                                      max_wait_ms=self._context.RawValue("L", 0)) if ordered_audio else None
-        if ordered_audio and latest_only is True:
-            raise ValueError("audio requires an ordered queue")
         if latest_only is None:
             latest_only = not ordered_audio and not str(topic).endswith("/motion_events")
         pending = self._context.Queue(maxsize=1 if latest_only else depth)

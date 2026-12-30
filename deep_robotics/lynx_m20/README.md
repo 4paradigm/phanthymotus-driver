@@ -72,7 +72,7 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 音频默认关闭。当前提交的实测数据以 PR 里与该提交对应的官方 ARM64 镜像、现场回执和恢复读数为准。[麦克风 #928](https://github.com/4paradigm/phanthymotus-driver/pull/928) 核对两次启动的有效 PCM 包数、桥接等待、停止后新包和配置回读。
 
-**此前版本的验收记录（2026-12-30）**  [`release.261230.4efeaa7`](https://github.com/4paradigm/phanthymotus-driver/pull/928#issuecomment-8206971301) 的订阅端收到 72 和 51 个包，驱动计 72 和 52 个入队包。最长桥接等待 30 和 57 ms，停止后观察窗无新包。每轮停止后均独立核对通道 1 的 8 个原始字段。后续修改须对新镜像重新验收，不能沿用这些数字。
+**此前版本的验收记录（2026-12-30）**  麦克风 `0a4bad3` 两轮 `bridge_max_queue_wait_ms` 为 39 和 32 ms，无过期或丢弃。该指标不衡量发布锁等待，200 ms 队列阈值和 0.5 秒锁等待仍需在目标负载下验证。更换镜像须按[现场验收清单](acceptance/hikvision-audio.md)重新核验。
 
 在 M20 Pro 上使用提交 `78cb6635` 的驱动，通过 Agent Core 监控 WebSocket 只读采样 10 秒，前后雷达各收到 101 帧，每帧 10,000 个有效点，状态收到 11 帧。统计可能包含连接时的缓存帧。该结果仅覆盖当时的传感器数据流，后续退出和故障恢复修改需单独验证。
 
@@ -130,7 +130,7 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 5. 通过 `M20_MICROPHONE_ENABLED=true` 控制注册。取得独占授权后才可设 `M20_AUDIO_EXCLUSIVE=true`。
 6. 重部署后核对 MCP 工具清单和原有 Pro 卡片。已注册的卡通过 `info` 返回后端或桥接初始化错误。若显式启用后仍缺卡，检查 Driver 注册日志中的 `Skipping optional audio` 及镜像版本，保持停用并回滚。
 
-开关只接受去掉首尾空白、不区分大小写的 true，拼写错误视为关闭，缺省沿用镜像内 `config.yaml`。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
+注册和独占开关只接受去掉首尾空白、不区分大小写的 true。空串或拼写错误视为关闭，未设置才沿用 `config.yaml`。设备地址、TLS 名称、基线摘要的环境变量仅含空白或为空时，沿用配置文件中的值。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
 
 - `microphone.enabled: true` 开启注册。显式 start 后，首个完整 PCM 包进入桥接队列才报告 running。10 秒内未入队时停止本方向并报错。输出端口以 format 标明音频格式，message_type 标明对应的 DDS 类型。按序输出 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，每 40 ms 1280 字节）。时间戳是首个设备帧到达 Driver 的时间，`capture_timestamp_trusted=false`，不能用于 `sound_direction` 唤醒方向对齐。桥接队列丢弃等待超过 200 毫秒的包。过载时下游会听到间断，每个过期包对应 40 毫秒的缺口。启用验收需在目标 Core 实测并记录首包和停止用时、最大排队时长 `bridge_max_queue_wait_ms`（含过期包）、丢包总数 `bridge_queue_dropped` 及其中的过期数 `bridge_queue_expired`。停止时撤销发布代次，清空半包，不保存录音。等待正在执行的 DDS 发布最多 0.5 秒，这是防止子进程失联后无限阻塞的估算值，队列等待时间无法衡量锁持有时长。若返回 `worker_stop_timeout`，说明 20 秒内线程仍未退出，应确认会话关闭和恢复回读。显式停止成功会清除卡片此前的启动错误。
 
@@ -140,7 +140,7 @@ Core 的 `/api/acp/complete` 只接受同机 Driver 回调。`AGENT_CORE_URL` �
 
 麦克风首次开流按 6 次控制交换各 4 秒、首包 10 秒、失败清理 20 秒、等待响应写出 5 秒、回调与退避 10.5 秒估算，约 70 秒，Core 等待预算为 90 秒。这些预算不保证网络操作耗时上限，需结合现场数据调整。若 `delivered=false`，先核对 `info` 的设备状态和帧计数，排查 Core 证书与连接。通道占用或基线错误按下文人工核对，勿盲目重试。
 
-未经授权保持关闭。开流前检查型号、通道 disabled 和 G.711 μ-law。disabled 不能证明独占，须先确认无人使用。缺省仅允许 LineIn/LineOut。其他配置须由管理员在确认无遗留会话后预先核准，显式传入 `M20_AUDIO_BASELINE_SHA256`。用核准的通道 1 XML 直接子元素的本地名和去掉首尾空白的文本（空文本取空串）组成字典 `fields`，取 `hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()`。设置后所有字段必须匹配，空值也拒绝开流。不要从启动时的现场值自动生成。
+未经授权保持关闭。开流前检查型号、通道 disabled 和 G.711 μ-law。disabled 不能证明独占，须先确认无人使用。缺省仅允许 LineIn/LineOut。其他配置须由管理员在确认无遗留会话后预先核准，显式传入 `M20_AUDIO_BASELINE_SHA256`。用核准的通道 1 XML 直接子元素的本地名和去掉首尾空白的文本（空文本取空串）组成字典 `fields`，取 `hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()`。非空摘要必须与全部字段匹配，格式错误拒绝开流。不要从启动时的现场值自动生成。
 
 仅将输入改为 MicIn，保持原输出和原始扬声器音量。历史设备对照中，LineIn 虽有 G.711 数据，RMS 仅 4.63，改用 MicIn 后为 421.37。启动期间收到停止请求时，在当前请求结束后中止后续步骤，回滚已写入的临时配置。结束后关闭通道并回读核对。只在尝试过临时配置写入时才写回原始 XML。目标与原配置一致时，全程不写通道配置。恢复未确认时禁止重开，排障后再次 stop 重试。
 
