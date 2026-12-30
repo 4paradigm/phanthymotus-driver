@@ -42,6 +42,7 @@ class Camera(SimpleNamespace):
             yield b"\xaf" * chunk_size
 
     def send(self, request, **kwargs):
+        assert request.url.startswith("https://127.0.0.1/")
         r = requests.Response()
         r.status_code, r.request, r.connection = 200, request, self
         path, data = request.path_url, b""
@@ -236,12 +237,12 @@ class AudioTests(unittest.TestCase):
             self.assertEqual("first audio chunk timed out", self.call("microphone", "start")["last_error"])
         self.assertIsNone(self.call("microphone", "stop")["last_error"])
 
-    def test_audio_epoch_and_expiration_reject_stale_packets(self):
+    def test_publish_lock_timeout_and_stale_packets(self):
         core, node, stop = bridge.CoreBridge(__file__), Mock(), Mock()
         with patch.object(core._context, "Queue", Queue):
-            lane = core.create_publisher(str, "/mic", 4, ordered_audio=True)
+            lane = self.plugins["microphone"].publisher = core.create_publisher(str, "/mic", 4, ordered_audio=True)
         with core._lanes[0][4].publishing:
-            self.assertFalse(lane.set_active(True))
+            self.assertEqual("core_publication_unconfirmed", self.call("microphone", "start")["last_error"])
             self.assertGreater(lane.max_lock_wait_ms(), 0)
         with patch.object(bridge.time, "monotonic", return_value=10):
             self.assertTrue(lane.set_active(True) and lane.publish("old"))

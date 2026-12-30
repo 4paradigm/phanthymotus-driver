@@ -6,6 +6,7 @@ deep-robotics-lynx-m20:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     # Compose may create an empty root-owned directory. Before enabling audio,
     # provision credentials and the device CA with service-account read access.
+    # An empty mount reports "missing or unreadable HIKMICRO credential mount" on start.
     - type: bind
       source: /opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision
       target: /run/secrets/hikvision

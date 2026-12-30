@@ -113,6 +113,10 @@ class HikvisionTransport:
         self.opened = False
         self.cleanup_failures = []
 
+    @property
+    def needs_cleanup(self):
+        return self.opened or self.original is not None
+
     def session(self):
         if not isinstance(self.config.get("credential_file", ""), str):
             raise AudioConfigError("invalid HIKMICRO credential file path")
@@ -166,11 +170,8 @@ class HikvisionTransport:
             raise AudioConfigError("no audio direction enabled")
         if self.config.get("exclusive") is not True:
             raise AudioConfigError("exclusive device audio access must be explicitly configured")
-        host = device_host(self.config)
-        if self.config.get("scheme", "https") != "https":
-            raise AudioConfigError("HIKMICRO audio requires HTTPS")
-        self.base = f"https://{host}"
-        if self.opened or self.original is not None:
+        self.base = f"https://{device_host(self.config)}"
+        if self.needs_cleanup:
             raise AudioDeviceError("previous audio configuration restoration unresolved")
         self.control = self.session()
         try:
@@ -247,7 +248,7 @@ class HikvisionTransport:
     def close(self):
         """Retain the snapshot until both close and independent readback succeed."""
         if self.control is None:
-            if not self.opened and self.original is None:
+            if not self.needs_cleanup:
                 return
             self.control = self.session()
         failures = []

@@ -49,17 +49,20 @@ class AudioSession:
                 return
             self._closing = True
         # A failed open already attempted rollback in the transport.
-        for _ in range(1 if self._cleanup_error else 2):
-            try:
-                self.transport.close()
-                failure = None
-                break
-            except Exception as exc:
-                failure = public_error(exc)
-        with self._lock:
-            self._cleanup_error = failure
-            self._open = self._retry_exhausted = failure is not None
-            self._closing = False
+        failure = "audio cleanup interrupted"
+        try:
+            for _ in range(1 if self._cleanup_error else 2):
+                try:
+                    self.transport.close()
+                    failure = None
+                    break
+                except Exception as exc:
+                    failure = public_error(exc)
+        finally:
+            with self._lock:
+                self._cleanup_error = failure
+                self._open = self._retry_exhausted = failure is not None
+                self._closing = False
 
     def start(self, direction, transfer, *, cancelled=None, on_failure=None):
         if direction not in self._stats:
@@ -85,7 +88,7 @@ class AudioSession:
                 except CancelledError:
                     return self.info(direction)
                 except Exception:
-                    if getattr(self.transport, "original", None) is not None or getattr(self.transport, "opened", False):
+                    if self.transport.needs_cleanup:
                         with self._lock:
                             self._open = True
                             self._cleanup_error = "open_rollback_unconfirmed"
@@ -145,17 +148,24 @@ class AudioSession:
         except Exception as exc:
             failure = public_error(exc)
         finally:
-            with self._lifecycle:
-                with self._lock:
-                    # A worker selected for join must never wait for the card lock.
-                    self._workers.pop(direction)
-                    notify = on_failure if not cancel.is_set() else None
-                    state.update(state="stopping", last_error=failure)
+            try:
+                self._finish_worker(direction, failure)
+            finally:
+                # stop() either set cancel before removal or can no longer join us.
+                if on_failure and not cancel.is_set():
+                    on_failure()
+
+    def _finish_worker(self, direction, failure):
+        with self._lifecycle:
+            with self._lock:
+                self._workers.pop(direction)
+                state = self._stats[direction]
+                state.update(state="stopping", last_error=failure)
+            try:
                 self._close_if_idle()
+            finally:
                 with self._lock:
                     state["state"] = "error" if failure or self._cleanup_error else "idle"
-            if notify:
-                notify()
 
     def shutdown(self):
         # DriverBundle stops cards serially. Cancel both directions before the first join.
