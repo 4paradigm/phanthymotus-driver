@@ -25,6 +25,7 @@ Aligned with ``x-humanoid/tianyi2.0/device.py`` (`LaserScanPlugin`) and
 
 from __future__ import annotations
 
+from collections import deque
 import copy
 import ipaddress
 import math
@@ -80,6 +81,11 @@ VALID_MOUNT_SOURCES = ("measured", "chassis_sdk", "vendor-spec", "urdf", "unveri
 # Q5 footprint is 582 x 519 mm (front/rear 0.291 m, half_width 0.260 m).
 DEFAULT_SELF_FILTER_BOX = {"front": 0.30, "rear": 0.30, "half_width": 0.27}
 DEFAULT_PUBLISH_HZ = 10.0
+# Livox Mid-360 uses a non-repetitive petal scan that takes ~300 ms to sweep
+# evenly through the horizontal obstacle slice (measured on Beijing Q5 #010:
+# 100 ms single-slice counts oscillated [456, 33, 52, 571, 130], whereas a
+# 350 ms sliding window keeps all 4 forward sectors densely populated at 10 Hz).
+DEFAULT_INTEGRATION_WINDOW_S = 0.35
 DEFAULT_Z_MIN_M = 0.05   # base_link z=0 is wheel axis (~8-10 cm above floor)
 DEFAULT_Z_MAX_M = 1.65   # Q5 standing height
 DEFAULT_MIN_RANGE_M = 0.15
@@ -312,6 +318,26 @@ def _rotation_matrix_rpy(roll: float, pitch: float, yaw: float) -> np.ndarray:
     )
 
 
+def _thin_by_sector(base: np.ndarray, sector_count: int) -> np.ndarray:
+    """Keep only the nearest obstacle point per azimuth sector in base_link."""
+    if base.shape[0] == 0:
+        return np.empty((0, 3), dtype=np.float32)
+    if sector_count and sector_count > 0 and base.shape[0] > 1:
+        r2_kept = base[:, 0] * base[:, 0] + base[:, 1] * base[:, 1]
+        angles = np.arctan2(base[:, 1], base[:, 0])
+        bins = np.floor(((angles + np.pi) / (2.0 * np.pi)) * sector_count).astype(np.int32)
+        bins = np.clip(bins, 0, sector_count - 1)
+        # Sort by (bin, range^2) so the first occurrence of each bin is the
+        # closest obstacle point in that azimuth sector.
+        order = np.lexsort((r2_kept, bins))
+        bins_sorted = bins[order]
+        first = np.empty(bins_sorted.shape[0], dtype=bool)
+        first[0] = True
+        first[1:] = bins_sorted[1:] != bins_sorted[:-1]
+        base = base[order[first]]
+    return np.ascontiguousarray(base, dtype=np.float32)
+
+
 def transform_and_filter_points(
     pts_lidar: np.ndarray,
     mount_xyz: tuple[float, float, float],
@@ -361,24 +387,7 @@ def transform_and_filter_points(
         mask &= ~inside_self
 
     base = base[mask]
-    if base.shape[0] == 0:
-        return np.empty((0, 3), dtype=np.float32)
-
-    if sector_count and sector_count > 0 and base.shape[0] > 1:
-        r2_kept = base[:, 0] * base[:, 0] + base[:, 1] * base[:, 1]
-        angles = np.arctan2(base[:, 1], base[:, 0])
-        bins = np.floor(((angles + np.pi) / (2.0 * np.pi)) * sector_count).astype(np.int32)
-        bins = np.clip(bins, 0, sector_count - 1)
-        # Sort by (bin, range^2) so the first occurrence of each bin is the
-        # closest obstacle point in that azimuth sector.
-        order = np.lexsort((r2_kept, bins))
-        bins_sorted = bins[order]
-        first = np.empty(bins_sorted.shape[0], dtype=bool)
-        first[0] = True
-        first[1:] = bins_sorted[1:] != bins_sorted[:-1]
-        base = base[order[first]]
-
-    return np.ascontiguousarray(base, dtype=np.float32)
+    return _thin_by_sector(base, sector_count)
 
 
 def pack_pointcloud(pts_xyz: np.ndarray) -> bytes:
@@ -419,6 +428,15 @@ class Plugin:
         if not math.isfinite(raw_hz) or not 0.5 <= raw_hz <= 20.0:
             raise ValueError("laser_scan.publish_hz must be in [0.5, 20.0]")
         self._publish_hz = raw_hz
+
+        raw_win = cfg.get("integration_window_s", DEFAULT_INTEGRATION_WINDOW_S)
+        if isinstance(raw_win, bool) or not isinstance(raw_win, (int, float)):
+            raise ValueError("laser_scan.integration_window_s must be in [0.0, 1.0]")
+        win_s = float(raw_win)
+        if not math.isfinite(win_s) or not 0.0 <= win_s <= 1.0:
+            raise ValueError("laser_scan.integration_window_s must be in [0.0, 1.0]")
+        self._integration_window_s = win_s
+        self._scan_window: deque[tuple[float, np.ndarray]] = deque()
 
         raw_xyz = cfg.get("mount_xyz_m", DEFAULT_MOUNT_XYZ_M)
         raw_rpy = cfg.get("mount_rpy_rad", DEFAULT_MOUNT_RPY_RAD)
@@ -675,14 +693,15 @@ class Plugin:
         finally:
             sock.close()
 
-    def _publish_scan_window(self, chunks: list[np.ndarray]) -> None:
+    def _publish_scan_window(self, chunks: list[np.ndarray], *, now_mono: float | None = None) -> None:
         if chunks:
             merged = np.concatenate(chunks, axis=0)
         else:
             merged = np.empty((0, 3), dtype=np.float32)
+        ts = time.monotonic() if now_mono is None else float(now_mono)
         with self._lock:
             z_min, z_max = self._z_min_m, self._z_max_m
-        filtered = transform_and_filter_points(
+        slice_pts = transform_and_filter_points(
             merged,
             self._mount_xyz,
             self._mount_rpy,
@@ -693,6 +712,28 @@ class Plugin:
             self_filter_box=self._self_filter_box,
             sector_count=self._sector_count,
         )
+        if self._integration_window_s > 0.0:
+            with self._lock:
+                # Re-check z-band wasn't changed while transforming; drop expired slices.
+                if (z_min, z_max) == (self._z_min_m, self._z_max_m):
+                    while self._scan_window and (
+                        ts - self._scan_window[0][0] > self._integration_window_s
+                        or ts < self._scan_window[0][0]
+                    ):
+                        self._scan_window.popleft()
+                    if slice_pts.shape[0] > 0:
+                        self._scan_window.append((ts, slice_pts))
+                    window_slices = [pts for _, pts in self._scan_window]
+                else:
+                    window_slices = [slice_pts] if slice_pts.shape[0] > 0 else []
+            if not window_slices:
+                filtered = np.empty((0, 3), dtype=np.float32)
+            elif len(window_slices) == 1:
+                filtered = window_slices[0]
+            else:
+                filtered = _thin_by_sector(np.concatenate(window_slices, axis=0), self._sector_count)
+        else:
+            filtered = slice_pts
         packed = pack_pointcloud(filtered)
         publisher = getattr(self._client, "publish_laser_scan", None)
         if not callable(publisher):
@@ -785,6 +826,7 @@ class Plugin:
 
                 backoff_idx = 0
                 with self._lock:
+                    self._scan_window.clear()
                     self._lidar_connected = True
                     self._active_lidar_ip = lidar_ip
                     self._active_cmd_port = cmd_port
@@ -826,12 +868,13 @@ class Plugin:
 
                     if now >= next_flush:
                         if chunks:
-                            self._publish_scan_window(chunks)
+                            self._publish_scan_window(chunks, now_mono=now)
                             chunks = []
                         next_flush = now + window_s
 
                     if now - last_rx >= _STREAM_TIMEOUT_S:
                         with self._lock:
+                            self._scan_window.clear()
                             self._lidar_connected = False
                             self._last_error = f"Livox Mid-360 ({lidar_ip}) stream timed out"
                         break
@@ -854,6 +897,7 @@ class Plugin:
 
         self._restore_host_cfg()
         with self._lock:
+            self._scan_window.clear()
             self._lidar_connected = False
 
     def start(self):
@@ -908,9 +952,12 @@ class Plugin:
         ip_changed = False
         with self._lock:
             ip_changed = new_ip != self._lidar_ip_cfg
+            z_changed = (new_z_min != self._z_min_m) or (new_z_max != self._z_max_m)
             self._lidar_ip_cfg = new_ip
             self._z_min_m = new_z_min
             self._z_max_m = new_z_max
+            if ip_changed or z_changed:
+                self._scan_window.clear()
         if ip_changed and self._running:
             self.stop()
             self.start()
@@ -943,6 +990,7 @@ class Plugin:
                 "mount_urdf_rpy_rad": list(self._mount_rpy),
                 "z_band_m": [self._z_min_m, self._z_max_m],
                 "sector_count": self._sector_count,
+                "integration_window_s": self._integration_window_s,
                 "packets_received": self._packets_received,
                 "scans_published": self._scans_published,
                 "last_points_count": self._last_points_count,

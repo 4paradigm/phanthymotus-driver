@@ -18,6 +18,10 @@ import time
 STALE_THRESHOLD_MS = 5000
 # Estimated 1 s display staleness ceiling (~10 card periods at 10 Hz; live Q5 readings arrive in ~45-50 ms; read-only display card only, not a motion-safety bound).
 IMU_STALE_THRESHOLD_MS = 1000
+# Drop an unanswered /motion_manager/get_state request after 1.5 s so a single
+# lost CycloneDDS UDP reply cannot permanently wedge lifecycle polling while
+# head_servo / loco_servo enforce max_age_s=2.5.
+LIFECYCLE_REQUEST_TIMEOUT_S = 1.5
 
 _SENSOR_TOPICS = {
     "battery": "/battery_state",
@@ -115,6 +119,8 @@ class Q5SdkClient:
         self._lifecycle_source = "unavailable"
         self._lifecycle_client = None
         self._lifecycle_request_type = None
+        self._lifecycle_pending_future = None
+        self._lifecycle_request_sent_at = 0.0
         self._lifecycle_request_pending = False
         self._executor = None
         # ROS JointState and Q5 HybridJointCommand document radians. Keep the
@@ -181,7 +187,38 @@ class Q5SdkClient:
     def _refresh_lifecycle_state(self):
         """Poll Q5 motion_manager lifecycle without invoking an initialization action."""
         client = self._lifecycle_client
-        if client is None or self._lifecycle_request_pending:
+        if client is None:
+            return
+        now = time.monotonic()
+        with self._lock:
+            pending_future = self._lifecycle_pending_future
+            pending_flag = self._lifecycle_request_pending
+            sent_at = self._lifecycle_request_sent_at
+        if pending_future is not None:
+            done_fn = getattr(pending_future, "done", None)
+            if callable(done_fn) and done_fn():
+                with self._lock:
+                    if self._lifecycle_pending_future is pending_future:
+                        self._lifecycle_pending_future = None
+                        self._lifecycle_request_pending = False
+            elif now - sent_at < LIFECYCLE_REQUEST_TIMEOUT_S:
+                return
+            else:
+                remove_fn = getattr(client, "remove_pending_request", None)
+                if callable(remove_fn):
+                    try:
+                        remove_fn(pending_future)
+                    except Exception:
+                        pass
+                with self._lock:
+                    if self._lifecycle_pending_future is pending_future:
+                        self._lifecycle_pending_future = None
+                        self._lifecycle_request_pending = False
+                if self._node is not None:
+                    self._node.get_logger().warn(
+                        f"lifecycle query timed out after {LIFECYCLE_REQUEST_TIMEOUT_S:.1f}s; retrying"
+                    )
+        elif pending_flag:
             return
         if not client.service_is_ready():
             with self._lock:
@@ -189,17 +226,32 @@ class Q5SdkClient:
             return
         try:
             future = client.call_async(self._lifecycle_request_type())
-            self._lifecycle_request_pending = True
+            with self._lock:
+                self._lifecycle_pending_future = future
+                self._lifecycle_request_sent_at = now
+                self._lifecycle_request_pending = True
             future.add_done_callback(self._on_lifecycle_state)
         except Exception as e:
-            self._node.get_logger().warn(f"lifecycle query failed: {e}")
+            with self._lock:
+                self._lifecycle_pending_future = None
+                self._lifecycle_request_pending = False
+            if self._node is not None:
+                self._node.get_logger().warn(f"lifecycle query failed: {e}")
 
     def _on_lifecycle_state(self, future):
         try:
+            with self._lock:
+                if self._lifecycle_pending_future is not None and self._lifecycle_pending_future is not future:
+                    return
+            cancelled = getattr(future, "cancelled", None)
+            if callable(cancelled) and cancelled():
+                return
             response = future.result()
             state = getattr(response, "current_state", None)
             label = str(getattr(state, "label", "unknown") or "unknown")
             with self._lock:
+                if self._lifecycle_pending_future is not None and self._lifecycle_pending_future is not future:
+                    return
                 self._lifecycle_state = label
                 self._lifecycle_received_at = time.monotonic()
                 self._lifecycle_source = "/motion_manager/get_state"
@@ -207,7 +259,10 @@ class Q5SdkClient:
             if self._node is not None:
                 self._node.get_logger().warn(f"lifecycle response failed: {e}")
         finally:
-            self._lifecycle_request_pending = False
+            with self._lock:
+                if self._lifecycle_pending_future is None or self._lifecycle_pending_future is future:
+                    self._lifecycle_pending_future = None
+                    self._lifecycle_request_pending = False
 
     def _on_joint_state(self, msg):
         """JointState 回调 → 更新 snapshot。"""
@@ -346,11 +401,22 @@ class Q5SdkClient:
             except Exception:
                 pass
             finally:
+                with self._lock:
+                    pending = self._lifecycle_pending_future
+                    self._lifecycle_pending_future = None
+                    self._lifecycle_request_sent_at = 0.0
+                    self._lifecycle_request_pending = False
+                if pending is not None and self._lifecycle_client is not None:
+                    remove_fn = getattr(self._lifecycle_client, "remove_pending_request", None)
+                    if callable(remove_fn):
+                        try:
+                            remove_fn(pending)
+                        except Exception:
+                            pass
                 self._node = None
                 self._executor = None
                 self._lifecycle_client = None
                 self._lifecycle_request_type = None
-                self._lifecycle_request_pending = False
 
     def snapshot(self) -> dict:
         with self._lock:

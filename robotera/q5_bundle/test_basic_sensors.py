@@ -677,6 +677,67 @@ class Q5BasicSensorTests(unittest.TestCase):
         self.assertEqual(diagnostic["source_state"], "stale")
         self.assertEqual(diagnostic["message"], "诊断消息已过期")
 
+    def test_sdk_client_recovers_after_dropped_lifecycle_reply(self):
+        class _PendingFuture:
+            def __init__(self, label=None):
+                self._label = label
+                self._done = label is not None
+                self._cb = None
+
+            def done(self):
+                return self._done
+
+            def cancelled(self):
+                return False
+
+            def result(self):
+                state = type("State", (), {"label": self._label})()
+                return type("Response", (), {"current_state": state})()
+
+            def add_done_callback(self, callback):
+                self._cb = callback
+                if self._done:
+                    callback(self)
+
+        class _FlakyLifecycleService:
+            def __init__(self):
+                self.calls = 0
+                self.removed = []
+
+            def service_is_ready(self):
+                return True
+
+            def call_async(self, request):
+                self.calls += 1
+                # First request drops its reply forever; second succeeds immediately.
+                return _PendingFuture(label=None if self.calls == 1 else "active")
+
+            def remove_pending_request(self, future):
+                self.removed.append(future)
+
+        client = q5_sdk_client.Q5SdkClient()
+        svc = _FlakyLifecycleService()
+        client._lifecycle_client = svc
+        client._lifecycle_request_type = object
+
+        # Tick 1: sends request #1 which never completes.
+        client._refresh_lifecycle_state()
+        self.assertEqual(svc.calls, 1)
+        self.assertTrue(client._lifecycle_request_pending)
+        self.assertEqual(client.get_lifecycle_state(max_age_s=2.5), "unknown")
+
+        # Within timeout window: must not duplicate the in-flight request.
+        client._refresh_lifecycle_state()
+        self.assertEqual(svc.calls, 1)
+
+        # Past timeout: removes stalled request and retries immediately -> recovers!
+        client._lifecycle_request_sent_at -= q5_sdk_client.LIFECYCLE_REQUEST_TIMEOUT_S + 0.1
+        client._refresh_lifecycle_state()
+        self.assertEqual(svc.calls, 2)
+        self.assertEqual(len(svc.removed), 1)
+        self.assertFalse(client._lifecycle_request_pending)
+        self.assertEqual(client.get_lifecycle_state(max_age_s=2.5), "active")
+
 
 if __name__ == "__main__":
     unittest.main()

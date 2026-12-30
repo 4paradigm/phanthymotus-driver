@@ -86,8 +86,14 @@ DEFAULT_MIN_WZ_MOVING = 0.0
 # Static envelope from RobotEra Q5 Product Manual V2.0 (standing dimensions
 # 582 x 519 x 1650 mm; resting arms/hands sit within the 519 mm base width).
 DEFAULT_FOOTPRINT_HALF_WIDTH_M = 0.260  # 519 mm / 2 rounded conservatively up
-DEFAULT_FOOTPRINT_FRONT_M = 0.291       # 582 mm / 2
-DEFAULT_FOOTPRINT_REAR_M = 0.291
+DEFAULT_FOOTPRINT_HALF_LENGTH_M = 0.291 # 582 mm / 2 (navi reads half_length)
+DEFAULT_FOOTPRINT_FRONT_M = DEFAULT_FOOTPRINT_HALF_LENGTH_M
+DEFAULT_FOOTPRINT_REAR_M = DEFAULT_FOOTPRINT_HALF_LENGTH_M
+# Estimated rounded-corner turning radius for Q5's 582 x 519 mm wheeled base
+# (semi-major axis 0.291 m; avoids inflating a sharp-box 0.390 m diagonal;
+# refine via config.yaml after measuring the corner fillet; navi adds its own
+# 10% dynamic clearance margin -> 0.356 m turn circle).
+DEFAULT_FOOTPRINT_TURN_RADIUS_M = 0.33
 DEFAULT_FOOTPRINT_HEIGHT_M = 1.65       # 1650 mm
 DEFAULT_FOOTPRINT_SOURCE = "vendor-spec"
 VALID_FOOTPRINT_SOURCES = ("estimate", "vendor-spec", "measured")
@@ -213,6 +219,8 @@ def build_descriptor(
     watchdog_ms: int = WATCHDOG_MS,
     max_obs_age_ms: int = MAX_OBS_AGE_MS,
     footprint_half_width: float = DEFAULT_FOOTPRINT_HALF_WIDTH_M,
+    footprint_half_length: float = DEFAULT_FOOTPRINT_HALF_LENGTH_M,
+    footprint_turn_radius_m: float | None = DEFAULT_FOOTPRINT_TURN_RADIUS_M,
     footprint_source: str = DEFAULT_FOOTPRINT_SOURCE,
 ) -> dict:
     """Authoritative motus.control/1 twist descriptor for Q5 differential base."""
@@ -237,8 +245,32 @@ def build_descriptor(
     watchdog_ms = int(_positive_finite(watchdog_ms, "watchdog_ms"))
     max_obs_age_ms = int(_positive_finite(max_obs_age_ms, "max_obs_age_ms"))
     footprint_half_width = _positive_finite(footprint_half_width, "footprint_half_width")
+    footprint_half_length = _positive_finite(footprint_half_length, "footprint_half_length")
+    if footprint_turn_radius_m is not None:
+        footprint_turn_radius_m = _positive_finite(
+            footprint_turn_radius_m, "footprint_turn_radius_m"
+        )
+        min_turn_r = max(footprint_half_width, footprint_half_length)
+        if footprint_turn_radius_m < min_turn_r:
+            raise ValueError(
+                f"loco_servo.footprint_turn_radius_m ({footprint_turn_radius_m}) "
+                f"must be >= max(half_width, half_length) ({min_turn_r})"
+            )
     if footprint_source not in VALID_FOOTPRINT_SOURCES:
         raise ValueError(f"loco_servo.footprint_source must be one of {VALID_FOOTPRINT_SOURCES}")
+
+    footprint = {
+        "shape": "box",
+        "half_width": footprint_half_width,
+        "half_length": footprint_half_length,
+        "front": footprint_half_length,
+        "rear": footprint_half_length,
+        "height": DEFAULT_FOOTPRINT_HEIGHT_M,
+        "source": footprint_source,
+        "arms": "at-rest",
+    }
+    if footprint_turn_radius_m is not None:
+        footprint["turn_radius_m"] = footprint_turn_radius_m
 
     descriptor = {
         "control_interface": "motus.control/1",
@@ -275,15 +307,7 @@ def build_descriptor(
             "max_obs_age_ms": max_obs_age_ms,
         },
         "force_torque": None,
-        "footprint": {
-            "shape": "box",
-            "half_width": footprint_half_width,
-            "front": DEFAULT_FOOTPRINT_FRONT_M,
-            "rear": DEFAULT_FOOTPRINT_REAR_M,
-            "height": DEFAULT_FOOTPRINT_HEIGHT_M,
-            "source": footprint_source,
-            "arms": "at-rest",
-        },
+        "footprint": footprint,
     }
     parse_descriptor(descriptor)
     return descriptor
@@ -354,6 +378,13 @@ class Plugin:
         self._footprint_half_width = _positive_finite(
             cfg.get("footprint_half_width", DEFAULT_FOOTPRINT_HALF_WIDTH_M), "footprint_half_width"
         )
+        self._footprint_half_length = _positive_finite(
+            cfg.get("footprint_half_length", DEFAULT_FOOTPRINT_HALF_LENGTH_M), "footprint_half_length"
+        )
+        raw_turn_r = cfg.get("footprint_turn_radius_m", DEFAULT_FOOTPRINT_TURN_RADIUS_M)
+        self._footprint_turn_radius_m = (
+            None if raw_turn_r is None else _positive_finite(raw_turn_r, "footprint_turn_radius_m")
+        )
         self._footprint_source = str(cfg.get("footprint_source", DEFAULT_FOOTPRINT_SOURCE))
         self._command_lease_s = _positive_finite(
             cfg.get("command_lease_s", DEFAULT_COMMAND_LEASE_S), "command_lease_s"
@@ -422,6 +453,8 @@ class Plugin:
             watchdog_ms=PRESET_WATCHDOG_MS[self._speed_preset],
             max_obs_age_ms=PRESET_MAX_OBS_AGE_MS[self._speed_preset],
             footprint_half_width=self._footprint_half_width,
+            footprint_half_length=self._footprint_half_length,
+            footprint_turn_radius_m=self._footprint_turn_radius_m,
             footprint_source=self._footprint_source,
         )
 

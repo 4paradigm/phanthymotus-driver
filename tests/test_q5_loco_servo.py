@@ -213,10 +213,36 @@ def test_descriptor_matches_q5_differential_wheeled_contract():
     assert raw["limits"]["upper"][5] == pytest.approx(math.radians(45.0))
     assert raw["footprint"]["source"] == "vendor-spec"
     assert raw["footprint"]["half_width"] == pytest.approx(0.260)
+    assert raw["footprint"]["half_length"] == pytest.approx(0.291)
     assert raw["footprint"]["front"] == pytest.approx(0.291)
+    assert raw["footprint"]["rear"] == pytest.approx(0.291)
+    assert raw["footprint"]["turn_radius_m"] == pytest.approx(0.33)
     assert raw["footprint"]["height"] == pytest.approx(1.65)
     assert raw["rate"]["watchdog_ms"] == 500
     assert raw["rate"]["max_obs_age_ms"] == 600
+
+
+def test_footprint_turn_radius_validation_and_optional_omission():
+    raw_box = loco_servo.build_descriptor(footprint_turn_radius_m=None)
+    assert "turn_radius_m" not in raw_box["footprint"]
+    assert raw_box["footprint"]["half_length"] == pytest.approx(0.291)
+
+    with pytest.raises(ValueError, match="footprint_turn_radius_m"):
+        loco_servo.build_descriptor(
+            footprint_half_width=0.260,
+            footprint_half_length=0.291,
+            footprint_turn_radius_m=0.28,
+        )
+
+    card, *_ = _make_card(
+        footprint_half_width=0.265,
+        footprint_half_length=0.295,
+        footprint_turn_radius_m=0.34,
+    )
+    fp = card.dispatch("info", {})["control_interface"]["footprint"]
+    assert fp["half_width"] == pytest.approx(0.265)
+    assert fp["half_length"] == pytest.approx(0.295)
+    assert fp["turn_radius_m"] == pytest.approx(0.34)
 
 
 def test_tool_schema_follows_r1_llm_and_hook_contract():
@@ -806,6 +832,66 @@ def test_stop_returns_clean_idle_without_historical_error():
     stopped = card.dispatch("stop", {})
     assert stopped == {"state": "idle"}
     assert client.cleared >= 1
+
+
+def test_sdk_client_lifecycle_poll_recovers_from_dropped_reply():
+    import q5_sdk_client
+
+    class _PendingFuture:
+        def __init__(self, label=None):
+            self._label = label
+            self._done = label is not None
+
+        def done(self):
+            return self._done
+
+        def cancelled(self):
+            return False
+
+        def result(self):
+            state = type("State", (), {"label": self._label})()
+            return type("Response", (), {"current_state": state})()
+
+        def add_done_callback(self, callback):
+            if self._done:
+                callback(self)
+
+    class _FlakyLifecycleService:
+        def __init__(self):
+            self.calls = 0
+            self.removed = []
+
+        def service_is_ready(self):
+            return True
+
+        def call_async(self, request):
+            self.calls += 1
+            return _PendingFuture(label=None if self.calls == 1 else "active")
+
+        def remove_pending_request(self, future):
+            self.removed.append(future)
+
+    sdk = q5_sdk_client.Q5SdkClient()
+    svc = _FlakyLifecycleService()
+    sdk._lifecycle_client = svc
+    sdk._lifecycle_request_type = object
+
+    sdk._refresh_lifecycle_state()
+    assert svc.calls == 1
+    assert sdk._lifecycle_request_pending is True
+    assert sdk.get_lifecycle_state(max_age_s=2.5) == "unknown"
+
+    # Still within timeout -> does not duplicate in-flight request.
+    sdk._refresh_lifecycle_state()
+    assert svc.calls == 1
+
+    # Past timeout -> removes wedged future and immediately retries -> recovers.
+    sdk._lifecycle_request_sent_at -= q5_sdk_client.LIFECYCLE_REQUEST_TIMEOUT_S + 0.1
+    sdk._refresh_lifecycle_state()
+    assert svc.calls == 2
+    assert len(svc.removed) == 1
+    assert sdk._lifecycle_request_pending is False
+    assert sdk.get_lifecycle_state(max_age_s=2.5) == "active"
 
 
 # ── Packaging & Domain 42 bridge integration checks ──────────────────────────

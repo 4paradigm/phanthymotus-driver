@@ -167,6 +167,7 @@ def test_scan_interface_declaration_and_config_validation():
 
     info = plugin.dispatch("info", {})
     assert info["state"] == "idle"
+    assert info["integration_window_s"] == pytest.approx(ls.DEFAULT_INTEGRATION_WINDOW_S)
     iface = info["scan_interface"]
     assert iface["schema"] == "motus.scan/1"
     assert iface["points_topic"] == "/nvidia_desktop/state/laser_scan/points"
@@ -188,6 +189,53 @@ def test_scan_interface_declaration_and_config_validation():
     assert updated["lidar_ip"] == "192.168.8.165"
     assert updated["z_band_m"] == [0.10, 1.50]
     assert plugin.dispatch("unknown_verb", {}) is None
+
+    with pytest.raises(ValueError, match="integration_window_s"):
+        ls.Plugin({"integration_window_s": -0.1}, "q5", None, client)
+    with pytest.raises(ValueError, match="integration_window_s"):
+        ls.Plugin({"integration_window_s": 1.5}, "q5", None, client)
+    with pytest.raises(ValueError, match="integration_window_s"):
+        ls.Plugin({"integration_window_s": True}, "q5", None, client)
+
+
+def test_sliding_integration_window_bridges_sparse_mid360_slices_and_evicts_old():
+    published: list[np.ndarray] = []
+
+    def capture(data: bytes) -> bool:
+        step, count = struct.unpack_from("<II", data, 0)
+        assert step == 12
+        pts = np.frombuffer(data[8 : 8 + count * 12], dtype="<f4").reshape(count, 3).copy()
+        published.append(pts)
+        return True
+
+    client = types.SimpleNamespace(publish_laser_scan=capture)
+    plugin = ls.Plugin({"integration_window_s": 0.35}, "q5", None, client)
+
+    # Slice 1 (t=10.0): front-left obstacle in z-band.
+    p_left = np.array([[1.0, 0.5, 0.3]], dtype=np.float32)
+    plugin._publish_scan_window([p_left], now_mono=10.0)
+    assert published[-1].shape == (1, 3)
+
+    # Slice 2 (t=10.1): petal sweeps high (above z_max_m -> 0 in-band points);
+    # sliding window must retain Slice 1 instead of emitting an empty scan.
+    p_high = np.array([[1.0, 0.0, 2.5]], dtype=np.float32)
+    plugin._publish_scan_window([p_high], now_mono=10.1)
+    assert published[-1].shape == (1, 3)
+
+    # Slice 3 (t=10.2): front-right obstacle arrives -> merged scan has both sectors.
+    p_right = np.array([[1.0, -0.7, 0.3]], dtype=np.float32)
+    plugin._publish_scan_window([p_right], now_mono=10.2)
+    assert published[-1].shape == (2, 3)
+
+    # Slice 4 (t=10.5): Slice 1 (age 0.5s > 0.35s) is evicted; Slice 3 (age 0.3s) stays.
+    plugin._publish_scan_window([p_high], now_mono=10.5)
+    assert published[-1].shape == (1, 3)
+    assert published[-1][0, 1] < 0.0  # front-right point survived
+
+    # Changing z-band clears buffered slices computed under the old band.
+    plugin.dispatch("config", {"z_min_m": 0.1, "z_max_m": 1.4})
+    plugin._publish_scan_window([p_high], now_mono=10.55)
+    assert published[-1].shape == (0, 3)
 
 
 def test_loopback_mid360_handshake_streams_points_and_restores_host_cfg(monkeypatch):
