@@ -188,8 +188,8 @@ def descriptor(settings: dict, drive: dict, hz: float) -> dict:
             raw['footprint']['turn_radius_m'] = settings['turn_radius_m']
     # Navi 以两帧为有效期，低频时也不超过接收看门狗。
     raw['rate']['max_command_ttl_ms'] = raw['rate']['watchdog_ms']
-    raw['description'] = ('启用轴超限拒绝整帧。平移合速度上限等于 vx 上限，'
-                          '轴内斜向目标超出合速度时按比例缩放。')
+    raw['description'] = ('平移合速度超过 vx 上限时按比例缩放。ControlSink 先限步，'
+                          '再检查各轴上限，限步后仍超限则拒绝整帧。')
     # 只转模式仍是底盘。Navi 会按物理轴限区分底盘与云台。
     raw.update(dry_run=settings['dry_run'], rotate_only=settings['rotate_only'])
     parse_descriptor(raw)

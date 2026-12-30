@@ -655,46 +655,82 @@ class ServoTests(unittest.TestCase):
         self.card._tick()
         self.assertFalse(any(self.card.stream.output))
 
-    def test_raw_axis_violation_cannot_hide_behind_slew_or_evict_a_valid_frame(self):
-        self.activate(max_vy=.15, wz_limit=.4)
-        self.send(1, x=.12)
-        for seq, (x, y, w, axis) in enumerate(((.301, 0, 0, 'vx'), (0, -.151, 0, 'vy'),
-                                              (.1, .1, .401, 'wz')), 2):
-            self.send(seq, x, y, w)
-            self.assertEqual(axis + '_outside_limits', self.card.stream.last['reason'])
-        self.card._tick()
-        self.assertEqual(1, self.card.stream.last_drive['seq'])
-        self.assertEqual(3, self.card.stream.counts['rejected'])
-        self.assertEqual(.03, self.writes[-1][2]['velocity']['linear_x'])
+    def test_oversized_translation_is_scaled_then_slew_limited_by_sink(self):
+        self.activate(dry=True)
+        stream = self.card.stream
+        with patch.object(stream.sink, 'submit', wraps=stream.sink.submit) as submit:
+            for seq in range(1, 13):
+                self.ms = (seq - 1) * 100
+                self.send(seq, x=.8)
+                self.card._tick()
+                self.assertAlmostEqual(.3, submit.call_args.args[0]['values'][0])
+                self.assertAlmostEqual(min(seq * .03, .3), stream.output[0])
+                self.assertTrue(stream.last['vector_scaled'])
+                self.assertEqual(.8, stream.last['requested'][0])
+        self.assertEqual(12, stream.counts['validated'])
+        self.assertEqual(0, stream.counts['rejected'])
+        self.worker.call.assert_not_called()
 
-    def test_shared_bounds_reject_reverse_before_scaling_or_replacing_forward(self):
+    def test_newer_reverse_request_replaces_pending_forward_and_still_obeys_step(self):
         self.activate()
         stream = self.card.stream
         self.send(1, x=.12)
-        with patch.object(stream.sink, 'check_raw_bounds', wraps=stream.sink.check_raw_bounds) as check:
-            self.send(2, x=-.8)
-            check.assert_called_once_with((-.8, 0, 0, 0, 0, 0))
-        self.assertEqual(1, stream.pending[0]['seq'])
-        self.assertEqual(0, stream.counts['coalesced'])
-        self.assertEqual('vx_outside_limits', stream.last['reason'])
+        self.send(2, x=-.8)
+        self.assertEqual(2, stream.pending[0]['seq'])
+        self.assertEqual(1, stream.counts['coalesced'])
+        self.card._tick()
+        self.assertEqual(2, stream.last_drive['seq'])
+        self.assertEqual(-.03, self.writes[-1][2]['velocity']['linear_x'])
         self.assertEqual({'axis': 'vx', 'requested': -.8, 'limit': .3, 'seq': 2,
                           'received_ms': 1_000_000_000}, self.call('info')['last_navi_limit_violation'])
-        self.card._tick()
-        self.assertEqual(.03, self.writes[-1][2]['velocity']['linear_x'])
 
-    def test_repeated_overspeed_cannot_start_or_extend_motion(self):
-        self.activate(max_vy=.15, wz_limit=.2)
-        self.send(1, x=.1)
-        self.card._tick()
-        for seq in range(2, 14):
-            self.ms += 50
-            self.send(seq, x=0, y=0, w=.4)
+    def test_turn_rejected_after_shared_step_does_not_renew_previous_drive(self):
+        self.activate(wz_limit=.2)
+        stream = self.card.stream
+        for ms in range(0, 300, 50):
+            self.ms = ms
+            if ms % 100 == 0:
+                self.send(ms // 100 + 1, x=0, w=.4)
             self.card._tick()
-        self.assertEqual(12, self.card.stream.counts['rejected'])
-        self.assertEqual(1, self.card.stream.counts['applied'])
-        self.assertEqual(1, self.card.stream.counts['stop_calls'])
+        self.assertAlmostEqual(.18, stream.output[5])
+        deadline = stream.deadline
+        self.ms = 300
+        self.send(4, x=0, w=.4)
+        self.card._tick()
+        self.assertEqual('rejected', stream.last['verdict'])
+        self.assertIn('wz at ', stream.last['reason'])
+        self.assertEqual(3, stream.command_seq)
+        self.assertEqual(deadline, stream.deadline)
+        self.ms = 400
+        self.card._tick()
+        self.assertEqual('ttl_expired', stream.stop_reason)
         self.assertEqual('Stop', self.writes[-1][1])
-        self.assertFalse(any(self.card.stream.output))
+        self.assertFalse(any(stream.output))
+        self.ms = 500
+        self.send(5, x=0, w=.4)
+        self.card._tick()
+        self.assertAlmostEqual(.06, stream.output[5])
+
+    def test_lateral_hard_limit_still_rejects_whole_step_including_forward(self):
+        self.activate(max_vy=.15, linear_acceleration=3.)
+        self.send(1, x=.05, y=-.25)
+        self.card._tick()
+        self.assertIn('vy at ', self.card.stream.last['reason'])
+        self.assertEqual(1, self.card.stream.counts['rejected'])
+        self.assertFalse(self.writes)
+
+    def test_oversized_input_does_not_arm_or_resume_a_paused_session(self):
+        self.call('config', dry_run=False)
+        self.assertTrue(self.call('start', input_topic='/test/cmd')['awaiting_confirmation'])
+        self.send(1, x=.8)
+        self.card._tick()
+        self.assertFalse(self.writes)
+        self.assertTrue(self.call('resume', confirm_motion=True)['armed'])
+        self.call('pause')
+        self.send(2, x=-.8)
+        self.card._tick()
+        self.assertFalse(self.call('info')['armed'])
+        self.assertFalse(self.writes)
 
     def test_navi_periodic_echo_retains_mismatch_until_accepted_matching_frame(self):
         self.activate(dry=True)
@@ -726,19 +762,22 @@ class ServoTests(unittest.TestCase):
         self.assertFalse(self.call('info')['navi_restart_required'])
         self.worker.call.assert_not_called()
 
-    def test_navi_limit_reject_survives_queued_and_non_descriptor_frames(self):
+    def test_navi_limit_warning_does_not_reject_or_clear_on_its_own_echo(self):
         self.activate(wz_limit=.2)
         current = self.call('info')['control_interface']
         self.send(1, control_interface=current)
         self.ms += 10
-        self.send(2, w=-.54)
+        self.send(2, w=-.54, control_interface=current)
         self.card._tick()
         info = self.call('info')
         self.assertTrue(info['navi_restart_required'])
         self.assertEqual('outside_limits', info['navi_contract']['state'])
         self.assertEqual({'axis': 'wz', 'requested': -.54, 'limit': .2, 'seq': 2,
                           'received_ms': 1_000_000_010}, info['last_navi_limit_violation'])
-        self.assertEqual(1, info['last_drive']['seq'])
+        self.assertNotIn('已拒绝该帧', info['description'])
+        self.assertEqual(2, info['last_drive']['seq'])
+        self.assertAlmostEqual(-.06, info['output'][5])
+        self.assertEqual(0, info['counts']['rejected'])
         self.ms += 30
         self.send(3, x=0)
         self.assertTrue(self.call('info')['navi_restart_required'])

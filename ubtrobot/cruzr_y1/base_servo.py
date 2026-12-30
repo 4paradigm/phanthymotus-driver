@@ -105,7 +105,7 @@ class BaseServoPlugin:
                 if state == 'outside_limits':
                     violation = self.navi.last_violation
                     summary += (f"Navi 的 {violation['axis']} 请求 {violation['requested']:g}，"
-                                f"超过本卡上限 ±{violation['limit']:g}，已拒绝该帧。")
+                                f"超过本卡上限 ±{violation['limit']:g}，请按序号核对指令处理结果和底盘回执。")
                 else:
                     fields = '、'.join(self.navi.status['fields'])
                     reason = 'Navi 回传与本卡不一致' if state == 'mismatch' else '本卡控制接口已变化'

@@ -80,18 +80,22 @@ class NaviContract:
         if not self.restart_required:
             self.status = {'state': 'unknown'}
 
-    def observe(self, command, received, stamp, violation=None):
+    def observe(self, command, received, stamp, *, requested=None):
         if command.get('source') not in ('mcp__actucore__navi', 'navi'):
             return
         seq = command.get('seq')
         info = {'seq': seq if type(seq) is int else None, 'received_ms': stamp}
         echo = command.get('control_interface')
-        if violation:
-            self.violation_at = received
-            self.last_violation = {**info, **violation}
-            self.status = {'state': 'outside_limits', **info}
-            if isinstance(echo, dict):
-                self.status['fields'] = self._diff(echo)
+        if requested is not None:
+            # 只记录 Navi 与本车声明的偏差。是否执行由 ControlSink.submit 决定。
+            for axis, value, limit in zip(self.raw['joint_names'], requested, self.raw['limits']['upper']):
+                if abs(value) > limit:
+                    self.violation_at = received
+                    self.last_violation = {**info, 'axis': axis, 'requested': value, 'limit': limit}
+                    self.status = {'state': 'outside_limits', **info}
+                    if isinstance(echo, dict):
+                        self.status['fields'] = self._diff(echo)
+                    break
         elif isinstance(echo, dict) and received > self.violation_at:
             # 只允许已校验、未过期的新帧消除告警，不能被越界前已入队的帧清除。
             diff = self._diff(echo)
@@ -177,12 +181,7 @@ class VelocityStream:
             x = y = 0.
         elif not self.limits[1]:
             y = 0.
-        # 在合速缩放和替换待发帧前，按公共模块的轴限位检查启用轴的原始请求。
-        violation = self.sink.check_raw_bounds((x, y, 0., 0., 0., yaw))
-        if violation is not None:
-            self.navi.observe(command, received, stamp, {
-                'axis': violation.axis, 'requested': violation.value, 'limit': violation.upper})
-            return self.reject(f'{violation.axis}_outside_limits')
+        self.navi.observe(command, received, stamp, requested=(x, y, 0., 0., 0., yaw))
         x, y = _scale(x, y, self.limits[0])
         entry = (command, received, stamp, [x, y, 0., 0., 0., yaw])
         # 有效零速不排队。过期的显式停车只触发本地保护，不赋予过期指令控制权。
