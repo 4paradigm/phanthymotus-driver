@@ -86,8 +86,8 @@ def tls_settings(cfg):
 
 
 def _callback_error():
-    # Core auth.py admits driver completions only from this host. A valid
-    # certificate cannot authorize a remote /api/acp/complete request.
+    # Track agent-core/src/auth.py::auth_middleware for /api/acp/complete.
+    # TLS identity alone does not authorize a tokenless remote callback.
     try:
         core = urlsplit(os.environ.get("AGENT_CORE_URL", "https://localhost:15678"))
         if (core.hostname not in ("localhost", "127.0.0.1", "::1") or core.scheme not in ("http", "https")

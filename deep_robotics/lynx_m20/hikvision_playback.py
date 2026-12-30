@@ -140,7 +140,11 @@ def transmit(transport, stop, frame):
         if stop.is_set():
             return "cancelled_before_upload"
 
+        prepared = None
+
         def frames():
+            if prepared is None:
+                raise AudioDeviceError("audio upload must not buffer during preparation")
             deadline = time.monotonic()
             while not stop.is_set():
                 if stop.wait(max(0, deadline - time.monotonic())):
@@ -154,7 +158,9 @@ def transmit(transport, stop, frame):
         # HM-TD5767T-7/W V5.5.141 build 250821 needs this nonstandard
         # zero-length PUT header on a direct connection. Chunk delimiters
         # become audible. Recheck the wire before upgrading Requests/urllib3.
-        prepared.headers.pop("Transfer-Encoding", None)
+        if (prepared.headers.pop("Transfer-Encoding", None) != "chunked"
+                or prepared.headers.get("Content-Length") != "0" or prepared.body is not request.data):
+            raise AudioDeviceError("unsupported streaming upload framing")
         try:
             with session.send(prepared, timeout=STREAM_TIMEOUT, allow_redirects=False, stream=True) as response:
                 if response.status_code != 200:

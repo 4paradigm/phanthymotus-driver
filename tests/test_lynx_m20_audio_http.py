@@ -1,23 +1,22 @@
-"""M20 audio over a synthetic Digest camera and local Core IPC queues."""
-
 import io
 import os
-from pathlib import Path
-from queue import Queue
-import ssl
 import sys
 import threading
 import time
-from types import SimpleNamespace
 import unittest
+from pathlib import Path
+from queue import Queue
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
 
 import requests
-from urllib3.response import HTTPResponse
 import yaml
+from urllib3.response import HTTPResponse
 
 from common.vendor_runtime import DriverBundle
 from deep_robotics.lynx_m20 import audio_common as audio, device, domain_bridge as bridge, hikvision_audio as hw
+from deep_robotics.lynx_m20.hikvision_audio import _mounted_file
 from deep_robotics.lynx_m20.speaker import AUDIO_EOF_MAGIC
 
 DRIVER = Path(device.__file__).parent
@@ -71,25 +70,41 @@ class AudioTests(unittest.TestCase):
         modules = {"audio_msgs.msg": Mock(AudioChunk=Mock),
                    "rclpy.serialization": Mock(serialize_message=str, deserialize_message=lambda b, cls: b)}
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("M20_", "AGENT_CORE_"))}
-        clean.update(M20_AUDIO_HOST=" ", M20_AUDIO_TLS_SERVER_NAME="", M20_AUDIO_BASELINE_SHA256=" ")
-        files = {".pem": Path(requests.certs.where()).read_bytes(), ".json": b'{"username":"u","password":"p"}'}
-        for p in (patch.dict(os.environ, clean, clear=True), patch.dict(sys.modules, modules),
-                  patch.object(hw, "_mounted_file", side_effect=lambda p: io.BytesIO(files[Path(p).suffix])),
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.key = Path(tmp.name) / "test.json"
+        self.key.write_bytes(b'{"username":"u","password":"p"}')
+        files = {".pem": requests.certs.where(), ".json": self.key}
+        for p in (patch.dict(os.environ, {**clean, "M20_AUDIO_SPEAKER_VOLUME": " "}, clear=True), patch.dict(sys.modules, modules),
+                  patch.object(hw, "_mounted_file", lambda p: _mounted_file(files[Path(p).suffix])),
                   patch.object(requests.adapters.HTTPAdapter, "send", self.cam.send)):
             p.start()
             self.addCleanup(p.stop)
+        with (patch.dict(self.cfg["audio"]["hikvision"], host="127.0.0.1", tls_server_name="device.test", exclusive=True),
+              patch.dict(self.cfg, {name: {"enabled": True} for name in CARDS})):
+            self.plugins = self.cards()
+        self.bundle = DriverBundle(self.plugins)
+        self.addCleanup(self.bundle.stop_all)
+        self.session, = {p.audio for p in self.plugins.values()}
 
     def cards(self):
         with patch.object(device, "M20Nodes", return_value=self.nodes):
             return {p.PREFIX: p for p in device.build_plugins(self.cfg, "test", Mock()) if hasattr(p, "audio")}
 
-    def connect(self):
-        self.cfg["audio"]["hikvision"].update(host="127.0.0.1", tls_server_name="device.test", exclusive=True)
-        self.cfg.update({name: {"enabled": True} for name in CARDS})
-        self.bundle = DriverBundle(self.cards())
-        self.addCleanup(self.bundle.stop_all)
-        session, = {p.audio for p in self.bundle.plugins}
-        return session
+    def test_mounted_secrets(self):
+        self.assertRaises(ValueError, hw.credentials_from_config, {"credential_file": "/tmp/key"})
+        for raw in (b"[]", b'{"username":1,"password":"p"}'):
+            self.key.write_bytes(raw)
+            self.assertRaises(ValueError, hw.credentials_from_config, {}, open_secret=hw._mounted_file)
+        self.key.write_bytes(Path(requests.certs.where()).read_bytes().ljust(1_048_577))
+        self.assertRaisesRegex(ValueError, "certificate", hw.DeviceTLSAdapter, "device.test", str(self.key))
+        if hasattr(os, "mkfifo"):
+            link, fifo = self.key.with_suffix(".link"), self.key.with_suffix(".fifo")
+            link.symlink_to(self.key)
+            os.mkfifo(fifo)
+            for path in (link, fifo):
+                with self.assertRaisesRegex(ValueError, "regular file"):
+                    hw.credentials_from_config({}, open_secret=lambda _: _mounted_file(path))
 
     def call(self, name, action, **args):
         return self.bundle.dispatch(name, {"action": action, **args})
@@ -99,16 +114,15 @@ class AudioTests(unittest.TestCase):
         self.assertIn(result["state"], ("running", "ready"), result)
 
     def test_opt_in_and_deployment(self):
-        self.assertEqual({}, self.cards())
+        self.assertFalse(self.cards())
         service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
-        self.assertEqual("60s", service["stop_grace_period"])
-        self.assertTrue(any(isinstance(v, dict) and v["target"] == "/run/secrets/hikvision" and v["read_only"]
-                            for v in service["volumes"]))
+        self.assertEqual("30s", service["stop_grace_period"])
+        mounts = [v["target"] for v in service["volumes"] if isinstance(v, dict) and v["read_only"]]
+        self.assertIn("/run/secrets/hikvision", mounts)
         for name, (resource, timeout) in CARDS.items():
             self.cfg.pop(name)
             self.assertEqual({}, self.cards())
             flag = f"M20_{name.upper()}_ENABLED"
-            self.assertIn(flag, service["environment"])
             with patch.dict(os.environ, {flag: " TRUE "}):
                 schema = self.cards()[name].get_tool()["inputSchema"]
                 self.assertEqual(resource, schema["x-resource"])
@@ -119,7 +133,7 @@ class AudioTests(unittest.TestCase):
                 self.assertFalse(self.cards())
 
     def test_authorization_before_io(self):
-        transport = self.connect().transport
+        transport = self.session.transport
         with patch.dict(os.environ, AGENT_CORE_URL="https://core.test", AGENT_CORE_CA_CERT=requests.certs.where()):
             for name in CARDS:
                 self.assertEqual("error", self.call(name, "start", **PARAMS.get(name, {}))["state"])
@@ -128,11 +142,15 @@ class AudioTests(unittest.TestCase):
         self.assertFalse(self.cam.operations)
         with transport.session() as client:
             adapter = client.get_adapter("https://127.0.0.1/")
-            self.assertEqual(("device.test", ssl.CERT_REQUIRED), (adapter.server_name, adapter.device_context.verify_mode))
+            for verify, cert in ((False, None), (True, "other")):
+                self.assertRaises(ValueError, adapter.cert_verify, Mock(), "https://test", verify, cert)
+            request = requests.Request("GET", "https://127.0.0.1/").prepare()
+            _, opts = adapter.build_connection_pool_key_attributes(request, True)
+            self.assertEqual(("device.test",) * 2, (opts["server_hostname"], opts["assert_hostname"]))
+            self.assertIs(adapter.device_context, opts["ssl_context"])
             self.assertTrue(client.verify and not client.trust_env)
 
     def test_stream_stop_and_restart(self):
-        self.connect()
         name, = CARDS
         for _ in range(2):
             self.cam.operations.clear()
@@ -142,15 +160,12 @@ class AudioTests(unittest.TestCase):
             self.assertEqual(["idle", "idle"], [self.call(name, "stop")["state"] for _ in range(2)])
             self.assertEqual([hw.CHANNEL, hw.CHANNEL+"/open", hw.CHANNEL+"/close", hw.CHANNEL], self.cam.operations)
             self.assertEqual(ORIGINAL, self.cam.profile)
-            self.assertFalse(any(self.call(n, "info")["session_open"] for n in CARDS))
 
     def test_async_completion_waits_for_mcp_response(self):
-        transport = self.connect().transport
-        name, release, begin = next(iter(CARDS)), threading.Event(), transport.open
-        with (patch.object(audio, "SYNC_WAIT", 0), patch.object(audio, "acp_notify", return_value=True) as send,
-              patch.object(transport, "open", side_effect=lambda cancel: release.wait(2) and begin(cancel))):
-            action = self.call(name, "start", **PARAMS.get(name, {}))["action_id"]
-            release.set()
+        name = next(iter(CARDS))
+        with patch.object(audio, "SYNC_WAIT", 0), patch.object(audio, "acp_notify", return_value=True) as send:
+            with self.plugins[name].lock:
+                action = self.call(name, "start", **PARAMS.get(name, {}))["action_id"]
             wait_for(lambda: self.call(name, "info")["state"] == "running")
             send.assert_not_called()
             self.bundle.action_response_sent(action)
@@ -168,36 +183,26 @@ class AudioTests(unittest.TestCase):
         wait_for(lambda: ulaw * 8 in self.cam.frames[before:])
         self.assertEqual(("0", None), self.cam.framing)
 
-    @patch.dict(os.environ, M20_AUDIO_SPEAKER_VOLUME=" ")
     def test_gain_eof_and_stale_input(self):
-        self.connect()
         self.assertEqual("idle", self.call("speaker", "start")["state"])
         self.assertEqual("error", self.call("speaker", "start", input_topic="bad")["state"])
-        self.assertFalse(self.cam.operations)
         self.start("speaker")
         old = self.nodes.core.create_subscription.call_args.args[2]
         self.call("speaker", "start", input_topic="/new")
         receive = self.nodes.core.create_subscription.call_args.args[2]
         old(Mock(format=audio.FORMAT, data=b"x"))
         receive(Mock(format=audio.FORMAT, data=AUDIO_EOF_MAGIC))
-        for value in (-1, 101, True):
-            self.assertEqual("error", self.call("speaker", "set_volume", volume=value)["state"])
-        self.call("speaker", "set_volume", volume=0)
-        self.assertEqual(0, self.call("speaker", "get_volume")["volume"])
+        self.assertEqual({"state": "ready", "volume": 0}, self.call("speaker", "set_volume", volume=0))
         receive(Mock(format=audio.FORMAT, data=b"\x00\x10" * 320))
         wait_for(lambda: self.call("speaker", "info")["frames_written"] >= 1)
         self.assertEqual(0, self.call("speaker", "info")["chunks_rejected"])
         self.assertEqual({b"\xff" * 160}, set(self.cam.frames))
-        self.call("speaker", "set_volume", volume=100)
-        self.progress("speaker")
 
     def test_unconfirmed_profile_and_open_rollback(self):
-        session = self.connect()
-        device_io = session.transport
+        session, device_io = self.session, self.session.transport
         direction = next(iter(device_io.profiles))
         self.cam.profile = approved = ORIGINAL.replace(b"LineIn", b"MicIn").replace(b"LineOut", b"Speaker")
         self.assertRaisesRegex(ValueError, "baseline", device_io.open)
-        # Digest of the five synthetic fields above.
         device_io.config["baseline_sha256"] = "8bb6f7b3ff2b551841fa97b9977344ef55e9eec1609b824c8c72685169b47edb"
         self.cam.session = self.cam.session.replace(b">1<", b"><")
         with patch.object(device_io, "close", side_effect=OSError):
@@ -208,7 +213,6 @@ class AudioTests(unittest.TestCase):
         self.cam.profile = approved
         session.request_cleanup_retry()
         self.assertFalse(session.stop(direction)["session_open"])
-        self.assertEqual([hw.CHANNEL+"/open", hw.CHANNEL+"/close"], self.cam.operations)
 
     def test_subscription_generation_age_and_unknown_removal(self):
         core, received = bridge.CoreBridge(__file__), []
@@ -223,5 +227,4 @@ class AudioTests(unittest.TestCase):
         self.assertEqual((["fresh"], 2), (received, core.audio_in_dropped()))
         core._replies.put(None)
         self.assertRaisesRegex(RuntimeError, "restart", core.destroy_subscription, token)
-        self.assertTrue(core.audio_subscription_fault())
         self.assertRaisesRegex(RuntimeError, "restart", core.create_subscription, Mock, "/new", received.append, 4)

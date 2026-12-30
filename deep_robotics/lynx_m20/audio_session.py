@@ -9,7 +9,7 @@ from requests import exceptions as http_errors
 from deep_robotics.lynx_m20.audio_common import AudioDeviceError, public_error
 from deep_robotics.lynx_m20.hikvision_audio import AudioStreamEnded
 
-WORKER_JOIN_TIMEOUT = 20
+WORKER_JOIN_TIMEOUT = 11
 
 
 class AudioSession:
@@ -200,7 +200,7 @@ class AudioSession:
                 with self._lock:
                     self._stats[direction]["state"] = "error" if self._cleanup_error else "idle"
                 return self.info(direction)
-        # Stream exit, close, restore and readback with Digest: 2 * (3 + 3 * 2) = 18 s.
+        # Stream exit and three cleanup requests with Digest: 2 * (3 + 3 * 0.75) = 10.5 s.
         # This only estimates socket inactivity, not a wall-clock bound.
         item[0].join(WORKER_JOIN_TIMEOUT)
         with self._lock:
