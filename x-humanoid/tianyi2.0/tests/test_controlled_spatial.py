@@ -534,7 +534,7 @@ def test_load_map_low_quality_returns_loaded_poor_without_directive_words(tmp_pa
         ({"state": {"status": 4, "result": -1, "reason": "no match"}}, "failed"),
     ],
 )
-def test_load_map_relocalize_unsuccessful_high_quality_returns_localizing(
+def test_load_map_relocalize_unsuccessful_high_quality_returns_loaded_unconfirmed(
     tmp_path, monkeypatch, action_status, expected_outcome
 ):
     now = [0.0]
@@ -552,7 +552,7 @@ def test_load_map_relocalize_unsuccessful_high_quality_returns_localizing(
 
     res = plugin.dispatch("load_map", {"map_name": "F5_new"})
 
-    assert res["status"] == "localizing"
+    assert res["status"] == "loaded_unconfirmed"
     assert res["quality"] == 60
     assert res["relocalization"] == expected_outcome
 

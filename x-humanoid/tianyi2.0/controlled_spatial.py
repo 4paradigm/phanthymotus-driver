@@ -383,7 +383,7 @@ class ControlledSpatialPlugin:
                     "list_tags": {"params": [], "description": "List all tags in current map with relative positions"},
                     "list_maps": {"params": [], "description": "List all saved maps"},
                     "delete_map": {"params": ["map_name", "password"], "description": "🔒 向操作者索取密码后传入 password 字段。Delete a map and its associated data."},
-                    "load_map": {"params": ["map_name"], "description": "Load a saved map at the map origin and run in-place relocalization (synchronous, up to ~10 s). If the chassis already holds this map and quality >= 30, map and pose are left unchanged and status is 'already_loaded'; unload_map followed by load_map forces a full reload. Otherwise returns status: 'loaded' (relocalization succeeded and quality >= 30), 'loaded_poor' (quality < 30), or 'localizing' (relocalization did not finish with success), along with quality, pose, and relocalization outcome."},
+                    "load_map": {"params": ["map_name"], "description": "Load a saved map at the map origin and run in-place relocalization (synchronous, up to ~10 s). If the chassis already holds this map and quality >= 30, map and pose are left unchanged and status is 'already_loaded'; unload_map followed by load_map forces a full reload. Otherwise returns status: 'loaded' (relocalization succeeded and quality >= 30), 'loaded_poor' (quality < 30), or 'loaded_unconfirmed' (map loaded and quality >= 30, but relocalization did not succeed), along with quality, pose, and relocalization outcome."},
                     "unload_map": {"params": [], "description": "Unload current map from chassis, clear map and all artifacts. Sets active map to idle."},
                     "navigate_to_tag": {"params": ["tag_name", "speed", "mode", "fail_retry_count", "acceptable_precision", "strategy", "ignore_dynamic_obstacles", "precise"], "description": "Navigate to a tagged place. System waits for arrival and notifies upon completion."},
                     "navigate_to_pose": {"params": ["x", "y", "yaw", "speed", "mode", "fail_retry_count", "acceptable_precision", "strategy", "ignore_dynamic_obstacles", "precise"], "description": "Navigate to coordinates. System waits for arrival and notifies upon completion."},
@@ -1095,7 +1095,7 @@ class ControlledSpatialPlugin:
                 status = "loaded"
                 self._map_status = "localized"
             else:
-                status = "localizing"
+                status = "loaded_unconfirmed"
             return {
                 "status": status,
                 "map_name": map_name,
